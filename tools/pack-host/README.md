@@ -34,11 +34,11 @@ git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hdata' \
 "$H" check "$work/workspace/host" --frozen
 "${pack[@]}" static
 R="$PWD/tools/pack-host/.build/ordinary.a"
-"$H" test "$work/workspace/host" --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
+"$H" test "$work/workspace/host" --all --frozen --runtime "$R" --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host
-"$H" test "$work/workspace/pack-ops" --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
+"$H" test "$work/workspace/pack-ops" --all --frozen --runtime "$R" --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --filter /pack/
-"$H" test "$work/workspace/pack-runtime" --frozen --backend cranelift --runtime "$R" --cc /usr/bin/cc --rerun -j 2 --test-timeout 300 \
+"$H" test "$work/workspace/pack-runtime" --all --frozen --runtime "$R" --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_runtime@0/runtime/Host --filter /runtime/
 "${pack[@]}" kernel
 "${pack[@]}" loaded
@@ -50,7 +50,7 @@ R="$PWD/tools/pack-host/.build/ordinary.a"
 
 [The ABI test](native/driver/checks.hirsel), [loader test](native/driver/checks.hirsel), laws and linked fixtures all use the same staged `ordinary.a`. The socket tests require OpenBSD `nc` and make private working directories.
 
-The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules and checks all five loaded ABI laws in a temporary host workspace. Pass `llvm` after `loaded` for the LLVM backend. The [image driver](native/driver/images.hirsel) builds the two live replacement images and the refusal manifests for the Place tests. For density measurements, run `"${pack[@]}" cohort DIR [TARGET]` with a fresh output directory and pass it to [the density check](native/driver/density.hirsel) with `"${pack[@]}" density HOST DIR [arm64]`. Use the matching static host and add `arm64` for QEMU. The Linux check uses `fuser` to identify the host in its private working directory. The default target is `x86_64-unknown-linux-gnu`.
+The [fixture driver](native/driver/proof.hirsel) builds the six loaded modules and checks all five loaded ABI laws in a temporary host workspace. The [image driver](native/driver/images.hirsel) builds the two live replacement images and the refusal manifests for the Place tests. For density measurements, run `"${pack[@]}" cohort DIR [TARGET]` with a fresh output directory and pass it to [the density check](native/driver/density.hirsel) with `"${pack[@]}" density HOST DIR [arm64]`. Use the matching static host and add `arm64` for QEMU. The Linux check uses `fuser` to identify the host in its private working directory. The default target is `x86_64-unknown-linux-gnu`.
 
 [The optional helper test](native/driver/proof.hirsel) requires a private delegated Linux cgroup v2 parent and a prebuilt x86-64 sibling helper from `56280604` with the host archive from the same commit. Pass an independently verified digest. The test creates a fresh leaf, sends a cwd via SCM_RIGHTS, observes a real child exit and releases it, disconnects, reaps the helper and removes the leaf. The test runs in a temporary copy with three additional environment grants. The default parent is the caller's own scope. Set `DELEGATED_PARENT` to select another private delegation.
 
@@ -64,7 +64,7 @@ Run the default stage first. It builds the static x86-64 host and prepares the s
 
 [The target check](native/driver/targets.hirsel) compares two builds of the full runtime, PQ companion, packed kernel and ML-DSA verifier. The full runtime exports 613 symbols on each Linux target and 611 on Darwin ARM64. The ordinary serving archive uses the same source with local launch providers, the resource fix, extra packed operations and no recording entry points. Its symbol count differs from the distribution runtime. The ARM64 build needs GNU cross tools and LLVM utilities. [The static check](native/driver/checks.hirsel) requires static QEMU with openat2 support. Set QEMU_AARCH64 to the absolute path of the emulator if necessary. The Linux native services use memfd, pidfd and Linux process controls.
 
-[Packed export laws](host/tests/export_abi.hirsel) exercise bound and shared code, CodeSlot dispatch, aggregate values, scalar and SIMD results, overlapping views, recursive data, returned callbacks, mutation and cleanup under failure. The [leaf law](host/tests/leaf.hirsel) rejects signature and waits mismatches before replacement. All nine cases ran on Cranelift and LLVM. The callback case also ran in the evaluator. The platform and Place integration tests exercise separate loader and retirement paths.
+[Packed export laws](host/tests/export_abi.hirsel) exercise bound and shared code, CodeSlot dispatch, aggregate values, scalar and SIMD results, overlapping views, recursive data, returned callbacks, mutation and cleanup under failure. The [leaf law](host/tests/leaf.hirsel) rejects signature and waits mismatches before replacement. The platform and Place integration tests exercise separate loader and retirement paths.
 
 The original fixture was removed in `22e2d40d`. Its harness also observed native pointer identity, parked worker borrows, loaded compiler edits and mixed-process recipes. These checks remain open. The [macOS workflow](../../.github/workflows/mac-ci.yml) no longer runs the dormant-Place density gates, for dispatch and handoff Places. Each needs 50,000 live Places on 16 KiB pages with a resident increase of at most 512 bytes per Place and 25 MiB total. The current [Place plan](host/place_image.hirsel) refuses handoff tables and charges 1 MiB per Place against an 8 MiB class. A Darwin host and a shared dormant representation are needed before the gates can return.
 
@@ -171,7 +171,7 @@ For Hub sources the worker seals a package view before compilation. It verifies 
 1. **Worker execution.** Up to 32 HostPool classes each have an 8 MiB class budget and share a worker within the class. Compute and Granted calls use forked children with a parent-death signal and a 250 ms deadline. Guest heap changes therefore cannot persist. In-process preemption, installed-binding handoff and LaunchPlan delivery through the [order-stream owner](host/native_slot.hirsel) remain open.
 2. **PACK-14 and PACK-16.** [Typed laws](host/tests/typed.hirsel) exercise signatures, activation and Held. Automatic delivery covers the shared-pool reply ABI, image-backed literals and recorded literal causes, and Held owners created before or after fork across classes. General child-heap extraction and formatted causes need a wider typed transport. Table leases still use the explicit API.
 3. **Command owners.** The on-disk mount covers the result cell and a byte-keyed table. General Store databases, durable pending jobs, coordinated multi-mount commits, escrow, Front, fleet, operator and socket activation beyond `PACK_HOST_LISTENER_FD` remain open. Resolve the matrix above and connect verified compiler results to worker receipts, link proof and publication before switching the installed entrypoint.
-4. **Build consumers.** On this base, consumers outside the nine include cli, cli-bin, cli-operator, cli-package, distribution, bundled, code-admission, compiler, core-check, core-driver, core-net, driver-fixtures, llvm-lazy, meter, pkg, pkg-registry, prof, rt-reactor, sdk, store, test-runner and working-sets. Migrate remaining imports, manifests, build targets, lock entries and fixtures as one coordinated cut. The historical inventory below describes an older migration snapshot.
+4. **Build consumers.** On this base, consumers outside the nine include cli, cli-bin, cli-operator, cli-package, distribution, bundled, code-admission, compiler, core-check, core-driver, core-net, driver-fixtures, meter, pkg, pkg-registry, prof, rt-reactor, sdk, store, test-runner and working-sets. Migrate remaining imports, manifests, build targets, lock entries and fixtures as one coordinated cut. The historical inventory below describes an older migration snapshot.
 
 ## Conditional single-pass deletion
 

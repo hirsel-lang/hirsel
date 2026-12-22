@@ -334,8 +334,12 @@ verified file identity under the prefix lock before extraction.
 | `hirsel toolchain override set PATH [--expect-commit OID]` and `override unset` | Bind or unbind the invocation directory in the user's manager state. |
 | `hirsel toolchain keep` and `unkeep` | Retain or release the effective generation for physical-path consumers. |
 | `hirsel toolchain gc [--dry-run]` | Report candidates and retention reasons or reclaim eligible generations. |
+| `hirsel toolchain rollback` | Select the previous user default again. |
 | `hirsel toolchain self-update` | Verify and replace a manager-owned launcher. Externally managed launchers remain under their installer's ownership. |
 | `hirsel toolchain setup resolve` and `setup install` | Select and install one exact release for an [automation job](#automation-setup). |
+
+Commands that install, pin, resolve or upgrade read a channel again. A launch that names a
+channel reuses its cached pointer until that pointer expires.
 
 Manager reads use the CLI finite JSON envelope. Invalid requests exit 2,
 integrity and availability-of-release refusals exit 1, and retryable busy,
@@ -384,7 +388,7 @@ and marks the generation kept. Each requested check refuses before any generatio
 The default `--verify signature` is the signed record alone and reads no input. With
 `signature+attestation` the command reads standard input to its end: empty input asks GitHub
 anonymously, and anything else is a bearer credential sent with that one request and to no
-redirect. The mode needs the network and the GitHub CLI on `PATH`, and exits 2 without either.
+redirect. The mode needs the network and the GitHub CLI executable on `PATH`, and exits 2 without either.
 `--export-archive FILE` publishes the exact compressed bytes in a new file after installation and verification of the exported size and SHA-256. It never replaces an existing destination.
 
 The result has `version`, `tag`, `commit`, `host`, `root`, `bin`, `record_sha256`,
@@ -393,7 +397,7 @@ The result has `version`, `tag`, `commit`, `host`, `root`, `bin`, `record_sha256
 `setup install` adds `reused`: `installed`, `archive`, `store` for the manager's retained
 archive, or `none` for a download. A job then selects the generation with
 `HIRSEL_TOOLCHAIN=record:<record_sha256>`. A release without an archive for this host exits 1
-with `UnsupportedHost` and a detail that starts `host absent`.
+with code `unsupported_host` and a detail that starts `host absent`.
 
 ## Toolchain version and upgrade
 
@@ -474,9 +478,9 @@ inventory before renaming the generation into its physical directory.
 Activation verifies the retained tree, compares the previous default under
 the lock and atomically replaces the default decision. A concurrent writer
 gets exit 75. A changed default invalidates an outstanding upgrade plan.
-When an online upgrade needs a new generation and the selected launcher
-digest differs from the active one, it verifies the selected launcher image
-before activation. `hirsel toolchain self-update` replaces the public launcher.
+An upgrade leaves the public launcher in place. When the selected release has
+a different launcher, `notes` names `hirsel toolchain self-update`, which
+verifies and replaces it.
 
 The launcher holds a shared lease across exec. A managed compiler acquires
 a lease on startup and passes it to its children. Collection needs an

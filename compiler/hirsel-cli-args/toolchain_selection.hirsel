@@ -1,0 +1,456 @@
+pub type Pin: key {
+    request: String,
+    release: String,
+    record: String,
+}
+
+pub type Wanted: key =
+    Published(String)
+    | Record(String)
+    | Pinned(Pin)
+    | Local(path: String, commit: Option[String])
+
+pub type Winner: key {
+    source: String,
+    path: Option[String],
+    wanted: Wanted,
+}
+
+pub type Invocation: key {
+    spec: Option[String],
+    directory: Option[String],
+    words: List[String],
+}
+
+pub type Site {
+    bound: Option[Wanted],
+    manifest: Option[Bytes],
+    boundary: bool,
+}
+
+pub type Binding: key {
+    directory: String,
+    inode: u64,
+    path: String,
+    commit: Option[String],
+}
+
+pub fn invocation(words: List[String]) -> Result[Invocation, String] {
+    let mut at = 0u64
+    let mut spec: Option[String] = None
+    let mut directory: Option[String] = None
+    if at < list.len(words) {
+        if let Some(name) = string.strip_prefix(words[at], "+") {
+            spec = Some(clone(name))
+            at += 1
+        }
+    }
+    if at < list.len(words) && words[at] == "-C" {
+        if at + 1 == list.len(words) || string.is_empty(words[at + 1]) {
+            return Error("-C requires a directory")
+        }
+        directory = Some(clone(words[at + 1]))
+        at += 2
+    }
+    Ok(Invocation(
+        spec: take spec,
+        directory: take directory,
+        words: clone(list.slice(words, at, list.len(words))),
+    ))
+}
+
+/// Whether compiler words forbid transport. A command the launcher does not know may
+/// place its own argument boundary, so it also selects offline.
+pub fn offline(commands: List[table.Command], words: List[String]) -> bool {
+    if list.is_empty(words) || words[0] == "--version" || table.is_help(words[0]) {
+        return false
+    }
+    if table.find(commands, words[0]) == None {
+        return true
+    }
+    for word in words {
+        if word == "--" {
+            break
+        }
+        if word == "--offline" || word == "--frozen" {
+            return true
+        }
+    }
+    false
+}
+
+fn canonical_number(text: String) -> bool {
+    let raw = string.as_bytes(text)
+    if list.is_empty(raw) || (list.len(raw) > 1 && raw[0] == b'0') {
+        return false
+    }
+    result.is_ok(int.parse_decimal_span(raw, 0, list.len(raw), 18446744073709551615u64))
+}
+
+pub fn published(text: String) -> bool {
+    if text == "stable"
+        || text == "pre"
+        || text == "latest"
+        || text == "canary"
+        || text == "nightly" {
+        return true
+    }
+    if let Some(commit) = string.strip_prefix(text, "commit:") {
+        return startup_version_core.valid_hex_lower(commit, 40)
+    }
+    let release = match string.strip_prefix(text, "v") {
+        Some(rest) => clone(rest),
+        None => clone(text),
+    }
+    if startup_version_core.generation_version_valid(release) {
+        return true
+    }
+    match string.split_once(text, ".") {
+        Some((major, minor)) => canonical_number(major) && canonical_number(minor),
+        None => false,
+    }
+}
+
+pub fn explicit(text: String) -> Result[Wanted, String] {
+    if string.starts_with(text, "/") {
+        return Ok(Local(path: clone(text), commit: None))
+    }
+    if let Some(record) = string.strip_prefix(text, "record:") {
+        if !startup_version_core.valid_hex_lower(record, 64) {
+            return Error("expected 64 lowercase hexadecimal digits after record:")
+        }
+        return Ok(Record(clone(record)))
+    }
+    if !published(text) {
+        return Error("invalid toolchain selector `\(text)`")
+    }
+    Ok(Published(clone(text)))
+}
+
+fn resolves(request: String, release: String) -> bool {
+    if request == release || request == "v\(release)" || string.starts_with(request, "commit:") {
+        return true
+    }
+    let core = match string.split_once(release, "+") {
+        Some((head, _)) => clone(head),
+        None => clone(release),
+    }
+    let Some((numbers, pre)) = string.split_once(core, "-") else {
+        return request == "stable"
+            || request == "latest"
+            || (published(request) && string.starts_with(core, "\(request)."))
+    }
+    let _ = numbers
+    for class in ["canary", "nightly"] {
+        if pre == class || string.starts_with(pre, "\(class).") {
+            return request == class
+        }
+    }
+    request == "pre" || request == "latest"
+}
+
+pub fn check_pin(pin: Pin) -> Result[(), String] {
+    if !startup_version_core.valid_hex_lower(pin.record, 64) {
+        return Error("record_sha256 is not 64 lowercase hexadecimal digits")
+    }
+    if !startup_version_core.generation_version_valid(pin.release) {
+        return Error("release `\(pin.release)` is not an exact version without a leading v")
+    }
+    if !published(pin.request) || !resolves(pin.request, pin.release) {
+        return Error("release `\(pin.release)` does not resolve `\(pin.request)`")
+    }
+    Ok(())
+}
+
+fn toolchain_field(
+    doc: source.hdata.Document,
+    container: source.hdata.NodeId,
+) -> Result[Option[source.hdata.NodeId], String] {
+    let mut found: Option[source.hdata.NodeId] = None
+    for i in 0u32 .. source.hdata.node(doc, container).count {
+        let child = source.hdata.child(doc, container, i)
+        if dep_edit_core.dep_cfg_is(doc, child, source.hdata.LABELLED, "toolchain") {
+            if found != None {
+                return Error("duplicate toolchain field")
+            }
+            found = Some(source.hdata.child(doc, child, 0))
+        }
+    }
+    Ok(found)
+}
+
+fn read_pin(
+    doc: source.hdata.Document,
+    container: source.hdata.NodeId,
+) -> Result[Option[Pin], String] {
+    let Some(value) = toolchain_field(doc, container)? else {
+        return Ok(None)
+    }
+    if dep_edit_core.dep_cfg_is(doc, value, source.hdata.NAME, "None") {
+        return Ok(None)
+    }
+    let Some(inner) = dep_edit_core.dep_cfg_some(doc, value) else {
+        return Error("expected Some(ToolchainPin(...)) or None")
+    }
+    if !dep_edit_core.dep_cfg_is(doc, inner, source.hdata.CALL, "ToolchainPin")
+        || source.hdata.node(doc, inner).count != 3 {
+        return Error("expected ToolchainPin with request, release and record_sha256")
+    }
+    let text = scoped fn(name: String) -> Result[String, String] {
+        let Some((_, node)) = dep_edit_core.hdata_find_field(doc, inner, name) else {
+            return Error("ToolchainPin is missing \(name)")
+        }
+        let Some(take value) = dep_edit_core.dep_cfg_text(doc, node) else {
+            return Error("ToolchainPin \(name) is not a string")
+        }
+        Ok(take value)
+    }
+    let pin = Pin(
+        request: text("request")?,
+        release: text("release")?,
+        record: text("record_sha256")?,
+    )
+    check_pin(pin)?
+    Ok(Some(take pin))
+}
+
+fn document(raw: Bytes) -> Result[source.hdata.Document, String] {
+    match source.hdata.read(clone(raw), dep_edit_core.dep_hdata_limits()) {
+        Ok(take doc) => Ok(take doc),
+        Error(_) => Error("invalid HDATA"),
+    }
+}
+
+/// The manifest's root kind and pin: true for a workspace.
+pub fn manifest_pin(raw: Bytes) -> Result[(bool, Option[Pin]), String] {
+    let doc = document(raw)?
+    let kind = dep_edit_core.dep_manifest_root_kind(doc)
+    if kind == 0 {
+        return Error("expected pkg_v1.Package or pkg_v1.Workspace")
+    }
+    let root = source.hdata.root()
+    if kind == 2 {
+        if let Some((_, value)) = dep_edit_core.hdata_find_field(doc, root, "root_package") {
+            if let Some(inner) = dep_edit_core.dep_cfg_some(doc, value) {
+                if read_pin(doc, inner)? != None {
+                    return Error("root_package cannot declare a toolchain pin")
+                }
+            }
+        }
+    }
+    let pin = read_pin(doc, root)?
+    Ok((kind == 2, take pin))
+}
+
+fn workspace(raw: Bytes) -> Result[bool, String] {
+    Ok(dep_edit_core.dep_manifest_root_kind(document(raw)?) == 2)
+}
+
+/// Writes the pin in the root value and keeps every other field.
+pub fn set_pin(raw: Bytes, pin: Pin) -> Result[Bytes, String] {
+    check_pin(pin)?
+    let (kind, _) = manifest_pin(raw)?
+    let doc = document(raw)?
+    let request = dep_edit_core.dep_quote_hdata(pin.request)
+    let release = dep_edit_core.dep_quote_hdata(pin.release)
+    let record = dep_edit_core.dep_quote_hdata(pin.record)
+    let text = "Some(ToolchainPin(request: \(request), release: \(release), record_sha256: \(record)))"
+    let root = source.hdata.root()
+    let edited = match toolchain_field(doc, root)? {
+        Some(value) => {
+            let span = source.hdata.node(doc, value).span
+            dep_edit_core.hdata_splice(
+                raw,
+                int.widen(span.start),
+                int.widen(source.lex.end(span)),
+                string.as_bytes(text),
+            )
+        },
+        None => dep_edit_core.hdata_insert_field(raw, doc, root, "toolchain", text),
+    }
+    let out = dep_edit_core.hdata_format_and_verify(edited)?
+    if manifest_pin(out)? != (kind, Some(clone(pin))) {
+        return Error("edited manifest does not hold the requested pin")
+    }
+    Ok(take out)
+}
+
+pub fn child_path(dir: String, name: String) -> String {
+    if dir == "/" {
+        "/\(name)"
+    } else {
+        "\(dir)/\(name)"
+    }
+}
+
+fn above(dir: String) -> Option[String] {
+    if dir == "/" {
+        return None
+    }
+    match string.rsplit_once(dir, "/") {
+        Some((head, _)) => if string.is_empty(head) {
+            Some("/")
+        } else {
+            Some(clone(head))
+        },
+        None => None,
+    }
+}
+
+fn at_path[T](take value: Result[T, String], path: String) -> Result[T, String] {
+    match take value {
+        Ok(take out) => Ok(take out),
+        Error(why) => Error("\(path): \(why)"),
+    }
+}
+
+/// Walks from directory to the worktree boundary. Look omits the private binding once a
+/// nearer package pin is held, and reports a manifest only when no binding applies.
+pub fn project(
+    directory: String,
+    look: scoped fn(String, bool) -> Result[Site, String] waits,
+) -> Result[Option[Winner], String] waits {
+    let mut held: Option[Winner] = None
+    let mut dir = clone(directory)
+    loop {
+        let site = look(dir, held == None)?
+        if let Some(wanted) = site.bound {
+            return Ok(Some(Winner(
+                source: "override",
+                path: Some(clone(dir)),
+                wanted: clone(wanted),
+            )))
+        }
+        if let Some(raw) = site.manifest {
+            let path = child_path(dir, "hirsel.hdata")
+            if let Some(member) = held {
+                if at_path(workspace(raw), path)? {
+                    let from = option.unwrap_or(clone(member.path), "")
+                    return Error("\(from): declare the pin on the owning workspace \(path)")
+                }
+            } else {
+                let (owner, pin) = at_path(manifest_pin(raw), path)?
+                if let Some(found) = pin {
+                    let winner = Winner(
+                        source: "project",
+                        path: Some(take path),
+                        wanted: Pinned(clone(found)),
+                    )
+                    if owner {
+                        return Ok(Some(take winner))
+                    }
+                    held = Some(take winner)
+                }
+            }
+        }
+        if site.boundary {
+            break
+        }
+        let Some(next) = above(dir) else {
+            break
+        }
+        dir = clone(next)
+    }
+    Ok(take held)
+}
+
+/// The directory whose manifest owns the pin: the nearest workspace, else the nearest package.
+pub fn pin_owner(
+    directory: String,
+    look: scoped fn(String, bool) -> Result[Site, String] waits,
+) -> Result[String, String] waits {
+    let mut owner: Option[(String, bool)] = None
+    let mut dir = clone(directory)
+    loop {
+        let site = look(dir, false)?
+        if let Some(raw) = site.manifest {
+            let path = child_path(dir, "hirsel.hdata")
+            let (root, pin) = at_path(manifest_pin(raw), path)?
+            if root {
+                if let Some((member, true)) = owner {
+                    return Error(
+                        "\(child_path(member, "hirsel.hdata")): declare the pin on the owning workspace \(path)",
+                    )
+                }
+                return Ok(take dir)
+            }
+            if owner == None {
+                owner = Some((clone(dir), pin != None))
+            }
+        }
+        if site.boundary {
+            break
+        }
+        let Some(next) = above(dir) else {
+            break
+        }
+        dir = clone(next)
+    }
+    match owner {
+        Some((found, _)) => Ok(clone(found)),
+        None => Error("no hirsel.hdata owns \(directory)"),
+    }
+}
+
+pub fn discover(
+    spec: Option[String],
+    environment: Option[String],
+    directory: String,
+    default: Option[String],
+    look: scoped fn(String, bool) -> Result[Site, String] waits,
+) -> Result[Winner, String] waits {
+    if let Some(text) = spec {
+        let wanted = at_path(explicit(text), "+\(text)")?
+        return Ok(Winner(source: "argument", path: None, wanted: take wanted))
+    }
+    if let Some(text) = environment {
+        let wanted = at_path(explicit(text), "HIRSEL_TOOLCHAIN")?
+        return Ok(Winner(source: "environment", path: None, wanted: take wanted))
+    }
+    if let Some(winner) = project(directory, look)? {
+        return Ok(clone(winner))
+    }
+    match default {
+        Some(record) => Ok(Winner(source: "default", path: None, wanted: Record(clone(record)))),
+        None => Error("no default toolchain; run hirsel toolchain default SPEC"),
+    }
+}
+
+pub fn binding_name(directory: String) -> String {
+    "override-\(std.sha256.hex(string.as_bytes(directory))).json"
+}
+
+pub fn write_binding(b: Binding) -> String {
+    let mut out = std.json.builder()
+    std.json.begin_object(mut out)
+    std.json.builder_field_str(mut out, "directory", b.directory)
+    std.json.builder_field_u64(mut out, "inode", b.inode)
+    std.json.builder_field_str(mut out, "path", b.path)
+    std.json.builder_field_opt_str(mut out, "commit", b.commit)
+    std.json.end_object(mut out)
+    std.json.finish_builder(take out)
+}
+
+pub fn read_binding(raw: String) -> Result[Binding, String] {
+    region r {
+        let doc = std.json.parse(r, clone(raw)) ?=> |_| "invalid private override"
+        let Obj(fields) = doc else {
+            return Error("invalid private override")
+        }
+        let directory = std.json.text_field(doc, "directory") ?=> |_| "invalid private override"
+        let inode = std.json.u64_field(doc, "inode") ?=> |_| "invalid private override"
+        let path = std.json.text_field(doc, "path") ?=> |_| "invalid private override"
+        let commit = std.json.opt_text_field(doc, "commit") ?=> |_| "invalid private override"
+        if seq.len(fields) != 4
+            || !string.starts_with(directory, "/")
+            || !string.starts_with(path, "/") {
+            return Error("invalid private override")
+        }
+        if let Some(oid) = commit {
+            if !startup_version_core.valid_hex_lower(oid, 40) {
+                return Error("invalid private override")
+            }
+        }
+        Ok(Binding(directory: take directory, inode: inode, path: take path, commit: take commit))
+    }
+}

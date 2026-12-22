@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import {createHash, generateKeyPairSync, sign} from 'node:crypto'
-import {execFileSync, spawnSync, fork} from 'node:child_process'
-import {chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs'
+import {execFileSync, spawn, spawnSync, fork} from 'node:child_process'
+import {chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync} from 'node:fs'
 import {fileURLToPath} from 'node:url'
 import {tmpdir} from 'node:os'
 import {dirname, join, resolve} from 'node:path'
@@ -109,6 +109,7 @@ function release(version) {
         hosts: [{host, name, size: archive.length, sha256, targets: [host],
             assets: launcher ? [{role:'launcher', name:'hirsel-launcher-' + host, host, sha256:digest(launcher)}] : []}]
     })
+    copyFileSync(join(work, `catalog/tags/${tag}.json`), join(work, `catalog/records/${id}.json`))
     const args = [anchor, origin, tag, host]
     assert.equal(run('verify-catalog', ...args), 'verified ' + id)
     assert.equal(envelope('verify-catalog', args, 0, 'Observed'), 'verified ' + id)
@@ -150,6 +151,287 @@ function release(version) {
     assert.equal(run('install', ...args, 'home', name), 'installed ' + id)
     return {args: [...args, 'home'], id, dir, alias, sha256}
 }
+function selection({a, b, c, worker, qualify}) {
+    const at = path => join(work, path)
+    const ambient = {...process.env}
+    for (const name of ['HIRSEL_TOOLCHAIN', 'HIRSEL_OFFLINE', 'HIRSEL_DOWNLOAD_BASE']) delete ambient[name]
+    const run = (argv, env = {}) => {
+        const r = spawnSync(worker, [...qualify, '--prefix', 'prefix', ...argv],
+            {cwd: work, encoding: 'utf8', env: {...ambient, ...env}})
+        return {status: r.status, out: r.stdout, err: r.stderr}
+    }
+    const ok = (argv, env) => {
+        const r = run(argv, env)
+        assert.equal(r.status, 0, argv.join(' ') + ': ' + r.err + r.out)
+        return r.out
+    }
+    const refuse = (status, why, argv, env) => {
+        const r = run(argv, env)
+        assert.equal(r.status, status, argv.join(' ') + ': ' + r.err + r.out)
+        assert.match(r.err, why)
+        assert.equal(r.out, '')
+    }
+    const runs = (version, argv, env) => assert.equal(ok([...argv, '--version'], env), `hirsel ${version}\n`)
+    let sequence = 0
+    const publish = (release) => {
+        const now = Math.floor(Date.now() / 1000)
+        sequence += 1
+        const point = selector => {
+            signed('pointer.json', signer, 'pointer', {schema: 2, sequence, valid_from: now - 60, expires: now + 3600,
+                selector, tag: release.args[2], record_sha256: release.id})
+            return JSON.parse(readFileSync(at('pointer.json'), 'utf8'))
+        }
+        writeFileSync(at('catalog/channels.json'), JSON.stringify({stable: point('stable'), latest: point('latest'), pre: null}))
+    }
+    const generation = release => at(`prefix/toolchains/${release.args[2]}/${host}/${release.sha256}`)
+    const head = () => JSON.parse(readFileSync(at('prefix/.install/default.json'), 'utf8')).record
+    mkdirSync(at('.git'))
+    mkdirSync(at('app/member'), {recursive: true})
+    const manifest = at('app/hirsel.hdata')
+    const unpinned = 'pkg_v1.Package(\n    name: "local/app",\n    version: "1.0.0",\n    min_hirsel: "0.6.0",\n' +
+        '    charge: ChargeV1,\n    sources: [],\n    dependencies: [],\n)\n'
+    const pin = (request, release, record) => unpinned.replace(/\)\n$/,
+        `    toolchain: Some(ToolchainPin(request: "${request}", release: "${release}", record_sha256: "${record}")),\n)\n`)
+    writeFileSync(manifest, unpinned)
+
+    refuse(1, /\+9\.9\.9: release missing/, ['+9.9.9', '--version'])
+    refuse(2, /invalid toolchain selector `nope`/, ['+nope', '--version'])
+    refuse(2, /HIRSEL_TOOLCHAIN.*nope/, ['--version'], {HIRSEL_TOOLCHAIN: 'nope'})
+    refuse(1, /not available offline; run hirsel toolchain install 1\.0\.3/, ['+1.0.3', '--version'], {HIRSEL_OFFLINE: '1'})
+    runs('1.0.2', [], {HIRSEL_TOOLCHAIN: 'record:' + b.id})
+    runs('1.0.1', ['+1.0.1'], {HIRSEL_TOOLCHAIN: '1.0.2'})
+    ok(['-C', 'app', 'env', '--json'], {HOME: at('app'), TMPDIR: at('app')})
+
+    publish(b)
+    ok(['-C', 'app', 'toolchain', 'pin', 'stable'])
+    assert.match(readFileSync(manifest, 'utf8'), new RegExp(`request: "stable"[^]*release: "1\\.0\\.2"[^]*${b.id}`))
+    runs('1.0.2', ['-C', 'app'])
+    runs('1.0.2', ['-C', 'app/member'])
+    runs('1.0.1', ['-C', 'app'], {HIRSEL_TOOLCHAIN: '1.0.1'})
+    runs('1.0.1', [])
+    publish(c)
+    runs('1.0.2', ['-C', 'app'])
+
+    mkdirSync(at('mirror'))
+    writeFileSync(at(`mirror/hirsel-v1.0.3-${host}.tar.gz`), 'corrupt')
+    refuse(1, /archive differs from signed release/, ['toolchain', 'install', '1.0.3'], {HIRSEL_DOWNLOAD_BASE: 'file://' + at('mirror')})
+    refuse(2, /HIRSEL_DOWNLOAD_BASE must be/, ['toolchain', 'install', '1.0.3'], {HIRSEL_DOWNLOAD_BASE: 'http://mirror'})
+    assert(!existsSync(generation(c)))
+    assert.match(ok(['-C', 'app', 'toolchain', 'pin', '--update']), /1\.0\.2 → 1\.0\.3/)
+    assert.match(ok(['-C', 'app', 'toolchain', 'pin', '--update']), /already pins Hirsel 1\.0\.3/)
+    const seen = JSON.parse(ok(['-C', 'app', 'toolchain', 'show', '--json'])).result
+    assert.deepEqual([seen.source, seen.source_path, seen.request, seen.tag, seen.record_sha256, seen.status, seen.root],
+        ['project', manifest, 'stable', 'v1.0.3', c.id, 'missing', null])
+    runs('1.0.3', ['-C', 'app'])
+    assert.equal(head(), a.id)
+
+    const pinned = readFileSync(manifest, 'utf8')
+    refuse(2, /UnsupportedInlineToolchain: v0\.4\.2-pre .*v0\.4\.3-pre/, ['-C', 'app', 'toolchain', 'pin', '0.4.2-pre'])
+    refuse(2, /published selector/, ['-C', 'app', 'toolchain', 'pin', 'record:' + a.id])
+    assert.equal(readFileSync(manifest, 'utf8'), pinned)
+    for (const [status, why, text] of [
+        [2, /app\/hirsel\.hdata: release `1\.0\.2` does not resolve `1\.0\.1`/, pin('1.0.1', '1.0.2', b.id)],
+        [2, /app\/hirsel\.hdata: UnsupportedInlineToolchain/, pin('0.4.2-pre', '0.4.2-pre', b.id)],
+        [1, /app\/hirsel\.hdata: /, pin('1.0.2', '1.0.2', a.id)],
+        [2, /app\/hirsel\.hdata: record_sha256/, pin('1.0.2', '1.0.2', 'short')],
+    ]) {
+        writeFileSync(manifest, text)
+        refuse(status, why, ['-C', 'app', '--version'])
+    }
+    writeFileSync(manifest, pinned)
+
+    const product = at('v1.0.2')
+    refuse(2, /absolute path/, ['-C', 'app', 'toolchain', 'override', 'set', 'v1.0.2'])
+    refuse(1, /was built from 2{40}, expected 1{40}/,
+        ['-C', 'app', 'toolchain', 'override', 'set', product, '--expect-commit', '1'.repeat(40)])
+    refuse(1, /is the Hirsel launcher/, ['-C', 'app', 'toolchain', 'override', 'set', at('prefix/bin/hirsel')])
+    runs('1.0.3', ['-C', 'app'])
+    ok(['-C', 'app', 'toolchain', 'override', 'set', product, '--expect-commit', '2'.repeat(40)])
+    runs('1.0.2', ['-C', 'app/member'])
+    writeFileSync(at('app/member/hirsel.hdata'), pin('1.0.1', '1.0.1', a.id).replace('local/app', 'local/member'))
+    runs('1.0.1', ['-C', 'app/member'])
+    unlinkSync(at('app/member/hirsel.hdata'))
+    renameSync(join(product, 'hirsel'), join(product, 'moved'))
+    refuse(1, /v1\.0\.2\/hirsel does not exist/, ['-C', 'app', '--version'])
+    renameSync(join(product, 'moved'), join(product, 'hirsel'))
+    renameSync(at('app'), at('old'))
+    mkdirSync(at('app'))
+    runs('1.0.1', ['-C', 'app'])
+    rmSync(at('app'), {recursive: true})
+    renameSync(at('old'), at('app'))
+    ok(['-C', 'app', 'toolchain', 'override', 'unset'])
+    runs('1.0.3', ['-C', 'app'])
+    runs('1.0.2', ['+' + product])
+
+    const helper = join(generation(c), 'runtime/helper')
+    chmodSync(helper, 0o700)
+    refuse(1, /changed|permissions|inventory/, ['+1.0.3', '--version'])
+    chmodSync(helper, 0o500)
+    runs('1.0.3', ['+1.0.3'])
+
+    const plan = (status, argv) => {
+        const r = run(['-C', 'app', 'upgrade', '--json', ...argv])
+        assert.equal(r.status, status, r.err + r.out)
+        const doc = JSON.parse(r.out)
+        assert.equal(doc.exit, status)
+        return [doc.contract, doc.outcome.kind, doc.outcome.effect, doc.result?.status, doc.result?.current, doc.result?.selected]
+    }
+    assert.deepEqual(plan(1, ['--check']), ['read', 'Observed', 'none', 'available', '1.0.1', '1.0.3'])
+    assert.deepEqual(plan(0, ['--dry-run']), ['plan', 'Planned', 'none', 'planned', '1.0.1', '1.0.3'])
+    assert.equal(head(), a.id)
+    assert.deepEqual(plan(0, []), ['submit', 'Installed', 'committed', 'upgraded', '1.0.1', '1.0.3'])
+    assert.equal(head(), c.id)
+    assert.deepEqual(plan(0, ['--check']), ['read', 'Observed', 'none', 'current', '1.0.3', '1.0.3'])
+    publish(b)
+    assert.deepEqual(plan(0, []), ['submit', 'Unchanged', 'none', 'ahead', '1.0.3', '1.0.2'])
+    rmSync(generation(c), {recursive: true, force: true})
+    refuse(1, /default generation v1\.0\.3 is missing; run hirsel upgrade/, ['--version'])
+    assert.deepEqual(plan(0, []), ['submit', 'Installed', 'committed', 'recovered', '1.0.3', '1.0.3'])
+    runs('1.0.3', [])
+    assert.deepEqual(plan(0, ['--version', '1.0.1']), ['submit', 'Installed', 'committed', 'downgraded', '1.0.3', '1.0.1'])
+    assert.equal(head(), a.id)
+    assert.match(ok(['toolchain', 'self-update']), /up to date/)
+
+    ok(['+1.0.2', 'toolchain', 'keep'])
+    assert.match(ok(['toolchain', 'gc']), /v1\.0\.2 retained/)
+    ok(['+1.0.2', 'toolchain', 'unkeep'])
+    const held = (mode, file, argv) => spawnSync('flock', [...mode, at('prefix/.install/' + file), worker, ...qualify, '--prefix', 'prefix', ...argv],
+        {cwd: work, encoding: 'utf8', env: ambient})
+    const leased = held(['-s'], 'lease-' + b.sha256, ['toolchain', 'gc'])
+    assert.equal(leased.status, 0, leased.stderr)
+    assert.match(leased.stdout, /v1\.0\.2 retained \(leased\)/)
+    assert(existsSync(generation(b)))
+    const locked = held(['-x'], 'lock', ['+1.0.2', 'toolchain', 'keep'])
+    assert.equal(locked.status, 75, locked.stderr)
+    assert.match(locked.stderr, /busy/)
+    assert.match(ok(['toolchain', 'gc', '--dry-run']), /v1\.0\.2 eligible/)
+    assert(existsSync(generation(b)))
+    assert.match(ok(['toolchain', 'gc']), /v1\.0\.2 collected/)
+    assert(!existsSync(generation(b)) && existsSync(generation(a)) && existsSync(generation(c)))
+    refuse(2, /\+SPEC does not apply/, ['+1.0.2', 'toolchain', 'list'])
+
+    const image = at('prefix/bin/hirsel')
+    const managed = readFileSync(image)
+    unlinkSync(image)
+    writeFileSync(image, 'unmanaged', {mode: 0o500})
+    refuse(1, /not a signed Hirsel release/, ['toolchain', 'self-update'])
+    assert.equal(readFileSync(image, 'utf8'), 'unmanaged')
+    unlinkSync(image)
+    writeFileSync(image, managed, {mode: 0o500})
+
+    publish(b)
+    const writer = spawn(process.execPath, ['-e', `const fs = require('fs'), [file, text] = process.argv.slice(1)
+        for (let n = 1; ; n += 1) { fs.writeFileSync(file + '.next', text.replace('1.0.0', '1.0.' + n)); fs.renameSync(file + '.next', file) }`,
+        manifest, unpinned], {stdio: 'ignore'})
+    try {
+        const start = Date.now()
+        while (readFileSync(manifest, 'utf8') === pinned) assert(Date.now() - start < 30000)
+        refuse(75, /changed during resolution/, ['-C', 'app', 'toolchain', 'pin', 'stable'])
+    } finally {
+        writer.kill()
+    }
+    assert.doesNotMatch(readFileSync(manifest, 'utf8'), /ToolchainPin/)
+}
+function setup({a, b, c, worker, qualify}) {
+    const at = path => join(work, path)
+    const env = {...process.env, HOME: at('tools'), PATH: at('none')}
+    for (const name of ['HIRSEL_TOOLCHAIN', 'HIRSEL_OFFLINE', 'HIRSEL_DOWNLOAD_BASE']) delete env[name]
+    const run = (home, argv, extra = {}, input = '') => spawnSync(worker, [...qualify, '--prefix', home, ...argv],
+        {cwd: work, encoding: 'utf8', env: {...env, ...extra}, input})
+    const job = (status, argv, extra, input, home = 'job') => {
+        const r = run(home, [...argv, '--json'], extra, input)
+        assert.equal(r.status, status, argv.join(' ') + ': ' + r.stderr + r.stdout)
+        const doc = JSON.parse(r.stdout)
+        assert.equal(doc.exit, status)
+        return doc
+    }
+    const refused = (status, field, argv, extra, input) => {
+        const doc = job(status, argv, extra, input)
+        assert.equal(doc.error.field, field, JSON.stringify(doc))
+        return doc.error
+    }
+    const resolve = ['toolchain', 'setup', 'resolve']
+    const install = release => ['toolchain', 'setup', 'install', '--record', release.id]
+    const root = release => at(`job/toolchains/${release.args[2]}/${host}/${release.sha256}`)
+    const archive = release => `hirsel-${release.args[2]}-${host}.tar.gz`
+    mkdirSync(at('repo/inner'), {recursive: true})
+    mkdirSync(at('tools'))
+    const pin = release => `pkg_v1.Package(\n    name: "local/repo",\n    version: "1.0.0",\n    min_hirsel: "0.6.0",\n    charge: ChargeV1,\n    sources: [],\n    dependencies: [],\n    toolchain: Some(ToolchainPin(request: "stable", release: "${release.args[2].slice(1)}", record_sha256: "${release.id}")),\n)\n`
+    writeFileSync(at('repo/hirsel.hdata'), pin(a))
+
+    refused(2, 'toolchain', ['-C', 'repo/inner', ...resolve, '--checkout-root', at('repo/inner')])
+    refused(2, 'checkout-root', ['-C', 'repo', ...resolve, '--checkout-root', at('repo/inner')])
+    refused(2, 'targets', ['-C', 'repo', ...resolve, '--targets', host + ',wasm32-none'])
+    assert(!existsSync(at('job')))
+    const pinned = job(0, ['-C', 'repo/inner', ...resolve, '--checkout-root', at('repo')], {HIRSEL_TOOLCHAIN: '1.0.3'}).result
+    assert.deepEqual([pinned.source, pinned.tag, pinned.record_sha256, pinned.pin.path, pinned.installed, pinned.root],
+        ['project', 'v1.0.1', a.id, at('repo/hirsel.hdata'), false, root(a)])
+    const chosen = job(0, ['-C', 'repo', ...resolve, '--version', 'latest']).result
+    assert.deepEqual([chosen.source, chosen.request, chosen.record_sha256, chosen.pin.record_sha256], ['argument', 'latest', b.id, a.id])
+    assert(!existsSync(at('job/toolchains')))
+
+    refused(1, undefined, install(c))
+    refused(2, 'targets', [...install(b), '--targets', 'wasm32-none'])
+    refused(1, 'checksum', [...install(b), '--checksum', a.sha256])
+    refused(1, 'archive', [...install(b), '--archive', 'tampered'])
+    assert(!existsSync(at('job/.install/archives')))
+    const attested = [...install(b), '--verify', 'signature+attestation']
+    refused(2, 'verify', attested)
+    writeFileSync(at('gh.c'), `#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+    char line[4096], path[4096];
+    if (chdir(getenv("HOME")) != 0) return 3;
+    FILE *out = fopen("call", "w");
+    for (int i = 1; i < argc; i++) fprintf(out, "%s\\n", argv[i]);
+    fprintf(out, "token=%s\\n", getenv("SECRET") ? "leaked" : "absent");
+    snprintf(path, sizeof path, "%s", argv[5]);
+    FILE *in = fopen(path, "r");
+    if (!in || !fgets(line, sizeof line, in)) return 4;
+    fprintf(out, "%s", line);
+    fclose(out);
+    return strstr(line, "accepted") ? 0 : 1;
+}
+`)
+    execFileSync('clang-21', ['-Wall', '-Wextra', '-Werror', at('gh.c'), '-o', at('tools/gh')])
+    const hosted = {PATH: at('none') + ':' + at('tools'), SECRET: 'fixture'}
+    refused(2, 'verify', attested, {...hosted, HIRSEL_OFFLINE: '1'})
+    assert.match(refused(1, 'verify', attested, hosted).message, /GitHub lists none/)
+    const page = at(`assets/${archive(b)}.attestation.json`)
+    writeFileSync(page, JSON.stringify({attestations: [{bundle: {verdict: 'other'}}]}))
+    refused(1, 'verify', attested, hosted)
+    refused(2, 'verify', attested, hosted, 'two words')
+    assert(!existsSync(root(b)))
+    writeFileSync(page, JSON.stringify({attestations: [{bundle: {verdict: 'accepted'}, bundle_url: null}]}))
+    const done = job(0, [...attested, '--checksum', b.sha256, '--export-archive', 'exported'], hosted, 'fixture-token\n')
+    assert.deepEqual([done.outcome.kind, done.outcome.effect, done.result.installed, done.result.root], ['Installed', 'committed', true, root(b)])
+    const call = readFileSync(at('tools/call'), 'utf8').split('\n')
+    assert.match(call[4], /\/bundle-[0-9a-f]{64}\.jsonl$/)
+    assert(!existsSync(call[4]))
+    assert.deepEqual([...call.slice(0, 4), ...call.slice(5)], ['attestation', 'verify', at('job/.install/archives/' + b.sha256), '--bundle',
+        '--hostname', 'github.com', '--repo', 'hirsel-lang/hirsel',
+        '--signer-workflow', 'hirsel-lang/hirsel/.github/workflows/release.yml', '--source-ref', 'refs/tags/v1.0.2',
+        '--source-digest', '2'.repeat(40), 'token=absent', '{"verdict":"accepted"}', ''])
+    assert.equal(digest(readFileSync(at('exported'))), b.sha256)
+    refused(2, 'export-archive', [...install(b), '--export-archive', 'exported'])
+    assert.equal(digest(readFileSync(at('exported'))), b.sha256)
+    const again = job(0, install(b))
+    assert.deepEqual([again.outcome.kind, again.outcome.effect, again.result.reused], ['Unchanged', 'none', 'installed'])
+    refused(1, 'archive', [...install(b), '--archive', 'tampered'])
+    assert.match(run('job', ['toolchain', 'gc']).stdout, /v1\.0\.2 retained/)
+    assert(existsSync(root(b)))
+
+    const offline = {HIRSEL_OFFLINE: '1'}
+    assert.equal(job(1, [...resolve, '--version', '1.0.3'], offline, '', 'seed').error.code, 'release_missing')
+    const seeded = job(0, [...resolve, '--version', '1.0.3', '--catalog', 'catalog'], offline, '', 'seed').result
+    assert.equal(seeded.record_sha256, c.id)
+    assert.equal(job(1, install(c), offline, '', 'seed').error.code, 'release_missing')
+    assert.equal(job(0, [...install(c), '--archive', archive(c)], offline, '', 'seed').result.reused, 'archive')
+    const started = run('seed', ['--version'], {...offline, HIRSEL_TOOLCHAIN: 'record:' + c.id})
+    assert.equal(started.stdout, 'hirsel 1.0.3\n', started.stderr)
+}
 try {
     if (online) {
         execFileSync('openssl', ['req','-x509','-newkey','ed25519','-nodes','-days','1','-subj','/CN=mirror',
@@ -165,8 +447,10 @@ try {
     }
     mkdirSync(join(work, 'home'), {mode: 0o700})
     mkdirSync(join(work, 'catalog/tags'), {recursive: true})
+    mkdirSync(join(work, 'catalog/records'))
     signed('catalog/keys.json', root, 'keys', {schema: 2, sequence: 1,
-        keys: [{role: 'record', scope: 'stable', public_key: raw(signer).toString('base64')}]})
+        keys: [['record', 'stable'], ['pointer', 'channel-and-series']].map(([role, scope]) =>
+            ({role, scope, public_key: raw(signer).toString('base64')}))})
     const a = release(1), b = release(2), c = release(3)
     if (programs) {
         const bin = programs
@@ -241,6 +525,8 @@ try {
         assert.equal(launch('+1.0.1','--version'), 'hirsel 1.0.1\n')
         launch('toolchain','rollback')
         assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        selection({a, b, c, worker, qualify})
+        setup({a, b, c, worker, qualify})
         const remove = ['--as-worker','uninstall','--quiesced','--prefix','prefix']
         const leasePath = join(work, 'prefix/.install/lease-' + a.sha256)
         const busy = spawnSync('flock', ['-s', leasePath, worker, ...qualify, ...remove], {cwd:work})
@@ -258,6 +544,7 @@ try {
         unlinkSync(join(work, 'prefix/my-file'))
         ok(install('v1.0.1','prefix'))
         assert.equal(launch('--version'), 'hirsel 1.0.1\n')
+        console.log('PASS launcher selection, pins, overrides, upgrade, retention, automation setup and refusals')
         console.log('PASS signed launcher install, fault recovery, trust isolation, rollback, leased uninstall and reinstall')
     }
     const heads = () => JSON.parse(readFileSync(join(work, 'home/.install/default.json')))

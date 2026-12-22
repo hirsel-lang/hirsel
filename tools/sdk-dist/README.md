@@ -77,9 +77,9 @@ Use `--dry-run` to print the proposed installation or `--check` to check the
 active record. Stop users of the prefix before running `prune --quiesced`
 or `uninstall --quiesced`.
 
-The launcher accepts `+VERSION` before compiler arguments. Use
-`toolchain show`, `toolchain activate VERSION`, `toolchain rollback` and
-`toolchain gc VERSION` to manage installed generations.
+The launcher accepts `+SPEC` before compiler arguments. The
+[CLI specification](../../docs/spec/cli.md#toolchain-selection) covers
+selection order, the `toolchain` commands and `upgrade`.
 
 Only `fault-worker` accepts a qualification root and mirror directories.
 Invoke `qualify ROOT GRANTS CATALOG ASSETS --` followed by launcher arguments,

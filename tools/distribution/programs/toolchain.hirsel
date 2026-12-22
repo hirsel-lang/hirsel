@@ -1,0 +1,2170 @@
+type Manager {
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    fixture: Option[Qualification],
+    authority: dist.catalog.Authority,
+    name: String,
+    cwd: String,
+    entered: bool,
+    spec: Option[String],
+    offline: bool,
+}
+
+type Stop {
+    exit: render.Exit,
+    code: String,
+    field: Option[String],
+    why: String,
+    effect: String,
+    next: List[String],
+}
+
+type Chosen {
+    release: dist.catalog.Release,
+    pointer: Option[(String, ChannelCache)],
+}
+
+const MANIFEST_LIMIT: u64 = 4194304
+
+fn halted(exit: render.Exit, code: String, why: String) -> Stop {
+    Stop(
+        exit: clone(exit),
+        code: clone(code),
+        field: None,
+        why: clone(why),
+        effect: "none",
+        next: [],
+    )
+}
+
+fn invalid(field: String, why: String) -> Stop {
+    let mut stop = halted(Class(Invalid()), "invalid_input", why)
+    stop.field = Some(clone(field))
+    take stop
+}
+
+fn refused(code: String, why: String) -> Stop {
+    halted(Class(Negative()), code, why)
+}
+
+/// Contention and filesystem failures may be retried. Every other manager failure is a refusal.
+fn stopped(why: String) -> Stop {
+    if string.contains(why, "busy") {
+        halted(Class(Blocked()), "busy", why)
+    } else if string.starts_with(why, "HTTP ") || string.starts_with(why, "cannot fetch ") {
+        halted(Class(Blocked()), "network", why)
+    } else if string.starts_with(why, "cannot ") {
+        halted(Class(Blocked()), "filesystem", why)
+    } else {
+        refused("integrity_failure", why)
+    }
+}
+
+fn catalog_stop(why: client.release_download.Refusal) -> Stop {
+    let text = refusal_text(why)
+    match why {
+        InvalidInput => invalid("toolchain", text),
+        Integrity(_) => refused("integrity_failure", text),
+        ReleaseMissing => refused("release_missing", text),
+        UnsupportedHost => refused("unsupported_host", text),
+        Filesystem(_) => halted(Class(Blocked()), "filesystem", text),
+        _ => halted(Class(Blocked()), "network", text),
+    }
+}
+
+fn transaction_stop(f: std.failure.Failure[dist.archive.Problem]) -> Stop {
+    let why = dist.archive.describe(f)
+    let effect = std.failure.effect_name(f.effect)
+    let mut stop = if string.contains(f.primary.message, "busy") {
+        halted(Class(Blocked()), "busy", why)
+    } else if effect != "none"
+        || option.is_some(f.primary.replacement)
+        || string.starts_with(f.primary.message, "cannot ") {
+        halted(Class(Blocked()), "filesystem", why)
+    } else {
+        stopped(why)
+    }
+    stop.effect = take effect
+    take stop
+}
+
+fn said(text: String) -> render.Output {
+    render.Output(status: 0, out: "\(text)\n", err: "")
+}
+
+fn plain(tag: dist.catalog.Tag) -> String {
+    clone(string.slice(tag.canonical, 1, string.byte_len(tag.canonical)))
+}
+
+fn below_root(path: String) -> String {
+    match string.strip_prefix(path, "/") {
+        Some(rest) => clone(rest),
+        None => clone(path),
+    }
+}
+
+fn generation_path(release: dist.catalog.Release) -> String {
+    "toolchains/\(release.tag.canonical)/\(release.host)/\(dist.catalog.hex32(release.archive))"
+}
+
+fn state_of(home: Dir) -> Result[Dir, Stop] waits {
+    Ok(host.open_dir(home, ".install") ?=> |_| stopped("cannot open manager state"))
+}
+
+fn exists(d: Dir, path: String) -> Result[bool, Stop] waits {
+    match host.stat(d, path) {
+        Ok(_) => Ok(true),
+        Error(NotFound) => Ok(false),
+        Error(_) => Error(stopped("cannot inspect \(path)")),
+    }
+}
+
+/// The managed home, or None before its first install.
+fn opened(m: Manager) -> Result[Option[(Dir, String)], Stop] waits {
+    let (base, rel) = path_under(m.d, m.root, m.name) ?=> |why| invalid("prefix", why)
+    if !exists(base, rel)? {
+        return Ok(None)
+    }
+    let (home, prefix) = open_prefix(m.d, m.root, m.name, false) ?=> |why| stopped(why)
+    if !exists(home, ".install")? {
+        return Ok(None)
+    }
+    Ok(Some((home, take prefix)))
+}
+
+fn created(m: Manager) -> Result[(Dir, String), Stop] waits {
+    let (home, prefix) = open_prefix(m.d, m.root, m.name, true) ?=> |why| stopped(why)
+    if let Error(f) = dist.archive.initialize(home, prefix, "", m.random) {
+        if f.primary.message == "unowned nonempty prefix" {
+            return Error(refused("unowned_prefix", "\(prefix) is not a Hirsel installation"))
+        }
+        return Error(transaction_stop(f))
+    }
+    Ok((home, take prefix))
+}
+
+fn owned(m: Manager) -> Result[(Dir, String), Stop] waits {
+    match opened(m)? {
+        Some((home, prefix)) => Ok((home, clone(prefix))),
+        None => {
+            let mut stop = refused("unowned_prefix", "\(m.name) is not a Hirsel installation")
+            stop.next = ["curl -fsSL https://hirsel.ai/install.sh | sh"]
+            Error(take stop)
+        },
+    }
+}
+
+fn site(
+    m: Manager,
+    state: Option[Dir],
+    dir: String,
+    bindings: bool,
+) -> Result[toolchain_selection.Site, String] waits {
+    let mut bound: Option[toolchain_selection.Wanted] = None
+    if let Some(records) = state {
+        if bindings && dir != "/" {
+            let file = toolchain_selection.binding_name(dir)
+            if let Some(
+                take raw,
+            ) = pkg_resolve.dep_read_optional(records, map.new(), file, 65536)? {
+                let text = string.from_utf8(take raw) ?=> |_| "\(dir): invalid private override"
+                let b = toolchain_selection.read_binding(text) ?=> |why| "\(dir): \(why)"
+                let meta = host.stat(m.root, below_root(dir)) ?=> |_| "cannot inspect \(dir)"
+                if b.directory == dir && b.inode == meta.inode {
+                    bound = Some(Local(path: clone(b.path), commit: clone(b.commit)))
+                }
+            }
+        }
+    }
+    let manifest = if bound == None {
+        pkg_resolve.dep_read_optional(
+            m.root,
+            map.new(),
+            below_root(toolchain_selection.child_path(dir, "hirsel.hdata")),
+            MANIFEST_LIMIT,
+        )?
+    } else {
+        None
+    }
+    let boundary = match host.stat(
+        m.root,
+        below_root(toolchain_selection.child_path(dir, ".git")),
+    ) {
+        Ok(_) => true,
+        Error(NotFound) => false,
+        Error(_) => return Error("cannot inspect \(dir)"),
+    }
+    Ok(toolchain_selection.Site(bound: take bound, manifest: take manifest, boundary: boundary))
+}
+
+fn choose(
+    m: Manager,
+    home: Option[(Dir, String)],
+) -> Result[toolchain_selection.Winner, Stop] waits {
+    let mut state: Option[Dir] = None
+    let mut default: Option[String] = None
+    if let Some((dir, _)) = home {
+        state = Some(state_of(dir)?)
+        default = dist.archive.manager_head(dir, false) ?=> |why| stopped(why)
+    }
+    let environment = prepared_run.manager_variable(m.d, 16) ?=> |why| invalid("toolchain", why)
+    let winner = toolchain_selection.discover(
+        m.spec,
+        environment,
+        m.cwd,
+        default,
+        scoped fn(dir: String, bindings: bool) -> Result[toolchain_selection.Site, String] waits {
+            site(m, state, dir, bindings)
+        },
+    )
+    match winner {
+        Ok(take found) => Ok(take found),
+        Error(why) => if string.starts_with(why, "no default ") {
+            Error(refused("toolchain_missing", why))
+        } else if string.starts_with(why, "cannot ") {
+            Error(stopped(why))
+        } else {
+            Error(invalid("toolchain", why))
+        },
+    }
+}
+
+fn request_name(wanted: toolchain_selection.Wanted) -> String {
+    match wanted {
+        Published(text) => clone(text),
+        Record(id) => "record:\(id)",
+        Pinned(pin) => clone(pin.request),
+        Local(path: path, commit: _) => clone(path),
+    }
+}
+
+/// Name the source that chose a failing toolchain.
+fn blame(m: Manager, winner: toolchain_selection.Winner, cause: Stop) -> Stop {
+    let place = match winner.path {
+        Some(path) => clone(path),
+        None => match winner.source {
+            "argument" => "+\(option.unwrap_or(clone(m.spec), ""))",
+            "environment" => "HIRSEL_TOOLCHAIN",
+            _ => "default toolchain",
+        },
+    }
+    let mut stop = clone(cause)
+    stop.why = "\(place): \(cause.why)"
+    take stop
+}
+
+fn floor_tag() -> dist.catalog.Tag {
+    let raw = string.from_utf8(dist.program.toolchain_floor())
+    let text = result.unwrap(raw)
+    let name = match string.strip_suffix(text, "\n") {
+        Some(line) => clone(line),
+        None => clone(text),
+    }
+    option.unwrap(dist.catalog.parse_tag(name))
+}
+
+fn check_floor(tag: dist.catalog.Tag) -> Result[(), Stop] {
+    let floor = floor_tag()
+    if result.is_err(dist.catalog.check_pin_floor(tag, floor)) {
+        return Error(halted(
+            Class(Invalid()),
+            "unsupported_inline_toolchain", "UnsupportedInlineToolchain: \(tag.canonical) is older than \(floor.canonical), the first release that accepts a project pin",
+        ))
+    }
+    Ok(())
+}
+
+fn query_for(wanted: toolchain_selection.Wanted) -> Result[Query, Stop] {
+    match wanted {
+        Local(..) => Error(invalid("toolchain", "expected a published release")),
+        Record(id) => match dist.catalog.parse_hex32(id) {
+            Some(digest) => Ok(Decision(digest)),
+            None => Error(invalid("toolchain", "invalid release record")),
+        },
+        Pinned(pin) => {
+            let Some(tag) = dist.catalog.parse_tag(pin.release) else {
+                return Error(invalid("toolchain", "invalid pinned release"))
+            }
+            check_floor(tag)?
+            Ok(Tagged(
+                tag: clone(tag),
+                record: dist.catalog.parse_hex32(pin.record),
+                selector: Some(
+                    dist.catalog.parse_selector(pin.request) ?=> |why| catalog_stop(why),
+                ),
+            ))
+        },
+        Published(text) => {
+            let selector = dist.catalog.parse_selector(text) ?=> |why| catalog_stop(why)
+            match selector {
+                ExactSel(tag) => Ok(Tagged(tag: clone(tag), record: None, selector: None)),
+                _ => Ok(Pointer(dist.catalog.selector_name(selector))),
+            }
+        },
+    }
+}
+
+fn decide(
+    m: Manager,
+    home: Option[(Dir, String)],
+    wanted: toolchain_selection.Wanted,
+    offline: bool,
+) -> Result[Chosen, Stop] waits {
+    decide_from(m, home, wanted, offline, catalog_of(m.fixture), false)
+}
+
+fn decide_from(
+    m: Manager,
+    home: Option[(Dir, String)],
+    wanted: toolchain_selection.Wanted,
+    offline: bool,
+    catalog: Option[Dir],
+    refresh: bool,
+) -> Result[Chosen, Stop] waits {
+    let query = query_for(wanted)?
+    let mut state: Option[Dir] = None
+    if let Some((dir, _)) = home {
+        let records = state_of(dir)?
+        if let Record(id) = wanted {
+            if exists(records, "record-\(id).tag")? {
+                let release = retained(dir, m.authority, id) ?=> |why| stopped(why)
+                return Ok(Chosen(release: take release, pointer: None))
+            }
+        }
+        state = Some(records)
+    }
+    match lookup_release(m.clock, m.random, m.authority, query, catalog, state, offline, refresh) {
+        Ok(
+            (take release, take pointer),
+        ) => Ok(Chosen(release: take release, pointer: take pointer)),
+        Error(ReleaseMissing) if offline => Error(offline_miss(m, wanted)),
+        Error(why) => Error(catalog_stop(why)),
+    }
+}
+
+fn offline_miss(m: Manager, wanted: toolchain_selection.Wanted) -> Stop {
+    let spec = match wanted {
+        Pinned(pin) => "record:\(pin.record)",
+        _ => request_name(wanted),
+    }
+    let named = match wanted {
+        Pinned(pin) => "v\(pin.release)",
+        _ => clone(spec),
+    }
+    let mut stop = refused(
+        "release_missing", "\(named) for \(m.authority.host) is not available offline; run hirsel toolchain install \(spec)",
+    )
+    stop.next = ["hirsel toolchain install \(spec)"]
+    take stop
+}
+
+fn asset_origin(m: Manager) -> Result[Option[String], Stop] waits {
+    let base = prepared_run.manager_variable(m.d, 17) ?=> |why| invalid("HIRSEL_DOWNLOAD_BASE", why)
+    let Some(text) = base else {
+        return Ok(None)
+    }
+    if !(string.starts_with(text, "https://") || string.starts_with(text, "file:///"))
+        || string.contains(text, "?")
+        || string.contains(text, "#") {
+        return Error(invalid(
+            "HIRSEL_DOWNLOAD_BASE",
+            "HIRSEL_DOWNLOAD_BASE must be an HTTPS or absolute file URL",
+        ))
+    }
+    match string.strip_suffix(text, "/") {
+        Some(short) => Ok(Some(clone(short))),
+        None => Ok(Some(clone(text))),
+    }
+}
+
+fn remember(home: Dir, m: Manager, chosen: Chosen) -> Result[(), Stop] waits {
+    let id = dist.catalog.hex32(chosen.release.record)
+    let state = state_of(home)?
+    if !option.is_some(chosen.pointer) && exists(state, "record-\(id).tag")? {
+        return Ok(())
+    }
+    dist.archive.locked(
+        home,
+        scoped fn(records: Dir) -> Result[(), String] waits {
+            dist.catalog.retain_release(records, m.authority, chosen.release)?
+            if let Some((slot, cached)) = chosen.pointer {
+                remember_channel(records, slot, cached)?
+            }
+            Ok(())
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(())
+}
+
+/// Make the chosen generation present. True when it was installed now.
+fn ensure(
+    m: Manager,
+    home: Dir,
+    prefix: String,
+    chosen: Chosen,
+    wanted: toolchain_selection.Wanted,
+    offline: bool,
+) -> Result[bool, Stop] waits {
+    let release = view chosen.release
+    let fresh = !exists(home, generation_path(release))?
+    if fresh {
+        let cached = ".install/archives/\(dist.catalog.hex32(release.archive))"
+        let raw = if exists(home, cached)? {
+            pkg_resolve.dep_read_regular(home, map.new(), cached, release.size)
+                ?=> |why| stopped(why)
+        } else {
+            if offline {
+                return Error(offline_miss(m, wanted))
+            }
+            archive_bytes(m.d, m.root, m.clock, m.random, m.fixture, asset_origin(m)?, release)
+                ?=> |why| stopped(why)
+        }
+        admit_release(home, prefix, m.authority, release, raw, dist.archive.proceed)
+            ?=> |why| stopped(why)
+    }
+    remember(home, m, chosen)?
+    Ok(fresh)
+}
+
+fn image_matches(root: Dir, path: String, other: String) -> bool waits {
+    let Ok(a) = host.stat(root, below_root(path)) else {
+        return false
+    }
+    let Ok(b) = host.stat(root, below_root(other)) else {
+        return false
+    }
+    if a.inode == b.inode && a.size == b.size {
+        return true
+    }
+    if a.size != b.size || a.size > 67108864 {
+        return false
+    }
+    let mut left: Bytes = []
+    let mut right: Bytes = []
+    result.is_ok(std.file.read_bounded(root, mut left, below_root(path), a.size))
+        && result.is_ok(std.file.read_bounded(root, mut right, below_root(other), b.size))
+        && left == right
+}
+
+/// The physical executable and recorded commit of an absolute local product or bare executable.
+fn local_image(
+    m: Manager,
+    path: String,
+    expected: Option[String],
+) -> Result[(String, Option[String]), Stop] waits {
+    let product = prepared_run.physical_dir(m.d, path)
+    let image = match product {
+        Ok(dir) => toolchain_selection.child_path(dir, "hirsel"),
+        Error(_) => {
+            let (parent, leaf) = option.unwrap(string.rsplit_once(path, "/"))
+            let dir = prepared_run.physical_dir(
+                m.d,
+                if string.is_empty(parent) {
+                    "/"
+                } else {
+                    parent
+                },
+            )
+                ?=> |_| refused("toolchain_missing", "\(path) does not exist")
+            toolchain_selection.child_path(dir, leaf)
+        },
+    }
+    let meta = host.stat(m.root, below_root(image))
+        ?=> |_| refused("toolchain_missing", "\(image) does not exist")
+    let File = meta.kind else {
+        return Error(refused("toolchain_missing", "\(image) is not a regular executable"))
+    }
+    let own = generation_platform.image() ?=> |_| stopped("cannot locate launcher")
+    let launcher = string.from_utf8(take own) ?=> |_| stopped("invalid launcher path")
+    let installed = match opened(m)? {
+        Some((_, prefix)) => image_matches(m.root, image, "\(prefix)/bin/hirsel"),
+        None => false,
+    }
+    if installed || image_matches(m.root, image, launcher) {
+        return Error(refused(
+            "recursive_launcher", "\(image) is the Hirsel launcher, not a compiler",
+        ))
+    }
+    let mut commit: Option[String] = None
+    if let Ok(dir) = product {
+        let record = pkg_resolve.dep_read_optional(
+            m.root,
+            map.new(),
+            below_root(toolchain_selection.child_path(dir, "hirsel-build.json")),
+            1048576,
+        )
+            ?=> |why| stopped(why)
+        if let Some(raw) = record {
+            commit = build_commit(m, raw, image, expected != None)?
+        }
+    }
+    if let Some(oid) = expected {
+        if result.is_err(product) {
+            return Error(refused("commit_mismatch", "a bare executable cannot attest a commit"))
+        }
+        if commit != Some(clone(oid)) {
+            return Error(refused(
+                "commit_mismatch", "\(path) was built from \(option.unwrap_or(clone(commit), "an unknown commit")), expected \(oid)",
+            ))
+        }
+    }
+    Ok((take image, take commit))
+}
+
+fn build_commit(
+    m: Manager,
+    raw: Bytes,
+    image: String,
+    verify: bool,
+) -> Result[Option[String], Stop] waits {
+    let text = string.from_utf8(clone(raw)) ?=> |_| stopped("invalid build identity")
+    region r {
+        let doc = std.json.parse(r, take text) ?=> |_| stopped("invalid build identity")
+        let Ok(commit) = std.json.text_field(doc, "commit") else {
+            return Ok(None)
+        }
+        if verify {
+            let digest = std.json.text_field(doc, "hirsel_sha256")
+                ?=> |_| stopped("invalid build identity")
+            let data = pkg_resolve.dep_read_regular(
+                m.root,
+                map.new(),
+                below_root(image),
+                1073741824,
+            )
+                ?=> |why| stopped(why)
+            if std.sha256.hex(data) != digest {
+                return Error(refused("commit_mismatch", "\(image) differs from its build record"))
+            }
+        }
+        Ok(Some(take commit))
+    }
+}
+
+fn launch_compiler(
+    m: Manager,
+    commands: List[table.Command],
+    words: List[String],
+) -> Result[(), Stop] waits {
+    let current = opened(m)?
+    let winner = choose(m, current)?
+    if let Local(path: path, commit: commit) = winner.wanted {
+        let (image, _) = local_image(m, path, commit) ?=> |why| blame(m, winner, why)
+        enter(m) ?=> |why| stopped(why)
+        prepared_run.launch_path(m.d, image, words)
+            ?=> |why| blame(m, winner, refused("launch_failed", why))
+        return Ok(())
+    }
+    let offline = m.offline || toolchain_selection.offline(commands, words)
+    let chosen = decide(m, current, winner.wanted, offline) ?=> |why| blame(m, winner, why)
+    let (home, prefix) = match current {
+        Some((dir, name)) => (dir, clone(name)),
+        None => created(m)?,
+    }
+    let default = winner.source == "default"
+    if default && !exists(home, generation_path(chosen.release))? {
+        return Error(refused(
+            "toolchain_missing", "default generation \(chosen.release.tag.canonical) is missing; run hirsel upgrade",
+        ))
+    }
+    let _ = ensure(m, home, prefix, chosen, winner.wanted, offline) ?=> |why| blame(m, winner, why)
+    let id = dist.catalog.hex32(chosen.release.record)
+    dist.archive.run_generation(
+        home,
+        prefix,
+        archive_release(chosen.release),
+        default,
+        scoped fn() -> Result[(), String] waits {
+            let _ = retained(home, m.authority, id)?
+            Ok(())
+        },
+        installed_access,
+        scoped fn(dir: Dir, image: Bytes, mut lease: HostFile) -> Result[(), String] waits {
+            let _ = generation_platform.file(mut lease) ?=> |_| "cannot inspect lease"
+            generation_platform.inherit(mut lease) ?=> |_| "cannot inherit lease"
+            enter(m)?
+            prepared_run.launch_release(dir, image, words)
+        },
+    )
+        ?=> |why| blame(m, winner, stopped(why))
+    Ok(())
+}
+
+fn enter(m: Manager) -> Result[(), String] waits {
+    if m.entered {
+        prepared_run.enter_dir(m.d, m.cwd)?
+    }
+    Ok(())
+}
+
+/// Resolve and install one published spec. True when it was installed now.
+fn install_spec(
+    m: Manager,
+    spec: String,
+    offline: bool,
+) -> Result[(Dir, String, Chosen, bool), Stop] waits {
+    let wanted = toolchain_selection.explicit(spec) ?=> |why| invalid("arguments", why)
+    if let Local(..) = wanted {
+        return Error(invalid(
+            "arguments",
+            "a local path cannot be installed; use hirsel toolchain override set PATH",
+        ))
+    }
+    let current = opened(m)?
+    let chosen = decide_from(m, current, wanted, offline, catalog_of(m.fixture), true)?
+    let (home, prefix) = created(m)?
+    let fresh = ensure(m, home, prefix, chosen, wanted, offline)?
+    Ok((home, take prefix, take chosen, fresh))
+}
+
+fn select_default(m: Manager, spec: String, offline: bool) -> Result[render.Output, Stop] waits {
+    let (home, prefix, chosen, _) = install_spec(m, spec, offline)?
+    let before = dist.archive.manager_head(home, false) ?=> |why| stopped(why)
+    let effect = activate_release(
+        home,
+        prefix,
+        m.authority,
+        chosen.release,
+        before,
+        None,
+        dist.archive.proceed,
+    )
+        ?=> |f| transaction_stop(f)
+    match effect {
+        Activated
+            | AlreadyActive => Ok(said(
+            "Default toolchain is Hirsel \(plain(chosen.release.tag)).",
+        )),
+        other => Error(stopped(selection_message(
+            other,
+            dist.catalog.hex32(chosen.release.record),
+        ))),
+    }
+}
+
+fn write_pin(
+    m: Manager,
+    spec: Option[String],
+    update: bool,
+    offline: bool,
+) -> Result[render.Output, Stop] waits {
+    if update == option.is_some(spec) {
+        return Error(invalid("arguments", "toolchain pin requires either SPEC or --update"))
+    }
+    let owner = toolchain_selection.pin_owner(
+        m.cwd,
+        scoped fn(dir: String, bindings: bool) -> Result[toolchain_selection.Site, String] waits {
+            site(m, None, dir, bindings)
+        },
+    )
+        ?=> |why| if string.starts_with(why, "cannot ") {
+            stopped(why)
+        } else {
+            invalid("project", why)
+        }
+    let path = toolchain_selection.child_path(owner, "hirsel.hdata")
+    let rel = below_root(path)
+    let before = pkg_resolve.dep_read_regular(m.root, map.new(), rel, MANIFEST_LIMIT)
+        ?=> |why| stopped(why)
+    let (
+        _,
+        prior,
+    ) = toolchain_selection.manifest_pin(before) ?=> |why| invalid("project", "\(path): \(why)")
+    let request = match spec {
+        Some(text) => clone(text),
+        None => match prior {
+            Some(pin) => clone(pin.request),
+            None => return Error(invalid("project", "\(path) has no toolchain pin")),
+        },
+    }
+    if !toolchain_selection.published(request) {
+        return Error(invalid("arguments", "a pin requires a published selector, not `\(request)`"))
+    }
+    let wanted: toolchain_selection.Wanted = Published(clone(request))
+    if let Tagged(tag: tag, record: _, selector: _) = query_for(wanted)? {
+        check_floor(tag)?
+    }
+    let chosen = decide_from(m, opened(m)?, wanted, offline, catalog_of(m.fixture), true)?
+    check_floor(chosen.release.tag)?
+    let next = toolchain_selection.Pin(
+        request: take request,
+        release: plain(chosen.release.tag),
+        record: dist.catalog.hex32(chosen.release.record),
+    )
+    if prior == Some(clone(next)) {
+        return Ok(said("\(path) already pins Hirsel \(next.release)."))
+    }
+    let (home, _) = created(m)?
+    remember(home, m, chosen)?
+    let edited = toolchain_selection.set_pin(before, next) ?=> |why| invalid("project", why)
+    let now = pkg_resolve.dep_read_regular(m.root, map.new(), rel, MANIFEST_LIMIT)
+        ?=> |why| stopped(why)
+    if now != before {
+        return Error(halted(
+            Class(Blocked()),
+            "busy", "\(path) changed during resolution; run the command again",
+        ))
+    }
+    pkg_resolve.replace_rel(m.root, rel, edited) ?=> |_| stopped("cannot replace \(path)")
+    Ok(said(
+        match prior {
+            Some(pin) => "\(path): Hirsel \(pin.release) → \(next.release)",
+            None => "\(path) now pins Hirsel \(next.release).",
+        },
+    ))
+}
+
+type Shown {
+    source: String,
+    path: Option[String],
+    request: String,
+    kind: String,
+    status: String,
+    tag: Option[String],
+    commit: Option[String],
+    record: Option[String],
+    archive: Option[String],
+    root: Option[String],
+    launcher: Option[String],
+}
+
+fn launcher_version(m: Manager, home: Dir) -> Result[Option[dist.catalog.Release], Stop] waits {
+    let Some(digest) = (dist.archive.installed_launcher(home) ?=> |why| stopped(why)) else {
+        return Ok(None)
+    }
+    let mut found: Option[dist.catalog.Release] = None
+    for id in (dist.archive.retained_records(home) ?=> |why| stopped(why)) {
+        let release = retained(home, m.authority, id) ?=> |why| stopped(why)
+        if let Some((_, hash)) = release.launcher_asset {
+            let newer = match found {
+                Some(prior) => dist.catalog.cmp_precedence(release.tag, prior.tag) > 0,
+                None => true,
+            }
+            if hash == digest && newer {
+                found = Some(take release)
+            }
+        }
+    }
+    Ok(take found)
+}
+
+fn observe(m: Manager) -> Result[Shown, Stop] waits {
+    let current = opened(m)?
+    let winner = choose(m, current)?
+    let mut shown = Shown(
+        source: clone(winner.source),
+        path: clone(winner.path),
+        request: request_name(winner.wanted),
+        kind: "published",
+        status: "missing",
+        tag: None,
+        commit: None,
+        record: None,
+        archive: None,
+        root: None,
+        launcher: None,
+    )
+    if let Some((home, _)) = current {
+        if let Some(release) = launcher_version(m, home)? {
+            shown.launcher = Some(plain(release.tag))
+        }
+    }
+    if let Local(path: path, commit: expected) = winner.wanted {
+        let (image, commit) = local_image(m, path, expected) ?=> |why| blame(m, winner, why)
+        shown.kind = "local"
+        shown.status = "installed"
+        shown.commit = take commit
+        shown.root = match string.rsplit_once(image, "/") {
+            Some((dir, _)) => Some(clone(dir)),
+            None => None,
+        }
+        return Ok(take shown)
+    }
+    if let Pinned(pin) = winner.wanted {
+        shown.tag = Some("v\(pin.release)")
+        shown.record = Some(clone(pin.record))
+    }
+    match decide(m, current, winner.wanted, true) {
+        Ok(chosen) => {
+            let release = view chosen.release
+            shown.tag = Some(clone(release.tag.canonical))
+            shown.commit = Some(clone(release.commit))
+            shown.record = Some(dist.catalog.hex32(release.record))
+            shown.archive = Some(dist.catalog.hex32(release.archive))
+            if let Some((home, prefix)) = current {
+                if exists(home, generation_path(release))? {
+                    shown.status = "installed"
+                    shown.root = Some("\(prefix)/\(generation_path(release))")
+                }
+            }
+        },
+        Error(why) => if why.code != "release_missing" {
+            return Error(blame(m, winner, why))
+        },
+    }
+    Ok(take shown)
+}
+
+fn envelope(
+    command: String,
+    contract: String,
+    target: String,
+    exit: u8,
+    class: String,
+    kind: String,
+    effect: String,
+    result: String,
+) -> render.Output {
+    render.Output(
+        status: exit,
+        out: "{\"v\":2,\"command\":\"\(command)\",\"contract\":\"\(contract)\",\"target\":\"\(target)\",\"exit\":\(exit),\"exit_class\":\"\(class)\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(effect)\"},\"result\":\(result),\"diagnostics\":[],\"error\":null,\"next\":[]}\n",
+        err: "",
+    )
+}
+
+fn failed(
+    command: String,
+    contract: String,
+    target: String,
+    json: bool,
+    stop: Stop,
+) -> render.Output {
+    if !json || stop.effect == "none" {
+        return startup_cmds.install_failure_output(
+            command,
+            contract,
+            json,
+            Some(clone(target)),
+            stop.exit,
+            stop.code,
+            stop.field,
+            stop.why,
+            stop.next,
+        )
+    }
+    let mut r = render.refusal_envelope(
+        command,
+        contract,
+        stop.exit,
+        stop.code,
+        render.concern_for(clone(stop.exit), clone(stop.code)),
+        stop.why,
+        stop.field,
+    )
+    r.target = Some(startup_cmds.json_quote(target))
+    r.effect = clone(stop.effect)
+    render.refused(r)
+}
+
+fn show(m: Manager, json: bool) -> render.Output waits {
+    let s = match observe(m) {
+        Ok(take shown) => take shown,
+        Error(stop) => return failed("toolchain show", "read", m.authority.host, json, stop),
+    }
+    let rows: List[
+        (String, Option[String]),
+    ] = [
+        ("source", Some(clone(s.source))),
+        ("source_path", clone(s.path)),
+        ("request", Some(clone(s.request))),
+        ("tag", clone(s.tag)),
+        ("commit", clone(s.commit)),
+        ("record_sha256", clone(s.record)),
+        ("host", Some(clone(m.authority.host))),
+        ("archive_sha256", clone(s.archive)),
+        ("root", clone(s.root)),
+        ("kind", Some(clone(s.kind))),
+        ("status", Some(clone(s.status))),
+        ("launcher_version", clone(s.launcher)),
+    ]
+    let mut out = string.new()
+    for (name, value) in rows {
+        if json {
+            let comma = if string.is_empty(out) {
+                "{"
+            } else {
+                ","
+            }
+            string.push(mut out, "\(comma)\"\(name)\":\(startup_cmds.json_opt(value))")
+        } else {
+            string.push(mut out, "\(name) \(option.unwrap_or(clone(value), "unknown"))\n")
+        }
+    }
+    if !json {
+        return render.Output(status: 0, out: take out, err: "")
+    }
+    envelope("toolchain show", "read", m.authority.host, 0, "ok", "Observed", "none", "\(out)}")
+}
+
+fn set_override(
+    m: Manager,
+    path: String,
+    commit: Option[String],
+) -> Result[render.Output, Stop] waits {
+    if !string.starts_with(path, "/") {
+        return Error(invalid("arguments", "toolchain override set requires an absolute path"))
+    }
+    if let Some(oid) = commit {
+        if !dist.catalog.is_hex(clone(oid), 40, true) {
+            return Error(invalid(
+                "expect-commit",
+                "--expect-commit requires 40 lowercase hexadecimal digits",
+            ))
+        }
+    }
+    if m.cwd == "/" {
+        return Error(invalid("project", "the filesystem root cannot hold a private override"))
+    }
+    let _ = local_image(m, path, commit)?
+    let meta = host.stat(m.root, below_root(m.cwd)) ?=> |_| stopped("cannot inspect \(m.cwd)")
+    let binding = toolchain_selection.Binding(
+        directory: clone(m.cwd),
+        inode: meta.inode,
+        path: clone(path),
+        commit: clone(commit),
+    )
+    let (home, _) = created(m)?
+    dist.archive.locked(
+        home,
+        scoped fn(state: Dir) -> Result[(), String] waits {
+            std.file.replace(
+                state,
+                toolchain_selection.binding_name(m.cwd),
+                string.as_bytes(toolchain_selection.write_binding(binding)),
+            )
+                ?=> |_| "cannot write private override"
+            Ok(())
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(said("\(m.cwd) uses \(path)."))
+}
+
+/// Remove one manager record. False when it was absent.
+fn drop_record(home: Dir, name: String) -> Result[bool, Stop] waits {
+    let mut removed = false
+    dist.archive.locked(
+        home,
+        scoped fn(state: Dir) -> Result[(), String] waits {
+            match host.remove(state, name) {
+                Ok(()) => {
+                    removed = true
+                    host.sync_dir(state) ?=> |_| "cannot sync manager state"
+                },
+                Error(NotFound) => (),
+                Error(_) => return Error("cannot remove \(name)"),
+            }
+            Ok(())
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(removed)
+}
+
+fn unset_override(m: Manager) -> Result[render.Output, Stop] waits {
+    if let Some((home, _)) = opened(m)? {
+        if drop_record(home, toolchain_selection.binding_name(m.cwd))? {
+            return Ok(said("Removed the private override for \(m.cwd)."))
+        }
+    }
+    Ok(said("\(m.cwd) has no private override."))
+}
+
+fn retention(m: Manager, keep: bool) -> Result[render.Output, Stop] waits {
+    let (home, prefix) = owned(m)?
+    let current = Some((home, clone(prefix)))
+    let winner = choose(m, current)?
+    let chosen = decide(m, current, winner.wanted, true) ?=> |why| blame(m, winner, why)
+    if !exists(home, generation_path(chosen.release))? {
+        return Error(blame(m, winner, offline_miss(m, winner.wanted)))
+    }
+    let version = plain(chosen.release.tag)
+    let name = "keep-\(dist.catalog.hex32(chosen.release.record))"
+    if !keep {
+        if drop_record(home, name)? {
+            return Ok(said("Released Hirsel \(version)."))
+        }
+        return Ok(said("Hirsel \(version) was not kept."))
+    }
+    remember(home, m, chosen)?
+    let _ = hold(home, chosen.release)?
+    Ok(said("Kept Hirsel \(version) in \(prefix)/\(generation_path(chosen.release))."))
+}
+
+fn collect(m: Manager, dry: bool) -> Result[render.Output, Stop] waits {
+    let (home, prefix) = owned(m)?
+    let mut out = string.new()
+    for id in (dist.archive.retained_records(home) ?=> |why| stopped(why)) {
+        let release = retained(home, m.authority, id) ?=> |why| stopped(why)
+        if !exists(home, generation_path(release))? {
+            continue
+        }
+        let effect = apply_selection(
+            home,
+            prefix,
+            m.authority,
+            release,
+            Collect(dry: dry, quiescent: false),
+            dist.archive.proceed,
+        )
+            ?=> |f| transaction_stop(f)
+        let word = match effect {
+            Retained(reason) => "retained (\(reason))",
+            Eligible => "eligible",
+            _ => "collected",
+        }
+        string.push(mut out, "\(release.tag.canonical) \(word)\n")
+    }
+    let now: i64 = int.narrow(host.wall_ms(m.clock))
+    let paths = dist.archive.maintain(home, now * 1000000, dry, None) ?=> |why| stopped(why)
+    for path in paths {
+        string.push(mut out, "\(path) \(if dry { "eligible" } else { "collected" })\n")
+    }
+    if string.is_empty(out) {
+        return Ok(said("Nothing to collect."))
+    }
+    Ok(render.Output(status: 0, out: take out, err: ""))
+}
+
+fn roll_back(m: Manager) -> Result[render.Output, Stop] waits {
+    let (home, prefix) = owned(m)?
+    let Some(id) = (dist.archive.manager_head(home, true) ?=> |why| stopped(why)) else {
+        return Error(refused("toolchain_missing", "no previous generation"))
+    }
+    let Some(current) = (dist.archive.manager_head(home, false) ?=> |why| stopped(why)) else {
+        return Error(refused("toolchain_missing", "no active generation"))
+    }
+    let release = retained(home, m.authority, id) ?=> |why| stopped(why)
+    let _ = apply_selection(
+        home,
+        prefix,
+        m.authority,
+        release,
+        Rollback(clone(current)),
+        dist.archive.proceed,
+    )
+        ?=> |f| transaction_stop(f)
+    Ok(said("Default toolchain is Hirsel \(plain(release.tag))."))
+}
+
+fn self_update(m: Manager) -> Result[render.Output, Stop] waits {
+    let (home, _) = owned(m)?
+    let Some(before) = (dist.archive.installed_launcher(home) ?=> |why| stopped(why)) else {
+        return Error(refused("unmanaged_launcher", "this installation has no managed launcher"))
+    }
+    let Some(own) = launcher_version(m, home)? else {
+        return Error(refused(
+            "unmanaged_launcher",
+            "the launcher is not a signed Hirsel release; update it with the tool that installed it",
+        ))
+    }
+    if m.offline {
+        return Error(refused("offline", "toolchain self-update needs the network"))
+    }
+    let (
+        release,
+        pointer,
+    ) = lookup_release(
+        m.clock,
+        m.random,
+        m.authority,
+        Bootstrap(DefaultCh),
+        catalog_of(m.fixture),
+        Some(state_of(home)?),
+        false,
+        true,
+    )
+        ?=> |why| catalog_stop(why)
+    let Some((_, digest)) = release.launcher_asset else {
+        return Error(refused("integrity_failure", "missing signed launcher"))
+    }
+    if digest == before {
+        return Ok(said("Launcher \(plain(own.tag)) is up to date."))
+    }
+    if dist.catalog.cmp_precedence(own.tag, release.tag) >= 0 {
+        return Ok(said("Keeping launcher \(plain(own.tag)) (selected \(plain(release.tag)))."))
+    }
+    let image = launcher_bytes(m.d, m.root, m.clock, m.random, m.fixture, asset_origin(m)?, release)
+        ?=> |why| stopped(why)
+    let version = plain(release.tag)
+    remember(home, m, Chosen(release: take release, pointer: take pointer))?
+    dist.archive.locked(
+        home,
+        scoped fn(_state: Dir) -> Result[(), String] waits {
+            if dist.archive.installed_launcher(home)? != Some(before) {
+                return Error("launcher changed during update")
+            }
+            install_launcher(home, m.authority, image)
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(said("Launcher \(plain(own.tag)) → \(version)"))
+}
+
+type Plan {
+    status: String,
+    current: Option[String],
+    selected: String,
+    channel: String,
+    prefix: String,
+    asset: String,
+    sha256: String,
+}
+
+fn plan_json(p: Plan, notes: Option[List[String]]) -> String {
+    let quoted = scoped fn(text: String) -> String {
+        startup_cmds.json_quote(text)
+    }
+    let mut out = "{\"status\":\"\(p.status)\",\"current\":\(startup_cmds.json_opt(p.current)),\"selected\":\(quoted(p.selected)),\"channel\":\"\(p.channel)\",\"prefix\":\(quoted(p.prefix)),\"asset\":\(quoted(p.asset)),\"sha256\":\"\(p.sha256)\""
+    if let Some(lines) = notes {
+        string.push(mut out, ",\"notes\":[")
+        for i in 0u64 .. list.len(lines) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, quoted(lines[i]))
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "}")
+    take out
+}
+
+/// Prove one installed generation still matches its signed release.
+fn verify_generation(
+    m: Manager,
+    home: Dir,
+    prefix: String,
+    release: dist.catalog.Release,
+    active: bool,
+) -> Result[(), Stop] waits {
+    dist.archive.run_generation(
+        home,
+        prefix,
+        archive_release(release),
+        active,
+        scoped fn() -> Result[(), String] waits {
+            let _ = retained(home, m.authority, dist.catalog.hex32(release.record))?
+            Ok(())
+        },
+        installed_access,
+        scoped fn(_dir: Dir, _image: Bytes, mut _lease: HostFile) -> Result[(), String] waits {
+            Ok(())
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(())
+}
+
+fn upgrade(
+    m: Manager,
+    contract: String,
+    json: bool,
+    version: Option[String],
+    channel: Option[String],
+) -> Result[render.Output, Stop] waits {
+    let (home, prefix) = owned(m)?
+    let selected = dist.catalog.select_channel(clone(version), clone(channel))
+        ?=> |why| catalog_stop(why)
+    let exact = option.is_some(version)
+    let slot = dist.catalog.channel_name(selected)
+    let before = dist.archive.manager_head(home, false) ?=> |why| stopped(why)
+    let mut active: Option[dist.catalog.Release] = None
+    let mut missing = false
+    if let Some(id) = before {
+        let release = retained(home, m.authority, id) ?=> |why| stopped(why)
+        missing = !exists(home, generation_path(release))?
+        if !missing {
+            verify_generation(m, home, prefix, release, true)?
+        }
+        active = Some(take release)
+    }
+    let (
+        next,
+        pointer,
+    ) = match lookup_release(
+        m.clock,
+        m.random,
+        m.authority,
+        Bootstrap(take selected),
+        catalog_of(m.fixture),
+        Some(state_of(home)?),
+        m.offline,
+        true,
+    ) {
+        Ok(take found) => take found,
+        Error(
+            ReleaseMissing,
+        ) if m
+            .offline => return Error(refused(
+            "release_missing",
+            "the selected release is not available offline",
+        )),
+        Error(why) => return Error(catalog_stop(why)),
+    }
+    let mut chosen = Chosen(release: take next, pointer: take pointer)
+    let mut change = "installed"
+    let mut idle: Option[String] = None
+    if let Some(release) = active {
+        let order = dist.catalog.cmp_precedence(release.tag, chosen.release.tag)
+        if release.tag.canonical == chosen.release.tag.canonical {
+            if release.archive != chosen.release.archive {
+                return Error(refused("integrity_failure", "signed release archive changed"))
+            }
+            change = "recovered"
+            idle = Some("current")
+        } else if order >= 0 && !exact {
+            change = "recovered"
+            idle = Some("ahead")
+        } else if order > 0 {
+            change = "downgraded"
+        } else {
+            change = "upgraded"
+        }
+        if missing && idle != None {
+            chosen = Chosen(release: clone(release), pointer: None)
+            idle = None
+        }
+    }
+    let from = match active {
+        Some(release) => Some(plain(release.tag)),
+        None => None,
+    }
+    let to = plain(chosen.release.tag)
+    let mut plan = Plan(
+        status: "current",
+        current: clone(from),
+        selected: clone(to),
+        channel: take slot,
+        prefix: clone(prefix),
+        asset: archive_name(chosen.release),
+        sha256: dist.catalog.hex32(chosen.release.archive),
+    )
+    let mut notes: List[String] = []
+    let mut status = 0u8
+    let mut class = "ok"
+    let mut effect = "none"
+    let mut kind = "Observed"
+    let mut text = string.new()
+    if let Some(name) = idle {
+        plan.status = clone(name)
+        text = if name == "ahead" {
+            "Keeping Hirsel \(option.unwrap_or(clone(from), "")) (selected \(to))."
+        } else {
+            "Hirsel \(to) is up to date."
+        }
+        if contract == "submit" {
+            kind = "Unchanged"
+        }
+    } else if contract == "read" {
+        plan.status = "available"
+        status = 1
+        class = "negative"
+        text = match from {
+            Some(old) => "Hirsel \(old) → \(to) is available.",
+            None => "Hirsel \(to) is available.",
+        }
+    } else if contract == "plan" {
+        plan.status = "planned"
+        kind = "Planned"
+        text = "Would install Hirsel \(to) in \(prefix).\nasset \(plan.asset)\nsha256 \(plan.sha256)"
+    } else {
+        let wanted: toolchain_selection.Wanted = Published(clone(to))
+        let _ = ensure(m, home, prefix, chosen, wanted, m.offline)?
+        if !(missing && change == "recovered") {
+            match activate_release(
+                home,
+                prefix,
+                m.authority,
+                chosen.release,
+                before,
+                None,
+                dist.archive.proceed,
+            ) {
+                Ok(Activated) | Ok(AlreadyActive) => (),
+                Ok(other) => return Error(stopped(selection_message(other, to))),
+                Error(f) => return Error(transaction_stop(f)),
+            }
+        }
+        if let Some((_, digest)) = chosen.release.launcher_asset {
+            if change == "upgraded"
+                && (dist.archive.installed_launcher(home) ?=> |why| stopped(why)) != Some(digest) {
+                list.push(
+                    mut notes,
+                    "Run hirsel toolchain self-update to replace the public launcher.",
+                )
+            }
+        }
+        plan.status = clone(change)
+        effect = "committed"
+        kind = "Installed"
+        text = match from {
+            Some(old) if old != to => "Hirsel \(old) → \(to)",
+            _ => "Installed Hirsel \(to) in \(prefix).",
+        }
+    }
+    if json {
+        let extra = if contract == "submit" {
+            Some(take notes)
+        } else {
+            None
+        }
+        return Ok(envelope(
+            "upgrade",
+            contract,
+            m.authority.host,
+            status,
+            class,
+            kind,
+            effect,
+            plan_json(plan, extra),
+        ))
+    }
+    for note in notes {
+        string.push(mut text, "\n\(note)")
+    }
+    Ok(render.Output(status: status, out: "\(text)\n", err: ""))
+}
+
+const ATTESTATION_LIMIT: u64 = 8388608
+
+const REPOSITORY: String = "hirsel-lang/hirsel"
+
+fn unmet(field: String, why: String) -> Stop {
+    let mut stop = refused("integrity_failure", why)
+    stop.field = Some(clone(field))
+    take stop
+}
+
+fn digest_option(field: String, text: String) -> Result[String, Stop] {
+    if !dist.catalog.is_hex(clone(text), 64, true) {
+        return Error(invalid(field, "expected 64 lowercase hexadecimal digits"))
+    }
+    Ok(clone(text))
+}
+
+fn target_names(value: Option[String]) -> Result[List[String], Stop] {
+    let mut names: List[String] = []
+    if let Some(text) = value {
+        let mut at = 0u64
+        while let Some((name, next)) = string.next_split(text, at, ",") {
+            at = next
+            if string.is_empty(name) {
+                return Error(invalid("targets", "expected target names separated by commas"))
+            }
+            list.push(mut names, clone(name))
+        }
+    }
+    Ok(take names)
+}
+
+fn require_targets(release: dist.catalog.Release, names: List[String]) -> Result[(), Stop] {
+    for name in names {
+        if !list.contains(release.targets, name) {
+            return Error(invalid(
+                "targets", "\(archive_name(release)) does not support compiler target \(name)",
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn dir_at(m: Manager, path: String) -> Result[(Dir, String), String] waits {
+    let absolute = if string.starts_with(path, "/") {
+        clone(path)
+    } else {
+        toolchain_selection.child_path(m.cwd, path)
+    }
+    let name = prepared_run.physical_dir(m.d, absolute)?
+    if name == "/" {
+        return Ok((m.root, take name))
+    }
+    let dir = host.open_dir(m.root, below_root(name)) ?=> |_| "cannot open directory \(path)"
+    Ok((dir, take name))
+}
+
+fn file_at(m: Manager, path: String) -> Result[(Dir, String), String] waits {
+    let (parent, leaf) = match string.rsplit_once(path, "/") {
+        Some((dir, name)) => (
+            if string.is_empty(dir) {
+                "/"
+            } else {
+                clone(dir)
+            },
+            clone(name),
+        ),
+        None => (".", clone(path)),
+    }
+    if !std.path.is_name(leaf) {
+        return Error("expected a file path, not `\(path)`")
+    }
+    let (dir, _) = dir_at(m, parent)?
+    Ok((dir, take leaf))
+}
+
+type Facts {
+    chosen: Chosen,
+    root: String,
+    installed: bool,
+    source: String,
+    request: String,
+    pin: Option[toolchain_selection.Winner],
+    reused: Option[String],
+}
+
+fn setup_result(f: Facts) -> String {
+    let release = view f.chosen.release
+    let mut targets = string.new()
+    for name in release.targets {
+        if !string.is_empty(targets) {
+            string.push(mut targets, ",")
+        }
+        string.push(mut targets, startup_cmds.json_quote(name))
+    }
+    let mut pin = "null"
+    if let Some(winner) = f.pin {
+        if let Pinned(held) = winner.wanted {
+            pin = "{\"path\":\(startup_cmds.json_opt(winner.path)),\"request\":\(startup_cmds.json_quote(held.request)),\"release\":\(startup_cmds.json_quote(held.release)),\"record_sha256\":\"\(held.record)\"}"
+        }
+    }
+    let mut out = "{\"version\":\(startup_cmds.json_quote(plain(release.tag))),\"tag\":\(startup_cmds.json_quote(release.tag.canonical)),\"commit\":\"\(release.commit)\",\"host\":\"\(release.host)\""
+    let root = startup_cmds.json_quote(f.root)
+    string.push(
+        mut out, ",\"root\":\(root),\"bin\":\(root),\"record_sha256\":\"\(dist.catalog.hex32(release.record))\",\"archive_sha256\":\"\(dist.catalog.hex32(release.archive))\",\"archive_size\":\(release.size),\"targets\":[\(targets)]",
+    )
+    string.push(
+        mut out, ",\"installed\":\(f.installed),\"source\":\"\(f.source)\",\"request\":\(startup_cmds.json_quote(f.request)),\"pin\":\(pin)",
+    )
+    if let Some(name) = f.reused {
+        string.push(mut out, ",\"reused\":\"\(name)\"")
+    }
+    string.push(mut out, "}")
+    take out
+}
+
+fn job_pin(
+    m: Manager,
+    boundary: Option[String],
+) -> Result[Option[toolchain_selection.Winner], Stop] waits {
+    let mut top: Option[String] = None
+    if let Some(path) = boundary {
+        let (_, name) = dir_at(m, path) ?=> |why| invalid("checkout-root", why)
+        if name != "/" && m.cwd != name && !string.starts_with(m.cwd, "\(name)/") {
+            return Error(invalid("checkout-root", "\(m.cwd) is outside \(name)"))
+        }
+        top = Some(take name)
+    }
+    let found = toolchain_selection.project(
+        m.cwd,
+        scoped fn(dir: String, bindings: bool) -> Result[toolchain_selection.Site, String] waits {
+            let mut here = site(m, None, dir, bindings)?
+            if top == Some(clone(dir)) {
+                here.boundary = true
+            }
+            Ok(take here)
+        },
+    )
+        ?=> |why| if string.starts_with(why, "cannot ") {
+            stopped(why)
+        } else {
+            invalid("toolchain", why)
+        }
+    Ok(take found)
+}
+
+fn setup_resolve(
+    m: Manager,
+    version: Option[String],
+    boundary: Option[String],
+    targets: Option[String],
+    catalog: Option[String],
+    offline: bool,
+    json: bool,
+) -> Result[render.Output, Stop] waits {
+    let names = target_names(targets)?
+    let pin = job_pin(m, boundary)?
+    let mut source = "project"
+    let wanted: toolchain_selection.Wanted = match version {
+        Some(text) => {
+            if !toolchain_selection.published(text) {
+                return Error(invalid("version", "invalid release selector `\(text)`"))
+            }
+            source = "argument"
+            Published(clone(text))
+        },
+        None => match pin {
+            Some(winner) => clone(winner.wanted),
+            None => return Error(invalid(
+                "toolchain", "no toolchain pin applies to \(m.cwd); pass --version",
+            )),
+        },
+    }
+    let mut origin = catalog_of(m.fixture)
+    let mut cached = offline
+    if let Some(path) = catalog {
+        let (dir, _) = dir_at(m, path) ?=> |why| invalid("catalog", why)
+        origin = Some(dir)
+        cached = false
+    }
+    let chosen = decide_from(m, opened(m)?, wanted, cached, origin, true)?
+    require_targets(chosen.release, names)?
+    let (home, prefix) = created(m)?
+    remember(home, m, chosen)?
+    let path = generation_path(chosen.release)
+    let installed = exists(home, path)?
+    let id = dist.catalog.hex32(chosen.release.record)
+    let text = "Resolved Hirsel \(plain(chosen.release.tag)) for \(chosen.release.host).\nrecord \(id)"
+    if !json {
+        return Ok(said(text))
+    }
+    let facts = Facts(
+        chosen: take chosen,
+        root: "\(prefix)/\(path)",
+        installed: installed,
+        source: take source,
+        request: request_name(wanted),
+        pin: take pin,
+        reused: None,
+    )
+    Ok(envelope(
+        "toolchain setup resolve",
+        "read",
+        m.authority.host,
+        0,
+        "ok",
+        "Observed",
+        "none",
+        setup_result(facts),
+    ))
+}
+
+fn github_cli(m: Manager) -> Result[String, Stop] waits {
+    let search = prepared_run.manager_variable(m.d, 21) ?=> |why| invalid("verify", why)
+    let path = option.unwrap_or(take search, "")
+    let mut at = 0u64
+    while let Some((dir, next)) = string.next_split(path, at, ":") {
+        at = next
+        if !string.starts_with(dir, "/") {
+            continue
+        }
+        let tool = toolchain_selection.child_path(dir, "gh")
+        if let Ok(_) = prepared_run.physical_dir(m.d, tool) {
+            continue
+        }
+        if let Ok((place, leaf)) = file_at(m, tool) {
+            if result.is_ok(host.stat(place, leaf)) {
+                return Ok(take tool)
+            }
+        }
+    }
+    Error(invalid("verify", "signature+attestation requires the GitHub CLI (gh) on PATH"))
+}
+
+/// Standard input to its end: nothing for an anonymous lookup, or one credential.
+fn credential(m: Manager, input: Stdin) -> Result[Bytes, Stop] waits {
+    let mut raw: Bytes = []
+    let until = At(m.clock, int.saturating_add(host.mono_ns(m.clock), 120000000000u64))
+    loop {
+        let mut part: Bytes = list.with_capacity(4096)
+        let n = stdin.read(input, mut part, until)
+            ?=> |_| invalid("verify", "cannot read the credential from standard input")
+        if n == 0 {
+            break
+        }
+        list.append(mut raw, part)
+        if list.len(raw) > 4096 {
+            return Error(invalid("verify", "expected one credential on standard input"))
+        }
+    }
+    let text = string.from_utf8(take raw)
+        ?=> |_| invalid("verify", "expected one credential on standard input")
+    let token = string.trim(text)
+    for b in string.as_bytes(token) {
+        if b <= b' ' || b > b'~' {
+            return Error(invalid("verify", "expected one credential on standard input"))
+        }
+    }
+    Ok(clone(string.as_bytes(token)))
+}
+
+/// The workflow and ref whose GitHub attestation covers this archive.
+fn attested_source(release: dist.catalog.Release) -> Result[(String, String), String] {
+    let darwin = string.ends_with(release.host, "-darwin")
+    match dist.catalog.class_of_tag(release.tag) {
+        Canary => Error("canary releases carry none"),
+        Nightly => Ok(("nightly.yml", "refs/heads/main")),
+        Pre if !darwin => Error("host-built Linux prereleases carry none"),
+        _ => Ok((
+            if darwin {
+                "release-macos.yml"
+            } else {
+                "release.yml"
+            }, "refs/tags/\(release.tag.canonical)",
+        )),
+    }
+}
+
+fn attestation_page(
+    m: Manager,
+    release: dist.catalog.Release,
+    bearer: Bytes,
+) -> Result[Bytes, String] waits {
+    if let Some(q) = m.fixture {
+        let page = pkg_resolve.dep_read_regular(
+            q.assets,
+            map.new(), "\(archive_name(release)).attestation.json",
+            ATTESTATION_LIMIT,
+        )
+            ?=> |_| "HTTP 404"
+        return Ok(take page)
+    }
+    github_bytes(
+        m, "https://api.github.com/repos/\(REPOSITORY)/attestations/sha256:\(dist.catalog.hex32(release.archive))",
+        bearer,
+    )
+}
+
+fn github_bytes(m: Manager, url: String, bearer: Bytes) -> Result[Bytes, String] waits {
+    prepared_run.https_exchange(
+        m.clock,
+        m.random,
+        None,
+        url,
+        "GET",
+        bearer,
+        false,
+        b"",
+        ATTESTATION_LIMIT,
+        int.saturating_add(host.mono_ns(m.clock), 60000000000u64),
+    )
+}
+
+/// Require GitHub to list a build attestation that its CLI accepts for the retained archive.
+fn check_attestation(
+    m: Manager,
+    home: Dir,
+    prefix: String,
+    release: dist.catalog.Release,
+    tool: String,
+    bearer: Bytes,
+) -> Result[(), Stop] waits {
+    let reject = scoped fn(why: String) -> Stop {
+        unmet("verify", "\(archive_name(release)) has no accepted build attestation: \(why)")
+    }
+    let transport = scoped fn(why: String) -> Stop {
+        if why == "HTTP 404" {
+            return reject("GitHub lists none for its digest")
+        }
+        let mut stop = halted(Class(Blocked()), "network", why)
+        stop.field = Some("verify")
+        take stop
+    }
+    let (workflow, origin) = attested_source(release) ?=> |why| reject(why)
+    let page = attestation_page(m, release, bearer) ?=> |why| transport(why)
+    let text = string.from_utf8(take page)
+        ?=> |_| reject("GitHub returned an unreadable attestation")
+    let found = release_attestation.bundles(text) ?=> |why| reject(why)
+    let mut lines: Bytes = []
+    for bundle in found {
+        let document = match bundle {
+            Inline(raw) => clone(raw),
+            Packed(url) => {
+                let packed = github_bytes(m, url, b"") ?=> |why| transport(why)
+                let Some(raw) = release_attestation.unsnap(packed, ATTESTATION_LIMIT) else {
+                    return Error(reject("GitHub returned an unreadable attestation"))
+                }
+                string.from_utf8(raw) ?=> |_| reject("GitHub returned an unreadable attestation")
+            },
+        }
+        list.append(mut lines, release_attestation.line(document))
+    }
+    if list.is_empty(lines) {
+        return Error(reject("GitHub lists none for its digest"))
+    }
+    let state = state_of(home)?
+    let mut draw: Bytes = list.with_capacity(32)
+    host.random(m.random, mut draw)
+    let name = "bundle-\(std.hex.encode(draw)).jsonl"
+    std.file.replace(state, name, lines) ?=> |_| stopped("cannot write attestation bundle")
+    let archive = "\(prefix)/.install/archives/\(dist.catalog.hex32(release.archive))"
+    let args: List[
+        String,
+    ] = [
+        "attestation",
+        "verify",
+        take archive,
+        "--bundle", "\(prefix)/.install/\(name)",
+        "--hostname",
+        "github.com",
+        "--repo",
+        REPOSITORY,
+        "--signer-workflow", "\(REPOSITORY)/.github/workflows/\(workflow)",
+        "--source-ref",
+        take origin,
+        "--source-digest",
+        clone(release.commit),
+    ]
+    let answer = prepared_run.run_tool(state, tool, args)
+    let removed = host.remove(state, name)
+    match answer {
+        Ok(Some(true)) => (),
+        Ok(Some(false)) => return Error(reject("gh attestation verify refused it")),
+        _ => return Error(invalid("verify", "cannot run \(tool)")),
+    }
+    removed ?=> |_| stopped("cannot remove attestation bundle")
+    Ok(())
+}
+
+/// Mark one release kept. True when it was not kept before.
+fn hold(home: Dir, release: dist.catalog.Release) -> Result[bool, Stop] waits {
+    let name = "keep-\(dist.catalog.hex32(release.record))"
+    let mut added = false
+    dist.archive.locked(
+        home,
+        scoped fn(state: Dir) -> Result[(), String] waits {
+            match host.stat(state, name) {
+                Ok(_) => return Ok(()),
+                Error(NotFound) => (),
+                Error(_) => return Error("cannot inspect \(name)"),
+            }
+            std.file.replace(state, name, b"") ?=> |_| "cannot retain generation"
+            added = true
+            Ok(())
+        },
+    )
+        ?=> |why| stopped(why)
+    Ok(added)
+}
+
+type Admission {
+    record: String,
+    targets: List[String],
+    checksum: Option[String],
+    attested: bool,
+    archive: Option[String],
+    export: Option[String],
+}
+
+fn setup_install(
+    m: Manager,
+    input: Stdin,
+    want: Admission,
+    offline: bool,
+    json: bool,
+) -> Result[render.Output, Stop] waits {
+    let mut tool = ""
+    let mut bearer: Bytes = []
+    if want.attested {
+        if offline {
+            return Error(invalid("verify", "signature+attestation needs the network"))
+        }
+        tool = github_cli(m)?
+        bearer = credential(m, input)?
+    }
+    let wanted: toolchain_selection.Wanted = Record(clone(want.record))
+    let missing = scoped fn() -> Stop {
+        let mut stop = refused(
+            "release_missing", "release record \(want.record) is not retained; run hirsel toolchain setup resolve",
+        )
+        stop.next = ["hirsel toolchain setup resolve"]
+        take stop
+    }
+    let Some((home, prefix)) = opened(m)? else {
+        return Error(missing())
+    }
+    let chosen = decide(m, Some((home, clone(prefix))), wanted, true)
+        ?=> |why| if why.code == "release_missing" {
+            missing()
+        } else {
+            clone(why)
+        }
+    let release = view chosen.release
+    require_targets(release, want.targets)?
+    let hash = dist.catalog.hex32(release.archive)
+    if let Some(text) = want.checksum {
+        if text != hash {
+            return Error(unmet(
+                "checksum", "\(archive_name(release)) has signed SHA-256 \(hash), not \(text)",
+            ))
+        }
+    }
+    let mut export: Option[(Dir, String)] = None
+    if let Some(path) = want.export {
+        let (dir, leaf) = file_at(m, path) ?=> |why| invalid("export-archive", why)
+        if exists(dir, leaf)? {
+            return Error(invalid("export-archive", "\(path) already exists"))
+        }
+        export = Some((dir, take leaf))
+    }
+    let path = generation_path(release)
+    let cached = ".install/archives/\(hash)"
+    let fresh = !exists(home, path)?
+    let mut reused = if fresh {
+        "none"
+    } else {
+        "installed"
+    }
+    let mut raw: Bytes = []
+    if let Some(file) = want.archive {
+        let (dir, leaf) = file_at(m, file) ?=> |why| invalid("archive", why)
+        raw = pkg_resolve.dep_read_regular(
+            dir,
+            map.new(),
+            leaf,
+            order.min(release.size, dist.archive.DEFAULT.compressed),
+        )
+            ?=> |why| unmet("archive", "\(file): \(why)")
+        if list.len(raw) != release.size || std.sha256.hash(raw) != release.archive {
+            return Error(unmet("archive", "\(file) differs from the signed release archive"))
+        }
+        if fresh {
+            reused = "archive"
+        }
+    } else if fresh || want.attested || option.is_some(export) {
+        if exists(home, cached)? {
+            raw = pkg_resolve.dep_read_regular(home, map.new(), cached, release.size)
+                ?=> |why| stopped(why)
+            if std.sha256.hash(raw) != release.archive {
+                return Error(refused(
+                    "integrity_failure",
+                    "cached archive differs from signed release",
+                ))
+            }
+            if fresh {
+                reused = "store"
+            }
+        } else {
+            if offline {
+                return Error(refused(
+                    "release_missing", "\(archive_name(release)) is not available offline; pass --archive",
+                ))
+            }
+            raw = archive_bytes(
+                m.d,
+                m.root,
+                m.clock,
+                m.random,
+                m.fixture,
+                asset_origin(m)?,
+                release,
+            )
+                ?=> |why| stopped(why)
+        }
+    }
+    if want.attested {
+        dist.archive.cache_release(
+            home,
+            raw,
+            dist.archive.Artifact(size: release.size, sha256: release.archive),
+            dist.archive.proceed,
+        )
+            ?=> |why| stopped(why)
+        check_attestation(m, home, prefix, release, tool, bearer)?
+    }
+    let held = hold(home, release)?
+    let admitted = if fresh {
+        match admit_release(home, prefix, m.authority, release, raw, dist.archive.proceed) {
+            Ok(()) => Ok(()),
+            Error(why) => Error(stopped(why)),
+        }
+    } else {
+        verify_generation(m, home, prefix, release, false)
+    }
+    if let Error(stop) = admitted {
+        if held {
+            let _ = drop_record(home, "keep-\(want.record)")?
+        }
+        return Error(clone(stop))
+    }
+    let exported = option.is_some(export)
+    if let Some((dir, leaf)) = export {
+        prepared_run.publish_archive(dir, leaf, raw)
+            ?=> |why| if why == "archive already exists" {
+                invalid("export-archive", "\(leaf) already exists")
+            } else {
+                stopped(why)
+            }
+        let written = pkg_resolve.dep_read_regular(dir, map.new(), leaf, release.size)
+            ?=> |why| stopped(why)
+        if list.len(written) != release.size || std.sha256.hash(written) != release.archive {
+            return Error(unmet(
+                "export-archive",
+                "the exported archive differs from the signed release",
+            ))
+        }
+    }
+    let version = plain(release.tag)
+    let root = "\(prefix)/\(path)"
+    if !json {
+        return Ok(said(
+            if fresh {
+                "Installed Hirsel \(version) in \(root)."
+            } else {
+                "Hirsel \(version) is already installed in \(root)."
+            },
+        ))
+    }
+    let (kind, effect) = if fresh || held || exported {
+        ("Installed", "committed")
+    } else {
+        ("Unchanged", "none")
+    }
+    let facts = Facts(
+        chosen: Chosen(release: clone(release), pointer: None),
+        root: take root,
+        installed: true,
+        source: "argument",
+        request: request_name(wanted),
+        pin: None,
+        reused: Some(take reused),
+    )
+    Ok(envelope(
+        "toolchain setup install",
+        "submit",
+        m.authority.host,
+        0,
+        "ok",
+        kind,
+        effect,
+        setup_result(facts),
+    ))
+}
+
+fn setup(
+    m: Manager,
+    input: Stdin,
+    commands: List[table.Command],
+    request: parse.Request,
+    offline: bool,
+    json: bool,
+) -> render.Output waits {
+    let name = clone(commands[request.command].name)
+    let value = scoped fn(flag: String) -> Option[String] {
+        startup_cmds.cli_opt_value(commands, request, flag)
+    }
+    let install = name == "toolchain setup install"
+    let answer = if install {
+        match admission(value) {
+            Ok(want) => setup_install(m, input, want, offline, json),
+            Error(stop) => Error(clone(stop)),
+        }
+    } else {
+        setup_resolve(
+            m,
+            value("--version"),
+            value("--checkout-root"),
+            value("--targets"),
+            value("--catalog"),
+            offline,
+            json,
+        )
+    }
+    match take answer {
+        Ok(take output) => take output,
+        Error(stop) => failed(
+            name,
+            if install {
+                "submit"
+            } else {
+                "read"
+            },
+            m.authority.host,
+            json,
+            stop,
+        ),
+    }
+}
+
+fn admission(value: scoped fn(String) -> Option[String]) -> Result[Admission, Stop] {
+    let Some(id) = value("--record") else {
+        return Error(invalid("record", "toolchain setup install requires --record"))
+    }
+    let mut checksum: Option[String] = None
+    if let Some(text) = value("--checksum") {
+        checksum = Some(digest_option("checksum", text)?)
+    }
+    let attested = match option.unwrap_or(value("--verify"), "signature") {
+        "signature" => false,
+        "signature+attestation" => true,
+        _ => return Error(invalid("verify", "expected signature or signature+attestation")),
+    }
+    Ok(Admission(
+        record: digest_option("record", id)?,
+        targets: target_names(value("--targets"))?,
+        checksum: take checksum,
+        attested: attested,
+        archive: value("--archive"),
+        export: value("--export-archive"),
+    ))
+}
+
+fn manage(
+    m: Manager,
+    input: Stdin,
+    commands: List[table.Command],
+    given: List[String],
+) -> Result[render.Output, Stop] waits {
+    let words = main.arrange(clone(given))
+    let served = scoped fn(request: parse.Request) -> bool {
+        match commands[request.command].invocation {
+            Toolchain() | Upgrade() => true,
+            _ => false,
+        }
+    }
+    let request = match parse.parse(commands, words) {
+        Invoke(take request) if served(request) => take request,
+        _ => match main.answer(commands, clone(words)) {
+            Done(output) => return Ok(clone(output)),
+            _ => return Error(invalid("arguments", "unknown toolchain command")),
+        },
+    }
+    let name = clone(commands[request.command].name)
+    let verb = match string.strip_prefix(name, "toolchain ") {
+        Some(rest) => clone(rest),
+        None => clone(name),
+    }
+    let json = parse.has_option(commands, request, "--json")
+    let offline = m.offline || parse.has_option(commands, request, "--offline")
+    if m.spec != None && verb != "show" && verb != "keep" && verb != "unkeep" {
+        return Error(invalid("arguments", "+SPEC does not apply to hirsel \(name)"))
+    }
+    if verb == "upgrade" {
+        let (contract, _) = match startup_cmds.validate_upgrade_request(commands, request) {
+            Ok(take pair) => take pair,
+            Error(output) => return Ok(clone(output)),
+        }
+        return match upgrade(
+            m,
+            contract,
+            json,
+            startup_cmds.cli_opt_value(commands, request, "--version"),
+            startup_cmds.cli_opt_value(commands, request, "--channel"),
+        ) {
+            Ok(take output) => Ok(take output),
+            Error(stop) => Ok(failed(name, contract, m.authority.host, json, stop)),
+        }
+    }
+    let operand = scoped fn(label: String) -> Result[String, Stop] {
+        match request.positional {
+            Some(text) => Ok(clone(text)),
+            None => Error(invalid("arguments", "\(name) requires \(label)")),
+        }
+    }
+    match verb {
+        "install" => {
+            let (_, prefix, chosen, fresh) = install_spec(m, operand("SPEC")?, offline)?
+            let version = plain(chosen.release.tag)
+            Ok(said(
+                if fresh {
+                    "Installed Hirsel \(version) in \(prefix)/\(generation_path(chosen.release))."
+                } else {
+                    "Hirsel \(version) is already installed."
+                },
+            ))
+        },
+        "default" => select_default(m, operand("SPEC")?, offline),
+        "pin" => write_pin(
+            m,
+            request.positional,
+            parse.has_option(commands, request, "--update"),
+            offline,
+        ),
+        "show" => Ok(show(m, json)),
+        "list" => {
+            let (home, prefix) = owned(m)?
+            let paths = dist.archive.installed_paths(
+                home,
+                prefix,
+                scoped fn(id: String) -> Result[dist.archive.Release, String] waits {
+                    Ok(archive_release(retained(home, m.authority, id)?))
+                },
+            )
+                ?=> |why| stopped(why)
+            Ok(said(paths))
+        },
+        "override set" => set_override(
+            m,
+            operand("PATH")?,
+            startup_cmds.cli_opt_value(commands, request, "--expect-commit"),
+        ),
+        "override unset" => unset_override(m),
+        "keep" => retention(m, true),
+        "unkeep" => retention(m, false),
+        "gc" => collect(m, parse.has_option(commands, request, "--dry-run")),
+        "rollback" => roll_back(m),
+        "setup resolve" | "setup install" => Ok(setup(m, input, commands, request, offline, json)),
+        "self-update" => self_update(m),
+        _ => Error(invalid("arguments", "unknown toolchain command")),
+    }
+}
+
+fn start(
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    target_name: String,
+    words: List[String],
+    input: Stdin,
+    fixture: Option[Qualification],
+) -> Result[render.Output, Stop] waits {
+    let mut at = 0u64
+    let name = if list.len(words) >= 2 && words[0] == "--prefix" {
+        at = 2
+        clone(words[1])
+    } else {
+        let raw = generation_platform.image() ?=> |_| stopped("cannot locate launcher")
+        let path = string.from_utf8(take raw) ?=> |_| stopped("invalid launcher path")
+        match string.strip_suffix(path, "/bin/hirsel") {
+            Some(base) => clone(base),
+            None => prepared_run.default_prefix(d) ?=> |why| invalid("prefix", why),
+        }
+    }
+    let call = toolchain_selection.invocation(clone(list.slice(words, at, list.len(words))))
+        ?=> |why| invalid("arguments", why)
+    let m = Manager(
+        d: d,
+        root: root,
+        clock: clock,
+        random: random,
+        authority: authority_for(target_name, fixture) ?=> |why| stopped(why),
+        fixture: clone(fixture),
+        name: take name,
+        cwd: prepared_run.physical_dir(d, option.unwrap_or(clone(call.directory), "."))
+            ?=> |why| invalid("directory", why),
+        entered: option.is_some(call.directory),
+        spec: clone(call.spec),
+        offline: (prepared_run.manager_setting(d, 14) ?=> |why| stopped(why)) == "1",
+    )
+    let commands = table.table()
+    if !list.is_empty(call.words) && (call.words[0] == "toolchain" || call.words[0] == "upgrade") {
+        return manage(m, input, commands, call.words)
+    }
+    launch_compiler(m, commands, call.words)?
+    Error(refused("launch_failed", "compiler returned from launch"))
+}
+
+pub fn launch_program(
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    random: Random,
+    target_name: String,
+    words: List[String],
+    input: Stdin,
+    fixture: Option[Qualification],
+) -> render.Output waits {
+    match start(d, root, clock, random, target_name, words, input, fixture) {
+        Ok(take output) => take output,
+        Error(
+            stop,
+        ) => render.Output(
+            status: render.exit_status(stop.exit),
+            out: "",
+            err: "hirsel: \(stop.why)\n",
+        ),
+    }
+}

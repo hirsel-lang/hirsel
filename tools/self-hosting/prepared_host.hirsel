@@ -26,6 +26,18 @@ const release_xdg_config_home: Inline[u64,2] = [0x464e4f435f474458, 0x3d454d4f48
 const release_hirsel_offline: Inline[u64,2] = [0x4f5f4c4553524948, 0x3d454e494c4646]
 // HIRSEL_REMOTE=
 const release_hirsel_remote: Inline[u64,2] = [0x525f4c4553524948, 0x3d45544f4d45]
+// HIRSEL_TOOLCHAIN=
+const release_hirsel_toolchain: Inline[u64,3] = [0x545f4c4553524948, 0x4e494148434c4f4f, 0x3d]
+// HIRSEL_DOWNLOAD_BASE=
+const release_hirsel_base: Inline[u64,3] = [0x445f4c4553524948, 0x5f44414f4c4e574f, 0x3d45534142]
+// PATH=
+const release_path: Inline[u64,1] = [0x3d48544150]
+// SSL_CERT_FILE=
+const release_cert_file: Inline[u64,2] = [0x545245435f4c5353, 0x3d454c49465f]
+// SSL_CERT_DIR=
+const release_cert_dir: Inline[u64,2] = [0x545245435f4c5353, 0x3d5249445f]
+// GH_NO_UPDATE_NOTIFIER=1
+const release_gh_quiet: Inline[u64,3] = [0x50555f4f4e5f4847, 0x544f4e5f45544144, 0x313d5245494649]
 
 extern fn readlinkat(d: i32, name: u64, buf: u64, size: u64) -> i64 noalloc
 extern fn symlinkat(target: u64, d: i32, name: u64) -> i32 noalloc
@@ -78,6 +90,93 @@ fn release_switch(dir: u64, op: u64, data: u64) -> bool noalloc {
     }
 }
 
+// Pack NUL-separated words after argv[0]. The words keep their storage until exec.
+@private_kernel
+fn release_argv(argv: u64, words: u64, cap: u64, image: u64) -> bool noalloc {
+    let mut start = 0
+    let mut at = 0
+    let mut slot = 8
+    if cap >= 16 { rt.store64(argv, image) }
+    while at < count(words) && slot + 16 <= cap {
+        if rt.load8(ptr(words) + at) == 0 {
+            rt.store64(argv + slot, ptr(words) + start)
+            slot = slot + 8
+            start = at + 1
+        }
+        at = at + 1
+    }
+    if start == count(words) && slot + 8 <= cap {
+        rt.store64(argv + slot, 0)
+        true
+    } else { false }
+}
+
+@private_kernel
+fn release_place(out: u64, name: u64, op: u64, data: u64) -> u64 noalloc {
+    let place = rt.stack_alloc(4096, 8)
+    let cap = rt.load64(out + 16)
+    if path(place, data, 0, path_limit()) != 0 { 0 }
+    else if op == 20 {
+        if release_argv(ptr(out), name, cap, place) {
+            launch_path(place, ptr(out), rt.load64(rt.global(initial_env)))
+        }
+        0
+    } else {
+        let fd = os_open(0 - 100, place, 3, 0)
+        if failed(fd) { 0 } else {
+            let mut ok = false
+            if op == 18 { ok = change_dir(fd) == 0 }
+            else if cap >= 4096 {
+                let n = fd_path(fd, place)
+                if !failed(n) && n > 0 && n <= path_limit() && rt.load8(place) == 47 {
+                    rt.copy(ptr(out), place, n)
+                    rt.store64(out + 8, n)
+                    ok = true
+                }
+            }
+            close_fd(fd)
+            if ok { 1 } else { 0 }
+        }
+    }
+}
+
+// Run one external program with only the search path, home and trust roots of this process.
+// Reply 1 for exit status zero, 2 for any other end and 0 when it cannot be opened.
+@private_kernel
+fn release_tool(out: u64, dir: u64, words: u64, file: u64) -> u64 noalloc {
+    let place = rt.stack_alloc(4096, 8)
+    let env = rt.stack_alloc(48, 8)
+    let limit = rt.stack_alloc(16, 8)
+    if path(place, file, 0, path_limit()) != 0 || !release_argv(ptr(out), words, rt.load64(out + 16), place) { 0 }
+    else {
+        rt.store64(env, rt.global(release_gh_quiet))
+        let mut slot = 8
+        let mut i = 0
+        while i < 4 {
+            let name = if i == 0 { rt.global(release_path) } else if i == 1 { rt.global(str_HOME_) }
+                else if i == 2 { rt.global(release_cert_file) } else { rt.global(release_cert_dir) }
+            let size = if i < 2 { 5 } else if i == 2 { 14 } else { 13 }
+            let value = startup_value(name, size)
+            if value != 0 {
+                rt.store64(env + slot, value - size)
+                slot = slot + 8
+            }
+            i = i + 1
+        }
+        rt.store64(env + slot, 0)
+        rt.store64(limit, 67108864)
+        rt.store64(limit + 8, 67108864)
+        let fd = open_tool(place)
+        if failed(fd) { 0 } else {
+            let capture = report_file(dir)
+            let ok = !failed(capture) && run_probe(fd, dir, ptr(out), env, limit, capture)
+            if !failed(capture) { close_fd(capture) }
+            close_fd(fd)
+            if ok { 1 } else { 2 }
+        }
+    }
+}
+
 @private_kernel
 fn release_action(out: u64, dir: u64, name: u64, op: u64, data: u64, inode: u64) -> u64 noalloc {
     let leaf = rt.stack_alloc(256, 8)
@@ -90,40 +189,31 @@ fn release_action(out: u64, dir: u64, name: u64, op: u64, data: u64, inode: u64)
             rt.store64(out + 8, size)
             1
         } else { 0 }
-    } else if op >= 11 && op <= 15 && cap >= 4096 {
+    } else if ((op >= 11 && op <= 17) || op == 21) && cap >= 4096 {
         let value = if op == 11 { startup_value(rt.global(release_shell), 6) }
             else if op == 12 { startup_value(rt.global(release_zdotdir), 8) }
             else if op == 13 { startup_value(rt.global(release_xdg_config_home), 16) }
             else if op == 14 { startup_value(rt.global(release_hirsel_offline), 15) }
-            else { startup_value(rt.global(release_hirsel_remote), 14) }
+            else if op == 15 { startup_value(rt.global(release_hirsel_remote), 14) }
+            else if op == 16 { startup_value(rt.global(release_hirsel_toolchain), 17) }
+            else if op == 17 { startup_value(rt.global(release_hirsel_base), 21) }
+            else { startup_value(rt.global(release_path), 5) }
         let mut size = 0
         while value != 0 && size < cap && rt.load8(value + size) != 0 { size = size + 1 }
         if size == cap { 0 }
         else {
             if size > 0 { rt.copy(ptr(out), value, size) }
             rt.store64(out + 8, size)
-            1
+            if op >= 16 && value == 0 { 2 } else { 1 }
         }
-    } else if op == 9 {
+    } else if op >= 18 && op <= 20 { release_place(out, name, op, data) }
+    else if op == 22 { release_tool(out, dir, name, data) }
+    else if op == 9 {
         let fd = os_open(dir, rt.global(str_hirsel), 0, 0)
         if !failed(fd) {
             if release_matches(fd, data) {
-                let argv = ptr(out)
-                let mut start = 0
-                let mut at = 0
-                let mut slot = 8
-                if cap >= 16 { rt.store64(argv, rt.global(str_hirsel)) }
-                while at < count(name) && slot + 16 <= cap {
-                    if rt.load8(ptr(name) + at) == 0 {
-                        rt.store64(argv + slot, ptr(name) + start)
-                        slot = slot + 8
-                        start = at + 1
-                    }
-                    at = at + 1
-                }
-                if start == count(name) && slot + 8 <= cap {
-                    rt.store64(argv + slot, 0)
-                    launch_release(fd, argv, rt.load64(rt.global(initial_env)))
+                if release_argv(ptr(out), name, cap, rt.global(str_hirsel)) {
+                    launch_release(fd, ptr(out), rt.load64(rt.global(initial_env)))
                 }
             }
             close_fd(fd)
