@@ -35,8 +35,103 @@ fn invoke(reader: bool, input: u64, exe: u64, dir: u64, argv: u64, output: u64) 
 // --package-store
 const package_store_option: Inline[u64, 2] = [0x67616b6361702d2d, 0x0065726f74732d65]
 
+// The run status slot: +0 wait status, +4 stage, +8 the `hirsel build --json`
+// reply, nonzero only for `prof run --json`. The stages are 1 build, 2 and 3
+// a missing fd 3 or 4, 4 and 5 a shared one, 6 guest finished, 7 request
+// refused. The checked reader renders them.
 @private_kernel
-fn build(cli: u64, package: u64, scratch: u64, store: u64, plan_end: u64) -> u64 noalloc {
+fn set_stage(status: u64, stage: u64) noalloc {
+    rt.store32(status + 4, stage)
+}
+
+@private_kernel
+fn structured(argv: u64) -> bool noalloc {
+    let op = rt.load64(argv)
+    let mut found = false
+    if op != 0 && c.strlen(op) == 3 && rt.load32(op) == 0x6e7572 {
+        let mut i = 8
+        let mut word = rt.load64(argv + i)
+        while word != 0 && !found {
+            let n = c.strlen(word)
+            if n == 2 && rt.load16(word) == 0x2d2d {
+                word = 0
+            } else {
+                found = n == 6 && rt.load32(word) == 0x736a2d2d && rt.load16(word + 4) == 0x6e6f
+                i = i + 8
+                word = rt.load64(argv + i)
+            }
+        }
+    }
+    found
+}
+
+// Runs before the launcher opens anything, so fds 3 and 4 are the caller's.
+@private_kernel
+fn guest_streams(buf: u64) -> u64 noalloc {
+    let known = rt.syscall(5, 1, buf) == 0
+    let mut stage = 0
+    let mut fd = 3
+    while fd < 5 && stage == 0 {
+        let flags = rt.syscall(72, fd, 3, 0)
+        if rt.sys_errno(flags) != 0 || (flags & 3) == 0 {
+            stage = fd - 1
+        } else if known
+            && rt.syscall(5, fd, buf + 256) == 0
+            && rt.load64(buf) == rt.load64(buf + 256)
+            && rt.load64(buf + 8) == rt.load64(buf + 264) {
+            stage = fd + 1
+        }
+        fd = fd + 1
+    }
+    stage
+}
+
+// result=%lu
+const result_format: Inline[u64, 2] = [0x253d746c75736572, 0x756c]
+
+// ,%lu
+const next_format: u64 = 0x756c252c
+
+@private_kernel
+fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noalloc {
+    let word = rt.stack_alloc(80, 8)
+    let stage = rt.load32(status + 4)
+    let errno = if rc == 0 {
+        0
+    } else {
+        0 - rc
+    }
+    let mut n = c.snprintf(word, 32, rt.global(result_format), stage)
+    n = n + c.snprintf(word + n, 24, rt.global(next_format), errno)
+    let _ = c.snprintf(word + n, 24, rt.global(next_format), rt.load32(status))
+    rt.store64(args + 8, word)
+    let mut failed = rt.syscall(8, rt.load64(status + 8), 0, 0)
+    if failed == 0 {
+        failed = invoke(true, rt.load64(status + 8), exe, limits, args, 1)
+    }
+    let good = rc == 0 && rt.load32(status) == 0
+    rt.store32(
+        status,
+        if good {
+            0
+        } else if stage > 1 && stage != 6 {
+            2 << 8
+        } else {
+            1 << 8
+        },
+    )
+    failed
+}
+
+@private_kernel
+fn build(
+    cli: u64,
+    package: u64,
+    scratch: u64,
+    store: u64,
+    plan_end: u64,
+    reply: u64,
+) -> u64 noalloc {
     let v = rt.stack_alloc(240, 8)
     rt.zero(v, 240)
     let exe = open_file(0 - 100, cli)
@@ -72,20 +167,33 @@ fn build(cli: u64, package: u64, scratch: u64, store: u64, plan_end: u64) -> u64
             rt.store64(v + 8, v + 128)
             rt.store64(options, v + 136)
             rt.store64(options + 8, v + 144)
-            rt.store64(options + 16, v + 200)
-            rt.store64(v + 200, 0x74726f7065722d2d)
-            rt.store64(v + 208, 0x73656d6172662d)
-            rt.store64(options + 24, v + 216)
+            rt.store64(options + 16, v + 216)
             rt.store64(v + 216, 0x6d2d666f72702d2d)
             rt.store64(v + 224, 0x007372656b7261)
-            let mut next = options + 32
+            let mut next = options + 24
+            if reply != 0 {
+                rt.store64(v + 200, 0x6e6f736a2d2d)
+                rt.store64(next, v + 200)
+                next = next + 8
+            }
             let mut extra = navigate(store)
             while extra < plan_end && rt.load8(extra) != 0 && next <= v + 104 {
                 rt.store64(next, extra)
                 next = next + 8
                 extra = navigate(extra)
             }
-            rc = invoke(false, 0, exe, 0, v, 2)
+            rc = invoke(
+                false,
+                0,
+                exe,
+                0,
+                v,
+                if reply == 0 {
+                    2
+                } else {
+                    reply
+                },
+            )
         }
         if exe != 0 {
             close_file(exe)
@@ -300,7 +408,10 @@ fn supervise(
                     rc = if cli == 0 {
                         0 - 22
                     } else {
-                        build(cli, first, scratch, navigate(item), plan_end)
+                        build(cli, first, scratch, navigate(item), plan_end, rt.load64(status + 8))
+                    }
+                    if rc != 0 {
+                        set_stage(status, 1)
                     }
                 }
                 // Run uses the optional file slot after argv for --debug.
@@ -383,6 +494,9 @@ fn supervise(
                                     buf,
                                     flight,
                                 )
+                                if rc == 0 {
+                                    set_stage(status, 6)
+                                }
                             }
                         }
                         if flight != 0 {
@@ -459,30 +573,59 @@ fn supervise(
     rc
 }
 
+// /proc/sys/kernel
+const kernel_limits: Inline[u64, 3] = [0x79732f636f72702f, 0x6c656e72656b2f73, 0x0]
+
 @private_kernel
 fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noalloc {
+    let mut skip = 1
+    let mut cli = 0
+    if argc >= 4 {
+        let arg = rt.load64(argv + 8)
+        if c.strlen(arg) == 5 && rt.load32(arg) == 0x6c632d2d && rt.load8(arg + 4) == 105 {
+            cli = rt.load64(argv + 16)
+            skip = 3
+        }
+    }
+    let json = skip < argc && structured(argv + 8 * skip)
+    if json {
+        set_stage(status, guest_streams(buf))
+    }
     let exe = checked_image(buf)
     let args = c.calloc(argc + 2, 8)
     let tag = rt.stack_alloc(16, 8)
     rt.store64(tag, 0x006e616c70)
     let mut rc = exe
     if rt.sys_errno(exe) == 0 && args != 0 {
-        let mut skip = 1
-        let mut cli = 0
-        if argc >= 4 {
-            let arg = rt.load64(argv + 8)
-            if c.strlen(arg) == 5 && rt.load32(arg) == 0x6c632d2d && rt.load8(arg + 4) == 105 {
-                cli = rt.load64(argv + 16)
-                skip = 3
-            }
+        // The checked plan compares the CPU rate with this directory's ceiling.
+        let opened = rt.syscall(257, 0 - 100, rt.global(kernel_limits), dir_flags(), 0)
+        let limits = if rt.sys_errno(opened) == 0 {
+            opened
+        } else {
+            0
         }
         rt.store64(args, rt.load64(argv))
         rt.store64(args + 8, tag)
         rt.copy(args + 16, argv + 8 * skip, (argc - skip) * 8)
         let planfd = rt.syscall(319, tag, 1)
         rc = planfd
-        if rt.sys_errno(planfd) == 0 {
-            rc = invoke(true, 0, exe, 0, args, planfd)
+        if json && rt.sys_errno(planfd) == 0 {
+            let reply = rt.syscall(319, tag, 1)
+            if rt.sys_errno(reply) == 0 {
+                rt.store64(status + 8, reply)
+            } else {
+                rc = reply
+            }
+        }
+        if rt.sys_errno(planfd) == 0 && rt.sys_errno(rc) == 0 {
+            rc = if rt.load32(status + 4) != 0 {
+                0 - 125
+            } else {
+                invoke(true, 0, exe, limits, args, planfd)
+            }
+            if rc != 0 && rt.load32(status + 4) == 0 {
+                set_stage(status, 7)
+            }
             if rc == 0 {
                 let size = rt.syscall(8, planfd, 0, 2)
                 rc = 0 - 71
@@ -495,6 +638,12 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
             }
             close_file(planfd)
         }
+        if rt.load64(status + 8) != 0 {
+            rc = respond(exe, limits, args, status, rc)
+        }
+        if limits != 0 {
+            close_file(limits)
+        }
         if exe != 0 {
             close_file(exe)
         }
@@ -505,8 +654,8 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
 @private_kernel
 pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
     let buf = rt.syscall(9, 0, 270336, 3, 34, 0 - 1, 0)
-    let status = rt.stack_alloc(8, 8)
-    rt.store64(status, 0)
+    let status = rt.stack_alloc(16, 8)
+    rt.zero(status, 16)
     let mut rc = buf
     if rt.sys_errno(buf) == 0 {
         let op = rt.load64(argv + 8)

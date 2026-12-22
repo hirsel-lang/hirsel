@@ -159,10 +159,13 @@ The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
 such as `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns`
 (exit 2 with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
-The guest inherits standard streams by default.
-`prof run --json` uses [structured execution](cli.md#structured-execution).
-An unsuccessful guest exit gives command status 1. The command writes the
-profile after the guest exits.
+The guest inherits standard streams by default, and the command returns the
+guest's exit code. `prof run --json` uses
+[structured execution](cli.md#structured-execution): guest output goes to file
+descriptors 3 and 4, and standard output carries one document whose `result` has
+the `build` report and the `guest` exit code or signal. An unsuccessful guest
+exit then gives command status 1, and an invalid request gives status 2. The
+command writes the profile after the guest exits.
 
 The profiler opens perf events before releasing the child to exec.
 Linux enables the events at exec.
@@ -170,7 +173,9 @@ Linux enables the events at exec.
 ### Sampling and unwinding
 
 Sampling uses `CLOCK_MONOTONIC`, per-CPU mmap rings and a timestamp merge across CPUs. The
-capture records kernel-reported losses. The observer binds [CPU frequency](../operator-settings.md#host-prof-cpu-hz) and [Linux stack bytes](../operator-settings.md#host-prof-stack-bytes) at capture start.
+capture records kernel-reported losses. The observer binds [CPU frequency](../operator-settings.md#host-prof-cpu-hz) and [Linux stack bytes](../operator-settings.md#host-prof-stack-bytes) at capture start. Linux
+refuses a rate above `/proc/sys/kernel/perf_event_max_sample_rate` before it builds
+or starts the program, naming the setting and the ceiling.
 
 Full Linux captures choose power-of-two data pages per ring from the stack
 copy size and frequency. Growth above 64 data pages accounts for all CPU

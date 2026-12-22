@@ -1,0 +1,264 @@
+/// The kernel's CPU sampling ceiling, read below /proc/sys/kernel.
+pub const RATE_CEILING: String = "perf_event_max_sample_rate"
+
+/// Refuses a CPU rate that perf_event_open would reject with a bare EINVAL.
+/// An absent or malformed ceiling leaves the decision to the kernel.
+pub fn admit_rate(r: Request, ceiling: String) -> Result[(), String] {
+    if r.replay || r.op != "run" && r.op != "exec" && r.op != "attach" {
+        return Ok(())
+    }
+    let Ok(max) = int.parse_uint(string.trim(ceiling), 10) else {
+        return Ok(())
+    }
+    if r.hz > max {
+        return Error(
+            "host.prof.cpu_hz \(r.hz) exceeds /proc/sys/kernel/\(RATE_CEILING) (\(max)); lower host.prof.cpu_hz",
+        )
+    }
+    Ok(())
+}
+
+/// Whether `run` answers with one document. The launcher applies the same rule.
+pub fn structured(words: List[String]) -> bool {
+    if list.is_empty(words) || words[0] != "run" {
+        return false
+    }
+    for word in words {
+        if word == "--" {
+            return false
+        }
+        if word == "--json" {
+            return true
+        }
+    }
+    false
+}
+
+type Failure {
+    code: String,
+    class: String,
+    kind: String,
+    outcome: String,
+    effect: String,
+    message: String,
+    diagnostics: Option[String],
+}
+
+fn failure(code: String, class: String, kind: String, effect: String, message: String) -> Failure {
+    let outcome = if class == "invalid" {
+        "Invalid"
+    } else if code == "guest_failed" {
+        "GuestFailed"
+    } else {
+        "Refused"
+    }
+    Failure(
+        code: clone(code),
+        class: clone(class),
+        kind: clone(kind),
+        outcome: outcome,
+        effect: clone(effect),
+        message: clone(message),
+        diagnostics: None,
+    )
+}
+
+/// Encodes the `prof run --json` document. `report` is the launcher's
+/// STAGE,ERRNO,WAIT-STATUS, `refused` the request's own error and `build` the
+/// `hirsel build --json` document, empty before the build.
+pub fn run_reply(report: String, refused: Option[String], build: String) -> Result[String, String] {
+    let mut n: List[u64] = []
+    let mut pos = 0u64
+    while let Some((part, next)) = string.next_split(report, pos, ",") {
+        pos = next
+        list.push(mut n, int.parse_uint(part, 10) ?=> |_| "invalid run report")
+    }
+    if list.len(n) != 3 {
+        return Error("invalid run report")
+    }
+    let (stage, errno, status) = (n[0], n[1], n[2])
+    let mut built = clone("null")
+    let mut diagnostics: Option[String] = None
+    let mut message: Option[String] = None
+    if !string.is_empty(build) {
+        region r {
+            let doc = std.json.parse(r, build) ?=> |_| "invalid build report"
+            if let Some(error) = std.json.field(doc, "error") {
+                if let Some(text) = std.json.field(error, "message") {
+                    if let Some(said) = std.json.as_text(text) {
+                        message = Some(clone(said))
+                    }
+                }
+            }
+        }
+        std.json.decode(
+            build,
+            scoped fn(whole: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
+                std.json.visit_object(
+                    whole,
+                    mut c,
+                    scoped fn(
+                        key: String,
+                        s: String,
+                        mut at: std.json.Cursor,
+                    ) -> Result[std.json.VisitControl, std.json.Error] {
+                        let raw = std.json.read_raw(s, mut at)?
+                        if key == "result" {
+                            built = clone(raw)
+                        } else if key == "diagnostics" && raw != "[]" {
+                            diagnostics = Some(clone(raw))
+                        }
+                        Ok(Continue)
+                    },
+                )
+            },
+        )
+            ?=> |_| "invalid build report"
+    }
+    let signal = status & 127
+    let code = status >> 8 & 255
+    let failed: Option[Failure] = match stage {
+        1 => {
+            let mut f = failure(
+                "build_refused",
+                "negative",
+                "refusal",
+                "none",
+                option.unwrap_or(message, "the package did not build"),
+            )
+            f.diagnostics = take diagnostics
+            Some(take f)
+        },
+        _ if stage == 2
+            || stage
+                == 3 => Some(failure(
+            "invalid_input",
+            "invalid",
+            "input",
+            "none", "redirect writable fd \(stage + 1) before structured execution",
+        )),
+        _ if stage == 4
+            || stage
+                == 5 => Some(failure(
+            "invalid_input",
+            "invalid",
+            "input",
+            "none", "fd \(stage - 1) shares the JSON output destination",
+        )),
+        6 if errno
+            != 0 => Some(failure(
+            "execution_failed",
+            "negative",
+            "runtime",
+            "partial",
+            "the guest finished but its profile was not written",
+        )),
+        6 if signal
+            != 0 => Some(failure(
+            "guest_failed",
+            "negative",
+            "runtime",
+            "committed", "guest was killed by signal \(signal)",
+        )),
+        6 if code
+            != 0 => Some(failure(
+            "guest_failed",
+            "negative",
+            "runtime",
+            "committed", "guest exited with status \(code)",
+        )),
+        6 => None,
+        7 => Some(failure(
+            "invalid_input",
+            "invalid",
+            "input",
+            "none",
+            option.unwrap_or(refused, "the profiler refused the request"),
+        )),
+        _ => Some(failure(
+            "launch_failed",
+            "negative",
+            "runtime",
+            "none", "the profiler could not run the program (errno \(errno))",
+        )),
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "v", 2)
+    std.json.builder_field_str(mut b, "command", "prof run")
+    std.json.builder_field_str(mut b, "contract", "execute")
+    let (exit, class, outcome, effect) = match failed {
+        Some(f) => (
+            if f.class == "invalid" {
+                2u64
+            } else {
+                1
+            },
+            clone(f.class),
+            clone(f.outcome),
+            clone(f.effect),
+        ),
+        None => (0u64, "ok", "Exited", "committed"),
+    }
+    std.json.builder_field_u64(mut b, "exit", exit)
+    std.json.builder_field_str(mut b, "exit_class", class)
+    std.json.builder_field_object(mut b, "outcome")
+    std.json.builder_field_str(mut b, "kind", outcome)
+    std.json.builder_field_str(mut b, "effect", effect)
+    std.json.end_object(mut b)
+    if stage == 1 || stage == 6 || stage == 0 {
+        std.json.builder_field_object(mut b, "result")
+        std.json.builder_field_raw(mut b, "build", built) ?=> |_| "invalid build report"
+        if stage == 6 {
+            std.json.builder_field_object(mut b, "guest")
+            let (exited, killed): (Option[u64], Option[u64]) = if signal == 0 {
+                (Some(code), None)
+            } else {
+                (None, Some(signal))
+            }
+            std.json.builder_field_opt_u64(mut b, "exit", exited)
+            std.json.builder_field_opt_u64(mut b, "signal", killed)
+            std.json.end_object(mut b)
+        } else {
+            std.json.builder_field_null(mut b, "guest")
+        }
+        std.json.end_object(mut b)
+    } else {
+        std.json.builder_field_null(mut b, "result")
+    }
+    match failed {
+        None => {
+            std.json.builder_field_array(mut b, "diagnostics")
+            std.json.end_array(mut b)
+            std.json.builder_field_null(mut b, "error")
+        },
+        Some(f) => {
+            if let Some(raw) = f.diagnostics {
+                std.json.builder_field_raw(mut b, "diagnostics", raw) ?=> |_| "invalid diagnostics"
+            } else {
+                std.json.builder_field_array(mut b, "diagnostics")
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "severity", "error")
+                std.json.builder_field_str(mut b, "kind", f.kind)
+                std.json.builder_field_str(mut b, "code", f.code)
+                std.json.builder_field_str(mut b, "message", f.message)
+                std.json.end_object(mut b)
+                std.json.end_array(mut b)
+            }
+            std.json.builder_field_object(mut b, "error")
+            std.json.builder_field_str(mut b, "code", f.code)
+            std.json.builder_field_str(mut b, "exit_class", f.class)
+            std.json.builder_field_str(mut b, "message", f.message)
+            std.json.builder_field_object(mut b, "retry")
+            std.json.builder_field_str(mut b, "kind", "none")
+            std.json.end_object(mut b)
+            std.json.end_object(mut b)
+        },
+    }
+    std.json.builder_field_array(mut b, "next")
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    let mut out = std.json.finish_builder(take b)
+    string.push_char(mut out, '\n')
+    Ok(take out)
+}
