@@ -58,6 +58,7 @@ pub type Outcome {
     load1: Option[f64],
     tier: Option[String],
     scale: Option[workload.Scale],
+    compiler_samples: List[String],
     status: Status,
     why: String,
     values: List[Value],
@@ -277,6 +278,9 @@ pub fn median(values: List[f64]) -> f64 {
 }
 
 fn wants_output(row: workload.Row, arm: workload.Arm) -> bool {
+    if list.contains(arm.argv, "--self-profile") {
+        return true
+    }
     for m in row.metrics {
         let reads = match m.source {
             LowerCodegen => true,
@@ -366,6 +370,167 @@ pub fn lower_codegen(doc: std.json.Json) -> Result[f64, String] {
     Ok(output(doc, lower)? + output(doc, codegen)?)
 }
 
+pub fn cache_source(payload: std.json.Json) -> String {
+    let Some(rows) = std.json.field(payload, "cache") else {
+        return "unknown"
+    }
+    let mut hits = false
+    let mut misses = false
+    let mut remote = false
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+        let Some(row) = std.json.array_get(rows, i) else {
+            continue
+        }
+        if std.json.text_field(row, "tier") != Ok(string.from("remote")) {
+            continue
+        }
+        remote = true
+        if let Ok(h) = std.json.u64_field(row, "hits") {
+            hits = hits || h > 0
+        }
+        if let Ok(m) = std.json.u64_field(row, "misses") {
+            misses = misses || m > 0
+        }
+    }
+    if hits && misses {
+        return "remote-mixed"
+    }
+    if hits {
+        return "remote-hit"
+    }
+    if misses {
+        return "remote-miss"
+    }
+    if remote {
+        return "remote-unclassified"
+    }
+    "local"
+}
+
+/// A depot may already hold some or all of a first request. Never compare a
+/// hit with a miss just because the two commands occupied the same slot.
+pub fn cache_setting(reports: List[String], local: bool) -> Result[String, String] {
+    let mut source = string.new()
+    for report in reports {
+        region r {
+            let Ok(doc) = std.json.parse(r, report) else {
+                return Error("invalid cache report")
+            }
+            let Ok(next) = std.json.text_field(doc, "cache_source") else {
+                return Error("missing cache source")
+            }
+            if local && next != "local" {
+                return Error("local cache control was not local")
+            }
+            if !local && next != "remote-hit" && next != "remote-miss" && next != "remote-mixed" {
+                return Error("no remote lookup reported")
+            }
+            if !string.is_empty(source) && source != next {
+                return Error("cache samples have different lookup outcomes")
+            }
+            source = clone(next)
+        }
+    }
+    if string.is_empty(source) {
+        return Error("missing cache report")
+    }
+    Ok(take source)
+}
+
+/// Keep producer detail outside the metric vector. Missing counters stay absent.
+pub fn compiler_sample(stdout: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, answer(stdout)) else {
+            return None
+        }
+        let Some(payload) = std.json.field(doc, "result") else {
+            return None
+        }
+        let mut b = std.json.builder()
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "cache_source", cache_source(payload))
+        for key in [
+            "counters",
+            "work",
+            "phases",
+            "profile",
+            "passes",
+            "cache",
+            "incremental",
+            "invalidation",
+            "proofs",
+            "dependencies",
+            "rechecked",
+            "checked_definitions",
+            "summary",
+            "link",
+            "replay",
+            "keys",
+            "invalidation_reasons",
+            "proof_replay",
+            "proof_decoding",
+            "keys_rebuilt",
+            "dependencies_visited",
+        ] {
+            if let Some(value) = std.json.field(payload, key) {
+                let mut raw = string.new()
+                std.json.push_json(mut raw, value)
+                std.json.builder_key(mut b, key)
+                assert(result.is_ok(std.json.builder_raw(mut b, raw)))
+            }
+        }
+        std.json.end_object(mut b)
+        Some(std.json.finish_builder(take b))
+    }
+}
+
+pub fn profile_missing(doc: std.json.Json) -> Result[bool, String] {
+    if let Some(hit) = at_path(doc, "/result/native/artifact_hit") {
+        if std.json.as_bool(hit) == Some(true) {
+            return Ok(false)
+        }
+    }
+    let Some(rows) = at_path(doc, "/result/profile") else {
+        return Error("the requested profile is missing")
+    }
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("the profile is not an array")
+    }
+    let mut positive = false
+    let mut unavailable = false
+    for i in 0u64 .. n {
+        let Some(phase) = std.json.array_get(rows, i) else {
+            return Error("missing profile phase")
+        }
+        match std.json.field(phase, "instructions_u") {
+            Some(Null) => {
+                unavailable = true
+            },
+            Some(v) => {
+                let Some(count) = std.json.as_u64(v) else {
+                    return Error("invalid instructions_u in profile")
+                }
+                positive = positive || count > 0
+            },
+            None => return Error("profile phase has no instructions_u"),
+        }
+    }
+    let mut active = false
+    for path in [
+        "/result/counters/compiled",
+        "/result/counters/rechecked",
+        "/result/counters/relinked",
+    ] {
+        if let Some(v) = at_path(doc, path) {
+            active = active || option.unwrap_or(std.json.as_u64(v), 0u64) > 0
+        }
+    }
+    if active && !positive && !unavailable {
+        return Error("nonempty build reported no positive instructions_u in any phase")
+    }
+    Ok(unavailable)
+}
+
 fn read_in[in r](
     row: workload.Row,
     arm: workload.Arm,
@@ -378,6 +543,9 @@ fn read_in[in r](
     }
     let mut same: List[String] = list.new()
     for path in row.checks.same {
+        if path == "observation" {
+            continue
+        }
         if path == workload.ARTIFACT {
             let Some(digest) = s.artifact else {
                 return Error(string.from("no artifact was recorded"))
@@ -391,6 +559,19 @@ fn read_in[in r](
         let mut text = string.new()
         spelled(x, mut text)
         list.push(mut same, take text)
+    }
+    if list.contains(arm.argv, "--self-profile") && profile_missing(doc)? {
+        // A smoke build exercises the profile format even on hosts without a
+        // PMU. A benchmark asking for instructions must report unavailable.
+        for metric in row.metrics {
+            if metric.source == Counter(workload.DECIDING) {
+                return Ok(Reading(
+                    values: list.new(),
+                    same: take same,
+                    unavailable: Some("phase PMU unavailable"),
+                ))
+            }
+        }
     }
     let mut values: List[f64] = list.new()
     for m in row.metrics {
@@ -770,6 +951,7 @@ pub type Growth {
     metric: String,
     points: u64,
     /// The largest distance from the least-squares line, in percent of the largest value.
+    slope: f64,
     off_pct: f64,
     linear: bool
 }
@@ -780,7 +962,7 @@ const LINEAR: f64 = 0.05
 
 /// The largest distance of `ys` from their least-squares line over `xs`, as a share of the
 /// largest y.
-pub fn bend(xs: List[f64], ys: List[f64]) -> f64 {
+fn fit(xs: List[f64], ys: List[f64]) -> (f64, f64) {
     let n: f64 = float.from_int(list.len(xs))
     let mut sx = 0.0f64
     let mut sy = 0.0f64
@@ -805,7 +987,7 @@ pub fn bend(xs: List[f64], ys: List[f64]) -> f64 {
             worst = off
         }
     }
-    worst / top
+    (sxy / sxx, worst / top)
 }
 
 /// Every series with at least four measured sizes, by its deciding count.
@@ -842,7 +1024,7 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
         if list.len(xs) < 4 {
             continue
         }
-        let off = bend(xs, ys)
+        let (slope, off) = fit(xs, ys)
         list.push(
             mut out,
             Growth(
@@ -851,6 +1033,7 @@ pub fn growth(outcomes: List[Outcome]) -> List[Growth] {
                 series: clone(s.series),
                 metric: metric,
                 points: list.len(xs),
+                slope: slope,
                 off_pct: off * 100.0,
                 linear: off <= LINEAR,
             ),
@@ -1003,6 +1186,14 @@ pub fn result_json(r: Report) -> String {
         }
         std.json.builder_field_str(mut b, "status", status_text(o.status))
         std.json.builder_field_str(mut b, "why", o.why)
+        if !list.is_empty(o.compiler_samples) {
+            std.json.builder_key(mut b, "compiler_samples")
+            std.json.begin_array(mut b)
+            for report in o.compiler_samples {
+                assert(result.is_ok(std.json.builder_raw(mut b, report)))
+            }
+            std.json.end_array(mut b)
+        }
         std.json.builder_key(mut b, "metrics")
         std.json.begin_array(mut b)
         for v in o.values {
@@ -1084,6 +1275,7 @@ pub fn result_json(r: Report) -> String {
         std.json.builder_field_str(mut b, "engine", g.engine)
         std.json.builder_field_str(mut b, "metric", g.metric)
         std.json.builder_field_u64(mut b, "points", g.points)
+        std.json.builder_field_f64(mut b, "instructions_per_unit", g.slope)
         std.json.builder_field_f64(mut b, "off_line_pct", g.off_pct)
         std.json.builder_field_bool(mut b, "linear", g.linear)
         std.json.end_object(mut b)
@@ -1408,7 +1600,7 @@ pub fn report_text(r: Report) -> String {
     if !list.is_empty(series) {
         string.push(
             mut out,
-            "\n| Series | Engine | Metric | Sizes | Farthest from a line | Growth |\n|---|---|---|---:|---:|---|\n",
+            "\n| Series | Engine | Metric | Sizes | Instructions per unit | Farthest from a line | Growth |\n|---|---|---|---:|---:|---:|---|\n",
         )
         for g in series {
             let shape = if g.linear {
@@ -1417,7 +1609,7 @@ pub fn report_text(r: Report) -> String {
                 "NOT LINEAR"
             }
             string.push(
-                mut out, "| \(g.workload)/\(g.series) | \(g.engine) | \(g.metric) | \(g.points) | \(fixed(g.off_pct, 1))% | \(shape) |\n",
+                mut out, "| \(g.workload)/\(g.series) | \(g.engine) | \(g.metric) | \(g.points) | \(fixed(g.slope, 1)) | \(fixed(g.off_pct, 1))% | \(shape) |\n",
             )
         }
     }

@@ -198,10 +198,13 @@ workloads packed in it, so share it only with people who may see them.
   the version and nothing that varies between runs.
 - `setup` runs once before the rows. `server` starts before every sample. The
   word after its `ready` line becomes `{port}`.
-- Engines take turns within each sample. Ratios in the report compare the first
+- Engines take turns within each sample. The starting engine rotates each round.
+  Ratios in the report compare the first
   engine with the others.
 - An engine's `before` is a list of commands. They run in order before each of its
   samples, in the sample's working directory and outside the measurement.
+  Set `refusal_before` to the one-based index of a step that must exit 1 during
+  recovery testing. Every other step must succeed.
 - An engine's command must end with the status `exit`, 0 unless given. A compiler
   that should refuse a broken program is measured this way.
 - `from` names where a metric comes from:
@@ -233,7 +236,8 @@ workloads packed in it, so share it only with people who may see them.
   bounds them, `equal` compares two of them, `same` must agree across engines and samples,
   `stdout_sha256` fixes stdout, and `verify` must exit 0 given the file
   `{output}`. A path in `same` may name a whole list or object, and the entry
-  `artifact` stands for the bytes of the row's `artifact` file.
+  `artifact` stands for the bytes of the row's `artifact` file. Use `observation`
+  to compare the stdout of the row's untimed `verify` command.
 - An engine can have `checks` of its own beside the row's, without `same`. A row that
   measures an incremental build next to a clean one gives only the first a budget,
   and `same` holds both to one image and one set of diagnostics.
@@ -242,5 +246,15 @@ workloads packed in it, so share it only with people who may see them.
 - `{bundle}`, `{workload}`, `{toolchain}`, `{setup}`, `{work}` and `{sample}` name
   the bundle, the workload's directory, the bundled `hirsel` directory, the
   setup directory, the sample's empty working directory and its number.
+  `{cpu}` names the first CPU the runner may use on Linux.
 
 Unknown keys are refused.
+
+Compiler rows preserve available phase, work, pass, profile and cache records in
+`compiler_samples`, including reports from rejected attempts. A null phase
+instruction count makes an instruction benchmark unavailable. Smoke runs can
+still check the profile format. An active build with all counts
+zero fails. An executable cache hit need not run a phase. For compiler builds
+in the `cache` tier, `--no-remote-cache` identifies the local control. The runner
+requires evidence of remote lookups otherwise and compares only matching
+lookup outcomes. A partially populated depot has its own `remote-mixed` outcome.

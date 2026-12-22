@@ -624,6 +624,7 @@ fn sample(
     arm: workload.Arm,
     dir: String,
     vars: List[(String, String)],
+    mut reports: List[String],
 ) -> Result[judge.Reading, String] waits {
     let side = "\(dir)/.runner"
     directory(env, side)?
@@ -631,22 +632,38 @@ fn sample(
         Some(s) => Some(workload.Server(argv: workload.fill(s.argv, vars), ready: clone(s.ready))),
         None => None,
     }
-    for words in arm.before {
-        let argv = workload.fill(words, vars)
-        let _ = launch(env, dir, side, unwatched(), None, argv, 0u64, PREPARE_S)
+    for i in 0u64 .. list.len(arm.before) {
+        let argv = workload.fill(arm.before[i], vars)
+        let expected = if arm.refusal_before == Some(i + 1u64) {
+            1u64
+        } else {
+            0u64
+        }
+        let _ = launch(env, dir, side, unwatched(), None, argv, expected, PREPARE_S)
             ?=> |why| "before: \(why)"
     }
     let watch = watch_of(env, row)
     let argv = workload.fill(arm.argv, vars)
     let (stdout, wall_ns) = launch(env, dir, side, watch, server, argv, arm.exit, row.timeout_s)?
     let (around, artifact) = recorded(env, row, watch, side, wall_ns, vars)?
+    if list.contains(argv, "--report-phases")
+        || list.contains(argv, "--self-profile")
+        || (
+            list.contains(argv, "--json")
+                && (list.contains(argv, "check") || list.contains(argv, "test"))
+        ) {
+        if let Some(report) = judge.compiler_sample(stdout) {
+            list.push(mut reports, clone(report))
+        }
+    }
     let got = judge.Sample(around: around, artifact: artifact, stdout: stdout)
-    let reading = judge.read(row, arm, got)?
+    let mut reading = judge.read(row, arm, got)?
     let mut commands: List[List[String]] = [clone(row.checks.verify)]
     if let Some(own) = arm.checks {
         list.push(mut commands, clone(own.verify))
     }
-    for words in commands {
+    for i in 0u64 .. list.len(commands) {
+        let words = view commands[i]
         if list.is_empty(words) {
             continue
         }
@@ -654,8 +671,14 @@ fn sample(
         let mut more = clone(vars)
         list.push(mut more, ("output", "\(side)/stdout"))
         let argv = workload.fill(words, more)
-        let _ = launch(env, dir, side, unwatched(), None, argv, 0u64, PREPARE_S)
+        let (
+            observation,
+            _,
+        ) = launch(env, dir, side, unwatched(), None, argv, 0u64, PREPARE_S)
             ?=> |why| "verify refused the sample: \(why)"
+        if i == 0 && list.contains(row.checks.same, "observation") {
+            list.push(mut reading.same, clone(observation))
+        }
     }
     Ok(reading)
 }
@@ -667,16 +690,19 @@ fn measure(
     row: workload.Row,
     work: String,
     vars: List[(String, String)],
+    mut reports: List[List[String]],
 ) -> List[Result[List[List[f64]], (judge.Status, String)]] waits {
     let mut taken: List[List[List[f64]]] = list.new()
     let mut refused: List[Option[(judge.Status, String)]] = list.new()
     for _ in row.arms {
         list.push(mut taken, list.new())
         list.push(mut refused, None)
+        list.push(mut reports, list.new())
     }
     let mut same: Option[List[String]] = None
     for k in 0u64 .. row.warmup + row.samples {
-        for i in 0u64 .. list.len(row.arms) {
+        for offset in 0u64 .. list.len(row.arms) {
+            let i = (offset + k) % list.len(row.arms)
             if option.is_some(refused[i]) {
                 continue
             }
@@ -685,7 +711,25 @@ fn measure(
             let mut here = clone(vars)
             list.push(mut here, ("sample", "\(k)"))
             list.push(mut here, ("work", clone(dir)))
-            let got = sample(env, row, row.arms[i], dir, here)
+            if list.contains(row.arms[i].argv, "{cpu}") {
+                if let Ok(status) = read(env, "/proc/self/status", 65536u64) {
+                    if let Some(allowed) = proc_field(status, "Cpus_allowed_list") {
+                        let group = option.unwrap_or(
+                            string.find(allowed, 0, ","),
+                            string.byte_len(allowed),
+                        )
+                        let range = option.unwrap_or(string.find(allowed, 0, "-"), group)
+                        list.push(
+                            mut here,
+                            (
+                                "cpu",
+                                string.from(string.slice(allowed, 0, std.order.min(group, range))),
+                            ),
+                        )
+                    }
+                }
+            }
+            let got = sample(env, row, row.arms[i], dir, here, mut reports[i])
             cleared(env, dir)
             let r = match take got {
                 Ok(take r) => take r,
@@ -900,7 +944,8 @@ fn dry_run(
             let mut once = clone(r)
             once.warmup = 0u64
             once.samples = 1u64
-            let taken = measure(env, once, work, vars)
+            let mut reports: List[List[String]] = list.new()
+            let taken = measure(env, once, work, vars, mut reports)
             let mut ok = true
             for i in 0u64 .. list.len(taken) {
                 if let Error((status, why)) = taken[i] {
@@ -1070,16 +1115,32 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                 blocked = Some((NotRun, "not selected"))
             }
             let mut measured: List[Result[List[List[f64]], (judge.Status, String)]] = list.new()
+            let mut reports: List[List[String]] = list.new()
             let mut measured_at: Option[u64] = None
             let mut load: Option[f64] = None
             if option.is_none(blocked) {
                 note(env, "\(id): \(r.samples) samples of \(list.len(r.arms)) engines")
                 load = load1(env)
-                measured = measure(env, r, work, vars)
+                measured = measure(env, r, work, vars, mut reports)
                 measured_at = Some(now_s(env))
             }
             for i in 0u64 .. list.len(r.arms) {
                 let arm = r.arms[i]
+                let mut setting = clone(tools)
+                if option.is_none(blocked)
+                    && list.contains(arm.argv, "--report-phases")
+                    && r.tier == Some(string.from("cache"))
+                    && result.is_ok(measured[i]) {
+                    match judge.cache_setting(
+                        reports[i],
+                        list.contains(arm.argv, "--no-remote-cache"),
+                    ) {
+                        Ok(source) => string.push(mut setting, "\ncache=\(source)"),
+                        Error(reason) => {
+                            measured[i] = Error((Unmet, clone(reason)))
+                        },
+                    }
+                }
                 let (
                     status,
                     why,
@@ -1093,7 +1154,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                             id,
                             arm.engine,
                             f.digest,
-                            tools,
+                            setting,
                             here,
                             base,
                             r.metrics,
@@ -1109,7 +1170,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                         row: clone(r.id),
                         engine: clone(arm.engine),
                         digest: clone(f.digest),
-                        tools: clone(tools),
+                        tools: take setting,
                         commit: match f.w.commit {
                             Some(c) => clone(c),
                             None => clone(b.commit),
@@ -1123,6 +1184,11 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                         load1: load,
                         tier: clone(r.tier),
                         scale: clone(r.scale),
+                        compiler_samples: if list.is_empty(reports) {
+                            list.new()
+                        } else {
+                            clone(reports[i])
+                        },
                         status: status,
                         why: why,
                         last_ok: if list.is_empty(values) && status != NotRun {
