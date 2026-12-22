@@ -33,7 +33,7 @@ refuse_ordinary() {
         echo "ordinary package accepted $1" >&2
         exit 1
     fi
-    grep -Fq 'unknown function' log || { cat log >&2; exit 1; }
+    grep -Fq 'LANG-7' log || { cat log >&2; exit 1; }
 }
 
 emit_case() {
@@ -162,7 +162,7 @@ echo 'constant-size copies and clears execution passed'
 
 "$tool" --runtime-build --emit=archive <"$here/unwind.hirsel" >unwind.a
 readelf --debug-dump=frames unwind.a >frames
-test "$(grep -c ' FDE ' frames)" = 3
+test "$(grep -c ' FDE ' frames)" = 4
 grep -Fq 'DW_CFA_restore: r6 (rbp)' frames
 cc -std=c11 -O2 -fomit-frame-pointer -Wall -Wextra -Werror "$here/unwind.c" unwind.a -o unwind
 ./unwind

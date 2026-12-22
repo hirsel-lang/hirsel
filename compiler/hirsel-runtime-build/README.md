@@ -99,6 +99,9 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   memory and use a hidden result pointer. Homogeneous floating records up
   to 16 bytes use one XMM register per eightbyte. Pass small records that
   mix floating and other field types by pointer.
+* On x86-64 the most used words of a frame live in registers. R8 to R11 hold
+  a word only while no call or intrinsic runs. RBX and R12 to R15 outlast
+  both, so an intrinsic must preserve them.
 * Use `u8`, `u16`, `u32`, `u64`, their signed `i` counterparts, and `bool`.
   Unsuffixed positive integers default to u64, negative integers to i64,
   and floats to f64. Use literal suffixes for other widths. Integer casts
@@ -289,7 +292,8 @@ CAS failure.
 All three targets emit DWARF CFI for every definition including local helpers.
 The Linux x86-64 archive uses R_X86_64_PC32 fixups in .rela.eh_frame. The C
 consumer checks the push, frame pointer and leave rules with readelf and
-unwinds a three-function chain via _Unwind_Backtrace. The CFI describes
+unwinds a three-function chain via _Unwind_Backtrace. A function that keeps
+values in RBX or R12 to R15 saves them below RBP and has a row for each. The CFI describes
 an ordinary call stack. It cannot connect independently switched stacks.
 
 For the Darwin integration test, set `RUNTIME_ROOT` to a checkout containing

@@ -76,6 +76,82 @@ static void guarded_frame(void) {
 }
 #endif
 
+extern uint64_t hirsel_core_weave(uint64_t, uint64_t, uint64_t, uint64_t,
+                                  uint64_t, uint64_t, uint64_t, uint64_t);
+
+#if defined(__linux__) && defined(__x86_64__)
+// Calls with a value in each register that a function must keep.
+extern uint64_t hold(const uint64_t args[8]);
+__asm__(".text\n"
+        "hold:\n"
+        ".cfi_startproc\n"
+        "push %rbx\n.cfi_adjust_cfa_offset 8\n"
+        "push %r12\n.cfi_adjust_cfa_offset 8\n"
+        "push %r13\n.cfi_adjust_cfa_offset 8\n"
+        "push %r14\n.cfi_adjust_cfa_offset 8\n"
+        "push %r15\n.cfi_adjust_cfa_offset 8\n"
+        "mov $1003,%ebx\nmov $1012,%r12d\nmov $1013,%r13d\nmov $1014,%r14d\nmov $1015,%r15d\n"
+        "push 56(%rdi)\n.cfi_adjust_cfa_offset 8\n"
+        "push 48(%rdi)\n.cfi_adjust_cfa_offset 8\n"
+        "mov 40(%rdi),%r9\nmov 32(%rdi),%r8\nmov 24(%rdi),%rcx\n"
+        "mov 16(%rdi),%rdx\nmov 8(%rdi),%rsi\nmov (%rdi),%rdi\n"
+        "call hirsel_core_weave\n"
+        "add $16,%rsp\n.cfi_adjust_cfa_offset -16\n"
+        "xor %ecx,%ecx\n"
+        "cmp $1003,%rbx\ncmovne %rcx,%rax\n"
+        "cmp $1012,%r12\ncmovne %rcx,%rax\n"
+        "cmp $1013,%r13\ncmovne %rcx,%rax\n"
+        "cmp $1014,%r14\ncmovne %rcx,%rax\n"
+        "cmp $1015,%r15\ncmovne %rcx,%rax\n"
+        "pop %r15\n.cfi_adjust_cfa_offset -8\n"
+        "pop %r14\n.cfi_adjust_cfa_offset -8\n"
+        "pop %r13\n.cfi_adjust_cfa_offset -8\n"
+        "pop %r12\n.cfi_adjust_cfa_offset -8\n"
+        "pop %rbx\n.cfi_adjust_cfa_offset -8\n"
+        "ret\n"
+        ".cfi_endproc\n");
+
+static _Unwind_Reason_Code held(struct _Unwind_Context *ctx, void *arg) {
+    if (_Unwind_GetRegionStart(ctx) != (uintptr_t)hold) return _URC_NO_REASON;
+    static const int registers[] = {3, 12, 13, 14, 15};
+    unsigned *kept = arg;
+    for (int i = 0; i < 5; ++i)
+        *kept += _Unwind_GetGR(ctx, registers[i]) == 1000u + registers[i];
+    return _URC_NORMAL_STOP;
+}
+#else
+static uint64_t hold(const uint64_t v[8]) {
+    return hirsel_core_weave(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+#endif
+
+static unsigned steps, unwound;
+uint64_t step(uint64_t x) {
+    ++steps;
+#if defined(__linux__) && defined(__x86_64__)
+    unsigned kept = 0;
+    _Unwind_Backtrace(held, &kept);
+    unwound += kept == 5;
+#else
+    ++unwound;
+#endif
+    return x * 5 + 1;
+}
+
+static int weaves(void) {
+    const uint64_t v[8] = {3, 11, 7, 29, 13, 17, 90, 9};
+    uint64_t x = v[0], y = v[1];
+    for (uint64_t i = 0; i < v[7]; ++i) {
+        uint64_t t = x + v[2] * i;
+        x = y ^ v[3];
+        y = (t + (x + v[4]) * 5 + 1) & 0xffffff;
+        if (i % 2 || x > v[6]) y += v[5];
+        else x += v[6];
+    }
+    uint64_t want = x * 3 + y + v[0] + v[2] * v[3] + v[4] * v[5];
+    return hold(v) == want && steps == v[7] && unwound == steps;
+}
+
 static _Unwind_Reason_Code visit(struct _Unwind_Context *ctx, void *arg) {
     const uintptr_t expected[] = {(uintptr_t)hirsel_core_inner,
                                   (uintptr_t)hirsel_core_middle,
@@ -107,4 +183,6 @@ int main(void) {
 #endif
     if (!hirsel_core_outer()) return 1;
     puts("_Unwind_Backtrace resolved inner -> middle -> outer, reached end of stack");
+    if (!weaves()) return 1;
+    puts("values and saved registers survived a loop of calls, and unwound");
 }

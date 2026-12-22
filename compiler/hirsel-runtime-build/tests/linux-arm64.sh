@@ -25,7 +25,7 @@ echo 'Linux arm64 C ABI matrix passed'
 
 "${arm[@]}" --emit=archive "$fixture/unwind.hirsel" > "$out/unwind.a"
 readelf -Wr "$out/unwind.a" > "$out/unwind.rel"
-test "$(grep -cw R_AARCH64_PREL64 "$out/unwind.rel")" = 3
+test "$(grep -cw R_AARCH64_PREL64 "$out/unwind.rel")" = 4
 aarch64-linux-gnu-gcc -std=c11 -O2 -fomit-frame-pointer -Wall -Wextra -Werror \
     -fPIE -pie -Wl,-z,text "$fixture/unwind.c" "$out/unwind.a" -o "$out/unwind"
 readelf -h "$out/unwind" > "$out/unwind.header"

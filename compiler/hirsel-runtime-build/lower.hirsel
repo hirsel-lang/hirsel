@@ -13,6 +13,7 @@ type Frame {
     peak: u64,
     storage: u64,
     patches: List[(u64, u64)],
+    seating: Seating,
 }
 
 type Definition {
@@ -23,6 +24,8 @@ type Definition {
     entry: bool,
     weak: bool,
     object: bool,
+    /// The registers an x86-64 function saves, with their slots.
+    saved: List[(u8, u64)],
 }
 
 type Relocation {
@@ -173,6 +176,7 @@ fn lower(
                 public: false,
                 weak: false,
                 object: true,
+                saved: [],
                 entry: false,
             ),
         )
@@ -215,6 +219,7 @@ fn lower(
                     public: public,
                     weak: weak,
                     object: true,
+                    saved: [],
                     entry: false,
                 ),
             )
@@ -290,6 +295,7 @@ fn lower(
                             false
                         },
                         object: false,
+                        saved: [],
                     ),
                 )
                 list.push(mut rows, (index, i))
@@ -316,7 +322,7 @@ fn lower(
     for (i, row) in rows {
         let start = list.len(image.code)
         image.defs[i].start = start
-        function(m, m.functions[row], image.defs[i].entry, mut image)
+        function(m, m.functions[row], i, mut image)
             ?=> |why| "\(spelling(m, m.functions[row].name)): \(why)"
         image.defs[i].size = list.len(image.code) - start
         if arm && image.defs[i].size >= 0x8000000 {
@@ -331,6 +337,9 @@ fn reserve(mut frame: Frame, count: u64) -> Result[u64, String] {
     frame.slots += count
     if frame.slots > 8192 {
         return Error("runtime frame exceeds 64 KiB")
+    }
+    for slot in base .. frame.slots {
+        seat_slot(mut frame.seating, slot)
     }
     if frame.slots > frame.peak {
         frame.peak = frame.slots
@@ -375,67 +384,34 @@ fn lookup(frame: Frame, name: String, write: bool) -> Result[(u64, Kind), String
 fn function(
     m: source.syntax.Module,
     f: source.syntax.Function,
-    entry: bool,
+    def: u64,
     mut image: Image,
 ) -> Result[(), String] {
-    let mut frame = Frame(locals: [], slots: 0, peak: 0, storage: 0, patches: [])
     let sig = clone(option.unwrap(map.get(image.signatures, spelling(m, f.name))))
-    let plan = if image.arm {
-        arm_classify(image.types, sig, 64, image.target == LinuxArm)?
-    } else {
-        classify(image.types, sig)?
+    if !image.arm {
+        let plan = classify(image.types, sig)?
+        return x86_function(m, f, def, mut image, sig, plan)
     }
-    let patch = if image.arm {
-        arm_entry(m, f, mut image, mut frame, sig, plan)?
-    } else {
-        // ELF starts with a 16-byte aligned SP and no return address.
-        if entry {
-            list.append(mut image.code, b"\x6a\x00")
-        }
-        list.append(mut image.code, b"\x55\x48\x89\xe5\x48\x81\xec")
-        let patch = hole(mut image.code)
-        if plan.hidden {
-            let _ = reserve(mut frame, 1)?
-            slot_op(mut image.code, b"\x89", argument_reg(0), 0)
-        }
-        for i in 0u64 .. list.len(sig.params) {
-            let p = m.params[int.widen::[u32, u64](f.params.start) + i]
-            let slot = bind(mut frame, spelling(m, p.name), false, sig.params[i])?
-            receive(mut image.code, mut frame, plan.args[i], sig.params[i], slot)?
-        }
-        patch
-    }
-    let result = if !image.arm && plan.hidden {
-        deliver(m, f.body, 0, mut frame, mut image)?
-    } else {
-        expression(m, f.body, mut frame, mut image)?
-    }
+    let mut frame = Frame(
+        locals: [],
+        slots: 0,
+        peak: 0,
+        storage: 0,
+        patches: [],
+        seating: seating([]),
+    )
+    let plan = arm_classify(image.types, sig, 64, image.target == LinuxArm)?
+    let patch = arm_entry(m, f, mut image, mut frame, sig, plan)?
+    let result = expression(m, f.body, mut frame, mut image)?
     if result != sig.result {
         return Error("runtime result type mismatch")
     }
-    // An x86-64 result in registers is read by whole words.
-    if image.arm || (!plan.hidden && size_of_kind(image.types, result) % 8 != 0) {
-        snapshot(mut frame, mut image, result)?
-    }
-
+    snapshot(mut frame, mut image, result)?
     let locals = rounded(frame.peak * 8, 16)
     if locals + frame.storage > 65536 {
         return Error("runtime frame exceeds 64 KiB")
     }
-    if image.arm {
-        arm_finish(mut image, frame, result, locals, patch)
-        return Ok(())
-    }
-    finish(mut image.code, image.types, plan, result)
-    for (at, offset) in frame.patches {
-        list.set_word_le(mut image.code, at, -int.narrow::[u64, i32](locals + offset))
-    }
-    list.set_word_le(
-        mut image.code,
-        patch,
-        int.narrow::[u64, u32](rounded(locals + frame.storage, 16)),
-    )
-    list.append(mut image.code, b"\xc9\xc3")
+    arm_finish(mut image, frame, result, locals, patch)
     Ok(())
 }
 
@@ -466,7 +442,7 @@ fn statement(
             }
             snapshot(mut frame, mut image, kind)?
             let slot = bind(mut frame, spelling(m, n), change, kind)?
-            emit_save(image.arm, mut image.code, slot)
+            emit_save(image.arm, mut image.code, mut frame, slot)
         },
         source.syntax.Assign(op: op, target: dest, value: v, ..) => {
             if op != source.syntax.SET {
@@ -481,9 +457,9 @@ fn statement(
                     if image.arm || !owned(m, v, image) {
                         snapshot(mut frame, mut image, kind)?
                     }
-                    write_value(mut image, kind, slot, 0)
+                    write_value(mut image, mut frame, kind, slot, 0)
                 } else {
-                    emit_save(image.arm, mut image.code, slot)
+                    emit_save(image.arm, mut image.code, mut frame, slot)
                 }
             } else {
                 let slot = reserve(mut frame, 1)?
@@ -494,19 +470,19 @@ fn statement(
                             return Error("field assignment mismatch")
                         }
                         let width = size_of_kind(image.types, k) * 8
-                        store_operand(mut image.code, width, 0x88, from, off)
+                        store_operand(mut image.code, mut frame, width, 0x88, from, 0, off)
                         frame.slots = slot
                         return Ok(())
                     }
                 }
-                emit_save(image.arm, mut image.code, slot)
+                emit_save(image.arm, mut image.code, mut frame, slot)
                 if expression(m, v, mut frame, mut image)? != kind {
                     return Error("field assignment mismatch")
                 }
                 if image.arm || !owned(m, v, image) {
                     snapshot(mut frame, mut image, kind)?
                 }
-                write_value(mut image, kind, slot, off)
+                write_value(mut image, mut frame, kind, slot, off)
                 frame.slots = slot
             }
         },
@@ -546,7 +522,7 @@ fn expression(
 ) -> Result[Kind, String] {
     if !image.arm {
         if let Some((from, k, _)) = operand(m, e, frame, mut image) {
-            fetch(mut image.code, from, 0)
+            fetch(mut image.code, mut frame, from, 0)
             return Ok(k)
         }
     }
@@ -591,7 +567,7 @@ fn expression(
         source.syntax.Name(token: n) => {
             let name = spelling(m, n)
             if let Ok((slot, kind)) = lookup(frame, name, false) {
-                emit_restore(image.arm, mut image.code, slot, 0)
+                emit_restore(image.arm, mut image.code, mut frame, slot, 0)
                 return Ok(kind)
             }
             if let Some((id, tag)) = named_value(image.types.cases, name) {
@@ -662,8 +638,19 @@ fn expression(
             ..,
         ) => call(m, callee, a, None, mut frame, mut image),
         source.syntax.Binary(op: op, left: l, right: r, ..) => {
-            if !image.arm && op != source.syntax.AND && op != source.syntax.OR {
-                return arithmetic(m, op, l, r, mut frame, mut image)
+            if !image.arm {
+                if op != source.syntax.AND && op != source.syntax.OR {
+                    return arithmetic(m, op, l, r, mut frame, mut image)
+                }
+                let skips = unless(m, e, mut frame, mut image)?
+                set_register(mut image.code, 0, 1)
+                let end = jump(false, mut image.code)
+                for at in skips {
+                    patch_forward(mut image.code, at)
+                }
+                set_register(mut image.code, 0, 0)
+                patch_forward(mut image.code, end)
+                return Ok(Truth)
             }
             let slot = reserve(mut frame, 1)?
             let kind = expression(m, l, mut frame, mut image)?
@@ -679,19 +666,24 @@ fn expression(
                 frame.slots = slot
                 return Ok(Truth)
             }
-            emit_save(image.arm, mut image.code, slot)
+            emit_save(image.arm, mut image.code, mut frame, slot)
             if expression(m, r, mut frame, mut image)? != kind {
                 return Error("operand type mismatch")
             }
             instruction(image.arm, mut image.code, b"\x48\x89\xc1", 0xaa0903ea)
-            emit_restore(image.arm, mut image.code, slot, 0)
+            emit_restore(image.arm, mut image.code, mut frame, slot, 0)
             frame.slots = slot
             emit_binary(image.arm, mut image.code, op, kind)
         },
         source.syntax.If(condition: cond, yes: yes, no: no, ..) => {
             let skips = unless(m, cond, mut frame, mut image)?
+            let heat = cooler(mut frame.seating)
             let kind = expression(m, yes, mut frame, mut image)?
-            let end = jump(image.arm, mut image.code)
+            let end = if image.arm || option.is_some(no) {
+                Some(jump(image.arm, mut image.code))
+            } else {
+                None
+            }
             for at in skips {
                 emit_patch_forward(image.arm, mut image.code, at)
             }
@@ -700,14 +692,19 @@ fn expression(
             } else {
                 Void
             }
+            frame.seating.heat = heat
             if kind != other {
                 return Error("runtime branches differ")
             }
-            emit_patch_forward(image.arm, mut image.code, end)
+            if let Some(at) = end {
+                emit_patch_forward(image.arm, mut image.code, at)
+            }
             Ok(kind)
         },
         source.syntax.While(condition: cond, body: body, limit: None, ..) => {
             let top = list.len(image.code)
+            let heat = frame.seating.heat
+            let before = enter_loop(mut frame.seating)
             let skips = unless(m, cond, mut frame, mut image)?
             if expression(m, body, mut frame, mut image)? != Void {
                 return Error("expected unit loop body")
@@ -719,6 +716,7 @@ fn expression(
                 let back: i32 = int.narrow(list.len(image.code) + 4 - top)
                 list.put_word_le(mut image.code, -back)
             }
+            leave_loop(mut frame.seating, before, heat)
             for at in skips {
                 emit_patch_forward(image.arm, mut image.code, at)
             }

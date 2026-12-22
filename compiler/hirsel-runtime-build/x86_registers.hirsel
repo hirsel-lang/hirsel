@@ -1,0 +1,293 @@
+// Registers that hold frame slots on x86-64. RBX and R12 to R15 outlast every call and
+// intrinsic, and cost the function that uses them a save and a restore. R8 to R11 cost
+// nothing and hold only values that no call or intrinsic outlives.
+const LOST_BITS: u64 = 0xf00
+
+// The weight of one access outside branches and loops.
+const HEAT: u64 = 4096
+
+// What the first access of a slot writes and the last one reads, in lowering order.
+type Life {
+    start: u64,
+    end: u64,
+    weight: u64,
+}
+
+// Registers the code itself uses between two moments of lowering.
+type Busy: plain {
+    from: u64,
+    to: u64,
+    bits: u64,
+}
+
+type Seating {
+    /// The life each slot holds now.
+    seats: List[u64],
+    lives: List[Life],
+    busy: List[Busy],
+    /// The register of each life, or zero. Empty while a first lowering measures.
+    registers: Bytes,
+    clock: u64,
+    heat: u64,
+}
+
+fn seating(take registers: Bytes) -> Seating {
+    Seating(seats: [], lives: [], busy: [], registers: take registers, clock: 0, heat: HEAT)
+}
+
+fn seat_slot(mut s: Seating, slot: u64) {
+    let life = list.len(s.lives)
+    list.push(mut s.lives, Life(start: 0, end: 0, weight: 0))
+    if slot < list.len(s.seats) {
+        s.seats[slot] = life
+    } else {
+        list.push(mut s.seats, life)
+    }
+}
+
+// Records an access and returns the register that holds `slot`, or zero for its memory.
+fn touch(mut s: Seating, slot: u64) -> u8 {
+    let i = s.seats[slot]
+    s.clock += 1
+    if s.lives[i].weight == 0 {
+        s.lives[i].start = s.clock
+    }
+    s.lives[i].end = s.clock
+    s.lives[i].weight += s.heat
+    if i < list.len(s.registers) {
+        s.registers[i]
+    } else {
+        0
+    }
+}
+
+fn occupy(mut s: Seating, from: u64, bits: u64) {
+    s.clock += 1
+    if bits & LOST_BITS != 0 {
+        list.push(
+            mut s.busy,
+            Busy(
+                from: if from == NOW {
+                    s.clock
+                } else {
+                    from
+                },
+                to: s.clock,
+                bits: bits,
+            ),
+        )
+    }
+}
+
+const NOW: u64 = 0xffffffffffffffff
+
+fn register_bit(reg: u8) -> u64 {
+    1u64 << int.widen::[u8, u64](reg)
+}
+
+fn enter_loop(mut s: Seating) -> u64 {
+    if s.heat < HEAT * 4096 {
+        s.heat *= 8
+    }
+    s.clock
+}
+
+// A value from before the loop that the loop reads is live until the loop ends.
+fn leave_loop(mut s: Seating, top: u64, heat: u64) {
+    s.clock += 1
+    s.heat = heat
+    for i in 0u64 .. list.len(s.lives) {
+        if s.lives[i].weight != 0 && s.lives[i].start <= top && s.lives[i].end > top {
+            s.lives[i].end = s.clock
+        }
+    }
+}
+
+fn cooler(mut s: Seating) -> u64 {
+    let heat = s.heat
+    if heat > 1 {
+        s.heat = heat / 2
+    }
+    heat
+}
+
+fn vacant(rows: List[Busy], bits: u64, life: Life) -> bool {
+    for b in rows {
+        if b.bits & bits != 0 && life.start <= b.to && b.from <= life.end {
+            return false
+        }
+    }
+    true
+}
+
+// Seats the most used lives first. Three accesses repay a save and a restore.
+fn choose(s: Seating) -> (Bytes, Bytes) {
+    let kept: Bytes = [3, 12, 13, 14, 15]
+    let lost: Bytes = [10, 11, 8, 9]
+    let mut order: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(s.lives) {
+        if s.lives[i].end > s.lives[i].start {
+            list.push(mut order, (NOW - s.lives[i].weight, i))
+        }
+    }
+    list.sort_ordered(mut order)
+    let mut out: Bytes = []
+    list.fill(mut out, list.len(s.lives), 0)
+    let mut rows = clone(s.busy)
+    let mut used: Bytes = []
+    for (rest, i) in order {
+        let life = view s.lives[i]
+        let mut reg = 0u8
+        for r in lost {
+            if reg == 0 && vacant(rows, register_bit(r), life) {
+                reg = r
+            }
+        }
+        for r in used {
+            if reg == 0 && vacant(rows, register_bit(r), life) {
+                reg = r
+            }
+        }
+        if reg == 0 && list.len(used) < list.len(kept) && NOW - rest >= 3 * HEAT {
+            reg = kept[list.len(used)]
+            list.push(mut used, reg)
+        }
+        if reg != 0 {
+            out[i] = reg
+            list.push(mut rows, Busy(from: life.start, to: life.end, bits: register_bit(reg)))
+        }
+    }
+    (take out, take used)
+}
+
+// Reads or writes the memory of `slot` whatever register its life has.
+fn slot_memory(mut code: Bytes, op: Bytes, reg: u8, slot: u64) {
+    rex(mut code, true, reg, 0, true)
+    list.append(mut code, op)
+    slot_field(mut code, reg, slot)
+}
+
+fn slot_op(mut code: Bytes, mut frame: Frame, op: Bytes, reg: u8, slot: u64) {
+    let home = touch(mut frame.seating, slot)
+    if home == 0 {
+        slot_memory(mut code, op, reg, slot)
+    } else if home != reg {
+        rex(mut code, true, reg, home, true)
+        list.append(mut code, op)
+        list.push(mut code, 0xc0 + (reg % 8) * 8 + home % 8)
+    }
+}
+
+fn save(mut code: Bytes, mut frame: Frame, slot: u64) {
+    slot_op(mut code, mut frame, b"\x89", 0, slot)
+}
+
+fn restore(mut code: Bytes, mut frame: Frame, slot: u64, reg: u8) {
+    slot_op(mut code, mut frame, b"\x8b", reg, slot)
+}
+
+// A register that holds `slot`, which is `scratch` when the slot is in memory.
+fn held_in(mut code: Bytes, mut frame: Frame, slot: u64, scratch: u8) -> u8 {
+    let home = touch(mut frame.seating, slot)
+    if home != 0 {
+        return home
+    }
+    slot_memory(mut code, b"\x8b", scratch, slot)
+    scratch
+}
+
+// Lowers the body twice. The first pass measures how each slot is used and its code is
+// dropped. Both passes reserve and access slots in the same order.
+fn x86_function(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    def: u64,
+    mut image: Image,
+    sig: Signature,
+    plan: Convention,
+) -> Result[(), String] {
+    let code = list.len(image.code)
+    let calls = list.len(image.calls)
+    let entry = image.defs[def].entry
+    let first = x86_body(m, f, entry, mut image, sig, plan, [], [], 0)?
+    list.truncate(mut image.code, code)
+    list.truncate(mut image.calls, calls)
+    let (registers, used) = choose(first.seating)
+    let second = x86_body(m, f, entry, mut image, sig, plan, clone(registers), used, first.peak)?
+    if second.seating.clock != first.seating.clock || second.peak != first.peak {
+        return Error("runtime register plan does not fit")
+    }
+    for k in 0u64 .. list.len(used) {
+        list.push(mut image.defs[def].saved, (used[k], first.peak + k))
+    }
+    Ok(())
+}
+
+fn x86_body(
+    m: source.syntax.Module,
+    f: source.syntax.Function,
+    entry: bool,
+    mut image: Image,
+    sig: Signature,
+    plan: Convention,
+    take registers: Bytes,
+    used: Bytes,
+    keep: u64,
+) -> Result[Frame, String] {
+    let mut frame = Frame(
+        locals: [],
+        slots: 0,
+        peak: 0,
+        storage: 0,
+        patches: [],
+        seating: seating(take registers),
+    )
+    // ELF starts with a 16-byte aligned SP and no return address.
+    if entry {
+        list.append(mut image.code, b"\x6a\x00")
+    }
+    list.append(mut image.code, b"\x55\x48\x89\xe5\x48\x81\xec")
+    let patch = hole(mut image.code)
+    for k in 0u64 .. list.len(used) {
+        slot_memory(mut image.code, b"\x89", used[k], keep + k)
+    }
+    if plan.hidden {
+        let _ = reserve(mut frame, 1)?
+        slot_op(mut image.code, mut frame, b"\x89", argument_reg(0), 0)
+    }
+    for i in 0u64 .. list.len(sig.params) {
+        let p = m.params[int.widen::[u32, u64](f.params.start) + i]
+        let slot = bind(mut frame, spelling(m, p.name), false, sig.params[i])?
+        receive(mut image.code, mut frame, plan.args[i], sig.params[i], slot)?
+    }
+    let result = if plan.hidden {
+        deliver(m, f.body, 0, mut frame, mut image)?
+    } else {
+        expression(m, f.body, mut frame, mut image)?
+    }
+    if result != sig.result {
+        return Error("runtime result type mismatch")
+    }
+    // A result in registers is read by whole words.
+    if !plan.hidden && size_of_kind(image.types, result) % 8 != 0 {
+        snapshot(mut frame, mut image, result)?
+    }
+    let locals = rounded((frame.peak + list.len(used)) * 8, 16)
+    if locals + frame.storage > 65536 {
+        return Error("runtime frame exceeds 64 KiB")
+    }
+    finish(mut image.code, mut frame, image.types, plan, result)
+    for (at, offset) in frame.patches {
+        list.set_word_le(mut image.code, at, -int.narrow::[u64, i32](locals + offset))
+    }
+    list.set_word_le(
+        mut image.code,
+        patch,
+        int.narrow::[u64, u32](rounded(locals + frame.storage, 16)),
+    )
+    for k in 0u64 .. list.len(used) {
+        slot_memory(mut image.code, b"\x8b", used[k], keep + k)
+    }
+    list.append(mut image.code, b"\xc9\xc3")
+    Ok(take frame)
+}
