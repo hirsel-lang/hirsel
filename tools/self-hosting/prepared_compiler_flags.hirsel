@@ -1472,3 +1472,175 @@ pub fn serve_compute(
         Error(why) => render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
     }
 }
+
+fn replay_refused(exit: render.Exit, code: String, message: String) -> render.Output {
+    render.refusal_output(false, "replay", "execute", exit, code, message, None)
+}
+
+fn replay_invalid(message: String) -> render.Output {
+    replay_refused(Class(Invalid()), "invalid_input", message)
+}
+
+/// Admits a retained recipe far enough to name why it cannot answer. Recipes hold only the
+/// layouts the normalizer publishes, and Runner's are not among them.
+fn retained_refusal(
+    d: Dir,
+    recipe: String,
+    code_store: String,
+    entry: Option[String],
+    host: String,
+) -> String waits {
+    let Ok(digest) = std.hex.decode_fixed32(recipe) else {
+        return "ReplayRelease: expected a 64-digit recipe root"
+    }
+    let limits = recipe_limits()
+    let Ok(
+        take raw,
+    ) = read_any_file(d, "\(code_store)/recipes/\(recipe)", limits.recipe_bytes) else {
+        return "ReplayRelease: recipe \(recipe) not found in code store \(code_store)"
+    }
+    let mut pin: Bytes = list.new()
+    for byte in digest {
+        list.push(mut pin, byte)
+    }
+    let mut frame = b"HIRSCLOS\x01\x03"
+    list.append(mut frame, pin)
+    bytebuf.append_uleb(mut frame, 1)
+    list.push(mut frame, 3)
+    list.append(mut frame, pin)
+    bytebuf.append_uleb(mut frame, list.len(raw))
+    list.append(mut frame, raw)
+    let mut d = admission.publication.debit(limits, digest)
+    let candidate = match admission.publication.decode_recipe_bundle(take frame, mut d) {
+        Ok(take candidate) => take candidate,
+        Error(take why) => return "ReplayRelease: \(admission.publication.publication_error(why))",
+    }
+    let target = view candidate.recipe.launch.target
+    if target != host {
+        return "ReplayTarget: expected \(host), found \(target)"
+    }
+    for export in candidate.recipe.exports {
+        if let Replay = export.role {
+            if entry == None || entry == Some(clone(export.name)) {
+                return "ReplayRelease: this toolchain cannot link a retained Replay export; use --candidate DIR"
+            }
+        }
+    }
+    "ReplayNoExport: recipe \(recipe) has no matching Replay export"
+}
+
+fn replay_image(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    package: String,
+    plan: store_cli.ReplayQuery,
+) -> Result[Bytes, render.Output] waits {
+    let mut words: List[String] = ["build", "--release"]
+    for given in request.options {
+        let flag = view commands[request.command].options[given.option].names[0]
+        if flag == "--runtime" {
+            list.push(mut words, clone(flag))
+            list.push(mut words, option.unwrap_or(clone(given.value), ""))
+        }
+    }
+    let Invoke(take build) = parse.parse(commands, take words) else {
+        return Error(replay_invalid("ReplayCandidate: invalid build options"))
+    }
+    let native = driver_call.resolve_build(d, t, commands, build, prepared_run.host_triple())
+        ?=> |why| replay_invalid("ReplayCandidate: \(why)")
+    let (
+        take capture,
+        take member,
+        take standard,
+    ) = capture_sources(d, t, launcher, package, compiler_flags_core.stored(None))
+        ?=> |why| replay_invalid("ReplayCandidate: \(string.trim(why))")
+    let input = check.replay_input(capture, member, standard, plan.entry)
+        ?=> |why| replay_invalid(why)
+    let target = driver_call.build_target(
+        d,
+        t,
+        clone(native),
+        None,
+        ["ReadOnlyDir=\(plan.source)", "Args", "Stdout", "Stderr"],
+        None,
+        None,
+        None,
+        None,
+        None,
+        false,
+        false,
+    )
+        ?=> |why| replay_invalid("ReplaySource: \(why)")
+    let mut cache: driver_call.WatchCheckCache = NoStore
+    match driver_call.compile_request(
+        Some(take input),
+        t,
+        mut cache,
+        member,
+        capture,
+        standard,
+        take target,
+    ) {
+        Accepted(
+            _,
+            take image,
+        ) => Ok(
+            driver_call.finish_build(t, native, take image)
+                ?=> |why| replay_invalid("ReplayCandidate: \(why)"),
+        ),
+        take refused => Error(driver.check_output(launcher, take refused, false)),
+    }
+}
+
+/// `hirsel replay`: one registered query at one retained cut of a standalone stamped backup.
+/// The candidate's Replay export is linked without its serving entry, and the process gets
+/// the backup read-only.
+pub fn replay(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+) -> render.Output waits {
+    let plan = match store_cli.replay_query(commands, request) {
+        Ok(take plan) => take plan,
+        Error(why) => return replay_invalid(why),
+    }
+    let package = match view plan.code {
+        Candidate(dir) => clone(dir),
+        Retained(
+            recipe: recipe,
+            code_store: code_store,
+        ) => return replay_invalid(retained_refusal(
+            d,
+            recipe,
+            code_store,
+            plan.entry,
+            prepared_run.host_triple(),
+        )),
+    }
+    let image = match replay_image(d, t, launcher, commands, request, package, plan) {
+        Ok(take image) => take image,
+        Error(take output) => return take output,
+    }
+    match prepared_run.run_built_image(launcher, image, "hirsel-replay", plan.words) {
+        Ok(Exited(code)) => render.Output(status: code, out: "", err: ""),
+        Ok(
+            Signalled(sig),
+        ) => render.Output(
+            status: 128u8 + sig,
+            out: "",
+            err: "hirsel: replay was terminated by signal: \(sig)\n",
+        ),
+        Error(
+            _,
+        ) => replay_refused(
+            Class(Blocked()),
+            "launch_failed",
+            "ReplayCandidate: cannot run the replay image",
+        ),
+    }
+}

@@ -1100,6 +1100,14 @@ none (as with a plain Directory backup), supply `--release R` or `--candidate DI
 A retained recipe is read from the local code store (`--code-store DIR` selects it). As
 with a deploy naming R, use only a code store populated by a checker you trust. A
 candidate builds its recipe locally without running it.
+
+The native command answers from `--candidate DIR`, compiled from source with only its
+`Replay` entry linked. SOURCE stays inside the working directory. The recipe writer has no
+portable form for a Runner factory or a PACK-15 adapter yet, so publishing a package that
+declares a `Replay` or `Publish` export checks that export's contract and then refuses it.
+`--release R` therefore admits R and refuses with `ReplayNoExport`, `ReplayTarget` or
+`ReplayRelease`, and omitting both flags is `ReplayReleaseAbsent`.
+
 Admission and offline assembly select the named `Replay` export or the sole such export;
 ambiguity and absence are refusals. Its private typed adapter links without the serving
 entry. No serving `main`, writer, migration, or serving grant is used.

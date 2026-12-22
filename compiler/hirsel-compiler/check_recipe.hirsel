@@ -1,11 +1,21 @@
 // Retain the package graph's origins while the frozen plan is still available.
 // Neither the spelling of a bare package name nor a path grants toolchain status.
+pub type ExportRole: key = Replay | Publish | Public | Host
+
+/// One declared `exports:` row. Its function lives in the selected package.
+pub type RecipeExport {
+    name: String,
+    role: ExportRole,
+    module: List[String],
+    function: String,
+}
+
 pub type RecipeSettings {
     declared: bool,
     foreign: List[String],
     exec: Option[(bool, String, String)],
     n_place: Option[u64],
-    exports: bool,
+    exports: List[RecipeExport],
 }
 
 pub type RecipeOrigin {
@@ -20,7 +30,7 @@ fn empty_recipe_settings() -> RecipeSettings {
         foreign: ir.empty_list(),
         exec: None,
         n_place: None,
-        exports: false,
+        exports: ir.empty_list(),
     )
 }
 
@@ -75,9 +85,7 @@ fn recipe_settings(
         }
     }
     if let Some(program) = cfg_option(doc, root, "program")? {
-        if let Some(exports) = cfg_option(doc, program, "exports")? {
-            settings.exports = source.hdata.node(doc, exports).count > 0
-        }
+        settings.exports = check_exports(doc, program)?
         if let Some(grants) = cfg_option(doc, program, "grants")? {
             settings.declared = true
             for i in 0u32 .. source.hdata.node(doc, grants).count {
@@ -98,6 +106,141 @@ fn recipe_settings(
     Ok(take settings)
 }
 
+fn check_exports(
+    doc: source.hdata.Document,
+    program: source.hdata.NodeId,
+) -> Result[List[RecipeExport], String] {
+    let mut rows: List[RecipeExport] = ir.empty_list()
+    let Some(exports) = cfg_option(doc, program, "exports")? else {
+        return Ok(take rows)
+    }
+    for (name, id) in cfg_pairs_of(doc, exports, "exports")? {
+        if string.is_empty(name) || !cfg_is(doc, id, source.hdata.CALL, "Export") {
+            return Error("expected Export")
+        }
+        if name == "main" {
+            return Error("program.exports.main: main is reserved for the Serve export")
+        }
+        let at = cfg_get(doc, id, "role")?
+        let role: ExportRole = if cfg_is(doc, at, source.hdata.NAME, "Replay") {
+            Replay
+        } else if cfg_is(doc, at, source.hdata.NAME, "Publish") {
+            Publish
+        } else if cfg_is(doc, at, source.hdata.NAME, "Public") {
+            Public
+        } else if cfg_is(doc, at, source.hdata.NAME, "Host") {
+            Host
+        } else {
+            return Error("invalid Export role")
+        }
+        let module = if let Some(v) = cfg_option(doc, id, "module")? {
+            cfg_text(doc, v)?
+        } else {
+            "main"
+        }
+        let function = cfg_text(doc, cfg_get(doc, id, "function")?)?
+        if !local_word(function) {
+            return Error("invalid Export function")
+        }
+        ir.push(
+            mut rows,
+            RecipeExport(
+                name: ir.dup(name),
+                role: role,
+                module: member_module(module)?,
+                function: take function,
+            ),
+        )
+    }
+    Ok(take rows)
+}
+
+/// The unit `hirsel replay` adds to the selected package. No package path can spell it.
+const REPLAY_UNIT: String = "@replay-entry"
+
+const REPLAY_FUNCTION: String = "replay_entry_main"
+
+/// The `Replay` export `name`, or the sole one.
+fn replay_export(
+    exports: List[RecipeExport],
+    name: Option[String],
+) -> Result[RecipeExport, String] {
+    let mut found: Option[RecipeExport] = None
+    for row in exports {
+        if row.role != Replay {
+            continue
+        }
+        if let Some(want) = view name && want != row.name {
+            continue
+        }
+        if option.is_some(found) {
+            return Error("ReplayAmbiguousExport: select a Replay export with --entry NAME")
+        }
+        found = Some(ir.dup(row))
+    }
+    if let Some(take row) = found {
+        return Ok(take row)
+    }
+    if let Some(want) = view name {
+        return Error("ReplayNoExport: no Replay export named \(want)")
+    }
+    Error("ReplayNoExport: the package declares no Replay export")
+}
+
+/// A candidate's input whose entry answers one historical query through runner@1's offline
+/// adapter. It holds only the backup, the query words and two output streams: the serving
+/// entry and its grants are left out.
+pub fn replay_input(
+    raw: Bytes,
+    dir: String,
+    standard: Bytes,
+    export: Option[String],
+) -> Result[MemberInput, String] {
+    let (_, origin) = recipe_input(raw, dir, standard)?
+    let row = replay_export(origin.settings.exports, export)?
+    let mut factory = ""
+    for part in row.module {
+        ir.put_text(mut factory, part)
+        ir.put_text(mut factory, ".")
+    }
+    ir.put_text(mut factory, row.function)
+    let mut scratch = source_reads(false)
+    let mut unused = empty_recipe_origin()
+    let mut input = read_captured(
+        source_reads(false),
+        mut scratch,
+        raw,
+        dir,
+        standard,
+        false,
+        true,
+        true,
+        ir.empty_list(),
+        true,
+        Some(factory),
+        mut unused,
+    )?
+    input.module = [REPLAY_UNIT]
+    input.function = REPLAY_FUNCTION
+    input.streams = 0
+    input.dirs = ir.empty_list()
+    input.net = ""
+    input.bindings = no_bindings()
+    input.launch_error = None
+    Ok(take input)
+}
+
+fn replay_source(edges: List[MemberEdge], factory: String) -> Result[String, String] {
+    for e in edges {
+        if e.id == "runner@1" {
+            return Ok(
+                "pub fn \(REPLAY_FUNCTION)(source: Dir, argv: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {\n    \(e.alias).replay_offline(code.describe(\(factory)), source, argv, out, err)\n}\n",
+            )
+        }
+    }
+    Error("ReplayNoExport: a package with a Replay export must depend on runner@1")
+}
+
 pkg fn recipe_input(
     raw: Bytes,
     dir: String,
@@ -116,6 +259,7 @@ pkg fn recipe_input(
         true,
         ir.empty_list(),
         true,
+        None,
         mut origin,
     )?
     Ok((take input, take origin))
@@ -163,6 +307,75 @@ pub fn check_entry_counted(
     mut rechecked: u64,
 ) -> Result[Checked, Refusal] {
     check_selected(mut m, selected, mut rechecked, false)
+}
+
+/// The PROG-3 contract of each declared export. Every role is checked; a `Replay` or `Publish`
+/// row is then refused because its release adapter has no portable form yet.
+pkg fn recipe_exports(
+    m: source.syntax.Module,
+    c: Checked,
+    selected: u32,
+    entry: u32,
+    exports: List[RecipeExport],
+) -> Result[(), String] {
+    for row in exports {
+        let at = "program.exports.\(row.name)"
+        let mut found: Option[u64] = None
+        for i in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[i]
+            let u = view m.units[int.widen(f.unit)]
+            if u.package == selected && u.module == row.module && spelled(m, f.name, row.function) {
+                found = Some(i)
+                break
+            }
+        }
+        let Some(i) = found else {
+            return Error("\(at): export requires a pub fn in the program sources")
+        }
+        let f = view m.functions[i]
+        if f.visibility != source.syntax.PUBLIC || f.generics.len != 0 || f.test {
+            return Error("\(at): export requires a pub fn in the program sources")
+        }
+        if ir.narrow::[u64, u32](i) == entry {
+            return Error("\(at): main is reserved for the Serve export")
+        }
+        if f.waits {
+            return Error("\(at): export must not be waits")
+        }
+        let sig = view c.signatures[i]
+        match row.role {
+            Replay => {
+                if !list.is_empty(sig.params) || !replay_result(m, c, sig.result) {
+                    return Error(
+                        "\(at): Replay requires fn() -> runner.ReplayEntry[G, H] from the toolchain runner",
+                    )
+                }
+                return Error(
+                    "\(at): Replay has no portable release adapter yet; hirsel replay --candidate DIR runs it from source",
+                )
+            },
+            Publish => {
+                for t in sig.params {
+                    if program_capability(types.program_grant_kind(c.tys, t)) != 0 {
+                        return Error("\(at): Publish cannot take a capability parameter")
+                    }
+                }
+                return Error("\(at): Publish has no portable release adapter yet")
+            },
+            Public | Host => return Error("\(at): a recipe exports only Replay and Publish roles"),
+        }
+    }
+    Ok(())
+}
+
+fn replay_result(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    let RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let record = view m.records[int.widen(r)]
+    let owner = view m.units[int.widen(record.unit)]
+    m.packages[int.widen(owner.package)].id == "runner@1"
+        && token_text(m, record.name) == "ReplayEntry"
 }
 
 pkg fn check_recipe(mut m: source.syntax.Module, entry: MemberEntry) -> Result[Checked, String] {
@@ -337,7 +550,7 @@ pub fn portable_release(
             && input.launch_error == None
             && list.len(origin.settings.foreign) == 0
             && origin.settings.exec == None
-            && !origin.settings.exports
+            && list.is_empty(origin.settings.exports)
             && !(origin.settings.declared && (override_entry || extra_grants)),
     )
 }
