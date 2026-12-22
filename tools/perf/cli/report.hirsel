@@ -29,6 +29,9 @@ fn headlines() -> List[String] {
         "stripped_bytes",
         "wall_ns",
         "ack_p99_ns",
+        "individual_writes_per_s",
+        "ready_ns",
+        "median_rps",
         "p50_ns",
         "wake_p50_ns",
         "p99_ns",
@@ -213,8 +216,25 @@ fn head_of(id: String) -> String {
     clone(id)
 }
 
-/// The section a family's rows belong to, as an index into groups().
-pub fn group_of(family: String) -> u64 {
+/// The section a row belongs to, as an index into groups().
+fn group_of(family: String, id: String) -> u64 {
+    if string.starts_with(id, "portable/") {
+        for (
+            prefix,
+            g,
+        ) in [
+            ("portable/per-token/", 0u64),
+            ("portable/primes-build/", 0u64),
+            ("portable/structures/", 1u64),
+            ("portable/sharkbench/computation", 1u64),
+            ("portable/store-peers/", 3u64),
+            ("portable/sharkbench/web", 4u64),
+        ] {
+            if string.starts_with(id, prefix) {
+                return g
+            }
+        }
+    }
     match std.path.name(family) {
         "compile" => 0,
         "awfy" => 1,
@@ -265,9 +285,11 @@ fn fixed(x: f64, digits: u64) -> String {
     out
 }
 
+/// `x` in the first unit it reaches, or the last one.
 fn scaled(x: f64, steps: List[(f64, String)]) -> String {
-    for (size, unit) in steps {
-        if x >= size {
+    for i in 0u64 .. list.len(steps) {
+        let (size, unit) = steps[i]
+        if x >= size || i + 1 == list.len(steps) {
             return "\(fixed(x / size, 2))\(unit)"
         }
     }
@@ -278,18 +300,18 @@ fn amount(metric: String, x: f64) -> String {
     if string.ends_with(metric, "_ns")
         || metric == "ns_per_op"
         || string.ends_with(metric, "_ns_per_op") {
-        return scaled(x, [(1e9, " s"), (1e6, " ms"), (1e3, " µs"), (0.0, " ns")])
+        return scaled(x, [(1e9, " s"), (1e6, " ms"), (1e3, " µs"), (1.0, " ns")])
     }
     if string.ends_with(metric, "bytes_per_s") {
-        return "\(scaled(x, [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (0.0, " B")]))/s"
+        return "\(scaled(x, [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (1.0, " B")]))/s"
     }
     if string.ends_with(metric, "_bytes") {
         return scaled(
             x,
-            [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (0.0, " B")],
+            [(1073741824.0, " GiB"), (1048576.0, " MiB"), (1024.0, " KiB"), (1.0, " B")],
         )
     }
-    let shown = scaled(x, [(1e9, " G"), (1e6, " M"), (1e3, " k")])
+    let shown = scaled(x, [(1e9, " G"), (1e6, " M"), (1e3, " k"), (1.0, "")])
     if string.ends_with(metric, "_per_s") {
         "\(shown)/s"
     } else {
@@ -382,6 +404,31 @@ fn peers(rows: List[Series], cells: List[(Series, Value)], metric: String) -> St
         }
     }
     joined(out, ", ")
+}
+
+/// Each distinct text once, with how often it occurs when that is more than once.
+fn counted(xs: List[String]) -> List[String] {
+    let mut names: List[String] = list.new()
+    let mut times: List[u64] = list.new()
+    for x in xs {
+        let mut found = false
+        for i in 0u64 .. list.len(names) {
+            if names[i] == x {
+                times[i] += 1
+                found = true
+            }
+        }
+        if !found {
+            list.push(mut names, clone(x))
+            list.push(mut times, 1)
+        }
+    }
+    for i in 0u64 .. list.len(names) {
+        if times[i] > 1 {
+            string.push(mut names[i], " ×\(times[i])")
+        }
+    }
+    names
 }
 
 fn joined(xs: List[String], by: String) -> String {
@@ -511,19 +558,106 @@ type Tested {
     at: u64
 }
 
-/// Commit, landing time and test time, the three cells every table ends its data with.
+/// A table row: its cells before the commit, what it was measured on, and its status.
+type Line {
+    data: String,
+    tested: Option[Tested],
+    status: String
+}
+
+/// The longest a night's leases run. Rows of one commit tested within it are one sweep.
+const SWEEP_S: u64 = 21600
+
+/// The one commit and sweep the lines come from, with the sweep's start. None when they
+/// differ or when nothing was tested.
+fn sweep(lines: List[Line]) -> Option[Tested] {
+    let mut first: Option[Tested] = None
+    let mut last = 0u64
+    for l in lines {
+        let Some(t) = l.tested else {
+            continue
+        }
+        last = order.max(last, t.at)
+        let at = match first {
+            Some(f) => {
+                if f.commit != t.commit {
+                    return None
+                }
+                order.min(f.at, t.at)
+            },
+            None => t.at,
+        }
+        first = Some(Tested(commit: clone(t.commit), at: at))
+    }
+    let f = first?
+    if last - f.at > SWEEP_S {
+        return None
+    }
+    Some(f)
+}
+
+fn named(commit: String) -> String {
+    "`\(string.slice(commit, 0, order.min(10, string.byte_len(commit))))`"
+}
+
+fn landing(commit: String, landed: Map[String, u64]) -> String {
+    match map.get(landed, commit) {
+        Some(at) => model.amsterdam.text(at),
+        None => "not on main",
+    }
+}
+
+fn prelude(t: Tested, landed: Map[String, u64]) -> String {
+    "Commit \(named(t.commit)), landed \(landing(t.commit, landed)), tested \(model.amsterdam.text(t.at)).\n\n"
+}
+
+/// Commit, landing time and test time, for a table whose rows differ in them.
 fn provenance(t: Option[Tested], landed: Map[String, u64]) -> String {
     let Some(x) = t else {
         return "— | — | —"
     }
-    let when = match map.get(landed, x.commit) {
-        Some(at) => model.amsterdam.text(at),
-        None => "not on main",
-    }
-    "`\(string.slice(x.commit, 0, order.min(10, string.byte_len(x.commit))))` | \(when) | \(model.amsterdam.text(x.at))"
+    "\(named(x.commit)) | \(landing(x.commit, landed)) | \(model.amsterdam.text(x.at))"
 }
 
-fn line(key: String, rows: List[Series], landed: Map[String, u64]) -> Option[String] {
+/// A table under `head`, the names of its data columns. Rows of one sweep name it once above
+/// the table, or nowhere when the whole page does.
+fn table(head: List[String], lines: List[Line], landed: Map[String, u64], hoisted: bool) -> String {
+    let one = sweep(lines)
+    let mut tested = false
+    for l in lines {
+        tested = tested || option.is_some(l.tested)
+    }
+    let wide = tested && option.is_none(one)
+    let mut out = string.new()
+    if let Some(t) = one {
+        if !hoisted {
+            string.push(mut out, prelude(t, landed))
+        }
+    }
+    let mut names = clone(head)
+    if wide {
+        for n in ["Commit", "Landed", "Tested"] {
+            list.push(mut names, clone(n))
+        }
+    }
+    list.push(mut names, "Status")
+    string.push(mut out, "| \(joined(names, " | ")) |\n|")
+    for _ in names {
+        string.push(mut out, "---|")
+    }
+    string.push(mut out, "\n")
+    for l in lines {
+        let from = if wide {
+            "\(provenance(l.tested, landed)) | "
+        } else {
+            ""
+        }
+        string.push(mut out, "| \(l.data) | \(from)\(l.status) |\n")
+    }
+    out
+}
+
+fn line(key: String, rows: List[Series]) -> Option[Line] {
     let (metric, newest, cells) = headline(rows)?
     let mut values: List[f64] = list.new()
     let mut based: List[f64] = list.new()
@@ -555,13 +689,11 @@ fn line(key: String, rows: List[Series], landed: Map[String, u64]) -> Option[Str
     }
     let base = option.unwrap_or(ratio(geomean(based)), "—")
     let peer = dash(peers(rows, cells, metric))
-    let when = provenance(
-        Some(Tested(commit: clone(newest.commit), at: newest.measured_at)),
-        landed,
-    )
-    Some(
-        "| \(key) | `\(metric)` \(better) \(shown) | \(base) | \(peer) | \(when) | \(status(rows, newest.commit)) |\n",
-    )
+    Some(Line(
+        data: "\(key) | `\(metric)` \(better) \(shown) | \(base) | \(peer)",
+        tested: Some(Tested(commit: clone(newest.commit), at: newest.measured_at)),
+        status: status(rows, newest.commit),
+    ))
 }
 
 /// Every full commit the page names, for its landing times.
@@ -584,9 +716,6 @@ pub fn commits(b: Board) -> List[String] {
     out
 }
 
-const TABLE: String =
-    "| Row | Latest | vs baseline | vs peer | Commit | Landed | Tested | Status |\n|---|---|---|---|---|---|---|---|\n"
-
 /// The page. `landed` maps a commit on main to when it landed, in Unix seconds; `now` is the
 /// reader's clock.
 pub fn render(b: Board, landed: Map[String, u64], now: u64) -> String {
@@ -597,20 +726,21 @@ pub fn render(b: Board, landed: Map[String, u64], now: u64) -> String {
         )
     }
     if !list.is_empty(b.health) {
-        string.push(mut out, "\n**Controller health:** \(joined(b.health, ", ")).\n")
+        string.push(mut out, "\n**Controller health:** \(joined(counted(b.health), ", ")).\n")
     }
     let titles = groups()
+    let mut sections: List[List[Line]] = list.new()
+    let mut all: List[Line] = list.new()
     for g in 0u64 .. list.len(titles) {
-        string.push(mut out, "\n## \(titles[g])\n\n")
-        let mut body = string.new()
+        let mut body: List[Line] = list.new()
         for f in b.families {
-            if group_of(f.id) != g {
-                continue
-            }
             let mut keys: List[String] = list.new()
             let mut split: List[List[Series]] = list.new()
             let mut at: Map[String, u64] = map.new()
             for s in f.rows {
+                if group_of(f.id, s.id) != g {
+                    continue
+                }
                 let k = head_of(s.id)
                 match map.get(at, k) {
                     Some(i) => list.push(mut split[i], clone(s)),
@@ -622,40 +752,69 @@ pub fn render(b: Board, landed: Map[String, u64], now: u64) -> String {
                 }
             }
             for i in 0u64 .. list.len(keys) {
-                if let Some(l) = line(keys[i], split[i], landed) {
-                    string.push(mut body, l)
+                if let Some(l) = line(keys[i], split[i]) {
+                    list.push(mut all, clone(l))
+                    list.push(mut body, take l)
                 }
             }
         }
-        if string.is_empty(body) {
+        list.push(mut sections, take body)
+    }
+    let one = sweep(all)
+    if let Some(t) = one {
+        string.push(mut out, "\n\(prelude(t, landed))")
+    }
+    for g in 0u64 .. list.len(titles) {
+        string.push(mut out, "\n## \(titles[g])\n\n")
+        if list.is_empty(sections[g]) {
             string.push(mut out, "Nothing measured.\n")
         } else {
-            string.push(mut out, TABLE)
-            string.push(mut out, body)
+            string.push(
+                mut out,
+                table(
+                    ["Row", "Latest", "vs baseline", "vs peer"],
+                    sections[g],
+                    landed,
+                    option.is_some(one),
+                ),
+            )
         }
     }
     string.push(mut out, "\n## Unmeasured Suites\n\n")
-    string.push(
-        mut out,
-        "| Suite | Rows without a value | Why | Last attempt | Landed | Tested | Status |\n|---|---|---|---|---|---|---|\n",
-    )
+    let mut missing: List[Line] = list.new()
     for f in b.families {
-        string.push(mut out, unmeasured(f, landed))
+        if let Some(l) = unmeasured(f) {
+            list.push(mut missing, take l)
+        }
     }
     for s in b.sections {
         if s.refusal == None && s.updated_at != None {
             continue
         }
         let why = option.unwrap_or(s.refusal, "never ingested")
+        list.push(
+            mut missing,
+            Line(
+                data: "\(cell(s.title)) | all | \(cell(why))",
+                tested: None,
+                status: "not measured",
+            ),
+        )
+    }
+    if list.is_empty(missing) {
+        string.push(mut out, "None.\n")
+    } else {
+        // Its commits are failed attempts, so the page's sweep does not speak for them.
         string.push(
-            mut out, "| \(cell(s.title)) | all | \(cell(why)) | \(provenance(None, landed)) | not measured |\n",
+            mut out,
+            table(["Suite", "Rows without a value", "Why"], missing, landed, false),
         )
     }
     out
 }
 
 /// One line for a family's rows that have no value at all, or nothing when all have one.
-fn unmeasured(f: Family, landed: Map[String, u64]) -> String {
+fn unmeasured(f: Family) -> Option[Line] {
     let mut rows: Map[String, bool] = map.new()
     let mut reasons: List[String] = list.new()
     let mut last: Option[Tested] = None
@@ -672,7 +831,7 @@ fn unmeasured(f: Family, landed: Map[String, u64]) -> String {
         }
     }
     if without == 0 {
-        return ""
+        return None
     }
     for s in f.rows {
         if map.get(rows, s.id) == Some(true) {
@@ -697,5 +856,9 @@ fn unmeasured(f: Family, landed: Map[String, u64]) -> String {
     } else {
         "partly measured"
     }
-    "| \(std.path.name(f.id)) | \(without)/\(total) | \(cell(joined(reasons, "; "))) | \(provenance(last, landed)) | \(state) |\n"
+    Some(Line(
+        data: "\(f.id) | \(without)/\(total) | \(cell(joined(reasons, "; ")))",
+        tested: last,
+        status: state,
+    ))
 }
