@@ -155,7 +155,11 @@ publish_serving() {
         image=$dir/$name
         test -x "$image"
         readelf -Whl "$image" | awk '/Type:/ {pie=$2=="DYN"} /INTERP/ {interp=1} END {exit !pie || !interp}'
-        test "$(readelf -Wd "$image" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
+        # Threads and dynamic loading have libraries of their own in glibc 2.28.
+        readelf -Wd "$image" | awk '/NEEDED/ {
+            if ($NF == "[libc.so.6]") libc=1
+            else if ($NF != "[libpthread.so.0]" && $NF != "[libdl.so.2]") bad=1
+        } END {exit bad || !libc}'
     done
     for name; do
         install -D -m500 "$dir/$name" "$out/$target/libexec/hirsel/$name"
