@@ -57,7 +57,6 @@ typedef struct {
    arrive together are one wake; an unknown or finished token is ignored; a ready
    that arrives before the operation parks applies at its next park. */
 void hirsel_core_ready(uint64_t token);
-HirselCoreHostOutcome hirsel_core_host(HirselCoreContext *, const HirselCoreProvider *, HirselCoreHostRequest *);
 /* FORM #50: outcome layout value@0, error.tag@8, error.code@12, written@16,
    status@24 (failure convention 3c242a8a), kind@25. Stat returns size in value,
    signed modification nanoseconds in written, and the file kind in kind. The
@@ -82,36 +81,8 @@ HirselCoreHostOutcome hirsel_core_host_clock(HirselCoreContext *, uint8_t op, ui
 typedef struct { HirselCoreHostOutcome outcome; uint64_t inode; } HirselCoreStatOutcome;
 HirselCoreStatOutcome hirsel_core_host_stat(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_at(HirselCoreContext *, uint8_t op, uint64_t handle, uint64_t at, HirselCoreBuffer *operand, uint64_t site);
-/* Shared sets: receive from a channel into a set, add or remove a named
-   half, and take the next ready member into operand. */
+/* Shared sets: receive from a channel into a set. */
 HirselCoreHostOutcome hirsel_core_host_shared_receive(HirselCoreContext *, HirselCoreChannel *, uint64_t note, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_add(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_add_credit(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t credit, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_credit(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t credit, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_remove(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_handover_exchange(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_handover_claim(HirselCoreContext *, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_handover_inspect(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, HirselCoreBuffer *, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_handover_adopt(HirselCoreContext *, uint64_t, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_handover_meta(HirselCoreContext *, uint64_t, uint8_t, uint64_t, HirselCoreBuffer *, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_detach_reader(HirselCoreContext *, uint64_t shared, uint64_t name, HirselCoreBuffer *residual, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_take(HirselCoreContext *, uint64_t shared, HirselCoreBuffer *operand, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_hints(HirselCoreContext *, uint64_t shared, HirselCoreBuffer *keys, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_take_selected(HirselCoreContext *, uint64_t shared, uint64_t name, HirselCoreBuffer *operand, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_add_writer(HirselCoreContext *, uint64_t shared, uint64_t half, uint64_t name, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_remove_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
-/* Dedicated native TCP only. On success the writer is consumed without flushing. */
-HirselCoreHostOutcome hirsel_core_host_shared_abort_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_detach_writer(HirselCoreContext *, uint64_t shared, uint64_t name, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_send(HirselCoreContext *, uint64_t shared, uint64_t name, const HirselCoreBuffer *prefix, const HirselCoreBuffer *tail, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_commit(HirselCoreContext *, uint64_t shared, uint64_t name, const HirselCoreBuffer *prefix, const HirselCoreBuffer *tail, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_writable(HirselCoreContext *, uint64_t shared, uint64_t site);
-typedef struct HirselCoreInbox HirselCoreInbox;
-typedef struct HirselCoreClient HirselCoreClient;
-HirselCoreHostOutcome hirsel_core_host_shared_watch(HirselCoreContext *, uint64_t shared, HirselCoreInbox *inbox, uint64_t key, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_reserve(HirselCoreContext *, uint64_t shared, HirselCoreClient *client, uint64_t room, uint64_t key, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_shared_forget(HirselCoreContext *, uint64_t shared, uint64_t key, uint64_t site);
-HirselCoreHostOutcome hirsel_core_host_zero_at(HirselCoreContext *, uint64_t file, uint64_t at, uint64_t len, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_rename(HirselCoreContext *, uint64_t handle, HirselCoreBuffer *from, HirselCoreBuffer *to, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_rename_dir(HirselCoreContext *, uint64_t handle, HirselCoreBuffer *from, HirselCoreBuffer *to, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_sleep_until(HirselCoreContext *, uint64_t handle, uint64_t deadline_ns, uint64_t site);
@@ -122,8 +93,6 @@ HirselCoreHostOutcome hirsel_core_host_sleep_until_wall(HirselCoreContext *, uin
    Outcome.value; file operations use its retained issuing provider. CLOSE
    consumes it even on error/cancellation. A key cannot escape its run. */
 typedef uint64_t HirselCoreHostFile;
-HirselCoreHostOutcome hirsel_core_host_file_open(HirselCoreContext *, const HirselCoreProvider *, HirselCoreHostRequest *);
-HirselCoreHostOutcome hirsel_core_host_file(HirselCoreContext *, HirselCoreHostFile, HirselCoreHostRequest *);
 /* Drop consumes a live file or listing key once, with no admission or cancellation;
    ignores close errors (MEM-24), never retries close. Remaining files close
    before grants at normal/failure exit; run stops skip cleanup (_exit closes
@@ -135,64 +104,16 @@ typedef struct {
     size_t len;
     uint64_t (*resolve)(HirselCoreView);
 } HirselCoreLoaderGrants;
-/* Compiler-provider library admission: input is borrowed and output receives
-   the exact-sized owned answer carrier. */
-HirselCoreHostOutcome hirsel_core_check_library(HirselCoreContext *, uint64_t compiler,
-    const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_compiler_library_pipe(HirselCoreContext *, uint64_t compiler,
-    uint64_t site);
-HirselCoreHostOutcome hirsel_core_compiler_check_library_input(HirselCoreContext *, uint64_t compiler,
-    uint64_t receiver, const HirselCoreView *manifest, HirselCoreBuffer *reply, uint64_t site);
-HirselCoreHostOutcome hirsel_core_admit_module(HirselCoreContext *, uint64_t compiler, uint64_t loader,
-    const uint8_t *key, const uint8_t *digest, uint64_t site);
-HirselCoreHostOutcome hirsel_core_compile_module(HirselCoreContext *, uint64_t compiler,
-    const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
-/* PACK-3 evaluate: a reply that ran the guest leads with the steps it took,
-   which the call charges to the caller's step bound before installing the rest. */
-HirselCoreHostOutcome hirsel_core_compiler_evaluate(HirselCoreContext *, uint64_t compiler,
-    const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_compiler_read_source(HirselCoreContext *, uint64_t compiler,
-    const HirselCoreView *content, const HirselCoreView *path, uint64_t limit,
-    HirselCoreBuffer *output, uint64_t site);
 /* One typed call through a reference bound to a namespace generation, birth and entry.
    `start` 0 needs a running Place and 1 may wake it. The input is borrowed, the reply goes
    to the empty output carrier and the value is the call status. */
 HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t ref,
     const HirselCoreView *input, uint32_t start, uint32_t timeout_ms,
     HirselCoreBuffer *output, uint64_t site);
-/* HC-6 places.wire: open a same-host link (the output takes the link and its peer), then
-   send or receive one protocol frame on it. */
-HirselCoreHostOutcome hirsel_core_place_link_open(HirselCoreContext *, uint64_t places,
-    uint64_t net, const HirselCoreView *place, const HirselCoreView *base, uint64_t room,
-    HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_place_link_send(HirselCoreContext *, uint64_t link,
-    const HirselCoreView *frame, uint64_t site);
-HirselCoreHostOutcome hirsel_core_place_link_recv(HirselCoreContext *, uint64_t link,
-    HirselCoreBuffer *output, uint64_t site);
-/* HC-6: take the next inbound link through this serving entry, with `room`
-   frame bytes a direction charged to the caller's limit; the output takes its ordinal and
-   stamped peer. */
-HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_t entry,
-    uint64_t room, HirselCoreBuffer *output, uint64_t site);
-/* HC-6: close one or both halves of a link (mask: 1 = IN, 2 = OUT, 3 = BOTH); noalloc,
-   non-blocking, idempotent, frees the link slot once both halves are closed. */
-HirselCoreHostOutcome hirsel_core_place_link_close(HirselCoreContext *, uint64_t link,
-    uint64_t mask, uint64_t site);
 /* One creation, inspection, removal or administration request on a namespace generation.
    The value is the answer's tag and the output its payload. */
 HirselCoreHostOutcome hirsel_core_places_manage(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
-/* One hosted application request on the serving run's own places stream: `entry` is the
-   run's serving entry and `input` exactly `[21] ++ LE64(len) ++ body`; any other frame is
-   Denied unsent. `value` is the answer's tag and `output` its payload. */
-HirselCoreHostOutcome hirsel_core_place_hosted(HirselCoreContext *, uint64_t entry,
-    const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_places_narrow(HirselCoreContext *, uint64_t places,
-    const HirselCoreView *prefix, uint64_t drop_remove, uint64_t site);
-HirselCoreHostOutcome hirsel_core_places_scope(HirselCoreContext *, uint64_t places, uint64_t part,
-    HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_seed_read(HirselCoreContext *, uint64_t seed, uint64_t part,
-    HirselCoreBuffer *output, uint64_t site);
 /* text/text_len: PROG-3's text of a non-Exit error, set by hirsel_core_main_error
    before the result is cleaned; the run prints and frees it. */
 typedef struct { uint8_t kind, exit; uint8_t *text; size_t text_len; } HirselCoreMainResult;
@@ -244,31 +165,16 @@ typedef uint8_t (*HirselCoreEntry)(HirselCoreContext *, const HirselCoreProcessC
 uint8_t hirsel_core_run(const HirselCoreProcessConfig *, HirselCoreEntry);
 void hirsel_core_main_error(HirselCoreContext *, const uint8_t *value, const uint8_t *program,
                             size_t len, HirselCoreMainResult *);
-/* PACK-17: a Place executable's entry. `enter` activates the registration and
-   installs it when a host serves the process through its Front, writing 1 to
-   *factory; `leave` releases the table once that factory has returned. */
-uint8_t hirsel_core_place_enter(HirselCoreContext *, uint8_t *factory, uintptr_t activate,
-                                uint64_t size, uint64_t align, uint64_t fact, uint64_t release);
-uint8_t hirsel_core_place_leave(HirselCoreContext *);
 uint64_t hirsel_core_args_len(const HirselCoreContext *, uint64_t args);
-uint64_t hirsel_core_launch_word(const HirselCoreContext *, uint64_t field, uint64_t index);
 void hirsel_core_launch_target(const HirselCoreContext *, HirselCoreBuffer *output);
-/* Only the designated serving factory (role 4) redeems the reservation.
-   Zero refuses. Each startup field is consumed independently. */
-uint64_t hirsel_core_serving_entry(const HirselCoreContext *, uint64_t role);
+/* Zero refuses. Each startup field is consumed independently. */
 uint64_t hirsel_core_front_session(HirselCoreContext *, uint64_t entry);
 uint64_t hirsel_core_lifecycle_session(HirselCoreContext *, uint64_t entry);
-uint64_t hirsel_core_prepare_session(HirselCoreContext *);
 uint64_t hirsel_core_startup_scratch(HirselCoreContext *, uint64_t entry);
-void hirsel_core_serving_fields(const HirselCoreContext *, HirselCoreBuffer *, uint64_t entry);
 /* PACK-17. Runner pins the registered table and captures until all calls
    have joined. The fact operand names a PC-relative PROG-9 descriptor. */
 uint8_t hirsel_core_adopt_bindings(HirselCoreContext *, uint64_t *out, uintptr_t table, uintptr_t fact);
 void hirsel_core_release_bindings(HirselCoreContext *, uint64_t handle);
-uint8_t hirsel_core_installed_bindings(HirselCoreContext *, void *, uint64_t entry, uintptr_t transfer,
-                                       uint64_t, uint64_t, uint64_t, uint64_t);
-uint8_t hirsel_core_staged_bindings(HirselCoreContext *, void *, uintptr_t transfer,
-                                    uint64_t, uint64_t, uint64_t, uint64_t);
 uint64_t hirsel_core_seat_right(HirselCoreContext *, uint64_t index, uint64_t role, uint64_t entry);
 bool hirsel_core_describe_emit(const HirselCoreContext *, const HirselCoreBuffer *);
 /* Null means None; otherwise one pinned capacity-0 String carrier per argument,
@@ -278,12 +184,7 @@ uint8_t hirsel_core_check_cancel(HirselCoreContext *, uint64_t site);
 /* Constructor fills cfg.grants[i] in main parameter order from requirements.
    Main takes one uint64_t per parameter. entry_grant returns zero when missing.
    Args uses the same u64 operand convention; args_len/get also take context. */
-HirselCoreHostOutcome hirsel_core_stream_is_terminal(HirselCoreContext *, uint64_t, uint8_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_stream_size(HirselCoreContext *, uint64_t, uint8_t, uint64_t);
 uint64_t hirsel_core_entry_grant(const HirselCoreProcessConfig *, uint8_t kind, size_t index);
-bool hirsel_core_entry_grants_present(const HirselCoreProcessConfig *, const HirselCoreEntryRequirement *, size_t);
-const HirselCoreProvider *hirsel_core_capability_provider(const HirselCoreContext *, uint64_t);
-uint64_t hirsel_core_capability_handle(const HirselCoreContext *, uint64_t);
 /* NET-6 configuration. dir: 0 Connect, 1 Listen, 2 Tls, 3 Resolve. Address
    rules use family (0 V4, 1 V6), hi, lo and bits. Tls and Resolve use
    comma-separated patterns. Tls also uses trust (0 System, 1 Roots) and
@@ -404,10 +305,6 @@ HirselCoreHostOutcome hirsel_core_host_resolve(HirselCoreContext *, uint64_t, co
 HirselCoreHostOutcome hirsel_core_net_narrow_resolve(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 #define HIRSEL_CORE_CRED_FETCH 80
 HirselCoreHostOutcome hirsel_core_cred_fetch(HirselCoreContext *, uint64_t, HirselCoreBuffer *, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_cred_begin(HirselCoreContext *, uint64_t, uint64_t, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_cred_commit(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_cred_reference(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint8_t, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_cred_use_checked(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
 /* Until is lowered to kind (0 Never, 1 At), Clock capability, absolute ns.
    Listen/accept append normalized address scalars. Split has no replay point. */
 typedef struct {
@@ -433,7 +330,6 @@ HirselCoreHostOutcome hirsel_core_host_connect_datagram(HirselCoreContext *, uin
 HirselCoreHostOutcome hirsel_core_host_send_datagram(HirselCoreContext *, uint64_t, const HirselCoreBuffer *bytes, uint8_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_host_send_to(HirselCoreContext *, uint64_t, const HirselCoreBuffer *root, const HirselCoreBuffer *path, const HirselCoreBuffer *bytes, uint8_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_host_recv_datagram(HirselCoreContext *, uint64_t, HirselCoreBuffer *bytes, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_narrow_unix(HirselCoreContext *, uint64_t builder, uint8_t direction, const HirselCoreBuffer *root, const HirselCoreBuffer *path, uint64_t);
 /* UDP: open/bind/bind_group pass packed 32-byte UdpOptionsAbi (`const uint64_t *opts`). */
 HirselCoreHostOutcome hirsel_core_host_udp_open(HirselCoreContext *, uint64_t net, bool v6, const uint64_t *opts, uint64_t);
 HirselCoreAddressOutcome hirsel_core_host_udp_bind(HirselCoreContext *, uint64_t net, uint8_t, uint64_t, uint64_t, uint16_t, const uint64_t *opts, uint64_t);
@@ -444,13 +340,6 @@ HirselCoreHostOutcome hirsel_core_host_udp_recv(HirselCoreContext *, uint64_t ke
 HirselCoreHostOutcome hirsel_core_host_udp_try_recv(HirselCoreContext *, uint64_t key, HirselCoreBuffer *bytes, HirselCoreBuffer *packets, uint64_t);
 HirselCoreHostOutcome hirsel_core_host_udp_send(HirselCoreContext *, uint64_t key, const HirselCoreBuffer *bytes, const HirselCoreBuffer *packets, uint8_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_udp_fill_packets(HirselCoreContext *, uint64_t served_key, uint64_t call_key, const HirselCoreBuffer *packets, uint64_t);
-HirselCoreHostOutcome hirsel_core_exec_narrow(HirselCoreContext *, uint64_t exec, uint32_t, const HirselCoreBuffer *name, const HirselCoreBuffer *argument, uint64_t);
-/* FORM TLS connect: the outcome and four network-order peer digest words. */
-typedef struct { HirselCoreHostOutcome outcome; uint64_t peer[4]; } HirselCoreTlsConnectOutcome;
-HirselCoreTlsConnectOutcome hirsel_core_tls_connect_v1(HirselCoreContext *, uint64_t, uint64_t key, const HirselCoreBuffer *name, uint8_t trust, const HirselCoreBuffer *roots, const HirselCoreBuffer *alpn, uint8_t, uint64_t, uint64_t, uint16_t profile, uint64_t *receipt, uint64_t);
-/* FORM tls.connect_presenting: connect's operands with the chain list and
-   the client key's designation after the roots. */
-HirselCoreTlsConnectOutcome hirsel_core_tls_connect_presenting_v1(HirselCoreContext *, uint64_t, uint64_t key, const HirselCoreBuffer *name, uint8_t trust, const HirselCoreBuffer *roots, const HirselCoreBuffer *chain, uint64_t secret, const HirselCoreBuffer *alpn, uint8_t, uint64_t, uint64_t, uint16_t profile, uint64_t *receipt, uint64_t);
 /* RECV_BOUNDED (27): max_receive clips the request buffer's writable spare
    capacity. The caller's carrier publishes only the delivered length. */
 HirselCoreHostOutcome hirsel_core_host_recv_bounded(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t max_receive, uint8_t, uint64_t, uint64_t, uint64_t);
@@ -460,8 +349,6 @@ HirselCoreHostOutcome hirsel_core_host_recv_bounded(HirselCoreContext *, uint64_
    early (the following receive then waits). Issue and delivery pass the
    replay point as RECV_BOUNDED's do. */
 HirselCoreHostOutcome hirsel_core_host_recv_ready(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
-/* STDIN_READ (32): append at most the caller's existing spare capacity. */
-HirselCoreHostOutcome hirsel_core_stdin_read(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
 /* STDIN_SECRET (182): one echo-off terminal line, sealed by the host under
    the policy in the String carrier. Outcome.value is the Secret's
    designation. Errors: 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
@@ -472,7 +359,6 @@ HirselCoreHostOutcome hirsel_core_stdin_read_secret(HirselCoreContext *, uint64_
 HirselCoreHostOutcome hirsel_core_env_get(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_env_len(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_env_name(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_env_narrow(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 typedef struct {
     HirselCoreHostOutcome outcome;
     uint64_t stdin_pipe, stdout_pipe, stderr_pipe;
@@ -480,7 +366,6 @@ typedef struct {
 HirselCoreSpawnOutcome hirsel_core_exec_spawn(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint8_t, uint16_t, uint16_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_exec_wait(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_exec_signal(HirselCoreContext *, uint64_t, uint8_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_exec_resize(HirselCoreContext *, uint64_t, uint16_t, uint16_t, uint64_t);
 /* provide cells (core.md, Provide). Constructors admit one cell from the
    current limit; a refusal returns value 0 with written = available. Clock
    answers (value = Clock grant, written = ClockHand key), random answers its
@@ -578,95 +463,20 @@ typedef struct {
     HirselCoreBuffer secret;
 } HirselCoreSendSecretRequest;
 HirselCoreHostOutcome hirsel_core_host_send_secret(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
-/* TLS_HELLO (174): reads a ClientHello on a socket a host TCP listener
-   accepted. name_out points to a 253-byte buffer with length initially zero
-   and receives the normalised server name, empty for none. Success returns
-   the Hello's key; the Socket is consumed on every return. */
-#define HIRSEL_CORE_TLS_HELLO 174
-typedef struct {
-    uint64_t network[22];
-    HirselCoreBuffer *name_out;
-    void *runtime_state;
-} HirselCoreTlsHelloRequest;
-HirselCoreHostOutcome hirsel_core_host_tls_hello(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
-/* TLS_ACCEPT (175): completes the server handshake. chain is entries of a
-   u32 little-endian length and that many DER bytes; key is the Secret's
-   designation, whose bytes only the provider reads; alpn is as TLS_CONNECT's.
-   roots is empty for tls.accept; for tls.accept_verified it is the PEM bundle
-   the client's certificate must chain to, and the Net designation n carries
-   the TlsClient rules (n is read only then). protocol_out receives the chosen
-   alpn index, or UINT64_MAX for none. name_out points to a 253-byte buffer
-   with length initially zero and receives the client's verified name;
-   peer_out points to 32 writable bytes for the client leaf's SHA-256. Both
-   stay unwritten for tls.accept. IoError.code's low byte encodes Chain as 7
-   and Key as 8, and a certificate failure's detail in the second byte
-   (Absent 5). The Hello is consumed on every return. */
-#define HIRSEL_CORE_TLS_ACCEPT 175
-typedef struct {
-    uint64_t network[22];
-    HirselCoreView chain;
-    uint64_t key;
-    HirselCoreView alpn;
-    uint64_t *protocol_out;
-    HirselCoreView roots;
-    HirselCoreBuffer *name_out;
-    uint8_t *peer_out;
-    void *runtime_state;
-    uint16_t profile;
-    HirselCoreTlsNegotiation receipt;
-    HirselCoreView expected;
-} HirselCoreTlsAcceptRequest;
-#if UINTPTR_MAX == UINT64_MAX
-_Static_assert(offsetof(HirselCoreTlsAcceptRequest, profile) == 264, "HirselCoreTlsAcceptRequest.profile");
-_Static_assert(offsetof(HirselCoreTlsAcceptRequest, receipt) == 266, "HirselCoreTlsAcceptRequest.receipt");
-_Static_assert(offsetof(HirselCoreTlsAcceptRequest, expected) == 280, "HirselCoreTlsAcceptRequest.expected");
-#endif
-HirselCoreHostOutcome hirsel_core_host_tls_accept(HirselCoreContext *, uint64_t n, uint64_t, const HirselCoreView *, uint64_t, const HirselCoreView *roots, const HirselCoreView *, uint64_t *, HirselCoreBuffer *name_out, uint8_t *peer_out, uint8_t, uint64_t, uint64_t, uint64_t);
-/* FORM TLS accept: the chain is a List[Bytes] and alpn a List[String];
-   on success written is the chosen index plus one, or 0. */
-HirselCoreHostOutcome hirsel_core_tls_accept_v1(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint16_t profile, uint64_t *receipt, uint64_t);
-/* FORM TLS accept_verified: the Net, then tls_accept's operands with the
-   roots bundle and identity selector after the key. Mode 0 takes empty text
-   for SingleSan; mode 1 takes the expected name. The result is TLS connect's: written as in
-   tls_accept, and the client leaf's digest in peer. */
-HirselCoreTlsConnectOutcome hirsel_core_tls_accept_verified_v2(HirselCoreContext *, uint64_t n, uint64_t, const HirselCoreBuffer *, uint64_t, const HirselCoreBuffer *roots, uint8_t identity_mode, const HirselCoreBuffer *identity_text, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint16_t profile, uint64_t *receipt, uint64_t);
-/* server_name: value points to a buffer viewing the Hello's name. */
-HirselCoreHostOutcome hirsel_core_tls_server_name(HirselCoreContext *, uint64_t, uint64_t);
-/* alpn_offers: value points to a List[Bytes] carrier viewing the Hello's
-   ALPN offers, in the client's order. */
-HirselCoreHostOutcome hirsel_core_tls_alpn_offers(HirselCoreContext *, uint64_t, uint64_t);
-/* verified_name: value points to a buffer viewing the stream's verified
-   name, by its write half; empty for a half with none. */
-HirselCoreHostOutcome hirsel_core_tls_verified_name(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_seal(HirselCoreContext *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_narrow(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
-#define HIRSEL_CORE_SCRAM 68
-#define HIRSEL_CORE_SCRAM_VERIFY 69
-HirselCoreHostOutcome hirsel_core_scram_sha256(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_scram_final_len(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_scram_verify(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 #define HIRSEL_CORE_SECRET_MAC 39
 #define HIRSEL_CORE_SECRET_KDF 79
 HirselCoreHostOutcome hirsel_core_secret_derive_hkdf_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_derive_hmac_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_derive_base64(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_redactor(HirselCoreContext *, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_redactor_add(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_redact(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_redact_finish(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_derive_digest(HirselCoreContext *, uint64_t, uint32_t, const HirselCoreBuffer *, uint32_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_handshake_psk(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_resumption_master(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_derive(HirselCoreContext *, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_derive_argon2id(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint32_t, uint32_t, uint32_t, uint64_t, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_hmac_sha1(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_hmac_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_hmac_sha384(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_hmac_sha512(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_verify_hmac_sha1(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_verify_hmac_sha256(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_verify_hmac_sha384(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_verify_hmac_sha512(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_jws_hmac_sign(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint8_t *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_jws_hmac_verify(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, uint64_t);
 /* Key operations: SECRET_MAC modes 2 wrap, 3 unwrap, 4 sign, 22 public_key, 23 tls_server_verify; error
@@ -678,13 +488,6 @@ HirselCoreHostOutcome hirsel_core_schedule_tls13_pq(HirselCoreContext *, uint64_
 HirselCoreHostOutcome hirsel_core_secret_ticket_key(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_ticket_seal(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_ticket_open(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
-/* HSE1 (core-crypto.md): MEDIA_CAPTURE modes 29 recipient, 30 open, 31 open_chunk, 32 seal,
-   33 seal_chunk. An Opening or Sealer is a HostFile handle. Error tag is the KeyError case plus one. */
-HirselCoreHostOutcome hirsel_core_hse1_recipient(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_hse1_open(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_hse1_open_chunk(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_hse1_seal(HirselCoreContext *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_hse1_seal_chunk(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_tls_accept_with_tickets(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint8_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_wrap(HirselCoreContext *, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_unwrap(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
@@ -695,28 +498,25 @@ HirselCoreHostOutcome hirsel_core_secret_sign_key(HirselCoreContext *, uint64_t,
 HirselCoreHostOutcome hirsel_core_secret_sign_key_from_seed(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_key_share(HirselCoreContext *, uint64_t, uint64_t, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_agree(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_secret_agreement_key(HirselCoreContext *, uint64_t random, uint64_t group, HirselCoreBuffer *public_key, uint64_t site);
-HirselCoreHostOutcome hirsel_core_secret_agree_with(HirselCoreContext *, uint64_t key, const HirselCoreBuffer *peer, const HirselCoreBuffer *uses, uint64_t site);
 void hirsel_core_media_drop(HirselCoreContext *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_quic_initial(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_import_traffic(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_import_srtp(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_import_sframe(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_srtp(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_sframe_sealer(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_sframe_opener(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_sframe_ratchet(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_schedule_sframe_send_overlaps(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_tls13(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_dtls12(HirselCoreContext *, uint64_t, uint64_t, uint16_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_import_srtp(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_srtp(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_application(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_key_update(HirselCoreContext *, uint64_t, bool, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_retire(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_finished(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_verify_finished(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_sealer(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_sealer_pair(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_space_info(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_import_sframe(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_sframe_sealer(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_sframe_opener(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_sframe_send_overlaps(HirselCoreContext *, uint64_t, uint64_t, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_schedule_sframe_ratchet(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_opener(HirselCoreContext *, uint64_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_next_opener(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_schedule_header_mask(HirselCoreContext *, uint64_t, uint64_t, bool, uint64_t);
@@ -727,27 +527,7 @@ HirselCoreHostOutcome hirsel_core_packet_open_into(HirselCoreContext *, uint64_t
 HirselCoreHostOutcome hirsel_core_packet_mask(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint64_t, uint8_t *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_aead_seal(HirselCoreContext *, uint64_t, uint64_t, uint8_t nonce_kind, const HirselCoreBuffer *nonce, uint64_t nonce_secret, uint64_t seq, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
 HirselCoreHostOutcome hirsel_core_secret_aead_open(HirselCoreContext *, uint64_t, uint64_t, uint8_t nonce_kind, const HirselCoreBuffer *nonce, uint64_t nonce_secret, uint64_t seq, const HirselCoreBuffer *, const HirselCoreBuffer *, HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_narrow_tls(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, uint16_t, uint16_t, uint8_t, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_narrow(HirselCoreContext *, uint64_t, uint8_t, uint8_t, uint64_t, uint64_t, uint8_t, uint8_t, uint16_t, uint16_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_narrow_ceiling(HirselCoreContext *, uint64_t, uint32_t, uint32_t, uint32_t, uint8_t, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_net_permits_connect(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint16_t, uint64_t);
-/* P3 (NET-1a) symmetric TCP options, timestamps, and TcpInfo. */
-HirselCoreHostOutcome hirsel_core_host_connect_with(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint16_t, const uint64_t *opts, uint8_t, uint64_t, uint64_t, uint64_t);
-HirselCoreAddressOutcome hirsel_core_host_listen_with(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint16_t, uint16_t, const uint64_t *opts, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_tcp_set_option(HirselCoreContext *, uint64_t, uint8_t, uint32_t, uint32_t, uint32_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_tcp_quick_ack(HirselCoreContext *, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_tcp_options(HirselCoreContext *, uint64_t, uint64_t *out, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_info(HirselCoreContext *, uint64_t, uint64_t *out, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_read_info(HirselCoreContext *, uint64_t, uint64_t *out, uint64_t);
-HirselCoreHostOutcome hirsel_core_net_write_info(HirselCoreContext *, uint64_t, uint64_t *out, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_recv_stamped(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t *stamp_out, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_shared_take_stamped(HirselCoreContext *, uint64_t, HirselCoreBuffer *, uint64_t *stamp_out, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_shared_send_stamped(HirselCoreContext *, uint64_t, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_shared_tx_stamp(HirselCoreContext *, uint64_t, uint64_t *out, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_shared_tx_stamps_dropped(HirselCoreContext *, uint64_t, uint64_t);
-HirselCoreHostOutcome hirsel_core_host_shared_info(HirselCoreContext *, uint64_t, uint64_t, uint64_t *out, uint64_t);
-/* NET-18: the class of an address (value), and a provider's not_public denials (value). */
-HirselCoreAddressOutcome hirsel_core_net_denials(HirselCoreContext *, uint64_t, uint64_t *, uint64_t);
 /* NET-6: net.narrow's list. begin(net) gives a builder; each narrow_* call above adds one rule to it in place of a Net; end(builder) gives the narrowed Net or Invalid. */
 HirselCoreHostOutcome hirsel_core_net_narrow_begin(HirselCoreContext *, uint64_t, uint64_t);
 HirselCoreHostOutcome hirsel_core_net_narrow_end(HirselCoreContext *, uint64_t, uint64_t);

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "../../include/hirsel_core_rt_tasks.h"
 #include "../../include/hirsel_core_rt_host.h"
+#include "../../include/hirsel_core_rt_direct.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -11,15 +12,6 @@
 typedef HirselCoreContext Context;
 typedef HirselCoreChannel Channel;
 typedef uintptr_t Word;
-typedef struct { Word first, second; } Pair;
-typedef struct { uint8_t kind, status; } Send;
-extern HirselCoreChannelNew hirsel_core_conn_new(Context *, Word, Word, Word *, Word, Word);
-extern Pair hirsel_core_conn_receive_until(Context *, Channel *, void *, uint8_t, Word, Word, Word);
-extern Pair hirsel_core_conn_receive(Context *, Channel *, void *, Word, bool);
-extern Send hirsel_core_conn_send(Context *, Channel *, void *, Word, bool);
-extern void hirsel_core_client_drop(Context *, Channel *);
-extern uint8_t hirsel_core_inbox_drop(Context *, Channel *);
-extern bool hirsel_core_direct_yield(Context *);
 extern HirselCoreHostOutcome hirsel_core_kernel_clock(Context *, uint8_t, Word, Word, uint8_t, Word);
 
 static Word nanos(clockid_t clock) {
@@ -142,16 +134,16 @@ static uint8_t request(Context *ctx, void *result, void *input) {
 
 static uint8_t receive(Context *ctx, void *result, void *input) {
     Word value = 0;
-    Pair r = hirsel_core_conn_receive(ctx, (Channel *)*(Word *)input, &value, 0, true);
-    if (r.first == 256) return 1;
-    assert(r.first <= 1);
-    *(Word *)result = r.first ? 0 : value;
+    HirselCoreConnReceive r = hirsel_core_conn_receive(ctx, (Channel *)*(Word *)input, &value, 0, true);
+    if (r.kind == 256) return 1;
+    assert(r.kind <= 1);
+    *(Word *)result = r.kind ? 0 : value;
     return 0;
 }
 
 static uint8_t send_word(Context *ctx, void *result, void *input) {
     Word value = 23;
-    Send r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, &value, 0, true);
+    HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, &value, 0, true);
     *(Word *)result = r.kind;
     return r.status;
 }
@@ -174,9 +166,9 @@ static void wakeups(Context *ctx, HirselCoreChannelNew c) {
     HirselCoreTask *first = blocked(ctx, send_word, c.sender);
     HirselCoreTask *second = blocked(ctx, send_word, c.sender);
     assert(!hirsel_core_task_drop(ctx, first));
-    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).first && out == value);
+    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).kind && out == value);
     assert(!join(ctx, second));
-    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).first && out == 23);
+    assert(!hirsel_core_conn_receive(ctx, c.receiver, &out, 0, false).kind && out == 23);
     rx = blocked(ctx, receive, c.receiver);
     hirsel_core_client_drop(ctx, c.sender);
     assert(!join(ctx, rx));
@@ -242,7 +234,7 @@ static void waiter_sweep(Context *ctx) {
 
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
-    Send r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
+    HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
     *(Word *)result = r.kind;
     return r.status;
 }
@@ -256,7 +248,7 @@ static void budget_wait(Context *ctx) {
     HirselCoreTask *t = blocked(ctx, send_buffer, c.sender);
     for (unsigned i = 0; i < 2; ++i) {
         if (i) assert(!join(ctx, t));
-        assert(!hirsel_core_conn_receive(ctx, c.receiver, out, 0, false).first);
+        assert(!hirsel_core_conn_receive(ctx, c.receiver, out, 0, false).kind);
         assert(out[1] == 4 && out[2] == 4 && !memcmp((void *)out[0], i ? "data" : "full", 4));
         hirsel_core_free((void *)out[0], 8);
     }
@@ -407,10 +399,10 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     assert(!hirsel_core_conn_send(ctx, full.sender, &value, 0, false).kind);
     HirselCoreTask *tx = blocked(ctx, send_word, full.sender);
     Word cpu = nanos(CLOCK_THREAD_CPUTIME_ID), start = nanos(CLOCK_MONOTONIC);
-    Pair r = hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, start + 100000000, 0);
+    HirselCoreConnReceive r = hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, start + 100000000, 0);
     Word elapsed = nanos(CLOCK_MONOTONIC) - start;
     cpu = nanos(CLOCK_THREAD_CPUTIME_ID) - cpu;
-    assert(r.first == 3 && elapsed >= 100000000);
+    assert(r.kind == 3 && elapsed >= 100000000);
     printf("idle wall %lu ns, CPU %lu ns\n", elapsed, cpu);
     assert(write(2, "awake\n", 6) == 6);
     hirsel_core_client_drop(ctx, peers.sender);

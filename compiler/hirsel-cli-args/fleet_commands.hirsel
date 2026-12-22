@@ -411,6 +411,111 @@ pub fn plan(commands: List[table.Command], req: parse.Request) -> Result[Plan, S
     Ok(Plan(name: clone(name), contract: take contract, json, operation: take operation))
 }
 
+pub type Simulation =
+    InstalledSim(List[String], bool)
+    | SourceSim(parse.Request, List[String], bool)
+
+// Without a package the installed simulator runs. A package builds the same
+// entry from source through `build`, which owns every build option.
+pub fn simulation(commands: List[table.Command], req: parse.Request) -> Result[Simulation, String] {
+    let options = view commands[req.command].options
+    let mut forwarded: List[String] = clone(req.arguments)
+    let mut kept: List[(String, Option[String])] = []
+    let mut limited = false
+    let mut json = false
+    for given in req.options {
+        let flag = view options[given.option].names[0]
+        match flag {
+            "--hosts" | "--rounds" | "--places" | "--partitions" => {
+                let Some(raw) = given.value else {
+                    return Error("\(flag) requires a value")
+                }
+                list.push(mut forwarded, clone(flag))
+                list.push(mut forwarded, "\(number(raw, flag, true)?)")
+            },
+            "--script" => {
+                let Some(raw) = given.value else {
+                    return Error("--script requires a value")
+                }
+                list.push(mut forwarded, "--script")
+                list.push(mut forwarded, clone(raw))
+            },
+            "--placement" | "--json" => {
+                json = true
+                list.push(mut forwarded, clone(flag))
+            },
+            _ => {
+                if let Some(raw) = given.value {
+                    limited = limited || string.starts_with(raw, "build.root_limit=")
+                }
+                list.push(mut kept, (clone(flag), clone(given.value)))
+            },
+        }
+    }
+    let Some(package) = req.positional else {
+        if !list.is_empty(kept) {
+            return Error("fleet sim build options require an explicit package directory")
+        }
+        return Ok(InstalledSim(take forwarded, json))
+    }
+    if !limited {
+        list.push(mut kept, ("--set", Some("build.root_limit=536870912")))
+    }
+    list.push(mut kept, ("--entry", Some("hirsel.ai/fleet@1/fleet_sim/main")))
+    for kind in ["Clock", "Tasks", "Stdout", "Stderr"] {
+        list.push(mut kept, ("--grant", Some(clone(kind))))
+    }
+    let mut build = 0u64
+    while commands[build].name != "build" {
+        build += 1
+    }
+    let mut rewritten: List[parse.Given] = []
+    for (flag, value) in kept {
+        let mut at = 0u64
+        while commands[build].options[at].names[0] != flag {
+            at += 1
+        }
+        list.push(mut rewritten, parse.Given(option: at, value: clone(value)))
+    }
+    Ok(SourceSim(
+        parse.Request(
+            native: None,
+            command: build,
+            options: take rewritten,
+            positional: Some(clone(package)),
+            arguments: [],
+        ),
+        take forwarded,
+        json,
+    ))
+}
+
+pub fn simulation_refused(json: bool, built: render.Output) -> render.Output {
+    if !json {
+        return clone(built)
+    }
+    let (exit, code): (render.Exit, String) = match built.status {
+        1 => (Class(Negative()), "build_refused"),
+        2 => (Class(Invalid()), "invalid_input"),
+        n => (ForwardedStatus(n), "internal"),
+    }
+    let why = clone(std.string.trim(built.err))
+    render.refusal_json("fleet sim", "execute", exit, code, why, None)
+}
+
+pub fn simulation_output(json: bool, ran: Result[(u8, Bytes, Bytes), String]) -> render.Output {
+    let plan = Plan(
+        name: "fleet sim",
+        contract: "execute",
+        json,
+        operation: Helper(HelperRequest(image: "fleet_sim", state: None, arguments: [])),
+    )
+    match ran {
+        Ok((status, out, err)) => helper_output(plan, status, clone(out), err),
+        Error(why) => blocked(plan, why),
+    }
+}
+
 fn blocked(plan: Plan, why: String) -> render.Output {
     if plan.json && (plan.name == "logs" || plan.name == "tail") {
         let r = render.refusal_envelope(
@@ -760,6 +865,7 @@ fn receipt(plan: Plan, raw: String, ok: bool) -> Option[(String, String, String)
                 }
                 "Observed"
             },
+            "fleet sim" => "Observed",
             "fleet revoke" if std.json.text_field(doc, "status") == Ok("revoked") => "Observed",
             "fleet remove" if result.is_ok(std.json.u64_field(doc, "place")) => "Observed",
             "fleet restore-source" if result
@@ -845,7 +951,9 @@ fn helper_output(plan: Plan, status: u8, take out: Bytes, err: Bytes) -> render.
     if let Some((_, _, reply)) = answer {
         refusal.result = clone(reply)
     }
-    let uncertain = if execution {
+    let uncertain = if plan.name == "fleet sim" {
+        false
+    } else if execution {
         status != 64
     } else if plan.name == "host operators revoke" {
         // Only a missing/mismatched acknowledgement or abnormal termination

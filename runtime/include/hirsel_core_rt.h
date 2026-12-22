@@ -389,6 +389,8 @@ void hirsel_core_resource_stage(void *resource, HirselCoreDropRecipe, uint64_t s
 void hirsel_core_release_buffer_enqueue(HirselCoreWorklist *, void *buffer, uint64_t charge, void *payload, HirselCoreDropRecipe, uint64_t point);
 /* Loaded literals own a counted reference encoded in their carrier. */
 void hirsel_core_release_static_bytes(uint64_t capacity);
+typedef struct { const uint8_t *data; uint64_t metadata; } HirselCoreStaticFrozen;
+HirselCoreStaticFrozen hirsel_core_static_string(const uint8_t *data, uint64_t len);
 void hirsel_core_drop_static_strings(const uint8_t *carriers, size_t count);
 bool hirsel_core_share_static_frozen(uint64_t metadata);
 /* Opaque channel endpoint: host shared sets and task channels both take it. */
