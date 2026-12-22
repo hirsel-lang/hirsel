@@ -58,8 +58,10 @@ its throughput. Only `mixed` and `lab-mixed` runs write the trace described here
 DRIVER --scenario scenario.json --case budget --trace trace.json
 ```
 
-Exit 0 means the trace is complete. A driver that cannot run a case as written
-exits nonzero and says why. It never changes the case. Drivers outside this
+Exit 0 means the trace is complete. Exit 3 means the case does not apply
+to this transport, as with packet loss on a carrier that has no packets. Any
+other status is a failure. Both print the reason on stderr. A case that does not
+apply is reported as that, never as a pass. A driver never changes a case. Drivers outside this
 repository read this file at a named commit and put its SHA-256 in the trace.
 
 ### Fields
@@ -70,7 +72,12 @@ repository read this file at a named commit and put its SHA-256 in the trace.
   whole round trip. `credit_delay_ms` is added to flow control messages.
 - `receive_budget_bytes` bounds the payload one receiver may be made to hold on
   the connection: every guaranteed stream window for `admitted_streams` plus
-  every shared pool. Both are `null` when the transport's own limits apply.
+  every shared pool. Both are `null` when the transport's own limits apply. A
+  transport whose protocol fixes another bound runs the case with the nearest one
+  it can keep and records that.
+- A driver for a simulated link may pace bytes below its transport to give the
+  link its rate, and hold flow control messages back to delay them. Replies are
+  not held with them, and neither hook belongs in the transport itself.
 - An action runs at `at_ms`, or once the receiver has consumed the last byte of
   the stream named by `after`. Actions with the same time run in file order.
 - `phases` name the intervals that are reported.
@@ -82,7 +89,7 @@ repository read this file at a named commit and put its SHA-256 in the trace.
 | `open` | `sender` | Opens `count` streams and sends on each at full rate. `bytes` ends the stream cleanly after that many. With `hold` it stays open and silent until the end. The client opens a stream on which the server sends if the protocol needs that |
 | `drain` | receiver | Reads at most `bps` payload bits a second, `null` for full rate, 0 for not at all. A stream starts at full rate |
 | `close` | both | The sender finishes cleanly, and the reader leaves and discards what it has not read |
-| `stop` | receiver | Abandons the stream, as with a QUIC STOP_SENDING |
+| `stop` | receiver | Abandons the stream, as with a QUIC STOP_SENDING, or a reset by the receiver where the protocol has only that |
 | `reset` | sender | Resets the stream |
 
 With `count` 1 the stream has the name given. Otherwise the names are `P0`, `P1`
@@ -117,7 +124,8 @@ value writes `null`. It never writes an estimate or a zero in its place.
 | `clock` | `real` or `virtual` |
 | `same_clock` | Whether both peers' times come from one clock |
 | `route` | `kind`: `direct` or `relay`. `carrier_ordered`: whether what carries the connection delivers in order, as TCP does. `medium`: `loopback`, `lan`, `emulated-wan`, `remote` or `simulated` |
-| `link` | `rtt_us`, `up_bps` and `down_bps` as measured on this path before time zero, and `method`. Optional |
+| `link` | `rtt_us`, `up_bps` and `down_bps` as measured on this path before time zero, and `method`. Optional, because the judge can be given it separately |
+| `receive_budget_bytes` | The bound the receiver really had, `null` if nothing bounded it or the case has none. A run whose bound is not its case's is the row `CLASS/DRIVER/CASE@BYTES` and is not compared with the others |
 | `limits` | `stream_window`, `connection_window` and `max_streams` in force after negotiation, as seen by the sender. Optional |
 | `end_us` | When the last stream finished |
 | `actions` | For each action in file order, the time it took effect |
@@ -137,7 +145,7 @@ Each stream:
 | `opened_us`, `ended_us` | On the receiver's clock |
 | `end` | `finished`, `closed`, `stopped` or `reset` |
 | `sent` | Bytes the transport accepted from the sender |
-| `received`, `consumed`, `discarded` | Bytes that reached the receiving peer, that its application read, and that it dropped unread |
+| `received`, `consumed`, `discarded` | Bytes that reached the receiving peer, that its application read, and that it dropped unread. `received` and `discarded` may be `null` on a stream that did not finish |
 | `bad` | Consumed bytes with the wrong value |
 | `consumed_bins` | Bytes consumed in each bin of `bin_ms` (`virtual_bin_ms` on a virtual clock) from time zero |
 | `sent_bins` | The same for `sent`, on the sender's clock. Optional |
@@ -165,10 +173,10 @@ A transport's acknowledgement means that bytes reached the peer's transport. Onl
   from its time. On a virtual clock it must run exactly on time.
 - Streams or calls on more than one connection.
 - A wrong byte. A finished stream whose `sent`, `received` and `consumed` differ.
-  Any stream where `received` is not `consumed` plus `discarded`, exceeds `sent`,
-  or does not match its bins.
+  Any stream where `received` is known and is not `consumed` plus `discarded`, or
+  where either exceeds `sent`, or whose bins do not add up.
 - A reader that consumed more than its rate allows, or anything while stopped.
-- `held` or `reserved` above the receive budget.
+- `held` or `reserved` above the receive budget the run recorded.
 - Calls in a case where none overlapped bulk traffic.
 - A real `mixed` run whose measured link is missing, or more than 10% from the
   case.
@@ -176,3 +184,26 @@ A transport's acknowledgement means that bytes reached the peer's transport. Onl
 - Recording that lost events.
 
 Slow, starved or timed-out traffic is a result, not an invalid run.
+
+## Judging a trace
+
+```sh
+hirsel run tools/perf/portable/mixed -- judge /abs/scenario.json /abs/trace.json [/abs/link.json]
+```
+
+It prints one JSON object, or refuses the trace with the reason and exits 1.
+`link.json` holds the four fields of `link` when the driver did not measure them.
+
+| Field | Meaning |
+|---|---|
+| `bytes_per_s` | Consumed bytes over the whole phase |
+| `starved_us`, `longest_starved_us` | Bins in which the reader wanted bytes all along and got none, in all and in a row |
+| `peak_outstanding_bytes` | Most bytes sent and not consumed at the end of a bin. Known only when both peers share a clock and `sent_bins` was recorded |
+| `ramp_us` | From a late stream's opening until it is read, over one round trip, at half its equal share of the link |
+| `recovered_us` | From an action that slows or ends a stream until the streams still read at full rate reach nine tenths of `undisturbed_bytes_per_s`, before the next action. `null` if they did not |
+| `undisturbed_bytes_per_s` | The rate over the second half of the first phase |
+| `unread` | Bytes sent that the application never read |
+| `p50_us` to `worst_us` | Time from when a call was due to its checked reply. A call that did not finish ranks slower than every one that did, so a percentile that falls on one is `null`, as is one with no slower call to bound it |
+| `cpu_us_per_mib` | CPU time of both peers for each MiB consumed |
+
+A measurement that was not made is `null` here too.

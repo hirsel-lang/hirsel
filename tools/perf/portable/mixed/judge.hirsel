@@ -1,0 +1,844 @@
+// Decides whether a trace shows its case having run, then computes what the case measured.
+// Traffic that was slow, starved or timed out is a result. Traffic that was skipped,
+// miscounted, misdelivered or not overlapping is not.
+
+pub const SCHEMA: String = "hirsel.perf.mixed.result/1"
+
+/// How far from its time an action may run on a real clock.
+const LATE_US: u64 = 250000
+
+/// One read may finish after a reader's rate changes.
+const READ_BYTES: u64 = 65536
+
+/// A real link may differ from its case by one part in this many.
+const LINK_PART: u64 = 10
+
+/// When a reader took part: from `from` until `to`, at `bps` bits a second or at full rate.
+type Span: key {
+    from: u64,
+    to: u64,
+    bps: Option[u64]
+}
+
+type Run {
+    c: scenario.Case,
+    t: trace.Trace,
+    want: List[scenario.Stream],
+    bin_us: u64,
+    /// For each stream, its reader's states from opening to leaving.
+    spans: List[List[Span]]
+}
+
+fn at(xs: List[u64], i: u64) -> u64 {
+    if i < list.len(xs) {
+        xs[i]
+    } else {
+        0u64
+    }
+}
+
+fn total(xs: List[u64]) -> u64 {
+    let mut n = 0u64
+    for x in xs {
+        n += x
+    }
+    n
+}
+
+fn apart(a: u64, b: u64) -> u64 {
+    if a > b {
+        a - b
+    } else {
+        b - a
+    }
+}
+
+/// Consumed bytes in the whole bins of [from, to).
+fn consumed(bins: List[u64], bin_us: u64, from: u64, to: u64) -> u64 {
+    let mut n = 0u64
+    for i in from / bin_us .. to / bin_us {
+        n += at(bins, i)
+    }
+    n
+}
+
+fn stream_named(want: List[scenario.Stream], name: String) -> Option[u64] {
+    for i in 0u64 .. list.len(want) {
+        if want[i].name == name {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// ---- validity --------------------------------------------------------------------------------
+
+fn check_identity(c: scenario.Case, t: trace.Trace) -> Result[(), String] {
+    if t.clock != c.clock {
+        return Error("a \(c.clock) case ran on a \(t.clock) clock")
+    }
+    if !list.contains(["direct", "relay"], t.route.kind) {
+        return Error("the route \(t.route.kind) is neither direct nor relay")
+    }
+    let media: List[String] = ["loopback", "lan", "emulated-wan", "remote", "simulated"]
+    if !list.contains(media, t.route.medium) {
+        return Error("unknown medium \(t.route.medium)")
+    }
+    if (t.route.medium == "simulated") != (c.clock == "virtual") {
+        return Error("a \(c.clock) case ran on a \(t.route.medium) link")
+    }
+    match t.class {
+        "mixed" => if option.is_some(t.impairment) {
+            return Error("a mixed run names an impairment")
+        },
+        "lab-mixed" => if option.is_none(t.impairment) {
+            return Error("a lab-mixed run names no impairment")
+        },
+        _ => return Error("class \(t.class) writes no trace"),
+    }
+    if option.is_none(c.receive_budget_bytes) && option.is_some(t.receive_budget_bytes) {
+        return Error("a run at the transport's own limits names a receive budget")
+    }
+    if string.is_empty(t.driver) || string.is_empty(t.revision) {
+        return Error("the driver or its revision is not named")
+    }
+    if t.lost_events != 0 {
+        return Error("the recording lost \(t.lost_events) events")
+    }
+    Ok(())
+}
+
+fn check_actions(r: Run) -> Result[(), String] {
+    let n = list.len(r.c.actions)
+    if list.len(r.t.actions) != n {
+        return Error("\(list.len(r.t.actions)) of \(n) actions ran")
+    }
+    let slack = if r.c.clock == "virtual" {
+        0u64
+    } else {
+        LATE_US
+    }
+    for i in 0u64 .. n {
+        let a = r.c.actions[i]
+        let ran = r.t.actions[i]
+        let due = match a.after {
+            Some(s) => match stream_named(r.want, s) {
+                Some(k) => r.t.streams[k].ended_us,
+                None => return Error("\(s) does not exist"),
+            },
+            None => option.unwrap_or(a.at_ms, 0u64) * 1000,
+        }
+        if apart(ran, due) > slack {
+            return Error("\(a.verb) \(a.stream) ran at \(ran) us, not \(due) us")
+        }
+    }
+    if r.t.end_us < scenario.duration_ms(r.c) * 1000 {
+        return Error("the run ended at \(r.t.end_us) us, before its last phase did")
+    }
+    if r.t.end_us > (scenario.duration_ms(r.c) + r.c.tail_ms) * 1000 {
+        return Error("the traffic had not all arrived \(r.c.tail_ms) ms after the last phase")
+    }
+    Ok(())
+}
+
+fn check_connections(r: Run) -> Result[(), String] {
+    let one = clone(r.t.streams[0].connection)
+    if string.is_empty(one.0) || string.is_empty(one.1) {
+        return Error("the connection is not named")
+    }
+    for s in r.t.streams {
+        if s.connection != one {
+            return Error("\(s.name) ran on another connection")
+        }
+    }
+    for i in 0u64 .. list.len(r.t.calls) {
+        let (_, sent, _, _, client, server) = r.t.calls[i]
+        if option.is_some(sent) && (clone(client), clone(server)) != one {
+            return Error("call \(i) ran on another connection")
+        }
+    }
+    Ok(())
+}
+
+fn check_stream(r: Run, k: u64) -> Result[(), String] {
+    let s = r.t.streams[k]
+    let w = r.want[k]
+    if s.name != w.name || s.sender != w.sender {
+        return Error(
+            "stream \(k) is \(s.name) from the \(s.sender), not \(w.name) from the \(w.sender)",
+        )
+    }
+    if s.end != w.end {
+        return Error("\(s.name) is \(s.end), not \(w.end)")
+    }
+    if s.bad != 0 {
+        return Error("\(s.name) delivered \(s.bad) wrong bytes")
+    }
+    if s.consumed > s.sent {
+        return Error("\(s.name) consumed \(s.consumed) of \(s.sent) sent bytes")
+    }
+    if let (Some(got), Some(dropped)) = (s.received, s.discarded) {
+        if got != s.consumed + dropped || got > s.sent {
+            return Error(
+                "\(s.name) sent \(s.sent) and received \(got) bytes, consumed \(s.consumed) and discarded \(dropped)",
+            )
+        }
+    }
+    if s.end == "finished" {
+        if s.sent != s.consumed || s.received != Some(s.sent) || s.discarded != Some(0u64) {
+            return Error("\(s.name) finished without all of its \(s.sent) bytes received and read")
+        }
+        if let Some(n) = w.bytes {
+            if s.sent != n {
+                return Error("\(s.name) sent \(s.sent) bytes, not \(n)")
+            }
+        }
+    }
+    if total(s.consumed_bins) != s.consumed {
+        return Error(
+            "\(s.name)'s bins hold \(total(s.consumed_bins)) of \(s.consumed) consumed bytes",
+        )
+    }
+    if let Some(b) = s.sent_bins {
+        if total(b) != s.sent {
+            return Error("\(s.name)'s bins hold \(total(b)) of \(s.sent) sent bytes")
+        }
+    }
+    if s.ended_us < s.opened_us || s.ended_us > r.t.end_us {
+        return Error("\(s.name) ended before it opened or after the run")
+    }
+    if list.len(s.consumed_bins) > r.t.end_us / r.bin_us + 1 {
+        return Error("\(s.name) has bins after the end of the run")
+    }
+    for p in r.spans[k] {
+        let Some(bps) = p.bps else {
+            continue
+        }
+        // The bins at both edges may hold bytes read under the neighbouring rate.
+        let first = p.from / r.bin_us + 1
+        let last = p.to / r.bin_us
+        if last <= first {
+            continue
+        }
+        let got = consumed(s.consumed_bins, r.bin_us, first * r.bin_us, last * r.bin_us)
+        let most = if bps == 0 {
+            0u64
+        } else {
+            bps * (last - first) * r.bin_us / 8000000 + READ_BYTES
+        }
+        if got > most {
+            return Error("\(s.name) consumed \(got) bytes where its reader may take \(most)")
+        }
+    }
+    Ok(())
+}
+
+fn check_volume(r: Run) -> Result[(), String] {
+    for i in 0u64 .. list.len(r.c.actions) {
+        if r.c.actions[i].verb != "open" {
+            continue
+        }
+        let mut n = 0u64
+        for k in 0u64 .. list.len(r.want) {
+            if r.want[k].opened == i {
+                n += r.t.streams[k].consumed
+            }
+        }
+        if n == 0 {
+            return Error("\(r.c.actions[i].stream) carried nothing")
+        }
+    }
+    let (Some(budget), Some(b)) = (r.t.receive_budget_bytes, clone(r.t.buffers)) else {
+        return Ok(())
+    }
+    for (who, peer) in [("client", clone(b.client)), ("server", clone(b.server))] {
+        if let Some(p) = peer {
+            for (what, n) in [("held", p.held), ("reserved", p.reserved)] {
+                if let Some(x) = n {
+                    if x > budget {
+                        return Error("the \(who) \(what) \(x) bytes of a \(budget) byte budget")
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bulk bytes consumed in a bin, over every stream that is not idle by design.
+fn bulk(r: Run) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for _ in 0u64 .. r.t.end_us / r.bin_us + 1 {
+        list.push(mut out, 0u64)
+    }
+    for k in 0u64 .. list.len(r.want) {
+        if !r.want[k].hold {
+            let bins = view r.t.streams[k].consumed_bins
+            for i in 0u64 .. list.len(bins) {
+                out[i] += bins[i]
+            }
+        }
+    }
+    out
+}
+
+fn overlaps(bins: List[u64], bin_us: u64, from: u64, to: u64) -> bool {
+    for i in from / bin_us .. to / bin_us + 1 {
+        if at(bins, i) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn check_calls(r: Run) -> Result[(), String] {
+    let Some(k) = r.c.calls else {
+        if !list.is_empty(r.t.calls) {
+            return Error("the case has no calls, and the run made some")
+        }
+        return Ok(())
+    }
+    let n = ((k.to_ms - k.from_ms) * 1000 + k.period_us - 1) / k.period_us
+    if list.len(r.t.calls) != n {
+        return Error("\(list.len(r.t.calls)) of \(n) due calls are recorded")
+    }
+    let bins = bulk(r)
+    let mut under = 0u64
+    for i in 0u64 .. n {
+        let (due, sent, done, outcome, _, _) = r.t.calls[i]
+        if due != k.from_ms * 1000 + i * k.period_us {
+            return Error("call \(i) was due at another time than \(due) us")
+        }
+        if let Some(s) = sent {
+            if s < due {
+                return Error("call \(i) was sent before it was due")
+            }
+        }
+        let fits = match outcome {
+            "ok" => match (sent, done) {
+                (Some(s), Some(d)) => {
+                    if overlaps(bins, r.bin_us, s, d) {
+                        under += 1
+                    }
+                    d >= s && d - due <= k.timeout_ms * 1000
+                },
+                _ => false,
+            },
+            "missed" => option.is_none(sent) && option.is_none(done),
+            "timeout" => option.is_some(sent) && option.is_none(done),
+            "refused" => option.is_none(done),
+            "reset" => option.is_some(sent) && option.is_none(done),
+            "mismatch" => return Error("call \(i) got a wrong reply"),
+            _ => return Error("call \(i) has the unknown outcome \(outcome)"),
+        }
+        if !fits {
+            return Error("call \(i)'s times do not fit the outcome \(outcome)")
+        }
+    }
+    if under == 0 {
+        return Error("no answered call overlapped bulk traffic")
+    }
+    Ok(())
+}
+
+fn near(got: u64, want: u64) -> bool {
+    apart(got, want) * LINK_PART <= want
+}
+
+fn check_path(c: scenario.Case, t: trace.Trace, p: Option[trace.Path]) -> Result[(), String] {
+    if c.clock == "virtual" || t.route.medium == "loopback" || t.class == "lab-mixed" {
+        return Ok(())
+    }
+    let Some(x) = p else {
+        return Error("the link was not measured")
+    }
+    if near(x.rtt_us, c.link.rtt_ms * 1000)
+        && near(x.up_bps, c.link.up_bps)
+        && near(x.down_bps, c.link.down_bps) {
+        return Ok(())
+    }
+    Error(
+        "the link has \(x.rtt_us) us, \(x.up_bps) bit/s up and \(x.down_bps) bit/s down, not \(c.link.rtt_ms) ms, \(c.link.up_bps) and \(c.link.down_bps)",
+    )
+}
+
+/// The states of stream k's reader, from the times its actions really ran.
+fn reader(c: scenario.Case, t: trace.Trace, w: scenario.Stream, k: u64) -> List[Span] {
+    let mut out: List[Span] = list.new()
+    let mut from = t.actions[w.opened]
+    let mut bps: Option[u64] = None
+    for i in w.opened + 1 .. list.len(c.actions) {
+        let a = c.actions[i]
+        if a.verb == "drain" && a.stream == w.name {
+            list.push(mut out, Span(from: from, to: t.actions[i], bps: bps))
+            from = t.actions[i]
+            bps = a.bps
+        }
+    }
+    let last = match w.left {
+        Some(i) => t.actions[i],
+        None => t.streams[k].ended_us,
+    }
+    // At the end of the last phase every reader still limited reads at full rate.
+    let stop = scenario.duration_ms(c) * 1000
+    if option.is_some(bps) && last > stop {
+        list.push(mut out, Span(from: from, to: stop, bps: bps))
+        from = stop
+        bps = None
+    }
+    list.push(mut out, Span(from: from, to: last, bps: bps))
+    out
+}
+
+/// The run a valid trace shows.
+fn admit(
+    s: scenario.Scenario,
+    sha256: String,
+    take t: trace.Trace,
+    p: Option[trace.Path],
+) -> Result[Run, String] {
+    if t.scenario_sha256 != sha256 {
+        return Error("the driver read another scenario file, \(t.scenario_sha256)")
+    }
+    let c = scenario.case(s, t.case)?
+    check_identity(c, t)?
+    check_path(c, t, p)?
+    let want = scenario.streams(c)
+    if list.len(t.streams) != list.len(want) {
+        return Error("\(list.len(t.streams)) of \(list.len(want)) streams ran")
+    }
+    let bin_ms = if c.clock == "virtual" {
+        s.virtual_bin_ms
+    } else {
+        s.bin_ms
+    }
+    let mut r = Run(c: c, t: take t, want: want, bin_us: bin_ms * 1000, spans: list.new())
+    check_actions(r)?
+    for k in 0u64 .. list.len(r.want) {
+        let states = reader(r.c, r.t, r.want[k], k)
+        list.push(mut r.spans, take states)
+    }
+    check_connections(r)?
+    for k in 0u64 .. list.len(r.want) {
+        check_stream(r, k)?
+    }
+    check_volume(r)?
+    check_calls(r)?
+    Ok(r)
+}
+
+// ---- results ---------------------------------------------------------------------------------
+
+/// Whether stream k's reader wanted bytes at `us`, and at full rate if `full`.
+fn wants(r: Run, k: u64, us: u64, full: bool) -> bool {
+    if r.want[k].hold {
+        return false
+    }
+    for p in r.spans[k] {
+        if us >= p.from && us < p.to {
+            return p.bps != Some(0u64) && (!full || option.is_none(p.bps))
+        }
+    }
+    false
+}
+
+/// All and longest time in [from, to) that stream k's reader wanted bytes and got none.
+fn starved(r: Run, k: u64, from: u64, to: u64) -> (u64, u64) {
+    let bins = view r.t.streams[k].consumed_bins
+    let mut all = 0u64
+    let mut run = 0u64
+    let mut longest = 0u64
+    for i in from / r.bin_us .. to / r.bin_us {
+        let whole = wants(r, k, i * r.bin_us, false) && wants(r, k, (i + 1) * r.bin_us - 1, false)
+        if whole && at(bins, i) == 0 {
+            all += r.bin_us
+            run += r.bin_us
+            longest = std.order.max(longest, run)
+        } else {
+            run = 0u64
+        }
+    }
+    (all, longest)
+}
+
+fn per_second(n: u64, us: u64) -> u64 {
+    if us == 0 {
+        0u64
+    } else {
+        n * 1000000 / us
+    }
+}
+
+/// Time from `from` until the streams in `ks` together consume `rate` bytes a second over one
+/// round trip, or None if they never do before `to`.
+fn reaches(r: Run, ks: List[u64], from: u64, to: u64, rate: u64) -> Option[u64] {
+    let width = std.order.max(r.c.link.rtt_ms * 1000 / r.bin_us, 1u64)
+    let need = rate * width * r.bin_us / 1000000
+    let first = (from + r.bin_us - 1) / r.bin_us
+    let mut sum = 0u64
+    for i in first .. to / r.bin_us {
+        for k in ks {
+            sum += at(r.t.streams[k].consumed_bins, i)
+            if i >= first + width {
+                sum -= at(r.t.streams[k].consumed_bins, i - width)
+            }
+        }
+        if i + 1 >= first + width && sum >= need {
+            return Some((i + 1) * r.bin_us - from)
+        }
+    }
+    None
+}
+
+/// The time a late stream took to consume half an equal share of the link.
+fn ramp(r: Run, k: u64) -> Option[u64] {
+    let from = r.t.actions[r.want[k].opened]
+    let mut busy = 0u64
+    for j in 0u64 .. list.len(r.want) {
+        if r.want[j].sender == r.want[k].sender && wants(r, j, from, true) {
+            busy += 1
+        }
+    }
+    let bps = if r.want[k].sender == "client" {
+        r.c.link.up_bps
+    } else {
+        r.c.link.down_bps
+    }
+    let share = bps / 8 / std.order.max(busy, 1u64)
+    let end = r.spans[k][list.len(r.spans[k]) - 1].to
+    reaches(r, [k], from, end, share / 2)
+}
+
+/// The rate over the second half of the first phase, which later phases recover to.
+fn undisturbed(r: Run) -> u64 {
+    let to = r.c.phases[0].to_ms * 1000
+    let from = to / 2
+    let mut n = 0u64
+    for k in 0u64 .. list.len(r.want) {
+        if !r.want[k].hold {
+            n += consumed(r.t.streams[k].consumed_bins, r.bin_us, from, to)
+        }
+    }
+    per_second(n, to - from)
+}
+
+/// The most bytes of stream k that were sent and not yet consumed at a bin's end in
+/// [from, to). Known only when both peers' times come from one clock.
+fn outstanding(r: Run, k: u64, from: u64, to: u64) -> Option[u64] {
+    let s = r.t.streams[k]
+    let (true, Some(sent)) = (r.t.same_clock, s.sent_bins) else {
+        return None
+    }
+    let mut out = 0u64
+    let mut in_all = 0u64
+    let mut most = 0u64
+    for i in 0u64 .. to / r.bin_us {
+        out += at(sent, i)
+        in_all += at(s.consumed_bins, i)
+        if i >= from / r.bin_us && (i + 1) * r.bin_us <= s.ended_us && out > in_all {
+            most = std.order.max(most, out - in_all)
+        }
+    }
+    Some(most)
+}
+
+/// The nearest-rank value where `failed` further calls count as slower than every value. None
+/// when the rank falls on one of those or no sample lies above it.
+pub fn rank(sorted: List[u64], failed: u64, percent: u64) -> Option[u64] {
+    let n = list.len(sorted) + failed
+    let i = (n * percent + 99) / 100
+    if n == 0 || i == n || i > list.len(sorted) {
+        None
+    } else {
+        Some(sorted[i - 1])
+    }
+}
+
+fn calls_json(r: Run, mut b: std.json.Builder, from: u64, to: u64) {
+    let mut took: List[u64] = list.new()
+    let mut queued: List[u64] = list.new()
+    let mut due = 0u64
+    let mut outcomes: List[(String, u64)] = list.new()
+    for o in ["timeout", "refused", "missed", "reset"] {
+        list.push(mut outcomes, (clone(o), 0u64))
+    }
+    for (at_us, sent, done, outcome, _, _) in r.t.calls {
+        if at_us < from || at_us >= to {
+            continue
+        }
+        due += 1
+        if let Some(s) = sent {
+            list.push(mut queued, s - at_us)
+        }
+        if let Some(d) = done {
+            list.push(mut took, d - at_us)
+        }
+        for i in 0u64 .. list.len(outcomes) {
+            if outcomes[i].0 == outcome {
+                outcomes[i].1 += 1
+            }
+        }
+    }
+    list.sort_ordered(mut took)
+    list.sort_ordered(mut queued)
+    let failed = due - list.len(took)
+    std.json.builder_field_object(mut b, "calls")
+    std.json.builder_field_u64(mut b, "due", due)
+    std.json.builder_field_u64(mut b, "ok", list.len(took))
+    for (name, n) in outcomes {
+        std.json.builder_field_u64(mut b, name, n)
+    }
+    for (name, p) in [("p50_us", 50u64), ("p95_us", 95u64), ("p99_us", 99u64)] {
+        std.json.builder_field_opt_u64(mut b, name, rank(took, failed, p))
+    }
+    let worst: Option[u64] = if failed > 0 || due == 0 {
+        None
+    } else {
+        Some(took[due - 1])
+    }
+    std.json.builder_field_opt_u64(mut b, "worst_us", worst)
+    std.json.builder_field_opt_u64(
+        mut b,
+        "queued_p99_us",
+        rank(queued, due - list.len(queued), 99u64),
+    )
+    std.json.end_object(mut b)
+}
+
+fn phases_json(r: Run, mut b: std.json.Builder) {
+    std.json.builder_field_array(mut b, "phases")
+    for p in r.c.phases {
+        let from = p.from_ms * 1000
+        let to = p.to_ms * 1000
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", p.name)
+        let mut sum = 0u64
+        for s in r.t.streams {
+            sum += consumed(s.consumed_bins, r.bin_us, from, to)
+        }
+        std.json.builder_field_u64(mut b, "bytes_per_s", per_second(sum, to - from))
+        std.json.builder_field_array(mut b, "streams")
+        for k in 0u64 .. list.len(r.want) {
+            let got = consumed(r.t.streams[k].consumed_bins, r.bin_us, from, to)
+            let (all, longest) = starved(r, k, from, to)
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", r.want[k].name)
+            std.json.builder_field_u64(mut b, "bytes", got)
+            std.json.builder_field_u64(mut b, "bytes_per_s", per_second(got, to - from))
+            std.json.builder_field_u64(mut b, "starved_us", all)
+            std.json.builder_field_u64(mut b, "longest_starved_us", longest)
+            std.json.builder_field_opt_u64(
+                mut b,
+                "peak_outstanding_bytes",
+                outstanding(r, k, from, to),
+            )
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        if option.is_some(r.c.calls) {
+            calls_json(r, mut b, from, to)
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+/// For each action that slows or ends a stream, how long the streams still read at full rate
+/// took to reach nine tenths of the first phase's rate.
+fn recoveries_json(r: Run, mut b: std.json.Builder) {
+    let base = undisturbed(r)
+    std.json.builder_field_u64(mut b, "undisturbed_bytes_per_s", base)
+    std.json.builder_field_array(mut b, "recoveries")
+    for i in 0u64 .. list.len(r.c.actions) {
+        let a = r.c.actions[i]
+        if a.verb == "open" || (a.verb == "drain" && option.is_none(a.bps)) {
+            continue
+        }
+        let from = r.t.actions[i]
+        let mut healthy: List[u64] = list.new()
+        for k in 0u64 .. list.len(r.want) {
+            if wants(r, k, from, true) && r.want[k].name != a.stream {
+                list.push(mut healthy, k)
+            }
+        }
+        if list.is_empty(healthy) {
+            continue
+        }
+        let mut to = scenario.duration_ms(r.c) * 1000
+        for j in i + 1 .. list.len(r.t.actions) {
+            if r.t.actions[j] > from {
+                to = std.order.min(to, r.t.actions[j])
+            }
+        }
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "action", "\(a.verb) \(a.stream)")
+        std.json.builder_field_opt_u64(
+            mut b,
+            "recovered_us",
+            reaches(r, healthy, from, to, base / 10 * 9),
+        )
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn streams_json(r: Run, mut b: std.json.Builder) {
+    std.json.builder_field_array(mut b, "streams")
+    for k in 0u64 .. list.len(r.want) {
+        let s = r.t.streams[k]
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", s.name)
+        std.json.builder_field_str(mut b, "end", s.end)
+        std.json.builder_field_u64(mut b, "sent", s.sent)
+        std.json.builder_field_u64(mut b, "consumed", s.consumed)
+        std.json.builder_field_opt_u64(mut b, "discarded", s.discarded)
+        std.json.builder_field_u64(mut b, "unread", s.sent - s.consumed)
+        if r.t.actions[r.want[k].opened] > 0 {
+            std.json.builder_field_opt_u64(mut b, "ramp_us", ramp(r, k))
+        }
+        std.json.builder_key(mut b, "blocked_us")
+        match s.blocked_us {
+            Some(x) => {
+                std.json.begin_object(mut b)
+                std.json.builder_field_opt_u64(mut b, "stream_window", x.stream_window)
+                std.json.builder_field_opt_u64(mut b, "connection_window", x.connection_window)
+                std.json.builder_field_opt_u64(mut b, "congestion", x.congestion)
+                std.json.builder_field_opt_u64(mut b, "socket", x.socket)
+                std.json.builder_field_opt_u64(mut b, "scheduler", x.scheduler)
+                std.json.end_object(mut b)
+            },
+            None => std.json.builder_null(mut b),
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn peer_json(mut b: std.json.Builder, name: String, peer: Option[trace.Peer]) {
+    std.json.builder_key(mut b, name)
+    match peer {
+        Some(p) => {
+            std.json.begin_object(mut b)
+            std.json.builder_field_opt_u64(mut b, "reserved", p.reserved)
+            std.json.builder_field_opt_u64(mut b, "held", p.held)
+            std.json.builder_field_opt_u64(mut b, "metadata", p.metadata)
+            std.json.builder_field_opt_u64(mut b, "send_queue", p.send_queue)
+            std.json.builder_field_opt_u64(mut b, "kernel_send", p.kernel_send)
+            std.json.builder_field_opt_u64(mut b, "kernel_receive", p.kernel_receive)
+            std.json.builder_field_opt_u64(mut b, "application", p.application)
+            std.json.builder_field_opt_u64(mut b, "rss", p.rss)
+            std.json.end_object(mut b)
+        },
+        None => std.json.builder_null(mut b),
+    }
+}
+
+fn costs_json(r: Run, mut b: std.json.Builder, p: Option[trace.Path]) {
+    let mut useful = 0u64
+    for s in r.t.streams {
+        useful += s.consumed
+    }
+    std.json.builder_field_u64(mut b, "useful_bytes", useful)
+    let cpu: Option[u64] = match r.t.cpu_us {
+        Some(x) => match (x.client, x.server) {
+            (Some(c), Some(s)) => Some(c + s),
+            _ => None,
+        },
+        None => None,
+    }
+    let cpu_per_mib: Option[u64] = match cpu {
+        Some(us) if useful > 0 => Some(us * 1048576 / useful),
+        _ => None,
+    }
+    std.json.builder_field_opt_u64(mut b, "cpu_us", cpu)
+    std.json.builder_field_opt_u64(mut b, "cpu_us_per_mib", cpu_per_mib)
+    let credit = option.unwrap_or(
+        clone(r.t.credit),
+        trace.Credit(updates: None, bytes: None, packets: None, small_packets: None),
+    )
+    std.json.builder_field_object(mut b, "credit")
+    std.json.builder_field_opt_u64(mut b, "updates", credit.updates)
+    std.json.builder_field_opt_u64(mut b, "bytes", credit.bytes)
+    std.json.builder_field_opt_u64(mut b, "packets", credit.packets)
+    std.json.builder_field_opt_u64(mut b, "small_packets", credit.small_packets)
+    std.json.end_object(mut b)
+    let limits = option.unwrap_or(
+        clone(r.t.limits),
+        trace.Limits(stream_window: None, connection_window: None, max_streams: None),
+    )
+    std.json.builder_field_object(mut b, "limits")
+    std.json.builder_field_opt_u64(mut b, "stream_window", limits.stream_window)
+    std.json.builder_field_opt_u64(mut b, "connection_window", limits.connection_window)
+    std.json.builder_field_opt_u64(mut b, "max_streams", limits.max_streams)
+    std.json.end_object(mut b)
+    let (client, server): (Option[trace.Peer], Option[trace.Peer]) = match r.t.buffers {
+        Some(x) => (clone(x.client), clone(x.server)),
+        None => (None, None),
+    }
+    std.json.builder_field_object(mut b, "buffers")
+    peer_json(mut b, "client", client)
+    peer_json(mut b, "server", server)
+    std.json.end_object(mut b)
+    std.json.builder_key(mut b, "link")
+    match p {
+        Some(x) => {
+            std.json.begin_object(mut b)
+            std.json.builder_field_u64(mut b, "rtt_us", x.rtt_us)
+            std.json.builder_field_u64(mut b, "up_bps", x.up_bps)
+            std.json.builder_field_u64(mut b, "down_bps", x.down_bps)
+            std.json.builder_field_str(mut b, "method", x.method)
+            std.json.end_object(mut b)
+        },
+        None => std.json.builder_null(mut b),
+    }
+}
+
+/// A run whose receiver was bounded otherwise than its case asks has a row of its own.
+fn row(r: Run) -> String {
+    let name = "\(r.t.class)/\(r.t.driver)/\(r.c.id)"
+    if r.t.receive_budget_bytes == r.c.receive_budget_bytes {
+        return name
+    }
+    match r.t.receive_budget_bytes {
+        Some(n) => "\(name)@\(n)",
+        None => "\(name)@unbounded",
+    }
+}
+
+/// The result of a valid trace as one JSON object, or why the trace is not a run of its case.
+pub fn judge(
+    s: scenario.Scenario,
+    sha256: String,
+    take t: trace.Trace,
+    measured: Option[trace.Path],
+) -> Result[String, String] {
+    if option.is_some(measured) && option.is_some(t.link) {
+        return Error("the link was measured twice")
+    }
+    let p = if option.is_some(measured) {
+        clone(measured)
+    } else {
+        clone(t.link)
+    }
+    let r = admit(s, sha256, take t, p)?
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "schema", SCHEMA)
+    std.json.builder_field_str(mut b, "row", row(r))
+    std.json.builder_field_str(mut b, "revision", r.t.revision)
+    std.json.builder_field_str(mut b, "scenario_sha256", sha256)
+    std.json.builder_field_str(mut b, "clock", r.t.clock)
+    std.json.builder_field_str(mut b, "route", r.t.route.kind)
+    std.json.builder_field_bool(mut b, "carrier_ordered", r.t.route.carrier_ordered)
+    std.json.builder_field_str(mut b, "medium", r.t.route.medium)
+    std.json.builder_field_opt_str(mut b, "impairment", clone(r.t.impairment))
+    // A loopback run has none of the delay the case is about.
+    std.json.builder_field_bool(mut b, "driver_check_only", r.t.route.medium == "loopback")
+    std.json.builder_field_opt_u64(mut b, "receive_budget_bytes", r.t.receive_budget_bytes)
+    phases_json(r, mut b)
+    recoveries_json(r, mut b)
+    streams_json(r, mut b)
+    costs_json(r, mut b, p)
+    std.json.end_object(mut b)
+    Ok(std.json.finish_builder(take b))
+}

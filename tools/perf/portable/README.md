@@ -91,6 +91,9 @@ catalog, such as your own, stay in `results/`.
 | `vector` | Vectorized kernels |
 | `memory` | Allocation, reuse and pointer chasing |
 
+[`mixed/`](mixed/README.md) defines traffic for transports that share one
+connection among many streams, and judges what a driver records.
+
 ## Your own workload
 
 A workload is a directory with a `workload.json`. It can live anywhere and is
