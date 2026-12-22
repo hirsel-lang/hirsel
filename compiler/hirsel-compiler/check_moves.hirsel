@@ -590,6 +590,7 @@ fn walk(
         Format(fields: r, ..) => walk_format_fields(m, mut c, mut w, e.index, r)?,
         Ascribe(value: x, ..) => walk(m, mut c, mut w, x, moving)?,
         Moved(mode: md, operand: x, token: t) => {
+            if md == source.syntax.COPY { copied(m, c, x, t)? }
             if moving && md == source.syntax.VIEW && owning_type(m, c, c.types[at]) {
                 return Error(refuse(m, token_of(m, e), "cannot move out of a view"))
             }
@@ -827,6 +828,7 @@ fn moving_call_args(
     }
     for i in 0u64 .. int.widen(r.len) {
         let a = arg(m, r, i)
+        if a.mode == source.syntax.COPY { copied(m, c, a.value, prefix_token(m, a.value))? }
         if a.mode == source.syntax.MUT
             && (
                 reader_borrow(m, c, a.value)
@@ -994,6 +996,25 @@ fn borrowed_parameter(m: source.syntax.Module, w: Flow, k: u64) -> bool {
 }
 
 // An explicit take consumes even a scalar binding (OWN-5..8).
+// OWN-6: `copy` at token `t` duplicates the bits of `x`, so only a plain value has a copy.
+fn copied(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, t: u32) -> Result[(), Refusal] {
+    let ty = c.types[int.widen(x.index)]
+    if types.plain(m, c.tys, c.field_ty, ty) { return Ok(()) }
+    Error(copy_refusal(m, c, ty, t))
+}
+
+fn copy_refusal(m: source.syntax.Module, c: Ctx, ty: u32, t: u32) -> Refusal {
+    refuse_rule(m, t, "OWN-6", ir.cat3("`copy` needs a plain value, and `", types.type_text(m, c.tys, ty), "` is not plain"))
+}
+
+// The mode word written before argument value `x`.
+fn prefix_token(m: source.syntax.Module, x: source.syntax.ExprId) -> u32 {
+    let start = source.syntax.expr_span(m, x).start
+    let mut t = token_of(m, x)
+    while t > 0 && source.syntax.token(m, t).span.start >= start { t -= 1 }
+    t
+}
+
 fn explicit_mode(
     m: source.syntax.Module,
     c: Ctx,
@@ -1174,10 +1195,14 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
         Eval(x) => walk(m, mut c, mut w, x, false),
         Assign(op: op, target: x, value: v, ..) => {
             if c.kind[int.widen(x.index)] == VIEW_FIELD || callback_field_write(m, c, x, v) {
-                if !walk(m, mut c, mut w, v, false)? { return Ok(false) }
+                if !walk(m, mut c, mut w, x, false)? { return Ok(false) }
+                let mark = reserve_target(m, c, mut w, op, x)
+                let alive = walk(m, mut c, mut w, v, false)?
+                ir.truncate(mut w.call_holds, mark)
+                if !alive { return Ok(false) }
                 if c.kind[int.widen(x.index)] == FIELD { step_write(m, c, w, x)? }
                 call_check_write(m, c, w, x)?
-                return walk(m, mut c, mut w, x, false)
+                return Ok(true)
             }
             let target = c.types[int.widen(x.index)]
             if op == source.syntax.SET && (captured_scoped_target(m, c, w, x, target) || literal_install(m, c, x, v)) {
@@ -1187,9 +1212,12 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 || types.scoped_callable(c.tys, target) {
                 return Error(refuse(m, token_of(m, x), "cannot replace a scoped borrow"))
             }
-            if !slot_value(m, mut c, mut w, op, x, v)? {
-                return Ok(false)
-            }
+            let whole = whole_install(m, c, op, x)
+            if !whole && !walk(m, mut c, mut w, x, false)? { return Ok(false) }
+            let mark = reserve_target(m, c, mut w, op, x)
+            let alive = slot_value(m, mut c, mut w, op, x, v)?
+            ir.truncate(mut w.call_holds, mark)
+            if !alive { return Ok(false) }
             step_write(m, c, w, x)?
             if op == source.syntax.SET && keeps_view(c, target) {
                 if let Some(holder) = root_local(m, c, x) {
@@ -1199,18 +1227,14 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     ir.truncate(mut c.frozen, mark)
                 }
             }
-            let at: u64 = int.widen(x.index)
-            if let Name(..) = source.syntax.expr(m, x) {
-                if c.kind[at] == LOCAL && op == source.syntax.SET {
-                    let k = int.widen(c.target[at]) - w.base
-                    if !list.is_empty(w.anchored) && w.anchored[k] && is_view_option(c, target) && !anchored(m, c, w, v) {
-                        return Error(refuse(m, token_of(m, v), "returned view is not derived from its anchor"))
-                    }
-                    w.state[k] = LIVE
-                    return Ok(true)
+            if whole {
+                let k = int.widen(c.target[int.widen(x.index)]) - w.base
+                if !list.is_empty(w.anchored) && w.anchored[k] && is_view_option(c, target) && !anchored(m, c, w, v) {
+                    return Error(refuse(m, token_of(m, v), "returned view is not derived from its anchor"))
                 }
+                w.state[k] = LIVE
             }
-            walk(m, mut c, mut w, x, false)
+            Ok(true)
         }
     }
 }

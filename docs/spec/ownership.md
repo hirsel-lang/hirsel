@@ -599,7 +599,9 @@ uninit. Any other assignment is refused here, at `q`.
 one, by rows T3.1 to T3.4 of the [transition table](#own-26-the-transition-table). From the
 resolution of `q` until the install, `q` is reserved: `e` may read and view places
 overlapping `q`, but may not move, assign, replace, destructure, lend `mut` or drop any of
-them, so a failure in `e` leaves `q` unchanged. `q` must not overlap a frozen place.
+them, so a failure in `e` leaves `q` unchanged. An index inside `q`, or inside any place
+read, holds the element, `Box` or counted payload it indexes in the same way until the index
+is evaluated ([OWN-9](#own-9-overlap)). `q` must not overlap a frozen place.
 Compound assignment (`+=`) is plain-only: it resolves `q` once, reads its old value,
 evaluates the right side, computes, and installs.
 
