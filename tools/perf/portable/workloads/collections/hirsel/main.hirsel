@@ -1,0 +1,630 @@
+const USAGE: u8 = 2u8
+
+const FAILED: u8 = 1u8
+
+const FIXED_WRITE_LEN: u64 = 4096
+
+const FIXED_WRITE_PASSES: u64 = 4096
+
+const FIXED_PUSH_LEN: u64 = 2048
+
+const FIXED_PUSH_PASSES: u64 = 2048
+
+const FIXED_PP_LEN: u64 = 1024
+
+const FIXED_PP_PASSES: u64 = 2048
+
+const FIXED_BYTES_CHUNKS: u64 = 256
+
+const FIXED_BYTES_PASSES: u64 = 2048
+
+pub type Outcome {
+    ops: u64,
+    final_len: u64,
+    payload: Bytes,
+    kernel_ns: u64
+}
+
+fn mix64(x: u64) -> u64 noalloc {
+    let mut z = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+    z = int.wrapping_mul(z ^ (z >> 30u64), 0xbf58476d1ce4e5b9u64)
+    z = int.wrapping_mul(z ^ (z >> 27u64), 0x94d049bb133111ebu64)
+    z ^ (z >> 31u64)
+}
+
+pub fn serialize_u64s(xs: List[u64]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(xs) * 8u64)
+    for x in xs {
+        let lo: u32 = int.truncate(x)
+        let hi: u32 = int.truncate(x >> 32u64)
+        list.put_word_le(mut out, lo)
+        list.put_word_le(mut out, hi)
+    }
+    out
+}
+
+fn put_u32_at(mut b: Bytes, at: u64, v: u32) noalloc {
+    b[at] = int.truncate(v)
+    b[at + 1u64] = int.truncate(v >> 8u32)
+    b[at + 2u64] = int.truncate(v >> 16u32)
+    b[at + 3u64] = int.truncate(v >> 24u32)
+}
+
+fn get_u32_at(b: Bytes, at: u64) -> u32 noalloc {
+    let b0: u32 = int.widen(b[at])
+    let b1: u32 = int.widen(b[at + 1u64])
+    let b2: u32 = int.widen(b[at + 2u64])
+    let b3: u32 = int.widen(b[at + 3u64])
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+fn make_source_bytes(n: u64) -> Bytes {
+    let mut src: Bytes = list.with_capacity(n)
+    let mut s = 0x243f6a8885a308d3u64
+    for i in 0u64 .. n {
+        s = mix64(s ^ i)
+        list.push(mut src, int.truncate(s))
+    }
+    src
+}
+
+pub fn kernel_list_write_fixed(passes: u64) -> (List[u64], u64) {
+    let mut xs: List[u64] = list.with_capacity(FIXED_WRITE_LEN)
+    for i in 0u64 .. FIXED_WRITE_LEN {
+        list.push(mut xs, mix64(i + 1u64))
+    }
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let salt = int.wrapping_mul(p + 1u64, 0x517cc1b727220a95u64)
+        let mut prev = xs[FIXED_WRITE_LEN - 1u64] ^ salt
+        for i in 0u64 .. FIXED_WRITE_LEN {
+            let cur = xs[i]
+            let next = int.wrapping_add(cur ^ (prev >> 7u64), salt + i)
+            xs[i] = next
+            prev = next
+        }
+        ops += FIXED_WRITE_LEN
+    }
+    (xs, ops)
+}
+
+pub fn kernel_list_write_dynamic(len: u64, passes: u64, stride: u64) -> (List[u64], u64) {
+    let mut xs: List[u64] = list.with_capacity(len)
+    for i in 0u64 .. len {
+        list.push(mut xs, mix64(i ^ 0x13198a2e03707344u64))
+    }
+    let step = if stride == 0u64 {
+        1u64
+    } else {
+        stride
+    }
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let salt = int.wrapping_mul(p + 3u64, 0x2545f4914f6cdd1du64)
+        let phase = p % step
+        let mut i = phase
+        let mut prev = xs[len - 1u64] ^ salt
+        while i < len {
+            let cur = xs[i]
+            let next = int.wrapping_add(cur ^ (prev >> 5u64), salt + i)
+            xs[i] = next
+            prev = next
+            i += step
+            ops += 1u64
+        }
+        let tail = len - 1u64 - (p % len)
+        xs[tail] = int.wrapping_add(xs[tail] ^ prev, p)
+        ops += 1u64
+    }
+    (xs, ops)
+}
+
+pub fn kernel_list_push_fixed(passes: u64) -> (List[u64], u64) {
+    let mut carry = 0x6a09e667f3bcc908u64
+    let mut last: List[u64] = list.new()
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let mut xs: List[u64] = list.new()
+        let base = carry ^ int.wrapping_mul(p + 1u64, 0x9e3779b97f4a7c15u64)
+        for i in 0u64 .. FIXED_PUSH_LEN {
+            let v = int.wrapping_add(base ^ (i << 3u64), int.wrapping_mul(i, 0xbf58476d1ce4e5b9u64))
+            list.push(mut xs, v)
+        }
+        carry = mix64(carry ^ xs[0u64] ^ xs[FIXED_PUSH_LEN / 2u64] ^ xs[FIXED_PUSH_LEN - 1u64])
+        ops += FIXED_PUSH_LEN
+        if p + 1u64 == passes {
+            last = take xs
+        }
+    }
+    if !list.is_empty(last) {
+        last[0u64] = last[0u64] ^ carry
+    }
+    (last, ops)
+}
+
+pub fn kernel_list_push_dynamic(max_len: u64, passes: u64) -> (List[u64], u64) {
+    let edges: List[
+        u64,
+    ] = [
+        0u64,
+        1u64,
+        2u64,
+        3u64,
+        4u64,
+        5u64,
+        7u64,
+        8u64,
+        9u64,
+        15u64,
+        16u64,
+        17u64,
+        31u64,
+        32u64,
+        33u64,
+        63u64,
+        64u64,
+        65u64,
+        127u64,
+        128u64,
+        129u64,
+        255u64,
+        256u64,
+        257u64,
+        511u64,
+        512u64,
+        513u64,
+    ]
+    let n_edges = list.len(edges)
+    let mut carry = 0xbb67ae8584caa73bu64
+    let mut last: List[u64] = list.new()
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let edge_target = edges[p % n_edges]
+        let mut edge_xs: List[u64] = list.new()
+        for i in 0u64 .. edge_target {
+            list.push(mut edge_xs, int.wrapping_add(carry ^ p, i * 17u64))
+        }
+        ops += edge_target
+        if edge_target > 0u64 {
+            carry = mix64(carry ^ edge_xs[edge_target - 1u64] ^ list.len(edge_xs))
+        } else {
+            carry = mix64(carry ^ 0xa5a5u64)
+        }
+
+        let pre = (p % 13u64) + 1u64
+        let mut xs: List[u64] = list.with_capacity(pre)
+        let target = if p + 1u64 == passes {
+            max_len
+        } else {
+            let span = if max_len > 64u64 {
+                max_len - 64u64
+            } else {
+                1u64
+            }
+            64u64 + ((p * 131u64) % span)
+        }
+        let mut i = 0u64
+        while i < target {
+            list.push(mut xs, int.wrapping_add(carry ^ (i * 0x9e37u64), p))
+            i += 1u64
+        }
+        ops += target
+        if target > 0u64 {
+            carry = mix64(carry ^ xs[0u64] ^ xs[target - 1u64] ^ target)
+        }
+        if p + 1u64 == passes {
+            last = take xs
+        }
+    }
+    if !list.is_empty(last) {
+        last[0u64] = last[0u64] ^ carry
+    }
+    (last, ops)
+}
+
+pub fn kernel_list_push_pop_fixed(passes: u64) -> (List[u64], u64) {
+    let mut out: List[u64] = list.with_capacity(FIXED_PP_LEN)
+    for i in 0u64 .. FIXED_PP_LEN {
+        list.push(mut out, mix64(i + 100u64))
+    }
+    let mut ops = 0u64
+    let mut acc = 0x3c6ef372fe94f82bu64
+    for p in 0u64 .. passes {
+        let mut stack: List[u64] = list.new()
+        for i in 0u64 .. FIXED_PP_LEN {
+            list.push(mut stack, int.wrapping_add(acc ^ p, i * 31u64))
+        }
+        ops += FIXED_PP_LEN
+        let half = FIXED_PP_LEN / 2u64
+        for i in 0u64 .. half {
+            if let Some(v) = list.pop(mut stack) {
+                acc = int.wrapping_add(acc ^ v, i)
+            }
+        }
+        ops += half
+        for i in 0u64 .. half {
+            list.push(mut stack, int.wrapping_add(acc ^ (i * 13u64), p))
+        }
+        ops += half
+        let mut slot = 0u64
+        while let Some(v) = list.pop(mut stack) {
+            out[slot] = out[slot] ^ v
+            slot += 1u64
+            ops += 1u64
+        }
+        if option.is_none(list.pop(mut stack)) {
+            acc = mix64(acc ^ slot)
+        }
+    }
+    out[0u64] = out[0u64] ^ acc
+    (out, ops)
+}
+
+pub fn kernel_list_push_pop_dynamic(peak: u64, passes: u64) -> (List[u64], u64) {
+    let mut out: List[u64] = list.with_capacity(peak)
+    for i in 0u64 .. peak {
+        list.push(mut out, mix64(i ^ 0x510e527fade682d1u64))
+    }
+    let mut ops = 0u64
+    let mut acc = 0x9b05688c2b3e6c1fu64
+    for p in 0u64 .. passes {
+        let mut stack: List[u64] = list.new()
+        let wave = (p % peak) + 1u64
+        let mut i = 0u64
+        while i < wave {
+            list.push(mut stack, int.wrapping_add(acc ^ p, i * 29u64))
+            i += 1u64
+        }
+        ops += wave
+
+        let pop_n = wave / 3u64
+        let mut k = 0u64
+        while k < pop_n {
+            if let Some(v) = list.pop(mut stack) {
+                acc = int.wrapping_add(acc ^ v, k)
+                ops += 1u64
+            }
+            k += 1u64
+        }
+
+        let keep = list.len(stack) / 2u64
+        list.truncate(mut stack, keep)
+
+        let regrow = peak - keep
+        let mut j = 0u64
+        while j < regrow {
+            list.push(mut stack, int.wrapping_add(acc ^ (j * 19u64), p + keep))
+            j += 1u64
+        }
+        ops += regrow
+
+        let mut slot = 0u64
+        while let Some(v) = list.pop(mut stack) {
+            out[slot] = out[slot] ^ v
+            slot += 1u64
+            ops += 1u64
+        }
+        if option.is_none(list.pop(mut stack)) {
+            list.clear(mut stack)
+            acc = mix64(acc ^ slot ^ wave)
+        }
+    }
+    if !list.is_empty(out) {
+        out[0u64] = out[0u64] ^ acc
+    }
+    (out, ops)
+}
+
+pub fn kernel_bytes_append_fixed(passes: u64) -> (Bytes, u64) {
+    let hdr = make_source_bytes(16u64)
+    let body = make_source_bytes(48u64)
+    let mut last: Bytes = list.new()
+    let mut carry = 0x1f83d9abfb41bd6bu64
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let mut buf: Bytes = list.new()
+        for c in 0u64 .. FIXED_BYTES_CHUNKS {
+            list.append(mut buf, hdr)
+            list.append(mut buf, body)
+            let tag: u8 = int.truncate((carry ^ p ^ c) & 255u64)
+            list.push(mut buf, tag)
+            ops += 65u64
+        }
+        let n = list.len(buf)
+        carry = mix64(carry ^ int.widen(buf[0u64]) ^ int.widen(buf[n - 1u64]) ^ n)
+        if p + 1u64 == passes {
+            last = take buf
+        }
+    }
+    if list.len(last) >= 4u64 {
+        put_u32_at(mut last, 0u64, int.truncate(carry))
+    }
+    (last, ops)
+}
+
+pub fn kernel_bytes_append_dynamic(chunks: u64, passes: u64) -> (Bytes, u64) {
+    let src = make_source_bytes(1024u64)
+    let sizes: List[
+        u64,
+    ] = [
+        0u64,
+        1u64,
+        3u64,
+        7u64,
+        8u64,
+        15u64,
+        16u64,
+        31u64,
+        32u64,
+        63u64,
+        64u64,
+        127u64,
+        256u64,
+        513u64,
+    ]
+    let n_sizes = list.len(sizes)
+    let mut last: Bytes = list.new()
+    let mut carry = 0x5be0cd19137e2179u64
+    let mut ops = 0u64
+    for p in 0u64 .. passes {
+        let mut buf: Bytes = list.new()
+        let mut c = 0u64
+        while c < chunks {
+            let sz = sizes[(p + c * 3u64) % n_sizes]
+            let off = ((p * 7u64 + c * 11u64) % (1024u64 - sz))
+            list.append(mut buf, list.slice(src, off, off + sz))
+            let b: u8 = int.truncate((carry + c + p) & 255u64)
+            list.push(mut buf, b)
+            ops += sz + 1u64
+            c += 1u64
+        }
+        let n = list.len(buf)
+        if n > 0u64 {
+            carry = mix64(carry ^ int.widen(buf[0u64]) ^ int.widen(buf[n - 1u64]) ^ n)
+        }
+        if p + 1u64 == passes {
+            last = take buf
+        }
+    }
+    if list.len(last) >= 4u64 {
+        put_u32_at(mut last, 0u64, int.truncate(carry))
+    }
+    (last, ops)
+}
+
+// Held-out multi-op consumer: framed record batcher + rollback stack + live-key compactor.
+// Exercises List[u64] indexing, push, pop, truncate, clear alongside Bytes append, push,
+// word writes, and in-place header patching in one realistic dataflow.
+pub fn kernel_consumer_frame_log(records: u64, batches: u64) -> (Bytes, u64) {
+    let key_space = 128u64
+    let payload_pool = make_source_bytes(512u64)
+    let mut latest: List[u64] = list.with_capacity(key_space)
+    for _ in 0u64 .. key_space {
+        list.push(mut latest, 0u64)
+    }
+
+    let mut arena: Bytes = list.new()
+    let mut offsets: List[u64] = list.new()
+    let mut undo: List[u64] = list.new()
+    let mut compacted: Bytes = list.new()
+    let mut carry = 0x428a2f98d728ae22u64
+    let mut ops = 0u64
+
+    for b in 0u64 .. batches {
+        list.clear(mut arena)
+        list.clear(mut offsets)
+        list.clear(mut undo)
+        for k in 0u64 .. key_space {
+            latest[k] = 0u64
+        }
+
+        let mut r = 0u64
+        while r < records {
+            let h = mix64(carry ^ (b * 1009u64 + r * 37u64))
+            // Periodic rollback marker: undo up to 3 staged frames via pop + truncate.
+            if (h & 31u64) == 0u64 && !list.is_empty(undo) {
+                let mut rolled = 0u64
+                while rolled < 3u64 {
+                    if let Some(mark) = list.pop(mut undo) {
+                        list.truncate(mut arena, mark)
+                        let _ = list.pop(mut offsets)
+                        rolled += 1u64
+                        ops += 1u64
+                    } else {
+                        break
+                    }
+                }
+                r += 1u64
+                continue
+            }
+
+            let key = h % key_space
+            let is_tomb = (h & 15u64) == 15u64
+            let plen = if is_tomb {
+                0u64
+            } else {
+                ((h >> 8u64) % 96u64) + 1u64
+            }
+            let start = list.len(arena)
+
+            // Frame layout: [len: u32][key: u32][tag: u8][crc: u32][payload: plen bytes]
+            let key32: u32 = int.truncate(key)
+            list.put_word_le(mut arena, 0u32)
+            list.put_word_le(mut arena, key32)
+            list.push(
+                mut arena,
+                if is_tomb {
+                    0u8
+                } else {
+                    1u8
+                },
+            )
+            list.put_word_le(mut arena, 0u32)
+            if plen > 0u64 {
+                let off = (h >> 16u64) % (512u64 - plen)
+                list.append(mut arena, list.slice(payload_pool, off, off + plen))
+            }
+
+            let frame_len: u32 = int.truncate(list.len(arena) - start)
+            let mut sum = frame_len ^ int.truncate(key)
+            if plen > 0u64 {
+                sum = int.wrapping_add(sum, int.widen(arena[start + 13u64]))
+                sum = int.wrapping_add(sum, int.widen(arena[list.len(arena) - 1u64]))
+            }
+            put_u32_at(mut arena, start, frame_len)
+            put_u32_at(mut arena, start + 9u64, sum)
+
+            list.push(mut offsets, start)
+            list.push(mut undo, start)
+            latest[key] = start + 1u64
+            ops += 1u64
+            r += 1u64
+        }
+
+        // Compact live non-tombstone records in order into compacted stream.
+        list.clear(mut compacted)
+        let mut live_offsets: List[u64] = list.new()
+        for off in offsets {
+            let key: u64 = int.widen(get_u32_at(arena, off + 4u64))
+            let tag = arena[off + 8u64]
+            if tag == 1u8 && latest[key] == off + 1u64 {
+                let flen: u64 = int.widen(get_u32_at(arena, off))
+                list.push(mut live_offsets, list.len(compacted))
+                list.append(mut compacted, list.slice(arena, off, off + flen))
+                ops += 1u64
+            }
+        }
+        let n_live = list.len(live_offsets)
+        let n_comp = list.len(compacted)
+        carry = mix64(carry ^ n_live ^ n_comp ^ b)
+        if b + 1u64 == batches {
+            let idx_bytes = serialize_u64s(live_offsets)
+            list.append(mut compacted, idx_bytes)
+        }
+    }
+    if list.len(compacted) >= 4u64 {
+        let prev = get_u32_at(compacted, 0u64)
+        put_u32_at(mut compacted, 0u64, prev ^ int.truncate(carry))
+    }
+    (compacted, ops)
+}
+
+fn parse_u64(argv: Args, at: u64) -> Result[u64, Exit] {
+    let Some(s) = args.get(argv, at) else {
+        return Error(Exit(status: USAGE))
+    }
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    match parsed {
+        Ok(n) if n > 0u64 => Ok(n),
+        _ => Error(Exit(status: USAGE)),
+    }
+}
+
+fn run_case(name: String, argv: Args, base: u64, c: Clock) -> Result[Outcome, Exit] waits {
+    match name {
+        "list-write-fixed" => {
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_write_fixed(FIXED_WRITE_PASSES)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "list-write-dynamic" => {
+            let len = parse_u64(argv, base)?
+            let passes = parse_u64(argv, base + 1u64)?
+            let stride = parse_u64(argv, base + 2u64)?
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_write_dynamic(len, passes, stride)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "list-push-fixed" => {
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_push_fixed(FIXED_PUSH_PASSES)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "list-push-dynamic" => {
+            let max_len = parse_u64(argv, base)?
+            let passes = parse_u64(argv, base + 1u64)?
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_push_dynamic(max_len, passes)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "list-push-pop-fixed" => {
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_push_pop_fixed(FIXED_PP_PASSES)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "list-push-pop-dynamic" => {
+            let peak = parse_u64(argv, base)?
+            let passes = parse_u64(argv, base + 1u64)?
+            let start = host.mono_ns(c)
+            let (xs, ops) = kernel_list_push_pop_dynamic(peak, passes)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(xs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: serialize_u64s(xs), kernel_ns: ns))
+        },
+        "bytes-append-fixed" => {
+            let start = host.mono_ns(c)
+            let (bs, ops) = kernel_bytes_append_fixed(FIXED_BYTES_PASSES)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(bs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: take bs, kernel_ns: ns))
+        },
+        "bytes-append-dynamic" => {
+            let chunks = parse_u64(argv, base)?
+            let passes = parse_u64(argv, base + 1u64)?
+            let start = host.mono_ns(c)
+            let (bs, ops) = kernel_bytes_append_dynamic(chunks, passes)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(bs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: take bs, kernel_ns: ns))
+        },
+        "consumer-frame-log" => {
+            let records = parse_u64(argv, base)?
+            let batches = parse_u64(argv, base + 1u64)?
+            let start = host.mono_ns(c)
+            let (bs, ops) = kernel_consumer_frame_log(records, batches)
+            let ns = host.mono_ns(c) - start
+            let final_len = list.len(bs)
+            Ok(Outcome(ops: ops, final_len: final_len, payload: take bs, kernel_ns: ns))
+        },
+        _ => Error(Exit(status: USAGE)),
+    }
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(first) = args.get(argv, 0u64) else {
+        return Error(Exit(status: USAGE))
+    }
+    if first == "dump" {
+        let Some(name) = args.get(argv, 1u64) else {
+            return Error(Exit(status: USAGE))
+        }
+        let Some(out_path) = args.get(argv, 2u64) else {
+            return Error(Exit(status: USAGE))
+        }
+        let res = run_case(name, argv, 3u64, c)?
+        let digest = std.sha256.hex(res.payload)
+        std.file.write(d, out_path, res.payload) ?=> |_| Exit(status: FAILED)
+        stdout.write(
+            out, "{\"ops\":\(res.ops),\"final_len\":\(res.final_len),\"sha256\":\"\(digest)\",\"kernel_ns\":\(res.kernel_ns)}\n",
+        )
+            ?=> |_| Exit(status: FAILED)
+        return Ok(())
+    }
+    let res = run_case(first, argv, 1u64, c)?
+    let digest = std.sha256.hex(res.payload)
+    stdout.write(
+        out, "{\"ops\":\(res.ops),\"final_len\":\(res.final_len),\"sha256\":\"\(digest)\",\"kernel_ns\":\(res.kernel_ns)}\n",
+    )
+        ?=> |_| Exit(status: FAILED)
+    Ok(())
+}

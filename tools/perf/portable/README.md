@@ -128,6 +128,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `lookup` | One table of six read by a closed sum, by the same sum from another package, and by a raw byte whose check must stay |
 | `vector` | Vectorized kernels |
 | `memory` | Allocation, reuse and pointer chasing |
+| `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
 
