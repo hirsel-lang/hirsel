@@ -944,24 +944,31 @@ pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> R
     Error(Data(Truncated()))
 }
 
-// The bounded hash chain follows Go compress/flate/deflate.go and the sliding
-// window zlib deflate.c (fill_window), and the block choice follows zlib
-// trees.c (_tr_flush_block): each block is scanned into tokens once, then
-// written as stored bytes, fixed codes or dynamic codes, whichever is
-// smallest. Code lengths come from Moffat and Katajainen's in-place
-// minimum-redundancy algorithm, limited as miniz does
-// (tdefl_huffman_enforce_max_code_size).
+// Each block is scanned into literals and match records once, then written as
+// stored bytes, fixed codes or dynamic codes, whichever is smallest. Code
+// lengths come from Moffat and Katajainen's in-place minimum-redundancy
+// algorithm, limited as miniz does (tdefl_huffman_enforce_max_code_size).
 
 // A scanned position has the longest match and the next hash in view.
 const LOOKAHEAD: u64 = 262
 
-// Chain hops, the match length that ends a search, and the longest match
-// whose inner positions are still entered into the chains, by level.
-const SEARCH: Inline[u64, 10] = [0, 4, 8, 16, 32, 64, 128, 256, 1024, 4096]
+// By level: the candidates tried per position, a quarter of them once the
+// match in hand has GOOD bytes; the length that ends a search; the length
+// below which the next position is tried for a longer match; and the longest
+// match whose inner positions are all entered into the chains. A longer one
+// enters its last few, where the next match of a repeat finds them.
+const SEARCH: Inline[u64, 10] = [0, 1, 2, 4, 8, 16, 80, 128, 256, 384]
 
-const NICE: Inline[u64, 10] = [0, 8, 16, 32, 32, 64, 128, 128, 258, 258]
+const GOOD: Inline[u64, 10] = [0, 8, 8, 8, 8, 8, 8, 16, 8, 8]
 
-const ENTERED: Inline[u64, 10] = [0, 4, 8, 16, 258, 258, 258, 258, 258, 258]
+const NICE: Inline[u64, 10] = [0, 32, 32, 32, 32, 64, 128, 128, 258, 258]
+
+const LAZY: Inline[u64, 10] = [0, 0, 0, 0, 8, 8, 16, 32, 32, 48]
+
+const ENTERED: Inline[u64, 10] = [0, 16, 16, 32, 258, 258, 258, 258, 258, 258]
+
+// The literal count of a record that stands for literals alone.
+const FILLER: u64 = 511
 
 // One table holds the three alphabets: literals and lengths, distances, and
 // the code lengths of a dynamic header.
@@ -1016,46 +1023,114 @@ type Emit =
     | Trailer(u64)
     | Finished
 
+// What an encoder's matcher works in. Each is a table of bytes with room past
+// its last entry for whole lanes and words.
+type Matcher {
+    heads: Inline[u8, 65536],
+    links: Inline[u8, 65536],
+    near: Inline[u8, 32768],
+    literals: Inline[u8, 16736],
+    records: Inline[u8, 32928]
+}
+
+type CompactMatcher {
+    heads: Inline[u8, 4096],
+    links: Inline[u8, 8192],
+    near: Inline[u8, 1024],
+    literals: Inline[u8, 2400],
+    records: Inline[u8, 2088]
+}
+
+// The window is apart from the tables so a scan can read it while it enters
+// positions into them.
+type FullWindow {
+    all: Inline[u8, 49184]
+}
+
+type CompactWindow {
+    all: Inline[u8, 5152]
+}
+
+type Tables =
+// Level 0 only holds the bytes of a stored block.
+    Plain(Bytes)
+    | Compact(Box[CompactWindow], Box[CompactMatcher])
+    | Full(Box[FullWindow], Box[Matcher])
+
+type Shape {
+    // The longest match distance plus one, a power of two; the bytes taken
+    // per slide; the hash shifts; the literals and records that end a block; and
+    // the level past which a longer search gains less than it costs.
+    history: u64,
+    chunk: u64,
+    shift: u32,
+    near_shift: u32,
+    literal_limit: u64,
+    record_limit: u64,
+    deepest: u64
+}
+
+const FULL: Shape = Shape(
+    history: 32768,
+    chunk: 16384,
+    shift: 17,
+    near_shift: 18,
+    literal_limit: 16384,
+    record_limit: 8192,
+    deepest: 9,
+)
+
+const COMPACT: Shape = Shape(
+    history: 4096,
+    chunk: 1024,
+    shift: 21,
+    near_shift: 23,
+    literal_limit: 2048,
+    record_limit: 512,
+    deepest: 5,
+)
+
+type Scan {
+    // The next window position, and the stream offset of window position 0.
+    at: u64,
+    base: u64,
+    // Window bytes before copied are in the literal buffer or in a match. The
+    // literals from run_from on follow the last record.
+    copied: u64,
+    literal_len: u64,
+    run_from: u64,
+    record_len: u64,
+    // The match in hand at the position before at, or 0.
+    held: u64,
+    held_distance: u64,
+    // The end of the last match.
+    quiet: u64
+}
+
 pub opaque type Encoder {
     format: Format,
     level: u8,
-    // The longest match distance plus one, a power of two; the bytes taken per
-    // slide; the hash shift; and the token buffer's size.
-    history: u64,
-    chunk: u64,
-    shift: u64,
-    token_room: u64,
-    // window[0, fill) is input; base is the stream offset of window[0].
-    window: Bytes,
+    shape: Shape,
+    tables: Tables,
+    // Window bytes before fill are input.
     fill: u64,
-    pos: u64,
     block_start: u64,
-    base: u64,
-    // A head is the newest window position of its hash plus one. A link, at a
-    // stream offset modulo history, is the distance to the chain's previous
-    // position. Both are little-endian pairs of bytes. Reset clears the heads, which
-    // are the only way into the links.
-    heads: Bytes,
-    links: Bytes,
-    // Groups of a flag byte and up to eight tokens: a literal byte, or a length
-    // minus three and a little-endian distance minus one when its flag bit is set.
-    tokens: Bytes,
-    token_len: u64,
-    flag_at: u64,
-    flag_bit: u64,
+    scan: Scan,
     counts: List[u16],
     lengths: Bytes,
-    // A code's bits in write order; its width is in lengths.
-    codes: List[u16],
-    sorted: List[u32],
+    // A code's bits in write order, and its width from bit 16. Until a block's
+    // codes are known, the symbols of one alphabet in order of their counts.
+    codes: List[u32],
     work: List[u32],
     runs: List[u16],
     extra_bits: u64,
     header_codes: u64,
     emit: Emit,
+    literal_len: u64,
+    record_len: u64,
     read: u64,
-    read_flags: u64,
-    read_left: u64,
+    literal: u64,
+    literal_stop: u64,
     span_at: u64,
     span_end: u64,
     last: bool,
@@ -1065,65 +1140,62 @@ pub opaque type Encoder {
     crc: u32,
     adler_a: u32,
     adler_b: u32,
-    size: u32,
-    misses: u64,
-    skip_left: u64,
-    matches: u64
+    size: u32
 }
 
 /// Start a deterministic DEFLATE stream at level 0 through 9 with a 32 KiB
 /// history. Allocates the window and, for levels above zero, the hash chains,
-/// token buffer and code tables.
+/// the literal and match buffers and the code tables.
 pub fn encoder(format: Format, level: Level) -> Encoder {
-    make_encoder(format, level, 32768u64, 16384u64, 15u64, 16384u64)
+    make_encoder(format, level, FULL)
 }
 
 /// Start a DEFLATE stream with a 4 KiB history and smaller match tables.
 /// Use where the normal encoder does not fit the byte grant.
 pub fn compact_encoder(format: Format, level: Level) -> Encoder {
-    make_encoder(format, level, 4096u64, 1024u64, 11u64, 2048u64)
+    make_encoder(format, level, COMPACT)
 }
 
-fn make_encoder(
-    format: Format,
-    level: Level,
-    history: u64,
-    chunk: u64,
-    hash_bits: u64,
-    token_room: u64,
-) -> Encoder {
-    let mut window: Bytes = list.with_capacity(chunk)
-    list.fill(mut window, chunk, 0)
+fn new_scan() -> Scan noalloc {
+    Scan(
+        at: 1,
+        base: 0,
+        copied: 1,
+        literal_len: 0,
+        run_from: 0,
+        record_len: 0,
+        held: 0,
+        held_distance: 0,
+        quiet: 1,
+    )
+}
+
+fn make_encoder(format: Format, level: Level, shape: Shape) -> Encoder {
+    let mut tables = Plain(list.new())
+    if level.value == 0 {
+        tables = Plain(list.filled(shape.chunk, 0u8))
+    }
     let mut e = Encoder(
         format: format,
         level: level.value,
-        history: history,
-        chunk: chunk,
-        shift: 32 - hash_bits,
-        token_room: token_room,
-        window: take window,
+        shape: shape,
+        tables: take tables,
         fill: 0,
-        pos: 0,
         block_start: 0,
-        base: 0,
-        heads: list.new(),
-        links: list.new(),
-        tokens: list.new(),
-        token_len: 0,
-        flag_at: 0,
-        flag_bit: 8,
+        scan: new_scan(),
         counts: list.new(),
         lengths: list.new(),
         codes: list.new(),
-        sorted: list.new(),
         work: list.new(),
         runs: list.new(),
         extra_bits: 0,
         header_codes: 0,
         emit: Idle,
+        literal_len: 0,
+        record_len: 0,
         read: 0,
-        read_flags: 0,
-        read_left: 0,
+        literal: 0,
+        literal_stop: 0,
         span_at: 0,
         span_end: 0,
         last: false,
@@ -1134,45 +1206,42 @@ fn make_encoder(
         adler_a: 1,
         adler_b: 0,
         size: 0,
-        misses: 0,
-        skip_left: 0,
-        matches: 0,
     )
     reset(mut e, format, level)
     take e
 }
 
 fn admit_matching(mut e: Encoder) {
-    let n = e.history + e.chunk
-    let mut window: Bytes = list.with_capacity(n)
-    list.fill(mut window, n, 0)
-    e.window = take window
-    let room = 2u64 << (32 - e.shift)
-    e.heads = list.with_capacity(room)
-    list.fill(mut e.heads, room, 0)
-    e.links = list.with_capacity(e.history * 2)
-    list.fill(mut e.links, e.history * 2, 0)
-    e.tokens = list.with_capacity(e.token_room)
-    list.fill(mut e.tokens, e.token_room, 0)
-    e.counts = list.with_capacity(SYMBOLS)
-    list.fill(mut e.counts, SYMBOLS, 0)
-    e.lengths = list.with_capacity(SYMBOLS)
-    list.fill(mut e.lengths, SYMBOLS, 0)
-    e.codes = list.with_capacity(SYMBOLS)
-    list.fill(mut e.codes, SYMBOLS, 0)
-    e.sorted = list.with_capacity(DISTANCES)
+    e.tables = if e.shape.history == COMPACT.history {
+        Compact(
+            box.new(CompactWindow(all: [0; 5152])),
+            box
+                .new(CompactMatcher(
+                heads: [0; 4096],
+                links: [0; 8192],
+                near: [0; 1024],
+                literals: [0; 2400],
+                records: [0; 2088],
+            )),
+        )
+    } else {
+        Full(
+            box.new(FullWindow(all: [0; 49184])),
+            box
+                .new(Matcher(
+                heads: [0; 65536],
+                links: [0; 65536],
+                near: [0; 32768],
+                literals: [0; 16736],
+                records: [0; 32928],
+            )),
+        )
+    }
+    e.counts = list.filled(SYMBOLS, 0u16)
+    e.lengths = list.filled(SYMBOLS, 0u8)
+    e.codes = list.filled(SYMBOLS, 0u32)
     e.work = list.with_capacity(DISTANCES)
     e.runs = list.with_capacity(HEADER_CODES)
-}
-
-fn clear_heads(mut heads: Bytes) noalloc {
-    let n = list.len(heads)
-    let zero: Simd[u8, 32] = simd.splat(0u8)
-    let mut i: u64 = 0
-    while i < n {
-        list.set_lanes(mut heads, i, zero)
-        i = int.wrapping_add(i, 32)
-    }
 }
 
 fn clear_counts(mut counts: List[u16]) noalloc {
@@ -1195,23 +1264,32 @@ fn clear_counts(mut counts: List[u16]) noalloc {
 pub fn reset(mut e: Encoder, format: Format, requested: Level) {
     let level = requested.value
     if level != 0 {
-        if list.len(e.heads) == 0 {
+        if list.len(e.counts) == 0 {
             admit_matching(mut e)
         }
-        clear_heads(mut e.heads)
+        // The heads are the only way into the links.
+        match e.tables {
+            Plain(_) => (),
+            Compact(_, mut t) => {
+                clear_table(mut t.heads, 4096)
+                clear_table(mut t.near, 1024)
+            },
+            Full(_, mut t) => {
+                clear_table(mut t.heads, 65536)
+                clear_table(mut t.near, 32768)
+            },
+        }
         clear_counts(mut e.counts)
     }
     e.format = format
     e.level = level
-    e.fill = 0
-    e.pos = 0
-    e.block_start = 0
-    e.base = 0
-    e.token_len = 0
-    e.flag_bit = 8
+    e.scan = new_scan()
+    if level == 0 {
+        e.scan.at = 0
+    }
+    e.fill = e.scan.at
+    e.block_start = e.scan.at
     e.extra_bits = 0
-    e.read = 0
-    e.read_left = 0
     e.last = false
     e.finishing = false
     e.word = 0
@@ -1220,9 +1298,6 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
     e.adler_a = 1
     e.adler_b = 0
     e.size = 0
-    e.misses = 0
-    e.skip_left = 0
-    e.matches = 0
     e.emit = match format {
         Raw() => Idle,
         _ => Framing(0),
@@ -1231,9 +1306,9 @@ pub fn reset(mut e: Encoder, format: Format, requested: Level) {
 
 fn capacity(e: Encoder) -> u64 noalloc {
     if e.level == 0 {
-        e.chunk
+        e.shape.chunk
     } else {
-        e.history + e.chunk
+        e.shape.history + e.shape.chunk
     }
 }
 
@@ -1244,9 +1319,8 @@ fn write_bits(mut e: Encoder, value: u64, n: u64) noalloc {
 }
 
 fn write_code(mut e: Encoder, symbol: u64) noalloc {
-    let code: u64 = int.widen(e.codes[symbol])
-    let width: u64 = int.widen(e.lengths[symbol])
-    write_bits(mut e, code, width)
+    let entry: u64 = int.widen(e.codes[symbol])
+    write_bits(mut e, entry & 0xffff, entry >> 16)
 }
 
 // Moves whole bytes of the word into the spare capacity of out.
@@ -1280,86 +1354,89 @@ fn smaller(a: u64, b: u64) -> u64 noalloc {
     }
 }
 
-// Turns window bytes from pos into tokens while each has its full lookahead,
-// or up to fill when the stream is finishing. Returns true when a full token
-// buffer ended the block, which the writer must send before scanning resumes.
+// Scans the window as far as its lookahead allows. Returns true when that
+// ended a block, which the writer must send before scanning resumes.
 fn scan(mut e: Encoder) -> bool {
-    let end = e.fill
     if e.level == 0 {
-        e.pos = end
+        e.scan.at = e.fill
         return false
     }
-    let stop: u64 = if e.finishing {
-        end
-    } else if end >= LOOKAHEAD {
-        end - LOOKAHEAD + 1
-    } else {
-        0
+    let level: u64 = int.widen(e.level)
+    let full = match e.tables {
+        Plain(_) => false,
+        Compact(
+            w,
+            mut t,
+        ) => scan_tables(
+            w.all,
+            mut t.heads,
+            mut t.links,
+            mut t.near,
+            mut t.literals,
+            mut t.records,
+            mut e.scan,
+            COMPACT,
+            level,
+            e.fill,
+            e.finishing,
+        ),
+        Full(
+            w,
+            mut t,
+        ) => scan_tables(
+            w.all,
+            mut t.heads,
+            mut t.links,
+            mut t.near,
+            mut t.literals,
+            mut t.records,
+            mut e.scan,
+            FULL,
+            level,
+            e.fill,
+            e.finishing,
+        ),
     }
-    if e.pos >= stop {
-        return false
-    }
-    let full = scan_loop(
-        e.window,
-        mut e.heads,
-        mut e.links,
-        mut e.tokens,
-        mut e.counts,
-        end,
-        stop,
-        e.history,
-        e.base,
-        e.shift,
-        e.token_room,
-        SEARCH[e.level],
-        NICE[e.level],
-        ENTERED[e.level],
-        mut e.pos,
-        mut e.token_len,
-        mut e.flag_at,
-        mut e.flag_bit,
-        mut e.extra_bits,
-        mut e.misses,
-        mut e.skip_left,
-        mut e.matches,
-    )
     if full {
         end_block(mut e, false)
-        return true
     }
-    false
+    full
 }
 
-// Drops the window bytes before the last history bytes so input can enter.
-// Refuses while the open block still needs a dropped byte.
+// Drops the window bytes before the last history bytes so input can enter. At
+// level 0 the open block still needs them, so it refuses.
 fn slide(mut e: Encoder) -> bool noalloc {
-    let keep: u64 = if e.level == 0 {
-        0
-    } else {
-        e.history
-    }
-    let drop = e.fill - keep
-    if e.block_start < drop {
-        return false
-    }
-    list.copy_within(mut e.window, drop, 0, keep)
-    e.fill = keep
-    e.pos -= drop
-    e.block_start -= drop
-    e.base += drop
-    if e.level != 0 {
-        let n = list.len(e.heads)
-        let gone: u16 = int.narrow(drop)
-        let gone_v: Simd[u16, 16] = simd.splat(gone)
-        let mut i: u64 = 0
-        while i + 32 <= n {
-            let pairs: Simd[u8, 32] = list.lanes(e.heads, i)
-            let h: Simd[u16, 16] = simd.cast(pairs)
-            let left: Simd[u8, 32] = simd.cast(simd.saturating_sub(h, gone_v))
-            list.set_lanes(mut e.heads, i, left)
-            i += 32
+    if e.level == 0 {
+        if e.block_start < e.fill {
+            return false
         }
+        e.fill = 0
+        e.block_start = 0
+        e.scan.at = 0
+        return true
     }
+    let keep = e.shape.history
+    let drop = e.fill - keep
+    match e.tables {
+        Plain(_) => (),
+        Compact(mut w, mut t) => {
+            inline.copy_within(mut w.all, drop, 0, keep)
+            lower(mut t.heads, 4096, drop)
+            lower(mut t.near, 1024, drop)
+        },
+        Full(mut w, mut t) => {
+            inline.copy_within(mut w.all, drop, 0, keep)
+            lower(mut t.heads, 65536, drop)
+            lower(mut t.near, 32768, drop)
+        },
+    }
+    e.fill = keep
+    e.scan.at -= drop
+    e.scan.copied -= drop
+    e.scan.base += drop
+    // Both may leave the window, and only their distance to a position counts.
+    e.scan.quiet = int.wrapping_sub(e.scan.quiet, drop)
+    e.block_start = int.wrapping_sub(e.block_start, drop)
     true
 }
 
@@ -1422,7 +1499,7 @@ fn depths(mut a: List[u32]) noalloc {
 // above limit bits. Fewer than two used symbols get two one-bit codes, as
 // zlib writes, so every reader accepts the table.
 fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
-    list.clear(mut e.sorted)
+    let mut used: u64 = 0
     let mut max_count: u64 = 0
     for i in 0 .. n {
         e.lengths[lo + i] = 0
@@ -1432,13 +1509,13 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
                 max_count = count
             }
             let packed: u32 = int.narrow((count << 9) | i)
-            list.push(mut e.sorted, packed)
+            e.codes[used] = packed
+            used += 1
         }
     }
-    let used = list.len(e.sorted)
     if used < 2 {
         let only: u64 = if used == 1 {
-            int.widen(e.sorted[0] & 511)
+            int.widen(e.codes[0] & 511)
         } else {
             0
         }
@@ -1451,14 +1528,14 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
         e.lengths[lo + other] = 1
         return
     }
-    // Entries enter e.sorted in ascending symbol order, so a stable counting
+    // Entries enter e.codes in ascending symbol order, so a stable counting
     // or 2-pass 8-bit radix sort on the 16-bit count matches sorting (count << 9) | sym.
     list.clear(mut e.work)
     let _ = list.fill_within(mut e.work, used, 0u32)
     if max_count < 256 {
         let mut buckets: Inline[u16, 256] = [0; 256]
         for i in 0 .. used {
-            let b: u64 = int.widen(e.sorted[i] >> 9)
+            let b: u64 = int.widen(e.codes[i] >> 9)
             buckets[b] += 1
         }
         let mut sum: u16 = 0
@@ -1468,7 +1545,7 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
             sum += c
         }
         for i in 0 .. used {
-            let v = e.sorted[i]
+            let v = e.codes[i]
             let b: u64 = int.widen(v >> 9)
             let dst: u64 = int.widen(buckets[b])
             e.work[dst] = v
@@ -1476,13 +1553,13 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
         }
         for i in 0 .. used {
             let v = e.work[i]
-            e.sorted[i] = v
+            e.codes[i] = v
             e.work[i] = v >> 9
         }
     } else {
         let mut buckets: Inline[u16, 256] = [0; 256]
         for i in 0 .. used {
-            let b: u64 = int.widen((e.sorted[i] >> 9) & 255)
+            let b: u64 = int.widen((e.codes[i] >> 9) & 255)
             buckets[b] += 1
         }
         let mut sum: u16 = 0
@@ -1492,7 +1569,7 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
             sum += c
         }
         for i in 0 .. used {
-            let v = e.sorted[i]
+            let v = e.codes[i]
             let b: u64 = int.widen((v >> 9) & 255)
             let dst: u64 = int.widen(buckets[b])
             e.work[dst] = v
@@ -1513,11 +1590,11 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
             let v = e.work[i]
             let b: u64 = int.widen((v >> 17) & 255)
             let dst: u64 = int.widen(buckets_hi[b])
-            e.sorted[dst] = v
+            e.codes[dst] = v
             buckets_hi[b] = int.narrow(dst + 1)
         }
         for i in 0 .. used {
-            e.work[i] = e.sorted[i] >> 9
+            e.work[i] = e.codes[i] >> 9
         }
     }
     depths(mut e.work)
@@ -1550,7 +1627,7 @@ fn build_lengths(mut e: Encoder, lo: u64, n: u64, limit: u64) {
     while width <= limit {
         for _ in 0u64 .. tally[width] {
             rank -= 1
-            let symbol: u64 = int.widen(e.sorted[rank] & 511)
+            let symbol: u64 = int.widen(e.codes[rank] & 511)
             let bits: u8 = int.narrow(width)
             e.lengths[lo + symbol] = bits
         }
@@ -1580,7 +1657,7 @@ fn assign_codes(mut e: Encoder, lo: u64, n: u64) noalloc {
         } else {
             let value = next_code[width]
             next_code[width] = value + 1
-            e.codes[lo + i] = int.narrow(reverse_bits(value, width))
+            e.codes[lo + i] = int.narrow(reverse_bits(value, width) | (width << 16))
         }
     }
 }
@@ -1666,21 +1743,53 @@ fn run_extra(symbol: u64) -> u64 noalloc {
 fn end_block(mut e: Encoder, last: bool) {
     e.last = last
     e.span_at = e.block_start
-    e.span_end = e.pos
-    e.block_start = e.pos
+    e.span_end = e.scan.at
+    e.block_start = e.scan.at
     let last_bit: u64 = if last {
         1
     } else {
         0
     }
-    let span = e.span_end - e.span_at
+    let span = int.wrapping_sub(e.span_end, e.span_at)
     if e.level == 0 {
         write_stored_head(mut e, last_bit, span)
         return
     }
-    let matches = e.matches
-    e.matches = 0
-    if matches == 0 && span >= 1024 {
+    let literal_len = e.scan.literal_len
+    let record_len = e.scan.record_len
+    e.scan.literal_len = 0
+    e.scan.run_from = 0
+    e.scan.record_len = 0
+    e.read = 0
+    e.literal = 0
+    match e.tables {
+        Plain(_) => (),
+        Compact(_, t) => {
+            e
+                .extra_bits = count_symbols(
+                t.literals,
+                t.records,
+                literal_len,
+                record_len,
+                mut e.counts,
+            )
+            e.literal_stop = run_after(t.records, 0, record_len, literal_len)
+        },
+        Full(_, t) => {
+            e
+                .extra_bits = count_symbols(
+                t.literals,
+                t.records,
+                literal_len,
+                record_len,
+                mut e.counts,
+            )
+            e.literal_stop = run_after(t.records, 0, record_len, literal_len)
+        },
+    }
+    e.literal_len = literal_len
+    e.record_len = record_len
+    if record_len == 0 && span >= 1024 {
         let mut distinct: u64 = 0
         let mut max_c: u64 = 0
         let mut high_lits: u64 = 0
@@ -1698,7 +1807,6 @@ fn end_block(mut e: Encoder, last: bool) {
         }
         if distinct >= 240 && max_c * 32 <= span && high_lits >= 35 {
             list.fill_slice(mut e.counts, 0, 256, 0)
-            e.extra_bits = 0
             write_stored_head(mut e, last_bit, span)
             return
         }
@@ -1756,8 +1864,8 @@ fn end_block(mut e: Encoder, last: bool) {
     }
     let stored = 3 + (13 - (e.bits & 7)) % 8 + 32 + span * 8
     clear_counts(mut e.counts)
-    e.extra_bits = 0
-    if stored <= fixed && stored <= dynamic {
+    // Bytes that left the window cannot be stored.
+    if span <= e.span_end && stored <= fixed && stored <= dynamic {
         write_stored_head(mut e, last_bit, span)
     } else if fixed <= dynamic {
         list.fill_slice(mut e.lengths, 0, 144, 8)
@@ -1766,10 +1874,13 @@ fn end_block(mut e: Encoder, last: bool) {
         list.fill_slice(mut e.lengths, 280, 8, 8)
         list.fill_slice(mut e.lengths, DISTANCES, 30, 5)
         for i in 0u64 .. 288 {
-            e.codes[i] = list.word_le(bytebuf.as_bytes(FIXED_LIT_CODES), i * 2)
+            let code: u16 = list.word_le(bytebuf.as_bytes(FIXED_LIT_CODES), i * 2)
+            let width: u32 = int.widen(e.lengths[i])
+            e.codes[i] = int.widen(code) | (width << 16)
         }
         for i in 0u64 .. 30 {
-            e.codes[DISTANCES + i] = list.word_le(bytebuf.as_bytes(FIXED_DIST_CODES), i * 2)
+            let code: u16 = list.word_le(bytebuf.as_bytes(FIXED_DIST_CODES), i * 2)
+            e.codes[DISTANCES + i] = int.widen(code) | (5 << 16)
         }
         write_bits(mut e, last_bit | 2, 3)
         e.emit = Symbols
@@ -1798,17 +1909,16 @@ fn write_stored_head(mut e: Encoder, last_bit: u64, span: u64) {
     e.emit = StoredBytes
 }
 
-// The block is written: drop its tokens and queue the trailer after the last.
 fn close_block(mut e: Encoder) noalloc {
-    e.token_len = 0
-    e.flag_bit = 8
-    e.read = 0
-    e.read_left = 0
     e.emit = if e.last {
         Trailer(0)
     } else {
         Idle
     }
+}
+
+fn append_window[W: plain](mut out: Bytes, window: W, lo: u64, hi: u64) {
+    list.append(mut out, list.slice(inline.as_list(window), lo, hi))
 }
 
 // Writes what the encoder owes into the spare capacity of out. Returns true
@@ -1867,7 +1977,12 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 }
                 let room = list.capacity(out) - list.len(out)
                 let n = smaller(room, e.span_end - e.span_at)
-                list.append(mut out, list.slice(e.window, e.span_at, e.span_at + n))
+                let hi = e.span_at + n
+                match e.tables {
+                    Plain(window) => list.append(mut out, list.slice(window, e.span_at, hi)),
+                    Compact(w, _) => append_window(mut out, w.all, e.span_at, hi),
+                    Full(w, _) => append_window(mut out, w.all, e.span_at, hi),
+                }
                 e.span_at += n
                 if e.span_at < e.span_end {
                     return false
@@ -1904,18 +2019,42 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
                 }
             },
             Symbols => {
-                if !write_symbols(
-                    e.tokens,
-                    e.codes,
-                    e.lengths,
-                    e.token_len,
-                    mut e.read,
-                    mut e.read_flags,
-                    mut e.read_left,
-                    mut e.word,
-                    mut e.bits,
-                    mut out,
-                ) {
+                let done = match e.tables {
+                    Plain(_) => true,
+                    Compact(
+                        _,
+                        t,
+                    ) => write_symbols(
+                        t.literals,
+                        t.records,
+                        e.codes,
+                        e.literal_len,
+                        e.record_len,
+                        mut e.word,
+                        mut e.bits,
+                        mut e.read,
+                        mut e.literal,
+                        mut e.literal_stop,
+                        mut out,
+                    ),
+                    Full(
+                        _,
+                        t,
+                    ) => write_symbols(
+                        t.literals,
+                        t.records,
+                        e.codes,
+                        e.literal_len,
+                        e.record_len,
+                        mut e.word,
+                        mut e.bits,
+                        mut e.read,
+                        mut e.literal,
+                        mut e.literal_stop,
+                        mut out,
+                    ),
+                }
+                if !done {
                     return false
                 }
                 close_block(mut e)
@@ -1952,7 +2091,11 @@ fn write(mut e: Encoder, mut out: Bytes) -> bool {
 
 // Copies input into the window and folds it into the stream's checksum and size.
 fn take_input(mut e: Encoder, input: Bytes, lo: u64, hi: u64) {
-    list.copy_from_slice(mut e.window, e.fill, list.slice(input, lo, hi))
+    match e.tables {
+        Plain(mut window) => list.copy_from_slice(mut window, e.fill, list.slice(input, lo, hi)),
+        Compact(mut w, _) => fill_window(mut w.all, e.fill, input, lo, hi),
+        Full(mut w, _) => fill_window(mut w.all, e.fill, input, lo, hi),
+    }
     e.fill += hi - lo
     match e.format {
         Raw() => (),

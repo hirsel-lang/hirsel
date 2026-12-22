@@ -80,28 +80,31 @@ and 4 KiB with smaller match tables for `compact_encoder`, which serves callers 
 smaller byte grant. Both write the same stream formats, use the same step operations,
 and give the same bytes however the input and output are split across steps.
 
-Above level 0, a block covers at most 48 KiB of input for `encoder` and 5 KiB for
-`compact_encoder`, less when its token buffer fills first, and is written as stored bytes,
-fixed codes or dynamic codes, whichever is smallest. At level 0 every block is stored and
-holds up to 16 KiB or 1 KiB. A block's bytes reach `out` when it closes, so before then a
-step writes only the gzip or zlib header.
+Above level 0, a block ends at 16,384 literals or 8,192 matches for `encoder` and at 2,048
+or 512 for `compact_encoder`, so repetitive input makes blocks of up to about 2 MiB or
+132 KiB. Each is written as stored bytes, fixed codes or dynamic codes, whichever is
+smallest. At level 0 every block is stored and holds up to 16 KiB or 1 KiB. A block's bytes
+reach `out` when it closes, so before then a step writes only the gzip or zlib header.
+From level 5 up, `compact_encoder` gives the same bytes at every level: a deeper search of
+4 KiB gains less than it costs.
 
 No block is longer than its stored form, its input plus 5 bytes. Every block but the last
-covers at least 14,560 input bytes for `encoder` and 1,024 for `compact_encoder`, so a
-stream of n bytes is at most n + 5 × (n / 14,560 + 1) or n + 5 × (n / 1,024 + 1) bytes,
-plus 18 bytes of gzip or 6 of zlib framing.
+covers at least 16,384 input bytes for `encoder` and, above level 0, 1,536 for
+`compact_encoder`, 1,024 at level 0. So a stream of n bytes is at most
+n + 5 × (n / 16,384 + 1) or n + 5 × (n / 1,024 + 1) bytes, plus 18 bytes of gzip or 6 of
+zlib framing.
 
 A caller branches on `stop`, never on `consumed` or `produced` being zero: a step can
 consume header bytes and still need output room, and a full `out` is not the end of input.
 
 - **Authority.** None. Compression is pure computation over bytes the caller holds.
 - **Charging.** `decoder` admits its 32 KiB window plus its code tables, and `encoder` its
-  input window and, above level 0, its history, hash chains, token buffer and code tables
-  (16,384 B at level 0 and 201,384 B above it). The compact encoder charges 1,024 B at
-  level 0 and 24,232 B above level 0. Both constructors
+  input window and, above level 0, its history, hash chains, literal and match buffers and code tables
+  (16,384 B at level 0 and 266,856 B above it). The compact encoder charges 1,024 B at
+  level 0 and 27,120 B above level 0. Both constructors
   are under the current limit, and the state is refunded when it is dropped. The step
   operations admit nothing. `reset` admits nothing, except that an encoder made at level 0
-  admits the chains, tokens and tables on its first reset to a higher level. The whole-buffer operations admit their state and their
+  admits the chains, buffers and tables on its first reset to a higher level. The whole-buffer operations admit their state and their
   output, which grows by GROWTH, and on failure they clean and refund it.
   Steps are O(input + output).
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
