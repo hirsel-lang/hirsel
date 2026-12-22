@@ -1,0 +1,705 @@
+// Words a body computes or reads again, over IR whose decided branches are settled. A pure
+// operation the same one dominates takes that one's result, and a branch the same condition
+// already decided jumps. An address resolves to a root and a constant offset from it, so a
+// read of memory a value still matches takes the value, and a store another covers before
+// anything could see it goes.
+
+// How many words of memory a block tracks, and how many blocks of a loop it searches.
+const HELD_WORDS: u64 = 32
+
+const HELD_BLOCKS: u64 = 512
+
+// `width` bytes of memory, `offset` past `root` and any `index`, and a value they match.
+// A root past the names is a frame slot.
+type HeldWord: plain {
+    root: u64,
+    index: u64,
+    offset: u64,
+    width: u64,
+    signed: bool,
+    value: u64
+}
+
+// Each value as a root and an offset from it, a constant's root being PR_NONE.
+type Sums {
+    root: List[u64],
+    offset: List[u64],
+    // The slots no address leaves.
+    private: List[bool],
+    // The calls that touch no memory.
+    quiet: List[bool],
+    names: u64
+}
+
+pkg fn reuse_words(b: ir.Body) -> Option[ir.Body] {
+    let mut defs: List[u64] = ir.empty_list()
+    let before = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let f = pr_flow(b)?
+    let mut w = ir.dup(b)
+    let mut s = plain_sums(w)
+    let reused = reuse_results(mut w, f, mut s)
+    let covered = drop_covered(mut w, f, s)
+    let dropped = drop_unused(mut w, f, before)
+    if reused || covered || dropped {
+        Some(w)
+    } else {
+        None
+    }
+}
+
+fn plain_sums(b: ir.Body) -> Sums {
+    let mut root: List[u64] = ir.empty_list()
+    pr_grow(mut root, int.widen(b.values))
+    let mut offset: List[u64] = ir.empty_list()
+    ir.fill(mut offset, int.widen(b.values), 0)
+    let mut slot_of: List[u64] = ir.empty_list()
+    let private = pr_candidates(b, mut slot_of)
+    let mut quiet: List[bool] = list.with_capacity(list.len(b.calls))
+    let names = quiet_names()
+    for row in b.calls {
+        ir.push(mut quiet, quiet_call(b, row, names))
+    }
+    Sums(
+        root: take root,
+        offset: take offset,
+        private: take private,
+        quiet: take quiet,
+        names: ir.names(b),
+    )
+}
+
+// The runtime operations besides the pure ones that work on words alone.
+fn quiet_names() -> List[String] {
+    let mut out = pr_pure_names()
+    for name in [
+        "u64_mul_wide",
+        "u64_div_wide",
+        "u64_leading_zeros",
+        "u64_trailing_zeros",
+        "swizzle16",
+        "prefetch_t0",
+        "narrow",
+    ] {
+        ir.push(mut out, clone(name))
+    }
+    out
+}
+
+fn quiet_call(b: ir.Body, row: ir.CallRow, names: List[String]) -> bool {
+    let ir.Runtime(r) = row.callee else {
+        return false
+    }
+    for i in int.widen(row.args.start) .. ir.end(row.args) {
+        let ir.ByValue(_) = b.args[i] else {
+            return false
+        }
+    }
+    for name in names {
+        if ir.spelled(b, r, name) {
+            return true
+        }
+    }
+    false
+}
+
+// The memory an address names, or None when it isn't a root and an offset.
+fn held_at(b: ir.Body, s: Sums, a: ir.AddressId) -> Option[HeldWord] {
+    let row = b.addresses[int.widen(a.id)]
+    let mut out = HeldWord(
+        root: 0,
+        index: PR_NONE,
+        offset: 0,
+        width: 8,
+        signed: false,
+        value: PR_NONE,
+    )
+    match row.base {
+        ir.SlotBase(slot) if row.steps.len == 0 => {
+            out.root = s.names + int.widen(slot.id)
+            return Some(out)
+        }
+        ir.ValueBase(v) if row.steps.len < 2 => {
+            out.root = s.root[ir.value_name(v)]
+            out.offset = s.offset[ir.value_name(v)]
+        }
+        _ => return None,
+    }
+    if out.root == PR_NONE {
+        return None
+    }
+    if row.steps.len == 0 {
+        return Some(out)
+    }
+    match b.steps[int.widen(row.steps.start)] {
+        ir.Field(n) => {
+            let words: u64 = int.widen(n)
+            out.offset = int.wrapping_add(out.offset, words * 8)
+        }
+        ir.Lane(offset: o, width: width, signed: signed) => {
+            out.offset = int.wrapping_add(out.offset, int.widen(o))
+            out.width = int.widen(width)
+            out.signed = signed && width < 8
+        }
+        ir.Byte(x) => {
+            out.index = s.root[ir.value_name(x)]
+            out.offset = int.wrapping_add(out.offset, s.offset[ir.value_name(x)])
+            out.width = 1
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+fn same_place(x: HeldWord, y: HeldWord) -> bool {
+    x.root == y.root && x.index == y.index
+}
+
+fn same_word(x: HeldWord, y: HeldWord) -> bool {
+    same_place(x, y) && x.offset == y.offset && x.width == y.width && x.signed == y.signed
+}
+
+// Whether two accesses could touch one byte. Fields of a slot lie in the slots below it, so
+// two slots stay apart only as whole words.
+fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
+    if same_place(x, y) {
+        let apart = int.wrapping_sub(y.offset, x.offset)
+        return apart < x.width || int.wrapping_sub(0, apart) < y.width
+    }
+    if x.root >= s.names && y.root >= s.names && whole_slot(x) && whole_slot(y) {
+        return false
+    }
+    !private_slot(s, x) && !private_slot(s, y)
+}
+
+fn whole_slot(x: HeldWord) -> bool {
+    x.index == PR_NONE && x.offset == 0 && x.width == 8
+}
+
+fn private_slot(s: Sums, x: HeldWord) -> bool {
+    x.root >= s.names && x.root - s.names < list.len(s.private) && s.private[x.root - s.names]
+}
+
+fn forget(mut held: List[HeldWord], s: Sums, at: HeldWord) {
+    let mut kept = 0u64
+    for i in 0u64 .. list.len(held) {
+        if !may_overlap(s, held[i], at) {
+            held[kept] = held[i]
+            kept += 1
+        }
+    }
+    ir.truncate(mut held, kept)
+}
+
+fn hold(mut held: List[HeldWord], at: HeldWord, value: u64) {
+    if list.len(held) == HELD_WORDS {
+        for i in 1u64 .. HELD_WORDS {
+            held[i - 1] = held[i]
+        }
+        ir.truncate(mut held, HELD_WORDS - 1)
+    }
+    let mut word = at
+    word.value = value
+    ir.push(mut held, word)
+}
+
+// Forgets the memory an instruction may change.
+fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
+    match inst {
+        ir.Store(address: a, ..) => match held_at(b, s, a) {
+            Some(at) => forget(mut held, s, at),
+            None => ir.clear(mut held),
+        },
+        ir.Call(call: c) => if !s.quiet[int.widen(c.id)] {
+            ir.clear(mut held)
+        },
+        ir.Drop(..) | ir.Tick(..) => ir.clear(mut held),
+        _ => {}
+    }
+}
+
+fn disturb_block(b: ir.Body, s: Sums, t: u64, mut held: List[HeldWord]) {
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        disturb(b, s, b.insts[i], mut held)
+    }
+}
+
+// What a walk in reverse postorder knows about the blocks behind it.
+type Walk {
+    at: List[u64],
+    idom: List[u64],
+    // Memory held where each block ends.
+    left: List[List[HeldWord]],
+    // The loop header that last searched each block.
+    seen: List[u64]
+}
+
+// Memory held on every way into block `t`.
+fn entering(b: ir.Body, f: PrFlow, s: Sums, mut k: Walk, t: u64) -> List[HeldWord] {
+    let mut held: List[HeldWord] = ir.empty_list()
+    if t == 0 || f.exc[t] {
+        return held
+    }
+    let mut first = true
+    let mut around: List[u64] = ir.empty_list()
+    for p in f.preds[t] {
+        if k.at[p] >= k.at[t] {
+            ir.push(mut around, p)
+        } else if first {
+            held = clone(k.left[p])
+            first = false
+        } else {
+            let mut kept = 0u64
+            for i in 0u64 .. list.len(held) {
+                let mut both = false
+                for x in k.left[p] {
+                    both = both || same_word(x, held[i]) && x.value == held[i].value
+                }
+                if both {
+                    held[kept] = held[i]
+                    kept += 1
+                }
+            }
+            ir.truncate(mut held, kept)
+        }
+    }
+    // A loop keeps what no block between its header and the ways back disturbs.
+    if !list.is_empty(around) {
+        k.seen[t] = t
+        disturb_block(b, s, t, mut held)
+    }
+    let mut left = HELD_BLOCKS
+    while !list.is_empty(held) {
+        let Some(p) = ir.pop(mut around) else {
+            break
+        }
+        if k.seen[p] == t {
+            continue
+        }
+        k.seen[p] = t
+        if left == 0 || !pr_dominates(k.idom, t, p) {
+            ir.clear(mut held)
+            break
+        }
+        left -= 1
+        disturb_block(b, s, p, mut held)
+        for q in f.preds[p] {
+            ir.push(mut around, q)
+        }
+    }
+    held
+}
+
+fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
+    let n = list.len(w.blocks)
+    let names = pr_pure_names()
+    let mut k = Walk(
+        at: ir.empty_list(),
+        idom: pr_idoms(f, n),
+        left: list.with_capacity(n),
+        seen: ir.empty_list(),
+    )
+    ir.fill(mut k.at, n, PR_NONE)
+    ir.fill(mut k.seen, n, PR_NONE)
+    for i in 0u64 .. list.len(f.order) {
+        k.at[f.order[i]] = i
+    }
+    for _ in 0u64 .. n {
+        ir.push(mut k.left, ir.empty_list())
+    }
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut constants: Map[u64, u64] = map.new()
+    let mut sums: Map[(u64, u64), (u64, u64, bool)] = map.new()
+    let mut binary: Map[(ir.BinaryOp, ir.Int, u64, u64), (u64, u64, bool)] = map.new()
+    let mut compare: Map[(ir.CompareOp, ir.Int, u64, u64), (u64, u64, bool)] = map.new()
+    let mut calls: Map[(u64, u64, u64), (u64, u64, bool)] = map.new()
+    // The blocks the first branch on a condition leads to.
+    let mut branches: Map[u64, (u64, u64)] = map.new()
+    let mut any = false
+    for t in f.order {
+        let mut held = entering(w, f, s, mut k, t)
+        let mut clean = true
+        for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            if i > int.widen(w.blocks[t].insts.start) && ir.fail_of(w, w.insts[i - 1]) != None {
+                clean = false
+            }
+            let mut found = PR_NONE
+            let mut result = PR_NONE
+            match w.insts[i] {
+                ir.Const(result: r, bits: bits) => {
+                    s.root[ir.value_name(r)] = PR_NONE
+                    s.offset[ir.value_name(r)] = bits
+                    if ir.map_get(constants, bits) == None {
+                        ir.map_insert(mut constants, bits, ir.value_name(r))
+                    }
+                }
+                ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: None) => {
+                    result = ir.value_name(r)
+                    match sum_of(s, op, ty, l, x) {
+                        Some((root, bits)) if root == PR_NONE => {
+                            w.insts[i] = ir.Const(result: r, bits: bits)
+                            s.root[result] = root
+                            s.offset[result] = bits
+                            if ir.map_get(constants, bits) == None {
+                                ir.map_insert(mut constants, bits, result)
+                            }
+                            any = true
+                        }
+                        Some((root, offset)) => {
+                            found = same_sum(
+                                mut s,
+                                k.idom,
+                                mut sums,
+                                (root, offset),
+                                result,
+                                t,
+                                clean,
+                            )
+                        }
+                        None => {
+                            let key = (
+                                op,
+                                ty,
+                                number_of(s, constants, to, l),
+                                number_of(s, constants, to, x),
+                            )
+                            if let Some(e) = ir.map_get(binary, key) && pr_reaches(k.idom, e, t) {
+                                found = pr_first(e)
+                            } else {
+                                ir.map_insert(mut binary, key, (result, t, clean))
+                            }
+                        }
+                    }
+                }
+                ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+                    result = ir.value_name(r)
+                    let key = (
+                        op,
+                        ty,
+                        number_of(s, constants, to, l),
+                        number_of(s, constants, to, x),
+                    )
+                    if let Some(e) = ir.map_get(compare, key) && pr_reaches(k.idom, e, t) {
+                        found = pr_first(e)
+                    } else {
+                        ir.map_insert(mut compare, key, (result, t, clean))
+                    }
+                }
+                ir.Locate(result: r, address: a) => {
+                    result = ir.value_name(r)
+                    if let Some(at) = held_at(w, s, a) && at.index == PR_NONE {
+                        let sum = (at.root, at.offset)
+                        found = same_sum(mut s, k.idom, mut sums, sum, result, t, clean)
+                    }
+                }
+                ir.Place(address: a, fail: None) => {
+                    any = point(mut w, s, a) || any
+                }
+                ir.Read(result: r, address: a) => {
+                    result = ir.value_name(r)
+                    if let Some(at) = held_at(w, s, a) {
+                        for x in held {
+                            if same_word(x, at) {
+                                found = x.value
+                            }
+                        }
+                        if found == PR_NONE {
+                            hold(mut held, at, result)
+                        }
+                    }
+                }
+                ir.Store(address: a, value: v) => {
+                    let value = pr_resolve(to, ir.value_name(v))
+                    let at = held_at(w, s, a)
+                    if let Some(x) = at && x.width == 8 {
+                        for y in held {
+                            gone[i] = gone[i] || same_word(x, y) && y.value == value
+                        }
+                    }
+                    if gone[i] {
+                        any = true
+                        continue
+                    }
+                    disturb(w, s, w.insts[i], mut held)
+                    if let Some(x) = at && x.width == 8 {
+                        hold(mut held, x, value)
+                    }
+                }
+                ir.Call(call: c) => {
+                    disturb(w, s, w.insts[i], mut held)
+                    let row = w.calls[int.widen(c.id)]
+                    let which = pr_pure_call(w, row, names)
+                    if which == PR_NONE {
+                        continue
+                    }
+                    let mut operand: List[u64] = [0u64, 0u64]
+                    for j in 0u64 .. int.widen(row.args.len) {
+                        if let ir.ByValue(v) = w.args[int.widen(row.args.start) + j] {
+                            operand[j] = number_of(s, constants, to, v)
+                        }
+                    }
+                    if row.args.len == 1 {
+                        operand[1] = operand[0]
+                    }
+                    let key = (which, operand[0], operand[1])
+                    result = ir.value_name(w.pool[int.widen(row.results.start)])
+                    if let Some(e) = ir.map_get(calls, key) && pr_reaches(k.idom, e, t) {
+                        found = pr_first(e)
+                    } else {
+                        ir.map_insert(mut calls, key, (result, t, clean))
+                    }
+                }
+                _ => disturb(w, s, w.insts[i], mut held),
+            }
+            if found != PR_NONE {
+                to[result] = found
+                s.root[result] = s.root[found]
+                s.offset[result] = s.offset[found]
+                gone[i] = true
+                any = true
+            }
+        }
+        k.left[t] = take held
+        if let ir.Branch(condition: c, yes: y, no: no) = w.blocks[t].term {
+            let x = pr_resolve(to, ir.value_name(c))
+            let taken: u64 = int.widen(w.edges[int.widen(y.id)].target.id)
+            let other: u64 = int.widen(w.edges[int.widen(no.id)].target.id)
+            if let Some((yes, not)) = ir.map_get(branches, x) {
+                if only_way(f, k.idom, yes, t) {
+                    w.blocks[t].term = ir.Jump(y)
+                    any = true
+                } else if only_way(f, k.idom, not, t) {
+                    w.blocks[t].term = ir.Jump(no)
+                    any = true
+                }
+            } else if taken != other {
+                ir.map_insert(mut branches, x, (taken, other))
+            }
+        }
+    }
+    if any {
+        pr_apply(mut w, to, gone)
+    }
+    any
+}
+
+// Whether block `t` is only reached through the one edge into block `d`.
+fn only_way(f: PrFlow, idom: List[u64], d: u64, t: u64) -> bool {
+    list.len(f.preds[d]) == 1 && pr_dominates(idom, d, t)
+}
+
+// The name every value equal to `v` shares.
+fn number_of(s: Sums, constants: Map[u64, u64], to: List[u64], v: ir.ValueId) -> u64 {
+    let x = pr_resolve(to, ir.value_name(v))
+    if s.root[x] != PR_NONE {
+        return x
+    }
+    option.unwrap_or(ir.map_get(constants, s.offset[x]), x)
+}
+
+// A wrapping word operation as a root and an offset, a root of PR_NONE being a constant.
+fn sum_of(
+    s: Sums,
+    op: ir.BinaryOp,
+    ty: ir.Int,
+    l: ir.ValueId,
+    x: ir.ValueId,
+) -> Option[(u64, u64)] {
+    if ty != ir.I64 && ty != ir.U64 {
+        return None
+    }
+    let (left, a) = (s.root[ir.value_name(l)], s.offset[ir.value_name(l)])
+    let (right, c) = (s.root[ir.value_name(x)], s.offset[ir.value_name(x)])
+    match op {
+        ir.Add if right == PR_NONE => Some((left, int.wrapping_add(a, c))),
+        ir.Add if left == PR_NONE => Some((right, int.wrapping_add(a, c))),
+        ir.Sub if right == PR_NONE => Some((left, int.wrapping_sub(a, c))),
+        ir.Mul if left == PR_NONE && right == PR_NONE => Some((PR_NONE, int.wrapping_mul(a, c))),
+        _ => None,
+    }
+}
+
+// Records `result` as a root and an offset, and returns an earlier value equal to it.
+fn same_sum(
+    mut s: Sums,
+    idom: List[u64],
+    mut sums: Map[(u64, u64), (u64, u64, bool)],
+    sum: (u64, u64),
+    result: u64,
+    t: u64,
+    clean: bool,
+) -> u64 {
+    let (root, offset) = sum
+    s.root[result] = root
+    s.offset[result] = offset
+    if offset == 0 && root < list.len(s.root) {
+        return root
+    }
+    if let Some(e) = ir.map_get(sums, sum) && pr_reaches(idom, e, t) {
+        return pr_first(e)
+    }
+    ir.map_insert(mut sums, sum, (result, t, clean))
+    PR_NONE
+}
+
+// Writes an address as its root value and one step, where one aligned operand reaches it.
+fn point(mut w: ir.Body, s: Sums, a: ir.AddressId) -> bool {
+    let row = w.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return false
+    }
+    let Some(at) = held_at(w, s, a) else {
+        return false
+    }
+    let far = at.offset > 32760
+        || at.offset % at.width != 0
+        || at.root >= list.len(s.root)
+        || at.index != PR_NONE
+    if at.root == ir.value_name(v) || far || row.steps.len != 1 {
+        return false
+    }
+    let step = match w.steps[int.widen(row.steps.start)] {
+        ir.Field(_) => ir.Field(ir.narrow(at.offset / 8)),
+        ir.Lane(width: width, signed: signed, ..) => {
+            ir.Lane(offset: ir.narrow(at.offset), width: width, signed: signed)
+        }
+        _ => return false,
+    }
+    let start = list.len(w.steps)
+    ir.push(mut w.steps, step)
+    w.addresses[
+        int.widen(a.id)
+    ] = ir.AddressRow(
+        base: ir.ValueBase(ir.ValueId(id: ir.narrow(at.root))),
+        steps: ir.Range(start: ir.narrow(start), len: 1),
+    )
+    true
+}
+
+// Removes each store that later ones overwrite before a read, a call or an exit.
+fn drop_covered(mut w: ir.Body, f: PrFlow, s: Sums) -> bool {
+    let n = list.len(w.blocks)
+    let mut enter: List[List[HeldWord]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut enter, ir.empty_list())
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut any = false
+    let mut left = list.len(f.order)
+    while left > 0 {
+        left -= 1
+        let t = f.order[left]
+        let mut covered: List[HeldWord] = ir.empty_list()
+        if let ir.Jump(e) = w.blocks[t].term {
+            let next: u64 = int.widen(w.edges[int.widen(e.id)].target.id)
+            if list.len(f.preds[next]) == 1 && !f.exc[next] {
+                covered = replace(mut enter[next], ir.empty_list())
+            }
+        }
+        let start: u64 = int.widen(w.blocks[t].insts.start)
+        let mut i = ir.end(w.blocks[t].insts)
+        while i > start {
+            i -= 1
+            let inst = w.insts[i]
+            match inst {
+                ir.Store(address: a, ..) => if let Some(at) = held_at(w, s, a) {
+                    for x in covered {
+                        gone[i] = gone[i] || covers(x, at)
+                    }
+                    if gone[i] {
+                        any = true
+                    } else {
+                        hold(mut covered, at, PR_NONE)
+                    }
+                },
+                ir.Read(address: a, ..) => match held_at(w, s, a) {
+                    Some(at) => forget(mut covered, s, at),
+                    None => ir.clear(mut covered),
+                },
+                _ => {
+                    disturb(w, s, inst, mut covered)
+                    if ir.fail_of(w, inst) != None {
+                        ir.clear(mut covered)
+                    }
+                }
+            }
+        }
+        enter[t] = take covered
+    }
+    if any {
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    any
+}
+
+fn covers(x: HeldWord, y: HeldWord) -> bool {
+    same_place(x, y)
+        && y.width <= x.width
+        && int.wrapping_sub(y.offset, x.offset) <= x.width - y.width
+}
+
+// How often instructions and terminators use each name.
+fn word_uses(b: ir.Body, mut defs: List[u64]) -> List[u64] {
+    let mut uses: List[u64] = ir.empty_list()
+    for inst in b.insts {
+        ir.operands(b, inst, mut uses, mut defs)
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.terminator_uses(b, t, mut uses)
+    }
+    let mut count: List[u64] = ir.empty_list()
+    ir.fill(mut count, ir.names(b), 0)
+    for u in uses {
+        count[u] += 1
+    }
+    count
+}
+
+// Removes what only the reused words needed, and unused constants.
+fn drop_unused(mut w: ir.Body, f: PrFlow, before: List[u64]) -> bool {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut uses = word_uses(w, mut defs)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut used: List[u64] = ir.empty_list()
+    let mut any = false
+    let mut left = list.len(f.order)
+    while left > 0 {
+        left -= 1
+        let r = w.blocks[f.order[left]].insts
+        let mut i = ir.end(r)
+        while i > int.widen(r.start) {
+            i -= 1
+            let constant = match w.insts[i] {
+                ir.Const(..) => true,
+                ir.Compare(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..) => false,
+                _ => continue,
+            }
+            ir.clear(mut used)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[i], mut used, mut defs)
+            if uses[defs[0]] != 0 || !constant && before[defs[0]] == 0 {
+                continue
+            }
+            gone[i] = true
+            any = true
+            for u in used {
+                uses[u] -= 1
+            }
+        }
+    }
+    if any {
+        pr_apply(mut w, ir.empty_list(), gone)
+    }
+    any
+}
