@@ -16,7 +16,30 @@ fn run_words(mut l: Lower, slot: u32, n: u64) -> List[ir.ValueId] {
     out
 }
 
-// The words from `i` on that sit in consecutive slots, and the slot of the first.
+// The words of `t` that its current variant leaves unused. Equality and hashing of a key
+// compare whole words, a view reads its header words before the tag, and owned words are
+// released, so only a plain type that is not a key may leave them unwritten. Reading one
+// gives zero.
+fn unused_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    n: u64,
+    mut out: List[ir.ValueId],
+) {
+    if n < LARGE_ARGUMENT
+        || compact(c, t)
+        || !types.plain(m, c.tys, c.field_ty, t)
+        || types.comparable(m, c.tys, c.field_ty, t) {
+        zeros(mut l, n, mut out)
+        return
+    }
+    ir.extend(mut out, run_words(mut l, check.NONE, n))
+}
+
+// The words from `i` on that sit in consecutive slots, and the slot of the first. Unused
+// words form a run without a slot.
 fn run_from(l: Lower, xs: List[ir.ValueId], i: u64) -> (u64, u32) {
     let id = xs[i].id
     if id < RUN_WORDS {
@@ -39,6 +62,9 @@ fn run_from(l: Lower, xs: List[ir.ValueId], i: u64) -> (u64, u32) {
     while n < left && i + n < list.len(xs) && xs[i + n].id == id + ir.narrow(n) {
         n += 1
     }
+    if row.slot == check.NONE {
+        return (n, check.NONE)
+    }
     (n, row.slot - start)
 }
 
@@ -48,7 +74,7 @@ fn whole_run(l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
         return None
     }
     let (n, slot) = run_from(l, xs, 0)
-    if n == list.len(xs) {
+    if n == list.len(xs) && slot != check.NONE {
         Some(slot)
     } else {
         None
@@ -60,14 +86,25 @@ fn real(mut l: Lower, v: ir.ValueId) -> ir.ValueId {
         return v
     }
     let (_, slot) = run_from(l, [v], 0)
+    if slot == check.NONE {
+        return constant(mut l, 0)
+    }
     let a = slot_address(mut l, slot)
     load(mut l, a)
 }
 
 fn reals(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
     let mut out: List[ir.ValueId] = list.with_capacity(list.len(xs))
-    for x in xs {
-        ir.push(mut out, real(mut l, x))
+    let mut i = 0u64
+    while i < list.len(xs) {
+        let (n, slot) = run_from(l, xs, i)
+        if n > 0 && slot == check.NONE {
+            zeros(mut l, n, mut out)
+            i += n
+        } else {
+            ir.push(mut out, real(mut l, xs[i]))
+            i += 1
+        }
     }
     out
 }
@@ -146,6 +183,22 @@ fn returned_name(m: source.syntax.Module, c: check.Checked, body: source.syntax.
     }
 }
 
+// The local name that `x`, the result of this body, ends in, when the result can be read
+// from its home at the return.
+fn result_name(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+) -> u32 {
+    if l.out == check.NONE
+        || words(m, c, type_at(c, x)) < WIDE
+        || needs_drop(m, c, mut l, type_at(c, x)) {
+        return check.NONE
+    }
+    returned_name(m, c, x)
+}
+
 // `xs` read out of its slots, which are about to be cleared.
 fn detach(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
     if let Some(slot) = whole_run(l, xs) && list.len(xs) >= LARGE_ARGUMENT {
@@ -182,6 +235,7 @@ fn adopt(mut l: Lower, xs: List[ir.ValueId]) -> Option[u32] {
 }
 
 fn bind_words(mut l: Lower, local: u64, take xs: List[ir.ValueId]) {
+    let mut kept = check.NONE
     let mut i = 0u64
     while i < list.len(xs) {
         let (n, slot) = run_from(l, xs, i)
@@ -189,11 +243,19 @@ fn bind_words(mut l: Lower, local: u64, take xs: List[ir.ValueId]) {
             i += 1
             continue
         }
-        let _ = claim(mut l, slot, n)
+        if slot != check.NONE && claim(mut l, slot, n) && n == list.len(xs) {
+            kept = repeats(l)
+        }
         i += n
     }
     let row = bind_local(mut l, local)
     l.locals[row].words = take xs
+    l.locals[row].kept = kept
+}
+
+// How many loops can repeat what is lowered now.
+fn repeats(l: Lower) -> u32 {
+    ir.narrow(list.len(l.loops) + l.conditions)
 }
 
 // A block that receives a value of `n` words through `jump`, a wide one in slots.
@@ -768,4 +830,35 @@ fn lend_binding(
     }
     close_to(m, c, mut l, mark)
     Ok(true)
+}
+
+// Bind the mutable `local` to the slots of the plain local that `v` names. That name is the
+// only use of its local, no other binding has the slots, and no loop runs `v` again.
+fn reuse_home(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    v: source.syntax.ExprId,
+    local: u64,
+) -> bool {
+    let t = c.local_ty[local]
+    let Some(from) = wide_local(m, c, v, t) else {
+        return false
+    }
+    if l.program.mentions[from] != 1
+        || l.program.captured[from]
+        || binding(l, from).kept != repeats(l)
+        || !types.plain(m, c.tys, c.field_ty, t) {
+        return false
+    }
+    let mut slot = binding(l, from).slot
+    if slot == check.NONE {
+        let Some(first) = whole_run(l, binding(l, from).words) else {
+            return false
+        }
+        slot = first
+    }
+    let row = bind_local(mut l, local)
+    l.locals[row].slot = slot
+    true
 }

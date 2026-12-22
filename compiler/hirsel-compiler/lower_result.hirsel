@@ -1,0 +1,439 @@
+// Building a wide result where the caller asked for it. Lowering keeps a result in frame
+// slots and copies it out at the return. When nothing uses those slots once the caller's
+// words are written, the slots can be the caller's words, and the copy disappears.
+
+// One copy into the caller's words: the block and instruction of its call, the highest
+// slot it reads, the first word it writes and how many.
+type ResultMove: plain {
+    block: u64,
+    inst: u64,
+    slot: u64,
+    word: u64,
+    count: u64
+}
+
+// Frame slots `low` to `high`, `high` holding word `word` of the result.
+type ResultHome: plain {
+    low: u64,
+    high: u64,
+    word: u64
+}
+
+fn located(b: ir.Body, defs: List[u64], v: ir.ValueId) -> Option[ir.AddressId] {
+    let at = defs[ir.value_name(v)]
+    if at == NO_INDEX {
+        return None
+    }
+    match b.insts[at] {
+        ir.Locate(address: a, ..) => Some(a),
+        _ => None,
+    }
+}
+
+fn moved_words(b: ir.Body, defs: List[u64], k: u64) -> Option[(ir.ValueId, ir.ValueId, u64)] {
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.args.len != 3 || row.results.len != 0 || !ir.spelled(b, r, "move_bytes") {
+        return None
+    }
+    let first: u64 = int.widen(row.args.start)
+    match (b.args[first], b.args[first + 1], b.args[first + 2]) {
+        (ir.ByValue(to), ir.ByValue(from), ir.ByValue(size)) => {
+            let at = defs[ir.value_name(size)]
+            if at == NO_INDEX {
+                return None
+            }
+            let ir.Const(bits: total, ..) = b.insts[at] else {
+                return None
+            }
+            if total == 0 || total % 8 != 0 {
+                return None
+            }
+            Some((to, from, total / 8))
+        }
+        _ => None,
+    }
+}
+
+fn result_move(b: ir.Body, defs: List[u64], out: u32, t: u64, k: u64) -> Option[ResultMove] {
+    let (to, from, n) = moved_words(b, defs, k)?
+    let word = addr_out_field(b, located(b, defs, to)?, out)?
+    let slot = addr_slot(b, located(b, defs, from)?)?
+    Some(ResultMove(block: t, inst: k, slot: int.widen(slot), word: int.widen(word), count: n))
+}
+
+fn operand_is(b: ir.Body, k: u64, out: u32) -> bool {
+    match b.insts[k] {
+        ir.Const(..) | ir.Tick(..) => false,
+        ir.Binary(left: x, right: y, ..) | ir.Compare(left: x, right: y, ..) => {
+            x.id == out || y.id == out
+        }
+        ir.Place(address: a, ..)
+            | ir.Read(address: a, ..)
+            | ir.Locate(address: a, ..)
+            | ir.Drop(address: a, ..) => addr_uses_out(b, a, out),
+        ir.Store(address: a, value: v) => v.id == out || addr_uses_out(b, a, out),
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let callee = match row.callee {
+                ir.Indirect(v) => v.id == out,
+                ir.Closure(a) => addr_uses_out(b, a, out),
+                _ => false,
+            }
+            if callee {
+                return true
+            }
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                let hit = match b.args[i] {
+                    ir.ByValue(v) => v.id == out,
+                    ir.ByAddress(a) => addr_uses_out(b, a, out),
+                }
+                if hit {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+// Whether instruction `k`, after the first write of the caller's words, only finishes
+// writing them. It may read slots, never memory another address could name.
+fn finishes_result(b: ir.Body, defs: List[u64], out: u32, k: u64) -> bool {
+    match b.insts[k] {
+        ir.Const(..) | ir.Compare(..) => true,
+        ir.Binary(fail: f, ..) => f == None,
+        ir.Place(address: a, fail: f) => {
+            f == None && (addr_slot(b, a) != None || addr_out_field(b, a, out) != None)
+        }
+        ir.Read(address: a, ..) => addr_slot(b, a) != None,
+        ir.Locate(address: a, ..) => addr_slot(b, a) != None || addr_out_field(b, a, out) != None,
+        ir.Store(address: a, value: v) => v.id != out && addr_out_field(b, a, out) != None,
+        ir.Call(..) => match moved_words(b, defs, k) {
+            Some((to, from, _)) => match (located(b, defs, to), located(b, defs, from)) {
+                (Some(x), Some(y)) => {
+                    addr_out_field(b, x, out) != None && addr_slot(b, y) != None
+                }
+                _ => false,
+            },
+            None => false,
+        },
+        _ => false,
+    }
+}
+
+// For each block that uses the caller's words, the instructions from the first use to the
+// return. None when a use is not on its way straight to a return.
+fn result_tails(b: ir.Body, defs: List[u64], out: u32) -> Option[List[List[u64]]] {
+    let mut tails: List[List[u64]] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        let mut k: u64 = int.widen(blk.insts.start)
+        while k < ir.end(blk.insts) && !operand_is(b, k, out) {
+            k += 1
+        }
+        if k == ir.end(blk.insts) {
+            continue
+        }
+        let mut at = t
+        let mut hops = 0u64
+        let mut tail: List[u64] = ir.empty_list()
+        loop {
+            for i in k .. ir.end(b.blocks[at].insts) {
+                if !finishes_result(b, defs, out, i) {
+                    return None
+                }
+                ir.push(mut tail, i)
+            }
+            match b.blocks[at].term {
+                ir.Return(r) if r.len == 0 => break,
+                ir.Jump(
+                    e,
+                ) if b.edges[int.widen(e.id)].args.len == 0 && hops < FORWARD_CHAIN_LIMIT => {
+                    at = int.widen(b.edges[int.widen(e.id)].target.id)
+                    k = int.widen(b.blocks[at].insts.start)
+                    hops += 1
+                }
+                _ => return None,
+            }
+        }
+        ir.push(mut tails, take tail)
+    }
+    Some(tails)
+}
+
+fn slot_in(b: ir.Body, a: ir.AddressId, h: ResultHome) -> bool {
+    match b.addresses[int.widen(a.id)].base {
+        ir.SlotBase(s) => int.widen(s.id) >= h.low && int.widen(s.id) <= h.high,
+        _ => false,
+    }
+}
+
+// Whether instruction `k` of a tail reads no slot of `h` and, with `kept`, writes none of
+// the words that `h` holds.
+fn tail_step_leaves(
+    b: ir.Body,
+    defs: List[u64],
+    out: u32,
+    k: u64,
+    h: ResultHome,
+    kept: bool,
+) -> bool {
+    let span = h.high - h.low + 1
+    match b.insts[k] {
+        ir.Read(address: a, ..) if slot_in(b, a, h) => return false,
+        ir.Store(address: a, ..) => {
+            let Some(f) = addr_out_field(b, a, out) else {
+                return false
+            }
+            if kept && int.widen(f) >= h.word && int.widen(f) < h.word + span {
+                return false
+            }
+        }
+        ir.Call(..) => {
+            let Some((to, from, n)) = moved_words(b, defs, k) else {
+                return false
+            }
+            let (Some(x), Some(y)) = (located(b, defs, to), located(b, defs, from)) else {
+                return false
+            }
+            let Some(f) = addr_out_field(b, x, out) else {
+                return false
+            }
+            let first: u64 = int.widen(f)
+            if slot_in(b, y, h) || kept && first < h.word + span && h.word < first + n {
+                return false
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+// Whether the tails use the slots of `h` only in the copies that `h` makes needless, and
+// a tail with such a copy writes those words no other way.
+fn tails_leave(
+    b: ir.Body,
+    defs: List[u64],
+    out: u32,
+    tails: List[List[u64]],
+    moves: List[ResultMove],
+    h: ResultHome,
+) -> bool {
+    let mut own: List[u64] = ir.empty_list()
+    let mut held = false
+    for x in moves {
+        if x.slot < h.low || x.slot > h.high {
+            continue
+        }
+        held = true
+        // Each copy keeps every word where the slots hold it.
+        if x.word != h.word + (h.high - x.slot) || x.slot + 1 < h.low + x.count {
+            return false
+        }
+        ir.push(mut own, x.inst)
+    }
+    if !held {
+        return false
+    }
+    for tail in view tails {
+        let mut kept = false
+        for k in tail {
+            kept = kept || is_in_list(own, k)
+        }
+        for k in tail {
+            if !is_in_list(own, k) && !tail_step_leaves(b, defs, out, k, h, kept) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// The blocks that control can reach from one naming a slot of `h`. Every address taken
+// from those slots stays inside them.
+fn home_reach(b: ir.Body, h: ResultHome) -> List[bool] {
+    let nb = list.len(b.blocks)
+    let mut reach: List[bool] = ir.empty_list()
+    ir.fill(mut reach, nb, false)
+    let mut pending: List[u64] = ir.empty_list()
+    for t in 0u64 .. nb {
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let ir.Place(address: a, ..) = b.insts[k] && slot_in(b, a, h) {
+                ir.push(mut pending, t)
+                break
+            }
+        }
+    }
+    let mut next: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut pending) {
+        if reach[t] {
+            continue
+        }
+        reach[t] = true
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                ir.push(mut pending, int.widen(f.id))
+            }
+        }
+        ir.clear(mut next)
+        ir.successors(b, t, mut next)
+        ir.extend(mut pending, next)
+    }
+    reach
+}
+
+// Two homes share the caller's words only when no block with work in it follows both.
+fn homes_apart(b: ir.Body, x: List[bool], y: List[bool]) -> bool {
+    for t in 0u64 .. list.len(b.blocks) {
+        if x[t] && y[t] && b.blocks[t].insts.len != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn build_in_result(mut b: ir.Body, out: u32, width: u64, groups: List[(u32, u32)]) {
+    if out == check.NONE || list.is_empty(b.calls) {
+        return
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    ir.fill(mut defs, int.widen(b.values), NO_INDEX)
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, ..) | ir.Locate(result: r, ..) => {
+                defs[ir.value_name(r)] = k
+            }
+            _ => {}
+        }
+    }
+    let mut moves: List[ResultMove] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = b.blocks[t]
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            if let Some(x) = result_move(b, defs, out, t, k) {
+                ir.push(mut moves, x)
+            }
+        }
+    }
+    if list.is_empty(moves) {
+        return
+    }
+    for row in b.addresses {
+        match row.base {
+            ir.StackBase => return,
+            _ => {}
+        }
+    }
+    let Some(tails) = result_tails(b, defs, out) else {
+        return
+    }
+    let mut homes: List[ResultHome] = ir.empty_list()
+    let mut reached: List[List[bool]] = ir.empty_list()
+    for (first, count) in groups {
+        let low: u64 = int.widen(first)
+        let high = low + int.widen(count) - 1
+        let mut word = NO_INDEX
+        for x in moves {
+            if x.slot >= low && x.slot <= high {
+                word = if x.word + x.slot >= high {
+                    x.word + x.slot - high
+                } else {
+                    NO_INDEX
+                }
+                break
+            }
+        }
+        if word == NO_INDEX || word + int.widen(count) > width {
+            continue
+        }
+        let h = ResultHome(low: low, high: high, word: word)
+        if !tails_leave(b, defs, out, tails, moves, h) {
+            continue
+        }
+        let reach = home_reach(b, h)
+        let mut apart = true
+        for other in view reached {
+            if !homes_apart(b, reach, other) {
+                apart = false
+                break
+            }
+        }
+        if apart {
+            ir.push(mut homes, h)
+            ir.push(mut reached, take reach)
+        }
+    }
+    if list.is_empty(homes) {
+        return
+    }
+    move_homes(mut b, out, homes)
+    drop_moves(mut b, homes, moves)
+}
+
+fn move_homes(mut b: ir.Body, out: u32, homes: List[ResultHome]) {
+    for i in 0u64 .. list.len(b.addresses) {
+        let row = b.addresses[i]
+        let ir.SlotBase(s) = row.base else {
+            continue
+        }
+        let slot: u64 = int.widen(s.id)
+        for h in homes {
+            if slot < h.low || slot > h.high {
+                continue
+            }
+            let mut word = h.word + (h.high - slot)
+            let mut from: u64 = int.widen(row.steps.start)
+            let end = ir.end(row.steps)
+            if from < end {
+                if let ir.Field(f) = b.steps[from] {
+                    word += int.widen(f)
+                    from += 1
+                }
+            }
+            let start: u32 = ir.narrow(list.len(b.steps))
+            ir.push(mut b.steps, ir.Field(ir.narrow(word)))
+            for k in from .. end {
+                let step = b.steps[k]
+                ir.push(mut b.steps, step)
+            }
+            let steps = ir.Range(start: start, len: ir.narrow(list.len(b.steps)) - start)
+            b.addresses[i] = ir.AddressRow(base: ir.ValueBase(ir.ValueId(id: out)), steps: steps)
+            break
+        }
+    }
+}
+
+// Remove the copies that now have one place as both ends.
+fn drop_moves(mut b: ir.Body, homes: List[ResultHome], moves: List[ResultMove]) {
+    let mut gone: List[u64] = ir.empty_list()
+    for x in moves {
+        for h in homes {
+            if x.slot >= h.low && x.slot <= h.high {
+                ir.push(mut gone, x.inst)
+            }
+        }
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.origins))
+    for t in 0u64 .. list.len(b.blocks) {
+        let from = b.blocks[t].insts
+        let start: u32 = ir.narrow(list.len(insts))
+        for k in int.widen(from.start) .. ir.end(from) {
+            if !is_in_list(gone, k) {
+                ir.push(mut insts, b.insts[k])
+                ir.push(mut origins, b.origins[k])
+            }
+        }
+        b.blocks[t].insts = ir.Range(start: start, len: ir.narrow(list.len(insts)) - start)
+    }
+    b.insts = take insts
+    b.origins = take origins
+}
