@@ -359,8 +359,8 @@ fn emit_body(
     function: u32,
 ) -> Result[Bytes, Issue] {
     let i: u64 = int.widen(function)
-    // The closed call ABI transfers its result. An anchored view would
-    // instead have to keep the corresponding argument owner alive.
+    // A result view of text or bytes is its own header over storage the
+    // caller keeps alive. Any other view would need the owner in place.
     if let Some(result) = m.functions[i].result {
         let res_ty = c.signatures[i].result
         let view_opt = match c.tys[int.widen(res_ty)] {
@@ -368,7 +368,15 @@ fn emit_body(
             _ => false,
         }
         if result.anchor != source.syntax.NO_TOKEN
-            && !(ids.hook && (path_result(m, c, i) || res_ty == types.STRING || view_opt)) {
+            && (
+                ids.compact
+                    || !(
+                        ids.hook && path_result(m, c, i)
+                            || res_ty == types.STRING
+                            || octets(c, res_ty)
+                            || view_opt
+                    )
+            ) {
             return Error(Expression(m.functions[i].body.index))
         }
     }
@@ -665,6 +673,7 @@ fn call(
             number,
             args,
             c.signatures[int.widen(target)],
+            anchor_param(m, target),
             output,
         )
     }
@@ -679,8 +688,33 @@ fn call(
         signature,
         args,
         ids.callables[int.widen(signature - ids.direct)].1,
+        None,
         output,
     )
+}
+
+fn anchored(m: source.syntax.Module, target: u32) -> bool {
+    match m.functions[int.widen(target)].result {
+        Some(result) => result.anchor != source.syntax.NO_TOKEN,
+        None => false,
+    }
+}
+
+fn anchor_param(m: source.syntax.Module, target: u32) -> Option[u64] {
+    let def = view m.functions[int.widen(target)]
+    let Some(result) = def.result else {
+        return None
+    }
+    if result.anchor == source.syntax.NO_TOKEN {
+        return None
+    }
+    Some(int.widen(check.normal_anchor(m, def, result.anchor)))
+}
+
+// The result reads an argument, so its caller must not drop it.
+fn lends_result(m: source.syntax.Module, ids: Indices, target: u32) -> bool {
+    anchored(m, target)
+        || option.is_some(ir.map_get(ids.view_results, ids.functions[int.widen(target)]))
 }
 
 fn apply_call(
@@ -693,13 +727,16 @@ fn apply_call(
     signature: u32,
     args: source.syntax.Range,
     sig: check.Signature,
+    lends: Option[u64],
     output: u32,
 ) -> Result[u32, Issue] {
     let mark = list.len(w.owned_text)
     let mut values: List[u32] = ir.empty_list()
+    let mut kept: List[u32] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
         let x = m.args[k].value
         let t = sig.params[k - check.low(args)]
+        let before = list.len(w.owned_text)
         let v = if sig.modes[k - check.low(args)] == source.syntax.MUT && !empty_type(t) {
             let home = mutable_place(m, c, ids, mut w, x)?
             address_of(mut w, home, pointee(c, ids, t)?)
@@ -749,6 +786,9 @@ fn apply_call(
         } else {
             ir.push(mut values, v)
         }
+        if lends == Some(k - check.low(args)) {
+            kept = ir.dup(list.slice(w.owned_text, before, list.len(w.owned_text)))
+        }
     }
     if kind == 0 && output == check.NONE {
         snapshot_arguments(m, c, ids, mut w, sig, args, mut values)
@@ -766,7 +806,28 @@ fn apply_call(
         values,
         output,
     )?
+    if !list.is_empty(kept) {
+        // The result still reads these. The enclosing scope releases them.
+        let mut rest: List[u32] = ir.empty_list()
+        for at in mark .. list.len(w.owned_text) {
+            let owner = w.owned_text[at]
+            if !list.contains(kept, owner) {
+                ir.push(mut rest, owner)
+            }
+        }
+        ir.truncate(mut w.owned_text, mark)
+        for owner in kept {
+            ir.push(mut w.owned_text, owner)
+        }
+        let held = list.len(w.owned_text)
+        for owner in rest {
+            ir.push(mut w.owned_text, owner)
+        }
+        release_leaving(mut w, held, result, None)
+        return Ok(result)
+    }
     let row = if types.owns(m, c.tys, c.field_ty, sig.result, 0)
+        && option.is_none(lends)
         && (kind != 0 || option.is_none(ir.map_get(ids.view_results, callee))) {
         match declared(c, ids, sig.result) {
             Some(layout) => Some(layout.row),
@@ -1315,15 +1376,7 @@ fn expression_to(
             body: b,
             token: token,
         ) => interval(m, c, ids, mut w, p, r, b, token),
-        Call(args: args, ..) if ids.hook && c.kind[i] == check.CLONE && t == types.STRING => {
-            let input = check.arg(m, args, 0).value
-            if c.types[int.widen(input.index)] != types.STRING {
-                return Error(Expression(x.index))
-            }
-            let ptr = expression(m, c, ids, mut w, input)?
-            hook_text(mut w, ids, ptr, output)
-        },
-        Call(args: args, ..) if w.normal && c.kind[i] == check.CLONE => {
+        Call(args: args, ..) if c.kind[i] == check.CLONE => {
             let input = check.arg(m, args, 0).value
             let mark = list.len(w.owned_text)
             let ptr = expression(m, c, ids, mut w, input)?
@@ -1619,11 +1672,13 @@ fn expression_to(
             }
             let mut row: Option[u32] = None
             let v = if let Some(y) = tail {
+                let before = list.len(w.owned_text)
                 let value = if leaves_owner(m, c, w, y, mark) {
                     take_local(m, c, ids, mut w, y, output)?
                 } else {
                     expression_to(m, c, ids, mut w, y, output)?
                 }
+                kept_inside(m, c, ids, w, y, before)?
                 if !w.output_live || !points_at(w, value, w.output) {
                     row = leaving_row(m, c, ids, w, y)
                 }
