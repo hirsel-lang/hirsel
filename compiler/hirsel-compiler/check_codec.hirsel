@@ -579,3 +579,658 @@ fn codec_sink_arguments(m: source.syntax.Module, c: Ctx, unit: u32, args: source
     }
     Ok(())
 }
+
+fn is_codec_sink_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE { return false }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else { return false }
+    let rec = m.records[int.widen(r)]
+    let u = view m.units[int.widen(rec.unit)]
+    (std_module(u.package, u.module, "codec_sink") || std_module(u.package, u.module, "key_sink"))
+        && spelled(m, rec.name, "Sink")
+}
+
+fn has_codec_sink(m: source.syntax.Module, c: Ctx, fn_index: u32) -> bool {
+    let i: u64 = int.widen(fn_index)
+    if i >= list.len(c.signatures) { return false }
+    for pt in view c.signatures[i].params {
+        if is_codec_sink_type(m, c, pt) { return true }
+    }
+    false
+}
+
+fn is_encode_error_type(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(t)] {
+        types.SumOf(s) => {
+            let def = m.sums[int.widen(s)]
+            let u = view m.units[int.widen(def.unit)]
+            std_module(u.package, u.module, "codec") && spelled(m, def.name, "EncodeError")
+        }
+        types.RecordOf(r) => {
+            let def = m.records[int.widen(r)]
+            let u = view m.units[int.widen(def.unit)]
+            std_module(u.package, u.module, "codec") && spelled(m, def.name, "EncodeError")
+        }
+        _ => false,
+    }
+}
+
+fn is_codec_projection(m: source.syntax.Module, target: u32) -> bool {
+    for r in m.records {
+        if let Some(v) = r.via && function_in(m, r.unit, v.to) == Some(target) {
+            return true
+        }
+    }
+    for r in m.sums {
+        if let Some(v) = r.via && function_in(m, r.unit, v.to) == Some(target) {
+            return true
+        }
+    }
+    false
+}
+
+fn starts_with_prefix(m: source.syntax.Module, tok: u32, prefix: String) -> bool {
+    let text = token_text(m, tok)
+    let p = string.as_bytes(prefix)
+    let b = string.as_bytes(text)
+    if list.len(b) < list.len(p) { return false }
+    for i in 0u64 .. list.len(p) {
+        if b[i] != p[i] { return false }
+    }
+    true
+}
+
+// SEM-10: an authored value or key encoder borrows its inputs and ends with a
+// scoped append-only Sink/KeySink. Its walk may not observe output length,
+// output capacity, or an allocation outcome.
+fn codec_walk(m: source.syntax.Module, c: Ctx, i: u64) -> Result[(), Refusal] {
+    let f = m.functions[i]
+    if f.codec_value || signature_only(f) || f.generics.len > 0
+        || generated_token(m, c.program_units, f.name) {
+        return Ok(())
+    }
+    let u = view m.units[int.widen(f.unit)]
+    if std_module(u.package, u.module, "codec")
+        || std_module(u.package, u.module, "codec_sink")
+        || std_module(u.package, u.module, "key_sink") {
+        return Ok(())
+    }
+    if !has_codec_sink(m, c, ir.narrow(i)) {
+        return Ok(())
+    }
+    let sig = view c.signatures[i]
+    let n = list.len(sig.params)
+    let mut sig_ok = n > 0 && is_codec_sink_type(m, c, sig.params[n - 1])
+    if sig_ok {
+        for k in 0u64 .. n {
+            let mode = m.params[low(f.params) + k].mode
+            if mode != source.syntax.PLAIN && mode != source.syntax.VIEW {
+                sig_ok = false
+            }
+        }
+    }
+    if sig_ok && sig.result != types.UNIT {
+        sig_ok = match types.result_parts(c.tys, sig.result) {
+            Some((ok, err)) => ok == types.UNIT && is_encode_error_type(m, c, err),
+            None => false,
+        }
+    }
+    if !sig_ok {
+        return Error(refuse_rule(
+            m,
+            f.name,
+            "SEM-10",
+            "a codec walk borrows its inputs and takes a final Sink, returning Result[(), codec.EncodeError]",
+        ))
+    }
+    walk_codec_expr(m, c, f.body, true)
+}
+
+fn codec_walk_refuse(m: source.syntax.Module, t: u32) -> Refusal {
+    refuse_rule(m, t, "SEM-10", "a codec walk may inspect fields, refuse a value, or append through its sink")
+}
+
+fn walk_codec_field(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let mut cur = e
+    loop {
+        match source.syntax.expr(m, cur) {
+            Field(base: b, ..) => { cur = b }
+            Moved(operand: b, mode: mode, ..) => if mode == source.syntax.VIEW { cur = b } else { return false }
+            Name(..) => return c.kind[int.widen(cur.index)] == LOCAL,
+            _ => return false,
+        }
+    }
+}
+
+fn walk_codec_pattern(m: source.syntax.Module, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        Wild(..) | Bind(..) | Scalar(..) | ScalarRange(..) => true,
+        TuplePattern(items: r, ..) | Alt(items: r) | Ctor(fields: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !walk_codec_pattern(m, m.pat_fields[i].pattern) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn walk_codec_outcome(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let Call(args: args, ..) = source.syntax.expr(m, e) else { return false }
+    if c.kind[at] != VARIANT || args.len != 1 { return false }
+    if types.result_parts(c.tys, c.types[at]) == None { return false }
+    let payload = arg(m, args, 0).value
+    if c.target[at] == 0 {
+        return match source.syntax.expr(m, payload) { Unit(..) => true, _ => false }
+    }
+    if c.target[at] != 1 { return false }
+    let Call(args: inner, ..) = source.syntax.expr(m, payload) else { return false }
+    let pat: u64 = int.widen(payload.index)
+    if c.kind[pat] != VARIANT || !is_encode_error_type(m, c, c.types[pat]) || inner.len != 1 {
+        return false
+    }
+    let count = arg(m, inner, 0).value
+    walk_codec_field(m, c, count)
+        || match source.syntax.expr(m, count) { Literal(..) => true, _ => false }
+}
+
+fn walk_codec_arg(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    if walk_codec_field(m, c, e) || manifest_scalar(m, c, e) {
+        return Ok(())
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..) | Unit(..) => Ok(()),
+        Call(args: args, ..) => {
+            let at: u64 = int.widen(e.index)
+            if c.kind[at] == LIBRARY_CALL || c.kind[at] == CODE_IDENTITY || c.kind[at] == CODE_CALLABLE {
+                return Ok(())
+            }
+            if c.kind[at] == FUNCTION {
+                let target = c.target[at]
+                let tf = m.functions[int.widen(target)]
+                let tu = view m.units[int.widen(tf.unit)]
+                if tf.codec_value || is_codec_projection(m, target) {
+                    for i in low(args) .. high(args) {
+                        walk_codec_arg(m, c, m.args[i].value)?
+                    }
+                    return Ok(())
+                }
+                if std_module(tu.package, tu.module, "codec") {
+                    if args.len == 0
+                        && (spelled(m, tf.name, "of")
+                            || starts_with_prefix(m, tf.name, "of_")
+                            || spelled(m, tf.name, "key_of")
+                            || starts_with_prefix(m, tf.name, "key_of_")) {
+                        return Ok(())
+                    }
+                    if spelled(m, tf.name, "make") {
+                        for i in low(args) .. high(args) {
+                            walk_codec_arg(m, c, m.args[i].value)?
+                        }
+                        return Ok(())
+                    }
+                }
+            }
+            Error(codec_walk_refuse(m, token_of(m, e)))
+        }
+        _ => Error(codec_walk_refuse(m, token_of(m, e))),
+    }
+}
+
+fn walk_codec_expr(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId, tail: bool) -> Result[(), Refusal] {
+    match source.syntax.expr(m, e) {
+        Block(stmts: r, tail: end, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Eval(x) => walk_codec_expr(m, c, x, false)?,
+                    Let(name: n, ..) => return Error(codec_walk_refuse(m, n)),
+                    Assign(token: t, ..) => return Error(codec_walk_refuse(m, t)),
+                }
+            }
+            match end {
+                Some(x) => walk_codec_expr(m, c, x, tail),
+                None => Ok(()),
+            }
+        }
+        Try(value: x, ..) => walk_codec_expr(m, c, x, tail),
+        Return(value: Some(x), ..) => walk_codec_expr(m, c, x, true),
+        Return(value: None, ..) | Unit(..) => Ok(()),
+        If(condition: cond, yes: yes, no: no, ..) => {
+            let Binary(op: op, left: l, right: r, ..) = source.syntax.expr(m, cond) else {
+                return Error(codec_walk_refuse(m, token_of(m, cond)))
+            }
+            let rhs_lit = match source.syntax.expr(m, r) { Literal(..) => true, _ => false }
+            if op < source.syntax.EQ || op > source.syntax.GE || !walk_codec_field(m, c, l) || !rhs_lit {
+                return Error(codec_walk_refuse(m, token_of(m, cond)))
+            }
+            walk_codec_expr(m, c, yes, tail)?
+            match no {
+                Some(b) => walk_codec_expr(m, c, b, tail),
+                None => Ok(()),
+            }
+        }
+        Match(subject: subj, arms: arms, ..) => {
+            if !walk_codec_field(m, c, subj) {
+                return Error(codec_walk_refuse(m, token_of(m, subj)))
+            }
+            for i in low(arms) .. high(arms) {
+                let a = m.arms[i]
+                if a.guard != None || !walk_codec_pattern(m, a.pattern) {
+                    return Error(codec_walk_refuse(m, token_of(m, a.body)))
+                }
+                walk_codec_expr(m, c, a.body, tail)?
+            }
+            Ok(())
+        }
+        Call(args: args, ..) => {
+            if tail && walk_codec_outcome(m, c, e) {
+                return Ok(())
+            }
+            let at: u64 = int.widen(e.index)
+            if c.kind[at] != FUNCTION || args.len == 0 {
+                return Error(codec_walk_refuse(m, token_of(m, e)))
+            }
+            let target = c.target[at]
+            let tf = m.functions[int.widen(target)]
+            let tu = view m.units[int.widen(tf.unit)]
+            let emit = (std_module(tu.package, tu.module, "codec_sink")
+                || std_module(tu.package, tu.module, "key_sink"))
+                && (starts_with_prefix(m, tf.name, "write_") || spelled(m, tf.name, "unit"))
+                || std_module(tu.package, tu.module, "codec")
+                    && starts_with_prefix(m, tf.name, "emit_")
+            let trusted = std_module(tu.package, tu.module, "codec")
+                || std_module(tu.package, tu.module, "codec_sink")
+                || std_module(tu.package, tu.module, "key_sink")
+            if !emit && (trusted || !has_codec_sink(m, c, target)) {
+                return Error(codec_walk_refuse(m, token_of(m, e)))
+            }
+            let last = m.args[high(args) - 1].value
+            if !walk_codec_field(m, c, last) {
+                return Error(codec_walk_refuse(m, token_of(m, last)))
+            }
+            for i in low(args) .. high(args) - 1 {
+                walk_codec_arg(m, c, m.args[i].value)?
+            }
+            Ok(())
+        }
+        _ => Error(codec_walk_refuse(m, token_of(m, e))),
+    }
+}
+
+// HDATA-VALIDATE-1: check literal path selectors in `std.data.path` / `std.data.path_at`.
+fn data_selector_check(
+    m: source.syntax.Module,
+    c: Ctx,
+    def: source.syntax.Function,
+    args: source.syntax.Range,
+) -> Result[(), Refusal] {
+    let ordinals = if spelled(m, def.name, "path") {
+        0u64
+    } else if spelled(m, def.name, "path_at") {
+        1u64
+    } else {
+        return Ok(())
+    }
+    if args.len < 2 { return Ok(()) }
+    let root_expr = arg(m, args, 0).value
+    let sel_expr = arg(m, args, 1).value
+    let root = c.types[int.widen(root_expr.index)]
+    if int.widen(root) >= types.FIRST_COMPOSITE {
+        if let types.Formal(..) = c.tys[int.widen(root)] {
+            return Ok(())
+        }
+    }
+    let at = token_of(m, sel_expr)
+    let Literal(token: tok) = source.syntax.expr(m, sel_expr) else {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a path selector is a string literal"))
+    }
+    let tk = source.syntax.token(m, tok)
+    let mut raw: List[u8] = ir.empty_list()
+    if tk.kind == source.lex.RAW_LINE {
+        raw = raw_lines(m, tok)
+    } else if tk.kind != source.lex.STRING || !source.lex.decode(m.source, tk, mut raw, 4294967295) {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a path selector is a string literal"))
+    }
+    let Ok(selector) = ir.from_utf8(take raw) else {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a path selector is a string literal"))
+    }
+    let mut steps: List[String] = ir.empty_list()
+    if string.byte_len(selector) > 0 {
+        let bs = string.as_bytes(selector)
+        let mut start = 0u64
+        for i in 0u64 .. list.len(bs) {
+            if bs[i] == 46 {
+                ir.push(mut steps, clone(string.slice(selector, start, i)))
+                start = i + 1
+            }
+        }
+        ir.push(mut steps, clone(string.slice(selector, start, list.len(bs))))
+    }
+    let mut ty = root
+    let mut variant_fields: Option[source.syntax.Range] = None
+    let mut holes = 0u64
+    for step in steps {
+        if let Some(fields) = variant_fields {
+            variant_fields = None
+            let Some(next) = pick_field(m, c, fields, step) else {
+                return Error(refuse_rule(
+                    m,
+                    at,
+                    "HDATA-VALIDATE-1",
+                    ir.cat5("selector `", selector, "` names no place: there is no field `", step, "`"),
+                ))
+            }
+            ty = next
+            continue
+        }
+        loop {
+            if int.widen(ty) < types.FIRST_COMPOSITE {
+                return Error(refuse_rule(
+                    m,
+                    at,
+                    "HDATA-VALIDATE-1",
+                    ir.cat5("selector `", selector, "` names no place: scalar has no `", step, "`"),
+                ))
+            }
+            match c.tys[int.widen(ty)] {
+                types.OptionOf(inner) => {
+                    ty = inner
+                    continue
+                }
+                types.ListOf(inner) | types.DequeOf(inner) | types.InlineOf(element: inner, ..) => {
+                    if step != "[]" {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: sequence has no `", step, "`"),
+                        ))
+                    }
+                    holes += 1
+                    ty = inner
+                    break
+                }
+                types.MapOf(v: inner, ..) => {
+                    if step != "[]" {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: map has no `", step, "`"),
+                        ))
+                    }
+                    holes += 1
+                    ty = inner
+                    break
+                }
+                types.RecordOf(r) => {
+                    let rec = m.records[int.widen(r)]
+                    if rec.sealed {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: opaque type has no `", step, "`"),
+                        ))
+                    }
+                    let Some(next) = pick_field(m, c, rec.fields, step) else {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: there is no field `", step, "`"),
+                        ))
+                    }
+                    ty = next
+                    break
+                }
+                types.SumOf(s) => {
+                    let sum = m.sums[int.widen(s)]
+                    if sum.sealed {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: opaque type has no `", step, "`"),
+                        ))
+                    }
+                    let mut found: Option[source.syntax.Range] = None
+                    for v in low(sum.variants) .. high(sum.variants) {
+                        if token_text(m, m.variants[v].name) == step {
+                            found = Some(m.variants[v].fields)
+                            break
+                        }
+                    }
+                    let Some(vf) = found else {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: sum has no `", step, "`"),
+                        ))
+                    }
+                    variant_fields = Some(vf)
+                    break
+                }
+                types.TupleOf(..) => {
+                    let Some(idx) = parse_selector_index(step) else {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: tuple has no `", step, "`"),
+                        ))
+                    }
+                    let mut cur = ty
+                    let mut got: Option[u32] = None
+                    let mut pos = 0u64
+                    while cur != types.NO_TYPE && int.widen(cur) >= types.FIRST_COMPOSITE {
+                        let types.TupleOf(head: h, rest: rest) = c.tys[int.widen(cur)] else { break }
+                        if pos == idx {
+                            got = Some(h)
+                            break
+                        }
+                        pos += 1
+                        cur = rest
+                    }
+                    let Some(next) = got else {
+                        return Error(refuse_rule(
+                            m,
+                            at,
+                            "HDATA-VALIDATE-1",
+                            ir.cat5("selector `", selector, "` names no place: tuple has no `", step, "`"),
+                        ))
+                    }
+                    ty = next
+                    break
+                }
+                _ => return Error(refuse_rule(
+                    m,
+                    at,
+                    "HDATA-VALIDATE-1",
+                    ir.cat5("selector `", selector, "` names no place: type has no `", step, "`"),
+                )),
+            }
+        }
+    }
+    if holes != ordinals {
+        return Error(refuse_rule(
+            m,
+            at,
+            "HDATA-VALIDATE-1",
+            ir.cat6(
+                "selector `",
+                selector,
+                "` has ",
+                ir.int_text(holes),
+                " `[]` steps and the call supplies ",
+                ir.cat2(ir.int_text(ordinals), " ordinals"),
+            ),
+        ))
+    }
+    Ok(())
+}
+
+fn parse_selector_index(step: String) -> Option[u64] {
+    let b = string.as_bytes(step)
+    if list.is_empty(b) { return None }
+    let mut n = 0u64
+    for ch in b {
+        if ch < 48 || ch > 57 { return None }
+        let d: u64 = int.widen(ch - 48)
+        if n > 1000000 { return None }
+        n = n * 10 + d
+    }
+    Some(n)
+}
+
+fn pick_field(m: source.syntax.Module, c: Ctx, fields: source.syntax.Range, step: String) -> Option[u32] {
+    for i in low(fields) .. high(fields) {
+        if m.fields[i].name != source.syntax.NO_TOKEN && token_text(m, m.fields[i].name) == step {
+            return Some(c.field_ty[i])
+        }
+    }
+    if let Some(idx) = parse_selector_index(step) {
+        if idx < int.widen(fields.len) {
+            return Some(c.field_ty[low(fields) + idx])
+        }
+    }
+    None
+}
+
+// HDATA-VALIDATE-1: a validation hook's reachable call graph must be closed and deterministic.
+fn validation_hook_graphs(m: source.syntax.Module, c: Ctx) -> Result[(), Refusal] {
+    for i in 0u64 .. list.len(m.records) {
+        let r = m.records[i]
+        if r.validate == source.syntax.NO_TOKEN { continue }
+        let Some(hook) = function_in(m, r.unit, r.validate) else { continue }
+        let at = r.validate - 3
+        let mut seen: List[bool] = ir.empty_list()
+        ir.fill(mut seen, list.len(m.functions), false)
+        walk_hook_fn(m, c, at, int.widen(hook), mut seen)?
+    }
+    Ok(())
+}
+
+fn walk_hook_fn(
+    m: source.syntax.Module,
+    c: Ctx,
+    at: u32,
+    f: u64,
+    mut seen: List[bool],
+) -> Result[(), Refusal] {
+    if f >= list.len(m.functions) || seen[f] { return Ok(()) }
+    seen[f] = true
+    let def = m.functions[f]
+    if def.waits {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a validation hook may not call a waiting function"))
+    }
+    if signature_only(def) { return Ok(()) }
+    walk_hook_expr(m, c, at, def.body, mut seen)
+}
+
+fn walk_hook_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    at: u32,
+    e: source.syntax.ExprId,
+    mut seen: List[bool],
+) -> Result[(), Refusal] {
+    let idx: u64 = int.widen(e.index)
+    if c.kind[idx] == UNIQUE_NEW {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a validation hook may not call unique.new"))
+    }
+    if c.kind[idx] == ISOLATE {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a validation hook may not call isolate"))
+    }
+    if c.kind[idx] == CALL_VALUE {
+        return Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a validation hook may not call a function value"))
+    }
+    match source.syntax.expr(m, e) {
+        Bound(..) | StepBound(..) => {
+            Error(refuse_rule(m, at, "HDATA-VALIDATE-1", "a validation hook may not open a resource bound"))
+        }
+        Closure(body: b, ..) | RegionBlock(body: b, ..) => walk_hook_expr(m, c, at, b, mut seen),
+        Block(stmts: r, tail: tail, ..) => {
+            for i in low(r) .. high(r) {
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => walk_hook_expr(m, c, at, v, mut seen)?,
+                    Assign(target: t, value: v, ..) => {
+                        walk_hook_expr(m, c, at, t, mut seen)?
+                        walk_hook_expr(m, c, at, v, mut seen)?
+                    }
+                }
+            }
+            match tail {
+                Some(x) => walk_hook_expr(m, c, at, x, mut seen),
+                None => Ok(()),
+            }
+        }
+        Unary(operand: x, ..) | Try(value: x, ..) | Moved(operand: x, ..)
+            | Field(base: x, ..) | Ascribe(value: x, ..) | Repeat(value: x, ..)
+            | Entered(body: x, ..) | Explicit(callee: x, ..) => {
+            walk_hook_expr(m, c, at, x, mut seen)
+        }
+        Return(value: Some(x), ..) | Break(value: Some(x), ..) => walk_hook_expr(m, c, at, x, mut seen),
+        Binary(left: l, right: r, ..) | Index(base: l, index: r, ..) | Interval(low: l, high: r, ..) => {
+            walk_hook_expr(m, c, at, l, mut seen)?
+            walk_hook_expr(m, c, at, r, mut seen)
+        }
+        If(condition: cond, yes: yes, no: no, ..) => {
+            walk_hook_expr(m, c, at, cond, mut seen)?
+            walk_hook_expr(m, c, at, yes, mut seen)?
+            match no {
+                Some(b) => walk_hook_expr(m, c, at, b, mut seen),
+                None => Ok(()),
+            }
+        }
+        While(condition: cond, body: body, ..) => {
+            walk_hook_expr(m, c, at, cond, mut seen)?
+            walk_hook_expr(m, c, at, body, mut seen)
+        }
+        Loop(body: body, ..) => walk_hook_expr(m, c, at, body, mut seen),
+        For(iter: it, body: body, ..) => {
+            walk_hook_expr(m, c, at, it, mut seen)?
+            walk_hook_expr(m, c, at, body, mut seen)
+        }
+        Match(subject: subj, arms: arms, ..) => {
+            walk_hook_expr(m, c, at, subj, mut seen)?
+            for i in low(arms) .. high(arms) {
+                if let Some(g) = m.arms[i].guard {
+                    walk_hook_expr(m, c, at, g, mut seen)?
+                }
+                walk_hook_expr(m, c, at, m.arms[i].body, mut seen)?
+            }
+            Ok(())
+        }
+        Call(callee: f, args: args, ..) => {
+            walk_hook_expr(m, c, at, f, mut seen)?
+            for i in low(args) .. high(args) {
+                walk_hook_expr(m, c, at, m.args[i].value, mut seen)?
+            }
+            if c.kind[idx] == FUNCTION {
+                walk_hook_fn(m, c, at, int.widen(c.target[idx]), mut seen)?
+            }
+            Ok(())
+        }
+        Tuple(items: r, ..) | Elements(items: r, ..) | Format(fields: r, ..) => {
+            for i in low(r) .. high(r) {
+                walk_hook_expr(m, c, at, m.args[i].value, mut seen)?
+            }
+            Ok(())
+        }
+        Update(source: s, fields: r, ..) => {
+            walk_hook_expr(m, c, at, s, mut seen)?
+            for i in low(r) .. high(r) {
+                walk_hook_expr(m, c, at, m.args[i].value, mut seen)?
+            }
+            Ok(())
+        }
+        TryMap(value: v, mapper: f, ..) => {
+            walk_hook_expr(m, c, at, v, mut seen)?
+            walk_hook_expr(m, c, at, f, mut seen)
+        }
+        _ => Ok(()),
+    }
+}

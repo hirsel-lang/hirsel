@@ -100,7 +100,7 @@
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 .macro allocate charge, denied, caller=0, zero=1
     add rsi, 15
-    jc \denied
+    jc .Lalloc_ovf\@
     and rsi, -16
     load_state rdi, rdx, rcx, rax
 .Ladmit\@:
@@ -110,6 +110,13 @@
     mov r11, [rdi + 24]
     not r11
     mov [rdi + 2224], \charge
+    mov [rdi + 2232], r11
+    jmp \denied
+.Lalloc_ovf\@:
+    load_state rdi, rdx, rcx, rax
+    mov r11, [rdi + 24]
+    not r11
+    mov qword ptr [rdi + 2224], -1
     mov [rdi + 2232], r11
     jmp \denied
 .Ladmitted\@:
@@ -126,7 +133,7 @@
     cmp r8, rsi
     jae .Lclass\@
     add r8, r8
-    jc \denied
+    jc .Lalloc_ovf\@
     add r9, 1
     jmp .Ldouble\@
 .Lclass\@:
@@ -463,12 +470,14 @@
     mov rdx, [r15 + 16]
     mov r9, r10
     add r9, rbx
-    jc .Ldenied
+    jc .Loverflow
     cmp r9, rdx
     jbe .Lroom
     mov r13, rdx
     add r13, r13
-    jc .Ldenied
+    jnc .Ldoubled
+    mov r13, -1
+.Ldoubled:
     cmp r13, r9
     cmovb r13, r9
     cmp r13, r8
@@ -476,16 +485,16 @@
     # Allocate by stride. Charge round8(capacity * logical width).
     mov rax, r13
     mul r12
-    jo .Ldenied
+    jo .Loverflow
     mov rsi, rax
     mov rax, r10
     mul r12
     mov r12, rax
     mov rax, r13
     mul rcx
-    jo .Ldenied
+    jo .Loverflow
     add rax, 7
-    jc .Ldenied
+    jc .Loverflow
     and rax, -8
     push rbx
     mov rbx, rax
@@ -533,6 +542,13 @@
     mov [r15], r9
     mov [r15 + 16], r13
     jmp .Lextend
+.Loverflow:
+    load_state rdi, rdx, rcx, rax
+    mov r11, [rdi + 24]
+    not r11
+    mov qword ptr [rdi + 2224], -1
+    mov [rdi + 2232], r11
+    jmp .Ldenied
 .Lrestore_denied:
     pop rbx
     jmp .Ldenied

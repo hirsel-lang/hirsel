@@ -758,7 +758,9 @@
     # new_cap = max(max(old_cap * 2, need), minimum)
     mov r11, r10
     add r11, r10
-    jb .Ltlr_ovf
+    jnc .Ltlr_doubled
+    mov r11, -1
+.Ltlr_doubled:
     cmp r11, rax
     jae .Ltlr_c1
     mov r11, rax
@@ -1014,7 +1016,9 @@
 .Ltltr_grow:
     mov r11, r10
     add r11, r10
-    jb .Ltltr_ovf
+    jnc .Ltltr_doubled
+    mov r11, -1
+.Ltltr_doubled:
     cmp r11, rax
     jae .Ltltr_c1
     mov r11, rax
