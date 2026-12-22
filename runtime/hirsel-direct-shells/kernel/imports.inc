@@ -14,7 +14,7 @@ struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length
 extern fn hirsel_core_host_read(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_write(fd: u64, data: u64, n: u64) -> u64 noalloc
 extern fn hirsel_core_host_close(fd: u64) -> u64 noalloc
-extern fn hirsel_core_host_dir_fd(ctx: u64, id: u64, out: u64) -> bool noalloc
+extern fn hirsel_core_host_dir_fd(ctx: u64, form: u64, id: u64, out: u64) -> bool noalloc
 struct DirHandle { key: u64, peer: u64, kind: u64, rights: u64 }
 extern fn hirsel_core_shared_poll(ctx: u64, finish: bool) noalloc
 struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
