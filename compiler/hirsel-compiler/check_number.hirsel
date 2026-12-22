@@ -479,12 +479,15 @@ const CT_MAX_POOL: u64 = 65536
 // The bytes and list items all of a host's snapshots may hold, apart from its pool.
 const CT_MAX_BYTES: u64 = 16777216
 
+const UNKNOWN_CONSTANT: String = "constant needs a value known before run time"
+
 type CtVal: plain + key =
     CtUnit
     | CtBits(u64)
     | CtText
     | CtBuffer(u64)
     | CtList(u64)
+    | CtMap(u64)
     | CtFn(lifted: u32, start: u32, len: u32)
     | CtTag(tag: u32, start: u32, len: u32)
     | CtGroup(start: u32, len: u32)
@@ -686,7 +689,10 @@ fn ct_called(
         && types.element(c.tys, c.types[at]) == Some(types.U8) {
         return GoDone(ct_buffer(mut ev, ir.empty_list()))
     }
+    if kind == ISOLATE { return ct_isolate(m, c, mut ev, e, args) }
+    if kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL { return ct_map_called(m, c, mut ev, e, args) }
     if kind == LIST_NEW && args.len == 0 {
+        if let Some((k, v)) = types.map_parts(c.tys, c.types[at]) { return GoDone(ct_map_new(m, c, mut ev, k, v)) }
         let Some(t) = types.element(c.tys, c.types[at]) else { return GoDone(CtNonConst) }
         let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else { return GoDone(CtNonConst) }
         let s = ct_storage_of(mut ev, 0, size)
@@ -739,7 +745,8 @@ fn ct_admits(kind: u8, i: u64, v: CtVal) -> bool {
     }
     if kind == FAIL || kind == LIST_LEN || kind == LIST_IS_EMPTY || kind == FREEZE_BYTES || kind == SAME_WORDS
         || kind == CLONE || kind == TAG_IS || kind == UNWRAP || (kind == LIST_SLICE || kind == STRING_SLICE) && i == 0
-        || (kind == WORD_LE || kind == WORD_BE || kind == STRING_RESERVE) && i == 0 {
+        || (kind == WORD_LE || kind == WORD_BE || kind == STRING_RESERVE) && i == 0
+        || kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL {
         return true
     }
     match v {
@@ -791,10 +798,13 @@ fn ct_builtin(
         let n = match x {
             CtBuffer(i) => list.len(ev.buffers[i]),
             CtList(i) => list.len(ev.lists[i]),
+            CtMap(i) => ct_map_len(ev, i),
+            CtGroup(len: n, ..) => int.widen(n),
             _ => return CtNonConst,
         }
         return CtOk(CtBits(if kind == LIST_LEN { n } else if n == 0 { 1 } else { 0 }))
     }
+    if kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL { return ct_map_op(m, c, mut ev, target, args, vals) }
     if kind == FREEZE_BYTES || kind == SAME_WORDS {
         return CtOk(x)
     }
@@ -1179,25 +1189,12 @@ fn refuse_run(
     take r
 }
 
-// Charge a returned run of `def` to its package; the first past its budget is refused (MEM-34).
-fn charged(
-    m: source.syntax.Module, mut spent: List[u64], def: source.syntax.Constant, ev: CtEval, b: Comptime,
-) -> Result[(), Refusal] {
-    let p: u64 = int.widen(m.units[int.widen(def.unit)].package)
-    if ev.steps > b.package_steps - spent[p] {
-        let cause = ir.cat3("it exceeds its package's budget (OutOfTime, MEM-34, package_steps=", ir.int_text(b.package_steps), ")")
-        return Error(refuse_run(m, def, ir.empty_list(), cause))
-    }
-    spent[p] += ev.steps
-    Ok(())
-}
-
 // The budget that stopped a run (MEM-34), or None.
 fn ct_spent(ev: CtEval, r: CtStep) -> Option[String] {
     let (kind, name, limit) = match r {
         CtOutOfTime => ("OutOfTime", "steps", ev.limit),
         CtActivations => ("Activations", "activations", ev.activations),
-        CtBytes => ("Capacity", "bytes", ev.bytes),
+        CtBytes if ev.ended => ("Capacity", "bytes", ev.root_bytes),
         _ => return None,
     }
     worklog.alarm(ir.cat2("const.", name))
@@ -1229,43 +1226,54 @@ fn ct_cause(ev: CtEval, r: CtStep) -> Option[String] {
         CtOverflow => Some("Overflow"),
         CtUnwrap => Some("Unwrap"),
         CtBounds => Some("Bounds"),
+        CtBytes => Some("Capacity"),
         _ => None,
     }
 }
 
-// Why the run of constant or assertion `def` that ended with `r` gave no value.
-fn run_refused(m: source.syntax.Module, def: source.syntax.Constant, ev: CtEval, r: CtStep) -> Refusal {
+// Why the run of constant or assertion `def` that ended with `r` gave no value, ending with
+// `suffix`. An initialiser that calls nothing is a manifest one, refused where it stopped.
+fn run_refused(
+    m: source.syntax.Module, def: source.syntax.Constant, ev: CtEval, r: CtStep, calls: bool, suffix: String,
+) -> Refusal {
     if let Some(why) = ct_host(r) {
         return refuse(m, if spelled(m, def.name, "_") { def.name - 1 } else { def.name }, ir.dup(why))
     }
     if !ev.unknown_text {
-        if let Some(cause) = ct_spent(ev, r) { return refuse_run(m, def, ir.dup(ev.trail), cause) }
-        if let Some(cause) = ct_cause(ev, r) {
-            return refuse_run(m, def, ir.dup(ev.trail), ir.cat2("it fails with ", cause))
+        let why = match ct_spent(ev, r) {
+            Some(take cause) => Some(take cause),
+            None => match ct_cause(ev, r) {
+                Some(cause) => Some(ir.cat2("it fails with ", cause)),
+                None => None,
+            },
+        }
+        if let Some(cause) = why {
+            let mut refusal = refuse_run(m, def, ir.dup(ev.trail), ir.cat2(cause, suffix))
+            if !calls && list.len(ev.trail) == 1 {
+                let (_, at) = ev.trail[0]
+                refusal.span = at
+                refusal.detail = detail(Finding(
+                    rule: "LANG-20", at: at, message: ir.dup(refusal.message), declared: None, required: None,
+                    related: ir.empty_list(), shape: None,
+                ))
+            }
+            return refusal
         }
     }
-    refuse(m, def.name, "constant needs a value known before run time")
+    refuse(m, def.name, UNKNOWN_CONSTANT)
 }
 
-// Run assertion `def`, charging its steps to its package's `spent`.
+// Run assertion `def`, charging its steps to its package.
 fn asserted(
-    m: source.syntax.Module,
-    c: Ctx,
-    local_base: List[u32],
-    def: source.syntax.Constant,
-    mut spent: List[u64],
-    b: Comptime,
+    m: source.syntax.Module, c: Ctx, local_base: List[u32], def: source.syntax.Constant, mut plan: CtPlan, b: Comptime,
 ) -> Result[(), Refusal] {
-    let mut ev = evaluator(b)
-    let answer = ct_run(m, c, local_base, mut ev, def.value)
-    match answer {
-        CtOk(_) if !ev.unknown_text => charged(m, mut spent, def, ev, b),
-        other => Error(run_refused(m, def, ev, other)),
-    }
+    let runs = ct_runs(m, c, local_base, plan, b, def.value)
+    if let Some(take r) = runs_refused(m, c, def, plan, runs) { return Error(take r) }
+    charged(m, mut plan, def, runs, b)
 }
 
-// Only word-valued leaves and products have this untagged representation.
-// Never substitute a run-time call or a guessed layout for an unknown value.
+// The words of a value of plain type: each leaf's, a product's parts' in order, and a sum's tag
+// before its payload's. Never substitute a run-time call or a guessed layout for an unknown value.
 // Repeats can share a subtree, so each visit, empty groups included, spends one
 // of the host's `visits`.
 fn ct_words(ev: CtEval, v: CtVal, mut out: List[u64], mut visits: u64) -> CtStep {
@@ -1277,7 +1285,11 @@ fn ct_words(ev: CtEval, v: CtVal, mut out: List[u64], mut visits: u64) -> CtStep
             ir.push(mut out, x)
             CtOk(CtUnit)
         }
-        CtGroup(start: s, len: n) => {
+        CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => {
+            if let CtTag(tag: t, ..) = v {
+                if list.len(out) >= CT_MAX_POOL { return CtHost }
+                ir.push(mut out, int.widen(t))
+            }
             let start: u64 = int.widen(s)
             for i in start .. start + int.widen(n) {
                 let item = ev.pool[i]
@@ -1288,69 +1300,106 @@ fn ct_words(ev: CtEval, v: CtVal, mut out: List[u64], mut visits: u64) -> CtStep
             }
             CtOk(CtUnit)
         }
+        CtUnit => CtOk(CtUnit),
         _ => CtNonConst,
     }
 }
 
-// Run computed constant `k` for its words, charging its steps to its package's `spent`.
-fn computed_words(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    local_base: List[u32],
-    k: u64,
-    mut spent: List[u64],
-    b: Comptime,
-) -> Result[List[u64], Refusal] {
-    let def = m.constants[k]
-    let mut ev = evaluator(b)
-    let answer = ct_run(m, c, local_base, mut ev, def.value)
-    let CtOk(v) = answer else { return Error(run_refused(m, def, ev, answer)) }
-    if !ev.unknown_text {
-        let ty = c.const_ty[k]
-        if types.static_buffer(c.tys, ty) {
-            let CtBuffer(i) = v else {
-                return Error(refuse(m, def.name, "constant needs a value known before run time"))
-            }
-            let capacity = if ty == types.STRING { 0u64 } else { list.len(ev.buffers[i]) }
-            charged(m, mut spent, def, ev, b)?
-            return Ok([store_buffer(m, mut c, def.name, ev.buffers[i], capacity)?])
-        }
-        let mut words: List[u64] = ir.empty_list()
-        let mut visits = 4 * CT_MAX_POOL
-        let walked = ct_words(ev, v, mut words, mut visits)
-        if ct_host(walked) != None { return Error(run_refused(m, def, ev, walked)) }
-        if let CtOk(_) = walked {
-            if list.len(words) > 0 && types.stored_words(m, c.tys, c.field_ty, ty, words) != None {
-                charged(m, mut spent, def, ev, b)?
-                return Ok(take words)
-            }
-        }
-    }
-    Error(refuse(m, def.name, "constant needs a value known before run time"))
+// The words `run` gave constant `k` of plain type `ty`, or a step that says why it has none.
+fn run_words(m: source.syntax.Module, c: Ctx, ty: u32, run: CtRun, mut words: List[u64]) -> CtStep {
+    let CtOk(v) = run.answer else { return run.answer }
+    let mut visits = 4 * CT_MAX_POOL
+    let CtOk(_) = ct_words(run.ev, v, mut words, mut visits) else { return if visits == 0 { CtHost } else { CtNonConst } }
+    if types.stored_words(m, c.tys, c.field_ty, ty, words) == None { CtNonConst } else { CtOk(CtUnit) }
 }
 
-// Manifest inline initializers can contain operations outside the constant
-// evaluator. Only expose a table after checking each logical scalar.
-fn inline_values(m: source.syntax.Module, mut c: Ctx, local_base: List[u32], k: u64) -> Option[List[u64]] {
+// Run computed constant `k` for its words, charging its steps to its package.
+fn computed_words(
+    m: source.syntax.Module, mut c: Ctx, local_base: List[u32], k: u64, mut plan: CtPlan, b: Comptime,
+) -> Result[List[u64], Refusal] {
+    let def = m.constants[k]
+    let runs = ct_runs(m, c, local_base, plan, b, def.value)
+    if let Some(take r) = runs_refused(m, c, def, plan, runs) { return Error(take r) }
+    let run = view runs[built_run(plan, runs)]
     let ty = c.const_ty[k]
-    let (element, count) = types.inline_parts(c.tys, ty)?
-    if !scalar_words(m, c, element) { return None }
-    let mut ev = evaluator(default_comptime())
-    let CtOk(v) = ct_eval(m, c, local_base, mut ev, m.constants[k].value) else { return None }
-    let CtGroup(len: n, ..) = v else { return None }
-    if ev.unknown_text || count != int.widen(n) { return None }
-    let mut bits: List[u64] = ir.empty_list()
-    let mut visits = 4 * CT_MAX_POOL
-    let CtOk(_) = ct_words(ev, v, mut bits, mut visits) else { return None }
-    let _ = types.stored_words(m, c.tys, c.field_ty, ty, bits)?
+    if types.static_buffer(c.tys, ty) {
+        let CtOk(CtBuffer(i)) = run.answer else { return Error(refuse(m, def.name, UNKNOWN_CONSTANT)) }
+        let capacity = if ty == types.STRING { 0u64 } else { list.len(run.ev.buffers[i]) }
+        charged(m, mut plan, def, runs, b)?
+        return Ok([store_buffer(m, mut c, def.name, run.ev.buffers[i], capacity)?])
+    }
+    let mut words: List[u64] = ir.empty_list()
+    match run_words(m, c, ty, run, mut words) {
+        CtOk(_) => {}
+        other => return Error(run_refused(m, def, run.ev, other, true, "")),
+    }
+    charged(m, mut plan, def, runs, b)?
+    Ok(take words)
+}
+
+// The words of `Inline` constant `k`, refused as any constant whose run fails or runs out. An
+// initialiser with an operation this evaluator lacks keeps none, and each use evaluates it.
+fn inline_values(
+    m: source.syntax.Module, mut c: Ctx, local_base: List[u32], k: u64, mut plan: CtPlan, b: Comptime,
+) -> Result[List[u64], Refusal] {
+    let ty = c.const_ty[k]
+    let mut words: List[u64] = ir.empty_list()
+    let Some((element, _)) = types.inline_parts(c.tys, ty) else { return Ok(take words) }
+    if !scalar_words(m, c, element) { return Ok(take words) }
+    let def = m.constants[k]
+    let runs = ct_runs(m, c, local_base, plan, b, def.value)
+    for r in runs {
+        if r.ev.unknown_text { return Ok(take words) }
+        match r.answer {
+            CtNonConst | CtHost | CtDeep => return Ok(take words),
+            _ => {}
+        }
+    }
+    if let Some(take r) = runs_refused(m, c, def, plan, runs) { return Error(take r) }
+    let CtOk(_) = run_words(m, c, ty, runs[built_run(plan, runs)], mut words) else { return Ok(ir.empty_list()) }
     if types.is_integer(element) { ir.map_insert(mut c.inline_types, ir.narrow(k), ty) }
-    Some(take bits)
+    if computes(m, c, def.value) { charged(m, mut plan, def, runs, b)? }
+    Ok(take words)
 }
 
 /// Checked scalar bits in declaration order. No packing or native layout is involved.
 pub fn inline_integers(c: Checked, k: u32) -> Option[View[List[u64]]] in c {
     let Some(_) = ir.map_get(c.inline_types, k) else { return None }
     Some(view c.const_words[int.widen(k)])
+}
+
+/// Whether a read of constant `k`, of type `t`, takes its checked value, so its initializer
+/// never runs again.
+pub fn holds_value(m: source.syntax.Module, c: Checked, k: u32, t: u32) -> bool {
+    let words = view c.const_words[int.widen(k)]
+    if list.is_empty(words) { return false }
+    let mut at = 0u64
+    types.static_buffer(c.tys, t) || worded(m, c, t, words, mut at) && at == list.len(words)
+}
+
+// Whether each leaf of the value of type `t` at `at` is one word of `words`.
+fn worded(m: source.syntax.Module, c: Checked, t: u32, words: List[u64], mut at: u64) -> bool {
+    if t == types.UNIT { return true }
+    if let Some((item, n)) = types.inline_parts(c.tys, t) {
+        for _ in 0u64 .. n {
+            if !worded(m, c, item, words, mut at) { return false }
+        }
+        return true
+    }
+    if scalar(t) {
+        at += 1
+        return at <= list.len(words)
+    }
+    let mut arm = 0u32
+    if !types.is_product(c.tys, t) {
+        if t == types.EXIT || types.tags(m, c.tys, t) == 0 || at >= list.len(words) { return false }
+        arm = ir.narrow(words[at])
+        at += 1
+    }
+    for field in types.payload(m, c.tys, c.field_ty, t, arm) {
+        if !worded(m, c, field, words, mut at) { return false }
+    }
+    true
 }
 
 // Whether an `if` with no expected type checks its `else` branch first: the first branch

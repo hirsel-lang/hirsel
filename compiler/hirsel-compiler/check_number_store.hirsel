@@ -44,7 +44,19 @@ type CtEval {
     depth: u64,
     frame: u64,
     jobs: List[CtJob],
-    ops: List[CtVal]
+    ops: List[CtVal],
+    // The tags `target.os` and `target.arch` have in this run, and whether it read one.
+    os: u32,
+    arch: u32,
+    read_target: bool,
+    // The run's own step and byte limits, and how many scopes with their own are open in it.
+    root_limit: u64,
+    root_bytes: u64,
+    step_scopes: u64,
+    byte_scopes: u64,
+    // The last admission refused, as requested and available, and whether one was the run's own.
+    refused: (u64, u64),
+    ended: bool
 }
 
 fn evaluator(b: Comptime) -> CtEval {
@@ -81,6 +93,15 @@ fn evaluator(b: Comptime) -> CtEval {
         frame: 0,
         jobs: ir.empty_list(),
         ops: ir.empty_list(),
+        os: NONE,
+        arch: NONE,
+        read_target: false,
+        root_limit: b.steps,
+        root_bytes: b.bytes,
+        step_scopes: 0,
+        byte_scopes: 0,
+        refused: (0, 0),
+        ended: false,
     )
 }
 
@@ -135,7 +156,7 @@ fn ct_pool_push(mut ev: CtEval, items: List[CtVal]) -> Option[(u32, u32)] {
 // Whether `v` can reach a byte buffer, so it must be held as a temporary.
 fn ct_holds(v: CtVal) -> bool {
     match v {
-        CtBuffer(_) | CtList(_) | CtGroup(..) | CtTag(..) | CtFn(..) => true,
+        CtBuffer(_) | CtList(_) | CtMap(_) | CtGroup(..) | CtTag(..) | CtFn(..) => true,
         _ => false,
     }
 }
@@ -177,7 +198,7 @@ fn ct_mark(ev: CtEval, v: CtVal, mut live: List[bool], mut seen: List[bool]) {
     while let Some(x) = ir.pop(mut work) {
         match x {
             CtBuffer(i) => { live[ev.store[i]] = true },
-            CtList(i) => {
+            CtList(i) | CtMap(i) => {
                 live[ev.list_store[i]] = true
                 for item in ev.lists[i] {
                     if ct_holds(item) { ir.push(mut work, item) }
@@ -200,7 +221,7 @@ fn ct_reaches_buffer(ev: CtEval, v: CtVal) -> bool {
     let mut work: List[CtVal] = [v]
     while let Some(x) = ir.pop(mut work) {
         match x {
-            CtBuffer(_) | CtList(_) => return true,
+            CtBuffer(_) | CtList(_) | CtMap(_) => return true,
             CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => for k in 0u64 .. int.widen(n) {
                 ir.push(mut work, ev.pool[int.widen(s) + k])
             },
@@ -235,7 +256,16 @@ fn ct_admit(mut ev: CtEval, n: u64) -> bool {
         return true
     }
     ct_sweep(mut ev)
-    n <= ev.bytes && ev.charged <= ev.bytes - n
+    if n <= ev.bytes && ev.charged <= ev.bytes - n { return true }
+    ev.refused = (n, ev.bytes - ev.charged)
+    ev.ended = ev.ended || ev.byte_scopes == 0
+    false
+}
+
+// End storage `s`, refunding a charge the current byte limit holds.
+fn ct_retired(mut ev: CtEval, s: u64) {
+    ev.dead[s] = true
+    if s >= ev.floor_store { ev.charged -= ct_charge(ev.caps[s] * ev.sizes[s]) }
 }
 
 // A snapshot of `data` on storage `s`. The host bounds all snapshots together.
@@ -274,9 +304,10 @@ fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
             let data = ir.dup(ev.buffers[i])
             ct_snapshot(mut ev, take data, s)
         },
-        CtList(i) => {
+        CtList(i) | CtMap(i) => {
             let n = list.len(ev.lists[i])
             let size = ev.sizes[ev.list_store[i]]
+            let map = v == CtMap(i)
             let mut items: List[CtVal] = ir.empty_list()
             for k in 0u64 .. n {
                 let item = ev.lists[i][k]
@@ -285,8 +316,13 @@ fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
                     other => return other,
                 }
             }
-            if !ct_admit(mut ev, ct_charge(n * size)) { return CtBytes }
-            let s = ct_storage_of(mut ev, n, size)
+            let cap = if map { n / 2 } else { n }
+            if !ct_admit(mut ev, ct_charge(cap * size)) { return CtBytes }
+            let s = ct_storage_of(mut ev, cap, size)
+            if map {
+                items[0] = CtBits(0)
+                return ct_map_snapshot(mut ev, take items, s)
+            }
             ct_list_snapshot(mut ev, take items, s)
         },
         CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => {
@@ -411,8 +447,7 @@ fn ct_append(
         let grown = ct_grown(cap, n + extra)
         if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
         s = ct_storage(mut ev, grown)
-        ev.dead[old] = true
-        ev.charged -= ct_charge(cap)
+        ct_retired(mut ev, old)
     }
     let mut next = ir.dup(ev.buffers[i])
     ir.extend(mut next, added)
@@ -433,8 +468,7 @@ fn ct_list_push(mut ev: CtEval, local: u32, i: u64, value: CtVal) -> CtStep {
         let grown = ct_grown(cap, n + 1)
         if !ct_admit(mut ev, ct_charge(grown * size)) { return CtBytes }
         s = ct_storage_of(mut ev, grown, size)
-        ev.dead[old] = true
-        ev.charged -= ct_charge(cap * size)
+        ct_retired(mut ev, old)
     }
     let mut next = ir.dup(ev.lists[i])
     ir.push(mut next, value)
@@ -453,8 +487,7 @@ fn ct_reserve(mut ev: CtEval, local: u32, n: u64) -> CtStep {
     let grown = ct_grown(cap, len + n)
     if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
     let s = ct_storage(mut ev, grown)
-    ev.dead[old] = true
-    ev.charged -= ct_charge(cap)
+    ct_retired(mut ev, old)
     let data = ir.dup(ev.buffers[i])
     let CtOk(v) = ct_snapshot(mut ev, take data, s) else { return CtHost }
     if !ct_set(mut ev, local, v) { return CtNonConst }

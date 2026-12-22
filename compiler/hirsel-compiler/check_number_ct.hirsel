@@ -52,7 +52,7 @@ fn ct_equal(ev: CtEval, a: CtVal, b: CtVal) -> Option[bool] {
             CtBuffer(j) => Some(ev.buffers[i] == ev.buffers[j]),
             _ => None,
         },
-        CtFn(..) => None,
+        CtFn(..) | CtMap(_) => None,
         CtList(i) => match b {
             CtList(j) => {
                 if list.len(ev.lists[i]) != list.len(ev.lists[j]) {
@@ -66,6 +66,7 @@ fn ct_equal(ev: CtEval, a: CtVal, b: CtVal) -> Option[bool] {
                 }
                 Some(true)
             }
+            CtGroup(..) => ct_equal(ev, b, a),
             _ => None,
         },
         CtTag(tag: t1, start: s1, len: l1) => match b {
@@ -105,6 +106,14 @@ fn ct_equal(ev: CtEval, a: CtVal, b: CtVal) -> Option[bool] {
                     if !eq {
                         return Some(false)
                     }
+                }
+                Some(true)
+            }
+            // A list literal is a group.
+            CtList(j) => {
+                if int.widen(l1) != list.len(ev.lists[j]) { return Some(false) }
+                for i in 0u64 .. int.widen(l1) {
+                    if !ct_equal(ev, ev.pool[int.widen(s1) + i], ev.lists[j][i])? { return Some(false) }
                 }
                 Some(true)
             }
@@ -239,4 +248,114 @@ fn ct_word_read(data: Bytes, at: u64, ty: u32, big: bool) -> CtStep {
         x |= byte << 8 * (if big { n - 1 - k } else { k })
     }
     CtOk(CtBits(ct_mask(ty, x)))
+}
+
+// Compare values of type `ty` (MEM-30, SEM-5): the comparison's work, then its result.
+fn ct_compared(
+    m: source.syntax.Module, c: Ctx, mut ev: CtEval, op: u8, ty: u32, a: CtVal, b: CtVal,
+) -> CtStep {
+    let size = types.logical_size(m, c.tys, c.field_ty, ty)
+    let paid = match (a, b) {
+        (CtBuffer(i), CtBuffer(j)) => {
+            let units = list.len(ev.buffers[i]) + list.len(ev.buffers[j])
+            ct_work(mut ev, units, 4096)
+        }
+        (CtBits(_), CtBits(_)) => true,
+        _ => {
+            let Some(own) = size else { return CtNonConst }
+            let mut units = own + 1
+            if let Some(element) = types.element(c.tys, ty) {
+                if element == types.U8 { return CtNonConst }
+                let Some(stride) = types.logical_size(m, c.tys, c.field_ty, element) else { return CtNonConst }
+                units += ct_least(list.len(ct_sequence(ev, a)), list.len(ct_sequence(ev, b))) * (stride + 1)
+            }
+            ct_work(mut ev, units, 32)
+        }
+    }
+    if !paid { return CtOutOfTime }
+    let holds = if op == source.syntax.EQ || op == source.syntax.NE {
+        let Some(eq) = ct_equal(ev, a, b) else { return CtNonConst }
+        eq == (op == source.syntax.EQ)
+    } else {
+        let Some(order) = ct_order(m, c, ev, ty, a, b) else { return CtNonConst }
+        ct_compare(op, types.U64, order, SAME)
+    }
+    CtOk(CtBits(if holds { 1 } else { 0 }))
+}
+
+// How `ct_order` ranks its left value.
+const BEFORE: u64 = 0
+
+const SAME: u64 = 1
+
+const AFTER: u64 = 2
+
+fn ct_rank(ty: u32, a: u64, b: u64) -> u64 {
+    if ct_compare(source.syntax.LT, ty, a, b) { BEFORE } else if a == b { SAME } else { AFTER }
+}
+
+// The order of `a` and `b` of type `ty`: products and sequences by their first difference, and
+// sums by tag, then payload.
+fn ct_order(m: source.syntax.Module, c: Ctx, ev: CtEval, ty: u32, a: CtVal, b: CtVal) -> Option[u64] {
+    match (a, b) {
+        (CtUnit, CtUnit) => Some(SAME),
+        (CtBits(x), CtBits(y)) => if types.is_float(ty) { None } else { Some(ct_rank(ty, x, y)) },
+        (CtBuffer(i), CtBuffer(j)) => {
+            let x = view ev.buffers[i]
+            let y = view ev.buffers[j]
+            for k in 0u64 .. ct_least(list.len(x), list.len(y)) {
+                if x[k] != y[k] { return Some(if x[k] < y[k] { BEFORE } else { AFTER }) }
+            }
+            Some(ct_rank(types.U64, list.len(x), list.len(y)))
+        }
+        (CtList(_) | CtGroup(..), CtList(_) | CtGroup(..)) if types.element(c.tys, ty) != None => {
+            let element = types.element(c.tys, ty)?
+            let x = ct_sequence(ev, a)
+            let y = ct_sequence(ev, b)
+            for k in 0u64 .. ct_least(list.len(x), list.len(y)) {
+                let order = ct_order(m, c, ev, element, x[k], y[k])?
+                if order != SAME { return Some(order) }
+            }
+            Some(ct_rank(types.U64, list.len(x), list.len(y)))
+        }
+        (CtTag(tag: t, start: s, len: n), CtTag(tag: u, start: r, ..)) => {
+            if t != u { return Some(if t < u { BEFORE } else { AFTER }) }
+            ct_order_parts(m, c, ev, types.payload(m, c.tys, c.field_ty, ty, t), s, r, n)
+        }
+        (CtGroup(start: s, len: n), CtGroup(start: r, ..)) => {
+            let mut parts: List[u32] = ir.empty_list()
+            if let Some((element, _)) = types.inline_parts(c.tys, ty) {
+                ir.fill(mut parts, int.widen(n), element)
+            } else {
+                parts = types.payload(m, c.tys, c.field_ty, ty, 0)
+            }
+            ct_order_parts(m, c, ev, parts, s, r, n)
+        }
+        _ => None,
+    }
+}
+
+// The order of the `n` values of types `parts` at `s` and `r` of the pool.
+fn ct_order_parts(
+    m: source.syntax.Module, c: Ctx, ev: CtEval, parts: List[u32], s: u32, r: u32, n: u32,
+) -> Option[u64] {
+    if list.len(parts) != int.widen(n) { return None }
+    for k in 0u64 .. list.len(parts) {
+        let order = ct_order(m, c, ev, parts[k], ev.pool[int.widen(s) + k], ev.pool[int.widen(r) + k])?
+        if order != SAME { return Some(order) }
+    }
+    Some(SAME)
+}
+
+// The items of list `v`, a snapshot or a literal's group.
+fn ct_sequence(ev: CtEval, v: CtVal) -> List[CtVal] {
+    match v {
+        CtList(i) => ir.dup(ev.lists[i]),
+        CtGroup(start: s, len: n) => ir.dup(ir.slice_list(ev.pool, int.widen(s), int.widen(s) + int.widen(n))),
+        _ => ir.empty_list(),
+    }
+}
+
+fn ct_least(a: u64, b: u64) -> u64 {
+    if a < b { a } else { b }
 }

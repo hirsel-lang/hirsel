@@ -102,6 +102,16 @@ const JOB_FIELDS: u8 = 39
 
 const JOB_APPEND: u8 = 40
 
+const JOB_COMPARE: u8 = 41
+
+const JOB_SCOPE: u8 = 42
+
+const JOB_BYTES: u8 = 43
+
+const JOB_STEPS: u8 = 44
+
+const JOB_ISOLATE: u8 = 45
+
 // A group read as a value may outlive the next write to its source. Freeze
 // the pool prefix it sees. Reading through a projection alone creates no alias.
 fn ct_eval(
@@ -185,6 +195,8 @@ fn ct_trail(m: source.syntax.Module, mut ev: CtEval, e: source.syntax.ExprId) {
             ct_hop(m, mut ev, CallSite(1), j.e)
         } else if j.phase == JOB_CONST {
             ct_hop(m, mut ev, ReadSite, j.e)
+        } else if j.phase == JOB_ISOLATE {
+            ct_hop(m, mut ev, CallSite(1), j.e)
         }
     }
 }
@@ -404,6 +416,10 @@ fn ct_start(
         }
         Format(fields: r, ..) => ct_items(m, c, mut ev, e, JOB_FORMAT, r, 0, list.len(ev.ops)),
         Closure(..) => GoDone(ct_closure(c, mut ev, e)),
+        Bound(size: x, ..) | StepBound(size: x, ..) => {
+            ct_job(mut ev, e, JOB_SCOPE, 0, 0, 0, CtUnit)
+            GoEval(x)
+        }
         _ => GoDone(CtNonConst),
     }
 }
@@ -437,7 +453,11 @@ fn ct_const(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Ex
         return GoDone(CtDeep)
     }
     let k: u64 = int.widen(c.target[at])
-    if m.constants[k].value.index == source.syntax.NO_BODY { return GoDone(CtNonConst) }
+    if target_constant(m, m.constants[k]) {
+        ev.read_target = true
+        let tag = if spelled(m, m.constants[k].name, "os") { ev.os } else { ev.arch }
+        return GoDone(if tag == NONE { CtNonConst } else { CtOk(CtTag(tag: tag, start: 0, len: 0)) })
+    }
     for r in 0u64 .. list.len(ev.read_consts) {
         if ev.read_consts[r] == k {
             let v = ev.read_vals[r]
@@ -454,9 +474,13 @@ fn ct_const(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.Ex
     ev.frame = list.len(ev.locals)
     ev.depth += 1
     let (fl, fh, fs, charged) = ct_run_begin(mut ev)
-    for w in [fl, fh, fs, charged] {
+    for w in [fl, fh, fs, charged, ev.limit, ev.bytes, ev.step_scopes, ev.byte_scopes] {
         ir.push(mut ev.ops, CtBits(w))
     }
+    ev.limit = ev.root_limit
+    ev.bytes = ev.root_bytes
+    ev.step_scopes = 0
+    ev.byte_scopes = 0
     ct_job(mut ev, e, JOB_CONST, k, base, 0, CtUnit)
     if c.const_state[k] == DEFERRED {
         match ct_enter(mut ev) {
@@ -478,6 +502,11 @@ fn ct_const_end(mut ev: CtEval, k: u64, base: u64, r: CtStep) -> CtGo {
     ev.frame = ct_word(ev, base)
     let floors = (ct_word(ev, base + 3), ct_word(ev, base + 4), ct_word(ev, base + 5), ct_word(ev, base + 6))
     ct_run_end(mut ev, floors, r)
+    ev.limit = ct_word(ev, base + 7)
+    ev.bytes = ct_word(ev, base + 8)
+    ev.step_scopes = ct_word(ev, base + 9)
+    ev.byte_scopes = ct_word(ev, base + 10)
+    if ct_stopped(r) { ev.ended = true }
     if let CtOk(v) = r {
         ir.push(mut ev.read_consts, k)
         ir.push(mut ev.read_vals, v)
@@ -486,30 +515,16 @@ fn ct_const_end(mut ev: CtEval, k: u64, base: u64, r: CtStep) -> CtGo {
     ct_drop(mut ev, base, r)
 }
 
-// An operator over two evaluated operands.
-fn ct_binary(mut ev: CtEval, op: u8, ty: u32, lty: u32, vl: CtVal, vr: CtVal) -> CtStep {
+// An operator over two evaluated words.
+fn ct_binary(op: u8, ty: u32, lty: u32, vl: CtVal, vr: CtVal) -> CtStep {
     let order = op >= source.syntax.LT && op <= source.syntax.GE
-    let equal = op == source.syntax.EQ || op == source.syntax.NE
-    if equal {
-        if let CtBuffer(i) = vl {
-            if let CtBuffer(j) = vr {
-                let units = list.len(ev.buffers[i]) + list.len(ev.buffers[j])
-                if !ct_work(mut ev, units, 4096) { return CtOutOfTime }
-            }
-        }
-        let Some(eq) = ct_equal(ev, vl, vr) else {
-            return CtNonConst
-        }
-        let holds = if op == source.syntax.EQ { eq } else { !eq }
-        return CtOk(CtBits(if holds { 1 } else { 0 }))
-    }
     let CtBits(a) = vl else {
         return CtNonConst
     }
     let CtBits(b) = vr else {
         return CtNonConst
     }
-    if order {
+    if order || op == source.syntax.EQ || op == source.syntax.NE {
         let holds = if types.is_float(lty) {
             float_order(op, float_width(lty), a, b)
         } else {
@@ -817,6 +832,7 @@ fn ct_item_step(
         CtGroup(len: n, ..) => int.widen(n),
         CtBuffer(k) => list.len(ev.buffers[k]),
         CtList(k) => list.len(ev.lists[k]),
+        CtMap(k) => ct_map_len(ev, k),
         _ => return GoDone(CtNonConst),
     }
     if i >= len {
@@ -826,6 +842,10 @@ fn ct_item_step(
         CtGroup(start: s, ..) => ev.pool[int.widen(s) + i],
         CtBuffer(k) => CtBits(int.widen(ev.buffers[k][i])),
         CtList(k) => ev.lists[k][i],
+        CtMap(k) => match ct_map_entry(mut ev, k, i) {
+            Some(entry) => entry,
+            None => return GoDone(CtHost),
+        },
         _ => CtUnit,
     }
     if !ct_match_pat(m, c, mut ev, pt, item) {
@@ -961,12 +981,16 @@ fn ct_flow(m: source.syntax.Module, mut ev: CtEval, j: CtJob, r: CtStep) -> CtGo
     }
     if p == JOB_LEFT {
         let Binary(right: rx, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
-        ct_job(mut ev, e, JOB_RIGHT, j.i, j.a, 0, v)
+        let scalar = match v {
+            CtBits(_) => true,
+            _ => false,
+        }
+        ct_job(mut ev, e, if scalar { JOB_RIGHT } else { JOB_COMPARE }, j.i, j.a, 0, v)
         return GoEval(rx)
     }
     if p == JOB_RIGHT {
         let Binary(op: op, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
-        return GoDone(ct_binary(mut ev, op, ir.narrow(j.i), ir.narrow(j.a), j.v, v))
+        return GoDone(ct_binary(op, ir.narrow(j.i), ir.narrow(j.a), j.v, v))
     }
     if p == JOB_INDEX_BASE {
         let Index(index: ix, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
@@ -1061,6 +1085,8 @@ fn ct_resume(
     if p == JOB_CALL {
         return ct_returned(m, c, local_base, mut ev, j, r)
     }
+    if p == JOB_BYTES || p == JOB_STEPS { return ct_scoped(mut ev, j, r) }
+    if p == JOB_ISOLATE { return ct_isolated(mut ev, j, r) }
     if p == JOB_FOR_RANGE || p == JOB_FOR_ITEM {
         return match r {
             CtOk(_) | CtContinue => {
@@ -1157,6 +1183,11 @@ fn ct_resume(
         ct_release(mut ev, j.a)
         return ct_stmts(m, c, mut ev, e, j.i + 1, j.a)
     }
+    if p == JOB_COMPARE {
+        let Binary(op: op, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
+        if op < source.syntax.LT && op != source.syntax.EQ && op != source.syntax.NE { return GoDone(CtNonConst) }
+        return GoDone(ct_compared(m, c, mut ev, op, ir.narrow(j.a), j.v, v))
+    }
     if p == JOB_FOR_ITER {
         return ct_item_step(m, c, mut ev, e, v, 0)
     }
@@ -1184,6 +1215,7 @@ fn ct_resume(
         return GoDone(ct_append(m, c, mut ev, args, c.kind[at] == LIST_PUSH, v))
     }
     let CtBits(x) = v else { return GoDone(CtNonConst) }
+    if p == JOB_SCOPE { return ct_scope(m, mut ev, e, x) }
     if p == JOB_LOOP_LIMIT {
         return ct_loop_enter(m, c, mut ev, e, 0, CtBits(x))
     }
