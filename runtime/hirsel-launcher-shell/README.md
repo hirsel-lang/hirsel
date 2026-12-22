@@ -249,6 +249,17 @@ A test with a report control may write only beneath its private directory. Landl
 refuses writes through any other directory grant. A launch without the prefix may
 write only in its report directory.
 
+## A test's `places` service on Linux
+
+`issue_piped` (slot 16) with flag 16 starts the pinned `places_harness` in the private directory
+that its two identity words name, with its configuration on stdin. It returns when the harness
+listens. It refuses a harness that does not listen within 30 seconds, and stops it.
+
+The test control `HIRSEL_PLACES=<directory>` names that directory relative to the launcher's
+cwd. The launcher requires the directory's owner and mode 0700, connects to its `places.sock`
+and checks the peer's user. The test gets the stream as `HIRSEL_PLACES=<fd>:1`. This control
+joins any other. Darwin refuses both.
+
 ## `hirsel run` sessions
 
 `hirsel run` prefixes its launch with one argument of one byte, which never enters guest

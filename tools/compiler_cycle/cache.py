@@ -286,7 +286,7 @@ def build_place_client(cli: Path, root: Path = ROOT, *, arm64_shell: Path | None
 
 
 def build_host_images(cli: Path, out: Path, root: Path = ROOT) -> Path:
-    """Build the Linux x86-64 HOST_IMAGES that `hirsel host` and `hirsel store` start with the kit of `cli` below `out`.
+    """Build the Linux x86-64 HOST_IMAGES that `hirsel host`, `hirsel store` and `hirsel test` start with the kit of `cli` below `out`.
 
     Return their directory. The user cache keeps them by `cli`, their names, their sources and the peers they may reach."""
     h = hashlib.sha256(b"hirsel.host.images.v1\0")
@@ -361,7 +361,7 @@ SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-mach
 SHELL_INPUTS = "shell.inputs.json"
 
 # The serving helpers a staged kit pins, and every source they are built from. A release pins them all.
-HOST_IMAGES = ("host-run", "platform_main", "store_desk")
+HOST_IMAGES = ("host-run", "platform_main", "store_desk", "places_harness")
 HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
                     "tools/self-hosting/build_helpers.sh")
 

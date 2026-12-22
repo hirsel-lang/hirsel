@@ -5373,7 +5373,7 @@ and needs no supervisor. `--set` refuses `host.registry.check` fields for a test
 **The `places` service.** The launcher gives each execution that needs the service its own
 stream, at descriptor 8 of a Process child or with the packed execution's start to its pack
 host, and relays requests to the platform host (RUNNER-SPEC §14.5 "The places relay").
-Manager operations address classes of the holder's root. A class child with
+Each `Places` parameter names its own configuration and its own set of Places. A Place with
 `Seed` reads its own seed at startup. A serving execution keeps the stream for an installed
 `places.Ref[A, R]` or delegated `Places` grant, including when it declares no `Seed`.
 The host resolves those calls from the accepted serving execution and its slot assignment
@@ -5381,26 +5381,29 @@ The host resolves those calls from the accepted serving execution and its slot a
 Seed grant for opcode `04`. Recording an execution with a `Places` or `Ref` grant is
 refused at startup. A describe or preview child binds no grant and gets no stream.
 `hirsel dev` and `hirsel test` supply the installation's `places_harness` helper. It keeps
-classes and their children in memory with the platform host's catalog code. Each test
-with a `Places` or `places.Seed` parameter gets its own harness,
-so a test never sees another test's Places. `hirsel dev` starts a harness the first time
-an image needs one. Each start of the program gets a new stream to it, so the session's
-Places outlive a restart. The class of a request is the program's `Places` parameter at
-its position, approved at its first request. The harness registers each Place and never
-starts it. Its `Reach.base` is the Place's Front route alone.
+Places in memory with the platform host's catalog code. `hirsel test` starts one harness for
+each launch of a test with a `Places` parameter, in a private directory beside the test's own,
+and stops it when the test ends, so a test never sees another test's Places. The test's stream
+arrives as `HIRSEL_PLACES=<fd>:1`, where 1 is the harness's only namespace generation. An
+installation without the pinned helper refuses such a test. `hirsel dev` starts a harness the
+first time an image needs one. Each start of the program gets a new stream to it, so the
+session's Places outlive a restart. A request's configuration is the program's `Places`
+parameter at its position. The harness accepts only `Packed` Places. It registers each Place
+and never starts it, so a call or link to one answers `Unavailable`. Its `Reach.base` is the
+Place's Front route alone.
 
-A run that declares a `places.Seed` is a child of the harness's class `seed`. A test can
+A dev session that declares a `places.Seed` is a Place of the harness's configuration `seed`. A test can
 choose its application key and seed bytes in its named `TestRun` in `hirsel.hdata`, for
 example `place_seed: Some(PlaceSeed(key: b"repo", body: b"seed"))`. Both byte strings
 are empty when the field is omitted and in dev sessions. `hirsel test` starts no harness for
 a `Seed`. It derives the birth that `places.seed_place` returns from the declared key, so equal
 keys name one birth, and a test that calls it without a `place_seed` fails. At the first seed request the
-harness registers the child with the catalog's `ensure`. Every start reads that row.
-Classes default to `Code::Pinned` in the harness (`publish` answers
-`Denied("the class pins its code")`, and `upgrade` answers
-`Denied`). A named `TestRun` can select `Code::Published` for specific `Places` parameters
-with `open_places: Some(["apps"])`. Those classes support `publish` and
-`upgrade` against the harness catalog with an empty grant ceiling. A test with a `Cred`
+harness registers the Place with the catalog's `ensure`. Every start reads that row.
+Each `Places` parameter pins its code in the harness by default: `publish` answers
+`Denied("the Places configuration pins its code")`, and `upgrade` answers `Denied`. A named
+`TestRun` can open specific parameters with `open_places: Some(["apps"])`. Those accept
+`publish` for a tree that holds `hirsel.lock` and requests no grants. The harness names the
+template by the tree's hash and does not compile it. A test with a `Cred`
 parameter whose grant source is `sealed:<name>` can supply its fixture JSON file in its
 named `TestRun` with `sealed_creds: Some([("credential",
 "fixtures/cred.json")])`; the test runner delivers each fixture over `HIRSEL_SECRET_RIGHTS`

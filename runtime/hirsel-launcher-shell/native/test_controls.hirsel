@@ -53,6 +53,9 @@ const ctl_sim_capture: Inline[
     4,
 ] = [0x545f4c4553524948, 0x5f4d49535f545345, 0x3d45525554504143, 0x0]
 
+// HIRSEL_PLACES=, whose value names the harness's directory
+const ctl_places: Inline[u64, 2] = [0x505f4c4553524948, 0x3d534543414c]
+
 // HIRSEL_TEST_REACTOR_MODE_V1=
 const ctl_reactor_mode: Inline[
     u64,
@@ -99,6 +102,8 @@ fn control_key(p: u64, n: u64) -> u64 noalloc {
         1024
     } else if n == 30 && same(p, rt.global(ctl_reactor_report), n) {
         2048
+    } else if n == 14 && same(p, rt.global(ctl_places), n) {
+        8192
     } else {
         0
     }
@@ -270,7 +275,9 @@ fn control_report(p: u64, n: u64, dir: u64) -> bool noalloc {
 
 @private_kernel
 fn control_value(key: u64, p: u64, n: u64, dir: u64, seeds: u64) -> bool noalloc {
-    if key == 4096 {
+    if key == 8192 {
+        n > 13 && n < 80
+    } else if key == 4096 {
         control_number(p, n, 10, rt.stack_alloc(8, 8))
     } else if key == 1024 {
         (n == 1 && rt.load8(p) == 50)
@@ -295,7 +302,7 @@ fn control_value(key: u64, p: u64, n: u64, dir: u64, seeds: u64) -> bool noalloc
 }
 
 // Plan words are count, optional report directory fd with any private working
-// directory fd in its high half, and up to six envp pointers.
+// directory fd in its high half, up to six envp pointers, and the places stream.
 // The envp bound also reserves resolver, rights and a terminating null.
 // The caller keeps all borrowed argument bytes live through spawn.
 @private_kernel
@@ -305,12 +312,26 @@ fn copy_test_controls(dst: u64, plan: u64) noalloc {
     }
 }
 
+// HIRSEL_PLACES=<fd>:1. A harness names its only generation 1.
+@private_kernel
+fn places_entry(dst: u64, fd: u64) noalloc {
+    rt.copy(dst, rt.global(ctl_places), 14)
+    decimal(dst + 14, fd)
+    let mut p = dst + 14
+    while rt.load8(p) != 0 {
+        p = p + 1
+    }
+    rt.store8(p, 58)
+    rt.store8(p + 1, 49)
+    rt.store8(p + 2, 0)
+}
+
 @private_kernel
 fn controlled_test(out: u64, exe: u64, cwd: u64, args: u64, extra: u64) -> Reply noalloc {
     // Two empty spans introduce the runner's private cwd, outside guest argv
     // and envp. Keep the directory pinned only through the spawn.
     if count(args) < 4 || count(rt.load64(ptr(args) + 8)) != 0 {
-        test_controls(out, exe, cwd, args, extra, 0)
+        test_controls(out, exe, cwd, args, extra, 0, cwd)
     } else {
         let name = rt.load64(ptr(args) + 16)
         let path_buf = rt.stack_alloc(80, 8)
@@ -329,7 +350,7 @@ fn controlled_test(out: u64, exe: u64, cwd: u64, args: u64, extra: u64) -> Reply
             let reply = if fd < 3 || facts(fd, s) != 0 || !owned(s) || mode(s) != 0x41c0 {
                 refused(out)
             } else if count(rt.load64(ptr(args) + 24)) == 0 {
-                test_controls(out, exe, fd, rt.ptr(rest), extra, fd)
+                test_controls(out, exe, fd, rt.ptr(rest), extra, fd, cwd)
             } else {
                 spawn(out, exe, fd, rt.ptr(rest), 0, 2, 0, extra)
             }
@@ -347,8 +368,12 @@ fn test_controls(
     args: u64,
     extra: u64,
     private: u64,
+    base: u64,
 ) -> Reply noalloc {
-    let plan = rt.stack_alloc(64, 8)
+    let plan = rt.stack_alloc(72, 8)
+    let entry = rt.stack_alloc(40, 8)
+    let mut harness = 0
+    let mut harness_len = 0
     let dir = rt.stack_alloc(48, 8)
     let seeds = rt.stack_alloc(16, 8)
     let mut mask = 0
@@ -375,14 +400,20 @@ fn test_controls(
                 && control_value(key, p + j + 1, n - j - 2, dir, seeds)
             mask = mask | key
             rt.store64(plan + 8 + 8 * i, p)
+            if key == 8192 {
+                harness = p + j + 1
+                harness_len = n - j - 2
+                rt.store64(plan + 8 + 8 * i, entry)
+            }
         }
         i = i + 1
     }
     // Require a sweep pair, a reactor pair or simulation controls. A replay
     // may only add a matching seed, horizon and capture destination.
+    let served = (mask & 8192) != 0
+    ok = ok && mask != 0 && i + 1 < count(args)
+    mask = mask & 8191
     ok = ok
-        && mask != 0
-        && i + 1 < count(args)
         && (mask == 3 || mask == 12 || mask == 3072 || (mask & 3087) == 0)
         && (
             (mask & 256) == 0
@@ -396,10 +427,22 @@ fn test_controls(
     } else {
         0
     }
-    if !ok || failed(fd) {
+    let stream = if ok && !failed(fd) && served {
+        places_stream(base, harness, harness_len)
+    } else {
+        0
+    }
+    if !ok || failed(fd) || failed(stream) {
+        if fd != 0 && !failed(fd) {
+            close_fd(fd)
+        }
         refused(out)
     } else {
         rt.store64(plan, i - 1)
+        rt.store64(plan + 64, stream)
+        if served {
+            places_entry(entry, stream)
+        }
         rt.store64(
             plan + 8,
             if fd == 0 {
@@ -411,6 +454,9 @@ fn test_controls(
         let r = spawn_mode(out, exe, cwd, args, i + 1, 2, plan, extra, 4)
         if fd != 0 {
             close_fd(fd)
+        }
+        if served {
+            close_fd(stream)
         }
         r
     }
