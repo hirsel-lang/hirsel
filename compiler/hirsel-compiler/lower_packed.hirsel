@@ -29,6 +29,7 @@ type Pk {
     // The block and instruction defining each word, a parameter's being PR_NONE.
     block: List[u64],
     at: List[u64],
+    uses: List[u64],
     // Twice the wide value each word is part of, plus one for its high word.
     half: List[u64],
     // The wide value that holds two words.
@@ -53,13 +54,41 @@ pkg fn whole_vectors(b: ir.Body) -> Option[ir.Body] {
         }
     }
     if !any {
-        return None
+        let mut reads = 0u64
+        let mut zero = false
+        let mut two_stores = false
+        for blk in b.blocks {
+            let mut stores = 0u64
+            for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+                match b.insts[k] {
+                    ir.Read(..) => {
+                        reads += 1
+                    }
+                    ir.Const(bits: 0, ..) => {
+                        zero = true
+                    }
+                    ir.Store(..) => {
+                        stores += 1
+                        if stores >= 2 {
+                            two_stores = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !two_stores || (reads < 2 && !zero) {
+            return None
+        }
     }
     let mut w = ir.dup(b)
     let mut p = pk_facts(b)?
     pk_params(b, mut p)
     for t in clone(p.flow.order) {
         pk_block(b, mut w, mut p, t)
+    }
+    if !any && list.is_empty(p.wide_block) {
+        return None
     }
     pk_build(b, mut w, p)
     pk_canonical(mut w)
@@ -77,6 +106,8 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
     let mut block: List[u64] = ir.empty_list()
     ir.fill(mut block, ir.names(b), PR_NONE)
     let mut at = clone(block)
+    let mut use_count: List[u64] = ir.empty_list()
+    ir.fill(mut use_count, ir.names(b), 0)
     let mut half: List[u64] = ir.empty_list()
     ir.fill(mut half, names, PR_NONE)
     let mut uses: List[u64] = ir.empty_list()
@@ -91,6 +122,9 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
             ir.clear(mut uses)
             ir.clear(mut defs)
             ir.operands(b, b.insts[k], mut uses, mut defs)
+            for u in uses {
+                use_count[u] += 1
+            }
             for d in defs {
                 block[d] = t
                 at[d] = k
@@ -99,6 +133,11 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
             if let ir.Const(result: r, bits: bits) = b.insts[k] {
                 consts[ir.value_name(r)] = Some(bits)
             }
+        }
+        ir.clear(mut uses)
+        ir.terminator_uses(b, t, mut uses)
+        for u in uses {
+            use_count[u] += 1
         }
     }
     if !pr_single(b, take all) {
@@ -127,6 +166,7 @@ fn pk_facts(b: ir.Body) -> Option[Pk] {
         consts: take consts,
         block: take block,
         at: take at,
+        uses: take use_count,
         half: take half,
         pairs: map.new(),
         made: map.new(),
@@ -725,6 +765,88 @@ fn pk_swap(b: ir.Body, mut w: ir.Body, mut p: Pk, v: ir.ValueId, t: u64) -> ir.V
     pk_value(pk_use(b, mut w, mut p, ir.value_name(v), t), false)
 }
 
+// Two neighbouring words copied directly into a neighbouring store pair without a vector op,
+// or two zero words stored into a ValueBase buffer inside a loop.
+fn pk_copy_load(
+    b: ir.Body,
+    mut w: ir.Body,
+    mut p: Pk,
+    lo: u64,
+    hi: u64,
+    t: u64,
+    k0: u64,
+    base: ir.AddressId,
+) -> Option[u64] {
+    if p.depth[t] > 0
+        && lo < list.len(p.consts)
+        && hi < list.len(p.consts)
+        && p.consts[lo] == Some(0)
+        && p.consts[hi] == Some(0) {
+        if let ir.ValueBase(_) = b.addresses[int.widen(base.id)].base {
+            return Some(pk_bits(b, mut w, mut p, 0, 0, t))
+        }
+    }
+    if lo == hi
+        || lo >= list.len(p.uses)
+        || hi >= list.len(p.uses)
+        || p.uses[lo] != 1
+        || p.uses[hi] != 1
+        || p.half[lo] != PR_NONE
+        || p.half[hi] != PR_NONE {
+        return None
+    }
+    let (k_lo, k_hi) = (p.at[lo], p.at[hi])
+    if k_lo == PR_NONE || k_hi == PR_NONE || p.block[lo] != p.block[hi] {
+        return None
+    }
+    let t_def = p.block[lo]
+    let last = if k_lo > k_hi {
+        k_lo
+    } else {
+        k_hi
+    }
+    if !pk_short_live(b, p, t_def, last, t, k0) {
+        return None
+    }
+    pk_load(b, mut w, mut p, lo, hi)
+}
+
+fn pk_no_call(b: ir.Body, from: u64, to: u64) -> bool {
+    for k in from .. to {
+        if let ir.Call(..) = b.insts[k] && machine.pack_call(b, k) == None {
+            return false
+        }
+    }
+    true
+}
+
+fn pk_short_live(b: ir.Body, p: Pk, t_def: u64, last: u64, t: u64, k0: u64) -> bool {
+    if t_def == t {
+        return last < k0 && pk_no_call(b, last + 1, k0)
+    }
+    if p.depth[t_def] != p.depth[t] {
+        return false
+    }
+    if !pk_no_call(b, int.widen(b.blocks[t].insts.start), k0) {
+        return false
+    }
+    let mut cur = t
+    for _ in 0u64 .. 4 {
+        if list.len(p.flow.preds[cur]) != 1 {
+            return false
+        }
+        cur = p.flow.preds[cur][0]
+        if cur == t_def {
+            return pk_no_call(b, last + 1, ir.end(b.blocks[t_def].insts))
+        }
+        let r = b.blocks[cur].insts
+        if !pk_no_call(b, int.widen(r.start), ir.end(r)) {
+            return false
+        }
+    }
+    false
+}
+
 fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
     let r = b.blocks[t].insts
     let mut stored: Option[(u64, ir.AddressId, u64)] = None
@@ -744,17 +866,23 @@ fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
                     (word, v0)
                 }
                 let beside = low || pk_beside(b, p, a, a0)
-                if let Some(x) = ir.map_get(p.pairs, pair) && beside {
+                if beside {
                     let base = if low {
                         a0
                     } else {
                         a
                     }
-                    let at = pk_address(b, mut w, mut p, base, t, (t, k))
-                    p.out[k0] = None
-                    p.out[k] = Some(ir.Store(address: at, value: pk_value(x, true)))
-                    stored = None
-                    continue
+                    let wide = match ir.map_get(p.pairs, pair) {
+                        Some(x) => Some(x),
+                        None => pk_copy_load(b, mut w, mut p, pair.0, pair.1, t, k0, base),
+                    }
+                    if let Some(x) = wide {
+                        let at = pk_address(b, mut w, mut p, base, t, (t, k))
+                        p.out[k0] = None
+                        p.out[k] = Some(ir.Store(address: at, value: pk_value(x, true)))
+                        stored = None
+                        continue
+                    }
                 }
             }
             stored = Some((k, a, word))

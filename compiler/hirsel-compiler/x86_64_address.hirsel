@@ -15,6 +15,36 @@ fn sum_regs(x: machine.Sum) -> u64 {
     }
 }
 
+fn load_at_op(
+    mut a: Asm,
+    d: u8,
+    x: machine.Sum,
+    w: u8,
+    signed: bool,
+) -> Result[(), EncodeFault] {
+    if w == 16 {
+        return sum_op(mut a, (false, false, [0x0Fu8, 0x10u8]), d - 16, x)
+    }
+    let form: (bool, bool, Bytes) = if w == 8 {
+        (false, true, [0x8Bu8])
+    } else {
+        narrow_form(machine.LoadNarrow(dst: d, width: w, signed: signed))
+    }
+    sum_op(mut a, form, d, x)
+}
+
+fn store_at_op(mut a: Asm, s: u8, x: machine.Sum, w: u8) -> Result[(), EncodeFault] {
+    if w == 16 {
+        return sum_op(mut a, (false, false, [0x0Fu8, 0x11u8]), s - 16, x)
+    }
+    let form: (bool, bool, Bytes) = if w == 8 {
+        (false, true, [0x89u8])
+    } else {
+        narrow_form(machine.StoreNarrow(src: s, width: w))
+    }
+    sum_op(mut a, form, s, x)
+}
+
 // `form` with its register operand `reg` and the memory operand `[x]`.
 fn sum_op(
     mut a: Asm,
@@ -22,7 +52,13 @@ fn sum_op(
     reg: u8,
     x: machine.Sum,
 ) -> Result[(), EncodeFault] {
+    let is_xmm = list.len(form.2) == 2
+        && form.2[0] == 0x0F
+        && (form.2[1] == 0x10 || form.2[1] == 0x11)
     if x.index == machine.NO_REG && x.offset >= 0 {
+        if is_xmm {
+            return xmm_field_op(mut a, form.2[1], reg, x.base, int.truncate(x.offset))
+        }
         return mem_op(mut a, form, reg, x.base, int.truncate(x.offset))
     }
     let bare = x.base == machine.NO_REG
@@ -48,7 +84,10 @@ fn sum_op(
     } else {
         0
     }
-    byte(mut a, rex(form.1, reg, base) | high)?
+    let prefix = rex(form.1, reg, base) | high
+    if !is_xmm || prefix != 0x40 {
+        byte(mut a, prefix)?
+    }
     for c in form.2 {
         byte(mut a, c)?
     }
@@ -90,7 +129,15 @@ fn joined_sum(x: machine.Sum, y: machine.Sum) -> Option[machine.Sum] {
         if out.base == machine.NO_REG {
             out.base = y.base
         } else if out.index == machine.NO_REG {
-            out.index = y.base
+            if y.base == machine.RSP {
+                if out.base == machine.RSP {
+                    return None
+                }
+                out.index = out.base
+                out.base = y.base
+            } else {
+                out.index = y.base
+            }
             out.shift = 0
         } else {
             return None
@@ -140,12 +187,30 @@ fn sum_after(forms: List[machine.Sum], o: machine.Op) -> Option[(u8, machine.Sum
             Some((d, shifted(forms[int.widen(d)], -int.widen(n))?))
         }
         machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) if n <= 3 => {
-            let from = source(forms, d)
             let x = forms[int.widen(d)]
-            if x.base != from || x.index != machine.NO_REG || x.offset != 0 {
-                return None
+            let scale: i64 = 1i64 << int.widen(n)
+            let off: i32 = int.try_narrow(int.widen::[i32, i64](x.offset) * scale)?
+            if x.base != machine.NO_REG && x.index == machine.NO_REG && x.base != machine.RSP {
+                if n == 0 {
+                    return Some((d, x))
+                }
+                return Some((
+                    d,
+                    machine.Sum(base: machine.NO_REG, index: x.base, shift: n, offset: off),
+                ))
             }
-            Some((d, machine.Sum(base: machine.NO_REG, index: from, shift: n, offset: 0)))
+            if x.base == machine.NO_REG && x.index != machine.NO_REG && x.shift + n <= 3 {
+                return Some((
+                    d,
+                    machine.Sum(
+                        base: machine.NO_REG,
+                        index: x.index,
+                        shift: x.shift + n,
+                        offset: off,
+                    ),
+                ))
+            }
+            None
         }
         machine.Address(dst: d, at: x) => Some((d, x)),
         _ => None,
@@ -190,15 +255,17 @@ fn read_sources(forms: List[machine.Sum], o: machine.Op) -> machine.Op {
     }
 }
 
-// The word access at op `j` through the address `x`.
+// The word or vector access at op `j` through the address `x`.
 fn access_at(o: machine.Op, x: machine.Sum) -> Option[machine.Op] {
     match o {
         machine.Load(dst: d) => Some(machine.LoadAt(dst: d, at: x, width: 8, signed: false)),
         machine.LoadNarrow(dst: d, width: w, signed: s) => {
             Some(machine.LoadAt(dst: d, at: x, width: w, signed: s))
         }
+        machine.LoadPack(dst: d) => Some(machine.LoadAt(dst: d, at: x, width: 16, signed: false)),
         machine.Store(src: s) => Some(machine.StoreAt(src: s, at: x, width: 8)),
         machine.StoreNarrow(src: s, width: w) => Some(machine.StoreAt(src: s, at: x, width: w)),
+        machine.StorePack(src: s) => Some(machine.StoreAt(src: s, at: x, width: 16)),
         _ => None,
     }
 }
@@ -218,8 +285,38 @@ fn accesses(ops: List[machine.Op], at: u64) -> bool {
     }
 }
 
-// A register sum at op `j`, or one whose index op `j` first scales in place, that only the
-// access after it uses, as that access and its place.
+fn chain_op(o: machine.Op) -> Option[u8] {
+    match o {
+        machine.Arith(op: machine.Add, dst: d, src: s) if d != s => Some(d),
+        machine.ArithImm(op: machine.Add | machine.Sub, dst: d, ..) => Some(d),
+        machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) if n >= 1 && n <= 3 => Some(d),
+        _ => None,
+    }
+}
+
+fn safe_intervening(o: machine.Op) -> bool {
+    match o {
+        machine.Move(..)
+            | machine.Imm(..)
+            | machine.Extend(..)
+            | machine.Address(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.ArithSlot(..)
+            | machine.ShiftImm(..)
+            | machine.LoadAt(..)
+            | machine.StoreAt(..)
+            | machine.MovePack(..)
+            | machine.Float(..)
+            | machine.Pack(..) => true,
+        machine.Lea(dst: r, ..) => r != machine.R10,
+        _ => false,
+    }
+}
+
+// An in-place register address chain beginning at op `j` (possibly crossing safe unrelated ops)
+// that only the access after it uses, as the kept intervening ops, that access, its place and
+// the registers written across the span.
 fn sum_access(
     forms: List[machine.Sum],
     p: machine.Plan,
@@ -227,48 +324,79 @@ fn sum_access(
     mut tail: LiveTail,
     i: u64,
     j: u64,
-) -> Option[(machine.Op, u64)] {
+) -> Option[(List[machine.Op], machine.Op, u64, u64)] {
     let ops = view p.blocks[i].ops
-    let (add, (held, left)) = match ops[j] {
-        machine.Arith(op: machine.Add, dst: r, ..) => (j, (r, forms[int.widen(r)])),
-        machine.ShiftImm(..) if flags_dead(ops, j) => {
-            (past(ops, j + 1), sum_after(forms, ops[j])?)
+    let d = chain_op(ops[j])?
+    if !flags_dead(ops, j) {
+        return None
+    }
+    let (held, mut cur_sum) = sum_after(forms, ops[j])?
+    if held != d {
+        return None
+    }
+    let mut cur_forms = clone(forms)
+    cur_forms[int.widen(d)] = cur_sum
+    let mut kept: List[machine.Op] = ir.empty_list()
+    let mut clobbered = reg_bit(machine.R10) | reg_bit(d)
+    let mut k = j + 1
+    let mut skipped = 0u64
+    let n = list.len(ops)
+    while k < n {
+        let o = ops[k]
+        if silent(o) {
+            ir.push(mut kept, o)
+            k += 1
+            continue
         }
-        _ => return None,
+        if let machine.Field(base: b, offset: off) = o {
+            if b != d {
+                return None
+            }
+            let at = past(ops, k + 1)
+            if at >= n {
+                return None
+            }
+            let reads = match ops[at] {
+                machine.Store(src: v) | machine.StoreNarrow(src: v, ..) => v == d,
+                _ => false,
+            }
+            let writes = match ops[at] {
+                machine.Load(dst: v) | machine.LoadNarrow(dst: v, ..) => v == d,
+                _ => false,
+            }
+            if reads || !writes && live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0 {
+                return None
+            }
+            let sum = shifted(cur_sum, int.widen(off))?
+            let access = access_at(read_sources(cur_forms, ops[at]), sum)?
+            for m in k + 1 .. at {
+                ir.push(mut kept, ops[m])
+            }
+            let (_, w) = reg_effect(p, ops, at)
+            return Some((take kept, access, at, clobbered | w))
+        }
+        if chain_op(o) == Some(d) && flags_dead(ops, k) {
+            let (_, next_sum) = sum_after(cur_forms, o)?
+            cur_sum = next_sum
+            cur_forms[int.widen(d)] = cur_sum
+            k += 1
+            continue
+        }
+        if skipped >= 8 || !safe_intervening(o) {
+            return None
+        }
+        let (r, w) = reg_effect(p, ops, k)
+        if (r | w) & reg_bit(d) != 0 || w & sum_regs(cur_sum) != 0 {
+            return None
+        }
+        ir.push(mut kept, o)
+        clobbered = clobbered | w
+        forget(mut cur_forms, w)
+        cur_forms[int.widen(d)] = cur_sum
+        skipped += 1
+        k += 1
     }
-    if add >= list.len(ops) {
-        return None
-    }
-    let machine.Arith(op: machine.Add, dst: d, src: s) = ops[add] else {
-        return None
-    }
-    if d == s || d != held {
-        return None
-    }
-    let k = past(ops, add + 1)
-    if k >= list.len(ops) {
-        return None
-    }
-    let machine.Field(base: b, offset: off) = ops[k] else {
-        return None
-    }
-    let at = past(ops, k + 1)
-    if b != d || at >= list.len(ops) || !flags_dead(ops, add) {
-        return None
-    }
-    let reads = match ops[at] {
-        machine.Store(src: v) | machine.StoreNarrow(src: v, ..) => v == d,
-        _ => false,
-    }
-    let writes = match ops[at] {
-        machine.Load(dst: v) | machine.LoadNarrow(dst: v, ..) => v == d,
-        _ => false,
-    }
-    if reads || !writes && live_at(p, ins, mut tail, i, at + 1) & reg_bit(d) != 0 {
-        return None
-    }
-    let sum = shifted(joined_sum(left, forms[int.widen(s)])?, int.widen(off))?
-    Some((access_at(read_sources(forms, ops[at]), sum)?, at))
+    None
 }
 
 fn forget(mut forms: List[machine.Sum], writes: u64) {
@@ -296,15 +424,10 @@ fn fuse_block(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64) -> Li
             j += 1
             continue
         }
-        if let Some((access, at)) = sum_access(forms, p, ins, mut tail, i, j) {
-            for k in j + 1 .. at {
-                if silent(ops[k]) {
-                    ir.push(mut out, ops[k])
-                }
-            }
+        if let Some((kept, access, at, clobbered)) = sum_access(forms, p, ins, mut tail, i, j) {
+            ir.extend_take(mut out, take kept)
             ir.push(mut out, access)
-            let (_, writes) = reg_effect(p, ops, at)
-            forget(mut forms, writes | reg_bit(machine.R10))
+            forget(mut forms, clobbered)
             j = at + 1
             continue
         }
@@ -312,7 +435,7 @@ fn fuse_block(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64) -> Li
         if let machine.Field(base: b, offset: off) = o {
             let x = forms[int.widen(b)]
             let at = past(ops, j + 1)
-            if x.index != machine.NO_REG && at < n {
+            if (x.index != machine.NO_REG || x.offset != 0) && at < n {
                 if let Some(sum) = shifted(x, int.widen(off)) {
                     if let Some(access) = access_at(read_sources(forms, ops[at]), sum) {
                         for k in j + 1 .. at {
@@ -340,9 +463,17 @@ fn fuse_block(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64) -> Li
                 | machine.StoreNarrow(..)
                 | machine.LoadPack(..)
                 | machine.StorePack(..) if !folded(ops, j) => {
-                let from = source(forms, machine.R10)
-                if from != machine.R10 {
-                    ir.push(mut out, machine.Field(base: from, offset: 0))
+                let x = forms[int.widen(machine.R10)]
+                if (x.index != machine.NO_REG || x.offset != 0)
+                    && sum_regs(x) & reg_bit(machine.R10) == 0 {
+                    if let Some(access) = access_at(made, x) {
+                        made = access
+                    }
+                } else {
+                    let from = source(forms, machine.R10)
+                    if from != machine.R10 {
+                        ir.push(mut out, machine.Field(base: from, offset: 0))
+                    }
                 }
             }
             machine.Arith(op: machine.Add, dst: d, ..)
@@ -353,7 +484,7 @@ fn fuse_block(p: machine.Plan, ins: List[u64], mut tail: LiveTail, i: u64) -> Li
                 if let Some(
                     (_, x),
                 ) = after && sum_regs(x) & reg_bit(d) == 0
-                    && (x.index == machine.NO_REG || x.offset == 0 && x.base != machine.NO_REG) {
+                    && (x.index == machine.NO_REG || x.base != machine.NO_REG) {
                     made = machine.Address(dst: d, at: x)
                 }
             }
@@ -395,13 +526,15 @@ fn fuse_addresses(mut p: machine.Plan, mut ins: List[u64]) {
     for i in 0u64 .. list.len(p.blocks) {
         let mut worth = false
         for o in view p.blocks[i].ops {
-            if let machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) = o {
-                worth = true
-                break
-            }
-            if let machine.Arith(op: machine.Add, ..) = o {
-                worth = true
-                break
+            match o {
+                machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+                    | machine.Arith(op: machine.Add, ..)
+                    | machine.ArithImm(op: machine.Add | machine.Sub, ..)
+                    | machine.ShiftImm(op: machine.ShiftLeft, ..) => {
+                    worth = true
+                    break
+                }
+                _ => {}
             }
         }
         if worth {
