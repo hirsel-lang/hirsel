@@ -2,7 +2,7 @@ import Lean.Elab.Command
 import TriggersProofs
 import OMapProofs
 import RegisterProofs
-import EvolutionProofs
+import EvolutionStatements
 
 /-!
 The statements of the headline theorems `README.md` presents. Each `example` restates a
@@ -91,41 +91,6 @@ example (candidate observed : Bytes) (saved : Vector UInt8 48) (before after : B
     changed
 
 end Register
-
-section Evolution
-open EvolutionProofs
-variable {P K V W : Type} [DecidableEq K]
-
-example (after : K → Option W) (rows : Map K W) (keys : List K) (k : K) :
-    (replay after rows keys).get k = if k ∈ keys then after k else rows.get k :=
-  read_replay after rows keys k
-
-example [DecidableEq P] [DecidableEq W]
-    (source : P → Option K) (readers : P → List K) (changes : List P)
-    (before final : Map P V) (view : Map P V → K → Option W)
-    (rows : Map K W) (after : K → Option W) (keys : List K)
-    (initial : ∀ k, rows.get k = view before k)
-    (complete : ∀ p, before.get p ≠ final.get p → p ∈ changes)
-    (reads : ∀ k, (∀ p, source p = some k ∨ k ∈ readers p → before.get p = final.get p) →
-      view before k = view final k)
-    (covered : ∀ k, k ∈ changes.flatMap (fun p => (source p).toList ++ readers p) → k ∈ keys) :
-    keys.all (fun k => decide (after k = view final k)) = true ↔
-      ∀ k, (replay after rows keys).get k = view final k :=
-  recheck_iff source readers changes before final view rows after keys initial complete reads covered
-
-example [DecidableEq P] [DecidableEq W]
-    (source : P → Option K) (readers : P → List K) (changes : List P)
-    (before final : Map P V) (view : K → Query P V W)
-    (rows : Map K W) (after : K → Option W) (keys : List K)
-    (initial : ∀ k, rows.get k = (view k).run before)
-    (complete : ∀ p, before.get p ≠ final.get p → p ∈ changes)
-    (reads : ∀ k, ∀ p ∈ (view k).trace before, source p = some k ∨ k ∈ readers p)
-    (covered : ∀ k, k ∈ changes.flatMap (fun p => (source p).toList ++ readers p) → k ∈ keys) :
-    keys.all (fun k => decide (after k = (view k).run final)) = true ↔
-      ∀ k, (replay after rows keys).get k = (view k).run final :=
-  recheck_trace_iff source readers changes before final view rows after keys initial complete reads covered
-
-end Evolution
 
 /-! Axiom audit: every theorem this project declares, in any of its modules, may rest only on
 propext, Classical.choice and Quot.sound. `check.py` records the audited set. -/

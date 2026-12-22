@@ -4,8 +4,8 @@ Run from the repository root with the toolchain pinned in `tools/lean` and
 the TLC jar used by [the formal checks](../gate/check/README.md).
 
 ```sh
-lean +"$(cat tools/lean/lean-toolchain)" proofs/git/TreeEdit.lean
-lean +"$(cat tools/lean/lean-toolchain)" proofs/git/Delta.lean
+lean +"$(cat tools/lean/lean-toolchain)" -DwarningAsError=true proofs/git/TreeEdit.lean
+lean +"$(cat tools/lean/lean-toolchain)" -DwarningAsError=true proofs/git/Delta.lean
 cd proofs/git
 java -cp ~/.local/opt/fleet-formal/tla2tools-1.8.0.jar tlc2.TLC -workers 2 -noGenerateSpecTE -config Publication.cfg Publication.tla
 ```

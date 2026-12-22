@@ -68,8 +68,8 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
 The Hirsel move models cap the open permit set at two. Veil checks fencing
 with an unbounded open permit set.
 
-The Lean extraction workflow requires `reg_step` to probe with zero refusals
-and compiles the extracted reducer. The world model mechanically links
+`tools/lean/check.py` requires `reg_step` to probe with zero refusals
+and compiles the extracted reducer. No workflow runs it (`tools/lean/README.md` says why). The world model mechanically links
 `step_with` to `reg_step` at its stated bounds. The link from `reg_step` to Veil
 still relies on review. The proposed `reg_step_refines` theorem would map each
 successful, enabled register step from a reachable state to a `next` step of

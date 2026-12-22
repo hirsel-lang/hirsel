@@ -24,9 +24,20 @@ python3 -I -B tools/lean/check.py --hirsel PATH --runtime PATH
 
 The suite uses the Lean and Lake version in `lean-toolchain`, the same as `proofs/core-ir`, and
 `lakefile.toml` turns every warning into an error. `Statements.lean` restates the full type of each
-headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build. No workflow runs the suite. It generates the Lean
-definitions in scratch space under `~/.cache/hirsel/lean` by default. Use `--scratch`
-to choose another directory outside the checkout. The suite requires Lean, Lake,
+headline theorem below and proves it by the theorem, so a weakened or removed theorem fails the build.
+
+The command line refuses `hirsel lean extract`, `status` and `probe` with exit 70 since the
+Rust compiler and CLI were removed (`0fdd42c59b`): the extractor's planner
+(`compiler/hirsel-guest-eval/lean_extract.hirsel`) remains, and nothing calls it. The suite cannot pass until they are served, so no
+workflow runs it. The `lean` job of `formal-proofs.yml` builds the modules that need no extraction,
+`Hirsel.lean`, `Store.lean`, `EvolutionProofs.lean` and `EvolutionStatements.lean`:
+
+```sh
+lake build --no-cache --wfail Store EvolutionStatements   # in tools/lean
+```
+
+The suite generates the Lean definitions in scratch space under
+`~/.cache/hirsel/lean` by default. Use `--scratch` to choose another directory outside the checkout. The suite requires Lean, Lake,
 and native build output for all three comparisons.
 
 The extraction proofs apply to the generated definitions. The comparisons test the

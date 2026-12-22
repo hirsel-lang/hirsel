@@ -183,7 +183,7 @@ mkdir -p target/proofs-gate
 hirsel test core/programs/runner --package-store core/vendor --frozen --all -j 2 \
   --filter /cut_group_trace_ --grant Random --grant Stdout --rerun --json > target/proofs-gate/cut.json
 proofs_check runner --module RunnerCutGroup --workers 2 --trace-from-tests target/proofs-gate/cut.json
-lean +"$(cat tools/lean/lean-toolchain)" proofs/runner/CutGroupConservation.lean
+lean +"$(cat tools/lean/lean-toolchain)" -DwarningAsError=true proofs/runner/CutGroupConservation.lean
 ```
 
 ### TLC bounds and safety
