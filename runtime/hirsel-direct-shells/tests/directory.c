@@ -924,6 +924,77 @@ static void launch_views(void) {
     assert(!chdir("..") && !rmdir(tmp));
 }
 
+static uint8_t note_body(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Buffer note = {"note", 4, 0};
+    Word file = ok(hirsel_core_host_op(ctx, 0, hirsel_core_entry_grant(cfg, 0, 0), &note, 2, 0));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    return 0;
+}
+
+static uint8_t note_launch(const char *slot, Word size, const char *extra, Word extra_size) {
+    Word params[] = {0, 0, 0, 1}, dirs[] = {(Word)slot, size, (Word)extra, extra_size};
+    Word input[40] = {1048576, [3] = (Word)dirs, [4] = extra ? 2 : 1, [7] = (Word)params, [8] = extra ? 2 : 1};
+    return hirsel_core_os_run(input, 0, note_body);
+}
+
+static void noted(const char *dir) {
+    struct stat st;
+    char path[256];
+    assert(!stat(dir, &st) && S_ISDIR(st.st_mode) && (st.st_mode & 0777) == 0700);
+    snprintf(path, sizeof path, "%s/note", dir);
+    assert(!unlink(path) && !rmdir(dir));
+}
+
+// A writable directory grant creates what is missing. A scoped one takes its base
+// from an absolute XDG variable, then from HOME.
+static void launch_missing(void) {
+#define SLOT(s) (s), sizeof(s) - 1
+    char tmp[] = "missing-XXXXXX", here[4096];
+    assert(mkdtemp(tmp) && !chdir(tmp) && getcwd(here, sizeof here) && !mkdir("home", 0700));
+    char base[4200], home[4200];
+    snprintf(base, sizeof base, "%s/base", here);
+    snprintf(home, sizeof home, "%s/home", here);
+    static const struct { const char *slot; Word size; const char *variable, *fallback; } forms[] = {
+        {SLOT("\0xdg-config:app"), "XDG_CONFIG_HOME", "home/.config/app"},
+        {SLOT("\0xdg-cache:app"), "XDG_CACHE_HOME", "home/.cache/app"},
+        {SLOT("\0xdg-data:app"), "XDG_DATA_HOME", "home/.local/share/app"},
+        {SLOT("\0xdg-state:app"), "XDG_STATE_HOME", "home/.local/state/app"}};
+    for (unsigned i = 0; i < 4; ++i) {
+        assert(!setenv("HOME", home, 1) && !setenv(forms[i].variable, base, 1));
+        assert(!note_launch(forms[i].slot, forms[i].size, NULL, 0));
+        noted("base/app");
+        assert(!rmdir("base") && !setenv(forms[i].variable, "base", 1));
+        assert(!note_launch(forms[i].slot, forms[i].size, NULL, 0));
+        noted(forms[i].fallback);
+        assert(!setenv("HOME", "home", 1) && note_launch(forms[i].slot, forms[i].size, NULL, 0) == 103);
+        assert(access("base", F_OK));
+        assert(!unsetenv(forms[i].variable));
+    }
+    assert(!rmdir("home/.config") && !rmdir("home/.cache") && !rmdir("home/.local/share")
+           && !rmdir("home/.local/state") && !rmdir("home/.local"));
+    assert(!setenv("HOME", home, 1));
+    static const struct { const char *slot; Word size; } bad[] = {
+        {SLOT("\0xdg-config:")}, {SLOT("\0xdg-config:..")}, {SLOT("\0xdg-config:a/b")},
+        {SLOT("\0xdg-config:.a")}, {SLOT("\0xdg-config")}, {SLOT("\0xdg-music:app")},
+        {SLOT("\0ro:absent")}, {SLOT("absent/../over")}};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
+        assert(note_launch(bad[i].slot, bad[i].size, NULL, 0) == 103);
+    // The second grant is refused before the first directory is created.
+    assert(note_launch(SLOT("first/new"), SLOT("\0ro:none")) == 103 && access("first", F_OK));
+    assert(!note_launch(SLOT("deep/er/"), NULL, 0));
+    noted("deep/er");
+    assert(!symlink("gone", "deep/dangling") && !symlink("home", "way"));
+    assert(note_launch(SLOT("deep/dangling"), NULL, 0) == 103);
+    assert(note_launch(SLOT("deep/dangling/x"), NULL, 0) == 103 && access("gone", F_OK));
+    assert(!note_launch(SLOT("way/there"), NULL, 0));
+    noted("home/there");
+    assert(!unlink("deep/dangling") && !unlink("way") && !rmdir("deep") && !rmdir("home"));
+    assert(!rmdir("absent"));
+    assert(!chdir("..") && !rmdir(tmp));
+#undef SLOT
+}
+
 static unsigned count_open_fds(void) {
     DIR *d = opendir("/proc/self/fd");
     assert(d);
@@ -1225,6 +1296,7 @@ static void launch_writable_views(void) {
 int main(void) {
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
     launch_views();
+    launch_missing();
     launch_sync_dir_at();
     launch_writable_views();
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};

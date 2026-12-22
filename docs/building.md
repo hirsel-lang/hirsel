@@ -253,7 +253,7 @@ For every nonzero status, `run` adds one stderr line naming the outcome, so
 `hirsel: main returned an error, exit status 1`. A directory grant that cannot be
 opened stops the program before `main` with guest status 103 and
 ``not started: directory grant `PATH` (RESOLVED): ERROR``, where the resolved path
-appears for a relative grant.
+appears for a `ScopedDir` grant.
 
 `--target` defaults to the host. Cross-build with `hirsel build` and run the
 result on its target. Local `run` and `test` require the host target.

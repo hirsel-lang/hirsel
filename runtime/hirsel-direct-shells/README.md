@@ -39,6 +39,21 @@ Any right may be omitted. The registry sets read-only (16) for `ro`, and
 `\0ro:PATH` have none of these rights. Create rights in a read-only view,
 unknown names and repeated rights refuse launch.
 
+A `ScopedDir` slot is `\0xdg-FORM:APP`, with FORM one of `config`, `cache`,
+`data` or `state`. The launcher resolves it as `docs/spec/launch.md`
+("Launcher-resolved directories") describes and adds no rights. It creates a
+missing writable directory of this registry, one 0700 component at a time,
+after every other entry grant is accepted, and creates nothing for a describe
+launch. A grant it cannot open exits 103 with one line on stderr:
+
+```
+not started: directory grant `xdg-config:APP` needs $XDG_CONFIG_HOME or $HOME set to an absolute path
+not started: directory grant `PATH`: directory does not exist
+```
+
+A scoped grant adds its resolved path in parentheses after the grant. The other
+reasons are `permission denied`, `not a directory` and `cannot be opened`.
+
 | `host_dir_entry` op | Required bit | Handle | Name and data | Success value |
 | --- | --- | --- | --- | --- |
 | 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |

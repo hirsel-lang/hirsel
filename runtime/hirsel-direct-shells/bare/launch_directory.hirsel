@@ -1,0 +1,318 @@
+// Opens and creates the directories a launch names.
+
+// "not started: directory grant `"
+const dir_refused: Inline[
+    u64,
+    4,
+] = [0x7261747320746f6e, 0x726964203a646574, 0x672079726f746365, 0x6020746e6172]
+
+// "` needs $"
+const dir_needs: Inline[u64, 2] = [0x20736465656e2060, 0x24]
+
+// " or $HOME set to an absolute path"
+const dir_no_base: Inline[
+    u64,
+    5,
+] = [0x4d4f482420726f20, 0x6f74207465732045, 0x6f736261206e6120, 0x746170206574756c, 0x68]
+
+// "directory does not exist"
+const dir_missing: Inline[u64, 3] = [0x726f746365726964, 0x6e2073656f642079, 0x747369786520746f]
+
+// "permission denied"
+const dir_denied: Inline[u64, 3] = [0x697373696d726570, 0x65696e6564206e6f, 0x64]
+
+// "not a directory"
+const dir_other: Inline[u64, 2] = [0x6964206120746f6e, 0x79726f74636572]
+
+// "cannot be opened"
+const dir_failed: Inline[u64, 2] = [0x6220746f6e6e6163, 0x64656e65706f2065]
+
+// "configcachedatastate"
+const xdg_forms: Inline[u64, 3] = [0x61636769666e6f63, 0x7361746164656863, 0x65746174]
+
+// "/.config/.cache/.local/share/.local/state"
+const xdg_homes: Inline[
+    u64,
+    6,
+] = [
+    0x6769666e6f632e2f,
+    0x2f65686361632e2f,
+    0x732f6c61636f6c2e,
+    0x6f6c2e2f65726168,
+    0x746174732f6c6163,
+    0x65,
+]
+
+@private_kernel
+fn open_named(path: u64) -> u64 noalloc {
+    let fd = c.open(path, directory_flags())
+    if fd >= 0i32 {
+        rt.u64(fd)
+    } else {
+        0 - rt.errno()
+    }
+}
+
+@private_kernel
+fn application_name(p: u64, n: u64) -> bool noalloc {
+    let mut ok = n != 0 && n <= 64
+    let mut i = 0
+    while ok && i < n {
+        let b = rt.load8(p + i)
+        ok = (b >= 48 && b <= 57)
+            || (b >= 65 && b <= 90)
+            || (b >= 97 && b <= 122)
+            || (i != 0 && (b == 45 || b == 46 || b == 95))
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn absolute_variable(key: u64) -> u64 noalloc {
+    let value = c.getenv(key)
+    if value != 0 && rt.load8(value) == 47 {
+        value
+    } else {
+        0
+    }
+}
+
+// Writes the directory that `xdg-FORM:APP` names to path and returns its length, or 0.
+@private_kernel
+fn scoped_directory(p: u64, n: u64, path: u64) -> u64 noalloc {
+    let mut end = 4
+    while end < n && rt.load8(p + end) != 58 {
+        end = end + 1
+    }
+    let form = p + 4
+    let size = end - 4
+    let mut home = 0
+    let mut home_size = 0
+    if matches_text(form, size, rt.global(xdg_forms), 6) {
+        home = rt.global(xdg_homes)
+        home_size = 8
+    } else if matches_text(form, size, rt.global(xdg_forms) + 6, 5) {
+        home = rt.global(xdg_homes) + 8
+        home_size = 7
+    } else if matches_text(form, size, rt.global(xdg_forms) + 11, 4) {
+        home = rt.global(xdg_homes) + 15
+        home_size = 13
+    } else if matches_text(form, size, rt.global(xdg_forms) + 15, 5) {
+        home = rt.global(xdg_homes) + 28
+        home_size = 13
+    }
+    let mut length = 0
+    if home != 0 && end < n && application_name(p + end + 1, n - end - 1) {
+        // XDG_FORM_HOME
+        let key = rt.stack_alloc(24, 8)
+        rt.zero(key, 24)
+        rt.store32(key, 0x5f474458)
+        let mut i = 0
+        while i < size {
+            rt.store8(key + 4 + i, rt.load8(form + i) - 32)
+            i = i + 1
+        }
+        rt.store8(key + 4 + size, 95)
+        let home_key = [0x454d4f48]
+        rt.store32(key + 5 + size, 0x454d4f48)
+        let mut base = absolute_variable(key)
+        if base != 0 {
+            home_size = 0
+        } else {
+            base = absolute_variable(rt.ptr(home_key))
+        }
+        if base == 0 {
+            refuse_text(rt.global(dir_refused), 30)
+            refuse_text(p, n)
+            refuse_text(rt.global(dir_needs), 9)
+            refuse_text(key, 9 + size)
+            refuse_text(rt.global(dir_no_base), 33)
+            refuse_end()
+        } else {
+            let mut used = 0
+            while used < 4096 && rt.load8(base + used) != 0 {
+                used = used + 1
+            }
+            let whole = used + home_size + n - end
+            if whole < 4096 {
+                rt.copy(path, base, used)
+                rt.copy(path + used, home, home_size)
+                rt.store8(path + used + home_size, 47)
+                rt.copy(path + used + home_size + 1, p + end + 1, n - end - 1)
+                rt.store8(path + whole, 0)
+                length = whole
+            }
+        }
+    }
+    length
+}
+
+// Creates the missing end of a path below its nearest existing ancestor. The
+// ancestor opens as named. Below it no component may be a symlink or `..`.
+@private_kernel
+fn create_named(path: u64, n: u64) -> u64 noalloc {
+    let mut at = n
+    let mut fd = 0 - 2
+    while at != 0 && rt.sys_errno(fd) == 2 {
+        while at != 0 && rt.load8(path + at - 1) == 47 {
+            at = at - 1
+        }
+        while at != 0 && rt.load8(path + at - 1) != 47 {
+            at = at - 1
+        }
+        if at == 0 {
+            let here = [46]
+            fd = open_named(rt.ptr(here))
+        } else {
+            let kept = rt.load8(path + at)
+            rt.store8(path + at, 0)
+            fd = open_named(path)
+            rt.store8(path + at, kept)
+        }
+    }
+    while at < n && rt.sys_errno(fd) == 0 {
+        let mut end = at
+        while end < n && rt.load8(path + end) != 47 {
+            end = end + 1
+        }
+        let name = path + at
+        let size = end - at
+        if size != 0 && !(size == 1 && rt.load8(name) == 46) {
+            rt.store8(path + end, 0)
+            let mut next = 0 - 22
+            if size != 2 || rt.load16(name) != 0x2e2e {
+                next = c.hirsel_core_host_mkdirat(fd, name, 448)
+                if rt.sys_errno(next) == 0 || rt.sys_errno(next) == 17 {
+                    next = pin_directory(fd, name)
+                }
+            }
+            if end < n {
+                rt.store8(path + end, 47)
+            }
+            let closed = c.hirsel_core_host_close(fd)
+            fd = next
+        }
+        at = end + 1
+    }
+    fd
+}
+
+@private_kernel
+fn refuse_directory(p: u64, n: u64, path: u64, rc: u64) noalloc {
+    let e = rt.sys_errno(rc)
+    let tick = [0x60]
+    refuse_text(rt.global(dir_refused), 30)
+    refuse_text(p, n)
+    refuse_text(rt.ptr(tick), 1)
+    if path != 0 {
+        let open = [0x2820]
+        let close = [0x29]
+        refuse_text(rt.ptr(open), 2)
+        refuse_text(path, text_length(path))
+        refuse_text(rt.ptr(close), 1)
+    }
+    let colon = [0x203a]
+    refuse_text(rt.ptr(colon), 2)
+    if e == 2 {
+        refuse_text(rt.global(dir_missing), 24)
+    } else if e == 1 || e == 13 {
+        refuse_text(rt.global(dir_denied), 17)
+    } else if e == 20 || e == link_loop_error() {
+        refuse_text(rt.global(dir_other), 15)
+    } else {
+        refuse_text(rt.global(dir_failed), 16)
+    }
+    refuse_end()
+}
+
+// The handle of a writable directory that does not exist yet. No record has it.
+@private_kernel
+fn missing_directory() -> u64 noalloc {
+    0xffffffffffffffff
+}
+
+// Returns 0 after a refusal. Without create, a missing writable directory gives
+// missing_directory.
+@private_kernel
+fn launch_directory(cfg: u64, input: u64, index: u64, create: bool) -> u64 noalloc {
+    let mut handle = 0
+    if index < rt.load64(input + 32) && rt.load64(input + 24) != 0 {
+        let slot = rt.load64(input + 24) + 16 * index
+        let p = rt.load64(slot)
+        let n = rt.load64(slot + 8)
+        let mut start = 0
+        let mut rights = 0
+        let mut form = false
+        let mut ok = n != 0 && n < 4224 && p != 0
+        if ok && n >= 4 && rt.load32(p) == 0x3a6f7200 {
+            start = 4
+            rights = 16
+        } else if ok && n >= 5 && rt.load32(p) == 0x67647800 && rt.load8(p + 4) == 45 {
+            start = 1
+            form = true
+        } else if ok && n >= 10 && rt.load32(p) == 0x65697600 && rt.load16(p + 4) == 0x3a77 {
+            // Only an explicit NUL-prefixed view: slot can mint inspection or
+            // creation rights, and a read-only one never holds creation rights.
+            let read_only = rt.load16(p + 6) == 0x6f72
+            ok = (read_only || rt.load16(p + 6) == 0x7772) && rt.load8(p + 8) == 58
+            rights = if read_only {
+                16
+            } else {
+                0
+            }
+            start = 9
+            let mut end = false
+            while ok && !end && start < n {
+                let mut i = start
+                while i < n && rt.load8(p + i) != 44 && rt.load8(p + i) != 58 {
+                    i = i + 1
+                }
+                end = i < n && rt.load8(p + i) == 58
+                let bit = file_right(p + start, i - start)
+                ok = (start == 9 && end && i == start) || (bit != 0 && (rights & bit) == 0)
+                rights = rights | bit
+                start = i + 1
+            }
+            ok = ok && end && !(read_only && (rights & 12) != 0)
+            if (rights & 15) != 0 {
+                rights = rights | view_inspect()
+            }
+        }
+        if ok && start < n && n - start < 4096 && no_nul(p + start, n - start) {
+            let path = rt.stack_alloc(4096, 8)
+            let name = p + start
+            let mut size = n - start
+            if form {
+                size = scoped_directory(name, size, path)
+            } else {
+                rt.copy(path, name, size)
+                rt.store8(path + size, 0)
+            }
+            if size != 0 {
+                let mut fd = open_named(path)
+                let missing = rt.sys_errno(fd) == 2 && (rights & 16) == 0
+                if missing && create {
+                    fd = create_named(path, size)
+                }
+                if missing && !create {
+                    handle = missing_directory()
+                } else if rt.sys_errno(fd) != 0 {
+                    refuse_directory(
+                        name,
+                        n - start,
+                        if form {
+                            path
+                        } else {
+                            0
+                        },
+                        fd,
+                    )
+                } else {
+                    handle = file_record(cfg, fd, 15, rights).value
+                }
+            }
+        }
+    }
+    handle
+}
