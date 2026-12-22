@@ -1,0 +1,192 @@
+/// The keys one command may sign with, in discovery order.
+pub type Keyring {
+    explicit: bool,
+    signers: List[Signer],
+}
+
+const KEY_LIMIT: u64 = 65536
+
+fn key_path(home: Option[String], fallback: Option[String], leaf: String) -> Option[String] {
+    if let Some(base) = home {
+        if string.starts_with(base, "/") {
+            return Some("\(base)/\(leaf)")
+        }
+    }
+    let Some(base) = fallback else {
+        return None
+    }
+    if !string.starts_with(base, "/") {
+        return None
+    }
+    Some("\(base)/\(leaf)")
+}
+
+/// `leaf` under `$XDG_DATA_HOME/hirsel`, or its default below the home directory.
+pub fn data_path(
+    env: scoped fn(String) -> Option[String] waits,
+    leaf: String,
+) -> Option[String] waits {
+    let home = match env("HOME") {
+        Some(path) => Some("\(path)/.local/share"),
+        None => None,
+    }
+    key_path(env("XDG_DATA_HOME"), home, "hirsel/\(leaf)")
+}
+
+pub fn scope_file(scope: String) -> String {
+    let mut out = ""
+    for c in table.scalars(scope) {
+        string.push_char(
+            mut out,
+            if c == '/' {
+                '_'
+            } else {
+                c
+            },
+        )
+    }
+    out
+}
+
+/// Finds the usable keys for `scope`. `read` answers a file's bytes and whether only its owner
+/// can open it, or `None` when it does not exist.
+pub fn keyring(
+    key: Option[String],
+    agent: Option[String],
+    scope: String,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[Keyring, Refusal] waits {
+    if let Some(path) = key {
+        if option.is_some(agent) {
+            return Error(usage("choose one of --key and --agent-key"))
+        }
+        if string.starts_with(string.trim(path), "-----BEGIN ") {
+            return Error(usage("--key takes a file path; use HIRSEL_SIGNING_KEY for PEM text"))
+        }
+        let Some((data, _)) = read(path, KEY_LIMIT) ?=> |why| usage(why) else {
+            return Error(usage("\(path): no such key file"))
+        }
+        let signer = read_key(data, path) ?=> |why| usage(why)
+        return Ok(Keyring(explicit: true, signers: [take signer]))
+    }
+    if option.is_some(agent) {
+        return Error(refuse(
+            "registry_role",
+            "this hirsel cannot reach an ssh-agent; use --key with an unencrypted key file",
+        ))
+    }
+    let mut signers: List[Signer] = []
+    for name in ["HIRSEL_OWNER_KEY", "HIRSEL_SIGNING_KEY"] {
+        let Some(value) = env(name) else {
+            continue
+        }
+        let data = if string.starts_with(string.trim(value), "-----BEGIN ") {
+            clone(string.as_bytes(value))
+        } else {
+            match read(value, KEY_LIMIT) {
+                Ok(Some((take found, _))) => take found,
+                _ => return Error(usage("\(name): cannot read the configured key file")),
+            }
+        }
+        list.push(mut signers, read_key(data, name) ?=> |why| usage(why))
+    }
+    if let Some(path) = data_path(env, "keys/\(scope_file(scope))") {
+        if let Some((data, private)) = read(path, KEY_LIMIT) ?=> |why| usage(why) {
+            if !private {
+                return Error(usage(
+                    "\(path): a key-store file must be mode 0600 (chmod 600 \(path))",
+                ))
+            }
+            list.push(mut signers, read_key(data, path) ?=> |why| usage(why))
+        }
+    }
+    if let Some(path) = key_path(env("HOME"), None, ".ssh/id_ed25519") {
+        if let Ok(Some((data, _))) = read(path, KEY_LIMIT) {
+            if let Ok(take signer) = read_key(data, path) {
+                list.push(mut signers, take signer)
+            }
+        }
+    }
+    Ok(Keyring(explicit: false, signers: take signers))
+}
+
+fn rank(role: Role) -> u8 {
+    match role {
+        Owner => 3,
+        Publisher(_, true) => 2,
+        Publisher(None, false) => 1,
+        Publisher(Some(_), false) => 0,
+    }
+}
+
+/// The least-privileged key whose grant permits this exact plan. Ties keep discovery order.
+pub fn choose(history: History, plan: Submission, ring: Keyring) -> Result[Signer, Refusal] {
+    let mut best: Option[(u8, u64)] = None
+    let mut tried = ""
+    let mut stale: Option[Refusal] = None
+    for i in 0u64 .. list.len(ring.signers) {
+        let signer = view ring.signers[i]
+        let subject = subject_of(signer)
+        match authorize(history, plan, subject) {
+            Ok(role) => {
+                let level = rank(role)
+                let better = match best {
+                    Some((held, _)) => level < held,
+                    None => true,
+                }
+                if better {
+                    best = Some((level, i))
+                }
+            },
+            Error(take why) => {
+                let (label, print) = fingerprint(subject) ?=> |bad| untrusted(bad)
+                string.push(mut tried, "\n  \(label) \(print) (\(signer.source))")
+                if why.code != "registry_authority" && why.code != "registry_role" {
+                    stale = Some(take why)
+                }
+            },
+        }
+    }
+    if let Some((_, i)) = best {
+        return Ok(clone(ring.signers[i]))
+    }
+    if let Some(take why) = take stale {
+        return Error(take why)
+    }
+    if string.is_empty(tried) {
+        return Error(refuse(
+            "registry_role",
+            "no signer found; use --key, HIRSEL_SIGNING_KEY or the Hirsel key store",
+        ))
+    }
+    Error(refuse("registry_role", "no signer holds a grant permitting this action; tried:\(tried)"))
+}
+
+/// The offline key that signs a legal removal, named by `--key` or `HIRSEL_SIGNING_KEY` alone.
+pub fn legal_signer(
+    key: Option[String],
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[Signer, Refusal] waits {
+    let path = match key {
+        Some(named) => clone(named),
+        None => match env("HIRSEL_SIGNING_KEY") {
+            Some(take named) => take named,
+            None => return Error(usage("takedown needs the offline legal key file")),
+        },
+    }
+    let Some(
+        (data, _),
+    ) = read(path, KEY_LIMIT) ?=> |_| usage("cannot read the offline legal key file") else {
+        return Error(usage("cannot read the offline legal key file"))
+    }
+    let signer = read_key(data, path) ?=> |why| usage(why)
+    let RawEd25519 = signer.kind else {
+        return Error(refuse(
+            "registry_authority",
+            "takedown requires the pinned legal Ed25519 key in PKCS#8 format",
+        ))
+    }
+    Ok(take signer)
+}

@@ -1,0 +1,375 @@
+/// One checked, encoded package to release.
+pub type Member {
+    id: String,
+    name: String,
+    version: String,
+    root: Inline[u8, 32],
+    raw: Bytes,
+    docs: Option[Bytes],
+    statement: pkg_registry.Statement,
+}
+
+fn labels(members: List[Member]) -> schema.Value {
+    let mut out: List[String] = []
+    for item in members {
+        list.push(mut out, clone(item.id))
+    }
+    schema.texts(out)
+}
+
+fn scope_facts(name: String, held: pkg_registry.ScopeGrants) -> Result[schema.Value, String] {
+    Ok(schema
+        .object([
+        ("name", schema.text(name)),
+        ("generation", schema.text("\(held.generation)")),
+        ("enrolled_now", schema.flag(false)),
+        ("grants", pkg_registry.grants_facts(held.rows)?),
+    ]))
+}
+
+fn receipt(
+    history: pkg_registry.History,
+    member: Member,
+    scope: String,
+    mut out: Done,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+) -> Result[schema.Value, String] waits {
+    let Some(fact) = pkg_registry.released_root(history, member.root) else {
+        return Error("the refreshed log does not hold \(member.id)")
+    }
+    let Some(held) = pkg_registry.scope_grants(history, scope) else {
+        return Error("the refreshed log does not bind \(scope)")
+    }
+    let Some(role) = map.get(held.roles, fact.signer) else {
+        return Error("the recorded signer of \(member.id) holds no grant")
+    }
+    warn_classical(mut out, held.rows)
+    let trust = pkg_registry.trust_of(history)
+    let root = pkg_archive_core.root_display(member.root)
+    let url = "\(trust.origin)/p/\(member.id)"
+    let hex = pkg_archive_core.hex_of(fact.checked)
+    let card = match exchange("\(trust.origin)/e/\(hex)", b"", 67108864) {
+        Ok(data) => pkg_registry.card(data, fact.checked),
+        Error(why) => Error(clone(why)),
+    }
+    let shown = match card {
+        Ok(facts) => clone(facts),
+        Error(why) => {
+            list.push(
+                mut out.warnings,
+                ("registry_busy", "\(member.id) is released, but its card is unavailable: \(why)"),
+            )
+            schema.null()
+        },
+    }
+    list.push(
+        mut out.lines, "\(member.id) \(member.version) \(root) (release #\(fact.index)) \(url)",
+    )
+    Ok(schema
+        .object([
+        ("verb", schema.text("publish")),
+        ("origin", schema.text(trust.origin)),
+        ("mode", schema.text(mode_of(trust))),
+        ("name", schema.text(member.name)),
+        ("version", schema.text(member.version)),
+        ("root", schema.text(root)),
+        ("release", schema.text("\(fact.index)")),
+        ("scope", scope_facts(scope, held)?),
+        ("signer", pkg_registry.signer_facts(role, fact.signer)?),
+        ("card", take shown),
+        ("url", schema.text(url)),
+    ]))
+}
+
+fn planned_receipt(
+    history: pkg_registry.History,
+    member: Member,
+    scope: String,
+    plan: pkg_registry.Submission,
+    children: (List[String], List[String]),
+    mut out: Done,
+) -> Result[schema.Value, String] {
+    let Some(held) = pkg_registry.scope_grants(history, scope) else {
+        return Error("the log does not bind \(scope)")
+    }
+    let origin = pkg_registry.origin(history)
+    let root = pkg_archive_core.root_display(member.root)
+    list.push(
+        mut out
+            .lines, "would publish \(member.id) \(member.version) \(root) to \(origin) under \(scope) generation \(held.generation)",
+    )
+    let mut ceilings: List[(String, schema.Value)] = []
+    for (alias, kinds) in member.statement.allowances {
+        list.push(mut ceilings, (clone(alias), schema.texts(kinds)))
+    }
+    Ok(schema
+        .object([
+        ("verb", schema.text("publish")),
+        ("dry_run", schema.flag(true)),
+        ("origin", schema.text(origin)),
+        ("name", schema.text(member.name)),
+        ("version", schema.text(member.version)),
+        ("root", schema.text(root)),
+        ("scope", scope_facts(scope, held)?),
+        ("intent_digest", schema.text(pkg_archive_core.hex_of(pkg_registry.intent_digest(plan)))),
+        ("proof", schema.null()),
+        ("ceilings", schema.object(ceilings)),
+        ("frames", schema.texts([clone(root)])),
+        ("child_roots", schema.texts(children.0)),
+        ("planned_child_roots", schema.texts(children.1)),
+    ]))
+}
+
+type Target {
+    origin: String,
+    scope: String,
+    archive: Bytes,
+    children: (List[String], List[String]),
+}
+
+/// Releases `members` in order, dependencies first. Every scope, child, plan and signer is
+/// settled before the first submission; the first refusal afterwards stops and names what
+/// committed.
+pub fn publish(
+    members: List[Member],
+    all: bool,
+    dry_run: bool,
+    key: Option[String],
+    agent: Option[String],
+    routes: pkg_registry.Routes,
+    store: Dir,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    env: scoped fn(String) -> Option[String] waits,
+    read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+) -> Result[Done, pkg_registry.Refusal] waits {
+    let now = clock()
+    let failed = fn(why: String) -> pkg_registry.Refusal {
+        pkg_registry.refusal(Refused(), "registry_check_failed", why)
+    }
+    let mut histories: Map[String, pkg_registry.History] = map.new()
+    let mut targets: List[Target] = []
+    let mut missing: List[(String, String)] = []
+    for item in members {
+        let scope = pkg_registry.scope_of(item.name) ?=> |why| failed(why)
+        let trust = pkg_registry.route_for(routes, item.name, None)
+            ?=> |why| pkg_registry.usage(why)
+        if !map.contains(histories, trust.origin) {
+            let history = pkg_registry.fresh_history(trust, store, now, exchange)?
+            map.insert(mut histories, clone(trust.origin), take history)
+        }
+        let bound = match map.get(histories, trust.origin) {
+            Some(history) => option.is_some(pkg_registry.scope_grants(history, scope)),
+            None => false,
+        }
+        let target = (clone(trust.origin), clone(scope))
+        if !bound && !list.contains(missing, target) {
+            list.push(mut missing, take target)
+        }
+        list.push(
+            mut targets,
+            Target(origin: clone(trust.origin), scope: take scope, archive: [], children: ([], [])),
+        )
+    }
+    if !list.is_empty(missing) {
+        return Error(pkg_registry.unenrolled(missing))
+    }
+
+    let mut staged: Map[Inline[u8, 32], Bytes] = map.new()
+    let mut planned: Map[Inline[u8, 32], (String, String)] = map.new()
+    let mut plans: List[pkg_registry.Submission] = []
+    for i in 0u64 .. list.len(members) {
+        let item = view members[i]
+        map.insert(mut staged, item.root, clone(item.raw))
+        let Some(history) = map.get(histories, targets[i].origin) else {
+            return Error(pkg_registry.untrusted("missing registry history"))
+        }
+        let packed = pkg_registry.closure(
+            history,
+            item.root,
+            staged,
+            item.docs,
+            routes,
+            store,
+            scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                exchange(url, b"", limit)
+            },
+        )
+            ?=> |why| failed(why)
+        let (archive, reached) = view packed
+        for pin in reached {
+            let shown = pkg_archive_core.root_display(pin)
+            if map.contains(planned, pin) {
+                list.push(mut targets[i].children.1, take shown)
+            } else {
+                list.push(mut targets[i].children.0, take shown)
+            }
+        }
+        let plan = pkg_registry.publication(
+            history,
+            archive,
+            item.statement,
+            planned,
+            pkg_resolve.grant_mask,
+            now,
+        )?
+        targets[i].archive = clone(archive)
+        list.push(mut plans, take plan)
+        map.insert(mut planned, item.root, (clone(item.id), clone(item.version)))
+    }
+
+    let mut out = done(schema.null(), [])
+    let mut rows: List[schema.Value] = []
+    if dry_run {
+        for i in 0u64 .. list.len(members) {
+            let Some(history) = map.get(histories, targets[i].origin) else {
+                return Error(pkg_registry.untrusted("missing registry history"))
+            }
+            let row = planned_receipt(
+                history,
+                members[i],
+                targets[i].scope,
+                plans[i],
+                targets[i].children,
+                mut out,
+            )
+                ?=> |why| pkg_registry.untrusted(why)
+            list.push(mut rows, take row)
+        }
+    } else {
+        let mut signers: List[Option[pkg_registry.Signer]] = []
+        for i in 0u64 .. list.len(members) {
+            let Some(history) = map.get(histories, targets[i].origin) else {
+                return Error(pkg_registry.untrusted("missing registry history"))
+            }
+            if option.is_some(pkg_registry.settled_leaf(history, plans[i])) {
+                list.push(mut signers, None)
+                continue
+            }
+            let ring = pkg_registry.keyring(key, agent, targets[i].scope, env, read)?
+            list.push(mut signers, Some(pkg_registry.choose(history, plans[i], ring)?))
+        }
+        let mut changed = false
+        for i in 0u64 .. list.len(members) {
+            let sent = release(
+                members[i],
+                targets[i],
+                signers[i],
+                mut histories,
+                mut out,
+                mut changed,
+                clock,
+                exchange,
+            )
+            match sent {
+                Ok(take row) => list.push(mut rows, take row),
+                Error(
+                    take why,
+                ) => return Error(stopped(
+                    take why,
+                    histories,
+                    targets[i],
+                    members,
+                    i,
+                    all,
+                    changed,
+                )),
+            }
+        }
+        out.changed = changed
+    }
+    for item in targets {
+        warn_recovery(mut out, item.scope, env, read)
+    }
+    if !all {
+        if let Some(take only) = list.pop(mut rows) {
+            out.result = take only
+        }
+        return Ok(take out)
+    }
+    let mut origins: List[String] = []
+    for item in targets {
+        if !list.contains(origins, item.origin) {
+            list.push(mut origins, clone(item.origin))
+        }
+    }
+    out
+        .result = schema
+        .object([
+        ("verb", schema.text("publish")),
+        ("dry_run", schema.flag(dry_run)),
+        (
+            "origin",
+            if list.len(origins) == 1 {
+                schema.text(origins[0])
+            } else {
+                schema.null()
+            },
+        ),
+        ("members", schema.array(take rows)),
+    ])
+    Ok(take out)
+}
+
+fn stopped(
+    take why: pkg_registry.Refusal,
+    histories: Map[String, pkg_registry.History],
+    target: Target,
+    members: List[Member],
+    at: u64,
+    all: bool,
+    changed: bool,
+) -> pkg_registry.Refusal {
+    list.push(mut why.details, ("scope", schema.text(target.scope)))
+    if let Some(history) = map.get(histories, target.origin) {
+        if let Some(held) = pkg_registry.scope_grants(history, target.scope) {
+            list.push(mut why.details, ("generation", schema.text("\(held.generation)")))
+        }
+    }
+    if all {
+        list.push(mut why.details, ("committed", labels(list.slice(members, 0, at))))
+        list.push(mut why.details, ("failed", schema.text(members[at].id)))
+        list.push(
+            mut why.details,
+            ("unattempted", labels(list.slice(members, at + 1, list.len(members)))),
+        )
+    }
+    if changed && why.effect == Unchanged {
+        why.effect = Committed
+    }
+    why
+}
+
+fn release(
+    member: Member,
+    target: Target,
+    signer: Option[pkg_registry.Signer],
+    mut histories: Map[String, pkg_registry.History],
+    mut out: Done,
+    mut changed: bool,
+    clock: scoped fn() -> u64 waits,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+) -> Result[schema.Value, pkg_registry.Refusal] waits {
+    let Some(take history) = map.remove(mut histories, target.origin) else {
+        return Error(pkg_registry.untrusted("missing registry history"))
+    }
+    map.insert(mut histories, clone(target.origin), clone(history))
+    let mut current = take history
+    if let Some(key) = signer {
+        let plan = pkg_registry.publication(
+            current,
+            target.archive,
+            member.statement,
+            map.new(),
+            pkg_resolve.grant_mask,
+            clock(),
+        )?
+        let sent = pkg_registry.deliver(exchange, clock, current, plan, key)?
+        changed = true
+        current = clone(sent.history)
+        map.insert(mut histories, clone(target.origin), clone(current))
+    }
+    let row = receipt(current, member, target.scope, mut out, exchange)
+        ?=> |why| pkg_registry.untrusted(why)
+    Ok(take row)
+}

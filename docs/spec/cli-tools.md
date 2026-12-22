@@ -858,6 +858,12 @@ finds the root and its previous event itself from the verified logs. `--withdraw
 current OSV record for that ID with `withdrawn` and `modified` set. A mutating command derives
 the scope's current generation from the verified release log; it never takes one as input.
 
+`publish`, `scope`, `retire`, `reinstate`, `advise` and `takedown` accept
+`--registry SCOPE,ORIGIN,LOG,STATUS,LEGAL_HEX`, which pins one route for that command, and
+`--roots PEM_FILE`, which trusts a CA bundle for registries on `127.0.0.1` only.
+`takedown` signs only with the key file that `--key` or `HIRSEL_SIGNING_KEY` names; no
+grant can stand in for it. Repeating a removal returns its first event.
+
 `grant` gives the subject named by KEY, a file holding one OpenSSH public key line
 (`ssh-ed25519` or `sk-ssh-ed25519@openssh.com`) or one canonical subject wire array; by
 `--agent`, the ssh-agent key with that fingerprint; or by

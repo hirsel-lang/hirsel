@@ -1,0 +1,224 @@
+/// The registry a command under test talks to. `refuse_after` refuses every submission past
+/// that count.
+type Peer {
+    registry: Registry,
+    posts: u64,
+    refuse_after: u64,
+}
+
+fn peer(d: Dir) -> Result[Peer, String] waits {
+    Ok(Peer(registry: start(d, "one.test", 8443)?, posts: 0, refuse_after: 99))
+}
+
+fn member(
+    name: String,
+    version: (u32, u32),
+    dep: Option[cli.registry_cli.Member],
+    docs: Option[Bytes],
+) -> cli.registry_cli.Member {
+    let bindings: List[(String, String, u32, Option[Digest])] = match dep {
+        Some(item) => [("base", clone(item.name), 1, Some(item.root))],
+        None => [],
+    }
+    let mut allowances: Map[String, List[String]] = map.new()
+    if option.is_some(dep) {
+        map.insert(mut allowances, "base", [])
+    }
+    let (raw, root) = cli.pkg_archive_core.encode_content_v7(
+        name,
+        1,
+        version.0,
+        version.1,
+        "",
+        (0, 6, 0),
+        bindings,
+        [("lib.hirsel", ["lib"], string.into_bytes("pub fn version() -> u32 { 1 }\n"))],
+        [],
+    )
+    let payload = match docs {
+        Some(readme) => {
+            let mut out = bytes_of(root)
+            list.push(mut out, 1)
+            cli.pkg_archive_core.write_uleb(mut out, list.len(readme))
+            list.append(mut out, readme)
+            list.push(mut out, 0)
+            Some(take out)
+        },
+        None => None,
+    }
+    cli.registry_cli.Member(
+        id: "\(name)@1",
+        name: clone(name),
+        version: "1.\(version.0).\(version.1)",
+        root,
+        raw: take raw,
+        docs: take payload,
+        statement: cli.pkg_registry.Statement(
+            description: "first",
+            license: Some("MIT"),
+            source_commit: None,
+            allowances: take allowances,
+        ),
+    )
+}
+
+/// The outcome of one `hirsel publish --json`. `keys` maps readable paths to key files.
+fn run(
+    mut p: Peer,
+    d: Dir,
+    members: List[cli.registry_cli.Member],
+    all: bool,
+    dry_run: bool,
+    key: Option[String],
+    keys: Map[String, Bytes],
+) -> cli.render.Output waits {
+    let trust = clone(p.registry.trust)
+    let routes = result.unwrap(cli.pkg_registry.pinned_routes([], [("", take trust)]))
+    let outcome = cli.registry_cli.publish(
+        members,
+        all,
+        dry_run,
+        key,
+        None,
+        routes,
+        d,
+        scoped fn() -> u64 waits { TIME },
+        scoped fn(url: String, data: Bytes, _limit: u64) -> Result[Bytes, String] waits {
+            if !list.is_empty(data) {
+                if p.posts >= p.refuse_after {
+                    return Error("HTTP 429 [\"quota\",\"releases-day\",\"1\"]")
+                }
+                p.posts += 1
+            }
+            answer(mut p.registry, d, url, data)
+        },
+        scoped fn(name: String) -> Option[String] waits {
+            if name == "HOME" {
+                Some("/home/tester")
+            } else {
+                None
+            }
+        },
+        scoped fn(path: String, _limit: u64) -> Result[Option[(Bytes, bool)], String] waits {
+            match map.get(keys, path) {
+                Some(data) => Ok(Some((clone(data), true))),
+                None => Ok(None),
+            }
+        },
+    )
+    let call = cli.registry_cli.Call(command: "publish", contract: "submit", json: true, dry_run)
+    cli.registry_cli.reply(call, outcome)
+}
+
+fn pem(seed: Bytes) -> Bytes {
+    string.into_bytes(cli.pkg_registry.ed25519_pem(seed))
+}
+
+fn owner_keys() -> Map[String, Bytes] {
+    let mut keys: Map[String, Bytes] = map.new()
+    map.insert(
+        mut keys, "/home/tester/.local/share/hirsel/keys/one.test",
+        pem(bytes_of([42; 32])),
+    )
+    keys
+}
+
+/// The JSON text at `path` in one envelope.
+fn at(out: String, path: String) -> String {
+    let mut found = "missing"
+    region r {
+        let doc = result.unwrap(std.json.parse(r, out))
+        if let Some(value) = std.json.pointer(doc, path) {
+            found = ""
+            result.unwrap(std.json.push_canonical(mut found, value))
+        }
+    }
+    found
+}
+
+@test
+fn a_workspace_publishes_dependencies_first_and_repeats_unchanged(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    let base = member("one.test/base", (2, 0), None, Some(b"# Base\n"))
+    let app = member("one.test/app", (0, 1), Some(clone(base)), None)
+    let members: List[cli.registry_cli.Member] = [base, app]
+    let done = run(mut p, d, members, true, false, None, owner_keys())
+    assert(done.status == 0)
+    assert(at(done.out, "/outcome") == "{\"effect\":\"committed\",\"kind\":\"Committed\"}")
+    assert(at(done.out, "/result/origin") == "\"https://127.0.0.1:8443\"")
+    assert(at(done.out, "/result/members/0/name") == "\"one.test/base\"")
+    assert(at(done.out, "/result/members/0/release") == "\"1\"")
+    assert(at(done.out, "/result/members/1/release") == "\"2\"")
+    assert(at(done.out, "/result/members/1/version") == "\"1.0.1\"")
+    assert(at(done.out, "/result/members/1/mode") == "\"preview\"")
+    assert(at(done.out, "/result/members/1/url") == "\"https://127.0.0.1:8443/p/one.test/app@1\"")
+    assert(at(done.out, "/result/members/1/card") == "{\"exports\":1,\"reach\":[]}")
+    assert(at(done.out, "/result/members/1/signer/role") == "\"owner\"")
+    assert(at(done.out, "/result/members/1/scope/generation") == "\"1\"")
+    assert(at(done.out, "/diagnostics/0/code") == "\"registry_classical_owner\"")
+    assert(at(done.out, "/diagnostics/0/severity") == "\"warning\"")
+    assert(at(done.out, "/diagnostics/1") == "missing")
+    let held = clone(p.registry)
+    let again = run(mut p, d, members, true, false, None, map.new())
+    assert(again.status == 0 && p.posts == 2 && unchanged(p.registry, held))
+    assert(at(again.out, "/outcome") == "{\"effect\":\"none\",\"kind\":\"Unchanged\"}")
+    assert(at(again.out, "/result") == at(done.out, "/result"))
+    Ok(())
+}
+
+@test
+fn a_refused_publish_submits_nothing(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    let held = clone(p.registry)
+    let base = member("one.test/base", (0, 0), None, None)
+    let mut stranger: Map[String, Bytes] = map.new()
+    map.insert(mut stranger, "other.pem", pem(bytes_of([7; 32])))
+
+    let absent = member("new.test/base", (0, 0), None, None)
+    let unclaimed = run(mut p, d, [absent], false, false, Some("absent.pem"), map.new())
+    assert(unclaimed.status == 3)
+    assert(at(unclaimed.out, "/error/code") == "\"registry_enrollment_refused\"")
+    assert(at(unclaimed.out, "/result/missing_scopes/0/scope") == "\"new.test\"")
+
+    let wrong = run(mut p, d, [clone(base)], false, false, Some("other.pem"), stranger)
+    assert(wrong.status == 3 && at(wrong.out, "/error/code") == "\"registry_role\"")
+    assert(at(wrong.out, "/outcome/effect") == "\"none\"")
+
+    let app = member("one.test/app", (0, 0), Some(clone(base)), None)
+    let orphan = run(mut p, d, [clone(app)], false, false, None, owner_keys())
+    assert(orphan.status == 3)
+    assert(at(orphan.out, "/error/code") == "\"registry_check_failed\"")
+
+    let plan = run(mut p, d, [clone(base), clone(app)], true, true, None, map.new())
+    assert(plan.status == 0 && at(plan.out, "/contract") == "\"plan\"")
+    assert(at(plan.out, "/outcome") == "{\"effect\":\"none\",\"kind\":\"Planned\"}")
+    assert(at(plan.out, "/result/members/1/proof") == "null")
+    assert(
+        at(plan.out, "/result/members/1/planned_child_roots")
+            == "[\"\(cli.pkg_archive_core.root_display(base.root))\"]",
+    )
+    assert(p.posts == 0 && unchanged(p.registry, held))
+    Ok(())
+}
+
+@test
+fn a_stopped_workspace_names_what_committed_and_resumes(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    p.refuse_after = 1
+    let base = member("one.test/base", (1, 0), None, None)
+    let app = member("one.test/app", (1, 0), Some(clone(base)), None)
+    let last = member("one.test/last", (1, 0), None, None)
+    let members: List[cli.registry_cli.Member] = [base, app, last]
+    let stopped = run(mut p, d, members, true, false, None, owner_keys())
+    assert(at(stopped.out, "/error/code") == "\"registry_quota\"")
+    assert(at(stopped.out, "/outcome/effect") == "\"committed\"")
+    assert(at(stopped.out, "/result/committed") == "[\"one.test/base@1\"]")
+    assert(at(stopped.out, "/result/failed") == "\"one.test/app@1\"")
+    assert(at(stopped.out, "/result/unattempted") == "[\"one.test/last@1\"]")
+    p.refuse_after = 99
+    let done = run(mut p, d, members, true, false, None, owner_keys())
+    assert(done.status == 0 && p.posts == 3)
+    assert(at(done.out, "/result/members/0/release") == "\"1\"")
+    assert(at(done.out, "/result/members/2/release") == "\"3\"")
+    Ok(())
+}

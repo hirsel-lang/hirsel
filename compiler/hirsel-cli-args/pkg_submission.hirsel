@@ -124,39 +124,185 @@ pub fn audit_mixed(
     Ok(take findings)
 }
 
+/// Why registry work stopped, as the published refusal reports it. A `Possible`
+/// effect marks a submission whose commit is unknown.
+pub type Refusal {
+    exit: table.ExitClass,
+    code: String,
+    message: String,
+    retry: Option[u64],
+    effect: std.failure.Effect,
+    details: List[(String, schema.Value)],
+}
+
+pub fn refusal(exit: table.ExitClass, code: String, message: String) -> Refusal {
+    Refusal(
+        exit: clone(exit),
+        code: clone(code),
+        message: clone(message),
+        retry: None,
+        effect: Unchanged,
+        details: [],
+    )
+}
+
+fn refuse(code: String, message: String) -> Refusal {
+    refusal(Refused(), code, message)
+}
+
+pub fn untrusted(message: String) -> Refusal {
+    refusal(Trust(), "registry_trust", message)
+}
+
+pub fn usage(message: String) -> Refusal {
+    refusal(Invalid(), "invalid_input", message)
+}
+
 pub opaque type Submission {
     intent: String,
     roots: String,
     hints: String,
     parts: List[Bytes],
     origin: String,
-    root: Digest,
+    root: Option[Digest],
     status: bool,
 }
 
-fn scoped_intent(
+/// What a publisher states about one release beside its content.
+pub type Statement {
+    description: String,
+    license: Option[String],
+    source_commit: Option[String],
+    allowances: Map[String, List[String]],
+}
+
+/// The scope that owns a scoped package name.
+pub fn scope_of(name: String) -> Result[String, String] {
+    let Some((scope, _)) = std.string.rsplit_once(name, "/") else {
+        return Error("expected a scoped package name")
+    }
+    if !publish_core.pub_is_scoped_name(name) {
+        return Error("expected a scoped package name")
+    }
+    Ok(clone(scope))
+}
+
+fn intent_text(
+    origin: String,
+    action: String,
+    scope: String,
+    generation: u64,
+    root: Option[Digest],
+    body: String,
+) -> String {
+    let pin = match root {
+        Some(value) => "\"\(pkg_archive_core.hex_of(value))\"",
+        None => "null",
+    }
+    "[\"hirsel-intent-v1\",\"\(origin)\",\"\(action)\",\"\(scope)\",\"\(generation)\",\(pin),\(body)]"
+}
+
+/// Refuses `(origin, scope)` pairs that hold no binding in the verified log.
+pub fn unenrolled(scopes: List[(String, String)]) -> Refusal {
+    let mut rows: List[schema.Value] = []
+    for (origin, scope) in scopes {
+        list.push(
+            mut rows,
+            schema
+                .object([
+                ("origin", schema.text(origin)),
+                ("scope", schema.text(scope)),
+                (
+                    "next",
+                    schema
+                        .texts(["hirsel", "registry", "enroll", clone(scope), "--generate-owner"]),
+                ),
+            ]),
+        )
+    }
+    let mut r = refuse(
+        "registry_enrollment_refused",
+        "Enroll the missing scopes before publishing. Choose existing public owner keys (`--owner KEY`) or generate a local owner (`--generate-owner`). For a self-certified scope, resume its original plan or use the scope returned by `registry enroll --self-certified`.",
+    )
+    r.details = [("missing_scopes", schema.array(take rows))]
+    r
+}
+
+fn release_at(history: History, id: String, root: Digest) -> Result[u64, Refusal] {
+    let Some(i) = option.copied(map.get(history.by_root, root)) else {
+        return Error(refuse(
+            "registry_invalid", "\(id) \(pkg_archive_core.root_display(root)): no such release in the verified log",
+        ))
+    }
+    if history.releases[i].id != id {
+        return Error(refuse(
+            "registry_invalid", "\(id) \(pkg_archive_core.root_display(root)): no such release in the verified log",
+        ))
+    }
+    Ok(i)
+}
+
+fn status_plan(
     history: History,
+    action: String,
     id: String,
+    root: Digest,
+    payload: String,
+    take parts: List[Bytes],
+) -> Result[Submission, Refusal] {
+    let i = release_at(history, id, root)?
+    let item = view history.releases[i]
+    if item.taken_down
+        || action == "retire" && item.retired
+        || action == "reinstate" && !item.retired {
+        let state = if item.taken_down {
+            "taken down"
+        } else if item.retired {
+            "already retired"
+        } else {
+            "not retired"
+        }
+        return Error(refuse("registry_predecessor", "\(id) \(item.version) is \(state)"))
+    }
+    let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+        return Error(untrusted("invalid package identity"))
+    }
+    let scope = scope_of(name) ?=> |why| untrusted(why)
+    let Some(held) = map.get(history.scopes, scope) else {
+        return Error(unenrolled([(clone(history.trust.origin), clone(scope))]))
+    }
+    let prior = option.copied(map.get(history.last, root))
+    Ok(status_intent(history, action, scope, held.generation, root, prior, payload, take parts))
+}
+
+fn status_intent(
+    history: History,
+    action: String,
+    scope: String,
     generation: u64,
     root: Digest,
-    action: String,
-    body: String,
-) -> Result[String, String] {
-    let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
-        return Error("invalid package identity")
+    previous: Option[Digest],
+    payload: String,
+    take parts: List[Bytes],
+) -> Submission {
+    let prior = match previous {
+        Some(pin) => "\"\(pkg_archive_core.hex_of(pin))\"",
+        None => "null",
     }
-    if generation == 0 || !publish_core.pub_is_scoped_name(name) {
-        return Error("expected registered package scope")
-    }
-    let mut slash = 0u64
-    for i in 0u64 .. string.byte_len(name) {
-        if string.as_bytes(name)[i] == b'/' {
-            slash = i
-        }
-    }
-    let scope = string.slice(name, 0, slash)
-    Ok(
-        "[\"hirsel-intent-v1\",\"\(history.trust.origin)\",\"\(action)\",\"\(scope)\",\"\(generation)\",\"\(pkg_archive_core.hex_of(root))\",\(body)]",
+    Submission(
+        intent: intent_text(
+            history.trust.origin,
+            action,
+            scope,
+            generation,
+            Some(root), "[\(prior),\(payload)]",
+        ),
+        roots: "[]",
+        hints: "[]",
+        parts: take parts,
+        origin: clone(history.trust.origin),
+        root: Some(root),
+        status: true,
     )
 }
 
@@ -164,79 +310,223 @@ pub fn retirement(
     history: History,
     id: String,
     root: Digest,
-    generation: u64,
     reason: String,
     message: String,
-    now: u64,
-) -> Result[Submission, String] {
-    let _ = verify_pin(history, history.trust.origin, id, root, now)?
-    if reason != "security"
-        && reason != "deprecated"
-        && reason != "invalid"
-        && reason != "renamed"
-        && reason != "other" {
-        return Error("invalid retirement reason")
+) -> Result[Submission, Refusal] {
+    if !list.contains(["security", "deprecated", "invalid", "renamed", "other"], reason) {
+        return Error(usage("invalid retirement reason"))
     }
-    let prior = match option.copied(map.get(history.last, root)) {
-        Some(pin) => "\"\(pkg_archive_core.hex_of(pin))\"",
-        None => "null",
-    }
-    let body = "[\(prior),[\"\(reason)\",\(watch_cli.json_quoted(message))]]"
-    let intent = scoped_intent(history, id, generation, root, "retire", body)?
-    Ok(Submission(
-        intent: take intent,
-        roots: "[]",
-        hints: "[]",
-        parts: [],
-        origin: clone(history.trust.origin),
-        root,
-        status: true,
-    ))
+    let payload = "[\"\(reason)\",\(watch_cli.json_quoted(message))]"
+    status_plan(history, "retire", id, root, payload, [])
 }
 
-pub fn publication(
+pub fn reinstatement(
     history: History,
-    archive: Bytes,
+    id: String,
+    root: Digest,
+    message: String,
+) -> Result[Submission, Refusal] {
+    let payload = "[\(watch_cli.json_quoted(message))]"
+    status_plan(history, "reinstate", id, root, payload, [])
+}
+
+/// Plans a legal removal. A removal the log already holds with the same reason and message
+/// plans its exact intent again, so the registry can finish what that removal started.
+pub fn removal(
+    history: History,
+    id: String,
+    root: Digest,
+    reason: String,
+    message: String,
+) -> Result[Submission, Refusal] {
+    let i = release_at(history, id, root)?
+    let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+        return Error(untrusted("invalid package identity"))
+    }
+    let scope = scope_of(name) ?=> |why| untrusted(why)
+    let payload = "[\(watch_cli.json_quoted(reason)),\(watch_cli.json_quoted(message))]"
+    let mut prior = option.copied(map.get(history.last, root))
+    if history.releases[i].taken_down {
+        for item in history.changes {
+            if item.root == root && item.action == "takedown" {
+                if item.reason != reason || item.message != message {
+                    return Error(refuse(
+                        "registry_predecessor",
+                        "the release already has a different legal removal",
+                    ))
+                }
+                prior = item.previous
+            }
+        }
+    }
+    Ok(status_intent(history, "takedown", scope, 0, root, prior, payload, []))
+}
+
+/// Plans an advisory from one OSV document, which it canonicalises.
+pub fn advisory(
+    history: History,
+    id: String,
+    root: Digest,
+    document: String,
+) -> Result[Submission, Refusal] {
+    let i = release_at(history, id, root)?
+    let mut canonical = ""
+    let mut name = ""
+    region r {
+        let doc = std.json.parse(r, document) ?=> |_| usage("invalid OSV JSON")
+        std.json.push_canonical(mut canonical, doc) ?=> |_| usage("invalid OSV JSON")
+        if let Ok(value) = std.json.text_field(doc, "id") {
+            name = clone(value)
+        }
+    }
+    if string.is_empty(name) {
+        return Error(usage("the OSV record has no ID"))
+    }
+    let osv = string.into_bytes(take canonical)
+    if list.len(osv) > 1048576 {
+        return Error(refuse("registry_too_large", "the OSV record exceeds 1 MiB"))
+    }
+    let _ = withdrawn(osv, name, history.releases[i])
+        ?=> |why| usage("OSV record must cover the exact package and version: \(why)")
+    let hash = pkg_archive_core.hex_of(std.sha256.hash(osv))
+    let payload = "[\(watch_cli.json_quoted(name)),\"\(hash)\"]"
+    status_plan(history, "advise", id, root, payload, [take osv])
+}
+
+/// Plans the withdrawal of an active advisory, dated `now`.
+pub fn withdrawal(
+    history: History,
+    id: String,
+    root: Digest,
+    name: String,
+    now: u64,
+) -> Result[Submission, Refusal] {
+    let i = release_at(history, id, root)?
+    let Some(raw) = map.get(history.releases[i].advisories, name) else {
+        return Error(refuse("registry_invalid", "no active advisory with that ID"))
+    }
+    let prior = string.from_utf8(clone(raw)) ?=> |_| untrusted("invalid OSV advisory")
+    let time = utc_text(now)
+    let mut next = "{\"modified\":\"\(time)\",\"withdrawn\":\"\(time)\""
+    region r {
+        let doc = std.json.parse(r, prior) ?=> |_| untrusted("invalid OSV advisory")
+        let Obj(rows) = doc else {
+            return Error(untrusted("invalid OSV advisory"))
+        }
+        for row in rows {
+            let key = text.as_string(row.key)
+            if key != "modified" && key != "withdrawn" {
+                string.push(mut next, ",\(std.json.quote(key)):")
+                std.json.push_canonical(mut next, row.value)
+                    ?=> |_| untrusted("invalid OSV advisory")
+            }
+        }
+    }
+    string.push_char(mut next, '}')
+    advisory(history, id, root, next)
+}
+
+/// Unix seconds as `YYYY-MM-DDTHH:MM:SSZ`, by the civil-from-days algorithm.
+pub fn utc_text(seconds: u64) -> String {
+    let pad = fn(n: u64, width: u64) -> String {
+        let mut out = "\(n)"
+        while string.byte_len(out) < width {
+            out = "0\(out)"
+        }
+        out
+    }
+    let days = seconds / 86400 + 719468
+    let era = days / 146097
+    let doe = days - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 {
+        mp + 3
+    } else {
+        mp - 9
+    }
+    let year = yoe
+        + era * 400
+        + if month <= 2 {
+            1
+        } else {
+            0
+        }
+    let time = seconds % 86400
+    "\(pad(year,4))-\(pad(month,2))-\(pad(day,2))T\(pad(time/3600,2)):\(pad(time%3600/60,2)):\(pad(time%60,2))Z"
+}
+
+fn released(history: History, id: String, root: Digest, now: u64) -> Result[String, String] {
+    if !map.contains(history.by_root, root) {
+        return Error(
+            "\(id) \(pkg_archive_core.root_display(root)) is not released at \(history.trust.origin); publish it there first",
+        )
+    }
+    verify_pin(history, history.trust.origin, id, root, now)
+}
+
+fn publication_parts(
+    history: History,
+    verified: pkg_archive_core.DecodedPackageArchive,
     generation: u64,
-    description: String,
-    license: Option[String],
-    allowances: Map[String, List[String]],
+    statement: Statement,
+    planned: Map[Digest, (String, String)],
     grant: fn(String) -> Option[u32],
     now: u64,
 ) -> Result[Submission, String] {
     check_fresh(history, now)?
-    let declared = match license {
-        Some(text) => {
-            source.spdx.check(text) ?=> |why| "invalid license: \(why)"
-            watch_cli.json_quoted(text)
+    let declared = match statement.license {
+        Some(spdx) => {
+            source.spdx.check(spdx) ?=> |why| "invalid license: \(why)"
+            watch_cli.json_quoted(spdx)
         },
         None => "null",
     }
-    let verified = pkg_archive_core.verify_package_archive(
-        archive,
-        pkg_archive_core.ARCHIVE_LIMIT,
-        pkg_archive_core.PACKAGE_LIMIT,
-    )?
+    let commit = match statement.source_commit {
+        Some(revision) => {
+            if !source.lock.git_revision(revision) {
+                return Error("invalid source commit")
+            }
+            "\"\(revision)\""
+        },
+        None => "null",
+    }
     let root = verified.head
     let docs = view verified.docs
     let mut parts: List[Bytes] = []
-    let mut roots = "[\"\(pkg_archive_core.hex_of(root))\""
     let mut hints = "["
     let mut intent = ""
     for (pin, content) in verified.entries {
         if pin != root {
+            if map.contains(planned, pin) {
+                continue
+            }
+            let version = released(history, content.id, pin, now)?
+            if version != content.version {
+                return Error("published child differs from release")
+            }
+            let Some(i) = option.copied(map.get(history.release_index, pin)) else {
+                return Error("missing release hint")
+            }
+            if hints != "[" {
+                string.push_char(mut hints, ',')
+            }
+            string.push(
+                mut hints, "[\"\(content.id)\",\"\(version)\",\"\(pkg_archive_core.hex_of(pin))\",\"\(i)\"]",
+            )
             continue
         }
         let mut ceilings = "["
         let mut names: List[String] = []
         for edge in content.bindings {
-            if option.is_none(edge.root) {
-                continue
+            if option.is_some(edge.root) {
+                list.push(mut names, clone(edge.alias))
             }
-            list.push(mut names, clone(edge.alias))
         }
         dep_edit_core.dep_sort_strings(mut names)
-        let mut remaining = clone(allowances)
+        let mut remaining = clone(statement.allowances)
         for name in names {
             if ceilings != "[" {
                 string.push_char(mut ceilings, ',')
@@ -263,8 +553,11 @@ pub fn publication(
                 let Some(tested) = binding.root else {
                     return Error("missing release floor")
                 }
-                if verify_pin(history, history.trust.origin, binding.id, tested, now)?
-                    != "\(binding.major).\(binding.floor_minor).\(binding.floor_patch)" {
+                let version = match map.get(planned, tested) {
+                    Some((_, label)) => clone(label),
+                    None => released(history, binding.id, tested, now)?,
+                }
+                if version != "\(binding.major).\(binding.floor_minor).\(binding.floor_patch)" {
                     return Error("unverified floor for \(binding.id)")
                 }
             }
@@ -277,43 +570,71 @@ pub fn publication(
             doc = "\"\(pkg_archive_core.root_display(hash))\""
         }
         let m = content.min_hirsel
-        let body = "[\"publish-v5\",\"\(content.id)\",\"\(content.version)\",\"\(m.0).\(m.1).\(m.2)\",\(watch_cli.json_quoted(description)),\(declared),null,null,\(ceilings),\(doc)]"
-        intent = scoped_intent(history, content.id, generation, root, "publish", body)?
+        let body = "[\"publish-v5\",\"\(content.id)\",\"\(content.version)\",\"\(m.0).\(m.1).\(m.2)\",\(watch_cli.json_quoted(statement.description)),\(declared),\(commit),null,\(ceilings),\(doc)]"
+        intent = intent_text(
+            history.trust.origin,
+            "publish",
+            scope_of(content.name)?,
+            generation,
+            Some(root),
+            body,
+        )
         list.push(mut parts, pkg_archive_core.zstd_raw_frame(content.raw))
     }
-    for (pin, content) in verified.entries {
-        if pin == root {
-            continue
-        }
-        let version = verify_pin(history, history.trust.origin, content.id, pin, now)?
-        if version != content.version {
-            return Error("published child differs from release")
-        }
-        let Some(i) = option.copied(map.get(history.release_index, pin)) else {
-            return Error("missing release hint")
-        }
-        let hex = pkg_archive_core.hex_of(pin)
-        string.push(mut roots, ",\"\(hex)\"")
-        if hints != "[" {
-            string.push_char(mut hints, ',')
-        }
-        string.push(mut hints, "[\"\(content.id)\",\"\(version)\",\"\(hex)\",\"\(i)\"]")
-        list.push(mut parts, pkg_archive_core.zstd_raw_frame(content.raw))
-    }
-    string.push_char(mut roots, ']')
     string.push_char(mut hints, ']')
     if let Some(payload) = docs {
         list.push(mut parts, clone(payload))
     }
     Ok(Submission(
         intent: take intent,
-        roots: take roots,
+        roots: "[\"\(pkg_archive_core.hex_of(root))\"]",
         hints: take hints,
         parts: take parts,
         origin: clone(history.trust.origin),
-        root,
+        root: Some(root),
         status: false,
     ))
+}
+
+/// Plans one release from a verified archive. Every child must already be released in the
+/// receiving log, so the submission carries the head frame and a hint for each child. `planned`
+/// names children an earlier member of the same command would release; their hints are absent,
+/// so such a plan is for display and signer choice only.
+pub fn publication(
+    history: History,
+    archive: Bytes,
+    statement: Statement,
+    planned: Map[Digest, (String, String)],
+    grant: fn(String) -> Option[u32],
+    now: u64,
+) -> Result[Submission, Refusal] {
+    let verified = pkg_archive_core.verify_package_archive(
+        archive,
+        pkg_archive_core.ARCHIVE_LIMIT,
+        pkg_archive_core.PACKAGE_LIMIT,
+    )
+        ?=> |why| refuse("registry_check_failed", why)
+    let mut at = 0u64
+    while verified.entries[at].0 != verified.head {
+        at += 1
+    }
+    let head = view verified.entries[at].1
+    let scope = scope_of(head.name) ?=> |why| refuse("registry_check_failed", why)
+    let Some(held) = map.get(history.scopes, scope) else {
+        return Error(unenrolled([(clone(history.trust.origin), clone(scope))]))
+    }
+    let plan = publication_parts(history, verified, held.generation, statement, planned, grant, now)
+        ?=> |why| refuse("registry_check_failed", why)
+    for item in history.releases {
+        if item.id == head.id
+            && item.version == head.version
+            && (Some(item.root) != plan.root || option.is_none(settled_leaf(history, plan))) {
+            return Error(refuse(
+                "registry_label_conflict", "\(head.id) \(head.version) is already released as \(pkg_archive_core.root_display(item.root))",
+            ))
+        }
+    }
+    Ok(take plan)
 }
 
 fn put_part(mut out: Bytes, data: Bytes) {
@@ -336,20 +657,19 @@ fn get_part(raw: Bytes, mut at: u64, limit: u64) -> Result[Bytes, String] {
     Ok(clone(list.slice(raw, at - n, at)))
 }
 
-pub fn encode_submission(
-    plan: Submission,
-    key: Bytes,
-    sign: scoped fn(Bytes) -> Result[Bytes, String],
-) -> Result[Bytes, String] {
-    let proof = sign(string.as_bytes(plan.intent))?
-    if list.len(key) != 32
-        || list.len(proof) != 64
-        || !ed25519.verify(key, string.as_bytes(plan.intent), proof) {
-        return Error("invalid submission signature")
+/// The exact `/v1/submit` body: the intent signed once by `signer`, then each part.
+pub fn signed_submission(plan: Submission, signer: Signer) -> Result[Bytes, Refusal] {
+    let proof = prove(signer, string.as_bytes(plan.intent))
+    let subject = subject_of(signer)
+    if !proved(subject, string.as_bytes(plan.intent), proof) {
+        return Error(refusal(
+            Negative(),
+            "internal", "\(signer.source) produced an invalid signature",
+        ))
     }
-    let metadata = "[\(plan.intent),[\"ed25519\",\"\(std.base64.encode_string(key))\"],\"\(std.base64.encode_string(proof))\",\(plan.roots),\(plan.hints)]"
+    let metadata = "[\(plan.intent),\(subject),\"\(std.base64.encode_string(proof))\",\(plan.roots),\(plan.hints)]"
     if string.byte_len(metadata) > 1048576 {
-        return Error("submission metadata exceeds 1 MiB")
+        return Error(refuse("registry_too_large", "submission metadata exceeds 1 MiB"))
     }
     let mut out: Bytes = []
     put_part(mut out, string.as_bytes(metadata))
@@ -359,37 +679,23 @@ pub fn encode_submission(
     Ok(take out)
 }
 
-pub fn verify_submission(
-    plan: Submission,
-    authorized_key: Bytes,
-    raw: Bytes,
-) -> Result[(), String] {
-    let mut at = 0u64
-    let metadata = string.from_utf8(get_part(raw, mut at, 1048576)?)
-        ?=> |_| "invalid submission metadata"
-    let row = fields(metadata)?
-    if list.len(row) != 5 || row[0] != plan.intent || row[3] != plan.roots || row[4] != plan.hints {
-        return Error("submission differs from expected intent or closure")
-    }
-    let proof = decode64(text(row[2])?)?
-    if list.len(authorized_key) != 32
-        || row[1] != "[\"ed25519\",\"\(std.base64.encode_string(authorized_key))\"]"
-        || list.len(proof) != 64
-        || !ed25519.verify(authorized_key, string.as_bytes(plan.intent), proof) {
-        return Error("unauthorized submission")
-    }
-    for part in plan.parts {
-        if get_part(raw, mut at, list.len(part))? != part {
-            return Error("wrong submission payload")
-        }
-    }
-    if at != list.len(raw) {
-        return Error("trailing submission bytes")
-    }
-    Ok(())
+pub fn plan_intent(plan: Submission) -> String {
+    clone(plan.intent)
 }
 
-pub fn receipt(plan: Submission, raw: Bytes) -> Result[(u64, u64), String] {
+/// The OSV document an advisory plan submits beside its intent.
+pub fn plan_document(plan: Submission) -> Option[String] {
+    if !plan.status || list.is_empty(plan.parts) {
+        return None
+    }
+    result.ok(string.from_utf8(clone(plan.parts[0])))
+}
+
+pub fn intent_digest(plan: Submission) -> Digest {
+    std.sha256.hash(string.as_bytes(plan.intent))
+}
+
+fn receipt(plan: Submission, raw: Bytes) -> Result[(u64, u64), String] {
     if list.len(raw) > 4096 {
         return Error("oversized submission receipt")
     }
@@ -400,8 +706,15 @@ pub fn receipt(plan: Submission, raw: Bytes) -> Result[(u64, u64), String] {
         "log"
     }
     if list.len(row) != 4
-        || text(row[0])? != "\(discovery_cli_core.disc_origin_authority(plan.origin))/\(prefix)"
-        || digest(row[3])? != plan.root {
+        || text(row[0])? != "\(discovery_cli_core.disc_origin_authority(plan.origin))/\(prefix)" {
+        return Error("wrong registry submission receipt")
+    }
+    let root = if row[3] == "null" {
+        None
+    } else {
+        Some(digest(row[3])?)
+    }
+    if root != plan.root {
         return Error("wrong registry submission receipt")
     }
     let index = decimal(text(row[1])?)?
@@ -412,7 +725,8 @@ pub fn receipt(plan: Submission, raw: Bytes) -> Result[(u64, u64), String] {
     Ok((index, size))
 }
 
-pub fn confirm(history: History, plan: Submission, raw: Bytes, now: u64) -> Result[(), String] {
+/// Accepts a receipt only when the refreshed signed history holds the exact submitted intent.
+pub fn confirm(history: History, plan: Submission, raw: Bytes, now: u64) -> Result[u64, String] {
     check_fresh(history, now)?
     let (index, size) = receipt(plan, raw)?
     let head = if plan.status {
@@ -420,228 +734,107 @@ pub fn confirm(history: History, plan: Submission, raw: Bytes, now: u64) -> Resu
     } else {
         history.log.size
     }
-    let expected = (plan.root, std.sha256.hash(string.as_bytes(plan.intent)))
     if history.trust.origin != plan.origin
         || head < size
-        || option.copied(map.get(history.events, (plan.status, index))) != Some(expected) {
+        || settled_leaf(history, plan) != Some(index) {
         return Error("receipt lacks signed inclusion of the submitted intent")
     }
-    Ok(())
+    Ok(index)
 }
 
-pub fn submit(
-    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
-    clock: Clock,
-    history: History,
-    plan: Submission,
-    key: Bytes,
-    body: Bytes,
-) -> Result[History, String] waits {
-    if history.trust.origin != plan.origin {
-        return Error("wrong submission origin")
+/// The leaf that already records this exact intent, if any.
+pub fn settled_leaf(history: History, plan: Submission) -> Option[u64] {
+    let expected = (plan.root, intent_digest(plan))
+    for (at, event) in history.events {
+        if at.0 == plan.status && event == expected {
+            return Some(at.1)
+        }
     }
-    let _ = signing_authority(history, plan, key, host.wall_ms(clock) / 1000)?
-    verify_submission(plan, key, body)?
-    let reply = exchange("\(plan.origin)/v1/submit", body, 4096)?
-    let _ = receipt(plan, reply)?
-    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
-        exchange(url, b"", limit)
-    }
-    let now = host.wall_ms(clock) / 1000
-    let updated = refresh(history.trust, Some(clone(history)), now, read)?
-    confirm(updated, plan, reply, now)?
-    Ok(take updated)
+    None
 }
 
-pub type Role = Owner | Publisher(Option[List[String]])
+/// Packages of `None` allow the whole scope; the flag allows advisories.
+pub type Role = Owner | Publisher(Option[List[String]], bool)
 
-pub type Authority {
-    scope: String,
+pub type ScopeGrants {
     generation: u64,
-    key: Bytes,
-    role: Role,
+    leaf: u64,
+    rows: List[String],
+    roles: Map[String, Role],
 }
 
-pub type Received {
-    plan: Submission,
-    archive: Option[Bytes],
-    allowances: Map[String, List[String]],
+pub fn scope_grants(history: History, scope: String) -> Option[ScopeGrants] {
+    match map.get(history.scopes, scope) {
+        Some(held) => Some(clone(held)),
+        None => None,
+    }
 }
 
-fn read_ceilings(raw: String) -> Result[Map[String, List[String]], String] {
-    let mut result: Map[String, List[String]] = map.new()
-    for entry in fields(raw)? {
-        let pair = fields(entry)?
-        if list.len(pair) != 2 {
-            return Error("invalid ceiling")
-        }
-        let name = text(pair[0])?
-        if map.contains(result, name) {
-            return Error("duplicate ceiling")
-        }
-        let mut grants: List[String] = []
-        for kind in fields(pair[1])? {
-            list.push(mut grants, text(kind)?)
-        }
-        map.insert(mut result, take name, take grants)
+pub fn permits(role: Role, action: String, package: String) -> bool {
+    match role {
+        Owner => action != "takedown",
+        Publisher(packages, advise) => {
+            if action != "publish" && !(action == "advise" && advise) {
+                return false
+            }
+            match packages {
+                Some(allowed) => list.contains(allowed, package),
+                None => true,
+            }
+        },
     }
-    Ok(take result)
 }
 
-fn read_publication(
-    history: History,
-    authority: Authority,
-    raw: Bytes,
-    mut at: u64,
-    row: List[String],
-    intent: List[String],
-    grant: fn(String) -> Option[u32],
-    now: u64,
-) -> Result[Received, String] {
-    let body = fields(intent[6])?
-    if list.len(body) != 10
-        || text(body[0])? != "publish-v5"
-        || body[6] != "null"
-        || body[7] != "null" {
-        return Error("unsupported publish body")
+/// The role under which `subject` may submit this plan in the current generation.
+pub fn authorize(history: History, plan: Submission, subject: String) -> Result[Role, Refusal] {
+    let row = fields(plan.intent) ?=> |why| untrusted(why)
+    let action = text(row[2]) ?=> |why| untrusted(why)
+    let name = text(row[3]) ?=> |why| untrusted(why)
+    let (label, print) = fingerprint(subject) ?=> |why| untrusted(why)
+    if action == "takedown" {
+        let mut legal: Bytes = []
+        pkg_archive_core.write_digest(mut legal, history.trust.legal_key)
+        if subject != "[\"ed25519\",\"\(std.base64.encode_string(legal))\"]" {
+            return Error(refuse(
+                "registry_authority", "\(label) \(print) is not the legal key pinned for this registry",
+            ))
+        }
+        return Ok(Owner)
     }
-    let Some((name, _)) = pkg_archive_core.split_pkg_id(text(body[1])?) else {
-        return Error("invalid package identity")
+    let Some(held) = map.get(history.scopes, name) else {
+        return Error(unenrolled([(clone(history.trust.origin), clone(name))]))
     }
-    let Some(package) = string.strip_prefix(name, "\(authority.scope)/") else {
-        return Error("role")
+    if row[4] != "\"\(held.generation)\"" {
+        return Error(refuse(
+            "registry_stale_generation", "\(name) is at generation \(held.generation)",
+        ))
     }
-    if option.is_some(string.find(package, 0, "/")) {
-        return Error("role")
-    }
-    if let Publisher(Some(allowed)) = authority.role {
-        let mut ok = false
-        for item in allowed {
-            if item == package {
-                ok = true
+    let mut package = ""
+    if let Some(root) = plan.root {
+        let id = if plan.status {
+            let Some(i) = option.copied(map.get(history.by_root, root)) else {
+                return Error(untrusted("unknown release"))
+            }
+            clone(history.releases[i].id)
+        } else {
+            let body = fields(row[6]) ?=> |why| untrusted(why)
+            text(body[1]) ?=> |why| untrusted(why)
+        }
+        if let Some((full, _)) = pkg_archive_core.split_pkg_id(id) {
+            if let Some((_, leaf)) = std.string.rsplit_once(full, "/") {
+                package = clone(leaf)
             }
         }
-        if !ok {
-            return Error("role")
-        }
     }
-    let license = if body[5] == "null" {
-        None
-    } else {
-        Some(text(body[5])?)
+    let Some(role) = map.get(held.roles, subject) else {
+        return Error(refuse("registry_authority", "\(label) \(print) holds no grant for \(name)"))
     }
-    let allowances = read_ceilings(body[8])?
-    let roots = fields(row[3])?
-    let head = digest(intent[5])?
-    if list.is_empty(roots)
-        || list.len(roots) > pkg_archive_core.PACKAGE_LIMIT
-        || digest(roots[0])? != head {
-        return Error("invalid frame roots")
+    if !permits(role, action, package) {
+        return Error(refuse(
+            "registry_role", "\(label) \(print) may not \(action) \(name)/\(package)",
+        ))
     }
-    let mut entries: List[(Digest, Bytes)] = []
-    let mut total = 0u64
-    for value in roots {
-        let root = digest(value)?
-        let frame = get_part(raw, mut at, pkg_archive_core.ARCHIVE_LIMIT)?
-        let data = pkg_archive_core.decode_zstd_single_frame(
-            frame,
-            mut total,
-            pkg_archive_core.ARCHIVE_LIMIT,
-        )?
-        list.push(mut entries, (root, take data))
-    }
-    let mut docs: Option[Bytes] = None
-    if body[9] != "null" {
-        docs = Some(get_part(raw, mut at, pkg_archive_core.DOCS_LIMIT)?)
-    }
-    let archive = pkg_archive_core.encode_library_archive(head, entries, docs)
-    let plan = publication(
-        history,
-        archive,
-        authority.generation,
-        text(body[4])?,
-        license,
-        allowances,
-        grant,
-        now,
-    )?
-    Ok(Received(plan: take plan, archive: Some(take archive), allowances: take allowances))
-}
-
-// The current grant comes from the registry, never from the wire subject.
-pub fn receive(
-    history: History,
-    authority: Authority,
-    raw: Bytes,
-    grant: fn(String) -> Option[u32],
-    now: u64,
-) -> Result[Received, String] {
-    if list.len(raw) > pkg_archive_core.ARCHIVE_LIMIT + 1048580 {
-        return Error("oversized submission")
-    }
-    let mut at = 0u64
-    let metadata = string.from_utf8(get_part(raw, mut at, 1048576)?)
-        ?=> |_| "invalid submission metadata"
-    let row = fields(metadata)?
-    if list.len(row) != 5 {
-        return Error("invalid submission")
-    }
-    let intent = fields(row[0])?
-    if list.len(intent) != 7
-        || text(intent[0])? != "hirsel-intent-v1"
-        || text(intent[1])? != history.trust.origin
-        || text(intent[3])? != authority.scope {
-        return Error("authority")
-    }
-    let proof = decode64(text(row[2])?)?
-    if list.len(authority.key) != 32
-        || row[1] != "[\"ed25519\",\"\(std.base64.encode_string(authority.key))\"]"
-        || list.len(proof) != 64
-        || !ed25519.verify(authority.key, string.as_bytes(row[0]), proof) {
-        return Error("authority")
-    }
-    if decimal(text(intent[4])?)? != authority.generation {
-        return Error("stale-generation")
-    }
-    let action = text(intent[2])?
-    let received = if action == "publish" {
-        read_publication(history, authority, raw, mut at, row, intent, grant, now)?
-    } else if action == "retire" {
-        let Owner = authority.role else {
-            return Error("role")
-        }
-        let pin = digest(intent[5])?
-        let Some(i) = option.copied(map.get(history.by_root, pin)) else {
-            return Error("unknown retirement root")
-        }
-        let body = fields(intent[6])?
-        if list.len(body) != 2 {
-            return Error("invalid retirement")
-        }
-        let payload = fields(body[1])?
-        if list.len(payload) != 2 {
-            return Error("invalid retirement payload")
-        }
-        let plan = retirement(
-            history,
-            history.releases[i].id,
-            pin,
-            authority.generation,
-            text(payload[0])?,
-            text(payload[1])?,
-            now,
-        )?
-        Received(plan: take plan, archive: None, allowances: map.new())
-    } else {
-        return Error("unsupported submission action")
-    }
-    if at != list.len(raw)
-        || row[0] != received.plan.intent
-        || row[3] != received.plan.roots
-        || row[4] != received.plan.hints {
-        return Error("submission disagrees with verified inputs")
-    }
-    Ok(take received)
+    Ok(clone(role))
 }
 
 pub fn public_trust() -> Result[Trust, String] {
@@ -659,30 +852,11 @@ pub fn public_trust() -> Result[Trust, String] {
     Ok(take trust)
 }
 
-pub fn signed_submission(plan: Submission, seed: Bytes) -> Result[(Bytes, Bytes), String] {
-    if list.len(seed) != 32 {
-        return Error("expected a 32-byte Ed25519 seed")
-    }
-    let key = ed25519_core.ed25519_public_key(seed)
-    let wire = encode_submission(
-        plan,
-        key,
-        scoped fn(intent: Bytes) -> Result[Bytes, String] {
-            Ok(ed25519_core.ed25519_sign(seed, key, intent))
-        },
-    )?
-    Ok((take key, take wire))
-}
-
-type ScopeGrants {
-    generation: u64,
-    roles: Map[String, Role],
-}
-
 fn replay_grants(
     mut history: History,
     row: List[String],
     initial: bool,
+    leaf: u64,
     now: u64,
 ) -> Result[(), String] {
     if list.len(row) != 6 || decimal(text(row[4])?)? > now {
@@ -769,7 +943,11 @@ fn replay_grants(
                 }
                 allow = Some(take packages)
             }
-            map.insert(mut roles, clone(grant[1]), Publisher(take allow))
+            map.insert(
+                mut roles,
+                clone(grant[1]),
+                Publisher(take allow, grant[3] == "[\"advise\",\"publish\"]"),
+            )
         } else {
             return Error("invalid registry role")
         }
@@ -780,54 +958,93 @@ fn replay_grants(
     if initial && !map.contains(roles, evidence[0]) {
         return Error("authority")
     }
-    map.insert(mut history.scopes, take scope, ScopeGrants(generation, roles: take roles))
+    let rows = fields(row[index])?
+    let intent = digest(evidence[1])?
+    list.push(
+        mut history.bindings,
+        Binding(
+            scope: clone(scope),
+            generation,
+            leaf,
+            rows: clone(rows),
+            evidence: if initial {
+                Some(digest(row[3])?)
+            } else {
+                None
+            },
+            time: decimal(text(row[4])?)?,
+            signer: clone(evidence[0]),
+            intent,
+        ),
+    )
+    map.insert(
+        mut history.scopes,
+        take scope,
+        ScopeGrants(generation, leaf, rows: take rows, roles: take roles),
+    )
+    map.insert(mut history.events, (false, leaf), (None, intent))
     Ok(())
 }
 
-pub fn signing_authority(
+/// The canonical grant rows of one scope, as the log records them.
+pub fn grant_rows(grants: ScopeGrants) -> List[String] {
+    clone(grants.rows)
+}
+
+/// Packs one member with the content of every package it reaches, from `staged` first and then
+/// from the receiving log, and lists the child roots it reached. A child whose route selects
+/// another log is refused.
+pub fn closure(
     history: History,
-    plan: Submission,
-    key: Bytes,
-    now: u64,
-) -> Result[Authority, String] {
-    check_fresh(history, now)?
-    if history.trust.origin != plan.origin || list.len(key) != 32 {
-        return Error("authority")
-    }
-    let intent = fields(plan.intent)?
-    let name = text(intent[3])?
-    let Some(scope) = map.get(history.scopes, name) else {
-        return Error("unclaimed scope")
-    }
-    if decimal(text(intent[4])?)? != scope.generation {
-        return Error("stale-generation")
-    }
-    let subject = "[\"ed25519\",\"\(std.base64.encode_string(key))\"]"
-    let Some(role) = map.get(scope.roles, subject) else {
-        return Error("authority")
-    }
-    if let Publisher(allow) = role {
-        if plan.status {
-            return Error("role")
+    root: Digest,
+    staged: Map[Digest, Bytes],
+    docs: Option[Bytes],
+    table: Routes,
+    store: Dir,
+    read: scoped fn(String, u64) -> Result[Bytes, String] waits,
+) -> Result[(Bytes, List[Digest]), String] waits {
+    let mut found: List[(Digest, Bytes)] = []
+    let mut children: List[Digest] = []
+    let mut seen: Map[Digest, bool] = map.new()
+    let mut pending: List[(String, Digest)] = [("package", root)]
+    map.insert(mut seen, root, true)
+    let receiving = trust_digest(history.trust)
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let (id, pin) = clone(pending[at])
+        at += 1
+        if pin != root {
+            let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+                return Error("invalid package identity \(id)")
+            }
+            let route = route_for(table, name, None)?
+            if route.origin != history.trust.origin || trust_digest(route) != receiving {
+                return Error(
+                    "\(id): its registry route selects \(route.origin) with different log trust from \(history.trust.origin); route the dependency to the receiving registry and publish it there first",
+                )
+            }
+            list.push(mut children, pin)
         }
-        if let Some(packages) = allow {
-            let body = fields(intent[6])?
-            let id = text(body[1])?
-            let Some((package, _)) = pkg_archive_core.split_pkg_id(id) else {
-                return Error("invalid package identity")
-            }
-            let Some((_, leaf)) = std.string.rsplit_once(package, "/") else {
-                return Error("unscoped package")
-            }
-            if !list.contains(packages, leaf) {
-                return Error("role")
+        let content = match map.get(staged, pin) {
+            Some(raw) => pkg_archive_core.decode_content(raw, pin)?,
+            None => {
+                let Some(i) = option.copied(map.get(history.by_root, pin)) else {
+                    return Error(
+                        "\(id) \(pkg_archive_core.root_display(pin)) is not released at \(history.trust.origin); publish it there first",
+                    )
+                }
+                load_frame(history, history.releases[i], store, false, read)?
+            },
+        }
+        for edge in content.bindings {
+            if let Some(child) = edge.root {
+                if !map.contains(seen, child) {
+                    map.insert(mut seen, child, true)
+                    list.push(mut pending, (clone(edge.id), child))
+                }
             }
         }
+        list.push(mut found, (pin, clone(content.raw)))
     }
-    Ok(Authority(
-        scope: take name,
-        generation: scope.generation,
-        key: clone(key),
-        role: clone(role),
-    ))
+    Ok((pkg_archive_core.encode_library_archive(root, found, docs), take children))
 }

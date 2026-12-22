@@ -1,0 +1,293 @@
+pub type SignerKind = MlDsa65 | RawEd25519 | OpenSsh
+
+pub opaque type Signer {
+    kind: SignerKind,
+    seed: Bytes,
+    public: Bytes,
+    source: String,
+}
+
+const INTENT_NAMESPACE: String = "hirsel-intent"
+
+const SSH_ED25519: String = "ssh-ed25519"
+
+const SK_ED25519: String = "sk-ssh-ed25519@openssh.com"
+
+fn ed25519_prefix() -> Bytes {
+    clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+}
+
+fn new_signer(kind: SignerKind, seed: Bytes, source: String) -> Signer {
+    let public = match kind {
+        MlDsa65 => mldsa65_key.public_key(seed),
+        _ => ed25519_core.ed25519_public_key(seed),
+    }
+    Signer(kind, seed: clone(seed), public: take public, source: clone(source))
+}
+
+/// The raw 32-byte Ed25519 seed form used by fixture keys and the legal key.
+pub fn ed25519_signer(seed: Bytes, source: String) -> Result[Signer, String] {
+    if list.len(seed) != 32 {
+        return Error("expected a 32-byte Ed25519 seed")
+    }
+    Ok(new_signer(RawEd25519, seed, source))
+}
+
+pub fn mldsa65_signer(seed: Bytes, source: String) -> Result[Signer, String] {
+    if list.len(seed) != 32 {
+        return Error("expected a 32-byte ML-DSA-65 seed")
+    }
+    Ok(new_signer(MlDsa65, seed, source))
+}
+
+/// The unencrypted PKCS#8 PEM of a raw Ed25519 seed (RFC 8410).
+pub fn ed25519_pem(seed: Bytes) -> String {
+    let mut der = ed25519_prefix()
+    list.append(mut der, seed)
+    let body = std.base64.encode_string(der)
+    mldsa65_key.zero_bytes(mut der)
+    "-----BEGIN PRIVATE KEY-----\n\(body)\n-----END PRIVATE KEY-----\n"
+}
+
+fn pem_body(text: String, label: String) -> Option[Bytes] {
+    let trimmed = string.trim(text)
+    let Some(rest) = string.strip_prefix(trimmed, "-----BEGIN \(label)-----") else {
+        return None
+    }
+    let Some(body) = string.strip_suffix(rest, "-----END \(label)-----") else {
+        return None
+    }
+    let mut compact: Bytes = []
+    for b in string.as_bytes(body) {
+        if b != b'\n' && b != b'\r' && b != b' ' && b != b'\t' {
+            list.push(mut compact, b)
+        }
+    }
+    let mut der: Bytes = []
+    if !std.base64.decode(mut der, compact) {
+        return None
+    }
+    Some(take der)
+}
+
+fn pkcs8_signer(der: Bytes, source: String) -> Option[Signer] {
+    let n = list.len(der)
+    let ml = mldsa65_key.seed_prefix()
+    if n == 54 && list.slice(der, 0, 22) == ml {
+        return Some(new_signer(MlDsa65, list.slice(der, 22, 54), source))
+    }
+    if n < 48 {
+        return None
+    }
+    let mut head = clone(list.slice(der, 0, 16))
+    let seed = list.slice(der, 16, 48)
+    if n == 48 && head == ed25519_prefix() {
+        return Some(new_signer(RawEd25519, seed, source))
+    }
+    // RFC 5958 version 1 also carries the public key, as [1] BIT STRING with either tagging.
+    let tail = list.slice(der, 48, n)
+    let bare = n == 83 && list.slice(tail, 0, 3) == b"\x81\x21\x00"
+    let wrapped = n == 85 && list.slice(tail, 0, 5) == b"\xa1\x23\x03\x21\x00"
+    let length: u64 = int.widen(head[1])
+    if !bare && !wrapped || length != n - 2 || head[4] != 1 {
+        return None
+    }
+    head[1] = 0x2e
+    head[4] = 0
+    let signer = new_signer(RawEd25519, seed, source)
+    if head != ed25519_prefix() || list.slice(der, n - 32, n) != signer.public {
+        return None
+    }
+    Some(take signer)
+}
+
+fn ssh_blob(key: Bytes) -> Bytes {
+    let mut out: Bytes = []
+    put_part(mut out, string.as_bytes(SSH_ED25519))
+    put_part(mut out, key)
+    take out
+}
+
+fn openssh_signer(blob: Bytes, source: String) -> Result[Signer, String] {
+    let malformed = "\(source) is a malformed OpenSSH private key"
+    let magic = b"openssh-key-v1\x00"
+    let size = list.len(blob)
+    if size < 15 || list.slice(blob, 0, 15) != magic {
+        return Error(malformed)
+    }
+    let mut at = 15u64
+    let part = fn(raw: Bytes, mut pos: u64, why: String) -> Result[Bytes, String] {
+        Ok(get_part(raw, mut pos, list.len(raw)) ?=> |_| clone(why))
+    }
+    let cipher = part(blob, mut at, malformed)?
+    let kdf = part(blob, mut at, malformed)?
+    let _ = part(blob, mut at, malformed)?
+    if cipher != b"none" || kdf != b"none" {
+        return Error(
+            "\(source) is passphrase-protected; use an unencrypted key file with --key",
+        )
+    }
+    if size - at < 4 || list.word_be::[u32](blob, at) != 1 {
+        return Error(malformed)
+    }
+    at += 4
+    let public = part(blob, mut at, malformed)?
+    let private = part(blob, mut at, malformed)?
+    if at != size
+        || list.len(private) < 8
+        || list.word_be::[u32](private, 0) != list.word_be::[u32](private, 4) {
+        return Error(malformed)
+    }
+    at = 8
+    let kind = part(private, mut at, malformed)?
+    if kind == string.as_bytes(SK_ED25519) {
+        return Error("\(source) is a security-key file, which signs only through ssh-agent")
+    }
+    if kind != string.as_bytes(SSH_ED25519) {
+        let name = std.result.unwrap_or(string.from_utf8(take kind), "different")
+        return Error("\(source) holds a \(name) key; only Ed25519 keys sign registry intents")
+    }
+    let key = part(private, mut at, malformed)?
+    let secret = part(private, mut at, malformed)?
+    if list.len(key) != 32
+        || list.len(secret) != 64
+        || list.slice(secret, 32, 64) != key
+        || public != ssh_blob(key) {
+        return Error(malformed)
+    }
+    let signer = new_signer(OpenSsh, list.slice(secret, 0, 32), source)
+    if signer.public != key {
+        return Error(malformed)
+    }
+    Ok(take signer)
+}
+
+/// Reads one unencrypted private key: PKCS#8 Ed25519 or ML-DSA-65, or an OpenSSH Ed25519 file.
+pub fn read_key(data: Bytes, source: String) -> Result[Signer, String] {
+    let not_pem = "\(source) is not a PEM PKCS#8 or OpenSSH private key"
+    let text = string.from_utf8(clone(data)) ?=> |_| clone(not_pem)
+    if let Some(der) = pem_body(text, "PRIVATE KEY") {
+        let Some(take signer) = pkcs8_signer(der, source) else {
+            return Error(
+                "\(source) is neither an Ed25519 (RFC 8410) nor an ML-DSA-65 seed-only (RFC 9881) PKCS#8 key",
+            )
+        }
+        return Ok(take signer)
+    }
+    if let Some(blob) = pem_body(text, "OPENSSH PRIVATE KEY") {
+        return openssh_signer(blob, source)
+    }
+    Error(not_pem)
+}
+
+pub fn signer_source(signer: Signer) -> String {
+    clone(signer.source)
+}
+
+/// The canonical subject a grant names for this key.
+pub fn subject_of(signer: Signer) -> String {
+    let kind = match signer.kind {
+        MlDsa65 => "ml-dsa-65",
+        _ => "ed25519",
+    }
+    "[\"\(kind)\",\"\(std.base64.encode_string(signer.public))\"]"
+}
+
+fn sshsig_data(msg: Bytes) -> Bytes {
+    let mut out = clone(b"SSHSIG")
+    put_part(mut out, string.as_bytes(INTENT_NAMESPACE))
+    put_part(mut out, b"")
+    put_part(mut out, b"sha512")
+    let hash = std.sha512.hash(msg)
+    let mut raw: Bytes = list.with_capacity(64)
+    for i in 0u64 .. 64 {
+        list.push(mut raw, hash[i])
+    }
+    put_part(mut out, raw)
+    take out
+}
+
+fn sshsig(public: Bytes, signature: Bytes) -> Bytes {
+    let mut out = clone(b"SSHSIG\x00\x00\x00\x01")
+    put_part(mut out, ssh_blob(public))
+    put_part(mut out, string.as_bytes(INTENT_NAMESPACE))
+    put_part(mut out, b"")
+    put_part(mut out, b"sha512")
+    let mut inner: Bytes = []
+    put_part(mut inner, string.as_bytes(SSH_ED25519))
+    put_part(mut inner, signature)
+    put_part(mut out, inner)
+    take out
+}
+
+/// The proof bytes for one exact intent. OpenSSH keys sign in the `hirsel-intent` namespace.
+pub fn prove(signer: Signer, msg: Bytes) -> Bytes {
+    match signer.kind {
+        MlDsa65 => mldsa65_key.sign(signer.seed, msg),
+        RawEd25519 => ed25519_core.ed25519_sign(signer.seed, signer.public, msg),
+        OpenSsh => sshsig(
+            signer.public,
+            ed25519_core.ed25519_sign(signer.seed, signer.public, sshsig_data(msg)),
+        ),
+    }
+}
+
+/// Whether `proof` is a key proof by `subject` over `msg`. Security keys and OIDC tokens are
+/// verified by the registry only.
+pub fn proved(subject: String, msg: Bytes, proof: Bytes) -> bool {
+    let Ok(row) = fields(subject) else {
+        return false
+    }
+    if list.len(row) != 2 {
+        return false
+    }
+    let (Ok(kind), Ok(encoded)) = (text(row[0]), text(row[1])) else {
+        return false
+    }
+    let Ok(key) = decode64(encoded) else {
+        return false
+    }
+    let n = list.len(proof)
+    if kind == "ml-dsa-65" {
+        return list.len(key) == 1952 && n == 3309 && evaluator.ml_verify.verify(key, msg, proof)
+    }
+    if kind != "ed25519" || list.len(key) != 32 || n < 64 {
+        return false
+    }
+    if n == 64 {
+        return ed25519.verify(key, msg, proof)
+    }
+    let signature = list.slice(proof, n - 64, n)
+    sshsig(key, signature) == proof && ed25519.verify(key, sshsig_data(msg), signature)
+}
+
+/// The kind and SHA-256 fingerprint shown for a grant subject.
+pub fn fingerprint(subject: String) -> Result[(String, String), String] {
+    let row = fields(subject)?
+    if list.len(row) < 2 {
+        return Error("invalid registry subject")
+    }
+    let kind = text(row[0])?
+    let (label, data) = if kind == "oidc" {
+        ("OIDC", clone(string.as_bytes(subject)))
+    } else {
+        let key = decode64(text(row[1])?)?
+        if kind == "ml-dsa-65" {
+            ("MLDSA65", take key)
+        } else if kind == "sk-ed25519" && list.len(row) == 3 {
+            let mut blob: Bytes = []
+            put_part(mut blob, string.as_bytes(SK_ED25519))
+            put_part(mut blob, key)
+            put_part(mut blob, string.as_bytes(text(row[2])?))
+            ("SK-ED25519", take blob)
+        } else if kind == "ed25519" {
+            ("ED25519", ssh_blob(key))
+        } else {
+            return Error("invalid registry subject")
+        }
+    }
+    let hash = std.sha256.hash(data)
+    let mut raw: Bytes = list.with_capacity(32)
+    pkg_archive_core.write_digest(mut raw, hash)
+    Ok((label, "SHA256:\(mldsa65_key.base64_standard_nopad(raw))"))
+}

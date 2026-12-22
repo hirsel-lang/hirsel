@@ -1,6 +1,6 @@
 // Native `hirsel publish` dispatch (signed App `.hpkg` archive check + library workspace
 // check, topological ordering, scoped-name/min_hirsel enforcement, compiler verification,
-// canonical v7 content encoding + Root::of verification, and fail-closed registry boundary).
+// canonical v7 content encoding and submission).
 // Pure validation, topological sorting, v7 framing, and envelope rendering live in
 // `compiler/hirsel-cli-args/publish_core.hirsel`.
 
@@ -108,6 +108,9 @@ fn pub_topological_order(ws: LoadedWorkspace, all: bool) -> Result[List[u64], St
     publish_core.pub_topological_order_graph(take graph, ws.selected_idx, all)
 }
 
+/// The minor and patch of each stable release the lock records, by root.
+type Floors = Map[Inline[u8, 32], (u32, u32)]
+
 type StagedMember {
     id: String,
     version_str: String,
@@ -122,11 +125,11 @@ fn pub_encode_v7_content(
     pkg: ManifestPkg,
     staged: Map[String, StagedMember],
     lock_roots: Map[String, Inline[u8, 32]],
-    all: bool,
+    floors: Option[Floors],
     installed_head: bool,
 ) -> Result[(Bytes, Inline[u8, 32]), String] waits {
     let mut snapshot: Option[pkg_git.Snapshot] = None
-    encode_member(d, mut snapshot, ws, pkg, staged, lock_roots, all, installed_head)
+    encode_member(d, mut snapshot, ws, pkg, staged, lock_roots, floors, installed_head)
 }
 
 fn member_file(
@@ -217,7 +220,7 @@ fn encode_member(
     pkg: ManifestPkg,
     staged: Map[String, StagedMember],
     lock_roots: Map[String, Inline[u8, 32]],
-    all: bool,
+    floors: Option[Floors],
     installed_head: bool,
 ) -> Result[(Bytes, Inline[u8, 32]), String] waits {
     let budget = check.default_comptime()
@@ -254,33 +257,24 @@ fn encode_member(
             let Some(st) = map.get(staged, dep_id) else {
                 return Error("\(pkg.id): missing staged dependency \(dep_id)")
             }
-            if all {
-                list.push(
-                    mut dep_specs,
-                    publish_core.PublishDepSpec(
-                        alias: clone(dep.alias),
-                        package_name: clone(dep_pkg.name),
-                        major: dep_pkg.major,
-                        tag: 2u8,
-                        root: Some(st.root),
-                        minor: st.minor,
-                        patch: st.patch,
-                    ),
-                )
+            let stable = !string.contains(st.version_str, "-")
+            let tag = if option.is_some(floors) && stable {
+                2u8
             } else {
-                list.push(
-                    mut dep_specs,
-                    publish_core.PublishDepSpec(
-                        alias: clone(dep.alias),
-                        package_name: clone(dep_pkg.name),
-                        major: dep_pkg.major,
-                        tag: 1u8,
-                        root: Some(st.root),
-                        minor: 0u32,
-                        patch: 0u32,
-                    ),
-                )
+                1u8
             }
+            list.push(
+                mut dep_specs,
+                publish_core.PublishDepSpec(
+                    alias: clone(dep.alias),
+                    package_name: clone(dep_pkg.name),
+                    major: dep_pkg.major,
+                    tag,
+                    root: Some(st.root),
+                    minor: st.minor,
+                    patch: st.patch,
+                ),
+            )
         } else {
             let dep_id = "\(dep.package_name)@\(dep.major)"
             let dep_root = match dep.root {
@@ -292,16 +286,24 @@ fn encode_member(
                     ),
                 },
             }
+            let floor = match floors {
+                Some(known) => option.copied(map.get(known, dep_root)),
+                None => None,
+            }
+            let (tag, minor, patch) = match floor {
+                Some((minor, patch)) => (2u8, minor, patch),
+                None => (1u8, 0u32, 0u32),
+            }
             list.push(
                 mut dep_specs,
                 publish_core.PublishDepSpec(
                     alias: clone(dep.alias),
                     package_name: clone(dep.package_name),
                     major: dep.major,
-                    tag: 1u8,
+                    tag,
                     root: Some(dep_root),
-                    minor: 0u32,
-                    patch: 0u32,
+                    minor,
+                    patch,
                 ),
             )
         }
@@ -370,8 +372,40 @@ fn pub_load_workspace_and_selection(
     Ok((take ws, take root_rel))
 }
 
+/// The configured documents of one member, as its signed payload.
+fn member_docs(
+    d: Dir,
+    pkg: ManifestPkg,
+    root: Inline[u8, 32],
+) -> Result[Option[Bytes], String] waits {
+    let readme = read_optional_regular(
+        d,
+        join_rel(pkg.dir_rel, "README.md"),
+        publish_core.DOCS_LIMIT,
+    )?
+    let usage = read_optional_regular(
+        d,
+        join_rel(pkg.dir_rel, "USAGE.md"),
+        publish_core.DOCS_LIMIT,
+    )?
+    publish_core.docs_payload(root, readme, usage)
+}
+
+fn member_allowances(pkg: ManifestPkg) -> Map[String, List[String]] {
+    let mut out: Map[String, List[String]] = map.new()
+    for dep in pkg.deps {
+        if dep.kind != DEP_TOOLCHAIN {
+            map.insert(mut out, clone(dep.alias), check.audit_grant_names(dep.authority_mask))
+        }
+    }
+    out
+}
+
 pub fn serve_publish(
     d: Dir,
+    launcher: prepared_run.Launcher,
+    clock: Clock,
+    random: Random,
     commands: List[table.Command],
     request: parse.Request,
     check_member: scoped fn(Dir, String, Option[String]) -> Result[(), String] waits,
@@ -428,6 +462,7 @@ pub fn serve_publish(
 
     // Load optional lockfile roots for Published dependencies.
     let mut lock_roots: Map[String, Inline[u8, 32]] = map.new()
+    let mut floors: Floors = map.new()
     let lock_rel = join_rel(ws_root_rel, "hirsel.lock")
     if let Ok(
         Some(take lock_raw),
@@ -436,6 +471,15 @@ pub fn serve_publish(
             for row in rows {
                 if let Some(r) = row.root {
                     map.insert(mut lock_roots, clone(row.id), r)
+                    if let Published(Registry(_)) = row.kind {
+                        if let Ok(
+                            (_, minor, patch, pre),
+                        ) = source.hdata.package_version(row.version) {
+                            if string.is_empty(pre) {
+                                map.insert(mut floors, r, (minor, patch))
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -456,6 +500,7 @@ pub fn serve_publish(
 
     let mut staged: Map[String, StagedMember] = map.new()
     let mut planned: List[publish_core.PlannedMember] = list.new()
+    let mut members: List[registry_cli.Member] = []
     for idx in order {
         let m = view ws.members[idx]
         let member_arg = if string.is_empty(ws_root_rel) {
@@ -477,9 +522,17 @@ pub fn serve_publish(
             return publish_core.pub_check_failed(opts, take diag)
         }
         let (
-            _,
+            take raw,
             root,
-        ) = match pub_encode_v7_content(d, ws, clone(m), staged, lock_roots, workspace, false) {
+        ) = match pub_encode_v7_content(
+            d,
+            ws,
+            clone(m),
+            staged,
+            lock_roots,
+            Some(clone(floors)),
+            false,
+        ) {
             Ok(take pair) => take pair,
             Error(take why) => return publish_core.pub_check_failed(opts, take why),
         }
@@ -495,6 +548,27 @@ pub fn serve_publish(
                 root: root,
             ),
         )
+        let docs = match member_docs(d, m, root) {
+            Ok(take payload) => take payload,
+            Error(why) => return publish_core.pub_check_failed(opts, "\(m.id): \(why)"),
+        }
+        list.push(
+            mut members,
+            registry_cli.Member(
+                id: clone(m.id),
+                name: clone(m.name),
+                version: clone(m.version_str),
+                root,
+                raw: take raw,
+                docs: take docs,
+                statement: pkg_registry.Statement(
+                    description: clone(m.description),
+                    license: clone(m.license),
+                    source_commit: clone(opts.source_commit_opt),
+                    allowances: member_allowances(m),
+                ),
+            ),
+        )
         list.push(
             mut planned,
             publish_core.PlannedMember(
@@ -505,7 +579,44 @@ pub fn serve_publish(
         )
     }
 
-    publish_core.pub_render_library_boundary(take planned, opts, oidc)
+    if let Some(plan) = oidc {
+        return publish_core.pub_render_oidc_boundary(planned, opts, plan)
+    }
+    if !workspace {
+        members = [list.remove(mut members, list.len(members) - 1)]
+    }
+    let session = match open_session(d, launcher, commands, request) {
+        Ok(take ready) => take ready,
+        Error(why) => return publish_core.pub_usage(opts, why),
+    }
+    let outcome = registry_cli.publish(
+        members,
+        workspace,
+        opts.dry_run,
+        opts.key_opt,
+        opts.agent_key_opt,
+        session.settings.routes,
+        session.store,
+        scoped fn() -> u64 waits {
+            host.wall_ms(clock) / 1000
+        },
+        scoped fn(url: String, data: Bytes, limit: u64) -> Result[Bytes, String] waits {
+            session_exchange(clock, random, session.settings.roots, url, data, limit)
+        },
+        scoped fn(name: String) -> Option[String] waits {
+            prepared_run.environment(launcher, name)
+        },
+        scoped fn(path: String, limit: u64) -> Result[Option[(Bytes, bool)], String] waits {
+            session_read(d, path, limit)
+        },
+    )
+    let call = registry_cli.Call(
+        command: clone(opts.command),
+        contract: "submit",
+        json: opts.json,
+        dry_run: opts.dry_run,
+    )
+    registry_cli.reply(call, outcome)
 }
 
 fn encode_field_endpoint(mut out: Bytes, value: source.hdata.FieldEndpoint) {

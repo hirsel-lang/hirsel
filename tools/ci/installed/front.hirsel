@@ -43,7 +43,6 @@ fn gates(release: bool) -> List[Gate] {
         gate("app-test", "runtime", "exit 1: cannot open package directory app.hirsel"),
     ]
     if !release {
-        list.push(mut held, gate("registry-republish", "compiler", "exit 1: HTTP 400"))
         for (
             name,
             why,
@@ -641,11 +640,6 @@ pub fn hosted(reply: doc.json.Value) -> Result[(), String] {
 
 const WIDGET: String = "front.test/widget@1.0.0"
 
-type Registry: send {
-    child: Proc,
-    errors: ReadHalf
-}
-
 fn first_line(h: Host, mut pipe: ReadHalf) -> Result[String, String] waits {
     let until = At(h.clock, host.mono_ns(h.clock) + 30000000000)
     let mut raw: Bytes = list.with_capacity(4096)
@@ -661,7 +655,7 @@ fn first_line(h: Host, mut pipe: ReadHalf) -> Result[String, String] waits {
 }
 
 // Dropping the child kills the registry, so it lives exactly as long as its journeys.
-fn registry_start(h: Host) -> Result[Registry, String] waits {
+fn registry_start(h: Host) -> Result[Proc, String] waits {
     let _ = std.dir.create_dir_all(h.root, "front/registry") ?=> |_| "cannot create front/registry"
     let launch = Launch(
         program: "registry",
@@ -669,15 +663,15 @@ fn registry_start(h: Host) -> Result[Registry, String] waits {
         env: [],
         dir: "work",
         path: "front/registry",
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
     )
     let Spawned(
         take child,
         _,
         Some(take out),
-        Some(take errors),
+        _,
     ) = exec.spawn(h.programs, launch) ?=> |_| "cannot start the synthetic registry" else {
-        return Error("the synthetic registry has no pipes")
+        return Error("the synthetic registry has no output pipe")
     }
     let mut ready = take out
     let mut route = "front.test"
@@ -685,7 +679,7 @@ fn registry_start(h: Host) -> Result[Registry, String] waits {
         string.push(mut route, ",\(word)")
     }
     put(h, "front/registry/route", route)?
-    Ok(Registry(child: take child, errors: take errors))
+    Ok(take child)
 }
 
 // Every registry command names the synthetic registry's own route, keys and TLS root.
@@ -712,8 +706,23 @@ fn done(reply: tool.command.Text) -> Result[(), String] {
     Ok(())
 }
 
-fn publish(h: Host, archive: String) -> Result[tool.command.Text, String] waits {
-    pkg(h, "hirsel", "front/seller", "publish", ["1", "seed", clone(archive), "widget", "--json"])
+// Signs and submits one change with the scope owner's key.
+fn signed(h: Host, words: List[String]) -> Result[tool.command.Text, String] waits {
+    let mut all = clone(words)
+    for w in ["--key", "owner.pem", "--roots", "roots.pem", "--registry"] {
+        list.push(mut all, clone(w))
+    }
+    list.push(mut all, text(h, "front/registry/route")?)
+    list.push(mut all, "--json")
+    run(h, "hirsel", "front/seller", all)
+}
+
+fn publish(h: Host, package: String, outcome: String) -> Result[(), String] waits {
+    let reply = signed(h, ["publish", clone(package)])?
+    tool.verdict.expect(
+        reply.code == 0 && string.contains(reply.out, "\"outcome\":{\"kind\":\"\(outcome)\""),
+        refusal(reply),
+    )
 }
 
 fn buyer(h: Host, dir: String) -> Result[(), String] waits {
@@ -744,24 +753,24 @@ fn registry_publish(h: Host) -> Result[(), String] waits {
         put(h, "front/seller/\(name).root", option.unwrap_or(digest(packed), "no root"))?
     }
     put(h, "front/seller/roots.pem", text(h, "front/registry/ca.pem")?)?
-    std.file.write(h.root, "front/seller/seed", read(h, "front/registry/seed")?)
-        ?=> |_| "cannot copy the publisher seed"
-    done(publish(h, "first.hpkg")?)
+    put(h, "front/seller/owner.pem", text(h, "front/registry/owner.pem")?)?
+    publish(h, "first", "Committed")
 }
 
-fn registry_conflict(h: Host, mut registry: Registry) -> Result[(), String] waits {
-    let reply = publish(h, "other.hpkg")?
-    tool.verdict.expect(reply.code != 0, "other content replaced a published version")?
-    tool.verdict.equal(
-        "the registry's reason",
-        first_line(h, mut registry.errors)?,
-        "POST /v1/submit: conflicting registry release",
+fn registry_conflict(h: Host) -> Result[(), String] waits {
+    let reply = signed(h, ["publish", "other"])?
+    tool.verdict.expect(
+        reply.code == 3
+            && string.contains(
+                reply.out,
+                "\"code\":\"registry_label_conflict\"",
+            ), "other content under a published version: \(refusal(reply))",
     )
 }
 
 // An identical retry returns the original locator (docs/spec/registry.md, admission step 1).
 fn registry_republish(h: Host) -> Result[(), String] waits {
-    done(publish(h, "first.hpkg")?)
+    publish(h, "first", "Unchanged")
 }
 
 // The consumer pins the root that `pack` printed before publication and runs that content.
@@ -784,17 +793,12 @@ fn registry_retire(h: Host) -> Result[(), String] waits {
     let add: List[String] = ["widget", clone(WIDGET)]
     let failed = pkg(h, "bare", "front/late", "add", add)?
     std.file.remove(h.root, "front/registry/corrupt") ?=> |_| "cannot remove corrupt"
-    let words: List[
-        String,
-    ] = [
-        "1",
-        "seed",
-        "front.test/widget@1",
-        text(h, "front/seller/first.root")?,
-        "deprecated",
-        "retired",
-    ]
-    done(pkg(h, "hirsel", "front/seller", "yank", words)?)?
+    done(
+        signed(
+            h,
+            ["registry", "retire", clone(WIDGET), "--reason", "deprecated", "-m", "retired"],
+        )?,
+    )?
     tool.verdict.expect(
         failed.code != 0
             && string.contains(
@@ -819,9 +823,9 @@ fn registry(h: Host, mut rows: List[(String, Result[(), String])]) waits {
     match registry_start(h) {
         Error(why) => list.push(mut rows, ("registry-publish", Error(why))),
         Ok(take started) => {
-            let mut server = take started
+            let _server = take started
             list.push(mut rows, ("registry-publish", registry_publish(h)))
-            list.push(mut rows, ("registry-conflict", registry_conflict(h, mut server)))
+            list.push(mut rows, ("registry-conflict", registry_conflict(h)))
             list.push(mut rows, ("registry-republish", registry_republish(h)))
             list.push(mut rows, ("registry-consume", registry_consume(h)))
             list.push(mut rows, ("registry-retire", registry_retire(h)))

@@ -1,0 +1,238 @@
+/// One confirmed submission. `recovered` marks an intent the log already held.
+pub type Delivered {
+    history: History,
+    index: u64,
+    recovered: bool,
+}
+
+fn after(code: String, message: String, seconds: u64) -> Refusal {
+    let mut r = refusal(Transient(), code, message)
+    r.retry = Some(seconds)
+    r.effect = Possible
+    r
+}
+
+fn plain(message: String) -> String {
+    let mut out = ""
+    for c in table.scalars(message) {
+        if string.byte_len(out) >= 512 {
+            break
+        }
+        if char.to_u32(c) >= 32 && char.to_u32(c) != 127 {
+            string.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+fn wire_code(status: String, code: String) -> Option[String] {
+    let known: List[String] = if status == "403" {
+        ["authority", "role", "token-reused", "enrollment-refused", "denied"]
+    } else if status == "409" {
+        ["label-conflict", "stale-generation", "predecessor"]
+    } else if status == "422" {
+        ["invalid", "no-owner", "owner-must-be-key", "check-failed", "min-hirsel"]
+    } else {
+        []
+    }
+    if !list.contains(known, code) {
+        return None
+    }
+    let mut out = "registry_"
+    for c in table.scalars(code) {
+        string.push_char(
+            mut out,
+            if c == '-' {
+                '_'
+            } else {
+                c
+            },
+        )
+    }
+    Some(take out)
+}
+
+/// Maps a failed `/v1/submit` exchange. Transports report a refusal as `HTTP STATUS BODY`.
+pub fn submit_refusal(origin: String, why: String) -> Refusal {
+    let Some(at) = string.find(why, 0, "HTTP ") else {
+        return after(
+            "registry_busy", "\(origin): submit transport failed (\(plain(why))); the commit may be uncertain",
+            1,
+        )
+    }
+    let answer = string.slice(why, at + 5, string.byte_len(why))
+    let (status, body) = match string.split_once(answer, " ") {
+        Some((code, rest)) => (clone(code), clone(rest)),
+        None => (clone(answer), ""),
+    }
+    let mut parts: List[String] = []
+    if let Ok(row) = fields(body) {
+        for item in row {
+            match text(item) {
+                Ok(value) => list.push(mut parts, plain(value)),
+                Error(_) => list.push(mut parts, ""),
+            }
+        }
+    }
+    let n = list.len(parts)
+    if status == "413" {
+        return refuse("registry_too_large", "\(origin): the submission is too large (HTTP 413)")
+    }
+    if status == "422" && n == 3 && parts[0] == "min-hirsel" {
+        return refuse(
+            "registry_min_hirsel", "\(origin): the package needs Hirsel \(parts[1]), the registry runs \(parts[2]) (HTTP 422)",
+        )
+    }
+    if status == "429" {
+        if n == 3 && parts[0] == "quota" {
+            let message = "\(origin): registry \(parts[1]) quota exceeded"
+            let mut r = if string.starts_with(parts[1], "attempts-") {
+                after("registry_quota", message, 1)
+            } else {
+                refuse("registry_quota", message)
+            }
+            r.details = [("budget", schema.text(parts[1])), ("limit", schema.text(parts[2]))]
+            return r
+        }
+        return after("registry_rate_limited", "\(origin): registry rate limit (HTTP 429)", 1)
+    }
+    if status == "503" {
+        let limited = n == 1 && parts[0] == "rate-limited"
+        let code = if limited {
+            "registry_rate_limited"
+        } else {
+            "registry_busy"
+        }
+        let reason = if limited {
+            "registry rate limit"
+        } else {
+            "registry busy"
+        }
+        return after(code, "\(origin): \(reason) (HTTP 503); the commit may be uncertain", 1)
+    }
+    if n == 2 {
+        if let Some(code) = wire_code(status, parts[0]) {
+            return refuse(code, "\(origin): \(parts[1]) (HTTP \(status))")
+        }
+    }
+    let mut r = untrusted("\(origin): unexpected submit reply (HTTP \(status))")
+    r.effect = Possible
+    r
+}
+
+/// Whether the log may hold this intent although the reply said otherwise.
+fn uncertain(r: Refusal) -> bool {
+    r.effect == Possible
+        || list.contains(
+            ["registry_label_conflict", "registry_predecessor", "registry_stale_generation"],
+            r.code,
+        )
+}
+
+/// Why a signed log could not be used: `lost` when the exchange failed, else the log is untrusted.
+fn failed_read(origin: String, why: String, lost: bool) -> Refusal {
+    if !lost {
+        return untrusted("\(origin): \(plain(why))")
+    }
+    let mut r = after("registry_busy", "\(origin): cannot read the signed log: \(plain(why))", 1)
+    r.effect = Unchanged
+    r
+}
+
+/// The verified history of one route, refreshed and saved in `store`.
+pub fn fresh_history(
+    trust: Trust,
+    store: Dir,
+    now: u64,
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+) -> Result[History, Refusal] waits {
+    let mut lost = false
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        let reply = exchange(url, b"", limit)
+        if result.is_err(reply) {
+            lost = true
+        }
+        reply
+    }
+    match cached_history(trust, store, now, false, read) {
+        Ok(take history) => Ok(take history),
+        Error(why) => Error(failed_read(trust.origin, why, lost)),
+    }
+}
+
+/// Submits one plan and returns only after the refreshed signed log holds its exact intent.
+/// A lost or refused reply is settled the same way, so an earlier commit is recovered. A
+/// removal is finished only by the registry's own receipt, so it is always sent, and a failed
+/// reply to a logged removal is reported as committed and worth repeating.
+pub fn deliver(
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    clock: scoped fn() -> u64 waits,
+    history: History,
+    plan: Submission,
+    signer: Signer,
+) -> Result[Delivered, Refusal] waits {
+    if history.trust.origin != plan.origin {
+        return Error(untrusted("wrong submission origin"))
+    }
+    let removing = string.starts_with(
+        plan.intent, "[\"hirsel-intent-v1\",\"\(plan.origin)\",\"takedown\",",
+    )
+    let held = settled_leaf(history, plan)
+    if let Some(index) = held {
+        if !removing {
+            return Ok(Delivered(history: clone(history), index, recovered: true))
+        }
+    }
+    let _ = authorize(history, plan, subject_of(signer))?
+    let wire = signed_submission(plan, signer)?
+    let reply = exchange("\(plan.origin)/v1/submit", wire, 4096)
+    let mut settled: Option[Refusal] = None
+    if let Error(why) = reply {
+        let r = submit_refusal(plan.origin, why)
+        if !uncertain(r) {
+            return Error(take r)
+        }
+        settled = Some(take r)
+    }
+    let now = clock()
+    let mut lost = false
+    let read = scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+        let answer = exchange(url, b"", limit)
+        if result.is_err(answer) {
+            lost = true
+        }
+        answer
+    }
+    let updated = match refresh(history.trust, Some(clone(history)), now, read) {
+        Ok(take next) => take next,
+        Error(why) => return Error(
+            match take settled {
+                Some(take r) => take r,
+                None => {
+                    let mut r = failed_read(plan.origin, why, lost)
+                    r.effect = Possible
+                    r
+                },
+            },
+        ),
+    }
+    if let Some(take first) = take settled {
+        let mut r = take first
+        let Some(index) = settled_leaf(updated, plan) else {
+            return Error(take r)
+        }
+        if removing {
+            r.effect = Committed
+            return Error(take r)
+        }
+        return Ok(Delivered(history: take updated, index, recovered: true))
+    }
+    let raw = result.unwrap(take reply)
+    let index = confirm(updated, plan, raw, now)
+        ?=> |why| {
+            let mut r = untrusted("\(plan.origin): \(why)")
+            r.effect = Possible
+            r
+        }
+    Ok(Delivered(history: take updated, index, recovered: option.is_some(held)))
+}

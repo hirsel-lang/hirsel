@@ -1,100 +1,7 @@
-type Settings {
+/// The registry routes one command uses and the extra CA bundle it trusts.
+pub type Settings {
     routes: pkg_registry.Routes,
     roots: Option[Bytes],
-}
-
-fn publish(
-    d: Dir,
-    store: Dir,
-    words: List[String],
-    clock: Clock,
-    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
-    settings: Settings,
-) -> Result[String, String] waits {
-    let retire = words[0] == "yank"
-    if retire && list.len(words) != 7 {
-        return Error("yank GENERATION SEED_FILE ID ROOT REASON MESSAGE")
-    }
-    if !retire && (list.len(words) < 5 || list.len(words) > 6) {
-        return Error("publish GENERATION SEED_FILE ARCHIVE DESCRIPTION [LICENSE]")
-    }
-    let generation = std.int.parse_uint(words[1], 10) ?=> |_| "invalid generation"
-    let seed = pkg_resolve.dep_read_regular(d, map.new(), words[2], 32)?
-    if list.len(seed) != 32 {
-        return Error("expected a 32-byte Ed25519 seed")
-    }
-    let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
-    let now = host.wall_ms(clock) / 1000
-    let archive = if retire {
-        b""
-    } else {
-        pkg_resolve.dep_read_regular(d, map.new(), words[3], pkg_archive_core.ARCHIVE_LIMIT)?
-    }
-    let name = if retire {
-        let Some((package, _)) = pkg_archive_core.split_pkg_id(words[3]) else {
-            return Error("invalid retirement identity")
-        }
-        take package
-    } else {
-        let verified = pkg_archive_core.verify_package_archive(
-            archive,
-            pkg_archive_core.ARCHIVE_LIMIT,
-            pkg_archive_core.PACKAGE_LIMIT,
-        )?
-        let mut package = ""
-        for (root, item) in verified.entries {
-            if root == verified.head {
-                package = clone(item.name)
-            }
-        }
-        take package
-    }
-    let policy = pkg_registry.route_for(settings.routes, name, None)?
-    let history = pkg_registry.cached_history(
-        policy,
-        store,
-        now,
-        false,
-        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
-            exchange(settings.roots, url, b"", limit, deadline)
-        },
-    )?
-    let plan = if retire {
-        let Some(pin) = pkg_archive_core.parse_root_str(words[4]) else {
-            return Error("invalid retirement root")
-        }
-        pkg_registry.retirement(history, words[3], pin, generation, words[5], words[6], now)?
-    } else {
-        pkg_registry.publication(
-            history,
-            archive,
-            generation,
-            words[4],
-            if list.len(words) == 6 {
-                Some(clone(words[5]))
-            } else {
-                None
-            },
-            map.new(),
-            pkg_resolve.grant_mask,
-            now,
-        )?
-    }
-    let public = ed25519_core.ed25519_public_key(seed)
-    let authority = pkg_registry.signing_authority(history, plan, public, now)?
-    let (key, body) = pkg_registry.signed_submission(plan, seed)?
-    let _ = pkg_registry.receive(history, authority, body, pkg_resolve.grant_mask, now)?
-    let _ = pkg_registry.submit(
-        scoped fn(url: String, data: Bytes, limit: u64) -> Result[Bytes, String] waits {
-            exchange(settings.roots, url, data, limit, deadline)
-        },
-        clock,
-        history,
-        plan,
-        key,
-        body,
-    )?
-    Ok("verified registry inclusion\n")
 }
 
 fn edit(
@@ -163,7 +70,10 @@ pub type Outcome =
     | EditFailed(std.failure.Failure[pkg_resolve.EditError])
     | Rendered(render.Output)
 
-fn configuration(d: Dir, args: List[String]) -> Result[(u64, Settings), String] waits {
+fn configuration(
+    d: Dir,
+    args: List[String],
+) -> Result[(u64, List[(String, pkg_registry.Trust)], Option[Bytes]), String] waits {
     let mut at = 0u64
     let mut roots: Option[Bytes] = None
     let mut entries: List[(String, pkg_registry.Trust)] = []
@@ -195,20 +105,17 @@ fn configuration(d: Dir, args: List[String]) -> Result[(u64, Settings), String] 
             break
         }
     }
-    let settings = Settings(routes: pkg_registry.routes(entries)?, roots: take roots)
-    Ok((at, take settings))
+    Ok((at, take entries, take roots))
 }
 
-pub fn serve(
+/// The routes one invocation uses. Its `--registry` pins replace `configured` routes.
+pub fn settings(
     d: Dir,
-    store: Dir,
     commands: List[table.Command],
     request: parse.Request,
-    clock: Clock,
-    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
-) -> render.Output waits {
+    configured: List[(String, pkg_registry.Trust)],
+) -> Result[Settings, String] waits {
     let cmd = view commands[request.command]
-    let json = parse.has_option(commands, request, "--json")
     let mut args: List[String] = []
     for given in request.options {
         let flag = view cmd.options[given.option].names[0]
@@ -226,11 +133,27 @@ pub fn serve(
             }
         }
     }
-    let settings = match configuration(d, args) {
-        Ok((n, take config)) if n == list.len(args) => take config,
-        _ => return render.invalid_operands(cmd, json),
+    let (n, pins, roots) = configuration(d, args)?
+    if n != list.len(args) {
+        return Error("--registry SCOPE,ORIGIN,LOG,STATUS,LEGAL_HEX")
     }
-    serve_with(d, store, commands, request, clock, exchange, settings)
+    Ok(Settings(routes: pkg_registry.pinned_routes(configured, pins)?, roots))
+}
+
+pub fn serve(
+    d: Dir,
+    store: Dir,
+    commands: List[table.Command],
+    request: parse.Request,
+    clock: Clock,
+    exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
+) -> render.Output waits {
+    let cmd = view commands[request.command]
+    let json = parse.has_option(commands, request, "--json")
+    let Ok(config) = settings(d, commands, request, []) else {
+        return render.invalid_operands(cmd, json)
+    }
+    serve_with(d, store, commands, request, clock, exchange, config)
 }
 
 fn serve_with(
@@ -263,9 +186,7 @@ fn serve_with(
     for arg in request.arguments {
         list.push(mut words, clone(arg))
     }
-    let code = if verb == "publish"
-        || verb == "yank"
-        || verb == "upgrade"
+    let code = if verb == "upgrade"
         || parse.has_option(commands, request, "--registry")
         || (verb == "add" && string.contains(words[2], "@")) {
         "registry_check_failed"
@@ -307,15 +228,12 @@ fn execute(
 ) -> Result[Outcome, String] waits {
     if list.is_empty(words) {
         return Error(
-            "expected add, remove, update, lock, publish, yank, audit, verify, cache, supplied, guest or inventory",
+            "expected add, remove, update, lock, audit, verify, cache, supplied, guest or inventory",
         )
     }
     let cmd = view words[0]
     if cmd == "inventory" && list.len(words) == 2 {
         return Ok(Output(pkg_resolve.inventory(d, words[1])?))
-    }
-    if cmd == "publish" || cmd == "yank" {
-        return Ok(Output(publish(d, store, words, clock, exchange, settings)?))
     }
     if cmd == "cache" && list.len(words) == 2 {
         let Some(pin) = pkg_archive_core.parse_root_str(words[1]) else {
@@ -570,7 +488,8 @@ pub fn run(
     clock: Clock,
     exchange: scoped fn(Option[Bytes], String, Bytes, u64, u64) -> Result[Bytes, String] waits,
 ) -> Result[Outcome, String] waits {
-    let (at, settings) = configuration(d, args)?
+    let (at, pins, roots) = configuration(d, args)?
+    let settings = Settings(routes: pkg_registry.routes(pins)?, roots)
     let store = pkg_archive_core.store_directory(d, ".hirsel-packages")?
     if at < list.len(args) && args[at] == "pkg" {
         let commands = table.table()

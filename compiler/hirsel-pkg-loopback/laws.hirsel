@@ -1,57 +1,187 @@
-fn publish_first(mut registry: Registry, d: Dir) -> Result[Digest, String] waits {
-    let history = snapshot(mut registry, None)?
-    let archive = cli.pkg_resolve.dep_read_regular(d, map.new(), "0.hpkg", 1048576)?
-    let plan = cli.pkg_registry.publication(
+/// One `lib` release built away from the code under test's submission path.
+fn package(minor: u32) -> (Bytes, Digest) {
+    let (raw, root) = cli.pkg_archive_core.encode_content_v7(
+        "one.test/lib",
+        1,
+        minor,
+        0,
+        "",
+        (0, 6, 0),
+        [],
+        [
+            (
+                "lib.hirsel",
+                ["lib"],
+                string.into_bytes("pub fn version() -> u32 { \(minor) }\n"),
+            ),
+        ],
+        [],
+    )
+    (cli.pkg_archive_core.encode_library_archive(root, [(root, take raw)], None), root)
+}
+
+fn planned(
+    history: cli.pkg_registry.History,
+    minor: u32,
+) -> Result[cli.pkg_registry.Submission, String] {
+    let (archive, _) = package(minor)
+    let statement = cli.pkg_registry.Statement(
+        description: "first",
+        license: Some("MIT"),
+        source_commit: None,
+        allowances: map.new(),
+    )
+    Ok(cli.pkg_registry.publication(
         history,
         archive,
-        1,
-        "first",
-        Some("MIT"),
+        statement,
         map.new(),
         cli.pkg_resolve.grant_mask,
         TIME,
-    )?
-    let (_, wire) = cli.pkg_registry.signed_submission(plan, bytes_of([42; 32]))?
-    let receipt = submit(mut registry, wire)?
-    let updated = snapshot(mut registry, Some(take history))?
-    cli.pkg_registry.confirm(updated, plan, receipt, TIME)?
-    let query = cli.pkg_registry.query("one.test/lib@1.0.0", (0, 6, 0), 0)?
-    let (_, root) = cli.pkg_registry.select_release(updated, query, TIME)?
-    Ok(root)
+    )
+        ?=> |r| "\(r.code): \(r.message)")
+}
+
+/// Answers one client request as the TLS client would report it.
+fn answer(mut r: Registry, d: Dir, url: String, data: Bytes) -> Result[Bytes, String] waits {
+    let Some(path) = string.strip_prefix(url, r.trust.origin) else {
+        return Error("wrong origin")
+    }
+    let method = if list.is_empty(data) {
+        "GET"
+    } else {
+        "POST"
+    }
+    Ok(dispatch(mut r, d, method, clone(path), data)
+        ?=> |refused| "HTTP \(string.slice(refused.0,0,3)) \(refused.1)")
+}
+
+fn send(
+    mut r: Registry,
+    d: Dir,
+    history: cli.pkg_registry.History,
+    plan: cli.pkg_registry.Submission,
+    signer: cli.pkg_registry.Signer,
+    lost: bool,
+) -> Result[cli.pkg_registry.Delivered, cli.pkg_registry.Refusal] waits {
+    cli.pkg_registry.deliver(
+        scoped fn(url: String, data: Bytes, _limit: u64) -> Result[Bytes, String] waits {
+            let reply = answer(mut r, d, url, data)
+            if lost && !list.is_empty(data) {
+                return Error("connection reset")
+            }
+            reply
+        },
+        scoped fn() -> u64 waits { TIME },
+        history,
+        plan,
+        signer,
+    )
+}
+
+fn unchanged(r: Registry, before: Registry) -> bool {
+    for (path, data) in r.files {
+        let Some(old) = map.get(before.files, path) else {
+            return false
+        }
+        if old != data {
+            return false
+        }
+    }
+    r.releases == before.releases
+        && r.status == before.status
+        && map.len(r.files) == map.len(before.files)
 }
 
 @test
-fn rejected_republication_preserves_signed_tiles_and_content(d: Dir) -> Result[(), String] waits {
+fn only_the_enrolled_key_releases_a_version_and_only_once(d: Dir) -> Result[(), String] waits {
     let mut registry = start(d, "one.test", 8443)?
-    let root = publish_first(mut registry, d)?
-    let before = clone(registry.files)
-    assert(map.contains(before, "/c/\(cli.pkg_archive_core.hex_of(root)).zst"))
-    let Error(why) = publish_first(mut registry, d) else {
-        fail("duplicate release accepted")
+    let history = snapshot(mut registry, None)?
+    let plan = planned(history, 0)?
+    let before = clone(registry)
+    let stranger = cli.pkg_registry.ed25519_signer(bytes_of([7; 32]), "stranger")?
+    let Error(held) = send(mut registry, d, history, plan, stranger, false) else {
+        fail("a key without a grant published")
     }
-    assert(why == "conflicting registry release")
-    assert(list.len(registry.releases) == 2 && map.len(registry.files) == map.len(before))
-    for (path, data) in before {
-        assert(option.unwrap(map.get(registry.files, path)) == data)
+    assert(held.code == "registry_authority" && held.effect == Unchanged)
+    let wire = cli.pkg_registry.signed_submission(plan, stranger) ?=> |r| clone(r.message)
+    let url = "\(registry.trust.origin)/v1/submit"
+    assert(
+        answer(mut registry, d, url, wire)
+            == Error("HTTP 403 [\"authority\",\"the signer holds no grant\"]"),
+    )
+    assert(unchanged(registry, before))
+    let owner = clone(registry.owner)
+    let done = send(mut registry, d, history, plan, owner, false) ?=> |r| clone(r.message)
+    assert(done.index == 1 && !done.recovered && list.len(registry.releases) == 2)
+    let committed = clone(registry)
+    let replay = cli.pkg_registry.signed_submission(plan, owner) ?=> |r| clone(r.message)
+    assert(
+        answer(mut registry, d, url, replay)
+            == Error(
+                "HTTP 409 [\"label-conflict\",\"one.test/lib@1 1.0.0 is already released\"]",
+            ),
+    )
+    let again = send(mut registry, d, history, plan, owner, false) ?=> |r| clone(r.message)
+    assert(again.index == 1 && again.recovered)
+    assert(unchanged(registry, committed))
+    let (_, root) = package(0)
+    let query = cli.pkg_registry.query("one.test/lib@1.0.0", (0, 6, 0), 0)?
+    let (_, pin) = cli.pkg_registry.select_release(done.history, query, TIME)?
+    assert(pin == root)
+    Ok(())
+}
+
+@test
+fn a_lost_reply_is_settled_from_the_signed_log(d: Dir) -> Result[(), String] waits {
+    let mut registry = start(d, "one.test", 8443)?
+    let history = snapshot(mut registry, None)?
+    let plan = planned(history, 1)?
+    let owner = clone(registry.owner)
+    let before = clone(registry)
+    let Error(dropped) = cli.pkg_registry.deliver(
+        scoped fn(url: String, data: Bytes, _limit: u64) -> Result[Bytes, String] waits {
+            if !list.is_empty(data) {
+                return Error("connection reset")
+            }
+            answer(mut registry, d, url, data)
+        },
+        scoped fn() -> u64 waits { TIME },
+        history,
+        plan,
+        owner,
+    ) else {
+        fail("an undelivered submission was confirmed")
     }
+    assert(dropped.code == "registry_busy" && dropped.effect == Possible && option.is_some(dropped.retry))
+    assert(unchanged(registry, before))
+    let done = send(mut registry, d, history, plan, owner, true) ?=> |r| clone(r.message)
+    assert(done.index == 1 && done.recovered && list.len(registry.releases) == 2)
     Ok(())
 }
 
 @test
 fn retirement_preserves_only_the_matching_prior_lock(d: Dir) -> Result[(), String] waits {
     let mut registry = start(d, "one.test", 8443)?
-    let root = publish_first(mut registry, d)?
-    let history = snapshot(mut registry, None)?
+    let owner = clone(registry.owner)
+    let first = snapshot(mut registry, None)?
+    let released = send(mut registry, d, first, planned(first, 1)?, owner, false)
+        ?=> |r| clone(r.message)
+    let history = view released.history
+    let (_, root) = package(1)
     let id = "one.test/lib@1"
-    let plan = cli.pkg_registry.retirement(history, id, root, 1, "security", "retired", TIME)?
-    let (_, wire) = cli.pkg_registry.signed_submission(plan, bytes_of([42; 32]))?
-    let receipt = submit(mut registry, wire)?
-    let updated = snapshot(mut registry, Some(take history))?
-    cli.pkg_registry.confirm(updated, plan, receipt, TIME)?
+    let plan = cli.pkg_registry.retirement(history, id, root, "security", "retired")
+        ?=> |r| clone(r.message)
+    let retired = send(mut registry, d, history, plan, owner, false) ?=> |r| clone(r.message)
+    let updated = view retired.history
+    let Error(twice) = cli.pkg_registry.retirement(updated, id, root, "security", "retired") else {
+        fail("retired a retired release")
+    }
+    assert(twice.code == "registry_predecessor")
     let origin = view registry.trust.origin
     assert(result.is_err(cli.pkg_registry.verify_pin(updated, origin, id, root, TIME)))
     assert(result
-        .is_err(cli.pkg_registry.pin_version(updated, origin, id, root, TIME, Some("1.0.1"))))
+        .is_err(cli.pkg_registry.pin_version(updated, origin, id, root, TIME, Some("1.1.1"))))
     assert(result
         .is_err(cli.pkg_registry.pin_version(
         updated,
@@ -59,10 +189,10 @@ fn retirement_preserves_only_the_matching_prior_lock(d: Dir) -> Result[(), Strin
         "one.test/other@1",
         root,
         TIME,
-        Some("1.0.0"),
+        Some("1.1.0"),
     )))
     assert(
-        cli.pkg_registry.pin_version(updated, origin, id, root, TIME, Some("1.0.0")) == Ok("1.0.0"),
+        cli.pkg_registry.pin_version(updated, origin, id, root, TIME, Some("1.1.0")) == Ok("1.1.0"),
     )
     Ok(())
 }

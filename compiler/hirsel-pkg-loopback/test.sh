@@ -62,23 +62,48 @@ for scope in one.test two.test; do
         cat "$tmp/$scope/ca.pem" >>"$tmp/client/roots.pem"
     fi
     routes+=(--registry "$scope,$origin,$log,$status,$legal")
-    cp "$tmp/$scope/seed" "$tmp/client/$scope.seed"
-    for minor in 0 1 2; do
-        cp "$tmp/$scope/$minor.hpkg" "$tmp/client/$scope-$minor.hpkg"
-    done
+    cp "$tmp/$scope/owner.pem" "$tmp/client/$scope.pem"
 done
+export XDG_CACHE_HOME="$tmp/cache"
+export HOME="$tmp/home" XDG_DATA_HOME="$tmp/home/data" XDG_CONFIG_HOME="$tmp/home/config"
+mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+unset HIRSEL_SIGNING_KEY HIRSEL_OWNER_KEY
 cd "$tmp/client"
 pkg() {
     local verb=$1
     shift
     "${runner[@]}" "$cli" pkg "$verb" --roots roots.pem "${routes[@]}" "$@"
 }
+registry() {
+    "${runner[@]}" "$cli" "$@" --roots roots.pem "${routes[@]}" --json
+}
+# Writes the library SCOPE/lib at VERSION.
+library() {
+    local scope=$1 version=$2 description=$3 license=${4:-}
+    mkdir -p "lib/$scope"
+    cat >"lib/$scope/hirsel.hdata" <<MANIFEST
+pkg_v1.Package(name:"$scope/lib",version:"$version",description:"$description",${license:+license:Some(\"$license\"),}min_hirsel:"0.6.0",charge:ChargeV1,sources:[("lib.hirsel","lib")],dependencies:[])
+MANIFEST
+    echo "pub fn version() -> String { \"$version\" }" >"lib/$scope/lib.hirsel"
+}
+declare -A roots
+# Releases SCOPE/lib at VERSION and records its root.
 submit() {
-    pkg "$@" --json | tee "$tmp/submission" | jq -e --arg command "pkg $1" '
-        .v == 2 and .command == $command and .exit == 0 and .contract == "submit"
-        and .outcome == {"kind":"Applied","effect":"committed"}
-        and .result.message == "verified registry inclusion\n" and .error == null'
-    cat "$tmp/submission"
+    library "$@"
+    registry publish "lib/$1" --key "$1.pem" | tee submission | jq -e '
+        .v == 2 and .command == "publish" and .exit == 0 and .contract == "submit"
+        and .outcome == {"kind":"Committed","effect":"committed"}
+        and .result.signer.role == "owner" and .error == null'
+    roots[$1]=$(jq -r .result.root submission)
+}
+# Requires a registry command to be refused with EXIT and CODE and to change nothing.
+refuse() {
+    local exit=$1 code=$2 status=0
+    shift 2
+    registry "$@" >refused || status=$?
+    cat refused
+    test "$status" = "$exit"
+    jq -e --arg code "$code" '.error.code == $code and .outcome.effect == "none"' refused
 }
 reject() {
     local expected=$1
@@ -98,29 +123,36 @@ pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.6.0",charge:Charge
 MANIFEST
 echo 'pub fn value() -> u64 { 1 }' >main.hirsel
 cp hirsel.hdata before
+"${runner[@]}" "$cli" registry keygen stranger.pem
 cp roots.pem trusted.pem
 cp "$tmp/two.test/ca.pem" roots.pem
-reject "TLS verification failed" publish 1 one.test.seed one.test-0.hpkg first
+library one.test 1.0.0 first
+refuse 5 registry_busy publish lib/one.test --key one.test.pem
+grep -Fq "TLS verification failed" refused
 mv trusted.pem roots.pem
 if [[ -n ${HIRSEL_TEST_GROUP:-} ]]; then
     touch "$tmp/one.test/redirect-post"
-    reject 'refusing mutation redirect' publish 1 one.test.seed one.test-0.hpkg first
+    refuse 5 registry_busy publish lib/one.test --key one.test.pem
     rm "$tmp/one.test/redirect-post"
 fi
+refuse 3 registry_role publish lib/one.test --key stranger.pem
 touch "$tmp/one.test/forge"
-reject 'HTTP 400' publish 1 one.test.seed one.test-0.hpkg first
-grep -Fq 'POST /v1/submit: authority' "$tmp/one.test/errors"
+refuse 3 registry_authority publish lib/one.test --key one.test.pem
+grep -Fq 'the proof does not match the intent' "$tmp/one.test/errors"
 rm "$tmp/one.test/forge"
 touch "$tmp/one.test/tamper"
-reject 'HTTP 400' publish 1 one.test.seed one.test-0.hpkg first
-cat "$tmp/one.test/errors"
-grep -Fq 'does not match computed' "$tmp/one.test/errors"
+refuse 3 registry_check_failed publish lib/one.test --key one.test.pem
 rm "$tmp/one.test/tamper"
-for scope in one.test two.test; do
-    submit publish 1 "$scope.seed" "$scope-0.hpkg" first
-done
-reject 'HTTP 400' publish 1 one.test.seed one.test-0.hpkg replacement
-grep -Fq 'conflicting registry release' "$tmp/one.test/errors"
+registry publish lib/one.test --key one.test.pem --dry-run |
+    jq -e '.outcome == {"kind":"Planned","effect":"none"} and .contract == "plan"'
+touch "$tmp/one.test/lose"
+submit one.test 1.0.0 first
+rm "$tmp/one.test/lose"
+submit two.test 1.0.0 first
+registry publish lib/one.test --key one.test.pem |
+    jq -e --arg root "${roots[one.test]}" '.outcome == {"kind":"Unchanged","effect":"none"} and .result.root == $root'
+echo '// replacement' >>lib/one.test/lib.hirsel
+refuse 3 registry_label_conflict publish lib/one.test --key one.test.pem
 touch "$tmp/one.test/bad-signature"
 reject "invalid checkpoint signature" add one one.test/lib@1.0.0
 rm "$tmp/one.test/bad-signature"
@@ -139,20 +171,20 @@ reject '"code":"audit_findings"' audit --json
 jq -e '.v == 2 and .exit == 2 and .error.code == "audit_findings" and .outcome.effect == "none"' "$tmp/result"
 reject 'one.test/lib@1 1.0.0 TEST-001 license unknown' audit
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.hdata
-    grep -Fq "$(cat "$tmp/$scope/0.root")" hirsel.lock
-    submit publish 1 "$scope.seed" "$scope-1.hpkg" second MIT
+    grep -Fq "${roots[$scope]}" hirsel.hdata
+    grep -Fq "${roots[$scope]}" hirsel.lock
+    submit "$scope" 1.1.0 second MIT
 done
 pkg upgrade
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.hdata
-    grep -Fq "$(cat "$tmp/$scope/1.root")" hirsel.lock
+    grep -Fq "${roots[$scope]}" hirsel.hdata
+    grep -Fq "${roots[$scope]}" hirsel.lock
 done
 pkg verify
 pkg audit --json | jq -e '.v == 2 and .command == "pkg audit" and .exit == 0 and .outcome.kind == "Observed"
     and (.result.message | contains("one.test/lib@1 1.1.0 license MIT\n"))'
 for scope in one.test two.test; do
-    submit publish 1 "$scope.seed" "$scope-2.hpkg" third
+    submit "$scope" 2.0.0 third
 done
 cp hirsel.lock original
 cp hirsel.hdata old
@@ -161,15 +193,24 @@ cmp old hirsel.hdata
 cmp original hirsel.lock
 pkg upgrade --major one@2.0.0 two@2.0.0
 for scope in one.test two.test; do
-    grep -Fq "$(cat "$tmp/$scope/2.root")" hirsel.hdata
-    grep -Fq "$(cat "$tmp/$scope/2.root")" hirsel.lock
+    grep -Fq "${roots[$scope]}" hirsel.hdata
+    grep -Fq "${roots[$scope]}" hirsel.lock
     grep -Fq "$scope/lib@2" hirsel.lock
     if grep -Fq "$scope/lib@1" hirsel.lock; then exit 1; fi
 done
 pkg audit
 cp hirsel.lock pinned
 cp hirsel.hdata upgraded
-submit yank 1 one.test.seed one.test/lib@2 "$(cat "$tmp/one.test/2.root")" deprecated retired
+retire=(registry retire one.test/lib@2.0.0 --reason deprecated -m "use another")
+refuse 3 registry_role "${retire[@]}" --key stranger.pem
+touch "$tmp/one.test/lose"
+registry "${retire[@]}" --key one.test.pem | jq -e --arg root "${roots[one.test]}" '
+    .command == "registry retire" and .exit == 0 and .outcome.effect == "committed"
+    and .result.root == $root and .result.event == "1"'
+rm "$tmp/one.test/lose"
+registry registry scope one.test | jq -e --arg root "${roots[one.test]}" '
+    .contract == "read" and .result.scope.proof.channel == "https"
+    and ([.result.packages[].root] | index($root) != null)'
 reject 'no eligible release' add fresh one.test/lib@2.0.0
 pkg verify
 cmp pinned hirsel.lock
@@ -183,4 +224,4 @@ if [[ -n ${HIRSEL_TEST_GROUP:-} ]]; then
         cat "$trace"
     done
 fi
-echo 'PASS signed publish, tamper, immutability, add, mixed upgrade, advisory, clean audit, yank, locked verification'
+echo 'PASS signed publish, tamper, immutability, add, mixed upgrade, advisory, clean audit, lost reply, retirement, scope report, locked verification'

@@ -1,0 +1,147 @@
+fn route_value(
+    doc: source.hdata.Document,
+    node: source.hdata.NodeId,
+    name: String,
+    at: u32,
+) -> Result[String, String] {
+    let value = match source.hdata.field(doc, node, name) {
+        Ok(Some(found)) => found,
+        _ => {
+            if at >= source.hdata.node(doc, node).count {
+                return Error("config.hdata: missing \(name)")
+            }
+            source.hdata.child(doc, node, at)
+        },
+    }
+    let Some(text) = dep_edit_core.dep_cfg_text(doc, value) else {
+        return Error("config.hdata: expected a string for \(name)")
+    }
+    Ok(take text)
+}
+
+fn route_field(
+    doc: source.hdata.Document,
+    node: source.hdata.NodeId,
+    name: String,
+) -> Result[source.hdata.NodeId, String] {
+    let Some(value) = source.hdata.field(doc, node, name)
+        ?=> |_| "config.hdata: duplicate \(name)" else {
+        return Error("config.hdata: missing \(name)")
+    }
+    Ok(value)
+}
+
+fn optional_field(
+    doc: source.hdata.Document,
+    node: source.hdata.NodeId,
+    name: String,
+) -> Result[Option[source.hdata.NodeId], String] {
+    let Some(value) = source.hdata.field(doc, node, name)
+        ?=> |_| "config.hdata: duplicate \(name)" else {
+        return Ok(None)
+    }
+    Ok(dep_edit_core.dep_cfg_some(doc, value))
+}
+
+fn configured_freshness(doc: source.hdata.Document) -> Result[u64, String] {
+    let mut at = source.hdata.root()
+    for name in ["host", "registry", "witness_fresh_s"] {
+        let Some(next) = optional_field(doc, at, name)? else {
+            return Ok(86400)
+        }
+        at = next
+    }
+    let Some(seconds) = dep_edit_core.dep_cfg_u32(doc, at) else {
+        return Error("config.hdata: invalid witness_fresh_s")
+    }
+    Ok(int.widen(seconds))
+}
+
+/// The routes in one user's `hirsel/config.hdata`. An empty prefix is the global route.
+pub fn configured_routes(data: Bytes) -> Result[List[(String, Trust)], String] {
+    let doc = source.hdata.read(clone(data), source.hdata.limits())
+        ?=> |_| "config.hdata: invalid document"
+    if !dep_edit_core.document_root(doc, "user_v1", "Config") {
+        return Error("config.hdata: expected user_v1.Config")
+    }
+    let mut entries: List[(String, Trust)] = []
+    let Some(rows) = source.hdata.field(doc, source.hdata.root(), "routes")
+        ?=> |_| "config.hdata: duplicate routes" else {
+        return Ok(entries)
+    }
+    let freshness = configured_freshness(doc)?
+    let size = source.hdata.node(doc, rows).count
+    for i in 0u32 .. size {
+        let row = source.hdata.child(doc, rows, i)
+        let prefix = route_field(doc, row, "prefix")?
+        let scope = if dep_edit_core.dep_cfg_is(doc, prefix, source.hdata.NAME, "Global") {
+            ""
+        } else if dep_edit_core.dep_cfg_is(doc, prefix, source.hdata.CALL, "HostPrefix") {
+            let Some(host) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, prefix, 0)) else {
+                return Error("config.hdata: invalid HostPrefix")
+            }
+            take host
+        } else if dep_edit_core.dep_cfg_is(doc, prefix, source.hdata.CALL, "Tenant") {
+            "\(route_value(doc,prefix,"host",0)?)/\(route_value(doc,prefix,"tenant",1)?)"
+        } else {
+            return Error("config.hdata: invalid route prefix")
+        }
+        let quorum = route_field(doc, row, "quorum")?
+        let witnesses = if dep_edit_core.dep_cfg_is(doc, quorum, source.hdata.NAME, "Preview") {
+            None
+        } else if dep_edit_core.dep_cfg_is(doc, quorum, source.hdata.CALL, "Witnessed") {
+            Some((
+                route_value(doc, quorum, "first", 0)?,
+                route_value(doc, quorum, "second", 1)?,
+            ))
+        } else {
+            return Error("config.hdata: invalid route quorum")
+        }
+        let legal = std.base64.decode_to_bytes(route_value(doc, row, "legal_key", 4)?)
+            ?=> |_| "config.hdata: invalid legal_key"
+        if list.len(legal) != 32 {
+            return Error("config.hdata: invalid legal_key")
+        }
+        let mut at = 0u64
+        list.push(
+            mut entries,
+            (
+                take scope,
+                Trust(
+                    origin: route_value(doc, row, "url", 1)?,
+                    release_key: route_value(doc, row, "release_key", 2)?,
+                    status_key: route_value(doc, row, "status_key", 3)?,
+                    legal_key: pkg_archive_core.read_digest(legal, mut at)?,
+                    witnesses: take witnesses,
+                    freshness,
+                ),
+            ),
+        )
+    }
+    Ok(take entries)
+}
+
+/// The user's routes with each command-line pin replacing the route it names.
+pub fn pinned_routes(
+    configured: List[(String, Trust)],
+    pins: List[(String, Trust)],
+) -> Result[Routes, String] {
+    let mut rows = clone(pins)
+    for (prefix, trust) in configured {
+        let mut replaced = false
+        for (scope, _) in pins {
+            if scope == prefix {
+                replaced = true
+            }
+        }
+        if !replaced {
+            list.push(mut rows, (clone(prefix), clone(trust)))
+        }
+    }
+    routes(rows)
+}
+
+/// The route that receives a scope's bindings and grants.
+pub fn route_for_scope(table: Routes, scope: String) -> Result[Trust, String] {
+    route_for(table, "\(scope)/package", None)
+}

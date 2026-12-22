@@ -444,20 +444,26 @@ fn check_upgrade_backtracking(store: Dir) -> Result[(), String] waits {
     Ok(())
 }
 
-fn one_release(
-    release: Bytes,
+fn logged(
+    releases: List[Bytes],
     status: Option[Bytes],
 ) -> Result[pkg_registry.History, String] waits {
+    let size = list.len(releases)
+    let head = if size == 2 {
+        node(leaf(releases[0]), leaf(releases[1]))
+    } else {
+        leaf(releases[0])
+    }
     pkg_registry.refresh(
         trust(),
         None,
         100,
         scoped fn(url: String, _limit: u64) -> Result[Bytes, String] waits {
             if url == "\(ORIGIN)/log/checkpoint" {
-                return Ok(note("log", 1, leaf(release)))
+                return Ok(note("log", size, head))
             }
-            if url == "\(ORIGIN)/log/tile/entries/000.p/1" {
-                return Ok(bundle([clone(release)]))
+            if url == "\(ORIGIN)/log/tile/entries/000.p/\(size)" {
+                return Ok(bundle(releases))
             }
             if let Some(event) = status {
                 if url == "\(ORIGIN)/status/checkpoint" {
@@ -474,6 +480,50 @@ fn one_release(
     )
 }
 
+fn one_release(
+    release: Bytes,
+    status: Option[Bytes],
+) -> Result[pkg_registry.History, String] waits {
+    logged([clone(release)], status)
+}
+
+/// The Ed25519 subject text of a seed, built without the client's own encoder.
+fn subject_text(seed: Bytes) -> String {
+    let key = ed25519_core.ed25519_public_key(seed)
+    "[\"ed25519\",\"\(std.base64.encode_string(key))\"]"
+}
+
+fn bind_row(grants: String, seed: Bytes) -> Bytes {
+    let key = ed25519_core.ed25519_public_key(seed)
+    let hex = pkg_archive_core.hex_of([3u8; 32])
+    let proof = std.base64.encode_string(ed25519_core.ed25519_sign(seed, key, b"fixture"))
+    string.into_bytes(
+        "[\"scope-bind\",\"example.test\",\(grants),\"\(hex)\",\"10\",[\(subject_text(seed)),\"\(hex)\",null,\"\(proof)\"]]",
+    )
+}
+
+/// An owner and a publisher limited to `lib`, in canonical subject order.
+fn team_row(owner: Bytes, publisher: Bytes) -> Bytes {
+    let first = "[\"owner\",\(subject_text(owner))]"
+    let second = "[\"publisher\",\(subject_text(publisher)),[\"lib\"],[\"publish\"]]"
+    if dep_edit_core.dep_str_lt(subject_text(owner), subject_text(publisher)) {
+        bind_row("[\(first),\(second)]", owner)
+    } else {
+        bind_row("[\(second),\(first)]", owner)
+    }
+}
+
+fn stated(license: String, kinds: List[String]) -> pkg_registry.Statement {
+    let mut allowances: Map[String, List[String]] = map.new()
+    map.insert(mut allowances, "child", clone(kinds))
+    pkg_registry.Statement(
+        description: "Hello",
+        license: Some(clone(license)),
+        source_commit: None,
+        allowances: take allowances,
+    )
+}
+
 fn lock_for(pin: Inline[u8, 32], origin: String) -> Bytes {
     string.into_bytes(
         "pkg_v1.Lock(packages: [(\"\(ID)\", LockRow(kind: Published(version:\"1.0.0\",root:\"\(pkg_archive_core.root_display(pin))\",source:Registry(\"\(origin)\")),edges: []))])",
@@ -482,10 +532,12 @@ fn lock_for(pin: Inline[u8, 32], origin: String) -> Bytes {
 
 @test
 fn publish_wire_binds_content_identity_subject_and_receipt() -> Result[(), String] waits {
+    let owner = digest_bytes([42u8; 32])
+    let publisher = digest_bytes([43u8; 32])
     let (child, pin) = package_frame("example.test/child", 0, None)
     let (parent, root) = package_frame("example.test/lib", 0, Some(pin))
-    let released = release_row("example.test/child@1", "1.0.0", pin, "0.6.0", 5)
-    let history = one_release(released, None)?
+    let released = release_row("example.test/child@1", "1.0.0", pin, "0.6.0", 11)
+    let history = logged([team_row(owner, publisher), take released], None)?
     let mut docs = digest_bytes(root)
     list.append(mut docs, b"\x01\x03abc\x00")
     let archive = pkg_archive_core.encode_library_archive(
@@ -493,118 +545,87 @@ fn publish_wire_binds_content_identity_subject_and_receipt() -> Result[(), Strin
         [(root, take parent), (pin, take child)],
         Some(clone(docs)),
     )
-    let mut allowances: Map[String, List[String]] = map.new()
-    map.insert(mut allowances, "child", ["Clock", "Clock"])
-    let Error(
-        _,
-    ) = pkg_registry.publication(history, archive, 1, "Hello", None, allowances, grant, 100) else {
-        fail("duplicate grant")
+    let wrong: List[(String, List[String])] = [
+        ("MIT", ["Clock", "Clock"]),
+        ("MIT", ["Clocks"]),
+        ("MIT OR", []),
+    ]
+    for (license, kinds) in wrong {
+        let Error(refused) = pkg_registry.publication(
+            history,
+            archive,
+            stated(license, kinds),
+            map.new(),
+            grant,
+            100,
+        ) else {
+            fail("accepted invalid release facts")
+        }
+        assert(refused.code == "registry_check_failed")
     }
-    map.insert(mut allowances, "child", ["Clock"])
-    let malformed = pkg_registry.publication(
-        history,
+    let statement = stated("MIT OR Apache-2.0", ["Clock"])
+    let Error(unbound) = pkg_registry.publication(
+        one_release(release_row("example.test/child@1", "1.0.0", pin, "0.6.0", 11), None)?,
         archive,
-        1,
-        "Hello",
-        Some("MIT OR"),
-        allowances,
+        statement,
+        map.new(),
         grant,
         100,
-    )
-    assert(result.is_err(malformed))
-    let plan = pkg_registry.publication(
-        history,
-        archive,
-        1,
-        "Hello",
-        Some("MIT OR Apache-2.0"),
-        allowances,
-        grant,
-        100,
-    )?
-    let seed = digest_bytes([42u8; 32])
-    let key = ed25519_core.ed25519_public_key(seed)
-    let sign = scoped fn(intent: Bytes) -> Result[Bytes, String] {
-        let s = string.from_utf8(clone(intent)) ?=> |_| "intent encoding"
-        assert(string.starts_with(
-            s,
-            "[\"hirsel-intent-v1\",\"https://registry.example\",\"publish\",\"example.test\",\"1\",",
-        ))
-        assert(option
-            .is_some(string.find(
-            s,
-            0,
-            "[\"publish-v5\",\"example.test/lib@1\",\"1.0.0\",\"0.6.0\",\"Hello\",\"MIT OR Apache-2.0\",null,null,[[\"child\",[\"Clock\"]]],\"sha256:",
-        )))
-        Ok(ed25519_core.ed25519_sign(seed, key, intent))
+    ) else {
+        fail("published into an unenrolled scope")
     }
-    let mut wire = pkg_registry.encode_submission(plan, key, sign)?
-    pkg_registry.verify_submission(plan, key, wire)?
-    let mut authority = pkg_registry.Authority(
-        scope: "example.test",
-        generation: 1,
-        key: clone(key),
-        role: Publisher(Some(["lib"])),
-    )
-    let received = pkg_registry.receive(history, authority, wire, grant, 100)?
-    assert(received.archive == Some(clone(archive)))
-    let Some(kinds) = map.get(received.allowances, "child") else {
-        fail("missing allowance")
-    }
-    assert(kinds == ["Clock"])
-    let Some(at) = list.find_slice(wire, b"MIT OR") else {
-        fail("license absent from the submission")
-    }
-    let mut relicensed = clone(wire)
-    relicensed[at + 1] = b'S'
-    let Error(forged) = pkg_registry.receive(history, authority, relicensed, grant, 100) else {
-        fail("license changed after signing")
-    }
-    assert(forged == "authority")
-    authority.role = Publisher(Some(["other"]))
-    let Error(denied) = pkg_registry.receive(history, authority, wire, grant, 100) else {
-        fail("publisher outside granted package")
-    }
-    assert(denied == "role")
-    authority.role = Owner
-    authority.generation = 2
-    let Error(stale) = pkg_registry.receive(history, authority, wire, grant, 100) else {
-        fail("stale authorization")
-    }
-    assert(stale == "stale-generation")
-    authority.generation = 1
-    authority.scope = "other.test"
-    let Error(wrong) = pkg_registry.receive(history, authority, wire, grant, 100) else {
-        fail("valid key in wrong scope")
-    }
-    assert(wrong == "authority")
-    authority.scope = "example.test"
-    let length: u32 = list.word_be(wire, 0)
-    let end: u64 = 4 + int.widen(length)
-    let metadata = string.from_utf8(clone(list.slice(wire, 4, end))) ?=> |_| "metadata encoding"
-    assert(string.ends_with(
-        metadata, ",[\"\(pkg_archive_core.hex_of(root))\",\"\(pkg_archive_core.hex_of(pin))\"],[[\"example.test/child@1\",\"1.0.0\",\"\(pkg_archive_core.hex_of(pin))\",\"0\"]]]",
-    ))
-    assert(list.slice(wire, end + 4, end + 8) == b"\x28\xb5\x2f\xfd")
-    assert(
-        pkg_registry.verify_submission(plan, digest_bytes([3u8; 32]), wire)
-            == Error("unauthorized submission"),
-    )
-    let last = list.len(wire) - 1
-    wire[last] = 1u8
-    let Error(_) = pkg_registry.receive(history, authority, wire, grant, 100) else {
-        fail("altered documents accepted")
-    }
-    assert(pkg_registry.verify_submission(plan, key, wire) == Error("wrong submission payload"))
+    assert(unbound.code == "registry_enrollment_refused")
+    let plan = pkg_registry.publication(history, archive, statement, map.new(), grant, 100)
+        ?=> |r| clone(r.message)
     let hex = pkg_archive_core.hex_of(root)
+    let docs_hash = pkg_archive_core.hex_of(pkg_archive_core.docs_digest(docs))
+    let intent = "[\"hirsel-intent-v1\",\"\(ORIGIN)\",\"publish\",\"example.test\",\"1\",\"\(hex)\",[\"publish-v5\",\"example.test/lib@1\",\"1.0.0\",\"0.6.0\",\"Hello\",\"MIT OR Apache-2.0\",null,null,[[\"child\",[\"Clock\"]]],\"sha256:\(docs_hash)\"]]"
+    assert(pkg_registry.plan_intent(plan) == intent)
+    let Ok(Owner) = pkg_registry.authorize(history, plan, subject_text(owner)) else {
+        fail("refused the owner")
+    }
+    let Ok(Publisher(Some(only), false)) = pkg_registry.authorize(
+        history,
+        plan,
+        subject_text(publisher),
+    ) else {
+        fail("refused the publisher")
+    }
+    assert(only == ["lib"])
+    let Error(stranger) = pkg_registry.authorize(
+        history,
+        plan,
+        subject_text(digest_bytes([44u8; 32])),
+    ) else {
+        fail("accepted an unlogged key")
+    }
+    assert(stranger.code == "registry_authority")
+    let signer = pkg_registry.ed25519_signer(publisher, "fixture")?
+    let wire = pkg_registry.signed_submission(plan, signer) ?=> |r| clone(r.message)
+    let end: u64 = 4 + int.widen(list.word_be::[u32](wire, 0))
+    let metadata = string.from_utf8(clone(list.slice(wire, 4, end))) ?=> |_| "metadata encoding"
+    let key = ed25519_core.ed25519_public_key(publisher)
+    let proof = std.base64
+        .encode_string(ed25519_core.ed25519_sign(publisher, key, string.as_bytes(intent)))
+    assert(
+        metadata
+            == "[\(intent),\(subject_text(publisher)),\"\(proof)\",[\"\(hex)\"],[[\"example.test/child@1\",\"1.0.0\",\"\(pkg_archive_core.hex_of(pin))\",\"1\"]]]",
+    )
+    let frame: u64 = int.widen(list.word_be::[u32](wire, end))
+    let (again, _) = package_frame("example.test/lib", 0, Some(pin))
+    let mut total = 0u64
+    let sent = list.slice(wire, end + 4, end + 4 + frame)
+    assert(pkg_archive_core.decode_zstd_single_frame(sent, mut total, 1048576)? == again)
+    assert(list.slice(wire, end + 8 + frame, list.len(wire)) == docs)
     let reply = string.into_bytes("[\"registry.example/log\",\"1\",\"2\",\"\(hex)\"]")
-    assert(pkg_registry.receipt(plan, reply)? == (1u64, 2u64))
     assert(
         pkg_registry.confirm(history, plan, reply, 100)
             == Error("receipt lacks signed inclusion of the submitted intent"),
     )
     let bad = string.into_bytes("[\"registry.example/log\",\"2\",\"2\",\"\(hex)\"]")
-    assert(pkg_registry.receipt(plan, bad) == Error("receipt does not cover leaf"))
+    assert(
+        pkg_registry.confirm(history, plan, bad, 100) == Error("receipt does not cover leaf"),
+    )
     Ok(())
 }
 
@@ -631,49 +652,37 @@ fn releases_carry_their_declared_license() -> Result[(), String] waits {
 
 @test
 fn retirement_requires_matching_inclusion_and_audit_reports_the_pin() -> Result[(), String] waits {
+    let owner = digest_bytes([42u8; 32])
+    let publisher = digest_bytes([43u8; 32])
     let pin = [8u8; 32]
-    let release = row("1.0.0", pin, "0.6.0", 10)
-    let history = one_release(release, None)?
+    let entries: List[Bytes] = [team_row(owner, publisher), row("1.0.0", pin, "0.6.0", 11)]
+    let history = logged(entries, None)?
     let lock = lock_for(pin, ORIGIN)
     assert(list.is_empty(pkg_registry.audit(history, lock, 100)?))
     let Error(_) = pkg_registry.audit(history, lock_for(pin, "https://other.example"), 100) else {
         fail("cross-origin audit")
     }
-    let plan = pkg_registry.retirement(history, ID, pin, 1, "security", "retired", 100)?
+    let plan = pkg_registry.retirement(history, ID, pin, "security", "retired") ?=> |r| clone(r.message)
     let hex = pkg_archive_core.hex_of(pin)
     let intent = "[\"hirsel-intent-v1\",\"\(ORIGIN)\",\"retire\",\"example.test\",\"1\",\"\(hex)\",[null,[\"security\",\"retired\"]]]"
-    let seed = digest_bytes([22u8; 32])
-    let key = ed25519_core.ed25519_public_key(seed)
-    let proof = ed25519_core.ed25519_sign(seed, key, string.as_bytes(intent))
-    let wire = pkg_registry.encode_submission(
-        plan,
-        key,
-        scoped fn(data: Bytes) -> Result[Bytes, String] {
-            assert(data == string.as_bytes(intent))
-            Ok(clone(proof))
-        },
-    )?
-    pkg_registry.verify_submission(plan, key, wire)?
-    let mut authority = pkg_registry.Authority(
-        scope: "example.test",
-        generation: 1,
-        key: clone(key),
-        role: Publisher(None),
-    )
-    let Error(denied) = pkg_registry.receive(history, authority, wire, grant, 100) else {
+    assert(pkg_registry.plan_intent(plan) == intent)
+    let Error(denied) = pkg_registry.authorize(history, plan, subject_text(publisher)) else {
         fail("publisher retired a package")
     }
-    assert(denied == "role")
-    authority.role = Owner
-    let received = pkg_registry.receive(history, authority, wire, grant, 100)?
-    assert(option.is_none(received.archive))
-    let auth = "[[\"ed25519\",\"\(std.base64.encode_string(key))\"],\"\(pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(intent))))\",null,\"\(std.base64.encode_string(proof))\"]"
+    assert(denied.code == "registry_role")
+    let Ok(Owner) = pkg_registry.authorize(history, plan, subject_text(owner)) else {
+        fail("owner could not retire")
+    }
+    let key = ed25519_core.ed25519_public_key(owner)
+    let proof = std.base64
+        .encode_string(ed25519_core.ed25519_sign(owner, key, string.as_bytes(intent)))
+    let hash = pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(intent)))
     let event = string.into_bytes(
-        "[\"retire\",\"\(hex)\",null,\"security\",\"retired\",\"11\",\(auth)]",
+        "[\"retire\",\"\(hex)\",null,\"security\",\"retired\",\"12\",[\(subject_text(owner)),\"\(hash)\",null,\"\(proof)\"]]",
     )
-    let updated = one_release(release, Some(take event))?
+    let updated = logged(entries, Some(take event))?
     let reply = string.into_bytes("[\"registry.example/status\",\"0\",\"1\",\"\(hex)\"]")
-    pkg_registry.confirm(updated, plan, reply, 100)?
+    assert(pkg_registry.confirm(updated, plan, reply, 100)? == 0)
     let findings = pkg_registry.audit(updated, lock, 100)?
     assert(
         list.len(findings) == 1
@@ -681,7 +690,7 @@ fn retirement_requires_matching_inclusion_and_audit_reports_the_pin() -> Result[
             && findings[0].retired
             && !findings[0].taken_down,
     )
-    let wrong = pkg_registry.retirement(history, ID, pin, 1, "other", "different", 100)?
+    let wrong = pkg_registry.retirement(history, ID, pin, "other", "different") ?=> |r| clone(r.message)
     assert(
         pkg_registry.confirm(updated, wrong, reply, 100)
             == Error("receipt lacks signed inclusion of the submitted intent"),
@@ -965,7 +974,7 @@ fn target_registration_selects_product_library_and_rejects_missing_hosts() -> Re
 }
 
 @test
-fn signing_matches_rfc8032_and_rejects_other_subjects() -> Result[(), String] waits {
+fn signing_matches_rfc8032_and_rejects_other_messages() {
     let seed = digest_bytes(option
         .unwrap(pkg_archive_core.parse_hex32(
         "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
@@ -990,20 +999,6 @@ fn signing_matches_rfc8032_and_rejects_other_subjects() -> Result[(), String] wa
             && ed25519_core.ed25519_sign(seed, key, b"") == sig,
     )
     assert(ed25519.verify(key, b"", sig) && !ed25519.verify(key, b"x", sig))
-    let root = [7u8; 32]
-    let history = one_release(row("1.0.0", root, "0.6.0", 10), None)?
-    let plan = pkg_registry.retirement(history, ID, root, 1, "other", "withdraw", 100)?
-    let (subject, wire) = pkg_registry.signed_submission(plan, seed)?
-    assert(subject == key)
-    pkg_registry.verify_submission(plan, key, wire)?
-    assert(
-        pkg_registry.verify_submission(plan, digest_bytes([3u8; 32]), wire)
-            == Error("unauthorized submission"),
-    )
-    let Error(_) = pkg_registry.signed_submission(plan, b"") else {
-        fail("empty seed")
-    }
-    Ok(())
 }
 
 fn second_history(release: Bytes, newest: Bytes) -> Result[pkg_registry.History, String] waits {
@@ -1145,43 +1140,16 @@ fn check_mixed_upgrade(d: Dir) -> Result[(), String] waits {
 }
 
 @test
-fn submission_requires_a_current_logged_owner() -> Result[(), String] waits {
+fn a_scope_without_an_owner_is_refused() -> Result[(), String] waits {
     let seed = digest_bytes([42u8; 32])
-    let key = ed25519_core.ed25519_public_key(seed)
-    let subject = "[\"ed25519\",\"\(std.base64.encode_string(key))\"]"
-    let hex = pkg_archive_core.hex_of([3u8; 32])
-    let proof = std.base64.encode_string(ed25519_core.ed25519_sign(seed, key, b"fixture"))
-    let auth = "[\(subject),\"\(hex)\",null,\"\(proof)\"]"
-    let invalid = string.into_bytes(
-        "[\"scope-bind\",\"example.test\",[[\"publisher\",\(subject),null,[\"publish\"]]],\"\(hex)\",\"10\",\(auth)]",
-    )
-    let Error(refused) = one_release(invalid, None) else {
+    let subject = subject_text(seed)
+    let orphan = bind_row("[[\"publisher\",\(subject),null,[\"publish\"]]]", seed)
+    let Error(refused) = one_release(orphan, None) else {
         fail("accepted ownerless scope")
     }
     assert(refused == "no-owner")
-    let entry = string.into_bytes(
-        "[\"scope-bind\",\"example.test\",[[\"owner\",\(subject)]],\"\(hex)\",\"10\",\(auth)]",
-    )
-    let history = one_release(entry, None)?
-    let (parent, root) = package_frame("example.test/lib", 0, None)
-    let archive = pkg_archive_core.encode_library_archive(root, [(root, take parent)], None)
-    let stale = pkg_registry.publication(history, archive, 2, "Hello", None, map.new(), grant, 100)?
-    let Error(reason) = pkg_registry.signing_authority(history, stale, key, 100) else {
-        fail("accepted unlogged generation")
-    }
-    assert(reason == "stale-generation")
-    let plan = pkg_registry.publication(history, archive, 1, "Hello", None, map.new(), grant, 100)?
-    let Error(
-        wrong,
-    ) = pkg_registry.signing_authority(history, plan, digest_bytes([0u8; 32]), 100) else {
-        fail("accepted unregistered signer")
-    }
-    assert(wrong == "authority")
-    let owner = pkg_registry.signing_authority(history, plan, key, 100)?
-    let (signer, wire) = pkg_registry.signed_submission(plan, seed)?
-    assert(signer == key)
-    let received = pkg_registry.receive(history, owner, wire, grant, 100)?
-    assert(received.archive == Some(take archive))
+    let owned = one_release(bind_row("[[\"owner\",\(subject)]]", seed), None)?
+    assert(option.is_some(pkg_registry.scope_grants(owned, "example.test")))
     Ok(())
 }
 

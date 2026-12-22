@@ -2,7 +2,8 @@ type Digest = Inline[u8, 32]
 
 type Registry {
     trust: cli.pkg_registry.Trust,
-    owner: cli.pkg_registry.Authority,
+    scope: String,
+    owner: cli.pkg_registry.Signer,
     releases: List[Bytes],
     status: List[Bytes],
     files: Map[String, Bytes],
@@ -14,6 +15,11 @@ fn bytes_of(d: Digest) -> Bytes {
     let mut out: Bytes = []
     cli.pkg_archive_core.write_digest(mut out, d)
     take out
+}
+
+fn digest_of(data: Bytes) -> Digest {
+    let mut at = 0u64
+    result.unwrap(cli.pkg_archive_core.read_digest(data, mut at))
 }
 
 fn note_key(name: String, seed: Bytes) -> (String, Bytes) {
@@ -111,10 +117,14 @@ fn evidence(subject: String, intent: String, proof: String) -> String {
     "[\(subject),\"\(hash)\",null,\(proof)]"
 }
 
-fn signed(owner: cli.pkg_registry.Authority, intent: String) -> String {
-    let subject = "[\"ed25519\",\"\(std.base64.encode_string(owner.key))\"]"
-    let proof = std.base64.encode_string(signature(bytes_of([42; 32]), intent))
-    evidence(subject, intent, "\"\(proof)\"")
+fn signed(owner: cli.pkg_registry.Signer, intent: String) -> String {
+    let proof = std.base64.encode_string(cli.pkg_registry.prove(owner, string.as_bytes(intent)))
+    evidence(cli.pkg_registry.subject_of(owner), intent, "\"\(proof)\"")
+}
+
+/// The offline key this registry pins for legal removals.
+fn legal_seed() -> Bytes {
+    bytes_of([3; 32])
 }
 
 fn start(d: Dir, scope: String, port: u16) -> Result[Registry, String] waits {
@@ -124,62 +134,34 @@ fn start(d: Dir, scope: String, port: u16) -> Result[Registry, String] waits {
         origin: "https://127.0.0.1:\(port)",
         release_key: take release_key,
         status_key: take status_key,
-        legal_key: [3; 32],
+        legal_key: digest_of(cli.ed25519_core.ed25519_public_key(legal_seed())),
         witnesses: None,
         freshness: 86400,
     )
     let seed = bytes_of([42; 32])
-    result.unwrap(std.file.write(d, "seed", seed))
-    let owner = cli.pkg_registry.Authority(
-        scope: clone(scope),
-        generation: 1,
-        key: cli.ed25519_core.ed25519_public_key(seed),
-        role: Owner,
+    let pem = cli.pkg_registry.ed25519_pem(seed)
+    result.unwrap(std.file.write(d, "owner.pem", string.as_bytes(pem)))
+    let owner = cli.pkg_registry.ed25519_signer(seed, "fixture owner")?
+    let grants = "[[\"owner\",\(cli.pkg_registry.subject_of(owner))]]"
+    let proof = string.into_bytes(
+        "[\"https\",null,null,[\"hirsel-enroll-v1\",\"\(trust.origin)\",\"\(scope)\",\(grants)],[]]",
     )
-    let subject = "[\"ed25519\",\"\(std.base64.encode_string(owner.key))\"]"
-    let grants = "[[\"owner\",\(subject)]]"
-    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(grants)))
+    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(proof))
     let auth = signed(owner, grants)
+    let mut files: Map[String, Bytes] = map.new()
+    map.insert(mut files, "/e/\(hash)", take proof)
     let entry = string.into_bytes(
         "[\"scope-bind\",\"\(scope)\",\(grants),\"\(hash)\",\"\(TIME)\",\(auth)]",
     )
     let mut r = Registry(
         trust: take trust,
+        scope: clone(scope),
         owner: take owner,
         releases: [take entry],
         status: [],
-        files: map.new(),
+        files: take files,
     )
     let _ = snapshot(mut r, None)?
-    for (release, major, minor) in [(0u32, 1u32, 0u32), (1u32, 1u32, 1u32), (2u32, 2u32, 0u32)] {
-        let (
-            raw,
-            root,
-        ) = cli.pkg_archive_core.encode_content_v7(
-            "\(scope)/lib",
-            major,
-            minor,
-            0,
-            "",
-            (0, 6, 0),
-            [],
-            [
-                (
-                    "lib.hirsel",
-                    ["lib"],
-                    string.into_bytes("pub fn version() -> u32 { \(release) }\n"),
-                ),
-            ],
-            [],
-        )
-        let archive = cli.pkg_archive_core.encode_library_archive(root, [(root, take raw)], None)
-        result.unwrap(std.file.write(d, "\(release).hpkg", archive))
-        result
-            .unwrap(std.file.write(
-            d, "\(release).root",
-            string.as_bytes(cli.pkg_archive_core.root_display(root)),
-        ))
-    }
     Ok(take r)
 }
 
@@ -198,13 +180,13 @@ fn parts(s: String) -> List[String] {
 }
 
 fn advise(mut r: Registry, hex: String) {
-    let name = "\(r.owner.scope)/lib"
+    let name = "\(r.scope)/lib"
     let osv = string.into_bytes(
         "{\"affected\":[{\"package\":{\"ecosystem\":\"Hirsel\",\"name\":\"\(name)\"},\"versions\":[\"1.0.0\"]}],\"id\":\"TEST-001\",\"modified\":\"2023-11-14T22:13:20Z\"}",
     )
     let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(osv))
     map.insert(mut r.files, "/e/\(hash)", take osv)
-    let intent = "[\"hirsel-intent-v1\",\"\(r.trust.origin)\",\"advise\",\"\(r.owner.scope)\",\"1\",\"\(hex)\",[null,[\"TEST-001\",\"\(hash)\"]]]"
+    let intent = "[\"hirsel-intent-v1\",\"\(r.trust.origin)\",\"advise\",\"\(r.scope)\",\"1\",\"\(hex)\",[null,[\"TEST-001\",\"\(hash)\"]]]"
     let auth = signed(r.owner, intent)
     list.push(
         mut r.status,
@@ -214,51 +196,221 @@ fn advise(mut r: Registry, hex: String) {
     )
 }
 
-fn submit(mut r: Registry, raw: Bytes) -> Result[Bytes, String] waits {
-    let history = snapshot(mut r, None)?
-    let received = cli.pkg_registry.receive(
-        history,
-        r.owner,
-        raw,
-        cli.pkg_resolve.grant_mask,
-        TIME,
-    )?
-    let _ = cli.pkg_registry.signing_authority(history, received.plan, r.owner.key, TIME)?
-    let size: u64 = int.widen(list.word_be::[u32](raw, 0))
-    let row = parts(result.unwrap(string.from_utf8(clone(list.slice(raw, 4, 4 + size)))))
-    let intent = parts(row[0])
+fn text(s: String) -> String {
+    result
+        .unwrap(std.json.decode(
+        s,
+        fn(value: String, mut c: std.json.Cursor) -> Result[String, std.json.Error] {
+            let mut out = ""
+            std.json.read_string(mut out, value, mut c)?
+            Ok(take out)
+        },
+    ))
+}
+
+/// A refused reply: its status line and its JSON body. An empty status drops the connection.
+type Refused = (String, String)
+
+fn refuse(status: String, code: String, message: String) -> Refused {
+    (clone(status), "[\"\(code)\",\(std.json.quote(message))]")
+}
+
+fn next_part(raw: Bytes, mut at: u64) -> Result[Bytes, Refused] {
+    let short = refuse("422 Unprocessable Content", "invalid", "truncated submission")
+    if list.len(raw) - at < 4 {
+        return Error(short)
+    }
+    let size: u64 = int.widen(list.word_be::[u32](raw, at))
+    at += 4
+    if size > list.len(raw) - at {
+        return Error(short)
+    }
+    at += size
+    Ok(clone(list.slice(raw, at - size, at)))
+}
+
+fn release_entry(
+    mut r: Registry,
+    intent: List[String],
+    hints: List[String],
+    raw: Bytes,
+    mut at: u64,
+    generation: u64,
+    auth: String,
+) -> Result[Bytes, Refused] {
+    let payload = parts(intent[6])
+    let failed = fn(why: String) -> Refused {
+        refuse("422 Unprocessable Content", "check-failed", why)
+    }
+    for entry in r.releases {
+        let row = parts(result.unwrap(string.from_utf8(clone(entry))))
+        if row[0] == "\"release\"" && row[1] == payload[1] && row[2] == payload[2] {
+            return Error(refuse(
+                "409 Conflict",
+                "label-conflict", "\(text(payload[1])) \(text(payload[2])) is already released",
+            ))
+        }
+    }
+    let frame = next_part(raw, mut at)?
+    let mut total = 0u64
+    let raw_content = cli.pkg_archive_core.decode_zstd_single_frame(frame, mut total, 1048576)
+        ?=> |why| failed(why)
+    let root = option.unwrap(cli.pkg_archive_core.parse_hex32(text(intent[5])))
+    let content = cli.pkg_archive_core.decode_content(raw_content, root) ?=> |why| failed(why)
+    if content.id != text(payload[1]) || content.version != text(payload[2]) {
+        return Error(failed("the frame holds another release"))
+    }
+    let mut known: List[Digest] = []
+    for hint in hints {
+        let fact = parts(hint)
+        let index = result.unwrap(int.parse::[u64](text(fact[3])))
+        if index >= list.len(r.releases) {
+            return Error(failed("hint outside the log"))
+        }
+        let row = parts(result.unwrap(string.from_utf8(clone(r.releases[index]))))
+        if row[0] != "\"release\"" || row[1] != fact[0] || row[2] != fact[1] || row[4] != fact[2] {
+            return Error(failed("hint names another release"))
+        }
+        list.push(mut known, option.unwrap(cli.pkg_archive_core.parse_hex32(text(fact[2]))))
+    }
+    for edge in content.bindings {
+        if let Some(pin) = edge.root {
+            if !list.contains(known, pin) {
+                return Error(failed("no hint for \(edge.id)"))
+            }
+        }
+    }
+    if payload[9] != "null" {
+        let docs = next_part(raw, mut at)?
+        if text(payload[9])
+            != cli.pkg_archive_core.root_display(cli.pkg_archive_core.docs_digest(docs)) {
+            return Error(failed("documents differ from their digest"))
+        }
+    }
+    if at != list.len(raw) {
+        return Error(failed("trailing submission bytes"))
+    }
+    let hex = text(intent[5])
+    let facts = "{\"authority\":{\"reached\":{\"lib.version\":{\"kinds\":[]}}},\"interface\":{\"modules\":[{\"items\":[{\"name\":\"version\"}]}]},\"root\":\"\(hex)\"}"
+    let checked = cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(facts)))
+    map.insert(mut r.files, "/e/\(checked)", string.into_bytes(take facts))
+    let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(frame))
+    let size = list.len(frame)
+    map.insert(mut r.files, "/c/\(hex).zst", take frame)
+    Ok(string.into_bytes(
+        "[\"release\",\(payload[1]),\(payload[2]),\(payload[3]),\"\(hex)\",\(payload[4]),\(payload[5]),\(payload[6]),\"\(TIME)\",\"\(generation)\",\"\(checked)\",\"\(hash)\",\"\(size)\",\(auth)]",
+    ))
+}
+
+/// Logs one legal removal. Repeating the exact intent returns its first receipt.
+fn remove(
+    mut r: Registry,
+    history: cli.pkg_registry.History,
+    row: List[String],
+    intent: List[String],
+) -> Result[Bytes, Refused] waits {
+    let key = cli.ed25519_core.ed25519_public_key(legal_seed())
+    if row[1] != "[\"ed25519\",\"\(std.base64.encode_string(key))\"]" || intent[4] != "\"0\"" {
+        return Error(refuse("403 Forbidden", "authority", "not the pinned legal key"))
+    }
+    let authority = cli.discovery_cli_core.disc_origin_authority(r.trust.origin)
     let auth = evidence(row[1], row[0], row[2])
     let payload = parts(intent[6])
+    let facts = string.slice(payload[1], 1, string.byte_len(payload[1]) - 1)
+    let event = "[\"takedown\",\(intent[5]),\(payload[0]),\(facts),\"\(TIME)\",\(auth)]"
+    let mut index = 0u64
+    while index < list.len(r.status) && r.status[index] != string.as_bytes(event) {
+        index += 1
+    }
+    if index == list.len(r.status) {
+        let mut next = clone(r)
+        list.push(mut next.status, string.into_bytes(clone(event)))
+        map.insert(
+            mut next
+                .files, "/e/\(cli.pkg_archive_core.hex_of(std.sha256.hash(string.as_bytes(row[0]))))",
+            string.into_bytes(clone(row[0])),
+        )
+        let _ = snapshot(mut next, Some(clone(history)))
+            ?=> |why| refuse("409 Conflict", "predecessor", why)
+        r = take next
+    }
+    Ok(string.into_bytes("[\"\(authority)/status\",\"\(index)\",\"\(index+1)\",\(intent[5])]"))
+}
+
+fn submit(mut r: Registry, raw: Bytes) -> Result[Bytes, Refused] waits {
+    let history = result.unwrap(snapshot(mut r, None))
+    let denied = fn(why: String) -> Refused {
+        refuse("403 Forbidden", "authority", why)
+    }
+    let mut at = 0u64
+    let metadata = next_part(raw, mut at)?
+    let row = parts(result.unwrap(string.from_utf8(take metadata)))
+    let intent = parts(row[0])
+    let action = text(intent[2])
+    if intent[0] != "\"hirsel-intent-v1\"" || text(intent[1]) != r.trust.origin {
+        return Error(denied("the intent names another registry"))
+    }
+    let proof = result.unwrap(std.base64.decode_to_bytes(text(row[2])))
+    if !cli.pkg_registry.proved(row[1], string.as_bytes(row[0]), proof) {
+        return Error(denied("the proof does not match the intent"))
+    }
+    if action == "takedown" {
+        return remove(mut r, history, row, intent)
+    }
+    let Some(held) = cli.pkg_registry.scope_grants(history, text(intent[3])) else {
+        return Error(denied("the scope is not enrolled"))
+    }
+    if text(intent[4]) != "\(held.generation)" {
+        return Error(refuse(
+            "409 Conflict",
+            "stale-generation", "the scope is at generation \(held.generation)",
+        ))
+    }
+    let Some(role) = map.get(held.roles, row[1]) else {
+        return Error(denied("the signer holds no grant"))
+    }
+    if !cli.pkg_registry.permits(role, action, "lib") {
+        return Error(refuse("403 Forbidden", "role", "the grant does not allow \(action)"))
+    }
+    let auth = evidence(row[1], row[0], row[2])
     let mut next = clone(r)
     let mut kind = "status"
     let mut index = list.len(r.status)
-    if let Some(archive) = received.archive {
-        let verified = cli.pkg_archive_core.verify_package_archive(archive, 1048576, 1)?
-        let hex = cli.pkg_archive_core.hex_of(verified.head)
-        let content = view verified.entries[0].1
-        let frame = cli.pkg_archive_core.zstd_raw_frame(content.raw)
-        let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(frame))
-        let entry = "[\"release\",\(payload[1]),\(payload[2]),\(payload[3]),\"\(hex)\",\(payload[4]),\(payload[5]),null,\"\(TIME)\",\"\(r.owner.generation)\",\"\(hex)\",\"\(hash)\",\"\(list.len(frame))\",\(auth)]"
-        list.push(mut next.releases, string.into_bytes(take entry))
-        map.insert(mut next.files, "/c/\(hex).zst", take frame)
-        if content.version == "1.0.0" && r.owner.scope == "one.test" {
-            advise(mut next, hex)
+    if action == "publish" {
+        let entry = release_entry(
+            mut next,
+            intent,
+            parts(row[4]),
+            raw,
+            mut at,
+            held.generation,
+            auth,
+        )?
+        list.push(mut next.releases, take entry)
+        if text(parts(intent[6])[2]) == "1.0.0" && r.scope == "one.test" {
+            advise(mut next, text(intent[5]))
         }
         kind = "log"
         index = list.len(r.releases)
     } else {
-        let reason = parts(payload[1])
-        let event = "[\"retire\",\(intent[5]),\(payload[0]),\(reason[0]),\(reason[1]),\"\(TIME)\",\(auth)]"
+        let payload = parts(intent[6])
+        if action == "advise" {
+            let osv = next_part(raw, mut at)?
+            let hash = cli.pkg_archive_core.hex_of(std.sha256.hash(osv))
+            if at != list.len(raw) || text(parts(payload[1])[1]) != hash {
+                return Error(refuse("422 Unprocessable Content", "invalid", "OSV record differs"))
+            }
+            map.insert(mut next.files, "/e/\(hash)", take osv)
+        }
+        let facts = string.slice(payload[1], 1, string.byte_len(payload[1]) - 1)
+        let event = "[\"\(action)\",\(intent[5]),\(payload[0]),\(facts),\"\(TIME)\",\(auth)]"
         list.push(mut next.status, string.into_bytes(take event))
     }
-    let authority = cli.discovery_cli_core.disc_origin_authority(r.trust.origin)
-    let receipt = string.into_bytes(
-        "[\"\(authority)/\(kind)\",\"\(index)\",\"\(index+1)\",\(intent[5])]",
-    )
-    let updated = snapshot(mut next, Some(take history))?
-    cli.pkg_registry.confirm(updated, received.plan, receipt, TIME)?
+    let _ = snapshot(mut next, Some(take history))
+        ?=> |why| refuse("409 Conflict", "predecessor", why)
     r = take next
-    Ok(take receipt)
+    let authority = cli.discovery_cli_core.disc_origin_authority(r.trust.origin)
+    Ok(string.into_bytes("[\"\(authority)/\(kind)\",\"\(index)\",\"\(index+1)\",\(intent[5])]"))
 }
 
 fn dispatch(
@@ -267,7 +419,7 @@ fn dispatch(
     method: String,
     path: String,
     body: Bytes,
-) -> Result[Bytes, String] waits {
+) -> Result[Bytes, Refused] waits {
     if method == "POST" && path == "/v1/submit" {
         let mut data = clone(body)
         if result.is_ok(host.stat(d, "tamper")) && !list.is_empty(data) {
@@ -275,14 +427,14 @@ fn dispatch(
             data[last] ^= 1
         }
         if result.is_ok(host.stat(d, "forge")) {
-            let size: u64 = int.widen(list.word_be::[u32](data, 0))
-            let meta = result.unwrap(string.from_utf8(clone(list.slice(data, 4, 4 + size))))
-            let Some(pos) = string.find(meta, 0, "first") else {
-                return Error("missing description")
-            }
-            data[4 + pos] = b'F'
+            let at = option.unwrap(list.find_slice(data, b"first"))
+            data[at] = b'F'
         }
-        return submit(mut r, data)
+        let answer = submit(mut r, data)
+        if result.is_ok(host.stat(d, "lose")) {
+            return Error(("", ""))
+        }
+        return answer
     }
     if method == "GET" {
         if let Some(data) = map.get(r.files, path) {
@@ -302,5 +454,5 @@ fn dispatch(
             return Ok(take answer)
         }
     }
-    Error("unknown endpoint")
+    Error(refuse("404 Not Found", "invalid", "unknown endpoint"))
 }
