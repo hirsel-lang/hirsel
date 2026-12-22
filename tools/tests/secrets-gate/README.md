@@ -23,13 +23,16 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
   render redactor streams delivery grant grant_run grant_empty grant_verify grant_file_uses \
   record_refused manifest_unbound runner_rights runner_edge runner_checkpoint runner_journal \
-  wrap_only sign_only ticket_only rules failure_detail redactor_type terminal control_dns
+  runner_fork runner_workspace wrap_only sign_only ticket_only rules failure_detail redactor_type \
+  terminal control_dns
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
 `inventory`, `malformed`, `terminal_set`, `terminal_encrypt`, `terminal_binary` and `app_manifest`
 all use the same state directory, and `app_state` and `app_lifecycle` the same App. Give each its
-own work directory. `runner_journal` needs `perl`, which passes the launcher's connected sockets on.
+own work directory. `runner_journal`, `runner_fork` and `runner_workspace` need `perl`, which passes
+the launcher's connected sockets on. The last two also build and start `fixtures/seat_host.hirsel`,
+a seat's host over a simulated bucket.
 `control_dns` builds the installed Fleet controller from this checkout and takes a few minutes.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
@@ -75,6 +78,8 @@ Nightly runs these:
 | `runner_edge` | A supervised TLS front serves a certificate whose key was wrapped under the launcher's KEK. Without the KEK, or with other bytes or another generation, it serves no certificate. |
 | `runner_checkpoint` | A Fleet bucket holder signs a cut with the launcher's checkpoint key for its own tenant only, and gets separate writer and reader Creds. Another public key, a missing tenant and one Cred used twice refuse the start. |
 | `runner_journal` | A streamed seat opens its Store through the three journal sockets its launcher passed. A missing, repeated or non-stream socket, or a launch that serves nothing, is refused. |
+| `runner_fork` | A fork worker reads its own Place's objects and the one code object its host granted, and takes each link once. Another Place, another code object, a write and crossed links are refused. A code link without a place link, one socket used twice, a missing coordinate or `--hirsel-wake`, or a fork link next to a journal socket, a workspace ceiling or a Cred refuses the start. |
+| `runner_workspace` | A streamed Place opens its Store on workspace its host lends up to the launcher's ceiling, and gives it back before it stops. A ceiling too low for the opening refuses it with the room that was left. Without a ceiling the Place opens on its own room. A malformed or repeated ceiling refuses the start. |
 | `control_dns` | The installed Fleet controller starts with the DNS token or key pair its grant names. Without it, or with the wrong set or number, it refuses its DNS steering. |
 | `manifest_unbound` | A manifest that binds a program's secret to a file passes `check`, but `build` and `run` refuse it by name until the operator grants that secret. |
 | `wrap_only`, `sign_only`, `ticket_only` | A program whose only secret use is wrapping, signing or TLS tickets builds and runs. Wrapping and signing work with their own key and refuse another. A forged ticket, another key and a PSK the program sealed itself are refused. |
@@ -89,7 +94,7 @@ built from `a3512c4465`, where both still fail. Move a check into the nightly st
 | check | waits for |
 |---|---|
 | `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
-| `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. |
+| `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. A compiler built from `a3512c4465` still stops there. |
 
 `app_lifecycle` and `certs_host` stop at their first missing step, so their later steps have never
 run. Expect to correct them when that step works.
@@ -102,4 +107,3 @@ These have no positive check, because the installed command cannot do them at al
 | recording and replaying a run that holds secrets | Direct has no recording runtime, so this stays held until recording is enabled and passes its full synthetic record and replay checks. `record_refused` proves only the refusal. A tape would leave out the bytes a `Secret` grant supplies, but it keeps received plaintext and is always [credential-bearing](../../../docs/recording.md#credentials). |
 | sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
 | reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |
-| a seat's fork links (`runner.fork_place_client`, `runner.fork_code_client`) | Only a Fleet host passes them, and this gate starts none. The `cred` case of the Direct shells checks the rights. |

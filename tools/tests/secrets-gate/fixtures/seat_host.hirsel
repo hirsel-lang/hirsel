@@ -1,0 +1,193 @@
+// The host of one seat: a journal service over a simulated bucket. It dials the
+// launcher once for each stream the seat was given, in the order `main` lists them.
+type Bucket {
+    endpoint: s3.sim.Endpoint,
+    time: Clock
+}
+
+type Pace: send {
+    real: Clock,
+    started: Sender[Clock],
+    stop: Receiver[()]
+}
+
+// The bucket accepts only requests signed on 24 May 2013, and the seat waits in real
+// time. This clock starts on that day and then keeps real time.
+fn pace(take p: Pace) waits {
+    let (time, take control) = provide.clock(0, 1369353600000)
+    let mut hand = take control
+    let began = host.mono_ns(p.real)
+    let _ = channel.send(p.started, time)
+    // Unbounded: runs until `main` has closed the seat's service.
+    loop forever {
+        if let Ok(()) = channel.try_receive(p.stop) {
+            return
+        }
+        host.sleep_until(p.real, host.mono_ns(p.real) + 1000000)
+        clock.advance_to(mut hand, host.mono_ns(p.real) - began)
+    }
+}
+
+// The simulated bucket accepts only the example key pair of the S3 signing documentation.
+fn client(b: Bucket, tasks: Tasks, r: Random, lanes: u64) -> s3.Client waits {
+    let key = result.unwrap(secret.seal(b"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "kdf"))
+    let place = s3.Bucket(
+        endpoint: "http://s3.test:8080",
+        aws_region: "us-east-1",
+        bucket: "bucket",
+        prefix: "",
+        style: Virtual,
+    )
+    let due = std.clock.deadline_after_ms(host.mono_ns(b.time), 30000)
+    result
+        .unwrap(s3.start_simulated(
+        b.endpoint,
+        tasks,
+        take place,
+        std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+        b.time,
+        r,
+        s3.LaneConfig(requested_lanes: lanes, lane_bytes: 1048576),
+        due,
+    ))
+}
+
+fn service(b: Bucket, tasks: Tasks, r: Random) -> store.JournalService waits {
+    let plan = store.StreamPlan(
+        sid: store.host_stream.Id(hi: 7, lo: 1),
+        prefix: "streams/",
+        batching: store.Batching(
+            max_wait_ms: Some(0),
+            max_batch_bytes: Some(store.FRAME_LIMIT + 4096),
+        ),
+        stream: store.StreamSettings(
+            max_slots: Some(2),
+            max_pins: Some(4),
+            hold_ms: Some(60000),
+            idle_poll_ms: Some(1000),
+            index_every: Some(512),
+            pin_ttl_s: Some(86400),
+            slot_bytes: Some(4096),
+            max_parked: Some(4),
+        ),
+        pool: store.StreamPool(lanes: Some(2), reserve: Some(1)),
+    )
+    result
+        .unwrap(store.journal_service(
+        tasks,
+        store.object_authority(client(b, tasks, r, 1), "bucket", 5000),
+        store.object_authority(client(b, tasks, r, 2), "bucket", 5000),
+        plan,
+        result.unwrap(store.stream_service_bytes(plan, 5000)),
+        b.time,
+        r,
+        runner.journal_stream_links(),
+    ))
+}
+
+fn dial(n: Net, c: Clock, port: u16) -> Socket waits {
+    let until = At(c, host.mono_ns(c) + 10000000000)
+    result.unwrap(host.connect(n, std.net.localhost(port), until))
+}
+
+// Returns when the launcher has closed the seat's end.
+fn ended(take stream: Socket) waits {
+    let (take input, _output) = net.split(take stream)
+    let mut half = take input
+    let mut raw: Bytes = list.with_capacity(1)
+    let _ = host.recv_bounded(mut half, mut raw, 1, Never)
+}
+
+// Hosts one seat, then answers the bucket's task.
+fn hosted(
+    n: Net,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    time: Clock,
+    kind: String,
+    port: u16,
+) -> Task[s3.sim.Report] waits {
+    let (endpoint, take server) = s3.bucket.serve(tasks, time, s3.bucket.spec(7))
+    let b = Bucket(endpoint, time)
+    let mut journal = service(b, tasks, r)
+    if kind == "journal" {
+        let (
+            take data,
+            take control,
+            take object,
+        ) = (dial(n, c, port), dial(n, c, port), dial(n, c, port))
+        let slot = result
+            .unwrap(store.journal_seat_slot(mut journal, "place/7/", take object, None))
+        let (admission, _admitted): (Sender[bool], Receiver[bool]) = channel.new(1)
+        runner
+            .export_journal_slot(runner.ExportSlot(
+            tasks,
+            local_slot: take slot,
+            data: take data,
+            control: take control,
+            prefix: "place/7/",
+            id: store.StoreId(hi: 7, lo: 1),
+            genesis: true,
+            predecessor: NoLivePredecessor,
+            sign: None,
+            random: r,
+            admission: take admission,
+        ))
+    } else {
+        let mut origin = client(b, tasks, r, 1)
+        for (
+            key,
+            body,
+        ) in [
+            ("place/7/head", b"seven"),
+            ("place/8/head", b"eight"),
+            ("code/objects/aa", b"code"),
+            ("code/objects/bb", b"other"),
+        ] {
+            let due = s3.deadline_after_ms(origin, 5000)
+            let (stored, _) = s3.store(mut origin, key, clone(body), due)
+            let _ = result.unwrap(take stored)
+        }
+        let terms = store.ForkTerms(
+            role: RoleRead(7),
+            names: ["aa"],
+            pool_names: [],
+            pool: None,
+            cut: None,
+        )
+        let (
+            take place,
+            take code,
+            take last,
+        ) = (dial(n, c, port), dial(n, c, port), dial(n, c, port))
+        result
+            .unwrap(store.journal_fork_links(mut journal, take terms, take place, Some(take code)))
+        ended(take last)
+        store.journal_end_fork_links(mut journal)
+    }
+    result.unwrap(store.close_journal_service(take journal))
+    take server
+}
+
+pub fn main(n: Net, c: Clock, r: Random, tasks: Tasks, a: Args) -> Result[(), Exit] waits {
+    let (Some(kind), Some(text)) = (args.get(a, 0), args.get(a, 1)) else {
+        return Error(Exit(status: 30))
+    }
+    let port: u16 = int.narrow(result.unwrap(int.parse_uint(text, 10)))
+    let (started, starting): (Sender[Clock], Receiver[Clock]) = channel.new(1)
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1)
+    let pacer = task.spawn(
+        tasks,
+        bytes 65536,
+        Pace(real: c, started: take started, stop: take stopping),
+        pace,
+    )
+    let time = result.unwrap(channel.receive(starting))
+    let server = hosted(n, c, r, tasks, time, kind, port)
+    // The bucket ends once nothing is left to run, so its clock stops first.
+    let _ = channel.send(stop, ())
+    result.unwrap(task.join(take pacer))
+    let _ = result.unwrap(task.join(take server))
+    Ok(())
+}
