@@ -1,0 +1,463 @@
+// workload.json: what one benchmark needs, how to run it, what it measures and what makes a
+// run valid. The built-in workloads and the ones supplied by path use the same file.
+
+pub const SCHEMA: String = "hirsel.perf.workload/1"
+
+pub const FILE: String = "workload.json"
+
+pub const FILE_BYTES_MAX: u64 = 1048576
+
+/// Where a metric's number comes from in one sample.
+pub type Source: key + send = Wall | PeakRss | Field(String) | Percentile(String, u64)
+
+/// `per` divides the number by another output field. A change for the worse of more than
+/// `limit_pct` percent against a comparable baseline is a regression.
+pub type Metric: key + send {
+    name: String,
+    unit: String,
+    higher: bool,
+    source: Source,
+    per: Option[String],
+    limit_pct: Option[u64]
+}
+
+pub type Arm: key + send {
+    engine: String,
+    argv: List[String]
+}
+
+/// A process started before each sample. Its first output line starting with `ready` ends
+/// the wait, and the word after that prefix is the sample's {port}.
+pub type Server: key + send {
+    argv: List[String],
+    ready: String
+}
+
+/// What every sample must satisfy: exact output fields, pairs of equal fields, fields every
+/// engine and sample must agree on, an exact stdout, and a command that must exit zero.
+pub type Checks: key + send {
+    expect: List[(String, String)],
+    equal: List[(String, String)],
+    same: List[String],
+    stdout_sha256: Option[String],
+    verify: List[String]
+}
+
+pub type Row: key + send {
+    id: String,
+    samples: u64,
+    warmup: u64,
+    timeout_s: u64,
+    server: Option[Server],
+    arms: List[Arm],
+    metrics: List[Metric],
+    checks: Checks
+}
+
+/// A program outside the bundle: `argv` must exit zero and print `expect`.
+pub type Need: key + send {
+    name: String,
+    argv: List[String],
+    expect: String
+}
+
+pub type Workload: key + send {
+    id: String,
+    title: String,
+    /// The measured commit and its landing time. None means the bundle's own.
+    commit: Option[String],
+    landed_at: Option[u64],
+    requires: List[Need],
+    setup: List[List[String]],
+    rows: List[Row],
+    /// SHA-256 of workload.json: results compare only under the same definition.
+    digest: String
+}
+
+/// One JSON scalar with its kind, so "1" and 1 differ. Arrays and objects have none.
+pub fn scalar[in r](x: std.json.Json in r) -> Option[String] {
+    if let Some(t) = std.json.as_text(x) {
+        return Some("text \(t)")
+    }
+    if let Some(b) = std.json.as_bool(x) {
+        return Some("bool \(b)")
+    }
+    if let Some(n) = std.json.as_u64(x) {
+        return Some("number \(n)")
+    }
+    if let Some(n) = std.json.as_f64(x) {
+        let mut out = string.from("number ")
+        std.float.push_json_f64(mut out, n)
+        return Some(out)
+    }
+    match x {
+        Null => Some(string.from("null")),
+        _ => None,
+    }
+}
+
+fn only[in r](x: std.json.Json in r, at: String, keys: List[String]) -> Result[(), String] {
+    let Obj(ms) = x else {
+        return Error("\(at) is not an object")
+    }
+    let index = std.json.index(ms)
+    if std.json.has_duplicates(index) {
+        return Error("\(at) repeats a key")
+    }
+    for i in 0u64 .. seq.len(ms) {
+        if let Some((k, _)) = std.json.shown(index, i) {
+            if !list.contains(keys, string.from(k)) {
+                return Error("\(at) has an unknown key \(k)")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn text[in r](x: std.json.Json in r, at: String, key: String) -> Result[String, String] {
+    match std.json.text_field(x, key) {
+        Ok(s) if !string.is_empty(s) => Ok(s),
+        _ => Error("\(at).\(key) must be a non-empty string"),
+    }
+}
+
+fn opt_text[in r](
+    x: std.json.Json in r,
+    at: String,
+    key: String,
+) -> Result[Option[String], String] {
+    match std.json.field(x, key) {
+        None => Ok(None),
+        Some(_) => Ok(Some(text(x, at, key)?)),
+    }
+}
+
+fn number[in r](
+    x: std.json.Json in r,
+    at: String,
+    key: String,
+    default: u64,
+    low: u64,
+    high: u64,
+) -> Result[u64, String] {
+    match std.json.opt_u64_field(x, key) {
+        Ok(None) => Ok(default),
+        Ok(Some(n)) if n >= low && n <= high => Ok(n),
+        _ => Error("\(at).\(key) must be a whole number from \(low) to \(high)"),
+    }
+}
+
+fn texts[in r](x: std.json.Json in r, at: String) -> Result[List[String], String] {
+    let Some(n) = std.json.array_len(x) else {
+        return Error("\(at) must be a list of strings")
+    }
+    let mut out: List[String] = list.new()
+    for i in 0u64 .. n {
+        match std.json.array_get(x, i) {
+            Some(v) => match std.json.as_text(v) {
+                Some(t) => list.push(mut out, string.from(t)),
+                None => return Error("\(at) must be a list of strings"),
+            },
+            None => (),
+        }
+    }
+    Ok(out)
+}
+
+fn command[in r](x: std.json.Json in r, at: String, key: String) -> Result[List[String], String] {
+    let Some(v) = std.json.field(x, key) else {
+        return Error("\(at).\(key) is missing")
+    }
+    let argv = texts(v, "\(at).\(key)")?
+    if list.is_empty(argv) || string.is_empty(argv[0]) {
+        return Error("\(at).\(key) names no program")
+    }
+    Ok(argv)
+}
+
+/// Letters, digits, `-`, `_` and `.`, so an id is also a file name and a report cell.
+pub fn is_id(s: String) -> bool {
+    if string.is_empty(s) || string.starts_with(s, ".") || string.byte_len(s) > 80 {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        let word = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9')
+        if !word && b != b'-' && b != b'_' && b != b'.' {
+            return false
+        }
+    }
+    true
+}
+
+fn id[in r](x: std.json.Json in r, at: String, key: String) -> Result[String, String] {
+    let s = text(x, at, key)?
+    if !is_id(s) {
+        return Error("\(at).\(key) \(s) may hold only letters, digits, -, _ and .")
+    }
+    Ok(s)
+}
+
+fn metric[in r](x: std.json.Json in r, at: String) -> Result[Metric, String] {
+    only(x, at, ["name", "unit", "better", "from", "path", "percentile", "per", "limit_pct"])?
+    let from = text(x, at, "from")?
+    let path = opt_text(x, at, "path")?
+    let rank = match std.json.field(x, "percentile") {
+        None => None,
+        Some(_) => Some(number(x, at, "percentile", 0u64, 1u64, 100u64)?),
+    }
+    let source = match path {
+        None => match rank {
+            None => if from == "wall" {
+                Wall
+            } else if from == "peak_rss" {
+                PeakRss
+            } else {
+                return Error("\(at).from must be wall, peak_rss, or output with a path")
+            },
+            Some(_) => return Error("\(at) has a percentile without a path"),
+        },
+        Some(p) => if from != "output" {
+            return Error("\(at) has a path but does not read output")
+        } else {
+            match rank {
+                Some(q) => Percentile(clone(p), q),
+                None => Field(clone(p)),
+            }
+        },
+    }
+    let better = text(x, at, "better")?
+    if better != "lower" && better != "higher" {
+        return Error("\(at).better must be lower or higher")
+    }
+    Ok(Metric(
+        name: id(x, at, "name")?,
+        unit: text(x, at, "unit")?,
+        higher: better == "higher",
+        source: source,
+        per: opt_text(x, at, "per")?,
+        limit_pct: match std.json.field(x, "limit_pct") {
+            None => None,
+            Some(_) => Some(number(x, at, "limit_pct", 0u64, 1u64, 1000u64)?),
+        },
+    ))
+}
+
+fn checks[in r](x: std.json.Json in r, at: String) -> Result[Checks, String] {
+    only(x, at, ["expect", "equal", "same", "stdout_sha256", "verify"])?
+    let mut expect: List[(String, String)] = list.new()
+    if let Some(e) = std.json.field(x, "expect") {
+        let Obj(ms) = e else {
+            return Error("\(at).expect must map output paths to values")
+        }
+        let index = std.json.index(ms)
+        for i in 0u64 .. seq.len(ms) {
+            if let Some((k, v)) = std.json.shown(index, i) {
+                let Some(s) = scalar(v) else {
+                    return Error("\(at).expect \(k) must be a single value")
+                }
+                list.push(mut expect, (string.from(k), s))
+            }
+        }
+    }
+    let mut equal: List[(String, String)] = list.new()
+    if let Some(e) = std.json.field(x, "equal") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(e), 0u64) {
+            if let Some(p) = std.json.array_get(e, i) {
+                let pair = texts(p, "\(at).equal")?
+                if list.len(pair) != 2u64 {
+                    return Error("\(at).equal takes pairs of output paths")
+                }
+                list.push(mut equal, (clone(pair[0]), clone(pair[1])))
+            }
+        }
+    }
+    let same: List[String] = match std.json.field(x, "same") {
+        Some(s) => texts(s, "\(at).same")?,
+        None => list.new(),
+    }
+    let verify: List[String] = match std.json.field(x, "verify") {
+        Some(_) => command(x, at, "verify")?,
+        None => list.new(),
+    }
+    let digest = opt_text(x, at, "stdout_sha256")?
+    if list.is_empty(expect)
+        && list.is_empty(equal)
+        && list.is_empty(same)
+        && list.is_empty(verify)
+        && option.is_none(digest) {
+        return Error("\(at) checks nothing, so no run could be told from a wrong one")
+    }
+    Ok(Checks(expect: expect, equal: equal, same: same, stdout_sha256: digest, verify: verify))
+}
+
+fn row[in r](x: std.json.Json in r, at: String) -> Result[Row, String] {
+    only(x, at, ["id", "samples", "warmup", "timeout_s", "server", "engines", "metrics", "checks"])?
+    let server: Option[Server] = match std.json.field(x, "server") {
+        None => None,
+        Some(s) => {
+            only(s, "\(at).server", ["argv", "ready"])?
+            Some(Server(
+                argv: command(s, "\(at).server", "argv")?,
+                ready: text(s, "\(at).server", "ready")?,
+            ))
+        },
+    }
+    let mut arms: List[Arm] = list.new()
+    let Ok(engines) = std.json.array_field(x, "engines") else {
+        return Error("\(at).engines must be a list")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(engines), 0u64) {
+        if let Some(a) = std.json.array_get(engines, i) {
+            let here = "\(at).engines[\(i)]"
+            only(a, here, ["engine", "argv"])?
+            let engine = id(a, here, "engine")?
+            for seen in arms {
+                if seen.engine == engine {
+                    return Error("\(at) lists the engine \(engine) twice")
+                }
+            }
+            list.push(mut arms, Arm(engine: engine, argv: command(a, here, "argv")?))
+        }
+    }
+    let mut metrics: List[Metric] = list.new()
+    let Ok(found) = std.json.array_field(x, "metrics") else {
+        return Error("\(at).metrics must be a list")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(found), 0u64) {
+        if let Some(m) = std.json.array_get(found, i) {
+            let one = metric(m, "\(at).metrics[\(i)]")?
+            for seen in metrics {
+                if seen.name == one.name {
+                    return Error("\(at) lists the metric \(one.name) twice")
+                }
+            }
+            list.push(mut metrics, take one)
+        }
+    }
+    if list.is_empty(arms) || list.is_empty(metrics) {
+        return Error("\(at) needs at least one engine and one metric")
+    }
+    let Ok(rules) = std.json.object_field(x, "checks") else {
+        return Error("\(at).checks is missing")
+    }
+    Ok(Row(
+        id: id(x, at, "id")?,
+        samples: number(x, at, "samples", 3u64, 1u64, 1000u64)?,
+        warmup: number(x, at, "warmup", 0u64, 0u64, 1000u64)?,
+        timeout_s: number(x, at, "timeout_s", 600u64, 1u64, 86400u64)?,
+        server: server,
+        arms: arms,
+        metrics: metrics,
+        checks: checks(rules, "\(at).checks")?,
+    ))
+}
+
+fn workload[in r](x: std.json.Json in r, digest: String) -> Result[Workload, String] {
+    let at = FILE
+    only(x, at, ["schema", "id", "title", "commit", "landed_at", "requires", "setup", "rows"])?
+    let schema = text(x, at, "schema")?
+    if schema != SCHEMA {
+        return Error("schema \(schema) is not \(SCHEMA)")
+    }
+    let commit = opt_text(x, at, "commit")?
+    let landed_at = match opt_text(x, at, "landed_at")? {
+        None => None,
+        Some(t) => match std.time.parse_rfc3339(t) {
+            Ok((stamp, _)) => {
+                let s = std.time.unix_secs(stamp)
+                if s < 0i64 {
+                    return Error("landed_at \(t) is before 1970")
+                }
+                let at_s: u64 = int.narrow(s)
+                Some(at_s)
+            },
+            Error(_) => return Error("landed_at \(t) is not an RFC 3339 time"),
+        },
+    }
+    if option.is_some(landed_at) && option.is_none(commit) {
+        return Error("landed_at needs the commit that landed")
+    }
+    let mut requires: List[Need] = list.new()
+    if let Some(all) = std.json.field(x, "requires") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(all), 0u64) {
+            if let Some(n) = std.json.array_get(all, i) {
+                let here = "requires[\(i)]"
+                only(n, here, ["name", "argv", "expect"])?
+                list.push(
+                    mut requires,
+                    Need(
+                        name: text(n, here, "name")?,
+                        argv: command(n, here, "argv")?,
+                        expect: text(n, here, "expect")?,
+                    ),
+                )
+            }
+        }
+    }
+    let mut setup: List[List[String]] = list.new()
+    if let Some(all) = std.json.field(x, "setup") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(all), 0u64) {
+            if let Some(argv) = std.json.array_get(all, i) {
+                let one = texts(argv, "setup[\(i)]")?
+                if list.is_empty(one) {
+                    return Error("setup[\(i)] names no program")
+                }
+                list.push(mut setup, take one)
+            }
+        }
+    }
+    let mut rows: List[Row] = list.new()
+    let Ok(all) = std.json.array_field(x, "rows") else {
+        return Error("rows must be a list")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(all), 0u64) {
+        if let Some(r) = std.json.array_get(all, i) {
+            let one = row(r, "rows[\(i)]")?
+            for seen in rows {
+                if seen.id == one.id {
+                    return Error("row \(one.id) is listed twice")
+                }
+            }
+            list.push(mut rows, take one)
+        }
+    }
+    if list.is_empty(rows) {
+        return Error("no rows")
+    }
+    Ok(Workload(
+        id: id(x, at, "id")?,
+        title: text(x, at, "title")?,
+        commit: commit,
+        landed_at: landed_at,
+        requires: requires,
+        setup: setup,
+        rows: rows,
+        digest: clone(digest),
+    ))
+}
+
+/// The workload a workload.json states. Unknown keys are refused, so a misspelt check never
+/// passes for one that ran.
+pub fn parse(raw: String) -> Result[Workload, String] {
+    region r {
+        match std.json.parse(r, raw) {
+            Ok(doc) => workload(doc, std.sha256.hex(string.as_bytes(raw))),
+            Error(_) => Error(string.from("not JSON")),
+        }
+    }
+}
+
+/// argv with every `{name}` in `vars` replaced. {port} is left for the launch that learns it.
+pub fn fill(argv: List[String], vars: List[(String, String)]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for a in argv {
+        let mut s = clone(a)
+        for (name, value) in vars {
+            let mut next = string.new()
+            string.push_replaced(mut next, s, "{\(name)}", value)
+            s = next
+        }
+        list.push(mut out, take s)
+    }
+    out
+}

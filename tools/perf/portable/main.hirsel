@@ -1,0 +1,758 @@
+// The bundle's runner. Grants: the filesystem root, since workloads may be given by path, and
+// one bash profile that starts every command. The launcher has checked the bundle's files,
+// resolved the paths and taken the host's benchmark lock.
+
+const FAILED: u8 = 1u8
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+const CAPTURE_MAX: u64 = 134217728
+
+const RESULT_BYTES_MAX: u64 = 67108864
+
+const PREPARE_S: u64 = 3600
+
+/// Starts the server when there is one, waits for its ready line, then times the command
+/// alone. $1 is the working directory, $2 a directory for what the script leaves the runner,
+/// $3 whether to record peak memory, $4 the ready prefix, $5 how many words name the server.
+/// Output goes to files there, so the runner sleeps while the command runs.
+fn script() -> String {
+    let mut out = string.new()
+    for l in [
+        "set -u",
+        "exec >\"$2/out\" 2>\"$2/err\" || exit 125",
+        "cd -- \"$1\" || exit 125",
+        "side=$2 rss=$3 ready=$4 n=$5",
+        "shift 5",
+        "server=(\"${@:1:n}\")",
+        "shift \"$n\"",
+        "port=",
+        "if ((n)); then",
+        "  \"${server[@]}\" >\"$side/server.out\" 2>\"$side/server.err\" </dev/null &",
+        "  pid=$!",
+        "  for ((i = 0; i < 600; i++)); do",
+        "    while IFS= read -r line; do",
+        "      if [[ $line == \"$ready\"* ]]; then port=${line#\"$ready\"}; port=${port%% *}; break; fi",
+        "    done <\"$side/server.out\"",
+        "    [[ -n $port ]] && break",
+        "    kill -0 \"$pid\" 2>/dev/null || break",
+        "    sleep 0.05",
+        "  done",
+        "  if [[ -z $port ]]; then",
+        "    echo \"the server never printed '$ready'\" >&2",
+        "    tail -n 5 -- \"$side/server.err\" >&2",
+        "    exit 125",
+        "  fi",
+        "fi",
+        "argv=()",
+        "for word in \"$@\"; do argv+=(\"${word//'{port}'/$port}\"); done",
+        "if [[ $rss == yes ]]; then argv=(/usr/bin/time -f %M -o \"$side/rss\" -- \"${argv[@]}\"); fi",
+        "from=$EPOCHREALTIME",
+        "\"${argv[@]}\"",
+        "code=$?",
+        "to=$EPOCHREALTIME",
+        "echo \"$(((${to/./} - ${from/./}) * 1000))\" >\"$side/wall\"",
+        "if ((n)); then kill \"$pid\" 2>/dev/null; wait \"$pid\" 2>/dev/null; fi",
+        "exit \"$code\"",
+    ] {
+        string.push(mut out, l)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+type Env {
+    root: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+    err: Stderr,
+    /// The PATH and HOME of the caller, for every command of a workload.
+    vars: List[(String, Bytes)]
+}
+
+type Options {
+    bundle: String,
+    external: List[String],
+    rows: List[String],
+    baseline: Option[String]
+}
+
+/// A workload and the directory that holds its files.
+type Found {
+    at: String,
+    w: workload.Workload
+}
+
+type Bundle {
+    commit: String,
+    landed_at: u64,
+    toolchain: String
+}
+
+fn options(argv: List[String]) -> Result[Options, String] {
+    if list.len(argv) < 3 {
+        return Error("the bundle directory, PATH and HOME are missing")
+    }
+    let mut external: List[String] = list.new()
+    let mut rows: List[String] = list.new()
+    let mut baseline: Option[String] = None
+    let mut i = 3u64
+    while i < list.len(argv) {
+        if i + 1 >= list.len(argv) {
+            return Error("\(argv[i]) needs a value")
+        }
+        let v = clone(argv[i + 1])
+        if argv[i] == "--workload" {
+            list.push(mut external, take v)
+        } else if argv[i] == "--rows" {
+            list.push(mut rows, take v)
+        } else if argv[i] == "--baseline" {
+            baseline = Some(v)
+        } else {
+            return Error("unknown option \(argv[i])")
+        }
+        i += 2
+    }
+    Ok(Options(bundle: clone(argv[0]), external: external, rows: rows, baseline: baseline))
+}
+
+/// An absolute path as one below the root grant.
+fn below(p: String) -> String {
+    match string.strip_prefix(p, "/") {
+        Some(rest) => string.from(rest),
+        None => clone(p),
+    }
+}
+
+fn read(env: Env, path: String, max: u64) -> Result[String, String] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(env.root, mut raw, below(path), max) {
+        Ok(()) => (),
+        Error(ReadError(Io(NotFound))) => return Error("\(path) does not exist"),
+        Error(_) => return Error("cannot read \(path)"),
+    }
+    match string.from_utf8(take raw) {
+        Ok(s) => Ok(s),
+        Error(_) => Error("\(path) is not UTF-8"),
+    }
+}
+
+fn names(env: Env, path: String) -> Result[List[String], String] waits {
+    let mut out: List[String] = list.new()
+    let d = match std.dir.narrow(env.root, below(path)) {
+        Ok(take d) => take d,
+        Error(NotFound) => return Ok(out),
+        Error(_) => return Error("cannot open \(path)"),
+    }
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list \(path)"
+    for en in entries {
+        list.push(mut out, clone(en.name))
+    }
+    list.sort_ordered(mut out)
+    Ok(out)
+}
+
+fn directory(env: Env, path: String) -> Result[(), String] waits {
+    match std.dir.create_dir_all(env.root, below(path)) {
+        Ok(_) => Ok(()),
+        Error(e) => Error("cannot create \(path): \(host.durable.io_text(e))"),
+    }
+}
+
+fn save(env: Env, dir: String, name: String, text: String) -> Result[(), String] waits {
+    let d = std.dir.narrow(env.root, below(dir)) ?=> |_| "cannot open \(dir)"
+    match host.durable.publish(d, name, string.into_bytes(clone(text))) {
+        Committed => Ok(()),
+        _ => Error("cannot write \(dir)/\(name)"),
+    }
+}
+
+fn bundle(env: Env, at: String) -> Result[Bundle, String] waits {
+    let raw = read(env, "\(at)/bundle.json", workload.FILE_BYTES_MAX)?
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            return Error("bundle.json is not JSON")
+        }
+        match (
+            std.json.text_field(doc, "commit"),
+            std.json.u64_field(doc, "landed_at"),
+            std.json.text_field(doc, "toolchain"),
+        ) {
+            (
+                Ok(commit),
+                Ok(landed_at),
+                Ok(toolchain),
+            ) => Ok(Bundle(
+                commit: clone(commit),
+                landed_at: landed_at,
+                toolchain: clone(toolchain),
+            )),
+            _ => Error("bundle.json lacks a field"),
+        }
+    }
+}
+
+fn find(env: Env, o: Options) -> Result[List[Found], String] waits {
+    let mut dirs: List[String] = list.new()
+    for held in ["runner/portable/workloads", "workloads"] {
+        for n in names(env, "\(o.bundle)/\(held)")? {
+            list.push(mut dirs, "\(o.bundle)/\(held)/\(n)")
+        }
+    }
+    for p in o.external {
+        list.push(mut dirs, clone(p))
+    }
+    let mut out: List[Found] = list.new()
+    for at in dirs {
+        let file = "\(at)/\(workload.FILE)"
+        let w = workload.parse(read(env, file, workload.FILE_BYTES_MAX)?)
+            ?=> |why| "\(file): \(why)"
+        for f in out {
+            if f.w.id == w.id {
+                return Error("\(f.at) and \(at) both define the workload \(w.id)")
+            }
+        }
+        list.push(mut out, Found(at: clone(at), w: w))
+    }
+    Ok(out)
+}
+
+fn chosen(o: Options, id: String) -> bool {
+    if list.is_empty(o.rows) {
+        return true
+    }
+    for p in o.rows {
+        if id == p || string.starts_with(id, "\(p)/") {
+            return true
+        }
+    }
+    false
+}
+
+fn machine(env: Env) -> Result[judge.Machine, String] waits {
+    let info = read(env, "/proc/cpuinfo", 16777216u64)?
+    let mut cpu = string.new()
+    let mut cores = 0u64
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(info, at) {
+        at = next
+        if let Some((k, v)) = std.string.split_once(l, ":") {
+            if string.trim(k) == "model name" {
+                cpu = string.from(string.trim(v))
+                cores += 1
+            }
+        }
+    }
+    if string.is_empty(cpu) {
+        return Error("/proc/cpuinfo names no processor model")
+    }
+    let kernel = read(env, "/proc/sys/kernel/osrelease", 4096u64)?
+    Ok(judge.Machine(cpu: cpu, cores: cores, kernel: string.from(string.trim(kernel))))
+}
+
+fn tail(b: Bytes) -> String {
+    let n = list.len(b)
+    let from = if n > 600 {
+        n - 600
+    } else {
+        0u64
+    }
+    let mut out: Bytes = list.new()
+    for i in from .. n {
+        list.push(mut out, b[i])
+    }
+    match string.from_utf8(take out) {
+        Ok(s) => string.from(string.trim(s)),
+        Error(_) => string.from("(output that is not UTF-8)"),
+    }
+}
+
+/// One launch through SCRIPT: stdout of a command that exited zero, or why it did not.
+fn launch(
+    env: Env,
+    dir: String,
+    side: String,
+    rss: bool,
+    server: Option[workload.Server],
+    argv: List[String],
+    timeout_s: u64,
+) -> Result[String, String] waits {
+    let mut words: List[String] = [
+        "-c",
+        script(),
+        "bash",
+        clone(dir),
+        clone(side),
+        if rss {
+            "yes"
+        } else {
+            "no"
+        },
+    ]
+    match server {
+        Some(s) => {
+            list.push(mut words, clone(s.ready))
+            list.push(mut words, "\(list.len(s.argv))")
+            for a in s.argv {
+                list.push(mut words, clone(a))
+            }
+        },
+        None => {
+            list.push(mut words, "")
+            list.push(mut words, "0")
+        },
+    }
+    for a in argv {
+        list.push(mut words, clone(a))
+    }
+    let mut args: List[Bytes] = list.new()
+    for a in words {
+        list.push(mut args, string.into_bytes(clone(a)))
+    }
+    let ran = host.command.run(
+        env.tasks,
+        env.e,
+        env.c,
+        host.command.Spec(
+            program: "shell",
+            args: args,
+            env: clone(env.vars),
+            dir: "root",
+            path: "",
+            stdout_max: CAPTURE_MAX,
+            stderr_max: 1048576u64,
+            timeout_ns: timeout_s * 1000000000u64,
+        ),
+    )
+        ?=> |e| "\(argv[0]): \(host.command.error_text(e))"
+    match ran.termination {
+        Exited(0) => (),
+        Exited(
+            n,
+        ) => return Error("\(argv[0]) exited \(n): \(complaint(env, side, ran.stderr.data))"),
+        _ => return Error("\(argv[0]) was killed: \(complaint(env, side, ran.stderr.data))"),
+    }
+    Ok(read(env, "\(side)/out", CAPTURE_MAX) ?=> |why| "\(argv[0]): \(why)")
+}
+
+/// What a failed launch said, or what the shell said when it could not redirect.
+fn complaint(env: Env, side: String, shell: Bytes) -> String waits {
+    if !list.is_empty(shell) {
+        return tail(shell)
+    }
+    match read(env, "\(side)/err", 16777216u64) {
+        Ok(s) => tail(string.into_bytes(take s)),
+        Error(why) => why,
+    }
+}
+
+fn side_number(env: Env, side: String, name: String) -> Result[f64, String] waits {
+    let raw = read(env, "\(side)/\(name)", 4096u64)?
+    match std.float.parse64(string.trim(raw)) {
+        Ok(x) => Ok(x),
+        Error(_) => Error("\(name) is not a number"),
+    }
+}
+
+fn wants_rss(row: workload.Row) -> bool {
+    for m in row.metrics {
+        if m.source == PeakRss {
+            return true
+        }
+    }
+    false
+}
+
+fn sample(
+    env: Env,
+    row: workload.Row,
+    arm: workload.Arm,
+    dir: String,
+    vars: List[(String, String)],
+) -> Result[judge.Reading, String] waits {
+    let side = "\(dir)/.runner"
+    directory(env, side)?
+    let server: Option[workload.Server] = match row.server {
+        Some(s) => Some(workload.Server(argv: workload.fill(s.argv, vars), ready: clone(s.ready))),
+        None => None,
+    }
+    let rss = wants_rss(row)
+    let stdout = launch(env, dir, side, rss, server, workload.fill(arm.argv, vars), row.timeout_s)?
+    let got = judge.Sample(
+        wall_ns: side_number(env, side, "wall")?,
+        peak_rss_kib: if rss {
+            Some(side_number(env, side, "rss")?)
+        } else {
+            None
+        },
+        stdout: stdout,
+    )
+    let reading = judge.read(row, got)?
+    if !list.is_empty(row.checks.verify) {
+        save(env, side, "stdout", got.stdout)?
+        let mut more = clone(vars)
+        list.push(mut more, ("output", "\(side)/stdout"))
+        let argv = workload.fill(row.checks.verify, more)
+        let _ = launch(env, dir, side, false, None, argv, row.timeout_s)
+            ?=> |why| "verify refused the sample: \(why)"
+    }
+    Ok(reading)
+}
+
+/// Every engine of a row in turn, sample by sample, so drift falls on all of them alike. Each
+/// engine gets its samples, or the first reason one of them could not count.
+fn measure(
+    env: Env,
+    row: workload.Row,
+    work: String,
+    vars: List[(String, String)],
+) -> List[Result[List[List[f64]], String]] waits {
+    let mut taken: List[List[List[f64]]] = list.new()
+    let mut refused: List[String] = list.new()
+    for _ in row.arms {
+        list.push(mut taken, list.new())
+        list.push(mut refused, string.new())
+    }
+    let mut same: Option[List[String]] = None
+    for k in 0u64 .. row.warmup + row.samples {
+        for i in 0u64 .. list.len(row.arms) {
+            if !string.is_empty(refused[i]) {
+                continue
+            }
+            let engine = clone(row.arms[i].engine)
+            let dir = "\(work)/\(row.id)-\(engine)-\(k)"
+            let mut here = clone(vars)
+            list.push(mut here, ("sample", "\(k)"))
+            list.push(mut here, ("work", clone(dir)))
+            let got = sample(env, row, row.arms[i], dir, here)
+            cleared(env, dir)
+            let r = match take got {
+                Ok(take r) => take r,
+                Error(why) => {
+                    refused[i] = clone(why)
+                    continue
+                },
+            }
+            let agreed = match same {
+                Some(s) => s == r.same,
+                None => true,
+            }
+            if !agreed {
+                // Which engine is right is unknown, so none of them counts.
+                for j in 0u64 .. list.len(refused) {
+                    refused[
+                        j
+                    ] = "\(engine) disagrees with an earlier sample on \(line(row.checks.same))"
+                }
+                break
+            }
+            same = Some(clone(r.same))
+            if k >= row.warmup {
+                list.push(mut taken[i], clone(r.values))
+            }
+        }
+    }
+    let mut out: List[Result[List[List[f64]], String]] = list.new()
+    for i in 0u64 .. list.len(row.arms) {
+        if string.is_empty(refused[i]) {
+            list.push(mut out, Ok(clone(taken[i])))
+        } else {
+            list.push(mut out, Error(clone(refused[i])))
+        }
+    }
+    out
+}
+
+/// Removes a finished sample's files. What stays is cleared before the next run.
+fn cleared(env: Env, path: String) waits {
+    match std.dir.remove_all(env.root, below(path)) {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(e) => note(env, "cannot remove \(path): \(host.durable.io_text(e))"),
+    }
+}
+
+fn line(parts: List[String]) -> String {
+    let mut out = string.new()
+    std.string.join(mut out, parts, ", ")
+    out
+}
+
+/// Why the workload cannot run here: an unmet prerequisite or a failed setup step.
+fn prepare(
+    env: Env,
+    f: Found,
+    work: String,
+    vars: List[(String, String)],
+) -> Result[(), (judge.Status, String)] waits {
+    directory(env, "\(work)/.runner") ?=> |why| judge.failed(why)
+    let mut needs = clone(f.w.requires)
+    for r in f.w.rows {
+        if wants_rss(r) {
+            list.push(
+                mut needs,
+                workload.Need(
+                    name: "GNU time",
+                    argv: ["/usr/bin/time", "--version"],
+                    expect: "GNU",
+                ),
+            )
+            break
+        }
+    }
+    for n in needs {
+        let mut probe: List[String] = ["bash", "-c", "\"$@\" 2>&1", "bash"]
+        for a in workload.fill(n.argv, vars) {
+            list.push(mut probe, clone(a))
+        }
+        match launch(env, work, "\(work)/.runner", false, None, probe, 60u64) {
+            Ok(s) if string.contains(s, n.expect) => (),
+            Ok(
+                s,
+            ) => return Error((
+                Unmet, "needs \(n.name) (\(n.expect)); found \(tail(string.into_bytes(take s)))",
+            )),
+            Error(why) => return Error((Unmet, "needs \(n.name) (\(n.expect)): \(why)")),
+        }
+    }
+    for argv in f.w.setup {
+        let _ = launch(
+            env,
+            work, "\(work)/.runner",
+            false,
+            None,
+            workload.fill(argv, vars),
+            PREPARE_S,
+        )
+            ?=> |why| judge.failed("setup: \(why)")
+    }
+    Ok(())
+}
+
+fn now_s(env: Env) -> u64 {
+    core.host.wall_ms(env.c) / 1000u64
+}
+
+/// The baseline and what the report calls it: the file given, or each row's newest ok
+/// measurement under results/ on this processor model.
+fn past(
+    env: Env,
+    o: Options,
+    cpu: String,
+) -> Result[(Option[judge.Baseline], String), String] waits {
+    if let Some(p) = o.baseline {
+        let b = judge.baseline(read(env, p, RESULT_BYTES_MAX)?) ?=> |why| "\(p): \(why)"
+        return Ok((Some(b), clone(p)))
+    }
+    let results = "\(o.bundle)/results"
+    let mut seen: List[judge.Baseline] = list.new()
+    for n in names(env, results)? {
+        let path = "\(results)/\(n)/result.json"
+        let b = judge.baseline(read(env, path, RESULT_BYTES_MAX)?) ?=> |why| "\(path): \(why)"
+        list.push(mut seen, take b)
+    }
+    if list.is_empty(seen) {
+        return Ok((None, "none; this is the bundle's first run"))
+    }
+    Ok((Some(judge.newest(seen, cpu)), "each row's newest ok measurement in \(results)"))
+}
+
+fn note(env: Env, text: String) waits {
+    let _ = stderr.write(env.err, "\(text)\n")
+}
+
+fn run(env: Env, o: Options) -> Result[judge.Report, String] waits {
+    let b = bundle(env, o.bundle)?
+    let found = find(env, o)?
+    let mut any = false
+    for f in found {
+        for r in f.w.rows {
+            if chosen(o, "\(f.w.id)/\(r.id)") {
+                any = true
+            }
+        }
+    }
+    if !any {
+        return Error("no row matches \(line(o.rows))")
+    }
+    let host_is = machine(env)?
+    let (base, base_name) = past(env, o, host_is.cpu)?
+    let started = now_s(env)
+    let runs = "\(o.bundle)/work/runs"
+    match std.dir.remove_all(env.root, below(runs)) {
+        Ok(()) => (),
+        Error(NotFound) => (),
+        Error(e) => return Error("cannot clear \(runs): \(host.durable.io_text(e))"),
+    }
+    let mut outcomes: List[judge.Outcome] = list.new()
+    for f in found {
+        let work = "\(runs)/\(f.w.id)"
+        let vars: List[
+            (String, String),
+        ] = [
+            ("bundle", clone(o.bundle)),
+            ("workload", clone(f.at)),
+            ("toolchain", "\(o.bundle)/toolchain"),
+            ("setup", clone(work)),
+        ]
+        let mut wanted = false
+        for r in f.w.rows {
+            if chosen(o, "\(f.w.id)/\(r.id)") {
+                wanted = true
+            }
+        }
+        let ready: Result[(), (judge.Status, String)] = if wanted {
+            note(env, "\(f.w.id): preparing")
+            directory(env, work)?
+            let mut at_setup = clone(vars)
+            list.push(mut at_setup, ("work", clone(work)))
+            prepare(env, f, work, at_setup)
+        } else {
+            Error((NotRun, ""))
+        }
+        for r in f.w.rows {
+            let id = "\(f.w.id)/\(r.id)"
+            let mut blocked: Option[(judge.Status, String)] = None
+            if let Error((s, why)) = ready {
+                blocked = Some((s, clone(why)))
+            }
+            if !chosen(o, id) {
+                blocked = Some((NotRun, "not selected"))
+            }
+            let mut measured: List[Result[List[List[f64]], String]] = list.new()
+            let mut measured_at: Option[u64] = None
+            if option.is_none(blocked) {
+                note(env, "\(id): \(r.samples) samples of \(list.len(r.arms)) engines")
+                measured = measure(env, r, work, vars)
+                measured_at = Some(now_s(env))
+            }
+            for i in 0u64 .. list.len(r.arms) {
+                let arm = r.arms[i]
+                let (
+                    status,
+                    why,
+                    values,
+                ): (judge.Status, String, List[judge.Value]) = match blocked {
+                    Some((s, why)) => (s, clone(why), list.new()),
+                    None => match measured[i] {
+                        Ok(
+                            xs,
+                        ) => judge.judge(
+                            id,
+                            arm.engine,
+                            f.w.digest,
+                            host_is.cpu,
+                            base,
+                            r.metrics,
+                            xs,
+                        ),
+                        Error(why) => (Failed, clone(why), list.new()),
+                    },
+                }
+                list.push(
+                    mut outcomes,
+                    judge.Outcome(
+                        workload: clone(f.w.id),
+                        row: clone(r.id),
+                        engine: clone(arm.engine),
+                        digest: clone(f.w.digest),
+                        commit: match f.w.commit {
+                            Some(c) => clone(c),
+                            None => clone(b.commit),
+                        },
+                        landed_at: match f.w.commit {
+                            Some(_) => f.w.landed_at,
+                            None => Some(b.landed_at),
+                        },
+                        measured_at: measured_at,
+                        status: status,
+                        why: why,
+                        values: values,
+                    ),
+                )
+            }
+        }
+        cleared(env, work)
+    }
+    Ok(judge.Report(
+        bundle: clone(b.commit),
+        toolchain: clone(b.toolchain),
+        machine: host_is,
+        baseline: base_name,
+        started_at: started,
+        finished_at: now_s(env),
+        outcomes: outcomes,
+    ))
+}
+
+/// Writes the finished run whole: an interrupted one leaves no result.
+fn publish(env: Env, at: String, r: judge.Report, text: String) -> Result[String, String] waits {
+    let part = "\(at)/work/runs/result"
+    directory(env, part)?
+    save(env, part, "result.json", judge.result_json(r))?
+    save(env, part, "report.md", text)?
+    // The operator that records the result checks the machine against its own record of it.
+    save(env, part, "cpuinfo", read(env, "/proc/cpuinfo", 16777216u64)?)?
+    directory(env, "\(at)/results")?
+    let to = "\(at)/results/\(r.started_at)"
+    core.host.rename_dir(env.root, below(part), below(to))
+        ?=> |e| "cannot publish \(to): \(host.durable.io_text(e))"
+    Ok(to)
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    root: Dir,
+    tasks: Tasks,
+    e: Exec,
+    c: Clock,
+) -> Result[(), Exit] waits {
+    let mut words: List[String] = list.new()
+    for i in 0u64 .. args.len(argv) {
+        if let Some(w) = args.get(argv, i) {
+            list.push(mut words, clone(w))
+        }
+    }
+    let mut vars: List[(String, Bytes)] = list.new()
+    if list.len(words) >= 3 {
+        vars = [
+            ("PATH", string.into_bytes(clone(words[1]))),
+            ("HOME", string.into_bytes(clone(words[2]))),
+        ]
+    }
+    let env = Env(root: root, tasks: tasks, e: e, c: c, err: err, vars: vars)
+    let o = match options(words) {
+        Ok(o) => o,
+        Error(why) => {
+            note(env, "run: \(why)")
+            return Error(Exit(status: USAGE))
+        },
+    }
+    let r = match run(env, o) {
+        Ok(r) => r,
+        Error(why) => {
+            note(env, "run: \(why)")
+            return Error(Exit(status: FAILED))
+        },
+    }
+    let text = judge.report_text(r)
+    let at = match publish(env, o.bundle, r, text) {
+        Ok(p) => p,
+        Error(why) => {
+            note(env, "run: \(why)")
+            return Error(Exit(status: FAILED))
+        },
+    }
+    stdout.write(out, "\(text)\nResult: \(at)/result.json\n") ?=> |_| Exit(status: WRITE)
+    if judge.passed(r.outcomes) {
+        Ok(())
+    } else {
+        Error(Exit(status: FAILED))
+    }
+}

@@ -1,0 +1,160 @@
+// Moves one byte buffer between units, FRAMES times, and prints each frame's time as JSON.
+// `two-unit` sends it to this unit and takes it back, `four-hop` passes it through three
+// relay units first, and `spawn-return` starts a unit for every frame. Every unit adds one
+// to the hop byte and every frame is compared whole, so a frame that was lost, copied short
+// or never handled fails the run.
+
+const UNIT_BYTES: u64 = 16777216
+
+/// Printed back, so a build of an edited source can prove that the edit ran.
+const EDITION: u64 = 1
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let Some(w) = args.get(argv, i) else {
+        return None
+    }
+    let b = string.as_bytes(w)
+    match std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX) {
+        Ok(n) if n > 0 => Some(n),
+        _ => None,
+    }
+}
+
+fn frame(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.truncate((i * 13 + 19) % 251))
+    }
+    b
+}
+
+/// Writes frame i's number and hop count over its first four bytes.
+fn stamp(mut b: Bytes, i: u64, hops: u8) {
+    b[0] = int.truncate(i)
+    b[1] = int.truncate(i >> 8)
+    b[2] = int.truncate(i >> 16)
+    b[3] = hops
+}
+
+fn hop(take b: Bytes) -> Bytes {
+    let mut x = take b
+    x[3] += 1u8
+    take x
+}
+
+type Relay: cross {
+    ready: core.Client[core.Client[Bytes]],
+    next: core.Client[Bytes],
+    bytes_each: u64,
+    frames: u64
+}
+
+fn relay(take r: Relay) waits {
+    let Relay(ready: take ready, next: take next, bytes_each, frames) = take r
+    let (to, inbox) = result.unwrap(conn.new::[Bytes](1, bytes (bytes_each + 8)))
+    result.unwrap(conn.send(ready, take to))
+    for _ in 0u64 .. frames {
+        let b = result.unwrap(conn.receive(inbox))
+        result.unwrap(conn.send(next, hop(take b)))
+    }
+}
+
+fn add_relay(
+    t: Tasks,
+    take next: core.Client[Bytes],
+    bytes_each: u64,
+    frames: u64,
+) -> (core.Client[Bytes], Task[()]) waits {
+    let (ready, started) = result.unwrap(conn.new::[core.Client[Bytes]](1, bytes 0))
+    let job = result
+        .unwrap(task.spawn_unit(
+        t,
+        bytes UNIT_BYTES,
+        Relay(ready: take ready, next: take next, bytes_each, frames),
+        relay,
+    ))
+    (result.unwrap(conn.receive(started)), take job)
+}
+
+/// Per-frame nanoseconds and the whole loop's.
+fn measure(
+    t: Tasks,
+    c: Clock,
+    relays: u64,
+    bytes_each: u64,
+    frames: u64,
+) -> (List[u64], u64) waits {
+    let mut times: List[u64] = list.with_capacity(frames)
+    let mut b = frame(bytes_each)
+    let mut want = frame(bytes_each)
+    let (home, inbox) = result.unwrap(conn.new::[Bytes](1, bytes (bytes_each + 8)))
+    let mut jobs: List[Task[()]] = list.new()
+    let mut first = take home
+    for _ in 0u64 .. relays {
+        let (next, job) = add_relay(t, take first, bytes_each, frames)
+        list.push(mut jobs, take job)
+        first = take next
+    }
+    let hops: u8 = if relays == 0 {
+        1u8
+    } else {
+        int.truncate(relays)
+    }
+    let start = host.mono_ns(c)
+    for i in 0u64 .. frames {
+        stamp(mut b, i, 0u8)
+        stamp(mut want, i, hops)
+        let sent = host.mono_ns(c)
+        b = if relays == 0 {
+            let job = result.unwrap(task.spawn_unit(t, bytes UNIT_BYTES, take b, hop))
+            result.unwrap(task.join(take job))
+        } else {
+            result.unwrap(conn.send(first, take b))
+            result.unwrap(conn.receive(inbox))
+        }
+        list.push(mut times, host.mono_ns(c) - sent)
+        if b != want {
+            fail("a frame came back changed")
+        }
+    }
+    let total = host.mono_ns(c) - start
+    while let Some(take job) = list.pop(mut jobs) {
+        result.unwrap(task.join(take job))
+    }
+    (times, total)
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let (Some(bytes_each), Some(frames)) = (number(argv, 1), number(argv, 2)) else {
+        return Error(Exit(status: USAGE))
+    }
+    let relays = match args.get(argv, 0) {
+        Some("two-unit") => 1u64,
+        Some("four-hop") => 3u64,
+        Some("spawn-return") => 0u64,
+        _ => return Error(Exit(status: USAGE)),
+    }
+    if bytes_each < 4 {
+        return Error(Exit(status: USAGE))
+    }
+    let (times, total) = measure(t, c, relays, bytes_each, frames)
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_u64(mut b, "edition", EDITION)
+    std.json.builder_field_u64(mut b, "bytes", bytes_each)
+    std.json.builder_field_u64(mut b, "verified", list.len(times))
+    std.json.builder_field_u64(mut b, "total_ns", total)
+    std.json.builder_key(mut b, "frame_ns")
+    std.json.begin_array(mut b)
+    for x in times {
+        std.json.builder_u64(mut b, x)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    stdout.write(out, "\(std.json.finish_builder(take b))\n") ?=> |_| Exit(status: WRITE)
+    Ok(())
+}

@@ -1,0 +1,245 @@
+// `hirsel-perf bundle`: one archive that measures a commit on another machine. It holds the
+// commit's toolchain, verified kits and runner, the built-in workloads, any workloads given by
+// path, and a launcher that refuses a bundle whose files are not the ones packed.
+
+/// The kits the built-in workloads run.
+fn bundle_kits() -> List[String] {
+    ["store", registry.SYSTEMS, "awfy"]
+}
+
+/// The runner's workspace, in the bundle and in the checkout's tools/perf.
+fn bundle_packages() -> List[String] {
+    ["portable", "model", "host"]
+}
+
+/// The bundle's directory inside the archive.
+const BUNDLE_ROOT: String = "hirsel-perf"
+
+const BUNDLE_WORK: String = "bundle-build-"
+
+const BUNDLE_SUMS: String = "SHA256SUMS"
+
+const BUILT_IN: String = "runner/portable/workloads"
+
+/// Copies a directory with its modes. `from` may be absolute.
+fn copy_dir(env: Env, from: String, to: String, work: String) -> Result[(), Fail] waits {
+    let part = "\(work)/part.tar"
+    let _ = exec(env, TAR, ["-cf", clone(part), "-C", clone(from), "."], "", 600u64)?
+    let _ = subdir(env.data, to)?
+    let _ = exec(env, TAR, ["-xf", part, "-C", clone(to)], "", 600u64)?
+    Ok(())
+}
+
+fn workload_at(env: Env, dir: String) -> Result[portable.workload.Workload, Fail] waits {
+    let file = "\(dir)/\(portable.workload.FILE)"
+    let raw = need_text(env.data, file, portable.workload.FILE_BYTES_MAX)?
+    Ok(portable.workload.parse(raw) ?=> |why| Invalid("\(portable.workload.FILE): \(why)"))
+}
+
+/// The launcher. The braces close on its last line, so a truncated copy is a syntax error
+/// and runs nothing.
+pub fn launcher(sums: String) -> String {
+    let mut out = string.from("#!/usr/bin/env bash\n{\n")
+    for l in [
+        "set -euo pipefail",
+        "root=$(cd -- \"$(dirname -- \"${BASH_SOURCE[0]}\")\" && pwd -P)",
+        "die() { printf 'run: %s\\n' \"$2\" >&2; exit \"$1\"; }",
+        "usage='usage: bash run [--rows WORKLOAD[/ROW]]... [--workload DIR]... [--baseline RESULT.json]'",
+        "args=()",
+        "while (($#)); do",
+        "  case $1 in",
+        "  --rows | --workload | --baseline) (($# > 1)) || die 2 \"$1 needs a value; $usage\" ;;",
+        "  -h | --help) echo \"$usage\"; exit 0 ;;",
+        "  *) die 2 \"unknown argument $1; $usage\" ;;",
+        "  esac",
+        "  value=$2",
+        "  [[ $1 == --rows ]] || value=$(realpath -e -- \"$2\") || die 2 \"$1 $2 does not exist\"",
+        "  args+=(\"$1\" \"$value\")",
+        "  shift 2",
+        "done",
+        "[[ $(uname -sm) == 'Linux x86_64' ]] || die 2 \"the bundle holds Linux x86_64 programs; this is $(uname -sm)\"",
+        "for tool in sha256sum flock realpath; do command -v \"$tool\" >/dev/null || die 2 \"$tool is not installed\"; done",
+        "[[ -x /usr/bin/bash ]] || die 2 '/usr/bin/bash is missing'",
+        "cd -- \"$root\"",
+    ] {
+        string.push(mut out, l)
+        string.push(mut out, "\n")
+    }
+    string.push(
+        mut out, "if [[ $(sha256sum 2>/dev/null <\(BUNDLE_SUMS)) != '\(sums)  -' ]] || ! sha256sum --check --strict --quiet \(BUNDLE_SUMS) >&2; then\n",
+    )
+    for l in [
+        "  die 3 'the bundle is incomplete or changed; unpack the archive again'",
+        "fi",
+        "lock=/tmp/hirsel-perf-portable.lock",
+        "[[ -e $lock ]] || (umask 0; : >\"$lock\") || die 75 \"cannot create $lock\"",
+        "exec 9<\"$lock\"",
+        "flock -n 9 || die 75 'another benchmark run holds this host; wait for it to finish'",
+        "mkdir -p work/cache",
+        "export HIRSEL_CACHE_DIR=$root/work/cache",
+        "exec toolchain/hirsel run runner/portable --frozen --release --dir / --grant Tasks --grant Clock --grant Stdout --grant Stderr --grant 'Exec=runner/portable/exec.policy shell' -- \"$root\" \"$PATH\" \"${HOME:-/}\" \"${args[@]}\"",
+        "}",
+    ] {
+        string.push(mut out, l)
+        string.push(mut out, "\n")
+    }
+    out
+}
+
+/// Every packed file with its digest, as `sha256sum --check` reads them.
+fn bundle_sums(found: List[host.bundle.Found]) -> Result[String, Fail] {
+    let mut out = string.new()
+    for f in found {
+        match f.node {
+            FileNode(_, digest) => {
+                if string.contains(f.path, "\n") || string.contains(f.path, "\\") {
+                    return Error(Invalid("\(f.path) has a newline or backslash in its name"))
+                }
+                string.push(mut out, "\(digest)  \(f.path)\n")
+            },
+            DirNode => (),
+            _ => return Error(Invalid("\(f.path) is a link or special file; pack a regular file")),
+        }
+    }
+    Ok(out)
+}
+
+/// Fills `root` with everything but the archive's checksums and launcher, and returns the ids
+/// of the workloads given by path with what they need on the machine that runs them.
+fn stage_bundle(
+    env: Env,
+    sha: String,
+    external: List[String],
+    work: String,
+    root: String,
+) -> Result[(List[String], String), Fail] waits {
+    copy_dir(env, "toolchain", "\(root)/toolchain", work)?
+    for family in bundle_kits() {
+        copy_dir(env, "kits/\(sha)/\(family)", "\(root)/kits/\(family)", work)?
+    }
+    let mut members = string.new()
+    for p in bundle_packages() {
+        copy_dir(env, "\(CHECKOUT)/tools/perf/\(p)", "\(root)/runner/\(p)", work)?
+        string.push(mut members, "\"\(p)\", ")
+    }
+    for p in ["runtime/transfer", "vector/reduce"] {
+        string.push(mut members, "\"portable/workloads/\(p)\", ")
+    }
+    let runner = std.dir.narrow(env.data, "\(root)/runner")
+        ?=> |_| Unavailable("cannot open the staged runner")
+    put(runner, "hirsel.hdata", "pkg_v1.Workspace(members: [\(members)])\n")?
+    let _ = exec(env, TOOLCHAIN, registry.runner_lock(), "\(root)/runner", 120u64)?
+
+    let mut ids: List[String] = list.new()
+    let mut built_in: List[std.dir.Entry] = list.new()
+    let shipped = std.dir.narrow(env.data, "\(root)/\(BUILT_IN)")
+        ?=> |_| Invalid("\(sha) has no portable workloads; bundle a later commit")
+    std.dir.list(shipped, mut built_in, None) ?=> |_| Unavailable("cannot list \(BUILT_IN)")
+    for en in built_in {
+        let w = workload_at(env, "\(root)/\(BUILT_IN)/\(en.name)")?
+        list.push(mut ids, clone(w.id))
+    }
+    let _ = subdir(env.data, "\(root)/workloads")?
+    let mut added: List[String] = list.new()
+    let mut needs = string.new()
+    for dir in external {
+        let incoming = "\(work)/incoming"
+        copy_dir(env, dir, incoming, work)?
+        let w = workload_at(env, incoming) ?=> |f| Invalid("\(dir): \(fail_text(f))")
+        if list.contains(ids, w.id) {
+            return Error(Invalid("\(dir): the bundle already has a workload \(w.id)"))
+        }
+        core.host.rename_dir(env.data, incoming, "\(root)/workloads/\(w.id)")
+            ?=> |e| Unavailable("stage \(w.id): \(host.durable.io_text(e))")
+        for n in w.requires {
+            string.push(
+                mut needs, "\(w.id) needs \(n.name): \(line(n.argv)) printing \(n.expect)\n",
+            )
+        }
+        list.push(mut ids, clone(w.id))
+        list.push(mut added, clone(w.id))
+    }
+    Ok((added, needs))
+}
+
+/// Refuses a malformed external workload before anything is built.
+fn check_external(env: Env, external: List[String]) -> Result[(), Fail] waits {
+    for dir in external {
+        let work = "\(BUNDLE_WORK)check"
+        absent(std.dir.remove_all(env.data, work), "remove \(work)")?
+        let _ = subdir(env.data, work)?
+        copy_dir(env, dir, "\(work)/incoming", work)?
+        let read = workload_at(env, "\(work)/incoming")
+        absent(std.dir.remove_all(env.data, work), "remove \(work)")?
+        let _ = read ?=> |f| Invalid("\(dir): \(fail_text(f))")
+    }
+    Ok(())
+}
+
+/// Builds the archive under DATA/bundles. It is renamed into place whole.
+pub fn bundle(
+    env: Env,
+    commit: Option[String],
+    external: List[String],
+) -> Result[Report, Fail] waits {
+    let sha = match commit {
+        Some(c) => clone(c),
+        None => head(env)?,
+    }
+    checkout_at(env, CHECKOUT, sha)?
+    checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
+    check_external(env, external)?
+    for family in bundle_kits() {
+        let _ = ensure_kit(env, family, sha)?
+    }
+    let held = hold_kits(env)?
+    sweep_kits(env)?
+    checkout_at(env, CHECKOUT, sha)?
+    toolchain(env, sha)?
+    let mut repo = checkout_repo(env.data, CHECKOUT) ?=> |why| Unavailable(clone(why))
+    let Some(at) = landed_at(mut repo, sha) else {
+        return Error(Unavailable("cannot read when \(sha) landed"))
+    }
+    let mut work = string.with_capacity(64)
+    string.push(mut work, BUNDLE_WORK)
+    let _ = std.dir.create_temp(env.data, mut work)
+        ?=> |e| Unavailable("bundle workspace: \(host.durable.io_text(e))")
+    let packed = pack_bundle(env, sha, at, external, work)
+    std.dir.remove_all(env.data, work)
+        ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
+    Ok(said(packed?))
+}
+
+fn pack_bundle(
+    env: Env,
+    sha: String,
+    landed: u64,
+    external: List[String],
+    work: String,
+) -> Result[String, Fail] waits {
+    let root = "\(work)/pack/\(BUNDLE_ROOT)"
+    let (added, needs) = stage_bundle(env, sha, external, work, root)?
+    let dir = std.dir.narrow(env.data, root) ?=> |_| Unavailable("cannot open the staged bundle")
+    let compiler = std.sha256.hex(read_bytes(env.data, "\(root)/toolchain/hirsel", 268435456u64)?)
+    put(
+        dir,
+        "bundle.json", "{\"commit\":\"\(sha)\",\"landed_at\":\(landed),\"toolchain\":\"\(compiler)\"}\n",
+    )?
+    let found = host.bundle.scan(dir) ?=> |e| Invalid(host.bundle.bundle_error_text(e))
+    let sums = bundle_sums(found)?
+    put(dir, BUNDLE_SUMS, sums)?
+    put(dir, "run", launcher(std.sha256.hex(string.as_bytes(sums))))?
+    let mut name = string.from("hirsel-perf-\(string.slice(sha, 0, 10))")
+    for id in added {
+        string.push(mut name, "+\(id)")
+    }
+    string.push(mut name, ".tar.gz")
+    let archive = "\(work)/archive.tar.gz"
+    let _ = exec(env, TAR, ["-czf", clone(archive), "-C", "\(work)/pack", "."], "", 1200u64)?
+    let _ = subdir(env.data, "bundles")?
+    core.host.rename(env.data, archive, "bundles/\(name)")
+        ?=> |e| Unavailable("publish \(name): \(host.durable.io_text(e))")
+    Ok(
+        "bundle bundles/\(name): \(list.len(found)) files at \(sha)\n\(needs)on another machine: tar -xzf \(name) && bash \(BUNDLE_ROOT)/run\n",
+    )
+}

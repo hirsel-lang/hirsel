@@ -1,0 +1,134 @@
+# Portable benchmarks
+
+One archive measures one Hirsel commit on another machine. It carries the
+commit's toolchain, its verified benchmark kits, the runner and the workloads.
+The other machine needs no checkout, service, network or fixed directory.
+
+## Make a bundle
+
+On the machine where `hirsel-perf` is installed:
+
+```sh
+cd ~/.local/share/hirsel-perf-native
+bin/hirsel-perf "--hirsel-exec=exec.policy git,tar,compiler-cycle,toolchain,store-stage" \
+  bundle [--commit SHA] [--workload /ABSOLUTE/DIR]...
+```
+
+`SHA` is a full commit on `main` and defaults to its head. Missing, stale or
+damaged kits are built first. The archive is `bundles/hirsel-perf-SHA10.tar.gz`,
+and each workload added by path extends its name with `+ID`. The command prints
+the archive's name and what the added workloads need on the other machine.
+
+## Run it
+
+```sh
+tar -xzf hirsel-perf-SHA10.tar.gz
+bash hirsel-perf/run [--rows WORKLOAD[/ROW]]... [--workload DIR]... [--baseline RESULT.json]
+```
+
+Without `--rows`, every row runs. The machine must be x86-64 Linux with
+`/usr/bin/bash`, coreutils, `flock` and, for rows that record memory, GNU time at
+`/usr/bin/time`. A workload states anything else it needs, and a row whose need
+is unmet is reported as `UNMET`.
+
+| Exit | Meaning |
+|---:|---|
+| 0 | At least one row ran, and every selected row is ok |
+| 1 | A selected row failed, regressed or could not run |
+| 2 | Wrong arguments or an unsupported machine |
+| 3 | The bundle is incomplete or changed; unpack the archive again |
+| 75 | Another benchmark run holds this machine |
+
+Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
+`report.md`. An interrupted run writes neither. The next run compares each row
+with its newest ok result on the same processor model under the same
+`workload.json`, or with the file given to `--baseline`. Other values are not
+compared. Results stay when the archive is unpacked again over the directory.
+
+## Workloads
+
+| Name | Measures |
+|---|---|
+| `compiler` | Cold, unchanged and one-line-edit builds |
+| `runtime` | Moving buffers between tasks |
+| `store` | Inserts, scans and point reads |
+| `network` | Wire requests over loopback |
+| `app` | Place requests to a running server |
+| `loops` | Range and bounds checks in loops |
+| `calls` | Registers and spills across calls |
+| `dispatch` | Switches and indirect calls |
+| `vector` | Vectorized kernels |
+| `memory` | Allocation, reuse and pointer chasing |
+
+## Your own workload
+
+A workload is a directory with a `workload.json`. It can live anywhere and is
+never added to this repository. Give it to `bundle` to pack a copy, or to `run`
+to use it in place. [`example/`](example/workload.json) is complete:
+
+```sh
+# packed
+hirsel-perf ... bundle --workload /srv/bench/example
+bash hirsel-perf/run --rows example-sort
+# in place
+bash hirsel-perf/run --workload /srv/bench/example --rows example-sort
+```
+
+A packed directory may hold regular files of up to 256 MiB each and no links.
+Use larger inputs in place. The commands in a workload run with your account's
+rights, so run only workloads you trust. An archive holds every file of the
+workloads packed in it, so share it only with people who may see them.
+
+```json
+{
+  "schema": "hirsel.perf.workload/1",
+  "id": "my-service",
+  "title": "One line for people",
+  "commit": "SHA of the measured code (optional)",
+  "landed_at": "2026-01-31T12:00:00Z (optional, needs commit)",
+  "requires": [{"name": "Node", "argv": ["node", "--version"], "expect": "v24."}],
+  "setup": [["{workload}/bin/prepare", "{setup}/input"]],
+  "rows": [{
+    "id": "decode",
+    "samples": 5, "warmup": 1, "timeout_s": 600,
+    "server": {"argv": ["{workload}/bin/serve"], "ready": "listening on "},
+    "engines": [
+      {"engine": "candidate", "argv": ["{workload}/bin/new", "{setup}/input", "{port}"]},
+      {"engine": "reference", "argv": ["{workload}/bin/old", "{setup}/input", "{port}"]}
+    ],
+    "metrics": [
+      {"name": "wall_ns", "unit": "ns", "better": "lower", "from": "wall", "limit_pct": 10},
+      {"name": "p99_ns", "unit": "ns", "better": "lower", "from": "output",
+       "path": "/latency_ns", "percentile": 99}
+    ],
+    "checks": {
+      "expect": {"/failed": 0},
+      "equal": [["/finished", "/requested"]],
+      "same": ["/output_sha256"],
+      "verify": ["{workload}/bin/same-answer", "{workload}/expected", "{output}"]
+    }
+  }]
+}
+```
+
+- Commands get your `PATH` and `HOME`, `LC_ALL=C` and no other variable.
+- `requires`: the command must exit 0 and print `expect`.
+- `setup` runs once before the rows. `server` starts before every sample. The
+  word after its `ready` line becomes `{port}`.
+- Engines take turns within each sample. Ratios in the report compare the first
+  engine with the others.
+- `from` is `wall`, `peak_rss` or `output`. `output` reads a number from the
+  JSON object on the last line of stdout at the JSON pointer `path`. `percentile`
+  takes that rank of an array, and `per` divides by another output field.
+- `limit_pct` makes a larger loss against the baseline a regression.
+- `checks` needs at least one entry. `expect` fixes output fields, `equal`
+  compares two of them, `same` must agree across engines and samples,
+  `stdout_sha256` fixes stdout, and `verify` must exit 0 given the file
+  `{output}`.
+- A failed check, a missing field or a metric that is not above zero fails the
+  engine's row, and none of its samples are reported.
+- `{bundle}`, `{workload}`, `{toolchain}`, `{setup}`, `{work}` and `{sample}` name
+  the bundle, the workload's directory, the bundled `hirsel` directory, the
+  setup directory, the sample's empty working directory and its number.
+
+Unknown keys are refused.
