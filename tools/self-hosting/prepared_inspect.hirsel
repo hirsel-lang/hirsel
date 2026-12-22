@@ -805,46 +805,64 @@ pub fn find_enclosing_workspace(
     Ok(None)
 }
 
-/// Where a package operand's workspace lives: the directory to resolve in, the member there, and,
-/// for a directory outside `d`, the path that reaches it from the working directory.
-type LockSite {
+/// Where a package operand's workspace lives: `root` is the directory to resolve in and `member`
+/// the package there. A `root` outside `cwd` can only be read, and `above` is the path that
+/// reaches it from the working directory.
+pub type Site {
+    cwd: Dir,
     root: Dir,
     member: String,
     above: Option[String],
 }
 
-// None leaves an operand that no workspace can be read from to the compile, which says why.
-fn lock_site(d: Dir, given: String) -> Option[LockSite] waits {
-    let Ok(dir) = open_operand(d, given) else {
+/// The normalized path of `dir`, opened as `path` in `d`, when that path stays inside `d`.
+fn kept_inside(d: Dir, path: String, dir: Dir) -> Option[String] waits {
+    let Some(take rel) = dep_edit_core.dep_norm_dir_rel(path) else {
         return None
     }
+    let named = if string.is_empty(rel) {
+        "."
+    } else {
+        clone(rel)
+    }
+    match (driver_call.stat_dir(d, named), driver_call.stat_dir(dir, ".")) {
+        (Ok(there), Ok(here)) if there == here => Some(take rel),
+        _ => None,
+    }
+}
+
+/// The site of the package whose manifest is in the directory `given`.
+fn manifest_site(d: Dir, given: String) -> Result[Site, String] waits {
+    let shown = if is_root(given) {
+        "hirsel.hdata"
+    } else {
+        "\(given)/hirsel.hdata"
+    }
+    let dir = open_operand(d, given) ?=> |_| "\(given): cannot open it"
     let mut raw: Bytes = []
-    let Ok(()) = std.file.read(dir, mut raw, "hirsel.hdata") else {
-        return None
-    }
+    std.file.read(dir, mut raw, "hirsel.hdata") ?=> |_| "cannot read \(shown)"
     let base = if is_root(given) {
         ""
     } else {
         clone(given)
     }
     let enclosing = match driver_call.root_workspace_members(raw) {
-        Ok(None) => match find_enclosing_workspace(d, dir, base) {
-            Ok(take found) => take found,
-            Error(_) => return None,
-        },
+        Ok(None) => find_enclosing_workspace(d, dir, base) ?=> |o| render.bare_reason(o.err),
         Ok(Some(_)) => None,
-        Error(_) => return None,
+        Error(why) => return Error("\(shown):1: \(why)"),
     }
     let (root, take member, up) = option.unwrap_or(take enclosing, (dir, ".", clone(given)))
-    if option.is_some(dep_edit_core.dep_norm_dir_rel(clone(up))) {
-        return Some(LockSite(root: d, member: clone(given), above: None))
+    if let (Some(_), Some(take inside)) = (kept_inside(d, up, root), kept_inside(d, given, dir)) {
+        return Ok(Site(cwd: d, root: d, member: take inside, above: None))
     }
-    Some(LockSite(root: root, member: take member, above: Some(up)))
+    let Some(take target) = dep_edit_core.dep_norm_dir_rel(member) else {
+        return Error("\(up)/hirsel.hdata: member \(member) is outside its workspace")
+    }
+    Ok(Site(cwd: d, root: root, member: take target, above: Some(up)))
 }
 
-/// The workspace of the package that holds the directory `given`, as the directory to resolve in and
-/// the member there. None when no directory from `given` upwards holds a manifest.
-pub fn containing_workspace(d: Dir, given: String) -> Result[Option[(Dir, String)], String] waits {
+/// The nearest directory from `given` upwards that holds a manifest.
+fn nearest_manifest(d: Dir, given: String) -> Result[Option[String], String] waits {
     let mut at = clone(given)
     let mut below: Option[(u64, u64)] = None
     loop {
@@ -855,13 +873,81 @@ pub fn containing_workspace(d: Dir, given: String) -> Result[Option[(Dir, String
         }
         below = Some(here)
         if holds_manifest(d, at) {
-            let Some(take site) = lock_site(d, at) else {
-                return Error("cannot read the workspace of \(at)/hirsel.hdata")
-            }
-            return Ok(Some((site.root, clone(site.member))))
+            return Ok(Some(take at))
         }
-        at = "\(at)/.."
+        at = if is_root(at) {
+            ".."
+        } else {
+            "\(at)/.."
+        }
     }
+}
+
+/// The site a package command works in: that of the nearest package from `given` upwards. With
+/// none, `given` itself, whose missing manifest the command reports.
+pub fn package_site(d: Dir, given: String) -> Result[Site, String] waits {
+    if let Ok(_) = open_operand(d, given) {
+        if let Some(at) = nearest_manifest(d, given)? {
+            return manifest_site(d, at)
+        }
+    }
+    let Some(take member) = dep_edit_core.dep_norm_dir_rel(given) else {
+        return Error("no hirsel.hdata in \(given) or any directory above it")
+    }
+    Ok(Site(cwd: d, root: d, member: take member, above: None))
+}
+
+/// The workspace of the package that holds the directory `given`, as the directory to resolve in and
+/// the member there. None when no directory from `given` upwards holds a manifest.
+pub fn containing_workspace(d: Dir, given: String) -> Result[Option[(Dir, String)], String] waits {
+    let Some(at) = nearest_manifest(d, given)? else {
+        return Ok(None)
+    }
+    let site = manifest_site(d, at)?
+    let member = if string.is_empty(site.member) {
+        "."
+    } else {
+        clone(site.member)
+    }
+    Ok(Some((site.root, take member)))
+}
+
+/// Replaces the file at `path` in the site's root.
+pub fn replace_at(
+    site: Site,
+    path: String,
+    data: Bytes,
+) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits {
+    let Some(up) = view site.above else {
+        return pkg_resolve.replace_rel(site.root, path, data)
+    }
+    prepared_run.write_staged(site.cwd, "\(up)/\(path)", data, 420)
+        ?=> |e| std.failure.new(NotReplaced(e), Possible)
+    Ok(())
+}
+
+/// Writes every edit in the site's root or none. No file above the working directory can be
+/// removed, so there a failed commit reports a file it created instead of taking it back.
+pub fn commit_at(
+    site: Site,
+    edits: List[pkg_resolve.Edit],
+) -> Result[List[String], std.failure.Failure[pkg_resolve.EditError]] waits {
+    pkg_resolve.commit_edits_with(
+        site.root,
+        edits,
+        scoped fn(
+            path: String,
+            data: Bytes,
+        ) -> Result[(), std.failure.Failure[std.file.ReplaceError]] waits {
+            replace_at(site, path, data)
+        },
+        scoped fn(path: String) -> Result[(), IoError] waits {
+            if option.is_some(site.above) {
+                return Error(Denied)
+            }
+            host.remove(site.root, path)
+        },
+    )
 }
 
 /// Derives the workspace lock before a command's own work and writes it, or refuses a missing or
@@ -926,15 +1012,12 @@ pub fn commit_lock(
             }
         }
     }
-    let Some(site) = lock_site(d, given) else {
+    let Ok(site) = manifest_site(d, given) else {
         return Ok("")
     }
     let note = dep_edit_cli.check_lock(
-        d,
         e,
-        site.root,
-        site.member,
-        site.above,
+        site,
         compiler_flags_core.package_source(commands, request).store,
         option.is_some(locked),
         offline,

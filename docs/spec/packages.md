@@ -338,6 +338,10 @@ workspace as follows:
 The lock is `hirsel.lock` in the workspace root's directory. Directories are compared by the
 identity of the directory opened (device and inode), never by the spelling of a path.
 
+`lock`, `fetch`, `add`, `remove`, `update`, `fix`, `pack`, `audit` and `vendor` name manifests and
+locks by their path from the workspace root when that root is above the current directory. Their
+operands are still relative to the current directory, except `vendor --output` (section 6).
+
 ## 4. Workspaces
 
 A workspace manifest declares its members and may supply charge, dependencies and selections.

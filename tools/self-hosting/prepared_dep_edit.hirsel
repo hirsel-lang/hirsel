@@ -364,7 +364,7 @@ fn reaches_open(ws: pkg_resolve.DepWorkspace, first: u64) -> bool {
 /// Resolves the workspace as `manifests` would leave it, checks every declared member and
 /// derives the locks. A test edit derives only the test lock.
 fn trial(
-    d: Dir,
+    site: driver.Site,
     t: Dir,
     tools: Result[Dir, String],
     manifests: List[pkg_resolve.Edit],
@@ -377,7 +377,8 @@ fn trial(
     for (path, _, after) in manifests {
         map.insert(mut overrides, clone(path), clone(after))
     }
-    let ws = ops_discover_at(d, overrides, "", true)
+    let d = site.root
+    let ws = ops_discover_at(d, overrides, site.member, true)
         ?=> |why| dep_edit_core.failed("data_invalid", why)
     let mut kinds: List[bool] = [tests]
     if !tests && ops_workspace_has_test_deps(ws) {
@@ -502,15 +503,15 @@ fn trial(
 
 /// Admits the fetched packages, then writes every file or none.
 fn commit_trial(
-    d: Dir,
+    site: driver.Site,
     command: String,
     opts: EditOptions,
     acquired: pkg_archive.Acquisition,
     edits: List[pkg_resolve.Edit],
 ) -> Result[List[String], dep_edit_core.Refusal] waits {
-    pkg_archive.install_acquisition(d, opts.store, acquired)
+    pkg_archive.install_acquisition(site.cwd, opts.store, acquired)
         ?=> |why| dep_edit_core.failed("store", why)
-    match pkg_resolve.commit_edits(d, edits) {
+    match driver.commit_at(site, edits) {
         Ok(take paths) => Ok(take paths),
         Error(f) => {
             if let (Changed(path), Unchanged) = (view f.primary, f.effect) {
@@ -599,15 +600,28 @@ fn dir_below(d: Dir, given: String, at: (u64, u64)) -> Result[Option[String], St
     Ok(Some(take out))
 }
 
+/// The path of the working directory below the site's root, which holds it when the root is above.
+pub fn cwd_below(site: driver.Site) -> Result[String, String] waits {
+    if option.is_none(site.above) {
+        return Ok("")
+    }
+    let at = driver_call.stat_dir(site.cwd, ".") ?=> |_| "cannot inspect the working directory"
+    let Some(take here) = dir_below(site.root, ".", at)? else {
+        return Error("the working directory is outside its workspace")
+    }
+    Ok(take here)
+}
+
 fn archive_operand(
     d: Dir,
+    here: String,
     given: String,
     mut acquired: pkg_archive.Acquisition,
 ) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] waits {
     let missing = "cannot find package archive at \(given)"
     let mut dir = d
     let mut leaf = clone(given)
-    let mut inside = dep_norm_dir_rel(given)
+    let mut inside = dep_resolve_rel_from(here, given)
     if let Some(path) = view inside {
         leaf = clone(path)
     } else {
@@ -806,6 +820,7 @@ fn registry_minimum(
 
 fn offer(
     d: Dir,
+    here: String,
     tools: Result[Dir, String],
     ws: pkg_resolve.DepWorkspace,
     given: String,
@@ -815,7 +830,7 @@ fn offer(
     mut acquired: pkg_archive.Acquisition,
 ) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] waits {
     let kind = pkg_resolve.classify(given)?
-    let dir = option.unwrap_or(dep_norm_dir_rel(given), clone(given))
+    let dir = option.unwrap_or(dep_resolve_rel_from(here, given), clone(given))
     let registry = !pkg_resolve.listed_member(ws, dir)
         && dep_edit_core.looks_like_registry_spec(given)
     if witnessed {
@@ -851,7 +866,7 @@ fn offer(
                 provider: Pinned(Store),
             ))
         },
-        ArchiveFile(path) => archive_operand(d, path, mut acquired),
+        ArchiveFile(path) => archive_operand(d, here, path, mut acquired),
         Supplied(id) => supplied_offer(given, id, tools),
         Directory(_) => if registry {
             if opts.offline {
@@ -1001,7 +1016,10 @@ fn add(
         },
         None => None,
     }
-    let ws = ops_discover_at(d, map.new(), "", true) ?=> |why| dep_edit_core.invalid(why)
+    let site = driver.package_site(d, ".") ?=> |why| dep_edit_core.invalid(why)
+    let here = cwd_below(site) ?=> |why| dep_edit_core.invalid(why)
+    let ws = ops_discover_at(site.root, map.new(), site.member, true)
+        ?=> |why| dep_edit_core.invalid(why)
     let targets = pkg_resolve.target_manifests(ws, opts.workspace)
     if opts.locked || opts.frozen {
         let manifest = if list.is_empty(targets) {
@@ -1020,7 +1038,7 @@ fn add(
     }
     let mut captured: Map[String, Bytes] = map.new()
     for path in targets {
-        let raw = dep_read_regular(d, map.new(), path, dep_hdata_limits().bytes)
+        let raw = dep_read_regular(site.root, map.new(), path, dep_hdata_limits().bytes)
             ?=> |why| dep_edit_core.failed("edit_failed", why)
         map.insert(mut captured, clone(path), take raw)
     }
@@ -1028,7 +1046,17 @@ fn add(
     let mut acquired = pkg_archive.acquisition(true, network, tools)
     let mut offers: List[pkg_resolve.Offer] = []
     for given in operands {
-        let found = offer(d, tools, ws, given, option.is_some(expected), opts, store, mut acquired)?
+        let found = offer(
+            site.root,
+            here,
+            tools,
+            ws,
+            given,
+            option.is_some(expected),
+            opts,
+            store,
+            mut acquired,
+        )?
         pkg_resolve.check_witness(found, expected)?
         list.push(mut offers, take found)
     }
@@ -1044,7 +1072,7 @@ fn add(
         ),
         captured,
     )?
-    let result = trial(d, t, tools, placed.edits, opts.tests, opts, store, mut acquired)?
+    let result = trial(site, t, tools, placed.edits, opts.tests, opts, store, mut acquired)?
     let mut needed = mask
     let mut ours = true
     for v in result.violations {
@@ -1078,7 +1106,7 @@ fn add(
     let committed = if opts.plan {
         list.new()
     } else {
-        commit_trial(d, "add", opts, acquired, plan.edits)?
+        commit_trial(site, "add", opts, acquired, plan.edits)?
     }
     let mut change = "unchanged"
     for item in placed.items {
@@ -1150,7 +1178,9 @@ fn remove(
     if !list.is_empty(request.arguments) {
         return Error(dep_edit_core.invalid("remove takes a single ALIAS"))
     }
-    let ws = ops_discover_at(d, map.new(), "", true) ?=> |why| dep_edit_core.invalid(why)
+    let site = driver.package_site(d, ".") ?=> |why| dep_edit_core.invalid(why)
+    let ws = ops_discover_at(site.root, map.new(), site.member, true)
+        ?=> |why| dep_edit_core.invalid(why)
     let Some(at) = ws.selected_idx else {
         return Error(dep_edit_core.invalid("remove requires a package manifest"))
     }
@@ -1178,7 +1208,7 @@ fn remove(
     let Some(id) = view removed else {
         return Error(dep_edit_core.invalid("\(m.manifest_rel): no binding for \(field).\(alias)"))
     }
-    let before = dep_read_regular(d, map.new(), m.manifest_rel, dep_hdata_limits().bytes)
+    let before = dep_read_regular(site.root, map.new(), m.manifest_rel, dep_hdata_limits().bytes)
         ?=> |why| dep_edit_core.failed("edit_failed", why)
     let (
         take after,
@@ -1191,7 +1221,7 @@ fn remove(
     let store = edit_store(opts.store)?
     let mut acquired = pkg_archive.acquisition(false, network, tools)
     let result = trial(
-        d,
+        site,
         t,
         tools,
         [(clone(m.manifest_rel), Some(take before), take after)],
@@ -1214,7 +1244,7 @@ fn remove(
     let committed = if opts.plan {
         list.new()
     } else {
-        commit_trial(d, "remove", opts, acquired, plan.edits)?
+        commit_trial(site, "remove", opts, acquired, plan.edits)?
     }
     if !opts.json {
         let verb = if opts.plan {

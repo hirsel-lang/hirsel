@@ -611,11 +611,14 @@ fn fix_format_diags_err(diags: List[check.FixDiagnostic]) -> String {
     take err
 }
 
-fn fix_publish_writes(d: Dir, writes: List[(String, Bytes, Bytes)]) -> Result[bool, String] waits {
+fn fix_publish_writes(
+    site: driver.Site,
+    writes: List[(String, Bytes, Bytes)],
+) -> Result[bool, String] waits {
     // Check on-disk freshness first.
     for item in writes {
         let (path, before, _) = view item
-        let on_disk = match dep_read_optional(d, map.new(), clone(path), 67108864u64)? {
+        let on_disk = match dep_read_optional(site.root, map.new(), clone(path), 67108864u64)? {
             Some(take raw) => take raw,
             None => return Ok(false),
         }
@@ -626,16 +629,18 @@ fn fix_publish_writes(d: Dir, writes: List[(String, Bytes, Bytes)]) -> Result[bo
     let mut done: List[(String, Bytes)] = list.new()
     for item in writes {
         let (path, before, after) = view item
-        match dep_atomic_write(d, clone(path), clone(after)) {
+        match driver.replace_at(site, path, after) {
             Ok(()) => list.push(mut done, (clone(path), clone(before))),
-            Error(take why) => {
+            Error(f) => {
                 // Roll back earlier writes in reverse order.
                 let mut i = list.len(done)
                 while i > 0 {
                     i -= 1
-                    let _ = dep_atomic_write(d, clone(done[i].0), clone(done[i].1))
+                    let _ = driver.replace_at(site, done[i].0, done[i].1)
                 }
-                return Error(take why)
+                return Error(
+                    "\(path): \(pkg_resolve.replace_reason(f.primary))\(std.failure.context(f))",
+                )
             },
         }
     }
@@ -699,21 +704,15 @@ pub fn serve_fix(
         )
     }
 
-    let target_rel = match view request.positional {
-        None => "",
-        Some(raw_dir) => {
-            let Some(take clean) = dep_norm_dir_rel(clone(raw_dir)) else {
-                return dep_edit_core.fix_error_output(
-                    cmd_name,
-                    dry_run,
-                    json, "package path \(raw_dir) escapes the workspace",
-                )
-            }
-            take clean
+    let given = option.unwrap_or(clone(request.positional), ".")
+    let site = match driver.package_site(d, given) {
+        Ok(take found) => take found,
+        Error(take why) => {
+            return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
         },
     }
 
-    let ws = match ops_discover_at(d, map.new(), clone(target_rel), true) {
+    let ws = match ops_discover_at(site.root, map.new(), site.member, true) {
         Ok(take w) => take w,
         Error(take why) => {
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
@@ -730,7 +729,7 @@ pub fn serve_fix(
 
     let offline = compiler_flags_core.offline_flag(commands, request)
     if locked || frozen {
-        if let Error(take why) = verify_workspace_locks(d, ws, pkg_store, offline) {
+        if let Error(take why) = verify_workspace_locks(site.root, ws, pkg_store, offline) {
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
         }
     }
@@ -741,7 +740,7 @@ pub fn serve_fix(
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
         },
     }
-    let resolved = match ops_resolve_published(d, ws, store_dir_opt, true, offline) {
+    let resolved = match ops_resolve_published(site.root, ws, store_dir_opt, true, offline) {
         Ok(take r) => take r,
         Error(take why) => {
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
@@ -756,7 +755,12 @@ pub fn serve_fix(
     let mut files: Map[String, Bytes] = map.new()
     let mut disk: Map[String, Bytes] = map.new()
     let manifest_rel = clone(target_m.manifest_rel)
-    let mraw = match dep_read_regular(d, map.new(), clone(manifest_rel), dep_hdata_limits().bytes) {
+    let mraw = match dep_read_regular(
+        site.root,
+        map.new(),
+        clone(manifest_rel),
+        dep_hdata_limits().bytes,
+    ) {
         Ok(take raw) => take raw,
         Error(take why) => {
             return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
@@ -771,7 +775,7 @@ pub fn serve_fix(
     for src in all_srcs {
         let (srel, _) = view src
         let full_rel = dep_join_rel(target_m.dir_rel, srel)
-        let sraw = match dep_read_regular(d, map.new(), clone(full_rel), 67108864u64) {
+        let sraw = match dep_read_regular(site.root, map.new(), clone(full_rel), 67108864u64) {
             Ok(take raw) => take raw,
             Error(take why) => {
                 return dep_edit_core.fix_error_output(cmd_name, dry_run, json, take why)
@@ -782,7 +786,7 @@ pub fn serve_fix(
     }
 
     let mut current = match fix_run_check_snapshot(
-        d,
+        site.root,
         std_bytes,
         ws,
         target_idx,
@@ -916,7 +920,7 @@ pub fn serve_fix(
 
         // Probe the candidate files BEFORE writing anything to disk.
         let next_check = match fix_run_check_snapshot(
-            d,
+            site.root,
             std_bytes,
             ws,
             target_idx,
@@ -993,7 +997,7 @@ pub fn serve_fix(
                 }
                 list.push(mut writes, (clone(fpath), take before_disk, clone(after)))
             }
-            match fix_publish_writes(d, writes) {
+            match fix_publish_writes(site, writes) {
                 Ok(true) => {
                     for item in changed_list {
                         let (fpath, _, after) = view item
@@ -1117,24 +1121,18 @@ pub fn serve_fix(
     render.Output(status: 1u8, out: take text_out, err: take err_out)
 }
 
-/// Derives the lock of the workspace that holds `given` in `root` as `hirsel lock` does, then
-/// refreshes it or refuses under `--locked` and `--frozen`. `above` is the path from the working
-/// directory to a `root` outside `d`. A directory with no readable workspace is left to the compile,
+/// Derives the lock of the site's workspace as `hirsel lock` does, then refreshes it or refuses
+/// under `--locked` and `--frozen`. A directory with no readable workspace is left to the compile,
 /// which reports why.
 pub fn check_lock(
-    d: Dir,
     launcher: prepared_run.Launcher,
-    root: Dir,
-    given: String,
-    above: Option[String],
+    site: driver.Site,
     store_opt: Option[String],
     locked: bool,
     offline: Option[String],
 ) -> Result[String, String] waits {
-    let Some(target) = dep_norm_dir_rel(clone(given)) else {
-        return Ok("")
-    }
-    let Ok(ws) = ops_discover_at(root, map.new(), target, true) else {
+    let root = site.root
+    let Ok(ws) = ops_discover_at(root, map.new(), site.member, true) else {
         return Ok("")
     }
     let path = dep_join_rel(ws.root_rel, "hirsel.lock")
@@ -1162,7 +1160,7 @@ pub fn check_lock(
         ) = pkg_resolve.build_lock(ws, resolved.rows, "hirsel.lock", false, resolved.minimums)?
         if option.is_none(offline) {
             let _ = pkg_resolve.lock_change(root, path, data, locked, false)?
-            pkg_archive.install_acquisition(d, store_opt, acquired)?
+            pkg_archive.install_acquisition(site.cwd, store_opt, acquired)?
         }
         take data
     } else {
@@ -1179,7 +1177,7 @@ pub fn check_lock(
                 }
             }
             if !list.is_empty(rows) {
-                acquire_git(d, launcher, store_opt, rows)?
+                acquire_git(site.cwd, launcher, store_opt, rows)?
             }
         }
         let store = match dep_open_store(store_opt) {
@@ -1192,15 +1190,12 @@ pub fn check_lock(
         }
         production_lock(root, ws, store, offline)?
     }
-    let Some(up) = above else {
-        return pkg_resolve.refresh_lock(root, path, derived, locked, option.is_some(offline))
-    }
     let Some(
         take note,
     ) = pkg_resolve.lock_change(root, path, derived, locked, option.is_some(offline))? else {
         return Ok("")
     }
-    let outside = "\(up)/\(path)"
-    prepared_run.write_staged(d, outside, derived, 420) ?=> |_| "cannot write \(outside)"
+    driver.replace_at(site, path, derived)
+        ?=> |f| "\(path): \(pkg_resolve.replace_reason(f.primary))\(std.failure.context(f))"
     Ok(take note)
 }
