@@ -1289,3 +1289,285 @@ pub fn emit_component(d: Dir, words: List[String]) -> Result[(), String] waits {
         ?=> |why| driver_call.place(input.text, input.units, why)
     atomic_write_rel(d, dest, object)
 }
+
+// The compiler workers that `core.compiler` starts for a program: the source reader, the
+// library checker and the toolchain file that the checker reads before each request.
+
+const READ_WORKER: String = "hirsel-read-source"
+
+const CHECK_WORKER: String = "hirsel-check-library"
+
+const WORKER_LIMIT_BYTES: u64 = 67108864
+
+// The compiler and the programs built on it, which a published library may not bind.
+fn unbound_library(name: String) -> bool {
+    match name {
+        "git_core" | "hcompiler" | "runner" | "runner_driver" | "workspace_analysis" => true,
+        _ => false,
+    }
+}
+
+// The checker image writes its own toolchain file, so the two always agree on the format.
+fn bind_worker_toolchain(
+    d: Dir,
+    cache: BuildCache,
+    checker: Bytes,
+    checker_digest: Bytes,
+    driver_digest: Bytes,
+    libraries: List[String],
+    out_rel: String,
+) -> Result[Bytes, String] waits {
+    let mut parts: List[
+        (String, Bytes),
+    ] = [
+        ("compiler", string.into_bytes(hex_encode(driver_digest))),
+        ("std", read_regular_bounded(d, "\(out_rel)/toolchain/std@1.capture", WORKER_LIMIT_BYTES)?),
+    ]
+    for name in libraries {
+        if !unbound_library(name) {
+            let path = "\(out_rel)/core-packages/\(name)-1.hpkg"
+            list.push(mut parts, (clone(name), read_regular_bounded(d, path, WORKER_LIMIT_BYTES)?))
+        }
+    }
+    let Some(
+        (scope, key),
+    ) = cache_auth.derive_component_key(
+        driver_digest,
+        checker_digest,
+        checker_digest,
+        checker,
+        "x86_64-unknown-linux-gnu",
+        "compiler-worker.toolchain",
+        list.new(),
+        parts,
+        list.new(),
+    ) else {
+        return Error("failed to derive cache key for \(CHECK_WORKER).toolchain")
+    }
+    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
+        return Ok(take cached)
+    }
+    let mut framed: Bytes = []
+    for part in parts {
+        list.put_word_le(mut framed, list.len(part.1))
+        list.append(mut framed, part.1)
+    }
+    let (
+        status,
+        timed_out,
+        take bound,
+        take why,
+    ) = prepared_run.run_sealed_piped(
+        d,
+        checker,
+        [CHECK_WORKER, "__bind-toolchain"],
+        framed,
+        STAGE_TIMEOUT_MS,
+    )
+        ?=> |_| "cannot run \(CHECK_WORKER)"
+    if timed_out || status != 0 || list.is_empty(bound) {
+        return Error(
+            "\(CHECK_WORKER) cannot bind this toolchain (rc \(status)): \(string.lossy_utf8(why))",
+        )
+    }
+    let _ = cache_store(cache, scope, key, bound)?
+    Ok(take bound)
+}
+
+/// Stages both workers and the checker's toolchain file, and returns their record.json rows.
+fn stage_compiler_workers(
+    d: Dir,
+    t: Dir,
+    cache: BuildCache,
+    driver_c3: Bytes,
+    driver_digest: Bytes,
+    compiler_sha: Bytes,
+    compiler_rel: String,
+    libraries: List[String],
+    out_rel: String,
+) -> Result[String, String] waits {
+    let (
+        shell,
+        desc,
+    ) = prepared_run.load_empty_shell(t)
+        ?=> |_| "failed to load verified empty-shell from toolchain"
+    let (_, take std_entries) = capture_std_library(d)?
+    let std_capture = frame_capture(std_entries)
+    let dir = "\(out_rel)/toolchain/libexec/hirsel"
+    let mut rows = ""
+    for worker in [READ_WORKER, CHECK_WORKER] {
+        let inputs_hex = st_inputs_fingerprint(d, compiler_rel, worker, "", "")?
+        let (
+            image,
+            digest,
+            _,
+        ) = st_build_package(
+            d,
+            cache,
+            driver_c3,
+            driver_digest,
+            compiler_sha,
+            shell,
+            desc,
+            std_capture,
+            compiler_rel,
+            worker,
+            worker,
+            inputs_hex,
+            false,
+            WORKER_LIMIT_BYTES,
+        )?
+        write_staged_rel(d, "\(dir)/\(worker)", image, MODE_STAGE_EXEC)?
+        string.push(mut rows, "\"\(worker)\":\"\(hex_encode(digest))\",")
+        if worker == CHECK_WORKER {
+            let bound = bind_worker_toolchain(
+                d,
+                cache,
+                image,
+                digest,
+                driver_digest,
+                libraries,
+                out_rel,
+            )?
+            write_staged_rel(d, "\(dir)/\(worker).toolchain", bound, MODE_STAGE_DATA)?
+            string.push(mut rows, "\"\(worker).toolchain\":\"\(hex_encode(sha256_vec(bound)))\"")
+        }
+    }
+    Ok(take rows)
+}
+
+fn st_build_package(
+    d: Dir,
+    cache: BuildCache,
+    driver_c3: Bytes,
+    driver_digest: Bytes,
+    compiler_sha: Bytes,
+    empty_shell: Bytes,
+    empty_desc: Bytes,
+    std_capture: Bytes,
+    base_dir: String,
+    member: String,
+    role: String,
+    inputs_hex: String,
+    check_empty: bool,
+    limit: u64,
+) -> Result[(Bytes, Bytes, bool), String] waits {
+    let Some(
+        (scope, key),
+    ) = cache_auth.derive_component_key(
+        driver_digest,
+        driver_digest,
+        empty_desc,
+        empty_shell,
+        standalone.shell_triple(empty_shell), "source-tools.\(role)",
+        list.new(),
+        [("inputs", string.into_bytes(clone(inputs_hex)))],
+        [("compiler", clone(compiler_sha))],
+    ) else {
+        return Error("failed to derive cache key for \(role)")
+    }
+    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
+        if !matches_shell(empty_shell, cached, limit) {
+            return Error("cached \(role) image is invalid")
+        }
+        if check_empty {
+            ce_check_empty_abi(cached, role)?
+        }
+        let digest = sha256_vec(cached)
+        return Ok((take cached, take digest, true))
+    }
+    let mut files: List[(String, Bytes)] = list.new()
+    let root_hdata = read_regular_bounded(d, "\(base_dir)/hirsel.hdata", SOURCE_FILE_LIMIT_BYTES)?
+    ordered_upsert(mut files, "hirsel.hdata", take root_hdata)
+    let mut issue: Option[check.ManifestIssue] = None
+    let plan1 = match check.capture_located(
+        frame_capture(files),
+        member,
+        false,
+        false,
+        false,
+        false,
+        false,
+        mut issue,
+    ) {
+        Ok(take s) => take s,
+        Error(msg) => return Error("\(role) capture-paths round 1 failed: \(msg)"),
+    }
+    for path in plan1.paths {
+        let rel = clone(path)
+        let data = read_regular_bounded(d, "\(base_dir)/\(rel)", SOURCE_FILE_LIMIT_BYTES)?
+        ordered_upsert(mut files, take rel, take data)
+    }
+    let plan2 = match check.capture_located(
+        frame_capture(files),
+        member,
+        false,
+        false,
+        false,
+        false,
+        true,
+        mut issue,
+    ) {
+        Ok(take s) => take s,
+        Error(msg) => return Error("\(role) capture-paths round 2 failed: \(msg)"),
+    }
+    let uses_std = plan2.standard
+    for path in plan2.paths {
+        let rel = clone(path)
+        let data = read_regular_bounded(d, "\(base_dir)/\(rel)", SOURCE_FILE_LIMIT_BYTES)?
+        ordered_upsert(mut files, take rel, take data)
+    }
+    let cap_raw = frame_capture(files)
+    let mut argv: List[
+        String,
+    ] = [
+        "hirsel-compiler",
+        "standalone",
+        "--package",
+        clone(member),
+        hex_encode(sha256_vec(cap_raw)),
+    ]
+    let mut payload: Bytes = list.with_capacity(
+        list.len(empty_shell) + list.len(std_capture) + list.len(cap_raw),
+    )
+    list.append(mut payload, empty_shell)
+    if uses_std {
+        list.push(mut argv, "--std")
+        list.push(mut argv, "\(list.len(std_capture))")
+        list.push(mut argv, hex_encode(sha256_vec(std_capture)))
+        list.append(mut payload, std_capture)
+    }
+    list.push(mut argv, "--shell")
+    list.push(mut argv, "\(list.len(empty_shell))")
+    list.push(mut argv, "--descriptor")
+    list.push(mut argv, hex_encode(empty_desc))
+    list.append(mut payload, cap_raw)
+    let (
+        status,
+        timed_out,
+        take out_bytes,
+        take err_bytes,
+    ) = match prepared_run.run_sealed_piped(d, driver_c3, argv, payload, STAGE_TIMEOUT_MS) {
+        Ok(take res) => take res,
+        Error(_) => return Error("\(role) sealed compile failed"),
+    }
+    if timed_out {
+        return Error("\(role) compile timed out")
+    }
+    if status != 0u8 || !list.is_empty(err_bytes) {
+        let msg = match string.from_utf8(take err_bytes) {
+            Ok(take s) => take s,
+            Error(_) => "non-utf8 stderr",
+        }
+        return Error("\(role) compile failed (rc \(status)): \(msg)")
+    }
+    if !matches_shell(empty_shell, out_bytes, limit) {
+        return Error("\(role) output is not a valid ELF")
+    }
+    if check_empty {
+        ce_check_empty_abi(out_bytes, role)?
+    }
+    let _ = cache_store(cache, scope, key, out_bytes)?
+    let digest = sha256_vec(out_bytes)
+    Ok((take out_bytes, take digest, false))
+}

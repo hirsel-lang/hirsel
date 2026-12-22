@@ -48,6 +48,8 @@ for target in "${targets[@]}"; do
         fi
         install -m500 "$stage/hirsel" "$dest/hirsel"
         cp -R "$stage/toolchain/." "$t/"
+        # The release builds and stamps its own compiler workers beside the toolchain.
+        rm -f "$t/libexec/hirsel/"hirsel-{read-source,check-library,check-library.toolchain}
         tar --null -T "$inputs/compiler.list" -cf - | tar -xf - -C "$t"
         (
             cd "$t/compiler"

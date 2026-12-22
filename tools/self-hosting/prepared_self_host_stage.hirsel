@@ -1452,8 +1452,23 @@ pub fn serve_stage(
             err: "",
         )
     }
-    if let Error(msg) = pkg_archive.stage_libraries(d, out_rel) {
-        return sh_err(1, msg)
+    let libraries = match pkg_archive.stage_libraries(d, out_rel) {
+        Ok(take names) => take names,
+        Error(msg) => return sh_err(1, msg),
+    }
+    let workers = match stage_compiler_workers(
+        d,
+        t,
+        cache,
+        boot.image,
+        boot.digest,
+        snap1.manifest_digest,
+        compiler_rel,
+        libraries,
+        out_rel,
+    ) {
+        Ok(take digests) => take digests,
+        Error(msg) => return sh_err(1, msg),
     }
     if let Error(msg) = write_staged_rel(d, "\(out_rel)/hirsel", launcher_elf, MODE_STAGE_EXEC) {
         return sh_err(1, msg)
@@ -1491,7 +1506,7 @@ pub fn serve_stage(
     }
 
     let launcher_digest = sha256_vec(launcher_elf)
-    let mut rec = "{\"dev_control_digest\":"
+    let mut rec = "{\"compiler_worker_digests\":{\(workers)},\"dev_control_digest\":"
     std.json.push_quoted(mut rec, hex_encode(staged.dev_control_digest))
     push_digest(mut rec, "diag_data_sha256", sha256_vec(staged.diag_data))
     push_digest(mut rec, "digest", launcher_digest)
@@ -1600,141 +1615,6 @@ pub fn serve_stage(
     )
     string.push(mut out, ",\"elapsed_ms\":\(sh_ms_str(elapsed_ns))}\n")
     render.Output(status: 0, out: take out, err: "")
-}
-
-fn st_build_package(
-    d: Dir,
-    cache: BuildCache,
-    driver_c3: Bytes,
-    driver_digest: Bytes,
-    compiler_sha: Bytes,
-    empty_shell: Bytes,
-    empty_desc: Bytes,
-    std_capture: Bytes,
-    base_dir: String,
-    member: String,
-    role: String,
-    inputs_hex: String,
-    check_empty: bool,
-) -> Result[(Bytes, Bytes, bool), String] waits {
-    let Some(
-        (scope, key),
-    ) = cache_auth.derive_component_key(
-        driver_digest,
-        driver_digest,
-        empty_desc,
-        empty_shell,
-        standalone.shell_triple(empty_shell), "source-tools.\(role)",
-        list.new(),
-        [("inputs", string.into_bytes(clone(inputs_hex)))],
-        [("compiler", clone(compiler_sha))],
-    ) else {
-        return Error("failed to derive cache key for \(role)")
-    }
-    if let Some((take cached, _)) = cache_lookup(cache, scope, key)? {
-        if !matches_shell(empty_shell, cached, SOURCE_TOOL_LIMIT_BYTES) {
-            return Error("cached \(role) image is invalid")
-        }
-        if check_empty {
-            ce_check_empty_abi(cached, role)?
-        }
-        let digest = sha256_vec(cached)
-        return Ok((take cached, take digest, true))
-    }
-    let mut files: List[(String, Bytes)] = list.new()
-    let root_hdata = read_regular_bounded(d, "\(base_dir)/hirsel.hdata", SOURCE_FILE_LIMIT_BYTES)?
-    ordered_upsert(mut files, "hirsel.hdata", take root_hdata)
-    let mut issue: Option[check.ManifestIssue] = None
-    let plan1 = match check.capture_located(
-        frame_capture(files),
-        member,
-        false,
-        false,
-        false,
-        false,
-        false,
-        mut issue,
-    ) {
-        Ok(take s) => take s,
-        Error(msg) => return Error("\(role) capture-paths round 1 failed: \(msg)"),
-    }
-    for path in plan1.paths {
-        let rel = clone(path)
-        let data = read_regular_bounded(d, "\(base_dir)/\(rel)", SOURCE_FILE_LIMIT_BYTES)?
-        ordered_upsert(mut files, take rel, take data)
-    }
-    let plan2 = match check.capture_located(
-        frame_capture(files),
-        member,
-        false,
-        false,
-        false,
-        false,
-        true,
-        mut issue,
-    ) {
-        Ok(take s) => take s,
-        Error(msg) => return Error("\(role) capture-paths round 2 failed: \(msg)"),
-    }
-    let uses_std = plan2.standard
-    for path in plan2.paths {
-        let rel = clone(path)
-        let data = read_regular_bounded(d, "\(base_dir)/\(rel)", SOURCE_FILE_LIMIT_BYTES)?
-        ordered_upsert(mut files, take rel, take data)
-    }
-    let cap_raw = frame_capture(files)
-    let mut argv: List[
-        String,
-    ] = [
-        "hirsel-compiler",
-        "standalone",
-        "--package",
-        clone(member),
-        hex_encode(sha256_vec(cap_raw)),
-    ]
-    let mut payload: Bytes = list.with_capacity(
-        list.len(empty_shell) + list.len(std_capture) + list.len(cap_raw),
-    )
-    list.append(mut payload, empty_shell)
-    if uses_std {
-        list.push(mut argv, "--std")
-        list.push(mut argv, "\(list.len(std_capture))")
-        list.push(mut argv, hex_encode(sha256_vec(std_capture)))
-        list.append(mut payload, std_capture)
-    }
-    list.push(mut argv, "--shell")
-    list.push(mut argv, "\(list.len(empty_shell))")
-    list.push(mut argv, "--descriptor")
-    list.push(mut argv, hex_encode(empty_desc))
-    list.append(mut payload, cap_raw)
-    let (
-        status,
-        timed_out,
-        take out_bytes,
-        take err_bytes,
-    ) = match prepared_run.run_sealed_piped(d, driver_c3, argv, payload, STAGE_TIMEOUT_MS) {
-        Ok(take res) => take res,
-        Error(_) => return Error("\(role) sealed compile failed"),
-    }
-    if timed_out {
-        return Error("\(role) compile timed out")
-    }
-    if status != 0u8 || !list.is_empty(err_bytes) {
-        let msg = match string.from_utf8(take err_bytes) {
-            Ok(take s) => take s,
-            Error(_) => "non-utf8 stderr",
-        }
-        return Error("\(role) compile failed (rc \(status)): \(msg)")
-    }
-    if !matches_shell(empty_shell, out_bytes, SOURCE_TOOL_LIMIT_BYTES) {
-        return Error("\(role) output is not a valid ELF")
-    }
-    if check_empty {
-        ce_check_empty_abi(out_bytes, role)?
-    }
-    let _ = cache_store(cache, scope, key, out_bytes)?
-    let digest = sha256_vec(out_bytes)
-    Ok((take out_bytes, take digest, false))
 }
 
 pub fn serve_stage_source_tools(
@@ -1858,6 +1738,7 @@ pub fn serve_stage_source_tools(
                 clone(role),
                 clone(inputs_hex),
                 true,
+                SOURCE_TOOL_LIMIT_BYTES,
             )
         }
         let (take data, take digest, hit) = match built_res {
