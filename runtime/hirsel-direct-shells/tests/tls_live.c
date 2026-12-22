@@ -2,8 +2,11 @@
 #include "tls_api.h"
 #include "tls_tickets.h"
 #include <arpa/inet.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #if defined(__x86_64__)
 #include <cpuid.h>
@@ -842,8 +845,109 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
     rows[SIGNER] = saved;
 }
 
+#define SLOT(s) {(Word)(s), sizeof(s) - 1}
+
+static bool entered;
+
+static uint8_t enter(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    entered = true;
+    return 0;
+}
+
+static bool was_read(int watch) {
+    char event[4096] __attribute__((aligned(8)));
+    bool any = false;
+    while (read(watch, event, sizeof event) > 0) any = true;
+    return any;
+}
+
+static void file_grants(void) {
+    assert(!mkdir("roots", 0700) && !mkdir("roots/app", 0700) && !mkdir("roots/app/keys", 0700)
+           && !mkdir("roots/app/keys/below", 0700) && !mkdir("roots/other", 0700));
+    fixture("roots/app/keys/secret.key", "fixture-token", 13);
+    fixture("roots/other/plain.key", "fixture-token", 13);
+    assert(!symlink("app", "roots/alias"));
+    char cwd[2048], full[3000], held[3100];
+    assert(getcwd(cwd, sizeof cwd));
+    snprintf(full, sizeof full, "%s/roots/app", cwd);
+    snprintf(held, sizeof held, "file:%s/roots/other/../alias/keys/secret.key", cwd);
+    int watch = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    assert(watch >= 0 && inotify_add_watch(watch, "roots/app/keys/secret.key", IN_ACCESS) >= 0
+           && inotify_add_watch(watch, "roots/other/plain.key", IN_ACCESS) >= 0);
+    struct { Word root[2]; bool overlaps; } roots[] = {
+        {SLOT("roots/app/keys"), true}, {SLOT("roots/app"), true}, {SLOT("."), true},
+        // QEMU redirects "/" to its library root.
+        {SLOT("../../../../../../../../../../../../../../../../../../../.."), true},
+        {SLOT("roots/alias/keys"), true}, {SLOT("roots/other/../app"), true}, {{(Word)full, strlen(full)}, true},
+        {SLOT("\0ro:roots"), true}, {SLOT("\0view:ro:read_link_data:roots/alias/keys"), true},
+        {SLOT("roots/other"), false}, {SLOT("\0ro:roots/app/keys/below"), false}
+    };
+    View sources[] = {VIEW("file:roots/app/keys/secret.key"), VIEW("file:roots/alias/keys/secret.key"),
+                      {held, strlen(held)}};
+    Word params[][8] = {{0,0, 0,1, 11,0, 11,0}, {11,0, 11,0, 0,0, 0,1}, {11,0, 0,1, 11,0, 0,0}};
+    View names[][4] = {{VIEW("a"), VIEW("b"), VIEW("plain"), VIEW("held")},
+                       {VIEW("plain"), VIEW("held"), VIEW("a"), VIEW("b")},
+                       {VIEW("plain"), VIEW("b"), VIEW("held"), VIEW("a")}};
+    Word dirs[4] = SLOT("roots/app/keys/below");
+    Binding rows[] = {{VIEW("plain"), VIEW("file:roots/app/keys/secret.key"), VIEW("mac")},
+                      {VIEW("held"), VIEW(""), VIEW("mac")}};
+    Word input[40] = {1048576, [3]=(Word)dirs, [4]=2, [8]=4, [16]=(Word)rows, [17]=2};
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; ++i) {
+        for (size_t j = 0; j < sizeof sources / sizeof *sources; ++j) {
+            for (size_t k = 0; k < 3; ++k) {
+                memcpy(dirs + 2, roots[i].root, sizeof roots[i].root);
+                rows[1].source = sources[j];
+                input[7] = (Word)params[k];
+                entered = false;
+                assert(hirsel_core_os_run(input, (Word)names[k], enter) == (roots[i].overlaps ? 103 : 0));
+                assert(entered == !roots[i].overlaps && was_read(watch) == entered);
+            }
+        }
+    }
+    // Only the second source is under the root.
+    rows[0].source = (View)VIEW("file:roots/app/keys/secret.key");
+    rows[1].source = (View)VIEW("file:roots/other/plain.key");
+    memcpy(dirs + 2, roots[9].root, sizeof roots[9].root);
+    input[7] = (Word)params[1];
+    assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103 && !was_read(watch));
+    // The same inode outside the root has no ancestor in it.
+    assert(!link("roots/app/keys/secret.key", "roots/other/hard.key"));
+    rows[1].source = rows[0].source;
+    assert(!hirsel_core_os_run(input, (Word)names[1], enter) && was_read(watch));
+
+    Word one[] = {11, 0};
+    View name[] = {VIEW("held")};
+    Word lone[40] = {1048576, [7]=(Word)one, [8]=1, [16]=(Word)&rows[1], [17]=1};
+    View taken[] = {VIEW("sign(p256)"), VIEW("sign(rs256)"), VIEW("sign(mldsa65)"), VIEW("redact(13)"),
+                    VIEW("redact(18446744073709551615) mac kdf"), VIEW("sign(p256) redact(13) tls_send(a.test)")};
+    View over[] = {VIEW("redact(12)"), VIEW("mac redact(1)"), VIEW("sign(p256) redact(0)")};
+    View malformed[] = {VIEW("redact"), VIEW("redact()"), VIEW("redact(013)"), VIEW("redact(+13)"), VIEW("redact(13"),
+                        VIEW("redact(18446744073709551616)"), VIEW("redact(13) redact(13)"), VIEW("redact(13) redact(14)"),
+                        VIEW("redact(13)  mac"), VIEW("sign(p256) sign(p256)"), VIEW("sign(p256) sign(rs256)"),
+                        VIEW("sign(ed25519) sign(mldsa65)"), VIEW("tls_serve redact(13)"), VIEW("digest"),
+                        VIEW("sign(p384)")};
+    for (size_t i = 0; i < sizeof taken / sizeof *taken; ++i) {
+        rows[1].policy = taken[i];
+        entered = false;
+        assert(!hirsel_core_os_run(lone, (Word)name, enter) && entered && was_read(watch));
+    }
+    for (size_t i = 0; i < sizeof over / sizeof *over; ++i) {
+        rows[1].policy = over[i];
+        assert(hirsel_core_os_run(lone, (Word)name, unreachable) == 103 && !was_read(watch));
+    }
+    for (size_t i = 0; i < sizeof malformed / sizeof *malformed; ++i) {
+        rows[1].policy = malformed[i];
+        assert(hirsel_core_os_run(lone, (Word)name, unreachable) == 103 && !was_read(watch));
+    }
+    assert(!close(watch) && !unlink("roots/other/hard.key") && !unlink("roots/other/plain.key")
+           && !unlink("roots/app/keys/secret.key") && !unlink("roots/alias") && !rmdir("roots/other")
+           && !rmdir("roots/app/keys/below") && !rmdir("roots/app/keys") && !rmdir("roots/app") && !rmdir("roots"));
+}
+
 int main(void) {
     check_aes_dispatch();
+    file_grants();
     Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[6][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},

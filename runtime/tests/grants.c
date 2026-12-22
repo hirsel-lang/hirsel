@@ -328,6 +328,21 @@ int main(void) {
     config.env_patterns = (hirsel_view)VIEW("LD_PRELOAD");
     REFUSED();
     config.env_patterns = (hirsel_view)VIEW("DEMO,ABSENT");
+    // Secrets come first in the row order, and the roots that hold them last.
+    fd = open("scope/in.key",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd >= 0 && write(fd,sample,32) == 32 && !close(fd) && !symlink("scope","link"));
+    hirsel_view saved = secret[2][1];
+    secret[2][1] = (hirsel_view)VIEW("file:scope/in.key");
+    REFUSED();
+    secret[2][1] = (hirsel_view)VIEW("file:link/in.key");
+    REFUSED();
+    secret[2][1] = saved;
+    dirs[1] = (hirsel_view)VIEW("\0ro:.");
+    REFUSED();
+    dirs[1] = (hirsel_view)VIEW("\0ro:/");
+    REFUSED();
+    dirs[1] = (hirsel_view)VIEW("\0ro:scope");
+    assert(!unlink("scope/in.key") && !unlink("link"));
     hirsel_view names[12] = {[1]=VIEW("wrong"),[9]=VIEW("auth"),[11]=VIEW("derive")};
     assert(hirsel_core_os_run(&config,names,root) == 103 && !runs);
     names[1] = (hirsel_view)VIEW("kek");

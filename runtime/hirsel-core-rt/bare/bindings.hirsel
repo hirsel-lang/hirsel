@@ -114,6 +114,101 @@ fn copy_name(dst: u64, p: u64, n: u64) noalloc {
 }
 
 @private_kernel
+fn refuse_text(p: u64, n: u64) noalloc {
+    let mut i = 0
+    while i < n {
+        // Paths must not write terminal controls.
+        let ch = [if rt.load8(p + i) < 32 || rt.load8(p + i) == 127 { 63 } else { rt.load8(p + i) }]
+        let written = hirsel_core_host_write(2, rt.ptr(ch), 1)
+        i = i + 1
+    }
+}
+
+// "DirSecretOverlap: Dir "
+const refuse_overlap: Inline[u64,3] = [0x6572636553726944, 0x70616c7265764f74, 0x20726944203a]
+// " contains "
+const refuse_source: Inline[u64,2] = [0x6e6961746e6f6320, 0x2073]
+
+// Pin the source's identity in its row, then compare each Dir root with its
+// directory and every one above it.
+@private_kernel
+fn separate_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let b = rt.borrow_mut(Binding, row)
+    let source = rt.load64(slot + 16)
+    let n = rt.load64(slot + 24) - 5
+    let name = rt.stack_alloc(4096, 8)
+    let meta = rt.stack_alloc(bytes[FileInfo], 8)
+    let mut ok = n < 4095
+    if ok {
+        copy_name(name, source + 5, n)
+        let fd = secret_open(name)
+        ok = rt.sys_errno(fd) == 0
+        if ok {
+            ok = file_info(fd, meta) == 0
+            b.inode = rt.load64(meta + 8)
+            b.device = rt.load64(meta + 16)
+            let closed = hirsel_core_host_close(fd)
+        }
+    }
+    if ok {
+        let mut cut = n
+        while cut > 0 && rt.load8(name + cut - 1) != 47 { cut = cut - 1 }
+        rt.store16(name + cut, 46)
+        let parent = core_dir(name)
+        ok = rt.sys_errno(parent) == 0
+        let mut i = 0
+        while ok && i < rt.load64(t.input + 64) {
+            let dir = rt.borrow(Binding, t.bindings + i * bytes[Binding])
+            if rt.load8(rt.load64(t.input + 56) + 16 * i) == 0 && dir.fd != 0 {
+                ok = file_info(dir.fd - 1, meta) == 0 && outside_tree(parent, meta)
+                if !ok {
+                    let at = rt.load64(t.input + 24) + 16 * rt.load64(rt.load64(t.input + 56) + 16 * i + 8)
+                    refuse_text(rt.global(refuse_overlap), 22)
+                    refuse_text(rt.load64(at) + dir.readonly, rt.load64(at + 8) - dir.readonly)
+                    refuse_text(rt.global(refuse_source), 10)
+                    refuse_text(source, n + 5)
+                    let end = [10]
+                    let written = hirsel_core_host_write(2, rt.ptr(end), 1)
+                }
+            }
+            i = i + 1
+        }
+        if rt.sys_errno(parent) == 0 { let closed = hirsel_core_host_close(parent) }
+    }
+    ok
+}
+
+// Every Dir root opens, and every Secret source is separate from all of them,
+// before Env is read or any source is.
+@private_kernel
+fn bind_directories(state: u64) -> bool noalloc {
+    let t = rt.borrow(TapeRun, state)
+    let os = t.input
+    let mut ok = true
+    let mut kind = 0
+    while ok && kind <= 11 {
+        let mut i = 0
+        while ok && i < rt.load64(os + 64) {
+            let param = rt.load64(os + 56) + 16 * i
+            let row = t.bindings + i * bytes[Binding]
+            if rt.load8(param) == kind {
+                if kind == 0 {
+                    let b = rt.borrow_mut(Binding, row)
+                    b.kind = 0
+                    ok = bind_live(state, row, rt.load64(param + 8))
+                } else {
+                    ok = separate_secret(state, row, rt.load64(os + 128) + 48 * rt.load64(param + 8))
+                }
+            }
+            i = i + 1
+        }
+        kind = kind + 11
+    }
+    ok
+}
+
+@private_kernel
 fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     let t = rt.borrow_mut(TapeRun, state)
     let b = rt.borrow_mut(Binding, row)
@@ -124,10 +219,8 @@ fn bind_secret(state: u64, row: u64, slot: u64) -> bool noalloc {
     if ok {
         let p = rt.stack_alloc(bytes[FileInfo], 8)
         let meta = rt.borrow(FileInfo, p)
-        ok = file_info(fd, p) == 0 && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
+        ok = file_info(fd, p) == 0 && b.inode == meta.inode && b.device == meta.device && (meta.mode & 0xf03f) == 0x8000 && meta.length > 0 && meta.length <= 1048576
         if ok {
-            b.inode = meta.inode
-            b.device = meta.device
             b.length = meta.length
             b.policy = secret_policy(rt.load64(slot + 32), rt.load64(slot + 40))
             b.holders = 1

@@ -1224,8 +1224,13 @@ one over 4096 bytes that the program sealed also charges its copy. A granted
 secret never does, because the charge would show its length.
 
 A `file:` grant holds `tls_serve` alone, or any of `wrap`, `mac` or `verify`,
-`kdf`, `sign(ed25519)`, `tls_send` and `mtls_client_id`. An empty file refuses
-before `main` with exit 103.
+`kdf`, one `sign(<alg>)`, `redact(<max>)`, `tls_send` and `mtls_client_id`. An
+empty file, or one longer than `<max>`, refuses before `main` with exit 103.
+
+Startup opens every Dir root and every source, then compares each root's device
+and inode with the source's directory and all those above it. A root that
+matches, or an identity it cannot read, refuses with exit 103 before any source
+is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
 uses as `traffic_import` does. A narrowed import key refers to the original
