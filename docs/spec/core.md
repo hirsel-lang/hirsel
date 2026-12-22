@@ -922,8 +922,9 @@ Outcome: success.
   `host.stopped(p: Process) waits` observes the first SIGTERM or SIGINT
   ([CAP-5](capabilities.md#cap-5-provider-operations)).
   `stdin.read(i, mut buf, until)` appends at most the spare capacity of `buf` from the
-  run's standard input and returns the count, `Ok(0)` at end of input or when `buf` has no
-  spare capacity. Each byte the host supplies is delivered by exactly one read, whichever
+  run's standard input and returns the count, `Ok(0)` only at end of input. With no spare
+  capacity it gives `Error(NoSpace)` without waiting, even at end of input or after `until`,
+  and so does `stdin.try_read`. Each byte the host supplies is delivered by exactly one read, whichever
   copy of `Stdin` issued it. Like the socket operations of [NET-1](net.md#net-1-socket-operation-declarations), it
   waits after issue for readiness: it is a cancellation point at issue and while it waits, and gives `Aborted` when cancellation
   reaches it there and `TimedOut` when `until` passes, in both cases having appended

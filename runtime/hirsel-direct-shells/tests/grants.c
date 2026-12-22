@@ -596,7 +596,8 @@ static uint8_t stdin_waits(Word ctx, Word cfg, Word out) {
     assert(!buf[1] && byte == '!');
     buf[2] = 0;
     Outcome full = hirsel_core_host_io(ctx, 32, 7, (Word)until, 1, 0);
-    assert(!full.error && !full.status && !full.value);
+    assert(full.error == 4 && !full.status && !full.value);
+    assert(hirsel_core_host_io(ctx, 32, 7, (Word)buf, 0, 0).error == 4);
     assert(completed(ctx, spawn(ctx, one_byte, 3)) == 'z');
     Word first_read = spawn(ctx, one_byte, 3);
     Word next_read = spawn(ctx, one_byte, 3);

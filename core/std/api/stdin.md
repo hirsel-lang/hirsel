@@ -7,7 +7,7 @@ Core module `stdin` holds these
 [provider operations](../../../docs/spec/capabilities.md#cap-5-provider-operations):
 
 ```
-pub type StdinError = Aborted | TimedOut | Other(u32)
+pub type StdinError = Aborted | TimedOut | Other(u32) | NoSpace
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
 pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
@@ -25,8 +25,9 @@ capability that `main` receives only from `--grant Stdin`. Without the grant, no
 code in the run can read the process's descriptor 0.
 
 **Reading.** `read` appends at most the spare capacity of `buf` and returns the number
-of bytes it appended. It never changes the capacity of `buf`. `Ok(0)` means end of input,
-or that `buf` had no spare capacity. A read after end of input asks the host again, so a
+of bytes it appended. It never changes the capacity of `buf`. With no spare capacity it
+returns `Error(NoSpace)` without waiting, even at end of input or after the deadline.
+`Ok(0)` always means end of input. A read after end of input asks the host again, so a
 terminal can deliver more after Ctrl-D, as in Go's `os.Stdin.Read` and Rust's
 `Stdin::read`. A read that returns an error has appended nothing. Copies of one `Stdin`
 read one stream: each byte the host supplies is delivered by exactly one read. Bytes
@@ -35,7 +36,8 @@ reach one task's successive reads in stream order.
 **Checking for input.** On Linux x86-64 and AArch64, `try_read` checks readiness
 with a zero timeout and leaves the inherited descriptor flags unchanged. `Ok(None)`
 means no input is ready. Otherwise it makes one `read` into the spare capacity and
-returns `Ok(Some(n))`. With room in the buffer, `Some(0)` means EOF. A pipe whose
+returns `Ok(Some(n))`. `Some(0)` always means EOF. With no spare capacity it returns
+`Error(NoSpace)`, whether or not input is ready. A pipe whose
 writer has closed still delivers its buffered bytes before EOF. Use one reader for
 the stream so another reader cannot consume the bytes between the check and the read.
 
