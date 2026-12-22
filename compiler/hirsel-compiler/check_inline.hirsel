@@ -50,7 +50,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
         }
     }
     let mut result = INLINE_WORDS
-    (sig.result == types.UNIT || inline_value(m, c, sig.result, mut result))
+    (sig.result == types.UNIT || inline_result(m, c, sig.result, mut result))
         && inline_expr(m, c, f.body, mut budget)
 }
 
@@ -118,10 +118,20 @@ fn inline_place(m: source.syntax.Module, c: Checked, t: u32) -> bool {
     }
 }
 
-// What a body can read through a view: scalars, text, lists and small records of them.
+// What a body can read through a view: scalars, text, lists, boxes, and small records and
+// sums of them.
 fn inline_viewed(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
     if t == types.STRING || is_list(c, t) {
         return true
+    }
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return inline_value(m, c, t, mut words)
+    }
+    if let types.BoxOf(_) = c.tys[int.widen(t)] {
+        return true
+    }
+    if types.tags(m, c.tys, t) != 0 {
+        return inline_sum(m, c, t, true, mut words)
     }
     if let types.RecordOf(r) = c.tys[int.widen(t)] {
         let row = view m.records[int.widen(r)]
@@ -138,7 +148,80 @@ fn inline_viewed(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) ->
     inline_value(m, c, t, mut words)
 }
 
-// Scalars and small records and tuples of scalars, which are words and own nothing.
+// A sum by its tag and every variant's fields, which a body reads through a view or copies.
+fn inline_sum(m: source.syntax.Module, c: Checked, t: u32, viewed: bool, mut words: u64) -> bool {
+    let borrows = match c.tys[int.widen(t)] {
+        types.SumOf(x) => m.sums[int.widen(x)].is_scoped,
+        types.OptionViewOf(..) => true,
+        _ => false,
+    }
+    if borrows || words == 0 {
+        return false
+    }
+    words -= 1
+    for tag in 0u32 .. types.tags(m, c.tys, t) {
+        for p in types.payload(m, c.tys, c.field_ty, t, tag) {
+            let ok = if viewed {
+                inline_viewed(m, c, p, mut words)
+            } else {
+                inline_value(m, c, p, mut words)
+            }
+            if !ok {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// A result leaves as words: a value, or an option of a view into an argument.
+fn inline_result(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
+    if int.widen(t) >= types.FIRST_COMPOSITE {
+        if let types.OptionViewOf(payload: p, tuple_views: false) = c.tys[int.widen(t)] {
+            return inline_viewed(m, c, p, mut words)
+        }
+    }
+    inline_value(m, c, t, mut words)
+}
+
+// A pattern that takes nothing from its subject and binds only what a body can read.
+fn inline_pattern(
+    m: source.syntax.Module,
+    c: Checked,
+    p: source.syntax.PatId,
+    mut budget: InlineBudget,
+) -> bool {
+    if budget.left == 0 {
+        return false
+    }
+    budget.left -= 1
+    let at: u64 = int.widen(p.index)
+    let parts = match source.syntax.pattern_of(m, p) {
+        source.syntax.Wild(..) | source.syntax.ScalarRange(..) => return true,
+        source.syntax.Scalar(..) => {
+            let mut words = 1u64
+            return inline_value(m, c, c.pat_ty[at], mut words)
+        }
+        source.syntax.Bind(name: name, mutable: mutable) => {
+            let mut words = INLINE_WORDS
+            return c.pat_kind[at] == patterns.P_TAG
+                || !mutable
+                    && !(name > 0 && spelled(m, name - 1, "take"))
+                    && inline_viewed(m, c, c.pat_ty[at], mut words)
+        }
+        source.syntax.Ctor(fields: fs, ..) => fs,
+        source.syntax.TuplePattern(items: fs, ..) => fs,
+        source.syntax.Alt(items: fs) => fs,
+    }
+    for f in low(parts) .. high(parts) {
+        if !inline_pattern(m, c, m.pat_fields[f].pattern, mut budget) {
+            return false
+        }
+    }
+    true
+}
+
+// Scalars and small records, tuples and sums of scalars, which are words and own nothing.
 fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> bool {
     if types.is_integer(t) || types.is_float(t) || t == types.BOOL || t == types.CHAR {
         if words == 0 {
@@ -157,6 +240,9 @@ fn inline_value(m: source.syntax.Module, c: Checked, t: u32, mut words: u64) -> 
             }
         }
         return true
+    }
+    if types.tags(m, c.tys, t) != 0 {
+        return inline_sum(m, c, t, false, mut words)
     }
     let types.RecordOf(r) = c.tys[int.widen(t)] else {
         return false
@@ -194,7 +280,35 @@ fn inline_expr(
             let mut words = 1u64
             inline_value(m, c, ty, mut words)
         }
+        Name(..) | Field(..) if c.kind[at] == VARIANT => {
+            let mut words = INLINE_WORDS
+            inline_result(m, c, ty, mut words)
+        }
         Name(..) => c.kind[at] == LOCAL || c.kind[at] == CONSTANT,
+        Moved(mode: mode, operand: x, ..) => {
+            let mut words = INLINE_WORDS
+            mode == source.syntax.VIEW
+                && inline_viewed(m, c, ty, mut words)
+                && inline_expr(m, c, x, mut budget)
+        }
+        Match(subject: x, arms: arms, ..) => {
+            if !inline_expr(m, c, x, mut budget) {
+                return false
+            }
+            for i in low(arms) .. high(arms) {
+                let arm = m.arms[i]
+                let guarded = match arm.guard {
+                    Some(g) => inline_expr(m, c, g, mut budget),
+                    None => true,
+                }
+                if !guarded
+                    || !inline_pattern(m, c, arm.pattern, mut budget)
+                    || !inline_expr(m, c, arm.body, mut budget) {
+                    return false
+                }
+            }
+            true
+        }
         Field(base: x, ..) => c.kind[at] == FIELD && inline_expr(m, c, x, mut budget),
         Unary(operand: x, ..) => {
             budget.fails = budget.fails || types.is_integer(ty)
@@ -305,18 +419,22 @@ fn inline_call(
         || kind == TRAILING_ZEROS
         || kind == ORDER
         || kind == RECORD
+        || kind == VARIANT
     if !safe && kind != LIST_PUSH && kind != PUT_WORD_LE && kind != NARROW && kind != FUNCTION {
         return false
     }
     budget.fails = budget.fails || !safe && kind != FUNCTION
     let mut words = INLINE_WORDS
-    if c.types[at] != types.UNIT && !inline_value(m, c, c.types[at], mut words) {
+    if c.types[at] != types.UNIT && !inline_result(m, c, c.types[at], mut words) {
         return false
     }
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
         let ok = if a.mode == source.syntax.MUT {
             inline_target(m, c, a.value)
+        } else if a.mode == source.syntax.VIEW {
+            let mut words = INLINE_WORDS
+            inline_viewed(m, c, c.types[int.widen(a.value.index)], mut words)
         } else {
             a.mode == source.syntax.PLAIN
         }
