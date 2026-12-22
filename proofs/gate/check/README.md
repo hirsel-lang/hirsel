@@ -412,8 +412,8 @@ count in each replay edit's `<revision>/<edit>.manual` file, including zero
 for unattended replay. This measures recorded suggestions only. The report
 requires all three arms and the controls. It rejects partial cohorts,
 unmatched evidence or rule digests, wrong methods and every false acceptance.
-The nightly rows sum trial wall time and bounded evidence replay time,
-take maximum process RSS and count gained and lost solves against baseline.
+The report sums trial wall time and bounded evidence replay time,
+takes maximum process RSS and counts gained and lost solves against baseline.
 
 ### Explain a claim offline
 
