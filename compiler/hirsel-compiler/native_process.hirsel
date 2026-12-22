@@ -553,6 +553,23 @@ pub opaque type ExecPolicy {
     digest: Bytes,
     identity: Bytes,
     profiles: List[check.ExecProfile],
+    // Set when the image finds the policy beneath its own directory.
+    beneath: Option[Beneath],
+}
+
+type Beneath {
+    target: String,
+    install: Option[check.ExecInstall],
+}
+
+fn beneath_policy(policy: String, path: String) -> String {
+    let Some((parent, _)) = string.rsplit_once(policy, "/") else {
+        return ir.dup(path)
+    }
+    if path == "." {
+        return ir.dup(parent)
+    }
+    "\(parent)/\(path)"
 }
 
 fn c_path(mut pool: Bytes, path: String) -> u64 {
@@ -571,6 +588,47 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
     let approval = c_path(mut pool, ir.cat2("--hirsel-exec=", value))
     let file = c_path(mut pool, policy.path)
     let digest = frozen(mut pool, policy.digest, 32)
+    let mut movable = false
+    let mut located: List[u64] = []
+    if let Some(beneath) = view policy.beneath {
+        let names = if let Some((_, names)) = string.rsplit_once(value, " ") {
+            names
+        } else {
+            ""
+        }
+        let mut files: Bytes = []
+        let mut count = 0u64
+        if let Some(install) = view beneath.install {
+            movable = true
+            for (name, pin) in install.files {
+                ir.put_word_le(mut files, c_path(mut pool, beneath_policy(policy.path, name)))
+                ir.put_word_le(mut files, frozen(mut pool, pin, 32))
+                ir.put_word_le(
+                    mut files,
+                    text_data(
+                        mut pool, "not started: Exec[\(names)] installed file `\(name)` is missing, linked, writable or changed\n",
+                    ),
+                )
+                count += 1
+            }
+        }
+        ir.push(mut located, text_data(mut pool, "."))
+        ir.push(
+            mut located,
+            text_data(
+                mut pool, "not started: Exec[\(names)] policy `\(policy.path)` is missing, linked or changed beneath the installation root\n",
+            ),
+        )
+        ir.push(mut located, frozen(mut pool, files, count))
+        ir.push(
+            mut located,
+            if movable {
+                1u64
+            } else {
+                0u64
+            },
+        )
+    }
     let mut hex_digest = ""
     let _ = append_pin_hex(mut hex_digest, policy.identity)
     let suffix = text_data(mut pool, ir.cat3(", policy ", hex_digest, "\n"))
@@ -583,9 +641,23 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
     let mut size = 24u64 + list.len(policy.profiles) * 56
     for p in policy.profiles {
         ir.put_word_le(mut rows, text_data(mut pool, p.name))
-        ir.put_word_le(mut rows, c_path(mut pool, p.image))
+        ir.put_word_le(
+            mut rows,
+            c_path(
+                mut pool,
+                if movable {
+                    beneath_policy(policy.path, p.image)
+                } else {
+                    ir.dup(p.image)
+                },
+            ),
+        )
         let prefix = if policy.launch {
             0u64
+        } else if movable {
+            text_data(mut pool, beneath_policy(policy.path, p.image))
+        } else if option.is_some(policy.beneath) {
+            text_data(mut pool, p.image)
         } else {
             text_data(mut pool, "exec: \(p.name): image \(p.image)")
         }
@@ -631,14 +703,27 @@ fn policy_data(mut pool: Bytes, value: String, policy: ExecPolicy) -> u64 {
         let mut dirs: Bytes = []
         for dir in p.dirs {
             ir.put_word_le(mut dirs, text_data(mut pool, dir.0))
-            ir.put_word_le(mut dirs, c_path(mut pool, dir.1))
+            ir.put_word_le(
+                mut dirs,
+                c_path(
+                    mut pool,
+                    if movable {
+                        beneath_policy(policy.path, dir.1)
+                    } else {
+                        ir.dup(dir.1)
+                    },
+                ),
+            )
         }
         ir.put_word_le(mut rows, frozen(mut pool, dirs, list.len(p.dirs)))
         size += 24 + list.len(dirs)
     }
     let profiles = frozen(mut pool, rows, list.len(policy.profiles))
     let start = check.STATIC + list.len(pool)
-    for word in [approval, file, digest, profiles, size] {
+    for word in [approval, file, digest, profiles, size, 0u64] {
+        ir.put_word_le(mut pool, word)
+    }
+    for word in located {
         ir.put_word_le(mut pool, word)
     }
     start
@@ -656,6 +741,7 @@ pub fn launch_exec_grant(name: String, take data: Bytes) -> Result[Grant, String
         digest: ir.dup(identity),
         identity: take identity,
         profiles: take profiles,
+        beneath: None,
     )
     Ok(Grant(
         kind: LAUNCH_EXEC,
@@ -682,6 +768,7 @@ pub fn policy_grant(value: String, take data: Bytes) -> Result[Grant, String] {
         digest: take digest,
         identity: take identity,
         profiles: take profiles,
+        beneath: None,
     )
     Ok(Grant(
         kind: types.EXEC,
@@ -759,10 +846,10 @@ pub fn installed_policy_digest(
     target: String,
 ) -> Result[Bytes, String] {
     let (selected, install) = check.installed_exec_profiles(take source_bytes, profiles, target)?
-    installed_identity(selected, install, target)
+    Ok(standalone.sha256_bytes(installed_encoding(selected, install, target)?))
 }
 
-fn installed_identity(
+fn installed_encoding(
     selected: List[check.ExecProfile],
     install: check.ExecInstall,
     target: String,
@@ -782,7 +869,58 @@ fn installed_identity(
         }
         ir.extend(mut data, pin)
     }
-    Ok(standalone.sha256_bytes(data))
+    Ok(take data)
+}
+
+// The policy path and profile names an `InstalledExec` value gives.
+pub fn installed_policy(value: String) -> Result[(String, String), String] {
+    let Some((path, names)) = string.rsplit_once(value, " ") else {
+        return Error("expected InstalledExec=PATH NAME[,NAME]")
+    }
+    if !check.valid_installed_dir(path) || path == "." {
+        return Error("invalid installed Exec policy path")
+    }
+    Ok((clone(path), clone(names)))
+}
+
+// A built image reads the policy beneath the directory that holds it.
+pub fn installed_grant(value: String, take data: Bytes, target: String) -> Result[Grant, String] {
+    let (path, names) = installed_policy(value)?
+    let digest = standalone.sha256_bytes(data)
+    let (take profiles, take install) = check.run_exec_profiles(take data, names, target)?
+    let beneath = Beneath(target: ir.dup(target), install: take install)
+    let identity = standalone.sha256_bytes(beneath_encoding(profiles, beneath)?)
+    let policy = ExecPolicy(
+        launch: false,
+        path: ir.dup(path),
+        digest: take digest,
+        identity: take identity,
+        profiles: take profiles,
+        beneath: Some(take beneath),
+    )
+    Ok(Grant(
+        kind: types.EXEC,
+        value: ir.dup(value),
+        read_only: false,
+        installed: false,
+        policy: Some(take policy),
+    ))
+}
+
+fn beneath_encoding(profiles: List[check.ExecProfile], beneath: Beneath) -> Result[Bytes, String] {
+    if let Some(install) = view beneath.install {
+        installed_encoding(profiles, install, beneath.target)
+    } else {
+        Ok(policy_encoding(profiles))
+    }
+}
+
+fn beneath_image(g: Grant) -> bool {
+    if let Some(policy) = view g.policy {
+        option.is_some(policy.beneath)
+    } else {
+        false
+    }
 }
 
 // Keep the written approval and policy identity independent of installation
@@ -804,7 +942,7 @@ pub fn installed_run_grant(
     let mut files: Map[String, Bytes] = map.new()
     let mut identity: Bytes = []
     if let Some(take install) = take record {
-        identity = installed_identity(profiles, install, target)?
+        identity = standalone.sha256_bytes(installed_encoding(profiles, install, target)?)
         let parent = if let Some((dir, _)) = string.rsplit_once(path, "/") {
             ir.dup(dir)
         } else {
@@ -838,6 +976,7 @@ pub fn installed_run_grant(
         digest: take digest,
         identity: take identity,
         profiles: take profiles,
+        beneath: None,
     )
     let grant = Grant(
         kind: types.EXEC,
@@ -864,11 +1003,21 @@ fn relative_list(mut pool: Bytes, mut sites: List[u64], at: u64) -> (u64, u64) {
     (data, list.word_le(pool, header + 8))
 }
 
-fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64) {
+fn relative_policy(mut pool: Bytes, mut sites: List[u64], base: u64, beneath: bool) {
     let _ = relative(mut pool, mut sites, base)
     let _ = relative(mut pool, mut sites, base + 8)
     let _ = relative_list(mut pool, mut sites, base + 16)
     let (rows, count) = relative_list(mut pool, mut sites, base + 24)
+    if beneath {
+        let _ = relative_list(mut pool, mut sites, base + 48)
+        let _ = relative_list(mut pool, mut sites, base + 56)
+        let (files, n) = relative_list(mut pool, mut sites, base + 64)
+        for i in 0u64 .. n {
+            let _ = relative(mut pool, mut sites, files + i * 24)
+            let _ = relative_list(mut pool, mut sites, files + i * 24 + 8)
+            let _ = relative_list(mut pool, mut sites, files + i * 24 + 16)
+        }
+    }
     let mut suffix = false
     for i in 0u64 .. count {
         let row = rows + i * 56
@@ -924,7 +1073,7 @@ fn darwin_grant_relocations(
             }
         } else if g.0 == types.EXEC {
             if g.3 {
-                relative_policy(mut pool, mut sites, g.1 - check.STATIC)
+                relative_policy(mut pool, mut sites, g.1 - check.STATIC, g.2)
             }
         } else if g.0 != types.TASKS {
             ir.push(mut sites, g.1)
@@ -1135,13 +1284,17 @@ fn scoped_exec(
     ir.set_word_le(mut pool, 176, check.STATIC + binding)
     ir.set_word_le(mut pool, 184, 1u64)
     ir.fill(mut pool, 32, 0u8)
-    let encoded = policy_encoding(policy.profiles)
+    let (header, encoded) = if let Some(beneath) = view policy.beneath {
+        (b"\0install:", beneath_encoding(policy.profiles, beneath)?)
+    } else {
+        (b".", policy_encoding(policy.profiles))
+    }
     ir.put_bytes(mut pool, standalone.sha256_bytes(encoded))
     ir.put_bytes(mut pool, b"--hirsel-exec=")
     launch_view(mut pool, binding, request)
     ir.push(mut pool, 0)
     let base = list.len(pool)
-    ir.put_bytes(mut pool, b".")
+    ir.put_bytes(mut pool, header)
     ir.put_bytes(mut pool, policy.digest)
     policy_text(mut pool, helper)
     ir.put_bytes(mut pool, encoded)

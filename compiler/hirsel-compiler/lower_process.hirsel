@@ -12,7 +12,7 @@ fn verified_image(
     expected: ir.ValueId,
     plan: Option[ir.ValueId],
 ) -> ir.ValueId {
-    verified_file(mut l, image, expected, plan, "exec_image")
+    verified_file(mut l, image, expected, plan, None)
 }
 
 fn verified_file(
@@ -20,10 +20,10 @@ fn verified_file(
     image: ir.ValueId,
     expected: ir.ValueId,
     plan: Option[ir.ValueId],
-    operation: String,
+    root: Option[ir.ValueId],
 ) -> ir.ValueId {
     let header = scratch_words(mut l, 4)
-    let mapped = one(runtime(mut l, operation, [header, image], 1, false))
+    let mapped = map_image(mut l, header, image, root)
     let check_pin = block(mut l, 0)
     let join = block(mut l, 1)
     let zero = constant(mut l, 0)
@@ -61,36 +61,64 @@ fn verified_file(
     params_of(l, join)[0]
 }
 
+// Without a root the image is a descriptor. A zero root takes a host path.
+fn map_image(
+    mut l: Lower,
+    header: ir.ValueId,
+    image: ir.ValueId,
+    root: Option[ir.ValueId],
+) -> ir.ValueId {
+    if let Some(fd) = root {
+        one(runtime(mut l, "exec_policy", [header, image, fd], 1, false))
+    } else {
+        one(runtime(mut l, "exec_image", [header, image], 1, false))
+    }
+}
+
+type ImagePath = Fixed | Launched(ir.ValueId) | Beneath(ir.ValueId)
+
 // A policy profile maps its image once at launch for the access, target and
 // interpreter checks and the approval or refusal line. Inline rows only map it.
 fn approved_image(
     mut l: Lower,
     image: ir.ValueId,
     approval: ir.ValueId,
-    operation: String,
-    profile: Option[(ir.ValueId, Option[ir.ValueId])],
+    root: Option[ir.ValueId],
+    profile: Option[(ir.ValueId, ImagePath)],
 ) -> ir.ValueId {
     // List header, then st_mode with st_uid above it. Zero if fstat never ran.
     let header = scratch_words(mut l, 4)
     let zero = constant(mut l, 0)
     store_words(mut l, header, 0, [zero, zero, zero, zero])
-    let mapped = one(runtime(mut l, operation, [header, image], 1, false))
-    let Some((name, launch_path)) = profile else {
+    let mapped = map_image(mut l, header, image, root)
+    let Some((name, resolved)) = profile else {
         let _ = runtime(mut l, "exec_unmap", [header], 0, false)
         return mapped
     }
     let cleanup = block(mut l, 0)
     let outer = l.fail
     l.fail = Some(ir.BlockId(id: cleanup))
-    let prefix = if let Some(path) = launch_path {
+    let written = read_word(mut l, approval, 0)
+    let fixed = match resolved {
+        Fixed => true,
+        _ => false,
+    }
+    let prefix = if fixed {
+        written
+    } else {
         let buffer = one(runtime0(mut l, "list_new", 1, true))
         push_bytes_lit(mut l, buffer, b"exec: ")
         append(mut l, buffer, name, packed_list(1))
         push_bytes_lit(mut l, buffer, b": image ")
-        append(mut l, buffer, path, packed_list(1))
+        match resolved {
+            Launched(path) => append(mut l, buffer, path, packed_list(1)),
+            Beneath(path) => {
+                append(mut l, buffer, path, packed_list(1))
+                append(mut l, buffer, written, packed_list(1))
+            },
+            Fixed => {},
+        }
         buffer
-    } else {
-        read_word(mut l, approval, 0)
     }
     let stat = read_word(mut l, header, 3)
     let suffix = read_word(mut l, approval, 1)
@@ -103,7 +131,7 @@ fn approved_image(
         true,
     ))
     l.fail = outer
-    if option.is_some(launch_path) {
+    if !fixed {
         let _ = runtime1(mut l, "free_list", prefix, 0, false)
     }
     let live = l.cur
@@ -120,8 +148,8 @@ fn verify_profiles(
     mut l: Lower,
     profiles: ir.ValueId,
     report: bool,
-    paths: bool,
-    launch_path: Option[ir.ValueId],
+    root: Option[ir.ValueId],
+    resolved: ImagePath,
 ) -> ir.ValueId {
     let count = read_word(mut l, profiles, 1)
     let rows = read_word(mut l, profiles, 0)
@@ -144,16 +172,11 @@ fn verify_profiles(
     branch(mut l, fd, check_it, next)
     l.cur = Some(check_it)
     let profile = if report {
-        Some((read_word(mut l, fields[0], 0), launch_path))
+        Some((read_word(mut l, fields[0], 0), resolved))
     } else {
         None
     }
-    let operation = if paths {
-        "exec_policy"
-    } else {
-        "exec_image"
-    }
-    let valid = approved_image(mut l, fd, approval, operation, profile)
+    let valid = approved_image(mut l, fd, approval, root, profile)
     branch(mut l, valid, next, invalid)
     l.cur = Some(next)
     let stride = constant(mut l, 56)
@@ -1322,9 +1345,95 @@ fn launch_binding(
     store_words(mut l, selected, 0, fields)
     let table = local_slice(mut l, selected, count)
     let size = read_word(mut l, binding, 4)
-    let table_binding = scratch_words(mut l, 5)
-    store_words(mut l, table_binding, 3, [table, size])
+    let host = constant(mut l, 0)
+    let table_binding = scratch_words(mut l, 6)
+    store_words(mut l, table_binding, 3, [table, size, host])
     table_binding
+}
+
+// Startup refuses before main with the frozen line that names what failed.
+fn refuse_located(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    valid: ir.ValueId,
+    text: ir.ValueId,
+) {
+    let refused = block(mut l, 0)
+    let next = block(mut l, 0)
+    branch(mut l, valid, next, refused)
+    l.cur = Some(refused)
+    let fd = constant(mut l, 2)
+    let _ = runtime2(mut l, "write_bytes", text, fd, 2, false)
+    refuse_exec(m, c, mut l)
+    l.cur = Some(next)
+}
+
+fn refuse_exec(m: source.syntax.Module, c: check.Checked, mut l: Lower) {
+    if option.is_some(c.exec_helper) {
+        let _ = runtime0(mut l, "task_exec_refused", 0, false)
+        close(mut l, ir.Unreachable)
+    } else {
+        let error = constant(mut l, 1)
+        let status = constant(mut l, 103)
+        ret(m, c, mut l, [error, status])
+    }
+}
+
+// The policy and every recorded file lie beneath the directory that holds the
+// running image. Each opens there without following a link. The result holds
+// the directory's descriptor, or zero for a policy of host paths, and its path.
+fn located_policy(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    binding: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    let dot = read_word(mut l, binding, 6)
+    let zero = constant(mut l, 0)
+    let root = one(runtime2(mut l, "installed_dir_grant", dot, zero, 1, true))
+    let path = read_word(mut l, binding, 1)
+    let pin = read_word(mut l, binding, 2)
+    let policy_refusal = read_word(mut l, binding, 7)
+    let policy = verified_file(mut l, path, pin, None, Some(root))
+    refuse_located(m, c, mut l, policy, policy_refusal)
+    let files = read_word(mut l, binding, 8)
+    let rows = read_word(mut l, files, 0)
+    let count = read_word(mut l, files, 1)
+    let head = block(mut l, 2)
+    let body = block(mut l, 0)
+    let done = block(mut l, 0)
+    jump(mut l, head, [rows, count])
+    l.cur = Some(head)
+    let fields = params_of(l, head)
+    branch(mut l, fields[1], body, done)
+    l.cur = Some(body)
+    let file = read_word(mut l, fields[0], 0)
+    let expected = read_word(mut l, fields[0], 1)
+    let refusal = read_word(mut l, fields[0], 2)
+    let header = scratch_words(mut l, 4)
+    store_words(mut l, header, 0, [zero, zero, zero, zero])
+    let _ = map_image(mut l, header, file, Some(root))
+    let _ = runtime(mut l, "exec_unmap", [header], 0, false)
+    let mode = read_word(mut l, header, 3)
+    let writable = constant(mut l, 0x92)
+    let writers = wrap(mut l, ir.BitAnd, mode, writable)
+    let sealed = compare(mut l, ir.Eq, types.U64, writers, zero)
+    refuse_located(m, c, mut l, sealed, refusal)
+    let same = verified_file(mut l, file, expected, None, Some(root))
+    refuse_located(m, c, mut l, same, refusal)
+    let stride = constant(mut l, 24)
+    let step = constant(mut l, 1)
+    let row = wrap(mut l, ir.Add, fields[0], stride)
+    let left = wrap(mut l, ir.Sub, fields[1], step)
+    jump(mut l, head, [row, left])
+    l.cur = Some(done)
+    let base = one(runtime0(mut l, "list_new", 1, true))
+    let room = constant(mut l, 4097)
+    let _ = reserve(mut l, base, packed_list(1), room)
+    let named = one(runtime2(mut l, "exec_root", root, base, 1, false))
+    refuse_located(m, c, mut l, named, policy_refusal)
+    (root, base)
 }
 
 fn bind_exec(
@@ -1341,7 +1450,9 @@ fn bind_exec(
         static_addr(mut l, g.1 - check.STATIC)
     }
     let invalid = block(mut l, 0)
-    let mut launch_image: Option[ir.ValueId] = None
+    let mut resolved = Fixed
+    let mut root = constant(mut l, 0)
+    let mut located: Option[(ir.ValueId, ir.ValueId)] = None
     let profile = if g.3 {
         if approval {
             let argc = read_word(mut l, stack, 0)
@@ -1362,13 +1473,32 @@ fn bind_exec(
         if g.0 == native.LAUNCH_EXEC {
             let image = launch_path(mut l, stack, 3, invalid)
             let cwd = launch_path(mut l, stack, 4, invalid)
-            launch_image = Some(image)
+            resolved = Launched(image)
             let selected = launch_binding(mut l, binding, image, cwd)
             one(runtime(mut l, "exec_bind", [selected], 1, false))
+        } else if g.2 {
+            let (dir, base) = located_policy(m, c, mut l, binding)
+            located = Some((dir, base))
+            let movable = read_word(mut l, binding, 9)
+            let zero = root
+            root = select(mut l, movable, dir, zero)
+            let length = read_word(mut l, base, 1)
+            let shown = select(mut l, movable, length, zero)
+            store_words(mut l, base, 1, [shown])
+            resolved = Beneath(base)
+            let mut words = read_words(mut l, binding, 0, 5)
+            ir.push(mut words, root)
+            let rooted = scratch_words(mut l, 6)
+            store_words(mut l, rooted, 0, words)
+            if option.is_some(c.exec_helper) {
+                read_word(mut l, binding, 3)
+            } else {
+                one(runtime(mut l, "exec_bind", [rooted], 1, false))
+            }
         } else {
             let path = read_word(mut l, binding, 1)
             let pin = read_word(mut l, binding, 2)
-            let valid = verified_file(mut l, path, pin, None, "exec_policy")
+            let valid = verified_file(mut l, path, pin, None, Some(root))
             let bind = block(mut l, 0)
             branch(mut l, valid, bind, invalid)
             l.cur = Some(bind)
@@ -1385,18 +1515,20 @@ fn bind_exec(
     if !paths {
         let _ = runtime(mut l, "exec_init", [profile], 0, false)
     }
-    let valid = verify_profiles(mut l, profile, g.3, paths, launch_image)
+    let opened = if paths {
+        Some(root)
+    } else {
+        None
+    }
+    let valid = verify_profiles(mut l, profile, g.3, opened, resolved)
+    if let Some((dir, base)) = located {
+        let _ = runtime1(mut l, "free_list", base, 0, false)
+        let _ = runtime1(mut l, "file_close", dir, 0, false)
+    }
     let allowed = block(mut l, 0)
     branch(mut l, valid, allowed, invalid)
     l.cur = Some(invalid)
-    if paths {
-        let _ = runtime0(mut l, "task_exec_refused", 0, false)
-        close(mut l, ir.Unreachable)
-    } else {
-        let error = constant(mut l, 1)
-        let status = constant(mut l, 103)
-        ret(m, c, mut l, [error, status])
-    }
+    refuse_exec(m, c, mut l)
     l.cur = Some(allowed)
     profile
 }

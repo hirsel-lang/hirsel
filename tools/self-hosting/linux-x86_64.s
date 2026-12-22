@@ -4747,11 +4747,20 @@
 .section .text.exec_policy,"ax"
     push rbp
     mov rbp, rsp
-    sub rsp, 144
+    sub rsp, 176
     mov rbx, rdi
+    mov QWORD PTR [rbp-24], 0xa0900
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], 0
     mov rdi, -100
-    mov edx, 0xa0900
-    mov eax, 257
+    test rdx, rdx
+    jz .Lpolicy_open
+    mov rdi, rdx
+    mov QWORD PTR [rbp-8], 12         # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+.Lpolicy_open:
+    lea rdx, [rbp-24]
+    mov r10d, 24
+    mov eax, 437
     syscall
     test rax, rax
     js .Lpolicy_failed
@@ -4762,12 +4771,12 @@
     syscall
     test rax, rax
     js .Lpolicy_close
-    mov rdx, [rbp-120]
+    mov rdx, [rbp-152]
     mov [rbx+24], rdx
     and edx, 0xf000
     cmp edx, 0x8000
     jne .Lpolicy_close
-    mov rsi, [rbp-96]
+    mov rsi, [rbp-128]
     xor edi, edi
     mov edx, 1
     mov r10d, 2
@@ -4793,8 +4802,75 @@
     leave
     finish
 
+# exec_root(dir, list) writes the directory's path and a slash into a list
+# with room for 4097 bytes. It returns zero when the path is unavailable.
+.section .text.exec_root,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 64
+    mov r8, rsi
+    mov r9, [rsi]
+    mov rax, rdi
+    lea rsi, [rbp-8]
+    xor edx, edx
+    mov [rsi], dl
+    mov ecx, 10
+.Lexec_root_digits:
+    xor edx, edx
+    div rcx
+    add edx, 48
+    sub rsi, 1
+    mov [rsi], dl
+    test rax, rax
+    jnz .Lexec_root_digits
+    sub rsi, 14
+    movabs rax, 0x65732f636f72702f    # "/proc/se"
+    mov [rsi], rax
+    movabs rax, 0x2f64662f666c6573    # "self/fd/"
+    mov [rsi+6], rax
+    mov rdi, -100
+    mov rdx, r9
+    mov r10d, 4096
+    mov eax, 267
+    syscall
+    test rax, rax
+    jle .Lexec_root_failed
+    mov ecx, 4096
+    cmp rax, rcx
+    jae .Lexec_root_failed
+    movzx ecx, BYTE PTR [r9]
+    cmp ecx, 47
+    jne .Lexec_root_failed
+    mov rsi, r9
+    add rsi, rax
+    sub rsi, 1
+    movzx ecx, BYTE PTR [rsi]
+    cmp ecx, 47
+    je .Lexec_root_done
+    mov ecx, 47
+    mov [rsi+1], cl
+    add rax, 1
+.Lexec_root_done:
+    mov [r8+8], rax
+    mov eax, 1
+    leave
+    finish
+.Lexec_root_failed:
+    xor eax, eax
+    leave
+    finish
+
 # Replace each selected path by a private descriptor in a read-only
 # copy of the profile table. The scheduler may already own low descriptors.
+.macro bind_open
+    mov [rbp-40], r10
+    mov rdi, [rbp-32]
+    lea rdx, [rbp-64]
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    mov r10, [rbp-40]
+.endm
 .section .text.exec_bind,"ax"
     push rbp
     mov rbp, rsp
@@ -4802,6 +4878,15 @@
     mov rbx, [rdi+24]
     mov rsi, [rdi+32]
     mov [rbp-8], rsi
+    mov rax, [rdi+40]
+    mov QWORD PTR [rbp-32], -100
+    mov QWORD PTR [rbp-56], 0
+    mov QWORD PTR [rbp-48], 0
+    test rax, rax
+    jz .Lbind_map
+    mov [rbp-32], rax
+    mov QWORD PTR [rbp-48], 12        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+.Lbind_map:
     xor edi, edi
     mov edx, 3
     mov r10d, 0x22
@@ -4825,10 +4910,8 @@
     mov rax, [rbx]
     mov [r9], rax
     mov rsi, [rbx+8]
-    mov rdi, -100
-    mov edx, 0xa0900
-    mov eax, 257
-    syscall
+    mov QWORD PTR [rbp-64], 0xa0900
+    bind_open
     cmp rax, 3
     jl .Lbind_error
     mov [r9+8], rax
@@ -4852,10 +4935,8 @@
     mov rsi, [rax+8]
     add rax, 16
     mov [rbp-24], rax
-    mov rdi, -100
-    mov edx, 0x290000
-    mov eax, 257
-    syscall
+    mov QWORD PTR [rbp-64], 0x290000
+    bind_open
     cmp rax, 3
     jl .Lbind_error
     mov [r10+8], rax

@@ -345,3 +345,146 @@ fn hirsel_run_binds_the_grants_its_command_line_names(root: Dir, x: Exec) waits 
         cli.contains("stderr", ran.err, err)
     }
 }
+
+const MOVED: String =
+    #|pub fn main(e: Exec, out: Stdout) -> Result[(), Exit] waits {
+    #|    let _ = stdout.write(out, "started\n")
+    #|    let words: List[Bytes] = [clone(string.as_bytes("hello"))]
+    #|    let launch = Launch(program: "say", args: take words, env: [], dir: "work", path: "",
+    #|        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard))
+    #|    let Ok(Spawned(take child, _, Some(take pipe), _)) = exec.spawn(e, launch) else {
+    #|        return Error(Exit(status: 1))
+    #|    }
+    #|    let mut proc = take child
+    #|    let mut input = take pipe
+    #|    let mut line: Bytes = list.with_capacity(64)
+    #|    let _ = result.unwrap(host.recv_bounded(mut input, mut line, 64, Never))
+    #|    let _ = stdout.write(out, option.unwrap(string.view_utf8(line)))
+    #|    let _ = exec.wait(mut proc, Never)
+    #|    Ok(())
+    #|}
+    #|
+
+fn shell(s: cli.Site, line: String) -> cli.Ran waits {
+    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(line))]
+    cli.finish(line, cli.start_words(s, "shell", take words))
+}
+
+fn build_with(s: cli.Site, output: String, grant: String) -> cli.Ran waits {
+    let mut words: List[Bytes] = []
+    for word in [
+        "build",
+        "app",
+        "-o",
+        clone(output),
+        "--package-store",
+        "packages",
+        "--grant",
+        "Stdout",
+        "--grant",
+        clone(grant),
+    ] {
+        list.push(mut words, clone(string.as_bytes(word)))
+    }
+    cli.finish("build \(grant)", cli.start_words(s, "hirsel", take words))
+}
+
+/// The program is started from `/`, so only its own location can lead it to its policy.
+@test
+fn a_moved_program_finds_its_exec_policy_and_checks_what_the_install_record_names(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "moved_exec")
+    let base = "\(cli.root_path(root))/moved_exec"
+    let package =
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: []"
+    cli.put(s, "app/hirsel.hdata", "\(package))\n")
+    cli.put(s, "app/main.hirsel", MOVED)
+    cli.put(
+        s,
+        "declared/hirsel.hdata", "\(package), program: Some(Program(grants: Some([InstalledExec(policy: \"share/kit/exec.hdata\", profiles: [\"say\"]), Stdout]))))\n",
+    )
+    cli.put(s, "declared/main.hirsel", MOVED)
+    cli.put(s, "share/kit/data/value", "recorded\n")
+    let made = shell(
+        s,
+        "mkdir share/kit/bin && cp /bin/echo share/kit/bin/echo && chmod 555 share/kit/bin/echo && chmod 444 share/kit/data/value",
+    )
+    cli.same("prepare", "\(made.status)\(made.err)", "0")
+    let image = std.sha256.hex(cli.get_bytes(s, "share/kit/bin/echo"))
+    let value = std.sha256.hex(cli.get_bytes(s, "share/kit/data/value"))
+    let profile = "argv0: \"echo\", args: [[Rest]], env: []"
+    cli.put(
+        s,
+        "share/kit/exec.hdata", "exec_v1.Policy(install: Some(Install(target: \"x86_64-unknown-linux-gnu\", files: [(\"bin/echo\", \"\(image)\"), (\"data/value\", \"\(value)\")])), profiles: [(\"say\", Profile(image: \"bin/echo\", \(profile), dirs: [(\"work\", \"data\")], installed: true))])\n",
+    )
+    cli.put(
+        s,
+        "share/kit/host.hdata", "exec_v1.Policy(profiles: [(\"say\", Profile(image: \"/bin/echo\", \(profile), dirs: [(\"work\", \"/\")]))])\n",
+    )
+    let _ = cli.pass(s, "lock app")
+    let _ = cli.pass(s, "lock declared")
+    let _ = cli.pass(s, "build declared -o kit-declared")
+    for name in ["exec", "host"] {
+        let built = build_with(s, "kit-\(name)", "InstalledExec=share/kit/\(name).hdata say")
+        cli.same("build \(name)", "\(built.status)\(built.err)", "0")
+    }
+    for path in [".", "../moved_exec/share/kit/exec.hdata", "\(base)/share/kit/exec.hdata"] {
+        let built = build_with(s, "refused", "InstalledExec=\(path) say")
+        cli.same(
+            path, "\(built.status) \(built.err)",
+            "1 hirsel: invalid installed Exec policy path\n",
+        )
+        cli.absent(s, "refused")
+    }
+    let gone = shell(s, "mkdir away && mv share kit-* away/")
+    cli.same("move", "\(gone.status)\(gone.err)", "0")
+    for (
+        program,
+        policy,
+        shown,
+    ) in [
+        ("kit-exec", "exec", "\(base)/away/share/kit/bin/echo"),
+        ("kit-declared", "exec", "\(base)/away/share/kit/bin/echo"),
+        ("kit-host", "host", "/bin/echo"),
+    ] {
+        let ran = shell(
+            s, "cd / && exec \(base)/away/\(program) '--hirsel-exec=share/kit/\(policy).hdata say'",
+        )
+        cli.same("\(program) exit", "\(ran.status)", "0")
+        cli.same("\(program) stdout", ran.out, "started\nhello\n")
+        let Some((line, _)) = string.split_once(ran.err, ", interpreter ") else {
+            fail("no approval line: \(ran.err)")
+        }
+        cli.same("\(program) approval", line, "exec: say: image \(shown)")
+    }
+    let policy =
+        "policy `share/kit/exec.hdata` is missing, linked or changed beneath the installation root"
+    let member = "installed file `data/value` is missing, linked, writable or changed"
+    for (
+        name,
+        change,
+        reason,
+    ) in [
+        ("policy_changed", "echo >> exec.hdata", clone(policy)),
+        ("policy_missing", "rm exec.hdata", clone(policy)),
+        ("policy_linked", "mv exec.hdata real && ln -s real exec.hdata", clone(policy)),
+        ("parent_linked", "cd .. && mv kit real && ln -s real kit", clone(policy)),
+        (
+            "file_changed",
+            "chmod 644 data/value && echo more >> data/value && chmod 444 data/value",
+            clone(member),
+        ),
+        ("file_missing", "rm -f data/value", clone(member)),
+        ("file_linked", "mv data/value real && ln -s ../real data/value", clone(member)),
+        ("file_writable", "chmod 644 data/value", clone(member)),
+    ] {
+        let ran = shell(
+            s, "cp -a away \(name) && (cd \(name)/share/kit && \(change)) && cd / && exec \(base)/\(name)/kit-exec '--hirsel-exec=share/kit/exec.hdata say'",
+        )
+        cli.same("\(name) exit", "\(ran.status)", "103")
+        cli.same("\(name) stdout", ran.out, "")
+        cli.same("\(name) stderr", ran.err, "not started: Exec[say] \(reason)\n")
+    }
+}
