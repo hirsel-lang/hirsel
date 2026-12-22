@@ -8,6 +8,8 @@ const SIM_DRIFT_PPM: u64 = 200
 
 const SCALE_PROVIDER: u64 = 0
 
+pub const SM1_ROW_CAP: u64 = 256
+
 pub type SimConfig: send {
     hosts: u64,
     places: u64,
@@ -56,6 +58,9 @@ pub type SimReport: codec + key + send {
     dir_drift_refusals: u64,
     dir_pause_expirations: u64,
     place_steps: u64,
+    trace_seed: u64,
+    sm1_attempted: u64,
+    sm1_truncated: u64,
     sm1_rows: u64,
     sm1_ndjson_bytes: u64,
     sm1_itf_bytes: u64,
@@ -533,6 +538,12 @@ fn sm1_snap(p: SimPlace) -> ScaleSm1State {
     )
 }
 
+type Sm1Count {
+    attempted: u64,
+    rows: u64
+}
+
+// Count every transition, including those the sample or the row cap omits.
 fn record_sm1(
     mut capture: Option[
         std.sim.trace.Tape[ScaleSm1Event, fleet_kernel.move_kernel.Action, ScaleSm1State],
@@ -540,13 +551,21 @@ fn record_sm1(
     ev: ScaleSm1Event,
     acts: List[fleet_kernel.move_kernel.Action],
     p: SimPlace,
-    mut count: u64,
+    sampled: bool,
+    mut count: Sm1Count,
 ) {
-    if count >= 256u64 {
-        return
+    count.attempted += 1
+    if sampled && count.rows < SM1_ROW_CAP {
+        result.unwrap(std.sim.trace.record(mut capture, ev, acts, sm1_snap(p)))
+        count.rows += 1
     }
-    result.unwrap(std.sim.trace.record(mut capture, ev, acts, sm1_snap(p)))
-    count += 1u64
+}
+
+/// Identifies the whole script in SM1 traces. Replay from the report's `script`.
+pub fn trace_seed(script: std.sim.world.Script) -> u64 {
+    let mut text = string.new()
+    std.sim.world.show_script(script, mut text)
+    inline.word_le(std.sha256.hash(string.as_bytes(text)), 0)
 }
 
 type PlaceChecks {
@@ -707,10 +726,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
     let isolated_zone = std.sim.world.pick(mut plan, order.min(zones, cfg.hosts - zones))
     let mut script_text = string.new()
     std.sim.world.show_script(cfg.script, mut script_text)
-    let trace_seed = match cfg.script.tail {
-        Some(seed) => seed,
-        None => 0u64,
-    }
+    let seed = trace_seed(cfg.script)
     let mut clocks = std.sim.world.clocks(mut world)
     let (idx_ctrl1, clk_ctrl1) = std.sim.world.drifting(mut clocks, 0, 0, 50)
     let (_, clk_ctrl2) = std.sim.world.drifting(mut clocks, 0, 0, -50)
@@ -819,8 +835,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
     let mut msg_q: std.sim.message.Queue[SimWire] = std.sim.message.new()
     let mut capture: Option[
         std.sim.trace.Tape[ScaleSm1Event, fleet_kernel.move_kernel.Action, ScaleSm1State],
-    ] = Some(result.unwrap(std.sim.trace.start(trace_seed)))
-    let mut sm1_count: u64 = 0u64
+    ] = Some(result.unwrap(std.sim.trace.start(seed)))
+    let mut sm1 = Sm1Count(attempted: 0, rows: 0)
     let no_acts: List[fleet_kernel.move_kernel.Action] = list.new()
     let mut moves_completed: u64 = 0u64
     let mut stale_races_blocked: u64 = 0u64
@@ -945,7 +961,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             EvMoveAuth(places[p_idx].place_id, target_b),
             acts1,
             places[p_idx],
-            mut sm1_count,
+            true,
+            mut sm1,
         )
         std.sim.message.send(
             mut msg_q,
@@ -988,7 +1005,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             EvRecoveryAuth(places[p_idx].place_id, target_c),
             acts2,
             places[p_idx],
-            mut sm1_count,
+            true,
+            mut sm1,
         )
         let head_c = result.unwrap(step_cas(mut places[p_idx], auth_c, mut checks))
         record_sm1(
@@ -996,7 +1014,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             EvCasWon(places[p_idx].place_id, head_c.pair.epoch),
             no_acts,
             places[p_idx],
-            mut sm1_count,
+            true,
+            mut sm1,
         )
         let _ = step_place(
             mut places[p_idx],
@@ -1014,7 +1033,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             EvSettle(places[p_idx].place_id),
             acts4,
             places[p_idx],
-            mut sm1_count,
+            true,
+            mut sm1,
         )
         lost_h_settled += 1u64
         moves_completed += 1u64
@@ -1032,7 +1052,8 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
                 EvCasSuperseded(places[bp].place_id, b_cmd.attempt.lo),
                 no_acts,
                 places[bp],
-                mut sm1_count,
+                true,
+                mut sm1,
             )
         } else {
             fail("scale_sim VIOLATION: delayed held A->B move stole newer epoch from C")
@@ -1076,15 +1097,14 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
         let inc = places[idx].state.incumbent_node
         let head = places[idx].reg.head
         let acts_t = step_place(mut places[idx], ControllerTakeover(2u64, inc, head), mut checks)
-        if idx < 4u64 {
-            record_sm1(
-                mut capture,
-                EvControllerKill(places[idx].place_id),
-                acts_t,
-                places[idx],
-                mut sm1_count,
-            )
-        }
+        record_sm1(
+            mut capture,
+            EvControllerKill(places[idx].place_id),
+            acts_t,
+            places[idx],
+            idx < 4,
+            mut sm1,
+        )
     }
     for idx in 0 .. cfg.places {
         if idx % 2 == 0 {
@@ -1140,9 +1160,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
     }
     for idx in 0 .. cfg.places {
         let acts_f = step_place(mut places[idx], DisruptionFreeze(trip.trip != None), mut checks)
-        if idx == 0 {
-            record_sm1(mut capture, EvZoneFreeze(true), acts_f, places[idx], mut sm1_count)
-        }
+        record_sm1(mut capture, EvZoneFreeze(true), acts_f, places[idx], idx == 0, mut sm1)
         if idx < 32u64 {
             let inc = places[idx].state.incumbent_node
             let tgt = pick_healthy_target(mut plan, hosts, inc, inc)
@@ -1194,9 +1212,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
     assert(healed.trip == None && healed.healthy_windows == 2)
     for idx in 0 .. cfg.places {
         let acts_u = step_place(mut places[idx], DisruptionFreeze(healed.trip != None), mut checks)
-        if idx == 0 {
-            record_sm1(mut capture, EvZoneFreeze(false), acts_u, places[idx], mut sm1_count)
-        }
+        record_sm1(mut capture, EvZoneFreeze(false), acts_u, places[idx], idx == 0, mut sm1)
     }
     host.sleep_until(clk_world, 1050 * NS_PER_MS)
     let chal_send = std.clock.boot_ns(clk_challenger)
@@ -1361,15 +1377,14 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
                 || list.len(places[p_idx].state.open_permits) != 0 {
                 fail("scale_sim: steady-state move failed to converge")
             }
-            if round == 0 && p_idx < 8u64 {
-                record_sm1(
-                    mut capture,
-                    EvSettle(places[p_idx].place_id),
-                    acts_s,
-                    places[p_idx],
-                    mut sm1_count,
-                )
-            }
+            record_sm1(
+                mut capture,
+                EvSettle(places[p_idx].place_id),
+                acts_s,
+                places[p_idx],
+                round == 0 && p_idx < 8,
+                mut sm1,
+            )
             moves_completed += 1u64
         }
     }
@@ -1433,7 +1448,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
                 let Ok(seed_v) = std.json.u64_field(doc, "seed") else {
                     fail("scale_sim SM1 NDJSON missing or invalid /seed")
                 }
-                if seed_v != trace_seed {
+                if seed_v != seed {
                     fail("scale_sim SM1 NDJSON seed mismatch")
                 }
                 let Ok(idx_v) = std.json.u64_field(doc, "index") else {
@@ -1446,7 +1461,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             lines += 1u64
         },
     )
-    if lines == 0 || lines != sm1_count {
+    if lines == 0 || lines != sm1.rows {
         fail("scale_sim SM1 NDJSON row count mismatch")
     }
     region r_itf {
@@ -1459,7 +1474,7 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
             fail("scale_sim SM1 ITF missing /#meta/seed/#bigint")
         }
         let mut expected_seed: String = ""
-        string.push(mut expected_seed, "\(trace_seed)")
+        string.push(mut expected_seed, "\(seed)")
         if seed_s != expected_seed {
             fail("scale_sim SM1 ITF seed mismatch")
         }
@@ -1487,6 +1502,9 @@ pub fn run_scale_sim(cfg: SimConfig, tasks: Tasks) -> Result[SimReport, String] 
         dir_drift_refusals: dir_drift_refusals,
         dir_pause_expirations: dir_pause_expirations,
         place_steps: checks.steps,
+        trace_seed: seed,
+        sm1_attempted: sm1.attempted,
+        sm1_truncated: sm1.attempted - lines,
         sm1_rows: lines,
         sm1_ndjson_bytes: list.len(string.as_bytes(ndjson)),
         sm1_itf_bytes: list.len(string.as_bytes(itf)),
