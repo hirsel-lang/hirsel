@@ -21,9 +21,9 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
 "$h" run tools/tests/secrets-gate --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
-  render redactor streams delivery grant grant_run grant_empty grant_verify record_refused manifest_unbound \
-  runner_rights runner_edge runner_checkpoint runner_journal wrap_only sign_only ticket_only rules \
-  redactor_type terminal control_dns
+  render redactor streams delivery grant grant_run grant_empty grant_verify grant_file_uses \
+  record_refused manifest_unbound runner_rights runner_edge runner_checkpoint runner_journal \
+  wrap_only sign_only ticket_only rules failure_detail redactor_type terminal control_dns
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
@@ -69,6 +69,7 @@ Nightly runs these:
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the secret's file stops the launch. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
+| `grant_file_uses` | P-256, RSA and ML-DSA-65 keys granted from files sign, each under its own `sign(...)` use. OpenSSL makes the first two keys and checks the RSA signature. A value granted for `redact(11)` is hidden in a stream, and one byte more refuses the start. |
 | `record_refused` | `hirsel run --record` with a `Secret` grant exits 75 before it reads the secret, enters `main` or touches the tape: a missing secret file gives the same refusal, and an existing tape keeps its bytes. `--set build.recording=true` exits 2 and builds nothing. A program built without recording makes no tape when `HIRSEL_RECORD` is set. |
 | `runner_rights` | `runner.secret_rights()`, `dns_right`, `dns_cred` and `bucket_cred` give a program exactly the keys and Creds its launcher passed, each for its own use. A repeated label, another policy, a wrong set or number, a short or truncated descriptor and one meant for another process refuse the start. |
 | `runner_edge` | A supervised TLS front serves a certificate whose key was wrapped under the launcher's KEK. Without the KEK, or with other bytes or another generation, it serves no certificate. |
@@ -83,7 +84,7 @@ Nightly runs these:
 | `terminal` | `stdin.read_secret` reads one hidden line from a terminal into a usable key, and answers `NotTerminal` for other input. |
 
 The installed command does not serve these yet. The list is from a run of every check on a compiler
-built from `680eae5712`. Move a check into the nightly step when it passes.
+built from `a3512c4465`, where both still fail. Move a check into the nightly step when it passes.
 
 | check | waits for |
 |---|---|
