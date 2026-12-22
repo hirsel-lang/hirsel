@@ -26,7 +26,9 @@ pub type Metric: key = Cycles | Wall
 /// bundle's `inputs`. `copy` names a directory each run gets a fresh copy of, and `then` a
 /// program the timed command leaves behind whose output is the one checked. `before` is a first
 /// call of `exe` that is not timed, and `edit` a directory written over the copy after it, so a
-/// case can time a build that follows an edit.
+/// case can time a build that follows an edit. `jobs` is how many jobs `exe` may run when it is
+/// a compiler. With `report` the command prints a `hirsel --json` response, whose work and any
+/// `--report-phases` times are compared too; without `then` its diagnostics are the output checked.
 pub type Case: key {
     name: String,
     exe: String,
@@ -38,16 +40,19 @@ pub type Case: key {
     then: Option[String],
     want: String,
     metric: Metric,
+    jobs: u64,
+    report: bool,
     limit_s: u64
 }
 
 /// The first arm is the common parent. `library_change` admits arms whose source roots differ.
-/// `owner` is who runs an inconclusive comparison again.
+/// `owner` is who runs an inconclusive comparison again. `seed` fixes every round's order.
 pub type Plan: key {
     id: String,
     owner: Option[String],
     cpus: String,
     rounds: u64,
+    seed: u64,
     budget_s: u64,
     library_change: bool,
     arms: List[Arm],
@@ -105,6 +110,13 @@ fn number(j: std.json.Json, k: String, lo: u64, hi: u64) -> Result[u64, String] 
             Error("\(k) must be \(lo) to \(hi)")
         },
         _ => Error("\(k) is missing or not a whole number"),
+    }
+}
+
+fn number_or(j: std.json.Json, k: String, lo: u64, hi: u64, usual: u64) -> Result[u64, String] {
+    match std.json.opt_u64_field(j, k) {
+        Ok(None) => Ok(usual),
+        _ => number(j, k, lo, hi),
     }
 }
 
@@ -168,6 +180,10 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
     if edit != None && list.is_empty(before) {
         return Error("case \(name): edit needs a before command to follow")
     }
+    let report = match std.json.opt_bool_field(j, "report") {
+        Ok(b) => option.unwrap_or(b, false),
+        Error(_) => return Error("case \(name): report is not true or false"),
+    }
     Ok(Case(
         name: name,
         exe: exe,
@@ -179,6 +195,8 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         then: path_or_none(j, "then")?,
         want: want,
         metric: metric,
+        jobs: number_or(j, "jobs", 1u64, 64u64, 2u64)?,
+        report: report,
         limit_s: number(j, "limit_s", 1u64, 600u64)?,
     ))
 }
@@ -265,6 +283,7 @@ pub fn plan_of(raw: String) -> Result[Plan, String] {
                 cpus
             },
             rounds: number(doc, "rounds", 1u64, ROUNDS_MAX)?,
+            seed: number_or(doc, "seed", 0u64, 4294967295u64, 1u64)?,
             budget_s: number(doc, "budget_s", 120u64, BUDGET_MAX_S)?,
             library_change: library_change,
             arms: arms,
@@ -275,33 +294,52 @@ pub fn plan_of(raw: String) -> Result[Plan, String] {
 
 // ---- schedule -----------------------------------------------------------------------------
 
-/// The arm indexes of one timed block: a parent run before, between and after the variants,
-/// whose order rotates and reverses from round to round.
-pub fn block(round: u64, variants: u64) -> List[u64] {
-    let mut out: List[u64] = [0u64]
-    for k in 0u64 .. variants {
-        let slot = if round % 2u64 == 0u64 {
-            k
-        } else {
-            variants - 1u64 - k
+/// 0 to n in the order `seed` gives them in one round.
+fn shuffled(seed: u64, round: u64, what: String, n: u64) -> List[u64] {
+    let mut keys: List[String] = list.new()
+    for i in 0u64 .. n {
+        list.push(mut keys, std.sha256.hex(string.as_bytes("\(seed)/\(round)/\(what)/\(i)")))
+    }
+    let mut sorted = clone(keys)
+    list.sort_ordered(mut sorted)
+    let mut out: List[u64] = list.new()
+    for k in sorted {
+        for i in 0u64 .. n {
+            if keys[i] == k {
+                list.push(mut out, i)
+            }
         }
-        list.push(mut out, 1u64 + (slot + round / 2u64) % variants)
+    }
+    out
+}
+
+/// The arm indexes of one timed block: a parent run before, between and after the variants,
+/// whose order every round draws anew.
+pub fn block(seed: u64, round: u64, variants: u64) -> List[u64] {
+    let mut out: List[u64] = [0u64]
+    for k in shuffled(seed, round, "arm", variants) {
+        list.push(mut out, 1u64 + k)
         list.push(mut out, 0u64)
     }
     out
 }
 
-/// Round 0 warms every arm once and reads its peak memory; it is never timed.
+/// Round 0 warms every arm once; it is never timed.
 fn arms_in(p: Plan, round: u64) -> List[u64] {
     let variants = list.len(p.arms) - 1u64
     if round > 0u64 {
-        return block(round, variants)
+        return block(p.seed, round, variants)
     }
     let mut out: List[u64] = list.new()
     for a in 0u64 .. variants + 1u64 {
         list.push(mut out, a)
     }
     out
+}
+
+/// The order of the cases in a round.
+pub fn cases_in(p: Plan, round: u64) -> List[u64] {
+    shuffled(p.seed, round, "case", list.len(p.cases))
 }
 
 fn quoted(s: String) -> String {
@@ -332,7 +370,8 @@ fn command(c: Case, words: List[String]) -> String {
 pub fn script(p: Plan) -> String {
     let mut out = string.new()
     for round in 0u64 .. p.rounds + 1u64 {
-        for c in p.cases {
+        for ci in cases_in(p, round) {
+            let c = p.cases[ci]
             string.push(mut out, "block \(round) \(c.name)\n")
             for a in arms_in(p, round) {
                 let warm = if round == 0u64 {
@@ -359,8 +398,13 @@ pub fn script(p: Plan) -> String {
                     }
                     string.push(mut out, "before \(edit) \(command(c, c.before))\n")
                 }
+                let report = if c.report {
+                    "report"
+                } else {
+                    "-"
+                }
                 string.push(
-                    mut out, "run \(p.arms[a].name) \(warm) \(p.cpus) \(c.limit_s) \(input) \(then) \(copied) \(command(c, c.args))\n",
+                    mut out, "run \(p.arms[a].name) \(warm) \(p.cpus) \(c.jobs) \(c.limit_s) \(input) \(then) \(copied) \(report) \(command(c, c.args))\n",
                 )
             }
             string.push(mut out, "endblock\n")
@@ -373,10 +417,14 @@ pub fn script(p: Plan) -> String {
 
 pub type Run: key {
     arm: u64,
-    rss_kib: u64,
+    /// The peak memory of the run's whole process tree.
+    peak_bytes: u64,
     instructions: u64,
     cycles: u64,
-    wall_ns: u64
+    wall_ns: u64,
+    /// What a `report` case's compiler said of its phases, in nanoseconds, and of its work.
+    phases: List[(String, u64)],
+    work: List[(String, u64)]
 }
 
 pub type Block: key {
@@ -461,6 +509,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
     let mut finished = false
     let mut rows: List[List[String]] = list.new()
     let mut counts: Map[String, String] = map.new()
+    let mut reports: Map[String, String] = map.new()
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(raw, at) {
         at = next
@@ -488,6 +537,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                 string.push(mut all, "\(f[2])\n")
                 map.insert(mut counts, clone(f[1]), take all)
             },
+            "report" if n == 3u64 => map.insert(mut reports, clone(f[1]), clone(f[2])),
             "stderr" if n >= 3u64 => {
                 failure = clone(f[2])
             },
@@ -527,7 +577,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
     }
     let mut seq = 0u64
     for round in 0u64 .. p.rounds + 1u64 {
-        for ci in 0u64 .. list.len(p.cases) {
+        for ci in cases_in(p, round) {
             let c = p.cases[ci]
             let order = arms_in(p, round)
             if seq == list.len(rows) && w.stopped {
@@ -557,18 +607,32 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                 }
                 let mut r = Run(
                     arm: a,
-                    rss_kib: whole(f[9], "a peak RSS")?,
+                    peak_bytes: whole(f[9], "a peak memory")?,
                     instructions: 0u64,
                     cycles: 0u64,
                     wall_ns: 0u64,
+                    phases: list.new(),
+                    work: list.new(),
                 )
+                if r.peak_bytes == 0u64 {
+                    return Error(Missing("\(here) has no peak memory"))
+                }
                 if round > 0u64 {
                     let text = option.unwrap_or(map.remove(mut counts, f[1]), string.new())
                     measured(mut r, text, here)?
-                } else if r.rss_kib == 0u64 {
-                    return Error(Missing("\(here) has no peak RSS"))
                 }
-                list.push(mut b.runs, r)
+                if c.report {
+                    let Some(said) = map.remove(mut reports, f[1]) else {
+                        return Error(Missing("\(here) has no compiler report"))
+                    }
+                    if list.contains(c.args, "--report-phases") {
+                        r
+                            .phases = compile.reported_phases(said)
+                            ?=> |why| Missing("\(here): \(why)")
+                    }
+                    r.work = compile.reported_work(said)
+                }
+                list.push(mut b.runs, take r)
                 seq += 1u64
             }
             list.push(mut w.blocks, take b)
@@ -614,10 +678,6 @@ pub fn built_of(arm: u64, exe: String, response: String) -> Result[Built, String
         }
         let Some(plan) = std.json.field(native, "plan") else {
             return Error(string.from("build response has no native plan"))
-        }
-        let profile = text(plan, "profile")?
-        if profile != "release" {
-            return Error("the build profile is \(profile), not release")
         }
         let mut joined = string.new()
         for k in ["profile", "codegen", "target", "abi", "linker", "runtime"] {
@@ -718,7 +778,13 @@ pub type Effect {
     instructions: f64,
     cycles: f64,
     wall: f64,
-    rss_kib: (u64, u64),
+    memory: f64,
+    /// The median peak memory of the parent's runs and of the variant's.
+    peak_bytes: (u64, u64),
+    /// Each phase both arms' compilers timed in every round.
+    phases: List[(String, f64)],
+    /// The parent's and the variant's count of each kind of work, from their last runs.
+    work: List[(String, u64, u64)],
     size: (u64, u64),
     /// None when either size is unknown.
     code: Option[(u64, u64)]
@@ -826,6 +892,89 @@ fn instructions_of(r: Run) -> f64 {
     ln_of(r.instructions)
 }
 
+fn memory_of(r: Run) -> f64 {
+    ln_of(r.peak_bytes)
+}
+
+fn said(xs: List[(String, u64)], name: String) -> Option[u64] {
+    for (known, n) in xs {
+        if known == name {
+            return Some(n)
+        }
+    }
+    None
+}
+
+/// The variant's median change in every phase that it and the parents beside it all timed.
+fn phase_changes(w: Window, ci: u64, variant: u64) -> List[(String, f64)] {
+    let mut out: List[(String, f64)] = list.new()
+    for name in compile.phases() {
+        let mut deltas: List[f64] = list.new()
+        for b in w.blocks {
+            if b.case != ci || b.round == 0u64 {
+                continue
+            }
+            for i in 0u64 .. list.len(b.runs) {
+                if b.runs[i].arm != variant {
+                    continue
+                }
+                if let (
+                    Some(before),
+                    Some(at),
+                    Some(after),
+                ) = (
+                    said(b.runs[i - 1u64].phases, name),
+                    said(b.runs[i].phases, name),
+                    said(b.runs[i + 1u64].phases, name),
+                ) {
+                    if before > 0u64 && at > 0u64 && after > 0u64 {
+                        list.push(mut deltas, ln_of(at) - (ln_of(before) + ln_of(after)) / 2.0)
+                    }
+                }
+            }
+        }
+        if !list.is_empty(deltas) {
+            list.push(mut out, (clone(name), mid(deltas)))
+        }
+    }
+    out
+}
+
+fn last_work(w: Window, ci: u64, arm: u64) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    for b in w.blocks {
+        if b.case != ci {
+            continue
+        }
+        for r in b.runs {
+            if r.arm == arm {
+                out = clone(r.work)
+            }
+        }
+    }
+    out
+}
+
+fn median_peak(w: Window, ci: u64, arm: u64) -> u64 {
+    let mut xs: List[u64] = list.new()
+    for b in w.blocks {
+        if b.case != ci {
+            continue
+        }
+        for r in b.runs {
+            if r.arm == arm {
+                list.push(mut xs, r.peak_bytes)
+            }
+        }
+    }
+    list.sort_ordered(mut xs)
+    if list.is_empty(xs) {
+        0u64
+    } else {
+        xs[list.len(xs) / 2u64]
+    }
+}
+
 /// What the parent did to itself in one case: the change within each block, and its median
 /// in the second half of the window over the first.
 fn parent_moves(w: Window, ci: u64, read: fn(Run) -> f64) -> (List[f64], f64) {
@@ -905,10 +1054,11 @@ fn effect(p: Plan, w: Window, bs: List[Built], ci: u64, variant: u64) -> Result[
     let (parent_id, parent_size) = exe_of(p, w, c, 0u64)?
     let (variant_id, variant_size) = exe_of(p, w, c, variant)?
     let read = reader(c.metric)
-    let mut rss = (0u64, 0u64)
-    for b in w.blocks {
-        if b.case == ci && b.round == 0u64 {
-            rss = (b.runs[0].rss_kib, b.runs[variant].rss_kib)
+    let mut work: List[(String, u64, u64)] = list.new()
+    let theirs = last_work(w, ci, variant)
+    for (name, n) in last_work(w, ci, 0u64) {
+        if let Some(m) = said(theirs, name) {
+            list.push(mut work, (clone(name), n, m))
         }
     }
     let (control, drift) = parent_moves(w, ci, read)
@@ -926,7 +1076,10 @@ fn effect(p: Plan, w: Window, bs: List[Built], ci: u64, variant: u64) -> Result[
         instructions: mid(changes(w, ci, variant, instructions_of)),
         cycles: mid(changes(w, ci, variant, cycles_of)),
         wall: mid(changes(w, ci, variant, wall_of)),
-        rss_kib: rss,
+        memory: mid(changes(w, ci, variant, memory_of)),
+        peak_bytes: (median_peak(w, ci, 0u64), median_peak(w, ci, variant)),
+        phases: phase_changes(w, ci, variant),
+        work: take work,
         size: (parent_size, variant_size),
         code: match (code_of(bs, 0u64, c.exe), code_of(bs, variant, c.exe)) {
             (Some(a), Some(b)) => Some((a, b)),
@@ -1166,7 +1319,7 @@ fn interval(r: Reading) -> String {
 }
 
 pub fn render(p: Plan, w: Window, bs: List[Built], dir: String, scored: List[Scored]) -> String {
-    let mut out = "\(identity(p, bs, dir))\(w.host), \(w.cpu), Linux \(w.kernel), CPUs \(p.cpus), load1 \(w.load1)\ntested \(model.amsterdam.text(w.started_at)) to \(model.amsterdam.text(w.ended_at))\n"
+    let mut out = "\(identity(p, bs, dir))\(w.host), \(w.cpu), Linux \(w.kernel), CPUs \(p.cpus), load1 \(w.load1), order seed \(p.seed)\ntested \(model.amsterdam.text(w.started_at)) to \(model.amsterdam.text(w.ended_at))\n"
     if w.stopped {
         string.push(mut out, "the window's budget ended the run before its last round\n")
     }
@@ -1189,13 +1342,27 @@ pub fn render(p: Plan, w: Window, bs: List[Built], dir: String, scored: List[Sco
             string.push(mut out, "\n\(retry)")
             if e.reading.rounds > 0u64 {
                 string.push(
-                    mut out, "    instructions \(percent(e.instructions)), cycles \(percent(e.cycles)), wall \(percent(e.wall))\(guard(e))\n",
+                    mut out, "    instructions \(percent(e.instructions)), cycles \(percent(e.cycles)), wall \(percent(e.wall)), peak memory \(percent(e.memory))\(guard(e))\n",
                 )
             }
-            let (parent_rss, rss) = e.rss_kib
+            if !list.is_empty(e.phases) {
+                string.push(mut out, "    phases")
+                for (name, x) in e.phases {
+                    string.push(mut out, " \(name) \(percent(x))")
+                }
+                string.push(mut out, "\n")
+            }
+            if !list.is_empty(e.work) {
+                string.push(mut out, "    work")
+                for (name, n, m) in e.work {
+                    string.push(mut out, " \(name) \(n) -> \(m)")
+                }
+                string.push(mut out, "\n")
+            }
+            let (parent_peak, peak) = e.peak_bytes
             let (parent_size, size) = e.size
             string.push(
-                mut out, "    peak RSS \(parent_rss) -> \(rss) KiB, executable \(parent_size) -> \(size) bytes",
+                mut out, "    peak memory \(parent_peak) -> \(peak) bytes, executable \(parent_size) -> \(size) bytes",
             )
             if let Some((before, after)) = e.code {
                 string.push(mut out, ", code \(before) -> \(after) bytes")
@@ -1310,6 +1477,7 @@ pub fn render_json(
     std.json.builder_field_str(mut b, "host", w.host)
     std.json.builder_field_str(mut b, "cpu", w.cpu)
     std.json.builder_field_str(mut b, "cpus", p.cpus)
+    std.json.builder_field_u64(mut b, "seed", p.seed)
     std.json.builder_field_str(mut b, "load1", w.load1)
     std.json.builder_field_u64(mut b, "started_at", w.started_at)
     std.json.builder_field_u64(mut b, "ended_at", w.ended_at)
@@ -1325,6 +1493,7 @@ pub fn render_json(
             std.json.builder_field_str(mut b, "edit", f)
         }
         std.json.builder_field_str(mut b, "command", command(c, c.args))
+        std.json.builder_field_u64(mut b, "jobs", c.jobs)
         std.json.builder_field_str(
             mut b,
             "metric",
@@ -1343,8 +1512,23 @@ pub fn render_json(
                 write_percent(mut b, "instructions_pct", e.instructions)
                 write_percent(mut b, "cycles_pct", e.cycles)
                 write_percent(mut b, "wall_pct", e.wall)
+                write_percent(mut b, "peak_memory_pct", e.memory)
             }
-            write_both(mut b, "peak_rss_kib", e.rss_kib)
+            if c.report {
+                std.json.builder_key(mut b, "phases_pct")
+                std.json.begin_object(mut b)
+                for (name, x) in e.phases {
+                    write_percent(mut b, name, x)
+                }
+                std.json.end_object(mut b)
+                std.json.builder_key(mut b, "work")
+                std.json.begin_object(mut b)
+                for (name, n, m) in e.work {
+                    write_both(mut b, name, (n, m))
+                }
+                std.json.end_object(mut b)
+            }
+            write_both(mut b, "peak_memory_bytes", e.peak_bytes)
             write_both(mut b, "executable_bytes", e.size)
             if let Some(both) = e.code {
                 write_both(mut b, "code_bytes", both)
@@ -1384,13 +1568,13 @@ pub const WINDOW: String =
     #|  local rc=$?
     #|  trap - EXIT; trap '' HUP TERM INT PIPE; set +e
     #|  note end "$rc" "$(date +%s)"
-    #|  sudo -n rm -rf "$R"
+    #|  rm -rf "$R"
     #|  exit "$rc"
     #|}
     #|trap finish EXIT
     #|trap 'exit 74' HUP TERM INT PIPE
     #|fail() { note refused "$*"; exit 75; }
-    #|command -v perf >/dev/null && sudo -n true || fail "the host needs perf and passwordless sudo"
+    #|{ command -v perf && systemd-run --user --scope --quiet -- true; } >/dev/null || fail "the host needs perf and systemd-run --user"
     #|[[ ! -e $R ]] || fail "$R exists"
     #|mkdir -p "$R" && tar -xzf - -C "$R" || fail "the bundle did not unpack"
     #|mkdir -p "$R/work" "$R/inputs" && mv "$R/inputs" "$R/work/inputs" || fail "no work directory"
@@ -1410,34 +1594,41 @@ pub const WINDOW: String =
     #|endblock() { local s=$(( SECONDS - BLOCK )); (( s > longest )) && longest=$s; :; }
     #|# before EDIT COMMAND... is what the next run does first, untimed.
     #|before() { EDIT=$1; shift; FIRST=("$@"); }
-    #|# run ARM WARM CPUS LIMIT_S STDIN THEN COPY COMMAND...
+    #|# measured COMMAND... runs in a cgroup of its own, whose peak memory it leaves in $R/peak.
+    #|# A systemd that would expand variables in the command's words is told not to.
+    #|words=(); [[ $(systemd-run --help) != *--expand-environment* ]] || words=(--expand-environment=no)
+    #|measured() {
+    #|  systemd-run --user --scope --quiet --collect "${words[@]}" -- bash -c 'out=$1; shift; "$@"; rc=$?
+    #|    cat "/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)/memory.peak" >"$out" || rc=1; exit "$rc"' bash "$R/peak" "$@"
+    #|}
+    #|# run ARM WARM CPUS JOBS LIMIT_S STDIN THEN COPY REPORT COMMAND...
     #|run() {
-    #|  local arm=$1 warm=$2 cpus=$3 limit=$4 input=$5 then=$6 copy=$7; shift 7
-    #|  local W=$R/work rss=0 rc=0 b0=0 b1=0 t0=0 t1=0 edit=$EDIT first=("${FIRST[@]}")
+    #|  local arm=$1 warm=$2 cpus=$3 jobs=$4 limit=$5 input=$6 then=$7 copy=$8 report=$9; shift 9
+    #|  local W=$R/work rc=0 b0=0 b1=0 t0=0 t1=0 edit=$EDIT first=("${FIRST[@]}")
     #|  EDIT=- FIRST=()
     #|  find "$W" -mindepth 1 -maxdepth 1 ! -name inputs -exec rm -rf {} +; ln -s "../arms/$arm" "$W/arm"
     #|  [[ $copy == - ]] || cp -r "$W/inputs/$copy" "$W/"
-    #|  local E=(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$W" TMPDIR="$W" HIRSEL_CACHE_DIR="$W/cache" HIRSEL_MAX_JOBS=2 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null)
-    #|  cd "$W"
+    #|  local E=(env -i PATH=/usr/bin:/bin LC_ALL=C HOME="$W" TMPDIR="$W" HIRSEL_CACHE_DIR="$W/cache" HIRSEL_NO_RESIDENT=1 HIRSEL_MAX_JOBS="$jobs" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+    #|    taskset -c "$cpus" setarch "$(uname -m)" -R)
+    #|  cd "$W"; : >"$R/counts"; echo 0 >"$R/peak"
     #|  if (( ${#first[@]} )); then
-    #|    timeout -k 5 "$limit" "${E[@]}" taskset -c "$cpus" "${first[@]}" </dev/null >"$R/stdout" 2>"$R/stderr"; rc=$?
+    #|    timeout -k 5 "$limit" "${E[@]}" "${first[@]}" </dev/null >"$R/stdout" 2>"$R/stderr"; rc=$?
     #|    [[ $edit == - ]] || cp -r "$W/inputs/$edit/." "$W/" || rc=1
     #|  fi
-    #|  if (( rc )); then : >"$R/counts"
-    #|  elif (( warm )); then
-    #|    timeout -k 5 "$limit" "${E[@]}" taskset -c "$cpus" /usr/bin/time -f %M -o "$R/rss" "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
-    #|    rss=$(tail -n 1 "$R/rss"); : >"$R/counts"
-    #|  else
+    #|  if (( ! rc )); then
     #|    b0=$(busy) t0=$(date +%s%N)
-    #|    timeout -k 5 "$limit" sudo -n setpriv --reuid=ops --regid=ops --init-groups --inh-caps=+perfmon --ambient-caps=+perfmon \
-    #|      "${E[@]}" taskset -c "$cpus" perf stat --no-big-num -x ';' -o "$R/counts" -e "$EV" -- "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
+    #|    measured timeout -k 5 "$limit" "${E[@]}" perf stat --no-big-num -x ';' -o "$R/counts" -e "$EV" -- "$@" <"$input" >"$R/stdout" 2>"$R/stderr"; rc=$?
     #|    t1=$(date +%s%N) b1=$(busy)
+    #|    if [[ $report == report ]]; then
+    #|      tail -n 1 "$R/stdout" | sed "s/^/report\t$seq\t/"
+    #|      grep -o '"diagnostics":.*' "$R/stdout" >"$R/verdict"; mv "$R/verdict" "$R/stdout"
+    #|    fi
     #|  fi
     #|  [[ $then == - || $rc != 0 ]] || { "${E[@]}" "$then" <"$input" >"$R/stdout" 2>>"$R/stderr" || rc=$((rc ? rc : 1)); }
     #|  cd "$R"
-    #|  note run "$seq" "$round" "$name" "$arm" "$warm" "$rc" "$(sha256sum <"$R/stdout" | cut -c1-64)" "$(stat -c %s "$R/stdout")" "$rss" "$(( (b1 - b0) * (1000000000 / hz) ))" "$(( t1 - t0 ))"
+    #|  note run "$seq" "$round" "$name" "$arm" "$warm" "$rc" "$(sha256sum <"$R/stdout" | cut -c1-64)" "$(stat -c %s "$R/stdout")" "$(cat "$R/peak")" "$(( (b1 - b0) * (1000000000 / hz) ))" "$(( t1 - t0 ))"
     #|  grep -v '^#' "$R/counts" | sed -n "/./s/^/count\t$seq\t/p"
-    #|  (( rc == 0 )) || head -c 300 "$R/stderr" | tr '\n\t' '  ' | sed "s/^/stderr\t$seq\t/;s/$/\n/"
+    #|  (( rc == 0 )) || cat "$R/stderr" "$R/stdout" | head -c 300 | tr '\n\t' '  ' | sed "s/^/stderr\t$seq\t/;s/$/\n/"
     #|  seq=$((seq + 1))
     #|  (( ! warm || rc == 0 )) || fail "$name $arm exited $rc on its warm run"
     #|}

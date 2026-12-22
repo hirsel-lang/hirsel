@@ -88,12 +88,21 @@ A case that times a build after an edit starts from a fresh `copy` and gives the
  "want": "SHA256_OF_EXPECTED_STDOUT", "metric": "wall", "limit_s": 120}
 ```
 
-`owner` is optional and names who follows an inconclusive result up.
+A case that times the compiler sets `jobs`, how many jobs it may run (2 when left out), and
+picks the profile with its own arguments: `build`, `build --release`, `check` or `test`.
+`"report": true` says the command prints a compiler's `--json` response. Its work counts, and its
+phase times when a build passes `--report-phases`, are then compared too, and without `then` its diagnostics are the output
+checked. The compiler never uses a resident process.
 
-The host needs `perf` and passwordless `sudo`. The window takes no lock and stops no
+`owner` is optional and names who follows an inconclusive result up. `seed` is optional and fixes
+the order of the runs, so the same plan always runs in the same order.
+
+The host needs `perf`, for a user who may count their own processes, and `systemd-run --user`.
+Nothing runs as root. The window takes no lock and stops no
 service, so other work may share the host. It runs each case as `P V1 P V2 P` with the
-variants rotated every round, which lets the parent runs show what the host did to
-the numbers. It removes its files on every exit. A block that no longer fits the
+variants and cases in a new random order every round, which lets the parent runs show what the
+host did to the numbers. Each run has a cgroup of its own, whose peak memory covers every process
+it starts. It removes its files on every exit. A block that no longer fits the
 budget does not start.
 
 `report.txt` gives the plan, executables, commands and evidence, then each variant's
