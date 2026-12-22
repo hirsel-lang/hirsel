@@ -1,0 +1,253 @@
+// Pure loops that cross turn points (MEM-30). Each chain adds a constant into c, c into b and
+// b into a, so after n rounds its words are binomial sums of the starting ones. The loops keep
+// more words live than a target preserves across a call, and siblings run the same loop
+// between turns, so a word lost at a turn point changes a sum.
+const TURN: u64 = 65536
+
+const LAST: u64 = 18446744073709551615
+
+type Chain: plain + key + send {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64
+}
+
+type Words: plain + send {
+    x: Chain,
+    y: Chain,
+    half: f64,
+    whole: f64
+}
+
+fn start(seed: u64) -> Words {
+    Words(
+        x: Chain(a: seed, b: seed + 3, c: 5, d: seed + 1),
+        y: Chain(a: seed + 11, b: 2, c: seed + 7, d: 4),
+        half: 0.25,
+        whole: 3.0,
+    )
+}
+
+fn climb(n: u64, w: Words) -> Words {
+    let mut a = w.x.a
+    let mut b = w.x.b
+    let mut c = w.x.c
+    let d = w.x.d
+    let mut e = w.y.a
+    let mut f = w.y.b
+    let mut g = w.y.c
+    let h = w.y.d
+    let mut half = w.half
+    let mut whole = w.whole
+    let mut i = 0u64
+    while i < n {
+        a += b
+        b += c
+        c += d
+        e += f
+        f += g
+        g += h
+        half += 0.5
+        whole += 1.0
+        i += 1
+    }
+    Words(x: Chain(a, b, c, d), y: Chain(a: e, b: f, c: g, d: h), half, whole)
+}
+
+fn sums(n: u64, s: Chain) -> Chain {
+    let pairs = n * (n - 1) / 2
+    let triples = n * (n - 1) / 2 * (n - 2) / 3
+    Chain(
+        a: s.a + n * s.b + pairs * s.c + triples * s.d,
+        b: s.b + n * s.c + pairs * s.d,
+        c: s.c + n * s.d,
+        d: s.d,
+    )
+}
+
+fn reached(n: u64, w: Words) -> Words {
+    let rounds: f64 = float.from_int(n)
+    Words(x: sums(n, w.x), y: sums(n, w.y), half: w.half + rounds / 2.0, whole: w.whole + rounds)
+}
+
+fn same(l: Words, r: Words) -> bool {
+    l.x == r.x && l.y == r.y && float.eq(l.half, r.half) && float.eq(l.whole, r.whole)
+}
+
+type Job: send {
+    n: u64,
+    seed: u64,
+    started: Sender[()],
+    done: Sender[Words]
+}
+
+fn climb_then_check(take job: Job) {
+    let _ = channel.try_send(job.started, ())
+    let _ = channel.try_send(job.done, climb(job.n, start(job.seed)))
+    loop {
+        task.check_cancel()
+    }
+}
+
+// Catches a turn point that loses a live word, and one that observes a cancellation: each
+// child is cancelled while its loop is under way and must still deliver the finished words.
+@test
+fn turns_keep_live_words_and_defer_cancellation(tasks: Tasks) waits {
+    let (started, starts): (Sender[()], Receiver[()]) = channel.new(3)
+    let mut children: List[(Task[()], Receiver[Words], u64)] = list.new()
+    for seed in 0u64 .. 3 {
+        let (done, words): (Sender[Words], Receiver[Words]) = channel.new(1)
+        let n = 2 * TURN + 40000 * seed + 1
+        let job = Job(n, seed, started: channel.sender(started), done: take done)
+        list.push(
+            mut children,
+            (task.spawn(tasks, bytes 65536, take job, climb_then_check), take words, n),
+        )
+    }
+    for _ in 0u64 .. 3 {
+        result.unwrap(channel.receive(starts))
+    }
+    for i in 0u64 .. 3 {
+        task.cancel(mut children[i].0)
+    }
+    let mut seed = 0u64
+    for take (child, words, n) in take children {
+        assert(
+            match task.join(take child) {
+                Error(Cancelled(_)) => true,
+                _ => false
+            },
+        )
+        assert(same(result.unwrap(channel.try_receive(words)), reached(n, start(seed))))
+        seed += 1
+    }
+}
+
+fn bounded(k: u64, n: u64) -> Result[Words, OutOfTime] {
+    bound steps k {
+        climb(n, start(k % 5))
+    }
+}
+
+// Catches a bound that stops early or late beside a turn point, or returns damaged words. The
+// fewest steps that finish are searched for, since a build chooses its own count.
+@test
+fn a_bound_at_a_turn_point_finishes_or_refuses() {
+    for n in [TURN - 1, TURN, TURN + 1, 2 * TURN] {
+        let mut refused = n - 1
+        let mut enough = 4 * n
+        while enough - refused > 1 {
+            let k = refused + (enough - refused) / 2
+            match bounded(k, n) {
+                Ok(w) => {
+                    assert(same(w, reached(n, start(k % 5))))
+                    enough = k
+                },
+                Error(e) => {
+                    assert(e.steps == k)
+                    refused = k
+                },
+            }
+        }
+        let Error(short) = bounded(n - 1, n) else {
+            fail("a round took no step")
+        }
+        let Error(last) = bounded(refused, n) else {
+            fail("the refusal moved")
+        }
+        assert(short.steps == n - 1 && last.steps == refused)
+        assert(short.site == last.site)
+        assert(result.is_ok(bounded(enough, n)))
+    }
+}
+
+type Ramp: send {
+    k: u64,
+    rounds: u64,
+    marks: Sender[u64]
+}
+
+// Overflows in the round after `rounds` complete ones.
+fn ramp(take r: Ramp) -> Result[u64, OutOfTime] {
+    bound steps r.k {
+        let mut top = LAST - r.rounds
+        let mut a = 1u64
+        let mut b = 2u64
+        let mut c = 3u64
+        let mut e = 4u64
+        let mut f = 5u64
+        let mut i = 0u64
+        loop {
+            if i % 32768 == 0 {
+                let _ = channel.try_send(r.marks, i)
+            }
+            a = b ^ i
+            b = c + (a & 7)
+            c = e ^ f
+            e = f & 1023
+            f = (a & 1023) + (b & 1023)
+            top += 1
+            i += 1
+        }
+        a ^ b ^ c ^ e ^ f ^ top
+    }
+}
+
+type Stop: key = Refused(steps: u64) | Overflowed(site: Site) | Other
+
+fn stopped(tasks: Tasks, k: u64, rounds: u64) -> (Stop, u64) waits {
+    let (marks, seen): (Sender[u64], Receiver[u64]) = channel.new(16)
+    let child = task.spawn(tasks, bytes 65536, Ramp(k, rounds, marks: take marks), ramp)
+    let stop = match task.join(take child) {
+        Ok(Error(e)) => Refused(steps: e.steps),
+        Error(Failed(causes)) => {
+            let mut first = Other
+            for cause in causes {
+                first = match cause.kind {
+                    Overflow => Overflowed(site: cause.site),
+                    _ => Other
+                }
+                break
+            }
+            first
+        },
+        _ => Other
+    }
+    let mut count = 0u64
+    while let Ok(mark) = channel.try_receive(seen) {
+        assert(mark == count * 32768)
+        count += 1
+    }
+    (stop, count)
+}
+
+// Catches a refused step that hides an earlier overflow or comes after a later one, and an
+// effect lost or repeated at a turn point.
+@test
+fn the_first_failure_beside_a_turn_point_wins(tasks: Tasks) waits {
+    for rounds in [TURN - 1, TURN, TURN + 1, 2 * TURN] {
+        let (free, marks) = stopped(tasks, 8 * rounds, rounds)
+        assert(
+            match free {
+                Overflowed(..) => true,
+                _ => false
+            },
+        )
+        assert(marks == rounds / 32768 + 1)
+        let mut refused = rounds - 1
+        let mut enough = 8 * rounds
+        while enough - refused > 1 {
+            let k = refused + (enough - refused) / 2
+            let (stop, _) = stopped(tasks, k, rounds)
+            if stop == free {
+                enough = k
+            } else {
+                assert(stop == Refused(steps: k))
+                refused = k
+            }
+        }
+        let (short, _) = stopped(tasks, rounds - 1, rounds)
+        assert(short == Refused(steps: rounds - 1))
+    }
+}
