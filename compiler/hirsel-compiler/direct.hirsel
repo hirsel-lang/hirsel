@@ -522,45 +522,48 @@ fn allocate_sparse(
     sort_intervals(mut items, lo, hi)
     let mut reg_free: List[u64] = ir.empty_list()
     ir.fill(mut reg_free, list.len(regs), 0)
-    let mut active_heap: List[LiveSlot] = ir.empty_list()
-    let mut free_heap: List[u64] = ir.empty_list()
-    let mut spill_count = 0u64
-    for i in 0u64 .. list.len(items) {
-        let x = items[i]
+    for x in items {
         let start = lo[x]
-        let stop = hi[x]
+        locs[x] = machine.Slot(NO_SPILL)
+        if list.len(regs) == 0 || crosses(clobbers, start, hi[x]) {
+            continue
+        }
         let mut chosen: Option[u64] = None
-        if list.len(regs) > 0 && !crosses(clobbers, start, stop) {
-            let want = preferred(hints, x, locs, limits)
-            for r in 0u64 .. list.len(regs) {
-                if reg_free[r] < start && available(limits, x, regs[r]) {
-                    if chosen == None || want == Some(regs[r]) {
-                        chosen = Some(r)
-                    }
-                    if want == None || want == Some(regs[r]) {
-                        break
-                    }
+        let want = preferred(hints, x, locs, limits)
+        for r in 0u64 .. list.len(regs) {
+            if reg_free[r] < start && available(limits, x, regs[r]) {
+                if chosen == None || want == Some(regs[r]) {
+                    chosen = Some(r)
+                }
+                if want == None || want == Some(regs[r]) {
+                    break
                 }
             }
         }
         if let Some(r) = chosen {
             locs[x] = machine.Reg(regs[r])
-            reg_free[r] = stop
-        } else {
-            while list.len(active_heap) > 0 && active_heap[0].end < start {
-                let freed = pop_active(mut active_heap)
-                push_free(mut free_heap, freed.slot)
-            }
-            let slot = if list.len(free_heap) > 0 {
-                pop_free(mut free_heap)
-            } else {
-                let s = spill_count
-                spill_count += 1
-                s
-            }
-            push_active(mut active_heap, LiveSlot(end: stop, slot: slot))
-            locs[x] = machine.Slot(spill_base + slot * 8)
+            reg_free[r] = hi[x]
         }
+    }
+    let mut active_heap: List[LiveSlot] = ir.empty_list()
+    let mut free_heap: List[u64] = ir.empty_list()
+    let mut spill_count = 0u64
+    for x in items {
+        if locs[x] != machine.Slot(NO_SPILL) || in_range(limits.wides, x) {
+            continue
+        }
+        while list.len(active_heap) > 0 && active_heap[0].end < lo[x] {
+            let freed = pop_active(mut active_heap)
+            push_free(mut free_heap, freed.slot)
+        }
+        let slot = if list.len(free_heap) > 0 {
+            pop_free(mut free_heap)
+        } else {
+            spill_count += 1
+            spill_count - 1
+        }
+        push_active(mut active_heap, LiveSlot(end: hi[x], slot: slot))
+        locs[x] = machine.Slot(spill_base + slot * 8)
     }
     let slot_base = spill_base + spill_count * 8
     let nslots = list.len(starts) - 1
@@ -670,6 +673,7 @@ fn allocate_dense(
             None if f.homes[x] != frame.NO_HOME => {
                 locs[x] = machine.Slot(f.homes[x])
             }
+            None if in_range(limits.wides, x) => {}
             None => {
                 let mut slot = NO_SPILL
                 for s in 0u64 .. spill_count {
@@ -767,6 +771,9 @@ pkg fn allocation(
         if !list.is_empty(limits.worth.runtime) {
             homes.saves = register_saves(b, f, homes.locs)
         }
+    }
+    place_wides(b, live, is_arm, mut homes)
+    if internal {
         if !survives(b, live, homes) {
             return Error(Liveness)
         }
@@ -784,20 +791,27 @@ pub fn parallel(
     take dst: List[machine.Loc],
     take src: List[machine.Loc],
 ) {
-    parallel_moves(mut ops, take dst, take src, false)
+    parallel_moves(mut ops, take dst, take src, [], false)
 }
 
-fn parallel_moves(
+// Where `wide` marks a move it copies a vector, and its cycles go through xmm1.
+pkg fn parallel_moves(
     mut ops: List[machine.Op],
     take dst: List[machine.Loc],
     take src: List[machine.Loc],
+    wide: List[bool],
     edge: bool,
 ) {
     if dst == src {
         return
     }
+    let vectors = !list.is_empty(wide)
     if list.len(dst) == 1 {
-        transfer(mut ops, dst[0], src[0])
+        if vectors && wide[0] {
+            transfer_wide(mut ops, dst[0], src[0])
+        } else {
+            transfer(mut ops, dst[0], src[0])
+        }
         return
     }
     let mut d = take dst
@@ -822,7 +836,11 @@ fn parallel_moves(
                 }
             }
             if !read {
-                held = parallel_transfer(mut ops, d[i], s[i], edge, held)
+                if vectors && wide[i] {
+                    transfer_wide(mut ops, d[i], s[i])
+                } else {
+                    held = parallel_transfer(mut ops, d[i], s[i], edge, held)
+                }
                 done[i] = true
                 progress = true
             }
@@ -831,16 +849,41 @@ fn parallel_moves(
             return
         }
         if !progress {
+            // Only cycles are left. One that also moves words is broken at a word: they pass
+            // between frame slots in ways that may use xmm1.
+            let mut old: Option[machine.Loc] = None
+            let mut whole = false
             for i in 0u64 .. list.len(d) {
-                if !done[i] {
-                    let old = d[i]
-                    transfer(mut ops, machine.Reg(machine.R11), old)
-                    for j in 0u64 .. list.len(d) {
-                        if !done[j] && s[j] == old {
-                            s[j] = machine.Reg(machine.R11)
-                        }
-                    }
-                    break
+                if done[i] || old != None && !whole {
+                    continue
+                }
+                let mut vector = false
+                for j in 0u64 .. list.len(d) {
+                    vector = vector || vectors && wide[j] && !done[j] && s[j] == d[i]
+                }
+                if old == None || !vector {
+                    old = Some(d[i])
+                    whole = vector
+                }
+            }
+            let Some(from) = old else {
+                return
+            }
+            let through = machine.Reg(
+                if whole {
+                    machine.XMM1
+                } else {
+                    machine.R11
+                },
+            )
+            if whole {
+                transfer_wide(mut ops, through, from)
+            } else {
+                transfer(mut ops, through, from)
+            }
+            for j in 0u64 .. list.len(d) {
+                if !done[j] && s[j] == from {
+                    s[j] = through
                 }
             }
         }
@@ -962,7 +1005,9 @@ type Builder {
     fused: List[bool],
     consts: List[Option[u64]],
     // Whether the float bank keeps its constants from entry.
-    kept: bool
+    kept: bool,
+    // The vector registers in use across each task guard, none when empty.
+    guards: List[u64]
 }
 
 pkg fn body_consts(b: ir.Body) -> List[Option[u64]] {
@@ -1412,6 +1457,9 @@ fn inst_ops(
         }
         ir.Read(result: r, address: a) => {
             memory_operand(mut ops, h, ir.address_name(b, a))
+            if machine.is_wide(b, r) {
+                return Ok(load_wide(h, ir.value_name(r), mut ops))
+            }
             let at = h.locs[ir.value_name(r)]
             let dst = data_reg(at)
             let (width, signed) = access(b, a)
@@ -1432,6 +1480,11 @@ fn inst_ops(
         }
         ir.Store(address: a, value: v) => {
             memory_operand(mut ops, h, ir.address_name(b, a))
+            if machine.is_wide(b, v) {
+                let from = wide_operand(mut ops, h, ir.value_name(v), machine.XMM0)
+                ir.push(mut ops, machine.StorePack(src: from))
+                return Ok(())
+            }
             let src = operand(mut ops, h, ir.value_name(v), machine.RAX)
             let (width, _) = access(b, a)
             if width == 8 {
@@ -1460,6 +1513,9 @@ fn inst_ops(
             let row = b.calls[int.widen(c.id)]
             if let Some((op, wide)) = machine.inline_float(b, k) {
                 return Ok(float_ops(b, h, row, op, wide, bl.fused[k], mut ops))
+            }
+            if let Some(op) = machine.inline_pack(b, k) {
+                return Ok(pack_ops(b, h, bl, k, op, mut ops))
             }
             if let Some(op) = machine.inline_simd(b, k) {
                 return Ok(simd_ops(b, h, row, op, mut ops))
@@ -1573,6 +1629,11 @@ fn inst_ops(
                         site: loc,
                         site_bits,
                         to: bl.fail_mb[k],
+                        keep: if list.is_empty(bl.guards) {
+                            0
+                        } else {
+                            bl.guards[k]
+                        },
                     ),
                 )
                 return Ok(())
@@ -1999,7 +2060,7 @@ fn term_ops(
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[machine.Plan, SelectError] {
     let (h, _) = allocation(b, pool(), true, Ordinary)?
-    plan(b, h, false, 0, ir.empty_list(), false)
+    plan(b, h, false, 0, ir.empty_list(), false, ir.empty_list())
 }
 
 // The machine plan of a body of contained code, which may call imports and refills a
@@ -2008,12 +2069,12 @@ pub fn select_contained(b: ir.Body, step_out: u32) -> Result[machine.Plan, Selec
     let (h0, _) = allocation(b, contained_pool(), false, Ordinary)?
     let mut h = h0
     h.frame = h.frame + import_out(b)
-    plan(b, h, true, step_out, ir.empty_list(), false)
+    plan(b, h, true, step_out, ir.empty_list(), false, ir.empty_list())
 }
 
 pub fn selection(b: ir.Body) -> Result[(machine.Plan, Homes, liveness.Live), SelectError] {
     let (take homes, take live) = allocation(b, pool(), true, Ordinary)?
-    let p = plan(b, homes, false, 0, ir.empty_list(), false)?
+    let p = plan(b, homes, false, 0, ir.empty_list(), false, ir.empty_list())?
     Ok((take p, take homes, take live))
 }
 
@@ -2044,6 +2105,7 @@ fn plan(
     step_out: u32,
     saved: List[u8],
     internal: bool,
+    take guards: List[u64],
 ) -> Result[machine.Plan, SelectError] {
     let n = list.len(b.blocks)
     let mut next = 1 + n
@@ -2084,6 +2146,7 @@ fn plan(
         fused: fused_compares(b),
         consts: body_consts(b),
         kept: bank_kept(b, false),
+        guards: take guards,
     )
     let mut blocks: List[machine.MBlock] = list.with_capacity(next + 1)
     let mut params: List[ir.Range] = list.with_capacity(n)
@@ -2160,11 +2223,15 @@ fn plan(
         let mut ops: List[machine.Op] = ir.empty_list()
         let mut dst: List[machine.Loc] = ir.empty_list()
         let mut src: List[machine.Loc] = ir.empty_list()
+        let mut wide: List[bool] = ir.empty_list()
         for i in 0u64 .. int.widen(edge.args.len) {
+            if b.packed != 0 {
+                ir.push(mut wide, machine.is_wide(b, ir.param(b, target, i)))
+            }
             ir.push(mut dst, param_homes[int.widen(to.start) + i])
             ir.push(mut src, h.locs[ir.value_name(b.pool[int.widen(edge.args.start) + i])])
         }
-        parallel_moves(mut ops, take dst, take src, true)
+        parallel_moves(mut ops, take dst, take src, wide, true)
         ir.push(mut ops, machine.Jump(to: 1 + target))
         ir.push(mut blocks, machine.MBlock(kind: machine.Edge(edge: e), ops: take ops))
     }

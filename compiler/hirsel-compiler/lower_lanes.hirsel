@@ -1,0 +1,306 @@
+// Vector operations on lanes of four and eight bytes, sixteen bytes at a time. Each writes
+// a `v128_` runtime call on the two words of every half it computes.
+
+fn whole_lanes(shape: types.VectorLayout) -> bool {
+    shape.alignment >= 4
+}
+
+fn lane_op(name: String, shape: types.VectorLayout, float: bool) -> String {
+    let kind = if float {
+        "_f"
+    } else {
+        "_i"
+    }
+    ir.cat3(name, kind, ir.int_text(shape.alignment * 8))
+}
+
+fn vector_call(
+    mut l: Lower,
+    name: String,
+    take args: List[ir.ValueId],
+    results: u64,
+) -> List[ir.ValueId] {
+    runtime(mut l, ir.cat2(machine.PACK_PREFIX, name), take args, results, false)
+}
+
+fn vector1(mut l: Lower, name: String, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(xs) / 2 {
+        ir.extend(mut out, vector_call(mut l, name, [xs[2 * i], xs[2 * i + 1]], 2))
+    }
+    out
+}
+
+fn vector2(
+    mut l: Lower,
+    name: String,
+    xs: List[ir.ValueId],
+    ys: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(xs) / 2 {
+        let args: List[ir.ValueId] = [xs[2 * i], xs[2 * i + 1], ys[2 * i], ys[2 * i + 1]]
+        ir.extend(mut out, vector_call(mut l, name, take args, 2))
+    }
+    out
+}
+
+fn vector_shift(
+    mut l: Lower,
+    name: String,
+    xs: List[ir.ValueId],
+    count: ir.ValueId,
+) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(xs) / 2 {
+        ir.extend(mut out, vector_call(mut l, name, [xs[2 * i], xs[2 * i + 1], count], 2))
+    }
+    out
+}
+
+// Every lane holding the same bits.
+fn vector_each(mut l: Lower, shape: types.VectorLayout, bits: u64) -> List[ir.ValueId] {
+    let word = constant(
+        mut l,
+        if shape.alignment == 4 {
+            bits | (bits << 32)
+        } else {
+            bits
+        },
+    )
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    ir.fill(mut out, shape.size / 8, word)
+    out
+}
+
+fn vector_splat(mut l: Lower, shape: types.VectorLayout, x: ir.ValueId) -> List[ir.ValueId] {
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    if shape.alignment == 8 {
+        ir.fill(mut out, shape.count, x)
+        return out
+    }
+    if let Some(bits) = const_value(l, x) {
+        return vector_each(mut l, shape, bits & 0xFFFFFFFF)
+    }
+    let pair = vector_call(mut l, "splat_i32", [x], 2)
+    for _ in 0u64 .. shape.size / 16 {
+        ir.extend(mut out, pair)
+    }
+    out
+}
+
+fn vector_not(mut l: Lower, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    let ones = constant(mut l, 18446744073709551615)
+    let mut ys: List[ir.ValueId] = ir.empty_list()
+    ir.fill(mut ys, list.len(xs), ones)
+    vector2(mut l, "xor", xs, ys)
+}
+
+fn vector_sign(shape: types.VectorLayout) -> u64 {
+    1u64 << (8 * shape.alignment - 1)
+}
+
+// Whether `vector_operation` computes `op` on lanes of type `lane`.
+fn vector_covers(op: String, lane: u32) -> bool {
+    let size = types.width(lane) / 8
+    if types.is_float(lane) {
+        return match op {
+            "add" | "sub" | "mul" | "div" | "sqrt" | "neg" | "abs" => true,
+            "eq" | "ne" | "lt" | "le" | "gt" | "ge" | "is_nan" | "is_finite" => true,
+            _ => false,
+        }
+    }
+    if size < 4 {
+        return false
+    }
+    match op {
+        "wrapping_add" | "wrapping_sub" | "eq" | "ne" | "from_bits" | "select" => true,
+        "wrapping_mul" | "lt" | "le" | "gt" | "ge" => size == 4,
+        _ => false,
+    }
+}
+
+// `op` on whole operands whose lanes are of type `lane`, for one `vector_covers` admits.
+fn vector_operation(
+    mut l: Lower,
+    op: String,
+    lane: u32,
+    shape: types.VectorLayout,
+    args: List[List[ir.ValueId]],
+) -> List[ir.ValueId] {
+    let xs = view args[0]
+    let float = types.is_float(lane)
+    match op {
+        "add" | "sub" | "mul" | "div" => vector2(mut l, lane_op(op, shape, true), xs, args[1]),
+        "sqrt" => vector1(mut l, lane_op(op, shape, true), xs),
+        "from_bits" => vector1(mut l, lane_op("canonical", shape, true), xs),
+        "neg" => {
+            let sign = vector_each(mut l, shape, vector_sign(shape))
+            let flipped = vector2(mut l, "xor", xs, sign)
+            vector1(mut l, lane_op("canonical", shape, true), flipped)
+        }
+        "abs" => {
+            let rest = vector_each(mut l, shape, vector_sign(shape) - 1)
+            vector2(mut l, "and", xs, rest)
+        }
+        "is_nan" => {
+            let same = vector2(mut l, lane_op("eq", shape, true), xs, xs)
+            vector_not(mut l, same)
+        }
+        "is_finite" => {
+            let rest = vector_each(mut l, shape, vector_sign(shape) - 1)
+            let size = vector2(mut l, "and", xs, rest)
+            let bound = vector_each(mut l, shape, infinity_bits(lane))
+            vector2(mut l, lane_op("lt", shape, true), size, bound)
+        }
+        "wrapping_add" => vector2(mut l, lane_op("add", shape, false), xs, args[1]),
+        "wrapping_sub" => vector2(mut l, lane_op("sub", shape, false), xs, args[1]),
+        "wrapping_mul" => vector2(mut l, "mul_i32", xs, args[1]),
+        "eq" => vector2(mut l, lane_op("eq", shape, float), xs, args[1]),
+        "ne" => {
+            let same = vector2(mut l, lane_op("eq", shape, float), xs, args[1])
+            vector_not(mut l, same)
+        }
+        "select" => {
+            let mask = if shape.alignment == 4 {
+                let count = constant(mut l, 31)
+                vector_shift(mut l, "sar_i32", xs, count)
+            } else {
+                vector1(mut l, "sign_i64", xs)
+            }
+            let yes = vector2(mut l, "and", mask, args[1])
+            let no = vector2(mut l, "andnot", mask, args[2])
+            vector2(mut l, "or", yes, no)
+        }
+        _ => vector_order(mut l, op, lane, shape, args),
+    }
+}
+
+fn vector_order(
+    mut l: Lower,
+    op: String,
+    lane: u32,
+    shape: types.VectorLayout,
+    args: List[List[ir.ValueId]],
+) -> List[ir.ValueId] {
+    let swap = op == "gt" || op == "ge"
+    let (a, c) = if swap {
+        (1u64, 0u64)
+    } else {
+        (0u64, 1u64)
+    }
+    if types.is_float(lane) {
+        let name = if op == "lt" || op == "gt" {
+            "lt"
+        } else {
+            "le"
+        }
+        return vector2(mut l, lane_op(name, shape, true), args[a], args[c])
+    }
+    let mut left = ir.dup(args[a])
+    let mut right = ir.dup(args[c])
+    if !types.is_signed(lane) {
+        let sign = vector_each(mut l, shape, vector_sign(shape))
+        left = vector2(mut l, "xor", left, sign)
+        right = vector2(mut l, "xor", right, sign)
+    }
+    if op == "lt" || op == "gt" {
+        return vector2(mut l, "gt_i32", right, left)
+    }
+    let past = vector2(mut l, "gt_i32", left, right)
+    vector_not(mut l, past)
+}
+
+fn vector_bitmask(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> ir.ValueId {
+    let name = lane_op("mask", shape, false)
+    let mut mask = one(vector_call(mut l, name, [xs[0], xs[1]], 1))
+    for i in 1u64 .. list.len(xs) / 2 {
+        let part = one(vector_call(mut l, name, [xs[2 * i], xs[2 * i + 1]], 1))
+        let up = constant(mut l, i * 16 / shape.alignment)
+        let moved = binary_op(mut l, ir.Shl, types.U64, part, up)
+        mask = wrap(mut l, ir.BitOr, mask, moved)
+    }
+    mask
+}
+
+// `<<`, `>>`, `&`, `|` or `^` on whole vectors; None for the shift no operation does.
+fn vector_operator(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    op: u8,
+    xs: List[ir.ValueId],
+    ys: List[ir.ValueId],
+) -> Option[List[ir.ValueId]] {
+    if op == source.syntax.BIT_AND {
+        return Some(vector2(mut l, "and", xs, ys))
+    }
+    if op == source.syntax.BIT_OR {
+        return Some(vector2(mut l, "or", xs, ys))
+    }
+    if op == source.syntax.BIT_XOR {
+        return Some(vector2(mut l, "xor", xs, ys))
+    }
+    let left = op == source.syntax.SHL
+    let signed = !left && types.is_signed(shape.lane)
+    if signed && shape.alignment == 8 {
+        return None
+    }
+    let count = ys[0]
+    let bits = 8 * shape.alignment
+    match const_value(l, count) {
+        Some(0) => return Some(ir.dup(xs)),
+        Some(k) if k < bits => {}
+        _ => {
+            l.unwind = true
+            let zero = constant(mut l, 0)
+            let _ = arithmetic(mut l, op, shape.lane, zero, count)
+        }
+    }
+    let name = if left {
+        "shl"
+    } else if signed {
+        "sar"
+    } else {
+        "shr"
+    }
+    Some(vector_shift(mut l, lane_op(name, shape, false), xs, count))
+}
+
+// The packed lanes of a list that keeps each in a word of its own.
+fn gather_lanes(mut l: Lower, shape: types.VectorLayout, xs: List[ir.ValueId]) -> List[ir.ValueId] {
+    if shape.alignment != 4 {
+        return pack_lanes(mut l, shape, xs)
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. shape.count / 4 {
+        let words: List[ir.ValueId] = [xs[4 * i], xs[4 * i + 1], xs[4 * i + 2], xs[4 * i + 3]]
+        ir.extend(mut out, vector_call(mut l, "even_i32", take words, 2))
+    }
+    out
+}
+
+// Each lane in a word of its own, as a list keeps it.
+fn spread_lanes(
+    mut l: Lower,
+    shape: types.VectorLayout,
+    packet: List[ir.ValueId],
+) -> List[ir.ValueId] {
+    if shape.alignment != 4 {
+        return unpack_lanes(mut l, shape, packet)
+    }
+    let upper = if types.is_signed(shape.lane) {
+        let count = constant(mut l, 31)
+        vector_shift(mut l, "sar_i32", packet, count)
+    } else {
+        vector_each(mut l, shape, 0)
+    }
+    let mut out: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(packet) / 2 {
+        let words: List[
+            ir.ValueId,
+        ] = [packet[2 * i], packet[2 * i + 1], upper[2 * i], upper[2 * i + 1]]
+        ir.extend(mut out, vector_call(mut l, "low_i32", clone(words), 2))
+        ir.extend(mut out, vector_call(mut l, "high_i32", take words, 2))
+    }
+    out
+}

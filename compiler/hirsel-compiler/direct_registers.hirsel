@@ -55,7 +55,9 @@ type Limits {
     worth: Worth,
     // The constants selection makes at each use.
     remade: List[bool],
-    bank: Bank
+    bank: Bank,
+    // The names of whole vectors.
+    wides: ir.Range
 }
 
 // Native selection can hold eleven simultaneous words before spilling.
@@ -72,6 +74,7 @@ fn register_limits(b: ir.Body, mut f: frame.Frame, internal: bool) -> Limits {
         worth: Worth(runtime: ir.empty_list(), across: ir.empty_list()),
         remade: ir.empty_list(),
         bank: no_bank(),
+        wides: wide_names(b),
     )
     if !internal {
         return take m
@@ -183,7 +186,10 @@ fn is_direct(callee: ir.Callee) -> bool {
 }
 
 fn available(m: Limits, x: u64, r: u8) -> bool {
-    if !list.is_empty(m.bank.held) && m.bank.held[x] != in_bank(m.bank, r) {
+    if in_range(m.wides, x) || in_bank(m.bank, r) {
+        return in_bank(m.bank, r) && m.bank.held[x]
+    }
+    if !list.is_empty(m.bank.held) && m.bank.held[x] {
         return false
     }
     if !list.is_empty(m.across) && m.across[x] && !machine.preserved(r) {
@@ -215,15 +221,18 @@ fn remake_constants(b: ir.Body, f: frame.Frame, mut live: liveness.Live, mut m: 
     }
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
-    for inst in b.insts {
-        match inst {
+    let consts = body_consts(b)
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
             ir.Binary(left: l, right: r, ..) | ir.Compare(left: l, right: r, ..) => {
                 ir.push(mut uses, ir.value_name(l))
                 if l == r {
                     ir.push(mut uses, ir.value_name(r))
                 }
             }
-            _ => ir.operands(b, inst, mut uses, mut defs),
+            // A constant count is part of the shift.
+            ir.Call(..) if pack_count(b, consts, k) != None => {}
+            _ => ir.operands(b, b.insts[k], mut uses, mut defs),
         }
     }
     for t in 0u64 .. list.len(b.blocks) {
@@ -270,6 +279,7 @@ fn copy_homes(b: ir.Body, m: Limits, mut h: Homes) {
             }
             let x = ir.value_name(v)
             if m.cost[x] != 2
+                || machine.is_wide(b, v)
                 || h.locs[ir.address_name(b, a)] != machine.Reg(machine.R10)
                 || b.insts[k - 1] != ir.Place(address: a, fail: None) {
                 continue
@@ -378,6 +388,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
     let task_regs = frame.has_task_guard(b)
     let mut required: List[u64] = ir.empty_list()
     ir.fill(mut required, live.words, 0)
+    let wides = machine.wide_mask(b, live.words)
     // The frame word of each name that calls take out of its register.
     let mut words: List[u64] = ir.empty_list()
     ir.fill(mut words, live.names, 0)
@@ -385,6 +396,7 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
     let mut at = 0u64
     for k in 0u64 .. list.len(b.insts) {
         let mut direct = false
+        let mut guarded = false
         let mut results = ir.Range(start: 0, len: 0)
         while at < list.len(h.saves) && h.saves[at].inst < k {
             at += 1
@@ -399,8 +411,9 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
                 }
                 let call = b.calls[int.widen(id.id)]
                 results = call.results
+                guarded = machine.inline_task_guard(b, k) != None
                 direct = (b.task_base == 0 || task_regs && !keeps_status(b, k))
-                    && (is_direct(call.callee) || machine.inline_task_guard(b, k) != None)
+                    && (is_direct(call.callee) || guarded)
             }
             _ => continue,
         }
@@ -415,6 +428,10 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             if bits == 0 {
                 continue
             }
+            if !guarded && !wides_survive(h, bits & wides[w], w * 64) {
+                return false
+            }
+            bits = bits & ~wides[w]
             for j in int.widen(results.start) .. ir.end(results) {
                 let x = ir.value_name(b.pool[j])
                 if x / 64 == w {
@@ -426,7 +443,9 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             }
             while bits != 0 {
                 let x = w * 64 + int.widen(int.trailing_zeros(bits))
-                if let machine.Reg(r) = h.locs[x] && !(direct && machine.preserved(r)) {
+                if let machine.Reg(
+                    r,
+                ) = h.locs[x] && !(direct && machine.preserved(r)) && !(guarded && r >= 16) {
                     let Some(slot) = saved_at(h.saves, at, k, x) else {
                         return false
                     }
@@ -555,7 +574,7 @@ pkg fn native_selection_with(
     let mut h = take alloc
     let saved = native_saves(b, h)
     h.frame = align16(h.frame + list.len(saved) * 8)
-    let p = plan(b, h, false, 0, saved, true)?
+    let p = plan(b, h, false, 0, saved, true, guard_registers(b, live, h))?
     Ok((take p, take h, take live))
 }
 

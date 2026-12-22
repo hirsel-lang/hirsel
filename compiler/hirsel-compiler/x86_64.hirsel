@@ -164,7 +164,9 @@ fn xmm_field_op(mut a: Asm, opcode: u8, xmm: u8, base: u8, off: u32) -> Result[(
         2
     }
     start(mut a)
-    byte(mut a, 0xF3)?
+    if opcode != 0x10 && opcode != 0x11 {
+        byte(mut a, 0xF3)?
+    }
     if base >= 8 || xmm >= 8 {
         byte(mut a, rex(false, xmm, base))?
     }
@@ -184,14 +186,11 @@ fn xmm_field_op(mut a: Asm, opcode: u8, xmm: u8, base: u8, off: u32) -> Result[(
 
 fn xmm_frame_op(mut a: Asm, at: At, opcode: u8, xmm: u8, off: u64) -> Result[(), EncodeFault] {
     start(mut a)
-    byte(
-        mut a,
-        if opcode == 0xD6 {
-            0x66
-        } else {
-            0xF3
-        },
-    )?
+    if opcode == 0xD6 {
+        byte(mut a, 0x66)?
+    } else if opcode != 0x10 && opcode != 0x11 {
+        byte(mut a, 0xF3)?
+    }
     if xmm >= 8 {
         byte(mut a, rex(false, xmm, 0))?
     }
@@ -415,7 +414,9 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Charge
                     | machine.Branch(..)
                     | machine.Wide(..)
-                    | machine.FloatFlags(..) => true,
+                    | machine.FloatFlags(..)
+                    | machine.MovePack(dst: machine.Reg(_), ..)
+                    | machine.LoadPack(..) => true,
                 machine.Move(dst: machine.Reg(d), ..)
                     | machine.Imm(dst: d, ..)
                     | machine.Arith(dst: d, ..)
@@ -424,6 +425,7 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.ShiftImm(dst: d, ..)
                     | machine.Float(dst: d, ..)
                     | machine.Simd(dst: d, ..)
+                    | machine.Pack(dst: d, ..)
                     | machine.Select(dst: d, ..)
                     | machine.SetBit(dst: d, ..)
                     | machine.Address(dst: d, ..)
@@ -432,7 +434,9 @@ fn r10_after(held: Option[u64], o: machine.Op, frame: Option[u64], status: u64) 
                     | machine.Load(dst: d)
                     | machine.LoadNarrow(dst: d, ..) => d != r10,
                 machine.Move(dst: machine.Slot(off), ..) => off != h,
+                machine.MovePack(dst: machine.Slot(off), ..) => off != h && off != h + 8,
                 machine.Store(..) | machine.StoreNarrow(..) => frame != Some(h),
+                machine.StorePack(..) => frame != Some(h) && frame != Some(h + 8),
                 machine.StoreAt(..) => true,
                 machine.Status(..) => status != h,
                 _ => false,
@@ -479,7 +483,10 @@ fn op_max_bytes(o: machine.Op) -> u64 {
             7
         },
         machine.Field(..) => 0,
-        machine.Load(..) | machine.Store(..) => 8,
+        machine.Load(..) | machine.Store(..) | machine.MovePack(..) => 8,
+        machine.LoadPack(..) | machine.StorePack(..) => 9,
+        machine.Pack(op: machine.PackMulI32, ..) => 52,
+        machine.Pack(..) => 40,
         machine.CmpImm(imm: n, ..) | machine.ArithImm(imm: n, ..) => if short_imm(n) {
             4
         } else {
@@ -517,7 +524,7 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         machine.FrameAddress(..) => 3,
         machine.SymbolAddress(_) => 7,
         machine.StepOut(..) => 88,
-        machine.TaskGuard(..) => 56,
+        machine.TaskGuard(keep: k, ..) => 76 + 18 * int.widen(int.count_ones(k)),
         machine.Wide(..) | machine.Jump(..) => 5,
         machine.BitCount(..) => 24,
         machine.Prefetch(..) => 6,
@@ -1195,6 +1202,12 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
             frame_op(mut a, at, 0x89, s, off)?
         },
         machine.Move(..) => return Error(Shape(block: at.block, op: at.op)),
+        machine.Pack(op: op, count: count, dst: d, left: l, right: r) => {
+            pack_insns(mut a, at, op, count, d, l, r)?
+        }
+        machine.MovePack(dst: d, src: s) => move_pack(mut a, at, d, s)?,
+        machine.LoadPack(dst: d) => xmm_field_op(mut a, 0x10, d - 16, machine.R10, 0)?,
+        machine.StorePack(src: s) => xmm_field_op(mut a, 0x11, s - 16, machine.R10, 0)?,
         machine.Imm(dst: d, bits: bits) => {
             start(mut a)
             // A comparison also materializes zero, so keep flags live when a later
@@ -1507,7 +1520,14 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 insn(mut a, i)?
             }
         }
-        machine.TaskGuard(tick: tick, sym: sym, site: site, site_bits: bits, to: to) => {
+        machine.TaskGuard(
+            tick: tick,
+            sym: sym,
+            site: site,
+            site_bits: bits,
+            to: to,
+            keep: keep,
+        ) => {
             if to >= list.len(p.blocks) {
                 return Error(Shape(block: at.block, op: at.op))
             }
@@ -1515,15 +1535,23 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 insn(mut a, b"\x49\x8b\x46\x10")?
                 insn(mut a, b"\x48\x83\xe8\x01")?
                 insn(mut a, b"\x49\x89\x46\x10")?
-                start(mut a)
-                byte(mut a, 0x7F)?
-                byte(mut a, 0)?
             } else {
                 insn(mut a, b"\x49\x8b\x46\x18")?
                 insn(mut a, b"\x48\x39\xc4")?
-                start(mut a)
-                byte(mut a, 0x73)?
+            }
+            let over: u8 = if tick {
+                0x7F
+            } else {
+                0x73
+            }
+            start(mut a)
+            if keep == 0 {
+                byte(mut a, over)?
                 byte(mut a, 0)?
+            } else {
+                byte(mut a, 0x0F)?
+                byte(mut a, over + 16)?
+                le32(mut a, 0)?
             }
             let skip = list.len(a.bytes)
             if tick {
@@ -1536,14 +1564,20 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                     op(mut a, p, at, machine.Move(dst: machine.Reg(machine.RDI), src: site))?
                 },
             }
+            stack_vectors(mut a, keep, 0x11)?
             op(mut a, p, at, machine.Call(sym))?
+            stack_vectors(mut a, keep, 0x10)?
             op(mut a, p, at, machine.Test(machine.RDX))?
             op(mut a, p, at, machine.Branch(cond: machine.NonZero, to: to))?
             let span = list.len(a.bytes) - skip
-            if span > 127 {
+            if keep != 0 {
+                let delta: u32 = ir.narrow(span)
+                ir.set_word_le(mut a.bytes, skip - 4, delta)
+            } else if span > 127 {
                 return Error(Shape(block: at.block, op: at.op))
+            } else {
+                a.bytes[skip - 1] = ir.narrow(span)
             }
-            a.bytes[skip - 1] = ir.narrow(span)
         }
         machine.TaskEntry(f) => {
             // Return the address of the embedded SysV callback. Its one
@@ -2327,6 +2361,23 @@ fn encode_entry_mode(
                     }
                     if let Some(off) = frame {
                         frame_op(mut a, At(block: i, op: j), 0x89, s, off)?
+                        frame = None
+                        continue
+                    }
+                }
+                machine.LoadPack(dst: x) | machine.StorePack(src: x) => {
+                    copied = None
+                    let opcode: u8 = match blk.ops[j] {
+                        machine.LoadPack(..) => 0x10,
+                        _ => 0x11,
+                    }
+                    if let Some((r, off)) = field {
+                        xmm_field_op(mut a, opcode, x - 16, r, off)?
+                        field = None
+                        continue
+                    }
+                    if let Some(off) = frame {
+                        xmm_frame_op(mut a, At(block: i, op: j), opcode, x - 16, off)?
                         frame = None
                         continue
                     }

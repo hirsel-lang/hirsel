@@ -1,0 +1,260 @@
+// Whole vectors in a checked plan. A register holding vector `name` is tagged `name`. In the
+// frame its low word is tagged `name` and the word above it `name ^ HALF`, so one that lost
+// either word is no vector, and no word move can stand for a vector's.
+
+// A vector the operations before computed, not yet named.
+const PACKED: u64 = 18446744073709551500
+
+const HALF: u64 = 1099511627776
+
+fn low_tag(wides: ir.Range, tag: u64) -> bool {
+    wides.len != 0 && (tag == PACKED || direct.in_range(wides, tag))
+}
+
+// Whether a word holds part of a vector.
+fn part_tag(wides: ir.Range, tag: u64) -> bool {
+    low_tag(wides, tag) || low_tag(wides, tag ^ HALF)
+}
+
+// The tag of the vector at `at`, or UNKNOWN when none is whole there.
+fn wide_at(c: Ctx, s: List[u64], at: machine.Loc, block: u64, op: u64) -> Result[u64, CheckFault] {
+    let tag = get(c, s, at, block, op)?
+    if !low_tag(c.wides, tag) {
+        return Ok(UNKNOWN)
+    }
+    match at {
+        machine.Reg(r) if r < 16 => return Ok(UNKNOWN),
+        machine.Reg(_) => {}
+        machine.Slot(off) => {
+            if off < 8 || get(c, s, machine.Slot(off - 8), block, op)? != tag ^ HALF {
+                return Ok(UNKNOWN)
+            }
+        }
+    }
+    Ok(tag)
+}
+
+fn set_wide(
+    c: Ctx,
+    mut s: List[u64],
+    mut live: List[u64],
+    at: machine.Loc,
+    tag: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    let _ = set_live(c, mut s, mut live, at, tag, block, op)?
+    if let machine.Slot(off) = at {
+        if off < 8 {
+            return Error(Shape(block: block, op: op))
+        }
+        let _ = set_live(c, mut s, mut live, machine.Slot(off - 8), tag ^ HALF, block, op)?
+    }
+    Ok(())
+}
+
+fn move_pack(
+    c: Ctx,
+    mut sc: Scratch,
+    d: machine.Loc,
+    s: machine.Loc,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    if let (machine.Slot(_), machine.Slot(_)) = (d, s) {
+        return Error(Shape(block: block, op: op))
+    }
+    let tag = wide_at(c, sc.state, s, block, op)?
+    if tag == UNKNOWN {
+        return Error(Shape(block: block, op: op))
+    }
+    set_wide(c, mut sc.state, mut sc.live, d, tag, block, op)
+}
+
+fn expect_wide(
+    c: Ctx,
+    mut sc: Scratch,
+    at: machine.Loc,
+    name: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    let have = wide_at(c, sc.state, at, block, op)?
+    if have != name {
+        return Error(Contents(block: block, op: op, want: name, have: have))
+    }
+    ir.push(mut sc.group.expects, name)
+    Ok(())
+}
+
+fn define_wide(
+    c: Ctx,
+    mut sc: Scratch,
+    at: machine.Loc,
+    name: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    if wide_at(c, sc.state, at, block, op)? != PACKED {
+        return Error(Result(block: block, op: op))
+    }
+    kill_wide(mut sc.state, mut sc.live, name)
+    set_wide(c, mut sc.state, mut sc.live, at, name, block, op)?
+    ir.push(mut sc.group.defines, name)
+    Ok(())
+}
+
+fn kill_wide(mut s: List[u64], mut live: List[u64], name: u64) {
+    kill_live(mut s, mut live, name)
+    kill_live(mut s, mut live, name ^ HALF)
+}
+
+// What the home of parameter `param` holds, where an edge passes it `arg`.
+fn passed(
+    c: Ctx,
+    s: List[u64],
+    home: machine.Loc,
+    param: u64,
+    arg: u64,
+    block: u64,
+    op: u64,
+) -> Result[u64, CheckFault] {
+    let wide = direct.in_range(c.wides, param)
+    if direct.in_range(c.wides, arg) != wide {
+        return Error(Shape(block: block, op: op))
+    }
+    if wide {
+        wide_at(c, s, home, block, op)
+    } else {
+        get(c, s, home, block, op)
+    }
+}
+
+// Whether the open instruction writes a whole vector to memory, and which.
+fn stored_wide(b: ir.Body, g: Group) -> Option[u64] {
+    if !g.open || g.term {
+        return None
+    }
+    let ir.Store(value: v, ..) = b.insts[g.inst] else {
+        return None
+    }
+    if machine.is_wide(b, v) {
+        Some(ir.value_name(v))
+    } else {
+        None
+    }
+}
+
+fn check_pack(
+    b: ir.Body,
+    c: Ctx,
+    mut sc: Scratch,
+    o: machine.Op,
+    i: u64,
+    j: u64,
+) -> Result[(), CheckFault] {
+    match o {
+        machine.MovePack(dst: d, src: s) => move_pack(c, mut sc, d, s, i, j),
+        machine.LoadPack(dst: d) => {
+            forget_scratch(c, mut sc, i, j)?
+            set_wide(c, mut sc.state, mut sc.live, machine.Reg(d), PACKED, i, j)
+        }
+        machine.StorePack(src: s) => {
+            if stored_wide(b, sc.group) != Some(sc.state[int.widen(s)]) {
+                return Error(Operands(inst: sc.group.inst))
+            }
+            Ok(())
+        }
+        machine.Pack(op: op, count: count, dst: d, left: l, right: r) => {
+            if !sc.group.open || sc.group.term || !pack_reads(b, c, sc, op, count, l, r) {
+                return Error(Operands(inst: sc.group.inst))
+            }
+            forget_scratch(c, mut sc, i, j)?
+            if op == machine.PackMulI32 {
+                let last = machine.Reg(machine.XMM15)
+                let _ = set_live(c, mut sc.state, mut sc.live, last, UNKNOWN, i, j)?
+            }
+            let tag = if machine.pack_wide(op) {
+                PACKED
+            } else {
+                RESULT
+            }
+            let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), tag, i, j)?
+            Ok(())
+        }
+        _ => Error(Shape(block: i, op: j)),
+    }
+}
+
+// The operation is the one the group's call names, over its arguments in order.
+fn pack_reads(
+    b: ir.Body,
+    c: Ctx,
+    sc: Scratch,
+    op: machine.PackOp,
+    count: Option[u64],
+    l: u8,
+    r: u8,
+) -> bool {
+    let k = sc.group.inst
+    if machine.inline_pack(b, k) != Some(op) || count != None && machine.pack_shift(op) == None {
+        return false
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return false
+    }
+    let args = b.calls[int.widen(call.id)].args
+    let regs = [l, r]
+    for i in 0u64 .. int.widen(args.len) {
+        let ir.ByValue(v) = b.args[int.widen(args.start) + i] else {
+            return false
+        }
+        let name = ir.value_name(v)
+        let held = if i == 1 && count != None {
+            c.consts[name] == count
+        } else {
+            sc.state[int.widen(regs[i])] == name
+        }
+        if !held {
+            return false
+        }
+    }
+    true
+}
+
+fn vector_register(r: u8) -> bool {
+    r >= 16 && r < 32
+}
+
+fn vector_place(at: machine.Loc) -> bool {
+    match at {
+        machine.Reg(r) => vector_register(r),
+        machine.Slot(off) => off >= 8 && off % 8 == 0,
+    }
+}
+
+// The left operand and the result pass through xmm0, the right operand through xmm1, and the
+// multiplication's right operand through xmm15.
+fn legal_pack(o: machine.Op) -> bool {
+    match o {
+        machine.MovePack(dst: d, src: s) => vector_place(d) && vector_place(s),
+        machine.LoadPack(dst: r)
+            | machine.StorePack(src: r) => vector_register(r) && r != machine.XMM1,
+        machine.Pack(op: op, count: count, dst: d, left: l, right: r) => {
+            let (wides, words) = machine.pack_inputs(op)
+            let n = wides + words
+            let result = match op {
+                machine.PackMaskI32 | machine.PackMaskI64 => d < 16,
+                machine.PackLow | machine.PackHigh => d < 32,
+                machine.PackMulI32 => vector_register(d) && d != machine.XMM15,
+                _ => vector_register(d),
+            }
+            let left = n == 0 || l != machine.XMM1 && l < 32 && (vector_register(l) || wides == 0)
+            let right = n < 2
+                || count != None
+                || (r != machine.XMM0 || l == r) && r < 32 && (vector_register(r) || words != 0)
+            result && d != machine.XMM1 && left && right
+        }
+        _ => false,
+    }
+}

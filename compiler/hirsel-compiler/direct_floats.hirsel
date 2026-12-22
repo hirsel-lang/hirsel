@@ -8,11 +8,13 @@ type Bank {
     held: List[bool],
     // The constants a free register of the bank may hold from entry.
     lifted: List[u64],
-    first: u8
+    // Its registers, from `first` up to `end`.
+    first: u8,
+    end: u8
 }
 
 fn no_bank() -> Bank {
-    Bank(held: ir.empty_list(), lifted: ir.empty_list(), first: 255)
+    Bank(held: ir.empty_list(), lifted: ir.empty_list(), first: 255, end: 255)
 }
 
 fn in_bank(bank: Bank, r: u8) -> bool {
@@ -27,13 +29,8 @@ fn bank_registers(regs: List[u8], bank: Bank) -> List[u8] {
     if list.is_empty(bank.held) {
         return out
     }
-    let n: u8 = if bank.first == 32 {
-        16
-    } else {
-        14
-    }
-    for i in 0u8 .. n {
-        ir.push(mut out, bank.first + i)
+    for r in bank.first .. bank.end {
+        ir.push(mut out, r)
     }
     take out
 }
@@ -67,6 +64,7 @@ fn bank_clobber(b: ir.Body, k: u64, arm: bool) -> bool {
         ir.Call(
             ..,
         ) => machine.inline_float(b, k) == None
+            && (arm || machine.inline_task_guard(b, k) == None)
             && (
                 machine.inline_swizzle(b, k)
                     || machine.inline_vec(b, k)
@@ -74,6 +72,32 @@ fn bank_clobber(b: ir.Body, k: u64, arm: bool) -> bool {
             ),
         _ => false,
     }
+}
+
+// The words whose bits are the ones the program sees, so a vector may take them as they are.
+// An operation's own result can be a NaN not yet made canonical.
+fn whole_words(b: ir.Body) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, ir.names(b), false)
+    if b.packed == 0 {
+        return take out
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Const(result: r, ..) | ir.Read(result: r, ..) => {
+                out[ir.value_name(r)] = true
+            }
+            ir.Call(call: c) => match machine.inline_pack(b, k) {
+                Some(machine.PackLow) | Some(machine.PackHigh) => {
+                    let r = b.calls[int.widen(c.id)].results
+                    out[ir.value_name(b.pool[int.widen(r.start)])] = true
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    take out
 }
 
 // Whether a constant's register keeps it for the whole body.
@@ -87,11 +111,14 @@ pkg fn bank_kept(b: ir.Body, arm: bool) -> bool {
 }
 
 fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Bank {
-    let mut math = false
+    let mut math = b.packed != 0
+    let mut last = 32u8
     for k in 0u64 .. list.len(b.insts) {
         if let Some((op, _)) = machine.inline_float(b, k) && bank_math(op) {
             math = true
-            break
+        }
+        if machine.inline_pack(b, k) == Some(machine.PackMulI32) {
+            last = machine.XMM15
         }
     }
     if !math {
@@ -106,6 +133,7 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Ban
     ir.fill(mut constant, n, false)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
+    let whole = whole_words(b)
     let mut kept = true
     for k in 0u64 .. list.len(b.insts) {
         ir.clear(mut uses)
@@ -124,8 +152,25 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Ban
             }
             continue
         }
+        if let Some(op) = machine.inline_pack(b, k) {
+            for x in uses {
+                if !wide_name(b, x) {
+                    if machine.pack_shift(op) == None && whole[x] {
+                        read[x] = true
+                    } else {
+                        word[x] = true
+                    }
+                }
+            }
+            if op == machine.PackMaskI32 || op == machine.PackMaskI64 {
+                word[defs[0]] = true
+            }
+            continue
+        }
         for x in uses {
-            word[x] = true
+            if !wide_name(b, x) {
+                word[x] = true
+            }
         }
         match b.insts[k] {
             ir.Const(..) => {
@@ -178,7 +223,7 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Ban
         }
     }
     for x in 0u64 .. n {
-        if !read[x] || f.homes[x] != frame.NO_HOME {
+        if !read[x] && !wide_name(b, x) || f.homes[x] != frame.NO_HOME {
             word[x] = true
         }
     }
@@ -191,7 +236,7 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Ban
             for j in 0u64 .. int.widen(e.args.len) {
                 let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
                 let to = ir.value_name(ir.param(b, t, j))
-                if !word[from] && (word[to] || kept && constant[from]) {
+                if !word[from] && !wide_name(b, from) && (word[to] || kept && constant[from]) {
                     word[from] = true
                     changed = true
                 }
@@ -214,6 +259,11 @@ fn float_bank(b: ir.Body, f: frame.Frame, live: liveness.Live, arm: bool) -> Ban
         } else {
             18
         },
+        end: if arm {
+            48
+        } else {
+            last
+        },
     )
 }
 
@@ -234,11 +284,7 @@ fn lift(b: ir.Body, bank: Bank, mut h: Homes) {
         }
     }
     let low = bank.first
-    let high: u8 = if low == 32 {
-        48
-    } else {
-        32
-    }
+    let high = bank.end
     let mut used: Inline[bool, 48] = [false; 48]
     for loc in h.locs {
         if let machine.Reg(r) = loc && r >= low {

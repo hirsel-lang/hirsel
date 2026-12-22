@@ -1,0 +1,1139 @@
+// Whole vectors. Lowering passes sixteen bytes as two words, so this pairs the words again
+// before native code is selected: each `v128_` operation takes and gives one wide value, a
+// block parameter for each half becomes one for both, and neighbouring words of memory move
+// together. Words are put side by side, or taken apart, only where something needs it, in
+// the shallowest loop between the definition and the use.
+
+const PK_WIDE: u32 = 0x80000000
+
+// An operation, its operands and the block it stands in; `PackOnes` for any constant.
+type PkKey: plain + key {
+    op: machine.PackOp,
+    left: u64,
+    right: u64,
+    block: u64
+}
+
+type Pk {
+    flow: PrFlow,
+    idom: List[u64],
+    depth: List[u64],
+    sums: Sums,
+    consts: List[Option[u64]],
+    // The block and instruction defining each word, a parameter's being PR_NONE.
+    block: List[u64],
+    at: List[u64],
+    // Twice the wide value each word is part of, plus one for its high word.
+    half: List[u64],
+    // The wide value that holds two words.
+    pairs: Map[(u64, u64), u64],
+    made: Map[PkKey, u64],
+    // The same for each wide value as `block` and `at`, and the value it stands for.
+    wide_block: List[u64],
+    wide_at: List[u64],
+    // What goes before each instruction and each block's end.
+    before: List[List[ir.Inst]],
+    out: List[Option[ir.Inst]],
+    // Per edge, the positions of the target's parameters that travel as one, low first.
+    joined: List[List[(u64, u64, u64)]]
+}
+
+pkg fn whole_vectors(b: ir.Body) -> Option[ir.Body] {
+    let mut any = false
+    for row in b.calls {
+        if let ir.Runtime(r) = row.callee && machine.pack_spelled(b, r) != None {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut p = pk_facts(b)?
+    pk_params(b, mut p)
+    for t in clone(p.flow.order) {
+        pk_block(b, mut w, mut p, t)
+    }
+    pk_build(b, mut w, p)
+    pk_canonical(mut w)
+    pk_unused(mut w)
+    Some(w)
+}
+
+fn pk_facts(b: ir.Body) -> Option[Pk] {
+    let flow = pr_flow(b)?
+    let n = list.len(b.blocks)
+    let names: u64 = int.widen(b.values)
+    let mut consts: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut consts, names, None)
+    let mut block: List[u64] = ir.empty_list()
+    ir.fill(mut block, ir.names(b), PR_NONE)
+    let mut at = clone(block)
+    let mut half: List[u64] = ir.empty_list()
+    ir.fill(mut half, names, PR_NONE)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut all: List[u64] = ir.empty_list()
+    for t in 0u64 .. n {
+        let ps = b.blocks[t].params
+        for i in int.widen(ps.start) .. ir.end(ps) {
+            block[ir.value_name(b.pool[i])] = t
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for d in defs {
+                block[d] = t
+                at[d] = k
+                ir.push(mut all, d)
+            }
+            if let ir.Const(result: r, bits: bits) = b.insts[k] {
+                consts[ir.value_name(r)] = Some(bits)
+            }
+        }
+    }
+    if !pr_single(b, take all) {
+        return None
+    }
+    let idom = pr_idoms(flow, n)
+    let depth = pk_depths(flow, idom, n)
+    let mut before: List[List[ir.Inst]] = list.with_capacity(list.len(b.insts) + n)
+    for _ in 0u64 .. list.len(b.insts) + n {
+        ir.push(mut before, ir.empty_list())
+    }
+    let mut out: List[Option[ir.Inst]] = list.with_capacity(list.len(b.insts))
+    for inst in b.insts {
+        ir.push(mut out, Some(inst))
+    }
+    let mut joined: List[List[(u64, u64, u64)]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut joined, ir.empty_list())
+    }
+    Some(Pk(
+        flow: take flow,
+        idom: take idom,
+        depth: take depth,
+        sums: plain_sums(b),
+        consts: take consts,
+        block: take block,
+        at: take at,
+        half: take half,
+        pairs: map.new(),
+        made: map.new(),
+        wide_block: ir.empty_list(),
+        wide_at: ir.empty_list(),
+        before: take before,
+        out: take out,
+        joined: take joined,
+    ))
+}
+
+// How many loops hold each block.
+fn pk_depths(f: PrFlow, idom: List[u64], n: u64) -> List[u64] {
+    let mut depth: List[u64] = ir.empty_list()
+    ir.fill(mut depth, n, 0)
+    let mut seen: List[u64] = ir.empty_list()
+    ir.fill(mut seen, n, PR_NONE)
+    let mut pending: List[u64] = ir.empty_list()
+    for head in f.order {
+        for p in f.preds[head] {
+            if pr_dominates(idom, head, p) {
+                ir.push(mut pending, p)
+            }
+        }
+        if list.is_empty(pending) {
+            continue
+        }
+        seen[head] = head
+        depth[head] += 1
+        while let Some(t) = ir.pop(mut pending) {
+            if seen[t] == head {
+                continue
+            }
+            seen[t] = head
+            depth[t] += 1
+            for p in f.preds[t] {
+                ir.push(mut pending, p)
+            }
+        }
+    }
+    depth
+}
+
+fn pk_wide(mut p: Pk, block: u64, at: u64) -> u64 {
+    ir.push(mut p.wide_block, block)
+    ir.push(mut p.wide_at, at)
+    list.len(p.wide_block) - 1
+}
+
+// Records that wide value `x` holds words `lo` and `hi`.
+fn pk_holds(mut p: Pk, x: u64, lo: u64, hi: u64) {
+    ir.map_insert(mut p.pairs, (lo, hi), x)
+    if p.half[lo] == PR_NONE {
+        p.half[lo] = x * 2
+    }
+    if p.half[hi] == PR_NONE {
+        p.half[hi] = x * 2 + 1
+    }
+}
+
+fn pk_arg(b: ir.Body, row: ir.CallRow, i: u64) -> u64 {
+    match b.args[int.widen(row.args.start) + i] {
+        ir.ByValue(v) => ir.value_name(v),
+        ir.ByAddress(_) => PR_NONE,
+    }
+}
+
+// Finds the parameters that travel in pairs: those an operation reads as one vector, those
+// passed both halves of one, and through them the parameters of the blocks around.
+fn pk_params(b: ir.Body, mut p: Pk) {
+    let mut into: List[List[u64]] = list.with_capacity(list.len(b.blocks))
+    for _ in b.blocks {
+        ir.push(mut into, ir.empty_list())
+    }
+    let mut passed: Map[u64, List[(u64, u64)]] = map.new()
+    for e in 0u64 .. list.len(b.edges) {
+        if p.flow.src[e] == PR_NONE {
+            continue
+        }
+        let edge = b.edges[e]
+        ir.push(mut into[int.widen(edge.target.id)], e)
+        for i in 0u64 .. int.widen(edge.args.len) {
+            let v = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+            let mut have = option.unwrap_or(ir.map_remove(mut passed, v), ir.empty_list())
+            ir.push(mut have, (e, i))
+            ir.map_insert(mut passed, v, take have)
+        }
+    }
+    let mut wanted: List[(u64, u64)] = ir.empty_list()
+    let mut held: List[(u64, u64)] = ir.empty_list()
+    for t in clone(p.flow.order) {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let Some(op) = machine.pack_call(b, k) else {
+                continue
+            }
+            let ir.Call(call: c) = b.insts[k] else {
+                continue
+            }
+            let row = b.calls[int.widen(c.id)]
+            let (wides, _) = machine.pack_inputs(op)
+            for i in 0u64 .. wides {
+                ir.push(mut wanted, (pk_arg(b, row, 2 * i), pk_arg(b, row, 2 * i + 1)))
+            }
+            if machine.pack_wide(op) {
+                let first: u64 = int.widen(row.results.start)
+                let x = pk_wide(mut p, t, k)
+                let pair = (ir.value_name(b.pool[first]), ir.value_name(b.pool[first + 1]))
+                pk_holds(mut p, x, pair.0, pair.1)
+                ir.push(mut held, pair)
+            }
+        }
+    }
+    loop {
+        if let Some(pair) = ir.pop(mut wanted) {
+            let (lo, hi) = pair
+            if let Some(t) = pk_promote(b, mut p, lo, hi) {
+                ir.push(mut held, pair)
+                let i = pr_param_index(b, t, ir.ValueId(id: ir.narrow(lo)))
+                let j = pr_param_index(b, t, ir.ValueId(id: ir.narrow(hi)))
+                for e in into[t] {
+                    let at: u64 = int.widen(b.edges[e].args.start)
+                    ir.push(
+                        mut wanted,
+                        (ir.value_name(b.pool[at + i]), ir.value_name(b.pool[at + j])),
+                    )
+                }
+            }
+            continue
+        }
+        let Some((lo, hi)) = ir.pop(mut held) else {
+            break
+        }
+        let Some(ways) = view map.get(passed, lo) else {
+            continue
+        }
+        for way in ways {
+            let (e, i) = way
+            let args = b.edges[e].args
+            let t: u64 = int.widen(b.edges[e].target.id)
+            for j in 0u64 .. int.widen(args.len) {
+                if j != i && ir.value_name(b.pool[int.widen(args.start) + j]) == hi {
+                    let x = ir.value_name(ir.param(b, t, i))
+                    let y = ir.value_name(ir.param(b, t, j))
+                    ir.push(mut wanted, (x, y))
+                }
+            }
+        }
+    }
+}
+
+// Makes two words one parameter if they are two free ones of the same block.
+fn pk_promote(b: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u64] {
+    let t = p.block[lo]
+    if lo == hi
+        || t == 0
+        || t == PR_NONE
+        || p.block[hi] != t
+        || p.at[lo] != PR_NONE
+        || p.at[hi] != PR_NONE
+        || p.half[lo] != PR_NONE
+        || p.half[hi] != PR_NONE {
+        return None
+    }
+    let i = pr_param_index(b, t, ir.ValueId(id: ir.narrow(lo)))
+    let j = pr_param_index(b, t, ir.ValueId(id: ir.narrow(hi)))
+    let x = pk_wide(mut p, t, PR_NONE)
+    pk_holds(mut p, x, lo, hi)
+    ir.push(mut p.joined[t], (i, j, x))
+    Some(t)
+}
+
+// The first place in block `t` an instruction can go.
+fn pk_first(b: ir.Body, t: u64) -> u64 {
+    let r = b.blocks[t].insts
+    let start: u64 = int.widen(r.start)
+    if r.len != 0 && ir.opens_handler(b, start) {
+        start + 1
+    } else {
+        start
+    }
+}
+
+// Where to compute from something `def` defines at `at` what block `use` reads: the block
+// in the fewest loops on the way back, nearest the use, and the place in it.
+fn pk_spot(b: ir.Body, p: Pk, def: u64, at: u64, use: u64) -> (u64, u64) {
+    let mut best = use
+    let mut x = use
+    while x != def && p.idom[x] != x {
+        x = p.idom[x]
+        if p.depth[x] < p.depth[best] {
+            best = x
+        }
+    }
+    if best == def && at != PR_NONE {
+        (best, at + 1)
+    } else {
+        (best, pk_first(b, best))
+    }
+}
+
+// The later of two definitions, one of which dominates the other.
+fn pk_later(p: Pk, x: (u64, u64), y: (u64, u64)) -> (u64, u64) {
+    if x.0 == y.0 {
+        if y.1 == PR_NONE || x.1 != PR_NONE && x.1 > y.1 {
+            return x
+        }
+        return y
+    }
+    if pr_dominates(p.idom, x.0, y.0) {
+        y
+    } else {
+        x
+    }
+}
+
+fn pk_word(mut w: ir.Body) -> u64 {
+    w.values += 1
+    int.widen(w.values - 1)
+}
+
+fn pk_value(x: u64, wide: bool) -> ir.ValueId {
+    let id: u32 = ir.narrow(x)
+    ir.ValueId(
+        id: if wide {
+            id | PK_WIDE
+        } else {
+            id
+        },
+    )
+}
+
+// What the pass writes besides the operations lowering wrote.
+fn pk_name(mut w: ir.Body, op: machine.PackOp) -> ir.Callee {
+    let name = match op {
+        machine.PackZero => "zero",
+        machine.PackOnes => "ones",
+        machine.PackSplatI64 => "splat_i64",
+        machine.PackLow => "low",
+        machine.PackHigh => "high",
+        machine.PackLowLow => "low_low",
+        machine.PackLowHigh => "low_high",
+        machine.PackHighLow => "high_low",
+        machine.PackHighHigh => "high_high",
+        machine.PackCanonicalF32 => "canonical_f32",
+        machine.PackCanonicalF64 => "canonical_f64",
+        _ => "join",
+    }
+    let text = ir.cat2(machine.PACK_PREFIX, name)
+    let at = string.byte_len(w.spelling)
+    ir.put_text(mut w.spelling, text)
+    ir.Runtime(ir.Range(start: ir.narrow(at), len: ir.narrow(string.byte_len(text))))
+}
+
+fn pk_call(
+    mut w: ir.Body,
+    callee: ir.Callee,
+    args: List[ir.ValueId],
+    result: ir.ValueId,
+) -> ir.Inst {
+    let start = list.len(w.args)
+    for v in args {
+        ir.push(mut w.args, ir.ByValue(v))
+    }
+    let results = list.len(w.pool)
+    ir.push(mut w.pool, result)
+    let row = ir.CallRow(
+        callee: callee,
+        args: ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(args))),
+        results: ir.Range(start: ir.narrow(results), len: 1),
+        fail: None,
+    )
+    ir.push(mut w.calls, row)
+    ir.Call(call: ir.CallId(id: ir.narrow(list.len(w.calls) - 1)))
+}
+
+fn pk_insert(mut p: Pk, spot: (u64, u64), inst: ir.Inst) {
+    ir.push(mut p.before[spot.0 + spot.1], inst)
+}
+
+// Word `v` in block `t`, taken out of its vector if it is only there.
+fn pk_use(b: ir.Body, mut w: ir.Body, mut p: Pk, v: u64, t: u64) -> u64 {
+    if v >= list.len(p.half) || p.half[v] == PR_NONE {
+        return v
+    }
+    let x = p.half[v] / 2
+    let op = if p.half[v] % 2 == 0 {
+        machine.PackLow
+    } else {
+        machine.PackHigh
+    }
+    let spot = pk_spot(b, p, p.wide_block[x], p.wide_at[x], t)
+    let key = PkKey(op: op, left: x, right: PR_NONE, block: spot.0)
+    if let Some(have) = ir.map_get(p.made, key) {
+        return have
+    }
+    let word = pk_word(mut w)
+    ir.map_insert(mut p.made, key, word)
+    let callee = pk_name(mut w, op)
+    let inst = pk_call(mut w, callee, [pk_value(x, true)], pk_value(word, false))
+    pk_insert(mut p, spot, inst)
+    word
+}
+
+// Where word `v` is defined, a constant being anywhere.
+fn pk_origin(p: Pk, v: u64) -> (u64, u64) {
+    if v < list.len(p.consts) && p.consts[v] != None {
+        return (0u64, PR_NONE)
+    }
+    if v < list.len(p.half) && p.half[v] != PR_NONE {
+        let x = p.half[v] / 2
+        return (p.wide_block[x], p.wide_at[x])
+    }
+    (p.block[v], p.at[v])
+}
+
+// Word `v` at a place its definition reaches, a constant made again there.
+fn pk_near(b: ir.Body, mut w: ir.Body, mut p: Pk, v: u64, spot: (u64, u64)) -> u64 {
+    match p.consts[v] {
+        Some(bits) => {
+            let word = pk_word(mut w)
+            pk_insert(mut p, spot, ir.Const(result: pk_value(word, false), bits: bits))
+            word
+        }
+        None => pk_use(b, mut w, mut p, v, spot.0),
+    }
+}
+
+// A vector `op` makes of two values where `spot` is, or the one already made there.
+fn pk_make(
+    mut w: ir.Body,
+    mut p: Pk,
+    op: machine.PackOp,
+    key: PkKey,
+    spot: (u64, u64),
+    args: List[ir.ValueId],
+) -> u64 {
+    let x = pk_wide(
+        mut p,
+        spot.0,
+        if spot.1 == 0 {
+            PR_NONE
+        } else {
+            spot.1 - 1
+        },
+    )
+    ir.map_insert(mut p.made, key, x)
+    let callee = pk_name(mut w, op)
+    let inst = pk_call(mut w, callee, args, pk_value(x, true))
+    pk_insert(mut p, spot, inst)
+    x
+}
+
+// The vector of words `lo` and `hi`, for block `t`.
+fn pk_pair(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64, t: u64) -> u64 {
+    if let Some(x) = ir.map_get(p.pairs, (lo, hi)) {
+        return x
+    }
+    if let (Some(x), Some(y)) = (p.consts[lo], p.consts[hi]) {
+        return pk_bits(b, mut w, mut p, x, y, t)
+    }
+    let (l, h) = (p.half[lo], p.half[hi])
+    if l != PR_NONE && h != PR_NONE {
+        let op = match (l % 2, h % 2) {
+            (0u64, 0u64) => machine.PackLowLow,
+            (0u64, _) => machine.PackLowHigh,
+            (_, 0u64) => machine.PackHighLow,
+            _ => machine.PackHighHigh,
+        }
+        let def = pk_later(p, pk_origin(p, lo), pk_origin(p, hi))
+        let spot = pk_spot(b, p, def.0, def.1, t)
+        let key = PkKey(op: op, left: l / 2, right: h / 2, block: spot.0)
+        if let Some(have) = ir.map_get(p.made, key) {
+            return have
+        }
+        let args: List[ir.ValueId] = [pk_value(l / 2, true), pk_value(h / 2, true)]
+        return pk_make(mut w, mut p, op, key, spot, args)
+    }
+    if let Some(x) = pk_load(b, mut w, mut p, lo, hi) {
+        return x
+    }
+    let def = pk_later(p, pk_origin(p, lo), pk_origin(p, hi))
+    let spot = pk_spot(b, p, def.0, def.1, t)
+    let op = if lo == hi {
+        machine.PackSplatI64
+    } else {
+        machine.PackJoin
+    }
+    let key = PkKey(op: op, left: lo, right: hi, block: spot.0)
+    if let Some(have) = ir.map_get(p.made, key) {
+        return have
+    }
+    let mut args: List[ir.ValueId] = [pk_value(pk_near(b, mut w, mut p, lo, spot), false)]
+    if lo != hi {
+        ir.push(mut args, pk_value(pk_near(b, mut w, mut p, hi, spot), false))
+    }
+    pk_make(mut w, mut p, op, key, spot, args)
+}
+
+// A constant vector. It has no definition to follow, so its place is the block in the fewest
+// loops around the use.
+fn pk_bits(b: ir.Body, mut w: ir.Body, mut p: Pk, x: u64, y: u64, t: u64) -> u64 {
+    let spot = pk_spot(b, p, 0, PR_NONE, t)
+    let key = PkKey(op: machine.PackOnes, left: x, right: y, block: spot.0)
+    if let Some(have) = ir.map_get(p.made, key) {
+        return have
+    }
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    let op = if x == 0 && y == 0 {
+        machine.PackZero
+    } else if x == VEC_ONES && y == VEC_ONES {
+        machine.PackOnes
+    } else {
+        let lo = pk_value(pk_word(mut w), false)
+        pk_insert(mut p, spot, ir.Const(result: lo, bits: x))
+        ir.push(mut args, lo)
+        if x == y {
+            machine.PackSplatI64
+        } else {
+            let hi = pk_value(pk_word(mut w), false)
+            pk_insert(mut p, spot, ir.Const(result: hi, bits: y))
+            ir.push(mut args, hi)
+            machine.PackJoin
+        }
+    }
+    pk_make(mut w, mut p, op, key, spot, args)
+}
+
+// Two neighbouring words of memory read with nothing written between.
+fn pk_load(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u64] {
+    let (k0, k1) = (p.at[lo], p.at[hi])
+    if lo == hi || k0 == PR_NONE || k1 == PR_NONE || p.block[lo] != p.block[hi] {
+        return None
+    }
+    let (ir.Read(address: x, ..), ir.Read(address: y, ..)) = (b.insts[k0], b.insts[k1]) else {
+        return None
+    }
+    if !pk_beside(b, p, x, y) {
+        return None
+    }
+    let (first, last) = if k0 < k1 {
+        (k0, k1)
+    } else {
+        (k1, k0)
+    }
+    for k in first .. last {
+        if pk_writes(b, p, b.insts[k]) {
+            return None
+        }
+    }
+    let t = p.block[lo]
+    let made = pk_wide(mut p, t, last)
+    pk_holds_pair(mut p, made, lo, hi)
+    let at = pk_address(b, mut w, mut p, x, t, (t, last + 1))
+    pk_insert(mut p, (t, last + 1), ir.Read(result: pk_value(made, true), address: at))
+    Some(made)
+}
+
+// Unlike `pk_holds`, the words have places of their own.
+fn pk_holds_pair(mut p: Pk, x: u64, lo: u64, hi: u64) {
+    ir.map_insert(mut p.pairs, (lo, hi), x)
+}
+
+// Whether `y` is the word after `x`.
+fn pk_beside(b: ir.Body, p: Pk, x: ir.AddressId, y: ir.AddressId) -> bool {
+    if let (Some(lower), Some(upper)) = (held_at(b, p.sums, x), held_at(b, p.sums, y)) {
+        return same_place(lower, upper)
+            && lower.root < p.sums.names
+            && lower.width == 8
+            && upper.width == 8
+            && int.wrapping_sub(upper.offset, lower.offset) == 8
+    }
+    let (a, c) = (b.addresses[int.widen(x.id)], b.addresses[int.widen(y.id)])
+    if a.base != c.base || a.steps.len != c.steps.len || a.steps.len == 0 {
+        return false
+    }
+    let last = a.steps.len - 1
+    for i in 0u32 .. last {
+        if b.steps[int.widen(a.steps.start + i)] != b.steps[int.widen(c.steps.start + i)] {
+            return false
+        }
+    }
+    match (b.steps[int.widen(a.steps.start + last)], b.steps[int.widen(c.steps.start + last)]) {
+        (ir.Field(m), ir.Field(n)) => n == m + 1,
+        _ => false,
+    }
+}
+
+fn pk_writes(b: ir.Body, p: Pk, inst: ir.Inst) -> bool {
+    match inst {
+        ir.Store(..) | ir.Drop(..) | ir.Tick(..) => true,
+        ir.Call(call: c) => !p.sums.quiet[int.widen(c.id)],
+        _ => false,
+    }
+}
+
+// The same address again, placed at `spot`.
+fn pk_address(
+    b: ir.Body,
+    mut w: ir.Body,
+    mut p: Pk,
+    a: ir.AddressId,
+    t: u64,
+    spot: (u64, u64),
+) -> ir.AddressId {
+    let row = b.addresses[int.widen(a.id)]
+    let base = match row.base {
+        ir.ValueBase(v) => {
+            let x = pk_use(b, mut w, mut p, ir.value_name(v), t)
+            ir.ValueBase(pk_value(x, false))
+        }
+        other => other,
+    }
+    let start = list.len(w.steps)
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        let step = pk_step(b, mut w, mut p, b.steps[i], t)
+        ir.push(mut w.steps, step)
+    }
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(base: base, steps: ir.Range(start: ir.narrow(start), len: row.steps.len)),
+    )
+    let fresh = ir.AddressId(id: ir.narrow(list.len(w.addresses) - 1))
+    pk_insert(mut p, spot, ir.Place(address: fresh, fail: None))
+    fresh
+}
+
+fn pk_step(b: ir.Body, mut w: ir.Body, mut p: Pk, step: ir.Step, t: u64) -> ir.Step {
+    match step {
+        ir.Index(v) => ir.Index(pk_swap(b, mut w, mut p, v, t)),
+        ir.Element(v) => ir.Element(pk_swap(b, mut w, mut p, v, t)),
+        ir.Byte(v) => ir.Byte(pk_swap(b, mut w, mut p, v, t)),
+        other => other,
+    }
+}
+
+fn pk_swap(b: ir.Body, mut w: ir.Body, mut p: Pk, v: ir.ValueId, t: u64) -> ir.ValueId {
+    pk_value(pk_use(b, mut w, mut p, ir.value_name(v), t), false)
+}
+
+fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
+    let r = b.blocks[t].insts
+    let mut stored: Option[(u64, ir.AddressId, u64)] = None
+    for k in int.widen(r.start) .. ir.end(r) {
+        let inst = b.insts[k]
+        if let Some(op) = machine.pack_call(b, k) {
+            pk_operation(b, mut w, mut p, t, k, op)
+            continue
+        }
+        if let ir.Store(address: a, value: v) = inst {
+            let word = ir.value_name(v)
+            if let Some((k0, a0, v0)) = stored {
+                let low = pk_beside(b, p, a0, a)
+                let pair = if low {
+                    (v0, word)
+                } else {
+                    (word, v0)
+                }
+                let beside = low || pk_beside(b, p, a, a0)
+                if let Some(x) = ir.map_get(p.pairs, pair) && beside {
+                    let base = if low {
+                        a0
+                    } else {
+                        a
+                    }
+                    let at = pk_address(b, mut w, mut p, base, t, (t, k))
+                    p.out[k0] = None
+                    p.out[k] = Some(ir.Store(address: at, value: pk_value(x, true)))
+                    stored = None
+                    continue
+                }
+            }
+            stored = Some((k, a, word))
+        } else if pk_fences(b, p, inst) {
+            stored = None
+        }
+        let next = pk_inst(b, mut w, mut p, inst, t)
+        p.out[k] = Some(next)
+    }
+    pk_term(b, mut w, mut p, t)
+}
+
+// Whether a store cannot move down past `inst`.
+fn pk_fences(b: ir.Body, p: Pk, inst: ir.Inst) -> bool {
+    match inst {
+        ir.Read(..) => true,
+        _ => pk_writes(b, p, inst) || ir.fail_of(b, inst) != None,
+    }
+}
+
+fn pk_operation(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64, k: u64, op: machine.PackOp) {
+    let ir.Call(call: c) = b.insts[k] else {
+        return
+    }
+    let row = b.calls[int.widen(c.id)]
+    let (wides, words) = machine.pack_inputs(op)
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    let mut ids: List[u64] = ir.empty_list()
+    let mut def = (0u64, PR_NONE)
+    for i in 0u64 .. wides {
+        let x = pk_pair(b, mut w, mut p, pk_arg(b, row, 2 * i), pk_arg(b, row, 2 * i + 1), t)
+        def = pk_later(p, def, (p.wide_block[x], p.wide_at[x]))
+        ir.push(mut ids, x)
+        ir.push(mut args, pk_value(x, true))
+    }
+    for i in 0u64 .. words {
+        def = pk_later(p, def, pk_origin(p, pk_arg(b, row, 2 * wides + i)))
+    }
+    let first: u64 = int.widen(row.results.start)
+    if !machine.pack_wide(op) {
+        let result = b.pool[first]
+        p.out[k] = Some(pk_call(mut w, row.callee, args, result))
+        return
+    }
+    let mut spot = pk_spot(b, p, def.0, def.1, t)
+    let moved = p.depth[spot.0] < p.depth[t]
+    if !moved {
+        spot = (t, k)
+    }
+    for i in 0u64 .. words {
+        let v = pk_arg(b, row, 2 * wides + i)
+        let word = if moved {
+            pk_near(b, mut w, mut p, v, spot)
+        } else {
+            pk_use(b, mut w, mut p, v, t)
+        }
+        ir.push(mut ids, word)
+        ir.push(mut args, pk_value(word, false))
+    }
+    let pair = (ir.value_name(b.pool[first]), ir.value_name(b.pool[first + 1]))
+    let x = option.unwrap_or(ir.map_get(p.pairs, pair), 0)
+    if moved {
+        p.wide_block[x] = spot.0
+        p.wide_at[x] = if spot.1 == 0 {
+            PR_NONE
+        } else {
+            spot.1 - 1
+        }
+    }
+    let inst = pk_call(mut w, row.callee, args, pk_value(x, true))
+    if moved {
+        p.out[k] = None
+        pk_insert(mut p, spot, inst)
+    } else {
+        p.out[k] = Some(inst)
+    }
+}
+
+// The instruction with each word it reads taken from where it is now.
+fn pk_inst(b: ir.Body, mut w: ir.Body, mut p: Pk, inst: ir.Inst, t: u64) -> ir.Inst {
+    match inst {
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
+            let left = pk_swap(b, mut w, mut p, l, t)
+            let right = pk_swap(b, mut w, mut p, x, t)
+            ir.Binary(op: op, ty: ty, result: r, left: left, right: right, fail: f)
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: l, right: x) => {
+            let left = pk_swap(b, mut w, mut p, l, t)
+            let right = pk_swap(b, mut w, mut p, x, t)
+            ir.Compare(op: op, ty: ty, result: r, left: left, right: right)
+        }
+        ir.Store(address: a, value: v) => {
+            ir.Store(address: a, value: pk_swap(b, mut w, mut p, v, t))
+        }
+        ir.Place(address: a, ..) => {
+            let row = b.addresses[int.widen(a.id)]
+            if let ir.ValueBase(v) = row.base {
+                w.addresses[int.widen(a.id)].base = ir.ValueBase(pk_swap(b, mut w, mut p, v, t))
+            }
+            for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+                w.steps[i] = pk_step(b, mut w, mut p, b.steps[i], t)
+            }
+            inst
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Indirect(v) = row.callee {
+                w.calls[int.widen(c.id)].callee = ir.Indirect(pk_swap(b, mut w, mut p, v, t))
+            }
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                if let ir.ByValue(v) = b.args[i] {
+                    w.args[i] = ir.ByValue(pk_swap(b, mut w, mut p, v, t))
+                }
+            }
+            inst
+        }
+        other => other,
+    }
+}
+
+fn pk_term(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
+    let mut edges: List[u64] = ir.empty_list()
+    rw_term_edges(b, t, mut edges)
+    for e in edges {
+        pk_edge(b, mut w, mut p, t, e)
+    }
+    w.blocks[t].term = match b.blocks[t].term {
+        ir.Branch(condition: c, yes: y, no: n) => {
+            ir.Branch(condition: pk_swap(b, mut w, mut p, c, t), yes: y, no: n)
+        }
+        ir.Switch(value: v, arms: a, otherwise: o) => {
+            ir.Switch(value: pk_swap(b, mut w, mut p, v, t), arms: a, otherwise: o)
+        }
+        ir.Raise(cause: ir.Capacity(requested: q, available: a), cleanup: cl) => {
+            let requested = pk_swap(b, mut w, mut p, q, t)
+            let available = pk_swap(b, mut w, mut p, a, t)
+            ir.Raise(cause: ir.Capacity(requested: requested, available: available), cleanup: cl)
+        }
+        ir.Return(r) => {
+            for i in int.widen(r.start) .. ir.end(r) {
+                w.pool[i] = pk_swap(b, mut w, mut p, b.pool[i], t)
+            }
+            ir.Return(r)
+        }
+        other => other,
+    }
+}
+
+// The edge's words, then one wide value for each pair its target takes as one.
+fn pk_edge(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64, e: u64) {
+    let args = b.edges[e].args
+    let base: u64 = int.widen(args.start)
+    let to: u64 = int.widen(b.edges[e].target.id)
+    let joined = clone(p.joined[to])
+    let mut next: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. int.widen(args.len) {
+        if !pk_joins(joined, i) {
+            ir.push(mut next, pk_swap(b, mut w, mut p, b.pool[base + i], t))
+        }
+    }
+    for pair in joined {
+        let lo = ir.value_name(b.pool[base + pair.0])
+        let hi = ir.value_name(b.pool[base + pair.1])
+        ir.push(mut next, pk_value(pk_pair(b, mut w, mut p, lo, hi, t), true))
+    }
+    w.edges[e].args = pk_pool(mut w, next)
+}
+
+fn pk_joins(joined: List[(u64, u64, u64)], i: u64) -> bool {
+    for pair in joined {
+        if pair.0 == i || pair.1 == i {
+            return true
+        }
+    }
+    false
+}
+
+fn pk_pool(mut w: ir.Body, items: List[ir.ValueId]) -> ir.Range {
+    let start = list.len(w.pool)
+    ir.extend(mut w.pool, items)
+    ir.Range(start: ir.narrow(start), len: ir.narrow(list.len(items)))
+}
+
+// Lays the body out again with what the pass made, each wide value after every word. A block
+// nothing reaches keeps only its place.
+fn pk_build(b: ir.Body, mut w: ir.Body, p: Pk) {
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for e in 0u64 .. list.len(b.edges) {
+        if p.flow.src[e] == PR_NONE {
+            w.edges[e].args = ir.Range(start: 0, len: 0)
+        }
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(insts)
+        let r = b.blocks[t].insts
+        if !p.flow.reach[t] {
+            w.blocks[
+                t
+            ] = ir.Block(
+                params: ir.Range(start: 0, len: 0),
+                insts: ir.Range(start: ir.narrow(start), len: 0),
+                term: ir.Unreachable,
+            )
+            continue
+        }
+        for k in int.widen(r.start) .. ir.end(r) + 1 {
+            let origin = if k < ir.end(r) {
+                b.origins[k]
+            } else {
+                ir.origin(0, false, 0)
+            }
+            for inst in p.before[k + t] {
+                ir.push(mut insts, inst)
+                ir.push(mut origins, origin)
+            }
+            if k == ir.end(r) {
+                continue
+            }
+            if let Some(inst) = p.out[k] {
+                ir.push(mut insts, inst)
+                ir.push(mut origins, origin)
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+        if list.is_empty(p.joined[t]) {
+            continue
+        }
+        let ps = b.blocks[t].params
+        let mut next: List[ir.ValueId] = ir.empty_list()
+        for i in 0u64 .. int.widen(ps.len) {
+            if !pk_joins(p.joined[t], i) {
+                ir.push(mut next, b.pool[int.widen(ps.start) + i])
+            }
+        }
+        for pair in p.joined[t] {
+            ir.push(mut next, pk_value(pair.2, true))
+        }
+        w.blocks[t].params = pk_pool(mut w, next)
+    }
+    w.insts = take insts
+    w.origins = take origins
+    let words = w.values
+    w.packed = words
+    w.values += ir.narrow(list.len(p.wide_block))
+    for i in 0u64 .. list.len(w.pool) {
+        w.pool[i] = pk_final(w.pool[i], words)
+    }
+    for i in 0u64 .. list.len(w.args) {
+        if let ir.ByValue(v) = w.args[i] {
+            w.args[i] = ir.ByValue(pk_final(v, words))
+        }
+    }
+    for i in 0u64 .. list.len(w.insts) {
+        w.insts[i] = match w.insts[i] {
+            ir.Read(result: r, address: a) => ir.Read(result: pk_final(r, words), address: a),
+            ir.Store(address: a, value: v) => ir.Store(address: a, value: pk_final(v, words)),
+            other => other,
+        }
+    }
+}
+
+fn pk_range(start: u64, end: u64) -> ir.Range {
+    ir.Range(start: ir.narrow(start), len: ir.narrow(end - start))
+}
+
+fn pk_final(v: ir.ValueId, words: u32) -> ir.ValueId {
+    if v.id & PK_WIDE == 0 {
+        v
+    } else {
+        ir.ValueId(id: (v.id ^ PK_WIDE) + words)
+    }
+}
+
+// Arithmetic leaves a NaN as the processor made it. The bits show unless only arithmetic and
+// comparisons on the same lanes read the vector, or the words taken out of it.
+fn pk_canonical(mut w: ir.Body) {
+    let first: u64 = int.widen(w.packed)
+    let n: u64 = int.widen(w.values)
+    let mut shown: Inline[List[bool], 2] = [ir.empty_list(), ir.empty_list()]
+    let mut lane: List[Option[bool]] = ir.empty_list()
+    ir.fill(mut lane, list.len(w.insts), None)
+    let mut any = false
+    for k in 0u64 .. list.len(w.insts) {
+        if let Some(op) = machine.inline_pack(w, k) {
+            lane[k] = machine.pack_math(op)
+            any = any || lane[k] != None
+        }
+    }
+    if !any {
+        return
+    }
+    for wide in [false, true] {
+        let mut show: List[bool] = ir.empty_list()
+        ir.fill(mut show, ir.names(w), false)
+        let mut half: List[(u64, u64)] = ir.empty_list()
+        let mut uses: List[u64] = ir.empty_list()
+        let mut defs: List[u64] = ir.empty_list()
+        for k in 0u64 .. list.len(w.insts) {
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[k], mut uses, mut defs)
+            let reads = match machine.inline_pack(w, k) {
+                Some(op) => {
+                    if wide && (op == machine.PackLow || op == machine.PackHigh) {
+                        ir.push(mut half, (defs[0], uses[0]))
+                        continue
+                    }
+                    machine.pack_reads(op) == Some(wide)
+                }
+                None => match machine.inline_float(w, k) {
+                    Some(
+                        (op, double),
+                    ) => double == wide && op != machine.FFromI64 && op != machine.FFromU64,
+                    None => false,
+                },
+            }
+            if !reads {
+                for x in uses {
+                    show[x] = true
+                }
+            }
+        }
+        ir.clear(mut uses)
+        for t in 0u64 .. list.len(w.blocks) {
+            match w.blocks[t].term {
+                ir.Jump(..) => {}
+                ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => {
+                    show[ir.value_name(v)] = true
+                }
+                _ => ir.terminator_uses(w, t, mut uses),
+            }
+        }
+        for x in uses {
+            show[x] = true
+        }
+        let mut changed = true
+        while changed {
+            changed = false
+            for each in half {
+                if show[each.0] && !show[each.1] {
+                    show[each.1] = true
+                    changed = true
+                }
+            }
+            for e in w.edges {
+                let t: u64 = int.widen(e.target.id)
+                for j in 0u64 .. int.widen(e.args.len) {
+                    let from = ir.value_name(w.pool[int.widen(e.args.start) + j])
+                    if !show[from] && show[ir.value_name(ir.param(w, t, j))] {
+                        show[from] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+        shown[
+            if wide {
+                1
+            } else {
+                0
+            }
+        ] = take show
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts))
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        let r = w.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            ir.push(mut insts, w.insts[k])
+            ir.push(mut origins, w.origins[k])
+            let Some(wide) = lane[k] else {
+                continue
+            }
+            let ir.Call(call: c) = w.insts[k] else {
+                continue
+            }
+            let at: u64 = int.widen(w.calls[int.widen(c.id)].results.start)
+            let result = w.pool[at]
+            let show = view shown[
+                if wide {
+                    1
+                } else {
+                    0
+                }
+            ]
+            if !show[ir.value_name(result)] {
+                continue
+            }
+            let raw = ir.ValueId(id: w.values)
+            w.values += 1
+            w.pool[at] = raw
+            let op = if wide {
+                machine.PackCanonicalF64
+            } else {
+                machine.PackCanonicalF32
+            }
+            let callee = pk_name(mut w, op)
+            ir.push(mut insts, pk_call(mut w, callee, [raw], result))
+            ir.push(mut origins, w.origins[k])
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+}
+
+// Removes what computes values nothing reads.
+fn pk_unused(mut w: ir.Body) {
+    let mut defs: List[u64] = ir.empty_list()
+    let mut uses = word_uses(w, mut defs)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    let mut used: List[u64] = ir.empty_list()
+    let mut again = true
+    while again {
+        again = false
+        let mut i = list.len(w.insts)
+        while i > 0 {
+            i -= 1
+            let plain = match w.insts[i] {
+                ir.Const(..)
+                    | ir.Compare(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..) => true,
+                ir.Call(..) => machine.inline_pack(w, i) != None,
+                _ => false,
+            }
+            if gone[i] || !plain {
+                continue
+            }
+            ir.clear(mut used)
+            ir.clear(mut defs)
+            ir.operands(w, w.insts[i], mut used, mut defs)
+            if uses[defs[0]] != 0 {
+                continue
+            }
+            gone[i] = true
+            again = true
+            for u in used {
+                uses[u] -= 1
+            }
+        }
+    }
+    pr_apply(mut w, ir.empty_list(), gone)
+}

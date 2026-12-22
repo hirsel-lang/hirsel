@@ -252,12 +252,12 @@ fn spill(insns: List[aarch64.Insn], at: u64, access: aarch64.Access) -> Option[(
     Some((off + o, i + 1))
 }
 
-fn quad(mut ops: List[Op], load: bool, off: u64) {
+fn quad(mut ops: List[Op], load: bool, rt: u8, off: u64) {
     if off < 65536 {
-        ir.push(mut ops, Quad(load: load, rt: 7, rn: aarch64.SP, offset: off))
+        ir.push(mut ops, Quad(load: load, rt: rt, rn: aarch64.SP, offset: off))
     } else {
         adjust(mut ops, false, aarch64.FAR, aarch64.SP, off & ~0xFFFu64)
-        ir.push(mut ops, Quad(load: load, rt: 7, rn: aarch64.FAR, offset: off & 0xFFF))
+        ir.push(mut ops, Quad(load: load, rt: rt, rn: aarch64.FAR, offset: off & 0xFFF))
     }
 }
 
@@ -269,11 +269,11 @@ fn spill_pair(mut ops: List[Op], insns: List[aarch64.Insn], at: u64) -> Option[u
     let (c, k) = spill(insns, j, aarch64.Load)?
     let (d, end) = spill(insns, k, aarch64.Store)?
     if a % 16 == 0 && c == a + 8 && b % 16 == 0 && d == b + 8 {
-        quad(mut ops, true, a)
-        quad(mut ops, false, b)
+        quad(mut ops, true, 7, a)
+        quad(mut ops, false, 7, b)
     } else if c % 16 == 0 && a == c + 8 && d % 16 == 0 && b == d + 8 {
-        quad(mut ops, true, c)
-        quad(mut ops, false, d)
+        quad(mut ops, true, 7, c)
+        quad(mut ops, false, 7, d)
     } else {
         return None
     }
@@ -286,69 +286,6 @@ fn to_bank(rd: u8, rn: u8) -> aarch64.Insn {
 
 fn bank_copy(rd: u8, rn: u8) -> aarch64.Insn {
     aarch64.FUnary(op: aarch64.Fmov, prec: aarch64.F64, rd: rd, rn: rn)
-}
-
-// Transfers in which a float register is a source or a destination. The mover breaks a cycle
-// through r11, which is v7 when every destination is a float register, and reaches a frame
-// slot through r10.
-fn bank_transfers(
-    mut ops: List[Op],
-    frame: u64,
-    take dst: List[machine.Loc],
-    take src: List[machine.Loc],
-    floats: bool,
-) {
-    let mut moves: List[machine.Op] = ir.empty_list()
-    direct.parallel(mut moves, take dst, take src)
-    for m in moves {
-        match m {
-            machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => {
-                let into = d >= 32 || floats && d == machine.R11
-                let from = r >= 32 || floats && r == machine.R11
-                let rd = if !into {
-                    d
-                } else if d == machine.R11 {
-                    7
-                } else {
-                    d - 16
-                }
-                let rn = if !from {
-                    r
-                } else if r == machine.R11 {
-                    7
-                } else {
-                    r - 16
-                }
-                emit(
-                    mut ops,
-                    if into && from {
-                        bank_copy(rd, rn)
-                    } else if into {
-                        to_bank(rd, rn)
-                    } else if from {
-                        aarch64.FInt(
-                            op: aarch64.FmovToGen,
-                            width: aarch64.X64,
-                            prec: aarch64.F64,
-                            rd: rd,
-                            rn: rn,
-                        )
-                    } else {
-                        aarch64.mov(rd, rn)
-                    },
-                )
-            }
-            machine.Move(
-                dst: machine.Reg(d),
-                src: machine.Slot(off),
-            ) => access(mut ops, aarch64.Load, d, sp_offset(frame, off)),
-            machine.Move(
-                dst: machine.Slot(off),
-                src: machine.Reg(r),
-            ) => access(mut ops, aarch64.Store, r, sp_offset(frame, off)),
-            _ => fail("invalid float edge"),
-        }
-    }
 }
 
 fn floating(at: machine.Loc) -> bool {
@@ -370,7 +307,7 @@ fn transfers(
     let mut fs: List[machine.Loc] = ir.empty_list()
     for i in 0u64 .. list.len(dst) {
         if floating(src[i]) && !floating(dst[i]) {
-            bank_transfers(mut ops, frame, clone(dst), clone(src), false)
+            bank_transfers(mut ops, frame, clone(dst), clone(src), [], false)
             return Ok(())
         }
     }
@@ -385,7 +322,7 @@ fn transfers(
     }
     if !list.is_empty(fd) {
         // They read word homes the other transfers may change.
-        bank_transfers(mut ops, frame, take fd, take fs, true)
+        bank_transfers(mut ops, frame, take fd, take fs, [], true)
     }
     let insns = aarch64.transfers(d, f) ?=> Moves
     let mut i = 0u64
@@ -1109,6 +1046,9 @@ fn inst_ops(
         }
         ir.Read(result: r, address: a) => {
             let base = operand(mut ops, s, T1, ir.address_name(b, a))
+            if machine.is_wide(b, r) {
+                return Ok(load_wide(mut ops, s, ir.value_name(r), base))
+            }
             let dst = destination(s, ir.value_name(r))
             let (width, signed) = direct.access(b, a)
             let load = if signed {
@@ -1133,6 +1073,9 @@ fn inst_ops(
         }
         ir.Store(address: a, value: v) => {
             let base = operand(mut ops, s, T1, ir.address_name(b, a))
+            if machine.is_wide(b, v) {
+                return Ok(store_wide(mut ops, s, ir.value_name(v), base))
+            }
             let data = operand(mut ops, s, T0, ir.value_name(v))
             let (width, _) = direct.access(b, a)
             let size = size_of(width)
@@ -1170,6 +1113,9 @@ fn inst_ops(
             let row = b.calls[int.widen(c.id)]
             if let Some(f) = float_op(b, k) {
                 return float_call(b, s, k, f, row, mut ops, mut pool)
+            }
+            if let Some(op) = machine.inline_pack(b, k) {
+                return Ok(pack_ops(b, s, k, op, row, mut ops))
             }
             if let Some(op) = machine.inline_simd(b, k) {
                 simd_call(b, s, row, op, mut ops)
@@ -1575,67 +1521,29 @@ fn byte_mask(mut ops: List[Op], dst: u8) {
     )
     emit(
         mut ops,
-        aarch64.MoveWide(
-            op: aarch64.Movz,
-            width: aarch64.X64,
-            rd: T2,
-            imm: 0x4081,
-            shift: 0,
-        ),
+        aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: T2, imm: 0x4081, shift: 0),
     )
     emit(
         mut ops,
-        aarch64.MoveWide(
-            op: aarch64.Movk,
-            width: aarch64.X64,
-            rd: T2,
-            imm: 0x1020,
-            shift: 16,
-        ),
+        aarch64.MoveWide(op: aarch64.Movk, width: aarch64.X64, rd: T2, imm: 0x1020, shift: 16),
     )
     emit(
         mut ops,
-        aarch64.MoveWide(
-            op: aarch64.Movk,
-            width: aarch64.X64,
-            rd: T2,
-            imm: 0x0408,
-            shift: 32,
-        ),
+        aarch64.MoveWide(op: aarch64.Movk, width: aarch64.X64, rd: T2, imm: 0x0408, shift: 32),
     )
     emit(
         mut ops,
-        aarch64.MoveWide(
-            op: aarch64.Movk,
-            width: aarch64.X64,
-            rd: T2,
-            imm: 0x0002,
-            shift: 48,
-        ),
+        aarch64.MoveWide(op: aarch64.Movk, width: aarch64.X64, rd: T2, imm: 0x0002, shift: 48),
     )
     emit(mut ops, mul(T0, T0, T2))
     emit(mut ops, mul(T1, T1, T2))
     emit(
         mut ops,
-        aarch64.Bitfield(
-            op: aarch64.Ubfm,
-            width: aarch64.X64,
-            rd: T0,
-            rn: T0,
-            immr: 56,
-            imms: 63,
-        ),
+        aarch64.Bitfield(op: aarch64.Ubfm, width: aarch64.X64, rd: T0, rn: T0, immr: 56, imms: 63),
     )
     emit(
         mut ops,
-        aarch64.Bitfield(
-            op: aarch64.Ubfm,
-            width: aarch64.X64,
-            rd: T1,
-            rn: T1,
-            immr: 56,
-            imms: 63,
-        ),
+        aarch64.Bitfield(op: aarch64.Ubfm, width: aarch64.X64, rd: T1, rn: T1, immr: 56, imms: 63),
     )
     emit(
         mut ops,
@@ -1810,11 +1718,20 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
         let mut ops: List[Op] = ir.empty_list()
         let mut dst: List[machine.Loc] = ir.empty_list()
         let mut src: List[machine.Loc] = ir.empty_list()
+        let mut wide: List[bool] = ir.empty_list()
+        let mut vectors = false
         for i in 0u64 .. int.widen(edge.args.len) {
+            let whole = machine.is_wide(b, ir.param(b, target, i))
+            ir.push(mut wide, whole)
+            vectors = vectors || whole
             ir.push(mut dst, home(s, ir.value_name(ir.param(b, target, i))))
             ir.push(mut src, home(s, ir.value_name(b.pool[int.widen(edge.args.start) + i])))
         }
-        transfers(mut ops, frame, dst, src)?
+        if vectors {
+            bank_transfers(mut ops, frame, take dst, take src, wide, false)
+        } else {
+            transfers(mut ops, frame, dst, src)?
+        }
         ir.push(mut ops, jump(1 + target))
         ir.push(mut blocks, Block(kind: machine.Edge(edge: e), ops: take ops))
     }
@@ -2150,6 +2067,9 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
     ir.fill(mut folded, list.len(s.consts), 0)
     for k in 0u64 .. list.len(b.insts) {
         let inst = b.insts[k]
+        if let Some((name, _)) = shift_count(b, s, k) {
+            folded[name] += 1
+        }
         if let Some((name, _)) = embedded(inst, s) {
             folded[name] += 1
             if let ir.Binary(op: op, fail: Some(_), ..) = inst && (op == ir.Shl || op == ir.Shr) {

@@ -1,0 +1,849 @@
+// Whole vectors on the direct AArch64 backend: the executor's 128-bit instructions, written
+// from the Arm architecture manual's pseudocode and sharing no code with the encoder or the
+// selector, and laws that hold each packed operation to scalar arithmetic on its lanes.
+
+type Quad: plain {
+    lo: u64,
+    hi: u64
+}
+
+fn quad_reg(c: Cpu, r: u64) -> Quad {
+    Quad(lo: c.vr[r], hi: c.upper[r])
+}
+
+fn put_quad(mut c: Cpu, r: u64, q: Quad) {
+    c.vr[r] = q.lo
+    c.upper[r] = q.hi
+}
+
+// Lane `i` of `bits` bits, 32 or 64.
+fn lane_of(q: Quad, bits: u64, i: u64) -> u64 {
+    if bits == 64 {
+        return if i == 0 {
+            q.lo
+        } else {
+            q.hi
+        }
+    }
+    let word = if i < 2 {
+        q.lo
+    } else {
+        q.hi
+    }
+    (word >> (32 * (i % 2))) & LOW32
+}
+
+fn quad_of(bits: u64, lanes: List[u64]) -> Quad {
+    if bits == 64 {
+        return Quad(lo: lanes[0], hi: lanes[1])
+    }
+    Quad(lo: (lanes[0] & LOW32) | (lanes[1] << 32), hi: (lanes[2] & LOW32) | (lanes[3] << 32))
+}
+
+fn all_ones(on: bool) -> u64 {
+    if on {
+        ~0u64
+    } else {
+        0
+    }
+}
+
+fn signed_lane(x: u64, bits: u64) -> i64 {
+    if bits == 64 {
+        int.truncate(x)
+    } else {
+        sext(x, bits)
+    }
+}
+
+// `x` moved right by `n`, its sign filling in.
+fn shifted_down(x: u64, bits: u64, n: u64) -> u64 {
+    let v = signed_lane(x, bits)
+    let by: i64 = if n > 63 {
+        63
+    } else {
+        int.narrow(n)
+    }
+    int.truncate(v >> by)
+}
+
+fn four(x: u64) -> Quad {
+    let v = (x & LOW32) | (x << 32)
+    Quad(lo: v, hi: v)
+}
+
+// SSHL and USHL: the count is the signed low byte of the second lane, negative to the right.
+fn shift_lane(x: u64, count: u64, bits: u64, signed: bool) -> u64 {
+    let by = sext(count & 0xFF, 8)
+    if by >= 0 {
+        let n: u64 = int.narrow(by)
+        return if n >= bits {
+            0
+        } else {
+            x << n
+        }
+    }
+    let n: u64 = int.narrow(0 - by)
+    if signed {
+        return shifted_down(x, bits, n)
+    }
+    if n >= bits {
+        0
+    } else {
+        x >> n
+    }
+}
+
+fn three_same(w: u32, bits: u64, x: u64, y: u64) -> Option[u64] {
+    let d = bits == 64
+    // The opcode with U above it, for the integer forms with `size` free.
+    let code = field(w, 29, 1) * 32 + field(w, 11, 5)
+    if field(w, 11, 5) < 24 {
+        return match code {
+            16 => Some(int.wrapping_add(x, y)),
+            48 => Some(int.wrapping_sub(x, y)),
+            19 if !d => Some(int.wrapping_mul(x, y)),
+            49 => Some(all_ones(x == y)),
+            6 => Some(all_ones(signed_lane(x, bits) > signed_lane(y, bits))),
+            8 => Some(shift_lane(x, y, bits, true)),
+            40 => Some(shift_lane(x, y, bits, false)),
+            _ => None,
+        }
+    }
+    let less = field(w, 23, 1) == 1
+    let ordered = !fp_nan(d, x) && !fp_nan(d, y)
+    let p = fp_wide(d, x)
+    let q = fp_wide(d, y)
+    match (code, less) {
+        (26, false) => Some(fp_two(d, 2, x, y)),
+        (26, true) => Some(fp_two(d, 3, x, y)),
+        (59, false) => Some(fp_two(d, 0, x, y)),
+        (63, false) => Some(fp_two(d, 1, x, y)),
+        (28, false) => Some(all_ones(ordered && float.eq(p, q))),
+        (60, false) => Some(all_ones(ordered && float.le(q, p))),
+        (60, true) => Some(all_ones(ordered && float.lt(q, p))),
+        _ => None,
+    }
+}
+
+fn permuted(kind: u64, bits: u64, x: Quad, y: Quad) -> Option[Quad] {
+    let n = 128 / bits
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. n {
+        let from = if i < n / 2 {
+            x
+        } else {
+            y
+        }
+        let either = if i % 2 == 0 {
+            x
+        } else {
+            y
+        }
+        list.push(
+            mut out,
+            match kind {
+                1 => lane_of(from, bits, (2 * i) % n),
+                3 => lane_of(either, bits, i / 2),
+                5 => lane_of(from, bits, (2 * i) % n + 1),
+                7 => lane_of(either, bits, n / 2 + i / 2),
+                _ => return None,
+            },
+        )
+    }
+    Some(quad_of(bits, out))
+}
+
+// Run `w` if it is a 128-bit instruction this executor has.
+fn quad_exec(mut c: Cpu, w: u32) -> bool {
+    let rd = field(w, 0, 5)
+    let rn = field(w, 5, 5)
+    let x = quad_reg(c, rn)
+    let y = quad_reg(c, field(w, 16, 5))
+    let old = quad_reg(c, rd)
+    if w & 0xFFA00C00 == 0x3C800000 {
+        let b: i64 = int.narrow(base_of(c, rn))
+        let addr: u64 = int.narrow(b + sext(field(w, 12, 9), 9))
+        if field(w, 22, 1) == 1 {
+            let q = Quad(lo: load_at(c, addr, 8), hi: load_at(c, addr + 8, 8))
+            put_quad(mut c, rd, q)
+        } else {
+            store_at(mut c, addr, 8, old.lo)
+            store_at(mut c, addr + 8, 8, old.hi)
+        }
+        return true
+    }
+    let one: Option[Quad] = match w & 0xFFFFFC00 {
+        0x4E040400 => Some(four(x.lo)),
+        0x4E040C00 => Some(four(xr(c, rn))),
+        0x4E080400 => Some(Quad(lo: x.lo, hi: x.lo)),
+        0x4E080C00 => Some(Quad(lo: xr(c, rn), hi: xr(c, rn))),
+        0x4E081C00 => Some(Quad(lo: xr(c, rn), hi: old.hi)),
+        0x4E181C00 => Some(Quad(lo: old.lo, hi: xr(c, rn))),
+        0x6E080400 => Some(Quad(lo: x.lo, hi: old.hi)),
+        0x6E180400 => Some(Quad(lo: old.lo, hi: x.lo)),
+        0x6E184400 => Some(Quad(lo: old.lo, hi: x.hi)),
+        0x5E180400 => Some(Quad(lo: x.hi, hi: 0)),
+        0x6EA1F800 => {
+            let mut out: List[u64] = list.new()
+            for i in 0u64 .. 4 {
+                list.push(mut out, fp_one(false, 3, lane_of(x, 32, i)))
+            }
+            Some(quad_of(32, out))
+        }
+        0x6EE1F800 => Some(Quad(lo: fp_one(true, 3, x.lo), hi: fp_one(true, 3, x.hi))),
+        _ => None,
+    }
+    if let Some(q) = one {
+        put_quad(mut c, rd, q)
+        return true
+    }
+    let general: Option[u64] = match w & 0xFFFFFC00 {
+        0x4E183C00 => Some(x.hi),
+        0x0E043C00 => Some(x.lo & LOW32),
+        0x0E143C00 => Some(x.hi & LOW32),
+        _ => None,
+    }
+    if let Some(v) = general {
+        put(mut c, rd, v)
+        return true
+    }
+    // Shifts by an immediate, whose size and count share seven bits; a zero size marks the
+    // modified immediates.
+    if w & 0x9F800400 == 0x0F000400 && field(w, 30, 1) == 1 {
+        let imm = field(w, 16, 7)
+        if imm < 8 {
+            let byte = (field(w, 16, 3) << 5) | field(w, 5, 5)
+            let q = match (field(w, 29, 1), field(w, 12, 4)) {
+                (1, 14) => {
+                    let mut v = 0u64
+                    for i in 0u64 .. 8 {
+                        if (byte >> i) & 1 == 1 {
+                            v |= 0xFFu64 << (8 * i)
+                        }
+                    }
+                    Quad(lo: v, hi: v)
+                }
+                (0, 6) => four(byte << 24),
+                (0, 5) => {
+                    let v = (byte << 16) | (byte << 48)
+                    Quad(lo: old.lo | v, hi: old.hi | v)
+                }
+                _ => return false,
+            }
+            put_quad(mut c, rd, q)
+            return true
+        }
+        let bits = if imm >= 64 {
+            64u64
+        } else if imm >= 32 {
+            32
+        } else {
+            return false
+        }
+        let mut out: List[u64] = list.new()
+        for i in 0u64 .. 128 / bits {
+            let v = lane_of(x, bits, i)
+            let right = 2 * bits - imm
+            let shifted = if right >= 64 {
+                0
+            } else {
+                v >> right
+            }
+            list.push(
+                mut out,
+                match (field(w, 29, 1), field(w, 11, 5)) {
+                    (0, 10) => v << (imm - bits),
+                    (0, 0) => shifted_down(v, bits, right),
+                    (1, 0) => shifted,
+                    (1, 2) => int.wrapping_add(lane_of(old, bits, i), shifted),
+                    _ => return false,
+                },
+            )
+        }
+        put_quad(mut c, rd, quad_of(bits, out))
+        return true
+    }
+    let whole: Option[Quad] = match w & 0xFFE0FC00 {
+        0x4E201C00 => Some(Quad(lo: x.lo & y.lo, hi: x.hi & y.hi)),
+        0x4E601C00 => Some(Quad(lo: x.lo & ~y.lo, hi: x.hi & ~y.hi)),
+        0x4EA01C00 => Some(Quad(lo: x.lo | y.lo, hi: x.hi | y.hi)),
+        0x6E201C00 => Some(Quad(lo: x.lo ^ y.lo, hi: x.hi ^ y.hi)),
+        0x6EE01C00 => Some(Quad(
+            lo: (old.lo & y.lo) | (x.lo & ~y.lo),
+            hi: (old.hi & y.hi) | (x.hi & ~y.hi),
+        )),
+        0x6E004000 => Some(Quad(lo: x.hi, hi: y.lo)),
+        _ => None,
+    }
+    if let Some(q) = whole {
+        put_quad(mut c, rd, q)
+        return true
+    }
+    let size = field(w, 22, 2)
+    if w & 0xBF208C00 == 0x0E000800 && field(w, 30, 1) == 1 && size >= 2 {
+        let Some(q) = permuted(field(w, 12, 3), 8u64 << size, x, y) else {
+            return false
+        }
+        put_quad(mut c, rd, q)
+        return true
+    }
+    if w & 0x9F200400 != 0x0E200400 || field(w, 30, 1) == 0 {
+        return false
+    }
+    // The integer forms size their lanes by two bits, the float forms by the low one.
+    let bits = if field(w, 11, 5) >= 24 {
+        32u64 << field(w, 22, 1)
+    } else {
+        8u64 << size
+    }
+    if bits < 32 {
+        return false
+    }
+    let mut out: List[u64] = list.new()
+    for i in 0u64 .. 128 / bits {
+        let Some(v) = three_same(w, bits, lane_of(x, bits, i), lane_of(y, bits, i)) else {
+            return false
+        }
+        list.push(mut out, v)
+    }
+    put_quad(mut c, rd, quad_of(bits, out))
+    true
+}
+
+// A packed operation, the bits of its lanes, its operands and whether its result is a vector.
+type Packed {
+    name: String,
+    bits: u64,
+    vectors: u64,
+    words: u64,
+    vector: bool
+}
+
+fn packed_operations() -> List[Packed] {
+    let mut out: List[Packed] = list.new()
+    for name in ["and", "or", "xor", "andnot", "low_low", "high_high", "low_high", "high_low"] {
+        list.push(mut out, Packed(name: clone(name), bits: 64, vectors: 2, words: 0, vector: true))
+    }
+    for name in ["mul_i32", "gt_i32", "low_i32", "high_i32", "even_i32", "odd_i32"] {
+        list.push(mut out, Packed(name: clone(name), bits: 32, vectors: 2, words: 0, vector: true))
+    }
+    for name in ["add", "sub", "eq"] {
+        list.push(
+            mut out,
+            Packed(name: "\(name)_i32", bits: 32, vectors: 2, words: 0, vector: true),
+        )
+        list.push(
+            mut out,
+            Packed(name: "\(name)_i64", bits: 64, vectors: 2, words: 0, vector: true),
+        )
+    }
+    for name in binary_names() {
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f32", bits: 32, vectors: 2, words: 0, vector: true),
+        )
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f64", bits: 64, vectors: 2, words: 0, vector: true),
+        )
+    }
+    for name in ["shl", "shr", "sar"] {
+        list.push(
+            mut out,
+            Packed(name: "\(name)_i32", bits: 32, vectors: 1, words: 1, vector: true),
+        )
+        if name != "sar" {
+            list.push(
+                mut out,
+                Packed(name: "\(name)_i64", bits: 64, vectors: 1, words: 1, vector: true),
+            )
+        }
+    }
+    list.push(mut out, Packed(name: "sign_i64", bits: 64, vectors: 1, words: 0, vector: true))
+    for name in ["sqrt", "canonical"] {
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f32", bits: 32, vectors: 1, words: 0, vector: true),
+        )
+        list.push(
+            mut out,
+            Packed(name: "\(name)_f64", bits: 64, vectors: 1, words: 0, vector: true),
+        )
+    }
+    list.push(mut out, Packed(name: "splat_i32", bits: 32, vectors: 0, words: 1, vector: true))
+    list.push(mut out, Packed(name: "splat_i64", bits: 64, vectors: 0, words: 1, vector: true))
+    list.push(mut out, Packed(name: "mask_i32", bits: 32, vectors: 1, words: 0, vector: false))
+    list.push(mut out, Packed(name: "mask_i64", bits: 64, vectors: 1, words: 0, vector: false))
+    list.push(mut out, Packed(name: "zero", bits: 64, vectors: 0, words: 0, vector: true))
+    list.push(mut out, Packed(name: "ones", bits: 64, vectors: 0, words: 0, vector: true))
+    out
+}
+
+fn float_operation(name: String) -> Option[u64] {
+    let mut at = 0u64
+    for op in binary_names() {
+        if string.starts_with(name, "\(op)_f") {
+            return Some(at)
+        }
+        at += 1
+    }
+    None
+}
+
+// What each operation gives, lane by lane in scalar arithmetic.
+fn packed_lanes(p: Packed, a: Quad, b: Quad, n: u64) -> Quad {
+    let bits = p.bits
+    match p.name {
+        "low_low" => return Quad(lo: a.lo, hi: b.lo),
+        "high_high" => return Quad(lo: a.hi, hi: b.hi),
+        "low_high" => return Quad(lo: a.lo, hi: b.hi),
+        "high_low" => return Quad(lo: a.hi, hi: b.lo),
+        "zero" => return Quad(lo: 0, hi: 0),
+        "ones" => return Quad(lo: ~0u64, hi: ~0u64),
+        "splat_i64" => return Quad(lo: n, hi: n),
+        "mask_i64" => return Quad(lo: (a.lo >> 63) | ((a.hi >> 63) << 1), hi: 0),
+        _ => {}
+    }
+    let mut out: List[u64] = list.new()
+    let mut mask = 0u64
+    for i in 0u64 .. 128 / bits {
+        let x = lane_of(a, bits, i)
+        let y = lane_of(b, bits, i)
+        mask |= (x >> (bits - 1)) << i
+        let float_op = float_operation(p.name)
+        let v = if string.ends_with(p.name, "_f32") || string.ends_with(p.name, "_f64") {
+            let d = bits == 64
+            match float_op {
+                Some(op) => {
+                    let r = if d {
+                        host_binary64(op, x, y)
+                    } else {
+                        host_binary32(op, x, y)
+                    }
+                    if op < 4 {
+                        r
+                    } else {
+                        all_ones(r == 1)
+                    }
+                }
+                None => {
+                    let root = string.starts_with(p.name, "sqrt")
+                    if d {
+                        let f = float.from_bits64(x)
+                        host_canonical64(
+                            if root {
+                                float.sqrt(f)
+                            } else {
+                                f
+                            },
+                        )
+                    } else {
+                        let f = host_single(x)
+                        host_canonical32(
+                            if root {
+                                float.sqrt(f)
+                            } else {
+                                f
+                            },
+                        )
+                    }
+                }
+            }
+        } else {
+            match p.name {
+                "and" => x & y,
+                "or" => x | y,
+                "xor" => x ^ y,
+                "andnot" => ~x & y,
+                "add_i32" | "add_i64" => int.wrapping_add(x, y),
+                "sub_i32" | "sub_i64" => int.wrapping_sub(x, y),
+                "mul_i32" => int.wrapping_mul(x, y),
+                "eq_i32" | "eq_i64" => all_ones(x == y),
+                "gt_i32" => all_ones(sext(x, 32) > sext(y, 32)),
+                "shl_i32" | "shl_i64" => if n < bits {
+                    x << n
+                } else {
+                    0
+                },
+                "shr_i32" | "shr_i64" => if n < bits {
+                    x >> n
+                } else {
+                    0
+                },
+                "sar_i32" => shifted_down(x, 32, n),
+                "sign_i64" => all_ones(x >> 63 == 1),
+                "splat_i32" => n,
+                "low_i32" => lane_of(
+                    if i % 2 == 0 {
+                        a
+                    } else {
+                        b
+                    },
+                    32,
+                    i / 2,
+                ),
+                "high_i32" => lane_of(
+                    if i % 2 == 0 {
+                        a
+                    } else {
+                        b
+                    },
+                    32,
+                    2 + i / 2,
+                ),
+                "even_i32" | "odd_i32" => {
+                    let odd = if p.name == "odd_i32" {
+                        1u64
+                    } else {
+                        0
+                    }
+                    lane_of(
+                        if i < 2 {
+                            a
+                        } else {
+                            b
+                        },
+                        32,
+                        2 * (i % 2) + odd,
+                    )
+                }
+                "mask_i32" => 0,
+                _ => fail("no scalar form of \(p.name)"),
+            }
+        }
+        list.push(mut out, v)
+    }
+    if p.name == "mask_i32" {
+        return Quad(lo: mask, hi: 0)
+    }
+    quad_of(bits, out)
+}
+
+// The words a packed runtime call gives, for the evaluator of whole lowered programs.
+fn packed_call(b: ir.Body, r: ir.Range, args: List[u64]) -> Option[List[u64]] {
+    for p in packed_operations() {
+        if !ir.spelled(b, r, "v128_\(p.name)") {
+            continue
+        }
+        let first = if p.vectors > 0 {
+            Quad(lo: args[0], hi: args[1])
+        } else {
+            four(0)
+        }
+        let second = if p.vectors > 1 {
+            Quad(lo: args[2], hi: args[3])
+        } else {
+            four(0)
+        }
+        let word = if p.words > 0 {
+            args[2 * p.vectors]
+        } else {
+            0
+        }
+        let gave = packed_lanes(p, first, second, word)
+        return Some(
+            if p.vector {
+                [gave.lo, gave.hi]
+            } else {
+                [gave.lo]
+            },
+        )
+    }
+    None
+}
+
+// Where the operands stand: in registers, in the frame across a call, both the same vector,
+// or carried around a loop that swaps them twice.
+type Around: plain + key = Held | Framed | Same | Swapped | SwappedFramed
+
+fn packed_text(p: Packed, around: Around, count: Option[u64]) -> String {
+    let call = "  v90 = call f1 (v4)\n"
+    let mut text = "graph v1\nvalues 100\nb0(v0, v1, v2, v3, v4):\n"
+    // Exclusive-or with itself across the call keeps each vector whole before it.
+    string.push(mut text, "  v10, v11 = call rt.v128_xor (v0, v1, v2, v3)\n")
+    string.push(mut text, "  v12, v13 = call rt.v128_xor (v10, v11, v2, v3)\n")
+    string.push(mut text, "  v14, v15 = call rt.v128_xor (v10, v11, v0, v1)\n")
+    let mut a = "v12, v13"
+    let mut b = "v14, v15"
+    if around == Framed {
+        string.push(mut text, call)
+    }
+    if around == Same {
+        b = clone(a)
+    }
+    if around == Swapped || around == SwappedFramed {
+        string.push(mut text, "  v20 = const 0\n  jump b1(v12, v13, v14, v15, v20)\n")
+        string.push(mut text, "b1(v21, v22, v23, v24, v25):\n  v26 = const 1\n")
+        if around == SwappedFramed {
+            string.push(mut text, call)
+        }
+        string.push(mut text, "  v29 = lt v25, v26\n")
+        string.push(mut text, "  branch v29, b1(v23, v24, v21, v22, v26), b2(v23, v24, v21, v22)\n")
+        string.push(mut text, "b2(v30, v31, v32, v33):\n")
+        a = "v30, v31"
+        b = "v32, v33"
+    }
+    let word = match count {
+        Some(n) => {
+            string.push(mut text, "  v40 = const \(n)\n")
+            "v40"
+        }
+        None => "v4",
+    }
+    let args = match (p.vectors, p.words) {
+        (2, _) => "\(a), \(b)",
+        (1, 0) => a,
+        (1, _) => "\(a), \(word)",
+        (_, 0) => "",
+        _ => word,
+    }
+    if !p.vector {
+        string.push(mut text, "  v50 = call rt.v128_\(p.name) (\(args))\n  return v50\n")
+        return text
+    }
+    string.push(mut text, "  v50, v51 = call rt.v128_\(p.name) (\(args))\n")
+    if string.contains(p.name, "_f")
+        && list.contains(["add", "sub", "mul", "div", "sqr"], string.slice(p.name, 0, 3)) {
+        string.push(
+            mut text, "  v52, v53 = call rt.v128_canonical_f\(p.bits) (v50, v51)\n  return v52, v53\n",
+        )
+    } else {
+        string.push(mut text, "  return v50, v51\n")
+    }
+    text
+}
+
+fn packed_link(text: String) -> layout.Link {
+    let mut members: List[member.Member] = list.new()
+    list.push(mut members, arm_drop(0))
+    list.push(mut members, arm_member(text, 0))
+    list.push(mut members, arm_member("graph v1\nvalues 1\nb0(v0):\n  return v0\n", 1))
+    assert(relocations_hold(members))
+    clean(take members)
+}
+
+fn packed_cases(p: Packed) -> List[(Quad, Quad)] {
+    let words = if p.bits == 64 {
+        if string.contains(p.name, "_f") {
+            doubles()
+        } else {
+            [0u64, 1, 0x7FFFFFFFFFFFFFFF, 0x8000000000000000, ~0u64, 0x0123456789ABCDEF, 0xFEDCBA98]
+        }
+    } else if string.contains(p.name, "_f") {
+        singles()
+    } else {
+        [0u64, 1, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x12345678, 0x89ABCDEF]
+    }
+    let n = list.len(words)
+    let mut out: List[(Quad, Quad)] = list.new()
+    for step in 0u64 .. n {
+        let mut a: List[u64] = list.new()
+        let mut b: List[u64] = list.new()
+        for i in 0u64 .. 4 {
+            list.push(mut a, words[(i * 3 + step) % n])
+            list.push(mut b, words[(i * 3 + step * 2 + i * step) % n])
+        }
+        list.push(mut out, (quad_of(p.bits, a), quad_of(p.bits, b)))
+    }
+    out
+}
+
+fn packed_holds(p: Packed, around: Around, count: Option[u64], n: u64) {
+    let text = packed_text(p, around, count)
+    let l = packed_link(text)
+    for (a, b) in packed_cases(p) {
+        let args: List[u64] = [a.lo, a.hi, b.lo, b.hi, n]
+        let (lo, hi) = fp_run(l, args)
+        let want = packed_lanes(
+            p,
+            a,
+            if around == Same {
+                a
+            } else {
+                b
+            },
+            n,
+        )
+        if lo != want.lo || p.vector && hi != want.hi {
+            fail(
+                "\(text) on \(a.lo), \(a.hi), \(b.lo), \(b.hi), \(n) gave \(lo), \(hi), not \(want.lo), \(want.hi)",
+            )
+        }
+    }
+}
+
+@test
+fn direct_aarch64_packed_operations_match_scalar_lanes_wherever_operands_stand() -> Result[(), ()] {
+    for p in packed_operations() {
+        for around in [Held, Framed, Same, Swapped, SwappedFramed] {
+            if p.vectors > 0 || around == Held || around == Framed {
+                packed_holds(p, around, None, 5)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shift_counts() -> List[u64] {
+    [0u64, 1, 31, 32, 33, 63, 64, 65, 127, 128, 255, 256, 257, 4294967296, 18446744073709551615]
+}
+
+// A count of a whole lane or more, which the instruction would read modulo 256.
+@test
+fn direct_aarch64_packed_shifts_past_a_lane_leave_zeros_or_signs() -> Result[(), ()] {
+    for p in packed_operations() {
+        if p.vectors != 1 || p.words != 1 {
+            continue
+        }
+        for n in shift_counts() {
+            packed_holds(p, Held, Some(n), n)
+            packed_holds(p, Held, None, n)
+        }
+    }
+    Ok(())
+}
+
+// Memory at a word offset the vector load cannot scale, one it can, and one past its reach;
+// the halves then pass through scalar float arithmetic and back. By hand: 1.5 and 2.25
+// double to 3 and 4.5, whose sum 7.5 scales them to 22.5 and 33.75.
+@test
+fn direct_aarch64_vectors_cross_memory_and_scalar_floats_whole() -> Result[(), ()] {
+    let at = STACK_TOP - 131072
+    let fields: List[u64] = [1, 2, 40, 41, 8190]
+    for f in fields {
+        let text = "graph v1\nvalues 15\naddr a0 = v0 field \(f)\naddr a1 = v0 field \(f + 1)\naddr a2 = v0 field \(f)\naddr a3 = v0 field \(f + 1)\naddr a4 = v0 field \(f)\naddr a5 = v0 field \(f + 1)\naddr a6 = v0 field \(f)\naddr a7 = v0 field \(f + 1)\nb0(v0, v1, v2):\n  address a0\n  store a0, v1\n  address a1\n  store a1, v2\n  address a2\n  v3 = read a2\n  address a3\n  v4 = read a3\n  v5, v6 = call rt.v128_add_f64 (v3, v4, v3, v4)\n  v7 = call rt.f64_add (v5, v6)\n  v8, v9 = call rt.v128_splat_i64 (v7)\n  v10, v11 = call rt.v128_mul_f64 (v8, v9, v5, v6)\n  v12 = call f1 (v0)\n  address a4\n  store a4, v10\n  address a5\n  store a5, v11\n  address a6\n  v13 = read a6\n  address a7\n  v14 = read a7\n  return v13, v14\n"
+        let l = packed_link(text)
+        let args: List[u64] = [at, float.to_bits64(1.5f64), float.to_bits64(2.25f64)]
+        let x = returned(execute_on(l.image, [], [], l.starts[1], args, 100, STACK_WORDS))
+        assert(x[1] == 0)
+        assert(x[0] == float.to_bits64(22.5f64) && x[2] == float.to_bits64(33.75f64))
+    }
+    Ok(())
+}
+
+// Plans whose vector steps each lost something: an operand's place, the count, the step
+// itself, or the high half.
+fn arm_vector_faults(p: direct_aarch64.Plan) -> List[direct_aarch64.Plan] {
+    let mut out: List[direct_aarch64.Plan] = list.new()
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        for j in 0u64 .. list.len(ops) {
+            let changed = match ops[j] {
+                direct_aarch64.Pack(
+                    op: op,
+                    count: count,
+                    dst: d,
+                    left: l,
+                    right: r,
+                ) => match count {
+                    Some(
+                        n,
+                    ) => direct_aarch64.Pack(op: op, count: Some(n + 1), dst: d, left: l, right: r),
+                    None => if op == machine.PackSubI32 {
+                        direct_aarch64.Pack(op: op, count: None, dst: d, left: r, right: l)
+                    } else {
+                        direct_aarch64.Pack(
+                            op: machine.PackAnd,
+                            count: None,
+                            dst: d,
+                            left: l,
+                            right: r,
+                        )
+                    },
+                },
+                direct_aarch64.CopyQuad(
+                    rd: d,
+                    rn: n,
+                ) => direct_aarch64
+                    .Do(aarch64.FUnary(op: aarch64.Fmov, prec: aarch64.F64, rd: d, rn: n)),
+                direct_aarch64.Quad(rn: rn, ..) if rn == aarch64.SP => {
+                    let mut lost = clone(p)
+                    lost.blocks[i].ops = arm_without(ops, j)
+                    list.push(mut out, take lost)
+                    continue
+                }
+                _ => continue,
+            }
+            let mut bad = clone(p)
+            bad.blocks[i].ops[j] = changed
+            list.push(mut out, take bad)
+        }
+    }
+    out
+}
+
+fn x86_vector_faults(p: machine.Plan) -> List[machine.Plan] {
+    let mut out: List[machine.Plan] = list.new()
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let changed = match p.blocks[i].ops[j] {
+                machine.Pack(op: op, count: count, dst: d, left: l, right: r) => match count {
+                    Some(n) => machine.Pack(op: op, count: Some(n + 1), dst: d, left: l, right: r),
+                    None => if op == machine.PackSubI32 {
+                        machine.Pack(op: op, count: None, dst: d, left: r, right: l)
+                    } else {
+                        machine.Pack(op: machine.PackAnd, count: None, dst: d, left: l, right: r)
+                    },
+                },
+                machine.MovePack(dst: d, src: s) => machine.Move(dst: d, src: s),
+                _ => continue,
+            }
+            let mut bad = clone(p)
+            bad.blocks[i].ops[j] = changed
+            list.push(mut out, take bad)
+        }
+    }
+    out
+}
+
+@test
+fn plan_checks_refuse_a_vector_step_that_loses_an_operand_or_a_half() -> Result[(), ()] {
+    for name in ["sub_i32", "shl_i32"] {
+        for around in [Held, Framed, Swapped, SwappedFramed] {
+            let shift = name == "shl_i32"
+            let packed = Packed(
+                name: clone(name),
+                bits: 32,
+                vectors: if shift {
+                    1
+                } else {
+                    2
+                },
+                words: if shift {
+                    1
+                } else {
+                    0
+                },
+                vector: true,
+            )
+            let count: Option[u64] = if shift {
+                Some(5)
+            } else {
+                None
+            }
+            let b = with_whole_vectors(load(packed_text(packed, around, count)))
+            let arm = arm_plan_of(b)
+            assert(direct_check.arm_plan(b, arm) == Ok(()))
+            let arm_bad = arm_vector_faults(arm)
+            let x86 = match direct.native_selection(b) {
+                Ok((take p, _, _)) => p,
+                Error(_) => fail("x86-64 selection refused \(name)"),
+            }
+            assert(direct_check.native_plan(b, x86) == Ok(()))
+            let x86_bad = x86_vector_faults(x86)
+            assert(!list.is_empty(arm_bad) && !list.is_empty(x86_bad))
+            for i in 0u64 .. list.len(arm_bad) {
+                if direct_check.arm_plan(b, arm_bad[i]) == Ok(()) {
+                    fail("the AArch64 check passed fault \(i) of \(name)")
+                }
+            }
+            for i in 0u64 .. list.len(x86_bad) {
+                if direct_check.native_plan(b, x86_bad[i]) == Ok(()) {
+                    fail("the x86-64 check passed fault \(i) of \(name)")
+                }
+            }
+        }
+    }
+    Ok(())
+}

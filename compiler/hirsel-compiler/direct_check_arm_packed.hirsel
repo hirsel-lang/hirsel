@@ -1,0 +1,273 @@
+// Whole vectors in a checked AArch64 plan, tagged as on x86-64. A vector register's cell holds
+// the vector's name; the frame's low word holds it too, and the word above `name ^ HALF`.
+
+// What a move of one word carries: no part of a vector.
+fn word_tag(c: Arm, tag: u64) -> u64 {
+    if part_tag(c.wides, tag) {
+        UNKNOWN
+    } else {
+        tag
+    }
+}
+
+// What `at` holds, where `name` belongs: for a vector's name only a whole one counts.
+fn arm_held(
+    c: Arm,
+    s: List[u64],
+    at: machine.Loc,
+    name: u64,
+    block: u64,
+    op: u64,
+) -> Result[u64, CheckFault] {
+    let tag = arm_get(c, s, at, block, op)?
+    if !direct.in_range(c.wides, name) {
+        return Ok(tag)
+    }
+    let whole = low_tag(c.wides, tag)
+        && match at {
+            machine.Reg(r) => r >= 32,
+            machine.Slot(off) => {
+                off >= 8 && arm_get(c, s, machine.Slot(off - 8), block, op)? == tag ^ HALF
+            }
+        }
+    Ok(
+        if whole {
+            tag
+        } else {
+            UNKNOWN
+        },
+    )
+}
+
+// What the home of parameter `param` holds, where an edge passes it `arg`.
+fn arm_passed(
+    c: Arm,
+    s: List[u64],
+    home: machine.Loc,
+    param: u64,
+    arg: u64,
+    block: u64,
+    op: u64,
+) -> Result[u64, CheckFault] {
+    if direct.in_range(c.wides, param) != direct.in_range(c.wides, arg) {
+        return Error(Shape(block: block, op: op))
+    }
+    arm_held(c, s, home, param, block, op)
+}
+
+// Put `name` at `at`, in both words of a vector's slot.
+fn arm_hold(
+    c: Arm,
+    mut s: List[u64],
+    at: machine.Loc,
+    name: u64,
+    block: u64,
+    op: u64,
+) -> Result[(), CheckFault] {
+    if let machine.Slot(off) = at && direct.in_range(c.wides, name) {
+        if off < 8 {
+            return Error(Shape(block: block, op: op))
+        }
+        arm_set(c, mut s, machine.Slot(off - 8), name ^ HALF, block, op)?
+    }
+    arm_set(c, mut s, at, name, block, op)
+}
+
+fn arm_vector(
+    b: ir.Body,
+    c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    g: Group,
+    o: direct_aarch64.Op,
+    edge: bool,
+    i: u64,
+    j: u64,
+) -> Result[(), CheckFault] {
+    match o {
+        direct_aarch64.Quad(load: load, rt: rt, rn: rn, offset: off) => {
+            if off % 16 != 0 || off >= 65536 {
+                return Error(Shape(block: i, op: j))
+            }
+            match frame_word(c, f, rn, off, i, j)? {
+                Some(machine.Slot(lo)) => frame_quad(c, mut s, mut f, load, rt, lo, edge, i, j),
+                Some(_) => Error(Shape(block: i, op: j)),
+                None => {
+                    if off != 0 || !g.open || g.term {
+                        return Error(Shape(block: i, op: j))
+                    }
+                    if load {
+                        return fp_result(mut s, mut f, rt, PACKED, i, j)
+                    }
+                    if stored_wide(b, g) != Some(fp_tag(s, f, rt, i, j)?) {
+                        return Error(Operands(inst: g.inst))
+                    }
+                    Ok(())
+                }
+            }
+        }
+        direct_aarch64.CopyQuad(rd: rd, rn: rn) => {
+            let tag = fp_tag(s, f, rn, i, j)?
+            if !low_tag(c.wides, tag) {
+                return Error(Shape(block: i, op: j))
+            }
+            fp_result(mut s, mut f, rd, tag, i, j)
+        }
+        direct_aarch64.Pack(op: op, count: count, dst: d, left: l, right: r) => {
+            if !arm_legal(op, count, d, l, r) {
+                return Error(Shape(block: i, op: j))
+            }
+            if !g.open || g.term || !arm_reads(b, c, s, f, g.inst, op, count, l, r) {
+                return Error(Operands(inst: g.inst))
+            }
+            forget_floats(mut f)
+            f.test = UNKNOWN
+            arm_write(mut s, mut f, aarch64.IP0, UNKNOWN, i, j)?
+            arm_write(mut s, mut f, aarch64.IP1, UNKNOWN, i, j)?
+            if machine.pack_wide(op) {
+                fp_result(mut s, mut f, d - 16, PACKED, i, j)
+            } else if d >= 32 {
+                fp_result(mut s, mut f, d - 16, RESULT, i, j)
+            } else {
+                arm_write(mut s, mut f, d, RESULT, i, j)
+            }
+        }
+        _ => Error(Shape(block: i, op: j)),
+    }
+}
+
+// A vector, or in an edge any two words, between a register and the frame.
+fn frame_quad(
+    c: Arm,
+    mut s: List[u64],
+    mut f: Facts,
+    load: bool,
+    rt: u8,
+    lo: u64,
+    edge: bool,
+    i: u64,
+    j: u64,
+) -> Result[(), CheckFault] {
+    if lo % 16 != 8 {
+        return Error(Shape(block: i, op: j))
+    }
+    if lo == c.status || lo - 8 == c.status {
+        return Error(Status(block: i, op: j))
+    }
+    let first = machine.Slot(lo)
+    let second = machine.Slot(lo - 8)
+    if load {
+        let a = arm_get(c, s, first, i, j)?
+        let b = arm_get(c, s, second, i, j)?
+        let whole = low_tag(c.wides, a) && b == a ^ HALF
+        if !whole && (!edge || rt >= 8) {
+            return Error(Shape(block: i, op: j))
+        }
+        let tag = if whole {
+            a
+        } else {
+            UNKNOWN
+        }
+        fp_result(mut s, mut f, rt, tag, i, j)?
+        if rt < 8 {
+            f.quad = Some((rt, a, b))
+        }
+        return Ok(())
+    }
+    let (a, b) = match f.quad {
+        Some((q, a, b)) if q == rt => (a, b),
+        _ => {
+            let tag = fp_tag(s, f, rt, i, j)?
+            if !low_tag(c.wides, tag) {
+                return Error(Shape(block: i, op: j))
+            }
+            (tag, tag ^ HALF)
+        }
+    }
+    let Some(at) = arm_index(c, first) else {
+        return Error(Shape(block: i, op: j))
+    }
+    remember(mut f.copies, at, a)
+    if let Some(at) = arm_index(c, second) {
+        remember(mut f.copies, at, b)
+    }
+    arm_set(c, mut s, first, a, i, j)?
+    arm_set(c, mut s, second, b, i, j)
+}
+
+fn arm_vector_register(r: u8) -> bool {
+    r == machine.XMM0 || r == machine.XMM1 || r >= 32 && r < 48
+}
+
+fn word_operand(r: u8) -> bool {
+    r != machine.XMM0 && r != machine.XMM1 && r != 31 && r < 48
+}
+
+// Operands in the frame pass through v0 and v1, the result through v0, and x16 and x17 are
+// scratch, so no general operand has either number.
+fn arm_legal(op: machine.PackOp, count: Option[u64], d: u8, l: u8, r: u8) -> bool {
+    let (wides, words) = machine.pack_inputs(op)
+    let n = wides + words
+    let general = d < 31 && !arm_vector_register(d)
+    let result = match op {
+        machine.PackMaskI32 | machine.PackMaskI64 => general,
+        machine.PackLow | machine.PackHigh => general || d >= 32 && d < 48,
+        _ => arm_vector_register(d) && d != machine.XMM1,
+    }
+    let left = n == 0
+        || if wides > 0 {
+            arm_vector_register(l) && l != machine.XMM1
+        } else {
+            word_operand(l)
+        }
+    let right = n < 2
+        || count != None
+        || if wides == 2 {
+            arm_vector_register(r) && (r != machine.XMM0 || l == r)
+        } else if wides == 1 {
+            word_operand(r) && r < 32
+        } else {
+            word_operand(r)
+        }
+    result && left && right
+}
+
+// The operation is the one the call names, over its arguments in order.
+fn arm_reads(
+    b: ir.Body,
+    c: Arm,
+    s: List[u64],
+    f: Facts,
+    k: u64,
+    op: machine.PackOp,
+    count: Option[u64],
+    l: u8,
+    r: u8,
+) -> bool {
+    if machine.inline_pack(b, k) != Some(op) || count != None && machine.pack_shift(op) == None {
+        return false
+    }
+    let ir.Call(call: call) = b.insts[k] else {
+        return false
+    }
+    let args = b.calls[int.widen(call.id)].args
+    let regs = [l, r]
+    for i in 0u64 .. int.widen(args.len) {
+        let ir.ByValue(v) = b.args[int.widen(args.start) + i] else {
+            return false
+        }
+        let name = ir.value_name(v)
+        let at = regs[i]
+        let held = if i == 1 && count != None {
+            arm_constant(c, name) == count
+        } else if at == machine.XMM0 || at == machine.XMM1 {
+            f.floats[int.widen(at - 16)] == name
+        } else {
+            s[int.widen(at)] == name
+        }
+        if !held {
+            return false
+        }
+    }
+    true
+}

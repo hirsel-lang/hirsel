@@ -32,6 +32,7 @@ type Arm {
     status: u64,
     // The bits of each value a constant defines, by name.
     consts: List[Option[u64]],
+    wides: ir.Range,
     states: List[u64],
     dirty: List[bool],
     changed: bool
@@ -368,14 +369,15 @@ fn arm_transfer(
             }
             for i in 0u64 .. list.len(args) {
                 let home = p.homes[int.widen(params.start) + i]
-                let have = arm_get(c, s, home, from, op)?
+                let param = ir.value_name(ir.param(b, t, i))
+                let have = arm_passed(c, s, home, param, args[i], from, op)?
                 if have != args[i] {
                     return Error(EdgeArgument(
                         edge: match src {
                             machine.Edge(edge: e) => e,
                             _ => UNKNOWN,
                         },
-                        param: ir.value_name(ir.param(b, t, i)),
+                        param: param,
                         have: have,
                     ))
                 }
@@ -386,11 +388,15 @@ fn arm_transfer(
             }
             let mut out = ir.dup(s)
             for i in 0u64 .. int.widen(params.len) {
-                kill(mut out, ir.value_name(ir.param(b, t, i)))
+                let param = ir.value_name(ir.param(b, t, i))
+                kill(mut out, param)
+                if direct.in_range(c.wides, param) {
+                    kill(mut out, param ^ HALF)
+                }
             }
             for i in 0u64 .. int.widen(params.len) {
                 let home = p.homes[int.widen(params.start) + i]
-                arm_set(c, mut out, home, ir.value_name(ir.param(b, t, i)), from, op)?
+                arm_hold(c, mut out, home, ir.value_name(ir.param(b, t, i)), from, op)?
             }
             arm_join(mut c, to, out)
             return Ok(())
@@ -542,7 +548,7 @@ fn arm_access(
         return Error(Shape(block: block, op: op))
     }
     if a != aarch64.Store {
-        let tag = arm_get(c, s, at, block, op)?
+        let tag = word_tag(c, arm_get(c, s, at, block, op)?)
         return arm_write(mut s, mut f, rt, tag, block, op)
     }
     let mut tag = arm_reg(s, rt)
@@ -730,7 +736,7 @@ fn arm_insn(
         aarch64.FUnary(op: o, rd: rd, rn: rn, ..) if rd >= 16 || rn >= 16 => {
             let tag = fp_tag(s, f, rn, block, op)?
             let out = if o == aarch64.Fmov {
-                tag
+                word_tag(c, tag)
             } else {
                 RESULT
             }
@@ -740,7 +746,7 @@ fn arm_insn(
             float_read(f, rn, block, op)?
             let i: u64 = int.widen(rn)
             if o == aarch64.Fmov {
-                float_write(mut f, rd, f.floats[i], f.bits[i], block, op)?
+                float_write(mut f, rd, word_tag(c, f.floats[i]), f.bits[i], block, op)?
             } else {
                 float_write(mut f, rd, RESULT, 0, block, op)?
             }
@@ -783,7 +789,7 @@ fn arm_insn(
             rd: rd,
             rn: rn,
         ) if rn >= 16 => {
-            let tag = fp_tag(s, f, rn, block, op)?
+            let tag = word_tag(c, fp_tag(s, f, rn, block, op)?)
             arm_write(mut s, mut f, rd, tag, block, op)?
         }
         aarch64.FInt(op: o, rd: rd, rn: rn, ..) => match o {
@@ -1126,39 +1132,13 @@ fn arm_run(
                 float_read(f, 1, i, j)?
                 float_write(mut f, 2, RESULT, 0, i, j)?
             }
-            direct_aarch64.Quad(load: load, rt: rt, rn: rn, offset: off) => {
-                let machine.Edge(..) = blk.kind else {
-                    return Error(Shape(block: i, op: j))
-                }
-                if rt >= 8 || off % 16 != 0 || off >= 65536 {
-                    return Error(Shape(block: i, op: j))
-                }
-                let Some(machine.Slot(lo)) = frame_word(c, f, rn, off, i, j)? else {
-                    return Error(Shape(block: i, op: j))
-                }
-                if lo % 16 != 8 {
-                    return Error(Shape(block: i, op: j))
-                }
-                let first = machine.Slot(lo)
-                let second = machine.Slot(lo - 8)
-                if lo == c.status || lo - 8 == c.status {
-                    return Error(Status(block: i, op: j))
-                }
-                if load {
-                    let a = arm_get(c, s, first, i, j)?
-                    let b = arm_get(c, s, second, i, j)?
-                    float_write(mut f, rt, UNKNOWN, 0, i, j)?
-                    f.quad = Some((rt, a, b))
+            direct_aarch64.Quad(..) | direct_aarch64.CopyQuad(..) | direct_aarch64.Pack(..) => {
+                let edge = if let machine.Edge(..) = blk.kind {
+                    true
                 } else {
-                    let Some((q, a, b)) = f.quad else {
-                        return Error(Shape(block: i, op: j))
-                    }
-                    if rt != q {
-                        return Error(Shape(block: i, op: j))
-                    }
-                    arm_set(c, mut s, first, a, i, j)?
-                    arm_set(c, mut s, second, b, i, j)?
+                    false
                 }
+                arm_vector(b, c, mut s, mut f, g, op, edge, i, j)?
             }
             direct_aarch64.WordAddress(base: r, offset: off) => {
                 if off >= 32768 || off % 8 != 0 {
@@ -1304,6 +1284,7 @@ fn arm_run(
                 g
                     .failed = direct_aarch64.float_op(b, k) != None
                     || machine.inline_simd(b, k) != None
+                    || machine.inline_pack(b, k) != None
                     || machine.inline_mul_wide(b, k)
                     || machine.inline_div_wide(b, k)
                     || machine.inline_bit_count(b, k) != None
@@ -1323,7 +1304,7 @@ fn arm_run(
                 g.open = true
             }
             direct_aarch64.Expect(loc: at, name: name) => {
-                let have = arm_get(c, s, at, i, j)?
+                let have = arm_held(c, s, at, name, i, j)?
                 if have != name {
                     return Error(Contents(block: i, op: j, want: name, have: have))
                 }
@@ -1332,6 +1313,17 @@ fn arm_run(
             direct_aarch64.Define(loc: at, name: name) => {
                 let Some(loc) = arm_index(c, at) else {
                     return Error(Shape(block: i, op: j))
+                }
+                if direct.in_range(c.wides, name) {
+                    if arm_held(c, s, at, name, i, j)? != PACKED {
+                        return Error(Result(block: i, op: j))
+                    }
+                    kill(mut s, name ^ HALF)
+                    invalidate(mut f.copies, mut s, name)
+                    arm_hold(c, mut s, at, name, i, j)?
+                    remember(mut f.copies, loc, name)
+                    ir.push(mut g.defines, name)
+                    continue
                 }
                 let have = s[loc]
                 if have != RESULT && have != ZERO && have != CONST && !kept(b, g, have, name) {
@@ -1403,6 +1395,7 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
         frame: p.frame,
         status: p.status,
         consts: arm_constants(b),
+        wides: direct.wide_names(b),
         states: ir.empty_list(),
         dirty: ir.empty_list(),
         changed: false,

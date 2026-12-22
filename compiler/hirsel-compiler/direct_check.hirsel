@@ -87,7 +87,9 @@ type Ctx {
     changed: bool,
     contained: bool,
     internal: bool,
-    consts: List[Option[u64]]
+    consts: List[Option[u64]],
+    // The names of whole vectors.
+    wides: ir.Range
 }
 
 type Scratch {
@@ -449,8 +451,8 @@ fn transfer(
                     }
                     for i in 0u64 .. param_len {
                         let home = p.homes[param_start + i]
-                        let have = get(c, sc.state, home, from, op)?
                         let want = ir.value_name(ir.param(b, 0, i))
+                        let have = passed(c, sc.state, home, want, want, from, op)?
                         if have != want {
                             return Error(EdgeArgument(edge: UNKNOWN, param: want, have: have))
                         }
@@ -464,14 +466,11 @@ fn transfer(
                     let arg_start: u64 = int.widen(edge.args.start)
                     for i in 0u64 .. param_len {
                         let home = p.homes[param_start + i]
-                        let have = get(c, sc.state, home, from, op)?
                         let want = ir.value_name(b.pool[arg_start + i])
+                        let param = ir.value_name(ir.param(b, t, i))
+                        let have = passed(c, sc.state, home, param, want, from, op)?
                         if have != want {
-                            return Error(EdgeArgument(
-                                edge: e,
-                                param: ir.value_name(ir.param(b, t, i)),
-                                have: have,
-                            ))
+                            return Error(EdgeArgument(edge: e, param: param, have: have))
                         }
                     }
                 }
@@ -512,19 +511,21 @@ fn transfer(
                 list.copy_from_slice(mut sc.out_live, 0, sc.live)
                 list.copy_from_slice(mut sc.out, 0, sc.state)
                 for i in 0u64 .. param_len {
-                    kill_live(mut sc.out, mut sc.out_live, ir.value_name(ir.param(b, t, i)))
+                    let name = ir.value_name(ir.param(b, t, i))
+                    if direct.in_range(c.wides, name) {
+                        kill_wide(mut sc.out, mut sc.out_live, name)
+                    } else {
+                        kill_live(mut sc.out, mut sc.out_live, name)
+                    }
                 }
                 for i in 0u64 .. param_len {
                     let home = p.homes[param_start + i]
-                    let _ = set_live(
-                        c,
-                        mut sc.out,
-                        mut sc.out_live,
-                        home,
-                        ir.value_name(ir.param(b, t, i)),
-                        from,
-                        op,
-                    )?
+                    let name = ir.value_name(ir.param(b, t, i))
+                    if direct.in_range(c.wides, name) {
+                        set_wide(c, mut sc.out, mut sc.out_live, home, name, from, op)?
+                    } else {
+                        let _ = set_live(c, mut sc.out, mut sc.out_live, home, name, from, op)?
+                    }
                 }
                 join(mut c, to, sc.out, sc.out_live)
                 return Ok(())
@@ -747,7 +748,11 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
             machine.Expect(..)
                 | machine.Define(..)
                 | machine.Float(..)
-                | machine.FloatFlags(..) => {}
+                | machine.FloatFlags(..)
+                | machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..) => {}
             machine.Move(dst: machine.Reg(r), ..)
                 | machine.Move(src: machine.Reg(r), ..) if r >= 16 => {}
             _ => forget_scratch(c, mut sc, i, j)?,
@@ -783,6 +788,9 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     _ => {}
                 }
                 let tag = get(c, sc.state, x, i, j)?
+                if part_tag(c.wides, tag) {
+                    return Error(Shape(block: i, op: j))
+                }
                 let loc = set_live(c, mut sc.state, mut sc.live, d, tag, i, j)?
                 remember(mut sc.copies, loc, tag)
             }
@@ -951,7 +959,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 for r in [machine.RAX, machine.R10, machine.R11] {
                     let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(r), UNKNOWN, i, j)?
                 }
-                forget_bank(c, mut sc, i, j)?
+                forget_bank(c, mut sc, 0, i, j)?
                 let _ = set_live(c, mut sc.state, mut sc.live, out0, RESULT, i, j)?
                 let _ = set_live(c, mut sc.state, mut sc.live, out1, RESULT, i, j)?
             }
@@ -959,7 +967,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 if !sc.group.open || sc.group.term || !vec_reads(b, c, mut sc, blk.ops, i, j)? {
                     return Error(Operands(inst: sc.group.inst))
                 }
-                forget_bank(c, mut sc, i, j)?
+                forget_bank(c, mut sc, 0, i, j)?
                 match step {
                     machine.VecBits(..) => {
                         let r10 = machine.Reg(machine.R10)
@@ -971,6 +979,10 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                     _ => {}
                 }
             }
+            machine.Pack(..)
+                | machine.MovePack(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..) => check_pack(b, c, mut sc, blk.ops[j], i, j)?,
             machine.Field(base: r, offset: off) => {
                 if off > 2147483647 || off % access_width(blk.ops, j) != 0 || j == 0 {
                     return Error(Shape(block: i, op: j))
@@ -1003,7 +1015,9 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
             machine.Load(dst: d) => {
                 let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
             }
-            machine.Store(..) => {}
+            machine.Store(..) => if stored_wide(b, sc.group) != None {
+                return Error(Operands(inst: sc.group.inst))
+            },
             machine.LoadNarrow(dst: d, width: w, ..) => {
                 if w != 1 && w != 2 && w != 4 {
                     return Error(Shape(block: i, op: j))
@@ -1011,7 +1025,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 let _ = set_live(c, mut sc.state, mut sc.live, machine.Reg(d), RESULT, i, j)?
             }
             machine.StoreNarrow(width: w, ..) => {
-                if w != 1 && w != 2 && w != 4 {
+                if w != 1 && w != 2 && w != 4 || stored_wide(b, sc.group) != None {
                     return Error(Shape(block: i, op: j))
                 }
             }
@@ -1044,7 +1058,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
             machine.Invoke
                 | machine.Call(_)
                 | machine.TaskEntry(_) => call_effects(b, c, mut sc, blk.ops, i, j)?,
-            machine.TaskGuard(site: loc, site_bits: bits, to: to, ..) => {
+            machine.TaskGuard(site: loc, site_bits: bits, to: to, keep: keep, ..) => {
                 if !sc.group.open || sc.group.term {
                     return Error(Shape(block: i, op: j))
                 }
@@ -1053,6 +1067,9 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 }
                 if bits == None {
                     let _ = get(c, sc.state, loc, i, j)?
+                }
+                if keep & 0xFFFF_FFFF_0003_FFFF != 0 {
+                    return Error(Shape(block: i, op: j))
                 }
                 for r in 0u8 .. 16 {
                     if machine.clobbered(r) && !machine.preserved(r) {
@@ -1067,7 +1084,7 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                         )?
                     }
                 }
-                forget_bank(c, mut sc, i, j)?
+                forget_bank(c, mut sc, keep, i, j)?
                 let _ = set_live(
                     c,
                     mut sc.state,
@@ -1169,6 +1186,12 @@ fn run(b: ir.Body, p: machine.Plan, mut c: Ctx, mut sc: Scratch, i: u64) -> Resu
                 }
                 sc.group.term = true
                 sc.group.open = true
+            }
+            machine.Expect(loc: at, name: name) if direct.in_range(c.wides, name) => {
+                expect_wide(c, mut sc, at, name, i, j)?
+            }
+            machine.Define(loc: at, name: name) if direct.in_range(c.wides, name) => {
+                define_wide(c, mut sc, at, name, i, j)?
             }
             machine.Expect(loc: at, name: name) => {
                 let have = get(c, sc.state, at, i, j)?
@@ -1301,7 +1324,10 @@ fn modrm_tail(code: List[u8], at: u64) -> Result[u64, RefFault] {
 fn access_width(ops: List[machine.Op], j: u64) -> u32 {
     for k in j + 1 .. list.len(ops) {
         match ops[k] {
-            machine.Load(..) | machine.Store(..) => return 8,
+            machine.Load(..)
+                | machine.Store(..)
+                | machine.LoadPack(..)
+                | machine.StorePack(..) => return 8,
             machine.LoadNarrow(width: w, ..)
                 | machine.StoreNarrow(width: w, ..) => return int.widen(w),
             _ => {}
@@ -1435,7 +1461,10 @@ fn scan(
             let second = code[pc]
             pc += 1
             opcode = 0x0F00 + int.widen(second)
+            let packed = first != 0xF2 && first != 0xF3
             let sse = second == 0x28 && !prefixed && pc < len && code[pc] >= 0xC0
+                || (second == 0x10 || second == 0x11) && !prefixed
+                || second == 0x50 && packed && pc < len && code[pc] >= 0xC0
                 || second == 0x2A
                 || second == 0x2C
                 || second == 0x2E
@@ -1451,6 +1480,9 @@ fn scan(
                 || prefixed
                     && (
                         second == 0x60
+                            || second == 0x62
+                            || second == 0x66
+                            || second == 0x6A
                             || second == 0x64
                             || second == 0x68
                             || second == 0x6F
@@ -1463,13 +1495,17 @@ fn scan(
                 && second != 0x38
                 && second != 0x3A
                 && second != 0x70
+                && second != 0x72
                 && second != 0x73
+                && second != 0xC2
+                && second != 0xC6
                 && !(second == 0x1F && first == 0x66) {
                 return Error(Undecodable(at: at))
             }
             if sse {
                 pc += modrm_tail(code, pc)?
-            } else if (second == 0x70 || second == 0x73) && prefixed {
+            } else if (second == 0x70 || second == 0x72 || second == 0x73) && prefixed
+                || (second == 0xC2 || second == 0xC6) && packed {
                 pc += modrm_tail(code, pc)?
                 need(code, pc, 1)?
                 pc += 1

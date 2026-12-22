@@ -1,0 +1,230 @@
+// Whole vectors in native code. Each lives in one register of the float bank, or in two
+// adjacent frame words with its low word at the lower address.
+
+pkg fn wide_names(b: ir.Body) -> ir.Range {
+    if b.packed == 0 {
+        ir.Range(start: 0, len: 0)
+    } else {
+        ir.Range(start: b.packed, len: b.values - b.packed)
+    }
+}
+
+pkg fn in_range(r: ir.Range, x: u64) -> bool {
+    x >= int.widen(r.start) && x < ir.end(r)
+}
+
+fn wide_name(b: ir.Body, x: u64) -> bool {
+    in_range(wide_names(b), x)
+}
+
+// The constant a vector shift counts by.
+fn pack_count(b: ir.Body, consts: List[Option[u64]], k: u64) -> Option[u64] {
+    let _ = machine.pack_shift(machine.inline_pack(b, k)?)?
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let ir.ByValue(v) = b.args[int.widen(b.calls[int.widen(c.id)].args.start) + 1] else {
+        return None
+    }
+    consts[ir.value_name(v)]
+}
+
+// Give each vector without a register two frame words below everything placed so far. Two
+// that are never live together share them.
+fn place_wides(b: ir.Body, live: liveness.Live, arm: bool, mut h: Homes) {
+    let names = wide_names(b)
+    let mut items: List[u64] = ir.empty_list()
+    for x in int.widen(names.start) .. ir.end(names) {
+        match h.locs[x] {
+            machine.Reg(r) if r >= 16 => {}
+            _ => ir.push(mut items, x),
+        }
+    }
+    if list.is_empty(items) {
+        return
+    }
+    let spans = live_spans(b, live, true, arm)
+    sort_intervals(mut items, spans.lo, spans.hi)
+    let from = align16(h.frame) + 8
+    let mut active: List[LiveSlot] = ir.empty_list()
+    let mut free: List[u64] = ir.empty_list()
+    let mut count = 0u64
+    for x in items {
+        while !list.is_empty(active) && active[0].end < spans.lo[x] {
+            let prior = pop_active(mut active)
+            push_free(mut free, prior.slot)
+        }
+        let slot = if list.is_empty(free) {
+            count += 1
+            count - 1
+        } else {
+            pop_free(mut free)
+        }
+        push_active(mut active, LiveSlot(end: spans.hi[x], slot: slot))
+        h.locs[x] = machine.Slot(from + 16 * slot)
+    }
+    h.frame = from - 8 + 16 * count
+}
+
+// Whether the vectors `bits` of a live row, from name `base` up, outlast a call: none may be
+// in a register.
+fn wides_survive(h: Homes, bits: u64, base: u64) -> bool {
+    let mut left = bits
+    while left != 0 {
+        if let machine.Reg(_) = h.locs[base + int.widen(int.trailing_zeros(left))] {
+            return false
+        }
+        left = left & (left - 1)
+    }
+    true
+}
+
+// The vector registers in use across each task guard, one row for an instruction.
+fn guard_registers(b: ir.Body, live: liveness.Live, h: Homes) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    let mut lifted = 0u64
+    for inst in b.insts {
+        if let ir.Const(result: r, ..) = inst {
+            lifted = lifted | vector_bit(h.locs[ir.value_name(r)])
+        }
+    }
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.inline_task_guard(b, k) == None {
+            continue
+        }
+        if list.is_empty(out) {
+            ir.fill(mut out, list.len(b.insts), lifted)
+        }
+        let Some(row) = liveness.row_of(live, k) else {
+            continue
+        }
+        for w in 0u64 .. live.words {
+            let mut bits = live.rows[row + w]
+            while bits != 0 {
+                let x = w * 64 + int.widen(int.trailing_zeros(bits))
+                out[k] = out[k] | vector_bit(h.locs[x])
+                bits = bits & (bits - 1)
+            }
+        }
+    }
+    take out
+}
+
+fn vector_bit(at: machine.Loc) -> u64 {
+    match at {
+        machine.Reg(r) if r >= 16 => 1u64 << int.widen(r),
+        _ => 0,
+    }
+}
+
+fn transfer_wide(mut ops: List[machine.Op], dst: machine.Loc, src: machine.Loc) {
+    if let (machine.Slot(_), machine.Slot(_)) = (dst, src) {
+        ir.push(mut ops, machine.MovePack(dst: machine.Reg(machine.XMM0), src: src))
+        ir.push(mut ops, machine.MovePack(dst: dst, src: machine.Reg(machine.XMM0)))
+    } else if dst != src {
+        ir.push(mut ops, machine.MovePack(dst: dst, src: src))
+    }
+}
+
+fn wide_operand(mut ops: List[machine.Op], h: Homes, name: u64, scratch: u8) -> u8 {
+    let at = h.locs[name]
+    let r = match at {
+        machine.Reg(r) => r,
+        machine.Slot(_) => scratch,
+    }
+    transfer_wide(mut ops, machine.Reg(r), at)
+    ir.push(mut ops, machine.Expect(loc: machine.Reg(r), name: name))
+    r
+}
+
+fn define_wide(h: Homes, name: u64, r: u8, mut ops: List[machine.Op]) {
+    transfer_wide(mut ops, h.locs[name], machine.Reg(r))
+    ir.push(mut ops, machine.Define(loc: h.locs[name], name: name))
+}
+
+fn wide_result(h: Homes, name: u64) -> u8 {
+    match h.locs[name] {
+        machine.Reg(r) => r,
+        machine.Slot(_) => machine.XMM0,
+    }
+}
+
+fn load_wide(h: Homes, name: u64, mut ops: List[machine.Op]) {
+    let dst = wide_result(h, name)
+    ir.push(mut ops, machine.LoadPack(dst: dst))
+    define_wide(h, name, dst, mut ops)
+}
+
+fn pack_ops(
+    b: ir.Body,
+    h: Homes,
+    bl: Builder,
+    k: u64,
+    op: machine.PackOp,
+    mut ops: List[machine.Op],
+) {
+    let ir.Call(call: c) = b.insts[k] else {
+        return
+    }
+    let row = b.calls[int.widen(c.id)]
+    let (wides, _) = machine.pack_inputs(op)
+    let count = pack_count(b, bl.consts, k)
+    // The constant comes first: setting its register may destroy xmm0.
+    if count != None {
+        if let ir.ByValue(v) = b.args[int.widen(row.args.start) + 1] {
+            let name = ir.value_name(v)
+            remake(mut ops, h, bl, name)
+            ir.push(mut ops, machine.Expect(loc: h.locs[name], name: name))
+        }
+    }
+    let mut regs: List[u8] = ir.empty_list()
+    let mut names: List[u64] = ir.empty_list()
+    for i in 0u64 .. int.widen(row.args.len) {
+        let ir.ByValue(v) = b.args[int.widen(row.args.start) + i] else {
+            return
+        }
+        let name = ir.value_name(v)
+        if i == 1 && count != None {
+            break
+        }
+        let scratch = if i == 0 {
+            machine.XMM0
+        } else if op == machine.PackMulI32 {
+            machine.XMM15
+        } else {
+            machine.XMM1
+        }
+        if i == 1 && names[0] == name {
+            ir.push(mut ops, machine.Expect(loc: machine.Reg(regs[0]), name: name))
+            ir.push(mut regs, regs[0])
+        } else if i < wides {
+            ir.push(mut regs, wide_operand(mut ops, h, name, scratch))
+        } else {
+            ir.push(mut regs, operand(mut ops, h, name, scratch))
+        }
+        ir.push(mut names, name)
+    }
+    let r = ir.value_name(b.pool[int.widen(row.results.start)])
+    let masks = op == machine.PackMaskI32 || op == machine.PackMaskI64
+    let dst = if masks {
+        data_reg(h.locs[r])
+    } else {
+        wide_result(h, r)
+    }
+    let left = if list.is_empty(regs) {
+        dst
+    } else {
+        regs[0]
+    }
+    let right = if list.len(regs) < 2 {
+        left
+    } else {
+        regs[1]
+    }
+    ir.push(mut ops, machine.Pack(op: op, count: count, dst: dst, left: left, right: right))
+    if machine.pack_wide(op) {
+        define_wide(h, r, dst, mut ops)
+    } else {
+        define_reg(mut ops, h, r, dst)
+    }
+}

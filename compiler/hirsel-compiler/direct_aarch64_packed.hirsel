@@ -1,0 +1,588 @@
+// Whole vectors on AArch64: the words of each packed operation, the copies and frame moves
+// of vectors, and the selection of the calls that name packed operations.
+//
+// A `Pack`'s registers have the allocator's numbers: 16 and 17 are v0 and v1, 32 up are v16
+// up, and any other is a general register. Operands in the frame come through v0 and v1,
+// results leave through v0, and v2, v3, x16 and x17 are scratch.
+
+fn vector_reg(r: u8) -> bool {
+    r == machine.XMM0 || r == machine.XMM1 || r >= 32
+}
+
+fn field(r: u8) -> u32 {
+    int.widen(
+        if vector_reg(r) {
+            r - 16
+        } else {
+            r
+        },
+    )
+}
+
+// The word `base` over registers `d`, `l` and `r`, by their encoded numbers.
+fn over(base: u32, d: u32, l: u32, r: u32) -> u32 {
+    base | (r << 16) | (l << 5) | d
+}
+
+pub fn quad_copy_word(rd: u8, rn: u8) -> Result[u32, aarch64.Fault] {
+    if rd > 31 {
+        return Error(aarch64.Register(rd))
+    }
+    if rn > 31 {
+        return Error(aarch64.Register(rn))
+    }
+    Ok(over(0x4EA01C00, int.widen(rd), int.widen(rn), int.widen(rn)))
+}
+
+// The operations one instruction performs, as its word and whether its operands swap.
+fn pack_word(op: machine.PackOp) -> Option[(u32, bool)] {
+    let word: (u32, bool) = match op {
+        machine.PackAnd => (0x4E201C00, false),
+        machine.PackAndNot => (0x4E601C00, true),
+        machine.PackOr => (0x4EA01C00, false),
+        machine.PackXor => (0x6E201C00, false),
+        machine.PackAddI32 => (0x4EA08400, false),
+        machine.PackAddI64 => (0x4EE08400, false),
+        machine.PackSubI32 => (0x6EA08400, false),
+        machine.PackSubI64 => (0x6EE08400, false),
+        machine.PackMulI32 => (0x4EA09C00, false),
+        machine.PackEqI32 => (0x6EA08C00, false),
+        machine.PackEqI64 => (0x6EE08C00, false),
+        machine.PackGtI32 => (0x4EA03400, false),
+        machine.PackAddF32 => (0x4E20D400, false),
+        machine.PackAddF64 => (0x4E60D400, false),
+        machine.PackSubF32 => (0x4EA0D400, false),
+        machine.PackSubF64 => (0x4EE0D400, false),
+        machine.PackMulF32 => (0x6E20DC00, false),
+        machine.PackMulF64 => (0x6E60DC00, false),
+        machine.PackDivF32 => (0x6E20FC00, false),
+        machine.PackDivF64 => (0x6E60FC00, false),
+        machine.PackEqF32 => (0x4E20E400, false),
+        machine.PackEqF64 => (0x4E60E400, false),
+        machine.PackLtF32 => (0x6EA0E400, true),
+        machine.PackLtF64 => (0x6EE0E400, true),
+        machine.PackLeF32 => (0x6E20E400, true),
+        machine.PackLeF64 => (0x6E60E400, true),
+        machine.PackLowI32 => (0x4E803800, false),
+        machine.PackHighI32 => (0x4E807800, false),
+        machine.PackEvenI32 => (0x4E801800, false),
+        machine.PackOddI32 => (0x4E805800, false),
+        machine.PackLowLow => (0x4EC03800, false),
+        machine.PackHighHigh => (0x4EC07800, false),
+        machine.PackHighLow => (0x6E004000, false),
+        _ => return None,
+    }
+    Some(word)
+}
+
+// The operations one instruction performs on its left operand alone.
+fn pack_unary_word(op: machine.PackOp, wide: bool) -> Option[u32] {
+    let word: u32 = match op {
+        machine.PackSqrtF32 => 0x6EA1F800,
+        machine.PackSqrtF64 => 0x6EE1F800,
+        machine.PackSignI64 => 0x4F410400,
+        machine.PackSplatI32 => if wide {
+            0x4E040400
+        } else {
+            0x4E040C00
+        },
+        machine.PackSplatI64 => if wide {
+            0x4E080400
+        } else {
+            0x4E080C00
+        },
+        _ => return None,
+    }
+    Some(word)
+}
+
+// Shift the lanes of `l` by the constant `n`.
+fn shift_words(mut out: List[u32], op: machine.PackOp, bits: u64, n: u64, d: u32, l: u32) {
+    let sar = op == machine.PackSarI32
+    if n == 0 {
+        if d != l {
+            ir.push(mut out, over(0x4EA01C00, d, l, l))
+        }
+        return
+    }
+    if n >= bits && !sar {
+        ir.push(mut out, 0x6F00E400 | d)
+        return
+    }
+    let left = op == machine.PackShlI32 || op == machine.PackShlI64
+    let (base, amount): (u32, u64) = if left {
+        (0x4F005400, bits + n)
+    } else if sar {
+        (
+            0x4F000400,
+            2 * bits -
+                if n < bits {
+                    n
+                } else {
+                    bits - 1
+                },
+        )
+    } else {
+        (0x6F000400, 2 * bits - n)
+    }
+    ir.push(mut out, over(base, d, l, ir.narrow(amount)))
+}
+
+// Shift by the count in x`r`: held at a whole lane, negated to shift right, in each lane of
+// v2. A lane reads its count as a signed byte.
+fn counted_shift(
+    mut out: List[u32],
+    op: machine.PackOp,
+    bits: u64,
+    d: u32,
+    l: u32,
+    r: u32,
+) -> Option[()] {
+    let x16 = aarch64.IP0
+    let left = op == machine.PackShlI32 || op == machine.PackShlI64
+    let count: u8 = ir.narrow(r)
+    let mut insns: List[
+        aarch64.Insn,
+    ] = [
+        aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: x16, imm: bits, shift: 0),
+        cmp_imm(count, bits),
+        aarch64.Select(
+            op: aarch64.Csel,
+            width: aarch64.X64,
+            cond: aarch64.Lo,
+            rd: x16,
+            rn: count,
+            rm: x16,
+        ),
+    ]
+    if !left {
+        ir.push(mut insns, reg3(aarch64.Sub, x16, aarch64.ZR, x16))
+    }
+    for insn in insns {
+        let Ok(w) = aarch64.encode(insn) else {
+            return None
+        }
+        ir.push(mut out, w)
+    }
+    let (dup, shift): (u32, u32) = if bits == 64 {
+        (0x4E080C00, 0x6EE04400)
+    } else if op == machine.PackSarI32 {
+        (0x4E040C00, 0x4EA04400)
+    } else {
+        (0x4E040C00, 0x6EA04400)
+    }
+    ir.push(mut out, over(dup, 2, 16, 0))
+    ir.push(mut out, over(shift, d, l, 2))
+    Some(())
+}
+
+// The words of packed operation `op`, whose shift counts by `count` or by register `right`.
+pub fn pack_words(
+    op: machine.PackOp,
+    count: Option[u64],
+    dst: u8,
+    left: u8,
+    right: u8,
+) -> Option[List[u32]] {
+    let (d, l, r) = (field(dst), field(left), field(right))
+    let mut out: List[u32] = ir.empty_list()
+    if let Some((word, swap)) = pack_word(op) {
+        let (a, b) = if swap {
+            (r, l)
+        } else {
+            (l, r)
+        }
+        ir.push(mut out, over(word, d, a, b))
+        return Some(take out)
+    }
+    if let Some(word) = pack_unary_word(op, vector_reg(left)) {
+        ir.push(mut out, over(word, d, l, 0))
+        return Some(take out)
+    }
+    if let Some(bits) = machine.pack_shift(op) {
+        match count {
+            Some(n) => shift_words(mut out, op, bits, n, d, l),
+            None => counted_shift(mut out, op, bits, d, l, r)?,
+        }
+        return Some(take out)
+    }
+    match op {
+        machine.PackZero => ir.push(mut out, 0x6F00E400 | d),
+        machine.PackOnes => ir.push(mut out, 0x6F07E7E0 | d),
+        machine.PackCanonicalF32 | machine.PackCanonicalF64 => {
+            if op == machine.PackCanonicalF32 {
+                ir.push(mut out, over(0x4E20E400, 2, l, l))
+                ir.push(mut out, 0x4F0367E3)
+                ir.push(mut out, 0x4F065403)
+            } else {
+                ir.push(mut out, over(0x4E60E400, 2, l, l))
+                ir.push(mut out, 0x6F07E7E3)
+                ir.push(mut out, over(0x4F005400, 3, 3, 64 + 52))
+                ir.push(mut out, over(0x6F000400, 3, 3, 128 - 1))
+            }
+            if d != l {
+                ir.push(mut out, over(0x4EA01C00, d, l, l))
+            }
+            ir.push(mut out, over(0x6EE01C00, d, 3, 2))
+        }
+        machine.PackJoin => {
+            let high: u32 = if vector_reg(right) {
+                0x6E180400
+            } else {
+                0x4E181C00
+            }
+            if vector_reg(right) && r == d {
+                ir.push(mut out, over(high, d, r, 0))
+                if !vector_reg(left) {
+                    ir.push(mut out, over(0x4E081C00, d, l, 0))
+                } else if l != d {
+                    ir.push(mut out, over(0x6E080400, d, l, 0))
+                }
+            } else {
+                if !vector_reg(left) {
+                    ir.push(mut out, over(0x9E670000, d, l, 0))
+                } else if l != d {
+                    ir.push(mut out, over(0x1E604000, d, l, 0))
+                }
+                ir.push(mut out, over(high, d, r, 0))
+            }
+        }
+        machine.PackLow => {
+            let word: u32 = if vector_reg(dst) {
+                0x1E604000
+            } else {
+                0x9E660000
+            }
+            ir.push(mut out, over(word, d, l, 0))
+        }
+        machine.PackHigh => {
+            let word: u32 = if vector_reg(dst) {
+                0x5E180400
+            } else {
+                0x4E183C00
+            }
+            ir.push(mut out, over(word, d, l, 0))
+        }
+        machine.PackMaskI32 | machine.PackMaskI64 => {
+            let four = op == machine.PackMaskI32
+            ir.push(
+                mut out,
+                over(
+                    0x6F000400,
+                    2,
+                    l,
+                    if four {
+                        64 - 31
+                    } else {
+                        128 - 63
+                    },
+                ),
+            )
+            if four {
+                ir.push(mut out, over(0x6F001400, 2, 2, 128 - 31))
+            }
+            ir.push(mut out, over(0x0E043C00, 16, 2, 0))
+            ir.push(mut out, over(0x0E143C00, 17, 2, 0))
+            ir.push(
+                mut out,
+                over(0xAA000000, d, 16, 17)
+                    | (
+                        if four {
+                            2u32
+                        } else {
+                            1
+                        }
+                            << 10
+                    ),
+            )
+        }
+        machine.PackLowHigh => {
+            if d == l {
+                ir.push(mut out, over(0x6E184400, d, r, 0))
+            } else {
+                if d != r {
+                    ir.push(mut out, over(0x4EA01C00, d, r, r))
+                }
+                ir.push(mut out, over(0x6E080400, d, l, 0))
+            }
+        }
+        _ => return None,
+    }
+    Some(take out)
+}
+
+fn append_words(mut a: aarch64.Asm, words: List[u32]) -> Result[(), aarch64.Placed] {
+    let at = list.len(a.words)
+    if (at + list.len(words)) * 4 > aarch64.LIMIT {
+        return Error(aarch64.Placed(fault: aarch64.Full, at: at))
+    }
+    for w in words {
+        ir.push(mut a.words, w)
+    }
+    Ok(())
+}
+
+// A quad access at `base + off`, off a multiple of 8. t1 is free to hold an address the
+// access cannot.
+fn place_quad(
+    mut a: aarch64.Asm,
+    load: bool,
+    rt: u8,
+    base: u8,
+    off: u64,
+) -> Result[(), aarch64.Placed] {
+    let at = list.len(a.words)
+    if off % 16 != 0 && off < 256 && rt < 32 && base < 32 {
+        let word = if load {
+            0x3CC00000u32
+        } else {
+            0x3C800000
+        }
+        let by: u32 = ir.narrow(off)
+        return append_words(mut a, [word | (by << 12) | (int.widen(base) << 5) | int.widen(rt)])
+    }
+    let mut rn = base
+    let mut left = off
+    if off % 16 != 0 || off >= 65536 {
+        let mut ops: List[Op] = ir.empty_list()
+        adjust(mut ops, false, T1, base, off)
+        for op in ops {
+            let Do(insn) = op else {
+                return Error(aarch64.Placed(fault: aarch64.Range, at: at))
+            }
+            aarch64.emit(mut a, insn)?
+        }
+        rn = T1
+        left = 0
+    }
+    match quad_word(load, rt, rn, left) {
+        Ok(w) => append_words(mut a, [w]),
+        Error(f) => Error(aarch64.Placed(fault: f, at: at)),
+    }
+}
+
+// Transfers in which a float register is a source or a destination. The mover breaks a cycle
+// through r11, which is v7 when every destination is a float register, and reaches a frame
+// slot through r10. Where `wide` marks a transfer it moves a vector, through v0 between frame
+// slots and v1 to break a cycle.
+fn bank_transfers(
+    mut ops: List[Op],
+    frame: u64,
+    take dst: List[machine.Loc],
+    take src: List[machine.Loc],
+    wide: List[bool],
+    floats: bool,
+) {
+    let mut moves: List[machine.Op] = ir.empty_list()
+    direct.parallel_moves(mut moves, take dst, take src, wide, false)
+    for m in moves {
+        match m {
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(r)) => {
+                let into = d >= 32 || floats && d == machine.R11
+                let from = r >= 32 || floats && r == machine.R11
+                let rd = if !into {
+                    d
+                } else if d == machine.R11 {
+                    7
+                } else {
+                    d - 16
+                }
+                let rn = if !from {
+                    r
+                } else if r == machine.R11 {
+                    7
+                } else {
+                    r - 16
+                }
+                emit(
+                    mut ops,
+                    if into && from {
+                        bank_copy(rd, rn)
+                    } else if into {
+                        to_bank(rd, rn)
+                    } else if from {
+                        aarch64.FInt(
+                            op: aarch64.FmovToGen,
+                            width: aarch64.X64,
+                            prec: aarch64.F64,
+                            rd: rd,
+                            rn: rn,
+                        )
+                    } else {
+                        aarch64.mov(rd, rn)
+                    },
+                )
+            }
+            machine.Move(
+                dst: machine.Reg(d),
+                src: machine.Slot(off),
+            ) => access(mut ops, aarch64.Load, d, sp_offset(frame, off)),
+            machine.Move(
+                dst: machine.Slot(off),
+                src: machine.Reg(r),
+            ) => access(mut ops, aarch64.Store, r, sp_offset(frame, off)),
+            machine.MovePack(
+                dst: machine.Reg(d),
+                src: machine.Reg(r),
+            ) => ir.push(mut ops, CopyQuad(rd: d - 16, rn: r - 16)),
+            machine.MovePack(
+                dst: machine.Reg(d),
+                src: machine.Slot(off),
+            ) => quad(mut ops, true, d - 16, sp_offset(frame, off)),
+            machine.MovePack(
+                dst: machine.Slot(off),
+                src: machine.Reg(r),
+            ) => quad(mut ops, false, r - 16, sp_offset(frame, off)),
+            _ => fail("invalid float edge"),
+        }
+    }
+}
+
+fn expect_vector(mut ops: List[Op], r: u8, name: u64) {
+    ir.push(
+        mut ops,
+        if r < 32 {
+            ExpectFloat(ft: r - 16, name: name)
+        } else {
+            Expect(loc: machine.Reg(r), name: name)
+        },
+    )
+}
+
+fn wide_operand(mut ops: List[Op], s: Sel, name: u64, scratch: u8) -> u8 {
+    let r = match home(s, name) {
+        machine.Reg(r) => r,
+        machine.Slot(off) => {
+            quad(mut ops, true, scratch - 16, sp_offset(s.homes.frame, off))
+            scratch
+        }
+    }
+    expect_vector(mut ops, r, name)
+    r
+}
+
+fn wide_result(s: Sel, name: u64) -> u8 {
+    match home(s, name) {
+        machine.Reg(r) => r,
+        machine.Slot(_) => machine.XMM0,
+    }
+}
+
+fn define_wide(mut ops: List[Op], s: Sel, name: u64) {
+    let at = home(s, name)
+    if let machine.Slot(off) = at {
+        quad(mut ops, false, 0, sp_offset(s.homes.frame, off))
+    }
+    ir.push(mut ops, Define(loc: at, name: name))
+}
+
+fn load_wide(mut ops: List[Op], s: Sel, name: u64, base: u8) {
+    ir.push(mut ops, Quad(load: true, rt: wide_result(s, name) - 16, rn: base, offset: 0))
+    define_wide(mut ops, s, name)
+}
+
+fn store_wide(mut ops: List[Op], s: Sel, name: u64, base: u8) {
+    let from = wide_operand(mut ops, s, name, machine.XMM0)
+    ir.push(mut ops, Quad(load: false, rt: from - 16, rn: base, offset: 0))
+}
+
+// The constant a packed shift counts by, and its name.
+fn shift_count(b: ir.Body, s: Sel, k: u64) -> Option[(u64, u64)] {
+    let _ = machine.pack_shift(machine.inline_pack(b, k)?)?
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let ir.ByValue(v) = b.args[int.widen(b.calls[int.widen(c.id)].args.start) + 1] else {
+        return None
+    }
+    let name = ir.value_name(v)
+    Some((name, constant_of(s, name)?))
+}
+
+fn pack_ops(b: ir.Body, s: Sel, k: u64, op: machine.PackOp, row: ir.CallRow, mut ops: List[Op]) {
+    let (wides, _) = machine.pack_inputs(op)
+    let count = shift_count(b, s, k)
+    let mut regs: List[u8] = ir.empty_list()
+    let mut names: List[u64] = ir.empty_list()
+    for i in 0u64 .. int.widen(row.args.len) {
+        let ir.ByValue(v) = b.args[int.widen(row.args.start) + i] else {
+            return
+        }
+        let name = ir.value_name(v)
+        if i == 1 && count != None {
+            ir.push(mut ops, Expect(loc: home(s, name), name: name))
+            break
+        }
+        let r = if i < wides {
+            if i == 1 && names[0] == name {
+                expect_vector(mut ops, regs[0], name)
+                regs[0]
+            } else {
+                wide_operand(
+                    mut ops,
+                    s,
+                    name,
+                    if i == 0 {
+                        machine.XMM0
+                    } else {
+                        machine.XMM1
+                    },
+                )
+            }
+        } else {
+            operand(
+                mut ops,
+                s,
+                if i == 0 {
+                    T0
+                } else {
+                    T1
+                },
+                name,
+            )
+        }
+        ir.push(mut regs, r)
+        ir.push(mut names, name)
+    }
+    let name = ir.value_name(b.pool[int.widen(row.results.start)])
+    let whole = machine.pack_wide(op)
+    let dst = match home(s, name) {
+        machine.Reg(r) => r,
+        machine.Slot(_) => if whole {
+            machine.XMM0
+        } else {
+            T0
+        },
+    }
+    let left = if list.is_empty(regs) {
+        dst
+    } else {
+        regs[0]
+    }
+    let right = if list.len(regs) < 2 {
+        left
+    } else {
+        regs[1]
+    }
+    ir.push(
+        mut ops,
+        Pack(
+            op: op,
+            count: match count {
+                Some((_, n)) => Some(n),
+                None => None,
+            },
+            dst: dst,
+            left: left,
+            right: right,
+        ),
+    )
+    if whole {
+        define_wide(mut ops, s, name)
+    } else {
+        if let machine.Slot(_) = home(s, name) {
+            store_to(mut ops, s, name, dst)
+        }
+        ir.push(mut ops, Define(loc: home(s, name), name: name))
+    }
+}
