@@ -1,0 +1,165 @@
+const CONTROL_REFUSED: String = "invalid Fleet controller store or settings"
+
+pub type ControlStore {
+    descriptor: Bytes,
+    coordinates: Bytes,
+    prefix: String,
+    expected: Bytes,
+    fresh: bool,
+}
+
+fn control_setting(
+    name: String,
+    default_value: String,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[String, String] waits {
+    let key = if name == "PLACE_MOVE_MAX_OUTBOX" || name == "PLACE_MOVE_MAX_HISTORY" {
+        "HIRSEL_\(name)"
+    } else {
+        "HIRSEL_FLEET_\(name)"
+    }
+    let raw = io(19, key, b"") ?=> |_| CONTROL_REFUSED
+    if list.is_empty(raw) {
+        return Ok(clone(default_value))
+    }
+    Ok(string.from_utf8(clone(list.slice(raw, 1, list.len(raw)))) ?=> |_| CONTROL_REFUSED)
+}
+
+pub fn control_store(
+    founder: bool,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[ControlStore, String] waits {
+    let mut saved = io(20, "", b"") ?=> |_| CONTROL_REFUSED
+    let fresh = list.is_empty(saved)
+    if fresh {
+        if !founder {
+            return Error(
+                "the state directory has no store descriptor; found the Fleet with --founder",
+            )
+        }
+        let random = io(12, "", b"") ?=> |_| CONTROL_REFUSED
+        if list.len(random) != 32 {
+            return Error(CONTROL_REFUSED)
+        }
+        list.append(mut saved, b"FCS1")
+        list.append(mut saved, random)
+    }
+    if list.len(saved) < 36 || list.slice(saved, 0, 4) != b"FCS1" {
+        return Error(CONTROL_REFUSED)
+    }
+    let mut at = 36u64
+    let mut prefix = string.from("")
+    let mut missing = string.from("")
+    for field in ["BUCKET_ENDPOINT", "BUCKET_REGION", "BUCKET_NAME", "BUCKET_PREFIX"] {
+        let mut value = string.from("")
+        if !fresh {
+            if list.len(saved) - at < 4 {
+                return Error(CONTROL_REFUSED)
+            }
+            let n: u64 = int.widen(list.word_le::[u32](saved, at))
+            at += 4
+            if n > list.len(saved) - at {
+                return Error(CONTROL_REFUSED)
+            }
+            value = string.from_utf8(clone(list.slice(saved, at, at + n))) ?=> |_| CONTROL_REFUSED
+            at += n
+        }
+        let mut supplied = control_setting(field, value, io)?
+        if field == "BUCKET_PREFIX" && supplied != "" && !string.ends_with(supplied, "/") {
+            string.push(mut supplied, "/")
+        }
+        if !fresh && supplied != value {
+            return Error(
+                "HIRSEL_FLEET_\(field) names another bucket location than the state directory's store descriptor",
+            )
+        }
+        if field != "BUCKET_PREFIX" && supplied == "" {
+            if !fresh {
+                return Error(CONTROL_REFUSED)
+            }
+            if !string.is_empty(missing) {
+                string.push(mut missing, ", ")
+            }
+            string.push(mut missing, "HIRSEL_FLEET_\(field)")
+        }
+        for b in string.as_bytes(supplied) {
+            if b < 32u8 || b == 127u8 {
+                return Error(CONTROL_REFUSED)
+            }
+        }
+        if field == "BUCKET_PREFIX" {
+            prefix = clone(supplied)
+        }
+        if fresh {
+            list.put_word_le(mut saved, int.narrow::[u64, u32](string.byte_len(supplied)))
+            list.append(mut saved, string.as_bytes(supplied))
+            at = list.len(saved)
+        }
+    }
+    if !string.is_empty(missing) {
+        return Error("the founding start needs \(missing)")
+    }
+    let remaining = list.len(saved) - at
+    if (remaining != 16 && (remaining != 0 || !founder)) || at > 65520 {
+        return Error(CONTROL_REFUSED)
+    }
+    let suffix = secret_crypto.hex_encode_lower(list.slice(saved, 4, 36))
+    let expected = clone(list.slice(saved, at, list.len(saved)))
+    let coordinates = clone(list.slice(saved, 36, at))
+    Ok(ControlStore(
+        descriptor: take saved,
+        coordinates: take coordinates,
+        prefix: "\(prefix)control/\(suffix)/",
+        expected: take expected,
+        fresh,
+    ))
+}
+
+pub fn control_words(
+    intent: List[String],
+    store: ControlStore,
+    recovery: Bytes,
+    io: scoped fn(u64, String, Bytes) -> Result[Bytes, String] waits,
+) -> Result[List[String], String] waits {
+    let mut words: List[
+        String,
+    ] = ["fleet_control", clone(intent[0]), "", secret_crypto.hex_encode_lower(recovery)]
+    for (
+        name,
+        value,
+    ) in [
+        ("PLACE_METADATA_BYTES", "262144"),
+        ("PLACE_BATCH", "64"),
+        ("CONTROL_HEAD_CLIENTS", "64"),
+        ("CONTROL_BACKGROUND", "1"),
+        ("CONTROL_COLD_HEADS_PER_S", "10"),
+        ("HORIZON_TIME_RESERVE_MS", "10000"),
+        ("PLACE_RETAINED_BYTES", "262144"),
+    ] {
+        list.push(mut words, control_setting(name, value, io)?)
+    }
+    list.push(mut words, clone(intent[1]))
+    list.push(mut words, clone(store.prefix))
+    for at in [0u64, 8u64] {
+        let half = if list.is_empty(store.expected) {
+            string.from("")
+        } else {
+            let word: u64 = list.word_le(store.expected, at)
+            "\(word)"
+        }
+        list.push(mut words, take half)
+    }
+    for (
+        name,
+        value,
+    ) in [
+        ("BUCKET_RECOVER_DAYS", "7"),
+        ("PLACE_SCORE_PREFER_PPM", "1000000"),
+        ("PLACE_SCORE_MAX_PPM", "2000000"),
+        ("PLACE_MOVE_MAX_OUTBOX", ""),
+        ("PLACE_MOVE_MAX_HISTORY", ""),
+    ] {
+        list.push(mut words, control_setting(name, value, io)?)
+    }
+    Ok(take words)
+}

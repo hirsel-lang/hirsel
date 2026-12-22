@@ -571,7 +571,8 @@ systemd drop-in or explicit unit environment).
 Only the founding start needs them: it writes the coordinates to `STATE/store` before any
 bucket request, and every later start, including after a reboot that clears the manager
 environment, reads them from there. A start whose variables name other coordinates is
-refused and leaves `STATE/store` as it was. `STATE/store` holds public coordinates only;
+refused and leaves `STATE/store` as it was. A founding start without the endpoint, region
+or name exits `75`, names the missing variables and writes nothing. `STATE/store` holds public coordinates only;
 `fleet_bucket` and `fleet_control_write` stay in the sealed vault.
 
 Provision a restricted standby outside the Catalog with the same controller TLS identity,
