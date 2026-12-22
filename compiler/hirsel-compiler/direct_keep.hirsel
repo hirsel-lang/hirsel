@@ -1,6 +1,6 @@
 // A runtime routine preserves no register, so a value live across a call to one needs a
 // frame word there. It can still hold a register between those calls: its word is written
-// before any call that destroys the register and read back after each.
+// before any call that destroys the register and read back before the name is next needed.
 
 // `name` lives in a register that call `inst` destroys, and in frame word `slot` meanwhile.
 pub type Save {
@@ -12,37 +12,39 @@ pub type Save {
 const RANKS: u64 = 1u64 << 43
 
 // What a register saves each name live across a runtime call: a frame access at each use
-// and definition, less the stores such calls need and a load at each. `across` also counts the
+// and definition, less the stores and loads such calls need. `across` also counts the
 // calls to functions, which destroy only some registers.
 type Worth {
     runtime: List[u64],
     across: List[u64]
 }
 
-// What the frame word of each name costs at the calls in `losses`.
-fn word_costs(b: ir.Body, w: Ways, pairs: List[(u64, u64)]) -> List[u64] {
-    let names = list.len(w.defined)
-    let losses = group_losses(names, pairs)
-    let mut g = between(w)
-    let mut chosen: List[u64] = ir.empty_list()
+// What keeping each name of `saves` in its frame word across those calls costs.
+fn word_costs(b: ir.Body, live: liveness.Live, w: Ways, saves: List[Save]) -> List[u64] {
     let mut out: List[u64] = ir.empty_list()
-    ir.fill(mut out, names, 0)
-    for x in 0u64 .. names {
-        let from = losses.first[x]
-        let to = losses.first[x + 1]
-        if from == to {
-            continue
-        }
-        let mut cost = cheapest_puts(w, mut g, w.defined[x], losses.at, from, to, mut chosen)
-        for i in from .. to {
-            cost += w.weight[point_block(losses.at[i])]
-        }
-        out[x] = cost
+    ir.fill(mut out, live.names, 0)
+    let mut puts = register_puts(b, w, saves)
+    let loads = register_loads(b, live, w.flow, saves, mut puts)
+    for p in puts {
+        out[p.name] += w.weight[p.block]
+    }
+    let blocks = inst_blocks(b)
+    for l in loads.insts {
+        out[l.name] += w.weight[blocks[l.at]]
+    }
+    for l in loads.terms {
+        out[l.name] += w.weight[l.at]
+    }
+    for l in loads.edges {
+        out[l.name] += w.weight[int.widen(b.edges[l.at].target.id)]
+    }
+    for l in loads.stubs {
+        out[l.name] += 1
     }
     out
 }
 
-fn register_worth(b: ir.Body, f: frame.Frame, w: Ways) -> Worth {
+fn register_worth(b: ir.Body, live: liveness.Live, f: frame.Frame, w: Ways) -> Worth {
     let mut worth = Worth(runtime: ir.empty_list(), across: ir.empty_list())
     if b.task_base != 0 || list.is_empty(f.saved) || list.len(f.homes) > COLOR_LIMIT {
         return worth
@@ -74,30 +76,28 @@ fn register_worth(b: ir.Body, f: frame.Frame, w: Ways) -> Worth {
             gain[x] += w.weight[t]
         }
     }
-    let blocks = inst_blocks(b)
-    let mut runtime: List[(u64, u64)] = ir.empty_list()
-    let mut calls: List[(u64, u64)] = ir.empty_list()
+    let mut runtime: List[Save] = ir.empty_list()
+    let mut calls: List[Save] = ir.empty_list()
     for i in 0u64 .. list.len(f.sites) {
         let k = f.sites[i]
         let ir.Call(call: id) = b.insts[k] else {
             continue
         }
         let direct = is_direct(b.calls[int.widen(id.id)].callee)
-        let t = blocks[k]
-        let at = point(t, k - int.widen(b.blocks[t].insts.start))
         for j in int.widen(f.at[i].start) .. ir.end(f.at[i]) {
             let x = f.saved[j]
             if f.homes[x] == frame.NO_HOME {
                 continue
             }
-            ir.push(mut calls, (x, at))
+            let save = Save(inst: k, name: x, slot: f.homes[x])
+            ir.push(mut calls, save)
             if !direct {
-                ir.push(mut runtime, (x, at))
+                ir.push(mut runtime, save)
             }
         }
     }
-    worth.runtime = word_costs(b, w, runtime)
-    worth.across = word_costs(b, w, calls)
+    worth.runtime = word_costs(b, live, w, runtime)
+    worth.across = word_costs(b, live, w, calls)
     for x in 0u64 .. names {
         let kept = if f.homes[x] == frame.NO_HOME {
             0
@@ -166,47 +166,5 @@ fn saved_at(saves: List[Save], from: u64, k: u64, x: u64) -> Option[u64] {
         Some(saves[at].slot)
     } else {
         None
-    }
-}
-
-// Read back the names that the call `ops` selected from `from` on took from their registers.
-fn keep_across_call(h: Homes, k: u64, from: u64, mut ops: List[machine.Op]) {
-    let saves = view h.saves
-    if list.is_empty(saves) {
-        return
-    }
-    let mut first = 0u64
-    let mut high = list.len(saves)
-    while first < high {
-        let mid = first + (high - first) / 2
-        if saves[mid].inst < k {
-            first = mid + 1
-        } else {
-            high = mid
-        }
-    }
-    let mut at = first
-    while at < list.len(saves) && saves[at].inst == k {
-        at += 1
-    }
-    if at == first {
-        return
-    }
-    let mut tail: List[machine.Op] = list.with_capacity(list.len(ops) - from)
-    for j in from + 1 .. list.len(ops) {
-        ir.push(mut tail, ops[j])
-    }
-    ir.truncate(mut ops, from + 1)
-    for o in tail {
-        ir.push(mut ops, o)
-        match o {
-            machine.Call(_) | machine.Invoke | machine.TaskEntry(_) => {
-                for i in first .. at {
-                    let s = saves[i]
-                    ir.push(mut ops, machine.Move(dst: h.locs[s.name], src: machine.Slot(s.slot)))
-                }
-            }
-            _ => {}
-        }
     }
 }
