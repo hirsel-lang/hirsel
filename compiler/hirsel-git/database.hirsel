@@ -797,14 +797,71 @@ fn check_merge_path(path: Bytes) -> Result[(), String] {
     Ok(())
 }
 
-fn check_checkout_entry(path: Bytes, mode: tree.Mode) -> Result[(), String] {
-    if mode != File || !string.is_utf8(path) {
-        return Error("expected regular files and UTF-8 worktree paths")
+type CheckoutRights {
+    executable: bool,
+    link: bool,
+}
+
+fn check_checkout_mode(
+    worktree: Dir,
+    mut checked: CheckoutRights,
+    mode: tree.Mode,
+) -> Result[(), String] waits {
+    match mode {
+        File => (),
+        Executable => if !checked.executable {
+            let _ = host.restrict(worktree, [host.ClassifyExecutable, host.CreateExecutable])
+                ?=> |_| "unsupported checkout mode"
+            checked.executable = true
+        },
+        Link => if !checked.link {
+            let _ = host.restrict(worktree, [host.ReadLinkData, host.CreateLink])
+                ?=> |_| "unsupported checkout mode"
+            checked.link = true
+        },
+        _ => return Error("unsupported checkout mode"),
     }
     Ok(())
 }
 
-fn write_resolution(mut repo: Repository) -> Result[object.Id, String] waits {
+fn check_link_target(name: String, data: Bytes) -> Result[(), String] {
+    let limit = if target.os == (Linux : target.Os) {
+        4095u64
+    } else {
+        1023u64
+    }
+    if std.string.eq_ignore_ascii_case(std.path.name(name), ".gitmodules")
+        || list.is_empty(data)
+        || list.len(data) > limit
+        || list.contains(data, 0u8) {
+        return Error("invalid checkout link")
+    }
+    Ok(())
+}
+
+fn check_checkout_entry(
+    mut repo: Repository,
+    worktree: Dir,
+    mut checked: CheckoutRights,
+    path: Bytes,
+    mode: tree.Mode,
+    id: object.Id,
+) -> Result[(), String] waits {
+    let Some(name) = string.view_utf8(path) else {
+        return Error("expected UTF-8 checkout paths")
+    }
+    if mode == Link {
+        let obj = read(mut repo, id)?
+        if obj.kind != Blob {
+            return Error("invalid checkout link")
+        }
+        check_link_target(name, obj.body)?
+    }
+    check_checkout_mode(worktree, mut checked, mode)
+}
+
+fn write_resolution(mut repo: Repository, worktree: Dir) -> Result[object.Id, String] waits {
+    let mut checked = CheckoutRights(executable: false, link: false)
     let rows = staged(repo)?
     for row in rows {
         if row.stage != 0 {
@@ -815,7 +872,7 @@ fn write_resolution(mut repo: Repository) -> Result[object.Id, String] waits {
         }
         let path = object.path_bytes(row.path)
         check_merge_path(path)?
-        check_checkout_entry(path, row.mode)?
+        check_checkout_entry(mut repo, worktree, mut checked, path, row.mode, row.id)?
     }
     write_rows(mut repo, take rows, None, false)
 }
@@ -914,12 +971,20 @@ fn merge_revisions(
     left: String,
     right: String,
 ) -> Result[MergeTree, String] waits {
+    let base = merge_ancestor(mut repo, ours, theirs)?
+    merge_roots(mut repo, base, ours, theirs, left, right)
+}
+
+fn merge_ancestor(
+    mut repo: Repository,
+    ours: Revision,
+    theirs: Revision,
+) -> Result[Revision, String] waits {
     let bases = merge_bases(mut repo, [object.hex(ours.id), object.hex(theirs.id)])?
     if list.is_empty(bases) {
         return Error("refusing to merge unrelated histories")
     }
-    let base = combined_base(mut repo, bases, 0)?
-    merge_roots(mut repo, base, ours, theirs, left, right)
+    combined_base(mut repo, bases, 0)
 }
 
 fn combined_base(
@@ -956,14 +1021,12 @@ fn combined_base(
     Ok(take result)
 }
 
-fn merge_roots(
+fn merge_rows(
     mut repo: Repository,
     base: Revision,
     ours: Revision,
     theirs: Revision,
-    left: String,
-    right: String,
-) -> Result[MergeTree, String] waits {
+) -> Result[List[index.Entry], String] waits {
     let ancestor = merge_files(mut repo, base.tree)?
     let a = merge_files(mut repo, ours.tree)?
     let b = merge_files(mut repo, theirs.tree)?
@@ -972,7 +1035,18 @@ fn merge_roots(
         check_renames(ancestor, b)?
     }
     let sides: List[List[(object.Path, tree.Entry)]] = [take ancestor, take a, take b]
-    let rows = index.merged_rows(repo.format, sides, true, None, OBJECT_LIMIT)?
+    index.merged_rows(repo.format, sides, true, None, OBJECT_LIMIT)
+}
+
+fn merge_roots(
+    mut repo: Repository,
+    base: Revision,
+    ours: Revision,
+    theirs: Revision,
+    left: String,
+    right: String,
+) -> Result[MergeTree, String] waits {
+    let rows = merge_rows(mut repo, base, ours, theirs)?
     let mut result: List[index.Entry] = []
     let mut conflicts: List[index.Entry] = []
     let mut automatic: List[object.Path] = []
@@ -1269,8 +1343,8 @@ fn merge_text(
 
 type CheckoutEdit {
     name: String,
-    old: Option[object.Id],
-    body: Option[Bytes],
+    old: Option[(tree.Mode, object.Id)],
+    replacement: Option[(tree.Mode, Bytes)],
 }
 
 type Checkout {
@@ -1317,18 +1391,17 @@ fn checkout_files(
     }
     let changes = tree_changes(mut repo, base, target, [])?
     let mut edits: List[CheckoutEdit] = []
+    let mut checked = CheckoutRights(executable: false, link: false)
     let mut remaining = OBJECT_LIMIT
     for change in changes {
         let Some(name) = string.view_utf8(object.path_bytes(change.path)) else {
             return Error("expected UTF-8 checkout paths")
         }
         file_policy(repo, worktree, name, current)?
-        let mut old: Option[object.Id] = None
+        let mut old: Option[(tree.Mode, object.Id)] = None
         if let Some(i) = map.get(previous, change.path) {
             let entry = view current[i]
-            if entry.mode != File {
-                return Error("unsupported checkout mode")
-            }
+            check_checkout_mode(worktree, mut checked, entry.mode)?
             let Some(
                 (mode, body),
             ) = worktree_file(repo, worktree, name, Some(entry.mode), None)? else {
@@ -1341,18 +1414,16 @@ fn checkout_files(
             if original.kind != Blob || original.body != body {
                 return Error("missing original checkout blob")
             }
-            old = Some(clone(entry.id))
+            old = Some((entry.mode, clone(entry.id)))
         } else {
             let Error(NotFound) = host.stat(worktree, name) else {
                 return Error("untracked file would be overwritten by checkout: \(name)")
             }
         }
-        let mut replacement: Option[Bytes] = None
+        let mut replacement: Option[(tree.Mode, Bytes)] = None
         if let Some(i) = map.get(next, change.path) {
             let entry = view files[i].1
-            if entry.mode != File {
-                return Error("unsupported checkout mode")
-            }
+            check_checkout_mode(worktree, mut checked, entry.mode)?
             if std.path.name(name) == ".gitattributes" {
                 return Error("cannot switch checkout attributes")
             }
@@ -1360,21 +1431,46 @@ fn checkout_files(
             if kind != Blob || list.len(body) > remaining {
                 return Error("invalid or oversized checkout")
             }
+            if entry.mode == Link {
+                check_link_target(name, body)?
+            }
             remaining -= list.len(body)
-            replacement = Some(take body)
+            replacement = Some((entry.mode, take body))
         }
-        list.push(mut edits, CheckoutEdit(name: clone(name), old: take old, body: take replacement))
+        list.push(
+            mut edits,
+            CheckoutEdit(name: clone(name), old: take old, replacement: take replacement),
+        )
     }
     Ok(Checkout(index: take raw, edits: take edits))
 }
 
-fn create_checkout_file(worktree: Dir, name: String, body: Bytes) -> Result[(), String] waits {
+fn create_checkout_file(
+    worktree: Dir,
+    name: String,
+    mode: tree.Mode,
+    body: Bytes,
+) -> Result[(), String] waits {
     let parent = durable_parent(worktree, name)?
-    let mut file = host.open(parent, std.path.name(name), CreateNew)
-        ?=> |_| "cannot create checkout file \(name)"
-    host.write(mut file, body) ?=> |_| "cannot write checkout file \(name)"
-    host.sync(mut file) ?=> |_| "cannot sync checkout file \(name)"
-    host.close(take file) ?=> |_| "cannot close checkout file \(name)"
+    let base = std.path.name(name)
+    let leaf = host.component(clone(string.as_bytes(base))) ?=> |_| "invalid checkout filename"
+    if mode == Link {
+        host.create_link(parent, leaf, body) ?=> |_| "cannot create checkout link \(name)"
+    } else {
+        let mut file = match mode {
+            File => host.open(parent, base, CreateNew)
+                ?=> |_| "cannot create checkout file \(name)",
+            Executable => host.create_executable(parent, leaf)
+                ?=> |_| "cannot create executable \(name)",
+            _ => return Error("unsupported checkout mode"),
+        }
+        let written = host.write(mut file, body)
+        let synced = host.sync(mut file)
+        let closed = host.close(take file)
+        written ?=> |_| "cannot write checkout file \(name)"
+        synced ?=> |_| "cannot sync checkout file \(name)"
+        closed ?=> |_| "cannot close checkout file \(name)"
+    }
     host.sync_dir(parent) ?=> |_| "cannot sync checkout parent"
     Ok(())
 }
@@ -1393,7 +1489,7 @@ fn apply_checkout(
     // Move the original out of the way and recheck what actually moved. New
     // names are exclusive, so a racing writer is never replaced by a checkout.
     for edit in edits {
-        if let Some(old) = edit.old {
+        if let Some((old_mode, old)) = edit.old {
             let parent = durable_parent(saved, edit.name)?
             host.rename(worktree, edit.name, ".git/\(backup)/\(edit.name)")
                 ?=> |_| "cannot save \(edit.name)"
@@ -1404,15 +1500,17 @@ fn apply_checkout(
                 "."
             }
             host.sync_dir_at(worktree, parent_path) ?=> |_| "cannot sync worktree directory"
-            let mut original: Bytes = []
-            std.file.read_bounded(saved, mut original, edit.name, OBJECT_LIMIT)
-                ?=> |_| "cannot inspect saved worktree file"
-            if object.identify(repo.format, Blob, original) != old {
+            let Some(
+                (mode, original),
+            ) = worktree_file(repo, saved, edit.name, Some(old_mode), None)? else {
+                return Error("missing original in .git/\(backup)")
+            }
+            if mode != old_mode || object.identify(repo.format, Blob, original) != old {
                 return Error("worktree changed during checkout, original saved in .git/\(backup)")
             }
         }
-        if let Some(body) = edit.body {
-            create_checkout_file(worktree, edit.name, body)?
+        if let Some((mode, body)) = edit.replacement {
+            create_checkout_file(worktree, edit.name, mode, body)?
         }
     }
     let file = option.unwrap(replace(mut index, None))
@@ -1421,11 +1519,30 @@ fn apply_checkout(
     Ok(())
 }
 
+// A conflicted symlink can keep our target, leaving no diff between
+// AUTO_MERGE and HEAD. Recover its stages from the stopped operation.
+fn stopped_rows(mut repo: Repository, rebase: bool) -> Result[List[index.Entry], String] waits {
+    if rebase {
+        let stopped = state_id(repo, "REBASE_HEAD")?
+        let detached = state_id(repo, "HEAD")?
+        let pick = rebase_pick(mut repo, stopped)?
+        let ours = pinned(mut repo, detached)?
+        return merge_rows(mut repo, pick.parent, ours, pick.revision)
+    }
+    let start = state_id(repo, "ORIG_HEAD")?
+    let tip = state_id(repo, "MERGE_HEAD")?
+    let ours = pinned(mut repo, start)?
+    let theirs = pinned(mut repo, tip)?
+    let base = merge_ancestor(mut repo, ours, theirs)?
+    merge_rows(mut repo, base, ours, theirs)
+}
+
 fn restore_plan(
     mut repo: Repository,
     worktree: Dir,
     marked: object.Id,
     original: object.Id,
+    rebase: bool,
 ) -> Result[Checkout, String] waits {
     let tree = read(mut repo, marked)?
     let files = tree_files(mut repo, Some(take tree))?
@@ -1435,7 +1552,7 @@ fn restore_plan(
     let mut unresolved: Map[object.Path, ()] = map.new()
     let mut current: List[index.Entry] = []
     for row in entries {
-        if row.intent_to_add || row.skip_worktree || row.assume_valid || row.mode != File {
+        if row.intent_to_add || row.skip_worktree || row.assume_valid || row.mode == Submodule {
             return Error("unsupported abort index entry")
         }
         if row.stage != 0 {
@@ -1467,7 +1584,16 @@ fn restore_plan(
     for change in allowed {
         map.insert(mut touched, clone(change.path), ())
     }
+    let mut recovered = false
     for change in tree_changes(mut repo, marked, root, [])? {
+        if !recovered && !map.contains(touched, change.path) {
+            for row in stopped_rows(mut repo, rebase)? {
+                if row.stage != 0 && row.mode == Link {
+                    map.insert(mut touched, clone(row.path), ())
+                }
+            }
+            recovered = true
+        }
         if !map.contains(touched, change.path) {
             return Error("cannot discard unrelated staged changes")
         }
@@ -1475,10 +1601,22 @@ fn restore_plan(
     checkout_files(mut repo, worktree, root, original, current)
 }
 
-fn check_regular_tree(mut repo: Repository, id: object.Id) -> Result[(), String] waits {
+fn check_checkout_tree(
+    mut repo: Repository,
+    worktree: Dir,
+    id: object.Id,
+) -> Result[(), String] waits {
     let files = merge_files(mut repo, id)?
+    let mut checked = CheckoutRights(executable: false, link: false)
     for (path, entry) in files {
-        check_checkout_entry(object.path_bytes(path), entry.mode)?
+        check_checkout_entry(
+            mut repo,
+            worktree,
+            mut checked,
+            object.path_bytes(path),
+            entry.mode,
+            entry.id,
+        )?
     }
     Ok(())
 }
@@ -1494,14 +1632,17 @@ fn checkout_initial(
         let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
             return Error("expected UTF-8 checkout paths")
         }
-        if row.mode != File || std.path.name(name) == ".gitattributes" {
+        if row.mode == Submodule || std.path.name(name) == ".gitattributes" {
             return Error("unsupported clone checkout entry")
         }
         let obj = read(mut dst, row.id)?
         if obj.kind != Blob {
             return Error("invalid clone blob")
         }
-        create_checkout_file(staging, name, obj.body)?
+        if row.mode == Link {
+            check_link_target(name, obj.body)?
+        }
+        create_checkout_file(staging, name, row.mode, obj.body)?
     }
     Ok(())
 }
@@ -1705,7 +1846,7 @@ pub fn add_worktree(
     let _ = no_attributes(repo.common, "info/attributes")?
     let who = signature_line(committer)?
     let tip = revision(mut repo, target)?
-    check_regular_tree(mut repo, tip.tree)?
+    check_checkout_tree(mut repo, grant, tip.tree)?
     let lock = host.open(repo.common, "packed-refs.lock", CreateNew)
         ?=> |_| "cannot lock packed refs"
     let staged = register_worktree(mut repo, grant, root, main, name, target, detach, who, tip)
@@ -1795,7 +1936,7 @@ fn clean_linked(
         return Error("worktree pointer changed")
     }
     let base = pinned(mut linked, tip)?
-    check_regular_tree(mut linked, base.tree)?
+    check_checkout_tree(mut linked, dir, base.tree)?
     let rows = staged(linked)?
     let changes = staged_changes(mut linked, Some(clone(base.tree)), rows, [])?
     if !list.is_empty(changes) {
@@ -1807,16 +1948,16 @@ fn clean_linked(
             || row.intent_to_add
             || row.assume_valid
             || row.skip_worktree
-            || row.mode != File {
+            || row.mode == Submodule {
             return Error("unsupported worktree index entry")
         }
         let Some(name) = string.view_utf8(object.path_bytes(row.path)) else {
             return Error("invalid worktree path")
         }
-        let Some((File, data)) = worktree_file(linked, dir, name, Some(File), None)? else {
+        let Some((mode, data)) = worktree_file(linked, dir, name, Some(row.mode), None)? else {
             return Error("missing or changed worktree file")
         }
-        if object.identify(linked.format, Blob, data) != row.id {
+        if mode != row.mode || object.identify(linked.format, Blob, data) != row.id {
             return Error("worktree contains modified files")
         }
         map.insert(mut known, clone(name), ())
