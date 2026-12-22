@@ -1,5 +1,8 @@
 const EFFECT_BYTES: u64 = 167772160
 
+// An argument this long needs more room beside an effect than the Place ever has.
+const OVERSIZED_BYTES: u64 = 65536
+
 const WAIT_MS: u64 = 5000
 
 type Plan: codec + key + send = Chain | Siblings | External
@@ -12,7 +15,8 @@ type Request: codec + send {
 type Effect: codec + send {
     op: u64,
     slot: u64,
-    parent: bool
+    parent: bool,
+    payload: Bytes
 }
 
 type Completion: codec + send = Completed(u64) | Uncertain(runner.steps.StepId)
@@ -43,10 +47,17 @@ fn schedule(
     mut row: Operation,
     count: u64,
     parent: bool,
+    oversized: Option[u64],
 ) -> Result[(), store.Error] {
     let target = result.unwrap(runner.triggers.granted_attempt(code.describe(perform)))
     for _i in 0u64 .. count {
-        let effect = Effect(op, slot: list.len(row.runs), parent)
+        let slot = list.len(row.runs)
+        let payload = if oversized == Some(slot) {
+            list.filled(OVERSIZED_BYTES, 0u8)
+        } else {
+            list.new()
+        }
+        let effect = Effect(op, slot, parent, payload: take payload)
         let id = runner.steps.schedule(
             mut tx,
             h.steps,
@@ -72,12 +83,12 @@ fn begin(
         return Error(2u32)
     }
     let mut row = Operation(owner: clone(caller), runs: list.new())
-    let count = if request.plan == Siblings {
-        3u64
+    let (count, oversized) = if request.plan == Siblings {
+        (3u64, Some(2u64))
     } else {
-        1u64
+        (1u64, None)
     }
-    schedule(mut tx, h, request.op, mut row, count, request.plan == Chain) ?=> |_| 3u32
+    schedule(mut tx, h, request.op, mut row, count, request.plan == Chain, oversized) ?=> |_| 3u32
     Ok(row.runs[0])
 }
 
@@ -90,7 +101,7 @@ fn settle(
 ) -> Result[u64, store.Error] {
     let mut row = store.fetch(tx, h.operations, op)? ?=> |_| Missing("operation")
     assert(row.runs[0] == runner.triggers.run_id(attempt))
-    schedule(mut tx, h, op, mut row, 2u64, false)?
+    schedule(mut tx, h, op, mut row, 2u64, false, None)?
     runner.triggers.finish(mut tx, h.triggers, attempt, Returned(completed(0u64)))
         ?=> |_| Missing("parent")
     Ok(op)
@@ -401,6 +412,15 @@ fn refusal(run: Run) -> (u64, u64) {
     (requested, available)
 }
 
+// An effect that would fit alone keeps its place in line while another holds the room.
+fn waits_for_room(take status: Status, slot: u64, inbox: Receiver[Event]) {
+    let runs = visible(take status)
+    if let Pending = runs[slot].state {} else {
+        fail("effect did not wait for room")
+    }
+    assert(channel.depth(inbox) == 0u64)
+}
+
 fn dependent(
     mut c: runner.client.Client,
     env: Environment,
@@ -429,12 +449,13 @@ fn dependent(
     assert(channel.depth(inbox) == 0u64)
     result.unwrap(channel.send(release, ()))
     let ack = next_call(inbox, env.clock, before[1].id, 1u64, 1u64)
-    let held = wait_for(mut c, env.clock, sub, 2u64)
-    let amounts = refusal(held[2])
+    waits_for_room(read(mut c, env.tasks, 1u64), 2u64, inbox)
     result.unwrap(channel.send(ack, ()))
-    let done = wait_for(mut c, env.clock, sub, 1u64)
+    let last = next_call(inbox, env.clock, before[2].id, 1u64, 2u64)
+    result.unwrap(channel.send(last, ()))
+    let done = wait_for(mut c, env.clock, sub, 2u64)
     returned(done[1], 1u64)
-    assert(refusal(done[2]) == amounts)
+    returned(done[2], 2u64)
     for i in 0u64 .. 3u64 {
         assert(done[i].id == before[i].id)
     }
@@ -457,14 +478,18 @@ fn siblings(
     }
     for i in 1u64 .. 3u64 {
         assert(held[i].id.version == first.version && held[i].id.index == first.index + i)
-        let _ = refusal(held[i])
     }
-    assert(channel.depth(inbox) == 0u64)
+    let amounts = refusal(held[2])
+    waits_for_room(read(mut c, env.tasks, 2u64), 1u64, inbox)
     result.unwrap(channel.send(ack, ()))
-    let done = wait_for(mut c, env.clock, sub, 0u64)
+    let second = next_call(inbox, env.clock, held[1].id, 2u64, 1u64)
+    result.unwrap(channel.send(second, ()))
+    let done = wait_for(mut c, env.clock, sub, 1u64)
     returned(done[0], 0u64)
-    for i in 1u64 .. 3u64 {
-        assert(done[i].id == held[i].id && refusal(done[i]) == refusal(held[i]))
+    returned(done[1], 1u64)
+    assert(refusal(done[2]) == amounts)
+    for i in 0u64 .. 3u64 {
+        assert(done[i].id == held[i].id)
     }
     runner.client.unsubscribe(mut c, sub)
     take done
@@ -528,8 +553,6 @@ fn effect_budget_over_wire(
 
     let mut reopened = result.unwrap(store.open(tasks, dir, clock, random, opening()))
     let h = result.unwrap(store.bind_declaration(mut reopened, Open, schema))
-    check_receipt(reopened, h, chain[2])
-    check_receipt(reopened, h, group[1])
     check_receipt(reopened, h, group[2])
     result.unwrap(store.close(take reopened))
 
