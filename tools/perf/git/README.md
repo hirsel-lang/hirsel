@@ -6,7 +6,7 @@ Build `compiler/hirsel-git-cli` and `tools/perf/git` with `hirsel build PACKAGE 
 
 Use the client to initialize three fresh bare directories for each of SHA-1 and SHA-256 with `init -q --bare --object-format=FORMAT`. Name them `loose`, `1-pack` and `64-pack`. In `loose`, run the fixture executable with `prepare` and save stdout outside the repository. This writes 4,096 different 1,024-byte blobs. The first five bytes are four decimal digits and a colon. Each blob finishes with 1,018 lowercase x bytes and LF.
 
-An explicitly granted reference run uses isolated Git 2.43.0 with system and global configuration and attributes disabled. From the loose repository, feed the saved IDs, in order, to `git pack-objects -q --threads=1 --delta-base-offset ../1-pack/objects/pack/pack`. Repeat with consecutive groups of 64 input lines and the prefix `../64-pack/objects/pack/pack`. Verify pack counts and delta depth with `git verify-pack -v`. Keep the packed repositories free of loose copies. Use the same physical repositories for both readers.
+An explicitly granted reference run uses isolated Git 2.53.0 with system and global configuration and attributes disabled. From the loose repository, feed the saved IDs, in order, to `git pack-objects -q --threads=1 --delta-base-offset ../1-pack/objects/pack/pack`. Repeat with consecutive groups of 64 input lines and the prefix `../64-pack/objects/pack/pack`. Verify pack counts and delta depth with `git verify-pack -v`. Keep the packed repositories free of loose copies. Use the same physical repositories for both readers.
 
 Run `cat-file --batch-all-objects` with each set of arguments below. Before measuring, pipe each output to the fixture executable in the same bare repository with the corresponding operation. The verifier checks the complete set of IDs, every suffix, multiplicity, byte ordering and the digest from Git 2.43.0. Only unordered output is sorted for verification.
 
@@ -61,6 +61,12 @@ For the two base comparisons use `for-each-ref --stdin` with the same input and 
 The two p1500 test-tool rows use the fixture program's `reach` operation in the bare repository. Prepare both streams outside the timer. Write `A:HEAD` and then 50 lines starting with `X:`, each followed immediately by a candidate name and LF. For the refs row use the saved full names in reverse byte order. For the tags row use the corresponding short names `tag-49` through `tag-00`.
 
 Time one complete process per input including resolution, tag peeling, first-parent selection and writing the result. The answer is the zero-based input position of the selected candidate, or −1 for disjoint history. Both streams must produce `get_branch_base_for_tip(A,X):49` followed by LF. Confirm the selected ref independently using Git 2.53.0 with `for-each-ref --format='%(refname) %(is-base:HEAD)' --stdin` and the saved full names. Map the marked ref back to its input position. Only report an upstream timing when the pinned Git build supplies `test-tool reach get_branch_base_for_tip` for the same input.
+
+## Merge base and local fetch
+
+Reuse the packed reachability repository as `graph`. Run `merge-base main ref-44` there and require the oldest saved first-parent ID followed by LF. The topic diverged at this root.
+
+Use two bare SHA-1 destinations next to `graph`. For `fresh`, initialize an empty repository before each trial. For `current`, populate the destination once by fetching main and keep the same objects and refs throughout. From their parent directory run `-C DEST fetch -q --no-tags --no-write-fetch-head ../graph refs/heads/main:refs/heads/main`. Require empty stdout and stderr. Check the destination main ID, the full `rev-list --objects main` stream, absence of FETCH_HEAD and leftover locks, and a clean `fsck --full --no-dangling` before scoring. Keep initialization, verification and removal outside the window. These rows measure filesystem transfers only.
 
 ## Windows
 
