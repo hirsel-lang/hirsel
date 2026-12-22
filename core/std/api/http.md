@@ -325,7 +325,9 @@ JSON through its output buffer. `header(mut response, take name, take value)` ap
 after checking HTTP field syntax. It refuses Content-Length, Transfer-Encoding
 Connection, Idempotent-Outcome, Hirsel-Budget and Hirsel-Refused case-insensitively with
 `HeaderReserved`. Invalid status and field syntax return `StatusInvalid` and
-`HeaderInvalid` respectively. Tagged runner routes use `mark_committed` to
+`HeaderInvalid` respectively. `header_frozen` appends a field under the same checks from
+`FrozenBytes`: a byte-string literal passed to it is static and allocates nothing, and
+`bytebuf.freeze` turns a computed value into one without copying. Tagged runner routes use `mark_committed` to
 report a committed reply and `mark_refused` to echo the request's
 Idempotency-Key with a terminal refusal kind.
 While encoding the response head, HTTP returns `DateInvalid` at the Date

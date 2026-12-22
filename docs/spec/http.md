@@ -296,8 +296,11 @@ close. Their numbers also identify the checks used by handlers and bindings.
     none. Other expectations give 417.
 11. The writer owns `Content-Length`, `Transfer-Encoding`, `Connection` and `Trailer`. A handler
     setting them directly gets `HeaderReserved`. Invalid RFC 9110 §5.1 or §5.5 syntax gives
-    `HeaderInvalid`. Final status must be 200–599 (`StatusInvalid` otherwise). These errors
-    become 500 before commit. Only the writer sends 100 or 101. It omits body and framing
+    `HeaderInvalid`. `header` takes over owned `Bytes` without copying them.
+    `header_frozen` takes `FrozenBytes`, so a literal name or value stays static and
+    allocates nothing ([core](core.md)). Both make the same checks and give the same errors,
+    and any refused field fails the whole response. Final status must be 200–599
+    (`StatusInvalid` otherwise). These errors become 500 before commit. Only the writer sends 100 or 101. It omits body and framing
     fields on 1xx, 204 and 304, including where a 304 could carry length metadata. HEAD
     sends GET's framing fields and no body. Known-length responses use `Content-Length`.
     An unmeasured response is chunked on HTTP/1.1 and keeps the connection. On HTTP/1.0 it
