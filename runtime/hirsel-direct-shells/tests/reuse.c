@@ -20,12 +20,16 @@ static Word nanos(clockid_t clock) {
     return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
-static HirselCoreTask *spawn(Context *ctx, HirselCoreTaskBody body, Word arg) {
+static HirselCoreTask *spawn_limited(Context *ctx, HirselCoreTaskBody body, Word arg, Word limit) {
     HirselCoreValueLayout word = {8, 8, 8, NULL};
-    HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, 262144, &arg, body,
+    HirselCoreSpawn s = hirsel_core_spawn(ctx, 10, limit, &arg, body,
                                          (HirselCoreTaskLayout){word, word}, 0);
     assert(s.task && !s.status);
     return s.task;
+}
+
+static HirselCoreTask *spawn(Context *ctx, HirselCoreTaskBody body, Word arg) {
+    return spawn_limited(ctx, body, arg, 262144);
 }
 
 static Word join(Context *ctx, HirselCoreTask *task) {
@@ -349,6 +353,45 @@ static void staggered_timers(Context *ctx) {
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
 }
 
+enum { Bells = 3 };
+static HirselCoreChannelNew bell[Bells];
+static Word order[Bells + 1];
+static unsigned ran;
+
+static uint8_t wait_bell(Context *ctx, void *result, void *input) {
+    Word id = *(Word *)input, value = 0;
+    if (id < Bells) assert(hirsel_core_receive(ctx, bell[id].receiver, &value, 0).transferred);
+    order[ran++] = id;
+    *(Word *)result = value;
+    return 0;
+}
+
+static uint8_t ring(Context *ctx, void *result, void *input) {
+    for (Word i = 0; i < Bells; ++i) assert(!hirsel_core_send(ctx, bell[i].sender, &i, 0).status);
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+// Woken fibers run before a ready sibling, in the order they woke.
+static void wake_order(Context *ctx) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    HirselCoreTask *waiting[Bells];
+    for (unsigned i = 0; i < Bells; ++i) {
+        bell[i] = hirsel_core_channel_new(ctx, 1, word, 0);
+        assert(bell[i].sender && !bell[i].status);
+        waiting[i] = spawn_limited(ctx, wait_bell, i, 4096);
+    }
+    HirselCoreTask *ringer = spawn_limited(ctx, ring, 0, 4096);
+    HirselCoreTask *sibling = spawn_limited(ctx, wait_bell, Bells, 4096);
+    assert(!join(ctx, ringer) && !join(ctx, sibling));
+    for (unsigned i = 0; i < Bells; ++i) {
+        assert(join(ctx, waiting[i]) == i);
+        hirsel_core_sender_drop(bell[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, bell[i].receiver));
+    }
+    for (unsigned i = 0; i <= Bells; ++i) assert(order[i] == i);
+}
+
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
     HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
@@ -577,6 +620,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     wakeups(ctx, c);
     waiter_sweep(ctx);
     busy_siblings(ctx);
+    wake_order(ctx);
     staggered_timers(ctx);
     budget_wait(ctx);
     port_limits(ctx);

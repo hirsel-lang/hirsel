@@ -57,10 +57,9 @@ fn enqueue(q: u64, t: u64) noalloc {
     rt.store64(t + 8, 0)
 }
 
-// Run a woken fiber before its siblings until the promoted fibers have spent a
-// quarter of a step window. Then the oldest ready sibling gets a turn. `front`
-// counts the promoted fibers still at the head of the unit's queue and `spent`
-// the steps since that turn, plus 32 for each promotion.
+// Run woken fibers before their siblings, in the order they woke. `front` is
+// the last woken fiber at the head of the unit's queue and `spent` the steps
+// since another sibling's turn, plus 32 for each wake.
 @private_kernel
 fn promote_task(ctx: u64) noalloc {
     let current = rt.tls_get()
@@ -73,25 +72,52 @@ fn promote_task(ctx: u64) noalloc {
             let q = queue(ctx)
             let prev = rt.load64(t + 96)
             let unit = rt.borrow_mut(IdleTask, idle_task(rt.load64(ctx + 520)))
-            if prev != 0 && prev != q && unit.spent < 16384 {
+            let last = unit.front
+            if prev != 0 && t != last {
                 unit.spent = unit.spent + 32
-                unit.front = unit.front + 1
+                unit.front = t
                 let next = rt.load64(t + 8)
-                rt.store64(prev + 8, next)
+                rt.store64(
+                    if prev == q {
+                        q
+                    } else {
+                        prev + 8
+                    },
+                    next,
+                )
                 if next == 0 {
-                    rt.store64(q + 8, prev)
+                    rt.store64(
+                        q + 8,
+                        if prev == q {
+                            0
+                        } else {
+                            prev
+                        },
+                    )
                 } else {
                     rt.store64(next + 96, prev)
                 }
-                let head = rt.load64(q)
-                rt.store64(t + 8, head)
-                rt.store64(t + 96, q)
-                if head != 0 {
-                    rt.store64(head + 96, t)
+                let slot = if last == 0 {
+                    q
+                } else {
+                    last + 8
+                }
+                let after = rt.load64(slot)
+                rt.store64(t + 8, after)
+                rt.store64(
+                    t + 96,
+                    if last == 0 {
+                        q
+                    } else {
+                        last
+                    },
+                )
+                if after != 0 {
+                    rt.store64(after + 96, t)
                 } else {
                     rt.store64(q + 8, t)
                 }
-                rt.store64(q, t)
+                rt.store64(slot, t)
             }
         }
     }
@@ -242,6 +268,28 @@ fn note_depth(t: u64) noalloc {
     }
 }
 
+// Once the woken fibers have spent a quarter of a step window, the oldest other
+// ready sibling gets a turn.
+@private_kernel
+fn take_turn(head: u64, clock: u64) -> u64 noalloc {
+    let ctx = rt.load64(head + 16)
+    let unit = rt.borrow_mut(IdleTask, idle_task(rt.load64(ctx + 520)))
+    let mut t = head
+    if unit.front == 0 {
+        unit.spent = 0
+    } else if unit.spent >= 16384 {
+        unit.spent = 0
+        t = rt.load64(unit.front + 8)
+        while t != 0 && sleeping(t, clock) {
+            t = rt.load64(t + 8)
+        }
+        if t == 0 {
+            t = head
+        }
+    }
+    t
+}
+
 @private_kernel
 fn run_one(q: u64) -> bool noalloc {
     // Suspended fibers retain one queue claim. Rotate past them without
@@ -252,7 +300,18 @@ fn run_one(q: u64) -> bool noalloc {
     rt.store64(clock, 0)
     let last = rt.load64(q + 8)
     let mut head = rt.load64(q)
+    // A cancelled fiber can sleep on in its cleanup. Wakes must not follow it
+    // to the tail.
+    let front = if head == 0 {
+        0
+    } else {
+        rt.borrow(IdleTask, idle_task(rt.load64(rt.load64(head + 16) + 520))).front
+    }
     while head != 0 && sleeping(head, clock) {
+        if head == front {
+            let unit = rt.borrow_mut(IdleTask, idle_task(rt.load64(rt.load64(head + 16) + 520)))
+            unit.front = 0
+        }
         let next = rt.load64(head + 8)
         rt.store64(q, next)
         if next == 0 {
@@ -270,24 +329,44 @@ fn run_one(q: u64) -> bool noalloc {
     let t = if head == 0 {
         0
     } else {
-        test_pick(q)
+        take_turn(test_pick(q), clock)
     }
     if t != 0 {
-        let next = rt.load64(t + 8)
-        rt.store64(q, next)
-        if next == 0 {
-            rt.store64(q + 8, 0)
+        // The Sim pick moves its choice to the head without its back link.
+        let prev = if t == rt.load64(q) {
+            q
         } else {
-            rt.store64(next + 96, q)
+            rt.load64(t + 96)
+        }
+        let next = rt.load64(t + 8)
+        rt.store64(
+            if prev == q {
+                q
+            } else {
+                prev + 8
+            },
+            next,
+        )
+        if next == 0 {
+            rt.store64(
+                q + 8,
+                if prev == q {
+                    0
+                } else {
+                    prev
+                },
+            )
+        } else {
+            rt.store64(next + 96, prev)
         }
         rt.store64(t + 8, 0)
         rt.store64(t + 96, 0)
         let ctx = rt.load64(t + 16)
+        // Units share one queue in a test run, so this can be another unit's
+        // last woken fiber.
         let unit = rt.borrow_mut(IdleTask, idle_task(rt.load64(ctx + 520)))
-        if unit.front != 0 {
-            unit.front = unit.front - 1
-        } else {
-            unit.spent = 0
+        if unit.front == t {
+            unit.front = 0
         }
         let current = rt.tls_get()
         rt.tls_set(ctx)
