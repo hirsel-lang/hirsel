@@ -82,7 +82,7 @@ MANIFEST
         rm "$tmp/$scope/$fault"
     done
     refuse_add offline install.test/parent@1 --offline
-    refuse_add "no eligible release" install.test/parent@1.2.0
+    refuse_add "1.2.0 is not published" install.test/parent@1.2.0
     "$cli" add install.test/parent@1 --plan --package-store packages
     untouched
     mkdir major
@@ -164,7 +164,7 @@ done
 export XDG_CACHE_HOME="$tmp/cache"
 export HOME="$tmp/home" XDG_DATA_HOME="$tmp/home/data" XDG_CONFIG_HOME="$tmp/home/config" XDG_STATE_HOME="$tmp/home/state"
 mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
-unset HIRSEL_SIGNING_KEY HIRSEL_OWNER_KEY
+unset HIRSEL_SIGNING_KEY HIRSEL_OWNER_KEY HIRSEL_CACHE_DIR
 cd "$tmp/client"
 pkg() {
     local verb=$1
@@ -172,7 +172,7 @@ pkg() {
     "${runner[@]}" "$cli" pkg "$verb" --roots roots.pem "${routes[@]}" "$@"
 }
 registry() {
-    "${runner[@]}" "$cli" "$@" --roots roots.pem "${routes[@]}" --json
+    "${runner[@]}" "$cli" "$@" --roots "$tmp/client/roots.pem" "${routes[@]}" --json
 }
 # Writes the library SCOPE/lib at VERSION.
 library() {
