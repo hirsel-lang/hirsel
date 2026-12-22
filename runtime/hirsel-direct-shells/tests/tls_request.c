@@ -151,20 +151,45 @@ static void identity(SSL_CTX *ctx, char **arg) {
     assert(SSL_CTX_set1_sigalgs_list(ctx, arg[1]) && SSL_CTX_set1_client_sigalgs_list(ctx, "ECDSA+SHA256"));
 }
 
-// Removes TLS 1.3 from the offer on its way to a server that speaks it.
-static void strip_offer(SSL *s, int fd) {
+// Hands the server the client's hello and no more. `strip` first removes TLS
+// 1.3 from the offer.
+static void feed_hello(SSL *s, int fd, int strip) {
     static const unsigned char versions[] = {0, 43, 0, 5, 4, 3, 4, 3, 3};
     unsigned char hello[4096];
     assert(recv(fd, hello, 5, MSG_WAITALL) == 5);
     int n = hello[3] << 8 | hello[4];
     assert(n + 5 <= (int)sizeof hello && recv(fd, hello + 5, n, MSG_WAITALL) == n);
-    unsigned char *at = memmem(hello, n + 5, versions, sizeof versions);
-    assert(at);
-    at[6] = 3;
+    if (strip) {
+        unsigned char *at = memmem(hello, n + 5, versions, sizeof versions);
+        assert(at);
+        at[6] = 3;
+    }
     BIO *in = BIO_new(BIO_s_mem());
     assert(in && BIO_write(in, hello, n + 5) == n + 5);
     BIO_set_mem_eof_return(in, -1);
     SSL_set0_rbio(s, in);
+}
+
+// Changes the server's choice to CBC, CCM or P-384, which the client never offers.
+static void unoffered(SSL *s, int fd, int legacy, int suite) {
+    feed_hello(s, fd, 0);
+    BIO *out = BIO_new(BIO_s_mem());
+    assert(out);
+    SSL_set0_wbio(s, out);
+    assert(SSL_accept(s) == -1 && SSL_get_error(s, -1) == SSL_ERROR_WANT_READ);
+    unsigned char *flight;
+    long n = BIO_get_mem_data(out, &flight);
+    assert(n > 48);
+    if (suite) {
+        unsigned char *at = flight + 44 + flight[43];
+        at[1] = legacy ? 0x23 : 4;
+    } else {
+        static const unsigned char share[] = {0, 51, 0, 36, 0, 29, 0, 32}, exchange[] = {3, 0, 29, 32};
+        unsigned char *at = legacy ? memmem(flight, n, exchange, 4) : memmem(flight, n, share, 8);
+        assert(at);
+        at[legacy ? 2 : 5] = 24;
+    }
+    assert(write(fd, flight, n) == n);
 }
 
 int main(int argc, char **argv) {
@@ -200,7 +225,11 @@ int main(int argc, char **argv) {
     int fd = accept(listener,NULL,NULL);
     SSL *s = SSL_new(ctx);
     assert(fd >= 0 && s && SSL_set_fd(s,fd));
-    if (downgrade) strip_offer(s, fd);
+    if (downgrade) feed_hello(s, fd, 1);
+    if (!strcmp(mode, "suite") || !strcmp(mode, "group")) {
+        unoffered(s, fd, legacy, !strcmp(mode, "suite"));
+        return 0;
+    }
     int p256 = !strcmp(argv[2], "P-256"), retry = p256 && !legacy;
     if (retry && !strcmp(argv[1], "TLS_AES_256_GCM_SHA384")) {
         assert(SSL_stateless(s) == 0);

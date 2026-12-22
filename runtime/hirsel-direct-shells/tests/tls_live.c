@@ -482,6 +482,12 @@ static void check_legacy(Word ctx) {
         args[8] = "cbc";
         legacy_peer(ctx, args, 0, TLS(4 | 40<<8), 0, 0, 0);
     }
+    memcpy(args + 3, leaves[0][0], 2 * sizeof *args);
+    for (int i = 0; i < 4; i++) {
+        args[1] = i < 2 ? suites[0].name : "TLS_AES_128_GCM_SHA256";
+        args[8] = i & 1 ? "group" : "suite";
+        legacy_peer(ctx, args, 0, TLS(4), 0, 0, 0);
+    }
     assert(!unlink("signature-ca.pem"));
 }
 
