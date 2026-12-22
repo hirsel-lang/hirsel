@@ -1424,6 +1424,32 @@ Without a source, stderr names the path as for a `ScopedDir`.
 uses as `traffic_import` does. A narrowed import key refers to the original
 bytes and their spent mark, so one import spends every designation of them.
 
+## Constant time and leftover secrets
+
+After building the [test driver](../README.md#runtime-build-and-test-driver),
+build both architectures and check them from the repository root on x86-64
+Linux with Valgrind, the AArch64 cross compiler and QEMU.
+
+```sh
+tools=target/runtime-tools
+"$tools/host" "$tools/driver" direct runtime "$tools/rt-build" target/direct-x86 "$HIRSEL"
+"$tools/host" "$tools/driver" direct runtime "$tools/rt-build" target/direct-arm64 "$HIRSEL" aarch64
+"$tools/host" "$tools/driver" constant-time target/direct-x86 target/direct-arm64
+```
+
+[secrets.c](tests/secrets.c) runs each key operation with portable code and
+with the CPU's AES and field instructions. On both architectures it searches dead
+stack frames and freed blocks for every secret, on success and on refusal.
+Under Valgrind, on x86-64, it marks the secrets undefined, so a branch or
+an address that depends on one fails. [secrets.supp](tests/secrets.supp) lists
+the functions that may branch on such a value, with the reason for each group.
+A new entry needs a reason why the value is public or its timing gives nothing away.
+
+The [audit](../tests/driver/constant_time.hirsel) then reads the machine code of
+both architectures and refuses division, square roots and other instructions
+whose time depends on their operands. Valgrind does not run the VAES code or
+any ARM64 code, so only the audit covers their timing.
+
 ## Stream redaction
 
 The global ELF function `hirsel_core_secret_redact_io` marks modes 8 to 12 of

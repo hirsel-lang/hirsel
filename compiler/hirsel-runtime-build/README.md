@@ -143,6 +143,7 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
   alignment a power of two. Each site reuses its buffer across loop iterations.
   The 64 KiB fixed frame includes buffers, locals, copies and temporaries.
   No automatic stack growth or probing occurs. Never let a stack address escape.
+  On arm64 a function zeroes its value slots before it returns, but not its buffers.
 
 ## Linux arm64
 
