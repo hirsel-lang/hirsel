@@ -166,37 +166,8 @@ fn compute_body_key(
         }
     }
     work.built += 1
-    let mut env_buf: Bytes = ir.empty_list()
-    put_u8(mut env_buf, 0x01)
-    put_str(mut env_buf, idx.owners[int.widen(f.unit)])
-    put_bool(mut env_buf, main)
-    put_bool(mut env_buf, prelude(m) != None)
-    put_bool(mut env_buf, c.standard_codec)
-    put_bool(mut env_buf, pkg_stated_loops(m, c, f.unit))
-    if c.inspection.source_only { put_u8(mut env_buf, 1) }
-    let env_hash = digest_bytes(env_buf)
-
-    let mut sig_buf: Bytes = ir.empty_list()
-    put_u8(mut sig_buf, 0x02)
-    put_bool(mut sig_buf, f.waits)
-    put_bool(mut sig_buf, f.noalloc)
-    put_bool(mut sig_buf, f.test)
-    put_bool(mut sig_buf, f.codec_value)
-    put_bool(mut sig_buf, c.inline_builders[i])
-    put_u64(mut sig_buf, list.len(sig.params))
-    for k in 0u64 .. list.len(sig.params) {
-        let p = m.params[low(f.params) + k]
-        put_tok(mut sig_buf, m, p.name)
-        put_u8(mut sig_buf, sig.modes[k])
-        put_tok(mut sig_buf, m, p.ty.anchor)
-        put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.params[k], 0))
-    }
-    match f.result {
-        Some(rt) => put_tok(mut sig_buf, m, rt.anchor),
-        None => put_u8(mut sig_buf, 0),
-    }
-    put_str(mut sig_buf, canonical_type_key(m, c, idx.owners, sig.result, 0))
-    let self_sig_hash = digest_bytes(sig_buf)
+    let env_hash = body_environment(m, c, idx, i, main)
+    let self_sig_hash = own_signature(m, c, idx, i)
 
     let body_hash = if let Some(old) = view work.keys[i] {
         old.structure
@@ -653,18 +624,17 @@ fn note_generic_instance(
     idx: RevIndex,
     mut ts: TypeSaver,
     mut reqs: List[SavedGenericReq],
-    mut seen: Map[u64, bool],
+    mut seen: Map[u64, u32],
     kind: u8,
     id: u32,
-) {
+) -> Option[u32] {
     let seen_key: u64 = (int.widen::[u8, u64](kind) << 32) | int.widen::[u32, u64](id)
-    if ir.map_get(seen, seen_key) != None {
-        return
+    if let Some(k) = ir.map_get(seen, seen_key) {
+        return Some(k)
     }
-    let Some((tmpl, args)) = instanced(c, kind, id) else {
-        return
-    }
-    ir.map_insert(mut seen, seen_key, true)
+    let (tmpl, args) = instanced(c, kind, id)?
+    let k: u32 = ir.narrow(list.len(reqs))
+    ir.map_insert(mut seen, seen_key, k)
     let tmpl_name = if kind == GENERIC_FUNCTION {
         ir.dup(idx.fn_names[int.widen(tmpl)])
     } else if kind == GENERIC_RECORD {
@@ -682,26 +652,30 @@ fn note_generic_instance(
             kind: kind,
             template: take tmpl_name,
             args: take sargs,
-            at_off: 0,
         ),
     )
+    Some(k)
 }
 
 // A derived codec's name counts tokens, so after an edit the name can be another type's.
-// Each function a body reads keeps its signature beside its name.
-fn save_function(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, mut seen: Map[String, u64], mut functions: List[(String, Digest)], f: u32) {
+// The functions a body reads keep their signatures beside their names.
+fn save_function(idx: RevIndex, mut seen: Map[String, u64], mut functions: List[String], f: u32) {
     let name = ir.dup(idx.fn_names[int.widen(f)])
     if name_index(seen, name) != None { return }
     index_name(mut seen, ir.dup(name), list.len(functions))
-    ir.push(mut functions, (take name, ext_fn_sig_hash(m, c, mut idx, f)))
+    ir.push(mut functions, take name)
 }
 
-fn functions_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, functions: List[(String, Digest)]) -> bool {
-    for i in 0u64 .. list.len(functions) {
-        let Some(f) = name_index(idx.fn_by_name, functions[i].0) else { return false }
-        if ext_fn_sig_hash(m, c, mut idx, f) != functions[i].1 { return false }
+fn function_signatures(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, functions: List[String]) -> Option[Digest] {
+    let mut buf: Bytes = ir.empty_list()
+    for name in functions {
+        put_digest(mut buf, ext_fn_sig_hash(m, c, mut idx, name_index(idx.fn_by_name, name)?))
     }
-    true
+    Some(digest_bytes(buf))
+}
+
+fn functions_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, functions: List[String], signatures: Digest) -> bool {
+    function_signatures(m, c, mut idx, functions) == Some(signatures)
 }
 
 fn capture_body(
@@ -709,10 +683,12 @@ fn capture_body(
     c: Ctx,
     mut idx: RevIndex,
     cap: PendingCapture,
+    declared: List[u64],
+    visits: List[List[(u32, u32)]],
 ) -> Option[CachedBody] {
     let mut ts = TypeSaver(map_id: map.new(), pool: ir.empty_list(), ok: true)
     let mut generic_reqs: List[SavedGenericReq] = ir.empty_list()
-    let mut seen_inst: Map[u64, bool] = map.new()
+    let mut seen_inst: Map[u64, u32] = map.new()
     // Replay interns the pool and numbers new instance copies in order, so
     // save the rows, then the requests, in the order the check made them.
     save_traced(m, c, idx, mut ts, mut generic_reqs, mut seen_inst, cap.traced)
@@ -720,12 +696,12 @@ fn capture_body(
     // call. Syntax order reverses those requests and changes the numeric
     // function IDs embedded in both the callback and its dispatch.
     for i in cap.inst_start .. cap.inst_end {
-        note_generic_instance(
+        let _ = note_generic_instance(
             m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_FUNCTION, c.generic.function_uses[i],
         )
     }
     let (take statics, ordinals) = capture_literals(c, cap.statics_start, cap.statics_end)
-    let mut functions: List[(String, Digest)] = ir.empty_list()
+    let mut functions: List[String] = ir.empty_list()
     let mut seen_fn: Map[String, u64] = map.new()
     let mut exprs: List[SavedExpr] = ir.empty_list()
     for j in 0u64 .. list.len(cap.nodes.exprs) {
@@ -748,7 +724,7 @@ fn capture_body(
             if int.widen(raw_t) >= list.len(idx.fn_names) {
                 return None
             }
-            save_function(m, c, mut idx, mut seen_fn, mut functions, raw_t)
+            save_function(idx, mut seen_fn, mut functions, raw_t)
             FunctionTarget(ir.dup(idx.fn_names[int.widen(raw_t)]))
         } else if k == CONSTANT {
             if int.widen(raw_t) >= list.len(idx.const_names) {
@@ -760,7 +736,7 @@ fn capture_body(
                 return None
             }
             if int.widen(raw_t) >= c.generic.records {
-                note_generic_instance(
+                let _ = note_generic_instance(
                     m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_RECORD, raw_t,
                 )
             }
@@ -848,10 +824,10 @@ fn capture_body(
         ir.push(mut arg_fields, c.arg_field[int.widen(cap.nodes.args[j])])
     }
     let mut local_ty: List[u32] = ir.empty_list()
-    let mut local_mut: List[bool] = ir.empty_list()
+    let mut local_flags: Bytes = ir.empty_list()
     for l in cap.local_base .. cap.local_end {
         ir.push(mut local_ty, save_type(m, c, idx, mut ts, c.local_ty[l]))
-        ir.push(mut local_mut, c.local_mut[l])
+        ir.push(mut local_flags, local_flags_of(c, l))
     }
     let nf = list.len(m.functions)
     let mut lifted: List[SavedLifted] = ir.empty_list()
@@ -905,7 +881,7 @@ fn capture_body(
         if int.widen(f_id) >= list.len(idx.fn_names) {
             return None
         }
-        save_function(m, c, mut idx, mut seen_fn, mut functions, f_id)
+        save_function(idx, mut seen_fn, mut functions, f_id)
         ir.push(mut called, (ir.dup(idx.fn_names[int.widen(f_id)]), save_type(m, c, idx, mut ts, ty)))
     }
     let prelude_res = if cap.prelude_resource != NONE {
@@ -938,16 +914,19 @@ fn capture_body(
             _ => {}
         }
         if let Some(r) = rec_inst {
-            note_generic_instance(
+            let _ = note_generic_instance(
                 m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_RECORD, r,
             )
         }
         if let Some(x) = sum_inst {
-            note_generic_instance(
+            let _ = note_generic_instance(
                 m, c, idx, mut ts, mut generic_reqs, mut seen_inst, GENERIC_SUM, x,
             )
         }
     }
+    let saved_visits = save_visits(
+        m, c, idx, mut ts, mut generic_reqs, mut seen_inst, declared, cap.fn_index, cap.nodes.first_token, visits,
+    )?
     if !ts.ok {
         return None
     }
@@ -961,15 +940,17 @@ fn capture_body(
         pat_fields: take pat_fields,
         arg_fields: take arg_fields,
         local_ty: take local_ty,
-        local_mut: take local_mut,
+        local_flags: take local_flags,
         lifted: take lifted,
         called: take called,
+        signatures: function_signatures(m, c, mut idx, functions)?,
         functions: take functions,
         statics: take statics,
         static_count: map.len(ordinals),
         prelude_resource_off: prelude_res,
         program_box: cap.program_box,
         generic_reqs: take generic_reqs,
+        visits: take saved_visits,
     ))
 }
 
@@ -988,42 +969,12 @@ fn replay_body(
         || list.len(nodes.args) != list.len(cached.arg_fields) {
         return Ok(false)
     }
-    let mut remapped: List[u32] = list.with_capacity(list.len(cached.type_pool))
-    let mut missing = false
-    for saved in cached.type_pool {
-        if let Some(take row) = restore_type(idx, remapped, saved) {
-            ir.push(mut remapped, intern(mut c, take row))
-        } else {
-            missing = true
-            ir.push(mut remapped, NONE)
-        }
+    let (take remapped, missing) = intern_pool(mut c, idx, cached.type_pool)
+    let Some(ready) = replay_visit(m, mut c, idx, nodes.first_token, remapped, cached)? else {
+        return Ok(false)
     }
-    // Replay any generic requests first; if an instance has no copy yet, the outer
-    // round loop will instantiate it before the final replay.
-    let mut needs_round = false
-    for q in 0u64 .. list.len(cached.generic_reqs) {
-        let req = view cached.generic_reqs[q]
-        let tmpl_opt = if req.kind == GENERIC_FUNCTION {
-            name_index(idx.fn_by_name, req.template)
-        } else if req.kind == GENERIC_RECORD {
-            name_index(idx.rec_by_name, req.template)
-        } else {
-            name_index(idx.sum_by_name, req.template)
-        }
-        let Some(tmpl) = tmpl_opt else {
-            return Ok(false)
-        }
-        let mut args: List[u32] = ir.empty_list()
-        for j in 0u64 .. list.len(req.args) {
-            ir.push(mut args, remap_saved_type(remapped, req.args[j]))
-        }
-        if list.contains(args, NONE) { continue }
-        if instance_of(m, mut c, req.kind, tmpl, args, nodes.first_token + req.at_off)? == None {
-            needs_round = true
-        }
-    }
-    if needs_round { return Ok(true) }
-    if missing || !functions_match(m, c, mut idx, cached.functions) { return Ok(false) }
+    if !ready { return Ok(true) }
+    if missing || !functions_match(m, c, mut idx, cached.functions, cached.signatures) { return Ok(false) }
     if requested(c) && list.is_empty(nodes.formats) { return Ok(true) }
     let encoded = list.len(c.statics) + list.len(cached.statics)
     let count = c.static_count + cached.static_count
@@ -1088,8 +1039,12 @@ fn replay_body(
     let cursors = replay_literals(m, mut c, nodes.first_token, cached.statics)?
     for j in 0u64 .. list.len(cached.local_ty) {
         ir.push(mut c.local_ty, remap_saved_type(remapped, cached.local_ty[j]))
-        ir.push(mut c.local_mut, cached.local_mut[j])
-        ir.push(mut c.local_view, false)
+        let flags = cached.local_flags[j]
+        ir.push(mut c.local_mut, flags & LOCAL_MUT != 0)
+        ir.push(mut c.local_view, flags & LOCAL_VIEW != 0)
+        if flags & LOCAL_VIEW_LITERAL != 0 {
+            ir.map_insert(mut c.view_literals, ir.narrow(local_base + j), true)
+        }
     }
     for j in 0u64 .. list.len(cached.exprs) {
         let se = view cached.exprs[j]
@@ -1206,11 +1161,15 @@ fn commit_session(
     refreshed: List[(u64, Digest)],
     inspect: bool,
     promoted: List[(String, u64, Digest)],
+    visits: List[List[List[(u32, u32)]]],
 ) {
     let mut captured_map: Map[String, u64] = map.new()
     let mut built: List[Option[CachedBody]] = ir.empty_list()
+    let declared: List[u64] = if list.is_empty(captures) { ir.empty_list() } else { declaration_order(m) }
     for i in 0u64 .. list.len(captures) {
-        if let Some(take entry) = capture_body(m, c, mut idx, captures[i]) {
+        let at = captures[i].fn_index
+        let asked: List[List[(u32, u32)]] = if at < list.len(visits) { ir.dup(visits[at]) } else { ir.empty_list() }
+        if let Some(take entry) = capture_body(m, c, mut idx, captures[i], declared, asked) {
             index_name(mut captured_map, ir.dup(entry.key.name), list.len(built))
             ir.push(mut built, Some(take entry))
         }
@@ -1360,21 +1319,7 @@ fn lookup_context(m: source.syntax.Module, c: Ctx, idx: RevIndex) -> Digest {
 
 fn dependencies_match(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, prev: BodyKey) -> bool {
     for i in 0u64 .. list.len(prev.deps) {
-        let name = view prev.deps[i].0
-        let current = if let Some(f) = name_index(idx.fn_by_name, name) {
-            ext_fn_sig_hash(m, c, mut idx, f)
-        } else if let Some(k) = name_index(idx.const_by_name, name) {
-            const_dep_hash(m, c, mut idx, k)
-        } else if let Some(r) = name_index(idx.rec_by_name, name) {
-            record_decl_hash(m, c, mut idx, r)
-        } else if let Some(x) = name_index(idx.sum_by_name, name) {
-            sum_decl_hash(m, c, mut idx, x)
-        } else if let Some(a) = name_index(idx.alias_by_name, name) {
-            alias_decl_hash(m, c, mut idx, a)
-        } else {
-            return false
-        }
-        if current != prev.deps[i].1 { return false }
+        if dependency_hash(m, c, mut idx, prev.deps[i].0) != Some(prev.deps[i].1) { return false }
     }
     true
 }
@@ -1535,7 +1480,10 @@ type LookupWork {
     rounds: u64,
     resolved: u64,
     // The table before a settle, until the next round reads its keys.
-    unsettled: List[types.TypeRow]
+    unsettled: List[types.TypeRow],
+    // What each function asked `instance_of` in each visit, as instance rows.
+    visits: List[List[List[(u32, u32)]]],
+    revisited: List[bool]
 }
 
 // A resident watch needs every independent finding and reusable bodies.
@@ -1571,8 +1519,9 @@ fn round_with_session(
     let mut labels: List[String] = list.new()
     let mut bindings: Option[Digest] = None
     let mut same_bindings = false
-    if !one_shot {
-        labels = display_prefixes(m)
+    let recorded = s.recording.enabled && stable
+    if !one_shot || recorded {
+        if !one_shot { labels = display_prefixes(m) }
         extend_rev_index(m, c, mut rev_idx)
         let d = if let Some(prev) = work.bindings {
             prev
@@ -1583,6 +1532,7 @@ fn round_with_session(
         }
         bindings = Some(d)
         same_bindings = s.lookup_context == Some(d)
+        if recorded { begin_proofs(m, c, mut s.recording, d, complete) }
     }
     let mut refreshed: List[(u64, Digest)] = ir.empty_list()
     let mut promoted: List[(String, u64, Digest)] = ir.empty_list()
@@ -1605,6 +1555,8 @@ fn round_with_session(
             entry,
             complete,
             inspect,
+            rev_idx,
+            mut work,
             mut settled,
             mut local_base,
             mut skip_moves,
@@ -1615,13 +1567,7 @@ fn round_with_session(
             par_moves_done = md
         }
     }
-    let serial = one_shot && stable && !par_done
-    let mut saved = strand()
-    let input = if serial {
-        checkpoint_round(c, complete, settled, 1, mut s.recording)
-    } else {
-        empty_round_input()
-    }
+    let mut proofs: Bytes = ir.empty_list()
     for i in 0u64 .. (if par_done { 0u64 } else { list.len(m.functions) }) {
         let f = m.functions[i]
         if !one_shot && i == list.len(bodies) { ir.push(mut bodies, None); ir.push(mut work.keys, None) }
@@ -1637,18 +1583,15 @@ fn round_with_session(
             let (
                 good,
                 reused,
-            ) = inspect_saved(
-                m,
-                mut c,
-                i,
-                entry,
-                complete,
-                input,
-                s.recording.changed,
-                mut saved,
+            ) = inspect_recorded(
+                m, mut c, mut rev_idx, i, entry, complete, s.recording, work, mut proofs,
             )?
             settled[i] = !c.generic.pending
-            ir.push(mut skip_moves, !good)
+            ir.push(mut skip_moves, reused || !good)
+            if recorded {
+                end_visit(mut c, mut work, i)
+                if reused { s.recording.kept[i] = true } else { mark_revisited(mut work, i) }
+            }
             if reused {
                 reused_count += 1
             } else {
@@ -1683,7 +1626,7 @@ fn round_with_session(
                 Unchanged
             }
             if dep_cause == Unchanged {
-                did_reuse = replay_body(m, mut c, mut rev_idx, nodes, s.history[hi], base)?
+                did_reuse = replay_visited(m, mut c, mut rev_idx, nodes, s.history[hi], base, i, mut work)?
                 if did_reuse {
                     cause = Unchanged
                     ir.push(mut promoted, (ir.dup(key.name), hi, key.lookup_hash))
@@ -1696,7 +1639,7 @@ fn round_with_session(
                 cause = diagnose_dependencies(s.entries[slot].key, key, m, c, rev_idx, labels)
             }
             if cause == Unchanged {
-                did_reuse = replay_body(m, mut c, mut rev_idx, nodes, s.entries[slot], base)?
+                did_reuse = replay_visited(m, mut c, mut rev_idx, nodes, s.entries[slot], base, i, mut work)?
                 if did_reuse && s.entries[slot].key.lookup_hash != key.lookup_hash {
                     ir.push(mut refreshed, (slot, key.lookup_hash))
                 }
@@ -1722,6 +1665,8 @@ fn round_with_session(
         c.tracing = true
         let (good, facts) = inspect_alone(m, mut c, i, entry)?
         c.tracing = false
+        end_visit(mut c, mut work, i)
+        mark_revisited(mut work, i)
         settled[i] = !c.generic.pending
         if !good {
             skip_moves[i] = true
@@ -1749,13 +1694,9 @@ fn round_with_session(
             ),
         )
     }
-    if serial && s.recording.enabled {
-        let Strand(saved: take data, ..) = take saved
-        end_checkpoint_round(mut s.recording, input.key, [take data])
-    }
+    if recorded && !par_done { ir.push(mut s.recording.fresh, take proofs) }
     discover_finalizers(m, mut c, complete)
     if complete && !requested(c) {
-        replay_moves(m, mut c, s.recording, mut skip_moves)
         if !par_moves_done && !check_moves_parallel(m, mut c, local_base, skip_moves, inspect)? {
         for i in 0u64 .. list.len(m.functions) {
             if (m.functions[i].generics.len == 0 || m.functions[i].codec_value)
@@ -1769,7 +1710,6 @@ fn round_with_session(
             }
         }
         }
-        save_moves(m, c, mut s.recording, skip_moves)
         // Never run an initializer or a finalizer against a partial body.
         if list.is_empty(c.inspection.refusals) {
             kernel_bodies(m, c, local_base)?
@@ -1778,8 +1718,10 @@ fn round_with_session(
                 if let Some(row) = selected { c.served = member_authority(m, c, row, local_base)? }
                 if !one_shot {
                     if let Some(b) = bindings {
-                        commit_session(mut s, m, c, mut rev_idx, live_names, captures, b, refreshed, inspect, promoted)
+                        commit_session(mut s, m, c, mut rev_idx, live_names, captures, b, refreshed, inspect, promoted, work.visits)
                     }
+                } else {
+                    finish_proofs(m, c, rev_idx, mut s.recording)
                 }
             }
         } else if selected != None && !inspect {
@@ -1886,15 +1828,7 @@ fn session_product_counted(
     let mut tys: List[types.TypeRow] = ir.empty_list()
     ir.fill(mut tys, types.FIRST_COMPOSITE, types.Fixed)
     let mut generic = no_instances()
-    let mut work = LookupWork(
-        bindings: None,
-        rounds: 0,
-        resolved: 0,
-        keys: ir.empty_list(),
-        built: 0,
-        reused: 0,
-        unsettled: ir.empty_list(),
-    )
+    let mut work = no_lookup_work()
     // Instantiation only appends syntax. Node IDs survive these rounds,
     // but never another read, even when every body replays.
     let mut bodies: List[Option[BodyNodes]] = ir.empty_list()

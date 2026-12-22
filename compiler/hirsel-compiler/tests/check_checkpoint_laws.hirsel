@@ -1352,3 +1352,172 @@ fn a_function_added_before_the_entry_keeps_the_other_modules_checked() {
     }
     assert(cold >= 4 && warm <= 2)
 }
+
+// Generic copies, closures, literals and tuple views, and enough callers for the
+// parallel check when `extra` is large.
+fn replay_program(extra: u64) -> String {
+    let mut text = clone(
+        #|type Pair[A: plain, B: plain]: plain { a: A, b: B }
+        #|type Cell { tag: u8, size: i64 }
+        #|fn pick[T: plain](x: T) -> Pair[T, bool] { Pair(a: x, b: true) }
+        #|fn twice[T: plain](x: T) -> Pair[Pair[T, bool], bool] { pick(pick(x)) }
+        #|fn alpha(x: i64) -> i64 { let p = twice(x); p.a.a }
+        #|fn beta(x: u8) -> u8 { let g: fn(u8) -> u8 = step; g(pick(x).a) }
+        #|fn step(x: u8) -> u8 { x + 1 }
+        #|fn text() -> i64 { if string.byte_len("kept literal") == 12 { 1 } else { 0 } }
+        #|fn split() -> i64 { let t = (3i64, 4i64); match t { (a, b) => a + b } }
+        #|fn cell() -> Cell { Cell(tag: 1, size: 9) }
+        #|fn spare() -> i64 { 5 }
+        #|
+        ,
+    )
+    for i in 0u64 .. extra {
+        string.push(
+            mut text, "fn f\(i)(x: i64) -> i64 { let t = (x, \(i)i64); pick(t.0).a + t.1 }\n",
+        )
+    }
+    string.push(
+        mut text,
+        #|fn main() -> i64 { alpha(1) + text() + split() + cell().size + if beta(1) == 2u8 { 0 } else { 1 } }
+        #|
+        ,
+    )
+    take text
+}
+
+// Each build starts from the proofs of the one before it. `checkpoint_image` compares its
+// columns, generic copies and executable with a clean build of the same text.
+@test
+fn release_replay_matches_a_clean_build_after_each_kind_of_edit() {
+    for extra in [0u64, 300u64] {
+        let mut text = replay_program(extra)
+        let mut saved = check.no_checkpoint()
+        let _ = checkpoint_image(mut saved, text)
+        assert(checkpoint_image(mut saved, text) == 0)
+        // What to replace, its replacement and the most bodies that may be checked again.
+        let edits = [
+            // A body whose caller does not change, then a type it is the first to name.
+            ("a + b", "b + a", 1u64),
+            ("{ 5 }", "{ let t = (5i64, 2u16); t.0 }", 1u64),
+            // Lines above everything.
+            ("type Pair[", "// One line more.\n\ntype Pair[", 0u64),
+            // A generic body, checked once for each of its three copies.
+            ("{ Pair(a: x, b: true) }", "{ let y = x; Pair(a: y, b: true) }", 3u64),
+            // An unused public function that is the first to ask for a copy.
+            ("fn alpha", "pub fn unused(x: u16) -> Pair[u16, bool] { pick(x) }\nfn alpha", 2u64),
+            // Declarations in another order, which numbers the copies differently.
+            (
+                "fn alpha(x: i64) -> i64 { let p = twice(x); p.a.a }\nfn beta(x: u8) -> u8 { let g: fn(u8) -> u8 = step; g(pick(x).a) }\n",
+                "fn beta(x: u8) -> u8 { let g: fn(u8) -> u8 = step; g(pick(x).a) }\nfn alpha(x: i64) -> i64 { let p = twice(x); p.a.a }\n",
+                0u64,
+            ),
+            // A removed definition.
+            ("fn spare() -> i64 { let t = (5i64, 2u16); t.0 }\n", "", 0u64),
+            // A record's layout: its maker and its reader.
+            ("{ tag: u8, size: i64 }", "{ size: i64, tag: u8 }", 2u64),
+        ]
+        for (from, to, most) in edits {
+            text = swap(text, from, to)
+            let count = checkpoint_image(mut saved, text)
+            if count > most {
+                fail("\(count) bodies checked again after \(from)")
+            }
+        }
+    }
+}
+
+@test
+fn release_replay_refuses_what_a_clean_build_refuses() {
+    for extra in [0u64, 300u64] {
+        let base = replay_program(extra)
+        let mut saved = check.no_checkpoint()
+        let _ = checkpoint_image(mut saved, base)
+        let bad = [
+            ("a + b", "a + true"),
+            ("a + b", "a + absent"),
+            ("fn step(x: u8) -> u8 { x + 1 }\n", ""),
+            ("fn cell() -> Cell {", "fn cell(n: i64) -> Cell {"),
+            ("{ Pair(a: x, b: true) }", "{ Pair(a: x, b: 1u8) }"),
+            (
+                "type Pair[A: plain, B: plain]: plain { a: A",
+                "type Pair[A: plain, B: plain]: plain { c: A",
+            ),
+            (
+                "{ 5 }",
+                "{ let s = string.new(); let t = take s; if string.byte_len(s) == 0 { 5 } else { 6 } }",
+            ),
+        ]
+        for (from, to) in bad {
+            let text = swap(swap(base, "type Cell", "\ntype Cell"), from, to)
+            let mut fresh = read_single(text)
+            let Error(r) = check.check(mut fresh) else {
+                fail("a clean build accepted \(to)")
+            }
+            let mut m = read_single(text)
+            let mut warm = clone(saved)
+            let mut count = 0u64
+            let Error(rs) = check.check_checkpoint_counted(mut warm, mut m, None, mut count) else {
+                fail("a saved proof hid \(to)")
+            }
+            assert(rs[0].span == r.span && rs[0].message == r.message)
+        }
+    }
+}
+
+@test
+fn release_replay_follows_an_edit_in_another_package() {
+    let lib =
+        #|pub type Size { n: u64 }
+        #|pub const LIMIT: u64 = 7
+        #|pub fn make(n: u64) -> Size { Size(n: n) }
+        #|pub fn keep[T: plain](x: T) -> T { x }
+        #|
+    let app =
+        #|fn first() -> u64 { shape.keep(shape.make(2).n) }
+        #|fn second() -> u64 { shape.LIMIT }
+        #|fn third() -> u64 { 3 }
+        #|fn main() -> u64 { first() + second() + third() }
+        #|
+    let edits = [
+        (clone(lib), 0u64),
+        (swap(lib, "{ Size(n: n) }", "{ let m = n; Size(n: m) }"), 1u64),
+        (swap(lib, "T { x }", "T { let y = x; y }"), 2u64),
+        (swap(lib, "= 7", "= 8"), 3u64),
+        (swap(lib, "Size { n: u64 }", "Size { n: u64, more: bool }"), 9u64),
+    ]
+    let packages: List[
+        source.syntax.Package,
+    ] = [scope_package("shape@1", "shape", []), scope_package("app@1", "app", [("shape", 2)])]
+    let names: List[String] = ["shape", "app"]
+    let mut saved = check.no_checkpoint()
+    let mut round = 0u64
+    for (text, most) in edits {
+        let units: List[
+            (u32, List[String], String),
+        ] = [(2, ["shape"], clone(text)), (3, ["app"], clone(app))]
+        let (
+            Ok(take mut m),
+            Ok(take mut fresh),
+        ) = (scope_read(packages, names, units), scope_read(packages, names, units)) else {
+            fail("read")
+        }
+        let mut count = 0u64
+        match (
+            check.check_checkpoint_counted(mut saved, mut m, None, mut count),
+            check.check(mut fresh),
+        ) {
+            (Ok(take c), Ok(take cold)) => {
+                assert(c.tys == cold.tys && c.types == cold.types && c.target == cold.target)
+                assert(
+                    c.bits == cold.bits && c.called == cold.called && c.local_ty == cold.local_ty,
+                )
+                if round > 0 && count > most {
+                    fail("\(count) bodies checked again in round \(round)")
+                }
+            }
+            (Error(rs), Error(r)) => assert(rs[0].span == r.span && rs[0].message == r.message),
+            _ => fail("a saved proof changed the answer in round \(round)"),
+        }
+        round += 1
+    }
+}

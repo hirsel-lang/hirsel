@@ -1,72 +1,31 @@
-// The cache authenticates a single successful revision with random-access
-// per-function column records. Body-only edits replay by exact `context`;
-// private-only or comment edits replay every module whose declarations are
-// unchanged by `surface_context` with function-ID remapping.
-pub type RoundData: codec {
-    key: Digest,
-    flags: Bytes,
-    offsets: List[u64],
-    lengths: List[u32],
-    blob: Bytes
-}
-
-fn empty_round() -> RoundData {
-    RoundData(key: [0; 8], flags: [], offsets: [], lengths: [], blob: [])
-}
-
+/// A successful revision: what the next one compares, and a proof of each body it kept.
 pub type Checkpoint: codec {
     context: Digest,
     surface_context: Digest,
-    unit_decls: List[Digest],
     fn_units: List[u32],
     fn_names: List[String],
     fn_ordinals: List[u32],
     bodies: List[Digest],
-    moves: Map[u64, Map[u64, List[u32]]],
-    rounds: List[RoundData]
+    guard: Digest,
+    lookup_context: Digest,
+    round: Digest,
+    proofs: List[ProofRow],
+    blob: Bytes
 }
 
 pub fn no_checkpoint() -> Checkpoint {
     Checkpoint(
         context: [0; 8],
         surface_context: [0; 8],
-        unit_decls: [],
         fn_units: [],
         fn_names: [],
         fn_ordinals: [],
         bodies: [],
-        moves: map.new(),
-        rounds: [],
-    )
-}
-
-type Recording {
-    enabled: bool,
-    moves_checked: bool,
-    identity: bool,
-    old_fn_base: u64,
-    new_fn_base: u64,
-    old_to_new: List[u32],
-    new_to_old: List[u32],
-    previous: Checkpoint,
-    changed: List[bool],
-    next: Checkpoint,
-    bytes: u64
-}
-
-fn no_recording() -> Recording {
-    Recording(
-        enabled: false,
-        moves_checked: false,
-        identity: true,
-        old_fn_base: 0,
-        new_fn_base: 0,
-        old_to_new: [],
-        new_to_old: [],
-        previous: no_checkpoint(),
-        changed: [],
-        next: no_checkpoint(),
-        bytes: 0,
+        guard: [0; 8],
+        lookup_context: [0; 8],
+        round: [0; 8],
+        proofs: [],
+        blob: [],
     )
 }
 
@@ -394,36 +353,6 @@ fn compute_surface_context(m: source.syntax.Module, header: Bytes) -> Digest {
     digest_bytes(buf)
 }
 
-// A private name is visible in every file of its module, so each file binds the
-// declarations of all of them.
-fn module_declarations(m: source.syntax.Module, texts: List[Bytes]) -> List[Digest] {
-    let mut modules: Map[Bytes, u64] = map.new()
-    let mut owners: List[u64] = list.with_capacity(list.len(texts))
-    let mut joined: List[Bytes] = []
-    for u in 0u64 .. list.len(texts) {
-        let mut key: Bytes = []
-        put_u32(mut key, m.units[u].package)
-        for part in m.units[u].module {
-            put_str(mut key, part)
-        }
-        let owner = match ir.map_get(modules, key) {
-            Some(found) => found,
-            None => {
-                ir.map_insert(mut modules, take key, list.len(joined))
-                ir.push(mut joined, [])
-                list.len(joined) - 1
-            }
-        }
-        ir.push(mut owners, owner)
-        put_digest(mut joined[owner], digest_bytes(texts[u]))
-    }
-    let mut out: List[Digest] = list.with_capacity(list.len(texts))
-    for owner in owners {
-        ir.push(mut out, digest_bytes(joined[owner]))
-    }
-    take out
-}
-
 // Bind the whole declaration namespace, including absence, alias and
 // visibility. Leave only ordinary implementation blocks out of that key.
 // Generic templates and constant initializers remain part of the context.
@@ -464,6 +393,7 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
             put_u32(mut header, a.package)
         }
     }
+    next.guard = digest_bytes(header)
     put_u64(mut header, list.len(m.units))
     for u in m.units {
         put_str(mut header, u.name)
@@ -487,12 +417,8 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
     )
     put_u64(mut buf, list.len(m.functions))
     let nu = list.len(m.units)
-    let mut unit_bufs: List[Bytes] = list.with_capacity(nu)
-    let mut unit_cursors: List[u64] = list.with_capacity(nu)
     let mut sizes: List[u64] = list.with_capacity(nu)
     for u in m.units {
-        ir.push(mut unit_bufs, [])
-        ir.push(mut unit_cursors, u.start)
         ir.push(mut sizes, u.len)
     }
     let mut cursor = 0u64
@@ -526,11 +452,6 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
                 put_u32(mut buf, f.unit)
                 put_u64(mut buf, lo - cursor)
                 ir.extend(mut buf, ir.slice_list(m.source, cursor, lo))
-                if lo >= unit_cursors[u] {
-                    put_u64(mut unit_bufs[u], lo - unit_cursors[u])
-                    ir.extend(mut unit_bufs[u], ir.slice_list(m.source, unit_cursors[u], lo))
-                    unit_cursors[u] = hi
-                }
                 ir.push(mut spans, (i, lo, hi))
                 sizes[u] -= hi - lo
                 cursor = hi
@@ -542,15 +463,8 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
     put_u64(mut buf, list.len(m.source) - cursor)
     ir.extend(mut buf, ir.slice_list(m.source, cursor, list.len(m.source)))
     for u in 0u64 .. nu {
-        let uend = m.units[u].start + m.units[u].len
-        if uend >= unit_cursors[u] {
-            put_u64(mut unit_bufs[u], uend - unit_cursors[u])
-            ir.extend(mut unit_bufs[u], ir.slice_list(m.source, unit_cursors[u], uend))
-        }
-        put_u64(mut unit_bufs[u], sizes[u])
         put_u64(mut buf, sizes[u])
     }
-    next.unit_decls = module_declarations(m, unit_bufs)
     checkpoint_hashes(m.source, spans, mut next.bodies)
     next.context = digest_bytes(buf)
     // An added private function moves the entry's row without changing the entry.
@@ -563,74 +477,6 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
     }
     next.surface_context = compute_surface_context(m, header)
     take next
-}
-
-fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
-    let mut r = no_recording()
-    if list.is_empty(next.bodies) {
-        return take r
-    }
-    let nf = list.len(next.bodies)
-    let pf = list.len(prior.bodies)
-    r.new_fn_base = nf
-    r.old_fn_base = pf
-    if next.context == prior.context && nf == pf {
-        r.identity = true
-        for i in 0u64 .. nf {
-            let idx: u32 = ir.narrow(i)
-            ir.push(mut r.old_to_new, idx)
-            ir.push(mut r.new_to_old, idx)
-            ir.push(mut r.changed, prior.bodies[i] != next.bodies[i])
-        }
-        r.previous = take prior
-    } else if next.surface_context == prior.surface_context
-        && !list.is_empty(next.unit_decls)
-        && list.len(next.unit_decls) == list.len(prior.unit_decls)
-        && list.len(prior.fn_units) == pf
-        && list.len(prior.fn_names) == pf
-        && list.len(prior.fn_ordinals) == pf {
-        r.identity = false
-        let nu = list.len(next.unit_decls)
-        let mut dirty_unit: List[bool] = list.with_capacity(nu)
-        for u in 0u64 .. nu {
-            ir.push(mut dirty_unit, prior.unit_decls[u] != next.unit_decls[u])
-        }
-        let mut next_by_key: Map[(u32, String, u32), u32] = map.new()
-        for i in 0u64 .. nf {
-            ir.map_insert(
-                mut next_by_key,
-                (next.fn_units[i], ir.dup(next.fn_names[i]), next.fn_ordinals[i]),
-                ir.narrow(i),
-            )
-        }
-        ir.fill(mut r.new_to_old, nf, NONE)
-        ir.fill(mut r.changed, nf, true)
-        for old_i in 0u64 .. pf {
-            let key = (
-                prior.fn_units[old_i],
-                ir.dup(prior.fn_names[old_i]),
-                prior.fn_ordinals[old_i],
-            )
-            if let Some(new_idx) = ir.map_get(next_by_key, key) {
-                ir.push(mut r.old_to_new, new_idx)
-                let ni: u64 = int.widen(new_idx)
-                let u: u64 = int.widen(next.fn_units[ni])
-                if u < nu && !dirty_unit[u] && prior.bodies[old_i] == next.bodies[ni] {
-                    r.new_to_old[ni] = ir.narrow(old_i)
-                    r.changed[ni] = false
-                }
-            } else {
-                ir.push(mut r.old_to_new, NONE)
-            }
-        }
-        r.previous = take prior
-    } else {
-        ir.fill(mut r.changed, nf, true)
-    }
-    r.next = take next
-    r.bytes = nf * 32
-    r.enabled = true
-    take r
 }
 
 pub fn check_checkpoint_counted(
@@ -739,35 +585,18 @@ pkg fn renumbering(old: List[Digest], new: List[Digest]) -> Option[Renumbering] 
 }
 
 pkg fn renumber(r: Renumbering, id: u32) -> Option[u32] {
-    remap_fn_target(id, r.old_base, r.new_base, r.rows)
-}
-
-type RoundInput {
-    limit: u64,
-    tys: u64,
-    instances: u64,
-    key: Digest,
-    identity: bool,
-    old_fn_base: u64,
-    new_fn_base: u64,
-    old_to_new: List[u32],
-    new_to_old: List[u32],
-    prev: Option[RoundData]
-}
-
-fn empty_round_input() -> RoundInput {
-    RoundInput(
-        limit: 0,
-        tys: 0,
-        instances: 0,
-        key: [0; 8],
-        identity: true,
-        old_fn_base: 0,
-        new_fn_base: 0,
-        old_to_new: [],
-        new_to_old: [],
-        prev: None,
-    )
+    if id == NONE {
+        return Some(NONE)
+    }
+    let i: u64 = int.widen(id)
+    if i >= r.old_base {
+        return Some(ir.narrow(r.new_base + (i - r.old_base)))
+    }
+    if r.rows[i] == NONE {
+        None
+    } else {
+        Some(r.rows[i])
+    }
 }
 
 fn put_fn_identity(cp: Checkpoint, mut buf: Bytes, id: u64, fn_base: u64) {
@@ -782,32 +611,20 @@ fn put_fn_identity(cp: Checkpoint, mut buf: Bytes, id: u64, fn_base: u64) {
     }
 }
 
-fn checkpoint_round(
-    c: Ctx,
-    complete: bool,
-    settled: List[bool],
-    workers: u64,
-    mut r: Recording,
-) -> RoundInput {
-    let mut input = empty_round_input()
-    if !r.enabled {
-        return take input
-    }
-    let fn_base = r.new_fn_base
+// The rows a complete round starts from, which fix the numbers it gives.
+fn round_digest(c: Ctx, cp: Checkpoint) -> Digest {
+    let fn_base = list.len(cp.bodies)
     let mut buf: Bytes = []
-    put_bool(mut buf, complete)
-    // Hash only active inline_builders by stable identity so adding a private
-    // helper or changing worker count does not invalidate the round key.
-    let mut ib_count = 0u64
-    for i in 0u64 .. list.len(c.inline_builders) {
-        if c.inline_builders[i] {
-            ib_count += 1
+    let mut builders = 0u64
+    for flag in c.inline_builders {
+        if flag {
+            builders += 1
         }
     }
-    put_u64(mut buf, ib_count)
+    put_u64(mut buf, builders)
     for i in 0u64 .. list.len(c.inline_builders) {
         if c.inline_builders[i] {
-            put_fn_identity(r.next, mut buf, i, fn_base)
+            put_fn_identity(cp, mut buf, i, fn_base)
         }
     }
     put_u64(mut buf, list.len(c.tys))
@@ -816,16 +633,14 @@ fn checkpoint_round(
     }
     let g = view c.generic.instances
     put_u64(mut buf, list.len(g.rows))
-    input.tys = list.len(c.tys)
-    input.instances = list.len(g.rows)
     for row in g.rows {
         put_u8(mut buf, row.kind)
         if row.kind == GENERIC_FUNCTION {
-            put_fn_identity(r.next, mut buf, int.widen(row.template), fn_base)
+            put_fn_identity(cp, mut buf, int.widen(row.template), fn_base)
             if row.index == NONE {
                 put_u32(mut buf, NONE)
             } else {
-                put_fn_identity(r.next, mut buf, int.widen(row.index), fn_base)
+                put_fn_identity(cp, mut buf, int.widen(row.index), fn_base)
             }
         } else {
             put_u32(mut buf, row.template)
@@ -837,204 +652,7 @@ fn checkpoint_round(
     for arg in g.args {
         put_u32(mut buf, arg)
     }
-    let _ = list.len(settled)
-    input.key = digest_bytes(buf)
-    input.identity = r.identity
-    input.old_fn_base = r.old_fn_base
-    input.new_fn_base = r.new_fn_base
-    input.old_to_new = ir.dup(r.old_to_new)
-    input.new_to_old = ir.dup(r.new_to_old)
-    r.moves_checked = false
-    let n = list.len(r.next.rounds)
-    if n < list.len(r.previous.rounds) && r.previous.rounds[n].key == input.key {
-        r.moves_checked = ir.map_contains(r.previous.moves, n)
-        input.prev = Some(replace(mut r.previous.rounds[n], empty_round()))
-    }
-    input.limit = (CHECKPOINT_BYTES - r.bytes) / workers
-    take input
-}
-
-fn end_checkpoint_round(mut r: Recording, key: Digest, take rows: List[Bytes]) {
-    if !r.enabled {
-        return
-    }
-    let mut max_n = list.len(r.next.bodies)
-    let mut total_blob = 0u64
-    for data in view rows {
-        let mut pos = 0u64
-        let mut ok = true
-        while pos < list.len(data) {
-            let idx: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
-            let size: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
-            let _ = par_rd_u8(data, mut pos, mut ok)
-            if !ok || pos + size > list.len(data) {
-                r.enabled = false
-                r.next = no_checkpoint()
-                return
-            }
-            if idx + 1 > max_n {
-                max_n = idx + 1
-            }
-            total_blob += size
-            pos += size
-        }
-    }
-    let overhead = 48 + max_n * 13 + total_blob
-    r.bytes += overhead
-    if r.bytes >= CHECKPOINT_BYTES {
-        r.enabled = false
-        r.next = no_checkpoint()
-        return
-    }
-    let mut flags: Bytes = []
-    ir.fill(mut flags, max_n, 0u8)
-    let mut offsets: List[u64] = []
-    ir.fill(mut offsets, max_n, 0u64)
-    let mut lengths: List[u32] = []
-    ir.fill(mut lengths, max_n, 0u32)
-    let mut blob: Bytes = list.with_capacity(total_blob)
-    for data in view rows {
-        let mut pos = 0u64
-        let mut ok = true
-        while pos < list.len(data) {
-            let idx: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
-            let size: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
-            let tag = par_rd_u8(data, mut pos, mut ok)
-            flags[idx] = tag
-            if tag == 2u8 && size > 0 {
-                offsets[idx] = list.len(blob)
-                lengths[idx] = ir.narrow(size)
-                ir.extend(mut blob, ir.slice_list(data, pos, pos + size))
-            }
-            pos += size
-        }
-    }
-    ir.push(
-        mut r.next.rounds,
-        RoundData(
-            key: key,
-            flags: take flags,
-            offsets: take offsets,
-            lengths: take lengths,
-            blob: take blob,
-        ),
-    )
-}
-
-fn tuple_node(m: source.syntax.Module, id: u32) -> bool {
-    match source.syntax.expr(m, source.syntax.ExprId(index: id)) {
-        Tuple(..) => true,
-        _ => false,
-    }
-}
-
-fn prev_fn_slot(r: Recording, i: u64) -> Option[u64] {
-    if i < list.len(r.new_to_old) {
-        let old = r.new_to_old[i]
-        if old != NONE {
-            return Some(int.widen(old))
-        }
-        return None
-    }
-    if i >= r.new_fn_base {
-        return Some(r.old_fn_base + (i - r.new_fn_base))
-    }
-    None
-}
-
-// A body can need fresh type discovery and still have the same move
-// obligations. Only a completed move pass on this ordered instance table
-// certifies them. Never reuse a provisional round's absence of errors.
-fn replay_moves(m: source.syntax.Module, mut c: Ctx, r: Recording, mut skip: List[bool]) {
-    if !r.enabled || !r.moves_checked || list.is_empty(r.next.rounds) {
-        return
-    }
-    let Some(views) = map.get(r.previous.moves, list.len(r.next.rounds) - 1) else {
-        return
-    }
-    for i in 0u64 .. list.len(skip) {
-        if i < list.len(r.changed) && r.changed[i] {
-            continue
-        }
-        let Some(old_i) = prev_fn_slot(r, i) else {
-            continue
-        }
-        if let Some(slots) = map.get(views, old_i) {
-            let nodes = checkpoint_nodes(m, i)
-            let mut valid = true
-            for slot in slots {
-                let j: u64 = int.widen(slot)
-                if j >= list.len(nodes.exprs) || !tuple_node(m, nodes.exprs[j]) {
-                    valid = false
-                    break
-                }
-            }
-            if !valid {
-                continue
-            }
-            for slot in slots {
-                c.kind[int.widen(nodes.exprs[int.widen(slot)])] = VIEW_BINDING
-            }
-        }
-        skip[i] = true
-    }
-}
-
-// Type columns are saved before the move walk marks tuple subjects as borrowed.
-// Keep those decisions with the move proof, relative to each body's traversal:
-// an edit in an earlier function can renumber every expression.
-fn save_moves(m: source.syntax.Module, c: Ctx, mut r: Recording, skip: List[bool]) {
-    if !r.enabled || list.is_empty(r.next.rounds) {
-        return
-    }
-    let round = list.len(r.next.rounds) - 1
-    let mut views: Map[u64, List[u32]] = map.new()
-    r.bytes += 16
-    for i in 0u64 .. list.len(m.functions) {
-        let f = m.functions[i]
-        if f.generics.len > 0 && !f.codec_value || signature_only(f) {
-            continue
-        }
-        let mut slots: List[u32] = []
-        if skip[i] {
-            let Some(previous) = map.get(r.previous.moves, round) else {
-                continue
-            }
-            let Some(old_i) = prev_fn_slot(r, i) else {
-                continue
-            }
-            let Some(saved) = map.get(previous, old_i) else {
-                continue
-            }
-            slots = ir.dup(saved)
-        } else {
-            let nodes = checkpoint_nodes(m, i)
-            for j in 0u64 .. list.len(nodes.exprs) {
-                let e = nodes.exprs[j]
-                if c.kind[int.widen(e)] == VIEW_BINDING && tuple_node(m, e) {
-                    ir.push(mut slots, ir.narrow(j))
-                }
-            }
-        }
-        if !list.is_empty(slots) {
-            r.bytes += 16 + 4 * list.len(slots)
-            ir.map_insert(mut views, i, take slots)
-        }
-    }
-    if r.bytes >= CHECKPOINT_BYTES {
-        r.enabled = false
-        r.next = no_checkpoint()
-        return
-    }
-    ir.map_insert(mut r.next.moves, round, take views)
-}
-
-type Strand {
-    saved: Bytes
-}
-
-fn strand() -> Strand {
-    Strand(saved: [])
+    digest_bytes(buf)
 }
 
 fn checkpoint_nodes(m: source.syntax.Module, i: u64) -> BodyNodes {
@@ -1060,422 +678,6 @@ fn written_nodes(m: source.syntax.Module, body: source.syntax.ExprId) -> BodyNod
     )
     walk_expr_nodes(m, mut nodes, body)
     take nodes
-}
-
-fn save_slot(mut data: Bytes, id: u32, base: u64) -> Option[()] {
-    if id != NONE && int.widen(id) < base {
-        return None
-    }
-    put_u32(
-        mut data,
-        if id == NONE {
-            NONE
-        } else {
-            ir.narrow(int.widen(id) - base)
-        },
-    )
-    Some(())
-}
-
-fn load_slot(data: Bytes, mut pos: u64, base: u64, mut ok: bool) -> u32 {
-    let x = par_rd_u32(data, mut pos, mut ok)
-    if x == NONE {
-        NONE
-    } else {
-        ir.narrow(base + int.widen(x))
-    }
-}
-
-fn save_columns(
-    m: source.syntax.Module,
-    c: Ctx,
-    i: u64,
-    base: u64,
-    mut data: Bytes,
-    room: u64,
-) -> Option[()] {
-    let nodes = checkpoint_nodes(m, i)
-    let max = 4
-        + 7 * (list.len(c.local_ty) - base)
-        + 18 * list.len(nodes.exprs)
-        + 25 * list.len(nodes.pats)
-        + 4 * (list.len(nodes.stmts) + list.len(nodes.args) + list.len(nodes.pat_fields))
-    if list.len(data) + max > room {
-        return None
-    }
-    put_u32(mut data, ir.narrow(list.len(c.local_ty) - base))
-    for j in base .. list.len(c.local_ty) {
-        put_u32(mut data, c.local_ty[j])
-        put_bool(mut data, c.local_mut[j])
-        put_bool(mut data, c.local_view[j])
-        put_bool(mut data, ir.map_contains(c.view_literals, ir.narrow(j)))
-    }
-    for e in nodes.exprs {
-        let j: u64 = int.widen(e)
-        let k = c.kind[j]
-        let t = c.target[j]
-        let mut mask = if c.constant[j] {
-            1u8
-        } else {
-            0u8
-        }
-        if t != NONE {
-            mask = mask | 2u8
-        }
-        if c.bits[j] != 0 {
-            mask = mask | 4u8
-        }
-        if t != NONE && is_local_expr(m, e, k, t) {
-            mask = mask | 8u8
-        }
-        put_u8(mut data, mask)
-        put_u8(mut data, k)
-        put_u32(mut data, c.types[j])
-        if t != NONE {
-            save_slot(
-                mut data,
-                t,
-                if mask & 8u8 != 0 {
-                    base
-                } else {
-                    0u64
-                },
-            )?
-        }
-        if c.bits[j] != 0 {
-            put_u64(mut data, c.bits[j])
-        }
-    }
-    for s in nodes.stmts {
-        save_slot(mut data, c.binds[int.widen(s)], base)?
-    }
-    for p in nodes.pats {
-        let j: u64 = int.widen(p)
-        put_u32(mut data, c.pat_ty[j])
-        put_u8(mut data, c.pat_kind[j])
-        save_slot(
-            mut data,
-            c.pat_target[j],
-            if c.pat_kind[j] == patterns.P_BIND {
-                base
-            } else {
-                0u64
-            },
-        )?
-        put_u64(mut data, c.pat_bits[j])
-        put_u64(mut data, c.pat_high[j])
-    }
-    for f in nodes.pat_fields {
-        put_u32(mut data, c.pat_field[int.widen(f)])
-    }
-    for a in nodes.args {
-        put_u32(mut data, c.arg_field[int.widen(a)])
-    }
-    Some(())
-}
-
-fn remap_fn_target(t: u32, old_base: u64, new_base: u64, old_to_new: List[u32]) -> Option[u32] {
-    if t == NONE {
-        return Some(NONE)
-    }
-    let idx: u64 = int.widen(t)
-    if idx < old_base {
-        if idx < list.len(old_to_new) {
-            let mapped = old_to_new[idx]
-            if mapped != NONE {
-                return Some(mapped)
-            }
-        }
-        return None
-    }
-    Some(ir.narrow(new_base + (idx - old_base)))
-}
-
-// Check the entire frame and every remapped function target before committing
-// even the first local.
-fn framed_columns(
-    nodes: BodyNodes,
-    data: Bytes,
-    start: u64,
-    end: u64,
-    identity: bool,
-    old_base: u64,
-    new_base: u64,
-    old_to_new: List[u32],
-) -> bool {
-    if start + 4 > end || end > list.len(data) {
-        return false
-    }
-    let count: u64 = int.widen(ir.word_le::[u32](data, start))
-    let mut at = start + 4 + 7 * count
-    for _ in nodes.exprs {
-        if at + 6 > end {
-            return false
-        }
-        let mask = data[at]
-        let k = data[at + 1]
-        at += 6
-        if mask & 2u8 != 0 {
-            if at + 4 > end {
-                return false
-            }
-            if !identity && (mask & 8u8) == 0 && (k == FUNCTION || k == FUNCTION_VALUE) {
-                let raw: u32 = ir.word_le(data, at)
-                if option.is_none(remap_fn_target(raw, old_base, new_base, old_to_new)) {
-                    return false
-                }
-            }
-            at += 4
-        }
-        if mask & 4u8 != 0 {
-            at += 8
-        }
-    }
-    at
-        + 25 * list.len(nodes.pats)
-        + 4 * (list.len(nodes.stmts) + list.len(nodes.args) + list.len(nodes.pat_fields))
-        == end
-}
-
-fn load_columns(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    i: u64,
-    data: Bytes,
-    mut pos: u64,
-    mut ok: bool,
-    end: u64,
-    identity: bool,
-    old_base: u64,
-    new_base: u64,
-    old_to_new: List[u32],
-) {
-    let nodes = checkpoint_nodes(m, i)
-    if !framed_columns(nodes, data, pos, end, identity, old_base, new_base, old_to_new) {
-        ok = false
-        return
-    }
-    let base = list.len(c.local_ty)
-    let n: u64 = int.widen(par_rd_u32(data, mut pos, mut ok))
-    for j in base .. base + n {
-        ir.push(mut c.local_ty, par_rd_u32(data, mut pos, mut ok))
-        ir.push(mut c.local_mut, par_rd_bool(data, mut pos, mut ok))
-        ir.push(mut c.local_view, par_rd_bool(data, mut pos, mut ok))
-        if par_rd_bool(data, mut pos, mut ok) {
-            ir.map_insert(mut c.view_literals, ir.narrow(j), true)
-        }
-    }
-    for e in nodes.exprs {
-        let j: u64 = int.widen(e)
-        let mask = par_rd_u8(data, mut pos, mut ok)
-        let k = par_rd_u8(data, mut pos, mut ok)
-        c.kind[j] = k
-        c.types[j] = par_rd_u32(data, mut pos, mut ok)
-        c.constant[j] = mask & 1u8 != 0
-        if mask & 2u8 != 0 {
-            let raw = load_slot(
-                data,
-                mut pos,
-                if mask & 8u8 != 0 {
-                    base
-                } else {
-                    0u64
-                },
-                mut ok,
-            )
-            c.target[
-                j
-            ] = if !identity && (mask & 8u8) == 0 && (k == FUNCTION || k == FUNCTION_VALUE) {
-                match remap_fn_target(raw, old_base, new_base, old_to_new) {
-                    Some(mapped) => mapped,
-                    None => {
-                        ok = false
-                        NONE
-                    }
-                }
-            } else {
-                raw
-            }
-        }
-        if mask & 4u8 != 0 {
-            c.bits[j] = par_rd_u64(data, mut pos, mut ok)
-        }
-    }
-    for s in nodes.stmts {
-        c.binds[int.widen(s)] = load_slot(data, mut pos, base, mut ok)
-    }
-    for p in nodes.pats {
-        let j: u64 = int.widen(p)
-        c.pat_ty[j] = par_rd_u32(data, mut pos, mut ok)
-        c.pat_kind[j] = par_rd_u8(data, mut pos, mut ok)
-        c.pat_target[j] = load_slot(
-            data,
-            mut pos,
-            if c.pat_kind[j] == patterns.P_BIND {
-                base
-            } else {
-                0u64
-            },
-            mut ok,
-        )
-        c.pat_bits[j] = par_rd_u64(data, mut pos, mut ok)
-        c.pat_high[j] = par_rd_u64(data, mut pos, mut ok)
-    }
-    for f in nodes.pat_fields {
-        c.pat_field[int.widen(f)] = par_rd_u32(data, mut pos, mut ok)
-    }
-    for a in nodes.args {
-        c.arg_field[int.widen(a)] = par_rd_u32(data, mut pos, mut ok)
-    }
-}
-
-fn input_prev_slot(input: RoundInput, i: u64) -> Option[u64] {
-    if i < list.len(input.new_to_old) {
-        let old = input.new_to_old[i]
-        if old != NONE {
-            return Some(int.widen(old))
-        }
-        return None
-    }
-    if i >= input.new_fn_base {
-        return Some(input.old_fn_base + (i - input.new_fn_base))
-    }
-    None
-}
-
-fn inspect_saved(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    i: u64,
-    entry: Option[u32],
-    complete: bool,
-    input: RoundInput,
-    changed: List[bool],
-    mut out: Strand,
-) -> Result[(bool, bool), Refusal] {
-    if list.len(out.saved) + 9 > input.limit {
-        return Ok((inspect_body(m, mut c, i, entry)?, false))
-    }
-    let columns = complete && !requested(c)
-    if let Some(rd) = view input.prev && (i >= list.len(changed) || !changed[i]) {
-        if let Some(old_i) = input_prev_slot(input, i) {
-            if old_i < list.len(rd.flags) {
-                let tag = rd.flags[old_i]
-                if (tag == 1u8 || tag == 2u8) && (tag == 2u8 || !columns) {
-                    let base = list.len(c.local_ty)
-                    let mut ok = true
-                    let off = rd.offsets[old_i]
-                    let size: u64 = int.widen(rd.lengths[old_i])
-                    let end = off + size
-                    if columns {
-                        let mut pos = off
-                        load_columns(
-                            m,
-                            mut c,
-                            i,
-                            rd.blob,
-                            mut pos,
-                            mut ok,
-                            end,
-                            input.identity,
-                            input.old_fn_base,
-                            input.new_fn_base,
-                            input.old_to_new,
-                        )
-                        if pos != end {
-                            ok = false
-                        }
-                    }
-                    if ok {
-                        put_u32(mut out.saved, ir.narrow(i))
-                        let size_at = list.len(out.saved)
-                        put_u32(mut out.saved, 0)
-                        put_u8(mut out.saved, tag)
-                        if columns && tag == 2u8 {
-                            if input.identity {
-                                if list.len(out.saved) + size <= input.limit {
-                                    ir.extend(mut out.saved, ir.slice_list(rd.blob, off, end))
-                                    patch_u32_le(mut out.saved, size_at, size)
-                                } else {
-                                    out.saved[size_at + 4] = 0u8
-                                }
-                            } else if let Some(
-                                (),
-                            ) = save_columns(m, c, i, base, mut out.saved, input.limit) {
-                                patch_u32_le(
-                                    mut out.saved,
-                                    size_at,
-                                    list.len(out.saved) - size_at - 5,
-                                )
-                            } else {
-                                ir.truncate(mut out.saved, size_at + 5)
-                                out.saved[size_at + 4] = 0u8
-                            }
-                        }
-                        return Ok((true, true))
-                    }
-                }
-            }
-        }
-    }
-    let before = (
-        list.len(c.literals.uses),
-        list.len(c.lifted),
-        list.len(c.called),
-        map.len(c.formats),
-    )
-    let base = list.len(c.local_ty)
-    c.tracing = true
-    let (good, facts) = inspect_alone(m, mut c, i, entry)?
-    c.tracing = false
-    let after = (
-        list.len(c.literals.uses),
-        list.len(c.lifted),
-        list.len(c.called),
-        map.len(c.formats),
-    )
-    // A type or instance row past the round's start belongs to whichever body
-    // named it first, and the next revision may edit that body.
-    let mut named = true
-    for x in replace(mut c.trace, ir.empty_list()) {
-        let row: u64 = int.widen(x & (TRACED_REQUEST - 1))
-        named = named
-            && row
-                < if x & TRACED_REQUEST == 0 {
-                    input.tys
-                } else {
-                    input.instances
-                }
-    }
-    let reusable = good
-        && !c.generic.pending
-        && named
-        && before == after
-        && facts.prelude_resource == NONE
-        && !facts.program_box
-        && (!columns || i < c.generic.functions && !m.functions[i].codec_value)
-    put_u32(mut out.saved, ir.narrow(i))
-    let size_at = list.len(out.saved)
-    put_u32(mut out.saved, 0)
-    put_u8(
-        mut out.saved,
-        if !reusable {
-            0u8
-        } else if columns {
-            2u8
-        } else {
-            1u8
-        },
-    )
-    if reusable && columns {
-        if let Some(()) = save_columns(m, c, i, base, mut out.saved, input.limit) {
-            patch_u32_le(mut out.saved, size_at, list.len(out.saved) - size_at - 5)
-        } else {
-            ir.truncate(mut out.saved, size_at + 5)
-            out.saved[size_at + 4] = 0u8
-        }
-    }
-    Ok((good, false))
 }
 
 type OwnFacts {
@@ -1608,7 +810,7 @@ fn run_refusals(
 // evaluated values produced after the round began. A private function is left to the
 // bodies that name it, so adding one keeps every other body's key.
 pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] {
-    if list.is_empty(rows.rounds)
+    if list.is_empty(rows.proofs)
         || c.test_entry
         || c.observe_laws
         || c.prof_markers
@@ -1620,7 +822,7 @@ pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] 
     }
     let mut buf: Bytes = []
     put_digest(mut buf, rows.surface_context)
-    put_digest(mut buf, rows.rounds[list.len(rows.rounds) - 1].key)
+    put_digest(mut buf, rows.round)
     put_function(mut buf, c.names, option.unwrap_or(c.entry, NONE))
     put_u64(mut buf, option.unwrap_or(c.root_limit, 67108864u64))
     put_bool(mut buf, c.served.streams)

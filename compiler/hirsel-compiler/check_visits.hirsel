@@ -1,0 +1,320 @@
+// A body's requests for generic copies follow from what it depends on and from which copies
+// exist when it is visited. Copies are numbered in request order, so a saved body asks again
+// only what a check of it would ask in the same round.
+
+// An asked instance row with this bit had no copy yet.
+const AWAITED: u32 = 0x80000000u32
+
+// Where an awaited copy was asked for. A refusal can point there, so the site follows its
+// declaration when an edit moves it.
+pub type SavedSite: codec =
+    NoSite
+    | BodySite(u32)
+    | DeclaredSite(kind: u8, name: String, off: u32, text: String)
+
+pub type SavedAsk: codec {
+    req: u32,
+    site: SavedSite,
+    made: bool
+}
+
+// Every declaration by its name token, for the declaration that holds a site. An instance
+// shares its template's token and sorts after it.
+fn declaration_order(m: source.syntax.Module) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        note_declaration(mut out, m.functions[i].name, source.syntax.FUNCTION_NAME, i)
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        note_declaration(mut out, m.constants[i].name, source.syntax.CONSTANT_NAME, i)
+    }
+    for i in 0u64 .. list.len(m.records) {
+        note_declaration(mut out, m.records[i].name, source.syntax.RECORD_NAME, i)
+    }
+    for i in 0u64 .. list.len(m.sums) {
+        note_declaration(mut out, m.sums[i].name, source.syntax.SUM_NAME, i)
+    }
+    for i in 0u64 .. list.len(m.aliases) {
+        note_declaration(mut out, m.aliases[i].name, source.syntax.ALIAS_NAME, i)
+    }
+    list.sort(mut out, order.compare)
+    take out
+}
+
+fn note_declaration(mut out: List[u64], name: u32, kind: u8, row: u64) {
+    ir.push(mut out, (int.widen::[u32, u64](name) << 32) | (row << 3) | int.widen::[u8, u64](kind))
+}
+
+fn save_site(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    declared: List[u64],
+    body: u64,
+    first_token: u32,
+    at: u32,
+) -> Option[SavedSite] {
+    if at == source.syntax.NO_TOKEN {
+        return Some(NoSite)
+    }
+    let want: u64 = int.widen(at)
+    let mut low = 0u64
+    let mut high = list.len(declared)
+    while low < high {
+        let mid = low + (high - low) / 2
+        if declared[mid] >> 32 <= want {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    if low == 0 {
+        return None
+    }
+    let mut at_row = low - 1
+    while at_row > 0 && declared[at_row - 1] >> 32 == declared[at_row] >> 32 {
+        at_row -= 1
+    }
+    let name: u32 = ir.narrow(declared[at_row] >> 32)
+    let kind: u8 = int.truncate(declared[at_row] & 7)
+    let row = (declared[at_row] & 0xffffffffu64) >> 3
+    if at >= first_token && kind == source.syntax.FUNCTION_NAME && name == m.functions[body].name {
+        return Some(BodySite(at - first_token))
+    }
+    let owner = if kind == source.syntax.FUNCTION_NAME {
+        ir.dup(idx.fn_names[row])
+    } else if kind == source.syntax.CONSTANT_NAME {
+        ir.dup(idx.const_names[row])
+    } else if kind == source.syntax.RECORD_NAME {
+        ir.dup(idx.rec_names[row])
+    } else if kind == source.syntax.SUM_NAME {
+        ir.dup(idx.sum_names[row])
+    } else {
+        qualified_name(m, idx.owners, m.aliases[row].unit, name)
+    }
+    Some(DeclaredSite(kind: kind, name: take owner, off: at - name, text: token_text(m, at)))
+}
+
+fn restore_site(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    first_token: u32,
+    site: SavedSite,
+) -> Option[u32] {
+    match site {
+        NoSite => Some(source.syntax.NO_TOKEN),
+        BodySite(off) => Some(first_token + off),
+        DeclaredSite(kind: kind, name: name, off: off, text: text) => {
+            let token = if kind == source.syntax.FUNCTION_NAME {
+                m.functions[int.widen(name_index(idx.fn_by_name, name)?)].name
+            } else if kind == source.syntax.CONSTANT_NAME {
+                m.constants[int.widen(name_index(idx.const_by_name, name)?)].name
+            } else if kind == source.syntax.RECORD_NAME {
+                m.records[int.widen(name_index(idx.rec_by_name, name)?)].name
+            } else if kind == source.syntax.SUM_NAME {
+                m.sums[int.widen(name_index(idx.sum_by_name, name)?)].name
+            } else {
+                m.aliases[int.widen(name_index(idx.alias_by_name, name)?)].name
+            }
+            let at = token + off
+            if int.widen::[u32, u64](at) < list.len(m.tokens) && token_text(m, at) == text {
+                Some(at)
+            } else {
+                None
+            }
+        },
+    }
+}
+
+fn note_asked(mut c: Ctx, row: u32, at: u32) {
+    if c.tracing {
+        ir.push(mut c.asked, (row, at))
+    }
+}
+
+// Keep what body `i` asked in this visit. A visit that repeats the last one adds nothing.
+fn end_visit(mut c: Ctx, mut work: LookupWork, i: u64) {
+    let asked = replace(mut c.asked, ir.empty_list())
+    if list.is_empty(asked) {
+        return
+    }
+    while list.len(work.visits) <= i {
+        ir.push(mut work.visits, ir.empty_list())
+    }
+    let n = list.len(work.visits[i])
+    if n == 0 || work.visits[i][n - 1] != asked {
+        ir.push(mut work.visits[i], take asked)
+    }
+}
+
+fn mark_revisited(mut work: LookupWork, i: u64) {
+    while list.len(work.revisited) <= i {
+        ir.push(mut work.revisited, false)
+    }
+    work.revisited[i] = true
+}
+
+// A body checked in an earlier round asked something its saved visits lack.
+fn was_revisited(work: LookupWork, i: u64) -> bool {
+    i < list.len(work.revisited) && work.revisited[i]
+}
+
+fn save_visits(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    mut ts: TypeSaver,
+    mut reqs: List[SavedGenericReq],
+    mut seen: Map[u64, u32],
+    declared: List[u64],
+    body: u64,
+    first_token: u32,
+    visits: List[List[(u32, u32)]],
+) -> Option[List[List[SavedAsk]]] {
+    let mut out: List[List[SavedAsk]] = ir.empty_list()
+    for visit in visits {
+        let mut rows: Map[u32, bool] = map.new()
+        let mut saved: List[SavedAsk] = ir.empty_list()
+        for (tagged, at) in visit {
+            let made = tagged & AWAITED == 0
+            let row = tagged & (AWAITED - 1)
+            if ir.map_get(rows, row) != None {
+                continue
+            }
+            ir.map_insert(mut rows, row, true)
+            let x = c.generic.instances.rows[int.widen(row)]
+            let req = note_generic_instance(m, c, idx, mut ts, mut reqs, mut seen, x.kind, x.index)?
+            ir.push(
+                mut saved,
+                SavedAsk(
+                    req: req,
+                    site: if made {
+                        NoSite
+                    } else {
+                        save_site(m, idx, declared, body, first_token, at)?
+                    },
+                    made: made,
+                ),
+            )
+        }
+        ir.push(mut out, take saved)
+    }
+    Some(take out)
+}
+
+// Whether `template` at `args` has a copy, without requesting one.
+fn has_copy(g: Instances, kind: u8, template: u32, args: List[u32]) -> bool {
+    let cap = list.len(g.slots)
+    if cap == 0 {
+        return false
+    }
+    let mask = cap - 1
+    let h: u64 = int.widen(instance_hash(kind, template, args, 0, list.len(args)))
+    let mut pos = h & mask
+    while g.slots[pos] != 0 {
+        let row: u64 = int.widen(g.slots[pos] - 1)
+        if same_instance(g, row, kind, template, args) {
+            return g.rows[row].index != NONE
+        }
+        pos = (pos + 1) & mask
+    }
+    false
+}
+
+// Ask what `cached` asked when the same copies existed: `Some` says whether every copy it
+// needs has been made. `None` when no saved visit fits, so the body must be checked.
+fn replay_visit(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    first_token: u32,
+    remapped: List[u32],
+    cached: CachedBody,
+) -> Result[Option[bool], Refusal] {
+    if list.is_empty(cached.visits) {
+        return Ok(Some(true))
+    }
+    let mut wanted: List[
+        Option[(u32, List[u32])],
+    ] = list.with_capacity(list.len(cached.generic_reqs))
+    for req in cached.generic_reqs {
+        let mut args: List[u32] = ir.empty_list()
+        for a in req.args {
+            ir.push(mut args, remap_saved_type(remapped, a))
+        }
+        let template = if req.kind == GENERIC_FUNCTION {
+            name_index(idx.fn_by_name, req.template)
+        } else if req.kind == GENERIC_RECORD {
+            name_index(idx.rec_by_name, req.template)
+        } else {
+            name_index(idx.sum_by_name, req.template)
+        }
+        ir.push(
+            mut wanted,
+            match template {
+                Some(t) if !list.contains(args, NONE) => Some((t, take args)),
+                _ => None,
+            },
+        )
+    }
+    for visit in cached.visits {
+        let mut fits = true
+        let mut ready = true
+        let mut sites: List[u32] = list.with_capacity(list.len(visit))
+        for ask in visit {
+            let k: u64 = int.widen(ask.req)
+            ready = ready && ask.made
+            fits = fits
+                && match view wanted[k] {
+                    Some((t, args)) => {
+                        has_copy(c.generic.instances, cached.generic_reqs[k].kind, t, args)
+                            == ask.made
+                    }
+                    None => false,
+                }
+            if let Some(at) = restore_site(m, idx, first_token, ask.site) {
+                ir.push(mut sites, at)
+            } else {
+                fits = false
+            }
+        }
+        if !fits {
+            continue
+        }
+        for j in 0u64 .. list.len(visit) {
+            let k: u64 = int.widen(visit[j].req)
+            if let Some((t, args)) = view wanted[k] {
+                let _ = instance_of(m, mut c, cached.generic_reqs[k].kind, t, args, sites[j])?
+            }
+        }
+        return Ok(Some(ready))
+    }
+    Ok(None)
+}
+
+// Replay body `i` as a visit of its own, so any copy it requests names it as the parent.
+fn replay_visited(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    nodes: BodyNodes,
+    cached: CachedBody,
+    base: u64,
+    i: u64,
+    mut work: LookupWork,
+) -> Result[bool, Refusal] {
+    if was_revisited(work, i) {
+        return Ok(false)
+    }
+    enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+    c.tracing = true
+    let reused = replay_body(m, mut c, mut idx, nodes, cached, base)?
+    c.tracing = false
+    leave_items(mut c)
+    ir.clear(mut c.trace)
+    if reused {
+        end_visit(mut c, mut work, i)
+    } else {
+        ir.clear(mut c.asked)
+    }
+    Ok(reused)
+}
