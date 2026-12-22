@@ -1,0 +1,442 @@
+// Release of a type that owns itself through a heap block. The walk keeps no stack: the
+// slot that held a child keeps the link back to its parent until the child is freed. A
+// block whose recursive slots are all zero goes to the ordinary release, which finds
+// nothing left to follow.
+const RELEASE_WALK: u8 = 63
+
+// A link is the parent's address above its type's place in the group. It is never zero, so
+// the first live slot of a parent is the one the walk went down.
+const LINK_BITS: u64 = 12
+
+const ROOT_LINK: u64 = 1
+
+// A recursive child in the inline words of a node, live only while each sum on the way to
+// it has the given tag.
+type OwnedSlot {
+    tests: List[(u64, u32)],
+    at: u64,
+    ty: u32
+}
+
+type Payload {
+    slots: List[OwnedSlot],
+    // Whether anything besides the slots needs a release.
+    rest: bool,
+    // Whether a release can run user code or fail. Such a type keeps declaration order.
+    fails: bool
+}
+
+type Shape = Node(u32) | Rows(u32) | Entries(k: u32, v: u32)
+
+fn position(xs: List[u32], x: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(xs) {
+        if xs[i] == x {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn owns_block(c: check.Checked, t: u32) -> bool {
+    match owned_shape(c, t) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+// The heap block a value of type `t` owns alone. A shared handle never recurs, since its
+// payload must be shareable.
+fn owned_shape(c: check.Checked, t: u32) -> Option[Shape] {
+    if int.widen(t) < types.FIRST_COMPOSITE || types.static_buffer(c.tys, t) {
+        return None
+    }
+    match c.tys[int.widen(t)] {
+        types.BoxOf(p) | types.CellOf(p) => return Some(Node(p)),
+        _ => {},
+    }
+    if let Some((k, v)) = types.map_parts(c.tys, t) {
+        return Some(Entries(k: k, v: v))
+    }
+    match list_element(c, t) {
+        Some(el) => Some(Rows(el)),
+        None => None,
+    }
+}
+
+fn shape_parts(m: source.syntax.Module, c: check.Checked, s: Shape) -> List[(u32, u64)] {
+    match s {
+        Node(p) => [(p, 0)],
+        Rows(el) => [(el, 0)],
+        Entries(k: k, v: v) => [(k, 0), (v, words(m, c, k))],
+    }
+}
+
+fn payload_slots(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    at: u64,
+    tests: List[(u64, u32)],
+    group: Option[List[u32]],
+    mut out: Payload,
+) {
+    if !needs_drop(m, c, mut l, t) {
+        return
+    }
+    if owns_block(c, t) {
+        let chosen = match view group {
+            Some(g) => position(g, t) != None,
+            None => true,
+        }
+        if chosen {
+            list.push(mut out.slots, OwnedSlot(tests: ir.dup(tests), at: at, ty: t))
+        } else {
+            out.rest = true
+        }
+        return
+    }
+    if types.is_held(t) || resource_of(m, c, t) != None {
+        out.fails = true
+        out.rest = true
+        return
+    }
+    if let Some((el, n)) = types.inline_parts(c.tys, t) {
+        for i in 0u64 .. n {
+            payload_slots(m, c, mut l, el, at + i * words(m, c, el), tests, group, mut out)
+        }
+        return
+    }
+    let product = types.is_product(c.tys, t)
+    let tags = if product {
+        1u32
+    } else {
+        types.tags(m, c.tys, t)
+    }
+    if tags == 0 {
+        out.fails = out.fails || t != types.STRING && !types.static_buffer(c.tys, t)
+        out.rest = true
+        return
+    }
+    for tag in 0u32 .. tags {
+        let mut under = ir.dup(tests)
+        let mut from = at
+        if !product {
+            list.push(mut under, (at, tag))
+            from += 1
+        }
+        let fields = types.payload(m, c.tys, c.field_ty, t, tag)
+        let lent = reader_fields(m, c, t, tag)
+        for i in 0u64 .. list.len(fields) {
+            let kept = match lent {
+                Some(r) => !borrowed_slot(m, c, check.low(r) + i),
+                None => true,
+            }
+            if kept {
+                payload_slots(m, c, mut l, fields[i], from, under, group, mut out)
+            }
+            from += words(m, c, fields[i])
+        }
+    }
+}
+
+fn block_payload(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    s: Shape,
+    group: Option[List[u32]],
+) -> Payload {
+    let mut out = Payload(slots: list.new(), rest: false, fails: false)
+    for (t, at) in shape_parts(m, c, s) {
+        payload_slots(m, c, mut l, t, at, [], group, mut out)
+    }
+    out
+}
+
+// The owners that both hold and are held by `root`, in type order, or none when `root`
+// cannot hold itself or a release on the way can fail.
+fn release_group(m: source.syntax.Module, c: check.Checked, mut l: Lower, root: u32) -> List[u32] {
+    let mut found: List[u32] = [root]
+    let mut edges: List[(u32, u32)] = list.new()
+    let mut next = 0u64
+    while next < list.len(found) {
+        let t = found[next]
+        next += 1
+        let Some(shape) = owned_shape(c, t) else {
+            return []
+        }
+        let part = block_payload(m, c, mut l, shape, None)
+        if part.fails {
+            return []
+        }
+        for s in part.slots {
+            list.push(mut edges, (s.ty, t))
+            if position(found, s.ty) == None {
+                list.push(mut found, s.ty)
+            }
+        }
+    }
+    // Every type found is held by `root`. Keep those that hold it.
+    let mut group: List[u32] = list.new()
+    let mut holders: List[u32] = [root]
+    next = 0
+    while next < list.len(holders) {
+        let child = holders[next]
+        next += 1
+        for (held, holder) in edges {
+            if held == child && position(group, holder) == None {
+                list.push(mut group, holder)
+                list.push(mut holders, holder)
+            }
+        }
+    }
+    if list.len(group) >= 1 << LINK_BITS {
+        return []
+    }
+    list.sort_ordered(mut group)
+    group
+}
+
+// Release the live or moved `v` of type `t` when `t` owns itself.
+fn drop_recursive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    v: ir.ValueId,
+) -> bool {
+    let group = release_group(m, c, mut l, t)
+    let Some(place) = position(group, t) else {
+        return false
+    }
+    let done = block(mut l, 0)
+    let live = block(mut l, 0)
+    let is_live = owner_live(c, mut l, t, v)
+    branch(mut l, is_live, live, done)
+    l.cur = Some(live)
+    let target = helper(mut l, RELEASE_WALK, group[0])
+    let which = constant(mut l, place)
+    let _ = call(mut l, target, [ir.ByValue(v), ir.ByValue(which)], 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+    true
+}
+
+fn owner_live(c: check.Checked, mut l: Lower, t: u32, v: ir.ValueId) -> ir.ValueId {
+    if types.map_parts(c.tys, t) != None {
+        let moved = map_moved(mut l, v)
+        let no = constant(mut l, 0)
+        return compare(mut l, ir.Eq, types.U64, moved, no)
+    }
+    let zero = constant(mut l, 0)
+    compare(mut l, ir.Ne, types.U64, v, zero)
+}
+
+// Go to `other` unless every sum around slot `s` of the node at `base` has its tag.
+fn slot_active(mut l: Lower, base: ir.ValueId, s: OwnedSlot, other: u32) {
+    for (at, tag) in s.tests {
+        let word = read_word(mut l, base, ir.narrow(at))
+        let key = constant(mut l, int.widen(tag))
+        let same = compare(mut l, ir.Eq, types.U64, word, key)
+        let yes = block(mut l, 0)
+        branch(mut l, same, yes, other)
+        l.cur = Some(yes)
+    }
+}
+
+fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
+    match s {
+        Node(_) => 0,
+        Rows(el) => element_size(m, c, el),
+        Entries(k: k, v: v) => (words(m, c, k) + words(m, c, v) + 1) * 8,
+    }
+}
+
+// The word of a block's header that counts its rows.
+fn row_count_word(s: Shape) -> u32 {
+    match s {
+        Entries(..) => 5,
+        _ => 1,
+    }
+}
+
+// The address of the payload under release and the index of its row. Rows go from the
+// last to the first, and the header counts the ones left.
+fn current_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    s: Shape,
+    node: ir.ValueId,
+    count: ir.ValueId,
+) -> (ir.ValueId, ir.ValueId) {
+    if let Node(_) = s {
+        return (node, count)
+    }
+    let unit = constant(mut l, 1)
+    let i = wrap(mut l, ir.Sub, count, unit)
+    let data = read_word(mut l, node, 0)
+    let width = constant(mut l, row_width(m, c, s))
+    let skip = wrap(mut l, ir.Mul, i, width)
+    (wrap(mut l, ir.Add, data, skip), i)
+}
+
+fn release_walk_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    root: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let group = release_group(m, c, mut l, root)
+    let entry = block(mut l, 2)
+    let visit = block(mut l, 3)
+    let back = block(mut l, 1)
+    let done = block(mut l, 0)
+    l.cur = Some(entry)
+    let given = params_of(l, entry)
+    let first = constant(mut l, ROOT_LINK)
+    jump(mut l, visit, [given[0], given[1], first])
+
+    l.cur = Some(visit)
+    let at = params_of(l, visit)
+    let (node, which, up) = (at[0], at[1], at[2])
+    for g in 0u64 .. list.len(group) {
+        let other = block(mut l, 0)
+        let here = block(mut l, 0)
+        let key = constant(mut l, g)
+        let same = compare(mut l, ir.Eq, types.U64, which, key)
+        branch(mut l, same, here, other)
+        l.cur = Some(here)
+        let Some(shape) = owned_shape(c, group[g]) else {
+            return Error("a recursive release of a value without a block")
+        }
+        let part = block_payload(m, c, mut l, shape, Some(ir.dup(group)))
+        let zero = constant(mut l, 0)
+        let mut count = zero
+        let word = row_count_word(shape)
+        let mut hollow: Option[u32] = None
+        match shape {
+            Node(_) => {},
+            _ => {
+                count = read_word(mut l, node, word)
+                let any = compare(mut l, ir.Ne, types.U64, count, zero)
+                let some = block(mut l, 0)
+                let none = block(mut l, 0)
+                branch(mut l, any, some, none)
+                l.cur = Some(none)
+                let free = match shape {
+                    Rows(_) => "free_list",
+                    _ => "free",
+                }
+                let _ = runtime1(mut l, free, node, 0, false)
+                jump1(mut l, back, up)
+                l.cur = Some(some)
+            },
+        }
+        let (base, i) = current_row(m, c, mut l, shape, node, count)
+        if let Entries(..) = shape {
+            let hash = read_word(mut l, base, ir.narrow(row_width(m, c, shape) / 8 - 1))
+            let live = row_live(mut l, hash)
+            let vacant = block(mut l, 0)
+            let occupied = block(mut l, 0)
+            branch(mut l, live, occupied, vacant)
+            l.cur = Some(occupied)
+            hollow = Some(vacant)
+        }
+        for s in part.slots {
+            let next = block(mut l, 0)
+            slot_active(mut l, base, s, next)
+            let child = read_word(mut l, base, ir.narrow(s.at))
+            let is_live = owner_live(c, mut l, s.ty, child)
+            let down = block(mut l, 0)
+            let clear = block(mut l, 0)
+            branch(mut l, is_live, down, clear)
+            l.cur = Some(clear)
+            store_word(mut l, base, ir.narrow(s.at), zero)
+            jump0(mut l, next)
+            l.cur = Some(down)
+            store_word(mut l, base, ir.narrow(s.at), up)
+            let shift = constant(mut l, LINK_BITS)
+            let high = wrap(mut l, ir.Shl, node, shift)
+            let link = wrap(mut l, ir.BitOr, high, key)
+            let Some(place) = position(group, s.ty) else {
+                return Error("a recursive slot outside its group")
+            }
+            let kind = constant(mut l, place)
+            jump(mut l, visit, [child, kind, link])
+            l.cur = Some(next)
+        }
+        if part.rest {
+            for (t, from) in shape_parts(m, c, shape) {
+                if needs_drop(m, c, mut l, t) {
+                    release_payload(m, c, mut l, t, base, from)
+                }
+            }
+        }
+        match shape {
+            Node(_) => {
+                let _ = runtime1(mut l, "free", node, 0, false)
+                jump1(mut l, back, up)
+            },
+            _ => {
+                if let Some(vacant) = hollow {
+                    jump0(mut l, vacant)
+                    l.cur = Some(vacant)
+                }
+                store_word(mut l, node, word, i)
+                jump(mut l, visit, [node, which, up])
+            },
+        }
+        l.cur = Some(other)
+    }
+    close(mut l, ir.Unreachable)
+
+    l.cur = Some(back)
+    let link = params_of(l, back)[0]
+    let shift = constant(mut l, LINK_BITS)
+    let parent = wrap(mut l, ir.Shr, link, shift)
+    let low = constant(mut l, (1 << LINK_BITS) - 1)
+    let holder = wrap(mut l, ir.BitAnd, link, low)
+    let none = constant(mut l, 0)
+    let rises = compare(mut l, ir.Ne, types.U64, parent, none)
+    let rise = block(mut l, 0)
+    branch(mut l, rises, rise, done)
+    l.cur = Some(rise)
+    for g in 0u64 .. list.len(group) {
+        let other = block(mut l, 0)
+        let here = block(mut l, 0)
+        let key = constant(mut l, g)
+        let same = compare(mut l, ir.Eq, types.U64, holder, key)
+        branch(mut l, same, here, other)
+        l.cur = Some(here)
+        let Some(shape) = owned_shape(c, group[g]) else {
+            return Error("a recursive release of a value without a block")
+        }
+        let part = block_payload(m, c, mut l, shape, Some(ir.dup(group)))
+        let count = match shape {
+            Node(_) => none,
+            _ => read_word(mut l, parent, row_count_word(shape)),
+        }
+        let (base, _) = current_row(m, c, mut l, shape, parent, count)
+        for s in part.slots {
+            let next = block(mut l, 0)
+            slot_active(mut l, base, s, next)
+            let above = read_word(mut l, base, ir.narrow(s.at))
+            let held = compare(mut l, ir.Ne, types.U64, above, none)
+            let found = block(mut l, 0)
+            branch(mut l, held, found, next)
+            l.cur = Some(found)
+            store_word(mut l, base, ir.narrow(s.at), none)
+            jump(mut l, visit, [parent, holder, above])
+            l.cur = Some(next)
+        }
+        jump0(mut l, other)
+        l.cur = Some(other)
+    }
+    close(mut l, ir.Unreachable)
+    l.cur = Some(done)
+    ret(m, c, mut l, ir.empty_list())
+    assemble(take l, mut p)
+}
