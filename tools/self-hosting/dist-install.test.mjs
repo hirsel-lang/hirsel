@@ -64,7 +64,7 @@ function release(version) {
     const commit = String(version).repeat(40)
     const source = join(work, tag)
     const fixture = join(work, 'candidate')
-    execFileSync('clang-21', ['-Wall', '-Wextra', '-Werror', '-DVERSION="1.0.' + (version === 4 ? 1 : version) + '"',
+    execFileSync('cc', ['-Wall', '-Wextra', '-Werror', '-DVERSION="1.0.' + (version === 4 ? 1 : version) + '"',
         fileURLToPath(new URL('dist-candidate.c', import.meta.url)), '-o', fixture])
     const compiler = readFileSync(fixture)
     function file(name, contents, mode = 0o600) {
@@ -395,7 +395,7 @@ int main(int argc, char **argv) {
     return strstr(line, "accepted") ? 0 : 1;
 }
 `)
-    execFileSync('clang-21', ['-Wall', '-Wextra', '-Werror', at('gh.c'), '-o', at('tools/gh')])
+    execFileSync('cc', ['-Wall', '-Wextra', '-Werror', at('gh.c'), '-o', at('tools/gh')])
     const hosted = {PATH: at('none') + ':' + at('tools'), SECRET: 'fixture'}
     refused(2, 'verify', attested, {...hosted, HIRSEL_OFFLINE: '1'})
     assert.match(refused(1, 'verify', attested, hosted).message, /GitHub lists none/)

@@ -1,6 +1,6 @@
 # Native SDK and distribution CLI
 
-Build on Linux x86-64 with the self-hosted Hirsel compiler, GNU binutils and LLVM 21.
+Build on Linux x86-64 with the self-hosted Hirsel compiler and GNU binutils.
 The [staging program](../distribution/stage/main.hirsel) reads package manifests,
 copies their declared program and test sources, and embeds the signed fixture corpus
 in the test module. The SDK and release binaries use Direct target shells and

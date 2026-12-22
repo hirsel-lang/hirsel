@@ -191,10 +191,10 @@ names a file of the removed Rust hirsel-core-rt crate, last present at
 commit 4fc651c0. The tables do not prove behavioral equivalence. The 86
 Rust-ABI hooks listed afterward still need their callers migrated.
 
-The independent [decode entry](decode_entry.c)
-also supplies `hirsel_core_data_decode`, `__hirsel_settings_bind` and the
-HDW seal, and imports `hirsel_data_decode_component`. Preserve its linkage
-and seal contract when replacing the component and the two hidden Rust entries.
+The [decode entry](../hirsel-native-host/decode.hirsel) supplies
+`hirsel_core_data_decode` and the HDW seal, and imports
+`hirsel_data_decode_component`. Its [settings](../hirsel-native-host/settings.hirsel)
+half supplies `__hirsel_settings_bind` on every target except iOS.
 
 | C function owner | Symbols |
 |---|---|

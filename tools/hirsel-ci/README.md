@@ -22,7 +22,7 @@ the CLI with `tools/compiler-cycle native` (Linux x86-64 only) and builds
 runner needs no installed toolchain. The build installs
 a read-only executable copy of the runtime builder beside the target
 directories for the Exec policy. The `fixtures` mode
-also needs Clang and LLD 21 for its Darwin launcher.
+also needs Clang for its Darwin launcher.
 
 Use trusted, protected executable images and paths containing only letters,
 digits, slash, dot, underscore, plus or hyphen. The build stages an offline

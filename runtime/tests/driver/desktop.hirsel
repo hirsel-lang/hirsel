@@ -72,31 +72,39 @@ fn abi_inventory(b: Build, darwin: bool) -> Result[List[String], String] waits {
     Ok(take required)
 }
 
+// Exported names in the sections that hold code or data, or in any section.
 fn bare_exports(
-    h: Host,
+    b: Build,
     lib: String,
     darwin: bool,
     kinds: String,
 ) -> Result[List[String], String] waits {
     let mut names: List[String] = []
-    let nm = if darwin {
-        "llvm-nm"
-    } else {
-        "nm"
+    if darwin {
+        let rows = darwin_detail(b, lib)?
+        let mut public: Map[String, bool] = map.new()
+        for name in report_rows(rows, ["define"]) {
+            map.insert(mut public, clone(name), true)
+        }
+        for row in report_rows(rows, ["in"]) {
+            let (section, tail) = option.unwrap(string.split_once(row, " "))
+            let (_, name) = option.unwrap(string.split_once(tail, " "))
+            let wanted = kinds == "" || (kinds == "T") == (section == "__TEXT,__text")
+            if wanted && map.contains(public, name) {
+                list.push(mut names, clone(option.unwrap(string.strip_prefix(name, "_"))))
+            }
+        }
+        list.sort_ordered(mut names)
+        return Ok(take names)
     }
-    for line in lines(text(h, ".", [clone(nm), "-g", "--defined-only", clone(lib)])?) {
+    for line in lines(text(b.host, ".", ["nm", "-g", "--defined-only", clone(lib)])?) {
         if string.ends_with(line, ":") {
             continue
         }
         let (_, tail) = option.unwrap(string.split_once(line, " "))
         let (kind, symbol) = option.unwrap(string.split_once(tail, " "))
         if kinds == "" || string.contains(kinds, kind) {
-            let name = if darwin {
-                clone(option.unwrap(string.strip_prefix(symbol, "_")))
-            } else {
-                clone(symbol)
-            }
-            list.push(mut names, take name)
+            list.push(mut names, clone(symbol))
         }
     }
     list.sort_ordered(mut names)
@@ -171,11 +179,9 @@ fn linux_object(b: Build, lib: String, arm: bool) -> Result[(), String] waits {
 }
 
 fn darwin_object(b: Build, lib: String) -> Result[(), String] waits {
-    let h = view b.host
-    let records = capture(h, ".", ["llvm-readobj", "--sections", "--relocations", clone(lib)], b"")?
-    require_match(h, records, "Format: Mach-O arm64", true)?
-    require_match(h, records, "\\b__eh_frame\\b", true)?
-    let imports = symbol_rows(h, ["llvm-nm", "-uj", clone(lib)])?
+    let rows = darwin_detail(b, lib)?
+    verify(list.contains(rows, "object 16777228 1 runtime.o"), "expected one arm64 object")?
+    let imports = report_rows(rows, ["import"])
     for name in imports {
         verify(!string.contains(name, "hirsel_"), "internal import \(name)")?
     }
@@ -192,59 +198,62 @@ fn darwin_object(b: Build, lib: String) -> Result[(), String] waits {
         ],
         [],
     )?
-    let defs = capture(h, ".", ["llvm-nm", "-an", clone(lib)], b"")?
-    let mut functions = lines(string.lossy_utf8(
-        capture(h, ".", ["awk", "$2~/^[tT]$/ {print $3}"], defs)?,
-    ))
-    let mut frames = lines(string.lossy_utf8(
-        capture(
-            h,
-            ".",
-            [
-                "awk",
-                "$1==\"Section\" {frames=($2==\"__eh_frame\")} frames && $5==\"ARM64_RELOC_SUBTRACTOR\" {subtractor=$1; next} frames && $5==\"ARM64_RELOC_UNSIGNED\" && $1==subtractor {print $7}",
-            ],
-            records,
-        )?,
-    ))
+    let mut functions: List[String] = []
+    for row in report_rows(rows, ["in __TEXT,__text"]) {
+        let (_, name) = option.unwrap(string.split_once(row, " "))
+        list.push(mut functions, clone(name))
+    }
     list.sort_ordered(mut functions)
-    list.sort_ordered(mut frames)
-    verify(!list.is_empty(functions) && functions == frames, "missing Darwin frame relocations")
+    // Each frame subtracts its own section from the function it describes.
+    let frames = report_rows(rows, ["reloc __TEXT,__eh_frame 0"])
+    verify(
+        !list.is_empty(functions)
+            && functions == frames
+            && list.len(report_rows(rows, ["reloc __TEXT,__eh_frame 1"])) == list.len(frames),
+        "missing Darwin frame relocations",
+    )
 }
 
 fn arm_instructions(b: Build, lib: String, darwin: bool) -> Result[(), String] waits {
-    let section = if darwin {
-        "__TEXT,__text"
-    } else {
-        ".text"
-    }
-    let triple = if darwin {
-        "arm64-apple-macos"
-    } else {
-        "aarch64-linux-gnu"
-    }
     let h = view b.host
-    run(h, b.work, ["llvm-objcopy", "--dump-section=\(section)=code", clone(lib), "inspect.tmp"])?
+    let code = "\(b.work)/code"
+    if darwin {
+        let (dir, name) = option.unwrap(string.rsplit_once(lib, "/"))
+        binary(
+            h,
+            dir,
+            [
+                clone(b.tool),
+                "--runtime-inspect",
+                "--target=darwin-arm64",
+                "--section=__TEXT,__text",
+                clone(name),
+            ],
+            b"",
+            code,
+        )?
+    } else {
+        binary(h, ".", ["ar", "p", clone(lib), "runtime.o"], b"", "\(b.work)/inspect.o")?
+        run(
+            h,
+            b.work,
+            ["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", "inspect.o", "code"],
+        )?
+    }
     let cmd: List[
         String,
-    ] = [
-        "llvm-objdump",
-        "-d",
-        "--disassemble-zeroes", "--triple=\(triple)",
-        "--mattr=+lse,+sha2",
-        clone(lib),
-    ]
+    ] = ["aarch64-linux-gnu-objdump", "-D", "-z", "-b", "binary", "-m", "aarch64", clone(code)]
     let reply = invoke(h, ".", cmd, b"")?
     let clean = list.is_empty(reply.diagnostics)
     let dis = expect(h, cmd, take reply, 0)?
-    verify(clean, "unexpected assembler diagnostics")?
+    verify(clean, "unexpected disassembler diagnostics")?
     let count = capture(h, ".", ["grep", "-Ec", "^[[:space:]]*[0-9a-f]+:"], dis)?
     let n: u64 = result.unwrap(int.parse_uint(string.trim_ascii(string.lossy_utf8(count)), 10))
-    verify(n * 4 == list.len(get(h, "\(b.work)/code")?), "instruction count mismatch")?
+    verify(n > 0 && n * 4 == list.len(get(h, code)?), "instruction count mismatch")?
     if !darwin {
         require_match(h, dis, "\\bsvc\\b", true)?
     }
-    require_match(h, dis, "<unknown>", false)?
+    require_match(h, dis, "undefined|\\.inst", false)?
     let _ = capture(h, ".", ["grep", "-iw", "fpcr"], dis)?
     Ok(())
 }
@@ -261,12 +270,11 @@ fn desktop_object(
     let files = runtime_sources(b, target, "recording", omit)?
     compile_archive(b, target, files, lib)?
     let darwin = target == "darwin-arm64"
-    let names = bare_exports(h, lib, darwin, "")?
+    let names = bare_exports(b, lib, darwin, "")?
     verify(names == declarations(b, files)?, "\(target) exports differ from bare sources")?
-    coverage(bare_exports(h, lib, darwin, "T")?, owned(b, "C function", 94)?, omitted)?
-    coverage(bare_exports(h, lib, darwin, "RDS")?, owned(b, "Data", 6)?, omitted)?
+    coverage(bare_exports(b, lib, darwin, "T")?, owned(b, "C function", 94)?, omitted)?
+    coverage(bare_exports(b, lib, darwin, "RDS")?, owned(b, "Data", 6)?, omitted)?
     coverage(names, abi_inventory(b, darwin)?, omitted)?
-    let mut exports: List[String] = []
     let mut kernel: List[String] = []
     let inventory = lines(
         text(
@@ -284,17 +292,18 @@ fn desktop_object(
     coverage(names, kernel, [])?
     for name in names {
         verify(!list.contains(omitted, name), "unexpected slot export \(name)")?
-        list.push(
-            mut exports,
-            if darwin {
-                "_\(name)"
-            } else {
-                clone(name)
-            },
-        )
     }
-    let nm = nm_for(h, target)?
-    check_index(h, nm, lib, exports, true)?
+    let table = archive_names(b, lib, darwin)?
+    let prefix = if darwin {
+        "_"
+    } else {
+        ""
+    }
+    verify(list.len(table.exports) == list.len(names), "unexpected private definitions")?
+    for i in 0u64 .. list.len(names) {
+        verify(table.exports[i] == "\(prefix)\(names[i])", "unexpected export")?
+    }
+    check_index(lib, table, true)?
     if darwin {
         darwin_object(b, lib)?
     } else {
@@ -319,18 +328,15 @@ fn desktop_object(
     )
     list.sort_ordered(mut header)
     verify(
-        list.len(header) == 10 && header == bare_exports(h, pq, darwin, "T")?,
+        list.len(header) == 10 && header == bare_exports(b, pq, darwin, "T")?,
         "unexpected companion exports",
     )?
     for name in header {
         verify(!list.contains(names, name), "duplicate companion symbol \(name)")?
     }
-    verify(
-        list.is_empty(symbol_rows(h, [clone(nm), "-uj", clone(pq)])?),
-        "unexpected companion imports",
-    )?
+    verify(list.is_empty(archive_names(b, pq, darwin)?.imports), "unexpected companion imports")?
     announce(
-        h, "\(target) \(list.len(exports)) unique exports, \(list.len(kernel)) required kernel and core ABI names, 0 duplicates, 0 internal imports",
+        h, "\(target) \(list.len(names)) unique exports, \(list.len(kernel)) required kernel and core ABI names, 0 duplicates, 0 internal imports",
     )?
     Ok(take names)
 }
@@ -351,7 +357,7 @@ fn desktop_archives(b: Build, slot: String, requested: List[String]) -> Result[(
             runtime_sources(b, "linux-x86_64", "recording", omit)?,
             reference,
         )?
-        linux = bare_exports(b.host, reference, false, "")?
+        linux = bare_exports(b, reference, false, "")?
     }
     let mut tables: List[List[String]] = []
     for target in targets {

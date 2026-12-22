@@ -1,7 +1,7 @@
 # Linux integration suite
 
 Run from the repository root on unprivileged x86-64 Linux with GNU binutils,
-GCC and static glibc for both Linux targets, LLD 21, jq and the OpenSSL
+GCC and static glibc for both Linux targets, jq and the OpenSSL
 3.0.13 development files for the external peer. Use the pinned static
 QEMU with openat2 and execveat support.
 

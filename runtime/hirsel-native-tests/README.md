@@ -73,7 +73,7 @@ Choose a mode from the table. Use the installed development CLI for
 | [crash](../hirsel-crash-model/README.md) | Link both C callers, check snapshot recovery and run all 15 laws with a CLI supporting Foreign test grants and Cranelift. |
 | [faults](../private-faults/README.md) | Use the Linux x86-64 private archives under `$d/private-faults` to check W2 and disk receipts, holds, cuts and launch refusals. |
 | [fault-pipes](../private-faults/README.md) | Pass the absolute build store path and optionally QEMU AArch64 after the CLI. Exercises Exec launches of native W2 and native or ARM64 disk fixtures. |
-| [exec-inspect](exec.hirsel) | Pass a desktop target and helper image to check its executable format, imports, symbols and linkage. |
+| [exec-inspect](exec.hirsel) | Pass a desktop target, helper image and the absolute `rt-build` path to check its executable format, imports, symbols and linkage. |
 | [exec](../hirsel-exec-helper/README.md) | Run the Linux helper protocol and injected wait failure. Optionally pass a helper image and an emulator path. |
 
 ## Measured Linux Direct image

@@ -361,10 +361,6 @@ def owner(message, owners):
     for row in owners:
         if row['message'] in message:
             return f"{row['row']} {LANES[row['owner']]}"
-    if any(word in message for word in ['LLVM', 'llvm', 'verify', 'emit release']):
-        return 'core-llvm-905'
-    if 'cranelift' in message.lower():
-        return 'core-cranelift-904'
     return 'unassigned (route first cause)'
 
 

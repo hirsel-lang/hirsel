@@ -141,29 +141,31 @@ else
 fi
 stage=$bootstrap/project
 host=$("$stage" "host-$arch")
-read -r triple target copy <<<"$host"
+read -r triple target tools <<<"$host"
 (
     cd "$work/source"
     "$RT_BUILD" --runtime-build --emit=obj --target="$target" <launcher.hirsel >launcher.o
-    "${LLVM_NM:-llvm-nm-21}" -gj --defined-only launcher.o >symbols
-    "$stage" exports
     if [[ $arch == darwin-arm64 ]]; then
-        cp launcher.o host.o
+        "$RT_BUILD" --runtime-inspect --target="$target" launcher.o | sed -n 's/^define //p' >symbols
+        "$stage" exports
+        "$RT_BUILD" --runtime-archive --target="$target" launcher.o >pack-ops/host.a
     else
-        test -z "$(nm -u launcher.o)"
-        "$copy" --keep-global-symbols=exports launcher.o host.o
+        "${tools}nm" -gj --defined-only launcher.o >symbols
+        "$stage" exports
+        test -z "$("${tools}nm" -u launcher.o)"
+        "${tools}objcopy" --keep-global-symbols=exports launcher.o host.o
+        "${tools}ar" rcsD pack-ops/host.a host.o
     fi
-    "${LLVM_AR:-llvm-ar-21}" rcsD pack-ops/host.a host.o
     "$stage" "bind-$arch"
     "$HIRSEL" lock . --offline
     "$HIRSEL" inspect pack-ops --foreign-header local/pack_ops@0/native >native.h
     "$stage" abi
     if [[ $arch == darwin-arm64 ]]; then
-        "$copy" --add-section "__TEXT,__hirsel_abi=abi" host.o sdk.o
+        "$RT_BUILD" --runtime-archive --target="$target" --abi=abi launcher.o >pack-ops/product.a
     else
-        "$copy" --add-section .hirsel_abi=abi --set-section-flags .hirsel_abi=readonly host.o sdk.o
+        "${tools}objcopy" --add-section .hirsel_abi=abi --set-section-flags .hirsel_abi=readonly host.o sdk.o
+        "${tools}ar" rcsD pack-ops/product.a sdk.o
     fi
-    "${LLVM_AR:-llvm-ar-21}" rcsD pack-ops/product.a sdk.o
     mv pack-ops/product.a pack-ops/host.a
     "$stage" "bind-$arch"
     "$HIRSEL" lock . --offline

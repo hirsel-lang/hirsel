@@ -25,12 +25,14 @@ For a package with `bare/` or `native/`, the tool selects the direct
 `.hirsel` files in those subdirectories. Otherwise it selects the direct
 `.hirsel` files in the given directory. Directory contents are sorted by
 path. With no paths the tool reads one unit from stdin. The combined input
-limit is 4 MiB. Arguments retain their own source boundaries and share one
+limit is 4 MiB. `--rename=OLD:NEW` renames one public definition or import, and
+`--hidden=NAME` keeps a definition out of the exports of a linked image. Arguments retain their own source boundaries and share one
 declaration namespace. Syntax, signature and lowering errors refuse the
 whole output before any bytes are written.
 
-`--runtime-archive --target=darwin-arm64 OBJECT...` writes a BSD archive of
-the named arm64 Mach-O objects. `--runtime-inspect --target=darwin-arm64 FILE`
+`--runtime-archive --target=darwin-arm64 [--abi=FILE] OBJECT...` writes a BSD
+archive of the named arm64 Mach-O objects. `--abi` adds a member that holds the
+file as the archive's foreign ABI text. `--runtime-inspect --target=darwin-arm64 FILE`
 reports one Mach-O file, or every member of a BSD archive, as text lines:
 
 | Line | Meaning |
@@ -39,7 +41,14 @@ reports one Mach-O file, or every member of a BSD archive, as text lines:
 | `command KIND` | Load command |
 | `library KIND PATH` | Library or loader named by that command |
 | `entry OFFSET` | Main entry offset |
-| `import NAME`, `define NAME`, `local NAME` | Symbol, without debug entries |
+| `import NAME`, `define NAME`, `private NAME`, `local NAME` | Symbol, without debug entries |
+| `section SEGMENT,SECTION SIZE` | Section, with `--detail` |
+| `reloc SEGMENT,SECTION TYPE NAME` | Relocation that names a symbol, with `--detail` |
+| `in SEGMENT,SECTION ADDRESS NAME` | Section and address of a symbol, with `--detail` |
+| `platform NUMBER FLOOR` | Build platform and deployment floor, with `--detail` |
+| `index MEMBER NAME` | Archive symbol index entry, with `--detail` |
+
+`--section=SEGMENT,SECTION` writes the bytes of that section instead.
 
 Both read paths beneath the working directory and refuse damaged input
 without writing to standard output.
@@ -65,8 +74,9 @@ in another object to win at link time. A function still needs
 `@private_kernel`. Archive indexes include both strong and weak exports.
 For incompatible homonyms, pass `--rename=old:new` with a path input to
 change a public function or C import in the emitted object and archive index.
-Rename both sides of that interface. Each name must be in the runtime
-namespace and the replacement must be unused.
+Rename both sides of that interface. The old name must be in the runtime
+namespace. The new name must be there too or start with `hirsel_`, `hpr_`,
+`hpo_` or `hs_`, and must be unused.
 
 `rt.cpuid(leaf, dst)` writes EAX, EBX, ECX and EDX as four successive
 32-bit words. The subleaf is zero. On x86-64, `rt.fp_reset()` resets

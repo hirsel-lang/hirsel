@@ -201,12 +201,106 @@ fn compile_unit(
     )
 }
 
-// GNU nm handles the ELF queries used here. Mach-O still requires LLVM.
-fn nm_for(h: Host, target: String) -> Result[String, String] waits {
-    if string.starts_with(target, "linux-") {
-        return tool_choice(h, "llvm-nm", "nm")
+// Compile one unit under its private link names.
+fn compile_named(
+    b: Build,
+    target: String,
+    source: Bytes,
+    output: String,
+    names: List[String],
+) -> Result[(), String] waits {
+    let unit = "\(output).hirsel"
+    put(b.host, "\(b.work)/\(unit)", source)?
+    let mut cmd: List[
+        String,
+    ] = [clone(b.tool), "--runtime-build", "--emit=obj", "--target=\(target)"]
+    extend(mut cmd, names)
+    list.push(mut cmd, take unit)
+    binary(b.host, b.work, cmd, b"", "\(b.work)/\(output)")
+}
+
+fn darwin_archive(b: Build, objects: List[String], output: String) -> Result[(), String] waits {
+    let mut cmd: List[String] = [clone(b.tool), "--runtime-archive", "--target=darwin-arm64"]
+    extend(mut cmd, objects)
+    binary(b.host, b.work, cmd, b"", output)
+}
+
+fn darwin_detail(b: Build, file: String) -> Result[List[String], String] waits {
+    let (dir, name) = option.unwrap(string.rsplit_once(file, "/"))
+    Ok(lines(
+        text(
+            b.host,
+            dir,
+            [clone(b.tool), "--runtime-inspect", "--target=darwin-arm64", "--detail", clone(name)],
+        )?,
+    ))
+}
+
+// The rest of every report line that starts with one of the words.
+fn report_rows(rows: List[String], words: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for row in rows {
+        for word in words {
+            if let Some(tail) = string.strip_prefix(row, "\(word) ") {
+                list.push(mut out, clone(tail))
+            }
+        }
     }
-    Ok("llvm-nm")
+    list.sort_ordered(mut out)
+    out
+}
+
+type Names {
+    exports: List[String],
+    imports: List[String],
+    index: List[(String, String)],
+}
+
+fn archive_names(b: Build, lib: String, darwin: bool) -> Result[Names, String] waits {
+    let h = view b.host
+    let mut index: List[(String, String)] = []
+    if darwin {
+        let rows = darwin_detail(b, lib)?
+        for row in report_rows(rows, ["index"]) {
+            let (member, name) = option.unwrap(string.split_once(row, " "))
+            list.push(mut index, (clone(name), clone(member)))
+        }
+        return Ok(Names(
+            exports: report_rows(rows, ["define", "private"]),
+            imports: report_rows(rows, ["import"]),
+            index: index,
+        ))
+    }
+    for row in lines(text(h, ".", ["nm", "--print-armap", clone(lib)])?) {
+        if let Some((name, member)) = string.split_once(row, " in ") {
+            if string.ends_with(member, ".o") {
+                list.push(mut index, (clone(name), clone(member)))
+            }
+        }
+    }
+    Ok(Names(
+        exports: symbol_rows(h, ["nm", "-gj", "--defined-only", clone(lib)])?,
+        imports: symbol_rows(h, ["nm", "-uj", clone(lib)])?,
+        index: index,
+    ))
+}
+
+fn nm_rows(b: Build, target: String, image: String) -> Result[Bytes, String] waits {
+    if target != "darwin-arm64" {
+        return capture(b.host, ".", ["nm", clone(image)], b"")
+    }
+    let mut out = string.new()
+    for row in report_rows(darwin_detail(b, image)?, ["in"]) {
+        let (section, tail) = option.unwrap(string.split_once(row, " "))
+        let kind = if section == "__TEXT,__text" {
+            "T"
+        } else {
+            "S"
+        }
+        let (address, name) = option.unwrap(string.split_once(tail, " "))
+        string.push(mut out, "\(address) \(kind) \(name)\n")
+    }
+    Ok(string.into_bytes(take out))
 }
 
 fn symbol_rows(h: Host, cmd: List[String]) -> Result[List[String], String] waits {
@@ -220,22 +314,13 @@ fn symbol_rows(h: Host, cmd: List[String]) -> Result[List[String], String] waits
     Ok(take names)
 }
 
-fn check_index(
-    h: Host,
-    nm: String,
-    lib: String,
-    names: List[String],
-    single: bool,
-) -> Result[(), String] waits {
+fn check_index(lib: String, table: Names, single: bool) -> Result[(), String] {
+    let names = view table.exports
     verify(!list.is_empty(names), "empty symbol table \(lib)")?
     let mut index: List[String] = []
-    for row in lines(text(h, ".", [clone(nm), "--print-armap", clone(lib)])?) {
-        if let Some((name, member)) = string.split_once(row, " in ") {
-            if string.ends_with(member, ".o") {
-                verify(!single || member == "runtime.o", "unexpected archive member \(member)")?
-                list.push(mut index, clone(name))
-            }
-        }
+    for (name, member) in table.index {
+        verify(!single || member == "runtime.o", "unexpected archive member \(member)")?
+        list.push(mut index, clone(name))
     }
     list.sort_ordered(mut index)
     verify(index == names, "archive index mismatch \(lib)")?

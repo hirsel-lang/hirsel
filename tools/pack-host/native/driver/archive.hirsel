@@ -1,16 +1,27 @@
 // Always start with an empty archive. Reusing an old file would retain
 // removed members and could pin a provider from a different build.
-fn archive(b: Build, name: String, objects: List[String]) -> Result[(), String] waits {
+fn archive(b: Build, name: String, abi: String, objects: List[String]) -> Result[(), String] waits {
     let dest = std.dir.narrow(b.root, b.out) ?=> |_| "cannot open \(b.out)"
     tool.scratch.with_dir(
         dest,
         "archive-",
         scoped fn(tmp: Dir, stage: String) -> Result[(), String] waits {
-            let mut words: List[String] = ["rcsD", "\(b.out)/\(stage)/\(name)"]
+            let mut words: List[String] = if b.darwin {
+                ["--runtime-archive", "--target=darwin-arm64"]
+            } else {
+                ["rcsD", "\(b.out)/\(stage)/\(name)"]
+            }
+            if b.darwin && abi != "" {
+                list.push(mut words, "--abi=.build/\(abi).abi")
+            }
             for part in objects {
                 list.push(mut words, "\(b.out)/\(part).o")
             }
-            let _ = run(b, "archive", words)?
+            if b.darwin {
+                std.file.write(tmp, name, run(b, "rt-build", words)?) ?=> |_| "cannot write \(name)"
+            } else {
+                let _ = run(b, "archive", words)?
+            }
             publish(tmp, dest, name)
         },
     )
@@ -24,8 +35,9 @@ fn publish(from: Dir, dest: Dir, name: String) -> Result[(), String] waits {
     Ok(())
 }
 
-fn darwin_names() -> String {
-    let mut names = ""
+// The Darwin runtime archive wraps these calls, and the packed members use its wrappers.
+fn darwin_wrappers(text: String) -> String {
+    let mut out = clone(text)
     for op in [
         "fchmodat",
         "fsync",
@@ -37,9 +49,10 @@ fn darwin_names() -> String {
         "setitimer",
         "sigprocmask",
     ] {
-        string.push(mut names, "_\(op) _hirsel_core_darwin_\(op)\n")
+        out = replace(out, "extern fn \(op)(", "extern fn hirsel_core_darwin_\(op)(")
+        out = replace(out, "c.\(op)(", "c.hirsel_core_darwin_\(op)(")
     }
-    take names
+    take out
 }
 
 fn members(b: Build) -> List[String] {
@@ -52,24 +65,23 @@ fn members(b: Build) -> List[String] {
 
 fn ordinary(b: Build) -> Result[(), String] waits {
     if b.darwin {
-        write(b.root, "\(b.out)/system.names", darwin_names())?
         compile(b, "imports", ["native/imports_darwin.hirsel"])?
     } else {
         registry(b)?
     }
-    archive(b, "ordinary.a", members(b))
+    archive(b, "ordinary.a", "", members(b))
 }
 
 // Package admission compares this section with the declarations in native.hirsel.
 fn describe(b: Build, name: String, abi: String) -> Result[(), String] waits {
-    let text = ".build/\(abi).abi"
-    let mut words: List[String] = if b.darwin {
-        ["--add-section=__TEXT,__hirsel_abi=\(text)"]
-    } else {
-        ["--add-section=.hirsel_abi=\(text)", "--set-section-flags=.hirsel_abi=readonly"]
-    }
-    list.push(mut words, "\(b.out)/\(name).o")
-    let _ = run(b, "objcopy", words)?
+    let _ = run(
+        b,
+        "objcopy",
+        [
+            "--add-section=.hirsel_abi=.build/\(abi).abi",
+            "--set-section-flags=.hirsel_abi=readonly", "\(b.out)/\(name).o",
+        ],
+    )?
     Ok(())
 }
 
@@ -115,15 +127,16 @@ fn foreign_archives(b: Build) -> Result[(), String] waits {
         list.push(mut supervise, "supervise_linux")
         list.push(mut supervise, "cgroup")
     }
-    describe(b, "ops", "ops")?
+    if !b.darwin {
+        describe(b, "ops", "ops")?
+    }
     foreign(b, "supervise", supervise)?
-    archive(b, "pack-\(triple(b.target)).a", ["ops"])?
+    archive(b, "pack-\(triple(b.target)).a", "ops", ["ops"])?
     if b.darwin {
-        describe(b, "supervise", "supervise")?
-        return archive(b, "runtime-\(triple(b.target)).a", ["supervise", "pack"])
+        return archive(b, "runtime-\(triple(b.target)).a", "supervise", ["supervise", "pack"])
     }
     runtime_member(b)?
-    archive(b, "runtime-\(triple(b.target)).a", ["runtime"])
+    archive(b, "runtime-\(triple(b.target)).a", "", ["runtime"])
 }
 
 fn pinned(text: String, name: String, digest: String) -> Result[String, String] {
@@ -145,23 +158,10 @@ fn pinned(text: String, name: String, digest: String) -> Result[String, String] 
     Ok("\(head)\(marker)\(spaces)sha256: \"\(digest)\"\(tail)")
 }
 
-fn pin_archive(
-    b: Build,
-    workspace: Dir,
-    path: String,
-    pkg: String,
-    name: String,
-) -> Result[(), String] waits {
+fn pin_archive(b: Build, workspace: Dir, pkg: String, name: String) -> Result[(), String] waits {
     let dest = std.dir.narrow(workspace, pkg) ?=> |_| "missing \(pkg)"
     let from = std.dir.narrow(b.root, b.out) ?=> |_| "missing archive directory"
     publish(from, dest, name)?
-    if b.darwin {
-        let _ = run(
-            b,
-            "objcopy",
-            ["--redefine-syms=\(b.out)/system.names", "\(path)/\(pkg)/\(name)"],
-        )?
-    }
     let digest = std.sha256.hex_of(artifact(dest, name)?.sha256)
     let text = pinned(read(dest, "hirsel.hdata")?, name, digest)?
     std.file.replace(dest, "hirsel.hdata", string.as_bytes(text)) ?=> |_| "cannot pin \(name)"
@@ -170,8 +170,8 @@ fn pin_archive(
 
 fn link_host(b: Build, workspace: Dir, path: String) -> Result[(), String] waits {
     let target = triple(b.target)
-    pin_archive(b, workspace, path, "pack-runtime", "runtime-\(target).a")?
-    pin_archive(b, workspace, path, "pack-ops", "pack-\(target).a")?
+    pin_archive(b, workspace, "pack-runtime", "runtime-\(target).a")?
+    pin_archive(b, workspace, "pack-ops", "pack-\(target).a")?
     // Foreign archives link into x86-64 Linux programs only.
     if b.target != "linux-x86_64" {
         return Ok(())

@@ -12,7 +12,57 @@ fn names_library(kind: u64) -> bool {
     list.contains([12u64, 14, 32, 0x80000018, 0x8000001f, 0x80000023], kind)
 }
 
-fn describe(mut out: String, name: String, raw: Bytes) -> Result[(), String] {
+fn section_name(s: mach.input.Section) -> Result[String, String] {
+    let segment = string.from_utf8(clone(s.segment)) ?=> |_| "Mach-O name is not UTF-8"
+    let name = string.from_utf8(clone(s.name)) ?=> |_| "Mach-O name is not UTF-8"
+    Ok("\(segment),\(name)")
+}
+
+// Where each symbol lives and what each relocation names, for link checks.
+fn layout(mut out: String, file: mach.input.File, raw: Bytes) -> Result[(), String] {
+    let mut names: List[String] = []
+    for s in file.sections {
+        let name = section_name(s)?
+        string.push(mut out, "section \(name) \(s.size)\n")
+        for i in 0u64 .. s.count {
+            let info: u32 = list.word_le(raw, s.relocations + 8 * i + 4)
+            if (info >> 27) & 1 == 0 {
+                continue
+            }
+            let index = int.widen::[u32, u64](info & 0xffffff)
+            if index >= list.len(file.symbols) {
+                return Error("relocation names no symbol")
+            }
+            report_name(mut out, "reloc \(name) \(info >> 28)", file.symbols[index].name)?
+        }
+        list.push(mut names, take name)
+    }
+    for s in file.symbols {
+        let at = int.widen::[u8, u64](s.section)
+        if mach.input.debug(s) || s.kind & 14 != 14 || list.is_empty(s.name) {
+            continue
+        }
+        if at == 0 || at > list.len(names) {
+            return Error("symbol names no section")
+        }
+        let mut address = ""
+        for shift in 0u64 .. 16 {
+            let digit = int.truncate::[u64, u8]((s.value >> (60 - 4 * shift)) & 15)
+            string.push(mut address, string.lossy_utf8([hex_digit(digit)]))
+        }
+        report_name(mut out, "in \(names[at - 1]) \(address)", s.name)?
+    }
+    for cmd in file.commands {
+        if cmd.kind == 50 {
+            let platform = option.unwrap_or(mach.input.u32_at(raw, cmd.offset + 8), 0u32)
+            let floor = option.unwrap_or(mach.input.u32_at(raw, cmd.offset + 12), 0u32)
+            string.push(mut out, "platform \(platform) \(floor >> 16).\((floor >> 8) & 255)\n")
+        }
+    }
+    Ok(())
+}
+
+fn describe(mut out: String, name: String, raw: Bytes, detail: bool) -> Result[(), String] {
     let file = mach.input.parse(raw) ?=> |why| "\(name): \(why)"
     report_name(mut out, "object \(file.cpu) \(file.kind)", string.as_bytes(name))?
     for cmd in file.commands {
@@ -46,28 +96,61 @@ fn describe(mut out: String, name: String, raw: Bytes) -> Result[(), String] {
         let word = if mach.input.imports(s) {
             "import"
         } else if mach.input.defines(s) {
-            "define"
+            if s.kind & 16 != 0 {
+                "private"
+            } else {
+                "define"
+            }
         } else {
             "local"
         }
         report_name(mut out, word, s.name)?
     }
+    if detail {
+        layout(mut out, file, raw)?
+    }
     Ok(())
 }
 
-fn inspect(name: String, raw: Bytes) -> Result[String, String] {
+fn inspect(name: String, raw: Bytes, detail: bool) -> Result[String, String] {
     let mut out = ""
     if string.byte_len(name) == 0 {
         return Error("missing file name")
     }
     if list.len(raw) >= 8 && list.slice(raw, 0, 8) == b"!<arch>\n" {
         for m in mach.input.members(raw)? {
-            describe(mut out, m.name, m.object)?
+            describe(mut out, m.name, m.object, detail)?
+        }
+        if detail {
+            for (name, member) in mach.input.index(raw)? {
+                report_name(mut out, "index \(member)", name)?
+            }
         }
     } else {
-        describe(mut out, name, raw)?
+        describe(mut out, name, raw, detail)?
     }
     Ok(take out)
+}
+
+// One section of a file, or of the only member of an archive.
+fn section_bytes(name: String, raw: Bytes) -> Result[Bytes, String] {
+    if list.starts_with(raw, b"!<arch>\n") {
+        let members = mach.input.members(raw)?
+        if list.len(members) != 1 {
+            return Error("expected one archive member")
+        }
+        return section_bytes(name, members[0].object)
+    }
+    let file = mach.input.parse(raw)?
+    for s in file.sections {
+        if section_name(s)? == name {
+            let Some(data) = mach.input.content(raw, s) else {
+                return Error("section \(name) holds no data")
+            }
+            return Ok(take data)
+        }
+    }
+    Error("missing section \(name)")
 }
 
 fn darwin_tool(d: Dir, argv: Args) -> Result[Bytes, String] waits {
@@ -76,14 +159,37 @@ fn darwin_tool(d: Dir, argv: Args) -> Result[Bytes, String] waits {
         return Error("expected --target=darwin-arm64 FILE...")
     }
     if args.get(argv, 0) == Some("--runtime-inspect") {
-        if n != 3 {
+        let mode = option.unwrap(args.get(argv, 2))
+        let section = string.strip_prefix(mode, "--section=")
+        let detail = mode == "--detail"
+        let first = if detail || option.is_some(section) {
+            3u64
+        } else {
+            2u64
+        }
+        if n != first + 1 {
             return Error("expected one Mach-O file")
         }
-        let path = option.unwrap(args.get(argv, 2))
-        return Ok(string.into_bytes(inspect(std.path.name(path), read_object(d, path)?)?))
+        let path = option.unwrap(args.get(argv, first))
+        let raw = read_object(d, path)?
+        if let Some(name) = section {
+            return section_bytes(name, raw)
+        }
+        return Ok(string.into_bytes(inspect(std.path.name(path), raw, detail)?))
     }
     let mut objects: List[mach.input.Member] = []
-    for i in 2u64 .. n {
+    let mut first = 2u64
+    if let Some(path) = string.strip_prefix(option.unwrap(args.get(argv, 2)), "--abi=") {
+        first = 3
+        list.push(
+            mut objects,
+            mach.input.Member(name: "hirsel_abi.o", object: mach_abi(read_object(d, path)?)),
+        )
+    }
+    if first == n {
+        return Error("expected a Mach-O object")
+    }
+    for i in first .. n {
         let path = option.unwrap(args.get(argv, i))
         list.push(
             mut objects,

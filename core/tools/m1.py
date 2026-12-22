@@ -555,8 +555,6 @@ def main():
         parser.error('Darwin link-only mode selects packages from the Mac-day harvest')
     if darwin and args.only and (unknown := set(args.only) - set(DARWIN_HARVEST)):
         parser.error(f'not in the Darwin harvest: {", ".join(sorted(unknown))}')
-    if not darwin and args.cc is None and 'LLVM_SYS_231_PREFIX' in os.environ:
-        args.cc = Path(os.environ['LLVM_SYS_231_PREFIX']) / 'bin/clang'
     if bool(args.emulator) != bool(args.sysroot):
         parser.error("--emulator and --sysroot must be supplied together")
     case_timeouts = {}

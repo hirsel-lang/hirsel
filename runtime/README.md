@@ -124,31 +124,31 @@ only Linux x86-64 for helper builds and the target inventory.
 
 ## Apple embed archives
 
-On a Linux host with LLVM, use separate output directories for shipping and
+On a Linux host, use separate output directories for shipping and
 gate builds. Each command builds all three slices by default. To select a
 subset, append one or more triples after the profile.
 
 ```sh
 "$runner/host" "$runner/driver" build runtime "$rt_build" "$out/embed" embed
 "$runner/host" "$runner/driver" build runtime "$rt_build" "$out/embed-gate" embed-gate
-"$runner/host" "$runner/driver" ios-embed "$out/embed" "$out/embed-gate"
+"$runner/host" "$runner/driver" ios-embed "$rt_build" "$out/embed" "$out/embed-gate"
 ```
 
 Each profile produces `<triple>/libhirsel_core_rt.a` for
 `aarch64-apple-darwin`, `aarch64-apple-ios` and `aarch64-apple-ios-sim`.
 The compiler emits a separate arm64 archive for each platform. The build
 checks each platform and its 26.0 deployment floor. Both profiles use the iOS host subset.
-Only `embed-gate` exports the four Pipe controls. The test links all six
-archives against the project's libSystem stubs with `ld64.lld`
-(override with `LD64_LLD`).
+Only `embed-gate` exports the four Pipe controls. The test links both
+macOS archives against the project's libSystem stub with `rt-build`. It checks
+the imports of the four iOS archives against their stub, because `rt-build`
+links only macOS images.
 
 For installable slices supply a closed decoder archive at
 `$components/<triple>/libhirsel_data_decode_component.a` for each target.
 The [installer](tests/driver/embed.hirsel) seals the
-[data-decode entry](hirsel-core-rt/decode_entry.c) into each slice as
+[data-decode entry](hirsel-native-host/decode.hirsel) into each slice as
 `entry.c.pic.o` and places the component archive beside it. Both profiles
-accept `--install`. Optionally append the LLVM installation directory to
-select its Clang and archiver for sealing.
+accept `--install`.
 
 ```sh
 "$runner/host" "$runner/driver" build runtime "$rt_build" "$out/installed" embed --install "$components"
