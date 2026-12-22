@@ -887,6 +887,12 @@ static uint8_t borrow(Word ctx, Word cfg, Word out) {
     return enter(ctx, cfg, out);
 }
 
+static uint8_t closed(Word ctx, Word cfg, Word out) {
+    Word *roots = (Word *)((Word *)cfg)[51];
+    assert(!roots[0] && roots[1]);
+    return enter(ctx, cfg, out);
+}
+
 static unsigned open_files(void) {
     unsigned n = 0;
     for (int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) >= 0;
@@ -1014,6 +1020,51 @@ static void file_grants(void) {
     entered = false;
     assert(!hirsel_core_os_run(input, (Word)names[1], enter) && entered && was_read(watch) && !rmdir("roots/other/new"));
     memcpy(dirs, below, sizeof below);
+    // A launch without a source creates and lends the same roots, after its other grants.
+    Word bare[] = {26,(Word)fresh, 26,(Word)safe, 63,0};
+    input[7] = (Word)bare;
+    input[17] = 0;
+    input[8] = 3;
+    assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103 && access("roots/other/new", F_OK));
+    input[8] = 2;
+    borrows = 2;
+    entered = false;
+    struct stat created;
+    assert(!hirsel_core_os_run(input, (Word)names[1], borrow) && entered && open_files() == files);
+    assert(!stat("roots/other/new", &created) && (created.st_mode & 07777) == 0700 && !rmdir("roots/other/new"));
+    Word missing[2] = SLOT("\0ro:roots/missing"), present[2] = SLOT("\0ro:roots/app/keys"), over_root[2] = SLOT("roots/app");
+    bare[1] = (Word)missing;
+    assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103);
+    // A release snapshot and its dry run keep read-only roots closed and create none.
+    Word table[2] = {(Word)full, strlen(full)};
+    View args[2] = {VIEW("--hirsel-release-snapshot"), {full, strlen(full)}};
+    Word sealed[] = {11,0, 11,0, 26,0, 26,0};
+    struct { Word *first, *second; bool snapshot, passes; } folders[] = {
+        {missing, safe, true, true}, {present, safe, true, true}, {fresh, safe, true, true},
+        {missing, over_root, true, false}, {missing, safe, false, false}, {present, safe, false, false}
+    };
+    input[1] = (Word)args;
+    input[3] = (Word)table;
+    input[4] = 1;
+    input[7] = (Word)sealed;
+    input[8] = 4;
+    input[17] = 2;
+    input[28] = 1;
+    for (int dry = 0; dry < 2; ++dry) {
+        if (dry) args[0] = (View)VIEW("--hirsel-snapshot-dry-run");
+        for (size_t i = 0; i < sizeof folders / sizeof *folders; ++i) {
+            sealed[5] = (Word)folders[i].first;
+            sealed[7] = (Word)folders[i].second;
+            input[2] = folders[i].snapshot ? 2 : 0;
+            entered = false;
+            assert(hirsel_core_os_run(input, (Word)names[1], closed) == (folders[i].passes ? 0 : 103));
+            assert(entered == folders[i].passes && was_read(watch) == entered && open_files() == files
+                   && access("roots/other/new", F_OK));
+        }
+    }
+    input[1] = input[2] = input[28] = 0;
+    input[3] = (Word)dirs;
+    input[4] = 2;
     // Only the second source is under the root.
     rows[0].source = (View)VIEW("file:roots/app/keys/secret.key");
     rows[1].source = (View)VIEW("file:roots/other/plain.key");

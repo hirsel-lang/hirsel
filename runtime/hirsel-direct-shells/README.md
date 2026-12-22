@@ -44,7 +44,8 @@ A `ScopedDir` slot is `\0xdg-FORM:APP`, with FORM one of `config`, `cache`,
 ("Launcher-resolved directories") describes and adds no rights. It creates a
 missing writable directory of this registry, one 0700 component at a time,
 after every other entry grant is accepted, or before it reads a `file:` source,
-and creates nothing for a describe launch. A grant it cannot open exits 103 with one line on stderr:
+and creates nothing for a describe launch, a Store operation or a prepare launch.
+A grant it cannot open exits 103 with one line on stderr:
 
 ```text
 not started: directory grant `xdg-config:APP` needs $XDG_CONFIG_HOME or $HOME set to an absolute path
@@ -1310,9 +1311,9 @@ and inode with the source's directory and all those above it. A root that
 matches, or an identity it cannot read, refuses with exit 103 before any source
 is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 
-When a program holds a `file:` source, startup also opens the ordinary Dirs that
-the entry wrapper otherwise opens itself. Each needs a kind 26 parameter row after
-all others. Its second word points to a slot (pointer, length) holding `path`,
+Startup also opens the ordinary Dirs of the entry wrapper that have a kind 26
+parameter row. A program with a `file:` source needs a row for each of them. The
+rows follow all others. Its second word points to a slot (pointer, length) holding `path`,
 `\0ro:path` or `\0in:path`, and its names row holds the Dir parameter. The row has
 no mask bit and its grants word matches no handle. The slots stay out of the
 directory table, which also decides which Store paths a command line may name.
@@ -1325,11 +1326,16 @@ descriptors, which are close-on-exec, and closes them after every task has joine
 or on refusal. The check and the program so use the same directory, whatever its
 path names later.
 
-A missing `path` is created after the first comparison, under the
-[creation rule](../../docs/spec/launch.md#launcher-resolved-directories), and then
-compared too. A missing `\0ro:path` refuses. `\0in:path` starts at the running
+A missing `path` is created under the
+[creation rule](../../docs/spec/launch.md#launcher-resolved-directories). With a
+`file:` source that is after the first comparison, and the new root is compared
+too. Otherwise it is after every other grant is accepted. A describe launch, a
+Store operation and a prepare launch create nothing, and the word of a missing
+`path` stays zero. A missing `\0ro:path` refuses. The operations `release-snapshot`
+and `snapshot-dry-run` never open a `\0ro:path`, and its word stays zero. `\0in:path` starts at the running
 image's directory. That directory must still hold the running image, and no link or
 `..` may leave it. Any other failure refuses with exit 103 before a source is read.
+Without a source, stderr names the path as for a `ScopedDir`.
 
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
 uses as `traffic_import` does. A narrowed import key refers to the original
