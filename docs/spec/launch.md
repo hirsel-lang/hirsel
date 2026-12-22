@@ -5838,6 +5838,9 @@ operator's settings decide. A secret right can.
   for a temporary key. The runtime holds each as a sealed `Cred` that only the Runner's
   private `runner.bucket_cred(number)` gives out, and only a dedicated process takes set 7.
   The helper reads no key from its environment: without the right it needs it refuses.
+  Set 8 carries an App's sealed values to the development host, numbered from 0. Its text
+  is the sealed name in place of a policy. The host gives each Place only the names that
+  Place's own entry grants bind, as sets 4 and 5. No program takes set 8.
 - **Taken once.** A running process takes no new right. The launcher reads the sources
   again at the next start of that process.
 

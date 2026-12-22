@@ -456,13 +456,27 @@ The second form is the development host. It serves cleartext HTTP on PORT of
 127.0.0.1 only and tracks its direct children by pidfd. STATE is an existing
 owned 0700 directory with an absolute path.
 
+The development host takes an App's sealed values on descriptor 7, the read end
+of a pipe that is filled and closed before host-run starts. Without values
+descriptor 7 is closed, and no variable names it. The bytes are a version 1
+[secret rights](../../docs/spec/launch.md) descriptor of set 8 records numbered
+from 0. Each holds a sealed name where another set holds a policy, then its value.
+host-run reads the pipe to its end and closes it before it starts a child, and
+exits 78 on anything else.
+
+At each start host-run reads the `sealed:` Secret and Cred grants in the checked
+image. It writes only those values to a new pipe as set 4 and set 5 records under
+the grants' own policies, and passes it as descriptor 3 with
+`HIRSEL_SECRET_RIGHTS=<host-run pid>:3`. A grant whose name it was not given
+refuses the start. Every other child receives neither the values nor a pipe.
+
 SETTINGS is `NAME=NUMBER` rows separated by `;`, or empty. host-run passes it
 on unread. The Catalog refuses an unknown name, a repeat, or a value out of
 range, names the setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex><compiler
-SHA-256 hex>` from the kit. The Catalog publishes only as that compiler. No stdin, secret pipe or new default CLI grants are required.
+SHA-256 hex>` from the kit. The Catalog publishes only as that compiler. No stdin or new default CLI grants are required.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
@@ -506,7 +520,7 @@ Custody frames in both directions have a 32-byte little-endian header:
 |---|---|
 | 1 resolved | Body is the recipe digest. `a` is the Place width. |
 | 2 started | |
-| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream or 6 process. `b` is the errno for 6. |
+| 3 failed | `a` is 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process, 8 release files or 9 a sealed value host-run was not given. `b` is the errno for 6. |
 | 4 exited | `a` is 0 for an exit code, 1 for a signal, 2 when unconfirmed. `b` is the value and, in the high half, the OOM kill count, all ones when unknown. |
 | 5 ingress notice | Body is one ingress control record. |
 
