@@ -1005,6 +1005,65 @@ static Word entry_mode(const char *path) {
     return lstat(path, &st) ? 0 : st.st_mode & (S_IFMT | 0777);
 }
 
+static void nested_names(Word ctx, Word dir, Word ro) {
+    char bytes[16];
+    Buffer nested = {"full/leaf/ref", 13, 0}, text = {"main", 4, 0}, buf = {bytes, 0, sizeof bytes};
+    Buffer fresh = {"full/leaf/new", 13, 0}, missing[] = {{"full/none", 9, 0}, {"none/ref", 8, 0}};
+    Buffer link = {"full/leaf/link", 14, 0}, tmp = {(char[64]){"full/leaf/t"}, 11, 64};
+    Buffer refused[] = {{"door/safe", 9, 0}, {"full/up/safe", 12, 0}, {"full/leaf/up/ref", 16, 0},
+                        {"../outside/safe", 15, 0}, {"full/../kept", 12, 0}, {"full/..", 7, 0},
+                        {"/tmp", 4, 0}, {"full//inner", 11, 0}, {"full/./inner", 12, 0}, {"full/", 5, 0},
+                        {"full/in\0er", 10, 0}, {"kept/x", 6, 0}, {"..", 2, 0}, {"", 0, 0}};
+    unsigned fds = count_open_fds();
+    assert(!mkdir("full/leaf", 0700) && !symlink("../../outside", "full/up"));
+    assert(!symlink("../leaf", "full/leaf/up") && !symlink("ref", "full/leaf/link"));
+
+    Word file = ok(hirsel_core_host_op(ctx, 0, dir, &nested, 3, 0));
+    Outcome wrote = hirsel_core_host_op(ctx, 2, file, &text, 0, 0);
+    assert(!ok(wrote) && wrote.written == 4);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    assert(!chmod("full/leaf", 0100));
+    Word views[] = {dir, ro};
+    for (unsigned v = 0; v < 2; ++v) {
+        struct stat st;
+        StatOutcome stat = hirsel_core_host_stat(ctx, 46, views[v], &nested, 0, 0);
+        assert(ok(stat.outcome) == 4 && stat.outcome.kind == 0);
+        assert(!lstat("full/leaf/ref", &st) && stat.inode == st.st_ino);
+        stat = hirsel_core_host_stat(ctx, 46, views[v], &link, 0, 0);
+        assert(!stat.outcome.error && stat.outcome.kind == 2);
+        denied(hirsel_core_host_op(ctx, 0, views[v], &link, 0, 0));
+        file = ok(hirsel_core_host_op(ctx, 0, views[v], &nested, 0, 0));
+        buf.len = 0;
+        assert(ok(hirsel_core_host_op(ctx, 1, file, &buf, 0, 0)) == 4 && !memcmp(bytes, "main", 4));
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+        for (unsigned i = 0; i < 2; ++i) {
+            assert(hirsel_core_host_stat(ctx, 46, views[v], &missing[i], 0, 0).outcome.error == 1);
+            assert(hirsel_core_host_op(ctx, 0, views[v], &missing[i], 0, 0).error == 1);
+        }
+        for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) {
+            denied(hirsel_core_host_stat(ctx, 46, views[v], &refused[i], 0, 0).outcome);
+            denied(hirsel_core_host_op(ctx, 0, views[v], &refused[i], 0, 0));
+            denied(hirsel_core_host_op(ctx, 0, views[v], &refused[i], 2, 0));
+        }
+    }
+    assert(!chmod("full/leaf", 0700));
+    for (uint8_t mode = 1; mode <= 6; ++mode) {
+        denied(hirsel_core_host_op(ctx, 0, ro, &nested, mode, 0));
+        denied(hirsel_core_host_op(ctx, 0, ro, &fresh, mode, 0));
+    }
+    assert(!entry_mode("full/leaf/new") && entry_mode("../outside/safe") == (S_IFREG | 0600));
+
+    // Only open and stat take nested names here.
+    denied(hirsel_core_host_dir_entry(ctx, 81, dir, &nested, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 83, dir, &link, &buf, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &text, 0));
+    denied(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
+    assert(!entry_mode("full/leaf/new") && count_open_fds() == fds);
+    assert(!unlink("full/leaf/ref") && !unlink("full/leaf/link") && !unlink("full/leaf/up"));
+    assert(!rmdir("full/leaf") && !unlink("full/up"));
+}
+
 static void refuses_changes(Word ctx, Word dir) {
     char name[64] = "tmp", bytes[1100];
     Buffer kept = {"kept", 4, 0}, full = {"full", 4, 0}, fresh = {"fresh", 5, 0};
@@ -1031,6 +1090,7 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     Word dir = hirsel_core_entry_grant(cfg, 0, 0), plain = hirsel_core_entry_grant(cfg, 0, 1);
     refuses_changes(ctx, dir | (1UL << 62));
     refuses_changes(ctx, hirsel_core_entry_grant(cfg, 0, 2));
+    nested_names(ctx, dir, hirsel_core_entry_grant(cfg, 0, 2));
 
     char name[64] = "tmp", bytes[8192];
     Buffer sub = {"sub", 3, 0}, deep = {"sub/deep", 8, 0}, tool = {"tool", 4, 0}, link = {"link", 4, 0};

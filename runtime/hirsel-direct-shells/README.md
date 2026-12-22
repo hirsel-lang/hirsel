@@ -65,6 +65,10 @@ without replacing). Names may be nested, but no parent component may be a
 symlink. Listing and sync work on every view. The others return `Denied` on
 a read-only one. Removing a tree unlinks symlinks without following them.
 
+`host_op` 0 (open) and `host_stat` 46 take nested names under the same parent
+rule. Open also refuses a symlink as the last component, while stat describes
+the link itself. A read-only view opens files only for reading.
+
 ## Scheduler operations
 
 The Direct launcher binds one kind 23 parameter for `Cores=N` with mask bit 23
