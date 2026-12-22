@@ -113,7 +113,7 @@ serving_host() {
     local dir=$serving/$1 target=$1 main=$2 object=$3 image=$4
     shift 4
     "$work/rt-build" --runtime-build --emit=obj --target="$target" "${common[@]}" "$@" >"$dir/$object"
-    "${ccs[$target]}" -pie -Wl,-z,noexecstack,--defsym,main="$main" "$dir/$object" -o "$dir/$image"
+    "${ccs[$target]}" -pie -Wl,-z,noexecstack,--defsym,main="$main" "$dir/$object" -pthread -o "$dir/$image"
 }
 serving_program() {
     local target=$1 name=$2 argv=$scratch/$1-$2.argv

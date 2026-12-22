@@ -665,20 +665,53 @@
     finish
 
 .section .text.hex_bytes,"ax"
-    cbz x2, 2f
-1:  ldrb w3, [x1], #1
+    cmp x2, #16
+    b.lo 2f
+    movi v4.16b, #15
+    movi v5.16b, #48
+    movi v6.16b, #39
+    movi v7.16b, #9
+1:  ldr q0, [x1], #16
+    ushr v1.16b, v0.16b, #4
+    and v0.16b, v0.16b, v4.16b
+    zip1 v2.16b, v1.16b, v0.16b
+    zip2 v3.16b, v1.16b, v0.16b
+    cmhi v0.16b, v2.16b, v7.16b
+    cmhi v1.16b, v3.16b, v7.16b
+    and v0.16b, v0.16b, v6.16b
+    and v1.16b, v1.16b, v6.16b
+    add v2.16b, v2.16b, v5.16b
+    add v3.16b, v3.16b, v5.16b
+    add v2.16b, v2.16b, v0.16b
+    add v3.16b, v3.16b, v1.16b
+    stp q2, q3, [x0], #32
+    subs x2, x2, #16
+    b.eq 4f
+    cmp x2, #16
+    b.hs 1b
+    // Repeat the last sixteen bytes to cover a short end.
+    sub x3, x2, #16
+    add x1, x1, x3
+    add x0, x0, x3, lsl #1
+    mov x2, #16
+    b 1b
+2:  cbz x2, 4f
+3:  ldrb w3, [x1], #1
     lsr w4, w3, #4
     and w3, w3, #15
-    .irp r, w4, w3
-        add w5, \r, #48
-        add w6, \r, #87
-        cmp \r, #10
-        csel w5, w5, w6, lo
-        strb w5, [x0], #1
-    .endr
+    add w5, w4, #48
+    add w6, w5, #39
+    cmp w4, #10
+    csel w5, w5, w6, lo
+    strb w5, [x0], #1
+    add w5, w3, #48
+    add w6, w3, #87
+    cmp w3, #10
+    csel w5, w5, w6, lo
+    strb w5, [x0], #1
     subs x2, x2, #1
-    b.ne 1b
-2:  finish
+    b.ne 3b
+4:  finish
 
 .macro write_all positioned=0
     ldp x1, x2, [x1]

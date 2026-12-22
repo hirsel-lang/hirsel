@@ -94,8 +94,8 @@ The job starts in its own cgroup leaf and PID, IPC, network and mount
 namespaces. It receives stdin, stdout, a null stderr and an empty environment.
 The launcher sets a 2 GiB memory cap, zero swap, two CPUs of quota, 128 tasks,
 512 descriptors, the output file limit and zero core size before exec. The
-root is a private 1 GiB tmpfs with 65536 inodes and read-only native loader
-and libc. Tests also have a private procfs, /dev/null, /kit and fresh /work.
+root is a private 1 GiB tmpfs with 65536 inodes and read-only native loader,
+libc, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
 
 ## Isolated qualification
 
@@ -119,7 +119,7 @@ and link with aarch64-linux-gnu-gcc and entry `hirsel_core_job_guest`.
 Boot a disposable cgroup v2 initramfs with this image as /init, separate
 0755 copies at /source/hirsel and /source/test-worker, its 64 lowercase
 SHA-256 digits without a newline in /pin, a nonempty /source/exec.hdata,
-the target loader and libc at their Debian multiarch paths and empty
+the target loader, libc, libpthread and libdl at their Debian multiarch paths and empty
 /proc, /dev and /cgroup2 directories. Use root ownership and 0755
 directories. Expect `job guest passed` and poweroff. This exercises all
 three roles, pin refusal, failure with output, worker loss, both cordon

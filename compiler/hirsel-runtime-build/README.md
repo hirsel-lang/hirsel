@@ -204,9 +204,11 @@ exported slots in ascending order, one per line, and `sim.abi` holds the
 Tasks ABI text. A final `loader.o` makes an Exec shell. An unfilled shell
 exits 103.
 
-The shell needs only `libc.so.6`. `glibc_version` in [shell.hirsel](shell.hirsel)
-pins the symbol version of each libc import, and any other import is
-refused. An import newer than `GLIBC_2.34` raises the shell's libc floor.
+The shell runs on glibc 2.28 and later. `glibc_version` in [shell.hirsel](shell.hirsel)
+pins the symbol version of each import, and any other import is refused. Bind the
+oldest version, never one newer than `GLIBC_2.28`. Before 2.34 the `pthread_*` imports
+came from `libpthread.so.0` and the `dl*` imports from `libdl.so.2`, so a shell that
+uses them needs those libraries as well as `libc.so.6`. The empty shell needs only libc.
 
 ## Linux operations
 
