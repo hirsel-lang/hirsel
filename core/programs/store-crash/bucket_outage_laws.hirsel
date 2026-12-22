@@ -1,0 +1,382 @@
+// A served Place dies while its Bucket is unreachable. The Bucket keeps its
+// objects; only the Place's link to it is cut, as a network outage does.
+const OUTAGE_OP_MS: u64 = 1000
+
+const OUTAGE_SERVE_MS: u64 = 30000
+
+fn outage_step[T, E](step: String, take got: Result[T, E]) -> T {
+    let Ok(take value) = take got else {
+        fail("bucket outage: \(step) failed")
+    }
+    take value
+}
+
+type OutageLink: send {
+    listener: Listener,
+    upstream: Addr,
+    net: Net,
+    tasks: Tasks,
+    offline: Latest[bool],
+    dropped: Sender[()]
+}
+
+type OutagePipe: send {
+    from: ReadHalf,
+    to: WriteHalf,
+    offline: Latest[bool]
+}
+
+type OutageConn: send {
+    near: Socket,
+    upstream: Addr,
+    net: Net,
+    tasks: Tasks,
+    offline: Latest[bool]
+}
+
+fn outage_pipe(take p: OutagePipe) -> () waits {
+    let OutagePipe(from: take from, to: take to, offline) = take p
+    let mut reader = take from
+    let mut writer = take to
+    let mut data: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut data)
+        match host.recv_bounded(mut reader, mut data, 65536, Never) {
+            Ok(0) | Error(_) => return,
+            Ok(_) => (),
+        }
+        if latest.read(offline) {
+            return
+        }
+        let mut sent = 0u64
+        while sent < list.len(data) {
+            match host.send_pair(mut writer, list.slice(data, sent, list.len(data)), b"", Never) {
+                Ok(0) | Error(_) => return,
+                Ok(n) => {
+                    sent += n
+                },
+            }
+        }
+    }
+}
+
+// The Bucket serves one connection at a time and closes it after its one answer,
+// so the link carries them in turn.
+fn outage_conn(take c: OutageConn) -> () waits {
+    let OutageConn(near: take near, upstream, net, tasks, offline) = take c
+    let Ok(take far) = host.connect(net, upstream, Never) else {
+        return
+    }
+    let (take near_in, take near_out) = std.net.split(take near)
+    let (take far_in, take far_out) = std.net.split(take far)
+    let requests = task.spawn(
+        tasks,
+        bytes 262144,
+        OutagePipe(from: take near_in, to: take far_out, offline: latest.handle(offline)),
+        outage_pipe,
+    )
+    outage_pipe(OutagePipe(from: take far_in, to: take near_out, offline))
+    let _ = task.cancel_join(take requests)
+}
+
+fn outage_link(take l: OutageLink) -> () waits {
+    let OutageLink(
+        listener: take listener,
+        upstream,
+        net,
+        tasks,
+        offline,
+        dropped: take dropped,
+    ) = take l
+    let mut serving = take listener
+    while let Ok((take near, _)) = host.accept(mut serving, Never) {
+        if latest.read(offline) {
+            // try_send-drop-ok: one pending mark proves the outage was reached
+            let _ = channel.try_send(dropped, ())
+            continue
+        }
+        outage_conn(OutageConn(
+            near: take near,
+            upstream,
+            net,
+            tasks,
+            offline: latest.handle(offline),
+        ))
+    }
+}
+
+type OutageBucket: send {
+    listener: Listener,
+    service: s3.sim.Loopback,
+    clock: Clock
+}
+
+fn outage_bucket(take b: OutageBucket) -> () waits {
+    let OutageBucket(listener: take listener, service: take service, clock) = take b
+    let mut serving = take listener
+    let _ = s3.sim.serve_loopback(mut serving, take service, clock)
+}
+
+type OutageRig {
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+    key: Secret[Bytes],
+    link: u16
+}
+
+type OutagePlace {
+    running: Task[Result[runner.Ended, runner.StartError]],
+    status: Arc[runner.Status],
+    stop: Sender[()]
+}
+
+fn outage_open(
+    rig: OutageRig,
+    op_ms: u64,
+) -> Result[OutagePlace, Result[runner.Ended, runner.StartError]] waits {
+    let config = runner_fixtures
+        .ingress
+        .serving(bucket_setup(
+        "http://127.0.0.1:\(rig.link)",
+        op_ms,
+        Some(1u32),
+        Reopen,
+        rig.key,
+        rig.clock,
+        rig.random,
+        rig.tasks,
+        rig.net,
+        rig.trace_sink,
+    ))
+    let (stop, stopping): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        watch,
+        watching,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1u64)
+    let status = outage_step("creating the status", runner.status_root())
+    let allowance = outage_step("sizing the Place", runner.operate_task_bytes(config)) + 1048576u64
+    let running = task.spawn(
+        rig.tasks,
+        bytes allowance,
+        DeadlinePlace(
+            config: take config,
+            stop: take stopping,
+            status: latest.handle(status),
+            watch: take watch,
+        ),
+        deadline_place,
+    )
+    if let Ok(phases) = channel.receive(watching) {
+        while let Ok(phase) = channel.receive(phases) {
+            if let Ready = phase {
+                return Ok(OutagePlace(
+                    running: take running,
+                    status: latest.read(status),
+                    stop: take stop,
+                ))
+            }
+        }
+    }
+    Error(outage_step("joining the Place", task.join(take running)))
+}
+
+fn outage_serve(rig: OutageRig, step: String) -> OutagePlace waits {
+    match outage_open(rig, OUTAGE_SERVE_MS) {
+        Ok(take place) => take place,
+        Error(Error(take problem)) => fail("\(step): \(runner.start_text(take problem))"),
+        Error(Ok(_)) => fail("\(step): the Place ended before it served"),
+    }
+}
+
+fn outage_connect(rig: OutageRig, place: OutagePlace) -> runner.wire_client.Conn waits {
+    let mut keys: List[Bytes] = list.new()
+    list.push(mut keys, body_key(0u64))
+    list.push(
+        mut keys,
+        runner.client.view_entry_key(runner.client.query_entry(bucket_counter, runner.slots())),
+    )
+    outage_step(
+        "connecting to the Place",
+        runner.wire_client.connect(
+            rig.tasks,
+            runner.client.worker_cost(SocketWorkers),
+            rig.net,
+            status_address(place.status),
+            rig.clock,
+            rig.random,
+            keys,
+            Some(runner_fixtures
+                .ingress
+                .presented_token(runner_fixtures.ingress.credential(rig.random))),
+            std.wsock.defaults(std.http_origin.native_origin()),
+        ),
+    )
+}
+
+fn outage_count(rig: OutageRig, place: OutagePlace) -> u64 waits {
+    let cn = outage_connect(rig, place)
+    let total = counter_value(cn)
+    let _ = runner.wire_client.close(take cn)
+    total
+}
+
+fn outage_bump(rig: OutageRig, place: OutagePlace) waits {
+    let cn = outage_connect(rig, place)
+    let stream = runner.wire_client.mint_stream(rig.random, host.wall_ms(rig.clock))
+    let Some((true, _)) = bump_once(cn, stream, 0u64, None) else {
+        fail("bucket outage: a serving Place did not acknowledge a call")
+    }
+    let _ = runner.wire_client.close(take cn)
+}
+
+// The head as the Bucket holds it, read past the link so an outage cannot hide it.
+fn outage_head(mut observer: s3.Client) -> store.HeadView waits {
+    outage_step("reading the head", store.head_view(mut observer, None, OUTAGE_SERVE_MS))
+}
+
+/// A Place killed during a Bucket outage stays down for the whole outage and
+/// leaves the Bucket's head alone. Once the Bucket is back the next start
+/// serves the same Store with every acknowledged call applied once. A second
+/// outage of the same Store ends the same way.
+@test
+fn bucket_outage_recovers_every_acknowledged_call(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) waits {
+    let key = outage_step(
+        "sealing the key",
+        secret.seal(b"bucket-outage-secret-key-00000000", "kdf"),
+    )
+    let (
+        take bucket_in,
+        bucket_at,
+    ) = outage_step("listening for the Bucket", host.listen(net, std.net.localhost(0u16), 64u16))
+    let bucket = task.spawn(
+        tasks,
+        bytes 16777216,
+        OutageBucket(
+            listener: take bucket_in,
+            service: s3.sim.Loopback(
+                bucket: "bucket-t1",
+                access_key: string.from(BUCKET_ACCESS),
+                aws_region: "us-east-1",
+                root: secret.share(key),
+                exists_status: 412u16,
+                max_body: 16777216u64,
+            ),
+            clock,
+        ),
+        outage_bucket,
+    )
+    let offline = latest.new(arc.new(false))
+    let (dropped, drops): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (
+        take link_in,
+        link_at,
+    ) = outage_step("listening for the link", host.listen(net, std.net.localhost(0u16), 64u16))
+    let link = task.spawn(
+        tasks,
+        bytes 4194304,
+        OutageLink(
+            listener: take link_in,
+            upstream: bucket_at,
+            net,
+            tasks,
+            offline: latest.handle(offline),
+            dropped: take dropped,
+        ),
+        outage_link,
+    )
+    let connected = s3.start(
+        net,
+        tasks,
+        s3.Bucket(
+            endpoint: "http://127.0.0.1:\(bucket_at.port)",
+            aws_region: "us-east-1",
+            bucket: "bucket-t1",
+            prefix: "",
+            style: Path,
+        ),
+        std.cred.from_secret(string.from(BUCKET_ACCESS), secret.share(key), ""),
+        None,
+        System,
+        clock,
+        random,
+        s3.LaneConfig(requested_lanes: 1u64, lane_bytes: 1048576u64),
+        std.clock.deadline_after_ms(host.mono_ns(clock), OUTAGE_SERVE_MS),
+    )
+    let mut observer = match take connected {
+        Ok(take client) => take client,
+        Error(
+            take problem,
+        ) => fail(
+            "the observer did not start: \(runner.start_text(Open(Store(Remote(take problem)))))",
+        ),
+    }
+    let rig = OutageRig(clock, random, tasks, net, trace_sink, key, link: link_at.port)
+    let first = outage_serve(rig, "first start")
+    let activation = first.status.activation
+    let mut live = take first
+    for n in 1u64 .. 3 {
+        outage_bump(rig, live)
+        want(outage_count(rig, live) == n, "bucket outage: the first Place miscounted")
+    }
+    let mut acked = 2u64
+    for outage in 1u64 .. 3 {
+        latest.publish(offline, arc.new(true))
+        let OutagePlace(running: take killed, ..) = take live
+        let _ = task.cancel_join(take killed)
+        let before = outage_head(mut observer)
+        for attempt in 1u64 .. 3 {
+            let _ = channel.try_receive(drops)
+            match outage_open(rig, OUTAGE_OP_MS) {
+                Error(Error(Open(Store(Remote(Retriable(_)))))) => (),
+                Error(
+                    Error(take problem),
+                ) => fail("outage \(outage) start \(attempt): \(runner.start_text(take problem))"),
+                Error(Ok(_)) => fail("outage \(outage) start \(attempt) ended without a refusal"),
+                Ok(_) => fail("outage \(outage) start \(attempt) served without its Bucket"),
+            }
+            let Ok(()) = channel.try_receive(drops) else {
+                fail("outage \(outage) start \(attempt) never reached the cut link")
+            }
+        }
+        let during = outage_head(mut observer)
+        want(
+            during.claim == before.claim && during.progress == before.progress,
+            "bucket outage: a refused start moved the head",
+        )
+        latest.publish(offline, arc.new(false))
+        live = outage_serve(rig, "recovery \(outage)")
+        want(live.status.activation == activation, "bucket outage: recovery changed the activation")
+        want(
+            outage_count(rig, live) == acked,
+            "bucket outage: recovery lost or repeated an acknowledged call",
+        )
+        outage_bump(rig, live)
+        acked += 1
+        want(outage_count(rig, live) == acked, "bucket outage: the recovered Place miscounted")
+        let after = outage_head(mut observer)
+        want(
+            after.store == before.store
+                && after.activation == before.activation
+                && after.binding == before.binding
+                && after.claim.epoch > before.claim.epoch,
+            "bucket outage: recovery did not take over the same Store",
+        )
+    }
+    let OutagePlace(running: take served, stop: take stop, ..) = take live
+    outage_step("stopping the Place", channel.send(stop, ()))
+    let Ok(Ok(Stopped(_))) = task.join(take served) else {
+        fail("the recovered Place did not stop cleanly")
+    }
+    let _ = task.cancel_join(take link)
+    let _ = take observer
+    let _ = task.cancel_join(take bucket)
+}
