@@ -43,8 +43,8 @@ A `ScopedDir` slot is `\0xdg-FORM:APP`, with FORM one of `config`, `cache`,
 `data` or `state`. The launcher resolves it as `docs/spec/launch.md`
 ("Launcher-resolved directories") describes and adds no rights. It creates a
 missing writable directory of this registry, one 0700 component at a time,
-after every other entry grant is accepted, and creates nothing for a describe
-launch. A grant it cannot open exits 103 with one line on stderr:
+after every other entry grant is accepted, or before it reads a `file:` source,
+and creates nothing for a describe launch. A grant it cannot open exits 103 with one line on stderr:
 
 ```text
 not started: directory grant `xdg-config:APP` needs $XDG_CONFIG_HOME or $HOME set to an absolute path
@@ -1275,16 +1275,26 @@ and inode with the source's directory and all those above it. A root that
 matches, or an identity it cannot read, refuses with exit 103 before any source
 is read. `DirSecretOverlap` on stderr names the Dir parameter and the source.
 
-The entry wrapper opens an ordinary Dir itself, after startup has read the
-sources. When a program holds a `file:` source, each such Dir needs a kind 26
-parameter row after all others. Its second word points to a slot (pointer,
-length) holding `path`, `\0ro:path` or `\0in:path`, and its names row holds the
-Dir parameter. It has no mask bit and grants nothing. Startup opens the root
-only to compare it. A missing `path` or `\0ro:path` passes; any other failure
-refuses with exit 103. `\0in:path` starts at the running image's directory on
-Linux and always refuses on Darwin. The slots stay out of the directory table,
-which also decides which Store paths a command line may name. The wrapper opens
-the path again, so this does not detect a rename between the two opens.
+When a program holds a `file:` source, startup also opens the ordinary Dirs that
+the entry wrapper otherwise opens itself. Each needs a kind 26 parameter row after
+all others. Its second word points to a slot (pointer, length) holding `path`,
+`\0ro:path` or `\0in:path`, and its names row holds the Dir parameter. The row has
+no mask bit and its grants word matches no handle. The slots stay out of the
+directory table, which also decides which Store paths a command line may name.
+
+Config offset 408 points to one word for each kind 26 row, in row order. A word
+is one more than the descriptor. The global ELF function `hirsel_core_launch_roots`
+marks this table. The wrapper borrows each descriptor, adds the parameter's
+read-only right, and refuses a zero word with exit 103. Startup owns the
+descriptors, which are close-on-exec, and closes them after every task has joined
+or on refusal. The check and the program so use the same directory, whatever its
+path names later.
+
+A missing `path` is created after the first comparison, under the
+[creation rule](../../docs/spec/launch.md#launcher-resolved-directories), and then
+compared too. A missing `\0ro:path` refuses. `\0in:path` starts at the running
+image's directory. That directory must still hold the running image, and no link or
+`..` may leave it. Any other failure refuses with exit 103 before a source is read.
 
 `srtp_import(send)` and `srtp_import(receive)` seal, narrow and refuse other
 uses as `traffic_import` does. A narrowed import key refers to the original

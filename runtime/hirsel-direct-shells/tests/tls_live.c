@@ -2,6 +2,7 @@
 #include "tls_api.h"
 #include "tls_tickets.h"
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -861,6 +862,37 @@ static bool was_read(int watch) {
     return any;
 }
 
+static struct stat original;
+static int borrowed[2];
+static Word borrows;
+static bool replaced;
+
+// The entry wrapper runs here, after the check and the secret reads.
+static uint8_t borrow(Word ctx, Word cfg, Word out) {
+    Word *roots = (Word *)((Word *)cfg)[51];
+    if (replaced) assert(!rename("roots/other", "roots/moved") && !symlink("app/keys", "roots/other"));
+    for (Word i = 0; i < borrows; ++i) {
+        struct stat held;
+        assert(roots[i]);
+        borrowed[i] = (int)roots[i] - 1;
+        assert(fcntl(borrowed[i], F_GETFD) == FD_CLOEXEC && !fstat(borrowed[i], &held) && S_ISDIR(held.st_mode));
+        assert(!replaced || (held.st_dev == original.st_dev && held.st_ino == original.st_ino));
+        // No entry handle names the borrowed descriptor, in either right.
+        for (Word j = 0; j < ((Word *)cfg)[4]; ++j) {
+            Word handle = ((Word *)((Word *)cfg)[3])[j];
+            assert(handle != roots[i] && (handle & ~(1UL << 32)) != roots[i] - 1);
+        }
+    }
+    if (replaced) assert(!unlink("roots/other") && !rename("roots/moved", "roots/other"));
+    return enter(ctx, cfg, out);
+}
+
+static unsigned open_files(void) {
+    unsigned n = 0;
+    for (int fd = 0; fd < 1024; ++fd) n += fcntl(fd, F_GETFD) >= 0;
+    return n;
+}
+
 static void file_grants(void) {
     assert(!mkdir("roots", 0700) && !mkdir("roots/app", 0700) && !mkdir("roots/app/keys", 0700)
            && !mkdir("roots/app/keys/below", 0700) && !mkdir("roots/other", 0700));
@@ -904,32 +936,84 @@ static void file_grants(void) {
             }
         }
     }
-    // Rows for the directories that the entry wrapper opens later.
-    assert(!symlink("nowhere", "roots/dangling"));
-    struct { Word root[2]; unsigned status; } late[] = {
-        {SLOT("roots/app"), 103}, {SLOT("."), 103}, {SLOT("roots/alias"), 103}, {SLOT("\0ro:roots/app/keys"), 103},
-        {SLOT("../../../../../../../../../../../../../../../../../../../.."), 103}, {SLOT("\0in:roots/app"), 103},
-        {SLOT("\0in:."), 103}, {SLOT("\0in:roots/missing"), 103}, {SLOT("roots/other/plain.key"), 103},
-        {SLOT("\0view:ro::roots/other"), 103}, {SLOT("\0ro:"), 103}, {SLOT(""), 103}, {SLOT("roots\0/other"), 103},
-        {SLOT("roots/other"), 0}, {SLOT("\0ro:roots/app/keys/below"), 0}, {SLOT("\0in:roots/other"), 0},
-        {SLOT("roots/missing"), 0}, {SLOT("\0ro:roots/missing/below"), 0}, {SLOT("roots/dangling"), 0}
+    // Rows for the directories that the entry wrapper borrows.
+    assert(!symlink("nowhere", "roots/dangling") && !symlink("other", "roots/link"));
+    struct { Word root[2]; unsigned status; const char *made; } late[] = {
+        {SLOT("roots/app"), 103, 0}, {SLOT("."), 103, 0}, {SLOT("roots/alias"), 103, 0},
+        {SLOT("\0ro:roots/app/keys"), 103, 0},
+        {SLOT("../../../../../../../../../../../../../../../../../../../.."), 103, 0}, {SLOT("\0in:roots/app"), 103, 0},
+        {SLOT("\0in:."), 103, 0}, {SLOT("\0in:roots/missing"), 103, 0}, {SLOT("roots/other/plain.key"), 103, 0},
+        {SLOT("\0view:ro::roots/other"), 103, 0}, {SLOT("\0ro:"), 103, 0}, {SLOT(""), 103, 0}, {SLOT("roots\0/other"), 103, 0},
+        {SLOT("\0in:roots/link"), 103, 0}, {SLOT("\0in:roots/other/../other"), 103, 0}, {SLOT("\0in:roots/./other"), 103, 0},
+        {SLOT("\0ro:roots/missing/below"), 103, 0}, {SLOT("roots/dangling"), 103, 0},
+        {SLOT("roots/other/plain.key/made"), 103, 0},
+        {SLOT("roots/alias/made"), 0, "roots/app/made"}, {SLOT("roots/app/../made"), 0, "roots/made"},
+        {SLOT("roots/other"), 0, 0}, {SLOT("roots/link"), 0, 0}, {SLOT("\0ro:roots/app/keys/below"), 0, 0},
+        {SLOT("\0in:roots/other"), 0, 0}, {SLOT("./roots/other//made/deep/"), 0, "roots/other/made/deep"},
+        {SLOT("roots/app/keys/made"), 0, "roots/app/keys/made"}
     };
+    Word safe[2] = SLOT("roots/other"), fresh[2] = SLOT("roots/other/new");
     rows[1].source = sources[1];
+    input[4] = 0;
+    unsigned files = open_files();
     for (size_t i = 0; i < sizeof late / sizeof *late; ++i) {
-        for (size_t two = 0; two < 2; ++two) {
-            Word safe[2] = SLOT("roots/other");
-            Word last[] = {11,0, 11,0, 26,(Word)(two ? safe : late[i].root), 26,(Word)late[i].root};
+        for (borrows = 1; borrows < 3; ++borrows) {
+            Word last[] = {11,0, 11,0, 26,(Word)(borrows == 2 ? safe : late[i].root), 26,(Word)late[i].root};
             input[7] = (Word)last;
-            input[8] = 3 + two;
-            input[4] = 0;
+            input[8] = 2 + borrows;
             entered = false;
-            assert(hirsel_core_os_run(input, (Word)names[1], enter) == late[i].status);
-            assert(entered == !late[i].status && was_read(watch) == entered);
+            assert(hirsel_core_os_run(input, (Word)names[1], borrow) == late[i].status);
+            assert(entered == !late[i].status && was_read(watch) == entered && open_files() == files);
+            if (late[i].made) {
+                struct stat made;
+                assert(!stat(late[i].made, &made) && (made.st_mode & 07777) == 0700 && !rmdir(late[i].made));
+            }
         }
     }
+    assert(!rmdir("roots/other/made"));
+    // An overlap refuses before any root is created.
+    Word both[] = {11,0, 11,0, 26,(Word)fresh, 26,(Word)late[0].root};
+    input[7] = (Word)both;
+    assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103 && access("roots/other/new", F_OK));
+    // Another directory at the path after the check does not change the grant.
+    both[5] = both[7] = (Word)safe;
+    assert(!stat("roots/other", &original));
+    replaced = true;
+    borrows = 2;
+    entered = false;
+    assert(!hirsel_core_os_run(input, (Word)names[1], borrow) && entered && was_read(watch) && open_files() == files);
+#if defined(__x86_64__)
+    // QEMU reports the replacement as the running image.
+    // The image's directory no longer holds the running image under its name.
+    char image[4096], kept[4200];
+    ssize_t length = readlink("/proc/self/exe", image, sizeof image - 1);
+    assert(length > 0);
+    image[length] = 0;
+    snprintf(kept, sizeof kept, "%s.kept", image);
+    Word installed[2] = SLOT("\0in:roots/other");
+    both[5] = both[7] = (Word)installed;
+    fixture("replacement", "x", 1);
+    assert(!link(image, kept) && !rename("replacement", image));
+    unsigned refused = hirsel_core_os_run(input, (Word)names[1], unreachable);
+    assert(!rename(kept, image) && refused == 103 && !was_read(watch) && open_files() == files);
+#endif
+    replaced = false;
+    assert(!unlink("roots/link"));
     input[4] = 2;
     input[8] = 4;
     assert(!unlink("roots/dangling"));
+    // The directory table creates a missing root under the same rule.
+    Word below[2];
+    memcpy(below, dirs, sizeof below);
+    memcpy(dirs, fresh, sizeof fresh);
+    memcpy(dirs + 2, roots[1].root, sizeof roots[1].root);
+    input[7] = (Word)params[1];
+    assert(hirsel_core_os_run(input, (Word)names[1], unreachable) == 103 && !was_read(watch)
+           && access("roots/other/new", F_OK));
+    memcpy(dirs + 2, safe, sizeof safe);
+    entered = false;
+    assert(!hirsel_core_os_run(input, (Word)names[1], enter) && entered && was_read(watch) && !rmdir("roots/other/new"));
+    memcpy(dirs, below, sizeof below);
     // Only the second source is under the root.
     rows[0].source = (View)VIEW("file:roots/app/keys/secret.key");
     rows[1].source = (View)VIEW("file:roots/other/plain.key");

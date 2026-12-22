@@ -205,6 +205,8 @@ give the entry parameter the same authority as `host.read_only`.
   other non-directory gives the directory-grant diagnostic with the resolved path.
   Principals with write access inside the named path's ancestors can populate the tree.
   Creation runs after the other entry grants are checked, just before `main`.
+  A launch with a `file:` Secret creates them earlier, so that it can compare every
+  directory with the source before it reads the source (`DirSecretOverlap`).
   A replay, a describe launch and a launch whose directories are rebound (the dry
   run and the prepare launch) create nothing. For `check --against`, the
   `release-snapshot` and `snapshot-dry-run` operations use a private Store
