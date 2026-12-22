@@ -279,6 +279,15 @@ build. A profile counts how many runs reached each site.
 The profile records what was selected. `--coverage-out`, `--coverage-base`, `--coverage-targets` and `--coverage-runs`
 each imply `--coverage`.
 
+**The installed command** runs Direct images. A covered image sends each reached site to the
+runner on the test's captured output, framed apart from the program's own writes, which the
+row reports unchanged. The runner reads up to 64 MiB of it. A longer run is unobserved: its
+verdict stands and its row has `"coverage": null`. No site map or raw file is written, so
+`hirsel coverage merge` refuses `--map`, and profiles carry no shapes. A printed repro command
+keeps `--coverage`, because a simulation replay token names the build it ran. `--coverage` is
+refused with `--failed`, `--fail-each`, `--fixture` and `--link-only`, and for tests that take
+`Exec` or link foreign code.
+
 **`--laws --coverage`** observes laws and coverage. Each test prints its law
 rows and its coverage row, and `--json` carries both. The two observations are separate.
 Coverage never enters a law row or `law_strength`, and never creates a `sometimes`.

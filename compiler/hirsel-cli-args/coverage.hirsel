@@ -6,14 +6,28 @@ pub type Site: key {
     file: String,
     line: u64,
     col: u64,
+    end_line: u64,
+    end_col: u64,
     arm: String,
     src: String,
 }
 
+// One observed run: a test at a seed, or without one.
 pub type Run {
     name: String,
+    seed: Option[u64],
     passed: bool,
     hits: List[String],
+}
+
+pub type Test {
+    // Inclusive seed ranges, ascending and apart. They and `unseeded` name every selected
+    // run, observed or not.
+    seeds: List[(u64, u64)],
+    unseeded: bool,
+    runs: u64,
+    failed: u64,
+    hits: Map[String, bool],
 }
 
 pub type Profile {
@@ -21,11 +35,39 @@ pub type Profile {
     release: bool,
     scope: List[String],
     sites: Map[String, Site],
-    runs: Map[String, Run],
+    tests: Map[String, Test],
+    // Passed and failed runs that reached each site.
+    counts: Map[String, (u64, u64)],
+    unobserved: u64,
+    // Kept only when every run of the profile has its row.
+    rows: Option[List[Run]],
 }
 
-pub fn empty(target: String, release: bool) -> Profile {
-    Profile(target: clone(target), release, scope: [], sites: map.new(), runs: map.new())
+// Lines are 1-based and both ends are inclusive.
+pub type Target {
+    file: String,
+    begin: u64,
+    end: u64,
+}
+
+// The runs one profile may select. Reading a selection visits each of its seeds.
+const RUN_LIMIT: u64 = 16777216
+
+pub fn empty(target: String, release: bool, by_run: bool) -> Profile {
+    Profile(
+        target: clone(target),
+        release,
+        scope: [],
+        sites: map.new(),
+        tests: map.new(),
+        counts: map.new(),
+        unobserved: 0,
+        rows: if by_run {
+            Some([])
+        } else {
+            None
+        },
+    )
 }
 
 pub fn digest(raw: Bytes) -> String {
@@ -44,40 +86,197 @@ pub fn add_site(mut p: Profile, site: Site) -> Result[(), String] {
     Ok(())
 }
 
-pub fn add_run(mut p: Profile, take run: Run) -> Result[(), String] {
-    if map.contains(p.runs, run.name) {
-        return Error("same run twice: \(run.name)")
+fn blank_test() -> Test {
+    Test(seeds: [], unseeded: false, runs: 0, failed: 0, hits: map.new())
+}
+
+fn run_name(name: String, seed: Option[u64]) -> String {
+    match seed {
+        Some(n) => "\(name) at seed \(n)",
+        None => clone(name),
     }
-    map.insert(mut p.runs, clone(run.name), take run)
+}
+
+// Adds a range of seeds, or gives the first one already present.
+fn add_seeds(mut held: List[(u64, u64)], first: u64, last: u64) -> Option[u64] {
+    let mut out: List[(u64, u64)] = []
+    let mut lo = first
+    let mut hi = last
+    let mut placed = false
+    for (a, b) in held {
+        if b < first && first - b > 1 {
+            list.push(mut out, (a, b))
+        } else if a > last && a - last > 1 {
+            if !placed {
+                list.push(mut out, (lo, hi))
+                placed = true
+            }
+            list.push(mut out, (a, b))
+        } else if b < first {
+            lo = a
+        } else if a > last {
+            hi = b
+        } else {
+            return Some(
+                if a > first {
+                    a
+                } else {
+                    first
+                },
+            )
+        }
+    }
+    if !placed {
+        list.push(mut out, (lo, hi))
+    }
+    held = take out
+    None
+}
+
+fn add_selected(mut t: Test, name: String, seed: Option[u64]) -> Result[(), String] {
+    let repeated = match seed {
+        Some(n) => option.is_some(add_seeds(mut t.seeds, n, n)),
+        None => replace(mut t.unseeded, true),
+    }
+    if repeated {
+        return Error("same run twice: \(run_name(name, seed))")
+    }
     Ok(())
 }
 
+fn add_count(mut counts: Map[String, (u64, u64)], key: String, passed: u64, failed: u64) {
+    let (yes, no) = map.get_or(counts, key, (0u64, 0u64))
+    map.insert(mut counts, clone(key), (yes + passed, no + failed))
+}
+
+// Adds one run by the site indexes it reached, or as unobserved when its record is lost.
 pub fn record(
     mut p: Profile,
     keys: List[String],
     name: String,
+    seed: Option[u64],
     passed: bool,
-    data: Bytes,
+    reached: Option[List[u64]],
 ) -> Result[(), String] {
-    if list.len(data) % 8 != 0 {
-        return Error("incomplete coverage event")
+    let mut test = option.unwrap_or(map.remove(mut p.tests, name), blank_test())
+    let added = add_selected(mut test, name, seed)
+    if let (Ok(()), Some(indexes)) = (view added, view reached) {
+        let mut hits: List[String] = []
+        let mut seen: Map[u64, bool] = map.new()
+        for index in indexes {
+            if index >= list.len(keys) {
+                return Error("unknown coverage site")
+            }
+            if !map.contains(seen, index) {
+                map.insert(mut seen, index, true)
+                list.push(mut hits, clone(keys[index]))
+            }
+        }
+        if passed && !list.contains(hits, "\(name)#e") {
+            return Error("missing coverage entry for \(run_name(name, seed))")
+        }
+        let failed = if passed {
+            0u64
+        } else {
+            1u64
+        }
+        for key in hits {
+            add_count(mut p.counts, key, 1 - failed, failed)
+            map.insert(mut test.hits, clone(key), true)
+        }
+        test.runs += 1
+        test.failed += failed
+        if let Some(take mut rows) = replace(mut p.rows, None) {
+            list.push(mut rows, Run(name: clone(name), seed, passed, hits: take hits))
+            p.rows = Some(take rows)
+        }
+    } else if result.is_ok(added) {
+        p.unobserved += 1
     }
-    let mut hits: List[String] = []
+    map.insert(mut p.tests, clone(name), take test)
+    take added
+}
+
+// The site indexes of a run as function entries and arms.
+pub fn reached(keys: List[String], indexes: List[u64]) -> (u64, u64) {
+    let mut functions = 0u64
+    let mut arms = 0u64
     let mut seen: Map[u64, bool] = map.new()
-    for i in 0u64 .. list.len(data) / 8 {
-        let index: u64 = list.word_le(data, 8 * i)
-        if index >= list.len(keys) {
-            return Error("unknown coverage site")
-        }
-        if !map.contains(seen, index) {
+    for index in indexes {
+        if index < list.len(keys) && !map.contains(seen, index) {
             map.insert(mut seen, index, true)
-            list.push(mut hits, clone(keys[index]))
+            if string.ends_with(keys[index], "#e") {
+                functions += 1
+            } else {
+                arms += 1
+            }
         }
     }
-    if passed && !list.contains(hits, "\(name)#e") {
-        return Error("missing coverage entry for \(name)")
+    (functions, arms)
+}
+
+// For each test, the sites no other test of the profile reached.
+pub fn only(p: Profile) -> Map[String, u64] {
+    let mut tests: Map[String, u64] = map.new()
+    let mut sharing: Map[String, u64] = map.new()
+    for (_, test) in p.tests {
+        for (key, _) in test.hits {
+            map.insert(mut sharing, clone(key), map.get_or(sharing, key, 0u64) + 1)
+        }
     }
-    add_run(mut p, Run(name: clone(name), passed, hits: take hits))
+    for (name, test) in p.tests {
+        let mut n = 0u64
+        for (key, _) in test.hits {
+            if map.get_or(sharing, key, 0u64) == 1 {
+                n += 1
+            }
+        }
+        map.insert(mut tests, clone(name), n)
+    }
+    take tests
+}
+
+pub fn read_targets(raw: String) -> Result[List[Target], String] {
+    let mut out: List[Target] = []
+    let mut at = 0u64
+    let mut row = 0u64
+    while let Some((line, next)) = std.string.next_line(raw, at) {
+        at = next
+        row += 1
+        if string.is_empty(string.trim(line)) {
+            continue
+        }
+        let bad = "line \(row) is not {\"file\", \"begin_line\", \"end_line\"} with 1 <= begin_line <= end_line"
+        region r {
+            let doc = std.json.parse(r, line) ?=> |_| clone(bad)
+            let file = std.json.text_field(doc, "file") ?=> |_| clone(bad)
+            let begin = std.json.u64_field(doc, "begin_line") ?=> |_| clone(bad)
+            let end = std.json.u64_field(doc, "end_line") ?=> |_| clone(bad)
+            if begin == 0 || end < begin {
+                return Error(clone(bad))
+            }
+            list.push(mut out, Target(file: take file, begin, end))
+        }
+    }
+    Ok(take out)
+}
+
+// A target that names no directory matches the final component of a site's file.
+fn targeted(targets: List[Target], s: Site) -> bool {
+    for t in targets {
+        let same = if string.contains(t.file, "/") {
+            t.file == s.file
+        } else {
+            match std.string.rsplit_once(s.file, "/") {
+                Some((_, name)) => name == t.file,
+                None => t.file == s.file,
+            }
+        }
+        if same && s.line <= t.end && s.end_line >= t.begin {
+            return true
+        }
+    }
+    false
 }
 
 fn sorted[V](rows: Map[String, V]) -> List[String] {
@@ -89,14 +288,28 @@ fn sorted[V](rows: Map[String, V]) -> List[String] {
     take keys
 }
 
-fn selection(p: Profile) -> String {
+fn selection(p: Profile) -> (u64, String) {
     let mut encoded: Bytes = []
-    for name in sorted(p.runs) {
-        list.put_word_le(mut encoded, string.byte_len(name))
-        list.append(mut encoded, string.as_bytes(name))
-        list.put_word_le(mut encoded, 0u64)
+    let mut runs = 0u64
+    for name in sorted(p.tests) {
+        let test = option.unwrap(map.get(p.tests, name))
+        if test.unseeded {
+            runs += 1
+            list.put_word_le(mut encoded, string.byte_len(name))
+            list.append(mut encoded, string.as_bytes(name))
+            list.put_word_le(mut encoded, 0u64)
+        }
+        for (first, last) in test.seeds {
+            for i in 0u64 .. last - first + 1 {
+                runs += 1
+                list.put_word_le(mut encoded, string.byte_len(name))
+                list.append(mut encoded, string.as_bytes(name))
+                list.put_word_le(mut encoded, 8u64)
+                list.put_word_le(mut encoded, first + i)
+            }
+        }
     }
-    digest(encoded)
+    (runs, digest(encoded))
 }
 
 fn q(s: String) -> String {
@@ -122,12 +335,12 @@ fn bit(i: u64) -> u8 {
     1u8 << int.truncate(i % 8)
 }
 
-fn bitset(index: Map[String, u64], hits: List[String]) -> String {
+fn bitset[V](index: Map[String, u64], hits: Map[String, V]) -> String {
     let mut raw: Bytes = []
     for _ in 0u64 .. (map.len(index) + 7) / 8 {
         list.push(mut raw, 0u8)
     }
-    for key in hits {
+    for (key, _) in hits {
         let i = option.unwrap(map.get(index, key))
         raw[i / 8] = raw[i / 8] | bit(i)
     }
@@ -136,30 +349,60 @@ fn bitset(index: Map[String, u64], hits: List[String]) -> String {
     take out
 }
 
-fn counts(p: Profile) -> Map[String, (u64, u64)] {
-    let mut result: Map[String, (u64, u64)] = map.new()
-    for (_, run) in p.runs {
-        for key in run.hits {
-            let (yes, no) = map.get_or(result, key, (0u64, 0u64))
-            map.insert(
-                mut result,
-                clone(key),
-                if run.passed {
-                    (yes + 1, no)
-                } else {
-                    (yes, no + 1)
-                },
-            )
-        }
-    }
-    take result
-}
-
 fn totals(reached: u64, total: u64) -> String {
     "{\"reached\":\(reached),\"total\":\(total)}"
 }
 
-pub fn report(p: Profile, json: bool, diff: Option[String]) -> String {
+fn seeds_json(test: Test) -> String {
+    let mut ranges: List[String] = []
+    if test.unseeded {
+        list.push(mut ranges, "null")
+    }
+    for (first, last) in test.seeds {
+        list.push(mut ranges, "[\(first),\(last)]")
+    }
+    array(ranges)
+}
+
+fn run_order(a: Run, b: Run) -> Order {
+    if a.name != b.name {
+        return order.compare(a.name, b.name)
+    }
+    match (a.seed, b.seed) {
+        (Some(x), Some(y)) => order.compare(x, y),
+        (None, Some(_)) => Less,
+        (Some(_), None) => Greater,
+        (None, None) => Equal,
+    }
+}
+
+fn rows_json(index: Map[String, u64], held: List[Run]) -> String {
+    let mut rows = clone(held)
+    list.sort_stable(mut rows, run_order)
+    let mut out: List[String] = []
+    for run in rows {
+        let mut hits: Map[String, bool] = map.new()
+        for key in run.hits {
+            map.insert(mut hits, clone(key), true)
+        }
+        let seed = match run.seed {
+            Some(n) => "\(n)",
+            None => "null",
+        }
+        list.push(
+            mut out, "{\"definition\":\(q(run.name)),\"seed\":\(seed),\"build\":0,\"passed\":\(run.passed),\"reached\":\(q(bitset(index, hits)))}",
+        )
+    }
+    array(out)
+}
+
+// `targets` narrows the uncovered list and marks its rows. Totals never change.
+pub fn report(
+    p: Profile,
+    json: bool,
+    diff: Option[String],
+    targets: Option[List[Target]],
+) -> String {
     let keys = sorted(p.sites)
     let mut index: Map[String, u64] = map.new()
     let mut sites: List[String] = []
@@ -169,14 +412,13 @@ pub fn report(p: Profile, json: bool, diff: Option[String]) -> String {
     let mut lines = ""
     let mut entered = 0u64
     let mut taken = 0u64
-    let hits = counts(p)
     for i in 0u64 .. list.len(keys) {
         let key = view keys[i]
         map.insert(mut index, clone(key), i)
         let s = option.unwrap(map.get(p.sites, key))
-        let (passed, failed) = map.get_or(hits, key, (0u64, 0u64))
+        let (passed, failed) = map.get_or(p.counts, key, (0u64, 0u64))
         let entry = s.arm == ""
-        let place = "\"definition\":\(q(s.definition)),\"file\":\(q(s.file)),\"line\":\(s.line),\"col\":\(s.col)"
+        let place = "\"definition\":\(q(s.definition)),\"file\":\(q(s.file)),\"line\":\(s.line),\"col\":\(s.col),\"end_line\":\(s.end_line),\"end_col\":\(s.end_col)"
         let kind = if entry {
             list.push(
                 mut functions, "{\(place),\"src\":\(q(s.src)),\"entered_runs\":\(passed + failed)}",
@@ -193,50 +435,74 @@ pub fn report(p: Profile, json: bool, diff: Option[String]) -> String {
         }
         let site = "\"site\":\(q(key)),\(kind),\(place)"
         list.push(mut sites, "{\(site),\"passed_runs\":\(passed),\"failed_runs\":\(failed)}")
-        if passed + failed == 0 {
+        let shown = match view targets {
+            Some(ranges) => targeted(ranges, s),
+            None => true,
+        }
+        if passed + failed == 0 && shown {
             let state = if entry {
                 "never entered"
-            } else if map.contains(hits, "\(s.definition)#e") {
+            } else if map.contains(p.counts, "\(s.definition)#e") {
                 "arm not taken"
             } else {
                 "function not entered"
             }
-            list.push(mut uncovered, "{\(site),\"state\":\(q(state))}")
+            let mark = if option.is_some(targets) {
+                ",\"target\":true"
+            } else {
+                ""
+            }
+            list.push(mut uncovered, "{\(site),\"state\":\(q(state))\(mark)}")
             string.push(mut lines, "  \(s.file):\(s.line):\(s.col) \(key) \(state)\n")
         }
     }
     let nf = list.len(functions)
     let na = list.len(keys) - nf
+    let alone = only(p)
     if !json {
+        for name in sorted(p.tests) {
+            let test = option.unwrap(map.get(p.tests, name))
+            let mut nf = 0u64
+            for (key, _) in test.hits {
+                if string.ends_with(key, "#e") {
+                    nf += 1
+                }
+            }
+            let na = map.len(test.hits) - nf
+            string.push(
+                mut lines, "  \(name)  coverage \(nf) fn, \(na) arms, \(map.get_or(alone, name, 0u64)) only\n",
+            )
+        }
         return "coverage: functions \(entered)/\(nf), arms \(taken)/\(na)\n\(lines)\(option.unwrap_or(clone(diff), ""))"
     }
     let mut failures = 0u64
-    for name in sorted(p.runs) {
-        let run = option.unwrap(map.get(p.runs, name))
-        let failed = if run.passed {
-            0u64
-        } else {
-            1u64
-        }
-        failures += failed
+    let mut runs = 0u64
+    for name in sorted(p.tests) {
+        let test = option.unwrap(map.get(p.tests, name))
+        failures += test.failed
+        runs += test.runs
         list.push(
-            mut tests, "{\"definition\":\(q(name)),\"build\":0,\"seeds\":[null],\"runs\":1,\"failed_runs\":\(failed),\"reached\":\(q(bitset(index, run.hits)))}",
+            mut tests, "{\"definition\":\(q(name)),\"build\":0,\"seeds\":\(seeds_json(test)),\"runs\":\(test.runs),\"failed_runs\":\(test.failed),\"reached\":\(q(bitset(index, test.hits)))}",
         )
     }
-    let n = list.len(tests)
+    let by_run = match view p.rows {
+        Some(rows) => ",\"run_rows\":\(rows_json(index, rows))",
+        None => "",
+    }
+    let (selected, id) = selection(p)
     let extra = match diff {
         Some(d) => ",\"diff\":\(d)",
         None => ""
     }
     let build = "{\"engine\":\"direct\",\"optimize\":\(p.release),\"target\":\(q(p.target))}"
-    let run_info = "\"selection\":{\"tests\":\(n),\"runs\":\(n),\"digest\":\(q(selection(p)))},\"runs\":\(n),\"failed_runs\":\(failures),\"unobserved_runs\":0"
+    let run_info = "\"selection\":{\"tests\":\(list.len(tests)),\"runs\":\(selected),\"digest\":\(q(id))},\"runs\":\(runs),\"failed_runs\":\(failures),\"unobserved_runs\":\(p.unobserved)"
     let total = "{\"functions\":\(totals(entered, nf)),\"arms\":\(totals(taken, na)),\"unreferenced\":0}"
-    "{\"hirsel_coverage\":3,\"builds\":[\(build)],\"scope\":\(strings(p.scope)),\(run_info),\"totals\":\(total),\"functions\":\(array(functions)),\"sites\":\(array(sites)),\"tests\":\(array(tests)),\"uncovered\":\(array(uncovered)),\"unreferenced\":[]\(extra)}"
+    "{\"hirsel_coverage\":3,\"builds\":[\(build)],\"scope\":\(strings(p.scope)),\(run_info),\"totals\":\(total),\"functions\":\(array(functions)),\"sites\":\(array(sites)),\"tests\":\(array(tests))\(by_run),\"uncovered\":\(array(uncovered)),\"unreferenced\":[]\(extra)}"
 }
 
 pub fn difference(base: Profile, current: Profile, json: bool) -> String {
-    let before = counts(base)
-    let after = counts(current)
+    let before = view base.counts
+    let after = view current.counts
     let mut changed: Map[String, bool] = map.new()
     let mut gained: List[String] = []
     let mut lost: List[String] = []
@@ -265,8 +531,8 @@ pub fn difference(base: Profile, current: Profile, json: bool) -> String {
             }
         }
     }
-    let id = selection(base)
-    let different = id != selection(current)
+    let id = selection(base).1
+    let different = id != selection(current).1
     if json {
         return "{\"base\":\(q(id)),\"selection_changed\":\(different),\"reached\":{\"before\":\(n),\"after\":\(m)},\"gained\":\(strings(gained)),\"lost\":\(strings(lost)),\"changed_functions\":\(strings(sorted(changed)))}"
     }
@@ -286,6 +552,142 @@ pub fn difference(base: Profile, current: Profile, json: bool) -> String {
     take text
 }
 
+fn seed_ranges(row: std.json.Json, mut test: Test) -> Result[u64, String] {
+    let bad = "invalid coverage seeds"
+    let seeds = std.json.array_field(row, "seeds") ?=> |_| clone(bad)
+    let mut selected = 0u64
+    for i in 0u64 .. option.unwrap(std.json.array_len(seeds)) {
+        let item = option.unwrap(std.json.array_get(seeds, i))
+        if let Null = item {
+            if replace(mut test.unseeded, true) {
+                return Error(clone(bad))
+            }
+            selected += 1
+            continue
+        }
+        if std.json.array_len(item) != Some(2u64) {
+            return Error(clone(bad))
+        }
+        let (
+            Some(first),
+            Some(last),
+        ) = (
+            std.json.as_u64(option.unwrap(std.json.array_get(item, 0))),
+            std.json.as_u64(option.unwrap(std.json.array_get(item, 1))),
+        ) else {
+            return Error(clone(bad))
+        }
+        if last < first || last - first >= RUN_LIMIT || selected >= RUN_LIMIT {
+            return Error("a coverage profile holds at most \(RUN_LIMIT) runs")
+        }
+        if add_seeds(mut test.seeds, first, last) != None {
+            return Error(clone(bad))
+        }
+        selected += last - first + 1
+    }
+    Ok(selected)
+}
+
+fn reached_keys(row: std.json.Json, keys: List[String]) -> Result[List[String], String] {
+    let n = list.len(keys)
+    let text = std.json.text_field(row, "reached") ?=> |_| "invalid reach bitset"
+    let mut raw: Bytes = []
+    if !std.base64.decode(mut raw, string.as_bytes(text)) || list.len(raw) != (n + 7) / 8 {
+        return Error("invalid reach bitset")
+    }
+    let mut hits: List[String] = []
+    for j in 0u64 .. list.len(raw) * 8 {
+        if raw[j / 8] & bit(j) != 0 {
+            if j >= n {
+                return Error("invalid reach padding")
+            }
+            list.push(mut hits, clone(keys[j]))
+        }
+    }
+    Ok(take hits)
+}
+
+fn selects(test: Test, seed: Option[u64]) -> bool {
+    let Some(n) = seed else {
+        return test.unseeded
+    }
+    for (first, last) in test.seeds {
+        if n >= first && n <= last {
+            return true
+        }
+    }
+    false
+}
+
+// Run rows must name distinct selected runs and fold back to the profile that holds them.
+fn read_rows(
+    doc: std.json.Json,
+    profile: Profile,
+    keys: List[String],
+) -> Result[Option[List[Run]], String] {
+    let bad = "invalid coverage run rows"
+    if option.is_none(std.json.field(doc, "run_rows")) {
+        return Ok(None)
+    }
+    let items = std.json.array_field(doc, "run_rows") ?=> |_| clone(bad)
+    let mut rows: List[Run] = []
+    let mut folded = empty(profile.target, profile.release, false)
+    for i in 0u64 .. option.unwrap(std.json.array_len(items)) {
+        let row = option.unwrap(std.json.array_get(items, i))
+        let name = std.json.text_field(row, "definition") ?=> |_| clone(bad)
+        let passed = std.json.bool_field(row, "passed") ?=> |_| clone(bad)
+        let Some(place) = std.json.field(row, "seed") else {
+            return Error(clone(bad))
+        }
+        let seed: Option[u64] = if let Null = place {
+            None
+        } else {
+            let Some(n) = std.json.as_u64(place) else {
+                return Error(clone(bad))
+            }
+            Some(n)
+        }
+        let Some(test) = map.get(profile.tests, name) else {
+            return Error(clone(bad))
+        }
+        if std.json.u64_field(row, "build") != Ok(0u64) || !selects(test, seed) {
+            return Error(clone(bad))
+        }
+        let hits = reached_keys(row, keys)?
+        let mut held = option.unwrap_or(map.remove(mut folded.tests, name), blank_test())
+        add_selected(mut held, name, seed)?
+        held.runs += 1
+        let failed = if passed {
+            0u64
+        } else {
+            1u64
+        }
+        held.failed += failed
+        for key in hits {
+            add_count(mut folded.counts, key, 1 - failed, failed)
+            map.insert(mut held.hits, clone(key), true)
+        }
+        map.insert(mut folded.tests, clone(name), take held)
+        list.push(mut rows, Run(name: take name, seed, passed, hits: take hits))
+    }
+    for (name, test) in profile.tests {
+        let (runs, failed, reached) = match map.get(folded.tests, name) {
+            Some(held) => (held.runs, held.failed, map.len(held.hits)),
+            None => (0u64, 0u64, 0u64),
+        }
+        if test.runs != runs || test.failed != failed || map.len(test.hits) != reached {
+            return Error("run rows disagree with \(name)")
+        }
+    }
+    for key in keys {
+        if map.get_or(profile.counts, key, (0u64, 0u64))
+            != map.get_or(folded.counts, key, (0u64, 0u64)) {
+            return Error("run rows disagree with \(key)")
+        }
+    }
+    Ok(Some(take rows))
+}
+
 fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
     let bad = "invalid coverage profile"
     if std.json.u64_field(doc, "hirsel_coverage") ?=> |_| "missing coverage version" != 3 {
@@ -302,7 +704,7 @@ fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
     }
     let target = std.json.text_field(build, "target") ?=> |_| clone(bad)
     let release = std.json.bool_field(build, "optimize") ?=> |_| clone(bad)
-    let mut profile = empty(target, release)
+    let mut profile = empty(target, release, false)
     let scopes = std.json.array_field(doc, "scope") ?=> |_| clone(bad)
     for i in 0u64 .. option.unwrap(std.json.array_len(scopes)) {
         let Some(name) = std.json.as_text(option.unwrap(std.json.array_get(scopes, i))) else {
@@ -323,7 +725,6 @@ fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
     }
     let sites = std.json.array_field(doc, "sites") ?=> |_| clone(bad)
     let n = option.unwrap(std.json.array_len(sites))
-    let mut expected: List[(u64, u64)] = []
     let mut keys: List[String] = []
     for i in 0u64 .. n {
         let row = option.unwrap(std.json.array_get(sites, i))
@@ -350,6 +751,8 @@ fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
         let file = std.json.text_field(row, "file") ?=> |_| clone(bad)
         let line = std.json.u64_field(row, "line") ?=> |_| clone(bad)
         let col = std.json.u64_field(row, "col") ?=> |_| clone(bad)
+        let end_line = std.json.u64_field(row, "end_line") ?=> |_| clone(bad)
+        let end_col = std.json.u64_field(row, "end_col") ?=> |_| clone(bad)
         add_site(
             mut profile,
             Site(
@@ -358,59 +761,64 @@ fn read_doc(doc: std.json.Json) -> Result[Profile, String] {
                 file: take file,
                 line,
                 col,
+                end_line,
+                end_col,
                 arm: take arm,
                 src: clone(src),
             ),
         )?
-        list.push(mut keys, take key)
         let passed = std.json.u64_field(row, "passed_runs") ?=> |_| clone(bad)
         let failed = std.json.u64_field(row, "failed_runs") ?=> |_| clone(bad)
-        list.push(mut expected, (passed, failed))
+        if passed != 0 || failed != 0 {
+            map.insert(mut profile.counts, clone(key), (passed, failed))
+        }
+        list.push(mut keys, take key)
     }
     let tests = std.json.array_field(doc, "tests") ?=> |_| clone(bad)
+    let mut observed = 0u64
     let mut failures = 0u64
+    let mut selected = 0u64
+    let mut touched: Map[String, bool] = map.new()
     for i in 0u64 .. option.unwrap(std.json.array_len(tests)) {
         let row = option.unwrap(std.json.array_get(tests, i))
         let name = std.json.text_field(row, "definition") ?=> |_| clone(bad)
-        let failed = std.json.u64_field(row, "failed_runs") ?=> |_| clone(bad)
-        let runs = std.json.u64_field(row, "runs") ?=> |_| clone(bad)
-        let id = std.json.u64_field(row, "build") ?=> |_| clone(bad)
-        let seeds = std.json.array_field(row, "seeds") ?=> |_| clone(bad)
-        if runs != 1 || failed > 1 || id != 0 || std.json.array_len(seeds) != Some(1u64) {
-            return Error("expected one unseeded run per test")
+        let mut test = blank_test()
+        test.runs = std.json.u64_field(row, "runs") ?=> |_| clone(bad)
+        test.failed = std.json.u64_field(row, "failed_runs") ?=> |_| clone(bad)
+        let here = seed_ranges(row, mut test)?
+        if std.json.u64_field(row, "build") != Ok(0u64)
+            || test.runs > here
+            || test.failed > test.runs
+            || map.contains(profile.tests, name) {
+            return Error("invalid coverage runs for \(name)")
         }
-        let Null = option.unwrap(std.json.array_get(seeds, 0)) else {
-            return Error("expected an unseeded run")
+        observed += test.runs
+        failures += test.failed
+        selected += here
+        if selected > RUN_LIMIT {
+            return Error("a coverage profile holds at most \(RUN_LIMIT) runs")
         }
-        failures += failed
-        let text = std.json.text_field(row, "reached") ?=> |_| clone(bad)
-        let mut raw: Bytes = []
-        if !std.base64.decode(mut raw, string.as_bytes(text)) || list.len(raw) != (n + 7) / 8 {
-            return Error("invalid reach bitset")
+        for take key in reached_keys(row, keys)? {
+            map.insert(mut touched, clone(key), true)
+            map.insert(mut test.hits, take key, true)
         }
-        let mut hits: List[String] = []
-        for j in 0u64 .. list.len(raw) * 8 {
-            if raw[j / 8] & bit(j) != 0 {
-                if j >= n {
-                    return Error("invalid reach padding")
-                }
-                list.push(mut hits, clone(keys[j]))
-            }
-        }
-        add_run(mut profile, Run(name: take name, passed: failed == 0, hits: take hits))?
+        map.insert(mut profile.tests, take name, take test)
     }
     let runs = std.json.u64_field(doc, "runs") ?=> |_| clone(bad)
     let failed = std.json.u64_field(doc, "failed_runs") ?=> |_| clone(bad)
-    let missing = std.json.u64_field(doc, "unobserved_runs") ?=> |_| clone(bad)
-    if runs != map.len(profile.runs) || failed != failures || missing != 0 {
+    profile.unobserved = std.json.u64_field(doc, "unobserved_runs") ?=> |_| clone(bad)
+    if runs != observed || failed != failures || selected - observed != profile.unobserved {
         return Error("inconsistent run totals")
     }
-    let actual = counts(profile)
-    for i in 0u64 .. n {
-        if map.get_or(actual, keys[i], (0u64, 0u64)) != expected[i] {
-            return Error("inconsistent site counts for \(keys[i])")
+    for key in keys {
+        let (yes, no) = map.get_or(profile.counts, key, (0u64, 0u64))
+        if map.contains(touched, key) != map.contains(profile.counts, key)
+            || no > failed
+            || yes > runs - failed {
+            return Error("inconsistent site counts for \(key)")
         }
     }
+    profile.rows = read_rows(doc, profile, keys)?
     Ok(take profile)
 }
 
@@ -428,8 +836,33 @@ pub fn merge(mut left: Profile, right: Profile) -> Result[(), String] {
     for (_, site) in right.sites {
         add_site(mut left, site)?
     }
-    for (_, run) in right.runs {
-        add_run(mut left, clone(run))?
+    for (name, from) in right.tests {
+        let mut into = option.unwrap_or(map.remove(mut left.tests, name), blank_test())
+        if from.unseeded {
+            add_selected(mut into, name, None)?
+        }
+        for (first, last) in from.seeds {
+            if let Some(n) = add_seeds(mut into.seeds, first, last) {
+                return Error("same run twice: \(run_name(name, Some(n)))")
+            }
+        }
+        into.runs += from.runs
+        into.failed += from.failed
+        for (key, _) in from.hits {
+            map.insert(mut into.hits, clone(key), true)
+        }
+        map.insert(mut left.tests, clone(name), take into)
+    }
+    for (key, (passed, failed)) in right.counts {
+        add_count(mut left.counts, key, passed, failed)
+    }
+    left.unobserved += right.unobserved
+    let held = replace(mut left.rows, None)
+    if let (Some(take mut rows), Some(more)) = (take held, view right.rows) {
+        for run in more {
+            list.push(mut rows, clone(run))
+        }
+        left.rows = Some(take rows)
     }
     for name in right.scope {
         if !list.contains(left.scope, name) {
@@ -441,13 +874,13 @@ pub fn merge(mut left: Profile, right: Profile) -> Result[(), String] {
 }
 
 pub fn test_difference(p: Profile, name: String, json: bool) -> Result[String, String] {
-    if !map.contains(p.runs, name) {
+    if !map.contains(p.tests, name) {
         return Error("no coverage for test \(name)")
     }
     let mut selected: Map[String, bool] = map.new()
     let mut rest: Map[String, bool] = map.new()
-    for (test, run) in p.runs {
-        for key in run.hits {
+    for (test, row) in p.tests {
+        for (key, _) in row.hits {
             if test == name {
                 map.insert(mut selected, clone(key), true)
             } else {

@@ -28,6 +28,15 @@ fn coverage_sites(
         }
         let src = coverage.digest(list.slice(m.source, start, end))
         let (file, line, col) = check.source_position(m, mut lines, at)
+        let (
+            _,
+            end_line,
+            end_col,
+        ) = check.source_position(
+            m,
+            mut lines,
+            int.narrow(source.lex.end(source.syntax.token(m, f.name).span)),
+        )
         let entry = "\(name)#e"
         coverage.add_site(
             mut p,
@@ -37,6 +46,8 @@ fn coverage_sites(
                 file: take file,
                 line,
                 col,
+                end_line,
+                end_col,
                 arm: "",
                 src: clone(src),
             ),
@@ -57,6 +68,11 @@ fn coverage_sites(
             }
             let span = source.syntax.expr_span(m, anchor)
             let (path, row, column) = check.source_position(m, mut lines, span.start)
+            let (
+                _,
+                end_row,
+                end_column,
+            ) = check.source_position(m, mut lines, int.narrow(source.lex.end(span)))
             let lo: u64 = int.widen(span.start)
             if lo < start {
                 return Error("invalid coverage anchor")
@@ -73,6 +89,8 @@ fn coverage_sites(
                             file: clone(path),
                             line: row,
                             col: column,
+                            end_line: end_row,
+                            end_col: end_column,
                             arm: clone(arm),
                             src: clone(src),
                         ),
@@ -83,6 +101,28 @@ fn coverage_sites(
         }
     }
     Ok(take keys)
+}
+
+fn simulation_grants(c: check.Checked, row: u32) -> bool {
+    for ty in view c.signatures[int.widen(row)].params {
+        if ty != types.TASKS && ty != types.ENV {
+            return false
+        }
+    }
+    true
+}
+
+fn seed_entry(mut c: check.Checked) -> Result[(), PrepareError] {
+    // ReplaceNonDir retains declared directories even when no selected test takes one.
+    let mut held = simulation_grants(c, option.unwrap(c.entry))
+    for (row, _) in c.test_dispatch {
+        held = held && simulation_grants(c, row)
+    }
+    if !held {
+        return Error(CheckFailed("simulation of live test grants is unsupported"))
+    }
+    c.seeded_test = true
+    Ok(())
 }
 
 // Use the normal selected-test checker, shell, grant admission and scheduler.
@@ -111,30 +151,38 @@ fn covered_image(
     worker_grant(streams, opts.native) ?=> |why| CheckFailed(clone(why))
     let mut c = check.check_entry(mut m, Some(take entry))
         ?=> |r| CheckFailed(driver_call.format_refusal(m, r))
+    check.bind_worker_threads(mut c, input)
     c.worker_count = opts.native.workers
+    c.observe_laws = opts.inputs.laws
+    if opts.runs != evaluator.remote_test_client_plan.Once {
+        seed_entry(mut c)?
+    }
     let grants = test_grants(launcher, m, mut c, input, run.names[0], opts.grants)?
-    if lower.task_root(c)
-        || lower.scoped_root(c)
-        || lower.host_exec(c)
-        || !list.is_empty(input.foreign)
-        || list.contains(opts.grants, "Stdout") {
-        return Error(CheckFailed(
-            "coverage requires a standalone test without stdout or foreign code",
-        ))
+    if lower.host_exec(c) || !list.is_empty(input.foreign) {
+        return Error(CheckFailed("coverage requires tests without Exec or foreign code"))
     }
     let rights = sealed_rights(m, c, input, run.directory, run.location, run.names[0])?
     keys = coverage_sites(m, mut c, input.selected, mut profile) ?=> |why| Compile(clone(why))
+    let (
+        take active,
+        take descriptor,
+    ) = if c.seeded_test || lower.task_root(c) || lower.scoped_root(c) {
+        load_tasks_shell(launcher)?
+    } else {
+        (take shell, descriptor_pin())
+    }
     let pin = standalone.Pin(
-        target: standalone.shell_target(shell),
-        shell_digest: Some(descriptor_pin()),
+        target: standalone.shell_target(active),
+        shell_digest: Some(take descriptor),
         image_digest: None,
         abi_digest: None,
         entry_origin: None,
         output_limit: standalone.OUTPUT_LIMIT,
     )
     let mut session = native.one_shot()
-    let data = standalone.compile_standalone(mut session, m, c, grants, shell, pin)
+    let made = standalone.compile_standalone(mut session, m, c, grants, active, pin)
         ?=> |fault| Compile(standalone.fault_text(fault))
+    let data = runnable_image(launcher.workspace, launcher.toolchain, take made)?
     let digest = standalone.sha256_bytes(data)
     let (take image, device, inode) = seal_run(data) ?=> prepare_exec
     let mut images: List[HostFile] = list.new()
@@ -168,15 +216,26 @@ pub fn cover(
     spec: driver.TestSpec,
     mut profile: coverage.Profile,
 ) -> Result[List[evaluator.test_report.TestResult], String] waits {
-    let opts = view spec.options
-    if opts.runs != evaluator.remote_test_client_plan.Once
-        || opts.inputs.laws
-        || opts.try_sends != None
-        || opts.link_only
-        || !list.is_empty(spec.fixtures) {
-        return Error(
-            "coverage requires ordinary executable tests without law observation or fixtures",
-        )
+    let mut opts = clone(spec.options)
+    opts.controls.covered = true
+    let sweeping = if let Some(_) = view opts.controls.sweep {
+        true
+    } else {
+        false
+    }
+    for (
+        used,
+        flag,
+    ) in [
+        (opts.try_sends != None, "--try-sends"),
+        (opts.link_only, "--link-only"),
+        (opts.failed, "--failed"),
+        (sweeping, "--fail-each"),
+        (!list.is_empty(spec.fixtures), "--fixture"),
+    ] {
+        if used {
+            return Error("--coverage does not support \(flag)")
+        }
     }
     let mut rows: List[evaluator.test_report.TestResult] = []
     let mut state = progress(0)
@@ -216,17 +275,40 @@ pub fn cover(
             if results[i].cause == Some("not_run") {
                 continue
             }
-            let data = replace(mut results[i].stdout, [])
+            let hits: Option[List[u64]] = match replace(mut results[i].coverage, Some(None)) {
+                Some(Some(take reach)) => Some(clone(reach.sites)),
+                _ => None,
+            }
             coverage.record(
                 mut profile,
                 keys,
                 results[i].name,
+                results[i].seed,
                 evaluator.test_report.succeeded(results[i]),
-                data,
+                clone(hits),
             )?
+            if let Some(sites) = view hits {
+                let (functions, arms) = coverage.reached(keys, sites)
+                results[i]
+                    .coverage = Some(Some(evaluator.test_report.Reach(
+                    sites: [],
+                    functions,
+                    arms,
+                    only: 0,
+                )))
+            }
         }
         for take row in results {
             list.push(mut rows, take row)
+        }
+    }
+    let alone = coverage.only(profile)
+    for i in 0u64 .. list.len(rows) {
+        let only = map.get_or(alone, rows[i].name, 0u64)
+        if let Some(Some(take reach)) = clone(rows[i].coverage) {
+            let mut filled = take reach
+            filled.only = only
+            rows[i].coverage = Some(Some(take filled))
         }
     }
     Ok(take rows)
@@ -523,12 +605,20 @@ fn sim_again(
     let mut row = if ready == 0 {
         let mut done = take child
         let status = exec.wait(mut done, Never)?
-        finish_active(take slot, status, sample_time(), None, mut quiet, 0)?
+        finish_active(take slot, status, sample_time(), None, mut quiet, 0, opts.controls.covered)?
     } else {
         // Dropping the child kills its process group.
         let _ = take child
         let why = Some(("timed_out", "the repeated run timed out"))
-        finish_active(take slot, Signalled(9u8), sample_time(), take why, mut quiet, 0)?
+        finish_active(
+            take slot,
+            Signalled(9u8),
+            sample_time(),
+            take why,
+            mut quiet,
+            0,
+            opts.controls.covered,
+        )?
     }
     observed(mut row, opts, mut quiet)
     finish_test_dir(p.workspace, cwd, opts, mut row)?

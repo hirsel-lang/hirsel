@@ -408,8 +408,7 @@ flag (R28).
 | `hirsel coverage diff BASE NEW [--json]` | lists the sites reached in one profile and not the other |
 | `hirsel coverage diff PROFILE --test DEFINITION [--json]` | lists the sites only the profile's other tests reached, and only that test reached |
 
-Each coverage option implies `--coverage`. A narrowed run is allowed. Each coverage test
-build writes its site map beside its executable as `HEX.covmap`. Coverage never changes an
+Each coverage option implies `--coverage`. A narrowed run is allowed. Coverage never changes an
 exit code: `hirsel test` exits as it does without it, and `hirsel coverage` exits 0 when it
 reports, 1 when it refuses an input (another format version, or inputs from builds of
 different sources) and 2 on usage errors.
