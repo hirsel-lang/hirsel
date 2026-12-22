@@ -73,8 +73,10 @@ void hirsel_core_step_leave(HirselCoreContext *);
 typedef struct { bool caught; uint64_t site; } HirselStepCatch;
 HirselStepCatch hirsel_core_step_catch(HirselCoreContext *);
 uint8_t hirsel_core_step_out(HirselCoreContext *, uint64_t site);
-/* FAIL-17. Records a refused activation entry as a Stack cause at site and
-   releases the cleanup margin on the first refusal; returns 1. */
+/* FAIL-17. Returns 0 when the frame fits after lowering the context's stack
+   limit, and the entry continues. Otherwise records the refused entry as a
+   Stack cause at site, releases the cleanup margin on the first refusal and
+   returns 1. */
 uint8_t hirsel_core_stack_out(HirselCoreContext *, uint64_t site);
 /* Charges units of one counted work kind (shift, weight); returns 1 when the
    step bound stops it. */

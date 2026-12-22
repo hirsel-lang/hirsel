@@ -265,6 +265,9 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
 * `rt.chacha20(initial, output)` performs ten double rounds and feed-forward
   on a 64-byte state. Both kernels require only SSE2 or Advanced SIMD.
 * `rt.reverse64(x)` reverses byte order.
+* `rt.any_set(p, n)` returns the OR of the 64-bit words in the range, so zero
+  means it is all zero. The pointer is 16-byte aligned and the length a nonzero
+  multiple of 64.
 * `rt.add25519(dst, a, b)` and `rt.sub25519(dst, a, b)` operate limbwise
   on five radix-2⁵¹ limbs. Subtraction adds 3p before subtracting.
   `rt.mul25519(dst, a, b)` folds products modulo 2²⁵⁵ − 19 and propagates

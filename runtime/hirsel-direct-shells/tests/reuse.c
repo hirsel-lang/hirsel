@@ -65,13 +65,18 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
     return 0;
 }
 
-// Use one frame layout for both visits to the recycled stack.
+// Use one frame layout for every visit to the recycled stack.
 static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
-    (void)ctx;
     Word prev = *(Word *)input;
     volatile unsigned char buf[98304];
-    if (!prev) {
-        for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+    if (prev < 2) {
+        // Compiled code tests its limit once it has a frame. That test alone
+        // shows how deep the second visit went, as it writes only one byte.
+        if (prev) {
+            assert((Word)&buf[0] < ((Word *)ctx)[3] && !hirsel_core_stack_out(ctx, 0));
+            assert((Word)&buf[0] >= ((Word *)ctx)[3]);
+        }
+        for (size_t i = 0; i < (prev ? 1 : sizeof buf); ++i) buf[i] = 0x5a;
         *(Word *)result = (Word)&buf[0];
         return 0;
     }
@@ -83,10 +88,24 @@ static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result,
     return 0;
 }
 
+static uint8_t exhaust(Context *ctx, void *result, void *input) {
+    volatile unsigned char buf[8 << 20];
+    buf[0] = 1;
+    assert(hirsel_core_stack_out(ctx, 0) == 1);
+    HirselCoreCauseCell *causes = hirsel_core_causes_take(ctx);
+    assert(causes);
+    hirsel_core_causes_drop(causes);
+    *(Word *)result = *(Word *)input + buf[0];
+    return 0;
+}
+
 static void stack_isolation(Context *ctx) {
-    Word addr = join(ctx, spawn(ctx, probe_stack, 0));
-    assert(addr);
-    assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
+    for (Word sparse = 0; sparse < 2; ++sparse) {
+        Word addr = join(ctx, spawn(ctx, probe_stack, sparse));
+        assert(addr > 1);
+        assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
+    }
+    assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
 }
 
 static void live_stacks(Context *ctx) {

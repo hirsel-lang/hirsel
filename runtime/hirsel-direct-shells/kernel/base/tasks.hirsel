@@ -119,11 +119,37 @@ fn start_stack(t: u64) noalloc {
     let reserve = rt.load64(ctx + 368)
     let stack = task_stack(rt.load64(ctx + 344), reserve)
     let top = stack + guard_size() + reserve
-    rt.store64(ctx + 24, top - 7864320)
+    rt.store64(ctx + 24, top - 16384)
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_task
     rt.store64(t, top - switch_size())
     rt.store64(t + 32, stack)
+}
+
+// The low six bits of a task's stack address hold its deepest suspension in
+// whole pages, at most 31, and 32 once `hirsel_core_open_stack` has run.
+@private_kernel
+fn stack_top(t: u64) -> u64 noalloc {
+    let stack = rt.load64(t + 32)
+    stack - (stack & 63) + guard_size() + rt.load64(rt.load64(t + 16) + 368)
+}
+
+// A task's stack limit starts at the foot of the slice that retirement always
+// scrubs, so compiled code cannot pass it unnoticed. Move it down to the real
+// limit, note that deeper pages need scrubbing too, and return it.
+@private_kernel
+pub fn hirsel_core_open_stack(ctx: u64) -> u64 noalloc {
+    let t = rt.load64(ctx + 232)
+    let stack = if t == 0 {
+        0
+    } else {
+        rt.load64(t + 32)
+    }
+    if stack != 0 && rt.load64(ctx + 24) != 0 {
+        rt.store64(t + 32, stack | 32)
+        rt.store64(ctx + 24, stack_top(t) - 7864320)
+    }
+    rt.load64(ctx + 24)
 }
 
 // Linux flushes every core's TLB when two threads discard pages at once, even
@@ -150,14 +176,18 @@ fn discard_cold(turn: u64, stack: u64, n: u64) -> bool noalloc {
 // stays protected and every task in this run has the same reservation.
 // Retain and zero a warm slice at the top of cached stacks to eliminate
 // repeated minor page faults on stack reuse while still discarding deeper
-// pages and preserving cross-task isolation. The slice is 16 KiB, or as
-// deep as the task ever suspended up to 128 KiB while fewer than 128 stacks
-// are cached: a task that parks inside a deep call tends to be followed by
-// another doing the same. Avoid zeroing stacks that will not fit in the
-// cache bin (bin lock is taken only after scrubbing so no concurrent
+// pages and preserving cross-task isolation. A task that never left the slice
+// has no deeper pages to discard, so it needs no system call. The slice is
+// 16 KiB, or as deep as the task ever suspended up to 128 KiB while fewer than
+// 128 stacks are cached: a task that parks inside a deep call tends to be
+// followed by another doing the same. Avoid zeroing stacks that will not fit
+// in the cache bin (bin lock is taken only after scrubbing so no concurrent
 // task_stack can observe an unscrubbed mapping).
 @private_kernel
-fn retire_stack(ctx: u64, stack: u64, depth: u64) noalloc {
+fn retire_stack(ctx: u64, t: u64) noalloc {
+    let marks = rt.load64(t + 32) & 63
+    let stack = rt.load64(t + 32) - marks
+    let depth = marks & 31
     let reserve = rt.load64(ctx + 368)
     let guard = guard_size()
     let root = rt.load64(ctx + 344)
@@ -171,7 +201,11 @@ fn retire_stack(ctx: u64, stack: u64, depth: u64) noalloc {
     if reserve <= 67108864 && cached < page_bin_limit(10) {
         let ok = if reserve > warm {
             let cold = reserve - warm
-            if discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold) {
+            // Runtime frames have no limit check. Each call leaves a nonzero
+            // frame record and a frame of a page or more marks every page it
+            // spans as it returns, so none can write below a clear page.
+            if (marks < 32 && rt.any_set(stack + cold, guard) == 0)
+                || discard_cold(bin + rt.offset_of(PageBin, scrub), stack + guard, cold) {
                 rt.zero(stack + guard + cold, warm)
                 true
             } else {
@@ -189,13 +223,10 @@ fn retire_stack(ctx: u64, stack: u64, depth: u64) noalloc {
     }
 }
 
-// The low five bits of a task's stack address hold its deepest suspension
-// in whole pages.
 @private_kernel
 fn note_depth(t: u64) noalloc {
     let stack = rt.load64(t + 32)
-    let top = (stack - (stack & 31)) + guard_size() + rt.load64(rt.load64(t + 16) + 368)
-    let depth = (top - rt.load64(t)) >> 12
+    let depth = (stack_top(t) - rt.load64(t)) >> 12
     if stack != 0 && depth > (stack & 31) {
         rt.store64(
             t + 32,
@@ -280,9 +311,8 @@ fn run_one(q: u64) -> bool noalloc {
             enqueue(q, t)
         } else {
             // The entry thread retains the root stack through reporting.
-            let stack = rt.load64(t + 32)
-            if stack != 0 {
-                retire_stack(rt.load64(t + 16), stack - (stack & 31), stack & 31)
+            if rt.load64(t + 32) != 0 {
+                retire_stack(rt.load64(t + 16), t)
             }
             if q != t + 128 {
                 complete_task(t)
