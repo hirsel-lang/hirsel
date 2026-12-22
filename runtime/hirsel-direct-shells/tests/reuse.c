@@ -232,6 +232,46 @@ static void waiter_sweep(Context *ctx) {
     assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
 }
 
+enum { Volleys = 4096 };
+static HirselCoreChannelNew court[2];
+static unsigned volleys, seen;
+
+static uint8_t volley(Context *ctx, void *result, void *input) {
+    Word side = *(Word *)input, value = 0;
+    for (unsigned i = 0; i < Volleys; ++i) {
+        if (side) assert(hirsel_core_receive(ctx, court[0].receiver, &value, 0).transferred);
+        assert(!hirsel_core_send(ctx, court[side].sender, &value, 0).status);
+        if (!side) assert(hirsel_core_receive(ctx, court[1].receiver, &value, 0).transferred);
+        volleys += !side;
+    }
+    *(Word *)result = side;
+    return 0;
+}
+
+static uint8_t look(Context *ctx, void *result, void *input) {
+    (void)ctx;
+    seen = volleys;
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+// Two fibers that keep waking each other must not hold off a ready sibling.
+static void busy_siblings(Context *ctx) {
+    HirselCoreValueLayout word = {8, 8, 8, NULL};
+    for (unsigned i = 0; i < 2; ++i) {
+        court[i] = hirsel_core_channel_new(ctx, 1, word, 0);
+        assert(court[i].sender && !court[i].status);
+    }
+    HirselCoreTask *far = spawn(ctx, volley, 1), *near = spawn(ctx, volley, 0);
+    HirselCoreTask *third = spawn(ctx, look, 7);
+    assert(!join(ctx, near) && join(ctx, far) == 1 && join(ctx, third) == 7);
+    assert(volleys == Volleys && seen < Volleys);
+    for (unsigned i = 0; i < 2; ++i) {
+        hirsel_core_sender_drop(court[i].sender);
+        assert(!hirsel_core_receiver_drop(ctx, court[i].receiver));
+    }
+}
+
 static uint8_t send_buffer(Context *ctx, void *result, void *input) {
     Word buffer[] = {(Word)"data", 4, 0};
     HirselCoreConnSend r = hirsel_core_conn_send(ctx, (Channel *)*(Word *)input, buffer, 0, true);
@@ -459,6 +499,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     hirsel_core_client_drop(ctx, full.sender);
     wakeups(ctx, c);
     waiter_sweep(ctx);
+    busy_siblings(ctx);
     budget_wait(ctx);
     port_limits(ctx);
     stack_isolation(ctx);
