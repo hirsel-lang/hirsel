@@ -302,3 +302,106 @@ fn wide_place(
     }
     Ok(Some(p))
 }
+
+// Marks the step of a field path that leaves the value for shared storage. A write past it
+// can replace that storage, so nothing beyond it counts as a separate place.
+const FAR_STEP: u32 = 4294967295
+
+// The fields a place names, outermost first.
+fn field_path(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[(u64, List[u32])] {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Moved(operand: x, ..) => field_path(m, c, x),
+        Name(..) if c.kind[at] == check.LOCAL => Some((int.widen(c.target[at]), ir.empty_list())),
+        Index(base: b, ..) => {
+            let (local, take mut path) = field_path(m, c, b)?
+            ir.push(mut path, FAR_STEP)
+            Some((local, take path))
+        }
+        Field(base: b, ..) => {
+            let mut t = type_at(c, b)
+            let direct = types.is_product(c.tys, t)
+            while let types.BoxOf(inner) = c.tys[int.widen(t)] {
+                t = inner
+            }
+            if !types.is_product(c.tys, t) || resource_of(m, c, t) != None {
+                return None
+            }
+            let (local, take mut path) = field_path(m, c, b)?
+            if !direct {
+                ir.push(mut path, FAR_STEP)
+            }
+            ir.push(mut path, c.target[at])
+            Some((local, take path))
+        }
+        _ => None,
+    }
+}
+
+// Whether two places of one local lie in different fields, so writing one leaves the other.
+fn fields_apart(
+    m: source.syntax.Module,
+    c: check.Checked,
+    a: source.syntax.ExprId,
+    b: source.syntax.ExprId,
+) -> bool {
+    let Some((x, xs)) = field_path(m, c, a) else {
+        return false
+    }
+    let Some((y, ys)) = field_path(m, c, b) else {
+        return false
+    }
+    if x != y {
+        return false
+    }
+    let mut i = 0u64
+    while i < list.len(xs) && i < list.len(ys) && xs[i] != FAR_STEP && ys[i] != FAR_STEP {
+        if xs[i] != ys[i] {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+// Release a wide local that `x` takes only to discard, without moving it out first. A
+// release that can fail keeps the move, which ends the local's ownership beforehand.
+fn discard_wide(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    x: source.syntax.ExprId,
+) -> Result[bool, String] {
+    let source.syntax.Moved(mode: md, operand: v, ..) = source.syntax.expr(m, x) else {
+        return Ok(false)
+    }
+    let t = type_at(c, x)
+    let n = words(m, c, t)
+    if md != source.syntax.TAKE
+        || n < WIDE
+        || c.kind[int.widen(v.index)] != check.LOCAL
+        || c.kind[int.widen(x.index)] == check.VIEW_BINDING
+        || !list.is_empty(l.settled)
+        || !needs_drop(m, c, mut l, t)
+        || finalizes(m, c, t) {
+        return Ok(false)
+    }
+    let Some(root) = place_root(m, c, v) else {
+        return Ok(false)
+    }
+    if binding(l, root).held == NO_MARK && !movable(l, root) {
+        return Ok(false)
+    }
+    let Some(p) = place(m, c, mut l, v)? else {
+        return Ok(true)
+    }
+    let target = helper(mut l, RELEASE, t)
+    let from = spot(mut l, p, 0)
+    let _ = call(mut l, target, [ir.ByAddress(from)], 0, false)
+    clear_place(mut l, check.NONE, p, n)
+    Ok(true)
+}
