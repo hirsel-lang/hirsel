@@ -22,18 +22,20 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
   render redactor streams delivery grant grant_run grant_empty grant_verify manifest_unbound \
-  runner_rights wrap_only sign_only ticket_only rules redactor_type terminal
+  runner_rights runner_edge runner_checkpoint runner_journal wrap_only sign_only ticket_only rules \
+  redactor_type terminal control_dns
 ```
 
 Name one or more checks. Each needs a fresh work directory if it is run twice. `state`,
 `inventory`, `malformed`, `terminal_set`, `terminal_encrypt`, `terminal_binary` and `app_manifest`
 all use the same state directory, and `app_state` and `app_lifecycle` the same App. Give each its
-own work directory.
+own work directory. `runner_journal` needs `perl`, which passes the launcher's connected sockets on.
+`control_dns` builds the installed Fleet controller from this checkout and takes a few minutes.
 
 `XDG_CONFIG_HOME` always points inside the work directory, so no check reads or writes the
 operator's own host key. On a machine with a TPM, `hirsel secret init` seals that key with
 `systemd-creds`, which can need privileges. Nightly skips `state`, `inventory`, `malformed`,
-`terminal_set`, `terminal_binary` and `app_state` there with a warning.
+`terminal_set`, `terminal_binary`, `app_state` and `app_manifest` there with a warning.
 
 Exact step charges and more HTTP delivery cases are laws in `core/std/tests` (`work_steps`,
 `http_client`), not checks here.
@@ -50,7 +52,8 @@ Nightly runs these:
 | `malformed` | An empty, truncated or foreign value entry makes `hirsel secret status --json` refuse and leaves every stored byte unchanged. The restored entry reads again. |
 | `terminal_set` | `hirsel secret set` reads a value typed at a terminal without showing it, and seals it. |
 | `terminal_binary` | `recovery-public`, `recover` and `set --encrypted` refuse a terminal instead of reading raw bytes from it. |
-| `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Another App, a copied workspace and a changed App directory are refused and change nothing. |
+| `app_state` | `hirsel secret --app` seals, lists and rotates a stopped App's value, also through a symlink, and matches it to the App's manifest. Another App, a copied workspace, a changed App directory and a Catalog moved from another App are refused and change nothing. |
+| `app_manifest` | `hirsel secret status --manifest` with `--state` reports an App's bound secret as missing until the state holds it. |
 | `mac_sha1`, `mac_sha256`, `mac_sha384`, `mac_sha512` | Each HMAC gives the published RFC 2202 or RFC 4231 tag, verification refuses a changed message, and a key for another use is refused. |
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
 | `agreement` | One agreement key serves two exchanges, and both sides derive the same key each time. An unsupported use and an all-zero peer key are refused. |
@@ -64,7 +67,11 @@ Nightly runs these:
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
-| `runner_rights` | `runner.secret_rights()` gives a program the key its launcher passed, under the launcher's policy. A truncated descriptor or one meant for another process refuses the start. |
+| `runner_rights` | `runner.secret_rights()`, `dns_right`, `dns_cred` and `bucket_cred` give a program exactly the keys and Creds its launcher passed, each for its own use. A repeated label, another policy, a wrong set or number, a short or truncated descriptor and one meant for another process refuse the start. |
+| `runner_edge` | A supervised TLS front serves a certificate whose key was wrapped under the launcher's KEK. Without the KEK, or with other bytes or another generation, it serves no certificate. |
+| `runner_checkpoint` | A Fleet bucket holder signs a cut with the launcher's checkpoint key for its own tenant only, and gets separate writer and reader Creds. Another public key, a missing tenant and one Cred used twice refuse the start. |
+| `runner_journal` | A streamed seat opens its Store through the three journal sockets its launcher passed. A missing, repeated or non-stream socket, or a launch that serves nothing, is refused. |
+| `control_dns` | The installed Fleet controller starts with the DNS token or key pair its grant names. Without it, or with the wrong set or number, it refuses its DNS steering. |
 | `manifest_unbound` | A manifest that binds a program's secret to a file passes `check`, but `build` and `run` refuse it by name until the operator grants that secret. |
 | `wrap_only`, `sign_only`, `ticket_only` | A program whose only secret use is wrapping, signing or TLS tickets builds and runs. Wrapping and signing work with their own key and refuse another. A forged ticket, another key and a PSK the program sealed itself are refused. |
 | `rules` | `check --json` reports SECRET-1 and SECRET-2 at the offending line and column, and admits the same source without the offence. |
@@ -79,10 +86,10 @@ built from `680eae5712`. Move a check into the nightly step when it passes.
 | `terminal_encrypt` | `hirsel secret encrypt` reading a hidden line, as `set` does. It leaves echo on. |
 | `failure_detail` | the redacted payload in a failed unwrap's message. The compiler lowers `Unwrap` without a detail. |
 | `app_lifecycle` | `hirsel dev` serving an App by itself. It is also the positive check of a manifest binding, and first repeats `app_state`. |
-| `app_manifest` | `hirsel login --local`, then `hirsel secret --manifest` |
+| `certs_host` | the installed certificate host building. The compiler cannot link a revision of its `advertise`: `unsupported CoreIR expression` in `dns_route53.read_set`. |
 
-`app_lifecycle` and `app_manifest` stop at their first missing command, so their later steps have
-never run. Expect to correct them when that command arrives.
+`app_lifecycle` and `certs_host` stop at their first missing step, so their later steps have never
+run. Expect to correct them when that step works.
 
 These have no positive check, because the installed command cannot do them at all:
 
@@ -91,3 +98,5 @@ These have no positive check, because the installed command cannot do them at al
 | `protected.qualified` | The runtime refuses every protected call. `library` checks only that a program cannot make one itself. |
 | a recorded run holding secrets | `hirsel run --record` is unavailable, so nothing shows yet that a recording omits them. |
 | sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
+| reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |
+| a seat's fork links (`runner.fork_place_client`, `runner.fork_code_client`) | The compiler and the launcher shell do not lower them, so both answer `Missing`. |

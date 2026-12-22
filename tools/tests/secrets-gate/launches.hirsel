@@ -1,0 +1,308 @@
+const RUNNER: String = "(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))"
+
+const STORE: String = "(\"store\", Toolchain(package: \"store\", major: 1, authority: []))"
+
+// Writes a launcher's rights as launch.md lays them out: `right SET NUMBER POLICY VALUE`.
+// `start COMMAND...` hands the descriptor over and keeps this shell as the parent.
+const LAUNCHER: String =
+    #|le() { local i; for ((i = 0; i < $2; i++)); do printf "\\x$(printf %02x $(($1 >> 8 * i & 255)))"; done; }
+    #|text() { le ${#1} 4; printf %s "$1"; }
+    #|label() { le $(($1 << 32 | $2)) 8; le ${#3} 2; printf %s "$3"; }
+    #|right() { label "$1" "$2" "$3"; text "$4"; }
+    #|cred() { printf '{"AccessKeyId":"%s","SecretAccessKey":"secret-%s","Token":"","Expiration":"never"}' "$1" "$1"; }
+    #|start() {
+    #|    exec 7< <(cat rights)
+    #|    HIRSEL_SECRET_RIGHTS=${PARENT:-$$}:7 "$@"
+    #|    exit $?
+    #|}
+    #|K3=0123456789abcdef0123456789abcdef
+    #|K4=fedcba9876543210fedcba9876543210
+
+fn launched(s: Suite, at: String, script: String, code: u8) -> Result[Reply, String] waits {
+    let words: List[String] = ["-c", "\(LAUNCHER)\n\(script)"]
+    let reply = launch(s, "bash", at, words, "", b"")?
+    want(
+        reply.code
+            == code, "\(script): expected exit \(code), got \(reply.code): \(reply.stdout)\(reply.stderr)",
+    )?
+    Ok(take reply)
+}
+
+const RIGHTS: String =
+    #|{
+    #|    printf '\1'
+    #|    right 1 3 wrap $K3
+    #|    right 6 0 kdf "$(cred SYNTHETICDNS)"
+    #|    right 1 4 wrap $K4
+    #|    right 7 0 kdf "$(cred SYNTHETICREADER)"
+    #|    right 2 0 'tls_send(api.example.test)' synthetic-token
+    #|    # more
+    #|} > rights
+    #|start ./app
+
+fn runner_rights(s: Suite) -> Result[(), String] waits {
+    let at = "runner_rights"
+    package(s, at, fixture(s, "runner_rights")?, "\(RUNNER), \(STD)")?
+    lock(s, at)?
+    build(s, at, ["--grant", "Clock"], "app")?
+    start(s, at, "app", 10)?
+    let _ = launched(s, at, RIGHTS, 0)?
+    let refusals = [
+        ("# more", "right 1 3 wrap $K4"),
+        ("# more", "right 1 5 mac $K4"),
+        ("# more", "right 1 5 wrap short"),
+        ("# more", "right 2 1 wrap $K4"),
+        ("# more", "right 6 1 mac \"$(cred SYNTHETICDNS)\""),
+        ("# more", "right 7 2 kdf \"$(cred SYNTHETICDNS)\""),
+        ("# more", "right 9 0 wrap $K4"),
+        ("# more", "right 3 16 'sign(ed25519)' $K4"),
+        ("# more", "printf x"),
+        ("start ./app", "truncate -s -1 rights; start ./app"),
+        ("start ./app", "PARENT=1; start ./app"),
+    ]
+    for (from, to) in refusals {
+        let reply = launched(s, at, swap(RIGHTS, from, to)?, 103)?
+        want(reply.stdout == "", "\(to): the program started")?
+    }
+    Ok(())
+}
+
+// A right reaches the TLS edge only as the generation and bytes that wrapped the row.
+fn runner_edge(s: Suite) -> Result[(), String] waits {
+    let at = "runner_edge"
+    package(s, at, fixture(s, "edge")?, "\(RUNNER), \(STD)")?
+    lock(s, at)?
+    let made = swap(CERTIFICATES, "DNS:alpha.test", "DNS:edge.test")?
+    let last = "openssl pkcs8 -topk8 -nocrypt -in leaf.key -outform DER -out leaf.der"
+    let _ = expect(s, "bash", at, ["-c", "\(made)\n\(last)"], b"", 0)?
+    let roots = pinned(s, at)?
+    let net = "Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535;Tls edge.test 1-65535 Roots=sha256:\(roots)"
+    let grants: List[
+        String,
+    ] = [
+        "--dir",
+        ".",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Random",
+        "--grant",
+        "Tasks",
+        "--grant",
+        clone(net),
+    ]
+    build(s, at, grants, "app")?
+    let script = "{ printf '\\1'; right 1 3 wrap $K3; } > rights; start ./app"
+    let _ = launched(s, at, script, 0)?
+    let _ = launched(s, at, swap(script, "1 3 wrap $K3", "1 3 wrap $K4")?, 10)?
+    let _ = launched(s, at, swap(script, "1 3 wrap $K3", "1 4 wrap $K3")?, 10)?
+    start(s, at, "app", 10)
+}
+
+const SEAT: String =
+    #|der() { printf '\60\56\2\1\0\60\5\6\3\53\145\160\4\42\4\40'; printf "$(printf %s "$1" | sed 's/../\\x&/g')"; }
+    #|{
+    #|    printf '\2'
+    #|    for name in SYNTHETICWRITER SYNTHETICREADER; do
+    #|        right 5 $((index++)) kdf "$(cred $name)"
+    #|    done
+    #|    text http://127.0.0.1:1; text us-east-1; text synthetic-bucket; text place/
+    #|    label 3 16 'sign(ed25519)'; le 48 4
+    #|    der 9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60
+    #|    right 3 17 text deploy-a
+    #|    right 3 18 text tenant-a
+    #|    right 3 19 text d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a
+    #|} > rights
+    #|start ./app
+
+fn runner_checkpoint(s: Suite) -> Result[(), String] waits {
+    let at = "runner_checkpoint"
+    package(s, at, fixture(s, "checkpoint")?, "\(RUNNER), \(STORE), \(STD)")?
+    lock(s, at)?
+    let grants: List[
+        String,
+    ] = [
+        "--grant",
+        "Clock",
+        "--grant",
+        "Net=Connect 127.0.0.1/32 1-1",
+        "--grant",
+        "Random",
+        "--grant",
+        "Cred:credential=sealed:fleet_control_write kdf",
+    ]
+    build(s, at, grants, "app")?
+    let _ = launched(s, at, SEAT, 0)?
+    let _ = launched(s, at, swap(SEAT, "right 3 19 text d7", "right 3 19 text d6")?, 103)?
+    let _ = launched(s, at, swap(SEAT, "    right 3 18 text tenant-a\n", "")?, 103)?
+    let _ = launched(
+        s,
+        at,
+        swap(SEAT, "SYNTHETICWRITER SYNTHETICREADER", "SYNTHETICWRITER SYNTHETICWRITER")?,
+        103,
+    )?
+    let _ = launched(s, at, swap(SEAT, "printf '\\2'", "printf '\\1'")?, 103)?
+    let Some((head, rest)) = std.string.split_once(SEAT, "    label 3 16") else {
+        return Error("the seat descriptor lost its checkpoint key")
+    }
+    let Some((_, tail)) = std.string.split_once(rest, "511a\n") else {
+        return Error("the seat descriptor lost its public signer")
+    }
+    let _ = launched(s, at, "\(head)\(tail)", 10)?
+    Ok(())
+}
+
+// A `Resolve` rule would need the launcher's resolver.
+const PUBLIC_NET: String = "Connect 0.0.0.0/0 443-443;Connect ::/0 443-443;Tls * 443-443 System"
+
+// Builds an installed product from the checkout, as the toolchain does.
+fn product(s: Suite, at: String, source: String, grants: List[String]) -> Result[(), String] waits {
+    let script =
+        "out=${PWD#\"$(cd ../../../.. && pwd)/\"}; cd ../../../.. && exec \"$HIRSEL\" build \"$@\" --package-store core/vendor --set build.root_limit=1073741824 -o \"$out/app\""
+    let words: List[String] = ["-c", clone(script), "bash", clone(source)]
+    let _ = expect(s, "bash", at, joined(words, grants), b"", 0)?
+    Ok(())
+}
+
+fn says(s: Suite, at: String, script: String, code: u8, text: String) -> Result[(), String] waits {
+    let reply = launched(s, at, script, code)?
+    want(std.string.contains(reply.stderr, text), "expected \(text), got \(reply.stderr)")
+}
+
+// The public DNS grants are the ones control_accept_laws.hirsel decodes.
+const CONTROL_RIGHTS: String =
+    #|{
+    #|    printf '\2'
+    #|    right 5 0 kdf "$(cred SYNTHETICWRITER)"
+    #|    right 5 1 kdf "$(cred SYNTHETICREADER)"
+    #|    text http://127.0.0.1:1; text us-east-1; text synthetic-bucket; text place/
+    #|    # dns
+    #|} > rights
+    #|openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -outform DER -out identity/key.der
+    #|openssl req -x509 -key identity/key.der -keyform DER -subj /CN=synthetic -days 2 -outform DER -out identity/cert.der
+    #|start ./app 127.0.0.1:9 GRANT '' 4096 1 1 1 0 1 4096
+
+const CLOUDFLARE_GRANT: String =
+    "0c0000006578616d706c652e74657374000000000200000011000000656467652e6578616d706c652e74657374000000000e0000007a6f6e652d7075626c69632d3031030000000b00000000000000020000000c0000003230332e302e3131332e31300c000000323030313a6462383a3a31301600000000000000010000000d0000003139382e35312e3130302e32302100000000000000030000000a0000003139322e302e322e33300c000000323030313a6462383a3a33300c000000323030313a6462383a3a3331"
+
+const ROUTE53_GRANT: String =
+    "0b0000006578616d706c652e6f7267000000000600000010000000656467652e6578616d706c652e6f726701000000090000005a5055424c49433939020000000700000000000000020000000b0000003230332e302e3131332e370b000000323030313a6462383a3a370900000000000000020000000c0000003139382e35312e3130302e390b000000323030313a6462383a3a39"
+
+fn control_dns(s: Suite) -> Result[(), String] waits {
+    let at = "control_dns"
+    folder(s, "\(at)/identity")?
+    let grants: List[
+        String,
+    ] = [
+        "--entry",
+        "hirsel.ai/fleet@1/fleet_control/main",
+        "--grant",
+        "Stdin",
+        "--grant",
+        "Stdout",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Random",
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Stderr",
+        "--grant",
+        "Cred:credential=sealed:fleet_control_write kdf",
+        "--grant", "Net=\(PUBLIC_NET)",
+        "--dir",
+        "/proc/self/cwd/identity",
+    ]
+    product(s, at, "core/programs/fleet", grants)?
+    let token = "right 2 0 'tls_send(api.cloudflare.com)' synthetic-token"
+    let key = "right 6 0 kdf \"$(cred SYNTHETICDNS)\""
+    let cloudflare = swap(CONTROL_RIGHTS, "GRANT", CLOUDFLARE_GRANT)?
+    let route53 = swap(CONTROL_RIGHTS, "GRANT", ROUTE53_GRANT)?
+    // With its DNS and bucket rights the controller gets as far as its missing assignment key.
+    says(s, at, swap(cloudflare, "# dns", token)?, 66, "assign.der")?
+    says(s, at, swap(route53, "# dns", key)?, 66, "assign.der")?
+    let refused = "invalid STATE/identity/dns.hdata steering"
+    says(s, at, cloudflare, 64, refused)?
+    says(s, at, route53, 64, refused)?
+    says(s, at, swap(cloudflare, "# dns", key)?, 64, refused)?
+    says(s, at, swap(route53, "# dns", token)?, 64, refused)?
+    says(s, at, swap(cloudflare, "# dns", swap(token, "2 0", "2 1")?)?, 64, refused)?
+    says(s, at, swap(route53, "# dns", swap(key, "6 0", "6 1")?)?, 64, refused)
+}
+
+// One Cloudflare grant that names right 2 0.
+const CERTS_RIGHTS: String =
+    #|{
+    #|    printf '\1'
+    #|    right 1 3 wrap $K3
+    #|    right 2 0 'tls_send(api.cloudflare.com)' synthetic-token
+    #|} > rights
+    #|start ./app --hirsel-wake --certs-dns-grants=0100000000000000020000001100000065646765\
+    #|2e6578616d706c652e74657374000000000e0000007a6f6e652d7075626c69632d3031
+
+fn certs_host(s: Suite) -> Result[(), String] waits {
+    let at = "certs_host"
+    folder(s, "\(at)/certs")?
+    let grants: List[
+        String,
+    ] = [
+        "--entry",
+        "local/certs_host@1/certs_host/main",
+        "--grant",
+        "Clock",
+        "--grant",
+        "Random",
+        "--grant",
+        "Tasks",
+        "--grant",
+        "Process",
+        "--grant",
+        "Stderr",
+        "--grant",
+        "Telemetry",
+        "--grant", "Net=\(PUBLIC_NET)",
+        "--dir",
+        "/proc/self/cwd/certs",
+    ]
+    product(s, at, "core/hosts/certs", grants)?
+    let _ = launched(s, at, CERTS_RIGHTS, 0)?
+    let _ = launched(s, at, swap(CERTS_RIGHTS, "    right 1 3 wrap $K3\n", "")?, 78)?
+    let _ = launched(s, at, swap(CERTS_RIGHTS, "right 2 0", "right 2 1")?, 78)?
+    let _ = launched(s, at, swap(CERTS_RIGHTS, " --certs-dns-grants=", " --other=")?, 64)?
+    Ok(())
+}
+
+// Three connected Unix streams whose far ends are closed, as descriptors 20 to 22.
+const JOURNAL: String =
+    #|{
+    #|    printf '\1'
+    #|    right 3 0 text http://127.0.0.1:1
+    #|    right 3 1 text us-east-1
+    #|    right 3 2 text synthetic-bucket
+    #|    right 3 10 fd 20
+    #|    right 3 11 fd 21
+    #|    right 3 13 fd 22
+    #|} > rights
+    #|start perl -MSocket -MPOSIX=dup2 -e '
+    #|    for (0..2) { socketpair my $a, my $b, AF_UNIX, SOCK_STREAM, 0 or die; dup2 fileno $a, 20 + $_ }
+    #|    exec @ARGV' ./app --hirsel-wake
+
+fn runner_journal(s: Suite) -> Result[(), String] waits {
+    let at = "runner_journal"
+    folder(s, "\(at)/store")?
+    package(s, at, fixture(s, "journal")?, "\(RUNNER), \(STORE), \(STD)")?
+    lock(s, at)?
+    let grants: List[
+        String,
+    ] = ["--dir", "store", "--grant", "Clock", "--grant", "Random", "--grant", "Tasks"]
+    build(s, at, grants, "app")?
+    let _ = launched(s, at, JOURNAL, 0)?
+    let _ = launched(s, at, swap(JOURNAL, "    right 3 13 fd 22\n", "")?, 103)?
+    let _ = launched(s, at, swap(JOURNAL, "13 fd 22", "13 fd 21")?, 103)?
+    let _ = launched(s, at, swap(JOURNAL, "13 fd 22", "13 fd 0")?, 103)?
+    let _ = launched(s, at, swap(JOURNAL, "13 fd 22", "13 text 22")?, 103)?
+    let _ = launched(s, at, swap(JOURNAL, "SOCK_STREAM", "SOCK_DGRAM")?, 103)?
+    let _ = launched(s, at, swap(JOURNAL, " --hirsel-wake", "")?, 103)?
+    start(s, at, "app", 10)
+}
