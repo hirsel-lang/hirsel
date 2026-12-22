@@ -100,4 +100,4 @@ These have no positive check, because the installed command cannot do them at al
 | a recorded run holding secrets | `hirsel run --record` is unavailable, so nothing shows yet that a recording omits them. |
 | sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
 | reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |
-| a seat's fork links (`runner.fork_place_client`, `runner.fork_code_client`) | The launcher shell does not hand them out, so both answer `Missing`. |
+| a seat's fork links (`runner.fork_place_client`, `runner.fork_code_client`) | Only a Fleet host passes them, and this gate starts none. The `cred` case of the Direct shells checks the rights. |

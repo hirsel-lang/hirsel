@@ -642,7 +642,7 @@ validates the entire datagram before releasing any right. A listenerless
 attachment still needs the role 2 take. Ingress and Fleet require Net.
 Journal passes connected streams only and supplies bucket authority separately.
 
-Modes 4 to 8 of op 242 read the rights descriptor instead. Zero is None.
+Modes 4 to 9 of op 242 read the rights descriptor instead. Zero is None.
 
 | Mode | Index (`handle`) | Role (`operand`) | Value |
 |---:|---|---|---|
@@ -651,6 +651,8 @@ Modes 4 to 8 of op 242 read the rights descriptor instead. Zero is None.
 | 7 | position | 0 | The label of the same Secret |
 | 8 | label | 0 | A share of a private Secret |
 | 8 | label | 1 | A private Cred |
+| 9 | bytes | 0 | Widen the Unit's root limit |
+| 9 | bytes | 1 | Take bytes back from it |
 
 Modes 6 and 7 walk one sequence of set 1 and 2 records in descriptor order.
 It has no gaps and never changes. Private rights are not counted in it. Mode 8
@@ -658,6 +660,10 @@ needs the exact label and the matching kind: `3 << 32 | 16` for the
 checkpoint key, or a set 6 or 7 label for a Cred. It never finds a public
 right or an entry parameter. Drop each Secret share with
 `hirsel_core_secret_drop`. A Cred stays valid for the run.
+
+Mode 9 answers 1 when done and otherwise 2 plus the bytes still available, with
+nothing changed. A widen never takes the root limit past the seat's ceiling. It
+answers 0 for a seat without a ceiling and in a Unit the program spawned.
 
 The global ELF function `hirsel_core_net_denials_io` marks op 241. It snapshots
 the underlying provider's counters across all its narrowed Nets without
@@ -1142,19 +1148,22 @@ Set 3 is a closed list. A bucket holder is a version-2 seat.
 
 | Number | Policy | Value | Seat | Read through |
 |---:|---|---|---|---|
-| 0 to 3 | `text` | endpoint, region, bucket, prefix | streamed | text 0 to 3 |
+| 0 to 3 | `text` | endpoint, region, bucket, prefix | streamed, fork worker | text 0 to 3 |
 | 10, 11, 13 | `fd` | data, control and object stream | streamed | op 242 roles 8 to 10 |
 | 12 | `text` | erase job, 1 to 2048 ASCII bytes | bucket holder | text 4 |
+| 14 | `text` | root limit ceiling, decimal `u64` | streamed, optional | op 242 mode 9 |
 | 15 | `text` | protected opener, exactly `1` | bucket holder | text 5 |
 | 16 | `sign(ed25519)` | checkpoint key, 48-byte PKCS#8 | bucket holder | op 242 mode 8 |
 | 17, 18 | `text` | deployment and tenant, 1 to 255 bytes | bucket holder | text 6, 7 |
 | 19 | `text` | the checkpoint key's public half in hex | bucket holder | text 8 |
+| 20, 21 | `fd` | place and code fork link | fork worker | op 242 roles 11, 12 |
 
 Numbers 16 to 19 come together, and 19 must match 16. A streamed seat has all
-three streams and its coordinates, no bucket Cred, and only a `--hirsel-wake`
-launch. Each stream is a distinct, connected, unnamed Unix stream above
-descriptor 7, written as a canonical decimal. The launch closes the streams
-no one takes.
+three streams and its coordinates and no bucket Cred. A fork worker has its
+coordinates, a place link and maybe a code link, and no Cred, stream or ceiling.
+Both need a `--hirsel-wake` launch. Each stream or link is a distinct,
+connected, unnamed Unix stream above descriptor 7, written as a canonical
+decimal. The launch closes the ones no one takes.
 
 Op 243 mode 1 reads the texts through fields 35 (length) and 36 (byte). An
 absent text has length zero. Any other set, number, policy or value refuses

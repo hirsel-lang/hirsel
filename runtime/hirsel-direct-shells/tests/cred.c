@@ -17,6 +17,8 @@ typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { unsigned char *data; Word len, cap; } Buffer;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
@@ -34,6 +36,7 @@ extern Outcome hirsel_core_host_send_pair(Word, Word, Buffer *, Buffer *, uint8_
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
@@ -318,6 +321,7 @@ static int peers[3];
 static uint8_t streamed(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     assert(!claim(ctx, 0, 0, 4) && !claim(ctx, 0, 0, 5) && !claim(ctx, 1, 8, 2));
+    assert(!claim(ctx, 0, 11, 2) && !claim(ctx, 0, 0, 9) && !claim(ctx, 0, 1, 9));
     for (Word i = 0; i < 4; ++i)
         assert(hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value == strlen(coords[i]));
     // Leave the object stream for launch cleanup to close.
@@ -333,10 +337,50 @@ static uint8_t streamed(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static Word room(Word ctx) {
+    Allocation r = hirsel_core_limit_enter(ctx, UINT64_MAX / 2);
+    assert(!r.ptr);
+    return r.available;
+}
+
+static uint8_t resize(Word ctx, Word *out, Word *input) {
+    *out = claim(ctx, *input >> 1, *input & 1, 9);
+    return 0;
+}
+
+// The seat's ceiling is 65536 bytes over the root limit it starts with.
+static uint8_t widened(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    Word first = room(ctx);
+    assert(claim(ctx, 65537, 0, 9) == 65538 && room(ctx) == first);
+    assert(claim(ctx, 40000, 0, 9) == 1 && room(ctx) == first + 40000);
+    assert(claim(ctx, 25537, 0, 9) == 25538 && claim(ctx, 1, 2, 9) == 0);
+    assert(claim(ctx, first + 40001, 1, 9) == first + 40002 && room(ctx) == first + 40000);
+    // A nested limit keeps its own room and the root gains the bytes.
+    assert(hirsel_core_limit_enter(ctx, 4096).ptr);
+    assert(claim(ctx, 25536, 0, 9) == 1 && room(ctx) == 4096);
+    hirsel_core_limit_exit(ctx);
+    assert(room(ctx) == first + 65536);
+    assert(claim(ctx, 65536, 1, 9) == 1 && room(ctx) == first);
+    // A helper task moves the Unit's root and a spawned Unit moves nothing.
+    Value word = {8, 8, 8, 0};
+    Unit unit = {.bridge=resize, .layout={word, word}, .input={8}, .output={8}};
+    for (int i = 0; i < 3; ++i) {
+        Word input = 512 << 1 | (i == 1), answer = 9;
+        Word task = i < 2 ? hirsel_core_spawn(ctx, 10, 4096, &input, resize, unit.layout, 0).task
+                          : hirsel_core_spawn_unit(ctx, 10, 4096, &input, &unit, 0).task;
+        assert(task);
+        Join j = hirsel_core_join(ctx, task, &answer, 0);
+        assert(!j.status && !j.kind && answer == (i < 2));
+        assert(room(ctx) == first + (i ? 0 : 512));
+    }
+    return 0;
+}
+
 // Coordinates and streams of a journal seat, which holds no bucket Cred.
 static void journal_rights(void) {
     Word flag[] = {(Word)"--hirsel-wake", 13};
-    for (int test = 0; test < 7; ++test) {
+    for (int test = 0; test < 12; ++test) {
         int fds[3];
         char names[3][16];
         for (int i = 0; i < 3; ++i) {
@@ -351,18 +395,89 @@ static void journal_rights(void) {
             {0, "text", coords[0], 0}, {10, "fd", names[0], 0}, {1, "text", coords[1], 0},
             {2, "text", coords[2], 0}, {3, "text", coords[3], 0}, {11, "fd", names[1], 0},
             {13, "fd", names[2], 0}, {12, "text", coords[4], 0}};
+        // Cases 7 to 11 state a ceiling and only case 7 states a good one.
+        static const char *const ceilings[] = {"1114112", "1114112", "+1", "18446744073709551616", "1"};
+        const Record ceiling = {14, test == 11 ? "wrap" : "text", ceilings[test < 7 ? 0 : test - 7], 0};
         unsigned char wire[1024] = {1};
         size_t at = 1;
         for (int i = 0; i < 7 - (test == 1) + (test == 3); ++i) at = append(wire, at, records[i]);
+        for (int i = 0; i < (test > 6) + (test == 8); ++i) at = append(wire, at, ceiling);
         Word input[40] = {1048576, [1]=(Word)flag, [2]=test != 4};
-        assert(launch(input, NULL, wire, at, test ? unreachable : streamed) == (test ? 103 : 0));
+        Entry body = !test ? streamed : test == 7 ? widened : unreachable;
+        assert(launch(input, NULL, wire, at, body) == (body == unreachable ? 103 : 0));
         char end;
         for (int i = 0; i < 3; ++i) {
-            if (!test) {
+            if (body != unreachable) {
                 assert(!read(peers[i], &end, 1));
                 assert(fcntl(fds[i], F_GETFD) == -1 && errno == EBADF);
             } else close(fds[i]);
             close(peers[i]);
+        }
+    }
+}
+
+static int links;
+static uint8_t forked(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(!claim(ctx, 0, 8, 2) && !claim(ctx, 1, 11, 2) && !claim(ctx, 0, 13, 2));
+    assert(!claim(ctx, 0, 0, 9) && !claim(ctx, 0, 1, 9));
+    for (Word i = 0; i < 2; ++i) {
+        Word s = claim(ctx, 0, 11 + i, 2);
+        assert(!s == (i >= (Word)links) && !claim(ctx, 0, 11 + i, 2));
+        if (!s) continue;
+        Buffer byte = {(unsigned char *)"pc" + i, 1, 0}, empty = {0};
+        Outcome halves = hirsel_core_net_split(ctx, s, 0);
+        Outcome r = hirsel_core_host_send_pair(ctx, halves.written, &byte, &empty, 0, 0, 0, 0);
+        char got;
+        assert(!r.status && !r.error && read(peers[i], &got, 1) == 1 && got == "pc"[i]);
+    }
+    return 0;
+}
+
+// Coordinates and fork links of a fork worker, which holds no credential.
+static void fork_rights(void) {
+    enum { BOTH, PLACE, CODE, SAME, NO_WAKE, LABELLED, JOURNAL, CEILING, CHECKPOINT, ENTRY, TWICE, BARE, CASES };
+    Word flag[] = {(Word)"--hirsel-wake", 13};
+    Word params[][2] = {{14, 0}}, names[] = {(Word)"aws", 3};
+    Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};
+    for (int test = 0; test < CASES; ++test) {
+        int fds[5];
+        char text[5][16];
+        for (int i = 0; i < 5; ++i) {
+            int pair[2], other;
+            assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
+            fds[i] = fcntl(pair[0], F_DUPFD, 20);
+            other = pair[1];
+            if (i < 2) peers[i] = other;
+            else assert(!close(other));
+            assert(fds[i] > 0 && !close(pair[0]));
+            snprintf(text[i], sizeof text[i], "%d", fds[test == SAME && i == 1 ? 0 : i]);
+        }
+        unsigned char wire[1024] = {1};
+        size_t at = 1;
+        if (test == ENTRY) at = append(wire, at, (Record){SET(5, 0), "kdf", fixed, 0});
+        for (int i = 0; test != BARE && i < 4; ++i) at = append(wire, at, (Record){i, "text", coords[i], 0});
+        if (test != CODE) at = append(wire, at, (Record){20, "fd", text[0], 0});
+        if (test != PLACE) at = append(wire, at, (Record){test == TWICE ? 20 : 21, "fd", text[1], 0});
+        if (test == LABELLED) at = append(wire, at, (Record){SET(7, 0), "kdf", session, 0});
+        if (test == CEILING) at = append(wire, at, (Record){14, "text", "1114112", 0});
+        if (test == CHECKPOINT) at = append(wire, at, (Record){16, "sign(ed25519)", (const char *)pkcs8, 0});
+        for (int i = 0; test == JOURNAL && i < 3; ++i)
+            at = append(wire, at, (Record){(const Word[]){10, 11, 13}[i], "fd", text[2 + i], 0});
+        Word input[40] = {1048576, [1]=(Word)flag, [2]=test != NO_WAKE};
+        if (test == ENTRY) {
+            input[7] = (Word)params;
+            input[8] = 1;
+            input[25] = (Word)row;
+            input[26] = 1;
+        }
+        links = test == BOTH ? 2 : 1;
+        Entry body = test < CODE ? forked : unreachable;
+        assert(launch(input, (Word *)names, wire, at, body) == (body == unreachable ? 103 : 0));
+        for (int i = 0; i < 5; ++i) {
+            if (body != unreachable && i < links) assert(fcntl(fds[i], F_GETFD) == -1 && errno == EBADF);
+            else close(fds[i]);
+            if (i < 2) close(peers[i]);
         }
     }
 }
@@ -453,6 +568,7 @@ static void fleet_rights(void) {
 int main(void) {
     fleet_rights();
     journal_rights();
+    fork_rights();
     Word params[][2] = {{2, 0}, {14, 0}};
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)"sealed:TEST", 11, (Word)"kdf", 3};
