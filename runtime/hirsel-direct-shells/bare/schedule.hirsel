@@ -38,6 +38,8 @@ fn allocate_schedule(
     let p = a.ptr
     if p != 0 {
         rt.store64(p + 16, 10)
+        // Affine schedules use the reference-count word for their unit.
+        rt.store64(p + 32, rt.load64(ctx + 520))
         let s = p + 56
         rt.zero(s, 712)
         rt.store64(s, profile)
@@ -124,6 +126,7 @@ fn handshake(
     let n = digest_size(suite)
     let tmp = rt.stack_alloc(208, 8)
     rt.zero(tmp, 208)
+    let mut hidden = pq
     let mut valid = profile <= 3
         && suite <= 2
         && side < 2
@@ -135,6 +138,7 @@ fn handshake(
         valid = valid && profile != 1 && has_use(e, rt.global(kdf_use), 3) && rt.load64(e + 24) == n
         if valid {
             rt.copy(tmp + 48, material(e), n)
+            hidden = hidden || rt.load64(e + 40) != 0
         }
         release(cfg)
     } else {
@@ -170,6 +174,10 @@ fn handshake(
                     rt.copy(tmp + 96, held + 56, ikm_len)
                     destroy(held)
                 } else {
+                    let ticket = rt.borrow(Agreement, rt.load64(held + 32))
+                    hidden = hidden
+                        || rt.load64(held + 40) != 0
+                        || ticket.unit != rt.load64(ctx + 520)
                     ok = share_product(held, peer, tmp + 96)
                     conflict = ok && !reserve_agreement(ctx, entry, tmp + 96, side + 1)
                     consume_share(cfg, held)
@@ -182,6 +190,9 @@ fn handshake(
                 && !conflict
                 && next_secret(profile, n, tmp + 48, tmp + 96, ikm_len, p + 120)
                 && traffic(p + 56, 1, hash)
+            if !hidden {
+                rt.store64(p + 40, 0)
+            }
             answer = issue(cfg, p, ok)
             if conflict {
                 answer = result(0, 3, 0)
@@ -264,6 +275,8 @@ pub fn hirsel_core_schedule_quic_initial(
     issue(config_of(ctx), p, ok)
 }
 
+// Bit 32 of an error returns the secret to its holder. The other refusals
+// spend it.
 @private_kernel
 pub fn hirsel_core_schedule_import_traffic(
     ctx: u64,
@@ -273,48 +286,75 @@ pub fn hirsel_core_schedule_import_traffic(
     site: u64,
 ) -> Outcome noalloc {
     let cfg = config_of(ctx)
-    let n = digest_size(suite)
+    let mut answer = result(0, 0x100000001, 0)
     acquire(cfg)
     let h = secret_at(cfg, key)
-    let send = has_use(h, rt.global(send_use), 20)
-        || (profile == 0 && has_use(h, rt.global(early_send), 23))
-    let recv = has_use(h, rt.global(recv_use), 23)
-        || (profile == 0 && has_use(h, rt.global(early_recv), 26))
+    let early_tx = profile == 0 && has_use(h, rt.global(early_send), 23)
+    let early = early_tx || (profile == 0 && has_use(h, rt.global(early_recv), 26))
+    let send = early_tx || has_use(h, rt.global(send_use), 20)
     let mut p = 0
-    if profile <= 3 && suite <= 2 && (send || recv) && rt.load64(h + 24) == n {
-        p = schedule(
-            ctx,
-            profile,
-            suite,
-            0,
-            4,
-            if send {
+    if h != 0 && rt.load64(h + 48) != 0 && rt.load8(h + 56) == 0 {
+        // An earlier import wiped the policy with the bytes.
+        answer = result(0, 0x100000004, 0)
+    } else if send || early || has_use(h, rt.global(recv_use), 23) {
+        if profile > 3 || suite > 2 {
+            answer = result(0, 0x100000002, 0)
+        } else {
+            let dirs = if send {
                 1
             } else {
                 2
-            },
-        )
-        if p != 0 {
+            }
+            let a = allocate_schedule(ctx, profile, suite, 0, 4, dirs, early_tx)
+            p = a.ptr
+            answer = result(a.requested, 0x100000005, a.available)
+        }
+    }
+    if p != 0 {
+        let n = digest_size(suite)
+        let size = rt.load64(h + 24)
+        let fits = size == n
+        if early_tx && !fits {
+            c_void.hirsel_core_refund(rt.load64(p - 8), 48)
+        }
+        let fresh = fits && (!early_tx || reserve_send_key(ctx, material(h), n))
+        if fresh {
             let dst = epoch(p + 56, 2)
                 + if send {
                     0
                 } else {
                     48
                 }
-            if has_use(h, rt.global(early_send), 23) || has_use(h, rt.global(early_recv), 26) {
+            if early {
                 rt.store64(p + 104, 1)
             }
             rt.copy(dst, material(h), n)
             rt.copy(dst + 96, material(h), n)
-            // All aliases share this mark. Only one import can issue.
-            rt.wipe(h + 56, rt.load64(h + 48) + n)
+        } else {
+            destroy(p)
+            p = 0
         }
+        answer = result(
+            0,
+            if fits {
+                4
+            } else {
+                2
+            },
+            0,
+        )
+        // All aliases share this mark. Only one import can issue.
+        rt.wipe(h + 56, rt.load64(h + 48) + size)
     }
     release(cfg)
-    if p != 0 {
+    if answer.error >> 32 == 0 {
         hirsel_core_secret_drop(ctx, key)
     }
-    issue(cfg, p, p != 0)
+    if p != 0 {
+        issue(cfg, p, true)
+    } else {
+        answer
+    }
 }
 
 @private_kernel
@@ -446,7 +486,18 @@ pub fn hirsel_core_tls_resumption_master(
     if active(s, 1) && active(s, 2) && rt.load64(s) != 1 && !issued {
         let n = digest_size(rt.load64(s + 8))
         if rt.load64(hash + 8) == n {
-            let a = secret_record(ctx, rt.global(kdf_use), 3, n, 1)
+            let hidden = rt.load64(s - 16) != 0 || rt.load64(s - 24) != rt.load64(ctx + 520)
+            let a = secret_record(
+                ctx,
+                rt.global(kdf_use),
+                3,
+                n,
+                if hidden {
+                    1
+                } else {
+                    0
+                },
+            )
             child = a.ptr
             ok = child != 0
                 && expand_label(
