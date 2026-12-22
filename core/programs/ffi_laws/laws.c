@@ -1,4 +1,8 @@
-#define _POSIX_C_SOURCE 200809L
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#else
+#define _DEFAULT_SOURCE
+#endif
 #include "native.h"
 
 #include <errno.h>
@@ -10,6 +14,7 @@
 #endif
 #include <stdbool.h>
 #include <stdlib.h>
+#include <time.h>
 #include <unistd.h>
 
 HIRSEL_ABI_TEXT
@@ -203,4 +208,56 @@ int32_t hfl_open(uint32_t n) {
     }
 #endif
     return 0;
+}
+
+// The address of a 16-byte aligned local is aligned only when the caller
+// kept the stack aligned, because the compiler assumes it did.
+static bool aligned_stack(void) {
+    _Alignas(16) volatile uint8_t local[16];
+    volatile uintptr_t at = (uintptr_t)local;
+    return at % 16 == 0;
+}
+
+// Each argument is one decimal digit of the result, `a` the highest.
+int64_t hfl_stacked_loan(uint64_t a, uint32_t b, uint16_t c, uint8_t d, uint64_t e,
+                         const uint8_t *loan, uint64_t loan_len, int8_t g, int32_t h,
+                         uint64_t i) {
+    if (!aligned_stack() || loan_len != 6) return 0;
+    int64_t n = (int64_t)a;
+    n = n * 10 + (int64_t)b;
+    n = n * 10 + (int64_t)c;
+    n = n * 10 + (int64_t)d;
+    n = n * 10 + (int64_t)e;
+    n = n * 10 + loan[5];
+    n = n * 10 - g;
+    n = n * 10 - h;
+    return n * 10 + (int64_t)i;
+}
+
+// The integers and then the floating-point arguments are octal digits, so
+// the 17 of them fit a double exactly.
+double hfl_stacked_floats(double a, uint64_t b, double c, uint64_t d, double e, uint64_t g,
+                          double h, uint64_t i, double j, uint64_t k, double l, uint64_t m,
+                          double n, uint64_t o, double p, float q, double r) {
+    if (!aligned_stack()) return 0;
+    const double digits[] = {(double)b, (double)d, (double)g, (double)i, (double)k, (double)m,
+                             (double)o, a, c, e, h, j, l, n, p, q, r};
+    double sum = 0;
+    for (size_t at = 0; at < sizeof digits / sizeof digits[0]; ++at) sum = sum * 8 + digits[at];
+    return sum;
+}
+
+static int (*volatile magnitude)(int) = abs;
+
+int32_t hfl_system_pointer(int32_t x) { return magnitude(x); }
+
+uint64_t hfl_boot_time(void) {
+#ifdef __APPLE__
+    const clockid_t clock = CLOCK_MONOTONIC_RAW;
+#else
+    const clockid_t clock = CLOCK_BOOTTIME;
+#endif
+    struct timespec now;
+    if (clock_gettime(clock, &now) != 0) abort();
+    return (uint64_t)now.tv_sec * 1000000000 + (uint64_t)now.tv_nsec;
 }
