@@ -8,6 +8,12 @@ const HOST_WORD: u64 = 10
 
 const HOST_BUFFER: u64 = 11
 
+const HOST_TEXT: u64 = 12
+
+const HOST_OCTET: u64 = 7
+
+const RESULT_WORDS: u64 = 0
+
 // Provided refuses with the room the Place asked for. The next three let
 // the runtime state both sides of a refusal.
 type HostResult: plain + key =
@@ -19,15 +25,16 @@ type HostResult: plain + key =
     | Single
     | Nothing
 
-type HostInput: plain = Word(u32) | Handle(u32) | Buffer(u32) | Fields(u32)
+type HostInput: plain = Word(u32) | Octet(u32) | Handle(u32) | Buffer(u32) | Text(u32) | Fields(u32)
 
 type HostOutcome: plain {
     value: u32,
     status: u32,
+    code: u32,
     extra: u32,
 }
 
-fn host_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u8, HostResult)] {
+fn host_operation(m: source.syntax.Module, f: source.syntax.ExprId) -> Option[(u16, HostResult)] {
     let (q, n) = check.intrinsic_member(m, f)?
     let name = check.token_text(m, n)
     if check.spelled(m, q, "provide") {
@@ -116,7 +123,14 @@ fn host_input(
     let site: u64 = int.widen(x.index)
     let t = c.types[site]
     let Some(layout) = declared(c, ids, t) else {
-        return Ok(Word(expression(m, c, ids, mut w, x)?))
+        let v = expression(m, c, ids, mut w, x)?
+        return Ok(
+            if t == types.U8 {
+                Octet(v)
+            } else {
+                Word(v)
+            },
+        )
     }
     if option.is_some(normal_handle(c, t)) {
         let at = if arg.mode == source.syntax.MUT {
@@ -136,12 +150,18 @@ fn host_input(
         let v = expression(m, c, ids, mut w, x)?
         return Ok(Word(terminal_word(c, ids, mut w, v, layout.row, size)?))
     }
-    if !octets(c, t) {
-        return Ok(Fields(operand(m, c, ids, mut w, x)?))
+    if t != types.STRING && !octets(c, t) {
+        let at = operand(m, c, ids, mut w, x)?
+        if list.is_empty(layout_fields(m, c, t, 0)) {
+            let word = selector(mut w, at)?
+            let (octet, _) = try_narrow(mut w, word, types.U8)?
+            return Ok(Octet(octet))
+        }
+        return Ok(Fields(at))
     }
     if arg.mode == source.syntax.MUT {
         let at = mutable_place(m, c, ids, mut w, x)?
-        return Ok(Buffer(address_of(mut w, at, layout.row)))
+        return Ok(carrier(t, address_of(mut w, at, layout.row)))
     }
     let v = expression(m, c, ids, mut w, x)?
     let taken = arg.mode == source.syntax.TAKE
@@ -157,7 +177,15 @@ fn host_input(
         bind_row(mut w.owned_rows, v, layout.row)
         ir.push(mut w.owned_text, v)
     }
-    Ok(Buffer(v))
+    Ok(carrier(t, v))
+}
+
+fn carrier(t: u32, v: u32) -> HostInput {
+    if t == types.STRING {
+        Text(v)
+    } else {
+        Buffer(v)
+    }
 }
 
 fn host_words(
@@ -172,6 +200,8 @@ fn host_words(
     match input {
         Word(v) => ir.push(mut row, (HOST_WORD, v)),
         Buffer(v) => ir.push(mut row, (HOST_BUFFER, v)),
+        Text(v) => ir.push(mut row, (HOST_TEXT, v)),
+        Octet(v) => ir.push(mut row, (HOST_OCTET, v)),
         Handle(at) => {
             let field = field_place(c, ids, mut w, at, 0, 0, types.U64)?
             ir.push(mut row, (HOST_WORD, read(mut w, field, types.U64)?))
@@ -190,28 +220,49 @@ fn host_words(
     Ok(())
 }
 
-fn host_request(mut w: Writer, host: u8, row: List[(u64, u32)]) -> Result[HostOutcome, Issue] {
-    let mut shape = 0u64
+fn host_request(mut w: Writer, host: u16, row: List[(u64, u32)]) -> Result[HostOutcome, Issue] {
+    host_row(mut w, host, row, RESULT_WORDS)
+}
+
+fn host_row(
+    mut w: Writer,
+    host: u16,
+    row: List[(u64, u32)],
+    family: u64,
+) -> Result[HostOutcome, Issue] {
+    let mut shape = family << 60
     for k in 0u64 .. list.len(row) {
         shape = shape | row[k].0 << int.truncate(4 * k)
     }
     op(mut w, 17)
     byte(mut w, HOST_REQUEST)
-    byte(mut w, host)
+    byte(mut w, int.truncate(host))
+    byte(mut w, int.truncate(host >> 8))
     operand_bits(mut w, shape)
     id(mut w, ir.narrow(list.len(row)))
     for (_, v) in row {
         byte(mut w, 0)
         id(mut w, v)
     }
-    id(mut w, 4)
+    let results = host_results(family)
+    id(mut w, ir.narrow(list.len(results)))
     let first = w.registers
-    for word in [types.U64, types.U8, types.U32, types.U64] {
+    for word in results {
         let v = register(mut w, word)?
         id(mut w, v)
     }
     failure_edge(mut w)
-    Ok(HostOutcome(value: first, status: first + 1, extra: first + 3))
+    Ok(HostOutcome(value: first, status: first + 1, code: first + 2, extra: first + 3))
+}
+
+fn host_results(family: u64) -> List[u32] {
+    if family == RESULT_NONE {
+        return ir.empty_list()
+    }
+    if family == RESULT_STAT {
+        return [types.U64, types.U8, types.U32, types.I64, types.U8, types.U64]
+    }
+    [types.U64, types.U8, types.U32, types.U64]
 }
 
 fn require_capacity(
@@ -233,24 +284,19 @@ fn require_capacity(
     Ok(())
 }
 
-fn host_operation_call(
+fn host_arguments(
     m: source.syntax.Module,
     c: check.Checked,
     ids: Indices,
     mut w: Writer,
     args: source.syntax.Range,
-    ty: u32,
-    output: u32,
-    host: u8,
-    shape: HostResult,
-) -> Result[u32, Issue] {
-    let mark = list.len(w.owned_text)
+    mut row: List[(u64, u32)],
+) -> Result[(), Issue] {
     let mut inputs: List[HostInput] = ir.empty_list()
     for k in check.low(args) .. check.high(args) {
         ir.push(mut inputs, host_input(m, c, ids, mut w, m.args[k])?)
     }
     step(mut w)
-    let mut row: List[(u64, u32)] = ir.empty_list()
     for k in 0u64 .. list.len(inputs) {
         let arg = m.args[check.low(args) + k]
         let site: u64 = int.widen(arg.value.index)
@@ -262,6 +308,23 @@ fn host_operation_call(
             }
         }
     }
+    Ok(())
+}
+
+fn host_operation_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    host: u16,
+    shape: HostResult,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
     let zero = literal(mut w, types.U64, 0)?
     let requested = match shape {
         Provided(sized: true) => {
@@ -349,13 +412,18 @@ fn host_signature(
     shape: u64,
 ) -> Result[Bytes, String] {
     let mut row: Bytes = [0]
-    let mut rest = shape
+    let mut rest = shape & 0x0fff_ffff_ffff_ffff
     while rest != 0 {
         let word: u8 = int.truncate(rest & 15)
-        if int.widen(word) == HOST_BUFFER {
+        if int.widen(word) >= HOST_BUFFER {
+            let held = if int.widen(word) == HOST_TEXT {
+                ids.text
+            } else {
+                0
+            }
             ir.push(mut row, 3u8)
-            index_v14(mut row, pointee_ref(c, ids, mut p, 0)?)
-            let _ = normal_shape(c, ids, mut p, 0, false)?
+            index_v14(mut row, pointee_ref(c, ids, mut p, held)?)
+            let _ = normal_shape(c, ids, mut p, held, false)?
             ir.push(mut row, 1u8)
         } else {
             ir.put_bytes3(mut row, 0u8, 0, word - 1)
@@ -363,6 +431,14 @@ fn host_signature(
         row[0] += 1
         rest = rest >> 4
     }
-    ir.put_bytes(mut row, b"\x04\x00\x00\x09\x00\x00\x06\x00\x00\x08\x00\x00\x09\x00\x00\x00")
+    let results = host_results(shape >> 60)
+    ir.push(mut row, ir.narrow(list.len(results)))
+    for word in results {
+        let Ok(lane) = tag(word) else {
+            return Error("unsupported CoreIR host result")
+        }
+        ir.put_bytes3(mut row, 0u8, 0, lane)
+    }
+    ir.put_bytes3(mut row, 0u8, 0, 0)
     Ok(take row)
 }

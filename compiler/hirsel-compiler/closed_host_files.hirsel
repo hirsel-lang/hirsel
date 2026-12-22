@@ -1,0 +1,289 @@
+// Directory, file and entropy operations. A failure carries one past its
+// IoError arm, the provider's code and, for a write, the bytes committed.
+type FileResult: plain + key = Answered | Written | Described | Filled
+
+const RESULT_NONE: u64 = 1
+
+const RESULT_STAT: u64 = 2
+
+// An adjoining entry record and a temporary name need this much room.
+const ENTRY_ROOM: u64 = 1026
+
+const NAME_ROOM: u64 = 32
+
+fn file_operation(op: u32) -> Option[(u16, FileResult)] {
+    let answered: List[
+        (u32, u16),
+    ] = [
+        (check.OPEN, 0),
+        (check.OPEN_DIR, 43),
+        (check.READ, 1),
+        (check.CLOSE, 3),
+        (check.RENAME_DIR, 239),
+        (check.MKDIR, 6),
+        (check.REMOVE_TREE, 9),
+        (check.MKDTEMP, 7),
+        (check.NEXT_ENTRIES, 45),
+        (check.RENAME, 14),
+        (check.REMOVE, 8),
+        (check.READ_AT, 37),
+        (check.TRY_LOCK, 4),
+        (check.TRY_LOCK_SHARED, 176),
+        (check.UNLOCK, 5),
+        (check.SYNC, 16),
+        (check.SYNC_DIR, 17),
+        (check.MKSTEMP, 126),
+        (check.CLASSIFY_EXECUTABLE, 261),
+        (check.DIR_WINDOWS_BACKED, 240),
+        (check.ZERO_EXTENSION, 131),
+        (check.ZERO_AT, 177),
+    ]
+    for (code, host) in answered {
+        if code == op {
+            return Some((host, Answered))
+        }
+    }
+    let rest: List[
+        (u32, u16, FileResult),
+    ] = [
+        (check.STAT, 46, Described),
+        (check.STAT_FILE, 47, Described),
+        (check.WRITE, 2, Written),
+        (check.WRITE_AT, 38, Written),
+        (check.RANDOM, 18, Filled),
+    ]
+    for (code, host, shape) in rest {
+        if code == op {
+            return Some((host, shape))
+        }
+    }
+    None
+}
+
+fn switch_to(mut w: Writer, value: u32, arms: List[(u32, u32)], other: u32) {
+    end(mut w, 66)
+    id(mut w, value)
+    id(mut w, ir.narrow(list.len(arms)))
+    for (key, target) in arms {
+        ir.put_word_le(mut w.blocks[w.here], int.widen::[u32, u64](key))
+        edge(mut w, target)
+    }
+    edge(mut w, other)
+}
+
+// Set a fieldless case from a provider word. The last case answers any
+// other word.
+fn set_word_case(mut w: Writer, at: u32, word: u32, cases: u32) {
+    let done = block(mut w)
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    for arm in 0u32 .. cases {
+        ir.push(mut arms, (arm, block(mut w)))
+    }
+    let last = arms[int.widen(cases - 1)].1
+    switch_to(mut w, word, ir.slice_list(arms, 0, int.widen(cases - 1)), last)
+    for (arm, target) in arms {
+        start(mut w, target, 0)
+        set_case(mut w, at, arm)
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, done, 0)
+}
+
+fn io_error(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    at: u32,
+    out: HostOutcome,
+) -> Result[(), Issue] {
+    let done = block(mut w)
+    let mut arms: List[(u32, u32)] = ir.empty_list()
+    let other = block(mut w)
+    for arm in [0u32, 1u32, 2u32, 3u32, 5u32] {
+        ir.push(mut arms, (arm + 1, block(mut w)))
+    }
+    let key = widen_unsigned(mut w, out.status, types.U8, types.U32)?
+    switch_to(mut w, key, arms, other)
+    for (tag, target) in arms {
+        start(mut w, target, 0)
+        set_case(mut w, at, tag - 1)
+        end(mut w, 64)
+        edge(mut w, done)
+    }
+    start(mut w, other, 0)
+    set_case(mut w, at, 4)
+    let code = field_place(c, ids, mut w, at, 4, 0, types.U32)?
+    write(mut w, code, out.code)
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(())
+}
+
+// The word a provider answers becomes nothing, a flag, a handle or itself.
+fn answer_word(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    dst: u32,
+    arm: u32,
+    ty: u32,
+    word: u32,
+) -> Result[(), Issue] {
+    if ty == types.UNIT {
+        return Ok(())
+    }
+    let part = if option.is_some(normal_handle(c, ty)) {
+        types.U64
+    } else {
+        ty
+    }
+    let at = field_place(c, ids, mut w, dst, arm, 0, part)?
+    if ty == types.BOOL {
+        let zero = literal(mut w, types.U64, 0)?
+        let yes = binary(mut w, source.syntax.NE, types.U64, word, zero)?
+        write(mut w, at, yes)
+        return Ok(())
+    }
+    if option.is_some(declared(c, ids, part)) {
+        return Error(Layout(ty))
+    }
+    write(mut w, at, word)
+    Ok(())
+}
+
+fn require_spare(mut w: Writer, ids: Indices, ptr: u32, room: u64) -> Result[(), Issue] {
+    let cap = byte_capacity(mut w, ids, ptr)?
+    let base = declared_place(mut w, 1, ptr, 0)
+    let len = header_word(mut w, base, 1)?
+    let need = literal(mut w, types.U64, room)?
+    let (last, over) = arithmetic(mut w, 0, len, need, true)?
+    let least = saturated_price(mut w, last, over)?
+    require_order(mut w, least, cap)
+}
+
+fn require_order(mut w: Writer, least: u32, cap: u32) -> Result[(), Issue] {
+    let roomy = binary(mut w, source.syntax.LE, types.U64, least, cap)?
+    let yes = block(mut w)
+    let no = block(mut w)
+    split(mut w, roomy, yes, no)
+    start(mut w, no, 0)
+    end(mut w, 69)
+    byte(mut w, 1)
+    failure_edge(mut w)
+    start(mut w, yes, 0)
+    Ok(())
+}
+
+fn file_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+    ty: u32,
+    output: u32,
+    op: u32,
+    host: u16,
+    shape: FileResult,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut row: List[(u64, u32)] = ir.empty_list()
+    host_arguments(m, c, ids, mut w, args, mut row)?
+    let room = if op == check.NEXT_ENTRIES {
+        ENTRY_ROOM
+    } else if op == check.MKSTEMP || op == check.MKDTEMP {
+        NAME_ROOM
+    } else {
+        0
+    }
+    if room != 0 {
+        require_spare(mut w, ids, row[1].1, room)?
+    }
+    if shape == Filled {
+        // An empty request is a bounds failure, before the provider runs.
+        let cap = byte_capacity(mut w, ids, row[1].1)?
+        let least = literal(mut w, types.U64, 1)?
+        require_order(mut w, least, cap)?
+    }
+    let family = if shape == Described {
+        RESULT_STAT
+    } else if shape == Filled {
+        RESULT_NONE
+    } else {
+        0
+    }
+    let out = host_row(mut w, host, row, family)?
+    release_text(mut w, mark)
+    if shape == Filled {
+        return Ok(check.NONE)
+    }
+    let Some(layout) = declared(c, ids, ty) else {
+        return Error(Layout(ty))
+    }
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(ty)] else {
+        return Error(Layout(ty))
+    }
+    let dst = if output == check.NONE {
+        declared_slot(mut w, layout.row, layout.size)
+    } else {
+        output
+    }
+    let good = block(mut w)
+    let bad = block(mut w)
+    let done = block(mut w)
+    let zero = literal(mut w, types.U8, 0)?
+    let success = binary(mut w, source.syntax.EQ, types.U8, out.status, zero)?
+    split(mut w, success, good, bad)
+    start(mut w, bad, 0)
+    set_case(mut w, dst, 1)
+    let error = field_place(c, ids, mut w, dst, 1, 0, err)?
+    if shape == Written {
+        let count = field_place(c, ids, mut w, error, 0, 0, types.U64)?
+        write(mut w, count, out.extra)
+        let cause = layout_fields(m, c, err, 0)[1]
+        let at = field_place(c, ids, mut w, error, 0, 1, cause)?
+        io_error(c, ids, mut w, at, out)?
+    } else {
+        io_error(c, ids, mut w, error, out)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, good, 0)
+    set_case(mut w, dst, 0)
+    if shape == Described {
+        let stat = field_place(c, ids, mut w, dst, 0, 0, ok)?
+        let kind = field_place(c, ids, mut w, stat, 0, 0, layout_fields(m, c, ok, 0)[0])?
+        let word = widen_unsigned(mut w, out.value + 4, types.U8, types.U32)?
+        set_word_case(mut w, kind, word, 4)
+        let words = [
+            (1u32, types.U64, out.value),
+            (2u32, types.I64, out.extra),
+            (3u32, types.U64, out.value + 5),
+        ]
+        for (k, part, v) in words {
+            let at = field_place(c, ids, mut w, stat, 0, k, part)?
+            write(mut w, at, v)
+        }
+    } else {
+        answer_word(c, ids, mut w, dst, 0, ok, out.value)?
+    }
+    end(mut w, 64)
+    edge(mut w, done)
+    start(mut w, done, 0)
+    Ok(address_of(mut w, dst, layout.row))
+}
+
+fn read_only_dir(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    args: source.syntax.Range,
+) -> Result[u32, Issue] {
+    let dir = expression(m, c, ids, mut w, check.arg(m, args, 0).value)?
+    step(mut w)
+    let rights = literal(mut w, types.U64, 0x4000000000000000)?
+    binary(mut w, source.syntax.BIT_OR, types.U64, dir, rights)
+}
