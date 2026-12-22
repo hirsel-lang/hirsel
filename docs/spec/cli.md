@@ -425,6 +425,10 @@ installation. Inside an installation, the embedded version must agree with
 when present and otherwise reports `0.0.0-dev`. A malformed version is
 refused. A version whose core is `0.0.0` is a local build.
 
+A compiler without an embedded commit reads the commit from a `revision` file
+beside its executable. The file holds 40 lowercase hex digits and at most one
+newline. A missing or malformed file leaves the commit unknown.
+
 With `--json`, the v2 envelope has command `version`, contract `read`,
 no `target` or `operation`, and outcome `Observed` with effect `none`.
 The result contains `version`, `commit`, `compiler`, `toolchain_sha256`,
