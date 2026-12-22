@@ -204,8 +204,8 @@ workloads packed in it, so share it only with people who may see them.
   | `wall` | Monotonic time from start to exit |
   | `peak_rss` | The largest resident set of any one process, by GNU time |
   | `peak_memory` | The peak of the whole process tree, by its cgroup's `memory.peak`; not with `server` |
-  | `counter` | `counter` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
-  | `section` | `section` is `total`, `text`, `rodata`, `data` or `debug` of the ELF file the engine's `artifact` names |
+  | `counter` | `path` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
+  | `section` | `path` is `total`, `text`, `rodata`, `data` or `debug` of the ELF file the row's `artifact` names |
   | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
 
   `percentile` takes that rank of an output array, and `per` divides by another
