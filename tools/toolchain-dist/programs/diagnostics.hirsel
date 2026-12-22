@@ -1,0 +1,177 @@
+const INPUTS: String =
+    "{\"core\":{\"name\":\"core\",\"version\":\"1\"},\"packages\":[{\"package\":{\"name\":\"app\",\"version\":\"1\"},\"sources\":[{\"file\":\"main.hirsel\",\"modules\":[\"main\"],\"signatures\":false}],\"dependencies\":[]}]}"
+
+const INDIRECT: String = "fn indirect(f: fn(u64) -> u64, x: u64) -> u64 {\n    f(x)\n}\n"
+
+fn corpus(s: Suite, body: String) -> Result[(), String] waits {
+    put(s.work, "inputs.json", INPUTS)?
+    put(s.work, "main.hirsel", "fn divide(x: u64, y: u64) -> u64 {\n    \(body)\n}\n\n\(INDIRECT)")
+}
+
+fn over_corpus(
+    s: Suite,
+    verb: List[String],
+    dest: String,
+    names: List[String],
+    code: u8,
+) -> Result[String, String] waits {
+    let mut words = clone(verb)
+    add(mut words, ["--inputs", "inputs.json", "--store", "store"])
+    if dest != "" {
+        add(mut words, ["-o", clone(dest)])
+    }
+    add(mut words, ["--"])
+    add(mut words, names)
+    invoke(s, "hirsel", words, code)
+}
+
+fn expect(reply: String, part: String) -> Result[(), String] {
+    if string.contains(reply, part) {
+        Ok(())
+    } else {
+        Error("expected \(part), got \(reply)")
+    }
+}
+
+fn lean(s: Suite) -> Result[(), String] waits {
+    let extract: List[String] = ["lean", "extract", "app@1/main"]
+    let status: List[String] = ["lean", "status", "app@1/main"]
+    corpus(s, "x / y")?
+    let _ = over_corpus(s, extract, "Proof.lean", ["divide"], 0)?
+    let proof = read(s.work, "Proof.lean")?
+    expect(over_corpus(s, status, "Proof.lean", ["divide"], 0)?, "current extraction\n")?
+    expect(
+        over_corpus(s, extract, "Proof.lean", ["indirect"], 2)?,
+        "extraction refused: unresolved calls or excluded operations",
+    )?
+    if read(s.work, "Proof.lean")? != proof {
+        return Error("a refused extraction replaced its output")
+    }
+    let probe = over_corpus(
+        s,
+        ["lean", "probe"],
+        "",
+        ["app@1/main/divide", "app@1/main/indirect"],
+        0,
+    )?
+    expect(probe, "app@1/main/divide: 0 refusals\n")?
+    expect(probe, "indirect call")?
+    corpus(s, "y / x")?
+    expect(over_corpus(s, status, "Proof.lean", ["divide"], 0)?, "stale\n")?
+    let _ = over_corpus(s, extract, "Proof.lean", ["divide"], 0)?
+    if read(s.work, "Proof.lean")? == proof {
+        return Error("extraction ignored a source change")
+    }
+    Ok(())
+}
+
+fn residue(s: Suite) -> Result[(), String] waits {
+    corpus(s, "x / y")?
+    let _ = over_corpus(s, ["prof", "residue", "app@1/main"], "checks.tsv", ["divide"], 0)?
+    let table = text(s.work, "checks.tsv")?
+    let Some((header, rows)) = std.string.split_once(table, "\n") else {
+        return Error("empty residue table")
+    }
+    if header != "function\tloop_headers\tblock\tinstruction\tsite\tkind\tstatus\toutcome\tfact" {
+        return Error("wrong residue header \(header)")
+    }
+    let mut found = false
+    let mut at = 0u64
+    while let Some((row, next)) = std.string.next_split(rows, at, "\n") {
+        found = found
+            || (
+                string.starts_with(row, "app@1/main/divide\t\tb")
+                    && string.contains(row, "main.hirsel:2:")
+                    && string.contains(row, "\topen\tkept\t")
+                    && string.contains(row, "!= 0")
+            )
+        at = next
+    }
+    if !found {
+        return Error("missing the open division check: \(rows)")
+    }
+    expect(
+        over_corpus(s, ["prof", "residue", "invalid"], "checks.tsv", ["divide"], 2)?,
+        "divide: invalid definition path",
+    )?
+    if text(s.work, "checks.tsv")? != table {
+        return Error("a refused residue request replaced its output")
+    }
+    Ok(())
+}
+
+fn section(raw: Bytes, wanted: String) -> Result[Bytes, String] {
+    if list.len(raw) < 16
+        || list.slice(raw, 0, 8) != b"HIRSELDB"
+        || list.word_le::[u32](raw, 8) != 1 {
+        return Error("not a format 1 debug bundle")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 12))
+    let mut table = 16u64
+    let mut sizes: List[(bool, u64)] = []
+    for _ in 0u64 .. count {
+        let end = table + 1 + int.widen(raw[table])
+        list.push(
+            mut sizes,
+            (
+                list.slice(raw, table + 1, end) == string.as_bytes(wanted),
+                list.word_le::[u64](raw, end),
+            ),
+        )
+        table = end + 8
+    }
+    let mut found: Option[Bytes] = None
+    for (matches, size) in sizes {
+        if matches {
+            found = Some(clone(list.slice(raw, table, table + size)))
+        }
+        table += size
+    }
+    if table != list.len(raw) {
+        return Error("debug bundle sections do not fill the file")
+    }
+    match take found {
+        Some(take data) => Ok(take data),
+        None => Error("missing debug bundle section \(wanted)"),
+    }
+}
+
+fn bundle(s: Suite) -> Result[(), String] waits {
+    create(s.work, "bundle")?
+    package(
+        s.work,
+        "bundle",
+        "(\"main.hirsel\", \"main\")",
+        "",
+        ", program: Some(Program(module: Some(\"main\")))",
+    )?
+    let source =
+        "pub fn main() -> Result[(), Exit] {\n    let status = 7u8\n    Error(Exit(status: status))\n}\n"
+    put(s.work, "bundle/main.hirsel", source)?
+    run(s, ["lock", "bundle"])?
+    let words: List[String] = ["debug", "bundle", "bundle", "--out", "app.hirsel-debug"]
+    let line = invoke(s, "hirsel", words, 0)?
+    let raw = read(s.work, "app.hirsel-debug")?
+    if list.len(section(raw, "compiler")?) != 32 {
+        return Error("wrong compiler identity size")
+    }
+    if line != "\(std.hex.encode(section(raw, "revision")?)) app.hirsel-debug\n" {
+        return Error("printed revision differs from the bundle: \(line)")
+    }
+    for name in ["target", "entry", "coreir", "debug-map"] {
+        if list.is_empty(section(raw, name)?) {
+            return Error("empty debug bundle section \(name)")
+        }
+    }
+    if option.is_none(std.list.find_slice(section(raw, "source")?, string.as_bytes(source))) {
+        return Error("debug bundle lacks the entry source")
+    }
+    put(s.work, "bundle/main.hirsel", "pub fn main() -> Result[(), Exit] { missing }\n")?
+    let mut refused = clone(words)
+    refused[4] = "refused.hirsel-debug"
+    let _ = invoke(s, "hirsel", refused, 2)?
+    if let Ok(_) = host.stat(s.work, "refused.hirsel-debug") {
+        return Error("a refused package wrote a debug bundle")
+    }
+    Ok(())
+}

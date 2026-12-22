@@ -31,6 +31,8 @@ python3 tools/toolchain-dist/hdata.py compute "$prefix/hirsel" all \
 `witness` runs native and Wasm32 parity after relocation. `sizes` checks the
 four module ceilings and the scalar SDK loader budget. `all` runs the SDK and
 parity cases. Select `packet_sdk`, `exports` or `parity` to run a subset.
+`lean`, `residue` and `bundle` check extraction freshness and refusals, the
+residue table and an exported debug bundle.
 The export cases require the reservation toolchain package and TypeScript.
 
 ### Verified kits for Figments
