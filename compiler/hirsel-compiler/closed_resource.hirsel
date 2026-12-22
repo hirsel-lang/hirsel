@@ -479,18 +479,24 @@ fn finalizer_intern(
     n: u32,
 ) -> Result[u32, String] {
     if let Some(id) = ir.map_get(p.signatures, Signature(n)) {
-        return Ok(ir.dup(id))
+        let known = ir.dup(id)
+        name_row(mut p, row_node(SIGNATURE, known))
+        return Ok(known)
     }
     let expanded = finalizer_signature(c, ids, mut p, record, true)?
     if let Some(id) = ir.map_get(p.seen, expanded) {
-        ir.map_insert(mut p.signatures, Signature(n), id)
-        return Ok(ir.dup(id))
+        let known = ir.dup(id)
+        ir.map_insert(mut p.signatures, Signature(n), known)
+        name_row(mut p, row_node(SIGNATURE, known))
+        return Ok(known)
     }
     let id: u32 = ir.narrow(list.len(p.table))
     ir.map_insert(mut p.signatures, Signature(n), id)
     ir.map_insert(mut p.seen, take expanded, id)
     ir.push(mut p.table, ir.empty_list())
+    let outer = enter_row(mut p, row_node(SIGNATURE, id))
     let data = finalizer_signature(c, ids, mut p, record, false)?
+    p.at = outer
     p.table[int.widen(id)] = take data
     Ok(id)
 }
@@ -521,11 +527,104 @@ fn layout_tail(ids: Indices, mut p: Plan, row: u32) -> Option[ResourceTail] {
     Some(ResourceTail(grant: res.grant, hook: take hook))
 }
 
+// What a member holds, and what only a finalizer's declaration or an
+// instance's arguments name. Every other node is a kind and its row.
+const HELD: u64 = 0
+
+const DECLARED: u64 = 1
+
+const SHAPE: u64 = 2
+
+const POINTEE: u64 = 3
+
+const SIGNATURE: u64 = 4
+
+const STORAGE: u64 = 5
+
+type Named {
+    from: u64,
+    to: u64,
+    // Whether this naming is what laid the row out.
+    first: bool,
+}
+
+fn row_node(kind: u64, row: u32) -> u64 {
+    (kind << 32) | int.widen(row)
+}
+
+fn name_row(mut p: Plan, node: u64) {
+    ir.push(mut p.named, Named(from: p.at, to: node, first: false))
+}
+
+// Rows named while `node` is laid out belong to it, until the caller
+// restores the row this returns.
+fn enter_row(mut p: Plan, node: u64) -> u64 {
+    let outer = p.at
+    ir.push(mut p.named, Named(from: outer, to: node, first: true))
+    p.at = node
+    outer
+}
+
+// Admission drops a value of every shape a held row reaches. A pointee or
+// signature that a declaration laid out first keeps nothing for a later one.
+fn held_shapes(p: Plan) -> Map[u64, bool] {
+    // Each naming links to the one before it from the same node.
+    let mut last: Map[u64, u64] = map.new()
+    let mut before: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(p.named) {
+        let from = p.named[i].from
+        ir.push(mut before, option.unwrap_or(option.copied(map.get(last, from)), i))
+        map.insert(mut last, from, i)
+    }
+    let mut seen: Map[u64, bool] = map.new()
+    let mut shapes: Map[u64, bool] = map.new()
+    let mut inner: List[u64] = ir.empty_list()
+    let mut pending: List[u64] = [HELD]
+    while let Some(node) = ir.pop(mut pending) {
+        let mut at = option.copied(map.get(last, node))
+        while let Some(i) = at {
+            at = if before[i] == i {
+                None
+            } else {
+                Some(before[i])
+            }
+            let link = view p.named[i]
+            if link.to >> 32 == SHAPE {
+                ir.push(mut inner, link.to)
+            } else if (link.first || link.to >> 32 == STORAGE)
+                && option.is_none(map.get(seen, link.to)) {
+                map.insert(mut seen, link.to, true)
+                ir.push(mut pending, link.to)
+            }
+        }
+    }
+    while let Some(node) = ir.pop(mut inner) {
+        if option.is_some(map.get(shapes, node)) {
+            continue
+        }
+        map.insert(mut shapes, node, true)
+        let mut at = option.copied(map.get(last, node))
+        while let Some(i) = at {
+            at = if before[i] == i {
+                None
+            } else {
+                Some(before[i])
+            }
+            ir.push(mut inner, p.named[i].to)
+        }
+    }
+    take shapes
+}
+
 // Admission numbers finalizers only after every called function, one
 // round at a time in the closure-hash order of the rows that name them.
 fn number_finalizers(c: check.Checked, ids: Indices, mut p: Plan) -> Result[bool, String] {
     let mut round: List[(Bytes, u32)] = ir.empty_list()
+    let shapes = held_shapes(p)
     for row in p.hooked {
+        if option.is_none(map.get(shapes, row_node(SHAPE, row))) {
+            continue
+        }
         let Some(res) = ir.map_get(ids.resources, row) else {
             continue
         }
@@ -562,6 +661,7 @@ fn hook_members(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result
     let Some(n) = row_for(ids.finalizers, res.record) else {
         return Ok(())
     }
+    let outer = replace(mut p.at, DECLARED)
     let _ = number_row(mut p.instances, n)
     let Some(hook) = map.get(ids.hooks, res.record) else {
         return Error("missing finalizer identity")
@@ -570,6 +670,8 @@ fn hook_members(c: check.Checked, ids: Indices, mut p: Plan, row: u32) -> Result
         let _ = normal_shape(c, ids, mut p, arg, false)?
     }
     let _ = finalizer_intern(c, ids, mut p, res.record, n)?
+    p.at = outer
+    ir.push(mut p.declared, n)
     Ok(())
 }
 
