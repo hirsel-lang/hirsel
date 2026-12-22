@@ -316,7 +316,7 @@ pub fn plan(env: Env, configure: Option[String], json: bool) -> Result[Report, F
         },
         None => load(env)?,
     }
-    let jobs = control.queue.jobs(p)
+    let jobs = tick_jobs(p)
     let mut scheduled = 0u64
     let mut receipts = 0u64
     let mut disabled = 0u64
@@ -460,20 +460,68 @@ fn live(env: Env, s: ledger.fold.State, dry: bool) -> Result[List[String], Fail]
     Ok(take out)
 }
 
+/// Why this binary cannot run a phase, or None when `worker` has a producer for it.
+fn unproducible(phase: String, suite: String, shard: String, host: String) -> Option[String] {
+    if phase == control.queue.BUILD {
+        return match registry.kit(suite) {
+            Some(_) => None,
+            None => Some("no native kit recipe for \(suite); kits: \(registry.kit_families())"),
+        }
+    }
+    if phase == control.queue.MEASURE {
+        return Some("measurement of \(suite)/\(shard) on \(host): \(RECEIVE_BLOCKED)")
+    }
+    Some("check \(suite)/\(shard) has no native producer in this binary yet")
+}
+
+/// The scheduled jobs this binary can run.
+fn tick_jobs(p: control.plan.Plan) -> List[control.queue.Job] {
+    let mut out: List[control.queue.Job] = list.new()
+    for j in control.queue.jobs(p) {
+        if unproducible(j.phase, j.suite, j.shard, j.host) == None {
+            list.push(mut out, clone(j))
+        }
+    }
+    out
+}
+
+/// One tick's records: expiries, then the retirement of queued work nothing here can run, then
+/// new selections and claims. Work without a producer is never selected or claimed.
+pub fn tick_records(
+    s: ledger.fold.State,
+    p: control.plan.Plan,
+    sha: String,
+    alive: List[String],
+    now: u64,
+) -> Result[List[List[String]], Fail] {
+    let b = control.queue.Build(platform: "x86_64-linux", config: "release")
+    let mut st = clone(s)
+    let mut recs: List[List[String]] = list.new()
+    let expired = control.queue.expire(st, alive, now)
+    fold(mut st, expired, mut recs)?
+    let mut dead: List[(u64, String)] = list.new()
+    for (number, q) in st.selections {
+        if q.state == control.queue.QUEUED {
+            if let Some(why) = unproducible(q.phase, q.suite, q.shard, q.host) {
+                list.push(mut dead, (number, take why))
+            }
+        }
+    }
+    let retired = control.queue.retire(st, dead)
+    fold(mut st, retired, mut recs)?
+    let picked = control.queue.select(st, tick_jobs(p), sha, b, "controller", now)
+    fold(mut st, picked, mut recs)?
+    let claimed = control.queue.claim(st, b, now)
+    fold(mut st, claimed, mut recs)?
+    Ok(take recs)
+}
+
 pub fn tick(env: Env, dry: bool) -> Result[Report, Fail] waits {
     let (_, p) = load(env)?
     let l = read(env)?
     let sha = head(env)?
-    let b = control.queue.Build(platform: "x86_64-linux", config: "release")
     let alive = live(env, l.state, dry)?
-    let mut st = clone(l.state)
-    let mut recs: List[List[String]] = list.new()
-    let expired = control.queue.expire(st, alive, env.now)
-    fold(mut st, expired, mut recs)?
-    let picked = control.queue.select(st, control.queue.jobs(p), sha, b, "controller", env.now)
-    fold(mut st, picked, mut recs)?
-    let claimed = control.queue.claim(st, b, env.now)
-    fold(mut st, claimed, mut recs)?
+    let mut recs = tick_records(l.state, p, sha, alive, env.now)?
     let mut text = "tick at \(control.publish.stamp(env.now)) on \(sha): \(list.len(recs)) records\n"
     string.push(mut text, lines(recs))
     if dry {
@@ -487,7 +535,7 @@ pub fn tick(env: Env, dry: bool) -> Result[Report, Fail] waits {
     list.push(mut recs, ["cursor", "tick", "\(env.now)"])
     let generation = commit(env, recs)?
     string.push(mut text, "committed generation \(generation)\n")
-    for r in claimed {
+    for r in recs {
         if r[0u64] == "try" {
             let unit = worker_unit(r[1u64])
             let _ = exec(env, SYSTEMCTL, ["--user", "start", "--no-block", clone(unit)], "", 10u64)?
@@ -534,31 +582,13 @@ pub fn worker(env: Env, id: String) -> Result[Report, Fail] waits {
 }
 
 fn run_phase(env: Env, q: ledger.fold.Selection) -> (String, String) waits {
-    if q.phase == control.queue.BUILD {
-        let Some(k) = registry.kit(q.suite) else {
-            return (
-                string.from(
-                    "blocked",
-                ), "no native kit recipe for \(q.suite); kits: \(registry.kit_families())",
-            )
-        }
-        return match ensure_kit(env, k.family, q.sha) {
-            Ok(kit) => (string.from("ok"), "\(kit.at) \(kit.how)"),
-            Error(f) => (string.from("build-error"), fail_text(f)),
-        }
+    if let Some(why) = unproducible(q.phase, q.suite, q.shard, q.host) {
+        return (string.from("blocked"), take why)
     }
-    if q.phase == control.queue.MEASURE {
-        return (
-            string.from(
-                "blocked",
-            ), "measurement of \(q.suite)/\(q.shard) on \(q.host): \(RECEIVE_BLOCKED)",
-        )
+    match ensure_kit(env, q.suite, q.sha) {
+        Ok(kit) => (string.from("ok"), "\(kit.at) \(kit.how)"),
+        Error(f) => (string.from("build-error"), fail_text(f)),
     }
-    (
-        string.from(
-            "blocked",
-        ), "check \(q.suite)/\(q.shard) has no native producer in this binary yet",
-    )
 }
 
 /// Why a queued MEASURE phase does not run from the tick: leased box windows run from the
