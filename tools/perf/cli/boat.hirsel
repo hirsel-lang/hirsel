@@ -19,16 +19,24 @@ fn request_deletion(env: Env, guest: Guest) -> Result[String, Fail] waits {
     exec(env, BOAT, control.boat.delete_args(guest.id), "", 90)
 }
 
+/// How long an asynchronous guest deletion may take to complete.
+const DELETION_WAIT_S: u64 = 120u64
+
 fn verify_deletion(
     env: Env,
     guest: Guest,
     result: Result[String, Fail],
 ) -> Result[String, Fail] waits {
-    if inventory(env, guest.label)? != None {
-        return Error(Producer("guest \(guest.id) still present after delete"))
-    }
-    let (op, completed) = control.boat.deletion(result?, guest.id) ?=> |why| Producer(clone(why))
-    if !completed {
+    let (op, first) = control.boat.deletion(result?, guest.id) ?=> |why| Producer(clone(why))
+    let mut completed = first
+    let deadline = int.saturating_add(core.host.mono_ns(env.c), DELETION_WAIT_S * 1000000000u64)
+    while !completed {
+        if core.host.mono_ns(env.c) >= deadline {
+            return Error(Producer(
+                "\(guest.id) deletion \(op) is incomplete after \(DELETION_WAIT_S) s",
+            ))
+        }
+        std.clock.sleep_ns(env.c, 1000000000u64)
         let status = exec(
             env,
             BOAT,
@@ -37,9 +45,13 @@ fn verify_deletion(
             15,
         )?
         let (receipt, done) = control.boat.deletion(status, guest.id) ?=> |why| Producer(clone(why))
-        if receipt != op || !done {
+        if receipt != op {
             return Error(Producer("unconfirmed deletion for \(guest.id) operation \(op)"))
         }
+        completed = done
+    }
+    if inventory(env, guest.label)? != None {
+        return Error(Producer("guest \(guest.id) still present after delete"))
     }
     if !string.is_empty(guest.token) {
         let _ = commit(env, [["boat.deleted", clone(guest.token)]])?
@@ -50,6 +62,133 @@ fn verify_deletion(
 fn remove_guest(env: Env, guest: Guest) -> Result[(), Fail] waits {
     let _ = verify_deletion(env, guest, request_deletion(env, guest))?
     Ok(())
+}
+
+/// A guest's outcome once its deletion has been tried: its own failure first, then the cleanup's.
+fn settle[T](take ran: Result[T, Fail], removed: Result[(), Fail]) -> Result[T, Fail] {
+    match ran {
+        Ok(_) => {
+            removed?
+            ran
+        }
+        Error(why) => match removed {
+            Ok(()) => Error(clone(why)),
+            Error(left) => Error(Producer("\(fail_text(why)); cleanup: \(fail_text(left))")),
+        },
+    }
+}
+
+/// Unpacks the contents of `dir` into the guest directory `stage`. The local archive is removed.
+fn send_dir(
+    env: Env,
+    vm: String,
+    name: String,
+    dir: String,
+    stage: String,
+) -> Result[(), Fail] waits {
+    let archive = "boat-\(name).tar.gz"
+    let remote = "\(stage).tar.gz"
+    let packed = exec(env, TAR, ["-czf", clone(archive), "-C", clone(dir), "."], "", 600u64)
+    let sent = match packed {
+        Ok(
+            _,
+        ) => exec(
+            env,
+            BOAT,
+            control.boat.put_args(vm, archive, remote),
+            "",
+            control.queue.TRANSFER_S,
+        ),
+        Error(e) => Error(clone(e)),
+    }
+    absent(std.file.remove(env.data, archive), "remove \(archive)")?
+    let _ = sent?
+    let _ = guest_exec(env, vm, control.boat.unpack_command(stage, remote), 600u64)?
+    Ok(())
+}
+
+/// One guest command's stdout. A nonzero exit is a failure that carries its stderr.
+fn guest_exec(env: Env, vm: String, command: String, seconds: u64) -> Result[String, Fail] waits {
+    let said = exec(env, BOAT, control.boat.exec_args(vm, command, seconds), "", seconds + 60u64)?
+    Ok(control.boat.streamed(said) ?=> |why| Producer("\(vm): \(why)"))
+}
+
+/// How long the guest of one measurement window may live.
+const WINDOW_TTL_S: u64 = 900u64
+
+/// How long one row may run in its guest.
+const GUEST_ROW_S: u64 = 300u64
+
+/// What a guest runs for `row`, as a bash script in an empty directory of its own, and the
+/// files it leaves there. `kit` is the kit's directory on the guest.
+pub fn guest_script(row: String, kit: String) -> Result[(String, List[String]), String] {
+    if row == runners.flows.WASM {
+        let run = "node \(kit)/\(registry.FLOWS_SCRIPT) \(kit)/scalar.wasm"
+        return Ok((
+            "set -eu; node --version > node; \(run) --check > check; \(run) \(runners.flows.TRIALS) > samples.json",
+            ["node", "samples.json"],
+        ))
+    }
+    if !string.ends_with(row, "/fsync") {
+        return Error("\(row) has no guest runner")
+    }
+    let plan = box_run(row)?
+    let mut argv = string.new()
+    string.join(mut argv, plan.argv, " ")
+    let mut events = string.new()
+    string.join(mut events, suites.sr.perf_events(row)?, ",")
+    // /usr/bin/perf refuses a guest kernel it has no package for; the packaged tool does not.
+    // Kernel counts need root, and a memory filesystem has no fsync to measure.
+    Ok((
+        "set -eu; fs=$(findmnt -no FSTYPE -T .); case $fs in ext4|xfs|btrfs) ;; *) echo \"$fs is not a disk\" >&2; exit 1;; esac; head -c 4096 /dev/zero | tr '\\0' g > gate; sudo -n /usr/lib/linux-tools-*/perf stat --no-big-num -x ';' -e \(events) -o counts -- \(kit)/\(plan.image) \(argv) > report",
+        ["counts", "report"],
+    ))
+}
+
+/// Runs a request's rows in one guest created for them, from the kit staged at `at`, and
+/// returns each row's evidence folder. The guest is deleted whatever happens.
+fn guest_window(
+    env: Env,
+    at: String,
+    r: control.measure.Request,
+) -> Result[List[control.measure.RowFiles], Fail] waits {
+    let guest = allocate(env, r.lease, "perf", "default", WINDOW_TTL_S, false)?
+    let ran = guest_rows(env, guest.id, at, r)
+    settle(take ran, remove_guest(env, guest))
+}
+
+fn guest_rows(
+    env: Env,
+    vm: String,
+    at: String,
+    r: control.measure.Request,
+) -> Result[List[control.measure.RowFiles], Fail] waits {
+    let kit = "/tmp/kit"
+    send_dir(env, vm, r.lease, at, kit)?
+    let mut out: List[control.measure.RowFiles] = list.new()
+    for i in 0u64 .. list.len(r.rows) {
+        let row = clone(r.rows[i])
+        let (script, names) = guest_script(row, kit) ?=> |why| Invalid(why)
+        let dir = "/tmp/run-\(i)"
+        let _ = guest_exec(
+            env,
+            vm, "mkdir \(dir) && cd \(dir) && exec bash -c \(control.boat.quote(script))",
+            GUEST_ROW_S,
+        )
+            ?=> |e| Producer("\(row): \(fail_text(e))")
+        let mut files: List[(String, String)] = list.new()
+        for name in names {
+            list.push(mut files, (clone(name), guest_exec(env, vm, "cat \(dir)/\(name)", 60u64)?))
+        }
+        if r.family == "store" {
+            let plan = box_run(row) ?=> |why| Invalid(why)
+            let built = need_text(env.data, "\(at)/\(plan.image).response.json", 67108864u64)?
+            list.push(mut files, ("workload", "\(plan.workload)\n"))
+            list.push(mut files, ("response.json", built))
+        }
+        list.push(mut out, control.measure.RowFiles(row: take row, files: take files))
+    }
+    Ok(out)
 }
 
 fn allocate(

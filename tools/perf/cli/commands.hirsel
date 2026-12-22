@@ -23,7 +23,7 @@ pub const TOOLCHAIN: String = "toolchain"
 /// into place.
 pub const TOOLCHAIN_STAGE: String = "target/perf-toolchain"
 
-/// store_bench's workspace stager: `memory|read SOURCE DEST`.
+/// store_bench's workspace stager: `memory|read|disk SOURCE DEST`.
 pub const STAGE: String = "store-stage"
 
 /// The place-load workspace below the data directory, and the checkout's package store from it.
@@ -989,11 +989,11 @@ const LOCK_RETRY_S: u64 = 45u64
 
 /// The kit families a box window measures.
 pub fn measures(family: String) -> bool {
-    list.contains(["store", "awfy", "runtime", registry.SYSTEMS], family)
+    list.contains(["store", "awfy", "runtime", registry.SYSTEMS, registry.FLOWS], family)
 }
 
 /// Why no box window measures `row`, or None when one does.
-fn no_window(row: String) -> Option[String] {
+pub fn no_window(row: String) -> Option[String] {
     let plan: Result[(), String] = match family_of(row) {
         "systems" => match suites.network.load_row(row) {
             Some(
@@ -1018,6 +1018,11 @@ fn no_window(row: String) -> Option[String] {
         "runtime" => match suites.calibration.box_run(row) {
             Ok(_) => Ok(()),
             Error(why) => Error(why),
+        },
+        "flows" => if row == runners.flows.WASM {
+            Ok(())
+        } else {
+            Error("\(row) has no runner")
         },
         other => Error("\(other) rows have no box runner"),
     }
@@ -1086,7 +1091,7 @@ fn fly_group(
     family: String,
     rows: List[String],
 ) -> Result[(), String] waits {
-    let (id, remote) = flight_host(d, class)?
+    let (id, carrier) = flight_host(d, class)?
     let kit = ensure_kit(env, family, sha) ?=> |e| fail_text(e)
     let dir = std.dir.narrow(env.data, kit.at) ?=> |_| "cannot open \(kit.at)"
     let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
@@ -1102,38 +1107,59 @@ fn fly_group(
     )
     let receiver = control.measure.Box(host: clone(id), class: clone(class))
     check_transfer(dir, r, receiver, manifest) ?=> |why| "\(kit.at): \(why)"
+    let reply = match carrier {
+        Lease(remote) => leased(env, remote, dir, r, manifest) ?=> |why| "\(id): \(why)",
+        Guest => control.measure.frame(
+            r.lease,
+            guest_window(env, kit.at, r) ?=> |e| "\(id): \(fail_text(e))",
+        ),
+    }
+    let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
+    Ok(())
+}
+
+/// Stages the kit on a box and asks its lease service for the window, waiting out other
+/// holders of the box lock.
+fn leased(
+    env: Env,
+    remote: control.plan.Remote,
+    dir: Dir,
+    r: control.measure.Request,
+    manifest: String,
+) -> Result[String, String] waits {
     let deadline = int.saturating_add(core.host.mono_ns(env.c), LOCK_WAIT_S * 1000000000u64)
-    let mut reply = string.new()
     let mut tried = false
     loop {
-        upload(env, remote, dir, clone(r.kit), clone(manifest)) ?=> |why| "\(id): \(why)"
+        upload(env, remote, dir, clone(r.kit), clone(manifest))?
         let body = string.into_bytes(control.measure.request_text(clone(r)))
-        reply = ask_box(env, remote, "receive", body, WINDOW_WAIT_S) ?=> |why| "\(id): \(why)"
+        let reply = ask_box(env, remote, "receive", body, WINDOW_WAIT_S)?
         if string.starts_with(reply, "deferred: \(control.lease.DRY_RUN)") && !tried {
             tried = true
             continue
         }
         if !string.starts_with(reply, "deferred: \(control.lease.LOCK_HELD)")
             || core.host.mono_ns(env.c) >= deadline {
-            break
+            return Ok(reply)
         }
         std.clock.sleep_ns(env.c, LOCK_RETRY_S * 1000000000u64)
     }
-    let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
-    Ok(())
 }
 
-/// The first enabled host of a class, with the transport its timed windows need.
-fn flight_host(
-    d: control.plan.Deployment,
-    class: String,
-) -> Result[(String, control.plan.Remote), String] {
+/// How a timed window reaches its host: a box's lease service over ssh, or a Boat guest
+/// created for the window.
+pub type Carrier: key = Lease(control.plan.Remote) | Guest
+
+/// The first enabled host of a class, with the carrier its timed windows need.
+pub fn flight_host(d: control.plan.Deployment, class: String) -> Result[(String, Carrier), String] {
     for h in d.hosts {
         if h.decl.enabled && h.decl.class == class {
+            if class == control.boat.HOST_CLASS {
+                return Ok((clone(h.decl.id), Guest))
+            }
             let Some(remote) = h.remote else {
                 return Error("\(h.decl.id) has no remote transport for timed windows")
             }
-            return Ok((clone(h.decl.id), clone(remote)))
+            return Ok((clone(h.decl.id), Lease(clone(remote))))
         }
     }
     Error("no enabled \(class) host in the deployment")
@@ -2251,6 +2277,11 @@ fn verify_store(x: StoreRun, commit: String) -> Result[Verified, String] {
             list.push(mut metrics, clone(m))
         }
     }
+    if string.ends_with(x.row, "/fsync") {
+        for m in suites.sr.disk_report(x.report)? {
+            list.push(mut metrics, clone(m))
+        }
+    }
     Ok(Verified(
         row: clone(x.row),
         engine: string.from("hirsel"),
@@ -3342,6 +3373,17 @@ fn run_portable(
     ))
 }
 
+fn verify_wasm(samples: String, node: String, commit: String) -> Result[Verified, String] {
+    let row = runners.flows.WASM
+    Ok(Verified(
+        row: clone(row),
+        engine: string.from("hirsel"),
+        method: method_of(row, runners.flows.wasm_method(node)?, commit)?,
+        metrics: runners.flows.wasm_metrics(samples)?,
+        evidence: std.sha256.hex(string.as_bytes(samples)),
+    ))
+}
+
 fn local_run(
     d: control.plan.Deployment,
     base: Dir,
@@ -3383,6 +3425,11 @@ fn local_run(
     }
     if family == "clients" {
         return verify_clients_local(d, dir, id, commit, host_id)
+    }
+    if id == runners.flows.WASM {
+        let samples = need_text(dir, "samples.json", 65536u64)?
+        let node = string.from(string.trim(need_text(dir, "node", 256u64)?))
+        return Ok(verify_wasm(samples, node, commit) ?=> |why| Invalid("\(label): \(why)"))
     }
     let checked = if family == "hostcal" {
         let x = HostcalRun(
@@ -3654,6 +3701,7 @@ pub fn run(
             "compile",
             "clients",
             "runtime",
+            registry.FLOWS,
         ]
         if !list.contains(local, suite) {
             return Error(Invalid("run \(suite) takes no local evidence"))
@@ -3777,13 +3825,35 @@ pub fn dispatch(env: Env, o: args.Boat) -> Result[Report, Fail] waits {
         let guest = allocate(env, lane, o.class, o.machine, o.ttl, false)?
         string.push(mut text, "created \(guest.id) for \(lane)\n")
         let ran = run_group(env, guest.id, g, mut guests)
-        remove_guest(env, guest)?
-        match ran {
-            Ok(()) => string.push(mut text, "\(guest.id) done\n"),
-            Error(f) => return Error(clone(f)),
-        }
+        settle(take ran, remove_guest(env, guest))?
+        string.push(mut text, "\(guest.id) done\n")
     }
     Ok(Report(text: take guests, json: None, refused: None, note: take text))
+}
+
+/// Copies one bundle-relative path, a file or a directory, below its local directory.
+fn fetch(env: Env, vm: String, work: String, f: control.boat.Fetch) -> Result[(), Fail] waits {
+    let archive = "boat-fetch-\(vm).tar"
+    let remote = "/tmp/\(archive)"
+    let _ = guest_exec(
+        env,
+        vm, "tar -cf \(remote) -C \(control.boat.quote(work)) -- \(control.boat.quote(f.remote))",
+        600u64,
+    )?
+    let got = exec(
+        env,
+        BOAT,
+        control.boat.get_args(vm, remote, archive),
+        "",
+        control.queue.TRANSFER_S,
+    )
+    let unpacked = match got {
+        Ok(_) => exec(env, TAR, ["-xf", clone(archive), "-C", clone(f.local)], "", 600u64),
+        Error(e) => Error(clone(e)),
+    }
+    absent(std.file.remove(env.data, archive), "remove \(archive)")?
+    let _ = unpacked?
+    Ok(())
 }
 
 /// Runs one VM's jobs in order and appends each guest command's stdout to `guests`.
@@ -3796,35 +3866,14 @@ fn run_group(
     let mut previous: Option[String] = None
     for j in g {
         let stage = "/tmp/boat-\(j.lane)"
-        let archive = "boat-\(j.lane).tar.gz"
-        let _ = exec(env, TAR, ["-czf", clone(archive), "-C", clone(j.bundle), "."], "", 600u64)?
-        let _ = exec(
-            env,
-            BOAT,
-            control.boat.upload_args(vm, archive, "\(stage).tar.gz"),
-            "",
-            control.queue.TRANSFER_S,
-        )?
-        let _ = exec(
-            env,
-            BOAT,
-            control.boat.ssh_args(vm, control.boat.unpack_command(stage, "\(stage).tar.gz")),
-            "",
-            600u64,
-        )?
-        let cmd = control.boat.guest_command(stage, "\(stage)/work", previous, None, j.command)
-        let said = exec(env, BOAT, control.boat.ssh_args(vm, cmd), "", j.seconds + 300u64)?
-        string.push(mut out, said)
+        send_dir(env, vm, j.lane, j.bundle, stage)?
+        let work = "\(stage)-work"
+        let cmd = control.boat.guest_command(stage, work, previous, None, j.command)
+        string.push(mut out, guest_exec(env, vm, cmd, j.seconds + 300u64)?)
         for f in j.fetch {
-            let _ = exec(
-                env,
-                BOAT,
-                control.boat.fetch_args(vm, f.remote, f.local),
-                "",
-                control.queue.TRANSFER_S,
-            )?
+            fetch(env, vm, work, f)?
         }
-        previous = Some(clone(j.lane))
+        previous = Some(clone(work))
     }
     Ok(())
 }
