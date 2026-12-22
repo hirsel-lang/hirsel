@@ -52,6 +52,9 @@ records choice, issue and completion for synchronous requests with up to
 providers. The recorded launch grants are Args, stdout, stderr, Clock,
 Random, a read-only directory, Net Listen under a multi-rule policy and Tasks. The recorder
 refuses live-only Env, Secret and Compiler bindings before opening the tape.
+A default `listen_with` records and replays as `listen`. Other tuned listens or
+connects, TCP option changes, statistics and stamped receives return
+`Unsupported(RECORDING_UNSUPPORTED)` without a host call or a frame.
 
 [Live launches](bare/bindings.hirsel) snapshot an exact comma-separated
 Env allowlist. Wildcards and reserved prefixes are refused. Secret records

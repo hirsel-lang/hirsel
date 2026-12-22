@@ -507,6 +507,8 @@ are present and zero otherwise. The flags word retains bits 0–3 above
 and adds bits 4–9 in order for hardware domain, rx, tx_sched, tx_sw,
 tx_hw and tx_ack. Live Linux rejects hardware stamps with Exhausted.
 Use op 246 mode 8 for stamped listeners. Op 245 lacks a stamp clock.
+Under a recording provider, ops 245 and 246 on a live Net accept only default
+listen and connect options. Other calls return code 0x40000003 without a host call.
 
 Mode 0 writes six words. Each pair packs the first u32 low.
 

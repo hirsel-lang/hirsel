@@ -44,6 +44,29 @@ fn stat_result(p: u64, inode: u64) -> Outcome noalloc {
         kind: if kind == 0x8000 { 0u8 } else if kind == 0x4000 { 1u8 } else if kind == 0xa000 { 2u8 } else { 3u8 })
 }
 
+// This archive has no positioned writes, so a Direct handle stays buffered
+// O_DSYNC, which keeps its completion contract.
+@private_kernel
+fn write_file(fd: u64, data: u64, n: u64, mode: u64) -> Outcome noalloc {
+    let mut done = 0
+    let mut error = 0
+    let mut pending = true
+    while pending {
+        let rc = hirsel_core_host_write(fd, data + done, n - done)
+        if rt.sys_errno(rc) == 0 {
+            done = done + rc
+            pending = done < n && rc != 0
+            if done < n && rc == 0 { error = io_error(0 - 5).error }
+        } else if rt.sys_errno(rc) != 4 {
+            error = io_error(rc).error
+            pending = false
+        }
+    }
+    let synced = if done != 0 && (mode == 5 || mode == 6) && durable_flag() == 0 { hirsel_core_host_sync(fd) } else { 0 }
+    if rt.sys_errno(synced) != 0 { io_error(synced) }
+    else { Outcome(value: if error == 0 { done } else { 0 }, error: error, written: done, status: 0u8, kind: 0u8) }
+}
+
 @private_kernel
 fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inode: u64) -> Outcome noalloc {
     let t = rt.borrow_mut(TapeRun, state)
@@ -51,24 +74,29 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
     let mut result = denied()
     if op == 0u8 || op == 46u8 || op == 84u8 {
         let row = bound(state, handle, 0)
-        if row != 0 && operand != 0 && mode <= 5 && safe_leaf(rt.load64(operand), rt.load64(operand + 8)) {
+        if row != 0 && operand != 0 && mode <= 7 && safe_leaf(rt.load64(operand), rt.load64(operand + 8)) {
             let dir = rt.borrow(Binding, row)
-            if dir.fd != 0 && (mode == 0 || dir.readonly == 0) {
+            let reads = mode == 0 || mode == 7
+            let durable = mode == 5 || mode == 6
+            if dir.fd != 0 && (reads || dir.readonly == 0) {
                 let name = rt.stack_alloc(4096, 8)
                 copy_name(name, rt.load64(operand), rt.load64(operand + 8))
                 let how = rt.stack_alloc(32, 8)
-                let flags = if mode == 5 { leaf_flags(1) | durable_flag() } else { leaf_flags(if op == 46u8 { 5 } else { mode }) }
-                let fd = hirsel_core_host_beneath(dir.fd - 1, name, flags, if mode == 0 || op == 46u8 { 0 } else { 384 }, 0, how)
+                let flags = if durable { leaf_flags(1) | durable_flag() } else { leaf_flags(if op == 46u8 { 5 } else if reads { 0 } else { mode }) }
+                let fd = hirsel_core_host_beneath(dir.fd - 1, name, flags, if reads || op == 46u8 { 0 } else { 384 }, 0, how)
                 if rt.sys_errno(fd) != 0 { result = io_error(fd) } else {
                     let info = rt.borrow(FileInfo, meta)
                     let mut rc = file_info(fd, meta)
                     let mut keep = false
                     if rc == 0 && protected_leaf(state, meta) { rc = 0 - 13 }
                     if rc == 0 && op == 46u8 { result = stat_result(meta, inode) }
-                    else if rc == 0 && (info.mode & 0xf000) == 0x8000 {
+                    else if rc == 0 && (info.mode & 0xf000) == 0x8000 && mode == 7 {
+                        let device_read_unavailable = 0x40000001
+                        result.error = (device_read_unavailable << 32) | 5
+                    } else if rc == 0 && (info.mode & 0xf000) == 0x8000 {
                         let p = core_pages(32)
                         if p == 0 { rc = 0 - 12 }
-                        if rc == 0 && (mode == 1 || mode == 5) { rc = core_resize(fd, 0) }
+                        if rc == 0 && (mode == 1 || durable) { rc = core_resize(fd, 0) }
                         if rc == 0 && op == 84u8 { rc = core_mode(fd, 448) }
                         if rc == 0 {
                             let token = new_handle()
@@ -119,14 +147,14 @@ fn file_operation(state: u64, op: u8, handle: u64, operand: u64, mode: u64, inod
                 let n = rt.load64(operand + 8)
                 let cap = rt.load64(operand + 16)
                 if op == 1u8 && n <= cap && valid_span(data, cap) {
-                    let got = hirsel_core_host_read(fd, data + n, cap - n)
+                    let mut got = hirsel_core_host_read(fd, data + n, cap - n)
+                    while rt.sys_errno(got) == 4 { got = hirsel_core_host_read(fd, data + n, cap - n) }
                     if got <= cap - n {
                         rt.store64(operand + 8, n + got)
                         result = success(got, 0)
                     } else { result = io_error(got) }
                 } else if op == 2u8 && valid_span(data, n) && (cap == 0 || n <= cap) {
-                    let sent = hirsel_core_host_write(fd, data, n)
-                    result = if sent <= n { success(sent, sent) } else { io_error(sent) }
+                    result = write_file(fd, data, n, rt.load64(p + 24))
                 }
             }
         }
@@ -154,7 +182,7 @@ pub fn hirsel_core_host_op(ctx: u64, op: u8, handle: u64, operand: u64, mode: u8
     let mut result = denied()
     if state != 0 && rt.load64(state) == 0 {
         acquire_tape(state)
-        if (op <= 5u8 || op == 172u8 || op == 16u8) && mode <= 4u8 {
+        if (op <= 5u8 || op == 172u8 || op == 16u8) && mode <= 7u8 {
             result = file_operation(state, op, handle, operand, rt.u64(mode), 0)
         } else if mode == 0u8 {
             result = directory_operation(state, op, handle, operand)

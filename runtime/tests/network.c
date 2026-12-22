@@ -42,6 +42,14 @@ static byte root(void *ctx, word *cfg, byte *out) {
         assert(a.port && !a.error && a.family == family && a.lo == lo);
         assert(hirsel_core_host_connect(ctx,net,family,0,lo,a.port,0,0,0,1).value);
         assert(hirsel_core_host_connect(ctx,net,family,0,lo+1,a.port,0,0,0,1).error == 2);
+        word stream[14] = {family,0,lo,0,8,1};
+        assert(hirsel_core_host_io(ctx,245,net,(hirsel_buffer *)stream,0,1).value && stream[3]);
+        stream[3] = 0;
+        assert(hirsel_core_host_io(ctx,246,net,(hirsel_buffer *)stream,8,1).value && stream[3]);
+        stream[4] = 0;
+        assert(hirsel_core_host_io(ctx,246,net,(hirsel_buffer *)stream,7,1).value);
+        stream[2]++;
+        assert(hirsel_core_host_io(ctx,246,net,(hirsel_buffer *)stream,7,1).error == 2);
     }
     word options[4] = {64 | (1536UL << 32)};
     assert(hirsel_core_host_udp_bind(ctx,net,1,0,1,0,options,1).error == 2);

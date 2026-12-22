@@ -34,7 +34,7 @@ extern byte hirsel_core_fail_causes(void *, word);
 static Descriptor descriptor = {.length=4, .id={3,'a','d','d'}};
 static unsigned runs, helpers;
 static int mismatch;
-static struct { word now, result; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
+static struct { word now, result, tuned[2]; byte random[32], file[5], digest[32]; uint16_t port; } observed, saved;
 static byte handover[] = {11,0,0,0,1,0,8,41,0,0,0,0,0,0,0};
 
 static void check_epoch(void *ctx, word clock, word expected) {
@@ -108,6 +108,28 @@ static hirsel_outcome call(hirsel_provider *p, hirsel_request *r, word task) {
     return p->deliver(p->state,r,step.outcome);
 }
 
+// Refusals must leave the tape, the operands and the later sequence unchanged.
+static void unrecorded(void *ctx, word net) {
+    static const word changed[][2] = {{5,0},{5,3},{6,4096},{7,9},{7,9UL<<32},{8,1}};
+    for (word i = 0; i < sizeof changed / sizeof *changed; i++) {
+        word args[14] = {0,0,0x7f000001,0,0,1}, before[14];
+        args[changed[i][0]] = changed[i][1];
+        memcpy(before,args,sizeof args);
+        for (byte op = 0; op < 3; op++) {
+            hirsel_outcome r = hirsel_core_host_io(ctx,op ? 246 : 245,net,(hirsel_buffer *)args,op ? 6 + op : 0,0);
+            assert(r.error == 0x4000000300000008 && !r.value && !r.status && !memcmp(before,args,sizeof args));
+        }
+    }
+    for (byte mode = 0; mode < 7; mode++) {
+        word args[14] = {0};
+        assert(hirsel_core_host_io(ctx,246,net,mode == 2 ? NULL : (hirsel_buffer *)args,mode,0).error == 0x4000000300000008);
+    }
+    word invalid[14] = {0,0,0x7f000001,0,8,5};
+    assert(hirsel_core_host_io(ctx,245,net,(hirsel_buffer *)invalid,0,0).error == 0x1600000008);
+    invalid[5] = 0;
+    assert(hirsel_core_host_io(ctx,245,net + 1,(hirsel_buffer *)invalid,0,0).error == 2);
+}
+
 static byte root(void *ctx, word *cfg, byte *out) {
     runs++;
     hirsel_provider *p = (void *)cfg[5];
@@ -138,6 +160,13 @@ static byte root(void *ctx, word *cfg, byte *out) {
     }
     assert(!net.error && !net.status && net.value && net.port && net.lo == 0x7f000001);
     observed.port = net.port;
+    unrecorded(ctx, grants[3]);
+    for (byte extended = 0; extended < 2; extended++) {
+        word args[14] = {0,0,0x7f000001,0,8,1};
+        hirsel_outcome tuned = hirsel_core_host_io(ctx,245 + extended,grants[3],(hirsel_buffer *)args,extended ? 8 : 0,0);
+        assert(!tuned.error && !tuned.status && tuned.value && args[3] && args[2] == 0x7f000001);
+        observed.tuned[extended] = args[3];
+    }
     word room = **(word **)ctx;
     word bound[8];
     assert(hirsel_core_step_enter_at(ctx, bound, 500, 0));

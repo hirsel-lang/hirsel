@@ -12,6 +12,8 @@ extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
 extern Word __real_hirsel_core_host_setsockopt(Word, Word, Word, Word, Word);
 extern Outcome __real_hirsel_core_poll_port(Word, Word, Word);
+extern Word __real_hirsel_core_host_accept4(Word, Word, Word, Word);
+extern Word __real_hirsel_core_host_sys_connect(Word, Word, Word);
 
 static const Word unsupported = 0x4000000200000008;
 static const Word loopback = 0x7f000001;
@@ -19,10 +21,34 @@ static const Word tuned[10] = {0, 0, 0x7f000001, 0, 128, 7, 8192 | (16384UL << 3
     5000 | (16384UL << 32), 60UL << 32, 7 | (3UL << 32)};
 static int observed = -1, inject;
 static unsigned calls;
+static int accept_error, accept_faults, doomed, dead = -1, connect_error;
+static unsigned accepts, connects;
+
+Word __wrap_hirsel_core_host_accept4(Word fd, Word addr, Word size, Word flags) {
+    accepts++;
+    if (accept_faults) {
+        accept_faults--;
+        return (Word)-accept_error;
+    }
+    Word peer = __real_hirsel_core_host_accept4(fd, addr, size, flags);
+    if ((int64_t)peer >= 0) {
+        dead = doomed ? (int)peer : -1;
+        doomed = 0;
+    }
+    return peer;
+}
+
+Word __wrap_hirsel_core_host_sys_connect(Word fd, Word addr, Word size) {
+    connects++;
+    Word rc = __real_hirsel_core_host_sys_connect(fd, addr, size);
+    if (connect_error && (!rc || rc == (Word)-EINPROGRESS)) rc = (Word)-connect_error;
+    return rc;
+}
 
 Word __wrap_hirsel_core_host_setsockopt(Word fd, Word level, Word opt, Word value, Word size) {
     observed = (int)fd;
     calls++;
+    if ((int)fd == dead && level == IPPROTO_TCP) return (Word)-EINVAL;
     if (level == IPPROTO_TCP && opt == TCP_NOTSENT_LOWAT && inject) {
         int error = inject;
         inject = 0;
@@ -140,6 +166,110 @@ static void live(Word ctx) {
     closed(server);
 }
 
+static int local_port(int fd) {
+    struct sockaddr_in addr;
+    socklen_t len = sizeof(addr);
+    assert(!getsockname(fd, (struct sockaddr *)&addr, &len));
+    return ntohs(addr.sin_port);
+}
+
+static void accept_faulted(Word ctx) {
+    Word args[10] = {0, 0, loopback, 0, 128, 1};
+    Word listener = ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0));
+    int client = dial(args[3]);
+    int skipped[] = {EINTR, ECONNABORTED, ECONNRESET, EPERM, EPROTO, ENETDOWN, ENOPROTOOPT,
+                     EHOSTDOWN, ENONET, EHOSTUNREACH, EOPNOTSUPP, ENETUNREACH};
+    for (unsigned i = 0; i < sizeof(skipped) / sizeof(*skipped); i++) {
+        accept_error = skipped[i];
+        accept_faults = 1;
+        Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+        assert(!accept_faults && !peer.status && !peer.error && peer.port == local_port(client));
+        hirsel_core_socket_drop(ctx, peer.value);
+        close(client);
+        client = dial(args[3]);
+    }
+    int exhausted[] = {ENOBUFS, ENOMEM, EMFILE, ENFILE};
+    for (unsigned i = 0; i < 4; i++) {
+        accept_error = exhausted[i];
+        accept_faults = 1;
+        unsigned before = accepts;
+        Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+        assert(!peer.status && peer.error == 13 && !peer.value && accepts == before + 1);
+    }
+    accept_error = ECONNABORTED;
+    accept_faults = 1 << 20;
+    Address failed = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!failed.status && failed.error == 7 && !failed.value && accept_faults);
+    accept_faults = 0;
+
+    int next = dial(args[3]);
+    doomed = 1;
+    Address peer = hirsel_core_host_accept(ctx, listener, 0, 0, 0, 0);
+    assert(!doomed && !peer.status && !peer.error && peer.port == local_port(next));
+    char byte;
+    assert(recv(client, &byte, 1, 0) <= 0);
+    assert(recv(next, &byte, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    hirsel_core_socket_drop(ctx, peer.value);
+    close(client);
+    close(next);
+
+    connect_error = EINTR;
+    unsigned before = connects;
+    Word socket = ok(hirsel_core_host_connect(ctx, 2, 0, 0, loopback, args[3], 0, 0, 0, 0));
+    assert(socket && connects == before + 1);
+    connect_error = 0;
+    hirsel_core_socket_drop(ctx, socket);
+    hirsel_core_socket_drop(ctx, listener);
+}
+
+static Word *provider_slot(Word ctx) {
+    return (Word *)(*(Word *)(ctx + 160) + 40);
+}
+
+static void recorded(Word ctx, Word handle, uint8_t op, uint8_t mode, Word *args) {
+    Word before[14];
+    if (args) memcpy(before, args, sizeof(before));
+    Outcome r = hirsel_core_host_io(ctx, op, handle, args, mode, 0);
+    assert(!r.status && !r.value && !r.written && r.error == 0x4000000300000008);
+    assert(!args || !memcmp(before, args, sizeof(before)));
+}
+
+// Direct never records. A foreign provider in the handle-list slot stands for a tape.
+static void recording(Word ctx) {
+    static Word tape[6];
+    Word *slot = provider_slot(ctx), own = *slot;
+    *slot = (Word)tape;
+    Word args[14] = {0, 0, loopback, 0, 128, 1};
+    hirsel_core_socket_drop(ctx, ok(hirsel_core_host_io(ctx, 245, 2, args, 0, 0)));
+    args[3] = 0;
+    Word listener = ok(hirsel_core_host_io(ctx, 246, 2, args, 8, 0));
+    Word port = args[3];
+    assert(port);
+    args[4] = 0;
+    Word socket = ok(hirsel_core_host_io(ctx, 246, 2, args, 7, 0));
+    unsigned sets = calls, dials = connects;
+    static const Word changed[][2] = {{5, 0}, {5, 3}, {6, 4096}, {6, 4096UL << 32}, {7, 9}, {7, 9UL << 32}, {8, 1}};
+    for (unsigned i = 0; i < sizeof(changed) / sizeof(*changed); i++) {
+        Word tried[14] = {0, 0, loopback, 0, 0, 1};
+        tried[changed[i][0]] = changed[i][1];
+        recorded(ctx, 2, 245, 0, tried);
+        recorded(ctx, 2, 246, 8, tried);
+        tried[3] = port;
+        recorded(ctx, 2, 246, 7, tried);
+    }
+    Word out[14] = {0};
+    recorded(ctx, socket, 246, 0, out);
+    recorded(ctx, socket, 246, 1, out);
+    recorded(ctx, socket, 246, 3, out);
+    Word invalid[14] = {0, 0, loopback, 0, 0, 5};
+    Outcome r = hirsel_core_host_io(ctx, 246, 2, invalid, 8, 0);
+    assert(!r.status && r.error == 0x1600000008);
+    assert(calls == sets && connects == dials);
+    hirsel_core_socket_drop(ctx, socket);
+    hirsel_core_socket_drop(ctx, listener);
+    *slot = own;
+}
+
 static void refusals(Word ctx) {
     Word args[10] = {0, 0, loopback, 0, 128, 1};
     unsigned before = calls;
@@ -197,6 +327,8 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     refusals(ctx);
     live(ctx);
+    accept_faulted(ctx);
+    recording(ctx);
     Word port = ok(hirsel_core_provide_net(ctx, 4096, 0)), args[10], done = 0;
     Address live_listener = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
     assert(!live_listener.status && !live_listener.error && live_listener.port);
@@ -211,7 +343,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     memcpy(args, tuned, sizeof(args));
     args[8] |= 25;
     unsigned before = calls;
+    // A served Net needs no tape entry, so its tuned listener stays reachable.
+    Word *slot = provider_slot(ctx), own = *slot, tape[6] = {0};
+    *slot = (Word)tape;
     Word listener = ok(hirsel_core_host_io(ctx, 245, port, args, 0, 0));
+    *slot = own;
     assert(listener && args[3] == 6060 && calls == before);
     hirsel_core_socket_drop(ctx, listener);
     Join joined = hirsel_core_join(ctx, task.task, &done, 0);
@@ -224,8 +360,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
 }
 
 int main(void) {
-    Word grant[] = {1,0}, rule[11] = {1,0,loopback,32 | (1UL<<16) | (65535UL<<32)};
-    Word input[40] = {4194304, [5]=2, [7]=(Word)grant, [8]=1, [9]=(Word)rule, [10]=1};
+    Word grant[] = {1,0}, rule[22] = {1,0,loopback,32 | (1UL<<16) | (65535UL<<32)};
+    memcpy(rule + 11, rule, 88);
+    rule[11] = 0;
+    Word input[40] = {4194304, [5]=2, [7]=(Word)grant, [8]=1, [9]=(Word)rule, [10]=2};
     assert(!hirsel_core_os_run(input, 0, exercise));
     puts("Direct listen_with live and served options passed");
 }

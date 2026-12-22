@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -277,9 +278,18 @@ static void served_positions(Word ctx) {
 static void local_positions(Word ctx, Word dir) {
     char path[] = "position-XXXXXX";
     int fd = mkstemp(path);
-    assert(fd >= 0);
+    assert(fd >= 0 && !close(fd) && !unlink(path));
     Buffer name = {path, strlen(path), 0};
+    assert(hirsel_core_host_op(ctx, 0, dir | (1UL << 62), &name, 4, 0).error == 2);
+    assert(access(path, F_OK) == -1);
     Word file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    struct stat st;
+    assert(!stat(path, &st) && !st.st_size && (st.st_mode & 0777) == 0600);
+    fd = open(path, O_RDWR);
+    assert(fd >= 0 && pwrite(fd, "kept", 4, 0) == 4);
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    assert(!fstat(fd, &st) && st.st_size == 4 && !ftruncate(fd, 0));
     assert(!unlink(path));
     Buffer data = {"xyz", 3, 3};
     Outcome r = file_at(ctx, 38, file, 4095, (Word)&data);
@@ -292,6 +302,50 @@ static void local_positions(Word ctx, Word dir) {
     assert(pread(fd, bytes, 3, 4095) == 3 && !memcmp(bytes, "\0\0z", 3));
     assert(!close(fd));
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+}
+
+static void local_stream(Word ctx, Word dir) {
+    char path[] = "stream-XXXXXX";
+    int fd = mkstemp(path);
+    assert(fd >= 0);
+    Buffer name = {path, strlen(path), 0}, data = {"draft", 5, 5};
+    Word out = ok(hirsel_core_host_op(ctx, 0, dir, &name, 4, 0));
+    Outcome r = hirsel_core_host_op(ctx, 2, out, &data, 0, 0);
+    assert(!ok(r) && r.written == 5);
+    data = (Buffer){"ed", 2, 2};
+    r = hirsel_core_host_op(ctx, 2, out, &data, 0, 0);
+    assert(!ok(r) && r.written == 2);
+    ok(hirsel_core_host_op(ctx, 16, out, NULL, 0, 0));
+
+    // The view opens the same file read-only through its own handle.
+    Word in = ok(hirsel_core_host_op(ctx, 0, dir | (1UL << 62), &name, 0, 0));
+    char bytes[5] = "!";
+    Buffer buf = {bytes, 1, 5};
+    assert(ok(hirsel_core_host_op(ctx, 1, in, &buf, 0, 0)) == 4 && buf.len == 5 && !memcmp(bytes, "!draf", 5));
+    assert(hirsel_core_host_op(ctx, 1, in, &buf, 0, 0).error == 6);
+    buf.len = 0;
+    assert(ok(hirsel_core_host_op(ctx, 1, in, &buf, 0, 0)) == 3 && !memcmp(bytes, "ted", 3));
+    assert(ok(hirsel_core_host_op(ctx, 1, in, &buf, 0, 0)) == 0 && buf.len == 3);
+    assert(hirsel_core_host_op(ctx, 2, in, &data, 0, 0).error == 2);
+
+    assert(ok(hirsel_core_host_op(ctx, 4, out, NULL, 0, 0)) == 1);
+    assert(ok(hirsel_core_host_op(ctx, 4, in, NULL, 0, 0)) == 0);
+    assert(ok(hirsel_core_host_op(ctx, 172, in, NULL, 0, 0)) == 0);
+    ok(hirsel_core_host_op(ctx, 5, out, NULL, 0, 0));
+    assert(ok(hirsel_core_host_op(ctx, 172, in, NULL, 0, 0)) == 1);
+    ok(hirsel_core_host_op(ctx, 3, in, NULL, 0, 0));
+    ok(hirsel_core_host_op(ctx, 3, out, NULL, 0, 0));
+    assert(hirsel_core_host_op(ctx, 1, in, &buf, 0, 0).error == 4);
+
+    out = ok(hirsel_core_host_op(ctx, 0, dir, &name, 2, 0));
+    data = (Buffer){"!", 1, 1};
+    assert(!ok(hirsel_core_host_op(ctx, 2, out, &data, 0, 0)));
+    buf.len = 0;
+    assert(hirsel_core_host_op(ctx, 1, out, &buf, 0, 0).error == 2);
+    ok(hirsel_core_host_op(ctx, 3, out, NULL, 0, 0));
+    char all[9];
+    assert(pread(fd, all, 9, 0) == 8 && !memcmp(all, "drafted!", 8));
+    assert(!close(fd) && !unlink(path));
 }
 
 // rt-host's open contract: Durable (5) and Direct (6) open write-only,
@@ -717,6 +771,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     volume(ctx, 215, local, 0, 0);
     volume(ctx, 124, local | (1UL << 62), 1, 0);
     local_positions(ctx, hirsel_core_entry_grant(cfg, 0, 1));
+    local_stream(ctx, hirsel_core_entry_grant(cfg, 0, 1));
     local_durable(ctx, hirsel_core_entry_grant(cfg, 0, 1));
     served_positions(ctx);
     Outcome port = hirsel_core_provide_dir(ctx, 39, 0);
@@ -820,6 +875,10 @@ static uint8_t inspect(Word ctx, Word cfg, Word out) {
     Word classify = ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0));
     denied(hirsel_core_host_dir_entry(ctx, 83, classify, &link, &buf, 0));
     file = ok(hirsel_core_host_op(ctx, 0, classify, &app, 0, 0));
+    char content[6];
+    Buffer text = {content, 0, sizeof content};
+    assert(ok(hirsel_core_host_op(ctx, 1, file, &text, 0, 0)) == 4 && text.len == 4 && !memcmp(content, "tool", 4));
+    denied(hirsel_core_host_op(ctx, 2, file, &text, 0, 0));
     assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 1);
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
     Word links = hirsel_core_entry_grant(cfg, 0, 3);
@@ -844,7 +903,7 @@ static void launch_views(void) {
     char tmp[] = "inspection-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("sub", 0700));
     FILE *f = fopen("sub/app", "wx");
-    assert(f && !fclose(f) && !chmod("sub/app", 0700) && !symlink("../x\xff", "sub/link"));
+    assert(f && fputs("tool", f) >= 0 && !fclose(f) && !chmod("sub/app", 0700) && !symlink("../x\xff", "sub/link"));
     Word params[] = {0, 0, 0, 1, 0, 2, 0, 3};
 #define SLOT(s) (Word)(s), sizeof(s) - 1
     Word dirs[] = {SLOT("."), SLOT("\0ro:."), SLOT("\0view:ro:read_link_data,classify_executable:."),

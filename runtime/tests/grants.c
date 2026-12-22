@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <signal.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -182,6 +183,32 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).written == 8);
     assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
     assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).error);
+    hirsel_buffer fresh = BUFFER("fresh");
+    struct stat made;
+    file = hirsel_core_host_op(ctx,0,g[2],&fresh,4,0).value;
+    assert(file && !stat("scope/fresh",&made) && !made.st_size && (made.st_mode & 0777) == 0600);
+    // The file size limit splits one write into a short count and then EFBIG.
+    struct rlimit all, small;
+    assert(!getrlimit(RLIMIT_FSIZE,&all) && signal(SIGXFSZ,SIG_IGN) != SIG_ERR);
+    small = (struct rlimit){5,all.rlim_max};
+    assert(!setrlimit(RLIMIT_FSIZE,&small));
+    hirsel_outcome cut = hirsel_core_host_op(ctx,2,file,&write_buf,0,0);
+    assert(!setrlimit(RLIMIT_FSIZE,&all));
+    assert(cut.error == ((27UL << 32) | 5) && cut.written == 5 && !cut.value && !cut.status);
+    assert(!stat("scope/fresh",&made) && made.st_size == 5);
+    assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    for (byte mode = 5; mode <= 6; mode++) {
+        assert(hirsel_core_host_op(ctx,0,g[8],&fresh,mode,0).error);
+        file = hirsel_core_host_op(ctx,0,g[2],&fresh,mode,0).value;
+        assert(file && !stat("scope/fresh",&made) && !made.st_size);
+        assert(hirsel_core_host_op(ctx,2,file,&write_buf,0,0).written == 8);
+        assert(!stat("scope/fresh",&made) && made.st_size == 8);
+        assert(!hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+    }
+    assert(hirsel_core_host_op(ctx,0,g[8],&fresh,7,0).error == ((0x40000001UL << 32) | 5));
+    assert(hirsel_core_host_op(ctx,0,g[2],&fresh,8,0).error == 2);
+    assert(!unlink("scope/fresh"));
+    assert((hirsel_core_host_op(ctx,0,g[8],&fresh,7,0).error & 255) == 1);
     hirsel_stat_outcome stat = hirsel_core_host_stat(ctx,46,g[2],&path,0,0);
     assert(stat.outcome.value == 8 && stat.inode && !stat.outcome.kind);
     assert(hirsel_core_host_op(ctx,0,g[8],&path,1,0).error);
