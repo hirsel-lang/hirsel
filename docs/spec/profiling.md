@@ -744,7 +744,7 @@ matches the sampled image. `hirsel prof run` on a package makes the file itself.
 ### Source costs
 
 `hirsel prof costs FILE` lists the expressions that made a program copy, allocate, count
-references or call, why each cost is there, and what a capture observed at its
+references, call, or write bytes nobody read, why each cost is there, and what a capture observed at its
 instructions. `FILE` is a capture, an executable with its debug file, or a remarks file.
 The report is text. `--json` gives the same rows as data.
 
@@ -775,6 +775,8 @@ copy is `required` and is not a warning.
 | `kind` | One row for each expression that |
 |---|---|
 | `direct_copy` | copies at least 64 bytes, through a runtime call or inline moves |
+| `direct_result` | calls a function that writes a result of at least 64 bytes to memory |
+| `direct_value` | writes a value of at least 64 bytes to the frame, to pass or keep it |
 | `direct_allocation` | asks for memory |
 | `direct_reference_count` | takes another reference to a shared value |
 | `direct_release` | releases a value, at the end of its use or while cleaning up a failure |
@@ -786,10 +788,32 @@ A shorter copy travels in registers or a few moves by design and has no row.
 | `outcome` | Meaning |
 |---|---|
 | `avoidable` | Nothing changes or keeps the duplicate, so a borrow or a move would do. |
-| `oversized` | Something is needed, but less than was copied. |
+| `oversized` | Something is needed, but at least 64 bytes less than was copied or written. |
 | `missed` | The call was left as it is, for the given `reason`. |
 | `unknown` | The compiler could not follow the value. `known_until` is the expression where it lost it. |
 | `required` | The program needs this cost as written. |
+
+For `direct_result` and `direct_value`, `copied_bytes` is what was written and `needed_bytes`
+what was read of it afterwards: by the expression's own function, by the functions it passes
+the value to, and by closures that capture it. This caller reads a tag:
+
+```hirsel
+type Found = Hit(Inline[u64, 20]) | Miss(u64)
+
+fn seen(n: u64) -> bool {
+    match look(n) {
+        Hit(_) => true,
+        Miss(_) => false,
+    }
+}
+```
+
+When `look` stays a call, its row has 168 bytes written, 8 read, and `partly_read`. A
+function that returns `look(n)` writes the bytes for its own caller, so its row is
+`required`, with `written_for_caller`.
+
+`callee` is the function called, or for a copy or a value the one function that reads it.
+`callee_package` is that function's package when the expression is written in another.
 
 `reason` gives the decision in one word. For a refused call, `refused_at` is the expression
 in the callee that stopped it. `inlined_at` is the chain of calls that a function was

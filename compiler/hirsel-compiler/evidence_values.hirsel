@@ -1,0 +1,587 @@
+// Values a body has made in its frame and what it then reads of them: the results its calls
+// write there, and the values it stores there itself to pass on. `evidence_costs` follows
+// copies the same way.
+
+type Made {
+    site: CopySite,
+    row: CostSite
+}
+
+fn made_at(first: u64, last: u64, at: Spot, size: u64) -> CopySite {
+    CopySite(
+        first: first,
+        last: last,
+        dst: at,
+        src: no_spot(),
+        size: Some(size),
+        inline: true,
+        whole: false,
+    )
+}
+
+// The results of at least `COPY_BYTES` that calls write to memory. `results` gives the size
+// of each function's result, for those that write it through their first argument.
+fn result_sites(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    results: Map[u32, u64],
+    mut out: List[Made],
+) {
+    for k in 0u64 .. list.len(f.b.insts) {
+        let Some(call) = call_at(f.b, k) else {
+            continue
+        }
+        let ir.Direct(target) = call.callee else {
+            continue
+        }
+        let Some(width) = ir.map_get(results, target) else {
+            continue
+        }
+        if call.results.len != 0 || call.args.len == 0 {
+            continue
+        }
+        let u = callee_use(mut a, s, call, target, 0)
+        let mut size = 0u64
+        if u.wild {
+            size = width
+        }
+        for e in u.writes {
+            if e.part != 0 || e.hi > width {
+                size = width
+            } else if e.hi > size {
+                size = e.hi
+            }
+        }
+        if size < COPY_BYTES {
+            continue
+        }
+        let mut row = cost_site(f.b, k, ResultCost, "call_result")
+        row.target = Some(target)
+        let at = argument_spot(f, f.b.args[int.widen(call.args.start)])
+        ir.push(mut out, Made(site: made_at(k, k, at, size), row: take row))
+    }
+}
+
+// The values of at least `COPY_BYTES` the body stores in its frame word after word, other
+// than those `copies` already holds.
+fn stored_sites(f: Facts, copies: List[CopySite], mut out: List[Made]) {
+    let mut copied: List[bool] = ir.empty_list()
+    ir.fill(mut copied, list.len(f.b.insts), false)
+    for site in copies {
+        for k in site.first .. site.last + 1 {
+            copied[k] = true
+        }
+    }
+    for block in f.b.blocks {
+        let mut run: Option[CopySite] = None
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let ir.Store(address: x, ..) = f.b.insts[k] else {
+                continue
+            }
+            let to = spot_of(f, x)
+            if let Some(mut have) = run {
+                let n = option.unwrap_or(have.size, 0)
+                if !copied[k] && access_width(f.b, x) == 8 && follows(have.dst, to, n) {
+                    have.size = Some(n + 8)
+                    have.last = k
+                    continue
+                }
+            }
+            flush_stored(f, mut out, take run)
+            run = if copied[k] || access_width(f.b, x) != 8 || to.root != FRAME || to.part != 0 {
+                None
+            } else {
+                Some(made_at(k, k, to, 8))
+            }
+        }
+        flush_stored(f, mut out, take run)
+    }
+}
+
+fn flush_stored(f: Facts, mut out: List[Made], take run: Option[CopySite]) {
+    let Some(take site) = run else {
+        return
+    }
+    if option.unwrap_or(site.size, 0) >= COPY_BYTES {
+        let row = cost_site(f.b, site.last, ValueCost, "stored_value")
+        ir.push(mut out, Made(site: take site, row: take row))
+    }
+}
+
+// Whether anything between the first and last store of `site` can read what it stored.
+fn read_early(f: Facts, site: CopySite) -> bool {
+    let end = site.dst.at + option.unwrap_or(site.size, 0)
+    for k in site.first .. site.last {
+        if !f.live[k] {
+            continue
+        }
+        match f.b.insts[k] {
+            ir.Call(..) => return true,
+            ir.Drop(..) => return true,
+            ir.Read(address: x, ..) => {
+                let at = spot_of(f, x)
+                if at.root == NO_ROOT
+                    || at.root == FRAME
+                        && (at.part != 0 || at.at < end && at.at + 8 > site.dst.at) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+// Add what the calls of this body and its own stores leave in its frame. The sites of `made`
+// end `sites`.
+fn value_costs(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    made: List[Made],
+    sites: List[CopySite],
+    mut known: List[Option[CopyFate]],
+    mut active: List[bool],
+    mut out: List[CostSite],
+) {
+    let first = list.len(sites) - list.len(made)
+    for q in 0u64 .. list.len(made) {
+        let Made(site: site, row: found) = made[q]
+        let mut row = clone(found)
+        let size = option.unwrap_or(site.size, 0)
+        row.copied = site.size
+        if site.dst.root != FRAME || site.dst.part != 0 {
+            if site.dst.root == FRAME {
+                row.reason = "stored_in_an_element"
+            } else {
+                if site.dst.root == NO_ROOT {
+                    row.outcome = "unknown"
+                }
+                row.reason = outside_reason(f, site.dst)
+            }
+            ir.push(mut out, take row)
+            continue
+        }
+        if row.kind == ValueCost && read_early(f, site) {
+            row.outcome = "unknown"
+            row.reason = "used_while_stored"
+            ir.push(mut out, take row)
+            continue
+        }
+        let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, first + q)
+        if row.kind == ValueCost {
+            row.target = fate.reader
+        }
+        if !string.is_empty(fate.open) || !string.is_empty(fate.copied_on) {
+            row.outcome = "unknown"
+            row.reason = if string.is_empty(fate.open) {
+                ir.dup(fate.copied_on)
+            } else {
+                ir.dup(fate.open)
+            }
+            row.known_until = fate.open_at
+            ir.push(mut out, take row)
+            continue
+        }
+        let needed = extent_bytes(fate.needs, size)
+        row.needed = Some(needed)
+        if needed == 0 {
+            row.outcome = "avoidable"
+            row.reason = "never_read"
+            row.opportunity = "omit"
+        } else if size - needed >= COPY_BYTES {
+            row.outcome = "oversized"
+            row.reason = "partly_read"
+            row.opportunity = "produce_less"
+        } else {
+            row.reason = "read_here"
+        }
+        ir.push(mut out, take row)
+    }
+}
+
+fn note_fetches(mut f: Facts, sites: List[CopySite]) {
+    let mut used: List[u64] = ir.empty_list()
+    ir.fill(mut used, int.widen(f.b.values), 0)
+    let mut names: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for k in 0u64 .. list.len(f.b.insts) {
+        if f.live[k] {
+            ir.operands(f.b, f.b.insts[k], mut names, mut defs)
+        }
+    }
+    for i in 0u64 .. list.len(f.b.blocks) {
+        ir.terminator_uses(f.b, i, mut names)
+    }
+    for name in names {
+        if name < list.len(used) {
+            used[name] += 1
+        }
+    }
+    for q in 0u64 .. list.len(sites) {
+        if !sites[q].inline || sites[q].whole {
+            continue
+        }
+        for k in sites[q].first .. sites[q].last + 1 {
+            if f.live[k] {
+                if let ir.Store(value: v, ..) = f.b.insts[k] {
+                    if used[ir.value_name(v)] == 1 {
+                        ir.map_insert(mut f.fetches, f.def[ir.value_name(v)], q)
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Read for the load at `k` only what the copy it feeds needs of that word, and answer whether
+// it feeds one whose needs are known.
+fn fetch_step(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    sites: List[CopySite],
+    mut known: List[Option[CopyFate]],
+    mut active: List[bool],
+    mut w: CopyWalk,
+    st: CopyState,
+    k: u64,
+    at: Spot,
+) -> bool {
+    let Some(q) = ir.map_get(f.fetches, k) else {
+        return false
+    }
+    let site = clone(sites[q])
+    if !covers(w, at)
+        || site.dst.root != FRAME
+        || site.dst.part != 0
+        || site.src.root != FRAME
+        || site.src.part != 0
+        || at.part != 0 {
+        return false
+    }
+    let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, q)
+    if !string.is_empty(fate.open) {
+        w.fate.copied_on = ir.dup(fate.open)
+        return false
+    }
+    let lo = int.wrapping_sub(at.at, site.src.at)
+    for e in fate.needs {
+        if e.part != 0 || e.lo < lo + 8 && lo < e.hi {
+            note_read(mut a, mut f, mut w, st, site.src, e, true)
+        }
+    }
+    true
+}
+
+// A frame word that the store at `made` leaves holding the address `held`.
+type Holder: plain {
+    slot: u64,
+    held: Spot,
+    made: u64
+}
+
+// Whether the address of the copied bytes, or of a value that can hold them, goes where not
+// every use of it is in sight. A closure's captures lie in a frame block that holds their
+// addresses, and `holders` keeps those.
+fn captured(mut a: Analysis, f: Facts, sites: List[CopySite], mut w: CopyWalk) -> bool {
+    for k in 0u64 .. list.len(f.b.insts) {
+        if f.live[k] {
+            if let ir.Store(address: x, value: v) = f.b.insts[k] {
+                let held = value_at(f, v)
+                if !covers(w, held) {
+                    continue
+                }
+                let to = spot_of(f, x)
+                if to.root != FRAME || to.part != 0 || held.part != 0 {
+                    return true
+                }
+                ir.push(mut w.holders, Holder(slot: to.at, held: held, made: k))
+            }
+        }
+    }
+    // A block can hold the address of the block that holds these.
+    let mut at = 0u64
+    while at < list.len(w.holders) {
+        let slot = w.holders[at].slot
+        at += 1
+        for k in 0u64 .. list.len(f.b.insts) {
+            if !f.live[k] {
+                continue
+            }
+            let ir.Store(address: x, value: v) = f.b.insts[k] else {
+                continue
+            }
+            let held = value_at(f, v)
+            if !lies_from(held, slot) || holds(w, k) {
+                continue
+            }
+            let to = spot_of(f, x)
+            if to.root != FRAME || to.part != 0 || held.part != 0 {
+                return true
+            }
+            ir.push(mut w.holders, Holder(slot: to.at, held: held, made: k))
+        }
+    }
+    let mut loaded = false
+    for h in w.holders {
+        let Some(found) = holder_loaded(mut a, f, sites, h) else {
+            return true
+        }
+        loaded = loaded || found
+    }
+    if loaded {
+        for k in 0u64 .. list.len(f.b.insts) {
+            if f.live[k] {
+                if let ir.Store(value: v, ..) = f.b.insts[k] {
+                    if option.is_some(pointed(f, w, value_at(f, v))) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    for e in f.b.edges {
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            let at = value_at(f, f.b.pool[i])
+            if covers(w, at)
+                || reaches_holder(w, at)
+                || loaded && option.is_some(pointed(f, w, at)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn holds(w: CopyWalk, made: u64) -> bool {
+    for h in w.holders {
+        if h.made == made {
+            return true
+        }
+    }
+    false
+}
+
+// Whether a pointer to `at` can reach the frame word `slot`.
+fn lies_from(at: Spot, slot: u64) -> bool {
+    at.root == FRAME
+        && if at.part == 0 {
+            at.at <= slot
+        } else {
+            at.lo < slot + 8 && slot < at.hi
+        }
+}
+
+fn reaches_holder(w: CopyWalk, at: Spot) -> bool {
+    for h in w.holders {
+        if lies_from(at, h.slot) {
+            return true
+        }
+    }
+    false
+}
+
+fn frame_overlap(at: Spot, size: Option[u64], slot: u64) -> bool {
+    if at.root != FRAME {
+        return false
+    }
+    if at.part != 0 {
+        return at.hi > slot && at.lo < slot + 8
+    }
+    match size {
+        Some(n) => at.at < slot + 8 && slot < at.at + n,
+        None => at.at < slot + 8,
+    }
+}
+
+// Whether the body itself loads the address that `h` keeps before the word is written again,
+// or `None` when a copy may carry it elsewhere.
+fn holder_loaded(mut a: Analysis, f: Facts, sites: List[CopySite], h: Holder) -> Option[bool] {
+    let mut starts: Map[u64, u64] = map.new()
+    for q in 0u64 .. list.len(sites) {
+        ir.map_insert(mut starts, sites[q].first, q)
+    }
+    let mut seen: Map[u64, bool] = map.new()
+    let mut pending: List[(u64, u64)] = [(f.block[h.made], h.made + 1)]
+    let mut loaded = false
+    while let Some((at, from)) = ir.pop(mut pending) {
+        let mut next: List[u64] = ir.empty_list()
+        let mut stopped = false
+        for k in from .. ir.end(f.b.blocks[at].insts) {
+            if a.budget == 0 {
+                return None
+            }
+            a.budget -= 1
+            if !f.live[k] {
+                continue
+            }
+            if let Some(x) = ir.fail_of(f.b, f.b.insts[k]) {
+                ir.push(mut next, int.widen(x.id))
+            }
+            if let Some(q) = ir.map_get(starts, k) {
+                if frame_overlap(sites[q].src, sites[q].size, h.slot) {
+                    return None
+                }
+                if let Some(
+                    n,
+                ) = sites[q]
+                    .size && sites[q].dst.root == FRAME
+                    && sites[q].dst.part == 0
+                    && sites[q].dst.at <= h.slot
+                    && h.slot + 8 <= sites[q].dst.at + n {
+                    stopped = true
+                    break
+                }
+            }
+            match f.b.insts[k] {
+                ir.Read(address: x, ..) => {
+                    loaded = loaded
+                        || frame_overlap(spot_of(f, x), Some(access_width(f.b, x)), h.slot)
+                }
+                ir.Store(address: x, ..) => {
+                    let to = spot_of(f, x)
+                    if to.root == FRAME && to.part == 0 && to.at == h.slot {
+                        stopped = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !stopped {
+            ir.successors(f.b, at, mut next)
+        }
+        for to in next {
+            if !ir.map_contains(seen, to) {
+                ir.map_insert(mut seen, to, true)
+                ir.push(mut pending, (to, int.widen(f.b.blocks[to].insts.start)))
+            }
+        }
+    }
+    Some(loaded)
+}
+
+// Where `at` lies in the frame when it was reached through the words in `holders`. When more
+// than one of them fits, that is anywhere.
+fn pointed(f: Facts, w: CopyWalk, at: Spot) -> Option[Spot] {
+    if list.is_empty(w.holders) || at.root == NO_ROOT {
+        return None
+    }
+    let o = f.objects[at.root]
+    if o.kind != LOADED_OBJECT {
+        return None
+    }
+    let mut cell = Spot(root: o.id, at: o.at, part: o.part, lo: 0, hi: OPEN_END)
+    if cell.root != FRAME {
+        cell = pointed(f, w, cell)?
+    }
+    let mut found: Option[Spot] = None
+    for h in w.holders {
+        if if cell.part == 0 {
+            cell.at != h.slot
+        } else {
+            !lies_from(cell, h.slot)
+        } {
+            continue
+        }
+        if let Some(have) = found && have.at != h.held.at {
+            return Some(Spot(root: FRAME, at: 0, part: OPEN_END, lo: 0, hi: OPEN_END))
+        }
+        found = Some(h.held)
+    }
+    let mut to = at
+    let held = found?
+    to.root = FRAME
+    to.at = int.wrapping_add(held.at, at.at)
+    if at.part != 0 {
+        to.lo = held.at
+        to.hi = OPEN_END
+    }
+    Some(to)
+}
+
+// The addresses held `offset` bytes from `at`, or anywhere from there on at `OPEN_END`.
+fn addresses_at(w: CopyWalk, at: Spot, offset: u64) -> List[Spot] {
+    let mut out: List[Spot] = ir.empty_list()
+    for h in w.holders {
+        if if at.part != 0 || offset == OPEN_END {
+            lies_from(at, h.slot)
+        } else {
+            h.slot == int.wrapping_add(at.at, offset)
+        } {
+            ir.push(mut out, h.held)
+        }
+    }
+    out
+}
+
+fn addresses_along(w: CopyWalk, at: Spot, path: Path) -> List[Spot] {
+    let mut now = addresses_at(w, at, path.at)
+    if path.depth > 1 {
+        let mut next: List[Spot] = ir.empty_list()
+        for x in now {
+            ir.extend(mut next, addresses_at(w, x, path.then))
+        }
+        now = take next
+    }
+    if path.depth > 2 {
+        let mut next: List[Spot] = ir.empty_list()
+        for x in now {
+            ir.extend(mut next, addresses_at(w, x, OPEN_END))
+        }
+        now = take next
+    }
+    now
+}
+
+// What a call that gets a pointer at `at` reads through the words in `holders`.
+fn read_through(
+    mut a: Analysis,
+    mut f: Facts,
+    mut w: CopyWalk,
+    st: CopyState,
+    at: Spot,
+    u: ParamUse,
+    runtime: bool,
+) {
+    if at.root != FRAME || !any_live(st) || !reaches_holder(w, at) {
+        return
+    }
+    let mut lost = u.wild || u.keeps || !string.is_empty(u.open)
+    for path in u.lost {
+        lost = lost || !list.is_empty(addresses_along(w, at, path))
+    }
+    if runtime {
+        for e in u.reads {
+            for h in w.holders {
+                lost = lost
+                    || at.part != 0
+                    || e.part != 0
+                    || int.wrapping_add(at.at, e.lo) < h.slot + 8
+                        && h.slot < int.wrapping_add(at.at, e.hi)
+            }
+        }
+    }
+    if lost {
+        open_fate(
+            mut w,
+            if string.is_empty(u.open) {
+                "address_captured"
+            } else {
+                u.open
+            },
+        )
+        return
+    }
+    if u.deep {
+        w.fate.modified = true
+        w.fate.modified_at = w.at
+    }
+    for b in u.beyond {
+        for held in addresses_along(w, at, b.path) {
+            note_read(mut a, mut f, mut w, st, held, b.read, true)
+        }
+    }
+}

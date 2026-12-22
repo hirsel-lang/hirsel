@@ -8,6 +8,8 @@ const COPY_BYTES: u64 = 64
 
 pkg type CostKind: key =
     CopyCost
+    | ResultCost
+    | ValueCost
     | AllocationCost
     | ReferenceCost
     | ReleaseCost
@@ -21,8 +23,9 @@ pkg type CostSite {
     mechanism: String,
     outcome: String,
     reason: String,
-    // `borrow`, `move` or `copy_less` when the site could be avoided or made smaller.
+    // What would avoid the site or make it smaller, such as `borrow`, or empty.
     opportunity: String,
+    // Bytes copied or written, and how many of them the body goes on to read.
     copied: Option[u64],
     needed: Option[u64],
     requested: Option[u64],
@@ -68,7 +71,12 @@ type CopyFate {
     late: Change,
     modified: bool,
     modified_at: u32,
-    larger: bool
+    larger: bool,
+    // The one function called that reads the bytes, unless several do.
+    // Why a copy that took these bytes could not be followed, or empty.
+    copied_on: String,
+    reader: Option[u32],
+    readers: u64
 }
 
 fn cost_site(b: ir.Body, k: u64, kind: CostKind, mechanism: String) -> CostSite {
@@ -243,6 +251,8 @@ type CopyWalk {
     stop: u64,
     // Where the operation being taken was written.
     at: u32,
+    // Each frame word that holds an address in the copied bytes, and that address.
+    holders: List[Holder],
     fate: CopyFate
 }
 
@@ -346,6 +356,18 @@ fn note_read(
     add_extent(mut w.fate.needs, moved)
 }
 
+fn note_reader(mut fate: CopyFate, target: u32) {
+    if fate.reader == Some(target) {
+        return
+    }
+    fate.readers += 1
+    fate.reader = if fate.readers == 1 {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 fn mark_written(w: CopyWalk, mut st: CopyState) {
     if !st.written {
         st.written = true
@@ -446,6 +468,7 @@ fn copy_fate(
         size: option.unwrap_or(site.size, 0),
         stop: site.first,
         at: 0,
+        holders: ir.empty_list(),
         fate: CopyFate(
             needs: ir.empty_list(),
             open: ir.empty_text(),
@@ -454,6 +477,9 @@ fn copy_fate(
             modified: false,
             modified_at: 0,
             larger: false,
+            copied_on: ir.empty_text(),
+            reader: None,
+            readers: 0,
         ),
     )
     if active[i] {
@@ -461,7 +487,7 @@ fn copy_fate(
         return clone(w.fate)
     }
     active[i] = true
-    if captured(f, w) {
+    if captured(mut a, f, sites, mut w) {
         w.fate.open = "address_captured"
     }
     let words = (w.size + 7) / 8
@@ -537,28 +563,6 @@ fn copy_fate(
     clone(w.fate)
 }
 
-// Whether the address of the copied bytes, or of a value that can hold them, is itself
-// stored or passed between blocks, so not every use of it is in sight.
-fn captured(f: Facts, w: CopyWalk) -> bool {
-    for k in 0u64 .. list.len(f.b.insts) {
-        if f.live[k] {
-            if let ir.Store(value: v, ..) = f.b.insts[k] {
-                if covers(w, value_at(f, v)) {
-                    return true
-                }
-            }
-        }
-    }
-    for e in f.b.edges {
-        for i in int.widen(e.args.start) .. ir.end(e.args) {
-            if covers(w, value_at(f, f.b.pool[i])) {
-                return true
-            }
-        }
-    }
-    false
-}
-
 fn change_of(f: Facts, k: u64, code: u8) -> Change {
     Change(code: code, place: ir.written_at(f.b.origins[k]))
 }
@@ -582,7 +586,11 @@ fn copy_step(
                 return
             }
             let e = Extent(part: 0, lo: 0, hi: access_width(f.b, x))
-            let at = spot_of(f, x)
+            let direct = spot_of(f, x)
+            let at = option.unwrap_or(pointed(f, w, direct), direct)
+            if fetch_step(mut a, s, mut f, sites, mut known, mut active, mut w, st, k, at) {
+                return
+            }
             note_read(mut a, mut f, mut w, st, at, e, false)
             return
         }
@@ -592,7 +600,8 @@ fn copy_step(
             }
         }
         ir.Drop(address: x, ..) => {
-            if covers(w, spot_of(f, x)) {
+            let at = spot_of(f, x)
+            if covers(w, at) || option.is_some(pointed(f, w, at)) {
                 open_fate(mut w, "released_by_address")
             }
         }
@@ -610,8 +619,10 @@ fn copy_step(
         return
     }
     for j in 0u64 .. int.widen(row.args.len) {
-        let at = argument_spot(f, f.b.args[int.widen(row.args.start) + j])
-        if !covers(w, at) {
+        let direct = argument_spot(f, f.b.args[int.widen(row.args.start) + j])
+        let at = option.unwrap_or(pointed(f, w, direct), direct)
+        let over = covers(w, at)
+        if !over && (at.root != FRAME || list.is_empty(w.holders)) {
             continue
         }
         let u = match word {
@@ -620,6 +631,17 @@ fn copy_step(
                 ir.Direct(target) => callee_use(mut a, s, row, target, j),
                 _ => unknown_param("unknown_callee"),
             },
+        }
+        let before = extent_bytes(w.fate.needs, OPEN_END)
+        read_through(mut a, mut f, mut w, st, at, u, word != None)
+        if let ir.Direct(target) = row.callee && any_live(st) {
+            if over && (!list.is_empty(u.reads) || !string.is_empty(u.open))
+                || extent_bytes(w.fate.needs, OPEN_END) != before {
+                note_reader(mut w.fate, target)
+            }
+        }
+        if !over {
+            continue
         }
         for e in u.reads {
             note_read(mut a, mut f, mut w, st, at, e, true)
@@ -679,6 +701,8 @@ fn moved_step(
                     let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, q)
                     if string.is_empty(fate.open) {
                         needs = clone(fate.needs)
+                    } else {
+                        w.fate.copied_on = ir.dup(fate.open)
                     }
                 }
                 for e in needs {
@@ -732,8 +756,22 @@ fn outside_reason(f: Facts, at: Spot) -> String {
     }
 }
 
-fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[CostSite]) {
-    let sites = copy_sites(f)
+fn copy_costs(
+    mut a: Analysis,
+    s: native.Session,
+    mut f: Facts,
+    results: Map[u32, u64],
+    mut out: List[CostSite],
+) {
+    let mut sites = copy_sites(f)
+    let copies = list.len(sites)
+    note_fetches(mut f, sites)
+    let mut made: List[Made] = ir.empty_list()
+    result_sites(mut a, s, f, results, mut made)
+    stored_sites(f, sites, mut made)
+    for item in made {
+        ir.push(mut sites, clone(item.site))
+    }
     let mut known: List[Option[CopyFate]] = ir.empty_list()
     let mut active: List[bool] = ir.empty_list()
     for q in 0u64 .. list.len(sites) {
@@ -744,7 +782,7 @@ fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[Co
             ir.map_insert(mut f.ends, sites[q].last, q)
         }
     }
-    for i in 0u64 .. list.len(sites) {
+    for i in 0u64 .. copies {
         let site = clone(sites[i])
         if let Some(n) = site.size && n < COPY_BYTES {
             continue
@@ -780,6 +818,7 @@ fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[Co
             continue
         }
         let fate = copy_fate(mut a, s, mut f, sites, mut known, mut active, i)
+        row.target = fate.reader
         if !string.is_empty(fate.open) {
             row.outcome = "unknown"
             row.reason = ir.dup(fate.open)
@@ -787,9 +826,9 @@ fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[Co
             ir.push(mut out, take row)
             continue
         }
-        let needed = extent_bytes(fate.needs)
+        let needed = extent_bytes(fate.needs, n)
         row.needed = Some(needed)
-        let spare = needed < n && n - needed >= COPY_BYTES
+        let spare = n - needed >= COPY_BYTES
         if needed != 0 && (fate.larger || fate.modified || fate.late.code != NO_REASON) {
             row.reason = if fate.modified {
                 row.known_until = fate.modified_at
@@ -817,6 +856,7 @@ fn copy_costs(mut a: Analysis, s: native.Session, mut f: Facts, mut out: List[Co
         }
         ir.push(mut out, take row)
     }
+    value_costs(mut a, s, mut f, take made, sites, mut known, mut active, mut out)
 }
 
 // What becomes of an owned handle after the operation that made it.
@@ -1770,11 +1810,17 @@ fn release_row(f: Facts, k: u64, word: String) -> CostSite {
     site
 }
 
-/// Every cost site of compiled body `b`, in the order its code runs down the page.
-pkg fn cost_sites(mut a: Analysis, s: native.Session, take b: ir.Body) -> List[CostSite] {
+/// Every cost site of compiled body `b`, in the order its code runs down the page. `results`
+/// gives the bytes of each function's result that callers receive through memory.
+pkg fn cost_sites(
+    mut a: Analysis,
+    s: native.Session,
+    results: Map[u32, u64],
+    take b: ir.Body,
+) -> List[CostSite] {
     let mut out: List[CostSite] = ir.empty_list()
     let mut f = facts(mut a, take b)
-    copy_costs(mut a, s, mut f, mut out)
+    copy_costs(mut a, s, mut f, results, mut out)
     let copies = list.len(out)
     handle_costs(mut a, s, f, mut out)
     // What fills storage that need not exist need not be copied either.

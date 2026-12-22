@@ -78,10 +78,31 @@ type Extent: plain {
     hi: u64
 }
 
+// How a pointer was reached from an object: through the word `at` bytes into it, and at
+// `depth` 2 through the word `then` bytes into what that points to. Depth 3 is anything
+// further on. `OPEN_END` stands for any word.
+type Path: key + plain {
+    depth: u64,
+    at: u64,
+    then: u64
+}
+
+// Bytes read through the pointer at `path`.
+type Beyond: plain {
+    path: Path,
+    read: Extent
+}
+
+// More pointers than this in one parameter are not told apart.
+const POINTERS: u64 = 64
+
 // What a body does through one pointer parameter.
 type ParamUse {
     reads: List[Extent],
     writes: List[Extent],
+    // Reads through the pointers it holds, and the pointers not followed.
+    beyond: List[Beyond],
+    lost: List[Path],
     // Why the bytes read are not all in `reads`, or empty.
     open: String,
     wild: bool,
@@ -95,6 +116,8 @@ fn unused_param() -> ParamUse {
     ParamUse(
         reads: ir.empty_list(),
         writes: ir.empty_list(),
+        beyond: ir.empty_list(),
+        lost: ir.empty_list(),
         open: ir.empty_text(),
         wild: false,
         deep: false,
@@ -134,6 +157,8 @@ type Facts {
     // The copy whose first or last operation each instruction is, for copies made whole.
     begins: Map[u64, u64],
     ends: Map[u64, u64],
+    // The copy each load belongs to, for loads that nothing else uses.
+    fetches: Map[u64, u64],
     params: List[u64],
     cycles: Map[u64, bool]
 }
@@ -572,6 +597,7 @@ fn facts(mut a: Analysis, take b: ir.Body) -> Facts {
         parts: map.new(),
         begins: map.new(),
         ends: map.new(),
+        fetches: map.new(),
         params: take params,
         cycles: map.new(),
     )
@@ -779,8 +805,9 @@ fn add_extent(mut out: List[Extent], e: Extent) {
     ir.push(mut out, e)
 }
 
-// The bytes `extents` cover, each once.
-fn extent_bytes(extents: List[Extent]) -> u64 {
+// The bytes `extents` cover, up to `limit`. Bytes of one part count once. Two parts can be the
+// same element, as `a[i]` and `a[j]` can, so the sum of all parts can pass the size of the value.
+fn extent_bytes(extents: List[Extent], limit: u64) -> u64 {
     let mut sorted = ir.dup(extents)
     list.sort_stable(
         mut sorted,
@@ -807,11 +834,132 @@ fn extent_bytes(extents: List[Extent]) -> u64 {
             end
         }
         if e.hi > from {
+            if e.hi - from >= limit - total {
+                return limit
+            }
             total += e.hi - from
             end = e.hi
         }
     }
     total
+}
+
+fn every_pointer() -> Path {
+    Path(depth: 1, at: OPEN_END, then: 0)
+}
+
+fn lose(mut u: ParamUse, path: Path) {
+    if list.contains(u.lost, path) || list.contains(u.lost, every_pointer()) {
+        return
+    }
+    let full = list.len(u.lost) >= POINTERS
+    ir.push(
+        mut u.lost,
+        if full {
+            every_pointer()
+        } else {
+            path
+        },
+    )
+}
+
+fn read_beyond(mut u: ParamUse, path: Path, e: Extent) {
+    if path.depth > 2 || path.at == OPEN_END || path.depth == 2 && path.then == OPEN_END {
+        lose(mut u, path)
+        return
+    }
+    for have in u.beyond {
+        if have.path == path
+            && have.read.part == e.part
+            && have.read.lo <= e.lo
+            && e.hi <= have.read.hi {
+            return
+        }
+    }
+    if list.len(u.beyond) < POINTERS {
+        ir.push(mut u.beyond, Beyond(path: path, read: e))
+    } else {
+        lose(mut u, path)
+    }
+}
+
+fn word_offset(o: Object) -> u64 {
+    if o.part == 0 {
+        o.at
+    } else {
+        OPEN_END
+    }
+}
+
+// The parameter that the pointer `root` was reached through, and how.
+fn held_pointer(f: Facts, whose: Map[u64, u64], root: u64) -> Option[(u64, Path)] {
+    let mut o = f.objects[root]
+    let mut depth = 0u64
+    let mut then = 0u64
+    while o.kind == LOADED_OBJECT {
+        depth += 1
+        if let Some(p) = ir.map_get(whose, o.id) {
+            return Some((
+                p,
+                Path(
+                    depth: if depth > 3 {
+                        3
+                    } else {
+                        depth
+                    },
+                    at: word_offset(o),
+                    then: then,
+                ),
+            ))
+        }
+        then = word_offset(o)
+        o = f.objects[o.id]
+    }
+    None
+}
+
+// The pointer at `path` of what `at` points to, where `at` was itself reached by `from`.
+fn path_under(from: Option[Path], at: Spot, path: Path) -> Path {
+    let first = if at.part != 0 || path.at == OPEN_END {
+        OPEN_END
+    } else {
+        int.wrapping_add(at.at, path.at)
+    }
+    match from {
+        None => Path(depth: path.depth, at: first, then: path.then),
+        Some(q) if q.depth == 1 => {
+            Path(
+                depth: if path.depth == 1 {
+                    2
+                } else {
+                    3
+                },
+                at: q.at,
+                then: first,
+            )
+        }
+        Some(q) => Path(depth: 3, at: q.at, then: q.then),
+    }
+}
+
+// What a call does with the pointers held by what its argument `at` points to.
+fn pass_pointers(mut own: ParamUse, from: Option[Path], at: Spot, u: ParamUse, moves: bool) {
+    if u.wild || u.keeps || !string.is_empty(u.open) || moves && !list.is_empty(u.reads) {
+        lose(mut own, path_under(from, at, every_pointer()))
+    }
+    for path in u.lost {
+        lose(mut own, path_under(from, at, path))
+    }
+    for held in u.beyond {
+        read_beyond(mut own, path_under(from, at, held.path), held.read)
+    }
+}
+
+// A pointer a parameter holds goes where its uses are not followed.
+fn lose_pointer(f: Facts, whose: Map[u64, u64], mut out: BodyUse, root: u64) {
+    if let Some((p, path)) = held_pointer(f, whose, root) {
+        lose(mut out.params[p], path)
+    }
 }
 
 fn set_open(mut u: ParamUse, reason: String) {
@@ -896,6 +1044,13 @@ fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
                     }
                     let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x))
                     add_extent(mut out.params[p].reads, e)
+                } else if let Some((p, held)) = held_pointer(f, whose, at.root) {
+                    let e = Extent(part: at.part, lo: at.at, hi: at.at + access_width(f.b, x))
+                    if element_repeats(mut f, at.part, NO_DEF) {
+                        lose(mut out.params[p], held)
+                    } else {
+                        read_beyond(mut out.params[p], held, e)
+                    }
                 }
             }
             ir.Store(address: x, value: v) => {
@@ -909,8 +1064,10 @@ fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
                 if let Some(p) = ir.map_get(whose, value_at(f, v).root) {
                     out.params[p].keeps = true
                 }
+                lose_pointer(f, whose, mut out, value_at(f, v).root)
             }
             ir.Drop(address: x, ..) => {
+                lose_pointer(f, whose, mut out, spot_of(f, x).root)
                 if let Some(p) = ir.map_get(whose, outermost(f, spot_of(f, x).root)) {
                     out.params[p].frees = true
                 }
@@ -931,6 +1088,7 @@ fn summarize(mut a: Analysis, s: native.Session, mut f: Facts) -> BodyUse {
                     out.params[p].keeps = true
                     set_open(mut out.params[p], "address_returned")
                 }
+                lose_pointer(f, whose, mut out, f.values[name].root)
             }
         }
     }
@@ -979,6 +1137,17 @@ fn call_use(
             },
         }
         if own == None {
+            if let Some((q, held)) = held_pointer(f, whose, at.root) {
+                if u.wild || u.keeps || !string.is_empty(u.open) {
+                    lose(mut out.params[q], held)
+                } else {
+                    for e in u.reads {
+                        let moved = shifted(mut a, at, e)
+                        read_beyond(mut out.params[q], held, moved)
+                    }
+                }
+                pass_pointers(mut out.params[q], Some(held), at, u, word != None)
+            }
             if u.wild || u.deep || !list.is_empty(u.writes) {
                 out.params[p].deep = true
             }
@@ -994,6 +1163,7 @@ fn call_use(
             let moved = shifted(mut a, at, e)
             add_extent(mut out.params[p].reads, moved)
         }
+        pass_pointers(mut out.params[p], None, at, u, word != None)
         for e in u.writes {
             let moved = shifted(mut a, at, e)
             add_extent(mut out.params[p].writes, moved)
