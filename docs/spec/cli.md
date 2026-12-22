@@ -1405,7 +1405,7 @@ executable from disk shows no remote row. `reason` says why a tier missed:
 | `untrusted` | No builder is trusted, so this build only uploads. |
 
 `hirsel build --report-frames` reports each
-linked x86-64 function's static frame, the bytes its prologue reserves below the saved
+linked function's static frame, the bytes its prologue reserves below the saved
 frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns`,
 `work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. `--report-phases` also
 prints `count NAME N` lines: the `reachable` bodies linked, the checked `definitions` and
@@ -1414,7 +1414,10 @@ executable checked nothing, so it prints no `definitions` and its JSON value is 
 always carries these counts, as `result.reachable.bodies`, `result.checked_definitions`,
 `result.rechecked`, `result.native.compiled` and `result.native.reused`. With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
-array of `{"function", "frame_bytes"}`. Neither
+array of `{"function", "frame_bytes", ...}`. For Linux targets each entry also has `names`,
+the values and addresses the compiled body gave the register allocator, and the code offsets
+of its stack accesses: `traffic` on x86-64, and `stack_traffic` on Arm64 with the lists
+`spills`, `reloads`, `frame_stores` and `frame_loads`. Neither
 report changes the executable: a build with them writes the same bytes as one without.
 
 `--report-phases` also reports what each optimization pass did, as `pass NAME KEY=N ...` lines
