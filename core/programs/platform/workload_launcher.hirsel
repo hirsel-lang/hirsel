@@ -7,6 +7,8 @@ pub type Process: send {
     group: String,
     assembly: Bytes,
     memory: Option[u64],
+    // The generation whose release files an installing or serving start reads.
+    assets: Option[Inline[u8, 32]],
     stream: ChildStream,
     args: List[String],
     input: Bytes
@@ -432,6 +434,11 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
         group: option.unwrap(launcher.group_leaf(launch.group.name)),
         assembly: clone(launch.assembly),
         memory: launch.memory,
+        assets: match launch.mode {
+            ServingMode(..)
+                | InstallMode(..) if launch.generation != [0u8; 32] => Some(launch.generation),
+            _ => None,
+        },
         stream,
         args: take words,
         input: take input,
@@ -518,6 +525,7 @@ fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
         3 => Image("the image does not match its assembly record"),
         4 => Spawn("the group directory cannot be opened"),
         5 => Spawn("the child stream was not accepted"),
+        8 => Spawn("the release files are not stored on this host"),
         7 => Spawn("the launcher has no room for the child's stream"),
         _ => Spawn("the process did not start (error \(errno))"),
     }
@@ -942,11 +950,10 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
                 id,
                 _,
             ) => tell(mut out, AdmissionFailed(id, Unassembled("no assembly worker configured"))),
-        StageAssets(_, id, ..)
-            | StagePackages(
-                id,
-                ..,
-            ) => tell(mut out, AssetsFailed(id, "no asset worker configured")),
+        StagePackages(
+            id,
+            ..,
+        ) => tell(mut out, AssetsFailed(id, "this host does not store packages")),
         ReadCapture(id, ..) => tell(mut out, CaptureFailed(id, "no capture is held")),
         SampleWorkloads(conn, _) => tell(mut out, WorkloadsSampled(conn, list.new())),
         TailTelemetry(conn, ..) => tell(mut out, TelemetryTailed(conn, TailUnavailable)),
@@ -1002,7 +1009,12 @@ fn ingress_noticed(notice: Bytes, mut out: List[Action]) {
     }
 }
 
-type Feed: send = Requested(launcher.Request) | Observed(Report) | SessionLost
+type Feed: send =
+    Requested(launcher.Request)
+    | Observed(Report)
+    | Staged(launcher.Event)
+    | AssetsLost(String)
+    | SessionLost
 
 type ChildSide {
     commands: Option[Sender[runner.HostCommand]],
@@ -1027,8 +1039,10 @@ fn read_stdin(input: Stdin, mut raw: Bytes, count: u64) -> bool waits {
     true
 }
 
-fn read_catalog(take seed: (Stdin, Sender[Feed])) -> () waits {
-    let (input, take to) = take seed
+// Uploads bypass the supervisor, so a full disk queue holds back the Catalog's
+// stream and never the processes this launcher watches.
+fn read_catalog(take seed: (Stdin, Sender[Feed], Sender[launcher.Request])) -> () waits {
+    let (input, take to, take assets) = take seed
     let mut raw: Bytes = list.new()
     while read_stdin(input, mut raw, 4) {
         let mut at = 0u64
@@ -1040,6 +1054,13 @@ fn read_catalog(take seed: (Stdin, Sender[Feed])) -> () waits {
         }
         let Ok(take request) = launcher.decode_request(raw) else {
             break
+        }
+        if let Release(a) = request {
+            let _ = channel.send(assets, Release(a))
+        }
+        if is_asset_request(request) {
+            let _ = channel.send(assets, take request)
+            continue
         }
         if let Error(_) = channel.send(to, Requested(take request)) {
             return
@@ -1245,6 +1266,13 @@ fn start_frame(op: u64, process: Process) -> Bytes {
             None => "",
         },
     )
+    push_text(
+        mut body,
+        match process.assets {
+            Some(digest) => sha256.hex_of(digest),
+            None => "",
+        },
+    )
     push_text(mut body, process.group)
     for word in process.args {
         push_text(mut body, word)
@@ -1257,6 +1285,10 @@ fn start_frame(op: u64, process: Process) -> Bytes {
             1
         },
         AnswerOnly(_) => 2,
+    }
+    if option.is_some(process.assets) {
+        push_text(mut body, "HIRSEL_ASSETS=5")
+        environment += 1
     }
     custody_frame(2, op, mode, list.len(process.args) + 1 | environment << 32, body)
 }
@@ -1333,11 +1365,13 @@ fn close_child(take side: ChildSide) waits {
 }
 
 pub fn serve(
+    files: Dir,
     tasks: Tasks,
     c: Clock,
     n: Net,
     input: Stdin,
     output: Stdout,
+    err: Stderr,
 ) -> Result[(), Exit] waits {
     let Ok(take socket) = host.connect_unix(n, "ctl", "custody.sock", Never) else {
         return Error(Exit(status: 75))
@@ -1345,7 +1379,22 @@ pub fn serve(
     let (take custody_input, take custody_half) = net.split(take socket)
     let mut custody = take custody_half
     let (to, from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
-    let catalog = task.spawn(tasks, bytes 33554432, (input, channel.sender(to)), read_catalog)
+    let (
+        stage,
+        take staged,
+    ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(4)
+    let keeping = task.spawn(
+        tasks,
+        bytes 67108864,
+        (files, take staged, channel.sender(to)),
+        keep_assets,
+    )
+    let catalog = task.spawn(
+        tasks,
+        bytes 33554432,
+        (input, channel.sender(to), take stage),
+        read_catalog,
+    )
     let watching = task.spawn(
         tasks,
         bytes 1048576,
@@ -1367,6 +1416,11 @@ pub fn serve(
                     settled = Some(op)
                 }
                 reported(mut l, take report)
+            },
+            Staged(take event) => [Tell(take event)],
+            AssetsLost(why) => {
+                let _ = stderr.write(err, "hirsel launcher: \(why)\n")
+                break
             },
             SessionLost => break,
         }
@@ -1449,5 +1503,6 @@ pub fn serve(
     }
     let _ = task.cancel_join(take catalog)
     let _ = task.cancel_join(take watching)
+    let _ = task.cancel_join(take keeping)
     Error(Exit(status: 75))
 }

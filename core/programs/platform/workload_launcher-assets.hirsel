@@ -1,0 +1,563 @@
+// Release files of the dedicated workloads. A generation is an immutable tree
+// named by the digest of its manifest. Uploads land in blobs/, which is only a
+// cache: every byte is hashed again on its way into a generation.
+type Manifest {
+    roots: List[String],
+    files: List[launcher.ManifestFile]
+}
+
+type Part {
+    name: String,
+    file: HostFile,
+    hash: sha256.Sha256,
+    written: u64
+}
+
+type Upload {
+    manifest: Manifest,
+    missing: List[launcher.ManifestFile],
+    next: u64,
+    part: Option[Part],
+    acknowledged: bool
+}
+
+type Assets {
+    root: Dir,
+    uploads: Map[launcher.Attempt, Upload]
+}
+
+const ASSET_BYTES: u64 = 536870912
+
+const ASSET_FILES: u64 = 65536
+
+const ASSET_NEED_PART: u64 = 4096
+
+const ASSET_REPLY_BYTES: u64 = 262144
+
+const COPY_BYTES: u64 = 262144
+
+const GENERATION_DOMAIN: String = "hirsel.assets.generation\x00"
+
+fn disk_error(what: String, e: IoError) -> String {
+    let why = match e {
+        NotFound => "not found",
+        Denied => "denied",
+        Exists => "already exists",
+        Closed => "closed",
+        NoSpace => "no space",
+        Other(code) => "os error \(code)",
+    }
+    "\(what): \(why)"
+}
+
+fn encode_manifest(m: Manifest) -> Result[Bytes, String] {
+    let mut out = clone(string.as_bytes(GENERATION_DOMAIN))
+    std.codec.put_u32(mut out, int.narrow(list.len(m.roots)))
+    for root in m.roots {
+        std.codec.put_string(mut out, root) ?=> |_| "an asset directory name is too long"
+    }
+    std.codec.put_u32(mut out, int.narrow(list.len(m.files)))
+    for f in m.files {
+        std.codec.put_string(mut out, f.path) ?=> |_| "an asset file name is too long"
+        list.append(mut out, f.digest)
+        std.codec.put_u64(mut out, f.len)
+    }
+    Ok(take out)
+}
+
+fn decode_manifest(raw: Bytes) -> Option[Manifest] {
+    let mut at = string.byte_len(GENERATION_DOMAIN)
+    let mut m = Manifest(roots: list.new(), files: list.new())
+    for _ in 0u32 .. result.ok(std.codec.take_u32(raw, mut at))? {
+        list.push(mut m.roots, result.ok(std.codec.take_string(raw, mut at))?)
+    }
+    for _ in 0u32 .. result.ok(std.codec.take_u32(raw, mut at))? {
+        let path = result.ok(std.codec.take_string(raw, mut at))?
+        if list.len(raw) - at < 32 {
+            return None
+        }
+        let digest = clone(list.slice(raw, at, at + 32))
+        at += 32
+        let len = result.ok(std.codec.take_u64(raw, mut at))?
+        list.push(mut m.files, launcher.ManifestFile(path: take path, digest: take digest, len))
+    }
+    Some(take m)
+}
+
+fn generation_path(digest: Inline[u8, 32]) -> String {
+    "generations/\(sha256.hex_of(digest))"
+}
+
+fn read_manifest(root: Dir, digest: Inline[u8, 32]) -> Option[Manifest] waits {
+    let mut raw: Bytes = list.new()
+    let path = "\(generation_path(digest))/manifest"
+    if result.is_err(std.file.read_bounded(root, mut raw, path, launcher.MAX_FRAME))
+        || sha256.hash(raw) != digest {
+        return None
+    }
+    decode_manifest(raw)
+}
+
+fn same_digest(digest: Inline[u8, 32], raw: Bytes) -> bool noalloc {
+    bytebuf.view_inline(digest, 0, 32) == raw
+}
+
+// Copies path into out, or only hashes it, and reports whether it held exactly
+// the promised bytes.
+fn copy_checked(
+    root: Dir,
+    path: String,
+    want: launcher.ManifestFile,
+    mut out: Option[HostFile],
+    mut buffer: Bytes,
+) -> Result[bool, IoError] waits {
+    let mut input = host.open(root, path, Read)?
+    let mut hash = sha256.start()
+    let mut copied = 0u64
+    loop {
+        list.clear(mut buffer)
+        let n = host.read(mut input, mut buffer)?
+        copied += n
+        if n == 0 || copied > want.len {
+            break
+        }
+        sha256.add(mut hash, buffer, 0, n)
+        if let Some(mut target) = out {
+            if let Error(e) = host.write(mut target, buffer) {
+                return Error(e.error)
+            }
+        }
+    }
+    Ok(copied == want.len && same_digest(sha256.finish(hash), want.digest))
+}
+
+fn whole(root: Dir, digest: Inline[u8, 32], mut buffer: Bytes) -> bool waits {
+    let Some(m) = read_manifest(root, digest) else {
+        return false
+    }
+    for f in m.files {
+        let path = "\(generation_path(digest))/tree/\(f.path)"
+        let mut nothing: Option[HostFile] = None
+        if !result.unwrap_or(copy_checked(root, path, f, mut nothing, mut buffer), false) {
+            return false
+        }
+    }
+    true
+}
+
+// Every directory the tree needs, parents first.
+fn directories(m: Manifest) -> List[String] {
+    let mut seen: std.set.Set[String] = std.set.new()
+    let mut dirs: List[String] = ["tree"]
+    let note = scoped fn(path: String) {
+        for end in 0 .. string.byte_len(path) + 1 {
+            if end == string.byte_len(path) || string.as_bytes(path)[end] == 47u8 {
+                let dir = string.from(string.slice(path, 0, end))
+                if std.set.insert(mut seen, clone(dir)) {
+                    list.push(mut dirs, "tree/\(dir)")
+                }
+            }
+        }
+    }
+    for root in m.roots {
+        note(root)
+    }
+    for f in m.files {
+        if let Some(dir) = std.path.parent(f.path) {
+            note(dir)
+        }
+    }
+    take dirs
+}
+
+fn part_name(a: launcher.Attempt, index: u64) -> String {
+    "blobs/.part-\(a.hi)-\(a.lo)-\(index)"
+}
+
+fn build_tree(
+    root: Dir,
+    stage: String,
+    m: Manifest,
+    raw: Bytes,
+    mut buffer: Bytes,
+) -> Result[(), String] waits {
+    host.mkdir(root, stage) ?=> |e| disk_error("create an asset generation", e)
+    let dirs = directories(m)
+    for dir in dirs {
+        host.mkdir(root, "\(stage)/\(dir)") ?=> |e| disk_error("create `\(dir)`", e)
+    }
+    for f in m.files {
+        let what = "store asset `\(f.path)`"
+        let mut out = host.open(root, "\(stage)/tree/\(f.path)", CreateNew)
+            ?=> |e| disk_error(what, e)
+        if f.len != 0 {
+            let blob = "blobs/\(f.digest:x)"
+            let mut target = Some(take out)
+            let intact = copy_checked(root, blob, f, mut target, mut buffer)
+                ?=> |e| disk_error(what, e)
+            if !intact {
+                let _ = host.remove(root, blob)
+                return Error("the cached copy of `\(f.path)` was damaged and has been removed")
+            }
+            out = option.unwrap(take target)
+        }
+        host.sync(mut out) ?=> |e| disk_error(what, e)
+        host.close(take out) ?=> |e| disk_error(what, e)
+    }
+    let mut out = host.open(root, "\(stage)/manifest", CreateNew)
+        ?=> |e| disk_error("write an asset manifest", e)
+    host.write(mut out, raw) ?=> |e| disk_error("write an asset manifest", e.error)
+    host.sync(mut out) ?=> |e| disk_error("write an asset manifest", e)
+    host.close(take out) ?=> |e| disk_error("write an asset manifest", e)
+    for dir in dirs {
+        host.sync_dir_at(root, "\(stage)/\(dir)") ?=> |e| disk_error("sync `\(dir)`", e)
+    }
+    host.sync_dir_at(root, stage) ?=> |e| disk_error("sync an asset generation", e)
+    Ok(())
+}
+
+fn publish_generation(
+    root: Dir,
+    a: launcher.Attempt,
+    m: Manifest,
+) -> Result[Inline[u8, 32], String] waits {
+    let raw = encode_manifest(m)?
+    let digest = sha256.hash(raw)
+    let path = generation_path(digest)
+    let mut buffer: Bytes = list.with_capacity(COPY_BYTES)
+    if result.is_ok(host.stat(root, path)) {
+        if whole(root, digest, mut buffer) {
+            return Ok(digest)
+        }
+        // The name goes first, so a removal cut short leaves no partial tree under it.
+        let gone = "generations/.stage-gone-\(sha256.hex_of(digest))"
+        let _ = host.remove_tree(root, gone)
+        host.rename_dir(root, path, gone)
+            ?=> |e| disk_error("replace a damaged asset generation", e)
+        host.sync_dir_at(root, "generations")
+            ?=> |e| disk_error("replace a damaged asset generation", e)
+        let _ = host.remove_tree(root, gone)
+    }
+    let stage = "generations/.stage-\(a.hi)-\(a.lo)"
+    let _ = host.remove_tree(root, stage)
+    if let Error(take why) = build_tree(root, stage, m, raw, mut buffer) {
+        let _ = host.remove_tree(root, stage)
+        return Error(take why)
+    }
+    host.rename_dir(root, stage, path) ?=> |e| disk_error("publish an asset generation", e)
+    host.sync_dir_at(root, "generations") ?=> |e| disk_error("publish an asset generation", e)
+    Ok(digest)
+}
+
+fn cancel_upload(mut s: Assets, a: launcher.Attempt) waits {
+    if let Some(u) = map.remove(mut s.uploads, a) {
+        if let Some(part) = u.part {
+            let _ = host.remove(s.root, part.name)
+        }
+    }
+}
+
+// The bytes a Hub may skip are only those of generations it already holds, so
+// a shared cache never tells one class what another uploaded.
+fn visible_blobs(
+    root: Dir,
+    reuse: launcher.ClassAssetReuse,
+) -> Result[std.set.Set[Bytes], String] waits {
+    let mut seen: std.set.Set[Bytes] = std.set.new()
+    for digest in reuse.generations {
+        let Some(m) = read_manifest(root, digest) else {
+            return Error("held generation unavailable")
+        }
+        for f in m.files {
+            let _ = std.set.insert(mut seen, clone(f.digest))
+        }
+    }
+    Ok(take seen)
+}
+
+fn missing_files(
+    root: Dir,
+    files: List[launcher.ManifestFile],
+    reuse: Option[launcher.ClassAssetReuse],
+) -> Result[List[launcher.ManifestFile], String] waits {
+    let mut limit = ASSET_BYTES
+    let mut visible: Option[std.set.Set[Bytes]] = None
+    if let Some(scope) = reuse {
+        limit = order.min(limit, scope.byte_limit)
+        visible = Some(visible_blobs(root, scope)?)
+    }
+    if list.len(files) > ASSET_FILES {
+        return Error("asset manifest exceeds \(ASSET_FILES) files")
+    }
+    let empty = sha256.hash(b"")
+    let mut lengths: Map[Bytes, u64] = map.new()
+    let mut missing: List[launcher.ManifestFile] = list.new()
+    let mut left = limit
+    for f in files {
+        if list.len(f.digest) != 32 || f.len == 0 && !same_digest(empty, f.digest) {
+            return Error("asset file `\(f.path)` has an invalid digest")
+        }
+        if f.len > left {
+            return Error("asset bundle exceeds \(limit) bytes")
+        }
+        left -= f.len
+        if let Some(len) = map.get(lengths, f.digest) {
+            if len != f.len {
+                return Error("a blob digest has conflicting lengths")
+            }
+            continue
+        }
+        map.insert(mut lengths, clone(f.digest), f.len)
+        if f.len == 0 {
+            continue
+        }
+        let shown = match visible {
+            Some(seen) => std.set.contains(seen, f.digest),
+            None => true,
+        }
+        let cached = match host.stat(root, "blobs/\(f.digest:x)") {
+            Ok(Stat(kind: File, size, ..)) => size == f.len,
+            _ => false,
+        }
+        if !shown || !cached {
+            list.push(mut missing, clone(f))
+        }
+    }
+    Ok(take missing)
+}
+
+fn begin_upload(
+    mut s: Assets,
+    a: launcher.Attempt,
+    take m: Manifest,
+    reuse: Option[launcher.ClassAssetReuse],
+    mut out: List[launcher.Event],
+) -> Result[(), String] waits {
+    cancel_upload(mut s, a)
+    let missing = missing_files(s.root, m.files, reuse)?
+    let count = list.len(missing)
+    if count == 0 {
+        let digest = publish_generation(s.root, a, m)?
+        list.push(mut out, AssetsStaged(a, clone(bytebuf.view_inline(digest, 0, 32))))
+        return Ok(())
+    }
+    let mut part: List[Bytes] = list.new()
+    for i in 0 .. count {
+        list.push(mut part, clone(missing[i].digest))
+        if list.len(part) == ASSET_NEED_PART || i + 1 == count {
+            list.push(mut out, AssetsNeed(a, replace(mut part, list.new()), i + 1 == count))
+        }
+    }
+    let upload = Upload(
+        manifest: take m,
+        missing: take missing,
+        next: 0,
+        part: None,
+        acknowledged: option.is_some(reuse),
+    )
+    map.insert(mut s.uploads, a, take upload)
+    Ok(())
+}
+
+fn receive_upload(
+    root: Dir,
+    a: launcher.Attempt,
+    mut u: Upload,
+    chunk: Bytes,
+) -> Result[(), String] waits {
+    let mut at = 0u64
+    while at < list.len(chunk) {
+        if u.next == list.len(u.missing) {
+            return Error("trailing bytes past the last needed asset")
+        }
+        let len = u.missing[u.next].len
+        let what = "store asset `\(u.missing[u.next].path)`"
+        if option.is_none(u.part) {
+            let name = part_name(a, u.next)
+            let file = host.open(root, name, Write) ?=> |e| disk_error(what, e)
+            u.part = Some(Part(name: take name, file: take file, hash: sha256.start(), written: 0))
+        }
+        let Some(take held) = replace(mut u.part, None) else {
+            fail("an asset part was not opened")
+        }
+        let mut part = take held
+        let end = at + order.min(len - part.written, list.len(chunk) - at)
+        let wrote = host.write(mut part.file, list.slice(chunk, at, end))
+        sha256.add(mut part.hash, chunk, at, end)
+        part.written += end - at
+        at = end
+        let done = part.written == len
+        let Part(name: take name, file: take file, hash, written) = take part
+        if let Error(e) = wrote {
+            u.part = Some(Part(name: take name, file: take file, hash, written))
+            return Error(disk_error(what, e.error))
+        }
+        if !done {
+            u.part = Some(Part(name: take name, file: take file, hash, written))
+            continue
+        }
+        host.close(take file) ?=> |e| disk_error(what, e)
+        let digest = view u.missing[u.next].digest
+        if !same_digest(sha256.finish(hash), digest) {
+            let _ = host.remove(root, name)
+            return Error("`\(u.missing[u.next].path)` does not match its declared SHA-256 digest")
+        }
+        host.rename(root, name, "blobs/\(digest:x)") ?=> |e| disk_error(what, e)
+        u.next += 1
+    }
+    Ok(())
+}
+
+fn upload_data(
+    mut s: Assets,
+    a: launcher.Attempt,
+    chunk: Bytes,
+    mut out: List[launcher.Event],
+) -> Result[(), String] waits {
+    let Some(take held) = map.remove(mut s.uploads, a) else {
+        return Error("unknown asset staging attempt")
+    }
+    let mut u = take held
+    let stored = receive_upload(s.root, a, mut u, chunk)
+    if u.acknowledged && result.is_ok(stored) {
+        list.push(mut out, AssetsAccepted(a))
+    }
+    map.insert(mut s.uploads, a, take u)
+    take stored
+}
+
+fn end_upload(
+    mut s: Assets,
+    a: launcher.Attempt,
+    mut out: List[launcher.Event],
+) -> Result[(), String] waits {
+    let Some(take u) = map.remove(mut s.uploads, a) else {
+        return Error("unknown asset staging attempt")
+    }
+    if u.next != list.len(u.missing) {
+        let why = "the asset stream ended before `\(u.missing[u.next].path)`"
+        map.insert(mut s.uploads, a, take u)
+        return Error(take why)
+    }
+    let digest = publish_generation(s.root, a, u.manifest)?
+    list.push(mut out, AssetsStaged(a, clone(bytebuf.view_inline(digest, 0, 32))))
+    Ok(())
+}
+
+// Only a declared file of the selected generation can answer, and only with
+// the bytes its manifest names. Anything else is an empty body.
+fn front_asset(root: Dir, generation: Bytes, declared: String, path: String) -> Bytes waits {
+    let mut body: Bytes = list.new()
+    if list.len(generation) != 32 {
+        return take body
+    }
+    let mut digest = [0u8; 32]
+    for i in 0 .. 32u64 {
+        digest[i] = generation[i]
+    }
+    let Some(m) = read_manifest(root, digest) else {
+        return take body
+    }
+    if !list.contains(m.roots, declared) {
+        return take body
+    }
+    let name = "\(declared)/\(path)"
+    for f in m.files {
+        if f.path == name {
+            let held = "\(generation_path(digest))/tree/\(name)"
+            if f.len > ASSET_REPLY_BYTES
+                || result.is_err(std.file.read_bounded(root, mut body, held, f.len))
+                || !same_digest(sha256.hash(body), f.digest) {
+                list.clear(mut body)
+            }
+            break
+        }
+    }
+    take body
+}
+
+fn sweep_assets(root: Dir, at: String, prefix: String) -> Result[(), String] waits {
+    match host.mkdir(root, at) {
+        Ok(_) | Error(Exists) => (),
+        Error(e) => return Error(disk_error("create `\(at)`", e)),
+    }
+    let mut held: List[std.dir.Entry] = list.new()
+    if result.is_err(std.dir.list(root, mut held, Some(string.from(at)))) {
+        return Error("the asset store is not readable")
+    }
+    for entry in held {
+        if string.starts_with(entry.name, prefix) {
+            let left = "\(at)/\(entry.name)"
+            let removed = match entry.kind {
+                Directory => host.remove_tree(root, left),
+                _ => host.remove(root, left),
+            }
+            removed ?=> |e| disk_error("remove `\(left)`", e)
+        }
+    }
+    Ok(())
+}
+
+fn open_assets(root: Dir) -> Result[Assets, String] waits {
+    sweep_assets(root, "blobs", ".part-")?
+    sweep_assets(root, "generations", ".stage-")?
+    Ok(Assets(root, uploads: map.new()))
+}
+
+fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher.Event] waits {
+    let mut out: List[launcher.Event] = list.new()
+    let (attempt, outcome) = match take request {
+        StageAssets(
+            _,
+            a,
+            take roots,
+            take files,
+            _,
+            reuse,
+        ) => (
+            a,
+            begin_upload(mut s, a, Manifest(roots: take roots, files: take files), reuse, mut out),
+        ),
+        StageAssetsData(a, chunk) => (a, upload_data(mut s, a, chunk, mut out)),
+        StageAssetsEnd(a) => (a, end_upload(mut s, a, mut out)),
+        Release(a) => {
+            cancel_upload(mut s, a)
+            return take out
+        },
+        ReadFrontAsset(id, generation, root, path) => {
+            list.push(mut out, Front(FrontAsset(id, front_asset(s.root, generation, root, path))))
+            return take out
+        },
+        _ => return take out,
+    }
+    if let Error(take why) = outcome {
+        cancel_upload(mut s, attempt)
+        list.push(mut out, AssetsFailed(attempt, take why))
+    }
+    take out
+}
+
+fn is_asset_request(request: launcher.Request) -> bool noalloc {
+    match request {
+        StageAssets(..) | StageAssetsData(..) | StageAssetsEnd(_) | ReadFrontAsset(..) => true,
+        _ => false,
+    }
+}
+
+fn keep_assets(take seed: (Dir, Receiver[launcher.Request], Sender[Feed])) -> () waits {
+    let (root, take from, take to) = take seed
+    let mut store = match open_assets(root) {
+        Ok(take s) => take s,
+        Error(take why) => {
+            let _ = channel.send(to, AssetsLost(take why))
+            return
+        },
+    }
+    while let Ok(take request) = channel.receive(from) {
+        for take event in asset_request(mut store, take request) {
+            if let Error(_) = channel.send(to, Staged(take event)) {
+                return
+            }
+        }
+    }
+}
