@@ -24,9 +24,12 @@ duplicates, ignored tests and cached bodies fail the gate. The tiers runner cann
 
 Linux CI passes a NUL-delimited list from `git diff --no-renames --name-only -z` to
 `--changed FILE`. Changes under `core/std` and `core/core` also select their vector or
-standard-library consumers. Nightly uses `--scope libraries` for hosts, tools, SDK, standard
-library and vector packages. Both runs stage private copies of `core/net_client` and
-`core/hosts/prof_image` under `$work/isolated/core/` at the same relative paths.
+standard-library consumers. A changed package also selects every member that imports it by
+`Path`, directly, from its tests or through other libraries. Files that only the changed
+package's own tests compile select no importers. Nightly uses `--scope libraries` for hosts,
+tools, SDK, standard library and vector packages. Both runs stage private copies of
+`core/net_client` and `core/hosts/prof_image` under `$work/isolated/core/` at the same
+relative paths.
 The SDK recordings law runs separately with its named fixture and declared root limit.
 
 While members run, the labels file ends in `law:board:infra`, so a board cut off part way is red
