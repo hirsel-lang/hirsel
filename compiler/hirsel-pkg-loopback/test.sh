@@ -65,8 +65,8 @@ for scope in one.test two.test; do
     cp "$tmp/$scope/owner.pem" "$tmp/client/$scope.pem"
 done
 export XDG_CACHE_HOME="$tmp/cache"
-export HOME="$tmp/home" XDG_DATA_HOME="$tmp/home/data" XDG_CONFIG_HOME="$tmp/home/config"
-mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME"
+export HOME="$tmp/home" XDG_DATA_HOME="$tmp/home/data" XDG_CONFIG_HOME="$tmp/home/config" XDG_STATE_HOME="$tmp/home/state"
+mkdir -p "$XDG_CACHE_HOME" "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_STATE_HOME"
 unset HIRSEL_SIGNING_KEY HIRSEL_OWNER_KEY
 cd "$tmp/client"
 pkg() {
@@ -236,6 +236,46 @@ pkg verify
 cmp pinned hirsel.lock
 cmp upgraded hirsel.hdata
 reject 'one.test/lib@2 2.0.0 retired' audit
+# Requires a registry command to commit.
+commit() {
+    registry registry "$@" | tee committed | jq -e '.exit == 0 and .outcome == {"kind":"Committed","effect":"committed"}'
+}
+refuse 3 registry_role registry reinstate one.test/lib@2.0.0 --key stranger.pem
+commit reinstate one.test/lib@2.0.0 --key one.test.pem
+pkg audit
+cat >osv.json <<'OSV'
+{"id":"ONE-1","modified":"2023-11-14T00:00:00Z","affected":[{"versions":["2.0.0"],"package":{"name":"one.test/lib","ecosystem":"Hirsel"}}]}
+OSV
+refuse 3 registry_role registry advise one.test/lib@2.0.0 --osv osv.json --key stranger.pem
+commit advise one.test/lib@2.0.0 --osv osv.json --key one.test.pem
+reject 'one.test/lib@2 2.0.0 ONE-1' audit
+commit advise one.test/lib@2.0.0 --withdraw ONE-1 --key one.test.pem
+pkg audit
+refuse 3 registry_authority registry takedown one.test/lib@2.0.0 --reason order --key one.test.pem
+
+ssh-keygen -q -t ed25519 -N '' -C '' -f team
+team=$(ssh-keygen -lf team.pub | cut -d' ' -f2)
+owner=$(jq -r .result.signer.fingerprint committed)
+mkdir -p -m 700 "$XDG_DATA_HOME/hirsel/keys"
+cp stranger.pem "$XDG_DATA_HOME/hirsel/keys/one.test"
+refuse 3 registry_role registry grant one.test team.pub --role publisher --yes
+cp one.test.pem "$XDG_DATA_HOME/hirsel/keys/one.test"
+refuse 4 needs_yes registry grant one.test team.pub --role publisher
+commit grant one.test team.pub --role publisher --yes
+library one.test 2.1.0 fourth
+registry publish lib/one.test --key team | jq -e '.exit == 0 and .result.signer.role == "publisher"'
+registry registry watch one.test --expect "$owner" | jq -e --arg team "$team" '
+    [.result.scopes[0].events[] | select(.unexpected) | [.signer, .fields.version]] == [[$team, "2.1.0"]]'
+registry registry watch one.test --expect "$owner" | jq -e '.result.scopes[0].events == []'
+commit revoke one.test "$team" --yes
+library one.test 2.2.0 fifth
+refuse 3 registry_role publish lib/one.test --key team
+echo '[{"scope":"one.test"}]' >"$tmp/one.test/hints.json"
+echo '[]' >"$tmp/two.test/hints.json"
+registry registry whoami | jq -e --arg owner "$owner" '.exit == 0 and any(.result.signers[];
+    .fingerprint == $owner and .scopes[0].name == "one.test" and .scopes[0].grant.role == "owner")'
+rm "$tmp/one.test/hints.json"
+refuse 3 registry_invalid registry whoami
 if [[ -n ${HIRSEL_TEST_GROUP:-} ]]; then
     for scope in one.test two.test; do
         trace="$tmp/$scope/transport.log"
@@ -244,4 +284,4 @@ if [[ -n ${HIRSEL_TEST_GROUP:-} ]]; then
         cat "$trace"
     done
 fi
-echo 'PASS signed publish, tamper, immutability, add, mixed upgrade, advisory, clean audit, lost reply, retirement, scope report, locked verification'
+echo 'PASS signed publish, tamper, immutability, add, mixed upgrade, advisory, clean audit, lost reply, retirement, reinstatement, takedown refusal, grants, watch, whoami, scope report, locked verification'

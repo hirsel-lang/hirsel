@@ -841,7 +841,7 @@ Scopes, grants, proofs and the wire are specified in [the registry protocol](reg
 | `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | Checks, packs, routes, signs and uploads library releases or a signed App archive (`-o LOGGED.hpkg` writes the archive with log inclusion evidence; `--source-commit HEX` records a 40- or 64-hex Git commit ID) under enrolled scopes, then verifies inclusion and prints the receipt. Every non-toolchain dependency in the checked closure needs a matching release at the receiving registry; local Git pins stay exact ([Packages](packages.md#6-publishing-a-library)) | Owner or publisher |
 | `hirsel registry keygen PATH [--json]` | Creates an ML-DSA-65 seed-only PKCS#8 PEM file at PATH with mode 0600, creating missing parent directories and refusing an existing file. Prints the path, algorithm, fingerprint and public subject. The JSON object also includes the base64 public key in `public_key`. | None |
 | `hirsel registry enroll (SCOPE \| --self-certified)` | Enrolls a scope without a release (below) | Member of the new grant set |
-| `hirsel registry whoami` | Lists the signers the client can use and, for each, the scopes where it holds a grant and its role, each checked against the scope's newest bind or rebind entry | None |
+| `hirsel registry whoami` | Lists the signers the client can use and, for each, the scopes where it holds a grant and its role, each checked against the scope's newest bind or rebind entry. With `--registry` it asks only the registries those pins name | None |
 | `hirsel registry scope SCOPE` | Prints the scope's proof channel and evidence, its grants, its generation history, its packages and the route's preview or witness state | None |
 | `hirsel registry grant SCOPE (KEY \| --agent FINGERPRINT \| --ci WORKFLOW [--environment NAME]) --role ROLE [--labels a,b] [--advise]` | Adds one grant, or replaces the grant its subject holds, by a rebind | Owner |
 | `hirsel registry revoke SCOPE (FINGERPRINT \| WORKFLOW)` | Removes one grant by a rebind | Owner |
@@ -898,7 +898,9 @@ refusal that carries the job text.
 
 This client cannot yet read a GitHub or GitLab repository ID or sign as its workflow.
 For those forges `ci init`, `grant --ci` and `enroll --ci` exit 3 with
-`registry_authority` and change nothing. `grant` accepts the workflow's `oidc` subject array
+`registry_authority` and change nothing. It also cannot reach an ssh-agent:
+`--agent-key` exits 3 with `registry_role` and `grant --agent` with `registry_authority`, so
+use a key file. `grant` accepts the workflow's `oidc` subject array
 from a file.
 
 With one registry scope, `hirsel registry ci init --dry-run --forge github --json`
