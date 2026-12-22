@@ -1604,8 +1604,12 @@ and every redactor charge comes from the class. The sources are:
   `AssumeRoleWithWebIdentity`. `at:` and `roots:` override the STS endpoint and
   trust. The token path comes last and may contain spaces.
 
-Any other source, `static` included, is a misspelt grant: like a misspelt `Secret` or `Net`
-grant, the command reports the grant syntax and exits 2 before it reads the program. The provider contacts IMDS and STS only on fetch.
+Each endpoint has one spelling: a canonical address or lowercase name, a port from 1 through
+65535 without leading zeros, and no `at:` or `imds:` part that repeats the default. A grant
+without a policy, or with one a `Cred` cannot hold, is misspelt: the command reports the grant
+syntax and exits 2 before it reads the program. The compiler does not interpret any other
+source text. The provider parses it at startup, and any other source, `static` included,
+exits 103 before the program runs. The provider contacts IMDS and STS only on fetch.
 The token file is read by the provider at each fetch, since the identity provider rotates
 it, and its bytes never enter program memory either.
 

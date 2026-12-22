@@ -1134,7 +1134,7 @@ The native host binds this `u32` at the run's first TLS use. Defaults to 262,560
 
 ## `host.credentials.imds_ttl_s`
 
-The host binds this `u32` at startup. Defaults to 21,600 seconds. The IMDSv2 token PUT asks for a lifetime from 1 through 21,600 seconds. Values outside that range refuse host startup before contacting a provider. Returned credentials keep their own expiration.
+The host binds this `u32` at startup when a live `Cred` source is granted. Defaults to 21,600 seconds. The IMDSv2 token PUT asks for a lifetime from 1 through 21,600 seconds. Values outside that range, or a settings document that cannot be read, refuse startup with exit 103 before contacting a provider. Returned credentials keep their own expiration.
 
 <a id="host-credentials-refresh-lead-s"></a>
 

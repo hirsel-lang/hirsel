@@ -991,7 +991,7 @@ the matching signing permission (error 1 Denied), the PKCS#8 document
 in `value` and available bytes in `written`). A TLS-only grant cannot export
 a public key. Refusals and cancellation (status 1) leave the buffer unchanged.
 
-## Sealed credential fetch (TLS-7)
+## Credential fetch (TLS-7)
 
 Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
 kind-14 entry parameter must match the name in the OsConfig row at byte
@@ -999,7 +999,16 @@ kind-14 entry parameter must match the name in the OsConfig row at byte
 `HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
 descriptor must contain exactly one entry Cred (set 5, ordinal 0) with
 policy `kdf`. Missing or mismatched rights refuse launch with status 103.
-There is no served Cred or live IMDS/STS exchange in this path.
+There is no served Cred.
+
+Any other source text is live and takes policy `mac` or `kdf`. The
+[provider](bare/cred_live.hirsel) alone parses it, as `imds`,
+`imds:<ipv4>:<port>` or `sts:...`. A misspelt source, a rights designation
+beside a live source or `imds_ttl_s` outside 1 through 21600 in
+`HIRSEL_NETWORK_SETTINGS` refuses launch with status 103. An STS endpoint
+given by name also needs the launcher's resolver channel. The request on fd 4
+is tag 2, u16 length 48, the 16-byte instance and the 32-byte source binding.
+The shell zeroes the token file, requests and replies before freeing them.
 
 The global ELF function `hirsel_core_cred_fetch` marks support for op 223
 without adding an import slot. It takes the host C arguments
@@ -1023,8 +1032,9 @@ Clock and a monotonic deadline in nanoseconds.
 | 7 | Admission refused | requested bytes | available bytes |
 
 The low 32 bits of error hold the tag, the high 32 bits the nested error
-code when present. Token and Status are reserved for live transports.
-Status and kind are zero except for cancellation at issue (status 1).
+code when present. Only live sources give Token and Status. A cancel seen
+during a live exchange gives Net with Aborted (7). Status and kind are
+zero except for cancellation at issue (status 1).
 Only success appends both public fields, without growing either buffer.
 The fetched `kdf` Secret charges 32 bytes independent of key length.
 Release it with `hirsel_core_secret_drop`.
