@@ -30,6 +30,103 @@ else
     server="$tmp/server"
     hirsel build compiler/hirsel-pkg-loopback --no-debug-bundle -o "$server"
 fi
+if [[ ${3:-} == --install-only ]]; then
+    scope=install.test
+    mkdir -p "$tmp/$scope" "$tmp/client" "$tmp/config/hirsel"
+    mkfifo "$tmp/$scope/ready"
+    (cd "$tmp/$scope" && exec hirsel launcher run "$server" -- "$scope") >"$tmp/$scope/ready" 2>"$tmp/$scope/errors" &
+    pids[$scope]=$!
+    if ! read -r origin log status legal <"$tmp/$scope/ready"; then
+        cat "$tmp/$scope/errors" >&2
+        exit 1
+    fi
+    ports[$scope]=${origin##*:}
+    export SSL_CERT_FILE="$tmp/$scope/ca.pem" XDG_CONFIG_HOME="$tmp/config"
+    cd "$tmp/client"
+    route() {
+        cat >"$XDG_CONFIG_HOME/hirsel/config.hdata" <<CONFIG
+user_v1.Config(routes:[Route(prefix:Global,url:"$origin",release_key:"$1",status_key:"$status",legal_key:"$(printf %s "$legal" | xxd -r -p | base64 -w0)",quorum:Preview)])
+CONFIG
+    }
+    cat >hirsel.hdata <<'MANIFEST'
+pkg_v1.Package(name:"local/app",version:"1.0.0",min_hirsel:"0.6.0",charge:ChargeV1,sources:[("main.hirsel","main")],dependencies:[],program:Some(Program(module:Some("main"))))
+MANIFEST
+    echo 'pub fn main() -> Result[(), Exit] { Ok(()) }' >main.hirsel
+    cp hirsel.hdata before
+    untouched() {
+        cmp before hirsel.hdata
+        [[ ! -e hirsel.lock && ! -e packages ]]
+    }
+    refuse_add() {
+        local expected=$1
+        shift
+        if "$cli" add "$@" --package-store packages >"$tmp/error" 2>&1; then
+            echo "unexpected registry success" >&2
+            exit 1
+        fi
+        grep -F "$expected" "$tmp/error" || { cat "$tmp/error" >&2; exit 1; }
+        untouched
+    }
+    route "$status"
+    refuse_add "missing checkpoint signatures" install.test/parent@1
+    route "$log"
+    for fault in bad-log bad-leaf redirect oversize; do
+        case "$fault" in
+            bad-log) why='registry Merkle root mismatch' ;;
+            bad-leaf) why='does not match computed' ;;
+            redirect) why='refusing registry redirect' ;;
+            oversize) why='response too large' ;;
+        esac
+        touch "$tmp/$scope/$fault"
+        refuse_add "$why" install.test/parent@1
+        rm "$tmp/$scope/$fault"
+    done
+    refuse_add offline install.test/parent@1 --offline
+    refuse_add "no eligible release" install.test/parent@1.2.0
+    "$cli" add install.test/parent@1 --plan --package-store packages
+    untouched
+    mkdir major
+    cp hirsel.hdata main.hirsel major/
+    (cd major && "$cli" add install.test/parent@1 --package-store packages)
+    grep -Fq '1.1.0' major/hirsel.lock
+    grep -Fq "$origin" major/hirsel.hdata
+    "$cli" add install.test/parent@1.0.0 --package-store packages
+    grep -q 'install.test/leaf@1' hirsel.lock
+    grep -q '1.0.0' hirsel.lock
+    printf 'pub fn main() -> Result[(), Exit] {\n    assert(parent.lib.value() == 42)\n    Ok(())\n}\n' >main.hirsel
+    cp -R packages "$tmp/saved"
+    cp hirsel.hdata hirsel.lock "$tmp/"
+    touch "$tmp/$scope/rollback"
+    if "$cli" update install.test/parent@1.1.0 --package-store packages >"$tmp/error" 2>&1; then
+        exit 1
+    fi
+    grep -F 'registry log conflict' "$tmp/error"
+    cmp hirsel.hdata "$tmp/hirsel.hdata"
+    cmp hirsel.lock "$tmp/hirsel.lock"
+    diff -r packages "$tmp/saved"
+    rm "$tmp/$scope/rollback"
+    "$cli" update install.test/parent@1.1.0 --package-store packages
+    grep -q '1.1.0' hirsel.lock
+    "$cli" lock --locked --package-store packages
+    touch "$tmp/$scope/bad-leaf"
+    if "$cli" fetch --locked --package-store fetched >"$tmp/error" 2>&1; then
+        exit 1
+    fi
+    grep -F 'does not match computed' "$tmp/error"
+    [[ ! -e fetched ]]
+    rm "$tmp/$scope/bad-leaf"
+    "$cli" fetch --locked --package-store fetched
+    "$cli" build --locked --package-store cold --no-debug-bundle -o online
+    touch "$tmp/$scope/stop"
+    : >"/dev/tcp/127.0.0.1/${ports[$scope]}"
+    wait "${pids[$scope]}"
+    unset 'ports[$scope]'
+    "$cli" build --offline --locked --package-store cold --no-debug-bundle -o offline
+    "$cli" build --offline --locked --package-store fetched --no-debug-bundle -o fetched-app
+    [[ -x online && -x offline && -x fetched-app ]]
+    echo "registry install and offline rebuild passed"
+    exit 0
+fi
 mkdir "$tmp/client"
 for scope in one.test two.test; do
     mkdir "$tmp/$scope"

@@ -942,6 +942,10 @@ pub fn serve_pack(
 }
 
 pub type Acquisition {
+    registry_reads: bool,
+    routes: Option[pkg_registry.Routes],
+    histories: Map[String, pkg_registry.History],
+    pending: List[pkg_registry.PendingHistory],
     snapshots: Map[(String, String), pkg_git.Snapshot],
     records: Map[source.lock.LockSource, Inline[u8, 32]],
     contents: Map[String, DecodedContent],
@@ -957,6 +961,7 @@ pub type Acquisition {
 /// `tools` is the installation's package directory, whose vendored store answers for the
 /// published packages the toolchain itself was built with.
 pub fn acquisition(
+    registry_reads: bool,
     network: Option[prepared_run.Network],
     tools: Result[Dir, String],
 ) -> Acquisition waits {
@@ -965,6 +970,10 @@ pub fn acquisition(
         Error(_) => None,
     }
     Acquisition(
+        registry_reads,
+        routes: None,
+        histories: map.new(),
+        pending: [],
         network: clone(network),
         vendored: take vendored,
         budget: git.wire.budget(""),
@@ -1062,6 +1071,184 @@ fn closure(
     }
     let raw = encode_library_archive(head, entries)?
     Ok(Whole(verify_package_archive(take raw, ARCHIVE_LIMIT, PACKAGE_LIMIT)?))
+}
+
+fn registry_policy(
+    d: Dir,
+    mut state: Acquisition,
+    name: String,
+    pin: Option[String],
+) -> Result[pkg_registry.Trust, String] waits {
+    if option.is_none(state.routes) {
+        let mut configured: List[(String, pkg_registry.Trust)] = []
+        if let Some(data) = self_host.config_at(prepared_run.workspace_config_home(d))? {
+            configured = pkg_registry.configured_routes(data)?
+        }
+        state.routes = Some(pkg_registry.routes(configured)?)
+    }
+    let Some(routes) = view state.routes else {
+        return Error("missing registry routes")
+    }
+    pkg_registry.route_for(routes, name, pin)
+}
+
+fn refresh_registry(
+    mut state: Acquisition,
+    policy: pkg_registry.Trust,
+    store: Option[Dir],
+) -> Result[u64, String] waits {
+    let (true, Some(network)) = (state.registry_reads, view state.network) else {
+        return Error("registry access is offline")
+    }
+    let now = host.wall_ms(network.clock) / 1000
+    if !map.contains(state.histories, policy.origin) {
+        let (
+            take history,
+            take pending,
+        ) = pkg_registry.prepare_history(
+            policy,
+            store,
+            now,
+            false,
+            scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                prepared_run.registry_read(network, policy.origin, url, limit)
+            },
+        )?
+        map.insert(mut state.histories, clone(policy.origin), take history)
+        if let Some(take update) = pending {
+            list.push(mut state.pending, take update)
+        }
+    }
+    Ok(now)
+}
+
+pub fn registry_pinned(
+    d: Dir,
+    mut state: Acquisition,
+    origin: String,
+    id: String,
+    pin: Inline[u8, 32],
+    store: Option[Dir],
+    selected: Map[String, pkg_resolve.Selection],
+) -> Result[(), String] waits {
+    let Some((name, _)) = pkg_archive_core.split_pkg_id(id) else {
+        return Error("invalid registry package \(id)")
+    }
+    let policy = registry_policy(d, mut state, name, Some(clone(origin)))?
+    let mut verify = map.contains(state.histories, origin)
+    let mut queue: List[(String, Inline[u8, 32])] = [(clone(id), pin)]
+    let mut seen: Map[String, bool] = map.new()
+    while let Some((take wanted, root)) = list.pop(mut queue) {
+        let Some((child, _)) = pkg_archive_core.split_pkg_id(wanted) else {
+            return Error("invalid registry dependency \(wanted)")
+        }
+        let _ = registry_policy(d, mut state, child, Some(clone(origin)))?
+        let hex = hex_of(root)
+        if !verify && !map.contains(state.contents, hex) {
+            let cached = match store {
+                Some(dir) => pkg_archive_core.store_read(dir, root)?,
+                None => None,
+            }
+            if let Some(content) = cached {
+                remember(mut state, root, content)?
+            } else {
+                // A miss needs fresh status for the entire chain, including its cached binders.
+                verify = true
+                queue = [(clone(id), pin)]
+                seen = map.new()
+                continue
+            }
+        }
+        let now = if verify {
+            refresh_registry(mut state, policy, store)?
+        } else {
+            0u64
+        }
+        if verify {
+            let missing = if let Some(content) = map.get(state.contents, hex) {
+                let history = option.unwrap(map.get(state.histories, origin))
+                pkg_registry.check_supplied(history, origin, wanted, root, content, now)?
+                None
+            } else {
+                let history = option.unwrap(map.get(state.histories, origin))
+                let Some(network) = view state.network else {
+                    return Error("registry access is offline")
+                }
+                Some(
+                    pkg_registry.load_locked(
+                        history,
+                        origin,
+                        wanted,
+                        root,
+                        now,
+                        None,
+                        store,
+                        false,
+                        scoped fn(url: String, limit: u64) -> Result[Bytes, String] waits {
+                            prepared_run.registry_read(network, origin, url, limit)
+                        },
+                    )?,
+                )
+            }
+            if let Some(content) = missing {
+                hold(mut state, root, content)?
+            }
+        }
+        if map.contains(seen, hex) {
+            continue
+        }
+        map.insert(mut seen, clone(hex), true)
+        let content = option.unwrap(map.get(state.contents, hex))
+        for edge in content.bindings {
+            if let Some(next) = edge.root {
+                if verify && edge.tag == 2 {
+                    let verified = option.unwrap(map.get(state.histories, origin))
+                    let tested = pkg_registry.verify_pin(verified, origin, edge.id, next, now)?
+                    if tested != "\(edge.major).\(edge.floor_minor).\(edge.floor_patch)" {
+                        return Error("unverified floor for \(edge.id)")
+                    }
+                }
+                let chosen = if let Some(choice) = map.get(selected, edge.id) {
+                    if let Registry(arg) = view choice.locator {
+                        if arg != origin {
+                            return Error("\(edge.id): registry selection changes origin")
+                        }
+                    } else if choice.locator != source.lock.Store {
+                        return Error("\(edge.id): expected a registry or store selection")
+                    }
+                    choice.root
+                } else {
+                    next
+                }
+                list.push(mut queue, (clone(edge.id), chosen))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub type SelectedRelease {
+    origin: String,
+    name: String,
+    major: u32,
+    root: Inline[u8, 32],
+}
+
+pub fn select_registry(
+    d: Dir,
+    mut state: Acquisition,
+    query: pkg_registry.Query,
+    pin: Option[String],
+    store: Option[Dir],
+) -> Result[SelectedRelease, String] waits {
+    let end = option.unwrap_or(string.find(query.id, 0, "@"), string.byte_len(query.id))
+    let name = string.slice(query.id, 0, end)
+    let policy = registry_policy(d, mut state, name, pin)?
+    let now = refresh_registry(mut state, policy, store)?
+    let history = option.unwrap(map.get(state.histories, policy.origin))
+    let (version, root) = pkg_registry.select_release(history, query, now)?
+    let (major, _, _, _) = source.hdata.package_version(version)?
+    Ok(SelectedRelease(origin: clone(policy.origin), name: clone(name), major, root))
 }
 
 /// Fetches a binding's commit and checks that it packs to the pinned root.
@@ -1248,7 +1435,7 @@ pub fn install_acquisition(
     store_path: Option[String],
     state: Acquisition,
 ) -> Result[(), String] waits {
-    if list.is_empty(state.fetched) && !state.admitted {
+    if list.is_empty(state.fetched) && !state.admitted && list.is_empty(state.pending) {
         return Ok(())
     }
     let store = if let Some(path) = view store_path {
@@ -1256,6 +1443,9 @@ pub fn install_acquisition(
         pkg_archive_core.store_directory(base, below)?
     } else {
         prepared_run.package_store_dir()?
+    }
+    for pending in state.pending {
+        pkg_registry.save_history(store, pending)?
     }
     for (hex, item) in state.contents {
         let Some(root) = pkg_archive_core.parse_hex32(hex) else {

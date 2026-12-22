@@ -146,18 +146,7 @@ fn ops_load_store_content(
     store_dir: Dir,
     root: Inline[u8, 32],
 ) -> Result[Option[pkg_archive.DecodedContent], String] waits {
-    let hex = pkg_archive.hex_digest(root)
-    let entry_rel = "\(string.slice(hex, 0, 2))/\(string.slice(hex, 2, 64))"
-    let mut raw: Bytes = list.new()
-    match std.file.read(store_dir, mut raw, entry_rel) {
-        Ok(()) => {
-            let dec = pkg_archive.decode_store_entry_bytes(take raw, root)?
-            Ok(Some(take dec))
-        },
-        Error(Io(NotFound)) => Ok(None),
-        Error(Io(e)) => Error("package store \(hex): \(dep_io_msg(e))"),
-        Error(NotUtf8) => Error("package store \(hex): read error"),
-    }
+    pkg_archive_core.store_read(store_dir, root)
 }
 
 type ResolvedPublished {
@@ -251,7 +240,15 @@ fn resolve_from_pool(
     let mut twice: Option[String] = None
     let mut minimums: Map[String, (u32, u32, u32)] = map.new()
 
-    for m in ws.members {
+    let selected = pkg_resolve.selections(ws)?
+    let mut constraints: List[pkg_archive_core.DecodedBinding] = []
+    for (id, choice) in selected {
+        if let Registry(_) = view choice.locator {
+            map.insert(mut declared, pkg_archive.hex_digest(choice.root), clone(choice.locator))
+        }
+    }
+    for idx in pkg_resolve.reachable_members(ws, include_tests)? {
+        let m = view ws.members[idx]
         let mut deps = clone(m.deps)
         if include_tests {
             for td in m.test_deps {
@@ -303,6 +300,11 @@ fn resolve_from_pool(
                 let rhex = pkg_archive.hex_digest(root)
                 if option.is_none(map.get(declared, rhex)) {
                     map.insert(mut declared, take rhex, take loc)
+                }
+            }
+            if let Some(choice) = map.get(selected, dep_id) {
+                if choice.root != root {
+                    return Error("\(dep_id) is pinned exactly by \(m.id)")
                 }
             }
             list.push(mut graph, pkg_resolve.exact_edge(m.id, dep_id, root))
@@ -399,7 +401,7 @@ fn resolve_from_pool(
                     if let Some(loc) = map.get(declared, rhex) {
                         if source.lock.remote_locator(loc) {
                             return Error(
-                                "cannot fetch \(dep_id) from remote \(source.lock.source_display(loc)) offline: standalone hirsel has no network grant (Net)",
+                                "cannot fetch \(dep_id) from \(source.lock.source_display(loc)): missing verified package content",
                             )
                         }
                     }
@@ -418,6 +420,7 @@ fn resolve_from_pool(
             if content_id != dep_id {
                 return Error("\(dep_id): \(pkg_archive.format_root_hex(root)) is \(content_id)")
             }
+            let mut originals: Map[String, Inline[u8, 32]] = map.new()
             if let Some(content) = map.get(pool, rhex) {
                 map.insert(mut minimums, clone(dep_id), content.min_hirsel)
                 for binding in content.bindings {
@@ -429,6 +432,19 @@ fn resolve_from_pool(
                             pin: Some(clone(binding)),
                         ),
                     )
+                    if let Some(pin) = binding.root {
+                        list.push(mut constraints, clone(binding))
+                        if let Some(choice) = map.get(selected, binding.id) {
+                            if choice.root != pin {
+                                if let Some(other) = option.copied(map.get(originals, binding.id)) {
+                                    if other != pin {
+                                        return Error("conflicting tested pins for \(binding.id)")
+                                    }
+                                }
+                                map.insert(mut originals, clone(binding.id), pin)
+                            }
+                        }
+                    }
                 }
             }
             let mut edges: List[String] = list.new()
@@ -436,12 +452,18 @@ fn resolve_from_pool(
                 let (bid, broot) = clone(item)
                 list.push(mut edges, clone(bid))
                 match broot {
-                    Some(child_root) => {
-                        ops_add_binder(
-                            mut binders,
-                            pkg_archive.hex_digest(child_root),
-                            clone(dep_id),
-                        )
+                    Some(recorded) => {
+                        let child_root = match map.get(selected, bid) {
+                            Some(choice) => choice.root,
+                            None => recorded,
+                        }
+                        if child_root == recorded {
+                            ops_add_binder(
+                                mut binders,
+                                pkg_archive_core.hex_of(child_root),
+                                clone(dep_id),
+                            )
+                        }
                         list.push(mut queue, (take bid, child_root))
                     },
                     None => {
@@ -454,6 +476,12 @@ fn resolve_from_pool(
             }
             source.lock.sort_ids(mut edges)?
             let clean_edges = dep_dedup_sorted(take edges)
+            let mut tested: List[(String, Inline[u8, 32])] = []
+            for edge in clean_edges {
+                if let Some(pin) = option.copied(map.get(originals, edge)) {
+                    list.push(mut tested, (clone(edge), pin))
+                }
+            }
             list.push(mut row_ids, clone(dep_id))
             map.insert(
                 mut row_by_id,
@@ -464,7 +492,7 @@ fn resolve_from_pool(
                     version: take version,
                     dir: "",
                     root: Some(root),
-                    tested: [],
+                    tested: take tested,
                     edges: take clean_edges,
                 ),
             )
@@ -474,6 +502,7 @@ fn resolve_from_pool(
     if let Some(id) = twice {
         return Error(pkg_resolve.diamond(ws, graph, id, pool, vendored, store_dir_opt)?)
     }
+    pkg_resolve.check_constraints(constraints, row_by_id, pool)?
     let no_root: Option[Inline[u8, 32]] = None
     let mut rows: List[source.lock.LockRow] = list.new()
     for tid in toolchain_ids {
@@ -616,7 +645,11 @@ fn resolve_inputs(
     mut acquired: pkg_archive.Acquisition,
 ) -> Result[ResolvedPublished, dep_edit_core.Refusal] waits {
     if option.is_none(offline) {
-        for member in ws.members {
+        let selected = pkg_resolve.selections(ws) ?=> |why| dep_edit_core.unresolved(why)
+        for idx in (
+            pkg_resolve.reachable_members(ws, tests) ?=> |why| dep_edit_core.unresolved(why)
+        ) {
+            let member = view ws.members[idx]
             let mut edges = clone(member.deps)
             if tests {
                 for dep in member.test_deps {
@@ -624,6 +657,14 @@ fn resolve_inputs(
                 }
             }
             for dep in edges {
+                if let (true, Registry(origin)) = (acquired.registry_reads, view dep.locator) {
+                    let Some(pin) = dep.root else {
+                        return Error(dep_edit_core.unresolved("\(dep.alias): missing root"))
+                    }
+                    let id = "\(dep.package_name)@\(dep.major)"
+                    pkg_archive.registry_pinned(d, mut acquired, origin, id, pin, store, selected)
+                        ?=> |why| dep_edit_core.unresolved("\(id): \(why)")
+                }
                 if let Git(..) = view dep.locator {
                     let id = Some("\(dep.package_name)@\(dep.major)")
                     let Some(pin) = dep.root else {
@@ -785,7 +826,7 @@ fn ops_run_lock_or_fetch(
     } else {
         None
     }
-    let mut acquired = pkg_archive.acquisition(network, tools)
+    let mut acquired = pkg_archive.acquisition(true, network, tools)
     let resolved_main = match resolve_inputs(
         d,
         ws,
@@ -932,7 +973,7 @@ pub fn pack_inputs(
             Error(_) => None,
         },
     }
-    let mut acquired = pkg_archive.acquisition(network, tools)
+    let mut acquired = pkg_archive.acquisition(false, network, tools)
     let resolved = resolve_inputs(d, ws, store, false, offline, libraries, mut acquired)?
     let (
         lock,
@@ -966,6 +1007,7 @@ fn acquire_git(
 ) -> Result[(), String] waits {
     let store = result.unwrap_or(dep_open_store(store_opt), None)
     let mut acquired = pkg_archive.acquisition(
+        false,
         prepared_run.network(launcher),
         prepared_run.toolchain_packages(launcher),
     )
@@ -1214,11 +1256,6 @@ fn reread(
             )
                 ?=> |why| dep_edit_core.unresolved(why),
         )),
-        locator if source.lock.remote_locator(
-            locator,
-        ) => Error(dep_edit_core.failed(
-            "network", "cannot update \(dep.alias) (\(dep.package_name)@\(dep.major)) from remote \(source.lock.source_display(locator)) offline: standalone hirsel has no network grant (Net)",
-        )),
         _ => Ok(None),
     }
 }
@@ -1265,24 +1302,33 @@ fn update(
     let wanted = dep_edit_core.ops_target_requested_version(target)
     let ws = ops_discover_at(d, map.new(), "", true)
         ?=> |why| dep_edit_core.failed("missing_file", why)
-    let mut acquired = pkg_archive.acquisition(network, tools)
+    let mut acquired = pkg_archive.acquisition(true, network, tools)
     let store = edit_store(opts.store)?
 
     let mut tables: List[
-        (String, String, u8, String, List[pkg_resolve.DepEntry]),
+        (String, String, u8, String, Option[u64], List[pkg_resolve.DepEntry]),
     ] = [
         (
             clone(ws.root_manifest_rel),
             clone(ws.root_rel),
             TABLE_WORKSPACE,
             "workspace.dependencies",
+            None,
             clone(ws.workspace_deps),
         ),
     ]
-    for m in ws.members {
+    for idx in 0u64 .. list.len(ws.members) {
+        let m = view ws.members[idx]
         list.push(
             mut tables,
-            (clone(m.manifest_rel), clone(m.dir_rel), TABLE_PACKAGE, "dependencies", clone(m.deps)),
+            (
+                clone(m.manifest_rel),
+                clone(m.dir_rel),
+                TABLE_PACKAGE,
+                "dependencies",
+                Some(idx),
+                clone(m.deps),
+            ),
         )
         list.push(
             mut tables,
@@ -1291,6 +1337,7 @@ fn update(
                 clone(m.dir_rel),
                 TABLE_TESTS,
                 "tests.dependencies",
+                Some(idx),
                 clone(m.test_deps),
             ),
         )
@@ -1300,7 +1347,7 @@ fn update(
     // (row, old root, new root) per moved binding.
     let mut moved: List[(String, String, String)] = []
     let mut matched = false
-    for (manifest, base, table_id, field, deps) in tables {
+    for (manifest, base, table_id, field, idx, deps) in tables {
         for dep in deps {
             if dep.inherited || !ops_target_matches(target, dep) {
                 continue
@@ -1310,32 +1357,55 @@ fn update(
                 continue
             }
             let id = "\(dep.package_name)@\(dep.major)"
-            let Some(archive) = reread(d, base, dep, store, opts.offline, mut acquired)? else {
+            let next = if let Registry(origin) = view dep.locator {
+                if opts.offline {
+                    return Error(dep_edit_core.failed(
+                        "network", "cannot update \(dep.alias) offline",
+                    ))
+                }
+                let mut query = pkg_registry.query(id, registry_minimum(ws, idx)?, 259200)
+                    ?=> |why| dep_edit_core.invalid(why)
+                query.current = dep.root
+                query.exact = clone(wanted)
+                let item = pkg_archive.select_registry(
+                    d,
+                    mut acquired,
+                    query,
+                    Some(clone(origin)),
+                    store,
+                )
+                    ?=> |why| dep_edit_core.unresolved("\(id): \(why)")
+                item.root
+            } else {
+                let Some(archive) = reread(d, base, dep, store, opts.offline, mut acquired)? else {
+                    if let Some(version) = view wanted {
+                        return Error(dep_edit_core.failed(
+                            "network", "cannot fetch \(id) \(version): \(field).\(dep.alias) names a store root without a registry source",
+                        ))
+                    }
+                    continue
+                }
+                let head = archive_head(archive)
+                    ?=> |why| dep_edit_core.failed("archive_rejected", why)
+                let shown = match view dep.locator {
+                    Archive(arg) => clone(arg),
+                    locator => source.lock.source_display(locator),
+                }
+                if head.id != id {
+                    return Error(dep_edit_core.failed(
+                        "conflict", "\(shown): contains \(head.id), expected \(id)",
+                    ))
+                }
                 if let Some(version) = view wanted {
-                    return Error(dep_edit_core.failed(
-                        "network", "cannot fetch \(id) \(version): \(field).\(dep.alias) names a store root, and network registry fetches are unavailable offline in standalone hirsel",
-                    ))
+                    if head.version != version {
+                        return Error(dep_edit_core.failed(
+                            "conflict", "\(shown): version \(head.version) does not match requested \(version)",
+                        ))
+                    }
                 }
-                continue
+                archive.head
             }
-            let head = archive_head(archive) ?=> |why| dep_edit_core.failed("archive_rejected", why)
-            let shown = match view dep.locator {
-                Archive(arg) => clone(arg),
-                locator => source.lock.source_display(locator),
-            }
-            if head.id != id {
-                return Error(dep_edit_core.failed(
-                    "conflict", "\(shown): contains \(head.id), expected \(id)",
-                ))
-            }
-            if let Some(version) = view wanted {
-                if head.version != version {
-                    return Error(dep_edit_core.failed(
-                        "conflict", "\(shown): version \(head.version) does not match requested \(version)",
-                    ))
-                }
-            }
-            if archive.head == old {
+            if next == old {
                 continue
             }
             let i = if let Some(i) = option.copied(map.get(at, manifest)) {
@@ -1356,7 +1426,7 @@ fn update(
                 dep_edit_core.published_literal(
                     dep.package_name,
                     dep.major,
-                    pkg_archive.format_root_hex(archive.head),
+                    pkg_archive.format_root_hex(next),
                     dep.locator,
                     check.audit_grant_names(dep.authority_mask),
                 ),
@@ -1367,7 +1437,7 @@ fn update(
                 (
                     "\(manifest): \(field).\(dep.alias)",
                     pkg_archive.format_root_hex(old),
-                    pkg_archive.format_root_hex(archive.head),
+                    pkg_archive.format_root_hex(next),
                 ),
             )
         }
