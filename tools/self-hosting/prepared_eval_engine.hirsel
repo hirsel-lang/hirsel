@@ -211,6 +211,7 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         phases: [],
         spans: [],
         passes: [],
+        cache: [],
         frames: [],
         debug: None,
         advice: [],
@@ -332,4 +333,166 @@ fn compute_admission(capture: Bytes, member: String, standard: Bytes) -> Result[
         evaluator.guest.compute_signature,
         evaluator.guest.compute_frame,
     )
+}
+
+// Every input besides the source that a build's native members depend on.
+fn build_pins(plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
+    let mut pins = compiler_pin()
+    list.append(mut pins, launcher_shell_pin())
+    list.append(mut pins, standard_pin())
+    list.append(mut pins, shell.descriptor)
+    list.append(mut pins, standalone.sha256_bytes(shell.bytes))
+    list.append(mut pins, string.as_bytes(compiler_flags_core.native_identity(plan)))
+    take pins
+}
+
+// The remote cache that serves this compile, and what its program is called there. Foreign
+// code, tests and an explicit code store stay on this machine.
+fn remote_program(
+    cache: WatchCheckCache,
+    plan: compiler_flags_core.NativePlan,
+    shell: ShellInput,
+    input: check.MemberInput,
+    capture: Bytes,
+) -> Option[(self_host.Depot, depot_cache.Program)] {
+    let found = match view cache {
+        DefaultStore(_, linked) | PublicationStore(_, linked) => clone(linked.depot),
+        Watching(..) | NoStore => None,
+    }
+    let Some(depot) = view found else {
+        return None
+    }
+    if !list.is_empty(input.foreign) {
+        return None
+    }
+    let mut pins = build_pins(plan, shell)
+    list.push(
+        mut pins,
+        if plan.release {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    let mut name = clone(string.as_bytes(input.packages[int.widen(input.selected)].id))
+    for part in input.module {
+        list.push(mut name, 0u8)
+        list.append(mut name, string.as_bytes(part))
+    }
+    list.push(mut name, 0u8)
+    list.append(mut name, string.as_bytes(input.function))
+    Some((
+        clone(depot),
+        depot_cache.Program(
+            base: standalone.sha256_bytes(pins),
+            name: take name,
+            source: standalone.sha256_bytes(capture),
+        ),
+    ))
+}
+
+// Results that may rest on received members, kept apart by the keys that signed them.
+fn received_identity(identity: Bytes, keys: List[Bytes]) -> Bytes {
+    if list.is_empty(keys) {
+        return clone(identity)
+    }
+    let mut text = clone(b"hirsel.build.received.v1")
+    list.append(mut text, identity)
+    for key in keys {
+        list.append(mut text, key)
+    }
+    standalone.sha256_bytes(text)
+}
+
+fn digest_bytes(digest: Inline[u32, 8]) -> Bytes {
+    let mut out: Bytes = []
+    for word in digest {
+        list.put_word_le(mut out, word)
+    }
+    take out
+}
+
+// Reads the members a trusted builder published for this program into `previous`. Answers the
+// fingerprints the build then holds, those it received, and why the remote may lack the others.
+fn receive_members(
+    depot: self_host.Depot,
+    program: depot_cache.Program,
+    mut previous: native.Members,
+    mut notes: String,
+    mut traffic: build_report.Traffic,
+) -> (Map[Bytes, bool], Map[Bytes, bool], String) waits {
+    let mut received: Map[Bytes, bool] = map.new()
+    let mut held: Map[Bytes, bool] = map.new()
+    for (digest, _) in previous.index {
+        map.insert(mut held, digest_bytes(digest), true)
+    }
+    let (
+        take page,
+        take reason,
+    ) = self_host.depot_receive(
+        depot,
+        program,
+        scoped fn(fingerprint: Bytes) -> bool {
+            map.contains(held, fingerprint)
+        },
+        mut notes,
+        mut traffic,
+    )
+    let _ = native.merge_member_page(mut previous, take page)
+    for (digest, _) in previous.index {
+        let fingerprint = digest_bytes(digest)
+        if !map.contains(held, fingerprint) {
+            map.insert(mut received, clone(fingerprint), true)
+            map.insert(mut held, take fingerprint, true)
+        }
+    }
+    (take held, take received, take reason)
+}
+
+// What the disk tier answered when the build looked for a finished executable.
+fn executable_tier(found: bool, dropped: bool, hit: bool) -> build_report.Tier {
+    if hit {
+        return build_report.disk("executable", 1, 0, "")
+    }
+    let reason = if found {
+        "stale"
+    } else if dropped {
+        "unreadable"
+    } else {
+        "absent"
+    }
+    build_report.disk("executable", 0, 1, reason)
+}
+
+// Adds what a restored or replayed build learned before it compiled anything.
+fn note_lookups(mut counts: Counts, take cache: List[build_report.Tier], waited: Option[u64]) {
+    counts.cache = take cache
+    if let Some(ns) = waited {
+        list.push(mut counts.spans, ("wait", ns))
+    }
+}
+
+fn fault_diag(
+    src: Bytes,
+    units: List[source.syntax.Unit],
+    fault: source.syntax.Fault,
+) -> diagnostic.Diagnostic {
+    let mut d = match fault {
+        source.syntax.Lexical(
+            r,
+        ) => diagnostic.plain(
+            "refusal", "lexical refusal \(r.code)",
+            driver.site_of(src, units, r.span),
+        ),
+        source.syntax.Syntax(
+            code: code,
+            span: span,
+        ) => diagnostic.plain(
+            "refusal",
+            source.syntax.fault_text(code),
+            driver.site_of(src, units, span),
+        ),
+    }
+    d.rule = Some(source.syntax.fault_rule(fault))
+    d
 }

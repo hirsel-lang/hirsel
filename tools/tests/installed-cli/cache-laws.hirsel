@@ -131,6 +131,145 @@ fn a_build_reuses_the_configured_remote_cache_of_a_trusted_builder_only(root: Di
     assert(cli.get_bytes(s, "writer-app") == cli.get_bytes(s, "stranger-app"))
 }
 
+const EDITED: String =
+    "fn leaf(x: u64) -> u64 { x * 3 + 1 }\nfn text(n: u64) -> String { \"n=\\(leaf(n))\" }\npub fn main() -> Result[(), Exit] {\n    assert(text(3) == \"n=10\")\n    Ok(())\n}\n"
+
+type Tier: key {
+    hits: Option[u64],
+    misses: Option[u64],
+    requests: Option[u64],
+    reason: Option[String],
+}
+
+fn build_json(s: cli.Site, root: Dir, user: String, rest: String) -> String waits {
+    let ran = as_user(s, root, user, "build app --json --report-phases \(rest)")
+    if ran.status != 0 {
+        fail("\(user): build \(rest) exited \(ran.status)\n\(ran.out)\(ran.err)")
+    }
+    clone(ran.out)
+}
+
+fn number(text: String, path: String) -> Option[u64] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            fail("not one JSON document: \(text)")
+        }
+        cli.u64_at(doc, path)
+    }
+}
+
+// What the report `text` says of one tier, or `None` if the build did not mention it.
+fn tier(text: String, cache: String, name: String) -> Option[Tier] {
+    region r {
+        let Ok(doc) = std.json.parse(r, text) else {
+            fail("not one JSON document: \(text)")
+        }
+        for i in 0u64 .. cli.count_at(doc, "/result/cache") {
+            let at = "/result/cache/\(i)"
+            if cli.text_at(doc, "\(at)/cache") == Some(clone(cache))
+                && cli.text_at(doc, "\(at)/tier") == Some(clone(name)) {
+                return Some(Tier(
+                    hits: cli.u64_at(doc, "\(at)/hits"),
+                    misses: cli.u64_at(doc, "\(at)/misses"),
+                    requests: cli.u64_at(doc, "\(at)/requests"),
+                    reason: cli.text_at(doc, "\(at)/reason"),
+                ))
+            }
+        }
+        None
+    }
+}
+
+fn disk(hits: u64, misses: u64, reason: Option[String]) -> Option[Tier] {
+    Some(Tier(hits: Some(hits), misses: Some(misses), requests: None, reason: clone(reason)))
+}
+
+fn debug_file(s: cli.Site, dir: String) -> Bytes waits {
+    let mut at = "\(dir)/.build-id"
+    for _ in 0u64 .. 2 {
+        let mut names: List[std.dir.Entry] = list.new()
+        let Ok(opened) = host.open_dir(s.home, clone(at)) else {
+            fail("no directory \(at)")
+        }
+        assert(result.is_ok(std.dir.list(opened, mut names, None)) && list.len(names) == 1)
+        at = "\(at)/\(names[0].name)"
+    }
+    cli.get_bytes(s, at)
+}
+
+@test
+fn a_build_report_names_the_cache_that_missed_and_restored_members_keep_their_symbols(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "cache-report")
+    cli.put(s, "app/main.hirsel", EDITED)
+    cli.put(s, "app/hirsel.hdata", package_files.manifest("local/app", "1.0.0", "main", ""))
+    let _ = cli.pass(s, "lock app")
+    let mut der = clone(b"\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x70\x04\x22\x04\x20")
+    list.append(mut der, std.list.filled(32, 0u8))
+    cli.put_bytes(s, "builder.pk8", der)
+    let signing = " signing_key: Some(\"\(cli.root_path(root))/\(s.name)/builder.pk8\"),"
+    configure(s, root, "writer", BUILDER, signing)
+    configure(s, root, "reader", BUILDER, "")
+    configure(s, root, "stranger", OTHER, "")
+    let absent = Some("absent")
+
+    // Nothing holds anything, so this build compiles every member.
+    let cold = build_json(s, root, "writer", "-o cold")
+    let made = option.unwrap(number(cold, "/result/native/compiled"))
+    assert(made > 0 && number(cold, "/result/native/reused") == Some(0))
+    assert(tier(cold, "executable", "disk") == disk(0, 1, absent))
+    assert(tier(cold, "members", "disk") == disk(0, made, absent))
+
+    // The remote alone holds them, then only this user's disk does.
+    let fetched = build_json(s, root, "reader", "-o fetched")
+    let Some(served) = tier(fetched, "members", "remote") else {
+        fail("no remote tier in \(fetched)")
+    }
+    assert(served.hits == Some(made) && served.misses == Some(0) && served.reason == None)
+    assert(option.unwrap(served.requests) > 0)
+    assert(tier(fetched, "members", "disk") == disk(0, made, absent))
+    let warm = build_json(s, root, "reader", "-o warm")
+    assert(tier(warm, "executable", "disk") == disk(1, 0, None))
+    assert(tier(warm, "members", "disk") == None && tier(warm, "members", "remote") == None)
+    assert(number(warm, "/result/checked_definitions") == None)
+
+    let refused = build_json(s, root, "stranger", "-o refused")
+    let Some(foreign) = tier(refused, "members", "remote") else {
+        fail("no remote tier in \(refused)")
+    }
+    assert(foreign.hits == Some(0) && foreign.misses == Some(made) && foreign.reason == absent)
+
+    // Every member keeps its symbols and remarks wherever its code came from.
+    for dir in ["fresh", "remote", "local"] {
+        cli.put(s, "\(dir)/kept", "")
+    }
+    let _ = build_json(s, root, "writer", "--prof-markers -o fresh/app")
+    let received = build_json(s, root, "reader", "--prof-markers -o remote/app")
+    let restored = build_json(s, root, "reader", "--prof-markers -o local/app")
+    assert(option.unwrap(option.unwrap(tier(received, "members", "remote")).hits) > 0)
+    assert(option.unwrap(option.unwrap(tier(restored, "members", "disk")).hits) > 0)
+    assert(number(restored, "/result/native/compiled") == Some(0))
+    let uncached = Tier(hits: None, misses: None, requests: None, reason: Some("uncacheable"))
+    assert(tier(restored, "executable", "disk") == Some(uncached))
+    let symbols = debug_file(s, "fresh")
+    assert(!list.is_empty(symbols))
+    for dir in ["remote", "local"] {
+        assert(cli.get_bytes(s, "\(dir)/app") == cli.get_bytes(s, "fresh/app"))
+        assert(debug_file(s, dir) == symbols)
+    }
+
+    // One changed body misses. The rest come from this user's disk.
+    cli.put(s, "app/main.hirsel", cli.replace_all(EDITED, "x * 3 + 1", "x * 4 - 2"))
+    let edit = build_json(s, root, "reader", "-o edited")
+    let again = option.unwrap(number(edit, "/result/native/compiled"))
+    let kept = option.unwrap(number(edit, "/result/native/reused"))
+    assert(again > 0 && kept > 0)
+    assert(tier(edit, "executable", "disk") == disk(0, 1, absent))
+    assert(tier(edit, "members", "disk") == disk(kept, again, Some("changed")))
+}
+
 @test
 fn an_exported_cache_serves_a_trusting_reader_and_never_carries_a_changed_pack(
     root: Dir,

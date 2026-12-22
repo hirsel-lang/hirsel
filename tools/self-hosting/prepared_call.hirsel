@@ -18,6 +18,8 @@ pub type Counts {
     spans: List[(String, u64)],
     // What each compiler pass did to the bodies this build compiled.
     passes: List[lower.PassRow],
+    // What each cache tier the build could ask answered.
+    cache: List[build_report.Tier],
     // Each linked function's static frame bytes, when the build asked for the census.
     frames: List[(String, u64, String)],
     // The detached debug file of a `--report-frames` or `--prof-markers` build, as a path under
@@ -36,31 +38,6 @@ pub type PackageOutcome =
 
 fn plain_diag(kind: String, message: String) -> diagnostic.Diagnostic {
     diagnostic.plain(kind, message, None)
-}
-
-fn fault_diag(
-    src: Bytes,
-    units: List[source.syntax.Unit],
-    fault: source.syntax.Fault,
-) -> diagnostic.Diagnostic {
-    let mut d = match fault {
-        source.syntax.Lexical(
-            r,
-        ) => diagnostic.plain(
-            "refusal", "lexical refusal \(r.code)",
-            driver.site_of(src, units, r.span),
-        ),
-        source.syntax.Syntax(
-            code: code,
-            span: span,
-        ) => diagnostic.plain(
-            "refusal",
-            source.syntax.fault_text(code),
-            driver.site_of(src, units, span),
-        ),
-    }
-    d.rule = Some(source.syntax.fault_rule(fault))
-    d
 }
 
 // The standard library's sources when one of `refusals` needs them to correct a name.
@@ -798,83 +775,6 @@ fn member_store(
     }
 }
 
-// Every input besides the source that a build's native members depend on.
-fn build_pins(plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
-    let mut pins = compiler_pin()
-    list.append(mut pins, launcher_shell_pin())
-    list.append(mut pins, standard_pin())
-    list.append(mut pins, shell.descriptor)
-    list.append(mut pins, standalone.sha256_bytes(shell.bytes))
-    list.append(mut pins, string.as_bytes(compiler_flags_core.native_identity(plan)))
-    take pins
-}
-
-// The remote cache that serves this compile, and what its program is called there. Foreign
-// code, tests and an explicit code store stay on this machine.
-fn remote_program(
-    cache: WatchCheckCache,
-    plan: compiler_flags_core.NativePlan,
-    shell: ShellInput,
-    input: check.MemberInput,
-    capture: Bytes,
-) -> Option[(self_host.Depot, depot_cache.Program)] {
-    let found = match view cache {
-        DefaultStore(_, linked) | PublicationStore(_, linked) => clone(linked.depot),
-        Watching(..) | NoStore => None,
-    }
-    let Some(depot) = view found else {
-        return None
-    }
-    if !list.is_empty(input.foreign) {
-        return None
-    }
-    let mut pins = build_pins(plan, shell)
-    list.push(
-        mut pins,
-        if plan.release {
-            1u8
-        } else {
-            0u8
-        },
-    )
-    let mut name = clone(string.as_bytes(input.packages[int.widen(input.selected)].id))
-    for part in input.module {
-        list.push(mut name, 0u8)
-        list.append(mut name, string.as_bytes(part))
-    }
-    list.push(mut name, 0u8)
-    list.append(mut name, string.as_bytes(input.function))
-    Some((
-        clone(depot),
-        depot_cache.Program(
-            base: standalone.sha256_bytes(pins),
-            name: take name,
-            source: standalone.sha256_bytes(capture),
-        ),
-    ))
-}
-
-// Results that may rest on received members, kept apart by the keys that signed them.
-fn received_identity(identity: Bytes, keys: List[Bytes]) -> Bytes {
-    if list.is_empty(keys) {
-        return clone(identity)
-    }
-    let mut text = clone(b"hirsel.build.received.v1")
-    list.append(mut text, identity)
-    for key in keys {
-        list.append(mut text, key)
-    }
-    standalone.sha256_bytes(text)
-}
-
-fn digest_bytes(digest: Inline[u32, 8]) -> Bytes {
-    let mut out: Bytes = []
-    for word in digest {
-        list.put_word_le(mut out, word)
-    }
-    take out
-}
-
 fn revision_key(
     plan: compiler_flags_core.NativePlan,
     store: self_host.BuildCache,
@@ -1033,6 +933,9 @@ fn compile_input(
     let mut exact: Option[Bytes] = None
     let mut component: Option[check.Component] = None
     let mut flight: Option[HostFile] = None
+    let mut tiers: List[build_report.Tier] = []
+    let mut waited: Option[u64] = None
+    let mut ends: List[(String, u64)] = []
     if let Some((_, identity)) = view revision {
         if let Some(store) = view storage {
             let Some(plan) = view native_plan else {
@@ -1058,6 +961,8 @@ fn compile_input(
             // A waiter authenticates the leader's result exactly like any hit.
             // A miss after an abort, eviction or failed lock simply builds.
             if let Some(want) = view exact {
+                let mut asked = native.clock_ns()
+                let mut ns = 0u64
                 flight = compiler_flags_core.native_flight(
                     store.workspace,
                     store.cache_rel,
@@ -1065,10 +970,18 @@ fn compile_input(
                     want,
                     prepared_run.pause_ms,
                 )
+                native.lap(mut asked, mut ns)
+                if started != 0 {
+                    waited = Some(ns)
+                }
+            } else {
+                list.push(mut tiers, build_report.unasked("executable", "disk", "uncacheable"))
             }
             history = prepared_run.revisions(store, identity)
             if let Some(want) = view exact {
+                let kept = list.len(history)
                 let cached = prepared_run.exact_artifact(store, mut history, want)
+                let found = option.is_some(view cached)
                 let mut local_hit = false
                 let mut restored = match take cached {
                     Some(
@@ -1088,6 +1001,7 @@ fn compile_input(
                     },
                     None => None,
                 }
+                list.push(mut tiers, executable_tier(found, list.len(history) < kept, local_hit))
                 if local_hit {
                     prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
                 }
@@ -1102,7 +1016,7 @@ fn compile_input(
                     && !runtime.fault_runtime
                     && n_place == None
                     && charge_report == None {
-                    let found = match view cache {
+                    let (take found, take answered) = match view cache {
                         DefaultStore(_, Remotes(release: Some(probe), ..))
                             | PublicationStore(
                                 _,
@@ -1115,7 +1029,13 @@ fn compile_input(
                             standard,
                             plan,
                         ),
-                        _ => None,
+                        _ => (None, None),
+                    }
+                    if let Some(take row) = take answered {
+                        if row.tier == "disk" {
+                            let _ = list.pop(mut tiers)
+                        }
+                        list.push(mut tiers, take row)
                     }
                     if let Some(take image) = take found {
                         restored = Some((
@@ -1140,6 +1060,7 @@ fn compile_input(
                         counts.reachable = Some(check.BuildReach(bodies, declarations))
                     }
                     counts.phases = [("artifact_hit", native.clock_ns() - started)]
+                    note_lookups(mut counts, take tiers, waited)
                     return Accepted(take counts, take binary)
                 }
                 prepared_run.tally(store.workspace, clone(store.cache_rel), b"m")
@@ -1174,12 +1095,29 @@ fn compile_input(
                             started,
                             prepared_run.fingerprint(),
                         ) {
-                            return take hit
+                            return match take hit {
+                                Accepted(take made, take image) => {
+                                    let mut counts = take made
+                                    list.push(mut tiers, build_report.disk("component", 1, 0, ""))
+                                    note_lookups(mut counts, take tiers, waited)
+                                    Accepted(take counts, take image)
+                                },
+                                take other => take other,
+                            }
                         }
+                        let reason = if prepared_run.component_saved(history) {
+                            "changed"
+                        } else {
+                            "absent"
+                        }
+                        list.push(mut tiers, build_report.disk("component", 0, 1, reason))
                     }
                 }
             }
         }
+    }
+    if option.is_some(view storage) && revision != None {
+        list.push(mut ends, ("restore", native.clock_ns()))
     }
     let (take reads, take session) = match begin_check(mut cache, member, part) {
         Some(CheckedRevision(take previous, take resident)) => (take previous, Some(take resident)),
@@ -1273,6 +1211,18 @@ fn compile_input(
         (None, prepared_run.UncheckedRevision)
     }
     native.lap(mut at, mut discover)
+    if revision != None && !checking {
+        let resumed = match view facts {
+            prepared_run.UncheckedRevision => 0u64,
+            _ => 1u64,
+        }
+        let reason = if list.is_empty(history) {
+            "absent"
+        } else {
+            "changed"
+        }
+        list.push(mut tiers, build_report.disk("checks", resumed, 1 - resumed, reason))
+    }
     let mut checkpoint = check.no_checkpoint()
     let mut lowering = native.no_lowering()
     let mut rows: List[check.CachedBody] = []
@@ -1408,7 +1358,39 @@ fn compile_input(
     if let Some(s) = view shell && s.fault_runtime {
         check.private_runtime(mut checked)
     }
-    let checked_at = prepared_run.enter_phase("codegen")
+    list.push(mut ends, ("parse", parsed_at))
+    list.push(mut ends, ("check", prepared_run.enter_phase("codegen")))
+    let mut previous = native.empty_members()
+    let mut held: Map[Bytes, bool] = map.new()
+    let mut received: Map[Bytes, bool] = map.new()
+    let mut lacking = ""
+    let mut fetched = 0u64
+    let mut uploaded = 0u64
+    let mut looked_up = false
+    let mut ours = 0u64
+    let mut traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    let saved_before = !list.is_empty(history)
+    if revision != None {
+        at = native.clock_ns()
+        if let Some(store) = view storage {
+            previous = prepared_run.prior_members(store, history, chosen_rev)
+        }
+        native.lap(mut at, mut discover)
+        if let Some((depot, program)) = view remote {
+            let (
+                take all,
+                take new,
+                take why,
+            ) = receive_members(depot, program, mut previous, mut counts.notes, mut traffic)
+            held = take all
+            received = take new
+            lacking = take why
+            looked_up = traffic.requests > 0
+            native.lap(mut at, mut fetched)
+        }
+        list.push(mut ends, ("load", native.clock_ns()))
+    }
+    drop(take history)
     let foreign = if let Some((_, dir)) = dirs {
         let target = match view native_plan {
             Some(plan) => clone(plan.triple),
@@ -1557,35 +1539,6 @@ fn compile_input(
         report: Emit,
     )
     at = native.clock_ns()
-    let mut previous = if revision != None {
-        if let Some(store) = view storage {
-            prepared_run.prior_members(store, history, chosen_rev)
-        } else {
-            native.empty_members()
-        }
-    } else {
-        native.empty_members()
-    }
-    drop(take history)
-    let mut held: Map[Bytes, bool] = map.new()
-    if let Some((depot, program)) = view remote {
-        let page = self_host.depot_receive(
-            depot,
-            program,
-            scoped fn(fingerprint: Bytes) -> bool {
-                let mut digest: Inline[u32, 8] = [0u32; 8]
-                for i in 0u64 .. 8 {
-                    digest[i] = list.word_le(fingerprint, i * 4)
-                }
-                map.contains(previous.index, digest)
-            },
-            mut counts.notes,
-        )
-        let _ = native.merge_member_page(mut previous, take page)
-        for (digest, _) in previous.index {
-            map.insert(mut held, digest_bytes(digest), true)
-        }
-    }
     let mut code = if revision != None {
         let encoder = code.describe(encode_body_key)
         let decoder = code.describe(decode_body_key)
@@ -1639,10 +1592,34 @@ fn compile_input(
             if report_reach {
                 counts.reachable = Some(check.build_reach(req.module, checked, code.inputs.index))
             }
+            if revision != None && option.is_some(view storage) {
+                ours = native.linked_from(
+                    code,
+                    scoped fn(digest: Inline[u32, 8]) -> bool {
+                        map.contains(received, digest_bytes(digest))
+                    },
+                )
+                let reason = if saved_before {
+                    "changed"
+                } else {
+                    "absent"
+                }
+                list.push(
+                    mut tiers,
+                    build_report.disk(
+                        "members",
+                        int.saturating_sub(counts.reused, ours),
+                        counts.compiled + ours,
+                        reason,
+                    ),
+                )
+            }
             at = native.clock_ns()
+            let linked_at = at
             if let Some((_, identity)) = view revision {
                 if let Some(store) = view storage {
                     let members = prepared_run.member_pages(code)
+                    native.lap(mut at, mut facts_ns)
                     if let Some((depot, program)) = view remote {
                         self_host.depot_publish(
                             depot,
@@ -1652,7 +1629,9 @@ fn compile_input(
                                 map.contains(held, fingerprint)
                             },
                             mut counts.notes,
+                            mut traffic,
                         )
+                        native.lap(mut at, mut uploaded)
                     }
                     let facts = if record {
                         prepared_run.CheckpointRevision(
@@ -1720,17 +1699,23 @@ fn compile_input(
             spans.discover += discover
             spans.facts += facts_ns
             counts.spans = native.span_rows(code.marks, spans)
+            if option.is_some(view remote) {
+                let misses = if looked_up {
+                    Some(counts.compiled)
+                } else {
+                    None
+                }
+                list.push(mut tiers, build_report.remote("members", ours, misses, lacking, traffic))
+                if started != 0 {
+                    list.push(mut counts.spans, ("fetch", fetched))
+                    list.push(mut counts.spans, ("upload", uploaded))
+                }
+            }
+            note_lookups(mut counts, take tiers, waited)
             if let Some(take lock) = take flight {
                 self_host.release_lock(take lock)
             }
-            counts
-                .phases = native.phase_spans(
-                started,
-                parsed_at,
-                checked_at,
-                code.marks,
-                native.clock_ns(),
-            )
+            let saved_at = native.clock_ns()
             if census {
                 counts
                     .frames = match standalone.frame_census(
@@ -1758,6 +1743,15 @@ fn compile_input(
                 }
             }
             counts.passes = native.pass_rows(code.marks, spans)
+            native.walk_ends(mut ends, code.marks)
+            list.push(mut ends, ("link", linked_at))
+            if revision != None {
+                list.push(mut ends, ("save", saved_at))
+            }
+            if census || remarks {
+                list.push(mut ends, ("report", native.clock_ns()))
+            }
+            counts.phases = native.phase_spans(started, ends)
             Accepted(take counts, take image)
         },
         Error(why) => Failed(70, clone(why)),

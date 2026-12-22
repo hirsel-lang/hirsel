@@ -337,6 +337,47 @@ pub fn release_lookup(
     Some(ReleaseLookup(launcher: clone(launcher), request: clone(request)))
 }
 
+pub fn component_pin(shell: Bytes, descriptor: Bytes) -> standalone.Pin {
+    standalone.Pin(
+        target: standalone.shell_target(shell),
+        shell_digest: Some(clone(descriptor)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: standalone.OUTPUT_LIMIT,
+    )
+}
+
+// A walk that interleaved lowering with codegen reports both as one codegen stage.
+fn emit_stages(
+    mut progress: Progress,
+    marks: native.Marks,
+    mut at: u64,
+) -> Result[(), PrepareError] waits {
+    if progress.pid == 0 || marks.encoded < at {
+        return stage(mut progress, "codegen", mut at)
+    }
+    if marks.lowered >= at {
+        phase(mut progress, "lower", at, Some(marks.lowered), None) ?=> prepare_exec
+        at = marks.lowered
+    }
+    phase(mut progress, "codegen", at, Some(marks.encoded), None) ?=> prepare_exec
+    at = marks.encoded
+    stage(mut progress, "link", mut at)
+}
+
+/// Whether an earlier build of this program saved its reusable component.
+pub fn component_saved(rows: List[Revision]) -> bool {
+    std.list.any(
+        rows,
+        scoped fn(row: Revision) -> bool {
+            !list.is_empty(row.component)
+        },
+    )
+}
+
+/// The finished executable another build published, and the tier that answered. A build that may
+/// not ask has neither.
 pub fn lookup_artifact(
     lookup: ReleaseLookup,
     store: self_host.BuildCache,
@@ -344,12 +385,12 @@ pub fn lookup_artifact(
     capture: Bytes,
     standard: Bytes,
     plan: compiler_flags_core.NativePlan,
-) -> Option[Bytes] waits {
+) -> (Option[Bytes], Option[build_report.Tier]) waits {
     let launcher = view lookup.launcher
     let request = view lookup.request
     let commands = table.table()
     if offline(launcher) || compiler_flags_core.local_release(commands, request) {
-        return None
+        return (None, None)
     }
     let Ok(
         build,
@@ -359,10 +400,10 @@ pub fn lookup_artifact(
         check.ENTRY_CHARGE,
         host_triple(),
     ) else {
-        return None
+        return (None, None)
     }
     let Ok(pin) = remote_pin(0) else {
-        return None
+        return (None, None)
     }
     let limit = packed.assemble_dedicated.BUILD_LIMIT
     let (
@@ -387,9 +428,10 @@ pub fn lookup_artifact(
         key,
     ) && compiler_flags_core.executable_header(plan.triple, image) {
         prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
-        return Some(take image)
+        return (Some(take image), Some(build_report.disk("executable", 1, 0, "")))
     }
     let submit = offload(launcher)
+    let mut traffic = build_report.Traffic(requests: 0, received: None, sent: None)
     let image = compiler_flags_core.default_release(
         commands,
         request,
@@ -402,6 +444,7 @@ pub fn lookup_artifact(
         submit,
         check.portable_release,
         scoped fn(payload: Bytes) -> Result[(u8, bool, Bytes, Bytes), ExecError] waits {
+            traffic.requests += 1
             remote_call(
                 launcher,
                 if submit {
@@ -413,9 +456,15 @@ pub fn lookup_artifact(
                 payload,
             )
         },
-    )?
+    )
+    if traffic.requests == 0 {
+        return (None, None)
+    }
+    let Some(take image) = take image else {
+        return (None, Some(build_report.remote("executable", 0, Some(1), "unanswered", traffic)))
+    }
     let _ = self_host.cache_store(store, scope, key, image)
-    Some(take image)
+    (Some(take image), Some(build_report.remote("executable", 1, Some(0), "", traffic)))
 }
 
 pub opaque type RemoteArtifact {

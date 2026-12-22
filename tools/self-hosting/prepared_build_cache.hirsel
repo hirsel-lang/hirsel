@@ -1229,6 +1229,7 @@ type DepotSession {
     line: Option[prepared_run.Line],
     until: u64,
     failure: Option[String],
+    traffic: build_report.Traffic,
 }
 
 const KEPT_DEPOTS: String = "packs/depots"
@@ -1413,7 +1414,27 @@ fn depot_session(depot: Depot, seconds: Option[u64]) -> DepotSession {
         Some(n) => int.saturating_add(host.mono_ns(depot.network.clock), n * 1000000000),
         None => 18446744073709551615u64,
     }
-    DepotSession(line: None, until, failure: None)
+    let traffic = build_report.Traffic(requests: 0, received: Some(0), sent: Some(0))
+    DepotSession(line: None, until, failure: None, traffic)
+}
+
+fn count_moved(mut total: Option[u64], n: u64) {
+    if let Some(before) = total {
+        total = Some(before + n)
+    }
+}
+
+fn count_traffic(mut total: build_report.Traffic, more: build_report.Traffic) {
+    total.requests += more.requests
+    count_moved(mut total.received, option.unwrap_or(more.received, 0))
+    count_moved(mut total.sent, option.unwrap_or(more.sent, 0))
+}
+
+fn asked_bytes(want: depot_cache.Ask) -> u64 {
+    match view want.body {
+        Some(data) => list.len(data),
+        None => 0,
+    }
 }
 
 fn depot_answer(
@@ -1424,6 +1445,8 @@ fn depot_answer(
     let settings = view depot.remote.settings
     let at = match view settings.endpoint {
         Directory(path) => {
+            session.traffic.requests += 1
+            count_moved(mut session.traffic.sent, asked_bytes(want))
             let opened = match prepared_run.readonly_dir(path) {
                 Ok((dir, _, _)) => Some(dir),
                 Error(NotFound) => None,
@@ -1481,6 +1504,8 @@ fn depot_answer(
                 session.until,
             )?,
         }
+        session.traffic.requests += 1
+        count_moved(mut session.traffic.sent, asked_bytes(want))
         let mut got = depot_cache.reading()
         let sent = prepared_run.converse(
             mut line,
@@ -1520,7 +1545,8 @@ fn depot_ask(
 ) -> Result[depot_cache.Answer, String] waits {
     let answer = depot_answer(depot, mut session, want)
     match view answer {
-        Ok(Answer(status, ..)) => {
+        Ok(Answer(status, body, ..)) => {
+            count_moved(mut session.traffic.received, list.len(body))
             if option.is_none(want.body)
                 && option.is_none(session.failure)
                 && (status == 401 || status == 403 || status == 407) {
@@ -1547,23 +1573,25 @@ fn end_depot(mut session: DepotSession) waits {
 }
 
 /// The members a trusted builder published for `program`, without those `have` accepts, as a
-/// page `native.merge_member_page` reads. A failed read is a line in `notes`, never an error.
+/// page `native.merge_member_page` reads, and why the remote may lack the others. A failed read
+/// is a line in `notes`, never an error.
 pub fn depot_receive(
     depot: Depot,
     program: depot_cache.Program,
     have: scoped fn(Bytes) -> bool,
     mut notes: String,
-) -> Bytes waits {
+    mut traffic: build_report.Traffic,
+) -> (Bytes, String) waits {
     let mut page: Bytes = []
     if list.is_empty(depot.remote.settings.trusted) {
-        return take page
+        return (take page, "untrusted")
     }
     if depot_paused(depot) {
         string.push(
             mut notes,
             "hirsel: remote cache paused after a failed request; continuing locally\n",
         )
-        return take page
+        return (take page, "paused")
     }
     let mut session = depot_session(depot, None)
     let found = depot_cache.receive(
@@ -1575,7 +1603,10 @@ pub fn depot_receive(
         },
     )
     end_depot(mut session)
+    count_traffic(mut traffic, session.traffic)
+    let mut reason = "absent"
     if let Some(why) = view session.failure {
+        reason = "unavailable"
         string.push(mut notes, "hirsel: remote cache unavailable (\(why)); continuing locally\n")
     }
     if let Ok(members) = view found {
@@ -1585,7 +1616,7 @@ pub fn depot_receive(
             list.append(mut page, part.data)
         }
     }
-    take page
+    (take page, take reason)
 }
 
 /// Publishes the members this build made, for a user with a signing key. `held` accepts those
@@ -1596,6 +1627,7 @@ pub fn depot_publish(
     pages: List[Bytes],
     held: scoped fn(Bytes) -> bool,
     mut notes: String,
+    mut traffic: build_report.Traffic,
 ) waits {
     let Some(signer) = view depot.signer else {
         return
@@ -1653,6 +1685,7 @@ pub fn depot_publish(
         },
     )
     end_depot(mut session)
+    count_traffic(mut traffic, session.traffic)
     if let Some(take file) = take lock {
         release_lock(take file)
     }

@@ -1323,10 +1323,24 @@ objects they require. A missing or invalid record is a miss.
 ### Build reports
 
 `hirsel build --report-phases` reports how long a native build spent in each phase, in
-monotonic nanoseconds and in this order: `parse`, `check`, `lower`, `codegen` (native
-selection and encoding together, which parallel workers interleave) and `link`. A phase
-the build could not measure is left out: the build's clock is unbound, or the
-build interleaved lowering with codegen.
+monotonic nanoseconds and in this order:
+
+| Phase | The time spent |
+| --- | --- |
+| `restore` | Waiting for another build of the same program, then looking for a finished executable or component. |
+| `parse` | Reading and parsing the sources. |
+| `check` | Checking them, with the read of the saved revision. |
+| `load` | Reading compiled members from the disk cache and then from the remote cache. |
+| `lower` | Lowering. |
+| `codegen` | Native selection and encoding together, which parallel workers interleave. |
+| `lower_codegen` | Both of the above, for a build that interleaved them. `--report-frames`, `--prof-markers` and one-worker builds do. |
+| `link` | Placement and the finished image. |
+| `save` | Saving the revision, with any upload to the remote cache. |
+| `report` | Making the frame census and the debug file. |
+
+A phase the build did not enter, or could not measure because its clock is unbound, is left
+out. A build that restored its executable reports the single phase `artifact_hit`. One that
+replayed its saved component parses nothing.
 
 The same flag reports the work inside those phases, in monotonic nanoseconds: `probe`
 (planning known call results, or replaying the saved plan), `discover` (reading the saved
@@ -1334,17 +1348,40 @@ revision and matching its proofs), `lower`, `compile` (native selection and enco
 `layout` (runtime members, reference checks and placement) and `facts` (fingerprints,
 proofs and the saved revision, which only a later build uses). Work is summed over
 parallel workers, so it can exceed the elapsed time, and coordination between workers is
-not attributed. A build that restored its executable, or that did not measure `codegen`,
-reports no work. A build that compiles both the whole program and its reusable component
-counts the second compile as `facts`.
+not attributed. A `lower_codegen` build that keeps its bodies for a report does not time
+these. A build that compiles both the whole program and its reusable component
+counts the second compile as `facts`. Three more rows are elapsed time: `wait` (for another
+build of the same program), `fetch` (reading the remote cache) and `upload` (writing it).
+
+It also reports what each cache tier answered, as `cache NAME TIER KEY=N ...` lines and
+`result.cache`. The caches are the finished `executable`, the reusable `component`, the saved
+`checks` and the compiled `members`. The tiers are `disk` and `remote`; `hirsel build` keeps no
+cache in memory between requests. A row has its `hits` and `misses`, and a remote row its
+`requests` with the bytes `received` and `sent`. A member the remote supplied is a `disk` miss
+and a `remote` hit, and `reused` counts it. A `disk` row of `members` misses what the build
+compiled or received. A tier the build did not reach has no row, so a build that restored its
+executable from disk shows no remote row. `reason` says why a tier missed:
+
+| Reason | Meaning |
+| --- | --- |
+| `absent` | It holds no record. |
+| `changed` | It holds a record of this program, but not for these inputs. |
+| `stale` | The executable it holds was made with different inputs. |
+| `unreadable` | The record is there and its contents are damaged or gone. |
+| `uncacheable` | Builds with these options are never restored whole. |
+| `paused` | An earlier request failed, so this build did not ask. |
+| `unavailable` | A request to the remote failed. |
+| `unanswered` | The remote build service gave no executable. |
+| `untrusted` | No builder is trusted, so this build only uploads. |
 
 `hirsel build --report-frames` reports each
 linked x86-64 function's static frame, the bytes its prologue reserves below the saved
 frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns`,
 `work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. `--report-phases` also
 prints `count NAME N` lines: the `reachable` bodies linked, the checked `definitions` and
-how many were `rechecked`, and the bodies `compiled` and `reused`. JSON always carries
-these counts, as `result.reachable.bodies`, `result.checked_definitions`,
+how many were `rechecked`, and the bodies `compiled` and `reused`. A build that restored its
+executable checked nothing, so it prints no `definitions` and its JSON value is null. JSON
+always carries these counts, as `result.reachable.bodies`, `result.checked_definitions`,
 `result.rechecked`, `result.native.compiled` and `result.native.reused`. With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes"}`. Neither
@@ -1353,7 +1390,7 @@ report changes the executable: a build with them writes the same bytes as one wi
 `--report-phases` also reports what each optimization pass did, as `pass NAME KEY=N ...` lines
 and `result.passes`: the bodies it visited and `changed`, the instructions before and after,
 the `code_bytes` emitted, the bodies where it reached its `limited` budget, and its time. A
-number the pass does not measure is left out of the line and is null in JSON.
+number the pass or tier does not measure is left out of the line and is null in JSON.
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
 (see [profiling](profiling.md)). It changes the build identity and is not built remotely.
