@@ -1,6 +1,8 @@
+#define OPENSSL_SUPPRESS_DEPRECATED
 #include "tls_tickets.h"
 #include <arpa/inet.h>
 #include <assert.h>
+#include <openssl/ec.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <stdlib.h>
@@ -83,12 +85,58 @@ static void connect_case(SSL_CTX *ctx, int port) {
     close(fd);
 }
 
+static EC_KEY *ec_key(const char *path) {
+    BIO *in = BIO_new_file(path, "rb");
+    EVP_PKEY *key = d2i_PrivateKey_bio(in, NULL);
+    assert(key);
+    EC_KEY *ec = EVP_PKEY_get1_EC_KEY(key);
+    assert(ec);
+    EVP_PKEY_free(key);
+    BIO_free(in);
+    return ec;
+}
+
+// A forged identity holds the leaf's public key and signs with another.
+static void present(SSL_CTX *ctx, int port, int forged) {
+    EC_KEY *ec = ec_key("server/beta.p8"), *other = ec_key("server/alpha.p8");
+    if (forged) assert(EC_KEY_set_private_key(ec, EC_KEY_get0_private_key(other)));
+    EVP_PKEY *key = EVP_PKEY_new();
+    assert(key && EVP_PKEY_set1_EC_KEY(key, ec));
+    assert(SSL_CTX_use_certificate_file(ctx, "server/client-singleton.der", SSL_FILETYPE_ASN1) == 1);
+    assert(SSL_CTX_use_PrivateKey(ctx, key) == 1 && SSL_CTX_set1_groups_list(ctx, "X25519"));
+    struct sockaddr_in addr = {.sin_family=AF_INET, .sin_addr.s_addr=htonl(INADDR_LOOPBACK), .sin_port=htons(port)};
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0 && !connect(fd, (void *)&addr, sizeof addr));
+    SSL *s = SSL_new(ctx);
+    assert(s && SSL_set_fd(s, fd) && SSL_set_tlsext_host_name(s, "alpha.test"));
+    assert(SSL_set1_host(s, "alpha.test") && !SSL_set_alpn_protos(s, (const unsigned char *)"\010http/1.1", 9));
+    assert(SSL_connect(s) == 1);
+    char buf[8];
+    if (forged) {
+        assert(SSL_read(s, buf, sizeof buf) <= 0);
+        assert(ERR_GET_REASON(ERR_peek_error()) == SSL_AD_REASON_OFFSET + SSL_AD_DECRYPT_ERROR);
+    } else {
+        assert(SSL_write(s, "ping", 4) == 4);
+        assert(SSL_read(s, buf, sizeof buf) == 5 && !memcmp(buf, "reply", 5));
+    }
+    SSL_free(s);
+    close(fd);
+    EVP_PKEY_free(key);
+    EC_KEY_free(ec);
+    EC_KEY_free(other);
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     SSL_CTX *ctx = SSL_CTX_new(TLS_client_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION));
     assert(SSL_CTX_load_verify_locations(ctx, "server/ca.pem", NULL));
     SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, NULL);
+    if (argc == 3) {
+        present(ctx, atoi(argv[1]), !strcmp(argv[2], "forged"));
+        SSL_CTX_free(ctx);
+        return 0;
+    }
     SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
     SSL_CTX_sess_set_new_cb(ctx, ticket);
     for (int i = 0; i < TICKET_GROUPS * PUBLIC_SUITES; i++) {

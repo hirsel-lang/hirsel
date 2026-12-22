@@ -401,6 +401,7 @@ pointers. TLS keys are borrowed Secret designations.
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
 | 224 | 3 | accept | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out | TLS socket | selection |
 | 224 | 4 | accept_with_tickets | hello, chain*, key, alpn*, until, clock, deadline, 0, receipt-out, keys* | TLS socket | selection |
+| 224 | 5 | accept_verified | hello, chain*, key, alpn*, until, clock, deadline, profile, receipt-out, net, roots*, identity, name*, peer-out[4] | TLS socket | selection |
 | 232 | 0 | mldsa65.verify | key*, msg*, sig* | 1 valid, 0 invalid | 0 |
 | 233 | 8 / 9 | stdout / stderr terminal query | 0 | terminal word | 0 |
 | 234 | 0 | ML-KEM-768 KeyGen | seed* (64), ek_out* (1184), dk_out* (2400) | 1 on success | 0 |
@@ -858,14 +859,28 @@ roots come from `/etc/ssl/certs/ca-certificates.crt` on Linux and
 that path. An empty or unreadable value supplies no roots, so the
 handshake fails with UnknownIssuer. A presenting client must receive a
 CertificateRequest.
+
+`accept_verified` requires a client certificate. Identity 0 takes the
+leaf's only DNS or IP name and identity 1 requires `name`. The Net must
+grant `TlsServerClientAuth` for the listener's local port, the exact root
+bundle and the certified name. An ungranted port or bundle returns Denied,
+empty roots return MissingTrustRoots, and an invalid expected name returns
+InvalidServerName. The client then receives `internal_error`. The chain is
+checked before the name, and the name before the grant. A refused client
+receives `certificate_required`, `unknown_ca`, `bad_certificate`,
+`certificate_unknown`, `access_denied` or `decrypt_error`. The peer words
+hold the leaf's SHA-256 only on success. This mode takes live sockets and
+live Net only.
+
 On served Net, internal op 6 with nonzero word 5 exposes Present (tag 30).
 Word 5 is the byte count of field 4, a sequence of little-endian u32
 lengths followed by each DER certificate. Neither key material nor the
 key designation crosses the port.
 
 The capability symbols are `hirsel_core_tls_connect_live`,
-`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_server` and
-`hirsel_core_tls_accept_with_tickets` (op 224 mode 4).
+`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_server`,
+`hirsel_core_tls_accept_with_tickets` (op 224 mode 4) and
+`hirsel_core_tls_accept_verified_v2` (op 224 mode 5).
 All modes use the existing host_io slot.
 
 ## SharedReceive on Direct

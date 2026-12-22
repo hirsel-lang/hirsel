@@ -545,6 +545,151 @@ static void check_signatures(Word ctx) {
     assert(!unlink("signature-ca.pem"));
 }
 
+// tls.accept_verified. The rule covers beta.test and 192.0.2.7 under
+// server/client-ca.pem. Names and digests come from the fixtures.
+enum { WHOLE, ADDRESS_ONLY, OTHER_PORT, PROVIDED };
+enum { DIRECT, NONE, OPENSSL, FORGED };
+static const struct Verified {
+    char *leaf, *expected, *bundle;
+    int net, peer;
+    Word error, alert, digest;
+} verified[] = {
+    {"client-singleton", 0, "client-ca", WHOLE, DIRECT, 0, 0, UINT64_C(0x9334df7ace134b7a)},
+    {"client-multi", "BETA.test.", "client-ca", WHOLE, DIRECT, 0, 0, UINT64_C(0x0d8f3e96fb5d5ebd)},
+    {"client-reordered", "beta.test", "client-ca", WHOLE, DIRECT, 0, 0, UINT64_C(0xe161eccf7600e660)},
+    {"client-reordered", "192.0.2.7", "client-ca", ADDRESS_ONLY, DIRECT, 0, 0, UINT64_C(0xe161eccf7600e660)},
+    {"client-singleton", 0, "client-ca", WHOLE, OPENSSL, 0, 0, UINT64_C(0x9334df7ace134b7a)},
+    {"client-singleton", 0, "client-ca", WHOLE, FORGED, TLS(4<<8), 51, 0},
+    {0, 0, "client-ca", WHOLE, NONE, TLS(5<<8), 116, 0},
+    {"alpha", "alpha.test", "client-ca", WHOLE, DIRECT, TLS(0), 48, 0},
+    {"client-server-eku", 0, "client-ca", WHOLE, DIRECT, TLS(4<<8), 42, 0},
+    {"client-invalid-ip", "beta.test", "client-ca", WHOLE, DIRECT, TLS(4<<8), 42, 0},
+    {"client-multi", 0, "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-multi", "alpha.test", "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-duplicate", "beta.test", "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-dns-ip", "192.0.2.7", "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-wildcard", "beta.test", "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-cn", 0, "client-ca", WHOLE, DIRECT, TLS(1<<8), 49, 0},
+    {"client-singleton", 0, "client-ca", ADDRESS_ONLY, DIRECT, TLS(1<<8), 49, 0},
+    {"client-singleton", 0, "client-ca", OTHER_PORT, DIRECT, 1, 80, 0},
+    {"client-singleton", 0, "client-ca", PROVIDED, DIRECT, 1, 80, 0},
+    {"client-singleton", 0, "ca", WHOLE, DIRECT, 1, 80, 0},
+    {"client-singleton", 0, 0, WHOLE, DIRECT, TLS(3), 80, 0},
+    {"client-singleton", "*.test", "client-ca", WHOLE, DIRECT, TLS(1), 80, 0}
+}, *want;
+static Word client_nets[4];
+static unsigned char client_pin[] = {0xf7,0x0b,0xdc,0x5e,0xe7,0x34,0xda,0xc1,0xc0,0xe1,0x84,0xf5,0xaf,0x5a,0xcb,0xe1,
+                                     0xc2,0x19,0x37,0xe7,0x82,0x55,0x69,0xea,0x8c,0x72,0x42,0xfe,0x41,0x58,0xb9,0xf8};
+
+static uint8_t verify(Word ctx, Word *result, Word *arg) {
+    char pem[4096], leaf[4096], doc[4096], path[64];
+    Address a = hirsel_core_host_accept(ctx, *arg, 0,0,0,0);
+    assert(!a.status && !a.error);
+    Word hello[] = {a.value, 0,0,0};
+    Word h = ok(hirsel_core_host_io(ctx, 224, 0, hello, 0, 0));
+    Buffer cert = file("server/alpha.der", leaf), *certs[] = {&cert}, own = {certs, 1, 0};
+    Buffer http = text("http/1.1"), *items[] = {&http}, list = {items, 1, 0}, bundle = {0};
+    if (want->bundle) {
+        snprintf(path, sizeof path, "server/%s.pem", want->bundle);
+        bundle = file(path, pem);
+    }
+    Buffer name = text(want->expected ? want->expected : "");
+    Word key = seal(ctx, file("server/alpha.p8", doc), "tls_serve");
+    Word req[] = {h, (Word)&own, key, (Word)&list, 0,0,0, 0x100, 99, client_nets[want->net], (Word)&bundle,
+                  want->expected != NULL, (Word)&name, 99,99,99,99};
+    Outcome r = hirsel_core_host_io(ctx, 224, 0, req, 5, 0);
+    hirsel_core_secret_drop(ctx, key);
+    Buffer b;
+    Word view[] = {h, (Word)&b};
+    assert(hirsel_core_host_io(ctx, 224, 0, view, 1, 0).error == 1);
+    if (r.error != want->error) fprintf(stderr, "%s %s: error=%lx\n", want->leaf, want->expected, r.error);
+    assert(!r.status && r.error == want->error && req[13] == want->digest);
+    if (r.error) {
+        assert(!r.value && !r.written && !req[8] && !req[14] && !req[15] && !req[16]);
+        assert(hirsel_core_net_split(ctx, a.value, 0).error == 1);
+    } else {
+        assert(r.value == a.value && r.written == 1 && req[8] == receipt(0x100, 2));
+        Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+        receive(ctx, ok(halves), "ping");
+        send_text(ctx, halves.written, "reply");
+        hirsel_core_socket_drop(ctx, halves.written);
+        hirsel_core_socket_drop(ctx, halves.value);
+    }
+    *result = 1;
+    return 0;
+}
+
+static void present(Word ctx, uint16_t port) {
+    char leaf[4096], doc[4096], path[64];
+    Buffer cert = {0}, *certs[] = {&cert}, own = {certs, 1, 0};
+    Word key = 0;
+    if (want->leaf) {
+        snprintf(path, sizeof path, "server/%s.der", want->leaf);
+        cert = file(path, leaf);
+        key = seal(ctx, file(strcmp(want->leaf, "alpha") ? "server/beta.p8" : "server/alpha.p8", doc),
+                   "mtls_client_id(alpha.test)");
+    }
+    Buffer name = text("alpha.test"), http = text("http/1.1"), *items[] = {&http}, list = {items, 1, 0};
+    Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
+    Word req[] = {socket, (Word)&name, 1, (Word)&roots, (Word)&list, 0,0,0, 0x100, 0,0,0,0,0, (Word)&own, key};
+    Outcome r = hirsel_core_host_io(ctx, 220, 2, req, key != 0, 0);
+    if (key) hirsel_core_secret_drop(ctx, key);
+    if (want->alert == 80) {
+        assert(r.error == TLS(4 | 80<<8));
+        return;
+    }
+    Outcome halves = hirsel_core_net_split(ctx, ok(r), 0);
+    if (want->alert) {
+        char data[8];
+        Buffer b = {data, 0, sizeof data};
+        r = hirsel_core_host_recv_bounded(ctx, ok(halves), &b, 8, 0,0,0,0);
+        if (r.error != TLS(4 | want->alert<<8)) fprintf(stderr, "%s: alert=%lx\n", want->leaf, r.error);
+        assert(r.error == TLS(4 | want->alert<<8) && !b.len);
+    } else {
+        send_text(ctx, halves.written, "ping");
+        receive(ctx, ok(halves), "reply");
+    }
+    hirsel_core_socket_drop(ctx, halves.written);
+    hirsel_core_socket_drop(ctx, halves.value);
+}
+
+static Word narrow_client(Word ctx, char *pattern, Word low, Word high) {
+    Buffer names = text(pattern), digest = {client_pin, sizeof client_pin, 0};
+    Word row[15] = {4, (Word)&names, low, high, (Word)&digest};
+    Buffer rules = {row, 1, 0};
+    return ok(hirsel_core_host_io(ctx, 24, 2, &rules, 0, 0));
+}
+
+static void check_verified(Word ctx, Word listener, uint16_t port) {
+    Value v = {8,8,8,0};
+    client_nets[WHOLE] = 2;
+    client_nets[ADDRESS_ONLY] = narrow_client(ctx, "192.0.2.7", port, port);
+    client_nets[OTHER_PORT] = narrow_client(ctx, "*", 1, 1);
+    client_nets[PROVIDED] = ok(hirsel_core_provide_net(ctx, 128, 0));
+    for (size_t i = 0; i < sizeof verified / sizeof *verified; i++) {
+        want = &verified[i];
+        Spawn s = hirsel_core_spawn(ctx, 10, 262144, &listener, verify, (Layout){v,v}, 0);
+        assert(!s.status && s.task);
+        pid_t pid = 0;
+        if (want->peer < OPENSSL) present(ctx, port);
+        else {
+            pid = fork();
+            assert(pid >= 0);
+            if (!pid) {
+                char text[8];
+                snprintf(text, sizeof text, "%u", port);
+                execl("./tls_ticket_peer", "./tls_ticket_peer", text, want->peer == FORGED ? "forged" : "honest", (char *)NULL);
+                _exit(127);
+            }
+        }
+        Word done = 0;
+        Join j = hirsel_core_join(ctx, s.task, &done, 0);
+        assert(!j.status && !j.kind && !j.causes && done);
+        int status;
+        if (pid) assert(waitpid(pid, &status, 0) == pid && status == 0);
+    }
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     check_bindings(ctx, cfg);
@@ -577,6 +722,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         char *args[] = {"./tls_request", (char *)public_suites[i % PUBLIC_SUITES], public_groups[i / PUBLIC_SUITES].name, NULL};
         openssl_peer(ctx, PRESENT, public_groups[i / PUBLIC_SUITES].id, args);
     }
+    check_verified(ctx, a.value, a.port);
     check_signatures(ctx);
     check_legacy(ctx);
     scenario = WRONG_SCOPE;
@@ -645,15 +791,17 @@ static void bad_bindings(Word *input, View *names, Binding *rows) {
 
 int main(void) {
     check_aes_dispatch();
-    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[4][11] = {
+    Word grants[] = {9,0, 11,0, 1,0, 11,0, 3,0, 11,0, 11,0, 11,0}, rules[5][11] = {
         {0,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {1,0,0x7f000001,32 | (1UL<<16) | (65535UL<<32)},
         {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,1},
-        {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,0}
+        {2,0,0,(1UL<<16) | (65535UL<<32),(Word)"*.test",6,0},
+        {8,0,0,(1UL<<16) | (65535UL<<32),(Word)"beta.test,192.0.2.7",19,1}
     };
     unsigned char pin[] = {0x92,0x4e,0xd5,0x61,0x7f,0x2b,0x56,0x74,0x9a,0x7b,0x1f,0x21,0x74,0xd9,0x51,0x09,
                            0xb7,0xd9,0xbd,0xde,0xa1,0x71,0x12,0x05,0x55,0x71,0xe7,0x14,0xf6,0xdc,0x7b,0x4e};
     memcpy((char *)rules[2]+49, pin, sizeof pin);
+    memcpy((char *)rules[4]+49, client_pin, sizeof client_pin);
     View names[] = {VIEW("tasks"), VIEW("server"), VIEW("net"), VIEW("bearer"),
                     VIEW("rng"), VIEW("mac"), VIEW("signer"), VIEW("root")};
     Binding rows[] = {
@@ -671,10 +819,10 @@ int main(void) {
     fixture("mac.key", mac, sizeof mac);
     fixture("signer.key", signer, sizeof signer);
     Word input[40] = {4194304, [5]=(1 << 9) | (1 << 1) | (1 << 3),
-                      [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=4,
+                      [7]=(Word)grants, [8]=sizeof names / sizeof *names, [9]=(Word)rules, [10]=5,
                       [16]=(Word)rows, [17]=SECRET_COUNT};
     bad_bindings(input, names, rows);
     assert(!hirsel_core_os_run(input, (Word)names, exercise));
     assert(!unlink("bearer.key") && !unlink("mac.key") && !unlink("signer.key"));
-    puts("Direct TLS client, Hello views, server, profiles, plaintext, ordered file secrets, refusals and drop passed");
+    puts("Direct TLS client, Hello views, server, client certificates, profiles, plaintext, ordered file secrets, refusals and drop passed");
 }
