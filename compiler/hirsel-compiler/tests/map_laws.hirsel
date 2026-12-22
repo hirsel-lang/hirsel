@@ -612,7 +612,6 @@ fn map_memory_charging_and_noalloc_paths_match_contract() -> Result[(), ()] {
     ) else {
         fail("remove lowering failed")
     }
-    assert(calls_runtime(bs_rem[0], "move_bytes"))
     assert(!calls_runtime(bs_rem[0], "map_alloc"))
     assert(!calls_runtime(bs_rem[0], "list_new"))
     assert(!calls_runtime(bs_rem[0], "list_reserve"))
@@ -875,6 +874,149 @@ fn removed_slots_count_until_at_least_half_the_map_can_be_reclaimed() -> Result[
         #|
     assert(rn_gave(code, 42, ""))
     Ok(())
+}
+
+// An ordered list of keys and values is the reference. Hints from `map.update`
+// outlive removals and compactions, and clones and reserves see vacant rows.
+@test
+fn interleaved_map_removals_match_an_ordered_list() {
+    let code =
+        #|fn key(i: u64) -> u64 { i }
+        #|fn next(mut seed: u64, n: u64) -> u64 {
+        #|    seed = (seed * 1103515245 + 12345) % 2147483648
+        #|    seed / 65536 % n
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut m: Map[u64, u64] = map.new()
+        #|    let mut ids: List[u64] = list.new()
+        #|    let mut vals: List[u64] = list.new()
+        #|    let mut seed = 7u64
+        #|    for n in 0u64 .. 240 {
+        #|        let id = next(mut seed, 14)
+        #|        let op = next(mut seed, 8)
+        #|        let removals = if n / 30 % 2 == 0 { 2u64 } else { 5 }
+        #|        let size = list.len(ids)
+        #|        let mut at = size
+        #|        for j in 0u64 .. size { if ids[j] == id { at = j } }
+        #|        if op < removals {
+        #|            let gone = map.remove(mut m, key(id))
+        #|            if at == size {
+        #|                if gone != None { return 1 }
+        #|            } else {
+        #|                if gone != Some(vals[at]) { return 2 }
+        #|                for j in at + 1 .. size {
+        #|                    ids[j - 1] = ids[j]
+        #|                    vals[j - 1] = vals[j]
+        #|                }
+        #|                let _ = list.pop(mut ids)
+        #|                let _ = list.pop(mut vals)
+        #|            }
+        #|        } else if op < 7 {
+        #|            map.insert(mut m, key(id), n)
+        #|            if at == size {
+        #|                list.push(mut ids, id)
+        #|                list.push(mut vals, n)
+        #|            } else { vals[at] = n }
+        #|        } else {
+        #|            m = clone(m)
+        #|            map.reserve(mut m, 2)
+        #|        }
+        #|        let other = next(mut seed, 14)
+        #|        let mut held = false
+        #|        for j in 0u64 .. list.len(ids) {
+        #|            if ids[j] == other {
+        #|                held = true
+        #|                vals[j] += 1000
+        #|            }
+        #|        }
+        #|        let found = map.update(mut m, key(other), fn(mut v: u64) -> u64 { v += 1000; v })
+        #|        if option.is_some(found) != held { return 3 }
+        #|        if map.len(m) != list.len(ids) { return 4 }
+        #|        let mut j = 0u64
+        #|        for (k, v) in m {
+        #|            if k != key(ids[j]) || v != vals[j] { return 5 }
+        #|            j += 1
+        #|        }
+        #|        if j != list.len(ids) { return 6 }
+        #|    }
+        #|    42
+        #|}
+        #|
+    let words = swap(
+        swap(code, "Map[u64, u64]", "Map[String, u64]"),
+        "fn key(i: u64) -> u64 { i }",
+        "fn key(i: u64) -> String { let mut s = string.from(\"k\")\n for _ in 0u64 .. i { string.push(mut s, \"x\") }\n s }",
+    )
+    for program in [code, words] {
+        let ran = rn_run(program)
+        assert(ran.result == Some([42]) && ran.leaked == 0)
+    }
+}
+
+@test
+fn removed_entries_drop_at_once_and_vacant_rows_never_drop_again() {
+    let body =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut m: Map[String, Note] = map.new()
+        #|    for tag in ["a", "b", "c", "d", "e"] { map.insert(mut m, string.from(tag), note(out, tag)) }
+        #|    let _ = map.remove(mut m, "b")
+        #|    mark(out, "1")
+        #|    let _ = map.remove(mut m, "a")
+        #|    let _ = map.remove(mut m, "c")
+        #|    mark(out, "2")
+        #|    map.insert(mut m, string.from("b"), note(out, "B"))
+        #|    let _ = map.remove(mut m, "d")
+        #|    map.insert(mut m, string.from("f"), note(out, "F"))
+        #|    mark(out, "3")
+        #|    for take (k, v) in m {
+        #|        mark(out, k)
+        #|        drop(take v)
+        #|        mark(out, "!")
+        #|        break
+        #|    }
+        #|    42
+        #|}
+        #|
+    let code = "\(rn_note())\(body)"
+    assert(rn_gave(code, 42, "b1ac2d3ee!BF"))
+    assert(rn_gave(swap(code, "break", "continue"), 42, "b1ac2d3ee!bB!fF!"))
+    let failed = rn_run(swap(code, "mark(out, \"3\")", "assert(false)"))
+    assert(failed.result == None && failed.out == "b1ac2deBF" && failed.leaked == 0)
+}
+
+// The interpreter's step budget is the oracle: each program needs a few hundred
+// steps an operation, while work linear in the map's rows or slots would need
+// several times the whole budget.
+@test
+fn map_removal_does_no_work_in_the_size_of_the_map() {
+    let drain =
+        #|fn main() -> i64 {
+        #|    let mut m: Map[u64, u64] = map.new()
+        #|    for i in 0u64 .. 1500 { map.insert(mut m, i, i) }
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. 1500 { sum += option.unwrap(map.remove(mut m, i)) }
+        #|    if sum == 1124250 && map.is_empty(m) { 42 } else { 1 }
+        #|}
+        #|
+    let sparse =
+        #|fn main() -> i64 {
+        #|    let mut m: Map[u64, u64] = map.new()
+        #|    map.reserve(mut m, 20000)
+        #|    for i in 0u64 .. 1000 {
+        #|        map.insert(mut m, i, i)
+        #|        if map.remove(mut m, i) != Some(i) { return 1 }
+        #|    }
+        #|    42
+        #|}
+        #|
+    for program in [
+        swap(drain, "map.remove(mut m, i)", "map.remove(mut m, 1499 - i)"),
+        drain,
+        sparse,
+    ] {
+        let ran = rn_run(program)
+        assert(ran.result == Some([42]) && ran.leaked == 0)
+    }
 }
 
 @test
