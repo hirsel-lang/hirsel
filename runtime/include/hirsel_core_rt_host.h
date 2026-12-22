@@ -154,13 +154,12 @@ HirselCoreHostOutcome hirsel_core_compiler_evaluate(HirselCoreContext *, uint64_
 HirselCoreHostOutcome hirsel_core_compiler_read_source(HirselCoreContext *, uint64_t compiler,
     const HirselCoreView *content, const HirselCoreView *path, uint64_t limit,
     HirselCoreBuffer *output, uint64_t site);
-/* Places (CAP-5, CAP-7): the request is borrowed, the answer's payload goes to the
-   empty output carrier and the value is the answer's tag. */
-HirselCoreHostOutcome hirsel_core_child_call(HirselCoreContext *, uint64_t child_call,
-    const HirselCoreView *birth, uint32_t start, const HirselCoreView *input, uint32_t timeout_ms,
+/* One typed call through a reference bound to a namespace generation, birth and entry.
+   `start` 0 needs a running Place and 1 may wake it. The input is borrowed, the reply goes
+   to the empty output carrier and the value is the call status. */
+HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t ref,
+    const HirselCoreView *input, uint32_t start, uint32_t timeout_ms,
     HirselCoreBuffer *output, uint64_t site);
-HirselCoreHostOutcome hirsel_core_hub_call(HirselCoreContext *, uint64_t hub,
-    const HirselCoreView *input, uint32_t timeout_ms, HirselCoreBuffer *output, uint64_t site);
 /* HC-6 places.wire: open a same-host link (the output takes the link and its peer), then
    send or receive one protocol frame on it. */
 HirselCoreHostOutcome hirsel_core_place_link_open(HirselCoreContext *, uint64_t places,
@@ -179,7 +178,9 @@ HirselCoreHostOutcome hirsel_core_place_link_accept(HirselCoreContext *, uint64_
    non-blocking, idempotent, frees the link slot once both halves are closed. */
 HirselCoreHostOutcome hirsel_core_place_link_close(HirselCoreContext *, uint64_t link,
     uint64_t mask, uint64_t site);
-HirselCoreHostOutcome hirsel_core_places_call(HirselCoreContext *, uint64_t places,
+/* One creation, inspection, removal or administration request on a namespace generation.
+   The value is the answer's tag and the output its payload. */
+HirselCoreHostOutcome hirsel_core_places_manage(HirselCoreContext *, uint64_t places,
     const HirselCoreView *input, HirselCoreBuffer *output, uint64_t site);
 /* One hosted application request on the serving run's own places stream: `entry` is the
    run's serving entry and `input` exactly `[21] ++ LE64(len) ++ body`; any other frame is

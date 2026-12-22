@@ -1,6 +1,6 @@
 // A Places lives in the root provider registry until teardown. Keep the
-// complete parent chain (including the called birth), even for an empty
-// prefix. The longest compatible prefix suffices to check the next layer.
+// complete parent chain, even for an empty prefix. The longest compatible
+// prefix suffices to check the next layer.
 struct Places {
     next: u64, family: u64, lock: u64, provider: u64, param: u64, parent: u64,
     operations: u64, closed: u64, length: u64, strongest: u64
@@ -39,23 +39,11 @@ fn places_layer(ctx: u64, parent: u64, provider: u64, param: u64, mask: u64, dat
     }
 }
 
-// Trusted startup only, never a guest slot. A called parameter cannot
-// acquire manager rights when its launcher has supplied no caller birth.
+// Trusted startup only, never a guest slot.
 @private_kernel
-pub fn hirsel_core_places_bind(ctx: u64, provider: u64, param: u64, called: bool, birth: u64) -> Outcome noalloc {
+pub fn hirsel_core_places_bind(ctx: u64, provider: u64, param: u64) -> Outcome noalloc {
     if provider == 0 { places_error() }
-    else if !called { places_layer(ctx, 0, provider, param, 4095, 0, 0) }
-    else if birth == 0 { places_layer(ctx, 0, provider, param, 0, 0, 0) }
-    else {
-        let mut i = 2
-        let mut ok = rt.load8(birth) == 41 && rt.load8(birth + 1) == 99
-        while ok && i < 42 {
-            let b = rt.load8(birth + i)
-            ok = (b >= 97 && b <= 122) || (b >= 50 && b <= 55)
-            i = i + 1
-        }
-        if ok { places_layer(ctx, 0, provider, param, 63, birth, 42) } else { places_error() }
-    }
+    else { places_layer(ctx, 0, provider, param, 8191, 0, 0) }
 }
 
 @private_kernel
@@ -69,6 +57,18 @@ pub fn hirsel_core_places_within(ctx: u64, handle: u64, carrier: u64, site: u64)
         let n = rt.load64(carrier + 8)
         if n != 0 && (data == 0 || data + n < data) { places_error() }
         else { places_layer(ctx, parent, p.provider, p.param, p.operations, data, n) }
+    }
+}
+
+// An empty layer that keeps only the named operations.
+@private_kernel
+pub fn hirsel_core_places_restrict(ctx: u64, handle: u64, mask: u64) -> Outcome noalloc {
+    let parent = cell_of(ctx, handle)
+    if parent == 0 || rt.load64(parent + 8) != 0x706c61636573 || rt.atomic_load64(parent + 56, Acquire) != 0 || mask > 8191 {
+        places_error()
+    } else {
+        let p = rt.borrow(Places, parent)
+        places_layer(ctx, parent, p.provider, p.param, p.operations & mask, 0, 0)
     }
 }
 
@@ -106,9 +106,10 @@ pub fn hirsel_core_place_tail(
     base: u64,
     n: u64,
     dst: u64,
+    mask: u64,
 ) -> u64 noalloc {
     if n <= 65511 && base + n >= base && utf8(base, n) {
-        places_tail(cell_of(ctx, handle), fd, n, dst, 2048, 65536)
+        places_tail(cell_of(ctx, handle), fd, n, dst, mask, 65536)
     } else { 0 }
 }
 
@@ -151,5 +152,169 @@ fn places_tail(handle: u64, fd: u64, n: u64, dst: u64, mask: u64, limit: u64) ->
         size
     } else {
         0
+    }
+}
+
+@private_kernel
+fn place_birth(p: u64) -> bool noalloc {
+    let mut ok = rt.load8(p) == 99
+    let mut i = 1
+    while ok && i < 41 {
+        let b = rt.load8(p + i)
+        ok = (b >= 97 && b <= 122) || (b >= 50 && b <= 55)
+        i = i + 1
+    }
+    ok
+}
+
+// A root reference holds the authority its launcher last confirmed. Each
+// attenuation is a child cell. A call must pass every cell up to the root, so
+// closing one withdraws its descendants and leaves its siblings working.
+// The attachment lock guards every field that changes after creation.
+// The first ten words fill the registry header. After them come the expiry,
+// the 65-byte binding (generation, birth, grant, fence) and the claim.
+struct PlaceRef {
+    next: u64, family: u64, lock: u64, provider: u64, slot: u64, parent: u64,
+    rights: u64, closed: u64, credits: u64, inflight: u64
+}
+
+@private_kernel
+pub fn hirsel_core_place_ref_new(ctx: u64, provider: u64, slot: u64, claim: u64, n: u64) -> Outcome noalloc {
+    place_ref_cell(ctx, 0, provider, slot, claim, n)
+}
+
+@private_kernel
+fn place_ref_cell(ctx: u64, parent: u64, provider: u64, slot: u64, claim: u64, n: u64) -> Outcome noalloc {
+    let a = provide(ctx, 0x706c6163657265, 88 + n)
+    if a.ptr == 0 {
+        Outcome(value: a.requested, error: 2, written: a.available, status: 0u8, kind: 0u8)
+    } else {
+        rt.zero(a.ptr + 80, 88)
+        let p = rt.borrow_mut(PlaceRef, a.ptr)
+        p.provider = provider
+        p.slot = slot
+        p.parent = parent
+        p.rights = 7
+        p.credits = 0xffffffffffffffff
+        rt.store64(a.ptr + 160, n)
+        if n != 0 { rt.copy(a.ptr + 168, claim, n) }
+        outcome(a.ptr, 0, 0u8)
+    }
+}
+
+// Zero for anything this run did not issue on its own attachment.
+@private_kernel
+pub fn hirsel_core_place_ref_root(ctx: u64, handle: u64, fd: u64) -> u64 noalloc {
+    let mut p = cell_of(ctx, handle)
+    if p != 0 && (rt.load64(p + 8) != 0x706c6163657265 || rt.load64(p + 24) != fd) { p = 0 }
+    while p != 0 && rt.load64(p + 40) != 0 { p = rt.load64(p + 40) }
+    p
+}
+
+// Zero validity or credits add no bound of their own. A caller must have
+// validated the handle.
+@private_kernel
+pub fn hirsel_core_place_ref_attenuate(ctx: u64, handle: u64, rights: u64, until: u64, credits: u64) -> Outcome noalloc {
+    let p = rt.borrow(PlaceRef, handle)
+    let r = place_ref_cell(ctx, handle, p.provider, p.slot, 0, 0)
+    if r.error == 0 {
+        let q = rt.borrow_mut(PlaceRef, r.value)
+        q.rights = p.rights & rights
+        if credits != 0 { q.credits = credits }
+        rt.store64(r.value + 80, until)
+    }
+    r
+}
+
+// Under the attachment lock. On zero, one call is charged to every cell, the
+// current binding is at dst and the earliest expiry at bound. 255 asks for a
+// fresh confirmation of the root.
+@private_kernel
+pub fn hirsel_core_place_ref_admit(handle: u64, need: u64, time: u64, dst: u64, bound: u64) -> u64 noalloc {
+    let mut at = handle
+    let mut root = handle
+    let mut until = 0xffffffffffffffff
+    let mut code = 0
+    while at != 0 {
+        let p = rt.borrow(PlaceRef, at)
+        let expiry = rt.load64(at + 80)
+        if p.closed != 0 {
+            code = 4
+        } else if p.parent == 0 && expiry <= time {
+            if code != 4 { code = 255 }
+        } else if (p.rights & need) != need {
+            code = 4
+        } else if expiry != 0 && expiry <= time {
+            code = 4
+        } else if code == 0 && p.inflight >= p.credits {
+            code = 10
+        }
+        if expiry != 0 && expiry < until { until = expiry }
+        root = at
+        at = p.parent
+    }
+    if code == 0 {
+        at = handle
+        while at != 0 {
+            let p = rt.borrow_mut(PlaceRef, at)
+            p.inflight = p.inflight + 1
+            at = p.parent
+        }
+        rt.copy(dst, root + 88, 65)
+        rt.store64(bound, until)
+    }
+    code
+}
+
+@private_kernel
+pub fn hirsel_core_place_ref_release(handle: u64) noalloc {
+    let mut at = handle
+    while at != 0 {
+        let p = rt.borrow_mut(PlaceRef, at)
+        p.inflight = p.inflight - 1
+        at = p.parent
+    }
+}
+
+@private_kernel
+fn place_same(a: u64, b: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    while i < n && rt.load8(a + i) == rt.load8(b + i) { i = i + 1 }
+    i == n
+}
+
+// Under the attachment lock. The record is generation, birth, grant and fence
+// followed by u32 rights, validity in milliseconds and credits. Validity runs
+// from the time the request was made. A root that has named one birth never
+// names another.
+@private_kernel
+pub fn hirsel_core_place_ref_confirm(root: u64, body: u64, n: u64, time: u64) -> u64 noalloc {
+    let p = rt.borrow_mut(PlaceRef, root)
+    let binding = root + 88
+    let claim = rt.load64(root + 160)
+    if n != 77 || rt.load64(body) == 0 || !place_birth(body + 8) {
+        5
+    } else {
+        let rights = rt.load32(body + 65)
+        let validity = rt.load32(body + 69)
+        let credits = rt.load32(body + 73)
+        if rights == 0 || rights > 7 || validity == 0 || validity > 300000 || credits == 0 {
+            5
+        } else if p.closed != 0 {
+            4
+        } else if claim != 0 && !place_same(root + 168, body, 49) {
+            5
+        } else if rt.load64(binding) != 0 && !place_same(binding, body, 49) {
+            p.closed = 1
+            3
+        } else if rt.load64(body + 57) < rt.load64(binding + 57) {
+            5
+        } else {
+            rt.copy(binding, body, 65)
+            p.rights = rights
+            p.credits = credits
+            rt.store64(root + 80, time + validity * 1000000)
+            0
+        }
     }
 }

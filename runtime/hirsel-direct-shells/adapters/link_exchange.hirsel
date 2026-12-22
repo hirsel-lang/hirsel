@@ -3,7 +3,8 @@ type LinkFlight {
     id: u64,
     reply: u64,
     op: u64,
-    cancel: u64
+    cancel: u64,
+    grant: u64
 }
 
 type LinkService {
@@ -20,7 +21,7 @@ type LinkService {
     last: u64,
     ends: u64,
     management: LinkFlight,
-    flights: Inline[u64, 32]
+    flights: Inline[u64, 40]
 }
 
 type LinkPacket {
@@ -252,6 +253,7 @@ fn link_answer(service: u64, packet: u64, body: u64, n: u64) -> bool noalloc {
         && ((rt.load64(packet) != 0) == (code == 0 && tier == 2))
     if valid {
         let dst = rt.load64(row + 8)
+        c_void.hirsel_core_place_ref_release(rt.load64(row + rt.offset_of(LinkFlight, grant)))
         rt.zero(row, bytes[LinkFlight])
         if dst != 0 {
             rt.copy(dst, packet, bytes[LinkPacket])
@@ -375,15 +377,21 @@ fn link_wait(
             s.first = (s.first + 1) & 7
             pending = false
         } else if s.broken != 0 {
-            let guarded = management && place_guarded(rt.load64(row + rt.offset_of(LinkFlight, op)))
+            let op = if row == 0 {
+                0
+            } else {
+                rt.load64(row + rt.offset_of(LinkFlight, op))
+            }
+            // The answer is lost, so the reference stays charged and its
+            // revocation can never be confirmed.
             if row != 0 {
                 rt.zero(row, bytes[LinkFlight])
             }
             r = link_status(
                 if row == 0 {
                     3
-                } else if guarded {
-                    25
+                } else if management {
+                    management_lost(op)
                 } else if call {
                     24
                 } else {
@@ -432,10 +440,14 @@ fn link_issue(
     n: u64,
     reply: u64,
     until: u64,
+    grant: u64,
+    need: u64,
     site: u64,
 ) -> Outcome noalloc {
     let s = rt.borrow_mut(LinkService, service)
     let op = rt.load8(data + 8)
+    let bound = rt.stack_alloc(8, 8)
+    rt.store64(bound, until)
     let management = until == 0
     let mut row = 0
     let mut r = link_status(0)
@@ -476,10 +488,19 @@ fn link_issue(
             } else if free == 0 {
                 r = link_status(10)
             } else {
-                row = free
-                s.writing = 1
-                s.request = s.request + 1
-                rt.store64(data + 9, s.request)
+                let code = if grant == 0 {
+                    0
+                } else {
+                    c.hirsel_core_place_ref_admit(grant, need, time, data + 29, bound)
+                }
+                if code != 0 {
+                    r = link_status(code)
+                } else {
+                    row = free
+                    s.writing = 1
+                    s.request = s.request + 1
+                    rt.store64(data + 9, s.request)
+                }
             }
         }
         if r.status == 0u8 && r.value == 0 && row != 0 {
@@ -489,7 +510,10 @@ fn link_issue(
                 } else {
                     25
                 }
-                rt.store32(data + offset, millis(until - time - 1) + 1)
+                rt.store32(
+                    data + offset,
+                    millis(shared_min(until, rt.load64(bound)) - time - 1) + 1,
+                )
             }
             let rc = c.hirsel_core_host_send(s.fd, data + sent, n - sent, 0, 0, msg)
             if rc > 0 && rc <= n - sent {
@@ -497,8 +521,8 @@ fn link_issue(
             } else if !link_again(rc) {
                 link_break(service)
                 r = link_status(
-                    if management && sent != 0 && place_guarded(op) {
-                        25
+                    if management && sent != 0 {
+                        management_lost(op)
                     } else {
                         5
                     },
@@ -515,11 +539,15 @@ fn link_issue(
                 )
                 rt.store64(row + 8, reply)
                 rt.store64(row + rt.offset_of(LinkFlight, op), op)
+                rt.store64(row + rt.offset_of(LinkFlight, grant), grant)
             }
         }
         if row != 0 && (sent == n || r.status != 0u8 || r.value != 0) {
             if sent != 0 && sent < n {
                 link_break(service)
+            }
+            if sent < n {
+                c_void.hirsel_core_place_ref_release(grant)
             }
             s.writing = 0
             link_flush_cancels(service)

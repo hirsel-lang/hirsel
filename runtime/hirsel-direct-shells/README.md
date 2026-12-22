@@ -447,16 +447,16 @@ pointers. TLS keys are borrowed Secret designations.
 | 247 | 3 | host.send_datagram | bytes*, until, clock, deadline | 0 | 0 |
 | 247 | 4 | host.send_to | root*, path*, bytes*, until, clock, deadline | 0 | 0 |
 | 247 | 5 | host.recv_datagram | buf*, until, clock, deadline | whole packet length | bytes appended |
-| 250 | 0 | places.hub_call | input*, timeout_ms, output* | Hub status | 0 |
-| 250 | 1 | places.child_call | birth*, start, input*, timeout_ms, output* | Hub status | 0 |
-| 250 | 2 | places.call | input*, output* | management reply tag | 0 |
+| 250 | 0 | places.call | input*, start, timeout_ms, output* | call status | 0 |
+| 250 | 1 | places.ref | generation, birth*, entry* | Ref | 0 |
+| 250 | 2 | places.manage | input*, output* | management reply tag | 0 |
+| 250 | 3 | places.attenuate | rights, validity_ms, credits | Ref | 0 |
+| 250 | 4 | places.revoke | the operand is timeout_ms | call status | 0 |
+| 250 | 5 | places.delegate | generation, birth*, rights, validity_ms, credits, request*, timeout_ms, output* | call status | 0 |
+| 250 | 6 | places.withdraw | grant, timeout_ms | call status | 0 |
 | 251 | 0 | packet.seal_into | seq, src*, from, dst*, aad_at, extra* | bytes appended or requested bytes | available bytes on Capacity |
 
-Mode 2 takes a Places handle, a borrowed request View and an empty reply
-Buffer. Manager requests carry the slot and the complete narrowing chain.
-Called Places use a numbered Hub request scoped to the caller birth.
-Denied calls return tag 4 locally. A broken stream returns 5, or 25 for a
-guarded management intent whose outcome is unknown.
+See [Place references](#place-references) and [Places management](#places-management).
 
 The global ELF function `hirsel_core_net_listen_with_io` marks op 245.
 Pass the Net in `handle` and an 8-byte-aligned pointer to ten writable
@@ -636,24 +636,91 @@ Link statuses in `value` are 0 success, 1 Public, 3 Gone, 4 Denied,
 `2 * room + 12288` bytes before issue. Capacity returns error 2 with
 requested and available bytes in `value` and `written` respectively.
 
-The functions `hirsel_core_hub_call` and `hirsel_core_child_call` also
-use the existing host I/O slot through op 250. Pass the entry grant in
-`handle`. Each grant selects its own absolute parameter index on the
-launcher's `HIRSEL_PLACES` stream, even for repeated grants of one kind.
-Hub (kind 21) requires a canonical caller birth in `--hirsel-caller`.
-ChildCall (kind 22) requires a nonzero `--hirsel-generation` and no
-caller. The provider checks class membership for the requested 41-byte
-birth. Start 0 requires a running child and 1 permits wake.
+#### Place references
 
-The input and birth are borrowed views. The output buffer starts empty
-and uses the same capacity and cancellation conventions as link open.
-Arguments and replies are each limited to 65,536 bytes. Calls share the
-link request sequence and the default eight outstanding slots. Cancellation
-retains the slot until a reply or disconnection. Zero timeout returns
-Deadline and the maximum is 10 seconds. A timeout or disconnect after
-the complete request was sent returns InDoubt without retrying.
-Hub statuses use the link codes above except Public, plus 22 Malformed,
-23 Failed and 24 InDoubt.
+A Ref names one entry of one birth in one namespace generation. A kind 21
+launch parameter is a Ref, and repeated parameters are separate grants.
+Kind 22 is refused at startup. Mode 1 makes a Ref from a Places handle with
+the open right. It sends nothing. The claim travels when the Ref is first
+used and the launcher decides then. Births are 41 bytes and entries are 1 to
+1,024 bytes of UTF-8. Modes 1 and 3 return error 1 for an invalid handle or
+operand and error 2 on capacity. The other modes return a call status.
+
+Rights are 1 Call, 2 Wake and 4 Delegate. A call with start 0 needs Call and
+one with start 1 needs both Call and Wake. Credits bound the unanswered
+calls of a Ref and its descendants. The launcher confirms rights, credits
+and at most 300,000 ms of validity, which Direct counts from the time it
+asked. While that holds, a call sends one frame and makes no other request.
+Direct asks again after expiry and after Gone or Denied, but never repeats
+the call that was answered. A confirmation that names a different birth
+closes the Ref for good. An older fence never replaces a newer one.
+
+Attenuation makes a descendant with fewer rights. Zero validity_ms or
+credits adds no limit of its own. Revocation closes the Ref and its
+descendants at once. Its parent and siblings keep working. It returns 0 when
+every request already sent through them has been answered, 20 if the timeout
+passed first and 24 if the stream broke with a request unanswered. The Ref
+stays closed in each case. Repeat the revocation to wait again.
+
+Delegation gives another birth a durable grant and needs a Ref that is not a
+local attenuation. `request` is a 16-byte operation identity. Reuse it to ask
+again after InDoubt. `output` needs eight spare bytes and receives the u64
+grant. Withdrawal ends that grant and everything delegated from it.
+
+Inputs and replies are each limited to 65,536 bytes and timeouts to 10
+seconds. Zero timeout returns Deadline. Requests share the link sequence and
+its eight outstanding slots. Cancellation keeps the slot and the credits
+until an answer. A timeout or disconnect after the whole request was sent
+returns InDoubt. Call statuses are the link codes above except Public, plus
+22 Malformed, 23 Failed and 24 InDoubt.
+
+Frames on `HIRSEL_PLACES` are a u64 length and that many bytes. Integers are
+little-endian and unpadded. Requests start with a u8 opcode, u64 id, u64
+parameter index and u32 milliseconds left.
+
+| Opcode | Request | Remaining fields |
+| --- | --- | --- |
+| 22 | confirm | u64 claim length, claim |
+| 23 | call | binding, u8 start, u64 input length, input |
+| 24 | delegate | binding, u64 generation, birth, u32 rights, u32 validity_ms, u32 credits, request |
+| 25 | withdraw | binding, u64 grant |
+
+A binding is u64 generation, birth, u64 grant and u64 fence. A launch
+parameter has an empty claim. Any other claim is u64 generation, birth, u64
+entry length, entry and the Places trailer. Answers use opcode 128 with the
+id, a u8 status and a payload. A confirmation's payload is the binding, u32
+rights, u32 validity_ms and u32 credits. No frame names the caller. The
+launcher stamps it from the attachment and must check the grant and fence on
+every frame.
+
+#### Places management
+
+Mode 2 takes a Places handle, a borrowed request View and an empty reply
+Buffer. A request is a u8 opcode, a nonzero u64 namespace generation and the
+fields below. A field is a u64 length and its bytes. Direct appends the
+trailer: u64 parameter index, u64 prefix count, each prefix as a field, then
+nine zero bytes.
+
+| Opcode | Request | Right | Fields |
+| --- | --- | --- | --- |
+| 1 | ensure | 1 | key, u8 room, seed, 16-byte operation |
+| 2 | remove | 4 | key, birth, 16-byte operation |
+| 3 | list | 2 | u8 0 or u8 1 and the key to start after, u64 limit |
+| 5, 14 | publish, assets | 8 | body |
+| 6 | upgrade | 16 | key, birth, 16-byte operation, body |
+| 7, 8 | resolve a cut, fork | 32 | key, then the fork fields |
+| 15 | inspect | 2 | key, optional birth |
+| 16 | expose | 64 | body |
+| 17 | grant | 128 | body |
+| 18 | end | 256 | body |
+| 19 | status | 512 | body |
+| 20 | control | 1024 | body |
+
+Right 2048 opens links and 4096 makes a Ref. Keys, seeds and bodies are
+length-prefixed. Births and operations are not. Bodies need a handle with
+no prefix. Denied requests return tag 4 unsent. When the stream breaks
+before the answer, reads return 5, opcodes 5 to 8 return 25 and the rest
+return 24.
 
 The global ELF function `hirsel_core_resource_io` marks support for op 239.
 The compiler lends the operand words for the call. A nonzero handle, null
@@ -1078,16 +1145,16 @@ The global ELF function `hirsel_core_places_within` marks support for
 `hirsel_core_host_io(ctx, 231, parent, bytes, 0, site)`. The operand borrows
 a Bytes header. The new Places in `value` retains a copy of the binary
 prefix, its parent and the original provider until run teardown. Its
-operation mask is empty when the prefix conflicts with any ancestor or
-the caller birth. A shorter or empty prefix cannot widen authority.
+operation mask is empty when the prefix conflicts with any ancestor. A
+shorter or empty prefix cannot widen authority.
 The current limit pays 32 bytes plus the new prefix length. Capacity
 returns error 2 with requested and available in `value` and `written`.
-An invalid parent, null header or nonzero mode returns error 1.
+An invalid parent or null header returns error 1. Mode 1 takes a mask of
+the [management rights](#places-management) and returns a Places that keeps
+only those its parent also has.
 
 A kind 17 launch parameter needs the launcher's connected Unix stream in
 `HIRSEL_PLACES`. The requirement index selects the provider parameter.
-The high bit of the ordinal denotes a called grant. Direct leaves these
-kind 17 grants unbound at OS startup, with no operations.
-A trusted native provider can bind a validated, length-prefixed caller
-birth. Narrowing performs no stream I/O. Both operations reuse the
+An ordinal with its high bit set is refused at startup. Narrowing performs
+no stream I/O. Both operations reuse the
 existing host I/O slot.

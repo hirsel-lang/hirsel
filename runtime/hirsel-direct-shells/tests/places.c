@@ -26,14 +26,13 @@ typedef struct Places {
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
-extern Outcome hirsel_core_places_bind(Word, Word, Word, bool, const void *);
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 
 static int channel[2];
 static unsigned runs;
 
-extern Outcome hirsel_core_places_call(Word, Word, const Bytes *, Bytes *, Word);
+extern Outcome hirsel_core_places_manage(Word, Word, const Bytes *, Bytes *, Word);
 static void word(void *p, Word n) { memcpy(p, &n, 8); }
 static Word get(const void *p) { Word n; memcpy(&n, p, 8); return n; }
 
@@ -48,74 +47,111 @@ static void request(unsigned char *dst, Word n) {
     assert(recv(channel[1], dst, n, MSG_WAITALL) == (ssize_t)n);
 }
 
-static void management(Word ctx, Places *root, Places *unbound, Places *a, Places *empty) {
-    unsigned char stage[12] = {14}, response[96] = {0}, frame[128] = {0};
-    word(stage + 1, 3);
-    memcpy(stage + 9, "abc", 3);
+static Word manage(Word ctx, const void *handle, const void *p, Word n, Bytes *out) {
+    Bytes input = {p, n, 0};
+    out->len = 0;
+    Outcome r = hirsel_core_places_manage(ctx, (Word)handle, &input, out, 0);
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static void silent(void) {
+    char byte;
+    assert(recv(channel[1], &byte, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+}
+
+static Word field(unsigned char *dst, const void *p, Word n) {
+    word(dst, n);
+    memcpy(dst + 8, p, n);
+    return n + 8;
+}
+
+static Places *restricted(Word ctx, Places *parent, Word mask) {
+    Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, mask, 1, 7);
+    assert(!r.status && !r.error && r.value);
+    return (Places *)r.value;
+}
+
+static void management(Word ctx, Places *root, Places *a, Places *empty) {
+    unsigned char stage[20] = {14, 7}, response[96] = {0}, frame[256] = {0};
+    field(stage + 9, "abc", 3);
     Bytes input = {stage, sizeof stage, 0}, output = {response, 0, sizeof response};
     Word args[] = {(Word)&input, (Word)&output};
-    assert(hirsel_core_places_call(ctx, UINTPTR_MAX, &input, &output, 0).value == 4);
-    assert(hirsel_core_places_call(ctx, (Word)unbound, &input, &output, 0).value == 4);
-    assert(hirsel_core_places_call(ctx, (Word)empty, &input, &output, 0).value == 4);
-    word(stage + 1, UINT64_MAX);
-    assert(hirsel_core_places_call(ctx, (Word)root, &input, &output, 0).value == 4);
-    word(stage + 1, 3);
-    assert(recv(channel[1], frame, 1, MSG_DONTWAIT) < 0 && errno == EAGAIN);
+    assert(manage(ctx, (void *)UINTPTR_MAX, stage, sizeof stage, &output) == 4);
+    assert(manage(ctx, empty, stage, sizeof stage, &output) == 4);
+    word(stage + 9, UINT64_MAX);
+    assert(manage(ctx, root, stage, sizeof stage, &output) == 4);
+    word(stage + 9, 3);
+    word(stage + 1, 0);
+    assert(manage(ctx, root, stage, sizeof stage, &output) == 4);
+    word(stage + 1, 7);
+    silent();
     unsigned char payload[92] = {0, 7};
     payload[91] = 123;
     answer(payload, sizeof payload);
+    output.len = 0;
     Outcome r = hirsel_core_host_io(ctx, 250, (Word)root, (Word)args, 2, 0);
     assert(!r.value && !r.status && !r.error && output.len == 91 && !memcmp(response, payload + 1, 91));
-    request(frame, 37);
-    assert(!memcmp(frame, stage, 12) && !memcmp(frame + 12, (char[25]){0}, 25));
+    request(frame, 45);
+    assert(!memcmp(frame, stage, 20) && !memcmp(frame + 20, (char[25]){0}, 25));
 
-    unsigned char ensure[20] = {1};
-    word(ensure + 1, 3);
-    memcpy(ensure + 9, "a\0x", 3);
-    input = (Bytes){ensure, sizeof ensure, 0};
-    output.len = 0;
-    assert(hirsel_core_places_call(ctx, (Word)a, &input, &output, 0).value == 4);
-    ensure[11] = 'b';
+    // Each operation needs its own right. The holder of only that right is
+    // served and the holder of every other right is refused unsent.
+    static const char place[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static const struct { int op; Word right; } rows[] = {{1,1},{3,2},{15,2},{2,4},{6,16},{17,128}};
+    for (unsigned i = 0; i < sizeof rows / sizeof *rows; ++i) {
+        unsigned char req[160] = {rows[i].op, 7};
+        Word n = 9;
+        if (rows[i].op == 3) n += 9;
+        else if (rows[i].op == 17) n += field(req + n, "x", 1);
+        else {
+            n += field(req + n, "a\0b", 3);
+            if (rows[i].op == 1) { ++n; n += field(req + n, "seed", 4); }
+            else { memcpy(req + n, place, 41); n += 41; }
+            if (rows[i].op != 15) n += 16;
+            if (rows[i].op == 6) n += field(req + n, "", 0);
+        }
+        assert(manage(ctx, restricted(ctx, root, 8191 & ~rows[i].right), req, n, &output) == 4);
+        assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n - 1, &output) == 4);
+        silent();
+        answer("\004", 1);
+        assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n, &output) == 4 && !output.len);
+        request(frame, n + 33);
+        assert(!memcmp(frame, req, n) && !get(frame + n) && get(frame + n + 8) == 1);
+        if (rows[i].op == 2) {
+            req[9 + 11 + 40] = '0';
+            assert(manage(ctx, root, req, n, &output) == 4);
+            silent();
+        }
+    }
+
+    unsigned char ensure[45] = {1, 7};
+    field(ensure + 9, "a\0x", 3);
+    assert(manage(ctx, a, ensure, sizeof ensure, &output) == 4);
+    silent();
+    ensure[19] = 'b';
     answer("\004", 1);
-    r = hirsel_core_places_call(ctx, (Word)empty, &input, &output, 0);
-    assert(r.value == 4 && !r.error && !r.status && !output.len);
-    request(frame, 73);
-    assert(!memcmp(frame, ensure, 20) && !get(frame + 20) && get(frame + 28) == 3);
-    assert(get(frame + 36) == 3 && !memcmp(frame + 44, "a\0b", 3));
-    assert(get(frame + 47) == 1 && frame[55] == 'a' && !get(frame + 56) && !get(frame + 64) && !frame[72]);
+    assert(manage(ctx, empty, ensure, sizeof ensure, &output) == 4 && !output.len);
+    request(frame, 98);
+    unsigned char *tail = frame + 45;
+    assert(!memcmp(frame, ensure, 45) && !get(tail) && get(tail + 8) == 3);
+    assert(get(tail + 16) == 3 && !memcmp(tail + 24, "a\0b", 3));
+    assert(get(tail + 27) == 1 && tail[35] == 'a' && !get(tail + 36) && !get(tail + 44) && !tail[52]);
     stage[0] = 5;
-    input = (Bytes){stage, sizeof stage, 0};
     answer("\000bad", 4);
-    assert(hirsel_core_places_call(ctx, (Word)root, &input, &output, 0).value == 25);
-    request(frame, 37);
-    assert(hirsel_core_places_call(ctx, (Word)root, &input, &output, 0).value == 5);
+    assert(manage(ctx, root, stage, sizeof stage, &output) == 25);
+    request(frame, 45);
+    assert(manage(ctx, root, stage, sizeof stage, &output) == 5);
 }
 
-static uint8_t delegated(Word ctx, Word cfg, Word out) {
+static uint8_t lost(Word ctx, Word cfg, Word out) {
     (void)out;
-    Word handle = hirsel_core_entry_grant(cfg, 17, 0);
-    unsigned char req[61] = {1}, reply[32] = {128}, frame[160], data[40];
-    word(req + 1, 44);
-    req[9] = 41;
-    memset(req + 10, 'c', 41);
-    req[51] = 2;
-    req[52] = 'k';
-    Bytes input = {req, sizeof req, 0}, output = {data, 0, sizeof data};
-    assert(hirsel_core_places_call(ctx, handle, &input, &output, 0).value == 4);
-    req[51] = 1;
-    word(reply + 1, 1);
-    reply[22] = 1;
-    reply[26] = 'x';
-    reply[27] = 1;
-    reply[31] = 'y';
-    answer(reply, sizeof reply);
-    Outcome r = hirsel_core_places_call(ctx, handle, &input, &output, 0);
-    assert(!r.value && !r.error && !r.status && output.len == 19);
-    assert(data[0] == 1 && get(data + 1) == 1 && data[9] == 'x' && get(data + 10) == 1 && data[18] == 'y');
-    request(frame, 135);
-    assert(frame[0] == 9 && get(frame + 1) == 1 && !get(frame + 9) && get(frame + 21) == 106);
-    assert(frame[29] == 42 && !memcmp(frame + 33, req + 9, 42));
-    assert(!get(frame + 75) && frame[83] == 44 && !memcmp(frame + 87, req + 9, 44));
+    unsigned char ensure[45] = {1, 7}, response[8], frame[80];
+    field(ensure + 9, "a\0b", 3);
+    Bytes output = {response, 0, sizeof response};
+    assert(!shutdown(channel[1], SHUT_WR));
+    assert(manage(ctx, (void *)hirsel_core_entry_grant(cfg, 17, 0), ensure, sizeof ensure, &output) == 24);
+    request(frame, 70);
     return 0;
 }
 
@@ -135,9 +171,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     ++runs;
     assert(!getenv("HIRSEL_PLACES"));
     Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
-    Places *unbound = (Places *)hirsel_core_entry_grant(cfg, 17, 1);
-    assert(root && root->param == 0 && root->provider == (Word)channel[0] && root->operations == 4095);
-    assert(unbound && unbound->param == 1 && !within(ctx, unbound, NULL, 0)->operations);
+    Places *second = (Places *)hirsel_core_entry_grant(cfg, 17, 1);
+    assert(root && root->param == 0 && root->provider == (Word)channel[0] && root->operations == 8191);
+    assert(second && second != root && second->param == 1);
 
     unsigned char raw[] = {'a', 0, 'b'};
     Places *a = within(ctx, root, raw, sizeof raw);
@@ -150,18 +186,11 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(deep->strongest == deep && deep->operations == root->operations);
     Places *disjoint = within(ctx, empty, "a\0d", 3);
     assert(!disjoint->operations && !within(ctx, disjoint, "a\0b", 3)->operations);
-    assert(within(ctx, root, "z", 1)->operations == 4095 && a->operations == 4095);
+    assert(within(ctx, root, "z", 1)->operations == 8191 && a->operations == 8191);
 
-    unsigned char birth[43] = {41};
-    memset(birth + 1, 'c', 41);
-    Outcome grant = hirsel_core_places_bind(ctx, root->provider, 2, true, birth);
-    assert(grant.value && !grant.error);
-    Places *called = (Places *)grant.value;
-    birth[42] = 1;
-    assert(within(ctx, called, birth, sizeof birth)->operations == 63);
-    birth[2] = 'd';
-    assert(!within(ctx, within(ctx, called, birth, 2), birth, 42)->operations);
-    assert(called->operations == 63 && called->prefix[2] == 'c');
+    Places *reader = restricted(ctx, a, 2);
+    assert(reader->operations == 2 && reader->strongest == a && !restricted(ctx, reader, 8189)->operations);
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, 8192, 1, 7).error == 1);
 
     Bytes b = {"a", 1, 1};
     Word other = hirsel_core_host_io(ctx, 230, 0, 0, 0, 7).value;
@@ -170,18 +199,18 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     assert(hirsel_core_host_io(ctx, 231, 0, (Word)&b, 0, 7).error == 1);
     assert(hirsel_core_host_io(ctx, 231, UINTPTR_MAX, (Word)&b, 0, 7).error == 1);
     assert(hirsel_core_host_io(ctx, 231, (Word)a, 0, 0, 7).error == 1);
-    assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 1, 7).error == 1);
+    assert(hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 2, 7).error == 1);
     assert(hirsel_core_limit_enter(ctx, 32).ptr);
     Outcome full = hirsel_core_host_io(ctx, 231, (Word)a, (Word)&b, 0, 7);
     assert(!full.status && full.error == 2 && full.value == 33 && full.written == 32);
     hirsel_core_limit_exit(ctx);
-    assert(within(ctx, a, NULL, 0)->operations == 4095);
-    management(ctx, root, unbound, a, empty);
+    assert(within(ctx, a, NULL, 0)->operations == 8191);
+    management(ctx, root, a, empty);
     return 0;
 }
 
 int main(void) {
-    Word params[] = {17, 0, 17, (Word)1 << 63};
+    Word params[] = {17, 0, 17, 1};
     Word input[40] = {[0]=65536, [5]=1 << 17, [7]=(Word)params, [8]=2};
     assert(!unsetenv("HIRSEL_PLACES"));
     assert(hirsel_core_os_run(input, 0, exercise) == 103 && !runs);
@@ -193,16 +222,14 @@ int main(void) {
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     assert(read(channel[1], fd, 1) == 0);
     assert(!close(channel[1]));
-    char caller[] = "--hirsel-caller=ccccccccccccccccccccccccccccccccccccccccc";
-    Word args[] = {(Word)caller, strlen(caller)};
-    input[1] = (Word)args;
-    input[2] = 1;
-    input[7] = (Word)(params + 2);
-    input[8] = 1;
-    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
-    snprintf(fd, sizeof fd, "%d", channel[0]);
-    assert(!setenv("HIRSEL_PLACES", fd, 1));
-    assert(!hirsel_core_os_run(input, 0, delegated));
-    assert(!close(channel[1]));
-    puts("Places manager and called prefixes, provider retention, refusals and capacity passed");
+    for (int retired = 0; retired < 2; ++retired) {
+        params[1] = (Word)retired << 63;
+        input[8] = 1;
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        snprintf(fd, sizeof fd, "%d", channel[0]);
+        assert(!setenv("HIRSEL_PLACES", fd, 1));
+        assert(hirsel_core_os_run(input, 0, lost) == (retired ? 103 : 0));
+        assert(!close(channel[1]));
+    }
+    puts("Places prefixes, separate rights, provider retention, refusals and capacity passed");
 }

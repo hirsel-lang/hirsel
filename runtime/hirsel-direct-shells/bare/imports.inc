@@ -1,10 +1,15 @@
-extern fn hirsel_core_place_reach(listing: bool, p: u64, n: u64, dst: u64) -> u64 noalloc
-extern fn hirsel_core_place_request(ctx: u64, handle: u64, fd: u64, request: u64, n: u64, dst: u64, called: u64) -> u64 noalloc
+extern fn hirsel_core_place_ref_new(ctx: u64, provider: u64, slot: u64, claim: u64, n: u64) -> Outcome noalloc
+extern fn hirsel_core_place_ref_root(ctx: u64, handle: u64, fd: u64) -> u64 noalloc
+extern fn hirsel_core_place_ref_attenuate(ctx: u64, handle: u64, rights: u64, until: u64, credits: u64) -> Outcome noalloc
+extern fn hirsel_core_place_ref_admit(handle: u64, need: u64, time: u64, dst: u64, bound: u64) -> u64 noalloc
+extern fn hirsel_core_place_ref_release(handle: u64) noalloc
+extern fn hirsel_core_place_ref_confirm(root: u64, body: u64, n: u64, time: u64) -> u64 noalloc
+extern fn hirsel_core_place_request(ctx: u64, handle: u64, fd: u64, request: u64, n: u64, dst: u64) -> u64 noalloc
 extern fn hirsel_core_place_reply(op: u64, body: u64, n: u64) -> bool noalloc
 extern fn hirsel_core_prompt_line(ctx: u64, data: u64, clock: u64, at: u64, site: u64) -> Outcome noalloc
 extern fn _exit(status: i32) noalloc
 extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
-extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64) -> u64 noalloc
+extern fn hirsel_core_place_tail(ctx: u64, handle: u64, fd: u64, base: u64, n: u64, dst: u64, mask: u64) -> u64 noalloc
 extern fn hirsel_core_test_reactor(ctx: u64, report: u64) -> bool noalloc
 extern fn inet_ntop(family: i32, address: u64, text: u64, size: u32) -> u64 noalloc
 

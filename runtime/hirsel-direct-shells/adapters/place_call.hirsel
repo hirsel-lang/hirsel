@@ -1,184 +1,421 @@
-// The opaque handle names an entry in this run's pinned grant array.
-// Only the launcher selects the wire slot, never a request operand.
-@private_kernel
-fn place_call_slot(ctx: u64, handle: u64, child: bool) -> u64 noalloc {
-    let cfg = config_of(ctx)
-    let input = rt.load64(cfg + 48)
-    let grants = rt.load64(cfg + 24)
-    let slot = (handle - grants) >> 3
-    let mut found = 0xffffffffffffffff
-    if input != 0
-        && handle >= grants
-        && (handle & 7) == 0
-        && slot < rt.load64(cfg + 32)
-        && rt.load64(handle) == handle {
-        let kind = rt.load8(rt.load64(input + 56) + 16 * slot)
-        let launch = rt.borrow(Launch, rt.load64(cfg + 336))
-        if (child && kind == 22 && launch.generation != 0 && launch.caller == 0)
-            || (!child && kind == 21 && launch.caller != 0) {
-            found = slot
-        }
-    }
-    found
-}
+// Rights on a reference: 1 calls a running Place, 2 may also wake it and 4
+// delegates to another Place.
+//
+// Every authority frame is length, opcode, id, parameter index, milliseconds,
+// generation, birth, grant and fence, then its own body at 94. link_issue
+// fills the id, the remaining time and the binding under the attachment lock.
+// No frame names the caller. The launcher stamps it from the attachment.
 
-// The common header is length, opcode, id, parameter index and milliseconds.
-// link_issue assigns the id and remaining time under the attachment lock.
 @private_kernel
-fn place_exchange(
-    ctx: u64,
-    service: u64,
-    slot: u64,
-    birth: u64,
-    start: u64,
-    input: u64,
-    deadline: u64,
-    output: u64,
-    site: u64,
-) -> Outcome noalloc {
-    let n = rt.load64(input + 8)
-    let header = if birth == 0 {
-        37
-    } else {
-        79
-    }
-    let frame = c.calloc(1, header + n)
+fn place_confirm(ctx: u64, service: u64, root: u64, until: u64, site: u64) -> Outcome noalloc {
+    let n = rt.load64(root + 160)
+    let frame = c.calloc(1, 37 + n)
     let mut r = link_status(5)
     if frame != 0 {
-        rt.store64(frame, header + n - 8)
-        rt.store8(
-            frame + 8,
-            if birth == 0 {
-                9
-            } else {
-                10
-            },
-        )
-        rt.store64(frame + 17, slot)
-        if birth != 0 {
-            rt.store8(frame + 29, start)
-            rt.copy(frame + 30, rt.load64(birth), 41)
-        }
-        rt.store64(frame + header - 8, n)
+        rt.store64(frame, 29 + n)
+        rt.store8(frame + 8, 22)
+        rt.store64(frame + 17, rt.load64(root + 32))
+        rt.store64(frame + 29, n)
         if n != 0 {
-            rt.copy(frame + header, rt.load64(input), n)
+            rt.copy(frame + 37, root + 168, n)
         }
         let packet = rt.stack_alloc(bytes[LinkPacket], 8)
         rt.zero(packet, bytes[LinkPacket])
-        r = link_issue(ctx, service, frame, header + n, packet, deadline, site)
+        let time = now(monotonic())
+        r = link_issue(ctx, service, frame, 37 + n, packet, until, 0, 0, site)
         c_void.free(frame)
         if r.status == 0u8 && r.value == 0 {
             let body = link_body(packet)
-            let tag = rt.load8(body + 9)
-            r = if tag == 0 {
-                link_output(ctx, output, body + 10, rt.load64(packet + 16) - 10)
-            } else {
-                link_status(tag)
-            }
+            let code = rt.load8(body + 9)
+            link_lock(service)
+            r = link_status(
+                if code != 0 {
+                    code
+                } else {
+                    c.hirsel_core_place_ref_confirm(
+                        root,
+                        body + 10,
+                        rt.load64(packet + 16) - 10,
+                        time,
+                    )
+                },
+            )
+            link_unlock(service)
+        } else if r.value == 24 {
+            // A confirmation has no effect to be in doubt about.
+            r = link_status(
+                if now(monotonic()) >= until {
+                    20
+                } else {
+                    5
+                },
+            )
         }
         link_packet_drop(packet)
     }
     r
 }
 
+// Confirm the root at most once, and only when its authority is missing or
+// has lapsed. A warm call sends one frame. Never resend an answered request.
 @private_kernel
-fn place_call(
+fn place_issue(
     ctx: u64,
+    service: u64,
     handle: u64,
-    child: bool,
-    birth: u64,
-    start: u64,
-    input: u64,
-    timeout: u64,
+    root: u64,
+    need: u64,
+    frame: u64,
+    n: u64,
+    until: u64,
     output: u64,
     site: u64,
 ) -> Outcome noalloc {
-    let deadline = now(monotonic()) + shared_min(timeout, 10000) * 1000000
-    let service = c.hirsel_core_place_links(ctx, 0)
-    if service == 0 {
-        link_status(4)
-    } else {
-        let slot = place_call_slot(ctx, handle, child)
-        if slot == 0xffffffffffffffff {
-            link_status(4)
-        } else if timeout == 0 {
-            link_status(20)
-        } else if !launch_range(input, 16) || !launch_range(output, 24) || !link_empty(output) {
-            link_status(22)
-        } else if rt.load64(input + 8) > 65536 {
-            link_status(21)
-        } else if !launch_range(rt.load64(input), rt.load64(input + 8))
-            || !launch_range(rt.load64(output), rt.load64(output + 16))
-            || (
-                child
-                    && (
-                        !launch_range(birth, 16)
-                            || start > 1
-                            || rt.load64(birth + 8) != 41
-                            || !launch_range(rt.load64(birth), 41)
-                            || !link_birth(rt.load64(birth))
-                    )
-            ) {
-            link_status(22)
-        } else {
-            place_exchange(ctx, service, slot, birth, start, input, deadline, output, site)
+    let packet = rt.stack_alloc(bytes[LinkPacket], 8)
+    rt.zero(packet, bytes[LinkPacket])
+    let op = rt.load8(frame + 8)
+    rt.store64(frame, n - 8)
+    rt.store64(frame + 17, rt.load64(root + 32))
+    let mut r = link_issue(ctx, service, frame, n, packet, until, handle, need, site)
+    if r.status == 0u8 && r.value == 255 {
+        r = place_confirm(ctx, service, root, until, site)
+        if r.status == 0u8 && r.value == 0 {
+            r = link_issue(ctx, service, frame, n, packet, until, handle, need, site)
+            if r.value == 255 {
+                r = link_status(5)
+            }
         }
+    }
+    if r.status == 0u8 && r.value == 0 {
+        let body = link_body(packet)
+        let code = rt.load8(body + 9)
+        let size = rt.load64(packet + 16) - 10
+        if code != 0 {
+            if code == 3 || code == 4 {
+                link_lock(service)
+                rt.store64(root + 80, 0)
+                link_unlock(service)
+            }
+            r = link_status(code)
+        } else if (op == 24 && size != 8) || (op == 25 && size != 0) {
+            r = link_status(24)
+        } else if op != 25 {
+            r = link_output(ctx, output, body + 10, size)
+        }
+    }
+    link_packet_drop(packet)
+    r
+}
+
+@private_kernel
+fn place_until(timeout: u64) -> u64 noalloc {
+    now(monotonic()) + shared_min(timeout, 10000) * 1000000
+}
+
+@private_kernel
+fn place_output(output: u64) -> bool noalloc {
+    launch_range(output, 24)
+        && link_empty(output)
+        && launch_range(rt.load64(output), rt.load64(output + 16))
+}
+
+@private_kernel
+fn place_service(ctx: u64, handle: u64, root: u64) -> u64 noalloc {
+    let service = c.hirsel_core_place_links(ctx, 0)
+    if service != 0 {
+        rt.store64(
+            root,
+            c.hirsel_core_place_ref_root(
+                ctx,
+                handle,
+                rt.load64(service + rt.offset_of(LinkService, fd)),
+            ),
+        )
+    }
+    if service != 0 && rt.load64(root) != 0 {
+        service
+    } else {
+        0
     }
 }
 
 @private_kernel
-pub fn hirsel_core_hub_call(
+pub fn hirsel_core_places_call(
     ctx: u64,
-    hub: u64,
+    handle: u64,
     input: u64,
-    timeout_ms: u32,
-    output: u64,
-    site: u64,
-) -> Outcome noalloc {
-    place_call(ctx, hub, false, 0, 0, input, rt.u64(timeout_ms), output, site)
-}
-
-@private_kernel
-pub fn hirsel_core_child_call(
-    ctx: u64,
-    child_call: u64,
-    birth: u64,
     start: u32,
-    input: u64,
     timeout_ms: u32,
     output: u64,
     site: u64,
 ) -> Outcome noalloc {
-    place_call(ctx, child_call, true, birth, rt.u64(start), input, rt.u64(timeout_ms), output, site)
+    let until = place_until(rt.u64(timeout_ms))
+    let root = rt.stack_alloc(8, 8)
+    let service = place_service(ctx, handle, root)
+    if service == 0 {
+        link_status(4)
+    } else if timeout_ms == 0u32 {
+        link_status(20)
+    } else if start > 1u32 || !launch_range(input, 16) || !place_output(output) {
+        link_status(22)
+    } else if rt.load64(input + 8) > 65536 {
+        link_status(21)
+    } else if !launch_range(rt.load64(input), rt.load64(input + 8)) {
+        link_status(22)
+    } else {
+        let n = rt.load64(input + 8)
+        let frame = c.calloc(1, 103 + n)
+        if frame == 0 {
+            link_status(5)
+        } else {
+            rt.store8(frame + 8, 23)
+            rt.store8(frame + 94, rt.u64(start))
+            rt.store64(frame + 95, n)
+            if n != 0 {
+                rt.copy(frame + 103, rt.load64(input), n)
+            }
+            let r = place_issue(
+                ctx,
+                service,
+                handle,
+                rt.load64(root),
+                1 + 2 * rt.u64(start),
+                frame,
+                103 + n,
+                until,
+                output,
+                site,
+            )
+            c_void.free(frame)
+            r
+        }
+    }
+}
+
+// The claim waits in the reference until its first use, which is the first
+// time the launcher sees it.
+@private_kernel
+fn place_open(ctx: u64, handle: u64, args: u64) -> Outcome noalloc {
+    let service = c.hirsel_core_place_links(ctx, 0)
+    let birth = rt.load64(args + 8)
+    let entry = rt.load64(args + 16)
+    let mut r = denied()
+    if service != 0
+        && rt.load64(args) != 0
+        && launch_range(birth, 16)
+        && rt.load64(birth + 8) == 41
+        && launch_range(rt.load64(birth), 41)
+        && link_birth(rt.load64(birth))
+        && launch_range(entry, 16)
+        && rt.load64(entry + 8) != 0
+        && rt.load64(entry + 8) <= 1024
+        && launch_range(rt.load64(entry), rt.load64(entry + 8)) {
+        let fd = rt.load64(service + rt.offset_of(LinkService, fd))
+        let p = rt.load64(entry)
+        let n = rt.load64(entry + 8)
+        let tail = c.hirsel_core_place_tail(ctx, handle, fd, p, n, 0, 4096)
+        if tail != 0 {
+            let claim = c.calloc(1, 57 + n + tail)
+            if claim != 0 {
+                rt.store64(claim, rt.load64(args))
+                rt.copy(claim + 8, rt.load64(birth), 41)
+                rt.store64(claim + 49, n)
+                rt.copy(claim + 57, p, n)
+                if c.hirsel_core_place_tail(ctx, handle, fd, p, n, claim + 57 + n, 4096) == tail {
+                    r = c.hirsel_core_place_ref_new(
+                        ctx,
+                        fd,
+                        rt.load64(claim + 57 + n),
+                        claim,
+                        57 + n + tail,
+                    )
+                }
+                c_void.free(claim)
+            }
+        }
+    }
+    r
 }
 
 @private_kernel
-fn place_call_io(ctx: u64, handle: u64, args: u64, mode: u8, site: u64) -> Outcome noalloc {
-    if mode == 2u8 && launch_range(args, 16) {
-        hirsel_core_places_call(ctx, handle, rt.load64(args), rt.load64(args + 8), site)
-    } else if mode == 0u8 && launch_range(args, 24) && rt.load64(args + 8) <= 0xffffffff {
-        hirsel_core_hub_call(
+fn place_attenuate(ctx: u64, handle: u64, args: u64) -> Outcome noalloc {
+    let root = rt.stack_alloc(8, 8)
+    let service = place_service(ctx, handle, root)
+    let rights = rt.load64(args)
+    let validity = rt.load64(args + 8)
+    if service == 0
+        || rights == 0
+        || rights > 7
+        || validity > 0xffffffff
+        || rt.load64(args + 16) > 0xffffffff {
+        denied()
+    } else {
+        c.hirsel_core_place_ref_attenuate(
             ctx,
             handle,
-            rt.load64(args),
-            rt.u32(rt.load64(args + 8)),
+            rights,
+            if validity == 0 {
+                0
+            } else {
+                now(monotonic()) + validity * 1000000
+            },
             rt.load64(args + 16),
+        )
+    }
+}
+
+// Close first, so nothing new passes this reference or its descendants. Zero
+// means every request already sent through them has also been answered.
+@private_kernel
+fn place_revoke(ctx: u64, handle: u64, timeout: u64, site: u64) -> Outcome noalloc {
+    let until = place_until(timeout)
+    let root = rt.stack_alloc(8, 8)
+    let service = place_service(ctx, handle, root)
+    let mut r = link_status(4)
+    let mut pending = service != 0
+    if pending {
+        link_lock(service)
+        rt.store64(handle + 56, 1)
+        link_unlock(service)
+    }
+    while pending {
+        let stop = c.hirsel_core_poll_cancel(ctx, site) != 0u8
+        let s = rt.borrow(LinkService, service)
+        let mut progress = false
+        link_lock(service)
+        if rt.load64(handle + 72) == 0 {
+            r = link_status(0)
+            pending = false
+        } else if stop {
+            r = cancelled()
+            pending = false
+        } else if s.broken != 0 {
+            r = link_status(24)
+            pending = false
+        } else {
+            progress = link_step(service)
+            if !progress && now(monotonic()) >= until {
+                r = link_status(20)
+                pending = false
+            }
+        }
+        link_unlock(service)
+        if pending && !progress {
+            link_pause(ctx, s.fd, 1)
+        }
+    }
+    r
+}
+
+// A delegated grant outlives this run, so only the launcher can bound it.
+// Refuse a local attenuation, whose own bounds the launcher never saw.
+@private_kernel
+fn place_delegate(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noalloc {
+    let until = place_until(rt.load64(args + 48))
+    let root = rt.stack_alloc(8, 8)
+    let service = place_service(ctx, handle, root)
+    let birth = rt.load64(args + 8)
+    let rights = rt.load64(args + 16)
+    let validity = rt.load64(args + 24)
+    let credits = rt.load64(args + 32)
+    let request = rt.load64(args + 40)
+    if service == 0 || rt.load64(root) != handle {
+        link_status(4)
+    } else if rt.load64(args + 48) == 0 {
+        link_status(20)
+    } else if rt.load64(args) == 0
+        || !launch_range(birth, 16)
+        || rt.load64(birth + 8) != 41
+        || !launch_range(rt.load64(birth), 41)
+        || !link_birth(rt.load64(birth))
+        || rights == 0
+        || rights > 7
+        || validity == 0
+        || validity > 0xffffffff
+        || credits == 0
+        || credits > 0xffffffff
+        || !launch_range(request, 16)
+        || rt.load64(request + 8) != 16
+        || !launch_range(rt.load64(request), 16)
+        || !place_output(rt.load64(args + 56))
+        || rt.load64(rt.load64(args + 56) + 16) < 8 {
+        link_status(22)
+    } else {
+        let frame = rt.stack_alloc(171, 8)
+        rt.zero(frame, 171)
+        let body = frame + 94
+        rt.store8(frame + 8, 24)
+        rt.store64(body, rt.load64(args))
+        rt.copy(body + 8, rt.load64(birth), 41)
+        rt.store32(body + 49, rights)
+        rt.store32(body + 53, validity)
+        rt.store32(body + 57, credits)
+        rt.copy(body + 61, rt.load64(request), 16)
+        place_issue(
+            ctx,
+            service,
+            handle,
+            handle,
+            4 | rights,
+            frame,
+            171,
+            until,
+            rt.load64(args + 56),
             site,
         )
-    } else if mode == 1u8
-        && launch_range(args, 40)
+    }
+}
+
+@private_kernel
+fn place_withdraw(ctx: u64, handle: u64, args: u64, site: u64) -> Outcome noalloc {
+    let until = place_until(rt.load64(args + 8))
+    let root = rt.stack_alloc(8, 8)
+    let service = place_service(ctx, handle, root)
+    if service == 0 || rt.load64(root) != handle {
+        link_status(4)
+    } else if rt.load64(args + 8) == 0 {
+        link_status(20)
+    } else if rt.load64(args) == 0 {
+        link_status(22)
+    } else {
+        let frame = rt.stack_alloc(102, 8)
+        rt.zero(frame, 102)
+        rt.store8(frame + 8, 25)
+        rt.store64(frame + 94, rt.load64(args))
+        place_issue(ctx, service, handle, handle, 4, frame, 102, until, 0, site)
+    }
+}
+
+@private_kernel
+fn places_io(ctx: u64, handle: u64, args: u64, mode: u8, site: u64) -> Outcome noalloc {
+    if mode == 0u8
+        && launch_range(args, 32)
+        && args != 0
         && rt.load64(args + 8) <= 1
-        && rt.load64(args + 24) <= 0xffffffff {
-        hirsel_core_child_call(
+        && rt.load64(args + 16) <= 0xffffffff {
+        hirsel_core_places_call(
             ctx,
             handle,
             rt.load64(args),
             rt.u32(rt.load64(args + 8)),
-            rt.load64(args + 16),
-            rt.u32(rt.load64(args + 24)),
-            rt.load64(args + 32),
+            rt.u32(rt.load64(args + 16)),
+            rt.load64(args + 24),
             site,
         )
+    } else if mode == 1u8 && args != 0 {
+        place_open(ctx, handle, args)
+    } else if mode == 2u8 && launch_range(args, 16) {
+        hirsel_core_places_manage(ctx, handle, rt.load64(args), rt.load64(args + 8), site)
+    } else if mode == 3u8 && args != 0 {
+        place_attenuate(ctx, handle, args)
+    } else if mode == 4u8 {
+        place_revoke(ctx, handle, args, site)
+    } else if mode == 5u8 && args != 0 {
+        place_delegate(ctx, handle, args, site)
+    } else if mode == 6u8 && args != 0 {
+        place_withdraw(ctx, handle, args, site)
+    } else if mode == 1u8 || mode == 3u8 {
+        denied()
     } else {
         link_status(22)
     }
