@@ -605,7 +605,7 @@ defines the meaning and validity of each rule.
 | `Listen`, `UdpBind`, `UdpSend` | `cidr: String`, `first_port: u16`, `last_port: u16`. |
 | `Connect` | The same three fields plus `public_only: Option[bool]`. |
 | `UnixRoot`, `UnixListen`, `UnixConnect`, `UnixBind`, `UnixSend` | `label: String`, `path: String`. |
-| `Resolve`, `Tls` | One positional `String`. |
+| `Resolve`, `Tls`, `TlsClient` | One positional `String`. |
 
 ### Foreign modules
 
