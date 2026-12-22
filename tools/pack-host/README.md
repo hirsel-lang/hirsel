@@ -33,6 +33,7 @@ git ls-files -z -- 'tools/pack-host/*.hirsel' 'tools/pack-host/*.hdata' \
 "$H" fmt --check --signatures tools/pack-host/pack-{ops,runtime}/native.hirsel
 "$H" check "$work/workspace/host" --frozen
 "$H" test "$work/workspace/host" --all --frozen --rerun -j 2 --test-timeout 300 \
+  --grant Fs --grant Tasks --grant Clock --grant Random \
   --grant Foreign=local/pack_ops@0/pack/Host --grant Foreign=local/pack_runtime@0/runtime/Host
 "$H" test "$work/workspace/pack-ops" --all --frozen --rerun -j 2 --test-timeout 300 \
   --grant Foreign=local/pack_ops@0/pack/Host --filter /pack/
