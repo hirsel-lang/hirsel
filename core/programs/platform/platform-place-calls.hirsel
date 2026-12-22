@@ -1,0 +1,899 @@
+pub const CALL_RIGHT: u32 = 1
+
+pub const WAKE_RIGHT: u32 = 2
+
+pub const DELEGATE_RIGHT: u32 = 4
+
+const CALL_RIGHTS: u32 = 7
+
+const CALL_ENTRY_BYTES: u64 = 1024
+
+const CALL_VALIDITY_MS: u32 = 300000
+
+const CALL_CREDITS: u32 = 1024
+
+/// The longest one admitted call can run after its confirmation expires.
+const CALL_DRAIN_MS: u64 = 10000
+
+/// Grants one namespace holds at once. A withdrawal names every one it ends.
+const PLACE_CALLS: u64 = 65536
+
+const PLACE_OPENING_BYTES: u64 = 21
+
+const PLACE_CONFIRM: u8 = 22
+
+const PLACE_DELEGATE: u8 = 24
+
+const PLACE_WITHDRAW: u8 = 25
+
+/// `CallEnding` lasts until the launcher reports the withdrawal drained, or
+/// until every confirmation issued under the grant has expired. An ended grant
+/// has no row, and its number is never used again.
+pub type CallState: codec + send = CallLive | CallEnding(sequence: u64, until_ms: u64)
+
+/// A durable right to call one entry of one birth. `parent` is the grant it was
+/// delegated from, and `None` an approval that is checked again on each use.
+pub type CallGrant: codec + send {
+    holder: launcher.Group,
+    target: operator.PlaceIdentity,
+    entry: String,
+    rights: u32,
+    validity_ms: u32,
+    credits: u32,
+    parent: Option[u64],
+    state: CallState
+}
+
+pub type CallTables {
+    grants: store.Table[(u64, u64), CallGrant],
+    asked: store.Table[(u64, Inline[u8, 16]), (Inline[u8, 32], u64)],
+    held: store.Index[(String, u64, Inline[u8, 41]), (u64, u64), CallGrant, ()],
+    targets: store.Index[Inline[u8, 41], (u64, u64), CallGrant, ()],
+    delegated: store.Index[(u64, u64), (u64, u64), CallGrant, ()],
+    ending: store.Index[u64, (u64, u64), CallGrant, ()]
+}
+
+fn call_held(
+    _at: (u64, u64),
+    row: CallGrant,
+) -> Result[List[(String, u64, Inline[u8, 41])], Capacity] {
+    if let CallLive = row.state {
+        return Ok([(string.from(row.holder.name), row.holder.incarnation, row.target.birth)])
+    }
+    Ok(list.new())
+}
+
+fn call_target(_at: (u64, u64), row: CallGrant) -> Result[List[Inline[u8, 41]], Capacity] {
+    Ok([row.target.birth])
+}
+
+fn call_delegated(at: (u64, u64), row: CallGrant) -> Result[List[(u64, u64)], Capacity] {
+    if let Some(parent) = row.parent {
+        return Ok([(at.0, parent)])
+    }
+    Ok(list.new())
+}
+
+fn call_ending(_at: (u64, u64), row: CallGrant) -> Result[List[u64], Capacity] {
+    if let CallEnding(sequence, ..) = row.state {
+        return Ok([sequence])
+    }
+    Ok(list.new())
+}
+
+fn declare_calls(mut d: store.Declare) -> Result[CallTables, store.Error] {
+    let mut grants: store.TableDecl[
+        (u64, u64),
+        CallGrant,
+    ] = store.declare_table(mut d, "platform.place_calls")?
+    let held = store.index(mut d, mut grants, "held", Many, call_held, std.codec.key_of())?
+    let targets = store.index(mut d, mut grants, "targets", Many, call_target, std.codec.key_of())?
+    let delegated = store.index(
+        mut d,
+        mut grants,
+        "delegated",
+        Many,
+        call_delegated,
+        std.codec.key_of(),
+    )?
+    let ending = store.index(mut d, mut grants, "ending", Many, call_ending, std.codec.key_u64())?
+    let asked: store.TableDecl[
+        (u64, Inline[u8, 16]),
+        (Inline[u8, 32], u64),
+    ] = store.declare_table(mut d, "platform.place_call_receipts")?
+    Ok(CallTables(
+        grants: store.finish(mut d, take grants)?,
+        asked: store.finish(mut d, take asked)?,
+        held: take held,
+        targets: take targets,
+        delegated: take delegated,
+        ending: take ending,
+    ))
+}
+
+/// The 65 bytes that name one use of a grant: target, grant number and fence.
+type CallBinding: send {
+    target: operator.PlaceIdentity,
+    grant: u64,
+    fence: u64
+}
+
+fn take_identity(raw: Bytes, mut at: u64) -> Option[operator.PlaceIdentity] {
+    let generation = place_word(raw, mut at)?
+    if list.len(raw) - at < operator.BIRTH_BYTES {
+        return None
+    }
+    let birth = operator.birth_from(list.slice(raw, at, at + operator.BIRTH_BYTES))?
+    at += operator.BIRTH_BYTES
+    Some(place_identity(generation, birth))
+}
+
+fn put_identity(mut out: Bytes, at: operator.PlaceIdentity) {
+    list.put_word_le(mut out, at.namespace_generation)
+    for b in at.birth {
+        list.push(mut out, b)
+    }
+}
+
+fn take_call_binding(raw: Bytes, mut at: u64) -> Option[CallBinding] {
+    Some(CallBinding(
+        target: take_identity(raw, mut at)?,
+        grant: place_word(raw, mut at)?,
+        fence: place_word(raw, mut at)?,
+    ))
+}
+
+fn place_word32(raw: Bytes, mut at: u64) -> Option[u32] noalloc {
+    if list.len(raw) - at < 4u64 {
+        return None
+    }
+    let n: u32 = list.word_le(raw, at)
+    at += 4u64
+    Some(n)
+}
+
+/// The group a birth runs as: the namespace root, or a Place named by its birth.
+fn place_group(
+    tx: store.Tx,
+    t: Tables,
+    space: PlaceNamespace,
+    at: operator.PlaceIdentity,
+) -> Result[launcher.Group, u8] {
+    let birth = at.birth
+    let name = if birth == space.birth {
+        string.from(space.root.name)
+    } else {
+        operator.birth_text(birth)
+    }
+    let Some(row) = store.fetch(tx, t.groups, name) ?=> |_| 5u8 else {
+        return Error(3u8)
+    }
+    if option.is_some(row.retiring) || row.generation != at.namespace_generation {
+        return Error(3u8)
+    }
+    if birth == space.birth && row.incarnation != space.root.incarnation {
+        return Error(3u8)
+    }
+    if birth != space.birth && option.is_none(row.config) {
+        return Error(3u8)
+    }
+    Ok(group_of(name, row.incarnation))
+}
+
+/// What a confirming birth asks for: an approved `Ref` parameter, or an entry
+/// it names through a `Places` parameter or a grant delegated to it.
+type CallClaim: send =
+    ClaimParameter
+    | ClaimEntry(target: operator.PlaceIdentity, entry: String, prefixes: List[Bytes])
+
+fn take_call_claim(raw: Bytes, parameter: u64) -> Option[CallClaim] {
+    let mut at = PLACE_OPENING_BYTES
+    let field = place_field(raw, mut at)?
+    if at != list.len(raw) {
+        return None
+    }
+    if field.start == field.end {
+        return Some(ClaimParameter)
+    }
+    let claim = field_bytes(raw, field)
+    let mut p = 0u64
+    let target = take_identity(claim, mut p)?
+    let entry = string.from(string.view_utf8(field_bytes(claim, place_field(claim, mut p)?))?)
+    if place_word(claim, mut p)? != parameter {
+        return None
+    }
+    let mut prefixes: List[Bytes] = list.new()
+    let count = place_word(claim, mut p)?
+    if count > PLACES_DEPTH {
+        return None
+    }
+    for _ in 0u64 .. count {
+        list.push(mut prefixes, clone(field_bytes(claim, place_field(claim, mut p)?)))
+    }
+    if list.len(claim) - p != 9u64 {
+        return None
+    }
+    Some(ClaimEntry(target, entry: take entry, prefixes: take prefixes))
+}
+
+/// The one approved target of `Ref` parameter `slot`, or `None` when the caller
+/// was not launched with it.
+fn approved_reference(caller: PlacesCaller, slot: u64) -> Option[String] {
+    for b in caller.bindings {
+        if b.kind == Ref && int.widen(b.slot) == slot && list.len(b.values) == 1u64 {
+            return Some(string.from(b.values[0u64]))
+        }
+    }
+    None
+}
+
+fn held_call(
+    tx: store.Tx,
+    t: Tables,
+    holder: launcher.Group,
+    target: operator.PlaceIdentity,
+    entry: String,
+    delegated: bool,
+) -> Result[Option[(u64, CallGrant)], u8] {
+    let at = (string.from(holder.name), holder.incarnation, target.birth)
+    let mut rows = store.lookup(tx, t.calls.held, Included(clone(at)), Included(clone(at)))
+        ?=> |_| 5u8
+    while let Some((key, row)) = store.next_indexed(mut rows) ?=> |_| 5u8 {
+        if key.0 == target.namespace_generation
+            && row.entry == entry
+            && option.is_some(row.parent) == delegated {
+            return Ok(Some((key.1, row)))
+        }
+    }
+    Ok(None)
+}
+
+/// A birth may name what its `Places` parameter lets it list.
+fn claimable(
+    tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    slot: u64,
+    target: operator.PlaceIdentity,
+    prefixes: List[Bytes],
+) -> Result[(), u8] {
+    if target.namespace_generation != caller.at.namespace_generation {
+        return Error(4u8)
+    }
+    let id = places_parameter(tx, t, caller, slot) ?=> |stop| place_stop_status(stop)
+    let Some(found) = store.fetch(tx, t.places.records, target) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    if found.param != id.param || !within_prefixes(found.key, prefixes) {
+        return Error(4u8)
+    }
+    let row = place_config(tx, t, id) ?=> |stop| place_stop_status(stop)
+    Ok(place_permitted(tx, t, id, row, caller.holder, List) ?=> |stop| place_stop_status(stop))
+}
+
+type ConfirmedCall: send {
+    binding: CallBinding,
+    grant: CallGrant,
+    group: launcher.Group
+}
+
+fn confirm_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    claim: CallClaim,
+    slot: u64,
+    tenure: u64,
+) -> Result[ConfirmedCall, u8] {
+    let (target, entry) = match claim {
+        ClaimParameter => {
+            let Some(entry) = approved_reference(caller, slot) else {
+                return Error(4u8)
+            }
+            let Some(
+                space,
+            ) = store.fetch(tx, t.places.namespaces, caller.at.namespace_generation)
+                ?=> |_| 5u8 else {
+                return Error(4u8)
+            }
+            (place_identity(caller.at.namespace_generation, space.birth), entry)
+        },
+        ClaimEntry(target, entry, ..) => (target, string.from(entry)),
+    }
+    if string.byte_len(entry) == 0u64 || string.byte_len(entry) > CALL_ENTRY_BYTES {
+        return Error(22u8)
+    }
+    let Some(
+        mut space,
+    ) = store.fetch(tx, t.places.namespaces, target.namespace_generation) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    let mut held: Option[(u64, CallGrant)] = None
+    if let ClaimEntry(prefixes, ..) = view claim {
+        held = held_call(tx, t, caller.group, target, entry, true)?
+        if option.is_none(held) {
+            claimable(tx, t, caller, slot, target, prefixes)?
+        }
+    }
+    if option.is_none(held) {
+        held = held_call(tx, t, caller.group, target, entry, false)?
+    }
+    let group = place_group(tx, t, space, target)?
+    let (number, grant) = match held {
+        Some((take number, take row)) => (number, take row),
+        None => {
+            let row = CallGrant(
+                holder: clone(caller.group),
+                target,
+                entry: take entry,
+                rights: CALL_RIGHTS,
+                validity_ms: CALL_VALIDITY_MS,
+                credits: CALL_CREDITS,
+                parent: None,
+                state: CallLive,
+            )
+            (put_call(mut tx, t, mut space, row)?, take row)
+        },
+    }
+    Ok(ConfirmedCall(
+        binding: CallBinding(target, grant: number, fence: places_fence(tenure, space)),
+        grant: take grant,
+        group: take group,
+    ))
+}
+
+fn put_call(
+    mut tx: store.Tx,
+    t: Tables,
+    mut space: PlaceNamespace,
+    row: CallGrant,
+) -> Result[u64, u8] {
+    if space.calls_held >= PLACE_CALLS {
+        return Error(10u8)
+    }
+    space.calls_held += 1u64
+    space.calls += 1u64
+    let generation = row.target.namespace_generation
+    store.put(mut tx, t.places.namespaces, generation, clone(space)) ?=> |_| 5u8
+    store.put(mut tx, t.calls.grants, (generation, space.calls), clone(row)) ?=> |_| 5u8
+    Ok(space.calls)
+}
+
+fn within_prefixes(key: Bytes, prefixes: List[Bytes]) -> bool noalloc {
+    for prefix in prefixes {
+        if !list.starts_with(key, prefix) {
+            return false
+        }
+    }
+    true
+}
+
+/// A held grant as the launcher's binding names it. A withdrawal elsewhere in
+/// the namespace raises the fence without ending this grant, so only a fence
+/// from the future is refused.
+fn bound_call(
+    tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    binding: CallBinding,
+    tenure: u64,
+) -> Result[(PlaceNamespace, CallGrant), u8] {
+    let generation = binding.target.namespace_generation
+    let Some(space) = store.fetch(tx, t.places.namespaces, generation) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    let Some(row) = store.fetch(tx, t.calls.grants, (generation, binding.grant)) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    if binding.fence > places_fence(tenure, space)
+        || row.target != binding.target
+        || !launcher.same_group(row.holder, caller.group) {
+        return Error(4u8)
+    }
+    let CallLive = row.state else {
+        return Error(4u8)
+    }
+    Ok((take space, take row))
+}
+
+type DelegateCall: send {
+    binding: CallBinding,
+    receiver: operator.PlaceIdentity,
+    rights: u32,
+    validity_ms: u32,
+    credits: u32,
+    request: Inline[u8, 16]
+}
+
+fn take_delegate_call(raw: Bytes) -> Option[DelegateCall] {
+    let mut at = PLACE_OPENING_BYTES
+    let binding = take_call_binding(raw, mut at)?
+    let receiver = take_identity(raw, mut at)?
+    let rights = place_word32(raw, mut at)?
+    let validity_ms = place_word32(raw, mut at)?
+    let credits = place_word32(raw, mut at)?
+    if list.len(raw) - at != 16u64 {
+        return None
+    }
+    let mut request: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        request[i] = raw[at + i]
+    }
+    Some(DelegateCall(binding, receiver, rights, validity_ms, credits, request))
+}
+
+fn call_request(
+    generation: u64,
+    parent: u64,
+    receiver: launcher.Group,
+    ask: DelegateCall,
+) -> Inline[u8, 32] {
+    let codec: std.codec.Codec[(u64, u64, launcher.Group, u32, u32, u32)] = std.codec.of()
+    let mut raw = b"hirsel platform Place delegation v1\x00"
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut raw,
+        (generation, parent, clone(receiver), ask.rights, ask.validity_ms, ask.credits),
+    ))
+    std.sha256.hash(raw)
+}
+
+fn delegate_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    ask: DelegateCall,
+    tenure: u64,
+) -> Result[u64, u8] {
+    let (mut space, held) = bound_call(tx, t, caller, ask.binding, tenure)?
+    let generation = held.target.namespace_generation
+    if held.rights & DELEGATE_RIGHT == 0u32
+        || ask.rights == 0u32
+        || ask.rights & held.rights != ask.rights {
+        return Error(4u8)
+    }
+    if ask.validity_ms == 0u32
+        || ask.validity_ms > held.validity_ms
+        || ask.credits == 0u32
+        || ask.credits > held.credits {
+        return Error(4u8)
+    }
+    let Some(
+        receiving,
+    ) = store.fetch(tx, t.places.namespaces, ask.receiver.namespace_generation) ?=> |_| 5u8 else {
+        return Error(4u8)
+    }
+    let receiver = place_group(tx, t, receiving, ask.receiver)?
+    let request = call_request(generation, ask.binding.grant, receiver, ask)
+    let seen = store.fetch(tx, t.calls.asked, (generation, ask.request)) ?=> |_| 5u8
+    if let Some((digest, number)) = seen {
+        return if digest == request {
+            Ok(number)
+        } else {
+            Error(4u8)
+        }
+    }
+    if space.operations >= PLACES_OPERATIONS
+        || call_depth(tx, t, generation, held)? >= PLACES_DEPTH {
+        return Error(10u8)
+    }
+    space.operations += 1u64
+    let number = put_call(
+        mut tx,
+        t,
+        mut space,
+        CallGrant(
+            holder: take receiver,
+            target: held.target,
+            entry: string.from(held.entry),
+            rights: ask.rights,
+            validity_ms: ask.validity_ms,
+            credits: ask.credits,
+            parent: Some(ask.binding.grant),
+            state: CallLive,
+        ),
+    )?
+    store.put(mut tx, t.calls.asked, (generation, ask.request), (request, number)) ?=> |_| 5u8
+    Ok(number)
+}
+
+fn call_depth(tx: store.Tx, t: Tables, generation: u64, row: CallGrant) -> Result[u64, u8] {
+    let mut depth = 1u64
+    let mut next = row.parent
+    while let Some(number) = next {
+        depth += 1u64
+        next = match store.fetch(tx, t.calls.grants, (generation, number)) ?=> |_| 5u8 {
+            Some(found) if depth <= PLACES_DEPTH => found.parent,
+            _ => None,
+        }
+    }
+    Ok(depth)
+}
+
+fn call_descends(
+    tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    row: CallGrant,
+    ancestor: u64,
+) -> Result[bool, u8] {
+    let mut next = row.parent
+    for _ in 0u64 .. PLACES_DEPTH {
+        let Some(number) = next else {
+            return Ok(false)
+        }
+        if number == ancestor {
+            return Ok(true)
+        }
+        next = match store.fetch(tx, t.calls.grants, (generation, number)) ?=> |_| 5u8 {
+            Some(found) => found.parent,
+            None => None,
+        }
+    }
+    Ok(false)
+}
+
+/// Grants one withdrawal ends, as the launcher is told them until it drains.
+type CallWithdrawal: codec + send {
+    sequence: u64,
+    generation: u64,
+    fence: u64,
+    grants: List[u64],
+    until_ms: u64
+}
+
+type WithdrawAnswer: codec + send =
+    WithdrawDone
+    | WithdrawJoined(u64)
+    | WithdrawStarted(CallWithdrawal)
+
+fn withdraw_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    binding: CallBinding,
+    grant: u64,
+    tenure: u64,
+    now_ms: u64,
+) -> Result[WithdrawAnswer, u8] {
+    let (mut space, _) = bound_call(tx, t, caller, binding, tenure)?
+    let generation = binding.target.namespace_generation
+    let Some(row) = store.fetch(tx, t.calls.grants, (generation, grant)) ?=> |_| 5u8 else {
+        return if grant != 0u64 && grant <= space.calls {
+            Ok(WithdrawDone)
+        } else {
+            Error(4u8)
+        }
+    }
+    if !call_descends(tx, t, generation, row, binding.grant)? {
+        return Error(4u8)
+    }
+    if let CallEnding(sequence, ..) = row.state {
+        return Ok(WithdrawJoined(sequence))
+    }
+    let mut meta = meta_of(tx, t) ?=> |_| 5u8
+    let sequence = meta.next_incarnation
+    meta.next_incarnation += 1u64
+    store.put(mut tx, t.meta, 0u64, meta) ?=> |_| 5u8
+    let until_ms = int.saturating_add(now_ms, int.widen(CALL_VALIDITY_MS) + CALL_DRAIN_MS)
+    let mut ending: List[u64] = [grant]
+    let mut at = 0u64
+    while at < list.len(ending) {
+        let number = ending[at]
+        at += 1u64
+        let Some(
+            mut found,
+        ) = store.fetch(tx, t.calls.grants, (generation, number)) ?=> |_| 5u8 else {
+            return Error(5u8)
+        }
+        {
+            let mut children = store.lookup(
+                tx,
+                t.calls.delegated,
+                Included((generation, number)),
+                Included((generation, number)),
+            )
+                ?=> |_| 5u8
+            while let Some((key, _)) = store.next_indexed(mut children) ?=> |_| 5u8 {
+                list.push(mut ending, key.1)
+            }
+        }
+        found.state = CallEnding(sequence, until_ms)
+        store.put(mut tx, t.calls.grants, (generation, number), take found) ?=> |_| 5u8
+    }
+    space.withdrawals += 1u64
+    let fence = places_fence(tenure, space)
+    store.put(mut tx, t.places.namespaces, generation, take space) ?=> |_| 5u8
+    Ok(WithdrawStarted(CallWithdrawal(sequence, generation, fence, grants: take ending, until_ms)))
+}
+
+fn drop_calls(mut tx: store.Tx, t: Tables, take rows: List[(u64, u64)]) -> Result[(), store.Error] {
+    for at in rows {
+        if !store.delete(mut tx, t.calls.grants, at)? {
+            continue
+        }
+        if let Some(mut space) = store.fetch(tx, t.places.namespaces, at.0)? {
+            space.calls_held = int.saturating_sub(space.calls_held, 1u64)
+            store.put(mut tx, t.places.namespaces, at.0, take space)?
+        }
+    }
+    Ok(())
+}
+
+/// A retired birth is never a target again, so its grants end with it. A grant
+/// it held stays only while others were delegated from it.
+fn drop_place_calls(mut tx: store.Tx, t: Tables, birth: Inline[u8, 41]) -> Result[(), store.Error] {
+    let mut gone: List[(u64, u64)] = list.new()
+    {
+        let mut rows = store.lookup(tx, t.calls.targets, Included(birth), Included(birth))?
+        while let Some((at, _)) = store.next_indexed(mut rows)? {
+            list.push(mut gone, at)
+        }
+    }
+    let mut held: List[(u64, u64)] = list.new()
+    {
+        let name = operator.birth_text(birth)
+        let mut rows = store.lookup_prefix(tx, t.calls.held, name, std.codec.key_string())?
+        while let Some((at, _)) = store.next_indexed(mut rows)? {
+            list.push(mut held, at)
+        }
+    }
+    for at in held {
+        let mut children = store.lookup(tx, t.calls.delegated, Included(at), Included(at))?
+        if option.is_none(store.next_indexed(mut children)?) {
+            list.push(mut gone, at)
+        }
+    }
+    drop_calls(mut tx, t, take gone)
+}
+
+fn confirmed_reply(caller: PlacesCaller, found: ConfirmedCall) -> Bytes {
+    let mut out: Bytes = list.with_capacity(256)
+    list.push(mut out, 0u8)
+    put_identity(mut out, found.binding.target)
+    list.put_word_le(mut out, found.binding.grant)
+    list.put_word_le(mut out, found.binding.fence)
+    list.put_word_le(mut out, found.grant.rights)
+    list.put_word_le(mut out, found.grant.validity_ms)
+    list.put_word_le(mut out, found.grant.credits)
+    put_identity(mut out, caller.at)
+    list.put_word_le(mut out, found.group.incarnation)
+    put_place_bytes(mut out, string.as_bytes(found.group.name))
+    put_place_bytes(mut out, string.as_bytes(found.grant.entry))
+    out
+}
+
+/// Confirms, delegates or withdraws a call reference. `None` means the answer
+/// waits for the launcher to drain.
+fn call_control_asked(
+    mut h: Host,
+    c: launcher.Child,
+    n: u64,
+    frame: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[Option[Bytes], u8] waits {
+    let caller = places_caller(h, c)?
+    let tenure = h.node.incarnation
+    let mut at = 9u64
+    let slot = place_word(frame, mut at) ?=> |_| 22u8
+    let now_ms = h.observed_ms
+    match frame[0u64] {
+        22u8 => {
+            let claim = take_call_claim(frame, slot) ?=> |_| 22u8
+            let made = {
+                let t = view h.t
+                store.run(
+                    mut h.db,
+                    None,
+                    (
+                        store.copy_env(t),
+                        store.copy_env(caller),
+                        store.copy_env(claim),
+                        slot,
+                        tenure,
+                    ),
+                    fn(mut tx, env) -> Result[ConfirmedCall, u8] {
+                        confirm_in_tx(mut tx, env.0, env.1, env.2, env.3, env.4)
+                    },
+                )
+            }
+            let found = call_decided(mut h, take made)?
+            Ok(Some(confirmed_reply(caller, found)))
+        },
+        24u8 => {
+            let ask = take_delegate_call(frame) ?=> |_| 22u8
+            let made = {
+                let t = view h.t
+                store.run(
+                    mut h.db,
+                    None,
+                    (store.copy_env(t), store.copy_env(caller), store.copy_env(ask), tenure),
+                    fn(mut tx, env) -> Result[u64, u8] {
+                        delegate_in_tx(mut tx, env.0, env.1, env.2, env.3)
+                    },
+                )
+            }
+            let grant = call_decided(mut h, take made)?
+            let mut reply = place_tag(PLACE_OK)
+            list.put_word_le(mut reply, grant)
+            Ok(Some(take reply))
+        },
+        25u8 => {
+            let mut p = PLACE_OPENING_BYTES
+            let binding = take_call_binding(frame, mut p) ?=> |_| 22u8
+            let grant = place_word(frame, mut p) ?=> |_| 22u8
+            if p != list.len(frame) {
+                return Error(22u8)
+            }
+            let made = {
+                let t = view h.t
+                store.run(
+                    mut h.db,
+                    None,
+                    (
+                        store.copy_env(t),
+                        store.copy_env(caller),
+                        store.copy_env(binding),
+                        grant,
+                        tenure,
+                        now_ms,
+                    ),
+                    fn(mut tx, env) -> Result[WithdrawAnswer, u8] {
+                        withdraw_in_tx(mut tx, env.0, env.1, env.2, env.3, env.4, env.5)
+                    },
+                )
+            }
+            let waiter = PlaceCaller(child: clone(c), number: n)
+            match call_decided(mut h, take made)? {
+                WithdrawDone => return Ok(Some(place_tag(PLACE_OK))),
+                WithdrawJoined(sequence) => {
+                    let Some(mut open) = map.remove(mut h.withdrawals, sequence) else {
+                        return Error(5u8)
+                    }
+                    list.push(mut open.waiters, take waiter)
+                    map.insert(mut h.withdrawals, sequence, take open)
+                },
+                WithdrawStarted(take order) => {
+                    list.push(mut out, withdrawal_request(order))
+                    map.insert(
+                        mut h.withdrawals,
+                        order.sequence,
+                        OpenWithdrawal(order: take order, waiters: [take waiter]),
+                    )
+                },
+            }
+            Ok(None)
+        },
+        _ => Error(22u8),
+    }
+}
+
+type OpenWithdrawal: send {
+    order: CallWithdrawal,
+    waiters: List[PlaceCaller]
+}
+
+fn withdrawal_request(order: CallWithdrawal) -> launcher.Request {
+    PlacesWithdrawn(order.sequence, order.generation, order.fence, clone(order.grants))
+}
+
+fn call_decided[R](
+    mut h: Host,
+    take made: Result[store.Outcome[R, u8], store.Error],
+) -> Result[R, u8] waits {
+    match take made {
+        Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {
+            h.unsynced = Some(ticket)
+            synced(mut h) ?=> |_| 24u8
+            Ok(take value)
+        },
+        Ok(Aborted(store.Undone(value: why, ..))) => Error(why),
+        _ => Error(5u8),
+    }
+}
+
+/// The launcher has dropped these grants and finished every call sent under
+/// them, or their confirmations have all expired.
+fn withdrawal_ended(mut h: Host, sequence: u64, mut out: List[launcher.Request]) waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), sequence),
+            fn(mut tx, env) -> Result[(), u8] {
+                let mut gone: List[(u64, u64)] = list.new()
+                {
+                    let mut rows = store.lookup(
+                        tx,
+                        env.0.calls.ending,
+                        Included(env.1),
+                        Included(env.1),
+                    )
+                        ?=> |_| 5u8
+                    while let Some((at, _)) = store.next_indexed(mut rows) ?=> |_| 5u8 {
+                        list.push(mut gone, at)
+                    }
+                }
+                drop_calls(mut tx, env.0, take gone) ?=> |_| 5u8
+                Ok(())
+            },
+        )
+    }
+    if let Error(_) = call_decided(mut h, take made) {
+        return
+    }
+    let Some(ended) = map.remove(mut h.withdrawals, sequence) else {
+        return
+    }
+    for waiter in ended.waiters {
+        list.push(mut out, PlacesAnswered(clone(waiter.child), waiter.number, place_tag(PLACE_OK)))
+    }
+}
+
+fn expired_withdrawals(mut h: Host, wall_ms: u64, mut out: List[launcher.Request]) waits {
+    let mut due: List[u64] = list.new()
+    for (sequence, open) in h.withdrawals {
+        if open.order.until_ms <= wall_ms {
+            list.push(mut due, sequence)
+        }
+    }
+    for sequence in due {
+        withdrawal_ended(mut h, sequence, mut out)
+    }
+}
+
+/// Repeats every withdrawal the launcher has not drained, before the Catalog
+/// answers anything on a new session.
+fn resume_withdrawals(mut h: Host, mut out: List[launcher.Request]) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let mut open: Map[u64, OpenWithdrawal] = map.new()
+    let mut rows = st(store.find(reader, snap, h.t.calls.ending, Unbounded, Unbounded))?
+    while let Some((at, row)) = st(store.next(reader, mut rows))? {
+        let CallEnding(sequence, until_ms) = row.state else {
+            continue
+        }
+        if let Some(mut found) = map.remove(mut open, sequence) {
+            list.push(mut found.order.grants, at.1)
+            map.insert(mut open, sequence, take found)
+            continue
+        }
+        let Some(space) = st(store.get(reader, snap, h.t.places.namespaces, at.0))? else {
+            continue
+        }
+        map.insert(
+            mut open,
+            sequence,
+            OpenWithdrawal(
+                order: CallWithdrawal(
+                    sequence,
+                    generation: at.0,
+                    fence: places_fence(h.node.incarnation, space),
+                    grants: [at.1],
+                    until_ms,
+                ),
+                waiters: list.new(),
+            ),
+        )
+    }
+    for (_, found) in open {
+        list.push(mut out, withdrawal_request(found.order))
+    }
+    h.withdrawals = take open
+    Ok(())
+}
+
+fn withdrawal_timer(h: Host, prior: Option[u64]) -> Option[u64] {
+    let mut next = prior
+    for (_, open) in h.withdrawals {
+        next = Some(
+            match next {
+                Some(at) => order.min(at, open.order.until_ms),
+                None => open.order.until_ms,
+            },
+        )
+    }
+    next
+}

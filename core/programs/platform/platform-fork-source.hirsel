@@ -1,6 +1,5 @@
 type BucketForkSource: codec + send {
     destination: String,
-    class: ClassId,
     origin: ForkOrigin,
     refusal: Option[Bytes],
     pinned: Option[store.ForkRestorePlan],
@@ -19,20 +18,9 @@ type ForkOrigin: codec + send =
     | CutAsked(operator.CutFind)
     | CutOpened(operator.CutFind, operator.CutOpened)
 
-fn fork_class_scope(class: ClassId, grant: runner.ForkGrant) -> Bytes {
-    operator
-        .encode_horizon_scope(HorizonClassScope(
-        string.from(class.hub),
-        grant.hub_incarnation,
-        string.from(class.param),
-        grant.class_incarnation,
-    ))
-}
-
 fn queue_fork_source(
     mut tx: store.Tx,
     t: Tables,
-    class: ClassId,
     job: ForkJob,
     node: u64,
     fleet: Bytes,
@@ -48,19 +36,24 @@ fn queue_fork_source(
     let Some(a) = st(store.fetch(tx, t.assignments, name))? else {
         return Error(Missing("source Store"))
     }
+    let birth = named_birth(name) ?=> |_| Unknown
+    let signed = operator.PlaceIdentity(namespace_generation: w.grant.signed, birth)
     let mut candidate = 0u32
     while candidate < operator.PLACE_ATTEMPT_SPAN {
-        let request = operator.place_request(fleet, node, name, inc, candidate)
+        let request = operator.place_request(
+            fleet,
+            node,
+            name,
+            signed.namespace_generation,
+            candidate,
+        )
         if operator.place_number(request) == a.place {
             break
         }
         candidate += 1u32
     }
-    let scope = fork_class_scope(class, w.grant)
-    if candidate == operator.PLACE_ATTEMPT_SPAN
-        || a.class_removal_owed
-        || a.group_incarnation != inc
-        || a.scope != scope {
+    let scope = operator.place_identity_scope(signed)
+    if candidate == operator.PLACE_ATTEMPT_SPAN || a.group_incarnation != inc || a.scope != scope {
         return Error(Unknown)
     }
     let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
@@ -69,7 +62,7 @@ fn queue_fork_source(
         node,
         incarnation: a.incarnation,
         group: string.from(name),
-        group_incarnation: inc,
+        group_incarnation: signed.namespace_generation,
         allocation_attempt: candidate,
         scope: take scope,
         expected: expected,
@@ -83,7 +76,6 @@ fn queue_fork_source(
         tag,
         BucketForkSource(
             destination: string.from(w.destination),
-            class: clone(class),
             origin: Parent(
                 ParentSource(query: take query, holder: None, issued: None, settled: None),
                 lapsed,
@@ -111,6 +103,11 @@ fn current_source_query(
     }
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
+    let (job, _) = selection_job(rd, snap, h.t, saved.destination)?
+    let w = view job.handoff
+    let Some((inc, expected)) = job.source else {
+        return Error(Unknown)
+    }
     if let Some(plan) = view saved.pinned {
         let tag = bytebuf.view_inline(plan.attempt, 0, 16)
         let founder = st(store.get(rd, snap, h.t.bucket_founders, tag))? ?=> |_| Unknown
@@ -121,18 +118,12 @@ fn current_source_query(
         }
         if let Some(gen) = serving_ready(h, parent.query.group) {
             if parent.query.incarnation == h.node.incarnation
-                && parent.issued
-                    == Some(child_of(parent.query.group, parent.query.group_incarnation, gen)) {
+                && parent.issued == Some(child_of(parent.query.group, inc, gen)) {
                 return Error(Unknown)
             }
         }
     }
-    let (job, _) = selection_job(rd, snap, h.t, saved.destination)?
-    let w = view job.handoff
     let Some(name) = view w.intent.source else {
-        return Error(Unknown)
-    }
-    let Some((inc, expected)) = job.source else {
         return Error(Unknown)
     }
     let source = st(store.get(rd, snap, h.t.groups, name))? ?=> |_| Unknown
@@ -141,31 +132,21 @@ fn current_source_query(
         parent.query.fleet,
         parent.query.node,
         name,
-        inc,
+        parent.query.group_incarnation,
         parent.query.allocation_attempt,
     )
-    if seat.class_removal_owed
-        || seat.scope != parent.query.scope
+    if seat.scope != parent.query.scope
         || seat.group_incarnation != inc
         || operator.place_number(allocated) != seat.place {
         return Error(Unknown)
     }
-    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
-    let hub = st(store.get(rd, snap, h.t.groups, saved.class.hub))? ?=> |_| Retiring
-    check_fork_issuers(h, saved.class, line, job)?
+    let line = approved_fork_line(h, w.grant)?
     if job.incarnation != parent.query.job_generation
         || w.intent.attempt != parent.query.attempt
-        || w.grant.catalog != h.catalog_instance
-        || hub.incarnation != w.grant.hub_incarnation
-        || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
-        || option.is_some(hub.retiring)
-        || line.incarnation != w.grant.class_incarnation
-        || option.is_some(line.ending)
+        || w.grant.signed != parent.query.group_incarnation
         || option.is_some(line.pending)
-        || line.fork != Some(true)
-        || line.retirement_revision != w.grant.revision
-        || !fork_source_eligible(source, saved.class, w)
-        || source.incarnation != parent.query.group_incarnation
+        || !fork_source_eligible(source, w)
+        || source.incarnation != inc
         || expected != parent.query.expected
         || source.store_id != Some((expected.hi, expected.lo)) {
         return Error(Retiring)
@@ -230,6 +211,7 @@ fn fork_source_observed(
     if current_source_query(h, prior)? != q {
         return Error(Denied("stale Fleet fork source"))
     }
+    let source = group_row(h, q.group)? ?=> |_| Unknown
     let Parent(before, _) = view prior.origin else {
         return Error(Unknown)
     }
@@ -279,7 +261,7 @@ fn fork_source_observed(
                 parent.holder = Some(holder)
                 if node == q.node && incarnation == h.node.incarnation {
                     if let Some(gen) = serving_ready(h, q.group) {
-                        let child = child_of(q.group, q.group_incarnation, gen)
+                        let child = child_of(q.group, source.incarnation, gen)
                         if parent.issued != Some(clone(child)) {
                             parent.settled = None
                         }
@@ -473,7 +455,7 @@ fn bucket_selection(
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let (job, _) = selection_job(rd, snap, h.t, work.destination)?
-    let line = st(store.get(rd, snap, h.t.classes, work.class))? ?=> |_| Retiring
+    let line = approved_fork_line(h, job.handoff.grant)?
     let assembly = match view job.handoff.grant.template {
         Some(recipe) => {
             let at = held_template(line, recipe) ?=> |_| Unknown
@@ -493,8 +475,7 @@ fn bucket_selection(
         source: q.expected,
         epoch,
         observed: clone(observed),
-        scope: clone(q.scope),
-        fleet: clone(q.fleet),
+        identity: store.HorizonIdentity(fleet: clone(q.fleet), scope: clone(q.scope)),
         at: clone(job.handoff.intent.at),
         capture: job.capture_bytes,
     )
@@ -596,8 +577,7 @@ fn pin_bucket_point(
                 return Ok(false)
             }
             let (job, resolving) = selection_job(rd, store.snapshot(h.db), h.t, work.destination)?
-            let line = st(store.get(rd, store.snapshot(h.db), h.t.classes, work.class))?
-                ?=> |_| Retiring
+            let line = approved_fork_line(h, job.handoff.grant)?
             if point.activation == 0 {
                 refused = Some(NoHistory)
                 work.refusal = Some(b"\x0e")

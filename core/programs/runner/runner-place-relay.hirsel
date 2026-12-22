@@ -1,56 +1,42 @@
-type HubRelayNote: send = HubStop | HubResult(Result[Bytes, places.CallError])
+type CallNote: send = CallStop | CallResult(Result[Bytes, places.CallError])
 
-type HubFlight {
-    ticket: HubTicket,
+type CallFlight {
+    id: CallId,
     cancelled: Latest[bool],
-    notice: Sender[HubRelayNote],
+    notice: Sender[CallNote],
     running: Task[()]
 }
 
-type HubIntake {
+type CallIntake {
     session: Option[Inline[u8, 16]],
     previous: Option[Inline[u8, 16]],
     last: u64,
-    active: List[HubFlight]
+    called: u64,
+    active: List[CallFlight]
 }
 
-type HubRelay: send {
-    control: HubControl,
+type CallRelay: send {
+    control: CallControl,
     arg: Bytes,
-    link: bool,
-    ticket: HubTicket,
-    answer: Sender[HubWrite],
+    id: CallId,
+    answer: Sender[ControlWrite],
     tasks: Tasks,
-    notice: Sender[HubRelayNote],
-    notices: Receiver[HubRelayNote],
+    notice: Sender[CallNote],
+    notices: Receiver[CallNote],
     quiesced: Receiver[()],
 }
 
-fn hub_error_byte(error: places.CallError) -> u8 noalloc {
-    match error {
-        Denied => 4u8,
-        Gone => 3u8,
-        Busy => 10u8,
-        Deadline => 20u8,
-        TooLarge => 21u8,
-        Malformed => 22u8,
-        Unavailable => 5u8,
-        Failed => 23u8,
-        InDoubt => 24u8,
-    }
-}
-
-fn ticket_error(answer: Sender[HostOut], ticket: HubTicket, error: places.CallError) -> bool {
+fn refuse_call(answer: Sender[HostOut], id: CallId, error: places.CallError) -> bool {
     result
         .is_ok(channel.try_send(
         answer,
-        Reply(PlaceCallAnswer(ticket, hub_place_tag_reply(hub_error_byte(error)))),
+        Reply(call_reply(id, place_tag_reply(call_error_byte(error)))),
     ))
 }
 
 // The Catalog session a ticket names: `Some(true)` when it opens a new one (a Catalog
 // reattach), `Some(false)` for the current one, `None` for the one before it.
-fn hub_session_turn(mut intake: HubIntake, session: Inline[u8, 16]) -> Option[bool] {
+fn call_session_turn(mut intake: CallIntake, session: Inline[u8, 16]) -> Option[bool] {
     if intake.session == Some(session) {
         return Some(false)
     }
@@ -65,8 +51,8 @@ fn hub_session_turn(mut intake: HubIntake, session: Inline[u8, 16]) -> Option[bo
     Some(true)
 }
 
-fn fresh_hub_ticket(mut intake: HubIntake, ticket: HubTicket) -> bool {
-    let Some(turned) = hub_session_turn(mut intake, ticket.0) else {
+fn fresh_ticket(mut intake: CallIntake, ticket: HubTicket) -> bool {
+    let Some(turned) = call_session_turn(mut intake, ticket.0) else {
         return false
     }
     if !turned && ticket.1 <= intake.last {
@@ -76,27 +62,36 @@ fn fresh_hub_ticket(mut intake: HubIntake, ticket: HubTicket) -> bool {
     true
 }
 
-fn hub_stop(flight: HubFlight) {
-    latest.publish(flight.cancelled, arc.new(true))
-    // try_send-drop-ok: a queued stop or completion already wakes the relay.
-    let _ = channel.try_send(flight.notice, HubStop)
+// The launcher numbers its calls upward on this stream; a repeated number is never run twice.
+fn fresh_call(mut intake: CallIntake, n: u64) -> bool {
+    if n <= intake.called {
+        return false
+    }
+    intake.called = n
+    true
 }
 
-fn hub_cancel(intake: HubIntake, ticket: HubTicket) {
+fn stop_call(flight: CallFlight) {
+    latest.publish(flight.cancelled, arc.new(true))
+    // try_send-drop-ok: a queued stop or completion already wakes the relay.
+    let _ = channel.try_send(flight.notice, CallStop)
+}
+
+fn cancel_call(intake: CallIntake, id: CallId) {
     for flight in intake.active {
-        if flight.ticket == ticket {
-            hub_stop(flight);
+        if flight.id == id {
+            stop_call(flight);
             return
         }
     }
 }
 
-fn reap_hub_flights(mut intake: HubIntake) {
-    let mut kept: List[HubFlight] = list.new()
+fn reap_calls(mut intake: CallIntake) {
+    let mut kept: List[CallFlight] = list.new()
     let old = replace(mut intake.active, list.new())
     for take flight in take old {
-        let HubFlight(
-            ticket: ticket,
+        let CallFlight(
+            id,
             cancelled: take cancelled,
             notice: take notice,
             running: take running,
@@ -104,8 +99,8 @@ fn reap_hub_flights(mut intake: HubIntake) {
         if let Error(take active) = task.try_join(take running) {
             list.push(
                 mut kept,
-                HubFlight(
-                    ticket: ticket,
+                CallFlight(
+                    id,
                     cancelled: take cancelled,
                     notice: take notice,
                     running: take active,
@@ -116,12 +111,33 @@ fn reap_hub_flights(mut intake: HubIntake) {
     intake.active = take kept
 }
 
-fn hub_relay_allowance(endpoint: HubEndpoint) -> Option[u64] {
-    let limit = match view endpoint {
-        HubEntry(entry) => entry.bytes_max,
-        DelegatedPlaces(_) => HUB_PLACES_BYTES,
+type CallBound: shareable + send {
+    name: String,
+    bytes_max: u64,
+}
+
+fn call_bounds(exports: List[HostExport]) -> List[CallBound] {
+    let mut out: List[CallBound] = list.with_capacity(list.len(exports))
+    for item in exports {
+        list.push(mut out, CallBound(name: clone(item.entry.name), bytes_max: item.entry.bytes_max))
     }
-    call_relay_allowance(limit)
+    take out
+}
+
+// The relay's room for a call to `entry`. The bounds are those registered at start, so an
+// entry a resident dev generation added since gets the largest of them.
+fn entry_allowance(bounds: List[CallBound], entry: String) -> Option[u64] {
+    let mut largest = 0u64
+    for item in bounds {
+        if item.name == entry {
+            return call_relay_allowance(item.bytes_max)
+        }
+        largest = std.order.max(largest, item.bytes_max)
+    }
+    if largest == 0u64 {
+        return None
+    }
+    call_relay_allowance(largest)
 }
 
 fn call_relay_allowance(limit: u64) -> Option[u64] {
@@ -129,120 +145,41 @@ fn call_relay_allowance(limit: u64) -> Option[u64] {
     int.checked_add(job_charge, 5u64 * 65536u64 + 32768u64)
 }
 
-fn maybe_hub_call(
-    mut intake: HubIntake,
-    table: Option[HubBindings],
-    clock: Clock,
-    tasks: Tasks,
-    head: Sender[HeadInput],
-    answer: Sender[HostOut],
-    source: HubCallSource,
-    ticket: HubTicket,
-    end: Option[u64],
-    take arg: Bytes,
-    link: bool,
-    writer: Sender[HubWrite],
-) -> bool {
-    let Some(bindings) = view table else {
-        return ticket_error(answer, ticket, Denied)
-    }
-    let at: u64 = int.widen(source.binding)
-    if at >= list.len(bindings.rows) {
-        return ticket_error(answer, ticket, Denied)
-    }
-    let allowance = hub_relay_allowance(bindings.rows[at].endpoint)
-    let called = FromChild(clone(source))
-    admit_call(
-        mut intake,
-        clock,
-        tasks,
-        head,
-        answer,
-        take called,
-        ticket,
-        end,
-        take arg,
-        link,
-        writer,
-        allowance,
-    )
-}
-
-fn maybe_owner_call(
-    mut intake: HubIntake,
-    inbound: Option[ChildIn],
-    clock: Clock,
-    tasks: Tasks,
-    head: Sender[HeadInput],
-    answer: Sender[HostOut],
-    take call: OwnerCall,
-    ticket: HubTicket,
-    end: Option[u64],
-    take arg: Bytes,
-    writer: Sender[HubWrite],
-) -> bool {
-    let Some(installed) = view inbound else {
-        return ticket_error(answer, ticket, Denied)
-    }
-    let at: u64 = int.widen(call.row)
-    if at >= list.len(installed.rows) {
-        return ticket_error(answer, ticket, Denied)
-    }
-    let allowance = call_relay_allowance(installed.rows[at].bytes_max)
-    let called = FromOwner(take call)
-    admit_call(
-        mut intake,
-        clock,
-        tasks,
-        head,
-        answer,
-        take called,
-        ticket,
-        end,
-        take arg,
-        false,
-        writer,
-        allowance,
-    )
-}
-
 fn admit_call(
-    mut intake: HubIntake,
+    mut intake: CallIntake,
     clock: Clock,
     tasks: Tasks,
     head: Sender[HeadInput],
     answer: Sender[HostOut],
     take called: CallSource,
-    ticket: HubTicket,
+    id: CallId,
     end: Option[u64],
     take arg: Bytes,
-    link: bool,
-    writer: Sender[HubWrite],
+    writer: Sender[ControlWrite],
     allowance: Option[u64],
 ) -> bool {
     let Some(transferred) = end else {
-        return ticket_error(answer, ticket, Unavailable)
+        return refuse_call(answer, id, Unavailable)
     }
     let now = host.mono_ns(clock)
     let cutoff = std.order.min(transferred, std.clock.deadline_after_ms(now, 10000u64))
     if now >= cutoff {
-        return ticket_error(answer, ticket, Deadline)
+        return refuse_call(answer, id, Deadline)
     }
     if list.len(arg) > 65536u64 {
-        return ticket_error(answer, ticket, TooLarge)
+        return refuse_call(answer, id, TooLarge)
     }
-    reap_hub_flights(mut intake)
+    reap_calls(mut intake)
     if list.len(intake.active) >= 32u64 {
-        return ticket_error(answer, ticket, Busy)
+        return refuse_call(answer, id, Busy)
     }
-    let Some(hub_allowance) = allowance else {
-        return ticket_error(answer, ticket, Busy)
+    let Some(relay_allowance) = allowance else {
+        return refuse_call(answer, id, Busy)
     }
     let cancelled = latest.new(arc.new(false))
-    let (to, inbox): (Sender[HubRelayNote], Receiver[HubRelayNote]) = channel.new(2u64)
+    let (to, inbox): (Sender[CallNote], Receiver[CallNote]) = channel.new(2u64)
     let (active_mark, quiesced): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let ctl = HubControl(
-        ticket: Some(ticket),
+    let ctl = CallControl(
         source: take called,
         head: channel.sender(head),
         clock: clock,
@@ -251,23 +188,22 @@ fn admit_call(
         entered: latest.new(arc.new(false)),
         outstanding: take active_mark,
     )
-    let relay = HubRelay(
+    let relay = CallRelay(
         control: take ctl,
         arg: take arg,
-        link,
-        ticket: ticket,
+        id,
         answer: channel.sender(writer),
         tasks: tasks,
         notice: channel.sender(to),
         notices: take inbox,
         quiesced: take quiesced,
     )
-    match task.try_spawn(tasks, bytes hub_allowance, take relay, serve_hub_relay) {
+    match task.try_spawn(tasks, bytes relay_allowance, take relay, serve_call_relay) {
         Ok(take task_handle) => {
             list.push(
                 mut intake.active,
-                HubFlight(
-                    ticket: ticket,
+                CallFlight(
+                    id,
                     cancelled: take cancelled,
                     notice: take to,
                     running: take task_handle,
@@ -275,19 +211,19 @@ fn admit_call(
             );
             true
         },
-        Error(_) => ticket_error(answer, ticket, Busy),
+        Error(_) => refuse_call(answer, id, Busy),
     }
 }
 
-type HubObserved: send {
+type CallObserved: send {
     tasks: Tasks,
-    job: HubJob,
-    attempt: HubAttempt,
-    note: Sender[HubRelayNote]
+    job: EntryJob,
+    attempt: CallAttempt,
+    note: Sender[CallNote]
 }
 
-fn watch_hub_result(take watched: HubObserved) -> () waits {
-    let HubObserved(
+fn watch_call_result(take watched: CallObserved) -> () waits {
+    let CallObserved(
         tasks: tasks,
         job: take job,
         attempt: take attempt,
@@ -298,7 +234,7 @@ fn watch_hub_result(take watched: HubObserved) -> () waits {
     let done: Result[
         Bytes,
         places.CallError,
-    ] = match task.try_spawn(tasks, bytes budget, (take job, take attempt), run_hub_job) {
+    ] = match task.try_spawn(tasks, bytes budget, (take job, take attempt), run_call_job) {
         Ok(take running) => match task.join(take running) {
             Ok(take result) => take result,
             Error(_) => {
@@ -314,33 +250,33 @@ fn watch_hub_result(take watched: HubObserved) -> () waits {
         },
         Error(_) => Error(Busy),
     }
-    let _ = channel.send(notice, HubResult(take done))
+    let _ = channel.send(notice, CallResult(take done))
 }
 
-fn await_hub_body(relay: HubRelay, take job: HubJob) -> Result[Bytes, places.CallError] waits {
+fn await_call_body(relay: CallRelay, take job: EntryJob) -> Result[Bytes, places.CallError] waits {
     let c = view relay.control
-    hub_control_open(c)?
+    call_control_open(c)?
     let Some(budget) = charge.task(bytes[Result[Bytes, places.CallError]], job.bytes_max) else {
         return Error(Busy)
     }
     let Some(watcher_bytes) = int.checked_add(budget, 73728u64) else {
         return Error(Busy)
     }
-    let watched = HubObserved(
+    let watched = CallObserved(
         tasks: relay.tasks,
         job: take job,
-        attempt: HubAttempt(control: copy_hub_control(c), arg: clone(relay.arg)),
+        attempt: CallAttempt(control: copy_call_control(c), arg: clone(relay.arg)),
         note: channel.sender(relay.notice),
     )
-    let waiter = task.try_spawn(relay.tasks, bytes watcher_bytes, take watched, watch_hub_result)
+    let waiter = task.try_spawn(relay.tasks, bytes watcher_bytes, take watched, watch_call_result)
         ?=> |_| Busy
     let noted = channel.receive_until(relay.notices, At(c.clock, c.end_ns))
-    if let Ok(HubResult(_)) = view noted {} else {
+    if let Ok(CallResult(_)) = view noted {} else {
         latest.publish(c.cancelled, arc.new(true))
     }
     let _ = std.task.cancel_join(take waiter)
     match take noted {
-        Ok(HubResult(take result)) => take result,
+        Ok(CallResult(take result)) => take result,
         _ => {
             let began: bool = latest.read(c.entered)
             Error(
@@ -354,52 +290,46 @@ fn await_hub_body(relay: HubRelay, take job: HubJob) -> Result[Bytes, places.Cal
     }
 }
 
-fn run_hub_relay(
-    relay: HubRelay,
+fn run_call_relay(
+    relay: CallRelay,
     take held: Receiver[()],
 ) -> Result[Bytes, places.CallError] waits {
     let c = view relay.control
-    hub_control_open(c)?
+    call_control_open(c)?
     let (
         answer,
         inbox,
     ): (
-        Sender[Result[HubJob, places.CallError]],
-        Receiver[Result[HubJob, places.CallError]],
+        Sender[Result[EntryJob, places.CallError]],
+        Receiver[Result[EntryJob, places.CallError]],
     ) = channel.new(1u64)
     channel.try_send(
         c.head,
-        HubPrepare(box
-            .new(HubPrepareWork(
+        CallPrepare(box
+            .new(CallPrepareWork(
             held: take held,
-            control: copy_hub_control(c),
+            control: copy_call_control(c),
             arg: clone(relay.arg),
-            link: relay.link,
             answer: take answer,
         ))),
     )
         ?=> |_| Busy
     let job = channel.receive_until(inbox, At(c.clock, c.end_ns)) ?=> |_| Deadline
-    let prepared = job?
-    let application = match view prepared.run {
-        HubApplication(_) => true,
-        HubRegistry(..) | HubLinked => false,
-    }
-    let completed = await_hub_body(relay, take prepared)
+    let completed = await_call_body(relay, job?)
     let began: bool = latest.read(c.entered)
-    if (application && began) || result.is_ok(completed) {
-        let _ = confirm_hub_call(c, false) ?=> |_| InDoubt
+    if began || result.is_ok(completed) {
+        let _ = confirm_place_call(c, false) ?=> |_| InDoubt
     }
     take completed
 }
 
-fn serve_hub_relay(take relay: HubRelay) -> () waits {
+fn serve_call_relay(take relay: CallRelay) -> () waits {
     let (holding, held): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let result = run_hub_relay(relay, take held)
-    let HubRelay(
+    let result = run_call_relay(relay, take held)
+    let CallRelay(
         control: take control,
         answer: take out,
-        ticket: ticket,
+        id,
         quiesced: take ended,
         ..,
     ) = take relay
@@ -409,13 +339,13 @@ fn serve_hub_relay(take relay: HubRelay) -> () waits {
     let cutoff = control.end_ns
     let wake = channel.sender(control.head)
     let _ = take control
-    // Every queued Head or broker turn owns this mark until its local decision returns.
+    // Every queued Head turn owns this mark until its local decision returns.
     // The slot and reply stay here while cancellation joins the last outstanding turn.
     let _ = channel.receive(ended)
     let stopped: bool = latest.read(cancelled)
     let began: bool = latest.read(entered)
     let reply: Bytes = if (stopped || host.mono_ns(clock) >= cutoff) && began {
-        hub_place_tag_reply(hub_error_byte(InDoubt))
+        place_tag_reply(call_error_byte(InDoubt))
     } else {
         match take result {
             Ok(take body) => {
@@ -424,20 +354,20 @@ fn serve_hub_relay(take relay: HubRelay) -> () waits {
                 list.append(mut payload, body)
                 take payload
             },
-            Error(take why) => hub_place_tag_reply(hub_error_byte(take why)),
+            Error(take why) => place_tag_reply(call_error_byte(take why)),
         }
     }
-    write_hub_terminal(out, ticket, take reply, clock, cutoff, cancelled, began)
+    write_call_terminal(out, id, take reply, clock, cutoff, cancelled, began)
     let _ = take holding
     // try_send-drop-ok: a full inbox already wakes the Head to sweep completed work.
     let _ = channel.try_send(wake, HeadWake)
 }
 
-type HubWrite: send =
+type ControlWrite: send =
     OrdinaryWrite(HostOut, Sender[()])
-    | TicketWrite(HubTicket, Bytes, Clock, u64, Latest[bool], bool, Sender[()])
+    | CallWrite(CallId, Bytes, Clock, u64, Latest[bool], bool, Sender[()])
 
-fn ordinary_control_writes(take job: (Receiver[HostOut], Sender[HubWrite])) -> () waits {
+fn ordinary_control_writes(take job: (Receiver[HostOut], Sender[ControlWrite])) -> () waits {
     let (take from, take queue) = take job
     while let Ok(take item) = channel.receive(from) {
         let (done, ack): (Sender[()], Receiver[()]) = channel.new(1u64)
@@ -450,9 +380,9 @@ fn ordinary_control_writes(take job: (Receiver[HostOut], Sender[HubWrite])) -> (
     }
 }
 
-fn write_hub_terminal(
-    to: Sender[HubWrite],
-    ticket: HubTicket,
+fn write_call_terminal(
+    to: Sender[ControlWrite],
+    id: CallId,
     take payload: Bytes,
     clock: Clock,
     end: u64,
@@ -464,25 +394,34 @@ fn write_hub_terminal(
         (),
     ) = channel.try_send(
         to,
-        TicketWrite(ticket, take payload, clock, end, latest.handle(cancelled), began, take done),
+        CallWrite(id, take payload, clock, end, latest.handle(cancelled), began, take done),
     ) {
         let _ = channel.receive(ack)
     }
 }
 
-fn stream_hub_answer(
+fn stream_call_answer(
     mut output: WriteHalf,
-    ticket: HubTicket,
+    id: CallId,
     payload: Bytes,
     until: Until,
 ) -> bool waits {
     let mut header: Bytes = list.with_capacity(36u64)
-    std.codec.put_u32(mut header, int.narrow(32u64 + list.len(payload)))
-    std.codec.put_u32(mut header, 30u32)
-    for i in 0 .. 16u64 {
-        list.push(mut header, ticket.0[i])
+    match id {
+        Ticketed(ticket) => {
+            std.codec.put_u32(mut header, int.narrow(32u64 + list.len(payload)))
+            std.codec.put_u32(mut header, 28u32)
+            for i in 0 .. 16u64 {
+                list.push(mut header, ticket.0[i])
+            }
+            std.codec.put_u64(mut header, ticket.1)
+        },
+        Called(n) => {
+            std.codec.put_u32(mut header, int.narrow(16u64 + list.len(payload)))
+            std.codec.put_u32(mut header, 37u32)
+            std.codec.put_u64(mut header, n)
+        },
     }
-    std.codec.put_u64(mut header, ticket.1)
     std.codec.put_u32(mut header, int.narrow(list.len(payload)))
     let mut sent = 0u64
     let size = list.len(header) + list.len(payload)
@@ -504,17 +443,17 @@ fn stream_hub_answer(
     true
 }
 
-type HubWriter: send {
+type ControlWriter: send {
     tasks: Tasks,
     output: WriteHalf,
     ordinary: Receiver[HostOut],
-    queue: Sender[HubWrite],
-    requests: Receiver[HubWrite],
+    queue: Sender[ControlWrite],
+    requests: Receiver[ControlWrite],
     life: Sender[LifeEvent],
 }
 
-fn write_hub_control(take writer: HubWriter) -> bool waits {
-    let HubWriter(
+fn write_control(take writer: ControlWriter) -> bool waits {
+    let ControlWriter(
         tasks: tasks,
         output: take output,
         ordinary: take ordinary,
@@ -544,7 +483,7 @@ fn write_hub_control(take writer: HubWriter) -> bool waits {
                     return true
                 }
             },
-            TicketWrite(ticket, take body, clock, end, take cancelled, began, take ack) => {
+            CallWrite(id, take body, clock, end, take cancelled, began, take ack) => {
                 let now = host.mono_ns(clock)
                 let stop: bool = latest.read(cancelled)
                 let expired = now >= end || stop
@@ -561,7 +500,7 @@ fn write_hub_control(take writer: HubWriter) -> bool waits {
                         end
                     },
                 )
-                if !stream_hub_answer(mut socket, ticket, payload, until) {
+                if !stream_call_answer(mut socket, id, payload, until) {
                     break
                 }
                 let _ = channel.send(ack, ())

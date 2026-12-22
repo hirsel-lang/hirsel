@@ -2,104 +2,14 @@ pub type OperatorIdentity: codec + send = Uid(u32) | Key(Bytes)
 
 pub type RequestPrincipal: codec + send =
     OperatorPrincipal(OperatorIdentity)
-    | Hub(ClassId, Bytes, Bytes)
+    | removed Hub(ClassedId, Bytes, Bytes)
+    | PlaceMove(PlacesId, Bytes, Bytes)
 
 type UpgradeStart: send =
     MoveCurrent
     | MoveReceipt(Bytes)
     | MoveJoin(Bytes)
     | MoveBegin(Bytes, launcher.Group)
-
-type UpgradeStop: send =
-    MoveGone
-    | MoveUnpublished
-    | MoveBusy
-    | MoveDenied
-    | MoveConflict
-    | MoveStore
-
-fn inspect_child(
-    h: Host,
-    caller: launcher.Child,
-    class: ClassId,
-    f: PlaceFrame,
-    field: PlaceField,
-) -> Bytes waits {
-    if let Error(tag) = manager_link_grant(h, caller, class.param, f.param) {
-        return place_tag(tag)
-    }
-    let raw = field_bytes(f.raw, field)
-    let Some(name) = string.view_utf8(raw) else {
-        return place_tag(PLACE_DENIED)
-    }
-    let row = match group_row(h, name) {
-        Ok(Some(take found)) => take found,
-        Ok(None) => return inspect_registered(h, class, f, name),
-        Error(_) => return place_unavailable(),
-    }
-    let Some(owner) = view row.class else {
-        return place_tag(PLACE_DENIED)
-    }
-    if !same_class(owner, class)
-        || !in_scope(row.class_key, f)
-        || (option.is_some(f.issuer) && f.issuer != row.issuer) {
-        return place_tag(PLACE_DENIED)
-    }
-    if let Some(selected) = view f.template {
-        if row.class_template != Some(clone(field_bytes(f.raw, selected))) {
-            return place_tag(PLACE_DENIED)
-        }
-    }
-    if option.is_some(row.retiring) {
-        return place_tag(PLACE_GONE)
-    }
-    if option.is_some(row.recovery) || option.is_some(f.partition) {
-        return place_unavailable()
-    }
-    inspection_reply(raw, row.activation)
-}
-
-fn inspect_registered(h: Host, class: ClassId, f: PlaceFrame, name: String) -> Bytes waits {
-    let Some(field) = f.registration else {
-        return place_tag(PLACE_GONE)
-    }
-    let recipe = field_bytes(f.raw, field)
-    if f.scope_count != 0u64
-        || runner.place_key_tag(name) != Some(runner.place_class_tag(class.hub, class.param)) {
-        return place_tag(PLACE_DENIED)
-    }
-    let has_recipe = list.len(recipe) != 0u64
-    if let Some(selected) = f.template {
-        if !has_recipe || field_bytes(f.raw, selected) != recipe {
-            return place_tag(PLACE_DENIED)
-        }
-    }
-    let Ok(Some(line)) = class_catalog_row(h, class) else {
-        return place_unavailable()
-    }
-    if is_published(line.code) != has_recipe {
-        return place_tag(PLACE_DENIED)
-    }
-    if has_recipe {
-        let Some(i) = held_template(line, recipe) else {
-            return place_tag(6u8)
-        }
-        if option.is_some(f.issuer) && line.published[i].issuer != f.issuer {
-            return place_tag(PLACE_DENIED)
-        }
-    }
-    if option.is_some(f.partition) {
-        return place_unavailable()
-    }
-    inspection_reply(string.as_bytes(name), 0u64)
-}
-
-fn inspection_reply(raw: Bytes, activation: u64) -> Bytes {
-    let mut reply = place_tag(PLACE_OK)
-    put_place_bytes(mut reply, raw)
-    list.put_word_le(mut reply, activation)
-    take reply
-}
 
 fn upgrade_fates(raw: Bytes) -> Option[places.Fates] {
     if list.len(raw) < 9u64 {
@@ -138,69 +48,50 @@ fn upgrade_fates(raw: Bytes) -> Option[places.Fates] {
 }
 
 type UpgradeGuard: codec + send {
-    issuer: Option[String],
+    holder: Option[Inline[u8, 41]],
+    birth: Inline[u8, 41],
     key: Bytes,
     activation: u64,
-    request_id: Bytes,
-    hub_incarnation: u64,
-    hub_activation: u64,
-    class_incarnation: u64,
+    operation: Inline[u8, 16],
+    root_incarnation: u64,
+    root_activation: u64,
     revision: u64,
     installation: Option[Bytes],
     ceiling: Bytes,
 }
 
-fn upgrade_guard(
-    raw: Bytes,
-    issuer: Option[String],
-    hub: GroupRow,
-    line: ClassRow,
-) -> Option[(UpgradeGuard, places.Fates)] {
+/// The template, predecessor and fates of an upgrade request.
+fn upgrade_body(raw: Bytes) -> Option[(Bytes, u64, places.Fates)] {
     let mut at = 0u64
-    let key = place_field(raw, mut at)?
+    let template = place_field(raw, mut at)?
     let activation = place_word(raw, mut at)?
-    let id = place_field(raw, mut at)?
-    let body = place_field(raw, mut at)?
-    if at != list.len(raw) || id.end - id.start != 16u64 {
-        return None
-    }
-    let fates = upgrade_fates(field_bytes(raw, body))?
-    Some((
-        UpgradeGuard(
-            issuer: clone(issuer),
-            key: clone(field_bytes(raw, key)),
-            activation,
-            request_id: clone(field_bytes(raw, id)),
-            hub_incarnation: hub.incarnation,
-            hub_activation: hub.activation,
-            class_incarnation: line.incarnation,
-            revision: line.retirement_revision,
-            installation: None,
-            ceiling: digest_of(plan_bytes(line.ceiling)),
-        ),
-        take fates,
-    ))
+    let fates = upgrade_fates(list.slice(raw, at, list.len(raw)))?
+    Some((clone(field_bytes(raw, template)), activation, take fates))
 }
 
-fn upgrade_id(class: ClassId, guard: UpgradeGuard) -> Bytes {
-    let identity = plan_bytes((
-        "hirsel.host.places.upgrade.v2",
-        clone(class),
-        guard.hub_incarnation,
-        guard.class_incarnation,
-        clone(guard.request_id),
-    ))
+/// Whether two requests under one operation ask for the same move. What the
+/// Catalog observed when it accepted the first is not part of the request.
+fn same_move(a: UpgradeGuard, b: UpgradeGuard) -> bool {
+    a.holder == b.holder
+        && a.birth == b.birth
+        && a.key == b.key
+        && a.activation == b.activation
+        && a.operation == b.operation
+}
+
+fn upgrade_id(id: PlacesId, operation: Inline[u8, 16]) -> Bytes {
+    let identity = plan_bytes(("hirsel.host.places.upgrade.v3", id.generation, operation))
     clone(list.slice(digest_of(identity), 0u64, 16u64))
 }
 
 fn upgrade_authorized(
     tx: store.Tx,
     t: Tables,
-    class: ClassId,
-    line: ClassRow,
+    class: PlacesId,
+    line: PlacesRow,
     guard: UpgradeGuard,
 ) -> Result[bool, Refused] {
-    let Some(hub) = st(store.fetch(tx, t.groups, class.hub))? else {
+    let Some(hub) = st(store.fetch(tx, t.groups, class.root))? else {
         return Ok(false)
     }
     let revision = match install_hub(tx, t, class, hub)? {
@@ -213,8 +104,8 @@ fn upgrade_authorized(
                 }
                 if binding.retire
                     || option.is_none(binding.fates)
-                    || option.is_some(guard.issuer)
-                    || state.plan.operation != guard.request_id {
+                    || option.is_some(guard.holder)
+                    || state.plan.operation != bytebuf.view_inline(guard.operation, 0, 16) {
                     return Ok(false)
                 }
                 attachment_scope(tx, t, state, binding.target, class, hub, line)?
@@ -226,28 +117,28 @@ fn upgrade_authorized(
     Ok(
         revision == guard.installation
             && guard.ceiling == digest_of(plan_bytes(line.ceiling))
-            && hub.incarnation == guard.hub_incarnation
-            && hub.activation == guard.hub_activation
+            && hub.incarnation == guard.root_incarnation
+            && hub.activation == guard.root_activation
+            && hub.generation == class.generation
             && option.is_none(hub.retiring)
             && option.is_none(hub.record)
             && option.is_none(hub.recovery)
             && option.is_none(line.pending)
-            && option.is_none(line.ending)
-            && line.incarnation == guard.class_incarnation
+            && line.open
             && line.retirement_revision == guard.revision
-            && delegated_commit(tx, t, class, line, guard.issuer, Upgrade)?,
+            && place_allowed(tx, t, class, line, guard.holder, Upgrade)?,
     )
 }
 
-fn upgrade_target(row: RequestRow) -> Option[(ClassId, Bytes)] {
+fn upgrade_target(row: RequestRow) -> Option[(PlacesId, Bytes)] {
     match view row.principal {
-        Hub(class, _, recipe) => Some((clone(class), clone(recipe))),
+        PlaceMove(class, _, recipe) => Some((clone(class), clone(recipe))),
         _ => None,
     }
 }
 
 fn upgrade_check(tx: store.Tx, t: Tables, row: RequestRow, control: bool) -> Result[(), Refused] {
-    let Hub(class, previous, recipe) = view row.principal else {
+    let PlaceMove(class, previous, recipe) = view row.principal else {
         return Ok(())
     }
     let guard: UpgradeGuard = std.codec.decode(std.codec.of(), row.begin)
@@ -258,20 +149,18 @@ fn upgrade_check(tx: store.Tx, t: Tables, row: RequestRow, control: bool) -> Res
     if g.activation != guard.activation
         || g.incarnation != row.group.incarnation
         || option.is_some(g.retiring)
-        || (option.is_some(guard.issuer) && guard.issuer != g.issuer)
-        || g.class_key != guard.key
-        || g.class_template != Some(clone(previous)) {
+        || g.place_key != guard.key
+        || g.place_template != Some(clone(previous)) {
         return Error(Denied("the predecessor changed"))
     }
-    if let Some(line) = st(store.fetch(tx, t.classes, class))? {
+    if let Some(line) = st(store.fetch(tx, t.place_configs, class))? {
         if !upgrade_authorized(tx, t, class, line, guard)? {
-            return Error(Denied("the class approval changed"))
+            return Error(Denied("the Places approval changed"))
         }
         if let Published(roots, _) = view line.code {
-            if option.is_none(line.ending)
-                && (control || option.is_some(held_template(line, previous))) {
+            if line.open && (control || option.is_some(held_template(line, previous))) {
                 if let Some(i) = held_template(line, recipe) {
-                    if (option.is_none(guard.issuer) || line.published[i].issuer == guard.issuer)
+                    if own_template(line.published[i], guard.holder)
                         && template_allowed(
                             line.published[i],
                             line.asset_bytes,
@@ -284,13 +173,13 @@ fn upgrade_check(tx: store.Tx, t: Tables, row: RequestRow, control: bool) -> Res
             }
         }
     }
-    Error(Denied("the class no longer approves both templates"))
+    Error(Denied("the Places configuration no longer approves both templates"))
 }
 
 fn check_narrowing_cutovers(
     tx: store.Tx,
     t: Tables,
-    class: ClassId,
+    class: PlacesId,
     dropped: List[HeldTemplate],
 ) -> Result[(), Refused] {
     if list.len(dropped) == 0u64 {
@@ -300,14 +189,7 @@ fn check_narrowing_cutovers(
     for template in dropped {
         map.insert(mut recipes, clone(template.selector), ())
     }
-    let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
-    while let Some((name, g)) = st(store.next_in(tx, mut groups))? {
-        let Some(owner) = view g.class else {
-            continue
-        }
-        if !same_class(owner, class) {
-            continue
-        }
+    for (name, _) in config_members(tx, t, class)? {
         let Some(deploy) = st(store.fetch(tx, t.deploys, name))? else {
             continue
         }
@@ -321,7 +203,7 @@ fn check_narrowing_cutovers(
         let Some(request) = st(store.fetch(tx, t.requests, d))? else {
             continue
         }
-        if let Hub(_, previous, target) = view request.principal {
+        if let PlaceMove(_, previous, target) = view request.principal {
             if map.contains(recipes, previous) || map.contains(recipes, target) {
                 return Error(Busy(candidate))
             }
@@ -330,107 +212,91 @@ fn check_narrowing_cutovers(
     Ok(())
 }
 
+/// Root holders use any template; a birth only those it published.
+fn own_template(held: HeldTemplate, holder: Option[Inline[u8, 41]]) -> bool {
+    option.is_none(holder) || held.publisher == holder
+}
+
 fn upgrade_begin(
     mut tx: store.Tx,
     t: Tables,
-    class: ClassId,
-    key: Bytes,
+    class: PlacesId,
     recipe: Bytes,
-    registered_template: Option[Bytes],
     guard: UpgradeGuard,
     fates: places.Fates,
-) -> Result[UpgradeStart, UpgradeStop] {
-    let row = (st(store.fetch(tx, t.classes, class)) ?=> |_| MoveStore) ?=> |_| MoveDenied
-    let Published(_, _) = view row.code else {
-        return Error(MoveDenied)
+    now: u64,
+) -> Result[UpgradeStart, PlaceStop] {
+    let row = place_config(tx, t, class)?
+    let record = pst(store.fetch(
+        tx,
+        t.places.records,
+        place_identity(class.generation, guard.birth),
+    ))?
+        ?=> |_| PlaceGone
+    if record.param != class.param || record.key != guard.key {
+        return Error(PlaceDenied)
     }
-    let Some(name_view) = string.view_utf8(key) else {
-        return Error(MoveGone)
+    if record.state != PlaceLive {
+        return Error(PlaceGone)
     }
-    let name = string.from(name_view)
-    if option.is_some(row.ending) {
-        return Error(MoveGone)
+    if !is_published(row.code) || !rst(upgrade_authorized(tx, t, class, row, guard))? {
+        return Error(PlaceDenied)
     }
-    let Some(g) = st(store.fetch(tx, t.groups, name)) ?=> |_| MoveStore else {
-        let Some(previous) = view registered_template else {
-            return Error(MoveGone)
-        }
-        if option.is_none(held_template(row, previous)) {
-            return Error(MoveDenied)
-        }
-        if option.is_none(held_template(row, recipe)) {
-            return Error(MoveUnpublished)
-        }
-        return Error(MoveBusy)
+    let name = operator.birth_text(guard.birth)
+    // A birth without its group is a fork that has not been seated.
+    let g = pst(store.fetch(tx, t.groups, name))? ?=> |_| PlaceBusy
+    if option.is_some(g.retiring) {
+        return Error(PlaceGone)
     }
-    let Some(owner) = view g.class else {
-        return Error(MoveGone)
-    }
-    let Some(previous) = view g.class_template else {
-        return Error(MoveGone)
-    }
-    if option.is_some(g.retiring) || !same_class(owner, class) {
-        return Error(MoveGone)
-    }
-    if !(upgrade_authorized(tx, t, class, row, guard) ?=> |_| MoveStore) {
-        return Error(MoveDenied)
-    }
-    if option.is_some(guard.issuer) && g.issuer != guard.issuer {
-        return Error(MoveDenied)
-    }
-    if g.class_key != guard.key {
-        return Error(MoveDenied)
-    }
-    let Some(i) = held_template(row, recipe) else {
-        return Error(MoveUnpublished)
-    }
-    if option.is_some(guard.issuer) && row.published[i].issuer != guard.issuer {
-        return Error(MoveDenied)
-    }
+    let previous = clone(g.place_template) ?=> |_| PlaceDenied
     let group = group_of(name, g.incarnation)
-    let d = upgrade_id(class, guard)
-    let active = st(store.fetch(tx, t.active, name)) ?=> |_| MoveStore
-    if let Some(prior) = st(store.fetch(tx, t.requests, d)) ?=> |_| MoveStore {
-        let Hub(prior_class, _, prior_target) = view prior.principal else {
-            return Error(MoveConflict)
+    let d = upgrade_id(class, guard.operation)
+    let active = pst(store.fetch(tx, t.active, name))?
+    if let Some(prior) = pst(store.fetch(tx, t.requests, d))? {
+        let PlaceMove(prior_class, prior_source, prior_target) = view prior.principal else {
+            return Error(PlaceConflict)
         }
-        if !same_class(prior_class, class)
+        let asked: UpgradeGuard = std.codec.decode(std.codec.of(), prior.begin)
+            ?=> |_| PlaceStore(Invalid("a recorded upgrade does not decode"))
+        if !same_places(prior_class, class)
             || prior.group.incarnation != g.incarnation
             || prior.group.name != name
             || prior_target != recipe
-            || prior.begin != plan_bytes(guard)
+            || !same_move(asked, guard)
             || plan_bytes(prior.fates) != plan_bytes(Some(clone(fates))) {
-            return Error(MoveConflict)
+            return Error(PlaceConflict)
         }
         if let Done(phase) = view prior.status {
-            if let InstalledPhase(_, _, _) = phase {
-                if previous == recipe {
-                    return Ok(MoveCurrent)
-                }
-                return Ok(MoveReceipt(bytes_with_move(2u8)))
+            if prior_source == prior_target {
+                return Ok(MoveCurrent)
             }
             return Ok(MoveReceipt(upgrade_reply(phase)))
         }
         if active == Some(clone(d)) {
             return Ok(MoveJoin(take d))
         }
-        return Error(MoveStore)
+        return Error(PlaceStore(Invalid("an open upgrade is not its Place's active request")))
+    }
+    let i = held_template(row, recipe) ?=> |_| PlaceUnpublished
+    if !own_template(row.published[i], guard.holder) {
+        return Error(PlaceUnpublished)
     }
     if g.activation != guard.activation {
-        return Error(MoveConflict)
+        return Error(PlaceConflict)
     }
     if option.is_some(active) {
-        return Error(MoveBusy)
+        return Error(PlaceBusy)
     }
+    rst(charge_deploy_tx(mut tx, t, g.tenant, now))?
     let held = view row.published[i]
     let mut grants = launcher.no_grants()
     grants.added = clone(held.grants)
     let mut wanted = RequestRow(
-        principal: Hub(clone(class), clone(previous), clone(recipe)),
+        principal: PlaceMove(clone(class), clone(previous), clone(recipe)),
         begin: plan_bytes(guard),
         group: clone(group),
         input: PublicationInput(clone(held.recipe)),
-        attempt: fresh_attempt(mut tx, t) ?=> |_| MoveStore,
+        attempt: rst(fresh_attempt(mut tx, t))?,
         deadline_ms: 0u64,
         status: Open,
         approved: take grants,
@@ -444,7 +310,7 @@ fn upgrade_begin(
         dedicated: false,
         assets: generation_assets(held.generation),
     )
-    let _ = install_child(
+    let _ = rst(install_child(
         mut tx,
         t,
         class,
@@ -455,15 +321,14 @@ fn upgrade_begin(
         recipe,
         wanted.assets,
         wanted.fates,
-    )
-        ?=> |_| MoveStore
+    ))?
     if previous == recipe {
         wanted.status = Done(InstalledPhase(g.activation, clone(g.assembly), operator.no_report()))
-        st(store.put(mut tx, t.requests, d, wanted)) ?=> |_| MoveStore
+        pst(store.put(mut tx, t.requests, d, wanted))?
         return Ok(MoveCurrent)
     }
-    st(store.put(mut tx, t.requests, d, wanted)) ?=> |_| MoveStore
-    st(store.put(mut tx, t.active, name, clone(d))) ?=> |_| MoveStore
+    pst(store.put(mut tx, t.requests, d, wanted))?
+    pst(store.put(mut tx, t.active, name, clone(d)))?
     Ok(MoveBegin(take d, take group))
 }
 
@@ -490,158 +355,133 @@ fn bytes_with_move(moved: u8) -> Bytes {
     take reply
 }
 
+fn installation_lost(_: DeploymentError) -> PlaceStop {
+    PlaceStore(Missing("the installation could not be read"))
+}
+
+/// The installation revision an upgrade acts under, or `None` outside one. An
+/// attached Place moves only as its reviewed attachment says.
+fn upgrade_revision(
+    h: Host,
+    class: PlacesId,
+    guard: UpgradeGuard,
+    recipe: Bytes,
+    fates: places.Fates,
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let member = deployment_get(h, h.t.install_members, class.root)
+        ?=> |e| installation_lost(take e)
+    let Some(owner) = member else {
+        return Ok(None)
+    }
+    let found = deployment_get(h, h.t.deployment_heads, "app-\(owner:x)")
+        ?=> |e| installation_lost(take e)
+    let head = found ?=> |_| PlaceStore(Missing("the installation has no revision"))
+    let index = attachment_key(class, guard.key)
+    let Some(
+        binding,
+    ) = deployment_get(h, h.t.attachments, index) ?=> |e| installation_lost(take e) else {
+        return Ok(Some(take head))
+    }
+    let deployment = deployment_current(h, binding.revision) ?=> |e| installation_lost(take e)
+    let missing: PlaceStop = PlaceStore(Missing("the attachment lost its review"))
+    let Some(state) = view deployment.installation else {
+        return Error(take missing)
+    }
+    let Some(review) = view state.plan.attachment else {
+        return Error(take missing)
+    }
+    let Some(expected) = view review.expected else {
+        return Error(PlaceDenied)
+    }
+    if binding.retired
+        || review.retire
+        || option.is_some(guard.holder)
+        || state.plan.operation != bytebuf.view_inline(guard.operation, 0, 16)
+        || expected.name != operator.birth_text(guard.birth)
+        || expected.predecessor != Some(guard.activation)
+        || plan_bytes(review.fates) != plan_bytes(Some(clone(fates))) {
+        return Error(PlaceDenied)
+    }
+    let publication = (
+        deployment_get(h, h.t.publications, state.plan.operation) ?=> |e| installation_lost(take e)
+    )
+        ?=> |_| PlaceUnpublished
+    let Some(link) = view publication.admitted else {
+        return Error(PlaceUnpublished)
+    }
+    if link.selector != recipe {
+        return Error(PlaceDenied)
+    }
+    Ok(Some(clone(binding.revision)))
+}
+
 fn upgrade_asked(
     mut h: Host,
-    class: ClassId,
-    hub: GroupRow,
+    id: PlacesId,
+    caller: PlacesCaller,
     c: launcher.Child,
     n: u64,
     key: Bytes,
-    raw: Bytes,
-    f: PlaceFrame,
+    birth: Inline[u8, 41],
+    operation: Inline[u8, 16],
+    body: Bytes,
     mut out: List[launcher.Request],
-) -> Option[Bytes] waits {
-    if let Error(tag) = manager_link_grant(h, c, class.param, f.param) {
-        return Some(place_tag(tag))
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let Some((recipe, activation, fates)) = upgrade_body(body) else {
+        return Ok(Some(publish_text(12u8, "invalid trigger fates")))
     }
-    let Some(template) = f.template else {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    if !in_scope(key, f) || option.is_some(hub.retiring) {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    let Ok(Some(line)) = class_catalog_row(h, class) else {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    if !is_published(line.code) {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    // The Hub Runner sends an empty PlaceKey when its registry has no live child.
-    if list.len(key) == 0u64 {
-        return Some(place_tag(PLACE_GONE))
-    }
-    let recipe = field_bytes(f.raw, template)
-    let registered_template: Option[Bytes] = match f.registration {
-        Some(old) if old.start != old.end => Some(clone(field_bytes(f.raw, old))),
-        _ => None,
-    }
-    let Some((initial, fates)) = upgrade_guard(raw, f.issuer, hub, line) else {
-        return Some(publish_text(12u8, "invalid trigger fates"))
-    }
-    let mut guard = take initial
-    match deployment_get(h, h.t.install_members, class.hub) {
-        Ok(Some(owner)) => {
-            let Ok(Some(head)) = deployment_get(h, h.t.deployment_heads, "app-\(owner:x)") else {
-                return Some(place_unavailable())
-            }
-            guard
-                .installation = match deployment_get(
-                h,
-                h.t.attachments,
-                attachment_key(class, guard.key),
-            ) {
-                Ok(Some(binding)) => {
-                    let Ok(deployment) = deployment_current(h, binding.revision) else {
-                        return Some(place_unavailable())
-                    }
-                    let Some(state) = view deployment.installation else {
-                        return Some(place_unavailable())
-                    }
-                    let Some(review) = view state.plan.attachment else {
-                        return Some(place_unavailable())
-                    }
-                    let Some(expected) = view review.expected else {
-                        return Some(place_tag(PLACE_DENIED))
-                    }
-                    if binding.retired
-                        || review.retire
-                        || option.is_some(guard.issuer)
-                        || state.plan.operation != guard.request_id
-                        || string.as_bytes(expected.name) != key
-                        || expected.predecessor != Some(guard.activation)
-                        || plan_bytes(review.fates) != plan_bytes(Some(clone(fates))) {
-                        return Some(place_tag(PLACE_DENIED))
-                    }
-                    let Ok(
-                        Some(publication),
-                    ) = deployment_get(h, h.t.publications, state.plan.operation) else {
-                        return Some(place_unavailable())
-                    }
-                    let Some(link) = view publication.admitted else {
-                        return Some(place_unavailable())
-                    }
-                    if link.selector != recipe {
-                        return Some(place_tag(PLACE_DENIED))
-                    }
-                    Some(clone(binding.revision))
-                },
-                Ok(None) => Some(take head),
-                Error(_) => return Some(place_unavailable()),
-            }
-        },
-        Ok(None) => (),
-        Error(_) => return Some(place_unavailable()),
-    }
-    if let Error(why) = charge_deploy(mut h, hub.tenant) {
-        return Some(publish_stop(why))
-    }
-    let made = {
-        let t = view h.t
-        store.run(
-            mut h.db,
-            None,
-            (
-                store.copy_env(t),
-                store.copy_env(class),
-                store.copy_env(key),
-                store.copy_env(recipe),
-                store.copy_env(registered_template),
-                store.copy_env(guard),
-                store.copy_env(fates),
-            ),
-            fn(mut tx, env) -> Result[UpgradeStart, UpgradeStop] {
-                upgrade_begin(mut tx, env.0, env.1, env.2, env.3, env.4, env.5, env.6)
-            },
-        )
-    }
-    let plan = match take made {
-        Ok(Committed(store.Done(value: take intent, ticket: ticket, ..))) => {
-            h.routes_dirty = true
-            h.unsynced = Some(ticket)
-            take intent
-        },
-        Ok(Aborted(store.Undone(value: why, ..))) => return Some(
-            match why {
-                MoveGone => place_tag(PLACE_GONE),
-                MoveUnpublished => place_tag(6u8),
-                MoveBusy => place_tag(10u8),
-                MoveDenied => place_tag(PLACE_DENIED),
-                MoveConflict => place_tag(PLACE_CONFLICT),
-                MoveStore => place_tag(25u8),
-            },
+    let root = (group_row(h, id.root) ?=> |e| PlaceStore(take e)) ?=> |_| PlaceDenied
+    let line = (places_config_row(h, id) ?=> |e| PlaceStore(take e)) ?=> |_| PlaceDenied
+    let mut guard = UpgradeGuard(
+        holder: caller.holder,
+        birth,
+        key: clone(key),
+        activation,
+        operation,
+        root_incarnation: root.incarnation,
+        root_activation: root.activation,
+        revision: line.retirement_revision,
+        installation: None,
+        ceiling: digest_of(plan_bytes(line.ceiling)),
+    )
+    guard.installation = upgrade_revision(h, id, guard, recipe, fates)?
+    let made = store.run(
+        mut h.db,
+        None,
+        (
+            store.copy_env(h.t),
+            store.copy_env(id),
+            store.copy_env(recipe),
+            store.copy_env(guard),
+            store.copy_env(fates),
+            store.copy_env(h.observed_ms),
         ),
-        _ => return Some(place_unavailable()),
+        fn(mut tx, env) -> Result[UpgradeStart, PlaceStop] {
+            upgrade_begin(mut tx, env.0, env.1, env.2, env.3, env.4, env.5)
+        },
+    )
+    let plan = match place_decided(mut h, take made) {
+        Ok(take start) => take start,
+        // The Catalog may have recorded the move before it failed.
+        Error(PlaceStore(_)) => return Ok(Some(place_tag(25u8))),
+        Error(take why) => return Error(take why),
     }
     let (d, group): (Bytes, Option[launcher.Group]) = match take plan {
-        MoveCurrent => return Some(bytes_with_move(1u8)),
-        MoveReceipt(take answer) => return Some(take answer),
+        MoveCurrent => return Ok(Some(bytes_with_move(1u8))),
+        MoveReceipt(take answer) => return Ok(Some(take answer)),
         MoveJoin(take d) => (take d, None),
         MoveBegin(take d, take g) => (take d, Some(take g)),
     }
-    let call = PlaceCaller(child: clone(c), number: n)
-    if let Some(take joining) = map.remove(mut h.upgrades, d) {
-        let mut calls = take joining
-        list.push(mut calls, take call)
-        map.insert(mut h.upgrades, clone(d), take calls)
-    } else {
-        let mut calls: List[PlaceCaller] = list.new()
-        list.push(mut calls, take call)
-        map.insert(mut h.upgrades, clone(d), take calls)
+    let mut calls: List[PlaceCaller] = match map.remove(mut h.upgrades, d) {
+        Some(take joining) => take joining,
+        None => list.new(),
     }
+    list.push(mut calls, PlaceCaller(child: clone(c), number: n))
+    map.insert(mut h.upgrades, clone(d), take calls)
     if let Some(g) = group {
         continue_upgrade(mut h, g.name, d, mut out)
     }
-    None
+    Ok(None)
 }
 
 fn notify_upgrades(mut h: Host, mut out: List[launcher.Request]) waits {
@@ -670,7 +510,7 @@ fn active_upgrade(h: Host, name: String) -> Option[(Bytes, RequestRow)] waits {
     let Ok(Some(r)) = request_row(h, d) else {
         return None
     }
-    if let Hub(..) = r.principal {
+    if let PlaceMove(..) = r.principal {
         if let Open = r.status {
             return Some((clone(d), clone(r)))
         }
@@ -686,12 +526,22 @@ fn continue_upgrade(mut h: Host, name: String, d: Bytes, mut out: List[launcher.
         fail_request(mut h, d, StoreClass, "the upgrade has no target")
         return
     }
-    let Ok(Some(line)) = class_catalog_row(h, class) else {
-        fail_request(mut h, d, DeniedClass, "the class no longer holds the target template")
+    let Ok(Some(line)) = places_config_row(h, class) else {
+        fail_request(
+            mut h,
+            d,
+            DeniedClass,
+            "the Places configuration no longer holds the target template",
+        )
         return
     }
     let Some(i) = held_template(line, recipe) else {
-        fail_request(mut h, d, DeniedClass, "the class no longer holds the target template")
+        fail_request(
+            mut h,
+            d,
+            DeniedClass,
+            "the Places configuration no longer holds the target template",
+        )
         return
     }
     if let Error(why) = start_upgrade(mut h, name, d, row, line.published[i], mut out) {
@@ -786,7 +636,7 @@ fn control_target_held(h: Host, name: String, assembly: Bytes) -> bool waits {
     let Some((class, recipe)) = upgrade_target(request) else {
         return false
     }
-    let Ok(Some(line)) = class_catalog_row(h, class) else {
+    let Ok(Some(line)) = places_config_row(h, class) else {
         return false
     }
     let Published(roots, _) = view line.code else {
@@ -795,7 +645,7 @@ fn control_target_held(h: Host, name: String, assembly: Bytes) -> bool waits {
     let Some(i) = held_template(line, recipe) else {
         return false
     }
-    option.is_none(line.ending)
+    line.open
         && line.published[i].assembly == assembly
         && line.published[i].generation == launch_generation(request.assets)
         && template_allowed(line.published[i], line.asset_bytes, line.ceiling, roots)
@@ -828,7 +678,7 @@ pub fn deliver_horizon_policies(
     scope: Bytes,
     policies: List[store.horizon.SignedHorizonPolicy],
 ) -> Result[(), Refused] waits {
-    if option.is_none(operator.decode_horizon_scope(scope)) {
+    if !names_a_scope(scope) {
         return Error(Denied("invalid horizon scope"))
     }
     let Some(node_enrolled) = h.node.enrolled else {
@@ -901,11 +751,11 @@ fn control_selection(
     let (
         binding,
         n_place,
-    ) = if option.is_some(group.class) && option.is_none(group.class_template) {
-        if list.len(group.class_binding) != 32 || group.class_n_place == 0 {
-            return Error(Missing("pinned class release binding"))
+    ) = if option.is_some(group.config) && option.is_none(group.place_template) {
+        if list.len(group.place_binding) != 32 || group.place_n == 0 {
+            return Error(Missing("pinned Place release binding"))
         }
-        (clone(group.class_binding), group.class_n_place)
+        (clone(group.place_binding), group.place_n)
     } else {
         let Some(recorded) = view group.open_binding else {
             return Error(Missing("the child has no recorded release binding"))
@@ -916,7 +766,7 @@ fn control_selection(
         activation: group.activation,
         store_id: id,
         binding: take binding,
-        allowance: group.class_root_limit,
+        allowance: group.place_root_limit,
         n_place,
         witness: witness,
         claim: start_claim(group),
@@ -1178,7 +1028,7 @@ fn select_upgrade(
     let Some(row) = st(store.fetch(tx, t.requests, d))? else {
         return Ok(())
     }
-    let Hub(class, previous, target) = view row.principal else {
+    let PlaceMove(class, previous, target) = view row.principal else {
         return Ok(())
     }
     if new {
@@ -1190,15 +1040,15 @@ fn select_upgrade(
         clone(previous)
     }
     if new {
-        let line = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
+        let line = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
         let Some(i) = held_template(line, recipe) else {
             return Error(Missing("held target"))
         }
-        g.class_root_limit = line.published[i].root_limit
+        g.place_root_limit = line.published[i].root_limit
         bind_publication(tx, t, class, line, line.published[i], mut g)?
         g.birth_receipt = None
     }
-    g.class_template = Some(take recipe)
+    g.place_template = Some(take recipe)
     Ok(())
 }
 
@@ -1212,7 +1062,9 @@ fn interrupt_unstarted_upgrades(mut h: Host) waits {
     let mut interrupted_ids: List[Bytes] = list.new()
     let mut active = take scanned
     while let Ok(Some((name, d))) = store.next(reader, mut active) {
-        if let Ok(Some(RequestRow(principal: Hub(..), status: Open, ..))) = request_row(h, d) {
+        if let Ok(
+            Some(RequestRow(principal: PlaceMove(..), status: Open, ..)),
+        ) = request_row(h, d) {
             if option.is_none(deploy_of(h, name, d)) {
                 list.push(mut interrupted_ids, clone(d))
             }

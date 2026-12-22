@@ -560,7 +560,7 @@ define the two subsets used by test overrides.
 | `Cred` | `parameter: String`, `source: String` and `policy: String`. |
 | `Foreign(String)` | Foreign interface approval. |
 | `Loader(String)` | Named pool for a [Loader binding](launch.md#release-recipe-and-host-assembly). |
-| `Places` | `parameter: String` and `class: String` grant one approved Place class to a Hub. |
+| `Places` | `parameter: String` and `class: String` grant the program one approved Place class. |
 | `Ref` | `parameter: String` and `entry: String` grant a serving execution one typed `places.Ref[A, R]` to that entry. The assignment names the birth. |
 | `Exec` | `policy: String` and `profiles: List[String]` select [process execution policy](exec.md). |
 | `InstalledExec` | As `Exec`, with `policy` a path beneath the installation root, the directory that holds the running image. See [installed policies](exec.md#installed-policies). |

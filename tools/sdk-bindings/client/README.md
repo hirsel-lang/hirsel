@@ -73,7 +73,7 @@ the render thread samples ([Link in a Worker](../../../docs/spec/sdk.md#link-in-
 
 ## Dynamic bindings
 
-When the Place is only known at runtime, decode its binary Describe v13 once. The generated
+When the Place is only known at runtime, decode its binary Describe v14 once. The generated
 `sdk/client/` directory can be installed as `@hirsel/client`. In a browser serving the SDK
 directly, import the same exports from `./sdk/client/live.js`.
 

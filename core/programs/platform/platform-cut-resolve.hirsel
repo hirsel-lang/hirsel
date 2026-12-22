@@ -5,18 +5,6 @@ type CutResolve: codec + send {
     answer: Option[Bytes],
 }
 
-fn resolve_name(ask: runner.CutResolveAsk, grant: runner.ForkGrant) -> String {
-    let key = plan_bytes((
-        grant.hub_store,
-        grant.hub_incarnation,
-        grant.class_incarnation,
-        clone(grant.room),
-        clone(grant.issuer),
-        clone(ask.request_id),
-    ))
-    runner.place_key_from(grant.class_tag, b"hirsel.cut.resolve", 0, key)
-}
-
 fn resolve_key(name: String) -> Bytes {
     let nonce = runner.fork_attempt(name)
     clone(bytebuf.view_inline(nonce, 0, 16))
@@ -52,264 +40,227 @@ fn directory_job(
     Ok(Some((clone(open.job), true)))
 }
 
-fn resolve_cut_asked(
+/// What became of a request to resolve a cut inside its transaction.
+type CutAsked: send = CutMissed(ForkHandoff) | CutKnown(Bytes) | CutStarted(DirectoryFork, ForkJob)
+
+fn cut_request(
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    from: ForkAsk,
+    mode: places.CutMode,
+) -> Inline[u8, 32] {
+    let mut raw = b"hirsel platform Places cut v1\x00"
+    list.append(mut raw, plan_bytes((clone(id), holder, clone(from), clone(mode))))
+    std.sha256.hash(raw)
+}
+
+fn cut_asked(
     mut h: Host,
-    child: launcher.Child,
-    hub: GroupRow,
-    class: ClassId,
-    f: PlaceFrame,
-    tag: PlaceField,
-    fence: PlaceField,
-    body: PlaceField,
+    id: PlacesId,
+    caller: PlacesCaller,
+    from: ForkAsk,
+    mode: places.CutMode,
     mut out: List[launcher.Request],
-) -> Bytes waits {
-    let co: std.codec.Codec[runner.CutResolveAsk] = std.codec.of()
-    let Ok(ask) = std.codec.decode(co, field_bytes(f.raw, body)) else {
-        return place_tag(PLACE_DENIED)
+) -> Result[Bytes, PlaceStop] waits {
+    let node = fork_node(h)
+    let serving = serving_ready(h, operator.birth_text(from.expected))
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (
+                store.copy_env(t),
+                store.copy_env(id),
+                caller.holder,
+                store.copy_env(from),
+                store.copy_env(mode),
+                take node,
+                serving,
+            ),
+            fn(mut tx, e) -> Result[CutAsked, PlaceStop] {
+                let request = cut_request(e.1, e.2, e.3, e.4)
+                if let Some(
+                    receipt,
+                ) = pst(store.fetch(tx, e.0.places.receipts, (e.1.generation, e.3.operation)))? {
+                    if receipt.request != request {
+                        return Error(PlaceConflict)
+                    }
+                    return cut_known(mut tx, e.0, cut_name(request), option.is_some(e.5))
+                }
+                cut_started(mut tx, e.0, e.1, e.2, e.3, e.4, request, e.5, e.6)
+            },
+        )
     }
-    let approval = match current_fork_approval(
-        h,
-        child,
-        hub,
-        class,
-        f,
-        field_bytes(f.raw, tag),
-        field_bytes(f.raw, fence),
-    ) {
-        Ok(take a) => take a,
-        Error(take why) => return take why,
+    match place_decided(mut h, take made)? {
+        CutKnown(take answer) => Ok(take answer),
+        CutStarted(work, job) => {
+            list.push(mut out, directory_fork_command(work, job, h.node.incarnation))
+            Ok(place_tag(PLACE_BUSY))
+        },
+        CutMissed(
+            w,
+        ) => Ok(answer_cut_miss(
+            mut h,
+            w.destination,
+            w.grant.tenant,
+            from.at,
+            cut_scope(w.grant, w.intent.parent_key, w.intent.expected_source),
+            mode,
+        )),
     }
-    if !in_scope(ask.parent_key, f) {
-        return place_tag(PLACE_DENIED)
+}
+
+fn cut_name(request: Inline[u8, 32]) -> String {
+    let digest = std.hex.encode(bytebuf.view_inline(request, 0, 18))
+    "cut-\(digest)"
+}
+
+/// Where a cut that was already asked for stands.
+fn cut_known(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    enrolled: bool,
+) -> Result[CutAsked, PlaceStop] {
+    let nonce = resolve_key(name)
+    let open = pst(store.fetch(tx, t.cut_resolves, nonce))?
+        ?=> |_| PlaceStore(Invalid("a cut receipt without its row"))
+    if let Some(answer) = view open.answer {
+        if answer == b"\x0d" {
+            return Ok(CutMissed(clone(open.job.handoff)))
+        }
+        return Ok(CutKnown(clone(answer)))
     }
-    if let Some(room) = view ask.room {
-        if room != approval.grant.room {
-            return place_tag(PLACE_DENIED)
+    if option.is_some(open.pin) {
+        return Ok(CutKnown(place_tag(PLACE_BUSY)))
+    }
+    if !enrolled {
+        if let Some(work) = pst(store.fetch(tx, t.directory_forks, nonce))? {
+            return Ok(CutStarted(take work, clone(open.job)))
+        }
+    } else if option.is_some(pst(store.fetch(tx, t.bucket_fork_sources, nonce))?) {
+        if rst(cut_source_live(tx, t, open.job))? {
+            return Ok(CutKnown(place_tag(PLACE_BUSY)))
+        }
+        rst(settle_cut_resolve(mut tx, t, name, b"\x0d"))?
+        return Ok(CutMissed(clone(open.job.handoff)))
+    }
+    rst(settle_cut_resolve(mut tx, t, name, b"\x19"))?
+    Ok(CutKnown(b"\x19"))
+}
+
+fn cut_started(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    from: ForkAsk,
+    mode: places.CutMode,
+    request: Inline[u8, 32],
+    node: Option[(u64, u64, Bytes)],
+    serving: Option[u64],
+) -> Result[CutAsked, PlaceStop] {
+    let (root, line) = fork_permitted(tx, t, id, holder)?
+    let name = cut_name(request)
+    let nonce = resolve_key(name)
+    let none: Bytes = b""
+    let origin = fork_origin_found(tx, t, id, holder, from, line)?
+    let lost = ForkOriginFound(source: None, template: None)
+    let w = fork_handoff(
+        tx,
+        t,
+        id,
+        holder,
+        from,
+        line,
+        root,
+        option.unwrap_or(take origin, take lost),
+        name,
+        none,
+        none,
+    )?
+    let (incarnation, expected) = match fork_parent_identity(tx, t, w) {
+        Ok(found) => found,
+        Error(Unknown) => return Ok(CutMissed(take w)),
+        Error(Missing(_)) => return Ok(CutKnown(b"\x0e")),
+        Error(take why) => return Error(refused_stop(take why)),
+    }
+    let place = operator.birth_text(from.expected)
+    if option.is_none(node) {
+        if let Promotable(..) = mode {
+            return Ok(CutKnown(b"\x12"))
+        }
+        if option.is_some(pst(store.fetch(tx, t.standalone_buckets, incarnation))?)
+            || option.is_some(pst(store.fetch(tx, t.assignments, place))?) {
+            return Ok(CutKnown(b"\x12"))
+        }
+        if option.is_none(serving) {
+            return Error(PlaceBusy)
         }
     }
-    let source = view ask.expected_source
-    if list.len(ask.request_id) != 16u64
-        || runner.place_key_tag(source) != Some(clone(approval.grant.class_tag)) {
-        return place_tag(PLACE_DENIED)
+    let mut u = rst(usage_of(tx, t, root.tenant))?
+    let q = rst(quota_of(tx, t, root.tenant))? ?=> |_| PlaceBusy
+    let budget = q.fork ?=> |_| PlaceBusy
+    if u.fork_workers >= budget.workers
+        || budget.job_capture_bytes
+            > int.saturating_sub(budget.capture_bytes, u.fork_capture_bytes) {
+        return Error(PlaceBusy)
     }
-    let scope = runner.cut_scope(approval.grant, ask.parent_key, source)
-    let fleet = match h.node.enrolled {
-        Some(e) => Some((e.node, clone(e.seed.fleet_key))),
-        None => None,
-    }
-    let holder = serving_ready(h, source)
-    let name = resolve_name(ask, approval.grant)
-    let handoff = runner.ForkHandoff(
-        grant: clone(approval.grant),
-        destination: clone(name),
-        birth: 0,
-        key: b"",
-        seed: b"",
-        intent: runner.ForkIntent(
-            request_id: clone(ask.request_id),
-            expected_source: string.from(source),
-            parent_key: clone(ask.parent_key),
-            at: clone(ask.at),
-            seed_digest: b"",
-            requested_template: clone(approval.grant.template),
-            source: Some(string.from(source)),
-            attempt: runner.fork_attempt(name),
-        ),
+    let mut meta = rst(meta_of(tx, t))?
+    let job = ForkJob(
+        handoff: clone(w),
+        source: Some((incarnation, expected)),
+        incarnation: meta.next_incarnation,
+        capture_limit: budget.job_capture_bytes,
+        capture_bytes: budget.job_capture_bytes,
+        reseal_bytes: 0,
     )
-    let made = store.run(
-        mut h.db,
-        None,
-        (
-            store.copy_env(h.t),
-            store.copy_env(class),
-            store.copy_env(handoff),
-            approval.withdrawal,
-            take fleet,
-            holder,
-            store.copy_env(ask.mode),
-            option.is_some(ask.room),
-        ),
-        fn(
-            mut tx: store.Tx,
-            e: (
-                Tables,
-                ClassId,
-                runner.ForkHandoff,
-                u64,
-                Option[(u64, Bytes)],
-                Option[u64],
-                places.CutMode,
-                bool,
-            ),
-        ) -> Result[(Bytes, Option[(DirectoryFork, ForkJob)]), Refused] {
-            let t = view e.0
-            let w = view e.2
-            let Some(name) = view w.intent.source else {
-                return Error(Unknown)
-            }
-            let g = view w.grant
-            let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
-                return Error(Retiring)
-            }
-            if !delegated_commit(tx, t, e.1, line, g.issuer, Fork)?
-                || line.fork_withdrawal != e.3
-                || line.retirement_revision != g.revision
-                || line.incarnation != g.class_incarnation
-                || line.fork != Some(true)
-                || option.is_some(line.ending) {
-                return Error(Retiring)
-            }
-            let nonce = bytebuf.view_inline(w.intent.attempt, 0, 16)
-            if let Some(open) = st(store.fetch(tx, t.cut_resolves, clone(nonce)))? {
-                if plan_bytes(open.job.handoff) != plan_bytes(w)
-                    || plan_bytes(open.mode) != plan_bytes(e.6) {
-                    return Error(Exists)
-                }
-                if let Some(answer) = view open.answer {
-                    return Ok((clone(answer), None))
-                }
-                if option.is_some(open.pin) {
-                    return Ok((b"\x0a", None))
-                }
-                if option.is_none(e.4) {
-                    let Some(work) = st(store.fetch(tx, t.directory_forks, nonce))? else {
-                        settle_cut_resolve(mut tx, t, w.destination, b"\x19")?
-                        return Ok((b"\x19", None))
-                    }
-                    return Ok((b"\x0a", Some((take work, clone(open.job)))))
-                }
-                if option.is_none(st(store.fetch(tx, t.bucket_fork_sources, nonce))?) {
-                    settle_cut_resolve(mut tx, t, w.destination, b"\x19")?
-                    return Ok((b"\x19", None))
-                }
-                if cut_source_live(tx, t, e.1, open.job)? {
-                    return Ok((b"\x0a", None))
-                }
-                settle_cut_resolve(mut tx, t, w.destination, b"\x0d")?
-                return Ok((b"\x0d", None))
-            }
-            if !e.7 {
-                return Error(Unknown)
-            }
-            if option.is_some(st(store.fetch(tx, t.fork_cleanup, nonce))?) {
-                return Ok((b"\x0a", None))
-            }
-            let Some(source) = st(store.fetch(tx, t.groups, name))? else {
-                return Error(Unknown)
-            }
-            if !fork_source_eligible(source, e.1, w) {
-                return Error(Unknown)
-            }
-            let Some((hi, lo)) = source.store_id else {
-                return Error(Missing("source Store"))
-            }
-            if source.activation == 0 {
-                return Error(Missing("source activation"))
-            }
-            let mut serving: Option[u64] = None
-            if option.is_none(e.4) {
-                if let Promotable(..) = e.6 {
-                    return Ok((b"\x12", None))
-                }
-                if option.is_some(st(store.fetch(tx, t.standalone_buckets, source.incarnation))?)
-                    || option.is_some(st(store.fetch(tx, t.assignments, name))?) {
-                    return Ok((b"\x12", None))
-                }
-                let Some(gen) = e.5 else {
-                    return Ok((b"\x0a", None))
-                }
-                serving = Some(gen)
-            }
-            let mut u = usage_of(tx, t, g.tenant)?
-            let Some(q) = quota_of(tx, t, g.tenant)? else {
-                return Error(Busy(0))
-            }
-            let Some(budget) = q.fork else {
-                return Error(Busy(0))
-            }
-            let capture = int.checked_add(u.fork_capture_bytes, budget.job_capture_bytes)
-                ?=> |_| Busy(0)
-            if u.fork_workers >= budget.workers || capture > budget.capture_bytes {
-                return Error(Busy(0))
-            }
-            u.fork_workers += 1
-            u.fork_capture_bytes = capture
-            let mut meta = meta_of(tx, t)?
-            let job = ForkJob(
-                reservation: reserve_grants(
-                    mut tx,
-                    t,
-                    e.1,
-                    g.issuer,
-                    0u32,
-                    0u32,
-                    budget.job_capture_bytes,
-                )?,
-                handoff: clone(w),
-                source: Some((source.incarnation, store.StoreId(hi, lo))),
-                incarnation: meta.next_incarnation,
-                capture_limit: budget.job_capture_bytes,
-                capture_bytes: budget.job_capture_bytes,
-                reseal_bytes: 0,
-                refusal: None,
-            )
-            let mut started: Option[(DirectoryFork, ForkJob)] = None
-            if let Some((node, key)) = view e.4 {
-                queue_fork_source(mut tx, t, e.1, job, node, key, false)?
-            }
-            if let Some(gen) = serving {
-                let work = DirectoryFork(
-                    tenant: string.from(g.tenant),
-                    class: clone(e.1),
-                    source: child_of(name, source.incarnation, gen),
-                    target: group_of(w.destination, job.incarnation),
-                    expected: store.StoreId(hi, lo),
-                    capture: job.capture_bytes,
-                    reseal: 0,
-                    resident: place_planned_bytes(source),
-                    captured_head: None,
-                    pinned: None,
-                    verified: None,
-                )
-                st(store.put(mut tx, t.directory_forks, nonce, clone(work)))?
-                started = Some((take work, clone(job)))
-            }
-            meta.next_incarnation = int.checked_add(meta.next_incarnation, 1u64) ?=> |_| Busy(0u64)
-            st(store.put(mut tx, t.meta, 0u64, take meta))?
-            st(store.put(mut tx, t.usage, g.tenant, take u))?
-            st(store.put(
-                mut tx,
-                t.cut_resolves,
-                clone(nonce),
-                CutResolve(job: take job, mode: clone(e.6), pin: None, answer: None),
-            ))?
-            Ok((b"\x0a", take started))
-        },
-    )
-    match decided(mut h, take made) {
-        Ok((take answer, take started)) => {
-            if let Some((work, job)) = take started {
-                list.push(mut out, directory_fork_command(work, job, h.node.incarnation))
-            }
-            if answer == b"\x0d" {
-                return answer_cut_miss(mut h, name, approval.grant.tenant, ask.at, scope, ask.mode)
-            }
-            take answer
-        },
-        Error(Exists) => runner.fork_refused_reply(Conflict),
-        Error(Unknown) => resolve_cut_miss(mut h, approval.grant.tenant, ask.at, scope, ask.mode),
-        Error(Missing("source Store")) | Error(Missing("source activation")) => b"\x0e",
-        Error(Busy(_)) => b"\x0a",
-        Error(Retiring) => b"\x03",
-        _ => place_unavailable(),
+    let mut started = CutKnown(place_tag(PLACE_BUSY))
+    if let Some((at, _, fleet)) = view node {
+        match queue_fork_source(mut tx, t, job, at, fleet, false) {
+            Ok(()) => (),
+            Error(Unknown) => return Ok(CutMissed(take w)),
+            Error(Missing(_)) => return Ok(CutKnown(b"\x0e")),
+            Error(take why) => return Error(refused_stop(take why)),
+        }
+    } else if let Some(gen) = serving {
+        let source = pst(store.fetch(tx, t.groups, place))? ?=> |_| PlaceBusy
+        let work = DirectoryFork(
+            tenant: string.from(root.tenant),
+            source: child_of(place, incarnation, gen),
+            target: group_of(name, job.incarnation),
+            expected,
+            capture: job.capture_bytes,
+            reseal: 0,
+            resident: place_planned_bytes(source),
+            captured_head: None,
+            pinned: None,
+            verified: None,
+        )
+        pst(store.put(mut tx, t.directory_forks, nonce, clone(work)))?
+        started = CutStarted(take work, clone(job))
     }
+    record_operation(mut tx, t, id.generation, from.operation, request, from.expected, false)?
+    u.fork_workers += 1
+    u.fork_capture_bytes += budget.job_capture_bytes
+    pst(store.put(mut tx, t.usage, root.tenant, take u))?
+    meta.next_incarnation = int.checked_add(meta.next_incarnation, 1u64) ?=> |_| PlaceBusy
+    pst(store.put(mut tx, t.meta, 0u64, take meta))?
+    pst(store.put(
+        mut tx,
+        t.cut_resolves,
+        nonce,
+        CutResolve(job: take job, mode: clone(mode), pin: None, answer: None),
+    ))?
+    Ok(take started)
 }
 
 fn resolve_directory_point(
     mut tx: store.Tx,
     t: Tables,
     name: String,
-    line: ClassRow,
+    line: PlacesRow,
     job: ForkJob,
     point: store.RestorePoint,
 ) -> Result[(), Refused] {
@@ -334,26 +285,17 @@ fn save_bucket_source(
     tag: Bytes,
     work: BucketForkSource,
 ) -> Result[(), Refused] {
-    if let Some(why) = view work.refusal {
-        if option.is_some(st(store.fetch(tx, t.cut_resolves, resolve_key(work.destination)))?) {
-            return settle_cut_resolve(mut tx, t, work.destination, why)
-        }
-        let Some(take job) = st(store.fetch(tx, t.fork_jobs, work.destination))? else {
-            return Ok(())
-        }
-        if option.is_some(job.refusal) {
-            return Ok(())
-        }
-        release_queued_fork(mut tx, t, work.destination)?
-        let mut failed = take job
-        let answer = match view work.origin {
-            Parent(_, true) if why == b"\x0d" => b"\x15",
-            _ => clone(why),
-        }
-        failed.refusal = Some(BeforePin(take answer))
-        return st(store.put(mut tx, t.fork_jobs, work.destination, take failed))
+    let Some(why) = view work.refusal else {
+        return st(store.put(mut tx, t.bucket_fork_sources, tag, clone(work)))
     }
-    st(store.put(mut tx, t.bucket_fork_sources, tag, clone(work)))
+    if option.is_some(st(store.fetch(tx, t.cut_resolves, resolve_key(work.destination)))?) {
+        return settle_cut_resolve(mut tx, t, work.destination, why)
+    }
+    let answer = match view work.origin {
+        Parent(_, true) if why == b"\x0d" => b"\x15",
+        _ => clone(why),
+    }
+    end_fork(mut tx, t, work.destination, answer)
 }
 
 fn settle_cut_resolve(
@@ -396,32 +338,19 @@ fn next_cut_resolution(
     st(store.next(rd, mut scan))
 }
 
-fn cut_source_live(tx: store.Tx, t: Tables, class: ClassId, job: ForkJob) -> Result[bool, Refused] {
-    let Some((incarnation, _)) = job.source else {
-        return Error(Unknown)
+fn cut_source_live(tx: store.Tx, t: Tables, job: ForkJob) -> Result[bool, Refused] {
+    match fork_parent_identity(tx, t, job.handoff) {
+        Ok(found) => Ok(job.source == Some(found)),
+        Error(Unknown) | Error(Missing(_)) => Ok(false),
+        Error(take why) => Error(take why),
     }
-    let Some(name) = view job.handoff.intent.source else {
-        return Error(Unknown)
-    }
-    let Some(source) = st(store.fetch(tx, t.groups, name))? else {
-        return Ok(false)
-    }
-    Ok(source.incarnation == incarnation && fork_source_eligible(source, class, job.handoff))
-}
-
-fn cut_still_approved(tx: store.Tx, t: Tables, job: ForkJob) -> Result[bool, Refused] {
-    let Some(class) = st(store.fetch(tx, t.class_tags, job.handoff.grant.class_tag))? else {
-        return Ok(false)
-    }
-    fork_still_approved(tx, t, class, job)
 }
 
 fn probe_cut_disposition(mut h: Host) waits {
     let tag = match next_cut_resolution(h, h.scheduler.resolve_after) {
         Ok(Some((take key, row))) => {
             h.scheduler.resolve_after = Some(clone(key))
-            if option.is_some(row.answer)
-                || (option.is_some(row.pin) && option.is_none(row.job.handoff.grant.issuer)) {
+            if option.is_some(row.answer) {
                 return
             }
             take key
@@ -447,8 +376,7 @@ fn probe_cut_disposition(mut h: Host) waits {
             if option.is_some(row.answer) {
                 return Ok(())
             }
-            if option.is_some(row.job.handoff.grant.issuer)
-                && !cut_still_approved(tx, e.0, row.job)? {
+            if !fork_still_approved(tx, e.0, row.job)? {
                 return settle_cut_resolve(
                     mut tx,
                     e.0,
@@ -457,7 +385,7 @@ fn probe_cut_disposition(mut h: Host) waits {
                 )
             }
             if let Some(work) = st(store.fetch(tx, e.0.bucket_fork_sources, e.1))? {
-                if !cut_source_live(tx, e.0, work.class, row.job)? {
+                if !cut_source_live(tx, e.0, row.job)? {
                     return settle_cut_resolve(mut tx, e.0, work.destination, b"\x0d")
                 }
             }
@@ -469,19 +397,7 @@ fn probe_cut_disposition(mut h: Host) waits {
     }
 }
 
-fn release_cut_resolve(mut tx: store.Tx, t: Tables, name: String) -> Result[(), Refused] {
-    let Some(open) = st(store.fetch(tx, t.cut_resolves, resolve_key(name)))? else {
-        return Ok(())
-    }
-    if option.is_none(open.answer) && option.is_none(open.pin) {
-        release_resolve_charges(mut tx, t, open.job)?
-    }
-    let _ = st(store.delete(mut tx, t.cut_resolves, resolve_key(name)))?
-    Ok(())
-}
-
 fn release_resolve_charges(mut tx: store.Tx, t: Tables, job: ForkJob) -> Result[(), Refused] {
-    release_grants(mut tx, t, job.reservation)?
     let tenant = view job.handoff.grant.tenant
     let nonce = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
     let _ = st(store.delete(mut tx, t.bucket_fork_sources, nonce))?
@@ -495,28 +411,4 @@ fn release_resolve_charges(mut tx: store.Tx, t: Tables, job: ForkJob) -> Result[
         st(store.put(mut tx, t.usage, tenant, take u))?
     }
     Ok(())
-}
-
-fn retire_cut_resolves(
-    mut tx: store.Tx,
-    t: Tables,
-    class_tag: Bytes,
-    limit: u64,
-) -> Result[u64, Refused] {
-    let mut names: List[String] = list.new()
-    {
-        let mut open = store.range(tx, t.cut_resolves, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while list.len(names) < limit {
-            let Some((_, row)) = st(store.next_in(tx, mut open))? else {
-                break
-            }
-            if row.job.handoff.grant.class_tag == class_tag {
-                list.push(mut names, clone(row.job.handoff.destination))
-            }
-        }
-    }
-    for name in names {
-        release_cut_resolve(mut tx, t, name)?
-    }
-    Ok(list.len(names))
 }

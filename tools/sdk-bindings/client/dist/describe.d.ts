@@ -83,7 +83,6 @@ export interface DescribeHook {
     readonly stepLimit: bigint;
 }
 export interface DescribeHostEntry {
-    readonly direction: 'ToHub' | 'FromHub';
     readonly name: string;
     readonly key: Uint8Array;
     readonly args: Uint8Array;
@@ -110,6 +109,6 @@ export interface Describe {
     readonly hostEntries: readonly DescribeHostEntry[];
     readonly sizing?: Uint8Array;
 }
-/** Decode one complete Describe v13. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
 export declare function decodeDescribe(bytes: Uint8Array): Describe;
 export {};

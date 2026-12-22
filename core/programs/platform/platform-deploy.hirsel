@@ -30,7 +30,6 @@ fn empty_store_retries() -> StoreRetries {
         count: 0u64,
         store_deletes: list.new(),
         seat_erases: list.new(),
-        class_drops: list.new(),
         undecided_resumes: list.new(),
     )
 }
@@ -223,20 +222,6 @@ fn defer_seat_erase(mut h: Host, place: u64, generation: u64, raw: Bytes) {
     arm_store_retries(mut h)
 }
 
-fn defer_class_drop(mut h: Host, hub: String) {
-    let mut found = false
-    for existing in h.store_retries.class_drops {
-        if existing == hub {
-            found = true
-            break
-        }
-    }
-    if !found {
-        list.push(mut h.store_retries.class_drops, string.from(hub))
-    }
-    arm_store_retries(mut h)
-}
-
 fn defer_undecided_resume(mut h: Host, name: String) {
     let mut found = false
     for existing in h.store_retries.undecided_resumes {
@@ -342,7 +327,6 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
     }
     let deletes = replace(mut h.store_retries.store_deletes, list.new())
     let erases = replace(mut h.store_retries.seat_erases, list.new())
-    let drops = replace(mut h.store_retries.class_drops, list.new())
     let resumes = replace(mut h.store_retries.undecided_resumes, list.new())
     let prior_count = h.store_retries.count
     h.store_retries.retry_at = None
@@ -367,26 +351,6 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
             Error(err) => if retryable_store_error(err) {
                 list.push(mut h.store_retries.seat_erases, clone(item))
             },
-        }
-    }
-    for hub in drops {
-        reconsider(mut h, hub)
-        let before = list.len(h.store_retries.class_drops)
-        if let Error(e) = classes_drive(mut h, Some(string.from(hub)), mut out) {
-            if retryable_store_error(e) {
-                defer_class_drop(mut h, hub)
-                continue
-            }
-        }
-        if let Error(e) = classes_drive(mut h, Some(string.from(hub)), mut out) {
-            if retryable_store_error(e) {
-                defer_class_drop(mut h, hub)
-            }
-            continue
-        }
-        resume_class_drop(mut h, hub, now, mut out)
-        if list.len(h.store_retries.class_drops) == before {
-            progressed = true
         }
     }
     for name in resumes {
@@ -424,7 +388,6 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
     }
     let remaining = list.len(h.store_retries.store_deletes) > 0u64
         || list.len(h.store_retries.seat_erases) > 0u64
-        || list.len(h.store_retries.class_drops) > 0u64
         || list.len(h.store_retries.undecided_resumes) > 0u64
     if remaining {
         let next_count = if progressed {
@@ -506,13 +469,6 @@ fn commit_cut(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    if group_has_hub_workers(h, name) {
-        let mut held = take cut
-        held.pending = CutCommit
-        held.retry_at = None
-        set_cut(mut h, name, Some(take held))
-        return
-    }
     if (cut.cold || cut.control) && option.is_none(cut.old_end) {
         if let DrainSockets = cut.transfer {
             list.push(mut out, Stop(deploy_owner(name, cut.incarnation, cut.old, cut.control)))
@@ -522,7 +478,7 @@ fn commit_cut(
         set_cut(mut h, name, Some(take waiting))
         return
     }
-    let control_launch: Option[(LiveLimits, LaunchSeat, HubGrants)] = if cut.control || cut.cold {
+    let control_launch: Option[(LiveLimits, LaunchSeat)] = if cut.control || cut.cold {
         let limits = match host_config(h) {
             Ok(c) => c,
             Error(err) => {
@@ -541,13 +497,13 @@ fn commit_cut(
                 return
             },
         }
-        let classes = match class_deploy_row(h, name) {
-            Ok(Some(d)) if pending_matches(d, cut) => selected_hub_grants(h, name, d.binding),
+        let checked = match class_deploy_row(h, name) {
+            Ok(Some(d)) if pending_matches(d, cut) => entries_registered(h, name, d.binding),
             Ok(_) => Error(Missing("cutover candidate")),
             Error(take why) => Error(take why),
         }
-        let classes = match classes {
-            Ok(take cs) => take cs,
+        match checked {
+            Ok(()) => (),
             Error(Denied(why)) => {
                 if let Ok(Some(g)) = group_row(h, name) {
                     abort_cut(mut h, name, g, take cut, why, now, mut out)
@@ -561,7 +517,7 @@ fn commit_cut(
                 return
             },
         }
-        Some((limits, take seat, take classes))
+        Some((limits, take seat))
     } else {
         None
     }
@@ -589,11 +545,14 @@ fn commit_cut(
                 st(store.put(mut tx, call_env.2.wake, call_env.0, w))?
                 st(store.put(mut tx, call_env.2.dirty, call_env.0, call_env.1))?
                 let installed = install_new(mut tx, call_env.2, call_env.0, take grp, take d)?
-                let template_held = match view installed.class_template {
-                    Some(recipe) => match view installed.class {
+                let template_held = match view installed.place_template {
+                    Some(recipe) => match view installed.config {
                         Some(
                             class,
-                        ) => class_holds(st(store.fetch(tx, call_env.2.classes, class))?, recipe),
+                        ) => class_holds(
+                            st(store.fetch(tx, call_env.2.place_configs, class))?,
+                            recipe,
+                        ),
                         None => false,
                     },
                     None => true,
@@ -619,7 +578,7 @@ fn commit_cut(
             v.claim = Some(socket_claim(installed_child, candidate, count))
         }
     }
-    if let Some((limits, take seat, take classes)) = take control_launch {
+    if let Some((limits, take seat)) = take control_launch {
         let launch = serving_launch(
             name,
             installed,
@@ -631,7 +590,6 @@ fn commit_cut(
             Some(cut.old),
             Some(cut.activation),
             take seat,
-            take classes,
         )
         start_selected(mut v, take launch, mut out)
     }
@@ -796,7 +754,7 @@ fn drift(
                     let mut class = abort_class("drift")
                     if let Some(request) = view d.request {
                         if let Some(
-                            RequestRow(principal: Hub(..), ..),
+                            RequestRow(principal: PlaceMove(..), ..),
                         ) = st(store.fetch(tx, call_env.1.requests, request))? {
                             class = BusyClass
                         }
@@ -1054,7 +1012,7 @@ fn admission_refusal(
     if let Some(_) = g.retiring {
         return Some((UnknownGroupClass, "the group is retiring"))
     }
-    if option.is_some(g.class_template) {
+    if option.is_some(g.place_template) {
         return Some((DeniedClass, "the Hub chooses the open class child's template"))
     }
     if !sorted_unique(foreign) || !sorted_unique(exec) {
@@ -1186,23 +1144,33 @@ fn fail_request(mut h: Host, d: Bytes, class: operator.Class, why: String) waits
                     call_env.1,
                     FailedPhase(call_env.0, string.from(call_env.2), operator.no_report()),
                 )?
-                discard_class_replacements(mut tx, call_env.3, r.group.name, call_env.1)?
+                let found = st(store.fetch(tx, call_env.3.groups, r.group.name))?
+                if let Some(GroupRow(generation, ..)) = view found {
+                    discard_class_replacements(
+                        mut tx,
+                        call_env.3,
+                        r.group.name,
+                        generation,
+                        call_env.1,
+                    )?
+                }
                 let Some(RegisterAsk(_, _, _, _, _, _, _)) = decode_deploy(r.begin) else {
                     return Ok((None, release))
                 }
                 if let Some(_) = st(store.fetch(tx, call_env.3.wake, r.group.name))? {
                     return Ok((None, release))
                 }
-                let Some(g) = st(store.fetch(tx, call_env.3.groups, r.group.name))? else {
+                let Some(g) = view found else {
                     return Ok((None, release))
                 }
                 if g.incarnation != r.group.incarnation {
                     return Ok((None, release))
                 }
                 let _ = st(store.delete(mut tx, call_env.3.groups, r.group.name))?
-                for (k, _) in hub_classes(tx, call_env.3, r.group.name)? {
-                    let _ = st(store.delete(mut tx, call_env.3.classes, k))?
+                for (k, _) in root_places(tx, call_env.3, r.group.name, g.generation)? {
+                    let _ = st(store.delete(mut tx, call_env.3.place_configs, k))?
                 }
+                let _ = st(store.delete(mut tx, call_env.3.places.namespaces, g.generation))?
                 let mut u = usage_of(tx, call_env.3, g.tenant)?
                 u.groups -= 1u64
                 st(store.put(mut tx, call_env.3.usage, g.tenant, u))?
@@ -1259,7 +1227,6 @@ fn active_holds(mut h: Host, name: String, d: Bytes, now: Now) -> bool waits {
             return false
         },
         Open => (),
-        DrainingClasses => return true,
     }
     if option.is_some(admission_of(h, name, other))
         || option.is_some(deploy_of(h, name, other))
@@ -1339,7 +1306,6 @@ fn reattach(
     map.insert(mut h.owners, clone(d), conn)
     match r.status {
         Held(_) => return,
-        DrainingClasses => return,
         _ => (),
     }
     if option.is_some(admission_of(h, name, d)) || option.is_some(deploy_of(h, name, d)) {

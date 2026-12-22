@@ -18,24 +18,25 @@ fn hub_target(
         || !list.contains(state.plan.members, member) {
         return Error(app_denied())
     }
-    let class = ClassId(hub: "\(deployment.name)-\(member)", param: clone(param))
-    let hub = deployment_get(h, h.t.groups, class.hub)? ?=> |_| DeploymentUnknown
-    let line = deployment_get(h, h.t.classes, class)? ?=> |_| DeploymentUnknown
-    if !app_active(h, deployment, class.hub)?
+    let root = "\(deployment.name)-\(member)"
+    let hub = deployment_get(h, h.t.groups, root)? ?=> |_| DeploymentUnknown
+    let class = PlacesId(root: take root, generation: hub.generation, param: clone(param))
+    let line = deployment_get(h, h.t.place_configs, class)? ?=> |_| DeploymentUnknown
+    if !app_active(h, deployment, class.root)?
         || !is_published(line.code)
-        || option.is_some(line.ending)
+        || !line.open
         || option.is_some(line.pending) {
-        return Error(DeploymentWait("the Hub class is not active"))
+        return Error(DeploymentWait("the Places configuration is not active"))
     }
     let (hi, lo) = hub.store_id ?=> |_| DeploymentUnknown
     Ok(HubTargetAnswer(operator.HubTarget(
         manager_alias: clone(alias),
         revision: take head,
-        group: clone(class.hub),
+        group: clone(class.root),
         birth: hub.incarnation,
         activation: hub.activation,
         store_id: operator.CatalogStore(hi, lo),
-        class_birth: line.incarnation,
+        class_birth: class.generation,
         retirement_revision: line.retirement_revision,
         ceiling: digest_of(plan_bytes(line.ceiling)),
         line: row_line(param, line),
@@ -48,14 +49,18 @@ type HubBinding: codec + send {
     retired: bool,
 }
 
-fn attachment_key(class: ClassId, key: Bytes) -> Bytes {
+fn attachment_key(class: PlacesId, key: Bytes) -> Bytes {
     let mut index = digest_of(plan_bytes(class))
     list.append(mut index, clone(key))
     take index
 }
 
-fn attachment_class(binding: operator.HubAttachment) -> ClassId {
-    ClassId(hub: clone(binding.target.group), param: clone(binding.target.line.param))
+fn attachment_class(binding: operator.HubAttachment) -> PlacesId {
+    PlacesId(
+        root: clone(binding.target.group),
+        generation: binding.target.class_birth,
+        param: clone(binding.target.line.param),
+    )
 }
 
 fn attachment_scope(
@@ -63,9 +68,9 @@ fn attachment_scope(
     t: Tables,
     state: InstallState,
     target: operator.HubTarget,
-    class: ClassId,
+    class: PlacesId,
     hub: GroupRow,
-    row: ClassRow,
+    row: PlacesRow,
 ) -> Result[(), Refused] {
     let Some((head, _)) = install_hub(tx, t, class, hub)? else {
         return Error(Denied("the manager is not installed"))
@@ -78,22 +83,23 @@ fn attachment_scope(
         || state.owner != saved.owner
         || saved.plan.tenant != state.plan.tenant
         || saved.plan.alias != target.manager_alias
-        || class.hub != target.group
+        || class.root != target.group
         || hub.tenant != state.plan.tenant
         || hub.incarnation != target.birth
         || hub.activation != target.activation
         || hub.store_id != Some((target.store_id.hi, target.store_id.lo))
         || option.is_some(hub.retiring)
         || option.is_some(hub.recovery)
-        || option.is_some(st(store.fetch(tx, t.active, class.hub))?)
-        || row.incarnation != target.class_birth
+        || option.is_some(st(store.fetch(tx, t.active, class.root))?)
+        || hub.generation != target.class_birth
+        || class.generation != target.class_birth
         || row.retirement_revision != target.retirement_revision
-        || option.is_some(row.ending)
+        || !row.open
         || option.is_some(row.pending)
         || !is_published(row.code)
         || digest_of(plan_bytes(row.ceiling)) != target.ceiling
         || plan_bytes(row_line(class.param, row)) != plan_bytes(target.line) {
-        return Error(Denied("the reviewed manager or class changed"))
+        return Error(Denied("the reviewed manager or Places configuration changed"))
     }
     Ok(())
 }
@@ -110,7 +116,7 @@ fn attached_state(tx: store.Tx, t: Tables, revision: Bytes) -> Result[InstallSta
 fn attached_head(
     tx: store.Tx,
     t: Tables,
-    class: ClassId,
+    class: PlacesId,
     key: Bytes,
     manager: Bytes,
 ) -> Result[Bytes, Refused] {
@@ -146,26 +152,25 @@ fn record_attachment(
     digest: Bytes,
 ) -> Result[(), Refused] {
     let class = attachment_class(binding)
-    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
-    let row = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
+    let hub = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
+    let row = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
     attachment_scope(tx, t, state, binding.target, class, hub, row)?
     let key = attachment_key(class, binding.key)
     let old = st(store.fetch(tx, t.attachments, key))?
     let mut child: Option[launcher.Group] = None
     match (view old, view previous, view binding.expected) {
         (None, None, None) => {
-            let mut used = 0u64
-            let mut groups = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
-            while let Some((_, g)) = st(store.next_in(tx, mut groups))? {
-                if let Some(owner) = view g.class {
-                    if same_class(owner, class) {
-                        if g.class_key == binding.key {
-                            return Error(Denied("the child key is already in use"))
-                        }
-                        used += 1
-                    }
+            let taken = (class.generation, string.from(class.param), clone(binding.key))
+            if let Some(birth) = st(store.fetch(tx, t.places.keys, taken))? {
+                let at = place_identity(class.generation, birth)
+                if let Some(
+                    PlaceRecord(state: PlaceRetired, ..),
+                ) = st(store.fetch(tx, t.places.records, at))? {
+                    return Error(Busy(0u64))
                 }
+                return Error(Denied("the child key is already in use"))
             }
+            let mut used = row.held
             let prefix = digest_of(plan_bytes(class))
             let mut rows = store.range(tx, t.attachments, Included(clone(prefix)), Unbounded)
                 ?=> |e| Store(take e)
@@ -178,7 +183,7 @@ fn record_attachment(
                 }
             }
             if used >= int.widen(row.children) {
-                return Error(Denied("the reviewed class has no free child slot"))
+                return Error(Denied("the reviewed Places configuration has no free slot"))
             }
         },
         (Some(prior), Some(head), Some(expected)) => {
@@ -186,9 +191,9 @@ fn record_attachment(
                 return Error(Busy(0))
             }
             let g = st(store.fetch(tx, t.groups, group.name))? ?=> |_| Unknown
-            let owner = clone(g.class) ?=> |_| Unknown
-            if !same_class(owner, class)
-                || g.class_key != binding.key
+            let owner = clone(g.config) ?=> |_| Unknown
+            if !same_places(owner, class)
+                || g.place_key != binding.key
                 || g.incarnation != group.incarnation
                 || prior.retired
                 || prior.revision != head
@@ -254,8 +259,8 @@ fn attachment_done(
     Ok(
         g.incarnation == child.child.incarnation
             && g.activation != 0
-            && g.class_key == binding.key
-            && g.class_template == Some(clone(child.template))
+            && g.place_key == binding.key
+            && g.place_template == Some(clone(child.template))
             && option.is_none(g.retiring)
             && option.is_none(g.recovery)
             && install_children_done(h, held.revision, true)?,
@@ -314,7 +319,7 @@ fn attachment_guard(
         return Error(DeploymentInvalid("the child key or seed exceeds the host limit"))
     }
     if let Some(ScopedPool(..)) = view binding.target.line.room {
-        return Error(DeploymentInvalid("the class requires a reviewed partition"))
+        return Error(DeploymentInvalid("the Places configuration requires a reviewed partition"))
     }
     let offer = view install.publications[0]
     let HubTargetAnswer(
@@ -371,13 +376,18 @@ fn attachment_guard(
 fn attachment_retirement(
     tx: store.Tx,
     t: Tables,
-    class: ClassId,
+    class: PlacesId,
     key: Bytes,
     name: String,
     delegated: bool,
 ) -> Result[Option[HubBinding], Refused] {
     let Some(held) = st(store.fetch(tx, t.attachments, attachment_key(class, key)))? else {
         return Ok(None)
+    }
+    let line = st(store.fetch(tx, t.place_configs, class))? ?=> |_| Unknown
+    if !line.open {
+        // No review stands under a configuration its root withdrew.
+        return Ok(Some(take held))
     }
     let state = attached_state(tx, t, held.revision)?
     let Some(review) = view state.plan.attachment else {
@@ -389,8 +399,7 @@ fn attachment_retirement(
     let Some(group) = clone(held.child) else {
         return Error(Unknown)
     }
-    let line = st(store.fetch(tx, t.classes, class))? ?=> |_| Unknown
-    let hub = st(store.fetch(tx, t.groups, class.hub))? ?=> |_| Unknown
+    let hub = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
     attachment_scope(tx, t, state, review.target, class, hub, line)?
     if !review.retire
         || delegated
@@ -401,9 +410,9 @@ fn attachment_retirement(
     }
     if !held.retired {
         let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
-        let owner = clone(g.class) ?=> |_| Unknown
-        if !same_class(class, owner)
-            || g.class_key != key
+        let owner = clone(g.config) ?=> |_| Unknown
+        if !same_places(class, owner)
+            || g.place_key != key
             || !attachment_matches(expected, name, g)
             || option.is_some(st(store.fetch(tx, t.active, name))?) {
             return Error(Denied("the child retirement changed"))
@@ -415,46 +424,4 @@ fn attachment_retirement(
         }
     }
     Ok(Some(take held))
-}
-
-fn remove_admission(
-    h: Host,
-    child: launcher.Child,
-    class: ClassId,
-    f: PlaceFrame,
-    key: PlaceField,
-    expected: PlaceField,
-) -> Bytes waits {
-    let raw = field_bytes(f.raw, key)
-    let Some(name) = string.view_utf8(field_bytes(f.raw, expected)) else {
-        return place_tag(PLACE_DENIED)
-    }
-    if !in_scope(raw, f) {
-        return place_tag(PLACE_DENIED)
-    }
-    let Ok(reader) = store.reader(h.db) else {
-        return place_unavailable()
-    }
-    let t = view h.t
-    let Ok(
-        Seen(result),
-    ) = store.look_scoped(
-        reader,
-        store.snapshot(h.db),
-        None,
-        scoped fn(tx: store.Tx) -> Result[Option[HubBinding], Refused] {
-            attachment_retirement(tx, t, class, raw, name, option.is_some(f.issuer))
-        },
-    ) else {
-        return place_unavailable()
-    }
-    match result.value {
-        Ok(None) => place_tag(PLACE_OK),
-        Ok(Some(_)) => match manager_link_grant(h, child, class.param, f.param) {
-            Ok(_) => place_tag(PLACE_OK),
-            Error(tag) => place_tag(tag),
-        },
-        Error(Denied(_)) => place_tag(PLACE_DENIED),
-        Error(_) => place_unavailable(),
-    }
 }

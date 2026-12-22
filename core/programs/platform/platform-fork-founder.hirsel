@@ -9,7 +9,7 @@ type BucketFounder: codec + send {
     inspection: Option[Inline[u8, 32]],
     founded: Option[(store.Claim, Bytes)],
     failed: Option[places.ForkRefused],
-    seat: Option[(runner.ForkReceipt, RestoredLaunch)],
+    seat: Option[ForkSeat],
     order: Option[Bytes],
 }
 
@@ -30,11 +30,7 @@ fn opened_founder() -> BucketFounder {
     )
 }
 
-fn founded_seat(
-    h: Host,
-    tag: Bytes,
-    describe: Bytes,
-) -> Result[Option[(runner.ForkReceipt, RestoredLaunch)], Refused] waits {
+fn founded_seat(h: Host, tag: Bytes, describe: Bytes) -> Result[Option[ForkSeat], Refused] waits {
     let rd = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     let saved = st(store.get(rd, snap, h.t.bucket_fork_sources, tag))? ?=> |_| Unknown
@@ -42,14 +38,19 @@ fn founded_seat(
         return Ok(None)
     }
     let job = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? ?=> |_| Unknown
-    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
-    check_fork_issuers(h, saved.class, line, job)?
-    if !result.is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
+    let line = approved_fork_line(h, job.handoff.grant)?
+    if option.is_some(line.pending)
+        || !result.is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
         return Ok(None)
     }
-    let source: runner.ForkSeen = match view saved.origin {
-        Parent(p, _) => Parent(p.query.group_incarnation),
-        CutOpened(_, o) => Pin(o.generation),
+    let source: ForkSeen = match view saved.origin {
+        Parent(..) => {
+            let Some((incarnation, _)) = job.source else {
+                return Ok(None)
+            }
+            SeenParent(incarnation)
+        },
+        CutOpened(_, o) => SeenPin(o.generation),
         _ => return Ok(None),
     }
     let target = group_of(saved.destination, job.incarnation)
@@ -76,7 +77,7 @@ fn bucket_finish(
     let Some((claim, _)) = view founder.founded else {
         return Ok(None)
     }
-    let Some((receipt, _)) = view founder.seat else {
+    let Some(seat) = view founder.seat else {
         return Ok(None)
     }
     if option.is_some(founder.failed) || founder.place != q.place {
@@ -87,42 +88,45 @@ fn bucket_finish(
         plan: plan_bytes(plan),
         predecessor: clone(claim),
         inspection: clone(founder.inspection),
-        receipt: std.sha256.hash(plan_bytes(receipt)),
+        receipt: seat.receipt,
     )))
 }
 
+/// Records the Fleet's answer to a finish. Names the destination it ordered.
 fn record_fork_order(
     mut tx: store.Tx,
     t: Tables,
     body: operator.ForkFinish,
     why: Option[operator.ForkFinishWhy],
     proof: Bytes,
-) -> Result[(), Refused] {
+) -> Result[Option[String], Refused] {
     let tag = bytebuf.view_inline(body.reservation.attempt, 0, 16)
     if bucket_finish(tx, t, tag)? != Some(clone(body)) {
-        return Ok(())
+        return Ok(None)
     }
     let Some(take found) = st(store.fetch(tx, t.bucket_founders, tag))? else {
-        return Ok(())
+        return Ok(None)
     }
     if option.is_some(found.order) {
-        return Ok(())
+        return Ok(None)
     }
+    let source = st(store.fetch(tx, t.bucket_fork_sources, tag))? ?=> |_| Unknown
     let refusal: places.ForkRefused = match why {
         None => {
             let mut f = take found
             f.order = Some(clone(proof))
-            return st(store.put(mut tx, t.bucket_founders, tag, take f))
+            st(store.put(mut tx, t.bucket_founders, tag, take f))?
+            return Ok(Some(string.from(source.destination)))
         },
-        Some(SeatUnavailable) => return Ok(()),
+        Some(SeatUnavailable) => return Ok(None),
         Some(SeatDenied) => Denied,
         Some(SeatConflict) => Conflict,
     }
-    let source = st(store.fetch(tx, t.bucket_fork_sources, tag))? ?=> |_| Unknown
     let mut f = take found
     f.failed = Some(clone(refusal))
     st(store.put(mut tx, t.bucket_founders, tag, take f))?
-    refuse_bucket_founder(mut tx, t, tag, string.from(source.destination), refusal)
+    refuse_bucket_founder(mut tx, t, source.destination, refusal)?
+    Ok(None)
 }
 
 fn fork_finish_reply(
@@ -130,6 +134,7 @@ fn fork_finish_reply(
     body: operator.ForkFinish,
     why: Option[operator.ForkFinishWhy],
     sig: Bytes,
+    mut out: List[launcher.Request],
 ) -> Result[operator.Answer, Refused] waits {
     let q = view body.reservation
     let message = match view why {
@@ -148,15 +153,20 @@ fn fork_finish_reply(
         fn(
             mut tx: store.Tx,
             e: (Tables, operator.ForkFinish, Option[operator.ForkFinishWhy], Bytes),
-        ) -> Result[(), Refused] {
+        ) -> Result[Option[String], Refused] {
             record_fork_order(mut tx, e.0, clone(e.1), clone(e.2), clone(e.3))
         },
     )
-    decided(mut h, take made)?
+    if let Some(place) = decided(mut h, take made)? {
+        // The recorded order survives a seat that cannot be taken yet.
+        if let Error(Store(Poisoned(_))) = seat_fork(mut h, place, mut out) {
+            fail_catalog(mut h)
+        }
+    }
     Ok(ForkSeatRecordedAnswer)
 }
 
-fn fork_assembly(line: ClassRow, job: ForkJob) -> Option[Bytes] {
+fn fork_assembly(line: PlacesRow, job: ForkJob) -> Option[Bytes] {
     match view job.handoff.grant.template {
         Some(recipe) => {
             let at = held_template(line, recipe)?
@@ -185,7 +195,7 @@ fn founder_job(
         output: clone(output),
         plan: clone(plan),
         source: match origin {
-            Holder(_, _) => FromParent,
+            Holder(_, _, identity) => FromParent(clone(identity)),
             Staged(root) => FromCut(string.from(root))
         },
         resident,
@@ -264,14 +274,14 @@ fn charge_founder(
         }
         debt.failed = Some(clone(refusal))
         st(store.put(mut tx, t.bucket_founders, tag, take debt))?
-        refuse_bucket_founder(mut tx, t, tag, q.group, refusal)?
+        refuse_bucket_founder(mut tx, t, q.group, refusal)?
         return Ok(false)
     }
     st(store.put(mut tx, t.bucket_founders, tag, take debt))?
     Ok(true)
 }
 
-type FounderOrigin = Holder(launcher.Child, u64) | Staged(String)
+type FounderOrigin = Holder(launcher.Child, u64, store.HorizonIdentity) | Staged(String)
 
 type FounderWork {
     origin: FounderOrigin,
@@ -306,13 +316,7 @@ fn founder_work(
     let Some(job) = st(store.get(rd, snap, h.t.fork_jobs, saved.destination))? else {
         return Ok(None)
     }
-    if option.is_some(job.refusal) {
-        return Ok(None)
-    }
-    if option.is_some(job.handoff.grant.issuer) {
-        let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
-        check_fork_issuers(h, saved.class, line, job)?
-    }
+    let line = approved_fork_line(h, job.handoff.grant)?
     let tenant = string.from(job.handoff.grant.tenant)
     let number = st(store.get(rd, snap, h.t.fork_numbers, tag))?
     let (held, tag_pool) = match view number {
@@ -345,7 +349,11 @@ fn founder_work(
                 }
             }
             let source = st(store.get(rd, snap, h.t.groups, p.query.group))? ?=> |_| Unknown
-            (Holder(clone(child), place), place_planned_bytes(source))
+            let identity = store.HorizonIdentity(
+                fleet: clone(p.query.fleet),
+                scope: clone(p.query.scope),
+            )
+            (Holder(clone(child), place, take identity), place_planned_bytes(source))
         },
         CutOpened(f, o) => {
             if journal_pool_offer(h, job.handoff.grant.tenant) != f.tenant {
@@ -356,7 +364,6 @@ fn founder_work(
         },
         _ => return Ok(None),
     }
-    let line = st(store.get(rd, snap, h.t.classes, saved.class))? ?=> |_| Retiring
     let image = fork_assembly(line, job) ?=> |_| Unknown
     let payload = founder_job(origin, founder.output, plan, job, resident, clone(pool))
     Ok(Some(FounderWork(
@@ -473,6 +480,7 @@ fn dispatch_founder(
         Holder(
             take child,
             parent,
+            _,
         ) => FoundBucketFork(
             take child,
             take target,
@@ -513,29 +521,10 @@ fn dispatch_founder(
 fn refuse_bucket_founder(
     mut tx: store.Tx,
     t: Tables,
-    tag: Bytes,
     destination: String,
     why: places.ForkRefused,
 ) -> Result[(), Refused] {
-    let Some(take job) = st(store.fetch(tx, t.fork_jobs, destination))? else {
-        return Ok(())
-    }
-    if option.is_some(job.refusal) {
-        return Ok(())
-    }
-    release_grants(mut tx, t, job.reservation)?
-    let tenant = string.from(job.handoff.grant.tenant)
-    let mut u = usage_of(tx, t, tenant)?
-    u.groups -= 1u64
-    if !queue_bucket_cleanup(mut tx, t, tag, job)? {
-        u.fork_workers -= 1
-        u.fork_capture_bytes -= job.capture_bytes
-        u.fork_reseal_bytes -= job.reseal_bytes
-    }
-    st(store.put(mut tx, t.usage, tenant, take u))?
-    let mut failed = take job
-    failed.refusal = Some(AfterPin(clone(why)))
-    st(store.put(mut tx, t.fork_jobs, destination, take failed))
+    end_fork(mut tx, t, destination, runner.fork_refused_reply(why))
 }
 
 fn record_founder(
@@ -667,9 +656,7 @@ fn record_founder(
                     return Ok(())
                 }
                 let mut job = take previous
-                if option.is_some(job.refusal)
-                    || output.capture > job.capture_bytes
-                    || job.reseal_bytes != 0 {
+                if output.capture > job.capture_bytes || job.reseal_bytes != 0 {
                     return Error(Unknown)
                 }
                 let tenant = string.from(job.handoff.grant.tenant)
@@ -681,7 +668,7 @@ fn record_founder(
             }
             st(store.put(mut tx, e.0.bucket_founders, e.1, clone(e.2)))?
             if let Some(why) = view e.3 {
-                refuse_bucket_founder(mut tx, e.0, e.1, string.from(e.4), clone(why))?
+                refuse_bucket_founder(mut tx, e.0, e.4, clone(why))?
             }
             Ok(())
         },

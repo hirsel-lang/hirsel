@@ -249,23 +249,54 @@ fn remove_turn[E: inert](
                 store.copy_env(t),
             ),
             fn(mut tx, call_env) -> Result[(GroupRow, bool), Refused] {
-                if let Some(g) = st(store.fetch(tx, call_env.3.groups, call_env.2))? {
+                let found = st(store.fetch(tx, call_env.3.groups, call_env.2))?
+                if let Some(g) = view found {
                     if option.is_some(g.capture_gen) {
                         return Error(Busy(0u64))
                     }
-                    if option.is_some(g.class) {
-                        return Error(Denied(CLASS_RETIREMENT))
-                    }
                 }
                 st((call_env.0.0)(mut tx, call_env.0.1))?
+                if let Some(GroupRow(config: Some(id), ..)) = view found {
+                    return retire_named_place(mut tx, call_env.3, id, call_env.2, call_env.1)
+                }
                 retire_rows(mut tx, call_env.3, call_env.2, call_env.1)
             },
         )
     }
     let (g, gone) = decided(mut h, take made)?
-    let mut out = removed_requests(mut h, name, g, gone)
+    let mut out: List[launcher.Request] = list.new()
+    match named_birth(name) {
+        Some(birth) if option.is_some(g.config) => {
+            place_removed(mut h, birth, Some((g, gone)), mut out)
+        },
+        _ => {
+            out = removed_requests(mut h, name, g, gone)
+        },
+    }
     sync_edge_routes(mut h, false, mut out)
     Ok(take out)
+}
+
+/// An operator's removal of one Place by its birth, whoever created it.
+fn retire_named_place(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    name: String,
+    disposition: Disposition,
+) -> Result[(GroupRow, bool), Refused] {
+    let birth = named_birth(name) ?=> |_| Unknown
+    let mut row = st(store.fetch(tx, t.place_configs, id))? ?=> |_| Unknown
+    let retired = match retire_place(mut tx, t, id, mut row, birth, false, disposition) {
+        Ok(Some(take pair)) => take pair,
+        Ok(None) => return Error(Retiring),
+        Error(PlaceBusy) => return Error(Busy(0u64)),
+        Error(PlaceDenied) => return Error(Denied("an installation still reviews this Place")),
+        Error(PlaceStore(take why)) => return Error(take why),
+        Error(_) => return Error(Unknown),
+    }
+    settle_config(mut tx, t, id, take row)?
+    Ok(take retired)
 }
 
 fn retire_rows(
@@ -284,8 +315,10 @@ fn retire_rows(
             return Error(Denied("retire a standalone Bucket with Keep"))
         }
     }
-    if list.len(hub_classes(tx, t, name)?) != 0u64 {
-        return Error(Denied("the group holds a Place class"))
+    if option.is_none(g.config) && g.generation != 0u64 {
+        let _ = close_places(mut tx, t, name, g.generation, None)?
+        let space = st(store.fetch(tx, t.places.namespaces, g.generation))? ?=> |_| Unknown
+        st(drop_place_calls(mut tx, t, space.birth))?
     }
     let w = st(store.fetch(tx, t.wake, name))? ?=> |_| Unknown
     match w.wake {
@@ -296,7 +329,7 @@ fn retire_rows(
         Dirty(_) => {
             g.retiring = Some(disposition)
             st(store.put(mut tx, t.groups, name, g))?
-            if let Some(_) = g.class {
+            if option.is_some(g.config) {
                 let mut u = usage_of(tx, t, g.tenant)?
                 u.groups -= 1u64
                 st(store.put(mut tx, t.usage, g.tenant, u))?
@@ -337,7 +370,7 @@ fn prepare_group_rows(
     spec: NewGroup,
     stream_listen: String,
     restore: Option[BucketEnrollment],
-    class: Option[ClassId],
+    class: Option[PlacesId],
     claim: Option[(store.Claim, store.AttemptId)],
     reserved: Option[u64],
 ) -> Result[GroupRow, Refused] {
@@ -375,10 +408,6 @@ fn prepare_group_rows(
         None => None,
     }
     let mut g = GroupRow(
-        issuer: None,
-        grant_revision: 0u64,
-        reservation: None,
-        accounts: None,
         tenant: string.from(spec.tenant),
         readers: None,
         author: spec.author,
@@ -401,21 +430,25 @@ fn prepare_group_rows(
         record: clone(spec.record),
         packages: list.new(),
         source: None,
-        class: clone(class),
-        class_key: list.new(),
-        class_seed: list.new(),
-        class_template: None,
+        generation: match class {
+            Some(id) => id.generation,
+            None => 0u64,
+        },
+        config: clone(class),
+        place_key: list.new(),
+        place_seed: list.new(),
+        place_template: None,
         birth_receipt: None,
-        class_root_limit: 0u64,
-        class_has_seed: false,
+        place_root_limit: 0u64,
+        place_has_seed: false,
         room: None,
-        class_binding: list.new(),
-        class_n_place: 0,
+        place_binding: list.new(),
+        place_n: 0,
         open_binding: None,
         desired: list.new(),
         recipe: list.new(),
         desired_digest: list.new(),
-        class_called: None,
+        place_called: None,
         affinity: None,
         net_allowances: None,
         core_allowances: None,
@@ -455,10 +488,6 @@ pub fn undeployed_group_bytes(spec: NewGroup) -> Option[u64] {
     let mut identity: Bytes = list.with_capacity(32)
     list.fill(mut identity, 32, 255u8)
     let g = GroupRow(
-        issuer: None,
-        grant_revision: 0u64,
-        reservation: None,
-        accounts: None,
         tenant: string.from(spec.tenant),
         readers: None,
         author: spec.author,
@@ -485,16 +514,17 @@ pub fn undeployed_group_bytes(spec: NewGroup) -> Option[u64] {
         record: clone(spec.record),
         packages: list.new(),
         source: None,
-        class: None,
-        class_key: list.new(),
-        class_seed: list.new(),
-        class_template: None,
+        generation: max,
+        config: None,
+        place_key: list.new(),
+        place_seed: list.new(),
+        place_template: None,
         birth_receipt: None,
-        class_root_limit: 0u64,
-        class_has_seed: false,
+        place_root_limit: 0u64,
+        place_has_seed: false,
         room: None,
-        class_binding: list.new(),
-        class_n_place: 0,
+        place_binding: list.new(),
+        place_n: 0,
         open_binding: Some(Binding(
             permissions: None,
             identity: take identity,
@@ -506,7 +536,7 @@ pub fn undeployed_group_bytes(spec: NewGroup) -> Option[u64] {
         desired: list.new(),
         recipe: list.new(),
         desired_digest: list.new(),
-        class_called: None,
+        place_called: None,
         affinity: None,
         net_allowances: None,
         core_allowances: None,
@@ -592,10 +622,9 @@ fn drop_rows(
             FailedPhase(UnknownGroupClass, "the group was removed", operator.no_report()),
         )?
     }
-    if option.is_some(g.class) && option.is_none(st(store.fetch(tx, t.assignments, name))?) {
+    if option.is_some(g.config) && option.is_none(st(store.fetch(tx, t.assignments, name))?) {
         let _ = st(store.delete(mut tx, t.name_generations, name))?
     }
-    release_grants(mut tx, t, g.reservation)?
     let _ = st(store.delete(mut tx, t.groups, name))?
     let _ = st(store.delete(mut tx, t.restored_groups, g.incarnation))?
     let _ = st(store.delete(mut tx, t.standalone_buckets, g.incarnation))?
@@ -606,12 +635,12 @@ fn drop_rows(
         let _ = st(store.delete(mut tx, t.due, DueKey(at: at, name: string.from(name))))?
     }
     let mut u = usage_of(tx, t, g.tenant)?
-    if !dirty || option.is_none(g.class) {
+    if !dirty || option.is_none(g.config) {
         u.groups -= 1u64
     }
     if dirty {
-        if let Some(class) = g.class {
-            child_drained(mut tx, t, class)?
+        if let Some(id) = view g.config {
+            child_drained(mut tx, t, id)?
         }
         let _ = st(store.delete(mut tx, t.dirty, name))?
         let mut meta = meta_of(tx, t)?
@@ -834,7 +863,7 @@ fn service_settled(service: BirthService) -> bool {
 }
 
 fn service_allowed(
-    row: ClassRow,
+    row: PlacesRow,
     birth: String,
     surface: places.Surface,
     admission: places.Admission,
@@ -869,29 +898,6 @@ fn service_allowed(
         },
         _ => false,
     }
-}
-
-fn service_scope(group: GroupRow, frame: PlaceFrame) -> bool {
-    if !in_scope(group.class_key, frame) {
-        return false
-    }
-    if let Some(t) = frame.template {
-        let Some(recipe) = view group.class_template else {
-            return false
-        }
-        if field_bytes(frame.raw, t) != recipe {
-            return false
-        }
-    }
-    if let Some(p) = frame.partition {
-        let Some(Pool(Scoped(_, _, Chosen(label)))) = view group.room else {
-            return false
-        }
-        if field_bytes(frame.raw, p) != string.as_bytes(label) {
-            return false
-        }
-    }
-    true
 }
 
 fn service_status(stop: ServiceEnd) -> places.EndStatus {
@@ -973,7 +979,7 @@ fn service_end(
     Ok(take answer)
 }
 
-fn service_index(row: ClassRow, birth: String) -> Option[u64] {
+fn service_index(row: PlacesRow, birth: String) -> Option[u64] {
     for i in 0u64 .. list.len(row.services) {
         if row.services[i].birth == birth {
             return Some(i)
@@ -982,13 +988,13 @@ fn service_index(row: ClassRow, birth: String) -> Option[u64] {
     None
 }
 
-fn issue_service_id(mut row: ClassRow) -> Result[u64, Refused] {
+fn issue_service_id(mut row: PlacesRow) -> Result[u64, Refused] {
     row.front_serial = int.checked_add(row.front_serial, 1u64) ?=> |_| Busy(0u64)
     Ok(row.front_serial)
 }
 
 fn service_change(
-    mut row: ClassRow,
+    mut row: PlacesRow,
     issuer: launcher.Group,
     group: GroupRow,
     request: places.ServiceRequest,
@@ -996,7 +1002,7 @@ fn service_change(
     let prior = service_index(row, request.birth)
     if let Expose(surface, admission) = view request.change {
         if request.publication != 0u64 || !service_allowed(row, request.birth, surface, admission) {
-            return Error(Denied("outside the approved class surface"))
+            return Error(Denied("outside the approved surface"))
         }
         if let Some(at) = prior {
             if !service_settled(row.services[at]) {
@@ -1069,19 +1075,23 @@ fn front_end_order(service: BirthService, operation: u64) -> Option[launcher.Req
     None
 }
 
+/// One service operation. Only the root holds the authority to publish a Place's
+/// service, so a birth asking for its own or another's is refused.
 fn service_asked(
     mut h: Host,
-    source: launcher.Child,
+    id: PlacesId,
+    caller: PlacesCaller,
+    c: launcher.Child,
     n: u64,
-    class: ClassId,
-    frame: PlaceFrame,
-    body: PlaceField,
+    opcode: u8,
+    body: Bytes,
     mut out: List[launcher.Request],
-) -> Option[Bytes] waits {
-    let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
-    let Ok(request) = std.codec.decode(codec, field_bytes(frame.raw, body)) else {
-        return Some(place_tag(PLACE_DENIED))
+) -> Result[Option[Bytes], PlaceStop] waits {
+    if option.is_some(caller.holder) {
+        return Error(PlaceDenied)
     }
+    let codec: std.codec.Codec[places.ServiceRequest] = std.codec.of()
+    let request = std.codec.decode(codec, body) ?=> |_| PlaceDenied
     let expected: u8 = match request.change {
         Expose(..) => 16u8,
         Grant(_) => 17u8,
@@ -1089,107 +1099,65 @@ fn service_asked(
         Status(_) => 19u8,
         Control | Resolve => 20u8,
     }
-    let Serving(gen) = source.role else {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    if frame.raw[0u64] != expected
-        || source.group.name != class.hub
-        || serving_ready(h, class.hub) != Some(gen)
-        || runner.place_key_tag(request.birth)
-            != Some(runner.place_class_tag(class.hub, class.param)) {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    if let Error(tag) = manager_link_grant(h, source, class.param, frame.param) {
-        return Some(place_tag(tag))
+    if opcode != expected {
+        return Error(PlaceDenied)
     }
     if let Resolve = request.change {
-        if request.publication != 0u64
-            || frame.scope_count != 0u64
-            || option.is_some(frame.template)
-            || option.is_some(frame.partition)
-            || option.is_some(frame.issuer)
-            || option.is_some(frame.ticket) {
-            return Some(place_tag(PLACE_DENIED))
+        if request.publication != 0u64 {
+            return Error(PlaceDenied)
         }
-        return endpoint_asked(mut h, source, n, class, request.birth, mut out)
+        return Ok(endpoint_asked(mut h, c, n, id, request.birth, mut out))
     }
-    Some(apply_service(mut h, source, class, frame, take request, mut out))
+    Ok(Some(apply_service(mut h, c, id, take request, mut out)))
 }
 
 fn apply_service(
     mut h: Host,
     source: launcher.Child,
-    class: ClassId,
-    frame: PlaceFrame,
+    id: PlacesId,
     take request: places.ServiceRequest,
     mut out: List[launcher.Request],
 ) -> Bytes waits {
-    if let Expose(surface, admission) = view request.change {
-        match group_row(h, request.birth) {
-            Error(_) => return place_unavailable(),
-            Ok(None) => {
-                let Ok(Some(row)) = class_catalog_row(h, class) else {
-                    return place_unavailable()
-                }
-                if request.publication != 0u64
-                    || option.is_some(row.ending)
-                    || option.is_some(row.pending)
-                    || !service_allowed(row, request.birth, surface, admission) {
-                    return place_tag(PLACE_DENIED)
-                }
-                request_exposure_fill(mut h, class, request.birth, source, mut out)
-                return place_tag(10u8)
-            },
-            Ok(Some(_)) => {},
-        }
-    }
     let made = store.run(
         mut h.db,
         None,
-        (
-            store.copy_env(h.t),
-            store.copy_env(class),
-            clone(source.group),
-            store.copy_env(frame),
-            take request,
-        ),
+        (store.copy_env(h.t), store.copy_env(id), clone(source.group), take request),
         fn(
             mut tx: store.Tx,
-            e: (Tables, ClassId, launcher.Group, PlaceFrame, places.ServiceRequest),
+            e: (Tables, PlacesId, launcher.Group, places.ServiceRequest),
         ) -> Result[(Bytes, Option[launcher.Request]), Refused] {
-            let issuer = st(store.fetch(tx, e.0.groups, e.1.hub))? ?=> |_| Unknown
-            let group = st(store.fetch(tx, e.0.groups, e.4.birth))? ?=> |_| Unknown
-            let mut row = st(store.fetch(tx, e.0.classes, e.1))? ?=> |_| Unknown
-            let Some(owner) = view group.class else {
+            let issuer = st(store.fetch(tx, e.0.groups, e.1.root))? ?=> |_| Unknown
+            let mut row = st(store.fetch(tx, e.0.place_configs, e.1))? ?=> |_| Unknown
+            let group = st(store.fetch(tx, e.0.groups, e.3.birth))? ?=> |_| Unknown
+            let Some(owner) = view group.config else {
                 return Error(Unknown)
             }
             if option.is_some(issuer.retiring)
                 || issuer.incarnation != e.2.incarnation
-                || issuer.tenant != group.tenant
+                || issuer.generation != e.1.generation
                 || option.is_some(group.retiring)
-                || option.is_some(row.ending)
-                || !same_class(owner, e.1)
-                || !service_scope(group, e.3) {
-                return Error(Denied("outside the managed birth"))
+                || !row.open
+                || !same_places(owner, e.1) {
+                return Error(Denied("outside the approved Places configuration"))
             }
-            let result = service_change(mut row, e.2, group, e.4)?
-            let order: Option[launcher.Request] = match view e.4.change {
+            let result = service_change(mut row, e.2, group, e.3)?
+            let order: Option[launcher.Request] = match view e.3.change {
                 Expose(
                     ..,
                 ) => Some(RegisterFront(
-                    group_of(e.4.birth, group.incarnation),
+                    group_of(e.3.birth, group.incarnation),
                     list.word_le(result, 0u64),
                     runner.WAKE_WAITERS,
                 )),
                 End(_, operation) | Status(operation) => {
-                    let at = service_index(row, e.4.birth) ?=> |_| Unknown
+                    let at = service_index(row, e.3.birth) ?=> |_| Unknown
                     front_end_order(row.services[at], operation)
                 },
                 _ => None,
             }
-            match e.4.change {
+            match e.3.change {
                 Status(_) | Control | Resolve => {},
-                _ => st(store.put(mut tx, e.0.classes, e.1, take row))?,
+                _ => st(store.put(mut tx, e.0.place_configs, e.1, take row))?,
             }
             Ok((take result, take order))
         },
@@ -1221,13 +1189,13 @@ fn apply_service(
         },
         Error(Unknown) => place_tag(PLACE_GONE),
         Error(Denied(_)) => place_tag(PLACE_DENIED),
-        Error(Busy(_)) => place_tag(10u8),
+        Error(Busy(_)) => place_tag(PLACE_BUSY),
         Error(_) => place_unavailable(),
     }
 }
 
 type BrowserSite: codec + send {
-    class: ClassId,
+    class: PlacesId,
     review: operator.SiteReview,
     owner: Bytes,
     manager_revision: Bytes,
@@ -1244,13 +1212,13 @@ type BrowserSite: codec + send {
 // currently selected child. A class suffix by itself never names an audience.
 fn browser_site(
     h: Host,
-    class: ClassId,
+    class: PlacesId,
     birth: String,
 ) -> Result[BrowserSite, DeploymentError] waits {
-    let owner = deployment_get(h, h.t.install_members, class.hub)? ?=> |_| DeploymentUnknown
+    let owner = deployment_get(h, h.t.install_members, class.root)? ?=> |_| DeploymentUnknown
     let name = "app-\(owner:x)"
     let revision = deployment_get(h, h.t.deployment_heads, name)? ?=> |_| DeploymentUnknown
-    let Some(hub) = string.strip_prefix(class.hub, "\(name)-") else {
+    let Some(hub) = string.strip_prefix(class.root, "\(name)-") else {
         return Error(app_denied())
     }
     let review = reviewed_site(h, revision, hub, class.param)? ?=> |_| DeploymentUnknown
@@ -1258,7 +1226,7 @@ fn browser_site(
     let Some(installation) = view current.installation else {
         return Error(app_denied())
     }
-    let row = deployment_get(h, h.t.classes, class)? ?=> |_| DeploymentUnknown
+    let row = deployment_get(h, h.t.place_configs, class)? ?=> |_| DeploymentUnknown
     let at = service_index(row, birth) ?=> |_| DeploymentUnknown
     let service = view row.services[at]
     let BrowserAssets(authority, ..) = view service.surface else {
@@ -1266,18 +1234,18 @@ fn browser_site(
     }
     if service.closed
         || option.is_some(row.pending)
-        || option.is_some(row.ending)
+        || !row.open
         || authority != "\(birth).\(review.suffix)"
         || !service_allowed(row, birth, service.surface, service.admission) {
         return Error(app_denied())
     }
     let group = deployment_get(h, h.t.groups, birth)? ?=> |_| DeploymentUnknown
-    let Some(template) = view group.class_template else {
+    let Some(template) = view group.place_template else {
         return Error(app_denied())
     }
     // The site review belongs to the manager. An independently installed
     // child has its own release and consent revision, selected by its exact key.
-    let key = attachment_key(class, group.class_key)
+    let key = attachment_key(class, group.place_key)
     let child_revision = match deployment_get(h, h.t.attachments, key)? {
         None => clone(revision),
         Some(held) => {
@@ -1289,7 +1257,7 @@ fn browser_site(
     }
     let Some(
         link,
-    ) = current_publication(h, class, template, Some(clone(group.class_key)))
+    ) = current_publication(h, class, template, Some(clone(group.place_key)))
         ?=> |e| DeploymentStore(take e) else {
         return Error(app_denied())
     }
@@ -1338,7 +1306,7 @@ fn site_served(site: BrowserSite, status: launcher.SiteStatus, now: u64) -> bool
 type EndpointCheck {
     caller: launcher.Child,
     n: u64,
-    class: ClassId,
+    class: PlacesId,
     birth: String,
     proof: places.Endpoint,
     site: Option[BrowserSite],
@@ -1348,14 +1316,16 @@ type EndpointCheck {
 fn endpoint_status(
     h: Host,
     caller: launcher.Child,
-    class: ClassId,
+    class: PlacesId,
     birth: String,
 ) -> Result[places.Endpoint, Refused] waits {
-    let (hub, _) = owning_source(h, caller) ?=> |_| Denied("manager changed")
-    if caller.group.name != class.hub {
-        return Error(Denied("manager changed"))
+    let who = places_caller(h, caller) ?=> |_| Denied("the caller changed")
+    if option.is_some(who.holder)
+        || who.root != class.root
+        || who.at.namespace_generation != class.generation {
+        return Error(Denied("the caller changed"))
     }
-    let row = class_catalog_row(h, class)? ?=> |_| Unknown
+    let row = places_config_row(h, class)? ?=> |_| Unknown
     let Some(at) = service_index(row, birth) else {
         return Ok(Private)
     }
@@ -1364,14 +1334,13 @@ fn endpoint_status(
         return Ok(Private)
     }
     let group = group_row(h, birth)? ?=> |_| Unknown
-    let Some(owner) = view group.class else {
+    let Some(owner) = view group.config else {
         return Error(Unknown)
     }
-    if !same_class(owner, class)
-        || group.tenant != hub.tenant
+    if !same_places(owner, class)
         || service.incarnation != group.incarnation
         || service.issuer != caller.group {
-        return Error(Denied("outside the managed birth"))
+        return Error(Denied("outside the approved Places configuration"))
     }
     let loopback = match view service.surface {
         WireOnly(..) => h.loopback_origins,
@@ -1384,7 +1353,7 @@ fn endpoint_status(
         || option.is_some(h.unsynced)
         || service.activation != group.activation
         || option.is_some(row.pending)
-        || option.is_some(row.ending)
+        || !row.open
         || option.is_some(group.retiring)
         || option.is_some(group.readers)
         || option.is_some(cut_of(h, birth))
@@ -1471,7 +1440,7 @@ fn endpoint_asked(
     mut h: Host,
     caller: launcher.Child,
     n: u64,
-    class: ClassId,
+    class: PlacesId,
     birth: String,
     mut out: List[launcher.Request],
 ) -> Option[Bytes] waits {
@@ -1492,7 +1461,7 @@ fn endpoint_asked(
         return Some(place_unavailable())
     }
     if map.len(h.endpoint_checks) >= runner.WAKE_WAITERS {
-        return Some(place_tag(10u8))
+        return Some(place_tag(PLACE_BUSY))
     }
     h.next_site = ticket
     let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, h.policy.admission_ms)

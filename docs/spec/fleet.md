@@ -1696,11 +1696,27 @@ and nothing in either names a process, a host or an application.
   node, incarnation, Fleet key or signature does not match the link, and denies one whose
   caller is not seated on that host. `PlacesAnswerFrame(ask, result, signature)` is signed
   with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
+- **How a Catalog asks.** A host's Catalog asks for a program as the root of its namespace,
+  with grant 1. It learns the generation, grant and fence from `HeldPlaces`, which any
+  seated Place may send and which answers `PlacesUnknown` when no namespace was approved
+  for it. A Place holds one namespace, so a second approval for the same holder is
+  refused. A key is `u8 parameter length ‖ parameter ‖ application key`, at most 1,280
+  bytes, so two `Places` parameters of one root never meet. An application key is at most
+  1,024 bytes. The Catalog checks its own program's call grants, and the controller
+  decides births and retirements. A retry and a new operation on a key that is live on the
+  host are answered there. If the host cannot record a birth it was given, a retry with
+  the same operation ID gets the same birth.
 - **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
   withdraw 256. A delegated grant holds a subset of its parent's rights and at most its
   parent's limit.
-- **Listing.** `ListPlaces(after, limit)` returns live Places in key order from one
-  snapshot, at most 256, with the namespace revision and the key to continue after. A key
+- **Retirement.** `RetirePlace(key, birth)` names the birth, so a retry never ends a later
+  one. The root may send it, and so may the host of the Place that ends. The host resends
+  until it gets `PlaceEnded(birth, erasure)`, and refuses a new birth for that key until
+  then. If the root is gone and the birth never had a number of its own, only
+  `place-retire` ends the record.
+- **Listing.** `ListPlaces(prefix, after, limit)` returns live Places whose key starts with
+  `prefix`, in key order from one snapshot, at most 256, with the namespace revision and
+  the key to continue after. A key
   live throughout a listing appears exactly once. A changed revision says the namespace
   changed between pages. `InspectPlace` answers a live key or a named birth, retired ones
   included. Neither wakes a Place.

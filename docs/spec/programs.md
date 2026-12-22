@@ -693,7 +693,7 @@ whose entries do not match its body's instructions, terminators and calls in num
 malformed. Each terminator's entry also says whether it is a source decision (a coverage site,
 [docs/coverage.md](../coverage.md)); only an anchored branch or switch can be one. A program
 entry's annex in a recipe also carries the entry's checked parameter types and their names for
-startup diagnostics. A typed Hub parameter carries its full argument and result value schemas.
+startup diagnostics. A `places.Ref` parameter carries its full argument and result value schemas.
 When the entry's error type differs from `Exit`, the annex also carries the description used for its PROG-3 line;
 no other annex carries either. A Place factory’s declaration records its checked PACK-15 signature, waits effect and parameter capabilities. The 32-bit capability mask includes Loader. A site in an annex names its file, line and column, never its
 file's digest: the recipe holds one source row per file with that digest

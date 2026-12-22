@@ -14,10 +14,6 @@
 -/
 import Hirsel
 
-inductive Hirsel.runner.HostDirection
-  | ToHub | FromHub
-  deriving DecidableEq, Repr
-
 namespace Hirsel.store
 
 structure StoreId where

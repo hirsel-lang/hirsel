@@ -333,30 +333,29 @@ function hooks(r) {
     }, n);
 }
 /**
- * @typedef {{ readonly direction: 'ToHub' | 'FromHub'; readonly name: string; readonly key: Uint8Array; readonly args: Uint8Array; readonly result: Uint8Array; readonly bytesMax: bigint; readonly steps: bigint; readonly replyMax: bigint; readonly revision: Uint8Array }} DescribeHostEntry
+ * @typedef {{ readonly name: string; readonly key: Uint8Array; readonly args: Uint8Array; readonly result: Uint8Array; readonly bytesMax: bigint; readonly steps: bigint; readonly replyMax: bigint; readonly revision: Uint8Array }} DescribeHostEntry
  */
 /**
  * @param {Reader} r
  * @returns {DescribeHostEntry}
  */
 function hostEntry(r) {
-    const direction = r.tag('host direction', ['ToHub', 'FromHub']);
     const name = r.name(), key = r.blob(), args = r.blob(), result = r.blob();
     const bytesMax = r.word(), steps = r.word(), replyMax = r.word();
     if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || key.length <= 17 || key.at(-1) !== 0 ||
         !bytesMax || !steps || replyMax > 65536n)
-        malformed('Hub entry');
+        malformed('Place entry');
     const suffix = new Reader(key.subarray(-17));
     if (suffix.word() !== fingerprint(args) || suffix.word() !== fingerprint(result))
-        malformed('Hub fingerprint');
-    return { direction, name, key, args, result, bytesMax, steps, replyMax, revision: r.blob() };
+        malformed('Place entry fingerprint');
+    return { name, key, args, result, bytesMax, steps, replyMax, revision: r.blob() };
 }
 /**
  * @param {Want} arg0
  * @returns {string}
  */
 function placementKey({ identity, args_fp, result_fp }) {
-    // A Hub key always ends in recovery byte zero, so only non-transacts can collide.
+    // A Place entry key always ends in recovery byte zero, so only non-transacts can collide.
     const suffix = new DataView(new ArrayBuffer(17));
     suffix.setBigUint64(0, args_fp, true);
     suffix.setBigUint64(8, result_fp, true);
@@ -366,7 +365,7 @@ function placementKey({ identity, args_fp, result_fp }) {
  * @typedef {{ readonly identity: Identity; readonly revision: Uint8Array; readonly wants: Want[]; readonly kinds: readonly EntryKind[]; readonly stubs: readonly DescribeEntry[]; readonly tables: readonly {name: string; id: number; owner: number;
     kind: 'table' | 'index' | 'cell' | 'log' | 'blobs' | 'seqtable'}[]; readonly bindings: readonly DescribeHttpBinding[]; readonly hooks: readonly DescribeHook[]; readonly hostEntries: readonly DescribeHostEntry[]; readonly sizing?: Uint8Array }} Describe
  */
-/** Decode one complete Describe v13. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
 /**
  * @param {Uint8Array} bytes
  * @returns {Describe}
@@ -375,7 +374,7 @@ export function decodeDescribe(bytes) {
     if (!(bytes instanceof Uint8Array))
         throw new TypeError('expected Uint8Array');
     const r = new Reader(stableSpan(bytes).slice());
-    if (r.count() !== 0xffffffff || r.count() !== 13)
+    if (r.count() !== 0xffffffff || r.count() !== 14)
         malformed('version');
     const identity = { digest: r.blob(), target: r.name(), n_place: r.word() };
     const revision = r.blob(), stubs = r.list(i => entry(r, i));
@@ -393,7 +392,7 @@ export function decodeDescribe(bytes) {
         for (const host of hostEntries) {
             const key = hex(host.key);
             if (names.has(host.name) || keys.has(key))
-                malformed('duplicate Hub entry');
+                malformed('duplicate Place entry');
             names.add(host.name);
             keys.add(key);
         }

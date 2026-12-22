@@ -1,0 +1,150 @@
+pub type ServiceScope: codec + send {
+    class: PlacesId,
+    birth: String,
+    incarnation: u64,
+    publication: u64,
+}
+
+pub type ServiceReceipt: codec + send = PolicyCommitted | WriterStopped(places.Owner)
+
+type OwnerChange: send =
+    ReserveOwner(u64)
+    | ReplaceOwner(places.Owner, places.Owner, places.Permission)
+    | ReleaseOwner(places.Owner)
+    | Reconcile(u64, ServiceReceipt)
+
+fn update_owners(
+    mut service: BirthService,
+    change: OwnerChange,
+    serial: u64,
+) -> Result[(), Refused] {
+    match view change {
+        ReserveOwner(bound) => {
+            let mut held = list.len(service.owners)
+            for stop in service.ends {
+                held = int.saturating_add(held, list.len(stop.pending))
+            }
+            if service.closed || held >= bound {
+                return Error(Busy(0u64))
+            }
+            list.push(
+                mut service.owners,
+                places.Owner(instance: 0u64, generation: 0u64, owner: serial),
+            )
+        },
+        ReplaceOwner(old, next, rights) => {
+            if old.owner != next.owner
+                || service_grant(service, next.instance) != Some(rights)
+                || (old.instance != 0u64 && old.instance != next.instance) {
+                return Error(Denied("inactive service grant"))
+            }
+            for i in 0u64 .. list.len(service.owners) {
+                if service.owners[i] == old {
+                    service.owners[i] = next
+                    return Ok(())
+                }
+            }
+            return Error(Unknown)
+        },
+        ReleaseOwner(owner) => {
+            for i in 0u64 .. list.len(service.owners) {
+                if service.owners[i] == owner {
+                    let _ = list.remove(mut service.owners, i)
+                    return Ok(())
+                }
+            }
+            return Error(Unknown)
+        },
+        Reconcile(operation, receipt) => {
+            for i in 0u64 .. list.len(service.ends) {
+                if service.ends[i].operation != operation {
+                    continue
+                }
+                match receipt {
+                    PolicyCommitted => {
+                        service.ends[i].policy = true
+                        return Ok(())
+                    },
+                    WriterStopped(owner) => {
+                        for j in 0u64 .. list.len(service.ends[i].pending) {
+                            if service.ends[i].pending[j] == owner {
+                                let _ = list.remove(mut service.ends[i].pending, j)
+                                return Ok(())
+                            }
+                        }
+                    },
+                }
+            }
+            return Error(Unknown)
+        },
+    }
+    Ok(())
+}
+
+fn front_owner_change(
+    mut h: Host,
+    scope: ServiceScope,
+    take change: OwnerChange,
+) -> Result[u64, Refused] waits {
+    let made = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), store.copy_env(scope), take change),
+        fn(mut tx, e) -> Result[u64, Refused] {
+            let mut row = st(store.fetch(tx, e.0.place_configs, e.1.class))? ?=> |_| Unknown
+            let at = service_index(row, e.1.birth) ?=> |_| Unknown
+            if row.services[at].publication != e.1.publication
+                || row.services[at].incarnation != e.1.incarnation {
+                return Error(Unknown)
+            }
+            let serial = if let ReserveOwner(_) = e.2 {
+                issue_service_id(mut row)?
+            } else {
+                0u64
+            }
+            update_owners(mut row.services[at], e.2, serial)?
+            st(store.put(mut tx, e.0.place_configs, e.1.class, take row))?
+            Ok(serial)
+        },
+    )
+    let serial = decided_route_neutral(mut h, take made)?
+    synced(mut h)?
+    Ok(serial)
+}
+
+// Only the supervising host may attest a writer stop or the policy commit.
+// A Places call can ask for status but cannot supply either receipt.
+pub fn front_receipt(
+    mut h: Host,
+    scope: ServiceScope,
+    operation: u64,
+    take receipt: ServiceReceipt,
+) -> Result[(), Refused] waits {
+    let _ = front_owner_change(mut h, scope, Reconcile(operation, take receipt))?
+    Ok(())
+}
+
+fn receive_front_receipt(
+    mut h: Host,
+    group: launcher.Group,
+    publication: u64,
+    operation: u64,
+    take receipt: ServiceReceipt,
+) waits {
+    let Ok(Some(row)) = group_row(h, group.name) else {
+        return
+    }
+    let Some(config) = view row.config else {
+        return
+    }
+    if row.incarnation != group.incarnation {
+        return
+    }
+    let scope = ServiceScope(
+        class: clone(config),
+        birth: clone(group.name),
+        incarnation: group.incarnation,
+        publication,
+    )
+    let _ = front_receipt(mut h, scope, operation, take receipt)
+}

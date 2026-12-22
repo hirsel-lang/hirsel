@@ -1,0 +1,245 @@
+fn inline_hash(raw: Bytes) -> Option[Inline[u8, 32]] {
+    if list.len(raw) != 32u64 {
+        return None
+    }
+    let mut out: Inline[u8, 32] = [0u8; 32]
+    for i in 0u64 .. 32u64 {
+        out[i] = raw[i]
+    }
+    Some(out)
+}
+
+fn needs_root_description(begin: Bytes) -> bool {
+    let Some(RegisterAsk(_, spec, ..)) = decode_deploy(begin) else {
+        return false
+    }
+    for line in spec.classes {
+        for grant in line.ceiling.other {
+            if grant.kind == Ref {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn binding_of(description: runner.Describe) -> Option[Binding] {
+    match runner.identity_digest(description) {
+        Ok(
+            take identity,
+        ) => Some(Binding(
+            permissions: None,
+            identity: take identity,
+            n_place: description.n_place,
+            host_entries: if list.len(description.host_entries) == 0u64 {
+                None
+            } else {
+                Some(clone(description.host_entries))
+            },
+            called: list.new(),
+            schemas: None,
+        )),
+        Error(_) => None,
+    }
+}
+
+fn same_release_binding(prior: Option[Binding], take fresh: Option[Binding]) -> Option[Binding] {
+    let Some(take rebuilt) = take fresh else {
+        return None
+    }
+    let mut out = take rebuilt
+    if let Some(old) = view prior {
+        if old.identity == out.identity {
+            out.called = clone(old.called)
+            out.permissions = clone(old.permissions)
+            out.schemas = clone(old.schemas)
+        }
+    }
+    Some(take out)
+}
+
+fn first_root_binding(
+    h: Host,
+    root: String,
+    raw: Option[Bytes],
+    digest: Bytes,
+    summary: Option[launcher.Summary],
+) -> Result[Binding, Refused] waits {
+    let Some(body) = view raw else {
+        return Error(Denied("the deployment did not describe its entries"))
+    }
+    let Some(admitted) = view summary else {
+        return Error(Denied("missing deployment admission"))
+    }
+    let description = runner.decode_description(body) ?=> |_| Denied("invalid Describe")
+    if description.digest != digest
+        || description.n_place != admitted.n_place
+        || description.target != admitted.target {
+        return Error(Denied("Describe does not match the admitted deployment"))
+    }
+    let Some(take found) = binding_of(description) else {
+        return Error(Denied("invalid release identity"))
+    }
+    let mut selected = take found
+    let release = runner.described_release(description) ?=> |_| Denied("invalid release")
+    selected
+        .permissions = bind_permissions(h, root, description, digest, admitted.n_place, release)?
+    selected.schemas = offer_schemas(selected.permissions, description)
+    selected.called = list.new()
+    entries_registered(h, root, Some(clone(selected)))?
+    Ok(take selected)
+}
+
+/// The entry of `binding` that a `Ref` launch parameter names, when both sides agree on
+/// its codecs.
+fn selected_entry(
+    binding: Option[Binding],
+    slot: launcher.Binding,
+) -> Option[runner.PlaceEntryBinding] {
+    if slot.kind != Ref || list.len(slot.values) != 1u64 {
+        return None
+    }
+    let Some((args, result)) = view slot.hub else {
+        return None
+    }
+    let Some(selected) = view binding else {
+        return None
+    }
+    let Some(exports) = view selected.host_entries else {
+        return None
+    }
+    for export in exports {
+        let entry = view export.entry
+        if entry.name == slot.values[0u64] && entry.args == args && entry.result == result {
+            return Some(clone(entry))
+        }
+    }
+    None
+}
+
+fn entries_exported(selected: Option[Binding], bindings: List[launcher.Binding]) -> bool {
+    for slot in bindings {
+        if slot.kind == Ref && option.is_none(selected_entry(selected, slot)) {
+            return false
+        }
+    }
+    true
+}
+
+fn approved_slots_exported(
+    selected: Option[Binding],
+    ceiling: operator.ClassCeiling,
+    bindings: List[launcher.Binding],
+) -> bool {
+    for slot in bindings {
+        if slot.kind == Ref
+            && option.is_none(unapproved_binding(ceiling, [clone(slot)]))
+            && option.is_none(selected_entry(selected, slot)) {
+            return false
+        }
+    }
+    true
+}
+
+/// Refuses a root release that drops or recodes an entry its open Places still call.
+fn entries_registered(
+    h: Host,
+    root: String,
+    selected: Option[Binding],
+) -> Result[(), Refused] waits {
+    let changed = "a Places entry and its caller require equal registered codecs"
+    for (_, row) in live_classes(h, root)? {
+        for grant in row.ceiling.other {
+            if grant.kind != Ref {
+                continue
+            }
+            let Some(release) = view selected else {
+                return Error(Denied("missing deployment Describe"))
+            }
+            let Some(exports) = view release.host_entries else {
+                return Error(Denied("unregistered Places entry"))
+            }
+            for name in grant.values {
+                let mut found = false
+                for export in exports {
+                    if export.entry.name == name {
+                        found = true
+                    }
+                }
+                if !found {
+                    return Error(Denied("unregistered Places entry"))
+                }
+            }
+        }
+        match view row.code {
+            Pinned(_) => {
+                if let Some(built) = view row.image {
+                    if let Some(slots) = view built.selection.called {
+                        if !approved_slots_exported(selected, row.ceiling, slots) {
+                            return Error(Denied(changed))
+                        }
+                    }
+                }
+            },
+            Published(roots, _) => {
+                for t in row.published {
+                    if template_allowed(t, row.asset_bytes, row.ceiling, roots)
+                        && !approved_slots_exported(selected, row.ceiling, t.bindings) {
+                        return Error(Denied(changed))
+                    }
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn show_called_parameters(
+    mut added: List[String],
+    root: String,
+    class: String,
+    slots: List[launcher.Binding],
+    selected: Option[Binding],
+) {
+    for slot in slots {
+        let Some((args, reply)) = view slot.hub else {
+            continue
+        }
+        if slot.kind != Ref || list.len(slot.values) != 1u64 {
+            continue
+        }
+        let Some(args_name) = std.codec.schema_type_name(args) else {
+            continue
+        }
+        let Some(reply_name) = std.codec.schema_type_name(reply) else {
+            continue
+        }
+        let mut line = "\(class).\(slot.param) Ref[\(args_name), \(reply_name)] calls \(root)/\(slot.values[0u64])"
+        if let Some(entry) = selected_entry(selected, slot) {
+            string.push(
+                mut line, " (\(entry.bytes_max:d) worker bytes, \(entry.steps:d) steps, \(entry.reply_max:d) reply bytes)",
+            )
+        }
+        list.push(mut added, take line)
+    }
+}
+
+fn called_parameter_preview(
+    h: Host,
+    root: String,
+    selected: Option[Binding],
+) -> Result[launcher.Grants, Refused] waits {
+    let classes = live_classes(h, root)?
+    let mut shown = launcher.no_grants()
+    for (name, row) in classes {
+        if let Some(image) = view row.image {
+            if let Some(slots) = view image.selection.called {
+                show_called_parameters(mut shown.added, root, name, slots, selected)
+            }
+        }
+        for template in row.published {
+            show_called_parameters(mut shown.added, root, name, template.bindings, selected)
+        }
+    }
+    Ok(take shown)
+}

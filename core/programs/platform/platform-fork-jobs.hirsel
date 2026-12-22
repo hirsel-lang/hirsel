@@ -1,313 +1,375 @@
-type ForkJob: codec + send {
-    handoff: runner.ForkHandoff,
-    source: Option[(u64, store.StoreId)],
-    incarnation: u64,
-    capture_limit: u64,
-    capture_bytes: u64,
-    reseal_bytes: u64,
-    refusal: Option[DirectoryRefusal],
-    reservation: Option[GrantReservation] = None,
+/// The live root and the open configuration `holder` may fork under.
+fn fork_permitted(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+) -> Result[(GroupRow, PlacesRow), PlaceStop] {
+    let line = place_config(tx, t, id)?
+    place_permitted(tx, t, id, line, holder, Fork)?
+    if !line.open || line.fork != Some(true) {
+        return Error(PlaceDenied)
+    }
+    let root = pst(store.fetch(tx, t.groups, id.root))? ?=> |_| PlaceDenied
+    if option.is_some(root.retiring) || root.generation != id.generation {
+        return Error(PlaceDenied)
+    }
+    Ok((take root, take line))
 }
 
-fn begin_catalog_fork(
-    mut h: Host,
-    child: launcher.Child,
-    hub: GroupRow,
-    class: ClassId,
-    frame: PlaceFrame,
-    field: PlaceField,
-    serial: u64,
-    mut out: List[launcher.Request],
-) -> Bytes waits {
-    let co: std.codec.Codec[runner.ForkHandoff] = std.codec.of()
-    let Ok(work) = std.codec.decode(co, field_bytes(frame.raw, field)) else {
-        return place_tag(PLACE_DENIED)
-    }
-    let grant = match current_fork_approval(
-        h,
-        child,
-        hub,
-        class,
-        frame,
-        work.grant.class_tag,
-        work.grant.fence,
-    ) {
-        Ok(take a) => take a,
-        Error(take why) => return take why,
-    }
-    if work.grant != grant.grant
-        || list.len(work.intent.request_id) != 16u64
-        || runner.place_key_tag(work.intent.expected_source) != Some(clone(work.grant.class_tag))
-        || work.birth == 0
-        || work.intent.requested_template != work.grant.template
-        || runner.place_key_tag(work.destination) != Some(clone(work.grant.class_tag))
-        || work.intent.parent_key == work.key
-        || work.intent.attempt != runner.fork_attempt(work.destination)
-        || work.intent.seed_digest != digest_of(work.seed)
-        || !in_scope(work.key, frame)
-        || !in_scope(work.intent.parent_key, frame) {
-        return place_tag(PLACE_DENIED)
-    }
-    match view work.intent.source {
-        Some(
-            name,
-        ) => if runner.place_key_tag(name) != Some(clone(work.grant.class_tag))
-            || name != work.intent.expected_source
-            || name == work.destination {
-            return place_tag(PLACE_DENIED)
-        },
-        None => {
-            let Cut(_) = work.intent.at else {
-                return place_tag(PLACE_DENIED)
-            }
-        },
-    }
-    if serial != grant.withdrawal {
-        return place_tag(PLACE_GONE)
-    }
-    let source_node = match h.node.enrolled {
-        Some(node) => Some((node.node, clone(node.seed.fleet_key))),
-        None => None,
-    }
-    let open: Option[operator.CutFind] = match (view source_node, work.intent.at) {
-        (Some((node, fleet)), Cut(cut)) => {
-            let tenant = journal_pool_offer(h, work.grant.tenant)
-            if list.len(tenant) == 0 {
-                None
-            } else {
-                Some(operator.CutFind(
-                    fleet: clone(fleet),
-                    node,
-                    incarnation: h.node.incarnation,
-                    tenant: take tenant,
-                    cut,
-                    scope: runner.cut_scope(
-                        work.grant,
-                        work.intent.parent_key,
-                        work.intent.expected_source,
-                    ),
-                    nonce: work.intent.attempt,
-                ))
-            }
-        },
-        _ => None,
-    }
-    let made = store.run(
-        mut h.db,
-        None,
-        (
-            store.copy_env(h.t),
-            store.copy_env(class),
-            store.copy_env(work),
-            serial,
-            take source_node,
-            take open,
+fn fork_handoff(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    from: ForkAsk,
+    line: PlacesRow,
+    root: GroupRow,
+    origin: ForkOriginFound,
+    destination: String,
+    key: Bytes,
+    seed: Bytes,
+) -> Result[ForkHandoff, PlaceStop] {
+    let signed = rst(place_signed(tx, t, id.generation, from.expected))?
+    Ok(ForkHandoff(
+        grant: ForkGrant(
+            id: clone(id),
+            holder,
+            template: clone(origin.template),
+            revision: line.retirement_revision,
+            tenant: string.from(root.tenant),
+            room: line_birth_room(id, root.tenant, root.incarnation, line, holder),
+            signed: signed.namespace_generation,
         ),
-        fn(mut tx, e) -> Result[Bytes, Refused] {
-            let t = view e.0
-            let w = view e.2
-            let g = view w.grant
-            let Some(line) = st(store.fetch(tx, t.classes, e.1))? else {
-                return Error(Retiring)
-            }
-            if !delegated_commit(tx, t, e.1, line, g.issuer, Fork)?
-                || line.fork_withdrawal != e.3
-                || line.retirement_revision != g.revision
-                || line.incarnation != g.class_incarnation
-                || line.fork != Some(true)
-                || option.is_some(line.ending) {
-                return Error(Retiring)
-            }
-            if let Some(job) = st(store.fetch(tx, t.fork_jobs, w.destination))? {
-                if plan_bytes(job.handoff) != plan_bytes(w) {
-                    return Error(Exists)
-                }
-                let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
-                if let Some(reason) = view job.refusal {
-                    return Ok(
-                        match view reason {
-                            BeforePin(raw) => fork_disposition(w, e.3, 130u8, raw),
-                            AfterPin(why) => fork_disposition(w, e.3, 132u8, plan_bytes(why)),
-                        },
-                    )
-                }
-                if let Some(artifact) = st(store.fetch(tx, t.directory_forks, tag))? {
-                    if let Some((receipt, _)) = view artifact.verified {
-                        let Some(p) = view artifact.pinned else {
-                            return Error(Invalid("verified Directory fork has no point"))
-                        }
-                        if !result
-                            .is_ok(approved_fork_point(line, job.handoff.grant.template, p.point)) {
-                            return Error(Denied("fork approval changed"))
-                        }
-                        return Ok(fork_disposition(w, e.3, 131u8, plan_bytes(receipt)))
-                    }
-                }
-                if let Some(bucket) = st(store.fetch(tx, t.bucket_fork_sources, tag))? {
-                    if let ParentPending(find, lapsed) = view bucket.origin {
-                        settle_cut_parent(mut tx, t, tag, bucket, job, find, lapsed)?
-                        return Ok(b"\x0a")
-                    }
-                    if let Some(NumbersExhausted) = st(store.fetch(tx, t.fork_numbers, tag))? {
-                        let why: places.ForkRefused = Conflict
-                        return Ok(fork_disposition(w, e.3, 132u8, plan_bytes(why)))
-                    }
-                    if let Some(f) = st(store.fetch(tx, t.bucket_founders, tag))? {
-                        if let Some((receipt, _)) = view f.seat {
-                            if option.is_some(f.order) {
-                                let Some(p) = view bucket.pinned else {
-                                    return Error(Invalid("seated Bucket fork has no point"))
-                                }
-                                if !result
-                                    .is_ok(approved_fork_point(
-                                    line,
-                                    job.handoff.grant.template,
-                                    p.point,
-                                )) {
-                                    return Error(Denied("fork approval changed"))
-                                }
-                                return Ok(fork_disposition(w, e.3, 131u8, plan_bytes(receipt)))
-                            }
-                        }
-                    }
-                }
-                return Ok(b"\x0a")
-            }
-            if option.is_some(st(store.fetch(tx, t.groups, w.destination))?)
-                || option.is_some(st(store.fetch(tx, t.deleting, w.destination))?) {
-                return Error(Exists)
-            }
-            let source = if option.is_some(e.5) {
-                None
-            } else {
-                Some(fork_parent_identity(tx, t, e.1, w)?)
-            }
-            let mut u = usage_of(tx, t, g.tenant)?
-            let Some(q) = quota_of(tx, t, g.tenant)? else {
-                return Error(Busy(0))
-            }
-            if u.groups >= q.groups {
-                return Error(Full(Groups(string.from(g.tenant), q.groups)))
-            }
-            let Some(budget) = q.fork else {
-                return Error(Busy(0))
-            }
-            let capture = int.checked_add(u.fork_capture_bytes, budget.job_capture_bytes)
-                ?=> |_| Busy(0)
-            let reserve_reseal = if option.is_some(e.5) {
-                0u64
-            } else {
-                budget.job_reseal_bytes
-            }
-            let reseal = int.checked_add(u.fork_reseal_bytes, reserve_reseal) ?=> |_| Busy(0)
-            if u.fork_workers >= budget.workers
-                || capture > budget.capture_bytes
-                || reseal > budget.reseal_bytes {
-                return Error(Busy(0))
-            }
-            u.fork_workers += 1
-            u.fork_capture_bytes = capture
-            u.fork_reseal_bytes = reseal
-            let mut meta = meta_of(tx, t)?
-            let storage = int.checked_add(budget.job_capture_bytes, reserve_reseal) ?=> |_| Busy(0)
-            let storage = int.checked_add(storage, list.len(w.key) + list.len(w.seed))
-                ?=> |_| Busy(0)
-            let job = ForkJob(
-                reservation: reserve_grants(mut tx, t, e.1, g.issuer, 1u32, 0u32, storage)?,
-                handoff: clone(w),
-                source,
-                incarnation: meta.next_incarnation,
-                capture_limit: budget.job_capture_bytes,
-                capture_bytes: budget.job_capture_bytes,
-                reseal_bytes: reserve_reseal,
-                refusal: None,
-            )
-            if let Some(find) = view e.5 {
-                st(store.put(
-                    mut tx,
-                    t.bucket_fork_sources,
-                    bytebuf.view_inline(find.nonce, 0, 16),
-                    BucketForkSource(
-                        destination: string.from(w.destination),
-                        class: clone(e.1),
-                        origin: CutAsked(clone(find)),
-                        refusal: None,
-                        pinned: None,
-                    ),
-                ))?
-            } else if let Some((node, key)) = view e.4 {
-                queue_fork_source(mut tx, t, e.1, job, node, key, false)?
-            }
-            meta.next_incarnation = int.checked_add(meta.next_incarnation, 1u64) ?=> |_| Busy(0u64)
-            u.groups = int.checked_add(u.groups, 1u64) ?=> |_| Busy(0u64)
-            st(store.put(mut tx, t.meta, 0u64, take meta))?
-            st(store.put(mut tx, t.usage, g.tenant, take u))?
-            st(store.put(mut tx, t.fork_jobs, w.destination, take job))?
-            Ok(b"\x0a")
-        },
-    )
-    let reason = match decided(mut h, take made) {
-        Ok(take ans) => {
-            if ans != b"\x0a" {
-                return take ans
-            }
-            match drive_directory_fork(mut h, class, work, mut out) {
-                Ok(()) => return take ans,
-                Error(_) => return place_unavailable(),
-            }
-        },
-        Error(Unknown) => b"\x0d",
-        Error(Missing("source Store")) | Error(Missing("source activation")) => b"\x0e",
-        Error(Busy(_)) => return b"\x0a",
-        Error(Exists) => return b"\x02",
-        Error(Retiring) => return b"\x03",
-        Error(Full(Groups(_, maximum))) => publish_full(1u8, maximum),
-        _ => return place_unavailable(),
+        destination: string.from(destination),
+        key: clone(key),
+        seed: clone(seed),
+        intent: ForkIntent(
+            operation: from.operation,
+            expected_source: operator.birth_text(from.expected),
+            parent_key: clone(from.parent_key),
+            at: clone(from.at),
+            source: clone(origin.source),
+            attempt: runner.fork_attempt(destination),
+        ),
+    ))
+}
+
+/// The live Store or the cut a fork starts from.
+type ForkOriginFound: send {
+    source: Option[String],
+    template: Option[Bytes]
+}
+
+/// `None` when the caller may not fork `expected`, or its Store is gone and
+/// the fork names no cut that could outlive it.
+fn fork_origin_found(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    from: ForkAsk,
+    line: PlacesRow,
+) -> Result[Option[ForkOriginFound], PlaceStop] {
+    let at = place_identity(id.generation, from.expected)
+    let Some(record) = pst(store.fetch(tx, t.places.records, at))? else {
+        return Ok(None)
     }
-    fork_disposition(work, serial, 130u8, reason)
+    if record.param != id.param
+        || record.key != from.parent_key
+        || (option.is_some(holder) && record.creator != holder) {
+        return Ok(None)
+    }
+    if record.state == PlaceLive {
+        let name = operator.birth_text(from.expected)
+        // The source may itself be a fork that is not seated yet.
+        let g = pst(store.fetch(tx, t.groups, name))? ?=> |_| PlaceBusy
+        return Ok(Some(ForkOriginFound(source: Some(take name), template: clone(g.place_template))))
+    }
+    let Cut(_) = from.at else {
+        return Ok(None)
+    }
+    let template = match line.code {
+        Pinned(_) => None,
+        Published(..) => {
+            let newest = current_template(line, holder) ?=> |_| PlaceUnpublished
+            Some(clone(line.published[newest].selector))
+        }
+    }
+    Ok(Some(ForkOriginFound(source: None, template: take template)))
 }
 
-fn fork_disposition(w: runner.ForkHandoff, serial: u64, tag: u8, payload: Bytes) -> Bytes {
-    let mut reply: Bytes = [tag]
-    list.append(mut reply, digest_of(plan_bytes(w)))
-    list.put_word_le(mut reply, serial)
-    list.append(mut reply, payload)
-    take reply
-}
-
-fn withdraw_catalog_fork(
+/// Where a fork that was already accepted stands. `None` while it runs.
+fn fork_known(
     mut tx: store.Tx,
     t: Tables,
-    class: ClassId,
-    place: String,
-) -> Result[(), Refused] {
-    let tag = runner.place_class_tag(class.hub, class.param)
-    if runner.place_key_tag(place) != Some(clone(tag)) {
-        return Ok(())
+    generation: u64,
+    birth: Inline[u8, 41],
+) -> Result[Option[ForkResult], PlaceStop] {
+    let at = place_identity(generation, birth)
+    let done = pst(store.fetch(tx, t.fork_results, at))?
+    if let Some(ForkEnded(_)) = view done {
+        return Ok(take done)
     }
-    let Some(take approved) = st(store.fetch(tx, t.classes, class))? else {
-        return Ok(())
+    let record = pst(store.fetch(tx, t.places.records, at))?
+        ?=> |_| PlaceStore(Invalid("a Place receipt without its record"))
+    if record.state != PlaceLive {
+        return Error(PlaceGone)
     }
-    let mut line = take approved
-    line.fork_withdrawal = int.checked_add(line.fork_withdrawal, 1u64) ?=> |_| Busy(0u64)
-    st(store.put(mut tx, t.classes, class, take line))?
-    release_queued_fork(mut tx, t, place)
+    if option.is_some(done) {
+        return Ok(take done)
+    }
+    let place = operator.birth_text(birth)
+    let job = pst(store.fetch(tx, t.fork_jobs, place))?
+        ?=> |_| PlaceStore(Invalid("a live fork without its job"))
+    let tag = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
+    if let Some(bucket) = pst(store.fetch(tx, t.bucket_fork_sources, tag))? {
+        if let ParentPending(find, lapsed) = view bucket.origin {
+            rst(settle_cut_parent(mut tx, t, tag, bucket, job, find, lapsed))?
+        } else if let Some(NumbersExhausted) = pst(store.fetch(tx, t.fork_numbers, tag))? {
+            rst(end_fork(mut tx, t, place, runner.fork_refused_reply(Conflict)))?
+        } else {
+            return Ok(None)
+        }
+        return pst(store.fetch(tx, t.fork_results, at))
+    }
+    Ok(None)
+}
+
+/// Accepts a fork, or finds the one its operation already started. The place is
+/// empty when nothing was accepted.
+fn fork_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    ask: AskedFork,
+    node: Option[(u64, u64, Bytes)],
+    custody: Option[(String, Bytes)],
+) -> Result[(String, Option[ForkResult]), PlaceStop] {
+    let id = view ask.id
+    let from = view ask.from
+    let request = fork_request(ask)
+    if let Some(
+        receipt,
+    ) = pst(store.fetch(tx, t.places.receipts, (id.generation, from.operation)))? {
+        if receipt.request != request {
+            return Error(PlaceConflict)
+        }
+        let known = fork_known(mut tx, t, id.generation, receipt.birth)?
+        return Ok((operator.birth_text(receipt.birth), take known))
+    }
+    if let Some(
+        birth,
+    ) = pst(store.fetch(
+        tx,
+        t.places.keys,
+        (id.generation, string.from(id.param), clone(ask.key)),
+    ))? {
+        let held = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?
+        return Error(
+            match view held {
+                Some(record) if record.state == PlaceRetired => PlaceBusy,
+                _ => PlaceConflict
+            },
+        )
+    }
+    let (root, take permitted) = fork_permitted(tx, t, id, ask.holder)?
+    let mut line = take permitted
+    if option.is_some(line.pending) {
+        return Error(PlaceBusy)
+    }
+    let Some(origin) = fork_origin_found(tx, t, id, ask.holder, from, line)? else {
+        return Ok(("", Some(ForkEnded(b"\x0d"))))
+    }
+    let place = operator.birth_text(ask.birth)
+    let w = fork_handoff(tx, t, id, ask.holder, from, line, root, origin, place, ask.key, ask.seed)?
+    let find = fork_cut_find(w, node, custody)
+    let source = if option.is_some(find) {
+        None
+    } else {
+        match fork_parent_identity(tx, t, w) {
+            Ok(found) => Some(found),
+            Error(Unknown) => return Ok(("", Some(ForkEnded(b"\x0d")))),
+            Error(Missing(_)) => return Ok(("", Some(ForkEnded(b"\x0e")))),
+            Error(take why) => return Error(refused_stop(take why)),
+        }
+    }
+    let mut u = rst(usage_of(tx, t, root.tenant))?
+    let q = rst(quota_of(tx, t, root.tenant))? ?=> |_| PlaceBusy
+    if u.groups >= q.groups {
+        return Error(PlaceFull(kind: 1u8, bound: q.groups))
+    }
+    let budget = q.fork ?=> |_| PlaceBusy
+    let reseal = if option.is_some(find) {
+        0u64
+    } else {
+        budget.job_reseal_bytes
+    }
+    if u.fork_workers >= budget.workers
+        || budget.job_capture_bytes > int.saturating_sub(budget.capture_bytes, u.fork_capture_bytes)
+        || reseal > int.saturating_sub(budget.reseal_bytes, u.fork_reseal_bytes) {
+        return Error(PlaceBusy)
+    }
+    let mut meta = rst(meta_of(tx, t))?
+    let job = ForkJob(
+        handoff: clone(w),
+        source,
+        incarnation: meta.next_incarnation,
+        capture_limit: budget.job_capture_bytes,
+        capture_bytes: budget.job_capture_bytes,
+        reseal_bytes: reseal,
+    )
+    if let Some(asked) = view find {
+        pst(store.put(
+            mut tx,
+            t.bucket_fork_sources,
+            bytebuf.view_inline(asked.nonce, 0, 16),
+            BucketForkSource(
+                destination: clone(place),
+                origin: CutAsked(clone(asked)),
+                refusal: None,
+                pinned: None,
+            ),
+        ))?
+    } else if let Some((at, _, fleet)) = view node {
+        match queue_fork_source(mut tx, t, job, at, fleet, false) {
+            Ok(()) => (),
+            Error(Unknown) => return Ok(("", Some(ForkEnded(b"\x0d")))),
+            Error(Missing(_)) => return Ok(("", Some(ForkEnded(b"\x0e")))),
+            Error(take why) => return Error(refused_stop(take why)),
+        }
+    }
+    assign_place(mut tx, t, id, mut line, ask.holder, ask.key, ask.seed, from.operation, ask.birth)?
+    hold_partition(mut line, w.grant.room) ?=> |most| PlaceFull(kind: 13u8, bound: int.widen(most))
+    record_operation(mut tx, t, id.generation, from.operation, request, ask.birth, true)?
+    pst(store.put(mut tx, t.place_configs, id, take line))?
+    u.groups += 1u64
+    u.fork_workers += 1
+    u.fork_capture_bytes += budget.job_capture_bytes
+    u.fork_reseal_bytes += reseal
+    pst(store.put(mut tx, t.usage, root.tenant, take u))?
+    meta.next_incarnation = int.checked_add(meta.next_incarnation, 1u64) ?=> |_| PlaceBusy
+    pst(store.put(mut tx, t.meta, 0u64, take meta))?
+    pst(store.put(mut tx, t.fork_jobs, place, take job))?
+    if !ask.assigned {
+        return Error(PlaceUnassigned)
+    }
+    Ok((take place, None))
+}
+
+/// Asks the Bucket for the named cut when this host holds the tenant's custody.
+fn fork_cut_find(
+    w: ForkHandoff,
+    node: Option[(u64, u64, Bytes)],
+    custody: Option[(String, Bytes)],
+) -> Option[operator.CutFind] {
+    let (at, incarnation, fleet) = view node?
+    let Cut(cut) = w.intent.at else {
+        return None
+    }
+    let (tenant, tag) = view custody?
+    if tenant != w.grant.tenant || list.len(tag) == 0u64 {
+        return None
+    }
+    Some(operator.CutFind(
+        fleet: clone(fleet),
+        node: at,
+        incarnation,
+        tenant: clone(tag),
+        cut,
+        scope: cut_scope(w.grant, w.intent.parent_key, w.intent.expected_source),
+        nonce: w.intent.attempt,
+    ))
+}
+
+fn fork_node(h: Host) -> Option[(u64, u64, Bytes)] {
+    match view h.node.enrolled {
+        Some(node) => Some((node.node, h.node.incarnation, clone(node.seed.fleet_key))),
+        None => None
+    }
+}
+
+fn fork_asked(
+    mut h: Host,
+    id: PlacesId,
+    row: PlacesRow,
+    caller: PlacesCaller,
+    key: Bytes,
+    seed: Bytes,
+    from: ForkAsk,
+    c: launcher.Child,
+    n: u64,
+    mut out: List[launcher.Request],
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let ask = AskedFork(
+        id: clone(id),
+        holder: caller.holder,
+        key: clone(key),
+        seed: clone(seed),
+        from: clone(from),
+        birth: operator.fresh_birth(h.random),
+        assigned: option.is_none(fleet_bucket(h)),
+    )
+    match fork_place(mut h, ask, row, mut out) {
+        Ok(take reply) => Ok(Some(take reply)),
+        Error(PlaceUnassigned) => ask_for_fork(mut h, ask, row, c, n),
+        Error(take why) => Error(take why),
+    }
+}
+
+fn fork_place(
+    mut h: Host,
+    ask: AskedFork,
+    row: PlacesRow,
+    mut out: List[launcher.Request],
+) -> Result[Bytes, PlaceStop] waits {
+    place_sized(h, ask.key, ask.seed)?
+    if ask.key == ask.from.parent_key {
+        return Error(PlaceConflict)
+    }
+    let node = fork_node(h)
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(ask), take node, store.copy_env(h.journal.custody)),
+            fn(mut tx, e) -> Result[(String, Option[ForkResult]), PlaceStop] {
+                fork_in_tx(mut tx, e.0, e.1, e.2, e.3)
+            },
+        )
+    }
+    let (place, known) = place_decided(mut h, take made)?
+    let mut result = take known
+    if option.is_none(result) {
+        result = rst(seat_fork(mut h, place, mut out))?
+    }
+    match view result {
+        Some(ForkEnded(reply)) => Ok(clone(reply)),
+        Some(ForkSeated(cut)) => {
+            let base = rst(place_reach(h, ask.id, row, place))?
+            let mut reply = place_tag(PLACE_OK)
+            list.push(mut reply, 1u8)
+            put_place_bytes(mut reply, string.as_bytes(place))
+            put_place_bytes(mut reply, string.as_bytes(base))
+            list.append(mut reply, places.cut_id_bytes(cut))
+            Ok(take reply)
+        },
+        None => {
+            rst(drive_directory_fork(mut h, place, mut out))?
+            Error(PlaceBusy)
+        }
+    }
 }
 
 fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(), Refused] {
     if let Some(job) = st(store.fetch(tx, t.fork_jobs, place))? {
-        if option.is_some(job.refusal) {
-            let _ = st(store.delete(mut tx, t.fork_jobs, place))?
-            return Ok(())
-        }
-        release_grants(mut tx, t, job.reservation)?
         let tenant = view job.handoff.grant.tenant
         let mut u = usage_of(tx, t, tenant)?
         u.groups -= 1u64
         let nonce = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
         let artifact = st(store.fetch(tx, t.directory_forks, nonce))?
         if let Some(work) = view artifact {
-            let class = st(store.fetch(tx, t.classes, work.class))? ?=> |_| Retiring
+            let class = st(store.fetch(tx, t.place_configs, job.handoff.grant.id))? ?=> |_| Retiring
             let discard = match class.retire {
                 Delete => option.is_some(work.pinned),
                 Keep => false,
@@ -323,32 +385,6 @@ fn release_queued_fork(mut tx: store.Tx, t: Tables, place: String) -> Result[(),
         let _ = st(store.delete(mut tx, t.fork_jobs, place))?
     }
     Ok(())
-}
-
-fn retire_queued_forks(
-    mut tx: store.Tx,
-    t: Tables,
-    class: ClassId,
-    limit: u64,
-) -> Result[u64, Refused] {
-    let tag = runner.place_class_tag(class.hub, class.param)
-    let mut keys: List[String] = list.new()
-    {
-        let mut jobs = store.range(tx, t.fork_jobs, Unbounded, Unbounded) ?=> |e| Store(take e)
-        while list.len(keys) < limit {
-            let Some((place, job)) = st(store.next_in(tx, mut jobs))? else {
-                break
-            }
-            if job.handoff.grant.class_tag == tag {
-                list.push(mut keys, take place)
-            }
-        }
-    }
-    for place in keys {
-        release_queued_fork(mut tx, t, place)?
-    }
-    let resolves = retire_cut_resolves(mut tx, t, tag, limit - list.len(keys))?
-    Ok(list.len(keys) + resolves)
 }
 
 fn check_fork_budget(fork: Option[operator.ForkBudget], used: Usage) -> Result[(), Refused] {
@@ -375,11 +411,8 @@ fn check_fork_budget(fork: Option[operator.ForkBudget], used: Usage) -> Result[(
     Ok(())
 }
 
-type DirectoryRefusal: codec + send = BeforePin(Bytes) | AfterPin(places.ForkRefused)
-
 type DirectoryFork: codec + send {
     tenant: String,
-    class: ClassId,
     source: launcher.Child,
     target: launcher.Group,
     expected: store.StoreId,
@@ -388,7 +421,7 @@ type DirectoryFork: codec + send {
     resident: u64,
     captured_head: Option[u64],
     pinned: Option[store.ForkRestorePlan],
-    verified: Option[(runner.ForkReceipt, RestoredLaunch)],
+    verified: Option[ForkSeat],
 }
 
 fn directory_fork_command(work: DirectoryFork, job: ForkJob, generation: u64) -> launcher.Request {
@@ -428,8 +461,7 @@ fn directory_worker_command(
 fn fork_parent_identity(
     tx: store.Tx,
     t: Tables,
-    class: ClassId,
-    w: runner.ForkHandoff,
+    w: ForkHandoff,
 ) -> Result[(u64, store.StoreId), Refused] {
     let Some(name) = view w.intent.source else {
         return Error(Unknown)
@@ -437,7 +469,7 @@ fn fork_parent_identity(
     let Some(source) = st(store.fetch(tx, t.groups, name))? else {
         return Error(Unknown)
     }
-    if !fork_source_eligible(source, class, w) {
+    if !fork_source_eligible(source, w) {
         return Error(Unknown)
     }
     let Some((hi, lo)) = source.store_id else {
@@ -449,60 +481,57 @@ fn fork_parent_identity(
     Ok((source.incarnation, store.StoreId(hi, lo)))
 }
 
-fn fork_source_eligible(source: GroupRow, class: ClassId, handoff: runner.ForkHandoff) -> bool {
-    let Some(owner) = view source.class else {
+fn fork_source_eligible(source: GroupRow, w: ForkHandoff) -> bool {
+    let Some(id) = view source.config else {
         return false
     }
-    same_class(owner, class)
-        && source.tenant == handoff.grant.tenant
-        && (option.is_none(handoff.grant.issuer) || source.issuer == handoff.grant.issuer)
-        && source.class_key == handoff.intent.parent_key
-        && source.class_template == handoff.grant.template
+    same_places(id, w.grant.id)
+        && source.tenant == w.grant.tenant
+        && source.place_key == w.intent.parent_key
+        && source.place_template == w.grant.template
         && option.is_none(source.retiring)
 }
 
 fn drive_directory_fork(
     mut h: Host,
-    class: ClassId,
-    handoff: runner.ForkHandoff,
+    place: String,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
     if option.is_some(fleet_bucket(h)) {
         return Ok(())
     }
-    let tag = clone(bytebuf.view_inline(handoff.intent.attempt, 0, 16))
-    let Some(source_name) = view handoff.intent.source else {
+    let Some(
+        queued,
+    ) = st(store.get(st(store.reader(h.db))?, store.snapshot(h.db), h.t.fork_jobs, place))? else {
+        return Ok(())
+    }
+    let tag = clone(bytebuf.view_inline(queued.handoff.intent.attempt, 0, 16))
+    let Some(source_name) = view queued.handoff.intent.source else {
         return Ok(())
     }
     let holder = serving_ready(h, source_name)
     let made = store.run(
         mut h.db,
         None,
-        (store.copy_env(h.t), store.copy_env(class), store.copy_env(handoff), holder, take tag),
+        (store.copy_env(h.t), string.from(place), holder, take tag),
         fn(mut tx, e) -> Result[Option[(DirectoryFork, ForkJob)], Refused] {
             let t = view e.0
-            let w = view e.2
-            let Some(job) = st(store.fetch(tx, t.fork_jobs, w.destination))? else {
+            let Some(job) = st(store.fetch(tx, t.fork_jobs, e.1))? else {
                 return Ok(None)
             }
-            if plan_bytes(job.handoff) != plan_bytes(w) {
-                return Error(Exists)
-            }
-            if option.is_some(job.refusal) || !fork_still_approved(tx, t, e.1, job)? {
+            let w = clone(job.handoff)
+            let Some(line) = fork_approval(tx, t, w.grant)? else {
                 return Ok(None)
             }
-            let existing = st(store.fetch(tx, t.directory_forks, e.4))?
+            let existing = st(store.fetch(tx, t.directory_forks, e.3))?
             if let Some(prior) = view existing {
                 if prior.target.name != w.destination
                     || prior.target.incarnation != job.incarnation {
                     return Error(Exists)
                 }
                 if let Some(plan) = view prior.pinned {
-                    let Some(line) = st(store.fetch(tx, t.classes, prior.class))? else {
-                        return Ok(None)
-                    }
-                    if !result
-                        .is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
+                    if option.is_some(prior.verified)
+                        || !result.is_ok(approved_fork_point(line, w.grant.template, plan.point)) {
                         return Ok(None)
                     }
                     return Ok(Some((clone(prior), take job)))
@@ -517,7 +546,7 @@ fn drive_directory_fork(
             let Some((incarnation, expected)) = job.source else {
                 return Error(Unknown)
             }
-            if !fork_source_eligible(source, e.1, w)
+            if !fork_source_eligible(source, w)
                 || source.incarnation != incarnation
                 || source.store_id != Some((expected.hi, expected.lo)) {
                 return Ok(None)
@@ -529,12 +558,11 @@ fn drive_directory_fork(
             if let Some(prior) = take existing {
                 return Ok(Some((take prior, take job)))
             }
-            let Some(gen) = e.3 else {
+            let Some(gen) = e.2 else {
                 return Ok(None)
             }
             let work = DirectoryFork(
                 tenant: string.from(w.grant.tenant),
-                class: clone(e.1),
                 source: child_of(name, source.incarnation, gen),
                 target: group_of(w.destination, job.incarnation),
                 expected,
@@ -545,7 +573,7 @@ fn drive_directory_fork(
                 pinned: None,
                 verified: None,
             )
-            st(store.put(mut tx, t.directory_forks, e.4, clone(work)))?
+            st(store.put(mut tx, t.directory_forks, e.3, clone(work)))?
             Ok(Some((take work, take job)))
         },
     )
@@ -571,7 +599,7 @@ fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, re
             if artifact.source != e.1 || option.is_some(artifact.captured_head) {
                 return Ok(())
             }
-            let Some((take job, resolving)) = directory_job(tx, t, artifact.target.name)? else {
+            let Some((job, resolving)) = directory_job(tx, t, artifact.target.name)? else {
                 return Ok(())
             }
             if job.incarnation != artifact.target.incarnation {
@@ -580,7 +608,7 @@ fn directory_capture_refused(mut h: Host, holder: launcher.Child, tag: Bytes, re
             if resolving {
                 return settle_cut_resolve(mut tx, t, artifact.target.name, e.3)
             }
-            refuse_directory_fork(mut tx, t, e.2, artifact, take job, BeforePin(clone(e.3)))
+            end_fork(mut tx, t, artifact.target.name, e.3)
         },
     )
     let _ = decided(mut h, take made)
@@ -614,7 +642,7 @@ fn directory_captured(
             }
             {
                 let w = view job.handoff
-                let Some(line) = st(store.fetch(tx, t.classes, found.class))? else {
+                let Some(line) = fork_approval(tx, t, w.grant)? else {
                     return Ok(None)
                 }
                 let Some(name) = view w.intent.source else {
@@ -629,12 +657,7 @@ fn directory_captured(
                 if job.incarnation != found.target.incarnation
                     || source.incarnation != incarnation
                     || source.store_id != Some((e.3.hi, e.3.lo))
-                    || !fork_source_eligible(source, found.class, w)
-                    || line.incarnation != w.grant.class_incarnation
-                    || !delegated_commit(tx, t, found.class, line, w.grant.issuer, Fork)?
-                    || line.retirement_revision != w.grant.revision
-                    || line.fork != Some(true)
-                    || option.is_some(line.ending) {
+                    || !fork_source_eligible(source, w) {
                     return Ok(None)
                 }
                 if let Some(recipe) = view w.grant.template {
@@ -655,7 +678,7 @@ fn directory_captured(
 }
 
 fn approved_fork_point(
-    row: ClassRow,
+    row: PlacesRow,
     template: Option[Bytes],
     point: store.RestorePoint,
 ) -> Result[(), places.ForkRefused] {
@@ -706,6 +729,8 @@ fn approved_fork_point(
     Ok(())
 }
 
+type ForkRan: send = RanNothing | RanNext(launcher.Request) | RanVerified(String)
+
 fn directory_fork_ran(
     mut h: Host,
     attempt: launcher.Attempt,
@@ -726,41 +751,23 @@ fn directory_fork_ran(
     let made = store.run(
         mut h.db,
         None,
-        (
-            store.copy_env(h.t),
-            attempt_bytes(attempt),
-            take answer,
-            store.copy_env(h.catalog_instance),
-        ),
-        fn(mut tx, e) -> Result[Option[launcher.Request], Refused] {
+        (store.copy_env(h.t), attempt_bytes(attempt), take answer),
+        fn(mut tx, e) -> Result[ForkRan, Refused] {
             let t = view e.0
             let Some(saved) = st(store.fetch(tx, t.directory_forks, e.1))? else {
-                return Ok(None)
+                return Ok(RanNothing)
             }
             if option.is_none(saved.captured_head) || option.is_some(saved.verified) {
-                return Ok(None)
+                return Ok(RanNothing)
             }
-            let Some((take job, resolving)) = directory_job(tx, t, saved.target.name)? else {
-                return Ok(None)
+            let Some((job, resolving)) = directory_job(tx, t, saved.target.name)? else {
+                return Ok(RanNothing)
             }
-            let Some(line) = st(store.fetch(tx, t.classes, saved.class))? else {
-                return Ok(None)
+            let Some(line) = fork_approval(tx, t, job.handoff.grant)? else {
+                return Ok(RanNothing)
             }
-            let Some(hub) = st(store.fetch(tx, t.groups, saved.class.hub))? else {
-                return Ok(None)
-            }
-            if job.incarnation != saved.target.incarnation
-                || job.handoff.grant.catalog != e.3
-                || hub.incarnation != job.handoff.grant.hub_incarnation
-                || hub.store_id
-                    != Some((job.handoff.grant.hub_store.hi, job.handoff.grant.hub_store.lo))
-                || option.is_some(hub.retiring)
-                || line.incarnation != job.handoff.grant.class_incarnation
-                || !delegated_commit(tx, t, saved.class, line, job.handoff.grant.issuer, Fork)?
-                || line.retirement_revision != job.handoff.grant.revision
-                || line.fork != Some(true)
-                || option.is_some(line.ending) {
-                return Ok(None)
+            if job.incarnation != saved.target.incarnation {
+                return Ok(RanNothing)
             }
             let mut work = take saved
             match view e.2.outcome {
@@ -771,30 +778,30 @@ fn directory_fork_ran(
                         || plan.attempt != job.handoff.intent.attempt
                         || plan.child == work.expected
                         || plan.child == store.StoreId(hi: 0, lo: 0) {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if resolving {
                         resolve_directory_point(mut tx, t, work.target.name, line, job, plan.point)?
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if let Error(
                         why,
                     ) = approved_fork_point(line, job.handoff.grant.template, plan.point) {
-                        refuse_directory_fork(mut tx, t, e.1, work, take job, AfterPin(take why))?
-                        return Ok(None)
+                        end_fork(mut tx, t, work.target.name, runner.fork_refused_reply(why))?
+                        return Ok(RanNothing)
                     }
                     if let Error(why) = runner.fork_point_cut(job.handoff.intent.at, plan.point) {
                         let reason = runner.fork_refused_reply(why)
-                        refuse_directory_fork(mut tx, t, e.1, work, take job, BeforePin(reason))?
-                        return Ok(None)
+                        end_fork(mut tx, t, work.target.name, reason)?
+                        return Ok(RanNothing)
                     }
                     work.pinned = Some(clone(plan))
                     st(store.put(mut tx, t.directory_forks, e.1, clone(work)))?
-                    Ok(Some(directory_fork_command(work, job, e.2.generation)))
+                    Ok(RanNext(directory_fork_command(work, job, e.2.generation)))
                 },
                 ForkVerified(plan, raw) => {
                     let Some(pinned) = view work.pinned else {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if plan_bytes(plan) != plan_bytes(pinned)
                         || !result
@@ -803,20 +810,18 @@ fn directory_fork_ran(
                             job.handoff.grant.template,
                             plan.point,
                         )) {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if option.is_none(job.handoff.grant.template) {
                         if let Some(image) = view line.image {
                             if option.is_none(image.descriptions) {
-                                refuse_directory_fork(
+                                end_fork(
                                     mut tx,
                                     t,
-                                    e.1,
-                                    work,
-                                    take job,
-                                    AfterPin(Unverified),
+                                    work.target.name,
+                                    runner.fork_refused_reply(Unverified),
                                 )?
-                                return Ok(None)
+                                return Ok(RanNothing)
                             }
                         }
                     }
@@ -825,26 +830,27 @@ fn directory_fork_ran(
                     ) = verified_fork_seat(
                         line,
                         job,
-                        Parent(work.source.group.incarnation),
+                        SeenParent(work.source.group.incarnation),
                         work.target,
                         plan,
                         raw,
                     ) else {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     work.verified = Some(take verified)
+                    let place = clone(work.target.name)
                     st(store.put(mut tx, t.directory_forks, e.1, take work))?
-                    Ok(None)
+                    Ok(RanVerified(take place))
                 },
                 ForkNeedsCapture => {
                     let Some(plan) = view work.pinned else {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if !result
                         .is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
-                    Ok(Some(directory_worker_command(
+                    Ok(RanNext(directory_worker_command(
                         work,
                         job,
                         e.2.generation,
@@ -853,7 +859,7 @@ fn directory_fork_ran(
                 },
                 PinnedForkRefusal(plan, why) => {
                     let Some(pinned) = view work.pinned else {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
                     if plan_bytes(plan) != plan_bytes(pinned)
                         || !result
@@ -863,45 +869,44 @@ fn directory_fork_ran(
                             plan.point,
                         ))
                         || !runner.terminal_fork_refusal(why) {
-                        return Ok(None)
+                        return Ok(RanNothing)
                     }
-                    refuse_directory_fork(mut tx, t, e.1, work, take job, AfterPin(clone(why)))?
-                    Ok(None)
+                    end_fork(mut tx, t, work.target.name, runner.fork_refused_reply(why))?
+                    Ok(RanNothing)
                 },
                 ForkRefusal(why) => {
                     let reason = runner.fork_refused_reply(why)
                     if option.is_none(work.pinned) && runner.definitive_fork_refusal(reason) {
                         if resolving {
                             settle_cut_resolve(mut tx, t, work.target.name, reason)?
-                            return Ok(None)
+                            return Ok(RanNothing)
                         }
-                        refuse_directory_fork(
-                            mut tx,
-                            t,
-                            e.1,
-                            work,
-                            take job,
-                            BeforePin(take reason),
-                        )?
+                        end_fork(mut tx, t, work.target.name, reason)?
                     }
-                    Ok(None)
+                    Ok(RanNothing)
                 },
             }
         },
     )
-    if let Ok(Some(take request)) = decided(mut h, take made) {
-        list.push(mut out, take request)
+    match decided(mut h, take made) {
+        Ok(RanNext(take request)) => list.push(mut out, take request),
+        Ok(RanVerified(place)) => {
+            if let Error(Store(Poisoned(_))) = seat_fork(mut h, place, mut out) {
+                fail_catalog(mut h)
+            }
+        },
+        _ => ()
     }
 }
 
 fn verified_fork_seat(
-    line: ClassRow,
+    line: PlacesRow,
     job: ForkJob,
-    source: runner.ForkSeen,
+    source: ForkSeen,
     target: launcher.Group,
     plan: store.ForkRestorePlan,
     raw: Bytes,
-) -> Option[(runner.ForkReceipt, RestoredLaunch)] {
+) -> Option[ForkSeat] {
     let point = view plan.point
     let (assembly, descriptions) = match view job.handoff.grant.template {
         Some(recipe) => {
@@ -930,140 +935,16 @@ fn verified_fork_seat(
     }
     let mut launch = take selected
     launch.describe_digest = clone(descriptions.opened)
-    let origin = store.manifest.RestoreOrigin(
-        parent: store.StoreId(hi: point.token.parent.hi, lo: point.token.parent.lo),
-        branch: point.branch,
-        version: point.version,
-        at: point.at,
-        boundary: point.token.boundary,
-        attempt: plan.attempt,
-        capture_attempt: point.token.capture_attempt,
-    )
-    let Ok(body) = store.manifest.restore_origin_payload(origin) else {
-        return None
-    }
     let Ok(cut) = runner.fork_point_cut(job.handoff.intent.at, point) else {
         return None
     }
-    let receipt = runner.ForkReceipt(
-        source: clone(source),
-        child: plan.child,
-        origin: take body,
-        main_version: point.main_version,
-        main_at: point.main_at,
-        activation: point.activation,
-        binding: point.binding,
-        generation: point.generation,
-        recipe: point.recipe,
-        describe: clone(launch.describe_digest),
-        seat: digest_of(plan_bytes((
-            clone(source),
-            clone(target),
-            clone(plan),
-            clone(launch.describe_digest),
-        ))),
-        cut,
-    )
-    Some((take receipt, take launch))
-}
-
-fn cache_directory_fork(
-    mut h: Host,
-    class: ClassId,
-    place: String,
-    proof: Bytes,
-) -> Result[GroupRow, Refused] waits {
-    let made = store.run(
-        mut h.db,
-        None,
-        (
-            store.copy_env(h.t),
-            store.copy_env(class),
-            string.from(place),
-            store.copy_env(proof),
-            store.copy_env(h.catalog_instance),
-        ),
-        fn(mut tx, e) -> Result[GroupRow, Refused] {
-            let t = view e.0
-            let job = st(store.fetch(tx, t.fork_jobs, e.2))? ?=> |_| Unknown
-            let w = view job.handoff
-            let nonce = bytebuf.view_inline(w.intent.attempt, 0, 16)
-            let artifact = st(store.fetch(tx, t.directory_forks, nonce))? ?=> |_| Unknown
-            let Some((receipt, launch)) = view artifact.verified else {
-                return Error(Unknown)
-            }
-            let Some(plan) = view artifact.pinned else {
-                return Error(Unknown)
-            }
-            let mut line = st(store.fetch(tx, t.classes, e.1))? ?=> |_| Retiring
-            let hub = st(store.fetch(tx, t.groups, e.1.hub))? ?=> |_| Retiring
-            if !same_class(artifact.class, e.1)
-                || artifact.target.name != e.2
-                || artifact.target.incarnation != job.incarnation
-                || w.grant.catalog != e.4
-                || w.grant.hub_incarnation != hub.incarnation
-                || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
-                || hub.tenant != w.grant.tenant
-                || line.incarnation != w.grant.class_incarnation
-                || line.retirement_revision != w.grant.revision
-                || !delegated_commit(tx, t, e.1, line, w.grant.issuer, Fork)?
-                || option.is_some(hub.retiring)
-                || option.is_some(line.ending)
-                || option.is_some(line.pending)
-                || digest_of(plan_bytes(receipt)) != e.3
-                || !result
-                    .is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
-                return Error(Denied("fork seat no longer matches the Hub lookup"))
-            }
-            let chosen = match view w.grant.template {
-                None => None,
-                Some(key) => held_template(line, key)
-            }
-            let spec = NewGroup(
-                name: string.from(e.2),
-                tenant: string.from(hub.tenant),
-                author: if option.is_some(chosen) {
-                    Untrusted
-                } else {
-                    hub.author
-                },
-                listen: "",
-                fronts: [],
-                memory: line.memory,
-                assembly: clone(launch.assembly),
-                activation: receipt.activation,
-                args: [],
-                record: None,
-            )
-            let mut g = prepare_group_rows(
-                mut tx,
-                t,
-                spec,
-                "",
-                None,
-                Some(clone(e.1)),
-                None,
-                Some(job.incarnation),
-            )?
-            let fill = runner.ChildFill(
-                issuer: clone(w.grant.issuer),
-                key: clone(w.key),
-                seed: clone(w.seed),
-                digest: clone(w.intent.seed_digest),
-                template: clone(w.grant.template),
-                handed: Same,
-                room: clone(w.grant.room),
-            )
-            release_grants(mut tx, t, job.reservation)?
-            fill_class_settings(mut tx, t, e.1, fill, Fork, hub, mut line, chosen, mut g)?
-            g.store_id = Some((receipt.child.hi, receipt.child.lo))
-            g.open_binding = Some(clone(launch.binding))
-            st(store.put(mut tx, t.groups, e.2, clone(g)))?
-            st(store.put(mut tx, t.restored_groups, g.incarnation, clone(launch)))?
-            queue_fork_cleanup(mut tx, t, nonce, artifact, false)?
-            let _ = st(store.delete(mut tx, t.fork_jobs, e.2))?
-            Ok(take g)
-        },
-    )
-    decided(mut h, take made)
+    let receipt = std
+        .sha256
+        .hash(plan_bytes((
+        clone(source),
+        clone(target),
+        clone(plan),
+        clone(launch.describe_digest),
+    )))
+    Some(ForkSeat(launch: take launch, cut, receipt))
 }

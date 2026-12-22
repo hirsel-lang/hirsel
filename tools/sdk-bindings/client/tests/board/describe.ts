@@ -17,14 +17,14 @@ const cat = (...chunks: Uint8Array[]) => Buffer.concat(chunks);
 const blob = (...chunks: Uint8Array[]) => bytes.encode(cat(...chunks));
 const name = (s: string) => string.encode(s);
 const unit = b(3, 0, 0, 0, 0, 0);
-const header = cat(u(0xffffffff), u(13), blob(), name('t'), w(1n), blob());
+const header = cat(u(0xffffffff), u(14), blob(), name('t'), w(1n), blob());
 const tail = new Uint8Array(20);
 const document = (...entries: Uint8Array[]) => cat(header, u(entries.length), ...entries, tail);
 function simple(args = unit, path = 'm/test', kind = 0) {
   return cat(u(kind), name('\x03app@1/' + path + '()'), blob(args), blob(unit), u(0), w(0n), u(0), w(1n), w(2n), blob());
 }
 
-test('Describe v13 preserves Rust entry order, exact words, schema roles and both disclosure bytes', () => {
+test('Describe v14 preserves Rust entry order, exact words, schema roles and both disclosure bytes', () => {
   const offset = cat(b(1), golden, b(2)).subarray(1, -1);
   const d = decodeDescribe(offset);
   offset.fill(0);
@@ -73,7 +73,7 @@ test('Rust golden round-trips byte for byte through the decoded descriptors', ()
     return cat(u(kind), blob(identity), blob(scalar(e.args)), blob(result), option, w(e.replyMax),
       e.kind === 'query' ? cat(u(1), u(0)) : u(0), w(args_fp), w(result_fp), blob(e.revision));
   });
-  assert.deepEqual(cat(u(0xffffffff), u(13), blob(d.identity.digest), name(d.identity.target), w(d.identity.n_place),
+  assert.deepEqual(cat(u(0xffffffff), u(14), blob(d.identity.digest), name(d.identity.target), w(d.identity.n_place),
     blob(d.revision), u(entries.length), ...entries, tail), golden);
 });
 
@@ -127,7 +127,7 @@ test('Describe canonicalizes escaped names, rejects duplicate keys and honors Fo
   assert.deepEqual(follower.reads, {tag: 'Follower', value: max});
 });
 
-test('Describe validates collections, HTTP, hooks, Hub fingerprints and sizing', () => {
+test('Describe validates collections, HTTP, hooks, Place entry fingerprints and sizing', () => {
   const tables = cat(u(1), name('items'), u(5), u(2), b(6));
   const http = cat(u(1), name('get'), u(0), name('/'), blob(), u(1), name('id'), u(1), u(3),
     b(200, 0, 144, 1), w(1n), w(2n), w(3n), w(max), u(1), w(max), name('id'), blob(b(1)));
@@ -135,16 +135,16 @@ test('Describe validates collections, HTTP, hooks, Hub fingerprints and sizing',
   const prefix = cat(header, u(0), tables, http, u(2), hook(0), hook(1));
   // CRC-64-AVRO of zero bytes is the seed.
   const fp = w(0xc15d213aa4d7a795n);
-  const host = (suffix = 0) => cat(u(1), name('hub'), blob(b(1), fp, fp, b(suffix)), blob(), blob(), w(1n), w(1n), w(65536n), blob());
+  const host = (suffix = 0) => cat(name('hub'), blob(b(1), fp, fp, b(suffix)), blob(), blob(), w(1n), w(1n), w(65536n), blob());
   const d = decodeDescribe(cat(prefix, u(1), host(), u(1), blob(u(1), b(9))));
   assert.equal(d.tables[0].kind, 'seqtable');
   assert.equal(d.bindings[0].errorStatus, 400);
   assert.equal(d.bindings[0].defaults[0].definition, max);
   assert.deepEqual(d.hooks.map(h => h.role), ['connect', 'disconnect']);
-  assert.equal(d.hostEntries[0].direction, 'FromHub');
+  assert.equal(d.hostEntries[0].name, 'hub');
   assert.deepEqual(d.sizing, Uint8Array.of(1,0,0,0,9));
   const badFp = host();
-  badFp[20] ^= 1;
+  badFp[16] ^= 1;
   for (const invalid of [cat(u(1), badFp, u(0)), cat(u(1), host(1), u(0)), cat(u(2), host(), host(), u(0)),
     cat(u(0), u(1), blob(u(2))), cat(u(0), u(1), blob(u(1), new Uint8Array(1 << 20)))])
     assert.throws(() => decodeDescribe(cat(prefix, invalid)), Malformed);

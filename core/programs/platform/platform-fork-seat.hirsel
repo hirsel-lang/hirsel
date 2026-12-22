@@ -1,172 +1,184 @@
-fn cache_seated_fork(
-    mut h: Host,
-    class: ClassId,
-    place: String,
-    proof: Bytes,
-) -> Result[GroupRow, Refused] waits {
-    match cache_bucket_fork(mut h, class, place, proof)? {
-        Some(take g) => Ok(take g),
-        None => cache_directory_fork(mut h, class, place, proof),
-    }
+type ReadyFork: send {
+    seat: ForkSeat,
+    plan: store.ForkRestorePlan,
+    // The founder's claim and the Place number the fleet issued for a Bucket fork.
+    bucket: Option[(store.Claim, operator.ForkReservation)]
 }
 
-fn cache_bucket_fork(
-    mut h: Host,
-    class: ClassId,
+fn ready_fork(
+    tx: store.Tx,
+    t: Tables,
     place: String,
-    proof: Bytes,
-) -> Result[Option[GroupRow], Refused] waits {
+    job: ForkJob,
+) -> Result[Option[ReadyFork], Refused] {
+    let tag = bytebuf.view_inline(job.handoff.intent.attempt, 0, 16)
+    if let Some(artifact) = st(store.fetch(tx, t.directory_forks, tag))? {
+        if artifact.target != group_of(place, job.incarnation) {
+            return Ok(None)
+        }
+        let (Some(seat), Some(plan)) = (view artifact.verified, view artifact.pinned) else {
+            return Ok(None)
+        }
+        return Ok(Some(ReadyFork(seat: clone(seat), plan: clone(plan), bucket: None)))
+    }
+    let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
+        return Ok(None)
+    }
+    let Some(founder) = st(store.fetch(tx, t.bucket_founders, tag))? else {
+        return Ok(None)
+    }
+    let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
+        return Ok(None)
+    }
+    let (
+        Some((claim, _)),
+        Some(seat),
+        Some(plan),
+    ) = (view founder.founded, view founder.seat, view source.pinned) else {
+        return Ok(None)
+    }
+    if option.is_none(founder.order)
+        || option.is_some(founder.failed)
+        || founder.place != q.place
+        || source.destination != place
+        || q.group != place
+        || q.group_incarnation != job.handoff.grant.signed {
+        return Ok(None)
+    }
+    Ok(Some(ReadyFork(
+        seat: clone(seat),
+        plan: clone(plan),
+        bucket: Some((clone(claim), clone(q))),
+    )))
+}
+
+/// Gives a verified fork its group row, and ends its job.
+fn seat_fork_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    place: String,
+    attempt: store.AttemptId,
+) -> Result[Option[(GroupRow, places.CutId)], Refused] {
+    let Some(job) = st(store.fetch(tx, t.fork_jobs, place))? else {
+        return Ok(None)
+    }
+    let w = view job.handoff
+    let id = view w.grant.id
+    let Some(approved) = fork_approval(tx, t, w.grant)? else {
+        return Ok(None)
+    }
+    let Some(ready) = ready_fork(tx, t, place, job)? else {
+        return Ok(None)
+    }
+    let mut line = take approved
+    if option.is_some(line.pending)
+        || !result.is_ok(approved_fork_point(line, w.grant.template, ready.plan.point)) {
+        return Ok(None)
+    }
+    let root = st(store.fetch(tx, t.groups, id.root))? ?=> |_| Retiring
+    let birth = named_birth(place) ?=> |_| Invalid("a fork without a birth")
+    let child = ready.plan.child
+    if let Some((_, q)) = view ready.bucket {
+        let mut peers = store.range(tx, t.groups, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((_, peer)) = st(store.next_in(tx, mut peers))? {
+            if peer.store_id == Some((child.hi, child.lo)) {
+                return Error(Exists)
+            }
+        }
+        if option.is_some(st(store.fetch(tx, t.assignment_places, q.place))?) {
+            return Error(Exists)
+        }
+    }
+    let chosen = match view w.grant.template {
+        None => None,
+        Some(selector) => held_template(line, selector)
+    }
+    let launch = view ready.seat.launch
+    let spec = NewGroup(
+        name: string.from(place),
+        tenant: string.from(root.tenant),
+        author: if option.is_some(chosen) {
+            Untrusted
+        } else {
+            root.author
+        },
+        listen: "",
+        fronts: list.new(),
+        memory: line.memory,
+        assembly: clone(launch.assembly),
+        activation: launch.activation,
+        args: list.new(),
+        record: None,
+    )
+    let claim = match view ready.bucket {
+        Some((founded, _)) => Some((clone(founded), clone(attempt))),
+        None => None
+    }
+    let mut g = prepare_group_rows(
+        mut tx,
+        t,
+        spec,
+        "",
+        None,
+        Some(clone(id)),
+        take claim,
+        Some(job.incarnation),
+    )?
+    fill_place_settings(mut line, chosen, w.key, w.seed, w.grant.room, mut g)
+    g.store_id = Some((child.hi, child.lo))
+    g.open_binding = Some(clone(launch.binding))
+    st(store.put(mut tx, t.place_configs, id, take line))?
+    st(store.put(mut tx, t.groups, place, clone(g)))?
+    st(store.put(mut tx, t.restored_groups, g.incarnation, clone(launch)))?
+    let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
+    if let Some((_, q)) = view ready.bucket {
+        let seat = AssignmentRow(
+            place: q.place,
+            incarnation: q.incarnation,
+            generation: q.generation,
+            group_incarnation: g.incarnation,
+            journal_store: None,
+            seated_at: q.generation,
+            scope: clone(q.scope),
+        )
+        st(store.put(mut tx, t.assignment_places, q.place, string.from(place)))?
+        st(store.put(mut tx, t.assignments, place, take seat))?
+        settle_bucket_fork(mut tx, t, tag, place, job)?
+    } else {
+        let artifact = st(store.fetch(tx, t.directory_forks, tag))? ?=> |_| Unknown
+        queue_fork_cleanup(mut tx, t, tag, artifact, false)?
+        let _ = st(store.delete(mut tx, t.fork_jobs, place))?
+    }
+    st(store.put(
+        mut tx,
+        t.fork_results,
+        place_identity(id.generation, birth),
+        ForkSeated(ready.seat.cut),
+    ))?
+    Ok(Some((take g, ready.seat.cut)))
+}
+
+/// `None` when the fork is not ready to be seated.
+fn seat_fork(
+    mut h: Host,
+    place: String,
+    mut out: List[launcher.Request],
+) -> Result[Option[ForkResult], Refused] waits {
     let attempt = fresh_claim_attempt(h)
     let made = store.run(
         mut h.db,
         None,
-        (
-            store.copy_env(h.t),
-            store.copy_env(class),
-            string.from(place),
-            store.copy_env(proof),
-            store.copy_env(h.catalog_instance),
-            take attempt,
-        ),
-        fn(mut tx, e) -> Result[Option[GroupRow], Refused] {
-            let t = view e.0
-            let Some(job) = st(store.fetch(tx, t.fork_jobs, e.2))? else {
-                return Ok(None)
-            }
-            let w = view job.handoff
-            let tag = bytebuf.view_inline(w.intent.attempt, 0, 16)
-            let Some(source) = st(store.fetch(tx, t.bucket_fork_sources, tag))? else {
-                return Ok(None)
-            }
-            let founder = st(store.fetch(tx, t.bucket_founders, tag))? ?=> |_| Unknown
-            let Some((claim, _)) = view founder.founded else {
-                return Error(Unknown)
-            }
-            let Some((receipt, launch)) = view founder.seat else {
-                return Error(Unknown)
-            }
-            let Some(IssuedNumber(q, Some(_))) = st(store.fetch(tx, t.fork_numbers, tag))? else {
-                return Error(Unknown)
-            }
-            let Some(plan) = view source.pinned else {
-                return Error(Unknown)
-            }
-            let mut line = st(store.fetch(tx, t.classes, e.1))? ?=> |_| Retiring
-            let hub = st(store.fetch(tx, t.groups, e.1.hub))? ?=> |_| Retiring
-            if option.is_none(founder.order)
-                || option.is_some(founder.failed)
-                || option.is_some(job.refusal)
-                || founder.place != q.place
-                || !same_class(source.class, e.1)
-                || source.destination != e.2
-                || q.group != e.2
-                || q.group_incarnation != job.incarnation
-                || w.grant.catalog != e.4
-                || w.grant.hub_incarnation != hub.incarnation
-                || hub.store_id != Some((w.grant.hub_store.hi, w.grant.hub_store.lo))
-                || hub.tenant != w.grant.tenant
-                || line.incarnation != w.grant.class_incarnation
-                || line.retirement_revision != w.grant.revision
-                || !delegated_commit(tx, t, e.1, line, w.grant.issuer, Fork)?
-                || option.is_some(hub.retiring)
-                || option.is_some(line.ending)
-                || option.is_some(line.pending)
-                || digest_of(plan_bytes(receipt)) != e.3
-                || !result
-                    .is_ok(approved_fork_point(line, job.handoff.grant.template, plan.point)) {
-                return Error(Denied("fork seat no longer matches the Hub lookup"))
-            }
-            {
-                let mut peers = store.range(tx, t.groups, Unbounded, Unbounded)
-                    ?=> |e| Store(take e)
-                while let Some((_, peer)) = st(store.next_in(tx, mut peers))? {
-                    if peer.store_id == Some((receipt.child.hi, receipt.child.lo)) {
-                        return Error(Exists)
-                    }
-                }
-            }
-            if option.is_some(st(store.fetch(tx, t.assignment_places, q.place))?) {
-                return Error(Exists)
-            }
-            let chosen = match view w.grant.template {
-                None => None,
-                Some(key) => held_template(line, key)
-            }
-            let spec = NewGroup(
-                name: string.from(e.2),
-                tenant: string.from(hub.tenant),
-                author: if option.is_some(chosen) {
-                    Untrusted
-                } else {
-                    hub.author
-                },
-                listen: "",
-                fronts: [],
-                memory: line.memory,
-                assembly: clone(launch.assembly),
-                activation: receipt.activation,
-                args: [],
-                record: None,
-            )
-            let mut g = prepare_group_rows(
-                mut tx,
-                t,
-                spec,
-                "",
-                None,
-                Some(clone(e.1)),
-                Some((claim, e.5)),
-                Some(job.incarnation),
-            )?
-            let fill = runner.ChildFill(
-                issuer: clone(w.grant.issuer),
-                key: clone(w.key),
-                seed: clone(w.seed),
-                digest: clone(w.intent.seed_digest),
-                template: clone(w.grant.template),
-                handed: Same,
-                room: clone(w.grant.room),
-            )
-            let Some(order) = view founder.order else {
-                return Error(Unknown)
-            }
-            let class_seat = operator.ClassSeatBinding(
-                place: q.place,
-                catalog: q.node,
-                incarnation: q.incarnation,
-                generation: q.generation,
-                hub: string.from(e.1.hub),
-                param: string.from(e.1.param),
-                child: string.from(e.2),
-                group_incarnation: q.group_incarnation,
-                revision: 0,
-                delete: false,
-            )
-            let class_seat = Some((class_seat_revision(class_seat, line), clone(order)))
-            release_grants(mut tx, t, job.reservation)?
-            fill_class_settings(mut tx, t, e.1, fill, Fork, hub, mut line, chosen, mut g)?
-            g.store_id = Some((receipt.child.hi, receipt.child.lo))
-            g.open_binding = Some(clone(launch.binding))
-            st(store.put(mut tx, t.groups, e.2, clone(g)))?
-            st(store.put(mut tx, t.restored_groups, g.incarnation, clone(launch)))?
-            let seat = AssignmentRow(
-                place: q.place,
-                incarnation: q.incarnation,
-                generation: q.generation,
-                group_incarnation: g.incarnation,
-                class_seat: take class_seat,
-                class_removal_owed: false,
-                journal_store: None,
-                seated_at: q.generation,
-                scope: clone(q.scope),
-            )
-            st(store.put(mut tx, t.assignment_places, q.place, string.from(e.2)))?
-            st(store.put(mut tx, t.assignments, e.2, take seat))?
-            settle_bucket_fork(mut tx, t, tag, e.2, job)?
-            Ok(Some(take g))
+        (store.copy_env(h.t), string.from(place), take attempt),
+        fn(mut tx, e) -> Result[Option[(GroupRow, places.CutId)], Refused] {
+            seat_fork_in_tx(mut tx, e.0, e.1, e.2)
         },
     )
-    decided(mut h, take made)
+    let Some((g, cut)) = decided(mut h, take made)? else {
+        return Ok(None)
+    }
+    synced(mut h)?
+    list.push(mut out, bind_request(place, g))
+    Ok(Some(ForkSeated(cut)))
 }
 
 fn settle_bucket_fork(

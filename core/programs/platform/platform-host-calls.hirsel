@@ -1,0 +1,119 @@
+type HostCalls {
+    session: Option[Inline[u8, 16]],
+    sequence: u64,
+    apps: Map[runner.HubTicket, AppCall],
+    origin: Option[u64],
+}
+
+fn empty_host_calls() -> HostCalls {
+    HostCalls(session: None, sequence: 0u64, apps: map.new(), origin: None)
+}
+
+pub fn set_hub_clock(mut h: Host, clock: Clock) {
+    h.calls.origin = runner.lifecycle_origin(clock)
+}
+
+fn begin_call_session(mut h: Host, mut out: List[launcher.Request]) -> Result[(), Refused] waits {
+    // Confirmations outlive a Catalog session, so unfinished withdrawals go out before the
+    // Catalog confirms anything again.
+    resume_withdrawals(mut h, mut out)?
+    app_cancel(mut h, None, true, mut out)
+    h.sessions = map.new()
+    h.browser_tokens = map.new()
+    h.browser_checks = map.new()
+    h.browser_sites = map.new()
+    let origin = h.calls.origin
+    let mut nonce: Bytes = list.with_capacity(16u64)
+    host.random(h.random, mut nonce)
+    let mut session: Inline[u8, 16] = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        session[i] = nonce[i]
+    }
+    h.calls = empty_host_calls()
+    h.calls.origin = origin
+    h.calls.session = Some(session)
+    Ok(())
+}
+
+fn next_call_ticket(mut h: Host) -> Option[runner.HubTicket] {
+    let session = h.calls.session?
+    let next = int.checked_add(h.calls.sequence, 1u64)?
+    h.calls.sequence = next
+    Some((session, next))
+}
+
+fn place_call_answered(
+    mut h: Host,
+    target: launcher.Child,
+    ticket: runner.HubTicket,
+    take reply: Bytes,
+    mut out: List[launcher.Request],
+) waits {
+    if map.contains(h.calls.apps, ticket) {
+        let correct = match map.get(h.calls.apps, ticket) {
+            Some(call) => launcher.same_child(call.target, target),
+            None => false,
+        }
+        if correct {
+            app_answer(mut h, ticket, take reply, mut out)
+        }
+        return
+    }
+    if let Some(id) = front_ticket(h, target, ticket) {
+        let now = Now(wall_ms: h.observed_ms, mono_ns: h.observed_mono_ns)
+        relay_step(mut h, id, ConsultedFront(clone(target), ticket, take reply), now, mut out)
+    }
+}
+
+fn places_cancelled(mut h: Host, child: launcher.Child, n: u64, mut out: List[launcher.Request]) {
+    app_place_cancel(mut h, child, n, mut out)
+    fleet_ask_cancelled(mut h, child, n)
+    let mut held: List[u64] = list.new()
+    for (sequence, _) in h.withdrawals {
+        list.push(mut held, sequence)
+    }
+    for sequence in held {
+        let Some(take open) = map.remove(mut h.withdrawals, sequence) else {
+            continue
+        }
+        let mut kept = take open
+        let mut i = 0u64
+        while i < list.len(kept.waiters) {
+            if kept.waiters[i].number == n && launcher.same_child(kept.waiters[i].child, child) {
+                let _ = list.remove(mut kept.waiters, i)
+            } else {
+                i += 1u64
+            }
+        }
+        map.insert(mut h.withdrawals, sequence, take kept)
+    }
+}
+
+fn schedule_host_calls(mut h: Host, mut out: List[launcher.Request]) waits {
+    app_cancel(mut h, None, false, mut out)
+    expire_endpoint_checks(mut h, mut out)
+    expire_browser(mut h)
+    let at = h.observed_ms
+    expired_withdrawals(mut h, at, mut out)
+    expire_fleet_asks(mut h, mut out)
+}
+
+fn host_call_timer(h: Host, prior: Option[u64]) -> Option[u64] {
+    let mut next = prior
+    for (_, check) in h.browser_checks {
+        if option.is_none(next) || check.deadline < option.unwrap(next) {
+            next = Some(check.deadline)
+        }
+    }
+    for (_, check) in h.endpoint_checks {
+        if option.is_none(next) || check.deadline < option.unwrap(next) {
+            next = Some(check.deadline)
+        }
+    }
+    for (_, call) in h.calls.apps {
+        if option.is_none(next) || call.deadline < option.unwrap(next) {
+            next = Some(call.deadline)
+        }
+    }
+    fleet_ask_timer(h, next)
+}

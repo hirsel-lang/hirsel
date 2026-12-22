@@ -237,7 +237,7 @@ fn check_front_registration(
         for other in g.fronts {
             let row = edge_feed_row(other_name, g.incarnation, g.stream_listen, other, idle_ms)
             runner.claim_edge_route(mut claims, row) ?=> |e| FrontConfig(front_route_error(take e))
-            if option.is_none(g.retiring) && option.is_none(g.class) && other_name != group {
+            if option.is_none(g.retiring) && option.is_none(g.config) && other_name != group {
                 list.push(mut edge_rows, take row)
             }
         }
@@ -266,19 +266,19 @@ fn append_birth_routes(
     mut rows: List[runner.EdgeFeedRow],
 ) -> Result[(), Refused] waits {
     let reader = st(store.reader(h.db))?
-    let mut classes = st(store.scan(reader, snap, h.t.classes, Unbounded, Unbounded))?
+    let mut configs = st(store.scan(reader, snap, h.t.place_configs, Unbounded, Unbounded))?
     let mut origins: Map[Bytes, u64] = map.new()
-    while let Some((id, class)) = st(store.next(reader, mut classes))? {
-        let suffix = match view class.origin {
+    while let Some((id, config)) = st(store.next(reader, mut configs))? {
+        let suffix = match view config.origin {
             Some(name) => string.from(name),
             None => continue,
         }
-        if option.is_some(class.ending) {
+        if !config.open {
             continue
         }
         let mut visible = false
         let mut loopback = h.loopback_origins
-        for service in class.services {
+        for service in config.services {
             if service.closed {
                 continue
             }
@@ -302,36 +302,36 @@ fn append_birth_routes(
         if !visible {
             continue
         }
-        let Some(hub) = st(store.get(reader, snap, h.t.groups, id.hub))? else {
+        let Some(root) = st(store.get(reader, snap, h.t.groups, id.root))? else {
             continue
         }
-        if option.is_some(hub.retiring) {
+        if root.generation != id.generation || option.is_some(root.retiring) {
             continue
         }
-        if let Some(adoption) = st(store.get(reader, snap, h.t.restored_groups, hub.incarnation))? {
+        if let Some(
+            adoption,
+        ) = st(store.get(reader, snap, h.t.restored_groups, root.incarnation))? {
             if !adoption.accepted {
                 continue
             }
         }
-        let local = if loopback {
-            let Some(at) = bound_class_listener(h, id.hub, hub.incarnation) else {
+        let mut listeners: List[Addr] = list.new()
+        if loopback {
+            let Some(at) = bound_class_listener(h, id.root, root.incarnation) else {
                 continue
             }
-            Some(at)
-        } else {
-            None
+            list.push(mut listeners, at)
         }
-        let birth = runner.EdgeBirthClass(
-            tag: runner.place_class_tag(id.hub, id.param),
-            hub: string.from(id.hub),
-            local,
-        )
         // A dev Wire listener and a reviewed TLS site can share a configured
         // suffix. The former claims only its attached loopback address.
         let key = plan_bytes((clone(suffix), loopback))
         if let Some(at) = map.get(origins, key) {
             if let EdgeFeedBirths(mut births) = rows[at].forward {
-                list.push(mut births.classes, take birth)
+                for at in listeners {
+                    if !list.contains(births.listeners, at) {
+                        list.push(mut births.listeners, at)
+                    }
+                }
             }
             continue
         }
@@ -344,13 +344,13 @@ fn append_birth_routes(
         list.push(
             mut rows,
             runner.EdgeFeedRow(
-                group: string.from(id.hub),
-                incarnation: hub.incarnation,
+                group: string.from(id.root),
+                incarnation: root.incarnation,
                 names: take names,
                 forward: EdgeFeedBirths(runner.EdgeBirths(
                     suffix: string.from(suffix),
-                    classes: [take birth],
-                    loopback,
+                    place: string.from(id.root),
+                    listeners: take listeners,
                 )),
             ),
         )
@@ -421,28 +421,6 @@ fn wake_mark(mut trace: WakeTrace, group: String, gen: u64, phase: String, ts: u
         mut trace.marks,
         WakeMark(group: string.from(group), generation: gen, phase: string.from(phase), ts_ns: ts),
     )
-}
-
-fn trace_lookup(
-    mut trace: WakeTrace,
-    out: List[launcher.Request],
-    key: String,
-    issued: u64,
-    replied: u64,
-    filled: u64,
-) {
-    for req in out {
-        if let Start(l) | StartClaim(l) = req {
-            if l.group.name == key {
-                if let ServingMode(gen, _) = l.mode {
-                    wake_mark(mut trace, key, gen, "lookup_start", issued)
-                    wake_mark(mut trace, key, gen, "lookup_reply", replied)
-                    wake_mark(mut trace, key, gen, "catalog_filled", filled)
-                    return
-                }
-            }
-        }
-    }
 }
 
 fn trace_fence(mut trace: WakeTrace, out: List[launcher.Request], start: u64, end: u64) {
@@ -547,11 +525,13 @@ fn sync_edge_routes(mut h: Host, force: bool, mut out: List[launcher.Request]) w
     }
 }
 
+/// A public arrival names a registered group. A birth is reached only through what
+/// its holder published, never by its name.
 fn sought(mut h: Host, key: String, now: Now, mut out: List[launcher.Request]) waits {
     let finding: launcher.Finding = match group_row(h, key) {
         Ok(
             Some(g),
-        ) if option.is_none(g.retiring) && option.is_none(g.class) && routes_key(key, g) => {
+        ) if option.is_none(g.retiring) && option.is_none(g.config) && !place_key_named(key) => {
             wake_for_arrival(mut h, key, g, now, mut out)
         },
         Ok(Some(_)) => Unregistered,
@@ -588,9 +568,71 @@ fn wake_for_arrival(
     }
 }
 
+/// A confirmed call reached a Place that is asleep.
+fn place_wanted(mut h: Host, g: launcher.Group, now: Now, mut out: List[launcher.Request]) waits {
+    let finding: launcher.Finding = match group_row(h, g.name) {
+        Ok(Some(row)) if row.incarnation == g.incarnation && option.is_none(row.retiring) => {
+            wake_for_arrival(mut h, g.name, row, now, mut out)
+        },
+        Ok(_) => Unregistered,
+        Error(_) => Unwakeable,
+    }
+    list.push(mut out, PlaceFound(string.from(g.name), finding))
+}
+
+/// The Place a link may reach, or the status that refuses it.
+fn linked_place(
+    h: Host,
+    child: launcher.Child,
+    name: String,
+    position: u64,
+) -> Result[GroupRow, u8] waits {
+    let caller = places_caller(h, child)?
+    let birth = named_birth(name) ?=> |_| 3u8
+    place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[(), PlaceStop] {
+            let id = places_parameter(tx, t, caller, position)?
+            let at = place_identity(id.generation, birth)
+            let record = pst(store.fetch(tx, t.places.records, at))? ?=> |_| PlaceGone
+            if record.param != id.param {
+                return Error(PlaceDenied)
+            }
+            if record.state != PlaceLive {
+                return Error(PlaceGone)
+            }
+            let row = pst(store.fetch(tx, t.place_configs, id))? ?=> |_| PlaceDenied
+            place_permitted(tx, t, id, row, caller.holder, List)
+        },
+    )
+        ?=> |stop| place_stop_status(stop)
+    let row = group_row(h, name) ?=> |_| 5u8
+    match take row {
+        Some(take g) if option.is_none(g.retiring) => Ok(take g),
+        _ => Error(5u8),
+    }
+}
+
+/// Wakes `birth` for a link from `caller`, whose `Places` parameter at `position` must own it.
+fn wake_place_link(
+    mut h: Host,
+    caller: launcher.Child,
+    birth: String,
+    position: u64,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let finding: launcher.Finding = match linked_place(h, caller, birth, position) {
+        Ok(row) => wake_for_arrival(mut h, birth, row, now, mut out),
+        Error(5u8) => Unwakeable,
+        Error(_) => Unregistered,
+    }
+    list.push(mut out, PlaceFound(string.from(birth), finding))
+}
+
 fn arrived(mut h: Host, g: launcher.Group, now: Now, mut out: List[launcher.Request]) waits {
     if let Ok(Some(r)) = group_row(h, g.name) {
-        if r.incarnation == g.incarnation && option.is_none(r.class) && !dev_group(h, g.name) {
+        if r.incarnation == g.incarnation && option.is_none(r.config) && !dev_group(h, g.name) {
             let _ = wake_registered(mut h, g.name, r, Arrival, now, mut out)
         }
     }
@@ -713,8 +755,8 @@ pub opaque type FrontOpen: send {
     attached: bool,
 }
 
-fn front_release_matches(row: ClassRow, group: GroupRow, release: Bytes) -> bool {
-    match view group.class_template {
+fn front_release_matches(row: PlacesRow, group: GroupRow, release: Bytes) -> bool {
+    match view group.place_template {
         None => {
             let Some(image) = view row.image else {
                 return false
@@ -745,11 +787,11 @@ fn approved_service(
 ) -> Result[(BirthService, GroupRow, bool), Refused] waits {
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
-    let row = st(store.get(reader, snap, h.t.classes, scope.class))? ?=> |_| Unknown
+    let row = st(store.get(reader, snap, h.t.place_configs, scope.class))? ?=> |_| Unknown
     let at = service_index(row, peer.birth) ?=> |_| Unknown
     let service = view row.services[at]
     let group = st(store.get(reader, snap, h.t.groups, peer.birth))? ?=> |_| Unknown
-    let Some(class) = clone(group.class) else {
+    let Some(class) = clone(group.config) else {
         return Error(Unknown)
     }
     let wake = match view row.ceiling.front {
@@ -757,13 +799,13 @@ fn approved_service(
         Some(BrowserAssets(wake, ..)) if browser_audience(peer, service.surface) => wake,
         _ => return Error(Denied("inactive service or wrong audience")),
     }
-    let issuer = st(store.get(reader, snap, h.t.groups, scope.class.hub))? ?=> |_| Unknown
-    if option.is_some(row.ending)
+    let issuer = st(store.get(reader, snap, h.t.groups, scope.class.root))? ?=> |_| Unknown
+    if !row.open
         || option.is_some(row.pending)
         || option.is_some(group.retiring)
         || option.is_some(issuer.retiring)
         || issuer.incarnation != service.issuer.incarnation
-        || service.issuer.name != scope.class.hub
+        || service.issuer.name != scope.class.root
         || issuer.tenant != group.tenant
         || service.activation != group.activation
         || service.closed
@@ -771,7 +813,7 @@ fn approved_service(
         || service.publication != scope.publication
         || peer.birth != scope.birth
         || service.incarnation != group.incarnation
-        || !same_class(scope.class, class)
+        || !same_places(scope.class, class)
         || !service_allowed(row, scope.birth, service.surface, service.admission)
         || !front_release_matches(row, group, peer.release)
         || option.is_some(group.readers)
@@ -803,10 +845,11 @@ fn front_reserve(
     now_ms: u64,
     deadline_ms: u64,
 ) -> Result[FrontOpen, Refused] waits {
-    let tag = runner.place_key_tag(peer.birth) ?=> |_| Unknown
-    let reader = st(store.reader(h.db))?
-    let class = st(store.get(reader, store.snapshot(h.db), h.t.class_tags, tag))? ?=> |_| Unknown
-    let row = class_catalog_row(h, class)? ?=> |_| Unknown
+    let group = group_row(h, peer.birth)? ?=> |_| Unknown
+    let Some(class) = view group.config else {
+        return Error(Unknown)
+    }
+    let row = places_config_row(h, class)? ?=> |_| Unknown
     let at = service_index(row, peer.birth) ?=> |_| Unknown
     let scope = ServiceScope(
         class: clone(class),
@@ -821,7 +864,7 @@ fn front_reserve(
         None => return Error(Denied("public wake denied")),
     }
     let hub_gen = match service.admission {
-        ByHub(_) => serving_ready(h, class.hub) ?=> |_| Busy(0u64),
+        ByHub(_) => serving_ready(h, class.root) ?=> |_| Busy(0u64),
         ChildManaged => 0u64,
     }
     if deadline_ms <= now_ms || deadline_ms - now_ms > h.policy.admission_ms {
@@ -830,7 +873,7 @@ fn front_reserve(
     let serial = front_owner_change(mut h, scope, ReserveOwner(runner.WAKE_WAITERS))?
     Ok(FrontOpen(
         scope: clone(scope),
-        issuer: child_of(class.hub, service.issuer.incarnation, hub_gen),
+        issuer: child_of(class.root, service.issuer.incarnation, hub_gen),
         admission: clone(service.admission),
         owner: places.Owner(instance: 0u64, generation: 0u64, owner: serial),
         challenge: runner.WireChallenge(

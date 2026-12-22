@@ -1,0 +1,982 @@
+fn aborted(r: Rig, old: launcher.Child) -> bool {
+    list.any(
+        r.asked,
+        fn(q: launcher.Request) -> bool {
+            match q {
+                Command(c, HostAbort(_, _)) => launcher.same_child(c, old),
+                _ => false,
+            }
+        },
+    )
+}
+
+fn answered_error(r: Rig, conn: u64, class: operator.Class, why: String) -> bool {
+    list.any(
+        got_on(r, conn),
+        fn(x: operator.Answer) -> bool {
+            match x {
+                ErrorAnswer(c, text) => class_bytes(c) == class_bytes(class) && text == why,
+                _ => false,
+            }
+        },
+    )
+}
+
+/// One fork a holder asks for: `key` from the state `at` of the birth `source`.
+type ForkSpec: send {
+    key: String,
+    parent: String,
+    source: String,
+    at: places.ForkAt,
+    operation: u8
+}
+
+fn fork_of(key: String, at: places.ForkAt, op: u8) -> ForkSpec {
+    ForkSpec(key: string.from(key), parent: "r-1", source: PLACE_R1, at: clone(at), operation: op)
+}
+
+fn put_fork_origin(mut out: Bytes, parent: String, source: String, at: places.ForkAt) {
+    frame_field(mut out, parent)
+    frame_field(mut out, source)
+    match at {
+        Latest => list.push(mut out, 0u8),
+        Version(version) => {
+            list.push(mut out, 1u8)
+            list.put_word_le(mut out, version)
+        },
+        At(when) => {
+            list.push(mut out, 2u8)
+            list.put_word_le(mut out, when)
+        },
+        Cut(id) => {
+            list.push(mut out, 3u8)
+            list.append(mut out, places.cut_id_bytes(id))
+        }
+    }
+}
+
+fn put_fork_operation(mut out: Bytes, op: u8) {
+    let named = operation(op)
+    put_place_bytes(mut out, bytebuf.view_inline(named, 0, 16))
+}
+
+fn fork_body(q: ForkSpec) -> Bytes {
+    let mut out: Bytes = b""
+    frame_field(mut out, q.key)
+    frame_field(mut out, "seed")
+    put_fork_origin(mut out, q.parent, q.source, q.at)
+    put_fork_operation(mut out, q.operation)
+    out
+}
+
+/// Asks for the cut of "r-1" at `at`.
+fn cut_body(at: places.ForkAt, mode: places.CutMode, op: u8) -> Bytes {
+    let mut out: Bytes = b""
+    put_fork_origin(mut out, "r-1", PLACE_R1, at)
+    match mode {
+        EvaluateOnly => list.push(mut out, 0u8),
+        Promotable(until_ms, most) => {
+            list.push(mut out, 1u8)
+            list.put_word_le(mut out, until_ms)
+            list.put_word_le(mut out, most)
+        }
+    }
+    put_fork_operation(mut out, op)
+    out
+}
+
+fn root_forks(mut r: Rig, q: ForkSpec) -> Bytes waits {
+    root_asks(mut r, 8u8, fork_body(q), [])
+}
+
+fn root_cuts(mut r: Rig, at: places.ForkAt, mode: places.CutMode, op: u8) -> Bytes waits {
+    root_asks(mut r, 7u8, cut_body(at, mode, op), [])
+}
+
+/// The fork the root asked for, as the Catalog acts on it for a birth the
+/// controller already assigned.
+fn place_forks(mut r: Rig, place: String, q: ForkSpec) -> Bytes waits {
+    let id = repos(r)
+    let row = option.unwrap(must(places_config_row(r.h, id), "configuration"))
+    let ask = AskedFork(
+        id: take id,
+        holder: None,
+        key: clone(string.as_bytes(q.key)),
+        seed: b"seed",
+        from: ForkAsk(
+            parent_key: clone(string.as_bytes(q.parent)),
+            expected: option.unwrap(named_birth(q.source)),
+            at: clone(q.at),
+            operation: operation(q.operation),
+        ),
+        birth: option.unwrap(named_birth(place)),
+        assigned: true,
+    )
+    let mut requests: List[launcher.Request] = list.new()
+    let made = fork_place(mut r.h, ask, row, mut requests)
+    pump(mut r, take requests)
+    match take made {
+        Ok(take reply) => take reply,
+        Error(stop) => place_stop_reply(stop)
+    }
+}
+
+/// The accepted fork of `key` that has not ended.
+fn fork_work(r: Rig, key: String) -> Option[ForkHandoff] waits {
+    let snap = store.snapshot(r.h.db)
+    let reader = result.unwrap(store.reader(r.h.db))
+    let first: store.Bound[String] = Unbounded
+    let mut jobs = result.unwrap(store.scan(reader, snap, r.h.t.fork_jobs, take first, Unbounded))
+    while let Some((_, job)) = result.unwrap(store.next(reader, mut jobs)) {
+        if job.handoff.key == string.as_bytes(key) {
+            return Some(clone(job.handoff))
+        }
+    }
+    None
+}
+
+fn fund_forks(mut r: Rig, groups: u64, budget: operator.ForkBudget) waits {
+    let limits = operator.QuotaLimits(
+        groups,
+        live: 8,
+        template_bytes: None,
+        deploy_rate: None,
+        fork: Some(clone(budget)),
+    )
+    let quota = pinned_quota(r, QuotaSetAsk("ci", limits))
+    let QuotaAnswer(_, Some(_), _) = observe_answer(mut r, quota) else {
+        fail("the fork budget was refused")
+    }
+}
+
+/// A budget for jobs of 3072 captured and 6144 resealed bytes.
+fn directory_budget(capture: u64, reseal: u64, workers: u64) -> operator.ForkBudget {
+    operator.ForkBudget(
+        capture_bytes: capture,
+        reseal_bytes: reseal,
+        workers,
+        job_capture_bytes: 3072,
+        job_reseal_bytes: 6144,
+    )
+}
+
+fn tenant_usage(mut r: Rig, tenant: String) -> operator.QuotaUsage waits {
+    let QuotaAnswer(_, _, usage) = observe_answer(mut r, QuotaGetAsk(string.from(tenant))) else {
+        fail("missing tenant usage")
+    }
+    usage
+}
+
+/// Reopens the Catalog and starts the root again, ready to ask.
+fn reopened_root(take r: Rig, funded: u64) -> Rig waits {
+    let Serving(serving) = last(r, "hub").role else {
+        fail("the root is not serving")
+    }
+    let mut again = restart(take r, funded)
+    idle_stop_child(mut again, "hub", serving)
+    let _ = serving_root(mut again)
+    again
+}
+
+/// The answer to a fork that ended seated: its birth, where it is served and
+/// the cut it was made from.
+fn seated_reply(r: Rig, place: String, cut: Bytes) -> Bytes waits {
+    let mut out: Bytes = b"\x00\x01"
+    frame_field(mut out, place)
+    frame_field(mut out, place_url(r, repos(r), place))
+    list.append(mut out, cut)
+    out
+}
+
+/// The cut every Directory law here selects, written out: Store (1, 2), branch
+/// 0, the boundary below and the root hash over them.
+fn directory_cut() -> Bytes {
+    let mut cut: Bytes = b"\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00"
+    list.append(mut cut, b"\x00\x00\x00\x00\x00")
+    list.append(
+        mut cut,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00",
+    )
+    list.append(
+        mut cut,
+        b"\x01\x00\x00\x00\x00\x00\x00\x00\x0b\x00\x00\x00\x00\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00",
+    )
+    list.append(mut cut, b"\xec\x61\xd3\x9e\xda\x7f\xcd\xf4\xc3\xab\x95\x2b\x56\x13\xf3\x91")
+    list.append(mut cut, b"\x0a\xb6\x67\xcf\x9b\x7c\xb4\xeb\x99\x5d\x85\x37\x47\x75\x0f\x05")
+    cut
+}
+
+fn directory_point(
+    parent: store.StoreId,
+    attempt: Inline[u8, 16],
+    binding: Inline[u8, 32],
+    recipe: Inline[u8, 32],
+) -> store.RestorePoint {
+    store.RestorePoint(
+        token: store.RestoreToken(
+            parent: clone(parent),
+            capture_attempt: attempt,
+            boundary: places.CutBoundary(
+                source_kind: 0,
+                base_ordinal: 1,
+                base_digest: 7,
+                unit: 2,
+                epoch: 1,
+                unit_digest: 11,
+                frame_end: 3,
+            ),
+        ),
+        branch: 0,
+        version: 17,
+        at: 100,
+        main_version: 17,
+        main_at: 100,
+        activation: 1,
+        binding,
+        generation: [0; 32],
+        recipe,
+        base_manifest_digest: [7u8; 48],
+    )
+}
+
+/// The capture `tag` asked of `holder` since request `from`.
+fn capture_asked(r: Rig, from: u64, holder: launcher.Child, tag: Bytes) -> Option[(u64, u64)] {
+    let mut found: Option[(u64, u64)] = None
+    for i in from .. list.len(r.asked) {
+        if let Command(child, HostCaptureForkDirectory(hi, lo, a, allowance)) = view r.asked[i] {
+            if a != tag {
+                continue
+            }
+            assert(option.is_none(found) && child == holder && allowance == 3072)
+            found = Some((hi, lo))
+        }
+    }
+    found
+}
+
+@test
+fn enabling_fork_requires_a_class_decision(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    for published in [false, true] {
+        let mut r = rig(c, rnd, 4u64)
+        let mut line = if published {
+            live_open_hub(mut r, "hub")
+            open_class(2000u32)
+        } else {
+            live_hub(mut r, "hub")
+            repos_class()
+        }
+        let before = admits(r)
+        line.fork = Some(true)
+        let id = request_id(71u64)
+        let _ = redeploy(mut r, id, hub_with_class("hub", [take line]))
+        let Some(AwaitDecision(held)) = status_of(mut r, id) else {
+            fail("enabling retained-state copying proceeded without a class decision")
+        }
+        let wording = "may copy retained state between children of this class"
+        let old = class_rows(r, "hub")
+        expect(
+            list.len(old) == 1u64
+                && old[0u64].1.fork == None
+                && admits(r) == before
+                && list.len(held.grants.added) == 1u64
+                && string.contains(held.grants.added[0u64], wording)
+                && list.len(held.grants.dropped) == 1u64
+                && !string.contains(held.grants.dropped[0u64], wording),
+            "the held class decision must show the new history authority before it is granted",
+        )
+        let _ = decide_with(mut r, id, take held, Approve(runner.fate.none()))
+        let approved = class_rows(r, "hub")
+        expect(
+            list.len(approved) == 1u64 && approved[0u64].1.fork == Some(true),
+            "the approved class did not acquire the displayed authority",
+        )
+        close_rig(take r)
+    }
+    Ok(())
+}
+
+fn fork_law_groups(mut r: Rig, tenant: String) -> u64 waits {
+    tenant_usage(mut r, tenant).groups
+}
+
+@test
+fn catalog_records_one_hidden_fork_after_repeated_asks(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let mut r = class_rig(c, rnd, 8u32)
+    let mut line = approved_line(repos_class())
+    line.fork = Some(true)
+    must(class_approve(mut r.h, "hub", "repos", line), "approve fork")
+    let _ = serving_root(mut r)
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed")
+    op_wake(mut r, PLACE_R1)
+    answer_opened(mut r, PLACE_R1, 1)
+    let first = fork_of("r-2", Latest, 1u8)
+    let unfunded = catalog_version(r)
+    expect(
+        root_forks(mut r, first) == b"\x0a" && catalog_version(r) == unfunded,
+        "an unbudgeted fork changed the Catalog",
+    )
+    let budget = directory_budget(4096, 8192, 1)
+    fund_forks(mut r, 8, budget)
+    let before_charge = tenant_usage(mut r, "ci")
+    assert(
+        before_charge.fork_capture_bytes == 0
+            && before_charge.fork_reseal_bytes == 0
+            && before_charge.fork_workers == 0,
+    )
+    let initial_groups = before_charge.groups
+    line.fork = None
+    must(class_approve(mut r.h, "hub", "repos", line), "withdraw the fork approval")
+    let before = catalog_version(r)
+    expect(
+        root_forks(mut r, first) == b"\x04" && catalog_version(r) == before,
+        "a serving root forked after its approval was withdrawn",
+    )
+    line.fork = Some(true)
+    must(class_approve(mut r.h, "hub", "repos", line), "approve fork again")
+    let before = catalog_version(r)
+    let mut missing = fork_of("r-2", Latest, 1u8)
+    missing.parent = "r-4"
+    missing.source = PLACE_R3
+    expect(
+        root_forks(mut r, missing) == b"\x0d" && catalog_version(r) == before,
+        "a fork from a birth that never existed changed the Catalog",
+    )
+    expect(
+        root_forks(mut r, first) == b"\x0a" && catalog_version(r) > before,
+        "the fork did not commit private work",
+    )
+    let dest = option.unwrap(fork_work(r, "r-2")).destination
+    let contender = fork_of("r-3", Latest, 2u8)
+    let funded = catalog_version(r)
+    expect(
+        root_forks(mut r, contender) == b"\x0a" && catalog_version(r) == funded,
+        "a contending fork spent another job's physical allowance",
+    )
+    let mut again = reopened_root(take r, 4)
+    let charged = tenant_usage(mut again, "ci")
+    expect(
+        charged.groups == initial_groups + 1
+            && charged.fork_capture_bytes == 3072
+            && charged.fork_reseal_bytes == 6144
+            && charged.fork_workers == 1,
+        "restart released the outstanding fork's charges",
+    )
+    let clearing = pinned_quota(again, QuotaClearAsk("ci"))
+    let ErrorAnswer(BusyClass, _) = observe_answer(mut again, clearing) else {
+        fail("clearing quota released an outstanding worker after restart")
+    }
+    for (
+        capture,
+        reseal,
+        workers,
+    ) in [(6143u64, 12288u64, 2u64), (6144u64, 12287u64, 2u64), (6144u64, 12288u64, 1u64)] {
+        fund_forks(mut again, 8, directory_budget(capture, reseal, workers))
+        let v = catalog_version(again)
+        expect(
+            root_forks(mut again, contender) == b"\x0a" && catalog_version(again) == v,
+            "a contending fork exceeded a tenant limit",
+        )
+    }
+    let settled = catalog_version(again)
+    expect(
+        root_forks(mut again, first) == b"\x0a" && catalog_version(again) == settled,
+        "a repeated fork charged again",
+    )
+    let mut reused = fork_of("r-2", Version(1), 1u8)
+    expect(
+        root_forks(mut again, reused) == b"\x02" && catalog_version(again) == settled,
+        "a different request took over a used operation",
+    )
+    expect(!has_group(again, dest) && launches(again, dest) == 0, "a queued fork started a child")
+    place_must(retire_child_on(mut again, dest), "remove the queued fork")
+    expect(fork_law_groups(mut again, "ci") == initial_groups, "removal did not refund queued work")
+    let retired = catalog_version(again)
+    expect(
+        root_forks(mut again, first) == b"\x03"
+            && catalog_version(again) == retired
+            && !has_group(again, dest),
+        "a delayed repeat resurrected a removed birth",
+    )
+    fund_forks(mut again, 8, directory_budget(8192, 16384, 2))
+    reused.at = Latest
+    reused.operation = 3u8
+    expect(root_forks(mut again, reused) == b"\x0a", "a removed birth blocked its key's next fork")
+    let later = option.unwrap(fork_work(again, "r-2")).destination
+    expect(later != dest, "a reused key took back its removed birth")
+    let id = repos(again)
+    must(class_end(mut again.h, id), "close the configuration over a hidden fork")
+    expect(
+        root_forks(mut again, reused) == b"\x04" && !has_group(again, later),
+        "closing a configuration published its hidden fork",
+    )
+    expect(has_group(again, PLACE_R1), "closing a configuration ended a Place")
+    at_mono(mut again, again.now.mono_ns + 7200u64 * SECOND_NS)
+    expect(
+        fork_law_groups(mut again, "ci") == initial_groups,
+        "closing a configuration kept the charge of its hidden fork",
+    )
+    close_rig(take again)
+    Ok(())
+}
+
+fn workload_quota(
+    groups: u64,
+    live: u64,
+    templates: Option[u64],
+    rate: Option[DeployRate],
+) -> Quota {
+    Quota(groups: groups, live: live, template_bytes: templates, deploy_rate: rate, fork: None)
+}
+
+type CaptureCase: send =
+    RestoreOnDemand
+    | SelectorFuture
+    | HolderFull
+    | LostHolderReply
+    | LostCaptureReceipt
+    | TemplateMismatch
+    | ForeignBinding
+    | PublishedWithoutDemand
+    | ResolveLabel
+    | FailedAfterPin
+    | RetiredAfterPin(bool)
+
+@test
+fn catalog_retires_only_the_failed_pinned_plan(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, FailedAfterPin)
+}
+
+@test
+fn retired_pinned_fork_drains_its_own_scratch(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, RetiredAfterPin(false))?
+    exercise_directory_capture(c, rnd, RetiredAfterPin(true))
+}
+
+@test
+fn published_fork_releases_scratch_without_child_demand(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, PublishedWithoutDemand)
+}
+
+@test
+fn catalog_recovers_the_accepted_capture_after_the_holder_ends(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, LostHolderReply)
+}
+
+@test
+fn catalog_dispatches_capture_only_to_its_registered_holder(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, RestoreOnDemand)
+}
+
+@test
+fn catalog_replays_the_definitive_pre_pin_miss(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, SelectorFuture)
+}
+
+@test
+fn catalog_attributes_physical_refusal_to_the_current_holder(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    exercise_directory_capture(c, rnd, HolderFull)
+}
+
+/// Feeds one reaper round after another until the fork `attempt` is released,
+/// answering for `holder`.
+fn reap_fork(
+    mut r: Rig,
+    holder: launcher.Child,
+    dest: String,
+    attempt: launcher.Attempt,
+    discard: bool,
+) -> bool waits {
+    for _ in 0u64 .. 4 {
+        let due = option.unwrap(timers(r.h).mono_ns)
+        r.now.mono_ns = order.max(r.now.mono_ns, due)
+        let mut reaped = false
+        for req in tick(mut r.h, r.now) {
+            if let ReapFork(src, dst, a, g, _, _, _, remove) = req {
+                assert(src == holder && dst.name == dest && a == attempt && remove == discard)
+                let _ = apply(mut r, Got(ForkReaped(Some(clone(src)), clone(dst), a, g)))
+                reaped = true
+            }
+        }
+        if reaped {
+            return true
+        }
+    }
+    false
+}
+
+/// Repeats the ended fork `q` after a restart: the answer stays `expected` and
+/// no work is issued again.
+fn repeats_ended_fork(take r: Rig, q: ForkSpec, dest: String, expected: Bytes) waits {
+    let mut again = reopened_root(take r, 4)
+    for _ in 0u64 .. 2 {
+        let from = list.len(again.asked)
+        assert(root_forks(mut again, q) == expected)
+        for i in from .. list.len(again.asked) {
+            if let RunFork(..) | Command(_, HostCaptureForkDirectory(..)) = again.asked[i] {
+                fail("ended fork work was issued again")
+            }
+        }
+    }
+    assert(!has_group(again, dest) && launches(again, dest) == 0)
+    close_rig(take again)
+}
+
+fn exercise_directory_capture(
+    c: Clock,
+    rnd: Random,
+    scenario: CaptureCase,
+) -> Result[(), ()] waits {
+    let mut r = class_rig(c, rnd, 8u32)
+    let hub = serving_root(mut r)
+    let mut line = approved_line(repos_class())
+    let activation = describe_of(image())
+    let saved = result.unwrap(runner.encode_describe(activation))
+    let mut description = take activation
+    description.tables = [store.DeclaredCollection(name: "kv", id: 1, owner: 0, kind: 1)]
+    let described = result.unwrap(runner.encode_describe(description))
+    let identity = result.unwrap(runner.identity_digest(description))
+    let mut binding: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        binding[i] = identity[i]
+    }
+    line.code = Pinned(clone(identity))
+    line.fork = Some(true)
+    if let RetiredAfterPin(true) = scenario {
+        line.retire = Delete
+    }
+    let mut built = harness_class_image(identity)
+    built.descriptions = Some(class_describe_digests(clone(description), described))
+    approve_class_image(mut r, line, take built)
+    let mut recipe: Inline[u8, 32] = [0; 32]
+    if let TemplateMismatch = scenario {
+        let mut open = approved_line(open_class(2u32))
+        open.fork = Some(true)
+        open.room = Some(Pool("ci"))
+        let pinned = repos(r)
+        must(class_end(mut r.h, pinned), "drop the unused pinned configuration")
+        let _ = must(class_approve(mut r.h, "hub", "repos", open), "approve published forks")
+        open_place_ask(mut r, hub, 30, open_publish_request("historical template"))
+        let a = open_publish_admitted(mut r, 80u8, launcher.no_grants(), [], [])
+        feed(mut r, [PublishAssembled(a, bytes_of(32, 80u8), 19u64, 1u64, clone(described))])
+        recipe = [80; 32]
+    }
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed")
+    op_wake(mut r, PLACE_R1)
+    answer_opened(mut r, PLACE_R1, 1)
+    let holder = last(r, PLACE_R1)
+    fund_forks(mut r, 8, directory_budget(4096, 8192, 1))
+    let q = fork_of("r-2", Version(17), 1u8)
+    match scenario {
+        ResolveLabel => {
+            resolve_directory_label(mut r, holder, binding)
+            close_rig(take r)
+            return Ok(())
+        },
+        TemplateMismatch => refuse_historical_selection(mut r, holder, binding, [81; 32], b"\x04"),
+        ForeignBinding => refuse_historical_selection(mut r, holder, [7; 32], [0; 32], b"\x18"),
+        _ => ()
+    }
+    let asked_at = list.len(r.asked)
+    assert(root_forks(mut r, q) == b"\x0a")
+    let job = option.unwrap(fork_work(r, "r-2"))
+    let dest = string.from(job.destination)
+    let tag: Bytes = clone(bytebuf.view_inline(job.intent.attempt, 0, 16))
+    let Some((hi, lo)) = capture_asked(r, asked_at, holder, tag) else {
+        fail("admitted fork issued no bounded capture to the live Directory holder")
+    }
+    if let LostHolderReply = scenario {
+        let Serving(serving) = holder.role else {
+            fail("missing Directory holder")
+        }
+        idle_stop_child(mut r, holder.group.name, serving)
+        let from = list.len(r.asked)
+        assert(root_forks(mut r, q) == b"\x0a")
+        expect(
+            capture_asked(r, from, holder, tag) == Some((hi, lo)),
+            "the accepted capture became unreachable when its holder ended",
+        )
+        let requests = apply(
+            mut r,
+            Got(Placed(clone(holder), PlaceForkCaptured(clone(tag), hi, lo, 19))),
+        )
+        let mut selected = false
+        for req in requests {
+            if let RunFork(src, dst, a, _, _) = req {
+                assert(src == holder.group && dst.name == dest && attempt_bytes(a) == tag)
+                selected = true
+            }
+        }
+        assert(selected && !has_group(r, dest) && launches(r, dest) == 0)
+        close_rig(take r)
+        return Ok(())
+    }
+    if let LostCaptureReceipt = scenario {
+        refuse_lost_capture(mut r, holder, q, job)
+        close_rig(take r)
+        return Ok(())
+    }
+    if let HolderFull = scenario {
+        let version = catalog_version(r)
+        for (
+            src,
+            nonce,
+        ) in [
+            (clone(hub), clone(tag)),
+            (clone(holder), attempt_bytes(launcher.Attempt(hi: 4, lo: 9))),
+        ] {
+            let _ = apply(mut r, Got(Placed(clone(src), PlaceForkRefused(clone(nonce), b"\x13"))))
+            assert(catalog_version(r) == version)
+        }
+        let _ = apply(mut r, Got(Placed(clone(holder), PlaceForkRefused(clone(tag), b"\x13"))))
+        let refused_at = catalog_version(r)
+        let late = apply(
+            mut r,
+            Got(Placed(clone(holder), PlaceForkCaptured(clone(tag), hi, lo, 19))),
+        )
+        assert(catalog_version(r) == refused_at)
+        for req in late {
+            if let RunFork(..) = req {
+                fail("late capture revived a refused fork")
+            }
+        }
+        expect(root_forks(mut r, q) == b"\x13", "hard physical refusal was lost")
+        assert(!has_group(r, dest) && launches(r, dest) == 0)
+        close_rig(take r)
+        return Ok(())
+    }
+    let mut selecting: Option[launcher.Request] = None
+    let other = runner.fork_attempt(PLACE_R3)
+    let other_tag: Bytes = clone(bytebuf.view_inline(other, 0, 16))
+    for (
+        from,
+        receipt,
+    ) in [(clone(hub), clone(tag)), (clone(holder), take other_tag), (clone(holder), clone(tag))] {
+        let version = catalog_version(r)
+        let actual = apply(
+            mut r,
+            Got(Placed(clone(from), PlaceForkCaptured(clone(receipt), hi, lo, 19))),
+        )
+        let matches = launcher.same_child(from, holder) && receipt == tag
+        assert((catalog_version(r) != version) == matches)
+        for req in actual {
+            if let RunFork(src, dst, attempt, gen, raw) = req {
+                assert(
+                    matches
+                        && option.is_none(selecting)
+                        && src == holder.group
+                        && dst.name == dest
+                        && attempt_bytes(attempt) == tag,
+                )
+                let co: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+                let work = result.unwrap(std.codec.decode(co, raw))
+                let SelectFork(id, Version(v), nonce) = work.step else {
+                    fail("unselected job could write a child")
+                }
+                assert(
+                    id == store.StoreId(hi, lo)
+                        && v == 17
+                        && nonce == job.intent.attempt
+                        && work.generation == gen
+                        && work.capture == 3072
+                        && work.reseal == 6144,
+                )
+                selecting = Some(clone(req))
+            }
+        }
+        assert(option.is_some(selecting) == matches)
+    }
+    let Some(RunFork(_, _, attempt, gen, _)) = selecting else {
+        fail("missing Directory selector")
+    }
+    if let SelectorFuture = scenario {
+        let refusal = plan_bytes(runner.DirectoryForkAnswer(
+            generation: gen,
+            outcome: ForkRefusal(Target(Future)),
+        ))
+        let before = catalog_version(r)
+        let _ = apply(mut r, Got(ForkRan(launcher.Attempt(hi: 4, lo: 9), gen, clone(refusal))))
+        assert(catalog_version(r) == before)
+        let _ = apply(mut r, Got(ForkRan(attempt, gen, clone(refusal))))
+        repeats_ended_fork(take r, q, dest, b"\x0f\x01")
+        return Ok(())
+    }
+    let plan = store.ForkRestorePlan(
+        point: directory_point(store.StoreId(hi, lo), job.intent.attempt, binding, recipe),
+        child: store.StoreId(hi: 99, lo: 101),
+        attempt: job.intent.attempt,
+    )
+    let selected = plan_bytes(runner.DirectoryForkAnswer(
+        generation: gen,
+        outcome: ForkSelected(clone(plan)),
+    ))
+    let prior = catalog_version(r)
+    for (a, generation) in [(launcher.Attempt(hi: 4, lo: 9), gen), (attempt, gen + 1)] {
+        let issued = apply(mut r, Got(ForkRan(a, generation, clone(selected))))
+        assert(catalog_version(r) == prior)
+        for req in issued {
+            if let RunFork(..) = req {
+                fail("foreign selection started a founder")
+            }
+        }
+    }
+    let commands = apply(mut r, Got(ForkRan(attempt, gen, clone(selected))))
+    if let FailedAfterPin = scenario {
+        let why: places.ForkRefused = Damaged
+        let mut other = clone(plan)
+        other.child.lo += 1
+        let before = catalog_version(r)
+        let late = plan_bytes(runner.DirectoryForkAnswer(
+            generation: gen,
+            outcome: ForkRefusal(Damaged),
+        ))
+        let _ = apply(mut r, Got(ForkRan(attempt, gen, take late)))
+        assert(catalog_version(r) == before)
+        for (candidate, valid) in [(other, false), (plan, true)] {
+            let mut raw: Bytes = b""
+            list.put_word_le(mut raw, gen)
+            list.put_word_le(mut raw, 4u32)
+            list.append(mut raw, plan_bytes(candidate))
+            list.append(mut raw, plan_bytes(why))
+            let _ = apply(mut r, Got(ForkRan(attempt, gen, take raw)))
+            if !valid {
+                assert(catalog_version(r) == before)
+            }
+        }
+        repeats_ended_fork(take r, q, dest, b"\x11")
+        return Ok(())
+    }
+    if let RetiredAfterPin(discard) = scenario {
+        place_must(retire_child_on(mut r, dest), "remove the pinned fork")
+        assert(!has_group(r, dest))
+        let mut r = restart(take r, 4)
+        let reaped = reap_fork(mut r, holder, dest, attempt, discard)
+        let observed = tenant_usage(mut r, "ci")
+        expect(
+            reaped && observed.fork_workers == 0 && observed.fork_reseal_bytes == 0,
+            "retired pinned fork kept its worker or scratch",
+        )
+        assert(launches(r, dest) == 0 && !has_group(r, dest))
+        close_rig(take r)
+        return Ok(())
+    }
+    let mut recovered = false
+    for cmd in commands {
+        if let RunFork(_, target, a, g, raw) = cmd {
+            assert(a == attempt && g == gen && target.name == dest)
+            let co: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+            let checked = result.unwrap(std.codec.decode(co, raw))
+            let RecoverFork(p) = checked.step else {
+                fail("pin did not check the destination first")
+            }
+            assert(plan_bytes(p) == plan_bytes(plan))
+            recovered = true
+        }
+    }
+    expect(recovered, "Catalog dropped the selected plan before destination recovery")
+    assert(root_forks(mut r, q) == b"\x0a")
+    let absent = plan_bytes(runner.DirectoryForkAnswer(generation: gen, outcome: ForkNeedsCapture))
+    let mut found = false
+    for cmd in apply(mut r, Got(ForkRan(attempt, gen, take absent))) {
+        if let RunFork(_, target, a, g, raw) = cmd {
+            assert(a == attempt && g == gen && target.name == dest)
+            let co: std.codec.Codec[runner.DirectoryForkJob] = std.codec.of()
+            let checked = result.unwrap(std.codec.decode(co, raw))
+            let FoundFork(p) = checked.step else {
+                fail("missing destination did not use the pinned capture")
+            }
+            assert(plan_bytes(p) == plan_bytes(plan))
+            found = true
+        }
+    }
+    expect(
+        found && !has_group(r, dest) && launches(r, dest) == 0,
+        "founder was skipped or published early",
+    )
+    let before_open = tenant_usage(mut r, "ci")
+    let mut binds: List[launcher.Request] = list.new()
+    let mut impostor = clone(plan)
+    impostor.child = store.StoreId(hi: 99, lo: 102)
+    for (
+        p,
+        desc,
+        valid,
+    ) in [
+        (take impostor, clone(described), false),
+        (clone(plan), result.unwrap(runner.encode_describe(describe_of(identity))), false),
+        (clone(plan), clone(saved), true),
+    ] {
+        let version = catalog_version(r)
+        let answer = plan_bytes(runner.DirectoryForkAnswer(
+            generation: gen,
+            outcome: ForkVerified(clone(p), clone(desc)),
+        ))
+        let mut bound = false
+        binds = apply(mut r, Got(ForkRan(attempt, gen, take answer)))
+        for req in binds {
+            match req {
+                Start(_) => fail("the verified fork started before anyone asked for it"),
+                Bind(g, _, _) if g.name == dest => {
+                    bound = true
+                },
+                _ => ()
+            }
+        }
+        expect(
+            (catalog_version(r) != version) == valid
+                && has_group(r, dest) == valid
+                && bound == valid,
+            "Catalog did not seat just the verified plan",
+        )
+    }
+    let group = option.unwrap(must(group_row(r.h, dest), "seated fork"))
+    assert(
+        group.store_id == Some((plan.child.hi, plan.child.lo))
+            && group.activation == plan.point.activation
+            && group.place_key == job.key
+            && group.place_seed == job.seed
+            && launches(r, dest) == 0,
+    )
+    let seated = seated_reply(r, dest, directory_cut())
+    expect(root_forks(mut r, q) == seated, "the seated fork did not name its birth and cut")
+    fund_forks(mut r, before_open.groups, directory_budget(4096, 8192, 1))
+    if let PublishedWithoutDemand = scenario {
+        let reaped = reap_fork(mut r, holder, dest, attempt, false)
+        let observed = tenant_usage(mut r, "ci")
+        assert(
+            reaped
+                && observed.fork_workers == 0
+                && observed.groups == before_open.groups
+                && launches(r, dest) == 0,
+        )
+        let _ = private_demand(mut r, dest)
+        assert(launches(r, dest) == 1)
+        close_rig(take r)
+        return Ok(())
+    }
+    pump(mut r, take binds)
+    let _ = private_demand(mut r, dest)
+    let count = launches(r, dest)
+    if count != 1 {
+        let v = vol_read(r.h, dest)
+        fail("expected one restored start, got \(count) with \(v.last)")
+    }
+    let destination = last(r, dest)
+    let restored = store.Restored(
+        child: plan.child,
+        point: clone(plan.point),
+        attempt: plan.attempt,
+    )
+    let first_open = apply(
+        mut r,
+        Got(Placed(clone(destination), PlaceOpened(restored_report(restored, description, None)))),
+    )
+    expect(saw_accept(first_open), "restored first open did not receive Store acceptance")
+    pump(mut r, take first_open)
+    assert(tenant_usage(mut r, "ci").groups == before_open.groups)
+    let mut again = restart(take r, 8)
+    place_must(retire_child_on(mut again, dest), "remove the restored birth")
+    let debt = tenant_usage(mut again, "ci")
+    assert(
+        debt.fork_workers == 1 && debt.fork_capture_bytes == 3072 && debt.fork_reseal_bytes == 6144,
+    )
+    for req in apply(
+        mut again,
+        Got(Placed(clone(holder), PlaceForkCaptured(clone(tag), hi, lo, 19))),
+    ) {
+        if let RunFork(..) = req {
+            fail("an old holder reply started a withdrawn job")
+        }
+    }
+    let mut expected_reap: Option[(launcher.Child, launcher.Group, launcher.Attempt, u64)] = None
+    for _ in 0u64 .. 2 {
+        for req in tick(mut again.h, again.now) {
+            if let ReapFork(
+                source,
+                target,
+                nonce,
+                generation,
+                parent_hi,
+                parent_lo,
+                _,
+                false,
+            ) = req {
+                assert(
+                    source == holder
+                        && target.name == dest
+                        && nonce == attempt
+                        && parent_hi == hi
+                        && parent_lo == lo,
+                )
+                expected_reap = Some((clone(source), clone(target), nonce, generation))
+            }
+        }
+    }
+    let Some((source, target, nonce, generation)) = take expected_reap else {
+        fail("restart lost the private cleanup debt")
+    }
+    for (
+        peer,
+        id,
+        valid,
+    ) in [
+        (clone(hub), store.StoreId(hi, lo), false),
+        (clone(source), plan.child, false),
+        (clone(source), store.StoreId(hi, lo), true),
+    ] {
+        let version = catalog_version(again)
+        let cmds = apply(
+            mut again,
+            Got(Placed(clone(peer), PlaceForkFenced(clone(tag), id.hi, id.lo))),
+        )
+        let mut fenced = false
+        for cmd in cmds {
+            if let ReapFork(actual, dst, a, g, expected_hi, expected_lo, true, false) = cmd {
+                assert(
+                    actual == source
+                        && dst == target
+                        && a == nonce
+                        && g == generation
+                        && expected_hi == hi
+                        && expected_lo == lo,
+                )
+                fenced = true
+            }
+        }
+        assert((catalog_version(again) != version) == valid && fenced == valid)
+    }
+    for (
+        peer,
+        gen,
+        remaining,
+    ) in [
+        (clone(hub), generation, 1u64),
+        (clone(source), generation + 1, 1u64),
+        (clone(source), generation, 0u64),
+        (clone(source), generation, 0u64),
+    ] {
+        let _ = apply(mut again, Got(ForkReaped(Some(clone(peer)), clone(target), nonce, gen)))
+        let observed = tenant_usage(mut again, "ci")
+        assert(
+            observed.fork_workers == remaining
+                && observed.fork_capture_bytes == remaining * 3072
+                && observed.fork_reseal_bytes == remaining * 6144,
+        )
+    }
+    close_rig(take again)
+    Ok(())
+}

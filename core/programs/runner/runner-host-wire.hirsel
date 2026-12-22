@@ -55,48 +55,13 @@ fn forward_first_write(take notice: (Receiver[u64], Sender[HostOut])) -> () wait
 
 type HostDelivery = HostFrame(HostCommand) | FrontRight(Socket)
 
-type HostControlRead = StaticFn[
-    fn(mut ReadHalf, u64, bool, Clock, u64) -> Option[HostDelivery] waits,
-]
+type HostControlRead = StaticFn[fn(mut ReadHalf, u64, bool, Clock) -> Option[HostDelivery] waits]
 
-fn hub_frame_limit(bindings: Option[HubBindings], inbound: Option[ChildIn]) -> u64 {
-    let mut metadata = 0u64
-    if let Some(table) = view bindings {
-        for row in table.rows {
-            metadata = std.order.max(
-                metadata,
-                int.saturating_add(
-                    string.byte_len(row.source.class_name),
-                    list.len(row.source.fence),
-                ),
-            )
-        }
-    }
-    if let Some(child) = view inbound {
-        let names = int.saturating_add(
-            int.saturating_add(
-                string.byte_len(child.owner.hub.0),
-                string.byte_len(child.target.group.0),
-            ),
-            int.saturating_add(
-                string.byte_len(child.class.class_name),
-                string.byte_len(child.birth),
-            ),
-        )
-        metadata = std.order.max(
-            metadata,
-            int.saturating_add(int.saturating_add(names, list.len(child.class.fence)), 512u64),
-        )
-    }
-    int.saturating_add(metadata, 4u64 + 24u64 + 48u64 + 4u64 + 16u64 + 41u64 + 65536u64)
-}
+// The largest ticketed or launcher-numbered call: a 65,536-byte payload and its header, whose
+// longest text is a 1,024-byte entry name.
+const CALL_FRAME_MAX: u64 = 65536u64 + 2048u64
 
-fn read_host_frame(
-    mut input: ReadHalf,
-    maximum: u64,
-    clock: Clock,
-    hub_limit: u64,
-) -> Option[Bytes] waits {
+fn read_host_frame(mut input: ReadHalf, maximum: u64, clock: Clock) -> Option[Bytes] waits {
     let mut header: Bytes = list.with_capacity(4u64)
     if !read_exact(mut input, mut header, 4u64, Never) {
         return None
@@ -114,17 +79,11 @@ fn read_host_frame(
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
-    let ticketed = tag == 22u32
-        || tag == 26u32
-        || tag == 27u32
-        || tag == 29u32
-        || tag == 33u32
-        || tag == 34u32
-        || tag == 35u32
-    let until: Until = if ticketed || tag == 23u32 || tag == 28u32 {
-        if (ticketed && size > hub_limit)
-            || (tag == 23u32 && size != 28u64)
-            || (tag == 28u32 && size > 64u64) {
+    let call = (tag >= 24u32 && tag <= 26u32) || tag == 28u32
+    let until: Until = if call || tag == 19u32 || tag == 29u32 {
+        if (call && size > CALL_FRAME_MAX)
+            || (tag == 19u32 && size != 28u64)
+            || (tag == 29u32 && size != 12u64) {
             return None
         }
         At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
@@ -142,9 +101,8 @@ fn read_control(
     maximum: u64,
     _replace_front: bool,
     clock: Clock,
-    hub_limit: u64,
 ) -> Option[HostDelivery] waits {
-    let Some(body) = read_host_frame(mut input, maximum, clock, hub_limit) else {
+    let Some(body) = read_host_frame(mut input, maximum, clock) else {
         return None
     }
     match decode_control(body) {
@@ -158,9 +116,8 @@ fn read_reattach_control(
     maximum: u64,
     replace_front: bool,
     clock: Clock,
-    hub_limit: u64,
 ) -> Option[HostDelivery] waits {
-    let Some(body) = read_host_frame(mut input, maximum, clock, hub_limit) else {
+    let Some(body) = read_host_frame(mut input, maximum, clock) else {
         return None
     }
     if replace_front && list.len(body) == 0u64 {
@@ -307,7 +264,7 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
         PlaceCallAnswer(ticket, reply) => {
             let mut prefix: Bytes = list.with_capacity(32u64)
             std.codec.put_u32(mut prefix, width)
-            std.codec.put_u32(mut prefix, 30u32)
+            std.codec.put_u32(mut prefix, 28u32)
             for i in 0 .. 16u64 {
                 list.push(mut prefix, ticket.0[i])
             }
@@ -335,14 +292,14 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
         PlaceHistory(ask, raw) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
-            std.codec.put_u32(mut prefix, 39u32)
+            std.codec.put_u32(mut prefix, 34u32)
             std.codec.put_u64(mut prefix, ask)
             send_bytes_all(mut output, prefix) && send_len_bytes(mut output, raw)
         },
         PlaceEventMeta(ask, raw) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
-            std.codec.put_u32(mut prefix, 38u32)
+            std.codec.put_u32(mut prefix, 33u32)
             std.codec.put_u64(mut prefix, ask)
             send_bytes_all(mut output, prefix) && send_len_bytes(mut output, raw)
         },
@@ -425,7 +382,7 @@ type HostControl {
 }
 
 type HostReader: send {
-    ticket_writer: Sender[HubWrite],
+    call_writer: Sender[ControlWrite],
     input: ReadHalf,
     read_control: HostControlRead,
     to_head: Sender[HeadInput],
@@ -435,8 +392,7 @@ type HostReader: send {
     clock: Clock,
     maximum: u64,
     tasks: Tasks,
-    bindings: Option[HubBindings],
-    inbound: Option[ChildIn],
+    calls: List[CallBound],
     lifecycle_stop: bool,
 }
 
@@ -584,23 +540,27 @@ fn row_outcome(take result: Result[HostReply, store.DeployError]) -> HostReply {
 }
 
 fn host_reader(take reader: HostReader) -> () waits {
-    let mut hub = HubIntake(session: None, previous: None, last: 0u64, active: list.new())
-    let head = channel.sender(reader.to_head)
-    read_lifecycle_commands(take reader, mut hub)
-    let _ = channel.send(head, OwnedPinsLost)
-    for flight in hub.active {
-        hub_stop(flight)
+    let mut intake = CallIntake(
+        session: None,
+        previous: None,
+        last: 0u64,
+        called: 0u64,
+        active: list.new(),
+    )
+    read_lifecycle_commands(take reader, mut intake)
+    for flight in intake.active {
+        stop_call(flight)
     }
-    let HubIntake(active: take flights, ..) = take hub
+    let CallIntake(active: take flights, ..) = take intake
     for take flight in take flights {
-        let HubFlight(running: take running, ..) = take flight
+        let CallFlight(running: take running, ..) = take flight
         let _ = task.join(take running)
     }
 }
 
-fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () waits {
+fn read_lifecycle_commands(take reader: HostReader, mut intake: CallIntake) -> () waits {
     let HostReader(
-        ticket_writer: take ticket_writer,
+        call_writer: take call_writer,
         input: take socket,
         read_control: read,
         to_head: take head,
@@ -610,8 +570,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
         clock: clock,
         maximum: maximum,
         tasks: tasks,
-        bindings: take bindings,
-        inbound: take inbound,
+        calls: take bounds,
         lifecycle_stop: lifecycle_stop,
     ) = take reader
     let read_next = code.callable(read)
@@ -625,8 +584,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
     let mut replace_front = false
     let mut last_settlement: Option[ForkSettlement] = None
     let mut draining = false
-    let hub_limit = hub_frame_limit(bindings, inbound)
-    while let Some(take delivery) = read_next(mut input, maximum, replace_front, clock, hub_limit) {
+    while let Some(take delivery) = read_next(mut input, maximum, replace_front, clock) {
         let request = match take delivery {
             HostFrame(take command) => take command,
             FrontRight(take stream) => {
@@ -638,8 +596,8 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
         }
         if let HostDrain = request {
             draining = true
-            for flight in hub.active {
-                hub_stop(flight)
+            for flight in intake.active {
+                stop_call(flight)
             }
             let _ = channel.send(life, StopRequested(ManagedDrain))
             continue
@@ -667,27 +625,28 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             HostFrontPolicy(ticket, ..)
                 | HostFrontDelivery(_, ticket, ..)
                 | HostAppDelivery(ticket, ..)
-                | HostFrontCall(ticket, ..)
-                | HostHubCall(ticket, ..)
-                | HostChildCall(ticket, ..)
-                | HostHubLink(ticket, ..) => {
+                | HostFrontCall(ticket, ..) => {
                 Some(ticket)
             },
             _ => None,
         }
         if let Some(ticket) = flight {
-            let before = hub.session
-            if !fresh_hub_ticket(mut hub, ticket) {
+            if !fresh_ticket(mut intake, ticket) {
                 continue
             }
-            // A ticket of a new Catalog session reattaches: end pins from the old session ahead of this ticket's work.
-            if hub.session != before {
-                if let Error(_) = channel.send(head, OwnedPinsLost) {
+            if !accepted || draining {
+                if !refuse_call(answer, Ticketed(ticket), Unavailable) {
                     break
                 }
+                continue
+            }
+        }
+        if let HostPlaceCall(call, ..) = request {
+            if !fresh_call(mut intake, call) {
+                continue
             }
             if !accepted || draining {
-                if !ticket_error(answer, ticket, Unavailable) {
+                if !refuse_call(answer, Called(call), Unavailable) {
                     break
                 }
                 continue
@@ -699,16 +658,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                     a,
                     ..,
                 ) => PlaceCutover(clone(a), CutRefused("Store acceptance required")),
-                HostFrontCall(ticket, ..) | HostHubCall(ticket, ..) | HostHubLink(ticket, ..) => {
-                    PlaceCallAnswer(ticket, b"\x05")
-                },
-                HostFrontPolicy(ticket, ..)
-                    | HostFrontDelivery(_, ticket, ..)
-                    | HostAppDelivery(ticket, ..)
-                    | HostChildCall(ticket, ..) => PlaceCallAnswer(ticket, b"\x05"),
-                HostPinOwned(ticket, ..) => PlaceOwnedPin(ticket, PinNo(5u8)),
-                HostFinishOwned(ticket, _) => PlaceOwnedFinished(ticket, false),
-                HostCallCancel(_) => continue,
+                HostCallCancel(_) | HostPlaceCancel(_) => continue,
                 _ => PlaceRefused("Store acceptance required"),
             }
             let _ = channel.send(answer, Reply(take reply))
@@ -900,46 +850,9 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                 }
                 PlaceAborted
             },
-            HostForkStatus(key, ask, instance, hi, lo) => {
-                let found = host_head(
-                    head,
-                    scoped fn(take done: Sender[ChildAnswer]) -> Result[HeadInput, Capacity] {
-                        Ok(PlaceRegistryCommand(box
-                            .new(RegistryForkStatusOp(
-                            string.from(key),
-                            clone(instance),
-                            store.StoreId(hi, lo),
-                            take done,
-                        ))))
-                    },
-                )
-                let answer = match take found {
-                    Some(take a) => take a,
-                    None => ChildUnavailable
-                }
-                PlaceChild(take key, ask, take answer)
-            },
-            HostChild(key, ask, instance) => {
-                let found = host_head(
-                    head,
-                    scoped fn(take done: Sender[ChildAnswer]) -> Result[HeadInput, Capacity] {
-                        Ok(PlaceRegistryCommand(box
-                            .new(RegistryHostChildOp(
-                            string.from(key),
-                            clone(instance),
-                            take done,
-                        ))))
-                    },
-                )
-                let child_answer = match take found {
-                    Some(take a) => take a,
-                    None => ChildUnavailable,
-                }
-                PlaceChild(take key, ask, take child_answer)
-            },
             HostFrontPolicy(ticket, end, take cut) => {
                 let Some(until) = lifecycle_cutoff(clock, end) else {
-                    if !ticket_error(answer, ticket, Unavailable) {
+                    if !refuse_call(answer, Ticketed(ticket), Unavailable) {
                         break
                     }
                     continue
@@ -951,7 +864,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
                     answer: channel.sender(answer),
                 )
                 if let Error(_) = channel.try_send(head, FrontPolicyCommit(box.new(take op))) {
-                    if !ticket_error(answer, ticket, Busy) {
+                    if !refuse_call(answer, Ticketed(ticket), Busy) {
                         break
                     }
                 }
@@ -959,7 +872,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             },
             HostFrontDelivery(id, ticket, end, take payload) => {
                 if !start_delivery(
-                    mut hub,
+                    mut intake,
                     head,
                     answer,
                     clock,
@@ -975,7 +888,7 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             },
             HostAppDelivery(ticket, end, take payload) => {
                 if !start_delivery(
-                    mut hub,
+                    mut intake,
                     head,
                     answer,
                     clock,
@@ -991,201 +904,61 @@ fn read_lifecycle_commands(take reader: HostReader, mut hub: HubIntake) -> () wa
             },
             HostFrontCall(ticket, take slot, take birth, limit, end, take arg) => {
                 if !admit_call(
-                    mut hub,
+                    mut intake,
                     clock,
                     tasks,
                     head,
                     answer,
                     FromFront(take slot, take birth, limit),
-                    ticket,
+                    Ticketed(ticket),
                     lifecycle_cutoff(clock, end),
                     take arg,
-                    false,
-                    ticket_writer,
+                    call_writer,
                     call_relay_allowance(limit),
                 ) {
                     break
                 }
                 continue
             },
-            HostHubCall(
-                ticket,
-                take birth,
-                _,
-                _,
-                take source,
-                take fence,
-                hi,
-                lo,
-                activation,
-                position,
-                end,
-                take arg,
-            ) => {
-                let inv = HubCallSource(
-                    caller: take birth,
-                    class_name: take source,
-                    fence: take fence,
-                    store_id: store.StoreId(hi: hi, lo: lo),
-                    activation: activation,
-                    binding: position,
-                )
-                if !maybe_hub_call(
-                    mut hub,
-                    bindings,
+            HostPlaceCall(call, generation, caller, take entry, end, take arg) => {
+                let allowance = entry_allowance(bounds, entry)
+                let Ok(
+                    take birth,
+                ) = string.from_utf8(clone(bytebuf.view_inline(caller, 0, 41))) else {
+                    if !refuse_call(answer, Called(call), Denied) {
+                        break
+                    }
+                    continue
+                }
+                if option.is_none(allowance) {
+                    if !refuse_call(answer, Called(call), Denied) {
+                        break
+                    }
+                    continue
+                }
+                if !admit_call(
+                    mut intake,
                     clock,
                     tasks,
                     head,
                     answer,
-                    inv,
-                    ticket,
+                    FromPlace(generation, take birth, take entry),
+                    Called(call),
                     lifecycle_cutoff(clock, end),
                     take arg,
-                    false,
-                    ticket_writer,
-                ) {
-                    break
-                }
-                continue
-            },
-            HostHubLink(ticket, None, end, take packet) => {
-                let (done, reply): (Sender[u8], Receiver[u8]) = channel.new(1u64)
-                let status = match lifecycle_cutoff(clock, end) {
-                    None => 5u8,
-                    Some(cutoff) if cutoff <= host.mono_ns(clock) => 20u8,
-                    Some(
-                        cutoff,
-                    ) => match channel.try_send(head, ManagerLinkScope(take packet, take done)) {
-                        Error(Full(_)) => 10u8,
-                        Error(_) => 5u8,
-                        Ok(()) => match channel.receive_until(reply, At(clock, cutoff)) {
-                            Ok(code) => code,
-                            Error(Empty) => 20u8,
-                            Error(_) => 5u8,
-                        },
-                    },
-                }
-                PlaceCallAnswer(ticket, [status])
-            },
-            HostHubLink(ticket, Some(take inv), end, take arg) => {
-                if !maybe_hub_call(
-                    mut hub,
-                    bindings,
-                    clock,
-                    tasks,
-                    head,
-                    answer,
-                    inv,
-                    ticket,
-                    lifecycle_cutoff(clock, end),
-                    take arg,
-                    true,
-                    ticket_writer,
+                    call_writer,
+                    allowance,
                 ) {
                     break
                 }
                 continue
             },
             HostCallCancel(ticket) => {
-                hub_cancel(hub, ticket);
+                cancel_call(intake, Ticketed(ticket));
                 continue
             },
-            // The source Head answers 35 itself, so its later 36 is ordered after it.
-            HostPinOwned(ticket, take stamp, end) => {
-                // A pin from the session before a reattach is never opened; the first
-                // pin of a new session ends every pin of the old one first.
-                let Some(turned) = hub_session_turn(mut hub, ticket.0) else {
-                    if let Error(
-                        _,
-                    ) = channel.send(answer, Reply(PlaceOwnedPin(ticket, PinNo(5u8)))) {
-                        return
-                    }
-                    continue
-                }
-                if turned {
-                    if let Error(_) = channel.send(head, OwnedPinsLost) {
-                        return
-                    }
-                }
-                let Some(cutoff) = lifecycle_cutoff(clock, end) else {
-                    if let Error(
-                        _,
-                    ) = channel.send(answer, Reply(PlaceOwnedPin(ticket, PinNo(5u8)))) {
-                        return
-                    }
-                    continue
-                }
-                let work = OwnedPinWork(
-                    ticket,
-                    stamp: take stamp,
-                    end_ns: cutoff,
-                    answer: channel.sender(answer),
-                )
-                if let Error(_) = channel.send(head, OwnedPinCommand(box.new(take work))) {
-                    return
-                }
-                continue
-            },
-            HostChildCall(ticket, take stamp, take target, take template, row, end, take arg) => {
-                let call = OwnerCall(
-                    stamp: take stamp,
-                    target: take target,
-                    template: take template,
-                    row,
-                )
-                if !maybe_owner_call(
-                    mut hub,
-                    inbound,
-                    clock,
-                    tasks,
-                    head,
-                    answer,
-                    take call,
-                    ticket,
-                    lifecycle_cutoff(clock, end),
-                    take arg,
-                    ticket_writer,
-                ) {
-                    break
-                }
-                continue
-            },
-            HostFinishOwned(ticket, release) => {
-                let work = OwnedFinishWork(ticket, release, answer: channel.sender(answer))
-                if let Error(_) = channel.send(head, OwnedFinishCommand(box.new(take work))) {
-                    return
-                }
-                continue
-            },
-            HostRegistryCounts(ask, keys, expected) => {
-                let counted = host_head(
-                    head,
-                    scoped fn(
-                        take done: Sender[Option[RegistryCounts]],
-                    ) -> Result[HeadInput, Capacity] {
-                        Ok(PlaceRegistryCommand(box
-                            .new(RegistryCountsOp(
-                            clone(ask),
-                            clone(keys),
-                            clone(expected),
-                            take done,
-                        ))))
-                    },
-                )
-                let found = match take counted {
-                    Some(take reported) => take reported,
-                    None => None,
-                }
-                PlaceRegistryCounts(ask, take found)
-            },
-            HostRegistryCountsRelease(ask) => {
-                let _ = host_head(
-                    head,
-                    scoped fn(take done: Sender[()]) -> Result[HeadInput, Capacity] {
-                        Ok(PlaceRegistryCommand(box
-                            .new(RegistryCountsRelease(clone(ask), take done))))
-                    },
-                )
+            HostPlaceCancel(call) => {
+                cancel_call(intake, Called(call));
                 continue
             },
             HostHorizonTime(_, _) => PlaceRefused("HorizonTime"),
@@ -1219,8 +992,7 @@ fn start_host_control(
     reader_bytes: u64,
     to_head: Sender[HeadInput],
     life: Sender[LifeEvent],
-    bindings: Option[HubBindings],
-    inbound: Option[ChildIn],
+    calls: List[CallBound],
     lifecycle_stop: bool,
 ) -> Result[Option[HostControl], StartError] {
     let Some(
@@ -1230,29 +1002,29 @@ fn start_host_control(
     }
     let (take input, take output) = net.split(take control)
     let (answer, responses): (Sender[HostOut], Receiver[HostOut]) = channel.new(2u64)
-    // Every hosted place can receive ticketed Front, Hub and owner calls, so its control
-    // writer always interleaves ticketed answers with ordinary replies.
-    let (ticket_writer, requests): (Sender[HubWrite], Receiver[HubWrite]) = channel.new(33u64)
-    let work = HubWriter(
+    // Every hosted Place can receive Front and Place calls, so its control writer always
+    // interleaves their answers with ordinary replies.
+    let (call_writer, requests): (Sender[ControlWrite], Receiver[ControlWrite]) = channel.new(33u64)
+    let work = ControlWriter(
         tasks: tasks,
         output: take output,
         ordinary: take responses,
-        queue: channel.sender(ticket_writer),
+        queue: channel.sender(call_writer),
         requests: take requests,
         life: channel.sender(life),
     )
     let writer = task.try_spawn(
         tasks,
-        bytes HOST_WRITER_BYTES + HUB_WRITE_EXTRA,
+        bytes HOST_WRITER_BYTES + CALL_WRITE_EXTRA,
         take work,
-        write_hub_control,
+        write_control,
     )
-        ?=> |_| Missing("Hub writer capacity")
+        ?=> |_| Missing("control writer capacity")
     let reader = task.spawn(
         tasks,
         bytes reader_bytes,
         HostReader(
-            ticket_writer: take ticket_writer,
+            call_writer: take call_writer,
             input: take input,
             read_control: read,
             to_head: channel.sender(to_head),
@@ -1262,8 +1034,7 @@ fn start_host_control(
             clock: clock,
             maximum: n_place,
             tasks: tasks,
-            bindings: clone(bindings),
-            inbound: clone(inbound),
+            calls: clone(calls),
             lifecycle_stop: lifecycle_stop,
         ),
         host_reader,
@@ -1405,28 +1176,6 @@ fn cutover_reply(
     PlaceCutover(clone(attempt), take outcome)
 }
 
-pub type Handed: codec + key + send = First | Same | Other
-
-pub type ChildFill: codec + send {
-    key: Bytes,
-    seed: Bytes,
-    digest: Bytes,
-    template: Option[Bytes],
-    handed: Handed,
-    room: ResolvedRoom,
-    issuer: Option[String]
-}
-
-// A Hub's answer to `HostChild`: the live child, a removed one, no child under the key, or
-// no answer at all (the Hub's Store refused or failed the lookup, or its head never
-// replied). Only `ChildNone` says the key is unregistered; `ChildUnavailable`
-// is a failed exchange the host retries at the next arrival.
-pub type ChildAnswer: codec + send =
-    ChildLive(ChildFill)
-    | ChildNone
-    | ChildUnavailable
-    | ChildSeated(Bytes)
-
 pub type AwakeWhy: codec + key + send =
     Session
     | Worker
@@ -1468,20 +1217,11 @@ pub type HostCommand: codec + send =
     | HostStoreAcceptedFront
     | HostRows(Bytes)
     | HostHold(Bytes)
-    | HostChild(String, u64, Bytes)
     | HostHorizonTime(u64, HorizonTimeAnswer)
     | HostSettleForFork(u64, u64, Bytes, u64)
     | HostCaptureForkDirectory(u64, u64, Bytes, u64)
-    | HostRegistryCounts(Bytes, List[ClassCountKey], Option[List[CountWant]])
-    | HostRegistryCountsRelease(Bytes)
-    | HostHubCall(HubTicket, String, u64, u64, String, Bytes, u64, u64, u64, u32, u64, Bytes)
     | HostCallCancel(HubTicket)
     | HostFenceForkCapture(u64, u64, Bytes)
-    | HostForkStatus(String, u64, Bytes, u64, u64)
-    | HostPinOwned(HubTicket, OwnerStamp, u64)
-    | HostChildCall(HubTicket, OwnerStamp, CallExecution, Option[Inline[u8, 32]], u32, u64, Bytes)
-    | HostFinishOwned(HubTicket, bool)
-    | HostHubLink(HubTicket, Option[HubCallSource], u64, Bytes)
     | HostEventMeta(u64, DeskAsker, u64, u64)
     | HostExecutionReceipt(Bytes)
     | HostExecutionPin(Bytes)
@@ -1489,76 +1229,8 @@ pub type HostCommand: codec + send =
     | HostFrontDelivery(u64, HubTicket, u64, Bytes)
     | HostFrontPolicy(HubTicket, u64, FrontPolicyCut)
     | HostAppDelivery(HubTicket, u64, Bytes)
-
-// Reader for Catalogs that stored a whole command before history queries.
-// Only an edit could be staged. Tombstones check the other payload schemas
-// and refuse any row that actually carries one of those commands.
-pub type CatalogCommand: codec + send was runner.HostCommand =
-    removed HostExport(Bytes, bool)
-    | removed HostImport(Bytes, Bytes, Bytes, Bytes)
-    | removed HostCutover(
-        Bytes,
-        Bytes,
-        u64,
-        bool,
-        List[store.horizon.SignedHorizonPolicy],
-        Option[Bytes],
-        Inline[u8, 32],
-    )
-    | removed HostAbort(Bytes, Option[Bytes])
-    | removed HostStoreAccepted
-    | removed HostBackup(Bytes)
-    | CatalogStage(Bytes, Bytes, String, u64, u64, u64, Bytes, u64, Inline[u8, 32]) was HostStage
-    | removed HostPublished
-    | removed HostSnapshot
-    | removed HostDesk(u64, DeskAsker, u64, Bytes)
-    | removed HostDeskTimeline(u64)
-    | removed HostDeskAt(u64, DeskAsker, u64, store.DeskTarget, Bytes)
-    | removed HostDrain
-    | removed HostStoreAcceptedFront
-    | removed HostRows(Bytes)
-    | removed HostHold(Bytes)
-    | removed HostChild(String, u64, Bytes)
-    | removed HostHorizonTime(u64, HorizonTimeAnswer)
-    | removed HostSettleForFork(u64, u64, Bytes, u64)
-    | removed HostCaptureForkDirectory(u64, u64, Bytes, u64)
-    | removed HostRegistryCounts(Bytes, List[ClassCountKey], Option[List[CountWant]])
-    | removed HostRegistryCountsRelease(Bytes)
-    | removed HostHubCall(
-        HubTicket,
-        String,
-        u64,
-        u64,
-        String,
-        Bytes,
-        u64,
-        u64,
-        u64,
-        u32,
-        u64,
-        Bytes,
-    )
-    | removed HostCallCancel(HubTicket)
-    | removed HostFenceForkCapture(u64, u64, Bytes)
-    | removed HostForkStatus(String, u64, Bytes, u64, u64)
-    | removed HostPinOwned(HubTicket, OwnerStamp, u64)
-    | removed HostChildCall(
-        HubTicket,
-        OwnerStamp,
-        CallExecution,
-        Option[Inline[u8, 32]],
-        u32,
-        u64,
-        Bytes,
-    )
-    | removed HostFinishOwned(HubTicket, bool)
-    | removed HostHubLink(HubTicket, Option[HubCallSource], u64, Bytes)
-    | removed HostEventMeta(u64, DeskAsker, u64, u64)
-    | removed HostExecutionReceipt(Bytes)
-    | removed HostExecutionPin(Bytes)
-    | removed HostFrontCall(HubTicket, String, String, u64, u64, Bytes)
-    | removed HostFrontDelivery(u64, HubTicket, u64, Bytes)
-    | removed HostFrontPolicy(HubTicket, u64, FrontPolicyCut)
+    | HostPlaceCall(u64, u64, Inline[u8, 41], String, u64, Bytes)
+    | HostPlaceCancel(u64)
 
 pub type RowCommand: codec + send =
     AdvanceRows(Option[u64])
@@ -1714,21 +1386,17 @@ pub type HostReply: codec + send =
     | PlacePublished
     | PlaceHeld(bool)
     | PlaceOwed(Bytes)
-    | PlaceChild(String, u64, ChildAnswer)
     | PlaceAwake(AwakeWhy)
     | PlaceHorizonTimeAsk(u64)
     | PlaceForkSettled(Bytes, u64, Result[Bytes, Bytes])
-    | PlaceRegistryCounts(Bytes, Option[RegistryCounts])
     | PlaceCallAnswer(HubTicket, Bytes)
     | PlaceMailboxDepth(u64, u64)
     | PlaceForkCaptured(Bytes, u64, u64, u64)
     | PlaceForkRefused(Bytes, Bytes)
     | PlaceForkFenced(Bytes, u64, u64)
-    | PlaceOwnedPin(HubTicket, PinResult)
-    | PlaceOwnedClosing(HubTicket)
-    | PlaceOwnedFinished(HubTicket, bool)
     | PlaceEventMeta(u64, Bytes)
     | PlaceHistory(u64, Bytes)
     | PlaceStageDeclined(StageDecline)
     | PlaceExecutionAsk(Bytes)
+    | PlaceCalled(u64, Bytes)
     | PlaceEnded(u8, u8)

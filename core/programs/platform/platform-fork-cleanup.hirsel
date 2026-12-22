@@ -65,28 +65,6 @@ fn queue_bucket_cleanup(
     Ok(true)
 }
 
-fn refuse_directory_fork(
-    mut tx: store.Tx,
-    t: Tables,
-    tag: Bytes,
-    work: DirectoryFork,
-    take job: ForkJob,
-    take reason: DirectoryRefusal,
-) -> Result[(), Refused] {
-    let class = st(store.fetch(tx, t.classes, work.class))? ?=> |_| Retiring
-    let discard = match class.retire {
-        Delete => option.is_some(work.pinned),
-        Keep => false,
-    }
-    queue_fork_cleanup(mut tx, t, tag, work, discard)?
-    let mut usage = usage_of(tx, t, work.tenant)?
-    usage.groups -= 1u64
-    st(store.put(mut tx, t.usage, work.tenant, take usage))?
-    let mut failed = take job
-    failed.refusal = Some(take reason)
-    st(store.put(mut tx, t.fork_jobs, work.target.name, take failed))
-}
-
 fn fork_cleanup_request(work: ForkCleanup, tag: Bytes, generation: u64) -> launcher.Request {
     let a = launcher.Attempt(hi: list.word_le(tag, 0), lo: list.word_le(tag, 8))
     match view work.issuer {
@@ -219,12 +197,6 @@ fn fork_reaped(
     let _ = decided(mut h, take made)
 }
 
-type ForkProbe {
-    place: String,
-    class: ClassId,
-    ask: LookupAsk,
-}
-
 fn next_fork_job(
     h: Host,
     after: Option[String],
@@ -238,15 +210,10 @@ fn next_fork_job(
     st(store.next(reader, mut it))
 }
 
-fn probe_fork_disposition(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
-    if let Some(probe) = view h.scheduler.fork_probe {
-        if probe.ask.expires_ns > now.mono_ns {
-            return
-        }
-    }
-    h.scheduler.fork_probe = None
-    let row = next_fork_job(h, h.scheduler.probe_after)
-    let (place, job) = match take row {
+/// Takes the next accepted fork one step on: ends it when its approval is
+/// gone, seats it when it is verified, otherwise drives its Directory work.
+fn drive_queued_fork(mut h: Host, mut out: List[launcher.Request]) waits {
+    let place = match next_fork_job(h, h.scheduler.probe_after) {
         Error(Store(Poisoned(_))) => {
             fail_catalog(mut h)
             return
@@ -256,120 +223,36 @@ fn probe_fork_disposition(mut h: Host, now: Now, mut out: List[launcher.Request]
             h.scheduler.probe_after = None
             return
         },
-        Ok(Some((take key, take job))) => {
-            h.scheduler.probe_after = Some(string.from(key))
-            (take key, take job)
+        Ok(Some((take key, _))) => take key,
+    }
+    h.scheduler.probe_after = Some(clone(place))
+    let checked = store.run(
+        mut h.db,
+        None,
+        (store.copy_env(h.t), clone(place)),
+        fn(mut tx, e) -> Result[bool, Refused] {
+            let Some(job) = st(store.fetch(tx, e.0.fork_jobs, e.1))? else {
+                return Ok(false)
+            }
+            if fork_still_approved(tx, e.0, job)? {
+                return Ok(true)
+            }
+            end_fork(mut tx, e.0, e.1, place_tag(PLACE_DENIED))?
+            Ok(false)
         },
-    }
-    if map.contains(h.sought_lookups, place) {
-        return
-    }
-    let Ok(reader) = store.reader(h.db) else {
-        return
-    }
-    let grant = view job.handoff.grant
-    if job.handoff.destination != place || grant.catalog != h.catalog_instance {
-        return
-    }
-    let Ok(
-        Some(class),
-    ) = store.get(reader, store.snapshot(h.db), h.t.class_tags, grant.class_tag) else {
-        return
-    }
-    if option.is_some(grant.issuer) && option.is_none(job.refusal) {
-        let checked = store.run(
-            mut h.db,
-            None,
-            (store.copy_env(h.t), clone(class), string.from(place)),
-            fn(mut tx: store.Tx, e: (Tables, ClassId, String)) -> Result[bool, Refused] {
-                let Some(job) = st(store.fetch(tx, e.0.fork_jobs, e.2))? else {
-                    return Ok(false)
-                }
-                if fork_still_approved(tx, e.0, e.1, job)? {
-                    return Ok(true)
-                }
-                release_queued_fork(mut tx, e.0, e.2)?
-                Ok(false)
-            },
-        )
-        let Ok(true) = decided_route_neutral(mut h, take checked) else {
-            return
-        }
-    }
-    let Ok(Some(hub)) = group_row(h, class.hub) else {
-        return
-    }
-    if hub.incarnation != grant.hub_incarnation
-        || hub.store_id != Some((grant.hub_store.hi, grant.hub_store.lo))
-        || option.is_some(hub.retiring) {
-        return
-    }
-    let Some(gen) = serving_ready(h, class.hub) else {
-        let _ = wake_cause(mut h, class.hub, Arrival, now, mut out)
-        return
-    }
-    let c = child_of(class.hub, hub.incarnation, gen)
-    h.lookup_asks += 1u64
-    list.push(
-        mut out,
-        Command(
-            clone(c),
-            HostForkStatus(
-                string.from(place),
-                h.lookup_asks,
-                clone(h.catalog_instance),
-                grant.hub_store.hi,
-                grant.hub_store.lo,
-            ),
-        ),
     )
-    h
-        .scheduler
-        .fork_probe = Some(ForkProbe(
-        place: string.from(place),
-        class: clone(class),
-        ask: LookupAsk(
-            child: take c,
-            ask: h.lookup_asks,
-            expires_ns: int.saturating_add(now.mono_ns, LOOKUP_ANSWER_NS),
-        ),
-    ))
-}
-
-fn answered_fork_probe(
-    mut h: Host,
-    c: launcher.Child,
-    place: String,
-    ask: u64,
-    reply: runner.ChildAnswer,
-    now: Now,
-    mut out: List[launcher.Request],
-) -> bool waits {
-    let matches = match view h.scheduler.fork_probe {
-        Some(p) => p.place == place && p.ask.ask == ask && launcher.same_child(p.ask.child, c),
-        None => false,
+    let stepped = match decided_route_neutral(mut h, take checked) {
+        Ok(true) => match seat_fork(mut h, place, mut out) {
+            Ok(None) => drive_directory_fork(mut h, place, mut out),
+            Ok(Some(_)) => Ok(()),
+            Error(take why) => Error(take why)
+        },
+        Ok(false) => Ok(()),
+        Error(take why) => Error(take why)
     }
-    if !matches {
-        return false
+    if let Error(Store(Poisoned(_))) = stepped {
+        fail_catalog(mut h)
     }
-    let probe = option.unwrap(replace(mut h.scheduler.fork_probe, None))
-    let ChildSeated(proof) = view reply else {
-        return true
-    }
-    let Serving(gen) = c.role else {
-        return true
-    }
-    if probe.ask.expires_ns <= now.mono_ns
-        || serving_ready(h, probe.class.hub) != Some(gen)
-        || map.contains(h.sought_lookups, place) {
-        return true
-    }
-    match cache_seated_fork(mut h, probe.class, place, proof) {
-        Ok(g) => list.push(mut out, bind_request(place, g)),
-        Error(Store(Poisoned(_))) => fail_catalog(mut h),
-        Error(_) => (),
-    }
-    true
 }
 
 fn fork_job_timer(h: Host) -> Option[u64] waits {

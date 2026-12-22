@@ -1,20 +1,22 @@
 # Tenants
 
 [`hirsel.ai/tenants@1`](https://github.com/hirsel-lang/durable/tree/main/tenants)
-keeps track of a Hub's Place-class children ([Launch, "Place classes"](launch.md#place-classes)). The platform owns what must
-commit together or be approved: a child's identity, store, charge, route and removal. The
-package owns what is policy and lives in the Hub's own Store: which children the Hub wants,
-under which keys and in which state. The platform identifies the calling birth on an
-approved child-to-Hub call.
+keeps track of the children of a Place class ([Launch, "Place classes"](launch.md#place-classes)).
+This page calls the program that uses the package, the holder of the class's `Places`
+grant, the **Hub**. The platform gives that program no other special role. The platform
+owns what must commit together or be approved: a child's identity, store, charge, route
+and removal. The package owns what is policy and lives in the Hub's own Store: which
+children the Hub wants, under which keys and in which state. The platform identifies the
+calling birth on a call through a granted `Ref`.
 
 | concern | owner |
 |---|---|
-| birth counter, `PlaceKey`, child Store, class bound and withdrawal | the platform |
+| births, `PlaceKey`, child Store, class bound and withdrawal | the platform |
 | the application key of each child and its epoch | `hirsel.ai/tenants@1` (TEN-1, TEN-2) |
 | `Creating`, `Active`, `Suspended`, `Removed` | `hirsel.ai/tenants@1` (TEN-3) |
 | calling `places.ensure` and `places.remove` durably | `hirsel.ai/tenants@1` (TEN-4) |
 | drift between the directory and the class | `hirsel.ai/tenants@1` (TEN-5) |
-| the calling `PlaceKey` on a granted child-to-Hub call | the platform |
+| the calling `PlaceKey` on a call through a granted `Ref` | the platform |
 | which template each child of a Published class runs, and moving it | `hirsel.ai/tenants@1` (TEN-2, TEN-8) |
 
 The package is pure Hirsel. Its modules are `keys`, `lifecycle`, `directory`, `effects`,
@@ -201,8 +203,9 @@ the callee's application authentication.
 A child can also hold delegated `Places(parameter, class)` in another approved class
 of the same Hub. Its [rights and budgets](app.md) apply along the entire chain. To name a
 session, append `keys.join([session])` to the grant's prefix and pass the complete key to
-`ensure`. The registry checks the prefix and any narrower `within`. Every delegated creation counts against the target class's ordinary
-bound. The Hub can require application policy such as `Active` membership by exposing a
+`ensure`. The platform checks the prefix and any narrower `within`. Every delegated creation
+counts against the target class's ordinary bound and against each grant above it. The
+delegate's children outlive it, and revoking its grant leaves them and its siblings alone. The Hub can require application policy such as `Active` membership by exposing a
 typed Hub entry that checks the directory before using its own class grant.
 
 ### TEN-8: Rollout

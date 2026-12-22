@@ -1,0 +1,511 @@
+// Creating and removing Places. Each decision is one Catalog transaction that
+// checks authority, charges every account and writes the group row.
+
+type EnsureAsk: codec + send {
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    key: Bytes,
+    seed: Bytes,
+    packed: bool,
+    operation: Inline[u8, 16],
+    // The published version to create, `None` when the configuration pins its code.
+    template: Option[Bytes],
+    // The birth to use when the key has none. A Fleet host learns it from the
+    // controller, and until then only checks the request.
+    birth: Inline[u8, 41],
+    assigned: bool,
+    // The Fleet key and node of an enrolled host, where the birth is the controller's.
+    want: Option[(Bytes, u64)]
+}
+
+type RemoveAsk: codec + send {
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    key: Bytes,
+    birth: Inline[u8, 41]
+}
+
+fn refused_stop(take why: Refused) -> PlaceStop {
+    match take why {
+        Full(Groups(_, bound)) => PlaceFull(kind: 1u8, bound),
+        Full(Templates(bound)) => PlaceFull(kind: 4u8, bound: int.widen(bound)),
+        Full(TenantStorage(bound)) => PlaceFull(kind: 9u8, bound),
+        Full(DeployRate) => PlaceFull(kind: 12u8, bound: 0u64),
+        Denied(_) => PlaceDenied,
+        Busy(_) | QuotaBusy(..) | Retiring => PlaceBusy,
+        take other => PlaceStore(take other)
+    }
+}
+
+fn rst[T](take r: Result[T, Refused]) -> Result[T, PlaceStop] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take why) => Error(refused_stop(take why))
+    }
+}
+
+/// The answer to a Place request leaves only after its decision is durable.
+fn place_decided[R](
+    mut h: Host,
+    take made: Result[store.Outcome[R, PlaceStop], store.Error],
+) -> Result[R, PlaceStop] waits {
+    match take made {
+        Ok(Committed(store.Done(value: take value, ticket: ticket, ..))) => {
+            h.unsynced = Some(ticket)
+            h.routes_dirty = true
+            synced(mut h) ?=> |e| PlaceStore(take e)
+            Ok(take value)
+        },
+        Ok(Aborted(store.Undone(value: take why, ..))) => Error(take why),
+        Error(take e) => Error(PlaceStore(Store(take e))),
+        _ => Error(PlaceStore(Missing("commit: the catalog did not decide"))),
+    }
+}
+
+fn pooled(room: runner.ResolvedRoom) -> bool {
+    match room {
+        Pool(_) => true,
+        Process => false,
+    }
+}
+
+/// The newest template `holder` published. Publishers never run each other's.
+fn current_template(row: PlacesRow, holder: Option[Inline[u8, 41]]) -> Option[u64] {
+    let mut newest: Option[u64] = None
+    for i in 0u64 .. list.len(row.published) {
+        if row.published[i].publisher != holder {
+            continue
+        }
+        if let Some(at) = newest {
+            if row.published[at].serial >= row.published[i].serial {
+                continue
+            }
+        }
+        newest = Some(i)
+    }
+    newest
+}
+
+/// The template an installation reviewed for this key, when it reserved one.
+fn attached_template(
+    tx: store.Tx,
+    t: Tables,
+    ask: EnsureAsk,
+    root: GroupRow,
+    row: PlacesRow,
+) -> Result[Option[Bytes], PlaceStop] {
+    let at = attachment_key(ask.id, ask.key)
+    let Some(held) = pst(store.fetch(tx, t.attachments, at))? else {
+        return Ok(None)
+    }
+    if option.is_some(ask.holder) || held.retired || option.is_some(held.child) {
+        return Error(PlaceDenied)
+    }
+    let state = rst(attached_state(tx, t, held.revision))?
+    let Some(review) = view state.plan.attachment else {
+        return Error(PlaceDenied)
+    }
+    if review.retire || option.is_some(review.expected) || ask.seed != state.plan.install_id {
+        return Error(PlaceDenied)
+    }
+    rst(attachment_scope(tx, t, state, review.target, ask.id, root, row))?
+    let Some(receipt) = pst(store.fetch(tx, t.publications, state.plan.operation))? else {
+        return Error(PlaceUnpublished)
+    }
+    let Some(link) = view receipt.admitted else {
+        return Error(PlaceUnpublished)
+    }
+    Ok(Some(clone(link.selector)))
+}
+
+/// What a new birth runs: a published template's index, or `None` for the image.
+fn birth_template(
+    tx: store.Tx,
+    t: Tables,
+    ask: EnsureAsk,
+    root: GroupRow,
+    row: PlacesRow,
+) -> Result[Option[u64], PlaceStop] {
+    let reserved = attached_template(tx, t, ask, root, row)?
+    let Published(roots, _) = view row.code else {
+        if option.is_some(reserved) || option.is_some(ask.template) {
+            return Error(PlaceDenied)
+        }
+        if option.is_none(row.image) {
+            return Error(PlaceStore(Missing("the Place image is not assembled")))
+        }
+        return Ok(None)
+    }
+    let at = named_template(row, ask)?
+    if let Some(selector) = view reserved {
+        if row.published[at].selector != selector {
+            return Error(PlaceDenied)
+        }
+    }
+    if !template_allowed(row.published[at], row.asset_bytes, row.ceiling, roots) {
+        return Error(PlaceDenied)
+    }
+    Ok(Some(at))
+}
+
+/// The held template an ensure names. Nothing selects one for the caller.
+fn named_template(row: PlacesRow, ask: EnsureAsk) -> Result[u64, PlaceStop] {
+    let Some(selector) = view ask.template else {
+        return Error(PlaceUnpublished)
+    }
+    let at = held_template(row, selector) ?=> |_| PlaceUnpublished
+    if !own_template(row.published[at], ask.holder) {
+        return Error(PlaceUnpublished)
+    }
+    Ok(at)
+}
+
+/// A new operation on a live key has to name the version the birth runs.
+fn runs_named_template(row: PlacesRow, ask: EnsureAsk, g: GroupRow) -> Result[(), PlaceStop] {
+    if is_published(row.code) {
+        let _ = named_template(row, ask)?
+    }
+    if g.place_template != ask.template {
+        return Error(PlaceDenied)
+    }
+    Ok(())
+}
+
+/// Everything a birth takes from its configuration. The caller saves both rows.
+fn fill_place_settings(
+    mut c: PlacesRow,
+    chosen: Option[u64],
+    key: Bytes,
+    seed: Bytes,
+    room: runner.ResolvedRoom,
+    mut g: GroupRow,
+) {
+    g.place_key = clone(key)
+    g.place_seed = clone(seed)
+    g.room = Some(clone(room))
+    g.net_allowances = clone(c.net_allowances)
+    g.core_allowances = clone(c.ceiling.cores)
+    if let Some(at) = chosen {
+        template_touch(mut c, at)
+        g.recipe = clone(c.published[at].recipe)
+        g.assets = generation_assets(c.published[at].generation)
+        g.place_template = Some(clone(c.published[at].selector))
+        g.place_root_limit = c.published[at].root_limit
+    } else if let Some(built) = view c.image {
+        g.place_root_limit = built.selection.root_limit
+        g.place_binding = clone(built.selection.binding)
+        g.place_n = built.n_place
+        g.place_has_seed = built.selection.has_seed
+        g.place_called = clone(built.selection.called)
+    }
+}
+
+fn want_birth(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+    want: Option[(Bytes, u64)],
+) -> Result[(), PlaceStop] {
+    let Some((fleet, node)) = view want else {
+        return Ok(())
+    }
+    if option.is_some(pst(store.fetch(tx, t.assignments, name))?) {
+        return Ok(())
+    }
+    rst(want_place_in_tx(mut tx, t, name, g, fleet, node))
+}
+
+/// The birth of `key`, with its group row when this call created it.
+fn ensure_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    ask: EnsureAsk,
+) -> Result[(Inline[u8, 41], Option[GroupRow]), PlaceStop] {
+    let id = view ask.id
+    let mut c = place_config(tx, t, id)?
+    place_permitted(tx, t, id, c, ask.holder, Ensure)?
+    let request = ensure_request(
+        id,
+        ask.holder,
+        ask.key,
+        ask.packed,
+        std.sha256.hash(ask.seed),
+        ask.template,
+    )
+    let (
+        found,
+        repeated,
+    ) = known_place(tx, t, id, ask.key, std.sha256.hash(ask.seed), ask.operation, request)?
+    if let FoundLive(birth) = found {
+        if option.is_some(ask.want) && ask.assigned && birth != ask.birth {
+            return Error(PlaceStore(Invalid("the controller names another birth")))
+        }
+        let name = operator.birth_text(birth)
+        // A fork holds its key from acceptance, before anything is seated.
+        let g = pst(store.fetch(tx, t.groups, name))? ?=> |_| PlaceBusy
+        let same = match view g.room {
+            Some(room) => pooled(room) == ask.packed,
+            None => false,
+        }
+        if !same {
+            return Error(PlaceConflict)
+        }
+        if !repeated {
+            runs_named_template(c, ask, g)?
+            record_operation(mut tx, t, id.generation, ask.operation, request, birth, false)?
+        }
+        want_birth(mut tx, t, name, g, ask.want)?
+        return Ok((birth, None))
+    }
+    if !c.open {
+        return Error(PlaceDenied)
+    }
+    if option.is_some(c.pending) {
+        return Error(PlaceBusy)
+    }
+    let root = pst(store.fetch(tx, t.groups, id.root))? ?=> |_| PlaceDenied
+    if option.is_some(root.retiring) || root.generation != id.generation {
+        return Error(PlaceDenied)
+    }
+    let room = line_birth_room(id, root.tenant, root.incarnation, c, ask.holder)
+    if pooled(room) != ask.packed {
+        return Error(PlaceDenied)
+    }
+    let chosen = birth_template(tx, t, ask, root, c)?
+    assign_place(mut tx, t, id, mut c, ask.holder, ask.key, ask.seed, ask.operation, ask.birth)?
+    hold_partition(mut c, room) ?=> |most| PlaceFull(kind: 13u8, bound: int.widen(most))
+    let name = operator.birth_text(ask.birth)
+    let (assembly, author) = match chosen {
+        Some(at) => (clone(c.published[at].assembly), Untrusted),
+        None => match view c.image {
+            Some(built) => (clone(built.assembly), root.author),
+            None => return Error(PlaceStore(Missing("the Place image is not assembled"))),
+        },
+    }
+    let spec = NewGroup(
+        name: clone(name),
+        tenant: string.from(root.tenant),
+        author,
+        listen: "",
+        fronts: list.new(),
+        memory: c.memory,
+        assembly: take assembly,
+        activation: 0u64,
+        args: list.new(),
+        record: None,
+    )
+    let mut g = rst(prepare_group_rows(mut tx, t, spec, "", None, Some(clone(id)), None, None))?
+    fill_place_settings(mut c, chosen, ask.key, ask.seed, room, mut g)
+    let runs = match view g.place_template {
+        Some(selector) => clone(selector),
+        None => clone(g.assembly),
+    }
+    let receipt = rst(install_child(
+        mut tx,
+        t,
+        id,
+        c,
+        group_of(name, g.incarnation),
+        g,
+        None,
+        runs,
+        g.assets,
+        None,
+    ))?
+    if let Some(at) = chosen {
+        if option.is_some(receipt) {
+            rst(bind_publication(tx, t, id, c, c.published[at], mut g))?
+        }
+    }
+    g.birth_receipt = take receipt
+    pst(store.put(mut tx, t.groups, name, clone(g)))?
+    record_operation(mut tx, t, id.generation, ask.operation, request, ask.birth, true)?
+    pst(store.put(mut tx, t.place_configs, id, take c))?
+    if !ask.assigned {
+        return Error(PlaceUnassigned)
+    }
+    want_birth(mut tx, t, name, g, ask.want)?
+    Ok((ask.birth, Some(take g)))
+}
+
+/// Ends one live birth and refunds it. The row is the retired group's, with
+/// whether it is gone already. The caller settles `row`.
+fn retire_place(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    mut row: PlacesRow,
+    birth: Inline[u8, 41],
+    delegated: bool,
+    disposition: Disposition,
+) -> Result[Option[(GroupRow, bool)], PlaceStop] {
+    let name = operator.birth_text(birth)
+    for service in row.services {
+        if service.birth == name && !service_settled(service) {
+            return Error(PlaceBusy)
+        }
+    }
+    let record = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?
+        ?=> |_| PlaceGone
+    let reviewed = rst(attachment_retirement(tx, t, id, record.key, name, delegated))?
+    if let Some(held) = reviewed {
+        let mut done: HubBinding = clone(held)
+        done.retired = true
+        pst(store.put(mut tx, t.attachments, attachment_key(id, record.key), done))?
+    }
+    if let Some(fork) = pst(store.fetch(tx, t.fork_jobs, name))? {
+        drop_partition(mut row, Some(clone(fork.handoff.grant.room)))
+        rst(release_queued_fork(mut tx, t, name))?
+    }
+    if !release_place(mut tx, t, id, mut row, birth)? {
+        return Ok(None)
+    }
+    let Some(live) = pst(store.fetch(tx, t.groups, name))? else {
+        rst(drop_place_request(mut tx, t, name))?
+        return Ok(None)
+    }
+    drop_partition(mut row, live.room)
+    let (g, gone) = rst(retire_rows(mut tx, t, name, disposition))?
+    if let Some(seat) = pst(store.fetch(tx, t.assignments, name))? {
+        if seat.group_incarnation == g.incarnation {
+            let _ = rst(due_push(mut tx, t, DueRegister(clone(name))))?
+        }
+    }
+    rst(drop_place_request(mut tx, t, name))?
+    if !gone {
+        row.draining += 1u32
+    }
+    Ok(Some((g, gone)))
+}
+
+fn remove_in_tx(
+    mut tx: store.Tx,
+    t: Tables,
+    ask: RemoveAsk,
+) -> Result[Option[(GroupRow, bool)], PlaceStop] {
+    let id = view ask.id
+    let record = pst(store.fetch(tx, t.places.records, place_identity(id.generation, ask.birth)))?
+    let Some(mut c) = pst(store.fetch(tx, t.place_configs, id))? else {
+        // A closed configuration goes with its last Place, before every retry has.
+        if let Some(old) = record {
+            if old.state == PlaceRetired
+                && old.param == id.param
+                && old.key == ask.key
+                && (option.is_none(ask.holder) || old.creator == ask.holder) {
+                return Ok(None)
+            }
+        }
+        return Error(PlaceDenied)
+    }
+    place_permitted(tx, t, id, c, ask.holder, Remove)?
+    let old = record ?=> |_| PlaceGone
+    if old.param != id.param || old.key != ask.key {
+        return Error(PlaceDenied)
+    }
+    if old.state != PlaceLive {
+        return Ok(None)
+    }
+    let how = c.retire
+    let retired = retire_place(mut tx, t, id, mut c, ask.birth, option.is_some(ask.holder), how)?
+    rst(settle_config(mut tx, t, id, take c))?
+    Ok(take retired)
+}
+
+/// The bounds every key and seed meets before a transaction reads anything.
+fn place_sized(h: Host, key: Bytes, seed: Bytes) -> Result[(), PlaceStop] {
+    if list.len(key) == 0u64 {
+        return Error(PlaceDenied)
+    }
+    let key_bytes = order.min(h.policy.place_key_bytes, operator.PLACE_KEY_BYTES)
+    if list.len(key) > key_bytes {
+        return Error(PlaceFull(kind: 2u8, bound: key_bytes))
+    }
+    let seed_bytes = order.min(h.policy.place_seed_bytes, PLACE_SEED_BYTES)
+    if list.len(seed) > seed_bytes {
+        return Error(PlaceFull(kind: 3u8, bound: seed_bytes))
+    }
+    Ok(())
+}
+
+/// The Fleet key and node a new seat asks with, `None` on a standalone host.
+fn fleet_want(h: Host) -> Result[Option[(Bytes, u64)], PlaceStop] {
+    if option.is_none(fleet_bucket(h)) {
+        return Ok(None)
+    }
+    if h.policy.bucket_credential == None {
+        return Error(PlaceStore(NoCredentials))
+    }
+    match (enrolled(h), pinned_seed(h)) {
+        (Some(node), Some(seed)) => Ok(Some((clone(seed.fleet_key), node))),
+        _ => Error(PlaceDenied),
+    }
+}
+
+/// The birth and whether this call created it.
+fn ensure_place(
+    mut h: Host,
+    ask: EnsureAsk,
+    mut out: List[launcher.Request],
+) -> Result[(Inline[u8, 41], bool), PlaceStop] waits {
+    place_sized(h, ask.key, ask.seed)?
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(ask)),
+            fn(mut tx, env) -> Result[(Inline[u8, 41], Option[GroupRow]), PlaceStop] {
+                ensure_in_tx(mut tx, env.0, env.1)
+            },
+        )
+    }
+    let (birth, created) = place_decided(mut h, take made)?
+    if let Some(g) = view created {
+        list.push(mut out, bind_request(operator.birth_text(birth), g))
+    }
+    Ok((birth, option.is_some(created)))
+}
+
+fn place_removed(
+    mut h: Host,
+    birth: Inline[u8, 41],
+    retired: Option[(GroupRow, bool)],
+    mut out: List[launcher.Request],
+) waits {
+    let Some((g, gone)) = view retired else {
+        return
+    }
+    let name = operator.birth_text(birth)
+    if let Ok(reader) = store.reader(h.db) {
+        if let Ok(Some(seat)) = store.get(reader, store.snapshot(h.db), h.t.assignments, name) {
+            if seat.group_incarnation == g.incarnation {
+                due_register_added(mut h, name)
+            }
+        }
+    }
+    for take req in removed_requests(mut h, name, g, gone) {
+        list.push(mut out, take req)
+    }
+}
+
+fn remove_place(
+    mut h: Host,
+    ask: RemoveAsk,
+    mut out: List[launcher.Request],
+) -> Result[(), PlaceStop] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), store.copy_env(ask)),
+            fn(mut tx, env) -> Result[Option[(GroupRow, bool)], PlaceStop] {
+                remove_in_tx(mut tx, env.0, env.1)
+            },
+        )
+    }
+    let retired = place_decided(mut h, take made)?
+    place_removed(mut h, ask.birth, retired, mut out)
+    Ok(())
+}

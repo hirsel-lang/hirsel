@@ -100,7 +100,7 @@ entire process, including calls from an opaque Unit.
 A `Places` parameter is granted one **Place class**
 ([Place classes](launch.md#place-classes)): the right to register Places up to
 the class's bound. A Pinned class names an attested recipe. A Published class
-lets the Hub submit source under approved package roots and select an admitted
+lets the holder submit source under approved package roots and select an admitted
 recipe for each child. In both cases the operator approves a default-empty
 valued ceiling. A template's verified grants must fit that ceiling, and a
 child's startup bindings must fit the selected template's grants. The grant

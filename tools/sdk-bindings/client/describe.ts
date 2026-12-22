@@ -236,7 +236,6 @@ function hooks(r: Reader): DescribeHook[] {
 }
 
 export interface DescribeHostEntry {
-  readonly direction: 'ToHub' | 'FromHub';
   readonly name: string;
   readonly key: Uint8Array;
   readonly args: Uint8Array;
@@ -248,18 +247,17 @@ export interface DescribeHostEntry {
 }
 
 function hostEntry(r: Reader): DescribeHostEntry {
-  const direction = r.tag('host direction', ['ToHub', 'FromHub']);
   const name = r.name(), key = r.blob(), args = r.blob(), result = r.blob();
   const bytesMax = r.word(), steps = r.word(), replyMax = r.word();
   if (!/^[a-z][a-z0-9_]{0,63}$/.test(name) || key.length <= 17 || key.at(-1) !== 0 ||
-      !bytesMax || !steps || replyMax > 65536n) malformed('Hub entry');
+      !bytesMax || !steps || replyMax > 65536n) malformed('Place entry');
   const suffix = new Reader(key.subarray(-17));
-  if (suffix.word() !== fingerprint(args) || suffix.word() !== fingerprint(result)) malformed('Hub fingerprint');
-  return {direction, name, key, args, result, bytesMax, steps, replyMax, revision: r.blob()};
+  if (suffix.word() !== fingerprint(args) || suffix.word() !== fingerprint(result)) malformed('Place entry fingerprint');
+  return {name, key, args, result, bytesMax, steps, replyMax, revision: r.blob()};
 }
 
 function placementKey({identity, args_fp, result_fp}: Want): string {
-  // A Hub key always ends in recovery byte zero, so only non-transacts can collide.
+  // A Place entry key always ends in recovery byte zero, so only non-transacts can collide.
   const suffix = new DataView(new ArrayBuffer(17));
   suffix.setBigUint64(0, args_fp, true);
   suffix.setBigUint64(8, result_fp, true);
@@ -280,11 +278,11 @@ export interface Describe {
   readonly sizing?: Uint8Array;
 }
 
-/** Decode one complete Describe v13. The returned identity, wants, kinds and stubs fit Client.open. */
+/** Decode one complete Describe v14. The returned identity, wants, kinds and stubs fit Client.open. */
 export function decodeDescribe(bytes: Uint8Array): Describe {
   if (!(bytes instanceof Uint8Array)) throw new TypeError('expected Uint8Array');
   const r = new Reader(stableSpan(bytes).slice());
-  if (r.count() !== 0xffffffff || r.count() !== 13) malformed('version');
+  if (r.count() !== 0xffffffff || r.count() !== 14) malformed('version');
   const identity = {digest: r.blob(), target: r.name(), n_place: r.word()};
   const revision = r.blob(), stubs = r.list(i => entry(r, i));
   if (new Set(stubs.map(e => e.key)).size !== stubs.length) malformed('duplicate export key');
@@ -296,7 +294,7 @@ export function decodeDescribe(bytes: Uint8Array): Describe {
     const names = new Set<string>(), keys = new Set(wants.filter(w => w.recovery.tag === 'None').map(placementKey));
     for (const host of hostEntries) {
       const key = hex(host.key);
-      if (names.has(host.name) || keys.has(key)) malformed('duplicate Hub entry');
+      if (names.has(host.name) || keys.has(key)) malformed('duplicate Place entry');
       names.add(host.name);
       keys.add(key);
     }

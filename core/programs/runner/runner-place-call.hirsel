@@ -1,0 +1,228 @@
+// Who asked for a call. The launcher stamps a Place caller from the stream its request arrived
+// on; the Catalog names the visiting birth and the policy slot of a Front consultation.
+type CallSource: shareable + send = FromPlace(u64, String, String) | FromFront(String, String, u64)
+
+// Which reply answers a call: the Catalog's ticket, or the launcher's number on this stream.
+type CallId: codec + key + shareable + send = Ticketed(HubTicket) | Called(u64)
+
+fn call_reply(id: CallId, take body: Bytes) -> HostReply {
+    match id {
+        Ticketed(ticket) => PlaceCallAnswer(ticket, take body),
+        Called(n) => PlaceCalled(n, take body),
+    }
+}
+
+fn call_permit[G: send, H: shareable + inert + send](
+    reg: Registry[G, H],
+    called: CallSource,
+) -> Result[(u64, places.PlaceKey), places.CallError] {
+    if option.is_some(reg.place_authority) && !place_authorized(reg, reg.activation) {
+        return Error(Denied)
+    }
+    let Some(mint) = view reg.place_mint else {
+        return Error(Denied)
+    }
+    let (name, birth, consulted) = match view called {
+        FromPlace(generation, birth, name) => {
+            if generation == 0u64 {
+                return Error(Denied)
+            }
+            let unconsulted: Option[u64] = None
+            (view name, view birth, unconsulted)
+        },
+        FromFront(name, birth, limit) => (view name, view birth, Some(limit)),
+    }
+    for i in 0u64 .. list.len(reg.t.host_entries) {
+        let entry = view reg.t.host_entries[i].entry
+        if entry.name != name {
+            continue
+        }
+        if i >= list.len(reg.place_workers) || !triggers.lists_host(mint.entries, entry) {
+            return Error(Denied)
+        }
+        // A Front policy is the Catalog's to consult, never another Place's to call.
+        let allowed = match consulted {
+            None => !front_consult_entry(entry),
+            Some(limit) => entry.bytes_max == limit && front_consult_entry(entry),
+        }
+        if !allowed {
+            return Error(Denied)
+        }
+        return Ok((i, stamped_place_key(birth)?))
+    }
+    Error(Denied)
+}
+
+type EntryJob: send {
+    bytes_max: u64,
+    steps: u64,
+    run: own[send] fn(take CallAttempt) -> Result[Bytes, places.CallError] waits,
+}
+
+type CallControl: send {
+    source: CallSource,
+    head: Sender[HeadInput],
+    clock: Clock,
+    end_ns: u64,
+    cancelled: Latest[bool],
+    entered: Latest[bool],
+    outstanding: Sender[()],
+}
+
+fn copy_call_control(c: CallControl) -> CallControl {
+    CallControl(
+        source: clone(c.source),
+        head: channel.sender(c.head),
+        clock: c.clock,
+        end_ns: c.end_ns,
+        cancelled: latest.handle(c.cancelled),
+        entered: latest.handle(c.entered),
+        outstanding: channel.sender(c.outstanding),
+    )
+}
+
+type CallAttempt: send {
+    control: CallControl,
+    arg: Bytes
+}
+
+type CallPermissionWork: send {
+    entering: bool,
+    control: CallControl,
+    answer: Sender[Result[places.PlaceKey, places.CallError]],
+}
+
+type CallPrepareWork: send {
+    held: Receiver[()],
+    control: CallControl,
+    arg: Bytes,
+    answer: Sender[Result[EntryJob, places.CallError]],
+}
+
+fn call_control_open(c: CallControl) -> Result[(), places.CallError] {
+    let cancelled: bool = latest.read(c.cancelled)
+    if cancelled {
+        return Error(Denied)
+    }
+    if host.mono_ns(c.clock) >= c.end_ns {
+        return Error(Deadline)
+    }
+    Ok(())
+}
+
+fn checked_call_worker[G: send, H: shareable + inert + send](
+    reg: Registry[G, H],
+    drain: Option[HeadDrain],
+    closed: bool,
+    c: CallControl,
+) -> Result[(u64, places.PlaceKey), places.CallError] {
+    call_control_open(c)?
+    let Some(ctl) = view drain else {
+        return Error(Unavailable)
+    }
+    if closed || option.is_some(drain_window(latest.read(ctl.window))) {
+        return Error(Unavailable)
+    }
+    call_permit(reg, c.source)
+}
+
+fn prepare_call_worker[G: send, H: shareable + inert + send](
+    reg: Registry[G, H],
+    drain: Option[HeadDrain],
+    closed: bool,
+    c: CallControl,
+    arg: Bytes,
+) -> Result[EntryJob, places.CallError] {
+    let (index, _) = checked_call_worker(reg, drain, closed, c)?
+    if list.len(arg) > 65536u64 {
+        return Error(TooLarge)
+    }
+    let adapter = view reg.place_workers[index]
+    if let Some(why) = validate_argument(adapter.check, arg, adapter.check.allowance) {
+        if let Malformed(_) = why {
+            return Error(Malformed)
+        }
+        return Error(Busy)
+    }
+    let Some(mint) = view reg.place_mint else {
+        return Error(Denied)
+    }
+    Ok((adapter.start)(channel.sender(mint.to)))
+}
+
+fn check_call_control[G: send, H: shareable + inert + send](
+    reg: Registry[G, H],
+    drain: Option[HeadDrain],
+    closed: bool,
+    c: CallControl,
+    entering: bool,
+) -> Result[places.PlaceKey, places.CallError] {
+    let (_, take caller) = checked_call_worker(reg, drain, closed, c)?
+    call_control_open(c)?
+    if entering {
+        latest.publish(c.entered, arc.new(true))
+    }
+    Ok(take caller)
+}
+
+fn mint_place_call[G: send](
+    mint: Sender[MintRequest[(), G]],
+    c: CallControl,
+) -> Result[G, places.CallError] waits {
+    call_control_open(c)?
+    let (answer, inbox): (Sender[Result[G, Fault]], Receiver[Result[G, Fault]]) = channel.new(1u64)
+    channel.try_send(mint, MintRequest(input: (), reply: take answer)) ?=> |_| Busy
+    let result = channel.receive_until(inbox, At(c.clock, c.end_ns)) ?=> |_| Deadline
+    match take result {
+        Ok(take g) => Ok(take g),
+        Error(_) => Error(Busy),
+    }
+}
+
+fn confirm_place_call(
+    c: CallControl,
+    entering: bool,
+) -> Result[places.PlaceKey, places.CallError] waits {
+    call_control_open(c)?
+    let (
+        answer,
+        inbox,
+    ): (
+        Sender[Result[places.PlaceKey, places.CallError]],
+        Receiver[Result[places.PlaceKey, places.CallError]],
+    ) = channel.new(1u64)
+    channel.try_send(
+        c.head,
+        CallPermission(box
+            .new(CallPermissionWork(
+            entering: entering,
+            control: copy_call_control(c),
+            answer: take answer,
+        ))),
+    )
+        ?=> |_| Busy
+    let result = channel.receive_until(inbox, At(c.clock, c.end_ns)) ?=> |_| Deadline
+    take result
+}
+
+fn run_call_job(take exchange: (EntryJob, CallAttempt)) -> Result[Bytes, places.CallError] waits {
+    let (take adapter, take attempt) = take exchange
+    let started = latest.handle(attempt.control.entered)
+    let steps = adapter.steps
+    let ran = bound steps steps {
+        (adapter.run)(take attempt)
+    }
+    match take ran {
+        Ok(take result) => take result,
+        Error(_) => {
+            let began: bool = latest.read(started)
+            Error(
+                if began {
+                    Failed
+                } else {
+                    Busy
+                },
+            )
+        },
+    }
+}

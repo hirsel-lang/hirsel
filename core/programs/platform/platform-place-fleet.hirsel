@@ -1,0 +1,830 @@
+// The Fleet controller holds the one registry of every namespace, so a birth is
+// created and ended there and the rows here follow. The Catalog asks as the
+// namespace root, after its own check of what a narrower caller may do.
+//
+// Requests to create, list or inspect live in memory: a caller that got no
+// answer asks again under the same operation. A retirement is owed durably, and
+// its key stays taken until the controller has recorded it.
+
+/// Requests in memory are numbered above every durable due sequence.
+const FLEET_ASK_FIRST: u64 = 9223372036854775808
+
+const FLEET_ASKS: u64 = 256
+
+const FLEET_ASK_MS: u64 = 10000
+
+const FLEET_RETRY_NS: u64 = 50000000
+
+const FLEET_RETRY_MOST_NS: u64 = 5000000000
+
+type FleetWork: send =
+    MakePlace(EnsureAsk)
+    | MakeFork(AskedFork)
+    | ReadPage(Bytes, u64, List[PlaceLine])
+    | FindPlace(Bytes)
+
+type FleetAsk: send {
+    id: PlacesId,
+    operation: Inline[u8, 16],
+    action: operator.PlacesAction,
+    work: FleetWork,
+    waiter: Option[PlaceCaller],
+    deadline: u64
+}
+
+/// The request last sent under a number. `generation` is this Catalog's name
+/// for its namespace.
+type SentAsk: send {
+    ask: operator.PlacesAsk,
+    generation: u64,
+    next: u64,
+    wait: u64
+}
+
+type OwedEnding: send {
+    sequence: u64,
+    waiter: PlaceCaller,
+    deadline: u64
+}
+
+type FleetPlaces {
+    next: u64,
+    asks: Map[u64, FleetAsk],
+    sent: Map[u64, SentAsk],
+    endings: List[OwedEnding]
+}
+
+type NextAsk: send {
+    sequence: u64,
+    generation: u64,
+    operation: Inline[u8, 16],
+    action: operator.PlacesAction,
+    ending: Option[Inline[u8, 41]]
+}
+
+type FleetOutcome: send = FleetReply(Bytes) | FleetPage(Bytes, List[PlaceLine])
+
+fn no_fleet_places() -> FleetPlaces {
+    FleetPlaces(next: FLEET_ASK_FIRST, asks: map.new(), sent: map.new(), endings: list.new())
+}
+
+/// A namespace holds one key space in Fleet, so each key carries its parameter.
+fn fleet_place_key(param: String, key: Bytes) -> Result[Bytes, PlaceStop] {
+    let size = string.byte_len(param)
+    if size > 255u64 {
+        return Error(PlaceDenied)
+    }
+    let mut out: Bytes = list.with_capacity(1u64 + size + list.len(key))
+    list.push(mut out, int.narrow(size))
+    list.append(mut out, string.as_bytes(param))
+    list.append(mut out, key)
+    Ok(take out)
+}
+
+fn queue_fleet_ask(
+    mut h: Host,
+    id: PlacesId,
+    operation: Inline[u8, 16],
+    take action: operator.PlacesAction,
+    take work: FleetWork,
+    waiter: Option[PlaceCaller],
+    deadline: u64,
+) {
+    let sequence = h.fleet_places.next
+    h.fleet_places.next = sequence + 1u64
+    map.insert(
+        mut h.fleet_places.asks,
+        sequence,
+        FleetAsk(
+            id: clone(id),
+            operation,
+            action: take action,
+            work: take work,
+            waiter: clone(waiter),
+            deadline,
+        ),
+    )
+}
+
+/// Asks the controller for a caller, which gets its answer later.
+fn ask_fleet(
+    mut h: Host,
+    id: PlacesId,
+    operation: Inline[u8, 16],
+    take action: operator.PlacesAction,
+    take work: FleetWork,
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] {
+    if map.len(h.fleet_places.asks) >= FLEET_ASKS {
+        return Error(PlaceBusy)
+    }
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+    queue_fleet_ask(
+        mut h,
+        id,
+        operation,
+        take action,
+        take work,
+        Some(PlaceCaller(child: clone(c), number: n)),
+        deadline,
+    )
+    Ok(None)
+}
+
+fn fresh_operation(h: Host) -> Inline[u8, 16] {
+    let raw = fresh_nonce(h)
+    let mut out = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+fn asked_room(packed: bool) -> operator.PlaceRoom {
+    if packed {
+        PackedRoom
+    } else {
+        ProcessRoom
+    }
+}
+
+fn ask_for_place(
+    mut h: Host,
+    ask: EnsureAsk,
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] {
+    let action: operator.PlacesAction = EnsurePlace(
+        fleet_place_key(ask.id.param, ask.key)?,
+        asked_room(ask.packed),
+        std.sha256.hash(ask.seed),
+    )
+    ask_fleet(mut h, ask.id, ask.operation, take action, MakePlace(clone(ask)), c, n)
+}
+
+fn ask_for_fork(
+    mut h: Host,
+    ask: AskedFork,
+    row: PlacesRow,
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let root = rst(group_row(h, ask.id.root))? ?=> |_| PlaceDenied
+    let room = line_birth_room(ask.id, root.tenant, root.incarnation, row, ask.holder)
+    let action: operator.PlacesAction = EnsurePlace(
+        fleet_place_key(ask.id.param, ask.key)?,
+        asked_room(pooled(room)),
+        std.sha256.hash(ask.seed),
+    )
+    ask_fleet(mut h, ask.id, ask.from.operation, take action, MakeFork(clone(ask)), c, n)
+}
+
+fn ask_for_list(
+    mut h: Host,
+    id: PlacesId,
+    row: PlacesRow,
+    f: PlaceFrame,
+    after: Option[PlaceField],
+    limit: u64,
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let most = order.min(limit, PLACES_PAGE)
+    let Some(within) = listing_scope(f.prefixes) else {
+        return Ok(Some(places_listed(h, id, row, list.new())?))
+    }
+    if most == 0u64 {
+        return Ok(Some(places_listed(h, id, row, list.new())?))
+    }
+    let prefix = fleet_place_key(id.param, within)?
+    let from: Option[Bytes] = match after {
+        Some(field) => Some(fleet_place_key(id.param, field_bytes(f.raw, field))?),
+        None => None,
+    }
+    let action: operator.PlacesAction = ListPlaces(clone(prefix), take from, most)
+    let operation = fresh_operation(h)
+    ask_fleet(mut h, id, operation, take action, ReadPage(take prefix, most, list.new()), c, n)
+}
+
+fn ask_for_one(
+    mut h: Host,
+    id: PlacesId,
+    key: Bytes,
+    named: Option[Inline[u8, 41]],
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] {
+    let action: operator.PlacesAction = InspectPlace(fleet_place_key(id.param, key)?, named)
+    let operation = fresh_operation(h)
+    ask_fleet(mut h, id, operation, take action, FindPlace(clone(key)), c, n)
+}
+
+/// A removal is confirmed once the controller has retired the birth.
+fn removal_answered(
+    mut h: Host,
+    id: PlacesId,
+    birth: Inline[u8, 41],
+    c: launcher.Child,
+    n: u64,
+) -> Result[Option[Bytes], PlaceStop] waits {
+    let reader = pst(store.reader(h.db))?
+    let at = place_identity(id.generation, birth)
+    let record = pst(store.get(reader, store.snapshot(h.db), h.t.places.records, at))?
+    let owed = match record {
+        Some(held) => held.owed,
+        None => None,
+    }
+    let Some(sequence) = owed else {
+        return Ok(Some(place_tag(PLACE_OK)))
+    }
+    if list.len(h.fleet_places.endings) >= FLEET_ASKS {
+        return Error(PlaceBusy)
+    }
+    let deadline = std.clock.deadline_after_ms(h.observed_mono_ns, FLEET_ASK_MS)
+    list.push(
+        mut h.fleet_places.endings,
+        OwedEnding(sequence, waiter: PlaceCaller(child: clone(c), number: n), deadline),
+    )
+    Ok(None)
+}
+
+/// One operation per birth, so every repeat of its retirement is the same one.
+fn retire_operation(birth: Inline[u8, 41]) -> Inline[u8, 16] {
+    let mut raw = b"hirsel platform Place retire v1\x00"
+    for b in birth {
+        list.push(mut raw, b)
+    }
+    let digest = std.sha256.hash(raw)
+    let mut out = [0u8; 16]
+    for i in 0u64 .. 16u64 {
+        out[i] = digest[i]
+    }
+    out
+}
+
+fn following_retirement(h: Host, after: u64) -> Result[Option[NextAsk], Refused] waits {
+    let snap = store.snapshot(h.db)
+    let reader = st(store.reader(h.db))?
+    let mut due = st(store.scan(reader, snap, h.t.fleet_due, Excluded(after), Unbounded))?
+    while let Some((sequence, entry)) = st(store.next(reader, mut due))? {
+        let DueRetire(at) = entry else {
+            continue
+        }
+        let Some(record) = st(store.get(reader, snap, h.t.places.records, at))? else {
+            continue
+        }
+        let Ok(take key) = fleet_place_key(record.param, record.key) else {
+            continue
+        }
+        return Ok(Some(NextAsk(
+            sequence,
+            generation: at.namespace_generation,
+            operation: retire_operation(at.birth),
+            action: RetirePlace(take key, at.birth),
+            ending: Some(at.birth),
+        )))
+    }
+    Ok(None)
+}
+
+fn following_ask(h: Host, after: u64) -> Result[Option[NextAsk], Refused] waits {
+    if after < FLEET_ASK_FIRST {
+        if let Some(take owed) = following_retirement(h, after)? {
+            return Ok(Some(take owed))
+        }
+    }
+    let mut found: Option[u64] = None
+    for (sequence, _) in h.fleet_places.asks {
+        if sequence > after && (option.is_none(found) || Some(sequence) < found) {
+            found = Some(sequence)
+        }
+    }
+    let Some(sequence) = found else {
+        return Ok(None)
+    }
+    let Some(held) = map.get(h.fleet_places.asks, sequence) else {
+        return Ok(None)
+    }
+    Ok(Some(NextAsk(
+        sequence,
+        generation: held.id.generation,
+        operation: held.operation,
+        action: clone(held.action),
+        ending: None,
+    )))
+}
+
+/// The number this host's seat of `name` has, when it is the group's own.
+fn seated_number(
+    h: Host,
+    name: String,
+    incarnation: Option[u64],
+) -> Result[Option[u64], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let Some(seat) = st(store.get(reader, store.snapshot(h.db), h.t.assignments, name))? else {
+        return Ok(None)
+    }
+    if option.is_some(incarnation) && Some(seat.group_incarnation) != incarnation {
+        return Ok(None)
+    }
+    Ok(Some(seat.place))
+}
+
+/// The request as the controller reads it, `None` while no seat here can send
+/// it. The root speaks for its namespace. After the root has gone, a birth
+/// still speaks for itself.
+fn framed_ask(
+    h: Host,
+    next: NextAsk,
+    node: u64,
+    fleet: Bytes,
+) -> Result[Option[operator.PlacesAsk], Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let Some(
+        space,
+    ) = st(store.get(reader, store.snapshot(h.db), h.t.places.namespaces, next.generation))? else {
+        return Ok(None)
+    }
+    let mut place = seated_number(h, space.root.name, Some(space.root.incarnation))?
+    if option.is_none(place) {
+        if let Some(birth) = next.ending {
+            place = seated_number(h, operator.birth_text(birth), None)?
+        }
+    }
+    let Some(from) = place else {
+        return Ok(None)
+    }
+    let mut ask = operator.PlacesAsk(
+        fleet: clone(fleet),
+        node,
+        incarnation: h.node.incarnation,
+        place: from,
+        namespace_generation: 0u64,
+        grant: 0u64,
+        fence: 0u64,
+        operation: next.operation,
+        action: HeldPlaces,
+    )
+    if let Some(held) = view space.fleet {
+        ask.namespace_generation = held.generation
+        ask.grant = held.grant
+        ask.fence = held.fence
+        ask.action = clone(next.action)
+    }
+    Ok(Some(take ask))
+}
+
+/// The next signed request due after `after`. The caller only carries it: when
+/// to send one again is decided here.
+fn places_need(mut h: Host, after: u64, now: Now) -> Result[operator.Answer, Refused] waits {
+    let Some(node) = enrolled(h) else {
+        return Ok(PlacesNeedAnswer(None))
+    }
+    let fleet = match pinned_seed(h) {
+        Some(seed) => clone(seed.fleet_key),
+        None => return Ok(PlacesNeedAnswer(None)),
+    }
+    let mut from = after
+    while let Some(next) = following_ask(h, from)? {
+        from = next.sequence
+        let mut wait = FLEET_RETRY_NS
+        if let Some(sent) = map.get(h.fleet_places.sent, next.sequence) {
+            if sent.next > now.mono_ns {
+                continue
+            }
+            wait = order.min(sent.wait * 2u64, FLEET_RETRY_MOST_NS)
+        }
+        let Some(ask) = framed_ask(h, next, node, fleet)? else {
+            continue
+        }
+        let mut public: Bytes = list.with_capacity(32)
+        let key = catalog_signing_key(h, mut public)?
+        let signature = catalog_class_signature(h, key, operator.places_ask_message(ask))?
+        map.insert(
+            mut h.fleet_places.sent,
+            next.sequence,
+            SentAsk(
+                ask: clone(ask),
+                generation: next.generation,
+                next: int.saturating_add(now.mono_ns, wait),
+                wait,
+            ),
+        )
+        return Ok(PlacesNeedAnswer(Some((next.sequence, take ask, take signature))))
+    }
+    Ok(PlacesNeedAnswer(None))
+}
+
+fn send_again(mut h: Host, sequence: u64) {
+    if let Some(take sent) = map.remove(mut h.fleet_places.sent, sequence) {
+        let mut due = take sent
+        due.next = 0u64
+        map.insert(mut h.fleet_places.sent, sequence, take due)
+    }
+}
+
+/// Keeps the controller's name for a namespace and its highest fence. `false`
+/// when `held` names another namespace than the one kept, or nothing newer.
+fn hold_fleet_namespace(
+    mut h: Host,
+    generation: u64,
+    held: FleetNamespace,
+) -> Result[bool, Refused] waits {
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), generation, store.copy_env(held)),
+            fn(mut tx, env) -> Result[bool, Refused] {
+                let namespaces = view env.0.places.namespaces
+                let mut space = st(store.fetch(tx, namespaces, env.1))? ?=> |_| Unknown
+                if let Some(prior) = view space.fleet {
+                    if prior.generation != env.2.generation || prior.fence >= env.2.fence {
+                        return Ok(false)
+                    }
+                }
+                space.fleet = Some(clone(env.2))
+                st(store.put(mut tx, namespaces, env.1, take space))?
+                Ok(true)
+            },
+        )
+    }
+    let kept = decided(mut h, take made)?
+    synced(mut h)?
+    Ok(kept)
+}
+
+/// The fence this Catalog now holds for an asked namespace.
+fn held_fence(h: Host, generation: u64) -> Result[u64, Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let space = st(store.get(reader, snap, h.t.places.namespaces, generation))? ?=> |_| Unknown
+    Ok(
+        match view space.fleet {
+            Some(held) => held.fence,
+            None => 0u64
+        },
+    )
+}
+
+fn places_answered(
+    mut h: Host,
+    ask: operator.PlacesAsk,
+    answer: operator.PlacesResult,
+    signature: Bytes,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    if !fleet_signed(h, operator.places_answer_message(ask, answer), signature) {
+        return Error(Denied("Places answer signature"))
+    }
+    let mut found: Option[(u64, u64)] = None
+    for (sequence, sent) in h.fleet_places.sent {
+        if sent.ask == ask {
+            found = Some((sequence, sent.generation))
+        }
+    }
+    let Some((sequence, generation)) = found else {
+        return node_view(h)
+    }
+    match answer {
+        PlacesHeld(space, grant, fence) => {
+            let held = FleetNamespace(generation: space, grant, fence)
+            let _ = hold_fleet_namespace(mut h, generation, held)?
+            send_again(mut h, sequence)
+        },
+        PlacesRefused(PlacesStale(fence)) => {
+            let held = FleetNamespace(generation: ask.namespace_generation, grant: ask.grant, fence)
+            let _ = hold_fleet_namespace(mut h, generation, held)?
+            if held_fence(h, generation)? > ask.fence {
+                send_again(mut h, sequence)
+            }
+        },
+        PlacesPending => (),
+        _ => {
+            if sequence < FLEET_ASK_FIRST {
+                retirement_answered(mut h, sequence, answer, mut out)?
+            } else {
+                fleet_ask_answered(mut h, sequence, ask, answer, mut out)
+            }
+        },
+    }
+    node_view(h)
+}
+
+fn retirement_answered(
+    mut h: Host,
+    sequence: u64,
+    answer: operator.PlacesResult,
+    mut out: List[launcher.Request],
+) -> Result[(), Refused] waits {
+    match answer {
+        PlaceEnded(..) | PlacesRefused(PlacesUnknown) => (),
+        // The birth stays owed, and the next request goes out in its turn.
+        _ => return Ok(()),
+    }
+    let made = {
+        let t = view h.t
+        store.run(
+            mut h.db,
+            None,
+            (store.copy_env(t), sequence),
+            fn(mut tx, env) -> Result[(), Refused] {
+                retirement_settled(mut tx, env.0, env.1)
+            },
+        )
+    }
+    decided(mut h, take made)?
+    synced(mut h)?
+    let _ = map.remove(mut h.fleet_places.sent, sequence)
+    let mut kept: List[OwedEnding] = list.new()
+    for held in h.fleet_places.endings {
+        if held.sequence == sequence {
+            list.push(
+                mut out,
+                PlacesAnswered(clone(held.waiter.child), held.waiter.number, place_tag(PLACE_OK)),
+            )
+        } else {
+            list.push(mut kept, clone(held))
+        }
+    }
+    h.fleet_places.endings = take kept
+    Ok(())
+}
+
+fn retirement_settled(mut tx: store.Tx, t: Tables, sequence: u64) -> Result[(), Refused] {
+    let Some(DueRetire(at)) = st(store.fetch(tx, t.fleet_due, sequence))? else {
+        return Ok(())
+    }
+    let _ = st(store.delete(mut tx, t.fleet_due, sequence))?
+    let Some(mut record) = st(store.fetch(tx, t.places.records, at))? else {
+        return Ok(())
+    }
+    let key = (at.namespace_generation, string.from(record.param), clone(record.key))
+    if st(store.fetch(tx, t.places.keys, key))? == Some(at.birth) {
+        let _ = st(store.delete(mut tx, t.places.keys, key))?
+    }
+    record.owed = None
+    st(store.put(mut tx, t.places.records, at, take record))
+}
+
+fn fleet_ask_answered(
+    mut h: Host,
+    sequence: u64,
+    ask: operator.PlacesAsk,
+    answer: operator.PlacesResult,
+    mut out: List[launcher.Request],
+) waits {
+    let _ = map.remove(mut h.fleet_places.sent, sequence)
+    let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
+        return
+    }
+    let body = match fleet_decided(mut h, held, ask, answer, mut out) {
+        Ok(FleetReply(take reply)) => take reply,
+        Ok(FleetPage(after, lines)) => {
+            let ReadPage(prefix, most, _) = view held.work else {
+                return
+            }
+            let left = most - list.len(lines)
+            let action: operator.PlacesAction = ListPlaces(clone(prefix), Some(clone(after)), left)
+            let work: FleetWork = ReadPage(clone(prefix), most, clone(lines))
+            let operation = fresh_operation(h)
+            queue_fleet_ask(
+                mut h,
+                held.id,
+                operation,
+                take action,
+                take work,
+                held.waiter,
+                held.deadline,
+            )
+            return
+        },
+        Error(stop) => place_stop_reply(stop),
+    }
+    if let Some(waiter) = view held.waiter {
+        list.push(mut out, PlacesAnswered(clone(waiter.child), waiter.number, take body))
+    }
+}
+
+fn fleet_stop(why: operator.PlacesRefusal) -> PlaceStop {
+    match why {
+        PlacesConflict | PlacesOperationReused => PlaceConflict,
+        PlacesUnknown => PlaceGone,
+        PlacesOperationsFull(bound) => PlaceFull(kind: 12u8, bound),
+        PlacesNamespaceFull(bound) | PlacesGrantFull(bound) => PlaceFull(kind: 0u8, bound),
+        PlacesTenantFull(bound) => PlaceFull(kind: 1u8, bound),
+        PlacesDenied
+            | PlacesMalformed
+            | PlacesClosed
+            | PlacesRoomRefused
+            | PlacesStale(_) => PlaceDenied,
+    }
+}
+
+/// Whether a birth the controller holds may be created here. One it seated and
+/// this Catalog does not know runs on another host.
+fn assigned_here(
+    h: Host,
+    generation: u64,
+    birth: Inline[u8, 41],
+    seated: Option[u64],
+) -> Result[(), PlaceStop] waits {
+    match birth_state(h, generation, birth)? {
+        Some(PlaceLive) => Ok(()),
+        Some(PlaceRetired) => Error(PlaceBusy),
+        None if option.is_some(seated) => Error(PlaceStore(Unknown)),
+        None => Ok(()),
+    }
+}
+
+fn birth_state(
+    h: Host,
+    generation: u64,
+    birth: Inline[u8, 41],
+) -> Result[Option[PlaceState], PlaceStop] waits {
+    let reader = pst(store.reader(h.db))?
+    let at = place_identity(generation, birth)
+    match pst(store.get(reader, store.snapshot(h.db), h.t.places.records, at))? {
+        Some(record) => Ok(Some(clone(record.state))),
+        None => Ok(None)
+    }
+}
+
+/// Finishes what a caller asked with the controller's answer. A refusal after
+/// the controller assigned a birth leaves it assigned, and the caller's next
+/// attempt on that key gets the same one.
+fn fleet_decided(
+    mut h: Host,
+    held: FleetAsk,
+    ask: operator.PlacesAsk,
+    answer: operator.PlacesResult,
+    mut out: List[launcher.Request],
+) -> Result[FleetOutcome, PlaceStop] waits {
+    let id = view held.id
+    if let PlacesRefused(why) = answer {
+        // No namespace is approved for this root.
+        if ask.action == HeldPlaces {
+            return Error(PlaceDenied)
+        }
+        return Error(fleet_stop(why))
+    }
+    if let PlaceGone(_) = answer {
+        return Error(PlaceGone)
+    }
+    let row = rst(places_config_row(h, id))? ?=> |_| PlaceDenied
+    match (view held.work, view answer) {
+        (MakePlace(wanted), PlaceEnsured(birth, seated)) => {
+            assigned_here(h, id.generation, birth, seated)?
+            let mut given = clone(wanted)
+            given.birth = birth
+            given.assigned = true
+            Ok(FleetReply(ensure_asked(mut h, id, row, given, mut out)?))
+        },
+        (MakeFork(wanted), PlaceEnsured(birth, seated)) => {
+            assigned_here(h, id.generation, birth, seated)?
+            let mut given = clone(wanted)
+            given.birth = birth
+            given.assigned = true
+            Ok(FleetReply(fork_place(mut h, given, row, mut out)?))
+        },
+        (ReadPage(_, most, lines), PlacesPage(_, entries, next)) => {
+            let head = 1u64 + string.byte_len(id.param)
+            let mut read = clone(lines)
+            for entry in entries {
+                match birth_state(h, id.generation, entry.birth)? {
+                    Some(
+                        PlaceLive,
+                    ) => list.push(
+                        mut read,
+                        PlaceLine(
+                            key: clone(list.slice(entry.key, head, list.len(entry.key))),
+                            birth: entry.birth,
+                        ),
+                    ),
+                    None if option.is_some(entry.place) => return Error(PlaceStore(Unknown)),
+                    // Retired here already, or assigned to a create that has not finished.
+                    _ => (),
+                }
+            }
+            if let Some(after) = next {
+                if list.len(read) < most {
+                    return Ok(FleetPage(clone(after), take read))
+                }
+            }
+            Ok(FleetReply(places_listed(h, id, row, read)?))
+        },
+        (FindPlace(key), PlaceInspected(entry)) => {
+            if option.is_some(entry.retired) {
+                return Error(PlaceGone)
+            }
+            match birth_state(h, id.generation, entry.birth)? {
+                None if option.is_some(entry.place) => Error(PlaceStore(Unknown)),
+                None => Error(PlaceGone),
+                Some(_) => Ok(FleetReply(inspect_asked(h, id, key, Some(entry.birth))?)),
+            }
+        },
+        _ => Error(PlaceStore(Invalid("the controller answered another request"))),
+    }
+}
+
+/// Answers callers whose time is up. The work itself stops only for a request
+/// that was never durable.
+fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
+    let now = h.observed_mono_ns
+    let mut late: List[u64] = list.new()
+    for (sequence, held) in h.fleet_places.asks {
+        if held.deadline <= now {
+            list.push(mut late, sequence)
+        }
+    }
+    for sequence in late {
+        let _ = map.remove(mut h.fleet_places.sent, sequence)
+        let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
+            continue
+        }
+        if let Some(waiter) = view held.waiter {
+            list.push(
+                mut out,
+                PlacesAnswered(clone(waiter.child), waiter.number, place_unavailable()),
+            )
+        }
+    }
+    let mut kept: List[OwedEnding] = list.new()
+    for held in h.fleet_places.endings {
+        if held.deadline <= now {
+            // Withdrawn here and still owed there: the same removal, asked again, waits again.
+            list.push(
+                mut out,
+                PlacesAnswered(clone(held.waiter.child), held.waiter.number, place_tag(PLACE_BUSY)),
+            )
+        } else {
+            list.push(mut kept, clone(held))
+        }
+    }
+    h.fleet_places.endings = take kept
+}
+
+fn fleet_ask_timer(h: Host, prior: Option[u64]) -> Option[u64] {
+    let mut next = prior
+    for (_, held) in h.fleet_places.asks {
+        if option.is_none(next) || Some(held.deadline) < next {
+            next = Some(held.deadline)
+        }
+    }
+    for held in h.fleet_places.endings {
+        if option.is_none(next) || Some(held.deadline) < next {
+            next = Some(held.deadline)
+        }
+    }
+    next
+}
+
+/// Forgets a caller. What it asked for still runs until its deadline.
+fn fleet_ask_cancelled(mut h: Host, child: launcher.Child, n: u64) {
+    let mut found: Option[u64] = None
+    for (sequence, held) in h.fleet_places.asks {
+        if let Some(waiter) = view held.waiter {
+            if waiter.number == n && launcher.same_child(waiter.child, child) {
+                found = Some(sequence)
+            }
+        }
+    }
+    if let Some(sequence) = found {
+        if let Some(take held) = map.remove(mut h.fleet_places.asks, sequence) {
+            let mut left = take held
+            left.waiter = None
+            map.insert(mut h.fleet_places.asks, sequence, take left)
+        }
+    }
+    let mut kept: List[OwedEnding] = list.new()
+    for held in h.fleet_places.endings {
+        if held.waiter.number != n || !launcher.same_child(held.waiter.child, child) {
+            list.push(mut kept, clone(held))
+        }
+    }
+    h.fleet_places.endings = take kept
+}
+
+/// The requests a host makes for its Places, and the answers it carries back.
+fn place_relay(
+    mut h: Host,
+    ask: operator.Ask,
+    now: Now,
+    mut out: List[launcher.Request],
+) -> Result[operator.Answer, Refused] waits {
+    match ask {
+        PlaceNeedAsk(after) => place_need(h, after),
+        PlaceRefusedAsk(refusal) => place_refusal_recorded(mut h, refusal, now),
+        PlacesNeedAsk(after) => places_need(mut h, after, now),
+        PlacesAnsweredAsk(
+            asked,
+            answer,
+            signature,
+        ) => places_answered(mut h, asked, answer, signature, mut out),
+        RegistrationDueAsk(after) => registration_due(h, after),
+        RegistrationDoneAsk(sequence) => registration_done(mut h, sequence),
+        _ => Error(Unknown),
+    }
+}

@@ -17,13 +17,27 @@ type LinkState: send {
     missing: bool
 }
 
+/// The class seat an assignment recorded before Places replaced it.
+type ReplacedClassSeat: codec + key + send was operator.ClassSeatBinding {
+    place: u64,
+    catalog: u64,
+    incarnation: u64,
+    generation: u64,
+    hub: String,
+    param: String,
+    child: String,
+    group_incarnation: u64,
+    revision: u64,
+    delete: bool
+}
+
 type AssignmentRow: codec + send {
     place: u64,
     incarnation: u64,
     generation: u64,
     group_incarnation: u64,
-    class_seat: Option[(operator.ClassSeatBinding, Bytes)],
-    class_removal_owed: bool,
+    removed class_seat: Option[(ReplacedClassSeat, Bytes)],
+    removed class_removal_owed: bool,
     journal_store: Option[store.StoreId],
     seated_at: u64,
     scope: Bytes = b"",
@@ -144,17 +158,17 @@ fn enroll_turn(mut h: Host, node: u64, seed: operator.Seed) -> Result[(), Refuse
     }
     if !h.journal.enabled {
         let reader = st(store.reader(h.db))?
-        let first: store.Bound[ClassId] = Unbounded
+        let first: store.Bound[PlacesId] = Unbounded
         let mut names = st(store.scan(
             reader,
             store.snapshot(h.db),
-            h.t.class_names,
+            h.t.place_configs,
             take first,
             Unbounded,
         ))?
         if option.is_some(st(store.next(reader, mut names))?) {
             return Error(Denied(
-                "a Place class on a Fleet host needs the host stream: set host.journal to Streamed",
+                "Places on a Fleet host need the host stream: set host.journal to Streamed",
             ))
         }
     }
@@ -368,7 +382,7 @@ fn assign_turn(
         return Error(Denied("assignment signature"))
     }
     genesis_horizon(mut h, a)?
-    match accept(mut h, a, list.new(), Some(clone(sig)), Some(now)) {
+    match accept(mut h, a, list.new(), Some(now)) {
         Ok(take out) => Ok(take out),
         Error(take e) => {
             if operator.order_refusal_final(class_of(e)) {
@@ -603,7 +617,7 @@ fn move_turn(
     if permit_epoch(claim) == None {
         return Error(Missing("claim_auth"))
     }
-    accept(mut h, a, clone(claim), None, None)
+    accept(mut h, a, clone(claim), None)
 }
 
 fn place_taken(tx: store.Tx, t: Tables, group: String, place: u64) -> Result[bool, Refused] {
@@ -1201,22 +1215,34 @@ fn stream_nonuse(
     Ok(StreamNonUseAnswer(take receipt))
 }
 
-fn scope_names_group(scope: Bytes, name: String, g: GroupRow) -> bool {
-    match (operator.decode_horizon_scope(scope), view g.class) {
-        (Some(HorizonGroupScope(group, inc)), None) => group == name && inc != 0u64,
-        (
-            Some(HorizonClassScope(hub, hub_inc, param, class_inc)),
-            Some(class),
-        ) => hub == class.hub && param == class.param && hub_inc != 0u64 && class_inc != 0u64,
-        _ => false,
+/// Whether an Order's scope is the group's own: the Place's signed identity, or
+/// the group's name for anything else.
+fn scope_names_group(
+    tx: store.Tx,
+    t: Tables,
+    scope: Bytes,
+    name: String,
+    g: GroupRow,
+) -> Result[bool, Refused] {
+    if option.is_none(g.config) {
+        return Ok(
+            match operator.decode_horizon_scope(scope) {
+                Some(HorizonGroupScope(group, inc)) => group == name && inc != 0u64,
+                None => false,
+            },
+        )
     }
+    let Some(birth) = named_birth(name) else {
+        return Ok(false)
+    }
+    let signed = place_signed(tx, t, g.generation, birth)?
+    Ok(operator.place_scope_identity(scope) == Some(signed))
 }
 
 fn accept(
     mut h: Host,
     a: Assignment,
     claim: Bytes,
-    genesis_signature: Option[Bytes],
     now: Option[Now],
 ) -> Result[List[launcher.Request], Refused] waits {
     if enrolled(h) != Some(a.node) {
@@ -1236,8 +1262,6 @@ fn accept(
         incarnation: a.incarnation,
         generation: a.generation,
         group_incarnation: 0u64,
-        class_seat: None,
-        class_removal_owed: false,
         journal_store: None,
         seated_at: a.generation,
         scope: clone(a.scope),
@@ -1245,7 +1269,6 @@ fn accept(
     let stream_plan = active_stream_plan(h)
     let stream_due = map.contains(h.due_streams, a.place)
     let development = dev_group(h, a.group)
-    let draining = group_has_hub_workers(h, a.group)
     let made = {
         let t = view h.t
         store.run(
@@ -1258,11 +1281,8 @@ fn accept(
                 store.copy_env(t),
                 store.copy_env(claim),
                 credentials,
-                a.node,
-                store.copy_env(genesis_signature),
                 (store.copy_env(stream_plan), stream_due),
                 development,
-                draining,
             ),
             fn(mut tx, call_env) -> Result[Accepted, Refused] {
                 if let Some(
@@ -1276,7 +1296,7 @@ fn accept(
                 if let Some(_) = found.retiring {
                     return Error(Retiring)
                 }
-                if !scope_names_group(call_env.1.scope, call_env.0, found) {
+                if !scope_names_group(tx, call_env.3, call_env.1.scope, call_env.0, found)? {
                     return Error(Denied("the Order's scope does not name this group"))
                 }
                 if let Some(
@@ -1290,9 +1310,6 @@ fn accept(
                 }
                 let recorded = st(store.fetch(tx, call_env.3.assignments, call_env.0))?
                 if let Some(prior) = recorded {
-                    if prior.class_removal_owed {
-                        return Error(Retiring)
-                    }
                     if prior.place != call_env.1.place {
                         return Error(Place(prior.place))
                     }
@@ -1311,22 +1328,16 @@ fn accept(
                         return Ok(AcceptedOnly)
                     }
                 }
-                if call_env.10 {
-                    return Error(Busy(call_env.1.generation))
-                }
                 let w = st(store.fetch(tx, call_env.3.wake, call_env.0))? ?=> |_| Unknown
                 if option.is_none(recorded) {
-                    if option.is_some(found.class) {
+                    if option.is_some(found.config) {
                         let requested = match st(store.fetch(
                             tx,
                             call_env.3.place_requests,
                             call_env.0,
                         ))? {
                             Some(r) => match r.state {
-                                WantAsking(
-                                    _,
-                                ) => r.group_incarnation == found.incarnation
-                                    && r.place == call_env.1.place,
+                                WantAsking(_) => r.place == call_env.1.place,
                                 _ => false,
                             },
                             None => false,
@@ -1347,9 +1358,6 @@ fn accept(
                 assignment.group_incarnation = found.incarnation
                 if let Some(prior) = recorded {
                     assignment.journal_store = prior.journal_store
-                    if prior.group_incarnation == found.incarnation {
-                        assignment.class_seat = clone(prior.class_seat)
-                    }
                 }
                 if let Some(prior) = recorded {
                     if list.len(call_env.4) == 0u64 {
@@ -1363,46 +1371,9 @@ fn accept(
                         ))?
                     }
                 }
-                if option.is_none(assignment.class_seat) {
-                    if let (Some(class), Some(sig)) = (view found.class, view call_env.7) {
-                        let approved = st(store.fetch(tx, call_env.3.classes, class))?
-                            ?=> |_| Unknown
-                        if option.is_some(approved.ending) {
-                            return Error(Retiring)
-                        }
-                        let hub = st(store.fetch(tx, call_env.3.groups, class.hub))? ?=> |_| Unknown
-                        let scope = operator
-                            .encode_horizon_scope(HorizonClassScope(
-                            string.from(class.hub),
-                            hub.incarnation,
-                            string.from(class.param),
-                            approved.incarnation,
-                        ))
-                        if assignment.scope != scope {
-                            return Error(Denied("the Order's scope differs from the child's class"))
-                        }
-                        let captured = operator.ClassSeatBinding(
-                            place: assignment.place,
-                            catalog: call_env.6,
-                            incarnation: assignment.incarnation,
-                            generation: assignment.generation,
-                            hub: string.from(class.hub),
-                            param: string.from(class.param),
-                            child: string.from(call_env.0),
-                            group_incarnation: found.incarnation,
-                            revision: 0,
-                            delete: false,
-                        )
-                        assignment
-                            .class_seat = Some((
-                            class_seat_revision(captured, approved),
-                            clone(sig),
-                        ))
-                    }
-                }
-                let seat = option.is_none(recorded) && option.is_some(found.class)
+                let seat = option.is_none(recorded) && option.is_some(found.config)
                 let renewal = if let Some(prior) = recorded {
-                    option.is_some(found.class)
+                    option.is_some(found.config)
                         && prior.group_incarnation == found.incarnation
                         && prior.incarnation < assignment.incarnation
                         && list.len(call_env.4) == 0u64
@@ -1428,16 +1399,21 @@ fn accept(
                 }
                 if renewal
                     || !clean
-                    || call_env.9
+                    || call_env.7
                     || hard_affinity_anchor_unseated_in_tx(tx, call_env.3, found)? {
                     return Ok(AcceptedOnly)
                 }
-                if let Some(recipe) = view found.class_template {
-                    let Some(class) = view found.class else {
-                        return Error(Denied("the child has no class"))
+                if let Some(recipe) = view found.place_template {
+                    let Some(config) = view found.config else {
+                        return Error(Denied("the Place has no Places configuration"))
                     }
-                    if !class_holds(st(store.fetch(tx, call_env.3.classes, class))?, recipe) {
-                        return Error(Denied("the class no longer holds the child's template"))
+                    if !class_holds(
+                        st(store.fetch(tx, call_env.3.place_configs, config))?,
+                        recipe,
+                    ) {
+                        return Error(Denied(
+                            "the Places configuration no longer holds this Place's template",
+                        ))
                     }
                 }
                 let (marked, gen) = mark_dirty(mut tx, call_env.3, call_env.0)?
@@ -1456,9 +1432,9 @@ fn accept(
                 let queued_stream = note_start_stream_need(
                     mut tx,
                     call_env.3,
-                    call_env.8.0,
+                    call_env.6.0,
                     call_env.0,
-                    call_env.8.1,
+                    call_env.6.1,
                 )?
                 Ok(AcceptedStart(g, gen, queued_stream))
             },
@@ -1497,7 +1473,6 @@ fn accept(
             return Error(take e)
         },
     }
-    let classes = hub_launch_grants(h, a.group)?
     let req = serving_launch(
         a.group,
         g,
@@ -1509,7 +1484,6 @@ fn accept(
         None,
         None,
         take seat,
-        take classes,
     )
     list.push(mut out, take req)
     set_run(

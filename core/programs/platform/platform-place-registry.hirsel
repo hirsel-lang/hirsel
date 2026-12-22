@@ -1,0 +1,832 @@
+const PLACES_PAGE: u64 = 256
+
+const PLACES_DEPTH: u64 = 16
+
+/// Operation receipts are permanent, so each namespace holds a bounded number.
+const PLACES_OPERATIONS: u64 = 1048576
+
+const PLACE_SEED_BYTES: u64 = 65536
+
+/// One approved `Places` parameter of one root group. `generation` is that
+/// group's namespace, so a group registered again under the same name starts
+/// with configurations of its own.
+pub type PlacesId: codec + send {
+    root: String,
+    generation: u64,
+    param: String
+}
+
+/// The controller's namespace for a root, and the grant it holds there.
+pub type FleetNamespace: codec + send {
+    generation: u64,
+    grant: u64,
+    fence: u64
+}
+
+/// `birth` is the root group's own identity, the target of a `Ref` to it.
+/// `calls` numbers call grants and `withdrawals` raises the fence; neither resets.
+/// `calls_held` counts the grants that still have a row. `fleet` is the
+/// controller's approval on a Fleet host.
+pub type PlaceNamespace: codec + send {
+    fleet: Option[FleetNamespace],
+    root: launcher.Group,
+    tenant: String,
+    birth: Inline[u8, 41],
+    calls: u64,
+    calls_held: u64,
+    withdrawals: u64,
+    operations: u64,
+    revision: u64
+}
+
+pub type PlaceState: codec + key + send = PlaceLive | PlaceRetired
+
+/// `creator` is the birth that asked for this one, and `None` the namespace root.
+/// A retired record stays, so its key, charges and lineage keep one meaning.
+/// `owed` is the due retirement the Fleet controller has not recorded yet. Until
+/// it has, the birth keeps its key.
+pub type PlaceRecord: codec + send {
+    param: String,
+    key: Bytes,
+    seed_digest: Inline[u8, 32],
+    creator: Option[Inline[u8, 41]],
+    operation: Inline[u8, 16],
+    retained: u64,
+    state: PlaceState,
+    owed: Option[u64]
+}
+
+type PlacesReceipt: codec + send {
+    request: Inline[u8, 32],
+    birth: Inline[u8, 41]
+}
+
+/// What one birth has created or holds through one `Places` parameter.
+type PlaceSpend: codec + send {
+    births: u32,
+    templates: u32,
+    retained: u64
+}
+
+pub type PlaceTables {
+    namespaces: store.Table[u64, PlaceNamespace],
+    records: store.Table[operator.PlaceIdentity, PlaceRecord],
+    keys: store.Table[(u64, String, Bytes), Inline[u8, 41]],
+    receipts: store.Table[(u64, Inline[u8, 16]), PlacesReceipt],
+    spend: store.Table[(operator.PlaceIdentity, String), PlaceSpend]
+}
+
+pub type PlaceStop: send =
+    PlaceFull(kind: u8, bound: u64)
+    | PlaceConflict
+    | PlaceGone
+    | PlaceDenied
+    | PlaceUnpublished
+    | PlaceUnassigned
+    | PlaceBusy
+    | PlaceStore(Refused)
+
+type PlaceFound: send = FoundLive(Inline[u8, 41]) | FoundNone
+
+fn declare_places(mut d: store.Declare) -> Result[PlaceTables, store.Error] {
+    let namespaces: store.TableDecl[
+        u64,
+        PlaceNamespace,
+    ] = store.declare_table(mut d, "platform.place_namespaces")?
+    let records: store.TableDecl[
+        operator.PlaceIdentity,
+        PlaceRecord,
+    ] = store.declare_table(mut d, "platform.place_records")?
+    let keys: store.TableDecl[
+        (u64, String, Bytes),
+        Inline[u8, 41],
+    ] = store.declare_table(mut d, "platform.place_keys")?
+    let receipts: store.TableDecl[
+        (u64, Inline[u8, 16]),
+        PlacesReceipt,
+    ] = store.declare_table(mut d, "platform.place_receipts")?
+    let spend: store.TableDecl[
+        (operator.PlaceIdentity, String),
+        PlaceSpend,
+    ] = store.declare_table(mut d, "platform.place_spend")?
+    Ok(PlaceTables(
+        namespaces: store.finish(mut d, take namespaces)?,
+        records: store.finish(mut d, take records)?,
+        keys: store.finish(mut d, take keys)?,
+        receipts: store.finish(mut d, take receipts)?,
+        spend: store.finish(mut d, take spend)?,
+    ))
+}
+
+fn put_places_id(k: PlacesId, out: std.codec.KeySink) {
+    std.key_sink.write_string(k.root, out)
+    std.key_sink.write_u64(k.generation, out)
+    std.key_sink.write_string(k.param, out)
+}
+
+fn take_places_id(raw: Bytes, mut at: u64) -> Result[PlacesId, std.codec.DecodeError] {
+    let root = std.codec.take_key_string(raw, mut at)?
+    let generation = std.codec.take_key_u64(raw, mut at)?
+    let param = std.codec.take_key_string(raw, mut at)?
+    Ok(PlacesId(root: take root, generation, param: take param))
+}
+
+fn places_id_schema(mut s: std.codec.Schema) -> Result[(), std.codec.EncodeError] {
+    std.codec.schema_tuple(mut s, 3u64)?
+    std.codec.schema_string(mut s)
+    std.codec.schema_u64(mut s)
+    std.codec.schema_string(mut s)
+    Ok(())
+}
+
+fn places_id_key() -> std.codec.Key[PlacesId] {
+    std.codec.key_make(put_places_id, take_places_id, places_id_schema)
+}
+
+fn same_places(a: PlacesId, b: PlacesId) -> bool noalloc {
+    a.generation == b.generation && a.root == b.root && a.param == b.param
+}
+
+fn place_identity(generation: u64, birth: Inline[u8, 41]) -> operator.PlaceIdentity {
+    operator.PlaceIdentity(namespace_generation: generation, birth: birth)
+}
+
+fn named_birth(name: String) -> Option[Inline[u8, 41]] {
+    operator.birth_from(string.as_bytes(name))
+}
+
+/// Opens a namespace for a root group on its first approved `Places` line.
+fn open_namespace(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    mut g: GroupRow,
+    generation: u64,
+    birth: Inline[u8, 41],
+) -> Result[(), Refused] {
+    if g.generation != 0u64 {
+        return Ok(())
+    }
+    if generation == 0u64 || option.is_some(st(store.fetch(tx, t.places.namespaces, generation))?) {
+        return Error(Busy(0u64))
+    }
+    st(store.put(
+        mut tx,
+        t.places.namespaces,
+        generation,
+        PlaceNamespace(
+            fleet: None,
+            root: group_of(name, g.incarnation),
+            tenant: string.from(g.tenant),
+            birth,
+            calls: 0u64,
+            calls_held: 0u64,
+            withdrawals: 0u64,
+            operations: 0u64,
+            revision: 1u64,
+        ),
+    ))?
+    g.generation = generation
+    Ok(())
+}
+
+/// One fence per namespace. `tenure` is the Catalog's incarnation, which each
+/// start commits before it serves, so a restart and a withdrawal both raise it.
+fn places_fence(tenure: u64, space: PlaceNamespace) -> u64 {
+    tenure + space.withdrawals
+}
+
+fn place_config(tx: store.Tx, t: Tables, id: PlacesId) -> Result[PlacesRow, PlaceStop] {
+    match store.fetch(tx, t.place_configs, id) {
+        Ok(Some(take row)) => Ok(take row),
+        Ok(None) => Error(PlaceDenied),
+        Error(take e) => Error(PlaceStore(Store(take e))),
+    }
+}
+
+fn pst[T](take r: Result[T, store.Error]) -> Result[T, PlaceStop] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(take e) => Error(PlaceStore(Store(take e)))
+    }
+}
+
+/// The identity a Place's Store history and seat are signed under: on a Fleet
+/// host the controller's namespace, elsewhere this Catalog's own.
+fn place_signed(
+    tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    birth: Inline[u8, 41],
+) -> Result[operator.PlaceIdentity, Refused] {
+    let space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Unknown
+    Ok(
+        match space.fleet {
+            Some(approved) => place_identity(approved.generation, birth),
+            None => place_identity(generation, birth)
+        },
+    )
+}
+
+/// Whether `holder` may use `right` on the configuration `id`. Rights shrink
+/// along the births that created `holder`: none can hand on what it lacked.
+fn place_permitted(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
+    right: operator.PlaceRight,
+) -> Result[(), PlaceStop] {
+    let Some(first) = holder else {
+        return Ok(())
+    }
+    let Some(policy) = view row.delegation else {
+        return Error(PlaceDenied)
+    }
+    if !list.contains(policy.rights, right) {
+        return Error(PlaceDenied)
+    }
+    let mut at = first
+    for level in 0u64 .. order.min(int.widen(policy.depth), PLACES_DEPTH) {
+        let Some(
+            record,
+        ) = pst(store.fetch(tx, t.places.records, place_identity(id.generation, at)))? else {
+            return Error(PlaceDenied)
+        }
+        if level == 0u64 && record.state != PlaceLive {
+            return Error(PlaceGone)
+        }
+        let Some(creator) = record.creator else {
+            return Ok(())
+        }
+        let owner = PlacesId(
+            root: string.from(id.root),
+            generation: id.generation,
+            param: string.from(record.param),
+        )
+        let approved = place_config(tx, t, owner)?
+        let Some(enclosing) = view approved.delegation else {
+            return Error(PlaceDenied)
+        }
+        if !list.contains(enclosing.rights, Delegate) || !list.contains(enclosing.rights, right) {
+            return Error(PlaceDenied)
+        }
+        at = creator
+    }
+    Error(PlaceDenied)
+}
+
+type SpendEdit: codec + send {
+    births: u32,
+    templates: u32,
+    retained: u64
+}
+
+fn spend_of(
+    tx: store.Tx,
+    t: Tables,
+    at: operator.PlaceIdentity,
+    param: String,
+) -> Result[PlaceSpend, PlaceStop] {
+    Ok(
+        match pst(store.fetch(tx, t.places.spend, (at, string.from(param))))? {
+            Some(found) => found,
+            None => PlaceSpend(births: 0u32, templates: 0u32, retained: 0u64),
+        },
+    )
+}
+
+/// `place_permitted` for a caller that only needs yes or no.
+fn place_allowed(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
+    right: operator.PlaceRight,
+) -> Result[bool, Refused] {
+    match place_permitted(tx, t, id, row, holder, right) {
+        Ok(()) => Ok(true),
+        Error(PlaceStore(take why)) => Error(take why),
+        Error(_) => Ok(false)
+    }
+}
+
+/// The births that pay for work `holder` does on `param`: itself, then each
+/// creator that reached it through the same parameter. Records are permanent,
+/// so a refund finds exactly the accounts its charge used.
+fn place_payers(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+) -> Result[List[Inline[u8, 41]], PlaceStop] {
+    let mut payers: List[Inline[u8, 41]] = list.new()
+    let mut next = holder
+    while let Some(birth) = next {
+        if list.len(payers) == PLACES_DEPTH {
+            return Error(PlaceDenied)
+        }
+        list.push(mut payers, birth)
+        let record = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?
+            ?=> |_| PlaceDenied
+        next = if record.param == id.param {
+            record.creator
+        } else {
+            None
+        }
+    }
+    Ok(take payers)
+}
+
+fn charge_places(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
+    cost: SpendEdit,
+) -> Result[(), PlaceStop] {
+    let payers = place_payers(tx, t, id, holder)?
+    if list.len(payers) == 0u64 {
+        return Ok(())
+    }
+    let Some(limit) = view row.delegation else {
+        return Error(PlaceDenied)
+    }
+    let mut next: List[PlaceSpend] = list.new()
+    for birth in payers {
+        let mut used = spend_of(tx, t, place_identity(id.generation, birth), id.param)?
+        if cost.births > int.saturating_sub(limit.births, used.births) {
+            return Error(PlaceFull(kind: 0u8, bound: int.widen(limit.births)))
+        }
+        if cost.templates > int.saturating_sub(limit.templates, used.templates) {
+            return Error(PlaceFull(kind: 4u8, bound: int.widen(limit.templates)))
+        }
+        if cost.retained > int.saturating_sub(limit.retained_bytes, used.retained) {
+            return Error(PlaceFull(kind: 9u8, bound: limit.retained_bytes))
+        }
+        used.births += cost.births
+        used.templates += cost.templates
+        used.retained += cost.retained
+        list.push(mut next, used)
+    }
+    for i in 0u64 .. list.len(payers) {
+        pst(store.put(
+            mut tx,
+            t.places.spend,
+            (place_identity(id.generation, payers[i]), string.from(id.param)),
+            clone(next[i]),
+        ))?
+    }
+    Ok(())
+}
+
+fn refund_places(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    cost: SpendEdit,
+) -> Result[(), PlaceStop] {
+    for birth in place_payers(tx, t, id, holder)? {
+        let at = place_identity(id.generation, birth)
+        let mut used = spend_of(tx, t, at, id.param)?
+        if used.births < cost.births
+            || used.templates < cost.templates
+            || used.retained < cost.retained {
+            return Error(PlaceStore(Invalid("unbalanced Place charge")))
+        }
+        used.births -= cost.births
+        used.templates -= cost.templates
+        used.retained -= cost.retained
+        pst(store.put(mut tx, t.places.spend, (at, string.from(id.param)), used))?
+    }
+    Ok(())
+}
+
+fn ensure_request(
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    key: Bytes,
+    packed: bool,
+    seed_digest: Inline[u8, 32],
+    template: Option[Bytes],
+) -> Inline[u8, 32] {
+    let codec: std.codec.Codec[
+        (PlacesId, Option[Inline[u8, 41]], Bytes, bool, Inline[u8, 32], Option[Bytes]),
+    ] = std.codec.of()
+    let mut raw = b"hirsel platform Places ensure v1\x00"
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut raw,
+        (clone(id), holder, clone(key), packed, seed_digest, clone(template)),
+    ))
+    std.sha256.hash(raw)
+}
+
+/// Answers an ensure the namespace already decided: the same operation, or a
+/// live key. `FoundNone` means the caller has to assign a birth.
+fn known_place(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    key: Bytes,
+    seed_digest: Inline[u8, 32],
+    operation: Inline[u8, 16],
+    request: Inline[u8, 32],
+) -> Result[(PlaceFound, bool), PlaceStop] {
+    if let Some(receipt) = pst(store.fetch(tx, t.places.receipts, (id.generation, operation)))? {
+        if receipt.request != request {
+            return Error(PlaceConflict)
+        }
+        let record = pst(store.fetch(
+            tx,
+            t.places.records,
+            place_identity(id.generation, receipt.birth),
+        ))?
+            ?=> |_| PlaceStore(Invalid("a Place receipt without its record"))
+        if record.state != PlaceLive {
+            return Error(PlaceGone)
+        }
+        return Ok((FoundLive(receipt.birth), true))
+    }
+    let at = (id.generation, string.from(id.param), clone(key))
+    let Some(birth) = pst(store.fetch(tx, t.places.keys, at))? else {
+        return Ok((FoundNone, false))
+    }
+    let record = pst(store.fetch(tx, t.places.records, place_identity(id.generation, birth)))?
+        ?=> |_| PlaceStore(Invalid("a Place key without its record"))
+    if record.state != PlaceLive {
+        return Error(PlaceBusy)
+    }
+    if record.seed_digest != seed_digest {
+        return Error(PlaceConflict)
+    }
+    Ok((FoundLive(birth), false))
+}
+
+fn record_operation(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    operation: Inline[u8, 16],
+    request: Inline[u8, 32],
+    birth: Inline[u8, 41],
+    revised: bool,
+) -> Result[(), PlaceStop] {
+    let mut space = pst(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| PlaceDenied
+    if space.operations >= PLACES_OPERATIONS {
+        return Error(PlaceFull(kind: 12u8, bound: PLACES_OPERATIONS))
+    }
+    space.operations += 1u64
+    if revised {
+        space.revision += 1u64
+    }
+    pst(store.put(mut tx, t.places.namespaces, generation, take space))?
+    pst(store.put(
+        mut tx,
+        t.places.receipts,
+        (generation, operation),
+        PlacesReceipt(request, birth),
+    ))
+}
+
+/// Records a fresh birth with its key and every charge. The caller creates the
+/// group row in the same transaction.
+fn assign_place(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    mut row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
+    key: Bytes,
+    seed: Bytes,
+    operation: Inline[u8, 16],
+    birth: Inline[u8, 41],
+) -> Result[(), PlaceStop] {
+    if row.held >= int.widen(row.children) {
+        return Error(PlaceFull(kind: 0u8, bound: int.widen(row.children)))
+    }
+    let at = place_identity(id.generation, birth)
+    if option.is_some(pst(store.fetch(tx, t.places.records, at))?) {
+        return Error(PlaceStore(Busy(0u64)))
+    }
+    let retained = list.len(key) + list.len(seed)
+    charge_places(
+        mut tx,
+        t,
+        id,
+        row,
+        holder,
+        SpendEdit(births: 1u32, templates: 0u32, retained: retained),
+    )?
+    row.held += 1u64
+    pst(store.put(
+        mut tx,
+        t.places.records,
+        at,
+        PlaceRecord(
+            param: string.from(id.param),
+            key: clone(key),
+            seed_digest: std.sha256.hash(seed),
+            creator: holder,
+            operation,
+            retained,
+            state: PlaceLive,
+            owed: None,
+        ),
+    ))?
+    pst(store.put(mut tx, t.places.keys, (id.generation, string.from(id.param), clone(key)), birth))
+}
+
+/// Retires a live birth and returns each charge once. Its key is free again, on
+/// a Fleet host once the controller has recorded the retirement.
+/// `false` when the birth was already retired. The caller saves `row`.
+fn release_place(
+    mut tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    mut row: PlacesRow,
+    birth: Inline[u8, 41],
+) -> Result[bool, PlaceStop] {
+    let at = place_identity(id.generation, birth)
+    let mut record = pst(store.fetch(tx, t.places.records, at))? ?=> |_| PlaceGone
+    if record.state != PlaceLive {
+        return Ok(false)
+    }
+    if record.param != id.param {
+        return Error(PlaceDenied)
+    }
+    refund_places(
+        mut tx,
+        t,
+        id,
+        record.creator,
+        SpendEdit(births: 1u32, templates: 0u32, retained: record.retained),
+    )?
+    if row.held == 0u64 {
+        return Error(PlaceStore(Invalid("unbalanced Place charge")))
+    }
+    row.held -= 1u64
+    let mut space = pst(store.fetch(tx, t.places.namespaces, id.generation))? ?=> |_| PlaceDenied
+    if option.is_some(space.fleet) {
+        record.owed = Some(rst(due_push(mut tx, t, DueRetire(at)))?)
+    } else {
+        let _ = pst(store.delete(
+            mut tx,
+            t.places.keys,
+            (id.generation, string.from(id.param), clone(record.key)),
+        ))?
+    }
+    record.state = PlaceRetired
+    pst(store.put(mut tx, t.places.records, at, take record))?
+    pst(drop_place_calls(mut tx, t, birth))?
+    space.revision += 1u64
+    pst(store.put(mut tx, t.places.namespaces, id.generation, take space))?
+    Ok(true)
+}
+
+type PlaceLine: send {
+    key: Bytes,
+    birth: Inline[u8, 41]
+}
+
+/// The one key prefix a listing covers. Every prefix must hold, so that is the
+/// longest one, or `None` when it lies outside another.
+fn listing_scope(prefixes: List[Bytes]) -> Option[Bytes] {
+    let mut within = b""
+    for prefix in prefixes {
+        if list.len(prefix) > list.len(within) {
+            within = clone(prefix)
+        }
+    }
+    if within_prefixes(within, prefixes) {
+        Some(take within)
+    } else {
+        None
+    }
+}
+
+/// Live Places of one parameter in key order from one snapshot.
+fn list_places(
+    h: Host,
+    id: PlacesId,
+    prefixes: List[Bytes],
+    after: Option[Bytes],
+    limit: u64,
+) -> Result[List[PlaceLine], store.Error] waits {
+    let mut out: List[PlaceLine] = list.new()
+    let Some(within) = listing_scope(prefixes) else {
+        return Ok(take out)
+    }
+    let mut from: store.Bound[
+        (u64, String, Bytes),
+    ] = Included((id.generation, string.from(id.param), clone(within)))
+    if let Some(key) = after {
+        if list.compare_bytes(key, within) != Less {
+            from = Excluded((id.generation, string.from(id.param), clone(key)))
+        }
+    }
+    let reader = store.reader(h.db)?
+    let mut rows = store.scan(reader, store.snapshot(h.db), h.t.places.keys, take from, Unbounded)?
+    while list.len(out) < order.min(limit, PLACES_PAGE) {
+        let Some((at, birth)) = store.next(reader, mut rows)? else {
+            break
+        }
+        if at.0 != id.generation || at.1 != id.param || !list.starts_with(at.2, within) {
+            break
+        }
+        list.push(mut out, PlaceLine(key: clone(at.2), birth))
+    }
+    Ok(take out)
+}
+
+/// The live birth of `key`, or the birth `named` when the key was given to it.
+fn inspect_place(
+    h: Host,
+    id: PlacesId,
+    key: Bytes,
+    named: Option[Inline[u8, 41]],
+) -> Result[Option[(Inline[u8, 41], PlaceRecord)], store.Error] waits {
+    let reader = store.reader(h.db)?
+    let snap = store.snapshot(h.db)
+    let birth = match named {
+        Some(birth) => birth,
+        None => {
+            let at = (id.generation, string.from(id.param), clone(key))
+            let Some(birth) = store.get(reader, snap, h.t.places.keys, at)? else {
+                return Ok(None)
+            }
+            birth
+        },
+    }
+    let at = place_identity(id.generation, birth)
+    let Some(record) = store.get(reader, snap, h.t.places.records, at)? else {
+        return Ok(None)
+    }
+    if record.param != id.param || record.key != key {
+        return Ok(None)
+    }
+    Ok(Some((birth, record)))
+}
+
+/// Who sent a frame: the group the launcher stamped, its own identity, and the
+/// parameters its approved launch gave it. `holder` is `None` for a root.
+pub type PlacesCaller: codec + send {
+    group: launcher.Group,
+    root: String,
+    at: operator.PlaceIdentity,
+    holder: Option[Inline[u8, 41]],
+    bindings: List[launcher.Binding]
+}
+
+fn place_stop_status(stop: PlaceStop) -> u8 {
+    match stop {
+        PlaceGone => 3u8,
+        PlaceDenied | PlaceConflict | PlaceUnpublished => 4u8,
+        PlaceBusy | PlaceFull(..) => 10u8,
+        PlaceUnassigned | PlaceStore(_) => 5u8,
+    }
+}
+
+fn place_stop_reply(stop: PlaceStop) -> Bytes {
+    match stop {
+        PlaceFull(kind, bound) => publish_full(kind, bound),
+        PlaceConflict => place_tag(PLACE_CONFLICT),
+        PlaceGone => place_tag(PLACE_GONE),
+        PlaceDenied => place_tag(PLACE_DENIED),
+        PlaceUnpublished => place_tag(PLACE_UNPUBLISHED),
+        PlaceBusy => place_tag(PLACE_BUSY),
+        PlaceUnassigned | PlaceStore(_) => place_unavailable(),
+    }
+}
+
+/// The configuration behind the caller's `Places` parameter at `slot`.
+fn places_parameter(
+    tx: store.Tx,
+    t: Tables,
+    caller: PlacesCaller,
+    slot: u64,
+) -> Result[PlacesId, PlaceStop] {
+    if option.is_some(caller.holder) {
+        for b in caller.bindings {
+            if b.kind == Places && int.widen(b.slot) == slot && list.len(b.values) == 1u64 {
+                return Ok(PlacesId(
+                    root: string.from(caller.root),
+                    generation: caller.at.namespace_generation,
+                    param: string.from(b.values[0u64]),
+                ))
+            }
+        }
+        return Error(PlaceDenied)
+    }
+    let first = PlacesId(
+        root: string.from(caller.root),
+        generation: caller.at.namespace_generation,
+        param: "",
+    )
+    let mut rows = store.range(tx, t.place_configs, Included(first), Unbounded)
+        ?=> |e| PlaceStore(Store(take e))
+    while let Some((id, row)) = pst(store.next_in(tx, mut rows))? {
+        if id.root != caller.root || id.generation != caller.at.namespace_generation {
+            break
+        }
+        if row.open && int.widen(row.slot) == slot {
+            return Ok(id)
+        }
+    }
+    Error(PlaceDenied)
+}
+
+/// The birth behind a launcher-stamped child, or the status that refuses it.
+/// Only the accepted run of a settled group may use its authority.
+fn places_caller(h: Host, child: launcher.Child) -> Result[PlacesCaller, u8] waits {
+    let Serving(gen) = child.role else {
+        return Error(4u8)
+    }
+    let name = view child.group.name
+    let Some(row) = group_row(h, name) ?=> |_| 5u8 else {
+        return Error(3u8)
+    }
+    let Some(v) = map.get(h.vol, name) else {
+        return Error(3u8)
+    }
+    let Some(run) = view v.run else {
+        return Error(3u8)
+    }
+    if row.incarnation != child.group.incarnation || option.is_some(row.retiring) {
+        return Error(3u8)
+    }
+    if serving_ready(h, name) != Some(gen)
+        || run.gen != gen
+        || run.selected.activation != row.activation
+        || option.is_some(row.capture_gen)
+        || option.is_some(v.cut)
+        || option.is_some(v.deposed)
+        || option.is_some(row.record)
+        || option.is_some(row.recovery)
+        || list.len(row.moved) != 0u64 {
+        return Error(5u8)
+    }
+    if row.generation == 0u64 {
+        return Error(4u8)
+    }
+    let Some(seat) = view row.config else {
+        let reader = store.reader(h.db) ?=> |_| 5u8
+        let found = store.get(reader, store.snapshot(h.db), h.t.places.namespaces, row.generation)
+            ?=> |_| 5u8
+        let Some(space) = found else {
+            return Error(4u8)
+        }
+        return Ok(PlacesCaller(
+            group: clone(child.group),
+            root: string.from(name),
+            at: place_identity(row.generation, space.birth),
+            holder: None,
+            bindings: match view row.open_binding {
+                Some(b) => clone(b.called),
+                None => list.new(),
+            },
+        ))
+    }
+    let birth = named_birth(name) ?=> |_| 4u8
+    let line = places_config_row(h, seat) ?=> |_| 5u8
+    let Some(config) = view line else {
+        return Error(3u8)
+    }
+    let bindings = match (view config.code, view row.place_template) {
+        (Pinned(_), None) => match view row.place_called {
+            Some(slots) => clone(slots),
+            None => list.new(),
+        },
+        (Published(roots, _), Some(recipe)) => {
+            let Some(i) = held_template(config, recipe) else {
+                return Error(4u8)
+            }
+            let t = view config.published[i]
+            if t.assembly != row.assembly
+                || !template_allowed(t, config.asset_bytes, config.ceiling, roots) {
+                return Error(4u8)
+            }
+            clone(t.bindings)
+        },
+        _ => return Error(4u8),
+    }
+    let mut approved: List[launcher.Binding] = list.new()
+    for b in bindings {
+        if (b.kind == Places || b.kind == Ref)
+            && option.is_none(unapproved_binding(config.ceiling, [clone(b)])) {
+            list.push(mut approved, clone(b))
+        }
+    }
+    Ok(PlacesCaller(
+        group: clone(child.group),
+        root: string.from(seat.root),
+        at: place_identity(row.generation, birth),
+        holder: Some(birth),
+        bindings: take approved,
+    ))
+}

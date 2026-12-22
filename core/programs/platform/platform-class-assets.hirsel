@@ -13,16 +13,11 @@ type ChunkReceipt {
 
 type AssetStep = Beginning | Ready | Writing(ChunkReceipt) | Finishing | Finished
 
-type AssetScope {
-    issuer: Option[String],
-    designation: Bytes,
-}
-
 type ClassAssetUpload {
-    class: ClassId,
+    class: PlacesId,
     publisher: launcher.Child,
-    scope: AssetScope,
-    incarnation: u64,
+    holder: Option[Inline[u8, 41]],
+    payers: List[Inline[u8, 41]],
     revision: u64,
     handle: Bytes,
     attempt: launcher.Attempt,
@@ -195,20 +190,18 @@ fn class_manifest_generation(manifest: operator.AssetManifest) -> Result[Inline[
 
 fn asset_owner_upload(
     h: Host,
-    class: ClassId,
-    row: ClassRow,
+    class: PlacesId,
+    row: PlacesRow,
     child: launcher.Child,
-    scope: AssetScope,
+    holder: Option[Inline[u8, 41]],
     handle: Bytes,
 ) -> Option[u64] {
     for i in 0 .. list.len(h.asset_uploads) {
         let u = view h.asset_uploads[i]
         if u.handle == handle
-            && same_class(u.class, class)
+            && same_places(u.class, class)
             && launcher.same_child(u.publisher, child)
-            && u.scope.issuer == scope.issuer
-            && u.scope.designation == scope.designation
-            && u.incarnation == row.incarnation
+            && u.holder == holder
             && u.revision == row.retirement_revision
             && u.deadline > h.observed_ms {
             return Some(i)
@@ -226,15 +219,7 @@ fn upload_for_attempt(h: Host, a: launcher.Attempt) -> Option[u64] {
     None
 }
 
-fn asset_scope(f: PlaceFrame, field: PlaceField) -> AssetScope {
-    let end = match f.ask {
-        AskPublish(_) => f.claims_start - 8u64,
-        _ => f.claims_start,
-    }
-    AssetScope(issuer: clone(f.issuer), designation: digest_of(list.slice(f.raw, field.end, end)))
-}
-
-fn class_package_roots(h: Host, class: ClassId, row: ClassRow) -> List[Inline[u8, 32]] {
+fn class_package_roots(h: Host, class: PlacesId, row: PlacesRow) -> List[Inline[u8, 32]] {
     let mut roots: List[Inline[u8, 32]] = list.new()
     for template in row.published {
         for root in template.package_roots {
@@ -249,15 +234,14 @@ fn class_package_roots(h: Host, class: ClassId, row: ClassRow) -> List[Inline[u8
 
 fn append_staged_packages(
     h: Host,
-    class: ClassId,
-    row: ClassRow,
-    issuer: Option[String],
+    class: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
     mut roots: List[Inline[u8, 32]],
 ) {
     for u in h.asset_uploads {
-        if same_class(u.class, class)
-            && u.scope.issuer == issuer
-            && u.incarnation == row.incarnation
+        if same_places(u.class, class)
+            && u.holder == holder
             && u.revision == row.retirement_revision
             && u.deadline > h.observed_ms {
             if let Finished = u.step {
@@ -273,16 +257,16 @@ fn append_staged_packages(
 
 fn publication_package_roots(
     h: Host,
-    class: ClassId,
-    row: ClassRow,
-    issuer: Option[String],
+    class: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
 ) -> List[Inline[u8, 32]] {
-    if option.is_none(issuer) {
+    if option.is_none(holder) {
         return class_package_roots(h, class, row)
     }
     // Catalog roots carry no proof of ownership by this birth.
     let mut roots: List[Inline[u8, 32]] = list.new()
-    append_staged_packages(h, class, row, issuer, mut roots)
+    append_staged_packages(h, class, row, holder, mut roots)
     roots
 }
 
@@ -318,11 +302,12 @@ fn read_package_manifest(
 
 fn begin_class_assets(
     mut h: Host,
-    class: ClassId,
-    row: ClassRow,
+    class: PlacesId,
+    row: PlacesRow,
     child: launcher.Child,
     n: u64,
-    scope: AssetScope,
+    holder: Option[Inline[u8, 41]],
+    payers: List[Inline[u8, 41]],
     body: Bytes,
     mut out: List[launcher.Request],
 ) -> Result[(), Bytes] {
@@ -339,9 +324,8 @@ fn begin_class_assets(
             return Error(place_tag(10u8))
         }
         available -= u.selected.bytes
-        if same_class(u.class, class)
-            && u.scope.issuer == scope.issuer
-            && u.incarnation == row.incarnation
+        if same_places(u.class, class)
+            && u.holder == holder
             && u.revision == row.retirement_revision
             && u.deadline > h.observed_ms
             && u.selected.generation != [0u8; 32] {
@@ -366,7 +350,7 @@ fn begin_class_assets(
             map.insert(mut lengths, clone(bytebuf.view_inline(entry.root, 0, 32)), entry.len)
             list.push(mut packages, entry.root)
         }
-        let mut held = publication_package_roots(h, class, row, scope.issuer)
+        let mut held = publication_package_roots(h, class, row, holder)
         list.retain(
             mut held,
             fn(root: Inline[u8, 32]) -> bool {
@@ -382,7 +366,7 @@ fn begin_class_assets(
         if total > available {
             return Error(place_tag(10u8))
         }
-        if option.is_none(scope.issuer) {
+        if option.is_none(holder) {
             for t in row.published {
                 if t.generation != [0u8; 32] && !list.contains(held, t.generation) {
                     list.push(mut held, t.generation)
@@ -432,8 +416,8 @@ fn begin_class_assets(
         ClassAssetUpload(
             class: clone(class),
             publisher: clone(child),
-            scope: clone(scope),
-            incarnation: row.incarnation,
+            holder,
+            payers: clone(payers),
             revision: row.retirement_revision,
             handle: take handle,
             attempt,
@@ -525,78 +509,82 @@ fn put_class_chunk(
     None
 }
 
-fn class_assets_asked(
+/// Answers one step of staging release files or packages for a publication.
+fn stage_asked(
     mut h: Host,
-    class: ClassId,
-    hub: GroupRow,
+    id: PlacesId,
+    row: PlacesRow,
+    caller: PlacesCaller,
     child: launcher.Child,
     n: u64,
-    f: PlaceFrame,
-    field: PlaceField,
+    body: Bytes,
     mut out: List[launcher.Request],
-) -> Option[Bytes] waits {
-    let Ok(Some(row)) = class_catalog_row(h, class) else {
-        return Some(place_tag(PLACE_DENIED))
+) -> Result[Option[Bytes], PlaceStop] waits {
+    if !row.open || !is_published(row.code) {
+        return Error(PlaceDenied)
     }
-    let Serving(gen) = child.role else {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    if serving_ready(h, class.hub) != Some(gen)
-        || option.is_some(hub.retiring)
-        || option.is_some(hub.class)
-        || option.is_some(row.ending)
-        || !is_published(row.code)
-        || int.widen(row.slot) != f.param
-        || f.scope_count != 0u64
-        || option.is_some(f.template)
-        || option.is_some(f.partition) {
-        return Some(place_tag(PLACE_DENIED))
-    }
-    let scope = asset_scope(f, field)
-    let body = field_bytes(f.raw, field)
+    let holder = caller.holder
     if list.len(body) == 0u64 {
-        return Some(publish_text(9u8, "missing staging operation"))
+        return Ok(Some(publish_text(9u8, "missing staging operation")))
     }
     if body[0] == 0u8 || body[0] == 4u8 {
-        return match begin_class_assets(mut h, class, row, child, n, scope, body, mut out) {
-            Ok(()) => None,
-            Error(take why) => Some(take why),
+        let mut payers: List[Inline[u8, 41]] = list.new()
+        if option.is_some(holder) {
+            if list.len(body) > h.policy.manifest_bytes {
+                return Ok(Some(publish_text(9u8, "release file manifest exceeds the host limit")))
+            }
+            let total = if body[0] == 4u8 {
+                match read_package_manifest(body, h.policy.place_workspace_bytes) {
+                    Ok((_, amount)) => amount,
+                    Error(take why) => return Ok(Some(take why)),
+                }
+            } else {
+                match read_class_manifest(body, row.asset_bytes, row.ceiling.other) {
+                    Ok((_, amount)) => amount,
+                    Error(take why) => return Ok(Some(take why)),
+                }
+            }
+            payers = submission_payers(h, id, row, holder, total, false)?
+        }
+        return match begin_class_assets(mut h, id, row, child, n, holder, payers, body, mut out) {
+            Ok(()) => Ok(None),
+            Error(take why) => Ok(Some(take why)),
         }
     }
     if list.len(body) < 17u64 {
-        return Some(place_tag(PLACE_DENIED))
+        return Error(PlaceDenied)
     }
-    let Some(i) = asset_owner_upload(h, class, row, child, scope, list.slice(body, 1, 17)) else {
-        return Some(place_tag(PLACE_DENIED))
+    let Some(i) = asset_owner_upload(h, id, row, child, holder, list.slice(body, 1, 17)) else {
+        return Error(PlaceDenied)
     }
     match body[0] {
         1u8 if list.len(body)
-            == 25u64 => Some(asset_page(h.asset_uploads[i], list.word_le(body, 17))),
-        2u8 => put_class_chunk(mut h.asset_uploads[i], n, body, mut out),
+            == 25u64 => Ok(Some(asset_page(h.asset_uploads[i], list.word_le(body, 17)))),
+        2u8 => Ok(put_class_chunk(mut h.asset_uploads[i], n, body, mut out)),
         3u8 | 5u8 if list.len(body) == 17u64 => {
             let packages = list.len(h.asset_uploads[i].packages) != 0u64
             if (body[0] == 5u8) != packages {
-                return Some(place_tag(PLACE_DENIED))
+                return Error(PlaceDenied)
             }
             match clone(h.asset_uploads[i].step) {
-                Finished => Some(
+                Finished => Ok(Some(
                     if packages {
                         place_tag(PLACE_OK)
                     } else {
                         asset_handle_reply(h.asset_uploads[i].handle)
                     },
-                ),
+                )),
                 Ready if h.asset_uploads[i].index == list.len(h.asset_uploads[i].needed) => {
                     let attempt = h.asset_uploads[i].attempt
                     h.asset_uploads[i].step = Finishing
                     h.asset_uploads[i].caller = Some(n)
                     list.push(mut out, StageAssetsEnd(attempt))
-                    None
+                    Ok(None)
                 },
-                _ => Some(publish_text(9u8, "asset upload is incomplete")),
+                _ => Ok(Some(publish_text(9u8, "asset upload is incomplete"))),
             }
         },
-        _ => Some(publish_text(9u8, "invalid staging operation")),
+        _ => Ok(Some(publish_text(9u8, "invalid staging operation"))),
     }
 }
 
@@ -643,22 +631,18 @@ fn class_assets_event(
     }
     let valid = {
         let u = view h.asset_uploads[i]
-        let publisher_serves = match (view u.publisher.role, group_row(h, u.class.hub)) {
-            (
-                Serving(gen),
-                Ok(Some(hub)),
-            ) => serving_ready(h, u.class.hub) == Some(gen)
-                && hub.incarnation == u.publisher.group.incarnation
-                && option.is_none(hub.retiring),
-            _ => false,
+        let publisher_serves = match places_caller(h, u.publisher) {
+            Ok(
+                caller,
+            ) => caller.holder == u.holder && caller.at.namespace_generation == u.class.generation,
+            Error(_) => false,
         }
-        match class_catalog_row(h, u.class) {
+        match places_config_row(h, u.class) {
             Ok(
                 Some(row),
             ) => publisher_serves
-                && row.incarnation == u.incarnation
                 && row.retirement_revision == u.revision
-                && option.is_none(row.ending)
+                && row.open
                 && u.deadline > h.observed_ms,
             _ => false,
         }

@@ -1,9 +1,10 @@
 pub opaque type Tables {
     name_generations: store.Table[String, u64],
     groups: store.Table[String, GroupRow],
-    class_children: store.Index[ClassId, String, GroupRow, ()],
+    config_places: store.Index[PlacesId, String, GroupRow, ()],
     routed_groups: store.Index[u8, String, GroupRow, ()],
     fork_jobs: store.Table[String, ForkJob],
+    fork_results: store.Table[operator.PlaceIdentity, ForkResult],
     cut_resolves: store.Table[Bytes, CutResolve],
     fork_cleanup: store.Table[Bytes, ForkCleanup],
     directory_forks: store.Table[Bytes, DirectoryFork],
@@ -38,7 +39,7 @@ pub opaque type Tables {
     install_members: store.Table[String, Bytes],
     attachments: store.Table[Bytes, HubBinding],
     publications: store.Table[Bytes, PublicationReceipt],
-    pending_publications: store.Table[ClassId, Bytes],
+    pending_publications: store.Table[PlacesId, Bytes],
     revoked_sites: store.Table[Bytes, bool],
     app_pairings: store.Table[Bytes, AppPairing],
     app_requests: store.Table[Bytes, AppRequest],
@@ -71,11 +72,10 @@ pub opaque type Tables {
     stream_grants: store.Table[operator.StreamEntry, StreamGrantRow],
     unrestricted_stream_roots: Option[store.Table[String, u8]],
     reservations: store.Table[String, ReservationRow],
-    class_names: store.Table[ClassId, u64],
-    classes: store.Table[ClassId, ClassRow],
-    child_repairs: store.Table[String, ChildRepair],
-    class_tags: store.Table[Bytes, ClassId],
-    class_fences: store.Table[Bytes, Bytes],
+    places: PlaceTables,
+    place_configs: store.Table[PlacesId, PlacesRow],
+    calls: CallTables,
+    place_repairs: store.Table[String, ChildRepair],
     catalog_instance: store.Cell[Bytes],
     horizon_policies: store.Table[Bytes, List[store.horizon.SignedHorizonPolicy]],
 }
@@ -92,17 +92,19 @@ fn declared[K, V](
 
 // Equal index keys retain primary-name order in the routing table.
 fn routed_group(_name: String, row: GroupRow) -> Result[List[u8], Capacity] {
-    if option.is_none(row.class) && option.is_none(row.retiring) && list.len(row.assembly) != 0u64 {
+    if option.is_none(row.config)
+        && option.is_none(row.retiring)
+        && list.len(row.assembly) != 0u64 {
         Ok([0u8])
     } else {
         Ok(list.new())
     }
 }
 
-fn class_child(_name: String, row: GroupRow) -> Result[List[ClassId], Capacity] {
-    if let Some(class) = view row.class {
+fn config_place(_name: String, row: GroupRow) -> Result[List[PlacesId], Capacity] {
+    if let Some(id) = view row.config {
         if option.is_none(row.retiring) {
-            return Ok([clone(class)])
+            return Ok([clone(id)])
         }
     }
     Ok(list.new())
@@ -117,10 +119,7 @@ pub fn open(
     let events = reserve_events(first)?
     let mut db = take opened
     let mut d = st(store.declare_migrate(mut db))?
-    let t = match declare_tables(mut d, store.snapshot(db)) {
-        Ok(take tables) => take tables,
-        Error(take e) => return Error(declaration_refused(d, take e)),
-    }
+    let t = declare_catalog(mut d, db)?
     if let Error(take e) = store.refuse_undeclared(mut d) {
         return Error(declaration_refused(d, take e))
     }
@@ -143,10 +142,141 @@ fn declaration_refused(d: store.Declare, take e: store.Error) -> Refused {
     Invalid(take text)
 }
 
-pub fn declare_tables(
-    mut d: store.Declare,
-    before: store.Snapshot,
-) -> Result[Tables, store.Error] waits {
+/// The tables this release replaced. Their rows bound Places to a Hub's class
+/// and mean nothing here, so a Catalog that still holds one does not open.
+fn replaced_tables() -> List[String] {
+    [
+        "platform.class_names",
+        "platform.classes",
+        "platform.child_repairs",
+        "platform.class_tags",
+        "platform.class_fences",
+        "platform.attachments",
+        "platform.pending_publications",
+        "platform.fork_jobs",
+        "platform.cut_resolves",
+        "platform.directory_forks",
+        "platform.bucket_fork_sources",
+        "platform.bucket_founders",
+    ]
+}
+
+// `platform.groups` as the replaced tables' release stored it. Only `class` is read.
+type ClassedGroup: codec was platform.GroupRow {
+    removed tenant: String,
+    removed author: Author,
+    removed listen: String,
+    removed fronts: List[operator.Front],
+    removed memory: Option[u64],
+    removed assembly: Bytes,
+    removed assets: Option[Bytes],
+    removed activation: u64,
+    removed retained: List[Bytes],
+    removed recovery: Option[Recovery],
+    removed store_id: Option[(u64, u64)],
+    removed store_claim: Option[RecordedClaim],
+    removed moved: Bytes,
+    removed incarnation: u64,
+    removed retiring: Option[Disposition],
+    removed args: List[String],
+    removed capture_gen: Option[u64],
+    removed record: Option[operator.Record],
+    removed packages: List[Bytes],
+    removed source: Option[Bytes],
+    class: Option[ClassedId],
+    removed class_key: Bytes,
+    removed class_seed: Bytes,
+    removed class_template: Option[Bytes],
+    removed birth_receipt: Option[Bytes],
+    removed class_root_limit: u64,
+    removed class_has_seed: bool,
+    removed room: Option[runner.ResolvedRoom],
+    removed class_binding: Bytes,
+    removed class_n_place: u64,
+    removed open_binding: Option[Binding],
+    removed desired: Bytes,
+    removed recipe: Bytes,
+    removed desired_digest: Bytes,
+    removed class_called: Option[List[launcher.Binding]],
+    removed affinity: Option[operator.GroupAffinity],
+    removed net_allowances: Option[operator.NetAllowances],
+    removed core_allowances: Option[operator.CoreAllowances],
+    removed readers: Option[operator.Readers],
+    removed asset_manifest: Option[operator.AssetManifest],
+    removed retained_assets: Option[Bytes],
+    removed stream_listen: String,
+    removed retained_asset_manifest: Option[operator.AssetManifest],
+    removed retained_activation: Option[u64],
+    removed issuer: Option[String],
+    removed grant_revision: u64,
+    removed reservation: Option[GrantReservation],
+    removed accounts: Option[List[GrantUse]],
+}
+
+/// Declares the Catalog in `db`. Refuses with nothing staged while a replaced
+/// table or a group row, retiring ones included, still holds a class.
+pub fn declare_catalog(mut d: store.Declare, db: store.Db) -> Result[Tables, Refused] waits {
+    let before = store.snapshot(db)
+    st(expect_tables(before))?
+    let former = replaced_tables()
+    let mut replaced = false
+    for name in former {
+        replaced = replaced || st(store.has_table(before, name))?
+    }
+    if replaced {
+        let classed = classed_groups(db, before)?
+        let kept = store.former_empty(mut d, former)
+        if classed != 0u64 || result.is_err(kept) {
+            let mut text = match take kept {
+                Ok(()) => string.new(),
+                Error(take e) => match declaration_refused(d, take e) {
+                    Invalid(take lines) => take lines,
+                    take other => return Error(take other),
+                },
+            }
+            if classed != 0u64 {
+                if text != "" {
+                    string.push(mut text, "\n")
+                }
+                string.push(
+                    mut text, "platform.groups holds \(classed) rows of a Place class, which this release cannot open",
+                )
+            }
+            return Error(Invalid(take text))
+        }
+    }
+    match declare_tables(mut d, before) {
+        Ok(take tables) => Ok(take tables),
+        Error(take e) => Error(declaration_refused(d, take e)),
+    }
+}
+
+fn classed_groups(db: store.Db, before: store.Snapshot) -> Result[u64, Refused] waits {
+    if !st(store.has_table(before, "platform.groups"))? {
+        return Ok(0u64)
+    }
+    let reader = st(store.reader(db))?
+    let mut rows: store.Rows[
+        String,
+        ClassedGroup,
+    ] = st(store.snapshot_rows(
+        reader,
+        before,
+        "platform.groups",
+        std.codec.key_string(),
+        std.codec.of(),
+    ))?
+    let mut classed = 0u64
+    while let Some((_, row)) = st(store.next(reader, mut rows))? {
+        if option.is_some(row.class) {
+            classed += 1u64
+        }
+    }
+    Ok(classed)
+}
+
+/// Refuses a Catalog older than the tables this release expects.
+fn expect_tables(before: store.Snapshot) -> Result[(), store.Error] waits {
     if store.version(before) != 0 && store.has_table(before, "platform.meta")? {
         for name in [
             "platform.origin_receipts",
@@ -163,6 +293,13 @@ pub fn declare_tables(
             }
         }
     }
+    Ok(())
+}
+
+fn declare_tables(
+    mut d: store.Declare,
+    before: store.Snapshot,
+) -> Result[Tables, store.Error] waits {
     let unrestricted = Some(
         declared(
             mut d,
@@ -192,24 +329,35 @@ pub fn declare_tables(
         routed_group,
         std.codec.key_u8(),
     )?
-    let class_children = store.index(
+    let config_places = store.index(
         mut d,
         mut group_table,
-        "class_children",
+        "config_places",
         Many,
-        class_child,
-        class_id_key(),
+        config_place,
+        places_id_key(),
     )?
     let groups = store.finish(mut d, take group_table)?
     Ok(Tables(
         name_generations: take name_generations,
         groups: take groups,
         routed_groups: take routed_groups,
-        class_children: take class_children,
-        fork_jobs: declared(mut d, "platform.fork_jobs", std.codec.key_string(), std.codec.of())?,
+        config_places: take config_places,
+        fork_jobs: declared(
+            mut d,
+            "platform.place_fork_jobs",
+            std.codec.key_string(),
+            std.codec.of(),
+        )?,
+        fork_results: declared(
+            mut d,
+            "platform.place_fork_results",
+            std.codec.key_of(),
+            std.codec.of(),
+        )?,
         cut_resolves: declared(
             mut d,
-            "platform.cut_resolves",
+            "platform.place_cut_resolves",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
@@ -221,7 +369,7 @@ pub fn declare_tables(
         )?,
         directory_forks: declared(
             mut d,
-            "platform.directory_forks",
+            "platform.place_directory_forks",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
@@ -239,13 +387,13 @@ pub fn declare_tables(
         )?,
         bucket_fork_sources: declared(
             mut d,
-            "platform.bucket_fork_sources",
+            "platform.place_bucket_sources",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
         bucket_founders: declared(
             mut d,
-            "platform.bucket_founders",
+            "platform.place_bucket_founders",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
@@ -379,7 +527,7 @@ pub fn declare_tables(
         )?,
         attachments: declared(
             mut d,
-            "platform.attachments",
+            "platform.place_attachments",
             std.codec.key_bytes(),
             std.codec.of(),
         )?,
@@ -397,8 +545,8 @@ pub fn declare_tables(
         )?,
         pending_publications: declared(
             mut d,
-            "platform.pending_publications",
-            class_id_key(),
+            "platform.place_publications",
+            places_id_key(),
             std.codec.of_bytes(),
         )?,
         install_children: declared(
@@ -497,20 +645,14 @@ pub fn declare_tables(
             std.codec.key_string(),
             std.codec.of(),
         )?,
-        class_names: declared(mut d, "platform.class_names", class_id_key(), std.codec.of_u64())?,
-        child_repairs: declared(
+        places: declare_places(mut d)?,
+        place_configs: declared(mut d, "platform.place_configs", places_id_key(), std.codec.of())?,
+        calls: declare_calls(mut d)?,
+        place_repairs: declared(
             mut d,
-            "platform.child_repairs",
+            "platform.place_repairs",
             std.codec.key_string(),
             std.codec.of(),
-        )?,
-        classes: declared(mut d, "platform.classes", class_id_key(), std.codec.of())?,
-        class_tags: declared(mut d, "platform.class_tags", std.codec.key_bytes(), std.codec.of())?,
-        class_fences: declared(
-            mut d,
-            "platform.class_fences",
-            std.codec.key_bytes(),
-            std.codec.of_bytes(),
         )?,
         catalog_instance: store.declare_cell(
             mut d,
@@ -675,10 +817,9 @@ fn open_reserved(
         parked_bytes: map.new(),
         bucket_log: bucket_log("hirsel platform"),
         catalog_instance: list.new(),
-        sought_lookups: map.new(),
-        lookup_asks: 0u64,
-        class_count_waits: map.new(),
-        calls: empty_hub_calls(),
+        withdrawals: map.new(),
+        calls: empty_host_calls(),
+        fleet_places: no_fleet_places(),
         front_relays: map.new(),
         next_site: 0u64,
         endpoint_checks: map.new(),

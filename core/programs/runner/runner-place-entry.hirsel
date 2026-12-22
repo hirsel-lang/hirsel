@@ -1,0 +1,214 @@
+pub type PlaceEntryBinding: codec + key + shareable + send was runner.HubEntryBinding {
+    name: String,
+    key: Bytes,
+    args: Bytes,
+    result: Bytes,
+    bytes_max: u64,
+    steps: u64,
+    reply_max: u64,
+}
+
+type PlaceWorker[G: send]: send {
+    check: CheckedArgument,
+    start: own[send] fn(Sender[MintRequest[(), G]]) -> EntryJob,
+}
+
+pub fn place_entry_name(name: String) -> bool noalloc {
+    let b = string.as_bytes(name)
+    if list.len(b) == 0u64 || list.len(b) > 64u64 || b[0] < b'a' || b[0] > b'z' {
+        return false
+    }
+    for ch in b {
+        if !(ch >= b'a' && ch <= b'z' || int.is_ascii_digit(ch) || ch == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn valid_place_entry(entry: PlaceEntryBinding) -> bool {
+    let size = list.len(entry.key)
+    if !place_entry_name(entry.name)
+        || size <= 17u64
+        || entry.key[size - 1u64] != 0u8
+        || entry.bytes_max == 0u64
+        || entry.steps == 0u64
+        || entry.reply_max > 65536u64 {
+        return false
+    }
+    let af: u64 = list.word_le(entry.key, size - 17u64)
+    let rf: u64 = list.word_le(entry.key, size - 9u64)
+    af == std.codec.fingerprint_of(entry.args) && rf == std.codec.fingerprint_of(entry.result)
+}
+
+// A Place's birth: `c`, then 40 bytes of lower-case base32.
+pub fn birth_name(name: String) -> bool noalloc {
+    birth_label(string.as_bytes(name))
+}
+
+fn birth_label(raw: Bytes) -> bool noalloc {
+    if list.len(raw) != 41u64 || raw[0] != b'c' {
+        return false
+    }
+    for i in 1u64 .. 41u64 {
+        let b = raw[i]
+        if !((b >= b'a' && b <= b'z') || (b >= b'2' && b <= b'7')) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn place_reach_base(place: String, origin: String) -> String {
+    if let Some((scheme, suffix)) = string.split_once(origin, "://*.") {
+        return "\(scheme)://\(place).\(suffix)/hirsel"
+    }
+    "\(origin)/place/\(place)/hirsel"
+}
+
+// A PlaceKey is a codec value. Runner builds one only from the birth its launcher or Catalog
+// stamped on the call; it carries no grant.
+fn stamped_place_key(birth: String) -> Result[places.PlaceKey, places.CallError] {
+    if !birth_name(birth) {
+        return Error(Denied)
+    }
+    let mut raw: Bytes = list.with_capacity(4u64 + string.byte_len(birth))
+    std.codec.put_string(mut raw, birth) ?=> |_| Failed
+    Ok(std.codec.decode((std.codec.of() : std.codec.Codec[places.PlaceKey]), raw) ?=> |_| Failed)
+}
+
+fn place_tag_reply(tag: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(1u64)
+    list.push(mut out, tag)
+    take out
+}
+
+fn place_full_reply(kind: u8, n: u64) -> Bytes {
+    let mut out = place_tag_reply(1u8)
+    list.push(mut out, kind)
+    list.put_word_le(mut out, n)
+    take out
+}
+
+fn call_error_byte(error: places.CallError) -> u8 noalloc {
+    match error {
+        Denied => 4u8,
+        Gone => 3u8,
+        Busy => 10u8,
+        Deadline => 20u8,
+        TooLarge => 21u8,
+        Malformed => 22u8,
+        Unavailable => 5u8,
+        Failed => 23u8,
+        InDoubt => 24u8,
+    }
+}
+
+pub fn front_consult_entry(entry: PlaceEntryBinding) -> bool {
+    let request: std.codec.Codec[FrontConsult] = std.codec.of()
+    let reply: std.codec.Codec[WireDecision] = std.codec.of()
+    let mut args: Bytes = list.new()
+    let mut answer: Bytes = list.new()
+    if let Error(_) = std.codec.schema(request, mut args) {
+        return false
+    }
+    if let Error(_) = std.codec.schema(reply, mut answer) {
+        return false
+    }
+    entry.args == args && entry.result == answer
+}
+
+fn host_definition[G: send, H: shareable + inert + send, A: codec, R: codec](
+    r: Registry[G, H],
+    name: String,
+    identity: View[Bytes],
+    revision: Option[View[Bytes]],
+    ca: std.codec.Codec[A],
+    cr: std.codec.Codec[R],
+    n: u64,
+    s: u64,
+) -> Result[HostExport, RegisterError] {
+    if !place_entry_name(name) || n == 0u64 || s == 0u64 {
+        return Error(Bounds)
+    }
+    let (take key, take export) = described(identity, revision, Granted, ca, cr) ?=> |_| Bounds
+    if map.contains(r.t.by_key, key) {
+        return Error(AlreadyRegistered(take key))
+    }
+    for existing in r.t.host_entries {
+        if existing.entry.name == name || existing.entry.key == key {
+            return Error(AlreadyRegistered(take key))
+        }
+    }
+    let Exported(described: take d, revision: take revision, ..) = take export
+    let Described(args: take args, result: take answer_schema, ..) = take d
+    Ok(HostExport(
+        entry: PlaceEntryBinding(
+            name: string.from(name),
+            key: take key,
+            args: take args,
+            result: take answer_schema,
+            bytes_max: n,
+            steps: s,
+            reply_max: std.order.min(r.reply_max, 65536u64),
+        ),
+        revision: take revision,
+    ))
+}
+
+fn encode_host_reply[R: codec](
+    cr: std.codec.Codec[R],
+    value: R,
+    bound: u64,
+) -> Result[Bytes, places.CallError] {
+    let width = std.codec.encoded_len(cr, value) ?=> |_| Failed
+    if width > bound {
+        return Error(Failed)
+    }
+    let mut answer: Bytes = list.with_capacity(width)
+    std.codec.encode_bounded(cr, mut answer, value, width) ?=> |_| Failed
+    Ok(take answer)
+}
+
+/// Export `f` to other Places under `name`. A caller holds a `places.Ref` to this Place and
+/// entry; `f` receives the caller's own `PlaceKey`, which the launcher stamps.
+pub fn place_entry[G: send, H: shareable + inert + send, A: codec, R: codec](
+    mut r: Registry[G, H],
+    name: String,
+    f: StaticFn[fn(G, places.PlaceKey, take A) -> Result[R, Capacity] waits],
+    n: u64,
+    s: u64,
+) -> Result[(), RegisterError] {
+    let ca: std.codec.Codec[A] = std.codec.of()
+    let cr: std.codec.Codec[R] = std.codec.of()
+    let export = host_definition(r, name, code.identity(f), code.revision(f), ca, cr, n, s)?
+    let bound = export.entry.reply_max
+    let make = fn(to: Sender[MintRequest[(), G]]) -> EntryJob {
+        let named = channel.sender(to)
+        let run: own[send] fn(
+            take CallAttempt,
+        ) -> Result[
+            Bytes,
+            places.CallError,
+        ] waits = fn(take attempt: CallAttempt) -> Result[Bytes, places.CallError] waits {
+            let argument = std.codec.decode(ca, attempt.arg) ?=> |_| Malformed
+            let grant = mint_place_call(named, attempt.control)?
+            // The Head's final check after the mint is the effect boundary.
+            let caller = confirm_place_call(attempt.control, true)?
+            let body = code.callable(f)
+            let value = body(grant, caller, take argument) ?=> |_| Failed
+            encode_host_reply(cr, value, bound)
+        }
+        EntryJob(bytes_max: n, steps: s, run: take run)
+    }
+    // Workers stay index-aligned with host_entries.
+    let mut definition = Some(take export)
+    list.push(mut r.place_workers, PlaceWorker(check: checked_argument(ca, n, s), start: take make))
+    edit_template(
+        mut r,
+        scoped fn(mut t: Template[G]) {
+            list.push(mut t.host_entries, option.unwrap(replace(mut definition, None)))
+        },
+    )
+    Ok(())
+}

@@ -1,0 +1,160 @@
+// Forking a Place. The Catalog accepts a fork by assigning its birth, then
+// founds, verifies and seats its Store itself.
+
+/// What a fork was accepted under. `signed` is the namespace generation its
+/// Store history is signed with; `revision` ends when its configuration closes.
+type ForkGrant: codec + send {
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    template: Option[Bytes],
+    revision: u64,
+    tenant: String,
+    room: runner.ResolvedRoom,
+    signed: u64
+}
+
+type ForkIntent: codec + send {
+    operation: Inline[u8, 16],
+    expected_source: String,
+    parent_key: Bytes,
+    at: places.ForkAt,
+    source: Option[String],
+    attempt: Inline[u8, 16]
+}
+
+type ForkHandoff: codec + send {
+    grant: ForkGrant,
+    destination: String,
+    key: Bytes,
+    seed: Bytes,
+    intent: ForkIntent
+}
+
+type ForkSeen: codec + send = SeenParent(u64) | SeenPin(u64)
+
+/// A verified fork, ready to be seated.
+type ForkSeat: codec + send {
+    launch: RestoredLaunch,
+    cut: places.CutId,
+    receipt: Inline[u8, 32]
+}
+
+/// How an accepted fork ended. A seated one names the cut it came from.
+type ForkResult: codec + send = ForkSeated(places.CutId) | ForkEnded(Bytes)
+
+type ForkJob: codec + send {
+    handoff: ForkHandoff,
+    source: Option[(u64, store.StoreId)],
+    incarnation: u64,
+    capture_limit: u64,
+    capture_bytes: u64,
+    reseal_bytes: u64
+}
+
+type AskedFork: codec + send {
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+    key: Bytes,
+    seed: Bytes,
+    from: ForkAsk,
+    birth: Inline[u8, 41],
+    assigned: bool
+}
+
+fn cut_scope(grant: ForkGrant, parent_key: Bytes, expected_source: String) -> Inline[u8, 32] {
+    let mut raw = b"hirsel platform cut scope v1\x00"
+    list.append(
+        mut raw,
+        plan_bytes((
+            grant.signed,
+            string.from(grant.id.param),
+            grant.holder,
+            clone(grant.room),
+            clone(parent_key),
+            string.from(expected_source),
+        )),
+    )
+    std.sha256.hash(raw)
+}
+
+fn fork_request(ask: AskedFork) -> Inline[u8, 32] {
+    let mut raw = b"hirsel platform Places fork v1\x00"
+    list.append(
+        mut raw,
+        plan_bytes((
+            clone(ask.id),
+            ask.holder,
+            clone(ask.key),
+            std.sha256.hash(ask.seed),
+            clone(ask.from),
+        )),
+    )
+    std.sha256.hash(raw)
+}
+
+fn stopped[T](take r: Result[T, PlaceStop]) -> Result[T, Refused] {
+    match take r {
+        Ok(take v) => Ok(take v),
+        Error(PlaceStore(take why)) => Error(take why),
+        Error(_) => Error(Invalid("an accepted fork lost its Place record"))
+    }
+}
+
+/// The configuration a fork was accepted under, `None` once anything that
+/// approved it is gone.
+fn fork_approval(tx: store.Tx, t: Tables, grant: ForkGrant) -> Result[Option[PlacesRow], Refused] {
+    let Some(line) = st(store.fetch(tx, t.place_configs, grant.id))? else {
+        return Ok(None)
+    }
+    let Some(root) = st(store.fetch(tx, t.groups, grant.id.root))? else {
+        return Ok(None)
+    }
+    if !line.open
+        || line.retirement_revision != grant.revision
+        || line.fork != Some(true)
+        || root.generation != grant.id.generation
+        || root.tenant != grant.tenant
+        || option.is_some(root.retiring) {
+        return Ok(None)
+    }
+    match place_permitted(tx, t, grant.id, line, grant.holder, Fork) {
+        Ok(()) => Ok(Some(line)),
+        Error(PlaceStore(take why)) => Error(take why),
+        Error(_) => Ok(None)
+    }
+}
+
+fn fork_still_approved(tx: store.Tx, t: Tables, job: ForkJob) -> Result[bool, Refused] {
+    Ok(option.is_some(fork_approval(tx, t, job.handoff.grant)?))
+}
+
+fn approved_fork_line(h: Host, grant: ForkGrant) -> Result[PlacesRow, Refused] waits {
+    let found = stopped(place_look(
+        h,
+        scoped fn(tx: store.Tx, t: Tables) -> Result[Option[PlacesRow], PlaceStop] {
+            Ok(fork_approval(tx, t, grant) ?=> |e| PlaceStore(take e))
+        },
+    ))?
+    Ok(found ?=> |_| Retiring)
+}
+
+/// Ends an accepted fork before it is seated and refunds everything it held.
+/// Its operation answers `reply` from now on.
+fn end_fork(mut tx: store.Tx, t: Tables, place: String, reply: Bytes) -> Result[(), Refused] {
+    let Some(job) = st(store.fetch(tx, t.fork_jobs, place))? else {
+        return Ok(())
+    }
+    let id = view job.handoff.grant.id
+    let birth = named_birth(place) ?=> |_| Invalid("a fork without a birth")
+    release_queued_fork(mut tx, t, place)?
+    let mut line = st(store.fetch(tx, t.place_configs, id))? ?=> |_| Retiring
+    let _ = stopped(release_place(mut tx, t, id, mut line, birth))?
+    drop_partition(mut line, Some(clone(job.handoff.grant.room)))
+    settle_config(mut tx, t, id, take line)?
+    st(store.put(
+        mut tx,
+        t.fork_results,
+        place_identity(id.generation, birth),
+        ForkEnded(clone(reply)),
+    ))
+}

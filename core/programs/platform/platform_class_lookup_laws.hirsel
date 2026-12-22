@@ -1,270 +1,3 @@
-fn asked_lookup(r: Rig, from: u64, hub: launcher.Child, place: String) -> Option[(u64, Bytes)] {
-    let mut lookup: Option[(u64, Bytes)] = None
-    for i in from .. list.len(r.asked) {
-        if let Command(to, HostChild(k, ask, inst)) = r.asked[i] {
-            if launcher.same_child(to, hub) && k == place {
-                lookup = Some((ask, clone(inst)))
-            }
-        }
-    }
-    take lookup
-}
-
-fn found_since(r: Rig, from: u64, place: String) -> Option[launcher.Finding] {
-    let mut found: Option[launcher.Finding] = None
-    for i in from .. list.len(r.asked) {
-        if let PlaceFound(k, f) = r.asked[i] {
-            if k == place {
-                found = Some(clone(f))
-            }
-        }
-    }
-    take found
-}
-
-fn lookup_rig(c: Clock, rnd: Random) -> (Rig, store.Db, launcher.Child) waits {
-    let mut r = class_rig(c, rnd, 3u32)
-    let mut hub_db = hub_registry_db(c, rnd, fixed_test_secret())
-    op_wake(mut r, "hub")
-    answer_opened(mut r, "hub", 1u64)
-    let hub = last(r, "hub")
-    let RegistryCreated(
-        _,
-    ) = result
-        .unwrap(runner.place_registry_ensure(
-        mut hub_db,
-        hub_class(r, repos_tag(), 3u32),
-        b"r-1",
-        b"seed-a",
-        None,
-        256u64,
-        65536u64,
-    )) else {
-        fail("the Hub did not create r-1")
-    }
-    (take r, take hub_db, hub)
-}
-
-@test
-fn unavailable_lookup_is_retryable_not_unregistered(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    let (take rig_made, take db_made, hub) = lookup_rig(c, rnd)
-    let mut r = take rig_made
-    let mut hub_db = take db_made
-    let from = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#6: the arrival started no lookup")
-    let Some((ask, _)) = asked_lookup(r, from, hub, PLACE_R1) else {
-        fail("#6: the arrival asked the Hub nothing")
-    }
-    let failed_from = list.len(r.asked)
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, ask, ChildUnavailable))])
-    expect(
-        found_unwakeable(found_since(r, failed_from, PLACE_R1)) && !has_group(r, PLACE_R1),
-        "#6: an unanswered lookup must be retryable, not an unregistered key",
-    )
-    let again = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#6: the next arrival was not taken")
-    let Some((retry, inst)) = asked_lookup(r, again, hub, PLACE_R1) else {
-        fail("#6: the next arrival did not ask the Hub again")
-    }
-    let child_reply = result.unwrap(runner.place_registry_host_child(mut hub_db, PLACE_R1, inst))
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, retry, take child_reply))])
-    expect(has_group(r, PLACE_R1), "#6: the retried lookup did not fill the child")
-    Ok(())
-}
-
-@test
-fn lost_lookup_reply_is_retried_once(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    let (take rig_made, take db_made, hub) = lookup_rig(c, rnd)
-    let mut r = take rig_made
-    let mut hub_db = take db_made
-    expect(option.is_none(r.h.wake_trace), "wake tracing enabled by default")
-    trace_wakes(mut r.h, c)
-    let from = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#5: the arrival started no lookup")
-    let Some((lost, inst)) = asked_lookup(r, from, hub, PLACE_R1) else {
-        fail("#5: the arrival asked the Hub nothing")
-    }
-    let lost_reply = result.unwrap(runner.place_registry_host_child(mut hub_db, PLACE_R1, inst))
-    let ChildLive(runner.ChildFill(handed: First, ..)) = view lost_reply else {
-        fail("#5: the Hub did not record the first handoff")
-    }
-    let expired_from = list.len(r.asked)
-    expect(
-        timers(r.h).mono_ns == Some(r.now.mono_ns + LOOKUP_ANSWER_NS),
-        "#5: the unanswered attempt set no timer",
-    )
-    at_mono(mut r, r.now.mono_ns + LOOKUP_ANSWER_NS)
-    expect(
-        found_unwakeable(found_since(r, expired_from, PLACE_R1)) && !has_group(r, PLACE_R1),
-        "#5: the unanswered attempt did not release its arrival as retryable",
-    )
-    let issued = r.now.mono_ns
-    let again = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#5: the next arrival was not taken")
-    let Some((retry, inst_again)) = asked_lookup(r, again, hub, PLACE_R1) else {
-        fail("#5: the next arrival did not ask the Hub again")
-    }
-    expect(retry != lost, "#5: the retry reused the abandoned attempt")
-    let retry_reply = result
-        .unwrap(runner.place_registry_host_child(mut hub_db, PLACE_R1, inst_again))
-    let ChildLive(runner.ChildFill(handed: Same, ..)) = view retry_reply else {
-        fail("#5: the retried lookup did not answer Same")
-    }
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, retry, take retry_reply))])
-    expect(
-        has_group(r, PLACE_R1) && launches(r, PLACE_R1) == 1u64,
-        "#5: the retried lookup did not start the child once",
-    )
-    answer_opened(mut r, PLACE_R1, 1u64)
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, lost, take lost_reply))])
-    expect(
-        launches(r, PLACE_R1) == 1u64 && is_dirty(r, PLACE_R1, 1u64),
-        "#5: the child did not serve once after the retry",
-    )
-    let marks = take_wake_marks(mut r.h)
-    let expected: List[
-        String,
-    ] = [
-        "lookup_start",
-        "lookup_reply",
-        "catalog_filled",
-        "catalog_start_fence_begin",
-        "catalog_start_fence_end",
-        "catalog_start_evicted",
-        "catalog_open_received",
-        "catalog_store_fence_begin",
-        "catalog_store_fence_end",
-        "catalog_store_evicted",
-    ]
-    expect(list.len(marks) == list.len(expected), "missing or duplicate activation phases")
-    for i in 0 .. list.len(expected) {
-        expect(
-            marks[i].group == PLACE_R1
-                && marks[i].generation == 1u64
-                && marks[i].phase == expected[i],
-            "cold phase joined to wrong child or generation",
-        )
-    }
-    expect(
-        marks[0].ts_ns == issued
-            && marks[1].ts_ns == r.now.mono_ns
-            && marks[6].ts_ns == r.now.mono_ns
-            && marks[2].ts_ns <= marks[3].ts_ns
-            && marks[3].ts_ns <= marks[4].ts_ns
-            && marks[4].ts_ns <= marks[5].ts_ns
-            && marks[5].ts_ns <= marks[7].ts_ns
-            && marks[7].ts_ns <= marks[8].ts_ns
-            && marks[8].ts_ns <= marks[9].ts_ns,
-        "stale lookup attempt or inverted catalog fence",
-    )
-    Ok(())
-}
-
-fn repos_child_scope(h: Host) -> Bytes waits {
-    let hub = option.unwrap(must(group_row(h, "hub"), "scope: Hub row"))
-    let line = option.unwrap(must(class_catalog_row(h, repos()), "scope: class row"))
-    operator
-        .encode_horizon_scope(HorizonClassScope("hub", hub.incarnation, "repos", line.incarnation))
-}
-
-@test
-fn retired_child_ignores_its_held_lookup_reply(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    let mut r = fleet_class_rig(c, rnd)
-    let mut hub_db = hub_registry_db(c, rnd, fixed_test_secret())
-    let RegistryCreated(
-        _,
-    ) = result
-        .unwrap(runner.place_registry_ensure(
-        mut hub_db,
-        hub_class(r, repos_tag(), 4u32),
-        b"r-1",
-        b"seed",
-        None,
-        256u64,
-        65536u64,
-    )) else {
-        fail("#4: the Hub did not create r-1")
-    }
-    let hub_conn = order_place(mut r, rnd, "hub", 99u64)
-    expect(option.is_none(error_on(r, hub_conn)), "#4: seat hub")
-    answer_opened(mut r, "hub", 1u64)
-    let hub = last(r, "hub")
-    let from = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#4: the arrival started no lookup")
-    let Some((held_ask, inst)) = asked_lookup(r, from, hub, PLACE_R1) else {
-        fail("#4: the arrival asked the Hub nothing")
-    }
-    let held = result.unwrap(runner.place_registry_host_child(mut hub_db, PLACE_R1, inst))
-    let RemovedChild(
-        _,
-        handed,
-    ) = result
-        .unwrap(runner.place_registry_remove(
-        mut hub_db,
-        hub_class(r, repos_tag(), 0u32),
-        b"r-1",
-        PLACE_R1,
-    )) else {
-        fail("#4: the Hub did not remove r-1")
-    }
-    let retired_from = list.len(r.asked)
-    expect(retire_child_on(mut r, PLACE_R1, handed) == Done, "#4: the retire was not Done")
-    expect(
-        found_unregistered(found_since(r, retired_from, PLACE_R1)),
-        "#4: the retirement did not answer the waiting arrival Unregistered",
-    )
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, held_ask, clone(held)))])
-    expect(
-        !has_group(r, PLACE_R1)
-            && !asked_route(r, retired_from, PLACE_R1, false)
-            && option.is_none(place_need_of(mut r, 0u64)),
-        "#4: the held reply filled a retired child",
-    )
-    let again = list.len(r.asked)
-    expect(found_waking(private_demand(mut r, PLACE_R1)), "#4: the next arrival asked nothing")
-    let Some((ask, inst_again)) = asked_lookup(r, again, hub, PLACE_R1) else {
-        fail("#4: the next arrival did not ask the Hub")
-    }
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, held_ask, take held))])
-    expect(
-        !has_group(r, PLACE_R1)
-            && !asked_route(r, retired_from, PLACE_R1, false)
-            && option.is_none(place_need_of(mut r, 0u64)),
-        "#4: the held reply answered the next arrival's lookup",
-    )
-    let gone_answer = result
-        .unwrap(runner.place_registry_host_child(mut hub_db, PLACE_R1, inst_again))
-    let answered_from = list.len(r.asked)
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, ask, take gone_answer))])
-    expect(
-        found_unregistered(found_since(r, answered_from, PLACE_R1)) && !has_group(r, PLACE_R1),
-        "#4: the removed key did not answer Unregistered",
-    )
-    let conn = 1000u64 + list.len(r.got)
-    let order = Assignment(
-        group: PLACE_R1,
-        place: R1_PLACE_0,
-        node: 7u64,
-        incarnation: 1u64,
-        generation: 1u64,
-        scope: repos_child_scope(r.h),
-    )
-    let signature = fleet_signed_by_key(rnd, assignment_message(order))
-    link_send(
-        mut r,
-        conn,
-        AssignAsk(PLACE_R1, R1_PLACE_0, 7u64, 1u64, 1u64, clone(order.scope), take signature),
-    )
-    expect(
-        option.is_some(error_on(r, conn))
-            && must(group_place(r.h, PLACE_R1), "seat") == None
-            && launches(r, PLACE_R1) == 0u64,
-        "#4: a late Order seated the retired child",
-    )
-    let _ = result.unwrap(store.close(take hub_db))
-    Ok(())
-}
-
 type EnsureHttp: shareable + send {
     clock: Clock,
     children: places.Places,
@@ -416,21 +149,13 @@ fn service_law_request(
     take change: places.ServiceChange,
     scope: List[String],
 ) -> Bytes waits {
-    let mut ask: Bytes = [tag]
+    let mut ask: Bytes = list.new()
     put_place_bytes(
         mut ask,
         plan_bytes(places.ServiceRequest(birth: PLACE_R1, publication, change: take change)),
     )
-    let from = list.len(r.asked)
-    feed(mut r, [PlacesAsked(clone(hub), from, "repos", place_request(take ask, scope))])
-    for i in from .. list.len(r.asked) {
-        if let PlacesAnswered(source, id, answer) = view r.asked[i] {
-            if id == from && launcher.same_child(source, hub) {
-                return clone(answer)
-            }
-        }
-    }
-    fail("no service answer")
+    let frame = place_request(tag, repos(r).generation, ask, scope)
+    option.unwrap(frame_answer(mut r, hub, take frame))
 }
 
 fn service_law_id(reply: Bytes) -> u64 {
@@ -499,35 +224,11 @@ fn service_law_rig(clock: Clock, rnd: Random) -> (Rig, launcher.Child) waits {
     op_wake(mut r, "hub")
     answer_opened(mut r, "hub", 1u64)
     let hub = last(r, "hub")
-    let mut registry = hub_registry_db(clock, rnd, fixed_test_secret())
-    let RegistryCreated(
-        birth,
-    ) = result
-        .unwrap(runner.place_registry_ensure(
-        mut registry,
-        hub_class(r, repos_tag(), 4u32),
-        b"r-1",
-        b"sample",
-        None,
-        256u64,
-        65536u64,
-    )) else {
-        fail("registry create")
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "sample")
+    let Some(Unregistered) = sought_as(mut r, PLACE_R1) else {
+        fail("a birth nobody published answered a public arrival")
     }
-    assert(birth == PLACE_R1)
-    let Some(Unregistered) = sought_as(mut r, birth) else {
-        fail("public registration")
-    }
-    assert(!has_group(r, birth))
-    let start = list.len(r.asked)
-    assert(service_law_request(mut r, hub, 16u8, 0u64, service_law_expose(), []) == b"\x0a")
-    let Some((ask, instance)) = asked_lookup(r, start, hub, birth) else {
-        fail("no authenticated fill")
-    }
-    let reply = result.unwrap(runner.place_registry_host_child(mut registry, birth, instance))
-    feed(mut r, [Placed(clone(hub), PlaceChild(clone(birth), ask, take reply))])
-    assert(has_group(r, birth) && launches(r, birth) == 0u64)
-    let _ = result.unwrap(store.close(take registry))
+    assert(launches(r, PLACE_R1) == 0u64)
     (take r, hub)
 }
 
@@ -613,14 +314,14 @@ fn publication_updates_the_live_birth_routes(clock: Clock, rnd: Random) -> Resul
     let Some(births) = view routes[list.len(routes) - 1u64].births else {
         fail("missing isolated birth route")
     }
-    assert(births.suffix == "sensors.example" && births.classes[0u64].tag == repos_tag())
+    assert(births.suffix == "sensors.example" && births.place == "hub")
     let mut back = restart(take r, 4u64)
     let restored = edge_routes_in(back.asked, 0u64)
     let reopened = option.unwrap(runner.decode_edge_routes(restored[list.len(restored) - 1u64]))
     let Some(site) = view reopened[list.len(reopened) - 1u64].births else {
         fail("restart lost the birth route")
     }
-    assert(site.suffix == "sensors.example" && site.classes[0u64].tag == repos_tag())
+    assert(site.suffix == "sensors.example" && site.place == "hub")
     let end = list.len(back.asked)
     let _ = service_law_status(service_law_request(mut back, hub, 18u8, id, End([], 1u64), []))
     let withdrawn = edge_routes_in(back.asked, end)
@@ -681,14 +382,7 @@ fn private_birth_needs_exact_publication(clock: Clock, rnd: Random) -> Result[()
         )
             == b"\x04",
     )
-    let id = service_law_id(service_law_request(
-        mut r,
-        hub,
-        16u8,
-        0u64,
-        service_law_expose(),
-        ["r-"],
-    ))
+    let id = service_law_id(service_law_request(mut r, hub, 16u8, 0u64, service_law_expose(), []))
     assert(service_law_request(mut r, hub, 20u8, id + 1u64, Control, []) == b"\x03")
     let mut stale = service_law_peer(2u64)
     stale.release = image()
@@ -956,7 +650,7 @@ fn grant_cut_keeps_other_owner_and_persists_receipts(
     )) else {
         fail("confirmed operation forgotten")
     }
-    let row = option.unwrap(must(class_catalog_row(restarted.h, repos()), "class"))
+    let row = option.unwrap(must(places_config_row(restarted.h, repos(restarted)), "class"))
     assert(service_grant(row.services[0u64], fresh) == Some(Subscribe))
     assert(service_grant(row.services[0u64], a) == None)
     Ok(())
@@ -995,7 +689,7 @@ fn reexposure_retires_control_without_replacing_birth(
     assert(list.len(pending) == 0u64)
     assert(service_law_request(mut r, hub, 16u8, 0u64, service_law_expose(), []) == b"\x0a")
     let scope = ServiceScope(
-        class: repos(),
+        class: repos(r),
         birth: PLACE_R1,
         incarnation: before.incarnation,
         publication: prior,
@@ -1011,11 +705,11 @@ fn reexposure_retires_control_without_replacing_birth(
     assert(
         before.incarnation == after.incarnation
             && before.store_id == after.store_id
-            && before.class_key == after.class_key
-            && before.class_seed == after.class_seed,
+            && before.place_key == after.place_key
+            && before.place_seed == after.place_seed,
     )
     assert(launches(r, PLACE_R1) == 0u64)
-    let mut class = option.unwrap(must(class_catalog_row(r.h, repos()), "class"))
+    let mut class = option.unwrap(must(places_config_row(r.h, repos(r)), "class"))
     class.front_serial = 18446744073709551615u64
     let Error(Busy(_)) = issue_service_id(mut class) else {
         fail("wrapped a grant identity")
@@ -1389,42 +1083,32 @@ fn private_birth_wakes_only_for_authorized_place_link(
     clock: Clock,
     rnd: Random,
 ) -> Result[(), ()] waits {
-    let (take made, take db, hub) = lookup_rig(clock, rnd)
-    let mut r = take made
-    let mut registry = take db
-    let from = list.len(r.asked)
+    let mut r = class_rig(clock, rnd, 3u32)
+    let root = serving_root(mut r)
+    let _ = fill_fixed_child(mut r, PLACE_R1, "r-1", "seed-a")
     let Some(Unregistered) = sought_as(mut r, PLACE_R1) else {
         fail("public seek accepted a cold birth")
     }
     let denied: List[
         launcher.Event,
     ] = [
-        PlaceLink(child_of("other", hub.group.incarnation, 1u64), PLACE_R1, "repos", 0u64),
-        PlaceLink(clone(hub), PLACE_R1, "repos", 1u64),
-        PlaceLink(clone(hub), PLACE_R1, "other", 0u64),
+        PlaceLink(child_of("other", root.group.incarnation, 1u64), PLACE_R1, "", 0u64),
+        PlaceLink(child_of("hub", root.group.incarnation, 9u64), PLACE_R1, "", 0u64),
+        PlaceLink(clone(root), PLACE_R1, "", 1u64),
     ]
     for take notice in take denied {
         let before = list.len(r.asked)
         feed(mut r, [take notice])
-        let Some(Unregistered) = found_since(r, before, PLACE_R1) else {
-            fail("wrong caller or slot accepted")
-        }
+        let found = found_since(r, before, PLACE_R1)
+        expect(option.is_some(found) && !found_waking(found), "wrong caller or slot accepted")
     }
-    expect(option.is_none(asked_lookup(r, from, hub, PLACE_R1)), "unauthorized lookup")
-    expect(!has_group(r, PLACE_R1), "unauthorized wake")
-    let before = list.len(r.asked)
-    feed(mut r, [PlaceLink(clone(hub), PLACE_R1, "repos", 0u64)])
-    let Some((ask, instance)) = asked_lookup(r, before, hub, PLACE_R1) else {
-        fail("approved link did not ask the Hub")
-    }
-    let reply = result.unwrap(runner.place_registry_host_child(mut registry, PLACE_R1, instance))
-    feed(mut r, [Placed(clone(hub), PlaceChild(PLACE_R1, ask, take reply))])
+    expect(launches(r, PLACE_R1) == 0u64, "unauthorized wake")
+    feed(mut r, [PlaceLink(clone(root), PLACE_R1, "", 0u64)])
     expect(launches(r, PLACE_R1) == 1u64, "approved link did not launch once")
     answer_opened(mut r, PLACE_R1, 1u64)
     let Some(Unregistered) = sought_as(mut r, PLACE_R1) else {
         fail("public seek accepted a warm birth")
     }
-    let _ = result.unwrap(store.close(take registry))
     unplug(mut r)
     Ok(())
 }
@@ -1472,7 +1156,7 @@ fn birth_publication_cannot_follow_a_new_activation(
 fn birth_service_checks_the_reviewed_parameter(clock: Clock, rnd: Random) -> Result[(), ()] waits {
     let (take made, hub) = service_law_rig(clock, rnd)
     let mut r = take made
-    let mut ask: Bytes = [16u8]
+    let mut ask: Bytes = list.new()
     put_place_bytes(
         mut ask,
         plan_bytes(places.ServiceRequest(
@@ -1481,11 +1165,12 @@ fn birth_service_checks_the_reviewed_parameter(clock: Clock, rnd: Random) -> Res
             change: service_law_expose(),
         )),
     )
-    let at = list.len(ask)
-    let mut wrong = place_request(take ask, [])
+    // The parameter index follows the opcode, the generation and the request.
+    let at = 9u64 + list.len(ask)
+    let mut wrong = place_request(16u8, repos(r).generation, ask, [])
     wrong[at] = 1u8
     let start = list.len(r.asked)
-    feed(mut r, [PlacesAsked(clone(hub), start, "repos", take wrong)])
+    feed(mut r, [PlacesAsked(clone(hub), start, "", take wrong)])
     let mut denied = false
     for i in start .. list.len(r.asked) {
         match view r.asked[i] {
@@ -1514,13 +1199,14 @@ fn law_endpoint(raw: Bytes) -> places.Endpoint {
 }
 
 fn request_site_check(mut r: Rig, hub: launcher.Child) -> (u64, u64) waits {
-    let mut ask: Bytes = [20u8]
+    let mut ask: Bytes = list.new()
     put_place_bytes(
         mut ask,
         plan_bytes(places.ServiceRequest(birth: PLACE_R1, publication: 0u64, change: Resolve)),
     )
     let start = list.len(r.asked)
-    feed(mut r, [PlacesAsked(clone(hub), start, "repos", place_request(take ask, []))])
+    let frame = place_request(20u8, repos(r).generation, ask, [])
+    feed(mut r, [PlacesAsked(clone(hub), start, "", take frame)])
     for i in start .. list.len(r.asked) {
         match view r.asked[i] {
             CheckSite(ticket, authority, ProbeWire) => {
