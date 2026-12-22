@@ -1,0 +1,559 @@
+// `post` and `flush` on a session: RFC 6455 §5 frames written in pieces.
+
+fn opening() -> Bytes {
+    clone(
+        b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+    )
+}
+
+// Masked by hand: "hello" under 01020304, an empty Ping under 05060708, and the Pong
+// "ok" and Close 1000 under the same second mask.
+fn hello_wire() -> Bytes {
+    clone(b"\x82\x85\x01\x02\x03\x04\x69\x67\x6f\x68\x6e")
+}
+
+fn ping_wire() -> Bytes {
+    clone(b"\x89\x80\x05\x06\x07\x08")
+}
+
+fn pong_wire() -> Bytes {
+    clone(b"\x8a\x82\x05\x06\x07\x08\x6a\x6d")
+}
+
+fn close_wire() -> Bytes {
+    clone(b"\x88\x82\x01\x02\x03\x04\x02\xea")
+}
+
+type Step: send =
+// A send offering exactly these bytes, answered with a count or a failure.
+    Took(Bytes, u64)
+    | Broke(Bytes, NetError)
+    // A receive answered with these bytes; none is the end of the stream.
+    | Gave(Bytes)
+
+type Script: send {
+    port: Served[NetOp],
+    steps: List[Step]
+}
+
+fn answer(mut s: Served[NetOp], take c: Call[NetOp], take r: NetReply) {
+    assert(result.is_ok(provide.reply(mut s, take c, provide.net_reply(take r))))
+}
+
+fn next_call(mut s: Served[NetOp]) -> Option[Call[NetOp]] waits {
+    loop {
+        let Some(take call) = provide.next(mut s) else {
+            return None
+        }
+        match provide.net_op(call) {
+            Released(..) => answer(mut s, take call, Done),
+            _ => return Some(take call),
+        }
+    }
+}
+
+fn give(mut s: Served[NetOp], data: Bytes) waits {
+    let mut call = option.unwrap(next_call(mut s))
+    assert(
+        match provide.net_op(call) {
+            Recv(..) => true,
+            _ => false,
+        },
+    )
+    let count = provide.fill(mut s, mut call, data)
+    assert(count == list.len(data))
+    answer(mut s, take call, Count(count))
+}
+
+fn offered(call: Call[NetOp]) -> Bytes {
+    assert(
+        match provide.net_op(call) {
+            Send(..) => true,
+            _ => false,
+        },
+    )
+    let mut seen: Bytes = list.with_capacity(1024)
+    provide.payload(call, 1, mut seen)
+    provide.payload(call, 2, mut seen)
+    take seen
+}
+
+// Accepts the opening, plays each step, and refuses any later socket call.
+fn play(take script: Script) waits {
+    let Script(port: take port, steps: take steps) = take script
+    let mut s = take port
+    let dialled = option.unwrap(next_call(mut s))
+    answer(mut s, take dialled, Socket(8, std.net.localhost(80)))
+    let request = option.unwrap(next_call(mut s))
+    let whole: u64 = list.len(offered(request))
+    answer(mut s, take request, Count(whole))
+    give(mut s, opening())
+    for step in steps {
+        match step {
+            Took(expected, count) => {
+                let call = option.unwrap(next_call(mut s))
+                assert(offered(call) == expected)
+                answer(mut s, take call, Count(count))
+            },
+            Broke(expected, cause) => {
+                let call = option.unwrap(next_call(mut s))
+                assert(offered(call) == expected)
+                answer(mut s, take call, Failed(cause))
+            },
+            Gave(data) => give(mut s, data),
+        }
+    }
+    assert(option.is_none(next_call(mut s)))
+}
+
+fn config(max_payload: u64) -> std.websocket.Config {
+    std.websocket.Config(max_payload, protocols: list.new(), headers: list.new())
+}
+
+fn tape() -> Random {
+    provide.random_tape(b"the sample nonce\x01\x02\x03\x04\x05\x06\x07\x08")
+}
+
+fn scripted(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    take steps: List[Step],
+) -> (std.websocket.Session, Task[()]) waits {
+    let (n, take port) = provide.net(bytes 4096)
+    let peer = task.spawn(tasks, bytes 262144, Script(port: take port, steps: take steps), play)
+    let opened = std.websocket.connect(n, None, c, r, "ws://127.0.0.1/", config(128), far(c))
+    let Ok((take session, None)) = take opened else {
+        fail("the scripted opening was refused")
+    }
+    (take session, take peer)
+}
+
+fn far(c: Clock) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(c), 20000)
+}
+
+fn tail(frame: Bytes, from: u64) -> Bytes {
+    clone(list.slice(frame, from, list.len(frame)))
+}
+
+fn busy(take outcome: Result[(), std.websocket.Error]) -> bool {
+    match take outcome {
+        Error(InvalidRequest) => true,
+        _ => false,
+    }
+}
+
+fn closed[T](take outcome: Result[T, std.websocket.Error]) -> bool {
+    match take outcome {
+        Error(Closed) => true,
+        _ => false,
+    }
+}
+
+fn late(take outcome: Result[(), std.websocket.Error]) -> bool {
+    match take outcome {
+        Error(Network(TimedOut)) => true,
+        _ => false,
+    }
+}
+
+fn wrote(take outcome: Result[bool, std.websocket.Error]) -> bool {
+    match take outcome {
+        Ok(done) => done,
+        Error(_) => fail("a flush failed"),
+    }
+}
+
+// WC4. RFC 6455 §5.2, §5.4: whichever byte a write stops at, the frame resumes there, and
+// no other frame starts before its last byte. A refused post, Close included, changes
+// nothing, and a send that cannot finish the posted frame writes nothing of its own.
+@test
+fn posted_frame_resumes_at_every_byte(c: Clock, tasks: Tasks) waits {
+    let end = list.len(hello_wire())
+    for cut in 1u64 .. end {
+        let r = tape()
+        let rest = tail(hello_wire(), cut)
+        let (
+            take opened,
+            take peer,
+        ) = scripted(
+            c,
+            r,
+            tasks,
+            [
+                Broke(hello_wire(), TimedOut),
+                Took(hello_wire(), cut),
+                Broke(clone(rest), TimedOut),
+                Broke(clone(rest), TimedOut),
+                Took(clone(rest), end - cut),
+                Took(ping_wire(), 6),
+            ],
+        )
+        let mut s = take opened
+        result.unwrap(std.websocket.post(mut s, BinaryFrame, b"hello", r))
+        assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+        assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+        assert(busy(std.websocket.post(mut s, PingFrame, b"", r)))
+        assert(busy(std.websocket.post(mut s, CloseFrame, b"\x03\xe8", r)))
+        assert(late(std.websocket.send(mut s, PingFrame, b"", c, r, far(c))))
+        assert(wrote(std.websocket.flush(mut s, c, far(c))))
+        assert(wrote(std.websocket.flush(mut s, c, far(c))))
+        result.unwrap(std.websocket.post(mut s, PingFrame, b"", r))
+        assert(wrote(std.websocket.flush(mut s, c, far(c))))
+        let _ = take s
+        result.unwrap(task.join(take peer))
+    }
+}
+
+// WC5. RFC 6455 §5.5: a frame the session writes itself follows the rest of a posted one:
+// `send`, the Pong `receive` answers a Ping with, and the end of a Close already cut.
+@test
+fn session_frames_follow_a_posted_one(c: Clock, tasks: Tasks) waits {
+    let r = tape()
+    let (
+        take opened,
+        take peer,
+    ) = scripted(
+        c,
+        r,
+        tasks,
+        [
+            Took(hello_wire(), 4),
+            Broke(tail(hello_wire(), 4), TimedOut),
+            Took(tail(hello_wire(), 4), 7),
+            Took(ping_wire(), 6),
+        ],
+    )
+    let mut s = take opened
+    result.unwrap(std.websocket.post(mut s, BinaryFrame, b"hello", r))
+    assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+    result.unwrap(std.websocket.send(mut s, PingFrame, b"", c, r, far(c)))
+    let _ = take s
+    result.unwrap(task.join(take peer))
+
+    let r = tape()
+    let (
+        take opened,
+        take peer,
+    ) = scripted(
+        c,
+        r,
+        tasks,
+        [
+            Took(hello_wire(), 4),
+            Broke(tail(hello_wire(), 4), TimedOut),
+            Gave(clone(b"\x89\x02ok\x81\x01x")),
+            Took(tail(hello_wire(), 4), 7),
+            Took(pong_wire(), 8),
+        ],
+    )
+    let mut s = take opened
+    result.unwrap(std.websocket.post(mut s, BinaryFrame, b"hello", r))
+    assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+    let Ok(Text(text)) = std.websocket.receive(mut s, c, r, far(c)) else {
+        fail("the text after the Ping was lost")
+    }
+    assert(text == b"x")
+    let _ = take s
+    result.unwrap(task.join(take peer))
+
+    let r = tape()
+    let (
+        take opened,
+        take peer,
+    ) = scripted(
+        c,
+        r,
+        tasks,
+        [
+            Took(close_wire(), 3),
+            Broke(tail(close_wire(), 3), TimedOut),
+            Gave(clone(b"\x88\x02\x03\xe8")),
+            Took(tail(close_wire(), 3), 5),
+            Gave(list.new()),
+        ],
+    )
+    let mut s = take opened
+    result.unwrap(std.websocket.post(mut s, CloseFrame, b"\x03\xe8", r))
+    assert(!wrote(std.websocket.flush(mut s, c, far(c))))
+    let Ok(PeerClose(code)) = std.websocket.receive(mut s, c, r, far(c)) else {
+        fail("the peer's Close was lost")
+    }
+    assert(code == b"\x03\xe8")
+    let _ = take s
+    result.unwrap(task.join(take peer))
+}
+
+// WC6. RFC 6455 §7.1.7: a failed write ends the session, so nothing follows the cut frame.
+@test
+fn failed_flush_ends_the_session(c: Clock, tasks: Tasks) waits {
+    let r = tape()
+    let (
+        take opened,
+        take peer,
+    ) = scripted(c, r, tasks, [Took(hello_wire(), 4), Broke(tail(hello_wire(), 4), Reset)])
+    let mut s = take opened
+    result.unwrap(std.websocket.post(mut s, BinaryFrame, b"hello", r))
+    assert(
+        match std.websocket.flush(mut s, c, far(c)) {
+            Error(Network(Reset)) => true,
+            _ => false,
+        },
+    )
+    assert(ended(mut s, c, r))
+    let _ = take s
+    result.unwrap(task.join(take peer))
+}
+
+fn ended(mut s: std.websocket.Session, c: Clock, r: Random) -> bool waits {
+    closed(std.websocket.flush(mut s, c, far(c)))
+        && closed(std.websocket.post(mut s, PingFrame, b"", r))
+        && closed(std.websocket.send(mut s, PingFrame, b"", c, r, far(c)))
+        && closed(std.websocket.receive(mut s, c, r, far(c)))
+}
+
+// One frame of this payload fills one TLS record.
+const FILL: u64 = 16000
+
+const MOST: u64 = 4096
+
+type Listening: send {
+    listener: Listener,
+    clock: Clock,
+    identity: Option[(List[Bytes], Secret[Bytes])],
+    go: Receiver[()]
+}
+
+type Heard: send {
+    /// Data frames that arrived whole, in order and unchanged.
+    data: u64,
+    pings: u64,
+    close: bool
+}
+
+fn numbered(i: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(FILL)
+    for at in 0u64 .. FILL {
+        list.push(mut out, int.truncate(i * 31 + at))
+    }
+    take out
+}
+
+// Opens the session, reads nothing until told to go, then hears it to its end.
+fn listen(take job: Listening) -> Heard waits {
+    let Listening(listener: take listener, clock, identity: take identity, go) = take job
+    let mut listening = take listener
+    let until = At(clock, far(clock))
+    let (take socket, _) = result.unwrap(host.accept(mut listening, until))
+    let (take rx, take tx) = match take identity {
+        Some((take chain, take key)) => {
+            let hello = result.unwrap(tls.hello(take socket, until))
+            let alpn: List[String] = [string.from("http/1.1")]
+            let (
+                take rx,
+                take tx,
+                _,
+            ) = result.unwrap(tls.accept(take hello, chain, key, alpn, until))
+            (take rx, take tx)
+        },
+        None => net.split(take socket),
+    }
+    let mut input = take rx
+    let mut output = take tx
+    let mut wire: Bytes = list.with_capacity(65536)
+    while list.len(wire) < 4
+        || list.slice(wire, list.len(wire) - 4, list.len(wire)) != b"\r\n\r\n" {
+        assert(result.unwrap(host.recv_bounded(mut input, mut wire, 1024, until)) > 0)
+    }
+    result.unwrap(net.send_all(mut output, opening(), b"", until))
+    result.unwrap(channel.receive(go))
+    let mut decoder = std.websocket.decoder(Server, 16384)
+    let mut heard = Heard(data: 0, pings: 0, close: false)
+    let mut cursor = 0u64
+    list.clear(mut wire)
+    loop {
+        match std.websocket.next(mut decoder, wire, mut cursor) {
+            Need => {
+                list.clear(mut wire)
+                cursor = 0
+                match host.recv_bounded(mut input, mut wire, 65536, until) {
+                    Ok(0) => return take heard,
+                    Ok(_) => {},
+                    Error(TimedOut) => fail("the session never ended"),
+                    Error(_) => return take heard,
+                }
+            },
+            Message(payload) => {
+                assert(payload == numbered(heard.data))
+                heard.data += 1
+            },
+            Ping(_) => {
+                heard.pings += 1
+            },
+            Closed(_) => {
+                heard.close = true
+                result.unwrap(net.send_all(mut output, b"\x88\x02\x03\xe8", b"", until))
+                return take heard
+            },
+            _ => fail("a frame the client never sent"),
+        }
+    }
+}
+
+fn masks() -> Random {
+    let mut tape: Bytes = list.with_capacity(16 + 4 * MOST)
+    list.append(mut tape, b"the sample nonce")
+    for i in 0u64 .. 4 * MOST {
+        list.push(mut tape, int.truncate(i * 7 + 1))
+    }
+    provide.random_tape(take tape)
+}
+
+type Live {
+    session: std.websocket.Session,
+    peer: Task[Heard],
+    go: Sender[()]
+}
+
+fn live(n: Net, c: Clock, r: Random, tasks: Tasks, secure: bool) -> Live waits {
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let (take go, take gone): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut trust: Option[Trust] = None
+    let mut identity: Option[(List[Bytes], Secret[Bytes])] = None
+    if secure {
+        let (take chain, take key, take roots) = support.server_identity()
+        trust = Some(Roots(take roots))
+        identity = Some((take chain, take key))
+    }
+    let peer = task.spawn(
+        tasks,
+        bytes 2097152,
+        Listening(listener: take listener, clock: c, identity: take identity, go: take gone),
+        listen,
+    )
+    let scheme = if secure {
+        "wss"
+    } else {
+        "ws"
+    }
+    let url = "\(scheme)://127.0.0.1:\((int.widen(address.port): u64))/"
+    let opened = std.websocket.connect(n, take trust, c, r, url, config(16384), far(c))
+    let Ok((take session, _)) = take opened else {
+        fail("the live opening was refused")
+    }
+    Live(session: take session, peer: take peer, go: take go)
+}
+
+// WC7. A peer that stops reading leaves a frame posted across flushes; once it reads, every
+// frame arrives whole and in order, then the Ping and the Close. On TLS the last record is
+// already sealed when the flush stops, and its ciphertext must still leave.
+@test
+fn stalled_frames_arrive_whole(n: Net, c: Clock, tasks: Tasks) waits {
+    for secure in [false, true] {
+        let r = masks()
+        let Live(session: take opened, peer: take peer, go: take go) = live(n, c, r, tasks, secure)
+        let mut s = take opened
+        let mut posted = 0u64
+        loop {
+            assert(posted < MOST)
+            result.unwrap(std.websocket.post(mut s, BinaryFrame, numbered(posted), r))
+            posted += 1
+            let until = std.clock.deadline_after_ms(host.mono_ns(c), 40)
+            // A socket not yet ready to wait on can still take bytes, so ask again.
+            if !wrote(std.websocket.flush(mut s, c, until))
+                && !wrote(std.websocket.flush(mut s, c, host.mono_ns(c))) {
+                break
+            }
+        }
+        assert(busy(std.websocket.post(mut s, PingFrame, b"", r)))
+        result.unwrap(channel.send(go, ()))
+        assert(wrote(std.websocket.flush(mut s, c, far(c))))
+        result.unwrap(std.websocket.post(mut s, PingFrame, b"", r))
+        result.unwrap(std.websocket.send(mut s, CloseFrame, b"\x03\xe8", c, r, far(c)))
+        assert(
+            match std.websocket.receive(mut s, c, r, far(c)) {
+                Ok(PeerClose(_)) => true,
+                _ => false,
+            },
+        )
+        let heard = result.unwrap(task.join(take peer))
+        assert(heard.data == posted && heard.pings == 1 && heard.close)
+    }
+}
+
+type Filling: send {
+    session: std.websocket.Session,
+    clock: Clock,
+    random: Random,
+    progress: Sender[u64],
+    ended: Sender[bool]
+}
+
+// Flushes frames until one fails, then tries to write past it.
+fn fill(take job: Filling) waits {
+    let Filling(session: take session, clock: c, random: r, progress, ended: report) = take job
+    let mut s = take session
+    let mut whole = 0u64
+    loop {
+        result.unwrap(std.websocket.post(mut s, BinaryFrame, numbered(whole), r))
+        match std.websocket.flush(mut s, c, far(c)) {
+            Ok(done) => {
+                assert(done)
+                whole += 1
+                let _ = channel.try_send(progress, whole)
+            },
+            Error(e) => {
+                let aborted = match e {
+                    Network(Aborted) => true,
+                    _ => false,
+                }
+                let _ = channel.try_send(report, aborted && ended(mut s, c, r))
+                return
+            },
+        }
+    }
+}
+
+// WC8. A flush cancelled inside a frame never reports it done, though on TLS the send it
+// stopped had taken the frame's last byte. It ends its task, or is `Aborted` and ends the
+// session, and the peer hears only whole frames, none of them later than the cut one.
+@test
+fn cancelled_flush_cuts_the_last_frame(n: Net, c: Clock, tasks: Tasks) waits {
+    for secure in [false, true] {
+        let r = masks()
+        let Live(session: take session, peer: take peer, go: take go) = live(n, c, r, tasks, secure)
+        let (take progress, take seen): (Sender[u64], Receiver[u64]) = channel.new(MOST)
+        let (take report, take over): (Sender[bool], Receiver[bool]) = channel.new(1)
+        let mut filling = task.spawn(
+            tasks,
+            bytes 2097152,
+            Filling(
+                session: take session,
+                clock: c,
+                random: r,
+                progress: take progress,
+                ended: take report,
+            ),
+            fill,
+        )
+        let mut whole = 0u64
+        loop {
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 200))
+            let Ok(count) = channel.receive_until(seen, until) else {
+                break
+            }
+            whole = count
+        }
+        assert(whole > 0 && whole < MOST)
+        task.cancel(mut filling)
+        assert(result.is_err(task.join(take filling)))
+        assert(result.is_err(channel.try_receive(seen)))
+        if let Ok(ended) = channel.try_receive(over) {
+            assert(ended)
+        }
+        result.unwrap(channel.send(go, ()))
+        let heard = result.unwrap(task.join(take peer))
+        assert(heard.data <= whole + 1 && heard.pings == 0 && !heard.close)
+    }
+}

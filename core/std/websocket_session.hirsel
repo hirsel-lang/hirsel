@@ -20,7 +20,13 @@ pub type Opened: send {
 
 type Transport: send {
     input: ReadHalf,
-    output: WriteHalf
+    output: WriteHalf,
+    secure: bool
+}
+
+type Posted: send {
+    wire: Bytes,
+    sent: u64
 }
 
 type Frames: send {
@@ -34,7 +40,8 @@ pub opaque type Session: send {
     transport: Option[Transport],
     input: Bytes,
     cursor: u64,
-    frames: Frames
+    frames: Frames,
+    posted: Option[Posted]
 }
 
 const READ_BYTES: u64 = 8192
@@ -238,10 +245,15 @@ pub fn connect(
     ) = open(take input, take output, take opening, clock, deadline)?
     Ok((
         Session(
-            transport: Some(Transport(input: take reader, output: take writer)),
+            transport: Some(Transport(
+                input: take reader,
+                output: take writer,
+                secure: peer.secure,
+            )),
             input: take buffer,
             cursor,
             frames: take state,
+            posted: None,
         ),
         take protocol,
     ))
@@ -256,6 +268,7 @@ fn clear_input(mut session: Session) noalloc {
 
 fn retire(mut session: Session) noalloc {
     let _ = replace(mut session.transport, None)
+    let _ = replace(mut session.posted, None)
     clear_input(mut session)
 }
 
@@ -292,8 +305,85 @@ fn client_frame(
     Ok(take wire)
 }
 
+/// Encodes one masked frame for `flush` to write, without waiting. While an earlier
+/// frame is unfinished it is `InvalidRequest` and changes nothing.
+/// Ex: `websocket.post(mut s, BinaryFrame, b"hi", r)?`.
+pub fn post(mut session: Session, kind: Kind, payload: Bytes, random: Random) -> Result[(), Error] {
+    if let None = session.transport {
+        return Error(Closed)
+    }
+    if let Some(_) = session.posted {
+        return Error(InvalidRequest)
+    }
+    let wire = client_frame(mut session.frames, kind, payload, fresh_mask(random)) ?=> InvalidFrame
+    session.posted = Some(Posted(wire: take wire, sent: 0))
+    Ok(())
+}
+
+// A TLS send that takes the last byte can end with its ciphertext still held, on a
+// deadline or a cancellation. Only an empty send that succeeds shows it has left.
+fn write_posted(
+    mut output: WriteHalf,
+    mut frame: Posted,
+    secure: bool,
+    until: Until,
+) -> Result[(), NetError] waits {
+    let end = list.len(frame.wire)
+    while frame.sent < end {
+        let sent = host.send_pair(mut output, list.slice(frame.wire, frame.sent, end), b"", until)?
+        if sent == 0 {
+            return Error(Reset)
+        }
+        frame.sent += sent
+    }
+    if secure {
+        let _ = host.send_pair(mut output, b"", b"", until)?
+    }
+    Ok(())
+}
+
+/// Writes the posted frame from its first uncommitted byte. True once all of it, TLS
+/// ciphertext included, has reached the socket, or when no frame is posted. False at
+/// `until`, and a later call resumes. Any other failure closes the stream.
+/// Ex: `websocket.flush(mut s, c, until)?`.
+pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits {
+    let result = if let Some(mut transport) = session.transport {
+        if let Some(mut frame) = session.posted {
+            write_posted(mut transport.output, mut frame, transport.secure, At(clock, until))
+        } else {
+            return Ok(true)
+        }
+    } else {
+        return Error(Closed)
+    }
+    match result {
+        Ok(()) => {
+            let _ = replace(mut session.posted, None)
+            Ok(true)
+        },
+        Error(TimedOut) => Ok(false),
+        Error(e) => {
+            retire(mut session)
+            Error(Network(e))
+        },
+    }
+}
+
+fn finish_posted(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
+    if let None = session.posted {
+        return Ok(())
+    }
+    if flush(mut session, clock, deadline)? {
+        Ok(())
+    } else {
+        Error(Network(TimedOut))
+    }
+}
+
 /// Sends one complete masked frame with four fresh bytes from `random`, closing
-/// the stream on write failure. Ex: `websocket.send(mut s, TextFrame, b"hi", c, r, deadline)?`.
+/// the stream on write failure. A posted frame is finished first; if it is still
+/// unfinished at `deadline`, it stays posted and nothing of this frame is sent.
+/// Ex: `websocket.send(mut s, TextFrame, b"hi", c, r, deadline)?`.
 pub fn send(
     mut session: Session,
     kind: Kind,
@@ -302,6 +392,7 @@ pub fn send(
     random: Random,
     deadline: u64,
 ) -> Result[(), Error] waits {
+    finish_posted(mut session, clock, deadline)?
     let result = if let Some(mut transport) = session.transport {
         check_deadline(clock, deadline)?
         let wire = client_frame(mut session.frames, kind, payload, fresh_mask(random))
@@ -344,7 +435,7 @@ fn session_read(mut session: Session, clock: Clock, deadline: u64) -> Result[(),
 
 fn session_finish(mut session: Session, clock: Clock, deadline: u64) -> Result[(), Error] waits {
     if let Some(take transport) = replace(mut session.transport, None) {
-        let Transport(input: take input, output: take output) = take transport
+        let Transport(input: take input, output: take output, ..) = take transport
         clear_input(mut session)
         match net.finish(take output, take input, clock, deadline) {
             Ok(()) => {},
@@ -371,8 +462,8 @@ fn close_payload(code: u16) -> Bytes {
     take out
 }
 
-/// Returns one data, Pong or Close event. Ping replies are sent immediately.
-/// A read timeout preserves partial input. A protocol failure sends Close
+/// Returns one data, Pong or Close event. Ping replies are sent immediately, after
+/// any posted frame. A read timeout preserves partial input. A protocol failure sends Close
 /// under the same deadline, then releases both halves.
 /// Ex: `websocket.receive(mut s, c, r, deadline)?`.
 pub fn receive(
@@ -401,13 +492,14 @@ pub fn receive(
             Closed(c) => {
                 session.frames.read_ended = true
                 let b = control_bytes(c)
-                if !session.frames.close_written {
-                    if let Error(
-                        take error,
-                    ) = send(mut session, CloseFrame, b, clock, random, deadline) {
-                        retire(mut session)
-                        return Error(take error)
-                    }
+                let answered = if session.frames.close_written {
+                    finish_posted(mut session, clock, deadline)
+                } else {
+                    send(mut session, CloseFrame, b, clock, random, deadline)
+                }
+                if let Error(take error) = answered {
+                    retire(mut session)
+                    return Error(take error)
                 }
                 session_finish(mut session, clock, deadline)?
                 return Ok(PeerClose(take b))

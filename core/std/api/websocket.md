@@ -149,6 +149,8 @@ pub opaque type Session: send
 pub fn open(take input: ReadHalf, take output: WriteHalf, take opening: Offer, clock: Clock, deadline: u64) -> Result[Opened, Error] waits
 pub fn open_sealed(take input: ReadHalf, take output: WriteHalf, take opening: Offer, take token: Secret[Bytes], clock: Clock, deadline: u64) -> Result[Opened, Error] waits
 pub fn connect(n: Net, trust: Option[Trust], clock: Clock, random: Random, url: String, take config: Config, deadline: u64) -> Result[(Session, Option[String]), Error] waits
+pub fn post(mut session: Session, kind: Kind, payload: Bytes, random: Random) -> Result[(), Error]
+pub fn flush(mut session: Session, clock: Clock, until: u64) -> Result[bool, Error] waits
 pub fn send(mut session: Session, kind: Kind, payload: Bytes, clock: Clock, random: Random, deadline: u64) -> Result[(), Error] waits
 pub fn receive(mut session: Session, clock: Clock, random: Random, deadline: u64) -> Result[Received, Error] waits
 ```
@@ -190,6 +192,16 @@ A write failure releases the stream.
 After a local Close, only a Pong may be sent, until the peer's Close arrives.
 A frame the state forbids is `InvalidFrame(1002)`.
 
+`post` and `flush` are `send` for a caller that has other work while the peer is not reading.
+`post` encodes one frame and holds it, without waiting.
+While a frame is held, another `post` is `InvalidRequest` and changes nothing.
+`flush` writes the held frame from its first uncommitted byte.
+It is true once the whole frame has reached the socket, including any ciphertext TLS held, or when no frame is held.
+It is false at `until`, and a later `flush` resumes at the same byte.
+Any other failure, a cancellation included, releases the stream, so no frame follows a cut one.
+`send`, and every frame `receive` writes, finishes the held frame first.
+A `send` whose deadline passes before then is `Network(TimedOut)`: the held frame stays, and nothing of the new one is sent.
+
 `receive` returns one text, binary, Pong or Close event.
 Text is validated UTF-8.
 Fragments are reassembled.
@@ -203,12 +215,14 @@ After the stream is released, calls are `Closed`.
 
 - **Authority.** `connect` needs a `Net` with a `Connect` rule for the destination, a `Resolve` rule for a name, and a `Tls` rule for `wss`.
   `connect`, `send` and `receive` read `Clock` and draw from `Random`.
+  `post` draws from `Random` and `flush` reads `Clock`.
   `open` reaches only the halves it is given and `Clock`.
 
 ## Client laws
 
 Opening cases sit in `core/std/tests/websocket_upgrade.hirsel`.
 The session case sits in `core/std/tests/websocket_client.hirsel`.
+The `post` and `flush` cases sit in `core/std/tests/websocket_post.hirsel`.
 
 | Law | Bug it catches | Oracle |
 |---|---|---|
@@ -217,4 +231,9 @@ The session case sits in `core/std/tests/websocket_client.hirsel`.
 | **refuses_unoffered_or_invalid_response** selection | a protocol or extension the client did not offer accepted, or space-separated lists read as members | `Chat` for `chat`, an unoffered `chat`, `permessage-deflate`, `close Upgrade` and `h2 websocket` are refused; `403` reports 403; no selection is accepted. |
 | **refuses_unbounded_opening_head** bounds | a response head past 64 fields or 32,768 bytes read | 65 fields and an unfinished 32 KiB head are `HeadTooLarge`. |
 | **WC1** live session | read-ahead lost after the 101, a Ping unanswered, masks reused, or the peer's Close not echoed | Over a loopback stream the client reads the text coalesced with the 101; the wire carries the Pong, the text and the Close echo masked by hand with the taped masks. |
+| **WC4** resumed frame | a resumed flush repeating or skipping bytes, a second post replacing the held frame, or a late `send` starting its frame | A hand-masked frame cut at every byte arrives whole, once and in order. |
+| **WC5** frame order | a Pong, a Close echo or a sent frame written inside a cut frame | The scripted wire is the held frame's remaining bytes, then the hand-masked next frame. |
+| **WC6** failed flush | a session used again after its frame was cut | After a reset every call is `Closed` and the script sees no write. |
+| **WC7** stalled peer, plain and TLS | a frame lost or repeated between partial writes, or true returned while TLS holds ciphertext | A peer that stops reading, then resumes, reads every posted frame whole, and nothing is left when `flush` is true. |
+| **WC8** cancelled flush, plain and TLS | a frame following a cut one after cancellation, or a cancelled flush reported as done | The peer reads whole frames, one cut frame, then the end of the stream. |
 | **websocket_over_tls** wss | `open` over TLS halves losing the upgrade or the echo | `tls.connect` then `wsock.client`, which runs `open`, against `tls.accept`; the client reads back its own bytes. |
