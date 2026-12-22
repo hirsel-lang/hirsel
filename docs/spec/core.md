@@ -259,12 +259,15 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   (`list.set`, `xs[i] = x`), so an own `List` that has elements always owns its storage:
   capacity 0 means length 0, and no `List` is static. A byte-string literal (`b".."`,
   `br#".."#`) therefore has type `Bytes`: it admits its length as `List[u8]` storage and
-  copies its bytes, and a refusal raises `Capacity`. A byte-string literal passed
-  directly to an unmarked `Bytes` parameter can use read-only static backing when
-  the result does not borrow from the parameter. Parentheses and a `Bytes`
-  ascription preserve this use. The borrowed list has length and capacity equal
-  to the literal's byte count. Static backing charges nothing during ordinary
-  execution. A computed constant pays the literal's logical charge (MEM-34).
+  copies its bytes, and a refusal raises `Capacity`. A byte-string literal that is
+  only read uses read-only static backing instead: an argument to an unmarked
+  parameter whose result does not borrow from it, an operand of a comparison, the
+  base of an index expression, the source of a `for` without `take`, a map lookup
+  key, and the bytes that `list.append`, `list.copy_from_slice`, `list.len`,
+  `list.is_empty`, `list.get`, `list.find_byte` and `list.starts_with_at` read.
+  Parentheses and a `Bytes` ascription preserve this use. The borrowed list has
+  length and capacity equal to the literal's byte count. Static backing charges
+  nothing during ordinary execution, so a `noalloc` function can use it. A computed constant pays the literal's logical charge (MEM-34).
   When the expected type is `FrozenBytes`, the literal is static, like a string
   literal: read-only static storage that allocates nothing and is never
   charged, on every engine. Its drop refunds nothing. A `clone` of it copies
