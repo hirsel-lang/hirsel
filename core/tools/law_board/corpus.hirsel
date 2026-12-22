@@ -1,0 +1,600 @@
+// Runs every front-end case through the installed `hirsel` and holds the outcomes to a ledger.
+// Each case becomes a package in the scratch directory: the case as module `main`, and one `@test`
+// for each value, failure or size it states. `core/front/cases.txt` holds a row for each case, so a
+// case that is dropped, emptied, left without a verdict or judged differently is an inventory red.
+
+const CASE_ROOT: String = "core/front/cases"
+
+const CASE_LEDGER: String = "core/front/cases.txt"
+
+const CASE_PACKAGE: String = "local/front_cases@1"
+
+const WIDTH: u64 = 8
+
+type Case {
+    path: String,
+    text: String,
+    lines: List[Want],
+}
+
+fn library(text: String) -> Option[String] {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        if let Some(name) = string.strip_prefix(string.trim(line), "// library: ") {
+            return Some(string.from(name))
+        }
+    }
+    None
+}
+
+/// Each capability kind a test may take: its parameter type, its manifest grant, its `--grant`.
+fn capabilities() -> List[(String, String, String)] {
+    let ports = "cidr: \"127.0.0.0/8\", first_port: 1, last_port: 65535"
+    let mut out: List[
+        (String, String, String),
+    ] = [("Dir", "Dir(\".\")", "Fs"), ("Net", "Net(Connect(\(ports)))", "Net")]
+    for kind in ["Clock", "Env", "Random", "Stderr", "Stdin", "Stdout", "Tasks", "Telemetry"] {
+        list.push(mut out, (clone(kind), clone(kind), clone(kind)))
+    }
+    out
+}
+
+/// Whether `text` takes a parameter of type `kind`, or runs under `provide`, which needs `Tasks`.
+fn takes(text: String, kind: String) -> bool {
+    string.contains(text, ": \(kind),")
+        || string.contains(text, ": \(kind))")
+        || (kind == "Tasks" && string.contains(text, "provide."))
+}
+
+fn approvals(text: String) -> List[String] {
+    let mut out: List[String] = []
+    for (kind, _, grant) in capabilities() {
+        if takes(text, kind) {
+            list.push(mut out, "--grant")
+            list.push(mut out, clone(grant))
+        }
+    }
+    out
+}
+
+/// The manifest declares what the case's own tests take as well as the generated ones.
+fn declared_grants(text: String, tests: String) -> List[String] {
+    let own = string.contains(text, "@test")
+    let mut out: List[String] = []
+    for (kind, grant, _) in capabilities() {
+        if takes(tests, kind)
+            || (own && takes(text, kind))
+            || (kind == "Tasks" && takes(text, "Tasks")) {
+            list.push(mut out, clone(grant))
+        }
+    }
+    out
+}
+
+/// A module a case adds with `// fixture: source PACKAGE MODULE [test]`; its text follows that
+/// line, and keeps the case's line numbers.
+type Part {
+    package: String,
+    module: String,
+    test: bool,
+    text: String,
+}
+
+/// The case's own module, then each part.
+fn parts(text: String) -> List[Part] {
+    let mut out: List[Part] = [Part(package: "app", module: "main", test: false, text: "")]
+    let mut blank = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        string.push(mut blank, "\n")
+        let whole = string.starts_with(line, "// fixture: module ")
+        if let Some(rest) = string.strip_prefix(
+            line,
+            if whole {
+                "// fixture: module "
+            } else {
+                "// fixture: source "
+            },
+        ) {
+            let words = pieces(string.from(rest), " ")
+            list.push(
+                mut out,
+                Part(
+                    package: clone(words[0]),
+                    module: word(words, 1),
+                    test: word(words, 2) == "test",
+                    text: if whole {
+                        ""
+                    } else {
+                        clone(blank)
+                    },
+                ),
+            )
+        } else {
+            let last = list.len(out) - 1
+            string.push(mut out[last].text, "\(line)\n")
+        }
+    }
+    out
+}
+
+fn dependency_name(package: String) -> String {
+    match string.strip_prefix(package, "local/") {
+        Some(name) => string.from(name),
+        None => clone(package),
+    }
+}
+
+/// The manifest fields a case sets: `// fixture: stated_loops`, or
+/// `// fixture: bound MODULE RECORD FIELD LEAST MODULE.CONSTANT`.
+fn case_fields(text: String) -> String {
+    let mut out = string.new()
+    for line in text_lines(text) {
+        if line == "// fixture: stated_loops" {
+            string.push(mut out, "    stated_loops: Some(true),\n")
+        }
+        if let Some(rest) = string.strip_prefix(line, "// fixture: bound ") {
+            let words = pieces(string.from(rest), " ")
+            let (module, name) = option.unwrap(string.split_once(words[4], "."))
+            string.push(
+                mut out, "    bounds: Some([Unsigned(module: \"\(words[0])\", record: \"\(words[1])\", field: \"\(words[2])\", min: Literal(\(words[3])), max: Constant(module: \"\(module)\", name: \"\(name)\"))]),\n",
+            )
+        }
+    }
+    out
+}
+
+fn package_text(
+    name: String,
+    modules: List[String],
+    dependencies: List[String],
+    rest: String,
+) -> String {
+    let mut sources: List[String] = []
+    for module in modules {
+        list.push(mut sources, "(\"\(module).hirsel\", \"\(module)\")")
+    }
+    let mut listed = string.new()
+    string.join(mut listed, sources, ", ")
+    let mut needs = string.new()
+    string.join(mut needs, dependencies, ", ")
+    "pkg_v1.Package(\n    name: \"local/\(name)\",\n    version: \"1.0.0\",\n    min_hirsel: \"0.6.0\",\n    charge: ChargeV1,\n    sources: [\(listed)],\n    dependencies: [\(needs)],\n\(rest))\n"
+}
+
+fn case_manifest(text: String, all: List[Part], tests: String) -> String {
+    let mut modules: List[String] = []
+    let mut checked: List[String] = []
+    let mut dependencies: List[String] = []
+    if let Some(name) = library(text) {
+        list.push(
+            mut dependencies,
+            "(\"std\", Toolchain(package: \"std\", major: 1, authority: []))",
+        )
+        if name != "std" {
+            list.push(
+                mut dependencies, "(\"\(name)\", Toolchain(package: \"\(name)\", major: 1, authority: []))",
+            )
+        }
+    }
+    for part in all {
+        if part.package != "app" {
+            let name = dependency_name(part.package)
+            list.push(
+                mut dependencies, "(\"\(name)\", Path(package: \"local/\(name)\", major: 1, path: \"../\(name)\", authority: []))",
+            )
+        } else if part.test {
+            list.push(mut checked, "(\"\(part.module).hirsel\", \"\(part.module)\")")
+        } else {
+            list.push(mut modules, clone(part.module))
+        }
+    }
+    if tests != "" {
+        list.push(mut checked, "(\"runs.hirsel\", \"main\")")
+    }
+    let mut rest = case_fields(text)
+    if !list.is_empty(checked) {
+        let mut listed = string.new()
+        string.join(mut listed, checked, ", ")
+        let mut grants = string.new()
+        string.join(mut grants, declared_grants(text, tests), ", ")
+        string.push(
+            mut rest, "    tests: Some(Tests(sources: [\(listed)], grants: [\(grants)], runs: [])),\n",
+        )
+    }
+    package_text("app", modules, dependencies, rest)
+}
+
+/// Runs only the generated tests: a case's own may need what no launch grants.
+fn test_launch(dir: String, text: String, tests: String, target: Option[String]) -> List[String] {
+    let mut out: List[
+        String,
+    ] = ["test", clone(dir), "--all", "--json", "--rerun", "--test-timeout", "300", "-j", "1"]
+    let asks = if takes(text, "Tasks") {
+        "\(tests)provide."
+    } else {
+        clone(tests)
+    }
+    for w in approvals(asks) {
+        list.push(mut out, clone(w))
+    }
+    for line in text_lines(tests) {
+        if let Some(name) = string.strip_prefix(line, "fn expect_") {
+            let (digits, _) = option.unwrap(string.split_once(name, "("))
+            list.push(mut out, "--exact")
+            list.push(mut out, "local/app@1/main/expect_\(digits)")
+        }
+    }
+    if let Some(name) = target {
+        list.push(mut out, "--link-only")
+        list.push(mut out, "--target")
+        list.push(mut out, clone(name))
+    }
+    out
+}
+
+fn other_targets(lines: List[Want]) -> List[String] {
+    let mut out: List[String] = []
+    for w in lines {
+        if w.form == "on" {
+            list.push(mut out, word(pieces(w.rest, " "), 0))
+        }
+    }
+    sorted_set(out)
+}
+
+/// The diagnostics a workspace member printed for one of its files, or for no file.
+fn within(c: Checked, file: String) -> Checked {
+    let Judged(found) = c else {
+        return NoVerdict
+    }
+    let mut own: List[Fault] = []
+    for f in found {
+        if f.module == "" || f.module == file || string.ends_with(f.module, "/\(file)") {
+            list.push(mut own, clone(f))
+        }
+    }
+    Judged(own)
+}
+
+/// The case with each module of the package a `// fixture: package NAME DIR` line names added to it
+/// under a `// fixture: module` line, which keeps the module's own line numbers.
+fn with_packages(h: Host, text: String) -> Result[String, String] waits {
+    let mut out = clone(text)
+    for line in text_lines(text) {
+        if let Some(rest) = string.strip_prefix(line, "// fixture: package ") {
+            let words = pieces(string.from(rest), " ")
+            let dir = "core/\(word(words, 1))"
+            let mut found: List[String] = []
+            std.dir.glob(h.root, mut found, "\(dir)/*.hirsel") ?=> |_| "cannot list \(dir)"
+            for file in sorted_set(found) {
+                let module = string
+                    .from(option.unwrap(string.strip_suffix(after(file, "\(dir)/"), ".hirsel")))
+                string.push(
+                    mut out, "\n// fixture: module \(words[0]) \(module)\n\(read_text(h, file)?)",
+                )
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every case, and each program or fixture beside them that states an expectation.
+fn read_cases(h: Host) -> Result[List[Case], String] waits {
+    let mut out: List[Case] = []
+    for home in [CASE_ROOT, "core/front/runtime", "core/front/fixtures"] {
+        let mut found: List[String] = []
+        std.dir.glob(h.root, mut found, "\(home)/**/*.hirsel") ?=> |_| "cannot list \(home)"
+        for file in sorted_set(found) {
+            let text = read_text(h, file)?
+            let lines = wants(text)
+            let path = if home == CASE_ROOT {
+                after(file, "\(CASE_ROOT)/")
+            } else if list.is_empty(lines) {
+                continue
+            } else {
+                clone(file)
+            }
+            list.push(mut out, Case(path: path, text: with_packages(h, text)?, lines: lines))
+        }
+    }
+    Ok(out)
+}
+
+/// Writes a case's packages into `dir` of the scratch directory; its own is `dir/app`.
+fn stage(h: Host, dir: String, text: String, tests: String) -> Result[(), String] waits {
+    let all = parts(text)
+    let mut files: List[(String, String)] = [("app/hirsel.hdata", case_manifest(text, all, tests))]
+    let mut members: List[String] = ["app"]
+    for part in all {
+        let name = if part.package == "app" {
+            "app"
+        } else {
+            let name = dependency_name(part.package)
+            list.push(mut members, clone(name))
+            list.push(
+                mut files,
+                ("\(name)/hirsel.hdata", package_text(name, [clone(part.module)], [], "")),
+            )
+            name
+        }
+        list.push(mut files, ("\(name)/\(part.module).hirsel", clone(part.text)))
+    }
+    if tests != "" {
+        list.push(mut files, ("app/runs.hirsel", clone(tests)))
+    }
+    if list.len(members) > 1 {
+        let mut listed = string.new()
+        string.join(mut listed, members, "\", \"")
+        list.push(
+            mut files,
+            ("hirsel.hdata", "pkg_v1.Workspace(\n    members: [\"\(listed)\"],\n)\n"),
+        )
+    }
+    for member in members {
+        let _ = std.dir.create_dir_all(h.scratch, "\(dir)/\(member)") ?=> |_| "cannot create \(dir)"
+    }
+    for (name, body) in files {
+        std.file.write(h.scratch, "\(dir)/\(name)", string.as_bytes(body))
+            ?=> |_| "cannot write \(dir)/\(name)"
+    }
+    Ok(())
+}
+
+/// The cases in launch order. One that checks the runner or the store takes minutes where the rest
+/// take milliseconds, and results are read in launch order, so those go last and overlap.
+fn slowest_last(cases: List[Case]) -> List[u64] {
+    let mut quick: List[u64] = []
+    let mut slow: List[u64] = []
+    for i in 0u64 .. list.len(cases) {
+        match library(cases[i].text) {
+            None | Some("std") => list.push(mut quick, i),
+            Some(_) => list.push(mut slow, i),
+        }
+    }
+    list.extend(mut quick, slow)
+    quick
+}
+
+/// What a launch is for: the case it belongs to and which of its `Launches` it fills.
+type Purpose = Check(u64) | Again(u64) | Test(u64) | Target(u64, String)
+
+/// Why a case's tests did not build, or `None` when they did.
+fn unbuilt_note(path: String, tested: Tested) -> Option[String] {
+    match tested {
+        Unbuilt(module, message) => Some("\(path) \(module): \(message)"),
+        NoReport => Some("\(path): no report"),
+        Bodies(_, _) => None,
+    }
+}
+
+fn judged_rows(
+    h: Host,
+    cases: List[Case],
+    dir: String,
+    rel: String,
+    mut notes: List[String],
+) -> Result[List[String], String] waits {
+    let mut commands: List[List[String]] = []
+    let mut purposes: List[Purpose] = []
+    for i in slowest_last(cases) {
+        let c = cases[i]
+        if string.starts_with(c.path, "ffi/") {
+            let (member, _) = option.unwrap(string.rsplit_once(c.path, "/"))
+            list.push(mut commands, ["check", "\(CASE_ROOT)/\(member)", "--json"])
+            list.push(mut purposes, Check(i))
+            continue
+        }
+        let tests = test_source(c.text, c.lines)
+        stage(h, "\(dir)/c\(i)", c.text, tests)?
+        let at = "\(rel)/c\(i)/app"
+        list.push(mut commands, ["check", clone(at), "--json"])
+        list.push(mut purposes, Check(i))
+        if list.any(
+            c.lines,
+            scoped fn(w: Want) -> bool {
+                w.form == "cached"
+            },
+        ) {
+            list.push(mut commands, ["check", clone(at), "--json"])
+            list.push(mut purposes, Again(i))
+        }
+        if tests != "" {
+            list.push(mut commands, test_launch(at, c.text, tests, None))
+            list.push(mut purposes, Test(i))
+        }
+        for target in other_targets(c.lines) {
+            list.push(
+                mut commands,
+                if tests != "" {
+                    test_launch(at, c.text, tests, Some(clone(target)))
+                } else {
+                    ["build", clone(at), "--json", "--target", clone(target), "-o", "\(at).out"]
+                },
+            )
+            list.push(mut purposes, Target(i, clone(target)))
+        }
+    }
+    let done = hirsel_each(h, commands, WIDTH)?
+    let mut launches: List[Launches] = []
+    for _ in cases {
+        list.push(mut launches, Launches(check: NoVerdict, again: None, test: None, targets: []))
+    }
+    for k in 0u64 .. list.len(done) {
+        let (code, text) = (done[k].code, done[k].out)
+        match purposes[k] {
+            Check(i) => {
+                let read = read_check(code, text)
+                launches[i].check = if string.starts_with(cases[i].path, "ffi/") {
+                    let (_, file) = option.unwrap(string.rsplit_once(cases[i].path, "/"))
+                    within(read, file)
+                } else {
+                    read
+                }
+            },
+            Again(i) => {
+                launches[i].again = Some(read_check(code, text))
+            },
+            Test(i) => {
+                let tested = read_test(code, text)
+                if let Some(note) = unbuilt_note(cases[i].path, tested) {
+                    list.push(mut notes, take note)
+                }
+                launches[i].test = Some(tested)
+            },
+            Target(
+                i,
+                target,
+            ) => list.push(mut launches[i].targets, (clone(target), read_test(code, text))),
+        }
+    }
+    let mut out: List[String] = []
+    for i in 0u64 .. list.len(cases) {
+        let c = cases[i]
+        list.push(mut out, case_row(c.path, list.len(c.lines), judge(c.text, c.lines, launches[i])))
+    }
+    Ok(out)
+}
+
+fn first_word(line: String) -> String {
+    word(pieces(line, " "), 0)
+}
+
+/// The ways the ledger and this run disagree. A `retired PATH COMMIT` row accounts for a case the
+/// corpus no longer has, so its file must be gone. `lost` is never an outcome a row may hold.
+fn case_drift(ledger: List[String], rows: List[String]) -> List[String] {
+    let mut problems: List[String] = []
+    let mut kept: List[String] = []
+    let mut retired: List[String] = []
+    let mut paths: List[String] = []
+    for line in rows {
+        list.push(mut paths, first_word(line))
+        if string.contains(line, " lost:") {
+            list.push(mut problems, "no verdict: \(line)")
+        }
+    }
+    for line in ledger {
+        if string.starts_with(line, "//") || line == "" {
+            continue
+        }
+        if let Some(rest) = string.strip_prefix(line, "retired ") {
+            let words = pieces(rest, " ")
+            if list.len(words) != 2 || string.byte_len(words[1]) < 10 {
+                list.push(mut problems, "retired without its commit: \(line)")
+            }
+            if list.contains(paths, words[0]) {
+                list.push(mut problems, "retired but still in the corpus: \(words[0])")
+            }
+            list.push(mut retired, clone(words[0]))
+        } else {
+            list.push(mut kept, clone(line))
+        }
+    }
+    if list.len(sorted_set(retired)) != list.len(retired) {
+        list.push(mut problems, "a case is retired twice")
+    }
+    differ(mut problems, kept, rows, "ledger", "this run")
+    problems
+}
+
+/// The outcomes the rows hold and how many expectations each one covers.
+fn case_tally(rows: List[String]) -> List[(String, u64)] {
+    let mut names: List[String] = []
+    let mut all: List[String] = []
+    for line in rows {
+        let words = pieces(line, " ")
+        for i in 2u64 .. list.len(words) {
+            let (name, places) = option.unwrap(string.split_once(words[i], ":"))
+            for _ in pieces(string.from(places), ",") {
+                list.push(mut all, string.from(name))
+            }
+            list.push(mut names, string.from(name))
+        }
+    }
+    let mut out: List[(String, u64)] = []
+    for name in sorted_set(names) {
+        let mut n = 0u64
+        for other in all {
+            if other == name {
+                n += 1
+            }
+        }
+        list.push(mut out, (clone(name), n))
+    }
+    out
+}
+
+fn case_labels(rows: List[String], problems: List[String]) -> List[String] {
+    if list.is_empty(problems) && !list.is_empty(rows) {
+        return []
+    }
+    ["law:\(CASE_PACKAGE):inventory"]
+}
+
+fn text_lines(text: String) -> List[String] {
+    let mut out: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        list.push(mut out, string.from(line))
+    }
+    out
+}
+
+fn joined(lines: List[String]) -> String {
+    let mut out = string.new()
+    for line in lines {
+        string.push(mut out, "\(line)\n")
+    }
+    out
+}
+
+fn corpus(h: Host, o: Options) -> Result[u64, String] waits {
+    let base = checkout_path(o.root, o.scratch, "--scratch")?
+    let cases = read_cases(h)?
+    let programs = read_programs(h)?
+    let documents = read_documents(h)?
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
+    string.push(mut name, "hirsel-cases-")
+    let _ = std.dir.create_temp(h.scratch, mut name)
+        ?=> |_| "cannot create a scratch dir in \(o.scratch)"
+    let rel = "\(base)/\(name)"
+    let mut notes: List[String] = []
+    let shown = document_rows(h, documents, name, rel)
+    let judged = judged_rows(h, cases, name, rel, mut notes)
+    let ran = program_rows(h, programs, name, rel, mut notes)
+    let _ = std.dir.remove_all(h.scratch, name)
+    let mut rows = judged?
+    for more in [ran?, shown?] {
+        for line in more {
+            list.push(mut rows, clone(line))
+        }
+    }
+    write_out(h, "\(o.logs)/cases.txt", joined(rows))?
+    write_out(h, "\(o.logs)/unbuilt.txt", joined(notes))?
+    let problems = case_drift(text_lines(read_text(h, CASE_LEDGER)?), rows)
+    let mut stated = 0u64
+    for c in cases {
+        stated += list.len(c.lines)
+    }
+    let mut passages = 0u64
+    for d in documents {
+        passages += list.len(d.passages)
+    }
+    say(h, "front cases: \(list.len(cases)) files, \(stated) expectations")?
+    say(h, "programs: \(list.len(programs))")?
+    say(h, "documents: \(list.len(documents)) files, \(passages) passages")?
+    for (name, n) in case_tally(rows) {
+        say(h, "  \(name): \(n)")?
+    }
+    for line in problems {
+        warn(h, line)?
+    }
+    publish(h, o, case_labels(rows, problems))?
+    if list.is_empty(problems) {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
+}

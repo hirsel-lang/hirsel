@@ -123,7 +123,7 @@ jobs:
         timeout-minutes: 15
         run: |
           sudo apt-get update
-          sudo apt-get install -y zstd
+          sudo apt-get install -y file ripgrep zstd
           compiler=$(tools/compiler-cycle native)
           test -x "$compiler"
           echo "HIRSEL_BIN=$compiler" >> "$GITHUB_ENV"
@@ -219,6 +219,45 @@ jobs:
             "$compiler" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work/files" > "$work/exec.hdata"
           "$compiler" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
             --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" evidence race shell repro reduction starvation laws coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind entry timeouts
+      - name: Admit, launch and refuse issued programs
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p target
+          work=$(mktemp -d target/launch.XXXXXXXX)
+          for mode in issued registry admission depot; do
+            mkdir "$work/$mode"
+            "$HIRSEL_BIN" build tools/tests/launch --frozen --grant "ReadOnlyDir=$PWD" --dir "$PWD/$work/$mode" \
+              --grant Stdin --grant Stdout --grant Stderr -o "$work/stage-$mode"
+            "$work/stage-$mode" "$mode" > "$work/$mode.args"
+            "$HIRSEL_BIN" lock "$work/$mode" --offline
+          done
+          red=()
+          run() {
+            mapfile -t laws < "$work/$1.args"
+            (( ${#laws[@]} )) && "$HIRSEL_BIN" test "$work/$2" --all --frozen --rerun --no-cache-write -j 2 --test-timeout 30 "${@:3}" "${laws[@]}" || red+=("$1")
+          }
+          run issued issued
+          run registry registry --grant Clock --grant Random --grant Tasks
+          run admission admission/hirsel-code-admission
+          run depot depot --grant Clock --grant Random --grant Tasks --grant Net
+          if (( ${#red[@]} )); then printf 'red launch laws: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Deliver resolver rows and check metadata consumers
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          compiler=$(realpath "$HIRSEL_BIN")
+          mkdir -p target
+          work=$(mktemp -d target/development.XXXXXXXX)
+          printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "%s", args: [[Lit("lock"),Lit("delivery"),Rest],[Lit("run"),Lit("delivery"),Rest],[Lit("check"),Lit("metadata"),Lit("--frozen")],[Lit("test"),Lit("metadata"),Rest],[Lit("lock"),Lit("resolver"),Rest],[Lit("test"),Lit("resolver"),Rest]], env: [("HOME", Fixed("%s")), ("PATH", Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR", Fixed("%s"))], dirs: [("work", "%s")]))])\n' \
+            "$compiler" "$compiler" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work" > "$work/exec.hdata"
+          "$compiler" build tools/tests/development --frozen --grant Tasks --grant "Exec=$work/exec.hdata hirsel" \
+            --grant "ReadOnlyDir=$PWD" --dir "$PWD/$work" --grant Stderr -o "$work/gate"
+          for mode in metadata resolver; do
+            "$work/gate" "--hirsel-exec=$work/exec.hdata hirsel" "$mode"
+          done
       - name: Seal, use, deliver and refuse synthetic secrets
         if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
         timeout-minutes: 25
@@ -347,6 +386,55 @@ jobs:
           "$shells/launch-tests" "$shells/driver" "$shells" rsa-fuzz x86_64 "$ssl" "$GITHUB_RUN_NUMBER" 1 || status=1
           "$shells/launch-tests" "$shells/driver" "$shells" rsa-fault x86_64 "$ssl" "$GITHUB_RUN_NUMBER" 500 8 || status=1
           exit "$status"
+      - name: Run the native runtime harness
+        if: ${{ !cancelled() && steps.direct-probes.outcome == 'success' }}
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          export LC_ALL=C HIRSEL_MAX_JOBS=2
+          tools=target/runtime-laws
+          mkdir -p "$tools"
+          cp target/runtime-tools/rt-build "$tools/"
+          target/runtime-tools/host target/runtime-tools/driver build runtime target/runtime-tools/rt-build "$tools" linux-x86_64
+          (cd compiler && "$HIRSEL_BIN" build hirsel-compiler -o kernel-direct && mv kernel-direct "$GITHUB_WORKSPACE/$tools/")
+          cat runtime/hirsel-native-tests/launcher.hirsel runtime/tests/native/{posix.inc,posix.hirsel,linux.hirsel} |
+            "$tools/rt-build" --runtime-build --emit=obj --target=linux-x86_64 > "$tools/launch.o"
+          cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_native_tests "$tools/launch.o" -o "$tools/launch"
+          "$HIRSEL_BIN" build runtime/hirsel-native-tests --frozen -o "$tools/driver"
+          # The host and contained modes start children in a control group this user owns.
+          sudo systemctl start "user@$UID"
+          export XDG_RUNTIME_DIR=/run/user/$UID
+          red=()
+          for mode in host reactor contained exec programs recipes crash frames symbols; do
+            systemd-run --user --scope -q -p Delegate=yes "$tools/launch" "$tools/driver" "$tools" "$mode" "$HIRSEL_BIN" || red+=("$mode")
+          done
+          if (( ${#red[@]} )); then printf 'red native modes: %s\n' "${red[*]}" >&2; exit 1; fi
+      - name: Publish to a Store through the receiver and lose its acknowledgement
+        if: ${{ !cancelled() && steps.direct-probes.outcome == 'success' }}
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          export LC_ALL=C HIRSEL_MAX_JOBS=2
+          root=$PWD
+          compiler=$(realpath "$HIRSEL_BIN")
+          kit=$(dirname "$compiler")
+          identity=$("$compiler" --version | awk '$1 == "compiler" {print $2}')
+          work=$(mktemp -d "$root/target/store-retain.XXXXXXXX")
+          cp -R runtime/hirsel-store-retain/driver "$work/"
+          cd "$work"
+          "$compiler" build driver --frozen --dir . --grant "ReadOnlyDir=$root" --grant Stdin --grant Stdout --grant Stderr --grant Args -o check-retain
+          "$root/target/runtime-tools/rt-build" --runtime-build --emit=obj --target=linux-x86_64 < driver/launch.hirsel > launch.o
+          cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_retain_driver launch.o -o launch
+          retain() { ./launch ./check-retain "$@"; }
+          retain stage project "$identity" "$identity" tools/hirsel-precompile
+          retain request "$compiler" project "$root/core"
+          retain grants "$kit" "$root" "$work" grants
+          retain stage client "$identity" "$identity" tools/hirsel-precompile
+          ./check-retain consumer client
+          retain build "$kit" "$root" project linux-x86_64 image
+          retain linkage image
+          retain build "$kit" "$root" client linux-x86_64 consumer
+          retain live "$work/image/hirsel-store-retain" "$work/consumer/hirsel-store-retain" "$identity" "$identity" live-run
       - name: Test the cryptographic kernels for secret-dependent time
         if: ${{ !cancelled() && steps.direct-probes.outcome == 'success' }}
         timeout-minutes: 60
@@ -527,7 +615,15 @@ jobs:
           "$compiler" build . --frozen --grant Clock --grant Stderr --grant 'Net=Connect 127.0.0.1/32 1-65535' \
             --grant 'Exec=exec.hdata chromedriver' --dir pages -o viewer
           ./viewer '--hirsel-exec=exec.hdata chromedriver' "$work/pages" "$(command -v google-chrome)"
-      - name: Run the SDK client board laws in process
+      - name: Install signed releases over a hostile network
+        if: ${{ !cancelled() && steps.native-cli.outcome == 'success' }}
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          node tools/self-hosting/transport.test.mjs "$HIRSEL_BIN"
+          node tools/self-hosting/dist-install.test.mjs "$HIRSEL_BIN"
+          node tools/self-hosting/dist-install.test.mjs "$HIRSEL_BIN" --https
+      - name: Run the SDK client laws
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -536,10 +632,11 @@ jobs:
           mkdir "$work/tests"
           cp -R tools/sdk-bindings/client/dist "$work/client"
           cp -R tools/sdk-bindings/client/protocol tools/sdk-bindings/client/http-subscribe.* "$work/client/"
-          cp -R tools/sdk-bindings/client/tests/board "$work/tests/"
+          cp -R tools/sdk-bindings/client/tests/{board,local-reads.json,local-laws.mjs,node-storage-wal.mjs} "$work/tests/"
           echo '{"private":true,"type":"module"}' > "$work/package.json"
+          node --test tools/sdk-bindings/client/tests/{managed-wire,ordered,receipt-path}.mjs
           cd "$work"
-          node --test --test-concurrency=1 tests/board/board.test.ts
+          node --test --test-concurrency=1 tests/board/board.test.ts tests/local-laws.mjs tests/node-storage-wal.mjs
   frontend-fuzz:
     name: Frontend fuzzing and Fleet scale
     needs:

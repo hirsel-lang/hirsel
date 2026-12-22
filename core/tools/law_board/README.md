@@ -56,4 +56,28 @@ Set `PART` to the matrix part, and upload `target/law-board/labels.json` and
 `target/law-board/bodies.json`. `--packages M,M..` limits the run to the named members before
 `--part` applies; it is for debugging.
 
+## Language cases and documented examples
+
+With the same policy, `--scope corpus` checks, builds and runs every `// expect:` line in
+`core/front/cases` and every program in `docs/`, then compares the outcome of each line with the
+ledger `core/front/cases.txt`. This is the manual command; Linux CI runs it as `front-corpus`:
+
+```bash
+"$HIRSEL_BIN" run core/tools/law_board --offline --grant Stdout --grant Stderr \
+  --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/scratch" -- \
+  --root "$PWD" --scratch "$scratch" --logs "$work/logs" --scope corpus
+```
+
+Any difference is red as `law:local/front_cases@1:inventory` and is printed with its case. The run
+writes the ledger it saw to `cases.txt` in the log directory.
+[The corpus README](../../front/README.md) describes the ledger.
+
+## Seeded runs
+
+`--seeds N --seed-base K` runs every law of the seeded packages in `seeds.hirsel` under
+`hirsel test --sim` at N seeds from K. The VOPR workflow passes seeds that depend on its run number. Each law
+owes one fresh body per seed. A canary law that must fail at odd seeds shows that the seed reaches
+the program. Laws that need a live `Dir`, `Net` or `Random` grant have no seeded form and are
+printed as `no native seed`. To replay a red, pass its seed as K with `--seeds 1`.
+
 The laws run with `hirsel test core/tools/law_board --all`.

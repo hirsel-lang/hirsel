@@ -4,14 +4,15 @@
 //
 //   hirsel run core/tools/law_board --grant Stdout --grant Stderr --grant "Exec=POLICY hirsel" \
 //       --dir . --dir SCRATCH -- --root ABS --scratch ABS_SCRATCH --logs DIR --test-cache DIR \
-//       [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries]
+//       [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries
+//        | --scope corpus | --seeds N --seed-base K]
 //
 // The policy's `hirsel` profile runs in the policy dir `repo` (ABS) and takes TMPDIR from the
 // caller. SCRATCH is the checkout-relative form of ABS_SCRATCH, where each member gets a fresh
 // TMPDIR. Output paths are checkout-relative. core/tools/law_board/README.md has the policy.
 
 const USAGE: String =
-    "usage: law_board --root ABS --scratch ABS --logs DIR [--test-cache DIR] [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries]"
+    "usage: law_board --root ABS --scratch ABS --logs DIR [--test-cache DIR] [--labels F] [--part I/N --bodies F] [--packages M,M.. | --changed FILE | --scope libraries | --scope corpus | --seeds N --seed-base K]"
 
 pub type Options {
     root: String,
@@ -24,6 +25,9 @@ pub type Options {
     packages: Option[List[String]],
     changed: Option[String],
     libraries: bool,
+    corpus: bool,
+    seeds: Option[u64],
+    seed_base: u64,
 }
 
 fn options(words: List[String]) -> Result[Options, String] {
@@ -38,6 +42,9 @@ fn options(words: List[String]) -> Result[Options, String] {
         packages: None,
         changed: None,
         libraries: false,
+        corpus: false,
+        seeds: None,
+        seed_base: 0,
     )
     let n = list.len(words)
     let mut i = 0u64
@@ -63,10 +70,16 @@ fn options(words: List[String]) -> Result[Options, String] {
             o.part = Some(parse_part(v)?)
         } else if w == "--bodies" {
             o.bodies = Some(v)
+        } else if w == "--seeds" {
+            o.seeds = Some(decimal(v) ?=> |_| "--seeds takes a number")
+        } else if w == "--seed-base" {
+            o.seed_base = decimal(v) ?=> |_| "--seed-base takes a number"
         } else if w == "--changed" {
             o.changed = Some(v)
         } else if w == "--scope" && v == "libraries" {
             o.libraries = true
+        } else if w == "--scope" && v == "corpus" {
+            o.corpus = true
         } else if w == "--packages" {
             let mut names: List[String] = list.new()
             let mut at = 0u64
@@ -93,6 +106,25 @@ fn options(words: List[String]) -> Result[Options, String] {
                 && (option.is_some(o.packages) || option.is_some(o.part))
         ) {
         return Error("changed or library runs cannot narrow the package set")
+    }
+    if o.corpus
+        && (
+            o.libraries
+                || option.is_some(o.changed)
+                || option.is_some(o.packages)
+                || option.is_some(o.part)
+        ) {
+        return Error("a corpus run covers every case")
+    }
+    if option.is_some(o.seeds)
+        && (
+            o.corpus
+                || o.libraries
+                || option.is_some(o.changed)
+                || option.is_some(o.packages)
+                || option.is_some(o.part)
+        ) {
+        return Error("a seeded run covers every seeded law")
     }
     Ok(o)
 }
@@ -281,7 +313,7 @@ fn run_member(h: Host, o: Options, member: String) -> Result[Outcome, String] wa
             return Ok(Outcome(labels: ["law:\(package):inventory"], lines: [], body: false))
         },
     }
-    let mut result = Outcome(labels: [], lines: [], body: true)
+    let mut result = Outcome(labels: unlisted_evidence(member, expected), lines: [], body: true)
     let lost = lost_cases(h, member, package, expected)?
     for line in lost.lines {
         warn(h, "\(path): \(line)")?
@@ -289,8 +321,10 @@ fn run_member(h: Host, o: Options, member: String) -> Result[Outcome, String] wa
     for label in lost.labels {
         list.push(mut result.labels, clone(label))
     }
+    let mut part = 0u64
     for batch in batches(member, expected)? {
-        let got = run_batch(h, o, member, package, has_tests, cwd, batch)?
+        let got = run_batch(h, o, member, package, has_tests, cwd, part, batch)?
+        part += 1
         result.body = result.body && got.body
         for label in got.labels {
             list.push(mut result.labels, clone(label))
@@ -306,9 +340,12 @@ fn run_batch(
     package: String,
     has_tests: bool,
     cwd: String,
+    part: u64,
     expected: List[String],
 ) -> Result[Outcome, String] waits {
-    let logs = if member == "core/sdk_client" && list.contains(expected, RECORDINGS) {
+    let logs = if launches(member) > 1 {
+        "\(o.logs)/\(member)/part-\(part)"
+    } else if member == "core/sdk_client" && list.contains(expected, RECORDINGS) {
         "\(o.logs)/\(member)/recordings"
     } else {
         "\(o.logs)/\(member)"
@@ -326,6 +363,8 @@ fn run_batch(
     } else {
         test_command(member, o.test_cache, has_tests)
     }
+    let mut command = take command
+    select_part(mut command, member, part, expected)
     let dir = if local_root(member) || member == "runner" || member == "platform" {
         package_path(member)
     } else {
@@ -360,6 +399,12 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
     }
     o.bodies = bodies_path
     publish(h, o, opening())?
+    if o.corpus {
+        return corpus(h, o)
+    }
+    if let Some(count) = o.seeds {
+        return sweep(h, o, o.seed_base, count)
+    }
     let mut selected: List[String] = []
     if !o.libraries {
         selected = selection(o, workspace_members(h)?)?
@@ -385,7 +430,13 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
     }
     let mut b = board()
     for member in selected {
-        let outcome = run_member(h, o, member)?
+        let outcome = match run_member(h, o, member) {
+            Ok(take ran) => ran,
+            Error(why) => {
+                warn(h, "\(package_path(member)): \(why)")?
+                unloaded(member)
+            },
+        }
         let published = record(mut b, outcome)
         publish(h, o, published)?
     }

@@ -1,0 +1,279 @@
+// Runs every law that takes a simulation seed over a range of seeds: `hirsel test --sim`. A law
+// takes one through a `seed_grant: Env` parameter. Each law must run once at each seed. The canary
+// fails at odd seeds by design, so a sweep that lost its seeds or its verdicts is not green.
+
+const CANARY: String = "/campaign_canary_laws/seed_residue"
+
+/// Laws the simulated launcher refuses to start. A law listed here that runs again is red, so the
+/// fix deletes its row.
+fn unlaunched() -> List[String] {
+    ["local/stdtests@1/http_connection_request/http_waiting_handler_trap_law"]
+}
+
+/// Its record outgrows the simulation capture limit at some seeds, which is no verdict on the law.
+const OVERSIZED: String = "store@1/store/test_l69_random_arm"
+
+/// The members with seeded laws and how many each sweeps at least.
+fn seeded_packages() -> List[(String, u64)] {
+    [
+        ("core", 1),
+        ("core/core/tests", 2),
+        ("core/std/tests", 68),
+        ("fleet", 3),
+        ("lease_directory", 1),
+        ("platform", 0),
+        ("runner", 1),
+        ("store", 14),
+    ]
+}
+
+/// A package's seeded laws. `live` ones also take a `Dir`, `Net` or `Random`, which
+/// `hirsel test --sim` refuses, so no native run gives them a seed.
+type Seeded {
+    names: List[String],
+    kinds: List[String],
+    live: List[String],
+}
+
+fn seeded_laws(package: String, files: List[CaseFile]) -> Seeded {
+    let mut out = Seeded(names: [], kinds: [], live: [])
+    for file in files {
+        let Some(module) = file.module else {
+            continue
+        }
+        let mut test = false
+        for line in text_lines(file.text) {
+            if string.starts_with(line, "@test") {
+                test = true
+                continue
+            }
+            if !test || !string.starts_with(line, "fn ") {
+                continue
+            }
+            test = false
+            let Some(name) = function_name(line) else {
+                continue
+            }
+            let Some(s) = signature(file.text, name) else {
+                continue
+            }
+            if !list.contains(s.params, "seed_grant: Env") {
+                continue
+            }
+            let mut definition = "\(package)/"
+            string.push_replaced(mut definition, module, ".", "/")
+            let mut kinds: List[String] = []
+            for param in s.params {
+                list.push(
+                    mut kinds,
+                    match string.split_once(param, ": ") {
+                        Some((_, "Dir")) => "Fs",
+                        Some((_, kind)) => string.from(kind),
+                        None => continue,
+                    },
+                )
+            }
+            if list.any(
+                kinds,
+                scoped fn(k: String) -> bool {
+                    list.contains(["Fs", "Net", "Random"], k)
+                },
+            ) {
+                list.push(mut out.live, "\(definition)/\(name)")
+                continue
+            }
+            list.push(mut out.names, "\(definition)/\(name)")
+            for kind in kinds {
+                list.push(mut out.kinds, clone(kind))
+            }
+        }
+    }
+    out
+}
+
+fn seed_command(
+    member: String,
+    names: List[String],
+    kinds: List[String],
+    first: u64,
+    count: u64,
+) -> List[String] {
+    let mut out: List[
+        String,
+    ] = [
+        "test",
+        package_path(member),
+        "--all",
+        "--sim",
+        "--seeds", "\(count)",
+        "--seed-base", "\(first)",
+        "--locked",
+        "--json",
+        "--rerun",
+        "--package-store",
+        "core/vendor",
+        "--test-timeout",
+        "300",
+        "-j",
+        "4",
+    ]
+    for kind in sorted_set(kinds) {
+        list.push(mut out, "--grant")
+        list.push(mut out, clone(kind))
+    }
+    for name in names {
+        list.push(mut out, "--exact")
+        list.push(mut out, clone(name))
+    }
+    out
+}
+
+fn outgrew(v: Verdict) -> bool {
+    str_at(option.unwrap_or(get(v.row, "failure"), Null), "kind") == Some("sim_capture")
+}
+
+/// The red labels of one package's sweep: a law that failed at some seed, and `:evidence` for a
+/// law that did not run exactly once at each seed.
+fn seed_labels(names: List[String], first: u64, count: u64, tests: List[Verdict]) -> List[String] {
+    let mut out: List[String] = []
+    for name in names {
+        for seed in first .. first + count {
+            let mut runs = 0u64
+            let mut green = false
+            for v in tests {
+                if v.definition == name && int_at(v.row, "seed") == Some(seed) && ran_body(v) {
+                    runs += 1
+                    green = is_green(v) || (name == OVERSIZED && outgrew(v))
+                }
+            }
+            if runs != 1 {
+                list.push(mut out, "law:\(name):evidence")
+            } else if green == (string.ends_with(name, CANARY) && seed % 2 == 1) {
+                list.push(mut out, "law:\(name)")
+            }
+        }
+    }
+    sorted_set(out)
+}
+
+/// The labels left once `unlaunched` laws are set against what they did.
+fn against_unlaunched(names: List[String], red: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for label in red {
+        if !list.any(
+            unlaunched(),
+            scoped fn(n: String) -> bool {
+                label == "law:\(n):evidence"
+            },
+        ) {
+            list.push(mut out, clone(label))
+        }
+    }
+    for name in unlaunched() {
+        if list.contains(names, name) && !list.contains(red, "law:\(name):evidence") {
+            list.push(mut out, "law:\(name)")
+        }
+    }
+    sorted_set(out)
+}
+
+fn seed_rows(h: Host, member: String, ran: Ran) -> Result[List[Verdict], String] waits {
+    match read_report(ran.out, member) {
+        Got(report) => Ok(clone(report.tests)),
+        _ => {
+            warn(h, "\(member): no report (exit \(ran.code)): \(ran.err)")?
+            Ok([])
+        },
+    }
+}
+
+/// Every law in one launch, except the `unlaunched`, whose refusal would take the report with it.
+/// If the launch still has no report, each law gets a launch of its own.
+fn seed_runs(
+    h: Host,
+    o: Options,
+    member: String,
+    laws: Seeded,
+    first: u64,
+    count: u64,
+) -> Result[List[Verdict], String] waits {
+    let mut shared: List[String] = []
+    let mut alone: List[String] = []
+    for name in laws.names {
+        if list.contains(unlaunched(), name) {
+            list.push(mut alone, clone(name))
+        } else {
+            list.push(mut shared, clone(name))
+        }
+    }
+    let together = hirsel(h, seed_command(member, shared, laws.kinds, first, count), [], "")?
+    write_out(h, "\(o.logs)/\(member)/tests.jsonl", together.out)?
+    let mut out = seed_rows(h, member, together)?
+    if list.is_empty(out) {
+        for name in shared {
+            list.push(mut alone, clone(name))
+        }
+    }
+    let mut commands: List[List[String]] = []
+    for name in alone {
+        list.push(mut commands, seed_command(member, [clone(name)], laws.kinds, first, count))
+    }
+    for ran in hirsel_each(h, commands, 4)? {
+        for v in seed_rows(h, member, ran)? {
+            list.push(mut out, clone(v))
+        }
+    }
+    Ok(out)
+}
+
+fn sweep(h: Host, o: Options, first: u64, count: u64) -> Result[u64, String] waits {
+    if count < 2 {
+        return Error("--seeds takes at least 2, so the canary meets a seed it must fail at")
+    }
+    let mut labels: List[String] = []
+    let mut swept = 0u64
+    let mut unseeded = 0u64
+    for (member, least) in seeded_packages() {
+        let (package, _) = manifest(h, member)?
+        let laws = seeded_laws(package, case_files(h, package_path(member))?)
+        for name in laws.live {
+            say(h, "no native seed: \(name)")?
+        }
+        unseeded += list.len(laws.live)
+        let found = list.len(laws.names)
+        if found < least {
+            warn(h, "\(member): \(found) seeded laws, at least \(least) expected")?
+            list.push(mut labels, "law:\(package):inventory")
+        }
+        if found == 0 {
+            continue
+        }
+        let tests = seed_runs(h, o, member, laws, first, count)?
+        let red = against_unlaunched(laws.names, seed_labels(laws.names, first, count, tests))
+        for label in red {
+            warn(h, label)?
+            list.push(mut labels, clone(label))
+        }
+        for v in tests {
+            if outgrew(v) {
+                say(h, "record over the capture limit: \(v.definition)")?
+            }
+            if list.contains(red, "law:\(v.definition)") && !is_green(v) {
+                if let Some(line) = str_at(v.row, "sim_replay") {
+                    warn(h, line)?
+                }
+            }
+        }
+        say(h, "\(member): \(found) seeded laws")?
+        swept += found
+    }
+    say(
+        h, "\(swept) laws at seeds \(first) to \(first + count - 1), \(unseeded) without a native seed",
+    )?
+    publish(h, o, sorted_set(labels))?
+    if list.is_empty(labels) {
+        Ok(0)
+    } else {
+        Ok(1)
+    }
+}
