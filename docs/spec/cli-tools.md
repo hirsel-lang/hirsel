@@ -542,7 +542,8 @@ approves: the command exits 1 with `missing --grant KIND`, naming the first one.
   jobs for ordinals of one test instance at a time.
 - **`--entry DEFINITION -o PATH`** builds the entry DEFINITION, as `build --entry`
   does, from the package with its test sources and test dependencies, writes the
-  executable to PATH, and runs nothing. The executable holds only the command line's
+  executable to PATH, and runs nothing. It checks all of the package's other code
+  but no test body. The executable holds only the command line's
   `--grant` and `--dir` authority and its `--set build.root_limit`; the manifest's
   `tests` grants, dirs, limits and runs do not apply. It takes a single `--entry`;
   `--entry` without `-o` selects tests as `--exact` does.
