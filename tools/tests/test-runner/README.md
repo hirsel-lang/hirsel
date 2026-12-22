@@ -39,6 +39,9 @@ Nightly runs these:
 | `corpus` | A saved failure is replayed before a fresh search, a changed failure is told apart, and a stale case is retired. |
 | `rebind` | `--rebind-dir` moves one directory grant for one exact test, keeps its rights and the other bindings, reuses no cached run and prints a receipt. |
 
+`corpus` and `rebind` need a `hirsel` built from `eb103fb190` or later. An older one exits 70 with
+"test is not served by the Hirsel command line yet". At `30ff5ca339` the other eleven checks pass.
+
 `starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
 that exits 0 cannot starve: a parent waits for every child it drops or cancels
 ([CONC-8](../../../docs/spec/tasks.md)). The check runs dropped and cancelled children at four seeds
