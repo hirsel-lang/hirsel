@@ -1005,6 +1005,7 @@ can request local founder placement, which also verifies its Catalog attestation
 - **Drain ordering.** For a configured edge host, the controller records a withdrawal
   intent and removes every address of that host before it commits the roster's
   drain state. When Route 53 returns a change ID, the controller waits for `INSYNC`.
+  Time inside a provider call does not count as controller observer lag. Any other gap does.
   A retry rereads the provider's record set. Other addresses at the same name stay
   published. Provider errors leave the drain unaccepted and the
   node's Places in service. Fleet status reports the DNS failure, and repeating
