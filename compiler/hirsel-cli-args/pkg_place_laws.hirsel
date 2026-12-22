@@ -1,0 +1,191 @@
+fn place_offer(
+    given: String,
+    id: String,
+    root: Option[Inline[u8, 32]],
+    provider: pkg_resolve.Provider,
+) -> pkg_resolve.Offer {
+    let Some((name, _)) = string.split_once(id, "@") else {
+        fail("fixture id")
+    }
+    pkg_resolve.Offer(
+        given: clone(given),
+        id: clone(id),
+        name: clone(name),
+        major: 1u32,
+        root,
+        provider: clone(provider),
+    )
+}
+
+fn place_manifest(name: String, deps: String, tests: String) -> Bytes {
+    string.into_bytes(
+        "pkg_v1.Package(name: \"\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [], dependencies: [\(deps)], tests: Some(Tests(sources: [],dependencies: Some([\(tests)]))))",
+    )
+}
+
+type PlaceCase {
+    deps: String,
+    tests: String,
+    offer: pkg_resolve.Offer,
+    alias: Option[String],
+    workspace: bool,
+    in_tests: bool,
+    want: Result[(String, String), String],
+}
+
+fn place_case(
+    deps: String,
+    tests: String,
+    offer: pkg_resolve.Offer,
+    alias: Option[String],
+    scope: (bool, bool),
+    want: Result[(String, String), String],
+) -> PlaceCase {
+    let (workspace, in_tests) = scope
+    PlaceCase(
+        deps: clone(deps),
+        tests: clone(tests),
+        offer: clone(offer),
+        alias: clone(alias),
+        workspace,
+        in_tests,
+        want: clone(want),
+    )
+}
+
+fn run_place(case: PlaceCase) -> Result[(String, String), String] {
+    let mut ws = workspace(
+        [
+            member("local/app", "app", case.deps, case.tests)?,
+            member("local/support", "support", "", "")?,
+        ],
+        2,
+    )
+    ws.selected_idx = Some(0u64)
+    let mut captured: Map[String, Bytes] = map.new()
+    map.insert(mut captured, "hirsel.hdata", clone(ws.root_bytes))
+    map.insert(
+        mut captured,
+        "app/hirsel.hdata",
+        place_manifest("local/app", case.deps, case.tests),
+    )
+    let choice = pkg_resolve.Choice(
+        alias: clone(case.alias),
+        workspace: case.workspace,
+        tests: case.in_tests,
+        mask: 0u32,
+        names: [],
+    )
+    match pkg_resolve.place(ws, [clone(case.offer)], choice, captured) {
+        Error(why) => Error(clone(why.message)),
+        Ok(placed) => {
+            let mut written = ""
+            for (path, _, after) in placed.edits {
+                let Some(text) = string.view_utf8(after) else {
+                    return Error("not text")
+                }
+                string.push(mut written, "\(path) \(text)\n")
+            }
+            Ok((clone(placed.items[0].result), take written))
+        }
+    }
+}
+
+/// Each row states the binding `docs/spec/packages.md` requires for one `hirsel add`.
+@test
+fn add_places_each_source_in_its_table_and_refuses_a_silent_rebind() -> Result[(), String] {
+    let old = [1u8; 32]
+    let new = [2u8; 32]
+    let archive = pkg_resolve.Pinned(source.lock.Archive("vendor/lib.hpkg"))
+    let fetched = place_offer("vendor/lib.hpkg", "example.test/lib@1", Some(new), archive)
+    let known = place_offer("vendor/lib.hpkg", "example.test/lib@1", Some(old), archive)
+    let support = place_offer("support", "local/support@1", None, pkg_resolve.FromMember("support"))
+    let toolchain = place_offer("std@1", "std@1", None, pkg_resolve.FromToolchain)
+    let bound = published(old, "Archive(\"../vendor/lib.hpkg\")")
+    let old_text = pkg_archive_core.root_display(old)
+    let new_text = pkg_archive_core.root_display(new)
+    let cases: List[PlaceCase] = [
+        place_case(
+            "",
+            "",
+            support,
+            Some("probe"),
+            (false, true),
+            Ok(("added", "        dependencies: Some([\n            (\"probe\", Path(package: \"local/support\", major: 1, path: \"../support\"")),
+        ),
+        place_case(
+            "",
+            "",
+            known,
+            None,
+            (false, false),
+            Ok(("added", "locator: Archive(\"../vendor/lib.hpkg\")")),
+        ),
+        place_case(bound, "", known, None, (false, false), Ok(("unchanged", ""))),
+        place_case(
+            bound,
+            "",
+            fetched,
+            None,
+            (false, false),
+            Error(
+                "vendor/lib.hpkg is already bound to another root\n  bound: \(old_text)\n  fetched: \(new_text)\nto take the fetched root, run: hirsel update lib",
+            ),
+        ),
+        place_case(
+            bound,
+            "",
+            fetched,
+            Some("other"),
+            (false, true),
+            Error(
+                "vendor/lib.hpkg is already bound to another root\n  bound: \(old_text)\n  fetched: \(new_text)\nto take the fetched root, run: hirsel update lib",
+            ),
+        ),
+        place_case("", "", toolchain, None, (true, false), Ok(("added", "(\"std\", Inherit)"))),
+        place_case(
+            "",
+            "",
+            toolchain,
+            Some("base"),
+            (false, false),
+            Error("toolchain package std must keep alias std (got --as base)"),
+        ),
+        place_case(
+            path("support"),
+            "",
+            support,
+            Some("probe"),
+            (false, true),
+            Error(
+                "app/hirsel.hdata: dependencies.support already binds local/support@1; a test binding and a production binding need different packages",
+            ),
+        ),
+        place_case(
+            path("lib"),
+            "",
+            known,
+            None,
+            (false, false),
+            Error(
+                "app/hirsel.hdata: dependencies.lib already binds local/lib@1; pass --as to choose another alias",
+            ),
+        ),
+    ]
+    for case in cases {
+        let got = run_place(case)
+        let held = match (view got, view case.want) {
+            (Ok((result, written)), Ok((want, text))) => result == want
+                && string.contains(written, text)
+                && string.is_empty(text) == string.is_empty(written),
+            _ => got == case.want,
+        }
+        if !held {
+            match got {
+                Ok((result, written)) => fail("\(case.offer.given): \(result) \(written)"),
+                Error(why) => fail("\(case.offer.given): \(why)"),
+            }
+        }
+    }
+    Ok(())
+}

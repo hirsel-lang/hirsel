@@ -21,6 +21,8 @@ const DEP_ARCHIVE_LIMIT: u64 = 536870912u64
 
 const DEP_PACKAGE_LIMIT: u64 = 4096u64
 
+const DEP_CONTENT_LIMIT: u64 = 67108864u64
+
 fn dep_opt_has(names: List[String], flag: String) -> bool {
     dep_edit_core.dep_opt_has(names, flag)
 }
@@ -454,262 +456,248 @@ fn dep_open_store(store_opt: Option[String]) -> Result[Option[Dir], String] wait
     }
 }
 
-fn dep_check_root_member(
-    d: Dir,
+/// Verified content of one published or installed toolchain package.
+pub type Library {
+    id: String,
+    version: String,
+    minimum: (u32, u32, u32),
+    root: Inline[u8, 32],
+    source: String,
+    bindings: List[pkg_archive.DecodedBinding],
+    sources: List[pkg_archive.DecodedSource],
+    assets: List[(String, Bytes)],
+}
+
+pub fn library(
+    content: pkg_archive.DecodedContent,
+    root: Inline[u8, 32],
+    shown: String,
+) -> Result[Library, String] {
+    Ok(Library(
+        id: clone(content.id),
+        version: clone(content.version),
+        minimum: content.min_hirsel,
+        root,
+        source: clone(shown),
+        bindings: clone(content.bindings),
+        sources: pkg_archive.content_sources(content.raw)?,
+        assets: clone(content.assets),
+    ))
+}
+
+/// The root of an installed toolchain package. Its archive's entries join `pool`.
+pub fn toolchain_root(
+    packages: Result[Dir, String],
+    id: String,
+    mut pool: Map[String, pkg_archive.DecodedContent],
+) -> Result[Inline[u8, 32], String] waits {
+    let Some((name, major)) = string.split_once(id, "@") else {
+        return Error("invalid toolchain package \(id)")
+    }
+    let dir = match view packages {
+        Ok(dir) => dir,
+        Error(why) => return Error("toolchain package \(id) is not installed: \(why)"),
+    }
+    let mut raw: Bytes = list.new()
+    if let Error(_) = std.file.read_bounded(
+        dir,
+        mut raw,
+        "\(name)-\(major).hpkg",
+        DEP_ARCHIVE_LIMIT,
+    ) {
+        return Error("toolchain package \(id) is not installed")
+    }
+    let archive = pkg_archive_core.verify_installed_archive(
+        take raw,
+        DEP_ARCHIVE_LIMIT,
+        DEP_PACKAGE_LIMIT,
+    )?
+    for (root, content) in archive.entries {
+        let hex = pkg_archive.hex_digest(root)
+        if !map.contains(pool, hex) {
+            map.insert(mut pool, take hex, clone(content))
+        }
+    }
+    Ok(archive.head)
+}
+
+/// One resolved dependency row. Only a non-toolchain row has an authority ceiling.
+pub type Edge {
+    alias: String,
+    id: String,
+    field: String,
+    ceiling: Option[u32],
+}
+
+pub fn member_edges(
     ws: pkg_resolve.DepWorkspace,
+    m: pkg_resolve.DepMember,
+    include_tests: bool,
+) -> Result[List[Edge], String] {
+    let mut edges: List[Edge] = []
+    let mut tables = [(view m.deps, "dependencies")]
+    if include_tests {
+        list.push(mut tables, (view m.test_deps, "tests.dependencies"))
+    }
+    for (deps, field) in tables {
+        for dep in deps {
+            let id = if dep.kind == DEP_KIND_PATH {
+                let Some(dir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
+                    return Error("path dependency \(dep.path) escapes cwd")
+                }
+                let Some(at) = option.copied(map.get(ws.by_dir, dir)) else {
+                    return Error("unknown path dependency \(dep.path)")
+                }
+                clone(ws.members[at].id)
+            } else {
+                "\(dep.package_name)@\(dep.major)"
+            }
+            list.push(
+                mut edges,
+                Edge(
+                    alias: clone(dep.alias),
+                    id: take id,
+                    field,
+                    ceiling: if dep.kind == DEP_KIND_TOOLCHAIN {
+                        None
+                    } else {
+                        Some(dep.authority_mask)
+                    },
+                ),
+            )
+        }
+    }
+    Ok(take edges)
+}
+
+/// Checks one member against its whole graph, using `overrides` in place of files on disk.
+pub fn check_member(
+    d: Dir,
+    mut reference: Option[check_revision.Reference],
+    overrides: Map[String, Bytes],
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
     root_idx: u64,
     include_tests: bool,
     std_bytes: Bytes,
 ) -> Result[check.AuditCheckOutput, String] waits {
     let mut packages = check.audit_toolchain_packages()
-    let mut pkg_slot: Map[String, u32] = map.new()
-    let mut sources: List[check.AuditSourceInput] = list.new()
-    let mut ceilings: List[check.AuditCeilingInput] = list.new()
-    let mut report_packages: List[u32] = list.new()
-    let mut queue_ids: List[String] = [clone(ws.members[root_idx].id)]
-    let mut seen_q: Map[String, bool] = map.new()
-    map.insert(mut seen_q, clone(ws.members[root_idx].id), true)
-    let mut head = 0u64
-    while head < list.len(queue_ids) {
-        let cur_id = clone(queue_ids[head])
-        head += 1
-        let slot: u32 = int.narrow(list.len(packages))
-        map.insert(mut pkg_slot, clone(cur_id), slot)
-        list.push(mut packages, check.audit_package(cur_id)?)
-        list.push(mut report_packages, slot)
-        if let Some(midx) = option.copied(map.get(ws.by_id, cur_id)) {
-            let m = view ws.members[midx]
-            let is_root = midx == root_idx
-            for dep in m.deps {
-                if dep.kind != DEP_KIND_PATH {
-                    continue
-                }
-                let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
-                    return Error("path dependency \(dep.path) escapes cwd")
-                }
-                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                    return Error("unknown path dependency \(dep.path)")
-                }
-                let child_id = clone(ws.members[didx].id)
-                if option.is_none(map.get(seen_q, child_id)) {
-                    map.insert(mut seen_q, clone(child_id), true)
-                    list.push(mut queue_ids, take child_id)
-                }
-            }
-            if is_root && include_tests {
-                for dep in m.test_deps {
-                    if dep.kind != DEP_KIND_PATH {
-                        continue
-                    }
-                    let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
-                        return Error("path dependency \(dep.path) escapes cwd")
-                    }
-                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                        return Error("unknown path dependency \(dep.path)")
-                    }
-                    let child_id = clone(ws.members[didx].id)
-                    if option.is_none(map.get(seen_q, child_id)) {
-                        map.insert(mut seen_q, clone(child_id), true)
-                        list.push(mut queue_ids, take child_id)
-                    }
-                }
-            }
-        }
-    }
-    let no_ov: Map[String, Bytes] = map.new()
-    for cur_id in queue_ids {
-        let Some(slot) = option.copied(map.get(pkg_slot, cur_id)) else {
+    let mut slots: Map[String, u32] = map.new()
+    map.insert(mut slots, "std@1", check.STD_PACKAGE)
+    let mut report: List[u32] = []
+    let mut order: List[(String, u32)] = []
+    let mut pending: List[String] = [clone(ws.members[root_idx].id)]
+    let mut edges: Map[String, List[Edge]] = map.new()
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let id = clone(pending[at])
+        at += 1
+        if map.contains(slots, id) {
             continue
         }
-        let mut aliases: List[source.syntax.Binding] = list.new()
-        let mut seen_alias: Map[String, bool] = map.new()
-        if let Some(midx) = option.copied(map.get(ws.by_id, cur_id)) {
-            let m = view ws.members[midx]
-            let is_root = midx == root_idx
-            for dep in m.deps {
-                if dep.kind == DEP_KIND_TOOLCHAIN {
-                    if dep.package_name == "std" && dep.major == 1 {
-                        if option.is_none(map.get(seen_alias, dep.alias)) {
-                            map.insert(mut seen_alias, clone(dep.alias), true)
-                            list.push(
-                                mut aliases,
-                                source.syntax.Binding(
-                                    alias: clone(dep.alias),
-                                    package: check.STD_PACKAGE,
-                                ),
-                            )
-                        }
-                    }
-                    continue
-                }
-                if dep.kind != DEP_KIND_PATH {
-                    continue
-                }
-                let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
-                    return Error("path dependency \(dep.path) escapes cwd")
-                }
-                let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                    return Error("unknown path dependency \(dep.path)")
-                }
-                let child_id = clone(ws.members[didx].id)
-                if let Some(cslot) = option.copied(map.get(pkg_slot, child_id)) {
-                    if option.is_none(map.get(seen_alias, dep.alias)) {
-                        map.insert(mut seen_alias, clone(dep.alias), true)
-                        list.push(
-                            mut aliases,
-                            source.syntax.Binding(alias: clone(dep.alias), package: cslot),
-                        )
-                    }
-                    list.push(
-                        mut ceilings,
-                        check.AuditCeilingInput(
-                            manifest: clone(m.manifest_rel),
-                            field: "dependencies",
-                            alias: clone(dep.alias),
-                            target: cslot,
-                            allowed_mask: dep.authority_mask,
-                        ),
-                    )
-                }
-            }
-            if is_root && include_tests {
-                for dep in m.test_deps {
-                    if dep.kind == DEP_KIND_TOOLCHAIN {
-                        if dep.package_name == "std" && dep.major == 1 {
-                            if option.is_none(map.get(seen_alias, dep.alias)) {
-                                map.insert(mut seen_alias, clone(dep.alias), true)
-                                list.push(
-                                    mut aliases,
-                                    source.syntax.Binding(
-                                        alias: clone(dep.alias),
-                                        package: check.STD_PACKAGE,
-                                    ),
-                                )
-                            }
-                        }
-                        continue
-                    }
-                    if dep.kind != DEP_KIND_PATH {
-                        continue
-                    }
-                    let Some(ddir) = dep_resolve_rel_from(m.dir_rel, dep.path) else {
-                        return Error("path dependency \(dep.path) escapes cwd")
-                    }
-                    let Some(didx) = option.copied(map.get(ws.by_dir, ddir)) else {
-                        return Error("unknown path dependency \(dep.path)")
-                    }
-                    let child_id = clone(ws.members[didx].id)
-                    if let Some(cslot) = option.copied(map.get(pkg_slot, child_id)) {
-                        if option.is_none(map.get(seen_alias, dep.alias)) {
-                            map.insert(mut seen_alias, clone(dep.alias), true)
-                            list.push(
-                                mut aliases,
-                                source.syntax.Binding(alias: clone(dep.alias), package: cslot),
-                            )
-                        }
-                        list.push(
-                            mut ceilings,
-                            check.AuditCeilingInput(
-                                manifest: clone(m.manifest_rel),
-                                field: "tests.dependencies",
-                                alias: clone(dep.alias),
-                                target: cslot,
-                                allowed_mask: dep.authority_mask,
-                            ),
-                        )
-                    }
-                }
-            }
-            packages[int.widen(slot)].aliases = take aliases
-            for src in m.sources {
-                let srel = dep_join_rel(m.dir_rel, src.0)
-                let body = dep_read_regular(d, no_ov, clone(srel), 16777216)?
+        let slot: u32 = int.narrow(list.len(packages))
+        map.insert(mut slots, clone(id), slot)
+        list.push(mut packages, check.audit_package(id)?)
+        list.push(mut report, slot)
+        let mut out: List[Edge] = []
+        if let Some(i) = option.copied(map.get(ws.by_id, id)) {
+            out = member_edges(ws, ws.members[i], include_tests && i == root_idx)?
+        } else if let Some(lib) = map.get(libraries, id) {
+            for b in lib.bindings {
                 list.push(
-                    mut sources,
-                    check.AuditSourceInput(
-                        name: take srel,
-                        package: slot,
-                        module: clone(src.1),
-                        data: take body,
+                    mut out,
+                    Edge(alias: clone(b.alias), id: clone(b.id), field: "", ceiling: None),
+                )
+            }
+        } else {
+            return Error("\(id): package content is missing")
+        }
+        for edge in out {
+            list.push(mut pending, clone(edge.id))
+        }
+        map.insert(mut edges, clone(id), take out)
+        list.push(mut order, (take id, slot))
+    }
+    let mut sources: List[check.AuditSourceInput] = []
+    let mut ceilings: List[check.AuditCeilingInput] = []
+    for (id, slot) in order {
+        let mut aliases: List[source.syntax.Binding] = []
+        let member = option.copied(map.get(ws.by_id, id))
+        for edge in option.unwrap(map.get(edges, id)) {
+            let target = option.unwrap(option.copied(map.get(slots, edge.id)))
+            list.push(
+                mut aliases,
+                source.syntax.Binding(alias: clone(edge.alias), package: target),
+            )
+            if let (Some(i), Some(mask)) = (member, edge.ceiling) {
+                list.push(
+                    mut ceilings,
+                    check.AuditCeilingInput(
+                        manifest: clone(ws.members[i].manifest_rel),
+                        field: clone(edge.field),
+                        alias: clone(edge.alias),
+                        target,
+                        allowed_mask: mask,
                     ),
                 )
             }
-            if is_root && include_tests {
-                for src in m.test_sources {
-                    let srel = dep_join_rel(m.dir_rel, src.0)
-                    let body = dep_read_regular(d, no_ov, clone(srel), 16777216)?
-                    list.push(
-                        mut sources,
-                        check.AuditSourceInput(
-                            name: take srel,
-                            package: slot,
-                            module: clone(src.1),
-                            data: take body,
-                        ),
-                    )
+        }
+        packages[int.widen(slot)].aliases = take aliases
+        if let Some(i) = member {
+            let m = view ws.members[i]
+            let mut files = clone(m.sources)
+            if include_tests && i == root_idx {
+                for file in m.test_sources {
+                    list.push(mut files, clone(file))
                 }
+            }
+            for (path, module) in files {
+                let rel = dep_join_rel(m.dir_rel, path)
+                let data = input_regular(d, mut reference, overrides, rel, DEP_CONTENT_LIMIT)?
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: take rel,
+                        package: slot,
+                        module: clone(module),
+                        data: take data,
+                    ),
+                )
+            }
+        } else if let Some(lib) = map.get(libraries, id) {
+            for src in lib.sources {
+                list.push(
+                    mut sources,
+                    check.AuditSourceInput(
+                        name: "\(id)/\(src.path)",
+                        package: slot,
+                        module: clone(src.module),
+                        data: clone(src.body),
+                    ),
+                )
             }
         }
     }
-    check.audit_member_graph(
-        take packages,
-        take sources,
-        std_bytes,
-        take ceilings,
-        take report_packages,
-    )
+    check.audit_member_graph(take packages, sources, std_bytes, ceilings, report)
 }
 
-fn dep_trial_check(
-    d: Dir,
-    t: Dir,
-    ws: pkg_resolve.DepWorkspace,
-    include_tests: bool,
-) -> Result[(List[check.AuditViolationInfo], Map[String, u32]), String] waits {
-    let mut card_masks: Map[String, u32] = map.new()
-    // Skip typechecking if any member depends on a Published package we didn't hydrate locally.
-    for m in ws.members {
-        for dep in m.deps {
-            if dep.kind == DEP_KIND_PUBLISHED || dep.kind == DEP_KIND_OPEN {
-                return Ok((list.new(), take card_masks))
+/// The name `parent` gives the directory with identity `child`.
+pub fn child_name(parent: Dir, child: (u64, u64)) -> Result[String, String] waits {
+    let mut entries: List[std.dir.ByteEntry] = []
+    std.dir.list_components(parent, mut entries) ?=> |_| "cannot list repository parent"
+    for entry in entries {
+        if let Directory = entry.kind {
+            let Some(name) = string.view_utf8(std.dir.name_bytes(entry.name)) else {
+                continue
             }
-        }
-        if include_tests {
-            for dep in m.test_deps {
-                if dep.kind == DEP_KIND_PUBLISHED || dep.kind == DEP_KIND_OPEN {
-                    return Ok((list.new(), take card_masks))
+            if let Ok(id) = driver_call.stat_dir(parent, name) {
+                if id == child {
+                    return Ok(clone(name))
                 }
             }
         }
     }
-    let mut std_bytes: Bytes = list.new()
-    let _ = std.file.read(t, mut std_bytes, "std@1.capture")
-    let mut root_indices: List[u64] = list.new()
-    match ws.selected_idx {
-        Some(sel) => list.push(mut root_indices, sel),
-        None => {
-            for i in 0u64 .. list.len(ws.members) {
-                list.push(mut root_indices, i)
-            }
-        },
-    }
-    let mut violations: List[check.AuditViolationInfo] = list.new()
-    let mut seen_v: Map[String, bool] = map.new()
-    for ridx in root_indices {
-        let out = dep_check_root_member(d, ws, ridx, include_tests, std_bytes)?
-        for card in out.cards {
-            let prev = option.unwrap_or(option.copied(map.get(card_masks, card.id)), 0u32)
-            map.insert(mut card_masks, clone(card.id), prev | card.kinds_mask)
-        }
-        for v in out.violations {
-            let vkey = "\(v.manifest)|\(v.field)|\(v.alias)|\(v.target_id)|\(v.message)"
-            if option.is_none(map.get(seen_v, vkey)) {
-                map.insert(mut seen_v, take vkey, true)
-                list.push(mut violations, clone(v))
-            }
-        }
-    }
-    Ok((take violations, take card_masks))
+    Error("cannot locate directory in repository parent")
 }
 
 // The same inventory that produces the native lock defines the allowed

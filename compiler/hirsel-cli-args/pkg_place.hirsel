@@ -1,0 +1,637 @@
+/// One `add` operand by form. The text alone decides it.
+pub type Source =
+    Remote
+    | GitSource(String)
+    | Checkout(String, String)
+    | StoreRoot(Inline[u8, 32])
+    | ArchiveFile(String)
+    | Supplied(String)
+    | Directory(String)
+
+const SOURCE_KINDS: String =
+    "--root applies to a fetched source: an https:// URL, a .hpkg archive, or a git+https://, git+file://, PATH@COMMIT or github: source"
+
+fn with_sources(message: String) -> String {
+    "\(message)\n\(string.trim(render.add_sources()))"
+}
+
+fn asks_as(message: String) -> dep_edit_core.Refusal {
+    let mut why = dep_edit_core.invalid(message)
+    why.field = Some("as")
+    take why
+}
+
+fn supplied_id(spec: String) -> bool {
+    let Some((name, major)) = string.split_once(spec, "@") else {
+        return false
+    }
+    match int.parse_uint(major, 10) {
+        Ok(n) => dep_edit_core.dep_valid_alias(name) && n <= 0xffffffff && "\(n)" == major,
+        Error(_) => false,
+    }
+}
+
+fn last_at(spec: String) -> Option[u64] {
+    let b = string.as_bytes(spec)
+    let mut at: Option[u64] = None
+    for i in 0u64 .. list.len(b) {
+        if b[i] == b'@' {
+            at = Some(i)
+        }
+    }
+    at
+}
+
+pub fn classify(spec: String) -> Result[Source, dep_edit_core.Refusal] {
+    if string.starts_with(spec, "https://")
+        || string.starts_with(spec, "git+https://")
+        || string.starts_with(spec, "github:") {
+        return Ok(Remote)
+    }
+    if string.starts_with(spec, "git+file://") {
+        return Ok(GitSource(clone(spec)))
+    }
+    if string.starts_with(spec, "git+") {
+        return Error(
+            dep_edit_core.invalid(
+                with_sources(
+                    "\(spec) is not git+https://HOST/PATH[?dir=DIR][#REF] or github:OWNER/REPO[/DIR][@REF]: the scheme after git+ is not https or file",
+                ),
+            ),
+        )
+    }
+    if string.contains(spec, "://")
+        || string.starts_with(spec, "git:")
+        || string.starts_with(spec, "registry:") {
+        return Error(dep_edit_core.invalid(with_sources("\(spec) is not a SOURCE form")))
+    }
+    if string.starts_with(spec, "sha256:") {
+        return match source.lock.parse_root_str(spec) {
+            Some(root) => Ok(StoreRoot(root)),
+            None => Error(
+                dep_edit_core.invalid(
+                    "\(spec): a store root is sha256: and 64 lower-case hex digits",
+                ),
+            ),
+        }
+    }
+    if string.ends_with(spec, ".hpkg") {
+        return Ok(ArchiveFile(clone(spec)))
+    }
+    if string.starts_with(spec, "/")
+        || string.starts_with(spec, "./")
+        || string.starts_with(spec, "../") {
+        if let Some(at) = last_at(spec) {
+            let rev = string.slice(spec, at + 1, string.byte_len(spec))
+            if !source.lock.git_revision(rev) {
+                return Error(
+                    dep_edit_core.invalid(
+                        "\(spec): a local repository needs a full commit id of 40 or 64 lower-case hex digits",
+                    ),
+                )
+            }
+            return Ok(Checkout(clone(string.slice(spec, 0, at)), clone(rev)))
+        }
+    }
+    if supplied_id(spec) {
+        return Ok(Supplied(clone(spec)))
+    }
+    Ok(Directory(clone(spec)))
+}
+
+/// `--root` witnesses fetched bytes, so a source that fetches nothing refuses it.
+pub fn accepts_root(source: Source, registry: bool) -> Result[(), dep_edit_core.Refusal] {
+    let why = match source {
+        StoreRoot(_) => "a sha256: source already names its root",
+        Supplied(_) => "a toolchain package or member fetches nothing",
+        Directory(_) => if registry {
+            "a registry release is bound to its logged root, so name it exactly as NAME@VERSION"
+        } else {
+            "a toolchain package or member fetches nothing"
+        },
+        _ => return Ok(()),
+    }
+    let mut refusal = dep_edit_core.invalid("\(SOURCE_KINDS); \(why)")
+    refusal.field = Some("root")
+    Error(take refusal)
+}
+
+/// Where a package comes from. Directories and archives are paths from the Dir that holds the
+/// workspace.
+pub type Provider = FromMember(String) | FromToolchain | Pinned(source.lock.LockSource)
+
+pub type Offer {
+    given: String,
+    id: String,
+    name: String,
+    major: u32,
+    root: Option[Inline[u8, 32]],
+    provider: Provider,
+}
+
+/// The offer for a listed member directory.
+pub fn member_offer(
+    ws: DepWorkspace,
+    given: String,
+    dir: String,
+) -> Result[Offer, dep_edit_core.Refusal] {
+    if !listed_member(ws, dir) {
+        let shown = if string.is_empty(dir) {
+            clone(given)
+        } else {
+            clone(dir)
+        }
+        return Error(
+            dep_edit_core.invalid(with_sources("\(shown) is not a member of this workspace")),
+        )
+    }
+    let m = view ws.members[option.unwrap(option.copied(map.get(ws.by_dir, dir)))]
+    Ok(Offer(
+        given: clone(given),
+        id: clone(m.id),
+        name: clone(m.name),
+        major: m.major,
+        root: None,
+        provider: FromMember(clone(dir)),
+    ))
+}
+
+/// `--root` is checked before the source is compared with existing bindings.
+pub fn check_witness(
+    offer: Offer,
+    expected: Option[Inline[u8, 32]],
+) -> Result[(), dep_edit_core.Refusal] {
+    let Some(want) = expected else {
+        return Ok(())
+    }
+    if offer.root == Some(want) {
+        return Ok(())
+    }
+    let fetched = match offer.root {
+        Some(root) => source.lock.root_display(root),
+        None => "none",
+    }
+    let mut refusal = dep_edit_core.invalid(
+        "\(offer.id): fetched root differs from --root\n  fetched: \(fetched)\n  expected: \(source.lock.root_display(want))\n  source: \(offer.given)",
+    )
+    refusal.field = Some("root")
+    Error(take refusal)
+}
+
+pub type Choice {
+    alias: Option[String],
+    workspace: bool,
+    tests: bool,
+    mask: u32,
+    names: List[String],
+}
+
+pub type Placed {
+    alias: String,
+    id: String,
+    root: Option[Inline[u8, 32]],
+    source: String,
+    label: String,
+    result: String,
+}
+
+pub type Placement {
+    manifest: String,
+    edits: List[Edit],
+    items: List[Placed],
+    inherits: List[(String, String)],
+}
+
+fn dep_id(dep: DepEntry) -> String {
+    "\(dep.package_name)@\(dep.major)"
+}
+
+fn find_alias(deps: List[DepEntry], alias: String) -> Option[DepEntry] {
+    for dep in deps {
+        if dep.alias == alias {
+            return Some(clone(dep))
+        }
+    }
+    None
+}
+
+fn inherits_alias(deps: List[DepEntry], alias: String) -> bool {
+    match find_alias(deps, alias) {
+        Some(dep) => dep.inherited,
+        None => false,
+    }
+}
+
+fn from_cwd(base: String, locator: source.lock.LockSource) -> source.lock.LockSource {
+    if let Archive(path) = view locator {
+        if let Some(take full) = dep_edit_core.dep_resolve_rel_from(base, path) {
+            return Archive(take full)
+        }
+    }
+    clone(locator)
+}
+
+fn from_dir(base: String, locator: source.lock.LockSource) -> source.lock.LockSource {
+    if let Archive(path) = view locator {
+        return Archive(dep_edit_core.dep_relative_path(base, path))
+    }
+    clone(locator)
+}
+
+fn same_source(dep: DepEntry, base: String, offer: Offer) -> bool {
+    if dep_id(dep) != offer.id {
+        return false
+    }
+    match view offer.provider {
+        FromToolchain => dep.kind == DEP_KIND_TOOLCHAIN,
+        FromMember(dir) => dep.kind == DEP_KIND_PATH
+            && dep_edit_core.dep_resolve_rel_from(base, dep.path) == Some(clone(dir)),
+        Pinned(locator) => dep.kind == DEP_KIND_PUBLISHED
+            && dep.root == offer.root
+            && from_cwd(base, dep.locator) == locator,
+    }
+}
+
+fn rooted(id: String, root: Option[Inline[u8, 32]], shown: String) -> String {
+    match root {
+        Some(pin) => "\(id) \(source.lock.root_display(pin)) from \(shown)",
+        None => "\(id) from \(shown)",
+    }
+}
+
+fn shown_source(ws: DepWorkspace, provider: Provider) -> String {
+    match provider {
+        FromToolchain => "toolchain",
+        FromMember(dir) => "member:\(dep_edit_core.dep_lock_dir_str(ws.root_rel, dir))",
+        Pinned(locator) => source.lock.source_display(from_dir(ws.root_rel, locator)),
+    }
+}
+
+fn shown_binding(ws: DepWorkspace, dep: DepEntry, base: String) -> String {
+    let provider = if dep.kind == DEP_KIND_TOOLCHAIN {
+        FromToolchain
+    } else if dep.kind == DEP_KIND_PATH {
+        FromMember(
+            option.unwrap_or(
+                dep_edit_core.dep_resolve_rel_from(base, dep.path),
+                clone(dep.path),
+            ),
+        )
+    } else {
+        Pinned(from_cwd(base, dep.locator))
+    }
+    rooted(dep_id(dep), dep.root, shown_source(ws, provider))
+}
+
+fn source_label(provider: Provider) -> String {
+    match provider {
+        FromToolchain => "toolchain",
+        FromMember(_) => "member",
+        Pinned(Archive(_)) => "archive",
+        Pinned(Git(..)) => "git",
+        Pinned(_) => "store",
+    }
+}
+
+fn literal(offer: Offer, base: String, names: List[String]) -> String {
+    match view offer.provider {
+        FromToolchain => dep_edit_core.format_toolchain_dep_literal(offer.name, offer.major),
+        FromMember(dir) => dep_edit_core.format_path_dep_literal(
+            offer.name,
+            offer.major,
+            dep_edit_core.dep_relative_path(base, dir),
+            names,
+        ),
+        Pinned(locator) => dep_edit_core.published_literal(
+            offer.name,
+            offer.major,
+            source.lock.root_display(option.unwrap(offer.root)),
+            from_dir(base, locator),
+            names,
+        ),
+    }
+}
+
+fn rebound(
+    deps: List[DepEntry],
+    base: String,
+    offer: Offer,
+    locator: source.lock.LockSource,
+) -> Result[(), dep_edit_core.Refusal] {
+    for dep in deps {
+        if dep.kind != DEP_KIND_PUBLISHED
+            || dep.root == offer.root
+            || from_cwd(base, dep.locator) != locator {
+            continue
+        }
+        if let (Some(bound), Some(fetched)) = (dep.root, offer.root) {
+            return Error(
+                dep_edit_core.invalid(
+                    "\(offer.given) is already bound to another root\n  bound: \(source.lock.root_display(bound))\n  fetched: \(source.lock.root_display(fetched))\nto take the fetched root, run: hirsel update \(dep.alias)",
+                ),
+            )
+        }
+    }
+    Ok(())
+}
+
+/// The bytes behind one locator never change silently, whichever row names it.
+fn check_rebound(ws: DepWorkspace, offer: Offer) -> Result[(), dep_edit_core.Refusal] {
+    let Pinned(locator) = view offer.provider else {
+        return Ok(())
+    }
+    if locator == source.lock.Store {
+        return Ok(())
+    }
+    rebound(ws.workspace_deps, ws.root_rel, offer, locator)?
+    for m in ws.members {
+        rebound(m.deps, m.dir_rel, offer, locator)?
+        rebound(m.test_deps, m.dir_rel, offer, locator)?
+    }
+    Ok(())
+}
+
+fn choose_alias(
+    offer: Offer,
+    choice: Choice,
+    mut seen: Map[String, bool],
+) -> Result[String, dep_edit_core.Refusal] {
+    let derived = dep_edit_core.dep_default_alias(offer.name)
+    let alias = match view choice.alias {
+        Some(given) => clone(given),
+        None => clone(derived),
+    }
+    let toolchain = match offer.provider {
+        FromToolchain => true,
+        _ => false,
+    }
+    if toolchain && alias != derived {
+        return Error(
+            asks_as("toolchain package \(derived) must keep alias \(derived) (got --as \(alias))"),
+        )
+    }
+    if !dep_edit_core.dep_valid_alias(alias) || alias == "core" && !toolchain {
+        return Error(
+            asks_as(
+                if option.is_some(choice.alias) {
+                    "invalid dependency alias \(alias)"
+                } else {
+                    "derived dependency alias \(alias) is invalid; pass --as ALIAS"
+                },
+            ),
+        )
+    }
+    if map.contains(seen, alias) {
+        return Error(dep_edit_core.invalid("duplicate alias \(alias) in one add command"))
+    }
+    map.insert(mut seen, clone(alias), true)
+    Ok(take alias)
+}
+
+fn taken(manifest: String, table: String, dep: DepEntry) -> dep_edit_core.Refusal {
+    asks_as(
+        "\(manifest): \(table).\(dep.alias) already binds \(dep_id(dep)); pass --as to choose another alias",
+    )
+}
+
+/// A test binding differs from every production binding in alias and package.
+fn check_other_table(
+    m: DepMember,
+    tests: bool,
+    alias: String,
+    offer: Offer,
+) -> Result[(), dep_edit_core.Refusal] {
+    let (deps, table) = if tests {
+        (view m.deps, "dependencies")
+    } else {
+        (view m.test_deps, "tests.dependencies")
+    }
+    for dep in deps {
+        if dep_id(dep) == offer.id {
+            return Error(
+                dep_edit_core.invalid(
+                    "\(m.manifest_rel): \(table).\(dep.alias) already binds \(offer.id); a test binding and a production binding need different packages",
+                ),
+            )
+        }
+        if dep.alias == alias {
+            return Error(taken(m.manifest_rel, table, dep))
+        }
+    }
+    Ok(())
+}
+
+fn edit_table(
+    mut files: Map[String, Bytes],
+    path: String,
+    table: u8,
+    alias: String,
+    rhs: String,
+) -> Result[(), dep_edit_core.Refusal] {
+    let Some(take raw) = map.remove(mut files, path) else {
+        return Error(dep_edit_core.failed("edit_failed", "\(path): not captured"))
+    }
+    let edited = dep_edit_core.hdata_edit_set_binding(raw, table, alias, rhs)
+        ?=> |why| dep_edit_core.failed("edit_failed", "\(path): \(why)")
+    map.insert(mut files, clone(path), take edited)
+    Ok(())
+}
+
+/// The manifests a placement may edit: the workspace root and the selected member.
+pub fn target_manifests(ws: DepWorkspace, workspace: bool) -> List[String] {
+    let mut paths: List[String] = []
+    if workspace {
+        list.push(mut paths, clone(ws.root_manifest_rel))
+    }
+    if let Some(at) = ws.selected_idx {
+        let path = view ws.members[at].manifest_rel
+        if !workspace || path != ws.root_manifest_rel {
+            list.push(mut paths, clone(path))
+        }
+    }
+    take paths
+}
+
+fn place_shared(
+    ws: DepWorkspace,
+    offer: Offer,
+    alias: String,
+    choice: Choice,
+    mut files: Map[String, Bytes],
+) -> Result[String, dep_edit_core.Refusal] {
+    let root = view ws.root_manifest_rel
+    let mut result = "added"
+    if let Some(prior) = find_alias(ws.workspace_deps, alias) {
+        if dep_id(prior) != offer.id {
+            return Error(taken(root, "dependencies", prior))
+        }
+        result = if same_source(prior, ws.root_rel, offer) && prior.authority_mask == choice.mask {
+            "unchanged"
+        } else {
+            "updated"
+        }
+    }
+    let mut inherit = false
+    if let Some(at) = ws.selected_idx {
+        let m = view ws.members[at]
+        check_other_table(m, false, alias, offer)?
+        inherit = true
+        if let Some(local) = find_alias(m.deps, alias) {
+            if local.inherited {
+                inherit = false
+            } else if !same_source(local, m.dir_rel, offer) {
+                return Error(
+                    dep_edit_core.invalid(
+                        "\(m.manifest_rel): dependencies.\(alias) is bound here to another package, root or source than the workspace binding; remove one of them first\n  \(m.manifest_rel): \(shown_binding(ws, local, m.dir_rel))\n  \(root): \(rooted(offer.id, offer.root, shown_source(ws, offer.provider)))",
+                    ),
+                )
+            }
+        }
+    }
+    if result != "unchanged" {
+        edit_table(
+            mut files,
+            root,
+            dep_edit_core.TABLE_WORKSPACE,
+            alias,
+            literal(offer, ws.root_rel, choice.names),
+        )?
+    }
+    if inherit {
+        let path = view ws.members[option.unwrap(ws.selected_idx)].manifest_rel
+        edit_table(mut files, path, dep_edit_core.TABLE_PACKAGE, alias, "Inherit")?
+        if result == "unchanged" {
+            result = "updated"
+        }
+    }
+    Ok(take result)
+}
+
+fn place_local(
+    ws: DepWorkspace,
+    m: DepMember,
+    offer: Offer,
+    alias: String,
+    choice: Choice,
+    mut files: Map[String, Bytes],
+) -> Result[String, dep_edit_core.Refusal] {
+    let (deps, table, id) = if choice.tests {
+        (view m.test_deps, "tests.dependencies", dep_edit_core.TABLE_TESTS)
+    } else {
+        (view m.deps, "dependencies", dep_edit_core.TABLE_PACKAGE)
+    }
+    check_other_table(m, choice.tests, alias, offer)?
+    let mut result = "added"
+    if let Some(prior) = find_alias(deps, alias) {
+        if dep_id(prior) != offer.id {
+            return Error(taken(m.manifest_rel, table, prior))
+        }
+        let same = same_source(prior, m.dir_rel, offer)
+        if prior.inherited {
+            if same {
+                return Ok("unchanged")
+            }
+            return Error(
+                dep_edit_core.invalid(
+                    "\(m.manifest_rel): \(table).\(alias) inherits the workspace binding; pass --workspace to change it for every member that inherits it, or remove { workspace = true } here first",
+                ),
+            )
+        }
+        if same && prior.authority_mask == choice.mask {
+            return Ok("unchanged")
+        }
+        result = "updated"
+    }
+    edit_table(mut files, m.manifest_rel, id, alias, literal(offer, m.dir_rel, choice.names))?
+    Ok(take result)
+}
+
+/// Decides where each offered package is bound and what every manifest becomes.
+/// `captured` holds the bytes of each path from `target_manifests`.
+pub fn place(
+    ws: DepWorkspace,
+    offers: List[Offer],
+    choice: Choice,
+    captured: Map[String, Bytes],
+) -> Result[Placement, dep_edit_core.Refusal] {
+    if choice.workspace && choice.tests {
+        return Error(dep_edit_core.invalid("--workspace and --test are mutually exclusive"))
+    }
+    if choice.workspace && !ws.is_workspace {
+        return Error(
+            dep_edit_core.invalid(
+                "\(ws.root_manifest_rel): no workspace record; hirsel add does not create a workspace boundary",
+            ),
+        )
+    }
+    if !choice.workspace && option.is_none(ws.selected_idx) {
+        return Error(
+            dep_edit_core.invalid(
+                "\(ws.root_manifest_rel): no package manifest here; pass --workspace to declare it for the workspace",
+            ),
+        )
+    }
+    let mut files = clone(captured)
+    let mut seen: Map[String, bool] = map.new()
+    let mut items: List[Placed] = []
+    let mut inherits: List[(String, String)] = []
+    for offer in offers {
+        if let Pinned(_) = view offer.provider {
+            if string.starts_with(offer.name, "local/") {
+                return Error(
+                    dep_edit_core.invalid(
+                        "\(offer.id) has a local name; only a workspace member can have one",
+                    ),
+                )
+            }
+        }
+        if let Some(at) = ws.selected_idx {
+            if ws.members[at].id == offer.id {
+                return Error(dep_edit_core.invalid("package \(offer.id) cannot depend on itself"))
+            }
+        }
+        check_rebound(ws, offer)?
+        let alias = choose_alias(offer, choice, mut seen)?
+        let result = if choice.workspace {
+            for i in 0u64 .. list.len(ws.members) {
+                if ws.selected_idx == Some(i) {
+                    continue
+                }
+                let m = view ws.members[i]
+                if inherits_alias(m.deps, alias) || inherits_alias(m.test_deps, alias) {
+                    list.push(mut inherits, (clone(m.manifest_rel), clone(alias)))
+                }
+            }
+            place_shared(ws, offer, alias, choice, mut files)?
+        } else {
+            let m = view ws.members[option.unwrap(ws.selected_idx)]
+            place_local(ws, m, offer, alias, choice, mut files)?
+        }
+        list.push(
+            mut items,
+            Placed(
+                alias: take alias,
+                id: clone(offer.id),
+                root: offer.root,
+                source: shown_source(ws, offer.provider),
+                label: source_label(offer.provider),
+                result: take result,
+            ),
+        )
+    }
+    let mut edits: List[Edit] = []
+    let targets = target_manifests(ws, choice.workspace)
+    for path in targets {
+        if let (Some(before), Some(after)) = (map.get(captured, path), map.get(files, path)) {
+            if before != after {
+                list.push(mut edits, (clone(path), Some(clone(before)), clone(after)))
+            }
+        }
+    }
+    Ok(Placement(
+        manifest: clone(targets[0]),
+        edits: take edits,
+        items: take items,
+        inherits: take inherits,
+    ))
+}
