@@ -559,7 +559,7 @@ Native tests use Direct, which generates the same code in both profiles.
 `--backend direct` makes the default explicit. An unsupported engine such as
 `--backend eval` exits 2 with `--backend eval is unavailable with Direct`.
 Combining Direct and another engine fails with `test: select direct separately from other engines`.
-`--release` selects a separate cache identity. Direct rejects `--opt-goal`.
+`--release` selects a separate cache identity.
 
 Use `--laws` to observe settled law outcomes without a tape. Direct refuses
 `--replay` with `--replay requires a Direct target shell with recording and sealed replay`.

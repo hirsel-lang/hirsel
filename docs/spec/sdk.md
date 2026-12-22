@@ -1654,7 +1654,7 @@ added, less that of the storage it freed.
 
 Standalone `hirsel` encodes stateless scalar Wasm32 compute modules directly
 through [`hirsel build`](cli.md#wasm-compute) without an external linker,
-refuses `--opt-goal` and stateful exports, and refuses Compute bindings in
+refuses stateful exports, and refuses Compute bindings in
 `sdk ts`. This section specifies the TypeScript binding contract for the full
 compute call ABI v2 surface.
 

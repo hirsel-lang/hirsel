@@ -734,8 +734,6 @@ and `--emit module`. Under `--product compute`, it accepts `--emit wasm` for
 [native compute libraries](sdk.md#native-compute-library). See
 [embedding](embed.md#emb-1-output-kinds) for embedded Place kits.
 
-Direct rejects `--opt-goal` for native build, run, test and cache requests.
-The option belongs to [`sdk ts`](sdk.md) alone; elsewhere it exits 2 as unknown.
 The [native options](#native-build-options) describe engine and target selection.
 
 ### Wasm compute

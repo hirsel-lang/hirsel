@@ -200,8 +200,7 @@ unchanged. You can omit the root limit in either profile. To set a budget
 on a source build, pass `--set build.root_limit=BYTES` or specify it in the
 manifest. A limit below the entry charge fails with `build root limit below entry charge`.
 
-The only native backend is `--backend direct`. Direct rejects `--opt-goal`
-as an unknown option in both profiles. See the
+The only native backend is `--backend direct`. See the
 [output kinds](spec/cli.md#output-kinds) for the separate Wasm contract.
 
 ```sh
