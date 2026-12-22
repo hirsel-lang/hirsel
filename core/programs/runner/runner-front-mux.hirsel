@@ -28,6 +28,14 @@ pub fn front_default_priority(
         return http_wire.priority.priority(3u8, false)
     }
     let path = list.slice(uri, 0u64, uri_path_end(uri))
+    let n = list.len(path)
+    if option.is_none(list.find_byte(path, 0u64, n, b'.')) {
+        return if n > 0u64 && path[n - 1u64] == b'/' && !std.list.starts_with(path, b"/hirsel") {
+            http_wire.priority.priority(1u8, false)
+        } else {
+            http_wire.priority.priority(3u8, false)
+        }
+    }
     if std.list.starts_with(path, b"/hirsel") || std.list.starts_with(path, b"/.hirsel/") {
         return http_wire.priority.priority(3u8, false)
     }
@@ -53,11 +61,10 @@ pub fn front_default_priority(
         || ends_with_ascii(path, b".webm") {
         return http_wire.priority.priority(5u8, true)
     }
-    if path == b"/" || ends_with_ascii(path, b".html") || ends_with_ascii(path, b".htm") {
+    if ends_with_ascii(path, b".html") || ends_with_ascii(path, b".htm") {
         return http_wire.priority.priority(1u8, false)
     }
-    let n = list.len(path)
-    if n > 0u64 && path[n - 1u64] == b'/' {
+    if path[n - 1u64] == b'/' {
         return http_wire.priority.priority(1u8, false)
     }
     http_wire.priority.priority(3u8, false)
@@ -332,10 +339,20 @@ type MuxReqAccum {
     has_priority: bool,
     dynamic: std.http1.DynamicRequest,
     cookie_joined: Bytes,
-    headers: Bytes,
+    head: Bytes,
 }
 
-fn front_mux_req_accum(take authority: Option[Bytes]) -> MuxReqAccum {
+fn front_mux_req_accum(method: Bytes, path: Bytes, take authority: Option[Bytes]) -> MuxReqAccum {
+    let mut head: Bytes = list.with_capacity(512u64)
+    list.append(mut head, method)
+    list.push(mut head, b' ')
+    list.append(mut head, path)
+    list.append(mut head, b" HTTP/1.1\r\n")
+    if let Some(auth) = view authority {
+        list.append(mut head, b"host: ")
+        list.append(mut head, auth)
+        list.append(mut head, b"\r\n")
+    }
     MuxReqAccum(
         authority: take authority,
         has_host: false,
@@ -347,7 +364,7 @@ fn front_mux_req_accum(take authority: Option[Bytes]) -> MuxReqAccum {
         has_priority: false,
         dynamic: std.http1.dynamic_request(),
         cookie_joined: list.new(),
-        headers: list.new(),
+        head: take head,
     )
 }
 
@@ -356,12 +373,14 @@ fn front_mux_req_field(mut acc: MuxReqAccum, nm: Bytes, val: Bytes) -> Result[()
         if acc.has_host {
             return Error(400u16)
         }
+        acc.has_host = true
         if let Some(auth) = view acc.authority {
-            if !std.http1.equal_ascii(auth, val) {
-                return Error(400u16)
+            return if std.http1.equal_ascii(auth, val) {
+                Ok(())
+            } else {
+                Error(400u16)
             }
         }
-        acc.has_host = true
     } else if nm == b"content-length" {
         acc.has_content_length = true
     } else if nm == b"accept" {
@@ -388,10 +407,10 @@ fn front_mux_req_field(mut acc: MuxReqAccum, nm: Bytes, val: Bytes) -> Result[()
         list.append(mut acc.cookie_joined, val)
         return Ok(())
     }
-    list.append(mut acc.headers, nm)
-    list.append(mut acc.headers, b": ")
-    list.append(mut acc.headers, val)
-    list.append(mut acc.headers, b"\r\n")
+    list.append(mut acc.head, nm)
+    list.append(mut acc.head, b": ")
+    list.append(mut acc.head, val)
+    list.append(mut acc.head, b"\r\n")
     Ok(())
 }
 
@@ -409,7 +428,7 @@ fn front_mux_req_finish(
     }
     let MuxReqAccum(
         authority: take authority,
-        has_host,
+        has_host: _,
         has_content_length,
         trace,
         seen_trace: _,
@@ -418,23 +437,9 @@ fn front_mux_req_finish(
         has_priority,
         dynamic,
         cookie_joined: take cookie_joined,
-        headers: take headers,
+        head: take built,
     ) = take acc
-    let mut head: Bytes = list.with_capacity(
-        list.len(method) + list.len(path) + list.len(headers) + list.len(cookie_joined) + 128u64,
-    )
-    list.append(mut head, method)
-    list.push(mut head, b' ')
-    list.append(mut head, path)
-    list.append(mut head, b" HTTP/1.1\r\n")
-    if !has_host {
-        if let Some(auth) = view authority {
-            list.append(mut head, b"host: ")
-            list.append(mut head, auth)
-            list.append(mut head, b"\r\n")
-        }
-    }
-    list.append(mut head, headers)
+    let mut head = take built
     if list.len(cookie_joined) > 0u64 {
         list.append(mut head, b"cookie: ")
         list.append(mut head, cookie_joined)
@@ -463,29 +468,26 @@ fn front_mux_req_finish(
 }
 
 fn front_mux_select_request(
-    binding: Option[EdgeBinding],
+    binding: EdgeBinding,
     peer: Addr,
     clock: Clock,
     routing: Option[FrontRouting],
     mut req: MuxParsedRequest,
-) -> Result[Option[EdgeRequestPolicy], u16] waits {
-    let Some(b) = view binding else {
-        return Ok(None)
-    }
+) -> Result[EdgeRequestPolicy, u16] waits {
     let mut head = std.http1.head()
     if std.http1.request(req.http1_head, mut head) != Complete {
         return Error(400u16)
     }
-    let selected = edge_request_policy(b, req.http1_head, head, peer, clock, routing)?
+    let selected = edge_request_policy(binding, req.http1_head, head, peer, clock, routing)?
     if let EdgeBirth(_) = selected.target {
         if option.is_none(req.authority) {
             return Error(400u16)
         }
     }
-    if !edge_request_headers(mut req.http1_head, mut head, selected) {
+    if edge_request_headers(mut req.http1_head, mut head, selected) == HeadRefused {
         return Error(400u16)
     }
-    Ok(Some(take selected))
+    Ok(take selected)
 }
 
 fn front_mux_resolve_challenge(
@@ -717,7 +719,8 @@ fn front_mux_consume_response(
                             return MuxRespUpgrade101
                         }
                         if status < 200u16 {
-                            if inert && !inert_relay_strip(mut resp_buf, mut resp_head)
+                            if inert
+                                && inert_relay_strip(mut resp_buf, mut resp_head) == HeadRefused
                                 || !send_headers(resp_buf, resp_head, front_reply_pass(), false) {
                                 front_mux_drop_gzip(mut gzip_slot, mut active_gzip)
                                 return MuxRespError
@@ -727,7 +730,13 @@ fn front_mux_consume_response(
                         }
                         let origin = front_dynamic_response(resp_buf, resp_head)
                         let eligible = front_eligible(resp_buf, resp_head)
-                        if !front_response_headers(mut resp_buf, mut resp_head, policy, inert) {
+                        let rewrite = front_response_headers(
+                            mut resp_buf,
+                            mut resp_head,
+                            policy,
+                            inert,
+                        )
+                        if rewrite == HeadRefused {
                             front_mux_drop_gzip(mut gzip_slot, mut active_gzip)
                             return MuxRespError
                         }
@@ -747,13 +756,12 @@ fn front_mux_consume_response(
                             ContentLength(0u64) => true,
                             _ => false,
                         }
-                        let mut reply = front_decide_reply(
-                            coding,
-                            origin,
-                            eligible,
-                            front_dynamic_response(resp_buf, resp_head),
-                            true,
-                        )
+                        let sent = if rewrite == HeadKept {
+                            origin
+                        } else {
+                            front_dynamic_response(resp_buf, resp_head)
+                        }
+                        let mut reply = front_decide_reply(coding, origin, eligible, sent, true)
                         // A HEAD reply carries the encoded head and no body, so needs no encoder.
                         if front_reply_encodes(reply) && !empty_body {
                             if active_gzip == 0u32 && option.is_none(gzip_slot) {

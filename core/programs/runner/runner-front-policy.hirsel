@@ -508,12 +508,15 @@ fn edge_cache_field(name: Bytes) -> bool {
         || std.http1.equal_ascii(name, b"surrogate-control")
 }
 
+// What a policy did to a head. `HeadKept` leaves the bytes and their parse as they were.
+type HeadRewrite: key = HeadKept | HeadRewritten | HeadRefused
+
 fn edge_rewrite_head(
     mut raw: Bytes,
     head: std.http1.Head,
     omit: scoped fn(Bytes) -> bool,
     extra: Bytes,
-) -> bool {
+) -> HeadRewrite {
     let mut at = 0u64
     let mut out: Bytes = list.new()
     for i in 0 .. head.count {
@@ -528,7 +531,7 @@ fn edge_rewrite_head(
         }
     }
     if at == 0u64 && list.len(extra) == 0u64 {
-        return true
+        return HeadKept
     }
     let blank = if raw[head.end - 2u64] == b'\r' {
         head.end - 2u64
@@ -538,19 +541,33 @@ fn edge_rewrite_head(
     list.append(mut out, list.slice(raw, at, blank))
     list.append(mut out, extra)
     if list.len(out) + head.end - blank > std.http1.HEAD_MAX {
-        return false
+        return HeadRefused
     }
     list.append(mut out, list.slice(raw, blank, list.len(raw)))
     raw = take out
-    true
+    HeadRewritten
+}
+
+fn reparse_request(rewrite: HeadRewrite, raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
+    if rewrite == HeadRewritten && std.http1.request(raw, mut head) != Complete {
+        return HeadRefused
+    }
+    rewrite
+}
+
+fn reparse_response(rewrite: HeadRewrite, raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
+    if rewrite == HeadRewritten && std.http1.response(raw, mut head) != Complete {
+        return HeadRefused
+    }
+    rewrite
 }
 
 fn edge_request_headers(
     mut raw: Bytes,
     mut head: std.http1.Head,
     policy: EdgeRequestPolicy,
-) -> bool {
-    if !edge_rewrite_head(
+) -> HeadRewrite {
+    let rewrite = edge_rewrite_head(
         mut raw,
         head,
         scoped fn(name: Bytes) -> bool {
@@ -566,17 +583,15 @@ fn edge_request_headers(
                 }
         },
         b"",
-    ) {
-        return false
-    }
-    std.http1.request(raw, mut head) == Complete
+    )
+    reparse_request(rewrite, raw, mut head)
 }
 
 fn edge_response_headers(
     mut raw: Bytes,
     mut head: std.http1.Head,
     policy: EdgeResponsePolicy,
-) -> bool {
+) -> HeadRewrite {
     let mut private = policy.no_store
     // The origin's own Cache-Control directives, read before this rewrite drops them.
     let mut origin = std.http1.dynamic_response(head.status)
@@ -615,7 +630,7 @@ fn edge_response_headers(
         list.append(mut extra, b"Cache-Control: no-transform\r\n")
     }
     let no_store = private
-    if !edge_rewrite_head(
+    let rewrite = edge_rewrite_head(
         mut raw,
         head,
         scoped fn(name: Bytes) -> bool {
@@ -631,10 +646,8 @@ fn edge_response_headers(
             false
         },
         extra,
-    ) {
-        return false
-    }
-    std.http1.response(raw, mut head) == Complete
+    )
+    reparse_response(rewrite, raw, mut head)
 }
 
 // as an active document. No route policy and no Place turns this off. A Place reached
@@ -658,6 +671,7 @@ fn inert_relay_request(mut raw: Bytes) -> bool {
             },
             b"",
         )
+            != HeadRefused
 }
 
 fn inert_relay_stamp_field(name: Bytes) -> bool {
@@ -681,19 +695,19 @@ fn inert_relay_state_field(name: Bytes) -> bool {
         || std.http1.equal_ascii(name, b"content-security-policy-report-only")
 }
 
-fn inert_relay_strip(mut raw: Bytes, mut head: std.http1.Head) -> bool {
-    edge_rewrite_head(mut raw, head, inert_relay_state_field, b"")
-        && std.http1.response(raw, mut head) == Complete
+fn inert_relay_strip(mut raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
+    let rewrite = edge_rewrite_head(mut raw, head, inert_relay_state_field, b"")
+    reparse_response(rewrite, raw, mut head)
 }
 
-fn inert_relay_stamp(mut raw: Bytes, mut head: std.http1.Head) -> bool {
+fn inert_relay_stamp(mut raw: Bytes, mut head: std.http1.Head) -> HeadRewrite {
     let stamp: Bytes = if head.status >= 200u16 {
         b"Content-Security-Policy: sandbox\r\nX-Content-Type-Options: nosniff\r\n"
     } else {
         b""
     }
-    edge_rewrite_head(mut raw, head, inert_relay_stamp_field, stamp)
-        && std.http1.response(raw, mut head) == Complete
+    let rewrite = edge_rewrite_head(mut raw, head, inert_relay_stamp_field, stamp)
+    reparse_response(rewrite, raw, mut head)
 }
 
 // The one response-head step every protocol's relay runs on a final or `101` head: the
@@ -704,16 +718,30 @@ fn front_response_headers(
     mut head: std.http1.Head,
     policy: Option[EdgeResponsePolicy],
     inert: bool,
-) -> bool {
-    if inert && !inert_relay_strip(mut raw, mut head) {
-        return false
-    }
-    if let Some(p) = policy {
-        if !edge_response_headers(mut raw, mut head, p) {
-            return false
+) -> HeadRewrite {
+    let mut done = HeadKept
+    if inert {
+        done = inert_relay_strip(mut raw, mut head)
+        if done == HeadRefused {
+            return HeadRefused
         }
     }
-    !inert || inert_relay_stamp(mut raw, mut head)
+    if let Some(p) = policy {
+        let applied = edge_response_headers(mut raw, mut head, p)
+        if applied != HeadKept {
+            done = applied
+        }
+        if done == HeadRefused {
+            return HeadRefused
+        }
+    }
+    if inert {
+        let stamped = inert_relay_stamp(mut raw, mut head)
+        if stamped != HeadKept {
+            done = stamped
+        }
+    }
+    done
 }
 
 fn edge_front_target(policy: Option[EdgeRequestPolicy], uri: Bytes) -> FrontTarget {
