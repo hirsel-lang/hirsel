@@ -55,7 +55,9 @@ than loading).
 Pass a DER leaf followed by untrusted candidate intermediates in any order.
 Supply the trusted `AnchorSet` separately. An anchor contributes its subject,
 public key and name constraints. Its self-signature and lifetime do not
-establish trust. A certificate sent by the peer never adds an anchor.
+establish trust. An anchor whose `keyUsage` is present without `keyCertSign`
+issues nothing: it verifies only itself, as a pinned self-signed leaf. A
+certificate sent by the peer never adds an anchor.
 
 Use `ServerName(name)` to check server authentication and a DNS or IP SAN.
 A wildcard covers one leftmost DNS label with at least two following labels.
@@ -68,10 +70,15 @@ and compared inclusively against `notBefore..=notAfter` (RFC 5280 and
 `rustls-webpki` boundary semantics). The verifier checks every signature to an
 explicit anchor, validity, basic constraints, path length, EKU and name
 constraints over subordinate SANs (plus implicit `directoryName` rejection when
-constrained). Following `rustls-webpki`, `keyUsage` is ignored during chain
-validation, unknown critical extensions on leaf and intermediate certificates
-fail closed, and unsupported name-constraint forms fail closed only when a
-matching name form appears on a subordinate certificate. Supported signatures
+constrained). A `keyUsage` extension must assert `keyCertSign` on an
+intermediate (RFC 5280 §6.1.4 (n)) and `digitalSignature` on the leaf, whose key
+signs the handshake in every supported TLS mode (RFC 8446 §4.4.2.2 and RFC 5246
+§7.4.2). An absent `keyUsage` restricts nothing. Critical extensions the
+verifier does not process fail closed, including critical `cRLDistributionPoints`
+and certificate timestamps, whose non-critical forms are ignored. Unsupported
+name-constraint forms fail closed only when a
+matching name form appears on a subordinate certificate, including an
+`emailAddress` in the subject of one without a `subjectAltName`. Supported signatures
 are ECDSA P-256 and P-384 (SHA-256, SHA-384, SHA-512), Ed25519, RSA PKCS#1 v1.5
 (SHA-256, SHA-384, SHA-512, NULL or absent parameters), and RSA-PSS (SHA-256,
 SHA-384, SHA-512, MGF1 with the same hash and salt length equal to hash length)
