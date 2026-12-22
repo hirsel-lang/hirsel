@@ -1,0 +1,235 @@
+// Prices the scheduler, not the work, and prints one JSON object.
+//
+//   burst OUTSTANDING TOTAL   one unit starts OUTSTANDING units before it joins any, until TOTAL
+//                             have run. The first wave is timed apart from the later ones, so
+//                             stacks and slabs made once are not averaged into reusing them.
+//   reply ROUNDS RIVALS       one unit answers every request. A probe sends ROUNDS requests one
+//                             at a time while RIVALS units do the same without pause. The probe
+//                             starts once every rival has asked, and a rival that is never
+//                             answered while the probe runs fails the run.
+
+const STACK: u64 = 65536
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let Some(w) = args.get(argv, i) else {
+        return None
+    }
+    let b = string.as_bytes(w)
+    match std.int.parse_decimal_span(b, 0, list.len(b), int.U64_MAX) {
+        Ok(n) => Some(n),
+        Error(_) => None,
+    }
+}
+
+fn leaf(take id: u64) -> u64 {
+    id
+}
+
+type Donor: cross {
+    tasks: Tasks,
+    clock: Clock,
+    outstanding: u64,
+    total: u64
+}
+
+type Waves: cross {
+    cold_ns: u64,
+    warm_ns: u64,
+    joined: u64,
+    sum: u64
+}
+
+fn donate(take job: Donor) -> Waves waits {
+    let mut out = Waves(cold_ns: 0, warm_ns: 0, joined: 0, sum: 0)
+    let mut jobs: List[Task[u64]] = list.with_capacity(job.outstanding)
+    let mut id = 0u64
+    while id < job.total {
+        let first = id == 0
+        let from = host.mono_ns(job.clock)
+        for _ in 0u64 .. job.outstanding {
+            id += 1
+            list.push(mut jobs, result.unwrap(task.spawn_unit(job.tasks, bytes STACK, id, leaf)))
+        }
+        while let Some(take h) = list.pop(mut jobs) {
+            out.sum += result.unwrap(task.join(take h))
+            out.joined += 1
+        }
+        let took = host.mono_ns(job.clock) - from
+        if first {
+            out.cold_ns = took
+        } else {
+            out.warm_ns += took
+        }
+    }
+    out
+}
+
+type Ask: cross {
+    from: u64,
+    value: u64,
+    last: bool,
+    reply: core.Client[Answer]
+}
+
+type Answer: cross {
+    value: u64,
+    stop: bool
+}
+
+type Caller: cross {
+    clock: Clock,
+    id: u64,
+    rounds: u64,
+    ask: core.Client[Ask]
+}
+
+/// Request 0 is answered when every rival has asked, and is not timed.
+fn probe(take job: Caller) -> List[u64] waits {
+    let (reply, answers) = result.unwrap(conn.new::[Answer](1, bytes 0))
+    let mut times: List[u64] = list.with_capacity(job.rounds)
+    for i in 0u64 .. job.rounds + 1 {
+        let from = host.mono_ns(job.clock)
+        let ask = Ask(from: job.id, value: i, last: i == job.rounds, reply: conn.client(reply))
+        result.unwrap(conn.send(job.ask, take ask))
+        let got = result.unwrap(conn.receive(answers))
+        let took = host.mono_ns(job.clock) - from
+        if got.value != i + 1 {
+            fail("the probe got another request's answer")
+        }
+        if i > 0 {
+            list.push(mut times, took)
+        }
+    }
+    take times
+}
+
+fn rival(take job: Caller) waits {
+    let (reply, answers) = result.unwrap(conn.new::[Answer](1, bytes 0))
+    let mut i = 0u64
+    loop {
+        let ask = Ask(from: job.id, value: i, last: false, reply: conn.client(reply))
+        result.unwrap(conn.send(job.ask, take ask))
+        let got = result.unwrap(conn.receive(answers))
+        if got.value != i + 1 {
+            fail("a rival got another request's answer")
+        }
+        if got.stop {
+            return
+        }
+        i += 1
+    }
+}
+
+type Contended {
+    times: List[u64],
+    total_ns: u64,
+    least_rival: u64
+}
+
+fn contend(t: Tasks, c: Clock, rounds: u64, rivals: u64) -> Contended waits {
+    let (ask, asked) = result.unwrap(conn.new::[Ask](rivals + 1, bytes 0))
+    let mut jobs: List[Task[()]] = list.new()
+    for r in 0u64 .. rivals {
+        let job = Caller(clock: c, id: r + 1, rounds: 0, ask: conn.client(ask))
+        list.push(mut jobs, result.unwrap(task.spawn_unit(t, bytes STACK, take job, rival)))
+    }
+    let job = Caller(clock: c, id: 0, rounds: rounds, ask: take ask)
+    let main_job = result.unwrap(task.spawn_unit(t, bytes (STACK + 8 * rounds), take job, probe))
+    let mut held: List[Ask] = list.new()
+    let mut waiting = rivals + 1
+    while waiting > 0 {
+        list.push(mut held, result.unwrap(conn.receive(asked)))
+        waiting -= 1
+    }
+    let from = host.mono_ns(c)
+    while let Some(take a) = list.pop(mut held) {
+        result.unwrap(conn.send(a.reply, Answer(value: a.value + 1, stop: false)))
+    }
+    let mut served: List[u64] = []
+    list.fill(mut served, rivals + 1, 0u64)
+    let mut total_ns = 0u64
+    let mut left = rivals + 1
+    while left > 0 {
+        let a = result.unwrap(conn.receive(asked))
+        let over = total_ns > 0
+        if a.last {
+            total_ns = host.mono_ns(c) - from
+            left -= 1
+        } else if over {
+            left -= 1
+        } else {
+            served[a.from] += 1
+        }
+        result.unwrap(conn.send(a.reply, Answer(value: a.value + 1, stop: over)))
+    }
+    let times = result.unwrap(task.join(take main_job))
+    while let Some(take h) = list.pop(mut jobs) {
+        result.unwrap(task.join(take h))
+    }
+    let mut least = int.U64_MAX
+    for r in 0u64 .. rivals {
+        least = std.order.min(least, served[r + 1])
+    }
+    if rivals > 0 && least == 0 {
+        fail("a rival was starved")
+    }
+    Contended(
+        times: take times,
+        total_ns,
+        least_rival: if rivals == 0 {
+            0u64
+        } else {
+            least
+        },
+    )
+}
+
+pub fn main(argv: Args, t: Tasks, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let (
+        Some(mode),
+        Some(a),
+        Some(b),
+    ) = (args.get(argv, 0), number(argv, 1), number(argv, 2)) else {
+        return Error(Exit(status: USAGE))
+    }
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    if mode == "burst" {
+        if a == 0 || b % a != 0 || b / a < 2 {
+            return Error(Exit(status: USAGE))
+        }
+        let limit = (a + 2) * (STACK + 1024)
+        let job = Donor(tasks: t, clock: c, outstanding: a, total: b)
+        let w = result
+            .unwrap(task.join(result.unwrap(task.spawn_unit(t, bytes limit, job, donate))))
+        std.json.builder_field_u64(mut j, "outstanding", a)
+        std.json.builder_field_u64(mut j, "warm_tasks", b - a)
+        std.json.builder_field_u64(mut j, "cold_ns", w.cold_ns)
+        std.json.builder_field_u64(mut j, "warm_ns", w.warm_ns)
+        std.json.builder_field_u64(mut j, "joined", w.joined)
+        std.json.builder_field_u64(mut j, "sum", w.sum)
+    } else if mode == "reply" {
+        if a == 0 || a > 1048576 || b > 64 {
+            return Error(Exit(status: USAGE))
+        }
+        let r = contend(t, c, a, b)
+        std.json.builder_field_u64(mut j, "answered", list.len(r.times))
+        std.json.builder_field_u64(mut j, "total_ns", r.total_ns)
+        std.json.builder_field_u64(mut j, "least_rival", r.least_rival)
+        std.json.builder_key(mut j, "reply_ns")
+        std.json.begin_array(mut j)
+        for x in r.times {
+            std.json.builder_u64(mut j, x)
+        }
+        std.json.end_array(mut j)
+    } else {
+        return Error(Exit(status: USAGE))
+    }
+    std.json.end_object(mut j)
+    stdout.write(out, "\(std.json.finish_builder(take j))\n") ?=> |_| Exit(status: WRITE)
+    Ok(())
+}

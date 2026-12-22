@@ -81,8 +81,8 @@ catalog, such as your own, stay in `results/`.
 | Name | Measures |
 |---|---|
 | `compiler` | Cold, unchanged and one-line-edit builds |
-| `runtime` | Moving buffers between tasks |
-| `store` | Inserts, scans and point reads |
+| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, and replies alone and under contention |
+| `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
 | `app` | Place requests to a running server |
 | `loops` | Range and bounds checks in loops |
