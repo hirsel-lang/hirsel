@@ -417,120 +417,351 @@ fn advisory_route_keeps_colliding_ranges_apart() -> Result[(), ()] {
     Ok(())
 }
 
+type RegSut: key + send {
+    kernel: move_kernel.State,
+    head: move_kernel.HeadView,
+    flights: List[(move_kernel.ClaimAuth, u64, u64)],
+    holder: u64,
+    continuation: u64,
+    winners: List[register_model.InstalledHead],
+    issued: List[(u64, u64, u64)],
+    epochs: u64,
+    nodes: u64
+}
+
+fn fresh_register(epochs: u64, nodes: u64) -> RegSut {
+    let head = genesis_head()
+    RegSut(
+        kernel: move_kernel.init_state(1, 1, 1, 1, head),
+        head,
+        flights: list.new(),
+        holder: 2,
+        continuation: 1001,
+        issued: list.new(),
+        epochs,
+        nodes,
+        winners: [register_model.InstalledHead(predecessor_epoch: 0, epoch: 1, holder: 1)],
+    )
+}
+
+fn project_register(c: RegSut) -> register_model.RegState {
+    let origin = option.unwrap(c.head.origin)
+    let mut permits: List[register_model.OpenPermit] = list.new()
+    for p in c.kernel.open_permits {
+        list.push(
+            mut permits,
+            register_model.OpenPermit(
+                attempt: p.attempt.lo,
+                expect_epoch: p.expect.epoch,
+                expect_holder: p.expect.holder.lo,
+                target_node: p.target_node,
+            ),
+        )
+    }
+    let mut flights: List[register_model.InFlight] = list.new()
+    for (auth, holder, node) in c.flights {
+        let expect = option.unwrap(auth.expect)
+        list.push(
+            mut flights,
+            register_model.InFlight(
+                attempt: auth.attempt.lo,
+                expect_epoch: expect.epoch,
+                expect_holder: expect.holder.lo,
+                holder,
+                class: move_kernel.class_to_byte(auth.class),
+                target_node: node,
+            ),
+        )
+    }
+    register_model.RegState(
+        head: register_model.RegHead(
+            epoch: c.head.pair.epoch,
+            holder: c.head.pair.holder.lo,
+            origin_epoch: origin.epoch,
+            origin_attempt: origin.attempt.lo,
+            origin_class: move_kernel.class_to_byte(origin.class),
+            permit_epoch: origin.permit_epoch,
+            permit_attempt: origin.permit_attempt.lo,
+        ),
+        incumbent_node: c.kernel.incumbent_node,
+        next_holder: c.holder,
+        next_permit_attempt: c.kernel.next_attempt_seq,
+        next_continue_attempt: c.continuation,
+        open_permits: take permits,
+        inflight: take flights,
+        epoch_winners: clone(c.winners),
+        authorized: clone(c.issued),
+        max_epoch: c.epochs,
+        max_nodes: c.nodes,
+    )
+}
+
+fn apply_register(
+    mut c: RegSut,
+    i: register_model.RegInput,
+) -> std.model.StepResult[register_model.RegOut] {
+    match i {
+        Authorize(node) => {
+            let event: move_kernel.Event = if list.len(c.kernel.open_permits) == 0 {
+                RequestMove(node, 1, c.kernel.desired_generation + 1, 1)
+            } else {
+                RequestRecovery(node, 1, c.kernel.desired_generation, 1)
+            }
+            let (take next, actions) = move_kernel.step(c.kernel, event)
+            c.kernel = take next
+            let Some(auth) = find_issued_claim(actions) else {
+                assert(list.contains(actions, Observe(ObsMoveRefused(node))))
+                return Refused
+            }
+            let expect = option.unwrap(auth.expect)
+            list.push(mut c.issued, (auth.attempt.lo, expect.epoch, expect.holder.lo))
+            list.push(mut c.flights, (auth, c.holder, node))
+            c.holder += 1
+            Applied(Observed(
+                LAuth,
+                register_model.RegObs(
+                    epoch: expect.epoch,
+                    attempt: auth.attempt.lo,
+                    permit_attempt: reg_permit_attempt(c.head),
+                    class: move_kernel.class_to_byte(auth.class),
+                ),
+            ))
+        },
+        ContinueAt(node) => {
+            let auth = move_kernel.ClaimAuth(
+                expect: Some(c.head.pair),
+                attempt: move_kernel.id16_from_u64(c.continuation),
+                class: Continue,
+            )
+            list.push(mut c.flights, (auth, c.holder, node))
+            c.continuation += 1
+            c.holder += 1
+            Applied(Queued)
+        },
+        ClaimAt(index) => {
+            let (auth, holder, node) = list.remove(mut c.flights, index)
+            let label: register_model.RegLabel = match move_kernel.claim_head(
+                c.head,
+                auth,
+                move_kernel.id16_from_u64(holder),
+            ) {
+                Ok(head) => {
+                    list.push(
+                        mut c.winners,
+                        register_model.InstalledHead(
+                            predecessor_epoch: c.head.pair.epoch,
+                            epoch: head.pair.epoch,
+                            holder: head.pair.holder.lo,
+                        ),
+                    )
+                    c.head = head
+                    if auth.class == Continue && list.len(c.kernel.open_permits) == 0 {
+                        let (
+                            take next,
+                            _,
+                        ) = move_kernel.step(
+                            c.kernel,
+                            LocalRestartObserved(node, c.kernel.incumbent_incarnation, head),
+                        )
+                        c.kernel = take next
+                        assert(c.kernel.known_head == head)
+                    }
+                    LCasWon
+                },
+                Error(OpenSuperseded(pair)) => {
+                    assert(pair == c.head.pair)
+                    LCasSuperseded
+                },
+                Error(OpenMalformed) => fail("issued malformed claim"),
+            }
+            Applied(Observed(
+                label,
+                register_model.RegObs(
+                    epoch: c.head.pair.epoch,
+                    attempt: auth.attempt.lo,
+                    permit_attempt: reg_permit_attempt(c.head),
+                    class: move_kernel.class_to_byte(auth.class),
+                ),
+            ))
+        },
+        Settle => {
+            let (take next, actions) = move_kernel.step(c.kernel, HeadRead(c.head))
+            c.kernel = take next
+            let mut won = false
+            let mut dead = false
+            for action in actions {
+                match action {
+                    Observe(ObsSettledWon(_, _, pair)) => {
+                        assert(pair == c.head.pair)
+                        won = true
+                    },
+                    Observe(ObsSettledDead(_, pair)) => {
+                        assert(pair == c.head.pair)
+                        dead = true
+                    },
+                    _ => {},
+                }
+            }
+            if !won && !dead {
+                return Refused
+            }
+            Applied(Observed(
+                if won {
+                    LSettleWon
+                } else {
+                    LSettleDead
+                },
+                register_model.RegObs(
+                    epoch: c.head.pair.epoch,
+                    attempt: reg_origin_attempt(c.head),
+                    permit_attempt: reg_permit_attempt(c.head),
+                    class: if won {
+                        register_model.CLASS_PERMIT
+                    } else {
+                        register_model.CLASS_CONTINUE
+                    },
+                ),
+            ))
+        },
+    }
+}
+
+type RegisterDriver = std.model.DriveSut[
+    RegSut,
+    register_model.RegState,
+    register_model.RegAction,
+    register_model.RegInput,
+    register_model.RegOut,
+]
+
+fn register_driver(tasks: Tasks) -> RegisterDriver {
+    std.model.DriveSut(
+        tasks,
+        reset: fn(mut c: RegSut, s: register_model.RegState) {
+            c = fresh_register(s.max_epoch, s.max_nodes)
+        },
+        apply: apply_register,
+        project: project_register,
+        inputs: register_model.probes,
+        input_of: register_model.input_of,
+        observe: register_model.expected,
+    )
+}
+
+fn register_snapshot() -> std.model.DriveSnapshot[RegSut, RegSut] {
+    std.model.DriveSnapshot(
+        save: fn(c: RegSut) -> RegSut {
+            clone(c)
+        },
+        restore: fn(mut c: RegSut, saved: RegSut) {
+            c = clone(saved)
+        },
+    )
+}
+
+fn register_bounds() -> std.model.DriveBounds {
+    std.model.DriveBounds(
+        model: std.model.Bounds(depth: 32, states: 500000, step_steps: 200000, step_bytes: 1048576),
+        max_edges: 500000,
+        max_concrete_per_state: 256,
+        max_concrete_total: 50000,
+        max_stutter: 0,
+    )
+}
+
 @test
-fn register_model_kernel_conforms() -> Result[(), ()] {
-    let mut reg = genesis_head()
-    let mut st = move_kernel.init_state(1, 1, 1, 1, reg)
-    let mut trace: List[std.model.Seen[register_model.RegLabel, register_model.RegObs]] = list.new()
-    let (st1, acts1) = move_kernel.step(take st, RequestMove(2, 1, 1, 1))
-    st = take st1
-    let Some(auth1) = find_issued_claim(acts1) else {
-        fail("missing ClaimAuth 1")
+fn register_model_kernel_conforms(tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
+    let d = register_driver(tasks)
+    let snap = register_snapshot()
+    let b = register_bounds()
+    let m = register_model.register_model(3, 3)
+    let result = std.model.drive_snapshot(m, d, snap, b, fresh_register(3, 3))
+    std.model.drive_check(result)
+    let Verified(stats) = result else {
+        fail("registration did not close")
     }
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LAuth,
-            seen: register_model.RegObs(
-                epoch: 1,
-                attempt: auth1.attempt.lo,
-                permit_attempt: 0,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
+    assert(stats.refusals > 0)
+    let mut report = string.from(
+        "registration: \(stats.states) states, \(stats.realizations) snapshots, \(stats.transitions) transitions, \(stats.refusals) refusals\n",
     )
-    let h2 = result.unwrap(open_head(mut reg, auth1))
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LCasWon,
-            seen: register_model.RegObs(
-                epoch: h2.pair.epoch,
-                attempt: auth1.attempt.lo,
-                permit_attempt: auth1.attempt.lo,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
-    )
-    let (st2, _) = move_kernel.step(take st, HeadRead(h2))
-    st = take st2
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LSettleWon,
-            seen: register_model.RegObs(
-                epoch: h2.pair.epoch,
-                attempt: auth1.attempt.lo,
-                permit_attempt: auth1.attempt.lo,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
-    )
-    let cont_auth = move_kernel.ClaimAuth(
-        expect: Some(h2.pair),
-        attempt: move_kernel.id16_from_u64(1001),
-        class: Continue,
-    )
-    let h3 = result.unwrap(open_head(mut reg, cont_auth))
-    let (st3, _) = move_kernel.step(take st, LocalRestartObserved(2, 2, h3))
-    st = take st3
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LCasWon,
-            seen: register_model.RegObs(
-                epoch: h3.pair.epoch,
-                attempt: 1001,
-                permit_attempt: auth1.attempt.lo,
-                class: register_model.CLASS_CONTINUE,
-            ),
-        ),
-    )
-    let (st4, acts4) = move_kernel.step(take st, RequestMove(3, 1, 2, 1))
-    st = take st4
-    let Some(auth2) = find_issued_claim(acts4) else {
-        fail("missing ClaimAuth 2")
+    for (label, count) in stats.witnessed {
+        assert(count > 0)
+        string.push(mut report, "\(label): \(count)\n")
     }
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LAuth,
-            seen: register_model.RegObs(
-                epoch: 3,
-                attempt: auth2.attempt.lo,
-                permit_attempt: auth1.attempt.lo,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
-    )
-    let h4 = result.unwrap(open_head(mut reg, auth2))
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LCasWon,
-            seen: register_model.RegObs(
-                epoch: h4.pair.epoch,
-                attempt: auth2.attempt.lo,
-                permit_attempt: auth2.attempt.lo,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
-    )
-    let _ = move_kernel.step(take st, HeadRead(h4))
-    list.push(
-        mut trace,
-        std.model.Seen(
-            hint: LSettleWon,
-            seen: register_model.RegObs(
-                epoch: h4.pair.epoch,
-                attempt: auth2.attempt.lo,
-                permit_attempt: auth2.attempt.lo,
-                class: register_model.CLASS_PERMIT,
-            ),
-        ),
-    )
-    result.unwrap(register_model.check_trace_conforms(4, 3, trace))
+    let _ = stdout.write(out, report)
+    // Move to node two, continue there, then move to node three from the restarted seat.
+    let restart = std.model.Path(initial: 0, choices: [0, 2, 2, 2, 2, 1, 2, 0])
+    let ReplayPassed = std.model.drive_replay(
+        register_model.register_model(4, 3),
+        d,
+        Some(snap),
+        b,
+        fresh_register(4, 3),
+        std.model.drive_token(restart),
+    ) else {
+        fail("move after continuation")
+    }
     Ok(())
+}
+
+@test
+fn register_model_driver_controls(tasks: Tasks) waits {
+    let m = register_model.register_model(3, 3)
+    let snap = register_snapshot()
+    let mut b = register_bounds()
+    let mut d = register_driver(tasks)
+    d
+        .apply = fn(
+        mut c: RegSut,
+        i: register_model.RegInput,
+    ) -> std.model.StepResult[register_model.RegOut] {
+        let actual = apply_register(mut c, i)
+        if i == Authorize(1) && actual == Refused {
+            return Applied(Queued)
+        }
+        actual
+    }
+    let DriveFailed(
+        AcceptedIllegal(Authorize(1), Queued),
+        path,
+    ) = std.model.drive_snapshot(m, d, snap, b, fresh_register(3, 3)) else {
+        fail("incumbent acceptance missed")
+    }
+    assert(list.len(path.choices) == 1)
+    let token = std.model.drive_token(path)
+    let DriveFailed(
+        AcceptedIllegal(Authorize(1), Queued),
+        same,
+    ) = std.model.drive_replay(m, d, Some(snap), b, fresh_register(3, 3), token) else {
+        fail("replay did not reproduce acceptance")
+    }
+    assert(path == same)
+    d
+        .apply = fn(
+        mut c: RegSut,
+        i: register_model.RegInput,
+    ) -> std.model.StepResult[register_model.RegOut] {
+        let actual = apply_register(mut c, i)
+        if i == Settle && actual == Refused {
+            c.kernel.frozen = true
+        }
+        actual
+    }
+    let DriveFailed(
+        RefusedLegal(Authorize(2)),
+        hidden,
+    ) = std.model.drive_snapshot(m, d, snap, b, fresh_register(3, 3)) else {
+        fail("hidden freeze missed")
+    }
+    assert(list.len(hidden.choices) == 2)
+    b.max_concrete_total = 4
+    let Bounded(
+        _,
+        ConcreteTotal,
+        _,
+    ) = std.model.drive_snapshot(m, register_driver(tasks), snap, b, fresh_register(3, 3)) else {
+        fail("missing realization cutoff")
+    }
 }
 
 @test

@@ -1,0 +1,642 @@
+pub bound DriveValue = key + inert + send
+
+pub type StepResult[O: DriveValue]: key + send = Applied(O) | Refused
+
+pub type DriveBounds {
+    model: Bounds,
+    max_edges: u64,
+    max_concrete_per_state: u64,
+    max_concrete_total: u64,
+    max_stutter: u64
+}
+
+pub type DriveSut[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue] {
+    tasks: Tasks,
+    reset: fn(mut C, S) waits,
+    apply: fn(mut C, I) -> StepResult[O] waits,
+    project: fn(C) -> S,
+    inputs: fn(S, mut List[I]),
+    input_of: fn(A) -> I,
+    observe: fn(S, A, S) -> Option[O]
+}
+
+pub type DriveSnapshot[C: send, K: DriveValue] {
+    save: fn(C) -> K,
+    restore: fn(mut C, K)
+}
+
+pub type DriveStats {
+    states: u64,
+    realizations: u64,
+    transitions: u64,
+    refusals: u64,
+    witnessed: List[(String, u64)]
+}
+
+pub type DriveLimit: key =
+    ModelLimit(Limit)
+    | ConcretePerState
+    | ConcreteTotal
+    | Stutter
+    | Edges
+    | Resource(String, String)
+
+pub type DriveFault[
+    I: DriveValue,
+    O: DriveValue,
+]: key =
+    ResetDrift
+    | RefusedLegal(I)
+    | AcceptedIllegal(I, O)
+    | RefusalDrift(I)
+    | StateDrift(I, O)
+    | OutputMismatch(I, O)
+    | RestoreBroken
+    | Flaky(u64)
+    | DriveHandler(String, String)
+
+pub type DriveOutcome[
+    I: DriveValue,
+    O: DriveValue,
+] =
+    Verified(DriveStats)
+    | Bounded(DriveStats, DriveLimit, Path)
+    | DriveFailed(DriveFault[I, O], Path)
+    | InvalidModel(Failure)
+    | ReplayPassed
+
+pub fn drive_token(path: Path) -> String {
+    let mut tape = clone(path.choices)
+    list.insert(mut tape, 0, path.initial)
+    let mut out = string.new()
+    encode_tape(tape, mut out)
+    take out
+}
+
+type DriveStop = CutOff(DriveLimit) | Broken(HandlerError)
+
+fn drive_error(take e: HandlerError) -> DriveStop {
+    if string.starts_with(e.cause, "Capacity") || e.cause == "OutOfTime" || e.cause == "Stack" {
+        return CutOff(Resource(clone(e.name), clone(e.cause)))
+    }
+    Broken(take e)
+}
+
+fn invoke_drive[C: send, X: DriveValue, R: send](
+    take job: (C, X, fn(mut C, X) -> R waits, u64),
+) -> Result[(C, R), OutOfTime] waits {
+    let (take value, take input, run, steps) = take job
+    bound steps steps {
+        let mut c = take value
+        let actual = run(mut c, input)
+        (take c, take actual)
+    }
+}
+
+fn invoke[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, X: DriveValue, R: send](
+    d: DriveSut[C, S, A, I, O],
+    b: Bounds,
+    mut current: Option[C],
+    name: String,
+    run: fn(mut C, X) -> R waits,
+    input: X,
+) -> Result[(R, S), DriveStop] waits {
+    let job = (option.unwrap(replace(mut current, None)), clone(input), run, b.step_steps)
+    let Ok(take h) = task.try_spawn(d.tasks, bytes b.step_bytes, take job, invoke_drive) else {
+        return Error(CutOff(Resource(string.from(name), "Capacity")))
+    }
+    let (take c, take actual) = match task.join(take h) {
+        Ok(Ok(take pair)) => take pair,
+        Ok(Error(_)) => return Error(CutOff(Resource(string.from(name), "OutOfTime"))),
+        Error(Failed(causes))
+            | Error(
+                Cancelled(causes),
+            ) => return Error(drive_error(handler_error(name, task.causes_text(causes)))),
+    }
+    let s = bounded(
+        b,
+        "project",
+        scoped fn() -> S {
+            d.project(c)
+        },
+    )
+        ?=> |e| drive_error(take e)
+    current = Some(take c)
+    Ok((take actual, take s))
+}
+
+type Branch[S: DriveValue, A, I: DriveValue, O: DriveValue] {
+    source: u64,
+    action: A,
+    input: I,
+    output: O,
+    target: S
+}
+
+type Relation[S: DriveValue, A, I: DriveValue, O: DriveValue] {
+    silent: List[S],
+    branches: List[Branch[S, A, I, O]],
+    inputs: List[I]
+}
+
+fn relation[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    b: DriveBounds,
+    state: S,
+) -> Result[Relation[S, A, I, O], DriveStop] {
+    let mut r: Relation[
+        S,
+        A,
+        I,
+        O,
+    ] = Relation(silent: [clone(state)], branches: list.new(), inputs: list.new())
+    let mut depths: List[u64] = [0u64]
+    let mut at = 0u64
+    while at < list.len(r.silent) {
+        let s = clone(r.silent[at])
+        let actions = enabled(m, b.model, s) ?=> |e| drive_error(take e)
+        for take a in take actions {
+            let next = advance(m, b.model, s, a) ?=> |e| drive_error(take e)
+            let observed = bounded(
+                b.model,
+                "observe",
+                scoped fn() -> Option[O] {
+                    d.observe(s, a, next)
+                },
+            )
+                ?=> |e| drive_error(take e)
+            if let Some(take o) = take observed {
+                let i = bounded(
+                    b.model,
+                    "input_of",
+                    scoped fn() -> I {
+                        d.input_of(a)
+                    },
+                )
+                    ?=> |e| drive_error(take e)
+                if !list.contains(r.inputs, i) {
+                    list.push(mut r.inputs, clone(i))
+                }
+                list.push(
+                    mut r.branches,
+                    Branch(
+                        source: at,
+                        action: take a,
+                        input: take i,
+                        output: take o,
+                        target: take next,
+                    ),
+                )
+            } else if !list.contains(r.silent, next) {
+                if depths[at] == b.max_stutter {
+                    return Error(CutOff(Stutter))
+                }
+                if list.len(r.silent) == b.model.states {
+                    return Error(CutOff(ModelLimit(States)))
+                }
+                let depth = depths[at] + 1
+                list.push(mut depths, depth)
+                list.push(mut r.silent, take next)
+            }
+        }
+        at += 1
+    }
+    let extra = bounded(
+        b.model,
+        "inputs",
+        scoped fn() -> List[I] {
+            let mut inputs: List[I] = list.new()
+            d.inputs(state, mut inputs)
+            take inputs
+        },
+    )
+        ?=> |e| drive_error(take e)
+    for take i in take extra {
+        if !list.contains(r.inputs, i) {
+            list.push(mut r.inputs, take i)
+        }
+    }
+    Ok(take r)
+}
+
+fn check_observation[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    b: DriveBounds,
+    r: Relation[S, A, I, O],
+    input: I,
+    actual: (StepResult[O], S),
+    mut stats: DriveStats,
+) -> Result[Option[DriveFault[I, O]], DriveStop] {
+    let mut legal = false
+    let mut output_matches = false
+    for edge in r.branches {
+        if edge.input != input {
+            continue
+        }
+        legal = true
+        let Applied(o) = actual.0 else {
+            return Ok(Some(RefusedLegal(clone(input))))
+        }
+        if o != edge.output {
+            continue
+        }
+        output_matches = true
+        if actual.1 != edge.target {
+            let closure = relation(m, d, b, edge.target)?
+            if !list.contains(closure.silent, actual.1) {
+                continue
+            }
+        }
+        let mut seen = hits()
+        record_witnesses(
+            m,
+            b.model,
+            r.silent[edge.source],
+            edge.action,
+            edge.target,
+            mut stats.witnessed,
+            mut seen,
+        )
+            ?=> |e| drive_error(take e)
+        stats.transitions += 1
+        return Ok(None)
+    }
+    match actual.0 {
+        Applied(o) => {
+            if !legal {
+                return Ok(Some(AcceptedIllegal(clone(input), clone(o))))
+            }
+            if output_matches {
+                return Ok(Some(StateDrift(clone(input), clone(o))))
+            }
+            Ok(Some(OutputMismatch(clone(input), clone(o))))
+        },
+        Refused => {
+            if actual.1 != r.silent[0] {
+                return Ok(Some(RefusalDrift(clone(input))))
+            }
+            stats.refusals += 1
+            Ok(None)
+        },
+    }
+}
+
+type Sample[S: DriveValue, I: DriveValue, O: DriveValue] {
+    input: I,
+    actual: (StepResult[O], S)
+}
+
+type DriveNode[S: DriveValue, K: DriveValue, I: DriveValue, O: DriveValue] {
+    state: S,
+    saved: Option[K],
+    path: Path,
+    history: List[Sample[S, I, O]]
+}
+
+fn save_drive[C: send, K: DriveValue](
+    snap: Option[DriveSnapshot[C, K]],
+    b: Bounds,
+    current: Option[C],
+) -> Result[Option[K], DriveStop] {
+    let Some(s) = snap else {
+        return Ok(None)
+    }
+    let Some(c) = current else {
+        fail("model: missing implementation")
+    }
+    let saved = bounded(
+        b,
+        "save",
+        scoped fn() -> K {
+            s.save(c)
+        },
+    )
+        ?=> |e| drive_error(take e)
+    Ok(Some(take saved))
+}
+
+fn verify_restore[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveValue](
+    d: DriveSut[C, S, A, I, O],
+    snap: DriveSnapshot[C, K],
+    b: Bounds,
+    mut current: Option[C],
+    key: K,
+    state: S,
+) -> Result[bool, DriveStop] waits {
+    let (_, take projection) = invoke(d, b, mut current, "restore", snap.restore, key)?
+    Ok(projection == state && save_drive(Some(snap), b, current)? == Some(clone(key)))
+}
+
+fn rerun[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue](
+    d: DriveSut[C, S, A, I, O],
+    b: Bounds,
+    mut current: Option[C],
+    initial: S,
+    history: List[Sample[S, I, O]],
+) -> Result[Option[u64], DriveStop] waits {
+    let (_, take s) = invoke(d, b, mut current, "reset", d.reset, initial)?
+    if s != initial {
+        return Ok(Some(0))
+    }
+    for i in 0 .. list.len(history) {
+        let entry = view history[i]
+        let actual = invoke(d, b, mut current, "apply", d.apply, entry.input)?
+        if actual != entry.actual {
+            return Ok(Some(i + 1))
+        }
+    }
+    Ok(None)
+}
+
+fn enqueue[S: DriveValue, K: DriveValue, I: DriveValue, O: DriveValue](
+    b: DriveBounds,
+    mut queue: Deque[DriveNode[S, K, I, O]],
+    mut seen: Map[(S, Option[K]), ()],
+    mut counts: Map[S, u64],
+    mut stats: DriveStats,
+    take node: DriveNode[S, K, I, O],
+    replaying: bool,
+) -> Result[(), DriveStop] {
+    let key = (clone(node.state), clone(node.saved))
+    if map.contains(seen, key) {
+        if !replaying {
+            return Ok(())
+        }
+    } else {
+        let count = map.get_or(counts, node.state, 0u64)
+        if count == 0 && stats.states == b.model.states {
+            return Error(CutOff(ModelLimit(States)))
+        }
+        if let Some(_) = node.saved {
+            if count == b.max_concrete_per_state {
+                return Error(CutOff(ConcretePerState))
+            }
+            if stats.realizations == b.max_concrete_total {
+                return Error(CutOff(ConcreteTotal))
+            }
+        }
+        map.insert(mut seen, take key, ())
+        map.insert(mut counts, clone(node.state), count + 1)
+        stats.states = map.len(counts)
+        stats.realizations += 1
+    }
+    deque.push_back(mut queue, take node)
+    Ok(())
+}
+
+fn walk_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    snap: Option[DriveSnapshot[C, K]],
+    b: DriveBounds,
+    take c: C,
+    replay_path: Option[Path],
+    mut stats: DriveStats,
+    mut path: Path,
+) -> Result[Option[DriveFault[I, O]], DriveStop] waits {
+    let mut current = Some(take c)
+    let mut queue: Deque[DriveNode[S, K, I, O]] = deque.new()
+    let mut seen: Map[(S, Option[K]), ()] = map.new()
+    let mut counts: Map[S, u64] = map.new()
+    let replaying = option.is_some(replay_path)
+    for i in 0 .. list.len(m.init) {
+        if let Some(p) = replay_path {
+            if i != p.initial {
+                continue
+            }
+        }
+        path = Path(initial: i, choices: list.new())
+        let (_, take state) = invoke(d, b.model, mut current, "reset", d.reset, m.init[i])?
+        if state != m.init[i] {
+            let (_, take again) = invoke(d, b.model, mut current, "reset", d.reset, m.init[i])?
+            if again != state {
+                return Ok(Some(Flaky(0)))
+            }
+            return Ok(Some(ResetDrift))
+        }
+        let saved = save_drive(snap, b.model, current)?
+        enqueue(
+            b,
+            mut queue,
+            mut seen,
+            mut counts,
+            mut stats,
+            DriveNode(state: take state, saved: take saved, path: clone(path), history: list.new()),
+            replaying,
+        )?
+    }
+    while let Some(take node) = deque.pop_front(mut queue) {
+        path = clone(node.path)
+        let depth = list.len(path.choices)
+        let initial = view m.init[path.initial]
+        if let Some(p) = replay_path {
+            if depth == list.len(p.choices) {
+                if let Some(step) = rerun(d, b.model, mut current, initial, node.history)? {
+                    list.truncate(mut path.choices, step)
+                    return Ok(Some(Flaky(step)))
+                }
+                return Ok(None)
+            }
+        }
+        if depth == b.model.depth {
+            return Error(CutOff(ModelLimit(Depth)))
+        }
+        let r = relation(m, d, b, node.state)?
+        if let Some(p) = replay_path {
+            if p.choices[depth] >= list.len(r.inputs) {
+                bad_replay(depth + 1)
+            }
+        }
+        for index in 0 .. list.len(r.inputs) {
+            if let Some(p) = replay_path {
+                if p.choices[depth] != index {
+                    continue
+                }
+            }
+            path = clone(node.path)
+            list.push(mut path.choices, index)
+            if stats.transitions + stats.refusals == b.max_edges {
+                return Error(CutOff(Edges))
+            }
+            if let Some(s) = snap {
+                let Some(key) = node.saved else {
+                    fail("model: missing snapshot")
+                }
+                if !verify_restore(d, s, b.model, mut current, key, node.state)? {
+                    path = clone(node.path)
+                    return Ok(Some(RestoreBroken))
+                }
+            } else if !replaying {
+                if let Some(step) = rerun(d, b.model, mut current, initial, node.history)? {
+                    list.truncate(mut path.choices, step)
+                    return Ok(Some(Flaky(step)))
+                }
+            }
+            let input = view r.inputs[index]
+            let actual = invoke(d, b.model, mut current, "apply", d.apply, input)?
+            let fault = check_observation(m, d, b, r, input, actual, mut stats)?
+            let mut history = clone(node.history)
+            let next = clone(actual.1)
+            list.push(mut history, Sample(input: clone(input), actual: take actual))
+            if let Some(take reason) = take fault {
+                if let Some(step) = rerun(d, b.model, mut current, initial, history)? {
+                    list.truncate(mut path.choices, step)
+                    return Ok(Some(Flaky(step)))
+                }
+                return Ok(Some(take reason))
+            }
+            let saved = save_drive(snap, b.model, current)?
+            if let Some(s) = snap {
+                let Some(key) = node.saved else {
+                    fail("model: missing snapshot")
+                }
+                if saved != node.saved
+                    && !verify_restore(d, s, b.model, mut current, key, node.state)? {
+                    if let Some(step) = rerun(d, b.model, mut current, initial, history)? {
+                        list.truncate(mut path.choices, step)
+                        return Ok(Some(Flaky(step)))
+                    }
+                    return Ok(Some(RestoreBroken))
+                }
+            }
+            enqueue(
+                b,
+                mut queue,
+                mut seen,
+                mut counts,
+                mut stats,
+                DriveNode(
+                    state: take next,
+                    saved: take saved,
+                    path: clone(path),
+                    history: take history,
+                ),
+                replaying,
+            )?
+        }
+    }
+    Ok(None)
+}
+
+fn run_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    snap: Option[DriveSnapshot[C, K]],
+    b: DriveBounds,
+    take c: C,
+    replay_path: Option[Path],
+) -> DriveOutcome[I, O] waits {
+    let mut stats = DriveStats(
+        states: 0,
+        realizations: 0,
+        transitions: 0,
+        refusals: 0,
+        witnessed: witness_counts(m),
+    )
+    let mut path = Path(initial: 0, choices: list.new())
+    if option.is_none(replay_path) {
+        match explore(m, b.model, Counts) {
+            ToDepth(
+                _,
+                limit,
+                take where_at,
+            ) => return Bounded(take stats, ModelLimit(limit), take where_at),
+            Failed(take f) => {
+                if let Some(e) = f.handler {
+                    if let CutOff(take limit) = drive_error(handler_error(e.name, e.cause)) {
+                        return Bounded(take stats, take limit, take path)
+                    }
+                }
+                return InvalidModel(take f)
+            },
+            Closed(_) => {},
+        }
+    }
+    match walk_drive(m, d, snap, b, take c, replay_path, mut stats, mut path) {
+        Ok(None) => if option.is_some(replay_path) {
+            ReplayPassed
+        } else {
+            Verified(take stats)
+        },
+        Ok(Some(take reason)) => DriveFailed(take reason, take path),
+        Error(CutOff(take limit)) => Bounded(take stats, take limit, take path),
+        Error(
+            Broken(take e),
+        ) => DriveFailed(DriveHandler(clone(e.name), clone(e.cause)), take path),
+    }
+}
+
+pub fn drive_snapshot[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    snap: DriveSnapshot[C, K],
+    b: DriveBounds,
+    take c: C,
+) -> DriveOutcome[I, O] waits {
+    run_drive(m, d, Some(snap), b, take c, None)
+}
+
+pub fn drive_reset[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    b: DriveBounds,
+    take c: C,
+) -> DriveOutcome[I, O] waits {
+    let snap: Option[DriveSnapshot[C, ()]] = None
+    run_drive(m, d, snap, b, take c, None)
+}
+
+pub fn drive_replay[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveValue](
+    m: Model[S, A],
+    d: DriveSut[C, S, A, I, O],
+    snap: Option[DriveSnapshot[C, K]],
+    b: DriveBounds,
+    take c: C,
+    text: String,
+) -> DriveOutcome[I, O] waits {
+    let mut tape = replay_tape(text)
+    let initial = list.remove(mut tape, 0)
+    if initial >= list.len(m.init) {
+        bad_replay(0)
+    }
+    run_drive(m, d, snap, b, take c, Some(Path(initial, choices: take tape)))
+}
+
+pub fn drive_check[I: DriveValue, O: DriveValue](result: DriveOutcome[I, O]) {
+    match result {
+        Verified(_) => {},
+        InvalidModel(f) => {
+            let mut out = string.new()
+            report(f, mut out)
+            fail(take out)
+        },
+        ReplayPassed => fail("model: replay checked only one path"),
+        Bounded(_, limit, path) => {
+            let reason = match limit {
+                ModelLimit(l) => limit_name(l),
+                ConcretePerState => "ConcretePerState",
+                ConcreteTotal => "ConcreteTotal",
+                Stutter => "Stutter",
+                Edges => "Edges",
+                Resource(name, cause) => "\(name) \(cause)",
+            }
+            fail("model: bounded by \(reason) at depth \(list.len(path.choices))")
+        },
+        DriveFailed(fault, path) => {
+            let reason = match fault {
+                ResetDrift => "ResetDrift",
+                RefusedLegal(_) => "RefusedLegal",
+                AcceptedIllegal(_, _) => "AcceptedIllegal",
+                RefusalDrift(_) => "RefusalDrift",
+                StateDrift(_, _) => "StateDrift",
+                OutputMismatch(_, _) => "OutputMismatch",
+                RestoreBroken => "RestoreBroken",
+                Flaky(step) => "Flaky(\(step))",
+                DriveHandler(name, cause) => "\(name) \(cause)",
+            }
+            fail("model: \(reason) at depth \(list.len(path.choices)), replay \(drive_token(path))")
+        },
+    }
+}

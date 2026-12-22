@@ -1,0 +1,323 @@
+type Action: key = Start | Win | Lose | Hidden
+
+type Machine: key + send {
+    value: u64,
+    pending: List[u64],
+    runs: u64,
+    mode: u64
+}
+
+fn machine(mode: u64) -> Machine {
+    Machine(value: 0, pending: list.new(), runs: 0, mode)
+}
+
+fn game() -> std.model.Model[u64, Action] {
+    std.model.Model(
+        init: [0u64],
+        start: Start,
+        actions: fn(s: u64, mut out: List[Action]) {
+            if s == 0 {
+                list.push(mut out, Win)
+                list.push(mut out, Lose)
+            }
+        },
+        step: fn(_s: u64, a: Action) -> u64 {
+            if a == Win {
+                1
+            } else {
+                2
+            }
+        },
+        done: fn(s: u64) -> bool {
+            s != 0
+        },
+        always: list.new(),
+        sometimes: [
+            std.model.Sometimes(
+                label: "lost",
+                holds: fn(s: u64) -> bool {
+                    s == 2
+                },
+            ),
+        ],
+        sometimes_step: list.new(),
+        show: fn(_a: Action, mut _out: String) {},
+    )
+}
+
+fn bounds() -> std.model.DriveBounds {
+    std.model.DriveBounds(
+        model: std.model.Bounds(depth: 10, states: 10, step_steps: 10000, step_bytes: 1048576),
+        max_edges: 50,
+        max_concrete_per_state: 3,
+        max_concrete_total: 10,
+        max_stutter: 0,
+    )
+}
+
+fn adapter(tasks: Tasks) -> std.model.DriveSut[Machine, u64, Action, bool, bool] {
+    std.model.DriveSut(
+        tasks,
+        reset: fn(mut c: Machine, _initial: u64) {
+            c.value = 0
+            list.clear(mut c.pending)
+            c.runs += 1
+        },
+        project: fn(c: Machine) -> u64 {
+            c.value
+        },
+        inputs: fn(_s: u64, mut out: List[bool]) {
+            list.push(mut out, false)
+        },
+        input_of: fn(_a: Action) -> bool {
+            true
+        },
+        observe: fn(_s: u64, a: Action, _n: u64) -> Option[bool] {
+            if a == Hidden {
+                None
+            } else {
+                Some(a == Win)
+            }
+        },
+        apply: fn(mut c: Machine, play: bool) -> std.model.StepResult[bool] {
+            if !play {
+                if c.mode == 1 {
+                    return Applied(true)
+                }
+                if c.mode == 2 {
+                    c.value = 1
+                }
+                if c.mode == 3 {
+                    if list.len(c.pending) == 0 {
+                        list.push(mut c.pending, 1u64)
+                    }
+                }
+                return Refused
+            }
+            if list.len(c.pending) != 0 || c.mode == 4 {
+                return Refused
+            }
+            if c.mode == 7 {
+                loop {}
+            }
+            c.value = 2
+            Applied(c.mode == 5 || (c.mode == 6 && c.runs == 1))
+        },
+    )
+}
+
+fn snapshot() -> std.model.DriveSnapshot[Machine, Machine] {
+    std.model.DriveSnapshot(
+        save: fn(c: Machine) -> Machine {
+            clone(c)
+        },
+        restore: fn(mut c: Machine, saved: Machine) {
+            c = clone(saved)
+        },
+    )
+}
+
+fn check_mode(tasks: Tasks, mode: u64) -> std.model.DriveOutcome[bool, bool] waits {
+    std.model.drive_snapshot(game(), adapter(tasks), snapshot(), bounds(), machine(mode))
+}
+
+@test
+fn observations_and_replay(tasks: Tasks) waits {
+    let Verified(stats) = check_mode(tasks, 0) else {
+        fail("legal loss refused")
+    }
+    assert(stats.transitions == 1 && stats.refusals == 2)
+    let DriveFailed(AcceptedIllegal(false, true), path) = check_mode(tasks, 1) else {
+        fail("illegal input accepted")
+    }
+    let token = std.model.drive_token(path)
+    assert(token == "AQACAAE=")
+    let DriveFailed(
+        AcceptedIllegal(false, true),
+        same,
+    ) = std.model.drive_replay(
+        game(),
+        adapter(tasks),
+        Some(snapshot()),
+        bounds(),
+        machine(1),
+        token,
+    ) else {
+        fail("lost counterexample")
+    }
+    assert(same == path)
+    let ReplayPassed = std.model.drive_replay(
+        game(),
+        adapter(tasks),
+        Some(snapshot()),
+        bounds(),
+        machine(0),
+        token,
+    ) else {
+        fail("corrected implementation still failed")
+    }
+    let DriveFailed(RefusalDrift(false), _) = check_mode(tasks, 2) else {
+        fail("missed refusal drift")
+    }
+    let DriveFailed(RefusedLegal(true), _) = check_mode(tasks, 4) else {
+        fail("missed refusal")
+    }
+    let DriveFailed(StateDrift(true, true), _) = check_mode(tasks, 5) else {
+        fail("mixed branches")
+    }
+    let mut only_win = adapter(tasks)
+    only_win.observe = fn(_s: u64, _a: Action, _n: u64) -> Option[bool] {
+        Some(true)
+    }
+    let DriveFailed(
+        OutputMismatch(true, false),
+        _,
+    ) = std.model.drive_reset(game(), only_win, bounds(), machine(0)) else {
+        fail("unexpected result accepted")
+    }
+    let DriveFailed(Flaky(1), _) = check_mode(tasks, 6) else {
+        fail("unstable witness")
+    }
+}
+
+@test
+fn realizations_and_restore(tasks: Tasks) waits {
+    let DriveFailed(RefusedLegal(true), path) = check_mode(tasks, 3) else {
+        fail("hidden mutation lost")
+    }
+    assert(path.choices == [1u64, 0u64])
+    let Verified(_) = std.model.drive_reset(game(), adapter(tasks), bounds(), machine(3)) else {
+        fail("representative history changed")
+    }
+    let mut broken = snapshot()
+    broken.restore = fn(mut _c: Machine, _k: Machine) {}
+    let DriveFailed(
+        RestoreBroken,
+        p,
+    ) = std.model.drive_snapshot(game(), adapter(tasks), broken, bounds(), machine(0)) else {
+        fail("accepted no-op restore")
+    }
+    assert(p.choices == [0u64])
+    let DriveFailed(
+        RestoreBroken,
+        again,
+    ) = std.model.drive_replay(
+        game(),
+        adapter(tasks),
+        Some(broken),
+        bounds(),
+        machine(0),
+        std.model.drive_token(p),
+    ) else {
+        fail("restore witness was not reproducible")
+    }
+    assert(again == p)
+}
+
+@test
+fn limits_and_stutter(tasks: Tasks) waits {
+    let mut b = bounds()
+    b.model.depth = 1
+    let Bounded(
+        _,
+        ModelLimit(Depth),
+        _,
+    ) = std.model.drive_reset(game(), adapter(tasks), b, machine(0)) else {
+        fail("depth")
+    }
+    b = bounds()
+    b.max_concrete_per_state = 1
+    let Bounded(
+        _,
+        ConcretePerState,
+        _,
+    ) = std.model.drive_snapshot(game(), adapter(tasks), snapshot(), b, machine(3)) else {
+        fail("per state")
+    }
+    b = bounds()
+    b.max_concrete_total = 1
+    let Bounded(
+        _,
+        ConcreteTotal,
+        _,
+    ) = std.model.drive_snapshot(game(), adapter(tasks), snapshot(), b, machine(0)) else {
+        fail("total")
+    }
+    b = bounds()
+    b.max_edges = 1
+    let Bounded(_, Edges, _) = std.model.drive_reset(game(), adapter(tasks), b, machine(0)) else {
+        fail("edges")
+    }
+    b = bounds()
+    b.model.step_steps = 0
+    let Bounded(
+        _,
+        Resource(_, _),
+        _,
+    ) = std.model.drive_reset(game(), adapter(tasks), b, machine(0)) else {
+        fail("steps")
+    }
+    b = bounds()
+    b.model.states = 1
+    let Bounded(
+        _,
+        ModelLimit(States),
+        _,
+    ) = std.model.drive_reset(game(), adapter(tasks), b, machine(0)) else {
+        fail("states")
+    }
+    b = bounds()
+    b.model.step_bytes = 0
+    let Bounded(
+        _,
+        Resource(_, _),
+        _,
+    ) = std.model.drive_reset(game(), adapter(tasks), b, machine(0)) else {
+        fail("bytes")
+    }
+    b = bounds()
+    let Bounded(
+        _,
+        Resource(name, cause),
+        _,
+    ) = std.model.drive_reset(game(), adapter(tasks), b, machine(7)) else {
+        fail("implementation overrun")
+    }
+    assert(name == "apply" && cause == "OutOfTime")
+    let mut m = game()
+    m.actions = fn(s: u64, mut out: List[Action]) {
+        if s == 0 {
+            list.push(mut out, Hidden)
+        }
+        if s == 1 {
+            list.push(mut out, Lose)
+        }
+    }
+    m.step = fn(s: u64, _a: Action) -> u64 {
+        s + 1
+    }
+    let Bounded(_, Stutter, _) = std.model.drive_reset(m, adapter(tasks), b, machine(0)) else {
+        fail("silent cutoff")
+    }
+    b.max_stutter = 1
+    let Verified(stats) = std.model.drive_reset(m, adapter(tasks), b, machine(0)) else {
+        fail("silent prefix")
+    }
+    assert(stats.transitions == 1)
+    m.actions = fn(s: u64, mut out: List[Action]) {
+        if s == 0 {
+            list.push(mut out, Lose)
+        }
+        if s == 1 {
+            list.push(mut out, Hidden)
+        }
+    }
+    b.max_stutter = 0
+    let Bounded(_, Stutter, _) = std.model.drive_reset(m, adapter(tasks), b, machine(0)) else {
+        fail("silent suffix cutoff")
+    }
+    b.max_stutter = 1
+    let Verified(_) = std.model.drive_reset(m, adapter(tasks), b, machine(0)) else {
+        fail("silent suffix")
+    }
+}

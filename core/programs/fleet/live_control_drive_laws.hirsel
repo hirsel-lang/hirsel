@@ -1,0 +1,248 @@
+type SeatInput = fleet_kernel.register_model.RegInput
+
+type SeatOutput = fleet_kernel.register_model.RegOut
+
+type SeatState = fleet_kernel.register_model.RegState
+
+type SeatAction = fleet_kernel.register_model.RegAction
+
+type SeatReply = (std.model.StepResult[SeatOutput], SeatState)
+
+type SeatProbe: send {
+    command: Option[SeatInput],
+    reply: Sender[SeatReply]
+}
+
+type SeatClient: send {
+    requests: Sender[SeatProbe],
+    state: Option[SeatState]
+}
+
+fn probe_move(
+    mut client: SeatClient,
+    command: Option[SeatInput],
+) -> std.model.StepResult[SeatOutput] waits {
+    let (to, from): (Sender[SeatReply], Receiver[SeatReply]) = channel.new(1)
+    result.unwrap(channel.send(client.requests, SeatProbe(command, reply: take to)))
+    let (take outcome, take state) = result.unwrap(channel.receive(from))
+    client.state = Some(take state)
+    take outcome
+}
+
+fn control_model() -> std.model.Model[SeatState, SeatAction] {
+    let mut m = fleet_kernel.register_model.register_model(2, 2)
+    m.actions = fn(s: SeatState, mut actions: List[SeatAction]) {
+        let mut enabled: List[SeatAction] = list.new()
+        fleet_kernel.register_model.reg_actions(s, mut enabled)
+        for action in enabled {
+            if let AuthPermit(_) = action {
+                list.push(mut actions, action)
+            }
+        }
+    }
+    m.done = fn(s: SeatState) -> bool {
+        list.len(s.open_permits) == 1
+    }
+    m
+        .sometimes = [
+        std.model.Sometimes(
+            label: "permit to node two",
+            holds: fn(s: SeatState) -> bool {
+                list.len(s.open_permits) == 1 && s.open_permits[0].target_node == 2
+            },
+        ),
+    ]
+    list.clear(mut m.sometimes_step)
+    take m
+}
+
+fn stored_place(cl: MoveCluster) -> live.PlaceRow waits {
+    let reader = result.unwrap(store.reader(cl.db))
+    let row = option
+        .unwrap(result
+        .unwrap(store.get(reader, store.snapshot(cl.db), cl.control.tables.places, 1u64)))
+    let Some(hot) = map.get(cl.control.hot, 1u64) else {
+        fail("missing hot seat")
+    }
+    assert(row.kernel == hot.row.kernel)
+    take row
+}
+
+fn seat_projection(
+    k: fleet_kernel.move_kernel.State,
+    genesis: fleet_kernel.move_kernel.HeadPair,
+) -> SeatState {
+    assert(k.known_head.pair == genesis && genesis.epoch == 1)
+    let mut state = fleet_kernel.register_model.initial_state(2, 2)
+    state.incumbent_node = k.incumbent_node
+    state.next_permit_attempt = k.next_attempt_seq
+    for permit in k.open_permits {
+        assert(permit.expect == genesis && permit.attempt.hi == 1)
+        list.push(
+            mut state.open_permits,
+            fleet_kernel.register_model.OpenPermit(
+                attempt: permit.attempt.lo,
+                expect_epoch: permit.expect.epoch,
+                expect_holder: 1,
+                target_node: permit.target_node,
+            ),
+        )
+        list.push(mut state.authorized, (permit.attempt.lo, permit.expect.epoch, 1u64))
+    }
+    for entry in k.outbox {
+        let IssueClaim(target, _, generation, auth) = entry.cmd else {
+            fail("unexpected move command")
+        }
+        assert(auth.expect == Some(genesis) && auth.attempt.hi == 1)
+        assert(k.desired_generation == generation && generation == 1 && k.desired_node == target)
+        list.push(
+            mut state.inflight,
+            fleet_kernel.register_model.InFlight(
+                attempt: auth.attempt.lo,
+                expect_epoch: genesis.epoch,
+                expect_holder: 1,
+                class: fleet_kernel.move_kernel.class_to_byte(auth.class),
+                holder: state.next_holder,
+                target_node: target,
+            ),
+        )
+        state.next_holder += 1
+    }
+    take state
+}
+
+fn serve_move_probe(
+    mut cl: MoveCluster,
+    initial: live.PlaceRow,
+    command: Option[SeatInput],
+) -> SeatReply waits {
+    let genesis = initial.kernel.known_head.pair
+    let mut result_step: std.model.StepResult[SeatOutput] = Refused
+    if let Some(Authorize(target)) = command {
+        let before = stored_place(cl)
+        match ask_move(mut cl, 1, target) {
+            Ok(id) => {
+                assert(id.hi == 1)
+                result_step = Applied(Observed(
+                    LAuth,
+                    fleet_kernel.register_model.RegObs(
+                        epoch: genesis.epoch,
+                        attempt: id.lo,
+                        permit_attempt: 0,
+                        class: fleet_kernel.register_model.CLASS_PERMIT,
+                    ),
+                ))
+            },
+            Error(Busy) => assert(stored_place(cl).kernel == before.kernel),
+            Error(_) => fail("unexpected move refusal"),
+        }
+    } else {
+        assert(command == None)
+        live.reset_test_place(mut cl.control, mut cl.db, initial)
+        assert(stored_place(cl).kernel == initial.kernel)
+    }
+    (take result_step, seat_projection(stored_place(cl).kernel, genesis))
+}
+
+fn move_probe_client(to: Sender[SeatProbe]) -> SeatClient {
+    SeatClient(requests: channel.sender(to), state: None)
+}
+
+fn drive_live_moves(take args: (Tasks, Sender[SeatProbe])) waits {
+    let (tasks, take to) = take args
+    let mut d: std.model.DriveSut[
+        SeatClient,
+        SeatState,
+        SeatAction,
+        SeatInput,
+        SeatOutput,
+    ] = std.model.DriveSut(
+        tasks,
+        reset: fn(mut c: SeatClient, _initial: SeatState) waits {
+            let _ = probe_move(mut c, None)
+        },
+        apply: fn(mut c: SeatClient, input: SeatInput) -> std.model.StepResult[SeatOutput] waits {
+            probe_move(mut c, Some(input))
+        },
+        project: fn(c: SeatClient) -> SeatState {
+            option.unwrap(clone(c.state))
+        },
+        inputs: fn(_s: SeatState, mut inputs: List[SeatInput]) {
+            list.push(mut inputs, Authorize(1))
+            list.push(mut inputs, Authorize(2))
+        },
+        input_of: fleet_kernel.register_model.input_of,
+        observe: fleet_kernel.register_model.expected,
+    )
+    let mut b = std.model.DriveBounds(
+        model: std.model.Bounds(depth: 4, states: 4, step_steps: 200000, step_bytes: 1048576),
+        max_edges: 4,
+        max_concrete_per_state: 0,
+        max_concrete_total: 0,
+        max_stutter: 0,
+    )
+    let m = control_model()
+    let outcome = std.model.drive_reset(m, d, b, move_probe_client(to))
+    std.model.drive_check(outcome)
+    let Verified(stats) = outcome else {
+        fail("move coverage")
+    }
+    assert(stats.states == 2 && stats.transitions == 1 && stats.refusals == 3)
+    b.max_edges = 1
+    let Bounded(_, Edges, _) = std.model.drive_reset(m, d, b, move_probe_client(to)) else {
+        fail("edge cutoff")
+    }
+    b.max_edges = 4
+    let snap: Option[std.model.DriveSnapshot[SeatClient, ()]] = None
+    d.apply = fn(mut c: SeatClient, input: SeatInput) -> std.model.StepResult[SeatOutput] waits {
+        let actual = probe_move(mut c, Some(input))
+        if input == Authorize(2) && actual == Refused {
+            return Applied(Queued)
+        }
+        actual
+    }
+    let DriveFailed(
+        AcceptedIllegal(Authorize(2), Queued),
+        path,
+    ) = std.model.drive_reset(m, d, b, move_probe_client(to)) else {
+        fail("duplicate move accepted")
+    }
+    assert(list.len(path.choices) == 2)
+    let DriveFailed(
+        AcceptedIllegal(Authorize(2), Queued),
+        same,
+    ) = std.model.drive_replay(
+        m,
+        d,
+        snap,
+        b,
+        move_probe_client(to),
+        std.model.drive_token(path),
+    ) else {
+        fail("duplicate move replay")
+    }
+    assert(same == path)
+}
+
+@test
+fn live_control_driver(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut cl = move_cluster(network, clock, random, tasks)
+    let genesis = seed_place(mut cl, clock, random, 1, 1)
+    let initial = stored_place(cl)
+    assert(initial.kernel.known_head.pair == genesis)
+    let (to, from): (Sender[SeatProbe], Receiver[SeatProbe]) = channel.new(1)
+    let driver = task.spawn(tasks, bytes 8388608, (tasks, take to), drive_live_moves)
+    while let Ok(take probe) = channel.receive(from) {
+        let reply = serve_move_probe(mut cl, initial, probe.command)
+        result.unwrap(channel.send(probe.reply, take reply))
+    }
+    if let Error(Failed(causes)) | Error(Cancelled(causes)) = task.join(take driver) {
+        fail(std.task.causes_text(causes))
+    }
+    move_done(take cl)
+}

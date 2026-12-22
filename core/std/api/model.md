@@ -6,8 +6,8 @@
 relation can reach, checking `always` invariants and counting witnesses for `sometimes`
 and `sometimes_step` coverage laws. It can check liveness under weak fairness, follow
 a recorded action list, or check whether an implementation's observations conform
-to the same `Model`. Its functions are deterministic, take no capabilities, and
-return ordinary Hirsel values.
+to the same `Model`. The pure checks take no capabilities. The implementation
+drivers can also exercise operations that wait.
 
 A model represents faults and time as actions with budgets in its state. In the
 [bag example](#example-a-bag-of-messages), delivery can take any message from the bag.
@@ -421,6 +421,107 @@ model: conforms: incomplete at entry 4: more than 64 compatible states
 
 No reverse direction exists in this version. Driving model-chosen actions back into a
 shell needs a per-program driver, and none exists yet.
+
+## Driving an implementation
+
+Use `drive_snapshot` for a reducer whose complete state can be saved and restored.
+Use `drive_reset` for an implementation that can start again from each initial
+state, such as a service with an isolated database. Both drivers take ownership
+of the harness `c` and call `reset(mut c, initial)` before using it. They require
+`Tasks` for the step and allocation limits around calls that can wait.
+
+```hirsel
+pub bound DriveValue = key + inert + send
+pub type StepResult[O: DriveValue]: key + send = Applied(O) | Refused
+pub type DriveSut[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue] {
+    tasks: Tasks,
+    reset: fn(mut C, S) waits,
+    apply: fn(mut C, I) -> StepResult[O] waits,
+    project: fn(C) -> S,
+    inputs: fn(S, mut List[I]),
+    input_of: fn(A) -> I,
+    observe: fn(S, A, S) -> Option[O]
+}
+pub type DriveSnapshot[C: send, K: DriveValue] {
+    save: fn(C) -> K,
+    restore: fn(mut C, K)
+}
+pub type DriveBounds {
+    model: Bounds,
+    max_edges: u64,
+    max_concrete_per_state: u64,
+    max_concrete_total: u64,
+    max_stutter: u64
+}
+```
+
+Before breadth-first traversal the driver checks the model with `explore`, including its invariants and
+coverage requirements. A model failure returns `InvalidModel(failure)`. Supply
+the same `Model` as for trace checking. Separate what the caller can request
+from what actually happened. For example, two actions may both map to
+`Claim(2)` while their observations are `Won` and `Superseded`. The caller
+sends only `Claim(2)`. Return the observed result from `apply` and derive the
+full abstract state from the implementation in `project`.
+
+At each projected state the driver builds an ordered list of distinct inputs.
+It takes visible model actions in breadth-first order through silent steps,
+then appends new probes from `inputs`. Keep both orders stable for replay.
+A transition with `observe == None` is silent. The driver admits silent paths
+before and after an observation, deduplicating equal states. An unexplored
+silent successor beyond `max_stutter` makes the answer bounded. Set this
+limit to zero for lockstep driving and give internal commands an explicit
+acknowledgement if the implementation must execute them.
+
+* An enabled input must return `Applied(o)`. A single compatible transition
+  must account for both `o` and the projected state. A legal losing outcome
+  is an observation. A refusal is `RefusedLegal`. An unrecognized output is
+  `OutputMismatch`. A recognized output with the wrong state is `StateDrift`.
+* A disabled probe must return `Refused` and leave the projection unchanged.
+  Acceptance is `AcceptedIllegal` and a changed projection is `RefusalDrift`.
+  Only declared probes are checked.
+* A reset that projects to the wrong initial state is `ResetDrift`. A callback
+  failure carries its name and cause in `DriveHandler`.
+
+`drive_snapshot(m, d, snap, bounds, take c)` explores exact pairs of projected
+state and saved key. The key must capture **all** concrete state that can affect
+future behaviour. A changed key after refusal queues a new realization too.
+The driver restores the parent from each distinct child and checks both the
+saved key and the projection. A mismatch is `RestoreBroken`. A graph with no
+distinct reachable realization cannot expose a no-op restore.
+
+`drive_reset(m, d, bounds, take c)` resets and replays a shortest representative
+history before each input. **Reset coverage cannot establish closure over
+hidden concrete state.** Two histories reaching the same projection can
+leave different private state. In either mode the driver checks the outcomes
+the implementation actually produces. It need not produce every alternative
+the model allows.
+
+`Verified(stats)` means the selected traversal closed. `stats.states` counts
+distinct projections and `stats.realizations` counts queued representatives.
+`transitions` and `refusals` count successful checks, excluding prefix replays.
+`witnessed` counts model coverage predicates on the first matching visible
+transition for each successful application.
+
+`Bounded(stats, limit, path)` leaves coverage open. `ModelLimit(Depth)` and
+`ModelLimit(States)` retain the model bounds. Depth also limits input histories.
+`Edges` limits the sum of applications and refusal probes. `ConcretePerState`
+and `ConcreteTotal` limit snapshots including roots. `Stutter` limits silent
+closure. `Resource(name, cause)` reports callback budget exhaustion. Model
+exploration paths use action indices. Driver paths use input indices.
+`drive_check(outcome)` accepts only `Verified` and fails with a diagnostic for
+other outcomes.
+
+For `DriveFailed(fault, path)`, `drive_token(path)` encodes the initial index
+and input indices in the standard base64 tape format. Breadth-first traversal
+finds a shortest failing input prefix. The driver repeats a failing sequence
+from reset and compares each step result and projection. `Flaky(k)` identifies
+the first difference, counting reset as zero and the first input as one.
+`drive_replay(m, d, Some(snap), bounds, take c, token)` returns the reproduced
+`DriveFailed` or `ReplayPassed` when the prefix succeeds. For reset replay,
+pass a typed `None` of type `Option[DriveSnapshot[C, ()]]`. Replay checks only
+the selected history and skips full model exploration. It can also report
+a bound. The tape records choices only, so retain the original fault to
+compare across implementations.
 
 ## Judging a trace against a rule
 
