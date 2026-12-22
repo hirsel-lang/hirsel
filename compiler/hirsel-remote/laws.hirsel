@@ -471,6 +471,27 @@ fn release_requests(
     Ok(())
 }
 
+fn catalog_of(
+    key: Secret[Bytes],
+    r: Random,
+    hash: String,
+    size: u64,
+    index: u64,
+) -> Result[Bytes, String] {
+    let mut listing: Bytes = []
+    list.put_word_le(mut listing, size)
+    list.put_word_le(mut listing, index)
+    packs.sign(
+        packs.Row(
+            kind: packs.REFERENCE,
+            name: result.unwrap(std.hex.decode_string(hash)),
+            payload: take listing,
+        ),
+        key,
+        r,
+    )
+}
+
 fn publish_version(
     mut local: cache.Cache,
     d: Dir,
@@ -494,18 +515,7 @@ fn publish_version(
     let hash = std.sha256.hex(pack)
     let put = request("PUT", "/m/p/\(hash)", clone(pack), [("if-none-match", "*")])
     let _ = s3.fixture_handle(mut local, d, public, put) ?=> |_| "cannot publish pack"
-    let mut listing: Bytes = []
-    list.put_word_le(mut listing, list.len(pack))
-    list.put_word_le(mut listing, 32u64)
-    let catalog = packs.sign(
-        packs.Row(
-            kind: packs.REFERENCE,
-            name: result.unwrap(std.hex.decode_string(hash)),
-            payload: take listing,
-        ),
-        key,
-        r,
-    )?
+    let catalog = catalog_of(key, r, hash, list.len(pack), 32)?
     let condition = match previous {
         Some(tag) => ("if-match", clone(tag)),
         None => ("if-none-match", "*"),
@@ -537,7 +547,10 @@ fn check_writers(d: Dir, r: Random) -> Result[(), String] waits {
     let path = client.catalog_path(public, scope)?
     let (old, pack) = publish_version(mut a, d, key, public, r, path, b"old", None)?
     let tag = "\"\(std.sha256.hex(old))\""
-    let (current, _) = publish_version(mut b, d, key, public, r, path, b"new", Some(clone(tag)))?
+    let (
+        current,
+        newest,
+    ) = publish_version(mut b, d, key, public, r, path, b"new", Some(clone(tag)))?
     let read = request("GET", path, [], [("if-none-match", clone(tag))])
     let reply = s3.fixture_handle(mut a, d, public, read) ?=> |_| "revalidation failed"
     assert(reply.status == 200 && reply.body == current && current != old)
@@ -546,6 +559,7 @@ fn check_writers(d: Dir, r: Random) -> Result[(), String] waits {
         fail("lost catalog update")
     }
     assert(cache.stats(a).writes.requests == 2)
+    check_update_reads(d, key, public, r, path, current, newest)?
     result.unwrap(std.file.remove(d, "c-\(packs.builder_id(public))-\(scope)"))
     let Error(404) = s3.fixture_handle(mut a, d, public, read) else {
         fail("served deleted catalog")
@@ -571,6 +585,40 @@ fn check_writers(d: Dir, r: Random) -> Result[(), String] waits {
     assert(good.body == pack)
     let _ = take lock_a
     let _ = take lock_b
+    Ok(())
+}
+
+// An update reads the catalog it replaces and only packs that one does not list, so its cost
+// does not grow with the catalog. A listing that differs in any field is a new one.
+fn check_update_reads(
+    d: Dir,
+    key: Secret[Bytes],
+    public: Bytes,
+    r: Random,
+    path: String,
+    current: Bytes,
+    pack: Bytes,
+) -> Result[(), String] waits {
+    let (take owned, take lock) = cache.open(d, "depot-cache-c", "origin", 16384, 16384)?
+    let mut cold = take owned
+    let hash = std.sha256.hex(pack)
+    let size = list.len(pack)
+    let tag = "\"\(std.sha256.hex(current))\""
+    let same = request("PUT", path, catalog_of(key, r, hash, size, 32)?, [("if-match", clone(tag))])
+    let saved = s3.fixture_handle(mut cold, d, public, same) ?=> |_| "update refused"
+    assert(saved.status == 201 && cache.stats(cold).s3.requests == 1)
+    for (total, index) in [(size + 8, 32u64), (size, 24u64)] {
+        let forged = request(
+            "PUT",
+            path,
+            catalog_of(key, r, hash, total, index)?,
+            [("if-match", clone(tag))],
+        )
+        let Error(409) = s3.fixture_handle(mut cold, d, public, forged) else {
+            fail("accepted a changed listing")
+        }
+    }
+    let _ = take lock
     Ok(())
 }
 

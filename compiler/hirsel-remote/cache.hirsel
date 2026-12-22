@@ -5,7 +5,7 @@ const RAM_LIMIT: u64 = 4294967296
 type Entry {
     seal: String,
     size: u64,
-    body: Bytes,
+    body: Option[Shared[Bytes]],
     frequency: u8,
 }
 
@@ -36,6 +36,34 @@ pub type Stats {
     writes: Traffic,
 }
 
+/// What a request needs to read and write cache files itself.
+pub opaque type View: send {
+    dir: Dir,
+    origin: String,
+    ram: u64,
+    disk: u64,
+}
+
+/// One step of the cache's owner. None of them reads, writes or hashes a body.
+pub type Op: send =
+    Find(key: String, expected: Option[String], limit: u64)
+    | Loaded(key: String, seal: String, body: Shared[Bytes])
+    | Damaged(key: String, seal: String, size: u64)
+    | Fill(key: String, seal: String, body: Shared[Bytes], file: Option[String])
+    | Unwritable
+    | Headed
+    | Fetched(size: u64, missing: bool)
+    | Refilled(u64)
+    | Published(u64)
+    | Served(String)
+
+pub type Found: send = Resident(Shared[Bytes]) | Stored(seal: String, size: u64) | Absent
+
+pub type Ask: send {
+    op: Op,
+    reply: Sender[Found],
+}
+
 pub opaque type Cache {
     dir: Dir,
     origin: String,
@@ -63,6 +91,14 @@ fn zero() -> Stats {
     )
 }
 
+pub fn view_of(c: Cache) -> View {
+    View(dir: c.dir, origin: clone(c.origin), ram: c.ram.budget, disk: c.disk.budget)
+}
+
+pub fn share(v: View) -> View {
+    View(dir: v.dir, origin: clone(v.origin), ram: v.ram, disk: v.disk)
+}
+
 pub fn stats(c: Cache) -> Stats {
     clone(c.stats)
 }
@@ -71,27 +107,12 @@ pub fn counters(c: Cache) -> String {
     let v = view c.stats
     let entries = map.len(c.ram.entries) + map.len(c.disk.entries)
     let ghosts = deque.len(c.ram.ghosts) + deque.len(c.disk.ghosts)
-    "depot-cache requests/bytes ram=\(v.ram.requests)/\(v.ram.bytes) ram_miss=\(v.ram_miss.requests)/\(v.ram_miss.bytes) disk=\(v.disk.requests)/\(v.disk.bytes) disk_miss=\(v.disk_miss.requests)/\(v.disk_miss.bytes) corrupt=\(v.corrupt.requests)/\(v.corrupt.bytes) s3_get=\(v.s3.requests)/\(v.s3.bytes) s3_miss=\(v.absent.requests)/\(v.absent.bytes) s3_head=\(v.head) s3_put=\(v.writes.requests)/\(v.writes.bytes) ram_resident=\(c.ram.used) disk_resident=\(c.disk.used) entries=\(entries) ghosts=\(ghosts)\n"
+    "depot-cache requests/bytes ram=\(v.ram.requests)/\(v.ram.bytes) ram_miss=\(v.ram_miss.requests)/\(v.ram_miss.bytes) disk=\(v.disk.requests)/\(v.disk.bytes) disk_miss=\(v.disk_miss.requests)/\(v.disk_miss.bytes) corrupt=\(v.corrupt.requests)/\(v.corrupt.bytes) s3_get=\(v.s3.requests)/\(v.s3.bytes) s3_miss=\(v.absent.requests)/\(v.absent.bytes) s3_head=\(v.head) s3_put=\(v.writes.requests)/\(v.writes.bytes) ram_resident=\(c.ram.used) disk_resident=\(c.disk.used) entries=\(entries) ghosts=\(ghosts)"
 }
 
 fn count(mut traffic: Traffic, size: u64) {
     traffic.requests = int.saturating_add(traffic.requests, 1)
     traffic.bytes = int.saturating_add(traffic.bytes, size)
-}
-
-pkg fn head(mut c: Cache) {
-    c.stats.head = int.saturating_add(c.stats.head, 1)
-}
-
-pkg fn fetched(mut c: Cache, size: u64, missing: bool) {
-    count(mut c.stats.s3, size)
-    if missing {
-        count(mut c.stats.absent, 0)
-    }
-}
-
-pkg fn published(mut c: Cache, size: u64) {
-    count(mut c.stats.writes, size)
 }
 
 fn tier(budget: u64) -> Tier {
@@ -132,7 +153,8 @@ fn metadata(t: Tier, key: String) -> Option[(u64, u8, String)] {
     Some((entry.size, entry.frequency, clone(entry.seal)))
 }
 
-// Store §13.2, with no reader pins because one task owns the cache and copies each body out.
+// Store §13.2, with no reader pins: a reader holds its own share of a body, and one that loses
+// a file to eviction reads the origin.
 fn room(mut t: Tier, incoming: String, size: u64, dir: Option[Dir]) -> Result[bool, IoError] waits {
     let ghost = erase(mut t.ghosts, incoming)
     while t.used > t.budget - size || map.len(t.entries) >= SLOTS {
@@ -186,7 +208,14 @@ fn room(mut t: Tier, incoming: String, size: u64, dir: Option[Dir]) -> Result[bo
     Ok(ghost)
 }
 
-fn admit(mut t: Tier, ghost: bool, key: String, seal: String, size: u64, take body: Bytes) {
+fn admit(
+    mut t: Tier,
+    ghost: bool,
+    key: String,
+    seal: String,
+    size: u64,
+    take body: Option[Shared[Bytes]],
+) {
     if ghost {
         deque.push_back(mut t.main, clone(key))
     } else {
@@ -266,7 +295,7 @@ pub fn open(
             continue
         }
         let ghost = room(mut index, key, stat.size, Some(dir)) ?=> |_| "cannot trim cache directory"
-        admit(mut index, ghost, key, seal, stat.size, [])
+        admit(mut index, ghost, key, seal, stat.size, None)
     }
     Ok((
         Cache(
@@ -281,11 +310,11 @@ pub fn open(
     ))
 }
 
-pkg fn key(c: Cache, name: String, version: String) -> String {
+pkg fn key(c: View, name: String, version: String) -> String {
     std.sha256.hex(string.as_bytes("\(c.origin)\n\(name)\n\(version)"))
 }
 
-fn checksum(key: String, digest: String) -> String {
+pkg fn checksum(key: String, digest: String) -> String {
     std.sha256.hex(string.as_bytes("\(key)\(digest)"))
 }
 
@@ -301,16 +330,18 @@ fn touch(mut t: Tier, key: String) {
     )
 }
 
-fn remember(mut ram: Tier, key: String, seal: String, data: Bytes) waits {
-    let size = list.len(data)
+// The copy is charged to the owner. A shared body would stay charged to the connections' limit.
+fn remember(mut ram: Tier, key: String, seal: String, body: Shared[Bytes]) waits {
+    let size = list.len(body)
     if size <= ram.budget && !map.contains(ram.entries, key) {
         let ghost = result.unwrap(room(mut ram, key, size, None))
-        admit(mut ram, ghost, key, seal, size, clone(data))
+        let kept: Bytes = clone(list.slice(body, 0, size))
+        admit(mut ram, ghost, key, seal, size, Some(shared.new(take kept)))
     }
 }
 
-// Returns whether the entry was saved. An error means its temporary file may remain.
-fn save(d: Dir, path: String, data: Bytes) -> Result[bool, IoError] waits {
+// Returns the written temporary file. An error means one may remain.
+fn stage(d: Dir, data: Bytes) -> Result[Option[String], IoError] waits {
     let mut name = string.with_capacity(8 + host.TEMP_NAME_SPARE_BYTES)
     string.push(mut name, "incoming")
     let mut temp = host.mkstemp(d, mut name)?
@@ -319,37 +350,129 @@ fn save(d: Dir, path: String, data: Bytes) -> Result[bool, IoError] waits {
         Error(e) => Error(e.error),
     }
     let closed = host.close(take temp)
-    if result.is_ok(written) && result.is_ok(closed) && result.is_ok(host.rename(d, name, path)) {
-        return Ok(true)
+    if result.is_ok(written) && result.is_ok(closed) {
+        return Ok(Some(take name))
     }
     remove(d, name)?
-    Ok(false)
+    Ok(None)
 }
 
-pkg fn fill(mut c: Cache, key: String, digest: String, data: Bytes) waits {
-    let size = list.len(data)
+pkg fn fill(
+    v: View,
+    key: String,
+    digest: String,
+    body: Shared[Bytes],
+    ask: scoped fn(take Op) -> Result[Found, u16] waits,
+) -> Result[(), u16] waits {
+    let size = list.len(body)
     if size == 0 {
-        return
+        return Ok(())
     }
-    let seal = checksum(key, digest)
-    remember(mut c.ram, key, seal, data)
-    if c.writable && size <= c.disk.budget && !map.contains(c.disk.entries, key) {
-        let Ok(ghost) = room(mut c.disk, key, size, Some(c.dir)) else {
-            return
-        }
-        match save(c.dir, "\(key).\(seal)", data) {
-            Ok(true) => admit(mut c.disk, ghost, key, seal, size, []),
-            Ok(false) => (),
+    let file = if size > v.disk {
+        None
+    } else {
+        match stage(v.dir, body) {
+            Ok(take staged) => take staged,
             Error(_) => {
-                c.writable = false
+                let _ = ask(Unwritable)?
+                None
             },
         }
     }
+    let _ = ask(Fill(
+        key: clone(key),
+        seal: checksum(key, digest),
+        body: shared.share(body),
+        file: take file,
+    ))?
+    Ok(())
 }
 
-fn valid(key: String, seal: String, data: Bytes, expected: Option[String]) -> bool {
-    let digest = std.sha256.hex(data)
-    (expected == None || expected == Some(clone(digest))) && checksum(key, digest) == seal
+fn keep(mut c: Cache, key: String, seal: String, size: u64, file: String) waits {
+    if c.writable && size <= c.disk.budget && !map.contains(c.disk.entries, key) {
+        if let Ok(ghost) = room(mut c.disk, key, size, Some(c.dir)) {
+            if result.is_ok(host.rename(c.dir, file, "\(key).\(seal)")) {
+                admit(mut c.disk, ghost, key, seal, size, None)
+                return
+            }
+        }
+    }
+    if result.is_err(remove(c.dir, file)) {
+        c.writable = false
+    }
+}
+
+fn find(mut c: Cache, key: String, expected: Option[String], limit: u64) -> Found {
+    if let Some((size, take maybe)) = resident(c.ram, key, expected, limit) {
+        if let Some(take body) = take maybe {
+            touch(mut c.ram, key)
+            count(mut c.stats.ram, size)
+            return Resident(take body)
+        }
+        count(mut c.stats.corrupt, size)
+        forget(mut c.ram, key)
+        count(mut c.stats.ram_miss, 0)
+        count(mut c.stats.disk_miss, 0)
+        return Absent
+    }
+    count(mut c.stats.ram_miss, 0)
+    if let Some((size, _, take seal)) = metadata(c.disk, key) {
+        return Stored(seal: take seal, size)
+    }
+    count(mut c.stats.disk_miss, 0)
+    Absent
+}
+
+/// Runs one step in the task that owns the cache.
+pub fn apply(mut c: Cache, take op: Op) -> Found waits {
+    match take op {
+        Find(key, expected, limit) => return find(mut c, key, expected, limit),
+        Loaded(key, seal, body) => {
+            let size = list.len(body)
+            touch(mut c.disk, key)
+            count(mut c.stats.disk, size)
+            c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
+            remember(mut c.ram, key, seal, body)
+        },
+        Damaged(key, seal, size) => {
+            // An evicted file is only a miss.
+            if let Some((_, _, held)) = metadata(c.disk, key) {
+                if held == seal {
+                    count(mut c.stats.corrupt, size)
+                    if result.is_err(remove(c.dir, "\(key).\(seal)")) {
+                        c.writable = false
+                    }
+                    forget(mut c.disk, key)
+                }
+            }
+            count(mut c.stats.disk_miss, 0)
+        },
+        Fill(key, seal, body, file) => {
+            remember(mut c.ram, key, seal, body)
+            if let Some(name) = file {
+                keep(mut c, key, seal, list.len(body), name)
+            }
+        },
+        Unwritable => {
+            c.writable = false
+        },
+        Headed => {
+            c.stats.head = int.saturating_add(c.stats.head, 1)
+        },
+        Fetched(size, missing) => {
+            count(mut c.stats.s3, size)
+            if missing {
+                count(mut c.stats.absent, 0)
+            }
+        },
+        Refilled(size) => {
+            c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
+            c.stats.disk_miss.bytes = int.saturating_add(c.stats.disk_miss.bytes, size)
+        },
+        Published(size) => count(mut c.stats.writes, size),
+        Served(_) => (),
+    }
+    Absent
 }
 
 fn resident(
@@ -357,66 +480,49 @@ fn resident(
     key: String,
     expected: Option[String],
     limit: u64,
-) -> Option[(u64, Option[Bytes])] {
+) -> Option[(u64, Option[Shared[Bytes]])] {
     let entry = map.get(t.entries, key)?
     // The body was hashed when it entered RAM. Only the requested digest needs comparing.
     let wanted = match expected {
         None => true,
         Some(digest) => checksum(key, digest) == entry.seal,
     }
-    if entry.size <= limit && wanted {
-        return Some((entry.size, Some(clone(entry.body))))
+    if let Some(body) = view entry.body {
+        if entry.size <= limit && wanted {
+            return Some((entry.size, Some(shared.share(body))))
+        }
     }
     Some((entry.size, None))
 }
 
 pkg fn lookup(
-    mut c: Cache,
+    v: View,
     key: String,
     expected: Option[String],
     limit: u64,
-) -> Option[Bytes] waits {
-    if let Some((size, take maybe)) = resident(c.ram, key, expected, limit) {
-        if let Some(take data) = take maybe {
-            touch(mut c.ram, key)
-            count(mut c.stats.ram, size)
-            return Some(take data)
-        }
-        count(mut c.stats.corrupt, size)
-        forget(mut c.ram, key)
-        count(mut c.stats.ram_miss, 0)
-        count(mut c.stats.disk_miss, 0)
-        return None
+    ask: scoped fn(take Op) -> Result[Found, u16] waits,
+    prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
+) -> Result[Option[Shared[Bytes]], u16] waits {
+    let (seal, size) = match ask(Find(key: clone(key), expected: clone(expected), limit))? {
+        Resident(take body) => return Ok(Some(take body)),
+        Absent => return Ok(None),
+        Stored(take seal, size) => (take seal, size),
     }
-    count(mut c.stats.ram_miss, 0)
-    if let Some((size, _, seal)) = metadata(c.disk, key) {
-        let path = "\(key).\(seal)"
-        let mut data: Bytes = []
-        if size <= limit
-            && result.is_ok(std.file.read_bounded(c.dir, mut data, path, size))
-            && list.len(data) == size
-            && valid(key, seal, data, expected) {
-            touch(mut c.disk, key)
-            count(mut c.stats.disk, size)
-            c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
-            remember(mut c.ram, key, seal, data)
-            return Some(take data)
+    let mut data: Bytes = []
+    if size <= limit
+        && result.is_ok(std.file.read_bounded(v.dir, mut data, "\(key).\(seal)", size))
+        && list.len(data) == size {
+        let body = shared.new(take data)
+        let digest = prove(body)?.digest
+        if (expected == None || expected == Some(clone(digest))) && checksum(key, digest) == seal {
+            let _ = ask(Loaded(key: clone(key), seal: clone(seal), body: shared.share(body)))?
+            return Ok(Some(take body))
         }
-        count(mut c.stats.corrupt, size)
-        if result.is_err(remove(c.dir, path)) {
-            c.writable = false
-        }
-        forget(mut c.disk, key)
     }
-    count(mut c.stats.disk_miss, 0)
-    None
+    let _ = ask(Damaged(key: clone(key), seal: clone(seal), size))?
+    Ok(None)
 }
 
-pkg fn refill_bytes(mut c: Cache, size: u64) {
-    c.stats.ram_miss.bytes = int.saturating_add(c.stats.ram_miss.bytes, size)
-    c.stats.disk_miss.bytes = int.saturating_add(c.stats.disk_miss.bytes, size)
-}
-
-pkg fn largest(c: Cache) -> u64 {
-    order.max(c.ram.budget, c.disk.budget)
+pkg fn largest(v: View) -> u64 {
+    order.max(v.ram, v.disk)
 }

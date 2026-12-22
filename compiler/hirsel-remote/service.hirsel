@@ -71,11 +71,12 @@ pub fn enable_checkpoints(
     Ok(())
 }
 
-const CONNECTIONS: u64 = 24
+pub const CONNECTIONS: u64 = 24
 
-// A connection holds one request and one reply, each within the transfer limit.
+// A connection holds one request and one reply, each within the transfer limit, a buffer that
+// grows while an origin object arrives and the helper that hashes it.
 fn connection_bytes(limit: u64) -> u64 {
-    2 * limit + 4194304
+    3 * limit + 16777216
 }
 
 type Ask: send {
@@ -83,14 +84,14 @@ type Ask: send {
     reply: Sender[Result[wire.Reply, u16]],
 }
 
-type Front: send {
+type Front[X: send]: send {
     net: Net,
     tasks: Tasks,
     address: Addr,
-    site: Site,
+    site: Site[X],
 }
 
-type Site: send {
+type Site[X: send]: send {
     identity: std.https.Server,
     access: wire.Access,
     limit: u64,
@@ -98,15 +99,18 @@ type Site: send {
     clock: Clock,
     err: Stderr,
     admit: fn(wire.Request, u64) -> Result[(), u16],
-    up: Sender[Ask],
+    context: X,
+    fork: fn(X) -> X,
+    answer: fn(X, take wire.Request) -> Result[wire.Reply, u16] waits,
 }
 
-type Connection: send {
+type Connection[X: send]: send {
     socket: Socket,
-    site: Site,
+    site: Site[X],
 }
 
-fn share(s: Site) -> Site {
+fn share[X: send](s: Site[X]) -> Site[X] {
+    let fork = s.fork
     Site(
         identity: std.https.share(s.identity),
         access: clone(s.access),
@@ -115,12 +119,15 @@ fn share(s: Site) -> Site {
         clock: s.clock,
         err: s.err,
         admit: s.admit,
-        up: channel.sender(s.up),
+        context: fork(s.context),
+        fork,
+        answer: s.answer,
     )
 }
 
-fn converse(take c: Connection) waits {
+fn converse[X: send](take c: Connection[X]) waits {
     let Connection(socket: take socket, site: take site) = take c
+    let answer = site.answer
     let served = wire.serve_connection(
         take socket,
         site.identity,
@@ -130,12 +137,7 @@ fn converse(take c: Connection) waits {
         site.depot,
         site.admit,
         scoped fn(take request: wire.Request) -> Result[wire.Reply, u16] waits {
-            let (
-                reply,
-                answer,
-            ): (Sender[Result[wire.Reply, u16]], Receiver[Result[wire.Reply, u16]]) = channel.new(1)
-            channel.send(site.up, Ask(request: take request, reply: take reply)) ?=> |_| 503u16
-            channel.receive(answer) ?=> |_| 503u16
+            answer(site.context, take request)
         },
     )
     if let Error(why) = served {
@@ -144,7 +146,7 @@ fn converse(take c: Connection) waits {
     }
 }
 
-fn front(take f: Front) -> Result[(), String] waits {
+fn front[X: send](take f: Front[X]) -> Result[(), String] waits {
     let Front(net: n, tasks: tasks, address: address, site: take site) = take f
     crowd(
         n,
@@ -153,7 +155,7 @@ fn front(take f: Front) -> Result[(), String] waits {
         tasks,
         CONNECTIONS,
         bytes connection_bytes(site.limit),
-        scoped fn(take socket: Socket) -> Connection {
+        scoped fn(take socket: Socket) -> Connection[X] {
             Connection(socket: take socket, site: share(site))
         },
         converse,
@@ -161,6 +163,19 @@ fn front(take f: Front) -> Result[(), String] waits {
             Ok(())
         },
     )
+}
+
+fn queue(up: Sender[Ask]) -> Sender[Ask] {
+    channel.sender(up)
+}
+
+fn await_turn(up: Sender[Ask], take request: wire.Request) -> Result[wire.Reply, u16] waits {
+    let (
+        reply,
+        answer,
+    ): (Sender[Result[wire.Reply, u16]], Receiver[Result[wire.Reply, u16]]) = channel.new(1)
+    channel.send(up, Ask(request: take request, reply: take reply)) ?=> |_| 503u16
+    channel.receive(answer) ?=> |_| 503u16
 }
 
 /// Runs `dispatch` on one authenticated request at a time, in the calling task. Each
@@ -176,6 +191,40 @@ pub fn serve(
     dispatch: scoped fn(wire.Request) -> Result[wire.Reply, u16] waits,
 ) -> Result[(), String] waits {
     let (up, asks): (Sender[Ask], Receiver[Ask]) = channel.new(CONNECTIONS)
+    serve_each(
+        s,
+        n,
+        c,
+        tasks,
+        err,
+        admit,
+        take up,
+        queue,
+        await_turn,
+        scoped fn() waits {
+            while let Ok(take ask) = channel.receive(asks) {
+                let Ask(request: take request, reply: take reply) = take ask
+                // log-only: the client may have gone.
+                let _ = channel.send(reply, dispatch(request))
+            }
+        },
+    )
+}
+
+/// Answers each connection's requests in that connection's own task, from its own `fork` of
+/// `context`. `own` runs in the calling task and returns once every context is gone.
+pub fn serve_each[X: send](
+    s: Service,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    admit: fn(wire.Request, u64) -> Result[(), u16],
+    take context: X,
+    fork: fn(X) -> X,
+    answer: fn(X, take wire.Request) -> Result[wire.Reply, u16] waits,
+    own: scoped fn() waits,
+) -> Result[(), String] waits {
     let site = Site(
         identity: std.https.share(s.identity),
         access: clone(s.access),
@@ -184,7 +233,9 @@ pub fn serve(
         clock: c,
         err,
         admit,
-        up: take up,
+        context: take context,
+        fork,
+        answer,
     )
     let listening = task.spawn(
         tasks,
@@ -192,11 +243,7 @@ pub fn serve(
         Front(net: n, tasks, address: s.address, site: take site),
         front,
     )
-    while let Ok(take ask) = channel.receive(asks) {
-        let Ask(request: take request, reply: take reply) = take ask
-        // log-only: the client may have gone.
-        let _ = channel.send(reply, dispatch(request))
-    }
+    own()
     match task.join(take listening) {
         Ok(take outcome) => take outcome,
         Error(Failed(causes)) | Error(Cancelled(causes)) => Error(std.task.causes_text(causes)),

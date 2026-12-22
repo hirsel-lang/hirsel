@@ -1,6 +1,6 @@
 // The endpoint supplies the TLS identity and Host. The approved numeric
 // socket is separate, so the depot never needs a resolver grant.
-pub type Config {
+pub type Config: send {
     name: String,
     aws_region: String,
     bucket: String,
@@ -251,19 +251,21 @@ fn tag(reply: client.Response) -> Result[String, u16] {
 }
 
 fn fetch(
-    mut local: cache.Cache,
+    local: cache.View,
     name: String,
     expected: Option[String],
     signer: Bytes,
     limit: u64,
     send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
-) -> Result[Option[(Bytes, String)], u16] waits {
+    ask: scoped fn(take cache.Op) -> Result[cache.Found, u16] waits,
+    prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
+) -> Result[Option[(Shared[Bytes], String)], u16] waits {
     // Catalog versions are opaque. Revalidate even after our own PUT, since
     // another Depot can win the next conditional write.
     let catalog = option.is_none(expected)
     let mut version = ""
     if catalog {
-        cache.head(mut local)
+        let _ = ask(Headed)?
         let metadata = send(name, [], Head, limit)?
         if metadata.status == 404 {
             return Ok(None)
@@ -274,12 +276,12 @@ fn fetch(
         version = tag(metadata)?
     }
     let id = cache.key(local, name, version)
-    if let Some(take data) = cache.lookup(mut local, id, expected, limit) {
+    if let Some(take data) = cache.lookup(local, id, expected, limit, ask, prove)? {
         return Ok(Some((take data, take version)))
     }
-    let reply = send(name, [], Read, limit)?
+    let mut reply = send(name, [], Read, limit)?
     let size = list.len(reply.body)
-    cache.fetched(mut local, size, reply.status == 404)
+    let _ = ask(Fetched(size, missing: reply.status == 404))?
     if reply.status == 404 {
         return Ok(None)
     }
@@ -287,62 +289,69 @@ fn fetch(
         return Error(502)
     }
     let etag = tag(reply)?
-    let digest = std.sha256.hex(reply.body)
-    if let Some(want) = expected {
-        if digest != want {
+    let body = shared.new(replace(mut reply.body, []))
+    let (digest, actual) = if let Some(want) = expected {
+        let proof = prove(body)?
+        if proof.digest != want || option.is_none(proof.index) {
             return Error(502)
         }
-    }
-    if option.is_none(packs.verify(reply.body, signer, catalog)) {
-        return Error(502)
-    }
-    let actual = if catalog {
-        cache.key(local, name, etag)
+        (clone(want), clone(id))
     } else {
-        clone(id)
+        if option.is_none(packs.verify(body, signer, true)) {
+            return Error(502)
+        }
+        (std.sha256.hex(body), cache.key(local, name, etag))
     }
-    cache.refill_bytes(mut local, size)
-    cache.fill(mut local, actual, digest, reply.body)
-    let client.Response(body: take body, ..) = take reply
+    let _ = ask(Refilled(size))?
+    cache.fill(local, actual, digest, body, ask)?
     Ok(Some((take body, take etag)))
 }
 
+// `ask` runs a step in the task that owns the cache; `prove` hashes a body. Everything else,
+// and every wait for the origin or the disk, belongs to this request alone.
 fn cached(
-    mut local: cache.Cache,
+    local: cache.View,
     signer: Bytes,
     limit: u64,
     req: wire.Request,
+    body: Shared[Bytes],
     send: scoped fn(String, Bytes, Operation, u64) -> Result[client.Response, u16] waits,
+    ask: scoped fn(take cache.Op) -> Result[cache.Found, u16] waits,
+    prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
     if let Some((hash, lo, end)) = store.pack_range(req, limit)? {
         let name = "\(store.namespace(req)?)p-\(hash)"
         if lo >= cache.largest(local) {
             let reply = send(name, [], Partial(lo, end), end - lo)?
-            cache.fetched(mut local, list.len(reply.body), reply.status == 404)
+            let _ = ask(Fetched(size: list.len(reply.body), missing: reply.status == 404))?
             return partial_reply(hash, lo, end, limit, take reply)
         }
         let Some(
-            (take data, _),
-        ) = fetch(mut local, name, Some(clone(hash)), signer, limit, send)? else {
+            (data, _),
+        ) = fetch(local, name, Some(clone(hash)), signer, limit, send, ask, prove)? else {
             return Error(404)
         }
-        return store.get(req, take data, "\"\(hash)\"")
+        return store.get(req, data, "\"\(hash)\"")
     }
     store.backed(
         signer,
         limit,
         req,
-        scoped fn(name: String, op: store.Operation) -> Result[Option[(Bytes, String)], u16] waits {
+        body,
+        scoped fn(
+            name: String,
+            op: store.Operation,
+        ) -> Result[Option[(Shared[Bytes], String)], u16] waits {
             match op {
-                Fetch(expected) => fetch(mut local, name, expected, signer, limit, send),
+                Fetch(expected) => fetch(local, name, expected, signer, limit, send, ask, prove),
                 Commit(version, digest) => {
-                    let reply = send(name, req.body, Write(clone(version)), 65536)?
+                    let reply = send(name, body, Write(clone(version)), 65536)?
                     match reply.status {
                         200 | 201 | 204 => (),
                         409 | 412 => return Error(412),
                         _ => return Error(502),
                     }
-                    cache.published(mut local, list.len(req.body))
+                    let _ = ask(Published(list.len(body)))?
                     let etag = if string.starts_with(req.path, "/m/c/") {
                         // A PUT without a version is committed, but cannot seed a
                         // versioned entry safely using a later HEAD.
@@ -353,37 +362,103 @@ fn cached(
                     } else {
                         ""
                     }
-                    let id = cache.key(local, name, etag)
-                    cache.fill(mut local, id, digest, req.body)
+                    cache.fill(local, cache.key(local, name, etag), digest, body, ask)?
                     Ok(None)
                 },
             }
         },
+        prove,
     )
 }
 
-pub fn handle(
-    mut local: cache.Cache,
-    c: Config,
-    n: Net,
+/// What one connection needs to answer from the origin and the shared cache.
+pub type Site: send {
+    config: Config,
+    net: Net,
     clock: Clock,
+    tasks: Tasks,
     key: Secret[Bytes],
     signer: Bytes,
     limit: u64,
-    req: wire.Request,
-) -> Result[wire.Reply, u16] waits {
-    cached(
-        mut local,
-        signer,
-        limit,
-        req,
+    local: cache.View,
+    owner: Sender[cache.Ask],
+}
+
+pub fn share(s: Site) -> Site {
+    Site(
+        config: clone(s.config),
+        net: s.net,
+        clock: s.clock,
+        tasks: s.tasks,
+        key: secret.share(s.key),
+        signer: clone(s.signer),
+        limit: s.limit,
+        local: cache.share(s.local),
+        owner: channel.sender(s.owner),
+    )
+}
+
+fn step(s: Site, take op: cache.Op) -> Result[cache.Found, u16] waits {
+    let (reply, answer): (Sender[cache.Found], Receiver[cache.Found]) = channel.new(1)
+    channel.send(s.owner, cache.Ask(op: take op, reply: take reply)) ?=> |_| 503u16
+    let found = channel.receive(answer) ?=> |_| 503u16
+    Ok(take found)
+}
+
+const SMALL: u64 = 65536
+
+pub const PROOF_BYTES: u64 = 4194304
+
+// Hashing never waits, so a large body hashed here would hold every other connection.
+fn prove(s: Site, body: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
+    let claim = packs.Claim(body: shared.share(body), signer: clone(s.signer))
+    if list.len(body) <= SMALL {
+        return Ok(packs.prove(take claim))
+    }
+    let Ok(
+        take helper,
+    ) = task.spawn_unit(s.tasks, bytes PROOF_BYTES, take claim, packs.prove) else {
+        return Error(503)
+    }
+    let proof = task.join(take helper) ?=> |_| 500u16
+    Ok(take proof)
+}
+
+pub fn handle(s: Site, take req: wire.Request) -> Result[wire.Reply, u16] waits {
+    let started = host.mono_ns(s.clock)
+    let mut asked = take req
+    let body = shared.new(replace(mut asked.body, []))
+    let answer = cached(
+        s.local,
+        s.signer,
+        s.limit,
+        asked,
+        body,
         scoped fn(
             name: String,
             data: Bytes,
             op: Operation,
             max: u64,
         ) -> Result[client.Response, u16] waits {
-            exchange(c, n, clock, key, name, data, op, max)
+            exchange(s.config, s.net, s.clock, s.key, name, data, op, max)
+        },
+        scoped fn(take op: cache.Op) -> Result[cache.Found, u16] waits {
+            step(s, take op)
+        },
+        scoped fn(data: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
+            prove(s, data)
         },
     )
+    let status = match view answer {
+        Ok(reply) => reply.status,
+        Error(code) => clone(code),
+    }
+    let kind = if string.starts_with(asked.path, "/m/c/") {
+        "catalog"
+    } else {
+        "pack"
+    }
+    let took = (host.mono_ns(s.clock) - started) / 1000000
+    let _ = step(s, Served("\(asked.method) \(kind) \(status) \(took)ms"))?
+    take answer
 }

@@ -92,7 +92,7 @@ pkg fn pack_range(req: wire.Request, limit: u64) -> Result[Option[(String, u64, 
     Ok(Some((clone(hash), lo, end)))
 }
 
-pkg fn get(req: wire.Request, take data: Bytes, tag: String) -> Result[wire.Reply, u16] {
+pkg fn get(req: wire.Request, data: Shared[Bytes], tag: String) -> Result[wire.Reply, u16] {
     let mut r = wire.reply(200)
     list.push(mut r.headers, ("ETag", clone(tag)))
     if map.get(req.fields, "if-none-match") == Some(view tag) {
@@ -106,7 +106,7 @@ pkg fn get(req: wire.Request, take data: Bytes, tag: String) -> Result[wire.Repl
         list.push(mut r.headers, ("Content-Range", "bytes \(lo)-\(end-1)/\(size)"))
         r.body = clone(list.slice(data, lo, end))
     } else {
-        r.body = take data
+        r.body = clone(list.slice(data, 0, list.len(data)))
     }
     Ok(take r)
 }
@@ -117,19 +117,27 @@ pub fn handle(
     limit: u64,
     req: wire.Request,
 ) -> Result[wire.Reply, u16] waits {
+    let body = shared.new(clone(req.body))
     backed(
         signer,
         limit,
         req,
-        scoped fn(name: String, op: Operation) -> Result[Option[(Bytes, String)], u16] waits {
+        body,
+        scoped fn(
+            name: String,
+            op: Operation,
+        ) -> Result[Option[(Shared[Bytes], String)], u16] waits {
             if let Commit(_, _) = op {
-                std.file.replace(d, name, req.body) ?=> |_| 500u16
+                std.file.replace(d, name, body) ?=> |_| 500u16
                 return Ok(None)
             }
             let Some(take data) = read(d, name, limit)? else {
                 return Ok(None)
             }
-            Ok(Some((take data, "")))
+            Ok(Some((shared.new(take data), "")))
+        },
+        scoped fn(data: Shared[Bytes]) -> Result[packs.Proof, u16] waits {
+            Ok(packs.prove(packs.Claim(body: shared.share(data), signer: clone(signer))))
         },
     )
 }
@@ -142,12 +150,14 @@ pkg fn backed(
     signer: Bytes,
     limit: u64,
     req: wire.Request,
-    access: scoped fn(String, Operation) -> Result[Option[(Bytes, String)], u16] waits,
+    body: Shared[Bytes],
+    access: scoped fn(String, Operation) -> Result[Option[(Shared[Bytes], String)], u16] waits,
+    prove: scoped fn(Shared[Bytes]) -> Result[packs.Proof, u16] waits,
 ) -> Result[wire.Reply, u16] waits {
-    if list.len(req.body) > limit {
+    if list.len(body) > limit {
         return Error(413)
     }
-    admit(req, list.len(req.body))?
+    admit(req, list.len(body))?
     let Some(object) = object_path(req.path) else {
         return Error(404)
     }
@@ -163,14 +173,25 @@ pkg fn backed(
     }
     let catalog = option.is_none(expected)
     let mut version: Option[String] = None
-    if let Some((take data, take etag)) = access(name, Fetch(expected))? {
+    let mut held: List[packs.Listing] = []
+    if let Some((take data, take etag)) = access(name, Fetch(clone(expected)))? {
         version = Some(take etag)
-        let tag = "\"\(std.sha256.hex(data))\""
-        if req.method == "GET" {
-            return get(req, take data, tag)
-        }
-        if !catalog || map.get(req.fields, "if-match") != Some(view tag) {
+        if !catalog && req.method != "GET" {
             return Error(412)
+        }
+        let tag = match expected {
+            Some(hash) => "\"\(hash)\"",
+            None => "\"\(std.sha256.hex(data))\"",
+        }
+        if req.method == "GET" {
+            return get(req, data, tag)
+        }
+        if map.get(req.fields, "if-match") != Some(view tag) {
+            return Error(412)
+        }
+        if let Some(take known) = packs.verify(data, signer, true) {
+            let packs.Verified(listings: take listings, ..) = take known
+            held = take listings
         }
     } else {
         if req.method == "GET" {
@@ -180,28 +201,45 @@ pkg fn backed(
             return Error(412)
         }
     }
-    let digest = std.sha256.hex(req.body)
-    if !catalog && name != "\(prefix)p-\(digest)" {
-        return Error(400)
-    }
-    let Some(info) = packs.verify(req.body, signer, catalog) else {
-        return Error(422)
-    }
-    for listing in info.listings {
-        let Some(
-            (pack, _),
-        ) = access("\(prefix)p-\(listing.digest)", Fetch(Some(clone(listing.digest))))? else {
-            return Error(409)
+    let digest = if catalog {
+        let Some(info) = packs.verify(body, signer, true) else {
+            return Error(422)
         }
-        if list.len(pack) != listing.size || std.sha256.hex(pack) != listing.digest {
-            return Error(409)
+        // The catalog this one replaces was admitted with its packs checked, and the write
+        // below is conditional on it. Only packs it does not list need reading.
+        let mut admitted: Map[String, (u64, u64)] = map.new()
+        for listing in held {
+            map.insert(mut admitted, clone(listing.digest), (listing.size, listing.index))
         }
-        let Some(known) = packs.verify(pack, signer, false) else {
-            return Error(409)
+        for listing in info.listings {
+            if let Some((size, index)) = map.get(admitted, listing.digest) {
+                if size == listing.size && index == listing.index {
+                    continue
+                }
+            }
+            let Some(
+                (pack, _),
+            ) = access("\(prefix)p-\(listing.digest)", Fetch(Some(clone(listing.digest))))? else {
+                return Error(409)
+            }
+            if list.len(pack) != listing.size {
+                return Error(409)
+            }
+            let proof = prove(pack)?
+            if proof.digest != listing.digest || proof.index != Some(listing.index) {
+                return Error(409)
+            }
         }
-        if known.index != listing.index {
-            return Error(409)
+        std.sha256.hex(body)
+    } else {
+        let proof = prove(body)?
+        if name != "\(prefix)p-\(proof.digest)" {
+            return Error(400)
         }
+        if option.is_none(proof.index) {
+            return Error(422)
+        }
+        clone(proof.digest)
     }
     let _ = access(name, Commit(version, clone(digest)))?
     let mut answer = wire.reply(201)
