@@ -1,9 +1,11 @@
 /// One `add` operand by form. The text alone decides it. A repository is a commit served
-/// over HTTPS. A checkout is a path at
+/// over HTTPS. A lookup is the URL, `dir` and branch or tag of one whose commit the server
+/// must name, HEAD's branch when it gives none. A checkout is a path at
 /// or below a local repository's top, a commit and the `dir` given with it.
 pub type Source =
     Remote
     | Repository(source.lock.LockSource)
+    | Lookup(String, Option[String], Option[String])
     | Checkout(String, String, Option[String])
     | StoreRoot(Inline[u8, 32])
     | ArchiveFile(String)
@@ -92,18 +94,25 @@ fn repository(
     dir: Option[String],
     reference: Option[String],
 ) -> Result[Source, dep_edit_core.Refusal] {
-    let rev = match reference {
-        Some("") => return Error(bad_git(spec, "the REF is empty")),
-        Some(name) => clone(name),
-        None => "",
+    let mut rev = "0000000000000000000000000000000000000000"
+    let mut pinned = false
+    if let Some(name) = reference {
+        if name == "" {
+            return Error(bad_git(spec, "the REF is empty"))
+        }
+        if source.lock.git_revision(name) {
+            rev = clone(name)
+            pinned = true
+        } else if !pkg_archive_core.git_reference(name)
+            && !pkg_archive_core.git_reference("refs/heads/\(name)") {
+            return Error(bad_git(spec, "the REF is not a Git reference name"))
+        }
     }
-    let valid = source.lock.git_source(url, "0000000000000000000000000000000000000000", dir)
-    let _ = valid ?=> |why| bad_git(spec, why)
-    let named = source.lock.git_source(url, rev, dir)
-        ?=> |_| dep_edit_core.invalid(
-            "\(spec): name a full commit id of 40 or 64 lower-case hex digits; branch and tag names are not supported",
-        )
-    Ok(Repository(take named))
+    let locator = source.lock.git_source(url, rev, dir) ?=> |why| bad_git(spec, why)
+    if pinned {
+        return Ok(Repository(take locator))
+    }
+    Ok(Lookup(clone(url), clone(dir), clone(reference)))
 }
 
 /// `HOST/PATH[?dir=DIR][#REF]`
@@ -236,6 +245,7 @@ pub type Offer {
     major: u32,
     root: Option[Inline[u8, 32]],
     provider: Provider,
+    reference: Option[String],
 }
 
 /// The offer for a listed member directory.
@@ -261,6 +271,7 @@ pub fn member_offer(
         major: m.major,
         root: None,
         provider: FromMember(clone(dir)),
+        reference: None,
     ))
 }
 
@@ -360,6 +371,7 @@ fn same_source(dep: DepEntry, base: String, offer: Offer) -> bool {
             locator,
         ) => dep.kind == DEP_KIND_PUBLISHED
             && dep.root == offer.root
+            && dep.reference == offer.reference
             && from_cwd(base, dep.locator) == locator,
     }
 }
@@ -422,9 +434,49 @@ fn literal(offer: Offer, base: String, names: List[String]) -> String {
             offer.major,
             source.lock.root_display(option.unwrap(offer.root)),
             from_dir(base, locator),
+            offer.reference,
             names,
         ),
     }
+}
+
+/// A pinned source's commit, when it has one, and its root.
+pub fn pin_display(locator: source.lock.LockSource, root: Inline[u8, 32]) -> String {
+    match locator {
+        Git(rev: rev, ..) => "\(rev) \(source.lock.root_display(root))",
+        _ => source.lock.root_display(root),
+    }
+}
+
+/// The commits differ, but a shallow fetch cannot tell which one is newer.
+pub fn moved_reference(url: String, reference: String) -> String {
+    if string.starts_with(reference, "refs/tags/") {
+        "\(url) \(reference) moved"
+    } else {
+        "\(url) \(reference) now names another commit"
+    }
+}
+
+fn check_moved(
+    dep: DepEntry,
+    offer: Offer,
+    locator: source.lock.LockSource,
+) -> Result[(), dep_edit_core.Refusal] {
+    let (Git(url: url, rev: rev, dir: dir), Some(name)) = (locator, view offer.reference) else {
+        return Ok(())
+    }
+    let Git(url: old_url, rev: old_rev, dir: old_dir) = view dep.locator else {
+        return Ok(())
+    }
+    if old_url != url || old_dir != dir || dep.reference != offer.reference || old_rev == rev {
+        return Ok(())
+    }
+    let (Some(bound), Some(fetched)) = (dep.root, offer.root) else {
+        return Ok(())
+    }
+    Error(dep_edit_core.invalid(
+        "\(moved_reference(url, name)):\n  bound: \(pin_display(dep.locator, bound))\n  fetched: \(pin_display(locator, fetched))\nto take it, run: hirsel update \(dep.alias)",
+    ))
 }
 
 fn rebound(
@@ -434,6 +486,9 @@ fn rebound(
     locator: source.lock.LockSource,
 ) -> Result[(), dep_edit_core.Refusal] {
     for dep in deps {
+        if dep.kind == DEP_KIND_PUBLISHED {
+            check_moved(dep, offer, locator)?
+        }
         if dep.kind != DEP_KIND_PUBLISHED
             || dep.root == offer.root
             || from_cwd(base, dep.locator) != locator {

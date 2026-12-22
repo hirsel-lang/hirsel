@@ -235,6 +235,91 @@ pub fn input_regular(
     }
 }
 
+/// Tells a link from the other reasons the host gives for refusing `path`.
+fn refused_at(root: Dir, path: String, scope: String) -> Option[String] waits {
+    let mut at = string.new()
+    let mut start = 0u64
+    while let Some((part, next)) = string.next_split(path, start, "/") {
+        start = next
+        if !string.is_empty(at) {
+            string.push(mut at, "/")
+        }
+        string.push(mut at, part)
+        if let Ok(meta) = host.stat(root, clone(at)) {
+            match meta.kind {
+                Symlink => return Some("resolves outside the \(scope)"),
+                File if at != path => return Some("does not exist"),
+                _ => (),
+            }
+        }
+    }
+    None
+}
+
+/// Why `path` reaches no regular file inside `base`, or None when it reaches one. The host
+/// refuses a link that leaves the directory it reads under, and a link loop, the same way.
+pub fn path_fault(d: Dir, base: String, path: String, scope: String) -> Option[String] waits {
+    let mut root = d
+    if !string.is_empty(base) {
+        let Ok(dir) = host.open_dir(d, base) else {
+            return None
+        }
+        root = dir
+    }
+    if let Ok(meta) = host.stat(root, clone(path)) {
+        match meta.kind {
+            File => return None,
+            Symlink => (),
+            _ => return Some("does not resolve to a regular file"),
+        }
+    }
+    let mut data: Bytes = []
+    match std.file.read_bounded(root, mut data, clone(path), 0) {
+        Ok(()) | Error(TooLarge(_)) => None,
+        Error(ReadError(Io(NotFound))) => Some("does not exist"),
+        Error(ReadError(Io(Denied))) => refused_at(root, path, scope),
+        Error(_) => Some("does not resolve to a regular file"),
+    }
+}
+
+/// How a refusal names a manifest's own file.
+pub fn listed_path(path: String) -> String {
+    if string.ends_with(path, ".hirsel") {
+        "sources: \"\(path)\""
+    } else {
+        "\"\(path)\""
+    }
+}
+
+/// Why the member at `dir` has no readable manifest, for the row that names it.
+fn member_fault(d: Dir, base: String, dir: String) -> Option[String] waits {
+    match path_fault(d, base, dep_join_rel(dir, "hirsel.hdata"), "workspace") {
+        Some(why) if why == "does not exist" => Some("has no hirsel.hdata"),
+        why => why,
+    }
+}
+
+/// Why a capture of `member` could not read `path`: a workspace that does not load, or a
+/// path its manifest gives wrongly. `files` holds the manifests already read.
+pub fn unread(d: Dir, member: String, path: String, files: List[String]) -> String waits {
+    if let Error(why) = ops_discover_at(d, map.new(), member, true) {
+        return why
+    }
+    let mut dir = clone(path)
+    while let Some(take at) = dep_parent_dir_rel(dir) {
+        let manifest = dep_join_rel(at, "hirsel.hdata")
+        if list.contains(files, manifest) {
+            let named = dep_relative_path(at, path)
+            if let Some(why) = path_fault(d, at, named, "package") {
+                return "\(manifest): \(listed_path(named)) \(why)"
+            }
+            break
+        }
+        dir = take at
+    }
+    "cannot read \(path)"
+}
+
 // The bootstrap compiles this file with an older revision's sources, so the helpers it
 // calls stay here (bootstrap_zero_rust.sh --reader).
 fn workspace_deps(
@@ -306,7 +391,20 @@ fn dep_load_workspace_doc(
         for mpath in dirs {
             let mdir = dep_join_rel(ws_root_rel, mpath)
             let mrel = dep_join_rel(mdir, "hirsel.hdata")
-            let mraw = input_regular(d, mut reference, overrides, mrel, syntax.bytes)?
+            let read = input_regular(d, mut reference, overrides, mrel, syntax.bytes)
+            // `d` can be above the workspace, so a member linked out of it still reads.
+            let suspect = match read {
+                Ok(_) => !map.contains(overrides, mrel),
+                Error(_) => true,
+            }
+            if suspect && option.is_none(reference) {
+                if let Some(fault) = member_fault(d, ws_root_rel, mpath) {
+                    return Error(
+                        "\(dep_join_rel(ws_root_rel, "hirsel.hdata")): workspace.members: \"\(mpath)\" \(fault)",
+                    )
+                }
+            }
+            let mraw = (take read)?
             let mdoc = match source.hdata.read(take mraw, syntax) {
                 Ok(take p) => take p,
                 Error(_) => return Error("invalid manifest \(mrel)"),
@@ -344,14 +442,25 @@ fn dep_load_workspace_doc(
             if dep.kind != DEP_KIND_PATH {
                 continue
             }
+            let site = "\(dep_join_rel(cur_dir, "hirsel.hdata")): dependencies.\(dep.alias): \"\(dep.path)\""
             let Some(dep_dir) = dep_resolve_rel_from(cur_dir, dep.path) else {
-                return Error("path dependency \(dep.path) escapes cwd")
+                return Error("\(site) resolves outside the workspace")
             }
             if option.is_some(map.get(by_dir, dep_dir)) {
                 continue
             }
             let mrel = dep_join_rel(dep_dir, "hirsel.hdata")
-            let mraw = input_regular(d, mut reference, overrides, mrel, syntax.bytes)?
+            let mraw = match input_regular(d, mut reference, overrides, mrel, syntax.bytes) {
+                Ok(take raw) => take raw,
+                Error(why) => {
+                    if option.is_none(reference) {
+                        if let Some(fault) = member_fault(d, "", dep_dir) {
+                            return Error("\(site) \(fault)")
+                        }
+                    }
+                    return Error(why)
+                },
+            }
             let mdoc = match source.hdata.read(take mraw, syntax) {
                 Ok(take p) => take p,
                 Error(_) => return Error("invalid manifest \(mrel)"),

@@ -1018,7 +1018,7 @@ objects across forks, so serving a commit provides no proof of repository ancest
    tree is a sequence of entries, each a mode, a space, a non-empty name without `/` or NUL,
    a NUL and an object id.
 
-**GIT-10. Resolving a reference.** Only `hirsel add` resolves a reference, with one `ls-refs`
+**GIT-10. Resolving a reference.** `hirsel add` and `hirsel update` resolve a reference, with one `ls-refs`
 request (`symrefs`, `peel`, and a `ref-prefix` for each candidate name) on the base of GIT-7:
 
 1. a `REF` of 40 or 64 lower-case hex digits is the commit itself: nothing is listed and no
@@ -1039,13 +1039,13 @@ An annotated tag is peeled to the object it names, and the resolved object must 
 the pinned commit. An update of a bound reference resolves it again. For a
 change, print both commits and roots. A tag `moved` and a branch `now names another
 commit`. The shallow fetch cannot establish the direction of a branch change.
-A commit-only row has no reference to follow: an update reads it again at its `rev`
-and binds that commit's root.
+The row keeps its reference. A commit-only row has no reference to follow: an update reads
+it again at its `rev` and binds that commit's root.
 
 Adding the same source and reference refuses movement before admission and names
 `hirsel update <alias>`. Adding a different reference or explicit commit for that
-source replaces the binding and prints both commits and roots. The same commit
-and root give `unchanged`. Section 5 governs version uniqueness after rebinding.
+source replaces the binding and prints both commits and roots. The same commit,
+root and reference give `unchanged`; another reference to the same commit is written. Section 5 governs version uniqueness after rebinding.
 
 **GIT-12. Offline and locked.** Apply §8 to Git as to other sources. A binding's
 root is a function of its locator: a warm store, an empty one and a toolchain that vendors
@@ -1273,13 +1273,15 @@ Roots are always written in full.
 | directory spelling | `hirsel: <manifest>: <field>: "<a>" and "<b>" spell directory "<d>" differently` |
 | one file, two rows | `hirsel: <manifest>: foreign.<module>: "<file>" is named by two archive rows` |
 | source missing | `hirsel: <manifest>: sources: "<path>" does not exist` |
-| symlink escapes | `hirsel: <manifest>: sources: "<path>" resolves outside the package` |
+| path escapes | `hirsel: <manifest>: sources: "<path>" resolves outside the package`, for an absolute path, one that begins with `../`, a link that leaves the package, or a local link loop, which the host refuses the same way |
 | not a regular file | `hirsel: <manifest>: sources: "<path>" does not resolve to a regular file` |
 | no containment | `hirsel: <manifest>: sources: "<path>" cannot be opened relative to the package directory on this host` |
 | archive file | the four rows above with `foreign.<module>: archive "<file>"` in place of `sources: "<path>"` |
 | member pin | `hirsel: <manifest>: foreign.<module>: archive "<file>" for <target> does not match its pin: expected sha256 <E>, found sha256 <O>` (when the member's root is computed), with `; it is a Git LFS pointer, and hirsel does not fetch LFS content` appended when the found bytes are one (GIT-5) |
 | no sources | `hirsel: <manifest>: sources: a package lists at least one source` |
 | member outside | `hirsel: <root manifest>: workspace.members: "<dir>" resolves outside the workspace` |
+| member missing | `hirsel: <root manifest>: workspace.members: "<dir>" has no hirsel.hdata` |
+| path dependency | `hirsel: <manifest>: dependencies.<alias>: "<path>" resolves outside the workspace`, or `has no hirsel.hdata` |
 | member claimed | `hirsel: <root manifest>: workspace.members: "<dir>" belongs to the workspace at <other root manifest>` |
 | output alias | `hirsel: --output <path> is an input of this command` (a manifest, a captured file, the lock or a store entry, compared by file identity) |
 | no lock in this mode | `hirsel: --locked needs a workspace lock; <what was given> has none` (or `--frozen`) |
@@ -1355,8 +1357,10 @@ hold verified entries):
 | add, local | `hirsel: <id> has a local name; only a workspace member can have one` |
 | add, not a member | `hirsel: <dir> is not a member of this workspace`, then the SOURCE forms (§11) |
 | add, bad source | `hirsel: <SOURCE> is not a SOURCE form`, then the SOURCE forms (§11), for a `SCHEME://` other than `https://` and `git+https://`; a malformed `sha256:` root or registry version names the part instead |
-| add, bad git source | `hirsel: <SOURCE> is not git+https://HOST/PATH[?dir=DIR][#REF] or github:OWNER/REPO[/DIR][@REF]: <which part>`, for a scheme after `git+` other than `https`, a query other than one `dir=`, a `dir` or `DIR` that breaks the path rules, user information, an `OWNER` that is not `[A-Za-z0-9-]+`, a `REPO` that is not `[A-Za-z0-9._-]+` or is `.` or `..`, a `HOST` that is not lower case, or an empty `REF`; then the SOURCE forms (§11) |
+| add, bad git source | `hirsel: <SOURCE> is not git+https://HOST/PATH[?dir=DIR][#REF] or github:OWNER/REPO[/DIR][@REF]: <which part>`, for a scheme after `git+` other than `https`, a query other than one `dir=`, a `dir` or `DIR` that breaks the path rules, user information, an `OWNER` that is not `[A-Za-z0-9-]+`, a `REPO` that is not `[A-Za-z0-9._-]+` or is `.` or `..`, a `HOST` that is not lower case, an empty `REF`, or a `REF` that is not a Git reference name; then the SOURCE forms (§11) |
 | add, no such ref | `hirsel: <git> has no branch or tag <REF>` |
+| add, ref offline | `hirsel: cannot look up <SOURCE> offline; name a full commit id` |
+| update, ref offline | `hirsel: cannot update <alias> offline` |
 | add, ambiguous ref | `hirsel: <git>: <REF> names both refs/tags/<REF> and refs/heads/<REF>; write the full name` |
 | add, not a commit | `hirsel: <git>: <REF> names a <type>, not a commit` |
 | add, no HEAD branch | `hirsel: <git>: HEAD names no branch; give a branch, a tag or a commit` |

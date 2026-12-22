@@ -148,17 +148,28 @@ fn redirect(from: String, location: String) -> Result[String, String] {
     Ok(clone(origin))
 }
 
-type Failure = Conversation(String) | Damage(String)
+/// Where a repository answers once its redirects are followed, and what it can do.
+pub type Origin {
+    base: String,
+    caps: git.wire.Capabilities
+}
 
-fn converse(
+/// The branch or tag a lookup settled on, by full name, and the object it names.
+pub type Tip {
+    name: String,
+    rev: String
+}
+
+type Failure = Conversation(String) | Damage(String) | Misnamed(String)
+
+fn discover(
     url: String,
-    rev: String,
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
-) -> Result[Snapshot, Failure] waits {
+) -> Result[Origin, String] waits {
     let mut base = clone(url)
     let mut hops = 0u64
-    let caps = loop {
+    loop {
         let mut a = Answer(
             discovery: true,
             moved: None,
@@ -167,31 +178,53 @@ fn converse(
             damaged: false,
         )
         let asked = "\(base)\(DISCOVERY)"
-        exchange(Ask(url: clone(asked), body: None), mut a) ?=> Conversation
+        exchange(Ask(url: clone(asked), body: None), mut a)?
         budget = clone(a.budget)
         if let Some(location) = view a.moved {
             if hops >= 3 {
-                return Error(Conversation("too many redirects"))
+                return Error("too many redirects")
             }
             hops += 1
-            base = redirect(asked, location) ?=> Conversation
+            base = redirect(asked, location)?
             continue
         }
         let Answer(parser: take parser, ..) = take a
-        match git.wire.finish(take parser) ?=> Conversation {
-            Advertised(caps) => break clone(caps),
-            _ => return Error(Conversation("the server does not speak Git protocol version 2")),
+        return match git.wire.finish(take parser)? {
+            Advertised(caps) => Ok(Origin(base: take base, caps: clone(caps))),
+            _ => Error("the server does not speak Git protocol version 2"),
         }
     }
-    let wants = git.wire.fetch(caps, rev) ?=> Conversation
+}
+
+fn reached(
+    url: String,
+    mut known: Option[Origin],
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[Origin, String] waits {
+    if let Some(origin) = view known {
+        return Ok(clone(origin))
+    }
+    let origin = discover(url, mut budget, exchange)?
+    known = Some(clone(origin))
+    Ok(take origin)
+}
+
+fn ask(
+    origin: Origin,
+    request: git.wire.Request,
+    take body: Bytes,
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[git.wire.Reply, Failure] waits {
     let mut a = Answer(
         discovery: false,
         moved: None,
-        parser: git.wire.response(git.wire.Upload(caps.format, clone(rev)), false),
+        parser: git.wire.response(request, false),
         budget: clone(budget),
         damaged: false,
     )
-    let sent = exchange(Ask(url: "\(base)/git-upload-pack", body: Some(take wants)), mut a)
+    let sent = exchange(Ask(url: "\(origin.base)/git-upload-pack", body: Some(take body)), mut a)
     budget = clone(a.budget)
     if let Error(take why) = sent {
         return Error(
@@ -204,27 +237,133 @@ fn converse(
     }
     let complete = git.wire.damaged(a.parser)
     let Answer(parser: take parser, ..) = take a
-    let reply = git.wire.finish(take parser)
-        ?=> |why| if complete {
-            Damage(why)
-        } else {
-            Conversation(why)
+    match git.wire.finish(take parser) {
+        Ok(take reply) => Ok(take reply),
+        Error(why) if complete => Error(Damage(why)),
+        Error(why) => Error(Conversation(why)),
+    }
+}
+
+fn listed(
+    url: String,
+    prefixes: List[String],
+    mut known: Option[Origin],
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[List[git.wire.Reference], String] waits {
+    let origin = reached(url, mut known, mut budget, exchange)?
+    let reply = ask(
+        origin,
+        git.wire.ListRefs(origin.caps.format),
+        git.wire.listing(origin.caps, prefixes),
+        mut budget,
+        exchange,
+    )
+        ?=> |why| match why {
+            Conversation(cause) | Damage(cause) | Misnamed(cause) => clone(cause),
         }
+    let malformed = "the server sent a malformed reference listing"
+    let Listed(take rows) = take reply else {
+        return Error(take malformed)
+    }
+    // `ref-prefix` only filters, so a longer name can be listed too.
+    let mut found: List[git.wire.Reference] = []
+    for row in rows {
+        if !list.contains(prefixes, row.name) {
+            continue
+        }
+        for prior in found {
+            if prior.name == row.name {
+                return Error(take malformed)
+            }
+        }
+        list.push(mut found, clone(row))
+    }
+    Ok(take found)
+}
+
+/// Looks up one branch or tag by full or short name, or the branch HEAD points at when
+/// `wanted` is None.
+pub fn resolve(
+    url: String,
+    wanted: Option[String],
+    mut known: Option[Origin],
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[Tip, String] waits {
+    let names: List[String] = match wanted {
+        None => ["HEAD"],
+        Some(name) => if pkg_archive_core.git_reference(name) {
+            [clone(name)]
+        } else {
+            ["refs/tags/\(name)", "refs/heads/\(name)"]
+        },
+    }
+    let found = listed(url, names, mut known, mut budget, exchange)
+        ?=> |why| "fetching git:\(url) failed: \(why)"
+    let Some(name) = wanted else {
+        if !list.is_empty(found) {
+            if let Some(target) = view found[0].symref {
+                if string.starts_with(target, "refs/heads/") {
+                    return Ok(Tip(name: clone(target), rev: clone(found[0].id)))
+                }
+            }
+        }
+        return Error("\(url): HEAD names no branch; give a branch, a tag or a commit")
+    }
+    if list.is_empty(found) {
+        return Error("\(url) has no branch or tag \(name)")
+    }
+    if list.len(found) > 1 {
+        return Error(
+            "\(url): \(name) names both refs/tags/\(name) and refs/heads/\(name); write the full name",
+        )
+    }
+    let rev = match view found[0].peeled {
+        Some(id) => clone(id),
+        None => clone(found[0].id),
+    }
+    Ok(Tip(name: clone(found[0].name), rev: take rev))
+}
+
+fn converse(
+    url: String,
+    rev: String,
+    named: Option[String],
+    mut known: Option[Origin],
+    mut budget: git.wire.Budget,
+    exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
+) -> Result[Snapshot, Failure] waits {
+    let origin = reached(url, mut known, mut budget, exchange) ?=> Conversation
+    let format = origin.caps.format
+    let wants = git.wire.fetch(origin.caps, rev) ?=> Conversation
+    let reply = ask(origin, git.wire.Upload(format, clone(rev)), take wants, mut budget, exchange)?
     let Received(take pack) = take reply else {
         return Error(Conversation("the server sent a malformed fetch response"))
     }
+    if let (Some(name), Ok(id)) = (named, std.hex.decode_string(rev)) {
+        if let Some((kind, _)) = git.wire.metadata(pack, id) {
+            if kind != Commit {
+                return Error(Misnamed(
+                    "\(url): \(name) names a \(git.object.name(kind)), not a commit",
+                ))
+            }
+        }
+    }
     let raw = git.wire.root(pack, rev) ?=> Damage
-    let Some(take tree) = git.object.from_bytes(caps.format, raw) else {
+    let Some(take tree) = git.object.from_bytes(format, raw) else {
         return Error(Damage("commit \(rev) has no tree"))
     }
     Ok(Snapshot(objects: Fetched(arc.new(take pack)), tree: take tree))
 }
 
 /// Fetches a source's pinned commit over Git's smart HTTPS protocol. `id` names the package
-/// that binds it, when one does.
+/// that binds it, when one does, and `named` the branch or tag the commit was looked up by.
 pub fn fetch(
     loc: source.lock.LockSource,
     id: Option[String],
+    named: Option[String],
+    mut known: Option[Origin],
     mut budget: git.wire.Budget,
     exchange: scoped fn(Ask, mut Answer) -> Result[(), String] waits,
 ) -> Result[Snapshot, String] waits {
@@ -237,10 +376,11 @@ pub fn fetch(
         None => ""
     }
     Ok(
-        converse(url, rev, mut budget, exchange)
+        converse(url, rev, named, mut known, mut budget, exchange)
             ?=> |why| match why {
                 Conversation(cause) => "\(who)fetching \(shown) failed: \(cause)",
                 Damage(cause) => "\(who)\(shown) sent a bad pack: \(cause)",
+                Misnamed(cause) => clone(cause),
             },
     )
 }
@@ -263,7 +403,7 @@ fn walk(
         }
         if part == ".." {
             if list.len(parents) == 1 {
-                return Error("\(path) resolves outside the package")
+                return Error("\"\(path)\" resolves outside the package")
             }
             let _ = list.pop(mut parents)
             let _ = list.pop(mut names)
@@ -284,17 +424,17 @@ fn walk(
             Link => {
                 links += 1
                 if links > 40 {
-                    return Error("\(path) does not resolve to a regular file")
+                    return Error("\"\(path)\" does not resolve to a regular file")
                 }
                 let body = blob(mut objects, entry.id)?
                 if list.is_empty(body)
                     || list.len(body) > 4096
                     || body[0] == b'/'
                     || std.list.find_byte(body, 0, list.len(body), 0) != None {
-                    return Error("\(path) resolves outside the package")
+                    return Error("\"\(path)\" resolves outside the package")
                 }
                 let Some(target) = string.view_utf8(body) else {
-                    return Error("\(path) resolves outside the package")
+                    return Error("\"\(path)\" resolves outside the package")
                 }
                 let more = if start <= string.byte_len(pending) {
                     "\(target)/\(string.slice(pending, start, string.byte_len(pending)))"
@@ -313,7 +453,7 @@ fn walk(
         }
     }
     if !folder {
-        return Error("\(path) does not resolve to a regular file")
+        return Error("\"\(path)\" does not resolve to a regular file")
     }
     let mut identity = string.new()
     string.join(mut identity, names, "/")
@@ -322,10 +462,10 @@ fn walk(
 
 pub fn directory(mut source: Snapshot, base: String, path: String) -> Result[String, String] waits {
     let Some((root, _)) = walk(mut source.objects, source.tree, base, true)? else {
-        return Error("\(base): missing Git directory")
+        return Error("\"\(base)\" does not exist")
     }
     let Some((_, identity)) = walk(mut source.objects, root, path, true)? else {
-        return Error("\(path): missing Git directory")
+        return Error("\"\(path)\" does not exist")
     }
     Ok(dep_edit_core.dep_join_rel(base, identity))
 }
@@ -356,7 +496,7 @@ pub fn required(
     limit: u64,
 ) -> Result[Bytes, String] waits {
     let Some(take data) = file(mut source, base, path, limit)? else {
-        return Error("missing Git file \(dep_edit_core.dep_join_rel(base, path))")
+        return Error("\"\(path)\" does not exist")
     }
     Ok(take data)
 }

@@ -953,6 +953,11 @@ pub type Acquisition {
     histories: Map[String, pkg_registry.History],
     pending: List[pkg_registry.PendingHistory],
     snapshots: Map[(String, String), pkg_git.Snapshot],
+    origins: Map[String, pkg_git.Origin],
+    // By URL and the name asked for, "" for HEAD.
+    tips: Map[(String, String), pkg_git.Tip],
+    // By URL and commit, the name that led to it.
+    named: Map[(String, String), String],
     records: Map[source.lock.LockSource, Inline[u8, 32]],
     contents: Map[String, DecodedContent],
     fetched: List[String],
@@ -984,6 +989,9 @@ pub fn acquisition(
         vendored: take vendored,
         budget: git.wire.budget(""),
         snapshots: map.new(),
+        origins: map.new(),
+        tips: map.new(),
+        named: map.new(),
         records: map.new(),
         contents: map.new(),
         fetched: [],
@@ -1273,6 +1281,65 @@ pub fn git_pinned(
     Error(pkg_git.mismatch(id, loc, found, pin))
 }
 
+fn known_origin(state: Acquisition, url: String) -> Option[pkg_git.Origin] {
+    match map.get(state.origins, url) {
+        Some(origin) => Some(clone(origin)),
+        None => None,
+    }
+}
+
+fn exchanged(
+    network: prepared_run.Network,
+    ask: pkg_git.Ask,
+    mut answer: pkg_git.Answer,
+) -> Result[(), String] waits {
+    prepared_run.git_exchange(
+        network,
+        ask.url,
+        ask.body,
+        scoped fn(head: std.http1.Head, opening: bool, data: Bytes) -> Result[bool, String] {
+            if opening {
+                return pkg_git.answered(mut answer, data, head)
+            }
+            Ok(!pkg_git.received(mut answer, data)?)
+        },
+    )
+}
+
+/// The branch or tag `wanted` names, HEAD's branch when it is None. One acquisition asks for a
+/// name once, so every binding of it gets the same commit.
+pub fn git_tip(
+    mut state: Acquisition,
+    url: String,
+    wanted: Option[String],
+) -> Result[pkg_git.Tip, String] waits {
+    let key = (clone(url), option.unwrap_or(clone(wanted), ""))
+    if let Some(tip) = map.get(state.tips, key) {
+        return Ok(clone(tip))
+    }
+    let Some(network) = state.network else {
+        return Error("git:\(url): this command cannot reach the network")
+    }
+    let mut origin = known_origin(state, url)
+    let mut budget = git.wire.budget("git:\(url)")
+    let tip = pkg_git.resolve(
+        url,
+        wanted,
+        mut origin,
+        mut budget,
+        scoped fn(ask: pkg_git.Ask, mut answer: pkg_git.Answer) -> Result[(), String] waits {
+            exchanged(network, ask, mut answer)
+        },
+    )?
+    if let Some(take found) = take origin {
+        map.insert(mut state.origins, clone(url), take found)
+    }
+    let shown = option.unwrap_or(clone(wanted), clone(tip.name))
+    map.insert(mut state.named, (clone(url), clone(tip.rev)), take shown)
+    map.insert(mut state.tips, take key, clone(tip))
+    Ok(take tip)
+}
+
 /// `id` names the package that binds the commit, when one does.
 pub fn git_bundle(
     d: Dir,
@@ -1334,29 +1401,22 @@ pub fn git_bundle(
             let Some(network) = state.network else {
                 return Error("\(spelling): this command cannot fetch it; run hirsel fetch first")
             }
+            let mut origin = known_origin(state, url)
+            let named = match map.get(state.named, key) {
+                Some(name) => Some(clone(name)),
+                None => None,
+            }
             pkg_git.fetch(
                 loc,
                 id,
+                named,
+                mut origin,
                 mut state.budget,
                 scoped fn(
                     ask: pkg_git.Ask,
                     mut answer: pkg_git.Answer,
                 ) -> Result[(), String] waits {
-                    prepared_run.git_exchange(
-                        network,
-                        ask.url,
-                        ask.body,
-                        scoped fn(
-                            head: std.http1.Head,
-                            opening: bool,
-                            data: Bytes,
-                        ) -> Result[bool, String] {
-                            if opening {
-                                return pkg_git.answered(mut answer, data, head)
-                            }
-                            Ok(!pkg_git.received(mut answer, data)?)
-                        },
-                    )
+                    exchanged(network, ask, mut answer)
                 },
             )?
         }
