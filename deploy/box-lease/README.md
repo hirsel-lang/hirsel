@@ -54,10 +54,8 @@ therefore leaves the rows running until they are measured or the limit ends them
 
 The launcher accepts an Exec approval only when it repeats the build's grant
 string, so build with `Exec=exec.policy systemctl,chmod` from a directory holding
-`exec.policy`, and start the binary from `/etc/hirsel-perf-lease`. The build
-also records the toolchain's absolute `hirsel-exec-helper` path. Build with a
-toolchain copy at `/usr/local/lib/hirsel-perf-lease/kit` and install that
-helper, owned by root, at the same path on the box.
+`exec.policy`, and start the binary from `/etc/hirsel-perf-lease`. The binary
+carries its Exec helper, so the box needs no toolchain.
 
 The Exec helper runs an image by descriptor, which the uutils multicall
 `chmod` refuses, so the policy names GNU `/usr/bin/gnuchmod` (Ubuntu's
@@ -66,8 +64,7 @@ The Exec helper runs an image by descriptor, which the uutils multicall
 On the controller, from the repository root:
 
 ```
-k=/usr/local/lib/hirsel-perf-lease/kit
-sudo install -d -o "$USER" -m 0755 "$k" && cp -a ~/.cache/hirsel/self-host/. "$k/"
+k=~/.cache/hirsel/self-host
 cp deploy/box-lease/exec.policy exec.policy
 "$k/hirsel" build tools/perf/cli --package-store core/vendor --frozen --release --entry local/perf_cli@1/boxlease/main \
   --dir /var/lib/hirsel-perf-lease --grant ReadOnlyDir=/proc \
@@ -79,8 +76,7 @@ rm exec.policy
   --dir /var/lib/hirsel-perf-lease/spool --grant Clock -o target/hirsel-perf-entry
 ```
 
-On the box, as the operator, with the binaries, the helper (`$k/toolchain/runtime/linux-x86_64/<digest>/hirsel-exec-helper`)
-and this directory's files copied over:
+On the box, as the operator, with the binaries and this directory's files copied over:
 
 ```
 sudo useradd --system --no-create-home --home-dir /var/lib/hirsel-perf-lease \
@@ -91,8 +87,6 @@ sudo install -d -o hirsel-perf-lease -g ops -m 2770 /var/lib/hirsel-perf-lease/s
 sudo install -d -o hirsel-perf-lease -g ops -m 0755 /var/lib/hirsel-perf-lease/kits /var/lib/hirsel-perf-lease/runs
 # On a build host, `class i9-build`.
 printf 'host <deployed host id>\nclass i9\npmu hybrid\n' | sudo install -o root -g root -m 0644 /dev/stdin /var/lib/hirsel-perf-lease/box
-sudo install -d -o root -g root -m 0755 /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>
-sudo install -o root -g root -m 0755 hirsel-exec-helper /usr/local/lib/hirsel-perf-lease/kit/toolchain/runtime/linux-x86_64/<digest>/
 sudo install -o root -g root -m 0644 exec.policy /etc/hirsel-perf-lease/exec.policy
 sudo install -o root -g root -m 0755 hirsel-perf-lease /usr/local/sbin/hirsel-perf-lease
 sudo install -o root -g root -m 0644 50-hirsel-perf-lease.rules /etc/polkit-1/rules.d/

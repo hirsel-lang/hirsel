@@ -44,10 +44,8 @@ exec_v1.Policy(profiles: [
 ])
 ```
 
-A build fixes the absolute path of the toolchain's `hirsel-exec-helper`. Build this program
-with a toolchain installed at the same path on the worker host. The kit's `test-worker` runs
-with the kit at `/kit`, so build it with the compiler at `/kit/hirsel`. With a missing
-helper or a stopped broker the worker exits with `cannot reach the job broker`.
+The built program carries its Exec helper, so the worker host needs no toolchain to start
+the broker client. With a stopped broker the worker exits with `cannot reach the job broker`.
 
 ## Evidence
 
