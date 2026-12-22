@@ -1,0 +1,217 @@
+// One stream of a case as the two peers follow it. Times are nanoseconds from time zero.
+
+const FOREVER: u64 = 0xffffffffffffffff
+
+pub type Step: shareable + send {
+    action: u64,
+    at: Option[u64],
+    after: Option[u64],
+    verb: String,
+    bps: Option[u64]
+}
+
+pub type Plan: shareable + send {
+    k: u64,
+    name: String,
+    upload: bool,
+    action: u64,
+    open_at: u64,
+    bytes: Option[u64],
+    hold: bool,
+    steps: List[Step],
+    /// When the sender stops early, and whether it resets the stream then.
+    leave_at: Option[u64],
+    leave_resets: bool,
+    end_at: u64
+}
+
+pub fn plans(c: mixed.scenario.Case) -> List[Plan] {
+    let all = mixed.scenario.streams(c)
+    let end = mixed.scenario.duration_ms(c) * 1000000
+    let mut out: List[Plan] = list.new()
+    for k in 0u64 .. list.len(all) {
+        let s = all[k]
+        let mut steps: List[Step] = list.new()
+        for i in s.opened + 1 .. list.len(c.actions) {
+            let a = c.actions[i]
+            if a.verb == "open" || a.stream != s.name {
+                continue
+            }
+            let mut after: Option[u64] = None
+            if let Some(name) = a.after {
+                for j in 0u64 .. list.len(all) {
+                    if all[j].name == name {
+                        after = Some(j)
+                    }
+                }
+            }
+            let at = match a.at_ms {
+                Some(ms) => Some(ms * 1000000),
+                None => None,
+            }
+            list.push(
+                mut steps,
+                Step(action: i, at: at, after: after, verb: clone(a.verb), bps: a.bps),
+            )
+        }
+        let mut leave_at: Option[u64] = None
+        let mut resets = false
+        for step in steps {
+            if step.verb == "close" || step.verb == "reset" {
+                leave_at = step.at
+                resets = step.verb == "reset"
+            }
+        }
+        list.push(
+            mut out,
+            Plan(
+                k: k,
+                name: clone(s.name),
+                upload: s.sender == "client",
+                action: s.opened,
+                open_at: option.unwrap_or(c.actions[s.opened].at_ms, 0u64) * 1000000,
+                bytes: s.bytes,
+                hold: s.hold,
+                steps: take steps,
+                leave_at: leave_at,
+                leave_resets: resets,
+                end_at: end,
+            ),
+        )
+    }
+    out
+}
+
+// ---- the receiver ----------------------------------------------------------------------------
+
+pub type Reader: send {
+    step: u64,
+    bps: Option[u64],
+    next: u64,
+    /// The actions that took effect here, and when.
+    ran: List[(u64, u64)]
+}
+
+pub type Turn: key = Take | Wait(u64) | Left(String)
+
+pub fn reader() -> Reader {
+    Reader(step: 0u64, bps: None, next: 0u64, ran: list.new())
+}
+
+/// What the receiver may do at `now`. `awaited` is when the stream its next step waits for
+/// was consumed. A step holds from its own time, because every byte is taken after a turn.
+pub fn turn(mut r: Reader, p: Plan, now: u64, awaited: Option[u64]) -> Turn {
+    let mut soon = FOREVER
+    while r.step < list.len(p.steps) {
+        let s = view p.steps[r.step]
+        let due = match s.at {
+            Some(t) => if t <= now {
+                Some(t)
+            } else {
+                soon = t
+                None
+            },
+            None => {
+                if option.is_none(awaited) {
+                    soon = now + 1000000
+                }
+                awaited
+            },
+        }
+        let Some(t) = due else {
+            break
+        }
+        r.step += 1
+        match s.verb {
+            "drain" => {
+                list.push(mut r.ran, (s.action, t))
+                r.bps = s.bps
+                r.next = t
+            },
+            "close" => return Left("closed"),
+            "stop" => {
+                list.push(mut r.ran, (s.action, now))
+                return Left("stopped")
+            },
+            _ => {},
+        }
+    }
+    if now >= p.end_at {
+        r.bps = None
+    }
+    let wake = std.order.min(soon, std.order.max(p.end_at, now + 1))
+    match r.bps {
+        None => Take,
+        Some(0) => Wait(wake),
+        Some(_) => if r.next > now {
+            Wait(std.order.min(r.next, wake))
+        } else {
+            Take
+        },
+    }
+}
+
+/// When the next timed step is due, for a reader that has nothing to read.
+pub fn wakes(r: Reader, p: Plan) -> u64 {
+    if r.step < list.len(p.steps) {
+        return option.unwrap_or(p.steps[r.step].at, FOREVER)
+    }
+    FOREVER
+}
+
+pub fn took(mut r: Reader, now: u64, n: u64) {
+    if let Some(bps) = r.bps {
+        r.next = now + n * 8000000000 / bps
+    }
+}
+
+// ---- the bytes -------------------------------------------------------------------------------
+
+pub fn fill(mut out: Bytes, k: u64, from: u64, n: u64) {
+    let mut v = (13 * (from % 251) + 31 * (k % 251) + 19) % 251
+    for _ in 0u64 .. n {
+        list.push(mut out, int.truncate(v))
+        v += 13
+        if v >= 251 {
+            v -= 251
+        }
+    }
+}
+
+/// How many bytes of `b`, which starts at byte `from` of stream `k`, are wrong.
+pub fn wrong(b: Bytes, k: u64, from: u64) -> u64 {
+    let mut v = (13 * (from % 251) + 31 * (k % 251) + 19) % 251
+    let mut bad = 0u64
+    for i in 0u64 .. list.len(b) {
+        let got: u64 = int.widen(b[i])
+        if got != v {
+            bad += 1
+        }
+        v += 13
+        if v >= 251 {
+            v -= 251
+        }
+    }
+    bad
+}
+
+// ---- counts ----------------------------------------------------------------------------------
+
+pub type Tally: shareable + send {
+    bin_ns: u64,
+    bins: List[u64],
+    total: u64
+}
+
+pub fn tally(bin_ns: u64) -> Tally {
+    Tally(bin_ns: bin_ns, bins: list.new(), total: 0u64)
+}
+
+pub fn count(mut t: Tally, at: u64, n: u64) {
+    let i = at / t.bin_ns
+    while list.len(t.bins) <= i {
+        list.push(mut t.bins, 0u64)
+    }
+    t.bins[i] += n
+    t.total += n
+}

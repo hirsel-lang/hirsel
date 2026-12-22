@@ -1,0 +1,353 @@
+// The Place behind Runner's HTTP/2 Front: one route takes an upload at the pace its reader
+// follows, one sends a download, and one answers small calls.
+
+const CHUNK: u64 = 16384
+
+const FOREVER_MS: u64 = 3600000
+
+pub type Rig: send {
+    clock: Clock,
+    plans: List[plan.Plan],
+    bin_ns: u64,
+    /// What the server saw of each upload, once it is over.
+    reports: List[Latest[Note]],
+    /// When the stream that a step waits for had been consumed.
+    awaited: Latest[Awaited]
+}
+
+pub type Note: shareable + send {
+    report: Option[Report]
+}
+
+pub type Awaited: shareable + send {
+    at: Option[u64]
+}
+
+/// What the server saw of an upload.
+pub type Report: shareable + send {
+    opened: u64,
+    ended: u64,
+    end: String,
+    consumed: plan.Tally,
+    bad: u64,
+    ran: List[(u64, u64)]
+}
+
+fn number(text: Bytes) -> Option[u64] {
+    if list.is_empty(text) || list.len(text) > 19 {
+        return None
+    }
+    let mut n = 0u64
+    for b in text {
+        if b < b'0' || b > b'9' {
+            return None
+        }
+        n = n * 10 + int.widen(b - b'0')
+    }
+    Some(n)
+}
+
+fn captured(req: std.http.Request) -> Option[u64] {
+    match std.http.capture(req, "n") {
+        Some(text) => number(string.as_bytes(text)),
+        None => None,
+    }
+}
+
+/// The stream's plan and time zero, which the client agreed after the handshake.
+fn asked(req: std.http.Request, s: Rig) -> Option[(u64, u64)] {
+    let (Some(k), Some(zero)) = (captured(req), std.http.field(req, b"x-zero")) else {
+        return None
+    }
+    let Some(t0) = number(zero) else {
+        return None
+    }
+    if k < list.len(s.plans) {
+        Some((k, t0))
+    } else {
+        None
+    }
+}
+
+fn since(c: Clock, t0: u64) -> u64 {
+    host.mono_ns(c) - t0
+}
+
+fn empty(status: u16) -> Result[std.http.Outcome, std.http.HandlerError] {
+    Ok(Reply(std.http.response(status, b"", false)?))
+}
+
+fn upload(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    s: Rig,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some((k, t0)) = asked(req, s) else {
+        return empty(400u16)
+    }
+    let p = view s.plans[k]
+    let opened = since(s.clock, t0)
+    let mut r = plan.reader()
+    let mut got = plan.tally(s.bin_ns)
+    let mut bad = 0u64
+    let mut piece: Bytes = list.with_capacity(CHUNK)
+    let mut whole = false
+    let mut end = "finished"
+    loop {
+        let now = since(s.clock, t0)
+        let awaited = latest.read(s.awaited).at
+        match plan.turn(mut r, p, now, awaited) {
+            Left(how) => {
+                end = how
+                break
+            },
+            Wait(t) => {
+                host.sleep_until(s.clock, t0 + t)
+                continue
+            },
+            Take => {},
+        }
+        if whole {
+            break
+        }
+        if list.is_empty(piece) {
+            match std.http.read(mut body, mut piece) {
+                Ok(0) => {
+                    whole = true
+                },
+                Ok(_) => {},
+                Error(_) => {
+                    end = "reset"
+                    break
+                },
+            }
+            continue
+        }
+        let n = list.len(piece)
+        bad += plan.wrong(piece, k, got.total)
+        plan.count(mut got, now, n)
+        plan.took(mut r, now, n)
+        list.clear(mut piece)
+    }
+    let ended = since(s.clock, t0)
+    for q in s.plans {
+        for step in q.steps {
+            if step.after == Some(k) {
+                latest.publish(s.awaited, arc.new(Awaited(at: Some(ended))))
+            }
+        }
+    }
+    let seen = Report(
+        opened: opened,
+        ended: ended,
+        end: end,
+        consumed: take got,
+        bad: bad,
+        ran: replace(mut r.ran, list.new()),
+    )
+    latest.publish(s.reports[k], arc.new(Note(report: Some(take seen))))
+    empty(200u16)
+}
+
+type Source: send {
+    clock: Clock,
+    plan: plan.Plan,
+    t0: u64,
+    sent: u64
+}
+
+/// The next piece of a download. The client counts what was sent, because it reads to the end.
+fn produce(mut s: Source) -> Result[Option[Bytes], ()] waits {
+    let p = view s.plan
+    let stop = option.unwrap_or(p.leave_at, p.end_at)
+    if p.hold {
+        host.sleep_until(s.clock, s.t0 + stop)
+    }
+    let n = match p.bytes {
+        Some(all) => std.order.min(all - s.sent, CHUNK),
+        None => if since(s.clock, s.t0) < stop {
+            CHUNK
+        } else {
+            0u64
+        },
+    }
+    if n == 0 {
+        return Ok(None)
+    }
+    let mut piece: Bytes = list.with_capacity(n)
+    plan.fill(mut piece, p.k, s.sent, n)
+    s.sent += n
+    Ok(Some(take piece))
+}
+
+fn download(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _body: std.http.Responder,
+    s: Rig,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let Some((k, t0)) = asked(req, s) else {
+        return empty(400u16)
+    }
+    let p = clone(s.plans[k])
+    let driver: own[send] fn(
+        take std.stream.Seed,
+        Clock,
+        Option[Dir],
+    ) waits = fn(take seed: std.stream.Seed, c: Clock, _dir: Option[Dir]) waits {
+        let from = Source(clock: c, plan: clone(p), t0: t0, sent: 0u64)
+        std.stream.produce_owned(take seed, take from, produce)
+    }
+    let bounds = std.stream.Bounds(
+        event_max: CHUNK,
+        producer_bytes: 8 * CHUNK,
+        producer_steps: 1u64 << 30u64,
+    )
+    Ok(Stream(std.stream.spec_owned(req, 200, bounds, None, take driver)?))
+}
+
+fn call(
+    req: std.http.Request,
+    _scratch: Region,
+    mut body: std.http.Responder,
+    _s: Rig,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (Some(n), Some(want)) = (captured(req), std.http.field(req, b"x-reply")) else {
+        return empty(400u16)
+    }
+    let Some(m) = number(want) else {
+        return empty(400u16)
+    }
+    let mut ask: Bytes = list.new()
+    if let Error(_) = std.http.read_body(mut body, mut ask) {
+        return empty(400u16)
+    }
+    if plan.wrong(ask, n, 0u64) != 0 {
+        return empty(422u16)
+    }
+    let mut out: Bytes = list.with_capacity(m)
+    plan.fill(mut out, n + 128, 0u64, m)
+    Ok(Reply(std.http.response(200, take out, false)?))
+}
+
+pub type Server {
+    control: runner.FrontControl,
+    owner: runner.LocalHttpFront,
+    place: Task[Result[(), std.http.ServeError]]
+}
+
+type PlaceJob: send {
+    front: runner.http_front.Front,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    config: std.http.Config,
+    rig: Rig
+}
+
+fn request_over(_s: Rig, _end: std.http.RequestEnd) waits {}
+
+fn retires(_r: ()) -> bool {
+    false
+}
+
+fn retired(take _r: ()) waits {}
+
+fn no_session(_key: u64, _r: Option[()]) -> Option[std.upgrade.Session[()]] {
+    None
+}
+
+/// Each exchange owns its handles, because a channel or a Latest has one owner.
+pub fn share(s: Rig) -> Rig {
+    let mut reports: List[Latest[Note]] = list.new()
+    for r in s.reports {
+        list.push(mut reports, latest.handle(r))
+    }
+    Rig(
+        clock: s.clock,
+        plans: clone(s.plans),
+        bin_ns: s.bin_ns,
+        reports: take reports,
+        awaited: latest.handle(s.awaited),
+    )
+}
+
+fn run_place(take j: PlaceJob) -> Result[(), std.http.ServeError] waits {
+    let PlaceJob(front: take front, clock, tasks, err, config: take config, rig: take rig) = take j
+    let mut routes: std.router.Builder[Rig] = std.router.builder()
+    let _ = std.router.add(mut routes, "POST", "/up/{n}", std.router.raw(upload))
+    let mut down = std.router.raw(download)
+    down.stream_bytes = Some(16 * CHUNK)
+    let _ = std.router.add(mut routes, "GET", "/down/{n}", take down)
+    let _ = std.router.add(mut routes, "POST", "/call/{n}", std.router.raw(call))
+    let table = result.unwrap(std.router.build(take routes))
+    std.http.serve_connection_ingress(
+        runner.http_front.ingress(take front),
+        clock,
+        tasks,
+        err,
+        take config,
+        take table,
+        65536u64,
+        fn() -> std.http.ConnectionPlan[Rig, ()] {
+            std.http.ConnectionPlan(state: share(rig), retire: None)
+        },
+        request_over,
+        retires,
+        retired,
+        no_session,
+        None,
+    )
+}
+
+/// The production Front with its own flow control limits. Only its stream count and the
+/// deadlines that a paused reader would pass are raised.
+pub fn start(
+    tasks: Tasks,
+    c: Clock,
+    err: Stderr,
+    take rig: Rig,
+    streams: u64,
+) -> Result[Server, String] waits {
+    let mut config = std.http.defaults()
+    config.sockets_max = streams
+    config.http_max = streams
+    config.conns_max = streams
+    config.ip_sockets_max = streams
+    config.body_max = 1u64 << 50u64
+    config.body_ms = FOREVER_MS
+    config.handler_ms = FOREVER_MS
+    config.write_ms = FOREVER_MS
+    config.idle_ms = FOREVER_MS
+    config.heartbeat_ms = FOREVER_MS
+    config.streams_max = streams
+    let funding = runner.FrontFunding(
+        frame_limit: 16384u64,
+        row_bytes: 16356u64,
+        group_bytes: 67108864u64,
+        reader_bytes: 262144u64,
+        writer_bytes: 131072u64,
+        service_bytes: 262144u64,
+        wide_bytes: 0u64,
+    )
+    let (
+        take control,
+        take front,
+        take owner,
+    ) = runner.local_edge_front(tasks, c, config, funding) ?=> |_| "Runner's Front did not start"
+    let place = task.spawn(
+        tasks,
+        bytes 268435456,
+        PlaceJob(
+            front: take front,
+            clock: c,
+            tasks: tasks,
+            err: err,
+            config: take config,
+            rig: take rig,
+        ),
+        run_place,
+    )
+    Ok(Server(control: take control, owner: take owner, place: take place))
+}

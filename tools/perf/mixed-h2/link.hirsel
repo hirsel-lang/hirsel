@@ -1,0 +1,192 @@
+// A path with a rate and a delay between two sockets of the simulated network, below HTTP/2.
+// Bytes leave one after another at the rate and arrive half a round trip later. On the way
+// down, WINDOW_UPDATE frames can be held longer. Other frames pass them, whole.
+
+const PIECE: u64 = 1400
+
+/// Bytes accepted ahead of the slowest hop, as a send queue there would take them.
+const QUEUE: u64 = 65536
+
+pub type Way: send {
+    from: ReadHalf,
+    to: WriteHalf,
+    clock: Clock,
+    tasks: Tasks,
+    bps: u64,
+    delay_ns: u64,
+    credit_ns: u64
+}
+
+type Piece: send {
+    at: u64,
+    credit: bool,
+    /// Whether a frame may start after these bytes.
+    whole: bool,
+    data: Bytes
+}
+
+type Landing: send {
+    to: WriteHalf,
+    clock: Clock,
+    pieces: Receiver[Piece]
+}
+
+fn deliver(mut w: WriteHalf, take p: Piece) -> bool waits {
+    match std.net.send_all(mut w, p.data, b"", Never) {
+        Ok(_) => true,
+        Error(_) => false,
+    }
+}
+
+fn land(take l: Landing) waits {
+    let Landing(to: take to, clock: c, pieces: take pieces) = take l
+    let mut w = take to
+    let mut main: Deque[Piece] = deque.new()
+    let mut held: Deque[Piece] = deque.new()
+    let mut between = true
+    let mut open = true
+    loop {
+        while let Ok(take p) = channel.try_receive(pieces) {
+            if p.credit {
+                deque.push_back(mut held, take p)
+            } else {
+                deque.push_back(mut main, take p)
+            }
+        }
+        let now = host.mono_ns(c)
+        let next_main = match deque.front(main) {
+            Some(p) => p.at,
+            None => 0xffffffffffffffffu64,
+        }
+        let next_held = match deque.front(held) {
+            Some(p) if between => p.at,
+            _ => 0xffffffffffffffffu64,
+        }
+        if next_held <= now {
+            if let Some(take p) = deque.pop_front(mut held) {
+                if !deliver(mut w, take p) {
+                    return
+                }
+            }
+            continue
+        }
+        if next_main <= now {
+            if let Some(take p) = deque.pop_front(mut main) {
+                between = p.whole
+                if !deliver(mut w, take p) {
+                    return
+                }
+            }
+            continue
+        }
+        let soon = std.order.min(next_main, next_held)
+        if !open {
+            if soon == 0xffffffffffffffff {
+                return
+            }
+            host.sleep_until(c, soon)
+            continue
+        }
+        let until: Until = if soon == 0xffffffffffffffff {
+            Never
+        } else {
+            At(c, soon)
+        }
+        match channel.receive_until(pieces, until) {
+            Ok(take p) => if p.credit {
+                deque.push_back(mut held, take p)
+            } else {
+                deque.push_back(mut main, take p)
+            },
+            Error(Closed) => {
+                open = false
+            },
+            Error(_) => {},
+        }
+    }
+}
+
+/// Carries one direction until either end closes.
+pub fn carry(take way: Way) waits {
+    let Way(from: take from, to: take to, clock: c, tasks, bps, delay_ns, credit_ns) = take way
+    let mut r = take from
+    let (out, pieces): (Sender[Piece], Receiver[Piece]) = channel.new(65536)
+    let landing = task.spawn(
+        tasks,
+        bytes 67108864,
+        Landing(to: take to, clock: c, pieces: take pieces),
+        land,
+    )
+    let mut buf: Bytes = list.with_capacity(PIECE)
+    let mut head: Bytes = list.new()
+    let mut left = 0u64
+    let mut free = host.mono_ns(c)
+    let mut open = true
+    while open {
+        let room = QUEUE * 8000000000 / bps
+        let now = host.mono_ns(c)
+        if free > now + room {
+            host.sleep_until(c, free - room)
+        }
+        list.clear(mut buf)
+        match host.recv_bounded(mut r, mut buf, PIECE, Never) {
+            Ok(n) if n > 0 => {
+                free = std.order.max(free, host.mono_ns(c)) + n * 8000000000 / bps
+            },
+            _ => break,
+        }
+        let at = free + delay_ns
+        if credit_ns == 0 {
+            let whole = Piece(at: at, credit: false, whole: true, data: clone(buf))
+            open = result.is_ok(channel.send(out, take whole))
+            continue
+        }
+        let mut i = 0u64
+        while open && i < list.len(buf) {
+            if left == 0 {
+                let need = if list.len(head) >= 4 && head[3] == h2.frame.WINDOW_UPDATE {
+                    13u64
+                } else {
+                    9u64
+                }
+                let n = std.order.min(need - list.len(head), list.len(buf) - i)
+                list.append(mut head, list.slice(buf, i, i + n))
+                i += n
+                if list.len(head) < 9 {
+                    continue
+                }
+                if head[3] == h2.frame.WINDOW_UPDATE {
+                    if list.len(head) == 13 {
+                        let credit = replace(mut head, list.new())
+                        open = result
+                            .is_ok(channel.send(
+                            out,
+                            Piece(at: at + credit_ns, credit: true, whole: true, data: take credit),
+                        ))
+                    }
+                    continue
+                }
+                left = int.widen(h2.frame.read_header(head, 0).length)
+                let start = replace(mut head, list.new())
+                open = result
+                    .is_ok(channel.send(
+                    out,
+                    Piece(at: at, credit: false, whole: left == 0, data: take start),
+                ))
+                continue
+            }
+            let n = std.order.min(left, list.len(buf) - i)
+            left -= n
+            let mut some: Bytes = list.with_capacity(n)
+            list.append(mut some, list.slice(buf, i, i + n))
+            i += n
+            open = result
+                .is_ok(channel.send(
+                out,
+                Piece(at: at, credit: false, whole: left == 0, data: take some),
+            ))
+        }
+    }
+    drop(take out)
+    let _ = task.join(take landing)
+}

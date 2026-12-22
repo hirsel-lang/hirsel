@@ -1,0 +1,753 @@
+// The client: one task owns the h2 engine, sends what is due, reads downloads at the pace
+// their readers follow and records both sides of what it did.
+
+const FRAME: u64 = 16384
+
+const TURN_BYTES: u64 = 65536
+
+const NEVER: u64 = 0xffffffffffffffff
+
+pub type Job {
+    clock: Clock,
+    tasks: Tasks,
+    plans: List[plan.Plan],
+    calls: Option[mixed.scenario.Calls],
+    bin_ns: u64,
+    give_up: u64,
+    stream_window: u64,
+    connection_window: u64
+}
+
+/// What the client saw of one stream. An upload's receiving side is the server's to report.
+pub type Side: send {
+    plan: plan.Plan,
+    id: Option[u32],
+    opened: u64,
+    ended: Option[u64],
+    end: String,
+    sent: plan.Tally,
+    sending: bool,
+    window: i64,
+    stalled: Option[(u64, bool)],
+    stream_ns: u64,
+    connection_ns: u64,
+    reader: plan.Reader,
+    got: plan.Tally,
+    dropped: u64,
+    bad: u64,
+    leaving: bool,
+    pieces: Deque[Bytes]
+}
+
+pub type Asked: send {
+    due: u64,
+    sent: Option[u64],
+    done: Option[u64],
+    outcome: String,
+    id: Option[u32],
+    got: u64,
+    bad: u64
+}
+
+pub type Seen: send {
+    sides: List[Side],
+    calls: List[Asked],
+    /// The time each action took effect at the client.
+    ran: List[(u64, u64)],
+    updates: u64,
+    update_bytes: u64,
+    stream_window: u64,
+    connection_window: u64,
+    max_streams: Option[u64],
+    zero: u64,
+    end: u64
+}
+
+/// Follows the frames the server sends, to count credit as it arrives.
+type Scan: send {
+    head: Bytes,
+    left: u64
+}
+
+type Client {
+    j: Job,
+    c: h2.engine.Connection,
+    pool: h2.engine.StreamPool,
+    scratch: h2.engine.Scratch,
+    out: Bytes,
+    scan: Scan,
+    wire: Sender[Bytes],
+    writing: bool,
+    window: i64,
+    zero: Option[u64],
+    settled: (bool, bool),
+    refused: Option[u32],
+    seen: Seen,
+    turn: u64,
+    next_call: u64
+}
+
+fn pump(take from: (ReadHalf, Sender[Bytes])) waits {
+    let (take reader, to) = take from
+    let mut r = take reader
+    loop {
+        let mut buf: Bytes = list.with_capacity(65536)
+        match host.recv_bounded(mut r, mut buf, 65536, Never) {
+            Ok(n) if n > 0 => {},
+            _ => return,
+        }
+        if let Error(_) = channel.send(to, take buf) {
+            return
+        }
+    }
+}
+
+/// Writes one buffer at a time, and says so with an empty chunk, so that a slow path never
+/// holds the client's own schedule.
+fn write(take from: (WriteHalf, Receiver[Bytes], Sender[Bytes])) waits {
+    let (take writer, take buffers, done) = take from
+    let mut w = take writer
+    while let Ok(take b) = channel.receive(buffers) {
+        if let Error(_) = std.net.send_all(mut w, b, b"", Never) {
+            return
+        }
+        if let Error(_) = channel.send(done, list.new()) {
+            return
+        }
+    }
+}
+
+fn field(mut f: h2.hpack.Fields, name: Bytes, value: Bytes) {
+    h2.hpack.push(mut f, name, value, false)
+}
+
+fn head(method: Bytes, path: String, extra: Option[(Bytes, u64)]) -> h2.hpack.Fields {
+    let mut f = result.unwrap(h2.hpack.fields(512, 8))
+    field(mut f, b":method", method)
+    field(mut f, b":scheme", b"http")
+    field(mut f, b":authority", b"localhost")
+    field(mut f, b":path", string.as_bytes(path))
+    if let Some((name, value)) = extra {
+        field(mut f, name, string.as_bytes("\(value)"))
+    }
+    f
+}
+
+fn u32_at(b: Bytes, at: u64) -> u64 {
+    let mut n = 0u64
+    for i in at .. at + 4 {
+        n = (n << 8) | int.widen(b[i])
+    }
+    n
+}
+
+fn credited(mut k: Client, stream: u64, n: u64) {
+    if option.is_some(k.zero) {
+        k.seen.updates += 1
+        k.seen.update_bytes += n
+    } else if stream == 0 {
+        k.seen.connection_window += n
+    }
+    let more: i64 = int.narrow(n)
+    if stream == 0 {
+        k.window += more
+        return
+    }
+    for i in 0u64 .. list.len(k.seen.sides) {
+        if let Some(id) = k.seen.sides[i].id {
+            if int.widen(id) == stream {
+                k.seen.sides[i].window += more
+            }
+        }
+    }
+}
+
+fn follow(mut k: Client, b: Bytes) {
+    let mut i = 0u64
+    while i < list.len(b) {
+        if k.scan.left > 0 {
+            let n = std.order.min(k.scan.left, list.len(b) - i)
+            k.scan.left -= n
+            i += n
+            continue
+        }
+        let have = list.len(k.scan.head)
+        let need = if have >= 4 && k.scan.head[3] == h2.frame.WINDOW_UPDATE {
+            13u64
+        } else {
+            9u64
+        }
+        let n = std.order.min(need - have, list.len(b) - i)
+        list.append(mut k.scan.head, list.slice(b, i, i + n))
+        i += n
+        let len = list.len(k.scan.head)
+        if len < 9 {
+            continue
+        }
+        if k.scan.head[3] == h2.frame.WINDOW_UPDATE {
+            if len == 13 {
+                let stream = u32_at(k.scan.head, 5) & 0x7fffffff
+                let more = u32_at(k.scan.head, 9) & 0x7fffffff
+                credited(mut k, stream, more)
+                list.clear(mut k.scan.head)
+            }
+            continue
+        }
+        k.scan.left = int.widen(h2.frame.read_header(k.scan.head, 0).length)
+        list.clear(mut k.scan.head)
+    }
+}
+
+fn side_of(k: Client, id: u32) -> Option[u64] {
+    for i in 0u64 .. list.len(k.seen.sides) {
+        if k.seen.sides[i].id == Some(id) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn call_of(k: Client, id: u32) -> Option[u64] {
+    let mut i = k.next_call
+    while i > 0 {
+        i -= 1
+        if k.seen.calls[i].id == Some(id) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+/// The server's side of a stream is over: `clean` unless it was reset.
+fn over(mut k: Client, id: u32, now: u64, clean: bool) {
+    if let Some(i) = side_of(k, id) {
+        k.seen.sides[i].sending = false
+        if option.is_none(k.seen.sides[i].ended) && !k.seen.sides[i].plan.upload {
+            k.seen.sides[i].end = if k.seen.sides[i].leaving {
+                "closed"
+            } else if clean {
+                "finished"
+            } else {
+                "reset"
+            }
+            if k.seen.sides[i].leaving || !clean || deque.is_empty(k.seen.sides[i].pieces) {
+                k.seen.sides[i].ended = Some(now)
+            }
+        } else if k.seen.sides[i].plan.upload && option.is_none(k.seen.sides[i].ended) {
+            k.seen.sides[i].ended = Some(now)
+        }
+        return
+    }
+    if let Some(i) = call_of(k, id) {
+        if k.seen.calls[i].outcome != "" {
+            return
+        }
+        let want = match k.j.calls {
+            Some(c) => c.reply_bytes,
+            None => 0u64,
+        }
+        if !clean {
+            k.seen.calls[i].outcome = "reset"
+        } else if k.seen.calls[i].bad != 0 || k.seen.calls[i].got != want {
+            k.seen.calls[i].outcome = "mismatch"
+        } else {
+            k.seen.calls[i].outcome = "ok"
+            k.seen.calls[i].done = Some(now)
+        }
+    }
+}
+
+fn accepted(s: h2.engine.Scratch) -> bool {
+    let fields = h2.engine.scratch_fields(s)
+    match h2.hpack.find(fields, b":status") {
+        Some(i) => h2.hpack.value(fields, i) == b"200",
+        None => false,
+    }
+}
+
+fn arrived(mut k: Client, b: Bytes) -> Result[(), String] {
+    if list.is_empty(b) {
+        k.writing = false
+        h2.engine.drained(mut k.c)
+        return Ok(())
+    }
+    follow(mut k, b)
+    let mut at = 0u64
+    loop {
+        let now = match k.zero {
+            Some(t0) => host.mono_ns(k.j.clock) - t0,
+            None => 0u64,
+        }
+        let ev = h2.engine.receive(mut k.c, mut k.pool, b, mut at, mut k.scratch, mut k.out)
+            ?=> |_| "the server broke HTTP/2"
+        match ev {
+            NeedMore => break,
+            PeerSettings => {
+                k.settled.0 = true
+            },
+            SettingsAcked => {
+                k.settled.1 = true
+            },
+            Data(stream, lo, hi, end_stream) => {
+                let piece = list.slice(b, lo, hi)
+                let n = hi - lo
+                let mut read = true
+                if k.refused == Some(stream) {
+                    let what = string.lossy_utf8(piece)
+                    return Error("Runner refused stream \(stream): \(what)")
+                }
+                if let Some(i) = side_of(k, stream) {
+                    if n > 0 && !k.seen.sides[i].plan.upload && !k.seen.sides[i].leaving {
+                        deque.push_back(mut k.seen.sides[i].pieces, clone(piece))
+                        read = false
+                    } else if k.seen.sides[i].leaving {
+                        k.seen.sides[i].dropped += n
+                    }
+                } else if let Some(i) = call_of(k, stream) {
+                    k.seen.calls[i].bad += plan.wrong(piece, i + 128, k.seen.calls[i].got)
+                    k.seen.calls[i].got += n
+                }
+                if read && n > 0 {
+                    h2.engine.consumed(mut k.c, mut k.pool, stream, n)
+                }
+                if end_stream {
+                    over(mut k, stream, now, true)
+                }
+            },
+            Head(stream, end_stream) => {
+                if option.is_some(side_of(k, stream)) && !accepted(k.scratch) {
+                    if end_stream {
+                        return Error("Runner refused stream \(stream)")
+                    }
+                    k.refused = Some(stream)
+                }
+                if end_stream {
+                    over(mut k, stream, now, true)
+                }
+            },
+            Trailers(stream) => over(mut k, stream, now, true),
+            PeerReset(stream, code) => over(mut k, stream, now, code == NoError),
+            StreamError(stream, ..) => over(mut k, stream, now, false),
+            GoAway(..) => return Error("the server closed the connection"),
+            _ => {},
+        }
+    }
+    h2.engine.tick(mut k.c)
+    Ok(())
+}
+
+fn open(mut k: Client, f: h2.hpack.Fields, ends: bool) -> Result[Option[u32], String] {
+    match h2.engine.open(mut k.c, mut k.pool, f, ends, mut k.scratch, mut k.out) {
+        Ok(id) => Ok(Some(id)),
+        Error(StreamLimit) => Ok(None),
+        Error(_) => Error("a stream did not open"),
+    }
+}
+
+/// Runs what is due on stream `i` and returns when it next needs a turn.
+fn step(mut k: Client, i: u64, now: u64) -> Result[u64, String] {
+    let zero = option.unwrap_or(k.zero, 0u64)
+    let p = clone(k.seen.sides[i].plan)
+    if option.is_none(k.seen.sides[i].id) {
+        if now < p.open_at {
+            return Ok(p.open_at)
+        }
+        let (method, path): (Bytes, String) = if p.upload {
+            (b"POST", "/up/\(p.k)")
+        } else {
+            (b"GET", "/down/\(p.k)")
+        }
+        let id = open(mut k, head(method, path, Some((b"x-zero", zero))), !p.upload)?
+        if option.is_none(id) {
+            return Ok(now + 1000000)
+        }
+        let window: i64 = int.narrow(k.seen.stream_window)
+        k.seen.sides[i].id = id
+        k.seen.sides[i].opened = now
+        k.seen.sides[i].sending = p.upload
+        k.seen.sides[i].window = window
+        list.push(mut k.seen.ran, (p.action, now))
+    }
+    if p.upload {
+        return send(mut k, i, now)
+    }
+    if option.is_some(k.seen.sides[i].ended) {
+        return Ok(NEVER)
+    }
+    loop {
+        match plan.turn(mut k.seen.sides[i].reader, p, now, None) {
+            Wait(t) => return Ok(t),
+            Left(how) => {
+                if how == "stopped" {
+                    k.seen.sides[i].ended = Some(now)
+                    k.seen.sides[i].end = how
+                    if let Some(id) = k.seen.sides[i].id {
+                        let _ = h2.engine.reset(mut k.c, mut k.pool, id, Cancel, mut k.out)
+                    }
+                    return Ok(NEVER)
+                }
+                list.push(mut k.seen.ran, (p.steps[k.seen.sides[i].reader.step - 1].action, now))
+                k.seen.sides[i].leaving = true
+                while let Some(take b) = deque.pop_front(mut k.seen.sides[i].pieces) {
+                    k.seen.sides[i].dropped += list.len(b)
+                    if let Some(id) = k.seen.sides[i].id {
+                        h2.engine.consumed(mut k.c, mut k.pool, id, list.len(b))
+                    }
+                }
+                if k.seen.sides[i].end != "" {
+                    k.seen.sides[i].end = "closed"
+                    k.seen.sides[i].ended = Some(now)
+                }
+                return Ok(NEVER)
+            },
+            Take => {},
+        }
+        if k.seen.sides[i].leaving {
+            return Ok(NEVER)
+        }
+        let Some(take b) = deque.pop_front(mut k.seen.sides[i].pieces) else {
+            if k.seen.sides[i].end != "" {
+                k.seen.sides[i].ended = Some(now)
+            }
+            return Ok(plan.wakes(k.seen.sides[i].reader, p))
+        }
+        let n = list.len(b)
+        k.seen.sides[i].bad += plan.wrong(b, p.k, k.seen.sides[i].got.total)
+        plan.count(mut k.seen.sides[i].got, now, n)
+        plan.took(mut k.seen.sides[i].reader, now, n)
+        if let Some(id) = k.seen.sides[i].id {
+            h2.engine.consumed(mut k.c, mut k.pool, id, n)
+        }
+    }
+}
+
+fn stall(mut s: Side, now: u64, why: Option[bool]) {
+    if let Some((from, connection)) = s.stalled {
+        if why == Some(connection) {
+            return
+        }
+        if connection {
+            s.connection_ns += now - from
+        } else {
+            s.stream_ns += now - from
+        }
+    }
+    s.stalled = match why {
+        Some(connection) => Some((now, connection)),
+        None => None,
+    }
+}
+
+/// Sends one frame of upload `i`, or ends it. Returns when it has more to do without credit.
+fn send(mut k: Client, i: u64, now: u64) -> Result[u64, String] {
+    let window = k.window
+    let (true, Some(id)) = (k.seen.sides[i].sending, k.seen.sides[i].id) else {
+        return Ok(NEVER)
+    }
+    let p = clone(k.seen.sides[i].plan)
+    let stop = option.unwrap_or(p.leave_at, p.end_at)
+    if now >= stop && p.leave_resets {
+        let _ = h2.engine.reset(mut k.c, mut k.pool, id, Cancel, mut k.out)
+        k.seen.sides[i].sending = false
+        k.seen.sides[i].ended = Some(now)
+        stall(mut k.seen.sides[i], now, None)
+        list.push(mut k.seen.ran, (p.steps[list.len(p.steps) - 1].action, now))
+        return Ok(NEVER)
+    }
+    if p.hold && now < stop {
+        return Ok(stop)
+    }
+    let left = match p.bytes {
+        Some(n) => n - k.seen.sides[i].sent.total,
+        None => if now < stop {
+            FRAME
+        } else {
+            0u64
+        },
+    }
+    if left > 0 && (k.seen.sides[i].window <= 0 || window <= 0) {
+        let by_connection = k.seen.sides[i].window > 0
+        stall(mut k.seen.sides[i], now, Some(by_connection))
+        return Ok(
+            if option.is_none(p.bytes) {
+                stop
+            } else {
+                NEVER
+            },
+        )
+    }
+    stall(mut k.seen.sides[i], now, None)
+    if left > 0 && list.len(k.out) >= TURN_BYTES {
+        return Ok(
+            if option.is_none(p.bytes) {
+                stop
+            } else {
+                NEVER
+            },
+        )
+    }
+    let n = std.order.min(left, FRAME)
+    let mut piece: Bytes = list.with_capacity(n)
+    plan.fill(mut piece, p.k, k.seen.sides[i].sent.total, n)
+    let last = n == left && (option.is_some(p.bytes) || left == 0)
+    let took = h2.engine.send_data(
+        mut k.c,
+        mut k.pool,
+        id,
+        piece,
+        0u64,
+        n,
+        last,
+        FRAME + h2.frame.HEADER_LEN,
+        mut k.out,
+    )
+        ?=> |_| "\(p.name) did not send"
+    let less: i64 = int.narrow(took)
+    k.seen.sides[i].window -= less
+    k.window -= less
+    plan.count(mut k.seen.sides[i].sent, now, took)
+    if last && took == n {
+        k.seen.sides[i].sending = false
+        if now >= stop && option.is_some(p.leave_at) {
+            for q in p.steps {
+                if q.verb == "close" {
+                    list.push(mut k.seen.ran, (q.action, now))
+                }
+            }
+        }
+        return Ok(NEVER)
+    }
+    Ok(now)
+}
+
+fn call(mut k: Client, now: u64) -> Result[u64, String] {
+    let Some(c) = clone(k.j.calls) else {
+        return Ok(NEVER)
+    }
+    let mut soon = NEVER
+    let timeout = c.timeout_ms * 1000000
+    for i in 0u64 .. list.len(k.seen.calls) {
+        let due = k.seen.calls[i].due
+        if due > now {
+            soon = std.order.min(soon, due)
+            break
+        }
+        if k.seen.calls[i].outcome != "" {
+            continue
+        }
+        if now >= due + timeout {
+            k.seen.calls[i].outcome = if option.is_some(k.seen.calls[i].id) {
+                "timeout"
+            } else {
+                "missed"
+            }
+            if let Some(id) = k.seen.calls[i].id {
+                let _ = h2.engine.reset(mut k.c, mut k.pool, id, Cancel, mut k.out)
+            }
+            continue
+        }
+        soon = std.order.min(soon, due + timeout)
+        if option.is_some(k.seen.calls[i].id) {
+            continue
+        }
+        let want: i64 = int.narrow(c.request_bytes)
+        if k.window < want {
+            continue
+        }
+        let extra = Some((b"x-reply", c.reply_bytes))
+        let id = open(mut k, head(b"POST", "/call/\(i)", extra), false)?
+        let Some(stream) = id else {
+            continue
+        }
+        let mut ask: Bytes = list.with_capacity(c.request_bytes)
+        plan.fill(mut ask, i, 0u64, c.request_bytes)
+        let took = h2.engine.send_data(
+            mut k.c,
+            mut k.pool,
+            stream,
+            ask,
+            0u64,
+            c.request_bytes,
+            true,
+            FRAME + h2.frame.HEADER_LEN,
+            mut k.out,
+        )
+            ?=> |_| "call \(i) did not send"
+        if took != c.request_bytes {
+            return Error("call \(i) was sent in part")
+        }
+        k.window -= want
+        k.seen.calls[i].id = id
+        k.seen.calls[i].sent = Some(now)
+        k.next_call = std.order.max(k.next_call, i + 1)
+    }
+    Ok(soon)
+}
+
+fn finished(k: Client) -> bool {
+    for s in k.seen.sides {
+        if option.is_none(s.ended) {
+            return false
+        }
+    }
+    for a in k.seen.calls {
+        if a.outcome == "" {
+            return false
+        }
+    }
+    true
+}
+
+fn flush(mut k: Client) -> Result[(), String] waits {
+    if k.writing || list.is_empty(k.out) {
+        return Ok(())
+    }
+    let full = replace(mut k.out, list.with_capacity(2 * TURN_BYTES))
+    channel.send(k.wire, take full) ?=> |_| "the connection broke while sending"
+    k.writing = true
+    Ok(())
+}
+
+pub fn run(take j: Job, take from: ReadHalf, take to: WriteHalf) -> Result[Seen, String] waits {
+    let mut limits = h2.limits()
+    limits.tuning.initial_window_size = j.stream_window
+    limits.tuning.connection_window = j.connection_window
+    limits.tuning.local_streams_max = 256
+    limits.max_concurrent_streams = 1
+    let pool = h2.engine.connection_pool(limits) ?=> |_| "no room for the client's streams"
+    let scratch = h2.engine.scratch(limits) ?=> |_| "no room for the client"
+    let c = h2.engine.new(Client, limits, pool) ?=> |_| "the client's limits are refused"
+    let mut sides: List[Side] = list.new()
+    for p in j.plans {
+        list.push(
+            mut sides,
+            Side(
+                plan: clone(p),
+                id: None,
+                opened: 0u64,
+                ended: None,
+                end: "",
+                sent: plan.tally(j.bin_ns),
+                sending: false,
+                window: 0i64,
+                stalled: None,
+                stream_ns: 0u64,
+                connection_ns: 0u64,
+                reader: plan.reader(),
+                got: plan.tally(j.bin_ns),
+                dropped: 0u64,
+                bad: 0u64,
+                leaving: false,
+                pieces: deque.new(),
+            ),
+        )
+    }
+    let mut asks: List[Asked] = list.new()
+    if let Some(a) = j.calls {
+        let mut due = a.from_ms * 1000000
+        while due < a.to_ms * 1000000 {
+            list.push(
+                mut asks,
+                Asked(
+                    due: due,
+                    sent: None,
+                    done: None,
+                    outcome: "",
+                    id: None,
+                    got: 0u64,
+                    bad: 0u64,
+                ),
+            )
+            due += a.period_us * 1000
+        }
+    }
+    let clock = j.clock
+    let give_up = j.give_up
+    let (wire, arriving): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
+    let (buffers, to_write): (Sender[Bytes], Receiver[Bytes]) = channel.new(1)
+    let written = channel.sender(wire)
+    let writing = task.spawn(j.tasks, bytes 16777216, (take to, take to_write, take written), write)
+    let reading = task.spawn(j.tasks, bytes 16777216, (take from, take wire), pump)
+    let mut k = Client(
+        j: take j,
+        c: take c,
+        pool: take pool,
+        scratch: take scratch,
+        out: list.new(),
+        scan: Scan(head: list.new(), left: 0u64),
+        wire: take buffers,
+        writing: false,
+        window: 65535i64,
+        zero: None,
+        settled: (false, false),
+        refused: None,
+        seen: Seen(
+            sides: take sides,
+            calls: take asks,
+            ran: list.new(),
+            updates: 0u64,
+            update_bytes: 0u64,
+            stream_window: 0u64,
+            connection_window: 65535u64,
+            max_streams: None,
+            zero: 0u64,
+            end: 0u64,
+        ),
+        turn: 0u64,
+        next_call: 0u64,
+    )
+    h2.engine.start(mut k.c, mut k.out)
+    flush(mut k)?
+    while !k.settled.0 || !k.settled.1 {
+        let b = channel.receive(arriving) ?=> |_| "the server left during the handshake"
+        arrived(mut k, b)?
+        flush(mut k)?
+    }
+    let peer = h2.engine.peer_settings(k.c)
+    k.seen.stream_window = int.widen(peer.initial_window_size)
+    k.seen.max_streams = match peer.max_concurrent_streams {
+        Some(n) => Some(int.widen(n)),
+        None => None,
+    }
+    let zero = host.mono_ns(clock)
+    k.zero = Some(zero)
+    k.seen.zero = zero
+    loop {
+        while let Ok(take b) = channel.try_receive(arriving) {
+            arrived(mut k, b)?
+        }
+        let now = host.mono_ns(clock) - zero
+        if now > give_up {
+            return Error("the traffic had not ended \(now / 1000000) ms after it began")
+        }
+        let mut soon = call(mut k, now)?
+        let n = list.len(k.seen.sides)
+        for i in 0u64 .. n {
+            soon = std.order.min(soon, step(mut k, (k.turn + i) % n, now)?)
+        }
+        k.turn = (k.turn + 1) % n
+        let more = h2.engine.write_credit(mut k.c, mut k.pool, 4096, mut k.out)
+        flush(mut k)?
+        if finished(k) {
+            k.seen.end = host.mono_ns(clock) - zero
+            break
+        }
+        if soon <= now || more {
+            continue
+        }
+        let until: Until = At(clock, zero + std.order.min(soon, give_up + 1000000))
+        match channel.receive_until(arriving, until) {
+            Ok(take b) => arrived(mut k, b)?,
+            Error(Closed) => return Error("the server closed the connection"),
+            Error(_) => {},
+        }
+    }
+    let mut pumping = take reading
+    task.cancel(mut pumping)
+    let _ = task.join(take pumping)
+    let mut sending = take writing
+    task.cancel(mut sending)
+    let _ = task.join(take sending)
+    let Client(seen: take seen, ..) = take k
+    Ok(take seen)
+}

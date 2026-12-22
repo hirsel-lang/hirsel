@@ -1,0 +1,579 @@
+// Runs one case of the mixed workload through Runner's HTTP/2 Front. README.md says how.
+
+const FAILED: u8 = 1u8
+
+const USAGE: u8 = 2u8
+
+const NOT_HERE: u8 = 3u8
+
+const FILE_MAX: u64 = 16777216
+
+/// What Runner lets one connection send before it reads.
+const RUNNER_WINDOW: u64 = 262144
+
+const DEFAULT_STREAM: u64 = 65535
+
+const STREAMS: u64 = 256
+
+const START_NS: u64 = 1000000
+
+type Wants {
+    scenario: String,
+    case: String,
+    trace: String,
+    server: String,
+    medium: String,
+    revision: String
+}
+
+type Fault = Failed(String) | NotHere(String)
+
+fn failed(take why: String) -> Fault {
+    Failed(take why)
+}
+
+fn wants(argv: Args) -> Result[Wants, String] {
+    let mut w = Wants(
+        scenario: "",
+        case: "",
+        trace: "",
+        server: "127.0.0.1",
+        medium: "loopback",
+        revision: "",
+    )
+    let mut i = 0u64
+    while i < args.len(argv) {
+        let (Some(name), Some(text)) = (args.get(argv, i), args.get(argv, i + 1)) else {
+            return Error("every argument needs a value")
+        }
+        let value = string.from(text)
+        match name {
+            "--scenario" => {
+                w.scenario = value
+            },
+            "--case" => {
+                w.case = value
+            },
+            "--trace" => {
+                w.trace = value
+            },
+            "--server-address" => {
+                w.server = value
+            },
+            "--medium" => {
+                w.medium = value
+            },
+            "--revision" => {
+                w.revision = value
+            },
+            _ => return Error("unknown argument \(name)"),
+        }
+        i += 2
+    }
+    if w.scenario == "" || w.case == "" || w.trace == "" || w.revision == "" {
+        return Error("--scenario, --case, --trace and --revision are required")
+    }
+    Ok(w)
+}
+
+fn below(path: String) -> Result[String, String] {
+    match string.strip_prefix(path, "/") {
+        Some(rest) => Ok(string.from(rest)),
+        None => Error("\(path) is not an absolute path"),
+    }
+}
+
+/// The two ends of the client's connection, and what the simulated path needs kept alive.
+type Path {
+    clock: Clock,
+    from: ReadHalf,
+    to: WriteHalf,
+    server: serve.Server,
+    peer: String,
+    jobs: List[Task[()]]
+}
+
+fn options() -> TcpOptions {
+    TcpOptions(
+        nodelay: true,
+        quick_ack: false,
+        keepalive: None,
+        user_timeout_ms: 0u32,
+        notsent_lowat: 16384u32,
+        recv_bytes: 0u32,
+        send_bytes: 0u32,
+        busy_poll_us: 0u32,
+        stamps: None,
+    )
+}
+
+/// Connects to `at` and hands the accepted end to the Front.
+fn join(
+    n: Net,
+    c: Clock,
+    at: Addr,
+    server: serve.Server,
+) -> Result[(ReadHalf, WriteHalf, String), String] waits {
+    let (
+        take listening,
+        bound,
+    ) = host.listen_with(n, at, 1u16, options()) ?=> |_| "the server cannot listen"
+    let mut listener = take listening
+    let near = host.connect(n, bound, Never) ?=> |_| "the client cannot connect"
+    let (take far, peer) = host.accept(mut listener, Never) ?=> |_| "the server cannot accept"
+    let (take reader, take writer) = net.split(take far)
+    let handed = runner.hand_front_h2_client(
+        server.control,
+        take reader,
+        take writer,
+        peer,
+        host.mono_ns(c),
+        None,
+        None,
+        None,
+    )
+    if !handed {
+        return Error("the Front refused the connection")
+    }
+    let (take from, take to) = net.split(take near)
+    let mut name = string.new()
+    std.net.push_ip(mut name, peer.ip)
+    Ok((take from, take to, "\(name):\((int.widen(peer.port): u64))"))
+}
+
+fn real(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    take rig: serve.Rig,
+    host_name: String,
+) -> Result[Path, String] waits {
+    let at = std.net.parse_addr("\(host_name):0") ?=> |_| "\(host_name) is not an address"
+    let server = serve.start(tasks, c, err, take rig, STREAMS)?
+    let (take from, take to, peer) = join(n, c, at, server)?
+    Ok(Path(
+        clock: c,
+        from: take from,
+        to: take to,
+        server: take server,
+        peer: peer,
+        jobs: list.new(),
+    ))
+}
+
+type Simulated: send {
+    port: Served[NetOp],
+    clock: Clock,
+    plan: std.sim.world.Plan,
+    tasks: Tasks,
+    link: Net
+}
+
+fn simulate(take s: Simulated) waits {
+    let Simulated(port: take port, clock, plan: take initial, tasks, link) = take s
+    let mut p = take initial
+    let mut network = std
+        .sim
+        .net
+        .new(std.sim.net.Config(queue_bytes: 65536u64, fragment_bytes: 16384u64, latency_ns: 0u64))
+    std.sim.net.set_source(mut network, std.net.LOCALHOST_V4)
+    let _ = std.sim.net.serve(tasks, link, network, mut p, clock, take port)
+}
+
+type World {
+    clock: Clock,
+    net: Net,
+    jobs: List[Task[()]]
+}
+
+fn world(tasks: Tasks) -> World {
+    let (take initial, clock) = std.sim.world.new(1u64, START_NS, 1700000000000u64)
+    let mut w = take initial
+    let p = std.sim.world.detach(mut w)
+    let mut jobs: List[Task[()]] = list.new()
+    list.push(
+        mut jobs,
+        task.spawn(tasks, bytes 1048576, take w, std.sim.world.drive_until_cancelled),
+    )
+    let (n, take port) = provide.net(bytes 1048576u64)
+    let s = Simulated(port: take port, clock: clock, plan: take p, tasks: tasks, link: n)
+    list.push(mut jobs, task.spawn(tasks, bytes 67108864, take s, simulate))
+    World(clock: clock, net: n, jobs: take jobs)
+}
+
+fn simulated(
+    take w: World,
+    tasks: Tasks,
+    err: Stderr,
+    take rig: serve.Rig,
+    way: mixed.scenario.Link,
+) -> Result[Path, String] waits {
+    let World(clock: c, net: n, jobs: take running) = take w
+    let mut jobs = take running
+    let server = serve.start(tasks, c, err, take rig, STREAMS)?
+    let (take far_from, take far_to, peer) = join(n, c, std.net.localhost(0), server)?
+    let (
+        take listening,
+        bound,
+    ) = host.listen(n, std.net.localhost(0), 1) ?=> |_| "the path cannot listen"
+    let mut listener = take listening
+    let near = host.connect(n, bound, Never) ?=> |_| "the client cannot connect"
+    let (take middle, _) = host.accept(mut listener, Never) ?=> |_| "the path cannot accept"
+    let (take mid_from, take mid_to) = net.split(take middle)
+    let half = way.rtt_ms * 500000
+    let up = link.Way(
+        from: take mid_from,
+        to: take far_to,
+        clock: c,
+        tasks: tasks,
+        bps: way.up_bps,
+        delay_ns: half,
+        credit_ns: 0u64,
+    )
+    let down = link.Way(
+        from: take far_from,
+        to: take mid_to,
+        clock: c,
+        tasks: tasks,
+        bps: way.down_bps,
+        delay_ns: half,
+        credit_ns: way.credit_delay_ms * 1000000,
+    )
+    list.push(mut jobs, task.spawn(tasks, bytes 134217728, take up, link.carry))
+    list.push(mut jobs, task.spawn(tasks, bytes 134217728, take down, link.carry))
+    let (take from, take to) = net.split(take near)
+    Ok(Path(
+        clock: c,
+        from: take from,
+        to: take to,
+        server: take server,
+        peer: peer,
+        jobs: take jobs,
+    ))
+}
+
+fn us(ns: u64) -> u64 {
+    ns / 1000
+}
+
+fn maybe_us(ns: Option[u64]) -> Option[u64] {
+    match ns {
+        Some(t) => Some(us(t)),
+        None => None,
+    }
+}
+
+fn rig(
+    c: Clock,
+    plans: List[plan.Plan],
+    bin_ns: u64,
+    reports: List[Latest[serve.Note]],
+) -> serve.Rig {
+    let mut to: List[Latest[serve.Note]] = list.new()
+    for r in reports {
+        list.push(mut to, latest.handle(r))
+    }
+    serve.Rig(
+        clock: c,
+        plans: clone(plans),
+        bin_ns: bin_ns,
+        reports: take to,
+        awaited: latest.new(arc.new(serve.Awaited(at: None))),
+    )
+}
+
+fn note(mut at: List[Option[u64]], ran: List[(u64, u64)]) {
+    for (action, t) in ran {
+        at[action] = Some(std.order.max(option.unwrap_or(at[action], 0u64), t))
+    }
+}
+
+fn run(
+    w: Wants,
+    root: Dir,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), Fault] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(root, mut raw, below(w.scenario) ?=> failed, FILE_MAX)
+        ?=> |_| Failed("cannot read \(w.scenario)")
+    let s = mixed.scenario.parse(raw) ?=> failed
+    let case = mixed.scenario.case(s, w.case) ?=> failed
+    if case.link.loss_ppm > 0 {
+        return Error(NotHere("packet loss does not apply to HTTP/2, whose carrier has no packets"))
+    }
+    let virtual = case.clock == "virtual"
+    let plans = plan.plans(case)
+    let bin_ns = (
+        if virtual {
+            s.virtual_bin_ms
+        } else {
+            s.bin_ms
+        }
+    )
+        * 1000000
+    let mut uploads = false
+    let mut downloads = false
+    for p in plans {
+        uploads = uploads || p.upload
+        downloads = downloads || !p.upload
+    }
+    let bound = match case.receive_budget_bytes {
+        None => None,
+        Some(budget) => if uploads {
+            Some(RUNNER_WINDOW)
+        } else {
+            Some(budget)
+        },
+    }
+    let (stream_window, connection_window) = match bound {
+        Some(total) if downloads => (total / 2, total),
+        _ => {
+            let own = h2.limits()
+            (int.widen(own.tuning.initial_window_size), int.widen(own.tuning.connection_window))
+        },
+    }
+    let mut reports: List[Latest[serve.Note]] = list.new()
+    for _ in plans {
+        list.push(mut reports, latest.new(arc.new(serve.Note(report: None))))
+    }
+    let path = if virtual {
+        let sim = world(tasks)
+        let its = rig(sim.clock, plans, bin_ns, reports)
+        simulated(take sim, tasks, err, take its, case.link) ?=> failed
+    } else {
+        real(n, c, tasks, err, rig(c, plans, bin_ns, reports), w.server) ?=> failed
+    }
+    let Path(
+        clock,
+        from: take from,
+        to: take to,
+        server: take server,
+        peer,
+        jobs: take jobs,
+    ) = take path
+    let job = load.Job(
+        clock: clock,
+        tasks: tasks,
+        plans: clone(plans),
+        calls: clone(case.calls),
+        bin_ns: bin_ns,
+        give_up: (mixed.scenario.duration_ms(case) + case.tail_ms) * 1000000,
+        stream_window: stream_window,
+        connection_window: connection_window,
+    )
+    let seen = load.run(take job, take from, take to) ?=> failed
+
+    let count = list.len(plans)
+    let give_up = host.mono_ns(clock) + 5000000000
+    let mut got: List[Arc[serve.Note]] = list.new()
+    for i in 0u64 .. count {
+        let mut r = latest.read(reports[i])
+        while plans[i].upload && option.is_none(r.report) {
+            if host.mono_ns(clock) > give_up {
+                return Error(Failed("the server did not report \(plans[i].name)"))
+            }
+            host.sleep_until(clock, host.mono_ns(clock) + 1000000)
+            r = latest.read(reports[i])
+        }
+        list.push(mut got, take r)
+    }
+
+    let mut ran: List[Option[u64]] = list.new()
+    for _ in case.actions {
+        list.push(mut ran, None)
+    }
+    note(mut ran, seen.ran)
+    let us_name = "to \(w.server)"
+    let mut streams: List[mixed.trace.Stream] = list.new()
+    let mut end = 0u64
+    for i in 0u64 .. count {
+        let side = view seen.sides[i]
+        let p = view plans[i]
+        note(mut ran, side.reader.ran)
+        let line = if p.upload {
+            let Some(
+                serve.Report(opened, ended, end: how, consumed, bad, ran: steps),
+            ) = view got[i].report else {
+                return Error(Failed("the server did not report \(p.name)"))
+            }
+            note(mut ran, steps)
+            let whole = how == "finished"
+            mixed.trace.Stream(
+                name: clone(p.name),
+                sender: "client",
+                connection: (clone(us_name), clone(peer)),
+                opened_us: us(opened),
+                ended_us: us(ended),
+                end: clone(how),
+                sent: side.sent.total,
+                received: if whole {
+                    Some(consumed.total)
+                } else {
+                    None
+                },
+                consumed: consumed.total,
+                discarded: if whole {
+                    Some(0u64)
+                } else {
+                    None
+                },
+                bad: bad,
+                consumed_bins: clone(consumed.bins),
+                sent_bins: Some(clone(side.sent.bins)),
+                held_bins: None,
+                blocked_us: Some(mixed.trace.Blocked(
+                    stream_window: Some(us(side.stream_ns)),
+                    connection_window: Some(us(side.connection_ns)),
+                    congestion: None,
+                    socket: None,
+                    scheduler: None,
+                )),
+            )
+        } else {
+            mixed.trace.Stream(
+                name: clone(p.name),
+                sender: "server",
+                connection: (clone(us_name), clone(peer)),
+                opened_us: us(side.opened),
+                ended_us: us(option.unwrap_or(side.ended, seen.end)),
+                end: clone(side.end),
+                sent: side.got.total + side.dropped,
+                received: Some(side.got.total + side.dropped),
+                consumed: side.got.total,
+                discarded: Some(side.dropped),
+                bad: side.bad,
+                consumed_bins: clone(side.got.bins),
+                sent_bins: None,
+                held_bins: None,
+                blocked_us: None,
+            )
+        }
+        end = std.order.max(end, line.ended_us)
+        list.push(mut streams, take line)
+    }
+    let mut actions: List[u64] = list.new()
+    for i in 0u64 .. list.len(ran) {
+        match ran[i] {
+            Some(t) => list.push(mut actions, us(t)),
+            None => return Error(Failed("action \(i) never ran")),
+        }
+    }
+    let mut calls: List[mixed.trace.Call] = list.new()
+    for a in seen.calls {
+        list.push(
+            mut calls,
+            (
+                us(a.due),
+                maybe_us(a.sent),
+                maybe_us(a.done),
+                clone(a.outcome),
+                clone(us_name),
+                clone(peer),
+            ),
+        )
+    }
+    let t = mixed.trace.Trace(
+        schema: mixed.trace.SCHEMA,
+        scenario_sha256: std.sha256.hex(string.as_bytes(raw)),
+        case: clone(w.case),
+        class: "mixed",
+        impairment: None,
+        driver: "runner-h2",
+        revision: clone(w.revision),
+        clock: clone(case.clock),
+        same_clock: true,
+        route: mixed.trace.Route(
+            kind: "direct",
+            carrier_ordered: true,
+            medium: if virtual {
+                "simulated"
+            } else {
+                clone(w.medium)
+            },
+        ),
+        link: None,
+        receive_budget_bytes: bound,
+        limits: Some(mixed.trace.Limits(
+            stream_window: Some(
+                if uploads {
+                    seen.stream_window
+                } else {
+                    stream_window
+                },
+            ),
+            connection_window: Some(
+                if uploads {
+                    seen.connection_window
+                } else {
+                    connection_window
+                },
+            ),
+            max_streams: seen.max_streams,
+        )),
+        end_us: end,
+        actions: take actions,
+        streams: take streams,
+        calls: take calls,
+        credit: if uploads {
+            Some(mixed.trace.Credit(
+                updates: Some(seen.updates),
+                bytes: Some(seen.update_bytes),
+                packets: None,
+                small_packets: None,
+            ))
+        } else {
+            None
+        },
+        buffers: None,
+        cpu_us: None,
+        lost_events: 0u64,
+    )
+    let format: std.json.Format[
+        mixed.trace.Trace,
+    ] = std.json.interop(RejectUnknown) ?=> |e| Failed(mixed.scenario.problem(e))
+    let mut text = string.new()
+    let mut scratch: Bytes = list.new()
+    std.json.push_typed(mut text, format, t, mut scratch)
+        ?=> |_| Failed("the trace has no JSON form")
+    std.file.write(root, below(w.trace) ?=> failed, string.as_bytes(text))
+        ?=> |_| Failed("cannot write \(w.trace)")
+    let mut running = take jobs
+    while let Some(take job) = list.pop(mut running) {
+        let mut one = take job
+        task.cancel(mut one)
+    }
+    let _ = take server
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    err: Stderr,
+    root: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+) -> Result[(), Exit] waits {
+    let w = match wants(argv) {
+        Ok(w) => w,
+        Error(why) => {
+            let _ = stderr.write(err, "mixed-h2: \(why)\n")
+            return Error(Exit(status: USAGE))
+        },
+    }
+    match run(w, root, n, c, tasks, err) {
+        Ok(()) => Ok(()),
+        Error(NotHere(why)) => {
+            let _ = stderr.write(err, "mixed-h2: \(why)\n")
+            Error(Exit(status: NOT_HERE))
+        },
+        Error(Failed(why)) => {
+            let _ = stderr.write(err, "mixed-h2: \(why)\n")
+            Error(Exit(status: FAILED))
+        },
+    }
+}
