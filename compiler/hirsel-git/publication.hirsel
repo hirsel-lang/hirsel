@@ -1412,6 +1412,14 @@ fn rebase_branch(repo: Repository) -> Result[String, String] waits {
                 | "stopped-sha"
                 | "head-at-stop"
                 | "git-rebase-todo"
+                | "author-script"
+                | "done"
+                | "drop_redundant_commits"
+                | "end"
+                | "git-rebase-todo.backup"
+                | "msgnum"
+                | "no-reschedule-failed-exec"
+                | "patch"
                 | "message"
                 | "quiet"
                 | "interactive" => (),
@@ -1487,12 +1495,63 @@ fn replay_list(
     Ok(take picks)
 }
 
-fn rebase_todo(mut repo: Repository, picks: List[object.Id]) -> Result[String, String] waits {
+fn quoted_author(value: String) -> String {
+    let mut out = "'"
+    let mut start = 0u64
+    let raw = string.as_bytes(value)
+    for i in 0u64 .. list.len(raw) {
+        if raw[i] == 39u8 || raw[i] == 33u8 {
+            string.push(mut out, string.slice(value, start, i))
+            string.push(
+                mut out,
+                if raw[i] == 39u8 {
+                    "'\\''"
+                } else {
+                    "'\\!'"
+                },
+            )
+            start = i + 1
+        }
+    }
+    string.push(mut out, string.slice(value, start, string.byte_len(value)))
+    string.push(mut out, "'")
+    take out
+}
+
+fn author_script(raw: String) -> Result[String, String] {
+    let Some((name, rest)) = string.split_once(raw, " <") else {
+        return Error("invalid rebase author")
+    }
+    let Some((email, date)) = string.split_once(rest, "> ") else {
+        return Error("invalid rebase email")
+    }
+    let Some((seconds, zone)) = string.split_once(date, " ") else {
+        return Error("invalid rebase date")
+    }
+    let person = Signature(
+        name: clone(name),
+        email: clone(email),
+        seconds: int.parse::[u64](seconds) ?=> |_| "invalid rebase date",
+        zone: clone(zone),
+    )
+    if signature_line(person)? != raw {
+        return Error("invalid rebase identity")
+    }
+    Ok(
+        "GIT_AUTHOR_NAME=\(quoted_author(name))\nGIT_AUTHOR_EMAIL=\(quoted_author(email))\nGIT_AUTHOR_DATE='@\(date)'\n",
+    )
+}
+
+fn rebase_todo(
+    mut repo: Repository,
+    picks: List[object.Id],
+    marker: String,
+) -> Result[String, String] waits {
     let mut todo = string.new()
     for i in 0u64 .. list.len(picks) {
         let id = view picks[list.len(picks) - i - 1]
         let pick = rebase_pick(mut repo, id)?
-        string.push(mut todo, "pick \(object.hex(id)) # \(pick.subject)\n")
+        string.push(mut todo, "pick \(object.hex(id)) \(marker)\(pick.subject)\n")
         if string.byte_len(todo) > 1048576 {
             return Error("rebase todo too large")
         }
@@ -1511,7 +1570,8 @@ fn save_stop(
     merged: MergeTree,
     initial: bool,
 ) -> Result[(), String] waits {
-    let todo = rebase_todo(mut repo, picks)?
+    let todo = rebase_todo(mut repo, picks, "# ")?
+    let script = author_script(pick.author)?
     let msg = conflict_message(string.trim_ascii(pick.message), merged.conflicts)?
     let id = object.hex(pick.revision.id)
     if initial {
@@ -1528,6 +1588,7 @@ fn save_stop(
         ("stopped-sha", "\(id)\n"),
         ("head-at-stop", "\(object.hex(next.id))\n"),
         ("git-rebase-todo", take todo),
+        ("author-script", take script),
         ("message", clone(msg)),
         ("quiet", ""),
         ("interactive", ""),
@@ -1630,12 +1691,53 @@ fn replay_linear(
         if state_id(repo, "ORIG_HEAD")? != start.id
             || state_id(repo, "rebase-merge/orig-head")? != start.id
             || state_id(repo, "rebase-merge/stopped-sha")? != stopped
-            || state_id(repo, "rebase-merge/head-at-stop")? != detached
             || state_id(repo, "rebase-merge/onto")? != onto.id {
             return Error("branch or HEAD moved during rebase")
         }
+        let marker = if let Some(expected) = text(repo.head, "rebase-merge/head-at-stop")? {
+            if object.parse(repo.format, expected) != Some(clone(detached)) {
+                return Error("HEAD moved during rebase")
+            }
+            "# "
+        } else {
+            if detached != onto.id
+                || list.is_empty(picks)
+                || picks[list.len(picks) - 1] != stopped {
+                return Error("expected first stopped pick on the rebase target")
+            }
+            let pick = rebase_pick(mut repo, stopped)?
+            let script = author_script(pick.author)?
+            if text(repo.head, "rebase-merge/author-script")?
+                != Some(clone(string.trim_ascii(script)))
+                || text(repo.head, "rebase-merge/msgnum")? != Some("1")
+                || text(repo.head, "rebase-merge/end")? != Some("\(list.len(picks))") {
+                return Error("inconsistent rebase metadata")
+            }
+            let done = text(repo.head, "rebase-merge/done")?
+            let prefix = "pick \(object.hex(stopped)) "
+            if done == Some("\(prefix)# \(pick.subject)") {
+                "# "
+            } else if done == Some("\(prefix)\(pick.subject)") {
+                ""
+            } else {
+                return Error("expected a single unedited rebase pick")
+            }
+        }
         next = pinned(mut repo, detached)?
         let marked = state_id(repo, "AUTO_MERGE")?
+        loop {
+            let Some(id) = list.pop(mut picks) else {
+                return Error("stopped commit outside rebase")
+            }
+            if id == stopped {
+                break
+            }
+        }
+        let todo = rebase_todo(mut repo, picks, marker)?
+        if text(repo.head, "rebase-merge/git-rebase-todo")?
+            != Some(clone(string.trim_ascii(todo))) {
+            return Error("cannot replay an edited todo list")
+        }
         if action == Abort {
             let plan = restore_plan(mut repo, worktree, marked, start.tree, true)?
             apply_checkout(repo, worktree, mut index_file, take plan)?
@@ -1645,19 +1747,6 @@ fn replay_linear(
             )?
             head = Some("ref: \(name)")
             return Ok(Already)
-        }
-        loop {
-            let Some(id) = list.pop(mut picks) else {
-                return Error("stopped commit outside rebase")
-            }
-            if id == stopped {
-                break
-            }
-        }
-        let todo = rebase_todo(mut repo, picks)?
-        if text(repo.head, "rebase-merge/git-rebase-todo")?
-            != Some(clone(string.trim_ascii(todo))) {
-            return Error("cannot replay an edited todo list")
         }
         if action == Skip {
             restore = Some(take marked)
