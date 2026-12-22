@@ -1,30 +1,107 @@
-// Command handlers and text/JSON v2 reporting for standalone `hirsel add` and `hirsel remove`.
+// `hirsel add` and `hirsel remove`, and the trial every package edit passes before it writes.
 
-type AddItem {
-    source_given: String,
-    alias: String,
-    id: String,
-    pkg_name: String,
-    major: u32,
-    kind: u8,
-    rel_path: String,
-    source_label: String,
-    source_display: String,
-    rhs_literal: String,
-    result_word: String,
-    authority_mask: u32,
+type EditOptions {
+    plan: bool,
+    json: bool,
+    offline: bool,
+    locked: bool,
+    frozen: bool,
+    workspace: bool,
+    tests: bool,
+    store: Option[String],
+    libraries: Option[String],
+    alias: Option[String],
+    allow: Option[String],
+    root: Option[String],
+    decision: Option[String],
+    settings: List[String],
 }
 
-fn dep_error_output(
+fn edit_options(commands: List[table.Command], request: parse.Request) -> EditOptions {
+    let mut opts = EditOptions(
+        plan: false,
+        json: false,
+        offline: false,
+        locked: false,
+        frozen: false,
+        workspace: false,
+        tests: false,
+        store: None,
+        libraries: None,
+        alias: None,
+        allow: None,
+        root: None,
+        decision: None,
+        settings: [],
+    )
+    let cmd = view commands[request.command]
+    for opt in request.options {
+        let names = view cmd.options[opt.option].names
+        if dep_opt_has(names, "--plan") {
+            opts.plan = true
+        } else if dep_opt_has(names, "--json") {
+            opts.json = true
+        } else if dep_opt_has(names, "--offline") {
+            opts.offline = true
+        } else if dep_opt_has(names, "--locked") {
+            opts.locked = true
+        } else if dep_opt_has(names, "--frozen") {
+            opts.frozen = true
+        } else if dep_opt_has(names, "--workspace") {
+            opts.workspace = true
+        } else if dep_opt_has(names, "--test") {
+            opts.tests = true
+        } else if dep_opt_has(names, "--package-store") {
+            opts.store = clone(opt.value)
+        } else if dep_opt_has(names, "--libraries") {
+            opts.libraries = clone(opt.value)
+        } else if dep_opt_has(names, "--as") {
+            opts.alias = clone(opt.value)
+        } else if dep_opt_has(names, "--allow") {
+            opts.allow = clone(opt.value)
+        } else if dep_opt_has(names, "--root") {
+            opts.root = clone(opt.value)
+        } else if dep_opt_has(names, "--decision") {
+            opts.decision = clone(opt.value)
+        } else if dep_opt_has(names, "-C") {
+            if let Some(value) = view opt.value {
+                list.push(mut opts.settings, clone(value))
+            }
+        }
+    }
+    take opts
+}
+
+fn refused_edit(
     command: String,
-    plan_mode: bool,
-    exit: render.Exit,
-    code: String,
-    message: String,
-    field: Option[String],
+    plan: bool,
     json: bool,
+    why: dep_edit_core.Refusal,
 ) -> render.Output {
-    dep_edit_core.dep_error_output(command, plan_mode, exit, code, message, field, json)
+    dep_edit_core.dep_error_output(command, plan, why.exit, why.code, why.message, why.field, json)
+}
+
+fn refused_field(message: String, field: String) -> dep_edit_core.Refusal {
+    let mut why = dep_edit_core.invalid(message)
+    why.field = Some(clone(field))
+    take why
+}
+
+fn input_required(message: String) -> dep_edit_core.Refusal {
+    let mut why = dep_edit_core.invalid(message)
+    why.code = "input_required"
+    take why
+}
+
+fn check_settings(opts: EditOptions) -> Result[(), dep_edit_core.Refusal] {
+    for value in opts.settings {
+        if !dep_edit_core.dep_valid_setting(value) {
+            return Error(dep_edit_core.invalid(
+                "invalid setting assignment \"\(value)\"; expected KEY=VALUE",
+            ))
+        }
+    }
+    Ok(())
 }
 
 fn dep_needs_allow_output(
@@ -86,10 +163,6 @@ fn dep_needs_allow_output(
     render.refused(r)
 }
 
-fn dep_trim_ascii(s: String) -> String {
-    dep_edit_core.dep_trim_ascii(s)
-}
-
 fn dep_parse_allow_list(raw: String) -> Result[u32, String] {
     let b = string.as_bytes(raw)
     let n = list.len(b)
@@ -100,7 +173,7 @@ fn dep_parse_allow_list(raw: String) -> Result[u32, String] {
     let mut start = 0u64
     for i in 0u64 .. n + 1 {
         if i == n || b[i] == b',' {
-            let item = dep_trim_ascii(clone(string.slice(raw, start, i)))
+            let item = dep_edit_core.dep_trim_ascii(clone(string.slice(raw, start, i)))
             if string.is_empty(item) {
                 return Error("empty capability kind in --allow \(raw)")
             }
@@ -114,1778 +187,1027 @@ fn dep_parse_allow_list(raw: String) -> Result[u32, String] {
     Ok(mask)
 }
 
-fn is_remote_source_spec(spec: String) -> bool {
-    dep_edit_core.is_remote_source_spec(spec)
+fn edit_store(given: Option[String]) -> Result[Option[Dir], dep_edit_core.Refusal] waits {
+    let Some(path) = view given else {
+        return match driver_call.open_default_store() {
+            Ok(dir) => Ok(Some(dir)),
+            Error(_) => Ok(None),
+        }
+    }
+    match driver_call.open_readonly_dir(path) {
+        Ok((dir, _, _)) => Ok(Some(dir)),
+        Error(why) if dep_edit_core.allow_absent_store(path, why, true) => Ok(None),
+        Error(_) => Error(dep_edit_core.failed("store", "cannot open package store \(path)")),
+    }
 }
 
-fn looks_like_registry_spec(spec: String) -> bool {
-    dep_edit_core.looks_like_registry_spec(spec)
+/// One package edit resolved, checked and ready to write.
+type Trial {
+    edits: List[pkg_resolve.Edit],
+    lock: String,
+    pruned: List[pkg_resolve.PrunedLockRow],
+    violations: List[check.AuditViolationInfo],
+    masks: Map[String, u32],
 }
 
-fn find_dep_by_alias(
-    deps: List[pkg_resolve.DepEntry],
-    alias: String,
-) -> Option[pkg_resolve.DepEntry] {
-    for d in deps {
-        if d.alias == alias {
-            return Some(clone(d))
+fn library_entry(
+    tools: Result[Dir, String],
+    libraries: Option[(String, Dir)],
+    id: String,
+    mut pool: Map[String, pkg_archive.DecodedContent],
+) -> Result[Library, dep_edit_core.Refusal] waits {
+    if let (Some((root, dir)), Some((name, _))) = (view libraries, string.split_once(id, "@")) {
+        match host.stat(dir, "programs/\(name)") {
+            Error(NotFound) => {},
+            _ => {
+                let (
+                    pin,
+                    encoded,
+                ) = pkg_archive.source_library(root, id)
+                    ?=> |why| dep_edit_core.invalid(
+                        "\(id): --libraries \(root) cannot supply it: \(why)",
+                    )
+                let content = pkg_archive_core.decode_entry(encoded, pin, true)
+                    ?=> |why| dep_edit_core.invalid(
+                        "\(id): --libraries \(root) cannot supply it: \(why)",
+                    )
+                return Ok(
+                    library(content, pin, "toolchain")
+                        ?=> |why| dep_edit_core.failed("package_check_failed", why),
+                )
+            },
+        }
+    }
+    let root = toolchain_root(tools, id, mut pool)
+        ?=> |why| dep_edit_core.failed("package_check_failed", why)
+    let Some(content) = map.get(pool, pkg_archive.hex_digest(root)) else {
+        return Error(dep_edit_core.failed(
+            "package_check_failed", "toolchain package \(id) has no head",
+        ))
+    }
+    Ok(
+        library(content, root, "toolchain")
+            ?=> |why| dep_edit_core.failed("package_check_failed", why),
+    )
+}
+
+/// The content behind every library row: toolchain packages first, since their archives
+/// also carry published packages, then the store, then the installation's vendored copies.
+fn trial_libraries(
+    tools: Result[Dir, String],
+    resolved: ResolvedPublished,
+    store: Option[Dir],
+    given: Option[String],
+) -> Result[Map[String, Library], dep_edit_core.Refusal] waits {
+    let libraries = match view given {
+        Some(root) => Some((clone(root), library_dir(root)?)),
+        None => None,
+    }
+    let mut pool = clone(resolved.pool)
+    let mut out: Map[String, Library] = map.new()
+    for row in resolved.rows {
+        if row.kind == source.lock.Toolchain && row.id != "std@1" {
+            map.insert(mut out, clone(row.id), library_entry(tools, libraries, row.id, mut pool)?)
+        }
+    }
+    for row in resolved.rows {
+        let (true, Some(root)) = (source.lock.published(row), row.root) else {
+            continue
+        }
+        let hex = pkg_archive.hex_digest(root)
+        if !map.contains(pool, hex) {
+            let content = stored_library(tools, store, root)
+                ?=> |why| dep_edit_core.failed("package_check_failed", "\(row.id): \(why)")
+            map.insert(mut pool, clone(hex), take content)
+        }
+        let content = option.unwrap(map.get(pool, hex))
+        map.insert(
+            mut out,
+            clone(row.id),
+            library(content, root, source.lock.display(row))
+                ?=> |why| dep_edit_core.failed("package_check_failed", why),
+        )
+    }
+    Ok(take out)
+}
+
+fn stored_library(
+    tools: Result[Dir, String],
+    store: Option[Dir],
+    root: Inline[u8, 32],
+) -> Result[pkg_archive.DecodedContent, String] waits {
+    if let Some(dir) = store {
+        if let Some(take content) = ops_load_store_content(dir, root)? {
+            return Ok(take content)
+        }
+    }
+    if let Ok(dir) = view tools {
+        if let Ok(vendored) = std.dir.narrow(dir, "vendor") {
+            if let Some(take content) = ops_load_store_content(vendored, root)? {
+                return Ok(take content)
+            }
+        }
+    }
+    Error("\(pkg_archive.format_root_hex(root)) is not in the package store")
+}
+
+/// Whether a member's sources reach an Open binding, which only a launcher can close.
+fn reaches_open(ws: pkg_resolve.DepWorkspace, first: u64) -> bool {
+    let mut pending: List[u64] = [first]
+    let mut seen: Map[u64, bool] = map.new()
+    while let Some(at) = list.pop(mut pending) {
+        if map.contains(seen, at) {
+            continue
+        }
+        map.insert(mut seen, at, true)
+        let m = view ws.members[at]
+        for tests in [false, true] {
+            let deps = if tests {
+                view m.test_deps
+            } else {
+                view m.deps
+            }
+            for dep in deps {
+                if dep.kind == DEP_KIND_OPEN {
+                    return true
+                }
+                if dep.kind != DEP_KIND_PATH {
+                    continue
+                }
+                if let Some(dir) = dep_resolve_rel_from(m.dir_rel, dep.path) {
+                    if let Some(next) = option.copied(map.get(ws.by_dir, dir)) {
+                        list.push(mut pending, next)
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Resolves the workspace as `manifests` would leave it, checks every declared member and
+/// derives the locks. A test edit derives only the test lock.
+fn trial(
+    d: Dir,
+    t: Dir,
+    tools: Result[Dir, String],
+    manifests: List[pkg_resolve.Edit],
+    tests: bool,
+    opts: EditOptions,
+    store: Option[Dir],
+    mut acquired: pkg_archive.Acquisition,
+) -> Result[Trial, dep_edit_core.Refusal] waits {
+    let mut overrides: Map[String, Bytes] = map.new()
+    for (path, _, after) in manifests {
+        map.insert(mut overrides, clone(path), clone(after))
+    }
+    let ws = ops_discover_at(d, overrides, "", true)
+        ?=> |why| dep_edit_core.failed("data_invalid", why)
+    let mut kinds: List[bool] = [tests]
+    if !tests && ops_workspace_has_test_deps(ws) {
+        list.push(mut kinds, true)
+    }
+    let mut edits = clone(manifests)
+    let mut pruned: List[pkg_resolve.PrunedLockRow] = []
+    let mut lock = ""
+    let mut widest: Option[ResolvedPublished] = None
+    let mut with_tests = false
+    for kind in kinds {
+        let name = if kind {
+            "hirsel.test.lock"
+        } else {
+            "hirsel.lock"
+        }
+        let path = dep_join_rel(ws.root_rel, name)
+        let old = dep_read_optional(d, map.new(), path, dep_hdata_limits().bytes)
+            ?=> |why| dep_edit_core.failed("edit_failed", why)
+        let before = match view old {
+            Some(
+                raw,
+            ) => source.lock.read(raw)
+                ?=> |why| dep_edit_core.failed("edit_failed", "\(path): \(why)"),
+            None => [],
+        }
+        let resolved = resolve_inputs(
+            d,
+            ws,
+            store,
+            kind,
+            opts.offline,
+            opts.libraries,
+            mut acquired,
+        )?
+        let (
+            take data,
+            rows,
+            _,
+        ) = pkg_resolve.dep_build_lock_bytes(ws, resolved.rows, name, kind)
+            ?=> |why| dep_edit_core.failed("edit_failed", why)
+        let mut kept: Map[String, bool] = map.new()
+        for row in rows {
+            map.insert(mut kept, clone(row.id), true)
+        }
+        for row in before {
+            if map.contains(kept, row.id) {
+                continue
+            }
+            list.push(
+                mut pruned,
+                pkg_resolve.PrunedLockRow(
+                    id: clone(row.id),
+                    version: if string.is_empty(row.version) {
+                        None
+                    } else {
+                        Some(clone(row.version))
+                    },
+                    root: match row.root {
+                        Some(root) => Some(source.lock.root_display(root)),
+                        None => None,
+                    },
+                ),
+            )
+        }
+        if string.is_empty(lock) {
+            lock = clone(path)
+        }
+        let same = match view old {
+            Some(raw) => ops_bytes_eq(raw, data),
+            None => false,
+        }
+        if !same {
+            list.push(mut edits, (take path, take old, take data))
+        }
+        widest = Some(take resolved)
+        with_tests = kind
+    }
+    let libraries = trial_libraries(tools, option.unwrap(view widest), store, opts.libraries)?
+    let mut std_bytes: Bytes = []
+    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
+        return Error(dep_edit_core.failed("filesystem", "cannot read std@1.capture"))
+    }
+    let mut violations: List[check.AuditViolationInfo] = []
+    let mut masks: Map[String, u32] = map.new()
+    let mut seen: Map[String, bool] = map.new()
+    let mut reference: Option[check_revision.Reference] = None
+    for i in 0u64 .. ws.declared {
+        if reaches_open(ws, i) {
+            continue
+        }
+        let found = check_member(
+            d,
+            mut reference,
+            overrides,
+            ws,
+            libraries,
+            i,
+            with_tests,
+            std_bytes,
+        )
+            ?=> |why| dep_edit_core.failed("package_check_failed", why)
+        for card in found.cards {
+            let prior = option.unwrap_or(option.copied(map.get(masks, card.id)), 0u32)
+            map.insert(mut masks, clone(card.id), prior | card.kinds_mask)
+        }
+        for item in found.violations {
+            if !map.contains(seen, item.message) {
+                map.insert(mut seen, clone(item.message), true)
+                list.push(mut violations, clone(item))
+            }
+        }
+    }
+    Ok(Trial(
+        edits: take edits,
+        lock: take lock,
+        pruned: take pruned,
+        violations: take violations,
+        masks: take masks,
+    ))
+}
+
+/// Admits the fetched packages, then writes every file or none.
+fn commit_trial(
+    d: Dir,
+    command: String,
+    opts: EditOptions,
+    acquired: pkg_archive.Acquisition,
+    edits: List[pkg_resolve.Edit],
+) -> Result[List[String], dep_edit_core.Refusal] waits {
+    pkg_archive.install_acquisition(d, opts.store, acquired)
+        ?=> |why| dep_edit_core.failed("store", why)
+    match pkg_resolve.commit_edits(d, edits) {
+        Ok(take paths) => Ok(take paths),
+        Error(f) => {
+            if let (Changed(path), Unchanged) = (view f.primary, f.effect) {
+                return Error(dep_edit_core.invalid(
+                    "\(path) changed while hirsel \(command) ran; nothing was written",
+                ))
+            }
+            Error(dep_edit_core.failed("edit_failed", pkg_resolve.edit_message(f)))
+        },
+    }
+}
+
+fn violation_text(violations: List[check.AuditViolationInfo]) -> String {
+    let mut text = ""
+    for v in violations {
+        if !string.is_empty(text) {
+            string.push_char(mut text, '\n')
+        }
+        string.push(mut text, v.message)
+    }
+    take text
+}
+
+fn fetched_lines(acquired: pkg_archive.Acquisition) -> String {
+    let mut out = ""
+    for locator in acquired.fetched {
+        string.push(mut out, "fetched \(locator)\n")
+    }
+    take out
+}
+
+fn archive_head(
+    archive: pkg_archive.DecodedPackageArchive,
+) -> Result[pkg_archive.DecodedContent, String] {
+    for (root, content) in archive.entries {
+        if root == archive.head {
+            return Ok(clone(content))
+        }
+    }
+    Error("archive has no head package")
+}
+
+fn archive_offer(
+    given: String,
+    archive: pkg_archive.DecodedPackageArchive,
+    locator: source.lock.LockSource,
+) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] {
+    let head = archive_head(archive)
+        ?=> |why| dep_edit_core.failed("archive_rejected", "\(given): \(why)")
+    Ok(pkg_resolve.Offer(
+        given: clone(given),
+        id: clone(head.id),
+        name: clone(head.name),
+        major: head.major,
+        root: Some(archive.head),
+        provider: Pinned(clone(locator)),
+    ))
+}
+
+/// The path of directory `given` below `d`, or None when it is not inside.
+fn dir_below(d: Dir, given: String, at: (u64, u64)) -> Result[Option[String], String] waits {
+    let here = driver_call.stat_dir(d, ".") ?=> |_| "cannot inspect the working directory"
+    let mut child = at
+    let mut up = clone(given)
+    let mut out = ""
+    let mut broken: Option[String] = None
+    while child != here {
+        string.push(mut up, "/..")
+        let (parent, dev, ino) = driver_call.open_readonly_dir(up) ?=> |_| "cannot open \(up)"
+        if child == (dev, ino) {
+            return Ok(None)
+        }
+        match child_name(parent, child) {
+            Ok(name) => {
+                out = dep_join_rel(name, out)
+            },
+            Error(why) => {
+                broken = Some("\(up): \(why)")
+            },
+        }
+        child = (dev, ino)
+    }
+    if let Some(take why) = take broken {
+        return Error(take why)
+    }
+    Ok(Some(take out))
+}
+
+fn archive_operand(
+    d: Dir,
+    given: String,
+    mut acquired: pkg_archive.Acquisition,
+) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] waits {
+    let missing = "cannot find package archive at \(given)"
+    let mut dir = d
+    let mut leaf = clone(given)
+    let mut inside = dep_norm_dir_rel(given)
+    if let Some(path) = view inside {
+        leaf = clone(path)
+    } else {
+        let (head, base) = match string.rsplit_once(given, "/") {
+            Some((above, below)) => (clone(above), clone(below)),
+            None => (".", clone(given)),
+        }
+        let parent = if string.is_empty(head) {
+            "/"
+        } else {
+            clone(head)
+        }
+        let (
+            opened,
+            dev,
+            ino,
+        ) = driver_call.open_readonly_dir(parent) ?=> |_| dep_edit_core.invalid(missing)
+        leaf = clone(base)
+        dir = opened
+        if let Some(below) = dir_below(d, parent, (dev, ino)) ?=> |why| dep_edit_core.invalid(why) {
+            inside = Some(dep_join_rel(below, base))
+        }
+    }
+    let Some(
+        take raw,
+    ) = dep_read_optional(dir, map.new(), leaf, DEP_ARCHIVE_LIMIT)
+        ?=> |why| dep_edit_core.failed("filesystem", why) else {
+        return Error(dep_edit_core.invalid(missing))
+    }
+    let archive = pkg_archive.verify_package_archive(take raw, DEP_ARCHIVE_LIMIT, DEP_PACKAGE_LIMIT)
+        ?=> |why| dep_edit_core.failed("archive_rejected", "\(given): \(why)")
+    if let Some(path) = view inside {
+        return archive_offer(given, archive, Archive(clone(path)))
+    }
+    pkg_archive.admit(mut acquired, archive) ?=> |why| dep_edit_core.failed("store", why)
+    archive_offer(given, archive, Store)
+}
+
+fn is_repository(dir: Dir) -> bool waits {
+    if let Ok(_) = host.stat(dir, ".git") {
+        return true
+    }
+    match (host.stat(dir, "HEAD"), host.stat(dir, "objects")) {
+        (Ok(head), Ok(objects)) => match (head.kind, objects.kind) {
+            (File, Directory) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Names a local commit by the canonical path of the repository that holds `path` and the
+/// package directory below it.
+fn local_commit(
+    given: String,
+    path: String,
+    rev: String,
+    dir: Option[String],
+) -> Result[source.lock.LockSource, dep_edit_core.Refusal] waits {
+    let (
+        opened,
+        dev,
+        ino,
+    ) = driver_call.open_readonly_dir(path)
+        ?=> |why| dep_edit_core.invalid("\(given): cannot open \(path): \(dep_io_msg(why))")
+    let mut at = opened
+    let mut child = (dev, ino)
+    let mut up = clone(path)
+    let mut below = ""
+    let mut found = is_repository(at)
+    let mut above = ""
+    let mut hidden: Option[String] = None
+    loop {
+        string.push(mut up, "/..")
+        let (
+            parent,
+            dev,
+            ino,
+        ) = driver_call.open_readonly_dir(up)
+            ?=> |why| dep_edit_core.invalid("\(given): cannot open \(up): \(dep_io_msg(why))")
+        if child == (dev, ino) {
+            break
+        }
+        let name = child_name(parent, child)
+        if !found {
+            below = dep_join_rel(name ?=> |why| dep_edit_core.invalid("\(given): \(why)"), below)
+            at = parent
+            found = is_repository(at)
+        } else {
+            match name {
+                Ok(part) => {
+                    above = "/\(part)\(above)"
+                },
+                Error(take why) => {
+                    hidden = Some(take why)
+                },
+            }
+        }
+        child = (dev, ino)
+    }
+    if !found {
+        return Error(dep_edit_core.invalid("\(given): no Git repository holds \(path)"))
+    }
+    let top = match hidden {
+        None => clone(above),
+        Some(why) => {
+            let tail = if string.is_empty(below) {
+                ""
+            } else {
+                "/\(below)"
+            }
+            let (
+                true,
+                Some(full),
+            ) = (string.starts_with(path, "/"), string.strip_suffix(path, tail)) else {
+                return Error(dep_edit_core.invalid("\(given): \(why); give its absolute path"))
+            }
+            clone(full)
+        },
+    }
+    let inner = match view dir {
+        Some(more) => dep_join_rel(below, more),
+        None => clone(below),
+    }
+    let selected = if string.is_empty(inner) {
+        None
+    } else {
+        Some(take inner)
+    }
+    Ok(
+        source.lock.git_source("file://\(top)", rev, selected)
+            ?=> |why| dep_edit_core.invalid("\(given): \(why)"),
+    )
+}
+
+fn supplied_offer(
+    given: String,
+    id: String,
+    tools: Result[Dir, String],
+) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] {
+    let mut known = id == "core@1"
+    for entry in toolchain_lock_packages() {
+        known = known || entry.id == id
+    }
+    let (true, Some((name, digits))) = (known, string.split_once(id, "@")) else {
+        let place = match view tools {
+            Ok(_) => "the installed toolchain",
+            Error(why) => clone(why),
+        }
+        return Error(dep_edit_core.invalid(
+            "no toolchain supplier for \(id) in \(place). Install the Hirsel toolchain with `curl -fsSL https://hirsel.ai/install.sh | sh`.",
+        ))
+    }
+    let major: u32 = int.truncate(result.unwrap_or(int.parse_uint(digits, 10), 0u64))
+    Ok(pkg_resolve.Offer(
+        given: clone(given),
+        id: clone(id),
+        name: clone(name),
+        major,
+        root: None,
+        provider: FromToolchain,
+    ))
+}
+
+fn offer(
+    d: Dir,
+    tools: Result[Dir, String],
+    ws: pkg_resolve.DepWorkspace,
+    given: String,
+    witnessed: bool,
+    opts: EditOptions,
+    store: Option[Dir],
+    mut acquired: pkg_archive.Acquisition,
+) -> Result[pkg_resolve.Offer, dep_edit_core.Refusal] waits {
+    let kind = pkg_resolve.classify(given)?
+    let dir = option.unwrap_or(dep_norm_dir_rel(given), clone(given))
+    let registry = !pkg_resolve.listed_member(ws, dir)
+        && dep_edit_core.looks_like_registry_spec(given)
+    if witnessed {
+        pkg_resolve.accepts_root(kind, registry)?
+    }
+    match view kind {
+        Remote => Error(dep_edit_core.failed(
+            "network", "cannot fetch \(given): network registry, URL, and git fetches are unavailable offline in standalone hirsel",
+        )),
+        Checkout(path, rev, sub) => {
+            let locator = local_commit(given, path, rev, sub)?
+            let archive = pkg_archive.git_bundle(d, mut acquired, locator, store, opts.offline)
+                ?=> |why| dep_edit_core.failed("pin_unavailable", why)
+            archive_offer(given, archive, locator)
+        },
+        StoreRoot(root) => {
+            let absent = dep_edit_core.failed(
+                "pin_unavailable", "\(source.lock.root_display(root)) is not in the package store",
+            )
+            let Some(from) = store else {
+                return Error(take absent)
+            }
+            let Some(
+                content,
+            ) = pkg_archive_core.store_read(from, root)
+                ?=> |why| dep_edit_core.failed("store", why) else {
+                return Error(take absent)
+            }
+            Ok(pkg_resolve.Offer(
+                given: clone(given),
+                id: clone(content.id),
+                name: clone(content.name),
+                major: content.major,
+                root: Some(root),
+                provider: Pinned(Store),
+            ))
+        },
+        ArchiveFile(path) => archive_operand(d, path, mut acquired),
+        Supplied(id) => supplied_offer(given, id, tools),
+        Directory(_) => if registry {
+            Error(dep_edit_core.failed(
+                "network", "cannot fetch \(given): network registry fetches are unavailable offline in standalone hirsel",
+            ))
+        } else {
+            pkg_resolve.member_offer(ws, given, dir)
+        },
+    }
+}
+
+fn bound_root(ws: pkg_resolve.DepWorkspace, opts: EditOptions, alias: String) -> Option[String] {
+    let deps = if opts.workspace {
+        view ws.workspace_deps
+    } else if opts.tests {
+        view ws.members[option.unwrap(ws.selected_idx)].test_deps
+    } else {
+        view ws.members[option.unwrap(ws.selected_idx)].deps
+    }
+    for dep in deps {
+        if dep.alias == alias {
+            if let Some(root) = dep.root {
+                return Some(source.lock.root_display(root))
+            }
         }
     }
     None
 }
 
-fn dep_plan_json(manifest_paths: List[String], lock_rel: String, lock_changed: bool) -> String {
-    dep_edit_core.dep_plan_json(manifest_paths, lock_rel, lock_changed)
+fn json_or_null(mut out: String, value: Option[String]) {
+    match view value {
+        Some(text) => std.json.push_quoted(mut out, text),
+        None => string.push(mut out, "null"),
+    }
 }
 
-fn dep_emit_package_edit_json(
-    command: String,
-    plan_mode: bool,
+fn add_evidence(
+    placed: pkg_resolve.Placement,
     change: String,
-    plan_json: String,
-    operands: List[String],
-    committed: List[String],
-    evidence_json: String,
-) -> render.Output {
-    dep_edit_core.dep_emit_package_edit_json(
-        command,
-        plan_mode,
-        change,
-        plan_json,
-        operands,
-        committed,
-        evidence_json,
+    acquired: pkg_archive.Acquisition,
+) -> String {
+    let first = view placed.items[0]
+    let mut ev = "{\"result\":"
+    std.json.push_quoted(mut ev, change)
+    string.push(mut ev, ",\"alias\":")
+    std.json.push_quoted(mut ev, first.alias)
+    string.push(mut ev, ",\"id\":")
+    std.json.push_quoted(mut ev, first.id)
+    string.push(mut ev, ",\"root\":")
+    let root = match first.root {
+        Some(pin) => Some(source.lock.root_display(pin)),
+        None => None,
+    }
+    json_or_null(mut ev, root)
+    string.push(mut ev, ",\"source\":")
+    std.json.push_quoted(mut ev, first.source)
+    string.push(mut ev, ",\"manifest\":")
+    std.json.push_quoted(mut ev, placed.manifest)
+    string.push(mut ev, ",\"cache\":\"complete\",\"fetched\":[")
+    for i in 0u64 .. list.len(acquired.fetched) {
+        if i > 0 {
+            string.push_char(mut ev, ',')
+        }
+        std.json.push_quoted(mut ev, acquired.fetched[i])
+    }
+    string.push(mut ev, "],\"closure\":[],\"items\":[")
+    for i in 0u64 .. list.len(placed.items) {
+        if i > 0 {
+            string.push_char(mut ev, ',')
+        }
+        let item = view placed.items[i]
+        string.push(mut ev, "{\"alias\":")
+        std.json.push_quoted(mut ev, item.alias)
+        string.push(mut ev, ",\"id\":")
+        std.json.push_quoted(mut ev, item.id)
+        string.push(mut ev, ",\"source\":")
+        std.json.push_quoted(mut ev, item.source)
+        string.push(mut ev, ",\"result\":")
+        std.json.push_quoted(mut ev, item.result)
+        string.push_char(mut ev, '}')
+    }
+    string.push(mut ev, "]}")
+    take ev
+}
+
+fn add(
+    d: Dir,
+    t: Dir,
+    tools: Result[Dir, String],
+    request: parse.Request,
+    opts: EditOptions,
+) -> Result[render.Output, dep_edit_core.Refusal] waits {
+    check_settings(opts)?
+    let mask = match view opts.allow {
+        Some(raw) => dep_parse_allow_list(raw) ?=> |why| refused_field(why, "allow"),
+        None => 0u32,
+    }
+    if opts.workspace && opts.tests {
+        return Error(dep_edit_core.invalid("--workspace and --test are mutually exclusive"))
+    }
+    let mut operands: List[String] = []
+    if let Some(given) = request.positional {
+        list.push(mut operands, clone(given))
+    }
+    for given in request.arguments {
+        list.push(mut operands, clone(given))
+    }
+    if list.is_empty(operands) {
+        return Error(input_required("add requires at least one SOURCE"))
+    }
+    if let Some(alias) = view opts.alias {
+        if list.len(operands) > 1 {
+            return Error(refused_field("--as may only be passed with a single SOURCE", "as"))
+        }
+        if !dep_edit_core.dep_valid_alias(alias) {
+            return Error(refused_field("invalid dependency alias \(alias)", "as"))
+        }
+    }
+    let expected = match view opts.root {
+        Some(text) => match source.lock.parse_root_str(text) {
+            Some(root) => Some(root),
+            None => return Error(refused_field(
+                "invalid --root digest \(text); expected sha256:<64 hex>",
+                "root",
+            )),
+        },
+        None => None,
+    }
+    let ws = ops_discover_at(d, map.new(), "", true) ?=> |why| dep_edit_core.invalid(why)
+    let targets = pkg_resolve.target_manifests(ws, opts.workspace)
+    if opts.locked || opts.frozen {
+        let manifest = if list.is_empty(targets) {
+            clone(ws.root_manifest_rel)
+        } else {
+            clone(targets[0])
+        }
+        let flag = if opts.frozen {
+            "--frozen"
+        } else {
+            "--locked"
+        }
+        return Error(dep_edit_core.invalid(
+            "\(manifest) needs to be updated but \(flag) was passed",
+        ))
+    }
+    let mut captured: Map[String, Bytes] = map.new()
+    for path in targets {
+        let raw = dep_read_regular(d, map.new(), path, dep_hdata_limits().bytes)
+            ?=> |why| dep_edit_core.failed("edit_failed", why)
+        map.insert(mut captured, clone(path), take raw)
+    }
+    let store = edit_store(opts.store)?
+    let mut acquired = pkg_archive.acquisition()
+    let mut offers: List[pkg_resolve.Offer] = []
+    for given in operands {
+        let found = offer(d, tools, ws, given, option.is_some(expected), opts, store, mut acquired)?
+        pkg_resolve.check_witness(found, expected)?
+        list.push(mut offers, take found)
+    }
+    let placed = pkg_resolve.place(
+        ws,
+        offers,
+        pkg_resolve.Choice(
+            alias: clone(opts.alias),
+            workspace: opts.workspace,
+            tests: opts.tests,
+            mask,
+            names: check.audit_grant_names(mask),
+        ),
+        captured,
+    )?
+    let result = trial(d, t, tools, placed.edits, opts.tests, opts, store, mut acquired)?
+    let mut needed = mask
+    let mut ours = true
+    for v in result.violations {
+        let mut added = false
+        for item in placed.items {
+            added = added || item.alias == v.alias && item.id == v.target_id
+        }
+        ours = ours && added
+        needed = needed | option.unwrap_or(option.copied(map.get(result.masks, v.target_id)), 0u32)
+    }
+    if !ours {
+        let mut why = dep_edit_core.invalid(violation_text(result.violations))
+        why.code = "authority_denied"
+        return Error(take why)
+    }
+    if !list.is_empty(result.violations) {
+        return Ok(dep_needs_allow_output(
+            opts.plan,
+            result.violations,
+            operands,
+            check.audit_grant_names(needed),
+            opts.json,
+        ))
+    }
+    let plan = dep_edit_core.EditPlan(
+        command: "add",
+        operands: take operands,
+        lock: clone(result.lock),
+        edits: clone(result.edits),
     )
+    let committed = if opts.plan {
+        list.new()
+    } else {
+        commit_trial(d, "add", opts, acquired, plan.edits)?
+    }
+    let mut change = "unchanged"
+    for item in placed.items {
+        if item.result == "added" || change == "unchanged" {
+            change = clone(item.result)
+        }
+    }
+    if opts.json {
+        return Ok(dep_edit_core.dep_emit_package_edit_json(
+            plan,
+            opts.plan,
+            change,
+            committed,
+            add_evidence(placed, change, acquired),
+        ))
+    }
+    let mut out = fetched_lines(acquired)
+    for item in placed.items {
+        let verb = if !opts.plan || item.result == "unchanged" {
+            clone(item.result)
+        } else if item.result == "added" {
+            "would add"
+        } else {
+            "would update"
+        }
+        string.push(
+            mut out, "hirsel: \(verb) \(item.alias) = \(item.id) \(item.label) in \(placed.manifest)\n",
+        )
+        if let (Some(old), Some(pin)) = (bound_root(ws, opts, item.alias), item.root) {
+            let new = source.lock.root_display(pin)
+            if old != new {
+                string.push(mut out, "  \(old) -> \(new)\n")
+            }
+        }
+    }
+    for (manifest, alias) in placed.inherits {
+        string.push(mut out, "hirsel: \(manifest) inherits \(alias)\n")
+    }
+    Ok(render.Output(status: 0u8, out: take out, err: ""))
 }
 
 pub fn serve_add(
     d: Dir,
     t: Dir,
+    tools: Result[Dir, String],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    let cmd = view commands[request.command]
-    let mut offline = false
-    let mut store_opt: Option[String] = None
-    let mut alias_opt: Option[String] = None
-    let mut allow_mask = 0u32
-    let mut allow_specified = false
-    let mut root_opt: Option[String] = None
-    let mut workspace_flag = false
-    let mut test_flag = false
-    let mut plan_flag = false
-    let mut locked_flag = false
-    let mut frozen_flag = false
-    let mut json = false
-    let mut allow_err: Option[String] = None
-    let mut setting_err: Option[String] = None
-    for opt in request.options {
-        let names = view cmd.options[opt.option].names
-        if dep_opt_has(names, "--as") {
-            alias_opt = clone(opt.value)
-        } else if dep_opt_has(names, "--allow") {
-            allow_specified = true
-            if let Some(val) = opt.value {
-                match dep_parse_allow_list(clone(val)) {
-                    Ok(m) => {
-                        allow_mask = m
-                    },
-                    Error(take why) => {
-                        allow_err = Some(take why)
-                    },
-                }
-            }
-        } else if dep_opt_has(names, "--root") {
-            root_opt = clone(opt.value)
-        } else if dep_opt_has(names, "--workspace") {
-            workspace_flag = true
-        } else if dep_opt_has(names, "--test") {
-            test_flag = true
-        } else if dep_opt_has(names, "--plan") {
-            plan_flag = true
-        } else if dep_opt_has(names, "--locked") {
-            locked_flag = true
-        } else if dep_opt_has(names, "--frozen") {
-            frozen_flag = true
-        } else if dep_opt_has(names, "--offline") {
-            offline = true
-        } else if dep_opt_has(names, "--package-store") {
-            store_opt = clone(opt.value)
-        } else if dep_opt_has(names, "--libraries") {
-            continue
-        } else if dep_opt_has(names, "--json") {
-            json = true
-        } else if dep_opt_has(names, "-C") {
-            if let Some(val) = opt.value {
-                if !dep_valid_setting(val) {
-                    setting_err = Some("invalid setting assignment \"\(val)\"; expected KEY=VALUE")
-                }
-            }
-        }
+    let opts = edit_options(commands, request)
+    match add(d, t, tools, request, opts) {
+        Ok(take out) => take out,
+        Error(why) => refused_edit("add", opts.plan, opts.json, why),
     }
-    let no_field: Option[String] = None
-    if let Some(take why) = take setting_err {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            take why,
-            no_field,
-            json,
-        )
+}
+
+fn remove(
+    d: Dir,
+    t: Dir,
+    tools: Result[Dir, String],
+    request: parse.Request,
+    opts: EditOptions,
+) -> Result[render.Output, dep_edit_core.Refusal] waits {
+    check_settings(opts)?
+    let Some(alias) = view request.positional else {
+        return Error(input_required("remove requires an ALIAS"))
     }
-    if let Some(take why) = take allow_err {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            take why,
-            Some("allow"),
-            json,
-        )
+    if !list.is_empty(request.arguments) {
+        return Error(dep_edit_core.invalid("remove takes a single ALIAS"))
     }
-    if workspace_flag && test_flag {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "--workspace and --test are mutually exclusive",
-            no_field,
-            json,
-        )
+    let ws = ops_discover_at(d, map.new(), "", true) ?=> |why| dep_edit_core.invalid(why)
+    let Some(at) = ws.selected_idx else {
+        return Error(dep_edit_core.invalid("remove requires a package manifest"))
     }
-    if locked_flag || frozen_flag {
-        let lbl = if frozen_flag {
-            "--frozen"
-        } else {
-            "--locked"
-        }
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input", "hirsel add cannot modify dependencies under \(lbl)",
-            no_field,
-            json,
-        )
-    }
-    let mut operands: List[String] = list.new()
-    if let Some(first) = request.positional {
-        list.push(mut operands, clone(first))
-    }
-    for extra in request.arguments {
-        list.push(mut operands, clone(extra))
-    }
-    if list.is_empty(operands) {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "input_required",
-            "add requires at least one SOURCE",
-            no_field,
-            json,
-        )
-    }
-    if option.is_some(alias_opt) && list.len(operands) > 1 {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "--as may only be passed with a single SOURCE",
-            Some("as"),
-            json,
-        )
-    }
-    if let Some(a) = view alias_opt {
-        if !dep_valid_alias(clone(a)) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "invalid dependency alias \(a)",
-                Some("as"),
-                json,
-            )
-        }
-    }
-    if let Some(r) = view root_opt {
-        if option.is_none(pkg_archive.parse_root_hex(clone(r))) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "invalid --root digest \(r); expected sha256:<64 hex>",
-                Some("root"),
-                json,
-            )
-        }
-    }
-    // Load initial workspace from disk.
-    let empty_ov: Map[String, Bytes] = map.new()
-    let ws = match ops_discover_at(d, empty_ov, "", true) {
-        Ok(take w) => take w,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    if workspace_flag && !ws.is_workspace {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "--workspace requires a pkg_v1.Workspace manifest",
-            no_field,
-            json,
-        )
-    }
-    if !workspace_flag && option.is_none(ws.selected_idx) {
-        return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "workspace root has no root_package; pass --workspace to declare a workspace dependency",
-            no_field,
-            json,
-        )
-    }
-    let target_table: u8 = if workspace_flag {
-        TABLE_WORKSPACE
-    } else if test_flag {
-        TABLE_TESTS
+    let m = view ws.members[at]
+    let (deps, table_id, field) = if opts.tests {
+        (view m.test_deps, TABLE_TESTS, "tests.dependencies")
     } else {
-        TABLE_PACKAGE
+        (view m.deps, TABLE_PACKAGE, "dependencies")
     }
-    let target_manifest_rel = if workspace_flag {
-        clone(ws.root_manifest_rel)
-    } else {
-        let Some(sel) = ws.selected_idx else {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input",
-                "no target package",
-                no_field,
-                json,
-            )
-        }
-        clone(ws.members[sel].manifest_rel)
-    }
-    let target_dir_rel = if workspace_flag {
-        clone(ws.root_rel)
-    } else {
-        let Some(sel) = ws.selected_idx else {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input",
-                "no target package",
-                no_field,
-                json,
-            )
-        }
-        clone(ws.members[sel].dir_rel)
-    }
-    let syntax = dep_hdata_limits()
-    let orig_target_bytes = match dep_read_regular(
-        d,
-        empty_ov,
-        clone(target_manifest_rel),
-        syntax.bytes,
-    ) {
-        Ok(take b) => take b,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    // Validate existing lockfile before doing any edits.
-    let lock_name = if test_flag {
-        "hirsel.test.lock"
-    } else {
-        "hirsel.lock"
-    }
-    let lock_rel = dep_join_rel(ws.root_rel, lock_name)
-    let old_lock_bytes_opt = match dep_read_optional(d, empty_ov, clone(lock_rel), syntax.bytes) {
-        Ok(take b) => take b,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let mut old_lock_rows: List[source.lock.LockRow] = match view old_lock_bytes_opt {
-        Some(raw_lock) => match source.lock.read(clone(raw_lock)) {
-            Ok(take rows) => take rows,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "edit_failed",
-                take why,
-                no_field,
-                json,
-            ),
-        },
-        None => list.new(),
-    }
-    // Classify each operand and plan edits.
-    let mut items: List[AddItem] = list.new()
-    let mut proposed_target = clone(orig_target_bytes)
-    let mut seen_aliases: Map[String, bool] = map.new()
-    let existing_deps: List[pkg_resolve.DepEntry] = if workspace_flag {
-        clone(ws.workspace_deps)
-    } else if test_flag {
-        let Some(sel) = ws.selected_idx else {
-            list.new()
-        }
-        clone(ws.members[sel].test_deps)
-    } else {
-        let Some(sel) = ws.selected_idx else {
-            list.new()
-        }
-        clone(ws.members[sel].deps)
-    }
-    let other_deps: List[pkg_resolve.DepEntry] = if workspace_flag {
-        list.new()
-    } else if test_flag {
-        let Some(sel) = ws.selected_idx else {
-            list.new()
-        }
-        clone(ws.members[sel].deps)
-    } else {
-        let Some(sel) = ws.selected_idx else {
-            list.new()
-        }
-        clone(ws.members[sel].test_deps)
-    }
-    let mut acquired = pkg_archive.acquisition()
-    let mut git_roots: Map[String, String] = map.new()
-    let mut read_store: Option[Dir] = None
-    for op in operands {
-        let local_git = string.starts_with(op, "git+file://")
-        if !local_git && is_remote_source_spec(op) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "network", "cannot fetch \(op): network registry, URL, and git fetches are unavailable offline in standalone hirsel",
-                no_field,
-                json,
-            )
-        }
-        if option.is_some(string.strip_prefix(op, "sha256:")) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "network", "cannot add store root \(op): only local Path and Toolchain (std@1) dependencies are supported offline in standalone hirsel",
-                no_field,
-                json,
-            )
-        }
-        if op == "std" || op == "std@1" {
-            if option.is_some(root_opt) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "--root cannot be used with toolchain dependency \(op)",
-                    Some("root"),
-                    json,
-                )
-            }
-            if let Some(a) = view alias_opt {
-                if a != "std" {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "toolchain package std must keep alias std (got --as \(a))",
-                        Some("as"),
-                        json,
-                    )
-                }
-            }
-            let alias = "std"
-            if option.is_some(map.get(seen_aliases, alias)) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "duplicate alias \(alias) in one add command",
-                    no_field,
-                    json,
-                )
-            }
-            map.insert(mut seen_aliases, clone(alias), true)
-            let prior = find_dep_by_alias(existing_deps, clone(alias))
-            let mut res_word = "added"
-            if let Some(p) = prior {
-                if p.kind == DEP_KIND_TOOLCHAIN && p.package_name == "std" && p.major == 1 {
-                    res_word = "unchanged"
-                } else {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "\(target_manifest_rel): alias \(alias) already binds \(p.package_name)@\(p.major)",
-                        no_field,
-                        json,
-                    )
-                }
-            }
-            let rhs = format_toolchain_dep_literal("std", 1u32)
-            if res_word != "unchanged" {
-                proposed_target = match hdata_edit_set_binding(
-                    take proposed_target,
-                    target_table,
-                    clone(alias),
-                    clone(rhs),
-                ) {
-                    Ok(take b) => take b,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                if workspace_flag && ws.has_root_package {
-                    proposed_target = match hdata_edit_set_binding(
-                        take proposed_target,
-                        TABLE_PACKAGE,
-                        clone(alias),
-                        "Inherit",
-                    ) {
-                        Ok(take b) => take b,
-                        Error(
-                            take why,
-                        ) => return dep_error_output(
-                            "add",
-                            plan_flag,
-                            Class(Negative()),
-                            "edit_failed",
-                            take why,
-                            no_field,
-                            json,
-                        ),
-                    }
-                }
-            }
-            list.push(
-                mut items,
-                AddItem(
-                    source_given: clone(op),
-                    alias: clone(alias),
-                    id: "std@1",
-                    pkg_name: "std",
-                    major: 1u32,
-                    kind: DEP_KIND_TOOLCHAIN,
-                    rel_path: "",
-                    source_label: "toolchain",
-                    source_display: "toolchain",
-                    rhs_literal: take rhs,
-                    result_word: res_word,
-                    authority_mask: 0u32,
-                ),
-            )
+    let mut removed: Option[String] = None
+    for dep in deps {
+        if dep.alias != alias {
             continue
         }
-        if local_git || option.is_some(string.strip_suffix(op, ".hpkg")) {
-            let (take arc, take rel_archive, take locator, take lock_locator) = if local_git {
-                let loc = match pkg_git.operand(op) {
-                    Ok(take l) => take l,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                read_store = match view store_opt {
-                    Some(p) => match driver_call.open_readonly_dir(p) {
-                        Ok((dir, _, _)) => Some(dir),
-                        Error(NotFound) => None,
-                        Error(
-                            _,
-                        ) => return dep_error_output(
-                            "add",
-                            plan_flag,
-                            Class(Negative()),
-                            "edit_failed", "cannot open package store \(p)",
-                            no_field,
-                            json,
-                        ),
-                    },
-                    None => match driver_call.open_default_store() {
-                        Ok(dir) => Some(dir),
-                        Error(NotFound) => None,
-                        Error(
-                            _,
-                        ) => return dep_error_output(
-                            "add",
-                            plan_flag,
-                            Class(Negative()),
-                            "edit_failed",
-                            "cannot open package store",
-                            no_field,
-                            json,
-                        ),
-                    },
-                }
-                let bundle = match pkg_archive.git_bundle(
-                    d,
-                    mut acquired,
-                    loc,
-                    read_store,
-                    offline,
-                ) {
-                    Ok(take archive) => take archive,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                map.insert(mut git_roots, clone(op), pkg_archive.format_root_hex(bundle.head))
-                (take bundle, "", clone(loc), take loc)
-            } else {
-                let Some(take arc_rel) = dep_norm_dir_rel(clone(op)) else {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "cannot access \(op): path must be relative to the current working directory (Dir=.)",
-                        no_field,
-                        json,
-                    )
-                }
-                let arc_raw = match dep_read_optional(
-                    d,
-                    empty_ov,
-                    clone(arc_rel),
-                    DEP_ARCHIVE_LIMIT,
-                ) {
-                    Ok(Some(take raw)) => take raw,
-                    Ok(
-                        None,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "cannot find package archive at \(op)",
-                        no_field,
-                        json,
-                    ),
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                let arc = match pkg_archive.verify_package_archive(
-                    take arc_raw,
-                    DEP_ARCHIVE_LIMIT,
-                    DEP_PACKAGE_LIMIT,
-                ) {
-                    Ok(take decoded) => take decoded,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                let rel = dep_relative_path(target_dir_rel, arc_rel)
-                let lock_rel_path = dep_relative_path(ws.root_rel, arc_rel)
-                (
-                    take arc,
-                    clone(rel),
-                    source.lock.Archive(take rel),
-                    source.lock.Archive(take lock_rel_path),
-                )
-            }
-            if let Some(rtxt) = view root_opt {
-                let Some(expected_root) = pkg_archive.parse_root_hex(clone(rtxt)) else {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "invalid --root digest \(rtxt)",
-                        Some("root"),
-                        json,
-                    )
-                }
-                if !pkg_archive.digests_equal(arc.head, expected_root) {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed", "\(op) root \(pkg_archive.format_root_hex(arc.head)) does not match --root \(rtxt)",
-                        Some("root"),
-                        json,
-                    )
-                }
-            }
-            let mut head_opt: Option[pkg_archive.DecodedContent] = None
-            for entry in arc.entries {
-                if pkg_archive.digests_equal(entry.0, arc.head) {
-                    head_opt = Some(clone(entry.1))
-                }
-            }
-            let Some(head_pkg) = take head_opt else {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed", "archive \(op) is missing its head package",
-                    no_field,
-                    json,
-                )
-            }
-            let alias = match view alias_opt {
-                Some(a) => clone(a),
-                None => dep_default_alias(clone(head_pkg.name)),
-            }
-            if !dep_valid_alias(clone(alias)) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "derived dependency alias \(alias) is invalid; pass --as ALIAS",
-                    Some("as"),
-                    json,
-                )
-            }
-            if option.is_some(map.get(seen_aliases, alias)) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "duplicate alias \(alias) in one add command",
-                    no_field,
-                    json,
-                )
-            }
-            map.insert(mut seen_aliases, clone(alias), true)
-            if let Some(other) = find_dep_by_alias(other_deps, clone(alias)) {
-                let other_id = "\(other.package_name)@\(other.major)"
-                if other_id != head_pkg.id {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "\(target_manifest_rel): alias \(alias) already binds \(other_id) in another dependency table; pass --as to choose another alias",
-                        Some("as"),
-                        json,
-                    )
-                }
-            }
-            let prior = find_dep_by_alias(existing_deps, clone(alias))
-            let mut effective_mask = allow_mask
-            let mut res_word = "added"
-            if let Some(p) = prior {
-                let pid = "\(p.package_name)@\(p.major)"
-                if pid != head_pkg.id {
-                    let field_name = if test_flag {
-                        "tests.dependencies"
-                    } else {
-                        "dependencies"
-                    }
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "\(target_manifest_rel): \(field_name).\(alias) already binds \(pid); pass --as to choose another alias",
-                        Some("as"),
-                        json,
-                    )
-                }
-                if !allow_specified {
-                    effective_mask = p.authority_mask
-                }
-                let root_match = match p.root {
-                    Some(pr) => pkg_archive.digests_equal(pr, arc.head),
-                    None => false,
-                }
-                if p.kind == DEP_KIND_PUBLISHED
-                    && root_match
-                    && p.locator == locator
-                    && p.authority_mask == effective_mask {
-                    res_word = "unchanged"
-                } else {
-                    res_word = "updated"
-                }
-            }
-            let root_hex = pkg_archive.format_root_hex(arc.head)
-            let rhs = dep_edit_core.published_literal(
-                clone(head_pkg.name),
-                head_pkg.major,
-                take root_hex,
-                locator,
-                check.audit_grant_names(effective_mask),
-            )
-            if res_word != "unchanged" {
-                proposed_target = match hdata_edit_set_binding(
-                    take proposed_target,
-                    target_table,
-                    clone(alias),
-                    clone(rhs),
-                ) {
-                    Ok(take b) => take b,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-                if workspace_flag && ws.has_root_package {
-                    proposed_target = match hdata_edit_set_binding(
-                        take proposed_target,
-                        TABLE_PACKAGE,
-                        clone(alias),
-                        "Inherit",
-                    ) {
-                        Ok(take b) => take b,
-                        Error(
-                            take why,
-                        ) => return dep_error_output(
-                            "add",
-                            plan_flag,
-                            Class(Negative()),
-                            "edit_failed",
-                            take why,
-                            no_field,
-                            json,
-                        ),
-                    }
-                }
-            }
-            let mut needs_std_row = false
-            for entry in arc.entries {
-                let (eroot, econtent) = view entry
-                let mut edges: List[String] = list.new()
-                for b in econtent.bindings {
-                    list.push(mut edges, clone(b.id))
-                    if b.id == "std@1" && option.is_none(b.root) {
-                        needs_std_row = true
-                    }
-                }
-                list.push(
-                    mut old_lock_rows,
-                    source.lock.LockRow(
-                        id: clone(econtent.id),
-                        kind: Published(clone(lock_locator)),
-                        version: clone(econtent.version),
-                        dir: "",
-                        root: Some(eroot),
-                        tested: [],
-                        edges: take edges,
-                    ),
-                )
-            }
-            if needs_std_row {
-                let no_root: Option[Inline[u8, 32]] = None
-                list.push(
-                    mut old_lock_rows,
-                    source.lock.LockRow(
-                        id: "std@1",
-                        kind: source.lock.Toolchain,
-                        version: "",
-                        dir: "",
-                        root: no_root,
-                        tested: [],
-                        edges: list.new(),
-                    ),
-                )
-            }
-            let src_disp = source.lock.source_display(lock_locator)
-            list.push(
-                mut items,
-                AddItem(
-                    source_given: clone(op),
-                    alias: take alias,
-                    id: clone(head_pkg.id),
-                    pkg_name: clone(head_pkg.name),
-                    major: head_pkg.major,
-                    kind: DEP_KIND_PUBLISHED,
-                    rel_path: take rel_archive,
-                    source_label: if local_git {
-                        "git"
-                    } else {
-                        "archive"
-                    },
-                    source_display: take src_disp,
-                    rhs_literal: take rhs,
-                    result_word: res_word,
-                    authority_mask: effective_mask,
-                ),
-            )
-            continue
-        }
-        // Check if operand resolves to a local package directory under Dir=.
-        let norm_opt = dep_norm_dir_rel(clone(op))
-        let mut local_manifest_bytes: Option[Bytes] = None
-        let mut local_dir_rel = string.new()
-        if let Some(take ndir) = norm_opt {
-            let candidate = dep_join_rel(ndir, "hirsel.hdata")
-            if let Ok(
-                Some(take mb),
-            ) = dep_read_optional(d, empty_ov, clone(candidate), syntax.bytes) {
-                local_manifest_bytes = Some(take mb)
-                local_dir_rel = take ndir
-            }
-        }
-        let Some(take dep_raw) = take local_manifest_bytes else {
-            if looks_like_registry_spec(op) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Negative()),
-                    "network", "cannot fetch \(op): network registry fetches are unavailable offline in standalone hirsel",
-                    no_field,
-                    json,
-                )
-            }
-            if option.is_none(dep_norm_dir_rel(clone(op))) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "cannot access \(op): path must be relative to the current working directory (Dir=.)",
-                    no_field,
-                    json,
-                )
-            }
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "cannot find local package manifest at \(op)/hirsel.hdata",
-                no_field,
-                json,
-            )
-        }
-        if option.is_some(root_opt) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "--root cannot be used with local path dependency \(op)",
-                Some("root"),
-                json,
-            )
-        }
-        let dep_doc = match source.hdata.read(take dep_raw, syntax) {
-            Ok(take parsed) => take parsed,
-            Error(
-                _,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "invalid manifest \(local_dir_rel)/hirsel.hdata",
-                no_field,
-                json,
-            ),
-        }
-        if dep_manifest_root_kind(dep_doc) != 1u8 {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "\(local_dir_rel)/hirsel.hdata is not a pkg_v1.Package",
-                no_field,
-                json,
-            )
-        }
-        if !pkg_resolve.listed_member(ws, local_dir_rel) {
-            let mut why = "\(local_dir_rel) is not a member of this workspace"
-            if !json {
-                string.push(mut why, "\n")
-                string.push(mut why, string.trim(render.add_sources()))
-            }
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input",
-                take why,
-                no_field,
-                json,
-            )
-        }
-        let empty_ws_deps: List[pkg_resolve.DepEntry] = list.new()
-        let dep_pkg = match dep_parse_member(
-            dep_doc,
-            source.hdata.root(),
-            clone(local_dir_rel),
-            dep_join_rel(local_dir_rel, "hirsel.hdata"),
-            empty_ws_deps,
-            "",
-            false,
-        ) {
-            Ok(take p) => take p,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input",
-                take why,
-                no_field,
-                json,
-            ),
-        }
-        if !workspace_flag {
-            if let Some(sel) = ws.selected_idx {
-                if ws.members[sel].id == dep_pkg.id || ws.members[sel].dir_rel == local_dir_rel {
-                    return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Invalid()),
-                        "invalid_input", "package \(dep_pkg.id) cannot depend on itself",
-                        no_field,
-                        json,
-                    )
+        let mut id = "\(dep.package_name)@\(dep.major)"
+        if dep.kind == DEP_KIND_PATH {
+            if let Some(dir) = dep_resolve_rel_from(m.dir_rel, dep.path) {
+                if let Some(i) = option.copied(map.get(ws.by_dir, dir)) {
+                    id = clone(ws.members[i].id)
                 }
             }
         }
-        let alias = match view alias_opt {
-            Some(a) => clone(a),
-            None => dep_default_alias(clone(dep_pkg.name)),
-        }
-        if !dep_valid_alias(clone(alias)) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "derived dependency alias \(alias) is invalid; pass --as ALIAS",
-                Some("as"),
-                json,
-            )
-        }
-        if option.is_some(map.get(seen_aliases, alias)) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Invalid()),
-                "invalid_input", "duplicate alias \(alias) in one add command",
-                no_field,
-                json,
-            )
-        }
-        map.insert(mut seen_aliases, clone(alias), true)
-        if let Some(other) = find_dep_by_alias(other_deps, clone(alias)) {
-            let other_id = "\(other.package_name)@\(other.major)"
-            if other_id != dep_pkg.id {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "\(target_manifest_rel): alias \(alias) already binds \(other_id) in another dependency table; pass --as to choose another alias",
-                    Some("as"),
-                    json,
-                )
-            }
-        }
-        let rel_path = dep_relative_path(target_dir_rel, local_dir_rel)
-        let prior = find_dep_by_alias(existing_deps, clone(alias))
-        let mut effective_mask = allow_mask
-        let mut res_word = "added"
-        if let Some(p) = prior {
-            let pid = "\(p.package_name)@\(p.major)"
-            if pid != dep_pkg.id {
-                let field_name = if test_flag {
-                    "tests.dependencies"
-                } else {
-                    "dependencies"
-                }
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Invalid()),
-                    "invalid_input", "\(target_manifest_rel): \(field_name).\(alias) already binds \(pid); pass --as to choose another alias",
-                    Some("as"),
-                    json,
-                )
-            }
-            if !allow_specified {
-                effective_mask = p.authority_mask
-            }
-            if p.kind == DEP_KIND_PATH && p.path == rel_path && p.authority_mask == effective_mask {
-                res_word = "unchanged"
-            } else {
-                res_word = "updated"
-            }
-        }
-        let rhs = format_path_dep_literal(
-            clone(dep_pkg.name),
-            dep_pkg.major,
-            clone(rel_path),
-            effective_mask,
-        )
-        if res_word != "unchanged" {
-            proposed_target = match hdata_edit_set_binding(
-                take proposed_target,
-                target_table,
-                clone(alias),
-                clone(rhs),
-            ) {
-                Ok(take b) => take b,
-                Error(
-                    take why,
-                ) => return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed",
-                    take why,
-                    no_field,
-                    json,
-                ),
-            }
-            if workspace_flag && ws.has_root_package {
-                proposed_target = match hdata_edit_set_binding(
-                    take proposed_target,
-                    TABLE_PACKAGE,
-                    clone(alias),
-                    "Inherit",
-                ) {
-                    Ok(take b) => take b,
-                    Error(
-                        take why,
-                    ) => return dep_error_output(
-                        "add",
-                        plan_flag,
-                        Class(Negative()),
-                        "edit_failed",
-                        take why,
-                        no_field,
-                        json,
-                    ),
-                }
-            }
-        }
-        let src_disp = "member:\(dep_lock_dir_str(ws.root_rel, local_dir_rel))"
-        list.push(
-            mut items,
-            AddItem(
-                source_given: clone(op),
-                alias: take alias,
-                id: clone(dep_pkg.id),
-                pkg_name: clone(dep_pkg.name),
-                major: dep_pkg.major,
-                kind: DEP_KIND_PATH,
-                rel_path: take rel_path,
-                source_label: "member",
-                source_display: take src_disp,
-                rhs_literal: take rhs,
-                result_word: res_word,
-                authority_mask: effective_mask,
-            ),
-        )
+        removed = Some(take id)
     }
-    // Build in-memory overrides and run trial workspace discovery + CAP-10 check!
-    let mut overrides: Map[String, Bytes] = map.new()
-    let manifest_changed = proposed_target != orig_target_bytes
-    if manifest_changed {
-        map.insert(mut overrides, clone(target_manifest_rel), clone(proposed_target))
+    let Some(id) = view removed else {
+        return Error(dep_edit_core.invalid("\(m.manifest_rel): no binding for \(field).\(alias)"))
     }
-    let trial_ws = match ops_discover_at(d, overrides, "", test_flag) {
-        Ok(take tw) => take tw,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let (violations, card_masks) = if !map.is_empty(git_roots) {
-        let resolved = match resolve_inputs(
-            d,
-            trial_ws,
-            read_store,
-            test_flag,
-            offline,
-            mut acquired,
-        ) {
-            Ok(take r) => take r,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "edit_failed",
-                take why,
-                no_field,
-                json,
-            ),
-        }
-        let mut masks: Map[String, u32] = map.new()
-        let violations = match ops_trial_check_with_published(
-            d,
-            t,
-            trial_ws,
-            resolved,
-            test_flag,
-            mut masks,
-        ) {
-            Ok(take v) => take v,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "package_check_failed",
-                take why,
-                no_field,
-                json,
-            ),
-        }
-        old_lock_rows = clone(resolved.rows)
-        (take violations, take masks)
-    } else {
-        match dep_trial_check(d, t, trial_ws, test_flag) {
-            Ok(take res) => take res,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "package_check_failed",
-                take why,
-                no_field,
-                json,
-            ),
-        }
-    }
-    if !list.is_empty(violations) {
-        let mut needed_mask = 0u32
-        for v in violations {
-            if let Some(cmask) = option.copied(map.get(card_masks, v.target_id)) {
-                needed_mask = needed_mask | cmask
-            }
-        }
-        let needed_names = check.audit_grant_names(needed_mask)
-        return dep_needs_allow_output(plan_flag, violations, operands, needed_names, json)
-    }
+    let before = dep_read_regular(d, map.new(), m.manifest_rel, dep_hdata_limits().bytes)
+        ?=> |why| dep_edit_core.failed("edit_failed", why)
     let (
-        new_lock_bytes,
-        _,
-        _,
-    ) = match pkg_resolve.dep_build_lock_bytes(
-        trial_ws,
-        old_lock_rows,
-        clone(lock_name),
-        test_flag,
-    ) {
-        Ok(take res) => take res,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "add",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
+        take after,
+        did,
+    ) = hdata_edit_remove_binding(before, table_id, alias)
+        ?=> |why| dep_edit_core.failed("edit_failed", why)
+    if !did {
+        return Error(dep_edit_core.invalid("\(m.manifest_rel): no binding for \(field).\(alias)"))
     }
-    let lock_changed = match view old_lock_bytes_opt {
-        Some(old_b) => old_b != new_lock_bytes,
-        None => true,
+    let store = edit_store(opts.store)?
+    let mut acquired = pkg_archive.acquisition()
+    let result = trial(
+        d,
+        t,
+        tools,
+        [(clone(m.manifest_rel), Some(take before), take after)],
+        opts.tests,
+        opts,
+        store,
+        mut acquired,
+    )?
+    if !list.is_empty(result.violations) {
+        let mut why = dep_edit_core.invalid(violation_text(result.violations))
+        why.code = "authority_denied"
+        return Error(take why)
     }
-    let mut changed_manifests: List[String] = list.new()
-    if manifest_changed {
-        list.push(mut changed_manifests, clone(target_manifest_rel))
-    }
-    let mut committed: List[String] = list.new()
-    if !plan_flag {
-        if let Error(take why) = pkg_archive.install_acquisition(d, store_opt, acquired) {
-            return dep_error_output(
-                "add",
-                plan_flag,
-                Class(Negative()),
-                "edit_failed",
-                take why,
-                no_field,
-                json,
-            )
-        }
-        if manifest_changed {
-            if let Error(
-                take why,
-            ) = dep_atomic_write(d, clone(target_manifest_rel), clone(proposed_target)) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed",
-                    take why,
-                    no_field,
-                    json,
-                )
-            }
-            list.push(mut committed, clone(target_manifest_rel))
-        }
-        if lock_changed {
-            if let Error(take why) = dep_atomic_write(d, clone(lock_rel), clone(new_lock_bytes)) {
-                return dep_error_output(
-                    "add",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed",
-                    take why,
-                    no_field,
-                    json,
-                )
-            }
-            list.push(mut committed, clone(lock_rel))
-        }
-    }
-    let overall_change = if !manifest_changed {
-        "unchanged"
+    let plan = dep_edit_core.EditPlan(
+        command: "remove",
+        operands: [clone(alias)],
+        lock: clone(result.lock),
+        edits: clone(result.edits),
+    )
+    let committed = if opts.plan {
+        list.new()
     } else {
-        let mut any_added = false
-        for it in items {
-            if it.result_word == "added" {
-                any_added = true
-            }
-        }
-        if any_added {
-            "added"
+        commit_trial(d, "remove", opts, acquired, plan.edits)?
+    }
+    if !opts.json {
+        let verb = if opts.plan {
+            "would remove"
         } else {
-            "updated"
+            "removed"
         }
-    }
-    if !json {
-        let mut out = string.new()
-        for fetched in acquired.fetched {
-            string.push(mut out, "fetched \(fetched)\n")
-        }
-        for it in items {
-            let verb = if it.result_word == "unchanged" {
-                "unchanged"
-            } else if plan_flag {
-                if it.result_word == "updated" {
-                    "would update"
-                } else {
-                    "would add"
-                }
-            } else {
-                clone(it.result_word)
+        let mut out = fetched_lines(acquired)
+        string.push(mut out, "hirsel: \(verb) \(alias) = \(id) from \(m.manifest_rel)\n")
+        for row in result.pruned {
+            string.push(mut out, "dropped \(row.id)")
+            if let Some(version) = view row.version {
+                string.push(mut out, " \(version)")
             }
-            string.push(
-                mut out, "hirsel: \(verb) \(it.alias) = \(it.id) \(it.source_label) in \(target_manifest_rel)\n",
-            )
+            if let Some(root) = view row.root {
+                string.push(mut out, " \(root)")
+            }
+            string.push(mut out, " from \(result.lock)\n")
         }
-        return render.Output(status: 0u8, out: take out, err: "")
+        return Ok(render.Output(status: 0u8, out: take out, err: ""))
     }
-    let first_item = view items[0]
-    let mut ev = string.from("{\"result\":")
-    std.json.push_quoted(mut ev, overall_change)
-    string.push(mut ev, ",\"alias\":")
-    std.json.push_quoted(mut ev, first_item.alias)
+    let mut ev = "{\"alias\":"
+    std.json.push_quoted(mut ev, alias)
     string.push(mut ev, ",\"id\":")
-    std.json.push_quoted(mut ev, first_item.id)
-    string.push(mut ev, ",\"root\":")
-    if let Some(pin) = map.get(git_roots, first_item.source_given) {
-        std.json.push_quoted(mut ev, pin)
-    } else {
-        string.push(mut ev, "null")
-    }
-    string.push(mut ev, ",\"source\":")
-    std.json.push_quoted(mut ev, first_item.source_display)
+    std.json.push_quoted(mut ev, id)
     string.push(mut ev, ",\"manifest\":")
-    std.json.push_quoted(mut ev, target_manifest_rel)
-    string.push(mut ev, ",\"cache\":\"complete\",\"fetched\":[")
-    for idx in 0u64 .. list.len(acquired.fetched) {
-        if idx != 0 {
-            string.push(mut ev, ",")
-        }
-        std.json.push_quoted(mut ev, acquired.fetched[idx])
-    }
-    string.push(mut ev, "],\"closure\":[],\"items\":[")
-    for i in 0u64 .. list.len(items) {
+    std.json.push_quoted(mut ev, m.manifest_rel)
+    string.push(mut ev, ",\"pruned\":[")
+    for i in 0u64 .. list.len(result.pruned) {
         if i > 0 {
             string.push_char(mut ev, ',')
         }
-        let it = view items[i]
-        string.push(mut ev, "{\"alias\":")
-        std.json.push_quoted(mut ev, it.alias)
-        string.push(mut ev, ",\"id\":")
-        std.json.push_quoted(mut ev, it.id)
-        string.push(mut ev, ",\"source\":")
-        std.json.push_quoted(mut ev, it.source_display)
-        string.push(mut ev, ",\"result\":")
-        std.json.push_quoted(mut ev, it.result_word)
+        let row = view result.pruned[i]
+        string.push(mut ev, "{\"id\":")
+        std.json.push_quoted(mut ev, row.id)
+        string.push(mut ev, ",\"version\":")
+        json_or_null(mut ev, row.version)
+        string.push(mut ev, ",\"root\":")
+        json_or_null(mut ev, row.root)
         string.push_char(mut ev, '}')
     }
+    string.push(mut ev, "],\"selections\":[],\"fetched\":[")
+    for i in 0u64 .. list.len(acquired.fetched) {
+        if i > 0 {
+            string.push_char(mut ev, ',')
+        }
+        std.json.push_quoted(mut ev, acquired.fetched[i])
+    }
     string.push(mut ev, "]}")
-    let plan_j = dep_plan_json(changed_manifests, lock_rel, lock_changed)
-    dep_emit_package_edit_json(
-        "add",
-        plan_flag,
-        overall_change,
-        take plan_j,
-        operands,
-        committed,
-        take ev,
-    )
+    Ok(dep_edit_core.dep_emit_package_edit_json(plan, opts.plan, "removed", committed, ev))
 }
 
 pub fn serve_remove(
     d: Dir,
     t: Dir,
+    tools: Result[Dir, String],
     commands: List[table.Command],
     request: parse.Request,
 ) -> render.Output waits {
-    let cmd = view commands[request.command]
-    let mut test_flag = false
-    let mut plan_flag = false
-    let mut json = false
-    let mut setting_err: Option[String] = None
-    for opt in request.options {
-        let names = view cmd.options[opt.option].names
-        if dep_opt_has(names, "--test") {
-            test_flag = true
-        } else if dep_opt_has(names, "--plan") {
-            plan_flag = true
-        } else if dep_opt_has(names, "--offline")
-            || dep_opt_has(names, "--package-store")
-            || dep_opt_has(names, "--libraries") {
-            continue
-        } else if dep_opt_has(names, "--json") {
-            json = true
-        } else if dep_opt_has(names, "-C") {
-            if let Some(val) = opt.value {
-                if !dep_valid_setting(val) {
-                    setting_err = Some("invalid setting assignment \"\(val)\"; expected KEY=VALUE")
-                }
-            }
-        }
+    let opts = edit_options(commands, request)
+    match remove(d, t, tools, request, opts) {
+        Ok(take out) => take out,
+        Error(why) => refused_edit("remove", opts.plan, opts.json, why),
     }
-    let no_field: Option[String] = None
-    if let Some(take why) = take setting_err {
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            take why,
-            no_field,
-            json,
-        )
-    }
-    let Some(take alias) = clone(request.positional) else {
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "input_required",
-            "remove requires an ALIAS",
-            no_field,
-            json,
-        )
-    }
-    if !list.is_empty(request.arguments) {
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "remove takes a single ALIAS",
-            no_field,
-            json,
-        )
-    }
-    let operands: List[String] = [clone(alias)]
-    let empty_ov: Map[String, Bytes] = map.new()
-    let ws = match ops_discover_at(d, empty_ov, "", true) {
-        Ok(take w) => take w,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let Some(sel) = ws.selected_idx else {
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input",
-            "remove requires a package manifest",
-            no_field,
-            json,
-        )
-    }
-    let member = view ws.members[sel]
-    let target_table: u8 = if test_flag {
-        TABLE_TESTS
-    } else {
-        TABLE_PACKAGE
-    }
-    let table_deps = if test_flag {
-        clone(member.test_deps)
-    } else {
-        clone(member.deps)
-    }
-    let Some(removed_dep) = find_dep_by_alias(table_deps, clone(alias)) else {
-        let field_name = if test_flag {
-            "tests.dependencies"
-        } else {
-            "dependencies"
-        }
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input", "\(member.manifest_rel): no binding for \(field_name).\(alias)",
-            no_field,
-            json,
-        )
-    }
-    let removed_id = if removed_dep.kind == DEP_KIND_PATH {
-        match dep_resolve_rel_from(member.dir_rel, removed_dep.path) {
-            Some(ddir) => match option.copied(map.get(ws.by_dir, ddir)) {
-                Some(didx) => clone(ws.members[didx].id),
-                None => "\(removed_dep.package_name)@\(removed_dep.major)",
-            },
-            None => "\(removed_dep.package_name)@\(removed_dep.major)",
-        }
-    } else {
-        "\(removed_dep.package_name)@\(removed_dep.major)"
-    }
-    let syntax = dep_hdata_limits()
-    let orig_bytes = match dep_read_regular(d, empty_ov, clone(member.manifest_rel), syntax.bytes) {
-        Ok(take b) => take b,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let (
-        proposed_bytes,
-        did_remove,
-    ) = match hdata_edit_remove_binding(clone(orig_bytes), target_table, clone(alias)) {
-        Ok(take r) => take r,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    if !did_remove {
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "invalid_input", "\(member.manifest_rel): alias \(alias) not found",
-            no_field,
-            json,
-        )
-    }
-    let lock_name = if test_flag {
-        "hirsel.test.lock"
-    } else {
-        "hirsel.lock"
-    }
-    let lock_rel = dep_join_rel(ws.root_rel, lock_name)
-    let old_lock_bytes_opt = match dep_read_optional(d, empty_ov, clone(lock_rel), syntax.bytes) {
-        Ok(take b) => take b,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let mut old_lock_rows: List[source.lock.LockRow] = match view old_lock_bytes_opt {
-        Some(raw_lock) => match source.lock.read(clone(raw_lock)) {
-            Ok(take rows) => take rows,
-            Error(
-                take why,
-            ) => return dep_error_output(
-                "remove",
-                plan_flag,
-                Class(Negative()),
-                "edit_failed",
-                take why,
-                no_field,
-                json,
-            ),
-        },
-        None => list.new(),
-    }
-    // Load trial workspace with edited manifest and run compiler check before committing.
-    let mut overrides: Map[String, Bytes] = map.new()
-    map.insert(mut overrides, clone(member.manifest_rel), clone(proposed_bytes))
-    let trial_ws = match ops_discover_at(d, overrides, "", test_flag) {
-        Ok(take tw) => take tw,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let (violations, _) = match dep_trial_check(d, t, trial_ws, test_flag) {
-        Ok(take res) => take res,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "package_check_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    if !list.is_empty(violations) {
-        let mut msg = string.new()
-        for i in 0u64 .. list.len(violations) {
-            if i > 0 {
-                string.push_char(mut msg, '\n')
-            }
-            string.push(mut msg, violations[i].message)
-        }
-        return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Invalid()),
-            "authority_denied",
-            take msg,
-            no_field,
-            json,
-        )
-    }
-    let (
-        new_lock_bytes,
-        _,
-        pruned,
-    ) = match pkg_resolve.dep_build_lock_bytes(
-        trial_ws,
-        old_lock_rows,
-        clone(lock_name),
-        test_flag,
-    ) {
-        Ok(take res) => take res,
-        Error(
-            take why,
-        ) => return dep_error_output(
-            "remove",
-            plan_flag,
-            Class(Negative()),
-            "edit_failed",
-            take why,
-            no_field,
-            json,
-        ),
-    }
-    let lock_changed = match view old_lock_bytes_opt {
-        Some(old_b) => old_b != new_lock_bytes,
-        None => false,
-    }
-    let manifest_changed = proposed_bytes != orig_bytes
-    let mut changed_manifests: List[String] = list.new()
-    if manifest_changed {
-        list.push(mut changed_manifests, clone(member.manifest_rel))
-    }
-    let mut committed: List[String] = list.new()
-    if !plan_flag {
-        if manifest_changed {
-            if let Error(
-                take why,
-            ) = dep_atomic_write(d, clone(member.manifest_rel), clone(proposed_bytes)) {
-                return dep_error_output(
-                    "remove",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed",
-                    take why,
-                    no_field,
-                    json,
-                )
-            }
-            list.push(mut committed, clone(member.manifest_rel))
-        }
-        if lock_changed {
-            if let Error(take why) = dep_atomic_write(d, clone(lock_rel), clone(new_lock_bytes)) {
-                return dep_error_output(
-                    "remove",
-                    plan_flag,
-                    Class(Negative()),
-                    "edit_failed",
-                    take why,
-                    no_field,
-                    json,
-                )
-            }
-            list.push(mut committed, clone(lock_rel))
-        }
-    }
-    if !json {
-        let verb = if plan_flag {
-            "would remove"
-        } else {
-            "removed"
-        }
-        let mut out = "hirsel: \(verb) \(alias) = \(removed_id) from \(member.manifest_rel)\n"
-        for pr in pruned {
-            string.push(mut out, "dropped \(pr.id)")
-            if let Some(v) = view pr.version {
-                string.push(mut out, " \(v)")
-            }
-            if let Some(r) = view pr.root {
-                string.push(mut out, " \(r)")
-            }
-            string.push(mut out, " from \(lock_name)\n")
-        }
-        return render.Output(status: 0u8, out: take out, err: "")
-    }
-    let mut ev = string.from("{\"alias\":")
-    std.json.push_quoted(mut ev, alias)
-    string.push(mut ev, ",\"id\":")
-    std.json.push_quoted(mut ev, removed_id)
-    string.push(mut ev, ",\"manifest\":")
-    std.json.push_quoted(mut ev, member.manifest_rel)
-    string.push(mut ev, ",\"pruned\":[")
-    for i in 0u64 .. list.len(pruned) {
-        if i > 0 {
-            string.push_char(mut ev, ',')
-        }
-        let pr = view pruned[i]
-        string.push(mut ev, "{\"id\":")
-        std.json.push_quoted(mut ev, pr.id)
-        string.push(mut ev, ",\"version\":")
-        match view pr.version {
-            Some(v) => std.json.push_quoted(mut ev, v),
-            None => string.push(mut ev, "null"),
-        }
-        string.push(mut ev, ",\"root\":")
-        match view pr.root {
-            Some(r) => std.json.push_quoted(mut ev, r),
-            None => string.push(mut ev, "null"),
-        }
-        string.push_char(mut ev, '}')
-    }
-    string.push(mut ev, "],\"selections\":[],\"fetched\":[]}")
-    let plan_j = dep_plan_json(changed_manifests, lock_rel, lock_changed)
-    dep_emit_package_edit_json(
-        "remove",
-        plan_flag,
-        "removed",
-        take plan_j,
-        operands,
-        committed,
-        take ev,
-    )
 }
