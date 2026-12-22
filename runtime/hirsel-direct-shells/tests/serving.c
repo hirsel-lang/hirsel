@@ -46,6 +46,19 @@ static void refused(Word ctx, uint8_t status, const char *text) {
     hirsel_core_causes_drop((Word)cause);
 }
 
+// The numbers and operands compiled startup hooks use.
+static Outcome startup(Word ctx, uint8_t op, Word entry, Word operand) {
+    Outcome r = hirsel_core_host_io(ctx, op, entry, operand, 0, 0);
+    assert(!r.error && !r.kind && !r.written);
+    return r;
+}
+
+static Word right(Word ctx, uint8_t op, Word entry) {
+    Outcome r = startup(ctx, op, entry, 0);
+    assert(!r.status);
+    return r.value;
+}
+
 static uint8_t compute(Word ctx, Word *out, Word *capture, Word input) {
     assert(ctx);
     *out = *capture + input;
@@ -121,13 +134,14 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     assert(!view.data && !view.len);
     refused(ctx, hirsel_core_installed_bindings(ctx, out, entry + 8, transfer_at, 0, 0, 0, 0), "NoEntry");
 
-    hirsel_core_serving_fields(ctx, &view, entry);
+    assert(!startup(ctx, 114, entry, (Word)&view).status);
     assert(view.len == sizeof fields && !view.cap && !memcmp(view.data, fields, sizeof fields));
     hirsel_core_serving_fields(ctx, &view, entry);
     assert(!view.data && !view.len);
 
-    Word stream = hirsel_core_front_session(ctx, entry), life = hirsel_core_lifecycle_session(ctx, entry);
-    Word scratch = hirsel_core_startup_scratch(ctx, entry);
+    assert(!right(ctx, 110, entry + 8) && !right(ctx, 112, entry + 8) && !right(ctx, 113, entry + 8));
+    Word stream = right(ctx, 110, entry), life = right(ctx, 112, entry);
+    Word scratch = right(ctx, 113, entry);
     assert(stream && life && scratch && stream != life);
     assert(!hirsel_core_front_session(ctx, entry) && !hirsel_core_lifecycle_session(ctx, entry));
     assert(!hirsel_core_startup_scratch(ctx, entry));
@@ -139,7 +153,9 @@ static uint8_t serve(Word ctx, Word cfg, Word ignored) {
     Outcome file = hirsel_core_host_op(ctx, 0, scratch, &name, 4, 0);
     assert(!file.status && !file.error && file.value);
 
-    assert(!hirsel_core_installed_bindings(ctx, out, entry, transfer_at, 0, 0, 0, 0));
+    Word lent[] = {(Word)out, transfer_at, 0, 0, 0};
+    refused(ctx, startup(ctx, 115, entry + 8, (Word)lent).status, "NoEntry");
+    assert(!startup(ctx, 115, entry, (Word)lent).status);
     assert(((Table *)out[0])->marker == 321);
     Word sum = 0, handle = out[1];
     assert(!hirsel_core_runner_compute(ctx, &sum, handle, 0, 2) && sum == 42);
