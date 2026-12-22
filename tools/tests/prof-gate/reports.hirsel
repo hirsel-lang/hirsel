@@ -475,3 +475,140 @@ fn check_report(command: String, text: String, from: Capture) -> Result[u64, Str
         Ok(0)
     }
 }
+
+fn has_warning(doc: std.json.Json, want: String) -> Option[bool] {
+    let Ok(warnings) = std.json.array_field(doc, "warnings") else {
+        return None
+    }
+    for i in 0u64 .. std.json.array_len(warnings)? {
+        if std.json.as_text(std.json.array_get(warnings, i)?)? == want {
+            return Some(true)
+        }
+    }
+    Some(false)
+}
+
+fn is_null_field(doc: std.json.Json, key: String) -> bool {
+    match std.json.field(doc, key) {
+        Some(Null) => true,
+        _ => false,
+    }
+}
+
+fn find_unique_cost_row[in a](
+    data: std.json.Json in a,
+    file: String,
+    line: u64,
+    col: Option[u64],
+) -> Result[View[std.json.Json], String] in data {
+    if std.json.text_field(data, "measurement_separation")
+        != Ok("static_and_dynamic_never_combined") {
+        return Error("missing measurement_separation")
+    }
+    if std.json.bool_field(data, "truncated") != Ok(false) {
+        return Error("cost rows were truncated")
+    }
+    let rows = std.json.array_field(data, "rows") ?=> |_| "missing cost rows"
+    let n = option.unwrap(std.json.array_len(rows))
+    let mut found: Option[u64] = None
+    for i in 0u64 .. n {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        if !text_is(row, "file", file)
+            || std.json.u64_field(row, "line") != Ok(line) {
+            continue
+        }
+        if let Some(want_col) = col {
+            if std.json.u64_field(row, "col") != Ok(want_col) {
+                continue
+            }
+        }
+        if option.is_some(found) {
+            return Error("ambiguous expression matches multiple cost rows")
+        }
+        found = Some(i)
+    }
+    let Some(idx) = found else {
+        return Error("no cost row at expression")
+    }
+    Ok(option.unwrap(std.json.array_get(rows, idx)))
+}
+
+// Verify counted copy traffic for one named expression from `prof costs --json`.
+// Missing, uncounted, unmapped, truncated, ambiguous, or unsized evidence fails.
+fn check_copy_traffic(
+    text: String,
+    from: Capture,
+    file: String,
+    line: u64,
+    col: Option[u64],
+    max_copied_bytes: u64,
+) -> Result[(u64, u64), String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "costs: invalid JSON"
+        let report = report_of(doc, "costs")?
+        let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+        if capture_of(quality)? != from {
+            return Error("costs names another capture")
+        }
+        let data = std.json.object_field(report, "result") ?=> |_| "no data for costs"
+        let Some(unavailable) = has_warning(data, "execution_counts_unavailable") else {
+            return Error("missing warnings")
+        }
+        if unavailable {
+            return Error("execution counts unavailable")
+        }
+        let Some(counted_run) = has_warning(data, "execution_counting_slowed_this_run") else {
+            return Error("missing warnings")
+        }
+        if !counted_run {
+            return Error("capture is not a counted run")
+        }
+        let row = find_unique_cost_row(data, file, line, col)?
+        let dyn = std.json.object_field(row, "dynamic") ?=> |_| "expression was not observed"
+        if std.json.u64_field(dyn, "unmapped_sites") != Ok(0) {
+            return Error("expression has unmapped sites")
+        }
+        let executions = std.json.u64_field(dyn, "executions")
+            ?=> |_| "expression executions were not counted"
+        let copied_bytes = std.json.u64_field(dyn, "copied_bytes")
+            ?=> |_| "expression copy size is unknown"
+        if copied_bytes > max_copied_bytes {
+            return Error(
+                "copied \(copied_bytes) bytes in \(executions) executions, exceeding limit \(max_copied_bytes)",
+            )
+        }
+        Ok((executions, copied_bytes))
+    }
+}
+
+// Verify a timed/sampled capture stays separate from counted runs and never infers
+// executions or copied bytes from samples.
+fn check_timed_costs_uncounted(
+    text: String,
+    from: Capture,
+    file: String,
+    line: u64,
+    col: Option[u64],
+) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "costs: invalid JSON"
+        let report = report_of(doc, "costs")?
+        let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+        if capture_of(quality)? != from {
+            return Error("costs names another capture")
+        }
+        let data = std.json.object_field(report, "result") ?=> |_| "no data for costs"
+        if has_warning(data, "execution_counting_slowed_this_run") != Some(false) {
+            return Error("timed capture must not carry counted-run warning")
+        }
+        if has_warning(data, "execution_counts_unavailable") != Some(false) {
+            return Error("timed capture must not carry unavailable-counts warning")
+        }
+        let row = find_unique_cost_row(data, file, line, col)?
+        let dyn = std.json.object_field(row, "dynamic") ?=> |_| "expression was not observed"
+        if !is_null_field(dyn, "executions") || !is_null_field(dyn, "copied_bytes") {
+            return Error("timed capture must leave executions and copied_bytes null")
+        }
+        Ok(())
+    }
+}

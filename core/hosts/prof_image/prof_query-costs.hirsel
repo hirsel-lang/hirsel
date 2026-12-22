@@ -472,10 +472,15 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
     }
     let allocated = join_stacks(p, bases, spans, rows, heap)
     let memory_recorded = hprof_format.meta_get(p, "memory_enabled") == Some("1")
-    let mut counted: Map[u64, u64] = map.new()
+    let mut counted: Map[u64, Option[u64]] = map.new()
     for c in p.runtime_counters {
         if c.entity_kind == "code_address" && c.counter == "executions" {
-            map.insert(mut counted, c.entity_id, c.value)
+            let value = if map.contains(counted, c.entity_id) {
+                None
+            } else {
+                Some(c.value)
+            }
+            map.insert(mut counted, c.entity_id, value)
         }
     }
     for i in 0u64 .. list.len(rows) {
@@ -489,7 +494,7 @@ fn observe_costs(p: hprof_format.Hprof, mut rows: List[CostRow], context: Remark
             }
             let (start, _) = ranges[0]
             executions = match (executions, map.get(counted, start)) {
-                (Some(sum), Some(n)) => Some(sum + n),
+                (Some(sum), Some(Some(n))) => int.checked_add(sum, n),
                 _ => None,
             }
         }
@@ -564,6 +569,92 @@ pub fn query_costs_static(
         add_cost(mut t, r.def_path, r.file, r.line, r.col, r.kind, r.outcome, r.count, take parsed)
     }
     Ok(finish_costs(take t, list.len(remarks), None, false, [], limit))
+}
+
+/// Counted copy traffic observed for one named expression.
+pub type MeasuredCopyTraffic: key {
+    executions: u64,
+    copied_bytes: u64,
+}
+
+/// Lookup result for counted copy traffic of a named expression.
+/// Missing, uncounted, unmapped, truncated, ambiguous, or unsized evidence stays Unknown.
+pub type CopyTrafficLookup: key = Measured(MeasuredCopyTraffic) | Unknown(String)
+
+/// Look up counted copy traffic for one named expression (`file:line` or `file:line:col`).
+/// Never infers bytes from CPU samples and never treats missing evidence as zero.
+pub fn lookup_copy_traffic(
+    r: CostsResult,
+    file: String,
+    line: u32,
+    col: Option[u32],
+) -> CopyTrafficLookup {
+    if prof_export.truncated(r.rows) {
+        return Unknown("cost rows were truncated")
+    }
+    if option.is_none(r.dynamic_context) {
+        return Unknown("no capture observations")
+    }
+    if list.contains(r.warnings, "execution_counts_unavailable") {
+        return Unknown("execution counts unavailable")
+    }
+    if !list.contains(r.warnings, "execution_counting_slowed_this_run") {
+        return Unknown("capture is not a counted run")
+    }
+    let mut matched: Option[u64] = None
+    for i in 0u64 .. list.len(r.rows.rows) {
+        let row = view r.rows.rows[i]
+        if row.file != file || row.line != line {
+            continue
+        }
+        if let Some(c) = col {
+            if row.col != c {
+                continue
+            }
+        }
+        if option.is_some(matched) {
+            return Unknown("ambiguous expression matches multiple cost rows")
+        }
+        matched = Some(i)
+    }
+    let Some(idx) = matched else {
+        return Unknown("no cost row at expression")
+    }
+    let Some(obs) = view r.rows.rows[idx].observed else {
+        return Unknown("expression instructions were not observed")
+    }
+    if obs.unmapped_sites != 0 {
+        return Unknown("expression has unmapped sites")
+    }
+    let Some(executions) = obs.executions else {
+        return Unknown("expression executions were not counted")
+    }
+    let Some(copied_bytes) = obs.copied_bytes else {
+        return Unknown("expression copy size is unknown")
+    }
+    Measured(MeasuredCopyTraffic(executions: executions, copied_bytes: copied_bytes))
+}
+
+/// Assert that a named measured expression has complete counted copy-traffic evidence
+/// and copied at most `max_copied_bytes` bytes.
+pub fn assert_copy_traffic_at_most(
+    r: CostsResult,
+    file: String,
+    line: u32,
+    col: Option[u32],
+    max_copied_bytes: u64,
+) -> Result[MeasuredCopyTraffic, String] {
+    match lookup_copy_traffic(r, file, line, col) {
+        Unknown(why) => Error("copy traffic unknown: \(why)"),
+        Measured(m) => {
+            if m.copied_bytes > max_copied_bytes {
+                return Error(
+                    "copied \(m.copied_bytes) bytes in \(m.executions) executions, exceeding limit \(max_copied_bytes)",
+                )
+            }
+            Ok(m)
+        },
+    }
 }
 
 fn write_amount(mut doc: std.json.Builder, key: String, a: image.Amount) {

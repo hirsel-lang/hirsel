@@ -28,7 +28,7 @@ mkdir -p target
 scratch=$(mktemp -d target/prof-gate-XXXXXX)
 work="$PWD/$scratch"
 echo "$work"
-cp -R "$d/spin" "$d/alloc" "$work/"
+cp -R "$d/spin" "$d/alloc" "$d/copy" "$work/"
 "$h" build "$d" --frozen --entry local/prof_gate@1/main/workload --grant ReadOnlyDir=/proc/self --grant Stdout --grant Clock -o "$scratch/workload"
 chmod 0555 "$scratch/workload"
 mkdir -p "$work"/{fresh,disk,remote} "$work"/{writer,reader}/hirsel
