@@ -520,9 +520,9 @@ approves: the command exits 1 with `missing --grant KIND`, naming the first one.
   `--failed` conflicts with `--sim`, `--seed`, `--seeds` and `--seed-base`. Remote tests
   select from client history, including an explicitly empty history, never the worker's.
 - **`-j N`** runs up to N test instances at once. Without `-j` the width is the CPU
-  count of the process affinity mask, lowered to `HIRSEL_MAX_JOBS` when that is a
-  positive decimal; an unset, empty, zero or non-decimal value is ignored and an
-  explicit `-j` wins. Each instance reaches, looks up,
+  count of the process affinity mask, lowered to `HIRSEL_JOBS` ([cli](cli.md)) and to
+  `HIRSEL_MAX_JOBS` when that is a positive decimal; an unset, empty, zero or
+  non-decimal `HIRSEL_MAX_JOBS` is ignored. An explicit `-j` wins over both. Each instance reaches, looks up,
   builds and runs its test on its own worker. Test builds share the compiler process's
   memory grant. Each admitted build uses one thread and releases its seat before
   launching the test. A test instance is admitted concurrently only while the sum

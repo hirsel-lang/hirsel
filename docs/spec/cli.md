@@ -1807,6 +1807,18 @@ in its own process, and the server keeps serving. A server re-reads its executab
 request, refuses the request and exits once the file holds another
 toolchain or is gone.
 
+The compiler reads two settings from its environment before any command runs:
+
+- `HIRSEL_MEMORY_LIMIT` is a count of bytes, or a count followed by `K`, `M`, `G` or `T` for
+  binary multiples, and is at least `65M`. On Linux it lowers the compiler's soft `RLIMIT_DATA`,
+  which the processes it starts inherit. It never raises a lower limit the compiler inherited.
+- `HIRSEL_JOBS` is a count from 1 to 999999. It caps the compiler's threads and the default
+  `hirsel test` width.
+
+Both counts are decimal without leading zeros. An empty, zero, malformed or out-of-range
+value fails every command with status 2 and one line on standard error that names the
+setting. The compiler does no work first.
+
 The compiler sets the memory limit for tools it starts, including the link editor
 and the macOS archive tools `llvm-ar` and `llvm-objcopy`. On Linux that is the
 compiler's own memory limit (`HIRSEL_MEMORY_LIMIT`, 4G when unset), set as
