@@ -2103,7 +2103,7 @@ remain available through the lifetime of their space or generation.
 The SRTP KDF uses AES-CM with key derivation rate zero (RFC 5764 §4.1.2).
 `Aes128CmHmacSha1_80` takes its 14-byte master salt unchanged. The AEAD profiles
 take a 12-byte master salt and apply RFC 7714 §11 with verified erratum 4938.
-A 12-byte CM salt is `Invalid`. [SRTP vectors](../../core/std/tests/secret_agree.hirsel).
+A 12-byte CM salt is `Invalid`. [SRTP vectors](../../core/std/tests/dtls12_srtp.hirsel).
 
 **Imports.** For SRTP the input is the master key followed by the master salt.
 For traffic it is one traffic secret, and for SFrame it is one base key.
@@ -2640,13 +2640,15 @@ SCTP uses [`crc32c.update`](../../core/std/api/crc32c.md).
   Appendix A's `as_private`, `key_share(P256)` gives its `as_public`. `agree` with its
   `ua_public`, then `derive_hkdf_sha256` of the Secret to the IKM and of the IKM to the CEK,
   seals its plaintext under its `NONCE` to its ciphertext. *Oracle:* RFC 8291 Appendix A.
-- **`agree_refuses_off_curve_peer`.** It catches a P-256 peer key accepted off the curve.
-  `agree` of a P-256 share with RFC 8291's `ua_public` whose last bit is flipped gives
-  `Invalid`. *Oracle:* the agreement rules above.
+- **`wycheproof_p256_ecdh`.** It catches a P-256 peer key accepted off the curve. `agree`
+  gives `Invalid` for every invalid peer point in the Wycheproof P-256 ECDH corpus.
+  *Oracle:* Wycheproof.
 
 **Laws.**
 
 - [Agreement and packet cipher laws](../../core/std/tests/secret_agree.hirsel)
+- [Agreement vectors](../../core/vector-tests/core_cases/agreement.hirsel)
+- [DTLS 1.2 and SRTP laws](../../core/std/tests/dtls12_srtp.hirsel)
 - [SFrame schedule laws](../../core/std/tests/sframe_schedule.hirsel)
 
 ### TLS-9: Server handshake
