@@ -1,8 +1,9 @@
 // Canonical order. The high bits identify tls_send, mtls_client_id and
-// single-purpose policies whose parameters must also be compared.
+// single-purpose policies whose parameters must also be compared. The last two are the
+// delivery uses, which only `policy_held` knows.
 const policy_order: Inline[
     u64,
-    20,
+    22,
 ] = [
     0x10000000,
     524288,
@@ -24,7 +25,12 @@ const policy_order: Inline[
     1048576,
     0x20000000,
     0x40000000,
+    0x1000000000,
+    0x2000000000,
 ]
+
+// One borrowed `{pointer, length}` span for each word of `policy_order`.
+struct PolicySlots { spans: Inline[u64, 44] }
 
 // sign(rs256)
 const rsa_sign_use: Inline[u64, 2] = [0x327372286e676973, 0x293635]
@@ -89,11 +95,43 @@ fn policy_word(p: u64, n: u64, len: u64) -> u64 noalloc {
     }
 }
 
+// stdout_plain
+const stdout_use: Inline[u64, 2] = [0x705f74756f647473, 0x6e69616c]
+
+// host_stdin(
+const stdin_use: Inline[u64, 2] = [0x6474735f74736f68, 0x286e69]
+
+@private_kernel
+fn role_name(p: u64, n: u64) -> bool noalloc {
+    let mut ok = p != 0 && n >= 1 && n <= 64
+    let mut i = 0
+    while ok && i < n {
+        let b = rt.load8(p + i)
+        ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45
+        i = i + 1
+    }
+    ok
+}
+
+@private_kernel
+fn delivery_word(p: u64, n: u64) -> u64 noalloc {
+    if matches_text(p, n, rt.global(stdout_use), 12) {
+        0x1000000000
+    } else if n > 12
+        && same(p, rt.global(stdin_use), 11)
+        && rt.load8(p + n - 1) == 41
+        && role_name(p + 11, n - 12) {
+        0x2000000000
+    } else {
+        0
+    }
+}
+
 // Each slot borrows a token span. Storage depends only on the vocabulary.
 @private_kernel
-fn policy_uses(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
+fn policy_parse(p: u64, n: u64, len: u64, slots: u64, held: bool) -> u64 noalloc {
     if slots != 0 {
-        rt.zero(slots, 320)
+        rt.zero(slots, bytes[PolicySlots])
     }
     let mut bits = 0
     let mut start = 0
@@ -103,17 +141,20 @@ fn policy_uses(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
         while i < n && rt.load8(p + i) != 32 {
             i = i + 1
         }
-        let word = policy_word(p + start, i - start, len)
+        let mut word = policy_word(p + start, i - start, len)
+        if word == 0 && held {
+            word = delivery_word(p + start, i - start)
+        }
         ok = word != 0
             && (bits & word) == 0
             && ((bits & 0x3f00) == 0 || (word & 0x3f00) == 0)
             && (word != 0x40000000 || i - start == n)
         if ok && slots != 0 {
             let mut j = 0
-            while j < 160 && rt.load64(rt.global(policy_order) + j) != word {
+            while j < 176 && rt.load64(rt.global(policy_order) + j) != word {
                 j = j + 8
             }
-            ok = j < 160
+            ok = j < 176
             if ok {
                 rt.store64(slots + 2 * j, p + start)
                 rt.store64(slots + 2 * j + 8, i - start)
@@ -127,6 +168,19 @@ fn policy_uses(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
     } else {
         0
     }
+}
+
+// The uses a program may ask for. A text with a delivery use has none here, so every seal,
+// grant, unwrap and derivation refuses it.
+@private_kernel
+fn policy_uses(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
+    policy_parse(p, n, len, slots, false)
+}
+
+// The uses a record holds. Only modes 6 and 9 of op 254 create one with a delivery use.
+@private_kernel
+fn policy_held(p: u64, n: u64, len: u64, slots: u64) -> u64 noalloc {
+    policy_parse(p, n, len, slots, true)
 }
 
 @private_kernel
@@ -166,7 +220,7 @@ fn secret_cache_size(flags: u64, n: u64) -> u64 noalloc {
 
 @private_kernel
 fn secret_policy_flags(policy: u64, size: u64) -> u64 noalloc {
-    let mut bits = policy_uses(policy, size, 0, 0)
+    let mut bits = policy_held(policy, size, 0, 0)
     if bits == 0x40000000 {
         if matches_text(policy, size, rt.global(nonce_0), 17) {
             bits = bits | 0x100000000
@@ -248,7 +302,7 @@ fn scope_filter(request: u64, bound: u64, prefix: u64, out: u64, used: u64) -> u
 fn policy_within(request: u64, uses: u64, bound: u64, rights: u64) -> bool noalloc {
     let mut ok = (uses & rights) == uses
     let mut i = 0
-    while ok && i < 320 {
+    while ok && i < bytes[PolicySlots] {
         let size = rt.load64(request + i + 8)
         let word = rt.load64(rt.global(policy_order) + (i >> 1))
         if size != 0 {
@@ -256,7 +310,7 @@ fn policy_within(request: u64, uses: u64, bound: u64, rights: u64) -> bool noall
                 ok = scope_filter(request + i, bound + i, 9, 0, 0) != 0
             } else if word == 0x20000000 {
                 ok = scope_filter(request + i, bound + i, 15, 0, 0) != 0
-            } else if word == 1048576 || word == 0x40000000 {
+            } else if word == 1048576 || word >= 0x40000000 {
                 ok = matches_text(
                     rt.load64(request + i),
                     size,
@@ -317,7 +371,7 @@ fn policy_text(slots: u64, out: u64) -> u64 noalloc {
     let mut i = 0
     let mut n = 0
     let mut ok = true
-    while ok && i < 320 {
+    while ok && i < bytes[PolicySlots] {
         let size = rt.load64(slots + i + 8)
         if size != 0 {
             if n != 0 {

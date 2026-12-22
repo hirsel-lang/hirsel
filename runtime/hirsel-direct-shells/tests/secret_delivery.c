@@ -1,0 +1,496 @@
+// Op 254 modes 5 to 9 on real pipes, children and a controlling terminal. The oracles are the
+// bytes that arrive outside the process and the table in PROTECTED.md.
+#define _GNU_SOURCE
+#include "protected.h"
+#include <fcntl.h>
+#include <malloc.h>
+#include <pthread.h>
+#include <pty.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/ioctl.h>
+#include <sys/wait.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+typedef struct { Word ptr, requested, available; } Allocation;
+extern Allocation hirsel_core_limit_enter(Word, Word);
+extern void hirsel_core_limit_exit(Word);
+extern Outcome hirsel_core_secret_narrow(Word, Word, Buffer *, Word);
+extern Outcome hirsel_core_exec_wait(Word, Word, uint8_t, Word, Word, Word);
+extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t, Word, Word, Word);
+extern void hirsel_core_media_drop(Word, Word);
+
+#define OP(mode, handle, words) hirsel_core_host_io(ctx, 254, (handle), (words), (mode), 7)
+#define ROLE(s) (s), sizeof(s) - 1
+#define LAB "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+#define TOKEN "synthetic-token"
+#define PLAIN "mac stdout_plain host_stdin(agent)"
+enum { LINE, FRAMED };
+enum { DENIED = 1, INVALID, CLOSED, CAPACITY = 4, LATE = 4 };
+
+// No freed block may still hold the token. `charge` never exceeds a block's size.
+extern void __real_free(void *);
+extern void __real_hirsel_core_free(void *, Word);
+static Word scanned;
+static void clean(const void *p, Word n) {
+    if (p && n >= sizeof TOKEN - 1) {
+        assert(!memmem(p, n, ROLE(TOKEN)));
+        scanned++;
+    }
+}
+void __wrap_free(void *p) { clean(p, p ? malloc_usable_size(p) : 0); __real_free(p); }
+void __wrap_hirsel_core_free(void *p, Word charge) { clean(p, charge); __real_hirsel_core_free(p, charge); }
+
+static uint8_t seen[2048];
+static Word seen_len, runs;
+static uint8_t observe(const View *v) {
+    runs++;
+    memcpy(seen, v[0].data, seen_len = v[0].len);
+    return 0;
+}
+// `left=right` gives two counted children, and no `=` leaves the second absent. A leading `!`
+// claims one byte more than the slot holds.
+static uint8_t parse(const View *v) {
+    runs++;
+    const uint8_t *in = v[0].data, *at = memchr(in, '=', v[0].len);
+    Word n = at ? (Word)(at - in) : v[0].len, m = at ? v[0].len - n - 1 : ANY;
+    observe(v);
+    runs--;
+    memcpy(v[5].data + 8, in, n);
+    if (v[0].len && *in == '!') n = 57;
+    memcpy(v[5].data, &n, 8);
+    memcpy(v[5].data + 64, &m, 8);
+    if (at) memcpy(v[5].data + 72, at + 1, m);
+    v[5].data[128] = v[0].len;
+    return 0;
+}
+
+static const Input stream = {.len = ANY, .role = ROLE("frame:parse"), .mode = 1};
+static const Input key = {.len = ANY, .role = ROLE("key:mac")};
+static const Output counted[] = {{.at = 0, .len = 64, .zero = 1}, {.at = 64, .len = 64, .zero = 1}};
+static const Output fixed[] = {{.at = 0, .len = 64, .rights = ROLE(LAB ":half:open")}, {.at = 64, .len = 64, .zero = 1}};
+enum { PARSE, SEE, MIXED, ABSENT, ROWS };
+static Row kernels[ROWS];
+static const Table table = {ROWS, kernels};
+
+typedef struct { uint32_t recipient, sources; const char *role; Word role_len, zero; } Grant;
+typedef struct { Word count; const Grant *rows; } Grants;
+static const Grant approved[] = {{1, 3, 0, 0, 0}, {2, 3, ROLE("agent"), 0}, {2, 1, ROLE("vault"), 0}};
+
+static Word now(void) {
+    struct timespec t;
+    assert(!clock_gettime(CLOCK_MONOTONIC, &t));
+    return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+
+static Word ok(Outcome r) {
+    if (r.status || r.error) fprintf(stderr, "status %u error %#lx\n", r.status, r.error);
+    assert(!r.status && !r.error);
+    return r.value;
+}
+static void fails(Outcome r, Word error) {
+    if (r.status || r.error != error) fprintf(stderr, "status %u error %#lx, expected %#lx\n", r.status, r.error, error);
+    assert(!r.status && r.error == error);
+}
+
+static Outcome capture(Word ctx, Word handle, int row, const char *uses, Word framing, Word max, Word *out) {
+    Operands o = {.uses = uses, .uses_len = strlen(uses)};
+    Word words[] = {(Word)&kernels[row], 0, (Word)&o, (Word)out, framing, max, 1, 3, now() + 2000000000};
+    return OP(9, handle, words);
+}
+static Outcome send_until(Word ctx, uint8_t mode, Word handle, Word secret, Word at) {
+    Word mark[] = {2, 0, 0, 0};
+    Buffer wire = {"<<>>", 4, 4}, ids = {&secret, 1, 1}, marks = {mark, 4, 4};
+    Word words[] = {(Word)&wire, (Word)&ids, (Word)&marks, at != 0, at ? 3 : 0, at, 0, 0};
+    return OP(mode, handle, words);
+}
+static Outcome deliver(Word ctx, uint8_t mode, Word handle, Word secret) {
+    return send_until(ctx, mode, handle, secret, now() + 2000000000);
+}
+
+static int in, out, stdout_end;
+static void feed(const char *s) { assert(write(in, s, strlen(s)) == (ssize_t)strlen(s)); }
+// Exactly these bytes wait in the pipe.
+static void waits_in(int fd, const char *want) {
+    char got[256];
+    int n;
+    assert(!ioctl(fd, FIONREAD, &n) && n == (int)strlen(want));
+    if (n) assert(read(fd, got, sizeof got) == n && !memcmp(got, want, n));
+}
+
+typedef struct {
+    const Buffer *program, *args;
+    Word inherit;
+    const Buffer *set, *remove, *cwd;
+    Word stdio[3], foreground, pipes[3];
+    const Buffer *role;
+} Command;
+_Static_assert(sizeof(Command) == 112, "host command operand");
+
+static Outcome start(Word ctx, const char *script, const char *role, Word *pipes) {
+    Buffer name = {(void *)script, strlen(script), 0}, none = {0}, text = {(void *)role, role ? strlen(role) : 0, 0};
+    Command c = {&name, &none, 1, &none, &none, &none, {role ? 3 : 1, 1, 2}, 0, {0}, role ? &text : 0};
+    Outcome r = hirsel_core_host_io(ctx, 253, 28, &c, 2, 0);
+    memcpy(pipes, c.pipes, sizeof c.pipes);
+    return r;
+}
+static void finish(Word ctx, Word proc, Word *pipes) {
+    if (pipes[0]) hirsel_core_socket_drop(ctx, pipes[0]);
+    hirsel_core_socket_drop(ctx, pipes[1]);
+    ok(hirsel_core_exec_wait(ctx, proc, 0, 0, 0, 0));
+    hirsel_core_media_drop(ctx, proc);
+}
+
+static void captures(Word ctx) {
+    Word ids[3];
+    feed(TOKEN "=second\r\nrest");
+    assert(ok(capture(ctx, 7, PARSE, "mac", LINE, 64, ids)) == 0 && ids[0] && ids[1]);
+    waits_in(0, "rest");
+    // The disclosed byte follows both handles.
+    assert((uint8_t)ids[2] == sizeof TOKEN - 1 + 8);
+    Operands none = {0};
+    Word see[] = {(Word)&kernels[SEE], (Word)&ids[1], (Word)&none, 0};
+    ok(OP(0, 0, see));
+    assert(seen_len == 7 && !memcmp(seen, "second\r", 7));
+    hirsel_core_secret_drop(ctx, ids[0]);
+    hirsel_core_secret_drop(ctx, ids[1]);
+
+    feed("a\nb\n\nZ");
+    ok(capture(ctx, 7, PARSE, "mac", FRAMED, 64, ids));
+    assert(seen_len == 4 && !memcmp(seen, "a\nb\n", 4) && ids[0] && !ids[1]);
+    waits_in(0, "Z");
+    hirsel_core_secret_drop(ctx, ids[0]);
+
+    // A frame may fill the limit exactly. One byte more refuses it, and so does a false length.
+    feed("1234\n");
+    ok(capture(ctx, 7, PARSE, "mac", LINE, 4, ids));
+    hirsel_core_secret_drop(ctx, ids[0]);
+    Word ran = runs;
+    ids[0] = ids[1] = 9;
+    feed("12345");
+    fails(capture(ctx, 7, PARSE, "mac", LINE, 4, ids), INVALID);
+    assert(runs == ran);
+    feed("!" TOKEN "\n");
+    fails(capture(ctx, 7, PARSE, "mac", LINE, 64, ids), INVALID);
+    assert(runs == ran + 1);
+
+    // These refuse before the stream is read.
+    feed(TOKEN "\n");
+    ran = runs;
+    fails(capture(ctx, 7, PARSE, "mac host_stdin(vault)", LINE, 64, ids), INVALID);
+    fails(capture(ctx, 7, PARSE, "host_stdin(other)", LINE, 64, ids), INVALID);
+    fails(capture(ctx, 7, PARSE, "", LINE, 64, ids), INVALID);
+    fails(capture(ctx, 7, PARSE, "mac", LINE, 0, ids), INVALID);
+    fails(capture(ctx, 7, PARSE, "mac", 2, 64, ids), INVALID);
+    fails(capture(ctx, 7, SEE, "mac", LINE, 64, ids), DENIED);
+    fails(capture(ctx, 7, MIXED, "mac", LINE, 64, ids), DENIED);
+    fails(capture(ctx, 7, ABSENT, "mac", LINE, 64, ids), DENIED);
+    fails(capture(ctx, 5, PARSE, "mac", LINE, 64, ids), DENIED);
+    Word *here = (Word[]){(Word)&kernels[PARSE], (Word)ids, (Word)&none, (Word)ids};
+    fails(OP(0, 0, here), DENIED);
+    assert(hirsel_core_limit_enter(ctx, 100).ptr);
+    fails(capture(ctx, 7, PARSE, "mac", LINE, 64, ids), CAPACITY);
+    hirsel_core_limit_exit(ctx);
+    waits_in(0, TOKEN "\n");
+    assert(runs == ran && ids[0] == 9 && ids[1] == 9);
+}
+
+static Word token(Word ctx, const char *uses) {
+    Word ids[3];
+    feed(TOKEN "\n");
+    ok(capture(ctx, 7, PARSE, uses, LINE, 64, ids));
+    return ids[0];
+}
+
+static void sends(Word ctx, Word cfg) {
+    Word both = token(ctx, PLAIN), mac = token(ctx, "mac");
+    assert(!ok(deliver(ctx, 7, 5, both)));
+    waits_in(out, "<<" TOKEN ">>");
+
+    // Only a new Secret from a granted source holds the use. Narrowing drops it and never adds it.
+    Buffer bytes = {"abc", 3, 0}, plain = {ROLE("stdout_plain"), 0}, only = {ROLE("mac"), 0};
+    assert(hirsel_core_secret_seal(ctx, &bytes, &plain, 0).error);
+    assert(hirsel_core_secret_narrow(ctx, mac, &plain, 0).error);
+    Word less = ok(hirsel_core_secret_narrow(ctx, both, &only, 0));
+    Word same = ok(hirsel_core_secret_narrow(ctx, both, &plain, 0));
+    Word refused[] = {mac, less, 12345};
+    for (int i = 0; i < 3; i++) {
+        Outcome r = deliver(ctx, 7, 5, refused[i]);
+        fails(r, DENIED);
+        assert(!r.value);
+    }
+    fails(deliver(ctx, 7, 7, both), DENIED);
+    waits_in(out, "");
+    ok(deliver(ctx, 7, 5, same));
+    waits_in(out, "<<" TOKEN ">>");
+
+    // A provider that records refuses every mode before any effect.
+    Word *provider = (Word *)(cfg + 40), live = *provider, ids[3];
+    feed("kept");
+    *provider = cfg;
+    Word tty[6] = {0};
+    Outcome r[] = {OP(5, 29, tty), OP(6, 29, tty), deliver(ctx, 7, 5, both), deliver(ctx, 8, 5, both),
+                   capture(ctx, 7, PARSE, "mac", LINE, 64, ids)};
+    *provider = live;
+    for (int i = 0; i < 5; i++) fails(r[i], i < 2 ? 0x4000000300000008 : DENIED);
+    waits_in(out, "");
+    waits_in(0, "kept");
+
+    // A child that exposes a token, then one that reads it in a role.
+    Word pipes[3], from[3], proc = ok(start(ctx, "printf '" TOKEN "\\nmore'", 0, from));
+    ok(capture(ctx, from[1], PARSE, PLAIN, LINE, 64, ids));
+    finish(ctx, proc, from);
+    fails(start(ctx, "touch effect", "other", pipes), DENIED);
+    assert(access("effect", F_OK) == -1);
+    proc = ok(start(ctx, "exec cat", "agent", pipes));
+    fails(deliver(ctx, 8, pipes[0], mac), DENIED);
+    fails(deliver(ctx, 8, pipes[1], ids[0]), DENIED);
+    fails(deliver(ctx, 8, 5, ids[0]), DENIED);
+    ok(deliver(ctx, 8, pipes[0], ids[0]));
+    hirsel_core_socket_drop(ctx, pipes[0]);
+    pipes[0] = 0;
+    char data[64];
+    Buffer got = {data, 0, sizeof data};
+    while (ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &got, 64, 0, 0, 0, 0))) {}
+    assert(got.len == sizeof TOKEN + 3 && !memcmp(data, "<<" TOKEN ">>", got.len));
+    finish(ctx, proc, pipes);
+
+    // Another approved role, a plain pipe and a child that is gone all refuse.
+    static const struct { const char *script, *role; } wrong[] = {{"exec cat", "vault"}, {"exec cat", 0}, {"exit 0", "agent"}};
+    for (int i = 0; i < 3; i++) {
+        proc = ok(start(ctx, wrong[i].script, wrong[i].role, pipes));
+        got.len = 0;
+        // End of output, and then the exit itself, without reaping the child.
+        if (i == 2) while (ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &got, 64, 0, 0, 0, 0))) {}
+        if (i == 2) usleep(100000);
+        Outcome gone = deliver(ctx, 8, pipes[0], both);
+        fails(gone, DENIED);
+        assert(!gone.value);
+        finish(ctx, proc, pipes);
+    }
+
+    // The child closed its input but still runs. The failed write spends the pipe.
+    proc = ok(start(ctx, "exec 0<&-; echo; sleep 1", "agent", pipes));
+    got.len = 0;
+    ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &got, 64, 0, 0, 0, 0));
+    Outcome closed = deliver(ctx, 8, pipes[0], both);
+    assert(closed.error == CLOSED || closed.error == DENIED);
+    fails(deliver(ctx, 8, pipes[0], both), DENIED);
+    finish(ctx, proc, pipes);
+
+    // Nothing left while stdout was full, so the deadline does not spend it. A broken pipe does.
+    static char fill[65536];
+    int size = fcntl(stdout_end, F_SETPIPE_SZ, sizeof fill);
+    assert(size == (int)sizeof fill && write(stdout_end, fill, sizeof fill) == size);
+    Outcome late = send_until(ctx, 7, 5, both, now() + 30000000);
+    fails(late, LATE);
+    assert(!late.value && read(out, fill, sizeof fill) == size);
+    ok(deliver(ctx, 7, 5, both));
+    waits_in(out, "<<" TOKEN ">>");
+    // One page of room takes part of a longer message. Those bytes are already exposed.
+    assert(write(stdout_end, fill, sizeof fill - 4096) == size - 4096);
+    memset(fill, 'x', sizeof fill);
+    Word mark[] = {0, 0, 0, 0}, at = now() + 30000000;
+    Buffer wire = {fill, 8192, 0}, held = {&both, 1, 1}, marks = {mark, 4, 4};
+    Word words[] = {(Word)&wire, (Word)&held, (Word)&marks, 1, 3, at, 0, 0};
+    late = OP(7, 5, words);
+    fails(late, LATE);
+    assert(late.value == 1 && read(out, fill, sizeof fill) == size);
+    fails(deliver(ctx, 7, 5, both), DENIED);
+    waits_in(out, "");
+}
+
+static uint8_t live(Word ctx, Word cfg, Word unused) {
+    (void)unused;
+    captures(ctx);
+    sends(ctx, cfg);
+    assert(scanned);
+    return 0;
+}
+static uint8_t broken(Word ctx, Word cfg, Word unused) {
+    (void)cfg; (void)unused;
+    Word both = token(ctx, PLAIN), ids[3] = {9, 9, 9};
+    close(in);
+    Outcome end = capture(ctx, 7, PARSE, "mac", LINE, 64, ids);
+    assert(ok(end) == 1 && !ids[0] && !ids[1]);
+    close(out);
+    Outcome r = deliver(ctx, 7, 5, both);
+    fails(r, CLOSED);
+    assert(r.value == 1);
+    fails(deliver(ctx, 7, 5, both), DENIED);
+    return 0;
+}
+// Without a table no delivery use can be created, and no stream byte is read.
+static uint8_t ungranted(Word ctx, Word cfg, Word unused) {
+    (void)cfg; (void)unused;
+    Word ids[3], pipes[3];
+    feed(TOKEN "\n");
+    fails(capture(ctx, 7, PARSE, "mac stdout_plain", LINE, 64, ids), INVALID);
+    fails(capture(ctx, 7, PARSE, "host_stdin(agent)", LINE, 64, ids), INVALID);
+    ok(capture(ctx, 7, PARSE, "mac", LINE, 64, ids));
+    fails(deliver(ctx, 7, 5, ids[0]), DENIED);
+    fails(start(ctx, "exit 0", "agent", pipes), DENIED);
+    waits_in(out, "");
+    return 0;
+}
+
+static int master, stage;
+typedef struct { const char *prompt, *line; int hidden, echoed; } Typist;
+static void expect(const char *want) {
+    static char got[4096];
+    static size_t n;
+    char *at;
+    while (!(at = memmem(got, n, want, strlen(want)))) {
+        assert(n < sizeof got);
+        ssize_t more = read(master, got + n, sizeof got - n);
+        assert(more > 0);
+        n += more;
+    }
+    // Nothing else was shown first.
+    assert(at == got);
+    n -= strlen(want);
+    memmove(got, got + strlen(want), n);
+}
+static void *type(void *arg) {
+    Typist *t = arg;
+    struct termios m = {0};
+    expect(t->prompt);
+    assert(!tcgetattr(master, &m) && (m.c_lflag & ECHO ? 0 : 1) == t->hidden);
+    if (!t->line) { assert(!kill(getpid(), SIGHUP)); return 0; }
+    assert(write(master, t->line, strlen(t->line)) == (ssize_t)strlen(t->line));
+    if (t->echoed) expect(t->line[strlen(t->line) - 1] == '\n' ? "typed\r\n" : "");
+    else expect("\r\n");
+    return 0;
+}
+static Outcome ask(Word ctx, uint8_t mode, const char *prompt, void *target, const char *line) {
+    struct termios before = {0}, after = {0};
+    Typist t = {prompt, line, mode == 6, mode == 5};
+    pthread_t thread;
+    assert(!tcgetattr(master, &before) && before.c_lflag & ECHO);
+    if (line || stage == 2) assert(!pthread_create(&thread, 0, type, &t));
+    Word words[] = {(Word)prompt, strlen(prompt), (Word)target, 1, 3, now() + (line ? 4000000000 : 50000000)};
+    Outcome r = OP(mode, 29, words);
+    if (line) assert(!pthread_join(thread, 0));
+    assert(!tcgetattr(master, &after) && !memcmp(&before, &after, sizeof before));
+    return r;
+}
+static uint8_t terminal(Word ctx, Word cfg, Word unused) {
+    (void)cfg; (void)unused;
+    char room[16] = "name=";
+    Buffer line = {room, 5, 10}, plain = {ROLE(PLAIN), 0};
+    if (stage) {
+        // No controlling terminal, no grant, or a hangup while the terminal is quiet.
+        Outcome r = ask(ctx, 6, "secret: ", &plain, 0);
+        fails(r, stage == 1 ? 1 : 0x900000008);
+        return 0;
+    }
+    feed("stdin");
+    assert(ok(ask(ctx, 5, "name: ", &line, "typed\n")) == 5);
+    assert(line.len == 10 && !memcmp(room, "name=typed", 10));
+    fails(ask(ctx, 5, "again: ", &line, "typed\n"), 4);
+    assert(line.len == 10);
+
+    // The policy refuses before the prompt is shown, and only the terminal's own row counts.
+    Buffer other = {ROLE("host_stdin(other)"), 0}, streamed = {ROLE("host_stdin(streamed)"), 0};
+    fails(ask(ctx, 6, "never: ", &other, 0), 0x100000009);
+    fails(ask(ctx, 6, "never: ", &streamed, 0), 0x100000009);
+    fails(ask(ctx, 6, "late: ", &plain, 0), 6);
+    expect("late: ");
+    Word secret = ok(ask(ctx, 6, "secret: ", &plain, TOKEN "\n"));
+    ok(deliver(ctx, 7, 5, secret));
+    waits_in(out, "<<" TOKEN ">>");
+    waits_in(0, "stdin");
+    // A kernel sees the typed length, not the room that the line was read into.
+    Operands none = {0};
+    Word see[] = {(Word)&kernels[SEE], (Word)&secret, (Word)&none, 0};
+    ok(OP(0, 0, see));
+    assert(seen_len == sizeof TOKEN - 1 && !memcmp(seen, TOKEN, seen_len));
+    return 0;
+}
+
+static uint8_t launch(Entry body, const Grants *g, Word mask) {
+    static Word params[][2] = {{2, 0}, {4, 0}, {6, 0}, {27, 0}, {28, 0}};
+    Word n = mask ? 5 : 4;
+    Word input[40] = {4194304, [5] = 1 << 2 | 1 << 4 | 1 << 6 | 1 << 27 | mask | (Word)1 << 59 | (g ? (Word)1 << 57 : 0),
+                      [6] = stdout_end | (Word)2 << 32, [7] = (Word)params, [8] = n, [29] = (Word)g, [31] = (Word)&table};
+    return hirsel_core_os_run(input, 0, body);
+}
+
+static uint8_t nothing(Word ctx, Word cfg, Word unused) { (void)ctx; (void)cfg; (void)unused; return 0; }
+
+// Fresh pipes and one process per launch.
+static int child(Entry body, const Grants *g, Word mask, int tty) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) {
+        int i[2], o[2];
+        alarm(30);
+        assert(!pipe(i) && !pipe(o) && dup2(i[0], 0) == 0);
+        in = i[1]; out = o[0]; stdout_end = o[1];
+        assert(!fcntl(in, F_SETFD, FD_CLOEXEC) && !fcntl(out, F_SETFD, FD_CLOEXEC));
+        if (tty >= 0) assert(setsid() != -1 && !ioctl(tty, TIOCSCTTY, 0));
+        if (body == terminal && stage == 1) assert(setsid() != -1);
+        if (stage == 2) {
+            // The session outlives the prompt, so only the handler restores the modes.
+            pid = fork();
+            assert(pid >= 0);
+            if (pid) {
+                int status;
+                struct termios m;
+                assert(waitpid(pid, &status, 0) == pid && WIFSIGNALED(status) && WTERMSIG(status) == SIGHUP);
+                assert(!tcgetattr(master, &m) && m.c_lflag & ECHO);
+                _exit(0);
+            }
+        }
+        _exit(launch(body, g, mask));
+    }
+    int status;
+    assert(waitpid(pid, &status, 0) == pid);
+    if (!WIFEXITED(status)) fprintf(stderr, "launch ended with %#x\n", status);
+    assert(WIFEXITED(status));
+    return WEXITSTATUS(status);
+}
+
+int main(void) {
+    for (int i = 0; i < ROWS; i++) {
+        kernels[i] = (Row){.version = i != ABSENT, .inputs = 1, .outputs = 2, .updated = NONE, .disclosed = 1, .stage = 129,
+                           .steps = 1, .entry = parse, .input = &stream, .output = counted};
+        hex(kernels[i].contract, LAB);
+    }
+    kernels[SEE] = (Row){.version = 1, .inputs = 1, .updated = NONE, .steps = 1, .entry = observe, .input = &key};
+    kernels[MIXED].output = fixed;
+    Grants all = {3, approved}, none = {0, approved};
+    const Word tty = 1 << 28;
+    assert(!child(live, &all, 0, -1) && !child(broken, &all, 0, -1));
+    assert(!child(ungranted, 0, 0, -1) && !child(ungranted, &none, 0, -1));
+
+    // Startup refuses every table that is not canonical.
+    const Grant bad[][2] = {
+        {{1, 1, 0, 0, 0}, {1, 2, 0, 0, 0}}, {{2, 1, ROLE("a"), 0}, {1, 1, 0, 0, 0}},
+        {{2, 1, ROLE("b"), 0}, {2, 1, ROLE("a"), 0}}, {{2, 1, ROLE("ab"), 0}, {2, 1, ROLE("a"), 0}},
+        {{1, 0, 0, 0, 0}, {2, 1, ROLE("a"), 0}}, {{1, 4, 0, 0, 0}, {2, 1, ROLE("a"), 0}},
+        {{0, 1, 0, 0, 0}, {2, 1, ROLE("a"), 0}}, {{1, 1, ROLE("a"), 0}, {2, 1, ROLE("a"), 0}},
+        {{1, 1, 0, 0, 0}, {2, 1, ROLE("A"), 0}}, {{1, 1, 0, 0, 0}, {2, 1, "", 0, 0}},
+        {{1, 1, 0, 0, 0}, {3, 1, ROLE("a"), 0}}, {{1, 1, 0, 0, 1}, {2, 1, ROLE("a"), 0}}};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        Grants g = {2, bad[i]};
+        assert(child(nothing, &g, 0, -1));
+    }
+    assert(!child(nothing, &all, 0, -1));
+
+    int slave;
+    const Grant typed[] = {{1, 1, 0, 0, 0}, {2, 1, ROLE("agent"), 0}, {2, 2, ROLE("streamed"), 0}};
+    Grants from_tty = {3, typed};
+    for (stage = 0; stage < 4; stage++) {
+        assert(!openpty(&master, &slave, 0, 0, 0));
+        // 0 a terminal, 1 none, 2 a hangup, 3 no grant.
+        int code = child(terminal, &from_tty, stage == 3 ? 0 : tty, stage == 1 ? -1 : slave);
+        if (code) fprintf(stderr, "terminal stage %d ended with %d\n", stage, code);
+        assert(!code);
+        close(slave);
+        close(master);
+    }
+    puts("Terminal lines, plaintext delivery and stream capture kept their grants, bytes and refusals");
+}

@@ -1,18 +1,24 @@
+// One terminal line. `data` has room for 1025 bytes. `terminal` 1 reads /dev/tty and 0 fd 0.
+// The capabilities and the kernel both spell this record.
+struct PromptLine {
+    data: u64, terminal: u64, prompt: u64, prompt_len: u64, hidden: u64
+}
+
 @private_kernel
-fn tty_set(buf: u64) -> u64 noalloc {
-    let mut rc = tty_modes(buf, true)
+fn tty_set(fd: u64, buf: u64) -> u64 noalloc {
+    let mut rc = tty_modes(fd, buf, true)
     while rt.sys_errno(rc) == 4 {
-        rc = tty_modes(buf, true)
+        rc = tty_modes(fd, buf, true)
     }
     rc
 }
 
 @private_kernel
-fn tty_restore(saved: u64) -> u64 noalloc {
+fn tty_restore(fd: u64, saved: u64) -> u64 noalloc {
     let mask = [1 << 21]
     let old = rt.stack_alloc(8, 8)
     let blocked = c.hirsel_core_host_rt_sigprocmask(0, rt.ptr(mask), old)
-    let rc = tty_finish(saved)
+    let rc = tty_finish(fd, saved)
     if blocked == 0 {
         let prior = c.hirsel_core_host_rt_sigprocmask(2, old, 0)
     }
@@ -26,9 +32,10 @@ fn tty_emergency() noalloc {
     let p = rt.atomic_load64(rt.process_word(), Acquire)
     if p != 0 && rt.atomic_load64(p + rt.offset_of(KernelState, tty_active), Acquire) != 0 {
         let live = rt.stack_alloc(80, 8)
+        let fd = rt.load64(p + rt.offset_of(KernelState, tty_fd))
         rt.zero(live, 80)
         let quiet = p + rt.offset_of(KernelState, tty_quiet)
-        let mut ok = tty_modes(live, false) == 0
+        let mut ok = tty_modes(fd, live, false) == 0
         let mut i = 0
         while ok && i < 80 {
             let ignore = if tty_darwin() && i == 24 {
@@ -43,7 +50,7 @@ fn tty_emergency() noalloc {
             i = i + 4
         }
         if ok {
-            let restored = tty_restore(p + rt.offset_of(KernelState, tty_saved))
+            let restored = tty_restore(fd, p + rt.offset_of(KernelState, tty_saved))
         }
     }
 }
@@ -118,10 +125,49 @@ fn prompt_due(ctx: u64, clock: u64, at: u64) -> u64 noalloc {
     }
 }
 
+// Darwin's kqueue refuses /dev/tty, so its nonblocking descriptor is read in short turns.
 @private_kernel
-fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome noalloc {
+fn prompt_wait(ctx: u64, fd: u64, clock: u64, at: u64) -> u64 noalloc {
+    if tty_darwin() && fd != 0 {
+        if !hirsel_core_direct_yield(ctx) {
+            let waited = c.hirsel_core_host_poll(0, 0, 20)
+        }
+        1
+    } else {
+        hirsel_core_io_wait(ctx, fd, 1, clock, at, 0, false)
+    }
+}
+
+// The answer is a prompt error.
+@private_kernel
+fn prompt_show(ctx: u64, line: u64, fd: u64, clock: u64, at: u64) -> u64 noalloc {
+    let l = rt.borrow(PromptLine, line)
+    let mut done = 0
+    let mut error = 0
+    while error == 0 && done < l.prompt_len {
+        error = prompt_due(ctx, clock, at)
+        if error == 0 {
+            let rc = c.hirsel_core_host_write(fd, l.prompt + done, l.prompt_len - done)
+            let code = rt.sys_errno(rc)
+            if code == 0 {
+                done = done + rc
+            } else if code == 11 || code == 35 {
+                let waited = c.hirsel_core_host_poll(0, 0, 5)
+            } else if code != 4 {
+                error = (code << 32) | 8
+            }
+        }
+    }
+    error
+}
+
+@private_kernel
+fn prompt_input(ctx: u64, line: u64, fd: u64, saved: u64, clock: u64, at: u64) -> Outcome noalloc {
+    let l = rt.borrow(PromptLine, line)
+    let data = l.data
+    let hidden = l.hidden != 0
     let mac = tty_darwin()
-    let erase = rt.load8(
+    let mut erase = rt.load8(
         saved
             + (
                 if mac {
@@ -131,7 +177,7 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
                 }
             ),
     )
-    let kill = rt.load8(
+    let mut kill = rt.load8(
         saved
             + (
                 if mac {
@@ -141,7 +187,7 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
                 }
             ),
     )
-    let eof = rt.load8(
+    let mut eof = rt.load8(
         saved
             + (
                 if mac {
@@ -156,16 +202,23 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
     } else {
         0
     }
+    if !hidden {
+        // The line discipline echoed and edited a visible line already.
+        erase = off
+        kill = off
+        eof = off
+    }
     let buf = rt.stack_alloc(256, 8)
     let mut n = 0
+    let mut ended = false
     let mut lost = false
     let mut done = false
     let mut error = prompt_due(ctx, clock, at)
     while !done && error == 0 {
-        let rc = hirsel_core_io_wait(ctx, 0, 1, clock, at, 0, false)
+        let rc = prompt_wait(ctx, fd, clock, at)
         error = prompt_due(ctx, clock, at)
         if error == 0 && rt.sys_errno(rc) == 0 && rc != 0 {
-            let count = c.hirsel_core_host_read(0, buf, 256)
+            let count = c.hirsel_core_host_read(fd, buf, 256)
             if count > 256 {
                 let code = rt.sys_errno(count)
                 if code != 4 && code != 11 && code != 35 {
@@ -178,13 +231,16 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
                     let b = rt.load8(buf + i)
                     if b == 10 {
                         done = true
+                        ended = true
                         if n > 0 && rt.load8(data + n - 1) == 13 {
                             n = n - 1
                             rt.wipe(data + n, 1)
                         }
-                        let newline = [10]
-                        let wrote = c.hirsel_core_host_write(0, rt.ptr(newline), 1)
-                        if n == 0 {
+                        if hidden {
+                            let newline = [10]
+                            let wrote = c.hirsel_core_host_write(fd, rt.ptr(newline), 1)
+                        }
+                        if n == 0 && hidden {
                             error = 3
                         }
                     } else if b != off && b == eof {
@@ -219,7 +275,7 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
     if error == 0 {
         if lost || n > 1024 {
             error = 4
-        } else if n == 0 {
+        } else if n == 0 && !ended {
             error = 5
         }
     }
@@ -237,15 +293,24 @@ fn prompt_input(ctx: u64, data: u64, saved: u64, clock: u64, at: u64) -> Outcome
 }
 
 @private_kernel
-fn prompt_terminal(ctx: u64, data: u64, clock: u64, at: u64) -> Outcome noalloc {
+fn prompt_terminal(ctx: u64, line: u64, fd: u64, clock: u64, at: u64) -> Outcome noalloc {
     let p = kernel_state()
+    let hidden = rt.borrow(PromptLine, line).hidden != 0
     let saved = p + rt.offset_of(KernelState, tty_saved)
     let quiet = p + rt.offset_of(KernelState, tty_quiet)
     let active = p + rt.offset_of(KernelState, tty_active)
     rt.zero(saved, 80)
     let mut r = outcome(0, 0, 0u8)
     r.error = 1
-    if tty_modes(saved, false) == 0 {
+    if tty_modes(fd, saved, false) != 0 {
+        r.error = 1
+    } else if !hidden {
+        r.error = prompt_show(ctx, line, fd, clock, at)
+        if r.error == 0 {
+            r = prompt_input(ctx, line, fd, saved, clock, at)
+        }
+    } else {
+        rt.store64(p + rt.offset_of(KernelState, tty_fd), fd)
         rt.copy(quiet, saved, 80)
         if tty_darwin() {
             rt.store64(quiet + 24, rt.load64(saved + 24) & 0xfffffffffffffae7)
@@ -258,10 +323,14 @@ fn prompt_terminal(ctx: u64, data: u64, clock: u64, at: u64) -> Outcome noalloc 
         rt.zero(prior, 640)
         if tty_handlers(true, prior) {
             rt.atomic_store64(active, 1, Release)
-            let rc = tty_set(quiet)
+            let rc = tty_set(fd, quiet)
             if rc == 0 {
-                r = prompt_input(ctx, data, saved, clock, at)
-                let restored = tty_restore(saved)
+                // Echo is off before the prompt invites any typing.
+                r.error = prompt_show(ctx, line, fd, clock, at)
+                if r.error == 0 {
+                    r = prompt_input(ctx, line, fd, saved, clock, at)
+                }
+                let restored = tty_restore(fd, saved)
                 if restored != 0 {
                     r.value = 0
                     r.error = (rt.sys_errno(restored) << 32) | 8
@@ -284,7 +353,7 @@ fn prompt_terminal(ctx: u64, data: u64, clock: u64, at: u64) -> Outcome noalloc 
 @private_kernel
 pub fn hirsel_core_prompt_line(
     ctx: u64,
-    data: u64,
+    line: u64,
     clock: u64,
     at: u64,
     site: u64,
@@ -300,8 +369,11 @@ pub fn hirsel_core_prompt_line(
         ) {
         r.error = prompt_due(ctx, clock, at)
         if r.error == 0 {
+            let fd = rt.borrow(PromptLine, line).terminal
+            // A stdin reader competes for the line when stdin is a terminal too.
+            let shared = fd == 0 || tty_modes(0, rt.stack_alloc(80, 8), false) == 0
             lock(mutex)
-            let busy = state.prompting != 0 || state.stdin_readers != 0
+            let busy = state.prompting != 0 || (shared && state.stdin_readers != 0)
             if !busy {
                 state.prompting = 1
             }
@@ -309,7 +381,7 @@ pub fn hirsel_core_prompt_line(
             if busy {
                 r.error = 2
             } else {
-                r = prompt_terminal(ctx, data, clock, at)
+                r = prompt_terminal(ctx, line, fd, clock, at)
                 lock(mutex)
                 state.prompting = 0
                 unlock(mutex)

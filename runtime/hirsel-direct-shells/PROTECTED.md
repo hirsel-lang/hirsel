@@ -51,16 +51,17 @@ All records are little-endian and 8-aligned. `ANY` is `u64::MAX`, `NONE` is `u32
 | 32 | length or `ANY` |
 | 40, 48 | `role:capability` text, u32 length |
 | 52 | u32 issuer: 0 takes `capability` as a secret use, 2 takes only a right of this contract |
-| 56, 60 | u32 mode, zero |
+| 56, 60 | u32 mode, zero. Mode 1 is a [captured stream](#stream-capture) |
 
 | Output row offset (72 bytes) | Field |
 |---:|---|
 | 0 | layout ID |
 | 32, 40 | stage offset, length (`ANY` only for the last output, after the fixed stage) |
 | 48, 56 | child rights text, u32 length (0 takes the caller's `uses`) |
-| 60, 64 | zero, mask of the inputs whose origin the child keeps |
+| 60, 64 | u32 1 for a child whose length is in the stage (mode 9 only), mask of the inputs whose origin the child keeps |
 
-An updated input, a nonzero input mode and issuer 1 are denied.
+Mode 0 denies an updated input, a nonzero input mode, a counted output and issuer 1.
+An input view has the length of the Secret, also for one that was typed.
 
 The operands are `a*, a_len, b*, b_len, requested_len, uses*, uses_len, random`.
 A witness needs the live Random handle. Otherwise `random` is 0.
@@ -93,3 +94,94 @@ compare each credential are linked. A begin closes the previous generation. A
 failed commit or delivery closes the issuer, and later calls return Uncertain.
 Access ends 30 seconds after issue. The issuer remembers which bytes it bound, not
 the bytes themselves, and never holds them alive.
+
+# Terminal, plaintext delivery and capture
+
+`hirsel_core_secret_delivery_io` marks modes 5 to 9 of op 254. A run that records refuses all
+of them before any other check, so no terminal, stream or child is touched: modes 5 and 6
+return `0x4000000300000008`, modes 7 to 9 return 1.
+
+| Mode | `handle` | Operand | Result in `value` |
+|---:|---|---|---|
+| 5 read a line | ControllingTerminal (29) | `prompt*, prompt_len, out_bytes*, until` | bytes appended |
+| 6 read a Secret | ControllingTerminal (29) | `prompt*, prompt_len, uses*, until` | Secret |
+| 7 send to stdout | Stdout (5) | `wire*, secrets*, marks*, until, 0, 0` | 0 |
+| 8 send to a child | stdin pipe with a role | `wire*, secrets*, marks*, until, 0, 0` | 0 |
+| 9 capture | Stdin (7) or a child's output pipe | `descriptor*, keys*, operands*, stage_out*, framing, max_bytes, until` | 0, or 1 if the input ended before its first byte |
+
+`until` is `kind, clock, deadline_ns`. `out_bytes`, `uses`, `wire`, `secrets` and `marks` are
+borrowed `{pointer, length, capacity}` headers. The last three are the arguments of
+`hirsel_core_host_send_secret`. A deadline in modes 7 and 8 needs the monotonic clock (3).
+
+| Error | Modes 5 and 6 | Modes 7 and 8 | Mode 9 |
+|---:|---|---|---|
+| 1 | NotTerminal | Denied | Denied |
+| 2 | Busy | Invalid | Invalid |
+| 3 | Empty (mode 6) | Closed | Tampered |
+| 4 | TooLong | TimedOut | Capacity, with requested bytes in `value` and available in `written` |
+| 5 | Eof | Aborted | TimedOut |
+| 6 | TimedOut | Other | Aborted |
+| 7 | Aborted | | Other |
+| 8 | Other | | |
+| 9 | Policy (mode 6), as for op 182 | | |
+
+The high half holds the errno of Other or the SecretError of Policy. An ungranted terminal
+handle or a malformed operand gives `0x900000008`, as for op 182.
+
+## Launch record
+
+The record keeps its 320 bytes. ControllingTerminal is kind 28: bit 28 of the word at
+input + 40, the parameter row `{28, 0}` and handle 29.
+
+Bit 57 of the same word says that the word at input + 232 points to the disclosures,
+`{u64 count, rows*}`. A clear bit, a null pointer or a zero count approves nothing.
+
+| Disclosure offset (32 bytes) | Field |
+|---:|---|
+| 0 | u32 recipient: 1 `stdout_plain`, 2 `host_stdin(role)` |
+| 4 | u32 sources: bit 0 the terminal (mode 6), bit 1 a stream (mode 9) |
+| 8, 16 | role text, u64 length. Both 0 for `stdout_plain`, otherwise 1 to 64 bytes of `[a-z0-9_-]` |
+| 24 | zero |
+
+Rows ascend by recipient and then by role bytes, without duplicates. Startup refuses any
+other table. The rows must stay read-only for the whole launch.
+
+## Terminal
+
+Both modes open `/dev/tty` for each line and never use stdin or stdout. A process without a
+controlling terminal gets 1. A line has at most 1024 bytes without its end. Mode 5 leaves the
+terminal modes alone and appends within the buffer's capacity. A longer line gives TooLong and
+appends nothing. Mode 6 checks the uses, charges the Secret and turns echo off before it shows
+the prompt. It restores the modes on return, and a fatal signal restores them first.
+
+## Delivery
+
+`stdout_plain` and `host_stdin(<role>)` are secret uses that only modes 6 and 9 can create,
+and only with a disclosure for the same recipient, role and source. A seal, a launch grant and
+a derived Secret refuse them. Sharing keeps them and narrowing can only drop them. A policy
+holds at most one `host_stdin`.
+
+Before the first byte, modes 7 and 8 check the disclosure, the destination and the exact use of
+every inserted Secret. The role of a pipe is fixed when op 253 launches the child, and the child
+must still run. The message is assembled once and wiped on every path. If a send fails after its
+first write, the stdout or pipe is spent: `value` is 1, and every later send there is Denied.
+Ordinary writes still work. `value` is 0 when no byte was written.
+
+## Stream capture
+
+Mode 9 reads one frame, runs a qualified kernel over it and publishes its children. The
+descriptor has one input, with mode 1, length `ANY` and issuer 0. Every output has 1 at offset 60
+and a fixed slot: a u64 length and then the bytes. The child gets exactly that many bytes, and
+`u64::MAX` publishes none. A longer length than the slot holds is Invalid. Rights length 0
+takes the caller's `uses`. `keys` is unused and `requested_len` is 0.
+
+| `framing` | The frame ends | The view leaves out |
+|---:|---|---|
+| 0 line | at the first LF, or the end of input | that LF. A CR stays |
+| 1 framed | at the first empty line, or the end of input | the empty line |
+
+`max_bytes` is 1 to 1048576 and is charged before the first read. A longer frame is Invalid.
+The shell reads one byte at a time, so the bytes after a frame stay in the stream. The bytes of
+a refused or interrupted frame are wiped and lost.
+
+The [delivery probe](tests/secret_delivery.c) uses real pipes, children and a pseudoterminal.

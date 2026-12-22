@@ -273,7 +273,7 @@ static uint8_t calls(Word ctx, Word cfg, Word unused) {
     refuse(ctx, SEE, key, (Operands){.uses = ROLE("mac")}, 2);
     refuse(ctx, SEE, key, (Operands){.a_len = 1}, 2);
     Word words[] = {(Word)&rows[SEE], (Word)&key, (Word)&none, 0};
-    assert(OP(0, 24, words).error == 1 && OP(5, 0, words).error == 1 && OP(0, 0, 0).error == 1);
+    assert(OP(0, 24, words).error == 1 && OP(10, 0, words).error == 1 && OP(0, 0, 0).error == 1);
 
     // The witness is live entropy only. Tag 0 publishes one child, 1 both, others none.
     Operands o = {.a = "\0", .a_len = 1, .random = 0};

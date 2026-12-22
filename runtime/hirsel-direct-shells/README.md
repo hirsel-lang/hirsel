@@ -1698,7 +1698,7 @@ Startup refuses any launcher state that it can see. `hirsel run`, `test` and
 `deploy` must still refuse `Exec=host` themselves, since a launch that passes
 no such state looks like a standalone start.
 
-The operand is an 8-byte-aligned block of thirteen u64 words. A text or list is
+The operand is an 8-byte-aligned block of fourteen u64 words. A text or list is
 the address of a borrowed `{pointer, length, capacity}` header, and a list's elements are such headers.
 
 | Byte offset | Contents |
@@ -1709,11 +1709,12 @@ the address of a borrowed `{pointer, length, capacity}` header, and a list's ele
 | 24 | set* list of 48-byte name and value pairs |
 | 32 | remove* list of names |
 | 40 | cwd* text, empty for the startup directory, otherwise taken from it |
-| 48, 56, 64 | stdin, stdout, stderr: 0 caller, 1 pipe, 2 discard |
+| 48, 56, 64 | stdin, stdout, stderr: 0 caller, 1 pipe, 2 discard. Stdin also takes 3, a pipe that carries a [delivery role](PROTECTED.md#delivery) |
 | 72 | 1 gives the command the terminal, otherwise 0 |
 | 80, 88, 96 | on success, the stdin, stdout and stderr pipe handles, or 0 |
+| 104 | role* text for stdin 3, otherwise 0 and not read |
 
-Success returns the Proc in `value`. A failure leaves the last three words
+Success returns the Proc in `value`. A failure leaves the three pipe words
 unchanged. Every handle is owned: use `hirsel_core_exec_wait` and
 `hirsel_core_exec_signal`, drop the Proc with `hirsel_core_media_drop`, and use the pipe
 exports of [Exec](#served-exec-and-places-prefixes). The wait value is the
@@ -1721,7 +1722,7 @@ exit status, or 256 plus the signal number.
 
 | `error` | Cause |
 |---|---|
-| 1 | no grant, another handle, a zero operand, an unknown mode, or a run that may not launch host commands |
+| 1 | no grant, another handle, a zero operand, an unknown mode, a role without a disclosure, or a run that may not launch host commands |
 | 3 | the task is cancelled |
 | 5 | no memory within the task's budget |
 | `4 \| (7 << 32)` | over 65536 arguments or `PATH` entries, 4096 changes, or 8 MiB of text or candidates |

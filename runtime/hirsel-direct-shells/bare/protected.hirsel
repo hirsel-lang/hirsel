@@ -57,7 +57,13 @@ struct ProtectedCall {
     charge: u64,
     pins: Inline[u64, 4],
     origins: Inline[u64, 4],
-    children: Inline[u64, 4]
+    children: Inline[u64, 4],
+    // The staged frame of mode 9, its length and its charge.
+    source: u64,
+    source_len: u64,
+    source_max: u64,
+    // A prompted Secret is shorter than its backing.
+    lengths: Inline[u64, 4]
 }
 
 struct ProtectedView { data: u64, len: u64, cap: u64 }
@@ -138,8 +144,10 @@ fn protected_contract_linked(cfg: u64, text: u64) -> bool noalloc {
     found
 }
 
+// A capture kernel takes its first input from a stream and sizes each child in the stage.
+// Neither mode accepts the other's rows.
 @private_kernel
-fn protected_shape(kernel: u64) -> bool noalloc {
+fn protected_shape(kernel: u64, capture: bool) -> bool noalloc {
     let k = rt.borrow(ProtectedKernel, kernel)
     let inputs = k.counts & 0xffffffff
     let outputs = k.counts >> 32
@@ -164,7 +172,15 @@ fn protected_shape(kernel: u64) -> bool noalloc {
     while ok && i < inputs {
         let row = rt.borrow(ProtectedInput, k.inputs + i * bytes[ProtectedInput])
         // The table has no operator-provisioned issuer and no in-place update yet.
-        ok = row.mode == 0 && ((row.issuer >> 32) == 0 || (row.issuer >> 32) == 2) && row.role != 0
+        ok = row.role != 0
+            && if capture {
+                inputs == 1
+                    && row.mode == 1
+                    && row.n == 0xffffffffffffffff
+                    && (row.issuer >> 32) == 0
+            } else {
+                row.mode == 0 && ((row.issuer >> 32) == 0 || (row.issuer >> 32) == 2)
+            }
         i = i + 1
     }
     i = 0
@@ -173,12 +189,15 @@ fn protected_shape(kernel: u64) -> bool noalloc {
         // The disclosed suffix never overlaps a child.
         ok = (row.parents >> inputs) == 0
             && row.at <= k.stage - k.disclosed
-            && if row.n == 0xffffffffffffffff {
+            && (row.rights_len >> 32) == if capture { 1 } else { 0 }
+            && if capture {
+                row.n > 8 && row.n <= k.stage - k.disclosed - row.at
+            } else if row.n == 0xffffffffffffffff {
                 i + 1 == outputs
             } else {
                 row.n != 0 && row.n <= k.stage - k.disclosed - row.at && row.rights_len != 0
             }
-            && (row.rights_len == 0 || row.rights != 0)
+            && ((row.rights_len & 0xffffffff) == 0 || row.rights != 0)
         i = i + 1
     }
     ok
@@ -266,6 +285,7 @@ fn protected_pin(cfg: u64, call: u64) -> u64 noalloc {
     let contract = s.kernel + rt.offset_of(ProtectedKernel, contract)
     let pins = call + rt.offset_of(ProtectedCall, pins)
     let origins = call + rt.offset_of(ProtectedCall, origins)
+    let lengths = call + rt.offset_of(ProtectedCall, lengths)
     let mut error = 0
     acquire(cfg)
     let mut i = 0
@@ -284,6 +304,7 @@ fn protected_pin(cfg: u64, call: u64) -> u64 noalloc {
         if held {
             rt.store64(pins + 8 * i, secret_backing(p))
             rt.store64(origins + 8 * i, rt.load64(p + 40))
+            rt.store64(lengths + 8 * i, rt.load64(p + 24))
         } else {
             error = 1
         }
@@ -293,7 +314,7 @@ fn protected_pin(cfg: u64, call: u64) -> u64 noalloc {
     while error == 0 && i < s.inputs {
         let row = rt.borrow(ProtectedInput, k.inputs + i * bytes[ProtectedInput])
         if row.n != 0xffffffffffffffff
-            && rt.borrow(SecretBacking, rt.load64(pins + 8 * i)).capacity != row.n {
+            && rt.load64(lengths + 8 * i) != row.n {
             error = 2
         }
         i = i + 1
@@ -381,20 +402,39 @@ fn protected_reserve(ctx: u64, call: u64) -> Outcome noalloc {
         i = i + 1
     }
     if answer.error == 0 {
-        let n = protected_scratch(s.kernel) + k.scratch + 7 + s.stage
-        // Recorded derivations keep the charge of their child alone.
-        let charge = if (k.tag >> 32) == 0 {
-            k.witness + k.scratch + s.stage
+        answer = protected_work(ctx, call)
+    }
+    answer
+}
+
+// Admit the working block, and the staged frame of a capture.
+@private_kernel
+fn protected_work(ctx: u64, call: u64) -> Outcome noalloc {
+    let s = rt.borrow_mut(ProtectedCall, call)
+    let k = rt.borrow(ProtectedKernel, s.kernel)
+    let mut answer = result(0, 0, 0)
+    let n = protected_scratch(s.kernel) + k.scratch + 7 + s.stage
+    // Recorded derivations keep the charge of their child alone.
+    let charge = if (k.tag >> 32) == 0 {
+        k.witness + k.scratch + s.stage
+    } else {
+        0
+    }
+    let a = c.hirsel_core_alloc(ctx, 0, n, 8, charge, false, 0u8)
+    if a.ptr == 0 {
+        answer = result(a.requested, 4, a.available)
+    } else {
+        rt.zero(a.ptr, n)
+        s.work = a.ptr
+        s.charge = charge
+    }
+    if answer.error == 0 && s.source_len != 0 {
+        let frame = c.hirsel_core_alloc(ctx, 0, s.source_len, 8, s.source_len, false, 0u8)
+        if frame.ptr == 0 {
+            answer = result(frame.requested, 4, frame.available)
         } else {
-            0
-        }
-        let a = c.hirsel_core_alloc(ctx, 0, n, 8, charge, false, 0u8)
-        if a.ptr == 0 {
-            answer = result(a.requested, 4, a.available)
-        } else {
-            rt.zero(a.ptr, n)
-            s.work = a.ptr
-            s.charge = charge
+            s.source = frame.ptr
+            s.source_max = s.source_len
         }
     }
     answer
@@ -430,12 +470,16 @@ fn protected_run(call: u64) -> bool noalloc {
     let k = rt.borrow(ProtectedKernel, s.kernel)
     let o = rt.borrow(ProtectedOperands, s.operands)
     let pins = call + rt.offset_of(ProtectedCall, pins)
+    let lengths = call + rt.offset_of(ProtectedCall, lengths)
     let views = rt.stack_alloc(216, 8)
     let mut at = views
     let mut i = 0
+    if s.source != 0 {
+        at = protected_view(at, s.source, s.source_len, 0)
+    }
     while i < s.inputs {
         let b = rt.borrow(SecretBacking, rt.load64(pins + 8 * i))
-        at = protected_view(at, b.data, b.capacity, 0)
+        at = protected_view(at, b.data, rt.load64(lengths + 8 * i), 0)
         i = i + 1
     }
     at = protected_view(at, s.work, k.witness, 0)
@@ -446,21 +490,29 @@ fn protected_run(call: u64) -> bool noalloc {
     k.entry(views) == 0u8
 }
 
+// The outputs that the variant tag in the stage selects.
+@private_kernel
+fn protected_mask(call: u64) -> u64 noalloc {
+    let k = rt.borrow(ProtectedKernel, rt.borrow(ProtectedCall, call).kernel)
+    if k.variant_count == 0 {
+        0xffffffffffffffff
+    } else {
+        let tag = rt.load64(protected_stage(call))
+        if tag < k.variant_count {
+            rt.load64(k.variants + 8 * tag)
+        } else {
+            0
+        }
+    }
+}
+
 @private_kernel
 fn protected_publish(cfg: u64, call: u64) noalloc {
     let s = rt.borrow(ProtectedCall, call)
     let k = rt.borrow(ProtectedKernel, s.kernel)
     let children = call + rt.offset_of(ProtectedCall, children)
     let stage = protected_stage(call)
-    let mut mask = 0xffffffffffffffff
-    if k.variant_count != 0 {
-        let tag = rt.load64(stage)
-        mask = if tag < k.variant_count {
-            rt.load64(k.variants + 8 * tag)
-        } else {
-            0
-        }
-    }
+    let mask = protected_mask(call)
     let mut i = 0
     while i < s.outputs {
         let p = rt.load64(children + 8 * i)
@@ -495,6 +547,10 @@ fn protected_clear(call: u64) noalloc {
         rt.wipe(s.work, protected_scratch(s.kernel) + k.scratch + 7 + s.stage)
         c_void.hirsel_core_free(s.work, s.charge)
     }
+    if s.source != 0 {
+        rt.wipe(s.source, s.source_max)
+        c_void.hirsel_core_free(s.source, s.source_max)
+    }
 }
 
 @private_kernel
@@ -505,7 +561,7 @@ fn protected_steps(call: u64) -> u64 noalloc {
     let blocks = if k.block == 0 {
         0
     } else {
-        let n = o.a_len + o.b_len
+        let n = s.source_len + o.a_len + o.b_len
         let whole = unsigned_quotient(n, k.block)
         if whole * k.block == n {
             whole
@@ -522,7 +578,7 @@ fn protected_invoke(ctx: u64, operand: u64, site: u64) -> Outcome noalloc {
     let kernel = rt.load64(operand)
     let mut answer = denied()
     if protected_linked(cfg, kernel)
-        && protected_shape(kernel)
+        && protected_shape(kernel, false)
         && ((rt.load32(kernel + 4) != 0) || !recording(ctx)) {
         let k = rt.borrow(ProtectedKernel, kernel)
         let call = rt.stack_alloc(bytes[ProtectedCall], 8)
@@ -574,9 +630,11 @@ pub fn hirsel_core_protected_io(
     mode: u8,
     site: u64,
 ) -> Outcome noalloc {
-    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+    if mode > 4u8 {
+        hirsel_core_secret_delivery_io(ctx, handle, operand, mode, site)
+    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
         cancelled()
-    } else if operand == 0 || mode > 4u8 {
+    } else if operand == 0 {
         denied()
     } else if mode != 0u8 {
         issuer_io(ctx, handle, operand, mode, site)

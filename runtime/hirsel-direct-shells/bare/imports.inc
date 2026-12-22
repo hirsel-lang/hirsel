@@ -6,7 +6,12 @@ extern fn hirsel_core_place_ref_release(handle: u64) noalloc
 extern fn hirsel_core_place_ref_confirm(root: u64, body: u64, n: u64, time: u64) -> u64 noalloc
 extern fn hirsel_core_place_request(ctx: u64, handle: u64, fd: u64, request: u64, n: u64, dst: u64) -> u64 noalloc
 extern fn hirsel_core_place_reply(op: u64, body: u64, n: u64) -> bool noalloc
-extern fn hirsel_core_prompt_line(ctx: u64, data: u64, clock: u64, at: u64, site: u64) -> Outcome noalloc
+// One terminal line. `data` has room for 1025 bytes. `terminal` 1 reads /dev/tty and 0 fd 0.
+// The capabilities and the kernel both spell this record.
+struct PromptLine {
+    data: u64, terminal: u64, prompt: u64, prompt_len: u64, hidden: u64
+}
+extern fn hirsel_core_prompt_line(ctx: u64, line: u64, clock: u64, at: u64, site: u64) -> Outcome noalloc
 extern fn _exit(status: i32) noalloc
 extern fn hirsel_core_place_links(ctx: u64, size: u64) -> u64 noalloc
 extern fn hirsel_core_serving_admit(ctx: u64, entry: u64, rights: u64, fields: u64, length: u64, allowance: u64) -> bool noalloc
