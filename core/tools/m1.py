@@ -19,7 +19,7 @@ except ModuleNotFoundError:
     from tools.lib import hdata
 
 from case_progress import Case, run_case
-from std_native import build_result, library_sources
+from contract_exec import build_result, library_sources
 DARWIN_TARGET = 'aarch64-apple-darwin'
 DARWIN_REALTIME = frozenset({
     'dtls', 'media_bits', 'media_container', 'media_record', 'rtp', 'rtp_jitter',

@@ -975,7 +975,7 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
   and reuses the same connections.
 
 *Laws.* Each is a case of the fetch laws in
-[`http_fetch.hirsel`](../../core/std/tests/http_fetch.hirsel). A loopback
+[`http_fetch_identity.hirsel`](../../core/std/tests/http_fetch_identity.hirsel). A loopback
 `tls.accept_verified` server under a `TlsClient` rule answers with its
 `tls.verified_name`, and a loopback `tls.accept` server answers with a fixed body. The
 pool resolves URL hosts, so the servers listen on `127.0.0.1` and `127.0.0.2` under one

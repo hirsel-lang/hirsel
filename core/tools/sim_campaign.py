@@ -22,12 +22,11 @@ except ModuleNotFoundError:
 from pinned_workspace import stage as external_workspace
 
 import scratch_owner
-import std_native
 from contract_exec import lock_runner, runner_workspace
 
 # The deliberate odd-seed failure and its clean replay; core/tools/vopr/groups.hirsel holds the
 # nightly's copy of this oracle.
-CANARY = 'std@1/tests/campaign_canary/seed_residue'
+CANARY = 'local/stdtests@1/campaign_canary_laws/seed_residue'
 
 
 def expected_canary(row):
@@ -39,13 +38,18 @@ def expected_canary(row):
             and not any(key in row for key in ("recorded_run", "tape_divergence", "timed_out")))
 
 
-ROOT = std_native.ROOT
+ROOT = Path(__file__).resolve().parents[2]
 SEED = 'HIRSEL_TEST_SIM_SEED'
 DEFAULT_SEEDS = 32
 SEED_TIMEOUT_SECONDS = 300
 STALL_SECONDS = 900
 STALL_POLL_SECONDS = 10
-GENERATED_KINDS = ('contracts', 'runner-adapters', 'canary')
+# The packages outside core/programs whose laws take a campaign seed.
+LIBRARY_PACKAGES = {
+    'coretests': ROOT / 'core/core/tests',
+    'stdtests': ROOT / 'core/std/tests',
+    'std_internals': ROOT / 'core',
+}
 # The runner_calls laws the campaign adapts to the simulated network. Laws that need a
 # native engine, a persistent Place or exact event counts stay with their own tests.
 RUNNER_CALLS = (
@@ -72,27 +76,6 @@ SEED_OVERRIDES = {
 TRACE_FLOORS = {'store@1/store/bucket_test_m2_register_fence': 2}
 PROBE_MARKER = re.compile(r'^\s*// vopr probe(?: (rare))?\s*$')
 PROBE_CALL = re.compile(r'^\s*let _ = std\.prop\.sometimes\(("(?:[^"\\]|\\.)+"),')
-DIRECT = {
-    'exec:output_drains_past_limits',
-    'exec:run_until_escalates',
-    'exec:run_until_exits_early',
-    'prop:prop_tasks_script_shrink_replay',
-    'provide_parity:sim_rename_durability',
-    'provide_parity:sim_script_monotone_pick',
-    'provide_parity:sim_script_provider_isolation',
-    'provide_parity:sim_withdrawn_read_keeps_byte',
-    'provide_parity:sim_cancelled_read_keeps_byte',
-    'provide_parity:sim_captured_stop',
-}
-
-
-def unsupported_fixture(case):
-    for fixture in ('stdout', 'stderr', 'schedule', 'host_op'):
-        if getattr(case, fixture):
-            return fixture
-    return None
-
-
 def source_probes(source, path, laws):
     probes = {}
     lines = source.splitlines()
@@ -132,11 +115,13 @@ def seeded_package_inventory(probes=None, external=None):
     external = external or {}
     workspace = hdata.read(ROOT / 'core/programs/hirsel.hdata', 'pkg_v1.Workspace')
     directories = {member: ROOT / 'core/programs' / member for member in workspace['members']}
+    directories |= LIBRARY_PACKAGES
     directories |= {member: source['directory'] for member, source in external.items()}
     inventory = {}
     for member, directory in directories.items():
         if laws := seeded_package_laws(directory, probes, external.get(member, {}).get('manifest')):
             inventory[member] = laws
+    del inventory['stdtests'][CANARY]
     return inventory
 
 
@@ -161,124 +146,57 @@ def runner_laws():
     return runner
 
 
-def selected_laws(skips=None, probes=None, external=None):
-    laws = {}
-    direct = set()
-    for case in std_native.discover(ROOT, []):
-        if case.name in DIRECT or std_native.simulated_network_case(case):
-            module = case.test_of or f'tests/{case.file.stem}'
-            name = case.call.split('(')[0]
-            key = f'{case.package}@1/{module}/{name}'
-            direct.add(case.name)
-            if fixture := unsupported_fixture(case):
-                if skips is not None:
-                    skips[key] = f'unsupported campaign fixture: {fixture}'
-                continue
-            laws.setdefault('contracts', {})[key] = case
-    if DIRECT - direct:
-        raise ValueError('a direct simulation law is missing from the contract inventory')
-
-    laws['runner-adapters'] = runner_laws()
-    for package, seeded in seeded_package_inventory(probes, external).items():
-        if package in laws:
-            raise ValueError(f'{package} needs one campaign preparation mode')
-        laws[package] = seeded
-    return laws
+def selected_laws(probes=None, external=None):
+    return {'runner-adapters': runner_laws()} | seeded_package_inventory(probes, external)
 
 
-def adapter(test, module, call, expected, waits, setup='', parameters=()):
-    effect = ' waits' if waits else ''
-    finish = '\n    result.unwrap(task.join(take server))\n    result.unwrap(task.join(take driver))' if setup else ''
+def simulation_support(queue_bytes=None):
+    return f"""
+type CampaignNetwork: send {{
+    port: Served[NetOp],
+    clock: Clock,
+    window: u64,
+    seed: u64,
+    tasks: Tasks,
+    network: Net
+}}
+
+fn campaign_clock(take input: std.sim.world.World) waits {{
+    let mut world = take input
+    std.sim.world.run(mut world)
+}}
+
+fn campaign_network(take input: CampaignNetwork) waits {{
+    let CampaignNetwork(port: take port, clock: time, window: window, seed, tasks, network) = take input
+    let config = std.sim.net.Config(queue_bytes: {queue_bytes or 'window'}, fragment_bytes: window, latency_ns: 0)
+    let mut plan = std.sim.world.plan(seed)
+    let _ = std.sim.net.serve(tasks, network, std.sim.net.new(config), mut plan, time, take port)
+}}
+
+fn start_seeded_simulation(tasks: Tasks, window: u64, seed: u64) -> (Net, Clock, Task[()], Task[()]) {{
+    let (world, time) = std.sim.world.new(seed, 0, 0)
+    let (network, port) = provide.net(bytes 65536)
+    let driver = task.spawn(tasks, bytes 65536, take world, campaign_clock)
+    let server = task.spawn(tasks, bytes 4194304,
+        CampaignNetwork(port: take port, clock: time, window: window, seed, tasks, network), campaign_network)
+    (network, time, take server, take driver)
+}}
+"""
+
+
+def adapter(test, call, window, parameters):
     signature = ', '.join(('tasks: Tasks', 'seed_grant: Env', *parameters))
     return f"""
 @test
-fn {test}({signature}) -> Result[(), ()]{effect} {{
-    let seed = option.unwrap({module}.world.test_seed(seed_grant))
-    {setup}
-    let verdict = {call}{finish}
-    if verdict == {expected} {{ Ok(()) }} else {{ Error(()) }}
+fn {test}({signature}) -> Result[(), ()] waits {{
+    let seed = option.unwrap(std.sim.world.test_seed(seed_grant))
+    let (network, time, server, driver) = start_seeded_simulation(tasks, {window}, seed)
+    let verdict = {call}
+    result.unwrap(task.join(take server))
+    result.unwrap(task.join(take driver))
+    if verdict {{ Ok(()) }} else {{ Error(()) }}
 }}
 """
-
-
-def network_adapter(test, module, call, expected, window, parameters=()):
-    setup = f'let (network, time, server, driver) = start_seeded_simulation(tasks, {window}, seed)'
-    return adapter(test, module, call, expected, True, setup, parameters)
-
-
-def contract_inputs(group, work, source_laws=None):
-    core, std = {'name': 'core', 'version': '1'}, {'name': 'std', 'version': '1'}
-    packages = [
-        {'package': core, 'sources': std_native.library_sources(ROOT / 'core/core', True), 'dependencies': []},
-        {'package': std, 'sources': std_native.library_sources(ROOT / 'core/std', False), 'dependencies': [core]},
-    ]
-    groups = defaultdict(list)
-    for law, case in group.items():
-        groups[case.file].append((law, case))
-    entries = {}
-    for index, (path, cases) in enumerate(groups.items()):
-        source = path.read_text()
-        first = cases[0][1]
-        modules = [first.test_of] if first.test_of else ['tests', path.stem]
-        in_core = first.package == 'core'
-        package = packages[0 if in_core else 1]
-        if first.test_of:
-            original = next(row for row in package['sources'] if row['modules'] == modules)
-            source = Path(original['file']).read_text() + '\n' + source
-            package['sources'].remove(original)
-        bridge = ''
-        if any(std_native.simulated_network_case(case) for _, case in cases):
-            if in_core:
-                bridge = std_native.simulation_support('sim')
-            else:
-                source += std_native.simulation_support('sim')
-        for law, case in cases:
-            name = case.call.split('(')[0]
-            test = f'campaign_{name}'
-            if in_core:
-                module = '.'.join(modules)
-                source += f"""
-pub fn campaign_call_{name}(network: Net, time: Clock, tasks: Tasks) -> bool waits {{
-    {name}(network, time, tasks)
-}}
-"""
-                bridge += network_adapter(test, 'sim', f'core.{module}.campaign_call_{name}(network, time, tasks)',
-                                          case.expected, 8)
-                entries[law] = f'std@1/tests/campaign_core_{index}/{test}'
-            else:
-                if std_native.simulated_network_case(case):
-                    source += network_adapter(test, 'sim', f'{name}(network, time, tasks)', case.expected, 8)
-                else:
-                    parameters = 'tasks, seed' if case.call.endswith('(tasks)') else 'seed'
-                    source += adapter(test, 'sim', f'{name}_seeded({parameters})', case.expected, case.waits)
-                entries[law] = f'std@1/{"/".join(modules)}/{test}'
-        file = work / f'contract-{index}.hirsel'
-        file.write_text(source)
-        if source_laws is not None:
-            source_laws[file.name] = {law for law, _ in cases}
-        package['sources'].append({'file': str(file), 'modules': modules, 'signatures': in_core and bool(first.test_of)})
-        if bridge:
-            file = work / f'bridge-{index}.hirsel'
-            file.write_text(bridge)
-            if source_laws is not None:
-                source_laws[file.name] = {law for law, _ in cases}
-            packages[1]['sources'].append({'file': str(file), 'modules': ['tests', f'campaign_core_{index}'],
-                                           'signatures': False})
-    return {'core': core, 'packages': packages}, entries
-
-
-def add_canary(inputs, entries, scratch):
-    file = scratch / 'campaign-canary.hirsel'
-    file.write_text('''@test
-fn seed_residue(seed_grant: Env) -> Result[(), ()] {
-    let seed = option.unwrap(sim.world.test_seed(seed_grant))
-    if seed % 2 == 1 { Error(()) } else { Ok(()) }
-}
-''')
-    inputs['packages'][1]['sources'].append({
-        'file': str(file), 'modules': ['tests', 'campaign_canary'], 'signatures': False,
-    })
-    entries[CANARY] = CANARY
 
 
 def runner_batches(group):
@@ -295,7 +213,7 @@ def runner_batches(group):
 def runner_package(compiler, group, work, queue_bytes=None):
     runner = runner_workspace(ROOT, compiler, work)
     path = runner / 'runner_calls.hirsel'
-    source = path.read_text() + std_native.simulation_support('std.sim', queue_bytes=queue_bytes)
+    source = path.read_text() + simulation_support(queue_bytes)
     entries = {}
     for law, types in group.items():
         name = law.rsplit('/', 1)[-1]
@@ -303,7 +221,7 @@ def runner_package(compiler, group, work, queue_bytes=None):
         test = f'campaign_{name}'
         window = 8192 if law in WIDE_WINDOW_LAWS else 8
         parameters = ('trace_sink: Telemetry',) if 'Telemetry' in types else ()
-        source += network_adapter(test, 'std.sim', call, 'true', window, parameters)
+        source += adapter(test, call, window, parameters)
         entries[law] = f'runner@1/runner_calls/{test}'
     path.write_text(source)
     return [str(runner.relative_to(work)), *lock_runner(ROOT, compiler, runner)], entries
@@ -349,9 +267,8 @@ def run_preparation(command, scratch, report, expected, output):
     try:
         document = json.loads(report.read_text())
         body = document.get('result') or {} if document.get('v') == 2 else document
-        if body.get('accepted') is False:
-            return {}, {Path(row['primary']['module']).name for row in document['diagnostics']}
-        tests = body['tests']
+        refused = body.get('accepted') is False
+        tests = [] if refused else body['tests']
         rows = {row['definition']: row for row in tests}
         if len(tests) != len(rows):
             raise ValueError('duplicate law definitions')
@@ -363,32 +280,29 @@ def run_preparation(command, scratch, report, expected, output):
             del rows[definition]
     except (AttributeError, KeyError, TypeError, ValueError) as error:
         raise ValueError(f'invalid preparation report; see {report} and {report.with_suffix(".stderr")}') from error
-    return rows, set()
+    if refused:
+        raise ValueError(f'input was refused; see {report}')
+    return rows
 
 
 def prepare_leg(command, scratch, report, leg, expected, errors):
     covered = leg == 'bin'
     try:
-        rows, refused = run_preparation(command + ['--coverage'] * covered, scratch, report, expected,
-                                        scratch / leg)
+        rows = run_preparation(command + ['--coverage'] * covered, scratch, report, expected, scratch / leg)
     except ValueError as error:
         if len(expected) == 1:
             errors.setdefault(expected[0], []).append(f'{leg}: {error}')
-            return {}, set()
+            return {}
         print(f'{leg}: {error}; preparing each law alone', flush=True)
-        rows, refused = {}, set()
+        rows = {}
         for index, definition in enumerate(expected):
             alone = report.with_name(f'{report.stem}-{index}.json')
-            prepared, rejected = prepare_leg(command, scratch, alone, leg, [definition], errors)
-            rows.update(prepared)
-            refused |= rejected
-        return rows, refused
+            rows.update(prepare_leg(command, scratch, alone, leg, [definition], errors))
+        return rows
     for definition in expected:
         binary = scratch / leg / output_name(definition)
         row = rows.get(definition, {})
-        if refused:
-            reason = f'{leg} input was refused'
-        elif row.get('source') != 'executed' or not binary.is_file():
+        if row.get('source') != 'executed' or not binary.is_file():
             reason = f'produced no {leg} executable'
             if stopped := row.get('stopped'):
                 reason += f': {stopped}'
@@ -397,7 +311,7 @@ def prepare_leg(command, scratch, report, leg, expected, errors):
         else:
             continue
         errors.setdefault(definition, []).append(f'{reason}; see {report}')
-    return rows, refused
+    return rows
 
 
 def code_revision(binary):
@@ -437,17 +351,16 @@ def staged_libraries(work):
 
 
 def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording_runtime,
-             results=None, attempt=0, probes=None, *, defer_probe_gate=False, source=None, objects,
+             results=None, probes=None, *, defer_probe_gate=False, source=None, objects,
              root_limit, queue_bytes):
     if kind == 'runner-adapters':
         kind_dir = f'{kind}-{root_limit}-{queue_bytes or "window"}'
     else:
         kind_dir = kind
-    scratch = work / (kind_dir if not attempt else f'{kind_dir}-{attempt}')
+    scratch = work / kind_dir
     scratch.mkdir()
     reports = scratch if results is None else results / 'prepared' / kind_dir
     reports.mkdir(parents=True, exist_ok=True)
-    prefix = '' if not attempt else f'retry-{attempt}-'
     base = [str(compiler), 'test', '--all', '--release', '-j', str(jobs), '--seed', '0',
             '--test-timeout', str(SEED_TIMEOUT_SECONDS), '--json']
     if kind != 'runner-adapters':
@@ -457,62 +370,35 @@ def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording
     errors = {}
     rows = {}
     probes = probes or {}
-    if kind not in GENERATED_KINDS:
-        if source is None:
+    if kind == 'runner-adapters':
+        package, entries = runner_package(compiler, group, scratch, queue_bytes)
+        base.extend([*package, '--sim', '--grant', 'Env', '--grant', 'Tasks',
+                     '--set', f'tests.root_limit={root_limit}'])
+        if any('Telemetry' in types for types in group.values()):
+            base.extend(['--grant', 'Telemetry'])
+        batches = {'': list(entries.values())}
+    else:
+        entries = group
+        directory = ROOT / 'core/std/tests' if kind == 'canary' else LIBRARY_PACKAGES.get(kind)
+        if source is not None:
+            directory = source['directory']
+        if directory is None:
             staged = staged_libraries(work)
             package = [str(staged / 'programs' / kind)]
-            libraries = ['--libraries', str(staged)] if runtime else []
+            libraries = staged
         else:
-            package = ['--frozen', str(source['directory'])]
-            libraries = ['--libraries', str(ROOT / 'core')] if runtime else []
-        entries = group
-        print(f'Preparing {len(entries)} {kind} laws', flush=True)
-        for index, definition in enumerate(entries.values()):
-            covered = recording if definition in probes else normal
-            for leg, launch in (('bin', covered), ('recording', recording)):
-                command = (base + ['-o', str(scratch / leg), '--test-outputs', str(scratch / f'{leg}-outputs')]
-                           + launch + libraries + package)
-                report = reports / f'prepare-{leg}-{index}.json'
-                prepared, _ = prepare_leg(command, scratch, report, leg, [definition], errors)
-                if leg == 'bin':
-                    rows.update(prepared)
-    else:
-        source_laws = {}
-        if kind == 'runner-adapters':
-            package, entries = runner_package(compiler, group, scratch, queue_bytes)
-            base.extend([*package, '--sim', '--grant', 'Env'])
-            if any('Telemetry' in types for types in group.values()):
-                base.extend(['--grant', 'Telemetry'])
-        else:
-            contracts = group if kind == 'contracts' else {}
-            inputs, entries = contract_inputs(contracts, scratch, source_laws)
-            if kind == 'canary':
-                add_canary(inputs, entries, scratch)
-            manifest = scratch / 'inputs.json'
-            manifest.write_text(json.dumps(inputs))
-            base.extend(['--inputs', str(manifest), '--source-core', '--source-std', '--grant', f'Env={SEED}'])
-        limits = {case.root_limit for case in group.values()} if kind == 'contracts' else {root_limit}
-        limit, = limits
-        base.extend(['--set', f'tests.root_limit={limit}', '--grant', 'Tasks'])
-        print(f'Preparing {len(entries)} {kind} laws', flush=True)
-        for leg, launch in (('bin', normal), ('recording', recording)):
-            report = reports / f'{prefix}prepare-{leg}.json'
-            expected = [definition for definition in entries.values() if definition not in errors]
-            if not expected:
-                break
-            prepared, refused = prepare_leg(base + ['-o', str(scratch / leg), '--test-outputs',
-                                                    str(scratch / f'{leg}-outputs')] + launch, scratch, report,
-                                            leg, expected, errors)
-            rejected = {law for module in refused for law in source_laws.get(module, ())}
-            if results is not None and rejected and rejected != group.keys():
-                for law in sorted(rejected):
-                    prepare_outcome(results, build, law, 'prepare_red', '; '.join(errors[entries[law]]))
-                if objects.exists():
-                    shutil.rmtree(objects)
-                remaining = {law: case for law, case in group.items() if law not in rejected}
-                return prepare(compiler, work, kind, remaining, jobs, seeds, build, runtime,
-                               recording_runtime, results, attempt + 1, probes,
-                               defer_probe_gate=defer_probe_gate)
+            package = ['--frozen', str(directory)]
+            libraries = ROOT / 'core'
+        base.extend([*(['--libraries', str(libraries)] if runtime else []), *package])
+        # A library package holds many laws of one build; a program's laws build alone.
+        batches = ({'': list(entries.values())} if kind in LIBRARY_PACKAGES else
+                   {f'-{index}': [definition] for index, definition in enumerate(entries.values())})
+    print(f'Preparing {len(entries)} {kind} laws', flush=True)
+    for suffix, batch in batches.items():
+        covered = recording if any(definition in probes for definition in batch) else normal
+        for leg, launch in (('bin', covered), ('recording', recording)):
+            command = base + ['-o', str(scratch / leg), '--test-outputs', str(scratch / f'{leg}-outputs')] + launch
+            prepared = prepare_leg(command, scratch, reports / f'prepare-{leg}{suffix}.json', leg, batch, errors)
             if leg == 'bin':
                 rows.update(prepared)
     laws = []
@@ -549,7 +435,7 @@ def _prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording
 
 
 def prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording_runtime,
-            results=None, attempt=0, probes=None, *, defer_probe_gate=False, source=None):
+            results=None, probes=None, *, defer_probe_gate=False, source=None):
     prefix = f'hirsel-vopr-{kind}-'
     # Keep compiler objects beside the checkout, where the night stages its
     # binaries. This parent persists across runs so abandoned stores can be swept.
@@ -560,7 +446,7 @@ def prepare(compiler, work, kind, group, jobs, seeds, build, runtime, recording_
         laws = []
         for (limit, queue), batch in batches.items():
             laws.extend(_prepare(compiler, work, kind, batch, jobs, seeds, build, runtime, recording_runtime,
-                                 results, attempt, probes, defer_probe_gate=defer_probe_gate, source=source,
+                                 results, probes, defer_probe_gate=defer_probe_gate, source=source,
                                  objects=Path(parent) / 'objects', root_limit=limit, queue_bytes=queue))
         if len(batches) > 1:
             order = {law: index for index, law in enumerate(group)}
@@ -621,9 +507,8 @@ def main():
 
 
 def campaign(parser, args, work, external):
-    skips = {}
     probes = {}
-    inventory = selected_laws(skips, probes, external)
+    inventory = selected_laws(probes, external)
     if args.package:
         packages = set(args.package)
         if unknown := packages - seeded_package_inventory(external=external).keys():
@@ -631,15 +516,13 @@ def campaign(parser, args, work, external):
         if 'runner' in packages:
             packages.add('runner-adapters')
         inventory = {kind: laws for kind, laws in inventory.items() if kind in packages}
-        skips = {name: reason for name, reason in skips.items() if name.split('@')[0] in packages}
     requested = set(args.law or ())
-    available = {law for group in inventory.values() for law in group} | skips.keys()
+    available = {law for group in inventory.values() for law in group}
     if unknown := requested - available:
         parser.error(f'unknown simulation law: {", ".join(sorted(unknown))}')
     if args.list:
         names = [name for laws in inventory.values() for name in laws if not requested or name in requested]
         if args.nightly_results is not None:
-            names.extend(name for name in skips if not requested or name in requested)
             names.append(CANARY)
             (args.nightly_results / 'probe-declarations.json').write_text(
                 json.dumps({name: probes[name] for name in names if name in probes}) + '\n')
@@ -652,12 +535,6 @@ def campaign(parser, args, work, external):
     if results is not None:
         results = results.resolve(strict=True)
         (results / 'prepare.jsonl').touch(exist_ok=False)
-    for law, reason in skips.items():
-        if not requested or law in requested:
-            if results is None:
-                print(f'{law}: {reason}')
-            else:
-                prepare_outcome(results, build, law, 'prepare_skip', reason)
     laws = []
     planned = 0
     for kind, group in inventory.items():
@@ -669,7 +546,7 @@ def campaign(parser, args, work, external):
                                 defer_probe_gate=args.nightly_results is not None,
                                 source=(external or {}).get(kind)))
     if args.nightly_results is not None:
-        laws.extend(prepare(args.compiler.resolve(), work, 'canary', {CANARY: None}, args.jobs,
+        laws.extend(prepare(args.compiler.resolve(), work, 'canary', {CANARY: CANARY}, args.jobs,
                             args.seeds, build, runtime, recording_runtime, results, defer_probe_gate=True))
     (work / 'manifest.json').write_text(json.dumps(laws, indent=2) + '\n')
     if not any(entry['law'] != CANARY for entry in laws):

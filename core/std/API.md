@@ -34,11 +34,9 @@ with Hirsel bodies over the public core operations. A body can therefore occur i
 directory. `Deque[T]`, `Heap[T]`, `list.swap` and `list.sort_stable` belong to core;
 `list.sort` is std's unstable sort. Each public operation is declared in one module.
 A plain `fn` or `const` is private to its module. A `pkg` declaration is visible only
-within its package. Contract tests live under
-`core/core/tests` and `core/std/tests`: small functions with hand-derived
-`// expect: run f() = R` oracles. `python3 core/tools/std_native.py`
-runs them through the package product; `--filter` selects
-named cases, and `--backend evaluator` runs host-free cases on the test evaluator.
+within its package. The laws of both live in
+`core/core/tests` and `core/std/tests` as `@test` functions, which `hirsel test` runs
+([how to run and write them](tests/README.md)).
 
 **Naming std from another package.** There are no imports. A module that extends core
 (`arc`, `argon2`, `char`, `check`, `clock`, `crc32`, `cred`, `exec`, `float`, `int`, `list`, `map`,

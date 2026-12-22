@@ -805,7 +805,7 @@ named existing harnesses. None adds a new harness. Harnesses under
 | **Same observations** | a flag store moves a step-bound stop, a slice end, a `Capacity` value or output | the recording same-observation harness in `archive/rust-reference:crates/hirsel-core-driver/src/recording_build_native.rs`, as one more build per engine and optimisation level. Its body prints what depends on the stop point: the iterations completed by a loop with a call in it before `bound steps n` stopped it, `Capacity.available` at a refusal after several admissions, and the output order of two tasks that each cross a slice end | the build without coverage |
 | **Tape crosses** | the coverage build schedules differently | record the two-task body above on the plain recording build, and replay it on the coverage recording build; it must end `Sealed`, not `Diverged` | the recorded tape |
 | **Identity** | the switch leaks into serialized IR or a revision; law observation's reach hook does the same | `archive/rust-reference:crates/hirsel-core-driver/src/revision_native.rs` | `hirsel_code_revision` and test addresses of the plain build |
-| **Engines agree** | a missed block copy on LLVM, or the engines ordering sites differently | the Known arms package in `archive/rust-reference:crates/hirsel-test-runner/src/tests/native.rs`, and `core/tools/std_native.py --engines-agree` over the contract corpus: for each determined case, the sites reached on LLVM debug and LLVM release equal those reached on Cranelift | the other engine |
+| **Engines agree** | a missed block copy on LLVM, or the engines ordering sites differently | the Known arms package in `archive/rust-reference:crates/hirsel-test-runner/src/tests/native.rs`: the sites reached on LLVM debug and LLVM release equal those reached on Cranelift | the other engine |
 | **Known arms** | an arm index off by one, or an `if` without `else` reported from its join block | one package in `archive/rust-reference:crates/hirsel-test-runner/src/tests/native.rs` with an `if` and no `else`, a three-arm `match` with one arm unreachable, and `&&` | keys derived by hand |
 | **Killed run** | a profile lost when the runner kills a test | the timeout case in `archive/rust-reference:crates/hirsel-test-runner/src/tests/native.rs` | the site before the hang is reached, and the run counts as failed |
 | **Round trip** | a profile field lost or misread between writer and reader | `coverage_profiles_merge_read_back_and_refuse_conflicts` in `archive/rust-reference:crates/hirsel-test-runner/src/tests/coverage_tool.rs`: two profiles merged, and the report read back; `coverage_tool_diffs_merges_and_reads_raw_files`: one profile through `hirsel coverage merge` | counts and bitsets worked by hand |
@@ -821,15 +821,6 @@ named existing harnesses. None adds a new harness. Harnesses under
 Slice C3 runs "Same observations" and "Tape crosses" on Cranelift, LLVM debug and LLVM
 release. "Engines agree" runs in the Known arms package, through the runner: each site of
 its run on LLVM debug and on LLVM release is reached exactly when it is on Cranelift, and
-Known arms' keys and places hold on all three. `core/tools/std_native.py --engines-agree`
-runs the same comparison over every determined corpus case (no tasks, clock, network, exec,
-Unix or granted calls, no argv or schedule); it reads the profile's `sites` rows, so it
-follows the C4 profile format. It leaves out the sites whose reach depends on the map hash
-seed, which the runtime draws per process: the arms of `core.map`'s bucket walks (`probe`,
-`vacancy`, `reprobe_crowded`), which decide on group bits and 7-bit tags placed by the
-seeded hash, and every site of `more_groups`, which a walk calls only past a group with no
-empty lane. The walks' entries are compared. The sites of the `Crowded` path (`probe_staged`
-and `put_absent` arms, `commit_crowded` and `promote`) also depend on the seed, but only
-when eight groups are full; they stay compared, and a red there names this rule.
+Known arms' keys and places hold on all three.
 A red in any of them blocks a landing, since it means the coverage build is a different
 build.

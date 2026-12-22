@@ -12,7 +12,7 @@ import tempfile
 
 from case_progress import Case, run_case
 from m1 import first_stop, package_build, stage_packages
-from std_native import library_sources
+from contract_exec import library_sources
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINES = ('direct', 'direct-release')

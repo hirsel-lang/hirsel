@@ -2014,7 +2014,7 @@ A group's receive rate is bounded by its one intake core.
 ### UDP build laws
 
 - [UDP laws](../../core/std/tests/net.hirsel)
-- [Native UDP runner](../../core/tools/std_native.py)
+- [How to run them](../../core/std/tests/README.md)
 
 ### NET-20: Shared receives
 

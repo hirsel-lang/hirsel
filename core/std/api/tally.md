@@ -36,6 +36,4 @@ the slots so far; its value depends on the schedule. Each handle's cleanup alway
 the queue; a flush or a cleanup waits only when flushes have filled it while the owner
 is not reading or finishing, so an owner that joins a flushing task before reading can
 wait forever.
-The scripted-schedule laws are in `tests/tally.hirsel` (`// schedule: seeds N`, run
-by `core/tools/std_schedule.c`); the evaluator has no tasks, so it runs only the
-single-task laws.
+The laws are in `tests/tally.hirsel`.
