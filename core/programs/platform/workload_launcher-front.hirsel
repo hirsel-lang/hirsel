@@ -1,0 +1,1133 @@
+// Protected Front relay, publication inventory, and site-check state for
+// workload_launcher. All ingress orders leave through OrderIngress and all
+// Catalog replies leave through Tell(Front(..)).
+
+const INGRESS_ABORT: u8 = 6
+
+const INGRESS_UPGRADE: u8 = 7
+
+const INGRESS_OUTPUT: u8 = 8
+
+const INGRESS_BROWSER: u8 = 9
+
+const INGRESS_CHECK_SITE: u8 = 10
+
+const INGRESS_OPENING: u8 = 9
+
+const INGRESS_STOPPED: u8 = 10
+
+const INGRESS_HELLO: u8 = 11
+
+const INGRESS_SITE: u8 = 12
+
+type FrontPublication: key {
+    group: launcher.Group,
+    publication: u64
+}
+
+type FrontExchange: key {
+    publication: FrontPublication,
+    owner: u64
+}
+
+type FrontSocket: key {
+    conn: u64,
+    serial: u64
+}
+
+type FrontOwner {
+    grant_instance: u64,
+    generation: u64,
+    owner: u64
+}
+
+type FrontEnd {
+    grants: List[u64],
+    committed: bool,
+    owed: List[FrontOwner],
+    received: List[FrontOwner]
+}
+
+type FrontInventory {
+    capacity: u64,
+    last_owner: u64,
+    open: List[FrontOwner],
+    ends: Map[u64, FrontEnd]
+}
+
+type FrontDecision {
+    selected: launcher.Selection,
+    transfer: u64
+}
+
+type FrontSlot {
+    target: launcher.Child,
+    decision: Option[FrontDecision],
+    origin: FrontOwner,
+    holder: Option[FrontOwner],
+    stale: bool,
+    ending: bool
+}
+
+type FrontFlight {
+    conn: u64,
+    serial: u64,
+    birth: String,
+    exchange: Option[FrontExchange],
+    open: bool,
+    aborting: bool,
+    classified: bool,
+    upgraded: bool,
+    hello: bool,
+    reading: bool,
+    browser: bool
+}
+
+type FrontState {
+    next_id: u64,
+    inventories: Map[FrontPublication, FrontInventory],
+    slots: Map[FrontExchange, FrontSlot],
+    flights: Map[u64, FrontFlight],
+    sockets: Map[FrontSocket, u64]
+}
+
+fn front_initial() -> FrontState {
+    FrontState(
+        next_id: 1,
+        inventories: map.new(),
+        slots: map.new(),
+        flights: map.new(),
+        sockets: map.new(),
+    )
+}
+
+fn front_tell(mut out: List[Action], take event: launcher.FrontEvent) {
+    tell(mut out, Front(take event))
+}
+
+fn same_owner(a: FrontOwner, b: FrontOwner) -> bool noalloc {
+    a.grant_instance == b.grant_instance && a.generation == b.generation && a.owner == b.owner
+}
+
+fn same_selection(a: launcher.Selection, b: launcher.Selection) -> bool {
+    a.activation == b.activation && a.assembly == b.assembly && a.generation == b.generation
+}
+
+fn owner_index(items: List[FrontOwner], target: FrontOwner) -> Option[u64] noalloc {
+    for i in 0u64 .. list.len(items) {
+        if same_owner(items[i], target) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn has_owner(items: List[FrontOwner], target: FrontOwner) -> bool noalloc {
+    option.is_some(owner_index(items, target))
+}
+
+fn remove_owner(mut items: List[FrontOwner], target: FrontOwner) -> bool {
+    let Some(i) = owner_index(items, target) else {
+        return false
+    }
+    let _ = list.swap_remove(mut items, i)
+    true
+}
+
+fn push_unique_owner(mut items: List[FrontOwner], target: FrontOwner) {
+    if !has_owner(items, target) {
+        list.push(mut items, target)
+    }
+}
+
+fn end_covers(grants: List[u64], grant_instance: u64) -> bool noalloc {
+    if list.is_empty(grants) {
+        return true
+    }
+    for g in grants {
+        if g == grant_instance {
+            return true
+        }
+    }
+    false
+}
+
+fn end_affects(grants: List[u64], owner: FrontOwner) -> bool noalloc {
+    owner.grant_instance == 0 || end_covers(grants, owner.grant_instance)
+}
+
+fn valid_end_grants(grants: List[u64]) -> bool noalloc {
+    let mut prev = 0u64
+    for g in grants {
+        if g == 0 || g <= prev {
+            return false
+        }
+        prev = g
+    }
+    true
+}
+
+fn active_exchange_count(inv: FrontInventory) -> u64 {
+    let mut seen: std.set.Set[u64] = std.set.new()
+    for owner in inv.open {
+        let _ = std.set.insert(mut seen, owner.owner)
+    }
+    for (_, end) in inv.ends {
+        for owner in end.owed {
+            let _ = std.set.insert(mut seen, owner.owner)
+        }
+    }
+    std.set.len(seen)
+}
+
+fn has_full_end(inv: FrontInventory) -> bool noalloc {
+    for (_, end) in inv.ends {
+        if list.is_empty(end.grants) {
+            return true
+        }
+    }
+    false
+}
+
+// Lowercase DNS hostname: 1..=253 bytes, dot-separated labels of 1..=63
+// ASCII lowercase letters, digits, or hyphens with no leading/trailing hyphen.
+fn valid_hostname(name: Bytes) -> bool noalloc {
+    let n = list.len(name)
+    if n == 0 || n > 253 {
+        return false
+    }
+    let mut label_len = 0u64
+    let mut prev_hyphen = false
+    for i in 0u64 .. n {
+        let b = name[i]
+        if b == 46u8 {
+            if label_len == 0 || label_len > 63 || prev_hyphen {
+                return false
+            }
+            label_len = 0
+            prev_hyphen = false
+        } else {
+            let is_lower = b >= 97u8 && b <= 122u8
+            let is_digit = b >= 48u8 && b <= 57u8
+            let is_hyphen = b == 45u8
+            if !is_lower && !is_digit && !is_hyphen {
+                return false
+            }
+            if label_len == 0 && is_hyphen {
+                return false
+            }
+            label_len += 1
+            if label_len > 63 {
+                return false
+            }
+            prev_hyphen = is_hyphen
+        }
+    }
+    label_len > 0 && label_len <= 63 && !prev_hyphen
+}
+
+fn site_order(ticket: u64, authority: String, check: launcher.SiteCheck) -> Option[Bytes] {
+    let host = string.as_bytes(authority)
+    if !valid_hostname(host) {
+        return None
+    }
+    let mut order: Bytes = list.with_capacity(10 + list.len(host))
+    std.codec.put_u8(mut order, INGRESS_CHECK_SITE)
+    std.codec.put_u64(mut order, ticket)
+    match check {
+        ProbeWire => std.codec.put_u8(mut order, 0u8),
+        ProbeBrowser(issuer, until) => {
+            if list.len(issuer) != 32 || until == 0 {
+                return None
+            }
+            std.codec.put_u8(mut order, 1u8)
+            list.append(mut order, issuer)
+            std.codec.put_u64(mut order, until)
+        },
+        WithdrawSite => std.codec.put_u8(mut order, 2u8),
+    }
+    list.append(mut order, host)
+    Some(take order)
+}
+
+fn decode_site_status(body: Bytes) -> Option[launcher.SiteStatus] {
+    let n = list.len(body)
+    if n == 1 && body[0] == 0u8 {
+        return Some(SiteUnavailable)
+    }
+    if n == 1 && body[0] == 1u8 {
+        return Some(WireReady)
+    }
+    if n >= 82 && body[0] == 2u8 {
+        let name = list.slice(body, 81, n)
+        if !valid_hostname(name) {
+            return None
+        }
+        let Ok(take sni) = string.from_utf8(clone(name)) else {
+            return None
+        }
+        let issuer = clone(list.slice(body, 1, 33))
+        let mut at = 33u64
+        let Ok(not_after) = std.codec.take_u64(body, mut at) else {
+            return None
+        }
+        let Ok(version) = std.codec.take_u64(body, mut at) else {
+            return None
+        }
+        let chain = clone(list.slice(body, 49, 81))
+        return Some(SiteServed(take issuer, not_after, version, take chain, take sni))
+    }
+    None
+}
+
+fn check_site(ticket: u64, authority: String, check: launcher.SiteCheck, mut out: List[Action]) {
+    match site_order(ticket, authority, check) {
+        Some(take order) => list.push(mut out, OrderIngress(take order)),
+        None => front_tell(mut out, SiteChecked(ticket, SiteUnavailable)),
+    }
+}
+
+fn site_noticed(ticket: u64, body: Bytes, mut out: List[Action]) {
+    if let Some(take status) = decode_site_status(body) {
+        front_tell(mut out, SiteChecked(ticket, take status))
+    }
+}
+
+fn front_socket_order(kind: u8, conn: u64, serial: u64, rest: Bytes) -> Bytes {
+    let mut order: Bytes = list.with_capacity(17 + list.len(rest))
+    std.codec.put_u8(mut order, kind)
+    std.codec.put_u64(mut order, conn)
+    std.codec.put_u64(mut order, serial)
+    list.append(mut order, rest)
+    take order
+}
+
+fn front_socket_timed_order(kind: u8, conn: u64, serial: u64, expires: u64, body: Bytes) -> Bytes {
+    let mut order: Bytes = list.with_capacity(25 + list.len(body))
+    std.codec.put_u8(mut order, kind)
+    std.codec.put_u64(mut order, conn)
+    std.codec.put_u64(mut order, serial)
+    std.codec.put_u64(mut order, expires)
+    list.append(mut order, body)
+    take order
+}
+
+fn abort_flight(mut l: State, id: u64, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    if flight.open && !flight.aborting {
+        flight.aborting = true
+        list.push(
+            mut out,
+            OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, list.new())),
+        )
+    }
+    map.insert(mut l.front.flights, id, take flight)
+}
+
+fn finish_exchange(mut l: State, exchange: FrontExchange) {
+    let Some(take slot) = map.remove(mut l.front.slots, exchange) else {
+        return
+    }
+    if slot.ending {
+        map.insert(mut l.front.slots, clone(exchange), take slot)
+        return
+    }
+    let Some(take held) = map.remove(mut l.front.inventories, exchange.publication) else {
+        return
+    }
+    let mut inv = take held
+    let _ = remove_owner(mut inv.open, slot.origin)
+    if let Some(holder) = slot.holder {
+        let _ = remove_owner(mut inv.open, holder)
+    }
+    map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+}
+
+fn release_front(mut l: State, id: u64, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    if !flight.open {
+        if let Some(exchange) = flight.exchange {
+            finish_exchange(mut l, exchange)
+        }
+        return
+    }
+    if !flight.aborting {
+        flight.aborting = true
+        list.push(
+            mut out,
+            OrderIngress(front_socket_order(INGRESS_ABORT, flight.conn, flight.serial, list.new())),
+        )
+    }
+    map.insert(mut l.front.flights, id, take flight)
+}
+
+fn flight_for_exchange(l: State, exchange: FrontExchange) -> Option[u64] {
+    for (id, flight) in l.front.flights {
+        if let Some(bound) = flight.exchange {
+            if bound == exchange {
+                return Some(id)
+            }
+        }
+    }
+    None
+}
+
+fn active_transfer_for(
+    l: State,
+    target: launcher.Child,
+    selected: launcher.Selection,
+) -> Option[u64] {
+    let Serving(gen) = target.role else {
+        return None
+    }
+    if gen == 0 || supervision.selected_front(l.supervisor, target.group) != Some(gen) {
+        return None
+    }
+    let Some(row) = supervision.inspect(l.supervisor, target) else {
+        return None
+    }
+    let Started = row.phase else {
+        return None
+    }
+    if !row.store_accepted {
+        return None
+    }
+    let Some(row_selection) = row.selection else {
+        return None
+    }
+    if !same_selection(row_selection, selected) {
+        return None
+    }
+    let Some(op) = op_of(l, target) else {
+        return None
+    }
+    let Some(transfer) = map.get(l.fronts, target.group) else {
+        return None
+    }
+    if transfer.op != op || transfer.withdrawn {
+        return None
+    }
+    transfer.number
+}
+
+fn check_classified(l: State, slot: FrontSlot, selected: launcher.Selection) -> Option[u64] {
+    if slot.stale || slot.ending {
+        return None
+    }
+    let Some(decision) = slot.decision else {
+        return None
+    }
+    if !same_selection(decision.selected, selected) {
+        return None
+    }
+    let Some(transfer) = active_transfer_for(l, slot.target, selected) else {
+        return None
+    }
+    if transfer != decision.transfer {
+        return None
+    }
+    Some(transfer)
+}
+
+fn register_front(mut l: State, take g: launcher.Group, publication: u64, capacity: u64) {
+    if publication == 0 || capacity == 0 || !runner.place_key(string.as_bytes(g.name)) {
+        return
+    }
+    let key = FrontPublication(group: take g, publication)
+    if map.contains(l.front.inventories, key) {
+        return
+    }
+    map.insert(
+        mut l.front.inventories,
+        take key,
+        FrontInventory(capacity, last_owner: 0, open: list.new(), ends: map.new()),
+    )
+}
+
+fn reserve_front(
+    mut l: State,
+    id: u64,
+    take g: launcher.Group,
+    publication: u64,
+    owner: u64,
+    generation: u64,
+    mut out: List[Action],
+) {
+    let Some((is_open, has_exchange, birth_matches)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => Some((f.open, option.is_some(f.exchange), f.birth == g.name)),
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    if !is_open || has_exchange || !birth_matches {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let pub_key = FrontPublication(group: clone(g), publication)
+    let Some(take held_inv) = map.remove(mut l.front.inventories, pub_key) else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut inv = take held_inv
+    let ok = !has_full_end(inv)
+        && owner > inv.last_owner
+        && active_exchange_count(inv) < inv.capacity
+    if !ok {
+        map.insert(mut l.front.inventories, take pub_key, take inv)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let origin = FrontOwner(grant_instance: 0, generation: 0, owner)
+    inv.last_owner = owner
+    list.push(mut inv.open, origin)
+    map.insert(mut l.front.inventories, clone(pub_key), take inv)
+    let exchange = FrontExchange(publication: take pub_key, owner)
+    let target = launcher.Child(group: take g, role: Serving(generation))
+    map.insert(
+        mut l.front.slots,
+        clone(exchange),
+        FrontSlot(
+            target: take target,
+            decision: None,
+            origin,
+            holder: None,
+            stale: false,
+            ending: false,
+        ),
+    )
+    if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
+        let mut flight = take held_flight
+        flight.exchange = Some(take exchange)
+        map.insert(mut l.front.flights, id, take flight)
+    }
+    front_tell(mut out, FrontReserved(id))
+}
+
+fn wake_front(
+    mut l: State,
+    id: u64,
+    instance: u64,
+    take launch: launcher.Launch,
+    mut out: List[Action],
+) {
+    let child = launcher.Child(group: clone(launch.group), role: launcher.role_of(launch.mode))
+    let valid_mode = match launch.mode {
+        ServingMode(gen, _) => gen != 0,
+        _ => false,
+    }
+    if instance == 0
+        || option.is_some(launch.recording)
+        || !valid_mode
+        || map.contains(l.waiting, child)
+        || option.is_some(op_of(l, child)) {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some((is_open, take maybe_exchange)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => Some((f.open, clone(f.exchange))),
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    let Some(take exchange) = take maybe_exchange else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    if !is_open {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_slot) = map.remove(mut l.front.slots, exchange) else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut slot = take held_slot
+    let wake_ok = !slot.stale
+        && !slot.ending
+        && launcher.same_group(slot.target.group, child.group)
+        && match slot.target.role {
+            Serving(0) => true,
+            _ => false,
+        }
+        && option.is_none(slot.holder)
+        && slot.origin.grant_instance == 0
+    if !wake_ok {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_inv) = map.remove(mut l.front.inventories, exchange.publication) else {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut inv = take held_inv
+    if !remove_owner(mut inv.open, slot.origin) {
+        map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let next_origin = FrontOwner(grant_instance: instance, generation: 0, owner: slot.origin.owner)
+    list.push(mut inv.open, next_origin)
+    map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+    slot.origin = next_origin
+    slot.target = take child
+    map.insert(mut l.front.slots, take exchange, take slot)
+    start(mut l, take launch, mut out)
+}
+
+fn classify_front(
+    mut l: State,
+    id: u64,
+    instance: u64,
+    take selected: launcher.Selection,
+    mut out: List[Action],
+) {
+    if instance == 0 {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some((is_open, is_classified, take maybe_exchange)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => Some((f.open, f.classified, clone(f.exchange))),
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    let Some(take exchange) = take maybe_exchange else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    if !is_open || is_classified {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_slot) = map.remove(mut l.front.slots, exchange) else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut slot = take held_slot
+    let Serving(gen) = slot.target.role else {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let same_instance = slot.origin.grant_instance == 0 || slot.origin.grant_instance == instance
+    let Some(transfer) = active_transfer_for(l, slot.target, selected) else {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    if slot.stale || slot.ending || slot.origin.generation != 0 || !same_instance {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_inv) = map.remove(mut l.front.inventories, exchange.publication) else {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut inv = take held_inv
+    if !remove_owner(mut inv.open, slot.origin) {
+        map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let next_origin = FrontOwner(
+        grant_instance: instance,
+        generation: gen,
+        owner: slot.origin.owner,
+    )
+    list.push(mut inv.open, next_origin)
+    map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+    slot.origin = next_origin
+    slot.decision = Some(FrontDecision(selected: take selected, transfer))
+    map.insert(mut l.front.slots, take exchange, take slot)
+    if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
+        let mut flight = take held_flight
+        flight.classified = true
+        map.insert(mut l.front.flights, id, take flight)
+    }
+    front_tell(mut out, FrontClassified(id))
+}
+
+fn upgrade_front(mut l: State, id: u64, head: Bytes, mut out: List[Action]) {
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    if !flight.open || !flight.classified || flight.upgraded || flight.browser {
+        map.insert(mut l.front.flights, id, take flight)
+        return
+    }
+    flight.upgraded = true
+    let order = front_socket_order(INGRESS_UPGRADE, flight.conn, flight.serial, head)
+    map.insert(mut l.front.flights, id, take flight)
+    list.push(mut out, OrderIngress(take order))
+}
+
+fn admit_front(mut l: State, id: u64, selected: launcher.Selection, mut out: List[Action]) {
+    let Some((is_open, has_hello, take maybe_exchange)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => Some((f.open, f.hello, clone(f.exchange))),
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    let Some(take exchange) = take maybe_exchange else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    if !is_open || !has_hello {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_slot) = map.remove(mut l.front.slots, exchange) else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut slot = take held_slot
+    if option.is_some(slot.holder) || option.is_none(check_classified(l, slot, selected)) {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held_inv) = map.remove(mut l.front.inventories, exchange.publication) else {
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let mut inv = take held_inv
+    if !has_owner(inv.open, slot.origin) {
+        map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+        map.insert(mut l.front.slots, take exchange, take slot)
+        release_front(mut l, id, mut out)
+        return
+    }
+    let holder = FrontOwner(
+        grant_instance: slot.origin.grant_instance,
+        generation: slot.origin.generation,
+        owner: slot.origin.owner,
+    )
+    // Holder leg is tracked on the slot; origin and holder share the same FrontOwner key.
+    slot.holder = Some(holder)
+    map.insert(mut l.front.inventories, clone(exchange.publication), take inv)
+    map.insert(mut l.front.slots, take exchange, take slot)
+    front_tell(mut out, FrontAdmitted(id))
+}
+
+fn output_front(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[Action]) {
+    let Some((can_output, take maybe_exchange)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => Some((f.open && f.hello && !f.reading && !f.browser, clone(f.exchange))),
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    let Some(take exchange) = take maybe_exchange else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    if !can_output {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let valid_slot = match map.get(l.front.slots, exchange) {
+        Some(slot) => match slot.decision {
+            Some(decision) => {
+                option.is_some(slot.holder)
+                    && option.is_some(check_classified(l, slot, decision.selected))
+            },
+            None => false,
+        },
+        None => false,
+    }
+    if !valid_slot {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    flight.reading = true
+    let order = front_socket_timed_order(INGRESS_OUTPUT, flight.conn, flight.serial, expires, body)
+    map.insert(mut l.front.flights, id, take flight)
+    list.push(mut out, OrderIngress(take order))
+}
+
+fn browser_reply(mut l: State, id: u64, expires: u64, body: Bytes, mut out: List[Action]) {
+    let Some((can_reply, take maybe_exchange)) = (
+        {
+            match map.get(l.front.flights, id) {
+                Some(f) => {
+                    Some((f.open && f.classified && !f.upgraded && !f.reading, clone(f.exchange)))
+                },
+                None => None,
+            }
+        }
+    ) else {
+        return
+    }
+    let Some(take exchange) = take maybe_exchange else {
+        release_front(mut l, id, mut out)
+        return
+    }
+    if !can_reply {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let valid_slot = match map.get(l.front.slots, exchange) {
+        Some(slot) => match slot.decision {
+            Some(decision) => option.is_some(check_classified(l, slot, decision.selected)),
+            None => false,
+        },
+        None => false,
+    }
+    if !valid_slot {
+        release_front(mut l, id, mut out)
+        return
+    }
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    flight.browser = true
+    flight.reading = true
+    let order = front_socket_timed_order(INGRESS_BROWSER, flight.conn, flight.serial, expires, body)
+    map.insert(mut l.front.flights, id, take flight)
+    list.push(mut out, OrderIngress(take order))
+}
+
+fn drive_front_end(mut l: State, pub_key: FrontPublication, operation: u64, mut out: List[Action]) {
+    let Some(take held_inv) = map.remove(mut l.front.inventories, pub_key) else {
+        return
+    }
+    let mut inv = take held_inv
+    let Some(take held_end) = map.remove(mut inv.ends, operation) else {
+        map.insert(mut l.front.inventories, clone(pub_key), take inv)
+        return
+    }
+    let mut end = take held_end
+    let mut stopped_owners: List[FrontOwner] = list.new()
+    let mut to_abort: List[u64] = list.new()
+    let mut to_drop_slots: List[FrontExchange] = list.new()
+    for owner in end.owed {
+        let exchange = FrontExchange(publication: clone(pub_key), owner: owner.owner)
+        if let Some(take held_slot) = map.remove(mut l.front.slots, exchange) {
+            let mut slot = take held_slot
+            slot.ending = true
+            let flight_open = match flight_for_exchange(l, exchange) {
+                Some(id) => match map.get(l.front.flights, id) {
+                    Some(flight) => {
+                        if flight.open {
+                            list.push(mut to_abort, id)
+                            true
+                        } else {
+                            false
+                        }
+                    },
+                    None => false,
+                },
+                None => false,
+            }
+            if !flight_open {
+                list.push(mut stopped_owners, owner)
+                list.push(mut to_drop_slots, clone(exchange))
+            }
+            map.insert(mut l.front.slots, take exchange, take slot)
+        } else {
+            list.push(mut stopped_owners, owner)
+        }
+    }
+    for owner in stopped_owners {
+        if remove_owner(mut end.owed, owner) {
+            push_unique_owner(mut end.received, owner)
+            front_tell(
+                mut out,
+                FrontWriterStopped(
+                    clone(pub_key.group),
+                    pub_key.publication,
+                    operation,
+                    owner.grant_instance,
+                    owner.generation,
+                    owner.owner,
+                ),
+            )
+        }
+    }
+    if end.committed && list.is_empty(end.owed) {
+        front_tell(
+            mut out,
+            FrontPolicyCommitted(clone(pub_key.group), pub_key.publication, operation),
+        )
+    }
+    map.insert(mut inv.ends, operation, take end)
+    map.insert(mut l.front.inventories, clone(pub_key), take inv)
+    for id in to_abort {
+        abort_flight(mut l, id, mut out)
+    }
+    for exchange in to_drop_slots {
+        let _ = map.remove(mut l.front.slots, exchange)
+        if let Some(id) = flight_for_exchange(l, exchange) {
+            if let Some(take held_flight) = map.remove(mut l.front.flights, id) {
+                let mut flight = take held_flight
+                flight.exchange = None
+                map.insert(mut l.front.flights, id, take flight)
+            }
+        }
+    }
+}
+
+fn end_front(
+    mut l: State,
+    take g: launcher.Group,
+    publication: u64,
+    operation: u64,
+    grants: List[u64],
+    mut out: List[Action],
+) {
+    if operation == 0 || !valid_end_grants(grants) {
+        return
+    }
+    let pub_key = FrontPublication(group: take g, publication)
+    let Some(take held_inv) = map.remove(mut l.front.inventories, pub_key) else {
+        return
+    }
+    let mut inv = take held_inv
+    let existing_match: Option[bool] = match map.get(inv.ends, operation) {
+        Some(existing) => Some(existing.grants == grants),
+        None => None,
+    }
+    if let Some(same) = existing_match {
+        map.insert(mut l.front.inventories, clone(pub_key), take inv)
+        if same {
+            drive_front_end(mut l, pub_key, operation, mut out)
+        }
+        return
+    }
+    let blocked = (
+        {
+            let mut overlap = false
+            for (_, other) in inv.ends {
+                for owner in other.owed {
+                    if end_affects(grants, owner) {
+                        overlap = true
+                        break
+                    }
+                }
+                if overlap {
+                    break
+                }
+            }
+            overlap
+        }
+    )
+    if blocked {
+        map.insert(mut l.front.inventories, clone(pub_key), take inv)
+        return
+    }
+    let mut kept: List[FrontOwner] = list.new()
+    let mut owed: List[FrontOwner] = list.new()
+    for owner in inv.open {
+        if end_affects(grants, owner) {
+            list.push(mut owed, owner)
+        } else {
+            list.push(mut kept, owner)
+        }
+    }
+    inv.open = take kept
+    map.insert(
+        mut inv.ends,
+        operation,
+        FrontEnd(grants: clone(grants), committed: false, owed: take owed, received: list.new()),
+    )
+    map.insert(mut l.front.inventories, clone(pub_key), take inv)
+    drive_front_end(mut l, pub_key, operation, mut out)
+}
+
+fn front_opening(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: List[Action]) {
+    if list.len(rest) < 41 {
+        return
+    }
+    let birth_bytes = list.slice(rest, 0, 41)
+    if !runner.place_key(birth_bytes) {
+        return
+    }
+    let Ok(take birth) = string.from_utf8(clone(birth_bytes)) else {
+        return
+    }
+    let sock = FrontSocket(conn, serial)
+    if map.contains(l.front.sockets, sock) {
+        return
+    }
+    let id = l.front.next_id
+    l.front.next_id += 1
+    let head = clone(list.slice(rest, 41, list.len(rest)))
+    map.insert(mut l.front.sockets, take sock, id)
+    map.insert(
+        mut l.front.flights,
+        id,
+        FrontFlight(
+            conn,
+            serial,
+            birth: clone(birth),
+            exchange: None,
+            open: true,
+            aborting: false,
+            classified: false,
+            upgraded: false,
+            hello: false,
+            reading: false,
+            browser: false,
+        ),
+    )
+    front_tell(mut out, FrontOpening(id, take birth, take head))
+}
+
+fn front_stopped(mut l: State, conn: u64, serial: u64, rest: Bytes, mut out: List[Action]) {
+    if !list.is_empty(rest) {
+        return
+    }
+    let Some(id) = map.remove(mut l.front.sockets, FrontSocket(conn, serial)) else {
+        return
+    }
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    flight.open = false
+    flight.reading = false
+    let maybe_exchange = clone(flight.exchange)
+    map.insert(mut l.front.flights, id, take flight)
+    front_tell(mut out, FrontReleased(id))
+    let Some(exchange) = maybe_exchange else {
+        return
+    }
+    let mut operations: List[u64] = list.new()
+    if let Some(inv) = map.get(l.front.inventories, exchange.publication) {
+        for (op, end) in inv.ends {
+            for owner in end.owed {
+                if owner.owner == exchange.owner {
+                    list.push(mut operations, op)
+                    break
+                }
+            }
+        }
+    }
+    for op in operations {
+        drive_front_end(mut l, clone(exchange.publication), op, mut out)
+    }
+}
+
+fn front_hello(mut l: State, conn: u64, serial: u64, frame: Bytes, mut out: List[Action]) {
+    let Some(id) = map.get(l.front.sockets, FrontSocket(conn, serial)) else {
+        return
+    }
+    let Some(take held) = map.remove(mut l.front.flights, id) else {
+        return
+    }
+    let mut flight = take held
+    if !flight.open {
+        map.insert(mut l.front.flights, id, take flight)
+        return
+    }
+    if !flight.browser && flight.reading {
+        flight.reading = false
+        map.insert(mut l.front.flights, id, take flight)
+        front_tell(mut out, FrontInput(id, clone(frame)))
+        return
+    }
+    if flight.upgraded && !flight.hello {
+        flight.hello = true
+        map.insert(mut l.front.flights, id, take flight)
+        front_tell(mut out, FrontHello(id, clone(frame)))
+        return
+    }
+    map.insert(mut l.front.flights, id, take flight)
+}
+
+fn front_noticed(mut l: State, kind: u8, ticket: u64, rest: Bytes, mut out: List[Action]) -> bool {
+    if kind == INGRESS_SITE {
+        site_noticed(ticket, rest, mut out)
+        return true
+    }
+    if kind != INGRESS_OPENING && kind != INGRESS_STOPPED && kind != INGRESS_HELLO {
+        return false
+    }
+    let mut at = 0u64
+    let Ok(serial) = std.codec.take_u64(rest, mut at) else {
+        return true
+    }
+    let tail = list.slice(rest, at, list.len(rest))
+    if kind == INGRESS_OPENING {
+        front_opening(mut l, ticket, serial, tail, mut out)
+    } else if kind == INGRESS_STOPPED {
+        front_stopped(mut l, ticket, serial, tail, mut out)
+    } else {
+        front_hello(mut l, ticket, serial, tail, mut out)
+    }
+    true
+}
+
+fn front_invalidate_child(mut l: State, child: launcher.Child) {
+    let mut stale: List[FrontExchange] = list.new()
+    for (exchange, slot) in l.front.slots {
+        if slot.target == child && !slot.stale {
+            list.push(mut stale, clone(exchange))
+        }
+    }
+    for exchange in stale {
+        if let Some(take held) = map.remove(mut l.front.slots, exchange) {
+            let mut slot = take held
+            slot.stale = true
+            map.insert(mut l.front.slots, clone(exchange), take slot)
+        }
+    }
+}
+
+fn front_invalidate_transfer(mut l: State, g: launcher.Group, transfer: u64) {
+    let mut stale: List[FrontExchange] = list.new()
+    for (exchange, slot) in l.front.slots {
+        if launcher.same_group(exchange.publication.group, g) && !slot.stale {
+            if let Some(decision) = slot.decision {
+                if decision.transfer == transfer {
+                    list.push(mut stale, clone(exchange))
+                }
+            }
+        }
+    }
+    for exchange in stale {
+        if let Some(take held) = map.remove(mut l.front.slots, exchange) {
+            let mut slot = take held
+            slot.stale = true
+            map.insert(mut l.front.slots, clone(exchange), take slot)
+        }
+    }
+}
