@@ -138,10 +138,8 @@ how the launcher resolves and creates directory grants.
 `ReadOnlyDirView(path)`, or `--grant ReadOnlyDirView=path`, grants a read-only path
 whose view holds `ReadLinkData` and `ClassifyExecutable`, so the program may call
 `host.read_link` and `host.classify_executable` through it. It never holds a create
-right. A program with such a grant opens all its directory grants through the
-launcher's registry, which creates no missing directory. The build refuses the grant
-beside `Exec` or `InstalledDir`, in a test, and on a launch transport that cannot carry
-the view.
+right. The build refuses the grant beside `Exec` or `InstalledDir`, in a test, and on a
+launch transport that cannot carry the view.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
