@@ -1187,14 +1187,16 @@ fn commit_staged(
             allow_empty_message = true
         } else if w == "--no-gpg-sign" {
             continue
-        } else if (w == "-m" || w == "-am" || w == "-F") && at < list.len(words) {
+        } else if list.contains(["-m", "-am", "-qm", "-qam", "-aqm", "-F"], w)
+            && at < list.len(words) {
             if file || w == "-F" && inline_message {
                 return Error("options '-m' and '-F' cannot be used together")
             }
             file = w == "-F"
             inline_message = !file
-            tracked = tracked || w == "-am"
-            let flag = if w == "-am" {
+            tracked = tracked || string.contains(w, "a")
+            quiet = quiet || string.contains(w, "q")
+            let flag = if !file {
                 "-m"
             } else {
                 clone(w)
@@ -1639,8 +1641,11 @@ fn switch_local(
     let Some(name) = branch else {
         return Error("expected a local branch")
     }
-    if !quiet {
-        return Error("expected --quiet")
+    let previous = if quiet {
+        ""
+    } else {
+        let mut repo = open_at(d, d, ".")?
+        branch_name(mut repo)?
     }
     if !git.repository.valid_ref("refs/heads/\(name)") || name == "HEAD" {
         return Error(invalid_branch(name))
@@ -1648,6 +1653,14 @@ fn switch_local(
     let who = commit_signature(get, "COMMITTER")?
     if let Error(why) = git.repository.switch_branch(d, name, create, who) {
         return checkout_error(mut diagnostics, why, false)
+    }
+    if !quiet {
+        match switch_report(d, name, create, previous, mut diagnostics) {
+            Ok(take out) => return Ok(take out),
+            Error(why) => {
+                diagnostics.warning = Some("switched but cannot show status: \(why)")
+            },
+        }
     }
     Ok([])
 }
@@ -2261,26 +2274,23 @@ fn execute(
     let mut defaults = git.repository.Identity(name: None, email: None)
     if at < list.len(words)
         && list.contains(
-            ["commit", "commit-tree", "switch", "checkout", "merge", "rebase", "pull", "worktree"],
+            [
+                "commit",
+                "commit-tree",
+                "switch",
+                "checkout",
+                "merge",
+                "rebase",
+                "pull",
+                "worktree",
+                "branch",
+                "fetch",
+                "push",
+            ],
             words[at],
         ) {
-        if let Ok(path) = get("GIT_CONFIG_GLOBAL") && !string.is_empty(path) {
-            if !std.path.is_valid(path) {
-                return Error("user Git configuration must be inside the directory grant")
-            }
-            let mut raw = string.new()
-            std.file.read_string_bounded(grant, mut raw, path, 1048576)
-                ?=> |_| "cannot read user Git configuration"
-            defaults = git.repository.user_config(raw)?
-        }
         let repo = open_at(grant, d, cwd)?
-        let local = git.repository.identity(repo)
-        if let Some(name) = local.name {
-            defaults.name = Some(clone(name))
-        }
-        if let Some(email) = local.email {
-            defaults.email = Some(clone(email))
-        }
+        defaults = identity_defaults(grant, repo, get)?
     }
     command(
         grant,
@@ -2290,20 +2300,7 @@ fn execute(
         input,
         streams,
         scoped fn(key: String) -> Result[String, String] {
-            let value = get(key)
-            if let Error(_) = value {
-                if let Some(
-                    name,
-                ) = defaults.name && (key == "GIT_AUTHOR_NAME" || key == "GIT_COMMITTER_NAME") {
-                    return Ok(clone(name))
-                }
-                if let Some(
-                    email,
-                ) = defaults.email && (key == "GIT_AUTHOR_EMAIL" || key == "GIT_COMMITTER_EMAIL") {
-                    return Ok(clone(email))
-                }
-            }
-            take value
+            identity_value(defaults, get, key)
         },
         mut diagnostics,
     )
@@ -2338,36 +2335,16 @@ fn clone_local(
     d: Dir,
     cwd: String,
     words: List[String],
+    mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
-    let n = list.len(words)
-    if n < 4 || n > 6 {
-        return Error("expected clone -q [--bare] [--no-local] DIRECTORY DESTINATION")
-    }
-    let mut bare = false
-    let mut quiet = false
-    let mut independent = false
-    for option in list.slice(words, 1, n - 2) {
-        match option {
-            "--bare" if !bare => {
-                bare = true
-            },
-            "--no-local" if !independent => {
-                independent = true
-            },
-            "-q" | "--quiet" if !quiet => {
-                quiet = true
-            },
-            _ => return Error("unsupported clone option '\(option)'"),
-        }
-    }
-    if !quiet {
-        return Error("expected quiet clone")
-    }
-    let path = view words[n - 2]
-    let mut source = peer_at(grant, cwd, path)?
+    let opts = clone_options(words, false)?
+    let mut source = peer_at(grant, cwd, opts.source)?
     let mut origin = string.new()
-    std.host_path.join(mut origin, "..", path)
-    git.repository.clone_repository(mut source, d, words[n - 1], origin, bare)?
+    std.host_path.join(mut origin, "..", opts.source)
+    git.repository.clone_repository(mut source, d, opts.target, origin, opts.bare)?
+    if !opts.quiet {
+        diagnostics.plain = Some(clone_message(opts.target, opts.bare, opts.independent))
+    }
     Ok([])
 }
 
@@ -2506,8 +2483,17 @@ fn integrate_local(
             _ => return Error("unsupported integration argument '\(option)'"),
         }
     }
-    if !quiet || !fast && (!no_edit || pull && !merge) || string.starts_with(words[n - 1], "-") {
-        return Error("expected a quiet merge with --ff-only or --no-edit")
+    if string.starts_with(words[n - 1], "-") {
+        return Error("expected a merge target")
+    }
+    if pull && !merge {
+        fast = true
+    }
+    let previous = if quiet {
+        None
+    } else {
+        let mut before = open_at(grant, d, cwd)?
+        git.repository.head(mut before)?
     }
     let author = if fast {
         None
@@ -2548,7 +2534,16 @@ fn integrate_local(
         }
         return checkout_error(mut diagnostics, why, true)
     }
-    integration_output(take outcome?, mut diagnostics)
+    let merged = if let Ok(Merged(_, _)) = outcome {
+        true
+    } else {
+        false
+    }
+    let progress = integration_output(take outcome?, mut diagnostics)?
+    if let Some(base) = previous {
+        return merge_report(d, base, merged, take progress)
+    }
+    Ok(take progress)
 }
 
 fn resolution_output(row: git.repository.Resolution) -> String {
@@ -2821,9 +2816,13 @@ fn worktree_command(
     main: String,
     words: List[String],
     get: scoped fn(name: String) -> Result[String, String],
+    mut diagnostics: Diagnostics,
 ) -> Result[Bytes, String] waits {
     let n = list.len(words)
     let root = get("HIRSEL_GIT_ROOT")?
+    if n == 2 && words[1] == "list" {
+        return worktree_list(mut repo, grant, root, main)
+    }
     if (n == 3 || n == 4 && words[3] == "-z") && words[1] == "list" && words[2] == "--porcelain" {
         let sep = if n == 4 {
             "\0"
@@ -2851,15 +2850,42 @@ fn worktree_command(
         }
         return Ok(string.into_bytes(take out))
     }
-    if (n == 5 || n == 6 && words[3] == "--detach")
-        && words[1] == "add"
-        && (words[2] == "-q" || words[2] == "--quiet") {
+    if n >= 4 && words[1] == "add" {
+        let mut quiet = false
+        let mut detach = false
+        for flag in list.slice(words, 2, n - 2) {
+            match flag {
+                "-q" | "--quiet" => {
+                    quiet = true
+                },
+                "--detach" => {
+                    detach = true
+                },
+                _ => return Error("unsupported worktree option"),
+            }
+        }
         let Some(name) = string.strip_prefix(words[n - 2], "../") else {
             return Error("expected a sibling worktree")
         }
         let who = commit_signature(get, "COMMITTER")?
-        git.repository.add_worktree(mut repo, grant, root, main, name, words[n - 1], n == 6, who)?
-        return Ok([])
+        let target = view words[n - 1]
+        git.repository.add_worktree(mut repo, grant, root, main, name, target, detach, who)?
+        if quiet {
+            return Ok([])
+        }
+        let log = git.repository.history(mut repo, target, true, Some(1))?
+        let short = git.repository.abbreviate(mut repo, log[0].id)?
+        diagnostics.plain = Some(
+            if detach {
+                "Preparing worktree (detached HEAD \(short))"
+            } else {
+                "Preparing worktree (checking out '\(target)')"
+            },
+        )
+        let mut out = string.into_bytes("HEAD is now at \(short) ")
+        list.append(mut out, subject(log[0].message))
+        list.push(mut out, b'\n')
+        return Ok(take out)
     }
     if n == 3 && words[1] == "remove" {
         let Some(name) = string.strip_prefix(words[2], "../") else {
@@ -2890,7 +2916,7 @@ fn command(
         return Error("expected a Git command")
     }
     if words[0] == "clone" {
-        return clone_local(grant, d, cwd, words)
+        return clone_local(grant, d, cwd, words, mut diagnostics)
     }
     if words[0] == "init" {
         return init(d, words)
@@ -2912,7 +2938,7 @@ fn command(
     }
     let mut repo = open_at(grant, d, cwd)?
     if words[0] == "worktree" {
-        return worktree_command(mut repo, grant, cwd, words, get)
+        return worktree_command(mut repo, grant, cwd, words, get, mut diagnostics)
     }
     if words[0] == "remote" {
         return remote_command(repo, words)
@@ -2927,9 +2953,36 @@ fn command(
             return set_tracking(mut repo, target, local)
         }
     }
+    if words[0] == "branch" && git.repository.is_worktree(repo) && n > 1 {
+        let at = if words[1] == "-q" || words[1] == "--quiet" {
+            2u64
+        } else {
+            1u64
+        }
+        if (n == at + 1 || n == at + 2) && !string.starts_with(words[at], "-") {
+            let from = if n == at + 2 {
+                clone(words[at + 1])
+            } else {
+                "HEAD"
+            }
+            if string.starts_with(from, "-") {
+                return Error("expected a branch start point")
+            }
+            git.repository.local_branch(d, words[at], from, commit_signature(get, "COMMITTER")?)?
+            return Ok([])
+        }
+    }
     if words[0] == "rebase" {
         let who = commit_signature(get, "COMMITTER")?
-        let outcome = if n == 2 {
+        let normal = n == 2 && !string.starts_with(words[1], "-")
+        let old = if normal {
+            Some(git.repository.revision(mut repo, "HEAD")?)
+        } else {
+            None
+        }
+        let outcome = if normal {
+            git.repository.rebase_linear(d, words[1], who)
+        } else if n == 2 {
             let action: git.repository.RebaseAction = match words[1] {
                 "--continue" => Continue,
                 "--skip" => Skip,
@@ -2971,7 +3024,36 @@ fn command(
             }
             return checkout_error(mut diagnostics, why, false)
         }
-        return integration_output(take outcome?, mut diagnostics)
+        let out = integration_output(take outcome?, mut diagnostics)?
+        if let Some(base) = old {
+            let mut updated = open_at(grant, d, cwd)?
+            let name = branch_name(mut updated)?
+            if git.repository.revision(mut updated, "HEAD")?.id == base.id {
+                return Ok(string.into_bytes("Current branch \(name) is up to date.\n"))
+            }
+            diagnostics.plain = Some("Successfully rebased and updated refs/heads/\(name).")
+        }
+        return Ok(take out)
+    }
+    if words[0] == "pull"
+        && (n == 1 || n == 2 || n == 3 && (words[1] == "-q" || words[1] == "--quiet")) {
+        let plan = exchange(mut repo, words)?
+        let mut expanded: List[String] = ["pull", "--ff-only"]
+        if plan.quiet {
+            list.push(mut expanded, "-q")
+        }
+        if plan.no_tags {
+            list.push(mut expanded, "--no-tags")
+        }
+        list.push(mut expanded, clone(plan.remote))
+        list.push(mut expanded, clone(plan.branch))
+        return integrate_local(grant, d, cwd, repo, expanded, get, mut diagnostics)
+    }
+    if (words[0] == "fetch" || words[0] == "push")
+        && git.repository.is_worktree(repo)
+        && !list.contains(words, "--no-write-fetch-head")
+        && !string.contains(words[n - 1], ":") {
+        return worktree_transfer(grant, d, cwd, mut repo, words, get, mut diagnostics)
     }
     if words[0] == "merge" || words[0] == "pull" {
         return integrate_local(grant, d, cwd, repo, words, get, mut diagnostics)
@@ -3194,13 +3276,7 @@ pub fn main(
         data,
         Some((input, out)),
         scoped fn(name: String) -> Result[String, String] {
-            let Some(value) = env.get(vars, name) ?=> |_| "cannot read \(name)" else {
-                if name == "GIT_AUTHOR_DATE" || name == "GIT_COMMITTER_DATE" {
-                    return Ok("@\(now) +0000")
-                }
-                return Error("missing \(name)")
-            }
-            Ok(clone(value))
+            environment(vars, now, name)
         },
         mut diagnostics,
     )
@@ -3209,6 +3285,9 @@ pub fn main(
     }
     match take result {
         Ok(take raw) => {
+            if let Some(note) = diagnostics.plain {
+                let _ = stderr.write_line(err, note)
+            }
             if let Some(detail) = diagnostics.detail {
                 let _ = stderr.write_line(err, "error: \(detail)")
             }
