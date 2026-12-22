@@ -492,7 +492,14 @@ fn read_items(read: String, n: u64) -> String {
 
 // A literal passed to a generic function can infer Inline[T, N] without
 // spelling that type. Only the extent is needed until the maker is specialized.
-fn inline_items(mut out: String, q: String, n: u64) {
+// Slots that may own need a distinct read each. Plain ones are filled by a loop, so
+// that a large scratch array costs no more source than a small one.
+fn inline_items(mut out: String, q: String, n: u64, owning: bool) {
+    let bound = if owning {
+        "codec"
+    } else {
+        "codec + plain"
+    }
     let a = ir.cat3("Inline[T, ", ir.int_text(n), "]")
     ir.put_text2(
         mut out,
@@ -512,17 +519,31 @@ fn inline_items(mut out: String, q: String, n: u64) {
     ir.put_text7(
         mut out,
         "fn codec_items_get_",
-        ir.int_text(n),
-        "[T: codec](b: Bytes, mut at: u64) -> Result[",
+        ir.cat3(ir.int_text(n), "[T: ", bound),
+        "](b: Bytes, mut at: u64) -> Result[",
         a,
         ", ",
         q,
         "DecodeError] {\n",
     )
     ir.put_text(mut out, element)
-    ir.put_text3(mut out, "    let x: ", a, " = ")
-    ir.put_text(mut out, read_items(ir.cat2(q, "take_with(b, mut at, c)?"), n))
-    ir.put_text(mut out, "\n    Ok(take x)\n}\n")
+    let read = ir.cat2(q, "take_with(b, mut at, c)?")
+    if owning {
+        ir.put_text3(mut out, "    let x: ", a, " = ")
+        ir.put_text(mut out, read_items(read, n))
+        ir.put_text(mut out, "\n    Ok(take x)\n}\n")
+    } else {
+        ir.put_text5(mut out, "    let mut x: ", a, " = [", read, "; ")
+        ir.put_text5(
+            mut out,
+            ir.int_text(n),
+            "]\n    for i in 1u64 .. ",
+            ir.int_text(n),
+            "u64 { x[i] = ",
+            read,
+        )
+        ir.put_text(mut out, " }\n    Ok(x)\n}\n")
+    }
     ir.put_text2(
         mut out,
         ir.cat6(
@@ -551,8 +572,8 @@ fn inline_items(mut out: String, q: String, n: u64) {
     ir.put_text7(
         mut out,
         "fn codec_of_items_",
-        ir.int_text(n),
-        "[T: codec]() -> ",
+        ir.cat3(ir.int_text(n), "[T: ", bound),
+        "]() -> ",
         q,
         "Codec[",
         a,
@@ -574,14 +595,32 @@ fn inline_items(mut out: String, q: String, n: u64) {
     )
 }
 
+// Whether every item of an array literal is a number, judged by its first.
+fn number_items(m: source.syntax.Module, items: source.syntax.Range) -> bool {
+    let Literal(token: t) = source.syntax.expr(m, arg(m, items, 0).value) else {
+        return false
+    }
+    let kind = source.syntax.token(m, t).kind
+    kind == source.lex.INTEGER || kind == source.lex.FLOAT
+}
+
 fn inline_items_source(m: source.syntax.Module, q: String, max_bytes: u64) -> String {
+    // Each length, and whether its elements may own.
     let mut sizes: Map[u64, bool] = map.new()
     for i in 0u64 .. source.syntax.expr_count(m) {
         match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) {
-            Elements(items: a, ..) if a.len > 0 => ir.map_insert(mut sizes, int.widen(a.len), true),
+            Elements(items: a, ..) if a.len > 0 => {
+                let n: u64 = int.widen(a.len)
+                if !number_items(m, a) || map.get(sizes, n) == None {
+                    ir.map_insert(mut sizes, n, !number_items(m, a))
+                }
+            }
             Repeat(count: k, ..) => {
+                // A repeated value is plain, and is read once even for no slots.
                 if let Some(n) = repeat_count(m, k) {
-                    ir.map_insert(mut sizes, n, true)
+                    if n == 0 || map.get(sizes, n) == None {
+                        ir.map_insert(mut sizes, n, n == 0)
+                    }
                 }
             }
             _ => {}
@@ -606,13 +645,13 @@ fn inline_items_source(m: source.syntax.Module, q: String, max_bytes: u64) -> St
     }
     let mut out = ir.empty_text()
     let width = string.byte_len(ir.cat2(q, "take_with(b, mut at, c)?, "))
-    for (n, _) in sizes {
-        // Decoding owning elements needs a distinct read for each slot. Never expand
-        // a literal count whose reads alone would exceed the source budget.
-        if string.byte_len(out) >= max_bytes || n > (max_bytes - string.byte_len(out)) / width {
+    for (n, owning) in sizes {
+        // Never expand a literal count whose reads alone would exceed the source budget.
+        if string.byte_len(out) >= max_bytes
+            || owning && n > (max_bytes - string.byte_len(out)) / width {
             continue
         }
-        inline_items(mut out, q, n)
+        inline_items(mut out, q, n, owning)
     }
     out
 }
