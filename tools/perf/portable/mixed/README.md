@@ -209,6 +209,8 @@ A transport's acknowledgement means that bytes reached the peer's transport. Onl
 
 - A stream, action, call or phase that is missing, or an action more than 250 ms
   from its time. On a virtual clock it must run exactly on time.
+- A stream without a byte count that finished before the last phase ended. A run
+  whose streams all had one may end early.
 - Streams or calls on more than one connection.
 - A wrong byte. A finished stream whose `sent`, `received` and `consumed` differ.
   Any stream where `received` is known and is not `consumed` plus `discarded`, or
