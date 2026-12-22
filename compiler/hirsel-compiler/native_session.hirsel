@@ -240,6 +240,7 @@ pub opaque type CheckedLink {
 pub type Session {
     external_maps: bool,
     placement: Option[(bool, layout.Link)],
+    names: List[Digest],
     partition: Option[ReleasePartition],
     retain_ir: bool,
     // Set only for the trusted build worker, whose compiler units are package units.
@@ -296,6 +297,7 @@ pub fn session() -> Session {
     Session(
         external_maps: false,
         placement: None,
+        names: ir.empty_list(),
         partition: None,
         retain_ir: true,
         units_hooks: false,
@@ -642,7 +644,7 @@ fn append_digest(mut buf: Bytes, d: Digest) {
 
 // Planning can change a caller's ABI even when the checker reused its
 // body. Include every planned return word, borrowed header and cleanup mode.
-pkg fn environment(headers: Digest, p: lower.Program) -> Digest {
+pkg fn environment(headers: Digest, names: List[Digest], p: lower.Program) -> Digest {
     let mut buf: Bytes = [0x53]
     append_digest(mut buf, headers)
     ir.push(
@@ -716,10 +718,14 @@ pkg fn environment(headers: Digest, p: lower.Program) -> Digest {
             },
         )
     }
-    ir.put_word_le(mut buf, option.unwrap_or(p.clock_root, check.NONE))
+    check.put_function(mut buf, names, option.unwrap_or(p.clock_root, check.NONE))
     ir.put_word_le(mut buf, p.state)
     ir.put_word_le(mut buf, p.static_shift)
     for i in 0u64 .. list.len(p.known) {
+        if p.header_counts[i] == 0 && list.is_empty(p.known[i]) {
+            continue
+        }
+        check.put_function(mut buf, names, ir.narrow(i))
         ir.put_word_le(mut buf, p.header_counts[i])
         ir.put_word_le(mut buf, list.len(p.known[i]))
         for word in p.known[i] {
@@ -1257,17 +1263,19 @@ type SavedDiscovery: codec {
     proof: Discovery,
     edges: List[u32],
     fingerprint: Digest,
-    callees: List[u32]
+    callees: List[u32],
+    indexed: bool
 }
 
 pub opaque type Lowering: codec {
+    names: List[Digest],
     placement: Option[(bool, layout.Link)],
     probes: lower.Probes,
     proofs: Map[u32, SavedDiscovery]
 }
 
 pub fn no_lowering() -> Lowering {
-    Lowering(placement: None, probes: lower.probes(), proofs: map.new())
+    Lowering(names: [], placement: None, probes: lower.probes(), proofs: map.new())
 }
 
 pub fn resume_lowering(
@@ -1282,11 +1290,64 @@ pub fn resume_lowering(
     let Some(key) = check.lowering_headers(c, checkpoint) else {
         return
     }
-    install_lowering(mut s, key, take saved)
+    s.names = ir.dup(c.names)
+    install_lowering(mut s, key, renumbered_lowering(take saved, c.names))
+}
+
+// A stored proof names functions by number. Code that holds a number as data stays with
+// its numbering, and a proof that names a function no longer declared is dropped.
+fn renumbered_lowering(take saved: Lowering, names: List[Digest]) -> Lowering {
+    if saved.names == names {
+        return take saved
+    }
+    let Some(moved) = check.renumbering(saved.names, names) else {
+        return no_lowering()
+    }
+    let Lowering(placement: take last, probes: take probes, proofs: take proofs, ..) = take saved
+    let mut next = no_lowering()
+    next.probes = lower.renumbered(take probes, moved)
+    if !moved.shifted {
+        next.placement = take last
+    }
+    for (id, row) in proofs {
+        if moved.shifted && row.indexed {
+            continue
+        }
+        let Some(at) = check.renumber(moved, id) else {
+            continue
+        }
+        let Some(take edges) = renumbered_ids(moved, row.edges) else {
+            continue
+        }
+        let Some(take callees) = renumbered_ids(moved, row.callees) else {
+            continue
+        }
+        let mut kept = ir.dup(row)
+        kept.edges = take edges
+        kept.callees = take callees
+        ir.map_insert(mut next.proofs, at, take kept)
+    }
+    take next
+}
+
+fn renumbered_ids(moved: check.Renumbering, ids: List[u32]) -> Option[List[u32]] {
+    let mut out: List[u32] = list.with_capacity(list.len(ids))
+    for id in ids {
+        ir.push(
+            mut out,
+            if id >= SOURCE_SLOT {
+                // A source base counts from one.
+                (check.renumber(moved, (id ^ SOURCE_SLOT) - 1)? + 1) | SOURCE_SLOT
+            } else {
+                check.renumber(moved, id)?
+            },
+        )
+    }
+    Some(take out)
 }
 
 pkg fn install_lowering(mut s: Session, key: Digest, take saved: Lowering) {
-    let Lowering(placement: take last, probes: take probes, proofs: take proofs) = take saved
+    let Lowering(placement: take last, probes: take probes, proofs: take proofs, ..) = take saved
     s.placement = take last
     s.inputs.probes = take probes
     s.inputs.slots = map.new()
@@ -1308,6 +1369,7 @@ pub fn take_lowering(mut s: Session) -> Lowering {
         placement = Some((s.inputs.object, ir.dup(link)))
     }
     Lowering(
+        names: ir.dup(s.names),
         placement: take placement,
         probes: replace(mut s.inputs.probes, lower.probes()),
         proofs: take proofs,
@@ -1413,6 +1475,7 @@ fn save_discovery(
     mut prefix: Option[Digest],
     key: Option[Digest],
     has_sites: bool,
+    indexed: bool,
     take edges: List[u32],
     mut marks: check.TypeMarks,
 ) {
@@ -1449,6 +1512,7 @@ fn save_discovery(
         edges: take edges,
         fingerprint: fingerprint,
         callees: take callees,
+        indexed: indexed,
     )
     ir.map_insert(mut batch.next.slots, id, Proven(take saved))
 }

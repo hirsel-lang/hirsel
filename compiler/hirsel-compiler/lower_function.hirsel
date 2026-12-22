@@ -45,6 +45,8 @@ pub type Program {
     state: u64,
     static_shift: u64,
     component_headers: Option[u64],
+    // A body lowered since this was last cleared holds a function number as data.
+    indexed: bool,
     probe_keys: Map[u64, Inline[u32, 8]],
     // The dispatch targets of each callable type, keyed with whether literals qualify.
     callables: Map[u64, List[u64]],
@@ -83,6 +85,7 @@ fn blank() -> Program {
         state: native.STATE,
         static_shift: 0,
         component_headers: None,
+        indexed: false,
         probe_keys: map.new(),
         callables: map.new(),
         forward: no_forward_control(),
@@ -1017,7 +1020,8 @@ type Probe: codec {
     caller: u64,
     body: Option[Inline[u32, 8]],
     words: List[(u32, u64)],
-    callees: List[u64]
+    callees: List[u64],
+    indexed: bool
 }
 
 pub opaque type Probes: codec {
@@ -1077,12 +1081,19 @@ fn observe(
     body: Option[Inline[u32, 8]],
     dependencies: bool,
 ) -> Probe {
+    p.indexed = false
     let probe = lowered(m, c, i, true, mut p)
     // Each probe starts with no helpers. Their numbers never enter the work queue.
     p.helpers = ir.empty_list()
     let mut callees: List[u64] = ir.empty_list()
     let Ok(b) = probe else {
-        return Probe(caller: i, body: None, words: ir.empty_list(), callees: take callees)
+        return Probe(
+            caller: i,
+            body: None,
+            words: ir.empty_list(),
+            callees: take callees,
+            indexed: false,
+        )
     }
     let words = agreed(b, words(m, c, c.signatures[i].result))
     if dependencies || list.is_empty(words) {
@@ -1095,7 +1106,7 @@ fn observe(
             }
         }
     }
-    Probe(caller: i, body: body, words: take words, callees: take callees)
+    Probe(caller: i, body: body, words: take words, callees: take callees, indexed: p.indexed)
 }
 
 // Only the initial queue sees an empty table. Keep every direct dependency
@@ -1145,6 +1156,14 @@ fn initial_probes(
                 for id in row.callees {
                     ir.put_word_le(mut buf, id)
                 }
+                ir.put_byte(
+                    mut buf,
+                    if row.indexed {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
             }
             take buf
         },
@@ -1180,8 +1199,14 @@ fn initial_probes(
                 ir.push(mut callees, target)
                 at += 8
             }
-            let i = queue[q]
-            let row = Probe(caller: i, body: Some(key), words: take words, callees: take callees)
+            let row = Probe(
+                caller: queue[q],
+                body: Some(key),
+                words: take words,
+                callees: take callees,
+                indexed: buf[at] != 0,
+            )
+            at += 1
             rows[q] = Some(take row)
         }
     }
@@ -1358,7 +1383,7 @@ pub fn plan_bodies(
         // Release keys also bind finalizers. A probe only schedules
         // cleanup helpers and never lowers a finalizer itself.
         current.context = if let Some((object, headers)) = context && release {
-            Some((object, native.environment(headers, p)))
+            Some((object, native.environment(headers, c.names, p)))
         } else {
             context
         }
@@ -1386,6 +1411,7 @@ pub fn plan_bodies(
         []
     }
     let mut next = 0u64
+    let mut old = 0u64
     while next < list.len(queue) {
         let i = queue[next]
         queued[i] = false
@@ -1406,12 +1432,17 @@ pub fn plan_bodies(
         if let Some(d) = key {
             ir.map_insert(mut p.probe_keys, i, d)
         }
-        // Every probe starts with the same known words as before until
-        // a caller or its inferred words differ. Recompute the suffix then.
-        same = same && next < list.len(previous.rows) && previous.rows[next].caller == i
-        let row = if same && key != None && previous.rows[next].body == key {
+        // Every probe starts with the same known words as before until a
+        // function gains, changes or loses some. Recompute the suffix then.
+        same = same && next < limit
+        while same && old < list.len(previous.rows) && previous.rows[old].caller < i {
+            same = list.is_empty(previous.rows[old].words)
+            old += 1
+        }
+        let found = same && old < list.len(previous.rows) && previous.rows[old].caller == i
+        let row = if found && key != None && previous.rows[old].body == key {
             current.reused += 1
-            ir.dup(previous.rows[next])
+            ir.dup(previous.rows[old])
         } else {
             current.lowered += 1
             if let Some(take row) = take candidate && valid_probe(p, row) {
@@ -1424,7 +1455,12 @@ pub fn plan_bodies(
                 observe(m, c, i, mut p, key, false)
             }
         }
-        same = same && previous.rows[next].words == row.words
+        if found {
+            same = previous.rows[old].words == row.words
+            old += 1
+        } else {
+            same = same && list.is_empty(row.words)
+        }
         for callee in row.callees {
             if open[callee] {
                 ir.push(mut users[callee], i)

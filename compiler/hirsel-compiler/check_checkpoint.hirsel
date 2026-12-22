@@ -1,7 +1,7 @@
 // The cache authenticates a single successful revision with random-access
 // per-function column records. Body-only edits replay by exact `context`;
-// private-only or comment edits in a subset of units replay all unchanged
-// units by `surface_context` with function-ID remapping.
+// private-only or comment edits replay every module whose declarations are
+// unchanged by `surface_context` with function-ID remapping.
 pub type RoundData: codec {
     key: Digest,
     flags: Bytes,
@@ -363,7 +363,7 @@ fn compute_surface_context(m: source.syntax.Module, header: Bytes) -> Digest {
             put_fields(m, mut buf, v.fields)
             put_opt_token(m, mut buf, v.wire)
             put_opt_token(m, mut buf, v.removed)
-            put_u32(mut buf, v.previous)
+            put_opt_token(m, mut buf, v.previous)
         }
         put_type_range(m, mut buf, s.bounds)
         put_via(m, mut buf, s.via)
@@ -390,6 +390,36 @@ fn compute_surface_context(m: source.syntax.Module, header: Bytes) -> Digest {
     digest_bytes(buf)
 }
 
+// A private name is visible in every file of its module, so each file binds the
+// declarations of all of them.
+fn module_declarations(m: source.syntax.Module, texts: List[Bytes]) -> List[Digest] {
+    let mut modules: Map[Bytes, u64] = map.new()
+    let mut owners: List[u64] = list.with_capacity(list.len(texts))
+    let mut joined: List[Bytes] = []
+    for u in 0u64 .. list.len(texts) {
+        let mut key: Bytes = []
+        put_u32(mut key, m.units[u].package)
+        for part in m.units[u].module {
+            put_str(mut key, part)
+        }
+        let owner = match ir.map_get(modules, key) {
+            Some(found) => found,
+            None => {
+                ir.map_insert(mut modules, take key, list.len(joined))
+                ir.push(mut joined, [])
+                list.len(joined) - 1
+            }
+        }
+        ir.push(mut owners, owner)
+        put_digest(mut joined[owner], digest_bytes(texts[u]))
+    }
+    let mut out: List[Digest] = list.with_capacity(list.len(texts))
+    for owner in owners {
+        ir.push(mut out, digest_bytes(joined[owner]))
+    }
+    take out
+}
+
 // Bind the whole declaration namespace, including absence, alias and
 // visibility. Leave only ordinary implementation blocks out of that key.
 // Generic templates and constant initializers remain part of the context.
@@ -401,7 +431,6 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
     let mut header: Bytes = []
     if let Some(row) = view selected {
         put_u32(mut header, row.package)
-        put_u32(mut header, row.row)
         put_bool(mut header, row.library)
         put_u32(mut header, row.streams)
         put_u32(mut header, row.dir_count)
@@ -445,6 +474,13 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
         put_bool(mut header, flag)
     }
     let mut buf = ir.dup(header)
+    put_u32(
+        mut buf,
+        match view selected {
+            Some(row) => row.row,
+            None => NONE,
+        },
+    )
     put_u64(mut buf, list.len(m.functions))
     let nu = list.len(m.units)
     let mut unit_bufs: List[Bytes] = list.with_capacity(nu)
@@ -508,11 +544,19 @@ pub fn checkpoint_input(m: source.syntax.Module, selected: Option[MemberEntry]) 
             ir.extend(mut unit_bufs[u], ir.slice_list(m.source, unit_cursors[u], uend))
         }
         put_u64(mut unit_bufs[u], sizes[u])
-        ir.push(mut next.unit_decls, digest_bytes(unit_bufs[u]))
         put_u64(mut buf, sizes[u])
     }
+    next.unit_decls = module_declarations(m, unit_bufs)
     checkpoint_hashes(m.source, spans, mut next.bodies)
     next.context = digest_bytes(buf)
+    // An added private function moves the entry's row without changing the entry.
+    if let Some(row) = view selected {
+        if row.row == NONE {
+            put_u8(mut header, 2)
+        } else {
+            put_fn_identity(next, mut header, int.widen(row.row), list.len(m.functions))
+        }
+    }
     next.surface_context = compute_surface_context(m, header)
     take next
 }
@@ -605,13 +649,93 @@ pub fn check_checkpoint_from(
     let mut s = session()
     s.recording = begin_recording(take next, replace(mut checkpoint, no_checkpoint()))
     let (
-        take checked,
+        take mut checked,
         _,
     ) = run_refusals(mut s, mut m, selected, OneShotFailFast, false, mut rechecked)?
     if s.recording.enabled {
         checkpoint = replace(mut s.recording.next, no_checkpoint())
+        checked.names = stable_names(m, checked, checkpoint)
     }
     Ok(take checked)
+}
+
+// The surface key binds every other declaration, so only a private function adds its text.
+fn stable_names(m: source.syntax.Module, c: Checked, cp: Checkpoint) -> List[Digest] {
+    let n = list.len(cp.fn_units)
+    let mut names: List[Digest] = list.with_capacity(n)
+    let mut buf: Bytes = []
+    for i in 0u64 .. n {
+        ir.truncate(mut buf, 0)
+        put_fn_identity(cp, mut buf, i, n)
+        if is_private_plain(m.functions[i]) {
+            put_surface_fn(m, mut buf, m.functions[i], false)
+        }
+        put_signature(mut buf, c.signatures[i])
+        ir.push(mut names, digest_bytes(buf))
+    }
+    take names
+}
+
+fn put_signature(mut buf: Bytes, s: Signature) {
+    put_ids(mut buf, s.params)
+    ir.extend(mut buf, s.modes)
+    put_u32(mut buf, s.result)
+}
+
+// Later rows are generic copies, lifted literals and helpers. They keep their order, so
+// their distance past the source functions names them.
+pkg fn put_function(mut buf: Bytes, names: List[Digest], id: u32) {
+    let i: u64 = int.widen(id)
+    if id == NONE {
+        put_u8(mut buf, 0)
+    } else if i < list.len(names) {
+        put_u8(mut buf, 1)
+        put_digest(mut buf, names[i])
+    } else {
+        put_u8(mut buf, 2)
+        put_u64(mut buf, i - list.len(names))
+    }
+}
+
+/// Where each function number of one revision is in the next.
+pkg type Renumbering {
+    rows: List[u32],
+    old_base: u64,
+    new_base: u64,
+    shifted: bool
+}
+
+/// `None` when the surviving functions changed order, since numbers also order code.
+pkg fn renumbering(old: List[Digest], new: List[Digest]) -> Option[Renumbering] {
+    let mut places: Map[Digest, u32] = map.new()
+    for i in 0u64 .. list.len(new) {
+        ir.map_insert(mut places, new[i], ir.narrow(i))
+    }
+    let mut rows: List[u32] = list.with_capacity(list.len(old))
+    let mut shifted = list.len(old) != list.len(new)
+    let mut next = 0u32
+    for i in 0u64 .. list.len(old) {
+        let Some(at) = ir.map_get(places, old[i]) else {
+            ir.push(mut rows, NONE)
+            continue
+        }
+        if at < next {
+            return None
+        }
+        next = at + 1
+        shifted = shifted || int.widen::[u32, u64](at) != i
+        ir.push(mut rows, at)
+    }
+    Some(Renumbering(
+        rows: take rows,
+        old_base: list.len(old),
+        new_base: list.len(new),
+        shifted: shifted,
+    ))
+}
+
+pkg fn renumber(r: Renumbering, id: u32) -> Option[u32] {
+    remap_fn_target(id, r.old_base, r.new_base, r.rows)
 }
 
 type RoundInput {
@@ -1475,9 +1599,10 @@ fn run_refusals(
     }
 }
 
-// The declaration digest includes templates, finalizers and initializers.
-// The final round fixes instance order. Complete that namespace with the
-// physical rows and evaluated values produced after the round began.
+// The surface digest includes templates, finalizers and initializers. The final
+// round fixes instance order. Complete that namespace with the physical rows and
+// evaluated values produced after the round began. A private function is left to the
+// bodies that name it, so adding one keeps every other body's key.
 pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] {
     if list.is_empty(rows.rounds)
         || c.test_entry
@@ -1490,9 +1615,9 @@ pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] 
         return None
     }
     let mut buf: Bytes = []
-    put_digest(mut buf, rows.context)
+    put_digest(mut buf, rows.surface_context)
     put_digest(mut buf, rows.rounds[list.len(rows.rounds) - 1].key)
-    put_u32(mut buf, option.unwrap_or(c.entry, NONE))
+    put_function(mut buf, c.names, option.unwrap_or(c.entry, NONE))
     put_u64(mut buf, option.unwrap_or(c.root_limit, 67108864u64))
     put_bool(mut buf, c.served.streams)
     put_bool(mut buf, c.served.net)
@@ -1514,11 +1639,9 @@ pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] 
     for row in c.tys {
         par_put_type_row(mut buf, row)
     }
-    put_u64(mut buf, list.len(c.signatures))
-    for s in c.signatures {
-        put_ids(mut buf, s.params)
-        ir.extend(mut buf, s.modes)
-        put_u32(mut buf, s.result)
+    put_u64(mut buf, list.len(c.signatures) - list.len(c.names))
+    for i in list.len(c.names) .. list.len(c.signatures) {
+        put_signature(mut buf, c.signatures[i])
     }
     put_ids(mut buf, c.field_ty)
     put_u64(mut buf, list.len(c.const_words))
@@ -1530,7 +1653,7 @@ pub fn lowering_headers(c: Checked, rows: Checkpoint) -> Option[Inline[u32, 8]] 
     }
     put_u64(mut buf, list.len(c.called))
     for (id, ty) in c.called {
-        put_u32(mut buf, id)
+        put_function(mut buf, c.names, id)
         put_u32(mut buf, ty)
     }
     put_u64(mut buf, list.len(c.lifted))
