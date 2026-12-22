@@ -5,6 +5,9 @@ pkg fn tighten(mut p: machine.Plan) {
     compact_jumps(mut p)
     fold_immediates(mut p)
     drop_dead_words(mut p)
+    land_results(mut p)
+    fuse_addresses(mut p)
+    drop_dead_words(mut p)
 }
 
 // Where control entering block `t` first finds an instruction other than a jump.
@@ -144,34 +147,97 @@ fn arith_immediate(
     Some(machine.ArithImm(op: op, dst: dst, imm: immediate_in(w, src)?))
 }
 
-// Whether op `j` compares a literal shift count with its width, which the encoder drops
-// together with the shift's other register moves.
-fn counts_shift(w: Words, ops: List[machine.Op], j: u64) -> bool {
-    let machine.Cmp(left: count, right: width) = ops[j] else {
-        return false
+fn mirrored(c: machine.Cond) -> machine.Cond {
+    match c {
+        machine.Below => machine.Above,
+        machine.Above => machine.Below,
+        machine.BelowEq => machine.AboveEq,
+        machine.AboveEq => machine.BelowEq,
+        machine.Less => machine.Greater,
+        machine.Greater => machine.Less,
+        machine.LessEq => machine.GreaterEq,
+        machine.GreaterEq => machine.LessEq,
+        _ => c,
+    }
+}
+
+// Whether comparing the constants `a` and `b` meets `c`.
+fn meets(c: machine.Cond, a: u64, b: u64) -> Option[bool] {
+    let x: i64 = int.truncate(a)
+    let y: i64 = int.truncate(b)
+    match c {
+        machine.Below => Some(a < b),
+        machine.Above => Some(a > b),
+        machine.BelowEq => Some(a <= b),
+        machine.AboveEq => Some(a >= b),
+        machine.Less => Some(x < y),
+        machine.Greater => Some(x > y),
+        machine.LessEq => Some(x <= y),
+        machine.GreaterEq => Some(x >= y),
+        machine.Equal => Some(a == b),
+        machine.NonZero => Some(a != b),
+        machine.Overflow => None,
+    }
+}
+
+// The branch after op `j` when both compare constants, and whether it is taken.
+fn settled_branch(w: Words, ops: List[machine.Op], j: u64) -> Option[(u64, bool)] {
+    let machine.Cmp(left: l, right: r) = ops[j] else {
+        return None
     }
     let k = past(ops, j + 1)
-    if count != machine.R10
-        || width != machine.R11
-        || word_in(w, count) == None
-        || k >= list.len(ops) {
-        return false
+    if k >= list.len(ops) || !flags_dead(ops, k) {
+        return None
     }
-    match ops[k] {
-        machine.Branch(cond: machine.AboveEq, ..) => true,
-        _ => false,
+    let machine.Branch(cond: c, ..) = ops[k] else {
+        return None
     }
+    Some((k, meets(c, word_in(w, l)?, word_in(w, r)?)?))
+}
+
+// Append a shift by a constant, joined to one of the same register before it.
+fn push_shift(mut out: List[machine.Op], op: machine.ShiftOp, d: u8, count: u8) {
+    if count == 0 {
+        return
+    }
+    let mut at = list.len(out)
+    while at > 0
+        && match out[at - 1] {
+            machine.Imm(dst: r, ..) => r != d,
+            machine.Move(dst: to, src: from) => to != machine.Reg(d) && from != machine.Reg(d),
+            _ => silent(out[at - 1]),
+        } {
+        at -= 1
+    }
+    if at > 0 {
+        if let machine.ShiftImm(
+            op: before,
+            dst: r,
+            count: n,
+        ) = out[at - 1] && before == op && r == d && n + count < 64 {
+            out[at - 1] = machine.ShiftImm(op: op, dst: d, count: n + count)
+            return
+        }
+    }
+    ir.push(mut out, machine.ShiftImm(op: op, dst: d, count: count))
 }
 
 fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
     let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
     let mut w = Words(known: 0, bits: ir.empty_list())
     ir.fill(mut w.bits, 16, 0)
+    // The last comparison was turned round, so what reads its flags is too.
+    let mut turned = false
+    let mut settled: Option[u64] = None
     for j in 0u64 .. list.len(ops) {
+        if settled == Some(j) {
+            continue
+        }
         let op = ops[j]
         let mut made = op
+        turned = turned && !sets_flags(op)
         match op {
-            machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => {
+            _ if silent(op) => {
                 ir.push(mut out, op)
                 continue
             }
@@ -205,13 +271,45 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 }
                 continue
             }
-            machine.Cmp(left: l, right: r) if !counts_shift(w, ops, j) => {
+            machine.Cmp(left: l, right: r) => {
+                if let Some((k, taken)) = settled_branch(w, ops, j) {
+                    if taken {
+                        // What follows never runs, so its constants mean nothing.
+                        for rest in j .. list.len(ops) {
+                            ir.push(mut out, ops[rest])
+                        }
+                        return out
+                    }
+                    settled = Some(k)
+                    continue
+                }
                 if let Some(n) = immediate_in(w, r) {
                     made = if n == 0 {
                         machine.Test(l)
                     } else {
                         machine.CmpImm(left: l, imm: n)
                     }
+                } else if let Some(n) = immediate_in(w, l) {
+                    turned = true
+                    made = if n == 0 {
+                        machine.Test(r)
+                    } else {
+                        machine.CmpImm(left: r, imm: n)
+                    }
+                }
+            }
+            machine.Branch(cond: c, to: t) if turned => {
+                made = machine.Branch(cond: mirrored(c), to: t)
+            }
+            machine.Select(cond: c, dst: d, src: s) => {
+                let cond = if turned {
+                    mirrored(c)
+                } else {
+                    c
+                }
+                made = match (word_in(w, d), word_in(w, s)) {
+                    (Some(0), Some(1)) => machine.SetBit(cond: cond, dst: d),
+                    _ => machine.Select(cond: cond, dst: d, src: s),
                 }
             }
             machine.Arith(op: ao, dst: d, src: s) if d != s => {
@@ -228,6 +326,13 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                         ir.push(mut out, machine.Move(dst: machine.Reg(d), src: machine.Reg(s)))
                         made = folded
                     }
+                }
+            }
+            machine.Shift(op: so, dst: d) => {
+                if let Some(count) = word_in(w, machine.RCX) && flags_dead(ops, j) {
+                    push_shift(mut out, so, d, ir.narrow(count & 63))
+                    w.known = w.known & ~reg_bit(d)
+                    continue
                 }
             }
             _ => {}
@@ -276,7 +381,13 @@ fn drop_dead_words(mut p: machine.Plan) {
             j -= 1
             let dead = match ops[j] {
                 machine.Imm(dst: d, ..)
-                    | machine.Move(dst: machine.Reg(d), ..) => d < 16 && live & reg_bit(d) == 0,
+                    | machine.Move(dst: machine.Reg(d), ..)
+                    | machine.Address(dst: d, ..) => d < 16 && live & reg_bit(d) == 0,
+                machine.Arith(dst: d, ..)
+                    | machine.ArithImm(dst: d, ..)
+                    | machine.ShiftImm(dst: d, ..)
+                    | machine.SetBit(dst: d, ..)
+                    | machine.Select(dst: d, ..) => live & reg_bit(d) == 0 && flags_dead(ops, j),
                 _ => false,
             }
             if dead {

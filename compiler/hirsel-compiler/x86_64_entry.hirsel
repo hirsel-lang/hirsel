@@ -102,7 +102,17 @@ fn encode_native_mode(
         p.blocks[2].ops = []
     }
     tighten(mut p)
-    lay_out(mut p, direct.block_weights(b))
+    let weight = direct.block_weights(b)
+    place_saves(
+        mut p,
+        weight,
+        if let Some(_) = guard {
+            weight[2]
+        } else {
+            weight[0]
+        },
+    )
+    lay_out(mut p, weight)
     let Some(g) = guard else {
         return encode_entry_mode(p, id, 0, false, true, closed)
     }
@@ -274,161 +284,6 @@ fn branch_on_flags(mut ops: List[machine.Op], name: u64) {
     list.truncate(mut ops, tail - 4)
     ir.push(mut ops, machine.Branch(cond: c, to: yes))
     ir.push(mut ops, machine.Jump(to: no))
-}
-
-// A checked native plan identifies the value in the count register by
-// its SSA name. Look back within this block for that literal, allowing
-// other operands to be prepared in between.
-fn shift_literal(ops: List[machine.Op], j: u64, src: machine.Loc) -> Option[u64] {
-    if j + 1 >= list.len(ops) {
-        return None
-    }
-    let machine.Expect(loc: machine.Reg(r), name: wanted) = ops[j + 1] else {
-        return None
-    }
-    if r != machine.R10 {
-        return None
-    }
-    let mut at = j - 3
-    while at > 2 && j - at < 128 {
-        at -= 1
-        let machine.Define(loc: home, name: name) = ops[at] else {
-            continue
-        }
-        if name != wanted {
-            continue
-        }
-        if home != src {
-            return None
-        }
-        match src {
-            machine.Reg(reg) => {
-                let machine.Imm(dst: d, bits: n) = ops[at - 1] else {
-                    return None
-                }
-                let machine.Origin(..) = ops[at - 2] else {
-                    return None
-                }
-                if d == reg {
-                    return Some(n)
-                }
-                return None
-            }
-            machine.Slot(off) => {
-                if at < 3 {
-                    return None
-                }
-                let machine.Move(dst: machine.Slot(s), src: machine.Reg(d)) = ops[at - 1] else {
-                    return None
-                }
-                let machine.Imm(dst: d2, bits: n) = ops[at - 2] else {
-                    return None
-                }
-                let machine.Origin(..) = ops[at - 3] else {
-                    return None
-                }
-                if s == off && d == d2 {
-                    return Some(n)
-                }
-                return None
-            }
-        }
-    }
-    None
-}
-
-// Recognize the native selector's checked shift after the literal count
-// and the load into rax. The original count home may still be live. Only
-// r10 and r11 are scratch across this fixed-register instruction.
-fn immediate_shift(ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
-    let machine.Move(dst: machine.Reg(d), src: src) = ops[j] else {
-        return None
-    }
-    if d != machine.R10 || j < 6 || src == machine.Reg(machine.RAX) {
-        return None
-    }
-    let machine.Origin(..) = ops[j - 3] else {
-        return None
-    }
-    let machine.Move(dst: machine.Reg(x), ..) = ops[j - 2] else {
-        return None
-    }
-    let machine.Expect(..) = ops[j - 1] else {
-        return None
-    }
-    if x != machine.RAX {
-        return None
-    }
-    let mut at = j + 1
-    let machine.Imm(dst: limit, bits: w) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    let n = shift_literal(ops, j, src)?
-    if limit != machine.R11 || n >= w || w > 64 {
-        return None
-    }
-    let machine.Cmp(left: l, right: h) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    if l != d || h != limit {
-        return None
-    }
-    let machine.Branch(cond: machine.AboveEq, ..) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    shift_count(ops, mut at)?
-    let machine.Shift(op: kind, dst: dst) = ops[next_op(ops, mut at)?] else {
-        return None
-    }
-    if dst != x || kind == machine.ShiftArith {
-        return None
-    }
-    let mut trim = 0u64
-    if w < 64 && kind == machine.ShiftLeft {
-        // Zero-extension of a narrow left shift. The combined count is
-        // always below 64 because the checked count is below the width.
-        let machine.Imm(dst: reg, bits: pad) = ops[next_op(ops, mut at)?] else {
-            return None
-        }
-        if reg != machine.RCX || pad != 64 - w {
-            return None
-        }
-        let machine.Shift(op: machine.ShiftLeft, dst: a) = ops[next_op(ops, mut at)?] else {
-            return None
-        }
-        let machine.Shift(op: machine.ShiftRight, dst: b) = ops[next_op(ops, mut at)?] else {
-            return None
-        }
-        if a != x || b != x {
-            return None
-        }
-        trim = pad
-    }
-    skip_move(ops, mut at, machine.RCX, machine.R11)
-    if !flags_dead(ops, at - 1) {
-        return None
-    }
-    let ext = if kind == machine.ShiftLeft {
-        4u8
-    } else {
-        5u8
-    }
-    Some((at, ext, ir.narrow(n + trim), ir.narrow(trim)))
-}
-
-fn emit_immediate(mut a: Asm, ops: List[machine.Op], j: u64) -> Result[Option[u64], EncodeFault] {
-    if let Some((end, ext, count, trim)) = immediate_shift(ops, j) {
-        if count != 0 {
-            reg_op(mut a, 0xC1, ext, machine.RAX)?
-            byte(mut a, count)?
-        }
-        if trim != 0 {
-            reg_op(mut a, 0xC1, 5, machine.RAX)?
-            byte(mut a, trim)?
-        }
-        return Ok(Some(end))
-    }
-    Ok(None)
 }
 
 // For x >= limit >= k >= 0, x - k is a nonnegative word. Only the
@@ -1093,6 +948,10 @@ fn reg_effect(p: machine.Plan, ops: List[machine.Op], j: u64) -> (u64, u64) {
         machine.CmpImm(left: l, ..) => (reg_bit(l), 0),
         machine.Test(r) => (reg_bit(r), 0),
         machine.Select(dst: d, src: s, ..) => (reg_bit(d) | reg_bit(s), reg_bit(d)),
+        machine.SetBit(dst: d, ..) => (reg_bit(d), reg_bit(d)),
+        machine.Address(dst: d, at: x)
+            | machine.LoadAt(dst: d, at: x, ..) => (sum_regs(x), reg_bit(d)),
+        machine.StoreAt(src: s, at: x, ..) => (reg_bit(s) | sum_regs(x), 0),
         machine.Load(dst: d) => (
             if folded(ops, j) {
                 0
@@ -1322,82 +1181,11 @@ fn next_op(ops: List[machine.Op], mut at: u64) -> Option[u64] {
     while at < list.len(ops) {
         let j = at
         at += 1
-        match ops[j] {
-            machine.Origin(..) | machine.Expect(..) | machine.Define(..) => continue,
-            _ => return Some(j),
+        if !silent(ops[j]) {
+            return Some(j)
         }
     }
     None
-}
-
-fn reg_move(ops: List[machine.Op], mut at: u64) -> Option[(u8, u8)] {
-    let j = next_op(ops, mut at)?
-    let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] else {
-        return None
-    }
-    Some((d, s))
-}
-
-// Step over the shift count's move into rcx. The moves that keep rcx's own word in r11 around
-// a shift are absent once nothing reads that word again.
-fn shift_count(ops: List[machine.Op], mut at: u64) -> Option[()] {
-    skip_move(ops, mut at, machine.R11, machine.RCX)
-    if reg_move(ops, mut at)? == (machine.RCX, machine.R10) {
-        Some(())
-    } else {
-        None
-    }
-}
-
-fn skip_move(ops: List[machine.Op], mut at: u64, dst: u8, src: u8) {
-    let mut next = at
-    if reg_move(ops, mut next) == Some((dst, src)) {
-        at = next
-    }
-}
-
-fn word_shift(
-    ops: List[machine.Op],
-    mut at: u64,
-    count: u8,
-    op: machine.ShiftOp,
-) -> Option[(u8, u8)] {
-    let (a, src) = reg_move(ops, mut at)?
-    if a != machine.RAX || reg_move(ops, mut at)? != (machine.R10, count) {
-        return None
-    }
-    let width = next_op(ops, mut at)?
-    let machine.Imm(dst: r, bits: bits) = ops[width] else {
-        return None
-    }
-    if r != machine.R11 || bits != 64 {
-        return None
-    }
-    let cmp = next_op(ops, mut at)?
-    let machine.Cmp(left: l, right: h) = ops[cmp] else {
-        return None
-    }
-    if l != machine.R10 || h != machine.R11 {
-        return None
-    }
-    let guard = next_op(ops, mut at)?
-    let machine.Branch(cond: machine.AboveEq, ..) = ops[guard] else {
-        return None
-    }
-    shift_count(ops, mut at)?
-    let shift = next_op(ops, mut at)?
-    let machine.Shift(op: kind, dst: d) = ops[shift] else {
-        return None
-    }
-    if kind != op || d != machine.RAX {
-        return None
-    }
-    skip_move(ops, mut at, machine.RCX, machine.R11)
-    let (dst, from) = reg_move(ops, mut at)?
-    if from != machine.RAX {
-        return None
-    }
-    Some((src, dst))
 }
 
 // Prove the discarded registers dead locally. Repeated rotations can share a
@@ -1439,7 +1227,7 @@ fn overwritten(p: machine.Plan, ops: List[machine.Op], end: u64, mask: u64) -> b
     false
 }
 
-fn word_rotate_imm(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
+fn word_rotate(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
     let machine.Move(dst: machine.Reg(left), src: machine.Reg(src)) = ops[j] else {
         return None
     }
@@ -1506,49 +1294,6 @@ fn word_rotate_imm(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u6
         want_n2
     }
     Some((at, src, dst, count))
-}
-
-// Only complementary in-range counts make both checked shifts infallible.
-fn word_rotate(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[(u64, u8, u8, u8)] {
-    if let Some(found) = word_rotate_imm(p, ops, j) {
-        return Some(found)
-    }
-    let machine.Imm(dst: lo, bits: n) = ops[j] else {
-        return None
-    }
-    if n == 0 || n >= 64 {
-        return None
-    }
-    let mut at = j + 1
-    let high = next_op(ops, mut at)?
-    let machine.Imm(dst: hi, bits: m) = ops[high] else {
-        return None
-    }
-    if m != 64 - n || lo == hi {
-        return None
-    }
-    let (src, left) = word_shift(ops, mut at, lo, machine.ShiftLeft)?
-    let (other, right) = word_shift(ops, mut at, hi, machine.ShiftRight)?
-    if src != other || src == lo || src == hi || src == left || left == hi || left == right {
-        return None
-    }
-    let scratch = reg_bit(machine.RAX) | reg_bit(machine.R10) | reg_bit(machine.R11)
-    let temps = reg_bit(lo) | reg_bit(hi) | reg_bit(left) | reg_bit(right)
-    let reserved = scratch | reg_bit(machine.RSP) | reg_bit(machine.RBP)
-    if (temps | reg_bit(src)) & reserved != 0 {
-        return None
-    }
-    let combine = next_op(ops, mut at)?
-    let machine.Arith(op: machine.Or, dst: dst, src: s) = ops[combine] else {
-        return None
-    }
-    if !((dst == left && s == right) || (dst == right && s == left)) {
-        return None
-    }
-    if !flags_dead(ops, combine) || !overwritten(p, ops, at, (scratch | temps) & ~reg_bit(dst)) {
-        return None
-    }
-    Some((at, src, dst, ir.narrow(n)))
 }
 
 fn side_access(

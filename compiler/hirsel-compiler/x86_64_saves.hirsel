@@ -1,0 +1,170 @@
+// Where a function saves the registers its caller keeps. A checked plan saves them on
+// entry. One that only rare stretches of code change is saved around those instead.
+
+const KEPT: Inline[u8, 4] = [machine.RBX, machine.R12, machine.R13, machine.R15]
+
+// Operations `from ..= to` of block `block` change one register, no control leaves between
+// them, and nothing reads the word they leave after them.
+type Stretch {
+    block: u64,
+    from: u64,
+    to: u64
+}
+
+fn saved_slot(ops: List[machine.Op], r: u8) -> Option[u64] {
+    for o in ops {
+        if let machine.Move(dst: machine.Slot(at), src: machine.Reg(s)) = o && s == r {
+            return Some(at)
+        }
+    }
+    None
+}
+
+// Whether op `j` reads and writes `r`. A runtime routine changes every kept register, and a
+// function of the image none.
+fn kept_effect(p: machine.Plan, ops: List[machine.Op], j: u64, r: u8) -> (bool, bool) {
+    match ops[j] {
+        machine.Call(member.Function(_)) => (false, false),
+        machine.Call(..) => (false, true),
+        _ => {
+            let (reads, writes) = reg_effect(p, ops, j)
+            (reads & reg_bit(r) != 0, writes & reg_bit(r) != 0)
+        }
+    }
+}
+
+// The stretches of the plan that change `r`, or None when one reads a word another left.
+fn stretches(p: machine.Plan, r: u8, slot: u64) -> Option[List[Stretch]] {
+    let mut out: List[Stretch] = ir.empty_list()
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        let mut open = false
+        for j in 0u64 .. list.len(ops) {
+            match ops[j] {
+                machine.Move(
+                    dst: machine.Slot(at),
+                    src: machine.Reg(s),
+                ) if i == 0 && at == slot && s == r => continue,
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Slot(at),
+                ) if at == slot && d == r => {
+                    open = false
+                    continue
+                }
+                machine.Branch(..) | machine.Jump(..) | machine.Ret | machine.Trap => {
+                    open = false
+                    continue
+                }
+                machine.Invoke
+                    | machine.StepOut(..)
+                    | machine.TaskGuard(..)
+                    | machine.TaskEntry(..) => return None,
+                _ => {}
+            }
+            let (reads, writes) = kept_effect(p, ops, j, r)
+            if !reads && !writes {
+                continue
+            }
+            if open {
+                let last = list.len(out) - 1
+                out[last].to = j
+            } else {
+                if reads {
+                    return None
+                }
+                ir.push(mut out, Stretch(block: i, from: j, to: j))
+                open = true
+            }
+        }
+    }
+    Some(take out)
+}
+
+// A frame or field address is encoded with the access after it.
+fn addresses(o: machine.Op) -> bool {
+    match o {
+        machine.Field(..) => true,
+        machine.Lea(dst: d, ..) => d == machine.R10,
+        _ => false,
+    }
+}
+
+fn silent(o: machine.Op) -> bool {
+    match o {
+        machine.Origin(..) | machine.Term | machine.Expect(..) | machine.Define(..) => true,
+        _ => false,
+    }
+}
+
+// `ops` with `r` saved before each stretch in this block and restored after it.
+fn save_around(
+    ops: List[machine.Op],
+    found: List[Stretch],
+    i: u64,
+    r: u8,
+    slot: u64,
+) -> List[machine.Op] {
+    let mut before: List[bool] = ir.empty_list()
+    let mut after: List[bool] = ir.empty_list()
+    ir.fill(mut before, list.len(ops), false)
+    ir.fill(mut after, list.len(ops), false)
+    for s in found {
+        if s.block != i {
+            continue
+        }
+        let mut from = s.from
+        while from > 0 && (addresses(ops[from - 1]) || silent(ops[from - 1])) {
+            from -= 1
+        }
+        let mut to = s.to
+        while addresses(ops[to]) || silent(ops[to]) {
+            to += 1
+        }
+        before[from] = true
+        after[to] = true
+    }
+    let mut out: List[machine.Op] = list.with_capacity(list.len(ops) + 2)
+    for j in 0u64 .. list.len(ops) {
+        if before[j] {
+            ir.push(mut out, machine.Move(dst: machine.Slot(slot), src: machine.Reg(r)))
+        }
+        let restores = match ops[j] {
+            machine.Move(dst: machine.Reg(d), src: machine.Slot(at)) => d == r && at == slot,
+            machine.Move(dst: machine.Slot(at), src: machine.Reg(s)) => s == r && at == slot,
+            _ => false,
+        }
+        if !restores {
+            ir.push(mut out, ops[j])
+        }
+        if after[j] {
+            ir.push(mut out, machine.Move(dst: machine.Reg(r), src: machine.Slot(slot)))
+        }
+    }
+    out
+}
+
+// Save each kept register where that runs less often than the frame opens, `entered`, given
+// how often each body block runs.
+pkg fn place_saves(mut p: machine.Plan, weight: List[u64], entered: u64) {
+    let runs = plan_weights(p, weight)
+    for r in KEPT {
+        let Some(slot) = saved_slot(p.blocks[0].ops, r) else {
+            continue
+        }
+        let Some(found) = stretches(p, r, slot) else {
+            continue
+        }
+        let mut cost = 0u64
+        for s in found {
+            cost += runs[s.block]
+        }
+        if cost >= entered {
+            continue
+        }
+        for i in 0u64 .. list.len(p.blocks) {
+            let ops = replace(mut p.blocks[i].ops, [])
+            p.blocks[i].ops = save_around(ops, found, i, r, slot)
+        }
+    }
+}
