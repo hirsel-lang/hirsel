@@ -143,6 +143,13 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         image = _read_regular_nofollow(target / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20)
         if record.get("prof_digest") != sha256_bytes(image) or _profiler_shell(image) != prof_shell:
             raise Refused("staged profiler does not match the requested shell and record.json")
+    if serving_helpers is not None:
+        pinned = json.loads(_read_regular_nofollow(target / "record.json")).get("serving_digests", {})
+        if not set(HOST_IMAGES) <= pinned.keys() or any(
+                sha256_bytes(_read_regular_nofollow(base / name, max_bytes=256 << 20)) != digest
+                for name, digest in pinned.items()
+                for base in (serving_helpers, target / "toolchain/libexec/hirsel")):
+            raise Refused("staged serving helpers do not match the supplied images and record.json")
     if tasks_shell is not None:
         digest = sha256_bytes(tasks_shell)
         record = json.loads(_read_regular_nofollow(target / "record.json"))
@@ -274,6 +281,37 @@ def build_place_client(cli: Path, root: Path = ROOT) -> tuple[bytes, bool]:
         return data, False
 
 
+def build_host_images(cli: Path, out: Path, root: Path = ROOT) -> Path:
+    """Build the Linux x86-64 HOST_IMAGES that `hirsel host` starts with the kit of `cli` below `out`.
+
+    Return their directory. The user cache keeps them by `cli`, their sources and the peers they may reach."""
+    h = hashlib.sha256(b"hirsel.host.images.v1\0")
+    _hash_field(h, bytes.fromhex(sha256_bytes(_read_regular_nofollow(cli))))
+    _hash_field(h, _tree_fingerprint(root, HOST_IMAGE_TREES).encode())
+    _hash_field(h, os.environ.get("HIRSEL_EDGE_UDP_PEERS", "").encode())
+    cached = cache_root() / "host-images" / h.hexdigest()
+    if cached.is_dir() and not cached.is_symlink():
+        images = cached
+    else:
+        _runtime_driver(root, cli, out)
+        proc = subprocess.run(["bash", "tools/self-hosting/build_helpers.sh", str(cli.parent),
+                               str(out / "runtime-tools"), "", str(out / "helpers"), *HOST_IMAGES],
+                              cwd=root, capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(f"host image build failed: {proc.stderr.strip()}")
+        images = out / "helpers/linux-x86_64/libexec/hirsel"
+        cached.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=cached.parent, prefix=".new-") as work:
+            fresh = Path(shutil.copytree(images, Path(work) / "images"))
+            try:
+                fresh.rename(cached)
+            except OSError:
+                if not cached.is_dir():
+                    raise
+    # Native staging requires a checkout-relative directory.
+    return Path(shutil.copytree(images, out / "images"))
+
+
 def build_prof_shell(cli: Path, root: Path = ROOT) -> bytes:
     """Link the Linux x86-64 profiler launcher from this checkout's tools/prof with `cli`."""
     (root / "target").mkdir(exist_ok=True)
@@ -317,11 +355,20 @@ SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-mach
                "compiler/hirsel-source", "tools/prof", "core")
 SHELL_INPUTS = "shell.inputs.json"
 
+# The serving helpers a staged kit pins, and every source they are built from. A release pins them all.
+HOST_IMAGES = ("host-run", "platform_main")
+HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
+                    "tools/self-hosting/build_helpers.sh")
+
 
 def shell_inputs_fingerprint(root: Path = ROOT) -> str:
-    """SHA-256 over the tracked and untracked files of SHELL_TREES, as the working tree holds them."""
+    return _tree_fingerprint(root, SHELL_TREES)
+
+
+def _tree_fingerprint(root: Path, trees: tuple[str, ...]) -> str:
+    """SHA-256 over the tracked and untracked files of `trees`, as the working tree holds them."""
     listed = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-                             *SHELL_TREES], cwd=root, capture_output=True, check=True).stdout
+                             *trees], cwd=root, capture_output=True, check=True).stdout
     h = hashlib.sha256(b"hirsel.shell.inputs.v2\0")
     for rel in sorted(set(filter(None, listed.split(b"\0")))):
         path = root / os.fsdecode(rel)
@@ -380,7 +427,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
 
     On Linux x86-64 the launcher, Tasks and Exec shells and the Exec helper are linked with the staged CLI
     and recorded beside the kit, which reuses them while its record matches this checkout's shell sources.
-    The CLI staged with those shells then builds the pinned Place client, and a last restage adds it.
+    The CLI staged with those shells then builds the Place client and HOST_IMAGES, and a last restage pins them.
     The profiler shell is linked there too, and every restage stages and pins the profiler with it.
     Other hosts link the Tasks shell and keep the seed's launcher."""
     inputs = shell_inputs_fingerprint(root)
@@ -419,10 +466,13 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path) -> None:
                            canonical_json(_shell_record(inputs, staged, tasks, exec_runtime, prof)), mode=0o400)
         shells = (launcher, tasks, exec_runtime, prof)
     if linux_x86:
-        # Reused from the user cache while the CLI and the generated client workspace are unchanged.
+        # Reused from the user cache while the CLI and their sources are unchanged.
         launcher, tasks, exec_runtime, prof = shells
-        stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
-                     prof_shell=prof, place_client=build_place_client(cli, root)[0], seed=cli)
+        (root / "target").mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root / "target", prefix=".host-images-") as work:
+            stage_hirsel(dest, root=root, tasks_shell=tasks, launcher_shell=launcher, exec_runtime=exec_runtime,
+                         prof_shell=prof, place_client=build_place_client(cli, root)[0],
+                         serving_helpers=build_host_images(cli, Path(work), root), seed=cli)
 
 
 def pin_serving_helpers(kit: Path, helpers: Path, out: Path, *, root: Path = ROOT) -> Path:

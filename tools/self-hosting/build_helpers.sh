@@ -2,12 +2,14 @@
 # Cross-build all desktop helpers with the same compiler identity as the kit.
 # The optional third argument is the pinned downloads directory holding the Zig
 # libSystem.tbd by SHA-256. Without it only Linux x86-64 is built. Independent builds run at most HIRSEL_JOBS (default 4) at once.
+# Arguments after the output directory name the only serving helpers to build, for Linux x86-64.
 set -euo pipefail
 export LC_ALL=C
 kit=$(realpath "${1:?pass the prepared x86-64 kit with toolchain/tasks-shell}")
 work=$(realpath "${2:?pass the directory with rt-build and unified archives}")
 downloads=${3:-}
 out=$(realpath -m "${4:?pass a fresh output directory}")
+only=("${@:5}")
 cd "$(dirname "$0")/../.."
 identity=$("$kit/hirsel" --version | awk '$1 == "compiler" {print $2}')
 [[ $identity =~ ^[0-9a-f]{64}$ && $identity != "$(printf '%064d' 0)" ]]
@@ -67,9 +69,11 @@ mapfile -t targets <"$tests/targets"
 mapfile -t serving_programs <"$tests/serving_programs"
 "${runtime[@]}" inventory helpers >"$tests/linux_helpers"
 mapfile -t linux_helpers <"$tests/linux_helpers"
-spawn exec-helper env HIRSEL="$kit/hirsel" "${runtime[@]}" exec-helper runtime "$work/rt-build" "$work" "$out" "$sdk"
-spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out" "${targets[@]}"
-spawn prof env HIRSEL="$kit/hirsel" "${runtime[@]}" --prof runtime "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
+if ((!${#only[@]})); then
+    spawn exec-helper env HIRSEL="$kit/hirsel" "${runtime[@]}" exec-helper runtime "$work/rt-build" "$work" "$out" "$sdk"
+    spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out" "${targets[@]}"
+    spawn prof env HIRSEL="$kit/hirsel" "${runtime[@]}" --prof runtime "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
+fi
 
 # The Store receiver is a Direct Tasks program. Build every target with a
 # private kit copy that stages the matching Sim shell under toolchain/targets.
@@ -119,11 +123,14 @@ serving_program() {
     "$xkit/hirsel" build "${words[@]}" --frozen --target "${triples[$target]}" \
         --runtime "${shells[$target]}" --package-store core/vendor -o "$serving/$target/$name"
 }
+build_host_run() {
+    spawn "$1-host-run" serving_host "$1" hirsel_core_serving_main host.o host-run
+}
 build_serving() {
     local target=$1 name
     local dir=$serving/$target
     mkdir "$dir"
-    spawn "$target-host-run" serving_host "$target" hirsel_core_serving_main host.o host-run
+    build_host_run "$target"
     spawn "$target-job-launcher" serving_host "$target" hirsel_core_job_launcher job-launcher.o job-launcher \
         runtime/hirsel-job-launcher/*.hirsel
     spawn "$target-host-units" "$xkit/hirsel" build tools/serving-units --frozen --target "${triples[$target]}" \
@@ -140,18 +147,31 @@ build_serving() {
 publish_serving() {
     local target=$1 name image
     local dir=$serving/$target
-    local inspector=$PWD/$serving/flags
-    (cd "$dir" && "$inspector" --inspect "$target")
-    for name in "${linux_helpers[@]}"; do
+    shift
+    for name; do
         image=$dir/$name
         test -x "$image"
         readelf -Whl "$image" | awk '/Type:/ {pie=$2=="DYN"} /INTERP/ {interp=1} END {exit !pie || !interp}'
         test "$(readelf -Wd "$image" | awk '/NEEDED/ {print $NF}')" = '[libc.so.6]'
     done
-    for name in "${linux_helpers[@]}"; do
-        install -m500 "$dir/$name" "$out/$target/libexec/hirsel/$name"
+    for name; do
+        install -D -m500 "$dir/$name" "$out/$target/libexec/hirsel/$name"
     done
 }
+if ((${#only[@]})); then
+    await flags
+    mkdir "$serving/linux-x86_64"
+    for name in "${only[@]}"; do
+        if [[ $name == host-run ]]; then
+            build_host_run linux-x86_64
+        else
+            spawn "linux-x86_64-$name" serving_program linux-x86_64 "$name"
+        fi
+    done
+    while ((${#running[@]})); do reap; done
+    publish_serving linux-x86_64 "${only[@]}"
+    exit
+fi
 root=$PWD
 check=$scratch/check
 mkdir "$check"
@@ -172,7 +192,8 @@ done
 while ((${#running[@]})); do reap; done
 for target in "${targets[@]}"; do
     if [[ $target == linux-* ]]; then
-        publish_serving "$target"
+        (cd "$serving/$target" && ../flags --inspect "$target")
+        publish_serving "$target" "${linux_helpers[@]}"
     else
         install -m500 "$check/$target/hirsel-store-retain" "$out/$target/libexec/hirsel/store_retain"
     fi
