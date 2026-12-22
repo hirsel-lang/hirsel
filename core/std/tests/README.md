@@ -16,6 +16,10 @@ its core and standard library:
     hirsel test core --all --grant Tasks --grant Clock --grant Random --grant Env
 
 `--filter map_laws/` selects the laws of one module, and `--exact` selects one law.
+`--grant Fs` covers the read-only directories the `core/std/tests` manifest declares. `Net` covers its
+loopback and test TLS rules. For example:
+
+    hirsel test core/std/tests --all --rerun --grant Net --grant Tasks --grant Clock --exact local/stdtests@1/uri_laws/rfc_normal
 
 ## Writing a law
 
@@ -26,6 +30,10 @@ its core and standard library:
 - A law of a private function goes in a file that the `core/hirsel.hdata` manifest lists
   under the same module name as the source it tests. A module may span several files, so
   the law sees the module's private names.
+- Add the law to `cases.txt` beside its manifest, one `MODULE/NAME` per line. The
+  [law board](../../tools/law_board/README.md) names each difference between that file, the
+  `@test` functions in the sources and the laws `hirsel test` lists, so a law cannot vanish or
+  sit in an unlisted file unnoticed.
 - `support.hirsel` isolates a body and names its cause (`cause`, `ended`), captures output
   with an optional write fault (`captured`, `faulted`) and runs a body on a simulated network
   (`simulated`).
