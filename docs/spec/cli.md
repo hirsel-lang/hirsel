@@ -981,6 +981,10 @@ is invalid or the compiler could not finish the check. See the
 [first-day test grant example](../FIRST-DAY.md#grant-a-capability-to-a-test) for
 suite grants and per-test overrides.
 
+For `check`, `build`, `run` and `sdk ts`, an absolute package directory beneath the
+working directory means its path from there. One that leaves the working directory is refused
+with `package path PATH escapes the workspace`.
+
 When the manifest names `compute_exports`, `check` also refuses what a Wasm32 build of them refuses
 under the [boundary](#compute-export-roles) and [admission](#compute-admission) rules, for the same
 reason. An export refused only for `target.unsupported` does not refuse the package, because a

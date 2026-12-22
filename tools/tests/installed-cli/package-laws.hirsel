@@ -832,3 +832,127 @@ fn a_packed_contained_module_runs_from_the_package_store(root: Dir, x: Exec) wai
     let ran = cli.pass(s, "test app --all --local --grant Foreign=fixture.test/box@1/box/Box")
     cli.contains("the stored module", ran, "1 passed, 0 failed")
 }
+
+/// Packs `dir`, then writes \(dir).hpkg again with each `1u64` of its source changed to `true`:
+/// an archive an older compiler could have published and this one refuses.
+fn stale_archive(s: cli.Site, dir: String) waits {
+    let line = package_files.pack(s, dir, "\(dir).hpkg")
+    let mut entry = cli.get_bytes(s, package_files.stored("fixtures", packed_root(line)))
+    let old = b"1u64"
+    let new = b"true"
+    let mut i = 0u64
+    while i + 4 <= list.len(entry) {
+        if list.slice(entry, i, i + 4) == old {
+            for k in 0u64 .. 4 {
+                entry[i + k] = new[k]
+            }
+        }
+        i += 1
+    }
+    cli.put_bytes(s, "\(dir).hpkg", package_files.package_bundle([take entry]))
+}
+
+fn library(
+    s: cli.Site,
+    dir: String,
+    module: String,
+    version: String,
+    deps: String,
+    source: String,
+) waits {
+    cli.put(
+        s, "\(dir)/hirsel.hdata",
+        package_files.manifest("fixture.test/\(module)", version, module, deps),
+    )
+    cli.put(s, "\(dir)/\(module).hirsel", source)
+}
+
+/// The root an archive opens with.
+fn archive_root(s: cli.Site, archive: String) -> String waits {
+    let data = cli.get_bytes(s, archive)
+    let mut head: Inline[u8, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        head[i] = data[10 + i]
+    }
+    "sha256:\(std.sha256.hex_of(head))"
+}
+
+fn refuses_edit(s: cli.Site, at: cli.Site, line: String) waits {
+    let before = (cli.get(s, "app/hirsel.hdata"), cli.get(s, "app/hirsel.lock"))
+    let ran = cli.run(at, line)
+    cli.same("\(line)\n\(ran.out)\(ran.err)", "\(ran.status)", "1")
+    assert((cli.get(s, "app/hirsel.hdata"), cli.get(s, "app/hirsel.lock")) == before)
+}
+
+@test
+fn an_edit_moves_past_a_locked_library_that_no_longer_compiles(root: Dir, x: Exec) waits {
+    let s = cli.site(root, x, "stale-library")
+    let Ok(_) = host.mkdir(s.home, "fixtures") else {
+        fail("cannot create the fixture store")
+    }
+    library(s, "num0", "num", "1.0.0", "", ONE)
+    library(s, "num1", "num", "1.0.1", "", ONE)
+    library(s, "num2", "num", "1.0.2", "", "pub fn one() -> u64 { 2u64 }\n")
+    library(s, "two0", "two", "1.0.0", "", "pub fn two() -> u64 { 1u64 }\n")
+    library(s, "two1", "two", "1.0.1", "", "pub fn two() -> u64 { 2u64 }\n")
+    for dir in ["num0", "num1", "two0"] {
+        stale_archive(s, dir)
+    }
+    let mut good = ""
+    for dir in ["num2", "two1"] {
+        let line = package_files.pack(s, dir, "\(dir).hpkg")
+        if dir == "num2" {
+            good = packed_root(line)
+        }
+    }
+    package_files.duplicate(s, "num2.hpkg", "reader/num.hpkg")
+    library(
+        s,
+        "reader",
+        "reader",
+        "1.0.0",
+        package_files.published("num", "fixture.test/num", good, "Archive(\"num.hpkg\")"),
+        "pub fn read() -> u64 { num.one() }\n",
+    )
+    let _ = package_files.pack(s, "reader", "app/vendor/reader.hpkg")
+    package_files.duplicate(s, "num0.hpkg", "app/vendor/num.hpkg")
+    package_files.duplicate(s, "two0.hpkg", "app/vendor/two.hpkg")
+    let num = package_files.published(
+        "num",
+        "fixture.test/num",
+        archive_root(s, "num0.hpkg"),
+        "Archive(\"vendor/num.hpkg\")",
+    )
+    let two = package_files.published(
+        "two",
+        "fixture.test/two",
+        archive_root(s, "two0.hpkg"),
+        "Archive(\"vendor/two.hpkg\")",
+    )
+    cli.put(
+        s,
+        "app/hirsel.hdata",
+        package_files.manifest("local/app", "1.0.0", "main", "\(num), \(two)"),
+    )
+    cli.put(s, "app/main.hirsel", package_files.MAIN)
+    cli.put(s, "app/packages/empty", "")
+    let at = cli.Site(x: s.x, home: s.home, name: "stale-library/app")
+    let _ = cli.pass(at, "lock")
+    let _ = cli.fails(at, "check", 1, ["LANG-11"])
+    let note =
+        "hirsel: fixture.test/two@1 does not compile at its locked root, so the packages that use it were not checked: "
+    // The new revision is checked, whatever the old one was.
+    package_files.duplicate(s, "num1.hpkg", "app/vendor/num.hpkg")
+    refuses_edit(s, at, "update num")
+    package_files.duplicate(s, "num2.hpkg", "app/vendor/num.hpkg")
+    let moved = cli.run(at, "update num")
+    cli.same("update\n\(moved.out)\(moved.err)", "\(moved.status)", "0")
+    cli.contains("update", moved.err, note)
+    cli.contains("the updated lock", cli.get(s, "app/hirsel.lock"), good)
+    let added = cli.run(at, "add vendor/reader.hpkg")
+    cli.same("add\n\(added.out)\(added.err)", "\(added.status)", "0")
+    cli.contains("add", added.err, note)
+    package_files.duplicate(s, "two1.hpkg", "app/vendor/two.hpkg")
+    cli.same("the last stale library", cli.run(at, "update two").err, "")
+    let _ = cli.pass(at, "check --locked")
+}

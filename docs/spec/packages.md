@@ -1973,6 +1973,11 @@ transaction as `add`.
 4. **Check before writing.** The edited manifests are resolved and checked on an overlay
    exactly as `hirsel check` checks the workspace, dependency authority included. A refusal
    leaves every manifest and the lock untouched.
+   One failure does not refuse. When a published library whose root and whole closure the edit
+   leaves as they were locked fails to compile by itself, the edit did not cause it, and each
+   such library must be replaceable one at a time. The command names it on standard error with
+   its diagnostic, checks every other library that does not reach it, and does not check the
+   packages that do. `add` applies the same rule.
 5. **Report, then commit.** For each package whose effective root changed, it prints the
    identity, the old and new version and root, and the per-export authority diff (section 11);
    for each package now built against a dependency other than the one its publisher tested,

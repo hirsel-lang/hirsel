@@ -88,8 +88,11 @@ starts the run: `--grant 'Exec=FILE NAME[,NAME]'` for `hirsel run`, `hirsel test
 `hirsel deploy`. It is never given only by a package's configuration or a recipe. `FILE` is
 resolved against the launch's working directory, as a `Dir` path is
 ([launch](launch.md#release-recipe-and-host-assembly)), and is read on the host that starts
-the run. Every grant has a **policy digest** (EXEC-2), and the build that the run launches
-carries it in its `Exec` binding ([launch](launch.md#release-recipe-and-host-assembly)).
+the run. For `hirsel build`, `hirsel run` and `hirsel test`, an absolute `FILE` beneath that
+directory is read, and matched with a manifest's grant, as its path from there. A `FILE` that
+leaves the directory is refused. Every grant has a **policy digest** (EXEC-2), and the build
+that the run launches carries it in its `Exec` binding
+([launch](launch.md#release-recipe-and-host-assembly)).
 `--grant 'InstalledExec=PATH NAME[,NAME]'` is the same grant with `PATH` read beneath the
 installation root at startup instead ([installed policies](#installed-policies)).
 

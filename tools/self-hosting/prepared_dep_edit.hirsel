@@ -224,6 +224,8 @@ type Trial {
     pruned: List[pkg_resolve.PrunedLockRow],
     violations: List[check.AuditViolationInfo],
     masks: Map[String, u32],
+    // Libraries the edit leaves alone that already did not compile, each with its reason.
+    broken: List[(String, String)],
 }
 
 fn library_entry(
@@ -361,6 +363,175 @@ fn reaches_open(ws: pkg_resolve.DepWorkspace, first: u64) -> bool {
     false
 }
 
+/// The locked libraries whose whole graph the edit leaves as it was, so that whether they compile
+/// does not depend on it. Toolchain packages come from the installation, which no edit changes.
+fn settled_libraries(
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
+    rows: List[source.lock.LockRow],
+    before: Map[String, Inline[u8, 32]],
+) -> Map[String, bool] {
+    let mut settled: Map[String, bool] = map.new()
+    for row in rows {
+        let kept = source.lock.published(row)
+            && !map.contains(ws.by_id, row.id)
+            && row.root == option.copied(map.get(before, row.id))
+        if kept || row.kind == source.lock.Toolchain {
+            map.insert(mut settled, clone(row.id), true)
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for row in rows {
+            if row.kind == source.lock.Toolchain || !map.contains(settled, row.id) {
+                continue
+            }
+            let Some(lib) = map.get(libraries, row.id) else {
+                continue
+            }
+            for b in lib.bindings {
+                if b.id != "std@1" && !map.contains(settled, b.id) {
+                    let _ = map.remove(mut settled, row.id)
+                    changed = true
+                    break
+                }
+            }
+        }
+    }
+    take settled
+}
+
+fn reaches_any(libraries: Map[String, Library], first: String, wanted: Map[String, bool]) -> bool {
+    let mut pending: List[String] = [clone(first)]
+    let mut seen: Map[String, bool] = map.new()
+    while let Some(take id) = list.pop(mut pending) {
+        if map.contains(wanted, id) {
+            return true
+        }
+        if map.contains(seen, id) {
+            continue
+        }
+        if let Some(lib) = map.get(libraries, id) {
+            for b in lib.bindings {
+                list.push(mut pending, clone(b.id))
+            }
+        }
+        map.insert(mut seen, take id, true)
+    }
+    false
+}
+
+/// Checks what a member binds when the member itself did not check. A library in `settled` that does
+/// not compile was broken before the edit, and refusing for it would leave no way to move past it.
+/// It is added to `broken`, and every other library still has to compile within its ceilings. None
+/// means that no such library explains the failure.
+fn check_past_broken(
+    d: Dir,
+    overrides: Map[String, Bytes],
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
+    settled: Map[String, bool],
+    member: u64,
+    include_tests: bool,
+    std_bytes: Bytes,
+    mut broken: List[(String, String)],
+) -> Result[Option[check.AuditCheckOutput], String] waits {
+    let mut reference: Option[check_revision.Reference] = None
+    let mut pending: List[String] = [clone(ws.members[member].id)]
+    let mut seen: Map[String, bool] = map.new()
+    let mut bounds: List[(String, Edge)] = []
+    let mut bound: List[String] = []
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let id = clone(pending[at])
+        at += 1
+        if map.contains(seen, id) {
+            continue
+        }
+        map.insert(mut seen, clone(id), true)
+        if let Some(i) = option.copied(map.get(ws.by_id, id)) {
+            for edge in member_edges(ws, ws.members[i], include_tests && i == member)? {
+                list.push(mut pending, clone(edge.id))
+                list.push(mut bounds, (clone(ws.members[i].manifest_rel), clone(edge)))
+            }
+        } else if let Some(lib) = map.get(libraries, id) {
+            for b in lib.bindings {
+                list.push(mut pending, clone(b.id))
+            }
+            list.push(mut bound, take id)
+        }
+    }
+    let mut kept: List[String] = []
+    for id in bound {
+        if map.contains(settled, id) {
+            list.push(mut kept, clone(id))
+        }
+    }
+    if list.is_empty(kept) {
+        return Ok(None)
+    }
+    if let Ok(
+        _,
+    ) = check_graph(d, mut reference, overrides, ws, libraries, kept, None, [], std_bytes) {
+        return Ok(None)
+    }
+    let mut failed: Map[String, bool] = map.new()
+    let mut reasons: List[(String, String)] = []
+    for id in kept {
+        if let Error(
+            take why,
+        ) = check_graph(
+            d,
+            mut reference,
+            overrides,
+            ws,
+            libraries,
+            [clone(id)],
+            None,
+            [],
+            std_bytes,
+        ) {
+            map.insert(mut failed, clone(id), true)
+            list.push(mut reasons, (clone(id), take why))
+        }
+    }
+    if list.is_empty(reasons) {
+        return Ok(None)
+    }
+    for (id, why) in reasons {
+        let lib = option.unwrap(map.get(libraries, id))
+        let mut inherited = false
+        for b in lib.bindings {
+            inherited = inherited || map.contains(failed, b.id)
+        }
+        if !inherited && !list.contains(broken, (clone(id), clone(why))) {
+            list.push(mut broken, (clone(id), clone(why)))
+        }
+    }
+    let mut roots: List[String] = []
+    for id in bound {
+        if !map.contains(settled, id) || !reaches_any(libraries, id, failed) {
+            list.push(mut roots, clone(id))
+        }
+    }
+    Ok(Some(
+        check_graph(d, mut reference, overrides, ws, libraries, roots, None, bounds, std_bytes)?,
+    ))
+}
+
+/// Names on stderr each library a trial could not compile and left alone.
+fn with_broken(take out: render.Output, broken: List[(String, String)]) -> render.Output {
+    let mut shown = take out
+    for (id, why) in broken {
+        string.push(
+            mut shown
+                .err, "hirsel: \(id) does not compile at its locked root, so the packages that use it were not checked: \(why)\n",
+        )
+    }
+    take shown
+}
+
 /// Resolves the workspace as `manifests` would leave it, checks every declared member and
 /// derives the locks. A test edit derives only the test lock.
 fn trial(
@@ -389,6 +560,7 @@ fn trial(
     let mut lock = ""
     let mut widest: Option[ResolvedPublished] = None
     let mut with_tests = false
+    let mut locked: Map[String, Inline[u8, 32]] = map.new()
     for kind in kinds {
         let name = if kind {
             "hirsel.test.lock"
@@ -425,6 +597,9 @@ fn trial(
             map.insert(mut kept, clone(row.id), true)
         }
         for row in before {
+            if let Some(root) = row.root {
+                map.insert(mut locked, clone(row.id), root)
+            }
             if map.contains(kept, row.id) {
                 continue
             }
@@ -457,7 +632,10 @@ fn trial(
         widest = Some(take resolved)
         with_tests = kind
     }
-    let libraries = trial_libraries(tools, option.unwrap(view widest), store, opts.libraries)?
+    let resolved = option.unwrap(view widest)
+    let libraries = trial_libraries(tools, resolved, store, opts.libraries)?
+    let settled = settled_libraries(ws, libraries, resolved.rows, locked)
+    let mut broken: List[(String, String)] = []
     let mut std_bytes: Bytes = []
     if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
         return Error(dep_edit_core.failed("filesystem", "cannot read std@1.capture"))
@@ -470,7 +648,7 @@ fn trial(
         if reaches_open(ws, i) {
             continue
         }
-        let found = check_member(
+        let checked = check_member(
             d,
             mut reference,
             overrides,
@@ -480,7 +658,27 @@ fn trial(
             with_tests,
             std_bytes,
         )
-            ?=> |why| dep_edit_core.failed("package_check_failed", why)
+        let found = match checked {
+            Ok(take found) => take found,
+            Error(why) => {
+                let past = check_past_broken(
+                    d,
+                    overrides,
+                    ws,
+                    libraries,
+                    settled,
+                    i,
+                    with_tests,
+                    std_bytes,
+                    mut broken,
+                )
+                    ?=> |why| dep_edit_core.failed("package_check_failed", why)
+                let Some(take found) = past else {
+                    return Error(dep_edit_core.failed("package_check_failed", why))
+                }
+                take found
+            },
+        }
         for card in found.cards {
             let prior = option.unwrap_or(option.copied(map.get(masks, card.id)), 0u32)
             map.insert(mut masks, clone(card.id), prior | card.kinds_mask)
@@ -498,6 +696,7 @@ fn trial(
         pruned: take pruned,
         violations: take violations,
         masks: take masks,
+        broken: take broken,
     ))
 }
 
@@ -1145,12 +1344,15 @@ fn add(
         }
     }
     if opts.json {
-        return Ok(dep_edit_core.dep_emit_package_edit_json(
-            plan,
-            opts.plan,
-            change,
-            committed,
-            add_evidence(placed, change, acquired),
+        return Ok(with_broken(
+            dep_edit_core.dep_emit_package_edit_json(
+                plan,
+                opts.plan,
+                change,
+                committed,
+                add_evidence(placed, change, acquired),
+            ),
+            result.broken,
         ))
     }
     let mut out = fetched_lines(acquired)
@@ -1185,7 +1387,7 @@ fn add(
     for (manifest, alias) in placed.inherits {
         string.push(mut out, "hirsel: \(manifest) inherits \(alias)\n")
     }
-    Ok(render.Output(status: 0u8, out: take out, err: ""))
+    Ok(with_broken(render.Output(status: 0u8, out: take out, err: ""), result.broken))
 }
 
 pub fn serve_add(
@@ -1304,7 +1506,7 @@ fn remove(
             }
             string.push(mut out, " from \(result.lock)\n")
         }
-        return Ok(render.Output(status: 0u8, out: take out, err: ""))
+        return Ok(with_broken(render.Output(status: 0u8, out: take out, err: ""), result.broken))
     }
     let mut ev = "{\"alias\":"
     std.json.push_quoted(mut ev, alias)
@@ -1334,7 +1536,10 @@ fn remove(
         std.json.push_quoted(mut ev, acquired.fetched[i])
     }
     string.push(mut ev, "]}")
-    Ok(dep_edit_core.dep_emit_package_edit_json(plan, opts.plan, "removed", committed, ev))
+    Ok(with_broken(
+        dep_edit_core.dep_emit_package_edit_json(plan, opts.plan, "removed", committed, ev),
+        result.broken,
+    ))
 }
 
 pub fn serve_remove(
