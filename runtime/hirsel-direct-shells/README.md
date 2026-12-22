@@ -1061,16 +1061,20 @@ Success writes 64 bytes. A shell without support raises Bounds.
 
 ## Credential fetch (TLS-7)
 
-Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
+Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The policy
+may also hold one `redact(<max>)`, before or after its other use. The
 kind-14 entry parameter must match the name in the OsConfig row at byte
 200 (count at 208). Before opening other grants the host consumes
 `HIRSEL_SECRET_RIGHTS=PPID:FD` and closes the inherited pipe. Its version-1
-descriptor starts with that entry Cred (set 5, ordinal 0) with policy `kdf`,
+descriptor starts with that entry Cred (set 5, ordinal 0) with the grant's
+exact policy text,
 or with the first labelled record when no `Cred` is granted. Missing or
 mismatched rights refuse launch with status 103.
 There is no served Cred.
 
-Any other source text is live and takes policy `mac` or `kdf`. The
+Any other source text is live and takes policy `mac` or `kdf`, each with an
+optional `redact(<max>)`. A key longer than `<max>` is zeroed and gives Invalid
+before Room, and neither buffer changes. The
 [provider](bare/cred_live.hirsel) alone parses it, as `imds`,
 `imds:<ipv4>:<port>` or `sts:...`. A misspelt source, a rights designation
 beside a live source or `imds_ttl_s` outside 1 through 21600 in
@@ -1132,7 +1136,7 @@ Clock and a monotonic deadline in nanoseconds.
 | 3 | Token | 0 | IoError tag |
 | 4 | Status | HTTP status | 0 |
 | 5 | Malformed | 0 | 0 |
-| 6 | Invalid, including wrong authority | 0 | 0 |
+| 6 | Invalid, including wrong authority and a key over its class | 0 | 0 |
 | 7 | Admission refused | requested bytes | available bytes |
 
 The low 32 bits of error hold the tag, the high 32 bits the nested error
@@ -1140,7 +1144,7 @@ code when present. Only live sources give Token and Status. A cancel seen
 during a live exchange gives Net with Aborted (7). Status and kind are
 zero except for cancellation at issue (status 1).
 Only success appends both public fields, without growing either buffer.
-The fetched `kdf` Secret charges 32 bytes independent of key length.
+The fetched Secret charges 32 bytes independent of key length.
 Release it with `hirsel_core_secret_drop`.
 
 ## Signing keys from sealed seeds

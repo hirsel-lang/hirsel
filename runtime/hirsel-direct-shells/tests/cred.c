@@ -46,6 +46,7 @@ static const char fixed[] = DOC("", "never");
 static const char session[] = " { \"Expiration\" : \"2028-02-29T12:34:56Z\", \"Token\":\"abc\",\n"
     "\"SecretAccessKey\":\"fixture-key\",\"AccessKeyId\":\"ID\" } ";
 static const char *document;
+static int oversize;
 
 static void check_key(Word ctx, Word key) {
     Buffer prefix = TEXT("AWS4"), date = TEXT("date"), mac = TEXT("mac"), msg = TEXT("payload");
@@ -90,9 +91,9 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         return 0;
     }
     assert(cred && !hirsel_core_secret_share(ctx, cred));
-    if (document != fixed && document != session) {
+    if (oversize || (document != fixed && document != session)) {
         Outcome r = FETCH(cred);
-        assert(!r.status && r.error == 5 && !r.value && !r.written);
+        assert(!r.status && r.error == (oversize ? 6 : 5) && !r.value && !r.written);
         assert(id.len == 1 && token.len == 1 && !a[1] && !b[1]);
         return 0;
     }
@@ -158,18 +159,19 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
 
 static int rights(const char *doc, Word label, const char *policy, int extra) {
     unsigned char row[512] = {1};
-    uint16_t k = 3;
+    uint16_t k = strlen(policy);
     uint32_t n = strlen(doc);
-    assert(n < sizeof row - 18);
+    assert(n + k < sizeof row - 15);
     memcpy(row + 1, &label, 8);
     memcpy(row + 9, &k, 2);
     memcpy(row + 11, policy, k);
-    memcpy(row + 14, &n, 4);
-    memcpy(row + 18, doc, n);
+    memcpy(row + 11 + k, &n, 4);
+    memcpy(row + 15 + k, doc, n);
+    n += k + 15;
     int fds[2];
     assert(!pipe(fds) && fds[0] > 2);
-    assert(write(fds[1], row, 18 + n) == (ssize_t)(18 + n));
-    if (extra) assert(write(fds[1], row + 1, 17 + n) == (ssize_t)(17 + n));
+    assert(write(fds[1], row, n) == (ssize_t)n);
+    if (extra) assert(write(fds[1], row + 1, n - 1) == (ssize_t)(n - 1));
     assert(!close(fds[1]));
     char designation[64];
     snprintf(designation, sizeof designation, "%d:%d", getppid(), fds[0]);
@@ -487,6 +489,19 @@ int main(void) {
     for (unsigned i = 0; i < sizeof docs / sizeof *docs; ++i) {
         fd = rights(docs[i], label, "kdf", 0);
         assert(!hirsel_core_os_run(input, (Word)names, exercise));
+        assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
+    }
+    const struct { const char *row, *wire; int result; } classes[] = {
+        {"kdf redact(11)", "kdf redact(11)", 0}, {"redact(10) kdf", "redact(10) kdf", 6},
+        {"kdf redact(11)", "kdf", 103}, {"kdf redact(11)", "kdf redact(12)", 103},
+        {"mac redact(11)", "mac redact(11)", 103}, {"kdf redact(011)", "kdf redact(011)", 103}};
+    for (unsigned i = 0; i < sizeof classes / sizeof *classes; ++i) {
+        row[4] = (Word)classes[i].row;
+        row[5] = strlen(classes[i].row);
+        fd = rights(fixed, label, classes[i].wire, 0);
+        oversize = classes[i].result == 6;
+        assert(hirsel_core_os_run(input, (Word)names, classes[i].result == 103 ? unreachable : exercise)
+            == (classes[i].result == 103 ? 103 : 0));
         assert(fcntl(fd, F_GETFD) == -1 && errno == EBADF);
     }
     puts("Sealed Cred launch, labelled rights, seat streams, fetch, cancellation, Room, expiry, admission and opaque KDF passed");

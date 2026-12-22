@@ -18,6 +18,14 @@ fn cred_label(p: u64, n: u64) -> bool noalloc {
     ok
 }
 
+// One of mac or kdf, and kdf alone for a sealed source. Either may also hold
+// one redact(<max>).
+@private_kernel
+fn cred_policy(row: u64, live: bool) -> bool noalloc {
+    let uses = policy_uses(rt.load64(row + 32), rt.load64(row + 40), 0, 0) & 0xffffffffffefffff
+    uses == 128 || (live && uses == 3)
+}
+
 @private_kernel
 fn cred_binding(name: u64, row: u64) -> bool noalloc {
     let n = rt.load64(name + 8)
@@ -26,12 +34,11 @@ fn cred_binding(name: u64, row: u64) -> bool noalloc {
     rt.load64(row) != 0 && rt.load64(row + 8) == n && cred_label(rt.load64(name), n)
         && same(rt.load64(name), rt.load64(row), n) && rt.load64(row + 32) != 0
         && if live_row(row) {
-            matches_text(rt.load64(row + 32), rt.load64(row + 40), rt.global(kdf_use), 3)
-                || matches_text(rt.load64(row + 32), rt.load64(row + 40), rt.global(mac_use), 3)
+            cred_policy(row, true)
         } else {
             src != 0 && len > 7 && len <= 262 && same(src, rt.global(sealed_prefix), 7)
                 && cred_label(src + 7, len - 7)
-                && matches_text(rt.load64(row + 32), rt.load64(row + 40), rt.global(kdf_use), 3)
+                && cred_policy(row, false)
         }
 }
 
@@ -78,18 +85,41 @@ fn bucket_right(cfg: u64) -> u64 noalloc {
     if launch != 0 { rt.load64(launch + rt.offset_of(Launch, bucket_cred)) } else { 0 }
 }
 
+// A key over its class is never usable. Erase it before any task runs and
+// keep its length, so every fetch is Invalid.
 @private_kernel
-fn cred_record(p: u64, end: u64, ordinal: u64) -> u64 noalloc {
+fn cred_confine(record: u64) noalloc {
+    let fields = rt.stack_alloc(64, 8)
+    if cred_fields(record + 56, record + 56 + rt.load64(record + 24), fields) {
+        let key = rt.load64(fields + 16)
+        let n = rt.load64(fields + 24)
+        if policy_uses(rt.load64(record + 32), rt.load64(record + 40), n, 0) == 0 {
+            let mut i = 0
+            while i < n {
+                rt.store8(key + i, 42)
+                i = i + 1
+            }
+        }
+    }
+}
+
+@private_kernel
+fn cred_record(p: u64, end: u64, ordinal: u64, policy: u64, size: u64) -> u64 noalloc {
     let mut record = 0
-    if end - p >= 17 && rt.load64(p) == ((5 << 32) | ordinal) && rt.load16(p + 8) == 3
-        && same(p + 10, rt.global(kdf_use), 3) {
-        let n = rt.load32(p + 13)
-        if n != 0 && n <= end - p - 17 {
+    // The longest policy is a three-letter use and a 20-digit class.
+    if policy != 0 && size <= 32 && end - p >= 14 + size
+        && rt.load64(p) == ((5 << 32) | ordinal)
+        && matches_text(p + 10, rt.load16(p + 8), policy, size) {
+        let n = rt.load32(p + 10 + size)
+        if n != 0 && n <= end - p - 14 - size {
             record = c.calloc(1, 56 + n)
             if record != 0 {
                 rt.store64(record + 16, 20)
                 rt.store64(record + 24, n)
-                rt.copy(record + 56, p + 17, n)
+                rt.store64(record + 32, policy)
+                rt.store64(record + 40, size)
+                rt.copy(record + 56, p + 14 + size, n)
+                cred_confine(record)
             }
         }
     }
@@ -452,7 +482,7 @@ fn rights_claim(ctx: u64, cfg: u64, index: u64, role: u64, mode: u8) -> u64 noal
 
 @private_kernel
 fn read_bucket(cfg: u64, first: u64, start: u64, end: u64, rights: u64) -> bool noalloc {
-    let second = cred_record(start, end, 1)
+    let second = cred_record(start, end, 1, rt.global(kdf_use), 3)
     if second == 0 { false }
     else if !distinct_creds(first, second) {
         destroy(second)
@@ -481,11 +511,13 @@ fn read_cred(cfg: u64, fd: u64, row: u64) -> u64 noalloc {
             && matches_text(rt.load64(row + 16), rt.load64(row + 24), rt.global(control_source), 26)
         if n > 1 && n <= 65536 && (rt.load8(data) == 1 || fleet)
             && c.hirsel_core_host_fstat(fd, st) == 0 && (stat_mode(st) & 0xf000) == 0x1000 {
-            let record = if row != 0 { cred_record(data + 1, end, 0) } else { 0 }
+            let record = if row != 0 {
+                cred_record(data + 1, end, 0, rt.load64(row + 32), rt.load64(row + 40))
+            } else { 0 }
             if row == 0 {
                 if !apple() && read_rights(cfg, data + 1, end, false, fd) { id = 0 }
             } else if record != 0 {
-                let next = data + 18 + rt.load64(record + 24)
+                let next = data + 15 + rt.load64(row + 40) + rt.load64(record + 24)
                 let ok = if fleet { read_bucket(cfg, record, next, end, fd) }
                     else { next == end || (!apple() && read_rights(cfg, next, end, false, fd)) }
                 if ok { id = insert(cfg, record) } else { destroy(record) }
@@ -686,18 +718,26 @@ fn cred_spare(buf: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn cred_answer(ctx: u64, fields: u64, id: u64, token: u64, policy: u64) -> Outcome noalloc {
+fn cred_answer(
+    ctx: u64,
+    fields: u64,
+    id: u64,
+    token: u64,
+    policy: u64,
+    size: u64,
+) -> Outcome noalloc {
     let expiry = cred_expiry(fields)
     let a = rt.load64(fields + 8)
     let b = rt.load64(fields + 40)
     let n = rt.load64(fields + 24)
     if expiry == 0xfffffffffffffffe { result(0, 5, 0) }
+    else if policy_uses(policy, size, n, 0) == 0 { result(0, 6, 0) }
     else if a > cred_spare(id) || b > cred_spare(token) { result(a, 1, b) }
     else {
-        let key = make_secret(ctx, policy, 3, n, 1, true)
+        let key = make_secret(ctx, policy, size, n, 1, true)
         if key.ptr == 0 { result(key.requested, 7, key.available) }
         else {
-            rt.copy(key.ptr + 59, rt.load64(fields + 16), n)
+            rt.copy(material(key.ptr), rt.load64(fields + 16), n)
             let handle = insert(config_of(ctx), key.ptr)
             rt.copy(tail_ptr(id), rt.load64(fields), a)
             advance(id, a)
@@ -749,7 +789,9 @@ pub fn hirsel_core_cred_fetch(
         } else if doc != 0 {
             let fields = rt.stack_alloc(64, 8)
             if !cred_fields(doc, doc + rt.load64(doc - 32), fields) { answer = result(0, 5, 0) }
-            else { answer = cred_answer(ctx, fields, id, token, rt.global(kdf_use)) }
+            else if rt.load64(doc - 16) != 0 {
+                answer = cred_answer(ctx, fields, id, token, rt.load64(doc - 24), rt.load64(doc - 16))
+            } else { answer = cred_answer(ctx, fields, id, token, rt.global(kdf_use), 3) }
         }
     }
     answer

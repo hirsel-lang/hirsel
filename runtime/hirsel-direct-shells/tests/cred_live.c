@@ -138,7 +138,7 @@ static uint8_t run(const char *source, const char *policy, Entry entry) {
     Word names[] = {(Word)"clock", 5, (Word)"aws", 3};
     Word row[] = {(Word)"aws", 3, (Word)source, strlen(source), (Word)policy, strlen(policy)};
     Word input[40] = {1048576, [5]=4, [7]=(Word)params, [8]=2, [25]=(Word)row, [26]=1};
-    mac = !strcmp(policy, "mac");
+    mac = strstr(policy, "mac") != NULL;
     return hirsel_core_os_run(input, (Word)names, entry);
 }
 
@@ -246,6 +246,18 @@ static void metadata(void) {
     assert(!run(source, "mac", once));
     narrow = false;
     reap(pid);
+    const char *classes[] = {"kdf redact(11)", "redact(11) mac", "mac redact(10)", "redact(1) kdf"};
+    for (unsigned i = 0; i < 4; ++i) {
+        pid = imds(3, cases[0].replies, 21600);
+        want = i < 2 ? ok : (Outcome){.error = 6};
+        assert(!run(source, classes[i], once));
+        reap(pid);
+        quiet();
+    }
+    const char *malformed[] = {"redact(11)", "mac kdf", "mac redact", "mac redact(011)", "mac  redact(11)",
+        "mac redact(11) redact(11)", "mac redact(18446744073709551616)", "mac verify", "kdf tls_send(a.test)"};
+    for (unsigned i = 0; i < sizeof malformed / sizeof *malformed; ++i)
+        assert(run(source, malformed[i], unreachable) == 103);
     for (unsigned at = 0; at < 3; ++at) {
         const char *replies[] = {token, role, good};
         replies[at] = 0;
