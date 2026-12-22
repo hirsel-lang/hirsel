@@ -1,0 +1,147 @@
+fn contained_module(workspace: Dir, wasm: check.ContainedModule) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(workspace, mut raw, clone(wasm.file))
+        ?=> |_| "FFI-11: cannot read contained module \(wasm.file)"
+    Ok(take raw)
+}
+
+// The descriptor tag of an integer or float that crosses to a contained module.
+fn guest_tag(t: u32) -> u8 {
+    if t == types.F32 {
+        return 8
+    }
+    if t == types.F64 {
+        return 9
+    }
+    let width = match types.width(t) {
+        8 => 1u8,
+        16 => 2u8,
+        32 => 3u8,
+        _ => return 7,
+    }
+    if types.is_signed(t) {
+        width + 3
+    } else {
+        width
+    }
+}
+
+fn guest_header(
+    m: source.syntax.Module,
+    c: check.Checked,
+    i: u64,
+    prefix: String,
+) -> Result[contained.native.GuestHeader, String] {
+    let sig = view c.signatures[i]
+    let name = check.token_text(m, m.functions[i].name)
+    let mut args: List[contained.native.GuestArg] = []
+    for k in 1u64 .. list.len(sig.params) {
+        let t = sig.params[k]
+        list.push(
+            mut args,
+            if let Some(e) = types.element(c.tys, t) {
+                contained.native.Loan(
+                    tag: guest_tag(e),
+                    exclusive: sig.modes[k] == source.syntax.MUT,
+                )
+            } else if types.is_integer(t) || types.is_float(t) {
+                contained.native.Scalar(tag: guest_tag(t))
+            } else {
+                contained.native.Handle(kind: t, release: sig.modes[k] == source.syntax.TAKE)
+            },
+        )
+    }
+    let types.ResultOf(ok: ok, ..) = c.tys[int.widen(sig.result)] else {
+        return Error("FFI-12: \(name) must return Result[T, foreign.GuestStop]")
+    }
+    let made = if ok == types.UNIT {
+        contained.native.Nothing
+    } else if let Some(inner) = types.option_of(c.tys, ok) {
+        contained.native.NewHandle(kind: inner)
+    } else {
+        contained.native.Value(tag: guest_tag(ok))
+    }
+    Ok(contained.native.GuestHeader(
+        symbol: "\(prefix)\(name)",
+        site: clone(name),
+        args: take args,
+        result: made,
+    ))
+}
+
+// FFI-12: compile the contained module of `unit` for `target` into the image. Returns
+// the call descriptor of each of the unit's functions, in declaration order.
+fn place_contained(
+    m: source.syntax.Module,
+    c: check.Checked,
+    unit: u32,
+    wasm: check.ContainedModule,
+    raw: Bytes,
+    target: String,
+    mut image: standalone.ForeignImage,
+) -> Result[List[u64], String] {
+    let machine = match target {
+        "x86_64-unknown-linux-gnu" => contained.native.X86_64,
+        "aarch64-unknown-linux-gnu" => contained.native.AArch64,
+        _ => return Error(
+            "\(m.units[int.widen(unit)].name): a Contained module is not supported on \(target) yet",
+        ),
+    }
+    let Some(pin) = pin_of(wasm.sha256) else {
+        return Error("FFI-11: invalid module pin \(wasm.sha256)")
+    }
+    let mut headers: List[contained.native.GuestHeader] = []
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        if f.unit == unit && check.signature_only(f) {
+            list.push(mut headers, guest_header(m, c, i, wasm.prefix)?)
+        }
+    }
+    let mut debit = admission.publication.debit(contained_limits(), [0; 32])
+    let placed = contained.native.place(
+        machine,
+        raw,
+        pin,
+        m.units[int.widen(unit)].name,
+        wasm.prefix,
+        headers,
+        mut debit,
+    )?
+    while list.len(image.text) % 16 != 0 {
+        list.push(mut image.text, 0)
+    }
+    while list.len(image.data) % 8 != 0 {
+        list.push(mut image.data, 0)
+    }
+    image.text_align = order.max(image.text_align, 16)
+    image.data_align = order.max(image.data_align, 8)
+    let text = list.len(image.text)
+    let data = list.len(image.data)
+    list.append(mut image.text, placed.image.text)
+    list.append(mut image.data, placed.image.data)
+    for a in placed.image.addresses {
+        let to = if a.text {
+            standalone.AtText(text + a.to)
+        } else {
+            standalone.AtData(data + a.to)
+        }
+        list.push(mut image.fixups, standalone.ForeignAbs64(site: data + a.at, target: to))
+    }
+    let mut calls: List[u64] = []
+    for at in placed.calls {
+        list.push(mut calls, data + at)
+    }
+    Ok(take calls)
+}
+
+fn contained_limits() -> admission.publication.Limits {
+    admission.publication.Limits(
+        recipe_bytes: 268435456,
+        closure_objects: 1,
+        object_bytes: 268435456,
+        decoded_bytes: 4294967296,
+        members: 1,
+        edges: 16777216,
+        nesting: 1024,
+    )
+}

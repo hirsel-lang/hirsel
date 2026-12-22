@@ -447,19 +447,19 @@ fn build(
     let mut env = ir.ValueId(id: 0)
     l.root = body.index
     l.cur = Some(entry)
-    if foreign_op {
-        return foreign_body(m, c, mut l, index, all, regs, fixed)
-    }
-    if let Some(root) = l.program.clock_root {
-        if int.widen(root) == index || (index < nf && m.functions[index].test) {
-            enter_clocks(mut l, true)
-        }
-    }
     let mut next = 0u64
     if hidden {
         let out = unit(mut l, all, regs, 0)
         l.out = out.id
         next = 1
+    }
+    if foreign_op {
+        return foreign_body(m, c, mut l, index, all, regs, next, fixed)
+    }
+    if let Some(root) = l.program.clock_root {
+        if int.widen(root) == index || (index < nf && m.functions[index].test) {
+            enter_clocks(mut l, true)
+        }
     }
     // Signature-only operations have ABI parameters but no checked body locals.
     let mut cell_args: List[List[ir.ValueId]] = ir.empty_list()
@@ -823,6 +823,43 @@ fn loan_unpack(
     loop_close(mut l, head, exit, j)
 }
 
+// FFI-12: the `Result[T, foreign.GuestStop]` of a contained call. `out` holds T's word or
+// the packed stop, its tag in the low byte and its exit code in the high half, then
+// whether the guest stopped.
+fn guest_result(c: check.Checked, mut l: Lower, t: u32, out: ir.ValueId) -> List[ir.ValueId] {
+    let bits = read_word(mut l, out, 0)
+    let stopped = read_word(mut l, out, 1)
+    let zero = constant(mut l, 0)
+    let (first, second) = if t == types.UNIT {
+        (zero, zero)
+    } else if types.is_integer(t) {
+        let n = types.width(t)
+        if n == 64 {
+            (bits, zero)
+        } else {
+            let mask = constant(mut l, (1u64 << n) - 1)
+            let mut v = wrap(mut l, ir.BitAnd, bits, mask)
+            if types.is_signed(t) {
+                let sign = constant(mut l, 1u64 << (n - 1))
+                let flipped = wrap(mut l, ir.BitXor, v, sign)
+                v = wrap(mut l, ir.Sub, flipped, sign)
+            }
+            (v, zero)
+        }
+    } else if t == types.F32 || t == types.F64 {
+        (bits, zero)
+    } else {
+        (compare(mut l, ir.Ne, types.U64, bits, zero), bits)
+    }
+    let byte = constant(mut l, 255)
+    let half = constant(mut l, 32)
+    let tag = wrap(mut l, ir.BitAnd, bits, byte)
+    let code = binary_op(mut l, ir.Shr, types.U64, bits, half)
+    let a = select(mut l, stopped, tag, first)
+    let b = select(mut l, stopped, code, second)
+    [stopped, a, b]
+}
+
 // FFI-3: the body of a foreign function header. It fills one 16-byte row per argument
 // after the erased grant and calls the kernel's foreign_call with the function's slot
 // in the descriptor table. Handles pass their owner ordinal; loans pass pointer and
@@ -834,6 +871,7 @@ fn foreign_body(
     index: u64,
     all: List[ir.ValueId],
     regs: u64,
+    first: u64,
     fixed: u64,
 ) -> Result[(), String] {
     if !l.program.tasks {
@@ -860,7 +898,7 @@ fn foreign_body(
     ] = ir.empty_list()
     // Exclusive f64 loans, in place: (list data, length)
     let mut wide: List[(ir.ValueId, ir.ValueId)] = ir.empty_list()
-    let mut next = 0u64
+    let mut next = first
     let mut word = fixed
     for k in 0u64 .. n {
         let t = sig.params[k]
@@ -920,7 +958,7 @@ fn foreign_body(
             store_word(mut l, rows, row, x[0])
         }
     }
-    let out = scratch_words(mut l, 1)
+    let out = scratch_words(mut l, 2)
     let slot = constant(mut l, 8 * foreign_rank(m, index))
     let site = task_site(mut l)
     let _ = runtime(mut l, "task_foreign_call", [slot, rows, out, site], 0, true)
@@ -941,6 +979,8 @@ fn foreign_body(
         let zero = constant(mut l, 0)
         let some = compare(mut l, ir.Ne, types.U64, id, zero)
         [some, id]
+    } else if let types.ResultOf(ok: ok, ..) = c.tys[int.widen(r)] {
+        guest_result(c, mut l, ok, out)
     } else {
         [read_word(mut l, out, 0)]
     }

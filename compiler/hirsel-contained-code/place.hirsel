@@ -1,0 +1,228 @@
+// One contained module as code and data for a program's image, with the module, call
+// and kind descriptors that the runtime reads (FFI-12).
+
+// How a parameter crosses. `tag` is a scalar's or a loan element's tag in the call
+// descriptor, and `kind` names a handle kind.
+pub type GuestArg =
+    Scalar(tag: u8)
+    | Loan(tag: u8, exclusive: bool)
+    | Handle(kind: u32, release: bool)
+
+pub type GuestReturn = Nothing() | Value(tag: u8) | NewHandle(kind: u32)
+
+// A foreign function header: the export it calls and the name in its refusals.
+pub type GuestHeader {
+    symbol: String,
+    site: String,
+    args: List[GuestArg],
+    result: GuestReturn,
+}
+
+pub type Contained {
+    image: NativeImage,
+    // Where each header's call descriptor starts in the data.
+    calls: List[u64],
+}
+
+// The Wasm type of a scalar tag: 1 to 6 are u8, u16, u32, i8, i16 and i32, 7 is a
+// 64-bit integer, 8 is f32 and 9 is f64.
+fn guest_lane(tag: u8) -> u8 {
+    match tag {
+        7 => 126,
+        8 => 125,
+        9 => 124,
+        _ => 127,
+    }
+}
+
+fn result_tag(r: GuestReturn) -> u8 {
+    match r {
+        Nothing => 0,
+        Value(tag: 7) => 2,
+        Value(tag: 8) => 3,
+        Value(tag: 9) => 4,
+        Value(..) => 1,
+        NewHandle(..) => 5,
+    }
+}
+
+fn guest_export(h: GuestHeader) -> admission.publication.GuestExport {
+    let mut params: Bytes = list.new()
+    for a in h.args {
+        match a {
+            Scalar(tag: tag) => list.push(mut params, guest_lane(tag)),
+            Loan(..) => list.append(mut params, b"\x7f\x7f"),
+            Handle(..) => list.push(mut params, 127),
+        }
+    }
+    let mut results: Bytes = list.new()
+    match h.result {
+        Nothing => {},
+        Value(tag: tag) => list.push(mut results, guest_lane(tag)),
+        NewHandle(..) => list.push(mut results, 127),
+    }
+    admission.publication.GuestExport(
+        symbol: clone(h.symbol),
+        params: take params,
+        results: take results,
+        site: clone(h.site),
+    )
+}
+
+fn put_text(mut out: NativeImage, s: String) -> u64 {
+    let at = list.len(out.data)
+    list.append(mut out.data, string.as_bytes(s))
+    pad(mut out.data, 8, 0)
+    at
+}
+
+// The kind descriptor of `kind`, whose release call is filled in with its descriptor.
+fn kind_row(mut out: NativeImage, mut kinds: Map[u32, u64], kind: u32) -> u64 {
+    if let Some(at) = option.copied(map.get(kinds, kind)) {
+        return at
+    }
+    let at = list.len(out.data)
+    put_word(mut out, 0)
+    put_word(mut out, 2)
+    put_word(mut out, 0)
+    map.insert(mut kinds, kind, at)
+    at
+}
+
+// Compiles the module pinned by `hash` for `leaf`, whose exports start with `prefix`,
+// and describes the calls of `headers`, in their order.
+pub fn place(
+    target: Target,
+    raw: Bytes,
+    hash: Inline[u8, 32],
+    leaf: String,
+    prefix: String,
+    headers: List[GuestHeader],
+    mut d: admission.publication.Debit,
+) -> Result[Contained, String] {
+    let area = "\(prefix)loan_area"
+    let mut loans = false
+    let mut calls: List[admission.publication.GuestExport] = list.new()
+    for h in headers {
+        for a in h.args {
+            if let Loan(..) = a {
+                loans = true
+            }
+        }
+        list.push(mut calls, guest_export(h))
+    }
+    let needed = if loans {
+        Some(clone(area))
+    } else {
+        None
+    }
+    let p = match admission.publication.guest_program(raw, hash, leaf, calls, needed, mut d) {
+        Ok(take p) => take p,
+        Error(why) => return Error(admission.publication.publication_error(why)),
+    }
+    // The functions the runtime looks up by name.
+    let mut names: Map[String, bool] = map.new()
+    for h in headers {
+        map.insert(mut names, clone(h.symbol), true)
+    }
+    if loans {
+        map.insert(mut names, clone(area), true)
+    }
+    map.insert(mut names, "_initialize", true)
+    let mut exports: List[(String, u64)] = list.new()
+    for e in p.module.exports {
+        if e.kind == 0 && option.is_some(map.get(names, e.name)) {
+            list.push(mut exports, (clone(e.name), e.index))
+        }
+    }
+    let mut out = compile(target, raw, p, exports, None)
+        ?=> |why| "FFI-11: module of \(leaf): \(why)"
+    pad(mut out.data, 8, 0)
+    let area_at = put_text(mut out, area)
+    let memory_at = put_text(mut out, "memory")
+    let initialize_at = put_text(mut out, "_initialize")
+    let module = list.len(out.data)
+    let artifact = out.descriptor
+    put_address(mut out, false, artifact)
+    put_word(mut out, 136)
+    put_address(mut out, false, area_at)
+    put_word(mut out, string.byte_len(area))
+    for _ in 0u64 .. 4 {
+        put_word(mut out, 0)
+    }
+    put_address(mut out, false, memory_at)
+    put_word(mut out, 6)
+    put_address(mut out, false, initialize_at)
+    put_word(mut out, 11)
+    let mut kinds: Map[u32, u64] = map.new()
+    let mut rows: List[u64] = list.new()
+    for h in headers {
+        let name = put_text(mut out, h.symbol)
+        let mut types: Bytes = list.new()
+        let mut held: List[Option[u64]] = list.new()
+        let mut released: Option[u64] = None
+        for a in h.args {
+            let mut kind_at: Option[u64] = None
+            match a {
+                Scalar(tag: tag) => list.append(mut types, [tag, 0u8]),
+                Loan(tag: tag, exclusive: exclusive) => {
+                    let mode = if exclusive {
+                        11u8
+                    } else {
+                        10u8
+                    }
+                    list.append(mut types, [mode, tag])
+                }
+                Handle(kind: kind, release: release) => {
+                    list.append(mut types, [12u8, 0u8])
+                    let at = kind_row(mut out, mut kinds, kind)
+                    kind_at = Some(at)
+                    if release {
+                        released = Some(at)
+                    }
+                }
+            }
+            list.push(mut held, kind_at)
+        }
+        let made = match h.result {
+            NewHandle(kind: kind) => Some(kind_row(mut out, mut kinds, kind)),
+            _ => None,
+        }
+        let parameters = list.len(out.data)
+        for row in held {
+            match row {
+                Some(at) => put_address(mut out, false, at),
+                None => put_word(mut out, 0),
+            }
+            put_word(mut out, 0)
+        }
+        let types_at = list.len(out.data)
+        list.append(mut out.data, types)
+        pad(mut out.data, 8, 0)
+        let call = list.len(out.data)
+        put_address(mut out, false, module)
+        put_address(mut out, false, name)
+        put_word(mut out, string.byte_len(h.symbol))
+        put_address(mut out, false, parameters)
+        put_address(mut out, false, types_at)
+        put_word(mut out, list.len(h.args))
+        match made {
+            Some(at) => put_address(mut out, false, at),
+            None => put_word(mut out, 0),
+        }
+        let flags: u64 = int.widen(result_tag(h.result))
+        put_word(
+            mut out,
+            if option.is_some(released) {
+                flags | 256
+            } else {
+                flags
+            },
+        )
+        if let Some(at) = released {
+            list.push(mut out.addresses, Address(at: at + 16, text: false, to: call))
+        }
+        list.push(mut rows, call)
+    }
+    Ok(Contained(image: take out, calls: take rows))
+}

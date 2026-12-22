@@ -12,7 +12,7 @@ pub type ForeignFixup: key =
 // data sites to `data`. A thread site holds an offset in the zero-filled
 // block that each thread owns. Each import is a system symbol and the data offset of
 // a word that holds its address. `calls` holds each foreign function's call descriptor data
-// offset, in declaration order.
+// offset, in declaration order, with its low bit set for a contained function.
 pub type ForeignImage {
     text: Bytes,
     text_align: u64,
@@ -158,6 +158,16 @@ type ForeignPrefix {
     slots: List[u64],
     table: u64,
     call: u64,
+    contained: Option[u64],
+}
+
+fn has_calls(img: ForeignImage, contained: u64) -> bool {
+    for at in img.calls {
+        if at & 1 == contained {
+            return true
+        }
+    }
+    false
 }
 
 fn rel_forward(mut code: Bytes, site: u64, target: u64) {
@@ -169,6 +179,8 @@ fn rel_forward(mut code: Bytes, site: u64, target: u64) {
 // fills each import word through the kernel's resolver, then every call loads its
 // descriptor and tail-calls the kernel's foreign_call. A missing symbol traps, unless an
 // unreached unit's library is not linked: only that unit's code reads the zero word.
+// A contained entry has its low bit set. Its call goes to the kernel's contained_call_v4
+// with no state or instance, and a stop returns success with `out[1]` set.
 fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader]) -> ForeignPrefix {
     let mut code: Bytes = [0xE9u8, 0, 0, 0, 0]
     pad_zero(
@@ -223,10 +235,24 @@ fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader])
     ir.push(mut flags, list.len(code) - 5)
     ir.put_bytes(mut code, b"\x41\x58\x59\x5a\x5e\x5f")
     rel_forward(mut code, resolved, list.len(code))
-    // lea rax, [rip+table]; mov rsi, [rax+rsi]; jmp [rip+foreign_call]
+    // lea rax, [rip+table]; mov rsi, [rax+rsi]
     ir.put_bytes(mut code, b"\x48\x8d\x05\x00\x00\x00\x00")
     let table = list.len(code) - 4
-    ir.put_bytes(mut code, b"\x48\x8b\x34\x30\xff\x25\x00\x00\x00\x00")
+    ir.put_bytes(mut code, b"\x48\x8b\x34\x30")
+    let mut contained: Option[u64] = None
+    if has_calls(img, 1) {
+        // test sil, 1; jz native; dec rsi; push rcx; push rax; push r8
+        ir.put_bytes(mut code, b"\x40\xf6\xc6\x01\x74\x2b\x48\xff\xce\x51\x50\x41\x50")
+        // mov r9, rcx; mov r8, rdx; xor ecx, ecx; xor edx, edx; call [rip+contained_call]
+        ir.put_bytes(mut code, b"\x49\x89\xc9\x49\x89\xd0\x31\xc9\x31\xd2\xff\x15\x00\x00\x00\x00")
+        contained = Some(list.len(code) - 4)
+        // add rsp, 16; pop rcx; movzx eax, al; mov edx, eax; shr edx, 1; mov [rcx+8], rdx
+        ir.put_bytes(mut code, b"\x48\x83\xc4\x10\x59\x0f\xb6\xc0\x89\xc2\xd1\xea\x48\x89\x51\x08")
+        // and eax, 1; ret; native:
+        ir.put_bytes(mut code, b"\x83\xe0\x01\xc3")
+    }
+    // jmp [rip+foreign_call]
+    ir.put_bytes(mut code, b"\xff\x25\x00\x00\x00\x00")
     let call = list.len(code) - 4
     let trap = list.len(code)
     ir.put_bytes2(mut code, 0x0Fu8, 0x0B)
@@ -251,7 +277,69 @@ fn foreign_prefix(img: ForeignImage, whole: bool, thread: Option[ProgramHeader])
         slots: take slots,
         table: table,
         call: call,
+        contained: contained,
     )
+}
+
+// The same prefix for AArch64, whose program entry is in the program's own text. Only
+// contained code is placed there. It keeps the page offsets of the text after it.
+fn arm_foreign_prefix(img: ForeignImage) -> Result[ForeignPrefix, Fault] {
+    if has_calls(img, 0) || !list.is_empty(img.imports) || img.thread_size != 0 {
+        return Error(CompileFailed(
+            reason: "a native foreign archive is not supported on aarch64-unknown-linux-gnu yet",
+        ))
+    }
+    let mut code: Bytes = ir.dup(img.text)
+    pad_zero(mut code, 16)
+    let stub = list.len(code)
+    let words: List[u32] = [
+        // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]; sub x1, x1, 1
+        0xd4200040,
+        0x91000210,
+        0xf8616a01,
+        0xd1000421,
+        // mov x6, x4; mov x5, x3; mov x4, x2; mov x2, 0; mov x3, 0
+        0xaa0403e6,
+        0xaa0303e5,
+        0xaa0203e4,
+        0xd2800002,
+        0xd2800003,
+        // stp x3, x30, [sp, -32]!; str x5, [sp, 16]
+        0xa9be7be3,
+        0xf9000be5,
+        // adrp x16, contained_call; ldr x16, [x16, contained_call]; blr x16
+        0xd4200020,
+        0xf9400210,
+        0xd63f0200,
+        // ldr x5, [sp, 16]; ldp x3, x30, [sp], 32
+        0xf9400be5,
+        0xa8c27be3,
+        // ubfx x9, x0, 1, 7; str x9, [x5, 8]; and w0, w0, 1; ret
+        0xd3411c09,
+        0xf90004a9,
+        0x12000000,
+        0xd65f03c0,
+    ]
+    for word in words {
+        ir.put_byte(mut code, int.truncate(word))
+        ir.put_byte(mut code, int.truncate(word >> 8))
+        ir.put_byte(mut code, int.truncate(word >> 16))
+        ir.put_byte(mut code, int.truncate(word >> 24))
+    }
+    pad_zero(mut code, 4096)
+    Ok(ForeignPrefix(
+        entry: list.len(code),
+        code: take code,
+        text: 0,
+        stub: stub,
+        flags: ir.empty_list(),
+        names: ir.empty_list(),
+        resolves: ir.empty_list(),
+        slots: ir.empty_list(),
+        table: stub,
+        call: 0,
+        contained: Some(stub + 44),
+    ))
 }
 
 // Append the placed archive data, the descriptor table the stub indexes, the
@@ -261,8 +349,10 @@ fn foreign_payload(
     img: ForeignImage,
     f: ForeignPrefix,
     base: u64,
+    arm: bool,
     resolve_row: u64,
     call_row: u64,
+    contained_row: u64,
     calls: List[u64],
     mut payload: Bytes,
     mut fixups: List[CodeFixup],
@@ -290,7 +380,14 @@ fn foreign_payload(
     ir.fill(mut payload, 8, 0u8)
     ir.push(mut relocs, RelCode(site: word, code_offset: f.stub))
     for site in calls {
-        ir.push(mut fixups, Pc32Data(site: site, data_offset: word, addend: -4))
+        ir.push(
+            mut fixups,
+            if arm {
+                Aarch64ShellAddress(site: site, data_offset: word, load: true)
+            } else {
+                Pc32Data(site: site, data_offset: word, addend: -4)
+            },
+        )
     }
     let flag = base + list.len(payload)
     ir.push(mut payload, 0u8)
@@ -308,8 +405,22 @@ fn foreign_payload(
         ir.push(mut fixups, Pc32Data(site: f.resolves[k], data_offset: resolve_row, addend: -4))
         ir.push(mut fixups, Pc32Data(site: f.slots[k], data_offset: pd + slot, addend: -4))
     }
-    ir.push(mut fixups, Pc32Data(site: f.table, data_offset: table, addend: -4))
-    ir.push(mut fixups, Pc32Data(site: f.call, data_offset: call_row, addend: -4))
+    if arm {
+        ir.push(mut fixups, Aarch64ShellAddress(site: f.table, data_offset: table, load: false))
+    } else {
+        ir.push(mut fixups, Pc32Data(site: f.table, data_offset: table, addend: -4))
+        ir.push(mut fixups, Pc32Data(site: f.call, data_offset: call_row, addend: -4))
+    }
+    if let Some(site) = f.contained {
+        ir.push(
+            mut fixups,
+            if arm {
+                Aarch64ShellAddress(site: site, data_offset: contained_row, load: true)
+            } else {
+                Pc32Data(site: site, data_offset: contained_row, addend: -4)
+            },
+        )
+    }
     for x in img.fixups {
         match x {
             ForeignPc32(site: site, target: AtText(t), addend: a) => {
