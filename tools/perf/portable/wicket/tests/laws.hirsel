@@ -1,0 +1,627 @@
+const HOUR: u64 = 3600000000000
+
+fn small_limits() -> wicket.Limits {
+    wicket.Limits(budget: 65536, streams: 4, calls: 4, request: 64, reply: 65)
+}
+
+type Pair {
+    ends: List[wicket.Mux],
+    wires: List[Bytes],
+    now: u64,
+}
+
+fn pair(l: wicket.Limits) -> Pair {
+    let mut p = Pair(
+        ends: [result.unwrap(wicket.new(true, 7, l)), result.unwrap(wicket.new(false, 7, l))],
+        wires: [[], []],
+        now: 0,
+    )
+    flush(mut p)
+    p
+}
+
+/// Puts one frame of end `from` on its wire.
+fn emit(mut p: Pair, from: u64) -> u64 {
+    match result.unwrap(wicket.output(mut p.ends[from], p.now, true)) {
+        Some(frame) => {
+            list.append(mut p.wires[from], frame)
+            list.len(frame)
+        },
+        None => 0,
+    }
+}
+
+/// Moves up to `most` bytes from the wire of `from` to the other end.
+fn deliver(mut p: Pair, from: u64, most: u64) -> Result[u64, wicket.Error] {
+    let n = std.order.min(most, list.len(p.wires[from]))
+    let mut part: Bytes = []
+    list.append(mut part, list.slice(p.wires[from], 0, n))
+    let mut rest: Bytes = []
+    list.append(mut rest, list.slice(p.wires[from], n, list.len(p.wires[from])))
+    let _ = list.set(mut p.wires, from, take rest)
+    wicket.feed(mut p.ends[1 - from], p.now, part)?
+    Ok(n)
+}
+
+fn flush(mut p: Pair) {
+    loop {
+        let mut moved = 0u64
+        for from in 0u64 .. 2 {
+            while emit(mut p, from) > 0 {
+                moved += 1
+            }
+            let _ = result.unwrap(deliver(mut p, from, int.U64_MAX))
+        }
+        if moved == 0 {
+            return
+        }
+    }
+}
+
+fn filled(n: u64, byte: u8) -> Bytes {
+    let mut out: Bytes = []
+    list.fill(mut out, n, byte)
+    out
+}
+
+fn within(p: Pair) -> Result[(), String] {
+    for m in p.ends {
+        let budget = small_limits().budget
+        if wicket.audit(m) != wicket.reserved(m) {
+            return Error("reserved \(wicket.reserved(m)) but the streams hold \(wicket.audit(m))")
+        }
+        if wicket.reserved(m) > budget {
+            return Error("promised \(wicket.reserved(m)) of \(budget)")
+        }
+        if wicket.active(m) > 16 {
+            return Error("\(wicket.active(m)) streams and calls are open")
+        }
+    }
+    Ok(())
+}
+
+// ---- a random run against a plain model ----------------------------------------------------
+
+type Flow {
+    from: u64,
+    out: wicket.Handle,
+    into: Option[wicket.Handle],
+    sent: u64,
+    read: u64,
+    finished: bool,
+    cut: bool,
+    over: bool,
+}
+
+type Ask {
+    from: u64,
+    handle: wicket.Handle,
+    tag: u8,
+    cancelled: bool,
+    over: bool,
+}
+
+type World {
+    p: Pair,
+    flows: List[Flow],
+    asks: List[Ask],
+    taken: List[(u64, wicket.Request)],
+    tag: u8,
+}
+
+fn at(f: Flow, offset: u64) -> u8 {
+    int.narrow((offset * 31 + offset / 251 + int.widen(f.out.id) * 7 + f.from) % 256)
+}
+
+fn collect(mut w: World) -> Result[(), String] {
+    for to in 0u64 .. 2 {
+        while let Some((h, _)) = wicket.accept(mut w.p.ends[to]) {
+            let mut known = false
+            for i in 0u64 .. list.len(w.flows) {
+                if w.flows[i].from != to && w.flows[i].out.id == h.id {
+                    w.flows[i].into = Some(h)
+                    known = true
+                }
+            }
+            if !known {
+                return Error("nobody opened stream \(h.id)")
+            }
+        }
+        while let Some(take r) = wicket.accept_call(mut w.p.ends[to]) {
+            list.push(mut w.taken, (to, take r))
+        }
+    }
+    Ok(())
+}
+
+fn read_flow(mut w: World, i: u64, most: u64) -> Result[(), String] {
+    let f = w.flows[i]
+    let Some(h) = f.into else {
+        return Ok(())
+    }
+    if f.over {
+        return Ok(())
+    }
+    match wicket.read(mut w.p.ends[1 - f.from], h, w.p.now, most) {
+        Error(Blocked) => (),
+        Error(Reset) => {
+            if !f.cut {
+                return Error("stream \(h.id) was reset by nobody")
+            }
+            w.flows[i].over = true
+        },
+        Error(_) => return Error("stream \(h.id) cannot be read"),
+        Ok(data) => {
+            for k in 0u64 .. list.len(data) {
+                if data[k] != at(f, f.read + k) {
+                    return Error("stream \(h.id) differs at \(f.read + k)")
+                }
+            }
+            w.flows[i].read += list.len(data)
+            if list.is_empty(data) {
+                if !f.finished || f.read != f.sent {
+                    return Error("stream \(h.id) ended at \(f.read) of \(f.sent)")
+                }
+                w.flows[i].over = true
+            }
+        },
+    }
+    Ok(())
+}
+
+fn answer_one(mut w: World, k: u64) -> Result[(), String] {
+    let a = w.asks[k]
+    if a.over || a.cancelled {
+        return Ok(())
+    }
+    match wicket.answer(mut w.p.ends[a.from], a.handle) {
+        Error(Blocked) => Ok(()),
+        Error(_) => Error("call \(a.handle.id) cannot be answered"),
+        Ok(r) => {
+            w.asks[k].over = true
+            if r.status != 0 || r.body != [a.tag, a.tag] {
+                return Error("call \(a.handle.id) got the reply of another")
+            }
+            Ok(())
+        },
+    }
+}
+
+fn reply_one(mut w: World, k: u64) -> Result[(), String] {
+    if k >= list.len(w.taken) {
+        return Ok(())
+    }
+    let (to, take r) = list.remove(mut w.taken, k)
+    match wicket.reply(mut w.p.ends[to], r.handle, 0, [r.body[0], r.body[0]]) {
+        Ok(()) => Ok(()),
+        Error(_) => Error("request \(r.handle.id) cannot be answered"),
+    }
+}
+
+fn act(mut w: World, op: u64, x: u64) -> Result[(), String] {
+    let side = x % 2
+    let y = x / 2
+    let flow = if list.is_empty(w.flows) {
+        None
+    } else {
+        Some(y % list.len(w.flows))
+    }
+    match op {
+        0 => {
+            if let Ok(h) = wicket.open(mut w.p.ends[side], int.narrow(y % 3)) {
+                list.push(
+                    mut w.flows,
+                    Flow(
+                        from: side,
+                        out: h,
+                        into: None,
+                        sent: 0,
+                        read: 0,
+                        finished: false,
+                        cut: false,
+                        over: false,
+                    ),
+                )
+            }
+        },
+        1 | 2 | 3 => {
+            if let Some(i) = flow {
+                let f = w.flows[i]
+                let mut data: Bytes = []
+                for k in 0u64 .. y % 5000 + 1 {
+                    list.push(mut data, at(f, f.sent + k))
+                }
+                match wicket.write(mut w.p.ends[f.from], f.out, data) {
+                    Ok(n) => {
+                        w.flows[i].sent += n
+                    },
+                    Error(_) => (),
+                }
+            }
+        },
+        4 => {
+            if let Some(i) = flow {
+                let f = w.flows[i]
+                if wicket.finish(mut w.p.ends[f.from], f.out) == Ok(()) {
+                    w.flows[i].finished = true
+                }
+            }
+        },
+        5 => {
+            if let Some(i) = flow {
+                let f = w.flows[i]
+                if y % 3 == 0 && wicket.reset(mut w.p.ends[f.from], f.out) == Ok(()) {
+                    w.flows[i].cut = true
+                }
+            }
+        },
+        6 => {
+            if let Some(i) = flow {
+                let f = w.flows[i]
+                if let Some(h) = f.into {
+                    if y % 3 == 0 && !f.over {
+                        if let Error(_) = wicket.stop(mut w.p.ends[1 - f.from], h) {
+                            return Error("stream \(h.id) cannot be stopped")
+                        }
+                        w.flows[i].over = true
+                    }
+                }
+            }
+        },
+        7 | 8 => {
+            if let Some(i) = flow {
+                read_flow(mut w, i, y % 20000 + 1)?
+            }
+        },
+        9 => {
+            let tag = w.tag
+            let after: Option[wicket.Handle] = match flow {
+                Some(i) => {
+                    let f = w.flows[i]
+                    if f.from == side && !wicket.retired(w.p.ends[side], f.out) {
+                        Some(f.out)
+                    } else {
+                        None
+                    }
+                },
+                None => None,
+            }
+            if let Ok(h) = wicket.call(mut w.p.ends[side], int.narrow(y % 3), [tag], after) {
+                w.tag = int.wrapping_add(tag, 1)
+                list.push(
+                    mut w.asks,
+                    Ask(from: side, handle: h, tag, cancelled: false, over: false),
+                )
+            }
+        },
+        10 => {
+            reply_one(mut w, y % (list.len(w.taken) + 1))?
+        },
+        11 => {
+            if !list.is_empty(w.asks) {
+                let k = y % list.len(w.asks)
+                let a = w.asks[k]
+                if !a.over && !a.cancelled && y % 2 == 0 {
+                    if wicket.cancel(mut w.p.ends[a.from], a.handle) != Ok(()) {
+                        return Error("call \(a.handle.id) cannot be cancelled")
+                    }
+                    w.asks[k].cancelled = true
+                } else {
+                    answer_one(mut w, k)?
+                }
+            }
+        },
+        12 | 13 | 14 => {
+            let _ = emit(mut w.p, side)
+        },
+        _ => {
+            w.p.now += y % 3000000
+            if let Error(_) = deliver(mut w.p, side, y % 9000 + 1) {
+                return Error("an end refused the other's frame")
+            }
+        },
+    }
+    collect(mut w)?
+    within(w.p)
+}
+
+/// Ends everything: writers finish, readers read, calls are answered.
+fn settle(mut w: World) -> Result[(), String] {
+    for i in 0u64 .. list.len(w.flows) {
+        let f = w.flows[i]
+        if wicket.finish(mut w.p.ends[f.from], f.out) == Ok(()) {
+            w.flows[i].finished = true
+        }
+    }
+    for _ in 0u64 .. 400 {
+        w.p.now += 1000000
+        flush(mut w.p)
+        collect(mut w)?
+        for i in 0u64 .. list.len(w.flows) {
+            read_flow(mut w, i, 65536)?
+        }
+        while !list.is_empty(w.taken) {
+            reply_one(mut w, 0)?
+        }
+        for k in 0u64 .. list.len(w.asks) {
+            answer_one(mut w, k)?
+        }
+        within(w.p)?
+        if wicket.active(w.p.ends[0]) + wicket.active(w.p.ends[1]) == 0 {
+            break
+        }
+    }
+    for m in w.p.ends {
+        if wicket.active(m) != 0 {
+            return Error("\(wicket.active(m)) streams and calls never ended")
+        }
+        if wicket.reserved(m) != wicket.funded(small_limits()) {
+            return Error("\(wicket.reserved(m)) bytes stay promised")
+        }
+        if wicket.counts(m).held != 0 {
+            return Error("\(wicket.counts(m).held) bytes stay held")
+        }
+    }
+    for f in w.flows {
+        if f.into == None && !f.cut {
+            return Error("stream \(f.out.id) never arrived")
+        }
+    }
+    for a in w.asks {
+        if !a.over && !a.cancelled {
+            return Error("call \(a.handle.id) was never answered")
+        }
+    }
+    Ok(())
+}
+
+fn keeps_the_books(ops: List[(u64, u64)]) -> Result[(), String] {
+    let mut w = World(p: pair(small_limits()), flows: [], asks: [], taken: [], tag: 0)
+    for (op, x) in ops {
+        act(mut w, op, x)?
+    }
+    settle(mut w)
+}
+
+/// Bytes arrive in order and whole, each call gets its own reply, no end ever promises more
+/// than its budget, and nothing is left of what ended.
+@test
+fn any_run_keeps_its_books() {
+    let mut c = std.prop.config()
+    c.cases = 300
+    c.max_choices = 4096
+    let ops = std.prop.list_of(
+        std.prop.pair(std.prop.u64_in(0, 18), std.prop.u64_in(0, 1000000)),
+        300,
+        400,
+    )
+    assert(std.prop.check(c, take ops, keeps_the_books) == Ok(()))
+}
+
+// ---- progress --------------------------------------------------------------------------------
+
+/// Every stream but one is full and unread, and so are the calls they arrive with.
+@test
+fn unread_streams_stop_neither_calls_nor_a_read_one() {
+    let l = small_limits()
+    let mut p = pair(l)
+    let mut out: List[wicket.Handle] = []
+    for n in 0u64 .. 4 {
+        list.push(mut out, result.unwrap(wicket.open(mut p.ends[0], int.narrow(n))))
+    }
+    flush(mut p)
+    let mut into: List[wicket.Handle] = []
+    for _ in 0u64 .. 4 {
+        let (h, _) = option.unwrap(wicket.accept(mut p.ends[1]))
+        list.push(mut into, h)
+    }
+    let block = filled(16384, 7)
+    for n in 0u64 .. 3 {
+        for _ in 0u64 .. 32 {
+            let _ = wicket.write(mut p.ends[0], out[n], block)
+            flush(mut p)
+        }
+        assert(wicket.starved(p.ends[0], out[n]))
+    }
+    let mut moved = 0u64
+    let mut answered = 0u64
+    for _ in 0u64 .. 1000 {
+        p.now += 1000000
+        let _ = wicket.write(mut p.ends[0], out[3], block)
+        let h = result.unwrap(wicket.call(mut p.ends[0], 0, [1], None))
+        flush(mut p)
+        let r = option.unwrap(wicket.accept_call(mut p.ends[1]))
+        result.unwrap(wicket.reply(mut p.ends[1], r.handle, 0, r.body))
+        if let Ok(data) = wicket.read(mut p.ends[1], into[3], p.now, 65536) {
+            moved += list.len(data)
+        }
+        flush(mut p)
+        if let Ok(_) = wicket.answer(mut p.ends[0], h) {
+            answered += 1
+        }
+    }
+    assert(answered == 1000)
+    assert(moved > 16 * l.budget)
+    assert(wicket.reserved(p.ends[1]) <= l.budget)
+}
+
+/// Writes and reads one stream for `rounds` round trips. Returns the most bytes one of them moved.
+fn drain(mut p: Pair, out: wicket.Handle, into: wicket.Handle, rounds: u64) -> u64 {
+    let block = filled(16384, 7)
+    let mut most = 0u64
+    for _ in 0u64 .. rounds {
+        p.now += 10000000
+        while let Ok(n) = wicket.write(mut p.ends[0], out, block) {
+            if n == 0 {
+                break
+            }
+            while emit(mut p, 0) > 0 {
+                continue
+            }
+        }
+        let _ = result.unwrap(deliver(mut p, 0, int.U64_MAX))
+        let mut got = 0u64
+        while let Ok(data) = wicket.read(mut p.ends[1], into, p.now, 65536) {
+            got += list.len(data)
+        }
+        flush(mut p)
+        most = std.order.max(most, got)
+    }
+    most
+}
+
+@test
+fn a_stream_grows_beside_one_that_took_the_pool_and_stalled() {
+    let l = wicket.Limits(budget: 1048576, streams: 8, calls: 4, request: 64, reply: 65)
+    let mut p = pair(l)
+    let first = result.unwrap(wicket.open(mut p.ends[0], 1))
+    flush(mut p)
+    let (first_in, _) = option.unwrap(wicket.accept(mut p.ends[1]))
+    assert(drain(mut p, first, first_in, 40) > l.budget / 2)
+    let block = filled(16384, 7)
+    while !wicket.starved(p.ends[0], first) {
+        let _ = wicket.write(mut p.ends[0], first, block)
+        flush(mut p)
+    }
+    p.now += 1000000000
+    let late = result.unwrap(wicket.open(mut p.ends[0], 2))
+    flush(mut p)
+    let (late_in, _) = option.unwrap(wicket.accept(mut p.ends[1]))
+    assert(drain(mut p, late, late_in, 40) > l.budget / 16)
+    assert(wicket.reserved(p.ends[1]) <= l.budget)
+}
+
+/// Bytes that leave before the last byte a call waits for, with `rivals` streams of other
+/// principals that always have more to send.
+fn before_ready(rivals: u64, needs: u64) -> u64 {
+    let l = wicket.Limits(budget: 67108864, streams: 32, calls: 8, request: 64, reply: 65)
+    let mut p = pair(l)
+    let block = filled(16384, 7)
+    let mut busy: List[wicket.Handle] = []
+    for n in 0u64 .. rivals {
+        list.push(mut busy, result.unwrap(wicket.open(mut p.ends[0], int.narrow(n + 1))))
+    }
+    flush(mut p)
+    for h in busy {
+        let _ = wicket.write(mut p.ends[0], h, block)
+    }
+    let own = result.unwrap(wicket.open(mut p.ends[0], 1))
+    let _ = result.unwrap(wicket.call(mut p.ends[0], 0, [1], Some(own)))
+    let mut total = 0u64
+    let mut left = needs
+    let mut got = 0u64
+    let mut into: List[wicket.Handle] = []
+    loop {
+        for h in busy {
+            let _ = wicket.write(mut p.ends[0], h, block)
+        }
+        if left > 0 {
+            let data = filled(std.order.min(left, 16384), 9)
+            if let Ok(n) = wicket.write(mut p.ends[0], own, data) {
+                left -= n
+            }
+            if left == 0 {
+                result.unwrap(wicket.finish(mut p.ends[0], own))
+            }
+        }
+        p.now += 100000
+        let n = emit(mut p, 0)
+        assert(n > 0)
+        total += n
+        let _ = result.unwrap(deliver(mut p, 0, int.U64_MAX))
+        while let Some((h, _)) = wicket.accept(mut p.ends[1]) {
+            list.push(mut into, h)
+        }
+        for h in into {
+            if let Ok(data) = wicket.read(mut p.ends[1], h, p.now, 65536) {
+                if h.id == own.id {
+                    got += list.len(data)
+                }
+            }
+        }
+        while emit(mut p, 1) > 0 {}
+        let _ = result.unwrap(deliver(mut p, 1, int.U64_MAX))
+        if got == needs {
+            return total
+        }
+        assert(total < 67108864)
+    }
+}
+
+/// What a call waits for overtakes other bulk however much of it there is, and only as far as
+/// one gift goes.
+@test
+fn a_call_carries_what_it_waits_for() {
+    let needs = 131072u64
+    for rivals in [2u64, 16u64] {
+        assert(before_ready(rivals, needs) < 2 * needs + 65536)
+    }
+    assert(before_ready(16, 1048576) > 4 * 1048576)
+}
+
+// ---- frames nobody may send --------------------------------------------------------------------
+
+fn frame(kind: u8, flags: u8, id: u32, len: u32, body: Bytes) -> Bytes {
+    let mut out: Bytes = [kind, flags, 0, 0, 0, 0, 0, 7]
+    list.put_word_be(mut out, id)
+    list.put_word_be(mut out, len)
+    list.append(mut out, body)
+    out
+}
+
+fn refused(p: Pair, input: Bytes) -> Option[wicket.Fault] {
+    let mut m = clone(p.ends[1])
+    match wicket.feed(mut m, HOUR, input) {
+        Error(Protocol(f)) => Some(f),
+        _ => None,
+    }
+}
+
+/// The header alone is refused, before any room is made for what it announces.
+@test
+fn illegal_frames_are_refused_at_their_header() {
+    let mut p = pair(small_limits())
+    let a = result.unwrap(wicket.open(mut p.ends[0], 0))
+    let c = result.unwrap(wicket.call(mut p.ends[0], 0, [1], None))
+    flush(mut p)
+    assert(a.id == 1 && c.id == 1)
+
+    assert(refused(p, frame(3, 0, 1, 16385, [])) == Some(Length))
+    assert(refused(p, frame(3, 0, 1, 2049, [])) == Some(Credit))
+    assert(refused(p, frame(3, 0, 2, 1, [])) == Some(Id))
+    assert(refused(p, frame(5, 0, 1, 1, [])) == Some(Id))
+    assert(refused(p, frame(5, 0, 3, 1, [])) == Some(Id))
+    assert(refused(p, frame(5, 0, 2, 65, [])) == Some(Length))
+    assert(refused(p, frame(6, 0, 1, 1, [])) == Some(Id))
+    assert(refused(p, frame(99, 0, 0, 0, [])) == Some(Kind))
+    let mut other = frame(3, 0, 1, 1, [])
+    other[7] = 8
+    assert(refused(p, other) == Some(Epoch))
+    assert(refused(p, frame(2, 0, 1, 0, [])) == Some(Id))
+}
+
+/// A handle of an ended stream or call, or of another connection, never names a later one.
+@test
+fn old_handles_name_nothing() {
+    let mut p = pair(small_limits())
+    let old = result.unwrap(wicket.open(mut p.ends[0], 0))
+    let gone = result.unwrap(wicket.call(mut p.ends[0], 0, [1], None))
+    result.unwrap(wicket.reset(mut p.ends[0], old))
+    flush(mut p)
+    result.unwrap(wicket.cancel(mut p.ends[0], gone))
+    let (far, _) = option.unwrap(wicket.accept(mut p.ends[1]))
+    assert(wicket.read(mut p.ends[1], far, 0, 1) == Error(Reset))
+    let r = option.unwrap(wicket.accept_call(mut p.ends[1]))
+    result.unwrap(wicket.reply(mut p.ends[1], r.handle, 0, [9]))
+    flush(mut p)
+
+    let new = result.unwrap(wicket.open(mut p.ends[0], 0))
+    let again = result.unwrap(wicket.call(mut p.ends[0], 0, [2], None))
+    flush(mut p)
+    assert(wicket.write(mut p.ends[0], old, [1]) == Error(Stale))
+    assert(wicket.read(mut p.ends[1], far, 0, 1) == Error(Stale))
+    assert(wicket.reply(mut p.ends[1], r.handle, 0, [9]) == Error(Stale))
+    assert(wicket.answer(mut p.ends[0], gone) == Error(Stale))
+    assert(wicket.answer(mut p.ends[0], again) == Error(Blocked))
+    assert(wicket.write(mut p.ends[0], wicket.Handle(epoch: 8, id: new.id), [1]) == Error(Stale))
+}

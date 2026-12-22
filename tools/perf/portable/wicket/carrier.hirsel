@@ -1,0 +1,411 @@
+/// What a peer over a socket reports besides its application's facts.
+pub type Sample: cross {
+    at_ns: u64,
+    rtt_us: u64,
+    cwnd: u64,
+    unsent: u64,
+    unacked: u64,
+    retransmits: u64,
+    arrived: u64,
+    written: u64,
+}
+
+pub type Report: cross {
+    facts: peer.Facts,
+    samples: List[Sample],
+}
+
+pub type Job: cross {
+    client: bool,
+    socket: Socket,
+    clock: Clock,
+    zero_ns: u64,
+    load: load.Load,
+    sample_ns: Option[u64],
+}
+
+const KEY: u64 = 1
+
+const ROOM: u64 = 65536
+
+const TAKES: u64 = 32
+
+fn sample(shared: SharedReceive, arrived: u64, written: u64, now: u64) -> Option[Sample] waits {
+    let Ok(i) = host.shared_info(shared, KEY) else {
+        return None
+    }
+    let mss: u64 = int.widen(i.snd_mss)
+    Some(Sample(
+        at_ns: now,
+        rtt_us: int.widen(i.rtt_us),
+        cwnd: int.widen(i.snd_cwnd_bytes),
+        unsent: int.widen(option.unwrap_or(i.unsent_bytes, 0)),
+        unacked: mss * int.widen(option.unwrap_or(i.unacked_packets, 0)),
+        retransmits: i.retransmits,
+        arrived,
+        written,
+    ))
+}
+
+/// Bulk leaves the last sixteenth of the kernel's send buffer free. Otherwise one round trip's
+/// bytes fill it at once, and a call waits for their acknowledgements before it is even written.
+type Space {
+    ceiling: u64,
+    settled: bool,
+    probe_ns: u64,
+    every_ns: u64,
+    held: u64,
+    written: u64,
+}
+
+const PROBE_NS: u64 = 5000000000
+
+const PROBE_MAX_NS: u64 = 80000000000
+
+const HELD_NS: u64 = 1000000
+
+const FRAME: u64 = 16400
+
+fn held(shared: SharedReceive) -> Option[(u64, u64)] waits {
+    let Ok(i) = host.shared_info(shared, KEY) else {
+        return None
+    }
+    let unsent: u64 = int.widen(option.unwrap_or(i.unsent_bytes, 0))
+    let mss: u64 = int.widen(i.snd_mss)
+    Some((unsent + mss * int.widen(option.unwrap_or(i.unacked_packets, 0)), unsent))
+}
+
+/// The socket took no more. Its buffer is the limit only if nothing in it waits to be sent.
+fn filled(mut s: Space, shared: SharedReceive, now: u64) waits {
+    let Some((bytes_held, unsent)) = held(shared) else {
+        return
+    }
+    if unsent >= FRAME {
+        return
+    }
+    s.settled = bytes_held <= s.ceiling + s.ceiling / 16
+    if s.settled {
+        s.probe_ns = now + s.every_ns
+        s.every_ns = std.order.min(s.every_ns * 2, PROBE_MAX_NS)
+    }
+    s.ceiling = bytes_held
+}
+
+fn spare(mut s: Space, shared: SharedReceive, written: u64, now: u64) -> bool waits {
+    if s.settled && now >= s.probe_ns {
+        s.settled = false
+    }
+    if !s.settled {
+        return true
+    }
+    let most = s.ceiling - s.ceiling / 16
+    if s.held + (written - s.written) + FRAME <= most {
+        return true
+    }
+    let Some((bytes_held, _)) = held(shared) else {
+        return true
+    }
+    s.held = bytes_held
+    s.written = written
+    bytes_held + FRAME <= most
+}
+
+fn why(e: wicket.Error) -> String {
+    match e {
+        Limit => "limit",
+        Blocked => "blocked",
+        Closed => "closed",
+        Stale => "stale handle",
+        Reset => "stream reset",
+        Stopped => "stream stopped",
+        Protocol(f) => match f {
+            Magic => "not this protocol",
+            Version => "another version",
+            Epoch => "a frame of another connection",
+            Kind => "an unknown frame",
+            Id => "a frame for no open stream or call",
+            Length => "a frame of the wrong length",
+            Credit => "more bytes than were granted",
+            Limits => "more than the limits allow",
+        },
+    }
+}
+
+/// Runs one peer over a socket until both have nothing left to do.
+pub fn socket(take job: Job) -> Result[Report, String] waits {
+    let Job(client, socket: take s, clock, zero_ns, load: take l, sample_ns) = take job
+    let local = if client {
+        net.local_addr(s)
+    } else {
+        net.peer_addr(s)
+    }
+    let conn: u64 = match local {
+        Ok(a) => int.widen(a.port),
+        Error(_) => return Error("the socket has no address"),
+    }
+    let limit = l.end_ns + l.tail_ns
+    let mut p = peer.new(client, conn, l) ?=> |e| why(e)
+    let (notes, noted): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Ok(take opened) = host.shared_receive(notes, KEY) else {
+        return Error("no shared receive")
+    }
+    let mut shared = take opened
+    let (take r, take w) = net.split(take s)
+    host.shared_add(mut shared, take r, KEY) ?=> |_| "cannot add the reader"
+    host.shared_add_writer(mut shared, take w, KEY) ?=> |_| "cannot add the writer"
+    let mut samples: List[Sample] = []
+    let mut sampled = 0u64
+    let mut input: Bytes = list.with_capacity(ROOM)
+    let mut out: Bytes = []
+    let mut at = 0u64
+    let mut arrived = 0u64
+    let mut written = 0u64
+    let mut full = false
+    let mut left = false
+    let mut space = Space(
+        ceiling: 0,
+        settled: false,
+        probe_ns: 0,
+        every_ns: PROBE_NS,
+        held: 0,
+        written: 0,
+    )
+    loop {
+        let clock_ns = host.mono_ns(clock)
+        let started = clock_ns >= zero_ns
+        let now = int.saturating_sub(clock_ns, zero_ns)
+        if now > limit {
+            return Error("streams were still open when the tail ended")
+        }
+        let mut more = true
+        let mut ended = false
+        for _ in 0u64 .. TAKES {
+            list.clear(mut input)
+            match host.shared_take(mut shared, mut input) {
+                Ok((_, 0)) => {
+                    ended = true
+                    more = false
+                    break
+                },
+                Ok(_) => {
+                    arrived += list.len(input)
+                    peer.input(mut p, now, input) ?=> |e| why(e)
+                },
+                Error(TimedOut) => {
+                    more = false
+                    break
+                },
+                Error(_) => return Error("receive failed"),
+            }
+        }
+        loop {
+            match host.shared_writable(mut shared) {
+                Ok(_) => {
+                    full = false
+                },
+                Error(TimedOut) => break,
+                Error(_) => return Error("send failed"),
+            }
+        }
+        if started {
+            if !peer.greeted(p) {
+                return Error("the peer did not greet in time")
+            }
+            peer.turn(mut p, now) ?=> |e| why(e)
+        }
+        let mut tight = false
+        while !full {
+            if at == list.len(out) {
+                at = 0
+                let bulk = spare(mut space, shared, written, now)
+                match peer.output(mut p, now, bulk) {
+                    Ok(Some(take frame)) => {
+                        out = take frame
+                    },
+                    Ok(None) => {
+                        out = []
+                        tight = !bulk
+                        break
+                    },
+                    Error(e) => return Error(why(e)),
+                }
+            }
+            match host.shared_send(mut shared, KEY, list.slice(out, at, list.len(out)), b"") {
+                Ok(n) => {
+                    at += n
+                    written += n
+                },
+                Error(TimedOut) => {
+                    full = true
+                    filled(mut space, shared, now)
+                },
+                Error(_) => return Error("send failed"),
+            }
+        }
+        peer.look(mut p, now, full || tight)
+        if let Some(every) = sample_ns {
+            if now >= sampled {
+                if let Some(x) = sample(shared, arrived, written, now) {
+                    list.push(mut samples, x)
+                }
+                sampled = now + every
+            }
+        }
+        if peer.finished(p) && at == list.len(out) {
+            if !client || ended {
+                break
+            }
+            if !left {
+                left = true
+                peer.leave(mut p)
+                continue
+            }
+        } else if ended {
+            return Error("the peer left early")
+        }
+        if more {
+            continue
+        }
+        let mut until = if started {
+            std.order.min(peer.wake(p, now), limit + 1)
+        } else {
+            0
+        }
+        if tight {
+            until = std.order.min(until, now + HELD_NS)
+        }
+        if sample_ns != None {
+            until = std.order.min(until, sampled)
+        }
+        match channel.receive_until(noted, At(clock, zero_ns + until)) {
+            Ok(_) | Error(Empty) => (),
+            Error(_) => return Error("the note channel closed"),
+        }
+    }
+    let now = host.mono_ns(clock) - zero_ns
+    Ok(Report(facts: peer.facts(take p, now), samples: take samples))
+}
+
+/// One direction of a simulated link: a rate, a delay and a bounded queue in front.
+type Pipe {
+    bps: u64,
+    delay_ns: u64,
+    queue: u64,
+    free_ns: u64,
+    flying: Deque[(u64, Bytes)],
+}
+
+fn pipe(bps: u64, delay_ns: u64, queue: u64) -> Pipe {
+    Pipe(bps, delay_ns, queue, free_ns: 0, flying: deque.new())
+}
+
+fn room(p: Pipe, now: u64) -> bool {
+    p.free_ns <= now + p.queue * 8000000000 / p.bps
+}
+
+fn put(mut p: Pipe, now: u64, take data: Bytes) {
+    p.free_ns = std.order.max(p.free_ns, now) + list.len(data) * 8000000000 / p.bps
+    deque.push_back(mut p.flying, (p.free_ns + p.delay_ns, take data))
+}
+
+fn next(p: Pipe) -> u64 {
+    match deque.front(p.flying) {
+        Some((at, _)) => at,
+        None => 0xffffffffffffffff,
+    }
+}
+
+fn land(
+    mut p: Pipe,
+    now: u64,
+    mut to: peer.Peer,
+    mut cuts: std.sim.world.Plan,
+) -> Result[(), String] {
+    while next(p) <= now {
+        let Some((_, data)) = deque.pop_front(mut p.flying) else {
+            break
+        }
+        let n = list.len(data)
+        let cut = std.sim.world.pick(mut cuts, n + 1)
+        peer.input(mut to, now, list.slice(data, 0, cut)) ?=> |e| why(e)
+        peer.input(mut to, now, list.slice(data, cut, n)) ?=> |e| why(e)
+    }
+    Ok(())
+}
+
+fn write(mut p: Pipe, now: u64, mut from: peer.Peer) -> Result[(), String] {
+    while room(p, now) {
+        let Some(take frame) = peer.output(mut from, now, true) ?=> |e| why(e) else {
+            break
+        }
+        put(mut p, now, take frame)
+    }
+    peer.look(mut from, now, !room(p, now))
+    Ok(())
+}
+
+/// The handshake is over before time zero.
+fn greet(mut from: peer.Peer, mut to: peer.Peer) -> Result[(), String] {
+    if let Some(frame) = peer.output(mut from, 0, true) ?=> |e| why(e) {
+        peer.input(mut to, 0, frame) ?=> |e| why(e)
+    }
+    Ok(())
+}
+
+/// Bytes a simulated sender's socket takes ahead of the link.
+const SIM_QUEUE: u64 = 65536
+
+/// Runs both peers on a simulated clock and link. `seed` picks where arrivals are cut.
+pub fn simulate(
+    l: load.Load,
+    link: mixed.scenario.Link,
+    seed: u64,
+) -> Result[(peer.Facts, peer.Facts), String] {
+    let half = link.rtt_ms * 500000
+    let mut up = pipe(link.up_bps, half, SIM_QUEUE)
+    let mut down = pipe(link.down_bps, half, SIM_QUEUE)
+    let mut cuts = std.sim.world.plan(seed)
+    let mut a = peer.new(true, 1, l) ?=> |e| why(e)
+    let mut b = peer.new(false, 1, l) ?=> |e| why(e)
+    let limit = l.end_ns + l.tail_ns
+    for _ in 0u64 .. 2 {
+        greet(mut a, mut b)?
+        greet(mut b, mut a)?
+    }
+    let mut now = 0u64
+    let mut left = false
+    loop {
+        land(mut up, now, mut b, mut cuts)?
+        land(mut down, now, mut a, mut cuts)?
+        peer.turn(mut a, now) ?=> |e| why(e)
+        peer.turn(mut b, now) ?=> |e| why(e)
+        write(mut up, now, mut a)?
+        write(mut down, now, mut b)?
+        if peer.finished(a) {
+            if peer.finished(b) {
+                break
+            }
+            if !left {
+                left = true
+                peer.leave(mut a)
+                continue
+            }
+        }
+        let mut then = std.order.min(next(up), next(down))
+        then = std.order.min(then, std.order.min(peer.wake(a, now), peer.wake(b, now)))
+        for free in [up.free_ns, down.free_ns] {
+            if free > now {
+                then = std.order.min(then, free)
+            }
+        }
+        now = if then > now {
+            then
+        } else {
+            now + 1000
+        }
+        if now > limit {
+            return Error("streams were still open when the tail ended")
+        }
+    }
+    Ok((peer.facts(take a, now), peer.facts(take b, now)))
+}

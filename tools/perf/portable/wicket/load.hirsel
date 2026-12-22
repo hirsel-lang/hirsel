@@ -1,0 +1,160 @@
+/// A case of the shared scenario as both peers run it.
+pub type Act: cross + key =
+    Open(limit: Option[u64], hold: bool)
+    | Drain(Option[u64])
+    | Close
+    | Stop
+    | Reset
+
+/// One action on `count` streams from number `first`.
+pub type Step: cross {
+    at_ns: u64,
+    after: Option[u64],
+    first: u64,
+    count: u64,
+    act: Act,
+}
+
+/// Small requests on a schedule.
+pub type Calls: cross {
+    from_ns: u64,
+    to_ns: u64,
+    period_ns: u64,
+    request: u64,
+    reply: u64,
+    timeout_ns: u64,
+}
+
+/// `client_sends` and `principals` have one entry for each stream, in number order.
+pub type Load: cross {
+    steps: List[Step],
+    client_sends: List[bool],
+    principals: List[u16],
+    calls: Option[Calls],
+    end_ns: u64,
+    tail_ns: u64,
+    bin_ns: u64,
+    limits: wicket.Limits,
+    credit_delay_ns: u64,
+}
+
+pub type Refusal = NotApplicable(String) | Invalid(String)
+
+const MS: u64 = 1000000
+
+/// The budget and streams of a case that leaves them to the transport.
+const BUDGET: u64 = 67108864
+
+const STREAMS: u64 = 256
+
+/// Request bytes that name the call.
+pub const CALL_HEAD: u64 = 8
+
+pub fn limits(budget: u64, streams: u64, request: u64, reply: u64) -> wicket.Limits {
+    let each = CALL_HEAD + request + reply + 1
+    wicket.Limits(
+        budget,
+        streams: int.narrow(streams),
+        calls: int.narrow(std.order.max(std.order.min(budget / 4 / each, 128), 1)),
+        request: int.narrow(CALL_HEAD + request),
+        reply: int.narrow(reply + 1),
+    )
+}
+
+pub fn from(s: mixed.scenario.Scenario, c: mixed.scenario.Case) -> Result[Load, Refusal] {
+    if c.link.loss_ppm > 0 && c.clock == "virtual" {
+        return Error(NotApplicable("the simulated carrier is ordered and has no packets to lose"))
+    }
+    let want = mixed.scenario.streams(c)
+    let mut client_sends: List[bool] = []
+    let mut principals: List[u16] = []
+    for w in want {
+        list.push(mut client_sends, w.sender == "client")
+        list.push(mut principals, int.narrow(w.opened + 1))
+    }
+    let mut steps: List[Step] = []
+    let mut names: List[(String, u64, u64)] = []
+    let mut n = 0u64
+    for a in c.actions {
+        if a.verb == "open" {
+            let count = option.unwrap_or(a.count, 1)
+            list.push(mut names, (clone(a.stream), n, count))
+            n += count
+        }
+        let (first, count) = known(names, a.stream)?
+        let act: Act = match a.verb {
+            "open" => Open(limit: a.bytes, hold: option.unwrap_or(a.hold, false)),
+            "drain" => Drain(a.bps),
+            "close" => Close,
+            "stop" => Stop,
+            _ => Reset,
+        }
+        let after: Option[u64] = match a.after {
+            None => None,
+            Some(name) => {
+                let (k, _) = known(names, name)?
+                let reads = match act {
+                    Drain(_) | Stop => true,
+                    _ => false,
+                }
+                if !reads || client_sends[k] != client_sends[first] {
+                    return Error(Invalid(
+                        "only the reader of both streams can wait for the end of one",
+                    ))
+                }
+                Some(k)
+            },
+        }
+        list.push(
+            mut steps,
+            Step(at_ns: option.unwrap_or(a.at_ms, 0) * MS, after, first, count, act),
+        )
+    }
+    let calls: Option[Calls] = match c.calls {
+        Some(
+            k,
+        ) => Some(Calls(
+            from_ns: k.from_ms * MS,
+            to_ns: k.to_ms * MS,
+            period_ns: k.period_us * 1000,
+            request: k.request_bytes,
+            reply: k.reply_bytes,
+            timeout_ns: k.timeout_ms * MS,
+        )),
+        None => None,
+    }
+    let (request, reply) = match calls {
+        Some(k) => (k.request, k.reply),
+        None => (128, 1024),
+    }
+    let bin_ms = if c.clock == "virtual" {
+        s.virtual_bin_ms
+    } else {
+        s.bin_ms
+    }
+    Ok(Load(
+        steps: take steps,
+        client_sends: take client_sends,
+        principals: take principals,
+        calls,
+        end_ns: mixed.scenario.duration_ms(c) * MS,
+        tail_ns: c.tail_ms * MS,
+        bin_ns: bin_ms * MS,
+        limits: limits(
+            option.unwrap_or(c.receive_budget_bytes, BUDGET),
+            option.unwrap_or(c.admitted_streams, STREAMS),
+            request,
+            reply,
+        ),
+        credit_delay_ns: c.link.credit_delay_ms * MS,
+    ))
+}
+
+fn known(names: List[(String, u64, u64)], name: String) -> Result[(u64, u64), Refusal] {
+    for (n, first, count) in names {
+        if n == name {
+            return Ok((first, count))
+        }
+    }
+    Error(Invalid("no stream is named \(name)"))
+}

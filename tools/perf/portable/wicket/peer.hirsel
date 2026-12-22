@@ -1,0 +1,827 @@
+/// One end of the connection: the engine and the application over it, driven by whoever
+/// moves the bytes. Times are nanoseconds from the agreed start.
+pub type Peer {
+    client: bool,
+    conn: u64,
+    load: load.Load,
+    m: wicket.Mux,
+    table: Bytes,
+    next: u64,
+    waits: List[u64],
+    acted: List[Acted],
+    sends: List[Send],
+    receives: List[Receive],
+    by_id: Map[u32, u64],
+    call: u64,
+    calls: List[Call],
+    open_calls: List[u64],
+    fresh: List[Fresh],
+    served: List[u64],
+    held_back: Deque[(u64, Bytes)],
+    ending: bool,
+    bins: u64,
+    bin: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32],
+    held_bins: List[u32],
+}
+
+pub type Acted: cross {
+    row: u64,
+    at_ns: u64,
+}
+
+pub type SendState: cross + key = Waiting | Asked | Sending | Closed | Gone
+
+pub type Send: cross {
+    number: u64,
+    state: SendState,
+    handle: wicket.Handle,
+    limit: Option[u64],
+    hold: bool,
+    head: u64,
+    sent: u64,
+    since: u64,
+    cause: Cause,
+    window_ns: u64,
+    socket_ns: u64,
+}
+
+type Cause: cross + key = Free | Window | Socket
+
+pub type End: cross + key = Unfinished | Finished | Left | Stopped | Reset
+
+pub type Receive: cross {
+    number: u64,
+    handle: wicket.Handle,
+    opened: Option[u64],
+    ended: Option[u64],
+    end: End,
+    leaving: bool,
+    bps: Option[u64],
+    paced: u64,
+    tokens: u64,
+    received: u64,
+    consumed: u64,
+    discarded: u64,
+    bad: u64,
+}
+
+pub type Outcome: cross + key = Pending | Ok | Timeout | Refused | Missed | Mismatch
+
+pub type Call: cross {
+    due: u64,
+    sent: Option[u64],
+    done: Option[u64],
+    outcome: Outcome,
+    handle: Option[wicket.Handle],
+}
+
+type Fresh {
+    handle: wicket.Handle,
+    head: Bytes,
+}
+
+pub type Facts: cross {
+    conn: u64,
+    acted: List[Acted],
+    sends: List[Send],
+    receives: List[Receive],
+    calls: List[Call],
+    served: List[u64],
+    bins: u64,
+    sent_bins: List[u32],
+    consumed_bins: List[u32],
+    held_bins: List[u32],
+    counts: wicket.Counts,
+    metadata: u64,
+    end_ns: u64,
+}
+
+const NEVER: u64 = 0xffffffffffffffff
+
+const HEAD: u64 = 8
+
+const READ: u64 = 65536
+
+const BIT_NS: u64 = 8000000000
+
+/// A paced reader looks again this often.
+const PACE_NS: u64 = 1000000
+
+/// How much unused allowance a paced reader keeps.
+const BURST_NS: u64 = 5000000
+
+const BAD_REQUEST: u8 = 2
+
+/// The principal of the calls. The streams of each `open` have one of their own.
+const CALLER: u16 = 0
+
+pub fn new(client: bool, conn: u64, l: load.Load) -> Result[Peer, wicket.Error] {
+    let m = wicket.new(client, int.narrow(conn), l.limits)?
+    let mut table: Bytes = list.with_capacity(READ + 251)
+    for i in 0u64 .. READ + 251 {
+        list.push(mut table, int.narrow((13 * i + 19) % 251))
+    }
+    let nowhere = wicket.Handle(epoch: 0, id: 0)
+    let mut sends: List[Send] = []
+    let mut receives: List[Receive] = []
+    for number in 0u64 .. list.len(l.client_sends) {
+        if l.client_sends[number] == client {
+            list.push(
+                mut sends,
+                Send(
+                    number,
+                    state: Waiting,
+                    handle: nowhere,
+                    limit: None,
+                    hold: false,
+                    head: 0,
+                    sent: 0,
+                    since: 0,
+                    cause: Free,
+                    window_ns: 0,
+                    socket_ns: 0,
+                ),
+            )
+        } else {
+            list.push(
+                mut receives,
+                Receive(
+                    number,
+                    handle: nowhere,
+                    opened: None,
+                    ended: None,
+                    end: Unfinished,
+                    leaving: false,
+                    bps: None,
+                    paced: 0,
+                    tokens: 0,
+                    received: 0,
+                    consumed: 0,
+                    discarded: 0,
+                    bad: 0,
+                ),
+            )
+        }
+    }
+    let bins = (l.end_ns + l.tail_ns) / l.bin_ns + 1
+    let cells = bins * list.len(l.client_sends)
+    Ok(Peer(
+        client,
+        conn,
+        load: clone(l),
+        m: take m,
+        table: take table,
+        next: 0,
+        waits: [],
+        acted: [],
+        sends: take sends,
+        receives: take receives,
+        by_id: map.new(),
+        call: 0,
+        calls: [],
+        open_calls: [],
+        fresh: [],
+        served: [],
+        held_back: deque.new(),
+        ending: false,
+        bins,
+        bin: 0,
+        sent_bins: zeros(cells),
+        consumed_bins: zeros(cells),
+        held_bins: zeros(cells),
+    ))
+}
+
+/// Removes entry `i` and moves the last one into its place.
+fn forget[T](mut xs: List[T], i: u64) {
+    let last = list.len(xs) - 1
+    if i != last {
+        list.swap(mut xs, i, last)
+    }
+    let _ = list.pop(mut xs)
+}
+
+fn zeros(n: u64) -> List[u32] {
+    let mut out: List[u32] = list.with_capacity(n)
+    list.fill(mut out, n, 0)
+    take out
+}
+
+/// `n` payload bytes of stream `k` from offset `at`.
+fn pattern(table: Bytes, k: u64, at: u64, n: u64) -> View[Bytes] in table {
+    // 13 * 41 = 31 modulo 251, so stream k is stream 0 shifted by 41 k.
+    let from = (at + 41 * k) % 251
+    list.slice(table, from, from + n)
+}
+
+fn wrong(table: Bytes, k: u64, at: u64, got: Bytes) -> u64 {
+    let n = list.len(got)
+    let want = pattern(table, k, at, n)
+    if got == want {
+        return 0
+    }
+    let mut bad = 0u64
+    for i in 0u64 .. n {
+        if got[i] != want[i] {
+            bad += 1
+        }
+    }
+    bad
+}
+
+fn add(mut cells: List[u32], bins: u64, bin: u64, number: u64, n: u64) {
+    if bin < bins {
+        cells[number * bins + bin] += int.narrow(n)
+    }
+}
+
+/// Records what each stream holds unread, before anything is read from it.
+fn mark(mut p: Peer, now: u64) {
+    let last = std.order.min(now / p.load.bin_ns, p.bins - 1)
+    for i in 0u64 .. list.len(p.receives) {
+        let r = p.receives[i]
+        if r.opened == None || r.end != Unfinished {
+            continue
+        }
+        let n: u32 = int.narrow(wicket.held(p.m, r.handle))
+        for b in p.bin .. last + 1 {
+            let cell = r.number * p.bins + b
+            if p.held_bins[cell] < n {
+                p.held_bins[cell] = n
+            }
+        }
+    }
+    p.bin = last
+}
+
+pub fn input(mut p: Peer, now: u64, data: Bytes) -> Result[(), wicket.Error] {
+    wicket.feed(mut p.m, now, data)
+}
+
+fn due(p: Peer, now: u64, s: load.Step) -> bool {
+    match s.after {
+        None => now >= s.at_ns,
+        Some(number) => {
+            for r in p.receives {
+                if r.number == number {
+                    return r.end != Unfinished
+                }
+            }
+            false
+        },
+    }
+}
+
+fn act(mut p: Peer, now: u64, row: u64) -> Result[(), wicket.Error] {
+    let s = p.load.steps[row]
+    let mut mine = false
+    for i in 0u64 .. list.len(p.sends) {
+        let number = p.sends[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Open(limit: limit, hold: hold) => {
+                p.sends[i].state = Asked
+                p.sends[i].limit = limit
+                p.sends[i].hold = hold
+                p.sends[i].since = now
+                mine = true
+            },
+            Close => {
+                finish(mut p, i)?
+                mine = true
+            },
+            Reset => {
+                if p.sends[i].state == Sending || p.sends[i].state == Closed {
+                    wicket.reset(mut p.m, p.sends[i].handle)?
+                    p.sends[i].state = Closed
+                }
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    for i in 0u64 .. list.len(p.receives) {
+        let number = p.receives[i].number
+        if number < s.first || number >= s.first + s.count {
+            continue
+        }
+        match s.act {
+            Drain(bps) => {
+                p.receives[i].bps = bps
+                p.receives[i].paced = now
+                p.receives[i].tokens = 0
+                mine = true
+            },
+            Close => {
+                p.receives[i].leaving = true
+            },
+            Stop => {
+                if p.receives[i].opened != None && p.receives[i].end == Unfinished {
+                    let unread = wicket.stop(mut p.m, p.receives[i].handle)?
+                    gone(mut p, now, i, unread, Stopped)
+                }
+                mine = true
+            },
+            _ => (),
+        }
+    }
+    if mine {
+        list.push(mut p.acted, Acted(row, at_ns: now))
+    }
+    Ok(())
+}
+
+/// The stream ended with `unread` bytes the application never read.
+fn gone(mut p: Peer, now: u64, i: u64, unread: u64, end: End) {
+    p.receives[i].discarded += unread
+    p.receives[i].received = p.receives[i].consumed + p.receives[i].discarded
+    p.receives[i].end = end
+    p.receives[i].ended = Some(now)
+}
+
+fn finish(mut p: Peer, i: u64) -> Result[(), wicket.Error] {
+    if p.sends[i].state == Asked {
+        // It ends as soon as it is admitted, with nothing but its header.
+        p.sends[i].limit = Some(0)
+        p.sends[i].hold = false
+    }
+    if p.sends[i].state == Sending {
+        match wicket.finish(mut p.m, p.sends[i].handle) {
+            Ok(()) | Error(Stopped) | Error(Stale) => {
+                p.sends[i].state = Closed
+            },
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(())
+}
+
+fn header(kind: u32, number: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(HEAD)
+    list.put_word_be(mut out, kind)
+    list.put_word_be(mut out, (int.narrow(number) : u32))
+    take out
+}
+
+fn number_of(head: Bytes) -> u64 {
+    int.widen((list.word_be(head, 4) : u32))
+}
+
+fn arrivals(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    while let Some((handle, _)) = wicket.accept(mut p.m) {
+        list.push(mut p.fresh, Fresh(handle, head: []))
+    }
+    let mut i = 0u64
+    while i < list.len(p.fresh) {
+        let handle = p.fresh[i].handle
+        let mut keep = true
+        match wicket.read(mut p.m, handle, now, HEAD - list.len(p.fresh[i].head)) {
+            Ok(got) => {
+                list.append(mut p.fresh[i].head, got)
+                if list.is_empty(got) {
+                    keep = false
+                } else if list.len(p.fresh[i].head) == HEAD {
+                    keep = false
+                    let number = number_of(p.fresh[i].head)
+                    for k in 0u64 .. list.len(p.receives) {
+                        if p.receives[k].number == number {
+                            p.receives[k].handle = handle
+                            p.receives[k].opened = Some(now)
+                        }
+                    }
+                }
+            },
+            Error(Blocked) => (),
+            Error(Reset) => {
+                keep = false
+            },
+            Error(e) => return Error(e),
+        }
+        if keep {
+            i += 1
+        } else {
+            forget(mut p.fresh, i)
+        }
+    }
+    Ok(())
+}
+
+fn read(mut p: Peer, now: u64, i: u64) -> Result[(), wicket.Error] {
+    loop {
+        let r = p.receives[i]
+        let mut room = READ
+        if let Some(bps) = r.bps {
+            if !r.leaving {
+                let tokens = std.order.min(r.tokens + (now - r.paced) * bps, BURST_NS * bps)
+                p.receives[i].tokens = tokens
+                p.receives[i].paced = now
+                room = std.order.min(READ, tokens / BIT_NS)
+                if room == 0 {
+                    return Ok(())
+                }
+            }
+        }
+        let unread = wicket.held(p.m, r.handle)
+        match wicket.read(mut p.m, r.handle, now, room) {
+            Ok(got) => {
+                let n = list.len(got)
+                if n == 0 {
+                    let end: End = if r.leaving {
+                        Left
+                    } else {
+                        Finished
+                    }
+                    gone(mut p, now, i, 0, end)
+                    return Ok(())
+                }
+                if r.leaving {
+                    p.receives[i].discarded += n
+                    continue
+                }
+                p.receives[i].bad += wrong(p.table, r.number, r.consumed, got)
+                p.receives[i].consumed += n
+                if r.bps != None {
+                    p.receives[i].tokens -= n * BIT_NS
+                }
+                add(mut p.consumed_bins, p.bins, now / p.load.bin_ns, r.number, n)
+            },
+            Error(Blocked) => return Ok(()),
+            Error(Reset) => {
+                gone(mut p, now, i, unread, Reset)
+                return Ok(())
+            },
+            Error(e) => return Error(e),
+        }
+    }
+}
+
+fn serve(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    let Some(calls) = p.load.calls else {
+        return Ok(())
+    }
+    while let Some(r) = wicket.accept_call(mut p.m) {
+        let n = number_of(r.body)
+        let body = list.slice(r.body, HEAD, list.len(r.body))
+        if list.len(body) != calls.request || wrong(p.table, n, 0, body) > 0 {
+            wicket.reply(mut p.m, r.handle, BAD_REQUEST, [])?
+            continue
+        }
+        list.push(mut p.served, n)
+        wicket.reply(mut p.m, r.handle, 0, pattern(p.table, n + 128, 0, calls.reply))?
+    }
+    Ok(())
+}
+
+fn call(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    let Some(calls) = p.load.calls else {
+        return Ok(())
+    }
+    if !p.client {
+        return Ok(())
+    }
+    loop {
+        let at = calls.from_ns + p.call * calls.period_ns
+        if at >= calls.to_ns || at > now {
+            break
+        }
+        list.push(mut p.open_calls, p.call)
+        list.push(
+            mut p.calls,
+            Call(due: at, sent: None, done: None, outcome: Pending, handle: None),
+        )
+        p.call += 1
+    }
+    let mut i = 0u64
+    while i < list.len(p.open_calls) {
+        let n = p.open_calls[i]
+        let outcome = if now >= p.calls[n].due + calls.timeout_ns {
+            late(mut p, n)?
+        } else {
+            call_one(mut p, now, n, calls)?
+        }
+        if outcome == Pending {
+            i += 1
+        } else {
+            p.calls[n].outcome = outcome
+            forget(mut p.open_calls, i)
+        }
+    }
+    Ok(())
+}
+
+fn late(mut p: Peer, n: u64) -> Result[Outcome, wicket.Error] {
+    match p.calls[n].handle {
+        Some(h) => {
+            wicket.cancel(mut p.m, h)?
+            Ok(Timeout)
+        },
+        None => Ok(Missed),
+    }
+}
+
+fn call_one(mut p: Peer, now: u64, n: u64, calls: load.Calls) -> Result[Outcome, wicket.Error] {
+    let h = match p.calls[n].handle {
+        Some(h) => h,
+        None => {
+            let mut body = header(1, n)
+            list.append(mut body, pattern(p.table, n, 0, calls.request))
+            match wicket.call(mut p.m, CALLER, body, None) {
+                Ok(h) => {
+                    p.calls[n].handle = Some(h)
+                    p.calls[n].sent = Some(now)
+                    h
+                },
+                Error(Blocked) => return Ok(Pending),
+                Error(e) => return Error(e),
+            }
+        },
+    }
+    match wicket.answer(mut p.m, h) {
+        Ok(r) => {
+            if r.status != 0 {
+                return Ok(Refused)
+            }
+            if list.len(r.body) != calls.reply || wrong(p.table, n + 128, 0, r.body) > 0 {
+                return Ok(Mismatch)
+            }
+            p.calls[n].done = Some(now)
+            Ok(Ok)
+        },
+        Error(Blocked) => Ok(Pending),
+        Error(e) => Error(e),
+    }
+}
+
+fn admit(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    for i in 0u64 .. list.len(p.sends) {
+        if p.sends[i].state != Asked {
+            continue
+        }
+        let s = p.sends[i]
+        match wicket.open(mut p.m, p.load.principals[s.number]) {
+            Ok(h) => {
+                p.sends[i].handle = h
+                p.sends[i].state = Sending
+                p.sends[i].since = now
+                map.insert(mut p.by_id, h.id, i)
+                fill(mut p, now, i)?
+            },
+            Error(Limit) | Error(Blocked) => return Ok(()),
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(())
+}
+
+fn fill(mut p: Peer, now: u64, i: u64) -> Result[(), wicket.Error] {
+    while p.sends[i].state == Sending {
+        let s = p.sends[i]
+        let left = match s.limit {
+            Some(limit) => limit - s.sent,
+            None => READ,
+        }
+        if s.head == HEAD && left == 0 {
+            if !s.hold {
+                finish(mut p, i)?
+            }
+            return Ok(())
+        }
+        let sent = if s.head < HEAD {
+            wicket.write(mut p.m, s.handle, list.slice(header(0, s.number), s.head, HEAD))
+        } else {
+            let want = std.order.min(left, READ)
+            wicket.write(mut p.m, s.handle, pattern(p.table, s.number, s.sent, want))
+        }
+        match sent {
+            Ok(n) => {
+                if s.head < HEAD {
+                    p.sends[i].head += n
+                } else {
+                    p.sends[i].sent += n
+                    add(mut p.sent_bins, p.bins, now / p.load.bin_ns, s.number, n)
+                }
+            },
+            Error(Blocked) => return Ok(()),
+            Error(Stopped) | Error(Stale) => {
+                p.sends[i].state = Closed
+            },
+            Error(e) => return Error(e),
+        }
+    }
+    Ok(())
+}
+
+pub fn greeted(p: Peer) -> bool {
+    wicket.ready(p.m)
+}
+
+/// Runs the application: due actions, arrivals, reads, calls and writes.
+pub fn turn(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    mark(mut p, now)
+    while p.next < list.len(p.load.steps) {
+        let s = p.load.steps[p.next]
+        if let Some(number) = s.after {
+            if p.load.client_sends[number] != p.client {
+                list.push(mut p.waits, p.next)
+            }
+        } else if now >= s.at_ns {
+            act(mut p, now, p.next)?
+        } else {
+            break
+        }
+        p.next += 1
+    }
+    if now >= p.load.end_ns && !p.ending {
+        p.ending = true
+        for i in 0u64 .. list.len(p.sends) {
+            finish(mut p, i)?
+        }
+        for i in 0u64 .. list.len(p.receives) {
+            p.receives[i].bps = None
+        }
+    }
+    arrivals(mut p, now)?
+    for i in 0u64 .. list.len(p.receives) {
+        if p.receives[i].opened != None && p.receives[i].end == Unfinished {
+            read(mut p, now, i)?
+        }
+    }
+    let mut i = 0u64
+    while i < list.len(p.waits) {
+        let row = p.waits[i]
+        if due(p, now, p.load.steps[row]) {
+            act(mut p, now, row)?
+            forget(mut p.waits, i)
+        } else {
+            i += 1
+        }
+    }
+    serve(mut p, now)?
+    admit(mut p, now)?
+    call(mut p, now)?
+    for i in 0u64 .. list.len(p.sends) {
+        if p.sends[i].state == Closed && wicket.retired(p.m, p.sends[i].handle) {
+            p.sends[i].state = Gone
+            let _ = map.remove(mut p.by_id, p.sends[i].handle.id)
+        }
+    }
+    Ok(())
+}
+
+fn refill(mut p: Peer, now: u64) -> Result[(), wicket.Error] {
+    while let Some(h) = wicket.wants(mut p.m) {
+        if let Some(i) = option.copied(map.get(p.by_id, h.id)) {
+            fill(mut p, now, i)?
+        }
+    }
+    Ok(())
+}
+
+/// The next frame to write. Credit waits `credit_delay_ns` here when the case asks.
+pub fn output(mut p: Peer, now: u64, bulk: bool) -> Result[Option[Bytes], wicket.Error] {
+    if let Some((at, _)) = deque.front(p.held_back) {
+        if at <= now {
+            let Some((_, frame)) = deque.pop_front(mut p.held_back) else {
+                fail("the front was there")
+            }
+            return Ok(Some(take frame))
+        }
+    }
+    loop {
+        refill(mut p, now)?
+        let Some(take frame) = wicket.output(mut p.m, now, bulk)? else {
+            return Ok(None)
+        }
+        if p.load.credit_delay_ns > 0 && wicket.credit(frame) {
+            deque.push_back(mut p.held_back, (now + p.load.credit_delay_ns, take frame))
+            continue
+        }
+        return Ok(Some(take frame))
+    }
+}
+
+/// Charges the time since the last look to whatever kept each sender from sending.
+pub fn look(mut p: Peer, now: u64, socket: bool) {
+    for i in 0u64 .. list.len(p.sends) {
+        let s = p.sends[i]
+        match s.cause {
+            Window => {
+                p.sends[i].window_ns += now - s.since
+            },
+            Socket => {
+                p.sends[i].socket_ns += now - s.since
+            },
+            Free => (),
+        }
+        p.sends[i].since = now
+        let wants = s.state == Sending && s.head == HEAD && s.limit != Some(s.sent)
+        p.sends[i].cause = if !wants {
+            Free
+        } else if wicket.starved(p.m, s.handle) {
+            Window
+        } else if socket {
+            Socket
+        } else {
+            Free
+        }
+    }
+}
+
+/// When the application next has something to do without new input.
+pub fn wake(p: Peer, now: u64) -> u64 {
+    let mut at = NEVER
+    if p.next < list.len(p.load.steps) {
+        at = p.load.steps[p.next].at_ns
+    }
+    if !p.ending {
+        at = std.order.min(at, p.load.end_ns)
+    }
+    if let Some(calls) = p.load.calls {
+        if p.client {
+            let next = calls.from_ns + p.call * calls.period_ns
+            if next < calls.to_ns {
+                at = std.order.min(at, next)
+            }
+            for n in p.open_calls {
+                at = std.order.min(at, p.calls[n].due + calls.timeout_ns)
+            }
+        }
+    }
+    for r in p.receives {
+        if let Some(bps) = r.bps {
+            if bps > 0 && r.end == Unfinished && !r.leaving && wicket.held(p.m, r.handle) > 0 {
+                at = std.order.min(at, now + PACE_NS)
+            }
+        }
+    }
+    if let Some((held, _)) = deque.front(p.held_back) {
+        at = std.order.min(at, held)
+    }
+    std.order.max(at, now)
+}
+
+/// Whether everything the case asks of this peer has happened.
+pub fn finished(p: Peer) -> bool {
+    if !p.ending
+        || (!p.client && !wicket.draining(p.m))
+        || !deque.is_empty(p.held_back)
+        || p.next < list.len(p.load.steps)
+        || !list.is_empty(p.waits)
+        || !list.is_empty(p.open_calls)
+        || wicket.active(p.m) > 0 {
+        return false
+    }
+    for s in p.sends {
+        if s.state != Gone {
+            return false
+        }
+    }
+    for r in p.receives {
+        if r.end == Unfinished {
+            return false
+        }
+    }
+    true
+}
+
+/// The client's last word, once it is finished. The server finishes after it.
+pub fn leave(mut p: Peer) {
+    wicket.leave(mut p.m)
+}
+
+pub fn facts(take p: Peer, now: u64) -> Facts {
+    let counts = wicket.counts(p.m)
+    let metadata = wicket.metadata(p.m)
+    let Peer(
+        conn,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        served: take served,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        held_bins: take held_bins,
+        ..,
+    ) = take p
+    Facts(
+        conn,
+        acted: take acted,
+        sends: take sends,
+        receives: take receives,
+        calls: take calls,
+        served: take served,
+        bins,
+        sent_bins: take sent_bins,
+        consumed_bins: take consumed_bins,
+        held_bins: take held_bins,
+        counts,
+        metadata,
+        end_ns: now,
+    )
+}

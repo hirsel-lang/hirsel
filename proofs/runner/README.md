@@ -293,3 +293,24 @@ competing stamps and any number of restarts. These results concern admitted
 waves. They do not relax the implementation's 64-leaf or depth-four limits.
 Lean prints dependencies and rejects local axioms or theorem dependencies
 outside `propext`, `Classical.choice` and `Quot.sound`.
+
+## Wicket
+
+`tools/perf/portable/wicket` is a measured message multiplexer, not a Runner transport.
+
+`WicketCredit.lean` proves its receive budget for any number of slots and steps. Bytes sent and
+not yet read never pass the slots' own shares and the pool, however late or often a grant is
+heard and however slots are reused.
+
+`WicketClose.tla` checks how streams end between two finite ends, `proofs_check runner --module
+WicketClose`. Three streams share two slots, and the reader of the first never reads or stops.
+
+| Law | Meaning |
+|---|---|
+| `Bounded` | Lent and unread bytes stay inside the budget, and streams inside the slots. |
+| `Named` | A frame on the wire always names a stream its reader still knows. |
+| `Whole` | A finished stream arrived whole. |
+| `Ends` | Every stream but the stuck reader's ends at both sides (temporal, under fairness). |
+
+The witnesses are a grant and a stop that arrive after their stream ended, and a slot reused
+beside the stuck reader.

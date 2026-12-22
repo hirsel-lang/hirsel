@@ -1,0 +1,289 @@
+// Runs one case of the shared mixed-traffic scenario over one Wicket connection.
+//
+//   DRIVER --scenario scenario.json --case budget --trace trace.json
+//
+// --server-address IP     where the server binds and the client connects, 127.0.0.1 by default
+// --medium emulated-wan   what the path is, for the trace; the harness measures it
+// --revision TEXT         the commit of the measured code
+// --samples FILE          each peer's TCP state every 10 ms
+// --notsent BYTES         TCP_NOTSENT_LOWAT on both sockets, 32768 by default
+type Options {
+    scenario: String,
+    case: String,
+    trace: String,
+    server: Ip,
+    medium: String,
+    revision: String,
+    samples: Option[String],
+    notsent: u32,
+}
+
+const FAILED: u8 = 1
+
+const USAGE: u8 = 2
+
+const NOT_APPLICABLE: u8 = 3
+
+const PEER_BYTES: u64 = 402653184
+
+const SECOND: u64 = 1000000000
+
+fn options(a: Args) -> Result[Options, String] {
+    let mut o = Options(
+        scenario: "",
+        case: "",
+        trace: "",
+        server: std.net.localhost(0).ip,
+        medium: "loopback",
+        revision: "unknown",
+        samples: None,
+        notsent: 32768,
+    )
+    let mut i = 0u64
+    while i < args.len(a) {
+        let name = option.unwrap(args.get(a, i))
+        let Some(value) = args.get(a, i + 1) else {
+            return Error("\(name) needs a value")
+        }
+        if name == "--scenario" {
+            o.scenario = clone(value)
+        } else if name == "--case" {
+            o.case = clone(value)
+        } else if name == "--trace" {
+            o.trace = clone(value)
+        } else if name == "--server-address" {
+            let Ok(ip) = std.net.parse_ip(value) else {
+                return Error("--server-address needs an IP address")
+            }
+            o.server = ip
+        } else if name == "--medium" {
+            o.medium = clone(value)
+        } else if name == "--revision" {
+            o.revision = clone(value)
+        } else if name == "--samples" {
+            o.samples = Some(clone(value))
+        } else if name == "--notsent" {
+            let parsed: Result[u32, ParseError] = int.parse(value)
+            let Ok(n) = parsed else {
+                return Error("--notsent needs a number of bytes")
+            }
+            o.notsent = n
+        } else {
+            return Error("unknown option \(name)")
+        }
+        i += 2
+    }
+    if string.is_empty(o.scenario) || string.is_empty(o.case) || string.is_empty(o.trace) {
+        return Error("--scenario, --case and --trace are required")
+    }
+    Ok(take o)
+}
+
+/// The program holds the root directory, so its paths are absolute.
+fn rooted(path: String) -> View[String] in path {
+    match string.strip_prefix(path, "/") {
+        Some(below) => below,
+        None => path,
+    }
+}
+
+fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut f = host.open(d, rooted(name), Read) ?=> |_| "cannot open \(name)"
+    let mut out: Bytes = []
+    loop {
+        list.reserve(mut out, 65536)
+        let n = host.read(mut f, mut out) ?=> |_| "cannot read \(name)"
+        if n == 0 {
+            return Ok(take out)
+        }
+    }
+}
+
+fn write_file(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    match host.remove(d, rooted(name)) {
+        Ok(()) | Error(NotFound) => (),
+        Error(_) => return Error("cannot replace \(name)"),
+    }
+    let mut f = host.open(d, rooted(name), CreateNew) ?=> |_| "cannot create \(name)"
+    host.write(mut f, string.as_bytes(text)) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn pair(
+    n: Net,
+    mut l: Listener,
+    at: Addr,
+    o: TcpOptions,
+) -> Result[(Socket, Socket), String] waits {
+    let near = host.connect_with(n, at, o, Never) ?=> |_| "cannot connect"
+    let (take far, _) = host.accept(mut l, Never) ?=> |_| "cannot accept"
+    Ok((take near, take far))
+}
+
+fn joined(take t: Task[Result[carrier.Report, String]]) -> Result[carrier.Report, String] waits {
+    match task.join(take t) {
+        Ok(take r) => take r,
+        Error(_) => Error("a peer failed"),
+    }
+}
+
+type Ends {
+    client: carrier.Report,
+    server: carrier.Report,
+    medium: String,
+}
+
+fn real(
+    o: Options,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    l: load.Load,
+) -> Result[Ends, String] waits {
+    let mut tcp = net.tcp_defaults()
+    tcp.notsent_lowat = o.notsent
+    let (
+        take bound,
+        at,
+    ) = host.listen_with(n, Addr(ip: o.server, port: 0), 8, tcp) ?=> |_| "cannot listen"
+    let mut listener = take bound
+    let (take near, take far) = pair(n, mut listener, at, tcp)?
+    let zero_ns = host.mono_ns(clock) + SECOND
+    let sample_ns: Option[u64] = if o.samples == None {
+        None
+    } else {
+        Some(10000000)
+    }
+    let theirs = carrier.Job(
+        client: false,
+        socket: take far,
+        clock,
+        zero_ns,
+        load: clone(l),
+        sample_ns,
+    )
+    let ours = carrier.Job(
+        client: true,
+        socket: take near,
+        clock,
+        zero_ns,
+        load: clone(l),
+        sample_ns,
+    )
+    let Ok(
+        take server,
+    ) = task.spawn_unit(tasks, bytes PEER_BYTES, take theirs, carrier.socket) else {
+        return Error("no room for the server")
+    }
+    let Ok(take client) = task.spawn_unit(tasks, bytes PEER_BYTES, take ours, carrier.socket) else {
+        return Error("no room for the client")
+    }
+    let first = joined(take client)
+    let second = joined(take server)
+    match (take first, take second) {
+        (
+            Ok(take a),
+            Ok(take b),
+        ) => Ok(Ends(client: take a, server: take b, medium: clone(o.medium))),
+        (Error(take a), Error(take b)) => Error("client: \(a); server: \(b)"),
+        (Error(take a), _) => Error("client: \(a)"),
+        (_, Error(take b)) => Error("server: \(b)"),
+    }
+}
+
+fn virtual(link: mixed.scenario.Link, l: load.Load) -> Result[Ends, String] {
+    let (take a, take b) = carrier.simulate(l, link, 1)?
+    Ok(Ends(
+        client: carrier.Report(facts: take a, samples: []),
+        server: carrier.Report(facts: take b, samples: []),
+        medium: "simulated",
+    ))
+}
+
+fn encode(t: mixed.trace.Trace) -> Result[String, String] {
+    let format: std.json.Format[
+        mixed.trace.Trace,
+    ] = std.json.interop(RejectUnknown) ?=> |e| mixed.scenario.problem(e)
+    let mut out = string.new()
+    let mut scratch: Bytes = []
+    std.json.push_typed(mut out, format, t, mut scratch) ?=> |_| "the trace does not encode"
+    Ok(take out)
+}
+
+fn detail(client: List[carrier.Sample], server: List[carrier.Sample]) -> String {
+    let mut out = string.from("peer,at_us,rtt_us,cwnd,unsent,unacked,retransmits,arrived,written\n")
+    for x in client {
+        row(mut out, "client", x)
+    }
+    for x in server {
+        row(mut out, "server", x)
+    }
+    take out
+}
+
+fn row(mut out: String, who: String, x: carrier.Sample) {
+    string.push(
+        mut out, "\(who),\(x.at_ns / 1000),\(x.rtt_us),\(x.cwnd),\(x.unsent),\(x.unacked),\(x.retransmits),\(x.arrived),\(x.written)\n",
+    )
+}
+
+type Stop = Usage(String) | Refused(String) | Broken(String)
+
+fn refusal(take r: load.Refusal) -> Stop {
+    match take r {
+        NotApplicable(take why) => Refused(take why),
+        Invalid(take why) => Usage(take why),
+    }
+}
+
+fn run(a: Args, n: Net, clock: Clock, tasks: Tasks, d: Dir) -> Result[(), Stop] waits {
+    let o = options(a) ?=> Usage
+    let raw = read_file(d, o.scenario) ?=> Usage
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return Error(Usage("the scenario is not text"))
+    }
+    let file = mixed.scenario.parse(text) ?=> Usage
+    let c = mixed.scenario.case(file, o.case) ?=> Usage
+    let l = load.from(file, c) ?=> refusal
+    let simulated = c.clock == "virtual"
+    let Ends(client: take client, server: take server, medium: take medium) = if simulated {
+        virtual(c.link, l) ?=> Broken
+    } else {
+        real(o, n, clock, tasks, l) ?=> Broken
+    }
+    let r = report.Run(
+        sha256: std.digest.sha256_hex(raw),
+        case: clone(c.id),
+        revision: clone(o.revision),
+        want: mixed.scenario.streams(c),
+        load: take l,
+        medium: take medium,
+        simulated,
+        client: take client,
+        server: take server,
+    )
+    if let Some(name) = o.samples {
+        write_file(d, name, detail(r.client.samples, r.server.samples)) ?=> Broken
+    }
+    let t = report.trace(r) ?=> Broken
+    write_file(d, o.trace, encode(t) ?=> Broken) ?=> Broken
+    Ok(())
+}
+
+pub fn main(
+    a: Args,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+    d: Dir,
+) -> Result[(), Exit] waits {
+    let (status, text) = match run(a, n, clock, tasks, d) {
+        Ok(()) => return Ok(()),
+        Error(Usage(take why)) => (USAGE, take why),
+        Error(Refused(take why)) => (NOT_APPLICABLE, take why),
+        Error(Broken(take why)) => (FAILED, take why),
+    }
+    let _ = stderr.write(err, "\(text)\n")
+    Error(Exit(status: status))
+}

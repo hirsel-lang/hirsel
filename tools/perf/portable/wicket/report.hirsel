@@ -1,0 +1,213 @@
+/// Writes what both peers recorded as the shared trace.
+pub type Run {
+    sha256: String,
+    case: String,
+    revision: String,
+    want: List[mixed.scenario.Stream],
+    load: load.Load,
+    medium: String,
+    simulated: bool,
+    client: carrier.Report,
+    server: carrier.Report,
+}
+
+fn us_of(ns: Option[u64]) -> Option[u64] {
+    match ns {
+        Some(n) => Some(n / 1000),
+        None => None,
+    }
+}
+
+fn side(r: Run, client: bool) -> View[peer.Facts] in r {
+    if client {
+        r.client.facts
+    } else {
+        r.server.facts
+    }
+}
+
+fn sender(r: Run, number: u64) -> peer.Send {
+    for s in side(r, r.load.client_sends[number]).sends {
+        if s.number == number {
+            return s
+        }
+    }
+    fail("each stream has a sender")
+}
+
+fn receiver(r: Run, number: u64) -> peer.Receive {
+    for s in side(r, !r.load.client_sends[number]).receives {
+        if s.number == number {
+            return s
+        }
+    }
+    fail("each stream has a receiver")
+}
+
+fn acted(r: Run, row: u64) -> Result[u64, String] {
+    let s = r.load.steps[row]
+    let by_sender = match s.act {
+        Open(..) | Close | Reset => true,
+        Drain(_) | Stop => false,
+    }
+    for a in side(r, r.load.client_sends[s.first] == by_sender).acted {
+        if a.row == row {
+            return Ok(a.at_ns / 1000)
+        }
+    }
+    Error("action \(row) did not run")
+}
+
+fn cells(bins: List[u32], count: u64, number: u64) -> List[u64] {
+    let mut last = count
+    while last > 0 && bins[number * count + last - 1] == 0 {
+        last -= 1
+    }
+    let mut out: List[u64] = list.with_capacity(last)
+    for i in 0u64 .. last {
+        list.push(mut out, int.widen(bins[number * count + i]))
+    }
+    take out
+}
+
+fn stream(r: Run, number: u64) -> Result[mixed.trace.Stream, String] {
+    let s = sender(r, number)
+    let e = receiver(r, number)
+    let up = r.load.client_sends[number]
+    let from = side(r, up)
+    let to = side(r, !up)
+    let name = r.want[number].name
+    let (Some(opened), Some(ended)) = (us_of(e.opened), us_of(e.ended)) else {
+        return Error("\(name) did not end")
+    }
+    Ok(mixed.trace.Stream(
+        name: clone(name),
+        sender: clone(r.want[number].sender),
+        connection: ("\(r.client.facts.conn)", "\(r.server.facts.conn)"),
+        opened_us: opened,
+        ended_us: ended,
+        end: match e.end {
+            Unfinished => return Error("\(name) did not end"),
+            Finished => "finished",
+            Left => "closed",
+            Stopped => "stopped",
+            Reset => "reset",
+        },
+        sent: s.sent,
+        received: Some(e.received),
+        consumed: e.consumed,
+        discarded: Some(e.discarded),
+        bad: e.bad,
+        consumed_bins: cells(to.consumed_bins, to.bins, number),
+        sent_bins: Some(cells(from.sent_bins, from.bins, number)),
+        held_bins: Some(cells(to.held_bins, to.bins, number)),
+        blocked_us: Some(mixed.trace.Blocked(
+            stream_window: Some(s.window_ns / 1000),
+            connection_window: None,
+            congestion: None,
+            socket: Some(s.socket_ns / 1000),
+            scheduler: None,
+        )),
+    ))
+}
+
+fn buffers(r: carrier.Report) -> mixed.trace.Peer {
+    let mut kernel: Option[u64] = None
+    for s in r.samples {
+        kernel = Some(std.order.max(option.unwrap_or(kernel, 0), s.unsent + s.unacked))
+    }
+    mixed.trace.Peer(
+        reserved: Some(r.facts.counts.peak_reserved),
+        held: Some(r.facts.counts.peak_held),
+        metadata: Some(r.facts.metadata),
+        send_queue: None,
+        kernel_send: kernel,
+        kernel_receive: None,
+        application: None,
+        rss: None,
+    )
+}
+
+pub fn trace(r: Run) -> Result[mixed.trace.Trace, String] {
+    let mut actions: List[u64] = []
+    for row in 0u64 .. list.len(r.load.steps) {
+        list.push(mut actions, acted(r, row)?)
+    }
+    let mut streams: List[mixed.trace.Stream] = []
+    let mut end = 0u64
+    for number in 0u64 .. list.len(r.want) {
+        let s = stream(r, number)?
+        end = std.order.max(end, s.ended_us)
+        list.push(mut streams, take s)
+    }
+    let mut served: Map[u64, ()] = map.new()
+    for n in r.server.facts.served {
+        map.insert(mut served, n, ())
+    }
+    let mut calls: List[mixed.trace.Call] = []
+    for i in 0u64 .. list.len(r.client.facts.calls) {
+        let c = r.client.facts.calls[i]
+        let done = us_of(c.done)
+        end = std.order.max(end, option.unwrap_or(done, 0))
+        let outcome: String = match c.outcome {
+            Pending => return Error("call \(i) has no outcome"),
+            Ok => "ok",
+            Timeout => "timeout",
+            Refused => "refused",
+            Missed => "missed",
+            Mismatch => "mismatch",
+        }
+        list.push(
+            mut calls,
+            (
+                c.due / 1000,
+                us_of(c.sent),
+                done,
+                take outcome, "\(r.client.facts.conn)", "\(r.server.facts.conn)",
+            ),
+        )
+        if c.outcome == Ok && map.get(served, i) == None {
+            return Error("call \(i) was answered by nobody")
+        }
+    }
+    let (up, down) = (r.client.facts.counts, r.server.facts.counts)
+    Ok(mixed.trace.Trace(
+        schema: mixed.trace.SCHEMA,
+        scenario_sha256: clone(r.sha256),
+        case: clone(r.case),
+        class: "mixed",
+        impairment: None,
+        driver: "wicket",
+        revision: clone(r.revision),
+        clock: if r.simulated {
+            "virtual"
+        } else {
+            "real"
+        },
+        same_clock: true,
+        route: mixed.trace.Route(kind: "direct", carrier_ordered: true, medium: clone(r.medium)),
+        link: None,
+        receive_budget_bytes: Some(r.load.limits.budget),
+        limits: Some(mixed.trace.Limits(
+            stream_window: Some(wicket.base(r.load.limits)),
+            connection_window: Some(r.load.limits.budget),
+            max_streams: Some(int.widen(r.load.limits.streams)),
+        )),
+        end_us: end,
+        actions: take actions,
+        streams: take streams,
+        calls: take calls,
+        credit: Some(mixed.trace.Credit(
+            updates: Some(up.grants + down.grants),
+            bytes: Some(up.granted + down.granted),
+            packets: None,
+            small_packets: None,
+        )),
+        buffers: Some(mixed.trace.Buffers(
+            client: Some(buffers(r.client)),
+            server: Some(buffers(r.server)),
+        )),
+        cpu_us: None,
+        lost_events: 0,
+    ))
+}
