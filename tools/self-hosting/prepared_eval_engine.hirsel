@@ -205,6 +205,8 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         lowering_hits: (0, 0),
         compiled: 0,
         reused: 0,
+        relinked: 0,
+        std_prelowered: false,
         source_bytes: source_bytes,
         root: clone(root),
         reachable: None,
@@ -217,6 +219,31 @@ pub fn unit_counts(units: List[source.syntax.Unit], root: String) -> Counts {
         debug: None,
         advice: [],
         notes: "",
+    )
+}
+
+// A build that restored its executable checked nothing, so it has no count.
+pub fn definitions(c: Counts) -> Option[u64] {
+    if let Some(built) = view c.native_artifact {
+        if let compiler_flags_core.RestoredArtifact = built.origin {
+            return None
+        }
+    }
+    Some(c.checked_definitions)
+}
+
+pub fn counters(c: Counts) -> build_report.Counters {
+    build_report.Counters(
+        definitions: definitions(c),
+        rechecked: c.rechecked,
+        reachable: match view c.reachable {
+            Some(r) => Some(r.bodies),
+            None => None,
+        },
+        compiled: c.compiled,
+        reused: c.reused,
+        relinked: c.relinked,
+        std_prelowered: c.std_prelowered,
     )
 }
 
@@ -336,9 +363,91 @@ fn compute_admission(capture: Bytes, member: String, standard: Bytes) -> Result[
     )
 }
 
+// What stands for the compiler in a build cache's keys when `HIRSEL_FORCE_BUILD_ID` is `id`.
+fn forced_pin(id: String) -> Bytes {
+    let mut text = clone(b"hirsel.build.forced.v1")
+    list.append(mut text, string.as_bytes(id))
+    standalone.sha256_bytes(text)
+}
+
+fn cache_pin(cache: WatchCheckCache) -> Bytes {
+    match view cache {
+        DefaultStore(_, linked) | PublicationStore(_, linked) => clone(linked.pin),
+        Watching(..) | NoStore => compiler_pin(),
+    }
+}
+
+/// Refuses a cache whose records under this forced build ID another compiler wrote.
+pub fn claim_forced(cache: WatchCheckCache) -> Result[(), String] waits {
+    let (store, linked) = match view cache {
+        DefaultStore(store, linked) | PublicationStore(store, linked) => (store, linked),
+        Watching(..) | NoStore => return Ok(()),
+    }
+    if !linked.forced
+        || self_host.claim_name(store, "forced-\(std.hex.encode(linked.pin))", compiler_pin())? {
+        return Ok(())
+    }
+    Error(
+        "HIRSEL_FORCE_BUILD_ID: another compiler built with this ID in \(store.display)\(store.cache_rel); use an empty cache or another ID",
+    )
+}
+
+fn revision_key(
+    pin: Bytes,
+    plan: compiler_flags_core.NativePlan,
+    store: self_host.BuildCache,
+    member: String,
+    input: check.MemberInput,
+    shell: ShellInput,
+) -> Option[(Bytes, Bytes)] waits {
+    let Ok(take file) = host.open(store.workspace, clone(store.key_rel), Read) else {
+        return None
+    }
+    let mut f = take file
+    let meta = generation_platform.file(mut f)
+    let mut key_bytes: Bytes = list.with_capacity(33)
+    let read = host.read(mut f, mut key_bytes)
+    let _ = host.close(take f)
+    let Ok(info) = meta else {
+        return None
+    }
+    if result.is_err(read)
+        || key_bytes != store.master
+        || !info.effective_owner
+        || info.links != 1
+        || info.mode & 511u32 != 384u32 {
+        return None
+    }
+    let Ok((dev, ino)) = stat_dir(store.workspace, ".") else {
+        return None
+    }
+    let scope = standalone.sha256_bytes(
+        if plan.release {
+            b"hirsel.build.release.v2"
+        } else {
+            b"hirsel.build.revision.v3"
+        },
+    )
+    let mut key = clone(scope)
+    list.append(mut key, build_pins(pin, plan, shell))
+    list.put_word_le(mut key, dev)
+    list.put_word_le(mut key, ino)
+    let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
+    if let Error(
+        _,
+    ) = std.codec.encode(
+        codec,
+        mut key,
+        (clone(member), clone(input.module), clone(input.function)),
+    ) {
+        return None
+    }
+    Some((take scope, standalone.sha256_bytes(key)))
+}
+
 // Every input besides the source that a build's native members depend on.
-fn build_pins(plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
-    let mut pins = compiler_pin()
+fn build_pins(pin: Bytes, plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
+    let mut pins = clone(pin)
     list.append(mut pins, launcher_shell_pin())
     list.append(mut pins, standard_pin())
     list.append(mut pins, shell.descriptor)
@@ -366,7 +475,7 @@ fn remote_program(
     if !list.is_empty(input.foreign) {
         return None
     }
-    let mut pins = build_pins(plan, shell)
+    let mut pins = build_pins(compiler_pin(), plan, shell)
     list.push(
         mut pins,
         if plan.release {

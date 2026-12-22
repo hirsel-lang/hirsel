@@ -1420,7 +1420,24 @@ prints `count NAME N` lines: the `reachable` bodies linked, the checked `definit
 how many were `rechecked`, and the bodies `compiled` and `reused`. A build that restored its
 executable checked nothing, so it prints no `definitions` and its JSON value is null. JSON
 always carries these counts, as `result.reachable.bodies`, `result.checked_definitions`,
-`result.rechecked`, `result.native.compiled` and `result.native.reused`. With `--json`,
+`result.rechecked`, `result.native.compiled` and `result.native.reused`. With
+`--report-phases` one object, `result.counters`, has them all by their line's name:
+
+| Counter | Meaning |
+| --- | --- |
+| `reachable` | Source bodies linked. |
+| `definitions` | Checked definitions, or null for a restored executable. |
+| `rechecked` | Definitions this build checked rather than resumed. |
+| `compiled` | Functions this build compiled. |
+| `reused` | Functions whose code a cache supplied. |
+| `relinked` | Functions the link placed anew. A restored executable placed none. |
+| `std_prelowered` | `false` only when this build compiled every standard-library body it linked. A restored executable reports `true`. |
+
+A comment changes no function's code, so a build after one has `compiled` 0. The exception
+is a comment that moves an `assert` or another check to a new line. The function that prints
+that line number is compiled again.
+
+With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes", ...}`. For Linux targets each entry also has `names`,
 the values and addresses the compiled body gave the register allocator, and the code offsets
@@ -1954,6 +1971,13 @@ The compiler reads two settings from its environment before any command runs:
 Both counts are decimal without leading zeros. An empty, zero, malformed or out-of-range
 value fails every command with status 2 and one line on standard error that names the
 setting. The compiler does no work first.
+
+`hirsel build` also reads `HIRSEL_FORCE_BUILD_ID`, any non-empty text of at most 4,096 bytes.
+The build cache's keys then name that text instead of the running compiler, so two compilers
+that generate the same code write the same keys in the same cache directory. It never changes
+the executable. Such a build asks no remote cache. The cache records which compiler used each
+text, and a build by another one refuses with status 1 rather than read records it did not
+write; `hirsel cache clean` forgets them.
 
 If the compiler reaches its own limit during `test --workspace`, it exits 71
 and prints the workspace member and phase in progress to standard error, if

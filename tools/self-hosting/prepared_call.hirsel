@@ -9,6 +9,9 @@ pub type Counts {
     lowering_hits: (u64, u64),
     compiled: u64,
     reused: u64,
+    // Functions the link placed anew, and whether any standard-library body came compiled.
+    relinked: u64,
+    std_prelowered: bool,
     source_bytes: u64,
     root: String,
     reachable: Option[check.BuildReach],
@@ -520,6 +523,9 @@ type WatchRows = Map[(String, CheckPart), WatchRevision]
 pub type Remotes {
     release: Option[prepared_run.ReleaseLookup],
     depot: Option[self_host.Depot],
+    // The compiler identity the build cache's keys name.
+    pin: Bytes,
+    forced: bool,
 }
 
 pub fn remotes(
@@ -527,6 +533,11 @@ pub fn remotes(
     commands: List[table.Command],
     request: parse.Request,
 ) -> Result[Remotes, String] waits {
+    if commands[request.command].name == "build" {
+        if let Some(id) = prepared_run.environment(launcher, "HIRSEL_FORCE_BUILD_ID") {
+            return Ok(Remotes(release: None, depot: None, pin: forced_pin(id), forced: true))
+        }
+    }
     Ok(Remotes(
         release: prepared_run.release_lookup(launcher, commands, request),
         depot: if commands[request.command].name == "build"
@@ -535,6 +546,8 @@ pub fn remotes(
         } else {
             None
         },
+        pin: compiler_pin(),
+        forced: false,
     ))
 }
 
@@ -791,58 +804,6 @@ fn member_store(
     }
 }
 
-fn revision_key(
-    plan: compiler_flags_core.NativePlan,
-    store: self_host.BuildCache,
-    member: String,
-    input: check.MemberInput,
-    shell: ShellInput,
-) -> Option[(Bytes, Bytes)] waits {
-    let Ok(take file) = host.open(store.workspace, clone(store.key_rel), Read) else {
-        return None
-    }
-    let mut f = take file
-    let meta = generation_platform.file(mut f)
-    let mut key_bytes: Bytes = list.with_capacity(33)
-    let read = host.read(mut f, mut key_bytes)
-    let _ = host.close(take f)
-    let Ok(info) = meta else {
-        return None
-    }
-    if result.is_err(read)
-        || key_bytes != store.master
-        || !info.effective_owner
-        || info.links != 1
-        || info.mode & 511u32 != 384u32 {
-        return None
-    }
-    let Ok((dev, ino)) = stat_dir(store.workspace, ".") else {
-        return None
-    }
-    let scope = standalone.sha256_bytes(
-        if plan.release {
-            b"hirsel.build.release.v2"
-        } else {
-            b"hirsel.build.revision.v3"
-        },
-    )
-    let mut key = clone(scope)
-    list.append(mut key, build_pins(plan, shell))
-    list.put_word_le(mut key, dev)
-    list.put_word_le(mut key, ino)
-    let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
-    if let Error(
-        _,
-    ) = std.codec.encode(
-        codec,
-        mut key,
-        (clone(member), clone(input.module), clone(input.function)),
-    ) {
-        return None
-    }
-    Some((take scope, standalone.sha256_bytes(key)))
-}
-
 fn module_counts(m: source.syntax.Module, units: List[source.syntax.Unit], root: String) -> Counts {
     let mut c = unit_counts(units, root)
     c.checked_definitions = check.definition_count(m, c.files)
@@ -904,10 +865,11 @@ fn compile_input(
         None => (false, false, false),
     }
     input.prof_markers = prof_markers
+    let pin = cache_pin(cache)
     let revision = if let Some(store) = view storage {
         if let Some(image) = view shell {
             if let Some(plan) = view native_plan {
-                revision_key(plan, store, member, input, image)
+                revision_key(pin, plan, store, member, input, image)
             } else {
                 None
             }
@@ -1065,6 +1027,7 @@ fn compile_input(
                 }
                 if let Some(take art) = take restored {
                     let mut counts = unit_counts(input.units, root_hex)
+                    counts.std_prelowered = true
                     let (_, take digest, take reach, _, take binary) = take art
                     counts
                         .native_artifact = Some(compiler_flags_core.NativeArtifact(
@@ -1139,10 +1102,9 @@ fn compile_input(
         Some(CheckedRevision(take previous, take resident)) => (take previous, Some(take resident)),
         Some(RejectedRevision) | None => (check.source_reads(watching), None),
     }
-    let parse_key = compiler_pin()
     let mut next_reads = if !watching {
         if let Some(store) = view storage {
-            check.source_reads_cached(false, prepared_run.load_parse_cache(store, parse_key))
+            check.source_reads_cached(false, prepared_run.load_parse_cache(store, pin))
         } else {
             check.source_reads(false)
         }
@@ -1333,7 +1295,7 @@ fn compile_input(
     let mut save_at = native.clock_ns()
     if let Some(take pc) = take saved_parse_cache {
         if let Some(store) = view storage {
-            prepared_run.save_parse_cache(store, parse_key, take pc)
+            prepared_run.save_parse_cache(store, pin, take pc)
         }
     }
     native.lap(mut save_at, mut facts_ns)
@@ -1597,6 +1559,8 @@ fn compile_input(
             counts.lowering_hits = (code.inputs.replayed, lower.probe_work(code.inputs.probes).1)
             counts.reused = code.inputs.reused
             counts.compiled = list.len(code.inputs.rows) - counts.reused
+            counts.relinked = code.work.rewritten
+            counts.std_prelowered = native.standard_served(code, req.module, checked)
             let mut published: Option[Bytes] = None
             if let PublicationStore(store, _) = view cache {
                 if let Some(link) = native.checked_link(code) {
