@@ -47,6 +47,7 @@ upstream license texts under the bundle's `notices/` directory; see
 | Zig standard library | Binary32 and binary64 neighbor and ilogb inputs and integer gcd/lcm inputs. Zig contributors. | `core/std/tests/vectors/float/scalar.txt`, `core/std/tests/vectors/int/number_theory.txt` | ziglang/zig `eb23216dd90ef2e031498c65824858720f78082c` | MIT, `core/std/tests/vectors/float/LICENSE-zig` |
 | Rust compiler-builtins | Binary32 exp and asinh regression inputs and binary32/binary64 tanh regressions from `libm-test/src/generate/case_list.rs`. | `core/std/tests/vectors/float/transcendental_upstream.txt` | rust-lang/compiler-builtins `dd361f6d6de551a4f41db023fbc19ac7419e272a` | MIT, `core/std/tests/vectors/float/LICENSE-compiler-builtins` |
 | Zig standard library | Scalar expm1, log1p, pow and hyperbolic test inputs. Zig contributors. | `core/std/tests/vectors/float/transcendental_upstream.txt` | ziglang/zig `eb23216dd90ef2e031498c65824858720f78082c` | MIT, `core/std/tests/vectors/float/LICENSE-zig` |
+| BoringSSL, through ring | Bitsliced AES batches, key schedule and S-box circuit from `crypto/fipsmodule/aes/aes_nohw.c` and carry-less GHASH multiplication from `crypto/fipsmodule/modes/gcm_nohw.c`. Copyright (c) 2019, Google Inc. | `compiler/hirsel-compiler/compute_runtime_packet.hirsel` | ring 0.17.14 | ISC |
 
 Where an upstream offers MIT or Apache-2.0, the MIT option is used.
 
@@ -465,3 +466,21 @@ LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
 ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+## ISC License (BoringSSL)
+
+```text
+Copyright (c) 2019, Google Inc.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```

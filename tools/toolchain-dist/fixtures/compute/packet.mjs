@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {webcrypto as crypto} from 'node:crypto';
+import {createCipheriv, createHmac, webcrypto as crypto} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {load} from './packet-sdk/index.js';
 const wasm = await readFile(new URL('./packet-sdk/compute.wasm', import.meta.url));
@@ -56,8 +56,8 @@ const left = (await pending).value.value;
 assert.ok(lastPair.send.every(byte => byte === 0) && lastPair.receive.every(byte => byte === 0));
 const second = await reserve(issuer(s2c, c2s));
 const right = (await open(second)).value.value;
-const seal = machine => actions(machine.step).seal(1n, empty, limits).value;
-const receive = (machine, bytes) => actions(machine.view).receive(1n, bytes, empty, limits).value;
+const seal = (machine, seq = 1n, text = new TextEncoder().encode('netcode')) => actions(machine.step).seal(seq, text, empty, limits).value;
+const receive = (machine, bytes, seq = 1n) => actions(machine.view).receive(seq, bytes, empty, limits).value;
 const leftWire = seal(left), rightWire = seal(right);
 assert.equal(Buffer.from(leftWire).toString('hex'), '453412010000003b984a7cc2064cca20c2275af14959796dcb33459b3cde');
 assert.equal(Buffer.from(rightWire).toString('hex'), '4534120100000087c1460314b760869b70a1f6cbe13b025a7006470e82d1');
@@ -67,6 +67,21 @@ assert.deepEqual(receive(left, changed), empty);
 assert.deepEqual(receive(left, leftWire), empty);
 assert.deepEqual(receive(left, rightWire), new TextEncoder().encode('netcode'));
 assert.deepEqual(receive(right, leftWire), new TextEncoder().encode('netcode'));
+// Every length around the cipher's four-block batches agrees with another implementation.
+const derive = (name, length) => createHmac('sha256', c2s)
+    .update(Buffer.from([0, length, 6 + name.length, ...Buffer.from(`tls13 ${name}`), 0, 1])).digest().subarray(0, length);
+const key = derive('key', 16);
+for (let length = 0; length <= 140; length++) {
+    const text = Uint8Array.from({length}, (_, i) => i * 7 + length), seq = BigInt(length) * 0x1_0000_0001n + 2n;
+    const iv = Buffer.from(derive('iv', 12));
+    iv.writeBigUInt64BE(iv.readBigUInt64BE(4) ^ seq, 4);
+    const cipher = createCipheriv('aes-128-gcm', key, iv).setAAD(leftWire.subarray(0, 7));
+    const wire = new Uint8Array([...leftWire.subarray(0, 7), ...cipher.update(text), ...cipher.final(), ...cipher.getAuthTag()]);
+    assert.deepEqual(seal(left, seq, text), wire);
+    assert.deepEqual(receive(right, wire, seq), text);
+    wire[7 + length] ^= 1;
+    assert.deepEqual(receive(right, wire, seq), empty);
+}
 first.close();
 right.close();
 assert.equal(left.held, 0n);
