@@ -203,5 +203,5 @@ git grep -nE 'hirsel[-_](cli[-_]launcher|pack|cli[-_]args|cli[-_]output|launch|h
 | `launcher/supervision` | — | `pack_slots` `packed_replacement` `places_input` `stderr` | `control` `custody` `dev` `front` `front/inventory` `front/relay` `front/service` `handover` `listening` `packed` `pending` `places` `start` `start/ownership` `tail` |
 | `launcher/up` | — | `ready` | `reconcile` `runner` `runner/revision` |
 | `operator` | — | `wire` | — |
-| `operator_cli` | `plan_render` | `bounds` `class_history` `config` `config/lower` `execution` `helper_output` `operators` `pairing` `transport` `transport/tls` | `bucket` `context` `control_bucket` `pairing/invitation` `pitr` `pitr_decision` `receipt` `store_desk` `store_export` `store_horizon` `store_process` `store_served` `wait` |
+| `operator_cli` | `plan_render` | `bounds` `config` `config/lower` `execution` `helper_output` `operators` `pairing` `transport` `transport/tls` | `bucket` `context` `control_bucket` `pairing/invitation` `pitr` `pitr_decision` `receipt` `store_desk` `store_export` `store_horizon` `store_process` `store_served` `wait` |
 | `native_kit` | — | — | `installed` |
