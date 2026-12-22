@@ -35,8 +35,8 @@ from `ReadOnlyDirView("path")` in its manifest or `--grant ReadOnlyDirView=path`
 read-only and holds `host.ReadLinkData` and `host.ClassifyExecutable`. A manifest
 `DirView(path: "out", read_only: false, rights: [CreateExecutable, CreateLink])` grants a
 writable view with the listed rights. No command-line grant carries a create right.
-Ordinary and served roots start with no extra rights. Descending preserves the
-effective rights. `host.read_only(d)` removes both create rights.
+An ordinary granted root starts with only `host.DiscoverCwd`, and a served root with none. Descending preserves the
+effective rights. `host.read_only(d)` removes both create rights and `host.DiscoverCwd`.
 `dir.restrict(d, rights)` returns a fresh view of the same directory. It gives
 `Denied` for repeated choices or a request that exceeds the parent. Two views of
 one directory keep separate rights, even across a rename.
@@ -48,6 +48,7 @@ one directory keep separate rights, even across a rename.
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
+| `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
 Each name is one `Component`. Both creates are exclusive and give `Exists` for
 any occupied name. For `create_executable`, a `WriteError` with `written == 1`
@@ -58,6 +59,12 @@ A target may contain non-UTF-8 bytes, start with a slash, point upward or name a
 missing object. An empty target, a NUL or a length above the platform limit
 (4095 bytes on Linux, 1023 on Darwin) gives `Denied` before creation. The host
 never follows the target. No right authorizes starting a program.
+
+`dir.cwd_relative` keeps every name's bytes, so a name need not be UTF-8. It gives
+`Denied` when the working directory is outside `d`. To find it anywhere, a command-line
+program declares `Dir("/")`, which grants the whole filesystem and is
+[marked in its policy](../../../docs/spec/cli.md#embedded-policy). The call needs the
+launcher's registry, so a build refuses it beside an `Exec` or `InstalledDir` grant.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin

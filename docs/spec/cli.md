@@ -1156,6 +1156,7 @@ build puts in `native.policy`:
 | `target` | `linux-x86_64`, `linux-arm64` or `darwin-arm64`. |
 | `entry` | The definition path of the entry. |
 | `process_mode` | `none`, `fixed_profiles` or `host_commands`. |
+| `filesystem_root` | Whether a `Dir`, `ReadOnlyDir` or `DirView` grant has an absolute path whose text resolves to `/`. |
 | `child_authority` | What the mode lets a child do: `none`, `named_profiles`, or `os_user` for the whole authority of the user who runs the program. |
 | `grants` | One row for each grant, with its `origin`, `name` and `scope`, in the record's order. `origin` is `root` for a grant the application's manifest declares and `build` for one a `--grant` gives. |
 

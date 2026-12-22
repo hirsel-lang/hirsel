@@ -145,15 +145,25 @@ launch transport that cannot carry the view.
 
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
-`ClassifyExecutable`, `CreateExecutable` and `CreateLink`. An unknown or repeated
+`ClassifyExecutable`, `CreateExecutable`, `CreateLink` and `DiscoverCwd`. An unknown or repeated
 choice fails checking. A read-only view rejects either create right. No
 command-line grant carries a create right. The refusals of `ReadOnlyDirView` apply
 to every view.
 
 Each view binds one directory parameter by position. It may share its path with
 another view or with one plain directory grant, and each parameter keeps its own
-access and rights. Two plain grants of one path fail checking. Other directory
-grants have no extra rights. No directory right allows starting a process.
+access and rights. Two plain grants of one path fail checking.
+
+A plain `Dir` grant holds `DiscoverCwd` and no other extra right. With it,
+`dir.cwd_relative` reports where the program's working directory lies below the
+directory, and answers `Denied` when it lies outside. `host.read_only` removes the
+right. A read-only grant holds it only when a `DirView` lists it. A program whose
+entry takes a `Dir` and reaches `dir.cwd_relative` uses the launcher's registry, so
+the refusals of `ReadOnlyDirView` beside `Exec` and `InstalledDir` apply to it.
+A served directory and a directory in a test answer `Denied`.
+
+A `Dir("/")` grant covers the whole filesystem. No program has it by default. The
+build and `hirsel inspect --binary` [mark it](cli.md#embedded-policy). No directory right allows starting a process.
 Recording and replay cannot accept a directory view.
 
 Native launches resolve relative directory grants and Secret source files against the

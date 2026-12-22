@@ -28,7 +28,7 @@ dv_table:
 
 # Internal: resolve rdi = Dir word.
 # Returns CF=1 on failure. On CF=0:
-#   eax = fd (32-bit), r10 = eff_ro (0/1), r11 = eff_rights (0..15), r9 = generation.
+#   eax = fd (32-bit), r10 = eff_ro (0/1), r11 = eff_rights (0..31), r9 = generation.
 # Clobbers rax, rcx, r9, r10, r11.
 dv_resolve:
     mov rax, rdi
@@ -74,7 +74,7 @@ dv_resolve:
     stc
     ret
 
-# Internal: allocate entry (edi = fd, rsi = ro (0/1), rdx = rights (0..15), rcx = gen (0 => use id)).
+# Internal: allocate entry (edi = fd, rsi = ro (0/1), rdx = rights (0..31), rcx = gen (0 => use id)).
 # Returns CF=1 on full, CF=0 with rax = guest Dir word.
 # Clobbers rax, r8, r9, r10.
 dv_alloc:
@@ -178,7 +178,7 @@ dir_view_grant:
     mov r14, r8                  # out_word
     cmp r12, 1
     ja .Ldv_gr_denied
-    cmp r13, 16
+    cmp r13, 32
     jae .Ldv_gr_denied
     test r12, r12
     jz .Ldv_gr_path

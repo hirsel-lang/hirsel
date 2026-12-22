@@ -109,7 +109,8 @@ code. The wrapper returns the program's `Result[(), Exit]` unchanged.
 
 A `ReadOnlyDirView` or `DirView` grant sends every directory parameter through the launcher's
 registry. The launch block then holds one slot per directory, and each parameter row
-names its slot by position.
+names its slot by position. An entry that takes a `Dir` and reaches `host.cwd_relative` does
+the same.
 
 Standalone native objects without that grant have no run-local directory registry. They
 refuse emission of `host.restrict`, `host.open_regular`,
