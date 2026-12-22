@@ -35,6 +35,8 @@ extern fn hirsel_core_mlkem1024_encaps(ek: u64, m: u64, cipher: u64, key: u64) -
 extern fn hirsel_core_mlkem1024_decaps(dk: u64, cipher: u64, key: u64) -> u64 noalloc
 extern fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, align: u64, kind: u8) -> u64 noalloc
 extern fn hirsel_core_refund(payer: u64, n: u64) noalloc
+extern fn hirsel_core_frame_admit(ctx: u64, charge: u64, overflow: bool) -> Allocation noalloc
+extern fn hirsel_core_frame_refund(ctx: u64, n: u64) noalloc
 extern fn hirsel_core_channel_sender(p: u64) -> u64 noalloc
 extern fn hirsel_core_sender_drop(p: u64) noalloc
 extern fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc
