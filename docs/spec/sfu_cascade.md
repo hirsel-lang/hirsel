@@ -14,10 +14,12 @@ control and datagrams. Hirsel defines the room protocol carried over it.
 Participants can join the nearest SFU node. Each room forms a star with one
 home and any number of edges. An edge links only to the home for that room.
 The home relays media between edges, so a layer crosses at most two links.
-A node pair shares one QUIC connection across all its rooms. The home assigns
-a link-local room number to each attachment. The edge opens the room stream
-only after matching the home's reply to its attach request, using the number
-in that reply. A link never reuses a room number.
+A node pair shares one QUIC connection across all its rooms. The edge gives
+each attachment a link-local room number. It opens the room stream and sends
+the attach request under that number without waiting for the home, whose reply
+accepts or refuses the attachment. The node that dialed the link counts from 1
+and the node that accepted it from `0x80000001`, so rooms attached from both
+ends never share a number. A link never reuses a room number.
 
 The serving directory Place uses [FLT-5](fleet.md#flt-5-dedicated-directoryk-places-archetype-b)
 for linearizable claims and renewals. Its room key includes the bound directory
