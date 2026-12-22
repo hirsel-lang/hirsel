@@ -871,7 +871,7 @@ nine zero bytes.
 
 | Opcode | Request | Right | Fields |
 | --- | --- | --- | --- |
-| 1 | ensure | 1 | key, u8 room, seed, 16-byte operation |
+| 1 | ensure | 1 | key, u8 room, seed, 16-byte operation, template |
 | 2 | remove | 4 | key, birth, 16-byte operation |
 | 3 | list | 2 | u8 0 or u8 1 and the key to start after, u64 limit |
 | 5, 14 | publish, assets | 8 | body |
@@ -886,7 +886,9 @@ nine zero bytes.
 
 Right 2048 opens links and 4096 makes a Ref. Keys, seeds and bodies are
 length-prefixed. Births and operations are not. Bodies need a handle with
-no prefix. Denied requests return tag 4 unsent. When the stream breaks
+no prefix. A template is u8 0, or u8 1 and a 32-byte hash as a field. It
+also ends an inspect answer and each row of a list answer. Denied requests
+return tag 4 unsent. When the stream breaks
 before the answer, reads return 5, opcodes 5 to 8 return 25 and the rest
 return 24.
 

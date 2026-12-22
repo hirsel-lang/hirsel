@@ -67,6 +67,11 @@ static Word field(unsigned char *dst, const void *p, Word n) {
     return n + 8;
 }
 
+static Word template(unsigned char *dst, bool some) {
+    dst[0] = some;
+    return some ? 1 + field(dst + 1, "0123456789abcdef0123456789abcdef", 32) : 1;
+}
+
 static Places *restricted(Word ctx, Places *parent, Word mask) {
     Outcome r = hirsel_core_host_io(ctx, 231, (Word)parent, mask, 1, 7);
     assert(!r.status && !r.error && r.value);
@@ -147,7 +152,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     // Each operation needs its own right. The holder of only that right is
     // served and the holder of every other right is refused unsent.
     static const char place[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    static const struct { int op; Word right; } rows[] = {{1,1},{3,2},{15,2},{2,4},{6,16},{17,128}};
+    static const struct { int op; Word right; } rows[] = {{1,1},{1,1},{3,2},{15,2},{2,4},{6,16},{17,128}};
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; ++i) {
         unsigned char req[160] = {rows[i].op, 7};
         Word n = 9;
@@ -159,6 +164,7 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
             else { memcpy(req + n, place, 41); n += 41; }
             if (rows[i].op != 15) n += 16;
             if (rows[i].op == 6) n += field(req + n, "", 0);
+            if (rows[i].op == 1) n += template(req + n, i);
         }
         assert(manage(ctx, restricted(ctx, root, 8191 & ~rows[i].right), req, n, &output) == 4);
         assert(manage(ctx, restricted(ctx, root, rows[i].right), req, n - 1, &output) == 4);
@@ -174,16 +180,31 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
         }
     }
 
-    unsigned char ensure[45] = {1, 7};
+    // Offsets are from the template: its flag, its length and its hash.
+    unsigned char bad[88] = {1, 7};
+    field(bad + 9, "a\0b", 3);
+    for (unsigned i = 0; i < 5; ++i) {
+        Word n = 45 + template(bad + 45, i != 4);
+        if (i == 0) bad[45] = 2;
+        if (i == 1) word(bad + 46, 31), --n;
+        if (i == 2) word(bad + 46, 33), ++n;
+        if (i == 3) word(bad + 46, UINT64_MAX);
+        if (i == 4) ++n;
+        assert(manage(ctx, root, bad, n, &output) == 4);
+    }
+    assert(manage(ctx, root, bad, 45, &output) == 4);
+    silent();
+
+    unsigned char ensure[46] = {1, 7};
     field(ensure + 9, "a\0x", 3);
     assert(manage(ctx, a, ensure, sizeof ensure, &output) == 4);
     silent();
     ensure[19] = 'b';
     answer("\004", 1);
     assert(manage(ctx, empty, ensure, sizeof ensure, &output) == 4 && !output.len);
-    request(frame, 98);
-    unsigned char *tail = frame + 45;
-    assert(!memcmp(frame, ensure, 45) && !get(tail) && get(tail + 8) == 3);
+    request(frame, 99);
+    unsigned char *tail = frame + 46;
+    assert(!memcmp(frame, ensure, 46) && !get(tail) && get(tail + 8) == 3);
     assert(get(tail + 16) == 3 && !memcmp(tail + 24, "a\0b", 3));
     assert(get(tail + 27) == 1 && tail[35] == 'a' && !get(tail + 36) && !get(tail + 44) && !tail[52]);
     stage[0] = 5;
@@ -195,12 +216,55 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
 
 static uint8_t lost(Word ctx, Word cfg, Word out) {
     (void)out;
-    unsigned char ensure[45] = {1, 7}, response[8], frame[80];
+    unsigned char ensure[46] = {1, 7}, response[8], frame[80];
     field(ensure + 9, "a\0b", 3);
     Bytes output = {response, 0, sizeof response};
     assert(!shutdown(channel[1], SHUT_WR));
     assert(manage(ctx, (void *)hirsel_core_entry_grant(cfg, 17, 0), ensure, sizeof ensure, &output) == 24);
-    request(frame, 70);
+    request(frame, 71);
+    return 0;
+}
+
+// A reply ends in its template. A malformed one breaks the link.
+static struct { unsigned char op, some, damage; } reply;
+
+static uint8_t replies(Word ctx, Word cfg, Word out) {
+    (void)out;
+    unsigned char ask[20] = {reply.op, 7}, body[256] = {0}, response[256], frame[64];
+    Bytes output = {response, 0, sizeof response};
+    Word n = 1, sent = reply.op == 3 ? 18 : 20, last;
+    if (reply.op == 15) {
+        field(ask + 9, "a\0b", 3);
+        n += field(body + n, "place", 5);
+        word(body + n, 9);
+        n += 8;
+        last = n;
+        n += template(body + n, reply.some);
+    } else {
+        word(body + n, 2);
+        n += 8;
+        for (int row = 0; row < 2; ++row) {
+            n += field(body + n, "a\0b", 3);
+            n += field(body + n, "place", 5);
+            n += field(body + n, "", 0);
+            last = n;
+            n += template(body + n, row ? reply.some : !reply.some);
+        }
+    }
+    switch (reply.damage) {
+    case 1: n = last; break;
+    case 2: body[last] = 2; break;
+    case 3: ++n; break;
+    case 4: --n; break;
+    case 5: word(body + last + 1, 31); --n; break;
+    case 6: word(body + last + 1, UINT64_MAX); break;
+    }
+    Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
+    answer(body, n);
+    Word tag = manage(ctx, root, ask, sent, &output);
+    request(frame, sent + 25);
+    if (reply.damage) assert(tag == 5 && !output.len && manage(ctx, root, ask, sent, &output) == 5);
+    else assert(!tag && output.len == n - 1 && !memcmp(response, body + 1, n - 1));
     return 0;
 }
 
@@ -285,6 +349,18 @@ int main(void) {
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(hirsel_core_os_run(input, 0, lost) == (retired ? 103 : 0));
+        assert(!close(channel[1]));
+    }
+    params[1] = 0;
+    for (unsigned i = 0; i < 28; ++i) {
+        reply.op = i & 1 ? 15 : 3;
+        reply.some = i >> 1 & 1;
+        reply.damage = i >> 2;
+        if (!reply.some && reply.damage > 4) continue;
+        assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
+        snprintf(fd, sizeof fd, "%d:7", channel[0]);
+        assert(!setenv("HIRSEL_PLACES", fd, 1));
+        assert(!hirsel_core_os_run(input, 0, replies));
         assert(!close(channel[1]));
     }
     // The largest generation is accepted. Anything malformed takes the descriptor and refuses.
