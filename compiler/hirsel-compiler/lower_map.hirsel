@@ -153,6 +153,105 @@ fn sip_length(mut l: Lower, length: ir.ValueId) -> ir.ValueId {
     binary_op(mut l, ir.Shl, types.U64, length, shift)
 }
 
+fn load_lane(mut l: Lower, data: ir.ValueId, at: ir.ValueId, width: u8) -> ir.ValueId {
+    let ptr = wrap(mut l, ir.Add, data, at)
+    let a = address(mut l, ir.ValueBase(ptr), [ir.Lane(offset: 0, width: width, signed: false)])
+    load(mut l, a)
+}
+
+// The first `n` bytes at `data`, 1 <= n < 8, as one zero-extended LE word:
+// overlapping loads that stay inside the `n` bytes.
+fn short_word(mut l: Lower, data: ir.ValueId, n: ir.ValueId) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let unit = constant(mut l, 1)
+    let four = constant(mut l, 4)
+    let eight = constant(mut l, 8)
+    let join = block(mut l, 1)
+    let half = block(mut l, 0)
+    let few = block(mut l, 0)
+    let wide = compare(mut l, ir.Ge, types.U64, n, four)
+    branch(mut l, wide, half, few)
+    l.cur = Some(half)
+    let low = load_lane(mut l, data, zero, 4)
+    let from = wrap(mut l, ir.Sub, n, four)
+    let high = load_lane(mut l, data, from, 4)
+    let up = wrap(mut l, ir.Mul, from, eight)
+    let moved = binary_op(mut l, ir.Shl, types.U64, high, up)
+    let both = wrap(mut l, ir.BitOr, low, moved)
+    jump1(mut l, join, both)
+    l.cur = Some(few)
+    let mut word = load_lane(mut l, data, zero, 1)
+    let middle = binary_op(mut l, ir.Shr, types.U64, n, unit)
+    let last = wrap(mut l, ir.Sub, n, unit)
+    for at in [middle, last] {
+        let byte = load_lane(mut l, data, at, 1)
+        let bits = wrap(mut l, ir.Mul, at, eight)
+        let part = binary_op(mut l, ir.Shl, types.U64, byte, bits)
+        word = wrap(mut l, ir.BitOr, word, part)
+    }
+    jump1(mut l, join, word)
+    l.cur = Some(join)
+    params_of(l, join)[0]
+}
+
+// Compresses the length of the text at `key`, then its bytes as LE words, the
+// last zero-padded. Returns the bytes compressed.
+fn text_words(mut l: Lower, mut s: Sip, key: ir.ValueId) -> ir.ValueId {
+    let zero = constant(mut l, 0)
+    let eight = constant(mut l, 8)
+    let data = read_word(mut l, key, 0)
+    let len = read_word(mut l, key, 1)
+    compress_word(mut l, mut s, len)
+    let head = block(mut l, 5)
+    let body = block(mut l, 0)
+    let rest = block(mut l, 0)
+    let tail = block(mut l, 0)
+    let long = block(mut l, 0)
+    let short = block(mut l, 0)
+    let pack = block(mut l, 1)
+    let done = block(mut l, 5)
+    jump(mut l, head, [zero, s.a, s.b, s.c, s.d])
+    l.cur = Some(head)
+    let p = params_of(l, head)
+    s = Sip(a: p[1], b: p[2], c: p[3], d: p[4])
+    let left = wrap(mut l, ir.Sub, len, p[0])
+    let next = wrap(mut l, ir.Add, p[0], eight)
+    let more = compare(mut l, ir.Ge, types.U64, left, eight)
+    branch(mut l, more, body, rest)
+    l.cur = Some(body)
+    let full = load_lane(mut l, data, p[0], 8)
+    let mut step = s
+    compress_word(mut l, mut step, full)
+    jump(mut l, head, [next, step.a, step.b, step.c, step.d])
+    l.cur = Some(rest)
+    let empty = compare(mut l, ir.Eq, types.U64, left, zero)
+    let ends = edge(mut l, done, [next, s.a, s.b, s.c, s.d])
+    let goes = edge(mut l, tail, ir.empty_list())
+    close(mut l, ir.Branch(condition: empty, yes: ends, no: goes))
+    l.cur = Some(tail)
+    let wide = compare(mut l, ir.Ge, types.U64, len, eight)
+    branch(mut l, wide, long, short)
+    l.cur = Some(long)
+    let from = wrap(mut l, ir.Sub, len, eight)
+    let last = load_lane(mut l, data, from, 8)
+    let gap = wrap(mut l, ir.Sub, eight, left)
+    let bits = wrap(mut l, ir.Mul, gap, eight)
+    let kept = binary_op(mut l, ir.Shr, types.U64, last, bits)
+    jump1(mut l, pack, kept)
+    l.cur = Some(short)
+    let word = short_word(mut l, data, left)
+    jump1(mut l, pack, word)
+    l.cur = Some(pack)
+    let padded = params_of(l, pack)[0]
+    compress_word(mut l, mut s, padded)
+    let end = wrap(mut l, ir.Add, next, eight)
+    jump(mut l, done, [end, s.a, s.b, s.c, s.d])
+    l.cur = Some(done)
+    let q = params_of(l, done)
+    s = Sip(a: q[1], b: q[2], c: q[3], d: q[4])
+    q[0]
+}
+
 fn map_hash_body(
     m: source.syntax.Module,
     c: check.Checked,
@@ -196,49 +295,7 @@ fn map_hash_body(
         d: sip_lane(mut l, k1, 0x7465646279746573),
     )
     let finish = if t == types.STRING {
-        let eight = constant(mut l, 8)
-        let key = v[0]
-        let data = read_word(mut l, key, 0)
-        let len = read_word(mut l, key, 1)
-        compress_word(mut l, mut s, len)
-        let zero = constant(mut l, 0)
-        let unit = constant(mut l, 1)
-        let head = block(mut l, 5)
-        let body = block(mut l, 0)
-        let done = block(mut l, 0)
-        jump(mut l, head, [zero, s.a, s.b, s.c, s.d])
-        l.cur = Some(head)
-        let p = params_of(l, head)
-        s = Sip(a: p[1], b: p[2], c: p[3], d: p[4])
-        let more = compare(mut l, ir.Lt, types.U64, p[0], len)
-        branch(mut l, more, body, done)
-        l.cur = Some(body)
-        let byte_loop = block(mut l, 2)
-        let read = block(mut l, 0)
-        let pack = block(mut l, 0)
-        jump2(mut l, byte_loop, zero, zero)
-        l.cur = Some(byte_loop)
-        let q = params_of(l, byte_loop)
-        let at = wrap(mut l, ir.Add, p[0], q[0])
-        let within = compare(mut l, ir.Lt, types.U64, at, len)
-        let room = compare(mut l, ir.Lt, types.U64, q[0], eight)
-        let both = wrap(mut l, ir.BitAnd, within, room)
-        branch(mut l, both, read, pack)
-        l.cur = Some(read)
-        let addr = address(mut l, ir.ValueBase(data), [ir.Byte(at)])
-        let byte = load(mut l, addr)
-        let shift = wrap(mut l, ir.Mul, q[0], eight)
-        let part = binary_op(mut l, ir.Shl, types.U64, byte, shift)
-        let word = wrap(mut l, ir.BitOr, q[1], part)
-        let next = wrap(mut l, ir.Add, q[0], unit)
-        jump2(mut l, byte_loop, next, word)
-        l.cur = Some(pack)
-        let mut step = s
-        compress_word(mut l, mut step, q[1])
-        let end = wrap(mut l, ir.Add, p[0], eight)
-        jump(mut l, head, [end, step.a, step.b, step.c, step.d])
-        l.cur = Some(done)
-        let length = wrap(mut l, ir.Add, p[0], eight)
+        let length = text_words(mut l, mut s, v[0])
         sip_length(mut l, length)
     } else if t == types.U64 {
         compress_word(mut l, mut s, v[0])
