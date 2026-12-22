@@ -21,7 +21,7 @@ printf 'exec_v1.Policy(profiles: [%s%s])\n' \
 "$h" run tools/tests/secrets-gate --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel,bash" --dir . --dir "$work/files" -- "$PWD/$work/files" \
   mac_sha1 mac_sha256 mac_sha384 mac_sha512 digest base64 argon2id agreement protocols library \
-  render redactor streams delivery grant grant_run grant_empty grant_verify manifest_unbound \
+  render redactor streams delivery grant grant_run grant_empty grant_verify record_refused manifest_unbound \
   runner_rights runner_edge runner_checkpoint runner_journal wrap_only sign_only ticket_only rules \
   redactor_type terminal control_dns
 ```
@@ -69,6 +69,7 @@ Nightly runs these:
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the secret's file stops the launch. |
 | `grant_empty` | An empty secret file refuses the start with exit 103 before `main` runs. The same program runs when the file has a value. |
 | `grant_verify` | A secret granted for `verify` checks a tag and cannot make one. |
+| `record_refused` | `hirsel run --record` with a `Secret` grant exits 75 before it reads the secret, enters `main` or touches the tape: a missing secret file gives the same refusal, and an existing tape keeps its bytes. `--set build.recording=true` exits 2 and builds nothing. A program built without recording makes no tape when `HIRSEL_RECORD` is set. |
 | `runner_rights` | `runner.secret_rights()`, `dns_right`, `dns_cred` and `bucket_cred` give a program exactly the keys and Creds its launcher passed, each for its own use. A repeated label, another policy, a wrong set or number, a short or truncated descriptor and one meant for another process refuse the start. |
 | `runner_edge` | A supervised TLS front serves a certificate whose key was wrapped under the launcher's KEK. Without the KEK, or with other bytes or another generation, it serves no certificate. |
 | `runner_checkpoint` | A Fleet bucket holder signs a cut with the launcher's checkpoint key for its own tenant only, and gets separate writer and reader Creds. Another public key, a missing tenant and one Cred used twice refuse the start. |
@@ -97,7 +98,7 @@ These have no positive check, because the installed command cannot do them at al
 | held | reason |
 |---|---|
 | `protected.qualified` | The runtime refuses every protected call. `library` checks only that a program cannot make one itself. |
-| a recorded run holding secrets | `hirsel run --record` is unavailable, so nothing shows yet that a recording omits them. |
+| recording and replaying a run that holds secrets | Direct has no recording runtime, so this stays held until recording is enabled and passes its full synthetic record and replay checks. `record_refused` proves only the refusal. A tape would leave out the bytes a `Secret` grant supplies, but it keeps received plaintext and is always [credential-bearing](../../../docs/recording.md#credentials). |
 | sealing a TLS ticket | It needs a PSK made by a TLS handshake. `protocols` and `ticket_only` check only that other keys are refused. |
 | reading an App's bindings through a login context | `hirsel login --local` is not served, so `app_manifest` names the state itself. |
 | a seat's fork links (`runner.fork_place_client`, `runner.fork_code_client`) | Only a Fleet host passes them, and this gate starts none. The `cred` case of the Direct shells checks the rights. |
