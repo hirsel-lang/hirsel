@@ -1237,6 +1237,30 @@ preview includes the target, engines, profile, explicit grants, lock mode,
 paths and launch settings selected by the command line and user configuration.
 Settings determined by the package or the selected entry are resolved when the
 command runs. `--json` puts the same settings in the CLI envelope's `result`.
+
+`grants` lists the command line's grants in the order given, one object each. The
+command's own decoder reads them, so a grant that `build`, `run` or `test` would refuse
+is refused here with the same message. An object starts with `kind`, and these kinds add
+fields:
+
+| Kind | Fields |
+|---|---|
+| `Dir`, `InstalledDir`, `DirView` | `path`, `access` (`read_write` or `read_only`), and `rights` for a view |
+| `LaunchDir` | `parameter`, `access` |
+| `Net` | `rules`, one text per rule |
+| `Env` | `names` |
+| `Exec`, `InstalledExec` | `policy` (the file), `profiles`, `identity` (the digest of the selected profiles) |
+| `LaunchExec` | `profiles`, `identity` |
+| `Secret`, `Cred` | `parameter`, `source` (`file`, `sealed`, `env`, `sts` or `imds`), `policy` |
+| `Cores` | `count` |
+| `Foreign` | `interface` |
+| `UnixClient` | `path` |
+
+The source of a `Secret` or `Cred` is not opened, and its path, role or key name is not
+printed. An `Exec` policy file is read because its rules decide whether the grant is
+valid. `test` compares its approvals with what each test declares, so it reads no policy
+here and prints no `identity`.
+
 The native preview reports `result.native_build` in JSON. Compare its
 profile, engine, target, ABI, runtime policy, linker and tools
 with the build's `result.native.plan` ([native selection](programs.md#prog-10-code-addresses)).

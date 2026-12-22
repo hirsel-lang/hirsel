@@ -923,6 +923,166 @@ fn beneath_image(g: Grant) -> bool {
     }
 }
 
+/// One fact of a grant as a settings report shows it.
+pub type GrantFact = Text(String) | Names(List[String]) | Count(u64) | Sha256(Bytes)
+
+fn names_in(value: String, separator: u8) -> GrantFact {
+    let mut names: List[String] = ir.empty_list()
+    for part in parts(value, separator) {
+        ir.push(mut names, ir.dup(string.trim_ascii(part)))
+    }
+    Names(take names)
+}
+
+// Where the bytes come from stays out: a path, a role or a key name can itself be private.
+fn binding_facts(mut facts: List[(String, GrantFact)], kind: u32, value: String) {
+    let Some((name, spec)) = string.split_once(value, "=") else {
+        return
+    }
+    let Some((origin, policy)) = source_policy(kind, spec) else {
+        return
+    }
+    let scheme = match string.split_once(origin, ":") {
+        Some((head, _)) => ir.dup(head),
+        None => ir.dup(origin),
+    }
+    ir.push(mut facts, ("parameter", Text(ir.dup(name))))
+    ir.push(mut facts, ("source", Text(take scheme)))
+    ir.push(mut facts, ("policy", Text(ir.dup(policy))))
+}
+
+fn policy_facts(mut facts: List[(String, GrantFact)], value: String) {
+    let Some((path, names)) = string.rsplit_once(value, " ") else {
+        ir.push(mut facts, ("policy", Text(ir.dup(value))))
+        return
+    }
+    ir.push(mut facts, ("policy", Text(ir.dup(path))))
+    ir.push(mut facts, ("profiles", names_in(names, b',')))
+}
+
+fn directory_facts(mut facts: List[(String, GrantFact)], g: Grant) {
+    let access = if g.read_only {
+        "read_only"
+    } else {
+        "read_write"
+    }
+    if g.kind == LAUNCH_DIR {
+        ir.push(mut facts, ("parameter", Text(ir.dup(g.value))))
+        ir.push(mut facts, ("access", Text(access)))
+        return
+    }
+    let mut path = ir.dup(g.value)
+    let mut rights: Option[GrantFact] = None
+    if let Some(slot) = string.strip_prefix(g.value, "view:") && g.kind == VIEW_DIR {
+        if let Some((_, rest)) = string.split_once(slot, ":") {
+            if let Some((names, tail)) = string.split_once(rest, ":") {
+                path = ir.dup(tail)
+                rights = Some(names_in(names, b','))
+            }
+        }
+    }
+    ir.push(mut facts, ("path", Text(take path)))
+    ir.push(mut facts, ("access", Text(access)))
+    if let Some(take names) = take rights {
+        ir.push(mut facts, ("rights", take names))
+    }
+}
+
+/// What a grant allows, under the names the command line uses. Secret and Cred rows name
+/// their source's kind and never its location.
+pub fn grant_facts(g: Grant) -> List[(String, GrantFact)] {
+    let mut kind = "Dir"
+    for (
+        ty,
+        name,
+    ) in [
+        (types.STDIN, "Stdin"),
+        (types.STDOUT, "Stdout"),
+        (types.STDERR, "Stderr"),
+        (types.ARGS, "Args"),
+        (types.TASKS, "Tasks"),
+        (types.CLOCK, "Clock"),
+        (types.RANDOM, "Random"),
+        (types.PROCESS, "Process"),
+        (types.TELEMETRY, "Telemetry"),
+        (types.COMPILER, "Compiler"),
+        (types.CORES, "Cores"),
+        (types.NET, "Net"),
+        (types.ENV, "Env"),
+        (types.EXEC, "Exec"),
+        (types.CRED, "Cred"),
+        (types.SECRET_BYTES_GRANT, "Secret"),
+        (types.UNIX_CLIENT, "UnixClient"),
+        (VIEW_DIR, "DirView"),
+        (LAUNCH_DIR, "LaunchDir"),
+        (LAUNCH_EXEC, "LaunchExec"),
+    ] {
+        if ty == g.kind {
+            kind = ir.dup(name)
+        }
+    }
+    if g.installed || g.kind == types.EXEC && beneath_image(g) {
+        kind = ir.cat2("Installed", kind)
+    }
+    let mut facts: List[(String, GrantFact)] = ir.empty_list()
+    ir.push(mut facts, ("kind", Text(take kind)))
+    if parameter_kind(g.kind) == types.DIR {
+        directory_facts(mut facts, g)
+    } else if g.kind == types.SECRET_BYTES_GRANT || g.kind == types.CRED {
+        binding_facts(mut facts, g.kind, g.value)
+    } else if g.kind == types.NET {
+        ir.push(mut facts, ("rules", names_in(g.value, b';')))
+    } else if g.kind == types.ENV {
+        ir.push(mut facts, ("names", names_in(g.value, b',')))
+    } else if g.kind == types.UNIX_CLIENT {
+        ir.push(mut facts, ("path", Text(ir.dup(g.value))))
+    } else if g.kind == types.CORES {
+        if let Some(n) = core_count(g.value) {
+            ir.push(mut facts, ("count", Count(int.widen(n))))
+        }
+    } else if g.kind == types.EXEC {
+        policy_facts(mut facts, g.value)
+    } else if g.kind == LAUNCH_EXEC {
+        ir.push(mut facts, ("profiles", names_in(g.value, b',')))
+    }
+    if let Some(policy) = view g.policy {
+        ir.push(mut facts, ("identity", Sha256(ir.dup(policy.identity))))
+    }
+    facts
+}
+
+/// What a `test --grant` value approves. A test declares its own resources and an approval
+/// must match one, so no policy file is read here.
+pub fn approval_facts(given: String) -> List[(String, GrantFact)] {
+    let text = grant_text(given)
+    let mut facts: List[(String, GrantFact)] = ir.empty_list()
+    for (prefix, ty) in [("Secret:", types.SECRET_BYTES_GRANT), ("Cred:", types.CRED)] {
+        if let Some(binding) = string.strip_prefix(text, prefix) {
+            let kind = ir.slice_text(prefix, 0, string.byte_len(prefix) - 1)
+            ir.push(mut facts, ("kind", Text(ir.dup(kind))))
+            binding_facts(mut facts, ty, binding)
+            return facts
+        }
+    }
+    let Some((kind, value)) = string.split_once(text, "=") else {
+        ir.push(mut facts, ("kind", Text(take text)))
+        return facts
+    }
+    ir.push(mut facts, ("kind", Text(ir.dup(kind))))
+    if kind == "Net" {
+        ir.push(mut facts, ("rules", names_in(value, b';')))
+    } else if kind == "Exec" {
+        policy_facts(mut facts, value)
+    } else if kind == "Foreign" {
+        ir.push(mut facts, ("interface", Text(ir.dup(value))))
+    } else if kind == "Dir" {
+        ir.push(mut facts, ("path", Text(ir.dup(value))))
+    } else if let Some(n) = core_count(value) {
+        ir.push(mut facts, ("count", Count(int.widen(n))))
+    }
+    facts
+}
+
 // Keep the written approval and policy identity independent of installation
 // location. Only this run's private binding uses resolved startup paths.
 pub fn installed_run_grant(
