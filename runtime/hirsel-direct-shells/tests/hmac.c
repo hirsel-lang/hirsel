@@ -14,6 +14,8 @@ extern void hirsel_core_secret_drop(Word, Word);
 extern Outcome hirsel_core_secret_derive_hmac_sha256(Word, Word, Buffer *, Buffer *, Buffer *, Word);
 extern Outcome hirsel_core_secret_jws_hmac_sign(Word, Word, Buffer *, unsigned char *, Word, Word);
 extern Outcome hirsel_core_secret_jws_hmac_verify(Word, Word, Buffer *, Buffer *, Word, Word);
+extern Outcome hirsel_core_secret_hmac_sha512(Word, Word, Buffer *, unsigned char *, Word);
+extern Outcome hirsel_core_secret_verify_hmac_sha512(Word, Word, Buffer *, Buffer *, Word);
 extern Word *hirsel_core_causes_take(Word);
 extern void hirsel_core_causes_drop(Word *);
 
@@ -112,6 +114,30 @@ static void jws(Word ctx, Word alg, const char *hex) {
     hirsel_core_secret_drop(ctx, id);
 }
 
+// RFC 4231 sections 4.2 and 4.7: one key below and one above the JWS minimum.
+static void sha512(Word ctx, int byte, Word n, Buffer data, const char *hex) {
+    unsigned char bytes[131], expected[64], out[64], slot[64];
+    memset(bytes, byte, n);
+    Word id = ok(hirsel_core_secret_seal(ctx, &(Buffer){bytes, n, 0}, &mac, 0));
+    Word limited = ok(hirsel_core_secret_narrow(ctx, id, &verify, 0));
+    for (Word i = 0; i < 64; ++i) assert(sscanf(hex + 2*i, "%2hhx", expected + i) == 1);
+    ok(hirsel_core_secret_hmac_sha512(ctx, id, &data, out, 0));
+    ok(hirsel_core_secret_jws_hmac_sign(ctx, id, &data, slot, 6, 0));
+    assert(!memcmp(out, expected, 64) && !memcmp(slot, expected, 64));
+    Buffer tag = {out, 64, 0};
+    for (Word good = 2; good--;) {
+        assert(ok(hirsel_core_secret_verify_hmac_sha512(ctx, limited, &data, &tag, 0)) == good);
+        assert(ok(hirsel_core_secret_jws_hmac_verify(ctx, limited, &data, &tag, 6, 0)) == good);
+        out[63] ^= 1;
+    }
+    memset(slot, 0x55, 64);
+    refused(hirsel_core_secret_hmac_sha512(ctx, limited, &data, slot, 0), 1);
+    refused(hirsel_core_secret_jws_hmac_sign(ctx, limited, &data, slot, 6, 0), 1);
+    for (Word i = 0; i < 64; ++i) assert(slot[i] == 0x55);
+    hirsel_core_secret_drop(ctx, limited);
+    hirsel_core_secret_drop(ctx, id);
+}
+
 static void derive(Word ctx, Word parent, Word n, const char *hex) {
     unsigned char bytes[199], out[64];
     for (Word i = 0; i < n; ++i) bytes[i] = i;
@@ -135,6 +161,12 @@ static uint8_t exercise(Word ctx, Word cfg, Word result) {
                 "0887b269b6468569d455524e38497698");
     jws(ctx, 2, "6de45ce5771becd58c7faafe9ee2214f14e83b4815ff2699d223f6e144e4577f"
                 "d2fa0e8363e2dbcee4f8383e5bd115a5a7ed4e36b38aee935afd31604d6942b4");
+    sha512(ctx, 0x0b, 20, (Buffer)TEXT("Hi There"),
+        "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cde"
+        "daa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854");
+    sha512(ctx, 0xaa, 131, (Buffer)TEXT("Test Using Larger Than Block-Size Key - Hash Key First"),
+        "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f352"
+        "6b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598");
     Word parent = seal(ctx, 32, &kdf);
     refused(hirsel_core_secret_jws_hmac_verify(ctx, parent, &msg, &empty, 0, 0), 1);
     Buffer bad[] = {TEXT("wrap"), TEXT("nonce(aes256-gcm)"), TEXT("sign(p256)"),
@@ -160,5 +192,5 @@ static uint8_t exercise(Word ctx, Word cfg, Word result) {
 int main(void) {
     Word input[40] = {1048576};
     assert(!hirsel_core_os_run(input, 0, exercise));
-    puts("Chained HMAC derivation, JWS HS256/384/512, policy, key length and Bounds passed");
+    puts("Chained HMAC derivation, JWS HS256/384/512, plain HMAC-SHA512, policy, key length and Bounds passed");
 }

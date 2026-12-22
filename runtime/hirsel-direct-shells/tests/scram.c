@@ -138,10 +138,10 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Value v = {8,8,8,0};
     Spawn task = hirsel_core_spawn(ctx, 10, 65536, &port.written, server, (Layout){v,v}, 0);
     assert(task.task && !task.status);
-    Word good = seal(ctx, "pencil", "tls_send(alpha.test)");
+    Word good = seal(ctx, "pencil", "tls_send(alpha.test) mac");
     // Fullwidth p and l, with a soft hyphen mapped away.
     Word prepared = seal(ctx, "\xef\xbd\x90" "en\xc2\xad" "ci\xef\xbd\x8c", "tls_send(*.test)");
-    Word bad = seal(ctx, "pencil", "tls_send(beta.test)");
+    Word bad = seal(ctx, "pencil", "tls_send(beta.test) mac");
     for (int stream = 0; stream < 2; ++stream) {
         Word socket = ok(hirsel_core_host_connect(ctx, net, 0,0,0x7f000001,443,0,0,0,0));
         Buffer name = text("alpha.test"), empty = {0};

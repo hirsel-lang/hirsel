@@ -991,6 +991,15 @@ the matching signing permission (error 1 Denied), the PKCS#8 document
 in `value` and available bytes in `written`). A TLS-only grant cannot export
 a public key. Refusals and cancellation (status 1) leave the buffer unchanged.
 
+## Plain HMAC-SHA512
+
+`hirsel_core_secret_hmac_sha512(ctx, key, data*, out*, site)` and
+`hirsel_core_secret_verify_hmac_sha512(ctx, key, data*, tag*, site)` mark
+support without adding import slots. Programs call the existing
+`secret_jws_hmac_sign` and `secret_jws_hmac_verify` slots with algorithm 6.
+The rights, work and outcomes match HS512, but any key length is valid.
+Success writes 64 bytes. A shell without support raises Bounds.
+
 ## Credential fetch (TLS-7)
 
 Direct accepts one named `Cred:parameter=sealed:NAME kdf` grant. The
@@ -1009,6 +1018,19 @@ beside a live source or `imds_ttl_s` outside 1 through 21600 in
 given by name also needs the launcher's resolver channel. The request on fd 4
 is tag 2, u16 length 48, the 16-byte instance and the 32-byte source binding.
 The shell zeroes the token file, requests and replies before freeing them.
+
+A version-2 descriptor for the Fleet controller holds two Creds, then the
+endpoint, region, bucket and prefix as `u32` length and bytes. Version-1
+records may follow, in any order and once each, with set 3 and policy `text`:
+
+| Number | Text | Seat text index |
+|---:|---|---:|
+| 12 | Erase job, 1 to 2048 ASCII bytes | 4 |
+| 15 | Protected opener, exactly `1` | 5 |
+
+Op 243 mode 1 reads them through fields 35 (length) and 36 (byte). An absent
+text has length zero. Any other record refuses launch, including checkpoint
+identity (17 to 19), whose key right Direct does not accept.
 
 The global ELF function `hirsel_core_cred_fetch` marks support for op 223
 without adding an import slot. It takes the host C arguments

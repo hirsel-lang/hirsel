@@ -151,14 +151,14 @@ static void receive(Word ctx, Word r, char *msg) {
 
 static void send_secret(Word ctx, Word w) {
     Buffer wire = text("::||");
-    Word ids[] = {seal(ctx, text("a b"), "tls_send(alpha.test)"),
-                  seal(ctx, text("\\\n"), "tls_send(beta.test)")};
+    Word ids[] = {seal(ctx, text("a b"), "tls_send(alpha.test) mac kdf digest redact(64)"),
+                  seal(ctx, text("\\\n"), "tls_send(beta.test) mac")};
     Word groups[] = {0,2,2,4, 1,3,2,4, 2,0,0,0, 3,1,0,0, 4,4,0,2, 4,5,1,0};
     Buffer secrets = {ids,2,0}, marks = {groups,24,0};
     Outcome r = hirsel_core_host_send_secret(ctx,w,&wire,&secrets,&marks,0,0,0,0);
     assert(r.error == 1 && !r.written);
     hirsel_core_secret_drop(ctx, ids[1]);
-    ids[1] = seal(ctx, text("\\\n"), "tls_send(*.test)");
+    ids[1] = seal(ctx, text("\\\n"), "tls_send(*.test) tls_serve");
     r = hirsel_core_host_send_secret(ctx,w,&wire,&secrets,&marks,0,0,0,0);
     assert(!ok(r) && !r.written);
     hirsel_core_secret_drop(ctx, ids[0]);
@@ -342,7 +342,7 @@ static void client(Word ctx, uint16_t port, Word group) {
     Word socket = ok(hirsel_core_host_connect(ctx, 2, 0,0,0x7f000001, port, 0,0,0,0));
     Buffer name = text(scenario == NAME ? "wrong.test" : "Alpha.Test.");
     Buffer h2 = text("h2"), http = text("http/1.1"), *items[] = {&h2,&http}, list = {items, 2, 0};
-    Word key = seal(ctx, private_key, scenario == WRONG_SCOPE ? "mtls_client_id(beta.test)" : "mtls_client_id(alpha.test)");
+    Word key = seal(ctx, private_key, scenario == WRONG_SCOPE ? "mac mtls_client_id(beta.test)" : "mac mtls_client_id(alpha.test)");
     Word req[] = {rejoin(ctx, socket), (Word)&name, scenario < SIGNED || scenario == WRONG_SCOPE, (Word)&roots, (Word)&list, 0,0,0,
                   profile(scenario), 0,0,0,0,0, (Word)&chain, key};
     Outcome r = hirsel_core_host_io(ctx, 220, 2, req, scenario >= UNREQUESTED, 0);

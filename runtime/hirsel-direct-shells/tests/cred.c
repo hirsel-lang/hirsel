@@ -184,19 +184,23 @@ static Word seat(Word ctx, uint8_t mode) {
     return r.value;
 }
 
-static const char *coords[] = {"https://bucket.invalid", "auto", "example", "fleet/"};
+static const char *coords[] = {"https://bucket.invalid", "auto", "example", "fleet/", "6a6f62", "1"};
+static int texts;
 static uint8_t controller(Word ctx, Word cfg, Word out) {
     (void)out;
     Word control = hirsel_core_entry_grant(cfg, 14, 0), bucket = seat(ctx, 5);
     assert(control && bucket && control != bucket && seat(ctx, 4) == 2);
     assert(!hirsel_core_host_io(ctx, 242, 1, 0, 5, 0).value);
-    for (Word i = 0; i < 4; ++i) {
+    for (Word i = 0; i < (Word)texts; ++i) {
         size_t n = strlen(coords[i]);
         assert(hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value == n);
         for (size_t j = 0; j <= n; ++j)
             assert(hirsel_core_host_io(ctx, 243, 36, i << 32 | j, 1, 0).value == (Word)coords[i][j]);
     }
-    assert(!hirsel_core_host_io(ctx, 243, 35, 4, 1, 0).value);
+    for (Word i = texts; i < 9; ++i) {
+        assert(!hirsel_core_host_io(ctx, 243, 35, i, 1, 0).value);
+        assert(!hirsel_core_host_io(ctx, 243, 36, i << 32, 1, 0).value);
+    }
     for (int i = 0; i < 2; ++i) {
         unsigned char a[16], b[16];
         Buffer id = {a, 0, 16}, token = {b, 0, 16};
@@ -209,6 +213,19 @@ static uint8_t controller(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+typedef struct { Word label; const char *policy, *text; Word claimed; } Record;
+static size_t append(unsigned char *wire, size_t at, Record r) {
+    uint16_t k = strlen(r.policy);
+    uint32_t n = r.claimed ? r.claimed : strlen(r.text);
+    Word label = 3UL << 32 | r.label;
+    memcpy(wire + at, &label, 8);
+    memcpy(wire + at + 8, &k, 2);
+    memcpy(wire + at + 10, r.policy, k);
+    memcpy(wire + at + 10 + k, &n, 4);
+    memcpy(wire + at + 14 + k, r.text, strlen(r.text));
+    return at + 14 + k + strlen(r.text);
+}
+
 static void fleet_rights(void) {
     Word params[][2] = {{1, 0}, {14, 0}}, net[11] = {0};
     Word names[] = {(Word)"net", 3, (Word)"credential", 10};
@@ -216,8 +233,25 @@ static void fleet_rights(void) {
     Word input[40] = {1048576, [5]=2, [7]=(Word)params, [8]=2, [9]=(Word)net, [10]=1,
                       [25]=(Word)row, [26]=1};
     const char worker[] = "{\"AccessKeyId\":\"WK\",\"SecretAccessKey\":\"worker\",\"Token\":\"\",\"Expiration\":\"never\"}";
-    for (int test = 0; test < 7; ++test) {
-        unsigned char wire[1024] = {2};
+    static char job[2050];
+    memset(job, 'a', 2049);
+    const Record job_text = {12, "text", coords[4], 0}, opener = {15, "text", coords[5], 0};
+    const Record extra[][2] = {
+        {opener, job_text},
+        {job_text, job_text},
+        {opener, opener},
+        {{15, "text", "2", 0}},
+        {{12, "text", "", 0}},
+        {{12, "text", job, 0}},
+        {{12, "text", "\xff", 0}},
+        {{12, "wrap", "6a", 0}},
+        {{12, "text", "6a", 3}},
+        {{12, "text", "6a", UINT32_MAX}},
+        {{17, "text", "deployment", 0}, {18, "text", "tenant", 0}},
+        {{0, "text", "https://other.invalid", 0}},
+    };
+    for (int test = 0; test < 7 + (int)(sizeof extra / sizeof *extra); ++test) {
+        unsigned char wire[4096] = {2};
         size_t at = 1;
         for (Word i = 0; i < 2; ++i) {
             Word label = 5UL << 32 | (test == 1 ? 0 : i);
@@ -235,6 +269,9 @@ static void fleet_rights(void) {
             memcpy(wire + at + 4, coords[i], n);
             at += 4 + n;
         }
+        for (int i = 0; test >= 7 && i < 2 && extra[test - 7][i].text; ++i)
+            at = append(wire, at, extra[test - 7][i]);
+        texts = test == 7 ? 6 : 4;
         if (test == 3) --at;
         if (test == 4) ++at;
         row[3] = test == 5 ? 25 : 26;
@@ -244,7 +281,7 @@ static void fleet_rights(void) {
         char env[64];
         snprintf(env, sizeof env, "%d:%d", getppid(), pair[0]);
         assert(!setenv(RIGHTS, env, 1));
-        assert(hirsel_core_os_run(input, (Word)names, test ? unreachable : controller) == (test ? 103 : 0));
+        assert(hirsel_core_os_run(input, (Word)names, test && test != 7 ? unreachable : controller) == (test && test != 7 ? 103 : 0));
         assert(!getenv(RIGHTS) && fcntl(pair[0], F_GETFD) == -1 && errno == EBADF);
     }
 }

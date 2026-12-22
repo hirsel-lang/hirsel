@@ -257,7 +257,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         if (i == NO_TLS) scope = ok(hirsel_core_host_io(ctx, 24, net, &(Buffer){0}, 0, 0));
         Buffer cert = {"\x30\x08\x30\0\x30\0\x03\x02\0\1",10,0}, *parts[] = {&cert};
         Buffer chain = {parts, i == EMPTY_CHAIN ? 0 : 1, 0}, material = text("local credential");
-        Buffer policy = text(i == SCOPE ? "mtls_client_id(beta.test)" : "mtls_client_id(alpha.test)");
+        Buffer policy = text(i == SCOPE ? "mac mtls_client_id(beta.test)" : "mac mtls_client_id(alpha.test)");
         Word key = ok(hirsel_core_secret_seal(ctx, &material, &policy, 0));
         Word request[16] = {socket, (Word)&name, trust, trust ? (Word)(i == BAD_ROOTS ? &bad : &roots) : 0,
                             (Word)&offers, i != PLAIN, clock, i == EXPIRED ? 10 : 1000, profile(i),
