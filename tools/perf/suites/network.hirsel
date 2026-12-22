@@ -21,6 +21,17 @@ pub const REPLY_BYTES: u64 = 1024
 /// TCP control asks for the same number of bytes.
 pub const PLAINTEXT_BYTES: u64 = 12
 
+/// Between the two: a rate every matched HTTP/2 and HTTP/3 server answers in full, so their
+/// tails compare without either queueing.
+pub const MODERATE_RPS: u64 = 2000
+
+/// The matched peer behind the HTTP rows, as its own Server header names it. It serves the
+/// 12-byte body as a static file from one worker process, over TLS 1.3 with X25519 and a P-256
+/// certificate for HTTP/2 and HTTP/3. tools/ci/edge_latency pins the archives it is built from.
+pub const PEER: String = "nginx/1.30.8"
+
+pub const PEER_TLS: String = "openssl/3.5.4"
+
 pub const DURATION_S: u64 = 30
 
 /// The first 5 s of every run is warmup and never enters a statistic.
@@ -47,6 +58,7 @@ pub type Client: key = Netload | Place | Scheduled(String)
 /// rate and reply size, and whether it needs a hardware NIC.
 pub type LoadRow: key {
     id: String,
+    peer: bool,
     mode: String,
     client: Client,
     rps: u64,
@@ -55,7 +67,8 @@ pub type LoadRow: key {
 }
 
 /// Each workload beside its control, by the suite that owns them. The systems rows drive Wire
-/// and Place RPC through the production Place client against the same offers.
+/// and Place RPC through the production Place client against the same offers. Each HTTP
+/// row runs again against the peer.
 fn pairs(suite: String) -> List[(String, String, Client, u64)] {
     if suite == "network" {
         [
@@ -66,6 +79,11 @@ fn pairs(suite: String) -> List[(String, String, Client, u64)] {
         [
             ("http/h1", "h1", Scheduled("plaintext"), PLAINTEXT_BYTES),
             ("http/tcp/control", "tcp", Scheduled("raw/\(PLAINTEXT_BYTES)"), PLAINTEXT_BYTES),
+            ("http/h2", "h2", Scheduled("plaintext"), PLAINTEXT_BYTES),
+            ("http/h3", "h3", Scheduled("plaintext"), PLAINTEXT_BYTES),
+            ("http/h1/nginx", "h1", Scheduled("plaintext"), PLAINTEXT_BYTES),
+            ("http/h2/nginx", "h2", Scheduled("plaintext"), PLAINTEXT_BYTES),
+            ("http/h3/nginx", "h3", Scheduled("plaintext"), PLAINTEXT_BYTES),
         ]
     } else if suite == "systems" {
         [
@@ -82,12 +100,39 @@ fn has_nic(suite: String) -> bool {
     suite == "network" || suite == "http"
 }
 
+/// The CPUs a row's client may use. TLS and QUIC cost the Go client more than one CPU at the
+/// saturated rate.
+fn client_cpus(mode: String, client: Client) -> u64 {
+    match client {
+        Scheduled(_) if mode == "h2" || mode == "h3" => 4,
+        _ => 1,
+    }
+}
+
+/// The scheduled generator's flags for a protocol: 64 requests in flight at most, over 64
+/// HTTP/1 connections or 8 multiplexed ones.
+fn shape(mode: String) -> String {
+    if mode == "h2" || mode == "h3" {
+        " -protocol \(mode) -connections 8 -streams 8 -procs 4"
+    } else {
+        string.from("")
+    }
+}
+
+fn levels(suite: String, mode: String) -> List[(String, u64)] {
+    if suite == "http" && (mode == "h2" || mode == "h3") {
+        [("low", LOW_RPS), ("moderate", MODERATE_RPS), ("saturated", SATURATED_RPS)]
+    } else {
+        [("low", LOW_RPS), ("saturated", SATURATED_RPS)]
+    }
+}
+
 /// The client build a row's samples come from.
 fn client_build(l: LoadRow) -> String {
     match l.client {
         Netload => "hirsel.ai/wire@1/netload \(l.mode)",
         Place => "local/place_load@1/main/place_load \(l.mode)",
-        Scheduled(route) => "hirsel-benchmarks bench/http/go/load -route \(route)",
+        Scheduled(route) => "hirsel-benchmarks bench/http/go/load -route \(route)\(shape(l.mode))",
     }
 }
 
@@ -97,11 +142,13 @@ fn client_build(l: LoadRow) -> String {
 pub fn load_rows(suite: String) -> List[LoadRow] {
     let mut out: List[LoadRow] = list.new()
     for (prefix, mode, client, reply) in pairs(suite) {
-        for (level, rps) in [("low", LOW_RPS), ("saturated", SATURATED_RPS)] {
+        let peer = string.ends_with(prefix, "/nginx")
+        for (level, rps) in levels(suite, mode) {
             list.push(
                 mut out,
                 LoadRow(
                     id: "\(prefix)/\(level)",
+                    peer,
                     mode: clone(mode),
                     client: clone(client),
                     rps: rps,
@@ -110,13 +157,14 @@ pub fn load_rows(suite: String) -> List[LoadRow] {
                 ),
             )
         }
-        if !has_nic(suite) {
+        if !has_nic(suite) || peer {
             continue
         }
         list.push(
             mut out,
             LoadRow(
                 id: "\(prefix)/nic/saturated",
+                peer,
                 mode: clone(mode),
                 client: clone(client),
                 rps: SATURATED_RPS,
@@ -163,12 +211,14 @@ pub fn loss_decls() -> List[model.wire.MetricDecl] {
 
 /// What only a scheduled-generator row adds: each interval's p99 taken per reply (time to
 /// send, then service), and the drain past the window. Older generators report neither
-/// service nor drain.
+/// service nor drain. `p50_ns` runs from the scheduled send.
 pub fn offer_decls() -> List[model.wire.MetricDecl] {
     let mut drain = runners.decl.optional(runners.decl.wall_ns("drain_ns"))
     drain.zero = true
     [
+        runners.decl.wall_ns("p50_ns"),
         runners.decl.wall_ns("send_p99_ns"),
+        runners.decl.optional(runners.decl.wall_ns("service_p50_ns")),
         runners.decl.optional(runners.decl.wall_ns("service_p99_ns")),
         take drain,
     ]
@@ -284,6 +334,7 @@ pub type ExactTail: key {
 /// server holds all 64 connections and arrivals wait in its queue, so client saturation is
 /// judged by CPU alone.
 pub type SummaryTail: key {
+    p50_ns: u64,
     p99_ns: u64
 }
 
@@ -304,6 +355,7 @@ pub type Offer: key {
     outside_failed: u64,
     invalid: u64,
     send_p99_ns: u64,
+    service_p50_ns: Option[u64],
     service_p99_ns: Option[u64],
     drain_ns: Option[u64]
 }
@@ -313,6 +365,8 @@ pub type Offer: key {
 /// scheduled generator accounts for its offers.
 pub type Outcome: key {
     mode: String,
+    /// The Server header of the replies, where the client reads one.
+    server: String,
     offered_rps: u64,
     duration_ms: u64,
     warmup_ms: u64,
@@ -451,6 +505,7 @@ fn exact_outcome(doc: std.json.Json) -> Result[Outcome, String] {
     }
     Ok(Outcome(
         mode: text_field(doc, "mode")?,
+        server: string.from(""),
         offered_rps: count(doc, "offered_rps")?,
         duration_ms: count(doc, "duration_ms")?,
         warmup_ms: count(doc, "warmup_ms")?,
@@ -472,11 +527,11 @@ fn exact_outcome(doc: std.json.Json) -> Result[Outcome, String] {
     ))
 }
 
-/// The scheduled generator's route as a mode and reply size: `/plaintext` is HTTP/1 with the
-/// 12-byte body, `/raw/N` the bare TCP control asking for N bytes.
-fn scheduled_route(route: String) -> Result[(String, u64), String] {
+/// The scheduled generator's route as a mode and reply size: `/plaintext` is the 12-byte body
+/// over the named protocol, `/raw/N` the bare TCP control asking for N bytes.
+fn scheduled_route(route: String, protocol: String) -> Result[(String, u64), String] {
     if route == "/plaintext" {
-        return Ok((string.from("h1"), PLAINTEXT_BYTES))
+        return Ok((clone(protocol), PLAINTEXT_BYTES))
     }
     if let Some(n) = string.strip_prefix(route, "/raw/") {
         if let Some(asked) = whole_number(string.from(n)) {
@@ -484,6 +539,13 @@ fn scheduled_route(route: String) -> Result[(String, u64), String] {
         }
     }
     Error("the scheduled route \(route) is not a load row's route")
+}
+
+fn text_or(doc: std.json.Json, k: String, absent: String) -> Result[String, String] {
+    if option.is_some(std.json.field(doc, k)) {
+        return text_field(doc, k)
+    }
+    Ok(clone(absent))
 }
 
 fn maybe_count(doc: std.json.Json, k: String) -> Result[Option[u64], String] {
@@ -499,9 +561,11 @@ fn maybe_count(doc: std.json.Json, k: String) -> Result[Option[u64], String] {
 /// A scheduled generator result. `Failed` counts every failure, warmup included; `Invalid`
 /// the failures where a reply arrived but was wrong; `MeasuredFailed` (absent from older
 /// generators, whose failures all count as measured) the failures of measured arrivals.
-/// `Completed` includes the replies after the window, `OnTime` only those before it.
+/// `Completed` includes the replies after the window, `OnTime` only those before it. Older
+/// generators speak only HTTP/1 and name no protocol.
 fn scheduled_outcome(doc: std.json.Json) -> Result[Outcome, String] {
-    let (mode, reply) = scheduled_route(text_field(doc, "Route")?)?
+    let protocol = text_or(doc, "Protocol", "h1")?
+    let (mode, reply) = scheduled_route(text_field(doc, "Route")?, protocol)?
     let offered = count(doc, "Offered")?
     let completed = count(doc, "Completed")?
     let on_time = count(doc, "OnTime")?
@@ -529,11 +593,13 @@ fn scheduled_outcome(doc: std.json.Json) -> Result[Outcome, String] {
         outside_failed: failed - measured_failed,
         invalid: invalid,
         send_p99_ns: count(doc, "SendP99NS")?,
+        service_p50_ns: maybe_count(doc, "ServiceP50NS")?,
         service_p99_ns: maybe_count(doc, "ServiceP99NS")?,
         drain_ns: maybe_count(doc, "DrainNS")?,
     )
     Ok(Outcome(
         mode: mode,
+        server: text_or(doc, "Server", "")?,
         offered_rps: count(doc, "Rate")?,
         duration_ms: (seconds + warmup) * 1000u64,
         warmup_ms: warmup * 1000u64,
@@ -545,7 +611,7 @@ fn scheduled_outcome(doc: std.json.Json) -> Result[Outcome, String] {
         mismatched: invalid,
         dropped: unsent + measured_failed - order.min(invalid, measured_failed),
         delivered_bytes: completed * reply,
-        tail: Summary(SummaryTail(p99_ns: count(doc, "P99NS")?)),
+        tail: Summary(SummaryTail(p50_ns: count(doc, "P50NS")?, p99_ns: count(doc, "P99NS")?)),
         offer: Some(offer),
     ))
 }
@@ -578,10 +644,14 @@ fn loss_metrics(n: u64, unsent: u64, failed: u64, late: u64) -> List[model.wire.
 }
 
 /// The offer metrics of a reconciled account: each end's share of the scheduled offers, the
-/// p99 time to send and of service, and the drain.
-fn offer_metrics(o: Offer) -> List[model.wire.Metric] {
+/// p50 from the scheduled send, the p99 time to send, the service quantiles and the drain.
+fn offer_metrics(o: Offer, p50_ns: u64) -> List[model.wire.Metric] {
     let mut out = loss_metrics(o.scheduled, o.unsent, o.failed, o.after_window)
+    list.push(mut out, runners.decl.whole("p50_ns", p50_ns))
     list.push(mut out, runners.decl.whole("send_p99_ns", o.send_p99_ns))
+    if let Some(s) = o.service_p50_ns {
+        list.push(mut out, runners.decl.whole("service_p50_ns", s))
+    }
     if let Some(s) = o.service_p99_ns {
         list.push(mut out, runners.decl.whole("service_p99_ns", s))
     }
@@ -653,6 +723,10 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
     if o.mode != l.mode {
         return Error("\(row) runs \(l.mode), not \(o.mode)")
     }
+    // A row's numbers belong to the server it names: only the peer sends the peer's header.
+    if l.peer != (o.server == PEER) {
+        return Error("\(row) ran against \"\(o.server)\", not its own server")
+    }
     if o.offered_rps != l.rps
         || o.reply_bytes != l.reply_bytes
         || o.duration_ms != DURATION_S * 1000u64
@@ -688,7 +762,10 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
     if run.client.wall_ns == 0u64 {
         return Error(string.from("the client took no time"))
     }
-    let client_permille = cpu_ns(run.client) * 1000u64 / run.client.wall_ns
+    let client_permille = cpu_ns(run.client)
+        * 1000u64
+        / run.client.wall_ns
+        / client_cpus(l.mode, l.client)
     if client_permille > MAX_CLIENT_PERMILLE {
         return Error("the client saturated at \(client_permille) permille CPU")
     }
@@ -719,8 +796,8 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
             runners.frames.rank(lat, 99u64)
         },
         Summary(q) => {
-            if q.p99_ns == 0u64 {
-                return Error(string.from("a zero p99"))
+            if q.p50_ns == 0u64 || q.p99_ns < q.p50_ns {
+                return Error(string.from("a zero p50 or a p99 below it"))
             }
             q.p99_ns
         },
@@ -777,8 +854,8 @@ pub fn verify_load(row: String, run: LoadRun) -> Result[List[model.wire.Metric],
         Exact(
             e,
         ) => loss_metrics(o.sent, e.unsent, o.dropped - e.unsent - e.late_replied, e.late_replied),
-        Summary(_) => match o.offer {
-            Some(offer) => offer_metrics(offer),
+        Summary(q) => match o.offer {
+            Some(offer) => offer_metrics(offer, q.p50_ns),
             None => list.new(),
         },
     }
@@ -801,6 +878,21 @@ pub fn load_method(row: String) -> Result[model.identity.Method, String] {
         oracle: "every reply's status, length and bytes equal the sent payload",
         timing: "open loop at \(l.rps) rps for \(DURATION_S) s after \(WARMUP_S) s warmup; GNU time per side; data syscalls from \(TRACE_SOURCE)",
         build: client_build(l),
-        pins: list.new(),
+        pins: if l.peer {
+            [
+                model.wire.Pin(name: "peer", value: PEER),
+                model.wire.Pin(name: "peer-tls", value: PEER_TLS),
+            ]
+        } else {
+            list.new()
+        },
     ))
+}
+
+/// The engine a load row measures.
+pub fn load_engine(row: String) -> String {
+    match load_row(row) {
+        Some(l) if l.peer => string.from("nginx"),
+        _ => string.from("hirsel"),
+    }
 }
