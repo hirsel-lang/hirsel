@@ -407,34 +407,34 @@ state path.
 
 Use the existing pinned mode 3 `run_host_helper` path for
 `libexec/hirsel/host-run`, with the private state directory as cwd and no
-joined-worker rights. The four argv words after the program name are
+joined-worker rights. The argv words after the program name are
 
 ```text
 STATE PORTS PLATFORM_MAIN WAITERS
-STATE dev-launcher:COMPILER_SHA256 PLATFORM_MAIN IDLE_MS
+STATE dev-launcher PLATFORM_MAIN IDLE_MS PORT
 ```
 
 The first form is `hirsel host run`. It binds or adopts the public ports and
 requires a delegated cgroup v2 subtree. STATE is absolute, or relative to
 the caller and already the cwd here. host-run creates `STATE/catalog`,
 starts ingress, then the catalog and its workload launcher. Losing any of
-them ends the host. This Catalog names no compiler, so it cannot publish.
+them ends the host.
 
-The second form is the development host. It has no ingress and tracks its
-direct children by pidfd. STATE is an existing owned 0700 directory with an
-absolute path. The digest is 64 lowercase hex characters and `IDLE_MS` is a
-positive decimal integer.
+The second form is the development host. It serves cleartext HTTP on PORT of
+127.0.0.1 only and tracks its direct children by pidfd. STATE is an existing
+owned 0700 directory with an absolute path. `IDLE_MS` is a positive decimal
+integer.
 
 Select only the fixed control and operator socket names under STATE. The
-launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex>` from the
-kit. No stdin, secret pipe or new default CLI grants are required.
+launcher supplies `HIRSEL_SERVING_PINS=<platform_main SHA-256 hex><compiler
+SHA-256 hex>` from the kit. The Catalog publishes only as that compiler. No stdin, secret pipe or new default CLI grants are required.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of
 
 ```text
-platform_main launcher UID STATE TARGET
-platform_main dev-launcher UID STATE TARGET IDLE_MS COMPILER_SHA256
+platform_main launcher UID STATE TARGET COMPILER_SHA256
+platform_main dev-launcher UID STATE TARGET COMPILER_SHA256 IDLE_MS
 ```
 
 The existing platform_main product grants are
