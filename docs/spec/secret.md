@@ -219,11 +219,18 @@ names that use and the read's source. A dependency cannot declare a rule for the
 **Reads.** `ControllingTerminal` is the terminal of the caller's session, whatever the
 standard streams are.
 
-```hirsel
-pub fn tty.read_line(t: ControllingTerminal, prompt: String, until: Until) -> Result[Bytes, tty.ReadError] waits
-pub fn tty.read_secret(t: ControllingTerminal, prompt: String, uses: String, until: Until) -> Result[Secret[Bytes], tty.ReadError] waits
-pub fn stdin.capture_line(i: Stdin, uses: String, until: Until) -> Result[Option[Secret[Bytes]], delivery.IntakeError] waits
-pub fn stdin.capture_fields(i: Stdin, secret_name: String, public_names: List[String], uses: String, until: Until) -> Result[Option[delivery.Fields], delivery.IntakeError] waits
+The `tty` module reads from that terminal.
+
+```hirsel signatures core/tty
+pub fn read_line(t: ControllingTerminal, prompt: String, until: Until) -> Result[Bytes, ReadError] waits
+pub fn read_secret(t: ControllingTerminal, prompt: String, uses: String, until: Until) -> Result[Secret[Bytes], ReadError] waits
+```
+
+The `stdin` module reads from standard input.
+
+```hirsel signatures core/stdin
+pub fn capture_line(i: Stdin, uses: String, until: Until) -> Result[Option[Secret[Bytes]], delivery.IntakeError] waits
+pub fn capture_fields(i: Stdin, secret_name: String, public_names: List[String], uses: String, until: Until) -> Result[Option[delivery.Fields], delivery.IntakeError] waits
 ```
 
 `exec.capture_line` and `exec.capture_fields` are the same reads over a child's output pipe.
