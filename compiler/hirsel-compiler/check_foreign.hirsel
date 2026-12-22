@@ -4,8 +4,9 @@
 const FOREIGN_SYMBOL_PREFIX_MAX_BYTES: u64 = 32
 const FOREIGN_TARGET_MAX_BYTES: u64 = 64
 
-// One `ArchiveFile` row. A read names the file from the workspace root.
-pub type ArchiveRow { target: String, file: String, sha256: String, system: List[String] }
+// One `ArchiveFile` row. A workspace row's file is named from the workspace root; a
+// package archive's row holds its library in `data`, checked against `sha256`.
+pub type ArchiveRow { target: String, file: String, sha256: String, system: List[String], data: Option[Bytes] }
 
 pub type NativeSymbols { prefix: String, thread: String, archives: List[ArchiveRow] }
 
@@ -30,13 +31,102 @@ fn rooted_code(dir: String, code: ForeignCode) -> ForeignCode {
             let mut rows: List[ArchiveRow] = ir.empty_list()
             for row in native.archives {
                 ir.push(mut rows, ArchiveRow(target: ir.dup(row.target), file: member_file(dir, row.file),
-                    sha256: ir.dup(row.sha256), system: ir.dup(row.system)))
+                    sha256: ir.dup(row.sha256), system: ir.dup(row.system), data: ir.dup(row.data)))
             }
             NativeCode(NativeSymbols(prefix: ir.dup(native.prefix), thread: ir.dup(native.thread), archives: take rows))
         }
         ContainedCode(wasm) => ContainedCode(ContainedModule(prefix: ir.dup(wasm.prefix),
             file: member_file(dir, wasm.file), sha256: ir.dup(wasm.sha256), refusal: ir.dup(wasm.refusal))),
     }
+}
+
+// The foreign modules at `at` in canonical package content. Each must be formed by one of
+// `units`, and each library or Wasm module must match its pin.
+pub fn read_foreign_rows(
+    encoded: Bytes, mut at: u64, units: List[VerifiedArchiveUnit],
+) -> Result[List[(List[String], ForeignCode)], String] {
+    let mut modules: List[(List[String], ForeignCode)] = ir.empty_list()
+    let mut prefixes: List[String] = ir.empty_list()
+    let count = store_uleb(encoded, mut at, 4096)?
+    for _ in 0u64 .. count {
+        let module = store_module_path(encoded, mut at)?
+        for (other, _) in modules {
+            if other == module { return Error("damaged package store entry: foreign module listed twice") }
+        }
+        let mut formed = 0u64
+        for u in units {
+            if u.module == module { formed += 1 }
+        }
+        if formed != 1 { return Error("damaged package store entry: a foreign module is not one source file") }
+        let symbols = pkg_store_text(encoded, mut at)?
+        let tag = store_uleb(encoded, mut at, 3)?
+        if tag == 2 { return Error("damaged package store entry: unsupported Wasm binding revision") }
+        if tag == 0 || !string.is_empty(symbols) {
+            if !symbol_prefix(symbols) || has_string(prefixes, symbols) {
+                return Error(ir.cat2("damaged package store entry: bad symbol prefix ", symbols))
+            }
+            ir.push(mut prefixes, ir.dup(symbols))
+        }
+        let code = if tag == 0 {
+            NativeCode(read_native_rows(encoded, mut at, take symbols)?)
+        } else {
+            let file = pkg_store_text(encoded, mut at)?
+            if !valid_member_path(file, ".wasm") { return Error(ir.cat2("damaged package store entry: invalid module path ", file)) }
+            let (digest, _) = pinned_frame(encoded, mut at, file)?
+            let imports = store_uleb(encoded, mut at, 1024)?
+            for _ in 0u64 .. imports {
+                let _ = pkg_store_text(encoded, mut at)?
+                let _ = store_module_path(encoded, mut at)?
+            }
+            if tag == 3 { return Error("Contained bindings are not supported yet in store packages") }
+            let refusal: Option[String] = if imports == 0 { None } else { Some("Contained field `imports` is not supported yet") }
+            ContainedCode(ContainedModule(prefix: take symbols, file: take file, sha256: take digest, refusal: take refusal))
+        }
+        ir.push(mut modules, (take module, take code))
+    }
+    Ok(take modules)
+}
+
+fn read_native_rows(encoded: Bytes, mut at: u64, take prefix: String) -> Result[NativeSymbols, String] {
+    let thread = match store_uleb(encoded, mut at, 2)? {
+        1 => "own",
+        2 => "initial",
+        _ => "any",
+    }
+    let mut archives: List[ArchiveRow] = ir.empty_list()
+    let count = store_uleb(encoded, mut at, 4096)?
+    let mut previous = ir.empty_text()
+    for _ in 0u64 .. count {
+        let target = pkg_store_text(encoded, mut at)?
+        if string.is_empty(target) || target <= previous {
+            return Error("damaged package store entry: archive rows out of order")
+        }
+        previous = ir.dup(target)
+        let file = pkg_store_text(encoded, mut at)?
+        if !valid_member_path(file, ".a") { return Error(ir.cat2("damaged package store entry: invalid archive path ", file)) }
+        let pin = store_digest(encoded, mut at)?
+        let mut system: List[String] = ir.empty_list()
+        let libraries = store_uleb(encoded, mut at, 1024)?
+        for _ in 0u64 .. libraries { ir.push(mut system, pkg_store_text(encoded, mut at)?) }
+        let data = store_frame(encoded, mut at)?
+        let digest = store_hex_of(pin)
+        if store_hex_inline(sha256.hash(data)) != digest {
+            return Error(ir.cat3("damaged package store entry: ", file, " does not match its pin"))
+        }
+        ir.push(mut archives, ArchiveRow(target: take target, file: take file, sha256: take digest,
+            system: take system, data: Some(take data)))
+    }
+    Ok(NativeSymbols(prefix: take prefix, thread: take thread, archives: take archives))
+}
+
+// A digest and the frame it pins, as canonical content writes them.
+fn pinned_frame(encoded: Bytes, mut at: u64, file: String) -> Result[(String, Bytes), String] {
+    let pin = store_hex_of(store_digest(encoded, mut at)?)
+    let data = store_frame(encoded, mut at)?
+    if store_hex_inline(sha256.hash(data)) != pin {
+        return Error(ir.cat3("damaged package store entry: ", file, " does not match its pin"))
+    }
+    Ok((take pin, take data))
 }
 
 // The module paths `Package.foreign` lists, each with its code, checked against `sources`,
@@ -150,7 +240,7 @@ fn archive_rows(
                 ir.push(mut system, take name)
             }
         }
-        ir.push(mut out, ArchiveRow(target: ir.dup(target), file: ir.dup(file), sha256: take digest, system: take system))
+        ir.push(mut out, ArchiveRow(target: ir.dup(target), file: ir.dup(file), sha256: take digest, system: take system, data: None))
         ir.push(mut targets, take target)
         ir.push(mut archives, (take file, ir.empty_list()))
     }
