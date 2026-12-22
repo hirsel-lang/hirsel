@@ -1748,3 +1748,164 @@ fn recipe_binds_only_finalizers_of_held_shapes() {
         "resource type W: send { p: u64 } drop(w) { let _ = w.p }\nresource type V: send { q: List[W] } drop(v) { let _ = list.len(v.q) }\nfn count[T](n: u64) -> u64 { if n == 0 { 1 } else { count::[T](n - 1) + 1 } }\nfn hold(w: W) -> u64 { count::[Map[u64, V]](3) + w.p }\npub fn main(t: Tasks) waits {\n    let Ok(take w) = W(p: 5u64) else { return }\n    if hold(w) == 9 { return }\n}\n",
     )
 }
+
+fn runner_text(mut out: Bytes, text: String) {
+    bytebuf.append_uleb(mut out, string.byte_len(text))
+    list.append(mut out, string.as_bytes(text))
+}
+
+// The installed runner@1, reduced to the two functions a Serve root enters.
+// Runner declares them in separate files of one module.
+fn runner_archive() -> Bytes {
+    let mut out: Bytes = [7u8, 0, 0, 0]
+    runner_text(mut out, "runner")
+    list.append(mut out, [1u8, 0, 0, 0])
+    runner_text(mut out, "charge-v1")
+    let limits: List[u64] = [50000000, 67108864, 4096, 80000000, 0, 2]
+    for limit in limits {
+        bytebuf.append_uleb(mut out, limit)
+    }
+    for (
+        path,
+        code,
+    ) in [
+        (
+            "launch.hirsel",
+            "pub fn launch_factory[G: send, H: shareable + inert + send, F](clock: Clock, place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]], schema: StaticFn[fn() -> H], configure: StaticFn[fn() -> u64], factory: StaticFn[F]) -> Option[StaticFn[F]] {\n    Some(factory)\n}\n",
+        ),
+        (
+            "template.hirsel",
+            "pub type RegisterError: shareable + cross = Full()\npub type Registry[G: send, H: shareable + inert + send]: send { slot: Option[G], handle: Option[H] }\ntype BoundTable[G: send, H: shareable + inert + send]: send { registry: Registry[G, H], n_place: u64, refused: bool }\nfn bound_place[G: send, H: shareable + inert + send](place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]], n_place: u64) -> BoundTable[G, H] {\n    let go = code.callable(place)\n    let mut registry: Registry[G, H] = Registry(slot: None, handle: None)\n    let refused = result.is_err(go(mut registry))\n    BoundTable(registry: take registry, n_place, refused)\n}\n",
+        ),
+    ] {
+        runner_text(mut out, path)
+        list.push(mut out, 1u8)
+        runner_text(mut out, "runner")
+        runner_text(mut out, code)
+    }
+    list.append(mut out, [0u8, 0])
+    take out
+}
+
+fn serve_capture(factory: String) -> Bytes {
+    let archive = runner_archive()
+    let tag = b"hirsel.library-root.v1"
+    let mut rooted: Bytes = []
+    for part in [clone(tag), clone(archive)] {
+        list.put_word_le(mut rooted, list.len(part))
+        list.append(mut rooted, part)
+    }
+    let mut cap: Bytes = []
+    let mut root: Bytes = []
+    for byte in std.sha256.hash(rooted) {
+        list.push(mut root, byte)
+    }
+    let key = "@store/\(std.hex.encode(root))"
+    list.put_word_le(mut cap, int.narrow::[u64, u32](string.byte_len(key)))
+    list.append(mut cap, string.as_bytes(key))
+    list.put_word_le(mut cap, int.narrow::[u64, u32](list.len(archive)))
+    list.append(mut cap, archive)
+    recipe_file(mut cap, "hirsel.hdata", "pkg_v1.Workspace(members: [\"app\"])\n")
+    recipe_file(
+        mut cap,
+        "hirsel.lock",
+        "// hirsel.lock: written by hirsel; do not edit.\npkg_v1.Lock(\n    packages: [\n        (\"local/app@1\", LockRow(\n            kind: Member(\n                version: \"1.0.0\",\n                dir: \"app\",\n            ),\n            edges: [\"runner@1\"],\n        )),\n        (\"runner@1\", LockRow(\n            kind: Toolchain,\n            edges: [],\n        )),\n    ],\n)\n",
+    )
+    recipe_file(
+        mut cap,
+        "app/hirsel.hdata",
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"runner\", Toolchain(package: \"runner\", major: 1, authority: []))], program: Some(Program(grants: Some([Clock]))))\n",
+    )
+    recipe_file(
+        mut cap,
+        "app/main.hirsel", "fn place(mut r: runner.Registry[u64, u64]) -> Result[(), runner.RegisterError] {\n    r.slot = Some(1)\n    Ok(())\n}\nfn schema() -> u64 { 2 }\nfn configure() -> u64 { 3 }\n\(factory)\npub fn main(clock: Clock) -> Result[(), Exit] waits {\n    let Some(_) = runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(configure), code.describe(serve)) else { return Ok(()) }\n    Ok(())\n}\n",
+    )
+    take cap
+}
+
+fn serve_plan(factory: String) -> hcompiler.release.Prepared {
+    match hcompiler.release.prepare(serve_capture(factory), "app", b"", recipe_options()) {
+        Ok(take plan) => take plan,
+        Error(take why) => fail(take why),
+    }
+}
+
+@test
+fn a_serve_root_publishes_the_place_admission_binds() waits {
+    let plan = serve_plan(
+        "fn serve(clock: Clock, entry: places.ServingEntry) -> Result[(), Exit] waits { Ok(()) }",
+    )
+    let groups = match hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry) {
+        Ok(take groups) => take groups,
+        Error(take why) => fail(take why),
+    }
+    let publication = result
+        .unwrap(hcompiler.release.emit_recipe_from_normalized(plan, take groups, b""))
+    let limits = admission.publication.Limits(
+        recipe_bytes: 16384,
+        closure_objects: 256,
+        object_bytes: 131072,
+        decoded_bytes: 16777216,
+        members: 64,
+        edges: 1024,
+        nesting: 128,
+    )
+    let installed = scoped fn(
+        _: String,
+        _: String,
+        _: u64,
+        _: u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        Error(PreparedDigest)
+    }
+    let mut d = admission.publication.debit(limits, publication.root)
+    let candidate = result
+        .unwrap(admission.publication.decode_recipe_bundle(
+        hcompiler.release.closure(publication),
+        mut d,
+    ))
+    let projection = match admission.publication.reached_serving(candidate, installed, mut d) {
+        Ok(take p) => take p,
+        Error(take why) => fail(admission.publication.publication_error(why)),
+    }
+    assert(option.is_some(projection.place) && list.len(projection.place_names) == 4)
+    let admission.publication.Place(links) = view candidate.recipe.exports[0].role else {
+        fail("a Serve root published as a Program")
+    }
+    let names = ["place", "schema", "serve", "place%24pack_place_bind"]
+    for i in 0u64 .. 4 {
+        assert(links[i].identity.definition == "local%2Fapp@1/main/\(names[i])")
+    }
+    // Every other link names a real member, but not the one its position binds.
+    for i in 0u64 .. 4 {
+        let mut wrong = clone(candidate)
+        let mut moved = clone(links)
+        moved[i] = clone(links[(i + 1) % 4])
+        wrong.recipe.exports[0].role = admission.publication.Place(take moved)
+        let mut spent = admission.publication.debit(limits, publication.root)
+        let Error(
+            admission.publication.Binding(why),
+        ) = admission.publication.reached_serving(wrong, installed, mut spent) else {
+            fail("a Place link to another member was admitted")
+        }
+        assert(why == "Place identities differ from Serve root")
+    }
+}
+
+@test
+fn a_serving_factory_must_extend_the_entry_by_its_serving_entry() {
+    for factory in [
+        "fn serve(clock: Clock) -> Result[(), Exit] waits { Ok(()) }",
+        "fn serve(entry: places.ServingEntry, clock: Clock) -> Result[(), Exit] waits { Ok(()) }",
+        "fn serve(clock: Clock, entry: places.ServingEntry) waits {}",
+    ] {
+        let plan = serve_plan(factory)
+        let Error(why) = hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry) else {
+            fail("a foreign factory was published")
+        }
+        assert(string.contains(
+            why,
+            "the serving factory must match the entry and end in one unmarked places.ServingEntry",
+        ))
+    }
+}
