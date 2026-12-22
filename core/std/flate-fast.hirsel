@@ -634,11 +634,15 @@ fn decode_symbols(
         let a: Simd[u8, 16] = list.lanes(out, src)
         list.set_lanes(mut out, pos, a)
         if length > 16 {
-            let mut i: u64 = 16
-            while i < length {
-                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
-                list.set_lanes(mut out, int.wrapping_add(pos, i), b)
-                i = int.wrapping_add(i, 16)
+            let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
+            list.set_lanes(mut out, int.wrapping_add(pos, 16), b)
+            if length > 32 {
+                let mut i: u64 = 32
+                while i < length {
+                    let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
+                    list.set_lanes(mut out, int.wrapping_add(pos, i), c)
+                    i = int.wrapping_add(i, 16)
+                }
             }
         }
         pos = int.wrapping_add(pos, length)
@@ -1049,9 +1053,9 @@ fn product(x: u32) -> u64 noalloc {
     int.widen(int.wrapping_mul(x, 2654435761u32))
 }
 
-// Bytes that agree from a and b, counted in whole words past limit at most.
-fn agreeing[W: plain](window: W, a: u64, b: u64, limit: u64) -> u64 noalloc {
-    let mut n: u64 = 0
+// Bytes that agree from a and b starting at `from`, counted in whole words past limit at most.
+fn agreeing[W: plain](window: W, a: u64, b: u64, from: u64, limit: u64) -> u64 noalloc {
+    let mut n = from
     while n < limit {
         let x: u64 = inline.word_le(window, int.wrapping_add(a, n))
         let y: u64 = inline.word_le(window, int.wrapping_add(b, n))
@@ -1063,6 +1067,115 @@ fn agreeing[W: plain](window: W, a: u64, b: u64, limit: u64) -> u64 noalloc {
         n = int.wrapping_add(n, 8)
     }
     n
+}
+
+// Fast level-1 matcher for the 32 KiB encoder using `heads` as 16,384 2-way
+// inline buckets (two u16 positions per u32) with zero chain-link writes.
+fn scan_fast(
+    window: Inline[u8, 49184],
+    mut heads: Inline[u8, 65536],
+    mut literals: Inline[u8, 16736],
+    mut records: Inline[u8, 32928],
+    mut s: Scan,
+    end: u64,
+    finishing: bool,
+) -> bool noalloc {
+    let origin = s.origin
+    let hashed = int.saturating_sub(end, 3)
+    let last = if finishing {
+        hashed
+    } else {
+        int.saturating_sub(end, LOOKAHEAD - 1)
+    }
+    let mut at = s.at
+    let mut quiet = s.quiet
+    let mut full = false
+    while at < last {
+        let room = int.saturating_sub(16384, s.literal_len + (at - s.copied))
+        if room == 0 || s.record_len >= 8192 {
+            full = true
+            break
+        }
+        let idle = int.wrapping_sub(at, quiet)
+        let stop = if idle < 256 {
+            smaller(last, int.wrapping_add(at, smaller(int.wrapping_sub(256, idle), room)))
+        } else {
+            int.wrapping_add(at, 1)
+        }
+        let mut length: u64 = 0
+        let mut distance: u64 = 0
+        while at < stop {
+            let x: u32 = inline.word_le(window, at)
+            let slot = (product(x) >> 16) & 65532
+            let pair: u32 = inline.word_le(heads, slot)
+            let place: u32 = int.truncate(at)
+            inline.set_word_le(mut heads, slot, (pair << 16) | place)
+            let c0: u64 = int.widen(pair & 0xffff)
+            if c0 > origin && int.wrapping_sub(at, c0) <= 32767 {
+                let c1: u64 = int.widen(pair >> 16)
+                if inline.word_le(window, c0) == x {
+                    let limit = smaller(int.wrapping_sub(end, at), 258)
+                    length = smaller(agreeing(window, c0, at, 4, limit), limit)
+                    distance = int.wrapping_sub(at, c0)
+                    if length < 32 && c1 > origin && int.wrapping_sub(at, c1) <= 32767 {
+                        let tail = int.wrapping_sub(length, 3)
+                        let t0: u32 = inline.word_le(window, int.wrapping_add(c1, tail))
+                        let t1: u32 = inline.word_le(window, int.wrapping_add(at, tail))
+                        if t0 == t1 && inline.word_le(window, c1) == x {
+                            let n1 = smaller(agreeing(window, c1, at, 4, limit), limit)
+                            if n1 > length {
+                                length = n1
+                                distance = int.wrapping_sub(at, c1)
+                            }
+                        }
+                    }
+                    break
+                }
+                if c1 > origin && int.wrapping_sub(at, c1) <= 32767 {
+                    if inline.word_le(window, c1) == x {
+                        let limit = smaller(int.wrapping_sub(end, at), 258)
+                        length = smaller(agreeing(window, c1, at, 4, limit), limit)
+                        distance = int.wrapping_sub(at, c1)
+                        break
+                    }
+                }
+            }
+            at = int.wrapping_add(at, 1)
+        }
+        if length == 0 {
+            if idle >= 256 {
+                at = int.wrapping_add(at, smaller(int.wrapping_sub(idle, 256) >> 5, 14))
+            }
+            continue
+        }
+        close_run(window, mut literals, mut records, mut s, at, length, distance)
+        let after = int.wrapping_add(at, length)
+        let to = smaller(after, hashed)
+        if int.wrapping_add(at, 1) < to {
+            let p1 = int.wrapping_add(at, 1)
+            let s1 = (product(inline.word_le(window, p1)) >> 16) & 65532
+            let pr1: u32 = inline.word_le(heads, s1)
+            inline.set_word_le(mut heads, s1, (pr1 << 16) | int.truncate(p1))
+            if to > int.wrapping_add(at, 3) {
+                let p2 = int.wrapping_sub(to, 2)
+                let s2 = (product(inline.word_le(window, p2)) >> 16) & 65532
+                let pr2: u32 = inline.word_le(heads, s2)
+                inline.set_word_le(mut heads, s2, (pr2 << 16) | int.truncate(p2))
+            }
+        }
+        at = after
+        s.copied = after
+        quiet = after
+    }
+    if finishing && !full {
+        at = end
+    }
+    copy_literals(window, mut literals, s.copied, at, s.literal_len)
+    s.literal_len += at - s.copied
+    s.copied = at
+    s.at = at
+    s.quiet = quiet
+    full
 }
 
 // Enters positions into the chains until one has a candidate. Returns that
@@ -1132,17 +1245,21 @@ fn seek_near[W: plain, H: plain, L: plain, N: plain](
         inline.set_word_le(mut links, (int.wrapping_add(base, at) << 1) & reach, link)
         inline.set_word_le(mut heads, slot, place)
         let close: u64 = int.widen(recent)
-        let y: u32 = inline.word_le(window, close)
         let mut found: u64 = 0
-        // A far three-byte match costs more bits than its literals.
-        if ((x ^ y) << 8) == 0 && close > origin && int.wrapping_sub(at, close) <= 4096 {
-            found = close << 32
-        }
-        if first > origin && gap <= reach >> 1 {
-            found |= first << 16
-        }
-        if found != 0 {
-            return at | found
+        if close > origin && int.wrapping_sub(at, close) <= (reach >> 1) {
+            // A far three-byte match costs more bits than its literals.
+            if int.wrapping_sub(at, close) <= 4096 {
+                let y: u32 = inline.word_le(window, close)
+                if ((x ^ y) << 8) == 0 {
+                    found = close << 32
+                }
+            }
+            if first > origin && gap <= reach >> 1 {
+                found |= first << 16
+            }
+            if found != 0 {
+                return at | found
+            }
         }
         at = int.wrapping_add(at, 1)
     }
@@ -1264,13 +1381,18 @@ fn find_match[W: plain, L: plain](
 ) -> u64 noalloc {
     let reach = shape.reach & 65534
     let floor = larger(int.saturating_sub(at, reach >> 1), origin)
+    let head_want: u32 = inline.word_le(window, at)
     let mut best = from_best
     let mut hops = from_hops
     let mut candidate = first
     let mut found: u64 = 0
     while true {
         let offset = int.wrapping_sub(best, 3)
-        let want: u32 = inline.word_le(window, int.wrapping_add(at, offset))
+        let want: u32 = if offset == 0 {
+            head_want
+        } else {
+            inline.word_le(window, int.wrapping_add(at, offset))
+        }
         let next = next_candidate(
             window,
             links,
@@ -1286,12 +1408,14 @@ fn find_match[W: plain, L: plain](
         }
         candidate = int.wrapping_sub(next & 0xffffffff, offset)
         hops = next >> 32
-        let n = smaller(agreeing(window, candidate, at, limit), limit)
-        if n > best {
-            best = n
-            found = n | (int.wrapping_sub(at, candidate) << 16)
-            if n >= nice || n >= limit {
-                break
+        if offset == 0 || inline.word_le(window, candidate) == head_want {
+            let n = smaller(agreeing(window, candidate, at, 4, limit), limit)
+            if n > best {
+                best = n
+                found = n | (int.wrapping_sub(at, candidate) << 16)
+                if n >= nice || n >= limit {
+                    break
+                }
             }
         }
         hops = int.wrapping_sub(hops, 1)
@@ -1420,6 +1544,8 @@ fn scan_tables[W: plain, H: plain, L: plain, N: plain, T: plain, R: plain](
                 }
                 let hops = if held >= good {
                     depth >> 2
+                } else if held > 0 {
+                    depth >> 1
                 } else {
                     depth
                 }
@@ -1440,7 +1566,7 @@ fn scan_tables[W: plain, H: plain, L: plain, N: plain, T: plain, R: plain](
                 distance = found >> 16
             }
             if length == 0 && close != 0 && held == 0 {
-                length = smaller(agreeing(window, close, at, limit), limit)
+                length = smaller(agreeing(window, close, at, 0, limit), limit)
                 distance = at - close
             }
             if length != 0 && length < lazy {
@@ -1561,21 +1687,31 @@ fn distance_code(near: u64) -> u64 noalloc {
     )
 }
 
-// Moves whole bytes of word to out at pos. Extends the prefilled end of out
-// within its capacity as it goes.
-fn drain(mut out: Bytes, mut pos: u64, mut filled: u64, mut word: u64, mut bits: u64) {
+// Moves whole bytes of word to out at pos when prefilled room ran out. Extends
+// the prefilled end of out within its capacity as it goes.
+fn drain_slow(
+    mut out: Bytes,
+    pos0: u64,
+    filled0: u64,
+    word0: u64,
+    bits0: u64,
+) -> (u64, u64, u64, u64) {
+    let mut pos = pos0
+    let mut filled = filled0
+    let mut word = word0
+    let mut bits = bits0
     let cap = list.capacity(out)
     if pos + 8 > filled && filled < cap {
-        let add = smaller(cap - filled, 4096)
+        let add = smaller(cap - filled, 16384)
         let _ = list.fill_within(mut out, add, 0u8)
         filled += add
     }
     if pos + 8 <= filled {
         list.set_word_le(mut out, pos, word)
-        pos += bits >> 3
+        pos = int.wrapping_add(pos, bits >> 3)
         word >>= bits & 56
         bits &= 7
-        return
+        return (pos, filled, word, bits)
     }
     while bits >= 8 && pos < filled {
         out[pos] = int.truncate(word)
@@ -1583,6 +1719,7 @@ fn drain(mut out: Bytes, mut pos: u64, mut filled: u64, mut word: u64, mut bits:
         word >>= 8
         bits -= 8
     }
+    (pos, filled, word, bits)
 }
 
 // Writes the block's symbols and its end into the spare capacity of out, and
@@ -1591,7 +1728,7 @@ fn drain(mut out: Bytes, mut pos: u64, mut filled: u64, mut word: u64, mut bits:
 fn write_symbols[T: plain, R: plain](
     literals: T,
     records: R,
-    codes: List[u32],
+    codes: View[Inline[u8, 1408]],
     literal_len: u64,
     record_len: u64,
     mut held_word: u64,
@@ -1608,32 +1745,62 @@ fn write_symbols[T: plain, R: plain](
     let mut stop = held_stop
     let mut pos = list.len(out)
     let mut filled = pos
+    let cap = list.capacity(out)
+    if pos + 8 > filled && filled < cap {
+        let add = smaller(cap - filled, 16384)
+        let _ = list.fill_within(mut out, add, 0u8)
+        filled += add
+    }
     let mut done = false
     while true {
         while from < stop {
             if bits > 48 {
-                drain(mut out, mut pos, mut filled, mut word, mut bits)
-                if bits > 48 {
-                    break
+                if int.wrapping_add(pos, 8) <= filled {
+                    list.set_word_le(mut out, pos, word)
+                    pos = int.wrapping_add(pos, bits >> 3)
+                    word >>= bits & 56
+                    bits &= 7
+                } else {
+                    let (p2, f2, w2, b2) = drain_slow(mut out, pos, filled, word, bits)
+                    pos = p2
+                    filled = f2
+                    word = w2
+                    bits = b2
+                    if bits > 48 {
+                        break
+                    }
                 }
             }
             let near: u16 = inline.word_le(literals, from)
             let literal: u64 = int.widen(near & 255)
-            let entry: u64 = int.widen(codes[literal])
-            word |= (entry & 0xffff) << bits
+            let c: u32 = inline.word_le(codes, literal << 2)
+            let entry: u64 = int.widen(c)
+            word |= (entry & 0xffff) << (bits & 63)
             bits = int.wrapping_add(bits, entry >> 16)
             from = int.wrapping_add(from, 1)
         }
         if bits > 15 {
-            drain(mut out, mut pos, mut filled, mut word, mut bits)
-            if bits > 15 {
-                break
+            if int.wrapping_add(pos, 8) <= filled {
+                list.set_word_le(mut out, pos, word)
+                pos = int.wrapping_add(pos, bits >> 3)
+                word >>= bits & 56
+                bits &= 7
+            } else {
+                let (p2, f2, w2, b2) = drain_slow(mut out, pos, filled, word, bits)
+                pos = p2
+                filled = f2
+                word = w2
+                bits = b2
+                if bits > 15 {
+                    break
+                }
             }
         }
         if read == record_len {
-            let entry: u64 = int.widen(codes[256])
-            word |= (entry & 0xffff) << bits
-            bits += entry >> 16
+            let c: u32 = inline.word_le(codes, 256 << 2)
+            let entry: u64 = int.widen(c)
+            word |= (entry & 0xffff) << (bits & 63)
+            bits = int.wrapping_add(bits, entry >> 16)
             done = true
             break
         }
@@ -1643,23 +1810,29 @@ fn write_symbols[T: plain, R: plain](
             let short = (record >> 15) & 255
             let near = record & 0x7fff
             let length: u64 = int.widen(bytebuf.as_bytes(ENC_LEN_PACK)[short])
-            let entry: u64 = int.widen(codes[257 + (length & 31)])
-            word |= (entry & 0xffff) << bits
-            bits = int.wrapping_add(bits, entry >> 16)
-            word |= (short & ((1u64 << (length >> 5)) - 1)) << bits
-            bits = int.wrapping_add(bits, length >> 5)
+            let cl: u32 = inline.word_le(codes, int.wrapping_add(257, length & 31) << 2)
+            let entry: u64 = int.widen(cl)
+            let llen = entry >> 16
+            let lextra = length >> 5
+            let lbits = (entry & 0xffff)
+                | ((short & int.wrapping_sub(1u64 << (lextra & 7), 1)) << (llen & 15))
+            word |= lbits << (bits & 63)
+            bits = int.wrapping_add(bits, int.wrapping_add(llen, lextra))
             let code = distance_code(near)
-            let far: u64 = int.widen(codes[DISTANCES + code])
-            word |= (far & 0xffff) << bits
-            bits = int.wrapping_add(bits, far >> 16)
+            let cd: u32 = inline.word_le(codes, int.wrapping_add(DISTANCES, code & 31) << 2)
+            let far: u64 = int.widen(cd)
+            let mut dbits = far & 0xffff
+            let mut dlen = far >> 16
             if code > 3 {
-                let extra = (code >> 1) - 1
-                word |= (near & ((1u64 << extra) - 1)) << bits
-                bits = int.wrapping_add(bits, extra)
+                let extra = int.wrapping_sub(code >> 1, 1)
+                dbits |= (near & int.wrapping_sub(1u64 << (extra & 15), 1)) << (dlen & 15)
+                dlen = int.wrapping_add(dlen, extra)
             }
+            word |= dbits << (bits & 63)
+            bits = int.wrapping_add(bits, dlen)
         }
-        read += 1
-        stop = from + run_after(records, read, record_len, literal_len - from)
+        read = int.wrapping_add(read, 1)
+        stop = int.wrapping_add(from, run_after(records, read, record_len, literal_len - from))
     }
     list.truncate(mut out, pos)
     held_word = word
