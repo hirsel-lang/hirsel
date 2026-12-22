@@ -14,12 +14,14 @@ pub type Connections: plain + key = NoConnections | LocalConnections | HostedCon
 
 /// What lowering one body reads about the whole program and adds to it. `helpers` are the
 /// release and copy bodies the bodies so far name. `known[f]` lists the result words, by
-/// index and bits, that every return of function `f` gives as the same constant; `f`
-/// returns only its other words, and its callers rebuild the listed ones.
+/// index and bits, that every return of function `f` gives as the same constant or that no
+/// caller reads; `f` returns only its other words, and its callers rebuild the listed ones.
+/// `read[f]` masks the words of its result that callers read.
 pub type Program {
     helpers: List[(u8, u32)],
     lines: List[List[u32]],
     known: List[List[(u32, u64)]],
+    read: List[u64],
     header_counts: List[u64],
     // For each function, the widest inline array a view leaving it can lend, as an
     // element stride and a size in bytes.
@@ -67,6 +69,7 @@ fn blank() -> Program {
         helpers: ir.empty_list(),
         lines: ir.empty_list(),
         known: ir.empty_list(),
+        read: ir.empty_list(),
         header_counts: ir.empty_list(),
         inline_loans: ir.empty_list(),
         positions: ir.empty_list(),
@@ -1020,8 +1023,12 @@ fn work_helper(m: source.syntax.Module, f: source.syntax.Function) -> bool {
 type Probe: codec {
     caller: u64,
     body: Option[Inline[u32, 8]],
+    // The words every return gives as one constant, whoever reads them.
+    same: List[(u32, u64)],
     words: List[(u32, u64)],
-    callees: List[u64],
+    callees: List[u32],
+    // What `native.planned` gave for the callees when this probe lowered.
+    seen: Option[Inline[u32, 8]],
     indexed: bool
 }
 
@@ -1080,38 +1087,47 @@ fn observe(
     i: u64,
     mut p: Program,
     body: Option[Inline[u32, 8]],
-    dependencies: bool,
 ) -> Probe {
     p.indexed = false
     let probe = lowered(m, c, i, true, mut p)
     // Each probe starts with no helpers. Their numbers never enter the work queue.
     p.helpers = ir.empty_list()
-    let mut callees: List[u64] = ir.empty_list()
+    let mut callees: List[u32] = ir.empty_list()
     let Ok(b) = probe else {
         return Probe(
             caller: i,
             body: None,
+            same: ir.empty_list(),
             words: ir.empty_list(),
             callees: take callees,
+            seen: None,
             indexed: false,
         )
     }
-    let words = agreed(b, words(m, c, c.signatures[i].result))
-    if dependencies || list.is_empty(words) {
-        for k in 0u64 .. list.len(b.calls) {
-            if let ir.Direct(f) = b.calls[k].callee {
-                let callee: u64 = int.widen(f)
-                if callee < list.len(c.signatures) {
-                    ir.push(mut callees, callee)
-                }
+    let n = words(m, c, c.signatures[i].result)
+    let same = agreed(b, n)
+    let words = left_out(same, p.read[i], n)
+    for k in 0u64 .. list.len(b.calls) {
+        if let ir.Direct(f) = b.calls[k].callee {
+            if int.widen::[u32, u64](f) < list.len(c.signatures) {
+                ir.push(mut callees, f)
             }
         }
     }
-    Probe(caller: i, body: body, words: take words, callees: take callees, indexed: p.indexed)
+    let seen = native.planned(p, check.NONE, callees)
+    Probe(
+        caller: i,
+        body: body,
+        same: take same,
+        words: take words,
+        callees: take callees,
+        seen: seen,
+        indexed: p.indexed,
+    )
 }
 
-// Only the initial queue sees an empty table. Keep every direct dependency
-// until ordered commit, even for probes that found constant result words.
+// Every row here lowers against an empty table. Ordered commit drops those whose callees
+// have since lost words.
 fn initial_probes(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1140,7 +1156,7 @@ fn initial_probes(
                 }
                 let i = queue[q]
                 let key = check.release_body(m, c, i, mut marks)
-                let row = observe(m, c, i, mut wp, key, true)
+                let row = observe(m, c, i, mut wp, key)
                 let Some(digest) = row.body else {
                     continue
                 }
@@ -1148,8 +1164,8 @@ fn initial_probes(
                 for k in 0u64 .. 8 {
                     ir.put_word_le(mut buf, digest[k])
                 }
-                ir.put_word_le(mut buf, list.len(row.words))
-                for (index, bits) in row.words {
+                ir.put_word_le(mut buf, list.len(row.same))
+                for (index, bits) in row.same {
                     ir.put_word_le(mut buf, index)
                     ir.put_word_le(mut buf, bits)
                 }
@@ -1185,26 +1201,30 @@ fn initial_probes(
             }
             let n: u64 = ir.word_le(buf, at + 40)
             at += 48
-            let mut words: List[(u32, u64)] = list.with_capacity(n)
+            let mut same: List[(u32, u64)] = list.with_capacity(n)
             for _ in 0u64 .. n {
                 let index: u32 = ir.word_le(buf, at)
                 let bits: u64 = ir.word_le(buf, at + 4)
-                ir.push(mut words, (index, bits))
+                ir.push(mut same, (index, bits))
                 at += 12
             }
             let size: u64 = ir.word_le(buf, at)
             at += 8
-            let mut callees: List[u64] = list.with_capacity(size)
+            let mut callees: List[u32] = list.with_capacity(size)
             for _ in 0u64 .. size {
-                let target: u64 = ir.word_le(buf, at)
+                let target: u32 = ir.word_le(buf, at)
                 ir.push(mut callees, target)
-                at += 8
+                at += 4
             }
+            let i = queue[q]
+            let words = left_out(same, p.read[i], words(m, c, c.signatures[i].result))
             let row = Probe(
-                caller: queue[q],
+                caller: i,
                 body: Some(key),
+                same: take same,
                 words: take words,
                 callees: take callees,
+                seen: None,
                 indexed: buf[at] != 0,
             )
             at += 1
@@ -1214,21 +1234,18 @@ fn initial_probes(
     take rows
 }
 
+// Whether lowering again would read the same planned words as the probe did.
 fn valid_probe(p: Program, row: Probe) -> bool {
-    for f in row.callees {
-        if !list.is_empty(p.known[f]) {
-            return false
-        }
-    }
-    true
+    native.planned(p, check.NONE, row.callees) == row.seen
 }
 
 /// The `known` result words of every function of a checked module, with no helpers yet.
 /// A function qualifies when only direct calls in this module reach it and its result is
 /// below the size whose words travel by address. Its body is
 /// lowered returning every word; a word it returns as one constant on every return is
-/// known when at most two words remain to return. A function whose callee becomes known
-/// later is lowered again, since rebuilt constants can reach its own returns.
+/// known when at most two words remain to return, and so is a word no caller reads. A
+/// function whose callee becomes known later is lowered again, since rebuilt constants can
+/// reach its own returns.
 pub fn program(m: source.syntax.Module, c: check.Checked) -> Program {
     let mut next = probes()
     let mut marks = check.type_marks(c)
@@ -1356,9 +1373,15 @@ pub fn plan_bodies(
     let mut open: List[bool] = ir.empty_list()
     let mut queued: List[bool] = ir.empty_list()
     let mut users: List[List[u64]] = ir.empty_list()
+    let mut unread: List[List[(u32, u64)]] = ir.empty_list()
     let mut queue: List[u64] = ir.empty_list()
+    let mut width: List[u64] = ir.empty_list()
     for i in 0u64 .. n {
-        let e = eligible(m, c, i)
+        ir.push(mut width, result_width(m, c, i))
+    }
+    p.read = demanded(m, c, p, width)
+    for i in 0u64 .. n {
+        let e = width[i] > 2 && (width[i] < LARGE_ARGUMENT || few_read(p.read[i], width[i]))
         ir.push(mut p.known, ir.empty_list())
         let mut count = 0u64
         if i >= list.len(m.functions) || m.functions[i].generics.len == 0 {
@@ -1372,6 +1395,7 @@ pub fn plan_bodies(
         ir.push(mut open, e)
         ir.push(mut queued, e)
         ir.push(mut users, ir.empty_list())
+        ir.push(mut unread, ir.empty_list())
         if e {
             ir.push(mut queue, i)
         }
@@ -1401,7 +1425,7 @@ pub fn plan_bodies(
         current.static_shift = static_shift
         current.counts = header_plan(p)
     }
-    let mut same = limit > 0
+    let same = limit > 0
         && previous.context == current.context
         && previous.modes == modes
         && previous.state == state
@@ -1441,51 +1465,53 @@ pub fn plan_bodies(
         if let Some(d) = key {
             ir.map_insert(mut p.probe_keys, i, d)
         }
-        // Every probe starts with the same known words as before until a
-        // function gains, changes or loses some. Recompute the suffix then.
-        same = same && next < limit
         while same && old < list.len(previous.rows) && previous.rows[old].caller < i {
-            same = list.is_empty(previous.rows[old].words)
             old += 1
         }
-        let found = same && old < list.len(previous.rows) && previous.rows[old].caller == i
-        let row = if found && key != None && previous.rows[old].body == key {
+        let kept = same
+            && next < limit
+            && key != None
+            && old < list.len(previous.rows)
+            && previous.rows[old].caller == i
+            && previous.rows[old].body == key
+            && valid_probe(p, previous.rows[old])
+        let row = if kept {
             current.reused += 1
-            ir.dup(previous.rows[old])
+            let mut kept = ir.dup(previous.rows[old])
+            kept.words = left_out(kept.same, p.read[i], width[i])
+            take kept
         } else {
             current.lowered += 1
             if let Some(take row) = take candidate && valid_probe(p, row) {
-                let mut probe = take row
-                if !list.is_empty(probe.words) {
-                    probe.callees = []
-                }
-                take probe
+                take row
             } else {
-                observe(m, c, i, mut p, key, false)
+                observe(m, c, i, mut p, key)
             }
         }
-        if found {
-            same = previous.rows[old].words == row.words
-            old += 1
-        } else {
-            same = same && list.is_empty(row.words)
-        }
-        for callee in row.callees {
-            if open[callee] {
-                ir.push(mut users[callee], i)
+        let mut settled = !list.is_empty(row.words)
+        if list.is_empty(left_out(row.same, EVERY, width[i])) {
+            for f in row.callees {
+                let callee: u64 = int.widen(f)
+                if open[callee] {
+                    ir.push(mut users[callee], i)
+                    settled = false
+                }
             }
         }
-        if !list.is_empty(row.words) {
-            p.known[i] = ir.dup(row.words)
-        }
+        let constant = !list.is_empty(row.same)
+        unread[i] = ir.dup(row.words)
         if next < limit {
             ir.push(mut current.rows, take row)
         }
         next += 1
-        if list.is_empty(p.known[i]) {
+        if !settled {
             continue
         }
+        p.known[i] = replace(mut unread[i], ir.empty_list())
         open[i] = false
+        if !constant {
+            continue
+        }
         let waiting = replace(mut users[i], ir.empty_list())
         for k in 0u64 .. list.len(waiting) {
             let u = waiting[k]
@@ -1495,26 +1521,13 @@ pub fn plan_bodies(
             }
         }
     }
+    // These waited for constants of a callee that has none.
+    for i in 0u64 .. n {
+        if open[i] {
+            p.known[i] = replace(mut unread[i], ir.empty_list())
+        }
+    }
     p
-}
-
-fn eligible(m: source.syntax.Module, c: check.Checked, i: u64) -> bool {
-    if i >= list.len(m.functions) || !direct_only(m, c, i) || c.entry == Some(ir.narrow(i)) {
-        return false
-    }
-    let f = view m.functions[i]
-    let r = c.signatures[i].result
-    if f.visibility == source.syntax.PUBLIC
-        || check.signature_only(f)
-        || f.test
-        || f.codec_value
-        || f.waits
-        || f.generics.len > 0
-        || r == types.NEVER {
-        return false
-    }
-    let n = words(m, c, r)
-    n > 2 && n < LARGE_ARGUMENT
 }
 
 const UNSEEN: u8 = 0
@@ -1523,10 +1536,10 @@ const SAME: u8 = 1
 
 const VARIES: u8 = 2
 
-// The result words, of `n`, that every return of `b` gives as one constant, when at most
-// two others remain; otherwise none. A block parameter is constant when every edge into
-// it passes that constant. The entry's parameters and those of blocks a failure or a
-// raise continues in vary. A value nothing defines on a path to a return varies there.
+// The result words, of `n`, that every return of `b` gives as one constant. A block
+// parameter is constant when every edge into it passes that constant. The entry's
+// parameters and those of blocks a failure or a raise continues in vary. A value nothing
+// defines on a path to a return varies there.
 fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
     let count: u64 = int.widen(b.values)
     let mut state: List[u8] = ir.empty_list()
@@ -1611,7 +1624,7 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
             ir.push(mut out, (ir.narrow(j), word_bits[j]))
         }
     }
-    if returns == 0 || n - list.len(out) > 2 {
+    if returns == 0 {
         return ir.empty_list()
     }
     out

@@ -1310,3 +1310,161 @@ fn a_moved_out_owner_is_not_released_again_and_the_rest_still_are() -> Result[()
     assert(rn_body(mut vm, bodies, kept, [3]) == Some([3u64]) && map.len(vm.live) == 0)
     Ok(())
 }
+
+const NARROWED: String =
+    #|type Found = Hit(Inline[u64, 20]) | Miss(u64)
+    #|type Row { id: u64, data: Inline[u64, 20], last: u64 }
+    #|fn find(n: u64) -> Found {
+    #|    if n > 90 { return Hit([n; 20]) }
+    #|    Miss(n + 1)
+    #|}
+    #|fn row(n: u64) -> Row { Row(id: n, data: [n + 1; 20], last: n * 2) }
+    #|fn hit(n: u64) -> bool {
+    #|    match find(n) {
+    #|        Hit(_) => true,
+    #|        Miss(_) => false,
+    #|    }
+    #|}
+    #|fn ends(n: u64) -> u64 {
+    #|    let r = row(n)
+    #|    r.id * 1000 + r.last
+    #|}
+    #|fn id(n: u64) -> u64 { row(n).id }
+    #|
+
+fn slot_total(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for w in b.slot_words {
+        n += int.widen(w)
+    }
+    n
+}
+
+// The tag and the two end fields are all any caller reads, so both results return in
+// registers and no caller keeps a frame for one.
+@test
+fn a_result_read_by_its_tag_or_two_fields_returns_only_those() {
+    let bodies = cost_bodies(NARROWED)
+    for i in 2u64 .. 5 {
+        assert(slot_total(bodies[i]) == 0 && !calls_runtime(bodies[i], "move_bytes"))
+    }
+    let main =
+        #|fn main() -> u64 {
+        #|    if !hit(91) || hit(90) { return 1 }
+        #|    if ends(7) != 7014 || id(9) != 9 { return 2 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave("\(NARROWED)\(main)", 42, ""))
+}
+
+// Each neighbour reads a word that the tag or field read beside it does not.
+@test
+fn a_result_someone_reads_whole_keeps_every_word() {
+    let whole =
+        #|fn copied(n: u64) -> u64 {
+        #|    let mut r = row(n)
+        #|    r.last += r.data[3]
+        #|    r.last
+        #|}
+        #|fn forwarded(n: u64) -> Row { row(n) }
+        #|fn indexed(n: u64) -> u64 { row(n).data[n] }
+        #|fn bound(n: u64) -> u64 {
+        #|    match find(n) {
+        #|        Hit(xs) => xs[2] + xs[19],
+        #|        Miss(k) => k,
+        #|    }
+        #|}
+        #|fn guarded(n: u64) -> u64 {
+        #|    if let Miss(3) = find(n) { return 30 }
+        #|    0
+        #|}
+        #|fn captured(n: u64) -> u64 {
+        #|    let r = row(n)
+        #|    let f = fn(i: u64) -> u64 { r.data[i] + r.last }
+        #|    f(1)
+        #|}
+        #|fn given(f: fn(u64) -> Row, n: u64) -> u64 { f(n).data[0] }
+        #|fn other(n: u64) -> Row { Row(id: 1, data: [n; 20], last: 2) }
+        #|fn named(n: u64) -> u64 { other(n).id + given(other, n) }
+        #|fn main() -> u64 {
+        #|    if !hit(91) || ends(7) != 7014 || id(9) != 9 { return 1 }
+        #|    if copied(5) != 16 || forwarded(4).data[19] != 5 || indexed(6) != 7 { return 2 }
+        #|    if bound(95) != 190 || bound(3) != 4 { return 3 }
+        #|    if guarded(2) != 30 || guarded(3) != 0 || guarded(95) != 0 { return 4 }
+        #|    if captured(8) != 25 || named(6) != 7 { return 5 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave("\(NARROWED)\(whole)", 42, ""))
+}
+
+// Only `id` is read, yet everything the body does besides stays: it writes the caller's
+// list, releases its owners, traps, drops a resource, charges and polls for cancellation.
+@test
+fn a_result_left_out_keeps_the_work_that_made_it() {
+    let work =
+        #|type Row { id: u64, data: Inline[u64, 20], last: u64 }
+        #|fn pushed(mut xs: List[u64], n: u64) -> Row {
+        #|    list.push(mut xs, n)
+        #|    Row(id: n, data: [n; 20], last: list.len(xs))
+        #|}
+        #|fn owned(n: u64) -> Row {
+        #|    let mut own: List[u64] = list.new()
+        #|    for i in 0u64 .. n { list.push(mut own, i) }
+        #|    Row(id: 5, data: [list.len(own); 20], last: own[n - 1])
+        #|}
+        #|fn reserved(mut m: Map[u8, u8], n: u64) -> Row {
+        #|    map.reserve(mut m, n)
+        #|    Row(id: n, data: [n; 20], last: map.len(m))
+        #|}
+        #|fn noted(out: Stdout, n: u64) -> Row {
+        #|    let held = note(out, "x")
+        #|    Row(id: n, data: [n; 20], last: n)
+        #|}
+        #|
+    let source = "\(rn_note())\(work)"
+    let good =
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let mut xs: List[u64] = []
+        #|    if pushed(mut xs, 7).id != 7 || list.len(xs) != 1 || xs[0] != 7 { return 1 }
+        #|    if owned(3).id != 5 { return 2 }
+        #|    if noted(out, 4).id != 4 { return 3 }
+        #|    42
+        #|}
+        #|
+    assert(rn_gave("\(source)\(good)", 42, "x"))
+    let trapped = rn_run("\(source)fn main() -> u64 { owned(0).id }\n")
+    assert(trapped.result == None && trapped.leaked == 0)
+    let charged =
+        #|fn main() -> u64 {
+        #|    let r = bound bytes 96 {
+        #|        let mut m: Map[u8, u8] = map.new()
+        #|        if reserved(mut m, 5).id != 5 { return 1 }
+        #|        map.insert(mut m, 1, 2)
+        #|        map.try_reserve(mut m, 5)
+        #|    }
+        #|    let Ok(Error(c)) = r else { return 2 }
+        #|    if c.requested == 184 && c.available == 0 { 42 } else { 3 }
+        #|}
+        #|
+    assert(rn_gave("\(source)\(charged)", 42, ""))
+    let tasks = "fn top(n: u64) -> u64 { owned(n).id }\nfn main(t: Tasks) -> u64 waits { top(3) }\n"
+    let (m, _, bodies) = wf_lower("\(source)\(tasks)")
+    for cancel in [true, false] {
+        let mut vm = rn_vm()
+        vm.cancel = cancel
+        let got = rn_body(mut vm, bodies, wf_fn_index(m, "top"), [3])
+        assert(
+            got
+                == (
+                    if cancel {
+                        None
+                    } else {
+                        Some([5u64])
+                    }
+                )
+                && map.len(vm.live) == 0,
+        )
+    }
+}

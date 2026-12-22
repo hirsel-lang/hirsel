@@ -1,0 +1,285 @@
+// Which words of a function's result its callers read. A word nobody reads need not be
+// returned: the function leaves it out, and each caller puts zero in its place. The body
+// still runs as written, so its calls, writes, traps and charges stay.
+
+/// The mask of a result read whole.
+const EVERY: u64 = 18446744073709551615
+
+// `read[f]` is the result words of function `f` that some call reads, or EVERY. `holders`
+// maps an immutable local bound to the result of one such call to the function. `inside`
+// lists the expressions whose reads the expression or statement around them accounts for.
+type Reads {
+    read: List[u64],
+    holders: Map[u32, u32],
+    inside: Map[u32, bool]
+}
+
+// The words of the result of a function that may leave some out, or zero.
+fn result_width(m: source.syntax.Module, c: check.Checked, i: u64) -> u64 {
+    if i >= list.len(m.functions) || !direct_only(m, c, i) || c.entry == Some(ir.narrow(i)) {
+        return 0
+    }
+    let f = view m.functions[i]
+    let r = c.signatures[i].result
+    if f.visibility == source.syntax.PUBLIC
+        || check.signature_only(f)
+        || f.test
+        || f.codec_value
+        || f.waits
+        || f.generics.len > 0
+        || r == types.NEVER {
+        return 0
+    }
+    words(m, c, r)
+}
+
+// By function, the result words its callers read. Only a plain result of `width[f]` words
+// can lose any: nothing releases it, and a copy of it owes nobody the words left out.
+fn demanded(m: source.syntax.Module, c: check.Checked, p: Program, width: List[u64]) -> List[u64] {
+    let mut r = Reads(read: ir.empty_list(), holders: map.new(), inside: map.new())
+    let mut some = false
+    for i in 0u64 .. list.len(width) {
+        let sheds = width[i] > 2
+            && width[i] < WIDE
+            && !m.functions[i].secret_fn
+            && !m.functions[i].private_kernel
+            && !pinned(m, p, i)
+            && types.plain(m, c.tys, c.field_ty, c.signatures[i].result)
+        some = some || sheds
+        ir.push(
+            mut r.read,
+            if sheds {
+                0u64
+            } else {
+                EVERY
+            },
+        )
+    }
+    if !some {
+        return replace(mut r.read, ir.empty_list())
+    }
+    for s in 0u64 .. list.len(m.stmts) {
+        match m.stmts[s] {
+            Let(name: n, mutable: mutable, value: v, ..) => {
+                let Some(f) = narrow_call(m, c, r, v) else {
+                    continue
+                }
+                if check.spelled(m, n, "_") {
+                    ir.map_insert(mut r.inside, v.index, true)
+                } else if !mutable && c.local_ty[int.widen(c.binds[s])] == c.signatures[f].result {
+                    ir.map_insert(mut r.holders, c.binds[s], ir.narrow(f))
+                    ir.map_insert(mut r.inside, v.index, true)
+                }
+            }
+            Eval(v) => if narrow_call(m, c, r, v) != None {
+                ir.map_insert(mut r.inside, v.index, true)
+            },
+            _ => {}
+        }
+    }
+    let count = list.len(c.kind)
+    for i in 0u64 .. count {
+        match source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) {
+            Field(base: b, ..) if c.kind[i] == check.FIELD => {
+                if part_of(m, c, r, source.syntax.ExprId(index: ir.narrow(i))) != None {
+                    ir.map_insert(mut r.inside, b.index, true)
+                }
+            }
+            Match(subject: x, arms: arms, ..) => {
+                if let Some((f, at, _)) = part_of(m, c, r, x) {
+                    ir.map_insert(mut r.inside, x.index, true)
+                    for k in check.low(arms) .. check.high(arms) {
+                        pattern_reads(m, c, mut r, f, at, m.arms[k].pattern)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut called: List[bool] = ir.empty_list()
+    ir.fill(mut called, list.len(r.read), false)
+    for i in 0u64 .. count {
+        let kind = c.kind[i]
+        if kind != check.LOCAL
+            && kind != check.FUNCTION
+            && kind != check.FUNCTION_VALUE
+            && kind != check.FIELD {
+            continue
+        }
+        if kind == check.FUNCTION && int.widen(c.target[i]) < list.len(called) {
+            called[int.widen(c.target[i])] = true
+        }
+        if ir.map_contains(r.inside, ir.narrow(i)) {
+            continue
+        }
+        if let Some((f, at, t)) = part_of(m, c, r, source.syntax.ExprId(index: ir.narrow(i))) {
+            note_read(m, c, mut r, f, at, t)
+        } else if kind == check.FUNCTION || kind == check.FUNCTION_VALUE {
+            // A named function can be called where no expression shows the read.
+            let f: u64 = int.widen(c.target[i])
+            if f < list.len(r.read) {
+                r.read[f] = EVERY
+            }
+        }
+    }
+    // What no expression calls, the lowering itself may.
+    for f in 0u64 .. list.len(called) {
+        if !called[f] {
+            r.read[f] = EVERY
+        }
+    }
+    replace(mut r.read, ir.empty_list())
+}
+
+fn pinned(m: source.syntax.Module, p: Program, f: u64) -> bool {
+    let unit: u64 = int.widen(m.functions[f].unit)
+    unit < list.len(p.verifier_units) && p.verifier_units[unit]
+}
+
+// The function a call names, when its result can still lose words.
+fn narrow_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: Reads,
+    e: source.syntax.ExprId,
+) -> Option[u64] {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] != check.FUNCTION {
+        return None
+    }
+    let Call(..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    let f: u64 = int.widen(c.target[at])
+    if f >= list.len(r.read) || r.read[f] == EVERY || c.types[at] != c.signatures[f].result {
+        return None
+    }
+    Some(f)
+}
+
+// The part of a call's result that `e` names through fields alone: the function, the
+// part's first word and its type.
+fn part_of(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: Reads,
+    e: source.syntax.ExprId,
+) -> Option[(u64, u64, u32)] {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == check.LOCAL {
+        let f: u64 = int.widen(ir.map_get(r.holders, c.target[at])?)
+        return Some((f, 0, c.signatures[f].result))
+    }
+    if c.kind[at] == check.FUNCTION {
+        let f = narrow_call(m, c, r, e)?
+        return Some((f, 0, c.signatures[f].result))
+    }
+    if c.kind[at] != check.FIELD {
+        return None
+    }
+    let Field(base: b, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    let (f, first, t) = part_of(m, c, r, b)?
+    if !types.is_product(c.tys, t) || compact(c, t) {
+        return None
+    }
+    Some((f, first + offset_of(m, c, t, int.widen(c.target[at])), c.types[at]))
+}
+
+fn note_read(m: source.syntax.Module, c: check.Checked, mut r: Reads, f: u64, first: u64, t: u32) {
+    note_words(mut r, f, first, words(m, c, t))
+}
+
+fn note_words(mut r: Reads, f: u64, first: u64, count: u64) {
+    if first + count > 63 {
+        r.read[f] = EVERY
+        return
+    }
+    r.read[f] = r.read[f] | (((1u64 << count) - 1) << first)
+}
+
+// Note the words pattern `p` tests or binds in the part that starts at word `first`.
+fn pattern_reads(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut r: Reads,
+    f: u64,
+    first: u64,
+    p: source.syntax.PatId,
+) {
+    let at: u64 = int.widen(p.index)
+    let t = c.pat_ty[at]
+    let kind = c.pat_kind[at]
+    if kind == patterns.P_WILD {
+        return
+    }
+    if kind == patterns.P_ALT {
+        let Alt(items: items) = source.syntax.pattern_of(m, p) else {
+            note_read(m, c, mut r, f, first, t)
+            return
+        }
+        for k in check.low(items) .. check.high(items) {
+            pattern_reads(m, c, mut r, f, first, m.pat_fields[k].pattern)
+        }
+        return
+    }
+    if compact(c, t) || kind != patterns.P_TAG && kind != patterns.P_RECORD {
+        note_read(m, c, mut r, f, first, t)
+        return
+    }
+    let tagged = kind == patterns.P_TAG
+    if tagged {
+        note_words(mut r, f, first, 1)
+    }
+    let fields = match source.syntax.pattern_of(m, p) {
+        Bind(..) if tagged => return,
+        Ctor(fields: fs, ..) => fs,
+        TuplePattern(items: fs, ..) => fs,
+        _ => {
+            note_read(m, c, mut r, f, first, t)
+            return
+        }
+    }
+    let parts = if tagged {
+        types.payload(m, c.tys, c.field_ty, t, c.pat_target[at])
+    } else {
+        patterns.record_payload(m, c.tys, c.field_ty, t)
+    }
+    for k in check.low(fields) .. check.high(fields) {
+        let mut start = first
+        if tagged {
+            start += 1
+        }
+        for i in 0u64 .. int.widen(c.pat_field[k]) {
+            start += words(m, c, parts[i])
+        }
+        pattern_reads(m, c, mut r, f, start, m.pat_fields[k].pattern)
+    }
+}
+
+// The words of an `n`-word result its function leaves out, each with the bits its callers
+// put there: those every return gives as the constant in `same`, and those outside `read`.
+// None are left out unless at most two remain.
+fn left_out(same: List[(u32, u64)], read: u64, n: u64) -> List[(u32, u64)] {
+    let mut out: List[(u32, u64)] = ir.empty_list()
+    let mut k = 0u64
+    for j in 0u64 .. n {
+        if k < list.len(same) && int.widen(same[k].0) == j {
+            ir.push(mut out, same[k])
+            k += 1
+        } else if n < WIDE && ((read >> j) & 1) == 0 {
+            ir.push(mut out, (ir.narrow(j), 0u64))
+        }
+    }
+    if n - list.len(out) > 2 {
+        return ir.empty_list()
+    }
+    out
+}
+
+// Whether leaving out the words nobody reads is enough to return an `n`-word result in
+// registers.
+fn few_read(read: u64, n: u64) -> bool {
+    n < WIDE && int.count_ones(read) <= 2
+}
