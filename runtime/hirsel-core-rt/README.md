@@ -121,7 +121,8 @@ a bridge, reserves bytes and steps, runs a separate kernel context, copies
 the cause chain before teardown and verifies child END against parent
 TAKE. The bridge profile supports owner-free inputs up to 32,000 bytes,
 a word result, and handover frames without descriptor transfer.
-[Schedule verification](schedule.hirsel) parses the simulator's root
+The `format36` module reads and verifies unit streams without a scheduler.
+[Schedule verification](schedule.hirsel) in `recorded` parses the simulator's root
 manifest, checks dispatch order, advances the disk and TCP plans, checks
 handover frames, and compares a recorded trace and scripted replay.
 
