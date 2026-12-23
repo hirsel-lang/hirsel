@@ -173,7 +173,9 @@ row naming one is reported as uncovered.
   offline, and checks and tests it there. Each run makes a fresh copy.
 * A package whose tests hold a `ReadOnlyDir` over a changed path runs only the tests that can
   receive it. A test qualifies unless every parameter is a known capability other than a
-  directory.
+  directory. A test that takes `Exec` always qualifies, because the manifest does not say what
+  the programs it starts read. When no declared read reaches the change, the plan names the
+  package as `untracked` and does not select it.
 * The relevant gates are those a workflow runs.
 * Required tests come from the manifest's sources. The native listing must agree with them,
   and the report must hold exactly one passing row for each. `--need DEFINITION` also fails the
@@ -184,8 +186,25 @@ row naming one is reported as uncovered.
 * `executed` counts tests that ran now. `reused` counts recorded passes and is never fresh
   evidence. The `test` command and the gates still accept only executions.
 
+### Exec tests
+
+Tests that start programs run only under an approval for their package:
+
+```bash
+policy=target/tooling-exec.hdata
+hirsel_ci dev run origin/main \
+  --exec "tools/ci/tooling/exec_laws $(sha256sum "$policy" | cut -d' ' -f1) $policy cat,sh"
+```
+
+Write the policy file yourself and read it before approving it. The runner never writes one. The approval names the
+package, the file's SHA-256 digest, and the file and profiles exactly as the manifest declares them.
+A missing approval, a different file or profile list, or a kit that refuses the grant leaves the
+package `uncovered`, with no test credited. The digest is compared before and after the tests.
+Exec tests always execute. The approval does not name a kit: record `hirsel version --json` with
+the result.
+
 A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
-approved, tests that need an Exec policy, a fixture workspace or a generated fixture, a missing
+approved, Exec tests without a matching approval, tests that need a fixture workspace or a generated fixture, a missing
 lock (the plan prints the command that writes it),
 or a change that the installed kit was built without (`core/core`, toolchain libraries,
 `compiler/` and `runtime/`). Check those parts with the commands above or a kit built from the

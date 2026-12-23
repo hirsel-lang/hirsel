@@ -4,7 +4,8 @@
 type Law {
     name: String,
     live: bool,
-    dir: bool
+    dir: bool,
+    exec: bool
 }
 
 type Reads {
@@ -87,8 +88,10 @@ fn refusal_cases(doc: Doc) -> Result[u64, String] {
 }
 
 // Only a parameter can carry a live capability into a test. Any type but these may be a
-// directory.
-fn takes_directory(raw: Bytes, tokens: List[source.lex.Token], start: u64) -> bool {
+// directory, or start a program that reads one.
+fn takes_files(raw: Bytes, tokens: List[source.lex.Token], start: u64) -> (bool, bool) {
+    let mut dir = false
+    let mut exec = false
     let mut at = start
     while at + 1 < list.len(tokens) && !source.lex.spelled(raw, tokens[at].span, ")") {
         if source.lex.spelled(raw, tokens[at].span, ":") {
@@ -103,17 +106,18 @@ fn takes_directory(raw: Bytes, tokens: List[source.lex.Token], start: u64) -> bo
                 "Telemetry",
                 "Net",
                 "Env",
-                "Exec",
             ] {
                 known = known || source.lex.spelled(raw, tokens[at + 1].span, ty)
             }
-            if !known {
-                return true
+            if source.lex.spelled(raw, tokens[at + 1].span, "Exec") {
+                exec = true
+            } else if !known {
+                dir = true
             }
         }
         at += 1
     }
-    false
+    (dir, exec)
 }
 
 fn module_laws(mut laws: List[Law], prefix: String, raw: Bytes) -> Result[(), String] {
@@ -141,8 +145,12 @@ fn module_laws(mut laws: List[Law], prefix: String, raw: Bytes) -> Result[(), St
             return Error("incomplete @test in \(prefix)")
         }
         let live = !source.lex.spelled(raw, tokens[at + 1].span, ")")
-        let dir = live && takes_directory(raw, tokens, at + 1)
-        list.push(mut laws, Law(name: clone(names[next]), live: live, dir: dir))
+        let (dir, exec) = if live {
+            takes_files(raw, tokens, at + 1)
+        } else {
+            (false, false)
+        }
+        list.push(mut laws, Law(name: clone(names[next]), live: live, dir: dir, exec: exec))
         next += 1
     }
     if next != list.len(names) {
@@ -297,14 +305,18 @@ fn choose(g: Graph, changes: List[String], reads: List[(String, List[Reads])]) -
     out
 }
 
-fn chosen_laws(laws: List[Law], only: Option[List[Reads]]) -> List[Law] {
+// `programs` says that the package's tests hold Exec, which an unknown parameter type could carry.
+fn chosen_laws(laws: List[Law], only: Option[List[Reads]], programs: bool) -> List[Law] {
     let Some(items) = only else {
         return clone(laws)
     }
     let mut out: List[Law] = []
     for law in laws {
         for item in items {
-            if law.dir && (item.test == None || item.test == Some(clone(law.name))) {
+            // The manifest does not say what a started program reads.
+            if law.exec
+                || law.dir
+                    && (programs || item.test == None || item.test == Some(clone(law.name))) {
                 list.push(mut out, clone(law))
                 break
             }
@@ -336,6 +348,7 @@ fn unprovable(
     g: Graph,
     p: Package,
     approved: List[String],
+    execs: List[ExecApproval],
 ) -> Result[Option[String], String] waits {
     let root = workspace(g, p.dir)
     if staged_root(root) || nested_standalone(g, root) {
@@ -353,8 +366,8 @@ fn unprovable(
     if !p.tests {
         return Ok(None)
     }
-    if list.contains(p.test_grants, "Exec") {
-        return Ok(Some("tests need an installed kit"))
+    if let Some(why) = exec_blocked(h, p, execs)? {
+        return Ok(Some(take why))
     }
     if let Some(fixture) = test_fixture(p.dir) {
         if string.contains(fixture, "=\(INPUTS)/") {
@@ -553,6 +566,14 @@ fn test_words(g: Graph, p: Package, root: String, tail: List[String]) -> List[St
     words
 }
 
+fn exec_unchanged(h: Host, p: Package, execs: List[ExecApproval]) -> Result[(), Stop] waits {
+    match exec_blocked(h, p, execs) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Error(Uncovered(take why)),
+        Error(why) => Error(Failed(take why)),
+    }
+}
+
 fn run_laws(
     h: Host,
     g: Graph,
@@ -560,9 +581,18 @@ fn run_laws(
     all: List[Law],
     laws: List[Law],
     refusals: u64,
-) -> Result[Tally, String] waits {
+    execs: List[ExecApproval],
+) -> Result[Tally, Stop] waits {
     let root = workspace(g, p.dir)
-    listed_laws(child(h, "hirsel", test_words(g, p, root, ["--all", "--list", "--json"]))?, all)?
+    let listing = child(h, "hirsel", test_words(g, p, root, ["--all", "--list", "--json"]))
+        ?=> |why| Failed(why)
+    listed_laws(listing, all) ?=> |why| Failed(why)
+    let mut exec = ""
+    if list.contains(p.test_grants, "Exec") {
+        let at = relative(p.dir, "hirsel.hdata") ?=> |why| Failed(why)
+        let doc = document(h.root, at) ?=> |why| Failed(why)
+        exec = exec_grant(doc) ?=> |why| Uncovered(why)
+    }
     let mut total = Tally(executed: 0, reused: 0, refusals: 0)
     let mut pending = refusals
     // A grant on the command line forces every selected test to execute, so grant-free laws
@@ -585,22 +615,40 @@ fn run_laws(
         if live {
             for grant in p.test_grants {
                 list.push(mut words, "--grant")
-                list.push(mut words, clone(grant))
+                list.push(
+                    mut words,
+                    if grant == "Exec" {
+                        "Exec=\(exec)"
+                    } else {
+                        clone(grant)
+                    },
+                )
             }
         }
         if pending > 0 {
             list.push(mut words, "--refusals")
         }
-        let report = child(h, "hirsel", test_words(g, p, root, words))?
-        let tally = development_verdict(report, part, pending)?
+        let words = test_words(g, p, root, words)
+        let report = if exec == "" {
+            child(h, "hirsel", words) ?=> |why| Failed(why)
+        } else {
+            // An earlier test could have replaced the policy file, and so could this one.
+            exec_unchanged(h, p, execs)?
+            let text = exec_report(h, words)?
+            exec_unchanged(h, p, execs)?
+            take text
+        }
+        let tally = development_verdict(report, part, pending) ?=> |why| Failed(why)
         pending = 0
         if !live && tally.executed > 0 {
             show(
                 h, "\(p.dir): \(tally.executed) grant-free tests had no recorded pass for these inputs",
-            )?
+            )
+                ?=> |why| Failed(why)
         }
         if live {
-            show(h, "\(p.dir): \(tally.executed) tests take a capability and always execute")?
+            show(h, "\(p.dir): \(tally.executed) tests take a capability and always execute")
+                ?=> |why| Failed(why)
         }
         total.executed += tally.executed
         total.reused += tally.reused
@@ -615,12 +663,14 @@ fn development(
     files: List[String],
     argv: List[String],
 ) -> Result[(), String] waits {
-    let usage = "dev plan|run BASE [--grant Fs|Net|Telemetry|Foreign]... [--need DEFINITION]..."
+    let usage =
+        "dev plan|run BASE [--grant Fs|Net|Telemetry|Foreign]... [--exec 'PACKAGE SHA256 FILE NAMES']... [--need DEFINITION]..."
     if list.len(argv) < 3 || (argv[1] != "plan" && argv[1] != "run") {
         return Error(take usage)
     }
     let mut approved: List[String] = []
     let mut needs: List[String] = []
+    let mut execs: List[ExecApproval] = []
     let mut i = 3u64
     while i < list.len(argv) {
         if i + 1 >= list.len(argv) {
@@ -628,6 +678,14 @@ fn development(
         }
         if argv[i] == "--grant" && needs_approval(argv[i + 1]) {
             add(mut approved, argv[i + 1])
+        } else if argv[i] == "--exec" {
+            let row = exec_approval(argv[i + 1])?
+            for old in execs {
+                if old.dir == row.dir {
+                    return Error("repeated --exec for \(row.dir)")
+                }
+            }
+            list.push(mut execs, take row)
         } else if argv[i] == "--need" && argv[i + 1] != "" {
             add(mut needs, argv[i + 1])
         } else {
@@ -646,6 +704,11 @@ fn development(
     }
 
     let g = read_graph(h, mut checkout, files)?
+    for row in execs {
+        if !contains_dir(g.nodes, row.dir) {
+            return Error("unknown package \(row.dir)")
+        }
+    }
     let mut reads: List[(String, List[Reads])] = []
     for p in g.nodes {
         if p.tests {
@@ -665,13 +728,15 @@ fn development(
     let mut work: List[(Package, List[Law], List[Law], u64)] = []
     let mut planned: List[Law] = []
     let mut copies: List[String] = []
+    let mut chosen: List[String] = []
     for choice in choose(g, changes, reads) {
+        add(mut chosen, choice.dir)
         show(h, "select \(choice.dir): \(choice.why)")?
         for p in g.nodes {
             if p.dir != choice.dir {
                 continue
             }
-            let blocked = unprovable(h, g, p, approved)?
+            let blocked = unprovable(h, g, p, approved, execs)?
             if option.is_none(choice.only) {
                 if let Some(why) = view blocked {
                     list.push(mut gaps, "\(p.dir): \(why)")
@@ -691,9 +756,12 @@ fn development(
             match required_laws(h.root, files, p.dir, doc) {
                 Error(why) => list.push(mut gaps, "\(p.dir): \(why)"),
                 Ok(all) => {
-                    let laws = chosen_laws(all, choice.only)
+                    let laws = chosen_laws(all, choice.only, list.contains(p.test_grants, "Exec"))
                     if list.is_empty(laws) {
-                        show(h, "  no test with that grant takes a directory, so none can read it")?
+                        show(
+                            h,
+                            "  no test with that grant takes a directory or starts a program, so none can read it",
+                        )?
                         continue
                     }
                     if let Some(why) = view blocked {
@@ -718,6 +786,13 @@ fn development(
                     list.push(mut work, (clone(p), clone(all), take laws, refusals))
                 },
             }
+        }
+    }
+    for p in g.nodes {
+        if list.contains(p.test_grants, "Exec") && !list.contains(chosen, p.dir) {
+            show(
+                h, "untracked \(p.dir): its tests start programs, and no declared read reaches this change",
+            )?
         }
     }
     let mut names: List[String] = []
@@ -761,8 +836,12 @@ fn development(
     }
     let mut total = Tally(executed: 0, reused: 0, refusals: 0)
     for (p, all, laws, refusals) in work {
-        match run_laws(h, g, p, all, laws, refusals) {
-            Error(why) => list.push(mut failed, "\(p.dir): \(why)"),
+        match run_laws(h, g, p, all, laws, refusals, execs) {
+            Error(Failed(why)) => list.push(mut failed, "\(p.dir): \(why)"),
+            Error(Uncovered(why)) => {
+                show(h, "uncovered \(p.dir): \(why)")?
+                list.push(mut gaps, "\(p.dir): \(why)")
+            },
             Ok(tally) => {
                 show(
                     h, "pass \(p.dir) executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)",
