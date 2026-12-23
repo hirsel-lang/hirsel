@@ -236,3 +236,197 @@ fn refused_read(mut c: Ctx, k: u32) -> Refusal {
     }
     ir.dup(c.inspection.refusals[0].1)
 }
+
+// The declarations a refusal leaves in doubt: each refused one, and each whose written header or
+// initialiser names one in doubt. Names are compared as written, so a shared name errs to silence.
+type Doubt {
+    rows: Map[String, u64],
+    named_by: List[List[u64]],
+    doubted: List[bool],
+    // The token and row of each declared name, in source order.
+    declared: List[(u32, u64)],
+}
+
+fn doubt_row(m: source.syntax.Module, mut d: Doubt, t: u32) -> u64 {
+    let name = token_text(m, t)
+    if let Some(row) = ir.map_get(d.rows, name) {
+        return row
+    }
+    let row = list.len(d.named_by)
+    ir.map_insert(mut d.rows, take name, row)
+    ir.push(mut d.named_by, ir.empty_list())
+    ir.push(mut d.doubted, false)
+    row
+}
+
+// Each declaration of the program by its name token, with where the part checked with it ends.
+fn declared_names(m: source.syntax.Module) -> List[(u32, u32)] {
+    let units = program_units(m)
+    let mut out: List[(u32, u32)] = ir.empty_list()
+    for x in m.records {
+        if x.unit < units {
+            ir.push(mut out, (x.name, NONE))
+        }
+    }
+    for x in m.sums {
+        if x.unit < units {
+            ir.push(mut out, (x.name, NONE))
+        }
+    }
+    for x in m.aliases {
+        if x.unit < units {
+            ir.push(mut out, (x.name, NONE))
+        }
+    }
+    for x in m.constants {
+        if x.unit < units {
+            ir.push(mut out, (x.name, NONE))
+        }
+    }
+    for f in m.functions {
+        if f.unit >= units {
+            continue
+        }
+        let end = if signature_only(f) {
+            NONE
+        } else {
+            source.syntax.expr_span(m, f.body).start
+        }
+        ir.push(mut out, (f.name, end))
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+fn no_doubt(m: source.syntax.Module) -> Doubt {
+    let mut d = Doubt(
+        rows: map.new(),
+        named_by: ir.empty_list(),
+        doubted: ir.empty_list(),
+        declared: ir.empty_list(),
+    )
+    let names = declared_names(m)
+    for (t, _) in names {
+        let row = doubt_row(m, mut d, t)
+        ir.push(mut d.declared, (t, row))
+    }
+    let units = program_units(m)
+    for x in m.sums {
+        if x.unit >= units {
+            continue
+        }
+        let sum = doubt_row(m, mut d, x.name)
+        for j in low(x.variants) .. high(x.variants) {
+            let row = doubt_row(m, mut d, m.variants[j].name)
+            ir.push(mut d.named_by[sum], row)
+        }
+    }
+    for k in 0u64 .. list.len(names) {
+        let (t, end) = names[k]
+        let next: u64 = if k + 1 < list.len(names) {
+            int.widen(names[k + 1].0)
+        } else {
+            list.len(m.tokens)
+        }
+        for at in int.widen::[u32, u64](t) + 1 .. next {
+            let token = source.syntax.token(m, ir.narrow(at))
+            if token.span.start >= end {
+                break
+            }
+            if token.kind != source.lex.IDENT {
+                continue
+            }
+            if let Some(row) = ir.map_get(d.rows, token_text(m, ir.narrow(at))) {
+                ir.push(mut d.named_by[row], d.declared[k].1)
+            }
+        }
+    }
+    take d
+}
+
+fn put_in_doubt(mut d: Doubt, row: u64) {
+    let mut work: List[u64] = [row]
+    while let Some(at) = ir.pop(mut work) {
+        if replace(mut d.doubted[at], true) {
+            continue
+        }
+        for by in d.named_by[at] {
+            ir.push(mut work, by)
+        }
+    }
+}
+
+fn doubted(m: source.syntax.Module, doubt: Option[Doubt], t: u32) -> bool {
+    let Some(d) = view doubt else {
+        return false
+    }
+    match ir.map_get(d.rows, token_text(m, t)) {
+        Some(row) => d.doubted[row],
+        None => false,
+    }
+}
+
+// Record refusal `r` of the declaration token `t` names and go on. Outside inspection, and for a
+// declaration of the toolchain, the first refusal ends the check.
+fn decline(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut doubt: Option[Doubt],
+    t: u32,
+    take r: Refusal,
+) -> Result[(), Refusal] {
+    if !c.inspection.enabled {
+        return Error(take r)
+    }
+    let mut d = opened_doubt(m, mut doubt)
+    let Some(row) = ir.map_get(d.rows, token_text(m, t)) else {
+        return Error(take r)
+    }
+    put_in_doubt(mut d, row)
+    keep_refusal(mut c, mut doubt, take d, take r)
+    Ok(())
+}
+
+// As `decline`, for a refusal whose declaration is not at hand. An attribute stands before the name
+// it belongs to, so the declaration before the refusal and the one after it are both in doubt.
+fn decline_at(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut doubt: Option[Doubt],
+    take r: Refusal,
+) -> Result[(), Refusal] {
+    if !c.inspection.enabled {
+        return Error(take r)
+    }
+    let mut d = opened_doubt(m, mut doubt)
+    let mut before: Option[u64] = None
+    let mut after: Option[u64] = None
+    for (t, row) in d.declared {
+        if source.syntax.token(m, t).span.start > r.span.start {
+            after = Some(row);
+            break
+        }
+        before = Some(row)
+    }
+    if let Some(row) = before {
+        put_in_doubt(mut d, row)
+    }
+    if let Some(row) = after {
+        put_in_doubt(mut d, row)
+    }
+    keep_refusal(mut c, mut doubt, take d, take r)
+    Ok(())
+}
+
+fn opened_doubt(m: source.syntax.Module, mut doubt: Option[Doubt]) -> Doubt {
+    match replace(mut doubt, None) {
+        Some(take d) => take d,
+        None => no_doubt(m),
+    }
+}
+
+fn keep_refusal(mut c: Ctx, mut doubt: Option[Doubt], take d: Doubt, take r: Refusal) {
+    doubt = Some(take d)
+    ir.push(mut c.inspection.refusals, (DeclarationItem, take r))
+    abandon_body(mut c)
+}
