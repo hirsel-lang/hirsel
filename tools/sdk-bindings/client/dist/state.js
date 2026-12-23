@@ -1,5 +1,5 @@
 /**
- * @import {CodecDefinition} from './protocol/codec.js'
+ * @import {CodecDefinition, CodecShape} from './protocol/codec.js'
  */
 import { frameDefinitions, makeCodec } from './protocol/codec.js';
 /**
@@ -483,10 +483,13 @@ export function managedFrames() {
     (structuredClone(definitions[0])));
     if (frame.kind !== 1)
         throw new TypeError('Expected Frame');
-    const welcome = frame.body.find(row => row.name === 'Welcome');
-    if (welcome?.fields.length !== 13)
-        throw new TypeError('Expected Welcome');
-    welcome.fields.push([3], [1]);
+    const fields = frame.body.find(row => row.name === 'Welcome')?.fields;
+    if (fields?.length !== 13 || !fields.every((/**
+     * @returns {field is CodecShape}
+     */
+    (field) => Array.isArray(field))))
+        throw new TypeError('Expected positional Welcome');
+    fields.push([3], [1]);
     definitions[0] = frame;
     return (/**
      * @type {typeof makeCodec<Frame>}

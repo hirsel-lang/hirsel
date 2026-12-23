@@ -1,4 +1,4 @@
-import {frameDefinitions, makeCodec, type CodecDefinition} from './protocol/codec.js';
+import {frameDefinitions, makeCodec, type CodecDefinition, type CodecShape} from './protocol/codec.js';
 import type {Frame, StorePosition} from './protocol/frame.js';
 
 type Welcome = Extract<Frame, {tag: 'Welcome'}>;
@@ -368,9 +368,9 @@ export function managedFrames() {
   const definitions = frameDefinitions.slice();
   const frame = structuredClone(definitions[0]) as CodecDefinition;
   if (frame.kind !== 1) throw new TypeError('Expected Frame');
-  const welcome = frame.body.find(row => row.name === 'Welcome');
-  if (welcome?.fields.length !== 13) throw new TypeError('Expected Welcome');
-  welcome.fields.push([3], [1]);
+  const fields = frame.body.find(row => row.name === 'Welcome')?.fields;
+  if (fields?.length !== 13 || !fields.every((field): field is CodecShape => Array.isArray(field))) throw new TypeError('Expected positional Welcome');
+  fields.push([3], [1]);
   definitions[0] = frame;
   return makeCodec<Frame>([19, 0], definitions);
 }
