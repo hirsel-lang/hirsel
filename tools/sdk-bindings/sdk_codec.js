@@ -59,55 +59,18 @@ export function stableSpan(bytes) {
   return new Uint8Array(buffer, byteOffset.call(bytes), byteLength.call(bytes));
 }
 
-class FixedPlan {
-  constructor(maxBytes, maxNodes, maxDepth) {
-    this.maxBytes = maxBytes; this.remaining = maxNodes; this.maxDepth = maxDepth;
-    this.depth = 0; this.size = 0; this.inverted = false; this.writes = [];
-  }
+// A compute call's arguments, held whole before the guest is asked for room.
+class BoundedWriter extends Writer {
+  constructor(maxBytes, maxNodes, maxDepth) { super(); this.maxBytes = maxBytes; this.remaining = maxNodes; this.maxDepth = maxDepth; this.depth = 0; }
   enter() { if (--this.remaining < 0 || ++this.depth > this.maxDepth) oor('compute codec traversal limit'); }
   leave() { this.depth--; }
-  reserve(w) { if (w > this.maxBytes - this.size) oor('compute wire size limit'); const at = this.size; this.size += w; return at; }
-  scalar(width, set, value, little) { this.writes.push({at: this.reserve(width), width, set, value, little}); }
-  byte(n) { this.scalar(1, dataView.setUint8, this.inverted ? n ^ 255 : n, true); }
-  count(n) { checkCount(n); this.u32(n); }
-  u32(n) { this.scalar(4, dataView.setUint32, this.inverted ? ~n : n, true); }
-  u64(v) { this.scalar(8, dataView.setBigUint64, this.inverted ? ~v : v, true); }
-  put(bytes) {
-    const v = stableSpan(bytes), width = v.length, at = this.reserve(width);
-    if (width) this.writes.push({at, width, value: new Uint8Array(v), inverted: this.inverted});
-  }
-  string(v) {
-    if (typeof v !== 'string') bad('expected String');
-    let width = 0; const room = this.maxBytes - this.size - 4;
-    if (v.length > room) oor('compute wire size limit');
-    for (let i = 0; i < v.length; i++) {
-      const u = v.charCodeAt(i);
-      if (u < 0x80) width++;
-      else if (u < 0x800) width += 2;
-      else if (u < 0xd800 || u >= 0xe000) width += 3;
-      else { const l = v.charCodeAt(++i); if (u >= 0xdc00 || !(l >= 0xdc00 && l < 0xe000)) bad('unpaired surrogate'); width += 4; }
-      if (width > room) oor('compute wire size limit');
-    }
-    this.count(width); const at = this.reserve(width);
-    if (width) this.writes.push({at, width, value: v});
-  }
-  identity(start) {
-    const key = new Uint8Array(this.size - start), view = new DataView(key.buffer);
-    for (let i = this.writes.length - 1; i >= 0; i--) {
-      const r = this.writes[i]; if (r.at < start) break; this.writeRow(r, key, view, r.at - start);
-    }
-    return keyString(key);
-  }
-  writeRow(r, b, view, at) {
-    if (r.set) r.set.call(view, at, r.value, r.little);
-    else if (typeof r.value === 'string') text.encodeInto(r.value, b.subarray(at, at + r.width));
-    else if (!r.inverted) b.set(r.value, at);
-    else for (let i = 0; i < r.width; i++) b[at + i] = r.value[i] ^ 255;
-  }
+  fit(n) { if (n > this.maxBytes - this.size) oor('compute wire size limit'); }
+  reserve(n) { this.fit(n); return super.reserve(n); }
+  put(b) { super.put(stableSpan(b)); }
+  string(v, key) { if (typeof v === 'string') this.fit(v.length + 4); super.string(v, key); }
   writeInto(b) {
     if (!(b instanceof Uint8Array) || b.byteLength !== this.size) bad('expected the measured frame destination');
-    const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
-    for (const r of this.writes) this.writeRow(r, b, view, r.at);
+    b.set(this.bytes.subarray(0, this.size));
   }
 }
 
@@ -409,7 +372,7 @@ export function planArguments(parameters, values, {maxBytes, maxNodes, maxDepth}
   if (![maxBytes, maxNodes, maxDepth].every(n => Number.isSafeInteger(n) && n >= 0)) {
     throw new RangeError('invalid compute codec limit');
   }
-  const plan = new FixedPlan(maxBytes, maxNodes, maxDepth);
+  const plan = new BoundedWriter(maxBytes, maxNodes, maxDepth);
   parameters.forEach(({root, definitions}, i) => compileWriter(root, definitions, false, true)(values[i], plan));
   return Object.freeze({size: plan.size, writeInto: bytes => plan.writeInto(bytes)});
 }
