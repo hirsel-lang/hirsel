@@ -747,7 +747,7 @@ fn compile_waves(
             begin_work(m, c, i)
             worklog.pass("lower")
             p.indexed = false
-            let body = if i < n {
+            let mut body = if i < n {
                 match lower.function(m, c, i, mut p) {
                     Ok(take b) => b,
                     Error(why) => {
@@ -772,7 +772,7 @@ fn compile_waves(
                 ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
                 ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
             }
-            let cached = cached_member(mut batch, id, body)
+            let cached = cached_member(mut batch, id, mut body)
             lap(mut at, mut batch.spans.facts)
             let item = match take cached {
                 Some(take hit) => hit,
@@ -918,6 +918,8 @@ type ColdMember {
 
 type DeferredBody {
     data: Bytes,
+    digest: Digest,
+    callees: List[u32],
     base: u64,
     insts: u64,
     additions: List[(u8, u32)],
@@ -932,22 +934,10 @@ fn holds_numbers(body: ir.Body, indexed: bool) -> bool {
     indexed || body.task_base != 0
 }
 
-fn restore_helpers(mut body: ir.Body, base: u64, remap: List[u32]) {
-    for k in 0u64 .. list.len(body.calls) {
-        match body.calls[k].callee {
-            ir.Direct(f) => {
-                body.calls[k].callee = ir.Direct(remap_wave_fn(f, base, remap))
-            }
-            ir.TaskEntry(f) => {
-                body.calls[k].callee = ir.TaskEntry(remap_wave_fn(f, base, remap))
-            }
-            _ => {}
-        }
-    }
-    for k in 0u64 .. list.len(body.addresses) {
-        if let ir.FunctionBase(f) = body.addresses[k].base {
-            body.addresses[k].base = ir.FunctionBase(remap_wave_fn(f, base, remap))
-        }
+fn put_ids(mut buf: Bytes, ids: List[u32]) {
+    wr32(mut buf, list.len(ids))
+    for f in ids {
+        wr32(mut buf, int.widen(f))
     }
 }
 
@@ -976,7 +966,8 @@ fn cold_body(
     begin_work(m, c, i)
     worklog.pass("lower")
     wp.indexed = false
-    let body = if let Some(row) = saved && !list.is_empty(row.data) {
+    let mut digested: Option[(Digest, List[u32])] = None
+    let mut body = if let Some(row) = saved && !list.is_empty(row.data) {
         let ByEncoding(_, decode) = fingerprint else {
             return
         }
@@ -985,9 +976,21 @@ fn cold_body(
             return
         }
         let mut restored = take decoded
-        if !list.is_empty(remap) {
-            restore_helpers(mut restored, row.base, remap)
+        let mut callees: List[u32] = list.with_capacity(list.len(row.callees))
+        for f in row.callees {
+            ir.push(
+                mut callees,
+                if f < SOURCE_SLOT {
+                    remap_wave_fn(f, row.base, remap)
+                } else {
+                    f
+                },
+            )
         }
+        if !place_body(mut restored, callees) {
+            return
+        }
+        digested = Some((row.digest, take callees))
         wp.indexed = row.indexed
         take restored
     } else {
@@ -1013,10 +1016,7 @@ fn cold_body(
             ir.put_byte(mut buf, wp.helpers[k].0)
             ir.put_word_le(mut buf, wp.helpers[k].1)
         }
-        wr32(mut buf, list.len(edges))
-        for f in edges {
-            ir.put_word_le(mut buf, f)
-        }
+        put_ids(mut buf, edges)
         ir.put_byte(
             mut buf,
             if wp.indexed {
@@ -1025,12 +1025,15 @@ fn cold_body(
                 0u8
             },
         )
+        let callees = slot_body(mut body, id)
         let encoded = match fingerprint {
             ByEncoding(encode, _) => (code.callable(encode))(body, code_tag(target, omit_frames)),
             ByDigest(_) => None,
         }
         if let Some(data) = view encoded {
             ir.put_word_le(mut buf, list.len(data))
+            append_digest(mut buf, check.digest_bytes(data))
+            put_ids(mut buf, callees)
             ir.extend(mut buf, data)
         } else {
             ir.put_word_le(mut buf, 0u64)
@@ -1039,9 +1042,10 @@ fn cold_body(
         lap(mut at, mut spans.facts)
         return
     }
-    let Some(
-        (digest, take callees),
-    ) = canonical_digest(fingerprint, body, id, code_tag(target, omit_frames)) else {
+    if digested == None {
+        digested = canonical_digest(fingerprint, mut body, id, code_tag(target, omit_frames))
+    }
+    let Some((digest, take callees)) = take digested else {
         return
     }
     let hit = map.contains(prior_index, digest)
@@ -1095,14 +1099,8 @@ fn cold_body(
             0u8
         },
     )
-    wr32(mut buf, list.len(edges))
-    for f in edges {
-        wr32(mut buf, int.widen(f))
-    }
-    wr32(mut buf, list.len(callees))
-    for f in callees {
-        wr32(mut buf, int.widen(f))
-    }
+    put_ids(mut buf, edges)
+    put_ids(mut buf, callees)
     if let Some(take item) = take compiled {
         encode_member(mut buf, item)
     }
@@ -1367,6 +1365,12 @@ fn cold_dispatch(
                 let edges = read_edges(buf, mut pos, mut ok)
                 let indexed = rd8(buf, mut pos, mut ok) != 0
                 let size = rd64(buf, mut pos, mut ok)
+                let mut digest: Digest = [0u32; 8]
+                let mut callees: List[u32] = []
+                if size != 0 {
+                    digest = read_digest(buf, mut pos, mut ok)
+                    callees = read_edges(buf, mut pos, mut ok)
+                }
                 if !ok || size > list.len(buf) - pos {
                     return false
                 }
@@ -1375,6 +1379,8 @@ fn cold_dispatch(
                     id,
                     DeferredBody(
                         data: ir.dup(ir.slice_list(buf, pos, pos + size)),
+                        digest,
+                        callees: take callees,
                         base: list.len(c.signatures) + list.len(p.helpers),
                         insts: weight,
                         additions: take helpers,
@@ -1749,7 +1755,7 @@ fn lower_slots(
         begin_work(m, c, i)
         worklog.pass("lower")
         p.indexed = false
-        let body = if i < n {
+        let mut body = if i < n {
             match lower.function(m, c, i, mut p) {
                 Ok(take b) => b,
                 Error(why) => {
@@ -1789,7 +1795,7 @@ fn lower_slots(
                 break
             }
         }
-        let cached = cached_member(mut batch, id, body)
+        let cached = cached_member(mut batch, id, mut body)
         save_discovery(
             mut batch,
             m,
