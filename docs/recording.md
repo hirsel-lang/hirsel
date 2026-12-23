@@ -1127,7 +1127,7 @@ constructor. Core's rule that a virtual provider's results are recomputed
   crossing frame is in the home's own order, so replay meets it at the same point it was
   recorded, from the frame alone, with no count read across units;
 - a wait on the cell that is pending at the crossing frame (a `provide.next`, a
-  `clock.idle`, a sleep, or a served call's `until` on that clock (`provide.rs:722`), which
+  `clock.idle`, a sleep, or a served call's `until` on that clock, which
   is issued under the code that clock's sleep uses) is issued at that frame: right after the crossing
   frame's own frame, each pending wait is an `ISSUE` with its own operation code
   (`PORT_NEXT`, `CLOCK_IDLE`, `SLEEP_UNTIL`, `SLEEP_UNTIL_WALL`), in the order the waits
@@ -1242,10 +1242,10 @@ The native runtime drains the mailbox at these sites, each with its kind:
 
 | drain site | kind |
 |---|---|
-| the commit of every event the unit records (`record_event` in `tasks.rs`), before the event, so a take there is in the gap before that event | 0 |
-| a limit's end and a limit's hand-over (`Funding::end` and `Funding::handover` in `limit.rs`) | 0 |
-| a binding of a task to a worker that drains before the task resumes (`hirsel_core_task_bind` in `abi.rs`, exported, called by no emitted code; the scheduler rebinds a task through `task_resume`, which does not drain, see [limit records and hand-over](spec/budgets.md#mem-20-limit-records-and-hand-over)) | 1, a scheduler pump |
-| the drop of the unit's last limit handle (`Drop for Funding`) | none: it runs after the unit's `END` is written, no admission follows it, and its folds are not takes |
+| the commit of every event the unit records, before the event, so a take there is in the gap before that event | 0 |
+| a limit's end and a limit's hand-over | 0 |
+| a binding of a task to a worker that drains before the task resumes (`hirsel_core_task_bind`, exported, called by no emitted code; the scheduler's own rebinding does not drain, see [limit records and hand-over](spec/budgets.md#mem-20-limit-records-and-hand-over)) | 1, a scheduler pump |
+| the drop of the unit's last limit handle | none: it runs after the unit's `END` is written, no admission follows it, and its folds are not takes |
 
 Any other drain an operation makes, such as `hirsel_core_refunds_drain` (exported, emitted
 by no code today), is kind 0 by the same rule. A refund take names the limit the poster refunded by its limit ordinal, with
