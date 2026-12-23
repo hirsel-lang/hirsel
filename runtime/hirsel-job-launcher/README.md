@@ -57,7 +57,9 @@ job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU ME
   the matching toolchain, Exec helper and `exec.hdata`. Both images are
   pinned before admission and again inside the sandbox. Configure the
   Exec policy for `/kit/hirsel` with working directory `/work`. The test
-  worker receives the single argument `--hirsel-exec=kit/exec.hdata hirsel`.
+  worker receives the single argument `--hirsel-exec=kit/exec.hdata hirsel`,
+  so build it with `--grant 'Exec=kit/exec.hdata hirsel'`. Built with any other
+  path it refuses to start, and every test ends with status 75.
   Give the job UID access to the private toolchain subtree on the mount.
 
 ## One attempt

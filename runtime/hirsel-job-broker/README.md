@@ -20,6 +20,11 @@ job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
 
 * `serve` runs as root in the launcher's delegated cgroup. Its working directory is the
   root-owned 0700 directory that holds the attempt records. Only CONTROL_UID may connect.
+  Before it listens, `serve` creates the job delegation root under its own unit's cgroup and
+  exits 78 if it cannot. The name is `hirsel-` and the SHA-256 of the working directory's
+  absolute path, without a newline. That directory and each job's group are root-owned with
+  mode 0711, so the Compute worker can read the usage of a group it can name, but cannot list
+  or change anything there.
   Write `-` for a role's socket to disable that role, and for TOOLCHAIN when neither
   build worker needs one. The shipped build worker needs it for every request. Paths and
   pins follow the launcher's rules.
@@ -49,9 +54,12 @@ whatever its status. No request can remove another attempt's record.
 The broker validates the resource and test directory arguments by the launcher's rules and
 sends them in order to the launcher. CPU is in millicores, memory and scratch in bytes, and
 tasks include descendants. Pass `0 0 0` for a job without test directories.
-LIMIT also caps every file the job writes, so a test attempt needs room for the native test
-binary it links, not only for its result. The Compute worker passes the launcher's maximum
-for tests and checks the result against the declared bound itself.
+LIMIT also caps every file the job writes, so a test attempt needs room for the Exec helper
+of about 1.4 MB that the test worker writes first and for the native test binary it links,
+not only for its result. A valid test sent with a smaller LIMIT, such as the 64 KiB of the
+Compute worker's role probe, ends with status 75, one checkpoint and no resource tag. Nothing
+in the answer names LIMIT. The Compute worker passes the launcher's maximum for tests and
+checks the result against the declared bound itself, so its callers cannot meet this.
 
 ## Build
 
