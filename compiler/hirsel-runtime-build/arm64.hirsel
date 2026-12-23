@@ -285,12 +285,17 @@ fn arm_size(size: u64) -> u64 {
 }
 
 fn arm_access(mut code: Bytes, read: bool, size: u64, addr: u64, reg: u64) {
+    arm_access_at(mut code, read, size, addr, 0, reg)
+}
+
+// `off` is a multiple of `size` below 4096 times it.
+fn arm_access_at(mut code: Bytes, read: bool, size: u64, addr: u64, off: u64, reg: u64) {
     let base = if read {
         0x39400000u64
     } else {
         0x39000000u64
     }
-    arm_op(mut code, base + arm_size(size) + addr * 32 + reg)
+    arm_op(mut code, base + arm_size(size) + off / size * 1024 + addr * 32 + reg)
 }
 
 fn arm_index(mut code: Bytes, count: u64, stride: u64) {
@@ -309,41 +314,158 @@ fn arm_index(mut code: Bytes, count: u64, stride: u64) {
     arm_op(mut code, 0x9b0c2929)
 }
 
-// x12 destination, x11 source, x14 count. Forward copies allow array fill.
-fn arm_loop(mut code: Bytes, zero: bool) {
-    if zero {
-        arm_op(mut code, 0xb400008e)
-        arm_op(mut code, 0x3800159f)
+// Reads or writes `size` bytes of x`reg` at x`base` and steps the base past them.
+fn arm_step(mut code: Bytes, read: bool, size: u64, base: u64, reg: u64) {
+    let op = if read {
+        0x38400400u64
     } else {
-        arm_op(mut code, 0xb40000ae)
-        arm_op(mut code, 0x3840156f)
-        arm_op(mut code, 0x3800158f)
+        0x38000400u64
     }
-    arm_op(mut code, 0xf10005ce)
-    arm_op(
-        mut code,
-        if zero {
-            0x54ffffc1u64
-        } else {
-            0x54ffffa1u64
-        },
-    )
+    arm_op(mut code, op + arm_size(size) + size * 4096 + base * 32 + reg)
 }
 
+// Reads or writes x13 and x15 at x`base` + `off`, which is a multiple of 8 below 512.
+fn arm_pair(mut code: Bytes, read: bool, base: u64, off: u64) {
+    let op = if read {
+        0xa9403c0du64
+    } else {
+        0xa9003c0du64
+    }
+    arm_op(mut code, op + off / 8 * 32768 + base * 32)
+}
+
+// Copies x14 bytes from x11 to x12, the lowest first.
+fn arm_byte_copy(mut code: Bytes) {
+    arm_op(mut code, 0xb40000ae) // cbz x14, past the loop
+    arm_step(mut code, true, 1, 11, 15)
+    arm_step(mut code, false, 1, 12, 15)
+    arm_op(mut code, 0xf10005ce) // subs x14, x14, #1
+    arm_op(mut code, 0x54ffffa1) // b.ne to the load
+}
+
+// Copies x14 bytes from x11 to x12 as if the lowest went first, so a destination less
+// than one step above its source takes the byte loop.
+fn arm_copy(mut code: Bytes) {
+    arm_op(mut code, 0xcb0b018d) // sub x13, x12, x11
+    arm_op(mut code, 0xf10041bf) // cmp x13, #16
+    arm_op(mut code, 0x54000283) // b.lo to the byte loop
+    arm_op(mut code, 0xf10041ce) // subs x14, x14, #16
+    arm_op(mut code, 0x540000a3) // b.lo to the tail
+    arm_op(mut code, 0xa8c13d6d) // ldp x13, x15, [x11], #16
+    arm_op(mut code, 0xa8813d8d) // stp x13, x15, [x12], #16
+    arm_op(mut code, 0xf10041ce)
+    arm_op(mut code, 0x54ffffa2) // b.hs to the load
+    for bit in 0u64 .. 4u64 {
+        let size = 8u64 >> bit
+        arm_op(mut code, 0x3600006e + (3 - bit) * 0x80000) // tbz x14, #bit, past the pair
+        arm_step(mut code, true, size, 11, 15)
+        arm_step(mut code, false, size, 12, 15)
+    }
+    arm_op(mut code, 0x14000006) // b past the byte loop
+    arm_byte_copy(mut code)
+}
+
+// Clears x14 bytes at x12.
+fn arm_clear(mut code: Bytes) {
+    arm_op(mut code, 0xf10041ce) // subs x14, x14, #16
+    arm_op(mut code, 0x54000083) // b.lo to the tail
+    arm_op(mut code, 0xa8817d9f) // stp xzr, xzr, [x12], #16
+    arm_op(mut code, 0xf10041ce)
+    arm_op(mut code, 0x54ffffc2) // b.hs to the store
+    for bit in 0u64 .. 4u64 {
+        arm_op(mut code, 0x3600004e + (3 - bit) * 0x80000) // tbz x14, #bit, past the store
+        arm_step(mut code, false, 8u64 >> bit, 12, 31)
+    }
+}
+
+// Copies `size` bytes from x11 to x`dest`, which is x9 or x12, in order of address. A
+// destination above its source must be at least 16 bytes above it.
+fn arm_copy_fixed(mut code: Bytes, size: u64, dest: u64) {
+    let mut to = dest
+    let mut left = size
+    if size > 128 {
+        if dest != 12 {
+            arm_op(mut code, 0xaa0003ec + dest * 65536)
+        }
+        arm_constant(mut code, 14, size / 16)
+        arm_op(mut code, 0xa8c13d6d) // ldp x13, x15, [x11], #16
+        arm_op(mut code, 0xa8813d8d) // stp x13, x15, [x12], #16
+        arm_op(mut code, 0xf10005ce) // subs x14, x14, #1
+        arm_op(mut code, 0x54ffffa1) // b.ne to the load
+        to = 12
+        left = size % 16
+    }
+    let mut at = 0u64
+    while left - at >= 16 {
+        arm_pair(mut code, true, 11, at)
+        arm_pair(mut code, false, to, at)
+        at += 16
+    }
+    for bit in 0u64 .. 4u64 {
+        let part = 8u64 >> bit
+        if left & part != 0 {
+            arm_access_at(mut code, true, part, 11, at, 15)
+            arm_access_at(mut code, false, part, to, at, 15)
+            at += part
+        }
+    }
+}
+
+// Copies a value from x11 to x9. With `pad` it also clears the rest of the last word.
 fn arm_copy_value(mut code: Bytes, size: u64, pad: bool) {
-    arm_op(mut code, 0xaa0903ec)
-    arm_constant(mut code, 14, size)
-    arm_loop(mut code, false)
     if pad && size % 8 != 0 {
-        arm_constant(mut code, 14, 8 - size % 8)
-        arm_loop(mut code, true)
+        if size < 32768 {
+            arm_access_at(mut code, false, 8, 9, size / 8 * 8, 31)
+        } else {
+            arm_constant(mut code, 12, size / 8 * 8)
+            arm_op(mut code, 0xf82c693f) // str xzr, [x9, x12]
+        }
+    }
+    arm_copy_fixed(mut code, size, 9)
+}
+
+// Writes `size` bytes at x9 from the pattern in x13.
+fn arm_fill_fixed(mut code: Bytes, size: u64) {
+    let mut to = 9u64
+    let mut left = size
+    if size > 128 {
+        arm_op(mut code, 0xaa0903ec) // mov x12, x9
+        arm_constant(mut code, 14, size / 16)
+        arm_op(mut code, 0xa881358d) // stp x13, x13, [x12], #16
+        arm_op(mut code, 0xf10005ce) // subs x14, x14, #1
+        arm_op(mut code, 0x54ffffc1) // b.ne to the store
+        to = 12
+        left = size % 16
+    }
+    let mut at = 0u64
+    while left - at >= 16 {
+        arm_op(mut code, 0xa900340d + at / 8 * 32768 + to * 32) // stp x13, x13, [to, #at]
+        at += 16
+    }
+    for bit in 0u64 .. 4u64 {
+        let part = 8u64 >> bit
+        if left & part != 0 {
+            arm_access_at(mut code, false, part, to, at, 13)
+            at += part
+        }
     }
 }
 
 fn arm_zero_value(mut code: Bytes, size: u64) {
-    arm_op(mut code, 0xaa0903ec)
-    arm_constant(mut code, 14, size)
-    arm_loop(mut code, true)
+    arm_op(mut code, 0xd280000d) // mov x13, #0
+    arm_fill_fixed(mut code, size)
+}
+
+// Copies the first element at x9, of 1, 2, 4 or 8 bytes, over all `count`.
+fn arm_repeat(mut code: Bytes, size: u64, count: u64) {
+    arm_access(mut code, true, size, 9, 13)
+    let mut width = size
+    while width < 8 {
+        // orr x13, x13, x13, lsl #width
+        arm_op(mut code, 0xaa0d01ad + width * 8 * 1024)
+        width *= 2
+    }
+    arm_fill_fixed(mut code, size * count)
 }
 
 fn arm_switch(mut code: Bytes) {
@@ -519,13 +641,13 @@ fn arm_intrinsic(
         arm_op(mut code, 0xaa0003ec)
         arm_op(mut code, 0xaa0103eb)
         arm_op(mut code, 0xaa0203ee)
-        arm_loop(mut code, false)
+        arm_copy(mut code)
         return Ok(Void)
     }
     if (name == "zero" || name == "wipe" || name == "zero_volatile") && count == 2 {
         arm_op(mut code, 0xaa0003ec)
         arm_op(mut code, 0xaa0103ee)
-        arm_loop(mut code, true)
+        arm_clear(mut code)
         return Ok(Void)
     }
     if ordered(name)

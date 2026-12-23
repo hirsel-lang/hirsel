@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <stdint.h>
+#include <sys/mman.h>
 #if defined(__APPLE__) && defined(ABI_MATRIX_ONLY)
 #define assert(expr) ((expr) ? (void)0 : __builtin_trap())
 #else
@@ -125,7 +126,87 @@ static Triple exhausted(word tag, word f, word e, word d, word c, word b, word a
     return (Triple){t.first + p.first, tail, a + f};
 }
 
+extern void hirsel_core_carry(uint8_t *, const uint8_t *, word);
+extern void hirsel_core_clear(word, uint8_t *, word);
+typedef struct { uint32_t a, b, d; } Grain;
+typedef struct {
+    uint8_t name[15], text[151], bytes[37];
+    uint16_t halves[75];
+    uint32_t singles[7];
+    Grain grains[11];
+    Triple triples[6];
+} Plot;
+extern void hirsel_core_plant(Plot *, const Plot *);
+
+enum { PAGE = 65536, ROOM = 256 };
+
+// The start of ROOM writable bytes that end where memory does.
+static uint8_t *ledge(void) {
+    uint8_t *p = mmap(0, 2 * PAGE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    assert(p != MAP_FAILED && !mprotect(p + PAGE, PAGE, PROT_NONE));
+    return p + PAGE - ROOM;
+}
+
+static void pattern(uint8_t *p, word n, unsigned seed) {
+    for (word i = 0; i < n; i++) p[i] = (uint8_t)(i * 7 + seed);
+}
+
+static void same(const uint8_t *a, const uint8_t *b, word n) {
+    for (word i = 0; i < n; i++) assert(a[i] == b[i]);
+}
+
+// Copies `n` bytes within or between buffers and compares every byte of both with a
+// loop that moves one byte at a time from the lowest address.
+static void carry(uint8_t *to, word at, uint8_t *from, word start, word n) {
+    uint8_t want[ROOM], kept[ROOM];
+    pattern(to, ROOM, 91);
+    pattern(from, ROOM, 5);
+    for (word i = 0; i < ROOM; i++) want[i] = to[i], kept[i] = from[i];
+    for (volatile word i = 0; i < n; i++) want[at + i] = (to == from ? want : kept)[start + i];
+    hirsel_core_carry(to + at, from + start, n);
+    same(to, want, ROOM);
+    if (to != from) same(from, kept, ROOM);
+}
+
+static void moves(void) {
+    uint8_t *a = ledge(), *b = ledge();
+    for (word n = 0; n <= 64; n++) {
+        for (word x = 0; x < 16; x++)
+            for (word y = 0; y < 16; y++) carry(a, 16 + x, b, 16 + y, n);
+        for (word gap = 0; gap <= 17; gap++) {
+            carry(a, 40 + gap, a, 40, n);
+            carry(a, 40, a, 40 + gap, n);
+        }
+        carry(a, ROOM - n, b, ROOM - n, n);
+        carry(a, 0, b, ROOM - n, n);
+        for (word how = 0; how < 3; how++)
+            for (word x = 0; x <= 16; x++) {
+                word at = x == 16 ? ROOM - n : 16 + x;
+                pattern(a, ROOM, 91);
+                hirsel_core_clear(how, a + at, n);
+                for (word i = 0; i < ROOM; i++)
+                    assert(a[i] == (i - at < n ? 0 : (uint8_t)(i * 7 + 91)));
+            }
+    }
+    struct { word before; Plot plot; word after; } got = {.before = BEFORE, .after = AFTER};
+    Plot from, want;
+    pattern((uint8_t *)&got.plot, sizeof want, 91);
+    pattern((uint8_t *)&want, sizeof want, 91);
+    pattern((uint8_t *)&from, sizeof from, 5);
+    for (int i = 0; i < 15; i++) want.name[i] = from.name[i];
+    for (int i = 0; i < 151; i++) want.text[i] = from.text[i];
+    for (int i = 0; i < 37; i++) want.bytes[i] = from.bytes[0];
+    for (int i = 0; i < 75; i++) want.halves[i] = from.halves[0];
+    for (int i = 0; i < 7; i++) want.singles[i] = from.singles[0];
+    for (int i = 0; i < 11; i++) want.grains[i] = from.grains[0];
+    for (int i = 0; i < 6; i++) want.triples[i] = from.triples[0];
+    hirsel_core_plant(&got.plot, &from);
+    CHECK(got);
+    same((uint8_t *)&got.plot, (uint8_t *)&want, sizeof want);
+}
+
 static void matrix(void) {
+    moves();
     GUARDED(Receiver, self);
     GUARDED(Context, ctx);
     self.value = (Receiver){BEFORE, &ctx.value, hirsel_core_reply};
