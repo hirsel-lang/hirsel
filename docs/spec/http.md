@@ -796,6 +796,27 @@ for that origin, uses `start` and `finish_request`, and shares the fetch's absol
 through DNS, connect, TLS, redirect drain and every final `fetch_read`. Every wait observes
 cancellation.
 
+**HTTPS proxies.** A pool fixes the proxy endpoint, credentials, trust and bypass rules.
+Only connections in that pool can be reused. For an `https://` proxy, negotiate HTTP/1.1
+over verified TLS to the proxy, then issue CONNECT for the origin host and port. The proxy
+login belongs only on CONNECT. Fetch removes any caller-supplied `Proxy-Authorization`
+from origin headers. CONNECT carries no origin headers. A successful response ends at
+the header boundary. Buffered bytes beyond it give `Proxy(MalformedResponse)`.
+Use that stream for HTTP or [start a second TLS session](tls.md) for HTTPS.
+Both sessions use the proxy port for authority checks and share the dial deadline with
+DNS, TCP and CONNECT. Any socket ceiling must allow TLS tunnelling. A failed handshake
+consumes the connection, so retries open a new one. A handshake failure gives `Proxy(Handshake(e))` for the proxy
+and `Http(Connect(e))` for the origin. Timeouts and cancellation retain `Http(Deadline)`
+and `Http(Cancelled)`.
+
+Construction refuses a profile other than `PublicWeb1` with `ProxyProfile(profile)`.
+The ordinary proxy pool uses the same trust for both sessions. `pool_with_tls_proxy`
+requires an HTTPS proxy (`ProxyScheme` otherwise) and accepts independent proxy trust
+and a proxy-only client identity. The identity must cover the proxy name (`Identity(0)`
+otherwise). If an HTTPS origin selects a client identity through an HTTPS proxy, refuse
+that hop with `Proxy(OriginIdentity)` before dialing. Bypassed origins use normal
+identity selection.
+
 **Redirects.** The pool binds
 [`host.http_client.redirects`](../operator-settings.md#host-http-client-redirects) when it opens.
 `Return` follows none. `Follow(n)` permits n redirects. A further one,
@@ -891,7 +912,9 @@ pool and one byte less gives `Budget` with that amount requested. With `N = conn
 `Q = waiters_max` and `r = round8(len(roots))`, or 0 for `System`, the charge is
 `T(W) + ch(max(Q, 1), ask) + ch(N, return)`, where
 `W = N × (2 × HEAD_MAX + 32768 + 2r) + 8192 + seq(idle, N) + seq(dial, N) + seq(waiter, Q)`
-in MEM-24's recipes over the pool's item and entry sizes. No other limit enters it.
+in MEM-24's recipes over the pool's item and entry sizes. For `pool_with_tls_proxy`,
+add the separately rounded length of its proxy roots to `r`. Each HTTPS proxy slot
+also reserves 65536 bytes for the inner TLS session. No other limit enters it.
 Invalid limits give `Settings` and an unrepresentable charge gives `PoolSize`, from both
 `pool_bytes` and construction. The charge excludes the caller's trust value, identity
 list and every fetch's own storage. The pool pays for the
@@ -937,15 +960,15 @@ only for `Write(_)` other than `Write(Denied)`, `Receive(_)` or a head cut short
 Either the request has not started, or its method must be safe under RFC 9110 §9.2.1. An
 `Idempotency-Key` field does not make a request eligible. A new connection gets no retry.
 A connection error when a request byte may have left and before any response byte, when not
-retried, is `Uncertain(e)`: the server may have acted on the request. Every other connection
-error is `Http(e)`.
+retried, is `Uncertain(e)`. The server may have acted on the request. Other origin
+connection errors give `Http(e)`.
 
 **Client identity.**
 
 ```hirsel signatures std/http_client
 pub type Identity { names: String, chain: List[Bytes], key: Secret[Bytes] }
 pub fn pool_presenting(n: Net, c: Clock, tasks: Tasks, take trust: Trust, profile: tls.TlsProfile, take identities: List[Identity], cfg: Limits) -> Result[Pool, PoolError]
-pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64)
+pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyProfile(tls.TlsProfile) | ProxyScheme
 ```
 
 `pool_presenting` is `pool` with a table of client identities, and `pool` is
@@ -967,7 +990,8 @@ belongs to the pool, as its Net and Trust do. `Fetch`, `Call`, `upload`, `Client
 - **Selection.** A hop to an `https` origin takes the entry holding the most specific
   pattern that covers its host, with the host normalised as TLS-1's verification name. An
   exact name comes before a wildcard, and a longer wildcard before a shorter one. The port
-  takes no part: the `Tls` and `Connect` rules of `n` bound the ports. With an entry the
+  takes no part. The `Tls` and `Connect` rules of `n` bound the ports. Outside HTTPS
+  proxy tunnels, with an entry the
   dial is `tls.connect_presenting_profiled` with its chain and key. With none it is `tls.connect_profiled`. Both use the profile supplied when the pool was opened.
   An `http` origin has no handshake and no identity.
 - **Authority.** Selection grants nothing. Every presenting dial passes TLS-1's checks

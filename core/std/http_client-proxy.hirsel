@@ -30,14 +30,17 @@ fn read_deadline(c: Connection) -> u64 noalloc {
 }
 
 /// Typed proxy configuration and tunnel refusals, distinct from origin
-/// transport failures.
-pub type ProxyError: key + send =
+/// transport failures. `Handshake` reports the TLS session with the proxy.
+/// After CONNECT, `Http(Connect(...))` reports the origin TLS session.
+pub type ProxyError: send =
     InvalidUrl
     | UnsupportedScheme
     | Refused(u16)
     | AuthRequired
     | MalformedResponse
     | TunnelClosed
+    | Handshake(NetError)
+    | OriginIdentity
 
 type NoProxyRule: shareable + send =
     Any(Option[u16])
@@ -46,9 +49,9 @@ type NoProxyRule: shareable + send =
     | Prefix(String, Option[u16])
     | Cidr(net.Prefix, Option[u16])
 
-pkg type ProxyKind: key + send = HttpConnect | Socks4(bool) | Socks5(bool)
+pkg type ProxyKind: key + send = HttpConnect | Socks4(bool) | Socks5(bool) | HttpsConnect
 
-/// A parsed HTTP CONNECT or SOCKS proxy endpoint and its `NO_PROXY` bypass list.
+/// A parsed HTTP or HTTPS CONNECT or SOCKS proxy endpoint and its `NO_PROXY` bypass list.
 pub opaque type Proxy: shareable + send {
     kind: ProxyKind,
     host: String,
@@ -285,7 +288,7 @@ fn proxy_credentials(url: String, info: http1.Span, kind: ProxyKind) -> Result[B
             list.append(mut auth, password)
             return Ok(take auth)
         },
-        HttpConnect => (),
+        HttpConnect | HttpsConnect => (),
     }
     list.push(mut creds, b':')
     list.append(mut creds, password)
@@ -327,7 +330,9 @@ fn parse_proxy_url(
         Socks5(false)
     } else if http1.equal_ascii(scheme, b"socks5h") {
         Socks5(true)
-    } else if http1.equal_ascii(scheme, b"https") || http1.equal_ascii(scheme, b"socks") {
+    } else if http1.equal_ascii(scheme, b"https") {
+        HttpsConnect
+    } else if http1.equal_ascii(scheme, b"socks") {
         return Error(UnsupportedScheme)
     } else {
         return Error(InvalidUrl)
@@ -358,6 +363,8 @@ fn parse_proxy_url(
     let port: u16 = match parsed.port {
         None => if kind == HttpConnect {
             80
+        } else if kind == HttpsConnect {
+            443
         } else {
             1080
         },
@@ -373,7 +380,7 @@ fn parse_proxy_url(
     Ok(Proxy(kind, host: take host, port, auth: take auth, https_only, no_proxy: take no_proxy))
 }
 
-/// Parses an HTTP CONNECT or SOCKS proxy URL with bypass rules.
+/// Parses an HTTP or HTTPS CONNECT or SOCKS proxy URL with bypass rules.
 /// socks4 and socks5 resolve locally. socks4a and socks5h delegate DNS to the proxy.
 pub fn proxy(url: String, no_proxy: String) -> Result[Proxy, ProxyError] {
     parse_proxy_url(url, false, parse_no_proxy(no_proxy))
@@ -449,6 +456,11 @@ pub fn proxy_host(p: Proxy) -> View[String] in p noalloc {
 
 pub fn proxy_port(p: Proxy) -> u16 noalloc {
     p.port
+}
+
+/// Whether the connection to the proxy itself requires TLS.
+pub fn proxy_is_https(p: Proxy) -> bool noalloc {
+    p.kind == HttpsConnect
 }
 
 /// Whether `p` carries proxy userinfo credentials, without exposing them.
@@ -658,7 +670,9 @@ pkg fn attach_presenting(
 }
 
 /// Starts a pool with explicit client identities and an explicit proxy policy.
-/// `NoProxy` ignores environment proxy variables.
+/// `NoProxy` ignores environment proxy variables. An HTTPS proxy uses the pool
+/// trust for both sessions. Both `Tls` rules use the proxy port, even for an
+/// origin on 443. A socket ceiling must set `allow_tls_tunnel` for the inner session.
 pub fn pool_with_proxy(
     n: Net,
     c: Clock,
@@ -670,6 +684,33 @@ pub fn pool_with_proxy(
     cfg: Limits,
 ) -> Result[Pool, PoolError] {
     http_fetch.pool_with_proxy(n, c, tasks, take trust, profile, take identities, take proxy, cfg)
+}
+
+/// Opens a PublicWeb1 pool with independent origin and HTTPS proxy trust.
+/// Only the proxy can receive the optional client certificate. A client
+/// certificate for the origin is unavailable through this tunnel.
+/// Grant both `Tls` names on the proxy port and allow TLS tunnelling in any
+/// socket ceiling. A failed handshake consumes the connection.
+pub fn pool_with_tls_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    take proxy: Proxy,
+    take proxy_trust: Trust,
+    take proxy_identity: Option[Identity],
+    cfg: Limits,
+) -> Result[Pool, PoolError] {
+    http_fetch.pool_with_tls_proxy(
+        n,
+        c,
+        tasks,
+        take trust,
+        take proxy,
+        take proxy_trust,
+        take proxy_identity,
+        cfg,
+    )
 }
 
 pub fn fetch_timed(cl: Client, req: Fetch, timing: Timing) -> Result[Response, FetchError] waits {

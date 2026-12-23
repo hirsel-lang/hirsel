@@ -81,13 +81,19 @@ type Presenting: send {
     key: Secret[Bytes]
 }
 
+type PoolProxy: send {
+    route: Arc[http_client.Proxy],
+    trust: Option[Trust],
+    identity: Option[Presenting]
+}
+
 type DialJob: send {
     net: Net,
     clock: Clock,
     trust: Trust,
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
-    proxy: Option[Arc[http_client.Proxy]],
+    proxy: Option[PoolProxy],
     site: Arc[Site],
     deadline: u64,
     id: u64,
@@ -102,7 +108,7 @@ type Coordinator: send {
     trust: Trust,
     profile: tls.TlsProfile,
     identities: List[Entry],
-    proxy: Option[Arc[http_client.Proxy]],
+    proxy: Option[PoolProxy],
     conns_max: u64,
     waiters_max: u64,
     idle_ns: u64,
@@ -159,6 +165,9 @@ const DIAL_BYTES: u64 = 2 * http1.HEAD_MAX + 8192 + 16384
 /// block, origin key and table entry.
 const SLOT_BYTES: u64 = DIAL_BYTES + 8192
 
+/// The inner TLS stream's three record buffers and session state stay live with the reader.
+const TUNNEL_BYTES: u64 = 65536
+
 /// The pool's fixed share: its one timer task.
 const POOL_BYTES: u64 = 8192
 
@@ -181,18 +190,35 @@ pkg fn pool_charge(
     trust: Trust,
     cfg: http_client.Limits,
 ) -> Result[PoolCharge, http_client.PoolError] noalloc {
+    pool_charge_with_proxy(trust, cfg, 0, 0)
+}
+
+fn pool_charge_with_proxy(
+    trust: Trust,
+    cfg: http_client.Limits,
+    proxy_bytes: u64,
+    tunnel: u64,
+) -> Result[PoolCharge, http_client.PoolError] noalloc {
     http_client.check_limits(cfg) ?=> Settings
     let roots_len = match trust {
         Roots(data) => list.len(data),
         System => 0u64,
     }
-    match reservation(int.widen(cfg.conns_max), int.widen(cfg.waiters_max), roots_len) {
+    let Some(total) = int.checked_add(roots_len, proxy_bytes) else {
+        return Error(PoolSize)
+    }
+    match reservation(int.widen(cfg.conns_max), int.widen(cfg.waiters_max), total, tunnel) {
         Some(cost) => Ok(cost),
         None => Error(PoolSize),
     }
 }
 
-fn reservation(conns: u64, waiting: u64, roots_len: u64) -> Option[PoolCharge] noalloc {
+fn reservation(
+    conns: u64,
+    waiting: u64,
+    roots_len: u64,
+    tunnel: u64,
+) -> Option[PoolCharge] noalloc {
     let roots = charge.round(roots_len)?
     let asks_bytes = charge.channel(bytes[Ask], order.max(waiting, 1))?
     let back_bytes = charge.channel(bytes[Back], conns)?
@@ -201,12 +227,12 @@ fn reservation(conns: u64, waiting: u64, roots_len: u64) -> Option[PoolCharge] n
         charge.seq(bytes[Checkout], waiting)?,
     )?
     let root_copies = int.checked_mul(roots, 2u64)?
-    let slot_bytes = int.checked_add(SLOT_BYTES, root_copies)?
+    let slot_bytes = int.checked_add(SLOT_BYTES + tunnel, root_copies)?
     let slots = int.checked_mul(conns, slot_bytes)?
     let worker = int.checked_add(slots, int.checked_add(POOL_BYTES, tables)?)?
     let task_bytes = charge.task(bytes[()], worker)?
     let total = int.checked_add(task_bytes, int.checked_add(asks_bytes, back_bytes)?)?
-    Some(PoolCharge(dial: int.checked_add(DIAL_BYTES, roots)?, worker, total))
+    Some(PoolCharge(dial: int.checked_add(DIAL_BYTES + tunnel, roots)?, worker, total))
 }
 
 // A name as TLS-1 verifies it: ASCII lower case, without a trailing dot.
@@ -381,12 +407,75 @@ pub fn pool_with_proxy(
     take proxy: http_client.ProxyPolicy,
     cfg: http_client.Limits,
 ) -> Result[Pool, http_client.PoolError] {
-    let cost = pool_charge(trust, cfg)?
-    let table = identity_table(take identities)?
-    let proxy_arc: Option[Arc[http_client.Proxy]] = match take proxy {
+    let route = match take proxy {
         NoProxy => None,
-        Route(take p) => Some(arc.new(take p)),
+        Route(take p) => {
+            if http_client.proxy_is_https(p) && profile != PublicWeb1 {
+                return Error(ProxyProfile(profile))
+            }
+            Some(PoolProxy(route: arc.new(take p), trust: None, identity: None))
+        },
     }
+    start_pool(n, c, tasks, take trust, profile, take identities, take route, cfg)
+}
+
+pkg fn pool_with_tls_proxy(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    take proxy: http_client.Proxy,
+    take proxy_trust: Trust,
+    take proxy_identity: Option[http_client.Identity],
+    cfg: http_client.Limits,
+) -> Result[Pool, http_client.PoolError] {
+    if !http_client.proxy_is_https(proxy) {
+        return Error(ProxyScheme)
+    }
+    let identity = match take proxy_identity {
+        None => None,
+        Some(take id) => {
+            let table = identity_table([take id])?
+            let Some(take p) = select(table, http_client.proxy_host(proxy)) else {
+                return Error(Identity(0))
+            }
+            Some(take p)
+        },
+    }
+    let route = PoolProxy(
+        route: arc.new(take proxy),
+        trust: Some(take proxy_trust),
+        identity: take identity,
+    )
+    start_pool(n, c, tasks, take trust, PublicWeb1, [], Some(take route), cfg)
+}
+
+fn start_pool(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take trust: Trust,
+    profile: tls.TlsProfile,
+    take identities: List[http_client.Identity],
+    take proxy: Option[PoolProxy],
+    cfg: http_client.Limits,
+) -> Result[Pool, http_client.PoolError] {
+    let cost = match proxy {
+        Some(p) => if http_client.proxy_is_https(p.route) {
+            let extra = match p.trust {
+                Some(Roots(data)) => match charge.round(list.len(data)) {
+                    Some(amount) => amount,
+                    None => return Error(PoolSize),
+                },
+                _ => 0u64,
+            }
+            pool_charge_with_proxy(trust, cfg, extra, TUNNEL_BYTES)?
+        } else {
+            pool_charge(trust, cfg)?
+        },
+        None => pool_charge(trust, cfg)?,
+    }
+    let table = identity_table(take identities)?
     let conns: u64 = int.widen(cfg.conns_max)
     let waiting: u64 = int.widen(cfg.waiters_max)
     let opened = bound bytes cost.total {
@@ -399,7 +488,7 @@ pub fn pool_with_proxy(
             trust: take trust,
             profile,
             identities: take table,
-            proxy: take proxy_arc,
+            proxy: take proxy,
             conns_max: conns,
             waiters_max: waiting,
             idle_ns: cfg.idle_ns,
@@ -624,19 +713,37 @@ fn start_dial(mut co: Coordinator, mut dials: List[Dial], take c: Checkout) {
         port: asked.port,
         authority: string.from(asked.authority),
     ))
-    // HTTP-18 client identity: an https hop presents the entry its host selects.
     let presenting = if site.tls {
         select(co.identities, site.host)
     } else {
         None
     }
+    let proxy_ref = match co.proxy {
+        Some(p) => if http_client.proxy_applies(p.route, site.host, site.port, site.tls) {
+            if let Some(_) = presenting {
+                if http_client.proxy_is_https(p.route) {
+                    // try_send-drop-ok: the requester has withdrawn
+                    let _ = channel.try_send(reply, Refused(Proxy(OriginIdentity)))
+                    return
+                }
+            }
+            let identity = match p.identity {
+                Some(id) => Some(Presenting(chain: arc.share(id.chain), key: secret.share(id.key))),
+                None => None,
+            }
+            Some(PoolProxy(
+                route: arc.share(p.route),
+                trust: clone(p.trust),
+                identity: take identity,
+            ))
+        } else {
+            None
+        },
+        None => None,
+    }
     let id = co.next_id
     co.next_id += 1
     co.live += 1
-    let proxy_ref: Option[Arc[http_client.Proxy]] = match co.proxy {
-        Some(p) => Some(arc.share(p)),
-        None => None,
-    }
     let job = DialJob(
         net: co.net,
         clock: co.clock,
@@ -835,7 +942,7 @@ fn open(
     trust: Trust,
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
-    proxy: Option[Arc[http_client.Proxy]],
+    proxy: Option[PoolProxy],
     site: Arc[Site],
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
@@ -843,9 +950,7 @@ fn open(
         return Error(Http(Deadline))
     }
     if let Some(p) = proxy {
-        if http_client.proxy_applies(p, site.host, site.port, site.tls) {
-            return open_via_proxy(n, c, trust, profile, presenting, site, p, deadline)
-        }
+        return open_via_proxy(n, c, trust, profile, presenting, site, p, deadline)
     }
     if let Ok(ip) = net.parse_ip(site.host) {
         return result.map_err(
@@ -1127,7 +1232,9 @@ fn hop_headers(
     }
     let mut out: List[http_client.Header] = list.with_capacity(list.len(source) + extra)
     for field in source {
-        if (strip && credential(field)) || (dropped && body_header(field.name)) {
+        if (strip && credential(field))
+            || (dropped && body_header(field.name))
+            || http1.equal_ascii_lower(string.as_bytes(field.name), b"proxy-authorization") {
             continue
         }
         let name = string.from(field.name)
@@ -1716,13 +1823,12 @@ pub fn call(
     )
 }
 
-// Reads a whole body into `into`, growing it up to the body bound, and returns its head.
 fn read_all(
-    take r: Response,
+    mut owned: Response,
     mut into: Bytes,
     body_max: u64,
-) -> Result[http_client.ResponseHead, http_client.FetchError] waits {
-    let mut owned = take r
+    keep_head: bool,
+) -> Result[(), http_client.FetchError] waits {
     let mut got: u64 = 0
     loop {
         if list.len(into) == list.capacity(into) {
@@ -1732,16 +1838,13 @@ fn read_all(
             )
             list.reserve(mut into, grow)
         }
-        let n = read(mut owned, mut into)?
+        let n = read_body(mut owned, mut into, keep_head)?
         if n == 0 {
             break
         }
         got += n
     }
-    let Some(take h) = replace(mut owned.head, None) else {
-        fail("an ended response keeps its head")
-    }
-    Ok(take h)
+    Ok(())
 }
 
 /// Fetches and appends the whole decoded body to `out`.
@@ -1751,8 +1854,12 @@ pub fn fetch_all(
     req: http_client.Fetch,
     deadline_ns: u64,
 ) -> Result[http_client.ResponseHead, http_client.FetchError] waits {
-    let r = fetch(cl, req, deadline_ns)?
-    read_all(take r, mut out, cl.limits.body_max)
+    let mut r = fetch(cl, req, deadline_ns)?
+    read_all(mut r, mut out, cl.limits.body_max, true)?
+    let Some(take h) = replace(mut r.head, None) else {
+        fail("an ended response keeps its head")
+    }
+    Ok(take h)
 }
 
 /// GETs a URL, appends its body to `out` and returns the final status.
@@ -1765,7 +1872,7 @@ pub fn get(
     let first = parse_url(string.from(url))?
     let headers: List[http_client.Header] = list.new()
     let body: List[http_client.Segment] = list.new()
-    let r = run(
+    let mut r = run(
         cl,
         take first,
         "GET",
@@ -1778,8 +1885,9 @@ pub fn get(
         cl.limits.silence_ns,
         allow_any_redirect,
     )?
-    let h = read_all(take r, mut out, cl.limits.body_max)?
-    Ok(http_client.status(h))
+    let status = http_client.status(head(r))
+    read_all(mut r, mut out, cl.limits.body_max, false)?
+    Ok(status)
 }
 
 pub fn head(r: Response) -> View[http_client.ResponseHead] in r noalloc {
@@ -1802,6 +1910,14 @@ pub fn response_coding(r: Response) -> Option[http_client.ContentCoding] noalloc
 
 /// `read`'s contract over the decoded body. The body's end parks the connection.
 pub fn read(mut r: Response, mut into: Bytes) -> Result[u64, http_client.FetchError] waits {
+    read_body(mut r, mut into, true)
+}
+
+fn read_body(
+    mut r: Response,
+    mut into: Bytes,
+    keep_head: bool,
+) -> Result[u64, http_client.FetchError] waits {
     let before = list.len(into)
     if before == list.capacity(into) {
         return Error(Http(NoSpace))
@@ -1829,7 +1945,11 @@ pub fn read(mut r: Response, mut into: Bytes) -> Result[u64, http_client.FetchEr
         Ok(0) => {
             r.ended = true
             r.body = None
-            settle(mut r, take lease)
+            if keep_head {
+                settle(mut r, take lease)
+            } else {
+                park(take lease)
+            }
             Ok(0)
         },
         Ok(n) => {

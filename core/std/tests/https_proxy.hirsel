@@ -1,0 +1,398 @@
+type ProxyCase: key + send =
+    Secure
+    | Clear
+    | Mutual
+    | WrongProxy
+    | WrongOrigin
+    | Swapped
+    | Forbidden
+    | Surplus
+    | Early
+    | NoInner
+    | OuterWait
+    | ReplyWait
+    | InnerWait
+
+fn proxy_origin(take r: ReadHalf, take w: WriteHalf, until: Until) waits {
+    let mut input = take r
+    let mut output = take w
+    for at in 0u64 .. 2 {
+        let (wire, h) = http_fetch_proxy.read_head(mut input, until)
+        assert(list.slice(wire, h.target.start, h.target.end) == b"/resource")
+        assert(http_fetch_proxy.header_value(wire, h, b"proxy-authorization") == None)
+        assert(http_fetch_proxy.header_value(wire, h, b"authorization") == Some(b"origin-only"))
+        let reply = if at == 0 {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+        } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+        }
+        result.unwrap(net.send_all(mut output, reply, b"", until))
+    }
+}
+
+fn proxy_inner(take server: Socket, scenario: ProxyCase, until: Until) waits {
+    let (take chain, take key, _) = if scenario == WrongOrigin || scenario == Swapped {
+        support.server_identity()
+    } else {
+        loopback_identity("origin.test")
+    }
+    let hello = result.unwrap(tls.hello(take server, until))
+    let stream = tls.accept(take hello, chain, key, ["http/1.1"], until)
+    if scenario == WrongOrigin {
+        if let Ok((take input, _, _)) = take stream {
+            let mut reader = take input
+            let mut data: Bytes = list.with_capacity(1)
+            if let Ok(count) = host.recv_bounded(mut reader, mut data, 1, until) {
+                assert(count == 0)
+            }
+        }
+        return
+    }
+    let (take input, take output, _) = result.unwrap(take stream)
+    proxy_origin(take input, take output, until)
+}
+
+type SecureProxyPeer: send {
+    listener: Listener,
+    n: Net,
+    tasks: Tasks,
+    until: Until,
+    scenario: ProxyCase
+}
+
+fn serve_https_proxy(take peer: SecureProxyPeer) waits {
+    let SecureProxyPeer(listener: take l, n, tasks, until, scenario) = take peer
+    let mut listener = take l
+    let (take socket, _) = result.unwrap(host.accept(mut listener, until))
+    let hello = result.unwrap(tls.hello(take socket, until))
+    if scenario == OuterWait {
+        let At(c, end) = until else {
+            fail("deadline")
+        }
+        host.sleep_until(c, end)
+        return
+    }
+    let (take chain, take key, _) = if scenario == Swapped {
+        loopback_identity("origin.test")
+    } else if scenario == WrongProxy {
+        loopback_identity("ws.test")
+    } else {
+        support.server_identity()
+    }
+    let alpn: List[String] = ["http/1.1"]
+    let (take r, take w) = if scenario == Mutual {
+        let (
+            take input,
+            take output,
+            _,
+        ) = result
+            .unwrap(tls.accept_verified(
+            n,
+            take hello,
+            chain,
+            key,
+            http_fetch_laws.client_ca_pem(),
+            SingleSan,
+            alpn,
+            until,
+        ))
+        (take input, take output)
+    } else {
+        let outer = tls.accept(take hello, chain, key, alpn, until)
+        if scenario == WrongProxy || scenario == Swapped {
+            if let Ok((take input, _, _)) = take outer {
+                let mut reader = take input
+                let mut data: Bytes = list.with_capacity(1)
+                if let Ok(count) = host.recv_bounded(mut reader, mut data, 1, until) {
+                    assert(count == 0)
+                }
+            }
+            return
+        }
+        let (take input, take output, _) = result.unwrap(take outer)
+        (take input, take output)
+    }
+    let mut input = take r
+    let mut output = take w
+    let (wire, h) = http_fetch_proxy.read_head(mut input, until)
+    assert(list.slice(wire, h.method.start, h.method.end) == b"CONNECT")
+    let target = if scenario == Clear {
+        b"origin.test:80"
+    } else {
+        b"origin.test:443"
+    }
+    assert(list.slice(wire, h.target.start, h.target.end) == target)
+    assert(http_fetch_proxy.header_value(wire, h, b"authorization") == None)
+    assert(http_fetch_proxy.header_value(wire, h, b"proxy-authorization") == Some(b"Basic dTpw"))
+    if scenario == ReplyWait {
+        tunnel_eof(mut input, until)
+        return
+    }
+    if scenario == Forbidden {
+        result.unwrap(net.send_all(mut output, b"HTTP/1.1 403 Forbidden\r\n\r\n", b"", until))
+        tunnel_eof(mut input, until)
+        return
+    }
+    if scenario == Surplus {
+        result.unwrap(net.send_all(mut output, b"HTTP/1.1 200 OK\r\n\r\n!", b"", until))
+        tunnel_eof(mut input, until)
+        return
+    }
+    result.unwrap(net.send_all(mut output, b"HTTP/1.1 200 OK\r\n\r\n", b"", until))
+    if scenario == NoInner {
+        tunnel_eof(mut input, until)
+        return
+    }
+    if scenario == Clear {
+        proxy_origin(take input, take output, until)
+        return
+    }
+    if scenario == InnerWait || scenario == Early {
+        let mut data: Bytes = list.with_capacity(4096)
+        assert(result.unwrap(host.recv_bounded(mut input, mut data, 4096, until)) > 0)
+        if scenario == InnerWait {
+            loop {
+                list.clear(mut data)
+                if result.unwrap(host.recv_bounded(mut input, mut data, 4096, until)) == 0 {
+                    break
+                }
+            }
+        }
+        return
+    }
+    let (take link, take server, _) = tunnel_tcp(n, until)
+    let (take upstream, take downstream) = net.split(take link)
+    let up = task.spawn(tasks, bytes 1048576, take input, take downstream, until, tunnel_forward)
+    let down = task.spawn(tasks, bytes 1048576, take upstream, take output, until, tunnel_forward)
+    proxy_inner(take server, scenario, until)
+    let _ = result.unwrap(task.join(take up))
+    let _ = result.unwrap(task.join(take down))
+}
+
+fn proxy_exchange(n: Net, c: Clock, tasks: Tasks, scenario: ProxyCase) waits {
+    let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let (_, _, take roots) = support.server_identity()
+    let mut rules: List[
+        Rule,
+    ] = [
+        Rule(dir: Connect, prefix: addr.ip, bits: 32, ports: (addr.port, addr.port), reach: Any),
+        tunnel_rule("127.0.0.1", addr.port, roots),
+    ]
+    if scenario != NoInner && scenario != Clear {
+        list.push(mut rules, tunnel_rule("origin.test", addr.port, roots))
+    }
+    let network = result.unwrap(net.narrow(n, rules))
+    let start = host.mono_ns(c)
+    let end = start + 15000000000
+    let stall = scenario == OuterWait || scenario == ReplyWait || scenario == InnerWait
+    let until = At(
+        c,
+        if scenario == OuterWait {
+            start + 1500000000
+        } else {
+            end
+        },
+    )
+    let server = task.spawn(
+        tasks,
+        bytes 8388608,
+        SecureProxyPeer(listener: take site, n, tasks, until, scenario),
+        serve_https_proxy,
+    )
+    let p = result.unwrap(std.http_client.proxy("https://u:p@127.0.0.1:\(addr.port)", ""))
+    let mut cfg = std.http_client.limits(1024)
+    cfg.conns_max = 1
+    if stall {
+        cfg.connect_ns = Some(750000000)
+    }
+    let pool = if scenario == Mutual || scenario == Clear {
+        let identity = if scenario == Mutual {
+            Some(http_fetch_laws.alpha_identity())
+        } else {
+            None
+        }
+        let trust: Trust = if scenario == Clear {
+            System
+        } else {
+            Roots(clone(roots))
+        }
+        result
+            .unwrap(std.http_client.pool_with_tls_proxy(
+            network,
+            c,
+            tasks,
+            take trust,
+            take p,
+            Roots(take roots),
+            take identity,
+            cfg,
+        ))
+    } else {
+        result
+            .unwrap(std.http_client.pool_with_proxy(
+            network,
+            c,
+            tasks,
+            Roots(take roots),
+            PublicWeb1,
+            [],
+            Route(take p),
+            cfg,
+        ))
+    }
+    let cl = std.http_client.handle(pool)
+    let url = if scenario == Clear {
+        "http://origin.test/resource"
+    } else {
+        "https://origin.test/resource"
+    }
+    let count = if scenario == Secure || scenario == Clear || scenario == Mutual {
+        2u64
+    } else {
+        1u64
+    }
+    for _ in 0u64 .. count {
+        let req = std.http_client.Fetch(
+            method: "GET",
+            url: clone(url),
+            headers: [
+                std.http_client.Header(name: "Authorization", value: Public(b"origin-only")),
+                std.http_client.Header(
+                    name: "Proxy-Authorization",
+                    value: Public(b"never-forward"),
+                ),
+            ],
+            body: [],
+        )
+        let mut out: Bytes = []
+        let result = std.http_client.fetch_all(cl, mut out, req, end)
+        match (scenario, take result) {
+            (Secure, Ok(_)) | (Mutual, Ok(_)) | (Clear, Ok(_)) => assert(out == b"ok"),
+            (WrongProxy, Error(Proxy(Handshake(Tls(Certificate(NameMismatch))))))
+                | (Swapped, Error(Proxy(Handshake(Tls(Certificate(NameMismatch))))))
+                | (WrongOrigin, Error(Http(Connect(Tls(Certificate(NameMismatch))))))
+                | (Forbidden, Error(Proxy(Refused(403))))
+                | (Surplus, Error(Proxy(MalformedResponse)))
+                | (NoInner, Error(Http(Connect(Denied))))
+                | (Early, Error(Http(Connect(Tls(Closed))))) => assert(list.len(out) == 0),
+            (OuterWait, Error(Http(Deadline)))
+                | (ReplyWait, Error(Http(Deadline)))
+                | (InnerWait, Error(Http(Deadline))) => {
+                assert(host.mono_ns(c) < start + 3000000000)
+            },
+            _ => fail("unexpected HTTPS proxy result"),
+        }
+    }
+    drop(take cl)
+    drop(take pool)
+    result.unwrap(task.join(take server))
+}
+
+@test
+fn https_proxy_session(n: Net, c: Clock, tasks: Tasks) waits {
+    proxy_exchange(n, c, tasks, Secure)
+}
+
+@test
+fn https_proxy_plain_origin(n: Net, c: Clock, tasks: Tasks) waits {
+    proxy_exchange(n, c, tasks, Clear)
+}
+
+@test
+fn https_proxy_mutual(n: Net, c: Clock, tasks: Tasks) waits {
+    proxy_exchange(n, c, tasks, Mutual)
+}
+
+@test
+fn https_proxy_refusals(n: Net, c: Clock, tasks: Tasks) waits {
+    for scenario in [WrongProxy, WrongOrigin, Swapped, Forbidden, Surplus, NoInner, Early] {
+        proxy_exchange(n, c, tasks, scenario)
+    }
+}
+
+@test
+fn https_proxy_deadlines(n: Net, c: Clock, tasks: Tasks) waits {
+    for scenario in [OuterWait, ReplyWait, InnerWait] {
+        proxy_exchange(n, c, tasks, scenario)
+    }
+}
+
+@test
+fn https_proxy_policy(n: Net, c: Clock, tasks: Tasks) waits {
+    let (take trap, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut listener = take trap
+    let proxy = result.unwrap(std.http_client.proxy("https://127.0.0.1:\(addr.port)", ""))
+    let plain = result.unwrap(std.http_client.proxy("http://127.0.0.1:\(addr.port)", ""))
+    let mut cfg = std.http_client.limits(1024)
+    cfg.conns_max = 65535
+    let base = result.unwrap(std.http_client.pool_bytes(Roots(b"1"), cfg))
+    let Error(
+        Budget(cap),
+    ) = std.http_client.pool_with_tls_proxy(
+        n,
+        c,
+        tasks,
+        Roots(b"1"),
+        clone(proxy),
+        Roots(b"123456789"),
+        None,
+        cfg,
+    ) else {
+        fail("missing tunnel reservation")
+    }
+    assert(cap.requested == base + 65535 * (65536 + 32))
+    cfg.conns_max = 1
+    let profiles: List[tls.TlsProfile] = [BridgeHybrid1, BridgeMlKem1024]
+    for profile in profiles {
+        let Error(
+            ProxyProfile(actual),
+        ) = std.http_client.pool_with_proxy(
+            n,
+            c,
+            tasks,
+            System,
+            profile,
+            [],
+            Route(clone(proxy)),
+            cfg,
+        ) else {
+            fail("unsupported profile")
+        }
+        assert(actual == profile)
+    }
+    let Error(
+        ProxyScheme,
+    ) = std.http_client.pool_with_tls_proxy(
+        n,
+        c,
+        tasks,
+        System,
+        take plain,
+        System,
+        Some(http_fetch_laws.alpha_identity()),
+        cfg,
+    ) else {
+        fail("plain proxy accepted")
+    }
+    let pool = result
+        .unwrap(std.http_client.pool_with_proxy(
+        n,
+        c,
+        tasks,
+        System,
+        PublicWeb1,
+        [http_fetch_laws.alpha_identity()],
+        Route(take proxy),
+        cfg,
+    ))
+    let mut out: Bytes = []
+    let cl = std.http_client.handle(pool)
+    let Error(
+        Proxy(OriginIdentity),
+    ) = std.http_client.get(cl, mut out, "https://127.0.0.1/", host.mono_ns(c) + 5000000000) else {
+        fail("origin identity not refused")
+    }
+    let Error(TimedOut) = host.accept(mut listener, At(c, host.mono_ns(c) + 10000000)) else {
+        fail("contacted refused proxy")
+    }
+}

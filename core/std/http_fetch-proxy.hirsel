@@ -31,13 +31,13 @@ fn proxy_send(
 }
 
 fn connect_tunnel(
-    take socket: Socket,
+    mut reader: ReadHalf,
+    mut writer: WriteHalf,
     origin_host: String,
     port: u16,
     auth: Option[View[Bytes]],
-    c: Clock,
-    deadline: u64,
-) -> Result[Socket, http_client.FetchError] waits {
+    until: Until,
+) -> Result[(), http_client.FetchError] waits {
     let target = tunnel_target(origin_host, port)
     let mut request: Bytes = list.with_capacity(256)
     list.append(mut request, string.as_bytes("CONNECT "))
@@ -51,10 +51,6 @@ fn connect_tunnel(
         list.append(mut request, string.as_bytes("\r\n"))
     }
     list.append(mut request, string.as_bytes("\r\n"))
-    let (take r, take w) = net.split(take socket)
-    let mut reader = take r
-    let mut writer = take w
-    let until = At(c, deadline)
     proxy_send(mut writer, request, b"", until)?
     let mut wire: Bytes = list.with_capacity(1024)
     let mut head = http1.head()
@@ -90,10 +86,76 @@ fn connect_tunnel(
     if list.len(wire) != head.end {
         return Error(Proxy(MalformedResponse))
     }
-    match net.join(take reader, take writer) {
-        Ok(take tunnel) => Ok(take tunnel),
-        Error(_) => Error(Proxy(TunnelClosed)),
+    Ok(())
+}
+
+fn proxy_presenting(
+    n: Net,
+    take socket: Socket,
+    name: String,
+    roots: Trust,
+    chain: List[Bytes],
+    key: Secret[Bytes],
+    alpn: List[String],
+    until: Until,
+) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits {
+    tls.connect_presenting(n, take socket, name, roots, chain, key, alpn, until)
+}
+
+fn https_tunnel(
+    n: Net,
+    c: Clock,
+    take socket: Socket,
+    trust: Trust,
+    site: Arc[Site],
+    proxy: PoolProxy,
+    deadline: u64,
+) -> Result[http_client.Connection, http_client.FetchError] waits {
+    let until = At(c, deadline)
+    let name = http_client.proxy_host(proxy.route)
+    let roots = match proxy.trust {
+        Some(held) => view held,
+        None => view trust,
     }
+    let alpn = http_client.http11()
+    let outer = match proxy.identity {
+        Some(id) => proxy_presenting(n, take socket, name, roots, id.chain, id.key, alpn, until),
+        None => tls.connect(n, take socket, name, roots, alpn, until),
+    }
+    let (take r, take w, _) = match take outer {
+        Ok(take stream) => take stream,
+        Error(TimedOut) => return Error(Http(Deadline)),
+        Error(Aborted) => return Error(Http(Cancelled)),
+        Error(e) => return Error(Proxy(Handshake(e))),
+    }
+    let mut reader = take r
+    let mut writer = take w
+    connect_tunnel(
+        mut reader,
+        mut writer,
+        site.host,
+        site.port,
+        http_client.proxy_auth(proxy.route),
+        until,
+    )?
+    if !site.tls {
+        return result.map_err(
+            http_client.idle_connection(take reader, take writer, site.authority, c, deadline),
+            http_error,
+        )
+    }
+    let (
+        take input,
+        take output,
+        _,
+    ) = match tls.connect_over(n, take reader, take writer, site.host, trust, alpn, until) {
+        Ok(take stream) => take stream,
+        Error(e) => return Error(Http(http_client.connect_error(e))),
+    }
+    result.map_err(
+        http_client.idle_connection(take input, take output, site.authority, c, deadline),
+        http_error,
+    )
 }
 
 fn connect_via_proxy_ip(
@@ -103,15 +165,25 @@ fn connect_via_proxy_ip(
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
     site: Arc[Site],
-    proxy: Arc[http_client.Proxy],
+    proxy: PoolProxy,
     ip: Ip,
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
-    let proxy_addr = Addr(ip, port: http_client.proxy_port(proxy))
+    let proxy_addr = Addr(ip, port: http_client.proxy_port(proxy.route))
     let socket = result.map_err(http_client.connect_tcp(n, proxy_addr, c, deadline), http_error)?
-    let auth = http_client.proxy_auth(proxy)
-    let tunnel = match http_client.proxy_kind(proxy) {
-        HttpConnect => connect_tunnel(take socket, site.host, site.port, auth, c, deadline)?,
+    let auth = http_client.proxy_auth(proxy.route)
+    let tunnel = match http_client.proxy_kind(proxy.route) {
+        HttpsConnect => return https_tunnel(n, c, take socket, trust, site, proxy, deadline),
+        HttpConnect => {
+            let (take r, take w) = net.split(take socket)
+            let mut reader = take r
+            let mut writer = take w
+            connect_tunnel(mut reader, mut writer, site.host, site.port, auth, At(c, deadline))?
+            match net.join(take reader, take writer) {
+                Ok(take tunnel) => take tunnel,
+                Error(_) => return Error(Proxy(TunnelClosed)),
+            }
+        },
         Socks4(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, true, remote)?,
         Socks5(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, false, remote)?,
     }
@@ -162,10 +234,10 @@ fn open_via_proxy(
     profile: tls.TlsProfile,
     presenting: Option[Presenting],
     site: Arc[Site],
-    proxy: Arc[http_client.Proxy],
+    proxy: PoolProxy,
     deadline: u64,
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
-    let host_name = http_client.proxy_host(proxy)
+    let host_name = http_client.proxy_host(proxy.route)
     if let Ok(ip) = net.parse_ip(host_name) {
         return connect_via_proxy_ip(n, c, trust, profile, presenting, site, proxy, ip, deadline)
     }
