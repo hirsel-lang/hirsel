@@ -51,12 +51,24 @@ fn forge() -> Unique { Unique(n: 1) }                     // refused: PROG-2, Un
 ### PROG-3: Entry
 
 A program's entry is a `pub fn main` named by its manifest. Its parameters are capability
-types ([CAP-4](capabilities.md#cap-4-entry-grants)) and `Args`, all unmarked. `Args` is an
-opaque plain type designating the run's argument strings, which are host memory outside
-every limit and live for the whole run ([core](core.md#built-in-types)), read with
-`args.len(a)` and `args.get(a, i) -> Option[View[String]] in a`. Index zero is the
-first program argument supplied after `--`. The executable name is outside `Args`.
-Its result is `Result[(), E]` for any `E`. The run's configuration supplies the root limit ([MEM-19](budgets.md#mem-19-limits)). The run
+types ([CAP-4](capabilities.md#cap-4-entry-grants)) and optionally one of `Args` or
+`RawArgs`, all unmarked. Taking both is a compile error. Both argument types are
+opaque and plain. They designate immutable host memory outside every limit that
+lives for the run ([core](core.md#built-in-types)). Index zero is the first
+program argument after any private launch options and their separator. The
+executable name is excluded. Each `get` returns `None` past the last argument.
+
+| Parameter | Count | Argument at index i |
+|---|---|---|
+| `a: Args` | `args.len(a) -> u64 noalloc` | `args.get(a, i) -> Option[View[String]] in a noalloc` |
+| `a: RawArgs` | `raw_args.len(a) -> u64 noalloc` | `raw_args.get(a, i) -> Option[View[Bytes]] in a noalloc` |
+
+Command-line tools can take `RawArgs` to receive each argument's bytes unchanged.
+They must validate bytes they use as text. There is no conversion to `Args`.
+Recipe and packed Place writers refuse entries taking `RawArgs`. Recording
+refuses such entries before starting or creating a tape.
+
+The result of `main` is `Result[(), E]` for any `E`. The run's configuration supplies the root limit ([MEM-19](budgets.md#mem-19-limits)). The run
 ends when `main` returns and its cleanup is done: `Ok(())` is success, `Error(e)` is an
 error outcome carrying `e`, a failure is a failure outcome
 ([FAIL-14](failure.md#fail-14-failure-boundary)).
@@ -84,7 +96,10 @@ process early.
 | run stop ([FAIL-15](failure.md#fail-15-run-stops)), other than termination by the host | 102 | `run stop: ` and the stop's name |
 | not started ([CAP-4](capabilities.md#cap-4-entry-grants), [MEM-19](budgets.md#mem-19-limits)) | 103 | one line naming what could not be given; for grants, one line per parameter not granted, in parameter order |
 
-An argument that is not valid UTF-8 is a not-started line of its own,
+Unless the entry takes `RawArgs`, every program argument must be valid UTF-8,
+even when the entry takes neither argument type. Private launch options and
+their values always require UTF-8. Invalid UTF-8 where text is required
+prevents startup with exit status 103 and the line
 `not started: argument N is not valid UTF-8`, where `N` counts the process's
 arguments from the program name as 0, private launch options included.
 
@@ -208,7 +223,7 @@ pub fn main() -> u8 { 3 }                                     // refused: PROG-3
 ### PROG-4: Tests
 
 A function marked `@test` takes no type parameters and no parameters other than
-capabilities, unmarked as `main`'s are (PROG-3), so never `Args`; it returns `()` or `Result[(), E]`
+capabilities, unmarked as `main`'s are (PROG-3), so never `Args` or `RawArgs`; it returns `()` or `Result[(), E]`
 for any `E`, and may be `waits`. Returning `()` passes the test. A raised failure fails it. Each test runs as its own run with its own root limit: the
 test run's configuration grants its parameters and supplies its root limit as a run's
 configuration does for `main` ([CAP-4](capabilities.md#cap-4-entry-grants),

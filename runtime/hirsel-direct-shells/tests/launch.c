@@ -58,7 +58,7 @@ static void emit(Word ctx) {
     assert(!bad.value && bad.error == 1 && !bad.written && !bad.status);
 }
 
-enum Case { Describe, Ordinary, Defaults, Preview, Wake, Child, Prepare, Verify, Refuse };
+enum Case { Raw, Describe, Ordinary, Defaults, Preview, Wake, Child, Prepare, Verify, Refuse };
 static enum Case current;
 
 static uint8_t entry(Word ctx, Word cfg, Word out) {
@@ -72,6 +72,7 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
         assert(!memcmp((void *)arg[0], suffix[count], arg[1]));
     }
     assert(hirsel_core_args_len(ctx, 0) == count && !hirsel_core_args_get(ctx, 0, count));
+    if (current == Raw) return 0;
 #define WORD(f, i) request(ctx, f, i, 1)
     assert(!WORD(35, 0) && !WORD(UINTPTR_MAX, UINTPTR_MAX));
     assert(!WORD(1, 0) && !WORD(2, 0) && !WORD(27, 0) && !WORD(28, 0));
@@ -161,6 +162,27 @@ static void not_text(const char *line, Word n, const char **argv) {
     refuse(input, line, true);
 }
 
+static void raw_arguments(void) {
+    const char *args[] = {"--hirsel-set=host.foreign.wasm_stack=5", "\377", "x\303", "", "text", NULL};
+    Word views[10], input[40] = {[0]=67108864, [1]=(Word)views, [2]=5, [5]=1UL << 56};
+    for (Word i = 0; i < 5; i++) {
+        views[2 * i] = (Word)args[i];
+        views[2 * i + 1] = strlen(args[i]);
+    }
+    suffix = args + 1;
+    current = Raw;
+    entered = 0;
+    assert(!hirsel_core_os_run(input, 0, entry) && entered == 1);
+    assert(!hirsel_core_os_run_with_sources(input, 0, 0, entry) && entered == 2);
+    const char *bad = "--hirsel-set=host.foreign.helper_width=\377";
+    views[2] = (Word)bad;
+    views[3] = strlen(bad);
+    entered = 0;
+    const char *line = "not started: argument 2 is not valid UTF-8\n";
+    refuse(input, line, false);
+    refuse(input, line, true);
+}
+
 static void run(enum Case scenario, Word skip, const char **argv) {
     Word dir[] = {(Word)"/granted", 8};
     launch(scenario, skip, argv, dir, 1);
@@ -204,6 +226,7 @@ static void preview(enum Case scenario, const char *limit) {
 }
 
 int main(void) {
+    raw_arguments();
     RUN(Describe, 2, "--hirsel-n-place=16777216", "--hirsel-describe");
     RUN(Ordinary, 1, "--hirsel-n-place=+321", "--hirsel-install", "--hirsel-describe",
         "--hirsel-n-place=1");

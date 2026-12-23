@@ -53,7 +53,7 @@ fn unknown() -> u64 { missing() }                       // refused: LANG-7, miss
 | `exec` | [exec](../../core/core/exec.hirsel) | EXEC-2 to EXEC-8 |
 | `cred` | [cred](../../core/core/cred.hirsel) | TLS-7 |
 | `hse1` | [hse1](../../core/core/hse1.hirsel) | TLS-5; [HSE1 sealed objects](core-crypto.md#hse1-sealed-objects) |
-| `args`, `env`, `host`, `stdin`, `stdout`, `stderr` | [args](../../core/core/args.hirsel), [env](../../core/core/env.hirsel), [host](../../core/core/host.hirsel), [stdin](../../core/core/stdin.hirsel), [stdout](../../core/core/stdout.hirsel), [stderr](../../core/core/stderr.hirsel) | PROG-3, CAP-5, CAP-7 |
+| `args`, `raw_args`, `env`, `host`, `stdin`, `stdout`, `stderr` | [args](../../core/core/args.hirsel), [raw_args](../../core/core/raw_args.hirsel), [env](../../core/core/env.hirsel), [host](../../core/core/host.hirsel), [stdin](../../core/core/stdin.hirsel), [stdout](../../core/core/stdout.hirsel), [stderr](../../core/core/stderr.hirsel) | PROG-3, CAP-5, CAP-7 |
 
 A library module may extend a core module by name (LANG-7).
 
@@ -131,6 +131,7 @@ the format's u32 field. Fixed-width scalar and key writers return unit.
 | `ControllingTerminal` ([SECRET-7](secret.md#secret-7-plaintext-delivery)) | plain | `shareable`, `send` | 8 | capability |
 | `Cred` ([TLS-7](tls.md#tls-7-credential-grants)) | plain | `shareable`, `send` | 8 | capability |
 | `foreign.Ptr[K]` ([FFI-6](foreign.md#ffi-6-handles)) | plain | `send` | 8 | a handle-table ordinal of kind `K`; holds a raw handle (OWN-2) |
+| `RawArgs` | plain | `shareable`, `send` | 8 | nothing |
 | `Args` | plain | `shareable`, `send` | 8 | nothing |
 | `Site` | plain | `shareable`, `send`, `key` | 8 | nothing |
 | `Causes` | own | `send` | 8 | opaque owner |
@@ -144,8 +145,9 @@ Flow endpoints are usable with the flow that created them. `Wire` has cases
 `OutOfTime` and `Failed`. These types are plain enums. `Failure` is a plain struct
 with fields `stage`, `key` and `halt`.
 
-`Args` designates the entry arguments, which are host memory outside every limit, immutable
-and live for the run; `args.get` returns a view of one. `Causes` owns its chain's cause
+`Args` and `RawArgs` designate the entry arguments, which are host memory outside every limit, immutable
+and live for the run. `args.get` borrows a UTF-8 string and `raw_args.get` borrows
+the original bytes ([PROG-3](programs.md#prog-3-entry)). `Causes` owns its chain's cause
 cells, which were charged when each cause was raised
 ([FAIL-10](failure.md#fail-10-cause-chain)); dropping it refunds them. It is iterated by `for`
 ([SEM-6](semantics.md#sem-6-iteration)), primary cause first, binding a view of each cause as

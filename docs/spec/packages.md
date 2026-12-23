@@ -1559,7 +1559,7 @@ as on a fresh check. Only launch grants and capability parameters supply authori
 at run time.
 
 **Kinds.** The launch grant kinds, without parameters, are `Dir`, `Net`,
-`Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Args`, `Secret`,
+`Clock`, `Random`, `Stdout`, `Stderr`, `Stdin`, `Env`, `Process`, `Tasks`, `Args`, `RawArgs`, `Secret`,
 `Foreign`, `Exec`, `HostExec`, `ControllingTerminal`, `Cred`, `Compiler`, `Loader`, `Places`, `Seed` and `Telemetry`. `Places` and `Seed`
 are separate kinds: code that reads its own Place's seed reaches `Seed` and not `Places`, which
 creates and reaches class children. Loading an entry or creating a slot

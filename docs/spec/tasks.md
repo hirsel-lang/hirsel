@@ -31,7 +31,7 @@ plain types, except those that hold a raw foreign handle; a tuple or array whose
 types are `cross`; `String`;
 `List[T]` when `T` is plain and `cross`; `Client[T]` ([CONC-17](#conc-17-connections));
 `Shared[T]`, `Publisher[T]` and `Reader[T]` ([CONC-15](#conc-15-units));
-`Socket`, `Listener` and `UdpSocket`; the capability types; `Args`, `Child`, `Unique`, `Site` and
+`Socket`, `Listener` and `UdpSocket`; the capability types; `Args`, `RawArgs`, `Child`, `Unique`, `Site` and
 `StaticFn`; and plain `fn`s. An own or resource record is `cross` when it declares the bound
 and each field type is `cross` (including `posted.Posted[T]`), and so is a nominal variant type when it declares the bound
 and each field type of each case is `cross`. Nothing else is: not owning closures, `Arc`, `Box`, `Map`, `Causes`, `Sender`, `Receiver`,

@@ -319,7 +319,8 @@ with inert capability designations, materializing bodies on demand. Preview
 has its own input bounded by the Place allowance and returns the ordinary
 Preview response for the same module and revision.
 
-The native launcher consumes the private prefix before constructing user `Args`. Every native
+The native launcher consumes the private prefix before constructing `Args` or `RawArgs`.
+Private options and their values must be valid UTF-8 in either case ([PROG-3](programs.md#prog-3-entry)). Every native
 executable recognises the same private options, place or not: `--hirsel-describe`<!-- doc-ref: external -->,
 `--hirsel-preview`<!-- doc-ref: external -->, `--hirsel-n-place=<bytes>`<!-- doc-ref: external -->, `--hirsel-wake`<!-- doc-ref: external -->,
 `--hirsel-generation=<child generation>`<!-- doc-ref: external -->,
@@ -329,7 +330,7 @@ executable recognises the same private options, place or not: `--hirsel-describe
 for the `host.foreign` settings ([FFI-13](foreign.md)), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
 in an executable with Exec bindings only. The prefix is
 the leading run of arguments that are recognised private launch options: the first argument
-that is not one ends it, and that argument and every one after it become `Args` verbatim, so a
+that is not one ends it, and that argument and every one after it become program arguments verbatim, so a
 private option written after a place argument is never read as one. `--hirsel-install`<!-- doc-ref: external -->
 and `--hirsel-activation=<version>`<!-- doc-ref: external --> are place arguments, read from `Args`
 by `runner.launch_selection`, so they come after every private option. Four words are read
