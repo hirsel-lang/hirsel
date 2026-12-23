@@ -51,8 +51,11 @@ cleanup cannot be established before access.
 A `secret fn` wrapper has one checked invocation. For two inputs its body
 uses `protected.combine2(kernel, CONTRACT, left, right, a, b, mut out)` or
 `protected.update2(kernel, CONTRACT, mut left, right, a, b, mut out)`.
-The suffix names the arity from one through four. The kernel and contract
-are statically bound. The token `mut` requires exclusive access at the call.
+Of the forms that seal, combine or update, the suffix names the arity from two
+through four. `protected.matches(kernel, CONTRACT, value, reference)` compares two
+inputs and returns the verdict as a `bool`. Its contract states the disclosure
+`matches` with a one-byte result. The kernel and contract are statically bound.
+The token `mut` requires exclusive access at the call.
 
 The caller supplies the verified entry, up to four ordered designation words,
 the declared randomness source if any, two ordinary byte views, the requested
@@ -114,7 +117,8 @@ forbidden.
 | Form | Completion |
 | --- | --- |
 | 0 | Seal a child with the checked length and allowed uses. |
-| 1, 2 | Append only the fixed reviewed disclosure, with or without a witness respectively. |
+| 1 | Append only the fixed reviewed disclosure, with a witness. |
+| 2 | Return only whether two inputs match. |
 | 3, 4 | Draw into private storage or seal the restricted internal result. |
 | 5 | Seal the typed prefix and append exactly the reviewed public suffix. |
 | 6 | Replace the exclusively borrowed first payload and append exactly the reviewed public suffix. |
