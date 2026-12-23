@@ -562,11 +562,16 @@ fn operand_interface(
     )
 }
 
+/// Whether the directory `path` has a manifest, readable or not. The caller's read reports one that
+/// cannot be read. A directory that may not be searched has none.
 fn holds_manifest(d: Dir, path: String) -> bool waits {
     let Ok(dir) = open_operand(d, path) else {
         return false
     }
-    result.is_ok(host.stat(dir, "hirsel.hdata"))
+    match host.stat(dir, "hirsel.hdata") {
+        Error(NotFound) | Error(Denied) => false,
+        _ => true,
+    }
 }
 
 fn captured_content(
@@ -1447,9 +1452,31 @@ pub fn carry_test_dirs(
     Ok(())
 }
 
+type Above = Manifest(Bytes) | NoManifest | ClosedDirectory
+
+/// The manifest of a directory above a package. A directory opens even when it may not be searched,
+/// and then refuses the stat too; one that only the manifest's own mode closes does not.
+fn manifest_above(dir: Dir) -> Result[Above, String] waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read(dir, mut raw, "hirsel.hdata") {
+        Ok(()) => Ok(Manifest(take raw)),
+        Error(Io(NotFound)) => Ok(NoManifest),
+        Error(Io(Denied)) => match host.stat(dir, "hirsel.hdata") {
+            Error(Denied) => Ok(ClosedDirectory),
+            _ => Error(pkg_archive_core.io_message(Denied)),
+        },
+        Error(Io(e)) => Error(pkg_archive_core.io_message(e)),
+        Error(NotUtf8) => Error("not UTF-8"),
+    }
+}
+
+fn unreadable(path: String, why: String) -> render.Output {
+    render.Output(status: 1, out: "", err: "hirsel: \(path): \(why)\n")
+}
+
 /// The workspace that holds `target_dir`, which was opened as `parent_base` in `d`: its directory, the
 /// member the target is, and the path that reached it. The search goes above `d` only when `d` is the
-/// working directory.
+/// working directory, and ends at a directory the tool may not open.
 pub fn find_enclosing_workspace(
     d: Dir,
     target_dir: Dir,
@@ -1472,29 +1499,47 @@ pub fn find_enclosing_workspace(
         } else {
             ancestor_within(d, parent_base, up + 1)
         }
-        let Ok((parent_dir, p_dev, p_ino)) = opened else {
-            break
+        let (parent_dir, p_dev, p_ino) = match opened {
+            Ok(found) => found,
+            Error(NotFound) | Error(Denied) => break,
+            Error(e) => return Error(unreadable(prefix, pkg_archive_core.io_message(e))),
         }
         if p_dev == prev_dev && p_ino == prev_ino {
             break
         }
         prev_dev = p_dev
         prev_ino = p_ino
-        let mut raw: Bytes = list.new()
-        if let Ok(()) = std.file.read(parent_dir, mut raw, "hirsel.hdata") {
-            match driver_call.root_workspace_members(raw) {
+        let path = "\(prefix)/hirsel.hdata"
+        let found = manifest_above(parent_dir) ?=> |why| unreadable(path, why)
+        match found {
+            NoManifest => (),
+            ClosedDirectory => break,
+            Manifest(raw) => match driver_call.root_workspace_members(raw) {
                 Ok(Some(ws_members)) => {
+                    let mut unseen: Option[render.Output] = None
                     for m in ws_members {
-                        if let Ok((m_dev, m_ino)) = driver_call.stat_dir(parent_dir, clone(m)) {
-                            if m_dev == target_dev && m_ino == target_ino {
-                                return Ok(Some((parent_dir, clone(m), clone(prefix))))
-                            }
+                        match driver_call.stat_dir(parent_dir, clone(m)) {
+                            Ok((m_dev, m_ino)) => {
+                                if m_dev == target_dev && m_ino == target_ino {
+                                    return Ok(Some((parent_dir, clone(m), clone(prefix))))
+                                }
+                            },
+                            Error(NotFound) => (),
+                            Error(e) => {
+                                unseen = Some(unreadable(
+                                    "\(prefix)/\(m)",
+                                    pkg_archive_core.io_message(e),
+                                ))
+                            },
                         }
                     }
-                    return Error(render.Output(
-                        status: 1,
-                        out: "",
-                        err: "hirsel: package is inside workspace \(prefix)/hirsel.hdata, which does not list it as a member\n",
+                    return Error(option.unwrap_or(
+                        take unseen,
+                        render.Output(
+                            status: 1,
+                            out: "",
+                            err: "hirsel: package is inside workspace \(path), which does not list it as a member\n",
+                        ),
                     ))
                 },
                 Ok(None) => (),
@@ -1503,9 +1548,9 @@ pub fn find_enclosing_workspace(
                 ) => return Error(render.Output(
                     status: 1,
                     out: "",
-                    err: "\(dep_edit_core.manifest_refusal("\(prefix)/hirsel.hdata", why))\n",
+                    err: "\(dep_edit_core.manifest_refusal(path, why))\n",
                 )),
-            }
+            },
         }
         prefix = "\(prefix)/.."
     }
@@ -1586,7 +1631,11 @@ fn nearest_manifest(d: Dir, given: String) -> Result[Option[String], String] wai
     let mut at = clone(given)
     let mut below: Option[(u64, u64)] = None
     loop {
-        let dir = open_operand(d, at) ?=> |_| "\(at): cannot open it"
+        let dir = match open_operand(d, at) {
+            Ok(dir) => dir,
+            Error(Denied) if below != None => return Ok(None),
+            Error(_) => return Error("\(at): cannot open it"),
+        }
         let here = driver_call.stat_dir(dir, ".") ?=> |_| "\(at): cannot open it"
         if below == Some(here) {
             return Ok(None)

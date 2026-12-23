@@ -342,7 +342,8 @@ workspace as follows:
    directory among its members, it is the root. If it does not, the command is refused,
    because a package inside a workspace that does not list it would resolve differently
    depending on where a command runs. If there is no such manifest, M's directory is a
-   single-package workspace.
+   single-package workspace. The search ends at a directory the tool may not open. A manifest
+   that exists and cannot be read is refused, never skipped.
 3. If M has a workspace record without a root package, it is a root and not a package. A command that
    needs one package (build, publish, run, test, inspect, replay, sdk, pack) is refused there.
    `check`, `lock`, `fetch` and `vendor` act on the whole workspace.
