@@ -10,7 +10,13 @@ pub type CheckTotals: key + send {
 pub type CheckError: send = CheckStore(Error) | CheckBudget(Capacity) | CheckRepeats(Capacity)
 
 fn check_blob(
-    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     mut walk: capture.CheckWalk,
     reference: page_layout.BlobRef,
     class: u8,
@@ -76,21 +82,27 @@ fn check_blob(
         return Error(format.disk_fault(path, ptr.offset, Checksum))
     }
     if capture.check_arrive(mut walk, path, ptr, location)? && walk.locate {
-        visit(pack_class, page_layout.blob_frame(reference))?
+        visit(pack_class, page_layout.blob_frame(reference), Collection, 0, false)?
     }
     Ok(())
 }
 
 fn check_page(
-    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     mut walk: capture.CheckWalk,
     ptr: page_layout.PagePtr,
     class: u8,
     domain: page_layout.Domain,
     expected_level: Option[u8],
-) -> Result[(), Error] waits {
+) -> Result[(Bytes, bool), Error] waits {
     if ptr.stamp == 0 {
-        return Ok(())
+        return Ok((list.new(), false))
     }
     let path = manifest.paged_pack_path(ptr.pack)?
     let slot = capture.check_pack_slot(walk.packs, path, ptr, class, walk.next_stamp)?
@@ -146,14 +158,26 @@ fn check_page(
         expected_level,
         allow_tiered,
     )?
-    if !capture.check_arrive(mut walk, path, ptr, location)? {
-        return Ok(())
-    }
-    if walk.locate {
-        visit(class, page_layout.page_frame(ptr))?
-    }
-    walk.visits.pages += 1
     let height = page_layout.level(image)
+    let mut minimum: Bytes = list.new()
+    if !capture.check_arrive(mut walk, path, ptr, location)? {
+        // A second parent needs its own divider checked against the
+        // shared child's minimum. Reuse the verified left edge without
+        // charging or visiting any of the same frames twice.
+        if walk.locate && class != 2 && option.is_some(expected_level) {
+            if height == 0 {
+                let _ = page_layout.key_at(mut minimum, image, 0)
+            } else if let Some(PageEdge(first)) = page_layout.owning_edge(image, 0) {
+                return check_page(visit, mut walk, first, class, domain, Some(height - 1))
+            }
+        }
+        return Ok((take minimum, false))
+    }
+    let mut stale = false
+    walk.visits.pages += 1
+    if walk.locate && height == 0 && class != 2 {
+        let _ = page_layout.key_at(mut minimum, image, 0)
+    }
     let blob_class = if class == 3 {
         4u8
     } else {
@@ -166,43 +190,72 @@ fn check_page(
                     format.page_edge_order(path, ptr, child)?
                 }
                 if let Some(_) = page_layout.tiered_root_at(image, i) {
-                    check_page(visit, mut walk, child, 3, Collection, None)?
+                    let _ = check_page(visit, mut walk, child, 3, Collection, None)?
                 } else if height == 0 {
-                    check_page(visit, mut walk, child, class, Collection, None)?
+                    let (_, below) = check_page(visit, mut walk, child, class, Collection, None)?
+                    stale = stale || below
                 } else {
-                    check_page(visit, mut walk, child, class, domain, Some(height - 1))?
+                    let (
+                        take first,
+                        below,
+                    ) = check_page(visit, mut walk, child, class, domain, Some(height - 1))?
+                    stale = stale || below
+                    if i == 0 {
+                        minimum = take first
+                    } else if walk.locate && class != 2 && list.len(first) != 0 {
+                        let mut key: Bytes = list.new()
+                        let _ = page_layout.key_at(mut key, image, i)
+                        if page_layout.common_prefix(first, key) != list.len(key) {
+                            stale = true
+                        }
+                    }
                 }
             },
             Some(BlobEdge(value)) => check_blob(visit, mut walk, value, blob_class)?,
             None => (),
         }
     }
-    Ok(())
+    if walk.locate {
+        visit(class, page_layout.page_frame(ptr), domain, height, stale)?
+    }
+    Ok((take minimum, stale))
 }
 
 fn check_roots(
-    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     mut walk: capture.CheckWalk,
     roots: pages.LocatedRoots,
 ) -> Result[(), Error] waits {
-    check_page(visit, mut walk, roots.collections, 0, CollectionMap, None)?
+    let _ = check_page(visit, mut walk, roots.collections, 0, CollectionMap, None)?
     for root in [roots.streams, roots.catalog] {
-        check_page(visit, mut walk, root, 0, Unprefixed, None)?
+        let _ = check_page(visit, mut walk, root, 0, Unprefixed, None)?
     }
     for root in roots.keyed {
-        check_page(visit, mut walk, root, 0, Unprefixed, None)?
+        let _ = check_page(visit, mut walk, root, 0, Unprefixed, None)?
     }
     Ok(())
 }
 
 fn check_reachable(
-    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     p: PreparedCapture,
     mut walk: capture.CheckWalk,
 ) -> Result[(), Error] waits {
     let m = capture.prepared_manifest(p.state)
     for root in [m.pack_root, m.deferred_frees, m.lineage] {
-        check_page(visit, mut walk, root, 2, Unprefixed, None)?
+        let _ = check_page(visit, mut walk, root, 2, Unprefixed, None)?
     }
     if m.deferred_frees.stamp != 0 {
         let mut packs = capture.capture_packs(
@@ -242,7 +295,10 @@ fn check_reachable(
                     capture.prepared_manifest(p.state),
                 )?
                 match queued.target {
-                    TieredPage(ptr) => check_page(visit, mut current, ptr, 3, Collection, None),
+                    TieredPage(ptr) => {
+                        let _ = check_page(visit, mut current, ptr, 3, Collection, None)?
+                        Ok(())
+                    },
                     TieredBlob(body) => check_blob(visit, mut current, body, 4),
                 }
             },
@@ -271,7 +327,13 @@ fn check_emit(
     }
 }
 
-fn ignore_frame(_class: u8, _frame: page_layout.LocatedFrame) -> Result[(), Error] {
+fn ignore_frame(
+    _class: u8,
+    _frame: page_layout.LocatedFrame,
+    _domain: page_layout.Domain,
+    _level: u8,
+    _separator: bool,
+) -> Result[(), Error] {
     Ok(())
 }
 
@@ -344,7 +406,13 @@ fn check_mark(
 // The initial scope refunds its scratch after marking. The repeat table is
 // reserved from the enclosing limit before a second scratch scope is taken.
 fn check_prepared_pages(
-    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    visit: scoped[view] fn(
+        u8,
+        page_layout.LocatedFrame,
+        page_layout.Domain,
+        u8,
+        bool,
+    ) -> Result[(), Error] waits,
     p: PreparedCapture,
     target: Option[Dir],
     fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
@@ -608,8 +676,19 @@ fn checked_row_account(d: Dir, replay: pager.JournalReplay) -> Result[u64, Error
 fn physical_pages(p: PreparedCapture, last: u64) -> Result[PhysicalBytes, Error] waits {
     let reached = cell.new(0u64)
     let blobs = cell.new(0u64)
+    let empty: Option[(u64, u64, u8)] = None
+    let separator = cell.new(empty)
     match check_prepared_pages(
-        scoped fn(class: u8, frame: page_layout.LocatedFrame) -> Result[(), Error] {
+        scoped fn(
+            class: u8,
+            frame: page_layout.LocatedFrame,
+            _domain: page_layout.Domain,
+            _level: u8,
+            stale: bool,
+        ) -> Result[(), Error] {
+            if stale && option.is_none(cell.get(separator)) {
+                cell.set(separator, Some((frame.pack, frame.stamp, class)))
+            }
             let width: u64 = int.widen(frame.wire)
             if class == 1 || class == 4 {
                 cell.set(blobs, capture.capture_add(cell.get(blobs), 16 + width))
@@ -625,7 +704,14 @@ fn physical_pages(p: PreparedCapture, last: u64) -> Result[PhysicalBytes, Error]
     ) {
         Ok(
             (_, take packs),
-        ) => capture.physical_bytes(p.state, packs, cell.get(reached), cell.get(blobs), last),
+        ) => capture.physical_bytes(
+            p.state,
+            packs,
+            cell.get(reached),
+            cell.get(blobs),
+            cell.get(separator),
+            last,
+        ),
         Error(CheckStore(take problem)) => Error(take problem),
         Error(CheckBudget(cause)) | Error(CheckRepeats(cause)) => Error(Full(Allocation(cause))),
     }
