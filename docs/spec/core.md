@@ -367,9 +367,8 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   allowed: one at or past the length, of an empty list, or near `2^64`, does nothing.
   Both are `noalloc`; neither checks bounds, fails or takes a Step
   ([MEM-30](budgets.md#mem-30-step-bounds)), and neither has any observable effect, so
-  an engine may emit nothing for it. Under LLVM each is one `llvm.prefetch` for a
-  read with high locality at the element's address; the evaluator and Cranelift emit
-  nothing. There are no locality or write parameters.
+  an engine may emit nothing for it. The compiler emits one read prefetch at the
+  element's address. There are no locality or write parameters.
 - **Packet access.** [SEM-11](semantics.md#sem-11-vectors) gives the element,
   bounds, mutation and Step rules for the List, Inline and Columns lane calls.
 - **Words.** `list.word_le(b, at)` and `list.word_be(b, at)` read a little- or big-endian

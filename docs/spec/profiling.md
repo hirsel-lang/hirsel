@@ -3,9 +3,7 @@
 Use `hirsel prof` to sample a running Hirsel program and attribute samples to definitions.
 This chapter specifies the sampler, the profile file and the queries it supports.
 
-The compiler always applies its optimizations. The LLVM and Cranelift unwind, symbol and remark
-descriptions below apply to images produced by those retired
-engines.
+The compiler always applies its optimizations.
 
 ## Native unwind information
 
@@ -18,38 +16,9 @@ without a frame has a record too: its caller's frame is intact and its return ad
 marks its return address undefined, so an unwinder stops there. A routine with any other
 frame shape has no record.
 
-LLVM emits asynchronous `.eh_frame` unwind information for defined Hirsel
-functions on x86-64 and AArch64. Hirsel failures still use the call ABI.
-Linker garbage collection discards the unwind records of discarded code.
-Release builds can reuse whole modules on both architectures. x86-64 ELF
-also supports splitting and reusing individual definitions. AArch64 emits
-and reuses whole modules only.
-
-Cranelift emits `.eh_frame` for every native definition, including the entry
-adapter and foreign-call glue. It uses PC-relative FDE addresses so the
-same objects link into position-independent executables on both targets.
-
-Both architectures mark `fiber_start` and `switch` as stack boundaries. Their
-unwind records use the active stack pointer as the CFA and mark the return
-address undefined. An unwinder stops there, including during a stack switch.
-LLVM's inline stack-probe loops can use a temporary CFA register (`r11` on
-x86-64 and `x9` on AArch64). A sample inside such a range with that register
-absent is `eval_error` with stack root `failed`.
-
-Across 26 x86-64 AWFY and LangArena executables, the final builds had an FDE
-for each of the 1,420 Hirsel function symbols and all 52 startup symbols,
-including `main` and `__hirsel_entry`. Compared with the pre-change builds,
-`.eh_frame` grew by 119,500 bytes (4.53% of Hirsel function text) and
-`.eh_frame_hdr` grew by 12,216 bytes. The largest instruction increase across
-the 72 workloads was 0.3401% (AWFY Json), within the 0.5% Guard B threshold.
-Cross-linked AArch64 images verified FDE coverage for whole and reused
-modules with both backends.
-
 ## DWARF and symbol resolution
 
-Both compilers extract source-relative debug rows when they emit native code.
-The LLVM release cache identifies locations by emitted instruction order, so
-source-coordinate edits can reuse code while rebinding its debug rows.
+The compiler extracts source-relative debug rows when it emits native code.
 The link step resolves these rows to file, line and column, with the inlined
 call chain and Hirsel definition path where available. In a kit that emits
 detached ELF DWARF, the output directory contains the symbols. A GNU
@@ -61,11 +30,6 @@ The detached ELF file also holds function names from the linked image,
 including the statically linked runtime.
 For images with embedded DWARF, symbols travel with the ELF executable.
 On macOS, keep the UUID-matched `.dSYM`.
-
-With cold native caches, always-on extraction and binding increased combined
-release build time for the x86-64 corpus from 268.18 s to 270.50 s (+0.87%).
-AWFY with embedded DWARF took 123.00 s before and 119.18 s after. LangArena
-with default flags took 145.18 s before and 151.32 s after.
 
 **Image identity per object format.** The rule above is written for ELF. A Mach-O
 image (`aarch64-apple-darwin`) follows the same rule with the platform's
