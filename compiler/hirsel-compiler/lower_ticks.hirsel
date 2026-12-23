@@ -6,6 +6,9 @@
 //
 // The value held is one less than the counter: the steps left before the next slow tick. A
 // tick then takes one away, and is slow when the result is negative.
+//
+// Where `split_loops` made a copy that doesn't tick, the copy takes only the turns before the
+// next slow tick. The loop itself takes that tick, and then goes back to the copy's tests.
 
 // More ways out than this cost more code than the loop saves.
 const STEP_EXITS: u64 = 16
@@ -18,10 +21,12 @@ type Ticking {
     // on to, and the block.
     flushes: List[(u64, u64, ir.BlockId)],
     // The word each name holds that only a tick in a loop reads.
-    sites: Map[u64, u64]
+    sites: Map[u64, u64],
+    // The heads of loops with a copy, and the block each copy's tests start in.
+    starts: List[(u64, u64)]
 }
 
-pkg fn held_counter(b: ir.Body) -> Option[ir.Body] {
+fn held_counter(b: ir.Body, starts: List[(u64, u64)]) -> Option[ir.Body] {
     if b.task_base == 0 || b.packed != 0 || !ticks(b, 0, list.len(b.insts)) {
         return None
     }
@@ -37,6 +42,7 @@ pkg fn held_counter(b: ir.Body) -> Option[ir.Body] {
         origins: list.with_capacity(list.len(b.blocks)),
         flushes: ir.empty_list(),
         sites: map.new(),
+        starts: clone(starts),
     )
     for t in 0u64 .. list.len(b.blocks) {
         let mut is: List[ir.Inst] = ir.empty_list()
@@ -134,7 +140,7 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
     let mut last: List[u64] = ir.empty_list()
     ir.fill(mut last, n, PR_NONE)
     for t in q.blocks {
-        if t == q.head || list.len(f.preds[t]) > 1 {
+        if t == q.head || list.len(f.preds[t]) > 1 || starts_copy(k, t) {
             let v = fresh_value(mut w)
             first[t] = ir.value_name(v)
             let params = with_steps(mut w, b.blocks[t].params, first[t])
@@ -177,6 +183,29 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
         let last_tick = closing_tick(b, t)
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             let origin = b.origins[i]
+            // The tests before a copy read the counter, and its ways out write it.
+            if step_access(b, b.insts[i]) {
+                if let ir.Read(result: r, ..) = b.insts[i] {
+                    let one = fresh_value(mut w)
+                    ir.push(mut k.insts[at], ir.Const(result: one, bits: 1))
+                    ir.push(
+                        mut k.insts[at],
+                        ir.Binary(
+                            op: ir.Add,
+                            ty: ir.I64,
+                            result: r,
+                            left: value_of(steps),
+                            right: one,
+                            fail: None,
+                        ),
+                    )
+                    ir.push(mut k.origins[at], origin)
+                    ir.push(mut k.origins[at], origin)
+                } else if let ir.Store(value: v, ..) = b.insts[i] {
+                    steps = add_steps(mut w, mut k, at, ir.Sub, ir.value_name(v), 1, origin)
+                }
+                continue
+            }
             if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
                 continue
             }
@@ -206,6 +235,7 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
             let to: u64 = int.widen(b.edges[e].target.id)
             if q.inside[to] && first[to] != PR_NONE {
                 let row = b.edges[e]
+                let again = copy_start(k, to)
                 turn_back(
                     mut w,
                     mut k,
@@ -214,6 +244,8 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
                     b.insts[tick],
                     ir.EdgeId(id: ir.narrow(e)),
                     row,
+                    ir.BlockId(id: ir.narrow(again)),
+                    first[again] != PR_NONE,
                     b.origins[tick],
                 )
                 continue
@@ -235,6 +267,165 @@ fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking)
             }
         }
     }
+}
+
+// The block a loop starts again in after a slow tick: its copy's tests, or its head.
+fn copy_start(k: Ticking, head: u64) -> u64 {
+    for (loop_head, entry) in k.starts {
+        if loop_head == head {
+            return entry
+        }
+    }
+    head
+}
+
+fn starts_copy(k: Ticking, t: u64) -> bool {
+    for (_, entry) in k.starts {
+        if entry == t {
+            return true
+        }
+    }
+    false
+}
+
+// Whether an instruction places, reads or writes the step counter.
+fn step_access(b: ir.Body, inst: ir.Inst) -> bool {
+    match inst {
+        ir.Place(address: a, ..) | ir.Read(address: a, ..) | ir.Store(address: a, ..) => {
+            ir.step_counter(b, a)
+        }
+        _ => false,
+    }
+}
+
+// Whether a loop takes one step at the end of every turn and reaches the runtime nowhere
+// else, so that its count alone says how many steps it took.
+fn ticks_each_turn(b: ir.Body, f: PrFlow, q: Turning, c: Counted) -> bool {
+    if c.step & (c.step - 1) != 0 || !holds_steps(b, q) {
+        return false
+    }
+    let mut all = 0u64
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if is_tick(b, i) {
+                all += 1
+            }
+        }
+    }
+    for e in q.back {
+        let Some((_, on)) = closing_tick(b, f.src[e]) else {
+            return false
+        }
+        if on != e {
+            return false
+        }
+    }
+    all == list.len(q.back)
+}
+
+// The one way from outside into a loop with a copy.
+fn home_block(b: ir.Body, q: Turning, mut w: ir.Body) -> u64 {
+    let mut params: List[ir.ValueId] = ir.empty_list()
+    for _ in 0u64 .. int.widen(b.blocks[q.head].params.len) {
+        let v = fresh_value(mut w)
+        ir.push(mut params, v)
+    }
+    let e = fresh_edge(mut w, q.head, params)
+    let range = pk_pool(mut w, params)
+    let none = pk_range(list.len(w.insts), list.len(w.insts))
+    ir.push(mut w.blocks, ir.Block(params: range, insts: none, term: ir.Jump(e)))
+    ir.push(mut w.raises, 0)
+    list.len(w.blocks) - 1
+}
+
+// Ends a copy that would run to the count `last` before the tick that may call the runtime. The
+// counter is one more than the steps that don't.
+fn stop_at_tick(c: Counted, last: u64, lead: u64, mut g: Front, mut w: ir.Body) {
+    let at = step_word(mut w)
+    let counter = ir.value_name(fresh_value(mut w))
+    ir.push(mut g.insts, ir.Place(address: at, fail: None))
+    ir.push(mut g.insts, ir.Read(result: value_of(counter), address: at))
+    let least = front_constant(mut w, mut g, TASK_TURNS + 1)
+    let enough = fresh_value(mut w)
+    ir.push(
+        mut g.insts,
+        ir.Compare(
+            op: ir.Le,
+            ty: ir.I64,
+            result: enough,
+            left: value_of(least),
+            right: value_of(counter),
+        ),
+    )
+    front_test(mut w, mut g, ir.value_name(enough))
+    // The turns after the first: those the range has, or those the counter allows.
+    let count = ir.value_name(g.params[c.at])
+    let shift = front_constant(mut w, mut g, int.widen(int.trailing_zeros(c.step)))
+    let span = front_word(mut w, mut g, ir.Sub, last, count)
+    let turns = front_word(mut w, mut g, ir.Shr, span, shift)
+    let two = front_constant(mut w, mut g, 2)
+    let quiet = front_word(mut w, mut g, ir.Sub, counter, two)
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, turns, quiet, mut fits)
+    let next = list.len(w.blocks) + 1
+    let yes = fresh_edge(mut w, next, [value_of(turns)])
+    let no = fresh_edge(mut w, next, [value_of(quiet)])
+    close_block(mut w, mut g, ir.Branch(condition: value_of(fits), yes: yes, no: no))
+    let more = fresh_value(mut w)
+    g.opening = pk_pool(mut w, [more])
+    let shift = front_constant(mut w, mut g, int.widen(int.trailing_zeros(c.step)))
+    let way = front_word(mut w, mut g, ir.Shl, ir.value_name(more), shift)
+    let last = front_word(mut w, mut g, ir.Add, count, way)
+    g.last = last
+    let bound = front_word(mut w, mut g, ir.Add, last, lead)
+    g.bound = bound
+}
+
+// The block of a way out of a copy, on its way by `next`: takes from the counter one step for
+// each turn that went back from the count `from` to `count`.
+fn flush_turns(
+    mut w: ir.Body,
+    count: u64,
+    from: u64,
+    step: u64,
+    origin: ir.Origin,
+    next: ir.EdgeId,
+) {
+    let start = list.len(w.insts)
+    // Each address waits in the context for the one access after it.
+    let at = step_word(mut w)
+    let into = step_word(mut w)
+    let counter = fresh_value(mut w)
+    let shift = fresh_value(mut w)
+    let gone = fresh_value(mut w)
+    let turns = fresh_value(mut w)
+    let left = fresh_value(mut w)
+    for inst in [
+        ir.Place(address: at, fail: None),
+        ir.Read(result: counter, address: at),
+        ir.Const(result: shift, bits: int.widen(int.trailing_zeros(step))),
+        ir.Binary(
+            op: ir.Sub,
+            ty: ir.I64,
+            result: gone,
+            left: value_of(count),
+            right: value_of(from),
+            fail: None,
+        ),
+        ir.Binary(op: ir.Shr, ty: ir.U64, result: turns, left: gone, right: shift, fail: None),
+        ir.Binary(op: ir.Sub, ty: ir.I64, result: left, left: counter, right: turns, fail: None),
+        ir.Place(address: into, fail: None),
+        ir.Store(address: into, value: left),
+    ] {
+        ir.push(mut w.insts, inst)
+        ir.push(mut w.origins, origin)
+    }
+    let none = ir.Range(start: 0, len: 0)
+    ir.push(
+        mut w.blocks,
+        ir.Block(params: none, insts: pk_range(start, list.len(w.insts)), term: ir.Jump(next)),
+    )
+    ir.push(mut w.raises, 0)
 }
 
 // Keep the site a tick in block `t` names for its slow path, when nothing else reads it.
@@ -354,7 +545,8 @@ fn pay_step(
 }
 
 // Ticks at the end of block `at`, which leaves by `e`, whose row was `row`. Both ways go
-// straight there, so no value has to be in the same place after them.
+// straight there, so no value has to be in the same place after them. A slow tick goes to
+// `again`, where the counter is a parameter when `held`.
 fn turn_back(
     mut w: ir.Body,
     mut k: Ticking,
@@ -363,14 +555,19 @@ fn turn_back(
     tick: ir.Inst,
     e: ir.EdgeId,
     row: ir.Edge,
+    again: ir.BlockId,
+    held: bool,
     origin: ir.Origin,
 ) {
     let (paid, more) = take_step(mut w, mut k, at, steps, origin)
     let (slow, drawn) = slow_tick(mut w, mut k, paid, tick, origin)
     let args = with_steps(mut w, row.args, paid)
     w.edges[int.widen(e.id)].args = args
-    let back_args = with_steps(mut w, row.args, drawn)
-    let back = step_edge(mut w, row.target, back_args)
+    let mut back_args = row.args
+    if held {
+        back_args = with_steps(mut w, row.args, drawn)
+    }
+    let back = step_edge(mut w, again, back_args)
     w.blocks[slow].term = ir.Jump(back)
     let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), ir.Range(start: 0, len: 0))
     w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
@@ -422,6 +619,13 @@ fn with_steps(mut w: ir.Body, before: ir.Range, steps: u64) -> ir.Range {
 }
 
 fn step_place(mut w: ir.Body, mut k: Ticking, at: u64, origin: ir.Origin) -> ir.AddressId {
+    let a = step_word(mut w)
+    ir.push(mut k.insts[at], ir.Place(address: a, fail: None))
+    ir.push(mut k.origins[at], origin)
+    a
+}
+
+fn step_word(mut w: ir.Body) -> ir.AddressId {
     let start = list.len(w.steps)
     ir.push(mut w.steps, ir.Field(ir.STEP_WORD))
     let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
@@ -429,8 +633,6 @@ fn step_place(mut w: ir.Body, mut k: Ticking, at: u64, origin: ir.Origin) -> ir.
         mut w.addresses,
         ir.AddressRow(base: ir.ContextBase, steps: ir.Range(start: ir.narrow(start), len: 1)),
     )
-    ir.push(mut k.insts[at], ir.Place(address: a, fail: None))
-    ir.push(mut k.origins[at], origin)
     a
 }
 
