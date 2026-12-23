@@ -726,6 +726,15 @@ fields and variants of an argument are not compared here, so an `Entry` that gai
 is still the same argument. Where a field stores a value of the argument, the field's own
 type is resolved as any other.
 
+An argument needs no codec when its parameter is **phantom**: no field, payload, tombstone or
+`via` type of the definition mentions it ([OWN-2](ownership.md#own-2-type-summaries)). The
+schema of a phantom argument that has a codec is that codec's. A declared type without one is
+written as its definition path, its own type arguments by these same rules, and a record with
+no entries, whatever it declares. So `Entry` in `Id[Entry]` need not be `codec`, and it stays
+the same argument when it later becomes `codec`, or when it is renamed and declares its former
+path with `was`. Any other phantom argument without a codec, such as a function type, has no
+path to write, and the codec is refused.
+
 A type that gains, loses or reorders its type parameters therefore does not read its old
 data, and neither does one whose changed argument only a tombstone uses. An explicit
 migration reads such data through a kept type that names the stored path and has the stored
@@ -739,9 +748,10 @@ Earlier names and former paths belong to the reading declaration. A schema's byt
 neither, so a declaration writes the same schema with them as without, and the storage
 fingerprint, which names what a codec reads, holds both (above).
 
-At the declaration the checker verifies that `was` appears only in a definition that
-declares `codec`, and on a field or variant only without `via`; that an earlier name is the
-name of no field, variant, tombstone or other earlier name of the declaration, so
+At the declaration the checker verifies that `was` on a field or variant appears only in a
+definition that declares `codec` without `via`; a former path is allowed on any record or sum,
+since a schema can name one that has no codec (**Type arguments**). It also verifies that an
+earlier name is the name of no field, variant, tombstone or other earlier name of the declaration, so
 `age: u32 was age` and `removed age_raw: String was age` beside a live `age` are refused;
 that a former path is not the definition's own path and is declared once; and that the
 definitions one codec type reaches, through its fields, payloads, tombstones, type
