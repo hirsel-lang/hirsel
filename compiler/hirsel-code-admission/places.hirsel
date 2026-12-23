@@ -22,6 +22,11 @@ type LocalPlace {
     data_word: bool,
     cap_word: bool,
     kind: At,
+    hold: Hold,
+    // The storage around this place is lent, whatever the place itself holds.
+    within: Hold,
+    // The stated type is itself a view, and this place is where it is kept.
+    keeps_view: bool,
 }
 
 type Places {
@@ -154,6 +159,10 @@ fn empty_records(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, Admission
     Ok(take empty)
 }
 
+// How a place holds its value. A view field lends it, and so does every place
+// inside. A mutable field holds a region buffer, whose elements are its own.
+type Hold: key = Owned | Buffered | Viewed
+
 // What each step of an address reaches. Only the handle that a descriptor,
 // pack or locator read names is AtOpaque: the rule of that read types it.
 type At: key =
@@ -185,9 +194,10 @@ fn kind_of(raw: Bytes, m: Module, t: u32) -> Result[At, AdmissionError] {
 
 // The kind a field encoded at `start` projects to. A view (11) or mutable (30)
 // wrapper is its referent unless that referent is an inline compact shape.
-fn field_kind(raw: Bytes, m: Module, field: Span) -> Result[At, AdmissionError] {
+fn field_kind(raw: Bytes, m: Module, field: Span, mut hold: Hold) -> Result[At, AdmissionError] {
     let mut at = field.start
     if raw[at] == 11 || raw[at] == 30 {
+        if raw[at] == 11 { hold = Viewed } else if hold == Owned { hold = Buffered }
         let mut i = at + 1
         let compact = raw[at+1] == 1 && row_repr(raw, m.tables.shapes[int.widen(index(raw, mut i)?)])? == 3
         if !compact { at += 1 }
@@ -210,7 +220,7 @@ fn field_kind(raw: Bytes, m: Module, field: Span) -> Result[At, AdmissionError] 
 
 // A declared own or scoped record of exactly one field stands for that field
 // when it would be dereferenced (matches Rust unwrap / native `unwrapped`).
-fn unwrapped(raw: Bytes, m: Module, from: At) -> Result[At, AdmissionError] {
+fn unwrapped(raw: Bytes, m: Module, from: At, mut hold: Hold) -> Result[At, AdmissionError] {
     let mut kind = clone(from)
     let bound = list.len(m.tables.shapes) + 1
     for _ in 0u64 .. bound {
@@ -218,7 +228,7 @@ fn unwrapped(raw: Bytes, m: Module, from: At) -> Result[At, AdmissionError] {
         let row = view m.tables.shapes[int.widen(t)]
         let r = row_repr(raw, row)?
         if row.is_variant || (r != 0 && r != 4) || list.len(row.field_ranges) != 1 { break }
-        kind = field_kind(raw, m, row.field_ranges[0])?
+        kind = field_kind(raw, m, row.field_ranges[0], mut hold)?
     }
     Ok(kind)
 }
@@ -227,7 +237,7 @@ fn unwrapped(raw: Bytes, m: Module, from: At) -> Result[At, AdmissionError] {
 // base refusals (storage/function/pack-slot/pack-entry/token/writer). The
 // block_types base check refuses those before this runs, so the error arms
 // are a backstop that a valid program never reaches.
-fn pointee_base(raw: Bytes, m: Module, pt: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
+fn pointee_base(raw: Bytes, m: Module, pt: u32, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
     let row = view m.tables.pointees[int.widen(pt)]
     match raw[row.start] {
         0 => place_base(raw, m, row.place_at),
@@ -239,7 +249,7 @@ fn pointee_base(raw: Bytes, m: Module, pt: u32, f: u64, i: u64) -> Result[At, Ad
         },
         2 => Ok(AtEnv(row.refs[0].id)),
         3 => Error(InvalidCoreIr("f\(f): a\(i): a storage pointer is walked from its carrier")),
-        4 => static_kind(raw, m, row.refs[0].id),
+        4 => static_kind(raw, m, row.refs[0].id, mut hold),
         6 => Ok(AtDescriptor(row.refs[0].id)),
         7 => Ok(AtPack(row.refs[0].id)),
         11 => Error(InvalidCoreIr("f\(f): a\(i): a writer frame has no projectable storage")),
@@ -255,22 +265,22 @@ fn place_base(raw: Bytes, m: Module, place_at: u64) -> Result[At, AdmissionError
     }
 }
 
-fn static_kind(raw: Bytes, m: Module, d: u32) -> Result[At, AdmissionError] {
+fn static_kind(raw: Bytes, m: Module, d: u32, mut hold: Hold) -> Result[At, AdmissionError] {
     let data = view m.statics[int.widen(d)].row
     match raw[data.start] {
         1 => Ok(AtDecl(data.refs[0].id)),
-        2 => field_kind(raw, m, data.field_ranges[0]),
+        2 => field_kind(raw, m, data.field_ranges[0], mut hold),
         _ => Ok(AtStatic(d)),
     }
 }
 
-fn deref_kind(raw: Bytes, m: Module, kind: At, f: u64, i: u64) -> Result[At, AdmissionError] {
-    let inner = unwrapped(raw, m, kind)?
+fn deref_kind(raw: Bytes, m: Module, kind: At, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
+    let inner = unwrapped(raw, m, kind, mut hold)?
     match inner {
         AtPointer(t) => Ok(AtDecl(t)),
         AtBoxed(t) => kind_of(raw, m, t),
         AtCounted(_, t) => kind_of(raw, m, t),
-        AtPtrVal(pt) => pointee_base(raw, m, pt, f, i),
+        AtPtrVal(pt) => pointee_base(raw, m, pt, f, i, mut hold),
         AtCarrier(start, end) => Ok(AtStorage(start, end)),
         AtOpaque => Ok(AtOpaque),
         // A descriptor or pack handle is never dereferenced by an ordinary
@@ -281,13 +291,13 @@ fn deref_kind(raw: Bytes, m: Module, kind: At, f: u64, i: u64) -> Result[At, Adm
     }
 }
 
-fn declared_field_kind(raw: Bytes, m: Module, t: u32, tag: u8, case: u64, field: u64, f: u64, i: u64) -> Result[At, AdmissionError] {
+fn declared_field_kind(raw: Bytes, m: Module, t: u32, tag: u8, case: u64, field: u64, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
     let row = view m.tables.shapes[int.widen(t)]
     let c: u64 = if tag == 1 { 0u64 } else { case }
     if row.is_variant != (tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
         return Error(InvalidCoreIr("f\(f): a\(i): t\(t) has no such field"))
     }
-    field_kind(raw, m, row.field_ranges[row.cases[c].start + field])
+    field_kind(raw, m, row.field_ranges[row.cases[c].start + field], mut hold)
 }
 
 // The end of the field type at `start`. An array's length follows its element.
@@ -316,10 +326,10 @@ fn field_end(raw: Bytes, start: u64) -> Result[u64, AdmissionError] {
     }
 }
 
-fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
+fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
     let field: u64 = if tag == 1 { int.widen(x) } else { int.widen(y) }
     match kind {
-        AtDecl(t) => declared_field_kind(raw, m, t, tag, int.widen(x), field, f, i),
+        AtDecl(t) => declared_field_kind(raw, m, t, tag, int.widen(x), field, f, i, mut hold),
         AtNode(t) => if tag == 1 && field == 0 { Ok(AtWord(9)) }
             else if tag == 1 && field == 1 { kind_of(raw, m, t) }
             else { Error(InvalidCoreIr("f\(f): a\(i): counted node has only fields 0 and 1")) },
@@ -332,7 +342,7 @@ fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, 
             if tag != 1 || field > 2 { return Error(InvalidCoreIr("f\(f): a\(i): a map entry has only fields 0 to 2")) }
             if field == 0 { return Ok(AtWord(9)) }
             let cut = field_end(raw, start + 1)?
-            field_kind(raw, m, if field == 1 { Span(start: start + 1, end: cut) } else { Span(start: cut, end: end) })
+            field_kind(raw, m, if field == 1 { Span(start: start + 1, end: cut) } else { Span(start: cut, end: end) }, mut hold)
         },
         // The one word of a box, a counted value or a handle is its field 0.
         AtBoxed(_) | AtCounted(_, _) if tag == 1 && field == 0 => Ok(clone(kind)),
@@ -343,76 +353,84 @@ fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, 
 }
 
 // One element of the storage behind a carrier, or of one of its regions.
-fn stored_kind(raw: Bytes, m: Module, kind: At) -> Result[Option[At], AdmissionError] {
+fn stored_kind(raw: Bytes, m: Module, kind: At, mut hold: Hold) -> Result[Option[At], AdmissionError] {
     match kind {
-        AtArray(start, end) => Ok(Some(field_kind(raw, m, Span(start: start, end: end))?)),
+        AtArray(start, end) => Ok(Some(field_kind(raw, m, Span(start: start, end: end), mut hold)?)),
         AtStorage(start, end) => {
             if raw[start] != 3 { return Ok(None) }
-            Ok(Some(field_kind(raw, m, Span(start: start + 1, end: end))?))
+            Ok(Some(field_kind(raw, m, Span(start: start + 1, end: end), mut hold)?))
         },
         AtRegion(start, end, part) => {
             if raw[start] == 13 {
                 return Ok(match part { 0 => Some(AtEntry(start, end)), 2 => Some(AtWord(6)), _ => None })
             }
             let Some(take column) = column_field(raw, m, Span(start: start, end: end), int.widen(part))? else { return Ok(None) }
-            Ok(Some(field_kind(raw, m, column)?))
+            Ok(Some(field_kind(raw, m, column, mut hold)?))
         },
         _ => Ok(None),
     }
 }
 
 // A word of the header of a list, map or columns.
-fn header_word(raw: Bytes, m: Module, kind: At, word: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
-    let AtCarrier(start, end) = unwrapped(raw, m, kind)? else {
+fn header_word(raw: Bytes, m: Module, kind: At, word: u32, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
+    let AtCarrier(start, end) = unwrapped(raw, m, kind, mut hold)? else {
         return Error(InvalidCoreIr("f\(f): a\(i): a header word of a place that has no header"))
     }
     Ok(if word == 0 { AtData(start, end) } else { AtWord(9) })
 }
 
-fn index_step(raw: Bytes, m: Module, kind: At, t: u8, f: u64, i: u64) -> Result[At, AdmissionError] {
+fn index_step(raw: Bytes, m: Module, kind: At, t: u8, f: u64, i: u64, mut hold: Hold) -> Result[At, AdmissionError] {
     if t == 4 {
-        if let AtArray(start, end) = kind { return field_kind(raw, m, Span(start: start, end: end)) }
+        if let AtArray(start, end) = kind { return field_kind(raw, m, Span(start: start, end: end), mut hold) }
         return Error(InvalidCoreIr("f\(f): a\(i): element step on a place that is no array"))
     }
-    if let Some(next) = stored_kind(raw, m, kind)? { return Ok(next) }
+    if let Some(next) = stored_kind(raw, m, kind, mut hold)? { return Ok(next) }
     Error(InvalidCoreIr("f\(f): a\(i): index step on a place that is no array or storage"))
 }
 
-// Whether the walked kind agrees with the place type the address states.
-fn agrees(raw: Bytes, m: Module, at: At, stated: CoreType, f: u64, i: u64) -> Result[(), AdmissionError] {
-    let walked = unwrapped(raw, m, at)?
-    let stated_k = unwrapped(raw, m, match stated {
+// Whether the walked kind agrees with the place type the address states. A
+// type with a view or mutable field states a place that holds its value the
+// same way. An owning type may state a borrowed place: nothing is given up
+// there. Returns how the type states the value is held.
+fn agrees(raw: Bytes, m: Module, at: At, stated: CoreType, f: u64, i: u64, mut hold: Hold) -> Result[Hold, AdmissionError] {
+    let walked = unwrapped(raw, m, at, mut hold)?
+    if walked == AtOpaque { return Ok(Owned) }
+    let mut says = Owned
+    let to = unwrapped(raw, m, match stated {
         Declared(t) => kind_of(raw, m, t)?,
         Word(w) => AtWord(w),
         Pointer(pt) => AtPtrVal(pt),
-    })?
-    if walked == AtOpaque || kinds_agree(raw, m, walked, stated_k, 0)? { return Ok(()) }
+    }, mut says)?
+    if (says == Owned || says == hold) && kinds_agree(raw, m, walked, to, 0)? {
+        if says == Buffered { hold = Owned }
+        return Ok(says)
+    }
     Error(InvalidCoreIr("f\(f): a\(i): the address states a place of another type"))
 }
 
-// Two walked kinds name the same place type. Arrays agree in length and in
-// their element kind, wherever each is encoded. A declared row
-// that natively carries a scalar or pointer value agrees with that value, and a
-// block, box or counted pointer agrees with a pointer value over its node.
-fn kinds_agree(raw: Bytes, m: Module, a: At, b: At, depth: u64) -> Result[bool, AdmissionError] {
-    if a == b { return Ok(true) }
+// The walked kind names the stated place type. Arrays agree in length and in
+// their element kind, wherever each is encoded. A declared row that natively
+// carries a value agrees with that value, and a block, box or counted pointer
+// agrees with a pointer value over its node. Neither holds the other way: a
+// word or a pointer value is no record and owns nothing.
+fn kinds_agree(raw: Bytes, m: Module, walked: At, stated: At, depth: u64) -> Result[bool, AdmissionError] {
+    if walked == stated { return Ok(true) }
     if depth > 64 { return Ok(false) }
-    if let AtArray(s1, e1) = clone(a) {
-        if let AtArray(s2, e2) = clone(b) {
+    if let AtArray(s1, e1) = clone(walked) {
+        if let AtArray(s2, e2) = clone(stated) {
             let (n1, n2): (u64, u64) = (list.word_le(raw, e1), list.word_le(raw, e2))
             if n1 != n2 { return Ok(false) }
-            let x = unwrapped(raw, m, field_kind(raw, m, Span(start: s1, end: e1))?)?
-            let y = unwrapped(raw, m, field_kind(raw, m, Span(start: s2, end: e2))?)?
+            let (mut h1, mut h2) = (Owned, Owned)
+            let x = unwrapped(raw, m, field_kind(raw, m, Span(start: s1, end: e1), mut h1)?, mut h1)?
+            let y = unwrapped(raw, m, field_kind(raw, m, Span(start: s2, end: e2), mut h2)?, mut h2)?
+            if h1 != h2 { return Ok(false) }
             return kinds_agree(raw, m, x, y, depth + 1)
         }
     }
-    if let AtEntry(start, end) = clone(a) { return entry_is(raw, m, start, end, b) }
-    if let AtEntry(start, end) = clone(b) { return entry_is(raw, m, start, end, a) }
-    if let AtDecl(t) = clone(a) { if carried_is(raw, m, t, clone(b))? { return Ok(true) } }
-    if let AtDecl(t) = clone(b) { if carried_is(raw, m, t, clone(a))? { return Ok(true) } }
-    if same_field(raw, m, a, b) { return Ok(true) }
-    if ptr_node_agrees(raw, m, clone(a), clone(b))? { return Ok(true) }
-    ptr_node_agrees(raw, m, b, a)
+    if let AtEntry(start, end) = clone(walked) { return entry_is(raw, m, start, end, stated) }
+    if let AtDecl(t) = clone(walked) { if carried_is(raw, m, t, clone(stated))? { return Ok(true) } }
+    if same_field(raw, m, walked, stated) { return Ok(true) }
+    ptr_node_agrees(raw, m, walked, stated)
 }
 
 // A carrier, or a field of a kind this walk does not enter, stands for the
@@ -452,10 +470,12 @@ fn entry_is(raw: Bytes, m: Module, start: u64, end: u64, other: At) -> Result[bo
 }
 
 // A declared row that natively carries a value lane holds exactly that scalar or
-// pointer, so it stands for the stated word or pointer value.
+// pointer, so it stands for the stated word or pointer value. A case that holds
+// a field is never stated as its word.
 fn carried_is(raw: Bytes, m: Module, t: u32, other: At) -> Result[bool, AdmissionError] {
-    let c = carried_at(raw, m.tables.shapes[int.widen(t)])?
-    if raw[c] != 1 { return Ok(false) }
+    let row = view m.tables.shapes[int.widen(t)]
+    let c = carried_at(raw, row)?
+    if raw[c] != 1 || (row.is_variant && !list.is_empty(row.field_ranges)) { return Ok(false) }
     Ok(match word_type(raw, c + 1)? {
         Word(w) => AtWord(w) == other,
         Pointer(pt) => AtPtrVal(pt) == other,
@@ -482,7 +502,7 @@ fn ptr_node_agrees(raw: Bytes, m: Module, p: At, stated: At) -> Result[bool, Adm
 fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: LocalBody, walked: List[LocalPlace], handle: bool, f: u64, i: u64, mut steps: List[StorageStep], mut d: Debit) -> Result[LocalPlace, AdmissionError] {
     let a = view b.addresses[i]
     let base = view a.refs[0]
-    let mut item = LocalPlace(storage: OwningStorage, payload: false, base: None, indirect: false, node: None, deref: None, empty: false, flag: false, box_row: None, barrier: false, holder: false, data_word: false, cap_word: false, kind: AtOpaque)
+    let mut item = LocalPlace(storage: OwningStorage, payload: false, base: None, indirect: false, node: None, deref: None, empty: false, flag: false, box_row: None, barrier: false, holder: false, data_word: false, cap_word: false, kind: AtOpaque, hold: Owned, within: Owned, keeps_view: false)
     if base.kind == ValueRef {
         item.base = Some(base.id)
     } else if base.kind == AddressRef {
@@ -496,6 +516,8 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
         item.barrier = prior.barrier
         item.data_word = prior.data_word
         item.cap_word = prior.cap_word
+        item.hold = prior.hold
+        item.within = prior.within
     }
     // The type the walk reaches, tracked beside `ty`. A base already refused
     // by the block_types base check never reaches a non-walkable arm here.
@@ -507,7 +529,7 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
     } else if base.kind == SlotRef {
         place_base(raw, m, b.slots[int.widen(base.id)].place_at)?
     } else if let Pointer(pt) = value_type(b, base.id) {
-        pointee_base(raw, m, pt, f, i)?
+        pointee_base(raw, m, pt, f, i, mut item.hold)?
     } else {
         return Error(InvalidCoreIr("f\(f): a\(i): base is not a pointer"))
     }
@@ -523,6 +545,8 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
             item.barrier = true
             item.storage = OwningStorage
         }
+        if item.hold == Buffered { item.hold = Owned }
+        let around = item.hold
         item.box_row = None
         item.holder = false
         item.data_word = false
@@ -530,7 +554,8 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
         if t == 0 {
             item.indirect = true
             ty = boxed
-            kind = if handle { AtOpaque } else { deref_kind(raw, m, kind, f, i)? }
+            kind = if handle { AtOpaque } else { deref_kind(raw, m, kind, f, i, mut item.hold)? }
+            item.within = item.hold
             continue
         }
         let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
@@ -542,27 +567,31 @@ fn walked_address(raw: Bytes, m: Module, layouts: List[Option[SizeAlign]], b: Lo
         let y = if t == 2 { index(raw, mut at)? } else { 0u32 }
         if t >= 3 && t <= 5 {
             ty = None
-            let mut into = if t == 3 { unwrapped(raw, m, kind)? } else { kind }
+            let mut into = if t == 3 { unwrapped(raw, m, kind, mut item.hold)? } else { kind }
             if t == 5 {
                 let literal = if j == 0 { static_base(raw, m, b, base) } else { None }
                 if let Some(id) = literal { into = AtStatic(id) }
                 else {
-                    let whole = unwrapped(raw, m, kind)?
+                    let whole = unwrapped(raw, m, kind, mut item.hold)?
                     if byte_array(raw, whole) || carrier_storage(whole) { into = whole }
                 }
             }
             storage_step(raw, m, layouts, a, into, t, x, j+1 == count, f, i, mut steps, mut d)?
-            kind = if t == 5 { place_base(raw, m, a.place_at)? } else { index_step(raw, m, into, t, f, i)? }
+            kind = if t == 5 { place_base(raw, m, a.place_at)? } else { index_step(raw, m, into, t, f, i, mut item.hold)? }
+            item.within = item.hold
             continue
         }
         let step = Projection(parent: 0, tag: t, x: x, y: y)
         if let Some(id) = ty {
             ty = if t == 6 { None } else { field_projection(raw, m, id, step, f, i, mut item)? }
         }
-        kind = if t == 6 { header_word(raw, m, kind, x, f, i)? } else { field_step(raw, m, kind, t, x, y, f, i)? }
+        kind = if t == 6 { header_word(raw, m, kind, x, f, i, mut item.hold)? } else { field_step(raw, m, kind, t, x, y, f, i, mut item.hold)? }
+        item.within = if t == 6 { item.hold } else { around }
     }
     let stated = storage_type(raw, a.place_at)?
-    if !handle { agrees(raw, m, clone(kind), clone(stated), f, i)? }
+    if !handle && agrees(raw, m, clone(kind), clone(stated), f, i, mut item.hold)? == Viewed {
+        item.keeps_view = item.within != Viewed
+    }
     item.kind = take kind
     if let Declared(t) = stated {
         let repr = row_repr(raw, m.tables.shapes[int.widen(t)])?
