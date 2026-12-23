@@ -12,6 +12,7 @@ helpers:
 	mkdir -p $(CHECK)
 	cp -R $(PACK)/check/. $(PACK)/mod compiler/{hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(CHECK)/
 	cp compiler/hirsel-packed-place/admit_serving.hirsel $(CHECK)/program/
+	cp compiler/hirsel-packed-place/{hirsel_mod,hirsel_mod_binding,rows}.hirsel $(CHECK)/mod/
 	$(HIRSEL) build $(CHECK)/program --frozen --target $(TRIPLE) --runtime $(SHELL_IMAGE) \
 	    --dir . --grant Stdout --grant Stderr -o $(OUT)/pack-check
 	# Keep ABI row numbers even for imports the serving worker refuses.
@@ -23,7 +24,7 @@ helpers:
 	    } else a[n++]="0" \
 	} END { print "const pack_rows: Inline[u64, "n"] = ["; for(i=0;i<n;i++)print a[i]","; \
 	    print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }" \
-	}' $(OUT)/available $(PACK)/mod/rows.hirsel > $(OUT)/rows.hirsel
+	}' $(OUT)/available compiler/hirsel-packed-place/rows.hirsel > $(OUT)/rows.hirsel
 	$(BUILD) $(OUT)/rows.hirsel > $(OUT)/rows.o
 	$(BUILD) $(DIRECT)/kernel.hirsel $(PACK)/worker/{interrupt,memory}.hirsel > $(OUT)/kernel.o
 	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,orders,bindings,output}.hirsel > $(OUT)/capabilities.o
