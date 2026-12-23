@@ -301,6 +301,39 @@ fn record_properties(fields: IndexedSpan[std.json.Json]) -> Result[List[Property
     Ok(take props)
 }
 
+fn payload_name(name: String) -> bool {
+    let b = string.as_bytes(name)
+    if list.is_empty(b) || (b[0] >= b'0' && b[0] <= b'9') {
+        return false
+    }
+    for ch in b {
+        if ch != b'_' && !std.int.is_ascii_alnum(ch) {
+            return false
+        }
+    }
+    true
+}
+
+fn payload_labels(fields: IndexedSpan[std.json.Json]) -> Result[List[String], String] {
+    let mut labels: List[String] = []
+    let mut seen: Map[String, bool] = map.new()
+    for f in fields {
+        if let Obj(_) = f {
+            let name = pd_text(f, "name", "variant field")?
+            pd_need(f, "type", "variant field")?
+            if !payload_name(name) || map.contains(seen, name) {
+                return Error(pd_bad("invalid or duplicate variant field name"))
+            }
+            map.insert(mut seen, clone(name), true)
+            list.push(mut labels, take name)
+        }
+    }
+    if !list.is_empty(labels) && list.len(labels) != seq.len(fields) {
+        return Error(pd_bad("mixed named and positional variant fields"))
+    }
+    Ok(take labels)
+}
+
 fn input_schema(doc: std.json.Json) -> Result[String, String] {
     let Some(root) = field(doc, "root") else {
         return Error("invalid mcp schema request")
@@ -370,9 +403,25 @@ fn input_schema(doc: std.json.Json) -> Result[String, String] {
                         let Some(Arr(vfields)) = field(v, "fields") else {
                             return Error("invalid codec payload")
                         }
+                        let labels = payload_labels(vfields)?
                         let mut rendered: List[String] = list.new()
-                        for payload_type in vfields {
-                            list.push(mut rendered, node_schema(payload_type)?)
+                        if list.is_empty(labels) {
+                            for payload_type in vfields {
+                                list.push(mut rendered, node_schema(payload_type)?)
+                            }
+                        } else {
+                            let mut props: List[Property] = []
+                            for f in vfields {
+                                let Some(t) = field(f, "type") else {
+                                    return Error("invalid codec payload")
+                                }
+                                let name = clone(labels[list.len(props)])
+                                list.push(
+                                    mut props,
+                                    Property(name: take name, schema: node_schema(t)?),
+                                )
+                            }
+                            list.push(mut rendered, object_schema(take props, None))
                         }
                         list.push(mut options, tagged_schema(clone(tag), rendered))
                     }
@@ -627,6 +676,7 @@ pub type TyNode {
 pub type CodecMember {
     name: String,
     removed: bool,
+    labels: List[String],
     types: List[u64],
 }
 
@@ -984,6 +1034,7 @@ fn pd_codec(x: std.json.Json, what: String) -> Result[Codec, String] {
                 pd_object(m, what)?
                 let m_name = pd_text(m, "name", what)?
                 let removed = pd_bool(m, "removed", what)?
+                let mut labels: List[String] = []
                 let types = if kind == 0u64 {
                     pd_need(m, "type", what)?
                     let Some(t) = pd_find(m, "type") else {
@@ -993,9 +1044,34 @@ fn pd_codec(x: std.json.Json, what: String) -> Result[Codec, String] {
                     list.push(mut one, pd_type(t, key, def_count, mut nodes, what)?)
                     take one
                 } else {
-                    pd_types(m, "fields", key, def_count, mut nodes, what)?
+                    pd_need(m, "fields", what)?
+                    let Some(Arr(fields)) = pd_find(m, "fields") else {
+                        return Error(pd_bad("\(what) variant fields must be an array"))
+                    }
+                    labels = payload_labels(fields)?
+                    let mut parts: List[u64] = []
+                    for f in fields {
+                        let t = if list.is_empty(labels) {
+                            pd_type(f, key, def_count, mut nodes, what)?
+                        } else {
+                            let Some(ty) = pd_find(f, "type") else {
+                                return Error(pd_bad("missing variant field type"))
+                            }
+                            pd_type(ty, key, def_count, mut nodes, what)?
+                        }
+                        list.push(mut parts, t)
+                    }
+                    take parts
                 }
-                list.push(mut members, CodecMember(name: take m_name, removed: removed, types: take types))
+                list.push(
+                    mut members,
+                    CodecMember(
+                        name: take m_name,
+                        removed: removed,
+                        labels: take labels,
+                        types: take types,
+                    ),
+                )
             }
         } else if kind == 2u64 {
             via = pd_type(body, key, def_count, mut nodes, what)?
@@ -1511,11 +1587,15 @@ fn pd_short_name(name: String) -> String {
     safe_text(string.slice(name, start, string.byte_len(name)))
 }
 
-fn pd_show_parts(mut out: String, c: Codec, parts: List[u64]) {
+fn pd_show_parts(mut out: String, c: Codec, parts: List[u64], labels: List[String]) {
     string.push(mut out, "(")
     for i in 0u64 .. list.len(parts) {
         if i > 0u64 {
             string.push(mut out, ", ")
+        }
+        if !list.is_empty(labels) {
+            push_safe_text(mut out, labels[i])
+            string.push(mut out, ": ")
         }
         show_codec_type(mut out, c, parts[i])
     }
@@ -1563,7 +1643,7 @@ pub fn show_codec_type(mut out: String, c: Codec, at: u64) {
             }
             string.push(mut out, "]")
         },
-        18 => pd_show_parts(mut out, c, node.kids),
+        18 => pd_show_parts(mut out, c, node.kids, []),
         20 => string.push(mut out, "Never"),
         _ => string.push(mut out, pd_short_name(c.defs[node.kids[0]].name)),
     }
@@ -1593,7 +1673,7 @@ pub fn show_codec_body(mut out: String, c: Codec, d: CodecDef) {
             string.push(mut out, ": ")
             show_codec_type(mut out, c, m.types[0])
         } else if !list.is_empty(m.types) {
-            pd_show_parts(mut out, c, m.types)
+            pd_show_parts(mut out, c, m.types, m.labels)
         }
     }
     if record {

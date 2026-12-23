@@ -150,8 +150,10 @@ field order, and tuples are TypeScript tuples. Maps retain insertion order.
 Unit is `undefined`. Floats encode canonical NaNs and reject other NaN patterns
 when decoding. Decoding rejects malformed tags and trailing bytes.
 
-Unit variants are `{tag}`. One-field variants are `{tag, value: T}`.
-Multi-field variants are `{tag, values: [T0, T1, ...]}`, with a TypeScript tuple
+Unit variants are `{tag}`. Named arguments form a record under `value`, even for
+one argument, as in `{tag: "RoomMembershipQuota", value: {limit: 8}}`.
+A single positional argument uses `{tag, value: T}`. Multiple positional arguments
+use `{tag, values: [T0, T1, ...]}`, with a TypeScript tuple
 for `values`. Thus Option is `{tag: "None"} | {tag: "Some", value: T}` and
 Result is `{tag: "Ok", value: T} | {tag: "Error", value: E}`. Nested Options
 retain every tag, including Some(None) and Some(unit). Nominal `via` types
@@ -852,7 +854,7 @@ type expressions, a numeric `kind`, and a `body`.
 | Definition kind | Body |
 | --- | --- |
 | `0` (record) | Fields in declaration order, each with `name`, `removed`, and `type`. |
-| `1` (sum) | Variants in wire tag order, each with `name`, `removed`, and the ordered `fields` array of payload types. |
+| `1` (sum) | Variants in wire tag order, each with `name`, `removed`, and an ordered `fields` array. Positional fields are type expressions. Named fields are objects with `name` and `type`. A variant cannot mix the forms or repeat a name. |
 | `2` (`via`) | The representation type expression. |
 
 `removed` is a boolean. Tombstones retain their positions and types.
