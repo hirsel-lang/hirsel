@@ -510,7 +510,7 @@ parameter's name, to the declared order of header-occurring slots, to the fields
 the call site, the enclosing instance or the package that describes it does not. The bytes
 hold no closure hash, layout name, source position, ordinal or build product, so the same
 source gives the same bytes in every build. So `fn pick[T: plain](a: T, b: T) -> T` in module
-`main` of package `app` version 1, described at `u64` and at `u32`, has `0x03` followed by
+`main` of package `local/app` version 1, described at `u64` and at `u32`, has `0x03` followed by
 `local%2Fapp@1/main/pick[u64]{plain[u64]}($0,$0)->$0` and by
 `local%2Fapp@1/main/pick[u32]{plain[u32]}($0,$0)->$0`: two instances, two descriptors, each calling
 its own instance. `fn swap[B, A: send](take p: (A, B)) -> (B, A)` at `A` = `u64` and `B` =
