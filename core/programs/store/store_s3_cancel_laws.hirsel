@@ -53,8 +53,7 @@ fn s3_cancel_receive(
     }
 }
 
-fn s3_cancel_proxy(take input: (FdCountProxy, S3CancelGate)) -> (u64, u64, bool) waits {
-    let (take proxy, take state) = take input
+fn s3_cancel_proxy(take proxy: FdCountProxy, take state: S3CancelGate) -> (u64, u64, bool) waits {
     let mut gate = take state
     serve_fd_proxy_observed(
         take proxy,
@@ -66,26 +65,20 @@ fn s3_cancel_proxy(take input: (FdCountProxy, S3CancelGate)) -> (u64, u64, bool)
     (gate.count, gate.floor, gate.fired)
 }
 
-type S3CancelOwnerJob: send {
-    input: JournalCancelInput,
-    events: core.Client[bool]
-}
-
-fn s3_cancel_owner_run(take job: S3CancelOwnerJob) -> Result[(), Error] waits {
-    let S3CancelOwnerJob(input: take input, events: take events) = take job
+fn s3_cancel_owner_run(
+    take input: JournalCancelInput,
+    take events: core.Client[bool],
+) -> Result[(), Error] waits {
     let ran = journal_cancel_owner(take input)
     let _ = conn.send(events, false)
     take ran
 }
 
-type S3CancelOneJob: send {
+fn s3_cancel_one(
     tasks: Tasks,
-    initial: std.sim.fs.Fs,
-    target: Option[u64]
-}
-
-fn s3_cancel_one(take job: S3CancelOneJob) -> Result[u64, String] waits {
-    let S3CancelOneJob(tasks, initial: take initial, target) = take job
+    take initial: std.sim.fs.Fs,
+    take target: Option[u64],
+) -> Result[u64, String] waits {
     let (c, hand) = provide.clock(0, 1)
     let (backing, disk) = w2_mount(tasks, c, take initial, std.sim.world.plan(42), 8388608u64, None)
     let (d, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
@@ -104,15 +97,17 @@ fn s3_cancel_one(take job: S3CancelOneJob) -> Result[u64, String] waits {
         floor: 0u64,
         fired: false,
     )
-    let serving = task.spawn(tasks, bytes 2097152, (take proxy_cfg, take gate), s3_cancel_proxy)
+    let serving = task.spawn(tasks, bytes 2097152, take proxy_cfg, take gate, s3_cancel_proxy)
     let (out, sport) = provide.stdout(bytes 256, None)
-    let markers = task.spawn(tasks, bytes 16384, (d, take sport), s3_markers)
+    let markers = task.spawn(tasks, bytes 16384, d, take sport, s3_markers)
     let r = provide.random(W2_SEED)
-    let owner_job = S3CancelOwnerJob(
-        input: JournalCancelInput(d, c, r, tasks, out),
-        events: conn.client(events),
+    let mut owner = task.spawn(
+        tasks,
+        bytes 33554432,
+        JournalCancelInput(d, c, r, tasks, out),
+        conn.client(events),
+        s3_cancel_owner_run,
     )
-    let mut owner = task.spawn(tasks, bytes 33554432, take owner_job, s3_cancel_owner_run)
     let fired = result.unwrap(conn.receive(inbox))
     if fired {
         task.cancel(mut owner)
@@ -159,44 +154,25 @@ fn s3_cancel_one(take job: S3CancelOneJob) -> Result[u64, String] waits {
 @test
 fn test_s3_journal_cancel(tasks: Tasks) -> Result[(), String] waits {
     let initial = s3_init(tasks, "journal-cancel")?
-    let uncut = task.spawn(
-        tasks,
-        bytes 67108864,
-        S3CancelOneJob(tasks, initial: clone(initial), target: None),
-        s3_cancel_one,
-    )
+    let uncut = task.spawn(tasks, bytes 67108864, tasks, clone(initial), None, s3_cancel_one)
     let total = result.unwrap(task.join(take uncut))?
     if total < 155u64 {
         return Error("S3 journal-cancel: expected >= 155 IO waits, got \(total)")
     }
     for k in 0u64 .. total {
-        let step = task.spawn(
-            tasks,
-            bytes 67108864,
-            S3CancelOneJob(tasks, initial: clone(initial), target: Some(k)),
-            s3_cancel_one,
-        )
+        let step = task.spawn(tasks, bytes 67108864, tasks, clone(initial), Some(k), s3_cancel_one)
         let _ = result.unwrap(task.join(take step))?
     }
     Ok(())
 }
 
-type S3JoinWatch: send {
+fn s3_join_watch(
     tasks: Tasks,
     grant: u64,
-    start: journal.LogUnitStart,
-    at_join: Sender[()],
-    release: Receiver[()]
-}
-
-fn s3_join_watch(take job: S3JoinWatch) -> Result[(), Error] waits {
-    let S3JoinWatch(
-        tasks,
-        grant,
-        start: take start,
-        at_join: take at_join,
-        release: take release,
-    ) = take job
+    take start: journal.LogUnitStart,
+    take at_join: Sender[()],
+    take release: Receiver[()],
+) -> Result[(), Error] waits {
     let unit = result
         .unwrap(task.spawn_unit(tasks, bytes grant, take start, journal.log_unit_worker))
     let ran = task.join(take unit)
@@ -247,14 +223,16 @@ fn s3_cancel_join_owner(take job: S3JoinOwnerJob) -> Result[(), Error] waits {
             grant: u64,
             take start: journal.LogUnitStart,
         ) -> Result[Task[Result[(), Error]], (Capacity, journal.LogUnitStart)] {
-            let watch = S3JoinWatch(
-                tasks: t,
+            Ok(task.spawn(
+                t,
+                bytes grant + 65536,
+                t,
                 grant,
-                start: take start,
-                at_join: channel.sender(at_join),
-                release: option.unwrap(replace(mut held_release, None)),
-            )
-            Ok(task.spawn(t, bytes grant + 65536, take watch, s3_join_watch))
+                take start,
+                channel.sender(at_join),
+                option.unwrap(replace(mut held_release, None)),
+                s3_join_watch,
+            ))
         },
     )?
     let t = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
@@ -282,9 +260,10 @@ fn test_s3_journal_cancel_join(tasks: Tasks) -> Result[(), String] waits {
     let mut sleeper = task.spawn(
         tasks,
         bytes 0,
-        (c, 1000000000u64),
-        fn(take wait_for: (Clock, u64)) waits {
-            host.sleep_until(wait_for.0, wait_for.1)
+        c,
+        1000000000u64,
+        fn(arg1: Clock, arg2: u64) waits {
+            host.sleep_until(arg1, arg2)
         },
     )
     let (d, disk) = w2_mount(tasks, c, take initial, std.sim.world.plan(42), 8388608u64, None)

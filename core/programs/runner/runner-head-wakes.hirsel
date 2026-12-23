@@ -1,14 +1,9 @@
-type SyncRelay: send {
-    notices: store.SyncNotices,
-    to: Sender[HeadInput]
-}
-
 // One SyncWake per sync notice, and a last one when the journal worker ends. The completion
 // is the head's only release point (H3), so a full inbox delays a wake and never drops it;
 // the writer's notices coalesce meanwhile. A closed inbox ends the relay.
-fn relay_syncs(take relay: SyncRelay) -> () waits {
+fn relay_syncs(take notices: store.SyncNotices, take to: Sender[HeadInput]) -> () waits {
     loop {
-        let more = match relay.notices {
+        let more = match notices {
             ChannelSync(rx) => match channel.receive(rx) {
                 Ok(()) => true,
                 Error(_) => false,
@@ -18,7 +13,7 @@ fn relay_syncs(take relay: SyncRelay) -> () waits {
                 Error(_) => false,
             },
         }
-        if let Error(_) = channel.send(relay.to, SyncWake) {
+        if let Error(_) = channel.send(to, SyncWake) {
             return
         }
         if !more {
@@ -27,31 +22,21 @@ fn relay_syncs(take relay: SyncRelay) -> () waits {
     }
 }
 
-type ParkRelay: send {
-    notices: Receiver[()],
-    to: Sender[HeadInput]
-}
-
-fn relay_parks(take relay: ParkRelay) -> () waits {
-    while let Ok(()) = channel.receive(relay.notices) {
+fn relay_parks(take notices: Receiver[()], take to: Sender[HeadInput]) -> () waits {
+    while let Ok(()) = channel.receive(notices) {
         // wake-only: a pending wake already wakes the receiver
-        let _ = channel.try_send(relay.to, ParkWake)
+        let _ = channel.try_send(to, ParkWake)
     }
 }
 
-type Forward: send {
-    from: Receiver[HeadInput],
-    to: Sender[HeadInput]
-}
-
-fn forward_requests(take forward: Forward) -> () waits {
+fn forward_requests(take from: Receiver[HeadInput], take to: Sender[HeadInput]) -> () waits {
     loop {
-        match head_next(forward.from, true) {
-            Some(take message) => if let Error(_) = channel.send(forward.to, take message) {
+        match head_next(from, true) {
+            Some(take message) => if let Error(_) = channel.send(to, take message) {
                 return
             },
             None => {
-                let _ = channel.send(forward.to, InboxEnded)
+                let _ = channel.send(to, InboxEnded)
                 return
             },
         }
@@ -83,11 +68,16 @@ fn head_wakes[G: send, H: shareable + inert + send](
                 64u64
             }
             let (to, from): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(inbox_room)
-            let forward = Forward(from: take inbox, to: channel.sender(to))
-            match task.try_spawn(tasks, bytes 65536u64, take forward, forward_requests) {
+            match task.try_spawn(
+                tasks,
+                bytes 65536u64,
+                take inbox,
+                channel.sender(to),
+                forward_requests,
+            ) {
                 Ok(take running) => list.push(mut helpers, take running),
                 Error((problem, take back)) => {
-                    let Forward(from: take original, ..) = take back
+                    let (take original, _) = take back
                     let admission: Result[(), store.Error] = if let Ok(_) = store.claim_of(hd.db) {
                         Error(Full(Allocation(problem)))
                     } else {
@@ -107,21 +97,22 @@ fn head_wakes[G: send, H: shareable + inert + send](
         other => take other,
     }
     if let Some(take parks) = store.park_notices(mut hd.db) {
-        let park_relay = ParkRelay(notices: take parks, to: channel.sender(to))
         if let Ok(
             take running,
-        ) = task.try_spawn(tasks, bytes 65536u64, take park_relay, relay_parks) {
+        ) = task.try_spawn(tasks, bytes 65536u64, take parks, channel.sender(to), relay_parks) {
             list.push(mut helpers, take running)
         }
     }
     if let Some((period_ns, first_tick)) = recovery {
-        let timer = ClaimRecoveryTimer(
-            clock: store.claim_clock(hd.db),
-            inbox: channel.sender(to),
+        match task.try_spawn(
+            tasks,
+            bytes 4096,
+            store.claim_clock(hd.db),
+            channel.sender(to),
             period_ns,
             first_tick,
-        )
-        match task.try_spawn(tasks, bytes 4096, take timer, tick_claim_recovery) {
+            tick_claim_recovery,
+        ) {
             Ok(take running) => list.push(mut helpers, take running),
             Error(
                 (problem, _),
@@ -129,8 +120,9 @@ fn head_wakes[G: send, H: shareable + inert + send](
         }
     }
     if let Some(take syncs) = take notices {
-        let relay = SyncRelay(notices: take syncs, to: take to)
-        if let Ok(take running) = task.try_spawn(tasks, bytes 65536u64, take relay, relay_syncs) {
+        if let Ok(
+            take running,
+        ) = task.try_spawn(tasks, bytes 65536u64, take syncs, take to, relay_syncs) {
             list.push(mut helpers, take running)
             hd.wakes = true
         }

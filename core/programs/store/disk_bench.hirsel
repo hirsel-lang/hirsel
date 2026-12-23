@@ -500,11 +500,6 @@ type DiskStallReader: send {
     until: u64,
 }
 
-type DiskStallTicker: send {
-    c: Clock,
-    until: u64,
-}
-
 const DISK_STALL_ROWS: u64 = 4096
 
 const DISK_STALL_BATCH: u64 = 256
@@ -528,15 +523,15 @@ fn disk_stall_read(take r: DiskStallReader) -> List[u64] waits {
     late
 }
 
-fn disk_stall_tick(take t: DiskStallTicker) -> List[u64] waits {
+fn disk_stall_tick(c: Clock, until: u64) -> List[u64] waits {
     let mut late: List[u64] = list.new()
     loop forever {
-        let due = host.mono_ns(t.c) + 1000000
-        if due >= t.until {
+        let due = host.mono_ns(c) + 1000000
+        if due >= until {
             break
         }
-        host.sleep_until(t.c, due)
-        list.push(mut late, host.mono_ns(t.c) - due)
+        host.sleep_until(c, due)
+        list.push(mut late, host.mono_ns(c) - due)
     }
     late
 }
@@ -620,7 +615,7 @@ fn disk_bench_bl15_stall(
         )
         list.push(mut reading, task.spawn(tasks, bytes 4194304, take input, disk_stall_read))
     }
-    let ticking = task.spawn(tasks, bytes 4194304, DiskStallTicker(c, until), disk_stall_tick)
+    let ticking = task.spawn(tasks, bytes 4194304, c, until, disk_stall_tick)
     let mut cuts: List[u64] = list.new()
     let mut round = 1u64
     while host.mono_ns(c) < until forever {
@@ -659,11 +654,6 @@ fn disk_bench_bl15_stall(
 // every row, and the full table digest.
 type DiskReliefStop: shareable + send {
     at: u64,
-}
-
-type DiskReliefTicker: send {
-    c: Clock,
-    stopped: Latest[DiskReliefStop],
 }
 
 const DISK_RELIEF_ROWS: u64 = 4096
@@ -721,16 +711,16 @@ fn disk_relief_digest_step(acc: u64, k: u64, value: Bytes) -> u64 {
     h
 }
 
-fn disk_relief_tick(take t: DiskReliefTicker) -> List[u64] waits {
+fn disk_relief_tick(c: Clock, take stopped: Latest[DiskReliefStop]) -> List[u64] waits {
     let mut late: List[u64] = list.new()
     loop forever {
-        if latest.read(t.stopped).at != 0 {
+        if latest.read(stopped).at != 0 {
             break
         }
-        let due = host.mono_ns(t.c) + 1000000
-        host.sleep_until(t.c, due)
-        let now = host.mono_ns(t.c)
-        let stop_at = latest.read(t.stopped).at
+        let due = host.mono_ns(c) + 1000000
+        host.sleep_until(c, due)
+        let now = host.mono_ns(c)
+        let stop_at = latest.read(stopped).at
         if stop_at != 0 && due >= stop_at {
             break
         }
@@ -1083,12 +1073,7 @@ fn disk_bench_bl15_relief(
         disk_relief_gate(mut gate, mut byte)?
     }
     let stopped = latest.new(arc.new(DiskReliefStop(at: 0)))
-    let ticking = task.spawn(
-        tasks,
-        bytes 4194304,
-        DiskReliefTicker(c, stopped: latest.handle(stopped)),
-        disk_relief_tick,
-    )
+    let ticking = task.spawn(tasks, bytes 4194304, c, latest.handle(stopped), disk_relief_tick)
     let tend_limits = Limits(
         rows: DISK_RELIEF_TEND_ROWS,
         byte_limit: DISK_RELIEF_TEND_BYTES,
@@ -1359,22 +1344,20 @@ type DiskSweepReq: send {
     reply: Sender[u64],
 }
 
-type DiskSweepClient: send {
+fn disk_sweep_client_run(
     c: Clock,
     client_id: u64,
     commits: u64,
-    tx: Sender[DiskSweepReq],
-}
-
-fn disk_sweep_client_run(take arg: DiskSweepClient) -> List[u64] waits {
-    let mut lats: List[u64] = list.with_capacity(arg.commits)
-    for step in 0u64 .. arg.commits {
+    take tx: Sender[DiskSweepReq],
+) -> List[u64] waits {
+    let mut lats: List[u64] = list.with_capacity(commits)
+    for step in 0u64 .. commits {
         let (reply_tx, reply_rx): (Sender[u64], Receiver[u64]) = channel.new(1)
-        let t0 = host.mono_ns(arg.c)
-        let req = DiskSweepReq(client_id: arg.client_id, step: step, reply: take reply_tx)
-        let _ = result.unwrap(channel.send(arg.tx, take req))
+        let t0 = host.mono_ns(c)
+        let req = DiskSweepReq(client_id: client_id, step: step, reply: take reply_tx)
+        let _ = result.unwrap(channel.send(tx, take req))
         let _ = result.unwrap(channel.receive(reply_rx))
-        list.push(mut lats, host.mono_ns(arg.c) - t0)
+        list.push(mut lats, host.mono_ns(c) - t0)
     }
     take lats
 }
@@ -1493,12 +1476,7 @@ fn disk_bench_bl15_sweep(
         disk_relief_gate(mut gate, mut byte)?
     }
     let stopped = latest.new(arc.new(DiskReliefStop(at: 0)))
-    let ticking = task.spawn(
-        tasks,
-        bytes 4194304,
-        DiskReliefTicker(c, stopped: latest.handle(stopped)),
-        disk_relief_tick,
-    )
+    let ticking = task.spawn(tasks, bytes 4194304, c, latest.handle(stopped), disk_relief_tick)
     let (
         req_tx,
         req_rx,
@@ -1506,15 +1484,17 @@ fn disk_bench_bl15_sweep(
     let mut client_handles: List[Task[List[u64]]] = list.with_capacity(clients)
     let started = host.mono_ns(c)
     for cid in 0u64 .. clients {
-        let arg = DiskSweepClient(
-            c,
-            client_id: cid,
-            commits: commits_per_client,
-            tx: channel.sender(req_tx),
-        )
         list.push(
             mut client_handles,
-            task.spawn(tasks, bytes 4194304, take arg, disk_sweep_client_run),
+            task.spawn(
+                tasks,
+                bytes 4194304,
+                c,
+                cid,
+                commits_per_client,
+                channel.sender(req_tx),
+                disk_sweep_client_run,
+            ),
         )
     }
     let tend_limits = Limits(
