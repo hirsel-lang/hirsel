@@ -32,8 +32,8 @@ CycleInit ==
     /\ authority = B!Head(Checkpoint(1, gen, chunk), {}) /\ seen = authority
     /\ captured = [id |-> Checkpoint(1, gen, chunk), ref |-> Mem] /\ step = 1
 
-Publish(op) ==
-    /\ Cut(op, 0, TRUE, TRUE)
+Publish(op, dr) ==
+    /\ Cut(op, 0, dr, TRUE)
     /\ LET q == Len(history) + 1
            frontier == history[q - 1].frontier
            fresh == files' \ files
@@ -50,7 +50,8 @@ Publish(op) ==
           /\ B!CAS(B!Head(Checkpoint(Len(history), gen, chunk), authority.mark), Checkpoint(q, gen', d), earlier)
     /\ UNCHANGED <<seen, captured>>
 
-Advance(op) == Publish(op) /\ step' = step + 1
+Step(op, dr) == Publish(op, dr) /\ step' = step + 1
+Advance(op) == Step(op, TRUE)
 Local(action) == action /\ UNCHANGED <<authority, history, source, seen, captured, physical, chunk>> /\ step' = step + 1
 
 \* The read parks on the selected Cold root. Its pack is independently held
@@ -68,7 +69,7 @@ CycleNext ==
       [] step = 3 -> Advance("pin")
       [] step = 4 -> ObserveCut
       [] step = 5 -> TakeCapture
-      [] step = 6 -> Advance("toMemory")
+      [] step = 6 -> Step("toMemory", FALSE)  \* The demoted row waits for the next cut's drain.
       [] step = 7 -> ObserveCut
       [] step = 8 -> /\ captured.ref \in gen.queue /\ gen.hres = "M"
                      /\ B!Live(seen, captured.id) /\ captured.ref.p \in files
