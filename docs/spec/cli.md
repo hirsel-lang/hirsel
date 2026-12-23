@@ -1569,6 +1569,7 @@ number that was not measured is null in JSON and left out of a line. Zero is a m
 | `name` | The stage. |
 | `within` | The stage it is part of, or null for a phase of the whole command. |
 | `elapsed_ns` | Time on the main thread. It is null for the parts of `bodies`, which threads share. |
+| `self_ns` | `elapsed_ns` without the rows within this one. It is null when one of those has no `elapsed_ns`. |
 | `worker_work_ns` | Time summed over the threads that did the work. |
 | `queue_ns` | For work split over threads, the elapsed time beyond the busiest thread's. |
 | `instructions_u`, `heap_bytes` | As in `result.profile`, with `--self-profile` only. |
@@ -1577,7 +1578,12 @@ number that was not measured is null in JSON and left out of a line. Zero is a m
 
 The rows whose `within` is null add up to the command. They are `source_read_parse`, `check`,
 `lowering_passes` and `codegen` (or `lowering_codegen` when they interleave), `layout_link`,
-`save` and the other names in `result.phases`. The rows within `check` add up to it:
+`save` and the other names in `result.phases`. The stages of a check are within the phase
+they ran during, by the clock and not by the phase's name. A phase that starts a check
+therefore shows the check's stages, and its `self_ns` leaves them out. A stage that ran
+outside every phase has a null `within` and adds to the command. A stage that ran in more than
+one phase has a row in each, with a null `count` and `worker_work_ns`. The stages of a check
+are:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
@@ -1591,7 +1597,6 @@ The rows whose `within` is null add up to the command. They are `source_read_par
 | `ownership` | Move and borrow checking of bodies that did not replay. | Bodies |
 | `constants` | Evaluating constants and the checks of the whole program. | Constants |
 | `proof_write`, `parse_write` | Packing proofs and parsed files to save. | Items |
-| `unaccounted` | The rest of the check. | null |
 
 A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
 `dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`.

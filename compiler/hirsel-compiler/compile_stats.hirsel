@@ -110,6 +110,8 @@ pub type StageRow: key {
     within: Option[String],
     laps: List[(u64, u64)],
     elapsed_ns: Option[u64],
+    // The elapsed time no row within this one has, or `None` when one of them has none.
+    self_ns: Option[u64],
     worker_work_ns: Option[u64],
     queue_ns: Option[u64],
     instructions: Option[u64],
@@ -448,6 +450,7 @@ fn row(name: String, within: Option[String]) -> StageRow {
         within: ir.dup(within),
         laps: ir.empty_list(),
         elapsed_ns: None,
+        self_ns: None,
         worker_work_ns: None,
         queue_ns: None,
         instructions: None,
@@ -475,8 +478,14 @@ pub fn test_rows(
         r.count = Some(count)
         ir.push(mut out, take r)
     }
+    for i in 0u64 .. list.len(out) {
+        if out[i].name == "run" {
+            out[i].self_ns = None
+        }
+    }
     let mut r = row("cleanup", Some("run"))
     r.elapsed_ns = Some(cleanup_ns)
+    r.self_ns = Some(cleanup_ns)
     ir.push(mut out, take r)
 }
 
@@ -494,22 +503,47 @@ fn phase_stage(phase: String) -> String {
     }
 }
 
-fn check_rows(mut out: List[StageRow], ns: u64, s: CheckStats) {
-    let mut left = ns
-    for stage in 0u64 .. CHECK_STAGES {
-        let mut r = row(stage_name(stage), Some("check"))
+/// Adds the check stages that ran during `spans`, and answers the time they took there. The
+/// work of a stage that also ran elsewhere cannot be divided, so it is left out.
+fn check_rows(
+    mut out: List[StageRow],
+    spans: List[(u64, u64)],
+    within: Option[String],
+    s: CheckStats,
+) -> u64 {
+    let mut held = 0u64
+    for stage in 0u64 .. list.len(s.counts) {
+        let mut r = row(stage_name(stage), within)
         let mut elapsed = 0u64
+        let mut total = 0u64
         for l in s.laps {
-            if l.stage == stage {
-                elapsed += l.to - l.from
-                ir.push(mut r.laps, (l.from, l.to))
+            if l.stage != stage {
+                continue
+            }
+            total += l.to - l.from
+            for (from, to) in spans {
+                let lo = order.max(from, l.from)
+                let hi = order.min(to, l.to)
+                if lo < hi {
+                    elapsed += hi - lo
+                    ir.push(mut r.laps, (lo, hi))
+                }
             }
         }
         if list.is_empty(r.laps) {
             continue
         }
-        left = int.saturating_sub(left, elapsed)
+        held += elapsed
         r.elapsed_ns = Some(elapsed)
+        r.self_ns = if stage == BODIES {
+            None
+        } else {
+            Some(elapsed)
+        }
+        if elapsed != total {
+            ir.push(mut out, take r)
+            continue
+        }
         r.count = Some(s.counts[stage])
         let section = if stage == BODIES {
             s.bodies
@@ -536,13 +570,12 @@ fn check_rows(mut out: List[StageRow], ns: u64, s: CheckStats) {
             ir.push(mut out, take b)
         }
     }
-    let mut r = row("unaccounted", Some("check"))
-    r.elapsed_ns = Some(left)
-    ir.push(mut out, take r)
+    held
 }
 
-/// The stages of a compile that began at `started`. Each phase is a stage, and those of the
-/// check with what they leave of it add up to it. A phase met again adds to its first row.
+/// The stages of a compile that began at `started`. Each phase is a stage, and a phase met
+/// again adds to its first row. A check stage is within the phase it ran during, whatever that
+/// phase is called, and is no part of the phase's own time.
 pub fn stage_rows(
     started: u64,
     phases: List[(String, u64)],
@@ -575,11 +608,12 @@ pub fn stage_rows(
     }
     let mut out: List[StageRow] = ir.empty_list()
     for r in tops {
+        let place = list.len(out)
         ir.push(mut out, ir.dup(r))
-        if r.name == "check" && s.enabled {
-            check_rows(mut out, option.unwrap_or(r.elapsed_ns, 0u64), s)
-        }
+        let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s)
+        out[place].self_ns = Some(option.unwrap_or(r.elapsed_ns, 0u64) - held)
     }
+    check_rows(mut out, [(0, started), (at, int.U64_MAX)], None, s)
     take out
 }
 
@@ -656,6 +690,7 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         }
         string.push(mut out, "{\"name\":\(quoted(r.name)),\"within\":\(within)")
         string.push(mut out, ",\"elapsed_ns\":\(number(r.elapsed_ns))")
+        string.push(mut out, ",\"self_ns\":\(number(r.self_ns))")
         string.push(mut out, ",\"worker_work_ns\":\(number(r.worker_work_ns))")
         string.push(mut out, ",\"queue_ns\":\(number(r.queue_ns))")
         string.push(mut out, ",\"instructions_u\":\(number(r.instructions))")
@@ -716,6 +751,9 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         }
         if let Some(n) = r.elapsed_ns {
             string.push(mut out, " elapsed_ns=\(n)")
+        }
+        if let Some(n) = r.self_ns {
+            string.push(mut out, " self_ns=\(n)")
         }
         if let Some(n) = r.worker_work_ns {
             string.push(mut out, " worker_work_ns=\(n)")
