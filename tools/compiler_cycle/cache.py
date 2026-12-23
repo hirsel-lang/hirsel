@@ -603,15 +603,15 @@ KIT_TREES = ("compiler", "config/schema", "core", "docs", "proofs/checked-ir", "
              "tools/sdk-dist", "tools/self-hosting", "tools/pack-host", "tools/toolchain-dist")
 
 
-def kit_key(root: Path = ROOT, remote_client: bytes | None = None) -> str | None:
-    """Names the kit of the committed KIT_TREES in the remote cache, or None when the checkout edits them."""
+def kit_key(compiler: str, root: Path = ROOT, remote_client: bytes | None = None) -> str | None:
+    """Names the kit a seed's `compiler` stages from the committed KIT_TREES, or None when the checkout edits them."""
     def git(*argv: str) -> bytes:
         return subprocess.run(["git", *argv, "--", *KIT_TREES], cwd=root, capture_output=True, check=True).stdout
 
     if git("status", "--porcelain"):
         return None
-    h = hashlib.sha256(b"hirsel.kit.v1\0")
-    for field in (git("ls-tree", "-z", "HEAD"), sha256_bytes(remote_client or b"").encode(),
+    h = hashlib.sha256(b"hirsel.kit.v2\0")
+    for field in (compiler.encode(), git("ls-tree", "-z", "HEAD"), sha256_bytes(remote_client or b"").encode(),
                   os.environ.get("HIRSEL_EDGE_UDP_PEERS", "").encode()):
         _hash_field(h, field)
     return h.hexdigest()
@@ -621,9 +621,9 @@ def _is_kit(path: Path) -> bool:
     return (path / "record.json").is_file() and (path / "hirsel").is_file()
 
 
-def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, archive: Path) -> str | None:
+def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, compiler: str, archive: Path) -> str | None:
     """Unpack the published kit of `key` into the new directory `kit`, or say why there is none."""
-    got = subprocess.run([str(seed), "self-host", "kit-fetch", key, _compiler_digest(seed), _within(archive, root)],
+    got = subprocess.run([str(seed), "self-host", "kit-fetch", key, compiler, _within(archive, root)],
                          cwd=root, capture_output=True, text=True)
     if got.returncode:
         return got.stderr.strip() or f"kit-fetch exited {got.returncode}"
@@ -640,12 +640,12 @@ def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, archive: Path) ->
     return None
 
 
-def _publish_kit(kit: Path, key: str, *, root: Path, seed: Path, archive: Path) -> str | None:
+def _publish_kit(kit: Path, key: str, *, root: Path, compiler: str, archive: Path) -> str | None:
     """Upload `kit` under `key` for a user with a signing key, or say why it was not."""
     with tarfile.open(archive, "w") as packed:
         for path in sorted(kit.iterdir()):
             packed.add(path, path.name)
-    sent = subprocess.run([str(kit / "hirsel"), "self-host", "kit-publish", key, _compiler_digest(seed),
+    sent = subprocess.run([str(kit / "hirsel"), "self-host", "kit-publish", key, compiler,
                            _within(archive, root)], cwd=root, capture_output=True, text=True)
     archive.unlink()
     return sent.stderr.strip() or None if sent.returncode else None
@@ -676,7 +676,7 @@ def _install_kit(kit: Path, out: Path) -> None:
 
 
 def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT, seed: Path | None = None) -> Path:
-    """Put this checkout's kit at `out`: the one published for its commit, else staged here and then published.
+    """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
 
     `out` may hold an earlier kit, which it replaces. A checkout that edits KIT_TREES only stages."""
     start = time.monotonic()
@@ -684,7 +684,8 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
     if out.exists() and not _is_kit(out):
         raise Refused(f"{out} exists and is not a kit")
     remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
-    key = kit_key(root, remote)
+    compiler = _compiler_digest(seed)
+    key = kit_key(compiler, root, remote)
     out.parent.mkdir(parents=True, exist_ok=True)
     inside = out.resolve().is_relative_to(root.resolve())
     stage_parent = out.parent if inside else root / "target"
@@ -693,13 +694,13 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
         work = Path(held)
         kit, archive = work / "kit", work / "archive"
         missed = "the checkout edits its sources" if key is None else _fetch_kit(
-            kit, key, root=root, seed=seed, archive=archive)
+            kit, key, root=root, seed=seed, compiler=compiler, archive=archive)
         unsent = None
         if missed is not None:
             stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
             check_compiler_library(kit, root=root)
             if key is not None:
-                unsent = _publish_kit(kit, key, root=root, seed=seed, archive=archive)
+                unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
         if key is not None:
             head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True)
             atomic_write_bytes(kit / "revision", head.stdout.encode(), mode=0o400)

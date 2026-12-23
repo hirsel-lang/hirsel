@@ -61,11 +61,10 @@ publishes it. A checkout that edits a kit source has no key and only stages. `OU
 holds the commit in `revision` and the compiler in `record.json` as `driver_digest`,
 with its size as `driver_bytes`.
 
-The key is the SHA-256 over the `git ls-tree` entries of `KIT_TREES` in
-`tools/compiler_cycle/cache.py`, the remote client's digest and
-`HIRSEL_EDGE_UDP_PEERS`. Its signed catalog has the domain `kit:<triple>:<key>`. The
-record also names the seed's compiler: a fetch prefers the kit staged by the same
-seed and otherwise takes another seed's.
+The key is the SHA-256 over the digest of the seed's compiler, the `git ls-tree`
+entries of `KIT_TREES` in `tools/compiler_cycle/cache.py`, the remote client's digest
+and `HIRSEL_EDGE_UDP_PEERS`. Its signed catalog has the domain `kit:<triple>:<key>`.
+A fetch takes only a kit staged by the same compiler.
 
 The stage reuses, from the user's caches:
 
