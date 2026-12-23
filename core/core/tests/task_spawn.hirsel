@@ -776,3 +776,118 @@ fn join_until_cancelled(tasks: Tasks) waits {
         fail("lost child handle")
     }
 }
+
+type CleaningRoute: key = Direct | Nested | Unwinding | Isolated
+
+resource type QueuedItem: send {
+    id: u64,
+    cleaned: Client[u64],
+} drop(item) {
+    let _ = conn.try_send(item.cleaned, item.id)
+    if item.id == 2 {
+        let _ = item.id - 3
+    }
+}
+
+type QueueHolder: send {
+    after: QueuedItem,
+    queue: Receiver[QueuedItem],
+}
+
+fn queued_item(id: u64, cleaned: Client[u64]) -> QueuedItem {
+    result.unwrap(QueuedItem(id: id, cleaned: conn.client(cleaned)))
+}
+
+fn three_queued(cleaned: Client[u64]) -> Receiver[QueuedItem] {
+    let (tx, rx) = channel.new::[QueuedItem](3)
+    for id in 1u64 .. 4 {
+        assert(result.is_ok(channel.try_send(tx, queued_item(id, cleaned))))
+    }
+    rx
+}
+
+fn clean_queue(take cleaned: Client[u64], route: CleaningRoute) {
+    match route {
+        Direct => drop(three_queued(cleaned)),
+        Nested => {
+            let after = queued_item(5, cleaned)
+            let mut held: List[QueueHolder] = list.with_capacity(1)
+            list.push(mut held, QueueHolder(after: take after, queue: three_queued(cleaned)))
+            drop(take held)
+        },
+        Unwinding => {
+            let _queue = three_queued(cleaned)
+            fail("owner")
+        },
+        Isolated => {
+            let caught = isolate(
+                fn() {
+                    drop(three_queued(cleaned))
+                },
+            )
+            let Ok(Error(chain)) = take caught else {
+                fail("missing caught cause")
+            }
+            result.unwrap(conn.try_send(cleaned, 7))
+            core.fail_causes(take chain)
+        },
+    }
+}
+
+fn spare_bytes(tasks: Tasks) -> u64 {
+    let Error((cap, _)) = task.try_spawn(tasks, bytes 1000000000, 0u64, add_seven) else {
+        fail("admitted")
+    }
+    cap.available
+}
+
+fn queued_failure(tasks: Tasks, route: CleaningRoute, unit: bool, order: List[u64]) waits {
+    let (cleaned, seen) = result.unwrap(conn.new::[u64](8, bytes 64))
+    let h = if unit {
+        result.unwrap(task.spawn_unit(tasks, bytes 65536, take cleaned, route, clean_queue))
+    } else {
+        task.spawn(tasks, bytes 65536, take cleaned, route, clean_queue)
+    }
+    let Error(Failed(chain)) = task.join(take h) else {
+        fail("missing cause")
+    }
+    let mut owner = route == Unwinding
+    let mut overflows = 0u64
+    for cause in chain {
+        assert(cause.site != unknown_site())
+        match cause.kind {
+            Fail(message) => {
+                assert(owner && message == "owner")
+                owner = false
+            },
+            Overflow => {
+                assert(!owner)
+                overflows += 1
+            },
+            _ => fail("wrong cause"),
+        }
+    }
+    assert(overflows == 1 && !owner)
+    for id in order {
+        assert(result.unwrap(conn.receive(seen)) == id)
+    }
+    let Error(Closed) = conn.receive(seen) else {
+        fail("an item was cleaned twice or never")
+    }
+}
+
+@test
+fn queued_cleanup_failure_reaches_the_joiner(tasks: Tasks) waits {
+    result.unwrap(
+        bound bytes 1000000 {
+            let before = spare_bytes(tasks)
+            for unit in [false, true] {
+                queued_failure(tasks, Direct, unit, [3, 2, 1])
+                queued_failure(tasks, Nested, unit, [3, 2, 1, 5])
+                queued_failure(tasks, Unwinding, unit, [3, 2, 1])
+                queued_failure(tasks, Isolated, unit, [3, 2, 1, 7])
+                assert(spare_bytes(tasks) == before)
+            }
+        },
+    )
+}

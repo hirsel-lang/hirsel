@@ -239,11 +239,13 @@ static B calls(W ctx,W *result,W *input) {
     pthread_barrier_wait(&both);
     return hirsel_core_foreign_wait(ctx,thread_body,input,0,result,0);
 }
-// No address space holds this block.
+// No address space holds these blocks, and the second has no mapping size.
+static const W hoards[] = {1UL<<60,1UL<<63};
+static W hoarded;
 static B hoard(W ctx,W *result,W *input) {
     (void)result, (void)input;
     pthread_barrier_wait(&both);
-    hirsel_core_alloc(ctx,0,1UL<<60,8,0,false,0);
+    hirsel_core_alloc(ctx,0,hoarded,8,0,false,0);
     return 0;
 }
 static B two_units(W ctx,UnitBody body) {
@@ -312,7 +314,10 @@ static void refusals(void) {
     for (int i = 0; i < 32; i++) refused(0,"run stop: HostMemory\n");
     refused(refused_unit,"workers (2 requested): pthread_create 11\n");
     for (int i = 0; i < 32; i++) refused(two_calls,"foreign helpers: errno 11\n");
-    for (int i = 0; i < 32; i++) refused(two_blocks,"run stop: HostMemory\n");
+    for (int i = 0; i < 32; i++) {
+        hoarded = hoards[i % 2];
+        refused(two_blocks,"run stop: HostMemory\n");
+    }
     assert(!pthread_barrier_destroy(&both));
 }
 
