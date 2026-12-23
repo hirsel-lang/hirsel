@@ -26,7 +26,8 @@ fn serve_input_coalescable(msg: ServeInput) -> bool noalloc {
 fn serve_rows_cross[C: send, S: send](
     take seed: ServeTransport,
     take lifecycle: Option[ServeDrain],
-    make: scoped[view] fn(bool) -> Service[C],
+    ops: ServiceOps[C],
+    make: scoped[view] fn(bool) -> C,
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     take sessions: Option[SessionOwners],
     take announce: Option[Sender[SessionPool[C]]],
@@ -56,6 +57,7 @@ fn serve_rows_cross[C: send, S: send](
         limit,
         window,
         to,
+        ops,
         take allocate,
     )?
     let (
@@ -69,7 +71,7 @@ fn serve_rows_cross[C: send, S: send](
         )
     }
     let mut owners: SeatTable[u64, SessionTask[C, S]] = seat_table()
-    let mut prepared_service: Option[(Box[Service[C]], Option[WireRetirement])] = None
+    let mut prepared_service: Option[(Box[C], Option[WireRetirement])] = None
     let mut history_open = 0u64
     let mut deployment = take initial_deployment
     let mut cross_outbox: Option[ServeCrossOutbox] = match view cross_init {
@@ -488,9 +490,8 @@ fn serve_rows_cross[C: send, S: send](
                 }
                 match take made {
                     Ok(take instance) => {
-                        let mut opening_service = take instance
-                        let retirement = replace(mut opening_service.retirement, None)
-                        prepared_service = Some((box.new(take opening_service), take retirement))
+                        let retirement = (ops.retirement)(instance)
+                        prepared_service = Some((box.new(take instance), take retirement))
                         Ok(RowFlag(true))
                     },
                     Error(_) => Ok(RowFlag(false)),
@@ -762,7 +763,8 @@ pub fn serve_wire[C: send](
     max_sessions: u64,
     take proxies: List[std.net.Prefix],
     bind_term: u64,
-    make: scoped[view] fn() -> Service[C],
+    ops: ServiceOps[C],
+    make: scoped[view] fn() -> C,
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> Result[(), std.wsock.Error] waits {
     serve_wire_until(
@@ -776,6 +778,7 @@ pub fn serve_wire[C: send](
         max_sessions,
         take proxies,
         bind_term,
+        ops,
         make,
         take allocate,
         None,
@@ -788,7 +791,7 @@ pub fn serve_wire[C: send](
 pub type WireSockets: send = HostSockets | ProvidedSockets
 
 /// What a task that calls `serve_wire` for `sessions` sessions must fund. Pass
-/// `bytes[Service[C]]` for the supplied service's context type.
+/// `bytes[C]` for the supplied service's context type.
 pub fn serve_wire_bytes(
     c: WireConfig,
     service_bytes: u64,
@@ -819,7 +822,8 @@ pub fn serve_wire_sessions[C: send](
     c: WireConfig,
     sessions: u64,
     bind_term: u64,
-    make: scoped[view] fn() -> Service[C],
+    ops: ServiceOps[C],
+    make: scoped[view] fn() -> C,
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     take probe: Option[Sender[PlaceChargeProbe]],
 ) -> Result[(), std.wsock.Error] waits {
@@ -834,6 +838,7 @@ pub fn serve_wire_sessions[C: send](
         sessions,
         list.new(),
         bind_term,
+        ops,
         make,
         take allocate,
         Some(sessions),
@@ -852,7 +857,8 @@ fn serve_wire_until[C: send](
     max_sessions: u64,
     take proxies: List[std.net.Prefix],
     bind_term: u64,
-    make: scoped[view] fn() -> Service[C],
+    ops: ServiceOps[C],
+    make: scoped[view] fn() -> C,
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
     only: Option[u64],
     take probe: Option[Sender[PlaceChargeProbe]],
@@ -865,7 +871,7 @@ fn serve_wire_until[C: send](
     }
     let required = match room_serving_bytes(
         c,
-        bytes[Service[C]],
+        bytes[C],
         None,
         max_sessions,
         no_rooms(),
@@ -921,10 +927,10 @@ fn serve_wire_until[C: send](
             to: take to,
             only: only,
         )
-        let build: scoped[view] fn(bool) -> Service[C] = fn(_private_edge: bool) -> Service[C] {
+        let build: scoped[view] fn(bool) -> C = fn(_private_edge: bool) -> C {
             make()
         }
-        match serve_sockets(take transport, None, build, take allocate, None, None) {
+        match serve_sockets(take transport, None, ops, build, take allocate, None, None) {
             Ok(_) => Ok(()),
             Error(problem) => Error(problem)
         }
@@ -949,17 +955,21 @@ fn front_admission_idle(
 
 // The service's finish at the row's end, in its own bounded isolate; a finish that fails
 // leaves nothing for the publisher.
-fn wire_owner_finish[C: send](take service: Box[Service[C]], pub_to: PublisherPost, limit: u64) {
+fn wire_owner_finish[C: send](
+    take service: Box[C],
+    finish: fn(mut C) -> Option[PubIn],
+    pub_to: PublisherPost,
+    limit: u64,
+) {
     let ran = bound bytes limit {
-        let (to, from): (Sender[Box[Service[C]]], Receiver[Box[Service[C]]]) = channel.new(1u64)
+        let (to, from): (Sender[Box[C]], Receiver[Box[C]]) = channel.new(1u64)
         let _ = channel.try_send(to, take service) // try_send-drop-ok: fresh cap-1, only send
         isolate(
             scoped fn() -> Option[PubIn] {
                 match channel.try_receive(from) {
                     Ok(take owned) => {
                         let mut last = take owned
-                        let finishing = last.finish
-                        finishing(mut last.context)
+                        finish(mut last)
                     },
                     _ => None
                 }
@@ -1150,12 +1160,6 @@ fn wire_taken(mut run: u64, capacity: u64) -> bool noalloc {
     }
 }
 
-fn wire_finish_owner[C: send](mut service: Service[C], pub_to: PublisherPost) {
-    if let Some(take left) = (service.finish)(mut service.context) {
-        let _ = try_input(pub_to, take left)
-    }
-}
-
 fn wire_post_local[G: send](
     mut s: WireSession[G],
     mut work: WireWork,
@@ -1252,7 +1256,7 @@ pub fn wire_service[G: send](
     tasks: Tasks,
     config: WireConfig,
     a: Args,
-) -> Service[WireSession[G]] {
+) -> WireSession[G] {
     wire_service_with_head(
         random,
         take session_wire,
@@ -1276,7 +1280,7 @@ fn wire_service_with_head[G: send](
     config: WireConfig,
     take target: String,
     take digest: Arc[Bytes],
-) -> Service[WireSession[G]] {
+) -> WireSession[G] {
     wire_service_in_generation(
         random,
         take session_wire,
@@ -1316,14 +1320,13 @@ fn wire_service_in_generation[G: send](
     take head: WireHead,
     budget: u64,
     take origin: Arc[WireServiceGeneration],
-) -> Service[WireSession[G]] {
+) -> WireSession[G] {
     let anonymous = arc.new(
         match head {
             ReaderHead(_) => store.Caller(issuer: 1u8, subject: list.new()),
             LifecycleHead(_) | CrossHead(_) => option.unwrap(anonymous_caller(random)),
         },
     )
-    let retirement = wire_retirement(head, anonymous)
     let wire_seat: WireServiceSeat = WireServiceSeat(
         ingress: false,
         anonymous: take anonymous,
@@ -1352,7 +1355,7 @@ fn wire_service_in_generation[G: send](
         backlog: None,
         progress_at: 0u64,
     )
-    let context = WireSession(
+    WireSession(
         room_link: None,
         wire: take session_wire,
         grants: take grants,
@@ -1364,31 +1367,21 @@ fn wire_service_in_generation[G: send](
         seat: take wire_seat,
         calls: wire_call_state(),
     )
-    wire_service_callbacks(take context, false, take retirement)
 }
 
-fn wire_service_callbacks[G: send](
-    take context: WireSession[G],
-    events: bool,
-    take retirement: Option[WireRetirement],
-) -> Service[WireSession[G]] {
-    let service_step: fn(
-        mut WireSession[G],
-        mut WireWork,
-        take ServiceInput,
-    ) -> Result[Option[Frame], u16] = if events {
-        wire_event_step
-    } else {
-        wire_step
-    }
-    Service(
-        context: take context,
-        step: service_step,
+fn wire_session_retirement[G: send](s: WireSession[G]) -> Option[WireRetirement] {
+    wire_retirement(s.head, s.seat.anonymous)
+}
+
+/// The operations of a Runner session. Its seat's quota says whether it carries events.
+pub fn wire_ops[G: send]() -> ServiceOps[WireSession[G]] noalloc {
+    ServiceOps(
+        step: wire_step,
         ready: wire_can_read,
         finish: wire_finish,
         check: wire_check_live,
-        retirement: take retirement,
         flush_subscriptions: wire_flush_subscriptions,
+        retirement: wire_session_retirement,
     )
 }
 
@@ -1396,7 +1389,7 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
     let Some(take active) = replace(mut row.service, None) else {
         return None
     }
-    let Service(context: take context, ..) = box.unbox(take active)
+    let context = box.unbox(take active)
     let WireSession(seat: take stored, calls: take active_calls, ..) = take context
     let mut wire_seat = take stored
     let mut calls = take active_calls
@@ -1554,7 +1547,7 @@ pub fn wire_target_service[G: send](
     tasks: Tasks,
     config: WireConfig,
     take target: String,
-) -> Service[WireSession[G]] {
+) -> WireSession[G] {
     wire_service_with_head(
         random,
         take session_wire,

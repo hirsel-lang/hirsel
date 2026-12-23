@@ -478,8 +478,9 @@ and starts at position zero for the new Caller.
 The composition root supplies retained activation keys through `retain_gone`.
 `Send` is opaque. Other transports use the same preparation and stream-key functions.
 
-`wire_place_service` runs place under `n_place` inside the owner. `Service[C]`
-has synchronous step, readiness and finish callbacks. `WireWork` keeps the
+`wire_place_service` runs place under `n_place` inside the owner. One `ServiceOps[C]`
+per listener holds the synchronous step, readiness, finish, check, flush and retirement
+functions, and each session is only its state `C`. `WireWork` keeps the
 binding, granted call and deadline tasks inside the owner. Their results arrive
 through its inbox. Welcome and Placed precede calls; a second Hello closes 1008.
 Each send keeps its unit through writer handoff. Calls to removed entries still

@@ -3,7 +3,7 @@ type WireOwner[C: send]: send {
     credential: Option[Bytes],
     timers: std.wsock.Timers,
     pending: std.wsock.Pending,
-    service: Box[Service[C]],
+    service: Box[C],
     publisher: PublisherPost,
     config: WireConfig,
     reclaim_ns: u64,
@@ -667,7 +667,7 @@ fn wire_row_turn[C: send](
 
 // A row that ends before it wrote its Close tells the Front with code 0, so the Front
 // ends the connection now and never waits out the close deadline for a gone session.
-fn wire_row_end[C: send](take row: WireRow[C]) -> u64 waits {
+fn wire_row_end[C: send](take row: WireRow[C], finish: fn(mut C) -> Option[PubIn]) -> u64 waits {
     if !row.transport.write_closed {
         let _ = row_emit(row.transport.port, RowClose(0u16))
     }
@@ -691,7 +691,7 @@ fn wire_row_end[C: send](take row: WireRow[C]) -> u64 waits {
     }
     wire_room_done(take work)
     if let Some(take service) = take held {
-        wire_owner_finish(take service, turn_route.pub_to, turn_route.c.service_bytes)
+        wire_owner_finish(take service, finish, turn_route.pub_to, turn_route.c.service_bytes)
     }
     abandoned
 }
@@ -848,18 +848,19 @@ fn wire_step_ok(answer: Result[Option[Frame], u16]) -> bool noalloc {
 }
 
 fn wire_step_flush[C: send](
-    mut service: Box[Service[C]],
+    mut service: Box[C],
+    flush_subscriptions: fn(mut C, mut WireWork) -> List[PubIn],
     mut work: WireWork,
     mut posts: List[PubIn],
 ) {
-    let flush_subscriptions = service.flush_subscriptions
-    for take input in flush_subscriptions(mut service.context, mut work) {
+    for take input in flush_subscriptions(mut service, mut work) {
         list.push(mut posts, take input)
     }
 }
 
 fn wire_step_job[C: send](
     take held: Box[WireStepSlot[C]],
+    ops: ServiceOps[C],
     check: Option[(View[Frame], View[Deque[CreditParts]])],
 ) -> (Box[WireStepSlot[C]], Option[Box[WireTasks]]) {
     let mut slot = take held
@@ -879,15 +880,15 @@ fn wire_step_job[C: send](
             break
         }
         served += 1u64
-        let answer: Result[Option[Frame], u16] = match (service.check)(service.context, f, parts) {
+        let answer: Result[Option[Frame], u16] = match (ops.check)(service, f, parts) {
             Some(code) => {
                 work.state.requests.call_credits = deque.new()
                 Error(code)
             },
             None => {
                 work.state.requests.call_credits = take parts
-                let advance = service.step
-                advance(mut service.context, mut work, WClient(take f, at))
+                let advance = ops.step
+                advance(mut service, mut work, WClient(take f, at))
             },
         }
         let outcome = match take answer {
@@ -908,47 +909,47 @@ fn wire_step_job[C: send](
         }
         flushed = flush && wire_step_ok(outcome)
         if flushed {
-            wire_step_flush(mut service, mut work, mut slot.posts)
+            wire_step_flush(mut service, ops.flush_subscriptions, mut work, mut slot.posts)
         }
         if option.is_some(refused) {
             flush = false
         }
-        served_ready = (service.ready)(service.context)
+        served_ready = (ops.ready)(service)
     }
     if let Some(WireStepEnd(sent: true, ..)) = ending {
-        let advance = service.step
-        let sent = advance(mut service.context, mut work, WSent)
+        let advance = ops.step
+        let sent = advance(mut service, mut work, WSent)
         flushed = flush && wire_step_ok(sent)
         if flushed {
-            wire_step_flush(mut service, mut work, mut slot.posts)
+            wire_step_flush(mut service, ops.flush_subscriptions, mut work, mut slot.posts)
         }
-        served_ready = (service.ready)(service.context)
+        served_ready = (ops.ready)(service)
     }
     if let Some((f, parts)) = check {
-        let checked = (service.check)(service.context, f, parts)
+        let checked = (ops.check)(service, f, parts)
         flushed = flush && option.is_none(checked)
         slot.result = CheckedFrame(checked)
         if flushed {
-            wire_step_flush(mut service, mut work, mut slot.posts)
+            wire_step_flush(mut service, ops.flush_subscriptions, mut work, mut slot.posts)
         }
     } else if let Some(take stepped) = replace(mut slot.input, None) {
-        let advance = service.step
-        let answer = advance(mut service.context, mut work, take stepped)
+        let advance = ops.step
+        let answer = advance(mut service, mut work, take stepped)
         flushed = flush && wire_step_ok(answer)
         slot.result = StepReply(take answer)
         if flushed {
-            wire_step_flush(mut service, mut work, mut slot.posts)
+            wire_step_flush(mut service, ops.flush_subscriptions, mut work, mut slot.posts)
         }
     } else {
         if flush && !flushed {
-            wire_step_flush(mut service, mut work, mut slot.posts)
+            wire_step_flush(mut service, ops.flush_subscriptions, mut work, mut slot.posts)
             flushed = true
         }
         if let Some(WireStepEnd(poll: Some(open), ..)) = ending {
             if option.is_none(refused) && option.is_none(fault) {
                 let writable = open && !wire_external_head(work.state.writes)
-                let advance = service.step
-                let got = advance(mut service.context, mut work, WPoll(writable))
+                let advance = ops.step
+                let got = advance(mut service, mut work, WPoll(writable))
                 slot.result = StepReply(
                     if writable {
                         take got
@@ -976,7 +977,7 @@ fn wire_step_job[C: send](
             }
         }
     }
-    let ready = (service.ready)(service.context)
+    let ready = (ops.ready)(service)
     let WireWork(state: take final_state, spawned: take spawned) = take work
     slot.service = Some(take service)
     slot.work = Some(take final_state)

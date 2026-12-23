@@ -202,19 +202,23 @@ pub type ServiceInput: send =
     | WReaderResetNow
     | WCrossAdmit(u64, Latest[RoundAt])
 
-pub type Service[C: send]: send {
-    context: C,
+/// The operations that serve every session of one serve loop.
+pub type ServiceOps[C: send]: send {
     step: fn(mut C, mut WireWork, take ServiceInput) -> Result[Option[Frame], u16],
     ready: fn(C) -> bool,
     finish: fn(mut C) -> Option[PubIn],
     check: fn(C, Frame, Deque[CreditParts]) -> Option[u16],
-    retirement: Option[WireRetirement],
-    flush_subscriptions: fn(mut C, mut WireWork) -> List[PubIn]
+    flush_subscriptions: fn(mut C, mut WireWork) -> List[PubIn],
+    retirement: fn(C) -> Option[WireRetirement],
 }
 
-pub fn dispatch[C: send](mut service: Service[C], take frame: Frame) -> Result[Option[Frame], u16] {
+pub fn dispatch[C: send](
+    mut context: C,
+    step: fn(mut C, mut WireWork, take ServiceInput) -> Result[Option[Frame], u16],
+    take frame: Frame,
+) -> Result[Option[Frame], u16] {
     let mut work = wire_work()
-    (service.step)(mut service.context, mut work, WClient(take frame, 0u64))
+    step(mut context, mut work, WClient(take frame, 0u64))
 }
 
 pub opaque type WireEvent: send {
@@ -492,6 +496,7 @@ type WireLoopLimits: shareable + send {
 }
 
 type WireStepChannel[C: send] {
+    ops: ServiceOps[C],
     to: Sender[Box[WireStepSlot[C]]],
     from: Receiver[Box[WireStepSlot[C]]],
     call_to: Sender[Box[WireCallSlot[C]]],
@@ -518,6 +523,7 @@ type WireShared[C: send] {
     releases: Sender[CreditRelease],
     reuse: Sender[List[CreditRelease]],
     relay: Task[()],
+    ops: ServiceOps[C],
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16]
 }
 
@@ -698,13 +704,13 @@ pub opaque type DeliveryJob: send {
 }
 
 type AllocatedState[C: send]: send {
-    service: Box[Service[C]],
+    service: Box[C],
     status: Result[Box[ServicePlan], u16],
     ready: bool,
 }
 
 type ServiceAllocationJob[C: send]: send {
-    service: Box[Service[C]],
+    service: Box[C],
     plan: ServiceAllocation
 }
 
@@ -713,7 +719,7 @@ type WireCallInput: send =
     | BatchPlans(Deque[ServicePlan])
 
 type WireCallSlot[C: send]: send {
-    service: Option[Box[Service[C]]],
+    service: Option[Box[C]],
     work: Option[Box[WireProgress]],
     input: Option[WireCallInput],
     status: Result[(Option[Frame], Deque[ServicePlan]), u16],
@@ -732,14 +738,15 @@ fn wire_call_slot[C: send]() -> WireCallSlot[C] {
 
 fn wire_apply_call[C: send](
     take held: Box[WireCallSlot[C]],
+    ops: ServiceOps[C],
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> (Box[WireCallSlot[C]], Option[Box[WireTasks]]) {
     let mut slot = take held
     let mut service = option.unwrap(replace(mut slot.service, None))
     let mut work = wire_work_of(option.unwrap(replace(mut slot.work, None)))
     let input = option.unwrap(replace(mut slot.input, None))
-    slot.status = wire_apply_call_input(mut service, mut work, take input, allocate)
-    slot.ready = (service.ready)(service.context)
+    slot.status = wire_apply_call_input(mut service, mut work, take input, ops.step, allocate)
+    slot.ready = (ops.ready)(service)
     let WireWork(state: take final_state, spawned: take spawned) = take work
     slot.service = Some(take service)
     slot.work = Some(take final_state)
@@ -748,21 +755,21 @@ fn wire_apply_call[C: send](
 }
 
 fn wire_apply_call_input[C: send](
-    mut service: Box[Service[C]],
+    mut service: Box[C],
     mut work: WireWork,
     take input: WireCallInput,
+    apply_input: fn(mut C, mut WireWork, take ServiceInput) -> Result[Option[Frame], u16],
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> Result[(Option[Frame], Deque[ServicePlan]), u16] {
-    let apply_input = service.step
     let plan = match take input {
         BatchInput(take frame, at, take parts) => {
             work.state.requests.call_credits = take parts
-            let immediate = apply_input(mut service.context, mut work, WClient(take frame, at))?
+            let immediate = apply_input(mut service, mut work, WClient(take frame, at))?
             if !work.state.requests.plan_call {
                 return Ok((take immediate, deque.new()))
             }
             work.state.requests.plan_call = false
-            let planned = allocate(mut service.context, PlanCall)?
+            let planned = allocate(mut service, PlanCall)?
             if let PlanRefusal(..) = planned {
                 let popped = deque.pop_front(mut work.state.requests.call_credits)
                 work.state.requests.active_credit = popped
@@ -788,22 +795,23 @@ fn wire_apply_call_input[C: send](
         },
         take ready => (take ready, deque.new()),
     }
-    let output = apply_input(mut service.context, mut work, WPrepared(box.new(take pooled)))?
+    let output = apply_input(mut service, mut work, WPrepared(box.new(take pooled)))?
     Ok((take output, take owner))
 }
 
 fn wire_allocate_job[C: send](
     take job: ServiceAllocationJob[C],
+    ready: fn(C) -> bool,
     allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> AllocatedState[C] {
     let ServiceAllocationJob(service: take owned, plan: take plan) = take job
     let mut session = take owned
-    let status: Result[Box[ServicePlan], u16] = match allocate(mut session.context, take plan) {
+    let status: Result[Box[ServicePlan], u16] = match allocate(mut session, take plan) {
         Ok(take result_plan) => Ok(box.new(take result_plan)),
         Error(code) => Error(code),
     }
-    let ready = (session.ready)(session.context)
-    AllocatedState(service: take session, status: status, ready)
+    let can_read = ready(session)
+    AllocatedState(service: take session, status: status, ready: can_read)
 }
 
 type HeadOffer = Posted | InboxFull(Requests) | InboxClosed
@@ -1511,7 +1519,7 @@ fn wire_isolated_step[C: send](
         let inbox = view steps.from
         isolate(
             scoped fn() -> (Box[WireStepSlot[C]], Option[Box[WireTasks]]) {
-                wire_step_job(result.unwrap(channel.try_receive(inbox)), check)
+                wire_step_job(result.unwrap(channel.try_receive(inbox)), steps.ops, check)
             },
         )
     }
@@ -1527,7 +1535,7 @@ fn wire_isolated_step[C: send](
 
 fn shared_allocate[C: send](
     shared: WireShared[C],
-    take owned: Box[Service[C]],
+    take owned: Box[C],
     take plan: ServiceAllocation,
 ) -> Option[AllocatedState[C]] {
     let ran = bound bytes shared.service_bytes {
@@ -1543,7 +1551,9 @@ fn shared_allocate[C: send](
         isolate(
             scoped fn() -> Option[AllocatedState[C]] {
                 match channel.try_receive(job) {
-                    Ok(take next) => Some(wire_allocate_job(take next, shared.allocate)),
+                    Ok(
+                        take next,
+                    ) => Some(wire_allocate_job(take next, shared.ops.ready, shared.allocate)),
                     _ => None
                 }
             },
@@ -1575,7 +1585,11 @@ fn wire_isolated_call[C: send](
         let inbox = view steps.call_from
         isolate(
             scoped fn() -> (Box[WireCallSlot[C]], Option[Box[WireTasks]]) {
-                wire_apply_call(result.unwrap(channel.try_receive(inbox)), shared.allocate)
+                wire_apply_call(
+                    result.unwrap(channel.try_receive(inbox)),
+                    shared.ops,
+                    shared.allocate,
+                )
             },
         )
     }
@@ -1793,6 +1807,7 @@ fn wire_shared[C: send](
     sessions: u64,
     window: operator.Window,
     to: Sender[ServeInput],
+    ops: ServiceOps[C],
     take allocate: own[send] fn(mut C, take ServiceAllocation) -> Result[ServicePlan, u16],
 ) -> Result[WireShared[C], std.wsock.Error] {
     let return_capacity = wire_return_capacity(c, n, sessions, window.calls)
@@ -1841,6 +1856,7 @@ fn wire_shared[C: send](
     Ok(WireShared(
         front_activation: None,
         steps: Some(WireStepChannel(
+            ops: ops,
             to: take step_to,
             from: take step_from,
             call_to: take call_to,
@@ -1862,6 +1878,7 @@ fn wire_shared[C: send](
         releases: take releases,
         reuse: take reuse,
         relay: take relay,
+        ops: ops,
         allocate: take allocate,
     ))
 }
