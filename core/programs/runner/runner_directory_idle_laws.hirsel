@@ -349,7 +349,7 @@ fn runner_directory_idle_shared_spec_and_foreground_rw_cycles(
     Ok(())
 }
 
-type IdleBackupPlace: send {
+type ScriptedPlace: send {
     dir: Dir,
     clock: Clock,
     random: Random,
@@ -361,10 +361,14 @@ type IdleBackupPlace: send {
     inbox: Receiver[LifeEvent],
     head: Sender[HeadInput],
     requests: Receiver[HeadInput],
+    stop: Stop,
+    // Takes the events of the loop's timers and of Serve.
+    children: Sender[LifeEvent],
+    controls: Sender[Sender[ServeInput]],
 }
 
-fn idle_backup_place(take run: IdleBackupPlace) -> Result[Ended, StartError] waits {
-    let IdleBackupPlace(
+fn scripted_place(take run: ScriptedPlace) -> Result[Ended, StartError] waits {
+    let ScriptedPlace(
         dir,
         clock: c,
         random: r,
@@ -376,6 +380,9 @@ fn idle_backup_place(take run: IdleBackupPlace) -> Result[Ended, StartError] wai
         inbox: take inbox,
         head: take head,
         requests: take requests,
+        stop,
+        children: take children,
+        controls: take controls,
     ) = take run
     let idle = Some(HELD_IDLE_MS)
     let n_place = 1048576u64
@@ -463,13 +470,13 @@ fn idle_backup_place(take run: IdleBackupPlace) -> Result[Ended, StartError] wai
         tasks,
         clock: c,
         telemetry: Some(tel),
-        stop_config: Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        stop_config: stop,
         idle,
         status: latest.handle(status),
         watch: None,
         observer: None,
         current: copy_status(latest.read(status)),
-        to: channel.sender(to),
+        to: channel.sender(children),
         inbox: take inbox,
         head_to: channel.sender(head),
         connected: None,
@@ -529,13 +536,15 @@ fn idle_backup_place(take run: IdleBackupPlace) -> Result[Ended, StartError] wai
             orders: latest.handle(orders),
             inbox: take messages,
             to: channel.sender(control),
-            events: channel.sender(to),
+            events: channel.sender(children),
             drain: latest.handle(drain),
             status: latest.handle(status),
             idle,
             report: None,
             released: latest.handle(released),
         )
+        // try_send-drop-ok: only a law that wakes Serve itself keeps the receiver.
+        let _ = channel.try_send(controls, channel.sender(control))
         let running = task.spawn(tasks, bytes 16777216u64, take serving, run_dial_serve)
         Ok((LocalServe(take running), DialControl(take control), None))
     }
@@ -578,8 +587,12 @@ pub fn law_idle_keeps_backup(parent: Dir, r: Random, tasks: Tasks, tel: Telemetr
     let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
     let (events, from): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
     let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(65u64)
+    let (
+        controls,
+        _,
+    ): (Sender[Sender[ServeInput]], Receiver[Sender[ServeInput]]) = channel.new(1u64)
     let status = result.unwrap(status_root())
-    let place = IdleBackupPlace(
+    let place = ScriptedPlace(
         dir,
         clock: time,
         random: r,
@@ -591,8 +604,11 @@ pub fn law_idle_keeps_backup(parent: Dir, r: Random, tasks: Tasks, tel: Telemetr
         inbox: take inbox,
         head: channel.sender(head),
         requests: take requests,
+        stop: Stop(lag_ms: 0u64, grace_ms: 1000u64),
+        children: channel.sender(to),
+        controls: take controls,
     )
-    let running = task.spawn(tasks, bytes 58720256u64, take place, idle_backup_place)
+    let running = task.spawn(tasks, bytes 58720256u64, take place, scripted_place)
     idle_backup_wait(from, to, mut ticks)
     let interval = HELD_IDLE_MS * 1000000u64
     assert(clock.idle(mut ticks) == Some(interval))
@@ -690,6 +706,98 @@ pub fn law_idle_keeps_backup(parent: Dir, r: Random, tasks: Tasks, tel: Telemetr
     assert(confirmed)
     let Ok(Ok(Stopped(None))) = task.join(take running) else {
         fail("idle backup: the next quiet interval did not stop the Place cleanly")
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+fn stop_order_settle(
+    from: Receiver[LifeEvent],
+    to: Sender[LifeEvent],
+    mut ticks: ClockHand,
+) -> Option[u64] waits {
+    loop {
+        let next = clock.idle(mut ticks)
+        let Ok(take event) = channel.try_receive(from) else {
+            return next
+        }
+        match event {
+            AdmissionClose => fail("stop order: admission closed early"),
+            ServeEnded(_) => fail("stop order: Serve ended early"),
+            HeadEnded(_) => fail("stop order: the head ended early"),
+            _ => (),
+        }
+        result.unwrap(channel.send(to, take event))
+    }
+}
+
+// Serve can see the admission time on an earlier wake and end before the timer's
+// AdmissionClose arrives. The head still needs that close to settle.
+pub fn law_stop_closes_after_serve(parent: Dir, r: Random, tasks: Tasks, tel: Telemetry) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(host.mkdtemp(parent, mut name))
+    let (time, take hand) = provide.clock(0u64, 1000u64)
+    let mut ticks = take hand
+    let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
+    let (events, from): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
+    let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(65u64)
+    let (
+        controls,
+        control,
+    ): (Sender[Sender[ServeInput]], Receiver[Sender[ServeInput]]) = channel.new(1u64)
+    let status = result.unwrap(status_root())
+    let place = ScriptedPlace(
+        dir: triggers.law_directory(root),
+        clock: time,
+        random: r,
+        tasks,
+        tel,
+        status: latest.handle(status),
+        events: channel.sender(events),
+        to: channel.sender(to),
+        inbox: take inbox,
+        head: take head,
+        requests: take requests,
+        stop: Stop(lag_ms: 1u64, grace_ms: 1000u64),
+        children: take events,
+        controls: take controls,
+    )
+    let running = task.spawn(tasks, bytes 58720256u64, take place, scripted_place)
+    idle_backup_wait(from, to, mut ticks)
+    let _ = stop_order_settle(from, to, mut ticks)
+    let Ready = latest.read(status).phase else {
+        fail("stop order: the Place never became Ready")
+    }
+    result.unwrap(channel.send(to, StopRequested(RequestedStop)))
+    assert(stop_order_settle(from, to, mut ticks) == Some(1000000u64))
+    clock.advance_to(mut ticks, 1000000u64)
+    let _ = clock.idle(mut ticks)
+    let Ok(AdmissionClose) = channel.try_receive(from) else {
+        fail("stop order: expected the admission close")
+    }
+    result.unwrap(channel.send(result.unwrap(channel.receive(control)), ServeWake))
+    let _ = clock.idle(mut ticks)
+    let Ok(ServeEnded(Ok(abandoned))) = channel.try_receive(from) else {
+        fail("stop order: Serve did not end at the admission time")
+    }
+    result.unwrap(channel.send(to, ServeEnded(Ok(abandoned))))
+    let _ = clock.idle(mut ticks)
+    result.unwrap(channel.send(to, AdmissionClose))
+    loop {
+        let _ = clock.idle(mut ticks)
+        let Ok(take event) = channel.try_receive(from) else {
+            fail("stop order: the head waits for the drain deadline")
+        }
+        let ended = match event {
+            HeadEnded(_) => true,
+            _ => false,
+        }
+        result.unwrap(channel.send(to, take event))
+        if ended {
+            break
+        }
+    }
+    let Ok(Ok(Stopped(None))) = task.join(take running) else {
+        fail("stop order: the stop was not graceful")
     }
     result.unwrap(std.dir.remove_all(parent, name))
 }
