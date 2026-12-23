@@ -454,6 +454,217 @@ static void verify_new_blocks_are_zero(void) {
     hirsel_core_context_free(ctx);
 }
 
+#ifndef NO_EMITTERS
+// One payload for each slab class.
+static const size_t slab_payloads[] = {64, 224, 256, 512, 1024, 2048, 4096};
+enum { CLASSES = 7, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
+
+static uintptr_t page_of(const uint64_t *p) { return (uintptr_t)p & ~(uintptr_t)4095; }
+
+static uint64_t *stamped(Context *ctx, size_t n, uint64_t stamp) {
+    uint64_t *p = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
+    assert(p);
+    for (size_t k = 0; k < n / 8; ++k) assert(!p[k]);
+    p[0] = p[n / 8 - 1] = stamp;
+    return p;
+}
+
+static void free_stamped(uint64_t *p, size_t n, uint64_t stamp) {
+    assert(p[0] == stamp && p[n / 8 - 1] == stamp);
+    hirsel_core_free(p, n);
+}
+
+struct Batch {
+    uint64_t **blocks;
+    size_t from, to, step, n;
+    pthread_barrier_t *start;
+};
+
+static void *free_batch(void *arg) {
+    struct Batch *b = arg;
+    if (b->start) pthread_barrier_wait(b->start);
+    for (size_t i = b->from; i < b->to; i += b->step) free_stamped(b->blocks[i], b->n, i);
+    return NULL;
+}
+
+static int by_address(const void *a, const void *b) {
+    uintptr_t x = *(const uintptr_t *)a, y = *(const uintptr_t *)b;
+    return (x > y) - (x < y);
+}
+
+// The fewest slabs that could hold these blocks.
+static size_t slabs_holding(uint64_t **blocks, size_t count) {
+    static uintptr_t at[8 * MOST_SLOTS];
+    assert(count && count <= sizeof(at) / sizeof(at[0]));
+    for (size_t i = 0; i < count; ++i) at[i] = (uintptr_t)blocks[i];
+    qsort(at, count, sizeof(at[0]), by_address);
+    size_t slabs = 1;
+    uintptr_t first = at[0];
+    for (size_t i = 1; i < count; ++i)
+        if (at[i] - first >= SLAB) { first = at[i]; ++slabs; }
+    return slabs;
+}
+
+#ifdef __x86_64__
+static bool mapped(uint64_t *p) {
+    unsigned char vec;
+    return !mincore((void *)page_of(p), 1, &vec) || errno != ENOMEM;
+}
+#endif
+
+// A full slab whose returned slots reach an eighth hands them out before another slab is
+// mapped, whichever thread returned them. One with every slot back leaves its class.
+// Returns the slots of the class's slabs.
+static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
+    static uint64_t *blocks[5 * MOST_SLOTS];
+    Context *ctx = hirsel_core_context_new(8UL << 20);
+    hirsel_core_task_bind(ctx);
+    // Fresh slots of one slab are evenly spaced. A new slab breaks the run.
+    size_t starts[3], made = 0, run = 0;
+    for (size_t i = 0; i < 3; ++made) {
+        blocks[made] = stamped(ctx, n, made);
+        if (made - run > 1 && blocks[made] - blocks[made - 1] != blocks[run + 1] - blocks[run])
+            starts[i++] = run = made;
+    }
+    size_t slots = starts[1] - starts[0];
+    uint64_t *low = blocks[starts[0]], *high = blocks[starts[1] - 1];
+    struct Batch batch = {blocks, starts[0], starts[0] + returned, 1, n, NULL};
+    pthread_t thread;
+    if (remote) {
+        assert(!pthread_create(&thread, NULL, free_batch, &batch));
+        assert(!pthread_join(thread, NULL));
+    } else {
+        free_batch(&batch);
+    }
+    if (returned == slots && remote) {
+#ifdef __x86_64__
+        assert(!mapped(low));
+#endif
+    } else if (returned == slots) {
+        size_t other = n == 512 ? 1024 : 512;
+        uint64_t *p = stamped(ctx, other, 0);
+        assert(page_of(p) == page_of(low));
+        free_stamped(p, other, 0);
+    } else {
+        size_t end = starts[2] + slots + returned;
+        for (; made < end; ++made) {
+            blocks[made] = stamped(ctx, n, made);
+            if (made >= starts[2] + slots && returned * 8 >= slots)
+                assert(blocks[made] >= low && blocks[made] <= high);
+        }
+    }
+    for (size_t i = 0; i < made; ++i)
+        if (i < starts[0] || i >= starts[0] + returned) free_stamped(blocks[i], n, i);
+    hirsel_core_context_free(ctx);
+#ifdef __x86_64__
+    for (size_t i = 0; i < 3; ++i) assert(!mapped(blocks[starts[i]]));
+#endif
+    return slots;
+}
+
+// Each round allocates a burst and keeps a few blocks of it, replacing the oldest kept.
+// The slabs in use stay within the most blocks ever live at once, at seven eighths full.
+static void verify_slabs_follow_live_blocks(size_t n, size_t slots, bool remote) {
+    enum { ROUNDS = 160, PER_ROUND = 4 };
+    static uint64_t *kept[8 * MOST_SLOTS], *bursts[2][4 * MOST_SLOTS];
+    size_t keep = 8 * slots, burst = PER_ROUND * slots;
+    Context *ctx = hirsel_core_context_new(64UL << 20);
+    hirsel_core_task_bind(ctx);
+    for (size_t i = 0; i < keep; ++i) kept[i] = stamped(ctx, n, i);
+    pthread_t threads[FREERS];
+    struct Batch batches[FREERS];
+    for (size_t round = 0; round < ROUNDS; ++round) {
+        uint64_t **now = bursts[round & 1];
+        for (size_t i = 0; i < burst; ++i) now[i] = stamped(ctx, n, i);
+        for (size_t i = 0; remote && round && i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
+        for (size_t i = 0; i < PER_ROUND; ++i) {
+            size_t at = (round * PER_ROUND + i) % keep;
+            uint64_t *old = kept[at];
+            kept[at] = now[i * slots];
+            now[i * slots] = old;
+            uint64_t stamp = old[0];
+            assert(stamp == at);
+            old[0] = old[n / 8 - 1] = i * slots;
+            kept[at][0] = kept[at][n / 8 - 1] = at;
+        }
+        for (size_t i = 0; i < FREERS; ++i) {
+            batches[i] = (struct Batch){now, i, burst, FREERS, n, NULL};
+            if (!remote) free_batch(&batches[i]);
+            else assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+        }
+    }
+    for (size_t i = 0; remote && i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
+    // One slab is active, another opened before the smallest class, and each freeing thread
+    // may be about to hand one back.
+    size_t live = keep + burst * (remote ? 2 : 1);
+    assert(slabs_holding(kept, keep) <= live / (slots - slots / 8) + 3 + (remote ? FREERS : 0));
+    for (size_t i = 0; i < keep; ++i) free_stamped(kept[i], n, i);
+    hirsel_core_context_free(ctx);
+}
+
+// Two threads free into a context's slabs while its owner allocates and then closes it. The
+// next context, often at the same address, frees what outlived it.
+static void verify_close_during_returns(const size_t *slots) {
+    enum { ROUNDS = 40 * CLASSES, SPARED = 2 };
+    static uint64_t *blocks[6 * MOST_SLOTS];
+    uint64_t *spared[SPARED] = {NULL, NULL};
+    size_t n = 0;
+    for (size_t round = 0; round <= ROUNDS; ++round) {
+        uint64_t *before[SPARED] = {spared[0], spared[1]};
+        Context *ctx = hirsel_core_context_new(16UL << 20);
+        hirsel_core_task_bind(ctx);
+        for (size_t i = 0; round && i < SPARED; ++i) free_stamped(spared[i], n, spared[i][0]);
+        n = slab_payloads[round % CLASSES];
+        size_t count = 5 * slots[round % CLASSES], more = slots[round % CLASSES];
+        for (size_t i = 0; i < count; ++i) blocks[i] = stamped(ctx, n, i);
+        pthread_barrier_t start;
+        assert(!pthread_barrier_init(&start, NULL, FREERS + 1));
+        pthread_t threads[FREERS];
+        struct Batch batches[FREERS];
+        for (size_t i = 0; i < FREERS; ++i) {
+            batches[i] = (struct Batch){blocks, 1 + i, count, FREERS, n, &start};
+            assert(!pthread_create(&threads[i], NULL, free_batch, &batches[i]));
+        }
+        pthread_barrier_wait(&start);
+        for (size_t i = count; i < count + more; ++i) blocks[i] = stamped(ctx, n, i);
+        for (size_t i = count; i < count + more - 1; ++i) free_stamped(blocks[i], n, i);
+        hirsel_core_context_free(ctx);
+        for (size_t i = 0; i < FREERS; ++i) assert(!pthread_join(threads[i], NULL));
+        assert(!pthread_barrier_destroy(&start));
+        spared[0] = blocks[0];
+        spared[1] = blocks[count + more - 1];
+#ifdef __x86_64__
+        for (size_t i = 0; i < count + more + SPARED; ++i) {
+            uint64_t *p = i < SPARED ? before[i] : blocks[i - SPARED];
+            bool beside = false;
+            for (size_t k = 0; k < SPARED; ++k)
+                beside |= (uintptr_t)p - (uintptr_t)spared[k] + SLAB < 2 * SLAB;
+            // The first threads map pages of their own, perhaps at a slab's address.
+            assert(!round || !p || beside || !mapped(p));
+        }
+#else
+        (void)before;
+#endif
+    }
+    for (size_t i = 0; i < SPARED; ++i) free_stamped(spared[i], n, spared[i][0]);
+}
+
+static void verify_slab_reuse(void) {
+    size_t slots[CLASSES];
+    for (size_t c = 0; c < CLASSES; ++c) {
+        size_t n = slab_payloads[c];
+        slots[c] = verify_full_slab(n, 1, false);
+        for (size_t returned = 1; returned <= slots[c]; ++returned) {
+            verify_full_slab(n, returned, false);
+            verify_full_slab(n, returned, true);
+        }
+        verify_slabs_follow_live_blocks(n, slots[c], false);
+        verify_slabs_follow_live_blocks(n, slots[c], true);
+    }
+    verify_close_during_returns(slots);
+}
+#endif
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -464,6 +675,9 @@ int main(int argc, char **argv) {
     verify_alloc_observer(memory);
     verify_extended_bins_and_slabs();
     verify_new_blocks_are_zero();
+#ifndef NO_EMITTERS
+    verify_slab_reuse();
+#endif
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);

@@ -45,6 +45,7 @@ The heaps keep freed memory for reuse. This is slack, not live memory:
 | plain | Smaller freed blocks | the row's own peak | one free list for each size |
 | hosted | Slabs of 16 KiB, at most 1,280 | 20,971,520 | `page_bin_limit` in `runtime/hirsel-direct-shells/kernel/base/memory.hirsel` |
 | hosted | Warm slabs of each live context | 114,688 | same file |
+| hosted | Returned slots in each full slab | under an eighth of its slots | same file |
 | hosted | Guarded task stacks, at most 1,024 | the pages left resident in each | same file |
 
 Every row fills what it uses of these by 20,000 cycles, or by 10,000 for `net`.

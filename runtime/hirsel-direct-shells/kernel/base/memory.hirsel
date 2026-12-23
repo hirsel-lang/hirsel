@@ -210,14 +210,20 @@ fn map_slab(root: u64) -> u64 noalloc {
 
 // One active 16 KiB slab per payload class (96, 224, 256, 512, 1056, 2080,
 // 4128). The three largest leave room for a full block header. At most
-// 112 KiB of warm storage per context, apart from retired slabs still
-// pinned by live blocks. The five heads over 224 follow the idle task.
+// 112 KiB of warm storage per context, apart from full slabs. A context
+// maps a slab only when fewer than an eighth of the slots of each full slab
+// in that class have returned. The five heads over 224 follow the idle task.
 // A context opens the 96 class only once its 224 slab is full, so a short
 // task pins one slab.
 @private_kernel
 fn slab_heads(ctx: u64) -> u64 noalloc {
     ctx + 632 + bytes[ForeignState] + bytes[IdleTask]
 }
+
+// Guards the rings of full slabs and their visits. A thread that returns a slot
+// may take it only while the owner waits for that visit.
+@private_kernel
+fn slab_lock(ctx: u64) -> u64 noalloc { slab_heads(ctx) + 40 }
 
 // The head for a payload over 224 bytes, in the order of wide_stride.
 @private_kernel
@@ -248,22 +254,23 @@ fn wide_stride(n: u64) -> u64 noalloc {
 @private_kernel
 fn observed_size(s: u64, slot: u64) -> u64 noalloc {
     let shift = if rt.load64(s + 56) == 128 { 7 } else { 8 }
-    s + 64 + (((slot - s) >> shift) << 1)
+    s + 128 + (((slot - s) >> shift) << 1)
 }
 
 // The first 64 bytes hold pins, the owner's pins on fresh slots, local list, cursor,
-// observation, owner, foreign list and stride. The next 128 hold one
-// observed size per 256-byte interval, as starts are at least 256 apart. The
+// observation, owner, inbox and stride. The next 64 hold the ring's next and
+// previous slabs, the head and the visits, all under slab_lock. The next 128 hold
+// one observed size per 256-byte interval, as starts are at least 256 apart. The
 // 128-byte stride takes 256 bytes, one size per 128-byte interval. The six bits
 // above a size number the interval between memory points that allocated it. Slots
 // are cleared as they are handed out, so a reused slab clears only its header
 // here and touches each page so that warm tasks never fault.
 @private_kernel
-fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
+fn fresh_slab(ctx: u64, stride: u64) -> u64 noalloc {
     let root = rt.load64(ctx + 344)
     let cached = take_mapping(root, 2)
     let s = if cached == 0 { map_slab(root) } else {
-        rt.zero(cached, 320)
+        rt.zero(cached, 128)
         rt.store64(cached + 4096, 0)
         rt.store64(cached + 8192, 0)
         rt.store64(cached + 12288, 0)
@@ -272,13 +279,12 @@ fn fresh_slab(ctx: u64, head: u64, stride: u64) -> u64 noalloc {
     // Reserve the owner's pin and enough for any class (at most 125 slots).
     rt.store64(s, 128)
     rt.store64(s + 8, 128)
-    rt.store64(s + 24, if stride == 128 { 320 } else { 192 })
+    rt.store64(s + 24, if stride == 128 { 384 } else { 256 })
     let obs = rt.load64(ctx + 152)
     if obs != 0 { retain_extent(obs, 16384) }
     rt.store64(s + 32, obs)
     rt.store64(s + 40, ctx)
     rt.store64(s + 56, stride)
-    rt.store64(head, s)
     s
 }
 
@@ -291,22 +297,132 @@ fn release_slab(s: u64, pins: u64) noalloc {
     }
 }
 
-// Each remote drop owns a pin until it publishes its slot. It never
-// dereferences the old head or the owner, which may have already exited.
-// A closed inbox (1) means the last outstanding pin reclaims the mapping.
+// An inbox counts its slots in the top seven bits, names the newest below them, and
+// has bit 1 set while its slab is full and off its head. A closed inbox is 1.
+@private_kernel
+fn inbox_first(inbox: u64) -> u64 noalloc { inbox & 0x1ffffffffffffe0 }
+
+// The returned slots at which a full slab with this many slots is reused.
+@private_kernel
+fn reuse_point(slots: u64) -> u64 noalloc { (slots + 7) >> 3 }
+
+// Each remote drop owns a pin until it publishes its slot. It dereferences the
+// owner only on a visit. A closed inbox means the last outstanding pin reclaims
+// the mapping.
 @private_kernel
 fn return_slot(s: u64, slot: u64) noalloc {
-    let mut head = rt.atomic_load64(s + 48, Acquire)
+    let mut inbox = rt.atomic_load64(s + 48, Acquire)
     let mut published = false
-    while !published && head != 1 {
-        rt.store64(slot, head)
-        let prior = rt.atomic_cas64(s + 48, head, slot, AcqRel)
-        published = prior == head
-        head = prior
+    let mut fresh = 0
+    while !published && inbox != 1 {
+        let first = inbox_first(inbox)
+        fresh = rt.load64(s + 8)
+        rt.store64(slot, first)
+        let prior = rt.atomic_cas64(s + 48, inbox, inbox - first + slot + 0x200000000000000, AcqRel)
+        published = prior == inbox
+        inbox = prior
     }
-    if !published {
-        release_slab(s, 1)
+    if !published { release_slab(s, 1) } else if (inbox & 2) != 0 {
+        let returned = (inbox >> 57) + 1
+        let slots = 128 - fresh
+        if returned == slots || returned == reuse_point(slots) { visit_slab(s) }
     }
+}
+
+// Two returns to a full slab visit its owner: the one that reaches the reuse point
+// and the last. Neither the slab nor its context goes away while a visit is due, so
+// the second to arrive releases an empty slab.
+@private_kernel
+fn visit_slab(s: u64) noalloc {
+    let guard = slab_lock(rt.load64(s + 40) - 2)
+    lock(guard)
+    let visits = rt.load64(s + 88) + 1
+    rt.store64(s + 88, visits)
+    let inbox = rt.atomic_load64(s + 48, Acquire)
+    let empty = (inbox >> 57) == 128 - rt.load64(s + 8)
+    let done = empty && visits == 2
+    if done { unlink_slab(s) } else if !empty && inbox != 1 {
+        unlink_slab(s)
+        link_slab(rt.load64(rt.load64(s + 80)), s)
+    }
+    unlock(guard)
+    if done { release_slab(s, 128) }
+}
+
+@private_kernel
+fn link_slab(after: u64, s: u64) noalloc {
+    let next = rt.load64(after + 64)
+    rt.store64(s + 64, next)
+    rt.store64(s + 72, after)
+    rt.store64(next + 72, s)
+    rt.store64(after + 64, s)
+}
+
+@private_kernel
+fn unlink_slab(s: u64) noalloc {
+    let next = rt.load64(s + 64)
+    let previous = rt.load64(s + 72)
+    rt.store64(previous + 64, next)
+    rt.store64(next + 72, previous)
+}
+
+// Makes the slots returned to a full slab the owner's, unless all have returned
+// and its last visitor is about to release it.
+@private_kernel
+fn reopen_slab(ctx: u64, s: u64) -> bool noalloc {
+    let slots = 128 - rt.load64(s + 8)
+    let mut inbox = rt.atomic_load64(s + 48, Acquire)
+    let mut taken = false
+    while !taken && (inbox >> 57) != slots {
+        let prior = rt.atomic_cas64(s + 48, inbox, 0, AcqRel)
+        taken = prior == inbox
+        if !taken { inbox = prior }
+    }
+    if taken {
+        rt.store64(s + 16, inbox_first(inbox))
+        rt.store64(s + 40, ctx)
+        rt.store64(s + 88, 0)
+    }
+    taken
+}
+
+// Each head's active slab starts a ring of the class's full slabs, those past their
+// reuse point first. Advancing the head along the ring leaves the old slab last.
+// A slab that never gave way has no ring.
+@private_kernel
+fn replace_slab(ctx: u64, head: u64, s: u64) noalloc {
+    let guard = slab_lock(ctx)
+    lock(guard)
+    if rt.load64(s + 64) == 0 {
+        rt.store64(s + 64, s)
+        rt.store64(s + 72, s)
+    }
+    let mut active = rt.load64(s + 64)
+    let mut found = false
+    while !found && active != s && rt.load64(active + 88) != 0 {
+        found = reopen_slab(ctx, active)
+        if !found { active = rt.load64(active + 64) }
+    }
+    if !found {
+        unlock(guard)
+        active = fresh_slab(ctx, rt.load64(s + 56))
+        lock(guard)
+        link_slab(s, active)
+    }
+    rt.store64(head, active)
+    rt.store64(s + 40, ctx + 2)
+    rt.store64(s + 80, head)
+    let returned = rt.atomic_fetch_add64(s + 48, 2, AcqRel) >> 57
+    let slots = 128 - rt.load64(s + 8)
+    // Slots returned since the refill began came without a visit.
+    let visited = returned >= reuse_point(slots)
+    if visited {
+        rt.store64(s + 88, 1)
+        unlink_slab(s)
+        if returned != slots { link_slab(active, s) }
+    }
+    unlock(guard)
+    if returned == slots { release_slab(s, 128) }
 }
 
 // Detach all returns in one exchange. Every listed slot holds one pin.
@@ -314,7 +430,8 @@ fn return_slot(s: u64, slot: u64) noalloc {
 // publisher either joins this batch or spends its pin independently.
 @private_kernel
 fn collect_slots(s: u64, closing: bool) noalloc {
-    let first = rt.atomic_exchange64(
+    if closing && rt.load64(s + 64) != 0 { close_ring(s) }
+    let inbox = rt.atomic_exchange64(
         s + 48,
         if closing {
             1
@@ -324,9 +441,9 @@ fn collect_slots(s: u64, closing: bool) noalloc {
         AcqRel,
     )
     if closing {
-        release_slab(s, rt.load64(s + 8) + listed(first) + listed(rt.load64(s + 16)))
+        release_slab(s, rt.load64(s + 8) + (inbox >> 57) + listed(rt.load64(s + 16)))
     } else {
-        rt.store64(s + 16, first)
+        rt.store64(s + 16, inbox_first(inbox))
     }
 }
 
@@ -339,6 +456,33 @@ fn listed(first: u64) -> u64 noalloc {
         slot = rt.load64(slot)
     }
     n
+}
+
+// Every inbox closes before any slab goes, as a visit to an open slab moves it.
+@private_kernel
+fn close_ring(active: u64) noalloc {
+    let guard = slab_lock(rt.load64(active + 40))
+    lock(guard)
+    let mut s = rt.load64(active + 64)
+    while s != active {
+        rt.store64(s + 16, rt.atomic_exchange64(s + 48, 1, AcqRel))
+        s = rt.load64(s + 64)
+    }
+    s = rt.load64(active + 64)
+    while s != active {
+        let returned = rt.load64(s + 16) >> 57
+        let slots = 128 - rt.load64(s + 8)
+        let due = if returned == slots { 2 } else if returned >= reuse_point(slots) { 1 } else { 0 }
+        while rt.load64(s + 88) != due {
+            unlock(guard)
+            yield_worker()
+            lock(guard)
+        }
+        let next = rt.load64(s + 64)
+        release_slab(s, rt.load64(s + 8) + returned)
+        s = next
+    }
+    unlock(guard)
 }
 
 @private_kernel
@@ -390,21 +534,14 @@ fn take_slot(ctx: u64, n: u64) -> u64 noalloc {
 @private_kernel
 fn refill_slot(ctx: u64, head: u64, n: u64) -> u64 noalloc {
     let s = rt.load64(head)
-    if s != 0 && rt.atomic_load64(s + 48, Acquire) != 0 {
+    if s == 0 {
+        rt.store64(head, fresh_slab(ctx, if n <= 224 { 256 } else { wide_stride(n) }))
+    } else if rt.atomic_load64(s + 48, Acquire) != 0 {
         collect_slots(s, false)
+    } else if n <= 96 && head == ctx + 192 {
+        rt.store64(ctx + 624, fresh_slab(ctx, 128))
     } else {
-        let mut at = head
-        let mut stride = if n <= 224 { 256 } else { wide_stride(n) }
-        if s != 0 {
-            if n <= 96 && head == ctx + 192 {
-                at = ctx + 624
-                stride = 128
-            } else {
-                stride = rt.load64(s + 56)
-                collect_slots(s, true)
-            }
-        }
-        let _ = fresh_slab(ctx, at, stride)
+        replace_slab(ctx, head, s)
     }
     take_slot(ctx, n)
 }
@@ -735,8 +872,9 @@ fn block(ctx: u64, payer: u64, n: u64, a: u64, charge: u64) -> u64 noalloc {
     block_fp(ctx, payer, n, a, charge, rt.frame_pointer())
 }
 
-// An owner seals a slab's inbox before the slab leaves its head, so to that
-// owner an open inbox means the slab is still active.
+// A slab off its head has the owner word ctx + 2, which no thread's word equals. An
+// owner closes its inboxes before it ends, so a later context at its address matches
+// only slabs whose inbox is closed.
 @private_kernel
 fn recycle_slot(s: u64, slot: u64) noalloc {
     if rt.tls_get() == rt.load64(s + 40) && rt.atomic_load64(s + 48, Acquire) != 1 {
@@ -948,7 +1086,7 @@ pub fn hirsel_core_refund(p: u64, n: u64) noalloc {
 }
 
 @private_kernel
-fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 40 }
+fn binding_head(root: u64) -> u64 noalloc { slab_heads(root) + 48 }
 
 @private_kernel
 pub fn hirsel_core_context_new(amount: u64) -> u64 noalloc {
@@ -1185,9 +1323,9 @@ pub fn hirsel_core_alloc_admitted(ctx: u64, payer: u64, n: u64, a: u64, kind: u8
 @private_kernel
 pub fn hirsel_core_block_payer(p: u64) -> u64 noalloc { rt.load64(p - 8) }
 
-// Only a plain slot has zero flags, and only its header names a slab. An open inbox
-// means the owner's slab is active, as in recycle_slot. The current payer is open and
-// belongs to its context.
+// Only a plain slot has zero flags, and only its header names a slab. The owner and
+// inbox tests are those of recycle_slot. The current payer is open and belongs to its
+// context.
 @private_kernel
 pub fn hirsel_core_free(p: u64, charge: u64) noalloc {
     if p != 0 {
