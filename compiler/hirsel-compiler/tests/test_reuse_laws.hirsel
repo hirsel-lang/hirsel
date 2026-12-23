@@ -28,37 +28,44 @@ type SelectionRun {
 const EXEC_POLICY: String =
     "exec_v1.Policy(profiles: [(\"print\", Profile(image: \"/bin/echo\", argv0: \"echo\", args: [[Lit(\"hi\")]], env: [], dirs: [(\"work\", \"/tmp\")]))])"
 
+// The Store and the Runner are known by the module and the file that their items are in.
+fn laws_module(package: String) -> String {
+    if package == "store" || package == "runner" {
+        clone(package)
+    } else {
+        "laws"
+    }
+}
+
 fn selection_input(package: String, grants: String, laws: String) -> check.MemberInput {
     // Only a package outside the toolchain names a minimum.
-    let floor = if package == "store" {
+    let floor = if package == "store" || package == "runner" {
         ""
     } else {
         "min_hirsel: \"0.6.0\", "
     }
-    let module = if package == "store" {
-        "store"
-    } else {
-        "laws"
-    }
+    let module = laws_module(package)
     let mut raw: Bytes = []
     capture_record(
         mut raw,
-        "hirsel.hdata", "pkg_v1.Package(name: \"\(package)\", version: \"1.0.0\", \(floor)charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"\(module)\")], grants: [\(grants)], runs: [])))",
+        "hirsel.hdata", "pkg_v1.Package(name: \"\(package)\", version: \"1.0.0\", \(floor)charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"\(module).hirsel\", \"\(module)\")], grants: [\(grants)], runs: [])))",
     )
     capture_record(mut raw, "main.hirsel", "pub fn answer() -> u32 { 42 }")
-    capture_record(mut raw, "laws.hirsel", laws)
+    capture_record(mut raw, "\(module).hirsel", laws)
     result.unwrap(check.member_test_input(raw, ".", b""))
 }
 
-// `host` says whether the image also starts host programs. No test may be granted that, so only
-// the settled choice can hold it.
+// What an image holds beside what its tests take: nothing, the right to start host programs, which
+// no test may be granted, or the helper that the driver adds where a test takes `Exec`.
+type Held: key = Nothing | HostPrograms | Helper
+
 fn selection_run(
     input: check.MemberInput,
     names: List[String],
-    host: bool,
+    held: Held,
     previous: Bytes,
 ) -> SelectionRun {
-    narrowed_run(input, names, names, host, previous)
+    narrowed_run(input, names, names, held, previous)
 }
 
 // The image runs only the tests of `missed`, but the check covers all of `names`.
@@ -66,7 +73,7 @@ fn narrowed_run(
     input: check.MemberInput,
     names: List[String],
     missed: List[String],
-    host: bool,
+    held: Held,
     previous: Bytes,
 ) -> SelectionRun {
     let mut next = check.source_reads(false)
@@ -98,7 +105,10 @@ fn narrowed_run(
         c.test_dispatch = take dispatch
         check.settle_choice(mut c)
     }
-    c.chosen.host_exec = host
+    c.chosen.host_exec = held == HostPrograms
+    if held == Helper {
+        c.exec_helper = Some(clone(string.as_bytes("helper")))
+    }
     let exec = if c.chosen.exec {
         result.ok(native.policy_grant("policy.hdata print", clone(string.as_bytes(EXEC_POLICY))))
     } else {
@@ -164,8 +174,8 @@ fn narrowed_run(
 // comparison would hold for a build that never does.
 fn either_first(
     input: check.MemberInput,
-    first: (List[String], bool),
-    second: (List[String], bool),
+    first: (List[String], Held),
+    second: (List[String], Held),
 ) {
     for (a, b) in [(clone(first), clone(second)), (clone(second), clone(first))] {
         let from = selection_run(input, a.0, a.1, [])
@@ -177,16 +187,11 @@ fn either_first(
 
 // The anchor and one of two other tests of the package, so both images start at the same entry.
 fn beside_anchor(package: String, grants: String, laws: String, tests: (String, String)) {
-    let module = if package == "store" {
-        "store"
-    } else {
-        "laws"
-    }
-    let at = "\(package)@1/\(module)"
+    let at = "\(package)@1/\(laws_module(package))"
     either_first(
         selection_input(package, grants, laws),
-        (["\(at)/anchor", "\(at)/\(tests.0)"], false),
-        (["\(at)/anchor", "\(at)/\(tests.1)"], false),
+        (["\(at)/anchor", "\(at)/\(tests.0)"], Nothing),
+        (["\(at)/anchor", "\(at)/\(tests.1)"], Nothing),
     )
 }
 
@@ -230,8 +235,8 @@ fn an_image_starting_host_programs_never_releases_a_process_as_one_that_does_not
     let names: List[String] = ["local/demo@1/laws/anchor"]
     either_first(
         selection_input("local/demo", "Tasks", laws),
-        (clone(names), true),
-        (clone(names), false),
+        (clone(names), HostPrograms),
+        (clone(names), Nothing),
     )
 }
 
@@ -309,6 +314,304 @@ fn a_selection_reaching_a_store_never_runs_code_saved_without_its_check() {
     beside_anchor("store", "Tasks", TEARDOWN, ("opens", "plain"))
 }
 
+const WIDE_NET: String =
+    "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535)), Tasks"
+
+const RUNNER_LAWS: String =
+    #|fn launch_word(field: u64, index: u64) -> u64 { 0 }
+    #|fn count(a: Option[Args]) -> u64 { match a { Some(given) => args.len(given), None => 0 } }
+    #|fn over(take r: Option[ReadHalf]) { let _ = r }
+    #|@test
+    #|fn anchor(n: Net, x: Exec, t: Tasks) { let _ = n; let _ = x; let _ = t; over(None); assert(count(None) == 0) }
+    #|@test
+    #|fn launches(t: Tasks) { let _ = t; assert(launch_word(1, 0) == 0) }
+    #|@test
+    #|fn plain(t: Tasks) { let _ = t }
+    #|
+
+// One launch input changes, then the other, then both at once, and then both go back. Each image
+// starts from the code that all those before it left, and must be the one a clean build gives.
+@test
+fn an_image_with_a_helper_or_a_runner_launch_never_runs_code_saved_without_it() {
+    let exec = "Exec(policy: \"policy.hdata\", profiles: [\"print\"])"
+    let input = selection_input("runner", "\(WIDE_NET), \(exec)", RUNNER_LAWS)
+    let plain: List[String] = ["runner@1/runner/anchor", "runner@1/runner/plain"]
+    let launch: List[String] = ["runner@1/runner/anchor", "runner@1/runner/launches"]
+    for turns in [
+        [(false, Nothing), (false, Helper), (true, Helper), (true, Nothing), (false, Nothing)],
+        [(true, Helper), (false, Nothing), (true, Helper), (false, Helper), (true, Nothing)],
+    ] {
+        let mut saved: Bytes = []
+        for (launches, held) in turns {
+            let names = if launches {
+                view launch
+            } else {
+                view plain
+            }
+            let run = selection_run(input, names, held, saved)
+            assert(selection_run(input, names, held, run.saved).reused > 0)
+            saved = clone(run.saved)
+        }
+    }
+}
+
+// Each row: the shared code, the parameters of the anchor beside `Tasks`, and what only one of the
+// other two tests makes. The shared code is compiled for what the image provides.
+@test
+fn an_image_that_provides_a_capability_never_runs_code_saved_without_it() {
+    for (
+        shared,
+        held,
+        made,
+    ) in [
+        ("fn over(take u: Option[UdpSocket]) { let _ = u }", "n: Net, ", "provide.net(bytes 4096)"),
+        ("fn over(take r: Option[ReadHalf]) { let _ = r }", "", "provide.net(bytes 4096)"),
+        (
+            "fn over(c: Option[Clock]) -> u64 { match c { Some(given) => host.mono_ns(given), None => 0 } }",
+            "n: Net, c: Clock, ",
+            "provide.clock(0, 0)",
+        ),
+        (
+            "fn over(r: Option[Random]) { let mut raw: Bytes = [0]\nmatch r { Some(given) => host.random(given, mut raw), None => {} } }",
+            "n: Net, r: Random, ",
+            "provide.random(1)",
+        ),
+    ] {
+        beside_anchor(
+            "local/demo", "\(WIDE_NET), Clock, Random", "\(shared)\n@test\nfn anchor(\(held)t: Tasks) { let _ = t; let _ = over(None) }\n@test\nfn takes(t: Tasks) { let _ = t; let _ = \(made) }\n@test\nfn plain(t: Tasks) { let _ = t }\n",
+            ("takes", "plain"),
+        )
+    }
+}
+
+fn flip_input(mut b: bool) {
+    b = !b
+}
+
+// Changes one input that compiled functions read, or puts it back. False past the last input.
+fn turn_input(n: u64, mut c: check.Checked, mut flags: check.LoweringFlags) -> bool {
+    let one = check.digest_bytes(b"one")
+    let other = check.digest_bytes(b"other")
+    let Some(at) = c.chosen.store_check else {
+        fail("no check of a store")
+    }
+    let mut hook = at.hook
+    let mut verifier = at.verifier
+    match n {
+        0 => flip_input(mut flags.object),
+        1 => flip_input(mut flags.allow_hooks),
+        2 => flip_input(mut flags.launcher),
+        3 => flip_input(mut flags.unwind),
+        4 => flip_input(mut flags.network_run),
+        5 => flip_input(mut flags.tasks),
+        6 => flip_input(mut flags.mixed_dir),
+        7 => flip_input(mut flags.served_dir),
+        8 => flip_input(mut flags.task_clock),
+        9 => flip_input(mut flags.task_random),
+        10 => flip_input(mut flags.has_isolate),
+        11 => flip_input(mut flags.placed),
+        12 => flip_input(mut c.served.net),
+        13 => flip_input(mut c.served.streams),
+        14 => flip_input(mut c.served.dir),
+        15 => flip_input(mut c.served.exec),
+        16 => flip_input(mut c.served.clock),
+        17 => flip_input(mut c.served.random),
+        18 => flip_input(mut c.served.process),
+        19 => flip_input(mut c.served.scheduler),
+        20 => flip_input(mut c.served.sleep),
+        21 => flip_input(mut c.served.key_ops),
+        22 => flip_input(mut c.served.stdin),
+        23 => flip_input(mut c.served.terminal),
+        24 => flip_input(mut c.served.foreign),
+        25 => flip_input(mut c.served.mlkem),
+        26 => flip_input(mut c.served.compiler),
+        27 => flip_input(mut c.served.delivery),
+        28 => flip_input(mut c.served.store),
+        29 => flip_input(mut c.bindings.dir_views),
+        30 => flip_input(mut c.bindings.unit_pool),
+        31 => flip_input(mut c.program_box),
+        32 => flip_input(mut c.runner_launch),
+        33 => flip_input(mut c.test_entry),
+        34 => flip_input(mut c.seeded_test),
+        35 => flip_input(mut c.probed_test),
+        36 => flip_input(mut c.fault_runtime),
+        37 => flip_input(mut c.observe_laws),
+        38 => flip_input(mut c.prof_markers),
+        39 => flip_input(mut c.describe),
+        40 => flip_input(mut c.chosen.exec),
+        41 => flip_input(mut c.chosen.host_exec),
+        42 => flip_input(mut c.chosen.dir),
+        43 => {
+            flags.tag = if flags.tag == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        44 => {
+            flags.connections = if flags.connections == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        45 => {
+            flags.state = if flags.state == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        46 => {
+            flags.static_shift = if flags.static_shift == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        47 => {
+            c.task_offset = if c.task_offset == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        48 => {
+            c.chosen.outputs = if c.chosen.outputs == 0 {
+                1
+            } else {
+                0
+            }
+        }
+        49 => {
+            c.approval = if c.approval == one {
+                other
+            } else {
+                one
+            }
+        }
+        50 => {
+            flags.clock_root = if flags.clock_root == Some(0) {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        51 => {
+            flags.extra = if flags.extra == Some(one) {
+                Some(other)
+            } else {
+                Some(one)
+            }
+        }
+        52 => {
+            c.root_limit = if c.root_limit == None {
+                Some(4096)
+            } else {
+                None
+            }
+        }
+        53 => {
+            c.exec_helper = if c.exec_helper == None {
+                Some(b"\x01")
+            } else {
+                None
+            }
+        }
+        54 => {
+            c.entry = if c.entry == Some(0) {
+                Some(1)
+            } else {
+                Some(0)
+            }
+        }
+        55 => {
+            c.bindings.foreign_modes = if c.bindings.foreign_modes == b"\x01" {
+                b"\x02"
+            } else {
+                b"\x01"
+            }
+        }
+        56 => {
+            c.test_indexes = if option.is_some(c.test_indexes) {
+                None
+            } else {
+                Some(("", [("", "", b"")]))
+            }
+        }
+        57 => {
+            hook = 1 - hook
+        }
+        58 => {
+            verifier = 1 - verifier
+        }
+        59 => flip_input(mut c.recording),
+        _ => return false,
+    }
+    c.chosen.store_check = Some(check.StoreCheck(db: 0, hook: hook, verifier: verifier))
+    true
+}
+
+// Programs differ in several of these at once, so running their code cannot show that each counts.
+@test
+fn each_input_of_compiled_code_and_each_two_of_them_change_its_key() {
+    let mut m = read_single(
+        "pub fn main() -> Result[(), Exit] { Ok(()) }\nfn beside(x: u64) -> u64 { x }\n",
+    )
+    let Ok(mut c) = check.check(mut m) else {
+        fail("the program was refused")
+    }
+    c.approval = check.digest_bytes(b"one")
+    c.entry = Some(0)
+    c.test_dispatch = [(0, 0)]
+    c.chosen.store_check = Some(check.StoreCheck(db: 0, hook: 0, verifier: 0))
+    c.bindings.foreign_modes = b"\x01"
+    let mut flags = check.LoweringFlags(
+        object: false,
+        tag: 0,
+        allow_hooks: false,
+        launcher: false,
+        unwind: false,
+        connections: 0,
+        network_run: false,
+        tasks: false,
+        mixed_dir: false,
+        served_dir: false,
+        task_clock: false,
+        task_random: false,
+        has_isolate: false,
+        placed: false,
+        state: 0,
+        static_shift: 0,
+        clock_root: Some(0),
+        extra: Some(check.digest_bytes(b"one")),
+    )
+    let mut idx = check.lowering_index(m, c, [], true, false)
+    let first = check.lowering_base(m, c, mut idx, clone(flags))
+    let mut seen: Map[Inline[u32, 8], String] = map.new()
+    map.insert(mut seen, first, "none")
+    let mut i = 0u64
+    while turn_input(i, mut c, mut flags) {
+        for j in 0u64 .. i + 1 {
+            // The last round leaves only input `i` changed.
+            if j < i {
+                let _ = turn_input(j, mut c, mut flags)
+            }
+            let key = check.lowering_base(m, c, mut idx, clone(flags))
+            if let Some(same) = map.get(seen, key) {
+                fail("inputs \(i) and \(j) give the key of \(same)")
+            }
+            map.insert(mut seen, key, "\(i) and \(j)")
+            if j < i {
+                let _ = turn_input(j, mut c, mut flags)
+            }
+        }
+        let _ = turn_input(i, mut c, mut flags)
+        assert(check.lowering_base(m, c, mut idx, clone(flags)) == first)
+        i += 1
+    }
+}
+
 @test
 fn code_of_tests_that_did_not_run_is_still_there_when_they_run_again() {
     let body =
@@ -317,10 +620,10 @@ fn code_of_tests_that_did_not_run_is_still_there_when_they_run_again() {
         "local/selections",
         "", "fn left(n: u64) -> u64 {\n\(body)}\nfn right(n: u64) -> u64 {\n\(body)}\n@test\nfn one() { assert(left(5) > 0) }\n@test\nfn two() { assert(right(5) > 0) }\n",
     )
-    let one = selection_run(input, [ONE], false, [])
-    let again = selection_run(input, [ONE], false, one.saved)
-    let between = selection_run(input, [TWO], false, one.saved)
-    let back = selection_run(input, [ONE], false, between.saved)
+    let one = selection_run(input, [ONE], Nothing, [])
+    let again = selection_run(input, [ONE], Nothing, one.saved)
+    let between = selection_run(input, [TWO], Nothing, one.saved)
+    let back = selection_run(input, [ONE], Nothing, between.saved)
     assert(again.reused > between.reused)
     assert(back.reused == again.reused)
 }
@@ -341,19 +644,19 @@ fn edited_pair(left: String, right: String, both: String) -> check.MemberInput {
 // Each step's image is compared with a clean build's.
 @test
 fn code_of_a_function_edited_while_no_image_held_it_is_never_run() {
-    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], false, [])
-    let second = selection_run(edited_pair("2", "2", "1"), [ONE, TWO], false, first.saved)
+    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], Nothing, [])
+    let second = selection_run(edited_pair("2", "2", "1"), [ONE, TWO], Nothing, first.saved)
     // `right` goes back to what it was while only `one` runs.
-    let third = narrowed_run(edited_pair("3", "1", "1"), [ONE, TWO], [ONE], false, second.saved)
-    let _ = selection_run(edited_pair("3", "1", "2"), [ONE, TWO], false, third.saved)
+    let third = narrowed_run(edited_pair("3", "1", "1"), [ONE, TWO], [ONE], Nothing, second.saved)
+    let _ = selection_run(edited_pair("3", "1", "2"), [ONE, TWO], Nothing, third.saved)
 }
 
 @test
 fn a_function_moved_while_no_image_held_it_reports_its_new_line() {
-    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], false, [])
+    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], Nothing, [])
     let lower = edited_pair("\n1", "1", "1")
-    let second = narrowed_run(lower, [ONE, TWO], [ONE], false, first.saved)
-    let _ = selection_run(lower, [ONE, TWO], false, second.saved)
+    let second = narrowed_run(lower, [ONE, TWO], [ONE], Nothing, first.saved)
+    let _ = selection_run(lower, [ONE, TWO], Nothing, second.saved)
 }
 
 fn three_tests(least: String) -> check.MemberInput {
@@ -367,9 +670,9 @@ fn three_tests(least: String) -> check.MemberInput {
 @test
 fn code_of_a_test_edited_while_it_was_not_selected_is_never_run() {
     let other = "local/selections@1/laws/three"
-    let first = selection_run(three_tests("2"), [ONE, TWO], false, [])
-    let second = selection_run(three_tests("1"), [ONE, other], false, first.saved)
-    let _ = selection_run(three_tests("1"), [ONE, TWO], false, second.saved)
+    let first = selection_run(three_tests("2"), [ONE, TWO], Nothing, [])
+    let second = selection_run(three_tests("1"), [ONE, other], Nothing, first.saved)
+    let _ = selection_run(three_tests("1"), [ONE, TWO], Nothing, second.saved)
 }
 
 // The proofs that `hirsel check` of `text` saves, starting from `saved`.
@@ -471,12 +774,12 @@ fn an_image_is_the_same_whether_or_not_its_plan_starts_from_a_saved_one() {
         let bodies = "\(wide_functions(left))\(wide_functions(["d", "e", "f"]))"
         let tests = "\(wide_test("one", tasks, left))\(wide_test("two", tasks, right))"
         let input = selection_input("local/selections", grants, "\(bodies)\(tests)")
-        let one = selection_run(input, [ONE], false, [])
-        let two = selection_run(input, [TWO], false, one.saved)
+        let one = selection_run(input, [ONE], Nothing, [])
+        let two = selection_run(input, [TWO], Nothing, one.saved)
         // What both reach has one body, whichever test it was compiled for.
         assert(two.reused > 0)
-        let _ = selection_run(input, [ONE, TWO], false, two.saved)
-        let _ = selection_run(input, [ONE], false, two.saved)
+        let _ = selection_run(input, [ONE, TWO], Nothing, two.saved)
+        let _ = selection_run(input, [ONE], Nothing, two.saved)
     }
 }
 
@@ -774,13 +1077,13 @@ fn images_that_take_turns_lower_only_what_changed_since_their_own_last_turn() {
     let rest = "\(tail)\(wide_functions(["a", "b", "c"]))\(test)"
     let before = selection_input("local/selections", "", "\(head)\(rest)")
     let after = selection_input("local/selections", "", "\(head) + 1\(rest)")
-    let plain = selection_run(before, [ONE], false, [])
-    let host = selection_run(before, [ONE], true, plain.saved)
-    let idle = selection_run(before, [ONE], false, host.saved)
+    let plain = selection_run(before, [ONE], Nothing, [])
+    let host = selection_run(before, [ONE], HostPrograms, plain.saved)
+    let idle = selection_run(before, [ONE], Nothing, host.saved)
     assert(idle.reused > 4)
-    let host_after = selection_run(after, [ONE], true, idle.saved)
+    let host_after = selection_run(after, [ONE], HostPrograms, idle.saved)
     assert(host_after.lowered == idle.lowered + 1)
-    let plain_after = selection_run(after, [ONE], false, host_after.saved)
+    let plain_after = selection_run(after, [ONE], Nothing, host_after.saved)
     assert(plain_after.lowered == idle.lowered + 1)
 }
 
@@ -791,8 +1094,8 @@ fn losing_what_one_image_left_costs_only_that_image() {
     let calls: List[String] = ["shared", "a", "b", "c"]
     let laws = "\(wide_functions(calls))\(wide_test("one", false, calls))"
     let input = selection_input("local/selections", "", laws)
-    let plain = selection_run(input, [ONE], false, [])
-    let host = selection_run(input, [ONE], true, plain.saved)
+    let plain = selection_run(input, [ONE], Nothing, [])
+    let host = selection_run(input, [ONE], HostPrograms, plain.saved)
     let codec: std.codec.Codec[(native.Members, List[native.SavedBase])] = std.codec.of()
     let (take members, take bases) = result.unwrap(std.codec.decode(codec, host.saved))
     assert(list.len(bases) == 2)
@@ -807,9 +1110,9 @@ fn losing_what_one_image_left_costs_only_that_image() {
     }
     let mut saved: Bytes = []
     assert(result.is_ok(std.codec.encode(codec, mut saved, (take members, take left))))
-    let host_again = selection_run(input, [ONE], true, saved)
-    let plain_again = selection_run(input, [ONE], false, host_again.saved)
-    let whole = selection_run(input, [ONE], false, plain_again.saved)
+    let host_again = selection_run(input, [ONE], HostPrograms, saved)
+    let plain_again = selection_run(input, [ONE], Nothing, host_again.saved)
+    let whole = selection_run(input, [ONE], Nothing, plain_again.saved)
     assert(host_again.lowered < plain_again.lowered)
     assert(plain_again.reused == 0)
     assert(whole.reused > 4 && whole.lowered == host_again.lowered)
