@@ -904,7 +904,8 @@ objects it lacks.
    parameter types in declaration order. Each `main` parameter is a 64-bit word in
    CoreIR and has exactly one grant binding at its ordinal. The binding's kind must
    match the parameter type. For `Foreign[D]` the binding must also name the same
-   interface definition identity D. A mismatch is `Binding`. For `Replay`: the signature is
+   interface definition identity D. The interface of each listed foreign function is one a
+   `Foreign` binding names. A mismatch is `Binding`. For `Replay`: the signature is
    exactly `fn() -> runner.ReplayEntry[G, H]` for the toolchain's `runner@1` (no parameter,
    no `waits`), the export has no grant binding, and a recipe with a foreign leaf has no
    `Replay` export (FFI-8). For `Publish`: the member is `pub`, not `waits`, takes no
