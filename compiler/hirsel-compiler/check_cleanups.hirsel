@@ -1,0 +1,158 @@
+/// A `let _ = call` outside tests and finalizers that drops the host error of a waiting call.
+pub type DiscardedCleanup {
+    span: source.lex.Span,
+    operation: String,
+}
+
+pub fn discarded_cleanup_message(operation: String) -> String {
+    ir.cat3(
+        "`let _` drops the host error of `",
+        operation,
+        "`, so a failed cleanup leaves no trace; handle or report it",
+    )
+}
+
+fn host_error(m: source.syntax.Module, tys: List[types.TypeRow], t: u32) -> bool {
+    let at: u64 = int.widen(t)
+    if at < types.FIRST_COMPOSITE || at >= list.len(tys) {
+        return false
+    }
+    let s = match tys[at] {
+        SumOf(s) => s,
+        _ => return false,
+    }
+    let sum = view m.sums[int.widen(s)]
+    if m.units[int.widen(sum.unit)].package != CORE_PACKAGE {
+        return false
+    }
+    let name = token_text(m, sum.name)
+    name == "IoError" || name == "WriteError"
+}
+
+fn waiting_call(
+    m: source.syntax.Module,
+    kind: List[u8],
+    target: List[u32],
+    call: u64,
+    callee: u64,
+) -> bool {
+    if kind[call] == HOST_CALL {
+        return true
+    }
+    let called = if kind[call] == FUNCTION {
+        target[call]
+    } else if callee < list.len(kind) && kind[callee] == FUNCTION {
+        target[callee]
+    } else {
+        return false
+    }
+    let t: u64 = int.widen(called)
+    t < list.len(m.functions) && m.functions[t].waits
+}
+
+// The function whose body holds byte `at`. Finalizer, clone and constant bodies have none.
+fn function_holding(m: source.syntax.Module, at: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(m.functions) {
+        let body = m.functions[i].body
+        if body.index == source.syntax.NO_BODY {
+            continue
+        }
+        let sp = source.syntax.expr_span(m, body)
+        let start: u64 = int.widen(sp.start)
+        if at >= start && at < start + int.widen(sp.len) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// The discarded cleanups in the non-generic functions of `m`, each with its function, where it
+// begins after the start of that body, its length and the operation.
+fn cleanup_places(
+    m: source.syntax.Module,
+    kind: List[u8],
+    target: List[u32],
+    found: List[u32],
+    tys: List[types.TypeRow],
+) -> List[(u32, u32, u32, String)] {
+    let mut out: List[(u32, u32, u32, String)] = ir.empty_list()
+    for s in 0u64 .. list.len(m.stmts) {
+        let Let(name: n, value: v, ..) = m.stmts[s] else {
+            continue
+        }
+        let t = source.lex.span_of(source.syntax.token(m, n))
+        if t.len != 1 || m.source[int.widen(t.start)] != b'_' {
+            continue
+        }
+        let Call(callee: callee, ..) = source.syntax.expr(m, v) else {
+            continue
+        }
+        let at: u64 = int.widen(v.index)
+        if at >= list.len(found) || at >= list.len(kind) {
+            continue
+        }
+        if !waiting_call(m, kind, target, at, int.widen(callee.index)) {
+            continue
+        }
+        let Some((_, err)) = types.result_parts(tys, found[at]) else {
+            continue
+        }
+        if !host_error(m, tys, err) {
+            continue
+        }
+        let span = source.syntax.expr_span(m, v)
+        let Some(i) = function_holding(m, int.widen(span.start)) else {
+            continue
+        }
+        let f = view m.functions[i]
+        if f.test || f.generics.len > 0 {
+            continue
+        }
+        let cs = source.syntax.expr_span(m, callee)
+        let start: u64 = int.widen(cs.start)
+        let name = match ir
+            .from_utf8(ir.dup(ir.slice_list(m.source, start, start + int.widen(cs.len)))) {
+            Ok(take text) => take text,
+            Error(_) => continue,
+        }
+        let from = source.syntax.expr_span(m, f.body).start
+        ir.push(mut out, (ir.narrow(i), span.start - from, span.len, take name))
+    }
+    take out
+}
+
+/// Each discarded cleanup in the non-generic functions of `package`, or of every package.
+pub fn discarded_cleanups(
+    m: source.syntax.Module,
+    chk: Checked,
+    package: Option[u32],
+) -> List[DiscardedCleanup] {
+    let mut places = cleanup_places(m, chk.kind, chk.target, chk.types, chk.tys)
+    for (i, at, len, operation) in view chk.unread.advice {
+        ir.push(mut places, (i, at, len, ir.dup(operation)))
+    }
+    let mut out: List[DiscardedCleanup] = ir.empty_list()
+    for (i, at, len, operation) in view places {
+        let f = view m.functions[int.widen(i)]
+        if let Some(want) = package && m.units[int.widen(f.unit)].package != want {
+            continue
+        }
+        let start = source.syntax.expr_span(m, f.body).start + at
+        ir.push(
+            mut out,
+            DiscardedCleanup(
+                span: source.lex.Span(start: start, len: len),
+                operation: ir.dup(operation),
+            ),
+        )
+    }
+    if !list.is_empty(chk.unread.advice) {
+        list.sort_stable(
+            mut out,
+            scoped fn(a: DiscardedCleanup, b: DiscardedCleanup) -> Order {
+                order.compare(a.span.start, b.span.start)
+            },
+        )
+    }
+    take out
+}

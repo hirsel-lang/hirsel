@@ -2,20 +2,37 @@
 // the proofs. A declared function is its place in the program and a generic copy its name, so a
 // table is read only beside a program that declares the same functions in the same order.
 type SavedFacts {
+    facts: AuthorityFacts,
+    head: FactsHead
+}
+
+type FactsHead {
     // Where the generic copies begin, and their names in order.
     declared: u64,
     copies: List[String],
-    facts: AuthorityFacts,
+    // What the check runs, or walks for a rule of its own, beside checking each body.
+    roots: List[bool],
+    // What a finalizer names. Whoever builds its record may come to run it.
+    dropped: List[bool],
+    // What was asked of the grants, besides what the frame binds.
+    guard: Digest,
+    // The most copies of one template that differ from the copy of it that led to them.
+    steps: u64,
     // The bytes and the number of the literals in the pool.
     encoded: u64,
-    literals: u64
+    literals: u64,
+    // The cleanups that function bodies discard: the function, where in its body, the length and
+    // the operation.
+    advice: List[(u32, u32, u32, String)]
 }
 
 const FACT_CLOCK: u64 = 1
 const FACT_FORWARDS: u64 = 2
 const FACT_STREAMS: u64 = 4
 const FACT_UNSUPPORTED: u64 = 8
-const FACT_SHAPE: u64 = 16
+const FACT_ROOT: u64 = 16
+const FACT_DROPPED: u64 = 32
+const FACT_SHAPE: u64 = 64
 
 fn no_facts() -> AuthorityFacts {
     AuthorityFacts(
@@ -26,14 +43,23 @@ fn no_facts() -> AuthorityFacts {
 }
 
 // The edges of `a` are in the order of their callers.
-fn pack_facts(a: AuthorityFacts, declared: u64, names: List[String], pool: (u64, u64)) -> Bytes {
+fn pack_facts(a: AuthorityFacts, head: FactsHead) -> Bytes {
     let n = list.len(a.bits)
     let mut buf: Bytes = ir.empty_list()
     put_var(mut buf, n)
-    put_var(mut buf, declared)
-    put_var(mut buf, pool.0)
-    put_var(mut buf, pool.1)
-    for i in declared .. n { par_put_bytes(mut buf, string.as_bytes(names[i])) }
+    put_var(mut buf, head.declared)
+    put_digest(mut buf, head.guard)
+    put_var(mut buf, head.steps)
+    put_var(mut buf, head.encoded)
+    put_var(mut buf, head.literals)
+    for name in view head.copies { par_put_bytes(mut buf, string.as_bytes(name)) }
+    put_var(mut buf, list.len(head.advice))
+    for (i, at, len, operation) in view head.advice {
+        put_var(mut buf, int.widen(i))
+        put_var(mut buf, int.widen(at))
+        put_var(mut buf, int.widen(len))
+        par_put_bytes(mut buf, string.as_bytes(operation))
+    }
     // Few masks are distinct, so an edge names its own by place.
     let mut masks: List[u32] = ir.empty_list()
     for (_, _, mask) in a.edges {
@@ -48,6 +74,8 @@ fn pack_facts(a: AuthorityFacts, declared: u64, names: List[String], pool: (u64,
         if a.clock[i] { flags = flags | FACT_CLOCK }
         if a.forwards[i] { flags = flags | FACT_FORWARDS }
         if a.streams[i] { flags = flags | FACT_STREAMS }
+        if head.roots[i] { flags = flags | FACT_ROOT }
+        if head.dropped[i] { flags = flags | FACT_DROPPED }
         if a.unsupported[i].0 != source.syntax.NO_TOKEN { flags = flags | FACT_UNSUPPORTED }
         put_var(mut buf, flags)
         put_var(mut buf, int.widen(a.bits[i]))
@@ -83,21 +111,35 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
     let mut ok = true
     let n = rd_count(buf, mut pos, mut ok)
     let declared = rd_var(buf, mut pos, mut ok)
+    let guard = rd_digest(buf, mut pos, mut ok)
+    let steps = rd_var(buf, mut pos, mut ok)
     let encoded = rd_var(buf, mut pos, mut ok)
     let literals = rd_var(buf, mut pos, mut ok)
     if !ok || declared > n { return None }
     let mut copies: List[String] = ir.empty_list()
     for _ in declared .. n { ir.push(mut copies, par_rd_str(buf, mut pos, mut ok)) }
+    let mut advice: List[(u32, u32, u32, String)] = ir.empty_list()
+    for _ in 0u64 .. rd_count(buf, mut pos, mut ok) {
+        let i = rd_var(buf, mut pos, mut ok)
+        let at = rd_var(buf, mut pos, mut ok)
+        let len = rd_var(buf, mut pos, mut ok)
+        if !ok || i >= declared || at > 0xffffffffu64 || len > 0xffffffffu64 { return None }
+        ir.push(mut advice, (ir.narrow(i), ir.narrow(at), ir.narrow(len), par_rd_str(buf, mut pos, mut ok)))
+    }
+    let mut roots: List[bool] = ir.empty_list()
+    let mut dropped: List[bool] = ir.empty_list()
     let masks = rd_rows(buf, mut pos, mut ok)
     let mut a = no_facts()
     for i in 0u64 .. n {
         let flags = rd_var(buf, mut pos, mut ok)
         let bits = rd_var(buf, mut pos, mut ok)
-        if !ok || flags >= FACT_SHAPE * 8 || bits > 0xffffffffu64 { return None }
+        if !ok || flags >= FACT_SHAPE * 16 || bits > 0xffffffffu64 { return None }
         ir.push(mut a.bits, ir.narrow(bits))
         ir.push(mut a.clock, flags & FACT_CLOCK != 0)
         ir.push(mut a.forwards, flags & FACT_FORWARDS != 0)
         ir.push(mut a.streams, flags & FACT_STREAMS != 0)
+        ir.push(mut roots, flags & FACT_ROOT != 0)
+        ir.push(mut dropped, flags & FACT_DROPPED != 0)
         ir.push(mut a.unsupported, (if flags & FACT_UNSUPPORTED != 0 { 0 } else { source.syntax.NO_TOKEN }, types.NO_TYPE))
         ir.push(mut a.shape, int.truncate(flags / FACT_SHAPE))
         let from: u32 = ir.narrow(i)
@@ -120,7 +162,10 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
         }
     }
     if !ok || pos != list.len(buf) { return None }
-    Some(SavedFacts(declared: declared, copies: take copies, facts: take a, encoded: encoded, literals: literals))
+    Some(SavedFacts(facts: take a, head: FactsHead(
+        declared: declared, copies: take copies, roots: take roots, dropped: take dropped, guard: guard, steps: steps,
+        encoded: encoded, literals: literals, advice: take advice,
+    )))
 }
 
 // Puts what a short check learned in place of what `saved` says of the same functions. `fresh`
@@ -128,8 +173,10 @@ fn unpack_facts(buf: Bytes) -> Option[SavedFacts] {
 // its names. A copy it made anew goes behind those that are saved. None when a body that was read
 // names a copy that is neither.
 fn merge_facts(take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], names: List[String]) -> Option[SavedFacts] {
-    let SavedFacts(declared: declared, copies: take known, facts: take old, encoded: encoded, literals: literals) = take saved
-    let mut copies = take known
+    let SavedFacts(facts: take old, head: take kept) = take saved
+    let mut head = take kept
+    let declared = head.declared
+    let mut copies = replace(mut head.copies, ir.empty_list())
     let mut places: Map[String, u64] = map.new()
     for k in 0u64 .. list.len(copies) { ir.map_insert(mut places, ir.dup(copies[k]), declared + k) }
     let mut to: List[u64] = ir.empty_list()
@@ -138,6 +185,7 @@ fn merge_facts(take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], 
         match ir.map_get(places, names[i]) {
             Some(at) => ir.push(mut to, at),
             None if read[i] => {
+                ir.map_insert(mut places, ir.dup(names[i]), declared + list.len(copies))
                 ir.push(mut to, declared + list.len(copies))
                 ir.push(mut copies, ir.dup(names[i]))
             }
@@ -147,7 +195,12 @@ fn merge_facts(take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], 
     let n = declared + list.len(copies)
     let mut from: List[u64] = ir.empty_list()
     ir.fill(mut from, n, NO_PLACE)
-    for i in 0u64 .. list.len(read) { if read[i] { from[to[i]] = i } }
+    for i in 0u64 .. list.len(read) {
+        if !read[i] { continue }
+        // Two copies of one name.
+        if from[to[i]] != NO_PLACE { return None }
+        from[to[i]] = i
+    }
     let mut a = no_facts()
     let mut whole = true
     let starts = edge_starts(fresh, list.len(read))
@@ -182,7 +235,9 @@ fn merge_facts(take saved: SavedFacts, fresh: AuthorityFacts, read: List[bool], 
         }
     }
     if !whole { return None }
-    Some(SavedFacts(declared: declared, copies: take copies, facts: take a, encoded: encoded, literals: literals))
+    while list.len(head.roots) < n { ir.push(mut head.roots, false); ir.push(mut head.dropped, false) }
+    head.copies = take copies
+    Some(SavedFacts(facts: take a, head: take head))
 }
 
 const NO_PLACE: u64 = 0xffffffffffffffff
@@ -199,4 +254,134 @@ fn edge_starts(a: AuthorityFacts, n: u64) -> List[(u64, u64, u64)] {
     }
     ir.push(mut out, at)
     out
+}
+
+// The bytes of `facts` for a later check. None are saved when two copies share a name.
+fn saved_facts(
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, scope: AuthorityScope, facts: AuthorityFacts, names: List[String],
+) -> Bytes {
+    let declared = c.generic.functions
+    let mut seen: Map[String, bool] = map.new()
+    let mut copies: List[String] = ir.empty_list()
+    for i in declared .. list.len(m.functions) {
+        if ir.map_get(seen, names[i]) != None { return ir.empty_list() }
+        ir.map_insert(mut seen, ir.dup(names[i]), true)
+        ir.push(mut copies, ir.dup(names[i]))
+    }
+    pack_facts(facts, FactsHead(
+        declared: declared, copies: take copies, roots: walked_apart(m, c), dropped: dropped_apart(m, c),
+        guard: facts_guard(entry, scope), steps: copy_steps(c.generic.instances), encoded: list.len(c.statics) + c.unread.encoded,
+        literals: c.static_count + c.unread.count, advice: cleanup_places(m, c.kind, c.target, c.types, c.tys),
+    ))
+}
+
+fn facts_guard(entry: MemberEntry, scope: AuthorityScope) -> Digest {
+    let mut buf: Bytes = ir.empty_list()
+    put_bool(mut buf, entry.library)
+    put_bool(mut buf, scope.is_test)
+    put_u32(mut buf, scope.owner)
+    put_bool(mut buf, scope.unit_source)
+    for row in view entry.ceilings {
+        put_u32(mut buf, row.target)
+        put_u32(mut buf, row.allowed)
+    }
+    digest_bytes(buf)
+}
+
+// The functions that constants, private kernels, validation hooks and bounded fields run or walk.
+// What such a function reaches bears on more than its own check.
+fn walked_apart(m: source.syntax.Module, c: Ctx) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    for i in 0u64 .. list.len(m.functions) {
+        let f = view m.functions[i]
+        ir.push(mut out, f.private_kernel && !signature_only(f))
+    }
+    for rec in m.records {
+        if rec.validate == source.syntax.NO_TOKEN { continue }
+        if let Some(hook) = function_in(m, rec.unit, rec.validate) { out[int.widen(hook)] = true }
+    }
+    let mut dropped: List[bool] = ir.empty_list()
+    ir.fill(mut dropped, list.len(m.records), false)
+    for def in m.constants {
+        if def.value.index != source.syntax.NO_BODY { mark_run(m, c, def.value, mut out, mut dropped) }
+    }
+    if map.len(c.ranges) > 0 {
+        for i in 0u64 .. list.len(m.functions) {
+            let f = view m.functions[i]
+            if signature_only(f) || f.generics.len > 0 && !f.codec_value { continue }
+            out[i] = out[i] || builds_bounded(m, c, f.body)
+        }
+    }
+    take out
+}
+
+// Marks the functions that `body` names, also through the finalizers of the records it builds.
+fn mark_run(
+    m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId, mut out: List[bool], mut dropped: List[bool],
+) {
+    let nodes = written_nodes(m, body)
+    for e in nodes.exprs {
+        let at: u64 = int.widen(e)
+        if c.kind[at] == FUNCTION || c.kind[at] == FUNCTION_VALUE {
+            let i: u64 = int.widen(c.target[at])
+            if i < list.len(out) { out[i] = true }
+            if let Some(glue) = data_decoder(m) && data_operation(m, i, "decode") { out[glue] = true }
+        } else if c.kind[at] == RECORD && !dropped[int.widen(c.target[at])] {
+            let r: u64 = int.widen(c.target[at])
+            dropped[r] = true
+            if let Some(dropper) = m.records[r].finalizer { mark_run(m, c, dropper.body, mut out, mut dropped) }
+        }
+        if let Some(plan) = map.get(c.formats, e) {
+            for helper in format_helpers(plan) { out[int.widen(helper)] = true }
+        }
+    }
+}
+
+fn dropped_apart(m: source.syntax.Module, c: Ctx) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    ir.fill(mut out, list.len(m.functions), false)
+    let mut dropped: List[bool] = ir.empty_list()
+    ir.fill(mut dropped, list.len(m.records), false)
+    for r in 0u64 .. list.len(m.records) {
+        // The finalizer of a template is checked in its copies alone.
+        if m.records[r].generics.len > 0 || dropped[r] { continue }
+        dropped[r] = true
+        if let Some(dropper) = m.records[r].finalizer { mark_run(m, c, dropper.body, mut out, mut dropped) }
+    }
+    take out
+}
+
+// Whether `body` hands a field with a bound a value that only running it can tell.
+fn builds_bounded(m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId) -> bool {
+    for e in written_nodes(m, body).exprs {
+        let at: u64 = int.widen(e)
+        if c.kind[at] != RECORD { continue }
+        let fields = m.records[int.widen(c.target[at])].fields
+        for k in low(fields) .. high(fields) {
+            if ir.map_contains(c.ranges, k) { return true }
+        }
+    }
+    false
+}
+
+// A copy that needs another copy of its own template, with other arguments, can go on without
+// end, and the check counts such steps along the first chain that led to each copy.
+fn copy_steps(g: Instances) -> u64 {
+    let mut counts: Map[(u8, u32), u64] = map.new()
+    let mut most = 0u64
+    for x in g.rows {
+        let mut at = x.parent
+        while at != NONE {
+            let p = g.rows[int.widen(at)]
+            if p.kind == x.kind && p.template == x.template {
+                let key = (x.kind, x.template)
+                let n = option.unwrap_or(ir.map_get(counts, key), 0) + 1
+                ir.map_insert(mut counts, key, n)
+                most = order.max(most, n)
+                break
+            }
+            at = p.parent
+        }
+    }
+    most
 }
