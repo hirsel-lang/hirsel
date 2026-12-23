@@ -1011,8 +1011,9 @@ length-prefixed. Births and operations are not. Bodies need a handle with
 no prefix. A template is u8 0, or u8 1 and a 32-byte hash as a field. It
 also ends an inspect answer and each row of a list answer. Denied requests
 return tag 4 unsent. When the stream breaks
-before the answer, reads return 5, opcodes 5 to 8 return 25 and the rest
-return 24.
+before the answer, opcodes 3 and 15 return 5, opcodes 5 to 8 return 25 and the
+rest return 24. Tags 24 and 25 mean that the outcome is in doubt. A stream that
+broke before the request was sent returns 5. Nothing sends a request again.
 
 The global ELF function `hirsel_core_resource_io` marks support for op 239.
 The compiler lends the operand words for the call. A nonzero handle, null
