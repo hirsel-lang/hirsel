@@ -1,124 +1,5 @@
 // PackageArchive, LockArchive and AppArchive wire codecs (module `pkg_archive_core`).
 
-pub fn verify_docs(
-    expected: Inline[u8, 32],
-    head_root: Inline[u8, 32],
-    payload: Bytes,
-) -> Result[(), String] {
-    if list.len(payload) > DOCS_LIMIT {
-        return Error(
-            "docs entry: docs entry exceeds \(DOCS_LIMIT) bytes (README.md and USAGE.md together)",
-        )
-    }
-    let computed = docs_digest(payload)
-    if !std.digest.digest_eq(computed, expected) {
-        return Error(
-            "docs entry: docs entry hashes to sha256:\(hex_of(computed)), but its digest is sha256:\(hex_of(expected))",
-        )
-    }
-    if list.len(payload) < 32 {
-        return Error("docs entry: malformed docs entry: shorter than its root")
-    }
-    let mut at = 0u64
-    let doc_root = read_digest(payload, mut at)?
-    let mut any_doc = false
-    for _ in 0u64 .. 2 {
-        if at >= list.len(payload) {
-            return Error("docs entry: malformed docs entry: missing document tag")
-        }
-        let tag = payload[at]
-        at += 1
-        if tag == 0 {
-            continue
-        }
-        if tag != 1 {
-            return Error("docs entry: malformed docs entry: bad document tag")
-        }
-        any_doc = true
-        let dlen = read_uleb(payload, mut at, DOCS_LIMIT)?
-        if dlen > list.len(payload) - at {
-            return Error("docs entry: malformed docs entry: truncated document")
-        }
-        let slice = clone(list.slice(payload, at, at + dlen))
-        at += dlen
-        let Ok(_) = string.from_utf8(take slice) else {
-            return Error("docs entry: document is not UTF-8")
-        }
-    }
-    if at != list.len(payload) {
-        return Error("docs entry: malformed docs entry: trailing bytes at \(at)")
-    }
-    if !any_doc {
-        return Error("docs entry: docs entry holds neither README.md nor USAGE.md")
-    }
-    if !std.digest.digest_eq(doc_root, head_root) {
-        return Error(
-            "docs entry: docs entry documents \(root_display(doc_root)), not \(root_display(head_root))",
-        )
-    }
-    Ok(())
-}
-
-fn check_library_closure(
-    head: Inline[u8, 32],
-    entries: List[(Inline[u8, 32], DecodedContent)],
-    by_hex: Map[String, u64],
-) -> Result[(), String] {
-    let head_hex = hex_of(head)
-    let Some(head_idx) = option.copied(map.get(by_hex, head_hex)) else {
-        return Error("missing root \(root_display(head))")
-    }
-    let n = list.len(entries)
-    let mut state: List[u8] = list.with_capacity(n)
-    for _ in 0u64 .. n {
-        list.push(mut state, 0u8)
-    }
-    let mut stack_idx: List[u64] = [head_idx]
-    let mut stack_edge: List[u64] = [0u64]
-    state[head_idx] = 1u8
-    while !list.is_empty(stack_idx) {
-        let top = list.len(stack_idx) - 1
-        let idx = stack_idx[top]
-        let edge_i = stack_edge[top]
-        let binder = view entries[idx].1
-        if edge_i >= list.len(binder.bindings) {
-            state[idx] = 2u8
-            let _ = list.pop(mut stack_idx)
-            let _ = list.pop(mut stack_edge)
-            continue
-        }
-        stack_edge[top] = edge_i + 1
-        let binding = view binder.bindings[edge_i]
-        let Some(child_root) = binding.root else {
-            continue
-        }
-        let child_hex = hex_of(child_root)
-        let Some(child_idx) = option.copied(map.get(by_hex, child_hex)) else {
-            return Error(
-                "closure lacks \(root_display(child_root)), which \(binder.id) binds as \(binding.id)",
-            )
-        }
-        let child = view entries[child_idx].1
-        if child.id != binding.id {
-            return Error("\(binding.id): \(root_display(child_root)) is \(child.id)")
-        }
-        if state[child_idx] == 1u8 {
-            return Error("dependency cycle involving \(binding.id)")
-        }
-        if state[child_idx] == 0u8 {
-            state[child_idx] = 1u8
-            list.push(mut stack_idx, child_idx)
-            list.push(mut stack_edge, 0u64)
-        }
-    }
-    for i in 0u64 .. n {
-        if state[i] == 0u8 {
-            return Error("closure holds \(root_display(entries[i].0)), which nothing in it binds")
-        }
-    }
-    Ok(())
-}
-
 pub fn encode_library_archive(
     head_root: Inline[u8, 32],
     entries: List[(Inline[u8, 32], Bytes)],
@@ -212,104 +93,49 @@ fn verify_archive(
     installed: bool,
     release: Option[String],
 ) -> Result[DecodedPackageArchive, String] {
-    let eff_bytes = if byte_limit < ARCHIVE_LIMIT {
-        byte_limit
-    } else {
-        ARCHIVE_LIMIT
-    }
-    let eff_pkgs = if package_limit < PACKAGE_LIMIT {
-        package_limit
-    } else {
-        PACKAGE_LIMIT
-    }
-    if list.len(raw) > eff_bytes {
-        return Error("over the limit of \(eff_bytes) bytes")
-    }
-    if list.len(raw) < 42 {
-        return Error("truncated at 0")
-    }
-    if list.slice(raw, 0, 8) != b"HIRSCLOS" {
-        return Error("Unsupported(closure bundle magic)")
-    }
-    if raw[8] != HPKG_VERSION {
-        return Error("Unsupported(closure bundle version)")
-    }
-    let mut at = 9u64
-    let head_kind = raw[at]
-    at += 1
-    if head_kind != KIND_LIBRARY {
-        return Error("Unsupported(closure kind \(head_kind))")
-    }
-    let head = read_digest(raw, mut at)?
-    let count = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
-    if count == 0 {
-        return Error("no packages")
-    }
-    if count > eff_pkgs + 1 {
-        return Error("over the limit of \(eff_pkgs) packages")
-    }
-    let mut has_prev = false
-    let mut prev_kind = 0u8
-    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
-    let mut documents: Option[Bytes] = None
-    let mut total_inflated = 0u64
+    let head = source.bundle.named_root(source.bundle.LIBRARY, raw) ?=> |why| clone(why.message)
+    let limits = source.library.Limits(
+        archive: byte_limit,
+        expanded: byte_limit,
+        packages: package_limit,
+        work: source.library.LIMITS.work,
+    )
+    let closure = source.library.verify_bundle(
+        head,
+        raw,
+        source.library.rules(release, installed),
+        limits,
+    )
+        ?=> |why| reason(why, release)
+    let source.library.Closure(entries: take libraries, ..) = take closure
     let mut entries: List[(Inline[u8, 32], DecodedContent)] = list.new()
-    let mut by_hex: Map[String, u64] = map.new()
-    for index in 0u64 .. count {
-        if at >= list.len(raw) {
-            return Error("truncated at \(at)")
-        }
-        let kind = raw[at]
-        at += 1
-        if kind != KIND_LIBRARY && kind != KIND_DOCS {
-            return Error("Unsupported(closure kind \(kind))")
-        }
-        let digest = read_digest(raw, mut at)?
-        if has_prev && !key_lt(prev_kind, prev_digest, kind, digest) {
-            return Error("closure entries out of order")
-        }
-        has_prev = true
-        prev_kind = kind
-        prev_digest = digest
-        let payload_len = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
-        if payload_len > list.len(raw) - at {
-            return Error("truncated at \(at)")
-        }
-        let payload = list.slice(raw, at, at + payload_len)
-        at += payload_len
-        if kind == KIND_DOCS {
-            if option.is_some(documents) {
-                return Error("more than one docs entry")
-            }
-            documents = Some(clone(payload))
-            verify_docs(digest, head, clone(payload))?
-            continue
-        }
-        if list.len(entries) == eff_pkgs {
-            return Error("over the limit of \(eff_pkgs) packages")
-        }
-        let encoded = match decode_zstd_single_frame(
-            clone(payload),
-            mut total_inflated,
-            eff_bytes,
-        ) {
-            Ok(take data) => take data,
-            Error(take why) => return Error("bad compressed entry \(index): \(why)"),
-        }
-        let content = decode_entry(
-            encoded,
-            digest,
-            installed && std.digest.digest_eq(digest, head),
-            release,
-        )?
-        map.insert(mut by_hex, hex_of(digest), list.len(entries))
-        list.push(mut entries, (digest, take content))
+    for take lib in take libraries {
+        let source.library.Library(root: root, encoded: take encoded, content: content) = take lib
+        list.push(mut entries, (root_of(root), decoded(content, take encoded)))
     }
-    if at != list.len(raw) {
-        return Error("trailing bytes at \(at)")
+    Ok(DecodedPackageArchive(
+        docs: documents(head, raw)?,
+        head: root_of(head),
+        entries: take entries,
+    ))
+}
+
+// The documents of an archive that is already verified.
+fn documents(head: Bytes, raw: Bytes) -> Result[Option[Bytes], String] {
+    let mut cursor = source.bundle.open(
+        source.bundle.LIBRARY,
+        head,
+        [source.bundle.LIBRARY, source.bundle.DOCS],
+        ARCHIVE_LIMIT,
+        raw,
+    )
+        ?=> |why| clone(why.message)
+    while let Some(entry) = source.bundle.next(mut cursor) ?=> |why| clone(why.message) {
+        if entry.kind == source.bundle.DOCS {
+            return Ok(Some(clone(entry.payload)))
+        }
     }
-    check_library_closure(head, entries, by_hex)?
-    Ok(DecodedPackageArchive(docs: take documents, head: head, entries: take entries))
+    Ok(None)
 }
 
 pub fn encode_lock_archive(
@@ -382,87 +208,39 @@ pub fn decode_lock_archive(
     raw: Bytes,
     release: Option[String],
 ) -> Result[DecodedLockArchive, String] {
-    if list.len(raw) > ARCHIVE_LIMIT {
-        return Error("over the limit of \(ARCHIVE_LIMIT) bytes")
-    }
-    if list.len(raw) < 42 {
-        return Error("truncated at 0")
-    }
-    if list.slice(raw, 0, 8) != b"HIRSCLOS" {
-        return Error("Unsupported(closure bundle magic)")
-    }
-    if raw[8] != HPKG_VERSION {
-        return Error("Unsupported(closure bundle version)")
-    }
-    let mut at = 9u64
-    let head_kind = raw[at]
-    at += 1
-    if head_kind != KIND_LOCK {
-        return Error("Unsupported(closure kind \(head_kind))")
-    }
-    let head_digest = read_digest(raw, mut at)?
-    let count = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
-    if count == 0 {
-        return Error("no entries")
-    }
-    if count - 1 > PACKAGE_LIMIT {
+    let head = source.bundle.named_root(source.bundle.LOCK, raw) ?=> |why| clone(why.message)
+    let mut cursor = source.bundle.open(
+        source.bundle.LOCK,
+        head,
+        [source.bundle.LIBRARY, source.bundle.LOCK],
+        ARCHIVE_LIMIT,
+        raw,
+    )
+        ?=> |why| clone(why.message)
+    if source.bundle.entries(cursor) - 1 > PACKAGE_LIMIT {
         return Error("over the limit of \(PACKAGE_LIMIT) packages")
     }
-    let mut has_prev = false
-    let mut prev_kind = 0u8
-    let mut prev_digest: Inline[u8, 32] = [0u8; 32]
-    let mut total_inflated = 0u64
+    let mut total = 0u64
     let mut entries: List[(Inline[u8, 32], DecodedContent)] = list.new()
     let mut by_hex: Map[String, u64] = map.new()
-    let mut lock_opt: Option[Bytes] = None
-    for index in 0u64 .. count {
-        if at >= list.len(raw) {
-            return Error("truncated at \(at)")
+    let mut lock_bytes: Bytes = []
+    while let Some(entry) = source.bundle.next(mut cursor) ?=> |why| clone(why.message) {
+        if list.len(entry.payload) != entry.len {
+            return Error("truncated at \(list.len(raw))")
         }
-        let kind = raw[at]
-        at += 1
-        if kind != KIND_LIBRARY && kind != KIND_LOCK {
-            return Error("Unsupported(closure kind \(kind))")
-        }
-        let digest = read_digest(raw, mut at)?
-        if has_prev && !key_lt(prev_kind, prev_digest, kind, digest) {
-            return Error("closure entries out of order")
-        }
-        has_prev = true
-        prev_kind = kind
-        prev_digest = digest
-        let payload_len = read_uleb(raw, mut at, ARCHIVE_LIMIT)?
-        if payload_len > list.len(raw) - at {
-            return Error("truncated at \(at)")
-        }
-        let payload = list.slice(raw, at, at + payload_len)
-        at += payload_len
-        if kind == KIND_LIBRARY {
-            let encoded = match decode_zstd_single_frame(
-                clone(payload),
-                mut total_inflated,
-                ARCHIVE_LIMIT,
-            ) {
-                Ok(take data) => take data,
-                Error(take why) => return Error("bad compressed entry \(index): \(why)"),
-            }
-            let content = decode_content(encoded, digest, release)?
-            map.insert(mut by_hex, hex_of(digest), list.len(entries))
-            list.push(mut entries, (digest, take content))
-        } else {
-            let lock_data = clone(payload)
-            if !std.digest.digest_eq(digest, head_digest)
-                || !std.digest.digest_eq(std.sha256.hash(lock_data), head_digest) {
+        let digest = root_of(entry.root)
+        if entry.kind == source.bundle.LOCK {
+            if entry.root != head || std.sha256.hash(entry.payload) != digest {
                 return Error("lock entry does not match the archive's lock digest")
             }
-            lock_opt = Some(take lock_data)
+            lock_bytes = clone(entry.payload)
+            continue
         }
-    }
-    if at != list.len(raw) {
-        return Error("trailing bytes at \(at)")
-    }
-    let Some(take lock_bytes) = take lock_opt else {
-        return Error("no lock entry")
+        let encoded = source.library.unpack(entry.payload, mut total, ARCHIVE_LIMIT)
+            ?=> |why| "bad compressed entry \(list.len(entries)): \(why.message)"
+        let content = decode_content(encoded, digest, release)?
+        map.insert(mut by_hex, hex_of(digest), list.len(entries))
+        list.push(mut entries, (digest, take content))
     }
     let rows = match source.lock.read(lock_bytes) {
         Ok(take r) => take r,
@@ -651,12 +429,10 @@ pub fn dist_verify_app_archive(
             }
             blobs_n += 1u64
         } else if kind == KIND_LIBRARY {
-            let mut total = 0u64
-            let inflated = decode_zstd_single_frame(payload, mut total, CONTENT_LIMIT)?
-            if list.len(inflated) != expanded {
+            let content = unpack_content(payload, kdigest, release)?
+            if list.len(content.raw) != expanded {
                 return Error("App library size mismatch")
             }
-            let _ = decode_content(inflated, kdigest, release)?
         } else {
             return Error("unsupported App payload kind")
         }
