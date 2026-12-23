@@ -32,7 +32,9 @@ type Leg {
     block: u32,
     values: List[ir.ValueId],
     owned: bool,
-    fixed: bool
+    fixed: bool,
+    // The temporaries a borrowed value may view, in slots that read zero on every other leg.
+    kept: List[Held]
 }
 
 // The checker proved that a returned view borrows the declared parameter.
@@ -617,7 +619,7 @@ fn release_slot(m: source.syntax.Module, c: check.Checked, mut l: Lower, slot: u
 
 // Release everything held above `mark`, innermost first, and leave it held.
 fn drop_above(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) {
-    drop_leaving(m, c, mut l, mark, types.UNIT, ir.empty_list())
+    drop_leaving(m, c, mut l, mark, types.UNIT, ir.empty_list(), false)
 }
 
 fn held_type(c: check.Checked, h: Held) -> Option[u32] {
@@ -635,7 +637,8 @@ fn release_can_fail(m: source.syntax.Module, c: check.Checked, h: Held) -> bool 
     }
 }
 
-// FAIL-9 puts a pending designation before the remaining outer owners.
+// FAIL-9 puts a pending designation before the remaining outer owners. With `carry` the
+// temporaries stay, pending too, for a view that leaves with them.
 fn drop_leaving(
     m: source.syntax.Module,
     c: check.Checked,
@@ -643,11 +646,14 @@ fn drop_leaving(
     mark: u64,
     result: u32,
     values: List[ir.ValueId],
+    carry: bool,
 ) {
     let depth = l.depth
     let mut i = list.len(l.scope)
-    let pending = i > mark && l.unwind && !list.is_empty(values) && needs_drop(m, c, mut l, result)
-    let mut held = check.NONE
+    let mut pending: List[Held] = ir.empty_list()
+    if i > mark && l.unwind && !list.is_empty(values) && needs_drop(m, c, mut l, result) {
+        ir.push(mut pending, Temp(values: ir.dup(values), ty: result))
+    }
     while i > mark {
         i -= 1
         if l.cur == None {
@@ -658,11 +664,20 @@ fn drop_leaving(
         if let Owner(local) = h && cleared(m, c, l, local) {
             continue
         }
+        if carry && temporary(h) {
+            if l.unwind {
+                ir.push(mut pending, take h)
+            }
+            continue
+        }
         let outer = l.fail
-        if pending && release_can_fail(m, c, h) {
-            if held == check.NONE && list.len(values) > 2 {
-                held = slots_for(mut l, list.len(values))
-                store_slots(mut l, held, values)
+        if !list.is_empty(pending) && release_can_fail(m, c, h) {
+            for k in 0u64 .. list.len(pending) {
+                if let Temp(values: v, ty: t) = ir.dup(pending[k]) && list.len(v) > 2 {
+                    let held = slots_for(mut l, list.len(v))
+                    store_slots(mut l, held, v)
+                    pending[k] = Spill(slot: held, ty: t)
+                }
             }
             let next = fail_block(mut l)
             let discard = block(mut l, 0)
@@ -670,16 +685,9 @@ fn drop_leaving(
             let cleaning = l.cleaning
             l.cur = Some(discard)
             l.cleaning = true
-            release_cleaning(
-                m,
-                c,
-                mut l,
-                if held == check.NONE {
-                    Temp(values: ir.dup(values), ty: result)
-                } else {
-                    Spill(slot: held, ty: result)
-                },
-            )
+            for p in pending {
+                release_cleaning(m, c, mut l, p)
+            }
             jump0(mut l, next.id)
             l.cleaning = cleaning
             l.cur = saved
@@ -689,6 +697,13 @@ fn drop_leaving(
         l.fail = outer
     }
     l.depth = depth
+}
+
+fn temporary(h: Held) -> bool {
+    match h {
+        Temp(..) | Spill(..) | ErrorSlot(..) => true,
+        _ => false,
+    }
 }
 
 // The current block ends by storing zero into every word of the local's frame
@@ -773,6 +788,7 @@ fn close_result(
             types.UNIT
         },
         values,
+        false,
     )
     while list.len(l.scope) > mark {
         let _ = pop_hold(m, c, mut l)
@@ -1873,40 +1889,6 @@ pub fn helper_body(
         helper_stack_check(c, mut l, mark, kind)
     }
     assemble(take l, mut p)
-}
-
-// The values of the arms in `legs`, copied where some are owned and others borrowed, as
-// the arguments of their jumps to `join`.
-fn join_legs(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    e: source.syntax.ExprId,
-    legs: List[Leg],
-    join: u32,
-    t: u32,
-) -> Result[(), String] {
-    let mut any = false
-    let mut fixed = true
-    for i in 0u64 .. list.len(legs) {
-        if legs[i].owned && !legs[i].fixed {
-            any = true
-        }
-        fixed = fixed && legs[i].fixed
-    }
-    any = any || fixed && list.len(legs) > 0
-    let drop = t != types.NEVER && needs_drop(m, c, mut l, t)
-    for i in 0u64 .. list.len(legs) {
-        l.cur = Some(legs[i].block)
-        let v = if drop && any && !legs[i].owned && !legs[i].fixed {
-            copy_out(m, c, mut l, e, t, legs[i].values)?
-        } else {
-            ir.dup(legs[i].values)
-        }
-        jump(mut l, join, v)
-    }
-    l.owned = any || !drop
-    Ok(())
 }
 
 // A static text literal or constant owns nothing and borrows nothing, so it joins an

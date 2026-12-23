@@ -558,13 +558,332 @@ fn arm(
         close_to(m, c, mut l, mark)
         return Ok(None)
     }
-    let kept = keep_past(m, c, mut l, x, t, v, mark, level)?
+    let kept = leave_scope(m, c, mut l, x, t, v, mark, level)?
     let owned = l.owned
-    close_result(m, c, mut l, mark, t, kept)
+    let floor = if owned || level == ANCHORED {
+        mark
+    } else {
+        carry_temps(m, c, mut l, x, mark)
+    }
+    close_result(m, c, mut l, floor, t, kept)
+    let temps = detach_temps(m, c, mut l, mark)
     let Some(b) = l.cur else {
         return Ok(None)
     }
-    Ok(Some(Leg(block: b, values: kept, owned: owned, fixed: static_text(m, c, x))))
+    Ok(Some(Leg(block: b, values: kept, owned: owned, fixed: static_text(m, c, x), kept: temps)))
+}
+
+fn whole_leg(block: u32, take values: List[ir.ValueId]) -> Leg {
+    Leg(block: block, values: values, owned: true, fixed: false, kept: ir.empty_list())
+}
+
+// `from` with its value wrapped.
+fn wrapped_leg(block: u32, take values: List[ir.ValueId], from: Leg) -> Leg {
+    Leg(block: block, values: values, owned: from.owned, fixed: false, kept: ir.dup(from.kept))
+}
+
+// The values of the arms in `legs`, copied where some are owned and others borrowed, as
+// the arguments of their jumps to `join`.
+fn join_legs(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    legs: List[Leg],
+    join: u32,
+    t: u32,
+) -> Result[(), String] {
+    let mut any = false
+    let mut fixed = true
+    for i in 0u64 .. list.len(legs) {
+        if legs[i].owned && !legs[i].fixed {
+            any = true
+        }
+        fixed = fixed && legs[i].fixed
+    }
+    any = any || fixed && list.len(legs) > 0
+    let drop = t != types.NEVER && needs_drop(m, c, mut l, t)
+    let mark = list.len(l.scope)
+    for i in 0u64 .. list.len(legs) {
+        l.cur = Some(legs[i].block)
+        if drop && any && !legs[i].owned && !legs[i].fixed {
+            for h in legs[i].kept {
+                ir.push(mut l.scope, ir.dup(h))
+            }
+            let v = copy_out(m, c, mut l, e, t, legs[i].values)?
+            l.owned = true
+            close_result(m, c, mut l, mark, t, v)
+            if l.cur != None {
+                jump(mut l, join, v)
+            }
+            continue
+        }
+        for j in 0u64 .. list.len(legs) {
+            if i != j && !any {
+                clear_kept(m, c, mut l, legs[j].kept)
+            }
+        }
+        jump(mut l, join, ir.dup(legs[i].values))
+    }
+    if !any {
+        for g in legs {
+            for h in g.kept {
+                ir.push(mut l.scope, ir.dup(h))
+            }
+        }
+    }
+    l.owned = any || !drop
+    Ok(())
+}
+
+// `keep_past`, without a copy where the view may leave as it is.
+fn leave_scope(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    t: u32,
+    v: List[ir.ValueId],
+    mark: u64,
+    level: u8,
+) -> Result[List[ir.ValueId], String] {
+    if needs_drop(m, c, mut l, t) && !l.owned && lent_past(m, c, l, e, mark)? {
+        return Ok(ir.dup(v))
+    }
+    keep_past(m, c, mut l, e, t, v, mark, level)
+}
+
+// Whether borrowed `e` may leave the scope above `mark` without a copy: it views a place outside
+// or a temporary to carry. Naming an owner that ends here is refused, not left dangling.
+fn lent_past(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    mark: u64,
+) -> Result[bool, String] {
+    for i in mark .. list.len(l.scope) {
+        match l.scope[i] {
+            Owner(_) | Gone => {}
+            _ => if !temporary(l.scope[i]) {
+                return Ok(false)
+            },
+        }
+    }
+    lent_out(m, c, l, e, mark)
+}
+
+fn lent_out(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    mark: u64,
+) -> Result[bool, String] {
+    let at: u64 = int.widen(e.index)
+    if c.types[at] == types.NEVER || types.plain(m, c.tys, c.field_ty, c.types[at]) {
+        return Ok(true)
+    }
+    match source.syntax.expr(m, e) {
+        Name(..) if c.kind[at] == check.LOCAL => {
+            let local: u64 = int.widen(c.target[at])
+            let b = binding(l, local)
+            if b.held != NO_MARK && b.held >= mark {
+                let _ = refuse(m, e, "a view of a local that ends here would leave its scope")?
+            }
+            Ok(b.held != NO_MARK || b.borrowed || b.rooted || c.local_view[local])
+        }
+        Moved(
+            mode: md,
+            operand: v,
+            ..,
+        ) if md == source.syntax.VIEW
+            || c.kind[at] == check.VIEW_BINDING => lent_from(m, c, l, v, mark),
+        Ascribe(value: v, ..) => lent_out(m, c, l, v, mark),
+        Field(..) | Index(..) => match place_root(m, c, e) {
+            Some(r) => {
+                let held = binding(l, r).held
+                Ok(held != NO_MARK && held < mark)
+            }
+            None => Ok(false),
+        },
+        If(
+            yes: y,
+            no: Some(n),
+            ..,
+        ) => Ok(lent_out(m, c, l, y, mark)? && lent_out(m, c, l, n, mark)?),
+        Match(arms: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if !lent_out(m, c, l, m.arms[i].body, mark)? {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        }
+        Block(..) | Loop(..) => {
+            for x in check.block_ends(m, e) {
+                if !lent_out(m, c, l, x, mark)? {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        }
+        Call(..) if c.kind[at] == check.LENT_BYTES => Ok(true),
+        Call(
+            args: r,
+            ..,
+        ) if c.kind[at] == check.FUNCTION && view_result(m, c, int.widen(c.target[at])) => {
+            let Ok(Some(i)) = check.view_parameter(m, m.functions[int.widen(c.target[at])]) else {
+                return Ok(true)
+            }
+            if i >= int.widen(r.len) {
+                return Ok(true)
+            }
+            lent_from(m, c, l, m.args[check.low(r) + i].value, mark)
+        }
+        _ => Ok(static_text(m, c, e)),
+    }
+}
+
+// `lent_out` for a view of `e`, which may also be a temporary or a field path outside `mark`.
+fn lent_from(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+    mark: u64,
+) -> Result[bool, String] {
+    match source.syntax.expr(m, e) {
+        Name(..) => lent_out(m, c, l, e, mark),
+        _ => match borrow_root(m, c, e) {
+            Some(r) => {
+                let held = binding(l, r).held
+                Ok(held == NO_MARK || held < mark)
+            }
+            None => Ok(true),
+        },
+    }
+}
+
+// Whether every place `e` views is held by an owner, so no temporary has to outlive it.
+fn rooted_view(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    e: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.types[at] == types.NEVER
+        || static_text(m, c, e)
+        || types.plain(m, c.tys, c.field_ty, c.types[at]) {
+        return true
+    }
+    if let Some(r) = borrow_root(m, c, e) {
+        return binding(l, r).held != NO_MARK || binding(l, r).rooted
+    }
+    match source.syntax.expr(m, e) {
+        Moved(operand: v, ..) | Ascribe(value: v, ..) => rooted_view(m, c, l, v),
+        If(yes: y, no: Some(n), ..) => rooted_view(m, c, l, y) && rooted_view(m, c, l, n),
+        Match(arms: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if !rooted_view(m, c, l, m.arms[i].body) {
+                    return false
+                }
+            }
+            true
+        }
+        Block(..) | Loop(..) => {
+            for x in check.block_ends(m, e) {
+                if !rooted_view(m, c, l, x) {
+                    return false
+                }
+            }
+            true
+        }
+        Call(args: args, ..) if c.kind[at] == check.FUNCTION => {
+            let Ok(Some(i)) = check.view_parameter(m, m.functions[int.widen(c.target[at])]) else {
+                return false
+            }
+            i < int.widen(args.len) && rooted_view(m, c, l, m.args[check.low(args) + i].value)
+        }
+        _ => false,
+    }
+}
+
+// Moves the temporaries above `mark` that borrowed `e` may view below the scope's own locals,
+// and gives the position above them.
+fn carry_temps(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    mark: u64,
+) -> u64 {
+    if list.len(l.scope) <= mark || rooted_view(m, c, l, e) {
+        return mark
+    }
+    let mut temps: List[Held] = ir.empty_list()
+    let mut rest: List[Held] = ir.empty_list()
+    while list.len(l.scope) > mark {
+        let h = pop_hold(m, c, mut l)
+        if temporary(h) {
+            ir.push(mut temps, take h)
+        } else {
+            ir.push(mut rest, take h)
+        }
+    }
+    while let Some(take h) = list.pop(mut temps) {
+        ir.push(mut l.scope, take h)
+    }
+    let floor = list.len(l.scope)
+    while let Some(take h) = list.pop(mut rest) {
+        if let Owner(local) = h {
+            l.locals[l.program.positions[local]].held = list.len(l.scope)
+        }
+        ir.push(mut l.scope, take h)
+    }
+    floor
+}
+
+// The temporaries above `mark`, each in slots, taken off the scope.
+fn detach_temps(m: source.syntax.Module, c: check.Checked, mut l: Lower, mark: u64) -> List[Held] {
+    let out = spill_temps(mut l, mark)
+    while list.len(l.scope) > mark {
+        let _ = pop_hold(m, c, mut l)
+    }
+    out
+}
+
+fn spill_temps(mut l: Lower, mark: u64) -> List[Held] {
+    let mut out: List[Held] = ir.empty_list()
+    for i in mark .. list.len(l.scope) {
+        let h = ir.dup(l.scope[i])
+        if let Temp(values: v, ty: t) = h {
+            let s = slots_for(mut l, list.len(v))
+            if l.cur != None {
+                store_slots(mut l, s, v)
+            }
+            ir.push(mut out, Spill(slot: s, ty: t))
+        } else if temporary(h) {
+            ir.push(mut out, take h)
+        }
+    }
+    out
+}
+
+fn clear_kept(m: source.syntax.Module, c: check.Checked, mut l: Lower, kept: List[Held]) {
+    for h in kept {
+        let (s, n) = match h {
+            Spill(slot: s, ty: t) => (s, words(m, c, t)),
+            ErrorSlot(slot: s, ..) => (s, 1u64),
+            _ => fail("a carried temporary without slots"),
+        }
+        for j in 0u64 .. n {
+            let zero = constant(mut l, 0)
+            let a = slot_address(mut l, s - ir.narrow(j))
+            emit(mut l, ir.Store(address: a, value: zero))
+        }
+    }
 }
 
 // Ends the current block as a leg of frame `top`, with `values` kept past the scopes it leaves.
@@ -575,6 +894,8 @@ fn leave_with(
     top: u64,
     values: List[ir.ValueId],
     fixed: bool,
+    take kept: List[Held],
+    carry: bool,
 ) {
     let owned = l.owned
     let result = if owned {
@@ -582,11 +903,11 @@ fn leave_with(
     } else {
         types.UNIT
     }
-    drop_leaving(m, c, mut l, l.loops[top].scope, result, values)
+    drop_leaving(m, c, mut l, l.loops[top].scope, result, values, carry)
     if let Some(b) = l.cur {
         ir.push(
             mut l.loops[top].legs,
-            Leg(block: b, values: ir.dup(values), owned: owned, fixed: fixed),
+            Leg(block: b, values: ir.dup(values), owned: owned, fixed: fixed, kept: take kept),
         )
     }
     l.cur = None
@@ -603,8 +924,14 @@ fn break_with(
     let Some(v) = held_tail(m, c, mut l, x, level, l.loops[top].tail, t)? else {
         return Ok(())
     }
-    let kept = keep_past(m, c, mut l, x, t, v, mark, level)?
-    leave_with(m, c, mut l, top, kept, static_text(m, c, x))
+    let kept = leave_scope(m, c, mut l, x, t, v, mark, level)?
+    let carries = !l.owned && level != ANCHORED && !rooted_view(m, c, l, x)
+    let temps = if carries {
+        spill_temps(mut l, mark)
+    } else {
+        ir.empty_list()
+    }
+    leave_with(m, c, mut l, top, kept, static_text(m, c, x), take temps, carries)
     Ok(())
 }
 
@@ -696,10 +1023,15 @@ fn block_words(
         }
         None => ir.empty_list(),
     }
-    let kept = keep_past(m, c, mut l, e, ty, r, mark, level)?
+    let kept = leave_scope(m, c, mut l, e, ty, r, mark, level)?
     let owned = l.owned
     if !borrows_temp(m, c.tys, ty) {
-        close_result(m, c, mut l, mark, ty, kept)
+        let floor = if owned || level == ANCHORED || end == None {
+            mark
+        } else {
+            carry_temps(m, c, mut l, e, mark)
+        }
+        close_result(m, c, mut l, floor, ty, kept)
     }
     l.owned = owned
     if l.cur == None {
