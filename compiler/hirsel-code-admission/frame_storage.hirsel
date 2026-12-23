@@ -140,28 +140,49 @@ fn slice_bounds(raw: Bytes, m: Module, b: LocalBody, guards: BoundGuards, consta
     Error(invalid_block(f, bi, "a\(r[0].id): carrier slice hi v\(hi) exceeds array length \(len)"))
 }
 
-fn storage_bounds(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], f: u64, mut d: Debit) -> Result[(), AdmissionError] {
+fn storage_bounds(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[SizeAlign]], walked: List[LocalPlace],
+                  take steps: List[StorageStep], f: u64, mut d: Debit) -> Result[(), AdmissionError] {
     let held = d.decoded
-    let mut carriers = false
-    let mut checks: List[ArrayBound] = list.new()
+    charge(mut d, list.len(steps)*48)?
+    let mut needed = false
+    let mut dynamic = false
+    for s in steps { if !s.carried { needed = true } }
     for i in 0u64 .. list.len(b.instructions) {
         let inst = view b.instructions[i]
-        if lent_storage(raw, inst) || frame_carrier(raw, inst) || slice_carrier(raw, inst) { carriers = true }
-        if inst.opcode == 11 { array_steps(raw, m, b, i, mut checks, mut d)? }
-    }
-    if !carriers && list.is_empty(checks) { return Ok(()) }
-    charge(mut d, list.len(b.values)*16)?
-    let mut constants = absent_ids(list.len(b.values))
-    for inst in b.instructions {
-        let r = view inst.operands.refs
-        if inst.opcode == 0 { constants[int.widen(r[0].id)] = Some(const_bits(raw, inst)) }
-        if inst.opcode == 39 && raw[r[0].end] == 3 {
-            constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
+        if lent_storage(raw, inst) || frame_carrier(raw, inst) || slice_carrier(raw, inst) || counted_access(raw, inst) {
+            needed = true
+            break
         }
     }
-    let mut dynamic = false
-    for check in checks {
-        if option.is_none(constants[int.widen(check.offset)]) { dynamic = true }
+    if !needed {
+        d.decoded = held
+        return Ok(())
+    }
+    charge(mut d, list.len(b.values)*16)?
+    let mut constants = absent_ids(list.len(b.values))
+    let mut products: List[Product] = list.new()
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 0 {
+            let bits = const_bits(raw, inst)
+            let lane = b.lanes[int.widen(r[0].id)]
+            // A negative constant is no offset.
+            if lane < 2 || lane > 5 || bits >> (8*word_bytes(lane)-1) == 0 { constants[int.widen(r[0].id)] = Some(bits) }
+        }
+        if inst.opcode == 39 {
+            constants[int.widen(r[0].id)] = layout_value(raw, m, layouts, inst)?
+        }
+        if let Some(p) = product(raw, b, constants, inst) {
+            row(mut d, list.len(products), 16)?
+            list.push(mut products, p)
+        }
+    }
+    for s in steps {
+        if !s.carried && option.is_none(constants[int.widen(s.offset)]) { dynamic = true }
+    }
+    let runs = counted_runs(raw, m, layouts, b, walked, steps, constants, products, f, mut d)?
+    for c in runs {
+        if let ValueLength(v) = c.length { if option.is_none(constants[int.widen(v)]) { dynamic = true } }
     }
     for inst in b.instructions {
         let lent = lent_storage(raw, inst)
@@ -179,11 +200,20 @@ fn storage_bounds(raw: Bytes, m: Module, b: LocalBody, layouts: List[Option[Size
     for bi in 0u64 .. list.len(b.blocks) {
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
-            while next < list.len(checks) && checks[next].site == i {
-                verify_inline(raw, m, b, layouts, guards, constants, f, bi, checks[next])?
+            while next < list.len(runs) && runs[next].site == i {
+                verify_run(raw, b, guards, constants, products, f, bi, runs[next])?
                 next += 1
             }
             let inst = view b.instructions[i]
+            if inst.opcode == 11 {
+                let a = inst.operands.refs[0].id
+                let mut k = first_step(steps, a)
+                while k < list.len(steps) && steps[k].address == a {
+                    verify_step(raw, b, guards, constants, products, f, bi, i, steps[k])?
+                    k += 1
+                }
+                continue
+            }
             if slice_carrier(raw, inst) {
                 slice_bounds(raw, m, b, guards, constants, f, bi, i)?
                 continue
