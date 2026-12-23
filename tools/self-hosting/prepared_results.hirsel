@@ -2,6 +2,7 @@ pub type Outcome = Program(Termination) | Suite(List[evaluator.test_report.TestR
 
 fn checked_case(path: String, take failures: List[String]) -> evaluator.test_report.TestResult {
     evaluator.test_report.TestResult(
+        replay: None,
         models: [],
         witnessed: None,
         cached: false,
@@ -191,6 +192,7 @@ fn finish_active(
     }
     let failed = cause != None
     let mut row = evaluator.test_report.TestResult(
+        replay: None,
         models: [],
         witnessed: None,
         refusal: None,
@@ -483,6 +485,111 @@ fn observed(
     }
 }
 
+fn replay_rejected(name: String, why: String) -> evaluator.test_report.TestResult {
+    let mut row = refused_row(name, why)
+    row.cause = Some("replay_refused")
+    row.stderr = string.into_bytes("replay: refused: \(why)\n")
+    take row
+}
+
+fn replay_test(
+    p: Prepared,
+    cwd: String,
+    opts: driver.TestOptions,
+    name: String,
+    limit: u64,
+) -> Result[evaluator.test_report.TestResult, ExecError] waits {
+    let mut elapsed = 0u64
+    let (path, child_path) = if let Some(path) = view opts.tape {
+        (clone(path), test_input_path(path))
+    } else {
+        let live = timed_test(
+            p,
+            cwd,
+            0,
+            name,
+            [argument("hirsel+record:run.tape")?],
+            false,
+            limit,
+            false,
+        )?
+        if !evaluator.test_report.succeeded(live) {
+            let mut failed = refused_row(name, "live recording failed")
+            failed.status = live.status
+            failed.timed_out = live.timed_out
+            failed.elapsed_ns = live.elapsed_ns
+            failed.stderr = b"live recording failed\n"
+            return Ok(take failed)
+        }
+        elapsed = live.elapsed_ns
+        ("\(cwd)/run.tape", "run.tape")
+    }
+    let Ok(tape) = self_host.product_input(p.workspace, path, 67108864) else {
+        return Ok(replay_rejected(name, "cannot read tape"))
+    }
+    let header = match format36.replay_header(tape) {
+        Ok(take h) => take h,
+        Error(take fault) => return Ok(replay_rejected(name, replay_input_error(take fault))),
+    }
+    let Ok(launch) = format36.standalone_launch(header) else {
+        return Ok(replay_rejected(name, "unsupported recording launch"))
+    }
+    if launch.image != p.image {
+        return Ok(replay_rejected(name, "ReleaseMismatch"))
+    }
+    let mut detail = ""
+    let outcome = match replay_input(tape) {
+        Error(take why) => return Ok(replay_rejected(name, why)),
+        Ok(Stopped(take stop)) => take stop,
+        Ok(Ready(_)) => {
+            let argv: List[Bytes] = [argument(replay_name(tape, child_path))?]
+            let again = timed_test(p, cwd, 0, name, argv, false, limit, false)?
+            elapsed += again.elapsed_ns
+            if again.timed_out {
+                return Ok(take again)
+            }
+            let Exited(code) = again.status else {
+                return Ok(replay_rejected(name, "sealed replay stopped"))
+            }
+            match replay_status(code) {
+                Ok(take status) => {
+                    if let DifferentTape(_) = view status {
+                        detail = string.lossy_utf8_range(again.stderr, 0, list.len(again.stderr))
+                    }
+                    take status
+                },
+                Error(why) => return Ok(replay_rejected(name, why)),
+            }
+        },
+    }
+    let verdict = match take outcome {
+        MatchedTape => "Sealed",
+        DifferentTape(kind) => "Diverged(\(kind))",
+        TapeStop(why, position) => {
+            detail = "replay: \(why) at \(position) in root\n"
+            clone(why)
+        },
+        HistoryStop(stop) => {
+            detail = "replay: \(stop.verdict) at \(stop.position) in \(stop.unit) (\(stop.check))\n"
+            clone(stop.verdict)
+        },
+    }
+    let mut row = checked_case(name, [])
+    row.refusal = None
+    row.elapsed_ns = elapsed
+    if opts.expected_verdict != verdict || (opts.tape == None && verdict == "Truncated") {
+        row.status = Exited(1u8)
+        row.cause = Some("replay")
+        row.detail = Some("expected \(opts.expected_verdict), got \(verdict)")
+        row
+            .stderr = string.into_bytes(
+            "\(detail)expected \(opts.expected_verdict), got \(verdict)\n",
+        )
+    }
+    row.replay = Some(take verdict)
+    Ok(take row)
+}
+
 fn dispatch_suite(
     p: Prepared,
     root: String,
@@ -541,6 +648,24 @@ fn dispatch_suite(
             },
         ),
         None => None,
+    }
+    if opts.native.runtime == "recording" {
+        if total != 1 || seed != None || list.len(p.images) != 1 {
+            return Error(Denied)
+        }
+        if progress.stopped {
+            event(mut progress, first, "not_run")?
+            return Ok(Some([evaluator.test_report.not_run(names[0], None)]))
+        }
+        let cwd = "\(root)/0"
+        private_dir(p.workspace, cwd) ?=> |_| Other(5)
+        event(mut progress, first, "started")?
+        let row = replay_test(p, cwd, opts, names[0], option.unwrap_or(limit_ns, int.U64_MAX))?
+        event(mut progress, first, "executed")?
+        if opts.inputs.fail_fast && !evaluator.test_report.succeeded(row) {
+            progress.stopped = true
+        }
+        return Ok(Some([take row]))
     }
     let timeout_label: u64 = option.unwrap_or(timeout_secs, 0u64)
     let mut slots: List[Option[evaluator.test_report.TestResult]] = list.with_capacity(total)

@@ -586,9 +586,10 @@ approves: the command exits 1 with `missing --grant KIND`, naming the first one.
 Native tests run the same code in both profiles and keep every frame pointer. `--release`
 selects a separate cache identity.
 
-Use `--laws` to observe settled law outcomes without a tape. `hirsel test` refuses
-`--replay` with `--replay requires a target shell with recording and sealed replay`.
-See [recording builds](../recording.md#recording-builds) for the other refusals.
+Use `--laws` to observe settled law outcomes without a tape. Use
+`--replay` to record and replay a qualified scoped test, or
+`--replay --tape FILE` to replay it without live grants.
+See [recording builds](../recording.md#recording-builds) for admission and verdicts.
 
 ### Test failures
 
@@ -771,8 +772,8 @@ to read the JSON envelope on stdout as usual.
 
 ### Test debugging
 
-`hirsel test` rejects `--debug` and `--debug-report-bytes` with
-`test failure tapes require a recording-capable target shell`.
+The standalone entry cannot record determined tests within a report budget.
+It rejects `--debug` before launch. `--debug-report-bytes` requires `--debug`.
 Use the [repro line](#test-failures) to repeat a failure.
 
 On a recording-capable runtime, `hirsel test --all --debug` records each

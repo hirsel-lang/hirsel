@@ -70,11 +70,28 @@ the manifest. An explicit value fails package checking.
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
 | `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
-| `test --all --replay` | 2 | `--replay requires a target shell with recording and sealed replay` |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
-| `test --all --debug` | 2 | `test failure tapes require a recording-capable target shell` |
+| `test --all --debug` | 2 | `--debug requires bounded failure tapes for determined tests; the standalone entry supports only scoped recording` |
 | `tape capture GROUP --for DURATION` | 75 | `there is no recording runtime entry for capture` |
+
+On Linux x86-64, `hirsel test PACKAGE --all --replay` runs each selected
+scoped test in its own recording image. Supply the live run's grants as
+usual. The runner checks a passing run against its private tape on one
+worker, then removes the tape. A failed live run always fails the row.
+The report gives the replay verdict for each replayed test.
+
+Use `--replay --tape FILE` with one selected test and no grants to check
+an existing raw test tape. A different image is refused before entry with
+`ReleaseMismatch` (exit 2). A frame mismatch reports its first position
+and fails the row (exit 1). The required verdict defaults to `Sealed`.
+`--expect-verdict` compares the entire verdict, including a divergence
+kind such as `Diverged(Op)`. An admission refusal cannot satisfy it.
+
+The standalone entry excludes grant-free tests, seeded argument passing
+and simulation. Its scoped launches use live providers or allow helper
+interleavings. It cannot provide [bounded failure tapes](spec/cli-tools.md#test-debugging)
+for determined runs.
 
 Use `hirsel test --all --laws` for [law observation](laws.md#observation)
 without a tape. Simulation replay takes a simulation token. It cannot consume
