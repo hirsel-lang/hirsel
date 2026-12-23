@@ -137,7 +137,9 @@ Record members may arrive in any order. Absent fields use their declared
 defaults, or None for optional fields. The decoder refuses duplicate and
 unknown members. The codec's decoder still enforces `via` validation and
 duplicate map keys. An input refusal gives a byte offset and an RFC 6901
-JSON Pointer. The empty path denotes the root. `Capacity` reports refusal to
+JSON Pointer. The empty path denotes the root. A missing member's pointer names
+the member to add, at the offset of the record's closing brace. An unknown bare
+case name is a value, so its pointer is the place that holds it. `Capacity` reports refusal to
 enter the byte bound. A refused allocation inside the bound raises Capacity.
 `LengthOverflow` reports a count that the codec cannot represent.
 
