@@ -1,9 +1,9 @@
 // A/A qualification. A window is one complete qualify attempt that delivered both arms (a
-// and b, the same build twice) of a row with integer values for the metric under one method;
-// it is sealed when the attempt finished complete (ledger.fold.complete). Its error is
-// the exact relative difference in ppm, rounded up. Admission takes the newest three
-// windows under the current method (model.policy.admit); requalification reuses three
-// existing sealed windows without new runs. Standing replays scored nights after the
+// and b, the same build twice) of a row on one host, with exact values for the metric under
+// one method; it is sealed when the attempt finished complete (ledger.fold.complete). Its
+// error is the exact relative difference in ppm, rounded up. Admission takes the newest three
+// windows under the current method on that host (model.policy.admit); requalification reuses
+// three existing sealed windows without new runs. Standing replays scored nights after the
 // admission: three genuine failures evict, keeping the denominator the series was admitted
 // with, until a fresh admission replaces it.
 
@@ -13,33 +13,99 @@ pub const ARM_A: String = "a"
 
 pub const ARM_B: String = "b"
 
-/// The series key of a row's metric.
-pub fn series(row: String, metric: String) -> String {
-    "\(row)/\(metric)"
+/// The series key of a row's metric on one host: another machine's noise says nothing of it.
+pub fn series(row: String, metric: String, host: String) -> String {
+    "\(row)/\(metric)@\(host)"
 }
 
-/// ceil(|a - b| * 1e6 / min(a, b)), exact over u128; None when either value is zero.
-pub fn error_ppm(a: u64, b: u64) -> Option[u64] {
+/// An exact non-negative decimal as (digits, places), e.g. "12.50" is (1250, 2).
+pub fn decimal(v: String) -> Option[(u64, u64)] {
+    let mut n = 0u64
+    let mut places = 0u64
+    let mut point = false
+    let mut digits = 0u64
+    for b in string.as_bytes(v) {
+        if b == 46u8 && !point {
+            point = true
+            continue
+        }
+        if b < 48u8 || b > 57u8 {
+            return None
+        }
+        let Some(m) = int.checked_mul(n, 10u64) else {
+            return None
+        }
+        let Some(x) = int.checked_add(m, int.widen(b - 48u8)) else {
+            return None
+        }
+        n = x
+        digits += 1u64
+        if point {
+            places += 1u64
+        }
+    }
+    if digits == 0u64 {
+        return None
+    }
+    Some((n, places))
+}
+
+pub fn scaled(n: u64, by: u64) -> Option[u64] {
+    let mut x = n
+    for _ in 0u64 .. by {
+        x = int.checked_mul(x, 10u64)?
+    }
+    Some(x)
+}
+
+/// Both values at one scale, or None when either is not an exact decimal in range.
+pub fn aligned(a: String, b: String) -> Option[(u64, u64)] {
+    let (x, px) = decimal(a)?
+    let (y, py) = decimal(b)?
+    let p = order.max(px, py)
+    Some((scaled(x, p - px)?, scaled(y, p - py)?))
+}
+
+/// ceil(|a - b| * 1e6 / min(a, b)), exact over u128. Two zeros agree; a zero in one arm alone
+/// is further apart than any bound.
+fn error_ppm(a: u64, b: u64) -> u64 {
     let lo = order.min(a, b)
     let hi = order.max(a, b)
+    if hi == 0u64 {
+        return 0u64
+    }
     if lo == 0u64 {
-        return None
+        return int.U64_MAX
     }
     let (h, l) = int.mul_wide(hi - lo, model.policy.PPM)
     let Some((q, r)) = int.div_wide(h, l, lo) else {
-        return Some(int.U64_MAX)
+        return int.U64_MAX
     }
     if r == 0u64 {
-        Some(q)
+        q
     } else {
-        Some(int.saturating_add(q, 1u64))
+        int.saturating_add(q, 1u64)
     }
 }
 
-fn integer(m: List[ledger.fold.Metric], name: String) -> Option[u64] {
+/// The error between two arms' values as written; None when either is not an exact decimal.
+pub fn error(a: String, b: String) -> Option[u64] {
+    let (x, y) = aligned(a, b)?
+    Some(error_ppm(x, y))
+}
+
+pub fn spread_text(ppm: u64) -> String {
+    if ppm == int.U64_MAX {
+        string.from("one A/A arm read zero and the other did not")
+    } else {
+        "A/A spread \(ppm) ppm"
+    }
+}
+
+fn value_of(m: List[ledger.fold.Metric], name: String) -> Option[String] {
     for x in m {
         if x.name == name {
-            return ledger.segment.parse_u64(x.value)
+            return Some(clone(x.value))
         }
     }
     None
@@ -53,7 +119,7 @@ pub fn class_of(d: model.wire.MetricDecl) -> model.policy.Class {
         return Instructions
     }
     match (d.unit, d.aggregation) {
-        (ByteCount, Maximum) => PeakRss(None),
+        (ByteCount, Maximum) => PeakRss,
         (_, Last) => Counted,
         _ => Ratio(model.policy.frames_rungs()),
     }
@@ -66,44 +132,68 @@ pub type Found: key {
     window: model.policy.Window
 }
 
-/// Every sealed or unsealed window of row/metric under any method, newest first. A window
-/// is sealed when its attempt finished complete.
-pub fn windows(s: ledger.fold.State, row: String, metric: String) -> List[Found] {
+/// The hosts any qualify attempt measured the row on.
+pub fn hosts(s: ledger.fold.State, row: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for (_, x) in s.samples {
+        if x.row != row || list.contains(out, x.host_id) {
+            continue
+        }
+        if let Some(a) = map.get(s.attempts, x.attempt) {
+            if a.purpose == PURPOSE {
+                list.push(mut out, clone(x.host_id))
+            }
+        }
+    }
+    out
+}
+
+/// Every sealed or unsealed window of row/metric on one host under any method, newest first.
+/// A window is sealed when its attempt finished complete.
+pub fn windows(s: ledger.fold.State, row: String, metric: String, host: String) -> List[Found] {
+    let mut arms: Map[String, (Option[(String, String)], Option[(String, String)])] = map.new()
+    for (_, x) in s.samples {
+        if x.row != row || x.host_id != host || x.status != "ok" {
+            continue
+        }
+        let Some(v) = value_of(x.metrics, metric) else {
+            continue
+        }
+        let mut both = match map.get(arms, x.attempt) {
+            Some(b) => clone(b),
+            None => (None, None),
+        }
+        if x.arm == ARM_A {
+            both.0 = Some((v, clone(x.contract)))
+        } else if x.arm == ARM_B {
+            both.1 = Some((v, clone(x.contract)))
+        }
+        map.insert(mut arms, clone(x.attempt), take both)
+    }
     let mut out: List[Found] = list.new()
-    for (_, a) in s.attempts {
+    for (id, both) in arms {
+        let Some(a) = map.get(s.attempts, id) else {
+            continue
+        }
         if a.purpose != PURPOSE {
             continue
         }
-        let mut va: Option[(u64, String)] = None
-        let mut vb: Option[(u64, String)] = None
-        for (_, x) in s.samples {
-            if x.attempt != a.id || x.row != row || x.status != "ok" {
-                continue
-            }
-            if let Some(v) = integer(x.metrics, metric) {
-                if x.arm == ARM_A {
-                    va = Some((v, clone(x.contract)))
-                } else if x.arm == ARM_B {
-                    vb = Some((v, clone(x.contract)))
-                }
-            }
-        }
-        if let (Some((ia, ma)), Some((ib, mb))) = (va, vb) {
+        if let (Some((va, ma)), Some((vb, mb))) = clone(both) {
             if ma != mb {
                 continue
             }
-            let Some(e) = error_ppm(ia, ib) else {
+            let Some(e) = error(va, vb) else {
                 continue
             }
             list.push(
                 mut out,
                 Found(
-                    attempt: clone(a.id),
+                    attempt: clone(id),
                     order: a.order,
                     window: model.policy.Window(
-                        id: clone(a.id),
-                        method: clone(ma),
-                        sealed: ledger.fold.complete(s, a.id),
+                        id: clone(id),
+                        method: ma,
+                        sealed: ledger.fold.complete(s, id),
                         error_ppm: e,
                     ),
                 ),
@@ -134,20 +224,21 @@ pub fn error_text(e: model.policy.AdmissionError) -> String {
     }
 }
 
-/// Qualifies row/metric from its newest ADMISSION_WINDOWS sealed windows under `method`.
+/// Qualifies row/metric on one host from its newest ADMISSION_WINDOWS sealed windows under `method`.
 /// The admission record replaces any earlier one; an unqualified metric records its spread
 /// with no bound, visibly.
 pub fn qualify(
     s: ledger.fold.State,
     row: String,
     metric: String,
+    host: String,
     class: model.policy.Class,
     method: String,
     at: String,
 ) -> Result[Outcome, String] {
     let mut picked: List[model.policy.Window] = list.new()
     let mut ids: List[String] = list.new()
-    for f in windows(s, row, metric) {
+    for f in windows(s, row, metric, host) {
         if f.window.method != method || !f.window.sealed {
             continue
         }
@@ -172,7 +263,7 @@ pub fn qualify(
     }
     let mut record: List[
         String,
-    ] = ["admission", series(row, metric), clone(method), "\(spread)", bound, clone(at)]
+    ] = ["admission", series(row, metric, host), clone(method), "\(spread)", bound, clone(at)]
     for id in ids {
         list.push(mut record, clone(id))
     }

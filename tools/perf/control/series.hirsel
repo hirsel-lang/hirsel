@@ -4,13 +4,8 @@
 // a series at one commit, judged on its median, so one outlier among three samples cannot
 // move it; a peak RSS is judged on its minimum, because the same image lands in one of several
 // resident modes from run to run and only the lowest is the image's own cost. A series is
-// gated by its admitted A/A bound when qualification admitted its method, by the default 0.5%
-// bound when it was never qualified, and not at all when qualification found it too noisy:
-// such a series is comparable but never gates.
-
-/// The bound of a series never qualified under its method, in ppm: the `200 * head > 201 *
-/// base` gate.
-pub const DEFAULT_BOUND_PPM: u64 = 5000
+// gated by its admitted A/A bound alone. One never calibrated under its method on its host,
+// or found too noisy, is compared and shown with the reason, and gates in neither direction.
 
 pub type Point: key {
     series: String,
@@ -113,54 +108,6 @@ pub fn shown(s: ledger.fold.State) -> List[Point] {
     out
 }
 
-/// An exact non-negative decimal as (digits, places), e.g. "12.50" is (1250, 2).
-fn decimal(v: String) -> Option[(u64, u64)] {
-    let mut n = 0u64
-    let mut places = 0u64
-    let mut point = false
-    let mut digits = 0u64
-    for b in string.as_bytes(v) {
-        if b == 46u8 && !point {
-            point = true
-            continue
-        }
-        if b < 48u8 || b > 57u8 {
-            return None
-        }
-        let Some(m) = int.checked_mul(n, 10u64) else {
-            return None
-        }
-        let Some(x) = int.checked_add(m, int.widen(b - 48u8)) else {
-            return None
-        }
-        n = x
-        digits += 1u64
-        if point {
-            places += 1u64
-        }
-    }
-    if digits == 0u64 {
-        return None
-    }
-    Some((n, places))
-}
-
-fn scaled(n: u64, by: u64) -> Option[u64] {
-    let mut x = n
-    for _ in 0u64 .. by {
-        x = int.checked_mul(x, 10u64)?
-    }
-    Some(x)
-}
-
-/// Both values at one scale, or None when either is not an exact decimal in range.
-fn aligned(a: String, b: String) -> Option[(u64, u64)] {
-    let (x, px) = decimal(a)?
-    let (y, py) = decimal(b)?
-    let p = order.max(px, py)
-    Some((scaled(x, p - px)?, scaled(y, p - py)?))
-}
-
 /// The lower median of exact decimals, as written; None when any value is not one.
 pub fn median(values: List[String]) -> Option[String] {
     let sorted = ascending(values)?
@@ -174,7 +121,7 @@ pub fn floored(rows: List[model.catalog.Row], p: Point) -> bool {
     }
     match model.wire.find_decl(r.metrics, p.metric) {
         Some(d) => match qualify.class_of(d) {
-            PeakRss(_) => true,
+            PeakRss => true,
             _ => false,
         },
         None => false,
@@ -198,13 +145,13 @@ fn ascending(values: List[String]) -> Option[List[String]] {
     }
     let mut places = 0u64
     for v in values {
-        let (_, p) = decimal(v)?
+        let (_, p) = qualify.decimal(v)?
         places = order.max(places, p)
     }
     let mut keyed: List[(u64, String)] = list.new()
     for v in values {
-        let (n, p) = decimal(v)?
-        list.push(mut keyed, (scaled(n, places - p)?, clone(v)))
+        let (n, p) = qualify.decimal(v)?
+        list.push(mut keyed, (qualify.scaled(n, places - p)?, clone(v)))
     }
     list.sort(
         mut keyed,
@@ -221,7 +168,7 @@ fn ascending(values: List[String]) -> Option[List[String]] {
 
 /// How a head point stands against the base point of its series. A point with no partner in
 /// the same series, or one that cannot be compared, is unscored with the reason; a compared
-/// series whose qualification found it too noisy is ungated. Neither is dropped.
+/// series without an admitted bound is ungated. Neither is dropped.
 pub type Standing: key =
     Held
     | Improved
@@ -251,34 +198,22 @@ fn row_of(rows: List[model.catalog.Row], row: String) -> Option[model.catalog.Ro
     None
 }
 
-/// The series' gate in ppm: its admitted bound under the same method, the default when
-/// it was never qualified under it, or why an unqualified admission leaves it ungated.
+/// The series' gate in ppm, or why it has none: it was never calibrated under its method on
+/// its host, or its A/A spread is wider than any bound.
 pub fn gate(admissions: Map[String, ledger.fold.Admitted], p: Point) -> Result[u64, String] {
-    match map.get(admissions, qualify.series(p.row, p.metric)) {
-        Some(a) => if a.method == p.method {
-            match a.bound_ppm {
+    if let Some(a) = map.get(admissions, qualify.series(p.row, p.metric, p.host_id)) {
+        if a.method == p.method {
+            return match a.bound_ppm {
                 Some(b) => Ok(b),
-                None => Error("unqualified: A/A spread \(a.spread_ppm) ppm"),
+                None => Error("unqualified: \(qualify.spread_text(a.spread_ppm))"),
             }
-        } else {
-            Ok(DEFAULT_BOUND_PPM)
-        },
-        None => Ok(DEFAULT_BOUND_PPM),
+        }
     }
-}
-
-pub const NOISE_UNKNOWN: String = "better than its base, but no A/A windows bound its noise"
-
-fn qualified(admissions: Map[String, ledger.fold.Admitted], p: Point) -> bool {
-    match map.get(admissions, qualify.series(p.row, p.metric)) {
-        Some(a) => a.method == p.method && option.is_some(a.bound_ppm),
-        None => false,
-    }
+    Error("not calibrated: no admitted A/A windows of this method on \(p.host_id)")
 }
 
 /// Head against base by the metric's direction and the series' bound: a cost that grows past
-/// `head > base * (1 + bound)` regresses; a rate regresses when it falls past the mirror. The
-/// default bound can report a regression, never an improvement.
+/// `head > base * (1 + bound)` regresses; a rate regresses when it falls past the mirror.
 pub fn judge(
     rows: List[model.catalog.Row],
     admissions: Map[String, ledger.fold.Admitted],
@@ -297,7 +232,7 @@ pub fn judge(
     let (Some(bm), Some(hm)) = (value(rows, b), value(rows, h)) else {
         return Unscored(string.from("a value is not an exact decimal in range"))
     }
-    let Some((x, y)) = aligned(bm, hm) else {
+    let Some((x, y)) = qualify.aligned(bm, hm) else {
         return Unscored(string.from("a value is not an exact decimal in range"))
     }
     // Only scheduled rows gate: a receipt-only row is recorded and shown, never gated,
@@ -322,11 +257,7 @@ pub fn judge(
     if worse {
         Regressed
     } else if better {
-        if qualified(admissions, h) {
-            Improved
-        } else {
-            Noisy(string.from(NOISE_UNKNOWN))
-        }
+        Improved
     } else {
         Held
     }
