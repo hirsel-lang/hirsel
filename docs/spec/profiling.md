@@ -1055,6 +1055,9 @@ no row, because lifetimes vary between runs of the same program.
 a unique path suffix on component boundaries. An ambiguous suffix reports the
 matching paths, even if only one contains observations for the requested line.
 
+Code of the core library and code the compiler wrote have a file but no line, so their row
+has the name of the function in `function` and no `line`.
+
 `annotate` returns one row per source line with saved source text and separate
 `cpu`, `remarks` and `allocations` arrays. It sums CPU periods and sample counts
 across the selected functions by source line and event. It aggregates
@@ -1221,7 +1224,8 @@ A `direct_release` row says whether the paths that reach the release leave anyth
 For the first two `fact.needed` is `owns_nothing`, and `pass` and `why` are null: no pass
 follows a move along the paths to a release.
 
-`in_loop` is true for a copy, an allocation or a release inside a loop.
+`in_loop` is true for a copy, an allocation or a release inside a loop. It describes the
+code, does not say how often the loop runs, and has no part in the order of the rows.
 
 The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`,
 `shift` or `conversion` for a check, and `word_update` for an update. `opportunity` is the change that would
