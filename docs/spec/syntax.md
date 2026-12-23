@@ -261,8 +261,8 @@ fn split(x: f32) -> f32 {
 
 A source file is a sequence of items that follow this grammar, and a token that no production
 admits is refused where it stands. The prose after the grammar adds what its productions do not
-show: comparisons do not chain, and a condition or `match` subject that ends in a block is
-written in parentheses.
+show: comparisons do not chain, and a condition, `match` subject or `let else` initializer that
+ends in a block is written in parentheses.
 
 ```ebnf
 (* files and items *)
@@ -436,9 +436,9 @@ declaration. External JSON reads `@wire` on live fields and tagged variants of s
 codec types. `@json(untagged)` requires a structural codec sum. These attributes leave
 the binary codec schema and value bytes unchanged. A `let` without `=` declares an uninitialized slot and must have a name pattern and
 a type ([OWN-5](ownership.md#own-5-availability)); `let x` alone is refused here, at
-`let`. An `if`, `while`, `if let`, `while let`
+`let`. A `let else` initializer and an `if`, `while`, `if let`, `while let`
 or `match` subject cannot end in an unparenthesized block. The rule covers the subject, not
-a guard after `&&` or a `let else` initializer, which may end in a block. `for` patterns, `let` patterns
+a guard after `&&`, which may end in a block. `for` patterns, `let` patterns
 without `else`, and `let`-condition patterns are checked for refutability after parsing
 ([LANG-17](language.md#lang-17-match)). An attribute applies only to its own target:
 `@test`, `@codec_value`, and `@private_kernel` to a function, `@compact` to a `type` that is neither `resource` nor `scoped`; a repeated
