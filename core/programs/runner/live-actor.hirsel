@@ -43,7 +43,6 @@ type StoredFlight {
 type ConnectResult: send =
     ConnectOk(u64, u64, wire_client.Handshaked, Option[wire_client.Route])
     | ConnectErr(u64, u64, wire_client.OpenError, Option[u16], bool)
-    | ConnectRouteErr(u64, u64, std.websocket.Error)
 
 type ConnectJob: send {
     op_id: u64,
@@ -89,7 +88,16 @@ fn run_connect_job(take job: ConnectJob) waits {
             },
             Error(take err) => {
                 // try_send-drop-ok: the 8-slot inbox holds every result; one attempt runs at a time
-                let _ = channel.try_send(done, ConnectRouteErr(op_id, attempt_id, take err))
+                let _ = channel.try_send(
+                    done,
+                    ConnectErr(
+                        op_id,
+                        attempt_id,
+                        Transport(wire_client.route_refusal(take err)),
+                        None,
+                        false,
+                    ),
+                )
                 // wake-only: a pending wake already wakes the receiver
                 let _ = channel.try_send(wake, WAKE_COMPLETION)
                 return
@@ -153,7 +161,6 @@ type ActorState[B: shareable + send, P: send] {
     route_url: Option[(Net, String, Trust, tls.TlsProfile)],
     auto_connect: bool,
     conn_state: ConnectionState,
-    last_close_code: Option[u16],
     terminal: bool,
     published_version: u64,
     attempts: AttemptTracker,
@@ -531,6 +538,8 @@ fn emit_capacity_end[B: shareable + send, P: send](
         return
     }
     a.terminal = true
+    cancel_connect(mut a)
+    let _ = client.client_disconnect(mut a.client)
     let owed = collect_owed_recoveries(a)
     let mut fates = take extra_fates
     for i in 0 .. list.len(a.intents) {
@@ -550,12 +559,10 @@ fn emit_capacity_end[B: shareable + send, P: send](
     let cap_end = CapacityEnd(required, hard: a.limits.hard, owed: take owed)
     let reason = CapacityExceeded(take cap_end)
     let reserve = a.limits.reserve
-    let close_code = a.last_close_code
+    let close_code = client.last_close_code(a.client)
     let _ = publish_unit(mut a, UnitEnded(clone_end_reason(reason), take fates), reserve, true)
     a.conn_state = StateClosed(clone_end_reason(reason))
     emit_notice(mut a, ConnectionChanged(StateClosed(clone_end_reason(reason)), close_code), true)
-    cancel_connect(mut a)
-    let _ = client.client_disconnect(mut a.client)
 }
 
 fn clone_end_reason(r: EndReason) -> EndReason {
@@ -604,7 +611,7 @@ fn enter_terminal[B: shareable + send, P: send](
     }
     a.intents = take kept
     let reserve = a.limits.reserve
-    let close_code = a.last_close_code
+    let close_code = client.last_close_code(a.client)
     let _ = publish_unit(mut a, UnitEnded(clone_end_reason(reason), take fates), reserve, true)
     a.conn_state = StateClosed(clone_end_reason(reason))
     emit_notice(mut a, ConnectionChanged(StateClosed(clone_end_reason(reason)), close_code), true)
@@ -624,7 +631,6 @@ fn start_connect[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
     if let Some(_) = a.connect_task {
         return
     }
-    let last_code = a.last_close_code
     let token = match client.client_begin_token(mut a.client) {
         Ok(take t) => take t,
         Error(BindingRevoked) => {
@@ -640,7 +646,8 @@ fn start_connect[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
             return
         },
         Error(_) => {
-            enter_terminal(mut a, UnboundSession(last_code))
+            let code = client.last_close_code(a.client)
+            enter_terminal(mut a, UnboundSession(code))
             return
         },
     }
@@ -674,7 +681,7 @@ fn start_connect[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
                 _ => StateReconnecting,
             }
             a.conn_state = clone_conn_state(next_state)
-            let code_now = a.last_close_code
+            let code_now = client.last_close_code(a.client)
             emit_notice(mut a, ConnectionChanged(take next_state, code_now), false)
         },
         Error(_) => {
@@ -750,7 +757,6 @@ fn disconnect_flights(mut intents: List[StoredFlight]) -> List[Fate] {
 
 fn handle_disconnect[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
     let code = client.client_disconnect(mut a.client)
-    a.last_close_code = code
     retire_attempt(mut a.attempts)
     a.stalled_frame = None
     a.latest_sent = false
@@ -917,7 +923,6 @@ fn drain_completions[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
                     Ok(_moved) => {
                         a.backoff_ms = 100u64
                         let code_now = client.last_close_code(a.client)
-                        a.last_close_code = code_now
                         let caller = client.bound_caller(a.client)
                         adopt_welcome_caller(mut a, caller)
                         a.conn_state = StateReady
@@ -943,7 +948,6 @@ fn drain_completions[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
                     call_err,
                     refresh,
                 ) = client.client_handshake_failed(mut a.client, take err, code, welcomed)
-                a.last_close_code = client.last_close_code(a.client)
                 match call_err {
                     BindingRevoked => enter_terminal(mut a, Revoked),
                     ConnectDenied => enter_terminal(mut a, Denied),
@@ -962,16 +966,6 @@ fn drain_completions[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
                         schedule_reconnect(mut a)
                     },
                 }
-            },
-            ConnectRouteErr(op_id, attempt_id, _err) => {
-                if !complete_operation(mut a.attempts, op_id, attempt_id) {
-                    continue
-                }
-                if let Some(take h) = replace(mut a.connect_task, None) {
-                    let _ = task.join(take h)
-                }
-                retire_attempt(mut a.attempts)
-                schedule_reconnect(mut a)
             },
         }
     }
@@ -1068,7 +1062,6 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
         route_url: take route_url,
         auto_connect,
         conn_state: StateOpen,
-        last_close_code: None,
         terminal: false,
         published_version: 0u64,
         attempts: attempt_tracker(),
@@ -1156,7 +1149,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
     } else {
         StateClosed(SessionClosed)
     }
-    let last_code = a.last_close_code
+    let last_code = client.last_close_code(a.client)
     let wake_failures = a.wake_failures
     let ActorState(client: take raw_client, ..) = take a
     client.client_close(take raw_client)

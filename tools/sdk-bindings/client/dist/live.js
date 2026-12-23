@@ -294,8 +294,10 @@ export class Client extends Session {
                     (this.options.credential))).then(complete, () => complete()).catch(() => { });
                     break;
                 }
-                case 'RecordLoss':
+                case 'CloseCode':
                     this.closeCode = action.closeCode;
+                    break;
+                case 'RecordLoss':
                     void this.enqueue(async () => {
                         if (!current(this.phase, scope))
                             return;

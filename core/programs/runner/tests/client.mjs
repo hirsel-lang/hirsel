@@ -1633,6 +1633,28 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     h.server.answer(h.server.sockets.at(-1),0,0n,returned(7));await settle();await a;
     h.server.check();
   };
+  // sdk.md: the close code is the latest loss's, "with no code when none arrived". The client ends
+  // each second attempt itself, so the 1012 of the connection before is not that loss's code.
+  tests.client_ended_attempt_reports_no_close_code=async()=>{
+    const cases={
+      malformed:{state:'Incompatible',frame:{tag:'Placed',value:{tag:'Ready',value:0}}},
+      subject:{state:'SubjectTooLong',frame:{tag:'SubjectTooLong',values:[64n,71n]}},
+      behind:{state:'Behind',frame:{tag:'RefusedOpen',value:{tag:'Behind',value:{store:{hi:0n,lo:0n},branch:0,version:4n}}}},
+    };
+    for(const [name,{state,frame}] of Object.entries(cases)) {
+      const states=[];
+      const h=await setup(new Memory(),{tap:true});await ready(h);
+      h.client.observeState((value,code)=>states.push([value,code]));
+      h.server.welcome=false;
+      h.server.close(h.server.sockets[0],1012);await settle();
+      assert.deepEqual(states.at(-1),['Backoff',1012],name);
+      await h.time.advance(200);
+      assert.equal(h.server.sockets.length,2,name);
+      h.server.emit(h.server.sockets[1],frame);await settle();
+      assert.deepEqual(states.at(-1),[state,undefined],name);
+      assert.equal(h.client.lastCloseCode,undefined,name);
+    }
+  };
   tests.gone_entry_does_not_resend_or_disable_other_entries=async()=>{
     const h=await setup(new Memory(),{wants:[want,other],kinds:['transact','transact']});await ready(h);
     const pending=h.client.call(want,bytes(7),x=>x);await settle();

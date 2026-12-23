@@ -231,7 +231,7 @@ export class Tap {
             }
         }
         for (const action of result.actions) {
-            if (action.tag === 'RecordLoss')
+            if (action.tag === 'CloseCode')
                 this.closeCode = action.closeCode;
             if (action.tag === 'State') {
                 entry.state = this.state = action.state;

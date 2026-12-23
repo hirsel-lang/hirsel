@@ -55,7 +55,8 @@ export type Event =
 
 export type Action =
   | {tag: 'CancelTimers' | 'ClearSubscriptions' | 'CloseSocket' | 'OpenSocket' | 'SendHello' | 'ResetReady' | 'ContinueFrame'}
-  | {tag: 'RecordLoss'; closeCode?: number}
+  | {tag: 'RecordLoss'}
+  | {tag: 'CloseCode'; closeCode?: number}
   | {tag: 'Begin' | 'SendPending'}
   | {tag: 'State'; state: 'Connecting' | 'Ready' | 'Backoff' | 'ConnectDenied' | 'BindingRevoked' | 'CredentialNeeded' | 'Incompatible' | 'Unbound' | 'SubjectTooLong' | OpenRefusal['tag'] | Stopped}
   | {tag: 'RefreshCredential'; reason: CredentialReason}
@@ -92,6 +93,9 @@ export const credential = (phase: Phase): Uint8Array | undefined =>
   'credential' in phase ? phase.credential?.bytes : undefined;
 const nextBackoff = (maxMs: number) => Math.min(10000, maxMs * 2);
 const teardown: readonly Action[] = [{tag: 'CancelTimers'}, {tag: 'CloseSocket'}, {tag: 'ClearSubscriptions'}];
+
+// The client ends this connection itself, so its loss has no peer Close code (sdk.md `lastCloseCode`).
+const hangUp = ({phase, actions}: Transition): Transition => change(phase, {tag: 'CloseCode'}, ...actions);
 
 function begin(phase: Dormant, {hasCredentialSource}: StepContext): Transition {
   const epoch = phase.epoch + 1;
@@ -223,7 +227,8 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
         const {credential, backoff} = phase;
         const loss = socketLoss(phase, event.code);
         return change({tag: 'Losing', epoch: phase.epoch + 1, credential, backoff, loss},
-          ...teardown, {tag: 'RecordLoss', closeCode: loss.closeCode});
+          {tag: 'CloseCode', closeCode: loss.closeCode},
+          ...teardown, {tag: 'RecordLoss'});
       }
       break;
     case 'LossRecorded':
@@ -241,7 +246,7 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
       break;
     case 'Transient':
     case 'Incompatible':
-      if (connected(phase)) return lose(phase, event, ctx);
+      if (connected(phase)) return hangUp(lose(phase, event, ctx));
       break;
     case 'CredentialLost':
     case 'Unbound':
@@ -250,8 +255,10 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
         return change({...phase, credential: undefined, request: {tag: 'Refresh', refused: phase.credential.bytes}},
           ...teardown, {tag: 'State', state: 'CredentialNeeded'});
       }
-      if (connected(phase) || phase.tag === 'Backoff')
-        return event.tag === 'Unbound' ? unbound(phase) : lose(phase, event, ctx);
+      if (connected(phase) || phase.tag === 'Backoff') {
+        const next = event.tag === 'Unbound' ? unbound(phase) : lose(phase, event, ctx);
+        return phase.tag === 'Backoff' ? next : hangUp(next);
+      }
       break;
     case 'Frame': {
       if (!connected(phase)) break;
@@ -262,14 +269,14 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
           refusal = {tag: 'Behind', applied: frame.value.value};
         if (frame.tag === 'Reset' && frame.values[3].length === 0 && frame.values[4].length === 0)
           refusal = {tag: 'BookmarkReset'};
-        if (refusal) return change({...phase, ...refusal, epoch: phase.epoch + 1}, ...teardown,
-          {tag: 'State', state: refusal.tag}, {tag: 'RejectReady', code: refusal.tag});
+        if (refusal) return hangUp(change({...phase, ...refusal, epoch: phase.epoch + 1}, ...teardown,
+          {tag: 'State', state: refusal.tag}, {tag: 'RejectReady', code: refusal.tag}));
       }
       if (phase.tag === 'AwaitWelcome' && frame.tag === 'SubjectTooLong') {
         const [limit, actual] = frame.values;
-        return change({tag: 'SubjectTooLong', epoch: phase.epoch + 1, limit, actual}, ...teardown,
+        return hangUp(change({tag: 'SubjectTooLong', epoch: phase.epoch + 1, limit, actual}, ...teardown,
           {tag: 'State', state: 'SubjectTooLong'}, {tag: 'RejectReady', code: 'SubjectTooLong'},
-          {tag: 'RejectCalls', code: 'SubjectTooLong'});
+          {tag: 'RejectCalls', code: 'SubjectTooLong'}));
       }
       if (phase.tag === 'AwaitWelcome' && frame.tag === 'Welcome')
         return change({...phase, tag: 'Binding'}, {tag: 'BindWelcome', frame});
@@ -299,7 +306,7 @@ export function transition(phase: Phase, event: Event, ctx: StepContext): Transi
             return change(phase, {tag: 'Update', frame}, {tag: 'ContinueFrame'});
         }
       }
-      return lose(phase, {tag: 'Incompatible', code: 1008}, ctx);
+      return hangUp(lose(phase, {tag: 'Incompatible', code: 1008}, ctx));
     }
     case 'WelcomeBound':
       if (phase.tag === 'Binding') {

@@ -176,8 +176,8 @@ export class Client extends Session implements EventTransport {
           void Promise.resolve(reason).then(this.options.credential!).then(complete, () => complete()).catch(() => {});
           break;
         }
+        case 'CloseCode': this.closeCode = action.closeCode; break;
         case 'RecordLoss':
-          this.closeCode = action.closeCode;
           void this.enqueue(async () => {
             if (!current(this.phase, scope)) return;
             await this.noteLost([...this.lanes.values()]);

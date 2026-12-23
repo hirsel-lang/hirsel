@@ -264,7 +264,7 @@ export class Tap {
     }
 
     for (const action of result.actions) {
-      if (action.tag === 'RecordLoss') this.closeCode = action.closeCode;
+      if (action.tag === 'CloseCode') this.closeCode = action.closeCode;
       if (action.tag === 'State') { entry.state = this.state = action.state; this.diagnoseState(sequence, action.state, input, prior, result); }
       if (action.tag === 'BindWelcome') this.diagnoseIdentity(sequence, action.frame.values);
       if (action.tag === 'WindowRefused') {

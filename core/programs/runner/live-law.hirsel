@@ -122,7 +122,13 @@ fn wait_until_ready[B: shareable + send, P: send](
 
 type ScriptMode: key + send = ModeNeedBudget | ModeOverHard | ModeFullOutput | ModeReleaseAfterClose
 
-fn script_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock, take mode: ScriptMode) waits {
+type ScriptSocket {
+    reader: std.wsock.Reader,
+    writer: std.wsock.Writer,
+    out: std.wsock.Outbound,
+}
+
+fn script_accept(inbox: Inbox[std.wsock.Dial], clock: Clock) -> ScriptSocket waits {
     let cfg = std.wsock.defaults(std.http_origin.native_origin())
     let pool = result.unwrap(std.wsock.pending(cfg))
     let pending_slot = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
@@ -140,6 +146,15 @@ fn script_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock, take mode: Scrip
         fail("expected Hello")
     }
     std.wsock.hello_accepted(take opening)
+    ScriptSocket(reader: take r, writer: take w, out: take out)
+}
+
+fn script_welcome(
+    mut w: std.wsock.Writer,
+    mut out: std.wsock.Outbound,
+    clock: Clock,
+    subject: Bytes,
+) waits {
     let grant = runner.CallCredit(
         calls: 8u64,
         byte_count: 65536u64,
@@ -151,7 +166,7 @@ fn script_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock, take mode: Scrip
         mut out,
         clock,
         Welcome(
-            store.Caller(issuer: 2u8, subject: b"live"),
+            store.Caller(issuer: 2u8, subject: clone(subject)),
             1u64,
             grant,
             65536u32,
@@ -168,6 +183,18 @@ fn script_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock, take mode: Scrip
     )
     send_wire_frame(mut w, mut out, clock, Placed(Ready(0u32)))
     send_wire_frame(mut w, mut out, clock, Placed(Ready(1u32)))
+}
+
+fn script_peer(take inbox: Inbox[std.wsock.Dial], clock: Clock, take mode: ScriptMode) waits {
+    let ScriptSocket(
+        reader: take input,
+        writer: take writer,
+        out: take outgoing,
+    ) = script_accept(inbox, clock)
+    let mut r = take input
+    let mut w = take writer
+    let mut out = take outgoing
+    script_welcome(mut w, mut out, clock, b"live")
     match mode {
         ModeNeedBudget => {
             let Subscribe(
@@ -850,6 +877,152 @@ pub fn live_release_credits_survive_a_full_release_inbox(
     let report = close(take s)
     if report.held_pages_at_close != 0u64 {
         fail("released pages stayed held: their credits were dropped")
+    }
+    Ok(())
+}
+
+type SecondAttempt: key + send = OtherCaller | SourceEnded | ClosesWith(u16) | RefusesSubject
+
+fn send_close(mut w: std.wsock.Writer, mut out: std.wsock.Outbound, clock: Clock, code: u16) waits {
+    let payload: Bytes = [int.narrow(code >> 8u16), int.narrow(code & 255u16)]
+    result.unwrap(wire_client.send(mut w, mut out, 8u8, payload, clock))
+}
+
+// Serves one bound connection, closes it with 1012, then answers the reconnect as `second` says.
+fn reconnect_peer(
+    take inbox: Inbox[std.wsock.Dial],
+    clock: Clock,
+    second: SecondAttempt,
+    take source: credential.Handle,
+) waits {
+    for attempt in 0 .. 2u64 {
+        let ScriptSocket(
+            reader: take input,
+            writer: take writer,
+            out: take outgoing,
+        ) = script_accept(inbox, clock)
+        let mut r = take input
+        let mut w = take writer
+        let mut out = take outgoing
+        if attempt == 0u64 {
+            script_welcome(mut w, mut out, clock, b"live")
+            send_close(mut w, mut out, clock, 1012u16)
+        } else {
+            match second {
+                OtherCaller => script_welcome(mut w, mut out, clock, b"other"),
+                SourceEnded => {
+                    // Another holder of the credential has its token refused. The source has no
+                    // new one, so it ends while this handshake is still open.
+                    let mut other = credential.handle_session(credential.copy_handle(source))
+                    let _ = result.unwrap(credential.current(mut other))
+                    if let Ok(_) = credential.refused(mut other) {
+                        fail("the source issued a refused token again")
+                    }
+                    script_welcome(mut w, mut out, clock, b"live")
+                },
+                ClosesWith(code) => send_close(mut w, mut out, clock, code),
+                RefusesSubject => {
+                    send_wire_frame(mut w, mut out, clock, SubjectTooLong(4u64, 5u64))
+                },
+            }
+        }
+        while let Ok(_) = wire_client.receive(mut r, mut w, mut out, clock, Never) {}
+    }
+}
+
+fn ends_as(second: SecondAttempt, got: EndReason) -> bool {
+    match (second, got) {
+        (OtherCaller, SessionFenced) => true,
+        (SourceEnded, UnboundSession(None)) => true,
+        (RefusesSubject, SubjectLimit(4u64, 5u64)) => true,
+        (ClosesWith(4404u16), IncompatibleWire(4404u16)) => true,
+        (ClosesWith(1008u16), UnboundSession(Some(1008u16))) => true,
+        _ => false,
+    }
+}
+
+// sdk.md: the close code is the latest loss's, "with no code when none arrived". So an ending
+// names what the peer sent on the attempt that failed, never the 1012 of the connection before.
+@test
+pub fn live_ending_reports_the_failed_attempts_close_code(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), ()] waits {
+    let cases: List[
+        (SecondAttempt, Option[u16]),
+    ] = [
+        (OtherCaller, None),
+        (SourceEnded, None),
+        (RefusesSubject, None),
+        (ClosesWith(4404u16), Some(4404u16)),
+        (ClosesWith(1008u16), Some(1008u16)),
+    ]
+    for (second, code) in cases {
+        let (dialer, take inbox) = result.unwrap(std.wsock.dials(1u64))
+        let (
+            take source,
+            take owner,
+        ) = result
+            .unwrap(credential.source(
+            tasks,
+            client.worker_cost(CredentialSource),
+            b"token",
+            fn(token: Bytes) -> Option[credential.Issued] {
+                Some(credential.Issued(token: Clear(clone(token)), serial: 0u64))
+            },
+        ))
+        let peer = task.spawn(
+            tasks,
+            bytes 1048576u64,
+            take inbox,
+            clock,
+            second,
+            credential.copy_handle(source),
+            reconnect_peer,
+        )
+        let (wake_tx, wake_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+        let limits = default_limits(credential.shared(source))
+        let mut s = result
+            .unwrap(open_notifying(
+            tasks,
+            clock,
+            random,
+            default_access(Dial(dialer), credential.shared(source)),
+            limits,
+            law_binding(),
+            wake_tx,
+            1u64,
+            posted_wake(),
+        ))
+        let until = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
+        let mut lost_first = false
+        loop {
+            match pull(mut s, limits.hard) {
+                Notice(ConnectionChanged(StateReconnecting, Some(1012u16))) => {
+                    lost_first = true
+                },
+                Notice(ConnectionChanged(StateClosed(got), got_code)) => {
+                    assert(lost_first, "the first connection's 1012 was not reported")
+                    assert(ends_as(second, got), "the session ended for another reason")
+                    assert(got_code == code, "the final notice names another attempt's close code")
+                    break
+                },
+                Notice(_) => (),
+                Page(take p) => release(take p),
+                NeedBudget(_) => fail("an end page exceeded the hard budget"),
+                Empty => {
+                    if let Error(_) = channel.receive_until(wake_rx, At(clock, until)) {
+                        fail("timed out before the session ended")
+                    }
+                },
+            }
+        }
+        let report = close(take s)
+        assert(report.last_close_code == code, "the close report names another attempt's code")
+        result.unwrap(task.join(take peer))
+        let _ = take source
+        result.unwrap(task.join(take owner))
     }
     Ok(())
 }

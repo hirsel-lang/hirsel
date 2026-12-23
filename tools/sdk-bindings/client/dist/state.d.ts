@@ -151,6 +151,8 @@ export type Action = {
     tag: 'CancelTimers' | 'ClearSubscriptions' | 'CloseSocket' | 'OpenSocket' | 'SendHello' | 'ResetReady' | 'ContinueFrame';
 } | {
     tag: 'RecordLoss';
+} | {
+    tag: 'CloseCode';
     closeCode?: number;
 } | {
     tag: 'Begin' | 'SendPending';
