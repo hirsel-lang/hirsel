@@ -925,8 +925,9 @@ neighbors record everything it emits in full. Replay never runs opaque helper un
 emits an explicit partial verdict (`replay: sealed: n of m units; opaque: k`) rather than
 reporting an unqualified `Sealed`.
 
-These capture and replay outcomes apply on recording-capable runtimes.
-Hirsel refuses such requests [before tape execution](../recording.md#recording-builds).
+These capture and replay outcomes apply on recording-capable runtimes. The
+[standalone recording entry](../recording.md#recording-builds) instead refuses every
+program with foreign code before it runs.
 
 | command | outcome |
 |---|---|

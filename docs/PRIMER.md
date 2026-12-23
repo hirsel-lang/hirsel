@@ -2,9 +2,8 @@
 
 Hirsel is a systems language with value semantics, local mutation, and explicit
 capabilities. CI checks the `hirsel` blocks below. A `// refused: RULE, why`
-comment marks a line the compiler rejects. For the rule, run `hirsel explain OWN-7`
-or list all rule IDs with `hirsel explain --list`. For everything else, run
-`hirsel explain index`.
+comment marks a line the compiler rejects. Run `hirsel explain OWN-7` for a rule,
+`hirsel explain --list` for all rule IDs and `hirsel explain index` for everything else.
 
 ## 1. A first program
 
@@ -95,7 +94,7 @@ fn f() -> u64 { let x = 7; x }                            // refused: LANG-11, 7
 fn g() -> List[u64] { let xs = list.new(); xs }           // refused: LANG-12, xs needs List[u64]
 ```
 
-Use a binding type or an ascription `(e : T)` to fix open type parameters.
+A binding type or an ascription `(e : T)` fixes open type parameters.
 On a direct call to a named generic function, `f::[T](x)` supplies every non-region
 type argument in declaration order. Region arguments are inferred.
 
@@ -153,8 +152,8 @@ fn add(mut xs: List[u64]) {}
 fn g(mut xs: List[u64]) { add(xs) } // refused: OWN-7, needs mut xs
 ```
 
-Use `take` to move from a place. Pass fresh values bare. For a parameter
-`bytes n: u64`, write `bytes e` at the call site; for `steps`, write `steps e`. A read-only view prevents
+Use `take` to move from a place. Pass fresh values bare. A parameter
+`bytes n: u64` takes `bytes e` at the call site; `steps` takes `steps e`. A read-only view prevents
 writes to its place until the last use that can still be reached.
 
 ```hirsel
@@ -292,9 +291,9 @@ fn stamp(c: Clock) -> u64 { host.mono_ns(c) }
 fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, missing Clock argument
 ```
 
-A function that calls a `waits` function declares `waits`. A function may also declare
-`waits` as a conservative bound. Program entry and finalizers have their
-own rules. A waiting operation may observe cancellation. Tasks share nothing:
+A function that calls a `waits` function declares `waits`; any other may, as a
+conservative bound. Program entry and finalizers have their own rules. A waiting
+operation may observe cancellation. Tasks share nothing:
 `task.spawn(tasks, bytes n, take tx, take message, deliver)` runs `deliver` in a new task with two
 `send` inputs. Supply one input per worker parameter, or none if it has none.
 `task.cancel_join` cancels and joins a task. Channels carry values between tasks. To isolate work into a separate **unit** (no shared
@@ -334,7 +333,7 @@ fn greets(out: Stdout) -> Result[(), WriteError] waits { stdout.write(out, "hi\n
 so the runner prints it. [Testing idioms](COOKBOOK.md#9-testing).
 
 In `hirsel.hdata`, [`tests.grants`](spec/hdata.md#tests) takes `[Stdout]` for
-`greets`. Separately, [`program.grants`](spec/hdata.md#program) takes
+`greets`; [`program.grants`](spec/hdata.md#program) takes
 `Some([Stdout])` for a main function that needs it:
 
 ```hdata
@@ -382,8 +381,8 @@ before writing a library. [Capability map](../core/std/CAPABILITIES.md).
 
 ### Places
 
-A Place has durable state and named entries. Use `hirsel new notes --place` to create
-one and `hirsel dev` from the package directory to serve it locally. Declare multi-member
+A Place has durable state and named entries. `hirsel new notes --place` creates
+one and `hirsel dev` in the package directory serves it locally. Declare multi-member
 composition and deployment policy in `app.hirsel` (with authority ceilings in `hirsel.hdata`).
 A `Places` capability admits calls to
 configured places. `places.ensure_from(p, key, seed, parent_key, expected_source, at, intent)`

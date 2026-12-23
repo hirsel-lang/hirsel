@@ -210,12 +210,21 @@ The runner runs the exact encoded candidate twice on the same executable before 
 
 ## Record and replay (`hirsel run --record`, `hirsel tape replay`)
 
-Hirsel refuses local tape capture and replay. Use `--sim-replay` for a
-simulation token and `--laws` to observe law outcomes. Neither option
-records host I/O. See [Recording and replay](recording.md#recording-builds)
-for the exact refusals and the contract for recording-capable runtimes.
+On Linux x86-64, `hirsel run PACKAGE --record PATH` records a qualified
+standalone program to a new tape and retains its image. `hirsel tape replay PATH`
+runs that image on the recorded observations with no program grants, and exits 0
+when the run matches. The program must use the scoped runtime and take only
+`Clock`, `Tasks` and `Cores=N` grants. Other grants, Secret bindings and foreign
+code are refused. `hirsel test PACKAGE --all --replay` records and replays each
+selected scoped test under the same limits. See
+[Recording builds](recording.md#recording-builds) for the supported operations and
+exact refusals.
 
-On those runtimes, a root that reaches native foreign code cannot be
-recorded. Spawned helpers that reach native code are opaque during
+`--sim-replay` takes a simulation token and `--laws` observes law outcomes.
+Neither records host I/O.
+
+The contract for [recording-capable runtimes](recording.md#recording-capable-runtimes)
+is broader. There, a root that reaches native foreign code still cannot be
+recorded, and spawned helpers that reach native code are opaque during
 replay ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
 Keep durable state and crash-safe side effects in [Place Store](/docs/place-store/).

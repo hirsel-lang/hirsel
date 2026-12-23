@@ -100,7 +100,7 @@ Three enforcement gates keep native FFI visible from manifest to launch:
 
 ### Recording refusal (`FFI-8`)
 
-Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. Hirsel refuses [tape capture and replay](recording.md#recording-builds). On recording-capable runtimes the following rules apply when the root reaches native code.
+Native archive code is trusted and unchecked: Hirsel cannot observe its syscalls, memory writes, or hidden threads. The [standalone recording entry](recording.md#recording-builds) therefore refuses to record any program with foreign code. On other recording-capable runtimes the following rules apply when the root reaches native code.
 
 - `hirsel tape replay` exits 2 before building or executing native code.
 - `hirsel test --all --replay` fails each native-foreign test individually.

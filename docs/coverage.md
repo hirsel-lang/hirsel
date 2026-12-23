@@ -131,7 +131,7 @@ before user code runs, as it does `HIRSEL_LAWS`. A child process the test starts
 inherit it.
 
 Coverage and law observation are independent of tape capture. `hirsel test`
-refuses `--replay` even with coverage enabled.
+refuses `--replay` together with `--coverage`.
 
 ## Sites
 
@@ -292,8 +292,9 @@ refused with `--failed`, `--fail-each`, `--fixture` and `--link-only`, and for t
 rows and its coverage row, and `--json` carries both. The two observations are separate.
 Coverage never enters a law row or `law_strength`, and never creates a `sometimes`.
 
-**`--replay --coverage`** requires a recording-capable runtime. It takes the
-profile from the recorded run. Replay writes none.
+**`--replay --coverage`** is refused by the standalone recording entry. On a
+recording-capable runtime that supports it, the profile comes from the recorded run.
+Replay writes none.
 
 **`--coverage-targets FILE`** reads one JSON object on each line:
 `{"file": "tiered.hirsel", "begin_line": 200, "end_line": 260}`. Lines are 1-based and both

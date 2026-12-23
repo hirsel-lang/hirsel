@@ -292,10 +292,12 @@ target.
 
 ## Record and replay
 
-The compiler accepts `--set build.recording=false` on local source builds and runs.
-It cannot capture or replay tapes. Neither `--release` nor a runtime path
-enables recording. See the [recording refusals](recording.md#recording-builds)
-for exit codes and diagnostics. Use `hirsel test --all app --laws` to
+On Linux x86-64, `hirsel run PACKAGE --record PATH` captures a tape of a qualified
+standalone program and `hirsel tape replay PATH` replays it. On a local build or run,
+`--set build.recording=true` selects the recording shell with capture initially off.
+Neither `--release` nor a runtime path enables recording. See
+[recording builds](recording.md#recording-builds) for supported programs, exit codes
+and diagnostics. Use `hirsel test --all app --laws` to
 observe law outcomes without a tape.
 
 ## Symbolize a runtime panic
@@ -352,7 +354,8 @@ the lines below it repeat the test's stdout and give a `repro:` command that rer
 that test alone at its seed with the same settings. `--failed` reruns what failed last
 time and `--list` prints the selection without running it
 ([selection and scheduling](spec/cli-tools.md#test-selection-and-scheduling)).
-`hirsel test` refuses `--debug` because failure tapes require a recording runtime.
+`hirsel test` refuses `--debug` because the standalone recording entry cannot keep
+bounded failure tapes for determined tests.
 Each row says `cached` or `executed`. See [test rounds and explanation](spec/cli.md#test-rounds-and-explanation)
 for pass lookup, forced execution and seed options. Use `-j N` to run tests in parallel.
 
