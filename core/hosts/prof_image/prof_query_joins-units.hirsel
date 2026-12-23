@@ -261,7 +261,7 @@ fn scan_runtime_counters(
         }
     }
     Ok(RuntimeCounterTables(
-        waits: build_task_waits(p, turns, limit),
+        waits: build_task_waits(p, turns, limit)?,
         turns: prof_export.capped(take turns, limit),
         searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
         workers: prof_export.capped(take workers, limit),
@@ -271,16 +271,22 @@ fn scan_runtime_counters(
 }
 
 // Closed `ready`, `waiting` and `queued` spans by cause. `woken` counts the
-// waits that an observed wake ended; every other wait ran until dispatch.
-// `open` and `gap` spans have no trustworthy end and enter no time.
+// waits that one observed wake ended, and `ambiguous` those that several wakes at the same
+// instant could have ended; every other wait ran until dispatch. `elapsed_ns` is the time
+// with at least one such span in progress, open ones included through the end of the
+// capture. `total_ns` adds up the closed spans' lengths and `open_ns` how long the open ones
+// had lasted. A `gap` span has no trustworthy end and enters no time.
 pub type TaskWait {
     state: String,
     cause: String,
     spans: u64,
     woken: u64,
+    ambiguous: u64,
     open: u64,
     gap: u64,
+    elapsed_ns: u64,
     total_ns: Option[u64],
+    open_ns: u64,
     p50_ns: Option[u64],
     p95_ns: Option[u64],
     p99_ns: Option[u64],
@@ -289,7 +295,11 @@ pub type TaskWait {
 
 type WaitGroup {
     row: TaskWait,
+    // Closed spans, and open ones through the end of the capture.
+    seen: List[(u64, u64)],
     spans: List[u64],
+    // The least each span without an end can have lasted.
+    least: List[u64],
 }
 
 fn wait_group(
@@ -305,16 +315,31 @@ fn wait_group(
                 cause: clone(cause),
                 spans: 0,
                 woken: 0,
+                ambiguous: 0,
                 open: 0,
                 gap: 0,
+                elapsed_ns: 0,
+                open_ns: 0,
                 total_ns: None,
                 p50_ns: None,
                 p95_ns: None,
                 p99_ns: None,
                 max_ns: None,
             ),
-            spans: list.new(),
+            seen: [],
+            spans: [],
+            least: [],
         ),
+    }
+}
+
+fn add_open(mut g: WaitGroup, ends: OpenSpans, start: u64) {
+    let ns = open_since(ends, start)
+    g.row.open += 1
+    g.row.open_ns += ns
+    list.push(mut g.least, ns)
+    if ns > 0 {
+        list.push(mut g.seen, (start, ends.last))
     }
 }
 
@@ -322,11 +347,14 @@ fn build_task_waits(
     p: hprof_format.Hprof,
     turns: List[QueueTurn],
     limit: u64,
-) -> prof_export.Table[TaskWait] {
+) -> Result[prof_export.Table[TaskWait], String] {
     let mut groups: Map[(String, String), WaitGroup] = map.new()
-    let mut wakes: std.set.Set[(u64, u64)] = std.set.new()
+    let ends = open_spans(p)?
+    let mut wakes: Map[(u64, u64), u64] = map.new()
     for e in p.causal_edges {
-        let _ = std.set.insert(mut wakes, (e.dst_task_id, e.ts_ns))
+        let key = (e.dst_task_id, e.ts_ns)
+        let n = option.unwrap_or(option.copied(map.get(wakes, key)), 0)
+        map.insert(mut wakes, key, n + 1)
     }
     for s in p.task_slices {
         if s.state != "ready" && s.state != "waiting" {
@@ -335,7 +363,7 @@ fn build_task_waits(
         let cause = match s.wait_reason {
             Some("step_slice") => clone("yield"),
             Some(reason) => clone(reason),
-            None => if std.set.contains(wakes, (s.task_id, s.start_ns)) {
+            None => if map.contains(wakes, (s.task_id, s.start_ns)) {
                 clone("wake")
             } else if p.tasks[s.task_id - 1].start_ns == Some(s.start_ns) {
                 clone("spawn")
@@ -347,26 +375,39 @@ fn build_task_waits(
         match s.end_ns {
             Some(end) if option.is_none(s.boundary) => {
                 list.push(mut g.spans, int.saturating_sub(end, s.start_ns))
-                if s.state == "waiting" && std.set.contains(wakes, (s.task_id, end)) {
-                    g.row.woken += 1
+                list.push(mut g.seen, (s.start_ns, end))
+                if s.state == "waiting" {
+                    match map.get(wakes, (s.task_id, end)) {
+                        None => {},
+                        Some(1) => {
+                            g.row.woken += 1
+                        },
+                        Some(_) => {
+                            g.row.ambiguous += 1
+                        },
+                    }
                 }
             },
             Some(_) => {
                 g.row.gap += 1
+                list.push(mut g.least, 0)
             },
-            None => {
-                g.row.open += 1
-            },
+            None => add_open(mut g, ends, s.start_ns),
         }
         map.insert(mut groups, (clone(s.state), take cause), take g)
     }
     for t in turns {
         let cause = option.unwrap_or(clone(t.post), "unknown")
         let mut g = wait_group(mut groups, "queued", cause)
-        match t.delay {
-            Some(ns) => list.push(mut g.spans, ns),
-            None => {
-                g.row.open += 1
+        match (t.posted, t.claimed) {
+            (Some(start), Some(end)) => {
+                list.push(mut g.spans, end - start)
+                list.push(mut g.seen, (start, end))
+            },
+            (Some(start), None) => add_open(mut g, ends, start),
+            _ => {
+                g.row.gap += 1
+                list.push(mut g.least, 0)
             },
         }
         map.insert(mut groups, ("queued", take cause), take g)
@@ -375,46 +416,36 @@ fn build_task_waits(
     for (_, g) in groups {
         let mut spans = clone(g.spans)
         std.list.sort_ordered(mut spans)
+        let mut least = clone(g.least)
+        list.append(mut least, clone(spans))
+        std.list.sort_ordered(mut least)
         let mut row = clone(g.row)
-        let n = list.len(spans)
-        let all = n + row.open + row.gap
-        row.spans = n
-        if n != 0 {
+        row.spans = list.len(spans)
+        if !list.is_empty(spans) {
             let mut total = 0u64
             for ns in spans {
                 total += ns
             }
             row.total_ns = Some(total)
-            row.max_ns = Some(spans[n - 1])
-            // A censored span could still move a percentile above the closed ones.
-            row.p50_ns = if (50 * all + 99) / 100 <= n {
-                nearest_rank(spans, 50)
-            } else {
-                None
-            }
-            row.p95_ns = if (95 * all + 99) / 100 <= n {
-                nearest_rank(spans, 95)
-            } else {
-                None
-            }
-            row.p99_ns = if (99 * all + 99) / 100 <= n {
-                nearest_rank(spans, 99)
-            } else {
-                None
-            }
         }
+        let (covered, _) = merged(clone(g.seen))
+        row.elapsed_ns = covered
+        row.p50_ns = bounded_rank(spans, least, 50)
+        row.p95_ns = bounded_rank(spans, least, 95)
+        row.p99_ns = bounded_rank(spans, least, 99)
+        row.max_ns = bounded_rank(spans, least, 100)
         list.push(mut rows, take row)
     }
     std.list.sort_stable(
         mut rows,
         scoped fn(a: TaskWait, b: TaskWait) -> Order {
             std.order.then(
-                order.compare(b.total_ns, a.total_ns),
+                order.compare(b.elapsed_ns, a.elapsed_ns),
                 std.order.then(order.compare(a.state, b.state), order.compare(a.cause, b.cause)),
             )
         },
     )
-    prof_export.capped(take rows, limit)
+    Ok(prof_export.capped(take rows, limit))
 }
 
 pub type UnitsResult {
@@ -676,9 +707,12 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
             "cause",
             "spans",
             "woken",
+            "ambiguous",
             "open",
             "gap",
+            "elapsed_ns",
             "total_ns",
+            "open_ns",
             "p50_ns",
             "p95_ns",
             "p99_ns",
@@ -690,9 +724,12 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
             std.json.builder_string(mut out, r.cause)
             prof_export.write_count(mut out, r.spans)
             prof_export.write_count(mut out, r.woken)
+            prof_export.write_count(mut out, r.ambiguous)
             prof_export.write_count(mut out, r.open)
             prof_export.write_count(mut out, r.gap)
+            prof_export.write_count(mut out, r.elapsed_ns)
             prof_export.write_optional_count(mut out, r.total_ns)
+            prof_export.write_count(mut out, r.open_ns)
             prof_export.write_optional_count(mut out, r.p50_ns)
             prof_export.write_optional_count(mut out, r.p95_ns)
             prof_export.write_optional_count(mut out, r.p99_ns)

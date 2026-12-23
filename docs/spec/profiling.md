@@ -801,7 +801,9 @@ decides most of the elapsed time.
 requests and gives the average of each. Otherwise it covers the whole run. With task records it
 starts at the end of the request and walks back. While the task runs, the time is its own. When
 the task waited and another task woke it, the wait is replaced by what the waking task was doing.
-A wait that something outside the program ended, such as a timer, stays a wait. So every
+A wait that something outside the program ended, such as a timer, stays a wait. So does one
+whose waker is `ambiguous` because several wakes were recorded at the instant it ended, one
+still open when the capture ended, and one with no recorded end. Each says which it is. So every
 nanosecond of the request has one owner, waits that overlap are counted once, and work that ran
 beside the path has no share, because ending it sooner would save nothing. The parts always add
 up to the elapsed time.
@@ -1336,14 +1338,25 @@ wait belongs to the sync. When groups share a sync, each group links to
 that sync and directly to its own durable prefix. Each acknowledgement's
 wait belongs to its prefix so the other group cannot inherit its release.
 
-`stage_busy` holds each stage's busy time as the union of its closed
-intervals, so overlapping intervals of one stage count once, with their
-count, summed width and bytes. `stage_limit` ranks the stages by busy time
-and gives occupancy over `join_window_ns`, cost per item (busy time divided
-by width) and cost per interval. A sync of width 40 adds its time once.
-`stage_duration` summarizes each `(stage, entity_kind)` pair's closed
-interval durations (`min_ns`, nearest-rank `p50_ns`/`p95_ns`/`p99_ns`,
-`max_ns`, `total_ns`), per-item vs per-interval cost and `boundary_intervals`.
+`limits` ranks the stages by `busy_ns`, the time with at least one interval of
+the stage in progress. Overlapping intervals count once there, and `summed_ns`
+adds their lengths up instead; the two are never added together. A sync of
+width 40 adds its time once. An `open` interval counts in both through the end
+of the capture, and in `open_intervals`. It does not when task or timing
+records were lost after it began, because its end may be among them. Such an
+interval, like an `unopened`, `reopened` or `gap` one, is in
+`unsure_intervals` and enters neither time. At its widest it would raise the
+busy time to `most_busy_ns`. `rank` is null when that could move a stage past
+another. `occupancy` is over `join_window_ns`, the length of the capture. The
+costs per item and per interval are null for a stage with any interval that is
+not closed.
+
+`durations` summarizes each `(stage, entity_kind)` pair's closed intervals, with
+their lengths added up in `total_ns`, and counts the rest in
+`boundary_intervals`. The minimum, the nearest-rank percentiles and the maximum
+here and in `request_latency` rank every interval. One that is not closed
+counts as at least its time so far when it is `open`, and otherwise as of any
+length. A value that such a length could change is null.
 
 `request_stage_span` splits each closed `request` interval among the closed
 intervals of the request, its members and the transitive containers of
@@ -1352,7 +1365,7 @@ started last owns the time. Time no interval covers is `unattributed`;
 attribution never crosses a missing boundary. `request_latency` ranks the
 requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
-every request it released and once in `stage_busy`.
+every request it released and once in `limits`.
 
 The `observation` that opens the result says whether the capture recorded
 marks, links and counters at all. Its `status` is `observed`, `partial` or
@@ -1501,10 +1514,15 @@ done. The Unit ID is its pool key; a task's `unit_id` is its scheduler.
 `task_waits` in `prof units` groups task spans by state and cause.
 `ready` spans are caused by `spawn`, `wake`, `yield` or `unknown`, `waiting`
 spans by the wait reason, and `queued` spans run from a post to its claim
-under the name of the queue. `woken` counts the waits that an observed wake
-ended; any other wait ran until dispatch. `open` and `gap` spans have no
-trustworthy end and enter no time. A percentile they could move is null. The
-groups cover the whole capture before the row limit.
+under the name of the queue. `woken` counts the waits that one observed wake
+ended. Several wakes at the instant a wait ended make it `ambiguous`; any other
+wait ran until dispatch. `elapsed_ns` is the time with at least one span of the
+group in progress, including `open` ones through the end of the capture.
+`total_ns` adds up the closed spans' lengths and `open_ns` how long the open
+ones had lasted. A `gap` span has no trustworthy end and enters no time.
+Percentiles and the maximum rank every span and are null when an open or `gap`
+span could change them. The groups cover the whole capture before the row
+limit, longest `elapsed_ns` first.
 `unit_state_breakdown` sums each state and cause and reports `pending_ns`,
 the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.

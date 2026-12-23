@@ -17,6 +17,9 @@ const BUCKET_PERIODS: u64 = 20
 
 type SegmentKind: key = OnCpu | Ready | Waiting | Provider | Unobserved
 
+// What ended a wait, by the kind of its waker. Several wakes can share the instant.
+pub type WaitEnd: key = Unrecorded | StillOpen | Ambiguous | EndedBy(String)
+
 // One stretch of a window's time. `task` is 0 when the run has no task records.
 type Segment {
     kind: SegmentKind,
@@ -25,7 +28,7 @@ type Segment {
     start_ns: u64,
     end_ns: u64,
     cause: String,
-    source: Option[String],
+    ended: WaitEnd,
 }
 
 type Handoff: key {
@@ -112,7 +115,8 @@ pub type CauseRow {
     memory: Option[CauseMemory],
     remarks: List[CostRow],
     stage: Option[String],
-    source: Option[String],
+    // How the waits of a wait row ended.
+    ended: Option[WaitEnd],
 }
 
 // The same estimates grouped by the operation the lines called, so they are not added to
@@ -221,8 +225,9 @@ fn slice_before(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> Option[u64] 
     }
 }
 
-// The one wake recorded at `ts`, or None when there is none or several.
-fn wake_at(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> Option[u64] {
+type WakeAt: key = NoWake | OneWake(u64) | SeveralWakes
+
+fn wake_at(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> WakeAt {
     let mut lo = 0u64
     let mut hi = list.len(rows)
     while lo < hi {
@@ -234,12 +239,12 @@ fn wake_at(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> Option[u64] {
         }
     }
     if lo == list.len(rows) || p.causal_edges[rows[lo]].ts_ns != ts {
-        return None
+        return NoWake
     }
     if lo + 1 < list.len(rows) && p.causal_edges[rows[lo + 1]].ts_ns == ts {
-        return None
+        return SeveralWakes
     }
-    Some(rows[lo])
+    OneWake(rows[lo])
 }
 
 fn push_segment(
@@ -249,7 +254,7 @@ fn push_segment(
     tid: u32,
     span: (u64, u64),
     cause: String,
-    source: Option[String],
+    ended: WaitEnd,
 ) {
     let (start, end) = span
     if start < end {
@@ -262,7 +267,7 @@ fn push_segment(
                 start_ns: start,
                 end_ns: end,
                 cause: clone(cause),
-                source: clone(source),
+                ended: clone(ended),
             ),
         )
     }
@@ -292,7 +297,7 @@ fn walk_window(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, h
                 0,
                 (std.order.max(lo, start), t),
                 "a gap in the task records",
-                None,
+                Unrecorded,
             )
             if start < t {
                 here = []
@@ -315,7 +320,7 @@ fn walk_window(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, h
                 0,
                 (std.order.max(lo, end), t),
                 "a gap in the task records",
-                None,
+                Unrecorded,
             )
             t = end
             here = [task]
@@ -330,23 +335,31 @@ fn walk_window(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, h
                 s.tid,
                 (from, t),
                 "task records were lost here",
-                None,
+                Unrecorded,
             )
         } else if s.state == "running" {
-            push_segment(mut w, OnCpu, task, s.tid, (from, t), "", None)
+            push_segment(mut w, OnCpu, task, s.tid, (from, t), "", Unrecorded)
         } else if s.state == "ready" {
             let why = match s.wait_reason {
                 Some(reason) => clone(reason),
                 None => "",
             }
-            push_segment(mut w, Ready, task, s.tid, (from, t), why, None)
+            push_segment(mut w, Ready, task, s.tid, (from, t), why, Unrecorded)
         } else {
             let reason = option.unwrap_or(clone(s.wait_reason), clone(s.state))
-            let mut source: Option[String] = None
+            let mut ended = if option.is_none(s.end_ns) {
+                StillOpen
+            } else {
+                Unrecorded
+            }
             if s.end_ns == Some(t) {
-                if let Some(ei) = wake_at(p, ix.wakes[task], t) {
+                let wake = wake_at(p, ix.wakes[task], t)
+                if wake == SeveralWakes {
+                    ended = Ambiguous
+                }
+                if let OneWake(ei) = wake {
                     let edge = view p.causal_edges[ei]
-                    source = Some(clone(edge.src_kind))
+                    ended = EndedBy(clone(edge.src_kind))
                     if let Some(waker) = edge.src_id {
                         if edge.src_kind == "task"
                             && s.state == "waiting"
@@ -373,12 +386,12 @@ fn walk_window(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, h
             } else {
                 Waiting
             }
-            push_segment(mut w, kind, task, s.tid, (from, t), reason, source)
+            push_segment(mut w, kind, task, s.tid, (from, t), reason, ended)
         }
         t = from
         here = [task]
     }
-    push_segment(mut w, Unobserved, task, 0, (lo, t), "a gap in the task records", None)
+    push_segment(mut w, Unobserved, task, 0, (lo, t), "a gap in the task records", Unrecorded)
 }
 
 fn running_on(p: hprof_format.Hprof, by_tid: Map[u32, List[u64]], tid: u32, ts: u64) -> u64 {
@@ -435,7 +448,7 @@ fn walk_requests(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk) {
                 0,
                 (lo, hi),
                 "the task that ended it is unknown",
-                None,
+                Unrecorded,
             )
             continue
         }
@@ -1127,7 +1140,24 @@ type WaitKey: key {
     what: String,
     task: String,
     stage: Option[String],
-    source: Option[String],
+    ended: Option[WaitEnd],
+}
+
+fn woken_by(r: CauseRow) -> Option[String] {
+    match r.ended {
+        Some(EndedBy(waker)) => Some(clone(waker)),
+        _ => None,
+    }
+}
+
+fn end_text(e: WaitEnd) -> String {
+    match e {
+        EndedBy(waker) => "ended by \(waker)",
+        Ambiguous =>
+            "ended when several wakes were recorded at the same instant, so which one is unknown",
+        StillOpen => "still open when the capture ended",
+        Unrecorded => "end not recorded",
+    }
 }
 
 fn wait_label(s: Segment) -> String {
@@ -1165,7 +1195,11 @@ fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
                 None => "",
             },
             stage: stage_around(p, stages, s),
-            source: clone(s.source),
+            ended: if s.kind == Ready {
+                None
+            } else {
+                Some(clone(s.ended))
+            },
         )
         let (n, ns) = option.unwrap_or(option.copied(map.get(sums, key)), (0u64, 0u64))
         map.insert(mut sums, take key, (n + 1, ns + (s.end_ns - s.start_ns)))
@@ -1191,7 +1225,7 @@ fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
                 memory: None,
                 remarks: [],
                 stage: clone(key.stage),
-                source: clone(key.source),
+                ended: clone(key.ended),
             ),
         )
     }
@@ -1256,7 +1290,7 @@ fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> L
                 memory: None,
                 remarks: [],
                 stage: None,
-                source: None,
+                ended: None,
             ),
         )
     }
@@ -1516,7 +1550,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let mut unexplained = 0u64
     for r in wait_rows(p, w.segments) {
         let external = r.kind == WaitCause
-        if external && option.is_none(r.source) {
+        if external && option.is_none(woken_by(r)) {
             unexplained += r.ns
         }
         if external {
@@ -1698,7 +1732,15 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
     }
     std.json.end_array(mut b)
     std.json.builder_field_opt_str(mut b, "stage", r.stage)
-    std.json.builder_field_opt_str(mut b, "woken_by", r.source)
+    let ended = match r.ended {
+        Some(Unrecorded) => Some("unrecorded"),
+        Some(StillOpen) => Some("still_open"),
+        Some(Ambiguous) => Some("ambiguous"),
+        Some(EndedBy(_)) => Some("woken"),
+        None => None,
+    }
+    std.json.builder_field_opt_str(mut b, "wait_end", ended)
+    std.json.builder_field_opt_str(mut b, "woken_by", woken_by(r))
     std.json.end_object(mut b)
 }
 
@@ -1882,8 +1924,8 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
     if let Some(stage) = x.stage {
         string.push(mut out, "   during stage \(stage)\n")
     }
-    if let Some(source) = x.source {
-        string.push(mut out, "   ended by \(source)\n")
+    if let Some(ended) = x.ended {
+        string.push(mut out, "   \(end_text(ended))\n")
     }
     let mut inside = 0u64
     for y in x.routines {
@@ -2030,16 +2072,13 @@ pub fn causes_text(r: CausesResult) -> String {
     if !list.is_empty(r.outside) {
         string.push(mut out, "\nWaits on the outside, which no line here is charged for\n")
         for x in r.outside {
-            let source = match x.source {
-                Some(source) => "ended by \(source)",
-                None => "end not recorded",
-            }
+            let ended = end_text(option.unwrap_or(clone(x.ended), Unrecorded))
             let stage = match x.stage {
                 Some(stage) => ", during stage \(stage)",
                 None => "",
             }
             string.push(
-                mut out, "  \(x.payer.definition), \(source)\(stage): \(duration_text(x.ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(plural(x.count, "time"))\n",
+                mut out, "  \(x.payer.definition), \(ended)\(stage): \(duration_text(x.ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(plural(x.count, "time"))\n",
             )
         }
     }

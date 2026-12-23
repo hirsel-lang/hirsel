@@ -553,11 +553,86 @@ pub fn write_ledger(mut b: std.json.Builder, t: prof_export.Table[LossLedgerRow]
 
 // --- Stage Busy & Request Stage Spans ---
 
+// What the capture knows of a span whose end it did not see.
+type OpenSpans {
+    first: u64,
+    last: u64,
+    // A span open at this time may have ended in a record that was lost.
+    lost: Option[u64],
+}
+
+fn open_spans(p: hprof_format.Hprof) -> Result[OpenSpans, String] {
+    let first = option.unwrap_or(hprof_format.meta_u64(p, "start_ns")?, 0)
+    let mut last = int.saturating_add(
+        first,
+        option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0),
+    )
+    for s in p.stage_intervals {
+        last = std.order.max(last, option.unwrap_or(s.start_ns, 0))
+        last = std.order.max(last, option.unwrap_or(s.end_ns, 0))
+    }
+    for s in p.task_slices {
+        last = std.order.max(last, option.unwrap_or(s.end_ns, s.start_ns))
+    }
+    let mut lost: Option[u64] = None
+    for g in p.runtime_gaps {
+        if g.category != "cpu" && g.category != "memory" {
+            lost = max_opt_u64(lost, Some(g.last_ns))
+        }
+    }
+    for r in derive_loss_ledger(p) {
+        if r.source == "stream" || r.source == "footer" {
+            lost = Some(int.U64_MAX)
+        }
+    }
+    Ok(OpenSpans(first: first, last: last, lost: lost))
+}
+
+// The least a span open since `start` can have lasted.
+fn open_since(o: OpenSpans, start: u64) -> u64 noalloc {
+    match o.lost {
+        Some(ts) if ts >= start => 0,
+        _ => int.saturating_sub(o.last, start),
+    }
+}
+
+// The nearest-rank percentile of spans of which some have no known length. `closed` holds
+// the known lengths and `least` those and the least each other span can have lasted, both
+// sorted. The others can be of any greater length, so None when that could change the rank.
+fn bounded_rank(closed: List[u64], least: List[u64], pct: u64) -> Option[u64] noalloc {
+    let rank = std.order.max((pct * list.len(least) + 99) / 100, 1)
+    if rank > list.len(closed) || closed[rank - 1] != least[rank - 1] {
+        return None
+    }
+    Some(closed[rank - 1])
+}
+
+// Time covered by `spans`, each instant once, and their lengths added up.
+fn merged(take all: List[(u64, u64)]) -> (u64, u64) {
+    let mut spans = take all
+    std.list.sort_ordered(mut spans)
+    let mut through = 0u64
+    let mut covered = 0u64
+    let mut summed = 0u64
+    for (start, end) in spans {
+        summed += int.saturating_sub(end, start)
+        covered += int.saturating_sub(end, std.order.max(start, through))
+        through = std.order.max(through, end)
+    }
+    (covered, summed)
+}
+
 type StageBusyRow {
     stage: String,
-    through: u64,
+    // Closed intervals, and open ones through the end of the capture.
+    seen: List[(u64, u64)],
+    // The widest extent of the intervals whose length is unknown.
+    unsure: List[(u64, u64)],
     busy_ns: u64,
+    most_ns: u64,
+    summed_ns: u64,
     intervals: u64,
+    open: u64,
     items: u64,
     byte_count: u64,
 }
@@ -583,60 +658,29 @@ type ReqStageSpan {
     duration_ns: u64,
 }
 
-fn derive_stage_busy(p: hprof_format.Hprof) -> List[StageBusyRow] {
-    // Collect closed stage_intervals sorted by (start_ns ASC, id ASC)
-    let mut closed: List[hprof_format.StageIntervalRow] = list.new()
-    for i in 0u64 .. list.len(p.stage_intervals) {
-        let s = p.stage_intervals[i]
-        if option.is_none(s.boundary) && option.is_some(s.start_ns) && option.is_some(s.end_ns) {
-            list.push(mut closed, clone(s))
-        }
-    }
-    let cn = list.len(closed)
-    std.list.sort_stable(
-        mut closed,
-        scoped fn(a: hprof_format.StageIntervalRow, b: hprof_format.StageIntervalRow) -> Order {
-            std.order.then(
-                order.compare(
-                    option.unwrap_or(a.start_ns, 0u64),
-                    option.unwrap_or(b.start_ns, 0u64),
-                ),
-                order.compare(a.id, b.id),
-            )
-        },
-    )
+fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> List[StageBusyRow] {
     let mut busy: List[StageBusyRow] = list.new()
-    for i in 0u64 .. cn {
-        let s = closed[i]
+    let mut at: Map[String, u64] = map.new()
+    for s in p.stage_intervals {
         if s.stage == "request" {
             continue
         }
-        let st = match s.start_ns {
-            Some(v) => v,
-            None => 0u64
-        }
-        let en = match s.end_ns {
-            Some(v) => v,
-            None => 0u64
-        }
-        let mut idx: Option[u64] = None
-        for bi in 0u64 .. list.len(busy) {
-            if busy[bi].stage == s.stage {
-                idx = Some(bi)
-                break
-            }
-        }
-        let bi = match idx {
+        let bi = match option.copied(map.get(at, s.stage)) {
             Some(k) => k,
             None => {
                 let pos = list.len(busy)
+                map.insert(mut at, clone(s.stage), pos)
                 list.push(
                     mut busy,
                     StageBusyRow(
                         stage: clone(s.stage),
-                        through: 0,
+                        seen: [],
+                        unsure: [],
                         busy_ns: 0,
+                        most_ns: 0,
+                        summed_ns: 0,
                         intervals: 0,
+                        open: 0,
                         items: 0,
                         byte_count: 0,
                     ),
@@ -644,20 +688,28 @@ fn derive_stage_busy(p: hprof_format.Hprof) -> List[StageBusyRow] {
                 pos
             },
         }
-        let base = if busy[bi].through > st {
-            busy[bi].through
+        let start = option.unwrap_or(s.start_ns, ends.first)
+        let span = (start, option.unwrap_or(s.end_ns, ends.last))
+        if option.is_none(s.boundary) {
+            list.push(mut busy[bi].seen, span)
+            busy[bi].intervals += 1
+            busy[bi].items += s.width
+            busy[bi].byte_count += s.byte_count
+        } else if s.boundary == Some("open") && open_since(ends, start) > 0 {
+            list.push(mut busy[bi].seen, span)
+            busy[bi].open += 1
         } else {
-            st
+            list.push(mut busy[bi].unsure, span)
         }
-        if en > base {
-            busy[bi].busy_ns += en - base
-        }
-        if en > busy[bi].through {
-            busy[bi].through = en
-        }
-        busy[bi].intervals += 1
-        busy[bi].items += s.width
-        busy[bi].byte_count += s.byte_count
+    }
+    for i in 0u64 .. list.len(busy) {
+        let (covered, summed) = merged(clone(busy[i].seen))
+        let mut all = clone(busy[i].seen)
+        list.append(mut all, clone(busy[i].unsure))
+        let (most, _) = merged(take all)
+        busy[i].busy_ns = covered
+        busy[i].summed_ns = summed
+        busy[i].most_ns = most
     }
     std.list.sort_stable(
         mut busy,
@@ -666,6 +718,21 @@ fn derive_stage_busy(p: hprof_format.Hprof) -> List[StageBusyRow] {
         },
     )
     take busy
+}
+
+// A stage has a rank when no interval of unknown length could move it past another.
+fn stage_rank(busy: List[StageBusyRow], at: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(busy) {
+        let settled = if i < at {
+            busy[i].busy_ns >= busy[at].most_ns
+        } else {
+            i == at || busy[at].busy_ns >= busy[i].most_ns
+        }
+        if !settled {
+            return None
+        }
+    }
+    Some(at + 1)
 }
 
 fn related_has(items: List[EntityRef], kind: String, id: u64) -> bool noalloc {
@@ -873,6 +940,8 @@ type StageGroup {
     stage: String,
     entity_kind: String,
     durs: List[u64],
+    // The least each interval without a known length can have lasted.
+    least: List[u64],
     items: u64,
     byte_count: u64,
     total_ns: u64,
@@ -1901,11 +1970,18 @@ pub type RequestLatency {
     p99_ns: Option[u64],
 }
 
+// `busy_ns` is elapsed time, in which overlapping intervals count once, and `summed_ns` adds
+// their lengths up. Both run open intervals through the end of the capture. Intervals of
+// unknown length could raise the busy time to `most_busy_ns`.
 pub type StageLimit {
-    rank: u64,
+    rank: Option[u64],
     stage: String,
     busy_ns: u64,
+    most_busy_ns: u64,
+    summed_ns: u64,
     intervals: u64,
+    open_intervals: u64,
+    unsure_intervals: u64,
     items: u64,
     bytes: u64,
     occupancy: Option[f64],
@@ -2003,7 +2079,7 @@ pub fn observation_name(o: Observation) -> String {
 
 pub type StagesResult {
     observation: Observation,
-    join_window_ns: Option[u64],
+    join_window_ns: u64,
     request_latency: RequestLatency,
     limits: prof_export.Table[StageLimit],
     durations: prof_export.Table[StageDuration],
@@ -2021,17 +2097,19 @@ fn query_stages_core(
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let join_win = hprof_format.meta_u64(p, "join_window_ns")?
-    let win_ns = match join_win {
-        Some(v) => v,
-        None => 0u64,
-    }
+    let ends = open_spans(p)?
+    let win_ns = ends.last - ends.first
     let mut req_durs: List[u64] = list.new()
+    let mut req_least: List[u64] = list.new()
     let mut req_boundary = 0u64
     let mut groups: List[StageGroup] = list.new()
 
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
+        let least = match (s.boundary, s.start_ns) {
+            (Some("open"), Some(start)) => open_since(ends, start),
+            _ => 0,
+        }
         if s.stage == "request" && s.entity_kind == "request" {
             if option.is_none(s.boundary) {
                 if let Some(d) = s.duration_ns {
@@ -2039,6 +2117,7 @@ fn query_stages_core(
                 }
             } else {
                 req_boundary += 1
+                list.push(mut req_least, least)
             }
         }
         // ALL (stage, entity_kind) including ("request", "request") go into stage_duration!
@@ -2054,6 +2133,7 @@ fn query_stages_core(
                     groups[gi].byte_count += s.byte_count
                 } else {
                     groups[gi].boundary_count += 1
+                    list.push(mut groups[gi].least, least)
                 }
                 found = true
                 break
@@ -2061,6 +2141,7 @@ fn query_stages_core(
         }
         if !found {
             let mut durs: List[u64] = list.new()
+            let mut leasts: List[u64] = list.new()
             let mut tns = 0u64
             let mut itms = 0u64
             let mut bc = 0u64
@@ -2074,6 +2155,7 @@ fn query_stages_core(
                 bc = s.byte_count
             } else {
                 bcnt = 1
+                list.push(mut leasts, least)
             }
             list.push(
                 mut groups,
@@ -2081,6 +2163,7 @@ fn query_stages_core(
                     stage: clone(s.stage),
                     entity_kind: clone(s.entity_kind),
                     durs: take durs,
+                    least: take leasts,
                     items: itms,
                     byte_count: bc,
                     total_ns: tns,
@@ -2090,43 +2173,46 @@ fn query_stages_core(
         }
     }
 
-    // Request latency with censored percentile withholding
     std.list.sort_ordered(mut req_durs)
     let closed_req = list.len(req_durs)
-    let total_req = closed_req + req_boundary
-    let rp50 = if closed_req > 0 && (50 * total_req + 99) / 100 <= closed_req {
-        nearest_rank(req_durs, 50)
-    } else {
-        None
-    }
-    let rp95 = if closed_req > 0 && (95 * total_req + 99) / 100 <= closed_req {
-        nearest_rank(req_durs, 95)
-    } else {
-        None
-    }
-    let rp99 = if closed_req > 0 && (99 * total_req + 99) / 100 <= closed_req {
-        nearest_rank(req_durs, 99)
-    } else {
-        None
-    }
+    list.append(mut req_least, clone(req_durs))
+    std.list.sort_ordered(mut req_least)
+    let rp50 = bounded_rank(req_durs, req_least, 50)
+    let rp95 = bounded_rank(req_durs, req_least, 95)
+    let rp99 = bounded_rank(req_durs, req_least, 99)
 
     // Limits (stage_limit)
-    let busy = prof_export.capped(derive_stage_busy(p), limit)
+    let busy = derive_stage_busy(p, ends)
     let mut lim_rows: List[StageLimit] = list.new()
-    for b in busy.rows {
-        let rank = list.len(lim_rows) + 1
+    for i in 0u64 .. std.order.min(list.len(busy), limit) {
+        let b = view busy[i]
+        let unsure = list.len(b.unsure)
+        // Only closed intervals carry their items.
+        let whole = b.open + unsure == 0
         list.push(
             mut lim_rows,
             StageLimit(
-                rank: rank,
+                rank: stage_rank(busy, i),
                 stage: clone(b.stage),
                 busy_ns: b.busy_ns,
+                most_busy_ns: b.most_ns,
+                summed_ns: b.summed_ns,
                 intervals: b.intervals,
+                open_intervals: b.open,
+                unsure_intervals: unsure,
                 items: b.items,
                 bytes: b.byte_count,
                 occupancy: prof_export.ratio(b.busy_ns, win_ns, 1.0),
-                per_item_ns: prof_export.ratio(b.busy_ns, b.items, 1.0),
-                per_interval_ns: prof_export.ratio(b.busy_ns, b.intervals, 1.0),
+                per_item_ns: if whole {
+                    prof_export.ratio(b.busy_ns, b.items, 1.0)
+                } else {
+                    None
+                },
+                per_interval_ns: if whole {
+                    prof_export.ratio(b.busy_ns, b.intervals, 1.0)
+                } else {
+                    None
+                },
             ),
         )
     }
@@ -2151,22 +2237,9 @@ fn query_stages_core(
         let mut sd = clone(g.durs)
         std.list.sort_ordered(mut sd)
         let cnt = list.len(sd)
-        let tot_g = cnt + g.boundary_count
-        let gp50 = if cnt > 0 && (g.boundary_count == 0 || (50 * tot_g + 99) / 100 <= cnt) {
-            nearest_rank(sd, 50)
-        } else {
-            None
-        }
-        let gp95 = if cnt > 0 && (g.boundary_count == 0 || (95 * tot_g + 99) / 100 <= cnt) {
-            nearest_rank(sd, 95)
-        } else {
-            None
-        }
-        let gp99 = if cnt > 0 && (g.boundary_count == 0 || (99 * tot_g + 99) / 100 <= cnt) {
-            nearest_rank(sd, 99)
-        } else {
-            None
-        }
+        let mut least = clone(g.least)
+        list.append(mut least, clone(sd))
+        std.list.sort_ordered(mut least)
         list.push(
             mut dur_rows,
             StageDuration(
@@ -2176,19 +2249,11 @@ fn query_stages_core(
                 items: g.items,
                 bytes: g.byte_count,
                 total_ns: g.total_ns,
-                min_ns: if cnt > 0 {
-                    Some(sd[0])
-                } else {
-                    None
-                },
-                p50_ns: gp50,
-                p95_ns: gp95,
-                p99_ns: gp99,
-                max_ns: if cnt > 0 {
-                    Some(sd[cnt - 1])
-                } else {
-                    None
-                },
+                min_ns: bounded_rank(sd, least, 0),
+                p50_ns: bounded_rank(sd, least, 50),
+                p95_ns: bounded_rank(sd, least, 95),
+                p99_ns: bounded_rank(sd, least, 99),
+                max_ns: bounded_rank(sd, least, 100),
                 per_item_ns: prof_export.ratio(g.total_ns, g.items, 1.0),
                 per_interval_ns: prof_export.ratio(g.total_ns, cnt, 1.0),
                 boundary_intervals: g.boundary_count,
@@ -2347,7 +2412,7 @@ fn query_stages_core(
     }
     Ok(StagesResult(
         observation: observation_with_ledger(p, ledger),
-        join_window_ns: join_win,
+        join_window_ns: win_ns,
         request_latency: RequestLatency(
             requests: closed_req,
             boundary_requests: req_boundary,
@@ -2355,7 +2420,7 @@ fn query_stages_core(
             p95_ns: rp95,
             p99_ns: rp99,
         ),
-        limits: prof_export.Table(rows: take lim_rows, limit: busy.limit, total: busy.total),
+        limits: prof_export.Table(rows: take lim_rows, limit: limit, total: list.len(busy)),
         durations: prof_export.Table(
             rows: take dur_rows,
             limit: kept_groups.limit,
@@ -2411,7 +2476,7 @@ pub fn write_stages(mut b: std.json.Builder, s: StagesResult) {
     std.json.begin_object(mut b)
     write_observation(mut b, s.observation)
     std.json.builder_key(mut b, "join_window_ns")
-    prof_export.write_optional_count(mut b, s.join_window_ns)
+    prof_export.write_count(mut b, s.join_window_ns)
     if observed {
         write_stage_tables(mut b, s)
     } else {
@@ -2481,7 +2546,11 @@ fn write_stage_tables(mut b: std.json.Builder, s: StagesResult) {
             "rank",
             "stage",
             "busy_ns",
+            "most_busy_ns",
+            "summed_ns",
             "intervals",
+            "open_intervals",
+            "unsure_intervals",
             "items",
             "bytes",
             "occupancy",
@@ -2490,10 +2559,14 @@ fn write_stage_tables(mut b: std.json.Builder, s: StagesResult) {
         ],
         s.limits,
         scoped fn(mut out: std.json.Builder, r: StageLimit) {
-            prof_export.write_count(mut out, r.rank)
+            prof_export.write_optional_count(mut out, r.rank)
             std.json.builder_string(mut out, r.stage)
             prof_export.write_count(mut out, r.busy_ns)
+            prof_export.write_count(mut out, r.most_busy_ns)
+            prof_export.write_count(mut out, r.summed_ns)
             prof_export.write_count(mut out, r.intervals)
+            prof_export.write_count(mut out, r.open_intervals)
+            prof_export.write_count(mut out, r.unsure_intervals)
             prof_export.write_count(mut out, r.items)
             prof_export.write_count(mut out, r.bytes)
             prof_export.write_real(mut out, r.occupancy)
@@ -2592,6 +2665,31 @@ pub fn stages_text(s: StagesResult) -> String {
         string.push(mut out, "\nNo stage was recorded.\n")
     } else {
         string.push(mut out, "\n\(counted(stages, "stage"))\n")
+    }
+    if !list.is_empty(s.limits.rows) {
+        string.push(mut out, "By time with at least one interval in progress\n")
+    }
+    for x in s.limits.rows {
+        let place = match x.rank {
+            Some(n) => "\(n).",
+            None => "place unknown:",
+        }
+        string.push(
+            mut out, "  \(place) \(x.stage): \(x.busy_ns) ns elapsed; its intervals add up to \(x.summed_ns) ns\n",
+        )
+        if x.open_intervals > 0 {
+            string.push(
+                mut out, "    \(counted(x.open_intervals, "interval")) still open, counted through the end of the capture\n",
+            )
+        }
+        if x.unsure_intervals > 0 {
+            string.push(
+                mut out, "    \(counted(x.unsure_intervals, "interval")) of unknown length, which could raise it to \(x.most_busy_ns) ns elapsed\n",
+            )
+        }
+    }
+    if !list.is_empty(s.durations.rows) {
+        string.push(mut out, "Closed intervals, with their lengths added up\n")
     }
     for d in s.durations.rows {
         string.push(

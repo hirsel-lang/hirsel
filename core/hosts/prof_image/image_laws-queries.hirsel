@@ -1370,27 +1370,122 @@ fn task_waits_separate_wakes_from_waits_without_one() {
             ts_ns: 150,
         ),
     )
+    // Two wakes share the end of the second receive.
+    for id in 2u64 .. 4 {
+        list.push(
+            mut p.causal_edges,
+            hprof_format.CausalEdgeRow(
+                id: id,
+                src_kind: "task",
+                src_id: None,
+                dst_task_id: 1,
+                object_id: None,
+                ts_ns: 260,
+            ),
+        )
+    }
+    hprof_format.meta_set(mut p.meta, "duration_ns", "1000", true)
     let u = result.unwrap(prof_query_joins.query_units(p, 20))
-    // state, cause, spans, woken, open, gap, total, median
+    // state, cause, then spans, woken, ambiguous, open, gap, elapsed, total, median.
+    // The open receive has lasted 700 by the end, so the second of the three lasted 100.
     let want: List[
-        (String, String, Inline[u64, 4], Option[u64], Option[u64]),
+        (String, String, Inline[u64, 6], Option[u64], Option[u64]),
     ] = [
-        ("waiting", "channel_recv", [2, 1, 1, 0], Some(140), Some(40)),
-        ("ready", "spawn", [1, 0, 0, 0], Some(7), Some(7)),
-        ("ready", "wake", [1, 0, 0, 0], Some(3), Some(3)),
-        ("ready", "yield", [1, 0, 0, 0], Some(1), Some(1)),
-        ("waiting", "timer", [0, 0, 0, 1], None, None),
+        ("waiting", "channel_recv", [2, 1, 1, 1, 0, 840], Some(140), Some(100)),
+        ("ready", "spawn", [1, 0, 0, 0, 0, 7], Some(7), Some(7)),
+        ("ready", "wake", [1, 0, 0, 0, 0, 3], Some(3), Some(3)),
+        ("ready", "yield", [1, 0, 0, 0, 0, 1], Some(1), Some(1)),
+        ("waiting", "timer", [0, 0, 0, 0, 1, 0], None, None),
     ]
     assert(list.len(u.waits.rows) == list.len(want))
     for i in 0u64 .. list.len(want) {
         let r = view u.waits.rows[i]
         let (state, cause, counts, total, median) = want[i]
         assert(r.state == state && r.cause == cause)
-        assert([r.spans, r.woken, r.open, r.gap] == counts)
+        assert([r.spans, r.woken, r.ambiguous, r.open, r.gap, r.elapsed_ns] == counts)
         assert(r.total_ns == total && r.p50_ns == median)
     }
-    // The open receive could be the longest, so its tail is withheld.
-    assert(option.is_none(u.waits.rows[0].p99_ns) && u.waits.rows[0].max_ns == Some(100))
+    // The open receive is the longest, and how long it will last is unknown.
+    let receive = view u.waits.rows[0]
+    assert(option.is_none(receive.p99_ns) && option.is_none(receive.max_ns))
+    assert(receive.open_ns == 700)
+}
+
+// `count` intervals of `stage`, each on its own entity.
+fn stage_marks(
+    mut b: prof_import.ProfileBuilder,
+    stage: u64,
+    first: u64,
+    count: u64,
+    span: (u64, Option[u64]),
+) {
+    for id in first .. first + count {
+        result
+            .unwrap(prof_import.ingest_join(
+            mut b,
+            obs_mark_rec(span.0, 1, stage, 1, 1, id, 1, 0, 0),
+        ))
+        if let Some(end) = span.1 {
+            result
+                .unwrap(prof_import.ingest_join(
+                mut b,
+                obs_mark_rec(end, 1, stage, 2, 1, id, 1, 0, 1),
+            ))
+        }
+    }
+}
+
+@test
+fn open_requests_move_the_median_or_leave_it_unknown() {
+    // 40 requests of 1 us, 30 of 100 us and 30 still open: the median is the 50th of 100.
+    let cases: List[(u64, Option[u64], Option[u64])] = [
+        // Open for the whole capture, so longer than every closed one.
+        (0, None, Some(100000)),
+        // Just begun, so of any length.
+        (1000000, None, None),
+        // Ends may be among the records lost at 500 us.
+        (0, Some(500000), None),
+    ]
+    for (opened, lost, median) in cases {
+        let mut b = prof_import.new_builder(1)
+        stage_marks(mut b, 1, 1, 40, (0, Some(1000)))
+        stage_marks(mut b, 1, 41, 30, (0, Some(100000)))
+        stage_marks(mut b, 1, 71, 30, (opened, None))
+        if let Some(at) = lost {
+            result.unwrap(prof_import.ingest_join(mut b, obs_gap_rec(at, 1, 1, 3)))
+        }
+        hprof_format.meta_set(mut b.hprof.meta, "duration_ns", "1000000", true)
+        let s = result.unwrap(prof_query_joins.query_stages(b.hprof, 10))
+        assert(s.request_latency.p50_ns == median && s.durations.rows[0].p50_ns == median)
+        assert(option.is_none(s.request_latency.p95_ns))
+    }
+}
+
+@test
+fn a_stage_open_for_the_whole_capture_is_ranked() {
+    let mut b = prof_import.new_builder(1)
+    // head_run never ends. Two overlapping stores take 150 ns between them and 200 added up.
+    stage_marks(mut b, 9, 1, 1, (5, None))
+    stage_marks(mut b, 10, 1, 1, (100, Some(200)))
+    stage_marks(mut b, 10, 2, 1, (150, Some(250)))
+    stage_marks(mut b, 16, 1, 1, (300, Some(310)))
+    hprof_format.meta_set(mut b.hprof.meta, "duration_ns", "1000", true)
+    let s = result.unwrap(prof_query_joins.query_stages(b.hprof, 10))
+    let want: List[
+        (String, Inline[u64, 3]),
+    ] = [("head_run", [1, 995, 995]), ("store", [2, 150, 200]), ("output", [3, 10, 10])]
+    assert(list.len(s.limits.rows) == 3)
+    for i in 0u64 .. 3 {
+        let r = view s.limits.rows[i]
+        assert(r.stage == want[i].0 && [i + 1, r.busy_ns, r.summed_ns] == want[i].1)
+        assert(r.rank == Some(i + 1))
+    }
+    // An output that ended at 900 began at an unknown time, perhaps before every store.
+    result.unwrap(prof_import.ingest_join(mut b, obs_mark_rec(900, 1, 16, 2, 1, 7, 1, 0, 1)))
+    let t = result.unwrap(prof_query_joins.query_stages(b.hprof, 10))
+    assert(t.limits.rows[0].rank == Some(1))
+    assert(option.is_none(t.limits.rows[1].rank) && option.is_none(t.limits.rows[2].rank))
+    assert(t.limits.rows[2].most_busy_ns == 900 && t.limits.rows[2].busy_ns == 10)
 }
 
 @test
