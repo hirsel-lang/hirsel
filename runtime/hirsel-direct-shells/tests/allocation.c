@@ -197,6 +197,11 @@ static void verify_alloc_observer(bool memory) {
     int status = 0;
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     off_t total = lseek(fd, 0, SEEK_END);
+#ifdef NO_EMITTERS
+    (void)memory;
+    assert(total == 8);
+    fclose(tmp);
+#else
     assert(total > 8 && (total - 8) % 40 == 0);
     size_t count = (size_t)((total - 8) / 40);
     assert(count >= 4);
@@ -300,6 +305,7 @@ static void verify_alloc_observer(bool memory) {
     (void)saw_stack;
     free(live);
     fclose(tmp);
+#endif
 }
 
 struct RemoteFreeJob {
