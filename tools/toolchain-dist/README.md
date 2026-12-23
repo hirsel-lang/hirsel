@@ -257,6 +257,16 @@ set to the cleared 64-digit package root. Replace the file atomically. Any
 hold, missing file or disabled setting stops automatic publication. The
 publisher reads it again before signing and before moving the pointer.
 
+The Developer Build page pins each Linux installer's URL and SHA-256 from
+the first reviewed record. It uses a separate prefix, `$HOME/.hirsel-dev`,
+with `--channel canary --no-modify-path`. Updating the channel leaves the
+page and its installer unchanged. Catalog withdrawal protects the entire
+release named by `first_reviewed`, even when hourly publication is disabled.
+After a new installer review and site deployment, set `bootstrap` in the
+same file to the new reviewed tag to transfer that protection. Keep both
+releases until the old instructions have expired from the site cache.
+Missing or invalid installer pins stop canary withdrawal.
+
 Only the canary selector is eligible. The automatic path checks the first
 review at its publication time. Each later build needs its own release gates,
 sealed checksum inventory, matching build and installation receipts for
