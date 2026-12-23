@@ -32,7 +32,16 @@ pub fn grant_room(c: Checked) -> u64 {
 
 /// Where the header of the literal at `cursor` is, once every body has been checked.
 pub fn static_address(c: Checked, cursor: u64) -> u64 {
-    STATIC + STATIC_ROOM - 24 * (header_row(c, cursor >> 32) + 1)
+    let Some(row) = header_row(c, cursor >> 32) else {
+        fail("the address of a literal that no test reaches")
+    }
+    STATIC + STATIC_ROOM - 24 * (row + 1)
+}
+
+/// Whether the literal numbered `ordinal` has a header. In a test program only those that the
+/// tests reach do.
+pub fn literal_placed(c: Checked, ordinal: u64) -> bool {
+    option.is_some(header_row(c, ordinal))
 }
 
 // A pool this small keeps its literals in first-use order.
@@ -44,13 +53,26 @@ const ROW_TRIES: u64 = 64
 /// The header row of each literal and how many rows they span. A larger pool places its literals
 /// by content with gaps between them. Each tries rows of its own choosing in the order of its
 /// hash, so a new literal moves the headers of only a few others and never a run of neighbours.
+///
+/// The rows of a test program hold only the literals its tests reach, and those with the same
+/// bytes share one. The rest have the row NONE.
 type LiteralRows {
     rows: List[u32],
     span: u64,
+    // Where a test program laid out the identity or revision of a function, or NO_DESCRIPTOR.
+    described: Map[(u8, u32), u64],
 }
 
 fn ordered_literals() -> LiteralRows {
-    LiteralRows(rows: ir.empty_list(), span: 0)
+    LiteralRows(rows: ir.empty_list(), span: 0, described: map.new())
+}
+
+// How many rows `count` literals placed by content span, or None for too many to leave gaps.
+fn spread_rows(count: u64) -> Option[u64] {
+    if count == 0 { return Some(0) }
+    let step = if count <= ORDERED_LITERALS { 8 } else { int.next_power_of_two(count) / 16 }
+    let span = (count + count / 8) / step * step + step
+    if 24 * span > STATIC_ROOM / 2 { None } else { Some(span) }
 }
 
 fn literal_rows(statics: Bytes, count: u64) -> LiteralRows {
@@ -62,11 +84,9 @@ fn literal_rows(statics: Bytes, count: u64) -> LiteralRows {
         at = next_static(statics, at)
     }
     list.sort_ordered(mut order)
-    let step = int.next_power_of_two(count) / 16
-    let span = (count + count / 8) / step * step + step
+    let Some(span) = spread_rows(count) else { return ordered_literals() }
     let mut rows: List[u32] = ir.empty_list()
     ir.fill(mut rows, count, 0u32)
-    if 24 * span > STATIC_ROOM / 2 { return ordered_literals() }
     let mut taken: List[bool] = ir.empty_list()
     ir.fill(mut taken, span, false)
     for (hash, i) in order {
@@ -74,7 +94,7 @@ fn literal_rows(statics: Bytes, count: u64) -> LiteralRows {
         taken[row] = true
         rows[int.widen(i)] = ir.narrow(row)
     }
-    LiteralRows(rows: take rows, span: span)
+    LiteralRows(rows: take rows, span: span, described: map.new())
 }
 
 pkg fn free_row(taken: List[bool], hash: u64) -> u64 {
@@ -120,13 +140,11 @@ fn mixed_literal(hash: u64, word: u64) -> u64 {
     mixed ^ mixed >> 32
 }
 
-fn header_row(c: Checked, ordinal: u64) -> u64 {
+fn header_row(c: Checked, ordinal: u64) -> Option[u64] {
     let placed = list.len(c.literal_rows.rows)
-    if ordinal < placed {
-        int.widen(c.literal_rows.rows[ordinal])
-    } else {
-        c.literal_rows.span + ordinal - placed
-    }
+    if ordinal >= placed { return Some(c.literal_rows.span + ordinal - placed) }
+    let row = c.literal_rows.rows[ordinal]
+    if row == NONE { None } else { Some(int.widen(row)) }
 }
 
 /// How many header rows the literals of `c` span, with the gaps.
@@ -140,7 +158,7 @@ pub fn row_records(c: Checked) -> List[Option[u64]] {
     ir.fill(mut out, header_rows(c), None)
     let mut at = 0u64
     for i in 0u64 .. c.static_count {
-        out[header_row(c, i)] = Some(at)
+        if let Some(row) = header_row(c, i) { out[row] = Some(at) }
         at = next_static(c.statics, at)
     }
     take out
@@ -149,7 +167,7 @@ pub fn row_records(c: Checked) -> List[Option[u64]] {
 /// Which literal has its header in `row`.
 pub fn row_literal(c: Checked, row: u64) -> Option[u64] {
     for i in 0u64 .. c.static_count {
-        if header_row(c, i) == row { return Some(i) }
+        if header_row(c, i) == Some(row) { return Some(i) }
     }
     None
 }
@@ -500,6 +518,38 @@ fn member_descriptors(
     Ok(())
 }
 
+// The function that the value at site `i` names, if some code can make that value.
+fn described_target(m: source.syntax.Module, c: Checked, i: u64) -> Option[u32] {
+    let site = if c.kind[i] == FUNCTION_VALUE { i } else {
+        let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) else { return None }
+        if args.len != 1 { return None }
+        int.widen::[u32, u64](arg(m, args, 0).value.index)
+    }
+    if c.kind[site] != FUNCTION_VALUE || !value_made(c, int.widen(c.target[site])) { return None }
+    Some(c.target[site])
+}
+
+// The identity or the revision of function `target`, or why it has none.
+fn descriptor_bytes(
+    m: source.syntax.Module, c: Checked, kind: u8, target: u32, mut facts: Option[closed.ProgramFacts],
+) -> Result[Bytes, String] {
+    if kind == CODE_IDENTITY {
+        let Ok(take raw) = closed.identity(m, c, ir.empty_list(), target) else {
+            return Error("function identity outside the native subset")
+        }
+        return Ok(take raw)
+    }
+    if option.is_none(facts) { facts = Some(closed.program_facts(m, c)) }
+    let Some(shared) = view facts else { fail("program facts") }
+    match release.entry_revision(m, c, shared, target) {
+        Ok(take raw) => Ok(take raw),
+        Error(why) => {
+            let name = token_text(m, m.functions[int.widen(target)].name)
+            Error(ir.cat4("cannot link revision of ", name, ": ", why))
+        },
+    }
+}
+
 // PROG-9. A descriptor holds the checked function index. One frozen table
 // of image-relative offsets serves every identity read, even for registries
 // of thousands of functions with the same signature. Rebuild after replay.
@@ -520,43 +570,23 @@ pkg fn lay_out_descriptors(m: source.syntax.Module, mut c: Checked, kind: u8) ->
     for i in 0u64 .. list.len(c.kind) {
         if c.kind[i] != FUNCTION_VALUE && c.kind[i] != LIBRARY_CALL { continue }
         if !ir.map_contains(needed, c.types[i]) || ir.map_contains(unsupported, c.types[i]) { continue }
-        let site = if c.kind[i] == FUNCTION_VALUE { i } else {
-            let Call(args: args, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(i))) else { continue }
-            if args.len != 1 { continue }
-            int.widen::[u32, u64](arg(m, args, 0).value.index)
-        }
-        if c.kind[site] != FUNCTION_VALUE { continue }
-        let target = c.target[site]
+        let Some(target) = described_target(m, c, i) else { continue }
         let id: u64 = int.widen(target)
-        if !value_made(c, id) { continue }
         if ir.word_le::[u64](offsets, 8 * id) != 0 { continue }
-        let data = if kind == CODE_REVISION {
-            if option.is_none(facts) { facts = Some(closed.program_facts(m, c)) }
-            let Some(shared) = view facts else { fail("program facts") }
-            match release.entry_revision(m, c, shared, target) {
-                Ok(take raw) => take raw,
-                // A test image leaves an unlinkable revision absent (None).
-                Error(_) if c.test_entry => continue,
-                Error(why) => {
-                    let name = token_text(m, m.functions[id].name)
-                    ir.map_insert(mut unsupported, c.types[i], ir.cat4("cannot link revision of ", name, ": ", why))
-                    continue
-                },
-            }
-        } else {
-            let Ok(take raw) = closed.identity(m, c, ir.empty_list(), target) else {
-                ir.map_insert(mut unsupported, c.types[i], "function identity outside the native subset")
+        let data = match descriptor_bytes(m, c, kind, target, mut facts) {
+            Ok(take raw) => take raw,
+            Error(take why) => {
+                ir.map_insert(mut unsupported, c.types[i], take why)
                 continue
-            }
-            take raw
+            },
         }
         let cursor = append_buffer(m, mut c.statics, c.static_count, m.functions[id].name, data, 0)?
         c.static_count += 1
         ir.set_word_le(mut offsets, 8 * id, static_address(c, cursor) - STATIC)
     }
-    // Only a test image reads a slot without an offset, so other tables end at the last one filled.
+    // Nothing reads a slot without an offset, so the table ends at the last one filled.
     let mut end = list.len(offsets)
-    while !c.test_entry && end > 0 && ir.word_le::[u64](offsets, end - 8) == 0 { end -= 8 }
+    while end > 0 && ir.word_le::[u64](offsets, end - 8) == 0 { end -= 8 }
     ir.truncate(mut offsets, end)
     let table = append_buffer(m, mut c.statics, c.static_count, token, offsets, list.len(offsets))?
     c.static_count += 1
