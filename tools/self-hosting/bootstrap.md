@@ -130,6 +130,11 @@ Set `ARCHIVES` to the [runtime archive directory](../../runtime/README.md) and
 `LIBSYSTEM_TBD` to the macOS 26 SDK stub. The runtime builder links the Darwin CLI,
 and the stage links the Mac helpers that this CLI pins.
 
+`hirsel self-host stage --debug-info` stages an x86-64 Linux kit whose `hirsel` also carries its
+functions and source lines, so a profile of a build names the compiler's own code. Its code
+and data stay the same. Only the compiler those sources build can add the names, so stage once
+without the flag and then again with that kit. The launcher shell's own routines stay unnamed.
+
 The Linux ARM64 CLI pins its own target's Sim and Exec shells, Exec helper,
 profiler, Place client and serving helpers, so its stage needs them built first.
 `bootstrap_zero_rust.sh STAGE LISTS linux-arm64` followed by

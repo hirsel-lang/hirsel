@@ -100,11 +100,6 @@ The native compiler stages its launcher and companion toolchain together.
 The self-host stage records the source and shell digests in `record.json`.
 The native plan identifies the target, runtime policy, linker and tools.
 
-`hirsel self-host stage --debug-info` stages an x86-64 Linux kit whose `hirsel` also carries its
-functions and source lines, so a profile of a build names the compiler's own code. Its code
-and data stay the same. Only the compiler those sources build can add the names, so stage once
-without the flag and then again with that kit. The launcher shell's own routines stay unnamed.
-
 A Mach-O's `LC_UUID` is a SHA-256 prefix of the linked image and the ad-hoc code
 signature hashes its pages, so both follow from the bytes.
 

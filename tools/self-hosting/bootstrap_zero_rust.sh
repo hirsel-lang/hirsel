@@ -82,6 +82,10 @@ HDATA
     # An older seed's lists of runner and driver files lack these, so give it their code in one it knows.
     (cd "$scratch/tools/self-hosting" && cat prepared_{account,doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{account,doc_examples,saved_build,test_rooms}.hirsel </dev/null)
     (cd "$cli" && cat driver_serve.hirsel >>driver.hirsel && tee driver_serve.hirsel </dev/null)
+    # A seed that refuses with this message expects each empty declaration on one line.
+    if grep -qF 'missing profiler bootstrap declaration' "$seed"; then
+        edit "$scratch/tools/self-hosting/prepared_run.hirsel" '1,/^\/\//{/^$/d;/ -> Bytes {$/{N;N;s/{\n *\[\]\n}$/{ [] }/;};}'
+    fi
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
