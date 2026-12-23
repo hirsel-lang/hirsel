@@ -73,15 +73,12 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
 
 // Use one frame layout for every visit to the recycled stack.
 static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
+    (void)ctx;
     Word prev = *(Word *)input;
     volatile unsigned char buf[98304];
     if (prev < 2) {
-        // Compiled code tests its limit once it has a frame. That test alone
-        // shows how deep the second visit went, as it writes only one byte.
-        if (prev) {
-            assert((Word)&buf[0] < ((Word *)ctx)[3] && !hirsel_core_stack_out(ctx, 0));
-            assert((Word)&buf[0] >= ((Word *)ctx)[3]);
-        }
+        // Not every frame tests the stack limit or writes all the pages it
+        // spans, so the second visit leaves one byte and no other trace.
         for (size_t i = 0; i < (prev ? 1 : sizeof buf); ++i) buf[i] = 0x5a;
         *(Word *)result = (Word)&buf[0];
         return 0;

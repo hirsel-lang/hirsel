@@ -11,5 +11,4 @@ extern fn hirsel_core_index_get(slot: u64, key: u64, owner: u64) -> u64 noalloc
 extern fn hirsel_core_index_push(slot: u64, head: u64, node: u64, owner: u64) noalloc
 extern fn hirsel_core_index_unlink(slot: u64, link: u64) noalloc
 extern fn hirsel_core_call_index(ctx: u64) -> u64 noalloc
-extern fn hirsel_core_open_stack(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_provider_locked(ctx: u64, handle: u64) -> u64 noalloc
