@@ -49,20 +49,20 @@ fn response_refuses_framing_and_injected_fields() {
     )
 }
 
-// What `header` and `header_frozen` answer for one field.
+// What `header` and `ready_fields` answer for one field.
 fn field_results(
     name: Bytes,
     value: Bytes,
 ) -> (Result[(), std.http.ResponseError], Result[(), std.http.ResponseError]) {
-    let mut owned = result.unwrap(std.http.response(200, list.new(), false))
-    let mut frozen = result.unwrap(std.http.response(200, list.new(), false))
-    let first = std.http.header(mut owned, std.http.copy_bytes(name), std.http.copy_bytes(value))
-    let second = std.http.header_frozen(
-        mut frozen,
-        bytebuf.freeze(std.http.copy_bytes(name)),
-        bytebuf.freeze(std.http.copy_bytes(value)),
-    )
-    (take first, take second)
+    let mut reply = result.unwrap(std.http.response(200, list.new(), false))
+    let single = std.http.header(mut reply, std.http.copy_bytes(name), std.http.copy_bytes(value))
+    let ready = match std
+        .http
+        .ready_fields([(std.http.copy_bytes(name), std.http.copy_bytes(value))]) {
+        Ok(_) => Ok(()),
+        Error(e) => Error(e),
+    }
+    (take single, take ready)
 }
 
 // RFC 9110 5.6.7 IMF-fixdate. 951782400 seconds is 2000-02-29 00:00 UTC. The
@@ -314,4 +314,137 @@ fn typed_replies(n: Net, c: Clock, tasks: Tasks) -> bool waits {
 @test
 fn typed_response_length_matches_its_json(tasks: Tasks) waits {
     assert(coalesced_wire(tasks, typed_replies))
+}
+
+fn owned_header(mut reply: std.http.Response, name: Bytes, value: Bytes) -> bool {
+    result.is_ok(std.http.header(mut reply, std.http.copy_bytes(name), std.http.copy_bytes(value)))
+}
+
+fn ready_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let mut reply = result.unwrap(std.http.response(200, list.new(), false))
+    let ready = result
+        .unwrap(std
+        .http
+        .ready_fields([
+        (b"ETag", b"\"set\""),
+        (b"dAtE", b"Tue, 29 Feb 2000 00:00:00 GMT"),
+        (b"Content-Type", b"text/css"),
+        (b"Vary", b"Accept"),
+    ]))
+    let query = std.http.query(req)
+    let accepted = match query {
+        b"set" => result.is_ok(std.http.header_ready(mut reply, ready)),
+        b"list" => {
+            let first = owned_header(mut reply, b"vary", b"Origin")
+            let added = result.is_ok(std.http.header_ready(mut reply, ready))
+            first && added && owned_header(mut reply, b"VARY", b"Cookie")
+        },
+        b"field-first" => {
+            let first = owned_header(mut reply, b"eTAG", b"\"own\"")
+            !first || result.is_ok(std.http.header_ready(mut reply, ready))
+        },
+        b"set-first" => {
+            let first = result.is_ok(std.http.header_ready(mut reply, ready))
+            !first || owned_header(mut reply, b"eTAG", b"\"own\"")
+        },
+        b"type-after" => {
+            let first = result.is_ok(std.http.header_ready(mut reply, ready))
+            !first || result.is_ok(std.http.content_type(mut reply, TextPlain))
+        },
+        b"two-sets" => {
+            let first = result.is_ok(std.http.header_ready(mut reply, ready))
+            !first || result.is_ok(std.http.header_ready(mut reply, ready))
+        },
+        _ => false,
+    }
+    // The handler sends the reply even when a field was refused.
+    let expected = query == b"set" || query == b"list"
+    if accepted != expected {
+        return Ok(Reply(std.http.response(204, list.new(), false)?))
+    }
+    Ok(Reply(take reply))
+}
+
+fn sized_reply(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    _state: (),
+) -> Result[std.http.Outcome, std.http.HandlerError] {
+    let value = std.http.query(req)
+    let mut reply = result.unwrap(std.http.response(200, list.new(), false))
+    if std.http.path(req) == b"/ready" {
+        std.http.header_ready(
+            mut reply,
+            std.http.ready_fields([(b"X-Pad", std.http.copy_bytes(value))])?,
+        )?
+    } else {
+        std.http.header(mut reply, b"X-Pad", std.http.copy_bytes(value))?
+    }
+    Ok(Reply(take reply))
+}
+
+fn ask_path(n: Net, c: Clock, addr: Addr, target: Bytes) -> (Bytes, std.http1.Head) waits {
+    let mut ask = std.http.copy_bytes(b"GET ")
+    list.append(mut ask, target)
+    list.append(mut ask, b" HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    let reply = exchange(n, c, addr, ask, b"")
+    let mut head = std.http1.head()
+    assert(std.http1.response(reply, mut head) == Complete)
+    (take reply, take head)
+}
+
+// RFC 9110 5.3: only a field defined as a list may have several lines. A ready set also
+// meets the output limit at the same size as fields added one by one.
+fn ready_replies(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let mut routes: std.router.Builder[()] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/", std.router.raw(ready_reply)))
+    result.unwrap(std.router.add(mut routes, "GET", "/ready", std.router.raw(sized_reply)))
+    result.unwrap(std.router.add(mut routes, "GET", "/single", std.router.raw(sized_reply)))
+    let mut config = request_config()
+    config.out_cap = 480
+    let (
+        _server,
+        addr,
+    ) = listen_requests(n, c, tasks, discard_diagnostics(), take config, take routes, ())
+    for (target, vary) in [(b"/?set", b"Accept"), (b"/?list", b"OriginCookieAccept")] {
+        let (reply, head) = ask_path(n, c, addr, target)
+        assert(head.status == 200)
+        assert(reply_field(reply, head, b"etag") == b"\"set\"")
+        assert(reply_field(reply, head, b"content-type") == b"text/css")
+        assert(reply_field(reply, head, b"vary") == vary)
+        assert(list.len(reply_field(reply, head, b"date")) == 29)
+    }
+    for target in [b"/?field-first", b"/?set-first", b"/?type-after", b"/?two-sets"] {
+        let (_, head) = ask_path(n, c, addr, target)
+        assert(head.status == 500)
+    }
+    let mut pad: Bytes = list.with_capacity(512)
+    list.fill(mut pad, 320, b'a')
+    let mut fitted = 0u64
+    for _ in 0u64 .. 192 {
+        let mut single = std.http.copy_bytes(b"/single?")
+        list.append(mut single, pad)
+        let mut ready = std.http.copy_bytes(b"/ready?")
+        list.append(mut ready, pad)
+        let (_, one) = ask_path(n, c, addr, single)
+        let (_, set) = ask_path(n, c, addr, ready)
+        assert(one.status == set.status)
+        if one.status == 200 {
+            fitted += 1
+        }
+        list.push(mut pad, b'a')
+    }
+    assert(fitted > 0 && fitted < 192)
+    true
+}
+
+@test
+fn ready_fields_keep_single_fields_single(tasks: Tasks) waits {
+    assert(coalesced_wire_with_draws(tasks, 4096, ready_replies))
 }
