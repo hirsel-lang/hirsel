@@ -273,12 +273,18 @@ type Step =
     | Keep(u64, u64)
     | RepliedAndClose(RequestEnd)
     | CloseConnection(RequestEnd)
-    | MoveSocket(RouteLease, Handover)
+    // Leaves its `SocketMove` with the connection.
+    | MoveSocket
 
 /// The route a promoted socket stays counted against, taken from the router its head bound.
 type RouteLease: send {
     name: Arc[router.RouteName],
     upgrades_max: Option[u64]
+}
+
+type SocketMove: send {
+    route: RouteLease,
+    offer: Handover
 }
 
 fn discard(take bytes_to_drop: Bytes) noalloc {}
@@ -775,7 +781,9 @@ fn route_response[S: send](
     Ok(take reply)
 }
 
-type Invocation[S: send]: send {
+// One request's block. The connection allocates it, the handler's task finds the request in it
+// and leaves the reply there, and it goes with the exchange.
+type Job[S: send]: send {
     input: Arc[Bytes],
     meta: http_connection_fields.RequestHead,
     frame: Framing,
@@ -791,14 +799,17 @@ type Invocation[S: send]: send {
     stop: Option[DrainSignal],
     deadline: u64,
     control: ReadControl,
-    requests: Sender[Demand],
-    replies: Receiver[Pull],
+    ends: Option[WorkerEnds],
+    binding: RequestBinding,
+    reply: Option[Result[Outcome, HandlerError]],
+    switch: Option[upgrade.Offer]
 }
 
+// `Ordinary` and `StreamReply` leave their reply in the job, `Switch` its offer.
 type Answer: send =
-    Ordinary(Response)
-    | Switch(upgrade.Offer)
-    | StreamReply(stream.Spec, u64, u64)
+    Ordinary
+    | Switch
+    | StreamReply(u64, u64)
     | Refusal(u16)
     | Budget(http_diagnostics.HandlerBudget)
     | Rendered
@@ -822,43 +833,34 @@ type ConnPool: send {
     segments: Option[List[String]],
 }
 
-// The worker's channel ends and the storage of its path segments, handed back once a handler
-// leaves its body alone.
+// The worker's channel ends. It leaves them in the job when the handler used neither.
 type WorkerEnds: send {
     requests: Sender[Demand],
-    replies: Receiver[Pull],
-    segments: Option[List[String]]
+    replies: Receiver[Pull]
 }
 
-type ChildDone[E: send]: send {
-    state: E,
-    reply: Result[Answer, HandlerError],
-    binding: RequestBinding,
+type ChildDone[S: send, E: send]: send {
     head: Box[HeadBox],
-    ends: Option[WorkerEnds],
+    job: Box[Job[S]],
+    state: E,
+    answer: Result[Answer, HandlerError]
 }
 
 fn handle_in_child[S: send, E: send](
     take head: Box[HeadBox],
-    take invocation: Invocation[S],
+    take job: Box[Job[S]],
     take state: E,
-    invoke: fn(
-        take Invocation[S],
-        Box[HeadBox],
-        E,
-        mut RequestBinding,
-        mut Option[WorkerEnds],
-    ) -> Result[Answer, HandlerError] waits,
-) -> ChildDone[E] waits {
-    let mut binding: RequestBinding = Unattempted
-    let mut ends: Option[WorkerEnds] = None
-    let reply = invoke(take invocation, head, state, mut binding, mut ends)
-    ChildDone(state: take state, reply: take reply, binding, head: take head, ends: take ends)
+    invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
+) -> ChildDone[S, E] waits {
+    let mut held = take job
+    let answer = invoke(mut held, head, state)
+    ChildDone(head: take head, job: take held, state: take state, answer)
 }
 
 // Separate from run_handler so that the handler never runs above this frame.
 fn conclude[S: send](
-    take handled: Result[Outcome, HandlerError],
+    mut handled: Option[Result[Outcome, HandlerError]],
+    mut switch: Option[upgrade.Offer],
     now: u64,
     req: Request,
     mut responder: Body,
@@ -870,7 +872,9 @@ fn conclude[S: send](
     deadline: u64,
     cfg: Config,
 ) -> Result[Answer, HandlerError] waits {
-    let outcome = (take handled)?
+    if let Some(Error(e)) = handled {
+        return Error(e)
+    }
     let end = clamp_deadline(stop, deadline)
     if now >= end {
         return if end == deadline {
@@ -879,106 +883,119 @@ fn conclude[S: send](
             Ok(Refusal(503))
         }
     }
-    match take outcome {
+    let mut producer: Option[ResponseBody] = None
+    match handled {
         // A 2xx answer to CONNECT opens a tunnel (RFC 9110 §9.3.6). Only upgrade.tunnel does.
-        Reply(take reply) => if meta.connect && reply.status >= 200 && reply.status < 300 {
-            Error(InvalidUpgrade)
-        } else {
-            let mut selected = take reply
+        Some(Ok(Reply(mut reply))) => {
+            if meta.connect && reply.status >= 200 && reply.status < 300 {
+                return Error(InvalidUpgrade)
+            }
             if let Some(field) = router.response_field(routes) {
-                if has_media_type(selected, field.media) {
-                    header(mut selected, clone(field.name), clone(field.value))?
+                if has_media_type(reply, field.media) {
+                    header(mut reply, clone(field.name), clone(field.value))?
                 }
             }
-            let worker = match selected.body {
+            let worker = match reply.body {
                 MeasuredBody(n, _) => WorkerBody(n, None),
                 TrailerBody(sink, _) => WorkerBody(None, Some(share_trailer_plan(sink.plan))),
-                _ => return Ok(Ordinary(take selected)),
+                _ => return Ok(Ordinary),
             }
-            let producer = replace(mut selected.body, take worker)
-            responder.used = true
-            render_body(take selected, take producer, responder)
+            producer = Some(replace(mut reply.body, take worker))
         },
-        Stream(_) if meta.connect => Error(InvalidUpgrade),
-        Upgrade(take spec) => prepare_upgrade(req, take spec, entry.route.upgrade_bytes, clock),
-        Stream(
-            take spec,
-        ) => prepare_stream(take spec, entry.route.stream_bytes, routes, clock, now, end),
+        Some(Ok(Stream(mut spec))) => {
+            if meta.connect {
+                return Error(InvalidUpgrade)
+            }
+            if let Some(status) = stream.pre_head_refusal(spec, clock, now, end) {
+                return Ok(Refusal(status))
+            }
+            if let Some(max) = entry.route.stream_bytes {
+                typed_stream_field(mut spec, routes)?
+                return Ok(StreamReply(now, max))
+            }
+        },
+        _ => {},
+    }
+    match replace(mut handled, None) {
+        Some(Ok(Reply(take reply))) => {
+            responder.used = true
+            render_body(take reply, option.unwrap(take producer), responder)
+        },
+        Some(Ok(Upgrade(take spec))) => {
+            switch = Some(prepare_upgrade(req, take spec, entry.route.upgrade_bytes, clock)?)
+            Ok(Switch)
+        },
+        _ => {
+            handled = Some(Ok(Reply(
+                response(
+                    500,
+                    b"Stream requires router.Route.stream_bytes. For example, set stream_bytes: Some(32768).\n",
+                    true,
+                )?,
+            )))
+            Ok(Ordinary)
+        },
     }
 }
 
 fn run_handler[S: send](
-    take job: Invocation[S],
+    mut job: Job[S],
     held: Box[HeadBox],
     state: S,
-    mut binding: RequestBinding,
-    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
-    let Invocation(
-        input: take input,
-        meta,
-        frame,
-        body_max,
-        relay_end,
-        normalized: take normalized,
-        routes: take routes,
-        index,
-        peer,
-        attributed_ip,
-        cfg: take cfg,
-        clock,
-        stop: take stop,
-        deadline,
-        control: take control,
-        requests: take requests,
-        replies: take replies,
-    ) = take job
-    let entry = router.registered_entry(routes, index)
+    let meta = job.meta
+    let frame = job.frame
+    let clock = job.clock
+    let deadline = job.deadline
+    let entry = router.registered_entry(job.routes, job.index)
     let inline = match frame {
         ContentLength(
             n,
         ) if !meta.expect_continue
-            && n <= cfg.body_inline
+            && n <= job.cfg.body_inline
             && n
-                <= list.len(input) -
-                    held.head.end => Some(list.slice(input, held.head.end, held.head.end + n)),
+                <= list.len(job.input) -
+                    held.head.end => Some(list.slice(job.input, held.head.end, held.head.end + n)),
         _ => None,
     }
     let req = Request(
-        input: view input,
+        input: view job.input,
         held: view held,
         meta,
         frame,
-        segments: view normalized,
+        segments: view job.normalized,
         route: view entry.pattern,
         route_tag: entry.tag,
-        peer,
-        attributed_ip,
+        peer: job.peer,
+        attributed_ip: job.attributed_ip,
         inline_body: inline,
         deadline,
-        relay_end,
-        stop: share_signal(stop),
-        state_max: cfg.state_max,
-        out_cap: cfg.out_cap,
+        relay_end: job.relay_end,
+        stop: share_signal(job.stop),
+        state_max: job.cfg.state_max,
+        out_cap: job.cfg.out_cap,
     )
     let mut used = false
-    let reply = {
+    let answer = {
+        let Some(ends) = view job.ends else {
+            fail("missing channel ends")
+        }
         let mut responder = Body(
-            requests: view requests,
-            replies: view replies,
+            requests: view ends.requests,
+            replies: view ends.replies,
             clock,
-            stop: share_signal(stop),
+            stop: share_signal(job.stop),
             handler_deadline: deadline,
-            relay_end,
-            write_ms: cfg.write_ms,
+            relay_end: job.relay_end,
+            write_ms: job.cfg.write_ms,
             remaining: match frame {
                 ContentLength(n) => Some(n),
                 Empty => Some(0u64),
                 _ => None
             },
-            body_max,
-            read_control: view control,
-            input: view input,
+            body_max: job.body_max,
+            read_control: view job.control,
+            input: view job.input,
             held: view held,
             binding: Unattempted,
             trailers: if frame == Chunked {
@@ -989,37 +1006,47 @@ fn run_handler[S: send](
             used: false,
         )
         let handler = entry.route.handler
-        let handled = region scratch {
-            handler(req, scratch, mut responder, state)
-        }
+        job.reply = Some(
+            region scratch {
+                handler(req, scratch, mut responder, state)
+            },
+        )
         let now = host.mono_ns(clock)
-        let answer = conclude(
-            take handled,
+        let concluded = conclude(
+            mut job.reply,
+            mut job.switch,
             now,
             req,
             mut responder,
-            routes,
+            job.routes,
             meta,
             entry,
             clock,
-            stop,
+            job.stop,
             deadline,
-            cfg,
+            job.cfg,
         )
-        binding = responder.binding
+        job.binding = responder.binding
         used = responder.used
-        take answer
+        concluded
+    }
+    match answer {
+        Ok(Ordinary) | Ok(StreamReply(..)) => {},
+        // Nobody sends this reply, so what it holds goes before the refusal is written.
+        _ => {
+            job.reply = None
+        },
     }
     if !used {
-        if let Ok(()) = channel.send(requests, HandlerDone) {
-            ends = Some(WorkerEnds(
-                requests: take requests,
-                replies: take replies,
-                segments: router.rest_segments(take normalized),
-            ))
+        if let Some(ends) = view job.ends {
+            if let Ok(()) = channel.send(ends.requests, HandlerDone) {
+                return answer
+            }
         }
     }
-    take reply
+    // The drop of the only request sender wakes the connection.
+    job.ends = None
+    answer
 }
 
 fn prepare_upgrade(
@@ -1027,46 +1054,29 @@ fn prepare_upgrade(
     take spec: upgrade.Spec,
     limit: Option[u64],
     clock: Clock,
-) -> Result[Answer, HandlerError] {
+) -> Result[upgrade.Offer, HandlerError] {
     let mut out: Bytes = list.with_capacity(req.out_cap)
     let mut cache = http_writer.date_cache()
-    Ok(Switch(upgrade.prepare(mut out, req, take spec, limit, clock, mut cache)?))
+    upgrade.prepare(mut out, req, take spec, limit, clock, mut cache)
 }
 
-fn prepare_stream[S: send](
-    take spec: stream.Spec,
-    limit: Option[u64],
+fn typed_stream_field[S: send](
+    mut spec: stream.Spec,
     routes: router.Router[S],
-    clock: Clock,
-    now: u64,
-    end: u64,
-) -> Result[Answer, HandlerError] {
-    if let Some(status) = stream.pre_head_refusal(spec, clock, now, end) {
-        return Ok(Refusal(status))
-    }
-    let Some(max) = limit else {
-        return Ok(Ordinary(
-            response(
-                500,
-                b"Stream requires router.Route.stream_bytes. For example, set stream_bytes: Some(32768).\n",
-                true,
-            )?,
-        ))
-    }
-    let mut selected = take spec
+) -> Result[(), HandlerError] {
     if let Some(field) = router.response_field(routes) {
         let mut matches = false
-        for (name, value) in stream.fields(selected) {
+        for (name, value) in stream.fields(spec) {
             if http1.equal_ascii(name, string.as_bytes("content-type")) {
                 matches = matches_media_type(value, field.media)
                 break
             }
         }
         if matches {
-            stream.header(mut selected, clone(field.name), clone(field.value))?
+            stream.header(mut spec, clone(field.name), clone(field.value))?
         }
     }
-    Ok(StreamReply(take selected, now, max))
+    Ok(())
 }
 
 // A measured body callback remains in the handler's task and byte account after
@@ -1207,23 +1217,19 @@ fn write_worker_body(
 }
 
 fn invoke_shared[S: shareable + send](
-    take job: Invocation[S],
+    mut job: Job[S],
     held: Box[HeadBox],
     state: Arc[S],
-    mut binding: RequestBinding,
-    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
-    run_handler(take job, held, state, mut binding, mut ends)
+    run_handler(mut job, held, state)
 }
 
 fn invoke_owned[S: send](
-    take job: Invocation[S],
+    mut job: Job[S],
     held: Box[HeadBox],
     state: Box[S],
-    mut binding: RequestBinding,
-    mut ends: Option[WorkerEnds],
 ) -> Result[Answer, HandlerError] waits {
-    run_handler(take job, held, state, mut binding, mut ends)
+    run_handler(mut job, held, state)
 }
 
 fn finish_shared[S: shareable + send](hook: fn(S), state: Arc[S]) {
@@ -1251,7 +1257,7 @@ fn route_lease[S: send](entry: router.Entry[S]) -> RouteLease noalloc {
 }
 
 fn handle[S: send, E: send, P: shareable + send](
-    take wire_body: WireBody,
+    take wire_body: Box[WireBody],
     mut trace: Option[RequestTrace],
     mut pool: ConnPool,
     turn: u64,
@@ -1267,16 +1273,11 @@ fn handle[S: send, E: send, P: shareable + send](
     mut state: Option[E],
     mut cache: http_writer.DateCache,
     tasks: Tasks,
-    invoke: fn(
-        take Invocation[S],
-        Box[HeadBox],
-        E,
-        mut RequestBinding,
-        mut Option[WorkerEnds],
-    ) -> Result[Answer, HandlerError] waits,
+    invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     notify: fn(fn(S), E),
     mut note: Option[http_diagnostics.Note],
-) -> (Step, WireBody) waits {
+    mut moved: Option[SocketMove],
+) -> (Step, Box[WireBody]) waits {
     let mut b = take wire_body
     let mut normalized: List[String] = match replace(mut pool.segments, None) {
         Some(take kept) => take kept,
@@ -1421,8 +1422,9 @@ fn handle[S: send, E: send, P: shareable + send](
         let made = bound bytes bytes_left {
             route_response(routes, normalized, star)
         }
-        let unmatched = match take made {
-            Ok(take reply) => take reply,
+        let mut unmatched = match take made {
+            Ok(Ok(take reply)) => take reply,
+            Ok(Error(_)) => return (reject(mut b, 500), take b),
             Error(c) => return (BudgetRefused(TargetBytes(c)), take b),
         }
         if !commit_active(
@@ -1439,7 +1441,7 @@ fn handle[S: send, E: send, P: shareable + send](
             handle_reply(
                 mut b,
                 mut out,
-                take unmatched,
+                mut unmatched,
                 version,
                 suppress,
                 meta.close,
@@ -1499,7 +1501,8 @@ fn handle[S: send, E: send, P: shareable + send](
             (take r, take c, take a, take p)
         },
     }
-    let invocation = Invocation(
+    let job = box
+        .new(Job(
         input: arc.share(b.input),
         meta,
         frame,
@@ -1519,9 +1522,11 @@ fn handle[S: send, E: send, P: shareable + send](
             done: channel.sender(b.read_control.done),
             slot: b.read_control.slot,
         ),
-        requests: take requests,
-        replies: take replies,
-    )
+        ends: Some(WorkerEnds(requests: take requests, replies: take replies)),
+        binding: Unattempted,
+        reply: None,
+        switch: None,
+    ))
     let worker_head = option.unwrap(replace(mut pool.head, None))
     let worker_state = option.unwrap(replace(mut state, None))
     let started = if let Some(n) = entry.route.steps {
@@ -1531,7 +1536,7 @@ fn handle[S: send, E: send, P: shareable + send](
                     tasks,
                     bytes bytes_left,
                     take worker_head,
-                    take invocation,
+                    take job,
                     take worker_state,
                     invoke,
                     handle_in_child,
@@ -1549,7 +1554,7 @@ fn handle[S: send, E: send, P: shareable + send](
             tasks,
             bytes bytes_left,
             take worker_head,
-            take invocation,
+            take job,
             take worker_state,
             invoke,
             handle_in_child,
@@ -1664,13 +1669,13 @@ fn handle[S: send, E: send, P: shareable + send](
                     break
                 }
                 b.binding = binding
-                let mut reply = box.unbox(take boxed)
+                let mut reply = take boxed
                 permit = replace(mut reply.read_permit, None)
                 let pipe = WriterPipe(commands: view commands, answers: view answers)
                 rendered = Some(handle_reply(
                     mut b,
                     mut out,
-                    Ok(take reply),
+                    mut reply,
                     version,
                     suppress,
                     meta.close,
@@ -1691,9 +1696,9 @@ fn handle[S: send, E: send, P: shareable + send](
     let joined = task.join(take child)
     if timed_out {
         if let Ok(
-            ChildDone(state: take back, binding, head: take returned_head, ..),
+            ChildDone(head: take returned_head, job: take done, state: take back, ..),
         ) = take joined {
-            b.binding = binding
+            b.binding = done.binding
             state = Some(take back)
             pool.head = Some(take returned_head)
         }
@@ -1717,24 +1722,21 @@ fn handle[S: send, E: send, P: shareable + send](
         }
         return (reject(mut b, 503), take b)
     }
-    let answer = match take joined {
+    let (take done, answer): (Box[Job[S]], Result[Answer, HandlerError]) = match take joined {
         Ok(
-            ChildDone(
-                state: take back,
-                reply: take answer,
-                binding,
-                head: take returned_head,
-                ends: take ends,
-            ),
+            ChildDone(head: take returned_head, job: take returned_job, state: take back, answer),
         ) => {
-            b.binding = binding
+            let mut finished_job = take returned_job
+            b.binding = finished_job.binding
             state = Some(take back)
             pool.head = Some(take returned_head)
             if handler_done {
                 if let Some(
-                    WorkerEnds(requests: take req_tx, replies: take rep_rx, segments: take kept),
-                ) = take ends {
-                    pool.segments = take kept
+                    WorkerEnds(requests: take req_tx, replies: take rep_rx),
+                ) = replace(mut finished_job.ends, None) {
+                    pool
+                        .segments = router
+                        .rest_segments(replace(mut finished_job.normalized, list.new()))
                     pool
                         .channels = Some(HandlerChannels(
                         requests: take req_tx,
@@ -1744,7 +1746,7 @@ fn handle[S: send, E: send, P: shareable + send](
                     ))
                 }
             }
-            take answer
+            (take finished_job, answer)
         },
         Error(Cancelled(_)) => return (CloseConnection(PeerLost), take b),
         Error(Failed(take causes)) => {
@@ -1804,24 +1806,27 @@ fn handle[S: send, E: send, P: shareable + send](
             advance_body_payload(mut b.decoder, remaining)
         }
     }
-    let prepared: Result[Step, HandlerError] = match take answer {
-        Ok(
-            Ordinary(take reply),
-        ) => Ok(handle_reply(
-            mut b,
-            mut out,
-            Ok(take reply),
-            version,
-            suppress,
-            meta.close,
-            cfg,
-            mut cache,
-            entry.finished,
-            state,
-            notify,
-            None,
-        )),
-        Ok(Switch(take offer)) => if let Some(e) = b.fault {
+    let mut job = take done
+    let prepared: Result[Step, HandlerError] = match answer {
+        Ok(Ordinary) => if let Some(Ok(Reply(mut reply))) = job.reply {
+            Ok(handle_reply(
+                mut b,
+                mut out,
+                mut reply,
+                version,
+                suppress,
+                meta.close,
+                cfg,
+                mut cache,
+                entry.finished,
+                state,
+                notify,
+                None,
+            ))
+        } else {
+            fail("missing reply")
+        },
+        Ok(Switch) => if let Some(e) = b.fault {
             Ok(reject(mut b, e.status))
         } else {
             b.status = if meta.connect {
@@ -1829,11 +1834,13 @@ fn handle[S: send, E: send, P: shareable + send](
             } else {
                 101
             }
-            Ok(MoveSocket(route_lease(entry), ToUpgrade(take offer)))
+            let offer = option.unwrap(replace(mut job.switch, None))
+            moved = Some(SocketMove(route: route_lease(entry), offer: ToUpgrade(take offer)))
+            Ok(MoveSocket)
         },
-        Ok(StreamReply(take spec, at, max)) => if let Some(e) = b.fault {
+        Ok(StreamReply(at, max)) => if let Some(e) = b.fault {
             Ok(reject(mut b, e.status))
-        } else {
+        } else if let Some(Ok(Stream(take spec))) = replace(mut job.reply, None) {
             let status = stream.status(spec)
             match stream.prepare(
                 mut out,
@@ -1853,12 +1860,18 @@ fn handle[S: send, E: send, P: shareable + send](
                             BudgetRefused(StreamBytes(max, required))
                         } else {
                             b.status = status
-                            MoveSocket(route_lease(entry), ToStream(take offer))
+                            moved = Some(SocketMove(
+                                route: route_lease(entry),
+                                offer: ToStream(take offer),
+                            ))
+                            MoveSocket
                         },
                     )
                 },
                 Error(e) => Error(e),
             }
+        } else {
+            fail("missing stream")
         },
         Ok(Refusal(status)) => Ok(reject(mut b, status)),
         Ok(Budget(reason)) => Ok(BudgetRefused(reason)),
@@ -1892,7 +1905,7 @@ fn handle[S: send, E: send, P: shareable + send](
 fn handle_reply[S: send, E: send](
     mut b: WireBody,
     mut out: Bytes,
-    take result: Result[Response, HandlerError],
+    mut reply: Response,
     version: u8,
     suppress: bool,
     request_close: bool,
@@ -1915,10 +1928,6 @@ fn handle_reply[S: send, E: send](
             (returned - b.handler_deadline) / 1000000,
         )))
     }
-    let Ok(take accepted) = take result else {
-        return reject(mut b, 500)
-    }
-    let mut reply = take accepted
     let close = b.abandoned_upload
         || request_close
         || stop_deadline(b.stop) != None

@@ -10,8 +10,8 @@ type ConnectionSignal: send =
     | Refused(u64)
     | Accepted(Socket, TransportPeer, u64, Option[ExchangeTarget])
     | ListenerFailed(NetError)
-    | PromoteUpgrade(UpgradeRequest)
-    | PromoteStream(StreamRequest)
+    | PromoteUpgrade(Box[UpgradeRequest])
+    | PromoteStream(Box[StreamRequest])
     | Established(u64, u64)
     | StreamReady(u64, u64, stream.StopHandle)
     | Stop(Arc[Option[u64]])
@@ -253,11 +253,9 @@ fn shared_connection[S: shareable + send](
     take state: Arc[S],
 ) waits {
     let run: fn(
-        take Invocation[S],
+        mut Job[S],
         Box[HeadBox],
         Arc[S],
-        mut RequestBinding,
-        mut Option[WorkerEnds],
     ) -> Result[Answer, HandlerError] waits = invoke_shared
     let notify: fn(fn(S, RequestEnd) waits, Arc[S], RequestEnd) waits = notify_shared
     let unbound: Option[HeadState[(), (), (), Arc[S]]] = None
@@ -268,11 +266,9 @@ fn shared_connection[S: shareable + send](
 
 fn owned_connection[S: send](take opening: ConnectionStart[S, ()], take state: Box[S]) waits {
     let run: fn(
-        take Invocation[S],
+        mut Job[S],
         Box[HeadBox],
         Box[S],
-        mut RequestBinding,
-        mut Option[WorkerEnds],
     ) -> Result[Answer, HandlerError] waits = invoke_owned
     let notify: fn(fn(S, RequestEnd) waits, Box[S], RequestEnd) waits = notify_owned
     let unbound: Option[HeadState[(), (), (), Box[S]]] = None
@@ -288,13 +284,7 @@ fn plain_connection[S: send, E: send, P: shareable + send, X: shareable + send, 
     mut state: Option[E],
     take binding: Option[HeadState[P, X, C, E]],
     mut context: Option[C],
-    run: fn(
-        take Invocation[S],
-        Box[HeadBox],
-        E,
-        mut RequestBinding,
-        mut Option[WorkerEnds],
-    ) -> Result[Answer, HandlerError] waits,
+    run: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
     finish_route: fn(fn(S), E),
 ) waits {
@@ -392,6 +382,38 @@ fn reply_head_error(
 
 const EXCHANGE_INPUT: u64 = 2048
 
+// Every field of the connection's block that belongs to one exchange. The rest holds for the
+// whole connection, so a new field must be set here unless it does too.
+fn begin_exchange(
+    mut b: WireBody,
+    take input: Bytes,
+    take decoder: Decoder,
+    accepts_trailers: bool,
+    expect_continue: bool,
+    relay_end: u64,
+    handler_deadline: u64,
+) {
+    b.input_at = decoder.trailer_bytes
+    b.input = arc.new(take input)
+    list.clear(mut b.scratch)
+    b.scratch_at = 0
+    b.decoder = take decoder
+    b.accepts_trailers = accepts_trailers
+    b.expect_continue = expect_continue
+    b.relay_end = relay_end
+    b.handler_deadline = handler_deadline
+    b.fault = None
+    b.committed = false
+    b.handed = false
+    b.route_claimed = false
+    b.abandoned_upload = false
+    b.output_failed = false
+    b.upload_disconnected = false
+    b.status = 0
+    b.response_bytes = 0
+    b.binding = Unattempted
+}
+
 fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C: send](
     take r: ReadHalf,
     take w: WriteHalf,
@@ -417,19 +439,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
     take exchange_target: Option[ExchangeTarget],
     tasks: Tasks,
     reports: Sender[http_diagnostics.Note],
-    invoke: fn(
-        take Invocation[S],
-        Box[HeadBox],
-        E,
-        mut RequestBinding,
-        mut Option[WorkerEnds],
-    ) -> Result[Answer, HandlerError] waits,
+    invoke: fn(mut Job[S], Box[HeadBox], E) -> Result[Answer, HandlerError] waits,
     notify: fn(fn(S, RequestEnd) waits, E, RequestEnd) waits,
     finish_route: fn(fn(S), E),
 ) -> u64 waits {
     let mut note: Option[http_diagnostics.Note] = None
-    let mut reader = take r
-    let mut writer = take w
     // A Front exchange reads one request, whose head is usually small. `receive_head` grows
     // the buffer to its full size once, while the scratch allowance is still unspent.
     let full = cfg.head_max + cfg.pipeline_max + cfg.body_inline
@@ -441,13 +455,55 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         },
     )
     let mut out: Bytes = list.with_capacity(cfg.out_cap)
-    let mut scratch: Bytes = list.new()
     let mut first = true
     let mut current_source = charged
     let mut start = accepted
     let mut batch: u64 = 0
     let mut completed_replies: u64 = 0
     let mut date = http_writer.date_cache()
+    // Holds the place of `b.input` while a head is read into the only copy of the buffer.
+    let vacant: Arc[Bytes] = arc.new(list.new())
+    let mut b = box
+        .new(WireBody(
+        input: arc.share(vacant),
+        input_at: 0,
+        reader: take r,
+        writer: take w,
+        scratch: list.new(),
+        scratch_at: 0,
+        decoder: decoder_for(Empty, 0, 0, cfg.body_max, cfg.head_max, cfg.fields_max),
+        accepts_trailers: false,
+        clock: c,
+        stop: share_signal(signal),
+        body_idle_ms: cfg.body_ms,
+        relay_end: 0,
+        handler_deadline: 0,
+        write_ms: cfg.write_ms,
+        pipeline_max: cfg.pipeline_max,
+        expect_continue: false,
+        read_control: ReadControl(
+            inbox: channel.sender(inbox),
+            done: channel.sender(done_tx),
+            slot: slot,
+        ),
+        turn,
+        fault: None,
+        committed: false,
+        handed: false,
+        active: false,
+        route_claimed: false,
+        abandoned_upload: false,
+        output_failed: false,
+        upload_disconnected: false,
+        status: 0,
+        response_bytes: 0,
+        binding: Unattempted,
+        exchange: match view exchange_target {
+            Some(t) => Some(exchange_notice_copy(t.notice)),
+            None => None,
+        },
+    ))
+    let mut moved: Option[SocketMove] = None
     let mut pool = ConnPool(
         head: Some(box.new(HeadBox(head: http1.head()))),
         channels: None,
@@ -463,9 +519,9 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         }
         hb.head.count = 0
         // Without a stop channel nothing orders against the phase, so none is reported.
-        let mut active = option.is_none(signal)
+        b.active = option.is_none(signal)
         match read_head(
-            mut reader,
+            mut b.reader,
             mut input,
             mut hb.head,
             c,
@@ -476,15 +532,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             slot,
             turn,
             signal,
-            mut active,
+            mut b.active,
             mut pool.claim_rx,
         ) {
             PeerClosed => break,
             Rejected(status) => {
                 // An idle or empty connection that times out has no head to commit.
-                active = active || list.len(input) == 0
+                b.active = b.active || list.len(input) == 0
                 reply_head_error(
-                    mut writer,
+                    mut b.writer,
                     status,
                     c,
                     cfg.write_ms,
@@ -493,7 +549,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     slot,
                     turn,
                     first,
-                    mut active,
+                    mut b.active,
                     mut pool.claim_rx,
                 )
                 break
@@ -523,11 +579,11 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if let Some(expected) = exchange_target {
             if part(input, hb.head.target) != expected.target
                 || part(input, hb.head.method) != expected.method {
-                if !commit_active(inbox, slot, turn, mut active, mut pool.claim_rx) {
+                if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
                     break
                 }
                 let _ = http_writer.reply_error_until(
-                    mut writer,
+                    mut b.writer,
                     400u16,
                     c,
                     clock.deadline_after_ms(host.mono_ns(c), cfg.write_ms),
@@ -546,7 +602,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 Ok(ip) => ip,
                 Error(status) => {
                     reply_head_error(
-                        mut writer,
+                        mut b.writer,
                         status,
                         c,
                         cfg.write_ms,
@@ -555,7 +611,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         slot,
                         turn,
                         first,
-                        mut active,
+                        mut b.active,
                         mut pool.claim_rx,
                     )
                     if let Some(mut active) = trace {
@@ -567,12 +623,12 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             }
             let next_source = Some(net.unmap_v4(attributed))
             if next_source != current_source {
-                if !commit_active(inbox, slot, turn, mut active, mut pool.claim_rx) {
+                if !commit_active(inbox, slot, turn, mut b.active, mut pool.claim_rx) {
                     break
                 }
                 if !change_source(inbox, slot, attributed) {
                     reply_head_error(
-                        mut writer,
+                        mut b.writer,
                         503,
                         c,
                         cfg.write_ms,
@@ -581,7 +637,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                         slot,
                         turn,
                         first,
-                        mut active,
+                        mut b.active,
                         mut pool.claim_rx,
                     )
                     if let Some(mut active) = trace {
@@ -597,7 +653,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             Ok(p) => p,
             Error(status) => {
                 reply_head_error(
-                    mut writer,
+                    mut b.writer,
                     status,
                     c,
                     cfg.write_ms,
@@ -606,7 +662,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     slot,
                     turn,
                     first,
-                    mut active,
+                    mut b.active,
                     mut pool.claim_rx,
                 )
                 if let Some(mut active) = trace {
@@ -637,7 +693,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             Ok(f) => f,
             Error(e) => {
                 reply_head_error(
-                    mut writer,
+                    mut b.writer,
                     e.status,
                     c,
                     cfg.write_ms,
@@ -646,7 +702,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                     slot,
                     turn,
                     first,
-                    mut active,
+                    mut b.active,
                     mut pool.claim_rx,
                 )
                 if let Some(mut active) = trace {
@@ -664,169 +720,124 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             Chunked => true,
             CloseDelimited => true,
         }
-        if need_scratch && list.capacity(scratch) == 0 {
-            scratch = list.with_capacity(8192)
+        if need_scratch && list.capacity(b.scratch) == 0 {
+            b.scratch = list.with_capacity(8192)
         }
-        list.clear(mut scratch)
-        let (reuse, handed, input_at, scratch_at, route_claimed, offer, ending) = {
-            let mut body_decoder = decoder_for(
-                frame,
-                head_end,
-                head_count,
-                cfg.body_max,
-                cfg.head_max,
+        let accepts_trailers = !policy.upgrade_requested
+            && !policy.connect
+            && http_connection_fields.accepts_trailers(input, view hb.head)
+        pool.head = Some(take hb)
+        begin_exchange(
+            mut b,
+            take input,
+            decoder_for(frame, head_end, head_count, cfg.body_max, cfg.head_max, cfg.fields_max),
+            accepts_trailers,
+            policy.expect_continue,
+            stream.lease_deadline(cfg.lease, completed),
+            clock.deadline_after_ms(completed, cfg.handler_ms),
+        )
+        let (
+            take decision,
+            take restored,
+        ) = handle(
+            take b,
+            mut trace,
+            mut pool,
+            turn,
+            policy,
+            frame,
+            peer,
+            current_source,
+            mut out,
+            cfg,
+            selected_routes,
+            body_policy,
+            plan,
+            mut state,
+            mut date,
+            tasks,
+            invoke,
+            finish_route,
+            mut note,
+            mut moved,
+        )
+        b = take restored
+        let step = match decision {
+            BudgetRefused(reason) => {
+                if let None = note {
+                    note = Some(Admission(reason))
+                }
+                let status: u16 = match reason {
+                    TargetBytes(_) => 503,
+                    HandlerTime(_) => 503,
+                    BodyBytes(..) | ChunkFraming(_) => 413,
+                    _ => 500
+                }
+                reject(mut b, status)
+            },
+            other => other,
+        }
+        let ending: RequestEnd = match step {
+            MoveSocket => Transferred,
+            _ if stop_deadline(signal) != None => Draining,
+            Keep(..) => Completed,
+            RepliedAndClose(cause) => cause,
+            CloseConnection(cause) => cause,
+            BudgetRefused(_) => PeerLost,
+        }
+        if let Some(finished_request) = request_done {
+            if let Some(active) = state {
+                notify(finished_request, active, ending)
+            }
+        }
+        let reuse = match step {
+            Keep(at, end) => {
+                completed_replies += 1
+                start = at
+                if first {
+                    let _ = channel.send(inbox, FirstResponse(slot))
+                }
+                stop_deadline(signal) == None && drain(mut b, cfg.drain_max, end)
+            },
+            RepliedAndClose(_) => {
+                completed_replies += 1
+                if first {
+                    let _ = channel.send(inbox, FirstResponse(slot))
+                }
+                false
+            },
+            _ => false,
+        }
+        if let Some(mut active) = trace {
+            active
+                .facts = RequestFacts(
+                route: active.facts.route,
+                status: b.status,
+                request_bytes: b.decoder.decoded,
+                response_bytes: b.response_bytes,
+                binding: b.binding,
             )
-            body_decoder.fields_max = cfg.fields_max
-            let accepts_trailers = !policy.upgrade_requested
-                && !policy.connect
-                && http_connection_fields.accepts_trailers(input, view hb.head)
-            pool.head = Some(take hb)
-            let wire_body = WireBody(
-                input: arc.new(take input),
-                input_at: head_end,
+        }
+        let trace_end = if b.upload_disconnected {
+            PeerLost
+        } else {
+            ending
+        }
+        finish_request_trace(mut trace, trace_end)
+        input = result.unwrap(arc.try_unwrap(replace(mut b.input, arc.share(vacant))))
+        if let MoveSocket = step {
+            let SocketMove(
+                route: take route,
+                offer: take accepted_offer,
+            ) = option.unwrap(take moved)
+            let WireBody(
                 reader: take reader,
                 writer: take writer,
                 scratch: take scratch,
-                scratch_at: 0,
-                decoder: take body_decoder,
-                accepts_trailers,
-                clock: c,
-                stop: share_signal(signal),
-                body_idle_ms: cfg.body_ms,
-                relay_end: stream.lease_deadline(cfg.lease, completed),
-                handler_deadline: clock.deadline_after_ms(completed, cfg.handler_ms),
-                write_ms: cfg.write_ms,
-                pipeline_max: cfg.pipeline_max,
-                expect_continue: policy.expect_continue,
-                read_control: ReadControl(
-                    inbox: channel.sender(inbox),
-                    done: channel.sender(done_tx),
-                    slot: slot,
-                ),
-                turn,
-                fault: None,
-                committed: false,
-                handed: false,
-                active,
-                route_claimed: false,
-                abandoned_upload: false,
-                output_failed: false,
-                upload_disconnected: false,
-                status: 0,
-                response_bytes: 0,
-                binding: Unattempted,
-                exchange: match view exchange_target {
-                    Some(t) => Some(exchange_notice_copy(t.notice)),
-                    None => None,
-                },
-            )
-            let (
-                take decision,
-                take restored,
-            ) = handle(
-                take wire_body,
-                mut trace,
-                mut pool,
-                turn,
-                policy,
-                frame,
-                peer,
-                current_source,
-                mut out,
-                cfg,
-                selected_routes,
-                body_policy,
-                plan,
-                mut state,
-                mut date,
-                tasks,
-                invoke,
-                finish_route,
-                mut note,
-            )
-            let mut body = take restored
-            let step = match take decision {
-                BudgetRefused(reason) => {
-                    if let None = note {
-                        note = Some(Admission(reason))
-                    }
-                    let status: u16 = match reason {
-                        TargetBytes(_) => 503,
-                        HandlerTime(_) => 503,
-                        BodyBytes(..) | ChunkFraming(_) => 413,
-                        _ => 500
-                    }
-                    reject(mut body, status)
-                },
-                take other => take other,
-            }
-            let ending: RequestEnd = match step {
-                MoveSocket(..) => Transferred,
-                _ if stop_deadline(signal) != None => Draining,
-                Keep(..) => Completed,
-                RepliedAndClose(cause) => cause,
-                CloseConnection(cause) => cause,
-                BudgetRefused(_) => PeerLost,
-            }
-            if let Some(finished_request) = request_done {
-                if let Some(active) = state {
-                    notify(finished_request, active, ending)
-                }
-            }
-            let (reuse, offer): (bool, Option[(RouteLease, Handover)]) = match take step {
-                Keep(at, end) => {
-                    completed_replies += 1
-                    start = at
-                    if first {
-                        let _ = channel.send(inbox, FirstResponse(slot))
-                    }
-                    (stop_deadline(signal) == None && drain(mut body, cfg.drain_max, end), None)
-                },
-                RepliedAndClose(_) => {
-                    completed_replies += 1
-                    if first {
-                        let _ = channel.send(inbox, FirstResponse(slot))
-                    }
-                    (false, None)
-                },
-                CloseConnection(_) => (false, None),
-                BudgetRefused(_) => (false, None),
-                MoveSocket(take route, take offer) => (false, Some((take route, take offer))),
-            }
-            if let Some(mut active) = trace {
-                active
-                    .facts = RequestFacts(
-                    route: active.facts.route,
-                    status: body.status,
-                    request_bytes: body.decoder.decoded,
-                    response_bytes: body.response_bytes,
-                    binding: body.binding,
-                )
-            }
-            let trace_end = if body.upload_disconnected {
-                PeerLost
-            } else {
-                ending
-            }
-            finish_request_trace(mut trace, trace_end)
-            let WireBody(
-                input: take backing,
-                writer: take next_writer,
-                reader: take next_reader,
-                scratch: take s,
                 input_at,
                 scratch_at,
-                handed,
-                route_claimed,
                 ..,
-            ) = take body
-            input = result.unwrap(arc.try_unwrap(take backing))
-            writer = take next_writer
-            reader = take next_reader
-            scratch = take s
-            (reuse, handed, input_at, scratch_at, route_claimed, take offer, ending)
-        }
-        if let Some((take route, take accepted_offer)) = take offer {
+            ) = box.unbox(take b)
             if let Some(head_state) = binding {
                 // The promoted owner holds the plan and the context until it ends, so the
                 // head's hook sees the context before the plan is handed over.
@@ -917,15 +928,15 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
                 }
             }
         }
-        if !reuse && !handed {
+        if !reuse && !b.handed {
             break
         }
         if let Some(reusable_exchange) = exchange_target {
-            if route_claimed {
+            if b.route_claimed {
                 let _ = channel.send(inbox, Finished(slot, turn, false))
             }
             // Both the response and the drained request have reached their HTTP boundary.
-            if !handed {
+            if !b.handed {
                 let _ = exchange_decided(reusable_exchange.notice, Reuse)
             }
             return completed_replies
@@ -935,13 +946,13 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
         if stop_deadline(signal) != None {
             break
         }
-        if route_claimed || option.is_some(signal) {
+        if b.route_claimed || option.is_some(signal) {
             if let Error(_) = channel.send(inbox, Finished(slot, turn, true)) {
                 break
             }
         }
-        list.drop_prefix(mut input, input_at)
-        let _ = list.append(mut input, list.slice(scratch, scratch_at, list.len(scratch)))
+        list.drop_prefix(mut input, b.input_at)
+        let _ = list.append(mut input, list.slice(b.scratch, b.scratch_at, list.len(b.scratch)))
         first = false
         batch += 1
         if batch == 16 {
@@ -949,7 +960,7 @@ fn run_connection[S: send, E: send, P: shareable + send, X: shareable + send, C:
             batch = 0
         }
     }
-    discard(take scratch)
+    let WireBody(reader: take reader, writer: take writer, ..) = box.unbox(take b)
     if option.is_none(exchange_target) {
         // Queued before the shutdown, so it precedes any connection the peer opens on seeing it.
         let _ = channel.send(inbox, Closing(slot, turn))
@@ -1200,19 +1211,13 @@ resource type ServerTasks {
         task.cancel(mut group.refusals[i].child)
     }
     for i in 0 .. list.len(group.connections) {
-        let slot = replace(mut group.connections[i], None)
-        if let Some(take held) = take slot {
-            let mut active = take held
+        if let Some(mut active) = group.connections[i] {
             task.cancel(mut active.child)
-            group.connections[i] = Some(take active)
         }
     }
     for i in 0 .. list.len(group.promoted) {
-        let slot = replace(mut group.promoted[i], None)
-        if let Some(take held) = take slot {
-            let mut active = take held
+        if let Some(mut active) = group.promoted[i] {
             task.cancel(mut active.child)
-            group.promoted[i] = Some(take active)
         }
     }
 }
@@ -1329,13 +1334,10 @@ fn close_admission(mut group: ServerTasks) waits {
         }
     }
     for i in 0 .. list.len(group.connections) {
-        let current = replace(mut group.connections[i], None)
-        if let Some(take held) = take current {
-            let mut current_job = take held
-            if !current_job.active && !current_job.promoted {
-                task.cancel(mut current_job.child)
+        if let Some(mut held) = group.connections[i] {
+            if !held.active && !held.promoted {
+                task.cancel(mut held.child)
             }
-            group.connections[i] = Some(take current_job)
         }
     }
     for i in 0 .. list.len(group.refusals) {
@@ -1542,10 +1544,8 @@ fn drain_done[Q: send, R: send, K: send](
     while let Ok(take notice) = channel.try_receive(done_rx) {
         let slot = notice
         match slot {
-            ReadDone(i) => if let Some(take conn) = replace(mut group.connections[i], None) {
-                let mut held = take conn
+            ReadDone(i) => if let Some(mut held) = group.connections[i] {
                 held.reading = false
-                group.connections[i] = Some(take held)
             },
             HttpChild(i) => {
                 let ended = replace(mut group.connections[i], None)
@@ -2093,10 +2093,8 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     false
                 }
                 if let Some(take proof) = deliver_read_grant(take reply, eligible, take permit) {
-                    if let Some(take conn) = replace(mut group.connections[slot], None) {
-                        let mut held = take conn
+                    if let Some(mut held) = group.connections[slot] {
                         commit_read_slot(mut held, take proof)
-                        group.connections[slot] = Some(take held)
                     }
                 }
             },
@@ -2116,12 +2114,10 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 // joins these owners and hands any outstanding fence to its
                 // retirement task before releasing the connection slot.
                 for i in 0 .. http_slots {
-                    if let Some(take active) = replace(mut group.connections[i], None) {
-                        let mut live_job = take active
+                    if let Some(mut live_job) = group.connections[i] {
                         if !live_job.retiring {
                             task.cancel(mut live_job.child)
                         }
-                        group.connections[i] = Some(take live_job)
                     }
                 }
                 // A promoted owner holding a connection's context is cancelled and joined
@@ -2140,16 +2136,13 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             StreamReady(slot, ticket, take recipient) => {
-                let current = replace(mut group.promoted[slot], None)
-                if let Some(take held) = take current {
-                    let mut session = take held
+                if let Some(mut session) = group.promoted[slot] {
                     if session.generation == ticket {
                         if stopping {
                             stream.signal_stop(recipient)
                         }
                         session.stop = Some(take recipient)
                     }
-                    group.promoted[slot] = Some(take session)
                 }
             },
             Source(slot, next_ip, take reply) => {
@@ -2172,25 +2165,17 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 let eligible = from_ip < settings.ip_sockets_max
                     && option.is_some(group.connections[slot])
                 if let Some(_) = deliver_grant(take reply, eligible, true, false) {
-                    if let Some(take session) = replace(mut group.connections[slot], None) {
-                        let mut s = take session
-                        s.ip = Some(ip)
-                        group.connections[slot] = Some(take s)
+                    if let Some(mut held) = group.connections[slot] {
+                        held.ip = Some(ip)
                     }
                 }
             },
             FirstResponse(slot) => {
-                let current = replace(mut group.connections[slot], None)
-                match take current {
-                    Some(take session) => {
-                        let mut s = take session
-                        if s.first {
-                            s.first = false
-                            in_first_phase -= 1
-                        }
-                        group.connections[slot] = Some(take s)
-                    },
-                    None => {},
+                if let Some(mut held) = group.connections[slot] {
+                    if held.first {
+                        held.first = false
+                        in_first_phase -= 1
+                    }
                 }
             },
             Claim(slot, ticket, take route, max, take maybe_reply) => {
@@ -2198,8 +2183,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                     (Some(name), Some(n)) => route_requests(group, name) < n,
                     _ => true,
                 }
-                if let Some(take held) = replace(mut group.connections[slot], None) {
-                    let mut current = take held
+                if let Some(mut current) = group.connections[slot] {
                     if current.turn == ticket {
                         if let Some(take tx) = take maybe_reply {
                             current.claim_reply = Some(take tx)
@@ -2228,18 +2212,12 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         // try_send-drop-ok: a fresh one-slot reply; it fails only if the requester is gone
                         let _ = channel.try_send(tx, Stopping)
                     }
-                    group.connections[slot] = Some(take current)
                 } else if let Some(take tx) = take maybe_reply {
                     // try_send-drop-ok: a fresh one-slot reply; it fails only if the requester is gone
                     let _ = channel.try_send(tx, Stopping)
                 }
             },
-            Finished(
-                slot,
-                ended,
-                idle,
-            ) => if let Some(take held) = replace(mut group.connections[slot], None) {
-                let mut current = take held
+            Finished(slot, ended, idle) => if let Some(mut current) = group.connections[slot] {
                 // Nobody waits for this message, so the connection may be gone and its slot
                 // may hold its retirement hook or a later connection.
                 if !current.retiring && current.turn == ended {
@@ -2251,7 +2229,6 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         }
                     }
                 }
-                group.connections[slot] = Some(take current)
             },
             PromoteUpgrade(take request) => {
                 let full_route = match request.route.upgrades_max {
@@ -2270,7 +2247,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         reserve: _,
                         run: _,
                         reply: take reply,
-                    ) = take request
+                    ) = box.unbox(take request)
                     let _ = channel.try_send(reply, Some(take transfer))
                 } else {
                     promote_upgrade(
@@ -2298,7 +2275,7 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                         source_slot: _,
                         transfer: take transfer,
                         reply: take reply,
-                    ) = take request
+                    ) = box.unbox(take request)
                     let _ = channel.try_send(reply, Some(take transfer))
                 } else {
                     promote_stream(
@@ -2319,27 +2296,19 @@ fn serve_internal[S: send, E: send, Q: send, R: send, U: send, P: shareable + se
                 }
             },
             Established(slot, ticket) => {
-                let current = replace(mut group.promoted[slot], None)
-                if let Some(take session) = take current {
-                    let mut s = take session
-                    if s.generation == ticket && s.first {
-                        s.first = false
+                if let Some(mut held) = group.promoted[slot] {
+                    if held.generation == ticket && held.first {
+                        held.first = false
                         in_first_phase -= 1
                     }
-                    group.promoted[slot] = Some(take s)
                 }
             },
-            Closing(
-                slot,
-                ended,
-            ) => if let Some(take held) = replace(mut group.connections[slot], None) {
-                let mut ending = take held
+            Closing(slot, ended) => if let Some(mut ending) = group.connections[slot] {
                 // The slot may have been freed and reused while this was queued.
                 if !ending.retiring && ending.turn == ended {
                     ending.closing = true
                     ending.claimed = claim_waiting(mut waiting, slot, ending.ip, ending.first)
                 }
-                group.connections[slot] = Some(take ending)
             },
             EndNotice => {},
             Refused(slot) => {
