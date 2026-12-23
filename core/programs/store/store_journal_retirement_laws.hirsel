@@ -234,3 +234,123 @@ fn directory_tend_spacing(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(
     }
     close(take reopened)
 }
+
+fn retirement_rows(mut d: Declare) -> Result[Table[u64, u64], Error] {
+    let t = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    finish(mut d, take t)
+}
+
+fn retirement_wrong_rows(mut d: Declare) -> Result[Table[u64, String], Error] {
+    let t: TableDecl[u64, String] = declare_table(mut d, "rows")?
+    finish(mut d, take t)
+}
+
+fn retirement_idle_check(db: Db, dir: Dir, rows: Table[u64, u64]) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let at = snapshot(db)
+    for k in 0 .. SS_ROWS {
+        assert(get(rd, at, rows, k)? == Some(k + 1))
+    }
+    let (_, record) = read_page_manifest_file(dir)?
+    let last = file_seq(db)
+    assert(record.first_live <= last && last - record.first_live < 4)
+    retirement_check_files(dir, record.first_live, last + 1, true)?
+    retirement_check_files(dir, 1, record.first_live, false)
+}
+
+@test
+fn journal_retirement_idle_cycles(tasks: Tasks, c: Clock) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let mut options = st_options(None)
+    let (base, rows) = ss_base(tasks, c, r, options, 1)?
+    options.create = false
+    let (root, server) = sim_disk_mount(tasks, c, take base, std.sim.world.plan(4), CSIM_ROOM)
+    let dir = host.open_dir(root, "s") ?=> |_| "idle fixture missing"
+    let before = ss_files(dir)?
+    let mut previous = 0u64
+    for i in 0u64 .. 18 {
+        let mut db = open_funded(tasks, dir, c, r, options) ?=> |e| ss_text("idle open", e)
+        retirement_idle_check(db, dir, rows) ?=> |e| ss_text("idle rows and files", e)
+        assert(file_seq(db) > previous)
+        previous = file_seq(db)
+        if i % 3 == 0 {
+            match bind_declaration(mut db, Open, retirement_wrong_rows) {
+                Error(Missing("schema")) => (),
+                _ => fail("incompatible rows declaration was not refused"),
+            }
+        }
+        let _ = bind_declaration(mut db, Open, retirement_rows) ?=> |e| ss_text("rebind", e)
+        if i % 3 == 2 {
+            park(take db) ?=> |e| ss_text("park", e)
+        } else {
+            close(take db) ?=> |e| ss_text("idle close", e)
+        }
+    }
+    let after = ss_files(dir)?
+    for file in before {
+        if string.starts_with(file.name, "p-") {
+            assert(ss_get(after, file.name) == Some(clone(file.raw)))
+        }
+    }
+    let image = sim_disk_unmount(take root, take server)
+    retirement_idle_sweep(tasks, c, r, options, image, rows, false)?
+
+    // Leave an acknowledged row outside the checkpoint, then repeatedly
+    // lose the writer without either close or park.
+    let (d, worker) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(6), CSIM_ROOM)
+    let path = host.open_dir(d, "s") ?=> |_| "idle store missing"
+    for i in 0u64 .. 3 {
+        let mut db = open_funded(tasks, path, c, r, options) ?=> |e| ss_text("restart", e)
+        if i == 0 {
+            retirement_put(mut db, rows, 100) ?=> |e| ss_text("tail", e)
+        }
+        trust_opt_out("crash-sim/fault", mut db)
+        drop(take db)
+    }
+    let dirty = sim_disk_unmount(take d, take worker)
+    retirement_idle_sweep(tasks, c, r, options, dirty, rows, true)
+}
+
+fn retirement_idle_sweep(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    image: std.sim.fs.Fs,
+    rows: Table[u64, u64],
+    dirty: bool,
+) -> Result[(), String] waits {
+    // Stop a serving open at every sync and rename, then keep either
+    // extreme of the pending directory changes across power loss.
+    for k in 0u64 .. 32 {
+        let Some(take stop) = ss_stop(tasks, c, r, options, clone(image), SsServing, k)? else {
+            assert(k > 0)
+            return Ok(())
+        }
+        for keep in [false, true] {
+            let mut crashed = clone(stop.image)
+            let mut cut = ss_cut(keep)
+            std.sim.fs.crash(mut crashed, mut cut)
+            let (
+                d,
+                worker,
+            ) = sim_disk_mount(tasks, c, take crashed, std.sim.world.plan(5), CSIM_ROOM)
+            let recovered = host.open_dir(d, "s") ?=> |_| "idle store missing after crash"
+            let db = open_funded(tasks, recovered, c, r, options) ?=> |e| ss_text("recover", e)
+            retirement_idle_check(db, recovered, rows) ?=> |e| ss_text("crash recovery", e)
+            let rd = reader(db) ?=> |e| ss_text("reader", e)
+            let tail = get(rd, snapshot(db), rows, 100) ?=> |e| ss_text("read tail", e)
+            assert(
+                tail
+                    == if dirty {
+                        Some(200u64)
+                    } else {
+                        None
+                    },
+            )
+            close(take db) ?=> |e| ss_text("recovered close", e)
+            let _ = sim_disk_unmount(take d, take worker)
+        }
+    }
+    Error("idle open did not finish in the crash sweep")
+}

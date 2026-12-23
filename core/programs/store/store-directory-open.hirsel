@@ -16,6 +16,10 @@ fn directory_replay_start(
     )
 }
 
+// Leave room for short restart bursts without a MANIFEST write. Every
+// successful open still needs its own segment number for handle fencing.
+const OPEN_SEGMENTS: u64 = 4
+
 // Directory open, repairing open and operator cleanup (STORE-SPEC §3.4, §15.6).
 fn disk_start_selected(
     d: Dir,
@@ -424,13 +428,13 @@ fn disk_start_selected(
     }
     let manifest.DiskLoaded(
         store: id,
-        manifest: take page_record,
+        manifest: take recovered_record,
         lists: take lists,
         locations: take locations,
         ..,
     ) = take loaded
     let mut page_disk = manifest.recovered_pack_disk(
-        page_record,
+        recovered_record,
         take locations,
         take lists,
         take owners,
@@ -443,6 +447,22 @@ fn disk_start_selected(
     for (damaged, _) in repaired {
         manifest.mark_pack_damaged(mut page_disk, damaged)?
     }
+    let mut page_record = take recovered_record
+    let mut pending = take mirror
+    if segments_replayed >= OPEN_SEGMENTS && uncovered == 0 && frames_replayed == 0 {
+        // The last HEADER already has its file barrier. Settle its name
+        // before making it the recovery floor, including after process death.
+        manifest.disk_io(host.sync_dir(d))?
+        manifest.complete_manifest_mirror(d, replace(mut pending, None))?
+        let Some(next) = int.checked_add(page_record.generation, 1) else {
+            return Error(Limit(Ids))
+        }
+        page_record.generation = next
+        page_record.prev_first = page_record.first_live
+        page_record.first_live = last_seq
+        page_record.checkpoint_sig = None
+        manifest.disk_publish_manifest(d, id, page_record)?
+    }
     let (
         sweep_entries,
         removed_cleanup,
@@ -450,7 +470,7 @@ fn disk_start_selected(
         d,
         page_record,
         take cleanup,
-        take mirror,
+        take pending,
         Some(seq),
     )?
     // Fence any removal (including an orphan successor END) or replayed tail
@@ -1015,6 +1035,11 @@ fn open_started(
         journal_zstd: manifest.journal_zstd_encoder(),
     ))
     repair_on_open(mut db)?
+    // Repeated process deaths can strand a real replay suffix. Only a
+    // checkpoint may move the floor across its commits or forks.
+    if seq - cut_first >= OPEN_SEGMENTS && queue_accounting(disk_state(db)).uncovered > 0 {
+        let _ = checkpoint(mut db)?
+    }
     if has_lazy_checkpoint(db)
         && option
             .is_some(pages.get_page_row(
