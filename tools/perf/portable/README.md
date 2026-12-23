@@ -29,9 +29,9 @@ bash hirsel-perf/run [--prepare | --measure] [--rows WORKLOAD[/ROW]]... [--workl
 
 Without `--rows`, every row runs. The machine must be x86-64 Linux with
 `/usr/bin/bash` and coreutils. Rows that record `peak_rss` need GNU time at
-`/usr/bin/time`, rows that record `peak_memory` need `systemd-run --user`, and
-rows that record counters need `perf` and `setarch` with user-space counting
-allowed. A workload states anything else it needs, and a row whose need is unmet
+`/usr/bin/time`, rows that record `peak_memory` need a `systemd-run --user`
+that can turn swap off for a scope, and rows that record counters need `perf`
+and `setarch` with user-space counting allowed. A workload states anything else it needs, and a row whose need is unmet
 is reported as `UNMET`.
 
 | Exit | Meaning |

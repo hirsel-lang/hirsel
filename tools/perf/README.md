@@ -265,8 +265,9 @@ Nothing runs as root. The window takes no lock and stops no
 service, so other work may share the host. It runs each case as `P V1 P V2 P` with the
 variants and cases in a new random order every round, which lets the parent runs show what the
 host did to the numbers. Each run has a cgroup of its own, whose peak memory covers every process
-it starts. It removes its files on every exit. A block that no longer fits the
-budget does not start.
+it starts. Swap is off in that cgroup, because `memory.peak` leaves out swapped pages, and a host
+that cannot turn it off is refused. It removes its files on every exit. A block that no longer
+fits the budget does not start.
 
 `report.txt` gives the plan, executables, commands and evidence, then each variant's
 change with a confidence interval corrected for the number of variants. `faster` and
