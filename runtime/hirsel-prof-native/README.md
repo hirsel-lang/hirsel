@@ -1,6 +1,6 @@
 # Linux capture and runtime archive
 
-The [Darwin implementation](../README.md#darwin-arm64) writes HPROF v1
+The [Darwin implementation](../README.md#darwin-arm64) writes HPROF version 2
 snapshots directly. The following capture and stage APIs cover Linux.
 
 From this directory, with an absolute path to the bare compiler, run
@@ -22,7 +22,7 @@ The static ELF workload uses three bare definitions and an explicit
 process entry. Check the three FDEs and undefined root return column,
 then require a folded target → middle → leaf stack, positive sample count
 and zero loss, unknown mappings, truncation, unresolved samples or unwind
-failures in HPROF v1. The ring laws also exercise wrapping counters, split headers,
+failures in HPROF version 2. The ring laws also exercise wrapping counters, split headers,
 malformed samples, overflow, write failure, loss, mappings and thread events.
 
 All exports use the `hirsel_core_prof_` prefix and word arguments.
@@ -40,7 +40,7 @@ Discard the stage after any error.
 * `build(builder,scratch,output,buf)` runs the trusted prof-image ELF by
   fd in that private stage directory. Supply a fresh read/write scratch
   file, a separate empty profile output and 65536 scratch bytes.
-  The checked builder owns HPROF v1 encoding. The bare writer checks
+  The checked builder owns HPROF version 2 encoding. The bare writer checks
   HCAPOUT1 framing and profile magic, copies the exact u64-sized profile
   and retains the source request trailer in scratch.
 * `open(ring,tid,cpu,pages,event,kind,config,precise,freq,stack,options)`
