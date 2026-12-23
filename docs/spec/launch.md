@@ -662,7 +662,7 @@ factory and its callbacks run in one linked executable.
 After its ordinary PROG-10 fields, an annex has a boolean presence byte for the export
 declaration. When present, it holds in order the public and `waits` booleans, the source
 parameter count including parameters erased by lowering (u32), a capability-kind mask in
-grant-tag order (u16) and the 32-byte PACK-15 signature digest. Integers here are
+grant-tag order (u32) and the 32-byte PACK-15 signature digest. Integers here are
 little-endian. Serve uses its startup parameter declaration. Replay and Publish use the
 export declaration and carry no startup parameters. The annex decoder requires the source
 parameter count to cover every lowered ABI input. The host checks the export digest against
