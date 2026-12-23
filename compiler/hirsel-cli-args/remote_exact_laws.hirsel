@@ -367,3 +367,179 @@ fn a_cross_target_test_runs_on_the_other_linux_architecture_and_links_for_any_ta
         assert(!on(["test", ".", "--entry", "main", "--target", clone(target)], at))
     }
 }
+
+fn read_only(path: String) -> compiler_flags_core.DeclaredDir {
+    compiler_flags_core.DeclaredDir(path: clone(path), read_only: true)
+}
+
+@test
+fn a_remote_test_takes_only_the_read_only_directories_declared_and_approved() {
+    let writable = compiler_flags_core.DeclaredDir(path: "out", read_only: false)
+    let cases: List[
+        (List[compiler_flags_core.DeclaredDir], List[String], Option[List[String]]),
+    ] = [
+        ([read_only("data"), read_only("more/data")], ["Fs"], Some(["data", "more/data"])),
+        ([read_only("data"), read_only("other")], ["ReadOnlyDir=data"], Some(["data"])),
+        ([], ["Fs"], Some([])),
+        ([read_only("data"), clone(writable)], ["Fs"], None),
+        ([clone(writable)], ["ReadOnlyDir=out"], None),
+        ([read_only("data")], ["ReadOnlyDir=data/sub"], None),
+        ([read_only("data")], ["Fs", "ReadOnlyDir=other"], None),
+        ([], ["ReadOnlyDir=data"], None),
+        ([read_only("/etc")], ["Fs"], None),
+        ([read_only("/etc")], ["ReadOnlyDir=/etc"], None),
+        ([read_only("../data")], ["Fs"], None),
+        ([read_only("data/../../other")], ["Fs"], None),
+        ([read_only(".")], ["Fs"], None),
+        ([read_only("")], ["Fs"], None),
+        ([read_only(".git")], ["Fs"], None),
+        ([read_only("data/.git/hooks")], ["Fs"], None),
+        ([read_only("@store")], ["Fs"], None),
+    ]
+    for (declared, approved, expected) in cases {
+        let taken = match compiler_flags_core.remote_dirs(declared, approved) {
+            Ok(take dirs) => Some(take dirs),
+            Error(_) => None,
+        }
+        assert(taken == expected)
+    }
+    // The worker approves one test's directories by path alone.
+    let both: List[compiler_flags_core.DeclaredDir] = [read_only("a"), read_only("b")]
+    assert(compiler_flags_core.approves_dirs(both, ["ReadOnlyDir=b", "ReadOnlyDir=a"]))
+    assert(!compiler_flags_core.approves_dirs(both, ["ReadOnlyDir=a"]))
+    assert(!compiler_flags_core.approves_dirs([clone(writable)], ["ReadOnlyDir=out"]))
+}
+
+@test
+fn a_remote_test_run_considers_the_directories_of_its_selected_tests() {
+    let runs: List[
+        (String, List[compiler_flags_core.DeclaredDir]),
+    ] = [("p/laws/a", [read_only("a")]), ("p/laws/none", [])]
+    let cases: List[
+        (List[String], List[String]),
+    ] = [
+        (["--all"], ["a", "base"]),
+        (["--all", "--exact", "p/laws/a"], ["a"]),
+        (["--all", "--exact", "p/laws/none"], []),
+        (["--all", "--exact", "p/laws/other"], ["base"]),
+        (["--all", "--exact", "p/laws/a", "--exact", "p/laws/other"], ["a", "base"]),
+        (["--all", "--filter", "laws/a"], ["a", "base"]),
+        (["--all", "--filter", "other"], ["base"]),
+    ]
+    for (options, expected) in cases {
+        let mut paths: List[String] = []
+        for dir in compiler_flags_core.selected_dirs([read_only("base")], runs, options) {
+            list.push(mut paths, clone(dir.path))
+        }
+        assert(paths == expected)
+    }
+}
+
+@test
+fn carried_directories_hold_every_file_and_refuse_what_leaves_them(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(std.dir.create_temp(parent, mut name))
+    let good = result.unwrap(std.dir.create_dir_all(root, "good/deep"))
+    result.unwrap(std.file.write(good, "kat.txt", b"deep"))
+    result.unwrap(std.file.write(root, "good/top.txt", b"top"))
+    result.unwrap(std.file.write(root, "secret", b"secret"))
+    for dir in ["repo/inner/.git", "holed/empty", "wide"] {
+        let _ = result.unwrap(std.dir.create_dir_all(root, dir))
+    }
+    result.unwrap(std.file.write(root, "repo/inner/file", b"x"))
+    result.unwrap(std.file.write(root, "holed/file", b"x"))
+    for i in 0u64 .. 256 {
+        let _ = result.unwrap(std.dir.create_dir_all(root, "wide/\(i)"))
+        result.unwrap(std.file.write(root, "wide/\(i)/file", b""))
+    }
+
+    let mut files: List[(String, Bytes)] = [("hirsel.hdata", b"root"), ("good/top.txt", b"top")]
+    result.unwrap(compiler_flags_core.carry_dirs(root, ["good", "good/deep"], mut files))
+    assert(
+        files
+            == [
+                ("hirsel.hdata", b"root"),
+                ("good/top.txt", b"top"),
+                ("good/deep/kat.txt", b"deep"),
+            ],
+    )
+    for path in ["repo", "repo/inner", "holed", "wide", "secret", "missing"] {
+        let mut files: List[(String, Bytes)] = []
+        assert(result.is_err(compiler_flags_core.carry_dirs(root, [clone(path)], mut files)))
+    }
+    // A workspace file must agree with the directory that also holds it.
+    for (path, data) in [("good/top.txt", b"other"), ("good/gone", b"x"), ("good", b"x")] {
+        let mut files: List[(String, Bytes)] = [(clone(path), clone(data))]
+        assert(result.is_err(compiler_flags_core.carry_dirs(root, ["good"], mut files)))
+    }
+    // Seven bytes fit beside this file, and six do not.
+    for (spare, fits) in [(7u64, true), (6u64, false)] {
+        let mut filler: Bytes = []
+        list.fill(mut filler, 33554432 - spare, 0u8)
+        let mut files: List[(String, Bytes)] = [("filler", take filler)]
+        assert(result.is_ok(compiler_flags_core.carry_dirs(root, ["good"], mut files)) == fits)
+    }
+}
+
+// `tests/links` holds a link to a file outside it, a link beside its target, and a linked directory.
+@test
+fn a_carried_directory_reaches_nothing_through_a_link(links: Dir) waits {
+    for (
+        path,
+        carried,
+    ) in [
+        ("plain", true),
+        ("leaf", false),
+        ("branch", false),
+        ("branch/own", true),
+        ("branch/sub", false),
+        ("alias", false),
+    ] {
+        let mut files: List[(String, Bytes)] = []
+        let taken = compiler_flags_core.carry_dirs(links, [clone(path)], mut files)
+        assert(result.is_ok(taken) == carried)
+    }
+}
+
+@test
+fn an_edit_in_a_carried_directory_invalidates_the_remote_result(parent: Dir) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let root = result.unwrap(std.dir.create_temp(parent, mut name))
+    let data = result.unwrap(std.dir.create_dir_all(root, "data"))
+    let compiler = std.sha256.hash(b"compiler")
+    let request = scoped fn() -> Bytes waits {
+        let mut files: List[(String, Bytes)] = [("hirsel.hdata", b"root")]
+        result.unwrap(compiler_flags_core.carry_dirs(root, ["data"], mut files))
+        let snapshot = evaluator.remote_test_client_plan.Snapshot(
+            member: ".",
+            options: ["--all", "--grant", "ReadOnlyDir=data"],
+            files: take files,
+        )
+        result
+            .unwrap(evaluator.remote_test_client_plan.upload(
+            snapshot,
+            bytebuf.view_inline(compiler, 0, 32),
+        ))
+    }
+    result.unwrap(std.file.write(data, "kat.txt", b"before"))
+    let first = request()
+    let c: std.codec.Codec[evaluator.remote_test_client_plan.Outcome] = std.codec.of()
+    let mut reply: Bytes = []
+    let passed = evaluator.remote_test_client_plan.Outcome(
+        request: std.sha256.hash(first),
+        status: 0,
+        out: b"",
+        err: b"",
+    )
+    result.unwrap(std.codec.encode(c, mut reply, passed))
+    let answers = scoped fn(sent: Bytes) -> bool {
+        result.is_ok(evaluator.remote_test_client_plan.terminal(reply, std.sha256.hash(sent)))
+    }
+    assert(answers(request()))
+    result.unwrap(std.file.write(data, "kat.txt", b"after!"))
+    assert(!answers(request()))
+    result.unwrap(std.file.write(data, "kat.txt", b"before"))
+    assert(answers(request()))
+    result.unwrap(std.file.write(data, "more.txt", b""))
+    assert(!answers(request()))
+}

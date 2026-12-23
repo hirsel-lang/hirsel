@@ -1,0 +1,234 @@
+// The read-only directories a remote test run carries. The manifest declares each one, the caller
+// approves it, and the request holds every file beneath it.
+
+const REMOTE_BYTES: u64 = 33554432
+
+// A Dir stays open until the program ends, so this bounds the open files as well.
+const REMOTE_DIRS: u64 = 256
+
+const TOO_LARGE: String = "remote snapshot exceeds 32 MiB"
+
+/// A directory the manifest grants a test. `read_only` holds only for a plain `ReadOnlyDir`.
+pub type DeclaredDir: key {
+    path: String,
+    read_only: bool,
+}
+
+fn add_dirs(mut out: List[DeclaredDir], more: List[DeclaredDir]) {
+    for dir in more {
+        list.push(mut out, clone(dir))
+    }
+}
+
+/// The directories declared for the tests `options` may select. `runs` holds the tests that
+/// replace `base` with their own list.
+pub fn selected_dirs(
+    base: List[DeclaredDir],
+    runs: List[(String, List[DeclaredDir])],
+    options: List[String],
+) -> List[DeclaredDir] {
+    let mut exact: List[String] = []
+    let mut filters: List[String] = []
+    for i in 1u64 .. list.len(options) {
+        if options[i - 1] == "--exact" {
+            list.push(mut exact, clone(options[i]))
+        } else if options[i - 1] == "--filter" {
+            list.push(mut filters, clone(options[i]))
+        }
+    }
+    let named = list.is_empty(filters) && !list.is_empty(exact)
+    let mut out: List[DeclaredDir] = []
+    let mut own = 0u64
+    for (name, dirs) in runs {
+        let mut selected = list.contains(exact, name) || !named && list.is_empty(filters)
+        for filter in filters {
+            selected = selected || string.contains(name, filter)
+        }
+        if list.contains(exact, name) {
+            own += 1
+        }
+        if selected {
+            add_dirs(mut out, dirs)
+        }
+    }
+    if !named || own < list.len(exact) {
+        add_dirs(mut out, base)
+    }
+    take out
+}
+
+/// The declared directories a remote run carries. `approved` holds the caller's `Fs` and
+/// `ReadOnlyDir=PATH` grants.
+pub fn remote_dirs(
+    declared: List[DeclaredDir],
+    approved: List[String],
+) -> Result[List[String], String] {
+    let every = list.contains(approved, "Fs")
+    let mut out: List[String] = []
+    for dir in declared {
+        if !every && !(dir.read_only && list.contains(approved, "ReadOnlyDir=\(dir.path)")) {
+            continue
+        }
+        if !dir.read_only {
+            return Error(
+                "remote test carries only ReadOnlyDir grants, and the manifest grants \(std.json.quote(dir.path)) another way",
+            )
+        }
+        if !evaluator.remote_test_client_plan.is_carried_dir(dir.path) {
+            return Error("remote test cannot carry the directory \(std.json.quote(dir.path))")
+        }
+        if !list.contains(out, dir.path) {
+            list.push(mut out, clone(dir.path))
+        }
+    }
+    for grant in approved {
+        if let Some(path) = string.strip_prefix(grant, "ReadOnlyDir=") {
+            if !list.contains(out, path) {
+                return Error("the selected tests declare no ReadOnlyDir(\(std.json.quote(path)))")
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// Whether `ReadOnlyDir=PATH` grants alone approve every directory a test takes.
+pub fn approves_dirs(declared: List[DeclaredDir], grants: List[String]) -> bool {
+    for dir in declared {
+        if !dir.read_only || !list.contains(grants, "ReadOnlyDir=\(dir.path)") {
+            return false
+        }
+    }
+    !list.is_empty(declared)
+}
+
+// The directory `name` directly beneath `dir`. It follows no link, and refuses the root of
+// another checkout.
+fn enter_carried(
+    dir: Dir,
+    name: std.dir.Component,
+    path: String,
+    mut opened: u64,
+) -> Result[Dir, String] waits {
+    if opened == REMOTE_DIRS {
+        return Error("remote test directories hold more than \(REMOTE_DIRS) directories")
+    }
+    opened += 1
+    let child = std.dir.narrow_component(dir, name)
+        ?=> |_| "remote test needs a directory at \(path), not a link or a file"
+    match std.dir.stat(child, ".git") {
+        Error(NotFound) => Ok(child),
+        _ => Error("remote test cannot carry \(path), which is another Git checkout"),
+    }
+}
+
+fn read_carried(
+    dir: Dir,
+    name: std.dir.Component,
+    path: String,
+    room: u64,
+) -> Result[Bytes, String] waits {
+    let mut f = std.dir.open_regular(dir, name)
+        ?=> |_| "remote test needs a regular file at \(path)"
+    let mut data: Bytes = []
+    loop {
+        let mut part: Bytes = list.with_capacity(65536)
+        let n = std.file.read_into(mut f, mut part) ?=> |_| "cannot read \(path)"
+        if n == 0 {
+            break
+        }
+        if list.len(data) + n > room {
+            return Error(TOO_LARGE)
+        }
+        list.append(mut data, part)
+    }
+    std.file.close(take f) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn beneath_dir(path: String, dir: String) -> bool {
+    match string.strip_prefix(path, dir) {
+        Some(rest) => string.starts_with(rest, "/"),
+        None => false,
+    }
+}
+
+/// Adds every file beneath `paths` to a request. Each step opens one name in a directory already
+/// held and follows no link, so a path swapped after its check cannot lead elsewhere.
+pub fn carry_dirs(
+    base: Dir,
+    paths: List[String],
+    mut files: List[(String, Bytes)],
+) -> Result[(), String] waits {
+    let mut room = REMOTE_BYTES
+    let mut known: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(files) {
+        room = int.saturating_sub(room, list.len(files[i].1))
+        map.insert(mut known, clone(files[i].0), i)
+    }
+    let own = list.len(files)
+    let mut held: Map[String, bool] = map.new()
+    let mut opened = 0u64
+    for path in paths {
+        let mut dir = base
+        let mut at = 0u64
+        while let Some((part, next)) = string.next_split(path, at, "/") {
+            at = next
+            let name = std.dir.component(clone(string.as_bytes(part)))
+                ?=> |_| "invalid directory \(path)"
+            dir = enter_carried(dir, name, path, mut opened)?
+        }
+        let mut pending: List[(Dir, String)] = [(dir, clone(path))]
+        while let Some((here, prefix)) = list.pop(mut pending) {
+            let mut entries: List[std.dir.ByteEntry] = []
+            std.dir.list_components(here, mut entries) ?=> |_| "cannot list \(prefix)"
+            if list.is_empty(entries) {
+                return Error("remote test cannot carry the empty directory \(prefix)")
+            }
+            for entry in entries {
+                let Some(text) = std.dir.name_text(entry.name) else {
+                    return Error("remote test needs UTF-8 file names in \(prefix)")
+                }
+                let name = "\(prefix)/\(text)"
+                if evaluator.remote_test_client_plan.validate_relative(name) != None {
+                    return Error("remote test cannot carry \(std.json.quote(name))")
+                }
+                match entry.kind {
+                    Directory => {
+                        let child = enter_carried(here, entry.name, name, mut opened)?
+                        list.push(mut pending, (child, take name))
+                    },
+                    File => {
+                        if map.contains(held, name) {
+                            continue
+                        }
+                        let data = read_carried(here, entry.name, name, room)?
+                        map.insert(mut held, clone(name), true)
+                        if let Some(i) = map.get(known, name) {
+                            if files[i].1 != data {
+                                return Error("\(name) differs from the workspace file of that name")
+                            }
+                            continue
+                        }
+                        room -= list.len(data)
+                        if list.len(files) == evaluator.remote_test_client_plan.ROWS_LIMIT {
+                            return Error("remote test directories hold too many files")
+                        }
+                        list.push(mut files, (take name, take data))
+                    },
+                    _ => return Error("remote test cannot carry \(name), a link or special file"),
+                }
+            }
+        }
+    }
+    // The worker unpacks the workspace at the same root, where a directory must hold only its own.
+    for i in 0u64 .. own {
+        for path in paths {
+            if beneath_dir(files[i].0, path) && !map.contains(held, files[i].0)
+                || files[i].0 == path
+                || beneath_dir(path, files[i].0) {
+                return Error("the workspace file \(files[i].0) collides with \(path)")
+            }
+        }
+    }
+    Ok(())
+}

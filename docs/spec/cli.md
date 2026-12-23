@@ -2003,6 +2003,30 @@ Treat that closure as source code because it contains names and literals.
 and Git commit records its lock selects, so `--package-store` and published
 dependencies work as they do locally.
 
+It also carries the directories the selected tests read, when both of these hold:
+
+- the manifest declares each one as `ReadOnlyDir("PATH")`, for the tests or in the
+  selected test's run;
+- the command approves it, with `--grant Fs` for every declared directory or
+  `--grant ReadOnlyDir=PATH` for one of them.
+
+`PATH` is relative to the invoking directory, as it is locally. That directory and
+the package must be in one Git checkout. The client sends every file beneath `PATH`
+in the request, so an edit there makes a new request, and an earlier result does not
+answer it. The worker checks the paths again and opens the directories read-only.
+Without approval, `hirsel test` neither sends a directory nor offloads a run that
+approves one.
+
+The command is refused before anything is sent when:
+
+- a selected directory is writable, or is an `InstalledDir`, a directory view or a
+  path that the launcher resolves;
+- `--grant ReadOnlyDir=PATH` names a directory that the selected tests do not declare;
+- `PATH` is absolute, or has a `.`, `..`, `.git` or `@store` component;
+- `PATH` or anything beneath it is a symbolic link, a special file, an empty directory
+  or the root of another Git checkout;
+- the request would exceed 32 MiB, 8192 files or 256 directories. It is never truncated.
+
 The following describes the builder service protocol for clients with
 a configured Depot. Configure one trusted builder key and supply its bearer
 token through `HIRSEL_BUILD_REMOTE_TOKEN`. Use an HTTPS origin without a
