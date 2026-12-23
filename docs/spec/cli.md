@@ -2136,9 +2136,14 @@ and Git commit records its lock selects, so `--package-store` and published
 dependencies work as they do locally.
 
 The worker reads a toolchain package from its own toolchain. A request can pin such a package by
-its content root and size instead of holding its bytes. When a request has any pin, the worker
+its content root and size instead of holding its bytes. When a request pins any package, the worker
 refuses it before it compiles anything if a toolchain package that the build reads has no pin,
 has another root or size in the worker's toolchain, or is missing or damaged there.
+
+The worker always reads the standard library from its own toolchain, and no request holds it. The
+compiler's digest does not cover it. So a request can pin the standard library by the SHA-256 and
+size of its capture, whether it pins packages or holds them whole, and one that pins a package must.
+A worker with another standard library refuses the request before it compiles anything.
 
 It also carries the directories the selected tests read, when both of these hold:
 
