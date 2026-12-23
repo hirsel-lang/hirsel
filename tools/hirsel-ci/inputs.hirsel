@@ -133,6 +133,7 @@ fn path_edge(mut p: Package, dep: String, name: String) {
 type Locks {
     tracked: List[String],
     generate: List[String],
+    toolchain: List[String],
     staged: List[String],
     extra: List[String],
     tests: List[String]
@@ -192,8 +193,90 @@ fn path_closure(g: Graph, root: String) -> List[String] {
     out
 }
 
+// `hirsel lock` refuses the library compiled into the toolchain: it binds nothing, its bare name is
+// no member name, and it is locked only as a `Toolchain` row of the packages that use it.
+fn toolchain_root(g: Graph, root: String) -> bool {
+    if workspace(g, root) != root || staged_root(root) || nested_standalone(g, root) {
+        return false
+    }
+    for p in g.nodes {
+        if p.dir != root {
+            continue
+        }
+        if string.contains(p.name, "/") || !list.is_empty(p.deps) || !list.is_empty(p.pins) {
+            return false
+        }
+        for user in g.nodes {
+            if list.contains(user.tools, p.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// The packages inside a toolchain root that bind only it and own a tracked lock.
+fn toolchain_users(g: Graph, plan: Locks, root: String) -> List[String] {
+    let mut out: List[String] = []
+    for p in g.nodes {
+        if under(p.dir, root)
+            && list.len(p.deps) == 1
+            && p.deps[0] == root
+            && list.is_empty(p.pins)
+            && list.contains(plan.tracked, p.dir)
+            && !list.contains(plan.staged, p.dir) {
+            add(mut out, p.dir)
+        }
+    }
+    out
+}
+
+fn toolchain_row(manifest: Doc, lock: Doc) -> Result[String, String] {
+    let top = source.hdata.root()
+    let name = field_text(manifest, top, "name")?
+    let version = field_text(manifest, top, "version")?
+    let Some((major, _)) = string.split_once(version, ".") else {
+        return Error("invalid version \(version)")
+    }
+    let want = "\(name)@\(major)"
+    let Ok(Some(rows)) = source.hdata.field(lock, top, "packages") else {
+        return Error("missing lock packages")
+    }
+    let mut found = false
+    for i in 0u32 .. source.hdata.node(lock, rows).count {
+        let row = source.hdata.child(lock, rows, i)
+        if source.hdata.node(lock, row).count != 2 {
+            return Error("invalid lock row")
+        }
+        if text_value(lock, source.hdata.child(lock, row, 0))? != want {
+            continue
+        }
+        if found {
+            return Error("ambiguous lock row \(want)")
+        }
+        found = true
+        let entry = source.hdata.child(lock, row, 1)
+        let Ok(Some(kind)) = source.hdata.field(lock, entry, "kind") else {
+            return Error("missing lock kind")
+        }
+        let Ok(Some(edges)) = source.hdata.field(lock, entry, "edges") else {
+            return Error("missing lock edges")
+        }
+        let list_node = source.hdata.node(lock, edges)
+        if !named(lock, source.hdata.node(lock, kind), "Toolchain")
+            || list_node.kind != source.hdata.LIST
+            || list_node.count != 0 {
+            return Error("\(want) is not locked as a toolchain package without dependencies")
+        }
+    }
+    if !found {
+        return Error("no lock row \(want)")
+    }
+    Ok(take want)
+}
+
 fn lock_plan(g: Graph, files: List[String]) -> Locks {
-    let mut plan = Locks(tracked: [], generate: [], staged: [], extra: [], tests: [])
+    let mut plan = Locks(tracked: [], generate: [], toolchain: [], staged: [], extra: [], tests: [])
     let mut roots: List[String] = []
     for p in g.nodes {
         add(mut roots, workspace(g, p.dir))
@@ -219,6 +302,8 @@ fn lock_plan(g: Graph, files: List[String]) -> Locks {
     for dir in roots {
         if staged_root(dir) || nested_standalone(g, dir) || detached(g, dir) {
             add(mut plan.staged, dir)
+        } else if toolchain_root(g, dir) {
+            add(mut plan.toolchain, dir)
         } else if !list.contains(plan.tracked, dir) {
             add(mut plan.generate, dir)
         }
@@ -233,6 +318,7 @@ fn report_locks(h: Host, plan: Locks) -> Result[(), String] waits {
     ) in [
         ("tracked", clone(plan.tracked)),
         ("offline", clone(plan.generate)),
+        ("toolchain", clone(plan.toolchain)),
         ("staged", clone(plan.staged)),
         ("auxiliary", clone(plan.extra)),
         ("test", clone(plan.tests)),
@@ -242,11 +328,46 @@ fn report_locks(h: Host, plan: Locks) -> Result[(), String] waits {
         }
     }
     show(
-        h, "locks tracked=\(list.len(plan.tracked)) offline=\(list.len(plan.generate)) staged=\(list.len(plan.staged)) auxiliary=\(list.len(plan.extra)) test=\(list.len(plan.tests))",
+        h, "locks tracked=\(list.len(plan.tracked)) offline=\(list.len(plan.generate)) toolchain=\(list.len(plan.toolchain)) staged=\(list.len(plan.staged)) auxiliary=\(list.len(plan.extra)) test=\(list.len(plan.tests))",
     )
 }
 
-fn prepare_locks(h: Host, plan: Locks, dry: bool) -> Result[(), String] waits {
+fn verify_toolchain(
+    h: Host,
+    g: Graph,
+    plan: Locks,
+    root: String,
+    dry: bool,
+) -> Result[(), String] waits {
+    let own = relative(root, "hirsel.lock")?
+    match std.dir.stat(h.root, own) {
+        Error(NotFound) => (),
+        Ok(_) => return Error("toolchain package \(root) cannot own \(own)"),
+        Error(_) => return Error("cannot inspect \(own)"),
+    }
+    let users = toolchain_users(g, plan, root)
+    if list.is_empty(users) {
+        return Error("no tracked lock under \(root) binds only that toolchain package")
+    }
+    for user in users {
+        if string.starts_with(user, "-") {
+            return Error("unsafe lock root")
+        }
+        command(h, dry, ["lock", clone(user), "--frozen", "--package-store", "core/vendor"])?
+        if !dry {
+            let path = relative(user, "hirsel.lock")?
+            let row = toolchain_row(
+                document(h.root, relative(root, "hirsel.hdata")?)?,
+                document(h.root, path)?,
+            )
+                ?=> |e| "\(root) does not match \(path): \(e)"
+            show(h, "toolchain \(root): \(row) locked by \(path)")?
+        }
+    }
+    Ok(())
+}
+
+fn prepare_locks(h: Host, g: Graph, plan: Locks, dry: bool) -> Result[(), String] waits {
     for dir in plan.generate {
         if string.starts_with(dir, "-") {
             return Error("unsafe lock root")
@@ -265,7 +386,10 @@ fn prepare_locks(h: Host, plan: Locks, dry: bool) -> Result[(), String] waits {
         }
         command(h, dry, ["lock", clone(dir), "--frozen", "--package-store", "core/vendor"])?
     }
+    for root in plan.toolchain {
+        verify_toolchain(h, g, plan, root, dry)?
+    }
     show(
-        h, "offline locks=\(list.len(plan.generate)) staged workspaces=\(list.len(plan.staged)) dry-run=\(dry)",
+        h, "offline locks=\(list.len(plan.generate)) toolchain=\(list.len(plan.toolchain)) staged workspaces=\(list.len(plan.staged)) dry-run=\(dry)",
     )
 }

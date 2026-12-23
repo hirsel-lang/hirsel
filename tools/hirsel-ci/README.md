@@ -219,6 +219,10 @@ hirsel_ci lint
   using `core/vendor` and verifies them frozen. It leaves generated locks in
   the checkout. The command verifies existing untracked locks without
   overwriting them. It does not update a tracked lock.
+  `core/std` is compiled into the toolchain and has no lock of its own. The command verifies the
+  tracked lock of each package inside it that binds only `std`, then requires that lock's `std`
+  row to match the manifest's name, major version and empty dependencies. It refuses a
+  toolchain package that has a lock or no such user.
 * `stage` requires a fresh `.hirsel-ci-work`. It stages fixture workspaces
   and isolates standalone packages nested under workspaces that do not
   list them. It copies the declared compiler sources into their toolchain
