@@ -88,15 +88,16 @@ The whole pattern is checked before any matching, so a bad pattern is an error w
 the path, as Go's `path.Match` also ensures (`match.go:78`). `matches` does not check `p`. It matches bytes component by component, so a `p` that is
 not a valid path matches only as its bytes do.
 
-**Algorithm and cost.** Components are matched by a position-set simulation (Thompson's
-construction), with no backtracking. Within a component, the set of
-live pattern positions advances once per scalar of the path. Across components, the set of
-live pattern components advances once per path component, and `**` keeps its position
-live. Each byte of `p` is therefore met at most once per pattern position, and steps are
+**Algorithm and cost.** Within a component, what comes before the first `*` is compared at
+the start and what comes after the last `*` at the end. Each run between two `*` takes its
+leftmost match, and a mismatch moves only that run's start on by one scalar. An earlier run
+is never tried again, because the `*` after it covers whatever a later match would skip.
+Components are matched the same way, with `**` in the place of `*`. Each scalar of `p` is
+therefore compared a bounded number of times with each pattern position, and steps are
 O(len(pattern) × len(p)) whatever the arrangement of `*` and `**`. The usual worst case for
 a backtracking matcher, such as `a*a*a*a*b` against `aaaa…`, stays linear in each factor.
-`matches` admits two position sets of O(len(pattern)) bytes under the current limit and
-refunds them before it returns.
+`matches` admits the compiled pattern, O(len(pattern)) bytes under the current limit, and
+refunds it before it returns. The matching itself admits nothing.
 
 **Prior art.** Go `path.Match` (`/tmp/ref-go`, go 8eaf19e, `src/path/match.go:37`,
 `ErrBadPattern` at `match.go:14`) is the base grammar: `*`, `?`, classes with `^`, and `\`
@@ -107,10 +108,8 @@ a Go user's patterns both work. Rust `glob` (`/tmp/ref-rustglob`, glob 057cef2,
 component (`lib.rs:603-604`). ADOPTED. Python `glob(..., include_hidden=False)`
 (`Lib/glob.py:16-17`) hides dot files from wildcards. NOT TAKEN: Go and Rust match them,
 and a rule about leading dots belongs to `.gitignore`-style packages. Go's `path.Match`
-takes the leftmost match of each chunk after a `*` and never revisits it. That is
-correct within one component, but `**` across components needs alternatives kept open,
-and a backtracking matcher for them can be exponential. REPLACED by the simulation above
-for both levels. Goose (`/tmp/ref-goose`, d5ae5bb) has no path
+takes the leftmost match of each chunk after a `*` and never revisits it. ADOPTED within a
+component, and for `**` across components. Goose (`/tmp/ref-goose`, d5ae5bb) has no path
 pattern matcher; its nearest is `matches` in `stdlib/regex.goose:1027`, a regex match.
 NOT TAKEN: a regex is not a path pattern, and a glob must not cross `/` except by `**`.
 

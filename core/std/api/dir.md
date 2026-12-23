@@ -366,8 +366,9 @@ symbolic links alike, as Go's `filepath.Glob` does.
   list is never returned as if complete.
 
 - **Authority.** `d` alone.
-- **Charging.** The growth of `out` and its paths are admitted under the current limit,
-  plus the walk's own storage. Steps: the walk's, plus one `path.matches` per entry
+- **Charging.** The compiled pattern, the growth of `out` and the paths it gains are
+  admitted under the current limit, plus the walk's own storage. A path that does not match
+  is not copied, and matching admits nothing. Steps: the walk's, plus one match per entry
   visited, which takes O(len(pattern) × len(entry path)) (Path, Patterns).
 - **Replay.** The walk's.
 

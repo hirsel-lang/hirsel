@@ -1,4 +1,4 @@
-// Shared compiled pattern and position sets for path.matches and dir.glob.
+// Shared compiled pattern and matcher for path.matches and dir.glob.
 type Range {
     lo: u32,
     hi: u32
@@ -177,100 +177,168 @@ fn class_has(ranges: List[Range], lo: u64, hi: u64, c: u32) -> bool noalloc {
     false
 }
 
-fn component_accepts(
-    m: Pattern,
-    mut live: List[bool],
-    lo: u64,
-    hi: u64,
-    part: String,
-) -> bool noalloc {
-    list.fill_slice(mut live, lo, hi - lo + 1, false)
-    live[lo] = true
-    for i in lo .. hi {
-        if live[i] {
-            if let Star = m.tokens[i] {
-                live[i + 1] = true
-            }
-        }
+fn token_accepts(m: Pattern, token: Token, c: u32) -> bool noalloc {
+    match token {
+        Star => false,
+        Any => true,
+        Literal(x) => x == c,
+        Class(start, end, negated) => class_has(m.ranges, start, end, c) != negated,
     }
-    let mut at: u64 = 0
-    while let Some((c, after)) = string.next_scalar(part, at) {
-        let value = char.to_u32(c)
-        let mut i = hi
-        while i > lo {
-            i -= 1
-            live[i + 1] = match m.tokens[i] {
-                Star => live[i + 1] || live[i],
-                Any => live[i],
-                Literal(x) => live[i] && x == value,
-                Class(
-                    start,
-                    end,
-                    negated,
-                ) => live[i] && class_has(m.ranges, start, end, value) != negated,
-            }
-        }
-        live[lo] = false
-        for j in lo .. hi {
-            if live[j] {
-                if let Star = m.tokens[j] {
-                    live[j + 1] = true
-                }
-            }
-        }
-        at = after
-    }
-    live[hi]
 }
 
-fn close_components(m: Pattern, mut live: List[bool]) noalloc {
-    for i in 0 .. list.len(m.parts) {
-        if live[i] {
-            if let Recursive = m.parts[i] {
-                live[i + 1] = true
-            }
+fn is_star(m: Pattern, i: u64) -> bool noalloc {
+    match m.tokens[i] {
+        Star => true,
+        _ => false
+    }
+}
+
+fn is_recursive(m: Pattern, i: u64) -> bool noalloc {
+    match m.parts[i] {
+        Recursive => true,
+        _ => false
+    }
+}
+
+// Tokens before the first star are fixed to the start and tokens after the last star to the
+// end. Between them the leftmost match of each run is enough, because the star after it
+// absorbs whatever a later match would have skipped.
+fn component_accepts(m: Pattern, lo: u64, hi: u64, part: String) -> bool noalloc {
+    let b = string.as_bytes(part)
+    let mut end = list.len(b)
+    let mut at: u64 = 0
+    let mut first = lo
+    loop {
+        if first == hi {
+            return at == end
+        }
+        if is_star(m, first) {
+            break
+        }
+        if at == end {
+            return false
+        }
+        let (c, after) = scalar(part, at)
+        if !token_accepts(m, m.tokens[first], c) {
+            return false
+        }
+        at = after
+        first += 1
+    }
+    let mut last = hi - 1
+    while !is_star(m, last) {
+        if at == end {
+            return false
+        }
+        end -= 1
+        while b[end] & 0xC0 == 0x80 {
+            end -= 1
+        }
+        let (c, _) = scalar(part, end)
+        if !token_accepts(m, m.tokens[last], c) {
+            return false
+        }
+        last -= 1
+    }
+    // A mismatch restarts the run after the latest star, one scalar further on.
+    let mut run = first
+    let mut again = at
+    let mut i = first
+    while i < last {
+        let token = m.tokens[i]
+        if let Star = token {
+            i += 1
+            run = i
+            continue
+        }
+        if at == end {
+            return false
+        }
+        let (c, after) = scalar(part, at)
+        if i == run {
+            again = after
+        }
+        if token_accepts(m, token, c) {
+            at = after
+            i += 1
+        } else {
+            at = again
+            i = run
         }
     }
+    true
+}
+
+fn part_accepts(m: Pattern, i: u64, part: String) -> bool noalloc {
+    match m.parts[i] {
+        Recursive => false,
+        Tokens(lo, hi) => component_accepts(m, lo, hi, part),
+    }
+}
+
+// The same method over components, from the recursive component at first. A cursor is the
+// start of a component, or byte_len(p) + 1 after the last one.
+fn recursive_accepts(m: Pattern, p: String, first: u64, from: u64) -> bool noalloc {
+    let b = string.as_bytes(p)
+    let mut at = from
+    let mut end = list.len(b) + 1
+    let mut last = list.len(m.parts) - 1
+    while !is_recursive(m, last) {
+        if at == end {
+            return false
+        }
+        let mut start = end - 1
+        while start > at && b[start - 1] != b'/' {
+            start -= 1
+        }
+        if !part_accepts(m, last, string.slice(p, start, end - 1)) {
+            return false
+        }
+        end = start
+        last -= 1
+    }
+    let mut run = first
+    let mut again = at
+    let mut i = first
+    while i < last {
+        if is_recursive(m, i) {
+            i += 1
+            run = i
+            continue
+        }
+        if at == end {
+            return false
+        }
+        let (part, after) = option.unwrap(string.next_split(p, at, "/"))
+        if i == run {
+            again = after
+        }
+        if part_accepts(m, i, part) {
+            at = after
+            i += 1
+        } else {
+            at = again
+            i = run
+        }
+    }
+    true
 }
 
 /// Reports whether p matches and whether a path strictly below it can match.
-pub fn test(m: Pattern, p: String) -> (bool, bool) {
+pub fn test(m: Pattern, p: String) -> (bool, bool) noalloc {
     let n = list.len(m.parts)
-    let mut live: List[bool] = list.with_capacity(n + 1)
-    list.fill(mut live, n + 1, false)
-    let mut scalars: List[bool] = list.with_capacity(list.len(m.tokens) + 1)
-    list.fill(mut scalars, list.len(m.tokens) + 1, false)
-    live[0] = true
-    close_components(m, mut live)
     let mut at: u64 = 0
-    while let Some((part, after)) = string.next_split(p, at, "/") {
-        let mut i = n
-        // A recursive component consumes into itself. The epsilon pass also
-        // makes the next position live, including the accepting position.
-        let mut stays = false
-        while i > 0 {
-            i -= 1
-            match m.parts[i] {
-                Recursive => {
-                    live[i + 1] = stays
-                    stays = live[i]
-                }
-                Tokens(lo, hi) => {
-                    live[
-                        i + 1
-                    ] = stays || (live[i] && component_accepts(m, mut scalars, lo, hi, part))
-                    stays = false
-                }
-            }
+    for i in 0 .. n {
+        if is_recursive(m, i) {
+            return (recursive_accepts(m, p, i, at), true)
         }
-        live[0] = stays
-        close_components(m, mut live)
+        let Some((part, after)) = string.next_split(p, at, "/") else {
+            return (false, true)
+        }
+        if !part_accepts(m, i, part) {
+            return (false, false)
+        }
         at = after
     }
-    for i in 0 .. n {
-        if live[i] {
-            return (live[n], true)
-        }
-    }
-    (live[n], false)
+    (at > string.byte_len(p), false)
 }
