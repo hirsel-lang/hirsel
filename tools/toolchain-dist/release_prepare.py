@@ -12,7 +12,7 @@ import time
 import release_decision
 from hdata import query, verify
 from release_queue import read_json, remember, sync_directory, sync_files, write_bytes, write_json
-from release_record import check, decode, encode
+from release_record import check, decode, encode, git_material
 
 DIST = Path("tools/toolchain-dist")
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
@@ -61,7 +61,8 @@ def gates(directory, request, checkout):
             remember(directory / "failure-gates.json", checkout, request["commit"],
                      reported["check"], f"release-gates exit {error.returncode}", reported["inputs"])
         raise
-    result = {"release_gates": "passed", "seconds": round(time.monotonic() - started, 3)}
+    result = {"release_gates": "passed", "seconds": round(time.monotonic() - started, 3),
+              "commit": request["commit"], "tag": request["tag"], "finished_at": int(time.time())}
     write_json(gate_path, result)
     return result
 
@@ -184,7 +185,9 @@ def seal(directory, request, checkout, timed):
         if request["kind"] == "canary":
             write_bytes(directory / "qualified.json", (work / "qualified.json").read_bytes())
         sync_directory(directory)
-        return dict(candidate=sealed, install_run_at=time.time(),
+        if request["kind"] == "canary":
+            timed["git_library"] = git_material(request["commit"])
+        return dict(candidate=sealed, install_run_at=int(time.time()),
                     install_run_seconds=round(time.monotonic() - start, 3), **timed)
 
 

@@ -62,9 +62,11 @@ def warm(queue, verifier, *, docs_signing_key=None):
                     directory, request = queue.get(entry["tag"])
                 else:
                     floor = channel_floor(release_publish.rolling_channels(queue, verifier))
-                    if queue.ready_canary(main, now, main, floor=floor):
+                    if found := queue.ready_canary(main, now, main, floor=floor):
+                        write_json(background, dict(commit=main, tag=found[1]["tag"], result="ready"))
                         return
                     if failed := queue.matching_failure(main, now):
+                        write_json(background, dict(commit=main, result="cooldown"))
                         display(dict(commit=main, preparation="cooldown", failure=failed["fingerprint"]))
                         return
                     found = queue.pending_canary(main, now, floor=floor)
@@ -86,6 +88,38 @@ def warm(queue, verifier, *, docs_signing_key=None):
             write_json(background, dict(active, result="ready"))
             if request["commit"] == main:
                 return
+
+
+def hourly(queue, verifier, key, received_at):
+    check(verifier is not None, "hourly publication requires a trusted release tool")
+    tool = verifier.resolve(strict=True)
+    with queue.lock("promote"):
+        with queue.lock("queue"):
+            active = read_json(queue.directory / "background.json")
+            check(active and active["result"] == "ready", "no green hourly build")
+            directory, request = queue.get(active["tag"])
+            check(request["kind"] == "canary" and request["commit"] == active["commit"],
+                  "hourly publication is for canary only")
+            heads = queue.fetch("canary")
+            queue.validate("canary", request["commit"], request["tag"], heads)
+        path = directory / "promotion.json"
+        progress = read_json(path)
+        if progress and "request_to_install_seconds" in progress:
+            return
+        ready = release_prepare.prepared(directory, request)
+        release_decision.hourly(ready["candidate"], "canary")
+        if not progress:
+            progress = dict(received_at=received_at, hourly=True)
+        check(progress.get("hourly") is True, "manual publication already in progress")
+        if "published_at" not in progress:
+            write_json(path, progress)
+            release_publish.publish(queue, directory, request, ready, key.resolve(strict=True), hourly_tool=tool)
+            progress["published_at"] = time.time()
+            write_json(path, progress)
+        hosts = release_publish.measure_hosts(directory, request, ready, public=True)
+        progress.update(release_publish.result(request, progress["received_at"], hosts))
+        write_json(path, progress)
+        display(dict(candidate=request, publication=progress))
 
 
 def select_pre(queue, tag, commit):
@@ -230,6 +264,8 @@ def parse_args():
     exact.add_argument("commit", help="full source commit")
     exact.add_argument("tag", help="exact version, including rolling timestamp and short commit")
     commands.add_parser("warm", help="coalesce main updates into a warm canary builder pass")
+    scheduled = commands.add_parser("hourly", help="publish only a qualified hourly canary after initial review")
+    scheduled.add_argument("--key", type=Path, required=True)
     record = commands.add_parser("record-decision", help="retain Verification's release decision from stdin")
     record.add_argument("tag")
     record.add_argument("--commit", required=True)
@@ -284,6 +320,9 @@ def main():
     docs_key = args.docs_signing_key.resolve(strict=True) if args.docs_signing_key else None
     if args.command == "warm":
         warm(queue, args.verifier, docs_signing_key=docs_key)
+        return
+    if args.command == "hourly":
+        hourly(queue, args.verifier, args.key, received_at)
         return
     if args.command == "prepare":
         directory, request = request_exact(queue, "canary", args.commit, args.tag)

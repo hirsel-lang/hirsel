@@ -103,12 +103,36 @@ def check_notices(path, notices, *, seed=False):
     check(seen == notices.keys(), f"missing notices: {sorted(notices.keys() - seen)}")
 
 
+def git_material(commit):
+    check(re.fullmatch('[0-9a-f]{40}', commit), "expected a full source commit")
+
+    def blob(path):
+        return subprocess.check_output(['git', 'cat-file', 'blob', f'{commit}:{path}'], cwd=ROOT)
+
+    roots = set()
+    for path in ('core/net_client/hirsel.lock', 'compiler/hirsel.lock', 'compiler/hirsel-cli-args/hirsel.hdata'):
+        start = (r'package:\s*"hirsel\.ai/git",\s*major:\s*1,' if path.endswith('.hdata') else
+                 r'\("hirsel\.ai/git@1",\s*LockRow\(\s*kind:\s*Published\(\s*version:\s*"[^"]+",')
+        pins = re.findall(start + r'\s*root:\s*"sha256:([a-f0-9]{64})"', blob(path).decode())
+        check(len(pins) == 1, f"missing or ambiguous Git library in {path}")
+        roots.add(pins[0])
+    check(len(roots) == 1, "compiler and network Git roots differ")
+    root, = roots
+    shard = f'vendor/{root[:2]}/{root[2:]}'
+    data = blob('core/' + shard)
+    check(data[5:5 + data[4]] == b'hirsel.ai/git', "wrong vendored Git package")
+    return dict(root=root, path='core-packages/' + shard, sha256=hashlib.sha256(data).hexdigest())
+
+
 def hosts(tag, commit, directory, sums, qualified):
     """Host entries for `qualified` ({host: archive digest}) and the asset names they use."""
     plan = query("qualified-hosts", tag=tag, sums=sums, qualified=qualified)
     product = release_product()
     notices = archive_notices(commit)
     expected = {name: hashlib.sha256(body).hexdigest() for name, body in notices.items()}
+    if tag_class(tag) == "canary":
+        git = git_material(commit)
+        expected[git["path"]] = git["sha256"]
     for entry in plan["hosts"]:
         entry.update(query("archive-targets", directory=directory, tag=tag, commit=commit,
                            path=entry["name"], digest=entry["sha256"], notices=expected,

@@ -324,7 +324,7 @@ class Catalog:
             return candidate.digest != current.digest and self.appends(candidate, current)
         return json.loads(self.run("compare-tags", candidate.tag, current.tag)) > 0
 
-    def plan(self, selectors, record, expiry, commit_expiry, key, *, ancestry=None):
+    def plan(self, selectors, record, expiry, commit_expiry, key, *, ancestry=None, hourly=False):
         pending = {}
         for selector in selectors:
             path = pointer_path(selector)
@@ -342,6 +342,8 @@ class Catalog:
                 deadline = commit_expiry
             elif current and not self.newer(record, current[1]):
                 continue
+            if hourly:
+                release_decision.hourly(record.fields, selector)
             signed = self.sign(selector, record, current, deadline, key)
             if path == CHANNELS:
                 body[selector] = signed
@@ -385,29 +387,42 @@ class Catalog:
                 require(json.loads(self.run("compare-tags", record.tag, pre[1].tag)) > 0,
                         f"canary {record.tag} must sort above selected prerelease {pre[1].tag}")
 
-    def publish(self, record, key, lifetime, retention, *, upload_from=None, ancestry=None):
+    def publish(self, record, key, lifetime, retention, *, upload_from=None, ancestry=None, hourly=False):
         require(record.kind in ("canary", "nightly"), "publish requires a rolling record")
+        if hourly:
+            require(record.kind == "canary" and ancestry and upload_from, "hourly publication is for canary only")
+            require(upload_from.resolve() == (release_decision.candidate_directory(record.tag) / "release").resolve(),
+                    "hourly publication requires the sealed inventory")
+        def authorize():
+            if hourly:
+                release_decision.hourly(record.fields, record.kind)
+            else:
+                release_decision.require_record(record.fields)
+
         self.check_canary_version(record)
-        release_decision.require_record(record.fields)
+        authorize()
         cutoff = record.fields["published_at"] + retention
         deadline = self.now + lifetime
-        pending = self.plan([f"commit:{record.fields['commit']}", record.kind], record, deadline,
-                            min(deadline, cutoff), key, ancestry=ancestry)
+        selectors = ["canary"] if hourly else [f"commit:{record.fields['commit']}", record.kind]
+        pending = self.plan(selectors, record, deadline, min(deadline, cutoff), key,
+                            ancestry=ancestry, hourly=hourly)
         require(pointer_path(record.kind) in pending or self.selected(record.kind, record.tag),
                 f"older than the selected {record.kind} record")
         if upload_from is not None:
             inventory = upload_inventory(record.tag, upload_from)
+            require(inventory["SHA256SUMS"] == record.fields["sums_sha256"], "upload differs from signed record")
+            authorize()
             with ThreadPoolExecutor(max_workers=2) as pool:
                 transfers = [pool.submit(upload_asset, self.store, record.tag, upload_from, name, digest)
                              for name, digest in inventory.items()]
                 for transfer in transfers:
                     transfer.result()
         check_assets(record, rolling=True)
-        release_decision.require_record(record.fields)
+        authorize()
         self.write_record(record)
         self.check_exact(record)
         self.check_canary_version(record)
-        release_decision.require_record(record.fields)
+        authorize()
         self.apply(pending)
 
     def selected(self, selector, tag):
@@ -617,6 +632,7 @@ def main():
         if name in ("stage", "publish"):
             command.add_argument("envelope", type=Path)
         if name == "publish":
+            command.add_argument("--hourly", action="store_true")
             command.add_argument("--upload-from", type=Path, metavar="DIRECTORY",
                                  help="upload rolling assets before verifying them against the signed record")
             command.add_argument("--source-repo", type=Path,
@@ -687,7 +703,7 @@ def main():
                         return subprocess.run(["git", "-C", args.source_repo, "merge-base", "--is-ancestor",
                                                older, newer]).returncode == 0
                 catalog.publish(record, args.key, lifetime, retention, upload_from=args.upload_from,
-                                ancestry=ancestry)
+                                ancestry=ancestry, hourly=args.hourly)
 
 
 if __name__ == "__main__":

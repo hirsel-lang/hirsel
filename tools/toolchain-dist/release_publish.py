@@ -179,9 +179,13 @@ def stage_assets(queue, directory, request, ready):
         catalog(directory, "upload", request["tag"], directory / "release")
 
 
-def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=False):
+def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=False, hourly_tool=None):
     """Sign and publish; the prerelease stranger gate runs first unless a format cutover defers it."""
     tag = request["tag"]
+    tool = hourly_tool or signer(directory)
+    if hourly_tool:
+        check(request["kind"] == "canary", "hourly publication is for canary only")
+        release_decision.hourly(ready["candidate"], "canary")
     if request["kind"] == "pre" and not bootstrap_format_cutover:
         stranger_gate(directory, ready["candidate"])
     envelope = directory / "record.json"
@@ -190,8 +194,8 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
         with TemporaryDirectory(prefix="record-", dir=directory) as raw:
             pending = Path(raw) / "record.json"
             if request["kind"] == "canary":
-                invoke(TOOLS / "sign-release", "canary", "--evidence", directory, "--tool", signer(directory),
-                       "--key", key, "--output", pending)
+                invoke(TOOLS / "sign-release", "canary", "--evidence", directory, "--tool", tool,
+                       "--key", key, "--output", pending, *(["--hourly"] if hourly_tool else []))
             else:
                 published = github_publish(queue, directory, request, ready)
                 fields = dict(expected, published_at=published)
@@ -202,9 +206,12 @@ def publish(queue, directory, request, ready, key, *, bootstrap_format_cutover=F
                            key, tag, payload, stdout=stream)
             write_bytes(envelope, pending.read_bytes())
     # Retry uses the exact verified envelope. Catalog CAS preserves a newer selection.
-    verified = output(signer(directory), "inspect-record", TRUST / "root.pub", TRUST / "keys.json", tag, envelope)
+    verified = output(tool, "inspect-record", TRUST / "root.pub", TRUST / "keys.json", tag, envelope)
     query("signed-candidate", inspection=verified, expected=expected, kind=request["kind"])
-    if request["kind"] == "canary":
+    if hourly_tool:
+        invoke(TOOLS / "catalog", "--tool", tool, "publish", tag, envelope, "--hourly", "--upload-from",
+               directory / "release", "--key", key, "--source-repo", queue.repository, env=catalog_env())
+    elif request["kind"] == "canary":
         catalog(directory, "publish", tag, envelope, "--upload-from", directory / "release", "--key", key,
                 "--source-repo", queue.repository)
     else:

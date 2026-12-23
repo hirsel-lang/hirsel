@@ -242,6 +242,29 @@ the pointer's validity interval while the build instant stays fixed. The
 controller derives the rolling version floor from the signed channels,
 and publication refuses a canary that sorts at or below signed pre.
 
+Hourly publication is disabled in the supplied service. The first public
+Developer Build requires the ordinary reviewed decision and both public
+Linux installation receipts. After that review, the signing user may add
+an `ExecStartPost` running `cut --verifier TOOL hourly --key KEY` to that
+same oneshot service. TOOL is the trusted installed release verifier.
+Use absolute paths. Stop both the timer and its running process group with
+`systemctl --user stop hirsel-release-prepare.timer hirsel-release-prepare.service`.
+
+The signing user owns one private `canary-holds.json` in the release state
+directory. It requires `enabled` set to true, `holds` set to the empty array,
+`first_reviewed` set to the first reviewed public canary tag and `git_root`
+set to the cleared 64-digit package root. Replace the file atomically. Any
+hold, missing file or disabled setting stops automatic publication. The
+publisher reads it again before signing and before moving the pointer.
+
+Only the canary selector is eligible. The automatic path checks the first
+review at its publication time. Each later build needs its own release gates,
+sealed checksum inventory, matching build and installation receipts for
+both Linux hosts and the exact Git library from the compiler and network
+locks in both archives. Evidence expires 24 hours after the tag instant.
+The hourly path cannot sign a commit pointer, renew a pointer, or promote
+any other release. Manual release decisions remain separate.
+
 Use `cut canary --key KEY` to promote the newest unexpired ready
 ancestor of main. It requests the current head if none is ready.
 `--commit SHA` requires that exact source and retains its real wait time.

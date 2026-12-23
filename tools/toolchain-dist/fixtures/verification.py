@@ -267,6 +267,8 @@ def catalog(op, args):
 
     release_record.archive_notices = lambda _: {'LICENSE': Path('source-license').read_bytes(),
                                                 'licenses/NOTICES.md': b'Attribution'}
+    release_record.git_material = lambda _: dict(root='a' * 64, path='core-packages/vendor/fixture',
+                                                 sha256=hashlib.sha256(b'Git').hexdigest())
     product = hdata.release_product()
     root = Path.cwd()
     tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])
@@ -287,6 +289,41 @@ def catalog(op, args):
         return signing['evidence'](args[0], args[1], int(args[2]))
     if op == 'product':
         return product
+    if op == 'hourly':
+        import release_decision
+        return release_decision.hourly(json.loads(Path('qualified.json').read_bytes())['record'], args[0])
+    if op == 'hourly-receipts':
+        return hdata.query("hourly", directory=root, **json.loads(Path("hourly.json").read_bytes()))
+    if op == 'hourly-ready':
+        import release_decision
+        import release_queue
+        import shutil
+        import tempfile
+        with tempfile.TemporaryDirectory(dir=root) as raw:
+            state = Path(raw)
+            os.environ["HIRSEL_RELEASE_STATE"] = raw
+            test = json.loads(Path("hourly.json").read_bytes())
+            verdict = json.loads(Path("review.json").read_bytes())
+            record = test["ready"]["candidate"]
+            git = release_record.git_material(record["commit"])
+            prior = release_decision.candidate_directory(verdict["tag"])
+            current = release_decision.candidate_directory(record["tag"])
+            prior.mkdir(mode=0o700, parents=True)
+            current.mkdir(mode=0o700)
+            write = release_queue.write_json
+            write(state / "canary-holds.json", dict(enabled=True, holds=[], git_root=git["root"],
+                                                    first_reviewed=verdict["tag"]))
+            write(prior / "ready.json", dict(verification=verdict,
+                                             candidate=dict(record, tag=verdict["tag"], published_at=1699999999)))
+            write(prior / "promotion.json", dict(published_at=1700000012, installed_at=1700000015,
+                                                 request_to_install_seconds=10, hosts=test["proof"]["install_run"]))
+            write(current / "request.json", test["request"])
+            write(current / "ready.json", dict(test["ready"], git_library=git))
+            write(current / "qualified.json", test["proof"])
+            shutil.copytree("candidate", current / "candidate")
+            (current / "release").mkdir()
+            shutil.copyfile("release/SHA256SUMS", current / "release/SHA256SUMS")
+            return release_decision.hourly(record, "canary")
     if op == 'inventory':
         return hdata.inventory_at(product, args[0], Path('prefix'))
     if op == 'sign':
