@@ -100,6 +100,8 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
 }
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
+extern Word hirsel_core_causes_take(Word);
+extern void hirsel_core_causes_drop(Word);
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
@@ -236,6 +238,12 @@ static Word narrow_client(Word ctx, Word net, char *pattern, Word port, unsigned
     return ok(hirsel_core_host_io(ctx, 24, net, &rules, 0, 0));
 }
 
+static void gone(Word ctx, Outcome r) {
+    Word causes = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
+    hirsel_core_causes_drop(causes);
+}
+
 static void check_verified(Word ctx, Word net, Word listener, Word clock, unsigned char *pin) {
     unsigned char other[32] = {0};
     client_nets[0] = net;
@@ -262,7 +270,7 @@ static void check_verified(Word ctx, Word net, Word listener, Word clock, unsign
         assert(!r.status && r.error == verified[i].error);
         if (r.error) {
             assert(!r.value && !args[8] && !args[13] && !args[14] && !args[15] && !args[16]);
-            assert(hirsel_core_net_split(ctx, a.value, 0).error == 1);
+            gone(ctx, hirsel_core_net_split(ctx, a.value, 0));
             continue;
         }
         assert(r.value == a.value && r.written == 1 && !memcmp(args + 13, peer, sizeof peer));
@@ -396,7 +404,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         if (error[i]) {
             assert(!r.value && !r.written);
             for (int j = 9; j < 14; ++j) assert(!request[j]);
-            assert(hirsel_core_net_split(ctx, socket, 0).error == 1);
+            gone(ctx, hirsel_core_net_split(ctx, socket, 0));
         } else {
             assert(r.value == socket && r.written == (i == PUBLIC ? 0 : 2));
             Word group = i == PUBLIC ? 0x1d : i == HYBRID ? 0x11ec : 0x202;

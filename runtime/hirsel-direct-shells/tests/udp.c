@@ -14,6 +14,8 @@ typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { void *data; Word len, cap; } Buffer;
+extern Word hirsel_core_causes_take(Word);
+extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
@@ -146,6 +148,12 @@ static uint8_t invalid(Word ctx, Word *result, Word *input) {
     return rejected.status;
 }
 
+static void gone(Word ctx, Outcome r) {
+    Word causes = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
+    hirsel_core_causes_drop(causes);
+}
+
 static void exercise(Word ctx, Body body) {
     Word net = ok(hirsel_core_provide_net(ctx, 160, 0));
     clock_hand = ok(hirsel_core_provide_clock(ctx, 10, 0, 0));
@@ -204,7 +212,8 @@ static void exercise(Word ctx, Body body) {
     assert(records[15] == (4000UL << 16 | 1UL << 32 | 2UL << 40));
     hirsel_core_socket_drop(ctx, a.value);
     hirsel_core_socket_drop(ctx, a.value);
-    assert(hirsel_core_host_udp_local_addr(ctx, a.value, 0).error == 1);
+    local = hirsel_core_host_udp_local_addr(ctx, a.value, 0);
+    gone(ctx, (Outcome){.value = local.value, .error = local.error, .written = local.written, .status = local.status});
     hirsel_core_socket_drop(ctx, mobile);
     Join j = hirsel_core_join(ctx, task.task, &result, 0);
     assert(!j.status && !j.kind && result == 1);
@@ -310,7 +319,7 @@ static void unix_control(Word ctx) {
     assert(unjoined.error == 1 && unjoined.value == reader && unjoined.written == writer);
     hirsel_core_socket_drop(ctx, reader);
     hirsel_core_socket_drop(ctx, writer);
-    assert(hirsel_core_net_split(ctx, socket, 0).error == 1);
+    gone(ctx, hirsel_core_net_split(ctx, socket, 0));
     Word result = 0;
     Join j = hirsel_core_join(ctx, task.task, &result, 0);
     assert(!j.status && !j.kind && result == 1);
@@ -388,7 +397,7 @@ static void unix_listener(Word ctx) {
     Word peer = ok(hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0));
     assert(peer && peer != listener && peer != 82);
     hirsel_core_socket_drop(ctx, listener);
-    assert(hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0).error == 1);
+    gone(ctx, hirsel_core_host_accept_unix(ctx, listener, 0, 0, 0, 0));
     Word reader = ok(hirsel_core_net_split(ctx, peer, 0));
     char bytes[2];
     Buffer data = {bytes, 0, 2};

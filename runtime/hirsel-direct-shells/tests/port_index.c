@@ -90,6 +90,12 @@ static void withdraw_caller(Word ctx, Word port, Value word) {
     refused(ctx, hirsel_core_call_word(ctx, call, 0, 0));
 }
 
+static void gone(Word ctx, Outcome r) {
+    Word causes = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
+    hirsel_core_causes_drop(causes);
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -137,7 +143,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
         Word i = (k * 37) % count;
         if (i != 1 && i != 3) hirsel_core_drop_call(ctx, calls[i]);
         hirsel_core_socket_drop(ctx, sockets[i]);
-        assert(hirsel_core_net_split(ctx, sockets[i], 0).error == 1);
+        gone(ctx, hirsel_core_net_split(ctx, sockets[i], 0));
         Word notice = ok(hirsel_core_port_next(ctx, ports[i], 0));
         assert(ok(hirsel_core_call_word(ctx, notice, 1, 0)) == i + 1);
         hirsel_core_drop_call(ctx, notice);

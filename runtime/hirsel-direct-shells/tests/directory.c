@@ -41,6 +41,8 @@ extern Outcome hirsel_core_served_cell(Word, Word, Word, Word);
 extern Outcome hirsel_core_host_dir_restrict(Word, Word, uint8_t, Word);
 extern Outcome hirsel_core_host_dir_cwd_relative(Word, Word, char *, Word, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
+extern Word hirsel_core_causes_take(Word);
+extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Buffer *, uint8_t, Word);
 extern StatOutcome hirsel_core_host_stat(Word, uint8_t, Word, Buffer *, uint8_t, Word);
@@ -145,10 +147,10 @@ static uint8_t server(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
-// The low bit of the aligned stream id selects Stderr.
+// The top bit of a stream id is free and selects Stderr.
 static uint8_t closed_writer(Word ctx, Word *result, Word *input) {
     Buffer text = {"x", 1, 0};
-    Outcome r = hirsel_core_host_io(ctx, 12 + (*input & 1), *input & ~1UL, &text, 0, 0);
+    Outcome r = hirsel_core_host_io(ctx, 12 + (*input >> 63), *input << 1 >> 1, &text, 0, 0);
     assert(!r.status && r.error == 4 && !r.written);
     *result = 1;
     return 0;
@@ -166,7 +168,7 @@ static Word spawn(Word ctx, Word port, Body body) {
 static void sealed_streams(Word ctx) {
     for (Word err = 0; err <= 1; err++) {
         Outcome port = hirsel_core_served_cell(ctx, 8 + err, 64, 0);
-        Word stream = ok(port) | err, value = 0, tasks[3];
+        Word stream = ok(port) | err << 63, value = 0, tasks[3];
         tasks[0] = spawn(ctx, stream, closed_writer);
         hirsel_core_hostfile_drop(ctx, request(ctx, port.written, 0, 1, 0, 0));
         tasks[1] = spawn(ctx, stream, closed_writer);
@@ -242,6 +244,12 @@ static uint8_t position_server(Word ctx, Word *result, Word *input) {
     return 0;
 }
 
+static void gone(Word ctx, Outcome r) {
+    Word causes = hirsel_core_causes_take(ctx);
+    assert(r.status == 1 && !r.value && !r.error && !r.written && causes);
+    hirsel_core_causes_drop(causes);
+}
+
 static void served_positions(Word ctx) {
     Word dir = ok(hirsel_core_provide_dir(ctx, 128, 0));
     Word task = spawn(ctx, dir, position_server);
@@ -264,7 +272,7 @@ static void served_positions(Word ctx) {
     assert(!ok(file_at(ctx, 173, file, far_at, 4097)));
     assert(file_at(ctx, 173, file, 0, 0).error == (5 | (5UL << 32)));
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
-    assert(file_at(ctx, 173, file, 0, 1).error == 4);
+    gone(ctx, file_at(ctx, 173, file, 0, 1));
     file = ok(hirsel_core_host_op(ctx, 0, dir, &name, 2, 0));
     assert(file_at(ctx, 37, file, 0, (Word)&buf).error == 2);
     assert(file_at(ctx, 38, file, 0, (Word)&buf).error == 2);
@@ -679,7 +687,7 @@ static void views(Word ctx) {
     assert(ok(stat.outcome) == 123 && !stat.outcome.kind);
     assert(stat.outcome.written == UINT64_MAX && stat.inode == 4294967297UL);
     ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
-    assert(hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome.error == 4);
+    gone(ctx, hirsel_core_host_stat(ctx, 47, file, NULL, 0, 0).outcome);
     denied(hirsel_core_host_dir_entry(ctx, 214, dir | (1UL << 62), &tmp, &bin, 0));
     ok(hirsel_core_host_dir_entry(ctx, 214, dir, &tmp, &bin, 0));
 
@@ -720,7 +728,7 @@ static void views(Word ctx) {
     ok(hirsel_core_host_op(ctx, 3, other, NULL, 0, 0));
     hirsel_core_hostfile_drop(ctx, child);
     hirsel_core_hostfile_drop(ctx, temp);
-    denied(hirsel_core_host_dir_restrict(ctx, view, 0, 0));
+    gone(ctx, hirsel_core_host_dir_restrict(ctx, view, 0, 0));
     hirsel_core_hostfile_drop(ctx, dir);
     Word value = 0;
     Join j = hirsel_core_join(ctx, task, &value, 1);
@@ -791,7 +799,7 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     ok(hirsel_core_host_op(ctx, 16, f, NULL, 0, 0));
     ok(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
     hirsel_core_hostfile_drop(ctx, f);
-    assert(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0).error == 4);
+    ok(hirsel_core_host_op(ctx, 3, f, NULL, 0, 0));
     Word ro = dir | (1UL << 62);
     assert(hirsel_core_host_dir_entry(ctx, 14, ro, &tmp, &target, 0).error == 2);
     ok(hirsel_core_host_dir_entry(ctx, 14, dir, &tmp, &target, 0));
