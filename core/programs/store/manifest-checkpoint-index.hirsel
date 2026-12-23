@@ -76,48 +76,63 @@ pkg fn encode_checkpoint_index(
     let mut from = 0u64
     let mut last = 0u64
     loop forever {
-        let start = list.len(raw)
         let count = order.min(CHECKPOINT_LEAF_FANOUT, list.len(frames) - from)
-        types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_LEAF_WIDTH))?
-        list.push(mut raw, 0u8)
-        for i in from .. from + count {
-            let frame = frames[i].frame
-            let place = frame.place
-            if place.stamp <= last || place.pack == 0 || place.offset < 72 {
-                return Error(format.disk_fault("checkpoint index", start, Order))
-            }
-            last = place.stamp
-            list.put_word_le(mut raw, place.stamp)
-            list.put_word_le(mut raw, place.pack)
-            list.put_word_le(mut raw, place.offset)
-            list.put_word_le(mut raw, place.logical)
-            list.put_word_le(mut raw, place.wire)
-            list.put_word_le(mut raw, place.checksum)
-            list.push(mut raw, frame.class)
-            for byte in frame.digest {
-                list.push(mut raw, byte)
-            }
-            let links = frames[i].links
-            list.put_word_le(mut raw, links.offset)
-            list.put_word_le(mut raw, links.width)
-            for byte in links.digest {
-                list.push(mut raw, byte)
-            }
-        }
-        let extent = finish_checkpoint_node(raw, start)
-        types.capacity(list.try_reserve(mut children, 1))?
-        list.push(mut children, CheckpointChild(last, extent))
+        append_checkpoint_leaf(mut raw, frames, from, count, 0, mut children, mut last)?
         from += count
         if from == list.len(frames) {
             break
         }
     }
-    checkpoint_parents(mut raw, take children)
+    checkpoint_parents(mut raw, take children, 0)
+}
+
+fn append_checkpoint_leaf(
+    mut raw: Bytes,
+    frames: List[CheckpointRecord],
+    from: u64,
+    count: u64,
+    base: u64,
+    mut children: List[CheckpointChild],
+    mut last: u64,
+) -> Result[(), store.Error] {
+    let start = list.len(raw)
+    types.capacity(list.try_reserve(mut raw, 1 + count * CHECKPOINT_LEAF_WIDTH))?
+    list.push(mut raw, 0u8)
+    for i in from .. from + count {
+        let frame = frames[i].frame
+        let place = frame.place
+        if place.stamp <= last || place.pack == 0 || place.offset < 72 {
+            return Error(format.disk_fault("checkpoint index", start, Order))
+        }
+        last = place.stamp
+        list.put_word_le(mut raw, place.stamp)
+        list.put_word_le(mut raw, place.pack)
+        list.put_word_le(mut raw, place.offset)
+        list.put_word_le(mut raw, place.logical)
+        list.put_word_le(mut raw, place.wire)
+        list.put_word_le(mut raw, place.checksum)
+        list.push(mut raw, frame.class)
+        for byte in frame.digest {
+            list.push(mut raw, byte)
+        }
+        let links = frames[i].links
+        list.put_word_le(mut raw, links.offset)
+        list.put_word_le(mut raw, links.width)
+        for byte in links.digest {
+            list.push(mut raw, byte)
+        }
+    }
+    let mut extent = finish_checkpoint_node(raw, start)
+    extent.offset += base
+    types.capacity(list.try_reserve(mut children, 1))?
+    list.push(mut children, CheckpointChild(last, extent))
+    Ok(())
 }
 
 fn checkpoint_parents(
     mut raw: Bytes,
     take leaves: List[CheckpointChild],
+    base: u64,
 ) -> Result[page_layout.CheckpointExtent, store.Error] {
     let mut children = take leaves
     let mut level = 0u8
@@ -140,7 +155,8 @@ fn checkpoint_parents(
                 }
             }
             from += count
-            let extent = finish_checkpoint_node(raw, start)
+            let mut extent = finish_checkpoint_node(raw, start)
+            extent.offset += base
             types.capacity(list.try_reserve(mut parents, 1))?
             list.push(mut parents, CheckpointChild(last: children[from - 1].last, extent))
         }
@@ -1437,6 +1453,25 @@ fn unindexed_raw_digest(
     Ok(std.sha256.finish(digest))
 }
 
+// Keep the small-cut single write. For large cuts, emit links first,
+// then regenerate their extents in stamp order to encode one leaf at a
+// time. Only parent descriptors and a bounded wire buffer survive a flush.
+// Offsets are absolute in both cases, so the two encodings are identical.
+fn checkpoint_flush(
+    mut file: Option[HostFile],
+    mut raw: Bytes,
+    mut base: u64,
+) -> Result[(), store.Error] waits {
+    if let Some(mut out) = file {
+        if let Error(e) = host.write(mut out, raw) {
+            return Error(Io(e.error))
+        }
+        base += list.len(raw)
+        list.clear(mut raw)
+    }
+    Ok(())
+}
+
 pkg fn write_checkpoint_index(
     d: Dir,
     id: store.StoreId,
@@ -1444,11 +1479,52 @@ pkg fn write_checkpoint_index(
     locations: PageLocations,
     removals: List[u64],
 ) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    write_checkpoint_chunks(
+        d,
+        id,
+        seq,
+        locations,
+        removals,
+        if std.omap.len(locations.frames.values) > 8192 {
+            1048576u64
+        } else {
+            0u64
+        },
+    )
+}
+
+pkg fn write_checkpoint_chunks(
+    d: Dir,
+    id: store.StoreId,
+    seq: u64,
+    locations: PageLocations,
+    removals: List[u64],
+    chunk: u64,
+) -> Result[page_layout.CheckpointRoot, store.Error] waits {
+    let stream = chunk != 0
+    let path = paged_pack_path(seq)?
+    let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
+    let mut file: Option[HostFile] = None
+    let mut base = 0u64
     let mut prior: Option[(HostFile, CheckpointTables)] = None
     let mut zstd = zstd_slot()
     let context = format.DiskContext(store: id, role: 3, seq)
     let mut raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
     let mut frames: List[CheckpointRecord] = list.new()
+    let mut children: List[CheckpointChild] = list.new()
+    let mut last = 0u64
+    let mut link_offset = list.len(raw)
+    let mut scratch: Bytes = list.new()
+    if stream {
+        file = Some(disk_io(host.open(d, temporary, Write))?)
+        let mut links = std.omap.range(locations.frames.values, Unbounded, Unbounded)
+        while let Some((stamp, row)) = std.omap.next(mut links) forever {
+            let _ = append_checkpoint_links(mut raw, stamp, row)?
+            if list.len(raw) >= chunk {
+                checkpoint_flush(mut file, mut raw, mut base)?
+            }
+        }
+    }
     let mut rows = std.omap.range(locations.frames.values, Unbounded, Unbounded)
     while let Some((stamp, row)) = std.omap.next(mut rows) forever {
         // The index is the last pack of its cut. A later class-4 pack was
@@ -1484,21 +1560,66 @@ pkg fn write_checkpoint_index(
             CheckpointFrame(place: row.place, class: row.class, digest)
         }
         types.capacity(list.try_reserve(mut frames, 1))?
-        let links = append_checkpoint_links(mut raw, stamp, row)?
+        let links = if stream {
+            list.clear(mut scratch)
+            let mut link = append_checkpoint_links(mut scratch, stamp, row)?
+            link.offset = link_offset
+            link_offset += list.len(scratch)
+            link
+        } else {
+            append_checkpoint_links(mut raw, stamp, row)?
+        }
         list.push(mut frames, CheckpointRecord(frame, links))
+        if stream && list.len(frames) == CHECKPOINT_LEAF_FANOUT {
+            append_checkpoint_leaf(
+                mut raw,
+                frames,
+                0,
+                CHECKPOINT_LEAF_FANOUT,
+                base,
+                mut children,
+                mut last,
+            )?
+            list.clear(mut frames)
+            if list.len(raw) >= chunk {
+                checkpoint_flush(mut file, mut raw, mut base)?
+            }
+        }
     }
     if let Some((take file, _)) = take prior {
         disk_io(host.close(take file))?
     }
-    let table = encode_checkpoint_index(frames, mut raw)?
-    let packs = encode_checkpoint_packs(mut raw, locations, removals)?
+    let table = if stream {
+        if list.len(frames) != 0 || list.len(children) == 0 {
+            append_checkpoint_leaf(
+                mut raw,
+                frames,
+                0,
+                list.len(frames),
+                base,
+                mut children,
+                mut last,
+            )?
+        }
+        checkpoint_parents(mut raw, take children, base)?
+    } else {
+        encode_checkpoint_index(frames, mut raw)?
+    }
+    let packs = encode_checkpoint_packs(mut raw, locations, removals, mut file, mut base, chunk)?
     let start = list.len(raw)
     append_checkpoint_extent(mut raw, table)?
     append_checkpoint_extent(mut raw, packs)?
-    let node = finish_checkpoint_node(raw, start)
-    let path = paged_pack_path(seq)?
-    let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
-    disk_write_synced(d, temporary, raw)?
+    let mut node = finish_checkpoint_node(raw, start)
+    node.offset += base
+    if let Some(take out) = take file {
+        let mut handle = take out
+        if let Error(e) = host.write(mut handle, raw) {
+            return Error(Io(e.error))
+        }
+        disk_sync_written(take handle, base + list.len(raw))?
+    } else {
+        disk_write_synced(d, temporary, raw)?
+    }
     disk_io(host.rename(d, temporary, path))?
     Ok(page_layout.CheckpointRoot(pack: seq, node))
 }
