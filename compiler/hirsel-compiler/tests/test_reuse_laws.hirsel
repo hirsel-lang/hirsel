@@ -1,0 +1,356 @@
+// A test image built from the code an earlier selection saved is the image a build from nothing
+// gives, whichever of two selections ran first.
+
+type SelectionRun {
+    saved: Bytes,
+    reused: u64
+}
+
+const EXEC_POLICY: String =
+    "exec_v1.Policy(profiles: [(\"print\", Profile(image: \"/bin/echo\", argv0: \"echo\", args: [[Lit(\"hi\")]], env: [], dirs: [(\"work\", \"/tmp\")]))])"
+
+fn selection_input(package: String, grants: String, laws: String) -> check.MemberInput {
+    // Only a package outside the toolchain names a minimum.
+    let floor = if package == "store" {
+        ""
+    } else {
+        "min_hirsel: \"0.6.0\", "
+    }
+    let module = if package == "store" {
+        "store"
+    } else {
+        "laws"
+    }
+    let mut raw: Bytes = []
+    capture_record(
+        mut raw,
+        "hirsel.hdata", "pkg_v1.Package(name: \"\(package)\", version: \"1.0.0\", \(floor)charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], tests: Some(Tests(sources: [(\"laws.hirsel\", \"\(module)\")], grants: [\(grants)], runs: [])))",
+    )
+    capture_record(mut raw, "main.hirsel", "pub fn answer() -> u32 { 42 }")
+    capture_record(mut raw, "laws.hirsel", laws)
+    result.unwrap(check.member_test_input(raw, ".", b""))
+}
+
+// `host` says whether the image also starts host programs. No test may be granted that, so only
+// the settled choice can hold it.
+fn selection_run(
+    input: check.MemberInput,
+    names: List[String],
+    host: bool,
+    previous: Bytes,
+) -> SelectionRun {
+    narrowed_run(input, names, names, host, previous)
+}
+
+// The image runs only the tests of `missed`, but the check covers all of `names`.
+fn narrowed_run(
+    input: check.MemberInput,
+    names: List[String],
+    missed: List[String],
+    host: bool,
+    previous: Bytes,
+) -> SelectionRun {
+    let mut next = check.source_reads(false)
+    let Ok(
+        take mut m,
+    ) = check.read_member(input, 1048576, check.source_reads(false), mut next) else {
+        fail("parse")
+    }
+    let mut entry = match check.member_test_suite_with_fixtures(input, m, names, []) {
+        Ok(take entry) => take entry,
+        Error((_, why)) => fail(why),
+    }
+    check.keep_named_closure(input, mut m, mut entry, true)
+    let keys = check.checkpoint_input(m, Some(clone(entry)))
+    let mut c = match check.check_entry(mut m, Some(entry)) {
+        Ok(take c) => take c,
+        Error(why) => fail(why.message),
+    }
+    check.name_code(m, mut c, keys)
+    if list.len(missed) < list.len(names) {
+        let mut dispatch: List[(u32, u64)] = []
+        for i in 0u64 .. list.len(names) {
+            if list.contains(missed, names[i]) {
+                list.push(mut dispatch, c.test_dispatch[i])
+            }
+        }
+        c.entry = Some(dispatch[0].0)
+        c.test_dispatch = take dispatch
+        check.settle_choice(mut c)
+    }
+    c.chosen.host_exec = host
+    let exec = if c.chosen.exec {
+        result.ok(native.policy_grant("policy.hdata print", clone(string.as_bytes(EXEC_POLICY))))
+    } else {
+        None
+    }
+    // The driver gives an image without a network only its directories.
+    let mut grants: List[native.Grant] = []
+    for dir in input.dirs {
+        if c.chosen.dir && !check.scoped_root(c) {
+            let given = native.Grant(
+                kind: types.DIR,
+                value: clone(dir.path),
+                read_only: dir.read_only,
+                installed: false,
+                policy: None,
+            )
+            list.push(mut grants, take given)
+        }
+    }
+    if check.scoped_root(c) {
+        match native.manifest_grants(m, c, input.dirs, input.net, take exec) {
+            Ok(take given) => {
+                grants = take given
+            },
+            Error(why) => fail(why),
+        }
+    }
+    let mut clean = native.one_shot()
+    if let Error(why) = native.standalone_link(mut clean, m, c, grants) {
+        fail(why)
+    }
+    let codec: std.codec.Codec[(native.Members, native.Lowering)] = std.codec.of()
+    let (take members, take facts) = if list.is_empty(previous) {
+        (native.empty_members(), native.no_lowering())
+    } else {
+        result.unwrap(std.codec.decode(codec, previous))
+    }
+    let mut code = native.encoded_incremental(
+        code.describe(encode_body_key),
+        code.describe(decode_body_key),
+        take members,
+    )
+    native.resume_lowering(mut code, c, take facts)
+    if let Error(why) = native.standalone_link(mut code, m, c, grants) {
+        fail(why)
+    }
+    inc_assert_parity(
+        option.unwrap(native.checked_link(code)),
+        option.unwrap(native.checked_link(clean)),
+    )
+    let reused = code.inputs.replayed
+    let kept = native.checkpoint(code)
+    let mut data: Bytes = []
+    if result
+        .is_err(std.codec.encode(
+        codec,
+        mut data,
+        (take kept, native.take_lowering(mut code, false)),
+    )) {
+        fail("encode")
+    }
+    SelectionRun(saved: take data, reused: reused)
+}
+
+// Runs two selections of `laws`, each from the other's code. A repeat must reuse code, or the
+// comparison would hold for a build that never does.
+fn either_first(
+    input: check.MemberInput,
+    first: (List[String], bool),
+    second: (List[String], bool),
+) {
+    for (a, b) in [(clone(first), clone(second)), (clone(second), clone(first))] {
+        let from = selection_run(input, a.0, a.1, [])
+        assert(from.reused == 0)
+        assert(selection_run(input, a.0, a.1, from.saved).reused > 0)
+        let _ = selection_run(input, b.0, b.1, from.saved)
+    }
+}
+
+// The anchor and one of two other tests of the package, so both images start at the same entry.
+fn beside_anchor(package: String, grants: String, laws: String, tests: (String, String)) {
+    let module = if package == "store" {
+        "store"
+    } else {
+        "laws"
+    }
+    let at = "\(package)@1/\(module)"
+    either_first(
+        selection_input(package, grants, laws),
+        (["\(at)/anchor", "\(at)/\(tests.0)"], false),
+        (["\(at)/anchor", "\(at)/\(tests.1)"], false),
+    )
+}
+
+const PIPE_LAWS: String =
+    #|fn talk(mut r: ReadHalf, mut w: WriteHalf) waits {
+    #|    let mut buf: Bytes = list.with_capacity(64)
+    #|    let _ = host.send_pair(mut w, b"a", b"b", Never)
+    #|    let _ = host.recv_bounded(mut r, mut buf, 64, Never)
+    #|}
+    #|fn over(take r: ReadHalf, take w: WriteHalf) waits {
+    #|    let mut a = take r
+    #|    let mut b = take w
+    #|    talk(mut a, mut b)
+    #|}
+    #|fn dial(n: Net) waits {
+    #|    if let Ok(take s) = host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: 9), Never) {
+    #|        let (take r, take w) = net.split(take s)
+    #|        over(take r, take w)
+    #|    }
+    #|}
+    #|@test
+    #|fn anchor(n: Net, t: Tasks) waits { let _ = t; dial(n) }
+    #|
+
+@test
+fn a_test_taking_exec_never_runs_pipe_code_saved_without_it() {
+    beside_anchor(
+        "local/demo",
+        "Net(Connect(cidr: \"127.0.0.1/32\", first_port: 1, last_port: 65535)), Tasks, Exec(policy: \"policy.hdata\", profiles: [\"print\"])", "\(PIPE_LAWS)@test\nfn takes(x: Exec, t: Tasks) { let _ = x; let _ = t }\n@test\nfn plain(t: Tasks) { let _ = t }\n",
+        ("takes", "plain"),
+    )
+}
+
+@test
+fn an_image_starting_host_programs_never_releases_a_process_as_one_that_does_not() {
+    let laws =
+        #|fn keep(take p: Option[Proc]) { let _ = p }
+        #|@test
+        #|fn anchor(t: Tasks) { let _ = t; keep(None) }
+        #|
+    let names: List[String] = ["local/demo@1/laws/anchor"]
+    either_first(
+        selection_input("local/demo", "Tasks", laws),
+        (clone(names), true),
+        (clone(names), false),
+    )
+}
+
+@test
+fn a_test_writing_the_real_output_never_runs_code_saved_for_served_output_only() {
+    let laws =
+        #|fn say(out: Stdout) waits { let _ = stdout.write_bytes(out, b"hi") }
+        #|@test
+        #|fn anchor(t: Tasks) waits {
+        #|    let _ = t
+        #|    let (out, take port) = provide.stdout(bytes 512, None)
+        #|    let _ = port
+        #|    say(out)
+        #|}
+        #|@test
+        #|fn takes(out: Stdout, t: Tasks) waits { let _ = t; say(out) }
+        #|@test
+        #|fn plain(t: Tasks) { let _ = t }
+        #|
+    beside_anchor("local/demo", "Tasks, Stdout", laws, ("takes", "plain"))
+}
+
+@test
+fn a_test_taking_a_directory_never_runs_code_saved_for_served_directories_only() {
+    let laws =
+        #|fn look(d: Dir) waits { let _ = host.open(d, "x", Read) }
+        #|@test
+        #|fn anchor(t: Tasks) waits {
+        #|    let _ = t
+        #|    let (d, take port) = provide.dir(bytes 4096)
+        #|    let _ = port
+        #|    look(d)
+        #|}
+        #|@test
+        #|fn takes(d: Dir, t: Tasks) waits { let _ = t; look(d) }
+        #|@test
+        #|fn plain(t: Tasks) { let _ = t }
+        #|
+    beside_anchor("local/demo", "Tasks, Dir(\".\")", laws, ("takes", "plain"))
+}
+
+@test
+fn an_image_with_a_scheduler_never_runs_code_saved_without_one() {
+    let laws =
+        #|fn walk(n: u64) -> u64 { if n == 0 { 0 } else { 1 + walk(n / 2) } }
+        #|@test
+        #|fn anchor() { assert(walk(9) == 4) }
+        #|@test
+        #|fn takes(t: Tasks) { let _ = t }
+        #|@test
+        #|fn plain() { assert(walk(3) == 2) }
+        #|
+    beside_anchor("local/demo", "Tasks", laws, ("takes", "plain"))
+}
+
+// `drain` can release a `Db` in both images. Only `opens` makes one, so only its image checks.
+// The guard gives both the cleanup that the check needs. A `Db` is as wide as a real one, which
+// a call passes by address.
+const TEARDOWN: String =
+    #|type Db { n: List[u64], pad: Inline[u64, 40] }
+    #|fn verify_teardown(db: Db) { assert(list.len(db.n) != 9) }
+    #|fn teardown_hook(db: Db) {}
+    #|resource type Guard { n: u64 } drop(g) { let _ = g.n }
+    #|fn drain(take db: Option[Db]) { let _ = Guard(n: 1); let _ = db }
+    #|@test
+    #|fn anchor(t: Tasks) { let _ = t; drain(None) }
+    #|@test
+    #|fn opens(t: Tasks) { let _ = t; let db = Db(n: [1], pad: [0u64; 40]); assert(list.len(db.n) == 1) }
+    #|@test
+    #|fn plain(t: Tasks) { let _ = t; drain(None) }
+    #|
+
+@test
+fn a_selection_reaching_a_store_never_runs_code_saved_without_its_check() {
+    beside_anchor("store", "Tasks", TEARDOWN, ("opens", "plain"))
+}
+
+@test
+fn code_of_tests_that_did_not_run_is_still_there_when_they_run_again() {
+    let body =
+        "    let mut t = n\n    for i in 0u64 .. 9 { t = int.wrapping_add(t * 3 % 1009, i) }\n    t\n"
+    let input = selection_input(
+        "local/selections",
+        "", "fn left(n: u64) -> u64 {\n\(body)}\nfn right(n: u64) -> u64 {\n\(body)}\n@test\nfn one() { assert(left(5) > 0) }\n@test\nfn two() { assert(right(5) > 0) }\n",
+    )
+    let one = selection_run(input, [ONE], false, [])
+    let again = selection_run(input, [ONE], false, one.saved)
+    let between = selection_run(input, [TWO], false, one.saved)
+    let back = selection_run(input, [ONE], false, between.saved)
+    assert(again.reused > between.reused)
+    assert(back.reused == again.reused)
+}
+
+const ONE: String = "local/selections@1/laws/one"
+
+const TWO: String = "local/selections@1/laws/two"
+
+// `one` calls `left` and `two` calls `right`. Both of those call `both`, too large to embed.
+fn edited_pair(left: String, right: String, both: String) -> check.MemberInput {
+    let head = "(n: u64) -> u64 {\n    let mut t = n\n    for i in 0u64 .. 9 { t = t * 3 % 1009 + "
+    selection_input(
+        "local/selections",
+        "", "fn both\(head)\(both) }\n    t\n}\nfn left\(head)\(left) }\n    both(t)\n}\nfn right\(head)\(right) }\n    both(t)\n}\n@test\nfn one() { assert(left(5) > 0) }\n@test\nfn two() { assert(right(5) > 0) }\n",
+    )
+}
+
+// Each step's image is compared with a clean build's.
+@test
+fn code_of_a_function_edited_while_no_image_held_it_is_never_run() {
+    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], false, [])
+    let second = selection_run(edited_pair("2", "2", "1"), [ONE, TWO], false, first.saved)
+    // `right` goes back to what it was while only `one` runs.
+    let third = narrowed_run(edited_pair("3", "1", "1"), [ONE, TWO], [ONE], false, second.saved)
+    let _ = selection_run(edited_pair("3", "1", "2"), [ONE, TWO], false, third.saved)
+}
+
+@test
+fn a_function_moved_while_no_image_held_it_reports_its_new_line() {
+    let first = selection_run(edited_pair("1", "1", "1"), [ONE, TWO], false, [])
+    let lower = edited_pair("\n1", "1", "1")
+    let second = narrowed_run(lower, [ONE, TWO], [ONE], false, first.saved)
+    let _ = selection_run(lower, [ONE, TWO], false, second.saved)
+}
+
+fn three_tests(least: String) -> check.MemberInput {
+    selection_input(
+        "local/selections",
+        "", "fn some() -> u64 {\n    let mut t = 5u64\n    for i in 0u64 .. 9 { t = t * 3 % 1009 + 9 }\n    t\n}\n@test\nfn one() { assert(some() > 0) }\n@test\nfn two() { assert(some() > \(least)) }\n@test\nfn three() { assert(some() > 1) }\n",
+    )
+}
+
+// `two` leaves the module, not only the image. `three` takes its place there, with the same body.
+@test
+fn code_of_a_test_edited_while_it_was_not_selected_is_never_run() {
+    let other = "local/selections@1/laws/three"
+    let first = selection_run(three_tests("2"), [ONE, TWO], false, [])
+    let second = selection_run(three_tests("1"), [ONE, other], false, first.saved)
+    let _ = selection_run(three_tests("1"), [ONE, TWO], false, second.saved)
+}

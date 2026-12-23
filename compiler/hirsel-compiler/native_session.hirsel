@@ -132,6 +132,10 @@ pub type Inputs {
     proofs: Map[LoweringKey, SavedDiscovery],
     // What each static record was and where it was placed, for a session that shares members.
     literals: List[(Digest, u32)],
+    // Whether the next save keeps what earlier selections of a member's tests compiled.
+    carry: bool,
+    // The saved bodies of theirs that this image does not hold.
+    carried: Option[(List[Digest], Members)],
     // Functions whose code a cache or an earlier link supplied.
     served: List[u32],
     reused: u64
@@ -147,7 +151,9 @@ type Batch {
     marks: Marks,
     spans: Spans,
     helper_slots: Map[(u8, u32), u64],
-    helper_synced: u64
+    helper_synced: u64,
+    // Functions the image does not hold whose saved proof this source outdates.
+    outdated: List[Digest]
 }
 
 // Monotonic instants (`clock_ns`) at which a walk finished lowering and encoding its bodies. A
@@ -328,6 +334,8 @@ fn inputs(object: bool) -> Inputs {
         slots: map.new(),
         proofs: map.new(),
         literals: ir.empty_list(),
+        carry: false,
+        carried: None,
         served: ir.empty_list(),
         reused: 0,
     )
@@ -479,6 +487,8 @@ type CheckpointJob {
     slot: u64,
     fingerprint: Digest,
     callees: List[u32],
+    // The encoded body, when an earlier link compiled it and this one does not hold it.
+    row: Bytes,
 }
 
 fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
@@ -494,8 +504,23 @@ fn checkpoint_jobs(s: Session) -> List[CheckpointJob] {
         ir.map_insert(mut seen, digest, true)
         ir.push(
             mut jobs,
-            CheckpointJob(id: id, slot: slot + 1, fingerprint: digest, callees: ir.dup(cs)),
+            CheckpointJob(
+                id: id,
+                slot: slot + 1,
+                fingerprint: digest,
+                callees: ir.dup(cs),
+                row: [],
+            ),
         )
+    }
+    if let Some((digests, members)) = view s.inputs.carried {
+        for digest in digests {
+            if let Some(row) = member_row(members, digest) {
+                let own = ir.dup(row)
+                let job = CheckpointJob(id: 0, slot: 0, fingerprint: digest, callees: [], row: own)
+                ir.push(mut jobs, take job)
+            }
+        }
     }
     take jobs
 }
@@ -552,7 +577,7 @@ pub fn checkpoint(s: Session) -> Members {
         let start = list.len(page)
         append_digest(mut page, job.fingerprint)
         ir.put_word_le(mut page, 0u64)
-        if !encode_canonical_member(mut page, link.members[job.slot], job.id, job.callees) {
+        if !put_member_row(mut page, link.members, job) {
             ir.truncate(mut page, start)
             continue
         }
@@ -654,6 +679,7 @@ pub fn release_program(mut s: Session) {
     s.link = None
     s.inputs.slots = map.new()
     s.inputs.proofs = map.new()
+    s.inputs.carried = None
 }
 
 fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Definition {
@@ -1134,11 +1160,21 @@ fn publish(
     take batch: Batch,
     take members: List[member.Member],
 ) -> Result[(), String] {
-    let Batch(next: take next, shared: take shared, marks: marks, spans: timed, ..) = take batch
+    let Batch(
+        next: take next,
+        shared: take shared,
+        marks: marks,
+        spans: timed,
+        outdated: take outdated,
+        ..,
+    ) = take batch
     let mut spans = timed
     let mut at = clock_ns()
     let work = update_link(mut s, next, take members)?
     lap(mut at, mut spans.layout)
+    for id in outdated {
+        let _ = ir.map_remove(mut s.inputs.proofs, FnKey(id))
+    }
     let mut ready = take next
     // Move hits only once repair has succeeded. Until then the old link and
     // its ordered inputs must still be usable after a refusal.
@@ -1147,12 +1183,51 @@ fn publish(
         ready.rows[slot].body = replace(mut s.inputs.rows[old].body, ir.empty())
     }
     ready.reused += list.len(shared)
-    ready.prior = None
+    let prior = replace(mut ready.prior, None)
+    if let Some((_, take members)) = take prior && s.inputs.carry {
+        carry_code(mut ready, replace(mut s.inputs.proofs, map.new()), take members)
+    }
     s.inputs = take ready
     s.work = work
     s.marks = marks
     s.spans = spans
     Ok(())
+}
+
+// One saved row serves every selection of a member's tests, so the code this one had no use for
+// stays in it, unless passing the limit drops it all. The next build takes a proof on trust when
+// its function has not changed since this one, so `outdated_proofs` have to be gone.
+fn carry_code(mut ready: Inputs, old: Map[LoweringKey, SavedDiscovery], take members: Members) {
+    let mut held: Map[Digest, bool] = map.new()
+    for (_, (digest, _)) in ready.slots {
+        ir.map_insert(mut held, digest, true)
+    }
+    let mut size = 0u64
+    let mut keys: List[LoweringKey] = []
+    let mut digests: List[Digest] = []
+    for (key, saved) in old {
+        if map.contains(ready.proofs, key) {
+            continue
+        }
+        if !map.contains(held, saved.fingerprint) {
+            let Some(row) = member_row(members, saved.fingerprint) else {
+                continue
+            }
+            size += list.len(row)
+            if size > CARRIED_BYTES {
+                return
+            }
+            ir.map_insert(mut held, saved.fingerprint, true)
+            ir.push(mut digests, saved.fingerprint)
+        }
+        ir.push(mut keys, key)
+    }
+    for key in keys {
+        if let Some(saved) = map.get(old, key) {
+            ir.map_insert(mut ready.proofs, key, ir.dup(saved))
+        }
+    }
+    ready.carried = Some((take digests, take members))
 }
 
 // Distinct symbols keep their own checked members and replay keys. Only direct
@@ -1534,20 +1609,17 @@ pub fn no_lowering() -> Lowering {
     Lowering(names: [], placement: None, probes: lower.probes(), proofs: map.new())
 }
 
-pub fn resume_lowering(
-    mut s: Session,
-    c: check.Checked,
-    checkpoint: check.Checkpoint,
-    take saved: Lowering,
-) {
+pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
     if s.retain_ir || option.is_none(view s.inputs.prior) || check.configured_launch(c) {
         return
     }
-    if !check.lowering_eligible(c, checkpoint) {
+    if !check.lowering_eligible(c) {
         return
     }
-    let same_names = !list.is_empty(c.names) && saved.names == c.names
+    // Which tests an image holds decides its layout, and the names don't tell.
+    let same_names = !c.test_entry && saved.names == c.names
     s.names = ir.dup(c.names)
+    s.inputs.carry = c.test_entry
     install_lowering(mut s, same_names, take saved)
 }
 
@@ -1563,9 +1635,10 @@ pkg fn install_lowering(mut s: Session, keep_placement: bool, take saved: Loweri
     s.inputs.release_replay = true
 }
 
-pub fn take_lowering(mut s: Session) -> Lowering {
+/// What the next build of the program starts from. Only one that keeps its layout is `placed`.
+pub fn take_lowering(mut s: Session, placed: bool) -> Lowering {
     let mut placement: Option[(bool, layout.Link)] = None
-    if let Some(link) = checked_link(s) && list.len(link.image) <= 1048576 {
+    if let Some(link) = checked_link(s) && placed && list.len(link.image) <= 1048576 {
         placement = Some((s.inputs.object, ir.dup(link)))
     }
     Lowering(
@@ -1756,6 +1829,48 @@ fn replays(
         return false
     }
     release_key(m, c, i, p, base, s.inputs.proofs, mut lidx) == Some(saved.proof.body)
+}
+
+// The functions this image does not hold whose saved proof no longer fits the source. A test the
+// selection left out of the module is not among them: its return changes `body_rows_bound`, and
+// then the next build checks every proof.
+fn outdated_proofs(
+    s: Session,
+    held: Map[LoweringKey, SavedDiscovery],
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: lower.Program,
+    base: Option[Digest],
+    mut lidx: check.LoweringIndex,
+    mut marks: check.TypeMarks,
+) -> List[Digest] {
+    let mut out: List[Digest] = ir.empty_list()
+    if !s.inputs.carry || map.is_empty(s.inputs.proofs) {
+        return take out
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        let Some(id) = check.fn_canonical_id(lidx, i) else {
+            continue
+        }
+        if map.contains(held, FnKey(id)) {
+            continue
+        }
+        let Some(saved) = map.get(s.inputs.proofs, FnKey(id)) else {
+            continue
+        }
+        let proof = view saved.proof
+        let mut fits = release_key(m, c, i, p, base, s.inputs.proofs, mut lidx) == Some(proof.body)
+        if let Some(site) = view proof.site && fits && !check.body_placed(lidx, i) {
+            fits = match check.release_site(m, c, i, mut marks) {
+                Some(now) => now == site,
+                None => false,
+            }
+        }
+        if !fits {
+            ir.push(mut out, id)
+        }
+    }
+    take out
 }
 
 fn replay_discovery(
