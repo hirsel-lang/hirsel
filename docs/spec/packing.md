@@ -518,6 +518,13 @@ the calling function is refused with a `PACK-3` diagnostic at the export that
 names the offending function and the calls that reach it. Nothing of a refused
 guest runs.
 
+`I` and `O` may be any codec type, but the worker doesn't build every one yet. It
+builds `bool`, `char`, the integer and float types, `()` and `String`. A guest whose
+input or result is or contains anything else, such as `Bytes`, a tuple, `Option`,
+`Result`, `List`, `Inline`, `Map`, a record or a sum, is refused with a `PROG-6`
+diagnostic at the export. Code in the guest that the worker doesn't build, such as a
+list literal, gets that diagnostic at its own expression.
+
 The adapter decodes the input and runs the export on the executor that runs
 validation hooks, under `step_limit`, `byte_limit` and that executor's activation
 allowance. Steps are the entry's core instructions, terminators and byte work
@@ -531,7 +538,10 @@ is the canonical encoding of the result or one **canonical stop**:
 first, when the guest fails, its input does not decode, or it exceeds the activation
 allowance. A cause chain is text because its sites are the worker's, not the caller's. The
 steps the evaluation spent are charged to the caller's own step bound when the
-reply is delivered. A cached reply charges the same steps.
+reply is delivered. A cached reply charges the same steps. When a worker that may have
+run the guest is stopped by a process cap, stops outside its protocol, or reports no
+count or one above `step_limit`, the caller is charged the whole `step_limit` and gets a
+refusal. A request refused before its guest runs charges nothing.
 
 `step_limit` and `byte_limit` may not exceed the designation's
 [`host.compiler.evaluate_steps` and `host.compiler.evaluate_bytes`](hdata.md#pack-host-compiler-settings).

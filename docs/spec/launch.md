@@ -5391,8 +5391,9 @@ that ends a call or exits stops its workers.
 Each start of a program with a `Compiler` grant gets its own supervisor. It lives outside the
 program's process group and session and ends when the program closes the stream, or on
 `SIGINT` or `SIGTERM`. Either way it first stops its workers and removes their cgroup. It runs the
-installed `libexec/hirsel/hirsel-read-source` and `libexec/hirsel/hirsel-check-library`. The
-library checker also answers the App and dependency calls. Self-host staging puts both in every native
+installed `libexec/hirsel/hirsel-read-source`, `libexec/hirsel/hirsel-check-library` and
+`libexec/hirsel/hirsel-evaluate-guest`. The library checker also answers the App and dependency
+calls, and the last answers `compiler.evaluate`. Self-host staging puts them in every native
 Linux x86-64 kit and release prefixes carry them. Each must be a regular file of root or the
 launching user that nobody else can write. Without them every call that needs a worker answers
 `Unavailable`. The workers run in a cgroup of their own with the memory and pids controllers.

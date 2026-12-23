@@ -43,7 +43,7 @@ extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 
-enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE };
+enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE };
 enum { INPUT = 3, CPU, WALL, MEMORY, OUTPUT, BUSY, UNAVAILABLE, INTERNAL };
 enum { RAW, TOTAL, PACKAGES, HISTORY, CPU_SECONDS, MEMORY_BYTES, WALL_MS, OUTPUT_BYTES, DIAGNOSTICS, WORKERS, QUEUE };
 static const Word base[13] = {
@@ -101,7 +101,7 @@ static int worker(int argc, char **argv) {
         for (Word i = 0; i < size; ++i) if (kit[i] != toolchain_byte(i)) return 98;
     }
     full(0, head, sizeof head);
-    const char *want = head[0] == ARCHIVE ? "__read-source" : "__check-library";
+    const char *want = head[0] == ARCHIVE ? "__read-source" : head[0] == EVALUATE ? "__evaluate-guest" : "__check-library";
     if (argc != 2 || strcmp(argv[1], want) || head[12] != 77 || head[13] != 88) return 95;
     size_t n = head[14], cap = 1 << 21;
     unsigned char *seen = malloc(cap);
@@ -254,6 +254,9 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     give(ctx, call, &(Word){(1 << 20) + 4097}, 8);
     reply(ctx, call, INPUT, "", 0);
     free(source);
+    call = ok(begin(ctx, EVALUATE));
+    request(ctx, call, "echo", 4);
+    reply(ctx, call, 0, "echo", 4);
 
     static const char broken[] = "compiler worker stopped outside its protocol";
     check(ctx, "crash", INTERNAL, broken);
@@ -299,7 +302,7 @@ static uint8_t alone(Word ctx, Word cfg, Word out) {
     (void)cfg, (void)out;
     ++runs;
     static const struct { Word handle, operand; uint8_t mode; } wrong[] = {
-        {16, 0, 0}, {16, 0, 5}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
+        {16, 0, 0}, {16, 0, EVALUATE + 1}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
     };
     for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
         Outcome r = hirsel_core_host_io(ctx, 252, wrong[i].handle, wrong[i].operand, wrong[i].mode, 7);

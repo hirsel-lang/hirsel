@@ -1,12 +1,25 @@
 // Checks the compiler workers of the toolchain that runs this program: they read a source file,
 // accept a valid library and reject one that calls `dep.two`, which its dependency does not define.
 // They prepare an App whose archive then checks, and bind a dependency whose lock then holds.
+// They evaluate guests over `u64` and `String`, refuse one whose result type isn't built yet and
+// one whose export differs only inside its result type, and charge a guest's steps to the caller.
+// With the argument `stopped`, under settings whose `memory_bytes` is too small for the evaluate
+// worker, a call costs its whole step limit.
 // Contents and roots follow docs/spec/packages.md section 1. The facts digest is the one
 // core/core/tests/compiler.hirsel derives. Exec kills the detached worker supervisor, so run this
 // straight from a shell in a delegated control group.
 const LEAF: String = "69b7a10d247b86797d9ab69b080e6d22bbe9cdce188affd45010971c8e8dbe5d"
 
-pub fn main(c: Compiler, out: Stdout) -> Result[(), Exit] waits {
+pub fn main(argv: Args, c: Compiler, out: Stdout) -> Result[(), Exit] waits {
+    if args.len(argv) == 1 {
+        let answer = stopped(c)
+        stdout.write(out, "\(answer)\n") ?=> |_| Exit(status: 74)
+        return if answer == "charged" {
+            Ok(())
+        } else {
+            Error(Exit(status: 1))
+        }
+    }
     let leaf =
         b"\x07\x00\x06\x00\x17github.com/example/leaf\x01\x00\x00\x00\x09charge-v1\x80\x80\x80\x08\x80\x80\x80 \x80 \x80\x80\x80\x10\x00\x01\x0bleaf.hirsel\x01\x04leaf\x1apub fn one() -> u64 { 1 }\x0a\x00\x00"
     let source = match compiler.read_source(c, leaf, "leaf.hirsel", 64) {
@@ -27,13 +40,16 @@ pub fn main(c: Compiler, out: Stdout) -> Result[(), Exit] waits {
     )
     let app = prepared(c)
     let bound = locked(c, leaf)
-    stdout.write(out, "\(source)\(good)\n\(bad)\n\(app)\n\(bound)\n") ?=> |_| Exit(status: 74)
+    let guest = evaluated(c)
+    stdout.write(out, "\(source)\(good)\n\(bad)\n\(app)\n\(bound)\n\(guest)\n")
+        ?=> |_| Exit(status: 74)
     if source == "pub fn one() -> u64 { 1 }\n"
         && good == "facts 4a641f4ecfa8507816562dc4eaef9d74773edca66021cfb4d6cdf9fab84b7de1"
         && string.starts_with(bad, "rejected ")
         && string.contains(bad, "dep.two")
         && app == "app checks"
-        && bound == "locked \(LEAF)" {
+        && bound == "locked \(LEAF)"
+        && guest == "guest answers" {
         Ok(())
     } else {
         Error(Exit(status: 1))
@@ -143,4 +159,115 @@ fn locked(c: Compiler, leaf: Bytes) -> String waits {
         },
         Error(why) => dependency_refused(why),
     }
+}
+
+// The guest archive of the library `foo.bar/bot`, whose module `bot` each request replaces.
+fn archive() -> Bytes {
+    b"\x48\x49\x52\x53\x43\x4c\x4f\x53\x01\x06\xce\xb1\xe2\xc9\x18\x0d\xe4\xda\x7d\x7d\x43\x4e\x41\x6a\x56\x37\xac\x80\x80\xc8\x5a\x87\x94\x23\x3f\xbb\x36\x76\x96\xf3\x90\x77\x01\x06\xce\xb1\xe2\xc9\x18\x0d\xe4\xda\x7d\x7d\x43\x4e\x41\x6a\x56\x37\xac\x80\x80\xc8\x5a\x87\x94\x23\x3f\xbb\x36\x76\x96\xf3\x90\x77\x5e\x28\xb5\x2f\xfd\x20\x5b\xad\x02\x00\xb2\x45\x14\x17\x70\xdb\x01\xe0\x47\x64\x81\x72\xef\x8b\x83\xfe\xaf\xf5\x65\x24\xb5\xef\x4f\xaa\xb6\x2e\x53\xaa\xe1\x3a\x0b\xee\x03\x79\x1b\x2d\xab\x24\xd9\x84\xcd\xdd\xaa\x65\x8f\x43\x66\x33\x10\x35\xaa\x93\xd8\xc5\xcc\xe6\x22\xea\xf1\x7f\xbf\xff\x87\xff\xce\xb7\x50\x96\x94\xae\x89\x50\xd5\x38\x9b\x1b\x29\x31\xd3\x5d\x19\x1a\xa8\x10\x00"
+}
+
+fn bot(text: String) -> compiler.Guest {
+    compiler.Guest(
+        sources: [compiler.Source(path: "bot.hirsel", text: clone(text))],
+        module: "bot",
+        export: "tick",
+        source_limit: 4096,
+    )
+}
+
+fn unanswered(why: compiler.EvaluateError) -> String {
+    match why {
+        Diagnostics(report) => "\(report.rows[0u64].rule): \(report.rows[0u64].message)",
+        Refused(refusal) => refused(refusal),
+        Failed(causes) => "failed \(causes[0u64])",
+        Compute(_) => "guest out of steps",
+        Memory(_) => "guest out of memory",
+    }
+}
+
+fn evaluated(c: Compiler) -> String waits {
+    let k = match compiler.closure(c, archive()) {
+        Ok(take held) => take held,
+        Error(_) => return "no closure",
+    }
+    let word: compiler.ExportAbi[fn(u64) -> u64] = compiler.export_abi()
+    match std.guest.evaluate(
+        k,
+        bot("pub fn tick(n: u64) -> u64 { n + 1 }\n"),
+        word,
+        41,
+        100000,
+        1000000,
+    ) {
+        Ok(found) => if found != 42 {
+            return "guest answers otherwise"
+        },
+        Error(why) => return unanswered(why),
+    }
+    let text: compiler.ExportAbi[fn(String) -> String] = compiler.export_abi()
+    let greet = bot("pub fn tick(name: String) -> String { \"hello \\(name)\" }\n")
+    match std.guest.evaluate(k, greet, text, "bot", 100000, 1000000) {
+        Ok(found) => if found != "hello bot" {
+            return "guest says otherwise"
+        },
+        Error(why) => return unanswered(why),
+    }
+    let nested: compiler.ExportAbi[fn(u64) -> Option[List[u64]]] = compiler.export_abi()
+    let pair = bot("pub fn tick(n: u64) -> Option[List[u64]] { Some([n, n + 1]) }\n")
+    match std.guest.evaluate(k, pair, nested, 41, 100000, 1000000) {
+        Error(Diagnostics(report)) if report.rows[0u64].rule == "PROG-6" => {},
+        Error(why) => return unanswered(why),
+        Ok(_) => return "guest with a list result ran",
+    }
+    let narrow = bot("pub fn tick(n: u64) -> Option[List[u32]] { None }\n")
+    match std.guest.evaluate(k, narrow, nested, 41, 100000, 1000000) {
+        Error(Diagnostics(report)) if report.rows[0u64].rule == "PACK-14" => {},
+        Error(why) => return unanswered(why),
+        Ok(_) => return "guest with another result type ran",
+    }
+    // 100,000 turns take at least one step each, and the caller's own share is far smaller.
+    let spin = bot(
+        "pub fn tick(n: u64) -> u64 { let mut i: u64 = 0\n while i < n { i += 1 }\n i }\n",
+    )
+    let paid = bound steps 20000000 {
+        std.guest.evaluate(k, spin, word, 100000, 10000000, 1000000)
+    }
+    match paid {
+        Ok(Ok(100000)) => {},
+        Ok(Ok(_)) => return "guest counts otherwise",
+        Ok(Error(why)) => return unanswered(why),
+        Error(_) => return "guest cost its caller too much",
+    }
+    let short = bound steps 100000 {
+        std.guest.evaluate(k, spin, word, 100000, 10000000, 1000000)
+    }
+    if let Ok(_) = short {
+        return "guest ran for free"
+    }
+    "guest answers"
+}
+
+fn stopped(c: Compiler) -> String waits {
+    let k = match compiler.closure(c, archive()) {
+        Ok(take held) => take held,
+        Error(_) => return "no closure",
+    }
+    let word: compiler.ExportAbi[fn(u64) -> u64] = compiler.export_abi()
+    let same = bot("pub fn tick(n: u64) -> u64 { n }\n")
+    let paid = bound steps 20000000 {
+        std.guest.evaluate(k, same, word, 1, 10000000, 1000000)
+    }
+    match paid {
+        Ok(Error(Refused(Limit(Memory)))) => {},
+        Ok(Ok(_)) => return "worker was not stopped",
+        Ok(Error(why)) => return unanswered(why),
+        Error(_) => return "stopped guest cost too much",
+    }
+    let short = bound steps 9999999 {
+        std.guest.evaluate(k, same, word, 1, 10000000, 1000000)
+    }
+    if let Ok(_) = short {
+        return "stopped guest was free"
+    }
+    "charged"
 }
