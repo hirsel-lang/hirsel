@@ -156,16 +156,25 @@ Three files in `core/core` record the approvals. A build only reads them.
 | `protected.components` | One part, and the kernels that reach it. A reviewer reads this to see what changed. |
 | `protected.receivers` | One function or operation outside the kernels that receives a protected value, with the types it takes and returns and the runtime routines that it hands the value to. |
 
-`protected.receivers` starts with three shared lines. Each names its members one by one and
+`protected.receivers` starts with four shared lines. Each names its members one by one and
 gives the reason.
 
+- `every open type` names the opaque types of core that hold nothing protected. Every other
+  opaque type of core counts as protected, so a new one is refused until a line names what
+  may receive it.
 - `every receiver` names the storage routines that any receiver may use. The bytes of a
   protected value are overwritten before its storage is freed or reused, and the line says
   what overwrites them.
-- `every mover` names the routines that pass a designation on, count its holders or narrow
-  its uses. They read none of its bytes.
+- `every mover` names the routines that pass a designation on, count or release its holders
+  or narrow its uses. They read none of its bytes.
 - `every holder` names the operations that take a value of any type, or a designation of any
-  payload. They may use only the routines of the first two lines.
+  payload. They may use only the routines of the `every receiver` and `every mover` lines, and
+  they may take only handles.
+
+A protected value is a handle to a block of its own, so storage that grows moves the handle
+and never the bytes. The exception is a type that holds its protected bits in place, such as
+`Mask` of `core.ct`. A line marks it `inline`, and no shared line covers it: storing one in a
+list is refused.
 
 Every other receiver needs its own line. No module is exempt. A function with a body needs
 no line for holding, passing, sharing or narrowing a value, because each step in the body is
@@ -176,7 +185,8 @@ An operation that the compiler or its runtime supplies is trusted by its name an
 even where the source shows a body for it. `core.ct.opaque_word` and
 `core.ct.require_shape` are examples. **A change to what such an operation does changes no
 line in these files.** The laws below cover its behaviour instead. An operation that no
-line names is refused.
+line names is refused. A routine with numbered operations is approved for each number; a
+number that is computed as the program runs is refused.
 
 A native build refuses a kernel whose approval is missing or differs, and a receiver without
 an approved line. The refusal names it, says what differs and prints the lines that a
