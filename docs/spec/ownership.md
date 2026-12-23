@@ -378,7 +378,8 @@ Some views have an explicit extent.
   an operand of `&&` or `||`, to the end of that condition or operand; in a match arm's
   expression, to the end of the arm unless the arm's value reaches it; in a block's tail, to the block's exit unless the block's
   value reaches it ([LANG-6](language.md#lang-6-evaluation-order));
-- a parameter view: for the call.
+- a parameter view: for the call;
+- a scoped value given to a `take` parameter: through the later arguments and the call.
 
 What `?` or `?=>` takes out of a value keeps the anchors of that value, so a block that ends in
 `rows(xs)?` gives a value that reads `xs`, and `xs` may not be a local of that block.
