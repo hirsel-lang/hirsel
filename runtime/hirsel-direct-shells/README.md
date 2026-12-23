@@ -1700,7 +1700,11 @@ including zero. The existing `hirsel_core_provide_exec` charges a saturating
 `n + 672`. Success returns a virtual Exec in `value` and its port in `written`.
 Capacity returns zero in `value` and the available bytes in `written`.
 The kind 7 port models a child entirely in the run. Spawn words 6 through 8
-select stdin, stdout and stderr (0 for Discard, 1 for Piped). Started reserves
+select stdin, stdout and stderr (0 for Discard, 1 for Piped). A terminal puts 2
+in word 6 and its columns and rows in words 7 and 8, and its Started issues an
+input and an output id but no error id. Every 16-bit size is accepted, as the
+host's helper accepts it. The shell passes a terminal only to a provider. Host
+Exec refuses it. Started reserves
 32 bytes per issued id in one operation, including the eventual Released
 notice. The caller pays 8 bytes per handle. A served reply can issue only
 logical ids. The port cannot supply a native descriptor.
@@ -1711,6 +1715,22 @@ with `hirsel_core_media_drop`. A deadline or cancellation withdraws an
 outstanding wait without releasing custody. An observed status is cached
 while the Proc retains the right to signal the group. Proc release asks the
 supervisor to kill the group and reap its leader.
+
+### Exec narrowing
+
+`hirsel_core_exec_narrow_io` marks support for `hirsel_core_host_io(ctx, 75,
+exec, rule, 0, site)`. The rule is a tag and two words: Programs (0) with its
+names, Form (1) with the program and the token list, EnvKeys (2) and Dirs (3)
+with the program and its names, NoTerminal (4) with the program. Success
+returns the narrowed Exec in `value`, and an invalid rule returns error 1.
+
+The result is one record on the run's list of narrowed grants. It holds the
+whole logical grant after every rule so far, so one check covers the chain.
+`hirsel_core_exec_spawn` finds it by searching that list and checks it before it
+allocates, admits a handle or calls the provider. The provider still applies its
+own rules and owns the process and its pipes. The caller's limit pays
+[EXEC-2](../../docs/spec/exec.md#exec-2-launch-profiles-and-narrowing)'s logical
+size until the run ends, as for a narrowed Net.
 
 ### Host Exec binding
 

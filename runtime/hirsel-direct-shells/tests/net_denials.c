@@ -11,6 +11,11 @@ extern Outcome hirsel_core_host_udp_send(Word, Word, Buffer *, Buffer *, uint8_t
 extern Outcome hirsel_core_net_narrow_begin(Word, Word, Word);
 extern Outcome hirsel_core_net_narrow_end(Word, Word, Word);
 
+typedef struct { Outcome outcome; Word input, output, err; } Process;
+extern Outcome hirsel_core_provide_exec(Word, Word, Word);
+extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
+                                     uint8_t, uint16_t, uint16_t, Word);
+
 static const Word own = 0xc01fc401, loopback = 0x7f000001;
 static unsigned snapshots;
 static struct ifaddrs local;
@@ -114,6 +119,27 @@ static uint8_t server(Word ctx, Word *result, Word *port) {
     return 0;
 }
 
+// Both kinds of narrowed grant are on one list, and neither may be read as the other.
+static void crossed(Word ctx, Word net) {
+    Buffer sh = {"sh", 2, 2}, none = {0};
+    Word programs[3] = {0, (Word)&sh}, rule[15] = {[12]=7000, [13]=7000, [14]=1};
+    Buffer rules = {rule, 1, 1};
+    Word exec = ok(hirsel_core_host_io(ctx, 75, ok(hirsel_core_provide_exec(ctx, 0, 0)), programs, 0, 0));
+    assert(ok(hirsel_core_host_io(ctx, 75, exec, programs, 0, 0)));
+    denied(hirsel_core_host_io(ctx, 24, exec, &rules, 0, 0));
+    connect_denied(ctx, exec, own, 7000);
+    // A connect with options reads every layer's option limits before its address rules.
+    Word tuned[14] = {0, 0, loopback, 7000, 0, 1};
+    denied(hirsel_core_host_io(ctx, 246, exec, tuned, 7, 0));
+    Address a = hirsel_core_host_listen(ctx, exec, 0, 0, loopback, 7000, 4, 0);
+    assert(!a.status && a.error == 1);
+    Word opts[4] = {4UL | (1536UL << 32)};
+    a = hirsel_core_host_udp_bind(ctx, exec, 0, 0, loopback, 7000, opts, 0);
+    assert(!a.status && a.error == 1);
+    denied(hirsel_core_host_io(ctx, 75, net, programs, 0, 0));
+    denied(hirsel_core_exec_spawn(ctx, net, &sh, &none, &none, &none, &none, 0, 0, 0, 0).outcome);
+}
+
 static uint8_t run(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     live(ctx);
@@ -134,6 +160,8 @@ static uint8_t run(Word ctx, Word cfg, Word out) {
     check(ctx, n, (Word[9]){1,1,1,1,0,0,0,own,7001});
     check(ctx, ok(hirsel_core_provide_net(ctx, 0, 0)), (Word[9]){0});
     check(ctx, 2, (Word[9]){2,1,4,1,3,0,0,0xc0000207,443});
+    crossed(ctx, n);
+    crossed(ctx, narrow(ctx, 2));
     return 0;
 }
 

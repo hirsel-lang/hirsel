@@ -1,0 +1,723 @@
+// A narrowed Exec holds its whole logical grant (EXEC-2), already intersected
+// with every grant above it, so one reading answers for the chain. It shares the
+// run's list of narrowed grants with Net.
+// Header: next allocation, charge, root designation, 0x65786563
+// (a Net has its parent layer there), remainder, size.
+// Each profile is its name, a flag byte, then unless denied its forms, a count of
+// fixed keys, its caller keys, its labels and a terminal byte. Counts and lengths
+// are u32. A list that a flag calls universal is absent. The host's policy spells
+// the same profile with paths and fixed values, and without flags.
+
+// No fixed keys and a terminal: what follows a profile's universal parts.
+const exec_universal: Inline[u64, 1] = [0x100000000]
+
+struct GrantReader { pos: u64, end: u64, zero: u64, bad: u64 }
+
+// Without room the writer only measures.
+struct GrantWriter { data: u64, room: u64, size: u64, cost: u64 }
+
+struct ExecProfile { name: u64, length: u64, flags: u64, host: u64 }
+
+@private_kernel
+fn grant_take(r: u64, n: u64) -> u64 noalloc {
+    let row = rt.borrow_mut(GrantReader, r)
+    let p = row.pos
+    if row.bad != 0 || p > row.end || n > row.end - p {
+        row.bad = 1
+        r + rt.offset_of(GrantReader, zero)
+    } else {
+        row.pos = p + n
+        p
+    }
+}
+
+@private_kernel
+fn grant_count(r: u64) -> u64 noalloc {
+    rt.load32(grant_take(r, 4))
+}
+
+// A {pointer, length} row for the next text.
+@private_kernel
+fn grant_text(r: u64, text: u64) noalloc {
+    let n = grant_count(r)
+    rt.store64(text, grant_take(r, n))
+    rt.store64(
+        text + 8,
+        if rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+            n
+        } else {
+            0
+        },
+    )
+}
+
+@private_kernel
+fn grant_put(w: u64, src: u64, n: u64) noalloc {
+    let row = rt.borrow_mut(GrantWriter, w)
+    if row.size + n <= row.room {
+        rt.copy(row.data + row.size, src, n)
+    }
+    row.size = row.size + n
+}
+
+@private_kernel
+fn grant_word(w: u64, value: u64, n: u64, cost: u64) noalloc {
+    let row = rt.borrow_mut(GrantWriter, w)
+    let word = rt.stack_alloc(8, 8)
+    rt.store64(word, value)
+    grant_put(w, word, n)
+    row.cost = row.cost + cost
+}
+
+@private_kernel
+fn grant_name(w: u64, text: u64) noalloc {
+    let n = rt.load64(text + 8)
+    grant_word(w, n, 4, 8 + n)
+    grant_put(w, rt.load64(text), n)
+}
+
+// Fill in the count that precedes a list once its length is known.
+@private_kernel
+fn grant_patch(w: u64, at: u64, count: u64) noalloc {
+    let row = rt.borrow(GrantWriter, w)
+    if at + 4 <= row.room {
+        rt.store32(row.data + at, count)
+    }
+}
+
+@private_kernel
+fn same_view(a: u64, b: u64) -> bool noalloc {
+    let n = rt.load64(a + 8)
+    let mut i = 0
+    if n == rt.load64(b + 8) {
+        while i < n && rt.load8(rt.load64(a) + i) == rt.load8(rt.load64(b) + i) {
+            i = i + 1
+        }
+        i == n
+    } else {
+        false
+    }
+}
+
+// The next name of a comma-separated list. An empty list holds none.
+@private_kernel
+fn next_name(names: u64, at: u64, text: u64) -> u64 noalloc {
+    let p = rt.load64(names)
+    let n = rt.load64(names + 8)
+    if n == 0 || at > n {
+        0
+    } else {
+        let mut end = at
+        while end < n && rt.load8(p + end) != 44 {
+            end = end + 1
+        }
+        rt.store64(text, p + at)
+        rt.store64(text + 8, end - at)
+        end + 1
+    }
+}
+
+@private_kernel
+fn listed_name(names: u64, name: u64, limit: u64) -> bool noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let mut at = next_name(names, 0, text)
+    let mut found = false
+    while !found && at != 0 && rt.load64(text) != limit {
+        found = same_view(text, name)
+        at = next_name(names, at, text)
+    }
+    found
+}
+
+@private_kernel
+fn valid_names(names: u64) -> bool noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let mut ok = rt.load64(names + 8) <= 0xffffffff
+        && no_nul(rt.load64(names), rt.load64(names + 8))
+    let mut at = next_name(names, 0, text)
+    while ok && at != 0 {
+        ok = rt.load64(text + 8) != 0 && !listed_name(names, text, rt.load64(text))
+        at = next_name(names, at, text)
+    }
+    ok
+}
+
+// ExecRule is a tag and two payload words: Programs 0 (names), Form 1 (program,
+// form), EnvKeys 2 and Dirs 3 (program, names), NoTerminal 4 (program).
+@private_kernel
+fn valid_exec_rule(rule: u64) -> bool noalloc {
+    let tag = rt.load64(rule)
+    let first = rt.load64(rule + 8)
+    let second = rt.load64(rule + 16)
+    let mut ok = tag <= 4 && valid_names(first)
+    if ok && tag != 0 {
+        let text = rt.stack_alloc(16, 8)
+        ok = next_name(first, 0, text) > rt.load64(first + 8)
+    }
+    if ok && (tag == 2 || tag == 3) {
+        ok = valid_names(second)
+    } else if ok && tag == 1 {
+        let n = rt.load64(second + 8)
+        let mut i = 0
+        ok = n <= 0xffffffff
+        while ok && i < n {
+            let token = rt.load64(second) + 16 * i
+            let kind = rt.load64(token)
+            if kind == 0 {
+                let literal = rt.load64(token + 8)
+                ok = rt.load64(literal + 8) <= 0xffffffff
+                    && no_nul(rt.load64(literal), rt.load64(literal + 8))
+            } else {
+                ok = kind == 1 || (kind == 2 && i + 1 == n)
+            }
+            i = i + 1
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn grant_token(w: u64, kind: u64, literal: u64) noalloc {
+    grant_word(w, kind, 1, 8)
+    if kind == 0 {
+        let row = rt.borrow_mut(GrantWriter, w)
+        grant_name(w, literal)
+        row.cost = row.cost - 8
+    }
+}
+
+// Copy the next form, intersected with the rule's when there is one. An empty
+// intersection writes nothing.
+@private_kernel
+fn narrow_form(r: u64, w: u64, form: u64) -> u64 noalloc {
+    let row = rt.borrow_mut(GrantReader, r)
+    let out = rt.borrow_mut(GrantWriter, w)
+    let size = out.size
+    let cost = out.cost
+    let text = rt.stack_alloc(16, 8)
+    let mut x = grant_count(r)
+    let start = row.pos
+    let mut i = 0
+    let mut open = false
+    while i < x && row.bad == 0 {
+        let kind = rt.load8(grant_take(r, 1))
+        if kind == 0 {
+            grant_text(r, text)
+        }
+        open = kind == 2
+        i = i + 1
+    }
+    let end = row.pos
+    if open {
+        x = x - 1
+    }
+    let mut y = x
+    let mut rest = open
+    if form != 0 {
+        y = rt.load64(form + 8)
+        rest = y != 0 && rt.load64(rt.load64(form) + 16 * y - 16) == 2
+        if rest {
+            y = y - 1
+        }
+    }
+    let mut ok = row.bad == 0 && (x >= y || open) && (y >= x || rest)
+    let n = if x > y {
+        x
+    } else {
+        y
+    }
+    let both = open && rest
+    if ok {
+        row.pos = start
+        grant_word(w, n + rt.u64(both), 4, 8)
+        i = 0
+        while ok && i < n {
+            let mut kind = 1
+            if i < x {
+                kind = rt.load8(grant_take(r, 1))
+                if kind == 0 {
+                    grant_text(r, text)
+                }
+            }
+            if form != 0 && i < y {
+                let token = rt.load64(form) + 16 * i
+                if rt.load64(token) == 0 {
+                    let literal = rt.load64(token + 8)
+                    ok = kind != 0 || same_view(text, literal)
+                    kind = 0
+                    rt.store64(text, rt.load64(literal))
+                    rt.store64(text + 8, rt.load64(literal + 8))
+                }
+            }
+            grant_token(w, kind, text)
+            i = i + 1
+        }
+        if both {
+            grant_token(w, 2, 0)
+        }
+    }
+    row.pos = end
+    if ok {
+        1
+    } else {
+        out.size = size
+        out.cost = cost
+        0
+    }
+}
+
+// Copy a list of names, keeping only those in `only` when it is given. The host
+// pairs each label with a path.
+@private_kernel
+fn narrow_names(r: u64, w: u64, universal: bool, only: u64, pairs: bool) -> u64 noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let skip = rt.stack_alloc(16, 8)
+    let mut kept = 0
+    let mut at = 0
+    if universal && only == 0 {
+        grant_word(w, 0, 0, 8)
+        kept = 1
+    } else {
+        at = rt.borrow(GrantWriter, w).size
+        grant_word(w, 0, 4, 0)
+        if universal {
+            let mut next = next_name(only, 0, text)
+            while next != 0 {
+                grant_name(w, text)
+                kept = kept + 1
+                next = next_name(only, next, text)
+            }
+        } else {
+            let count = grant_count(r)
+            let mut i = 0
+            while i < count && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+                grant_text(r, text)
+                if pairs {
+                    grant_text(r, skip)
+                }
+                if only == 0 || listed_name(only, text, 0) {
+                    grant_name(w, text)
+                    kept = kept + 1
+                }
+                i = i + 1
+            }
+        }
+        grant_patch(w, at, kept)
+    }
+    kept
+}
+
+// Copy one profile through the rule. A profile without a form or a label is
+// dropped, and the remainder must then deny its name.
+@private_kernel
+fn narrow_profile(r: u64, w: u64, profile: u64, rule: u64, remainder: bool) noalloc {
+    let p = rt.borrow(ExecProfile, profile)
+    let out = rt.borrow_mut(GrantWriter, w)
+    let tag = rt.load64(rule)
+    let named = tag != 0 && same_view(rt.load64(rule + 8), profile)
+    let mut kept = tag != 0 || listed_name(rt.load64(rule + 8), profile, 0)
+    let size = out.size
+    let cost = out.cost
+    let host = p.host != 0
+    if (p.flags & 1) == 0 {
+        let second = rt.load64(rule + 16)
+        let form = named && tag == 1
+        let keys = if named && tag == 2 {
+            second
+        } else {
+            0
+        }
+        let dirs = if named && tag == 3 {
+            second
+        } else {
+            0
+        }
+        let mut flags = p.flags
+        if form {
+            flags = flags & 12
+        } else if keys != 0 {
+            flags = flags & 10
+        } else if dirs != 0 {
+            flags = flags & 6
+        }
+        grant_name(w, profile)
+        grant_word(w, flags, 1, 0)
+        let mut forms = 1
+        if (flags & 2) != 0 {
+            grant_word(w, 0, 0, 8)
+        } else if (p.flags & 2) != 0 {
+            // Every argument list, as the one form [Rest].
+            let rest = [0x200000001u64]
+            let all = [rt.ptr(rest), rt.ptr(rest) + 5, 0u64, 0u64]
+            grant_word(w, 1, 4, 0)
+            forms = narrow_form(rt.ptr(all), w, second)
+        } else {
+            let at = out.size
+            grant_word(w, 0, 4, 0)
+            let count = grant_count(r)
+            let mut i = 0
+            forms = 0
+            while i < count && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+                forms = forms
+                    + narrow_form(
+                        r,
+                        w,
+                        if form {
+                            second
+                        } else {
+                            0
+                        },
+                    )
+                i = i + 1
+            }
+            grant_patch(w, at, forms)
+        }
+        let fixed = grant_count(r)
+        if host {
+            let skip = rt.stack_alloc(16, 8)
+            let mut i = 0
+            while i < 2 * fixed && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+                grant_text(r, skip)
+                i = i + 1
+            }
+        }
+        grant_word(w, fixed, 4, 8 * fixed)
+        let caller = narrow_names(r, w, (p.flags & 4) != 0, keys, false)
+        let labels = narrow_names(r, w, (p.flags & 8) != 0, dirs, host)
+        let terminal = rt.load8(grant_take(r, 1))
+        grant_word(
+            w,
+            if named && tag == 4 {
+                0
+            } else {
+                terminal
+            },
+            1,
+            0,
+        )
+        kept = kept && forms != 0 && labels != 0
+    } else {
+        kept = false
+    }
+    if !kept {
+        out.size = size
+        out.cost = cost
+        if remainder {
+            grant_name(w, profile)
+            grant_word(w, 1, 1, 0)
+        }
+    }
+}
+
+// Read a profile's name, and past the parts of a host profile that no narrowing
+// shows.
+@private_kernel
+fn next_profile(r: u64, profile: u64) noalloc {
+    let p = rt.borrow_mut(ExecProfile, profile)
+    grant_text(r, profile)
+    if p.host != 0 {
+        let skip = rt.stack_alloc(16, 8)
+        grant_text(r, skip)
+        grant_text(r, skip)
+    } else {
+        p.flags = rt.load8(grant_take(r, 1))
+    }
+}
+
+@private_kernel
+fn exec_layer(ctx: u64, handle: u64) -> u64 noalloc {
+    let p = grant_layer(ctx, handle)
+    if p != 0 && rt.load64(p + 24) == 0x65786563 {
+        p
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn exec_root(ctx: u64, handle: u64) -> u64 noalloc {
+    let p = exec_layer(ctx, handle)
+    if p == 0 {
+        handle
+    } else {
+        rt.load64(p + 16)
+    }
+}
+
+// The reader starts at the parent's first profile. Returns the count of profiles,
+// or all ones when they run to the end of the text.
+@private_kernel
+fn read_parent(ctx: u64, handle: u64, layer: u64, r: u64) -> u64 noalloc {
+    let row = rt.borrow_mut(GrantReader, r)
+    rt.zero(r, bytes[GrantReader])
+    let mut count = 0 - 1
+    if layer != 0 {
+        row.pos = layer + 48
+        row.end = layer + 48 + rt.load64(layer + 40)
+    } else if handle == 14 {
+        let binding = rt.load64(rt.load64(config_of(ctx) + 48) + 176)
+        if binding != 0 && rt.load64(binding + 16) != 0 {
+            let base = rt.load64(binding + 16)
+            row.pos = base
+            row.end = base + rt.load64(binding + 24)
+            let relative = rt.load64(base) == 0x6c6c6174736e6900
+            let tail = rt.load64(base + 8) & 0xffffffffffffff
+            let marker = grant_take(
+                r,
+                if relative && tail == 0x3a6465626d652d {
+                    15
+                } else if relative {
+                    9
+                } else if (rt.load64(base) & 0xffffffffffffff) == 0x3a6465626d6500 {
+                    7
+                } else {
+                    1
+                },
+            )
+            let pin = grant_take(r, 32)
+            let text = rt.stack_alloc(16, 8)
+            grant_text(r, text)
+            let domain = grant_take(r, 21)
+            count = grant_count(r)
+        } else {
+            row.bad = 1
+        }
+    }
+    count
+}
+
+@private_kernel
+fn skip_texts(r: u64) noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let mut left = grant_count(r)
+    while left != 0 && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+        grant_text(r, text)
+        left = left - 1
+    }
+}
+
+// Read one form. True when it admits the argument list, whose rows are 24 bytes.
+@private_kernel
+fn admits_args(r: u64, args: u64) -> bool noalloc {
+    let bad = r + rt.offset_of(GrantReader, bad)
+    let given = rt.load64(args + 8)
+    let count = grant_count(r)
+    let text = rt.stack_alloc(16, 8)
+    let mut ok = true
+    let mut open = false
+    let mut i = 0
+    while i < count && rt.load64(bad) == 0 {
+        let kind = rt.load8(grant_take(r, 1))
+        if kind == 2 {
+            open = true
+        } else {
+            ok = ok && i < given
+        }
+        if kind == 0 {
+            grant_text(r, text)
+            ok = ok && same_view(text, rt.load64(args) + 24 * i)
+        }
+        i = i + 1
+    }
+    ok && (open || count == given)
+}
+
+// Read one stored profile. True when it admits the launch: its arguments match a
+// form, each environment key is one the caller may set, and its label is listed.
+@private_kernel
+fn admits_launch(r: u64, flags: u64, fields: u64, terminal: bool) -> bool noalloc {
+    let bad = r + rt.offset_of(GrantReader, bad)
+    let mut ok = (flags & 1) == 0
+    if ok {
+        if (flags & 2) == 0 {
+            let mut left = grant_count(r)
+            let mut any = false
+            while left != 0 && rt.load64(bad) == 0 {
+                any = admits_args(r, rt.load64(fields + 8)) || any
+                left = left - 1
+            }
+            ok = any
+        }
+        let fixed = grant_count(r)
+        if (flags & 4) == 0 {
+            let env = rt.load64(fields + 16)
+            let keys = rt.load64(r + rt.offset_of(GrantReader, pos))
+            let mut i = 0
+            while ok && i < rt.load64(env + 8) {
+                rt.store64(r + rt.offset_of(GrantReader, pos), keys)
+                ok = holds_text(r, rt.load64(env) + 48 * i)
+                i = i + 1
+            }
+            rt.store64(r + rt.offset_of(GrantReader, pos), keys)
+            skip_texts(r)
+        }
+        if (flags & 8) == 0 {
+            ok = holds_text(r, rt.load64(fields + 24)) && ok
+        }
+        ok = (rt.load8(grant_take(r, 1)) != 0 || !terminal) && ok
+    }
+    ok && rt.load64(bad) == 0
+}
+
+@private_kernel
+fn holds_text(r: u64, name: u64) -> bool noalloc {
+    let text = rt.stack_alloc(16, 8)
+    let mut left = grant_count(r)
+    let mut found = false
+    while left != 0 && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+        grant_text(r, text)
+        found = same_view(text, name) || found
+        left = left - 1
+    }
+    found
+}
+
+@private_kernel
+fn skip_profile(r: u64, flags: u64) noalloc {
+    if (flags & 1) == 0 {
+        if (flags & 2) == 0 {
+            let none = [0u64, 0u64]
+            let mut left = grant_count(r)
+            while left != 0 && rt.load64(r + rt.offset_of(GrantReader, bad)) == 0 {
+                let matched = admits_args(r, rt.ptr(none))
+                left = left - 1
+            }
+        }
+        let fixed = grant_count(r)
+        if (flags & 4) == 0 {
+            skip_texts(r)
+        }
+        if (flags & 8) == 0 {
+            skip_texts(r)
+        }
+        let terminal = grant_take(r, 1)
+    }
+}
+
+// Whether a narrowed grant admits a launch. The provider under it still applies
+// its own rules.
+@private_kernel
+fn exec_admits(ctx: u64, layer: u64, fields: u64, terminal: bool) -> bool noalloc {
+    let r = rt.stack_alloc(bytes[GrantReader], 8)
+    let row = rt.borrow(GrantReader, r)
+    let profile = rt.stack_alloc(bytes[ExecProfile], 8)
+    rt.zero(profile, bytes[ExecProfile])
+    let p = rt.borrow(ExecProfile, profile)
+    let all = read_parent(ctx, layer, layer, r)
+    let mut found = false
+    let mut ok = rt.load64(layer + 32) != 0
+    while !found && row.pos < row.end && row.bad == 0 {
+        next_profile(r, profile)
+        found = same_view(profile, rt.load64(fields))
+        if found {
+            ok = admits_launch(r, p.flags, fields, terminal)
+        } else {
+            skip_profile(r, p.flags)
+        }
+    }
+    ok && row.bad == 0
+}
+
+@private_kernel
+fn narrow_grant(ctx: u64, handle: u64, layer: u64, rule: u64, w: u64) -> bool noalloc {
+    let r = rt.stack_alloc(bytes[GrantReader], 8)
+    let row = rt.borrow(GrantReader, r)
+    let profile = rt.stack_alloc(bytes[ExecProfile], 8)
+    rt.zero(profile, bytes[ExecProfile])
+    let p = rt.borrow_mut(ExecProfile, profile)
+    p.host = rt.u64(layer == 0 && handle == 14)
+    let remainder = if layer == 0 {
+        handle != 14
+    } else {
+        rt.load64(layer + 32) != 0
+    }
+    let names = rt.load64(rule + 8)
+    let every = rt.load64(rule) == 0
+    let mut left = read_parent(ctx, handle, layer, r)
+    while left != 0 && row.pos < row.end && row.bad == 0 {
+        next_profile(r, profile)
+        narrow_profile(r, w, profile, rule, remainder && !every)
+        left = left - 1
+    }
+    let ok = row.bad == 0
+    if remainder {
+        // The rule's names that so far only the remainder answered for.
+        let text = rt.stack_alloc(16, 8)
+        let mut at = next_name(names, 0, profile)
+        while at != 0 {
+            rt.store64(text, p.name)
+            rt.store64(text + 8, p.length)
+            let mut seen = false
+            left = read_parent(ctx, handle, layer, r)
+            while !seen && layer != 0 && row.pos < row.end && row.bad == 0 {
+                next_profile(r, profile)
+                seen = same_view(profile, text)
+                skip_profile(r, p.flags)
+            }
+            if !seen {
+                p.name = rt.load64(text)
+                p.length = rt.load64(text + 8)
+                p.flags = 14
+                let all = [
+                    rt.global(exec_universal),
+                    rt.global(exec_universal) + 5,
+                    0u64,
+                    0u64,
+                ]
+                narrow_profile(rt.ptr(all), w, profile, rule, !every)
+            }
+            at = next_name(names, at, profile)
+        }
+    }
+    ok
+}
+
+@private_kernel
+fn narrow_exec(ctx: u64, handle: u64, rule: u64, site: u64) -> Outcome noalloc {
+    let layer = exec_layer(ctx, handle)
+    let root = exec_root(ctx, handle)
+    let live = if root == 14 {
+        granted(ctx, 14)
+    } else {
+        names_port(ctx, root, 7)
+    }
+    let w = rt.stack_alloc(bytes[GrantWriter], 8)
+    rt.zero(w, bytes[GrantWriter])
+    let row = rt.borrow_mut(GrantWriter, w)
+    if !live || !valid_exec_rule(rule) || !narrow_grant(ctx, handle, layer, rule, w) {
+        denied()
+    } else {
+        let open = if layer == 0 {
+            root != 14
+        } else {
+            rt.load64(layer + 32) != 0
+        }
+        let remainder = open && rt.load64(rule) != 0
+        let charge = (32 + row.cost + 8 * rt.u64(remainder) + 7) & 0xfffffffffffffff8
+        let size = 48 + row.size
+        let a = c.hirsel_core_alloc(ctx, 0, size, 8, charge, false, 0u8)
+        let p = a.ptr
+        if p == 0 {
+            c_void.hirsel_core_raise_capacity(ctx, site, a.requested, a.available)
+            cancelled()
+        } else {
+            rt.store64(p + 8, charge)
+            rt.store64(p + 16, root)
+            rt.store64(p + 24, 0x65786563)
+            rt.store64(p + 32, rt.u64(remainder))
+            rt.store64(p + 40, row.size)
+            row.data = p + 48
+            row.room = row.size
+            row.size = 0
+            let written = narrow_grant(ctx, handle, layer, rule, w)
+            register_scope(ctx, p)
+            result(p, 0, 0)
+        }
+    }
+}
+
+// Marks a shell whose op 75 narrows an Exec.
+@private_kernel
+pub fn hirsel_core_exec_narrow_io(ctx: u64, handle: u64, rule: u64, site: u64) -> Outcome noalloc {
+    narrow_exec(ctx, handle, rule, site)
+}
