@@ -190,6 +190,14 @@ static Word rejoin(Word ctx, Word s) {
     return ok(hirsel_core_net_join(ctx, ok(halves), halves.written, 0));
 }
 
+// NET-7 check 2: a TLS stream's halves come back unchanged. The callers go on to use them.
+static Outcome stay_split(Word ctx, Word s) {
+    Outcome halves = hirsel_core_net_split(ctx, s, 0);
+    Outcome r = hirsel_core_net_join(ctx, ok(halves), halves.written, 0);
+    assert(r.error == 1 && r.value == halves.value && r.written == halves.written);
+    return halves;
+}
+
 static Word receipt(Word profile, Word auth) {
     Word group = profile == 0x101 ? 0x11ec : profile == 0x102 ? 0x202 : 29;
     return profile ? 0x304 | group << 16 | (Word)0x1302 << 32 | auth << 48 : 0;
@@ -290,7 +298,7 @@ static uint8_t serve(Word ctx, Word *result, Word *arg) {
         return 0;
     }
     assert(ok(r) == a.value && r.written == 1 && req[8] == receipt(profile(scenario), 3));
-    Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+    Outcome halves = stay_split(ctx, r.value);
     named(ctx, halves.written, ""); // The SNI above proves nothing about the client.
     receive(ctx, ok(halves), "ping");
     receive(ctx, halves.value, "20:14:a b|a+b|YSBiXAo=\\\\\\n");
@@ -378,7 +386,7 @@ static void client(Word ctx, uint16_t port, Word group) {
            (scenario == ED25519 ? UINT64_C(0xb7ad36d7547bea23) : UINT64_C(0x8b3111cfc81c633c)));
     if (scenario >= PRESENT) assert(((req[9] >> 16) & 0xffff) == group);
     else assert(req[9] == receipt(profile(scenario), 2));
-    Outcome halves = hirsel_core_net_split(ctx, r.value, 0);
+    Outcome halves = stay_split(ctx, r.value);
     named(ctx, halves.written, "alpha.test");
     send_text(ctx, halves.written, "ping");
     if (scenario < PRESENT) send_secret(ctx, halves.written);
