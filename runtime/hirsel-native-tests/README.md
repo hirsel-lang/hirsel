@@ -52,7 +52,8 @@ Choose a mode from the table. Use the installed development CLI for
 `programs` and `recipes`.
 
 ```sh
-"$d/launch" "$d/driver" "$d" archives "$H"
+"$d/launch" "$d/driver" "$d" archives x86_64
+"$d/launch" "$d/driver" "$d" archives aarch64
 "$d/launch" "$d/driver" "$d" programs "$CLI"
 ```
 
@@ -60,7 +61,7 @@ Choose a mode from the table. Use the installed development CLI for
 | --- | --- |
 | [symbols](inventory.hirsel) | Check the [kernel ABI](../hirsel-rt-kernel/symbols.tsv) against live declarations and Linux x86-64 exports. Read the [import registry](../../compiler/hirsel-packed-place/rows.hirsel) and check compiler task adapters against the [Direct slots](../hirsel-direct-shells/shell-abi.txt). Write `$d/symbols.tsv` and reject duplicates and missing required symbols. |
 | [direct-symbols](direct_symbols.hirsel) | Audit the [measured Linux Direct image](#measured-linux-direct-image) with GNU readelf. |
-| [archives](inventory.hirsel) | Link static hooks, check slots, observers and worker timing, run `symbols` and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). |
+| [archives](inventory.hirsel) | Pass `x86_64` or `aarch64`, with that Linux archive in `$d`. Link static hooks, check slots, observers and worker timing, check symbols as `symbols` does and compare the entire [inventory](../hirsel-rt-kernel/symbols.tsv). On another host, `aarch64` runs under `qemu-aarch64-static` or the emulator passed after it. QEMU does not enforce `RLIMIT_AS`, so the refused first mapping is then reported as `NOT CHECKED`. On a native host it must run. |
 | [programs](programs.hirsel) | Link bare and native object probes, then build and run each program in development and release builds. Check exit status, diagnostics and output. [points](../hirsel-rt-kernel/tests/programs/points.hirsel) writes memory points without `Tasks`, whose free blocks must match the blocks it freed. [native_points](../hirsel-direct-shells/tests/native_points.c) calls the same routine from a second thread, which must write nothing. |
 | [direct-crypto](direct.hirsel) | Check P-256, Ed25519 and ML-DSA-65 signing, key agreement and HMAC against published vectors. Pass `x86_64`. |
 | [rsa-fuzz, rsa-fault](direct_rsa.hirsel) | [Compare the RSA signer with OpenSSL 3.5.5](../hirsel-direct-shells/README.md#rsa-signer-checks) and inject faults into it. |
