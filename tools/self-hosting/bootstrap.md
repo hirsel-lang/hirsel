@@ -83,7 +83,7 @@ with `HIRSEL` set to the absolute path of a current kit. The pinned revision is 
 the `toolchain` branch.
 
 ```sh
-make -f tools/self-hosting/git.mk GIT_REPO=../git REV=e58e818c020b65230e40780fd2de7ad0a748438c
+make -f tools/self-hosting/git.mk GIT_REPO=../git REV=aba2f16cab9156cc0d9b8909ade0cf3eb4880538
 ```
 
 The command packs the selected library, installs its verified content under its
