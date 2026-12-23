@@ -152,8 +152,12 @@ pub fn freeze_subject(
 fn view_tuple_expr(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
     if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
     match source.syntax.expr(m, e) {
-        Block(stmts: r, tail: Some(x), ..) => {
-            if lets(m, c, r) { JOINED_NONE } else { view_tuple_expr(m, c, w, x) }
+        Block(stmts: r, ..) => {
+            let ends = block_ends(m, e)
+            if list.is_empty(ends) || lets(m, c, r) { return JOINED_NONE }
+            let mut all = JOINED_NEVER
+            for x in ends { all = view_join(all, view_tuple_expr(m, c, w, x)) }
+            all
         }
         If(yes: y, no: Some(n), ..) => view_join(view_tuple_expr(m, c, w, y), view_tuple_expr(m, c, w, n)),
         Match(arms: r, ..) => {
@@ -200,7 +204,7 @@ fn view_tuple_branch(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.
 
 fn mark_view_tuples(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) {
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => mark_view_tuples(m, mut c, x),
+        Block(..) => for x in block_ends(m, e) { mark_view_tuples(m, mut c, x) },
         If(yes: y, no: Some(n), ..) => {
             mark_view_tuples(m, mut c, y)
             mark_view_tuples(m, mut c, n)
@@ -219,7 +223,7 @@ fn mark_view_tuples(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId
 fn freeze_branches(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> Result[(), Refusal] {
     if c.types[int.widen(e.index)] == types.NEVER { return Ok(()) }
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => freeze_branches(m, mut c, x)?,
+        Block(..) => for x in block_ends(m, e) { freeze_branches(m, mut c, x)? },
         If(yes: y, no: Some(n), ..) => {
             freeze_branches(m, mut c, y)?
             freeze_branches(m, mut c, n)?
@@ -990,10 +994,16 @@ fn ended(w: Flow, k: u64) -> bool {
 // Whether a branch of `e` ends in a name that only views an owner.
 fn lent_tail(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => match source.syntax.expr(m, x) {
-            Name(..) => owning_type(m, c, c.types[int.widen(x.index)]) && borrowed(m, c, w, x),
-            _ => lent_tail(m, c, w, x),
-        },
+        Block(..) => {
+            for x in block_ends(m, e) {
+                let lent = match source.syntax.expr(m, x) {
+                    Name(..) => owning_type(m, c, c.types[int.widen(x.index)]) && borrowed(m, c, w, x),
+                    _ => lent_tail(m, c, w, x),
+                }
+                if lent { return true }
+            }
+            false
+        }
         If(yes: a, no: Some(b), ..) => lent_tail(m, c, w, a) || lent_tail(m, c, w, b),
         Match(arms: r, ..) => {
             for i in low(r) .. high(r) {
@@ -1241,7 +1251,13 @@ fn yields_view(
         // A static string can back a view without an anchor. A join of
         // literals alone must still be usable as an owned String.
         Literal(..) => return c.types[int.widen(e.index)] == types.STRING,
-        Block(stmts: r, tail: Some(x), ..) => return !lets(m, c, r) && yields_view(m, mut c, w, x, pattern, mut borrowed_arm),
+        Block(stmts: r, ..) => {
+            let ends = block_ends(m, e)
+            for x in ends {
+                if !yields_view(m, mut c, w, x, pattern, mut borrowed_arm) { return false }
+            }
+            return !list.is_empty(ends) && !lets(m, c, r)
+        }
         If(yes: a, no: Some(b), ..) => {
             return yields_view(m, mut c, w, a, pattern, mut borrowed_arm)
                 && yields_view(m, mut c, w, b, pattern, mut borrowed_arm)
@@ -1734,16 +1750,19 @@ fn direct_borrowed(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.Ex
 }
 
 // As Rust: an `if`, `match` or block whose every branch that completes gives a view gives that view.
+// A labelled block also completes at each `break` that leaves it.
 fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
     if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
     match source.syntax.expr(m, e) {
         If(yes: y, no: Some(n), ..) => view_join(branch_view(m, c, w, y), branch_view(m, c, w, n)),
         If(..) => JOINED_NONE,
-        Block(stmts: r, tail: Some(x), ..) => {
-            if lets(m, c, r) { return JOINED_NONE }
-            branch_view(m, c, w, x)
+        Block(stmts: r, ..) => {
+            let ends = block_ends(m, e)
+            if list.is_empty(ends) || lets(m, c, r) { return JOINED_NONE }
+            let mut all = JOINED_NEVER
+            for x in ends { all = view_join(all, branch_view(m, c, w, x)) }
+            all
         }
-        Block(..) => JOINED_NONE,
         Match(arms: r, ..) => {
             let mut all = JOINED_NEVER
             for i in low(r) .. high(r) { all = view_join(all, branch_view(m, c, w, m.arms[i].body)) }
@@ -1765,7 +1784,10 @@ fn branch_leaves(
             branch_leaves(m, c, w, y, mut out)
             branch_leaves(m, c, w, n, mut out)
         }
-        Block(stmts: r, tail: Some(x), ..) => if !lets(m, c, r) { branch_leaves(m, c, w, x, mut out) },
+        Block(stmts: r, ..) => if !lets(m, c, r) || !list.is_empty(exit_values(m, e)) {
+            for x in block_ends(m, e) { branch_leaves(m, c, w, x, mut out) }
+        },
+        Loop(..) => for v in exit_values(m, e) { branch_leaves(m, c, w, v, mut out) },
         Match(arms: r, ..) => for i in low(r) .. high(r) { branch_leaves(m, c, w, m.arms[i].body, mut out) },
         Call(..) | Moved(..) if !direct_borrowed(m, c, w, e) => ir.push(mut out, (e, false)),
         _ => if branch_view(m, c, w, e) == JOINED_VIEW { ir.push(mut out, (e, true)) },
@@ -1807,8 +1829,9 @@ fn lets(m: source.syntax.Module, c: Ctx, r: source.syntax.Range) -> bool {
     false
 }
 
-// As Rust: LANG-11 for an `if` or `match` of owning type whose completing branches do not all
-// give a view or all give an owned value, at the first branch that differs from the first.
+// As Rust: LANG-11 for an `if`, `match`, labelled block or `loop` of owning type whose completing
+// branches do not all give a view or all give an owned value, at the first branch that differs
+// from the first.
 fn mixed_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
     if !owning_type(m, c, c.types[int.widen(e.index)]) { return Ok(()) }
     let mut leaves: List[(source.syntax.ExprId, bool)] = ir.empty_list()
@@ -1917,7 +1940,13 @@ fn built_scoped(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> boo
         Try(..) | TryMap(..) => fresh_result(m, c, e),
         Name(..) | Field(..) => c.kind[at] == VARIANT,
         If(yes: y, no: Some(n), ..) => built_scoped(m, c, y) && built_scoped(m, c, n),
-        Block(tail: Some(x), ..) => built_scoped(m, c, x),
+        Block(..) => {
+            let ends = block_ends(m, e)
+            for x in ends {
+                if !built_scoped(m, c, x) { return false }
+            }
+            !list.is_empty(ends)
+        }
         Match(subject: x, arms: r, ..) => {
             for i in low(r) .. high(r) {
                 let a = m.arms[i]

@@ -752,6 +752,10 @@ block or loop; `continue` selects the innermost loop or the labelled one. A labe
 shadow an active label, and no exit crosses a closure. These are refused at the exit: a
 `break` or `continue` with no loop to leave, a `continue` whose label names a block, and a
 `break` with a value out of `while` or `for`, which have no value to give.
+A labelled block ends at its last expression and at each `break` that leaves it, and a
+`loop` at each `break`. Where that value owns storage, all of them give a view or all give
+an owned value, as the branches of an `if` do; the first that differs from the first is
+refused by [LANG-11](#lang-11-typing-is-local).
 Every exit cleans up the scopes it leaves ([FAIL-8](failure.md#fail-8-exit-edge-cleanup)).
 
 ```hirsel
@@ -765,6 +769,9 @@ fn f(c: bool) -> u64 { 'b: { if c { continue 'b }; 1 } }  // refused: LANG-15, '
 ```
 ```hirsel
 fn f(c: bool) { while c { break 5 } }                     // refused: LANG-15, while has no value
+```
+```hirsel
+fn f(c: bool, a: String) -> u64 { string.byte_len('b: { if c { break 'b string.new() }; view a }) }  // refused: LANG-11, at string.new(): the tail gives a view
 ```
 
 ### LANG-16: Loops
