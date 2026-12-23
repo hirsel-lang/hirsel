@@ -70,8 +70,9 @@ QEMU runner with openat2 support and its sysroot arguments after `live-run`.
 ```
 
 Direct checks descriptor 8 before entering the program. A missing descriptor
-or a non-directory exits 103. With a valid directory, malformed arguments
-exit 64 and admission refusals exit 65. The consumer reopens the Store and
+or a non-directory exits 103, as does an argument that is not valid UTF-8.
+With a valid directory, malformed arguments exit 64 and admission refusals
+exit 65. The consumer reopens the Store and
 checks the committed rows, collection after the last release and recovery
 after a lost acknowledgement.
 
