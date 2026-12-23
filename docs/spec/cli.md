@@ -1283,8 +1283,9 @@ resolves a package (`check`, `fix`, `build`, `run`, `test`, `inspect`, `lock`, `
   workspace; without one, the packages `ROOT/programs` holds form it.
 - A held package that cannot stand in for the binding is refused, naming the package and
   the reason, and the request exits 2: a directory without a readable package manifest,
-  a manifest of another package or another major, or a path dependency on a package the
-  toolchain does not supply. The installed copy never answers in its place.
+  a manifest of another package or another major, a path dependency on a package the
+  toolchain does not supply, or dependencies that differ from the installed package's.
+  The installed copy never answers in its place.
 
 A package supplied this way keeps its toolchain lock row and is not a workspace member.
 
