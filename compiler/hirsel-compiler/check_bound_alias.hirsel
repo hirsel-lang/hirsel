@@ -179,3 +179,237 @@ fn known_terms(m: source.syntax.Module, r: source.syntax.Range) -> Result[(), Re
     }
     Ok(())
 }
+
+const PUSH_CLONES: String = "push a clone of each element in a loop"
+
+const SET_CLONES: String = "set a clone of each element in a loop"
+
+// The type that a built-in operation of kind `kind` copies or may drop, given the type `t` of
+// its first argument, with the bound its declaration writes on that type and what a caller
+// does without the operation.
+fn asked_bound(c: Ctx, kind: u8, t: u32) -> Option[(u32, String, String)] {
+    let mut at = t
+    while types.held(c.tys, at) != types.NO_TYPE {
+        at = types.held(c.tys, at)
+    }
+    if int.widen(at) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let extends = kind == LIST_FILL || kind == LIST_APPEND || kind == FILL_WITHIN
+    let overwrites = kind == FILL_SLICE || kind == COPY_FROM_SLICE || kind == COPY_WITHIN
+    match c.tys[int.widen(at)] {
+        types.ListOf(e) if extends || overwrites => Some((
+            e,
+            "plain",
+            if extends {
+                PUSH_CLONES
+            } else {
+                SET_CLONES
+            },
+        )),
+        types.ColumnsOf(e) if kind == LIST_FILL => Some((e, "plain", PUSH_CLONES)),
+        types.ColumnsOf(e) if kind == DEQUE_GET => Some((e, "plain", "read the fields it needs")),
+        types.InlineOf(..) if overwrites => Some((at, "plain", SET_CLONES)),
+        types.OptionViewOf(
+            payload: e,
+            ..,
+        ) if kind == SAME_WORDS => Some((e, "plain", "clone the value it views")),
+        types.OptionOf(
+            e,
+        ) if kind == UNWRAP_OR => Some((e, "noalloc_drop", "take the value out with `match`")),
+        _ => None,
+    }
+}
+
+// Refuse the call `e` of built-in operation `kind` when the type it is used at lacks the bound
+// that the operation's declaration writes (OWN-4). A built-in has no body to instantiate, so
+// `bounded` never sees its type parameters.
+fn asked_of(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    kind: u8,
+    t: u32,
+) -> Result[(), Refusal] {
+    match asked_bound(c, kind, t) {
+        Some((held, bound, instead)) => asked_type(m, mut c, e, args, 0, held, bound, instead),
+        None => Ok(()),
+    }
+}
+
+// Refuse the call `e` when `held`, which its argument `at` fixes, lacks `bound`.
+fn asked_type(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+    at: u64,
+    held: u32,
+    bound: String,
+    instead: String,
+) -> Result[(), Refusal] {
+    if held == types.NEVER || held == types.NO_TYPE {
+        return Ok(())
+    }
+    let mut seen: List[u32] = ir.empty_list()
+    if has_bound(m, mut c, held, bound, mut seen)
+        || bound == "noalloc_drop" && !owning_type(m, c, held) {
+        return Ok(())
+    }
+    let Call(callee: f, ..) = source.syntax.expr(m, e) else {
+        return Ok(())
+    }
+    let callee = match source.syntax.expr(m, f) {
+        Explicit(callee: x, ..) => x,
+        _ => f,
+    }
+    let name = match source.syntax.expr(m, callee) {
+        Field(name: n, ..) => ir.cat3(token_text(m, n - 2), ".", token_text(m, n)),
+        _ => token_text(m, token_of(m, callee)),
+    }
+    let start = source.syntax.token(m, token_of(m, e) + 1).span.start
+    let end = source.lex.end(source.syntax.expr_span(m, arg(m, args, at).value))
+    let site = source.lex.span(int.widen(start), end)
+    let ty = text(m, c, held)
+    let advice = match c.tys[int.widen(held)] {
+        types.Formal(..) => ir.cat5("declare `", ty, ": ", bound, "`"),
+        _ => ir.dup(instead),
+    }
+    let article = if bound == "integer" {
+        "` requires an "
+    } else {
+        "` requires a "
+    }
+    let message = ir.cat3(
+        ir.cat5("`", name, article, bound, " type, and `"),
+        ty,
+        ir.cat4("` is not ", bound, "; ", advice),
+    )
+    let finding = Finding(
+        rule: "LANG-12",
+        at: site,
+        message: ir.dup(message),
+        declared: Some(take ty),
+        required: Some(ir.dup(bound)),
+        related: ir.empty_list(),
+        shape: None,
+    )
+    Error(Refusal(span: site, message: take message, detail: detail(take finding)))
+}
+
+// Every form of call returns through this check once its kind is known.
+fn built_in_bounds(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[(), Refusal] {
+    let kind = c.kind[int.widen(e.index)]
+    if kind == FUNCTION || args.len == 0 {
+        return Ok(())
+    }
+    let t = c.types[int.widen(arg(m, args, 0).value.index)]
+    asked_of(m, mut c, e, args, kind, t)
+}
+
+fn built_in_kind(m: source.syntax.Module, n: u32) -> Option[u8] {
+    match token_text(m, n) {
+        "fill" => Some(LIST_FILL),
+        "append" => Some(LIST_APPEND),
+        "fill_within" | "push_within" => Some(FILL_WITHIN),
+        "fill_slice" => Some(FILL_SLICE),
+        "copy_from_slice" => Some(COPY_FROM_SLICE),
+        "copy_within" => Some(COPY_WITHIN),
+        "get" => Some(DEQUE_GET),
+        "unwrap_or" => Some(UNWRAP_OR),
+        _ => None,
+    }
+}
+
+// The bound that core function `n` of module `q` declares on a type parameter whose values it
+// takes, or nothing where its arguments fix no scalar.
+fn built_in_word(m: source.syntax.Module, q: u32, n: u32) -> String {
+    let name = token_text(m, n)
+    if spelled(m, q, "int")
+        || name == "from_int"
+        || name == "put_word_le"
+        || name == "put_word_be"
+        || name == "set_word_le"
+        || name == "set_word_be" {
+        return "integer"
+    }
+    if spelled(m, q, "float") {
+        "float"
+    } else {
+        ""
+    }
+}
+
+// A generic body has only the bounds its own type parameters declare (OWN-23), so a call in it
+// that needs another is refused here, whatever the body is later used at.
+fn template_bounds(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    e: source.syntax.ExprId,
+    target: source.syntax.ExprId,
+    args: source.syntax.Range,
+) -> Result[(), Refusal] {
+    let (callee, written) = written_callee(m, target)
+    if let Some(i) = template_callee(m, c, f, locals, callee) {
+        let def = m.functions[int.widen(i)]
+        let mut asks = false
+        for k in low(def.generics) .. high(def.generics) {
+            asks = asks || m.generics[k].bounds.len > 0
+        }
+        if !asks || args.len != def.params.len {
+            return Ok(())
+        }
+        let bound = template_actuals(m, mut c, f, locals, def, written, args)
+        for k in 0u64 .. list.len(bound) {
+            if bound[k] != NONE && m.generics[low(def.generics) + k].bounds.len > 0 {
+                bounded_call_arg(
+                    m,
+                    mut c,
+                    def,
+                    low(def.generics) + k,
+                    bound[k],
+                    args,
+                    token_of(m, callee),
+                )?
+            }
+        }
+        return Ok(())
+    }
+    let Field(base: b, name: n) = source.syntax.expr(m, callee) else {
+        return Ok(())
+    }
+    let Some(q) = namespace(m, c, b) else {
+        return Ok(())
+    }
+    if !core_module(m, q.1) || template_binding(m, f, locals, q.0) {
+        return Ok(())
+    }
+    let kind = built_in_kind(m, n)
+    let word = built_in_word(m, q.1, n)
+    // A store takes its number last, after the storage that it writes to.
+    let stores = string.contains(token_text(m, n), "_word_")
+    if kind == None && string.is_empty(word) {
+        return Ok(())
+    }
+    for i in 0u64 .. int.widen(args.len) {
+        let Some(t) = template_value(m, mut c, f, locals, arg(m, args, i).value) else {
+            continue
+        }
+        if let Some(k) = kind && i == 0 {
+            asked_of(m, mut c, e, args, k, t)?
+        }
+        let number = !stores || i + 1 == int.widen(args.len)
+        if let types.Formal(..) = c.tys[int.widen(t)] && number && !string.is_empty(word) {
+            asked_type(m, mut c, e, args, i, t, word, "")?
+        }
+    }
+    Ok(())
+}

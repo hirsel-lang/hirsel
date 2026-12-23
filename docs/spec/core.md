@@ -465,7 +465,7 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   such as `rows[i][j] = x` and `list.push(mut rows[i], x)`; `list.get` gives a view.
   Maps have no index place; use `map.update(mut m, k, f)` to mutate a value in place.
   `list.fill(mut xs, n, x)` appends `n`
-  copies of `x`, growing once to at least `len + n`. The non-growing sinks
+  copies of the plain `x`, growing once to at least `len + n`. The non-growing sinks
   `list.fill_within(mut xs, n, x)` and `list.push_within(mut xs, x)` (`n = 1`) append only
   when the spare capacity already holds all `n` elements, `capacity(xs) - len(xs) >= n`, and
   return `true`; otherwise they return `false` with `xs` unchanged. They never grow, admit

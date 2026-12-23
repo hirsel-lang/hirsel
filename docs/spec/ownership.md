@@ -200,6 +200,10 @@ The bounds are:
   ([MEM-12](memory.md#mem-12-region-sequences)), computed like `plain`; `streamable` implies
   `packed`, as MEM-12 defines it.
 
+Every call is held to the bounds that the callee's declaration writes, whatever form the call
+takes and whether or not the callee is a core operation without a Hirsel body. The refusal
+names the type and the bound.
+
 Plain types are `shareable` and `send` without declaring it. Otherwise a nominal type
 declares the bounds it promises after its name (`type Node: shareable + send { .. }`), and
 the declaration is checked once against its fields; a field naming a type, the declared
@@ -1228,11 +1232,12 @@ fn bump(mut l: Layer) { l.n = 1 }
 ### OWN-23: Generic bodies
 
 A body is checked once with its type parameters rigid: it uses only what their declared
-bounds give. An operation on a numeric parameter must type-check for every scalar its
-bound admits. Separate parameters stay distinct even when one caller supplies the same
-type for both. A value of type `T` moves in the body whatever `T` is later instantiated
-with: `let` moves it, and `copy` needs `T: plain`. Instantiation never re-checks a body. A
-user-declared type parameter cannot be instantiated with a scoped type (OWN-19).
+bounds give, so a call in it that asks a bound of `T` is refused unless `T` declares it. An
+operation on a numeric parameter must type-check for every scalar its bound admits. Separate
+parameters stay distinct even when one caller supplies the same type for both. A value of
+type `T` moves in the body whatever `T` is later instantiated with: `let` moves it, and
+`copy` needs `T: plain`. Instantiation never re-checks a body. A user-declared type
+parameter cannot be instantiated with a scoped type (OWN-19).
 A core operation may admit a scoped type argument when its parameters and result
 keep that argument out of collections and nonstructural declared types.
 
