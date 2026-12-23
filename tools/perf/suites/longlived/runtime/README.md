@@ -9,8 +9,8 @@ can see which memory a long-running program keeps.
 | hosted | `hosted` | the scheduler's heap | the same, and `granted` `ended` `cancelled` `churn` `provide` `scoped` `file` `net` |
 
 ```console
-hirsel build tools/perf/suites/longlived/runtime --release -o plain
-hirsel build tools/perf/suites/longlived/runtime/hosted --release -o hosted
+hirsel build tools/perf/suites/longlived/runtime --release --package-store core/vendor -o plain
+hirsel build tools/perf/suites/longlived/runtime/hosted --release --package-store core/vendor -o hosted
 ```
 
 Each run takes one row and rising cumulative cycle counts, in its own empty
