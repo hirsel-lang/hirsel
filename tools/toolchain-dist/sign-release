@@ -41,20 +41,91 @@ HOST_JOBS = {
 }
 # Rebuilds the tag on each Linux host and compares it with that host's published archive.
 REPRO_JOB = "validate / repro ({host})"
+MACOS_JOBS = ("build-darwin", "test / Strict Mac CI result")
 
 
 def required_jobs():
     jobs = {"input gates": "plan", "publication": "publish",
-            "core laws": "test-linux / Core build and laws",
-            "Cargo release laws": "test-linux / Cargo release build and laws",
+            "native Linux compiler": "test-linux / compiler / Stage this checkout's native Linux compiler",
+            "release canary, cut and compute archive checks": "test-linux / Release canary, cut and compute archive checks",
+            "source lints": "test-linux / Source lints",
             "ownership proof": "test-linux / CoreIR ownership proof",
-            "release std and compute reproducibility": "test-linux / Release notices and reproducibility",
             "universe tests and workspace laws": "test-full / Universe verdict",
             "installed hosts": "validate / qualified", "qualification attestation": "qualification"}
     jobs.update({f"{host} qualification": name for host, name in HOST_JOBS.items()})
     for host in HOST_JOBS:
         jobs[f"{host} reproducibility against the published archive"] = REPRO_JOB.format(host=host)
     return jobs
+
+
+def _unquote(value):
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def _parse_workflow_jobs(path):
+    jobs = []
+    in_jobs = False
+    in_with = False
+    current = None
+    for line in Path(path).read_text().splitlines():
+        if line == "jobs:":
+            in_jobs = True
+            continue
+        if in_jobs and line and not line.startswith(" "):
+            break
+        if not in_jobs:
+            continue
+        if match := re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line):
+            current = {"id": match.group(1), "release_cut": False}
+            jobs.append(current)
+            in_with = False
+        elif current is not None:
+            if match := re.match(r"^    (name|uses|if):\s*(.+)$", line):
+                in_with = False
+                key = match.group(1)
+                current[key] = _unquote(match.group(2)) if key in ("name", "uses") else match.group(2).strip()
+            elif re.match(r"^    with:\s*$", line):
+                in_with = True
+            elif re.match(r"^    [A-Za-z0-9_-]+:", line):
+                in_with = False
+            elif in_with and re.match(r"^      release_cut:\s*true\s*$", line):
+                current["release_cut"] = True
+    return jobs
+
+
+def _active_workflow_jobs(workflows_dir, filename, *, release_cut=False):
+    active = set()
+    for job in _parse_workflow_jobs(Path(workflows_dir) / filename):
+        if release_cut and "!inputs.release_cut" in job.get("if", ""):
+            continue
+        display = job.get("name") or job["id"]
+        uses = job.get("uses", "")
+        if uses.startswith("./.github/workflows/"):
+            child_file = uses.removeprefix("./.github/workflows/")
+            child_jobs = _active_workflow_jobs(
+                workflows_dir, child_file, release_cut=release_cut or job["release_cut"])
+            for child in child_jobs:
+                active.add(f"{display} / {child}")
+        elif "${{ matrix.target }}" in display:
+            for host in HOST_JOBS:
+                active.add(display.replace("${{ matrix.target }}", host))
+        else:
+            active.add(display)
+    return active
+
+
+def check_workflow_jobs(workflows_dir=None):
+    root = Path(workflows_dir) if workflows_dir is not None else Path(__file__).resolve().parents[2] / ".github/workflows"
+    release_jobs = _active_workflow_jobs(root, Path(WORKFLOW).name)
+    missing = [f"{what} ({name})" for what, name in required_jobs().items() if name not in release_jobs]
+    check(not missing, f"release workflow missing required job(s): {', '.join(missing)}")
+    macos_jobs = _active_workflow_jobs(root, Path(MAC_WORKFLOW).name)
+    missing_mac = [name for name in MACOS_JOBS if name not in macos_jobs]
+    check(not missing_mac, f"macOS release workflow missing required job(s): {', '.join(missing_mac)}")
+    return sorted(required_jobs().values())
 
 
 def api(path):
@@ -259,7 +330,7 @@ def verify_macos(tag, commit, run_id, mac):
     run = api(f"actions/runs/{run_id}")
     source_ref = macos_run_ref(run, tag, commit)
     jobs = attempt_jobs(run)
-    for name in ("build-darwin", "test / Strict Mac CI result"):
+    for name in MACOS_JOBS:
         check(any(job["name"] == name and job["head_sha"] == commit and job["conclusion"] == "success" for job in jobs),
               f"missing successful job {name}")
     subprocess.run(["gh", "run", "download", str(run_id), "--repo", REPO,
@@ -422,6 +493,17 @@ def check_stable(argv):
           "stable qualification does not match the served inventory and archive digests")
 
 
+def check_workflows_mode(argv):
+    parser = argparse.ArgumentParser(description="Verify required signing job names match the checked-in workflows.")
+    parser.add_argument("--workflows", type=Path, default=None)
+    args = parser.parse_args(argv)
+    try:
+        check_workflow_jobs(args.workflows)
+    except ValueError as error:
+        print(f"sign-release: {error}", file=sys.stderr)
+        sys.exit(2)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
@@ -437,6 +519,8 @@ if __name__ == "__main__":
             canary_mode(sys.argv[2:])
         elif sys.argv[1:2] == ["check-stable"]:
             check_stable(sys.argv[2:])
+        elif sys.argv[1:2] == ["check-workflows"]:
+            check_workflows_mode(sys.argv[2:])
         elif sys.argv[1:2] == ["prepare-macos"]:
             prepare_macos(sys.argv[2:])
         elif sys.argv[1:2] == ["attach-macos"]:

@@ -284,6 +284,8 @@ def catalog(op, args):
         return signing['macos_run_ref'](settings, *args)
     if op == 'jobs':
         return list(signing['required_jobs']().values())
+    if op == 'check-workflows':
+        return signing['check_workflow_jobs'](Path(args[0]) if args else None)
     if op == 'evidence':
         signing.update(api=settings['api'].__getitem__, receipt=lambda *words: trace(*words) or settings['receipt'])
         return signing['evidence'](args[0], args[1], int(args[2]))
