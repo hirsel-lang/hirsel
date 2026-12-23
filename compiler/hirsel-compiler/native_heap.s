@@ -7,6 +7,9 @@
 .equ CAUSE_REQ, STATE+2224
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
+# Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
+.equ SMALL_CLASSES, 128
+.equ LAST_CLASS, 184
 # A list header takes 32 bytes, so its blocks wait on this class's list.
 .equ HEADER_CLASS, 2
 .equ HEADER_FREE, FREE-STATE+8*HEADER_CLASS
@@ -14,7 +17,7 @@
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
 # Only the boot thread keeps any, so the bound is the process's.
-.equ CACHE, 1152
+.equ CACHE, 1552
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
 
@@ -103,6 +106,16 @@
 .Lstate_ok\@:
 .endm
 
+# The size of the blocks of \class, 129 or more. Clobbers rcx.
+.macro block_size size, class
+    lea rcx, [\class - 65]
+    mov \size, rcx
+    and \size, 7
+    add \size, 9
+    shr rcx, 3
+    shl \size, cl
+.endm
+
 # rsi is the payload size. rbx and r12..r15 survive. A reused block keeps its
 # old bytes under zero=0, for a caller that writes every byte a reader can reach.
 .macro allocate charge, denied, caller=0, zero=1
@@ -134,20 +147,20 @@
     shr r9, 4
     cmp rsi, 2048
     jbe .Lclass\@
-    mov r8d, 4096
-    mov r9d, 129
-.Ldouble\@:
-    cmp r8, rsi
-    jae .Lclass\@
-    add r8, r8
-    jc .Lalloc_ovf\@
-    add r9, 1
-    jmp .Ldouble\@
+    lea rax, [rsi - 1]
+    bsr rcx, rax
+    sub ecx, 3
+    shr rax, cl
+    add rax, 1
+    lea r9, [8*rcx + rax + 56]
+    shl rax, cl
+    mov r8, rax
 .Lclass\@:
     lea r10, [rdi + 8*r9 + 64]
     mov rax, [r10]
     test rax, rax
-    je .Lbump\@
+    je .Lempty\@
+.Ltake\@:
     mov rdx, [rax + 8]
     mov [r10], rdx
 .Lreused\@:
@@ -173,6 +186,26 @@
     jne .Lclear_block\@
     .endif
     jmp .Lcommit\@
+    # A free block of up to twice the size serves before new memory does, or blocks of
+    # near sizes would each wait for an exact match.
+.Lempty\@:
+    cmp r9, SMALL_CLASSES
+    jbe .Lbump\@
+    lea rcx, [r9 + 8]
+    mov edx, LAST_CLASS
+    cmp rcx, rdx
+    cmova rcx, rdx
+    mov rdx, r9
+.Labove\@:
+    cmp rdx, rcx
+    jae .Lbump\@
+    add rdx, 1
+    lea r10, [rdi + 8*rdx + 64]
+    mov rax, [r10]
+    test rax, rax
+    je .Labove\@
+    mov r9, rdx
+    jmp .Ltake\@
 .Lbump\@:
     mov rax, [rdi]
     lea r10, [r8 + 16]

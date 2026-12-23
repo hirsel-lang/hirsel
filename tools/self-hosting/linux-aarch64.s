@@ -6,9 +6,13 @@
 
 // Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 // bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
-.equ CACHE, 1152
+.equ CACHE, 1552
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
+
+// Payloads through 2048 bytes have a class per 16 bytes, larger ones eight per doubling.
+.equ SMALL_CLASSES, 128
+.equ LAST_CLASS, 184
 
 // A list header takes 32 bytes, so its blocks wait on this class's list.
 .equ HEADER_CLASS, 2
@@ -440,7 +444,7 @@
 .endm
 
 // x0 = payload size, x1 = logical charge for maps. x19..x27 survive.
-// Rounded payloads through 2048 use 16-byte classes, larger ones powers of two.
+// Rounded payloads through 2048 use 16-byte classes, larger ones eighths of a doubling.
 // A reused block keeps its old bytes under zero=0, for a caller that writes every byte a
 // reader can reach.
 .macro allocate denied, charge=x6, zero=1, kept=0
@@ -464,19 +468,20 @@
     lsr x12, x6, #4
     cmp x6, #2048
     b.ls .Lclass\@
-    mov x11, #4096
-    mov x12, #129
-.Ldouble\@:
-    cmp x11, x6
-    b.hs .Lclass\@
-    adds x11, x11, x11
-    b.cs \denied
-    add x12, x12, #1
-    b .Ldouble\@
+    sub x13, x6, #1
+    clz x14, x13
+    mov x15, #60
+    sub x14, x15, x14
+    lsr x11, x13, x14
+    add x11, x11, #1
+    add x12, x11, x14, lsl #3
+    add x12, x12, #56
+    lsl x11, x11, x14
 .Lclass\@:
     add x13, x9, x12, lsl #3
     ldr x0, [x13, #64]
-    cbz x0, .Lbump\@
+    cbz x0, .Lempty\@
+.Ltake\@:
     ldr x14, [x0, #8]
     str x14, [x13, #64]
 .Lreused\@:
@@ -501,6 +506,25 @@
     b.ne .Lclear_block\@
     .endif
     b .Lcommit\@
+    // A free block of up to twice the size serves before new memory does, or blocks of
+    // near sizes would each wait for an exact match.
+.Lempty\@:
+    cmp x12, #SMALL_CLASSES
+    b.ls .Lbump\@
+    add x15, x12, #8
+    mov x14, #LAST_CLASS
+    cmp x15, x14
+    csel x15, x15, x14, lo
+    mov x14, x12
+.Labove\@:
+    cmp x14, x15
+    b.hs .Lbump\@
+    add x14, x14, #1
+    add x13, x9, x14, lsl #3
+    ldr x0, [x13, #64]
+    cbz x0, .Labove\@
+    mov x12, x14
+    b .Ltake\@
 .Lbump\@:
     ldp x0, x13, [x9]
     add x14, x11, #16
