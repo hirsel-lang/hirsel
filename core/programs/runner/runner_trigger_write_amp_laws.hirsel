@@ -203,6 +203,28 @@ fn write_amp_options() -> store.Opening {
     options
 }
 
+// A byte allowance alone can hide a small extra row. Check what each phase
+// left behind separately from its journal bytes and commit count.
+fn write_amp_changes(
+    db: store.Db,
+    before: store.Snapshot,
+    puts: u64,
+    deletes: u64,
+) -> Result[(), store.Error] waits {
+    let changes = store.changes(store.reader(db)?, before, store.snapshot(db))?
+    let mut written = 0u64
+    let mut removed = 0u64
+    for change in changes.rows {
+        if option.is_some(change.value) {
+            written += 1
+        } else {
+            removed += 1
+        }
+    }
+    assert(written == puts && removed == deletes)
+    Ok(())
+}
+
 @test
 fn runner_trigger_write_amp_steady_state(
     d: Dir,
@@ -298,6 +320,8 @@ fn runner_trigger_write_amp_steady_state(
     reg = take reg_w
     let _ = write_amp_synced(events)
 
+    let before_granted = store.snapshot(db)
+    let prior_outcomes = triggers.count_outcomes(store.reader(db)?, before_granted, h.triggers)?
     let n_granted = 16u64
     for i in 0u64 .. n_granted {
         let ran_arm = store.run(
@@ -336,6 +360,7 @@ fn runner_trigger_write_amp_steady_state(
         reg = take reg_n
     }
     let (granted_commits, granted_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_granted, n_granted, 0)?
 
     let n_gone = 8u64
     let mut gone_ids: List[triggers.Id] = list.new()
@@ -359,6 +384,7 @@ fn runner_trigger_write_amp_steady_state(
         list.push(mut gone_ids, gid)
     }
     let _ = write_amp_synced(events)
+    let before_gone = store.snapshot(db)
     let (
         take db_g,
         take reg_g,
@@ -378,6 +404,7 @@ fn runner_trigger_write_amp_steady_state(
     db = take db_g
     reg = take reg_g
     let (gone_settle_commits, gone_settle_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_gone, n_gone, 2 * n_gone)?
     let reader = store.reader(db)?
     let snap_g = store.snapshot(db)
     for gid in gone_ids {
@@ -386,6 +413,7 @@ fn runner_trigger_write_amp_steady_state(
         }
     }
 
+    let before_tx = store.snapshot(db)
     let n_tx = 16u64
     for i in 0u64 .. n_tx {
         let ran_arm = store.run(
@@ -424,7 +452,9 @@ fn runner_trigger_write_amp_steady_state(
         reg = take reg_n
     }
     let (tx_commits, tx_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_tx, n_tx + 1, 0)?
 
+    let before_park = store.snapshot(db)
     let n_parks = 16u64
     for i in 0u64 .. n_parks {
         let ran_create = store.run(
@@ -475,7 +505,9 @@ fn runner_trigger_write_amp_steady_state(
         reg = take reg_n
     }
     let (park_commits, park_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_park, 1, 0)?
 
+    let before_sched = store.snapshot(db)
     let n_sched = 8u64
     for i in 0u64 .. n_sched {
         let ran_sched = store.run(
@@ -516,6 +548,11 @@ fn runner_trigger_write_amp_steady_state(
     db = take db_s
     reg = take reg_s
     let (sched_commits, sched_bytes) = write_amp_synced(events)
+    // A replacement exchanges the pending row and due entry, updates the
+    // schedule, and records the cancelled alarm.
+    write_amp_changes(db, before_sched, n_sched + 3, 2)?
+    let outcomes = triggers.count_outcomes(store.reader(db)?, store.snapshot(db), h.triggers)?
+    assert(outcomes == prior_outcomes + n_granted + n_gone + n_tx + n_sched)
 
     let granted_per = granted_bytes / n_granted
     let tx_per = tx_bytes / n_tx
@@ -528,17 +565,32 @@ fn runner_trigger_write_amp_steady_state(
     store.close(take db)?
     assert(result.unwrap(conn.try_receive(counts)).lost == 0u64)
 
+    // Versions below 128 used 3 key bytes, later versions 4. The new key
+    // takes 16. Due adds the deadline (8 instead of 6), a ParkId takes 8
+    // instead of 3, and a terminal tag takes 4 instead of 1.
+    // Arm, start, delete, outcome and two due edits: 4*13 + 2*15 + 3.
+    let granted_limit = 420u64 + 4 * 13 + 2 * 15 + 3
+    // Settlement alone deletes pending and due and writes Gone.
+    let gone_limit = 150u64 + 2 * 13 + 15 + 3
+    // Arm, delete, outcome and two due edits.
+    let tx_limit = 340u64 + 3 * 13 + 2 * 15 + 3
+    // Each promise arms and deletes two triggers. Eight promises use each key width.
+    // State is written twice and signal three times.
+    let park_limit = 560u64 + (4 * 13 + 4 * 15 + 4 * 12 + 4 * 14) / 2 + 5 * 5
+    // Swap pending and due, then write Cancelled. The first
+    // cancellation uses the early key three times, adding 3/8 rounded up.
+    let schedule_limit = 340u64 + 3 * 12 + 2 * 14 + 3 + (3 + 7) / 8
     if granted_commits != n_granted * 3u64
-        || granted_per > 420u64
+        || granted_per > granted_limit
         || gone_settle_commits != n_gone
-        || gone_settle_bytes / n_gone > 150u64
+        || gone_settle_bytes / n_gone > gone_limit
         || tx_commits != n_tx * 2u64
-        || tx_per > 340u64
+        || tx_per > tx_limit
         || park_commits != n_parks * 3u64
-        || park_per > 560u64
+        || park_per > park_limit
         || sched_commits != n_sched
         || sched_drained != 0u64
-        || sched_per > 340u64 {
+        || sched_per > schedule_limit {
         fail(take receipt)
     }
     Ok(())
@@ -995,6 +1047,7 @@ fn runner_trigger_write_amp_obligations_and_fused_finish(
     reg = take reg_w
     let _ = write_amp_synced(events)
 
+    let before_fused = store.snapshot(db)
     let n = 16u64
     for i in 0u64 .. n {
         let ran_arm = store.run(
@@ -1034,7 +1087,9 @@ fn runner_trigger_write_amp_obligations_and_fused_finish(
         reg = take reg_n
     }
     let (fused_commits, fused_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_fused, 1, 0)?
 
+    let before_direct = store.snapshot(db)
     for i in 0u64 .. n {
         let ran_arm = store.run(
             mut db,
@@ -1073,7 +1128,9 @@ fn runner_trigger_write_amp_obligations_and_fused_finish(
         reg = take reg_n
     }
     let (direct_commits, direct_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_direct, 1, 0)?
 
+    let before_deadline = store.snapshot(db)
     for i in 0u64 .. n {
         let ran_arm = store.run(
             mut db,
@@ -1102,6 +1159,7 @@ fn runner_trigger_write_amp_obligations_and_fused_finish(
         assert(write_amp_commit(mut db, take ran_cancel))
     }
     let (deadline_commits, deadline_bytes) = write_amp_synced(events)
+    write_amp_changes(db, before_deadline, 0, 0)?
 
     let r1 = store.reader(db)?
     let s1 = store.snapshot(db)
@@ -1138,12 +1196,19 @@ fn runner_trigger_write_amp_obligations_and_fused_finish(
     let receipt = "write-amp obligations: fused=\(fused_commits) commits (\(fused_per) B/trig) direct=\(direct_commits) commits (\(direct_per) B/trig) deadline=\(deadline_commits) commits (\(deadline_per) B/deadline) outcomes=0\n"
     result.unwrap(stdout.write(out, receipt))
 
+    // Both paths arm, start and delete pending, add and remove due, and
+    // write no outcome. The primary key grows by 13 bytes and due by 15.
+    let obligation_limit = 410u64 + 3 * 13 + 2 * 15
+    // Twelve inline timers use versions below 128, four use two bytes. Each adds
+    // then removes pending, due and Park state (5 more bytes per ParkId).
+    let timer_keys: u64 = (12 * (2 * 13 + 2 * 15) + 4 * (2 * 12 + 2 * 14)) / 16
+    let deadline_limit = 320u64 + timer_keys + 2 * 5
     if fused_commits != n * 3u64
-        || fused_per > 410u64
+        || fused_per > obligation_limit
         || direct_commits != n * 3u64
-        || direct_per > 410u64
+        || direct_per > obligation_limit
         || deadline_commits != n * 2u64
-        || deadline_per > 320u64 {
+        || deadline_per > deadline_limit {
         fail(take receipt)
     }
     Ok(())

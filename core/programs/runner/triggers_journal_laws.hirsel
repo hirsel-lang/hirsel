@@ -242,13 +242,8 @@ fn claim_uses_saved_argument(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
 
 fn law_old_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let defs = declare_defs_only(mut d)?
-    let mut pending = store.declare_table_with(
-        mut d,
-        rows_name(),
-        trigger_key(),
-        std.codec.of_bytes(),
-    )?
-    let due = store.index(mut d, mut pending, "due", Many, law_old_due, due_key())?
+    let mut pending: store.TableDecl[TriggerKey, Bytes] = store.declare_table(mut d, rows_name())?
+    let due = store.index(mut d, mut pending, "due", Many, law_old_due, std.codec.key_u64())?
     let rows = store.finish(mut d, take pending)?
     declare_rest(mut d, take defs, take rows, take due)
 }
@@ -309,4 +304,289 @@ fn journal_test_due_rebuild(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result
     } else {
         Error(())
     }
+}
+
+fn terminal_examples() -> List[Terminal] {
+    [
+        Returned(clone(b"ok")),
+        BusinessError(clone(b"no")),
+        Raised(17),
+        OutOfTime(55),
+        OutOfBytes(60, 34),
+        Gone,
+        Cancelled,
+        Cap,
+        ReplyMax(3, 8),
+    ]
+}
+
+@test
+fn terminal_catalog_reads_every_outcome(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, law_options())?
+    let tables = store.bind_declaration(mut db, Migrate, declare_tables)?
+    let target: Entry[u64] = result.unwrap(granted(sample_granted))
+    let mut entries = empty_entries()
+    result.unwrap(allow(mut entries, target))
+    let wrote = store.run(
+        mut db,
+        None,
+        (tables, entries, target),
+        fn(mut tx, e) -> Result[(), Error] {
+            for terminal in terminal_examples() {
+                let (_, key) = write_for_key(mut tx, e.0, e.1, e.2, 1u64, AfterCommit, Invocation)?
+                consume_row(mut tx, e.0, key, Run(Invocation), terminal)?
+            }
+            Ok(())
+        },
+    )
+    store.durable(mut db, done(take wrote).ticket)?
+    let desk = store.desk_session(store.reader(db)?, store.snapshot(db))?
+    let Cataloged(_, take collections) = store.desk_answer(desk, Catalog) else {
+        fail("trigger catalog unavailable")
+    }
+    let mut schemas: Map[u16, std.codec.Schema] = map.new()
+    for col in collections {
+        if col.name == outcomes_name() {
+            for v in col.values {
+                map.insert(
+                    mut schemas,
+                    v.number,
+                    result.unwrap(std.codec.restore_schema(v.schema, list.new())),
+                )
+            }
+        }
+    }
+    let request: store.desk_frame.Request = Page(
+        source: outcomes_name(),
+        lo: Unbounded,
+        hi: Unbounded,
+        limits: store.desk_frame.PageLimits(rows: 32, byte_limit: 65536),
+        resume: None,
+    )
+    let Paged(rows: take rows, next: None) = store.desk_answer(desk, request) else {
+        fail("trigger outcomes unavailable")
+    }
+    let mut actual: List[String] = list.new()
+    for row in rows {
+        let n: u16 = list.word_le(row.value, 0)
+        let schema = option.unwrap(map.get(schemas, n))
+        let mut text: Bytes = list.new()
+        result
+            .unwrap(std.json.write_walked(
+            schema,
+            list.slice(row.value, 2, list.len(row.value)),
+            mut text,
+        ))
+        list.push(mut actual, result.unwrap(string.from_utf8(take text)))
+    }
+    let expected: List[
+        String,
+    ] = [
+        "{\"Returned\":\"b2s=\"}",
+        "{\"BusinessError\":\"bm8=\"}",
+        "{\"Raised\":17}",
+        "{\"OutOfTime\":\"55\"}",
+        "{\"OutOfBytes\":[\"60\",\"34\"]}",
+        "\"Gone\"",
+        "\"Cancelled\"",
+        "\"Cap\"",
+        "{\"ReplyMax\":[\"3\",\"8\"]}",
+    ]
+    assert(actual == expected)
+    store.close(take db)
+}
+
+fn checkpoint_band(_key: u64, value: u64) -> Result[List[(u64, u64)], Capacity] {
+    Ok([(value / 10u64, value)])
+}
+
+fn checkpoint_tables(
+    mut d: store.Declare,
+) -> Result[(Tables, store.Table[u64, u64], store.Aggregate[u64]), store.Error] {
+    let t = declare_tables(mut d)?
+    let mut items: store.TableDecl[u64, u64] = store.declare_table(mut d, "items")?
+    let groups = store.aggregate(mut d, mut items, "bands", checkpoint_band, std.codec.key_u64())?
+    Ok((take t, store.finish(mut d, take items)?, take groups))
+}
+
+@test
+fn trigger_key_limits() -> Result[(), ()] {
+    assert(result.unwrap(next_number(4294967294)) == 4294967295u32)
+    let Error(IndexLimit) = next_number(4294967295) else {
+        fail("origin overflow")
+    }
+    assert(result.unwrap(checked_index(4294967295)) == 4294967295u32)
+    let Error(IndexLimit) = checked_index(4294967296) else {
+        fail("trigger overflow")
+    }
+    let former = former_trigger_key()
+    let last = TriggerKey(origin: 4294967295, version: 45, index: 4294967295)
+    let mut encoded: Bytes = list.new()
+    std.codec.encode_key(former, mut encoded, last)
+    assert(result.unwrap(std.codec.decode_key(former, encoded)) == last)
+    // 2^32 as a five-byte ordered integer, in the origin, then in the index.
+    let Error(_) = std.codec.decode_key(former, b"\xf1\x00\x00\x00\x00\x01\x02") else {
+        fail("former origin overflow")
+    }
+    let Error(_) = std.codec.decode_key(former, b"\x01\x02\xf1\x00\x00\x00\x00") else {
+        fail("former trigger overflow")
+    }
+    Ok(())
+}
+
+@test
+fn migrate_trigger_rows(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = law_directory(d)
+    for (name, data) in trigger_checkpoint() {
+        let payload = result.unwrap(std.base64.decode_to_bytes(data))
+        result.unwrap(std.file.write(dir, name, payload))
+    }
+    let mut db = store.open(tasks, dir, c, r, law_options())?
+    let before = store.version(store.snapshot(db))
+    let Error(Schema(at)) = store.bind_declaration(mut db, Open, checkpoint_tables) else {
+        fail("wrong result for old trigger keys")
+    }
+    assert(
+        runner.start_text(Open(Store(Schema(at))))
+            == "place: store: a table's stored schema differs from this build's handles. Use --hirsel-install to migrate the Store with a compatible declaration.",
+    )
+    assert(store.version(store.snapshot(db)) == before)
+    for (name, data) in trigger_checkpoint() {
+        let mut unchanged: Bytes = list.new()
+        result.unwrap(std.file.read(dir, mut unchanged, name))
+        assert(unchanged == result.unwrap(std.base64.decode_to_bytes(data)))
+    }
+    let mut dcl = store.declare_migrate(mut db)?
+    store.enable_evolution_validation(mut dcl)
+    let _ = checkpoint_tables(mut dcl)?
+    let staged = store.finish_migration(db, take dcl)?
+    store.validate_migration(db, staged)?
+    store.install_activation(mut db, take staged)?
+    let migrated = store.version(store.snapshot(db))
+    assert(migrated == before + 1)
+    store.close(take db)?
+    let mut reopened = store.open(tasks, dir, c, r, law_options())?
+    let _ = store.bind_declaration(mut reopened, Migrate, checkpoint_tables)?
+    let (
+        take t,
+        take items,
+        take groups,
+    ) = store.bind_declaration(mut reopened, Open, checkpoint_tables)?
+    let snap = store.snapshot(reopened)
+    assert(store.version(snap) == migrated)
+    let reader = store.reader(reopened)?
+    let totals = store.totals_at(reader, snap, groups, 2)?
+    assert(totals.count == 9 && totals.sum == 216)
+    let mut pending = store.find(reader, snap, t.due, Unbounded, Unbounded)?
+    let mut completed = store.scan(reader, snap, t.outcomes, Unbounded, Unbounded)?
+    for i in 0 .. 9u64 {
+        assert(store.get(reader, snap, items, i)? == Some(20 + i))
+        let id = Id(
+            store_hi: 16982525415279301898,
+            store_lo: 13159772755421530772,
+            branch: 0,
+            version: 2,
+            index: 2 * i,
+        )
+        let key = TriggerKey(origin: 1, version: 2, index: result.unwrap(checked_index(2 * i)))
+        let (due_key, raw) = option.unwrap(store.next(reader, mut pending)?)
+        assert(due_key == key)
+        let p = option.unwrap(pending_at(reader, snap, t, id)?)
+        assert(pending_id(p) == id && due_time(p) == 1000000000 + i)
+        assert(is_granted(p) && entry_path(p) == b"runner@1/triggers/measure_sample")
+        assert(argument_schema(p) == b"\x03\x00\x00\x00\x00\x06")
+        assert(result.unwrap(std.codec.decode(std.codec.of_u64(), argument(p))) == i)
+        assert(store.get(reader, snap, t.rows, key)? == Some(raw))
+        if i == 7 {
+            let Some(InDoubt(2, 45, 98)) = parked_by(p) else {
+                fail("lost trigger hold")
+            }
+            assert(attempts(p) == 2)
+        } else if i == 8 {
+            let Queued(lease) = pending_observer(p) else {
+                fail("lost trigger lease")
+            }
+            assert(lease.family == b"batch" && lease.key == b"x" && lease.order == 19)
+            assert(lease.lease_ms == 75 && lease.max_attempts == 4 && attempts(p) == 2)
+            let Leased(who) = lease.phase else {
+                fail("lost lease holder")
+            }
+            assert(who.issuer == 3 && who.subject == b"worker")
+        } else {
+            assert(waiting(p) && attempts(p) == 0)
+        }
+        let (settled, terminal) = option.unwrap(store.next(reader, mut completed)?)
+        assert(
+            settled
+                == TriggerKey(
+                    origin: 1,
+                    version: 2,
+                    index: result.unwrap(checked_index(2 * i + 1)),
+                ),
+        )
+        match (i, terminal) {
+            (0, Returned(body)) => assert(body == b"ok"),
+            (1, BusinessError(body)) => assert(body == b"no"),
+            (2, Raised(17))
+                | (3, OutOfTime(55))
+                | (4, OutOfBytes(60, 34))
+                | (5, Gone)
+                | (6, Cancelled)
+                | (7, Cap)
+                | (8, ReplyMax(3, 8)) => (),
+            _ => fail("changed trigger outcome"),
+        }
+    }
+    assert(option.is_none(store.next(reader, mut pending)?))
+    assert(option.is_none(store.next(reader, mut completed)?))
+    store.close(take reopened)
+}
+
+// Native Directory checkpoint with interleaved pending and completed triggers.
+fn trigger_checkpoint() -> List[(String, String)] {
+    [
+        (
+            "MANIFEST.a",
+            "AQABADgAAADZySFxGP2/JUhJUlNUT1JFGQAAAAEAAAAKFcRO4wyu65SKw/uY56C2AAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAMQABALcBAACNsQKb2nZVCwMAAAAAAAAAAAD/AAAAAAEABAAAQAAAAcIEAAAAAAAAAQAAAAoAAAAHAAAAAAAAAAIAAAAAAAAAAQAAAAAAAABuGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAAAAAAEgAAAAAAAAAaQBpANakgO3ZNpIUwQQAAAAAAABDSURYBgAAAAAAAADmBwAAAAAAAFgAAADXvr8erHGTAwz/DA+cDfWTm/VhFedAJF2Q3qfzaqTO8gEAAAAAAAAABABtYWluAAAAAAAAAAAAAAAAAgAAAAAAAACNiSKjogEAAAQAAAAAAAAAyAQAAAAAAABbAlsCyT5/sd0hXHobAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAswIAAAAAAAAJBwkHKC9MPlO6+pIZAAAAAAAAAAAAAAAAC3sGAAAAAAA=",
+        ),
+        (
+            "MANIFEST.b",
+            "AQABADgAAADZySFxGP2/JUhJUlNUT1JFGQAAAAEAAAAKFcRO4wyu65SKw/uY56C2AAAAAAAAAAADAAAAAAAAAAAAAAAAAAAAMQABALcBAACNsQKb2nZVCwMAAAAAAAAAAAD/AAAAAAEABAAAQAAAAcIEAAAAAAAAAQAAAAoAAAAHAAAAAAAAAAIAAAAAAAAAAQAAAAAAAABuGwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAFAAAAAAAAAEgAAAAAAAAAaQBpANakgO3ZNpIUwQQAAAAAAABDSURYBgAAAAAAAADmBwAAAAAAAFgAAADXvr8erHGTAwz/DA+cDfWTm/VhFedAJF2Q3qfzaqTO8gEAAAAAAAAABABtYWluAAAAAAAAAAAAAAAAAgAAAAAAAACNiSKjogEAAAQAAAAAAAAAyAQAAAAAAABbAlsCyT5/sd0hXHobAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAswIAAAAAAAAJBwkHKC9MPlO6+pIZAAAAAAAAAAAAAAAAC3sGAAAAAAA=",
+        ),
+        (
+            "j-2",
+            "AQABADgAAAC4GdFHcysaSkhJUlNUT1JFGQAAAAIAAAAKFcRO4wyu65SKw/uY56C2AAAAAAAAAAACAAAAAAAAADQCAAAAAAAA",
+        ),
+        (
+            "j-2.end",
+            "AQABADgAAACg75A8PTqtm0hJUlNUT1JFGQAAAAQAAAAKFcRO4wyu65SKw/uY56C2AAAAAAAAAAACAAAAAAAAAAAAAAAAAAAAEgABAAgAAAAZ5iz2XHqNKUgAAAAAAAAA",
+        ),
+        (
+            "p-1",
+            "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",
+        ),
+        (
+            "p-4",
+            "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",
+        ),
+        (
+            "p-5",
+            "AQABADgAAACyTOpd+2FXREhJUlNUT1JFGQAAAAMAAgAKFcRO4wyu65SKw/uY56C2AAAAAAAAAAAFAAAAAAAAAAAAAAAAAAAAIQABAGkAAADOrM9h/CgAJAAAAgAHAAAAwQQAAAAAAABlAAAAAAAAAAAAAAAAAAABAAEAHQAAAgAAAAkHAAAAAAAAZAkAAAAAAAAAAAAAAAAAAAEABAAdAAAHAAAAewYAAAAAAAB7BgAAAAAAAAAAAAAAAAAAHwBCAA==",
+        ),
+        (
+            "p-6",
+            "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",
+        ),
+    ]
 }

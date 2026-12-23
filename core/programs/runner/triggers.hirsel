@@ -8,11 +8,15 @@ pub type Id: codec + key + send {
     index: u64
 }
 
+type CatalogSlot: key + send {
+    number: u32
+}
+
 /// `origin` indexes the append-only origin list at key `0` of `store.triggers.defs` (1-based).
 pub type TriggerKey: codec + key + send {
     origin: u32,
     version: u64,
-    index: u64
+    index: u32
 }
 
 pub type Hold: codec + send =
@@ -85,7 +89,8 @@ pub opaque type Catalog: send {
 }
 
 pub opaque type Tables: shareable + send {
-    defs: store.Table[u32, CatalogEntry],
+    former: FormerCatalog,
+    defs: store.Table[CatalogSlot, CatalogEntry],
     rows: store.Table[TriggerKey, Bytes],
     due: store.Index[u64, TriggerKey, Bytes, ()],
     outcomes: store.Table[TriggerKey, Terminal],
@@ -126,7 +131,7 @@ pub opaque type Pending: send {
 
 pub opaque type PendingRows {
     snap: store.Snapshot,
-    defs_table: store.Table[u32, CatalogEntry],
+    defs_table: store.Table[CatalogSlot, CatalogEntry],
     origin: store.StoreId,
     local_origin: Option[u32],
     def_cache: Map[u32, EntryDef],
@@ -202,7 +207,7 @@ pub fn next_scanned(
                 store_lo: cursor.origin.lo,
                 branch: 0u32,
                 version: key.version,
-                index: key.index,
+                index: int.widen(key.index),
             )
             if let Some(
                 take pending,
@@ -537,7 +542,7 @@ pub fn resolve_key(
         store_lo: origin.store_lo,
         branch: origin.branch,
         version: key.version,
-        index: key.index,
+        index: int.widen(key.index),
     )))
 }
 
@@ -555,23 +560,41 @@ fn scan_max_index[V](
 ) -> Result[(bool, u64), Error] {
     let mut found = found0
     let mut max_index = max0
-    let low = TriggerKey(origin: origin_id, version: version, index: 0u64)
+    let low = TriggerKey(origin: origin_id, version: version, index: 0u32)
     let high: store.Bound[TriggerKey] = match int.checked_add(version, 1u64) {
-        Some(next_v) => Excluded(TriggerKey(origin: origin_id, version: next_v, index: 0u64)),
+        Some(next_v) => Excluded(TriggerKey(origin: origin_id, version: next_v, index: 0u32)),
         None => if origin_id == 4294967295u32 {
             Unbounded
         } else {
-            Excluded(TriggerKey(origin: origin_id + 1u32, version: 0u64, index: 0u64))
+            Excluded(TriggerKey(origin: origin_id + 1u32, version: 0u64, index: 0u32))
         },
     }
     let mut rows = store.range(tx, table, Included(low), high) ?=> Store
     while let Some((key, _)) = store.next_in(tx, mut rows) ?=> Store {
-        if !found || key.index > max_index {
+        if !found || int.widen(key.index) > max_index {
             found = true
-            max_index = key.index
+            max_index = int.widen(key.index)
         }
     }
     Ok((found, max_index))
+}
+
+fn checked_index(index: u64) -> Result[u32, Error] {
+    if index > 4294967295u64 {
+        return Error(IndexLimit)
+    }
+    Ok(int.truncate(index))
+}
+
+fn stored_index(index: u64) -> Result[u32, store.Error] {
+    Ok(checked_index(index) ?=> |_| Limit(Key))
+}
+
+fn next_number(previous: u64) -> Result[u32, Error] {
+    if previous >= 4294967295u64 {
+        return Error(IndexLimit)
+    }
+    Ok(int.truncate(previous + 1u64))
 }
 
 fn next_index_for_version(
@@ -585,10 +608,7 @@ fn next_index_for_version(
     if !found {
         return Ok(0u64)
     }
-    let Some(next) = int.checked_add(max_idx, 1u64) else {
-        return Error(IndexLimit)
-    }
-    Ok(next)
+    Ok(int.widen(next_number(max_idx)?))
 }
 
 pub fn next_tx_index(mut tx: store.Tx, t: Tables) -> Result[u64, Error] {
@@ -614,13 +634,13 @@ fn allocate_id[A](
     let info = store.info(mut tx)
     let origin_id = intern_origin_tx(mut tx, t, info.id.store.hi, info.id.store.lo, info.id.branch)?
     let index = next_index_for_version(tx, t, origin_id, info.id.version)?
-    let key = TriggerKey(origin: origin_id, version: info.id.version, index: index)
+    let key = TriggerKey(origin: origin_id, version: info.id.version, index: checked_index(index)?)
     let id = Id(
         store_hi: info.id.store.hi,
         store_lo: info.id.store.lo,
         branch: info.id.branch,
         version: info.id.version,
-        index: key.index,
+        index: int.widen(key.index),
     )
     Ok((id, key, info.at))
 }
@@ -712,7 +732,7 @@ pub fn next_pending_where(
                 store_lo: origin.lo,
                 branch: 0u32,
                 version: key.version,
-                index: key.index,
+                index: int.widen(key.index),
             )
             if let Some(
                 take p,
@@ -846,11 +866,11 @@ pub fn row_value(p: Pending) -> Result[Bytes, std.codec.EncodeError] {
 }
 
 pub fn stored_pending_with(catalog: Catalog, key: Bytes, value: Bytes) -> Option[Pending] {
-    let mut at = 0u64
-    let Ok(rk) = take_trigger_key(key, mut at) else {
+    let codec: std.codec.Key[TriggerKey] = std.codec.key_of()
+    let Ok(rk) = std.codec.decode_key(codec, key) else {
         return None
     }
-    if at != list.len(key) || list.len(value) < 2u64 || rk.origin == 0u32 {
+    if list.len(value) < 2u64 || rk.origin == 0u32 {
         return None
     }
     let idx: u64 = int.widen(rk.origin - 1u32)
@@ -880,7 +900,7 @@ pub fn stored_pending_with(catalog: Catalog, key: Bytes, value: Bytes) -> Option
         store_lo: origin.store_lo,
         branch: origin.branch,
         version: rk.version,
-        index: rk.index,
+        index: int.widen(rk.index),
     )
     Some(Pending(id: id, key: rk, stored: take row, def: clone(def), revision: take rev))
 }
@@ -962,7 +982,7 @@ fn read_owned_with_key_on(
     let Some(origin_id) = find_origin_tx(tx, t, id.store_hi, id.store_lo, id.branch)? else {
         return Ok(None)
     }
-    let key = TriggerKey(origin: origin_id, version: id.version, index: id.index)
+    let key = TriggerKey(origin: origin_id, version: id.version, index: checked_index(id.index)?)
     match stored(store.fetch(tx, t.rows, key))? {
         Some(raw) => {
             let row = decode_stored_subrow_bytes(raw) ?=> |_| StaleAttempt
@@ -1272,7 +1292,11 @@ pub fn cancel_obligation_local(
     ) = find_origin_tx(tx, t, origin.store.hi, origin.store.lo, origin.branch)? else {
         return Error(StaleAttempt)
     }
-    cancel_obligation_key(mut tx, t, TriggerKey(origin: origin_id, version: version, index: index))
+    cancel_obligation_key(
+        mut tx,
+        t,
+        TriggerKey(origin: origin_id, version: version, index: checked_index(index)?),
+    )
 }
 
 pub fn pending_due_local(
@@ -1287,7 +1311,7 @@ pub fn pending_due_local(
     ) = find_origin_tx_store(tx, t, origin.store.hi, origin.store.lo, origin.branch)? else {
         return Ok(None)
     }
-    let key = TriggerKey(origin: origin_id, version: version, index: index)
+    let key = TriggerKey(origin: origin_id, version: version, index: stored_index(index)?)
     let Some(raw) = store.fetch(tx, t.rows, key)? else {
         return Ok(None)
     }
@@ -1535,8 +1559,8 @@ pub fn prune_outcomes(
     ) = find_origin_tx(tx, t, info.id.store.hi, info.id.store.lo, info.id.branch)? else {
         return Ok(0u64)
     }
-    let low = TriggerKey(origin: origin_id, version: 0u64, index: 0u64)
-    let high = TriggerKey(origin: origin_id, version: before_version, index: 0u64)
+    let low = TriggerKey(origin: origin_id, version: 0u64, index: 0u32)
+    let high = TriggerKey(origin: origin_id, version: before_version, index: 0u32)
     let mut keys: List[TriggerKey] = list.new()
     {
         let mut rows = store.range(tx, t.outcomes, Included(low), Excluded(high)) ?=> Store
