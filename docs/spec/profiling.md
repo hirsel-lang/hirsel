@@ -817,6 +817,11 @@ total into `perf_mode`, `address` and `none`. No period is dropped or
 rescaled. Skid by itself leaves the verdict alone, since a few contradictory
 samples are normal in a user-only capture.
 
+Application events that the recorder refused, received too late or evicted, and incidents that
+overlapped or whose snapshot failed, have a warning each: `rejected_application_events`,
+`late_application_events`, `evicted_application_events`, `overlapping_incidents` and
+`failed_incident_snapshots`.
+
 ### Coverage
 
 A period is attributable when its sample is user or kernel and its leaf frame
@@ -855,7 +860,10 @@ counted total, `uncounted` says why there is none and the summary warns with
 null when none was lost. Every other event is sampled at the same rate into the same buffers but not
 counted, so it is held to the primary event's share.
 
-The folded, pprof and timeline exports keep every sample at any coverage.
+The folded, pprof and timeline exports keep every sample at any coverage. The timeline lists every
+warning of `quality` in `coverage.warnings`, with those of the selection after them. The pprof
+export carries each as a comment, `hirsel warning: NAME`, which `go tool pprof -comments` prints. The
+folded format has no place for them.
 
 ### Summary and schema
 
