@@ -1939,7 +1939,12 @@ O1 makes one slot durable, not two. A power cut between a cut's two slot replace
 9. **Streams.** Recover the latest terminal row per retained stream from the selected pack and journal prefix (§1.8). Every reservation starts and ends within one open.
 10. **Start the writer.** Hand the new segment and END file handles to the journal worker (§3.3). The writer owns the directory, heads and cut state (AP16). When recovery found at least four segments and replayed commits or forks, a cut is due (TEND-5). Return the writer with its recovered rows before attempting that cut. The ordinary maintenance, backpressure and close rules apply. A capacity refusal leaves a healthy writer available for a later attempt. A failed rotation poisons the writer at the call that attempted it (§3.8).
 
-**The residual this rule leaves** (stated, two faults; damage case D6): suppose a byte flips in a frame that was synced after the last synced END, and then a power loss discards the buffered END. Recovery reads that frame as the torn tail, and it may drop acked commits after the flip. The window is bounded by `end_groups` (64 by default). For sparse writes it can span idle intervals until the next END sync. A single fault, a flip or a crash alone, is always handled exactly.
+**The residual this rule leaves** (stated, two faults; damage case D6): suppose a byte is damaged in an acknowledged frame past the END on disk, and then the writer dies without closing. A process death is enough; no power loss is needed. Recovery reads that frame as the torn tail and opens without an error. It drops the frame's commit and every later commit in the segment. The frames at risk are the ones END does not cover:
+
+- **After a process death:** the groups acknowledged since END was last written. That is at most `end_groups` (64 by default), and normally `end_interval_ms` (10 ms) plus one group write.
+- **After a power loss:** the groups acknowledged since END was last synced. That is at most `end_groups`. For sparse writes it can span idle intervals until the next END sync.
+
+A whole frame after the bad one is no evidence of damage, so recovery cannot refuse here. A group is one write of several commits, and a power loss inside it can lose an early frame and keep a later one whole, with neither acknowledged. A single fault, a flip or a crash alone, is always handled exactly.
 
 ### 3.4b Idle deactivation and on-demand activation (Directory Stores)
 

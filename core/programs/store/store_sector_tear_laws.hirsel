@@ -37,8 +37,12 @@ type StHit {
 type StTrial = Early | Late | Elsewhere | Hit(std.sim.world.Receipt, std.sim.fs.Fs)
 
 fn st_options(group_bytes: Option[u64]) -> OpenPlan {
+    st_group_options(1, group_bytes)
+}
+
+fn st_group_options(group_commits: u32, group_bytes: Option[u64]) -> OpenPlan {
     let mut o = default_settings()
-    o.group_commits = Some(1)
+    o.group_commits = Some(group_commits)
     o.group_bytes = group_bytes
     o.pack_bytes = Some(65536)
     o.checkpoint_bytes = Some(1048576)
@@ -585,6 +589,181 @@ fn test_store_sector_tear_tail_block_pinned(tasks: Tasks) -> Result[(), String] 
 @test
 fn test_store_sector_tear_tail_block_forked(tasks: Tasks) -> Result[(), String] waits {
     st_law(tasks, ST_FORKED, None, 10, false)
+}
+
+// The commits of the groups: values of 408 bytes, each followed by three of
+// 8, so a write spans several sectors and a short frame fits in one.
+fn st_group() -> List[List[(u64, Option[u8])]] {
+    let mut group: List[List[(u64, Option[u8])]] = list.new()
+    for i in 0u64 .. 16 {
+        let mut one: List[(u64, Option[u8])] = list.new()
+        list.push(
+            mut one,
+            (
+                i,
+                Some(
+                    if i % 4 == 0 {
+                        5u8
+                    } else {
+                        4u8
+                    },
+                ),
+            ),
+        )
+        list.push(mut group, take one)
+    }
+    take group
+}
+
+type StGroupTrial = Before | After | Refused(std.sim.world.Receipt, List[u64], std.sim.fs.Fs)
+
+// One mount of `image` with EIO scripted at `site`: the group's commits, none
+// awaited before the last. Returns the refused journal write and the offset
+// at which each commit's frame ends.
+fn st_group_trial(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    rows: Table[u64, Bytes],
+    site: u64,
+) -> StGroupTrial waits {
+    let (
+        tx,
+        rx,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(CSIM_TAP)
+    let mut plan = std.sim.world.plan(2)
+    std.sim.world.script(mut plan, site, Eio)
+    let (
+        d,
+        server,
+    ) = sim_disk_mount_tapped(tasks, c, take image, take plan, CSIM_ROOM, Some(take tx))
+    let opened = match host.open_dir(d, "s") {
+        Ok(dir) => open_funded(tasks, dir, c, r, clone(options)),
+        Error(e) => Error(Io(e)),
+    }
+    let mut db = match take opened {
+        Ok(take db) => take db,
+        Error(_) => {
+            let _ = sim_disk_unmount(take d, take server)
+            return Before
+        },
+    }
+    let mut ends: List[u64] = list.new()
+    let mut last: Option[Ticket] = None
+    for edits in st_group() {
+        if let Ok(ticket) = st_append(mut db, "", rows, edits) {
+            list.push(mut ends, file_end(db))
+            last = Some(ticket)
+        }
+    }
+    let settled = match last {
+        Some(ticket) => durable(mut db, ticket),
+        None => Ok(()),
+    }
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    let after = sim_disk_unmount(take d, take server)
+    if list.len(ends) != list.len(st_group()) {
+        return Before
+    }
+    if let Ok(()) = settled {
+        return After
+    }
+    while let Ok(take receipt) = channel.try_receive(rx) forever {
+        if let Refused = receipt.outcome {
+            if csim_journal_segment(receipt.path) && receipt.len != 0 {
+                return Refused(take receipt, take ends, take after)
+            }
+        }
+    }
+    Before
+}
+
+// One sweep over the group's journal writes. Returns how many whole frames
+// the cuts left past a torn one.
+fn st_group_sweep(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    image: std.sim.fs.Fs,
+    rows: Table[u64, Bytes],
+    closed: CsimWorld,
+) -> Result[u64, String] waits {
+    let sector = std.sim.fs_disk.SECTOR
+    let mut stranded = 0u64
+    for site in 0u64 .. 4096 {
+        for mode in 0u64 .. 3 {
+            let (
+                refused,
+                ends,
+                take stopped,
+            ) = match st_group_trial(tasks, c, r, options, clone(image), rows, site) {
+                Before => break,
+                After => return Ok(stranded),
+                Refused(take receipt, take at, take fs) => (take receipt, take at, take fs),
+            }
+            let mut crashed = take stopped
+            let mut cut = st_cut(mode, (refused.at % sector + refused.len + sector - 1) / sector)
+            std.sim.fs.crash(mut crashed, mut cut)
+            let mut torn: List[std.sim.world.Receipt] = list.new()
+            std.sim.fs.torn_writes(crashed, mut torn)
+            let _ = st_check_torn(torn, refused, mode, false)?
+            let Torn(tear) = torn[0].outcome else {
+                return Error("sector tear: torn_writes held a receipt that is not Torn")
+            }
+            let kept = st_sectors(tear.kept)
+            let mut want: CsimWorld = clone(closed)
+            let mut start = 72u64
+            let mut broken = false
+            let group = st_group()
+            for i in 0 .. list.len(group) {
+                let mut whole = ends[i] <= refused.at + refused.len
+                // A sector the cut dropped keeps the bytes before this write.
+                let from = std.order.max(start, refused.at)
+                for s in st_sectors(tear.candidates) {
+                    if from < ends[i]
+                        && s < ends[i]
+                        && s + sector > from
+                        && !list.contains(kept, s) {
+                        whole = false
+                    }
+                }
+                if !whole {
+                    broken = true
+                } else if broken {
+                    stranded += 1
+                } else {
+                    st_apply(mut want, "", group[i])
+                }
+                start = ends[i]
+            }
+            st_recover(tasks, c, r, options, take crashed, rows, take want, "")?
+        }
+    }
+    Error("sector tear: no site was past the group")
+}
+
+// A group is one journal write of several commits, none acknowledged before
+// all of it is durable. A cut inside it can lose an early frame and keep a
+// later one whole, so a whole frame past a bad one is no evidence of damage
+// (§3.4 step 5): open succeeds with the commits before the first frame cut
+// short, and with none after it.
+@test
+fn test_store_sector_tear_group(tasks: Tasks) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let (c, _) = provide.clock(0, ST_CUT_WALL)
+    let options = st_group_options(16, None)
+    let (image, rows, closed, _) = st_prefix(tasks, c, r, options, ST_PLAIN)?
+    // The worker's timing decides which commits share a write.
+    for _ in 0u64 .. 50 {
+        if st_group_sweep(tasks, c, r, options, image, rows, closed)? != 0 {
+            return Ok(())
+        }
+    }
+    Error("sector tear: no cut kept a whole frame past a torn one")
 }
 
 // An oversized frame: with group_bytes 16384 the group buffer holds 8192
