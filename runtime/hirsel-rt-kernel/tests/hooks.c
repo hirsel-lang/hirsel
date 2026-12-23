@@ -316,6 +316,7 @@ static void refusals(void) {
     assert(!pthread_barrier_destroy(&both));
 }
 
+extern void service_tests(void);
 int main(int argc,char **argv) {
     assert(argc==2);
     if (!strcmp(argv[1],"slots")) slots();
@@ -323,6 +324,7 @@ int main(int argc,char **argv) {
     else if (!strcmp(argv[1],"serving")) serving();
     else if (!strcmp(argv[1],"statuses")) statuses();
     else if (!strcmp(argv[1],"refused")) refusals();
+    else if (!strcmp(argv[1],"services")) service_tests();
     else {
         W input[64] = {4096}, len;
         hirsel_core_law_timing_init();

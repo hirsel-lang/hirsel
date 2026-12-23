@@ -9,7 +9,10 @@ typedef uintptr_t W;
 typedef uint8_t B;
 typedef struct { W value, error, written; B status, kind; } Result;
 typedef struct { W data, len, cap; } Buffer;
+typedef struct Cause { W data, len, cap, site; struct Cause *next; } Cause;
 typedef B (*Entry)(W,W,B *);
+extern Cause *hirsel_core_causes_take(W);
+extern void hirsel_core_causes_drop(Cause *);
 extern B hirsel_core_run(W *,Entry), hirsel_core_test_run_last(W *,Entry);
 extern B hirsel_core_test_run_scripted(W *,Entry,W);
 extern B hirsel_core_os_run_sim_world(W *,W,W,Entry,B,B,B);
@@ -81,6 +84,12 @@ static void ports(W ctx) {
     assert(hirsel_core_port_fill(ctx,net.written,id,&b,0).value == 3 && !memcmp(output,"aba",3));
     assert(!hirsel_core_port_reply(ctx,net.written,id,1,2,3,4,5,6,7,0).status);
     assert(reply[0] == 1 && reply[6] == 7 && !port->held && hirsel_core_call_word(ctx,id,0,0).status);
+    // The wrong port, the unfit buffer and the finished call each leave their cause.
+    Cause *causes = hirsel_core_causes_take(ctx);
+    W refused = 0;
+    for (Cause *c = causes; c; c = c->next) ++refused;
+    assert(refused == 3);
+    hirsel_core_causes_drop(causes);
     assert(hirsel_core_provide_stdout(ctx,1,16,0).value && hirsel_core_provide_stderr(ctx,1,16,0).value);
 }
 
@@ -106,7 +115,8 @@ static B exercise(W ctx,W cfg,B *out) {
 }
 
 void service_tests(void) {
-    W cfg[32] = {65536}, input[32] = {65536}, flows = 0;
+    // The launcher configuration ends with its core count, at word 38.
+    W cfg[32] = {65536}, input[39] = {65536}, flows = 0;
     cfg[6] = 81;
     cfg[17] = (W)describe;
     assert(!setenv("HIRSEL_LAWS","1",1));
@@ -117,7 +127,8 @@ void service_tests(void) {
     assert(hirsel_core_run(cfg,exercise)==32 && emitted==1);
     assert(hirsel_core_test_run_last(cfg,simple)==32);
     assert(hirsel_core_test_run_scripted(cfg,simple,37)==32);
-    assert(hirsel_core_os_run_recording_with_units(input,0,0,simple,0,0,0,1,1,false)==103);
+    // A descriptor index without its spawn table is refused before either is read.
+    assert(hirsel_core_os_run_recording_with_units(input,0,0,simple,0,0,0,1,0,false)==103);
     assert(hirsel_core_os_run_sim_world(input,0,0,simple,0,1,0)==103 && runs==3);
     assert(hirsel_core_os_run_sim_world(input,0,0,simple,0,0,0)==32 && runs==4);
     hirsel_core_test_flow_run(true,4096,(W)&flows,flow);
