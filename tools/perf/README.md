@@ -105,7 +105,7 @@ has a 900-second TTL in case the operator itself is lost.
 
 # Work the worker pool has no room for
 
-`hirsel-perf boat overflow REQUEST [--machine small|default|large] [--base]` runs test work on one new
+`hirsel-perf boat overflow REQUEST [--machine small|default|large] [--base] [--now]` runs test work on one new
 Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
 
 ```json
@@ -116,6 +116,7 @@ Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
 
 `files` lists checkout paths, one a line. The guest checks both archives and the compiler image before
 it runs a part. `--base` starts from the runner snapshot. The command never changes a snapshot.
+`--now` does not look at the pool. It is for measuring what a guest costs, not for work.
 
 It first looks at the test slot of every machine in the deployment's `pool`, each a `destination` and
 a `known_hosts` path. With a free slot, or no machine that answers, it sends the caller to the pool.
