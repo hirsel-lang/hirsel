@@ -1610,8 +1610,6 @@ Their counts cover every round: `dependency_visits` counts the declarations the 
 proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
 
-`parse_write`, within `source_read_parse`, is the time spent saving newly parsed files.
-
 Reading what an earlier compile saved has rows of its own, within the phase or check stage that
 did the reading. `bytes` is what was read, after decryption, and one row adds up every read of
 its kind there:
@@ -1621,6 +1619,17 @@ its kind there:
 | `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
+
+Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
+others are within `save`. `bytes` is the size before compression and encryption:
+
+| Stage | Work | `count` |
+| --- | --- | --- |
+| `parse_write` | Saving newly parsed files and their index. | Files written, with the index |
+| `history_encode` | Encoding and hashing what the compile made. | Objects |
+| `history_lock` | Waiting for another command that is saving to the same cache. | 0 |
+| `object_write` | Writing the objects that the cache does not have. | Objects written |
+| `history_write` | Updating the index, and removing objects that no saved compile uses. | Compiles in the index |
 
 `result.invalidation` counts the bodies the command `reused`, on the strength of their saved
 proofs, and `rechecked`. A body counts once in the two together, however many rounds and checks
@@ -1679,12 +1688,13 @@ was read), `serialization_ns` (packing and signing), `upload_ns` (requests that 
 `hirsel test` reports the phases `plan`, `lookup` (reading recorded passes), `wait` (for another
 run of the same tests), `inputs`, `parse`, `check`, `case_check`, `setup` (choosing the image's
 runtime and grants), `keys` (working out what each test depends on and which passes still hold),
-`lower`, `codegen`, `link`, `prepare` and `run`. `result.phases`, `result.profile` and
-`result.stages` have one row per name, which adds up every package it builds, and the trace has
-each phase where it ran. Reading the sources and choosing the tests is `plan`. A plan that has to
-parse reports that as `parse`, and the trace shows `plan` before and after it. Within `run`, `test_startup` and `test_body` sum the time the test processes
-took to start and to run, and `cleanup` is the time spent removing their directories. Counters
-cover the compiler and not those processes.
+`lower`, `codegen`, `link`, `save` (keeping compiled functions for the next build), `prepare` and
+`run`. `result.phases`, `result.profile` and `result.stages` have one row per name, which adds up
+every package it builds, and the trace has each phase where it ran. Reading the sources and
+choosing the tests is `plan`. A plan that has to parse reports that as `parse`, and the trace
+shows `plan` before and after it. Within `run`, `test_startup` and `test_body` sum the time the
+test processes took to start and to run, and `cleanup` is the time spent removing their
+directories. Counters cover the compiler and not those processes.
 
 `--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
 to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
