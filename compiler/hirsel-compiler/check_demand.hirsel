@@ -25,7 +25,9 @@ pub type LoanDemand {
     observations: List[(u64, u32, u32)],
     exits: List[(u32, source.syntax.ExprId)],
     arguments: List[(u64, source.syntax.ExprId)],
-    bindings: List[(u32, source.syntax.ExprId)]
+    bindings: List[(u32, source.syntax.ExprId)],
+    // The values that a viewed `if`, `match`, block or `loop` gives as its own.
+    joined: Map[u32, bool]
 }
 
 fn no_demand() -> LoanDemand {
@@ -39,6 +41,7 @@ fn no_demand() -> LoanDemand {
         exits: ir.empty_list(),
         arguments: ir.empty_list(),
         bindings: ir.empty_list(),
+        joined: map.new(),
     )
 }
 
@@ -198,6 +201,111 @@ fn exit_inputs(
             loan_inputs(m, c, exits, exit.1, mut xs)
         }
     }
+}
+
+// LANG-11: an `if`, `match`, labelled block or `loop` whose value is not moved only lends a place
+// an arm names. Beside an arm that gives an owned value it would have to copy that place, so a
+// type `clone` refuses is refused here. Runs once `e` is walked and the names under it are known.
+fn lent_beside_owned(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    match source.syntax.expr(m, e) {
+        If(no: Some(_), ..) | Match(..) | Loop(..) | Block(..) => {}
+        _ => return Ok(()),
+    }
+    let t = c.types[int.widen(e.index)]
+    if map.get(c.demand.joined, e.index) != None || !owning_type(m, c, t) { return Ok(()) }
+    let mut lent: Option[source.syntax.ExprId] = None
+    let mut owned = false
+    joined_values(m, c, w, e, false, mut lent, mut owned)
+    let Some(x) = lent else { return Ok(()) }
+    if !owned || !unique_storage(m, c, t, true) && !open_parameter(m, w, c, x) { return Ok(()) }
+    let at = source.syntax.expr_span(m, x)
+    let name = source_text(m, int.widen(at.start), int.widen(at.start) + int.widen(at.len))
+    let way = if lent_place(m, c, w, x) { ir.cat3("write `take ", name, "`") } else { "take it in the pattern" }
+    Error(refuse(m, token_of(m, x), "LANG-11", ir.cat5(
+        "`", name, "` is only viewed here, but another arm gives an owned value: ", way, ", or make every arm a view",
+    )))
+}
+
+// Notes the values viewed `e` gives as its own: the outermost such expression judges them all,
+// once the locals of the blocks inside it, which their exits move out, have ended.
+fn note_joined(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) {
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => {
+            ir.map_insert(mut c.demand.joined, y.index, true)
+            ir.map_insert(mut c.demand.joined, n.index, true)
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) { ir.map_insert(mut c.demand.joined, m.arms[i].body.index, true) },
+        Block(..) | Loop(..) => for x in block_ends(m, e) { ir.map_insert(mut c.demand.joined, x.index, true) },
+        _ => {}
+    }
+}
+
+// Whether an arm of `e` gives an owned value, and the first that names a place it does not take.
+// `inner` when `e` is an arm of a `match` on such a place, whose pattern names are views of it.
+fn joined_values(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, inner: bool,
+    mut lent: Option[source.syntax.ExprId], mut owned: bool,
+) {
+    if c.types[int.widen(e.index)] == types.NEVER { return }
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => {
+            joined_values(m, c, w, y, inner, mut lent, mut owned)
+            joined_values(m, c, w, n, inner, mut lent, mut owned)
+        }
+        Block(..) => for x in block_ends(m, e) { joined_values(m, c, w, x, inner, mut lent, mut owned) },
+        Loop(..) => for x in exit_values(m, e) { joined_values(m, c, w, x, inner, mut lent, mut owned) },
+        Match(subject: s, arms: r, ..) => {
+            let of = lent_place(m, c, w, s) || borrowed(m, c, w, s)
+            for i in low(r) .. high(r) { joined_values(m, c, w, m.arms[i].body, of, mut lent, mut owned) }
+        }
+        _ => if lent_place(m, c, w, e) || inner && pattern_view(c, w, e) {
+            if lent == None { lent = Some(e) }
+        } else if !borrowed(m, c, w, e) {
+            owned = true
+        },
+    }
+}
+
+// Whether `e` names an owned local still in scope, or a field of one.
+fn lent_place(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Name(..) => {
+            let at: u64 = int.widen(e.index)
+            if c.kind[at] != LOCAL || !w.owning[int.widen(c.target[at]) - w.base] { return false }
+            for local in w.active { if local == c.target[at] { return true } }
+            false
+        }
+        Field(base: b, ..) => c.kind[int.widen(e.index)] == FIELD && lent_place(m, c, w, b),
+        Ascribe(value: x, ..) => lent_place(m, c, w, x),
+        _ => false,
+    }
+}
+
+fn pattern_view(c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    c.kind[at] == LOCAL && w.views[int.widen(c.target[at]) - w.base]
+}
+
+// Whether `x` names a parameter whose written type holds a type parameter `clone` refuses.
+fn open_parameter(m: source.syntax.Module, w: Flow, c: Ctx, x: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(x.index)
+    if c.kind[at] != LOCAL || int.widen(c.target[at]) - w.base >= int.widen(w.params.len) { return false }
+    let empty = source.syntax.Range(start: 0, len: 0)
+    for i in c.generic.functions .. list.len(m.functions) {
+        if m.functions[i].params.start != w.params.start { continue }
+        let Some(row) = instance_row(c.generic.instances, GENERIC_FUNCTION, ir.narrow(i)) else { continue }
+        let f = m.functions[int.widen(c.generic.instances.rows[row].template)]
+        let mut bound: List[u32] = ir.empty_list()
+        for k in low(f.generics) .. high(f.generics) {
+            let mut copies = false
+            for word in ["plain", "shareable", "codec", "inert"] {
+                copies = copies || formal_bound(m, ir.narrow(k), empty, word)
+            }
+            ir.push(mut bound, if copies { 0 } else { NONE })
+        }
+        return open(m, f.generics, bound, m.params[low(f.params) + int.widen(c.target[at]) - w.base].ty)
+    }
+    false
 }
 
 // Every value that leaves the labelled block or loop `e` by `break`.
