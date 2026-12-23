@@ -640,7 +640,7 @@ program adds its own with two calls from `core.prof`:
 
 - `prof.memory_point(name, count)` writes a line. `count` is any number the
   program wants beside the figures, such as a cycle count.
-- `prof.memory_cache(name, bytes, cap)` states what one of the program's
+- `prof.memory_cache(name, held, cap)` states what one of the program's
   caches holds now, and its cap or `None`. Later lines repeat it until the
   next call with that name.
 
