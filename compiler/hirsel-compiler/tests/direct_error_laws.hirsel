@@ -335,3 +335,138 @@ fn direct_fail_retains_long_messages_after_frame_cleanup() {
         assert(seen)
     }
 }
+
+fn lanes_and_a_call() -> String {
+    #|fn climb(n: u64) -> u64 {
+    #|    let mut product = 1u64
+    #|    for k in 1u64 .. n + 1 { product *= k }
+    #|    product
+    #|}
+    #|fn matching(a: u64, b: u64) -> u64 {
+    #|    let left: Simd[u64, 2] = simd.from([a, b])
+    #|    let right: Simd[u64, 2] = simd.splat(b)
+    #|    climb(simd.bitmask(simd.eq(left, right)))
+    #|}
+    #|
+}
+
+// Each program calls only its own functions, so no reference may stay open. Packed operations
+// are calls in the lowered body and instructions in the emitted one.
+@test
+fn object_references_follow_the_emitted_body() {
+    let splat =
+        #|fn under(limit: f64, x: f64) -> u64 noalloc {
+        #|    let v: Simd[f64, 4] = simd.splat(x)
+        #|    simd.bitmask(simd.le(v, simd.splat(limit)))
+        #|}
+        #|
+    let escape =
+        #|fn settled(cols: List[f64], rows: u64) -> u64 noalloc {
+        #|    let four: Simd[f64, 4] = simd.splat(4.0)
+        #|    let mut total = 0u64
+        #|    for row in 0u64 .. rows {
+        #|        let im: Simd[f64, 4] = simd.splat((float.from_int(row) : f64) * 0.5 - 1.0)
+        #|        let mut at = 0u64
+        #|        while at < rows {
+        #|            let re: Simd[f64, 4] = list.lanes(cols, at)
+        #|            let mut x: Simd[f64, 4] = simd.splat(0.0)
+        #|            let mut y = x
+        #|            let mut live = 15u64
+        #|            let mut left = 6u64
+        #|            while left > 0 && live != 0 {
+        #|                for _ in 0u64 .. 3 {
+        #|                    let xy = simd.mul(x, y)
+        #|                    x = simd.add(simd.sub(simd.mul(x, x), simd.mul(y, y)), re)
+        #|                    y = simd.add(simd.add(xy, xy), im)
+        #|                }
+        #|                live = simd.bitmask(simd.le(simd.add(simd.mul(x, x), simd.mul(y, y)), four))
+        #|                left -= 1
+        #|            }
+        #|            total += (int.widen(int.count_ones(live)) : u64)
+        #|            at += 4
+        #|        }
+        #|    }
+        #|    total
+        #|}
+        #|
+    let mixed =
+        #|fn collatz(n: u64, depth: u64) -> u64 noalloc {
+        #|    if n < 2 || depth == 0 { return depth }
+        #|    if n % 2 == 0 { collatz(n / 2, depth - 1) } else { collatz(3 * n + 1, depth - 1) }
+        #|}
+        #|fn mixed(cols: List[f64], n: u64) -> u64 noalloc {
+        #|    let mut sum = collatz(n, 9)
+        #|    let limit: Simd[f64, 4] = simd.splat(2.0)
+        #|    let mut at = 0u64
+        #|    while at < n {
+        #|        let v: Simd[f64, 4] = list.lanes(cols, at)
+        #|        let low = simd.bitmask(simd.le(v, limit))
+        #|        sum += collatz(low, 5)
+        #|        sum += simd.bitmask(simd.le(simd.add(v, v), limit))
+        #|        at += 4
+        #|    }
+        #|    sum + collatz(sum, 3)
+        #|}
+        #|
+    let mut refused = string.new()
+    for (
+        name,
+        text,
+        functions,
+    ) in [("splat", splat, 1u64), ("escape", escape, 1u64), ("mixed", mixed, 2u64), ("lanes", lanes_and_a_call(), 2u64)] {
+        let mut m = result.unwrap(check.read(clone(string.as_bytes(text)), 65536))
+        let c = result.unwrap(check.check(mut m))
+        match native.objects(m, c) {
+            Ok(have) => assert(have == (functions, 0)),
+            Error(why) => ir.put_text(mut refused, "\(name): \(why)\n"),
+        }
+    }
+    assert(refused == "")
+}
+
+@test
+fn object_references_refuse_a_corrupt_call_beside_packed_operations() {
+    let mut m = result.unwrap(check.read(clone(string.as_bytes(lanes_and_a_call())), 65536))
+    let c = result.unwrap(check.check(mut m))
+    let mut bs = result.unwrap(native.bodies(m, c))
+    let mut good: List[member.Member] = list.new()
+    for i in 0u64 .. list.len(bs) {
+        list.push(
+            mut good,
+            result.unwrap(native.compile_target(bs[i], int.narrow(i), member.X86_64Linux)),
+        )
+        let mut work = lower.no_passes()
+        if let Some(take w) = result.unwrap(lower.compiled_body(bs[i], mut work, native.clock_ns)) {
+            bs[i] = take w
+        }
+    }
+    assert(direct_check.object_references(bs, good) == Ok(0))
+    assert(good[1].refs[0].target == member.Function(0))
+
+    let mut target = clone(good)
+    target[1].refs[0].target = member.Function(7)
+    assert(
+        direct_check.object_references(bs, target)
+            == Error((1, direct_check.Unresolved(reference: 0))),
+    )
+    let mut offset = clone(good)
+    offset[1].refs[0].field += 1
+    assert(
+        direct_check.object_references(bs, offset) == Error((1, direct_check.Field(reference: 0))),
+    )
+    let mut site = clone(good)
+    site[1].exec.calls[0] += 1
+    assert(
+        direct_check.object_references(bs, site) == Error((1, direct_check.Pattern(reference: 0))),
+    )
+    // A jump, E9, in place of the call, E8.
+    let mut opcode = clone(good)
+    let code = option.unwrap(member.code_section(opcode[1]))
+    let at = opcode[1].sections[code].start + opcode[1].refs[0].insn
+    assert(opcode[1].bytes[at] == 0xE8)
+    opcode[1].bytes[at] = 0xE9
+    assert(
+        direct_check.object_references(bs, opcode)
+            == Error((1, direct_check.Metadata(at: good[1].refs[0].insn))),
+    )
+}
