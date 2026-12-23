@@ -1701,16 +1701,19 @@ includes per-stream blocks, terminal flags on stream grants, SCRAM frames
 ([secrets](spec/tls.md#tls-5-secrets)), `SEND_SECRET` designation lists, `Cred` grant and
 fetch frames ([credential grants](spec/tls.md#tls-7-credential-grants)), and the 32-byte
 build digest at the end of launch metadata. The launch metadata starts with a flags byte:
-1 describe, 2 managed, 4 wake, 8 explicit `n_place`, 16 witness, 32 caller birth. With the
+1 describe, 2 managed, 4 wake, 8 explicit `n_place`, 16 witness, 32 caller birth,
+64 nonzero core count. With the
 other bits clear, the low three bits are 0, 1, 2, 4 or 6; 16 requires 4 and 32 requires 2.
 A managed launch then holds the length-prefixed `Metadata::serving_fields()` bytes, the
 only place its digest, target, `n_place`, idle time and witness appear; replay decodes
 them with `Metadata::from_serving_fields` and requires the wake, explicit and witness bits
 to match them. An unmanaged launch holds the digest, target, `n_place` and, when flagged,
 the idle time and witness version. Bit 32 adds the 41-byte calling PlaceKey, checked with
-`exchange::valid_birth`. Immediately before the digest, a little-endian
-`u64` records the effective contained Wasm stack allowance in bytes. Root and helper replays
-use this value when they create their engine. A replay refuses tapes written by earlier
+`exchange::valid_birth`. A little-endian `u64` records the effective contained Wasm
+stack allowance in bytes. Root and helper replays use it when they create their engine.
+When bit 6 is set, a varint between that allowance and the digest records the core
+count. The standalone reader rejects zero and counts above `u32.MAX` in this field.
+A replay refuses tapes written by earlier
 formats. The format is not part of the language and a replay reads only tapes its own build
 admits; its pinned executable reads that layout, and the host uses the checked block-zero
 prefix through the launch arguments to find and verify the pin.
