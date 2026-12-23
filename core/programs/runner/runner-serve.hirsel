@@ -560,6 +560,54 @@ fn reserve_head_operations(
     Ok((head, operation_budget))
 }
 
+type PlaceChild: send = ManagedWriter | DialServer
+
+// The parent can be joining us during teardown. Never wait for it to drain
+// the lifecycle inbox, and never rely on that inbox having a free slot.
+resource type PlaceChildExit: send {
+    lost: Sender[PlaceChild],
+    events: Sender[LifeEvent],
+    child: PlaceChild,
+} drop(exit) {
+    // try_send-drop-ok: the first lost child ends the Place.
+    let _ = channel.try_send(exit.lost, exit.child)
+    // try_send-drop-ok: a full inbox already wakes the Place to check lost.
+    let _ = channel.try_send(exit.events, ChildLost)
+}
+
+fn disarm_child(take exit: PlaceChildExit) {
+    let PlaceChildExit(lost: _, events: _, child: _) = take exit
+}
+
+fn run_place_child[X: send](
+    take exit: PlaceChildExit,
+    take job: X,
+    run: fn(take X) -> () waits,
+) waits {
+    run(take job)
+    disarm_child(take exit)
+}
+
+fn spawn_place_child[X: send](
+    tasks: Tasks,
+    bytes room: u64,
+    lost: Sender[PlaceChild],
+    events: Sender[LifeEvent],
+    child: PlaceChild,
+    take job: X,
+    run: fn(take X) -> () waits,
+) -> Result[Task[()], Capacity] {
+    let exit = PlaceChildExit(lost: channel.sender(lost), events: channel.sender(events), child)
+        ?=> |(cap, _)| cap
+    match task.try_spawn(tasks, bytes room, take exit, take job, run, run_place_child) {
+        Ok(take handle) => Ok(take handle),
+        Error((cap, (take unused, _, _))) => {
+            disarm_child(take unused)
+            Error(cap)
+        },
+    }
+}
+
 fn settle_head_launch(
     take launched: Result[Task[()], Capacity],
     mut loan: Option[WorkspaceLoan[()]],
@@ -920,10 +968,16 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
     let head_run: fn(take ManagedHead[G, H, S, A]) -> () waits = head_ended
     // The head is the place's largest task; a root limit too small for it is a resource
     // failure that names the bytes, not a fault at this line.
-    let launched = match task.try_spawn(tasks, bytes opening, take head_job, head_run) {
-        Ok(take running) => Ok(take running),
-        Error((cap, _)) => Error(cap),
-    }
+    let (lost, failures): (Sender[PlaceChild], Receiver[PlaceChild]) = channel.new(1u64)
+    let launched = spawn_place_child(
+        tasks,
+        bytes opening,
+        lost,
+        to,
+        ManagedWriter,
+        take head_job,
+        head_run,
+    )
     let heading = settle_head_launch(take launched, mut loan)?
     let mut unused_serve_inputs = Some((
         take proxies,
@@ -935,6 +989,7 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
         take pub_round_reader,
     ))
     let seed = PlaceLoopSeed(
+        failures: take failures,
         loan: take loan,
         explicit_share,
         changes: take changes,
@@ -1030,8 +1085,16 @@ fn serve_place_until_end[G: send, H: shareable + inert + send, S: send, A: send]
             )
             let grant = dial_serve_grant(limit, wire_config.socket.max_frame, wire_total, slots)?
             let run: fn(take DialServe[G, H]) -> () waits = run_dial_serve
-            let task_handle = task.try_spawn(tasks, bytes grant, take job, run)
-                ?=> |(cap, _)| hosting_shortage(cap)
+            let task_handle = spawn_place_child(
+                tasks,
+                bytes grant,
+                lost,
+                to,
+                DialServer,
+                take job,
+                run,
+            )
+                ?=> hosting_shortage
             return Ok((LocalServe(take task_handle), DialControl(take serve_to), None))
         }
         let ServePorts(

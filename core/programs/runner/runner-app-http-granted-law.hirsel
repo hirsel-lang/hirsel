@@ -1204,7 +1204,7 @@ type PlaceWedgeRig {
     head_to: Sender[HeadInput],
     head_held: Receiver[HeadInput],
     serve_asked: Receiver[()],
-    head_hold: Sender[()],
+    head_hold: Sender[bool],
     done: Receiver[bool],
     place: Task[()],
 }
@@ -1215,7 +1215,7 @@ type PlaceWedgeRun: send {
     inbox: Receiver[LifeEvent],
     head_to: Sender[HeadInput],
     serve_asked: Sender[()],
-    hold: Receiver[()],
+    hold: Receiver[bool],
     clock: Clock,
     tasks: Tasks,
     idle: Option[u64],
@@ -1223,27 +1223,33 @@ type PlaceWedgeRun: send {
     done: Sender[bool],
 }
 
-fn place_wedge_head(take hold: Receiver[()]) -> () waits {
-    let _ = channel.receive(hold)
+fn place_wedge_head(take hold: Receiver[bool]) -> () waits {
+    if let Ok(true) = channel.receive(hold) {
+        fail("head stopped with a client waiting")
+    }
 }
 
 fn place_wedge_vote(take to: Sender[LifeEvent], head: bool) -> () waits {
     idle_vote(to, head, None)
 }
 
-// The serve Unit's stand-in reports an idle check and ends once a wake finds the drain
-// deadline past; it answers nothing else.
+// Stand in for a stalled session task. Accept history requests but leave
+// their callers waiting while the Place handles a child failure.
 fn place_wedge_serve(
-    take control: Inbox[ServeControl],
-    take lifecycle: core.Reader[ServeLifecycle],
-    take to: Sender[LifeEvent],
-    take asked: Sender[()],
-    c: Clock,
+    take job: (
+        Inbox[ServeControl],
+        core.Reader[ServeLifecycle],
+        Sender[LifeEvent],
+        Sender[()],
+        Clock,
+    ),
 ) -> () waits {
+    let (take control, take lifecycle, take to, take asked, c) = take job
     while let Ok(take ctrl) = conn.receive(control) {
         match take ctrl {
-            CtrlCheckIdle => {
-                // try_send-drop-ok: the law reads one idle check
+            CtrlHistoryOpen(2u64, ..) => fail("session task stopped during history open"),
+            CtrlHistoryOpen(..) | CtrlCheckIdle => {
+                // try_send-drop-ok: one outstanding request at a time
                 let _ = channel.try_send(asked, ())
             },
             CtrlWake => {
@@ -1304,7 +1310,17 @@ fn place_wedge_run(take run: PlaceWedgeRun) -> () waits {
     let current = copy_status(latest.read(status))
     let initial: Option[DrainWindow] = None
     let CutActivity(root: take cut, ..) = result.unwrap(cut_activity())
-    let heading = task.spawn(tasks, bytes 4096u64, take hold, place_wedge_head)
+    let (lost, failures): (Sender[PlaceChild], Receiver[PlaceChild]) = channel.new(1u64)
+    let heading = result
+        .unwrap(spawn_place_child(
+        tasks,
+        bytes 4096u64,
+        lost,
+        to,
+        ManagedWriter,
+        take hold,
+        place_wedge_head,
+    ))
     let (take wedge_life_pub, wedge_life_rd) = new_lifecycle_register()
     let (take listen, _dialing) = result.unwrap(local_listen())
     let serve_events = channel.sender(to)
@@ -1325,6 +1341,7 @@ fn place_wedge_run(take run: PlaceWedgeRun) -> () waits {
         None => None,
     }
     let seed = PlaceLoopSeed(
+        failures: take failures,
         loan: take loan,
         explicit_share: false,
         changes: list.new(),
@@ -1392,16 +1409,22 @@ fn place_wedge_run(take run: PlaceWedgeRun) -> () waits {
             Receiver[Sender[ServeChargeSample]],
         ) = channel.new(1u64)
         let (workers_ask, _workers): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(1u64)
-        let serving = task.spawn(
+        let serving = result
+            .unwrap(spawn_place_child(
             tasks,
             bytes 16384u64,
-            take control,
-            posted.reader(wedge_life_rd),
-            channel.sender(serve_events),
-            channel.sender(serve_asked),
-            c,
+            lost,
+            serve_events,
+            DialServer,
+            (
+                take control,
+                posted.reader(wedge_life_rd),
+                channel.sender(serve_events),
+                channel.sender(serve_asked),
+                c,
+            ),
             place_wedge_serve,
-        )
+        ))
         let relays = ServeBridges(
             head_ingress: task.spawn(tasks, bytes 4096u64, empty_place_wire_reader),
             pub_relay: task.spawn(tasks, bytes 4096u64, empty_place_wire_reader),
@@ -1454,7 +1477,7 @@ fn place_wedge_with_loan(
     let (to, inbox): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(12u64)
     let (head_to, head_held): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(child_slots)
     let (serve_asked_to, serve_asked): (Sender[()], Receiver[()]) = channel.new(1u64)
-    let (head_hold, hold): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (head_hold, hold): (Sender[bool], Receiver[bool]) = channel.new(1u64)
     let (done_to, done): (Sender[bool], Receiver[bool]) = channel.new(1u64)
     let run = PlaceWedgeRun(
         returns: take returns,
@@ -1576,6 +1599,45 @@ fn place_wedge_receive_serve(c: Clock, asked: Receiver[()]) -> bool waits {
         Ok(()) => true,
         _ => false,
     }
+}
+
+@test
+fn lost_place_child_ends_waiting_history_open(tasks: Tasks) -> Result[(), String] waits {
+    let (take world, c) = std.sim.world.new(1u64, 0u64, 0u64)
+    let ticker = task.spawn(tasks, bytes 65536u64, take world, std.sim.world.drive_until_cancelled)
+    for open in [1u64, 2u64] {
+        let (reports, host_end): (Sender[HostOut], Receiver[HostOut]) = channel.new(1u64)
+        let rig = place_wedge_rig(c, tasks, Some(1u64), 4u64, Some(take reports))
+        let (
+            pub_to,
+            _held,
+        ): (Sender[PublisherMessage[Never]], Receiver[PublisherMessage[Never]]) = channel.new(1u64)
+        result.unwrap(channel.send(rig.to, Published(PlainPost(take pub_to))))
+        result.unwrap(channel.send(rig.to, ServePrepared))
+        result.unwrap(channel.send(rig.to, HeadIdle(true)))
+        result.unwrap(channel.send(rig.to, ServeIdle(true)))
+        if !place_wedge_receive_serve(c, rig.serve_asked) {
+            return Error("session task did not start")
+        }
+        let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 100u64))
+        let (answer, waiting): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+        result.unwrap(channel.send(rig.to, HistoryOpen(open, 4096u64, None, take answer)))
+        if open == 1u64 {
+            result.unwrap(channel.receive_until(rig.serve_asked, until))
+            result.unwrap(channel.send(rig.head_hold, true))
+        }
+        // The history client treats closure of this reply slot as a refusal.
+        if let Error(Closed) = channel.receive_until(waiting, until) {} else {
+            return Error("history open was accepted or left waiting")
+        }
+        if let Ok(Last(PlaceEnded(4u8, 2u8))) = channel.receive_until(host_end, until) {} else {
+            return Error("the host did not receive the missing task error")
+        }
+        let PlaceWedgeRig(place: take place, ..) = take rig
+        result.unwrap(task.join(take place))
+    }
+    let _ = task.cancel_join(take ticker)
+    Ok(())
 }
 
 @test
@@ -1799,9 +1861,11 @@ fn place_widen_run(
         widen_head_task,
     )
     let (take wedge_life_pub, _wedge_life_rd) = new_lifecycle_register()
+    let (_lost, failures): (Sender[PlaceChild], Receiver[PlaceChild]) = channel.new(1u64)
     let seed: PlaceLoopSeed[
         (),
     ] = PlaceLoopSeed(
+        failures: take failures,
         loan: None,
         explicit_share: false,
         changes: list.new(),
@@ -1908,7 +1972,7 @@ fn wedge_returns(c: Clock, tasks: Tasks, mode: u8, releases: List[u64], expected
     let (log, seen): (Sender[u64], Receiver[u64]) = channel.new(4u64)
     let rig = place_wedge_with_loan(c, tasks, None, 4u64, None, Some((take log, mode)))
     if mode >= 4u8 {
-        result.unwrap(channel.send(rig.head_hold, ()))
+        result.unwrap(channel.send(rig.head_hold, false))
         let ending: Result[Option[u64], StartError] = if mode == 4u8 {
             Ok(None)
         } else {

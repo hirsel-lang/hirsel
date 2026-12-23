@@ -283,6 +283,8 @@ If durability fails, the head releases nothing and the process exits. A client m
 
 **Poison and fence (STORE §12.3).** At open the head registers `store.on_unhealthy(db, inbox sender, StoreUnhealthy)`, so the store's message arrives in its own inbox like any other. When the health leaves `Ok` (`Fenced(e)`, `Undecided`, `Poisoned`, `Remote`), whether or not a call is in flight, the head ends abnormally exactly as for a failed `durable`: it answers nothing more, terminates outstanding run and session work, releases no reply, batch, outgoing call, wake or Position that is not already durable, sends no clean report (§14.4), and the process exits 1. On an idle place this is how a fence reaches the runner: the store's idle head poll sets the health, and its message wakes the head's ordinary receive.
 
+**Loss of a Place task.** If the managed head or the direct local dial server traps, including on an allocation failure, its cleanup wakes the Place even when no more requests arrive. The Place handles the loss as a failed `HeadEnded` or `ServeEnded` with `Missing`, closes sessions and reports the failure to its host. The signal survives a full lifecycle inbox. A normal return keeps the task's own result.
+
 **Liveness premise.** A client re-sends every position it has no final answer for (after `Abandoned`, `Overloaded`, or a reconnect). A client that gives up on p leaves p+1 waiting until its own deadline.
 
 **P3, another process.** The session speaks §3's frames. One pending stored call per stream is Store §1.8 S7. Section 3 bounds the connection’s outstanding work. H1–H4 and V1–V5 hold for any client.
