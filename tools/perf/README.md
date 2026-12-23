@@ -209,6 +209,45 @@ A comparison is void, with exit 65, when an arm is not the file its build record
 run fails or gives a wrong answer. `raw.tsv` keeps every run. Without `--host` the
 command scores that file again. Use a new `DIR` for each window.
 
+## Qualifying a library feature
+
+Use the bracket layout above. Build each arm with `hirsel build --release --json`, save
+its response beside the executable and set `rounds` to at least 20. Add one named case
+per state, with `want` computed from the complete, nonempty answer independently.
+For example, add `"state":"cold"` to the reader case. Run `hirsel-perf bracket DIR --host HOST`
+on the assigned host. Keep the plan, bundle, raw transcript and both reports together.
+
+Write one compact line to stderr per invocation, with no tabs. Keep stdout for the answer.
+
+```text
+hirsel-perf {"helpers":[],"cache_hit":false,"prior_ops":0,"visited_bytes":62,"returned_bytes":28,"first_ns":30268}
+```
+
+Report the actual cache hit and number of prior operations in this process. Count input
+visited and output returned separately. Measure `first_ns` from operation start to the
+first useful output. Omit any of those three work figures you did not measure. The
+report keeps individual samples, including round 0 (untimed).
+
+| State | Evidence |
+| --- | --- |
+| `cold` | Fresh process, inputs and home, zero prior operations and a cache miss. OS pages may be warm. |
+| `warm` | Prime the same process, then measure a miss. Use `metric: "wall"` and report `elapsed_ns` for the measured operation alone. |
+| `cached` | As for warm, with a cache hit. |
+| `reopened` | Set `after` to the immediately preceding writer case. It must leave a nonempty file named `job`. Read it in the new process and report `read_sha256` for the bytes read, zero prior operations and a miss. |
+
+List each arm's `helpers` and `libraries` as arrays of installed file paths under that arm.
+The program must report the same ordered helper list, even when empty. Ship real files,
+with execute permission for helpers. The report separates their sizes from the executable
+and libraries. The host checks a 64 MiB process tree with up to 16 MiB overhead and
+refuses a surviving helper. A variant can replace `commit` and the build response with
+`"external":{"version":"1.2.3","sha256":"FULL_EXECUTABLE_DIGEST"}` for one pinned executable.
+Keep the plan and the external program outside the repository.
+
+Keep excluded cases in the plan with `"exclude":"reason"`. Check `coverage` in
+`report.json`. Passed plus failed equals run. Run plus refused plus excluded equals
+eligible. Zero executed cases or an incomplete result fails. A correct answer can
+still have inconclusive timing. Keep it for another window.
+
 # Frame traffic
 
 `hirsel-perf codegen-census traffic BEFORE AFTER` compares the spills, reloads and frame accesses of
