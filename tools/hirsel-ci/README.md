@@ -166,8 +166,10 @@ with deletions and both ends of a rename. Untracked files are not part of it, so
 row naming one is reported as uncovered.
 
 * Packages follow `affected`. A change also selects every package whose directory encloses it.
-  Selected packages get formatting, lock, check and test runs. Each line names the
+  Selected packages get lock, check and test runs. Each line names the
   changed file, client edge or global input that selected it.
+* The formatter checks the package sources, manifests and core headers the change edits, not
+  the rest of their packages.
 * A package outside every workspace can only lock itself. When it has path dependencies, the run
   copies it and their closure to `target/hirsel-ci/closure/` as one workspace, locks the copy
   offline, and checks and tests it there. Each run makes a fresh copy.
