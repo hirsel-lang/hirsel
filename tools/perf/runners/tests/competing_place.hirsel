@@ -12,6 +12,15 @@ fn cp_line(
     "CP place=\(place) arm=\(arm) offered=\(offered) on_time=\(on_time) late=\(late) refused=\(refused) failed=\(failed) timed_out=\(timed_out) missed=\(missed) p50_ns=120000 p95_ns=450000 p99_ns=900000 oldest_ns=1100000 useful_bytes_per_s=2500000"
 }
 
+/// The perf COUNTS file of a run that retired `n` user instructions.
+fn counts(n: u64) -> String {
+    "\(n);;instructions:u;1000000;100.00;;\n"
+}
+
+fn verified(case: String, output: String) -> Result[List[model.wire.Metric], String] {
+    competing_place.verify_output(case, output, counts(5837000000u64))
+}
+
 @test
 fn competing_place_cases_match_the_seven_release_selectors() -> Result[(), String] {
     let cs = competing_place.cases()
@@ -32,8 +41,18 @@ fn competing_place_cases_match_the_seven_release_selectors() -> Result[(), Strin
     if cs != want {
         return Error(string.from("competing_place case list order mismatch"))
     }
-    if competing_place.image_case("competing_place_drain")? != "drain" {
-        return Error("the drain case does not run as the image's `drain`")
+    // Every case runs the arm whose phases it expects.
+    for case in cs {
+        let (_, arm, _) = competing_place.expected_phases(case)?[0u64]
+        let drain = case == "competing_place_drain"
+        let want = if drain {
+            "drain"
+        } else {
+            arm
+        }
+        if !string.starts_with(competing_place.image_case(case)?, "\(want) ") {
+            return Error("\(case) does not run the image's `\(want)`")
+        }
     }
     if result.is_ok(competing_place.image_case("competing_place_release")) {
         return Error("smoke case competing_place_release accepted as matched release cell")
@@ -51,10 +70,10 @@ fn competing_place_parses_cp_and_check_lines_from_stdout() -> Result[(), String]
     if rep.check != CheckOk(true, Some(1200u64), Some(4000u64), Some(0u64), Some(0u64)) {
         return Error(string.from("CHECK ok fields misparsed"))
     }
-    let ms = competing_place.verify_report("competing_place_drain", rep)?
-    if list.len(ms) != 36u64 {
-        return Error("expected 36 metrics for drain, got \(list.len(ms))")
-    }
+    // 4,500 offered, one never sent and nine without a good reply leave 4,490 answers.
+    let ms = competing_place.verify_report("competing_place_drain", rep, 5837000000u64)?
+    assert(list.contains(ms, decl.dec(competing_place.COST, "1300000.000")))
+    assert(list.contains(ms, decl.whole(competing_place.LOST, 9u64)))
     let decls = competing_place.case_metric_decls("competing_place_drain")?
     match model.wire.check_metrics(decls, ms) {
         Ok(()) => (),
@@ -62,10 +81,37 @@ fn competing_place_parses_cp_and_check_lines_from_stdout() -> Result[(), String]
     }
     // Place B standalone uses `CHECK ok accounted=true` without journal counters.
     let b_raw = "\(cp_line("B", "b", 600u64, 600u64, 0u64, 0u64, 0u64, 0u64, 0u64))\nCHECK ok accounted=true\n"
-    let b_ms = competing_place.verify_output("competing_place_b", b_raw)?
-    if list.len(b_ms) != 12u64 {
-        return Error("expected 12 metrics for place B, got \(list.len(b_ms))")
+    let b_ms = verified("competing_place_b", b_raw)?
+    assert(list.contains(b_ms, decl.whole(competing_place.LOST, 0u64)))
+    Ok(())
+}
+
+/// Requests the generator never sent cost nothing, so they neither lower the cost of a request nor
+/// pass as the case's load.
+@test
+fn competing_place_does_not_credit_requests_it_never_sent() -> Result[(), String] {
+    let run = fn(on_time: u64, missed: u64, n: u64) -> Result[List[model.wire.Metric], String] {
+        let line = cp_line("A", "alone", 2000u64, on_time, 0u64, 0u64, 0u64, 0u64, missed)
+        competing_place.verify_output(
+            "competing_place_alone", "\(line)\nMISSED place=A behind=0 backlog=\(missed) other=0 started=\(on_time) answered=\(on_time)\nCHECK ok accounted=true\n",
+            counts(n),
+        )
     }
+    // 1% unsent is the most a run may have, and its 1,980 answers carry the whole cost.
+    let cost = decl.dec(competing_place.COST, "1300000.000")
+    assert(list.contains(run(2000u64, 0u64, 2600000000u64)?, cost))
+    assert(list.contains(run(1980u64, 20u64, 2574000000u64)?, cost))
+    for missed in [21u64, 400u64, 1984u64, 2000u64] {
+        match run(2000u64 - missed, missed, 2600000000u64) {
+            Error(e) => if !string.contains(e, "never sent \(missed) of 2000 requests") {
+                return Error("unexpected refusal: \(e)")
+            },
+            Ok(_) => return Error("a run that never sent \(missed) requests was accepted"),
+        }
+    }
+    assert(result.is_err(run(2000u64, 0u64, 0u64)))
+    let unanswered = "\(cp_line("A", "alone", 9u64, 0u64, 0u64, 0u64, 0u64, 9u64, 0u64))\nCHECK ok accounted=true\n"
+    assert(result.is_err(verified("competing_place_alone", unanswered)))
     Ok(())
 }
 
@@ -73,7 +119,7 @@ fn competing_place_parses_cp_and_check_lines_from_stdout() -> Result[(), String]
 fn competing_place_refuses_unreconciled_arrivals_and_check_fail() -> Result[(), String] {
     // 1. Arrival reconciliation mismatch (sum 1999 != offered 2000).
     let short_sum = "\(cp_line("A", "alone", 2000u64, 1989u64, 10u64, 0u64, 0u64, 0u64, 0u64))\nCHECK ok accounted=true applied=900 resolved=2000 drops=0 reinserts=0\n"
-    match competing_place.verify_output("competing_place_alone", short_sum) {
+    match verified("competing_place_alone", short_sum) {
         Error(e) => if !string.contains(e, "arrival reconciliation failed") {
             return Error("unexpected mismatch error: \(e)")
         },
@@ -82,13 +128,13 @@ fn competing_place_refuses_unreconciled_arrivals_and_check_fail() -> Result[(), 
 
     // 2. Arrival reconciliation over-count (sum 2001 != offered 2000).
     let over_sum = "\(cp_line("A", "alone", 2000u64, 2000u64, 1u64, 0u64, 0u64, 0u64, 0u64))\nCHECK ok accounted=true applied=900 resolved=2000 drops=0 reinserts=0\n"
-    if result.is_ok(competing_place.verify_output("competing_place_alone", over_sum)) {
+    if result.is_ok(verified("competing_place_alone", over_sum)) {
         return Error(string.from("over-counted arrivals were accepted"))
     }
 
     // 3. CHECK fail refused on raw stdout.
     let check_fail = "\(cp_line("A", "alone", 2000u64, 2000u64, 0u64, 0u64, 0u64, 0u64, 0u64))\nCHECK fail fixed-sum invariant drifted by 1\n"
-    match competing_place.verify_output("competing_place_alone", check_fail) {
+    match verified("competing_place_alone", check_fail) {
         Error(e) => if !string.contains(e, "CHECK fail fixed-sum invariant drifted by 1") {
             return Error("unexpected CHECK fail error: \(e)")
         },
@@ -97,23 +143,22 @@ fn competing_place_refuses_unreconciled_arrivals_and_check_fail() -> Result[(), 
 
     // 4. CHECK ok with accounted=false refused.
     let unacc = "\(cp_line("A", "alone", 2000u64, 2000u64, 0u64, 0u64, 0u64, 0u64, 0u64))\nCHECK ok accounted=false applied=900 resolved=2000 drops=0 reinserts=0\n"
-    if result.is_ok(competing_place.verify_output("competing_place_alone", unacc)) {
+    if result.is_ok(verified("competing_place_alone", unacc)) {
         return Error(string.from("CHECK ok accounted=false was accepted"))
     }
 
     // 5. Missing CHECK line, missing phase, wrong place/arm, unordered percentiles refused.
     let no_check = "\(cp_line("A", "alone", 2000u64, 2000u64, 0u64, 0u64, 0u64, 0u64, 0u64))\n"
-    if result.is_ok(competing_place.verify_output("competing_place_alone", no_check)) {
+    if result.is_ok(verified("competing_place_alone", no_check)) {
         return Error(string.from("stdout without CHECK was accepted"))
     }
     let one_phase_for_together = "\(cp_line("A", "together", 2000u64, 2000u64, 0u64, 0u64, 0u64, 0u64, 0u64))\nCHECK ok accounted=true\n"
-    if result
-        .is_ok(competing_place.verify_output("competing_place_together", one_phase_for_together)) {
+    if result.is_ok(verified("competing_place_together", one_phase_for_together)) {
         return Error(string.from("together missing Place B was accepted"))
     }
     let bad_tails =
         "CP place=A arm=alone offered=2000 on_time=2000 late=0 refused=0 failed=0 timed_out=0 missed=0 p50_ns=500 p95_ns=400 p99_ns=900 oldest_ns=900 useful_bytes_per_s=1000\nCHECK ok accounted=true\n"
-    if result.is_ok(competing_place.verify_output("competing_place_alone", bad_tails)) {
+    if result.is_ok(verified("competing_place_alone", bad_tails)) {
         return Error(string.from("unordered percentiles were accepted"))
     }
     Ok(())

@@ -26,13 +26,23 @@ pub fn exact_selector(case: String) -> Result[String, String] {
     Ok("\(MODULE_PREFIX)/\(case)")
 }
 
-/// The one argument the kit image takes to run `case`.
+/// The one argument the kit image takes to run `case`: its arm and load. The pace is one
+/// an idle host keeps up with. It is part of the row's method.
 pub fn image_case(case: String) -> Result[String, String] {
     let _ = exact_selector(case)?
-    let Some(name) = string.strip_prefix(case, "competing_place_") else {
-        return Error("\(case) names no competing-place image case")
+    let args = match case {
+        "competing_place_alone" => "alone --arrivals 3000 --gap-us 1500",
+        "competing_place_b" => "b --arrivals 3000 --gap-us 1500",
+        "competing_place_together" => "together --arrivals 3000 --gap-us 1500",
+        "competing_place_compute" => "together --arrivals 3000 --gap-us 1500 --spin 4",
+        "competing_place_maintenance" => {
+            "together --arrivals 3000 --gap-us 1500 --checkpoint-bytes 1048576"
+        },
+        "competing_place_burst" => "together --arrivals 3000 --gap-us 600",
+        "competing_place_drain" => "drain --arrivals 2000 --gap-us 1500",
+        _ => return Error("\(case) names no competing-place image case"),
     }
-    Ok(string.from(name))
+    Ok(string.from(args))
 }
 
 /// Expected `(place, arm, metric_prefix)` rows emitted by `case`, in emission order.
@@ -79,64 +89,38 @@ pub type Report: key {
     check: CheckVerdict
 }
 
-fn zero_ns(name: String) -> model.wire.MetricDecl {
-    let mut d = decl.wall_ns(name)
-    d.zero = true
-    d
-}
-
-fn zero_rate_int(name: String) -> model.wire.MetricDecl {
-    model.wire.MetricDecl(
-        name: clone(name),
-        unit: Ratio,
-        direction: Rate,
-        domain: Integer,
-        zero: true,
-        aggregation: Median,
-        required: true,
-        peers: list.new(),
-    )
-}
-
-fn offered_decl(name: String) -> model.wire.MetricDecl {
-    model.wire.MetricDecl(
-        name: clone(name),
-        unit: Count,
-        direction: Cost,
-        domain: Integer,
-        zero: false,
-        aggregation: Median,
-        required: true,
-        peers: list.new(),
-    )
-}
-
-fn on_time_decl(name: String) -> model.wire.MetricDecl {
-    let mut d = decl.tally(name)
-    d.direction = Rate
-    d
+/// A figure that is shown and never judged: latency on a busy host does not repeat.
+fn shown(take d: model.wire.MetricDecl) -> model.wire.MetricDecl {
+    let mut o = take d
+    o.direction = Ruled
+    o.zero = true
+    o
 }
 
 pub fn phase_metric_decls(prefix: String) -> List[model.wire.MetricDecl] {
     [
-        offered_decl("\(prefix)_offered"),
-        on_time_decl("\(prefix)_on_time"),
-        decl.tally("\(prefix)_late"),
-        decl.tally("\(prefix)_refused"),
-        decl.tally("\(prefix)_failed"),
-        decl.tally("\(prefix)_timed_out"),
-        decl.tally("\(prefix)_missed"),
-        zero_ns("\(prefix)_p50_ns"),
-        zero_ns("\(prefix)_p95_ns"),
-        zero_ns("\(prefix)_p99_ns"),
-        zero_ns("\(prefix)_oldest_ns"),
-        zero_rate_int("\(prefix)_useful_bytes_per_s"),
+        shown(decl.ratio("\(prefix)_on_time_share")),
+        shown(decl.ratio("\(prefix)_unsent_share")),
+        shown(decl.wall_ns("\(prefix)_p50_ns")),
+        shown(decl.wall_ns("\(prefix)_p95_ns")),
+        shown(decl.wall_ns("\(prefix)_p99_ns")),
+        shown(decl.wall_ns("\(prefix)_oldest_ns")),
+        shown(decl.ratio("\(prefix)_useful_bytes_per_s")),
     ]
 }
 
+/// The user instructions the whole image retires for each request that got a reply.
+pub const COST: String = "instructions_per_request"
+
+/// The requests the Runner refused, failed or left without a reply. None is allowed.
+pub const LOST: String = "replies_lost"
+
+/// The event behind COST.
+pub const EVENT: String = "instructions:u"
+
 pub fn case_metric_decls(case: String) -> Result[List[model.wire.MetricDecl], String] {
     let phases = expected_phases(case)?
-    let mut out: List[model.wire.MetricDecl] = list.new()
+    let mut out: List[model.wire.MetricDecl] = [decl.ratio(COST), decl.faults(LOST)]
     for (_, _, prefix) in phases {
         for d in phase_metric_decls(prefix) {
             list.push(mut out, clone(d))
@@ -466,9 +450,18 @@ pub fn verify_phase(p: PhaseReport) -> Result[(), String] {
     Ok(())
 }
 
+/// A generator that never sent more than this share of its requests did not offer the case's load.
+pub const MAX_UNSENT_PERMILLE: u64 = 10
+
 /// Enforces `CHECK ok` (`accounted=true`), expected phase count/order, and strict arrival
-/// reconciliation on every phase, returning the prefixed metrics for the case.
-pub fn verify_report(case: String, rep: Report) -> Result[List[model.wire.Metric], String] {
+/// reconciliation on every phase, returning the metrics for the case. `instructions` is what the
+/// whole image retired. It is spread over the requests that got a reply, so a run that sent less
+/// does not read as cheaper.
+pub fn verify_report(
+    case: String,
+    rep: Report,
+    instructions: u64,
+) -> Result[List[model.wire.Metric], String] {
     let want = expected_phases(case)?
     match rep.check {
         CheckFail(why) => return Error("\(case): CHECK fail \(why)"),
@@ -481,6 +474,9 @@ pub fn verify_report(case: String, rep: Report) -> Result[List[model.wire.Metric
         return Error("\(case) reported \(list.len(rep.phases)) CP phases, want \(list.len(want))")
     }
     let mut out: List[model.wire.Metric] = list.new()
+    let mut offered = 0u64
+    let mut unsent = 0u64
+    let mut lost = 0u64
     for i in 0u64 .. list.len(want) {
         let (want_place, want_arm, prefix) = want[i]
         let p = rep.phases[i]
@@ -490,24 +486,50 @@ pub fn verify_report(case: String, rep: Report) -> Result[List[model.wire.Metric
             )
         }
         verify_phase(p)?
-        list.push(mut out, decl.whole("\(prefix)_offered", p.offered))
-        list.push(mut out, decl.whole("\(prefix)_on_time", p.on_time))
-        list.push(mut out, decl.whole("\(prefix)_late", p.late))
-        list.push(mut out, decl.whole("\(prefix)_refused", p.refused))
-        list.push(mut out, decl.whole("\(prefix)_failed", p.failed))
-        list.push(mut out, decl.whole("\(prefix)_timed_out", p.timed_out))
-        list.push(mut out, decl.whole("\(prefix)_missed", p.missed))
+        offered += p.offered
+        unsent += p.missed
+        lost += p.refused + p.failed + p.timed_out
+        let on_time = decl.fraction(p.on_time, p.offered, 4u64)
+        list.push(mut out, decl.dec("\(prefix)_on_time_share", on_time))
+        let never = decl.fraction(p.missed, p.offered, 4u64)
+        list.push(mut out, decl.dec("\(prefix)_unsent_share", never))
         list.push(mut out, decl.whole("\(prefix)_p50_ns", p.p50_ns))
         list.push(mut out, decl.whole("\(prefix)_p95_ns", p.p95_ns))
         list.push(mut out, decl.whole("\(prefix)_p99_ns", p.p99_ns))
         list.push(mut out, decl.whole("\(prefix)_oldest_ns", p.oldest_ns))
         list.push(mut out, decl.whole("\(prefix)_useful_bytes_per_s", p.useful_bytes_per_s))
     }
+    if unsent * 1000u64 > offered * MAX_UNSENT_PERMILLE {
+        return Error(
+            "\(case) did not offer its load: the generator never sent \(unsent) of \(offered) requests, and \(lost) replies were lost",
+        )
+    }
+    let answered = offered - unsent - lost
+    if answered == 0u64 {
+        return Error("\(case): no request got a reply")
+    }
+    if instructions == 0u64 {
+        return Error("\(case): the run counted no instructions")
+    }
+    list.push(mut out, decl.dec(COST, decl.fraction(instructions, answered, 3u64)))
+    list.push(mut out, decl.whole(LOST, lost))
     Ok(take out)
 }
 
-/// Parses and verifies either a `hirsel test --json` stream or raw `CP`/`CHECK` stdout.
-pub fn verify_output(case: String, output: String) -> Result[List[model.wire.Metric], String] {
+/// The instructions of a perf COUNTS file, which must hold exactly EVENT, counted in full.
+pub fn instructions(counts: String) -> Result[u64, String] {
+    let cs = host.counters.parse_either(counts, [string.from(EVENT)])
+        ?=> |e| "counts: \(host.counters.count_error_text(e))"
+    Ok(cs[0u64].value)
+}
+
+/// Parses and verifies raw `CP`/`CHECK` stdout and the perf COUNTS file of the same run.
+pub fn verify_output(
+    case: String,
+    output: String,
+    counts: String,
+) -> Result[List[model.wire.Metric], String] {
     let rep = parse_output(case, output)?
-    verify_report(case, rep)
+    let n = instructions(counts) ?=> |why| "\(case) \(why)"
+    verify_report(case, rep, n)
 }
