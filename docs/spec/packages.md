@@ -1151,8 +1151,10 @@ A test-only alias cannot be used by a production file, even in a module shared w
 - `edges`, the row's bindings as `name@major` texts, sorted as the rows are. An alias never appears: two aliases of one identity are one edge.
 
 Source selection depends only on declarations and published bindings. Choose the
-first declared URL, archive, registry or Git source binding that root, in declaring
-package identity order. A root alone declares no source. Otherwise use `Via(id)`
+first declared URL, archive, registry or Git source binding that root: the root package's, then
+each member's in the workspace's `members` order. Members may name different sources for one root.
+A check accepts the lock's row for all of them, and reads and verifies every archive that the
+checked closure names. A root alone declares no source. Otherwise use `Via(id)`
 for the first binder in identity order, a published package or a toolchain package that pins
 the root (section 5), or `Store` if there is none.
 A Git reference name never enters the lock. Member rows use `Member(version, dir, exact_root)`.
