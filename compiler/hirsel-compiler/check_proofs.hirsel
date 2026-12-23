@@ -7,17 +7,27 @@ pub type ProofRow: codec {
     asks: bool,
     views: List[u32],
     start: u64,
-    len: u64
+    len: u64,
+    // What stands for the proof of a body that does nothing a later pass looks for except call:
+    // its function, its number of locals, the bytes and the number of its literals, and then
+    // each function it calls. Empty for any other body.
+    quiet: List[u32]
 }
 
 type Recording {
     enabled: bool,
+    // Whether unchanged bodies may stay unread, and whether that did not suffice.
+    lazy: bool,
+    again: bool,
     // Why a body without a saved proof has none.
     absent: u64,
     previous: Checkpoint,
     slots: Map[String, u64],
-    // Whether each body reads as it did in a program that is otherwise the same text. Headers
-    // evaluate no function, so nothing such a body reads can have changed.
+    // Whether each body was written as it is, in a file whose other text is the same and in a
+    // program with the same functions.
+    written: List[bool],
+    // Whether each such body also spells no name that changed. Every name a body reads is a
+    // token of its text, so nothing such a body reads can have changed.
     unchanged: List[bool],
     // The names that stand for something else than in `previous`.
     changes: NameChanges,
@@ -31,9 +41,12 @@ type Recording {
 fn no_recording() -> Recording {
     Recording(
         enabled: false,
+        lazy: false,
+        again: false,
         absent: compile_stats.NEW_BODY,
         previous: no_checkpoint(),
         slots: map.new(),
+        written: ir.empty_list(),
         unchanged: ir.empty_list(),
         changes: no_changes(),
         named: false,
@@ -56,9 +69,22 @@ fn begin_recording(take next: Checkpoint, take prior: Checkpoint) -> Recording {
     for i in 0u64 .. list.len(prior.proofs) {
         index_name(mut r.slots, ir.dup(prior.proofs[i].name), i)
     }
-    if next.context == prior.context && list.len(next.bodies) == list.len(prior.bodies) {
+    if next.frame == prior.frame
+        && list.len(next.texts) == list.len(prior.texts)
+        && next.fn_units == prior.fn_units
+        && next.fn_names == prior.fn_names
+        && list.len(next.bodies) == list.len(prior.bodies) {
+        let mut same: List[bool] = ir.empty_list()
+        for u in 0u64 .. list.len(next.texts) {
+            ir.push(mut same, next.texts[u] == prior.texts[u])
+        }
         for i in 0u64 .. list.len(next.bodies) {
-            ir.push(mut r.unchanged, next.bodies[i] == prior.bodies[i])
+            let u: u64 = int.widen(next.fn_units[i])
+            // A body outside every file's own text has no digest.
+            ir.push(
+                mut r.written,
+                u < list.len(same) && same[u] && next.bodies[i] != [0; 8] && next.bodies[i] == prior.bodies[i],
+            )
         }
     }
     r.previous = take prior
@@ -84,10 +110,70 @@ fn begin_proofs(
         r.changes = changed_names(m, r.previous.names, names, take none)
         r.next.names = take names
         r.named = true
+        note_unchanged(m, c, mut r)
     }
     if complete {
         r.declared = declaration_order(m)
     }
+}
+
+fn note_unchanged(m: source.syntax.Module, c: Ctx, mut r: Recording) {
+    ir.clear(mut r.unchanged)
+    // The records of a contained package reach every body without being named.
+    if list.is_empty(r.written) || !list.is_empty(c.contained_kinds) && r.next.context != r.previous.context {
+        return
+    }
+    let spelled_at = changed_spellings(m, r.changes)
+    for i in 0u64 .. list.len(r.written) {
+        let mut same = r.written[i]
+        if same && !list.is_empty(spelled_at) {
+            let f = m.functions[i]
+            let from: u64 = int.widen(source.syntax.token(m, f.name).span.start)
+            let to = source.lex.end(source.syntax.expr_span(m, f.body))
+            let mut low_at = 0u64
+            let mut high_at = list.len(spelled_at)
+            while low_at < high_at {
+                let mid = (low_at + high_at) / 2
+                if spelled_at[mid] < from { low_at = mid + 1 } else { high_at = mid }
+            }
+            same = from < to && (low_at == list.len(spelled_at) || spelled_at[low_at] >= to)
+        }
+        ir.push(mut r.unchanged, same)
+    }
+}
+
+// Where the source spells a name in `changes`, in order.
+fn changed_spellings(m: source.syntax.Module, changes: NameChanges) -> List[u64] {
+    let mut out: List[u64] = ir.empty_list()
+    if map.len(changes.by_name) == 0 {
+        return take out
+    }
+    // Most tokens differ from every changed name in their length or first byte.
+    let mut starts: List[u64] = ir.empty_list()
+    ir.fill(mut starts, 256, 0)
+    for (name, _) in view changes.by_name {
+        let text = string.as_bytes(name)
+        if !list.is_empty(text) {
+            let at: u64 = int.widen(text[0])
+            starts[at] = starts[at] | 1u64 << (list.len(text) & 63)
+        }
+    }
+    let mut sorted = true
+    for t in 0u64 .. list.len(m.tokens) {
+        let span = m.tokens[t].span
+        let at: u64 = int.widen(span.start)
+        let n: u64 = int.widen(span.len)
+        if n == 0 || at + n > list.len(m.source) || (starts[int.widen(m.source[at])] >> (n & 63) & 1) == 0 {
+            continue
+        }
+        if option.is_none(changes_of(changes, m, ir.narrow(t))) {
+            continue
+        }
+        if !list.is_empty(out) && out[list.len(out) - 1] > at { sorted = false }
+        ir.push(mut out, at)
+    }
+    if !sorted { list.sort_ordered(mut out) }
+    take out
 }
 
 fn no_lookup_work() -> LookupWork {
@@ -378,6 +464,9 @@ fn inspect_recorded(
         put_digest(mut out, key)
         put_bool(mut out, !list.is_empty(body.visits))
         put_u64(mut out, list.len(packed))
+        put_u32(mut out, ir.narrow(list.len(body.local_ty)))
+        put_u64(mut out, list.len(body.statics))
+        put_u64(mut out, body.static_count)
         ir.extend(mut out, packed)
         compile_stats.spent(mut stats, compile_stats.BODY_CAPTURE, 1, list.len(packed))
     }
@@ -454,7 +543,8 @@ fn replay_proof(
     }
     // A body can still name copies that this check has not made. It asks for them again, and
     // the round that makes them is not the last.
-    let named = if unchanged {
+    // A signature can still change with the types it names.
+    let named = if unchanged && map.len(r.changes.by_name) == 0 {
         functions_named(idx, front.functions)
     } else {
         functions_match(m, c, mut idx, front.functions, front.signatures)
@@ -477,15 +567,8 @@ fn replay_proof(
     c.tracing = true
     let mut fits = true
     if columns {
-        let mut nodes = checkpoint_nodes(m, i)
-        nodes.first_token = token_of(m, m.functions[i].body)
         let base = list.len(c.local_ty)
-        fits = replay_body(m, mut c, mut idx, i, nodes, cached, base, unchanged)?
-        if fits {
-            for j in row.views {
-                c.kind[int.widen(nodes.exprs[int.widen(j)])] = VIEW_BINDING
-            }
-        }
+        fits = replay_columns(m, mut c, mut idx, i, row, cached, base, unchanged)?
     } else {
         let (take remapped, missing) = intern_pool(m, mut c, idx, i, cached.type_pool)
         fits = match replay_visit(
@@ -511,9 +594,36 @@ fn replay_proof(
     Ok(fits)
 }
 
+fn replay_columns(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    row: ProofRow,
+    cached: CachedBody,
+    local_base: u64,
+    named: bool,
+) -> Result[bool, Refusal] {
+    let mut nodes = checkpoint_nodes(m, i)
+    nodes.first_token = token_of(m, m.functions[i].body)
+    let fits = replay_body(m, mut c, mut idx, i, nodes, cached, local_base, named)?
+    if fits {
+        for j in row.views {
+            c.kind[int.widen(nodes.exprs[int.widen(j)])] = VIEW_BINDING
+        }
+    }
+    Ok(fits)
+}
+
 // Join the proofs of the accepted round. The move walk marks tuple subjects after each
 // body was captured, so those marks are added here.
-fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recording) {
+fn finish_proofs(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    local_base: List[u32],
+    mut r: Recording,
+) {
     if !r.enabled {
         return
     }
@@ -534,7 +644,7 @@ fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordin
             }
             found[i] = (s + 1, pos + 4)
             size += n
-            pos = at + n
+            pos = at + 20 + n
         }
     }
     let mut rows: List[ProofRow] = ir.empty_list()
@@ -551,6 +661,8 @@ fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordin
         blob = replace(mut r.previous.blob, ir.empty_list())
     }
     list.reserve(mut blob, size)
+    let mut nodes = bare_nodes(0)
+    let mut h = harmless(m, c)
     for i in 0u64 .. nf {
         let (strand, at) = found[i]
         if strand > 0 {
@@ -560,23 +672,37 @@ fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordin
             let key = rd_digest(data, mut pos, mut ok)
             let asks = par_rd_bool(data, mut pos, mut ok)
             let n = par_rd_u64(data, mut pos, mut ok)
-            ir.push(
-                mut rows,
-                ProofRow(
-                    name: ir.dup(idx.fn_names[i]),
-                    key: key,
-                    asks: asks,
-                    views: marked_views(m, c, i),
-                    start: list.len(blob),
-                    len: n,
-                ),
+            let locals = par_rd_u32(data, mut pos, mut ok)
+            let encoded = par_rd_u64(data, mut pos, mut ok)
+            let count = par_rd_u64(data, mut pos, mut ok)
+            card_clear(mut nodes)
+            walk_expr_nodes(m, mut nodes, m.functions[i].body)
+            let row = ProofRow(
+                name: ir.dup(idx.fn_names[i]),
+                key: key,
+                asks: asks,
+                views: marked_views(m, c, nodes),
+                start: list.len(blob),
+                len: n,
+                quiet: if asks {
+                    ir.empty_list()
+                } else {
+                    note_calls(m, c, i, nodes, local_base, mut h, (locals, encoded, count))
+                },
             )
+            ir.push(mut rows, take row)
             ir.extend(mut blob, ir.slice_list(data, pos, pos + n))
         } else if r.kept[i] {
             let Some(slot) = name_index(r.slots, idx.fn_names[i]) else {
                 continue
             }
             let mut row = ir.dup(r.previous.proofs[slot])
+            if list.len(row.quiet) >= UNREAD_CALLS && (i >= list.len(r.unchanged) || !r.unchanged[i]) {
+                card_clear(mut nodes)
+                walk_expr_nodes(m, mut nodes, m.functions[i].body)
+                let numbers = (row.quiet[1], int.widen::[u32, u64](row.quiet[2]), int.widen::[u32, u64](row.quiet[3]))
+                row.quiet = note_calls(m, c, i, nodes, local_base, mut h, numbers)
+            }
             if !stays {
                 let start = row.start
                 row.start = list.len(blob)
@@ -587,7 +713,9 @@ fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordin
             continue
         }
         let last = view rows[list.len(rows) - 1]
-        extra += 64 + string.byte_len(last.name) + 4 * list.len(last.views)
+        extra += 96
+            + string.byte_len(last.name)
+            + 4 * (list.len(last.views) + list.len(last.quiet))
     }
     if list.is_empty(rows) || list.len(blob) + extra + 64 * nf >= CHECKPOINT_BYTES {
         if stays {
@@ -600,6 +728,25 @@ fn finish_proofs(m: source.syntax.Module, c: Ctx, idx: RevIndex, mut r: Recordin
     }
     r.next.proofs = take rows
     r.next.blob = take blob
+}
+
+// The `quiet` of a row, from the body's number of locals and the size and number of its literals.
+fn note_calls(
+    m: source.syntax.Module,
+    c: Ctx,
+    i: u64,
+    nodes: BodyNodes,
+    local_base: List[u32],
+    mut h: Harmless,
+    numbers: (u32, u64, u64),
+) -> List[u32] {
+    let (locals, encoded, count) = numbers
+    let first: u64 = int.widen(local_base[i])
+    let mut out: List[u32] = ir.empty_list()
+    if !statics_fit(encoded, count) { return take out }
+    for v in [ir.narrow::[u64, u32](i), locals, ir.narrow::[u64, u32](encoded), ir.narrow::[u64, u32](count)] { ir.push(mut out, v) }
+    if !only_calls(m, c, i, nodes, (first, first + int.widen(locals)), mut h, mut out) { ir.clear(mut out) }
+    take out
 }
 
 /// Drops the proofs that neither `cp` nor `other` has a row for, once they are an eighth of
@@ -642,8 +789,7 @@ fn move_proofs(mut rows: List[ProofRow], old: Bytes, mut blob: Bytes, mut moved:
     }
 }
 
-fn marked_views(m: source.syntax.Module, c: Ctx, i: u64) -> List[u32] {
-    let nodes = checkpoint_nodes(m, i)
+fn marked_views(m: source.syntax.Module, c: Ctx, nodes: BodyNodes) -> List[u32] {
     let mut views: List[u32] = ir.empty_list()
     for j in 0u64 .. list.len(nodes.exprs) {
         let e = nodes.exprs[j]

@@ -614,3 +614,122 @@ fn bodies_with_compact_readers_replay_until_the_declaration_changes() {
     let (moved, _) = checkpoint_lowering_image(mut saved, mut members, mut facts, text)
     assert(moved == 5)
 }
+
+fn deferred_module(text: String, library: String) -> source.syntax.Module {
+    result.unwrap(scope_read(
+        [scope_package("local/app@1", "app", [("dep", 3u32)]), scope_package("local/dep@1", "dep", [])],
+        ["main", "lib"],
+        [(2u32, ["main"], clone(text)), (3u32, ["lib"], clone(library))],
+    ))
+}
+
+// The first refusal, what the program is served, and how many bodies were checked.
+fn deferred_check(
+    mut saved: check.Checkpoint, take read: source.syntax.Module, served: bool,
+) -> (Option[(String, source.lex.Span)], List[bool], u64) {
+    let mut m = take read
+    let selected = if served {
+        let b = check.default_comptime()
+        Some(check.MemberEntry(
+            package: 2, bindings: check.no_bindings(), runs: [], bounds: [], suite: [],
+            row: ir.narrow(wf_fn_index(m, "main")), library: false, test_entry: false, streams: 0, dir_count: 0,
+            fixtures: [], root_limit: None, comptime: [b, b, b, b], stated_loops: [],
+            ceilings: [check.DependencyCeiling(
+                manifest: "app/hirsel.hdata", alias: "dep", target: 3, allowed: 0,
+                span: source.lex.Span(start: 0, len: 2),
+            )],
+            pinned: [], contained: [],
+        ))
+    } else { None }
+    let next = check.checkpoint_input(m, selected)
+    let mut made = check.no_checkpoint()
+    let mut count = 0u64
+    match check.check_checkpoint_observed(
+        mut saved, mut made, take next, mut m, selected, true, mut count, compile_stats.no_check_stats(),
+    ) {
+        Ok(take checked) => {
+            saved = take made
+            let s = checked.served
+            let served: List[bool] = [
+                s.net, s.streams, s.dir, s.exec, s.clock, s.random, s.process, s.scheduler, s.sleep, s.key_ops,
+                s.stdin, s.terminal, s.foreign, s.mlkem, s.compiler, s.delivery,
+            ]
+            (None, take served, count)
+        }
+        Error(why) => (Some((clone(why[0].message), why[0].span)), [], count),
+    }
+}
+
+// A check leaves the proofs of unchanged bodies unread, though the walks after it pass through
+// them. Each edit here is refused only by a walk that reaches it through such a body.
+@test
+fn an_edit_behind_an_unread_body_is_refused_as_in_a_clean_check() {
+    let app = clone(
+        #|const LIMIT: u64 = step(dep.lib.STEP)
+        #|const _: () = assert(LIMIT < 100)
+        #|fn seven(x: u64) -> u64 { x + 7 }
+        #|fn step(x: u64) -> u64 { seven(x) }
+        #|fn say() -> u64 { 3 }
+        #|fn relay() -> u64 { say() }
+        #|fn spare() -> u64 { let a = 5u64; a }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    if relay() + dep.lib.tick() + spare() == LIMIT { return Ok(()) }
+        #|    Ok(())
+        #|}
+        #|
+        ,
+    )
+    let library = "pub const STEP: u64 = 2\nfn tock() -> u64 { 0 }\npub fn tick() -> u64 { tock() }\n"
+    let mut saved = check.no_checkpoint()
+    let (first, served, all) = deferred_check(mut saved, deferred_module(app, library), true)
+    if let Some((why, _)) = first { fail(why) }
+    assert(all == 8)
+    // What to replace, its replacement, what the refusal says and how many bodies are checked
+    // again. Without a refusal, a new clock is served to the program.
+    for (from, to, says, again) in [
+        ("x + 7", "x + 700", "assertion `const _` is refused", 1u64),
+        // The body stays as it is, and its parameter is gone.
+        ("fn seven(x:", "fn seven(y:", "unknown", 1u64),
+        // The file with every body that computes the constant stays as it is.
+        ("STEP: u64 = 2", "STEP: u64 = 93", "assertion `const _` is refused", 0u64),
+        ("{ 3 }", "{ let _ = provide.clock(0, 0); 3 }", "", 1u64),
+        // Only the calls of `relay` lead from the entry to this operation, and no grant is passed.
+        (
+            "{ 3 }",
+            "{ let a: Option[Random] = None; if let Some(v) = a { let mut data: Bytes = list.with_capacity(4); host.random(v, mut data) }; 3 }",
+            "reaches Random outside its entry grants", 1u64,
+        ),
+        ("{ 0 }", "{ let _ = provide.clock(0, 0); 0 }", "reaches Clock", 1u64),
+        ("let a = 5u64; a", "let b = 6u64; b", "", 1u64),
+    ] {
+        let edited = if string.contains(app, from) {
+            deferred_module(swap(app, from, to), library)
+        } else {
+            deferred_module(app, swap(library, from, to))
+        }
+        let mut none = check.no_checkpoint()
+        let (cold, cold_served, _) = deferred_check(mut none, clone(edited), true)
+        let (warm, warm_served, count) = deferred_check(mut saved, take edited, true)
+        let said = if let Some((why, _)) = view cold { !string.is_empty(says) && string.contains(why, says) } else { string.is_empty(says) }
+        if !said { fail(if let Some((why, _)) = cold { why } else { "accepted \(to)" }) }
+        assert(warm == cold && warm_served == cold_served && count == again)
+        if cold == None { assert((cold_served != served) == string.contains(to, "clock")) }
+        let (back, back_served, _) = deferred_check(mut saved, deferred_module(app, library), true)
+        assert(back == None && back_served == served)
+    }
+    // A validation hook is walked to every function it calls.
+    let hooked = "@validate(chk)\ntype Site { retries: u64 }\nfn deep() { let _ = 5u64 }\nfn helper() { deep() }\nfn chk(s: Site, mut c: std.data.Check[Site]) { helper() }\n"
+    let hook_module = scoped fn(text: String) -> source.syntax.Module {
+        let mut raw = clone(b"pub type Check[T] { room: u64 }\n")
+        let mut ends: List[u64] = [list.len(raw)]
+        list.append(mut raw, string.as_bytes(text))
+        list.push(mut ends, list.len(raw))
+        result.unwrap(check.read_units(take raw, ["std.data", "main"], ends, 1048576))
+    }
+    let mut kept = check.no_checkpoint()
+    let (accepted, _, _) = deferred_check(mut kept, hook_module(hooked), false)
+    if let Some((why, _)) = accepted { fail(why) }
+    let (refused, _, count) = deferred_check(mut kept, hook_module(swap(hooked, "let _ = 5u64", "let _ = unique.new()")), false)
+    let Some((why, _)) = refused else { fail("a hook that makes an identity was accepted") }
+    assert(string.contains(why, "a validation hook may not call unique.new") && count == 1)
+}

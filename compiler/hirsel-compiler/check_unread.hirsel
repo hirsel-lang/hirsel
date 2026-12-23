@@ -1,0 +1,241 @@
+// The bodies a check took from an earlier one without decoding their proofs. Such a body does
+// nothing the passes after checking look for except call other functions, and those are saved
+// beside its proof. A pass that needs more of one decodes it first.
+pub type Unread {
+    // Where `saved` describes a body, by its outermost expression.
+    rows: Map[u32, u32],
+    // For each body its function, its proof, its locals, how many functions it calls, and those.
+    saved: List[u32],
+    // The text its literals would have added to the pool, before any is shared.
+    encoded: u64,
+    count: u64
+}
+
+const UNREAD_CALLS: u64 = 4
+
+fn no_unread() -> Unread {
+    Unread(rows: map.new(), saved: ir.empty_list(), encoded: 0, count: 0)
+}
+
+// The functions `body` calls, each once and in the order it names them, or None when its
+// columns are filled.
+fn unread_calls(u: Unread, body: source.syntax.ExprId) -> Option[List[u32]] {
+    let at: u64 = int.widen(ir.map_get(u.rows, body.index)?)
+    let first = at + UNREAD_CALLS
+    Some(ir.dup(ir.slice_list(u.saved, first, first + int.widen(u.saved[at + 3]))))
+}
+
+// Whether the literals of the bodies left unread would still fit the pool.
+fn unread_fits(c: Ctx) -> bool {
+    statics_fit(list.len(c.statics) + c.unread.encoded, c.static_count + c.unread.count)
+}
+
+// Leave every body unread that reads as it did and only computes and calls. The rest of the round takes each as checked.
+fn leave_unread(m: source.syntax.Module, mut c: Ctx, mut r: Recording, work: LookupWork, mut settled: List[bool]) -> u64 {
+    if !r.lazy || list.is_empty(r.unchanged) || c.has_foreign || map.len(c.ranges) > 0
+        || !list.is_empty(m.faults) || !list.is_empty(c.inspection.refusals)
+        || map.len(c.inspection.unresolved) > 0 {
+        return 0
+    }
+    // A call can reach a function that the body does not spell.
+    let mut moved: List[bool] = ir.empty_list()
+    ir.fill(mut moved, list.len(m.functions), false)
+    if map.len(r.changes.by_name) > 0 {
+        for i in 0u64 .. list.len(m.functions) {
+            moved[i] = option.is_some(changes_of(r.changes, m, m.functions[i].name))
+        }
+    }
+    let mut left = 0u64
+    for slot in 0u64 .. list.len(r.previous.proofs) {
+        let row = view r.previous.proofs[slot]
+        if list.len(row.quiet) < UNREAD_CALLS { continue }
+        let i: u64 = int.widen(row.quiet[0])
+        if i >= list.len(r.unchanged) || !r.unchanged[i] || was_revisited(work, i) { continue }
+        let mut stays = true
+        for j in UNREAD_CALLS .. list.len(row.quiet) { stays = stays && !moved[int.widen(row.quiet[j])] }
+        if !stays { continue }
+        ir.map_insert(mut c.unread.rows, m.functions[i].body.index, ir.narrow(list.len(c.unread.saved)))
+        ir.push(mut c.unread.saved, row.quiet[0])
+        ir.push(mut c.unread.saved, ir.narrow(slot))
+        ir.push(mut c.unread.saved, row.quiet[1])
+        ir.push(mut c.unread.saved, ir.narrow(list.len(row.quiet) - UNREAD_CALLS))
+        ir.extend(mut c.unread.saved, ir.slice_list(row.quiet, UNREAD_CALLS, list.len(row.quiet)))
+        c.unread.encoded += int.widen(row.quiet[2])
+        c.unread.count += int.widen(row.quiet[3])
+        r.kept[i] = true
+        settled[i] = true
+        left += 1
+    }
+    left
+}
+
+// Whether body `i` was left unread. Its locals are numbered as if it had been checked here.
+fn number_unread(m: source.syntax.Module, mut c: Ctx, r: Recording, i: u64) -> bool {
+    if i >= list.len(r.kept) || !r.kept[i] { return false }
+    let Some(at) = ir.map_get(c.unread.rows, m.functions[i].body.index) else { return false }
+    for _ in 0u32 .. c.unread.saved[int.widen(at) + 2] {
+        ir.push(mut c.local_ty, types.NO_TYPE)
+        ir.push(mut c.local_mut, false)
+        ir.push(mut c.local_view, false)
+    }
+    true
+}
+
+// Decode each unread body that a constant, a private kernel or a validation hook can reach.
+// Those passes walk into functions and run them. False when one cannot be decoded, or when the
+// literals left out could cross the limit, so that only a check of every body can tell.
+fn read_reached(
+    m: source.syntax.Module, mut c: Ctx, mut idx: RevIndex, r: Recording, local_base: List[u32],
+) -> Result[bool, Refusal] {
+    if map.len(c.unread.rows) == 0 { return Ok(true) }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(m.functions), false)
+    let mut work: List[source.syntax.ExprId] = ir.empty_list()
+    for def in m.constants {
+        if def.value.index != source.syntax.NO_BODY && !is_constant(c, def.value) { ir.push(mut work, def.value) }
+    }
+    for i in 0u64 .. list.len(m.functions) {
+        if m.functions[i].private_kernel { reach_body(m, mut seen, mut work, i) }
+    }
+    for rec in m.records {
+        if rec.validate == source.syntax.NO_TOKEN { continue }
+        if let Some(hook) = function_in(m, rec.unit, rec.validate) { reach_body(m, mut seen, mut work, int.widen(hook)) }
+    }
+    while let Some(body) = ir.pop(mut work) {
+        if !read_body(m, mut c, mut idx, r, local_base, body)? { return Ok(false) }
+        for e in written_nodes(m, body).exprs {
+            let at: u64 = int.widen(e)
+            if c.kind[at] == FUNCTION || c.kind[at] == FUNCTION_VALUE {
+                reach_body(m, mut seen, mut work, int.widen(c.target[at]))
+            } else if c.kind[at] == RECORD && m.records[int.widen(c.target[at])].finalizer != None {
+                // The finalizer is not checked yet, so what it calls is unknown.
+                return Ok(false)
+            }
+            if let Some(plan) = map.get(c.formats, e) {
+                for helper in format_helpers(plan) { reach_body(m, mut seen, mut work, int.widen(helper)) }
+            }
+        }
+    }
+    Ok(unread_fits(c))
+}
+
+fn reach_body(m: source.syntax.Module, mut seen: List[bool], mut work: List[source.syntax.ExprId], i: u64) {
+    if i >= list.len(seen) || seen[i] { return }
+    seen[i] = true
+    if !signature_only(m.functions[i]) { ir.push(mut work, m.functions[i].body) }
+}
+
+fn read_body(
+    m: source.syntax.Module, mut c: Ctx, mut idx: RevIndex, r: Recording, local_base: List[u32], body: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    let Some(found) = ir.map_remove(mut c.unread.rows, body.index) else { return Ok(true) }
+    let at: u64 = int.widen(found)
+    let i: u64 = int.widen(c.unread.saved[at])
+    let row = view r.previous.proofs[int.widen(c.unread.saved[at + 1])]
+    c.unread.encoded -= int.widen(row.quiet[2])
+    c.unread.count -= int.widen(row.quiet[3])
+    let blob = view r.previous.blob
+    if row.start > list.len(blob) || row.len > list.len(blob) - row.start { return Ok(false) }
+    let mut pos = row.start
+    let mut ok = true
+    let front = unpack_front(blob, mut pos, mut ok)
+    if !ok { return Ok(false) }
+    let Some(take cached) = unpack_proof(take front, blob, pos, row.start + row.len) else { return Ok(false) }
+    enter_item(m, mut c, GENERIC_FUNCTION, ir.narrow(i))
+    let fits = replay_columns(m, mut c, mut idx, i, row, cached, int.widen(local_base[i]), true)?
+    leave_items(mut c)
+    Ok(fits)
+}
+
+// What `only_calls` asks of each expression, answered once for a whole program: the kinds that
+// only compute, the types that hold authority, and the functions that may be called, where 0 is
+// not asked yet, 1 is yes and 2 is no.
+type Harmless {
+    kinds: List[bool],
+    held: List[bool],
+    calls: List[u8]
+}
+
+fn harmless(m: source.syntax.Module, c: Ctx) -> Harmless {
+    let mut h = Harmless(kinds: ir.empty_list(), held: ir.empty_list(), calls: ir.empty_list())
+    for k in 0u32 .. 256 { ir.push(mut h.kinds, only_computes(int.narrow(k))) }
+    for t in 0u64 .. list.len(c.tys) { ir.push(mut h.held, holds_authority(c, ir.narrow(t))) }
+    ir.fill(mut h.calls, list.len(m.functions), 0)
+    take h
+}
+
+fn harmful_type(c: Ctx, h: Harmless, t: u32) -> bool {
+    let i: u64 = int.widen(t)
+    if i < list.len(h.held) { h.held[i] } else { holds_authority(c, t) }
+}
+
+// Adds each function body `i` calls to `calls`. False when anything else it does may concern a
+// pass after checking. What is not known to be harmless counts as such.
+fn only_calls(
+    m: source.syntax.Module, c: Ctx, i: u64, nodes: BodyNodes, locals: (u64, u64), mut h: Harmless, mut calls: List[u32],
+) -> bool {
+    let f = view m.functions[i]
+    if f.generics.len > 0 || f.private_kernel || f.secret_fn || signature_only(f) { return false }
+    for j in locals.0 .. locals.1 {
+        if harmful_type(c, h, c.local_ty[j]) { return false }
+    }
+    if !list.is_empty(nodes.formats) { return false }
+    for s in nodes.stmts {
+        // A discarded cleanup is advised on after the check.
+        if let Let(name: n, value: v, ..) = m.stmts[int.widen(s)] && spelled(m, n, "_") {
+            if let Call(..) = source.syntax.expr(m, v) { return false }
+        }
+    }
+    let from = list.len(calls)
+    for e in nodes.exprs {
+        let at: u64 = int.widen(e)
+        let k = c.kind[at]
+        if !h.kinds[int.widen(k)] || harmful_type(c, h, c.types[at]) { return false }
+        if k == FUNCTION {
+            let t = c.target[at]
+            if int.widen(t) >= c.generic.functions { return false }
+            if h.calls[int.widen(t)] == 0 {
+                let asks = needs_call_selection(m, c, at) || runner_item(m, t, "launch_factory")
+                h.calls[int.widen(t)] = if asks { 2 } else { 1 }
+            }
+            if h.calls[int.widen(t)] == 2 { return false }
+            let mut known = false
+            for j in from .. list.len(calls) { known = known || calls[j] == t }
+            if !known { ir.push(mut calls, t) }
+            continue
+        }
+        if needs_call_selection(m, c, at) { return false }
+        if k == RECORD {
+            let made = view m.records[int.widen(c.target[at])]
+            if made.finalizer != None || made.grant_bytes != source.syntax.NO_TOKEN || spelled(m, made.name, "Db") {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn holds_authority(c: Ctx, t: u32) -> bool {
+    types.is_grant(t) || types.is_owned_handle(t) || t == types.HOST_FILE || secret_typed(c, t)
+}
+
+// Whether kind `k` is a call or works only on the values it is handed.
+fn only_computes(k: u8) -> bool {
+    card_computes(k) && k != WRITE_BYTES && k != STDIN_READ && k != STDIN_TRY_READ && k != CLOSURE
+        && k != FUNCTION_VALUE && k != ARGS_LEN && k != ARGS_GET && k != LIBRARY_CALL && k != STREAM_PROVIDER
+        && k != CONNECTION_NEW && k != INTRINSIC_VALUE && k != HOST_CALL && k != ENV_CALL && k != HANDLE_CALL
+        && k != HANDLE_TAKE && !(k >= CODE_CALLABLE && k <= CODE_TYPE_TEXT) && k != TELEMETRY
+        && k != TELEMETRY_DIMS && k != STEP_BOUND && k != WALL_MS && k != SET_WALL && k != CT_CALL
+}
+
+fn enqueue_calls(
+    m: source.syntax.Module, mut pending: List[source.syntax.ExprId], mut seen: List[bool], calls: List[u32],
+    decoder: Option[u64],
+) {
+    for t in calls {
+        enqueue_callback_body(m, mut pending, mut seen, int.widen(t))
+        if let Some(glue) = decoder && data_operation(m, int.widen(t), "decode") {
+            enqueue_callback_body(m, mut pending, mut seen, glue)
+        }
+    }
+}
