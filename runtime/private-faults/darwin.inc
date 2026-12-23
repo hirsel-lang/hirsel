@@ -10,8 +10,6 @@ fn disk_image_path(path: u64) -> bool noalloc {
 @private_kernel
 fn disk_reset_errno() noalloc { rt.store32(c.__error(), 0) }
 
-extern fn proc_pidfdinfo(pid: i32, fd: i32, flavor: i32, buf: u64, size: i32) -> i32 noalloc
-
 // PROC_PIDFDPIPEINFO distinguishes pipe descriptors from vnode FIFOs.
 // pipe_info ends with pipe_handle, pipe_peerhandle and two u32 fields.
 @private_kernel
