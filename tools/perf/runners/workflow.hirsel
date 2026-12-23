@@ -37,7 +37,9 @@ pub type Edit: key {
 
 /// `copy` is the directory below the bundle's inputs that holds the package at `path`. `clean`
 /// says the package has no diagnostics. `unchanged` is where both tests must come from on a source
-/// already tested, and None only reports it. `prints` is what its program must print.
+/// already tested, and None only reports it. `prints` is what its program must print. When `apart`
+/// the first round holds the diagnostic chain and the clean builds, and every other round only the
+/// chains that are timed.
 pub type Work: key {
     copy: String,
     path: String,
@@ -54,6 +56,7 @@ pub type Work: key {
     prints: String,
     edits: List[Edit],
     orders: List[String],
+    apart: bool,
     landing: Option[Landing]
 }
 
@@ -236,6 +239,10 @@ pub fn work_of(raw: String) -> Result[Work, String] {
             prints: prints,
             edits: edits,
             orders: named,
+            apart: option.unwrap_or(
+                std.json.opt_bool_field(doc, "apart") ?=> |_| "apart is not true or false",
+                false,
+            ),
             landing: landing,
         ))
     }
@@ -248,6 +255,8 @@ const BASE: String = "base"
 const UNTOUCHED: String = "untouched"
 
 const LANDING: String = "landing"
+
+const COLD: String = "cold"
 
 const CHECK_FIRST: String = "check-first"
 
@@ -291,7 +300,7 @@ fn runs(c: Command) -> bool {
 }
 
 /// Whether the command is a compiler's, with a response to read and a clean run to agree with.
-fn compiles(c: Command) -> bool {
+pub fn compiles(c: Command) -> bool {
     c == Check || c == Selected || c == Control || c == Dev || c == Release
 }
 
@@ -641,7 +650,7 @@ pub fn cases(w: Work) -> List[Planned] {
                 w,
                 Step(
                     case: cold_name(p.state, c),
-                    chain: "cold",
+                    chain: COLD,
                     at: 0,
                     state: clone(p.state),
                     command: c,
@@ -699,6 +708,9 @@ fn write_case(mut b: std.json.Builder, w: Work, x: Planned) {
         std.json.builder_field_bool(mut b, "tell", true)
     }
     std.json.builder_field_bool(mut b, "may_fail", c == Planner || c == Ready)
+    let aside = x.step.chain == COLD || x.step.diagnoses != None
+    std.json.builder_field_bool(mut b, "once", w.apart && aside)
+    std.json.builder_field_bool(mut b, "timed", w.apart && !aside)
     std.json.builder_field_str(mut b, "metric", "wall")
     std.json.builder_field_u64(mut b, "jobs", w.jobs)
     std.json.builder_field_u64(mut b, "limit_s", w.limit_s)
@@ -787,7 +799,7 @@ fn count_at(doc: std.json.Json, path: String) -> Option[u64] {
     }
 }
 
-fn nothing(shown: String) -> Did {
+pub fn nothing(shown: String) -> Did {
     Did(
         rechecked: None,
         reused: None,
@@ -1061,6 +1073,15 @@ pub fn unready(lines: List[String], staged: Option[String], ran: bool) -> List[S
     out
 }
 
+/// Says when a test's result came from elsewhere than the step expects. It may still be right.
+pub fn elsewhere(s: Step, d: Did) -> Option[String] {
+    let expected = view s.source?
+    if list.is_empty(d.tests) || d.tests[0].1 == expected {
+        return None
+    }
+    Some("the test was \(d.tests[0].1), not \(expected)")
+}
+
 /// Why `d` is not what its command had to do, given what it did in an empty cache.
 pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
     let mut out: List[String] = list.new()
@@ -1074,17 +1095,15 @@ pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
             list.push(mut out, "reported \(list.len(d.tests)) tests, not one")
             return out
         }
-        let (name, source, passed) = view d.tests[0]
+        let (name, _, passed) = view d.tests[0]
         if name != wanted {
             list.push(mut out, "ran \(name), not \(wanted)")
         }
         if !passed {
             list.push(mut out, "the test did not pass")
         }
-        if let Some(expected) = s.source {
-            if source != expected {
-                list.push(mut out, "the test was \(source), not \(expected)")
-            }
+        if let Some(why) = elsewhere(s, d) {
+            list.push(mut out, take why)
         }
     }
     if let (Some(n), Some(sum)) = (d.rechecked, d.reasons) {
@@ -1140,11 +1159,18 @@ pub fn judge(w: Work, p: bracket.Plan, window: bracket.Window, raw: String) -> L
     let mut out: List[Row] = list.new()
     for round in 0u64 .. p.rounds + 1u64 {
         let arms = bracket.arms_in(p, round)
+        let mut planned: List[String] = list.new()
+        for ci in bracket.cases_in(p, round) {
+            list.push(mut planned, clone(p.cases[ci].name))
+        }
         for turn in 0u64 .. list.len(arms) {
             let a = view p.arms[arms[turn]]
             let mut staged: Option[String] = None
             for x in all {
                 let s = view x.step
+                if !list.contains(planned, s.case) {
+                    continue
+                }
                 let mut wrong: List[String] = list.new()
                 let found = map.get(done, "\(a.name)/\(s.case)/\(round)/\(turn)")
                 let mut did: Option[Did] = None
@@ -1163,9 +1189,14 @@ pub fn judge(w: Work, p: bracket.Plan, window: bracket.Window, raw: String) -> L
                             list.push(mut wrong, clone(why))
                         } else {
                             let cold = match s.cold {
-                                Some(
-                                    name,
-                                ) => match map.get(done, "\(a.name)/\(name)/\(round)/\(turn)") {
+                                Some(name) => match map.get(
+                                    done,
+                                    if w.apart {
+                                        "\(a.name)/\(name)/0/\(arms[turn])"
+                                    } else {
+                                        "\(a.name)/\(name)/\(round)/\(turn)"
+                                    },
+                                ) {
                                     Some(
                                         c,
                                     ) if c.exit == 0u64 && c.unread == None => Some(clone(c.did)),
@@ -1230,4 +1261,27 @@ pub fn wrong(rows: List[Row]) -> u64 {
         }
     }
     n
+}
+
+/// What a developer did to get to a step, or None for the first one, in an empty cache.
+pub fn scenario(w: Work, s: Step) -> Option[String] {
+    if s.chain == COLD || s.at == 0u64 {
+        return None
+    }
+    if s.state == UNTOUCHED {
+        return Some(
+            if w.landing == None {
+                "no-op"
+            } else {
+                "no-op in a new worktree"
+            },
+        )
+    }
+    if s.state == LANDING {
+        return Some("unrelated rebase")
+    }
+    if s.state != BASE {
+        return Some("edit \(s.state)")
+    }
+    Some("undo \(w.edits[(s.at - 3u64) / 2u64].name)")
 }

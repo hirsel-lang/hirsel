@@ -1,0 +1,316 @@
+// The worker's `edits` job: how long a developer waits after each kind of change, with the
+// compiler of the last commit compared and of the last one the `change` job qualified.
+// DATA/edits/state.json holds which two those are, and DATA/edits/PARENT-CHANGE their windows.
+// A step runs at most one window, so the job gives the timing host back after each.
+
+const EDITS: String = "edits"
+
+const EDITS_STATE: String = "state.json"
+
+const WORKFLOWS: String = "tools/perf/suites/workflow"
+
+/// How often the next step is due. One window takes the timing host for up to 40 minutes.
+const EDITS_STEP_S: u64 = 7200u64
+
+/// The job that takes the next step, or None in a deployment without the hosts for it.
+fn edits_job(p: control.plan.Plan) -> Option[control.queue.Job] {
+    let mut j = change_job(p)?
+    j.suite = string.from(EDITS)
+    j.pool = string.from(EDITS)
+    j.interval = EDITS_STEP_S
+    Some(take j)
+}
+
+fn edits_state(env: Env) -> Result[Option[runners.edits.State], Fail] waits {
+    match read_text(subdir(env.data, EDITS)?, EDITS_STATE, CHANGE_STATE_MAX)? {
+        Some(
+            raw,
+        ) => Ok(Some(
+            runners.edits.state_of(raw) ?=> |why| Invalid("\(EDITS)/\(EDITS_STATE): \(why)"),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The workload of two commits. It is taken once from the later one, so that a change of the
+/// workload on main does not part their windows.
+fn edits_workload(
+    env: Env,
+    base: String,
+    name: String,
+    parent: String,
+    later: String,
+) -> Result[String, Fail] waits {
+    let home = subdir(env.data, base)?
+    if let Some(raw) = read_text(home, "\(name).json", 1048576u64)? {
+        return Ok(raw)
+    }
+    let held = hold_kits(env)?
+    checkout_at(env, CHECKOUT, later)?
+    let raw = need_text(env.data, "\(CHECKOUT)/\(WORKFLOWS)/\(name).json", 1048576u64)?
+    drop(take held)
+    let text = runners.edits.workload(raw, parent) ?=> |why| Invalid("\(name).json: \(why)")
+    put(home, "\(name).json", text)?
+    Ok(text)
+}
+
+/// A window's commands and what its times depend on, or why it has no commands.
+fn edits_window(
+    env: Env,
+    dir: String,
+    w: runners.workflow.Work,
+) -> Result[(runners.edits.Ran, Option[(String, bool)]), Fail] waits {
+    let mut out = runners.edits.Ran(dir: clone(dir), rows: Error("the window has no transcript"))
+    let Some(
+        raw,
+    ) = read_text(env.data, "\(dir)/\(BRACKET_RAW)", runners.bracket.RAW_BYTES_MAX)? else {
+        return Ok((take out, None))
+    }
+    let head = need_text(env.data, "\(dir)/plan.json", 1048576u64)?
+    let text = runners.workflow.planned(head, w) ?=> |why| Invalid("\(dir)/plan.json: \(why)")
+    let plan = runners.bracket.plan_of(text) ?=> |why| Invalid("\(dir)/plan.json: \(why)")
+    match runners.bracket.window_of(plan, raw) {
+        Ok(window) => {
+            out.rows = Ok(runners.workflow.judge(w, plan, window, raw))
+            let same = match (
+                map.get(window.kits, plan.arms[0].name),
+                map.get(window.kits, plan.arms[1].name),
+            ) {
+                (Some((_, _, a)), Some((_, _, b))) => a == b,
+                _ => false,
+            }
+            Ok((take out, Some((runners.edits.setting(plan, window), same))))
+        },
+        Error(r) => {
+            out.rows = Error(
+                match r {
+                    Refused(why) => "the host refused the window: \(why)",
+                    TimedOut(why) => "the window timed out: \(why)",
+                    Missing(why) => "the window lacks data: \(why)",
+                    Broken(why) => "the window is void: \(why)",
+                },
+            )
+            Ok((take out, None))
+        },
+    }
+}
+
+/// Every window of a workload that ran in the newest one's setting, pooled.
+fn edits_pool(
+    env: Env,
+    base: String,
+    name: String,
+    w: runners.workflow.Work,
+) -> Result[runners.edits.Pool, Fail] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(env.data, mut entries, Some(clone(base)))
+        ?=> |_| Unavailable("cannot list \(base)")
+    let mut at: List[u64] = list.new()
+    for en in entries {
+        if let Some(rest) = std.string.strip_prefix(en.name, "\(name)-") {
+            if let Some(n) = ledger.segment.parse_u64(rest) {
+                list.push(mut at, n)
+            }
+        }
+    }
+    list.sort_ordered(mut at)
+    let mut all: List[(runners.edits.Ran, Option[String])] = list.new()
+    let mut newest: Option[String] = None
+    let mut same = false
+    for n in at {
+        let (ran, seen) = edits_window(env, "\(base)/\(name)-\(n)", w)?
+        let mut its: Option[String] = None
+        if let Some((setting, twins)) = seen {
+            newest = Some(clone(setting))
+            its = Some(clone(setting))
+            same = twins
+        }
+        list.push(mut all, (clone(ran), take its))
+    }
+    let mut kept: List[runners.edits.Ran] = list.new()
+    for (ran, its) in all {
+        if its == None || its == newest {
+            list.push(mut kept, clone(ran))
+        }
+    }
+    Ok(runners.edits.pooled(name, w, same, kept))
+}
+
+/// Runs one window of a workload in its own directory and keeps what each command did.
+fn edits_run(
+    env: Env,
+    base: String,
+    name: String,
+    raw: String,
+    parent: String,
+    later: String,
+    rounds: u64,
+    host_name: String,
+    now: u64,
+) -> Result[(), Fail] waits {
+    let a = change_side(env, runners.change.PARENT, parent)?
+    let b = change_side(env, runners.change.CHANGE, later)?
+    let held = hold_lock(env, "boxes", BOXES_WAIT_S)?
+    let dir = "\(base)/\(name)-\(now)"
+    let home = subdir(env.data, dir)?
+    put(home, "workflow.json", raw)?
+    put(
+        home,
+        "plan.json",
+        runners.edits.head("\(string.slice(later, 0, 12))-\(name)-\(now)", a, b, rounds),
+    )?
+    let kits = "\(dir)/bundle/kits"
+    let _ = subdir(env.data, "\(dir)/bundle/inputs")?
+    for x in [clone(a), clone(b)] {
+        bundle_kit(env, kits, x.kit, x.commit)?
+    }
+    for arm in [runners.change.PARENT, runners.change.CHANGE] {
+        let _ = subdir(env.data, "\(dir)/bundle/arms/\(arm)")?
+    }
+    let ran = bracketed(env, dir, Some(clone(host_name)))
+    absent(std.dir.remove_all(env.data, kits), "remove \(kits)")?
+    drop(take held)
+    let done = ran?
+    if let Ok(_) = done.result {
+        let w = runners.workflow.work_of(raw) ?=> |why| Invalid("\(name): \(why)")
+        let _ = bracket_rows(env, dir, done, w)?
+    }
+    Ok(())
+}
+
+/// Takes state changes until a window has run or none can, and says what it did.
+fn edits_steps(env: Env) -> Result[String, Fail] waits {
+    let (d, _) = load(env)?
+    let home = subdir(env.data, EDITS)?
+    sweep_windows(env, EDITS, EDITS_STATE)?
+    let Some(changes) = change_state(env)? else {
+        return Ok(string.from("no commit has qualified yet"))
+    }
+    let mut state = match edits_state(env)? {
+        Some(take s) => take s,
+        None => {
+            let first = runners.edits.State(
+                base: clone(changes.base),
+                target: None,
+                lines: list.new(),
+                last: None,
+            )
+            put(home, EDITS_STATE, runners.edits.state_text(first))?
+            take first
+        },
+    }
+    loop {
+        let now = core.host.wall_ms(env.c) / 1000u64
+        let quiet = clear_of_night(read(env)?.state, now)
+        let mut pools: List[runners.edits.Pool] = list.new()
+        let mut texts: List[(String, String, u64)] = list.new()
+        let mut base = string.new()
+        if let Some(later) = state.target {
+            base = "\(EDITS)/\(pair_name(state.base, later))"
+            let mut works: List[(runners.edits.Pool, runners.workflow.Work)] = list.new()
+            let mut lines: List[(String, String)] = list.new()
+            for (name, rounds) in runners.edits.workloads() {
+                let raw = edits_workload(env, base, name, state.base, later)?
+                let w = runners.workflow.work_of(raw) ?=> |why| Invalid("\(name): \(why)")
+                let p = edits_pool(env, base, name, w)?
+                for l in runners.edits.lines(p, w) {
+                    list.push(mut lines, clone(l))
+                }
+                list.push(mut pools, clone(p))
+                list.push(mut works, (take p, take w))
+                list.push(mut texts, (clone(name), take raw, rounds))
+            }
+            put(
+                subdir(env.site, EDITS)?, "\(pair_name(state.base, later)).txt",
+                runners.edits.page(state.base, later, works),
+            )?
+            state.lines = take lines
+            put(home, EDITS_STATE, runners.edits.state_text(state))?
+        }
+        match runners.edits.next(state, changes.base, pools, quiet, now) {
+            Idle(why) => return Ok(why),
+            Become(s) => {
+                put(home, EDITS_STATE, runners.edits.state_text(s))?
+                state = clone(s)
+            },
+            Run(chosen) => {
+                let Some(later) = clone(state.target) else {
+                    return Error(Invalid("a window of no comparison"))
+                }
+                for (name, raw, rounds) in texts {
+                    if name == chosen {
+                        edits_run(
+                            env,
+                            base,
+                            name,
+                            raw,
+                            state.base,
+                            later,
+                            rounds,
+                            change_host(d, true)?,
+                            now,
+                        )?
+                    }
+                }
+                return Ok("ran \(chosen) of \(state.base) to \(later)")
+            },
+        }
+    }
+}
+
+/// Takes the next step now instead of from the queue.
+pub fn edits_next(env: Env) -> Result[Report, Fail] waits {
+    Ok(said("\(edits_steps(env)?)\n"))
+}
+
+/// The board's section: the comparison under way as far as its windows show it, then the last
+/// one that ended.
+fn edits_section(env: Env) -> Result[board.board.SectionIn, Fail] waits {
+    let title = "Compiler edit loop"
+    let Some(s) = edits_state(env)? else {
+        return Ok(section(
+            EDITS,
+            title,
+            Some(string.from("no window has run: it starts from the first qualified commit")),
+            list.new(),
+        ))
+    }
+    let mut lines: List[board.board.Line] = list.new()
+    match s.target {
+        Some(t) => edits_lines(env, s.base, t, "under comparison", s.lines, mut lines)?,
+        None => list.push(
+            mut lines,
+            board_line("under comparison", "none, no commit has qualified since \(s.base)", None),
+        ),
+    }
+    if let Some(x) = s.last {
+        edits_lines(
+            env,
+            x.parent,
+            x.change, "ended \(control.publish.stamp(x.at))",
+            x.lines,
+            mut lines,
+        )?
+    }
+    Ok(section(EDITS, title, None, lines))
+}
+
+fn edits_lines(
+    env: Env,
+    parent: String,
+    later: String,
+    doing: String,
+    shown: List[(String, String)],
+    mut out: List[board.board.Line],
+) -> Result[(), Fail] waits {
+    let mut top = board_line(doing, "\(parent) to \(later)", None)
+    let page = "\(EDITS)/\(pair_name(parent, later)).txt"
+    if result.is_ok(std.dir.stat(env.site, page)) {
+        top.link = Some(page)
+    }
+    list.push(mut out, take top)
+    for (label, value) in shown {
+        list.push(mut out, board_line(label, value, None))
+    }
+    Ok(())
+}

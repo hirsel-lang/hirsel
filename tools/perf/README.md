@@ -163,6 +163,21 @@ An unresolved comparison is taken up again when the next commit lands. The board
 changes" section shows the comparison under way and how the last ones ended, and
 `changes/state.json` holds the same.
 
+## The edit loop
+
+The `edits` job times what a developer waits for: the first answer of a check, one selected test and,
+for the compiler's own source, a candidate that is ready to land. It compares the last commit it
+compared with the last qualified one, on the same sources, with `suites/workflow/compiler.json` and
+`git.json`. It takes at most one window every two hours on the timing host, and none that could run
+into the nightly flight. `hirsel-perf edits` takes the next step by hand.
+
+A time starts at the edit, or at the rebase, and ends with the answer. The windows of two commits
+are pooled. A median takes 20 pairs, each one run of the later compiler between two of the parent's,
+and a 95th percentile takes 59 runs. A command that did something wrong gives no time, and one
+whose test came from another source than expected does. The comparison ends when every figure
+has its median or no more windows are allowed, and the next starts from its later commit. The
+board's section gives each figure, or says what it still lacks.
+
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to four variants with their
@@ -242,7 +257,9 @@ hirsel-perf bracket DIR --host HOST
 after it, and leaves one out when either is right. `unchanged` says it for a source already
 tested. Leave these out for a package whose tests the compiler never reuses:
 their source is then reported and not judged. `prints` is the program's whole output.
-`orders` keeps one pass, `check-first` or `test-first`, when both do not fit in a window. The command
+`orders` keeps one pass, `check-first` or `test-first`, when both do not fit in a window. `"apart": true`
+runs the cold references and the diagnostic pass in the first round only, and the timed passes in
+every other, which leaves more of the window for them. The command
 fails when any output, diagnostic or test source is wrong.
 
 `suites/workflow/compiler.json` is a day's work on the compiler itself. Its `landing` moves the edits

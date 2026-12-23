@@ -1,0 +1,693 @@
+// The edit loop of the compiler: what a developer waits for after each kind of change, with the
+// compiler of an earlier commit and of a later one on the same sources. The two commits are the
+// last one compared and the last one that qualified. A window gives few pairs, so the windows of
+// two commits are pooled until a median is worth stating. A time never comes from a diagnostic
+// run, nor from a place where a command did something wrong.
+
+/// Pairs a median takes. `bracket.level` decides when there are runs enough for a 95th percentile.
+pub const PAIRS: u64 = 20
+
+/// How many windows of one workload two commits get at most, and how many when none gives a pair.
+const TRIES: u64 = 30
+
+const BARREN: u64 = 3
+
+const FIRST: String = "first answer"
+
+const TESTED: String = "selected test"
+
+const READY: String = "ready to land"
+
+/// The workloads in `suites/workflow`, and how often a window of each goes through its places.
+pub fn workloads() -> List[(String, u64)] {
+    [("compiler", 1u64), ("git", 3u64)]
+}
+
+/// The workload as two commits are compared with it. One that ends in landing builds a compiler
+/// of its own source, which must be the parent's.
+pub fn workload(raw: String, parent: String) -> Result[String, String] {
+    let w = workflow.work_of(raw)?
+    let mut text = string.from(string.trim(raw))
+    if w.landing != None {
+        if let Some(s) = w.source {
+            let Some((before, after)) = std.string.split_once(text, s.commit) else {
+                return Error("the source's commit is not in the workload")
+            }
+            text = "\(before)\(parent)\(after)"
+        }
+    }
+    let Some(rest) = std.string.strip_prefix(text, "{") else {
+        return Error("the workload is not an object")
+    }
+    let out = "{\"apart\":true,\"orders\":[\"check-first\"],\(rest)\n"
+    let _ = workflow.work_of(out)?
+    Ok(out)
+}
+
+/// The bracket plan without cases and sources, which the workload gives it.
+pub fn head(id: String, parent: change.Side, later: change.Side, rounds: u64) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "id", id)
+    std.json.builder_field_str(mut b, "stdout_sink", "fresh-file")
+    std.json.builder_field_str(mut b, "cpus", compile.cpus(4))
+    std.json.builder_field_u64(mut b, "rounds", rounds)
+    std.json.builder_field_u64(mut b, "budget_s", bracket.BUDGET_MAX_S)
+    std.json.builder_field_array(mut b, "arms")
+    for (name, side) in [(change.PARENT, clone(parent)), (change.CHANGE, clone(later))] {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", name)
+        std.json.builder_field_str(mut b, "commit", side.commit)
+        std.json.builder_field_u64(mut b, "landed", side.landed)
+        std.json.builder_field_str(mut b, "kit", side.kit)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+/// What a window's times depend on. Only windows that agree in all of it are pooled.
+pub fn setting(p: bracket.Plan, w: bracket.Window) -> String {
+    let mut plan = clone(p)
+    plan.id = string.new()
+    let mut out = "\(w.host)\n\(w.cpu)\n\(w.kernel)\n\(std.sha256.hex(string.as_bytes(bracket.plan_text(plan))))"
+    for a in p.arms {
+        if let Some((_, _, files)) = map.get(w.kits, a.name) {
+            string.push(mut out, "\n\(a.name) \(files)")
+        }
+    }
+    for (name, commit, tree) in w.sources {
+        string.push(mut out, "\n\(name) \(commit) \(tree)")
+    }
+    out
+}
+
+// ---- pairs --------------------------------------------------------------------------------
+
+/// A window that ran: where it is kept, and its judged commands or why it has none.
+pub type Ran: key {
+    dir: String,
+    rows: Result[List[workflow.Row], String]
+}
+
+/// One figure of one scenario: each run of the later compiler between the two of the parent's
+/// beside it, in nanoseconds, and why the newest run without a pair has none.
+pub type Timed: key {
+    scenario: String,
+    what: String,
+    runs: List[(u64, u64, u64)],
+    lacks: Option[String]
+}
+
+pub type Pool: key {
+    workload: String,
+    windows: List[Ran],
+    /// Whether both arms are the same compiler.
+    same: bool,
+    timed: List[Timed]
+}
+
+/// Every figure a workload should give, in the order of its places.
+fn figures(w: workflow.Work) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for x in workflow.cases(w) {
+        if x.step.diagnoses != None {
+            continue
+        }
+        let Some(name) = workflow.scenario(w, x.step) else {
+            continue
+        }
+        let what = match x.step.command {
+            Check => FIRST,
+            Selected => TESTED,
+            Ready => READY,
+            _ => continue,
+        }
+        if !list.contains(out, (clone(name), string.from(what))) {
+            list.push(mut out, (name, string.from(what)))
+        }
+    }
+    out
+}
+
+/// What is wrong with a command that a time must not come from. Where a test's result came from
+/// is not: the developer waited for it all the same.
+fn unsound(r: workflow.Row) -> Option[String] {
+    let expected = match r.did {
+        Some(d) => workflow.elsewhere(r.step, d),
+        None => None,
+    }
+    for why in r.wrong {
+        if expected != Some(clone(why)) {
+            return Some("\(r.arm) \(r.step.case): \(why)")
+        }
+    }
+    None
+}
+
+/// The time from the edit until `what`, for the place that starts at row `i`. The commits and the
+/// worktree made before it are where the developer starts from. A rebase is part of the wait.
+fn took(rows: List[workflow.Row], i: u64, what: String) -> Result[u64, String] {
+    let mut sum = 0u64
+    for j in i .. list.len(rows) {
+        let r = view rows[j]
+        if !workflow.beside(rows[i], r) {
+            break
+        }
+        if let Some(why) = unsound(r) {
+            return Error(why)
+        }
+        match r.step.command {
+            Main | Tree | Commit | Advance => continue,
+            _ => (),
+        }
+        let ns = match r.did {
+            Some(d) => d.elapsed_ns,
+            None => None,
+        }
+        let Some(spent) = ns else {
+            return Error("\(r.arm) \(r.step.case) has no time")
+        }
+        sum += spent
+        let done = match r.step.command {
+            Check => what == FIRST,
+            Selected => what == TESTED,
+            Ready => what == READY,
+            _ => false,
+        }
+        if done {
+            return Ok(sum)
+        }
+    }
+    Error("\(rows[i].arm) \(rows[i].step.case) has nothing after it that ends in \(what)")
+}
+
+/// Where the parent's run of the same place at `turn` starts.
+fn neighbour(rows: List[workflow.Row], r: workflow.Row, turn: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(rows) {
+        let x = view rows[i]
+        if x.arm == change.PARENT
+            && x.round == r.round
+            && x.turn == turn
+            && x.step.chain == r.step.chain
+            && x.step.at == r.step.at {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn pair(rows: List[workflow.Row], i: u64, what: String) -> Result[(u64, u64, u64), String] {
+    let r = view rows[i]
+    if r.turn == 0u64 {
+        return Error("\(r.step.case) ran before the parent")
+    }
+    let (
+        Some(before),
+        Some(after),
+    ) = (neighbour(rows, r, r.turn - 1u64), neighbour(rows, r, r.turn + 1u64)) else {
+        return Error("\(r.step.case) did not run between two of the parent's runs")
+    }
+    Ok((took(rows, before, what)?, took(rows, i, what)?, took(rows, after, what)?))
+}
+
+/// Pools the windows of one workload, oldest first.
+pub fn pooled(name: String, w: workflow.Work, same: bool, windows: List[Ran]) -> Pool {
+    let mut timed: List[Timed] = list.new()
+    for (scenario, what) in figures(w) {
+        let mut t = Timed(
+            scenario: clone(scenario),
+            what: clone(what),
+            runs: list.new(),
+            lacks: None,
+        )
+        for x in windows {
+            let rows = match x.rows {
+                Ok(rows) => rows,
+                Error(why) => {
+                    t.lacks = Some(clone(why))
+                    continue
+                },
+            }
+            for i in 0u64 .. list.len(rows) {
+                let r = view rows[i]
+                if r.round == 0u64
+                    || r.arm != change.CHANGE
+                    || r.step.diagnoses != None
+                    || (i > 0u64 && workflow.beside(rows[i - 1u64], r))
+                    || workflow.scenario(w, r.step) != Some(clone(scenario)) {
+                    continue
+                }
+                match pair(rows, i, what) {
+                    Ok(p) => list.push(mut t.runs, p),
+                    Error(why) => {
+                        t.lacks = Some(why)
+                    },
+                }
+            }
+        }
+        list.push(mut timed, take t)
+    }
+    Pool(workload: clone(name), windows: clone(windows), same: same, timed: take timed)
+}
+
+/// Whether more windows of a workload can still add anything. A figure no window ever gave does
+/// not hold up the others.
+pub fn finished(p: Pool) -> bool {
+    let n = list.len(p.windows)
+    let mut fewest: Option[u64] = None
+    for t in p.timed {
+        let have = list.len(t.runs)
+        if have > 0u64 {
+            fewest = Some(order.min(have, option.unwrap_or(fewest, have)))
+        }
+    }
+    match fewest {
+        Some(have) => have >= PAIRS || n >= TRIES,
+        None => n >= BARREN,
+    }
+}
+
+// ---- report -------------------------------------------------------------------------------
+
+fn seconds(ns: u64) -> String {
+    let hundredths = (ns + 5000000u64) / 10000000u64
+    let rest = hundredths % 100u64
+    "\(hundredths / 100u64).\(if rest < 10u64 { "0" } else { "" })\(rest) s"
+}
+
+/// One arm's runs in `runs`.
+fn side(runs: List[(u64, u64, u64)], later: bool) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for (before, at, after) in runs {
+        if later {
+            list.push(mut out, at)
+        } else {
+            list.push(mut out, before)
+            list.push(mut out, after)
+        }
+    }
+    out
+}
+
+fn tail_text(xs: List[u64]) -> String {
+    match bracket.level(xs) {
+        Some(l) => match l.p95 {
+            Some(ns) => seconds(ns),
+            None => "missing with \(list.len(xs)) runs",
+        },
+        None => "missing without a run",
+    }
+}
+
+/// What a figure shows. It has a median and a verdict only from PAIRS pairs on.
+pub fn timed_text(p: Pool, t: Timed) -> String {
+    let n = list.len(t.runs)
+    if n == 0u64 {
+        return "\(t.what) missing: \(option.unwrap_or(clone(t.lacks), "no window has run"))"
+    }
+    let (before, after) = (side(t.runs, false), side(t.runs, true))
+    let (Some(a), Some(b)) = (bracket.level(before), bracket.level(after)) else {
+        return "\(t.what) missing"
+    }
+    if n < PAIRS {
+        return "\(t.what) has \(n) of the \(PAIRS) pairs a median takes"
+    }
+    let r = bracket.paired(t.runs, p.same, list.len(p.timed))
+    let found = match r.verdict {
+        Faster => "faster",
+        Slower => "slower",
+        Same => "the same compiler",
+        Inconclusive(_) => "no change detected",
+    }
+    "\(t.what) \(seconds(a.p50)) to \(seconds(b.p50)), \(found), \(bracket.percent(r.delta)) within \(bracket.percent(r.low)) and \(bracket.percent(r.high)) from \(n) pairs, p95 \(tail_text(before)) to \(tail_text(after))"
+}
+
+/// The figures of a command that a time is no part of.
+fn counts(d: workflow.Did) -> List[(String, Option[u64])] {
+    [
+        ("rechecked", d.rechecked),
+        ("reused", d.reused),
+        ("compiled", d.compiled),
+        ("units reused", d.units_reused),
+        ("peak bytes", d.peak_bytes),
+        (
+            "size",
+            match d.product {
+                Some((_, size)) => Some(size),
+                None => None,
+            },
+        ),
+    ]
+}
+
+/// The least and most of what the runs gave. A run that did not say makes it no zero.
+fn span(xs: List[Option[u64]]) -> String {
+    let mut known: List[u64] = list.new()
+    for x in xs {
+        if let Some(n) = x {
+            list.push(mut known, n)
+        }
+    }
+    if list.is_empty(known) {
+        return "unknown"
+    }
+    list.sort_ordered(mut known)
+    let (least, most) = (known[0], known[list.len(known) - 1u64])
+    let mut out = if least == most {
+        "\(least)"
+    } else {
+        "\(least)-\(most)"
+    }
+    if list.len(known) < list.len(xs) {
+        string.push(mut out, " (\(list.len(xs) - list.len(known)) unknown)")
+    }
+    out
+}
+
+/// The timed runs of one command in one scenario.
+fn runs_of(
+    p: Pool,
+    w: workflow.Work,
+    scenario: String,
+    command: workflow.Command,
+    arm: String,
+) -> List[workflow.Did] {
+    let mut out: List[workflow.Did] = list.new()
+    for x in p.windows {
+        let Ok(rows) = x.rows else {
+            continue
+        }
+        for r in rows {
+            if r.round == 0u64
+                || r.arm != arm
+                || r.step.command != command
+                || r.step.diagnoses != None
+                || r.exit != Some(0u64)
+                || workflow.scenario(w, r.step) != Some(clone(scenario)) {
+                continue
+            }
+            if let Some(d) = r.did {
+                list.push(mut out, clone(d))
+            }
+        }
+    }
+    out
+}
+
+fn count_text(ds: List[workflow.Did], i: u64) -> String {
+    let mut xs: List[Option[u64]] = list.new()
+    for d in ds {
+        list.push(mut xs, counts(d)[i].1)
+    }
+    span(xs)
+}
+
+/// Where the test's results came from, each source once with how often.
+fn sources_text(ds: List[workflow.Did]) -> String {
+    let mut names: List[(String, u64)] = list.new()
+    for d in ds {
+        let name = if list.is_empty(d.tests) {
+            "missing"
+        } else {
+            clone(d.tests[0].1)
+        }
+        let mut found = false
+        for i in 0u64 .. list.len(names) {
+            if names[i].0 == name {
+                names[i].1 += 1u64
+                found = true
+            }
+        }
+        if !found {
+            list.push(mut names, (name, 1u64))
+        }
+    }
+    let mut out = string.new()
+    for (name, n) in names {
+        if !string.is_empty(out) {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(name) \(n) times")
+    }
+    if string.is_empty(out) {
+        "missing"
+    } else {
+        out
+    }
+}
+
+/// The commands that did something wrong, and the tests whose result came from elsewhere than the
+/// workload expects.
+fn judged_text(p: Pool) -> String {
+    let mut all = 0u64
+    let mut bad: List[String] = list.new()
+    let mut moved: List[String] = list.new()
+    for x in p.windows {
+        match x.rows {
+            Ok(rows) => for r in rows {
+                all += 1u64
+                if let Some(why) = unsound(r) {
+                    list.push(mut bad, take why)
+                }
+                if let Some(d) = r.did {
+                    if let Some(why) = workflow.elsewhere(r.step, d) {
+                        list.push(mut moved, "\(r.arm) \(r.step.case): \(why)")
+                    }
+                }
+            },
+            Error(why) => list.push(mut bad, clone(why)),
+        }
+    }
+    let mut out = "\(list.len(bad)) of \(all) commands wrong"
+    if !list.is_empty(bad) {
+        string.push(mut out, ", the last \(bad[list.len(bad) - 1u64])")
+    }
+    string.push(mut out, "; \(list.len(moved)) tests reused or run against expectation")
+    if !list.is_empty(moved) {
+        string.push(mut out, ", the last \(moved[list.len(moved) - 1u64])")
+    }
+    out
+}
+
+/// The board's lines for a workload: each scenario's times with what its commands reused, and
+/// apart from them what was wrong.
+pub fn lines(p: Pool, w: workflow.Work) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    let mut last = string.new()
+    for i in 0u64 .. list.len(p.timed) {
+        let t = view p.timed[i]
+        if t.scenario == last {
+            continue
+        }
+        last = clone(t.scenario)
+        let mut text = string.new()
+        for u in p.timed {
+            if u.scenario == t.scenario {
+                string.push(mut text, "\(timed_text(p, u)); ")
+            }
+        }
+        let before = runs_of(p, w, t.scenario, Check, change.PARENT)
+        let after = runs_of(p, w, t.scenario, Check, change.CHANGE)
+        for k in [0u64, 1u64] {
+            string.push(
+                mut text, "\(counts(workflow.nothing(""))[k].0) \(count_text(before, k)) to \(count_text(after, k)); ",
+            )
+        }
+        let tested = runs_of(p, w, t.scenario, Selected, change.PARENT)
+        let retested = runs_of(p, w, t.scenario, Selected, change.CHANGE)
+        string.push(
+            mut text, "test \(sources_text(tested)) to \(sources_text(retested)); peak bytes \(count_text(tested, 4u64)) to \(count_text(retested, 4u64))",
+        )
+        list.push(mut out, ("\(p.workload): \(t.scenario)", take text))
+    }
+    list.push(mut out, ("\(p.workload): correctness", judged_text(p)))
+    out
+}
+
+/// The page behind the lines: every figure and count, and the windows they come from.
+pub fn page(parent: String, later: String, pools: List[(Pool, workflow.Work)]) -> String {
+    let mut out = "The compiler's edit loop, \(parent) to \(later)\n\nTimes run from the edit until the check's answer, the selected test's, and a candidate ready to land. The parent ran before and after every run of the later compiler. Nobody measured the time a command queued or transferred: both are unknown.\n"
+    for (p, w) in pools {
+        string.push(mut out, "\n\(p.workload)\n\(judged_text(p))\n")
+        for t in p.timed {
+            string.push(mut out, "\(t.scenario)\t\(timed_text(p, t))\n")
+            if let (Some(why), true) = (t.lacks, !list.is_empty(t.runs)) {
+                string.push(mut out, "\(t.scenario)\t\(t.what) lacks a pair: \(why)\n")
+            }
+        }
+        string.push(mut out, "\nscenario\tcommand\tof\tparent\tlater\n")
+        let mut done: List[(String, String)] = list.new()
+        for x in workflow.cases(w) {
+            let c = x.step.command
+            let Some(name) = workflow.scenario(w, x.step) else {
+                continue
+            }
+            let key = (clone(name), workflow.command_name(c))
+            if x.step.diagnoses != None || list.contains(done, key) {
+                continue
+            }
+            list.push(mut done, take key)
+            let before = runs_of(p, w, name, c, change.PARENT)
+            let after = runs_of(p, w, name, c, change.CHANGE)
+            for k in 0u64 .. list.len(counts(workflow.nothing(""))) {
+                let (a, b) = (count_text(before, k), count_text(after, k))
+                if a != "unknown" || b != "unknown" {
+                    string.push(
+                        mut out, "\(name)\t\(workflow.command_name(c))\t\(counts(workflow.nothing(""))[k].0)\t\(a)\t\(b)\n",
+                    )
+                }
+            }
+            if c == Selected || c == Control {
+                string.push(
+                    mut out, "\(name)\t\(workflow.command_name(c))\ttest\t\(sources_text(before))\t\(sources_text(after))\n",
+                )
+            }
+        }
+        string.push(mut out, "\n")
+        for x in p.windows {
+            string.push(mut out, "\(x.dir)\n")
+        }
+    }
+    out
+}
+
+// ---- steps --------------------------------------------------------------------------------
+
+/// A finished comparison and what the board says of it.
+pub type Ended: key {
+    parent: String,
+    change: String,
+    at: u64,
+    lines: List[(String, String)]
+}
+
+/// The last commit compared, the one under comparison with what its windows show so far, and the
+/// last comparison that ended.
+pub type State: key {
+    base: String,
+    target: Option[String],
+    lines: List[(String, String)],
+    last: Option[Ended]
+}
+
+pub type Act: key = Idle(String) | Run(String) | Become(State)
+
+/// What to do next. `qualified` is the last commit the comparison of real programs passed, and
+/// `quiet` whether a timed window may start now.
+pub fn next(s: State, qualified: String, pools: List[Pool], quiet: bool, now: u64) -> Act {
+    let Some(target) = s.target else {
+        if qualified == s.base {
+            return Idle("no commit has qualified since \(qualified)")
+        }
+        let mut out = clone(s)
+        out.target = Some(clone(qualified))
+        return Become(take out)
+    }
+    let mut chosen: Option[(u64, String)] = None
+    for p in pools {
+        let n = list.len(p.windows)
+        if finished(p) {
+            continue
+        }
+        let first = match chosen {
+            Some((fewest, _)) => n < fewest,
+            None => true,
+        }
+        if first {
+            chosen = Some((n, clone(p.workload)))
+        }
+    }
+    match chosen {
+        Some((_, name)) if quiet => Run(clone(name)),
+        Some(_) => Idle("a timed window waits for the night to pass"),
+        None => Become(State(
+            base: clone(target),
+            target: None,
+            lines: list.new(),
+            last: Some(Ended(
+                parent: clone(s.base),
+                change: clone(target),
+                at: now,
+                lines: clone(s.lines),
+            )),
+        )),
+    }
+}
+
+fn write_lines(mut b: std.json.Builder, lines: List[(String, String)]) {
+    std.json.builder_field_array(mut b, "lines")
+    for (label, value) in lines {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "label", label)
+        std.json.builder_field_str(mut b, "value", value)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+pub fn state_text(s: State) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "base", s.base)
+    if let Some(t) = s.target {
+        std.json.builder_field_str(mut b, "target", t)
+    }
+    write_lines(mut b, s.lines)
+    if let Some(x) = s.last {
+        std.json.builder_key(mut b, "last")
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "parent", x.parent)
+        std.json.builder_field_str(mut b, "change", x.change)
+        std.json.builder_field_u64(mut b, "at", x.at)
+        write_lines(mut b, x.lines)
+        std.json.end_object(mut b)
+    }
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn said(j: std.json.Json, k: String) -> Result[String, String] {
+    Ok(std.json.text_field(j, k) ?=> |_| "the edit loop's state has no \(k)")
+}
+
+fn lines_of(j: std.json.Json) -> Result[List[(String, String)], String] {
+    let mut out: List[(String, String)] = list.new()
+    let Some(xs) = std.json.field(j, "lines") else {
+        return Error("the edit loop's state has no lines")
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(xs), 0u64) {
+        if let Some(x) = std.json.array_get(xs, i) {
+            list.push(mut out, (said(x, "label")?, said(x, "value")?))
+        }
+    }
+    Ok(out)
+}
+
+pub fn state_of(raw: String) -> Result[State, String] {
+    region g {
+        let Ok(j) = std.json.parse(g, raw) else {
+            return Error("the edit loop's state is not JSON")
+        }
+        Ok(State(
+            base: said(j, "base")?,
+            target: match std.json.field(j, "target") {
+                Some(_) => Some(said(j, "target")?),
+                None => None,
+            },
+            lines: lines_of(j)?,
+            last: match std.json.field(j, "last") {
+                Some(
+                    x,
+                ) => Some(Ended(
+                    parent: said(x, "parent")?,
+                    change: said(x, "change")?,
+                    at: std.json.u64_field(x, "at") ?=> |_| "the edit loop's state has no time",
+                    lines: lines_of(x)?,
+                )),
+                None => None,
+            },
+        ))
+    }
+}
