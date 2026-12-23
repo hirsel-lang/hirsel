@@ -154,15 +154,15 @@ fn g(mut xs: List[u64]) { add(xs) } // refused: OWN-7, needs mut xs
 ```
 
 Use `take` to move from a place. Pass fresh values bare. For a parameter
-`bytes n: u64`, write `bytes e` at the call site; for `steps`, write `steps e`. A read-only view lasts to the end
-of its `let` block, pattern arm or loop body, or its statement if temporary. It prevents
-writes to the place while it lives.
+`bytes n: u64`, write `bytes e` at the call site; for `steps`, write `steps e`. A read-only view prevents
+writes to its place until the last use that can still be reached.
 
 ```hirsel
 type Inbox { items: List[String] }
-fn f(mut m: Inbox) {
+fn f(mut m: Inbox) -> u64 {
   let items = view m.items
-  list.clear(mut m.items)                                 // refused: OWN-10, items view lasts to block end
+  list.clear(mut m.items)                                 // refused: OWN-10, items is read below
+  list.len(items)
 }
 ```
 

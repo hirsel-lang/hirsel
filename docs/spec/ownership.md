@@ -403,9 +403,10 @@ fn sum(m: Inbox) -> u64 {
 ```
 ```hirsel
 type Inbox { items: List[String] }
-fn f(mut m: Inbox) {
+fn f(mut m: Inbox) -> u64 {
   let items = view m.items
-  list.clear(mut m.items)                       // refused: OWN-10, items lasts to block end
+  list.clear(mut m.items)                       // refused: OWN-10, items is read below
+  list.len(items)
 }
 ```
 ```hirsel
@@ -455,7 +456,9 @@ by-value argument of scalar type, whatever expression gives it: `f(mut t, t.root
 `f(mut t, int.widen(t.root))` read `t.root` before the call, as `let r = t.root` on the
 line before would. Its reads and the views its own calls take cross the call's `mut`
 arguments; a loan, move or write it makes, such as `f(mut t, g(mut t))`, and a view it
-keeps past its own call are still compared. A by-value argument of any other type, such as
+keeps past its own call are still compared. A view that one argument, field, tuple item or
+comparison operand yields, or that the result of its call is anchored to, is held while the
+later ones run. A by-value argument of any other type, such as
 a `List` or a record, is compared as a place, and so is any argument against a `mut` capture
 that a callable argument of the call reserves. This one
 relation governs views, reservations, `mut` loans, moves, assignments, replacements,
@@ -474,6 +477,11 @@ fn swap_halves(mut p: Pair) { list.append(mut p.left, p.right) }   // distinct f
 ```hirsel
 fn f(mut xs: List[List[u8]], i: u64, j: u64) {
   list.append(mut xs[i], xs[j])                   // refused: OWN-9, xs[i] and xs[j] overlap
+}
+```
+```hirsel
+fn same(mut s: String) -> bool {
+  s == { s = string.new(); "x" }                  // refused: OWN-9, s is still compared
 }
 ```
 
@@ -541,8 +549,8 @@ fn f(take m: Inbox) -> Inbox { let v = view m.items; let _ = list.len(v); m }
 fn first(s: List[String]) -> Option[View[String]] in s {
   let owned = clone(s)
   let Some(x) = list.get(owned, 0) else { return None }
-  Some(x)                                                 // refused: OWN-10, owned ends here
-}
+  Some(x)
+}                                                         // refused: OWN-10, owned ends here
 ```
 ```hirsel
 fn f(take o: Option[String]) -> u64 {
