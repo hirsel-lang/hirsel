@@ -199,7 +199,7 @@ same task with any stage and entity ID. `interval_allocations` in `prof stages`
 gives each operation's blocks and bytes, and `stage_allocations` their totals
 and distribution. The [status column](../../docs/spec/profiling.md) separates a
 true zero from an operation that could not be counted. Each begin and end mark
-takes 260 bytes of the record buffer, so 8 MiB holds about 16,000 operations.
+takes 260 bytes of the record buffer, so 64 MiB holds about 129,000 operations.
 
 The same marks answer where the operation's time went:
 
@@ -273,7 +273,8 @@ These aggregates are separate from sampled `--mem` traffic. The producer
 exports no block addresses, payloads or credentials.
 
 The run tracks up to 256 writers, 8,192 tasks, 65,536 live blocks
-(32 probes per lookup) and 8 MiB of records. Kind 28 reports losses.
+(32 probes per lookup), 256 queue turns per worker and 64 MiB of records.
+Kind 28 reports losses, and lost counters apart from lost task records.
 After a retention lookup overflows, subsequent peak and end counts stay
 null. Inspect `runtime_trace_complete`, `runtime_events_lost`,
 `runtime_memory_lost` and `runtime_unpaired_events` before using totals.

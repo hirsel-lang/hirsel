@@ -20,6 +20,10 @@ type Trace {
     memory_lost: u64,
     memory_first: u64,
     memory_last: u64,
+    // Counters, queue turns included. They are not task records.
+    counters_lost: u64,
+    counters_first: u64,
+    counters_last: u64,
     kernel_lost: u64,
     limit: u64,
     callbacks: Observers,
@@ -31,7 +35,7 @@ type Trace {
     // Wake calls, wakes sent, refund batches and refunded bytes.
     pool: Inline[u64, 4],
     queues: Inline[u64, 262144],
-    events: Inline[u64, 1048576]
+    events: Inline[u64, 8388608]
 }
 
 const trace_path: Inline[u64, 2] = [0x505f4c4553524948, 0x454c49464f52]
@@ -84,7 +88,7 @@ fn trace_open(ctx: u64, config: u64) -> u64 noalloc {
             p = pages(bytes[Trace])
             let state = rt.borrow_mut(Trace, p)
             state.fd = rt.u64(fd)
-            state.limit = 8388608
+            state.limit = bytes[Inline[u64, 8388608]]
             if hirsel_core_prof_observation_header(state.fd, rt.stack_alloc(8, 8)) != 0
                 || rt.atomic_cas64(trace_slot(), 0, p, AcqRel) != 0 {
                 let closed = c.close(fd)
@@ -105,21 +109,32 @@ fn stream(p: u64, i: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn trace_loss(w: u64, ts: u64) noalloc {
-    trace_losses(w, ts, ts, 1)
+fn trace_loss(p: u64, w: u64, ts: u64, kind: u64) noalloc {
+    if kind == 27 {
+        trace_counter_losses(p, ts, ts, 1)
+    } else {
+        let writer = rt.borrow_mut(TraceWriter, w)
+        writer.attempts = writer.attempts + 1
+        if writer.lost == 0 || ts < writer.first {
+            writer.first = ts
+        }
+        writer.lost = writer.lost + 1
+        if ts > writer.last {
+            writer.last = ts
+        }
+    }
 }
 
 @private_kernel
-fn trace_losses(w: u64, ts: u64, end: u64, count: u64) noalloc {
-    let writer = rt.borrow_mut(TraceWriter, w)
-    writer.attempts = writer.attempts + count
-    if writer.lost == 0 || ts < writer.first {
-        writer.first = ts
+fn trace_counter_losses(p: u64, ts: u64, end: u64, count: u64) noalloc {
+    let state = rt.borrow_mut(Trace, p)
+    if state.counters_lost == 0 || ts < state.counters_first {
+        state.counters_first = ts
     }
-    writer.lost = writer.lost + count
-    if end > writer.last {
-        writer.last = end
+    if end > state.counters_last {
+        state.counters_last = end
     }
+    state.counters_lost = state.counters_lost + count
 }
 
 // Caller holds the capture lock. Keep sequence stable for a Linux TID.
@@ -137,7 +152,7 @@ fn trace_emit_tid(p: u64, ts: u64, tid: u64, kind: u64, words: u64, count: u64) 
         i = i + 1
     }
     if i == 256 {
-        trace_loss(stream(p, 0), ts)
+        trace_loss(p, stream(p, 0), ts, kind)
     } else {
         let w = stream(p, i)
         let writer = rt.borrow_mut(TraceWriter, w)
@@ -147,7 +162,7 @@ fn trace_emit_tid(p: u64, ts: u64, tid: u64, kind: u64, words: u64, count: u64) 
         }
         if state.used + 28 + count * 8 > state.limit {
             state.limit = 0
-            trace_loss(w, ts)
+            trace_loss(p, w, ts, kind)
         } else {
             let at = p + rt.offset_of(Trace, events) + state.used
             let n = hirsel_core_prof_observation(at, ts, tid, kind, i, words, count, words, 0)
@@ -197,7 +212,22 @@ fn trace_finish(p: u64) noalloc {
                     let memory_gap = [1u64, missed, state.memory_first, state.memory_last, 16u64]
                     rc = trace_trailer(state.fd, w.tid, 28, i, rt.ptr(memory_gap), 5)
                 }
-                let footer = [w.lost + missed, missed, 0u64, w.attempts + missed, 1u64]
+                let counters = if i == 0 {
+                    state.counters_lost
+                } else {
+                    0
+                }
+                if counters != 0 && rc == 0 {
+                    let gap = [1u64, counters, state.counters_first, state.counters_last, 27u64]
+                    rc = trace_trailer(state.fd, w.tid, 28, i, rt.ptr(gap), 5)
+                }
+                let footer = [
+                    w.lost + missed + counters,
+                    missed,
+                    0u64,
+                    w.attempts + missed + counters,
+                    1u64,
+                ]
                 if rc == 0 {
                     rc = trace_trailer(state.fd, w.tid, 65535, i, rt.ptr(footer), 5)
                 }
