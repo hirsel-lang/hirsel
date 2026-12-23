@@ -42,6 +42,9 @@ type Sel {
     saved: List[u8],
     edge_mb: List[u64],
     fail_mb: List[u64],
+    searches: direct.Searches,
+    // The machine block of the first part of `searches`.
+    search_mb: u64,
     exit: u64,
     fused: List[bool],
     // Whether the float bank keeps its constants from entry.
@@ -197,15 +200,20 @@ fn load_expect(mut ops: List[Op], s: Sel, reg: u8, name: u64) {
 // Address and data operands can use their allocated registers directly.
 // Only a spill needs its own temporary. The pool excludes T0 and T1.
 fn operand(mut ops: List[Op], s: Sel, scratch: u8, name: u64) -> u8 {
-    let reg = match home(s, name) {
-        machine.Reg(r) if remade(s, name) == None => r,
-        _ => {
-            load(mut ops, s, scratch, name)
-            scratch
-        }
+    let reg = operand_reg(s, scratch, name)
+    if reg == scratch {
+        load(mut ops, s, scratch, name)
     }
     ir.push(mut ops, Expect(loc: machine.Reg(reg), name: name))
     reg
+}
+
+// The register `operand` leaves `name` in.
+fn operand_reg(s: Sel, scratch: u8, name: u64) -> u8 {
+    match home(s, name) {
+        machine.Reg(r) if remade(s, name) == None => r,
+        _ => scratch,
+    }
 }
 
 fn destination(s: Sel, name: u64) -> u8 {
@@ -1459,22 +1467,64 @@ fn term_ops(
         ir.Unreachable => emit(mut ops, aarch64.Undefined(imm: 0)),
         ir.Switch(value: x, arms: arms, otherwise: o) => {
             let test = operand(mut ops, s, T0, ir.value_name(x))
+            if let Some(r) = direct.search_root(s.searches, t) {
+                return part_ops(b, s, s.searches.roots[r], test, mut ops, mut pool)
+            }
             for i in int.widen(arms.start) .. ir.end(arms) {
-                let key = b.arms[i].key
-                if key == 0 {
-                    ir.push(mut ops, zero_branch(test, false, edge_target(b, s, b.arms[i].edge)))
-                    continue
-                }
-                if key < 4096 {
-                    emit(mut ops, cmp_imm(test, key))
-                } else {
-                    value(mut ops, mut pool, T1, key)?
-                    emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, test, T1))
-                }
-                ir.push(mut ops, if_cond(aarch64.Eq, edge_target(b, s, b.arms[i].edge)))
+                let to = edge_target(b, s, b.arms[i].edge)
+                key_branch(mut ops, mut pool, test, b.arms[i].key, aarch64.Eq, to)?
             }
             ir.push(mut ops, jump(edge_target(b, s, o)))
         }
+    }
+    Ok(())
+}
+
+// Leaves for `to` if register `test` compares to `key` as `cond`, `Eq` or `Lo`, says.
+fn key_branch(
+    mut ops: List[Op],
+    mut pool: List[u64],
+    test: u8,
+    key: u64,
+    cond: aarch64.Cond,
+    to: u64,
+) -> Result[(), SelectFault] {
+    if key == 0 && cond == aarch64.Eq {
+        ir.push(mut ops, zero_branch(test, false, to))
+        return Ok(())
+    }
+    if key < 4096 {
+        emit(mut ops, cmp_imm(test, key))
+    } else {
+        value(mut ops, mut pool, T1, key)?
+        emit(mut ops, reg3(aarch64.Subs, aarch64.ZR, test, T1))
+    }
+    ir.push(mut ops, if_cond(cond, to))
+    Ok(())
+}
+
+// One part of a searched switch, whose value is in register `test`.
+fn part_ops(
+    b: ir.Body,
+    s: Sel,
+    part: direct.Part,
+    test: u8,
+    mut ops: List[Op],
+    mut pool: List[u64],
+) -> Result[(), SelectFault] {
+    for t in view part.tests {
+        match t {
+            direct.Equals(arm: i) => {
+                let to = edge_target(b, s, b.arms[i].edge)
+                key_branch(mut ops, mut pool, test, b.arms[i].key, aarch64.Eq, to)?
+            }
+            direct.Under(key: key, part: at) => {
+                key_branch(mut ops, mut pool, test, key, aarch64.Lo, s.search_mb + at)?
+            }
+        }
+    }
+    if let ir.Switch(otherwise: o, ..) = b.blocks[part.block].term {
+        ir.push(mut ops, jump(edge_target(b, s, o)))
     }
     Ok(())
 }
@@ -1646,12 +1696,17 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
             ir.push(mut fail_mb, 0)
         }
     }
+    let found = direct.searches(b)
+    let search_mb = next
+    next += list.len(found.parts)
     let s = Sel(
         homes: take h,
         consts: take consts,
         saved: take saved,
         edge_mb: take edge_mb,
         fail_mb: take fail_mb,
+        searches: take found,
+        search_mb: search_mb,
         exit: next,
         fused: direct.fused_compares(b),
         kept: direct.bank_kept(b, true),
@@ -1717,6 +1772,16 @@ fn select_with(b: ir.Body, convention: direct.Convention) -> Result[(Plan, Nativ
         let mut ops: List[Op] = ir.empty_list()
         stub_ops(b, s, k, mut ops)?
         ir.push(mut blocks, Block(kind: machine.Fail(inst: k), ops: take ops))
+    }
+    for part in view s.searches.parts {
+        let mut ops: List[Op] = ir.empty_list()
+        if let ir.Switch(value: x, ..) = b.blocks[part.block].term {
+            // The switch left its value in this register.
+            let test = operand_reg(s, T0, ir.value_name(x))
+            ir.push(mut ops, Expect(loc: machine.Reg(test), name: ir.value_name(x)))
+            part_ops(b, s, part, test, mut ops, mut pool)?
+        }
+        ir.push(mut blocks, Block(kind: machine.Search(block: part.block), ops: take ops))
     }
     let mut ops: List[Op] = ir.empty_list()
     access(mut ops, aarch64.Load, STATUS, sp_offset(frame, s.homes.status))

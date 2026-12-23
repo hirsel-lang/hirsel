@@ -1,0 +1,135 @@
+// How a switch of many arms finds its arm: by halves of its sorted keys, then the few keys
+// left in turn. A half that is branched to is a machine block of its own, which still holds
+// the value where the switch loaded it.
+//
+// Keys are ordered as whole unsigned words. Equality compares the same words, so a signed or
+// narrow key needs no order of its own.
+
+// The fewest ways on, the one for every other value among them, that a switch searches for.
+// With few of them, comparing the keys in turn takes fewer instructions.
+const SEARCHED: u32 = 16
+
+const IN_TURN: u64 = 4
+
+// Leave for arm `arm`'s edge if the value is its key, or for part `part` if it is below `key`.
+pkg type KeyTest = Equals(arm: u64) | Under(key: u64, part: u64)
+
+// Tests of body block `block`'s switch, made in order. The value takes the other edge
+// when none of them leaves.
+pkg type Part {
+    block: u64,
+    tests: List[KeyTest]
+}
+
+pkg type Searches {
+    // The tests each searched switch makes in its own body block.
+    roots: List[Part],
+    // The halves branched to, each after the part that branches to it.
+    parts: List[Part]
+}
+
+pkg fn searches(b: ir.Body) -> Searches {
+    let mut roots: List[Part] = ir.empty_list()
+    let mut parts: List[Part] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Switch(arms: arms, ..) = b.blocks[t].term else {
+            continue
+        }
+        if arms.len < SEARCHED - 1 {
+            continue
+        }
+        let mut order: List[(u64, u64)] = list.with_capacity(int.widen(arms.len))
+        for i in int.widen(arms.start) .. ir.end(arms) {
+            ir.push(mut order, (b.arms[i].key, i))
+        }
+        list.sort_ordered(mut order)
+        // Of two arms with one key the first is taken.
+        let mut keys: List[(u64, u64)] = list.with_capacity(list.len(order))
+        for pair in order {
+            if list.is_empty(keys) || keys[list.len(keys) - 1].0 != pair.0 {
+                ir.push(mut keys, pair)
+            }
+        }
+        let tests = halve(keys, 0, list.len(keys), t, mut parts)
+        ir.push(mut roots, Part(block: t, tests: take tests))
+    }
+    Searches(roots: take roots, parts: take parts)
+}
+
+// The tests that find a value among `keys[from .. to]`.
+fn halve(
+    keys: List[(u64, u64)],
+    from: u64,
+    to: u64,
+    t: u64,
+    mut parts: List[Part],
+) -> List[KeyTest] {
+    let mut tests: List[KeyTest] = ir.empty_list()
+    let mut lo = from
+    while to - lo > IN_TURN {
+        let mid = lo + (to - lo) / 2
+        let at = list.len(parts)
+        ir.push(mut parts, Part(block: t, tests: ir.empty_list()))
+        let lower = halve(keys, lo, mid, t, mut parts)
+        parts[at].tests = take lower
+        ir.push(mut tests, Under(key: keys[mid].0, part: at))
+        lo = mid
+    }
+    for i in lo .. to {
+        ir.push(mut tests, Equals(arm: keys[i].1))
+    }
+    tests
+}
+
+// The searched switch that ends body block `t`.
+pkg fn search_root(s: Searches, t: u64) -> Option[u64] {
+    for i in 0u64 .. list.len(s.roots) {
+        if s.roots[i].block == t {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Leaves for `to` if RAX compares to `key` as `cond` says.
+fn key_branch(mut ops: List[machine.Op], key: u64, cond: machine.Cond, to: u64) {
+    if key <= 2147483647 {
+        ir.push(mut ops, machine.CmpImm(left: machine.RAX, imm: ir.narrow(key)))
+    } else {
+        ir.push(mut ops, machine.Imm(dst: machine.R10, bits: key))
+        ir.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
+    }
+    ir.push(mut ops, machine.Branch(cond: cond, to: to))
+}
+
+fn part_ops(b: ir.Body, bl: Builder, part: Part, mut ops: List[machine.Op]) {
+    for test in view part.tests {
+        match test {
+            Equals(
+                arm: i,
+            ) => key_branch(
+                mut ops,
+                b.arms[i].key,
+                machine.Equal,
+                edge_target(b, bl, b.arms[i].edge),
+            ),
+            Under(key: key, part: at) => key_branch(mut ops, key, machine.Below, bl.search_mb + at),
+        }
+    }
+    let ir.Switch(otherwise: o, ..) = b.blocks[part.block].term else {
+        return
+    }
+    ir.push(mut ops, machine.Jump(to: edge_target(b, bl, o)))
+}
+
+// The blocks of the halves branched to. The value is still in RAX.
+fn search_blocks(b: ir.Body, bl: Builder, mut blocks: List[machine.MBlock]) {
+    for part in view bl.searches.parts {
+        let mut ops: List[machine.Op] = ir.empty_list()
+        if let ir.Switch(value: x, ..) = b.blocks[part.block].term {
+            ir.push(mut ops, machine.Expect(loc: machine.Reg(machine.RAX), name: ir.value_name(x)))
+        }
+        part_ops(b, bl, part, mut ops)
+        ir.push(mut blocks, machine.MBlock(kind: machine.Search(block: part.block), ops: take ops))
+    }
+}

@@ -39,52 +39,8 @@ fn checked_switch_members(b: ir.Body) -> (member.Member, member.Member) {
     (take xm, take am)
 }
 
-fn check_sequential_keys(xm: member.Member, am: member.Member, guarded: bool) {
-    let Ok(insns) = direct_check.decode(xm.bytes) else {
-        fail("x86-64 decode")
-    }
-    let mut x = 0u64
-    for i in insns {
-        if (i.opcode == 0x83 || i.opcode == 0x81) && xm.bytes[i.at + 2] == 0xF8 {
-            let key: u64 = if i.opcode == 0x83 {
-                let byte = xm.bytes[i.at + 3]
-                if byte > 127 {
-                    fail("x86-64 sign-extended key \(byte) guarded=\(guarded)")
-                }
-                int.widen(byte)
-            } else {
-                int.widen(list.word_le::[u32](xm.bytes, i.at + 3))
-            }
-            if key != x {
-                fail("x86-64 guarded=\(guarded) expected key \(x), got \(key)")
-            }
-            x += 1
-        }
-    }
-    let mut a = 0u64
-    let mut subject = 32u32
-    for at in am.exec.insns {
-        let w: u32 = list.word_le(am.bytes, at)
-        // Key zero uses CBZ Xn. Each subsequent CMP must read the same subject.
-        if a == 0 && w & 0xFF000000 == 0xB4000000 {
-            subject = w & 31
-            assert(subject != 31)
-            a += 1
-        }
-        if w & 0xFFC0001F == 0xF100001F {
-            assert((w >> 5) & 31 == subject)
-            let key: u64 = int.widen((w >> 10) & 4095)
-            if key != a {
-                fail("AArch64 guarded=\(guarded) expected key \(a), got \(key)")
-            }
-            a += 1
-        }
-    }
-    assert(x == 266 && a == 266)
-}
-
 @test
-fn large_sequential_match_lowers_linearly_without_suffix_chains() -> Result[(), ()] {
+fn large_sequential_match_lowers_to_one_switch_without_suffix_chains() -> Result[(), ()] {
     for guarded in [false, true] {
         let src = sequential_u16_match_source(266, guarded)
         let Ok(take parsed) = check.read(clone(string.as_bytes(src)), 1048576) else {
@@ -114,9 +70,8 @@ fn large_sequential_match_lowers_linearly_without_suffix_chains() -> Result[(), 
                     275
                 },
         )
-        let (xm, am) = checked_switch_members(b)
+        let (xm, _) = checked_switch_members(b)
         assert(list.len(xm.bytes) < 24576)
-        check_sequential_keys(xm, am, guarded)
         let ran = rn_start(c, bodies)
         assert(
             ran.result
@@ -352,6 +307,93 @@ fn direct_switch_preserves_distinct_arguments_on_shared_edges() {
             fail(
                 "AArch64 key=\(key) expected (\(first), \(second)) got (\(x[0]), \(x[2])) status=\(x[1])",
             )
+        }
+    }
+}
+
+// Keys at both ends of the signed and unsigned orders and of each immediate width, in an order
+// no search uses, then `count` in all. The last repeats the first with another target.
+fn scattered_keys(count: u64) -> List[u64] {
+    let ends: List[
+        u64,
+    ] = [
+        1u64 << 63,
+        4096,
+        0,
+        int.U64_MAX,
+        (1u64 << 63) - 1,
+        2147483648,
+        0xFFFF_FFFF_8000_0000,
+        4095,
+        2147483647,
+        1,
+        4294967296,
+        int.U64_MAX - 1,
+        4294967295,
+    ]
+    let mut keys: List[u64] = list.new()
+    for key in ends {
+        list.push(mut keys, key)
+    }
+    for i in list.len(ends) .. count - 1 {
+        list.push(mut keys, int.wrapping_mul(i, 0x9E37_79B9_7F4A_7C15))
+    }
+    list.push(mut keys, ends[0])
+    keys
+}
+
+// A scan of the arms in order is what a switch means, however its keys are found.
+@test
+fn a_switch_takes_the_first_arm_of_its_key_at_every_length() {
+    for count in [14u64, 15u64, 16u64, 64u64] {
+        let keys = scattered_keys(count)
+        let mut arms = clone("")
+        for i in 0u64 .. count {
+            let target = match i % 3 {
+                0 => "b1(v1)",
+                1 => "b2",
+                _ => "b1(v2)",
+            }
+            let comma = if i == 0 {
+                ""
+            } else {
+                ", "
+            }
+            string.push(mut arms, "\(comma)\(keys[i]) -> \(target)")
+        }
+        let b = load(
+            "graph v1\nvalues 5\nb0(v0, v1, v2):\n  switch v0 [\(arms)] else b1(v0)\nb1(v3):\n  return v3\nb2:\n  v4 = const 7\n  return v4\n",
+        )
+        let plans = x86_selections(b)
+        let (take plan, info) = result.unwrap(direct_aarch64.selection(b))
+        assert(direct_check.arm_plan(b, plan) == Ok(()))
+        let m = result
+            .unwrap(direct_aarch64.encode_native(b, info, take plan, 0, member.Aarch64Linux))
+        let link = clean([take m])
+        for key in keys {
+            for x in [int.wrapping_sub(key, 1), key, int.wrapping_add(key, 1)] {
+                let mut want = x
+                for i in 0u64 .. count {
+                    if keys[i] == x {
+                        want = match i % 3 {
+                            0 => 17,
+                            1 => 7,
+                            _ => 91,
+                        }
+                        break
+                    }
+                }
+                for p in plans {
+                    let got = x86_run(p, [x, 17, 91])
+                    if got != (want, 0) {
+                        fail("x86-64 of \(count) arms gave \(got.0) for \(x), not \(want)")
+                    }
+                }
+                let got = arm_pair(link, [x, 17, 91])
+                if got != (want, 0) {
+                    fail("Arm64 of \(count) arms gave \(got.0) for \(x), not \(want)")
+                }
+            }
         }
     }
 }
