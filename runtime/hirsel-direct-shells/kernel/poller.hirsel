@@ -1,7 +1,12 @@
 // One readiness-only reactor per run. Its lock serializes nonblocking
-// turns with registration and retirement. Only the helper sleeps on the
-// backend descriptor. It never enters a task, owns a guest buffer or
-// submits a write. It reads a socket only into a UDP group's own intake. Stack and member tickets can detach before a late CQE.
+// turns with registration and retirement. A dispatcher with nothing to run
+// sleeps on the backend descriptor, so an event wakes the thread that runs its
+// waiter. io_uring also completes a poll on the thread that submitted it, which
+// would otherwise wake that thread once for the completion and once for the task.
+// While the dispatcher is busy the helper takes over the descriptor. The helper
+// never enters a task, owns a guest buffer or submits a write. It reads a socket
+// only into a UDP group's own intake. Stack and member tickets can detach before
+// a late CQE.
 type DirectPoll {
     lock: u64,
     thread: u64,
@@ -18,7 +23,15 @@ type DirectPoll {
     attached: u64,
     idle: PollIdle,
     groups: u64,
-    fired: u64
+    fired: u64,
+    root: u64,
+    waker: u64,
+    timer: u64,
+    armed: u64,
+    asleep: u64,
+    watching: u64,
+    closing: u64,
+    ready: u64
 }
 
 // Laid out as a supplied clock whose time counts the moments when the last
@@ -154,28 +167,194 @@ fn poll_batch(p: u64) -> u64 noalloc {
 }
 
 @private_kernel
+fn poll_harvest(p: u64) noalloc {
+    lock(p)
+    let mut n = poll_batch(p)
+    while n == 64 {
+        poll_leave(p)
+        lock(p)
+        n = poll_batch(p)
+    }
+    poll_leave(p)
+}
+
+// Whether the run's dispatcher may sleep on the backend. A pool has several
+// dispatchers, a UDP group's intake must drain while they all run, and a
+// simulator never sleeps, so there the helper always watches it.
+@private_kernel
+fn poll_direct(p: u64) -> bool noalloc {
+    let root = rt.borrow(DirectPoll, p).root
+    rt.borrow(DirectPoll, p).waker != 0
+        && rt.atomic_load64(root + 248, Acquire) == 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, groups), Acquire) == 0
+        && test_sim(root) == 0
+}
+
+// Two SeqCst handshakes keep the backend watched while a ticket is attached.
+// The dispatcher clears `asleep` or attaches a ticket and then sets `armed`, while
+// the helper clears `armed` and then reads both. The dispatcher sets `asleep` and
+// then reads `watching`, while the helper does the opposite. So the helper sees
+// that it is needed or its timer is set again, and it never settles on the backend
+// beside a sleeping dispatcher. Both may briefly wait there, which costs one wake.
+@private_kernel
+fn poll_arm(p: u64) noalloc {
+    if rt.atomic_exchange64(p + rt.offset_of(DirectPoll, armed), 1, SeqCst) == 0 {
+        // Bounds how late a task's readiness can be noticed when a sibling keeps
+        // the dispatcher busy, and how often the timer wakes the helper.
+        start_backend_timer(rt.borrow(DirectPoll, p).timer, 1000000)
+    }
+}
+
+@private_kernel
+fn poll_kick(p: u64) noalloc {
+    let fd = rt.load64(p + bytes[DirectPoll] + 496)
+    if c.hirsel_core_host_write(fd, rt.ptr([1]), 8) != 8 {
+        stop(102)
+    }
+}
+
+// The run stops being poll_direct, so the helper has to look again.
+@private_kernel
+fn claim_backend(ctx: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if p != 0 && rt.borrow(DirectPoll, p).waker != 0 {
+        poll_kick(p)
+    }
+}
+
+// The notifier that finds bit 1 in a ticket writes the counter once, and the
+// sleeper stays until it has read that write. So neither the reactor nor its
+// descriptors can go away under a late notifier.
+@private_kernel
+fn end_backend_sleep(ctx: u64) noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    if c.hirsel_core_host_write(rt.borrow(DirectPoll, p).waker, rt.ptr([1]), 8) != 8 {
+        stop(102)
+    }
+}
+
+// Waits for the backend, the waker or a signal, and notes in `ready` that the
+// backend may have events. Returns whether any of them came in time.
+@private_kernel
+fn poll_backend(p: u64, ns: u64) -> bool noalloc {
+    let mut state = rt.borrow_mut(DirectPoll, p)
+    let pair = [state.descriptor | (1 << 32), state.waker | (1 << 32)]
+    let rc = sleep_on_backend(rt.ptr(pair), ns)
+    if rc == (0 - 4) || rt.load16(rt.ptr(pair) + 6) != 0 {
+        state.ready = 1
+    }
+    if rc != (0 - 4) && rt.sys_errno(rc) != 0 {
+        stop(102)
+    }
+    rc != 0
+}
+
+@private_kernel
+fn sleep_until(p: u64, at: u64) noalloc {
+    let now = if at == 0xffffffffffffffff {
+        0
+    } else {
+        host_nanos(1)
+    }
+    if now < at {
+        let woken = poll_backend(
+            p,
+            if now == 0 {
+                at
+            } else {
+                at - now
+            },
+        )
+    }
+}
+
+// False means the caller parks on the ticket alone.
+@private_kernel
+fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc {
+    let p = rt.atomic_load64(poll_location(ctx), Acquire)
+    let direct = p != 0
+        && rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0
+        && poll_direct(p)
+    if direct {
+        recheck_parking()
+        let state = rt.borrow_mut(DirectPoll, p)
+        let asleep = p + rt.offset_of(DirectPoll, asleep)
+        let marked = ticket | 3
+        state.ready = 0
+        rt.atomic_store64(asleep, 1, SeqCst)
+        if rt.atomic_load64(p + rt.offset_of(DirectPoll, watching), SeqCst) != 0 {
+            poll_kick(p)
+        }
+        if rt.atomic_cas32(signal, ticket, marked, AcqRel) == ticket {
+            park_trimming(rt.load64(ctx + 344), p, signal, marked, at)
+            if rt.atomic_cas32(signal, marked, ticket & 0xfffffffc, AcqRel) != marked {
+                let count = [0]
+                let mut rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
+                while rc == (0 - 4) {
+                    rc = c.hirsel_core_host_read(state.waker, rt.ptr(count), 8)
+                }
+                if rc != 8 {
+                    stop(102)
+                }
+            }
+        }
+        rt.atomic_store64(asleep, 0, SeqCst)
+        if state.ready != 0 {
+            poll_harvest(p)
+        }
+        if rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), Acquire) != 0 {
+            poll_arm(p)
+        }
+    }
+    direct
+}
+
+@private_kernel
 fn poll_thread(p: u64) -> u64 noalloc {
     let state = rt.borrow(DirectPoll, p)
-    let r = p + bytes[DirectPoll]
-    let pair = [state.descriptor | (1 << 32), rt.load64(r + 496) | (1 << 32)]
+    let closing = p + rt.offset_of(DirectPoll, closing)
+    let watching = p + rt.offset_of(DirectPoll, watching)
+    let kicks = rt.load64(p + bytes[DirectPoll] + 496)
+    let pair = [0, kicks | (1 << 32)]
+    let count = [0]
+    let mut watch = false
     let mut live = true
     while live {
+        let direct = poll_direct(p)
+        watch = watch || !direct
+        rt.atomic_store64(watching, rt.u64(watch), SeqCst)
+        if watch && direct && rt.atomic_load64(p + rt.offset_of(DirectPoll, asleep), SeqCst) != 0 {
+            watch = false
+            rt.atomic_store64(watching, 0, SeqCst)
+        }
+        rt.store64(
+            rt.ptr(pair),
+            (
+                if watch {
+                    state.descriptor
+                } else {
+                    state.timer
+                }
+            )
+                | (1 << 32),
+        )
         let rc = c.hirsel_core_host_poll(rt.ptr(pair), 2, 0xffffffff)
         if rc == (0 - 4) {
             live = true
         } else if rt.sys_errno(rc) != 0 {
             stop(102)
         } else if rt.load16(rt.ptr(pair) + 14) != 0 {
-            live = false
-        } else {
-            lock(p)
-            let mut n = poll_batch(p)
-            while n == 64 {
-                poll_leave(p)
-                lock(p)
-                n = poll_batch(p)
+            live = rt.atomic_load64(closing, Acquire) == 0
+            if live {
+                let drained = c.hirsel_core_host_read(kicks, rt.ptr(count), 8)
             }
-            poll_leave(p)
+        } else if watch {
+            poll_harvest(p)
+        } else {
+            let fired = c.hirsel_core_host_read(state.timer, rt.ptr(count), 8)
+            // Reading the last poll_arm's value makes what preceded it visible.
+            let prior = rt.atomic_exchange64(p + rt.offset_of(DirectPoll, armed), 0, SeqCst)
+            watch = rt.atomic_load64(p + rt.offset_of(DirectPoll, attached), SeqCst) != 0
         }
     }
     0
@@ -192,11 +371,16 @@ fn poll_destroy(p: u64) noalloc {
         group = rt.load64(group + rt.offset_of(IoGroup, next))
     }
     if rt.load64(r + 496) != 0xffffffffffffffff {
+        rt.atomic_store64(p + rt.offset_of(DirectPoll, closing), 1, Release)
         let interrupted = c.hirsel_core_reactor_interrupt(r, true)
         if state.thread != 0 && c.pthread_join(state.thread, 0) != 0i32 {
             stop(102)
         }
         let closed = c.hirsel_core_host_close(rt.load64(r + 496))
+        if state.waker != 0 {
+            let waker = c.hirsel_core_host_close(state.waker)
+            let timer = c.hirsel_core_host_close(state.timer)
+        }
     }
     let rc = c.hirsel_core_reactor_stop(r)
     if rc != 0 {
@@ -224,7 +408,7 @@ fn poll_destroy(p: u64) noalloc {
 }
 
 @private_kernel
-fn poll_open(location: u64, mode: u64) -> u64 noalloc {
+fn poll_open(root: u64, location: u64, mode: u64) -> u64 noalloc {
     let capacity = 4095
     let size = bytes[DirectPoll] + c.hirsel_core_reactor_bytes(capacity)
     let p = pages(size)
@@ -248,6 +432,8 @@ fn poll_open(location: u64, mode: u64) -> u64 noalloc {
             poll_destroy(p)
         } else {
             rt.store64(r + 496, fd)
+            state.root = root
+            let opened = open_backend_sleep(p + rt.offset_of(DirectPoll, waker))
             rt.atomic_store64(location, p, Release)
         }
     }
@@ -267,7 +453,7 @@ pub fn hirsel_core_direct_reactor(ctx: u64, mode: u64, out: u64) -> u64 noalloc 
         rc = if mode == 3 {
             0 - 2
         } else {
-            poll_open(location, mode)
+            poll_open(rt.load64(ctx + 344), location, mode)
         }
     }
     let p = rt.atomic_load64(location, Acquire)
@@ -375,6 +561,8 @@ fn poll_register(
                     rc = poll_start(p)
                     if rc != 0 {
                         poll_detach(p, ticket)
+                    } else if poll_direct(p) {
+                        poll_arm(p)
                     }
                 }
             }
@@ -608,7 +796,8 @@ fn group_park(ctx: u64, ticket: u64, member: u64) -> u64 noalloc {
             let state = rt.borrow_mut(DirectPoll, p)
             if rt.load64(group + rt.offset_of(IoGroup, poller)) == 0 {
                 rt.store64(group + rt.offset_of(IoGroup, next), state.groups)
-                state.groups = group
+                rt.atomic_store64(p + rt.offset_of(DirectPoll, groups), group, Release)
+                claim_backend(ctx)
                 rt.atomic_store64(group + rt.offset_of(IoGroup, poller), p, Release)
             }
             rt.store64(ticket + rt.offset_of(IoTicket, owner), ctx)

@@ -6,30 +6,60 @@ fn notify_workers(signal: u64) noalloc {
 
 // Bit 0 of a dispatcher ticket says someone may be parked on it. Setting
 // it on the ticket they read makes their wait and this check one race, so
-// a notify with no waiter stays out of the kernel.
+// a notify with no waiter stays out of the kernel. Bit 1 says the run's one
+// dispatcher sleeps on the reactor's backend instead (poller.hirsel).
 @private_kernel
-fn notify_parked(signal: u64) noalloc {
+fn advance_ticket(signal: u64) -> u64 noalloc {
     let mut ticket = rt.atomic_load32(signal, Relaxed)
-    let mut prior = rt.atomic_cas32(signal, ticket, ((ticket | 1) + 1) & 0xffffffff, AcqRel)
+    let mut prior = rt.atomic_cas32(signal, ticket, ((ticket | 3) + 1) & 0xffffffff, AcqRel)
     while prior != ticket {
         ticket = prior
-        prior = rt.atomic_cas32(signal, ticket, ((ticket | 1) + 1) & 0xffffffff, AcqRel)
+        prior = rt.atomic_cas32(signal, ticket, ((ticket | 3) + 1) & 0xffffffff, AcqRel)
     }
-    if (ticket & 1) != 0 {
+    ticket
+}
+
+@private_kernel
+fn notify_parked(signal: u64) noalloc {
+    if (advance_ticket(signal) & 1) != 0 {
         wake_workers(signal)
     }
 }
 
 @private_kernel
-fn park_dispatcher(root: u64, signal: u64, ticket: u64, at: u64) noalloc {
+fn notify_root(ctx: u64) noalloc {
+    let signal = wait_signal(ctx)
+    let ticket = advance_ticket(signal)
+    if (ticket & 2) != 0 {
+        end_backend_sleep(ctx)
+    } else if (ticket & 1) != 0 {
+        wake_workers(signal)
+    }
+}
+
+// Parks the thread that dispatches a run without a pool.
+@private_kernel
+fn park_root(ctx: u64, signal: u64, ticket: u64, at: u64) noalloc {
+    if !park_on_backend(ctx, signal, ticket, at) {
+        park_dispatcher(rt.load64(ctx + 344), signal, ticket, at)
+    }
+}
+
+@private_kernel
+fn recheck_parking() noalloc {
     let ctx = rt.tls_get()
     if ctx != 0 && (ctx & 1) == 0 && has_idling(rt.load64(ctx + 344)) {
         recheck_idling(rt.load64(ctx + 344), rt.load64(ctx + 520))
     }
+}
+
+@private_kernel
+fn park_dispatcher(root: u64, signal: u64, ticket: u64, at: u64) noalloc {
+    recheck_parking()
     let marked = ticket | 1
     let prior = rt.atomic_cas32(signal, ticket, marked, AcqRel)
     if prior == ticket || prior == marked {
-        park_trimming(root, signal, marked, at)
+        park_trimming(root, 0, signal, marked, at)
     }
 }
 
@@ -49,7 +79,7 @@ fn notify_dispatchers(ctx: u64) noalloc {
     let root = rt.load64(ctx + 344)
     let pool = rt.atomic_load64(root + 248, Acquire)
     if pool == 0 || rt.load64(root + 232) == 0 {
-        notify_parked(wait_signal(root))
+        notify_root(root)
     }
     if pool != 0 {
         lock(pool + 40)
@@ -165,7 +195,7 @@ fn suspend_wait(ctx: u64, at: u64, target: u64) noalloc {
                 check_deadlock(ctx)
             }
             // @record if !replaying(rt.load64(ctx + 160)) {
-            park_dispatcher(rt.load64(ctx + 344), signal, ticket, deadline)
+            park_root(ctx, signal, ticket, deadline)
             // @record }
             if rt.load64(queue(ctx)) != 0 {
                 turn(ctx)
@@ -469,7 +499,7 @@ fn notify_ready(ctx: u64, returning: u64) -> u64 noalloc {
     let pool = rt.atomic_load64(rt.load64(ctx + 344) + 248, Acquire)
     let mut owed = 0
     if pool == 0 || task == 0 {
-        notify_parked(wait_signal(ctx))
+        notify_root(ctx)
     } else if rt.load64(task + 112) != 0 {
         notify_parked(task + 192)
     } else {
@@ -652,7 +682,7 @@ fn run_unit(w: u64, t: u64) noalloc {
         let root = rt.load64(ctx + 344) == ctx
         finish_unit(t, w)
         if root {
-            notify_parked(wait_signal(ctx))
+            notify_root(ctx)
         }
     }
 }
@@ -840,7 +870,7 @@ fn worker_main(w: u64) -> u64 noalloc {
                     check_deadlock(rt.load64(pool))
                 }
                 // @observe stats.outcome = 4
-                park_trimming(rt.load64(pool), pool + 12, ticket, rt.load64(wake))
+                park_trimming(rt.load64(pool), 0, pool + 12, ticket, rt.load64(wake))
             }
             // @observe trace_search(w, stats.outcome)
             if rt.load64(wake) != 0xffffffffffffffff || ready_after_wake(pool) {
@@ -898,6 +928,7 @@ fn start_pool(root: u64, count: u64) -> u64 noalloc {
     } else {
         rt.store64(root + 304, 1)
         rt.atomic_store64(root + 248, pool, Release)
+        claim_backend(root)
     }
     error
 }

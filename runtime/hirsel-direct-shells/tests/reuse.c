@@ -13,6 +13,7 @@
 typedef HirselCoreContext Context;
 typedef HirselCoreChannel Channel;
 typedef uintptr_t Word;
+extern Word hirsel_core_io_wait(Context *, Word, Word, Word, Word, Word, bool);
 extern HirselCoreHostOutcome hirsel_core_kernel_clock(Context *, uint8_t, Word, Word, uint8_t, Word);
 
 static Word nanos(clockid_t clock) {
@@ -130,10 +131,25 @@ static Word resident(Word end) {
     return n;
 }
 
+static int silent[2];
+
+static uint8_t read_silent(Context *ctx, void *result, void *input) {
+    hirsel_core_io_wait(ctx, silent[0], 1, 0, UINT64_MAX, 0, false);
+    assert(read(silent[0], input, 1) == 1);
+    *(Word *)result = 7;
+    return 0;
+}
+
 // A stack parked in a deep call stays warm for the next one, until the
-// process has been idle for a second. It stays mapped after that.
-static void idle_stack(Context *ctx) {
+// process has been idle for a second. It stays mapped after that. A task
+// that waits on a quiet descriptor does not make the process busy.
+static void idle_stack(Context *ctx, bool wired) {
     Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreTask *reader = NULL;
+    if (wired) {
+        assert(!pipe(silent));
+        reader = spawn(ctx, read_silent, 0);
+    }
     HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
     assert(c.sender && !c.status);
     Word end = join(ctx, spawn(ctx, park_deep, 0));
@@ -143,6 +159,10 @@ static void idle_stack(Context *ctx) {
     assert(resident(end) <= 4);
     hirsel_core_client_drop(ctx, c.sender);
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    if (wired) {
+        assert(write(silent[1], "x", 1) == 1 && join(ctx, reader) == 7);
+        assert(!close(silent[0]) && !close(silent[1]));
+    }
 }
 
 static void live_stacks(Context *ctx) {
@@ -657,7 +677,8 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     staggered_timers(ctx);
     budget_wait(ctx);
     port_limits(ctx);
-    idle_stack(ctx);
+    idle_stack(ctx, false);
+    idle_stack(ctx, true);
     stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
     live_stacks(ctx);

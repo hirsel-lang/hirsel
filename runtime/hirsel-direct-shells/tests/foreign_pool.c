@@ -174,7 +174,8 @@ static uint8_t exercise(Word ctx, Word config, Word out) {
 }
 
 static const Layout words = {{8,8,8,0}, {8,8,8,0}};
-static bool napping, awake, cleanup;
+static bool napping, awake, cleanup, wired;
+static int wire[2], custody[2];
 static uint64_t ended;
 
 static uint64_t nanos(clockid_t clock) {
@@ -253,6 +254,8 @@ static uint8_t repeated(Word ctx, Word *result, Word *input) {
     return status;
 }
 
+static uint8_t dozing(Word, Word *, Word *);
+
 static uint8_t parked(Word ctx, Word config, Word out) {
     (void)config;
     (void)out;
@@ -274,12 +277,17 @@ static uint8_t parked(Word ctx, Word config, Word out) {
     assert(!j.status && !j.kind && result == 42);
     assert(nanos(CLOCK_PROCESS_CPUTIME_ID) - cpu < 20000000);
 
-    // Completions and cancellations race waiters that are about to park.
+    // Completions and cancellations race waiters that are about to park. Without
+    // units, a socket that stays quiet makes the one dispatcher park on the reactor.
     Unit unit = {.bridge=repeated, .layout=words, .input={8}, .output={8}};
-    Word tasks[6], count = 2000;
+    Word tasks[6], count = 2000, quiet = 0;
+    if (wired) {
+        quiet = hirsel_core_spawn(ctx, 10, 65536, &(Word){1}, dozing, words, 0).task;
+        assert(quiet);
+    }
     for (unsigned i = 0; i < 6; ++i) {
-        tasks[i] = i < 3 ? hirsel_core_spawn(ctx, 10, 65536, &count, repeated, words, 0).task
-                         : hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
+        tasks[i] = i < 3 || wired ? hirsel_core_spawn(ctx, 10, 65536, &count, repeated, words, 0).task
+                                  : hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
         assert(tasks[i]);
     }
     assert(!repeated(ctx, &result, &count) && result == count);
@@ -290,7 +298,8 @@ static uint8_t parked(Word ctx, Word config, Word out) {
     count = UINTPTR_MAX;
     for (unsigned round = 0; round < 100; ++round) {
         for (unsigned i = 0; i < 6; ++i) {
-            tasks[i] = hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
+            tasks[i] = wired ? hirsel_core_spawn(ctx, 10, 65536, &count, repeated, words, 0).task
+                             : hirsel_core_spawn_unit(ctx, 10, 65536, &count, &unit, 0).task;
             assert(tasks[i]);
         }
         Word turns = round;
@@ -301,6 +310,11 @@ static uint8_t parked(Word ctx, Word config, Word out) {
             assert(j.kind == 2 && !j.status);
             hirsel_core_causes_drop(j.causes);
         }
+    }
+    if (wired) {
+        assert(write(wire[1], "w", 1) == 1);
+        j = hirsel_core_join(ctx, quiet, &result, 0);
+        assert(!j.kind && !j.status);
     }
     return 0;
 }
@@ -327,7 +341,6 @@ static uint8_t configured(Word ctx, Word config, Word out) {
 
 static pthread_t initial;
 static atomic_bool asleep, woke;
-static int wire[2], custody[2];
 static pid_t kept;
 
 static Word caller(Word *args) {
@@ -577,13 +590,14 @@ int main(void) {
     }
     alarm(120);
     alone();
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < 3; i++) {
         created = joined = released = 0;
         napping = awake = false;
-        cleanup = i;
-        input[35] = i ? 2 : 0;
+        cleanup = i == 1;
+        wired = i == 2;
+        input[35] = cleanup ? 2 : 0;
         assert(!hirsel_core_os_run(input, 0, parked));
-        assert(created == 6 && joined == 6 && released == 1);
+        assert(created == joined && (wired || created == 6) && released == 1);
     }
     puts("Foreign helper limit, FIFO cancellation, reuse, parking, release, solitary calls and joins passed");
 }
