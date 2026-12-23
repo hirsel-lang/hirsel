@@ -49,7 +49,7 @@ extern fn hirsel_core_sender_drop(p: u64) noalloc
 extern fn hirsel_core_shared_note(channel: u64, note: u64) -> bool noalloc
 extern fn hirsel_core_shared_local(ctx: u64, op: u64, p: u64, room: u64) -> u64 noalloc
 extern fn hirsel_core_reactor_tcp_info(fd: u64, data: u64) -> u64 noalloc
-struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64 }
+struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length: u64, dst: u64, room: u64, written: u64, reply: u64, secret: u64, completion: u64, prev: u64, waiter: u64, wake: u64, timer: u64, deadline: u64 }
 struct SharedTicket { next: u64, prev: u64, head: u64, member: u64, unit: u64, port: u64, call: u64 }
 extern fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc

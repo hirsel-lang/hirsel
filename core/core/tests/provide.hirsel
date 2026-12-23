@@ -1631,31 +1631,44 @@ fn timed_connect(take request: Timed) -> bool waits {
     }
 }
 
-// Connect registers its own Until on the virtual Clock. After expiry a
-// Socket reply is withdrawn, so the id never becomes a live handle.
-@test
-fn net_connect_deadline(tasks: Tasks) waits {
+fn reply_withdrawn(take r: Result[(), Withdrawn]) -> bool {
+    match take r {
+        Error(Withdrawn()) => true,
+        _ => false
+    }
+}
+
+fn expired_connect(tasks: Tasks, reply_first: bool) -> bool waits {
     let (v, h) = provide.clock(0, 0)
     let mut hand = take h
     let (n, s) = provide.net(bytes 128)
     let mut served = take s
     let child = task.spawn(tasks, bytes 65536, Timed(n: n, v: v), timed_connect)
     let Some(take call) = provide.next(mut served) else {
-        fail("unexpected result")
+        return false
     }
     let address = match provide.net_op(call) {
         Connect(addr: addr, ..) => addr,
-        _ => fail("unexpected result")
+        _ => return false
     }
     let waiting = clock.idle(mut hand) == Some(75)
     clock.advance_to(mut hand, 75)
+    if reply_first {
+        let late = provide.reply(mut served, take call, provide.net_reply(Socket(1, address)))
+        return waiting && reply_withdrawn(take late) && result.unwrap(task.join(take child))
+    }
     let expired = result.unwrap(task.join(take child))
-    assert(
-        match provide.reply(mut served, take call, provide.net_reply(Socket(1, address))) {
-            Error(Withdrawn()) => waiting && expired,
-            _ => false
-        },
-    )
+    let late = provide.reply(mut served, take call, provide.net_reply(Socket(1, address)))
+    waiting && expired && reply_withdrawn(take late)
+}
+
+// Connect registers its own Until on the virtual Clock. Once that passes, a
+// Socket reply is withdrawn and the id never becomes a live handle, even while
+// the caller has yet to leave its call.
+@test
+fn net_connect_deadline(tasks: Tasks) waits {
+    assert(expired_connect(tasks, false))
+    assert(expired_connect(tasks, true))
 }
 
 fn ten_443(a: Addr) -> bool {
@@ -2236,6 +2249,47 @@ fn net_cancel_after_issue(tasks: Tasks) waits {
 @test
 fn net_cancel_after_reply(tasks: Tasks) waits {
     cancelled_waits(tasks, AfterReply)
+}
+
+fn filtered_receive(take n: Net) -> WaitEnd waits {
+    let ten = Rule(dir: UdpSend, prefix: V4(10, 0, 0, 0), bits: 8, ports: (1, 65535), reach: Any)
+    let near = result.unwrap(net.narrow(n, one_rule(take ten)))
+    let mut u = result.unwrap(host.udp_open(near, false, one_slot()))
+    // An unbound socket receives only after its first send.
+    let mut out: List[UdpTx] = list.with_capacity(1)
+    let to = Addr(ip: V4(10, 0, 0, 1), port: 9)
+    list.push(mut out, UdpTx(to: to, at: 0, len: 2, ecn: 0, dscp: 0))
+    result.unwrap(host.udp_send(mut u, b"hi", out, Never))
+    let mut b: Bytes = list.with_capacity(1536)
+    let mut packets: List[UdpPacket] = list.with_capacity(1)
+    wait_end(host.udp_recv(mut u, mut b, mut packets, Never))
+}
+
+// The only packet comes from a peer that the client's rules refuse, so its
+// udp_recv asks again. That is still one issued call, and a cancellation
+// between the two requests gives Aborted.
+@test
+fn net_cancel_filtered_receive(tasks: Tasks) waits {
+    let (n, take port) = provide.net(bytes 4096)
+    let mut served = take port
+    let mut client = task.spawn(tasks, bytes 65536, n, filtered_receive)
+    let mut open = option.unwrap(provide.next(mut served))
+    let opened = cancelled_reply(mut served, mut open, 1)
+    assert(net_answer(mut served, take open, opened))
+    let send = option.unwrap(provide.next(mut served))
+    assert(net_answer(mut served, take send, Count(1)))
+    let mut call = option.unwrap(provide.next(mut served))
+    let mut staged: List[UdpStaged] = list.with_capacity(1)
+    let stranger = Addr(ip: V4(127, 0, 0, 1), port: 9)
+    list.push(mut staged, UdpStaged(peer: stranger, len: 2, appended: 2, ecn: 0, stamp: None))
+    assert(provide.fill(mut served, mut call, b"hi") == 2)
+    assert(provide.fill_packets(mut served, mut call, take staged) == 1)
+    assert(net_answer(mut served, take call, UdpPackets(count: 1)))
+    task.cancel(mut client)
+    while let Some(take next) = provide.next(mut served) {
+        let _ = provide.reply(mut served, take next, provide.net_reply(Done))
+    }
+    assert(result.unwrap(task.join(take client)) == WasAborted)
 }
 
 // NET-1 recv_ready on a served stream: the wait is one Ready(socket) call

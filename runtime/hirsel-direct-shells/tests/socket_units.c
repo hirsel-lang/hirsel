@@ -292,7 +292,7 @@ static uint8_t receives(Word ctx, Word *left, Word *input) {
         *left -= packets.len;
         atomic_fetch_add(&arrived, (unsigned)packets.len);
         if (r.status) return r.status;
-        assert(!r.error || (wait && r.error == 6));
+        assert(!r.error || (wait && r.error == 6) || r.error == 7);
         if (r.error) break;
     }
     return 0;

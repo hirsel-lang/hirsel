@@ -784,3 +784,175 @@ fn p3_udp_stamps_loopback(n: Net, c: Clock, _tasks: Tasks) waits {
     let _ = take sender
 
 }
+
+type HostOp: key = Accept | AcceptUnix | Dial | ReceiveStamped | ReceiveUdp | ReceivePacket
+
+type HostWait: send =
+    Listening(Listener)
+    | ListeningUnix(UnixListener)
+    | Dialing(Net, Addr)
+    | Stream(ReadHalf)
+    | Udp(UdpSocket)
+    | Packet(UnixDatagram)
+
+fn is_aborted[T](take r: Result[T, NetError]) -> bool {
+    match take r {
+        Error(Aborted) => true,
+        _ => false
+    }
+}
+
+// Spins until `go` so that the wait is the child's only cancellation point.
+fn host_wait(take wait: HostWait, take go: Receiver[()]) -> bool waits {
+    while result.is_err(channel.try_receive(go)) {}
+    let mut b: Bytes = list.with_capacity(16)
+    match take wait {
+        Listening(take listener) => {
+            let mut l = take listener
+            is_aborted(host.accept(mut l, Never))
+        },
+        ListeningUnix(take listener) => {
+            let mut l = take listener
+            is_aborted(host.accept_unix(mut l, Never))
+        },
+        Dialing(n, at) => is_aborted(host.connect(n, at, Never)),
+        Stream(take half) => {
+            let mut r = take half
+            is_aborted(host.recv_stamped(mut r, mut b, 16, Never))
+        },
+        Udp(take socket) => {
+            let mut u = take socket
+            let mut packets: List[UdpPacket] = list.with_capacity(1)
+            is_aborted(host.udp_recv(mut u, mut b, mut packets, Never))
+        },
+        Packet(take socket) => {
+            let mut d = take socket
+            is_aborted(host.recv_datagram(mut d, mut b, Never))
+        }
+    }
+}
+
+// Nothing ever arrives for the returned wait. `peers` keeps its stream open.
+fn quiet_wait(
+    n: Net,
+    c: Clock,
+    op: HostOp,
+    full: Addr,
+    attempt: u64,
+    mut peers: List[Socket],
+) -> HostWait waits {
+    let any = Addr(ip: V4(127, 0, 0, 1), port: 0)
+    match op {
+        Accept => {
+            let (take listener, _) = result.unwrap(host.listen(n, any, 1))
+            Listening(take listener)
+        },
+        AcceptUnix => ListeningUnix(result
+            .unwrap(host.listen_unix(n, "wait", "\(attempt).sock", 1))),
+        Dial => Dialing(n, full),
+        ReceiveStamped => {
+            let mask = TimestampMask(
+                rx: true,
+                tx_sched: false,
+                tx_sw: false,
+                tx_hw: false,
+                tx_ack: false,
+            )
+            let mut opts = net.tcp_defaults()
+            opts.stamps = Some(Stamps(clock: c, domain: Software, mask: mask))
+            let (take listener, at) = result.unwrap(host.listen(n, any, 1))
+            let mut l = take listener
+            let (take r, take w) = net.split(result.unwrap(host.connect_with(n, at, opts, Never)))
+            let (take peer, _) = result.unwrap(host.accept(mut l, Never))
+            list.push(mut peers, take peer)
+            release_write(take w)
+            Stream(take r)
+        },
+        ReceiveUdp => {
+            let (take socket, _) = result.unwrap(host.udp_bind(n, any, net.udp_defaults()))
+            Udp(take socket)
+        },
+        ReceivePacket => Packet(result.unwrap(host.bind_datagram(n, "wait", "\(attempt).packet")))
+    }
+}
+
+// Fills the accept queue at `at`, so the next connect stays in progress.
+fn crowd(n: Net, c: Clock, at: Addr) -> List[Socket] waits {
+    let mut held: List[Socket] = list.new()
+    for _ in 0 .. 64 {
+        match host.connect(n, at, At(c, host.mono_ns(c) + 500000000)) {
+            Ok(take s) => list.push(mut held, take s),
+            Error(TimedOut) => return take held,
+            Error(_) => fail("connect to a listening socket failed")
+        }
+    }
+    fail("the accept queue never filled")
+}
+
+// CONC-7 on host sockets. A request pending at entry raises Cancelled, and
+// one that reaches the wait gives Aborted.
+fn cancelled_host_wait(
+    tasks: Tasks,
+    n: Net,
+    c: Clock,
+    op: HostOp,
+    full: Addr,
+    before: bool,
+) -> Result[(), HostOp] waits {
+    let mut peers: List[Socket] = list.new()
+    // A child cancelled before it reached its wait says nothing about the
+    // wait, so allow it longer once.
+    for attempt in 0u64 .. 2 {
+        let wait = quiet_wait(
+            n,
+            c,
+            op,
+            full,
+            if before {
+                2
+            } else {
+                attempt
+            },
+            mut peers,
+        )
+        let (go, ready): (Sender[()], Receiver[()]) = channel.new(1)
+        let mut child = task.spawn(tasks, bytes 131072, take wait, take ready, host_wait)
+        if before {
+            task.cancel(mut child)
+            result.unwrap(channel.send(go, ()))
+            return match task.join(take child) {
+                Error(Cancelled(_)) => Ok(()),
+                _ => Error(op)
+            }
+        }
+        result.unwrap(channel.send(go, ()))
+        host.sleep_until(c, host.mono_ns(c) + 20000000 + attempt * 2000000000)
+        task.cancel(mut child)
+        match task.join(take child) {
+            Ok(true) => return Ok(()),
+            Error(Cancelled(_)) => {},
+            _ => return Error(op)
+        }
+    }
+    Error(op)
+}
+
+fn cancelled_host_waits(n: Net, c: Clock, tasks: Tasks, before: bool) waits {
+    let (take busy, full) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1))
+    let queued = crowd(n, c, full)
+    for op in [Accept, AcceptUnix, Dial, ReceiveStamped, ReceiveUdp, ReceivePacket] {
+        result.unwrap(cancelled_host_wait(tasks, n, c, op, full, before))
+    }
+    let _ = take queued
+    let _ = take busy
+}
+
+@test
+fn host_cancel_before_issue(n: Net, c: Clock, tasks: Tasks) waits {
+    cancelled_host_waits(n, c, tasks, true)
+}
+
+@test
+fn host_cancel_after_issue(n: Net, c: Clock, tasks: Tasks) waits {
+    cancelled_host_waits(n, c, tasks, false)
+}

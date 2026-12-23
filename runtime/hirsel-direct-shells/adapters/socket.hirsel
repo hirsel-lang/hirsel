@@ -244,8 +244,33 @@ fn valid_until(ctx: u64, kind: u8, clock: u64) -> bool noalloc {
     kind == 0u8 || (kind == 1u8 && clock == 3 && granted(ctx, clock))
 }
 
+// A pending cancellation raises Cancelled before issue. Once a socket operation
+// is issued it is the result Aborted, left unraised for the next cancellation point.
 @private_kernel
-fn net_deadline(ctx: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+fn net_cancel(ctx: u64, issued: bool, site: u64) -> Outcome noalloc {
+    if c.hirsel_core_cancel_visible(ctx) == 0u8 {
+        result(0, 0, 0)
+    } else if issued {
+        result(0, 7, 0)
+    } else {
+        let raised = c.hirsel_core_poll_cancel(ctx, site)
+        cancelled()
+    }
+}
+
+// The entry of a socket operation, before its first system call.
+@private_kernel
+fn net_entry(ctx: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome noalloc {
+    let stop = net_cancel(ctx, false, site)
+    if stop.status != 0u8 {
+        stop
+    } else {
+        net_deadline(ctx, kind, clock, at, false, site)
+    }
+}
+
+@private_kernel
+fn net_deadline(ctx: u64, kind: u8, clock: u64, at: u64, issued: bool, site: u64) -> Outcome noalloc {
     if valid_until(ctx, kind, clock) {
         result(0, 0, 0)
     } else if kind != 1u8 || clock == 3 {
@@ -253,10 +278,11 @@ fn net_deadline(ctx: u64, kind: u8, clock: u64, at: u64, site: u64) -> Outcome n
     } else {
         // Only the kernel may resolve an untrusted handle to a clock in this task root.
         let sample = c.hirsel_core_virtual_clock(ctx, 11u8, clock, 0, 0u8, site)
+        let stop = net_cancel(ctx, issued, site)
         if sample.error != 0 || rt.atomic_load64(clock + rt.offset_of(Cell, closed), Acquire) == 2 {
             denied()
-        } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-            cancelled()
+        } else if stop.status != 0u8 || stop.error != 0 {
+            stop
         } else if sample.value >= at {
             result(0, 6, 0)
         } else {
@@ -289,7 +315,7 @@ fn wait_socket(
     site: u64,
     queue: u64,
 ) -> Outcome noalloc {
-    wait_transport(ctx, fd, events, kind, clock, at, site, queue, false)
+    wait_transport(ctx, fd, events, kind, clock, at, site, queue, true)
 }
 
 @private_kernel
@@ -302,9 +328,9 @@ fn wait_transport(
     at: u64,
     site: u64,
     queue: u64,
-    stream: bool,
+    issued: bool,
 ) -> Outcome noalloc {
-    wait_work(ctx, fd, events, kind, clock, at, site, queue, stream, false)
+    wait_work(ctx, fd, events, kind, clock, at, site, queue, issued, false)
 }
 
 // A wait on `outside` work, such as a compiler call, keeps `clock.idle` from returning.
@@ -318,14 +344,15 @@ fn wait_work(
     at: u64,
     site: u64,
     queue: u64,
-    stream: bool,
+    issued: bool,
     outside: bool,
 ) -> Outcome noalloc {
-    let check = net_deadline(ctx, kind, clock, at, site)
+    let check = net_deadline(ctx, kind, clock, at, issued, site)
+    let before = net_cancel(ctx, issued, site)
     if check.error != 0 || check.status != 0u8 {
         check
-    } else if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-        cancelled()
+    } else if before.error != 0 || before.status != 0u8 {
+        before
     } else {
         let rc = c.hirsel_core_io_wait(
             ctx,
@@ -348,10 +375,9 @@ fn wait_work(
             queue,
             outside,
         )
-        if stream && c.hirsel_core_cancel_visible(ctx) != 0u8 {
-            result(0, 7, 0)
-        } else if !stream && c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-            cancelled()
+        let stop = net_cancel(ctx, issued, site)
+        if stop.error != 0 || stop.status != 0u8 {
+            stop
         } else if rc == 0 {
             if kind != 0u8
                 && clock != 3
@@ -459,6 +485,7 @@ fn accept_retries() -> u64 noalloc {
     1024
 }
 
+// The caller has passed its entry, so a cancellation here is Aborted.
 @private_kernel
 fn accept_peer(
     ctx: u64,
@@ -470,12 +497,11 @@ fn accept_peer(
     site: u64,
     retries: u64,
 ) -> Outcome noalloc {
-    let mut answer = net_deadline(ctx, kind, clock, at, site)
+    let mut answer = net_deadline(ctx, kind, clock, at, true, site)
     let mut pending = true
     while pending && answer.error == 0 && answer.status == 0u8 {
-        if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-            answer = cancelled()
-        } else {
+        answer = net_cancel(ctx, true, site)
+        if answer.error == 0 {
             if addr != 0 {
                 rt.store64(addr + 32, 32)
             }
@@ -520,7 +546,10 @@ pub fn hirsel_core_live_accept(
     // Inherited and Unix listeners have no saved TCP configuration.
     rt.store64(opts, 0xffffffffffffffff)
     let fd = descriptor_with_options(ctx, key, 1, 4, opts)
-    if rt.sys_errno(fd) != 0 {
+    let check = net_entry(ctx, kind, clock, at, site)
+    if check.error != 0 || check.status != 0u8 {
+        no_address(check)
+    } else if rt.sys_errno(fd) != 0 {
         no_address(denied())
     } else {
         let addr = rt.stack_alloc(40, 8)
@@ -591,10 +620,12 @@ pub fn hirsel_core_live_recv_ready(
 ) -> Outcome noalloc {
     let fd = descriptor(ctx, key, 2, 1)
     let stream = tls_slot(ctx, key, 1)
-    let check = net_deadline(ctx, kind, clock, at, site)
-    if rt.sys_errno(fd) != 0 {
+    let check = net_entry(ctx, kind, clock, at, site)
+    if check.status != 0u8 {
+        check
+    } else if rt.sys_errno(fd) != 0 {
         denied()
-    } else if check.error != 0 || check.status != 0u8 {
+    } else if check.error != 0 {
         check
     } else if stream != 0 {
         let io = [ctx, stream, rt.u64(kind), clock, at, site, 0u64, 0u64]
@@ -619,10 +650,12 @@ pub fn hirsel_core_live_recv_bounded(
     let used = rt.load64(buf + 8)
     let cap = rt.load64(buf + 16)
     let stream = tls_slot(ctx, key, 1)
-    let check = net_deadline(ctx, kind, clock, at, site)
-    if rt.sys_errno(fd) != 0 {
+    let check = net_entry(ctx, kind, clock, at, site)
+    if check.status != 0u8 {
+        check
+    } else if rt.sys_errno(fd) != 0 {
         denied()
-    } else if check.error != 0 || check.status != 0u8 {
+    } else if check.error != 0 {
         check
     } else if max == 0 || used >= cap {
         result(0, 14, 0)
@@ -635,9 +668,8 @@ pub fn hirsel_core_live_recv_bounded(
         let mut answer = check
         let mut pending = true
         while pending && answer.error == 0 && answer.status == 0u8 {
-            if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-                answer = cancelled()
-            } else {
+            answer = net_cancel(ctx, true, site)
+            if answer.error == 0 {
                 // @observe trace_io(ctx, 9, 0, 0)
                 let rc = c.hirsel_core_host_recv(
                     fd,
@@ -698,14 +730,13 @@ pub fn hirsel_core_live_send_pair(
         answer = tls_send_pair(rt.ptr(io), prefix, tail)
     } else if rt.sys_errno(fd) == 0 {
         // @observe trace_io(ctx, 8, 26, site)
-        answer = net_deadline(ctx, kind, clock, at, site)
+        answer = net_entry(ctx, kind, clock, at, site)
         let msg = rt.stack_alloc(88, 8)
         pair_header(msg, prefix, tail)
         let mut pending = rt.load64(prefix + 8) != 0 || rt.load64(tail + 8) != 0
         while pending && answer.error == 0 && answer.status == 0u8 {
-            if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
-                answer = cancelled()
-            } else {
+            answer = net_cancel(ctx, true, site)
+            if answer.error == 0 {
                 // A short write is final for this call, including one ending in the prefix.
                 // @observe trace_io(ctx, 9, 0, 0)
                 let rc = c.hirsel_core_host_sendmsg(
