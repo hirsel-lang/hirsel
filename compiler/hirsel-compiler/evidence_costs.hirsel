@@ -143,7 +143,9 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                     let width = access_width(f.b, x, v)
                     let from = f.def[ir.value_name(v)]
                     let mut src = no_spot()
-                    if from != NO_DEF && from >= int.widen(block.insts.start) && from < k {
+                    let here = from != NO_DEF && from >= int.widen(block.insts.start)
+                    // What leaves the frame is a copy wherever its words were read.
+                    if from != NO_DEF && from < k && (here || to.root != FRAME) {
                         if let ir.Read(result: r, address: y) = f.b.insts[from] {
                             // A vector copy moves two words at once.
                             if (width == 8 || width == 16) && access_width(f.b, y, r) == width {
@@ -156,7 +158,12 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                         run = None
                         continue
                     }
-                    if let Some(take site) = loop_copy(f, from, k, src, to, width) {
+                    let first = if here {
+                        from
+                    } else {
+                        k
+                    }
+                    if let Some(take site) = loop_copy(f, first, k, src, to, width) {
                         flush_run(mut out, take run)
                         run = None
                         ir.push(mut out, take site)
@@ -174,7 +181,7 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                     if !extended {
                         flush_run(mut out, take run)
                         run = Some(CopySite(
-                            first: from,
+                            first: first,
                             last: k,
                             dst: to,
                             src: src,
@@ -818,6 +825,8 @@ fn copy_costs(
     s: native.Session,
     mut f: Facts,
     results: Map[u32, u64],
+    refused: Map[u32, lower.ForwardMiss],
+    w: Loops,
     mut out: List[CostSite],
 ) {
     let mut sites = copy_sites(f)
@@ -841,6 +850,7 @@ fn copy_costs(
     }
     for i in 0u64 .. copies {
         let site = clone(sites[i])
+        let looping = innermost(w, f.block[site.last]) != None
         if let Some(n) = site.size && n < COPY_BYTES {
             continue
         }
@@ -854,7 +864,9 @@ fn copy_costs(
                 "move_bytes"
             },
         )
+        row.in_loop = looping
         row.copied = site.size
+        row.fact = left_temporary(f, refused, made, site.src)
         if site.dst.root != FRAME {
             if site.dst.root == NO_ROOT {
                 row.outcome = "unknown"
@@ -1716,6 +1728,7 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                 ir.push(mut out, take site)
             } else if word == "list_reserve" || word == "task_list_try_reserve" {
                 let mut site = cost_site(f.b, k, AllocationCost, word)
+                site.in_loop = innermost(w, f.block[k]) != None
                 let header = match f.b.args[first] {
                     ir.ByValue(v) => ir.value_name(v),
                     ir.ByAddress(_) => NO_DEF,
@@ -1726,6 +1739,10 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                         site.reason = ir.dup(made.reason)
                         site.opportunity = ir.dup(made.opportunity)
                         site.known_until = made.known_until
+                        if site.opportunity == "keep_in_frame" {
+                            site.outcome = "unknown"
+                            site.opportunity = ir.empty_text()
+                        }
                     }
                     _ => {
                         let root = argument_spot(f, f.b.args[first]).root
@@ -1736,6 +1753,7 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                 ir.push(mut out, take site)
             } else if allocating_word(word) {
                 let mut site = cost_site(f.b, k, AllocationCost, word)
+                site.in_loop = innermost(w, f.block[k]) != None
                 site.requested = requested_bytes(f, word, row)
                 if list.is_empty(results) {
                     site.outcome = "unknown"
@@ -1770,6 +1788,10 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                                 NO_ROOT,
                             )
                             judge(mut site, fate, false, false)
+                            if word == "list_new" && site.reason == "scratch_released_here" {
+                                site.outcome = "missed"
+                                site.opportunity = "keep_in_frame"
+                            }
                         }
                     }
                     map.insert(mut fates, results[0], clone(site))
@@ -1823,6 +1845,8 @@ fn handle_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out:
                 continue
             }
             let mut site = cost_site(f.b, k, kind, "copy_helper")
+            site.in_loop = innermost(w, f.block[k]) != None
+            site.target = Some(target)
             copied_by_helper(mut a, s, f, k, row, mut site, results)
             ir.push(mut out, take site)
         } else if frees {
@@ -1916,12 +1940,13 @@ pkg fn cost_sites(
     results: Map[u32, u64],
     take b: ir.Body,
     notes: lower.Notes,
+    refused: Map[u32, lower.ForwardMiss],
 ) -> List[CostSite] {
     let mut out: List[CostSite] = ir.empty_list()
     let mut f = facts(mut a, take b)
-    copy_costs(mut a, s, mut f, results, mut out)
-    let copies = list.len(out)
     let w = loops_of(f)
+    copy_costs(mut a, s, mut f, results, refused, w, mut out)
+    let copies = list.len(out)
     handle_costs(mut a, s, f, w, mut out)
     // What fills storage that need not exist need not be copied either.
     for i in 0u64 .. copies {
@@ -1940,5 +1965,11 @@ pkg fn cost_sites(
         }
     }
     check_costs(mut a, s, f, w, notes, mut out)
+    for i in 0u64 .. list.len(out) {
+        if out[i].kind == ResultCost {
+            out[i].fact = refused_fact(refused, out[i].place)
+        }
+        settle(mut out[i])
+    }
     out
 }

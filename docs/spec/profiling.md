@@ -1200,12 +1200,16 @@ When `look` stays a call, its row has 168 bytes written, 8 read, and `partly_rea
 function that returns `look(n)` writes the bytes for its own caller, so its row is
 `required`, with `written_for_caller`.
 
+A `direct_copy` out of a temporary that a call's result was written to is `missed` when it
+stores the bytes outside the frame, and `opportunity` is `build_in_place`. A
+`direct_allocation` that the function itself releases is `missed` with `keep_in_frame` when
+its size is known, and `unknown` when it is not.
+
 `callee` is the function called, or for a copy or a value the one function that reads it.
 `callee_package` is that function's package when the expression is written in another.
 
 A `direct_release` row says whether the paths that reach the release leave anything to release.
-`callee` names the released type where a function made for that type does it, and `in_loop` is
-true for a release inside a loop.
+`callee` names the released type where a function made for that type does it.
 
 | `outcome` | `reason` | What reaches the release |
 |---|---|---|
@@ -1216,6 +1220,8 @@ true for a release inside a loop.
 
 For the first two `fact.needed` is `owns_nothing`, and `pass` and `why` are null: no pass
 follows a move along the paths to a release.
+
+`in_loop` is true for a copy, an allocation or a release inside a loop.
 
 The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`
 or `shift` for a check, and `word_update` for an update. `opportunity` is the change that would
@@ -1303,6 +1309,36 @@ caller, have no row. `direct_cost` counts them for the whole function.
 `fact` is what the compiler would have had to know to remove the cost, when the build says so.
 `needed` names it. `state` is `never_proven`, `dropped` when the compiler knew it and `pass` lost
 it, or `not_used` when it was known to the end and `why` says what kept it from being used.
+When `pass` is null, no pass asked the question: the report found it by following the value
+through the finished code. A `required` row has no `fact`, except a check's.
+
+| `needed` | The cost goes away if |
+|---|---|
+| `built_in_place` | the call writes its result where it is stored, not in a temporary first |
+| `source_not_used_again` | the original can be moved |
+| `source_unchanged` | nothing changes the original while the copy is in use |
+| `bytes_read` | only the bytes that are read are written |
+| `stays_in_body` | the memory never leaves the function, so its frame can hold it |
+| `largest_size` | the most the memory will ever hold is known, so the frame can hold it |
+| `length_before_growth` | the final length is known before the list grows |
+| `room_left` | the list is known to have the room that was reserved |
+| `owns_nothing` | the value is empty when its release is reached |
+
+`built_in_place` is the question of the `forward` pass, and `why` is its answer:
+
+| `why` | What kept the temporary |
+|---|---|
+| `shared_temporary` | Something else uses the temporary. |
+| `short_reload` | It is shorter than three words, or some of it is not read back right after the call. |
+| `reused_reload` | A word read back from it is used more than once. |
+| `store_shape` | The words are not stored one after another in the frame or in the caller's result. |
+| `no_single_store` | The words do not reach one store on every path. |
+| `observed_output` | Code after the store may still see the destination. |
+| `slot_overlap` | The destination may overlap the temporary or another argument. |
+| `clobbered_destination` | Code between the call and the store uses the destination. |
+| `unsafe_failure_path` | A failure in between would show a half-written destination. |
+| `conflicting` | It would have worked, but another call took the same place. |
+| `isolated` | The build asked for this call to be left alone. |
 
 `reason` gives the decision in one word. For a refused call, `refused_at` is the expression
 in the callee that stopped it. `inlined_at` is the chain of calls that a function was
