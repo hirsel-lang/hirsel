@@ -55,7 +55,7 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
         let reg = operand(mut ops, s, T0, x)
         emit(mut ops, reg3(aarch64.Adds, T0, reg, reg))
         check_sum(mut ops, ir.Add, ty, s.fail_mb[k])
-        store_to(mut ops, s, ir.value_name(r), T0)
+        result_to(mut ops, s, ir.value_name(r), T0)
         return
     }
     let other = if ir.value_name(l) == cname {
@@ -71,7 +71,7 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
             aarch64.ArithImm(op: sum_kind(op), width: aarch64.X64, rd: T0, rn: lhs, imm: n),
         )
         check_sum(mut ops, op, ty, s.fail_mb[k])
-        store_to(mut ops, s, ir.value_name(r), T0)
+        result_to(mut ops, s, ir.value_name(r), T0)
         return
     }
     let insn = match op {
@@ -102,7 +102,7 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
         _ => aarch64.LogicImm(op: logic_kind(op), width: aarch64.X64, rd: dst, rn: lhs, mask: n),
     }
     emit(mut ops, insn)
-    store_to(mut ops, s, ir.value_name(r), dst)
+    result_to(mut ops, s, ir.value_name(r), dst)
 }
 
 fn flags_at(b: ir.Body, t: u64, uses: List[u64]) -> Option[(u64, aarch64.Cond)] {
@@ -469,6 +469,7 @@ fn flag_setting_zero_cmp(
     flags: Option[(u64, aarch64.Cond)],
     k: u64,
     end: u64,
+    stop: u64,
 ) -> u64 {
     let ir.Binary(op: op, ty: ty, left: l, right: r, result: v, fail: None) = b.insts[k] else {
         return 0
@@ -518,20 +519,75 @@ fn flag_setting_zero_cmp(
     }
     emit(mut out, insn)
     if !discard_and {
-        store_to(mut out, s, vn, dst)
+        result_to(mut out, s, vn, dst)
     }
     if !branch {
-        if select_product(mut out, b, s, uses, k_cmp, end, cv, cond) {
+        if select_product(mut out, b, s, uses, k_cmp, stop, cv, cond) {
             return k_cmp + 2 - k
         }
         let cdst = destination(s, ir.value_name(cv))
         emit(mut out, cset(cdst, cond))
-        store_to(mut out, s, ir.value_name(cv), cdst)
+        result_to(mut out, s, ir.value_name(cv), cdst)
     }
     k_cmp + 1 - k
 }
 
-fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
+// The name and instruction of the first read in block `t` that does not find its value once
+// neighbours are folded: one the block computes and no kept op has set, or one whose register
+// a later result has taken. `due` holds one more than the block that must set each name.
+fn unset_read(b: ir.Body, s: Sel, t: u64, ops: List[Op], mut due: List[u64]) -> Option[(u64, u64)] {
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let range = b.blocks[t].insts
+    let mut at: u64 = int.widen(range.start)
+    for k in at .. ir.end(range) {
+        ir.operands(b, b.insts[k], mut uses, mut defs)
+    }
+    for d in view defs {
+        due[d] = t + 1
+    }
+    let mut held: Inline[u64, 48] = [int.U64_MAX; 48]
+    for op in view ops {
+        match op {
+            Origin(inst: k) => {
+                at = k
+            }
+            Define(loc: loc, name: name) => {
+                due[name] = 0
+                if let machine.Reg(r) = loc {
+                    held[int.widen(r)] = name
+                }
+            }
+            // A word is read back into its register.
+            Word(name) => if let machine.Reg(r) = home(s, name) {
+                held[int.widen(r)] = name
+            },
+            Expect(loc: loc, name: name) if remade(s, name) == None => {
+                if due[name] == t + 1 {
+                    // A packed shift holds its count itself.
+                    if let Some((count, _)) = shift_count(b, s, at) && count == name {
+                        continue
+                    }
+                    return Some((name, at))
+                }
+                if let machine.Reg(r) = loc && loc == home(s, name) {
+                    let now = held[int.widen(r)]
+                    if now != int.U64_MAX && now != name {
+                        return Some((name, at))
+                    }
+                }
+            }
+            ExpectFloat(name: name, ..) if due[name] == t + 1 => return Some((name, at)),
+            Term => {
+                at = ir.end(range)
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) -> Result[(), EncodeFault] {
     let mut incoming: List[u64] = ir.empty_list()
     ir.fill(mut incoming, list.len(p.blocks), 0)
     for blk in view p.blocks {
@@ -557,6 +613,8 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
             }
         }
     }
+    let mut due: List[u64] = ir.empty_list()
+    ir.fill(mut due, list.len(uses), 0)
     for t in 0u64 .. list.len(b.blocks) {
         let at = p.body[t]
         let ops = replace(mut p.blocks[at].ops, [])
@@ -564,10 +622,11 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
         let flags = flags_at(b, t, uses)
         let start: u64 = int.widen(b.blocks[t].insts.start)
         let end = ir.end(b.blocks[t].insts)
-        let (skip_scale, fused_scale) = nonadj_scale_plan(b, s, t, uses, folded, start, end)
+        let (skip_scale, fused_scale) = nonadj_scale_plan(b, s, t, uses, mut folded, start, end)
         let (skip_mask, take bypass_src) = elided_mask_plan(b, s, uses, start, end)
         let mut bypass_src = take bypass_src
         let mut resume = 0u64
+        let mut stop = start
         let mut keep = true
         let mut zero: Option[u8] = None
         let mut test_bit: Option[(u8, u64)] = None
@@ -587,28 +646,20 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                     }
                     // The marker carries the source line.
                     ir.push(mut out, Origin(inst: k))
-                    if let Some(fs) = fused_scale[k - start] {
-                        if let Some(
-                            next,
-                        ) = indexed_finish(
-                            mut out,
-                            b,
-                            s,
-                            uses,
-                            folded,
-                            bypass_src,
-                            start,
-                            fs.k_place,
-                            end,
-                            fs.base_val,
-                            fs.idx_val,
-                            fs.scale,
-                            fs.byte_off,
-                            fs.addr_val,
+                    if let Some(m) = fused_scale[k - start] {
+                        resume = scaled_ops(mut out, s, bypass_src, start, m)
+                        continue
+                    }
+                    // No other fold takes an instruction that a planned access holds.
+                    while stop < end
+                        && (
+                            stop <= k
+                                || (
+                                    !skip_scale[stop - start]
+                                        && option.is_none(fused_scale[stop - start])
+                                )
                         ) {
-                            resume = next
-                            continue
-                        }
+                        stop += 1
                     }
                     let inst = b.insts[k]
                     if let Some(alt) = bypass_src[k - start] {
@@ -618,7 +669,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                                 let rhs = operand(mut out, s, T1, ir.value_name(alt))
                                 let dst = destination(s, ir.value_name(sr))
                                 variable_shift(mut out, sop, ty, dst, lhs, rhs)
-                                store_to(mut out, s, ir.value_name(sr), dst)
+                                result_to(mut out, s, ir.value_name(sr), dst)
                                 if s.fail_mb[k] != 0 {
                                     p.blocks[s.fail_mb[k]].ops = []
                                 }
@@ -650,6 +701,8 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         if let ir.SlotBase(slot) = b.addresses[int.widen(a.id)].base {
                             let off = sp_offset(s.homes.frame, s.homes.slots[int.widen(slot.id)])
                             ir.push(mut out, WordAddress(base: aarch64.SP, offset: off))
+                            let name = ir.address_name(b, a)
+                            ir.push(mut out, Define(loc: home(s, name), name: name))
                             continue
                         }
                     }
@@ -659,7 +712,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                             continue
                         }
                         if bits == 0 && destination(s, name) == T0 {
-                            store_to(mut out, s, name, aarch64.ZR)
+                            result_to(mut out, s, name, aarch64.ZR)
                             continue
                         }
                     }
@@ -688,14 +741,14 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                             let c = operand(mut out, s, T1, ir.value_name(r))
                             emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
                         }
-                        if !branch && select_product(mut out, b, s, uses, k, end, v, cond) {
+                        if !branch && select_product(mut out, b, s, uses, k, stop, v, cond) {
                             resume = k + 2
                             continue
                         }
                         if !branch {
                             let dst = destination(s, ir.value_name(v))
                             emit(mut out, cset(dst, cond))
-                            store_to(mut out, s, ir.value_name(v), dst)
+                            result_to(mut out, s, ir.value_name(v), dst)
                         }
                         continue
                     }
@@ -706,12 +759,22 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         resume = next
                         continue
                     }
-                    let flagged = flag_setting_zero_cmp(mut out, b, s, uses, folded, flags, k, end)
+                    let flagged = flag_setting_zero_cmp(
+                        mut out,
+                        b,
+                        s,
+                        uses,
+                        folded,
+                        flags,
+                        k,
+                        end,
+                        stop,
+                    )
                     if flagged != 0 {
                         resume = k + flagged
                         continue
                     }
-                    let shifted = masked_shift(mut out, b, s, uses, folded, k, end)
+                    let shifted = masked_shift(mut out, b, s, uses, folded, k, stop)
                     if shifted != 0 {
                         let k_shift = k + shifted - 1
                         if s.fail_mb[k_shift] != 0 {
@@ -735,16 +798,16 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                         bypass_src,
                         start,
                         k,
-                        end,
+                        stop,
                     )
                     if summed != 0 {
                         resume = k + summed
                         continue
                     }
-                    if let Some(t) = rotation(b, s, uses, k, end) {
+                    if let Some(t) = rotation(b, s, uses, k, stop) {
                         let (v, n) = (t.out, t.amount)
                         let lhs = operand(mut out, s, T0, t.x)
-                        if t.width == aarch64.X64 && k + 3 < end && uses[v] == 1 {
+                        if t.width == aarch64.X64 && k + 3 < stop && uses[v] == 1 {
                             let next = b.insts[k + 3]
                             if let ir.Binary(
                                 op: ir.BitXor,
@@ -756,7 +819,7 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                                 let rhs = operand(mut out, s, T1, ir.value_name(r))
                                 let dst = destination(s, ir.value_name(z))
                                 emit(mut out, logic_reg(aarch64.Eor, dst, rhs, lhs, n))
-                                store_to(mut out, s, ir.value_name(z), dst)
+                                result_to(mut out, s, ir.value_name(z), dst)
                                 resume = k + 4
                                 continue
                             }
@@ -766,11 +829,11 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                             mut out,
                             aarch64.RotateRight(width: t.width, rd: dst, rn: lhs, amount: n),
                         )
-                        store_to(mut out, s, v, dst)
+                        result_to(mut out, s, v, dst)
                         resume = k + t.len
                         continue
                     }
-                    if shifted_logic(mut out, b, s, uses, k, end) {
+                    if shifted_logic(mut out, b, s, uses, k, stop) {
                         resume = k + 2
                         continue
                     }
@@ -840,6 +903,9 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
                 ir.push(mut out, op)
             }
         }
+        if let Some((name, k)) = unset_read(b, s, t, out, mut due) {
+            return Error(Unset(inst: k, name: name))
+        }
         pair_moves(mut out)
         p.blocks[at].ops = take out
     }
@@ -848,4 +914,5 @@ fn integer_ops(b: ir.Body, s: Sel, mut p: Plan) {
             pair_moves(mut p.blocks[edge].ops)
         }
     }
+    Ok(())
 }

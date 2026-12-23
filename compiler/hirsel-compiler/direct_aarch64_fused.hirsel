@@ -210,7 +210,7 @@ fn shifted_logic(mut ops: List[Op], b: ir.Body, s: Sel, uses: List[u64], k: u64,
             amount: n,
         ),
     )
-    store_to(mut ops, s, ir.value_name(v), dst)
+    result_to(mut ops, s, ir.value_name(v), dst)
     true
 }
 
@@ -1004,16 +1004,25 @@ fn scale_shift(b: ir.Body, s: Sel, inst: ir.Inst) -> Option[(ir.ValueId, ir.Valu
     }
 }
 
-// Emits an optional base-offset add and a scaled/indexed load or store `[base (+ off), index * scale]`
-// for the Place at `k_place` and the immediately following Read/Store. Returns the next instruction index.
-fn indexed_finish(
-    mut ops: List[Op],
+// The load or store that takes `[base + offset, idx * scale]` as its own address.
+type ScaledAccess {
+    base: ir.ValueId,
+    idx: ir.ValueId,
+    offset: u64,
+    access: aarch64.Access,
+    width: u8,
+    moved: ir.ValueId,
+    // Its instruction.
+    at: u64,
+}
+
+// The access through the place at `k_place` when it can hold the whole scaled address. This is
+// the only decision: `scaled_ops` emits whatever it gives.
+fn scaled_access(
     b: ir.Body,
     s: Sel,
     uses: List[u64],
     folded: List[u64],
-    bypass: List[Option[ir.ValueId]],
-    start: u64,
     k_place: u64,
     end: u64,
     base_val: ir.ValueId,
@@ -1021,7 +1030,7 @@ fn indexed_finish(
     scale: u64,
     base_off: u64,
     addr_val: Option[ir.ValueId],
-) -> Option[u64] {
+) -> Option[ScaledAccess] {
     if k_place >= end {
         return None
     }
@@ -1077,21 +1086,35 @@ fn indexed_finish(
         ir.Store(address: to, value: x) if to == a => (aarch64.Store, x),
         _ => return None,
     }
-    let moved = if kind == aarch64.Store && k_acc >= start && k_acc - start < list.len(bypass) {
-        option.unwrap_or(bypass[k_acc - start], moved)
-    } else {
-        moved
-    }
-    let name = ir.value_name(moved)
     if machine.is_wide(b, moved) {
         return None
     }
-    if let machine.Reg(h) = home(s, name) && h >= 32 {
+    if let machine.Reg(h) = home(s, ir.value_name(moved)) && h >= 32 {
         return None
     }
-    let idx_reg = operand(mut ops, s, T0, ir.value_name(idx_val))
-    let mut base_reg = operand(mut ops, s, T2, ir.value_name(base_val))
-    if total_off != 0 {
+    Some(ScaledAccess(
+        base: base_val,
+        idx: idx_val,
+        offset: total_off,
+        access: kind,
+        width: width,
+        moved: moved,
+        at: k_acc,
+    ))
+}
+
+// Emits `m`, with an add for its offset if it has one, and returns the next instruction index.
+fn scaled_ops(
+    mut ops: List[Op],
+    s: Sel,
+    bypass: List[Option[ir.ValueId]],
+    start: u64,
+    m: ScaledAccess,
+) -> u64 {
+    let store = m.access == aarch64.Store
+    let idx_reg = operand(mut ops, s, T0, ir.value_name(m.idx))
+    let mut base_reg = operand(mut ops, s, T2, ir.value_name(m.base))
+    if m.offset != 0 {
         emit(
             mut ops,
             aarch64.ArithImm(
@@ -1099,25 +1122,31 @@ fn indexed_finish(
                 width: aarch64.X64,
                 rd: T2,
                 rn: base_reg,
-                imm: total_off,
+                imm: m.offset,
             ),
         )
         base_reg = T2
     }
-    let store = kind == aarch64.Store
+    let name = ir.value_name(m.moved)
     let rt = if store {
-        operand(mut ops, s, T1, name)
+        operand(mut ops, s, T1, ir.value_name(option.unwrap_or(bypass[m.at - start], m.moved)))
     } else {
         destination(s, name)
     }
     emit(
         mut ops,
-        aarch64.Indexed(access: kind, size: size_of(width), rt: rt, rn: base_reg, rm: idx_reg),
+        aarch64.Indexed(
+            access: m.access,
+            size: size_of(m.width),
+            rt: rt,
+            rn: base_reg,
+            rm: idx_reg,
+        ),
     )
     if !store {
-        store_to(mut ops, s, name, rt)
+        result_to(mut ops, s, name, rt)
     }
-    Some(k_acc + 1)
+    m.at + 1
 }
 
 // A product, shift, or shifted offset and the sum/access that alone takes it, as one or two
@@ -1139,24 +1168,9 @@ fn multiply_add(
         if let ir.ValueBase(base_val) = row.base && row.steps.len == 1 {
             if let ir.Byte(idx_val) = b.steps[int.widen(row.steps.start)] {
                 if let Some(
-                    next,
-                ) = indexed_finish(
-                    mut ops,
-                    b,
-                    s,
-                    uses,
-                    folded,
-                    bypass,
-                    start,
-                    k,
-                    end,
-                    base_val,
-                    idx_val,
-                    1,
-                    0,
-                    None,
-                ) {
-                    return next - k
+                    m,
+                ) = scaled_access(b, s, uses, folded, k, end, base_val, idx_val, 1, 0, None) {
+                    return scaled_ops(mut ops, s, bypass, start, m) - k
                 }
             }
         }
@@ -1209,15 +1223,12 @@ fn multiply_add(
                             if let Some(base_val) = base_opt {
                                 let k_place = next_unfolded(b, uses, folded, k_next + 1, end)
                                 if let Some(
-                                    next,
-                                ) = indexed_finish(
-                                    mut ops,
+                                    m,
+                                ) = scaled_access(
                                     b,
                                     s,
                                     uses,
                                     folded,
-                                    bypass,
-                                    start,
                                     k_place,
                                     end,
                                     base_val,
@@ -1226,7 +1237,7 @@ fn multiply_add(
                                     byte_off,
                                     Some(addr_val),
                                 ) {
-                                    return next - k
+                                    return scaled_ops(mut ops, s, bypass, start, m) - k
                                 }
                             }
                         } else if let ir.Place(address: a, ..) = b.insts[k_next] {
@@ -1236,15 +1247,12 @@ fn multiply_add(
                                     step_v,
                                 ) = b.steps[int.widen(row.steps.start)] && step_v == scaled {
                                     if let Some(
-                                        next,
-                                    ) = indexed_finish(
-                                        mut ops,
+                                        m,
+                                    ) = scaled_access(
                                         b,
                                         s,
                                         uses,
                                         folded,
-                                        bypass,
-                                        start,
                                         k_next,
                                         end,
                                         base_val,
@@ -1253,7 +1261,7 @@ fn multiply_add(
                                         byte_off,
                                         None,
                                     ) {
-                                        return next - k
+                                        return scaled_ops(mut ops, s, bypass, start, m) - k
                                     }
                                 }
                             }
@@ -1291,15 +1299,12 @@ fn multiply_add(
                         step_v,
                     ) = b.steps[int.widen(row.steps.start)] && step_v == product {
                         if let Some(
-                            next,
-                        ) = indexed_finish(
-                            mut ops,
+                            m,
+                        ) = scaled_access(
                             b,
                             s,
                             uses,
                             folded,
-                            bypass,
-                            start,
                             k_next,
                             end,
                             base_val,
@@ -1308,7 +1313,7 @@ fn multiply_add(
                             0,
                             None,
                         ) {
-                            return next - k
+                            return scaled_ops(mut ops, s, bypass, start, m) - k
                         }
                     }
                 }
@@ -1331,15 +1336,12 @@ fn multiply_add(
                 if let Some(base_val) = base_opt {
                     let k_place = next_unfolded(b, uses, folded, k_next + 1, end)
                     if let Some(
-                        next,
-                    ) = indexed_finish(
-                        mut ops,
+                        m,
+                    ) = scaled_access(
                         b,
                         s,
                         uses,
                         folded,
-                        bypass,
-                        start,
                         k_place,
                         end,
                         base_val,
@@ -1348,7 +1350,7 @@ fn multiply_add(
                         0,
                         Some(v),
                     ) {
-                        return next - k
+                        return scaled_ops(mut ops, s, bypass, start, m) - k
                     }
                     let lhs = operand(mut ops, s, T0, ir.value_name(idx_val))
                     let addend = operand(mut ops, s, T2, ir.value_name(base_val))
@@ -1365,7 +1367,7 @@ fn multiply_add(
                             amount: sh,
                         ),
                     )
-                    store_to(mut ops, s, ir.value_name(v), dst)
+                    result_to(mut ops, s, ir.value_name(v), dst)
                     return k_next + 1 - k
                 }
             }
@@ -1422,78 +1424,8 @@ fn multiply_add(
             aarch64.MulAdd(sub: false, width: aarch64.X64, rd: dst, rn: lhs, rm: rhs, ra: addend),
         )
     }
-    store_to(mut ops, s, ir.value_name(v), dst)
+    result_to(mut ops, s, ir.value_name(v), dst)
     k_next + 1 - k
-}
-
-type FusedScale {
-    k_place: u64,
-    base_val: ir.ValueId,
-    idx_val: ir.ValueId,
-    scale: u64,
-    byte_off: u64,
-    addr_val: Option[ir.ValueId]
-}
-
-fn can_indexed_finish(
-    b: ir.Body,
-    uses: List[u64],
-    folded: List[u64],
-    k_place: u64,
-    end: u64,
-    base_val: ir.ValueId,
-    scale: u64,
-    base_off: u64,
-    addr_val: Option[ir.ValueId],
-) -> Option[u64] {
-    if k_place >= end {
-        return None
-    }
-    let ir.Place(address: a, ..) = b.insts[k_place] else {
-        return None
-    }
-    let row = b.addresses[int.widen(a.id)]
-    if row.steps.len != 1 || uses[ir.address_name(b, a)] != 1 {
-        return None
-    }
-    let extra_off = match addr_val {
-        Some(v) => {
-            if row.base != ir.ValueBase(v) || uses[ir.value_name(v)] != 1 {
-                return None
-            }
-            match b.steps[int.widen(row.steps.start)] {
-                ir.Field(f) => int.widen::[u32, u64](f) * 8,
-                ir.Lane(offset: o, ..) => int.widen::[u32, u64](o),
-                _ => return None,
-            }
-        }
-        None => {
-            if row.base != ir.ValueBase(base_val) {
-                return None
-            }
-            match b.steps[int.widen(row.steps.start)] {
-                ir.Byte(_) => 0u64,
-                _ => return None,
-            }
-        }
-    }
-    let total_off = base_off + extra_off
-    if total_off != 0 && !valid_add_imm(total_off) {
-        return None
-    }
-    let (width, _) = direct.access(b, a)
-    if int.widen::[u8, u64](width) != scale {
-        return None
-    }
-    let k_acc = next_unfolded(b, uses, folded, k_place + 1, end)
-    if k_acc >= end {
-        return None
-    }
-    match b.insts[k_acc] {
-        ir.Read(result: r, address: from) if from == a && !machine.is_wide(b, r) => Some(k_acc),
-        ir.Store(address: from, value: v) if from == a && !machine.is_wide(b, v) => Some(k_acc),
-        _ => None,
-    }
 }
 
 fn nonadj_safe_span(
@@ -1546,19 +1478,21 @@ fn nonadj_safe_span(
     true
 }
 
-// Finds non-adjacent `(idx + off) << sh` + `add/Place` + `Read/Store` chains within block `t`.
+// Finds non-adjacent `(idx + off) << sh` + `add/Place` + `Read/Store` chains within block `t`:
+// the instructions their accesses hold, which are not emitted, and each access by the
+// instruction it is emitted at. A constant that only those instructions read counts as folded.
 fn nonadj_scale_plan(
     b: ir.Body,
     s: Sel,
     t: u64,
     uses: List[u64],
-    folded: List[u64],
+    mut folded: List[u64],
     start: u64,
     end: u64,
-) -> (List[bool], List[Option[FusedScale]]) {
+) -> (List[bool], List[Option[ScaledAccess]]) {
     let len = end - start
     let mut skip: List[bool] = ir.empty_list()
-    let mut fused: List[Option[FusedScale]] = ir.empty_list()
+    let mut fused: List[Option[ScaledAccess]] = ir.empty_list()
     ir.fill(mut skip, len, false)
     ir.fill(mut fused, len, None)
     if len < 4 {
@@ -1574,7 +1508,7 @@ fn nonadj_scale_plan(
         for d in view defs {
             ir.map_insert(mut def_at, d, k)
         }
-        let (is_add, cand_prod, cand_base, k_place, addr_val) = match b.insts[k] {
+        let (cand_prod, cand_base, k_place, addr_val) = match b.insts[k] {
             ir.Binary(
                 op: ir.Add,
                 left: al,
@@ -1596,7 +1530,7 @@ fn nonadj_scale_plan(
                 } else {
                     continue
                 }
-                (true, p, bv, kp, Some(av))
+                (p, bv, kp, Some(av))
             }
             ir.Place(address: a, ..) => {
                 let row = b.addresses[int.widen(a.id)]
@@ -1604,7 +1538,7 @@ fn nonadj_scale_plan(
                     if let ir.Byte(
                         sv,
                     ) = b.steps[int.widen(row.steps.start)] && uses[ir.value_name(sv)] == 1 {
-                        (false, sv, bv, k, None)
+                        (sv, bv, k, None)
                     } else {
                         continue
                     }
@@ -1664,14 +1598,16 @@ fn nonadj_scale_plan(
             continue
         }
         let Some(
-            k_acc,
-        ) = can_indexed_finish(
+            m,
+        ) = scaled_access(
             b,
+            s,
             uses,
             folded,
             k_place,
             end,
             cand_base,
+            idx_val,
             scale,
             byte_off,
             addr_val,
@@ -1686,7 +1622,7 @@ fn nonadj_scale_plan(
             start,
             k_start,
             k,
-            k_acc,
+            m.at,
             k_scale,
             skip_b,
             cand_base,
@@ -1694,21 +1630,25 @@ fn nonadj_scale_plan(
         ) {
             continue
         }
-        let _ = is_add
-        skip[k_scale - start] = true
-        if let Some(ko) = k_off_opt {
-            skip[ko - start] = true
+        for held in [Some(k_scale), k_off_opt] {
+            let Some(h) = held else {
+                continue
+            }
+            skip[h - start] = true
+            if let ir.Binary(
+                left: l,
+                right: r,
+                ..,
+            ) = b.insts[h] && embedded(b.insts[h], s.consts) == None {
+                let c = if constant_of(s, ir.value_name(r)) != None {
+                    r
+                } else {
+                    l
+                }
+                folded[ir.value_name(c)] += 1
+            }
         }
-        fused[
-            k - start
-        ] = Some(FusedScale(
-            k_place: k_place,
-            base_val: cand_base,
-            idx_val: idx_val,
-            scale: scale,
-            byte_off: byte_off,
-            addr_val: addr_val,
-        ))
+        fused[k - start] = Some(m)
     }
     (take skip, take fused)
 }
