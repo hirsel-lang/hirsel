@@ -74,7 +74,13 @@ fn set_register(mut code: Bytes, reg: u8, v: u64) {
 
 fn fetch(mut code: Bytes, mut frame: Frame, from: Operand, reg: u8) {
     match from {
-        Fixed(v) => set_register(mut code, reg, v),
+        Fixed(v) => {
+            if reg == 0 {
+                step(mut code, mut frame, Exact(v))
+            } else {
+                set_register(mut code, reg, v)
+            }
+        },
         Slot(slot) => restore(mut code, mut frame, slot, reg),
     }
 }
@@ -110,15 +116,15 @@ fn based(mut code: Bytes, reg: u8, base: u8, off: u64) {
     }
 }
 
-// mov rax, [base + off], zero extended.
-fn load_at(mut code: Bytes, width: u64, base: u8, off: u64) {
-    rex(mut code, width == 64, 0, base, false)
+// mov reg, [base + off], zero extended.
+fn load_at(mut code: Bytes, reg: u8, width: u64, base: u8, off: u64) {
+    rex(mut code, width == 64, reg, base, false)
     match width {
         8 => list.append(mut code, b"\x0f\xb6"),
         16 => list.append(mut code, b"\x0f\xb7"),
         _ => list.push(mut code, 0x8b),
     }
-    based(mut code, 0, base, off)
+    based(mut code, reg, base, off)
 }
 
 fn store_op(mut code: Bytes, width: u64, op: u8, reg: u8, base: u8) {
@@ -176,9 +182,9 @@ fn put_immediate(mut code: Bytes, width: u64, v: u64) {
 }
 
 // rax += off
-fn advance(mut code: Bytes, off: u64) {
+fn advance(mut code: Bytes, mut frame: Frame, off: u64) {
     if off != 0 {
-        combine_word(mut code, 0, 0x03, off)
+        step(mut code, mut frame, JoinedWord(digit: 0, op: 0x03, value: off))
     }
 }
 
@@ -198,46 +204,67 @@ fn combine(mut code: Bytes, mut frame: Frame, op: u8, right: Operand) {
         (7u8, 0x3bu8)
     }
     match right {
-        Fixed(v) => combine_word(mut code, digit, opcode, v),
-        Slot(slot) => slot_op(mut code, mut frame, [opcode], 0, slot),
+        Fixed(v) => {
+            if digit == 7 {
+                combine_word(mut code, 0, digit, opcode, v)
+            } else {
+                step(mut code, mut frame, JoinedWord(digit: digit, op: opcode, value: v))
+            }
+        },
+        Slot(slot) => {
+            if digit == 7 {
+                slot_op(mut code, mut frame, [opcode], 0, slot)
+            } else {
+                join_slot(mut code, mut frame, opcode, slot)
+            }
+        },
     }
 }
 
-fn combine_word(mut code: Bytes, digit: u8, opcode: u8, v: u64) {
+fn join_slot(mut code: Bytes, mut frame: Frame, op: u8, slot: u64) {
+    let home = touch(mut frame.seating, slot)
+    step(
+        mut code,
+        mut frame,
+        if home == 0 {
+            JoinedSlot(op: op, slot: slot)
+        } else {
+            Joined(op: op, from: home)
+        },
+    )
+}
+
+fn combine_word(mut code: Bytes, reg: u8, digit: u8, opcode: u8, v: u64) {
     if digit == 7 && v == 0 {
-        list.append(mut code, b"\x48\x85\xc0")
+        joined(mut code, 0x85, reg, reg)
     } else if short_extends(v) {
-        list.append(mut code, b"\x48\x83")
-        list.push(mut code, 0xc0 + digit * 8)
+        digit_op(mut code, 0x83, digit, reg)
         list.push(mut code, low8(v))
     } else if sign_extends(v) {
-        list.append(mut code, b"\x48\x81")
-        list.push(mut code, 0xc0 + digit * 8)
+        digit_op(mut code, 0x81, digit, reg)
         list.put_word_le(mut code, low32(v))
     } else {
         set_register(mut code, 1, v)
-        list.push(mut code, 0x48)
-        list.push(mut code, opcode)
-        list.push(mut code, 0xc1)
+        joined(mut code, opcode, reg, 1)
     }
 }
 
-fn scale(mut code: Bytes, v: u64) {
+fn scale(mut code: Bytes, reg: u8, v: u64) {
     if v != 0 && (v & (v - 1)) == 0 {
         let mut bits = 0u64
         while (v >> bits) != 1 {
             bits += 1
         }
         if bits != 0 {
-            list.append(mut code, b"\x48\xc1\xe0")
+            digit_op(mut code, 0xc1, 4, reg)
             list.push(mut code, low8(bits))
         }
     } else if sign_extends(v) {
-        list.append(mut code, b"\x48\x69\xc0")
+        joined(mut code, 0x69, reg, reg)
         list.put_word_le(mut code, low32(v))
     } else {
         set_register(mut code, 1, v)
-        list.append(mut code, b"\x48\x0f\xaf\xc1")
+        joined(mut code, PRODUCT, reg, 1)
     }
 }
 
@@ -348,13 +375,13 @@ fn operands(
         if commutes(op) && !floating(k) {
             return Ok((k, Some(left)))
         }
-        emit_second(image.arm, mut image.code)
+        emit_second(image.arm, mut image.code, mut frame)
         emit_fetch(image.arm, mut image.code, mut frame, left, 0)
         return Ok((k, None))
     }
     let slot = reserve(mut frame, 1)?
     let k = expression(m, l, mut frame, mut image)?
-    emit_save(image.arm, mut image.code, mut frame, slot)
+    emit_settle(image.arm, mut image.code, mut frame, slot)
     if expression(m, r, mut frame, mut image)? != k {
         return Error("operand type mismatch")
     }
@@ -362,7 +389,7 @@ fn operands(
     if commutes(op) && !floating(k) {
         return Ok((k, Some(Slot(slot))))
     }
-    emit_second(image.arm, mut image.code)
+    emit_second(image.arm, mut image.code, mut frame)
     emit_restore(image.arm, mut image.code, mut frame, slot, 0)
     Ok((k, None))
 }
@@ -502,27 +529,23 @@ fn arithmetic(
             combine(mut image.code, mut frame, op, with)
         } else if op == source.syntax.MUL {
             match with {
-                Fixed(v) => scale(mut image.code, v),
-                Slot(slot) => slot_op(mut image.code, mut frame, b"\x0f\xaf", 0, slot),
+                Fixed(v) => step(mut image.code, mut frame, Scaled(v)),
+                Slot(slot) => join_slot(mut image.code, mut frame, PRODUCT, slot),
             }
         } else if let Fixed(v) = with && (op == source.syntax.SHL || op == source.syntax.SHR) {
-            list.append(mut image.code, b"\x48\xc1")
-            list.push(
-                mut image.code,
-                if op == source.syntax.SHL {
-                    0xe0u8
-                } else if signed(k) {
-                    0xf8u8
-                } else {
-                    0xe8u8
-                },
-            )
-            list.push(mut image.code, low8(v & 63))
+            let field = if op == source.syntax.SHL {
+                4u8
+            } else if signed(k) {
+                7u8
+            } else {
+                5u8
+            }
+            step(mut image.code, mut frame, Shifted(field: field, bits: low8(v & 63)))
         } else {
             done = false
         }
         if done {
-            normalize(mut image.code, k)
+            narrow(mut image.code, mut frame, k)
             return Ok(k)
         }
     }
@@ -698,7 +721,7 @@ fn settle(
     if !owned(m, e, image) {
         snapshot(mut frame, mut image, k)?
     }
-    emit_save(image.arm, mut image.code, mut frame, slot)
+    emit_settle(image.arm, mut image.code, mut frame, slot)
     Ok(Local(name: clone(name), slot: slot, fixed: None, mutable: mutable, kind: k))
 }
 
@@ -758,7 +781,7 @@ fn address(
             if off + v <= REACH {
                 return Ok((k, off + v))
             }
-            emit_pointer_offset(image.arm, mut image.code, off)
+            emit_pointer_offset(image.arm, mut image.code, mut frame, off)
             return Ok((k, v))
         }
     }
@@ -858,7 +881,7 @@ fn memory_access(
             return Ok(None)
         }
         let (base, off) = held_address(m, m.args[start].value, mut frame, mut image)?
-        load_at(mut image.code, width, base, off)
+        step(mut image.code, mut frame, Loaded(width: width, base: base, off: off))
         return Ok(Some(Word))
     }
     let write = if atomic {
@@ -893,7 +916,7 @@ fn memory_access(
     } else {
         let spill = reserve(mut frame, 1)?
         let (_, off) = address(m, to, mut frame, mut image)?
-        save(mut image.code, mut frame, spill)
+        move_to_slot(mut image.code, mut frame, spill)
         (spill, off)
     }
     let k = expression(m, value, mut frame, mut image)?
@@ -950,7 +973,7 @@ fn arguments(
         if keep {
             out.held = Some(i)
         } else {
-            emit_save(image.arm, mut image.code, mut frame, base + i)
+            emit_settle(image.arm, mut image.code, mut frame, base + i)
         }
         list.push(mut out.from, Slot(base + i))
         list.push(mut out.kinds, k)
@@ -1006,7 +1029,7 @@ fn primitive(
         } else {
             argument_reg(i)
         }
-        from_rax(mut image.code, reg)
+        move_to(mut image.code, mut frame, reg)
         occupy(mut frame.seating, NOW, register_bit(reg))
     }
     for i in 0u64 .. passed {
