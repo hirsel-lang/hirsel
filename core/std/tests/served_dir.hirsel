@@ -1201,3 +1201,139 @@ fn sim_fs_write_faults_across_pages(tasks: Tasks) waits {
     drop(take dir)
     let _ = result.unwrap(task.join(take server))
 }
+
+type EndedMount: send {
+    ready: Sender[Dir],
+    gates: Receiver[std.sim.fs.ServeGate],
+    clock: Clock,
+}
+
+// The port is charged to this task, so the task's end withdraws the port
+// straight after the seal.
+fn serve_until_unmount(take mount: EndedMount) waits {
+    let EndedMount(ready: take ready, gates: take gates, clock) = take mount
+    let (d, port) = provide.dir(bytes 65536)
+    let _ = channel.try_send(ready, d)
+    drop(take ready)
+    let (
+        tap,
+        _receipts,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let mut fs = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(0)
+    std.sim.fs.serve_tapped_gated(
+        mut fs,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        latest.handle(counts),
+    )
+}
+
+fn io_closed[T](take r: Result[T, IoError]) -> bool {
+    match take r {
+        Error(Closed) => true,
+        _ => false,
+    }
+}
+
+fn write_closed(r: Result[(), WriteError]) -> bool {
+    match r {
+        Error(WriteError(written: 0, error: Closed)) => true,
+        _ => false,
+    }
+}
+
+const ENDED_OPS: u64 = 28
+
+fn ended_op(d: Dir, take file: HostFile, take entries: HostEntries, op: u64) -> bool waits {
+    let mut f = take file
+    let mut listing = take entries
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    let mut name = string.with_capacity(1 + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, "t")
+    match op {
+        0 => io_closed(host.open(d, "f", Read)),
+        1 => io_closed(std.dir.open_regular(d, result.unwrap(std.dir.component(clone(b"f"))))),
+        2 => io_closed(host.open_dir(d, "a")),
+        3 => io_closed(host.stat(d, "f")),
+        4 => io_closed(host.stat_file(mut f)),
+        5 => io_closed(host.read(mut f, mut buf)),
+        6 => io_closed(host.read_at(mut f, 0, mut buf)),
+        7 => write_closed(host.write(mut f, b"x")),
+        8 => write_closed(host.write_at(mut f, 0, b"x")),
+        9 => io_closed(host.zero_at(mut f, 0, 1)),
+        10 => io_closed(host.sync(mut f)),
+        11 => io_closed(host.try_lock(mut f)),
+        12 => io_closed(host.try_lock_shared(mut f)),
+        13 => io_closed(host.unlock(mut f)),
+        14 => io_closed(host.close(take f)),
+        15 => io_closed(host.entries(d, None)),
+        16 => io_closed(host.next_entries(mut listing, mut buf)),
+        17 => io_closed(host.mkdir(d, "b")),
+        18 => io_closed(host.mkdtemp(d, mut name)),
+        19 => io_closed(host.mkstemp(d, mut name)),
+        20 => io_closed(host.remove(d, "f")),
+        21 => io_closed(host.remove_tree(d, "a")),
+        22 => io_closed(host.rename(d, "f", "g")),
+        23 => io_closed(host.rename_dir(d, "a", "b")),
+        24 => io_closed(host.sync_dir(d)),
+        25 => io_closed(host.sync_dir_at(d, "a")),
+        26 => io_closed(host.zero_extension(d)),
+        _ => io_closed(host.dir_windows_backed(d)),
+    }
+}
+
+// Whether `op` answers Closed when its mount ends. With `queued`, the notice
+// of a dropped file is ahead of it, so the port seals while it still waits.
+fn ended_mount(take case: (Tasks, u64, bool)) -> bool waits {
+    let (tasks, op, queued) = take case
+    let (clock, _hand) = provide.clock(0, 0)
+    let (ready, got): (Sender[Dir], Receiver[Dir]) = channel.new(1)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let server = task.spawn(
+        tasks,
+        bytes 1048576,
+        EndedMount(ready: take ready, gates: take gates, clock),
+        serve_until_unmount,
+    )
+    let d = result.unwrap(channel.receive(got))
+    result.unwrap(host.mkdir(d, "a"))
+    drop(result.unwrap(host.open(d, "f", CreateNew)))
+    let file = result.unwrap(host.open(d, "f", ReadWrite))
+    let entries = result.unwrap(host.entries(d, None))
+    let spare = result.unwrap(host.open(d, "f", Read))
+    result.unwrap(channel.try_send(gate, Unmount))
+    if queued {
+        drop(take spare)
+    }
+    let closed = ended_op(d, take file, take entries, op)
+    result.is_ok(task.join(take server)) && closed
+}
+
+// Sealing completes a call the server took and one still queued alike
+// (provider-operations.md, Provide: Sealing).
+@test
+fn ended_mount_closes_every_op(tasks: Tasks) waits {
+    let mut wrong = string.new()
+    for op in 0u64 .. ENDED_OPS {
+        for queued in [false, true] {
+            // A task of its own turns a trap into a named row.
+            let case = task.spawn(tasks, bytes 4194304, (tasks, op, queued), ended_mount)
+            if let Ok(true) = task.join(take case) {
+                continue
+            }
+            string.push(mut wrong, " \(op)/\(queued)")
+        }
+    }
+    if string.byte_len(wrong) != 0 {
+        fail("not Closed:\(wrong)")
+    }
+}
