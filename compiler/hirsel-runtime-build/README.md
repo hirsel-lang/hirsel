@@ -214,6 +214,10 @@ oldest version, never one newer than `GLIBC_2.28`. Before 2.34 the `pthread_*` i
 came from `libpthread.so.0` and the `dl*` imports from `libdl.so.2`, so an image that
 uses them needs those libraries as well as `libc.so.6`. The empty shell needs only libc.
 
+A shell keeps what comes from `libdl.so.2` at the end of its dynamic tables and names the
+exports that reach it in `.hirsel_loader_names`. When a program binds none of those exports,
+the compiler's final link leaves the library out. Only foreign code binds one.
+
 ## Linux operations
 
 * `rt.syscall(number, args...)` sign-extends signed operands, clears unused

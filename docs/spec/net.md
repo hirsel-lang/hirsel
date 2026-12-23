@@ -529,9 +529,8 @@ including to relative names. The package audit identifies the operation as `host
 A raw executable makes the lookup itself on Linux and macOS, for whatever `Resolve`
 patterns its grants declare: exact names, wildcards or `*`. The same checks run first, so
 an unlisted or malformed name is `Denied` without a query. The call is the same host
-`getaddrinfo`, on its own thread, with the same host configuration and search list. It is
-found when the first lookup runs, starts no other program and is not reachable without a
-`Resolve` rule. A resolved address still needs a `Connect` rule, and TLS still verifies
+`getaddrinfo`, on its own thread, with the same host configuration and search list. It
+starts no other program and is not reachable without a `Resolve` rule. A resolved address still needs a `Connect` rule, and TLS still verifies
 the certificate against the host name.
 
 A raw executable with a `Resolve` rule does not start as a serving Place, or if it also

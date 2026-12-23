@@ -262,8 +262,8 @@ the Exec loader into `loader.o` in one step. Pass its absolute path.
 ```
 
 The [dispatch driver](../hirsel-native-tests/direct.hirsel) checks the
-resolver ABI and rejects libc resolver imports before running the launcher
-and served Net cases. Run [linkage](../hirsel-native-tests/direct_link.hirsel)
+resolver ABI and rejects every libc resolver import except `getaddrinfo` before
+running the launcher and served Net cases. Run [linkage](../hirsel-native-tests/direct_link.hirsel)
 after dispatch and TLS to include their binaries and link maps.
 [Observation](../hirsel-native-tests/direct_observation.hirsel) compares
 the in-memory report with the saved file and checks the v2 counters and

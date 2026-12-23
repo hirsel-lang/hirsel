@@ -1,0 +1,241 @@
+type LinkTables {
+    raw: Bytes,
+    shell: standalone.Shell,
+}
+
+fn sl_section(raw: Bytes, kind: u32, at: u64, info: u32) -> standalone.SectionHeader {
+    standalone.SectionHeader(
+        name: 0,
+        kind: kind,
+        flags: 2,
+        address: at,
+        offset: at,
+        size: list.len(raw) - at,
+        link: 0,
+        info: info,
+        align: 8,
+        entry_size: 0,
+    )
+}
+
+fn sl_requirement(mut raw: Bytes, file: u32, version: u32, index: u16, last: bool) {
+    list.put_word_le(mut raw, 1u16)
+    list.put_word_le(mut raw, 1u16)
+    list.put_word_le(mut raw, file)
+    list.put_word_le(mut raw, 16u32)
+    list.put_word_le(
+        mut raw,
+        if last {
+            0u32
+        } else {
+            32
+        },
+    )
+    list.put_word_le(mut raw, 0u32)
+    list.put_word_le(mut raw, 0u16)
+    list.put_word_le(mut raw, index)
+    list.put_word_le(mut raw, version)
+    list.put_word_le(mut raw, 0u32)
+}
+
+// The dynamic tables of a shell with one import from each library, where only `loading` reaches
+// the loader's. String offsets are file offsets.
+fn sl_tables(loading: String) -> Result[LinkTables, ()] {
+    let base = st_make_shell(member.X86_64Linux, 8192, true)
+    let Ok(take own) = standalone.read_shell(member.X86_64Linux, base) else {
+        return Error(())
+    }
+    let mut shell = take own
+    let mut raw: Bytes = [0u8]
+    let threads = st_add_str(mut raw, "libpthread.so.0")
+    let libc = st_add_str(mut raw, "libc.so.6")
+    let loader = st_add_str(mut raw, "libdl.so.2")
+    let version = st_add_str(mut raw, "GLIBC_2.2.5")
+    let imports = [
+        st_add_str(mut raw, "pthread_create"),
+        st_add_str(mut raw, "write"),
+        st_add_str(mut raw, "dlopen"),
+        st_add_str(mut raw, "dlsym"),
+    ]
+    let mut names: List[Bytes] = []
+    let mut sections: List[standalone.SectionHeader] = []
+    let mut at = list.len(raw)
+
+    list.append(mut raw, string.as_bytes(loading))
+    list.push(mut names, clone(string.as_bytes(".hirsel_loader_names")))
+    list.push(mut sections, sl_section(raw, 1, at, 0))
+
+    at = list.len(raw)
+    st_put_sym(mut raw, 0, 0, 0, 0, 0)
+    for name in imports {
+        st_put_sym(mut raw, name, 0x12, 0, 0, 0)
+    }
+    list.push(mut names, clone(string.as_bytes(".dynsym")))
+    list.push(mut sections, sl_section(raw, 11, at, 1))
+
+    at = list.len(raw)
+    for index in [0u16, 2u16, 3u16, 4u16, 4u16] {
+        list.put_word_le(mut raw, index)
+    }
+    list.push(mut names, clone(string.as_bytes(".gnu.version")))
+    list.push(mut sections, sl_section(raw, 0x6FFFFFFF, at, 0))
+
+    at = list.len(raw)
+    sl_requirement(mut raw, threads, version, 2, false)
+    sl_requirement(mut raw, libc, version, 3, false)
+    sl_requirement(mut raw, loader, version, 4, true)
+    list.push(mut names, clone(string.as_bytes(".gnu.version_r")))
+    list.push(mut sections, sl_section(raw, 0x6FFFFFFE, at, 3))
+
+    at = list.len(raw)
+    for word in [1u32, 5u32, 1u32, 0u32, 0u32, 0u32, 0u32] {
+        list.put_word_le(mut raw, word)
+    }
+    list.push(mut names, clone(string.as_bytes(".gnu.hash")))
+    list.push(mut sections, sl_section(raw, 0x6FFFFFF6, at, 0))
+
+    at = list.len(raw)
+    for symbol in 0u64 .. 5 {
+        list.put_word_le(mut raw, 0x9000 + 8 * symbol)
+        list.put_word_le(
+            mut raw,
+            if symbol == 0 {
+                8u64
+            } else {
+                (symbol << 32) | 6
+            },
+        )
+        list.put_word_le(mut raw, 0u64)
+    }
+    let rela = list.len(sections)
+    list.push(mut names, clone(string.as_bytes(".rela.dyn")))
+    list.push(mut sections, sl_section(raw, 4, at, 0))
+
+    at = list.len(raw)
+    let tags: List[
+        (u64, u64),
+    ] = [
+        (1, int.widen(threads)),
+        (1, int.widen(libc)),
+        (8, 120),
+        (0x6FFFFFFF, 3),
+        (1, int.widen(loader)),
+        (0, 0),
+    ]
+    for (tag, value) in tags {
+        list.put_word_le(mut raw, tag)
+        list.put_word_le(mut raw, value)
+    }
+    list.push(mut names, clone(string.as_bytes(".dynamic")))
+    list.push(mut sections, sl_section(raw, 6, at, 0))
+
+    shell.section_names = take names
+    shell.sections = take sections
+    shell.rela_index = rela
+    shell.rela_size_at = at + 40
+    Ok(LinkTables(raw: take raw, shell: take shell))
+}
+
+fn sl_text(raw: Bytes, at: u64) -> String {
+    let mut end = at
+    while raw[end] != 0 {
+        end += 1
+    }
+    string.lossy_utf8(list.slice(raw, at, end))
+}
+
+fn sl_u32(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn sl_program(imports: List[String], relocs: List[standalone.DataReloc]) -> standalone.Program {
+    standalone.Program(
+        entry: member.Function(0),
+        prefix: [],
+        enter_prefix: false,
+        text_align: 16,
+        code_fixups: [],
+        imports: clone(imports),
+        data: [],
+        data_align: 8,
+        data_relocs: clone(relocs),
+        relro_growth: 0,
+        unwind: [],
+        named_data: [],
+        notes: [],
+    )
+}
+
+// What the loader of glibc 2.28 does with these tables: load each needed library, find every
+// required version in a loaded one, and bind each relocation's symbol.
+fn sl_load(t: LinkTables) -> (List[String], List[String]) {
+    let raw = view t.raw
+    let sections = view t.shell.sections
+    let symbols = sections[1]
+    let versions = sections[2]
+    let needs = sections[3]
+    let mut libraries: List[String] = []
+    let mut count = 0u64
+    let mut rows = 0u64
+    let mut at = sections[6].offset
+    while list.word_le::[u64](raw, at) != 0 {
+        let value: u64 = list.word_le(raw, at + 8)
+        match list.word_le::[u64](raw, at) {
+            1 => list.push(mut libraries, sl_text(raw, value)),
+            8 => {
+                rows = value / 24
+            },
+            _ => {
+                count = value
+            },
+        }
+        at += 16
+    }
+    let mut indices: List[u16] = []
+    at = needs.offset
+    for i in 0u64 .. count {
+        assert(list.contains(libraries, sl_text(raw, sl_u32(raw, at + 4))))
+        list.push(mut indices, list.word_le(raw, at + 16 + 6))
+        assert((sl_u32(raw, at + 12) == 0) == (i + 1 == count))
+        at += sl_u32(raw, at + 12)
+    }
+    let mut bound: List[String] = []
+    for i in 0u64 .. rows {
+        let symbol = sl_u32(raw, sections[5].offset + 24 * i + 12)
+        if symbol == 0 {
+            continue
+        }
+        assert(symbol < symbols.size / 24 && symbol < versions.size / 2)
+        assert(list.contains(indices, list.word_le(raw, versions.offset + 2 * symbol)))
+        list.push(mut bound, sl_text(raw, sl_u32(raw, symbols.offset + 24 * symbol)))
+    }
+    (take libraries, take bound)
+}
+
+@test
+fn a_final_link_needs_libdl_only_for_the_exports_that_reach_it() -> Result[(), ()] {
+    let whole = sl_tables("hirsel_core_open\0hirsel_core_other")?
+    let relocs: List[
+        standalone.DataReloc,
+    ] = [standalone.RelExport(site: 0, name: "hirsel_core_open", addend: 0)]
+    for program in [
+        sl_program(["hirsel_core_write", "hirsel_core_other"], []),
+        sl_program([], relocs),
+    ] {
+        let Ok(None) = standalone.without_loader(whole.raw, whole.shell, program) else {
+            return Error(())
+        }
+    }
+    let all: List[String] = ["pthread_create", "write", "dlopen", "dlsym"]
+    assert(sl_load(whole) == (["libpthread.so.0", "libc.so.6", "libdl.so.2"], all))
+
+    let plain = sl_program(["hirsel_core_write", "hirsel_core_ope"], [])
+    let Ok(
+        Some((take raw, take shell)),
+    ) = standalone.without_loader(whole.raw, whole.shell, plain) else {
+        return Error(())
+    }
+    let kept = sl_load(LinkTables(raw: take raw, shell: take shell))
+    assert(kept == (["libpthread.so.0", "libc.so.6"], ["pthread_create", "write"]))
+    Ok(())
+}

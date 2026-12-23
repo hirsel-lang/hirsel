@@ -1,0 +1,139 @@
+// A shell lists the exports that need glibc 2.28's libdl.so.2, and that library ends each of its
+// dynamic tables. An image that imports none of those exports is placed from the shell without them.
+const LOADER_NAMES: String = ".hirsel_loader_names"
+
+const DT_VERNEEDNUM: u64 = 0x6FFFFFFF
+
+fn needs_loader(shell_bytes: Bytes, names: SectionHeader, prog: Program) -> bool {
+    let mut at = names.offset
+    let end = names.offset + names.size
+    while at < end {
+        let mut stop = at
+        while stop < end && shell_bytes[stop] != 0 {
+            stop += 1
+        }
+        let name = ir.slice_list(shell_bytes, at, stop)
+        for import in prog.imports {
+            if name == string.as_bytes(import) {
+                return true
+            }
+        }
+        for reloc in prog.data_relocs {
+            if let RelExport(name: target, ..) = view reloc {
+                if name == string.as_bytes(target) {
+                    return true
+                }
+            }
+        }
+        at = stop + 1
+    }
+    false
+}
+
+// The entry before DT_NULL, and where the value of `tag` is.
+fn last_needed(raw: Bytes, table: SectionHeader, tag: u64) -> Result[(u64, u64), Fault] {
+    let mut found: Option[u64] = None
+    for i in 0u64 .. table.size / 16 {
+        let at = table.offset + 16 * i
+        let own = u64_le(raw, at)
+        if own == tag {
+            found = Some(at + 8)
+        } else if own == DT_NULL {
+            if let Some(value) = found {
+                if i > 0 && u64_le(raw, at - 16) == DT_NEEDED {
+                    return Ok((at - 16, value))
+                }
+            }
+            break
+        }
+    }
+    Error(ShellSection(what: ".dynamic"))
+}
+
+// The last library's requirement, the link field that leads to it and its lowest version index.
+fn last_requirement(raw: Bytes, table: SectionHeader) -> Result[(u64, u64, u16), Fault] {
+    let refused = ShellSection(what: ".gnu.version_r")
+    let total = list.len(raw)
+    let mut link = 0u64
+    let mut at = table.offset
+    for _ in 1u32 .. table.info {
+        let _ = check_range(total, at, 16, refused)?
+        link = at + 12
+        at += int.widen(u32_le(raw, link))
+    }
+    let _ = check_range(total, at, 16, refused)?
+    if link == 0 || u32_le(raw, at + 12) != 0 {
+        return Error(refused)
+    }
+    let mut row = at + int.widen(u32_le(raw, at + 8))
+    let mut lowest = 0xFFFFu16
+    for _ in 0u16 .. u16_le(raw, at + 2) {
+        let _ = check_range(total, row, 16, refused)?
+        let version = u16_le(raw, row + 6)
+        if version < lowest {
+            lowest = version
+        }
+        row += int.widen(u32_le(raw, row + 12))
+    }
+    Ok((at, link, lowest))
+}
+
+// The shell that `prog` is placed from when it is not the whole of `shell`.
+pub fn without_loader(
+    shell_bytes: Bytes,
+    shell: Shell,
+    prog: Program,
+) -> Result[Option[(Bytes, Shell)], Fault] {
+    let mut listed: Option[u64] = None
+    for i in 0u64 .. list.len(shell.section_names) {
+        if bytes_eq_str(shell.section_names[i], LOADER_NAMES) {
+            listed = Some(i)
+        }
+    }
+    let Some(names) = listed else {
+        return Ok(None)
+    }
+    if needs_loader(shell_bytes, shell.sections[names], prog) {
+        return Ok(None)
+    }
+    let table = find_unique_section(shell.section_names, ".dynamic")?
+    let symbols = find_unique_section(shell.section_names, ".dynsym")?
+    let versions = find_unique_section(shell.section_names, ".gnu.version")?
+    let needs = find_unique_section(shell.section_names, ".gnu.version_r")?
+    let hash = find_unique_section(shell.section_names, ".gnu.hash")?
+    let mut raw = ir.dup(shell_bytes)
+    let mut out = clone(shell)
+
+    let (needed_at, count_at) = last_needed(raw, shell.sections[table], DT_VERNEEDNUM)?
+    let (need_at, link_at, lowest) = last_requirement(raw, shell.sections[needs])?
+    let index = shell.sections[versions]
+    let old = index.size / 2
+    let mut kept = old
+    while kept > 0 && u16_le(raw, index.offset + 2 * (kept - 1)) >= lowest {
+        kept -= 1
+    }
+    let rela = shell.sections[shell.rela_index]
+    let mut rows = rela.size / RELA_SIZE
+    while rows > 0
+        && int.widen::[u32, u64](u32_le(raw, rela.offset + RELA_SIZE * (rows - 1) + 12)) >= kept {
+        rows -= 1
+    }
+    for i in 0u64 .. rows {
+        if int.widen::[u32, u64](u32_le(raw, rela.offset + RELA_SIZE * i + 12)) >= kept {
+            return Error(ShellSection(what: ".rela.dyn"))
+        }
+    }
+
+    set_u64_le(mut raw, needed_at, DT_NULL)
+    set_u64_le(mut raw, needed_at + 8, 0)
+    set_u64_le(mut raw, count_at, u64_le(raw, count_at) - 1)
+    set_u32_le(mut raw, link_at, 0)
+    set_u32_le(mut raw, shell.sections[hash].offset + 4, int.narrow(kept))
+    set_u64_le(mut raw, shell.rela_size_at, rows * RELA_SIZE)
+    out.sections[symbols].size = kept * SYM_SIZE
+    out.sections[versions].size = kept * 2
+    out.sections[needs].size = need_at - out.sections[needs].offset
+    out.sections[needs].info -= 1
+    out.sections[shell.rela_index].size = rows * RELA_SIZE
+    Ok(Some((take raw, take out)))
+}
