@@ -1813,7 +1813,7 @@ fn runner_archive() -> Bytes {
     ) in [
         (
             "launch.hirsel",
-            "pub fn launch_factory[G: send, H: shareable + inert + send, F](clock: Clock, place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]], schema: StaticFn[fn() -> H], configure: StaticFn[fn() -> u64], factory: StaticFn[F]) -> Option[StaticFn[F]] {\n    Some(factory)\n}\n",
+            "pub fn launch_factory[G: send, H: shareable + inert + send, F](clock: Clock, place: StaticFn[fn(mut Registry[G, H]) -> Result[(), RegisterError]], schema: StaticFn[fn() -> H], configure: StaticFn[fn() -> FrozenBytes], factory: StaticFn[F]) -> Option[StaticFn[F]] {\n    Some(factory)\n}\nfn bound_startup() -> FrozenBytes { fail(\"unbound\") }\npub fn store_place() -> FrozenBytes { bound_startup() }\npub fn serve_checked() -> FrozenBytes { bound_startup() }\npub fn unlisted() -> FrozenBytes { bound_startup() }\npub fn no_service() -> FrozenBytes { b\"\" }\n",
         ),
         (
             "template.hirsel",
@@ -1829,7 +1829,7 @@ fn runner_archive() -> Bytes {
     take out
 }
 
-fn serve_capture(factory: String) -> Bytes {
+fn serve_capture(factory: String, startup: String, store: String) -> Bytes {
     let archive = runner_archive()
     let tag = b"hirsel.library-root.v1"
     let mut rooted: Bytes = []
@@ -1860,13 +1860,26 @@ fn serve_capture(factory: String) -> Bytes {
     )
     recipe_file(
         mut cap,
-        "app/main.hirsel", "fn place(mut r: runner.Registry[u64, u64]) -> Result[(), runner.RegisterError] {\n    r.slot = Some(1)\n    Ok(())\n}\nfn schema() -> u64 { 2 }\nfn configure() -> u64 { 3 }\n\(factory)\npub fn main(clock: Clock) -> Result[(), Exit] waits {\n    let Some(_) = runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(configure), code.describe(serve)) else { return Ok(()) }\n    Ok(())\n}\n",
+        "app/main.hirsel", "fn place(mut r: runner.Registry[u64, u64]) -> Result[(), runner.RegisterError] {\n    r.slot = Some(1)\n    Ok(())\n}\nfn schema() -> u64 { 2 }\nfn configure() -> FrozenBytes { b\"configured\" }\nfn other() -> FrozenBytes { b\"other\" }\n\(factory)\npub fn main(clock: Clock) -> Result[(), Exit] waits {\n    let Some(_) = runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(\(startup)), code.describe(serve)) else { return Ok(()) }\n    \(store)\n    Ok(())\n}\n",
     )
     take cap
 }
 
 fn serve_plan(factory: String) -> hcompiler.release.Prepared {
-    match hcompiler.release.prepare(serve_capture(factory), "app", b"", recipe_options()) {
+    checked_serve_plan(factory, "configure", "let _ = runner.store_place()")
+}
+
+fn checked_serve_plan(
+    factory: String,
+    startup: String,
+    store: String,
+) -> hcompiler.release.Prepared {
+    match hcompiler.release.prepare(
+        serve_capture(factory, startup, store),
+        "app",
+        b"",
+        recipe_options(),
+    ) {
         Ok(take plan) => take plan,
         Error(take why) => fail(take why),
     }
@@ -1874,8 +1887,8 @@ fn serve_plan(factory: String) -> hcompiler.release.Prepared {
 
 @test
 fn a_serve_root_publishes_the_place_admission_binds() waits {
-    let plan = serve_plan(
-        "fn serve(clock: Clock, entry: places.ServingEntry) -> Result[(), Exit] waits { Ok(()) }",
+    let mut plan = serve_plan(
+        "fn serve(clock: Clock, entry: places.ServingEntry) -> Result[(), Exit] waits { let _ = runner.serve_checked()\n    Ok(()) }",
     )
     let groups = match hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry) {
         Ok(take groups) => take groups,
@@ -1917,6 +1930,68 @@ fn a_serve_root_publishes_the_place_admission_binds() waits {
     let names = ["place", "schema", "serve", "place%24pack_place_bind"]
     for i in 0u64 .. 4 {
         assert(links[i].identity.definition == "local%2Fapp@1/main/\(names[i])")
+    }
+    let mut other: Option[u32] = None
+    for i in 0u64 .. list.len(plan.m.functions) {
+        if hcompiler.check.def_path(plan.m, i) == "local/app@1/main/other" {
+            other = Some(int.narrow(i))
+        }
+    }
+    let startup = option.unwrap(plan.c.startup_target)
+    let mut altered = 0u64
+    for i in 0u64 .. list.len(plan.c.kind) {
+        if plan.c.kind[i] != hcompiler.check.FUNCTION || plan.c.target[i] != startup {
+            continue
+        }
+        plan.c.target[i] = option.unwrap(other)
+        let changed = result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry))
+        let forged = result
+            .unwrap(hcompiler.release.emit_recipe_from_normalized(plan, take changed, b""))
+        let mut spent = admission.publication.debit(limits, forged.root)
+        let wrong = result
+            .unwrap(admission.publication.decode_recipe_bundle(
+            hcompiler.release.closure(forged),
+            mut spent,
+        ))
+        let Error(
+            admission.publication.Binding(why),
+        ) = admission.publication.reached_serving(wrong, installed, mut spent) else {
+            fail("a Runner entry called another startup")
+        }
+        assert(why == "Runner startup differs from launch_factory")
+        altered += 1
+        plan.c.target[i] = startup
+    }
+    assert(altered == 2)
+    for (
+        startup,
+        store,
+        refusal,
+    ) in [
+        ("runner.no_service", "", ""),
+        ("configure", "", "missing Runner startup binding"),
+        ("configure", "let _ = runner.unlisted()", "unexpected Runner startup caller"),
+    ] {
+        let custom = checked_serve_plan(
+            "fn serve(clock: Clock, entry: places.ServingEntry) -> Result[(), Exit] waits { Ok(()) }",
+            startup,
+            store,
+        )
+        let normalized = result
+            .unwrap(hcompiler.closed.normalized_program(custom.m, custom.c, custom.entry))
+        let packed = result
+            .unwrap(hcompiler.release.emit_recipe_from_normalized(custom, take normalized, b""))
+        let mut budget = admission.publication.debit(limits, packed.root)
+        let bundle = result
+            .unwrap(admission.publication.decode_recipe_bundle(
+            hcompiler.release.closure(packed),
+            mut budget,
+        ))
+        match admission.publication.reached_serving(bundle, installed, mut budget) {
+            Ok(_) => assert(refusal == ""),
+            Error(admission.publication.Binding(why)) => assert(why == refusal),
+            Error(take why) => fail(admission.publication.publication_error(why)),
+        }
     }
     // Every other link names a real member, but not the one its position binds.
     for i in 0u64 .. 4 {

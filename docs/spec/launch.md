@@ -385,22 +385,29 @@ after `--` with `hirsel run`. The install runs `place` and `migrate`, validates
 both handle sets, commits the activation under the store lock, closes the store
 and exits. Start the executable again to serve.
 
-An install reads no serving argument. A Place package's `main` calls five-argument
-`runner.launch_factory(clock, place, schema, code.describe(startup), code.describe(serve))` and then
-either `runner.store_place` (with `configure` building the `runner.PlaceSetup` for store launches,
-whose `trigger_entries` list lets prepare scan pending rows while `wire` and `grants` are refused
-at check) or, for a hosted Place, `runner.store_hosted(base, args, code.describe(startup))` (which
-reads only selected Store facts from the frozen `StartupPlan` and never invokes `provide`). Its
-named factory builds `runner.InstalledBase` or `runner.HostedBase`, performs any waiting argument or
-slot preparation outside `provide`, and serves through `runner.serve_installed` or
-`runner.serve_checked` with the same `code.describe(startup)` descriptor and a named non-waits
+A Place names its startup function once in its entry, with
+`runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(startup), code.describe(serve))`.
+The compiler binds the Runner Store and serving entries to that same named
+`fn() -> FrozenBytes`. PACK-17 refuses a program that reaches this binding
+without exactly one direct launch, a launch that forwards an unnamed descriptor,
+a reference to the private binding as a function value, or a test image with
+conflicting startup functions. A packed Place must call the startup member named
+by its launch in every Runner entry that uses it.
+
+`runner.store_place(process, errors, tasks, args, configure)` obtains an
+`InstalledBase` from `configure`. A hosted Place calls `runner.store_hosted(base, args)`
+with a `HostedBase`. Install, prepare and Store operations use the selected plan's
+limits and trigger entries without invoking the serving factory or `provide`.
+They require no serving arguments. Any other launch of that `main` is refused
+`Missing("serving startup")`.
+
+The named factory builds its base, acquires serving inputs and calls
+`runner.serve_installed` or `runner.serve_checked` with a named non-waiting
 `provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H, S, A], Exit]`.
-Nothing checks today that these calls name the same startup descriptor. A
-launch that only works on the store runs `configure` or `store_hosted` and never the factory: a
-standalone, hosted or predecessor install, a store operation (launch word 20) or a prepare. Any
-other launch of that `main` is refused `Missing("serving startup")`. A place whose factory requires
-`--listen ADDR` therefore installs with `./place --hirsel-install`, and its host serves it
-through the factory.
+Each launch selects its own arm of the same plan. Different arguments can make
+`HasArg` or `FirstValue` choose a different arm at install, prepare or serve time.
+A Place whose factory requires `--listen ADDR` therefore installs with
+`./place --hirsel-install`, and its host serves it through the factory.
 
 An install exits 0 whatever host the store belongs to: it skips the current-identity guard
 and writes its own release identity. That is right for a standalone place, and for a store a
@@ -414,10 +421,10 @@ code's) with the record's allowance first and the install last, for example
 ./place --hirsel-n-place=1048576 --hirsel-install
 ```
 
-The install then registers and writes its `Describe` at that allowance, not at `PlaceSetup.n_place`.
+The install then registers and writes its `Describe` at that allowance, overriding the selected plan’s `n_place`.
 Written in another order (`./place --hirsel-install --hirsel-n-place=1048576`), the first
 argument ends the private prefix, so the allowance is a user `Arg` that `launch_selection`
-skips: the install runs at `PlaceSetup.n_place`, it exits 0, and its identity matches no
+skips. The install uses the selected plan’s `n_place`, exits 0, and matches no
 record when the two allowances differ.
 The group's `Status.failing[].last` names those candidates with their identity digests and
 allowances when the host finds no match, and keeps that cause ahead of each retry's own refusal or exit status

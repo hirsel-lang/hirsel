@@ -41,28 +41,28 @@ across reconnects needs a binding that names the Caller.
 A Place starts one of three ways (launch.md "Three Place starts"). A host runs a Place
 package's row in a pool or in its own process; a Program starts a Place itself.
 
-A **Place package** names its startup descriptor and factory. Its `main` answers describe through
-`runner.launch_factory(clock, place, schema, code.describe(startup), code.describe(serve))`, where
-`startup() -> FrozenBytes` returns `runner.freeze_startup(...)` over a checked `StartupPlan`
-(`NoService`, `Fixed(Closed)`, `FirstValue(flag, value, yes, no)` or `HasArg(flag, yes, no)`), or
-passes `code.describe(runner.no_service)` for a fixture factory that never serves.
-- An **installed Place** calls `runner.store_place(process, errors, tasks, configure)` in `main`,
-  where `configure` builds the `PlaceSetup` for store-only launches (`--hirsel-install`, store dry
-  run, verify/repair, or prepare; its `trigger_entries` list lets prepare classify pending rows,
-  and the checker refuses `wire`, `triggers` and `grants` in `PlaceSetup`). Any non-store launch of
-  `main` is refused `Missing("serving startup")`. Its host serves it through the named factory
-  `serve`, whose last parameter is `entry: places.ServingEntry` after all of `main`'s ordinary
-  parameters. The factory calls `runner.serve_main(process, errors, tasks, start)`, where `start`
-  builds `runner.InstalledBase[G, H]` (the base fields of `PlaceConfig` without `n_place`,
-  `max_sessions`, `publisher_bytes`, `wire`, `grants`, `triggers`, `http` or `members`) and calls
-  `runner.serve_installed(entry, args, base, code.describe(startup), code.describe(provide),
-  inputs, stop, runner.status_root(), errors)` (or `runner.serve_installed_reattaching_front` for a
-  reattaching Front reader).
-- A **hosted Place** builds `runner.HostedBase[G, H]` (the base fields for a hosted Place without
-  the three limits or the five serving groups), calls `runner.store_hosted(base, args,
-  code.describe(startup))` in `main` for store-only launches, and serves in its factory with
-  `runner.serve_checked(entry, args, base, code.describe(startup), code.describe(provide), inputs,
-  telemetry)`.
+A **Place package** names its startup descriptor once in
+`runner.launch_factory(clock, code.describe(place), code.describe(schema), code.describe(startup), code.describe(serve))`.
+The named `startup() -> FrozenBytes` returns `runner.freeze_startup(...)` over a
+`StartupPlan`. A fixture factory that never serves can name `runner.no_service`.
+For a serving Place, use `Fixed(Closed)`, `FirstValue(flag, value, yes, no)` or
+`HasArg(flag, yes, no)`. Each launch selects an arm with its own arguments.
+Different arguments can select different arms of `FirstValue` and `HasArg`.
+Install, prepare and Store operations use the selected trigger entries and limits
+without calling `provide` or requiring serving arguments.
+
+- An **installed Place** calls `runner.store_place(process, errors, tasks, args, configure)`.
+  The scoped `configure` callback returns `Result[runner.InstalledBase[G, H], runner.MainError]`
+  and may wait. A non-Store launch of `main` is refused `Missing("serving startup")`.
+  The serving factory takes all of `main`'s ordinary parameters followed by
+  `entry: places.ServingEntry`. It calls `runner.serve_main(process, errors, tasks, start)`.
+  The `start` callback builds an `InstalledBase` and calls
+  `runner.serve_installed(entry, args, base, code.describe(provide), inputs, stop,
+  result.unwrap(runner.status_root()), errors)` or `runner.serve_installed_reattaching_front`
+  for a replacement Front.
+- A **hosted Place** builds `runner.HostedBase[G, H]`, calls `runner.store_hosted(base, args)`
+  in `main` and serves in its factory with
+  `runner.serve_checked(entry, args, base, code.describe(provide), inputs, telemetry)`.
 - In both forms, `provide(plan: runner.Closed, take inputs: P) -> Result[runner.StartupLive[G, H,
   S, A], Exit]` is non-waits and constructs only the live serving values (`wire`, `http`, trigger
   `author`, `members`, and `LiveMint` entries for `attempt`, `bind`, `claim`, `call`) matching the
@@ -79,8 +79,8 @@ its own serving arguments, so it gets no host check.
 The first [process stop](process.md) closes the channel and starts a graceful drain.
 Describe mode runs `place` before either callback or the stop task starts.
 
-**Restart and upgrade.** In `configure`, pass `runner.launch_selection(args)` as
-`PlaceSetup.selection`. A launch without options selects `Reopen`: the first start
+**Restart and upgrade.** Use `runner.launch_selection(args)` for the base’s
+`selection` field. A launch without options selects `Reopen`: the first start
 on an empty store runs genesis, and every later start of the same executable reopens
 the store at its current activation. A store is bound to the image that activated
 it, so another executable, the same source rebuilt in another mode included, is

@@ -60,4 +60,10 @@ Use a Runner trigger for each job. For a reminder, use `triggers.write` to recor
 
 ## Run the Place on a host
 
+The starter names `startup` once in `runner.launch_factory`. Install and prepare
+use the plan's trigger entries and member limits without opening the serving
+inputs. The serving factory supplies live values through `provide`. Keep arguments
+that control `HasArg` and `FirstValue` consistent across launches if they should
+select the same arm.
+
 Deploy the same application to a host with `hirsel deploy`. Fleet adds placement and movement across enrolled hosts. Generate new client bindings when you build a release. See [Deploy a Place](DEPLOY.md) and [Fleet](spec/fleet.md).
