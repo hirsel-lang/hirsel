@@ -268,6 +268,110 @@ fn unlink_request(head: u64, row: u64) noalloc {
     dlist_unlink(head, row, rt.offset_of(RequestRow, prev))
 }
 
+// Take back the rows a sealed port owns: notices and withdrawn calls that no
+// server will read. The registry lock is held.
+@private_kernel
+fn purge_sealed(ctx: u64, p: u64) noalloc {
+    let cell = rt.borrow_mut(Cell, p)
+    let mut at = cell.pending
+    while at != 0 {
+        let row = rt.borrow(RequestRow, at)
+        let next = row.next
+        if row.reply == 0 {
+            if row.dst != 0 {
+                if cell.kind == 6 {
+                    let state = rt.load64(row.dst + 24)
+                    hirsel_core_free(state, rt.load64(state - 16))
+                } else {
+                    cell.length = cell.length - bytes[DirHandle]
+                }
+                rt.zero(row.dst, bytes[DirHandle])
+            }
+            unlink_request(p + rt.offset_of(Cell, pending), at)
+            hirsel_core_free(at, 0)
+        }
+        at = next
+    }
+    let mut link = p + rt.offset_of(Cell, held)
+    while rt.load64(link) != 0 {
+        at = rt.load64(link)
+        if rt.borrow(RequestRow, at).reply == 0 {
+            hirsel_core_index_unlink(hirsel_core_call_index(ctx), link)
+            hirsel_core_free(at, 0)
+        } else {
+            link = at
+        }
+    }
+}
+
+// Return a sealed port's room to its payer once no caller, staged byte or
+// owned handle can reach it. Every path that removes one of these calls here
+// after unlocking. The header and its 32 bytes stay until the limit ends,
+// since a copied capability can still name them. So do opened Dir ids, which
+// are plain too. A withdrawn port's whole charge belongs to withdraw_scope.
+@private_kernel
+pub fn hirsel_core_port_reclaim(ctx: u64, p: u64) noalloc {
+    let state = p + rt.offset_of(Cell, closed)
+    if rt.atomic_load64(state, Acquire) == 1 {
+        let cell = rt.borrow_mut(Cell, p)
+        let mutex = rt.load64(ctx + 344) + 352
+        let mut slots = 0
+        let mut payer = 0
+        let mut room = 0
+        lock(mutex)
+        if rt.atomic_load64(state, Acquire) == 1 {
+            purge_sealed(ctx, p)
+            let mut kept = 0
+            let mut i = 0
+            if cell.kind == 5 {
+                while i < cell.b {
+                    let h = rt.borrow(DirHandle, cell.slots + i)
+                    if h.peer != 0 && h.kind == 7 {
+                        kept = kept + bytes[DirHandle]
+                    }
+                    i = i + bytes[DirHandle]
+                }
+            } else if cell.kind == 6 {
+                while cell.length >= 32 && rt.load64(cell.slots + cell.length - 32) == 0 {
+                    cell.length = cell.length - 32
+                }
+            }
+            if cell.pending == 0
+                && cell.held == 0
+                && cell.boot == 0
+                && cell.length == kept
+                && cell.a != kept {
+                slots = cell.slots
+                cell.slots = 0
+                if kept != 0 {
+                    cell.slots = block(ctx, 0, kept, 8, 0)
+                    let mut to = cell.slots
+                    i = 0
+                    while i < cell.b {
+                        if rt.borrow(DirHandle, slots + i).peer != 0 {
+                            rt.copy(to, slots + i, bytes[DirHandle])
+                            to = to + bytes[DirHandle]
+                        }
+                        i = i + bytes[DirHandle]
+                    }
+                }
+                if cell.kind == 5 || cell.kind == 7 {
+                    cell.b = kept
+                }
+                room = cell.a - kept
+                cell.a = kept
+                payer = rt.load64(p - 8)
+                rt.store64(p - 16, rt.load64(p - 16) - room)
+            }
+        }
+        unlock(mutex)
+        if slots != 0 {
+            discard(slots)
+        }
+        hirsel_core_refund(payer, room)
+    }
+}
+
 // The issuing fiber owns the request and all borrowed data. Detach it
 // from either list before resuming the caller on cancellation or close.
 @private_kernel
@@ -563,6 +667,7 @@ fn serve_request(
                 test_port_answer(ctx, p, at, status)
             }
             unlock(rt.load64(ctx + 344) + 352)
+            hirsel_core_port_reclaim(ctx, p)
         }
     }
     status

@@ -56,8 +56,8 @@ pub fn trigger(mut t: StopTrigger)
 `advance_to`, `set_wall`, `idle` and `idle_armed` are in module `clock`, and `trigger` in module `process`.
 - **Served ports.** `provide.dir`, `net`, `stdout` and `stderr` admit the port's room of `n`
   bytes, with a cell's 32, from the current limit and raise `Capacity` when it is refused;
-  the room is held until that limit ends, when the port is withdrawn (Cell lifetime,
-  below). Each operation on the capability waits after issue as a `Call`
+  the room is held until the port is sealed and nothing can still use it (Sealing, below),
+  or until that limit ends, when the port is withdrawn (Cell lifetime, below). Each operation on the capability waits after issue as a `Call`
   queued on the port, in the order the operations were issued. `provide.next` returns the
   first queued call, and `provide.dir_op`, `net_op` and `stream_op` read its `Op`, which holds
   only scalars: a path, name or data field is its byte length, which `provide.payload(c,
@@ -76,7 +76,7 @@ pub fn trigger(mut t: StopTrigger)
   handle of another provider or another port given to an operation is refused before it
   reaches the server (`Denied`). A port's ids are one space, since `Released(id)` names no
   kind. Each issued id holds 32 bytes of the port's room until the server receives its
-  `Released`; a `Dir` id, plain like the capability, holds them until the run ends. A
+  `Released`; a `Dir` id, plain like the capability, holds them until the limit ends. A
   `DirOp` is answered by `Failed` or by its own variants: `File` for `Open` and `Mkstemp`;
   `Dir` for `OpenDir` and `Mkdtemp`; `Stat` for `Stat` and `StatFile`; `Entries` for
   `Entries`; `Count` for `Read`, `ReadAt` and `NextEntries`; `Done` or `WriteFailed` for
@@ -107,6 +107,11 @@ pub fn trigger(mut t: StopTrigger)
   `UdpSocket` ids at the seal and later ones at their drop, since no server will take their
   `Released` ([NET-16](net.md#net-16-udp-sockets-and-batches)). `provide.next` returns `None` only at
   quiescence ([FAIL-15](failure.md#fail-15-run-stops)).
+  A sealed port's room returns to the limit that paid for it, once, when the last waiting
+  caller has left and the last `File`, `Entries`, socket, listener, process or pipe the port
+  issued is dropped. Dropping the capability is not needed, since it is plain and a copy may
+  remain. The cell's 32 bytes, and 32 for each `Dir` id issued, stay charged until the limit
+  ends.
 - **Terminal.** `provide.stdout` and `provide.stderr` take the stream's terminal
   explicitly: `None` is not a terminal, and `Some(size)` is a terminal of that size. For the
   stream's whole life `stdout.is_terminal` and `stderr.is_terminal` on the result return
@@ -151,7 +156,7 @@ pub fn trigger(mut t: StopTrigger)
   current at its construction and withdrawn when that limit ends: its bound scope exits,
   its finalizer returns or its task finishes, by a fault too
   ([MEM-24](budgets.md#mem-24-logical-charges)).
-  Its charge is refunded then, not handed over. Its capability is plain, so a copy can
+  The charge it still holds is refunded then, not handed over. Its capability is plain, so a copy can
   outlive the limit; every operation through such a copy, a `ClockHand`'s and a
   `StopTrigger`'s included, fails at issue with `Bounds`, as an exhausted
   `provide.random_tape` does. A wait parked on the cell when it is withdrawn is readied

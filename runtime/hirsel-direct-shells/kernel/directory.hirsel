@@ -1,19 +1,24 @@
 // A sealed port answers Closed, as an unknown handle does. A withdrawn one is
-// still found, so that its operations fail with Bounds.
+// still found, so that its operations fail with Bounds. A drop also finds the
+// handle of a sealed port. An opened Dir's row can move once unlocked, so its
+// reader uses the copy in `out`.
+struct FoundDir { port: u64, handle: DirHandle }
+
 @private_kernel
-fn dir_slot(ctx: u64, key: u64, owner: u64) -> u64 noalloc {
+fn dir_slot(ctx: u64, key: u64, out: u64, sealed: bool) -> u64 noalloc {
     let root = rt.load64(ctx + 344)
     lock(root + 352)
     let mut p = rt.load64(root + 336)
     let mut found = 0
     while p != 0 && found == 0 {
         let cell = rt.borrow(Cell, p)
-        if cell.family == 0x636f7265 && cell.kind == 5 && cell.closed != 1 {
+        if cell.family == 0x636f7265 && cell.kind == 5 && (sealed || cell.closed != 1) {
             let mut i = 0
             while i < cell.b && found == 0 {
                 let slot = cell.slots + i
                 if rt.load64(slot) == key {
-                    rt.store64(owner, p)
+                    rt.store64(out, p)
+                    rt.copy(out + rt.offset_of(FoundDir, handle), slot, bytes[DirHandle])
                     found = slot
                 }
                 i = i + bytes[DirHandle]
@@ -36,24 +41,50 @@ fn append_request(ctx: u64, p: u64, at: u64) noalloc {
         hirsel_core_call_wake(row.waiter, 0)
     }
     unlock(mutex)
+    hirsel_core_port_reclaim(ctx, p)
 }
 
 // A drop cannot wait for the server. Keep the peer id reserved until next
 // takes the notice, in the same FIFO as ordinary calls.
 @private_kernel
 fn release_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
-    let handle = rt.borrow_mut(DirHandle, slot)
-    handle.key = 0
-    let at = block(ctx, 0, bytes[RequestRow], 8, 0)
-    rt.zero(at, bytes[RequestRow])
-    let row = rt.borrow_mut(RequestRow, at)
-    rt.store64(at + 16, 20)
-    rt.store64(at + 24, handle.peer)
-    row.dst = slot
-    if rt.load64(ctx + 472) != 0 {
-        test_port_issue(ctx, port, at, 0, 0)
+    if rt.atomic_load64(port + rt.offset_of(Cell, closed), Acquire) == 1 {
+        retire_dir_slot(ctx, port, slot)
+    } else {
+        let handle = rt.borrow_mut(DirHandle, slot)
+        handle.key = 0
+        let at = block(ctx, 0, bytes[RequestRow], 8, 0)
+        rt.zero(at, bytes[RequestRow])
+        let row = rt.borrow_mut(RequestRow, at)
+        rt.store64(at + 16, 20)
+        rt.store64(at + 24, handle.peer)
+        row.dst = slot
+        if rt.load64(ctx + 472) != 0 {
+            test_port_issue(ctx, port, at, 0, 0)
+        }
+        append_request(ctx, port, at)
     }
-    append_request(ctx, port, at)
+}
+
+@private_kernel
+fn retire_dir_slot(ctx: u64, port: u64, slot: u64) noalloc {
+    let cell = rt.borrow_mut(Cell, port)
+    let mutex = rt.load64(ctx + 344) + 352
+    lock(mutex)
+    rt.zero(slot, bytes[DirHandle])
+    cell.length = cell.length - bytes[DirHandle]
+    unlock(mutex)
+    hirsel_core_port_reclaim(ctx, port)
+}
+
+// Ends an owned File or Entries. A withdrawn port has no server to tell.
+@private_kernel
+fn drop_dir_handle(ctx: u64, key: u64) noalloc {
+    let found = rt.stack_alloc(bytes[FoundDir], 8)
+    let slot = dir_slot(ctx, key, found, true)
+    if slot != 0 && !port_withdrawn(rt.load64(found)) {
+        release_dir_slot(ctx, rt.load64(found), slot)
+    }
 }
 
 struct DirTarget { port: u64, key: u64, peer: u64, rights: u64 }
@@ -83,12 +114,11 @@ fn dir_target(ctx: u64, id: u64) -> DirTarget noalloc {
             rights = cell.dir_rights
         }
     } else if key >> 63 != 0 {
-        let owner = rt.stack_alloc(8, 8)
-        let slot = dir_slot(ctx, key, owner)
-        if slot != 0 {
-            let h = rt.borrow(DirHandle, slot)
+        let found = rt.stack_alloc(bytes[FoundDir], 8)
+        if dir_slot(ctx, key, found, false) != 0 {
+            let h = rt.borrow(DirHandle, found + rt.offset_of(FoundDir, handle))
             if h.kind == 7 {
-                port = rt.load64(owner)
+                port = rt.load64(found)
                 peer = h.peer
                 rights = h.rights
             }
@@ -164,11 +194,13 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
     let op = rt.load64(words)
     let mut status = if op == 28 { dir_denied(reply) } else { 2u8 }
     if key >> 63 != 0 {
-        let owner = rt.stack_alloc(8, 8)
-        let slot = dir_slot(ctx, key, owner)
-        if slot != 0 {
+        let found = rt.stack_alloc(bytes[FoundDir], 8)
+        let slot = dir_slot(ctx, key, found, false)
+        if slot == 0 {
+            if op == 18 { drop_dir_handle(ctx, key) }
+        } else {
             let handle = rt.borrow_mut(DirHandle, slot)
-            let port = rt.load64(owner)
+            let port = rt.load64(found)
             if port_withdrawn(port) {
                 // No server is left to take the close.
                 if op == 18 {
@@ -200,11 +232,7 @@ fn serve_file(ctx: u64, key: u64, words: u64, fields: u64, reply: u64, site: u64
                         if rt.load64(reply + 40) == 0 {
                             release_dir_slot(ctx, port, slot)
                         } else {
-                            let cell = rt.borrow_mut(Cell, port)
-                            lock(rt.load64(ctx + 344) + 352)
-                            rt.zero(slot, bytes[DirHandle])
-                            cell.length = cell.length - bytes[DirHandle]
-                            unlock(rt.load64(ctx + 344) + 352)
+                            retire_dir_slot(ctx, port, slot)
                         }
                     }
                 }

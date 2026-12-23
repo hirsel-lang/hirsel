@@ -490,7 +490,9 @@ static void port_limits(Context *ctx) {
         hirsel_core_causes_drop(causes);
         assert(!hirsel_core_port_next(ctx, live.written, 0).status);
         hirsel_core_hostfile_drop(ctx, live.written);
-        assert(!hirsel_core_frame_admit(ctx, 1, false).pointer);
+        assert(!hirsel_core_frame_admit(ctx, room + 1, false).pointer);
+        assert(hirsel_core_frame_admit(ctx, room, false).pointer);
+        hirsel_core_frame_refund(ctx, room);
         hirsel_core_limit_exit(ctx);
         assert(hirsel_core_frame_admit(ctx, 300000, false).pointer);
         hirsel_core_frame_refund(ctx, 300000);

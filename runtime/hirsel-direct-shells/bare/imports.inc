@@ -53,6 +53,7 @@ struct RequestRow { next: u64, id: u64, words: Inline[u64,11], data: u64, length
 struct SharedTicket { next: u64, prev: u64, head: u64, member: u64, unit: u64, port: u64, call: u64 }
 extern fn hirsel_core_shared_take(ctx: u64, head: u64) -> u64 noalloc
 extern fn hirsel_core_shared_request(ctx: u64, port: u64, at: u64, withdraw: bool) -> bool noalloc
+extern fn hirsel_core_port_reclaim(ctx: u64, p: u64) noalloc
 struct Growth { first: u64, second: u64 }
 extern fn hirsel_core_grow_small_bytes(ctx: u64, buf: u64, capacity: u64, charge: u64, moved: u64, refund: u64) -> Growth noalloc
 
