@@ -236,7 +236,7 @@ export class TypedCall {
     }
 }
 /**
- * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; remintOnWelcome?: boolean; forbidden?: boolean }} Lane
+ * @typedef {{ readonly id: number; stream: string; record: StreamRecord; lease: Lease; call?: Waiter; binding?: Binding; abort?: AbortController; retry?: unknown; forbidden?: boolean }} Lane
  */
 /**
  * @typedef {{ lane: Lane; outcome: Outcome<Uint8Array>; advance: boolean; retire?: boolean; http?: HttpReply; deliveryVersion?: bigint }} Completion
@@ -758,6 +758,12 @@ export function settledRecord({ lane, advance, retire }) {
     return { ...(id && { id }), caller, minter, sent, next: advance && p !== maxU64 ? p + 1n : next,
         retired: retired || !!retire || (advance && p === maxU64) };
 }
+// Only the head's admission gives these. A lane call is compute or granted, which the session never
+// admits (RUNNER-SPEC §1.3 "Positions"), so a peer that sends one breaks the protocol.
+/**
+ * @type {ReadonlySet<string>}
+ */
+const headRefusals = new Set(['RequestMismatch', 'HistoryUnavailable', 'StreamFuture']);
 /**
  * @param {LeasedStreams} lanes
  * @param {ReadonlyMap<bigint, QueuedCall>} local
@@ -775,7 +781,7 @@ export function inspectOutcomes(lanes, local, done, replies) {
             const lane = owner(lanes, row);
             if (!lane)
                 continue;
-            if (row.outcome.tag === 'InDoubt')
+            if (row.outcome.tag === 'InDoubt' || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag)))
                 return;
             order.set(lane.call?.intent ?? (/**
              * @type {Pending}
@@ -817,7 +823,7 @@ export function collectAnswers(lanes, rows, deliveryVersion, seen, complete, val
             lane.call?.validate?.(outcome.value);
         if (!seen.has(lane) && (outcome.tag === 'Returned' || outcome.tag === 'Failed')) {
             seen.add(lane);
-            complete.push({ lane, outcome, deliveryVersion, advance: lane.binding?.kind === 'transact' });
+            complete.push({ lane, outcome, deliveryVersion, advance: false });
         }
     }
 }

@@ -574,10 +574,6 @@ export class Client extends Session {
                 await this.retire(lane, 'LocallyUnknown');
             else if (pending && lane.binding && this.absent.has(lane.binding.slot))
                 await this.completeCalls([{ lane, outcome: gone, advance: false, retire: true }]);
-            else if (lane.remintOnWelcome) {
-                lane.remintOnWelcome = false;
-                await this.remint(lane, this.keyed.at);
-            }
         }
         await this.pump();
         await this.subscribeAll();
@@ -1370,29 +1366,6 @@ export class Client extends Session {
     }
     /**
      * @param {Lane} lane
-     * @param {bigint} at
-     * @returns {Promise<void>}
-     */
-    async remint(lane, at) {
-        await this.installation(async (state) => {
-            const old = state.streams[lane.stream], pending = old.pending;
-            if (!pending?.untouched || pending.remintsLeft !== 1 || old.minter !== state.installation)
-                return;
-            const id = mintStream(at);
-            /**
-             * @type {StreamRecord}
-             */
-            const record = {
-                ...emptyStream(old.caller), id, minter: state.installation,
-                pending: { ...pending, p: 0n, inflight: false, remintsLeft: 0 },
-            };
-            await this.moveStream(lane, state, streamHex(id), record);
-            this.pendingLanes.replace(lane, record);
-            await this.run({ tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id });
-        });
-    }
-    /**
-     * @param {Lane} lane
      * @param {bigint} p
      * @param {HttpAttempt} attempt
      * @param {number} epoch
@@ -1550,40 +1523,13 @@ export class Client extends Session {
             const lane = owner(this.streams, row);
             if (!lane)
                 continue;
-            const pending = (/**
-             * @type {import("./persistence.js").Pending}
-             */
-            (lane.record.pending)), outcome = row.outcome;
+            const { outcome } = row;
             if (outcome.tag === 'Abandoned')
                 await this.retryPending(lane, false);
             else if (outcome.tag === 'Refused') {
                 const refusal = outcome.value;
-                const future = refusal.tag === 'StreamFuture';
-                if (refusal.tag === 'RequestMismatch')
-                    await this.fence('RequestMismatch', lane, this.phase.epoch, deliveryVersion);
-                else if (refusal.tag === 'HistoryUnavailable' || future) {
-                    if (!pending.untouched) {
-                        if (future)
-                            await this.retryPending(lane, true);
-                        else
-                            await this.retire(lane, 'LocallyUnknown');
-                    }
-                    else if (pending.remintsLeft === 1 && lane.record.minter === this.installationId) {
-                        if (future) {
-                            this.keyed.sample(refusal.value);
-                            await this.remint(lane, refusal.value);
-                        }
-                        else {
-                            lane.remintOnWelcome = true;
-                            await this.run({ tag: 'Transient', epoch: this.phase.epoch });
-                        }
-                    }
-                    else
-                        await this.completeCalls([{ lane, outcome, advance: false, retire: true, deliveryVersion }]);
-                }
-                else if (refusal.tag === 'Overloaded' || refusal.tag === 'Deadline' || refusal.tag === 'Budget') {
+                if (refusal.tag === 'Overloaded' || refusal.tag === 'Deadline' || refusal.tag === 'Budget')
                     await this.retryPending(lane, true);
-                }
                 else
                     await this.finishRefusal(lane, refusal, deliveryVersion);
             }
@@ -1657,10 +1603,9 @@ export class Client extends Session {
     /**
      * @param {'LocallyUnknown' | 'RequestMismatch'} outcome
      * @param {Lane} [lane]
-     * @param {bigint} [deliveryVersion]
      * @returns {Promise<void>}
      */
-    async fence(outcome, lane, epoch = this.phase.epoch, deliveryVersion) {
+    async fence(outcome, lane, epoch = this.phase.epoch) {
         await this.installation(async (state) => {
             if (!current(this.phase, { epoch }))
                 return;
@@ -1669,7 +1614,7 @@ export class Client extends Session {
                 await this.snapshots.clear();
             }
             if (lane?.record.pending && outcome === 'RequestMismatch') {
-                this.finish(lane, { tag: 'Refused', value: { tag: 'RequestMismatch' } }, deliveryVersion);
+                this.finish(lane, { tag: 'Refused', value: { tag: 'RequestMismatch' } });
                 const { pending, ...record } = lane.record;
                 this.pendingLanes.replace(lane, record);
             }

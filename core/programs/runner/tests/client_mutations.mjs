@@ -56,6 +56,12 @@ export const controls = {
   advance_on_mismatch: ['request_mismatch_fences', text => replace(text,
     '{ if (this.mismatch) return false; this.mismatch = send; } continue;',
     '{ through.set(claim, row.position); terminal.push({claim, item, outcome: result.value}); } continue;'), 'ordered'],
+  advance_on_compute: ['only_admitted_calls_take_a_position', text => replace(text,
+    'next: advance && p !== maxU64 ? p + 1n : next', 'next: p !== maxU64 ? p + 1n : next'), 'lanes'],
+  reuse_committed_position: ['only_admitted_calls_take_a_position', text => replace(text,
+    'next: advance && p !== maxU64 ? p + 1n : next', 'next'), 'lanes'],
+  accept_head_refusal: ['head_refusal_of_a_compute_call_is_incompatible', text => replace(text,
+    " || (row.outcome.tag === 'Refused' && headRefusals.has(row.outcome.value.tag))", ''), 'lanes', /^(Batch|Reset) RequestMismatch/],
 };
 
 export const corpusControls = {

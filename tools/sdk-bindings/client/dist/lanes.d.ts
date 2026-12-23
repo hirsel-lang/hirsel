@@ -75,7 +75,6 @@ export interface Lane {
     binding?: Binding;
     abort?: AbortController;
     retry?: unknown;
-    remintOnWelcome?: boolean;
     forbidden?: boolean;
 }
 export interface Completion {

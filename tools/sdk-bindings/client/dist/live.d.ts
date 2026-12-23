@@ -96,7 +96,6 @@ export declare class Client extends Session implements EventTransport {
     private moveStream;
     private swapLease;
     private noteLost;
-    private remint;
     private httpOutcome;
     private retryPending;
     protected completeCalls(done: readonly Completion[]): Promise<void>;

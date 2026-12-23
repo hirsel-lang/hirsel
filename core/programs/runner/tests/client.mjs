@@ -1040,6 +1040,49 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
   };
   // An unmarked empty 403 is a binding denial or an unmarked NotAllowed with identical
   // bytes. It is Forbidden, proves neither dispatch nor its absence, and keeps credential and key.
+  tests.only_admitted_calls_take_a_position=async()=>{
+    // RUNNER-SPEC §1.3 "Positions": a compute call's (stream, p) only labels its row.
+    const compute={...want,recovery:{tag:'None'}},keys=[];
+    const fetch=async(_url,{headers})=>{
+      keys.push(headers.get('Idempotency-Key'));
+      return new Response('{}',{status:200,headers:{'Idempotent-Outcome':'committed'}});
+    };
+    const h=await setup(new Memory(),{wants:[want,compute],kinds:['transact','compute'],http:{url:'https://scripted.invalid',fetch}});
+    await ready(h);
+    const save=async()=>assert.equal((await h.client.callHttp(want,{path:'/.hirsel/op/put',body:'1'})).tag,'Returned');
+    await save();
+    const stream=/^"([0-9a-f]{32})\.0"$/.exec(keys[0])?.[1];
+    assert(stream,keys[0]);
+    for(const outcome of [returned(7),{tag:'Failed',value:{tag:'Raised',value:1}},refused('NotAllowed')]){
+      const answer=h.client.call(compute,bytes(7),x=>x);await settle();
+      const {frame,socket}=h.server.calls.at(-1);
+      assert.deepEqual([streamKey(frame.stream),frame.p],[stream,1n]);
+      h.server.answer(socket,frame.stream,frame.p,outcome);
+      assert.deepEqual(await answer,outcome);
+    }
+    await save();await save();
+    assert.deepEqual(keys,[0,1,2].map(p=>`"${stream}.${p}"`));
+    h.server.check();
+  };
+  tests.head_refusal_of_a_compute_call_is_incompatible=async()=>{
+    const compute={...want,recovery:{tag:'None'}};
+    for(const frame of ['Batch','Reset'])for(const refusal of [{tag:'RequestMismatch'},{tag:'HistoryUnavailable'},{tag:'StreamFuture',value:birth}]){
+      const storage=new Memory(),options={wants:[compute],kinds:['compute']};
+      const h=await setup(storage,options);await ready(h);
+      const answer=h.client.call(compute,bytes(7),x=>x);await settle();
+      const [{frame:sent,socket}]=h.server.calls;
+      h.server.answer(socket,sent.stream,sent.p,{tag:'Refused',value:refusal},frame);await settle();
+      assert.equal(h.client.state,'Incompatible',`${frame} ${refusal.tag}`);
+      await h.time.advance(120000);assert.equal(h.server.calls.length,1);
+      await h.client.close();assert.deepEqual(await answer,{tag:'LocallyUnknown'});
+      const again=await setup(storage,options);await ready(again);await settle();
+      assert.deepEqual(again.server.calls.map(({frame:{stream,p,arg}})=>({stream,p,arg})),[{stream:sent.stream,p:sent.p,arg:bytes(7)}],
+        'the saved call is sent again as stored');
+      again.server.answer(again.server.sockets[0],sent.stream,sent.p,returned(7));await settle();
+      assert.deepEqual(again.events,[returned(7)]);
+      again.server.check();await again.client.close();
+    }
+  };
   tests.http_403_forbidden_keeps_key_and_credential=async()=>{
     const c=source(),sent=[],answers=[];
     const fetch=async(_url,request)=>{

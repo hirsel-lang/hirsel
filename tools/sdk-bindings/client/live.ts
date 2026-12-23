@@ -355,10 +355,6 @@ export class Client extends Session implements EventTransport {
       if (pending && !pending.http && !lane.binding) await this.retire(lane, 'LocallyUnknown');
       else if (pending && lane.binding && this.absent.has(lane.binding.slot))
         await this.completeCalls([{lane, outcome: gone, advance: false, retire: true}]);
-      else if (lane.remintOnWelcome) {
-        lane.remintOnWelcome = false;
-        await this.remint(lane, this.keyed.at);
-      }
     }
     await this.pump();
     await this.subscribeAll();
@@ -764,20 +760,6 @@ export class Client extends Session implements EventTransport {
       for (const lane of granted) this.finish(lane, {tag: 'LocallyUnknown'});
     });
   }
-  private async remint(lane: Lane, at: bigint): Promise<void> {
-    await this.installation(async state => {
-      const old = state.streams[lane.stream], pending = old.pending;
-      if (!pending?.untouched || pending.remintsLeft !== 1 || old.minter !== state.installation) return;
-      const id = mintStream(at);
-      const record: StreamRecord = {
-        ...emptyStream(old.caller), id, minter: state.installation,
-        pending: {...pending, p: 0n, inflight: false, remintsLeft: 0},
-      };
-      await this.moveStream(lane, state, streamHex(id), record);
-      this.pendingLanes.replace(lane, record);
-      await this.run({tag: 'CallFinished', epoch: this.phase.epoch, lane: lane.id});
-    });
-  }
   private async httpOutcome(lane: Lane, p: bigint, attempt: HttpAttempt, epoch: number): Promise<void> {
     const pending = lane.record.pending;
     if (pending?.p !== p || !pending.http || !pending.inflight) return;
@@ -857,28 +839,13 @@ export class Client extends Session implements EventTransport {
     for (const row of rows) {
       const lane = owner(this.streams, row);
       if (!lane) continue;
-      const pending = lane.record.pending!, outcome = row.outcome;
+      const {outcome} = row;
       if (outcome.tag === 'Abandoned') await this.retryPending(lane, false);
       else if (outcome.tag === 'Refused') {
         const refusal = outcome.value;
-        const future = refusal.tag === 'StreamFuture';
-        if (refusal.tag === 'RequestMismatch') await this.fence('RequestMismatch', lane, this.phase.epoch, deliveryVersion);
-        else if (refusal.tag === 'HistoryUnavailable' || future) {
-          if (!pending.untouched) {
-            if (future) await this.retryPending(lane, true);
-            else await this.retire(lane, 'LocallyUnknown');
-          } else if (pending.remintsLeft === 1 && lane.record.minter === this.installationId) {
-            if (future) {
-              this.keyed.sample(refusal.value);
-              await this.remint(lane, refusal.value);
-            } else {
-              lane.remintOnWelcome = true;
-              await this.run({tag: 'Transient', epoch: this.phase.epoch});
-            }
-          } else await this.completeCalls([{lane, outcome, advance: false, retire: true, deliveryVersion}]);
-        } else if (refusal.tag === 'Overloaded' || refusal.tag === 'Deadline' || refusal.tag === 'Budget') {
+        if (refusal.tag === 'Overloaded' || refusal.tag === 'Deadline' || refusal.tag === 'Budget')
           await this.retryPending(lane, true);
-        } else await this.finishRefusal(lane, refusal, deliveryVersion);
+        else await this.finishRefusal(lane, refusal, deliveryVersion);
       } else await this.incompatible(1008);
     }
   }
@@ -913,7 +880,7 @@ export class Client extends Session implements EventTransport {
     lane.abort?.abort(); await lane.lease.release();
   }
   // `lane` sent the mismatching request: its call learns why, and every other call is unknown.
-  private async fence(outcome: 'LocallyUnknown' | 'RequestMismatch', lane?: Lane, epoch = this.phase.epoch, deliveryVersion?: bigint): Promise<void> {
+  private async fence(outcome: 'LocallyUnknown' | 'RequestMismatch', lane?: Lane, epoch = this.phase.epoch): Promise<void> {
     await this.installation(async state => {
       if (!current(this.phase, {epoch})) return;
       if (!this.managed) {
@@ -921,7 +888,7 @@ export class Client extends Session implements EventTransport {
         await this.snapshots.clear();
       }
       if (lane?.record.pending && outcome === 'RequestMismatch') {
-        this.finish(lane, {tag: 'Refused', value: {tag: 'RequestMismatch'}}, deliveryVersion);
+        this.finish(lane, {tag: 'Refused', value: {tag: 'RequestMismatch'}});
         const {pending, ...record} = lane.record;
         this.pendingLanes.replace(lane, record);
       }
