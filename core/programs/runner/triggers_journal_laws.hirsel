@@ -146,6 +146,100 @@ fn law_old_due(_key: TriggerKey, raw: Bytes) -> Result[List[u64], Capacity] {
     Ok(take keys)
 }
 
+type OrderedJob: codec + send {
+    source: String,
+    destination: String
+}
+
+type MovedJob: codec + send was triggers.OrderedJob {
+    destination: String,
+    source: String
+}
+
+type OtherJob: codec + send was triggers.OrderedJob {
+    destination: String,
+    unknown: String
+}
+
+fn release_job(
+    c: Clock,
+    who: store.Caller,
+    take job: Released[OrderedJob],
+) -> Result[(), Capacity] waits {
+    Ok(())
+}
+
+fn job_family[A: codec]() -> Family[A] {
+    let release: Entry[Released[A]] = result.unwrap(entry(release_job, true))
+    result.unwrap(family(b"jobs", Serial, 9000, 3, take release))
+}
+
+@test
+fn claim_uses_saved_argument(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let dir = law_directory(d)
+    let mut before = result.unwrap(store.open(tasks, dir, c, r, law_options()))
+    let t = result.unwrap(store.bind_declaration(mut before, Migrate, declare_tables))
+    let made = store.run(
+        mut before,
+        None,
+        t,
+        fn(mut tx, tables) -> Result[Id, Error] {
+            let jobs = job_family::[OrderedJob]()
+            let mut allowed = empty_entries()
+            allow(mut allowed, jobs.release)?
+            let item = OrderedJob(source: "east", destination: "west")
+            enqueue(mut tx, tables, allowed, jobs, b"key", take item, AfterCommit)
+        },
+    )
+    let saved = done(take made)
+    result.unwrap(store.durable(mut before, saved.ticket))
+    result.unwrap(store.close(take before))
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, law_options()))
+    let h = result.unwrap(store.bind_declaration(mut db, Open, declare_tables))
+    let rejected = store.run(
+        mut db,
+        None,
+        (store.copy_env(h), saved.value),
+        fn(mut tx, e) -> Result[(), Error] {
+            let who = store.Caller(issuer: 1, subject: b"first")
+            let Error(
+                MissingEntry,
+            ) = claim(mut tx, e.0, job_family::[OtherJob](), b"key", who) else {
+                fail("claimed a job with an incompatible argument")
+            }
+            let turn = Turn(family: b"jobs", key: b"key")
+            assert(option.is_none(stored(store.fetch(tx, e.0.turns, turn))?))
+            let (_, row) = read_with_key(mut tx, e.0, e.1)?
+            assert(row.attempt == 0 && awaits_claim(row))
+            Ok(())
+        },
+    )
+    let _ = done(take rejected)
+    let accepted = store.run(
+        mut db,
+        None,
+        h,
+        fn(mut tx, tables) -> Result[Option[Claimed[MovedJob]], Error] {
+            claim(
+                mut tx,
+                tables,
+                job_family::[MovedJob](),
+                b"key",
+                store.Caller(issuer: 1, subject: b"second"),
+            )
+        },
+    )
+    let Ok(Committed(take handed)) = take accepted else {
+        fail("compatible claim refused")
+    }
+    let Some(job) = handed.value else {
+        fail("lost the queued job")
+    }
+    assert(job.id == saved.value && job.fence == 1)
+    assert(job.arg.source == "east" && job.arg.destination == "west")
+    result.unwrap(store.close(take db))
+}
+
 fn law_old_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let defs = declare_defs_only(mut d)?
     let mut pending = store.declare_table_with(

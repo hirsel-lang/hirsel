@@ -16,6 +16,13 @@ type Fingerprint: codec + send {
     contract: Bytes
 }
 
+pub opaque type Contract[R: codec, E: codec] {
+    fingerprint: Fingerprint,
+    result: std.codec.Codec[Result[R, E]]
+}
+
+pub type RecordedError = Store(store.Error) | ContractMismatch
+
 type SubRow: codec + send = Started(u64, u64, Fingerprint) | Finished(Fingerprint, Bytes)
 
 type Mode: codec + send = First | Guarded | Resend(u64) | Lookup
@@ -410,17 +417,63 @@ fn reply_value[G: send, R: codec, E: codec](
     }
 }
 
-fn outside_request_identity[A: codec, R, E](
-    index: u64,
+fn contract_for[A: codec, R: codec, E: codec](
+    kind: u8,
+    identity: Bytes,
+    raw: Bytes,
+    ca: std.codec.Codec[A],
+) -> Result[Contract[R, E], store.Error] {
+    let cr: std.codec.Codec[R] = std.codec.of()
+    let ce: std.codec.Codec[E] = std.codec.of()
+    let saved = fingerprint(kind, identity, ca, cr, ce, raw) ?=> |_| Limit(Value)
+    Ok(Contract(fingerprint: take saved, result: std.codec.of()))
+}
+
+fn outside_contract[A: codec, R: codec, E: codec](
     a: A,
     identity: Bytes,
-    mode: Mode,
-    cr: std.codec.Codec[R],
-    ce: std.codec.Codec[E],
-) -> Begin {
+) -> Result[Contract[R, E], store.Error] {
     let ca: std.codec.Codec[A] = std.codec.of()
-    let encoded = must(fingerprint(OUTSIDE, identity, ca, cr, ce, must(encode(a))))
-    Begin(index: index, fingerprint: take encoded, mode: mode)
+    contract_for(OUTSIDE, identity, encode(a)?, ca)
+}
+
+pub fn step_contract[G, A: codec, R: codec, E: codec](
+    a: A,
+    f: StaticFn[fn(G, take A) -> Result[R, E] waits],
+) -> Result[Contract[R, E], store.Error] {
+    outside_contract(a, code.identity(f))
+}
+
+pub fn keyed_contract[G, A: codec, R: codec, E: codec](
+    a: A,
+    f: StaticFn[fn(G, Bytes, take A) -> Result[R, E] waits],
+) -> Result[Contract[R, E], store.Error] {
+    outside_contract(a, code.identity(f))
+}
+
+pub fn deliver_contract[G, A: codec, R: codec, E: codec](
+    a: A,
+    send: StaticFn[fn(G, Bytes, take A) -> Option[Result[R, E]] waits],
+) -> Result[Contract[R, E], store.Error] {
+    outside_contract(a, code.identity(send))
+}
+
+pub fn post_contract[A: codec, R: codec](
+    arg: A,
+    request: StaticFn[fn(A, Bytes) -> std.http_client.Fetch],
+    confirm: StaticFn[fn(A, take std.http_client.Response) -> Option[R] waits],
+) -> Result[Contract[R, ()], store.Error] {
+    let identity = encode((clone(code.identity(request)), clone(code.identity(confirm))))?
+    outside_contract(arg, identity)
+}
+
+fn begin_request[R: codec, E: codec](
+    index: u64,
+    take contract: Contract[R, E],
+    mode: Mode,
+) -> Begin {
+    let Contract(fingerprint: take saved, ..) = take contract
+    Begin(index: index, fingerprint: take saved, mode: mode)
 }
 
 fn outside_request[G, A: codec, R: codec, E: codec](
@@ -429,9 +482,7 @@ fn outside_request[G, A: codec, R: codec, E: codec](
     f: StaticFn[fn(G, take A) -> Result[R, E] waits],
     mode: Mode,
 ) -> Begin {
-    let cr: std.codec.Codec[R] = std.codec.of()
-    let ce: std.codec.Codec[E] = std.codec.of()
-    outside_request_identity(index, a, code.identity(f), mode, cr, ce)
+    begin_request(index, must(step_contract(a, f)), mode)
 }
 
 fn keyed_request[G, A: codec, R: codec, E: codec](
@@ -440,9 +491,7 @@ fn keyed_request[G, A: codec, R: codec, E: codec](
     f: StaticFn[fn(G, Bytes, take A) -> Result[R, E] waits],
     mode: Mode,
 ) -> Begin {
-    let cr: std.codec.Codec[R] = std.codec.of()
-    let ce: std.codec.Codec[E] = std.codec.of()
-    outside_request_identity(index, a, code.identity(f), mode, cr, ce)
+    begin_request(index, must(keyed_contract(a, f)), mode)
 }
 
 fn outside[G: send, A: codec, R: codec, E: codec](
@@ -588,9 +637,7 @@ pub fn deliver[G: send, A: codec, R: codec, E: codec](
     horizon_ms: Option[u64],
 ) -> Result[R, StepError[E]] waits {
     let mut ctx: Ctx[()] = Ctx(route: view route, grants: map.new(), index: 0, in_doubt: false)
-    let cr: std.codec.Codec[R] = std.codec.of()
-    let ce: std.codec.Codec[E] = std.codec.of()
-    let request = outside_request_identity(ctx.index, a, code.identity(send), First, cr, ce)
+    let request = begin_request(ctx.index, must(deliver_contract(a, send)), First)
     let invoke = code.callable(send)
     let returned = outside(
         mut ctx,
@@ -632,6 +679,21 @@ pub fn resolve_keyed[G: send, A: codec, R: codec, E: codec](
     keyed_outside(mut ctx, take a, take request, lookup)
 }
 
+fn transaction_request[App, A: codec, R: codec, E: codec](
+    raw: Bytes,
+    f: StaticFn[fn(mut store.Tx, App, A) -> Result[R, E]],
+) -> Result[Contract[R, E], store.Error] {
+    let ca: std.codec.Codec[A] = std.codec.of()
+    contract_for(TRANSACTION, code.identity(f), raw, ca)
+}
+
+pub fn transaction_contract[App, A: codec, R: codec, E: codec](
+    a: A,
+    f: StaticFn[fn(mut store.Tx, App, A) -> Result[R, E]],
+) -> Result[Contract[R, E], store.Error] {
+    transaction_request(encode(a)?, f)
+}
+
 fn transaction_body[App: inert + send, A: codec, R: codec, E: codec](
     mut tx: store.Tx,
     t: Tables,
@@ -645,11 +707,7 @@ fn transaction_body[App: inert + send, A: codec, R: codec, E: codec](
     if capped(mut tx, t, a, run, index)? {
         return Ok(Capped)
     }
-    let ca: std.codec.Codec[A] = std.codec.of()
-    let cr: std.codec.Codec[R] = std.codec.of()
-    let ce: std.codec.Codec[E] = std.codec.of()
-    let encoded = fingerprint(TRANSACTION, code.identity(f), ca, cr, ce, request.arg)
-        ?=> |_| Limit(Value)
+    let Contract(fingerprint: take encoded, ..) = transaction_request(request.arg, f)?
     let row = StepKey(run: run, step: index)
     match store.fetch(tx, t.rows, row)? {
         Some(Finished(take saved, take raw)) => {
@@ -734,15 +792,19 @@ pub fn recorded[R: codec, E: codec](
     db: store.Db,
     t: Tables,
     id: StepId,
-) -> Result[Option[Result[R, E]], store.Error] waits {
+    expected: Contract[R, E],
+) -> Result[Option[Result[R, E]], RecordedError] waits {
     let snapshot = store.snapshot(db)
-    let reader = result.unwrap(store.reader(db))
-    let Some(run) = triggers.key_for_id_snap(reader, snapshot, t.triggers, id.run)? else {
+    let reader = store.reader(db) ?=> Store
+    let Some(run) = triggers.key_for_id_snap(reader, snapshot, t.triggers, id.run) ?=> Store else {
         return Ok(None)
     }
-    match store.get(reader, snapshot, t.rows, StepKey(run: run, step: id.index))? {
-        Some(Finished(_, take raw)) => {
-            let result: Result[R, E] = decode(raw)?
+    match store.get(reader, snapshot, t.rows, StepKey(run: run, step: id.index)) ?=> Store {
+        Some(Finished(saved, take raw)) => {
+            if saved.contract != expected.fingerprint.contract {
+                return Error(ContractMismatch)
+            }
+            let result = std.codec.decode(expected.result, raw) ?=> |_| Store(Missing("step data"))
             Ok(Some(take result))
         },
         _ => Ok(None),
@@ -893,10 +955,7 @@ pub fn deliver_post[A: codec, R: codec](
         return Error(Cancelled)
     }
     let mut ctx: Ctx[()] = Ctx(route: view route, grants: map.new(), index: 0, in_doubt: false)
-    let cr: std.codec.Codec[R] = std.codec.of()
-    let ce: std.codec.Codec[()] = std.codec.of()
-    let identity = must(encode((clone(code.identity(request)), clone(code.identity(confirm)))))
-    let start = outside_request_identity(ctx.index, arg, identity, Guarded, cr, ce)
+    let start = begin_request(ctx.index, must(post_contract(arg, request, confirm)), Guarded)
     let make = code.callable(request)
     let read = code.callable(confirm)
     let returned = outside(

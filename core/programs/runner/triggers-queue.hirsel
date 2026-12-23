@@ -255,6 +255,21 @@ pub fn claim[A: codec](
     key: Bytes,
     who: store.Caller,
 ) -> Result[Option[Claimed[A]], Error] {
+    store.rollback_writes_on_error(
+        mut tx,
+        scoped fn(mut draft: store.Tx) -> Result[Option[Claimed[A]], Error] {
+            claim_ready(mut draft, t, f, key, who)
+        },
+    )
+}
+
+fn claim_ready[A: codec](
+    mut tx: store.Tx,
+    t: Tables,
+    f: Family[A],
+    key: Bytes,
+    who: store.Caller,
+) -> Result[Option[Claimed[A]], Error] {
     declare_family(mut tx, t, f.name, f.discipline)?
     let info = store.info(mut tx)
     if f.discipline == Serial {
@@ -266,7 +281,7 @@ pub fn claim[A: codec](
             let Some(take lease) = lease_of(row) else {
                 return Error(StaleAttempt)
             }
-            return hand_out(mut tx, t, f, slot_at(lease, holder), who, info.at)
+            return hand_out(mut tx, t, f, slot_at(lease, holder), who, info.at, false)
         }
     }
     let mut swept = 0u64
@@ -276,11 +291,7 @@ pub fn claim[A: codec](
             return Ok(None)
         }
         if same_branch(slot.id, info.id) {
-            if f.discipline == Serial {
-                let turn = Turn(family: clone(f.name), key: clone(key))
-                stored(store.put(mut tx, t.turns, turn, slot.id))?
-            }
-            return hand_out(mut tx, t, f, take slot, who, info.at)
+            return hand_out(mut tx, t, f, take slot, who, info.at, f.discipline == Serial)
         }
         let _ = stored(store.delete(mut tx, t.ready, slot))?
         swept += 1u64
@@ -295,6 +306,7 @@ fn hand_out[A: codec](
     take slot: Slot,
     who: store.Caller,
     at: u64,
+    acquire_turn: bool,
 ) -> Result[Option[Claimed[A]], Error] {
     let (key, take row0) = read_with_key(mut tx, t, slot.id)?
     let mut row = take row0
@@ -307,8 +319,16 @@ fn hand_out[A: codec](
     let Some(until) = int.checked_add(at, lease.lease_ms) else {
         return Error(AttemptLimit)
     }
-    let item: Released[A] = std.codec.decode(f.release.codec, row.arg) ?=> |_| Store(Limit(Value))
+    let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
+        return Error(MissingEntry)
+    }
+    let reader = std.codec.resolve(f.release.codec, def.schema) ?=> |_| MissingEntry
+    let item = std.codec.read(reader, row.arg) ?=> |_| Store(Limit(Value))
     let Released(id: _, arg: take value) = take item
+    if acquire_turn {
+        let turn = Turn(family: clone(slot.family), key: clone(slot.key))
+        stored(store.put(mut tx, t.turns, turn, slot.id))?
+    }
     let mut held = take lease
     held.phase = Leased(clone(who))
     row.attempt = stamp
