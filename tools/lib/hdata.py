@@ -20,7 +20,15 @@ class ProjectionUnavailable(ValueError):
 
 def default_projection_path(root=ROOT):
     checkout = hashlib.sha256(os.fsencode(Path(root).resolve())).hexdigest()[:16]
-    return Path.home() / '.cache/hirsel/config-projections' / f'{checkout}.json'
+    if cache_dir := os.environ.get('HIRSEL_CACHE_DIR'):
+        base = Path(cache_dir)
+        if not base.is_absolute():
+            raise ValueError('HIRSEL_CACHE_DIR must be absolute')
+    elif (xdg := Path(os.environ.get('XDG_CACHE_HOME', ''))).is_absolute():
+        base = xdg / 'hirsel'
+    else:
+        base = Path.home() / '.cache/hirsel'
+    return base / 'config-projections' / f'{checkout}.json'
 
 
 def projection_path(root=ROOT):

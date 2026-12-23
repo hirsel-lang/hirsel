@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 import shutil
 import sys
@@ -19,17 +18,6 @@ def sha256_file(path: str | Path) -> str:
 def sha256_bytes(data: bytes) -> str:
     """Return the lowercase hex SHA-256 digest of `data`."""
     return hashlib.sha256(data).hexdigest()
-
-
-def sha256_json(value, *, compact: bool = False, trailing_newline: bool = False) -> str:
-    """Return the SHA-256 hex digest of deterministically serialized JSON."""
-    kwargs = {"sort_keys": True, "allow_nan": False}
-    if compact:
-        kwargs["separators"] = (",", ":")
-    text = json.dumps(value, **kwargs)
-    if trailing_newline:
-        text += "\n"
-    return sha256_bytes(text.encode("utf-8"))
 
 
 def fetch_verified(

@@ -70,29 +70,24 @@ def data_member(archive):
     return payload
 
 
-def filter_member(member, destination, rooted_links):
+def filter_member(member, destination):
     name = PurePosixPath(member.name)
     if name.is_absolute() or ".." in name.parts or (name == PurePosixPath(".") and not member.isdir()):
         raise ValueError(f"unsafe deb member path: {member.name!r}")
-    if member.issym() or member.islnk():
+    if member.islnk():
         link = PurePosixPath(member.linkname)
-        if member.issym() and link.is_absolute() and rooted_links:
-            # Some pinned usr-merged Debian packages name /lib in the package root.
-            relative = os.path.relpath(member.linkname.lstrip("/") or ".", name.parent)
-            member = member.replace(linkname=relative)
-        if member.islnk():
-            source = Path(destination) / link
-            if link.is_absolute() or ".." in link.parts or source.is_symlink() or not source.is_file():
-                raise ValueError(f"unsafe or missing deb hardlink target: {member.linkname!r}")
+        source = Path(destination) / link
+        if link.is_absolute() or ".." in link.parts or source.is_symlink() or not source.is_file():
+            raise ValueError(f"unsafe or missing deb hardlink target: {member.linkname!r}")
 
     filtered = tarfile.data_filter(member, destination)
     # A hardlink shares the original file's mode and timestamps.
     return filtered.replace(mode=None, mtime=None) if member.islnk() else filtered
 
 
-def extract_tar(data, mode, destination, rooted_links):
+def extract_tar(data, mode, destination):
     with tarfile.open(fileobj=data, mode=mode) as archive:
-        archive.extractall(destination, filter=lambda member, path: filter_member(member, path, rooted_links))
+        archive.extractall(destination, filter=filter_member)
 
 
 def decode_zstd(data, decoded):
@@ -147,8 +142,8 @@ def decode_zstd(data, decoded):
         zstd.ZSTD_freeDStream(stream)
 
 
-def unpack_deb(path, destination, *, rooted_links=False):
-    """Extract into a private staging directory, optionally rebasing absolute symlinks."""
+def unpack_deb(path, destination):
+    """Extract into a private staging directory."""
     with open(path, "rb") as archive, tempfile.TemporaryFile() as data:
         mode, offset, size = data_member(archive)
         archive.seek(offset)
@@ -163,9 +158,9 @@ def unpack_deb(path, destination, *, rooted_links=False):
             with tempfile.TemporaryFile() as decoded:
                 decode_zstd(data, decoded)
                 decoded.seek(0)
-                extract_tar(decoded, "r:", destination, rooted_links)
+                extract_tar(decoded, "r:", destination)
         else:
-            extract_tar(data, mode, destination, rooted_links)
+            extract_tar(data, mode, destination)
     root = Path(destination).resolve()
     for path in root.rglob("*"):
         if path.is_symlink() and not path.resolve().is_relative_to(root):

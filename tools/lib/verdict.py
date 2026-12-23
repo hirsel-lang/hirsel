@@ -7,10 +7,7 @@ import subprocess
 import sys
 import time
 
-
-def file_hash(path):
-    with open(path, 'rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+from tools.lib.hashutil import sha256_file as file_hash
 
 
 def key(namespace, *parts):
