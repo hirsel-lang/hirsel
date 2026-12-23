@@ -16,6 +16,8 @@ hirsel add hirsel.ai/archive@1.0.2
 
 `hirsel update` moves bindings you already have. With no argument it re-reads every binding and selects the newest root that every edge accepts. `hirsel update hirsel.ai/archive@1.0.3` moves every member that binds `hirsel.ai/archive@1` to that exact release together. When `hirsel add` refuses a version because another member pins the current one, it prints the `hirsel update` command that moves them all.
 
+A Git binding that names a branch or tag moves with `hirsel update`. One that names only a commit stays there, and `hirsel update` prints the `hirsel add` command that changes it. `hirsel add` takes a branch, a tag or a full 40-digit commit, never a shortened one.
+
 ## Pack a library offline
 
 Start a library with a scoped package name. This scaffold writes `example.com/bytesize` into `hirsel.hdata` and creates the `bytesize` directory. Packaging and publishing require a scoped name, and publishing also requires scope enrollment. Set `min_hirsel` to the oldest toolchain the package supports; package encoding 7 requires at least `"0.6.0"` for packing and publishing:

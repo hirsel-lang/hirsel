@@ -1063,7 +1063,9 @@ the pinned commit. An update of a bound reference resolves it again. For a
 change, print both commits and roots. A tag `moved` and a branch `now names another
 commit`. The shallow fetch cannot establish the direction of a branch change.
 The row keeps its reference. A commit-only row has no reference to follow: an update reads
-it again at its `rev` and binds that commit's root.
+it again at its `rev` and binds that commit's root. When that leaves the row as it was, `hirsel update`
+says that the commit does not move and prints the `hirsel add` that changes the row. It asks the
+server nothing for this, so it does not say whether a branch has moved.
 
 Adding the same source and reference refuses movement before admission and names
 `hirsel update <alias>`. Adding a different reference or explicit commit for that
@@ -1383,7 +1385,8 @@ hold verified entries):
 | add, not a member | `hirsel: <dir> is not a member of this workspace`, then the SOURCE forms (§11) |
 | add, bad source | `hirsel: <SOURCE> is not a SOURCE form`, then the SOURCE forms (§11), for a `SCHEME://` other than `https://` and `git+https://`; a malformed `sha256:` root or registry version names the part instead |
 | add, bad git source | `hirsel: <SOURCE> is not git+https://HOST/PATH[?dir=DIR][#REF] or github:OWNER/REPO[/DIR][@REF]: <which part>`, for a scheme after `git+` other than `https`, a query other than one `dir=`, a `dir` or `DIR` that breaks the path rules, user information, an `OWNER` that is not `[A-Za-z0-9-]+`, a `REPO` that is not `[A-Za-z0-9._-]+` or is `.` or `..`, a `HOST` that is not lower case, an empty `REF`, or a `REF` that is not a Git reference name; then the SOURCE forms (§11) |
-| add, no such ref | `hirsel: <git> has no branch or tag <REF>` |
+| add, no such ref | `hirsel: <git> has no branch or tag <REF>`, then `; a commit needs all 40 digits` (64 in a SHA-256 repository) when `REF` is at least 4 hex digits and shorter than that |
+| update, commit pin | `hirsel: <manifest>: <table>.<alias> is pinned to commit <rev>, which does not move`, then `  to follow the default branch, run: hirsel add <SOURCE> --as <alias>` with the row's `--allow`, `--test` or `--workspace`; `run in <dir>` when the row belongs to another member. A local repository gives `  to pin another commit, run: hirsel add <SOURCE>#COMMIT --as <alias>` |
 | add, ref offline | `hirsel: cannot look up <SOURCE> offline; name a full commit id` |
 | update, ref offline | `hirsel: cannot update <alias> offline` |
 | add, ambiguous ref | `hirsel: <git>: <REF> names both refs/tags/<REF> and refs/heads/<REF>; write the full name` |
