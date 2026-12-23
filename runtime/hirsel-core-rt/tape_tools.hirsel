@@ -1,0 +1,565 @@
+// Offline reading of recordings for `hirsel tape inspect|verify|prune` (docs/recording.md,
+// "Offline verification"). This module is the only reader of the wire format. An unreadable
+// header, another version or an unknown frame is an Error. After an intact header, a cut or
+// damaged block is a gap and the verdict is Incomplete; contradicting evidence is Violated.
+// Inspect and prune refuse a tape with damage, a violation or an unproven check. Pruned and
+// opaque units are not damage.
+
+const MAX_DETAIL_BYTES: u64 = 67108864u64
+
+const BLOB_STREAM: u32 = 0xffffffff
+
+fn fault_text(take fault: Fault) -> String {
+    match fault {
+        Short | Incomplete => "truncated recording",
+        Damaged(block) => "damaged at block \(block)",
+        Unsupported(version) => "unsupported recording version \(version)",
+        UnsupportedFrame(tag) => "unsupported recording frame \(tag)",
+        CannotPrune(stream) => "cannot prune stream \(stream)",
+        _ => "corrupt recording",
+    }
+}
+
+fn kind_name(kind: u8) -> String {
+    if kind == 1 {
+        "Run"
+    } else {
+        "Call"
+    }
+}
+
+/// A unit stream under its spawn-index path, such as root.0.1.
+type Named {
+    name: String,
+    path: List[u64],
+    unit: Unit,
+}
+
+fn path_order(a: Named, b: Named) -> Order {
+    let n = order.min(list.len(a.path), list.len(b.path))
+    for i in 0u64 .. n {
+        if a.path[i] != b.path[i] {
+            return order.compare(a.path[i], b.path[i])
+        }
+    }
+    order.compare(list.len(a.path), list.len(b.path))
+}
+
+// The index of a complete tape has no parent cycle and no missing parent.
+fn named_units(index: Index) -> List[Named] {
+    let all = units(index)
+    let mut rows: Map[u32, Unit] = map.new()
+    for unit in all {
+        map.insert(mut rows, unit.stream, unit)
+    }
+    let mut out: List[Named] = []
+    for unit in all {
+        let mut up: List[u64] = []
+        let mut next = unit
+        while next.stream != 0 {
+            list.push(mut up, next.spawn)
+            next = option.unwrap(option.copied(map.get(rows, next.parent)))
+        }
+        let mut name = "root"
+        let mut path: List[u64] = []
+        while let Some(spawn) = list.pop(mut up) {
+            string.push(mut name, ".\(spawn)")
+            list.push(mut path, spawn)
+        }
+        list.push(mut out, Named(name: take name, path: take path, unit))
+    }
+    list.sort_stable(mut out, path_order)
+    take out
+}
+
+fn frame_name(tag: u8) -> String {
+    let names = [
+        "ENTRY",
+        "ISSUE",
+        "DONE",
+        "OP",
+        "WAKE",
+        "CANCEL",
+        "CHOOSE",
+        "GRANT",
+        "OBSERVE",
+        "DATA",
+        "END",
+        "WAIT",
+        "REPEAT",
+        "RETIRED",
+        "TAKE",
+        "TURN",
+    ]
+    clone(names[int.widen::[u8, u64](tag & 15)])
+}
+
+fn state_name(flags: u8) -> String {
+    match flags {
+        2 => "recorded",
+        8 => "opaque",
+        16 => "pruned",
+        _ => "unfinished",
+    }
+}
+
+fn blob_kind(kind: u8) -> String {
+    if kind == 0 {
+        "RawBytes"
+    } else {
+        "SharedPayload"
+    }
+}
+
+fn frame_counts(frames: List[Frame]) -> List[(String, u64)] {
+    let mut totals: Inline[u64, 16] = [0; 16]
+    for f in frames {
+        let kind = int.widen::[u8, u64](f.tag & 15)
+        totals[kind] = totals[kind] + 1
+    }
+    let mut out: List[(String, u64)] = []
+    for kind in 0u8 .. 16 {
+        let n = totals[int.widen::[u8, u64](kind)]
+        if n != 0 {
+            list.push(mut out, (frame_name(kind), n))
+        }
+    }
+    take out
+}
+
+// Choices from `at` that repeat the two before it. The codec expands REPEAT.
+fn repeated(frames: List[Frame], at: u64) -> u64 {
+    let mut n = 0u64
+    while at >= 2
+        && at + n < list.len(frames)
+        && frames[at - 1].tag == 6
+        && frames[at - 2].tag == 6
+        && frames[at + n] == frames[at + n - 2] {
+        n += 1
+    }
+    n
+}
+
+fn push_frames(mut out: String, stream: u32, frames: List[Frame]) -> Result[(), String] {
+    let mut i = 0u64
+    while i < list.len(frames) {
+        let position = if stream == 0 {
+            i + 1
+        } else {
+            i
+        }
+        let n = repeated(frames, i)
+        if n > 1 {
+            string.push(mut out, "\(position) REPEAT count=\(n)\n")
+            i += n
+        } else {
+            let f = frames[i]
+            if string.byte_len(out) + 2 * (list.len(f.request) + list.len(f.answer))
+                > MAX_DETAIL_BYTES {
+                return Error("inspection exceeds 64 MiB")
+            }
+            let pump = f.tag & 64 != 0
+            let slice = f.tag & 32 != 0
+            string.push(
+                mut out, "\(position) \(frame_name(f.tag)) gap=\(f.gap) task=\(f.task) pump=\(pump) slice=\(slice) request=\(std.hex.encode(f.request)) answer=\(std.hex.encode(f.answer))\n",
+            )
+            i += 1
+        }
+    }
+    Ok(())
+}
+
+pub type Shown {
+    text: String,
+    json: String,
+}
+
+// Without `full`, shows program identity, sizes and counts, and no recorded bytes or digests.
+pub fn offline_inspect(data: Bytes, full: bool) -> Result[Shown, String] {
+    intact(data)?
+    let index = scan(data) ?=> fault_text
+    let h = header(index)
+    let histories = histories(data) ?=> fault_text
+    let mut found: Map[u32, u64] = map.new()
+    for i in 0u64 .. list.len(histories) {
+        map.insert(mut found, histories[i].0, i)
+    }
+    let kind = kind_name(h.kind)
+    let identity = string.lossy_utf8(h.identity)
+    let mut text = "This recording is credential-bearing. Treat it as a secret.\nformat 36  kind \(kind)\nidentity \(identity)\nrevision \(std.hex.encode(h.revision))\ntape_id \(std.hex.encode(h.id))\nlimit \(h.limit)  charge_policy \(h.policy)  bound \(h.bound)  chooser \(h.chooser)  arg_bytes \(list.len(h.argument))  grant_bytes \(list.len(h.grants))\n"
+    let mut json = "{\"credential_bearing\":true,\"format\":36,\"kind\":\"\(kind)\",\"identity\":\(quoted(identity)),\"arg_bytes\":\(list.len(h.argument)),\"grant_bytes\":\(list.len(h.grants)),\"units\":["
+    if full {
+        string.push(
+            mut text, "arg \(std.hex.encode(h.argument))  grants \(std.hex.encode(h.grants))\n",
+        )
+    }
+    let named = named_units(index)
+    for i in 0u64 .. list.len(named) {
+        let row = named[i]
+        let state = state_name(row.unit.flags)
+        if i != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut text, "\(row.name) \(state)")
+        string.push(mut json, "{\"unit\":\"\(row.name)\",\"state\":\"\(state)\",\"frames\":{")
+        if let Some(at) = option.copied(map.get(found, row.unit.stream)) {
+            let counts = frame_counts(histories[at].1)
+            for k in 0u64 .. list.len(counts) {
+                let (name, n) = counts[k]
+                if k != 0 {
+                    string.push(mut json, ",")
+                }
+                string.push(mut json, "\"\(name)\":\(n)")
+                string.push(mut text, " \(name)=\(n)")
+            }
+            string.push(mut text, "\n")
+            if full {
+                push_frames(mut text, row.unit.stream, histories[at].1)?
+            }
+        } else {
+            string.push(mut text, "\n")
+        }
+        string.push(mut json, "}}")
+    }
+    string.push(mut json, "],\"blobs\":[")
+    let blobs = blob_rows(index)
+    for i in 0u64 .. list.len(blobs) {
+        let row = blobs[i]
+        let shape = blob_kind(row.kind)
+        if i != 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "{\"kind\":\"\(shape)\",\"bytes\":\(row.size)}")
+        let digest = if full {
+            "sha256:\(std.hex.encode(row.digest)) "
+        } else {
+            ""
+        }
+        string.push(mut text, "BLOB \(digest)kind=\(shape) bytes=\(row.size)\n")
+    }
+    string.push(mut json, "]}")
+    Ok(Shown(text: take text, json: take json))
+}
+
+fn quoted(text: String) -> String {
+    let mut s = ""
+    std.json.push_quoted(mut s, text)
+    take s
+}
+
+fn check_name(kind: Check) -> (String, String) {
+    match kind {
+        ParentCycle => ("ParentCycle", "C1"),
+        OrphanStream => ("OrphanStream", "C1"),
+        CorruptStream => ("CorruptStream", "C1"),
+        MissingBlob => ("MissingBlob", "C2"),
+        BlobDigestMismatch => ("BlobDigestMismatch", "C2"),
+        BlobCycle => ("BlobCycle", "C2"),
+        MissingChildStream => ("MissingChildStream", "C3"),
+        SpawnEntryMismatch => ("SpawnEntryMismatch", "C3"),
+        HelperEndMismatch => ("HelperEndMismatch", "C3"),
+        DuplicateSend => ("DuplicateSend", "C4"),
+        FifoOrderViolation => ("FifoOrderViolation", "C4"),
+        UnmatchedTake => ("UnmatchedTake", "C4"),
+        SendTakePayloadMismatch => ("SendTakePayloadMismatch", "C4"),
+        DuplicateRelease => ("DuplicateRelease", "C5"),
+        UnadoptedSurvivorRelease => ("UnadoptedSurvivorRelease", "C5"),
+        CausalCycle => ("CausalCycle", "C6"),
+        DuplicatePublishVersion => ("DuplicatePublishVersion", "C7"),
+        InvalidRepeatCount => ("InvalidRepeatCount", "C7"),
+        ReadRegression => ("ReadRegression", "C7"),
+        WrongPublication => ("WrongPublication", "C7"),
+        MissingPublication => ("MissingPublication", "C7"),
+        StaleRead => ("StaleRead", "C7"),
+    }
+}
+
+fn stream_name(stream: u32) -> String {
+    if stream == 0 {
+        "root"
+    } else if stream == BLOB_STREAM {
+        "blobs"
+    } else {
+        "stream \(stream)"
+    }
+}
+
+fn witness_text(w: Witness) -> String {
+    let digest = std.hex.encode(w.digest)
+    if w.kind == BlobDigestMismatch {
+        return "blob sha256:\(digest) does not hash to its digest"
+    }
+    let (kind, _) = check_name(w.kind)
+    let at = "\(kind) at \(stream_name(w.at.stream)) frame \(w.at.frame)"
+    if !list.is_empty(w.digest) {
+        return "\(at): blob sha256:\(digest)"
+    }
+    if w.related != w.at.stream {
+        return "\(at): \(stream_name(w.related))"
+    }
+    take at
+}
+
+fn witnesses(rows: List[Witness]) -> String {
+    let mut out = "["
+    for i in 0u64 .. list.len(rows) {
+        let w = rows[i]
+        let (kind, check) = check_name(w.kind)
+        if i != 0 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "{\"kind\":\"\(kind)\",\"check\":\"\(check)\",\"stream\":\(w.at.stream),\"frame\":\(w.at.frame),\"related\":\(w.related),",
+        )
+        if !list.is_empty(w.digest) {
+            string.push(mut out, "\"digest\":\"sha256:\(std.hex.encode(w.digest))\",")
+        }
+        string.push(mut out, "\"message\":\(quoted(witness_text(w)))}")
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+fn gap_text(g: Gap) -> (String, String) {
+    let (kind, what) = match g.kind {
+        Truncated => ("Truncated", "the recording is cut short"),
+        Unreadable => ("Unreadable", "the block is damaged or corrupt"),
+        Pruned => ("Pruned", "the unit was pruned"),
+        Opaque => ("Opaque", "the unit was not recorded"),
+    }
+    ("\(kind) in \(stream_name(g.stream)) at block \(g.block): \(what)", kind)
+}
+
+type Totals: plain {
+    opaque: u64,
+    pruned: u64,
+}
+
+fn totals(state: Report) -> Totals {
+    let mut out = Totals(opaque: 0, pruned: 0)
+    for g in state.gaps {
+        if g.kind == Opaque {
+            out.opaque += 1
+        } else if g.kind == Pruned {
+            out.pruned += 1
+        }
+    }
+    out
+}
+
+// A digest mismatch leaves no readable blob to count.
+fn intact_blobs(state: Report) -> u64 {
+    let mut n = state.blobs
+    for w in state.violations {
+        if w.kind == BlobDigestMismatch {
+            n -= 1
+        }
+    }
+    n
+}
+
+fn report(verdict: String, state: Report) -> String {
+    let mut gaps = "["
+    for i in 0u64 .. list.len(state.gaps) {
+        let g = state.gaps[i]
+        let (message, kind) = gap_text(g)
+        if i != 0 {
+            string.push(mut gaps, ",")
+        }
+        string.push(
+            mut gaps, "{\"kind\":\"\(kind)\",\"stream\":\(g.stream),\"block\":\(g.block),\"message\":\(quoted(message))}",
+        )
+    }
+    string.push(mut gaps, "]")
+    let n = totals(state)
+    "{\"verdict\":\"\(verdict)\",\"sealed\":\(state.sealed),\"opaque\":\(n.opaque),\"pruned\":\(n.pruned),\"blobs\":\(intact_blobs(state)),\"violations\":\(witnesses(state.violations)),\"unproven\":\(witnesses(state.unproven)),\"gaps\":\(gaps)}"
+}
+
+fn counts(verdict: String, state: Report) -> String {
+    let n = totals(state)
+    "\(verdict) (sealed: \(state.sealed), opaque: \(n.opaque), pruned: \(n.pruned), blobs: \(intact_blobs(state)))"
+}
+
+// Why a tape cannot be inspected or pruned, if it cannot.
+fn unusable(state: Report) -> Option[String] {
+    if !list.is_empty(state.violations) {
+        return Some(witness_text(state.violations[0]))
+    }
+    for g in state.gaps {
+        if g.kind == Truncated || g.kind == Unreadable {
+            let (message, _) = gap_text(g)
+            return Some(take message)
+        }
+    }
+    if !list.is_empty(state.unproven) {
+        return Some("unproven: \(witness_text(state.unproven[0]))")
+    }
+    None
+}
+
+// Inspect and prune show or copy only a tape that verifies.
+fn intact(data: Bytes) -> Result[Report, String] {
+    let state = verify(data) ?=> fault_text
+    if let Some(why) = unusable(state) {
+        return Error("an undamaged recording is needed: \(why)")
+    }
+    Ok(take state)
+}
+
+pub type Verified {
+    verdict: Verdict,
+    summary: String,
+    detail: List[String],
+    json: String,
+}
+
+pub fn offline_verify(data: Bytes) -> Result[Verified, String] {
+    let state = verify(data) ?=> fault_text
+    let verdict = verdict(state)
+    let (name, word) = match verdict {
+        Consistent => ("Consistent", "consistent"),
+        Violated => ("Violated", "violated"),
+        Inconclusive => ("Incomplete", "incomplete"),
+    }
+    let mut detail: List[String] = []
+    for w in state.violations {
+        list.push(mut detail, witness_text(w))
+    }
+    for w in state.unproven {
+        list.push(mut detail, "unproven: \(witness_text(w))")
+    }
+    for g in state.gaps {
+        list.push(mut detail, "gap: \(gap_text(g).0)")
+    }
+    Ok(Verified(
+        verdict,
+        summary: counts(word, state),
+        detail: take detail,
+        json: report(name, state),
+    ))
+}
+
+// Epochs are chosen before named units are dropped, so both choices refer to the given tape.
+fn without(data: Bytes, names: List[String], keep: Option[u64]) -> Result[Bytes, String] {
+    let index = scan(data) ?=> fault_text
+    let named = named_units(index)
+    let mut streams: List[u32] = []
+    for name in names {
+        let mut found: Option[u32] = None
+        for row in named {
+            if row.name == name {
+                if row.unit.flags == 8 {
+                    return Error("cannot drop the opaque unit \(name)")
+                }
+                found = Some(row.unit.stream)
+            }
+        }
+        let Some(stream) = found else {
+            return Error("unknown unit \(name)")
+        }
+        list.push(mut streams, stream)
+    }
+    let mut out = if let Some(n) = keep {
+        keep_epochs(data, n) ?=> fault_text
+    } else {
+        clone(data)
+    }
+    for stream in streams {
+        match prune(out, stream) {
+            Ok(take next) => {
+                out = take next
+            },
+            // An earlier drop already removed this unit with its ancestor.
+            Error(CannotPrune(_)) => {},
+            Error(why) => return Error(fault_text(why)),
+        }
+    }
+    Ok(take out)
+}
+
+pub type PrunedTape {
+    data: Bytes,
+    text: String,
+    // The members of a JSON object, without its braces.
+    members: String,
+}
+
+/// `data` without the named units and without the epochs before the last `keep`.
+pub fn offline_prune(
+    data: Bytes,
+    names: List[String],
+    keep: Option[u64],
+) -> Result[PrunedTape, String] {
+    let before = intact(data)?
+    let raw = without(data, names, keep)?
+    let after = verify(raw) ?=> fault_text
+    if let Some(why) = unusable(after) {
+        return Error("pruning would leave a tape that does not verify: \(why)")
+    }
+    let was = totals(before)
+    let now = totals(after)
+    let old_index = scan(data) ?=> fault_text
+    let new_index = scan(raw) ?=> fault_text
+    let mut kept: Map[u32, u8] = map.new()
+    for unit in units(new_index) {
+        map.insert(mut kept, unit.stream, unit.flags)
+    }
+    let mut dropped = "["
+    let mut n = 0u64
+    for row in named_units(old_index) {
+        if row.unit.flags != 16
+            && option.copied(map.get(kept, row.unit.stream)) != Some(row.unit.flags) {
+            if n != 0 {
+                string.push(mut dropped, ",")
+            }
+            string.push(mut dropped, "\"\(row.name)\"")
+            n += 1
+        }
+    }
+    string.push(mut dropped, "]")
+    let blobs = before.blobs - after.blobs
+    Ok(PrunedTape(
+        data: take raw,
+        text: "dropped \(n) units and \(blobs) blobs",
+        members: "\"kept_recorded\":\(after.sealed),\"opaque\":\(now.opaque),\"pruned_now\":\(int.saturating_sub(now.pruned, was.pruned)),\"pruned_total\":\(now.pruned),\"blobs_before\":\(before.blobs),\"blobs_kept\":\(after.blobs),\"blobs_dropped\":\(blobs),\"dropped_units\":\(dropped)",
+    ))
+}
+
+/// Accepts a recording with an intact, supported header, even one that a crash cut short.
+pub fn offline_header(data: Bytes) -> Result[(), String] {
+    match verify(data) {
+        Error(UnsupportedFrame(_)) | Ok(_) => Ok(()),
+        Error(why) => Error(fault_text(why)),
+    }
+}
+
+// Only diagnose the container. Never expose recorded identity, argument, grant
+// or event bytes, and never turn a valid checksum into a replay verdict.
+pub fn offline_diagnose(data: Bytes, entry: Option[String]) -> Result[String, String] {
+    let index = scan(data) ?=> fault_text
+    let h = header(index)
+    if let Some(name) = entry {
+        if string.as_bytes(name) != h.identity {
+            return Error("recorded entry mismatch")
+        }
+    }
+    if !complete(index) {
+        return Error(fault_text(Incomplete))
+    }
+    let mut root = 0u64
+    let mut blobs = 0u64
+    let mut helpers = 0u64
+    for loc in blocks(index) {
+        if loc.stream == 0 {
+            root += 1
+        } else if loc.stream == 0xffffffff {
+            blobs += 1
+        } else {
+            helpers += 1
+        }
+    }
+    let kind = kind_name(h.kind)
+    Ok(
+        "format 36 \(kind), \(root) root blocks, \(helpers) helper blocks, \(blobs) blob blocks, block checksums intact",
+    )
+}

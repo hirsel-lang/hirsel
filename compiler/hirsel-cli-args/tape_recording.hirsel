@@ -1,366 +1,44 @@
-// Native `hirsel tape verify|inspect|prune|export` over format-36 recordings (docs/recording.md,
-// "Offline verification"). A missing file or a recording whose header is unreadable or
-// unsupported is refused (exit 2). After an intact header, a cut or damaged block is a gap
-// and verify reports Incomplete (exit 1); a blob whose bytes contradict its digest is
-// Violated (exit 1). Prune and inspect publish only from a Consistent recording.
+// Native `hirsel tape verify|inspect|prune|export` over recordings (docs/recording.md,
+// "Offline verification"). The caller supplies the codec, core_rt's format36. A tape the
+// codec refuses exits 2, and verify exits 1 on Incomplete or Violated.
 
-pub type Hash = Inline[u8, 32]
+// The size limit of `tape replay`.
+const MAX_TAPE_BYTES: u64 = 67108864u64
 
-const MAX_TAPE_BYTES: u64 = 16777216u64
+const MAX_SEALED_BYTES: u64 = 67125337u64
 
-const MAX_SEALED_BYTES: u64 = 16781401u64
+pub type Verdict: plain + key = Consistent | Violated | Incomplete
 
-pub type Gap {
-    kind: String,
-    block: u64,
-    message: String,
-}
+// Inspect says whether to show recorded bytes and digests. Prune names the units to drop and
+// the number of last epochs to keep.
+pub type Ask: key = Verify | Inspect(bool) | Prune(List[String], Option[u64]) | CheckHeader
 
-// Restrict consistency claims to histories with no cross-unit events. In this subset no
-// frame can reference a blob, so pruning removes the entire blob stream after verifying
-// every digest.
-pub type Scan {
-    details: String,
-    retained: Bytes,
-    blobs: Map[Hash, u64],
-    frames: u64,
-    show: bool,
-    sealed: bool,
-    gap: Option[Gap],
-    violations: List[Hash],
-}
-
-fn number(raw: Bytes, mut at: u64) -> Result[u64, String] {
-    pkg_archive_core.read_uleb(raw, mut at, int.U64_MAX)
-}
-
-fn byte_list(data: Bytes) -> String {
-    let mut out = "["
-    for i in 0u64 .. list.len(data) {
-        if i != 0 {
-            string.push(mut out, ", ")
-        }
-        string.push(mut out, "\(data[i])")
-    }
-    string.push(mut out, "]")
-    take out
-}
-
-fn header(raw: Bytes, mut state: Scan) -> Result[(), String] {
-    if list.len(raw) < 19 || list.word_le::[u16](raw, 0) != 36 || (raw[2] != 1 && raw[2] != 2) {
-        return Error("unsupported recording header")
-    }
-    let mut at = 19u64
-    let identity = pkg_archive_core.read_frame(raw, mut at)?
-    let revision = pkg_archive_core.read_digest(raw, mut at)?
-    if list.len(raw) - at < 21 {
-        return Error("truncated policy")
-    }
-    let policy: u32 = list.word_le(raw, at)
-    let limit: u64 = list.word_le(raw, at + 4)
-    let bound1: u64 = list.word_le(raw, at + 12)
-    let chooser = raw[at + 20]
-    if chooser != 0 && chooser != 2 {
-        return Error("invalid chooser")
-    }
-    at += 21
-    let arg = pkg_archive_core.read_frame(raw, mut at)?
-    let grants = pkg_archive_core.read_frame(raw, mut at)?
-    if !list.is_empty(grants) || at != list.len(raw) {
-        return Error("unsupported or malformed recording grants")
-    }
-    if state.show {
-        let id = std.hex.encode_slice(raw, 3, 19)
-        let rev = std.sha256.hex_of(revision)
-        state
-            .details = "format 36  kind \(raw[2])\nidentity \(string.lossy_utf8(identity))\nrevision \(rev)\ntape_id \(id)\nlimit \(limit)  charge_policy \(policy)  bound \(bound1)  chooser \(chooser)  arg_bytes \(list.len(arg))\narg \(byte_list(arg))  grants []\n"
-    }
-    Ok(())
-}
-
-type Blob {
-    digest: Hash,
-    size: u64,
-    left: u64,
-    hash: std.sha256.Sha256,
-}
-
-fn chunks(raw: Bytes, mut state: Scan, mut blob: Blob) -> Result[(), String] {
-    let mut at = 0u64
-    while at < list.len(raw) {
-        let tag = raw[at]
-        at += 1
-        if tag == 1 && blob.left == 0 {
-            blob.digest = pkg_archive_core.read_digest(raw, mut at)?
-            if map.contains(state.blobs, blob.digest) {
-                return Error("duplicate blob")
-            }
-            if at == list.len(raw) || raw[at] != 0 {
-                return Error("expected a raw blob")
-            }
-            at += 1
-            blob.size = number(raw, mut at)?
-            blob.left = blob.size
-            blob.hash = std.sha256.start()
-            std.sha256.add_byte(mut blob.hash, 0)
-        } else if tag != 2 || blob.left == 0 {
-            return Error("unexpected blob chunk")
-        }
-        let n = pkg_archive_core.read_uleb(raw, mut at, 65536)?
-        if n > list.len(raw) - at || n > blob.left || (n == 0 && blob.left != 0) {
-            return Error("bad blob length")
-        }
-        std.sha256.add(mut blob.hash, raw, at, at + n)
-        at += n
-        blob.left -= n
-        if blob.left == 0 {
-            if std.sha256.finish(blob.hash) != blob.digest {
-                list.push(mut state.violations, blob.digest)
-                continue
-            }
-            map.insert(mut state.blobs, blob.digest, blob.size)
-            if state.show {
-                string.push(
-                    mut state
-                        .details, "BLOB sha256:\(std.sha256.hex_of(blob.digest)) kind=RawBytes bytes=\(blob.size)\n",
-                )
-            }
-        }
-    }
-    Ok(())
-}
-
-fn ending(data: Bytes, mut at: u64) -> Result[String, String] {
-    let gap = number(data, mut at)?
-    if list.len(data) - at < 2 || data[at] != 0 || data[at + 1] > 3 {
-        return Error("bad end frame")
-    }
-    let kind = data[at + 1]
-    at += 2
-    let mut n = number(data, mut at)?
-    let mut spare = ""
-    if n == 18 {
-        let first = number(data, mut at)?
-        let second = number(data, mut at)?
-        spare = " spare=[\(first), \(second)]"
-        n = number(data, mut at)?
-    }
-    if n > 17 {
-        return Error("bad outcome")
-    }
-    let payload = pkg_archive_core.read_slice(
-        data,
-        mut at,
-        if n == 17 {
-            8
-        } else {
-            n
-        },
-    )?
-    let charge = number(data, mut at)?
-    if kind == 3 {
-        let mut i = 0u64
-        let _ = number(payload, mut i)?
-        if i != list.len(payload) || n == 17 || !string.is_empty(spare) || charge != 0 {
-            return Error("bad deadlock")
-        }
-    }
-    let how = if n == 17 {
-        "Digest"
-    } else {
-        "Literal"
-    }
-    Ok("END gap=\(gap) kind=\(kind) outcome=\(how)(\(byte_list(payload)))\(spare) charge=\(charge)")
-}
-
-fn frames(raw: Bytes, last: bool, mut state: Scan) -> Result[(), String] {
-    let mut at = 0u64
-    let mut count = 0u64
-    let mut chooses = 0u64
-    let mut task_id: Option[u64] = None
-    let mut ended = false
-    while at < list.len(raw) {
-        let tag = raw[at]
-        at += 1
-        let mut n = 1u64
-        let mut detail = ""
-        match tag {
-            6 => {
-                let gap = number(raw, mut at)?
-                let index = number(raw, mut at)?
-                chooses += 1
-                if state.show {
-                    detail = "CHOOSE gap=\(gap) index=\(index)"
-                }
-            },
-            12 if chooses >= 2 => {
-                n = number(raw, mut at)?
-                if state.show {
-                    detail = "REPEAT count=\(n)"
-                }
-            },
-            11 | 27 | 15 | 31 | 47 | 63 => {
-                let gap = number(raw, mut at)?
-                if tag & 16 != 0 {
-                    task_id = Some(number(raw, mut at)?)
-                }
-                let Some(t) = task_id else {
-                    return Error("missing task id")
-                }
-                if state.show {
-                    detail = if tag & 15 == 11 {
-                        "WAIT gap=\(gap) task=\(t)"
-                    } else {
-                        "TURN gap=\(gap) task=\(t) slice=\(tag & 32 != 0)"
-                    }
-                }
-            },
-            10 if last => {
-                detail = ending(raw, mut at)?
-                if at != list.len(raw) {
-                    return Error("data after END")
-                }
-                ended = true
-            },
-            _ => return Error("unsupported or misplaced frame \(tag)"),
-        }
-        if n == 0 || n > 1048576 - count {
-            return Error("invalid frame count")
-        }
-        if tag != 6 {
-            chooses = 0
-        }
-        if state.show {
-            if string.byte_len(state.details) > 8388608 {
-                return Error("inspection exceeds output budget")
-            }
-            string.push(mut state.details, "\(state.frames+1) \(detail)\n")
-        }
-        count += n
-        state.frames += n
-    }
-    if last != ended {
-        return Error("missing END")
-    }
-    Ok(())
-}
-
-fn cut(take state: Scan, kind: String, block: u64, what: String) -> Result[Scan, String] {
-    state.gap = Some(Gap(kind: clone(kind), block, message: "\(kind) at block \(block): \(what)"))
-    Ok(take state)
-}
-
-pub fn scan(data: Bytes, show: bool, prune1: bool) -> Result[Scan, String] {
-    let mut state = Scan(
-        details: "",
-        retained: [],
-        blobs: map.new(),
-        frames: 0,
-        show,
-        sealed: false,
-        gap: None,
-        violations: [],
-    )
-    let mut blob = Blob(digest: [0; 32], size: 0, left: 0, hash: std.sha256.start())
-    let mut at = 0u64
-    let mut block = 0u64
-    let mut root = 0u64
-    let mut next_blob = 0u64
-    while at < list.len(data) {
-        if state.sealed {
-            return Error("unsupported block after the root END at \(at)")
-        }
-        let intact = list.len(data) - at >= 28 && list.slice(data, at + 1, at + 4) == b"HTB"
-        let n: u64 = if intact {
-            int.widen(list.word_le::[u32](data, at + 16))
-        } else {
-            0
-        }
-        if root == 0 && (!intact || n > list.len(data) - at - 28) {
-            return Error("unreadable or truncated recording header")
-        }
-        if !intact {
-            if list.len(data) - at < 28 {
-                return cut(take state, "Truncated", block, "the block header is cut short")
-            }
-            return cut(take state, "Unreadable", block, "the block has no HTB marker")
-        }
-        if n > 1048576 {
-            return cut(take state, "Unreadable", block, "the block length is out of range")
-        }
-        if n > list.len(data) - at - 28 {
-            return cut(take state, "Truncated", block, "the block body is cut short")
-        }
-        let flag = data[at]
-        let stream: u32 = list.word_le(data, at + 4)
-        let seq: u64 = list.word_le(data, at + 8)
-        let end = at + 20 + n
-        let mut hash = std.check.start()
-        std.check.add(mut hash, data, 23, 39)
-        std.check.add(mut hash, data, at, end)
-        if std.check.finish(hash) != list.word_le::[u64](data, end) {
-            if root == 0 {
-                return Error("unreadable or truncated recording header")
-            }
-            return cut(take state, "Unreadable", block, "the block checksum does not match")
-        }
-        let raw = list.slice(data, at + 20, end)
-        if stream == 0 && seq == root && (flag == 0 || flag == 2) {
-            if root == 0 {
-                if flag != 0 {
-                    return Error("bad header flags")
-                }
-                header(raw, mut state)?
-            } else {
-                if root == 1 && show {
-                    string.push(mut state.details, "root\n")
-                }
-                frames(raw, flag == 2, mut state)?
-                state.sealed = flag == 2
-            }
-            if prune1 {
-                list.append(mut state.retained, list.slice(data, at, end + 8))
-            }
-            root += 1
-        } else if stream == 4294967295 && root > 0 && flag == 0 && seq == next_blob {
-            chunks(raw, mut state, mut blob)?
-            next_blob += 1
-        } else {
-            return Error("unsupported stream or invalid sequence at \(at)")
-        }
-        at = end + 8
-        block += 1
-    }
-    if root == 0 {
-        return Error("unreadable or truncated recording header")
-    }
-    if blob.left != 0 {
-        return cut(take state, "Truncated", block, "the blob stream ends inside a blob")
-    }
-    if !state.sealed {
-        return cut(take state, "Truncated", block, "the root stream has no END")
-    }
-    Ok(take state)
+pub type Reading {
+    verdict: Verdict,
+    text: String,
+    detail: List[String],
+    // Verify's and inspect's JSON object, or the members prune adds beside "file".
+    json: String,
+    // The pruned recording.
+    data: Bytes,
 }
 
 pub type Job {
     path: String,
     out: Option[String],
     key: Option[String],
-    inspect: bool,
-    pruning: bool,
-    exporting: bool,
+    credentials: bool,
+    drop_units: List[String],
+    keep: Option[u64],
 }
 
 pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
     let Some(path) = view req.positional else {
         return Error("expected TAPE")
     }
-    let inspect = cmd.name == "tape inspect"
-    let pruning = cmd.name == "tape prune"
-    let exporting = cmd.name == "tape export"
     let mut credentials = false
-    let mut keep = false
+    let mut keep: Option[u64] = None
+    let mut drop_units: List[String] = []
     let mut out: Option[String] = None
     let mut key: Option[String] = None
     for opt in req.options {
@@ -373,11 +51,11 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
                 if s == "root" {
                     return Error("cannot drop root")
                 }
-                return Error("explicit unit pruning requires a multi-unit recording")
+                list.push(mut drop_units, clone(s))
             }
             if flag == "--keep-last-epochs" {
-                let _: u64 = int.parse(s) ?=> |_| "invalid epoch count"
-                keep = true
+                let n: u64 = int.parse(s) ?=> |_| "invalid epoch count"
+                keep = Some(n)
             }
             if flag == "--out" {
                 out = Some(clone(s))
@@ -387,16 +65,13 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
             }
         }
     }
-    if pruning && !keep {
+    if cmd.name == "tape prune" && keep == None && list.is_empty(drop_units) {
         return Error("supply at least one --drop-unit UNIT or --keep-last-epochs N")
     }
-    if inspect && !credentials {
-        return Error("tape inspect requires --include-credentials")
-    }
-    if exporting && key == None {
+    if cmd.name == "tape export" && key == None {
         return Error("expected --key-file FILE")
     }
-    if (inspect || pruning || exporting) && out == None {
+    if out == None && (credentials || cmd.name == "tape prune" || cmd.name == "tape export") {
         return Error("expected --out FILE")
     }
     if let Some(o) = view out {
@@ -404,43 +79,20 @@ pub fn job(cmd: table.Command, req: parse.Request) -> Result[Job, String] {
             return Error("--out must be a relative path beneath the working directory")
         }
     }
-    Ok(Job(path: clone(path), out: take out, key: take key, inspect, pruning, exporting))
+    Ok(Job(
+        path: clone(path),
+        out: take out,
+        key: take key,
+        credentials,
+        drop_units: take drop_units,
+        keep,
+    ))
 }
 
 fn quoted(text: String) -> String {
     let mut s = ""
     std.json.push_quoted(mut s, text)
     take s
-}
-
-fn mismatch(digest: Hash) -> String {
-    "blob sha256:\(std.sha256.hex_of(digest)) does not hash to its digest"
-}
-
-fn report(verdict: String, state: Scan) -> String {
-    let mut violations = "["
-    for i in 0u64 .. list.len(state.violations) {
-        if i != 0 {
-            string.push(mut violations, ",")
-        }
-        let digest = std.sha256.hex_of(state.violations[i])
-        string.push(
-            mut violations, "{\"kind\":\"BlobDigestMismatch\",\"check\":\"C2\",\"digest\":\"sha256:\(digest)\",\"message\":\"\(mismatch(state.violations[i]))\"}",
-        )
-    }
-    string.push(mut violations, "]")
-    let gaps = match view state.gap {
-        Some(
-            g,
-        ) => "[{\"kind\":\(quoted(g.kind)),\"unit\":\"root\",\"block\":\(g.block),\"message\":\(quoted(g.message))}]",
-        None => "[]",
-    }
-    let sealed = if state.sealed {
-        1
-    } else {
-        0
-    }
-    "{\"verdict\":\"\(verdict)\",\"sealed\":\(sealed),\"opaque\":0,\"pruned\":0,\"blobs\":\(map.len(state.blobs)),\"violations\":\(violations),\"unproven\":[],\"gaps\":\(gaps)}"
 }
 
 fn success(
@@ -470,42 +122,29 @@ fn success(
     )
 }
 
-fn counts(verdict: String, state: Scan) -> String {
-    let sealed = if state.sealed {
-        1
-    } else {
-        0
-    }
-    "\(verdict) (sealed: \(sealed), opaque: 0, pruned: 0, blobs: \(map.len(state.blobs)))"
-}
-
-fn negative(cmd: table.Command, json: bool, verdict: String, state: Scan) -> render.Output {
-    let violated = !list.is_empty(state.violations)
-    let word = if violated {
-        "violated"
-    } else {
-        "incomplete"
-    }
-    let summary = counts(word, state)
+fn negative(cmd: table.Command, json: bool, read: Reading) -> render.Output {
     if !json {
-        let mut text = "verify: \(summary)\n"
-        for digest in state.violations {
-            string.push(mut text, "verify: \(mismatch(digest))\n")
-        }
-        if let Some(g) = view state.gap {
-            string.push(mut text, "verify: gap: \(g.message)\n")
+        let mut text = "verify: \(read.text)\n"
+        for line in read.detail {
+            string.push(mut text, "verify: \(line)\n")
         }
         return render.Output(status: 1, out: "", err: take text)
+    }
+    let violated = read.verdict == Violated
+    let verdict = if violated {
+        "Violated"
+    } else {
+        "Incomplete"
     }
     let (code, concern) = if violated {
         ("failed", "refusal")
     } else {
         ("data_incomplete", "gap")
     }
-    let message = quoted(summary)
+    let message = quoted(read.text)
     render.Output(
         status: 1,
-        out: "{\"v\":2,\"command\":\(quoted(cmd.name)),\"contract\":\"read\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"\(verdict)\",\"effect\":\"none\"},\"result\":\(report(verdict, state)),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(concern)\",\"code\":\"\(code)\",\"message\":\(message)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"negative\",\"message\":\(message),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
+        out: "{\"v\":2,\"command\":\(quoted(cmd.name)),\"contract\":\"read\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"\(verdict)\",\"effect\":\"none\"},\"result\":\(read.json),\"diagnostics\":[{\"severity\":\"error\",\"kind\":\"\(concern)\",\"code\":\"\(code)\",\"message\":\(message)}],\"error\":{\"code\":\"\(code)\",\"exit_class\":\"negative\",\"message\":\(message),\"retry\":{\"kind\":\"none\"}},\"next\":[]}\n",
         err: "",
     )
 }
@@ -518,55 +157,51 @@ fn refused(cmd: table.Command, why: String, json: bool) -> render.Output {
     render.Output(status: 2, out: "", err: "verify: refused: \(why)\n")
 }
 
-pub type Answer {
+type Answer {
     publish: Option[(String, Bytes)],
     output: render.Output,
 }
 
-/// The verdict for `data`, and the file to publish when the command writes one. A refusal
-/// (Error) is an unsupported recording, or a prune or inspect of one that is not Consistent.
-pub fn answer(cmd: table.Command, request: Job, data: Bytes, json: bool) -> Result[Answer, String] {
-    let state = scan(data, request.inspect, request.pruning)?
-    let verdict = if !list.is_empty(state.violations) {
-        "Violated"
-    } else if option.is_some(state.gap) {
-        "Incomplete"
-    } else {
-        "Consistent"
+fn answer(
+    cmd: table.Command,
+    request: Job,
+    data: Bytes,
+    json: bool,
+    codec: scoped fn(Ask, Bytes) -> Result[Reading, String],
+) -> Result[Answer, String] {
+    if cmd.name == "tape verify" {
+        let read = codec(Verify, data)?
+        let output = if read.verdict == Consistent {
+            success(cmd, json, read.json, "verify: \(read.text)", false)
+        } else {
+            negative(cmd, json, read)
+        }
+        return Ok(Answer(publish: None, output: take output))
     }
-    let n = map.len(state.blobs)
-    let Some(out) = view request.out else {
-        if verdict != "Consistent" {
-            return Ok(Answer(publish: None, output: negative(cmd, json, verdict, state)))
+    if cmd.name == "tape inspect" {
+        let read = codec(Inspect(request.credentials), data)?
+        let Some(out) = view request.out else {
+            let text = match string.strip_suffix(read.text, "\n") {
+                Some(rest) => clone(rest),
+                None => clone(read.text),
+            }
+            return Ok(Answer(publish: None, output: success(cmd, json, read.json, text, false)))
         }
         return Ok(Answer(
-            publish: None,
-            output: success(
-                cmd,
-                json,
-                report(verdict, state), "verify: \(counts("consistent", state))",
-                false,
-            ),
-        ))
-    }
-    if verdict != "Consistent" {
-        let why = match view state.gap {
-            Some(g) if verdict == "Incomplete" => clone(g.message),
-            _ => "a blob does not hash to its digest",
-        }
-        return Error("\(cmd.name) needs a Consistent recording: \(why)")
-    }
-    if request.inspect {
-        return Ok(Answer(
-            publish: Some((clone(out), clone(string.as_bytes(state.details)))),
+            publish: Some((clone(out), clone(string.as_bytes(read.text)))),
             output: success(cmd, json, "{\"file\":\(quoted(out))}", clone(out), true),
         ))
     }
+    let Some(out) = view request.out else {
+        return Error("expected --out FILE")
+    }
+    let read = codec(Prune(clone(request.drop_units), request.keep), data)?
     Ok(Answer(
-        publish: Some((clone(out), clone(state.retained))),
+        publish: Some((clone(out), clone(read.data))),
         output: success(
             cmd,
-            json, "{\"file\":\(quoted(out)),\"kept_recorded\":1,\"opaque\":0,\"pruned_now\":0,\"pruned_total\":0,\"blobs_before\":\(n),\"blobs_kept\":0,\"blobs_dropped\":\(n),\"dropped_units\":[]}", "dropped \(n) blobs",
+            json, "{\"file\":\(quoted(out)),\(read.json)}",
+            clone(read.text),
             true,
         ),
     ))
@@ -610,10 +245,10 @@ fn load(d: Dir, path: String) -> Result[Bytes, String] waits {
         Ok(
             (),
         ) if list.len(raw) > MAX_TAPE_BYTES
-            && !tape_seal.is_sealed(raw) => Error("\(path) exceeds 16 MiB"),
+            && !tape_seal.is_sealed(raw) => Error("\(path) exceeds 64 MiB"),
         Ok(()) => Ok(take raw),
         Error(ReadError(Io(NotFound))) => Error("missing file: \(path)"),
-        Error(TooLarge(_)) => Error("\(path) exceeds 16 MiB"),
+        Error(TooLarge(_)) => Error("\(path) exceeds 64 MiB"),
         Error(_) => Error("cannot read \(path)"),
     }
 }
@@ -635,6 +270,7 @@ fn export(
     request: Job,
     data: Bytes,
     json: bool,
+    codec: scoped fn(Ask, Bytes) -> Result[Reading, String],
     salt: scoped fn() -> Bytes waits,
 ) -> Result[Answer, String] waits {
     let (Some(key_path), Some(out)) = (view request.key, view request.out) else {
@@ -643,7 +279,7 @@ fn export(
     if tape_seal.is_sealed(data) {
         return Error("the tape is already sealed")
     }
-    service_commands.check_header(data)?
+    let _ = codec(CheckHeader, data)?
     let mut root = load_key(d, key_path)?
     let sealed = tape_seal.seal(root, salt(), data)
     secret_crypto.zero_bytes(mut root)
@@ -674,6 +310,7 @@ pub fn serve(
     d: Dir,
     commands: List[table.Command],
     request: parse.Request,
+    codec: scoped fn(Ask, Bytes) -> Result[Reading, String],
     salt: scoped fn() -> Bytes waits,
 ) -> render.Output waits {
     let cmd = commands[request.command]
@@ -687,11 +324,11 @@ pub fn serve(
         Error(why) => return refused(cmd, why, json),
     }
     let path = clone(work.path)
-    let outcome = if work.exporting {
-        export(d, cmd, work, raw, json, salt)
+    let outcome = if cmd.name == "tape export" {
+        export(d, cmd, work, raw, json, codec, salt)
     } else {
         match unsealed(d, work, take raw) {
-            Ok(take plain) => answer(cmd, work, plain, json),
+            Ok(take plain) => answer(cmd, work, plain, json, codec),
             Error(why) => Error(clone(why)),
         }
     }

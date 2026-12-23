@@ -1,0 +1,112 @@
+const PROGRAM: String =
+    "pub fn main(c: Clock, t: Tasks) -> Result[(), Exit] waits {\n    let first = host.mono_ns(c)\n    let (still, _hand) = provide.clock(first, host.wall_ms(c))\n    if host.mono_ns(still) != first || host.mono_ns(c) < first {\n        return Error(Exit(status: 3))\n    }\n    Ok(())\n}\n"
+
+const MANIFEST: String =
+    "pkg_v1.Package(name: \"local/clock_reads\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([Clock, Tasks]))))\n"
+
+fn ran(s: cli.Site, line: String, status: u8) -> cli.Ran waits {
+    let ran = cli.run_as(s, "hirsel", line)
+    if ran.status != status {
+        fail("\(line) exited \(ran.status), want \(status)\n\(ran.out)\(ran.err)")
+    }
+    take ran
+}
+
+fn refused(s: cli.Site, line: String, status: u8, reason: String) waits {
+    let ran = ran(s, line, status)
+    cli.contains(line, ran.err, reason)
+}
+
+// `tape` with its blocks after the header replaced by one closed root block, whose checksum
+// is right, holding `frames` (docs/spec/unit-stream-format.md, "Blocks").
+fn with_root(tape: Bytes, frames: Bytes) -> Bytes {
+    let size: u32 = list.word_le(tape, 16)
+    let mut out = clone(list.slice(tape, 0, int.widen::[u32, u64](size) + 28))
+    let mut block = b"\x02HTB\x00\x00\x00\x00"
+    list.put_word_le(mut block, 1u64)
+    list.put_word_le(mut block, int.narrow::[u64, u32](list.len(frames)))
+    list.append(mut block, frames)
+    let mut sum = std.check.start()
+    std.check.add(mut sum, tape, 23, 39)
+    std.check.add(mut sum, block, 0, list.len(block))
+    list.append(mut out, block)
+    list.put_word_le(mut out, std.check.finish(sum))
+    take out
+}
+
+@test
+fn every_tape_command_reads_what_run_record_wrote_and_names_what_is_wrong_with_the_rest(
+    root: Dir,
+    x: Exec,
+) waits {
+    let s = cli.site(root, x, "tape")
+    cli.put(s, "reads/main.hirsel", PROGRAM)
+    cli.put(s, "reads/hirsel.hdata", MANIFEST)
+    let _ = ran(s, "lock reads", 0)
+    let _ = ran(s, "run reads --record a.tape", 0)
+    let tape = cli.get_bytes(s, "a.tape")
+
+    let shown = ran(s, "tape inspect a.tape", 0)
+    cli.contains("inspect", shown.out, "credential-bearing")
+    cli.contains("inspect", shown.out, "GRANT")
+    cli.contains("inspect", shown.out, "DONE")
+    assert(!string.contains(shown.out, "answer="))
+    refused(s, "tape inspect a.tape --include-credentials", 2, "expected --out FILE")
+    let _ = ran(s, "tape inspect a.tape --include-credentials --out a.txt", 0)
+    cli.contains("a.txt", cli.get(s, "a.txt"), "answer=")
+
+    cli.contains("verify", ran(s, "tape verify a.tape", 0).out, "consistent")
+    let _ = ran(s, "tape prune a.tape --keep-last-epochs 1 --out p.tape", 0)
+    let _ = ran(s, "tape verify p.tape", 0)
+
+    let mut key: Bytes = []
+    list.fill(mut key, 32, 7u8)
+    cli.put_bytes(s, "key", key)
+    let _ = ran(s, "tape export p.tape --key-file key --out p.htseal", 0)
+    let _ = ran(s, "tape verify p.htseal --key-file key", 0)
+    let _ = ran(s, "tape replay a.tape", 0)
+    let _ = ran(s, "tape replay p.tape", 0)
+    assert(cli.get_bytes(s, "a.tape") == tape)
+
+    let size = list.len(tape)
+    cli.put_bytes(s, "cut.tape", list.slice(tape, 0, size - 1))
+    let mut flipped = clone(tape)
+    flipped[size - 1] = flipped[size - 1] ^ 1
+    cli.put_bytes(s, "flipped.tape", flipped)
+    refused(s, "tape verify cut.tape", 1, "Truncated")
+    refused(s, "tape verify flipped.tape", 1, "Unreadable")
+
+    cli.put_bytes(s, "header.tape", list.slice(tape, 0, 20))
+    cli.put_bytes(s, "frame.tape", with_root(tape, [0, 10, 0, 0, 0, 0, 0]))
+    let mut older = clone(tape)
+    older[20] = 35
+    let mut sum = std.check.start()
+    let header: u32 = list.word_le(tape, 16)
+    let end = int.widen::[u32, u64](header) + 20
+    std.check.add(mut sum, older, 23, 39)
+    std.check.add(mut sum, older, 0, end)
+    let mut word: Bytes = []
+    list.put_word_le(mut word, std.check.finish(sum))
+    for i in 0u64 .. 8 {
+        older[end + i] = word[i]
+    }
+    cli.put_bytes(s, "older.tape", older)
+    refused(s, "tape verify header.tape", 2, "truncated recording")
+    refused(s, "tape verify frame.tape", 2, "unsupported recording frame 0")
+    refused(s, "tape verify older.tape", 2, "unsupported recording version 35")
+
+    for (
+        name,
+        reason,
+    ) in [
+        ("cut", "Truncated"),
+        ("flipped", "Unreadable"),
+        ("header", "truncated recording"),
+        ("frame", "unsupported recording frame 0"),
+        ("older", "unsupported recording version 35"),
+    ] {
+        refused(s, "tape inspect \(name).tape", 2, reason)
+        refused(s, "tape prune \(name).tape --keep-last-epochs 1 --out no.tape", 2, reason)
+        cli.absent(s, "no.tape")
+    }
+}

@@ -656,10 +656,15 @@ treated as **credential-bearing**:
   recording header, publishes only a complete file and refuses an existing destination. The copy
   carries no assembly pin. `tape verify`, `tape inspect` and `tape prune` read a sealed tape
   with the same `--key-file`, and `prune` writes its result unsealed.
-- `hirsel tape inspect PATH --include-credentials --out FILE` writes the header and
-  stored frames to a new owner-only file. Frame positions start at one in each stream.
-  A `REPEAT` occupies the positions of its expanded choices. A `TRUNCATED` record marks
-  an incomplete stream. In JSON mode the result document names the destination file.
+- `hirsel tape inspect PATH` prints the program identity, revision, sizes, every unit with its
+  frame counts by kind, and the kind and size of every blob. It never prints recorded bytes or
+  their digests, and it always says that the recording is credential-bearing.
+  `--include-credentials --out FILE` writes the argument, grants, blob digests and every frame
+  with its bytes to a new owner-only file. Frame positions start at one in the root stream and
+  at zero, its `ENTRY`, in a helper stream. A `REPEAT` occupies the positions of its expanded
+  choices, and `DATA` counts as part of the frame it continues. In JSON mode the result document
+  names the destination file. `inspect` refuses a cut, damaged or violated recording with exit
+  `2`; `tape verify` says what is wrong with it.
 - it is never redacted in place, since a replay needs its bytes exactly.
 
 For targeted capture the source host uses the export key to seal the completed Run
@@ -1541,7 +1546,7 @@ between units moves as its designation, never as bytes.
 ### Offline verification
 
 `hirsel tape verify TAPE [--key-file FILE] [--json]` checks a recording's structural integrity and cross-unit
-history consistency offline via `hirsel_tape_format::verify`, without executing guest code,
+history consistency offline with `core_rt.format36`, the codec that records and replays, without executing guest code,
 requiring a compiler or binary, or printing payload bytes. It accepts both raw `.tape` files
 and sealed `.htseal` recordings (with `--key-file` when sealed) and requires no
 `--include-credentials` flag because every violation witness is redacted.
@@ -1615,9 +1620,10 @@ whatever else is missing.
   per gap. The JSON envelope carries `result.verdict`, refusal code `failed` (Violated) or
   `data_incomplete` (Incomplete), and redacted `result.violations`, `result.unproven` and
   `result.gaps` entries carrying `kind`, `message`, and structural fields.
-- Exit `2` (refused): missing/unreadable file, missing tape key for `.htseal`, or
-  `UnsupportedFormat`, printing `verify: refused: <reason>` on stderr (or invalid-input JSON
-  envelope).
+- Exit `2` (refused): missing/unreadable file, missing tape key for `.htseal`, a header that is
+  cut or damaged, or an unknown version or frame, printing `verify: refused: <reason>` on stderr
+  (or invalid-input JSON envelope). The reason ends in `truncated recording`,
+  `damaged at block N`, `unsupported recording version V` or `unsupported recording frame T`.
 
 ### Bounded epoch-unit recordings
 
@@ -1641,8 +1647,12 @@ recording size both offline and live without breaking replay or offline consiste
   blobs still referenced by `root` or surviving siblings (even when allocated by a pruned epoch)
   are retained and re-numbered `seq = 0, 1, ...`, ending with stream `0`'s `END` block last.
   Accepts raw `.tape` and sealed `.htseal` inputs and stages output atomically without clobbering
-  `FILE`. Refuses to drop `root`, opaque streams, unknown units, or unfinished/truncated streams
-  (exit `2`).
+  `FILE`. Epochs are chosen before named units are dropped. Refuses to drop `root`, opaque
+  streams, unknown units, or unfinished/truncated streams, and refuses a tape that is cut,
+  damaged or violated (exit `2`). It verifies its result before writing: the result has no
+  violation, no unproven check and no gap other than `Pruned` and `Opaque`. A tape that lost a
+  unit therefore verifies `Incomplete` (exit `1`), one gap per dropped unit; one that only lost
+  unused blobs stays `Consistent`.
 - **Live bounded flight recorder (`HIRSEL_RECORD_KEEP_EPOCHS=K`):** Read and removed from the
   environment alongside `HIRSEL_RECORD` before any `Env` grant snapshot (invisible to the guest
   per `CAP-9`; unset keeps all streams). When set to a nonnegative integer `K`, active streams

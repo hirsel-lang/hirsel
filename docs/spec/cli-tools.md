@@ -196,9 +196,9 @@ on the rollback command.
 
 ## Tape commands
 
-Hirsel cannot capture or replay a tape. `verify`, `inspect`, `prune` and `export` read an
-existing tape offline and run no program. Every tape is
-[credential-bearing](../recording.md#credentials), pruned and exported copies included.
+`verify`, `inspect`, `prune` and `export` read an existing tape offline and run no program.
+Every tape is [credential-bearing](../recording.md#credentials), pruned and exported copies
+included.
 `TAPE` and `FILE` are paths below the working directory. An absolute path, or one that leaves
 the directory with `..`, is refused with exit 2 before any file is written.
 
@@ -206,10 +206,10 @@ the directory with `..`, is refused with exit 2 before any file is written.
 |---|---|
 | `hirsel tape capture GROUP --for DURATION [--context NAME] [--json]` | Exits 75 with `there is no recording runtime entry for capture` and contacts no host. On a recording-capable runtime it requests one recorded serving start on the pinned host. `GROUP` may include an incarnation. The duration is positive and begins at Ready. On success the CLI saves the complete sealed tape to a new owner-only file and reports its path, including in JSON. A refusal or interrupted transfer publishes no file. See [Targeted capture](launch.md#targeted-capture). |
 | `hirsel tape export TAPE --key-file FILE --out FILE [--json]` | Creates a [sealed tape](../recording.md#credentials) under the 32-byte key in `--key-file`. |
-| `hirsel tape inspect TAPE --include-credentials --out FILE [--key-file FILE]` | Writes credential-bearing frame details to a private file. |
-| `hirsel tape prune TAPE --out FILE [--drop-unit UNIT]... [--keep-last-epochs N] [--key-file FILE] [--json]` | Prunes finished child streams into 40-byte `PRUNED` tombstones with transitive `BLOB_STREAM` garbage collection on raw or sealed (`.htseal`) recordings, publishing an unsealed copy atomically without clobbering `FILE` ([bounded epoch-unit recordings](../recording.md#bounded-epoch-unit-recordings)). Refuses to drop `root`, opaque units, or unfinished/truncated streams (exit `2`). |
-| `hirsel tape replay FILE [--candidate DIR\|IMAGE] [--entry NAME] [--json]` | Exits 75 with `there is no recording runtime entry for replay`. See the [desk replay contract](../recording.md#desk-replay) for recording-capable runtimes. |
-| `hirsel tape verify TAPE [--key-file FILE] [--json]` | Verifies block, `BLOB_STREAM` SHA-256, and cross-unit history consistency (`C1`–`C7`) offline on raw or sealed (`.htseal`) recordings without executing guest code or printing payload bytes ([offline verification](../recording.md#offline-verification)). Exits `0` when Consistent, `1` when Violated (intact evidence of a contradiction) or Incomplete (truncated, unreadable, opaque or pruned history leaves checks unproven) with minimal redacted witnesses and gaps, and `2` on refusal (missing file or unsupported format). |
+| `hirsel tape inspect TAPE [--include-credentials] [--out FILE] [--key-file FILE] [--json]` | Shows the units, frame counts by kind and sizes of a recording, never its recorded bytes. `--include-credentials` needs `--out` and adds every recorded byte to that private file. |
+| `hirsel tape prune TAPE --out FILE [--drop-unit UNIT]... [--keep-last-epochs N] [--key-file FILE] [--json]` | Prunes finished child streams into 40-byte `PRUNED` tombstones with transitive `BLOB_STREAM` garbage collection on raw or sealed (`.htseal`) recordings, publishing an unsealed copy atomically without clobbering `FILE` ([bounded epoch-unit recordings](../recording.md#bounded-epoch-unit-recordings)). Refuses to drop `root`, opaque units, or unfinished/truncated streams, and refuses a cut, damaged or violated recording (exit `2`). |
+| `hirsel tape replay FILE [--candidate DIR\|IMAGE] [--entry NAME] [--json]` | Runs the retained image of a `hirsel run --record` tape with its recorded observations and no program grants ([desk replay](../recording.md#desk-replay)). |
+| `hirsel tape verify TAPE [--key-file FILE] [--json]` | Verifies block, `BLOB_STREAM` SHA-256, and cross-unit history consistency (`C1`–`C7`) offline on raw or sealed (`.htseal`) recordings without executing guest code or printing payload bytes ([offline verification](../recording.md#offline-verification)). Exits `0` when Consistent, `1` when Violated (intact evidence of a contradiction) or Incomplete (truncated, unreadable, opaque or pruned history leaves checks unproven) with minimal redacted witnesses and gaps, and `2` on refusal (missing file, unreadable header, unsupported version or unknown frame). |
 
 ## Debug commands
 
