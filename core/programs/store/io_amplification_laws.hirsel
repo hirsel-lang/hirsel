@@ -249,3 +249,196 @@ fn directory_io_amplification_per_operation(tasks: Tasks) -> Result[(), Error] w
     io_expect(cold, 1, "repeated scan", 0, 0, (0, 0))?
     Ok(())
 }
+
+// One small span crosses a table leaf, an inline cell and a log. The fork
+// shares every table page and differs only in the log's last entry.
+@test
+fn cold_checkpoint_change_reads(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(40421)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(40421), CSIM_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
+    let mut db = open_funded(tasks, dir, c, r, cold_fork_options())?
+    let mut d = declare(db, Migrate)?
+    let declared = declare_table_with(mut d, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    let rows = finish(mut d, take declared)?
+    let setting = declare_cell(mut d, "setting", std.codec.of_u64())?
+    let events = declare_log(mut d, "events", std.codec.of_u64(), Forever)?
+    let _ = seal(mut db, take d)?
+    for batch in 0u64 .. 32 {
+        let Committed(
+            _,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), copy_env(setting), batch),
+            fn(mut tx, args) -> Result[(), Error] {
+                for key in args.2 * 64 .. (args.2 + 1) * 64 {
+                    put(mut tx, args.0, key, write_amp_incompressible(key, 768))?
+                }
+                if args.2 == 0 {
+                    cell_set(mut tx, args.1, 42u64)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("span fixture did not commit")
+        }
+    }
+    log_diff_write(mut db, None, events, 0, 1, 10, 0)?
+    let base = snapshot(db)
+    let _ = fork(mut db, "before", base)?
+    log_diff_write(mut db, None, events, 1, 2, 10, 0)?
+    let _ = checkpoint(mut db)?
+    let lo = catalog.logical_key(rows.id, types.key_word(2047))?
+    let hi = catalog.prefix(events.binding.id + 1)?
+    let log_key = catalog.prefix(events.binding.id)?
+    let warm = span_changes(reader(db)?, snapshot(db), lo, hi)?
+    if list.len(warm) != 4
+        || warm[0].tree_key != lo
+        || warm[0].value != Some(arc.new(view_law_stored(write_amp_incompressible(2047, 768))))
+        || published_cell(setting, warm[1])? != Some(published_test_word(42))
+        || published_log(events, warm[2])? != Some(published_test_word(10))
+        || published_log(events, warm[3])? != Some(published_test_word(11)) {
+        fail("loaded span differs from the committed rows")
+    }
+    let depth: u64 = {
+        let head = snapshot(db)
+        let child = option
+            .unwrap(page_layout.collection_child(
+            head.roots.collections.root,
+            catalog.prefix(rows.id)?,
+        ))
+        int.widen(page_layout.level(page_layout.image_of(child))) + 1
+    }
+    close(take db)?
+    drop(take dir)
+    let image = sim_disk_unmount(take root, take server)
+    let m = cold_fork_mount(tasks, c, take image, 40422)?
+    let reopened = cold_fork_reopen(tasks, c, r, m.dir, cold_fork_options().resident_limit)?
+    let (rd, head) = lookahead_lazy(reopened)?
+    let before = snapshot_of(reopened, option.unwrap(branch(reopened, "before")))?
+    host.sync_dir(m.root) ?=> Io
+    let streamed = bound bytes 262144 {
+        cold_span_matches(rd, head, lo, hi, warm)
+    }
+    let Ok(Ok(())) = take streamed else {
+        fail("the first span must fit the query budget")
+    }
+    host.sync_dir(m.root) ?=> Io
+    let other = app_reader(reader(reopened)?)
+    let again = bound bytes 262144 {
+        span_changes(other, head, lo, hi)
+    }
+    let Ok(Ok(all)) = take again else {
+        fail("the collected span must fit the query budget")
+    }
+    if !same_rows(all, warm, 0, 4) {
+        fail("the collected span differs from the loaded tree")
+    }
+    host.sync_dir(m.root) ?=> Io
+    let limits = Limits(rows: 4, byte_limit: 4096, postings: 4096)
+    let initial = bound bytes 262144 {
+        changes_page(rd, None, head, lo, hi, limits)
+    }
+    let Ok(Ok(page)) = take initial else {
+        fail("the initial page must fit the query budget")
+    }
+    if !same_rows(page.changes, warm, 0, 3)
+        || page.bounds != [clone(log_key)]
+        || page.next != Some(clone(warm[3].tree_key)) {
+        fail("the log bounds take one slot on the first page")
+    }
+    let rest = bound bytes 262144 {
+        changes_page(rd, None, head, option.unwrap(clone(page.next)), hi, limits)
+    }
+    let Ok(Ok(last)) = take rest else {
+        fail("the continuation must fit the query budget")
+    }
+    if !same_rows(last.changes, warm, 3, 1)
+        || list.len(last.bounds) != 0
+        || option.is_some(last.next) {
+        fail("the last page must hold just the second log row")
+    }
+    let diff = bound bytes 262144 {
+        changes(rd, before, head)
+    }
+    let Ok(Ok(delta)) = take diff else {
+        fail("the shared table must be skipped")
+    }
+    if !same_rows(delta.rows, warm, 3, 1) || delta.bounds != [clone(log_key)] {
+        fail("only the second log row and the bounds changed")
+    }
+    let part = bound bytes 262144 {
+        changes_page(rd, Some(clone(before)), head, lo, hi, limits)
+    }
+    let Ok(Ok(changed)) = take part else {
+        fail("the change page must fit the query budget")
+    }
+    if !same_rows(changed.changes, delta.rows, 0, 1)
+        || changed.bounds != delta.bounds
+        || option.is_some(changed.next) {
+        fail("the change page must agree with the whole diff")
+    }
+    let tail = bound bytes 262144 {
+        window_changes(rd, before, head, events, 2)
+    }
+    let Ok(Ok(added)) = take tail else {
+        fail("the log window must fit the query budget")
+    }
+    if !same_rows(added, delta.rows, 0, 1) {
+        fail("the window gained only the second log row")
+    }
+    host.sync_dir(m.root) ?=> Io
+    let mut indexed = clone(head)
+    indexed.roots.collections.root = page_layout.empty(0, 0, CollectionMap)
+    let listed = bound bytes 262144 {
+        cold_span_matches(rd, indexed, lo, hi, warm)
+    }
+    let Ok(Ok(())) = take listed else {
+        fail("a root-only snapshot must load only the descriptors and selected rows")
+    }
+    close(take reopened)?
+    let trace = cold_fork_unmount(take m)
+    let first = cold_fork_window(trace, 0)?
+    let repeat = cold_fork_window(trace, 1)?
+    let diffs = cold_fork_window(trace, 2)?
+    // One table path and one log leaf, each with at most an index page per frame.
+    let path = (depth + 1) * 2
+    if first.reads == 0
+        || first.reads > path
+        || first.read_bytes > path * IO_PAGE_FRAME
+        || repeat.reads != 0
+        || diffs.reads > 6 * path
+        || diffs.read_bytes > 6 * path * IO_PAGE_FRAME {
+        fail(
+            "cold span \(first.reads)/\(first.read_bytes), repeat \(repeat.reads), diffs \(diffs.reads)/\(diffs.read_bytes)",
+        )
+    }
+    Ok(())
+}
+
+fn cold_span_matches(
+    rd: Reader,
+    s: Snapshot,
+    lo: Bytes,
+    hi: Bytes,
+    expected: List[Change],
+) -> Result[(), Error] waits {
+    let mut cursor = open_span_changes(rd, s, lo, hi)?
+    for row in expected {
+        let Some(found) = next_span_change(rd, mut cursor)? else {
+            fail("cold span ended early")
+        }
+        if found.tree_key != row.tree_key || found.value != row.value {
+            fail("cold span differs from the loaded tree")
+        }
+    }
+    if let Some(_) = next_span_change(rd, mut cursor)? {
+        fail("cold span ran past its upper bound")
+    }
+    Ok(())
+}

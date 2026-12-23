@@ -48,6 +48,24 @@ fn resolve_reader_tree(r: Reader, tree: pages.PageTree) -> pages.PageTree {
     pages.share_page_tree(tree)
 }
 
+// A root-only snapshot needs its collection descriptors, never the subtrees
+// they point to. Ordinary Directory snapshots already hold this map.
+fn reader_collections(r: Reader, s: Snapshot) -> Result[pages.PageTree, Error] waits {
+    let mut tree = resolve_reader_tree(r, s.roots.collections)
+    if let Some(backing) = view tree.checkpoint {
+        if page_layout.count(page_layout.image_of(tree.root)) == 0 && backing.root.stamp != 0 {
+            let listed = manifest.recover_indexed_collection_tree(
+                snapshot_checkpoint_dir(s)?,
+                backing,
+                tree.inline,
+                false,
+            )?
+            tree.root = arc.share(listed.root)
+        }
+    }
+    Ok(take tree)
+}
+
 // The head and the tail bases of the snapshot's branch, resident where loaded.
 fn resolve_reader_snapshot(r: Reader, mut s: Snapshot) {
     s.roots.collections = resolve_reader_tree(r, s.roots.collections)
@@ -87,25 +105,6 @@ fn lazy_tail_base(s: Snapshot) -> bool {
         }
     }
     false
-}
-
-// The whole tree, shared with later reads when a lazy checkpoint supplies it.
-fn hydrate_reader_tree(r: Reader, s: Snapshot) -> Result[pages.PageTree, Error] waits {
-    let resolved = resolve_reader_tree(r, s.roots.collections)
-    if option.is_none(resolved.checkpoint) {
-        return Ok(take resolved)
-    }
-    let d = snapshot_checkpoint_dir(s)?
-    let Some(load) = view r.lazy_load else {
-        return manifest.hydrate_page_tree(d, resolved)
-    }
-    let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
-    pages.collect_loaded_pages(load, mut loaded)?
-    let ready = manifest.hydrate_page_tree_with(d, resolved, mut loaded)?
-    let mut trees: Map[u64, Arc[page_layout.Page]] = map.new()
-    map.insert(mut trees, pages.tree_stamp(resolved), arc.share(ready.root))
-    share_loaded_trees(r, load, take trees)
-    Ok(take ready)
 }
 
 // The writer retires the cache before the loaded trees, so a tree published
@@ -363,6 +362,7 @@ pub opaque type SpanRows: send {
     rest: List[(Bytes, Bytes)],
     cursor: Option[pages.PageRange],
     shared_cursor: Option[capture.SharedRange],
+    checkpoint: Option[manifest.CheckpointCursor],
     last: Option[Bytes],
     done: bool
 }
@@ -383,19 +383,11 @@ pub fn open_span_changes(
         },
         None => (list.new(), list.new(), true),
     }
-    let hydrated_collections: Option[
-        pages.PageTree,
-    ] = if option.is_some(s.roots.collections.checkpoint) {
-        Some(hydrate_reader_tree(r, s)?)
-    } else {
-        None
-    }
+    let tree = reader_collections(r, s)?
     disk_allocation(
         scoped fn() -> Result[SpanRows, Error] {
             let mut captured: Snapshot = clone(s)
-            if let Some(ready) = view hydrated_collections {
-                captured.roots.collections = pages.share_page_tree(ready)
-            }
+            captured.roots.collections = pages.share_page_tree(tree)
             Ok(SpanRows(
                 capture: take captured,
                 app: r.app,
@@ -404,11 +396,98 @@ pub fn open_span_changes(
                 rest: clone(rest),
                 cursor: None,
                 shared_cursor: None,
+                checkpoint: None,
                 last: None,
                 done: done,
             ))
         },
     )
+}
+
+// The outer range walks the resident collection map. Each child cursor
+// sees only suffixes belonging to that collection.
+fn checkpoint_span_step(
+    r: Reader,
+    s: Snapshot,
+    backing: pages.DirectoryTree,
+    low: Bytes,
+    high: Bytes,
+    previous: Option[Bytes],
+    mut outer: Option[pages.PageRange],
+    mut inner: Option[manifest.CheckpointCursor],
+) -> Result[Option[(Bytes, Arc[Bytes], Bytes)], Error] waits {
+    let d = snapshot_checkpoint_dir(s)?
+    let tree = view s.roots.collections
+    if option.is_none(outer) {
+        outer = Some(
+            disk_allocation(
+                scoped fn() -> Result[pages.PageRange, Error] {
+                    let from = match previous {
+                        Some(key) => pager.scan_page_after(key)?,
+                        None => clone(low),
+                    }
+                    byte_cursor(tree, Included(take from), high)
+                },
+            )?,
+        )
+    }
+    if let Some(mut rows) = outer {
+        loop forever {
+            if let Some(mut cursor) = inner {
+                if let Some((suffix, take raw)) = manifest.checkpoint_next(d, mut cursor)? {
+                    let key = catalog.logical_key(rows.collection, suffix)?
+                    let resume = read.diff_key(key)?
+                    return Ok(Some((take key, arc.new(take raw), take resume)))
+                }
+            }
+            inner = None
+            let mut leading: Bytes = list.new()
+            let Some(
+                slot,
+            ) = page_layout.cursor_next_key(mut rows.listed, mut leading, list.new()) else {
+                return Ok(None)
+            }
+            let Some(descriptor) = page_layout.cursor_value(rows.listed, slot) else {
+                return Error(pages.malformed(0))
+            }
+            if pages.collection_descriptor(descriptor).kind == CellCollection {
+                if !pages.range_has_cell(rows, leading) {
+                    continue
+                }
+                if let Some(raw) = pages.inline_cell(descriptor) {
+                    let resume = read.diff_key(leading)?
+                    return Ok(Some((take leading, arc.new(read.diff_key(raw)?), take resume)))
+                }
+            }
+            rows.collection = list.word_be(leading, 0)
+            let from = match view rows.start {
+                Some(key) if key > leading => view key,
+                _ => view leading,
+            }
+            let until = if list.len(high) < 4 {
+                catalog.prefix(rows.collection + 1)?
+            } else {
+                read.diff_key(high)?
+            }
+            inner = Some(
+                manifest.checkpoint_cursor_mode(
+                    d,
+                    backing,
+                    tree.root,
+                    leading,
+                    from,
+                    until,
+                    false,
+                    match view r.lazy_cache {
+                        Some(cache) => Some(latest.handle(cache)),
+                        None => None,
+                    },
+                    false,
+                )?,
+            )
+        }
+    }
+    fail("missing span range")
 }
 
 pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change], Error] waits {
@@ -423,6 +502,24 @@ pub fn next_span_change(r: Reader, mut rows: SpanRows) -> Result[Option[Change],
         }
         let selected = if let Some(inventory) = view rows.capture.roots.collections.paging {
             snapshot_tiered_span_step(r, rows.capture, inventory, rows.low, rows.high, rows.last)?
+        } else if let Some(backing) = view rows.capture.roots.collections.checkpoint {
+            match checkpoint_span_step(
+                r,
+                rows.capture,
+                backing,
+                rows.low,
+                rows.high,
+                rows.last,
+                mut rows.cursor,
+                mut rows.checkpoint,
+            ) {
+                Ok(take item) => take item,
+                Error(take problem) => {
+                    rows.cursor = None
+                    rows.checkpoint = None
+                    return Error(take problem)
+                },
+            }
         } else if let Some(shared) = view rows.capture.shared {
             read.shared_memory_span_step(
                 mut rows.shared_cursor,
@@ -469,6 +566,15 @@ pub fn span_changes(
     lo: Bytes,
     hi: Bytes,
 ) -> Result[List[Change], Error] waits {
+    if option.is_some(s.roots.collections.checkpoint) {
+        let mut cursor = open_span_changes(r, s, lo, hi)?
+        let mut out: List[Change] = list.new()
+        while let Some(take row) = next_span_change(r, mut cursor)? forever {
+            types.capacity(list.try_reserve(mut out, 1))?
+            list.push(mut out, take row)
+        }
+        return Ok(take out)
+    }
     read_access(r, s)?
     let parts = visible_spans(r, s, lo, hi)?
     if list.len(parts) == 0 {
@@ -477,17 +583,12 @@ pub fn span_changes(
     if let Some(inventory) = view s.roots.collections.paging {
         return tiered_span_parts(r, s, inventory, parts)
     }
-    let ready: Option[pages.PageTree] = if option.is_some(s.shared) {
-        None
-    } else {
-        Some(hydrate_reader_tree(r, s)?)
-    }
     disk_allocation(
         scoped fn() -> Result[List[Change], Error] {
             let mut out: List[Change] = list.new()
             for (low, high) in parts {
-                if let Some(tree) = view ready {
-                    let mut cursor = byte_cursor(tree, Included(clone(low)), high)?
+                if option.is_none(s.shared) {
+                    let mut cursor = byte_cursor(s.roots.collections, Included(clone(low)), high)?
                     while let Some(
                         (take key, take value),
                     ) = catalog.next_bytes(mut cursor)? forever {
