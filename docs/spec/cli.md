@@ -344,7 +344,7 @@ verified file identity under the prefix lock before extraction.
 | `hirsel toolchain keep` and `unkeep` | Retain or release the effective generation for physical-path consumers. |
 | `hirsel toolchain gc [--dry-run]` | Report candidates and retention reasons or reclaim eligible generations. |
 | `hirsel toolchain rollback` | Select the previous user default again. |
-| `hirsel toolchain self-update` | Verify and replace a manager-owned launcher. Externally managed launchers remain under their installer's ownership. |
+| `hirsel toolchain self-update` | Verify and replace a manager-owned launcher. A canary or nightly user default supplies the launcher of that installed release, and the output says when it is older than the one it replaces. Any other default uses the default release channel and never downgrades. Externally managed launchers remain under their installer's ownership. |
 | `hirsel toolchain setup resolve` and `setup install` | Select and install one exact release for an [automation job](#automation-setup). |
 
 Commands that install, pin, resolve or upgrade read a channel again. A launch that names a

@@ -59,12 +59,14 @@ function signed(path, key, role, doc) {
     }))
     return digest(payload)
 }
-function release(version) {
-    const tag = 'v1.0.' + version
+function release(version, rolling) {
     const commit = String(version).repeat(40)
+    const stamp = rolling?.at.toISOString().replace(/\D/g, '').slice(0, 14)
+    const tag = rolling ? `v1.0.4-${rolling.channel}.${stamp}.g${commit.slice(0, 7)}` : 'v1.0.' + version
+    const image = rolling?.launcher ?? launcher
     const source = join(work, tag)
     const fixture = join(work, 'candidate')
-    execFileSync('cc', ['-Wall', '-Wextra', '-Werror', '-DVERSION="1.0.' + (version === 4 ? 1 : version) + '"',
+    execFileSync('cc', ['-Wall', '-Wextra', '-Werror', '-DVERSION="' + (version === 4 ? '1.0.1' : tag.slice(1)) + '"',
         fileURLToPath(new URL('dist-candidate.c', import.meta.url)), '-o', fixture])
     const compiler = readFileSync(fixture)
     function file(name, contents, mode = 0o600) {
@@ -104,10 +106,11 @@ function release(version) {
     if (pq) writeFileSync(join(work, name + '.sig'), sign(null, archive, pq.privateKey))
     const sha256 = digest(archive)
     const id = signed(`catalog/tags/${tag}.json`, signer, 'record', {
-        schema: 3, tag, commit, class: 'stable', published_at: 1766000000,
+        schema: rolling ? 2 : 3, tag, commit, class: rolling?.channel ?? 'stable',
+        published_at: rolling ? rolling.at.getTime() / 1000 : 1766000000,
         sums_sha256: digest(`${sha256}  ${name}\n`),
         hosts: [{host, name, size: archive.length, sha256, targets: [host],
-            assets: launcher ? [{role:'launcher', name:'hirsel-launcher-' + host, host, sha256:digest(launcher)}] : []}]
+            assets: image ? [{role:'launcher', name:'hirsel-launcher-' + host, host, sha256:digest(image)}] : []}]
     })
     copyFileSync(join(work, `catalog/tags/${tag}.json`), join(work, `catalog/records/${id}.json`))
     const args = [anchor, origin, tag, host]
@@ -332,6 +335,54 @@ function selection({a, b, c, worker, qualify}) {
     }
     assert.doesNotMatch(readFileSync(manifest, 'utf8'), /ToolchainPin/)
 }
+function rollingLauncher({worker, qualify}) {
+    const at = path => join(work, path)
+    const env = {...process.env}
+    for (const name of ['HIRSEL_TOOLCHAIN', 'HIRSEL_OFFLINE', 'HIRSEL_DOWNLOAD_BASE']) delete env[name]
+    const ok = (...argv) => {
+        const r = spawnSync(worker, [...qualify, ...argv], {cwd: work, encoding: 'utf8', env})
+        assert.equal(r.status, 0, argv.join(' ') + ': ' + r.stderr + r.stdout)
+        return r.stdout
+    }
+    const asset = at('assets/hirsel-launcher-' + host)
+    const build = (version, channel, time) => {
+        const image = Buffer.concat([launcher, Buffer.from(channel)])
+        const built = release(version, {channel, at: new Date(time), launcher: image})
+        const file = `hirsel-${built.args[2]}-${host}.tar.gz`
+        copyFileSync(at(file), at('assets/' + file))
+        return {image, name: built.args[2].slice(1), id: built.id}
+    }
+    // SemVer puts this nightly above the canary, although it was built a day earlier.
+    const nightly = build(5, 'nightly', '2026-01-01T00:00:00Z')
+    const canary = build(6, 'canary', '2026-01-02T00:00:00Z')
+    const now = Math.floor(Date.now() / 1000)
+    mkdirSync(at('catalog/rolling'))
+    signed('catalog/rolling/canary.json', signer, 'pointer', {schema: 2, sequence: 1, valid_from: now - 60, expires: now + 3600,
+        selector: 'canary', tag: 'v' + canary.name, record_sha256: canary.id})
+    const manage = (...argv) => ok('--prefix', 'rolling', ...argv)
+    const update = image => {
+        writeFileSync(asset, image)
+        return manage('toolchain', 'self-update')
+    }
+    const installed = image => assert.equal(digest(readFileSync(at('rolling/bin/hirsel'))), digest(image))
+
+    ok('--as-worker', 'install', '--prefix', 'rolling', '--version', 'v1.0.1')
+    assert.match(manage('upgrade', '--channel', 'canary'), /Run hirsel toolchain self-update/)
+    installed(launcher)
+    assert.equal(update(canary.image), `Launcher 1.0.1 → ${canary.name}\n`)
+    installed(canary.image)
+    assert.equal(update(canary.image), `Launcher ${canary.name} is up to date.\n`)
+
+    manage('toolchain', 'default', nightly.name)
+    assert.equal(update(nightly.image), `Launcher ${canary.name} → ${nightly.name} (older, from the default toolchain)\n`)
+    installed(nightly.image)
+    manage('toolchain', 'default', canary.name)
+    assert.equal(update(canary.image), `Launcher ${nightly.name} → ${canary.name}\n`)
+
+    manage('toolchain', 'default', '1.0.1')
+    assert.match(update(launcher), /^Keeping launcher 1\.0\.4-canary\S+ \(selected 1\.0\.2\)\.\n$/)
+    installed(canary.image)
+}
 function setup({a, b, c, worker, qualify}) {
     const at = path => join(work, path)
     const env = {...process.env, HOME: at('tools'), PATH: at('none')}
@@ -449,7 +500,8 @@ try {
     mkdirSync(join(work, 'catalog/tags'), {recursive: true})
     mkdirSync(join(work, 'catalog/records'))
     signed('catalog/keys.json', root, 'keys', {schema: 2, sequence: 1,
-        keys: [['record', 'stable'], ['pointer', 'channel-and-series']].map(([role, scope]) =>
+        keys: [['record', 'stable'], ['record', 'canary'], ['record', 'nightly'],
+            ['pointer', 'channel-and-series'], ['pointer', 'canary']].map(([role, scope]) =>
             ({role, scope, public_key: raw(signer).toString('base64')}))})
     const a = release(1), b = release(2), c = release(3)
     if (programs) {
@@ -527,6 +579,8 @@ try {
         assert.equal(launch('--version'), 'hirsel 1.0.1\n')
         selection({a, b, c, worker, qualify})
         setup({a, b, c, worker, qualify})
+        rollingLauncher({worker, qualify})
+        writeFileSync(helper, launcher)
         const remove = ['--as-worker','uninstall','--quiesced','--prefix','prefix']
         const leasePath = join(work, 'prefix/.install/lease-' + a.sha256)
         const busy = spawnSync('flock', ['-s', leasePath, worker, ...qualify, ...remove], {cwd:work})
