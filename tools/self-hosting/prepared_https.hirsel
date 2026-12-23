@@ -1477,6 +1477,15 @@ fn object_exists(dir: Dir, name: String) -> bool waits {
 }
 
 fn history_index(store: self_host.BuildCache, reading: bool) -> List[Revision] waits {
+    let mut untimed = compile_stats.sections(false)
+    read_index(store, reading, mut untimed)
+}
+
+fn read_index(
+    store: self_host.BuildCache,
+    reading: bool,
+    mut timed: compile_stats.Sections,
+) -> List[Revision] waits {
     let Some(take raw) = open_record(store, INDEX_NAME, history_scope()) else {
         return []
     }
@@ -1484,15 +1493,23 @@ fn history_index(store: self_host.BuildCache, reading: bool) -> List[Revision] w
     let Ok((total, take rows)) = std.codec.decode(codec, raw) else {
         return []
     }
+    compile_stats.handled(mut timed, list.len(rows), list.len(raw))
     if reading && total > store.capacity {
         return []
     }
     take rows
 }
 
-pub fn revisions(store: self_host.BuildCache, identity: Bytes) -> List[Revision] waits {
+pub fn revisions(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    mut timed: compile_stats.Sections,
+) -> List[Revision] waits {
     let mut found: List[Revision] = []
-    for take row in history_index(store, true) {
+    compile_stats.enter(mut timed)
+    let take all = read_index(store, true, mut timed)
+    compile_stats.leave(mut timed, "history_read")
+    for take row in all {
         if row.identity == identity {
             list.push(mut found, take row)
         }
@@ -1525,6 +1542,7 @@ fn nearest(
     rows: List[Revision],
     root: String,
     next: check.Checkpoint,
+    mut timed: compile_stats.Sections,
 ) -> u64 waits {
     if list.len(rows) == 1 {
         return 0
@@ -1547,6 +1565,7 @@ fn nearest(
         }
         let mut score_here = 1u64
         if let Some(take data) = read_object(store, pages.bodies) {
+            compile_stats.handled(mut timed, 1, list.len(data))
             let codec: std.codec.Codec[BodyHashes] = std.codec.of()
             if let Ok(take bodies) = std.codec.decode(codec, data) {
                 for body in bodies {
@@ -1567,6 +1586,7 @@ fn nearest(
 fn read_checkpoint(
     store: self_host.BuildCache,
     row: CheckpointPages,
+    mut timed: compile_stats.Sections,
 ) -> Option[check.Checkpoint] waits {
     let hashes = read_object(store, row.bodies)?
     let codec: std.codec.Codec[BodyHashes] = std.codec.of()
@@ -1574,6 +1594,7 @@ fn read_checkpoint(
         return None
     }
     let data = read_pages(store, row.checked)?
+    compile_stats.handled(mut timed, 1 + list.len(row.checked), list.len(hashes) + list.len(data))
     let saved: std.codec.Codec[check.Checkpoint] = std.codec.of()
     let Ok(take original) = std.codec.decode(saved, data) else {
         return None
@@ -1588,6 +1609,7 @@ fn read_checkpoint(
     cp.blob = list.with_capacity(size)
     for page in row.proofs {
         let part = read_object(store, page)?
+        compile_stats.handled(mut timed, 1, page.1)
         list.append(mut cp.blob, part)
     }
     Some(take cp)
@@ -1605,11 +1627,14 @@ pub fn prior_check_revision(
     root: String,
     next: check.Checkpoint,
     record: bool,
+    mut stats: compile_stats.CheckStats,
 ) -> (Option[u64], RevisionFacts) waits {
     if list.is_empty(rows) {
         return (None, UncheckedRevision)
     }
-    let chosen = nearest(store, rows, root, next)
+    compile_stats.enter(mut stats.sections)
+    let chosen = nearest(store, rows, root, next, mut stats.sections)
+    compile_stats.leave(mut stats.sections, "body_hash_read")
     let row = view rows[chosen]
     if let SessionPages(pages) = view row.pages && !record {
         if let Some(take data) = read_pages(store, pages) {
@@ -1620,7 +1645,10 @@ pub fn prior_check_revision(
         }
     }
     if let CheckpointProofs(pages) = view row.pages && record && !list.is_empty(next.bodies) {
-        if let Some(take saved) = read_checkpoint(store, pages) {
+        compile_stats.enter(mut stats.sections)
+        let loaded = read_checkpoint(store, pages, mut stats.sections)
+        compile_stats.leave(mut stats.sections, "checkpoint_read")
+        if let Some(take saved) = take loaded {
             let mut facts = native.no_lowering()
             // Lowered code, unlike a proof, is only valid for the same entry and packages.
             let lowered = if pages.guard == next.guard {
@@ -1662,15 +1690,23 @@ pub fn prior_members(
     take members
 }
 
+fn read_parse_page(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
+    let key = cache_auth.inline32_to_bytes(ref.0)
+    let data = open_record_in(store, parse_scope(), parse_blob_name(ref.0), key)?
+    if list.len(data) == ref.1 {
+        Some(take data)
+    } else {
+        None
+    }
+}
+
 pub fn load_parse_cache(
     store: self_host.BuildCache,
     identity: Bytes,
 ) -> check.UnitParseCache waits {
     let mut cache = check.empty_parse_cache()
-    let scope = parse_scope()
-    let Some(
-        take raw_idx,
-    ) = open_record_in(store, scope, parse_index_name(identity), identity) else {
+    let name = parse_index_name(identity)
+    let Some(take raw_idx) = open_record_in(store, parse_scope(), name, identity) else {
         return take cache
     }
     let codec: std.codec.Codec[ParseIndex] = std.codec.of()
@@ -1678,26 +1714,12 @@ pub fn load_parse_cache(
         return take cache
     }
     if let Some(sr) = view sr_opt {
-        if let Some(
-            take data,
-        ) = open_record_in(
-            store,
-            scope,
-            parse_blob_name(sr.0),
-            cache_auth.inline32_to_bytes(sr.0),
-        ) && list.len(data) == sr.1 {
+        if let Some(take data) = read_parse_page(store, sr) {
             let _ = check.merge_std_refs(mut cache, data)
         }
     }
     for blob in pages {
-        if let Some(
-            take data,
-        ) = open_record_in(
-            store,
-            scope,
-            parse_blob_name(blob.0),
-            cache_auth.inline32_to_bytes(blob.0),
-        ) && list.len(data) == blob.1 {
+        if let Some(take data) = read_parse_page(store, blob) {
             let _ = check.merge_parse_page(mut cache, take data)
         }
     }

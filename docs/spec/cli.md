@@ -1605,6 +1605,16 @@ Their counts cover every round: `dependency_visits` counts the declarations the 
 proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
 
+Reading what an earlier compile saved has rows of its own, within the phase or check stage that
+did the reading. `bytes` is what was read, after decryption, and one row adds up every read of
+its kind there:
+
+| Stage | Work | `count` |
+| --- | --- | --- |
+| `history_read` | Reading and decoding the index of saved compiles. | Compiles in the index |
+| `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
+| `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
+
 `result.invalidation` counts the bodies the check `reused`, by replaying their proofs, and
 `rechecked`. A body counts once however many rounds check it. `reasons` divides
 `rechecked` by reason:

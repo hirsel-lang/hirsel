@@ -88,8 +88,27 @@ pub type Lap: key {
     to: u64,
 }
 
+/// A named piece of the main thread's work.
+pub type Section: key {
+    name: String,
+    from: u64,
+    to: u64,
+    byte_count: u64,
+    count: u64,
+}
+
+/// The sections of a compile, one after another, and what the open one has handled so far.
+pub type Sections: key {
+    enabled: bool,
+    at: u64,
+    byte_count: u64,
+    count: u64,
+    done: List[Section],
+}
+
 pub type CheckStats: key {
     enabled: bool,
+    sections: Sections,
     // The start of the main thread's open lap, and of this thread's open body work.
     lap_at: u64,
     at: u64,
@@ -135,9 +154,46 @@ pub type Invalidation: key {
     paths: List[Path],
 }
 
+pub fn sections(on: bool) -> Sections {
+    Sections(enabled: on, at: 0, byte_count: 0, count: 0, done: ir.empty_list())
+}
+
+/// Opens a section in place of any still open. It must end within the lap and the phase it
+/// began in.
+pub fn enter(mut s: Sections) {
+    if s.enabled {
+        s.byte_count = 0
+        s.count = 0
+        s.at = native.boundary()
+    }
+}
+
+/// Adds to what the open section has handled.
+pub fn handled(mut s: Sections, count: u64, size: u64) {
+    s.count += count
+    s.byte_count += size
+}
+
+pub fn leave(mut s: Sections, name: String) {
+    if s.enabled {
+        let now = native.boundary()
+        ir.push(
+            mut s.done,
+            Section(
+                name: ir.dup(name),
+                from: s.at,
+                to: now,
+                byte_count: s.byte_count,
+                count: s.count,
+            ),
+        )
+    }
+}
+
 pub fn no_check_stats() -> CheckStats {
     CheckStats(
         enabled: false,
+        sections: sections(false),
         lap_at: 0,
         at: 0,
         laps: ir.empty_list(),
@@ -154,6 +210,7 @@ pub fn check_stats(on: bool) -> CheckStats {
     let mut s = no_check_stats()
     if on {
         s.enabled = true
+        s.sections.enabled = true
         for _ in 0u64 .. CHECK_STAGES {
             ir.push(mut s.counts, 0u64)
         }
@@ -164,9 +221,10 @@ pub fn check_stats(on: bool) -> CheckStats {
     take s
 }
 
-/// An account of a check whose first lap began at `at`.
-pub fn begun(on: bool, at: u64) -> CheckStats {
-    let mut s = check_stats(on)
+/// An account of a check whose first lap began at `at`, after `earlier`.
+pub fn begun(take earlier: Sections, at: u64) -> CheckStats {
+    let mut s = check_stats(earlier.enabled)
+    s.sections = take earlier
     s.lap_at = at
     take s
 }
@@ -352,6 +410,9 @@ pub fn join(mut s: CheckStats, take other: CheckStats) {
         return
     }
     ir.extend(mut s.laps, other.laps)
+    for x in other.sections.done {
+        ir.push(mut s.sections.done, ir.dup(x))
+    }
     for i in 0u64 .. CHECK_STAGES {
         s.counts[i] += other.counts[i]
     }
@@ -503,6 +564,48 @@ fn phase_stage(phase: String) -> String {
     }
 }
 
+fn covers(spans: List[(u64, u64)], at: u64) -> bool {
+    for (from, to) in spans {
+        if from <= at && at < to {
+            return true
+        }
+    }
+    false
+}
+
+/// Adds the sections that ran during `spans` and outside `except`, one row for each name, and
+/// answers the time they took.
+fn section_rows(
+    mut out: List[StageRow],
+    spans: List[(u64, u64)],
+    except: List[(u64, u64)],
+    within: Option[String],
+    s: Sections,
+) -> u64 {
+    let first = list.len(out)
+    let mut held = 0u64
+    for x in s.done {
+        if !covers(spans, x.from) || covers(except, x.from) {
+            continue
+        }
+        let mut k = first
+        while k < list.len(out) && out[k].name != x.name {
+            k += 1
+        }
+        if k == list.len(out) {
+            ir.push(mut out, row(x.name, within))
+        }
+        let elapsed = option.unwrap_or(out[k].elapsed_ns, 0u64) + (x.to - x.from)
+        held += x.to - x.from
+        out[k].elapsed_ns = Some(elapsed)
+        out[k].self_ns = Some(elapsed)
+        out[k].byte_count = Some(option.unwrap_or(out[k].byte_count, 0u64) + x.byte_count)
+        out[k].count = Some(option.unwrap_or(out[k].count, 0u64) + x.count)
+        ir.push(mut out[k].laps, (x.from, x.to))
+    }
+    held
+}
+
 /// Adds the check stages that ran during `spans`, and answers the time they took there. The
 /// work of a stage that also ran elsewhere cannot be divided, so it is left out.
 fn check_rows(
@@ -535,29 +638,29 @@ fn check_rows(
         }
         held += elapsed
         r.elapsed_ns = Some(elapsed)
-        r.self_ns = if stage == BODIES {
-            None
-        } else {
-            Some(elapsed)
+        let whole = elapsed == total
+        if whole {
+            r.count = Some(s.counts[stage])
+            let section = if stage == BODIES {
+                s.bodies
+            } else if stage == OWNERSHIP {
+                s.ownership
+            } else {
+                None
+            }
+            if let Some((worked, queued)) = section {
+                r.worker_work_ns = Some(worked)
+                r.queue_ns = Some(queued)
+            }
         }
-        if elapsed != total {
-            ir.push(mut out, take r)
+        let place = list.len(out)
+        ir.push(mut out, ir.dup(r))
+        let inner = section_rows(mut out, r.laps, [], Some(ir.dup(r.name)), s.sections)
+        if stage != BODIES {
+            out[place].self_ns = Some(elapsed - inner)
             continue
         }
-        r.count = Some(s.counts[stage])
-        let section = if stage == BODIES {
-            s.bodies
-        } else if stage == OWNERSHIP {
-            s.ownership
-        } else {
-            None
-        }
-        if let Some((worked, queued)) = section {
-            r.worker_work_ns = Some(worked)
-            r.queue_ns = Some(queued)
-        }
-        ir.push(mut out, take r)
-        if stage != BODIES {
+        if !whole {
             continue
         }
         for kind in 0u64 .. BODY_KINDS {
@@ -570,7 +673,11 @@ fn check_rows(
             ir.push(mut out, take b)
         }
     }
-    held
+    let mut laps: List[(u64, u64)] = ir.empty_list()
+    for l in s.laps {
+        ir.push(mut laps, (l.from, l.to))
+    }
+    held + section_rows(mut out, spans, laps, within, s.sections)
 }
 
 /// The stages of a compile that began at `started`. Each phase is a stage, and a phase met
