@@ -1249,12 +1249,22 @@ fn reconcile(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
+    let unbound = h.store_retries.binds
+    h.store_retries = empty_store_retries()
+    h.store_retries.binds = unbound
+    if h.binds_sent {
+        h.binding = map.new()
+    }
     if !h.binds_sent {
         hold_certs(mut h)
-        binds(mut h, mut out)
+    }
+    if !h.binds_sent || unbound {
+        let left = binds(mut h, mut out)
+        h.store_retries.binds = left
         h.binds_sent = true
-    } else {
-        h.binding = map.new()
+        if h.store_retries.binds {
+            arm_store_retries(mut h)
+        }
     }
     sync_edge_routes(mut h, true, mut out)
     h.collecting = Unfenced
@@ -1272,7 +1282,6 @@ fn reconcile(
     for name in captures {
         capture_fail(mut h, name, ConflictClass, "launcher session changed", mut out)
     }
-    h.store_retries = empty_store_retries()
     let mut names: List[String] = list.new()
     for (name, _) in h.vol {
         list.push(mut names, string.from(name))
@@ -1296,6 +1305,184 @@ fn reconcile(
         v.owed = list.new()
         vol_put(mut h, name, take v)
     }
+    recover_children(mut h, children, held, now, mut out)
+    if h.failed {
+        return
+    }
+    resume_cuts(mut h, held, None, mut out)
+    interrupt_unstarted_upgrades(mut h)
+    start_dirty(mut h, now, mut out)
+    roll_live_class(mut h, None, mut out)
+    scheduler_reconcile(mut h, mut out)
+    for g in readable {
+        let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
+    }
+    due_wakes(mut h, now, mut out)
+    if h.policy.certs {
+        let _ = wake_cause(mut h, CERTS_GROUP, Arrival, now, mut out)
+    }
+    h.link.running = false
+    start_link(mut h, now.mono_ns, mut out)
+}
+
+type GroupRows {
+    group: Option[GroupRow],
+    wake: Option[WakeRow],
+    deploy: Option[DeployRow],
+    routable: bool,
+}
+
+fn group_rows(h: Host, name: String) -> Result[GroupRows, Refused] waits {
+    let Some(g) = group_row(h, name)? else {
+        return Ok(GroupRows(group: None, wake: None, deploy: None, routable: false))
+    }
+    let reader = st(store.reader(h.db))?
+    let wake = st(store.get(reader, store.snapshot(h.db), h.t.wake, name))?
+    let deploy = class_deploy_row(h, name)?
+    let routable = match open_child_runnable(h, g) {
+        Ok(permitted) => permitted,
+        Error(why) => if retryable_store_error(why) {
+            return Error(why)
+        } else {
+            false
+        },
+    }
+    Ok(GroupRows(group: Some(g), wake: wake, deploy: deploy, routable: routable))
+}
+
+// Reads the records of each group again, and returns those it could read.
+fn recover_unread(
+    mut h: Host,
+    groups: List[UnreadGroup],
+    now: Now,
+    mut out: List[launcher.Request],
+) -> List[UnreadGroup] waits {
+    let mut read: List[UnreadGroup] = list.new()
+    for g in groups {
+        match group_rows(h, g.name) {
+            Ok(rows) => if let Some(row) = view rows.group {
+                if list.len(g.children) == 0u64 && listener_waits(h, g.name, row) {
+                    hold_group(mut h, clone(g), Missing("every listener"))
+                    continue
+                }
+            },
+            Error(Store(Poisoned(_))) => {
+                fail_catalog(mut h)
+                return list.new()
+            },
+            Error(why) => if retryable_store_error(why) {
+                hold_group(mut h, clone(g), why)
+                continue
+            },
+        }
+        recover_children(mut h, g.children, g.held, now, mut out)
+        if h.failed {
+            return list.new()
+        }
+        if group_unread(h, g.name) {
+            for i in 0u64 .. list.len(h.store_retries.groups) {
+                if h.store_retries.groups[i].name == g.name {
+                    h.store_retries.groups[i] = clone(g)
+                }
+            }
+        } else {
+            list.push(mut read, clone(g))
+        }
+    }
+    read
+}
+
+fn start_unread(mut h: Host, g: UnreadGroup, now: Now, mut out: List[launcher.Request]) waits {
+    match wake_row(h, g.name) {
+        Some(WakeRow(wake: Dirty(_), ..)) => start_dirty_group(mut h, g.name, now, mut out),
+        _ => if g.wanted {
+            let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
+        },
+    }
+}
+
+fn start_dirty(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+    let (names, left) = dirty_names(h)
+    if left {
+        h.store_retries.dirty = true
+        arm_store_retries(mut h)
+    }
+    for name in names {
+        start_dirty_group(mut h, name, now, mut out)
+    }
+}
+
+fn start_dirty_group(mut h: Host, name: String, now: Now, mut out: List[launcher.Request]) waits {
+    if group_unread(h, name) {
+        return
+    }
+    if launch_idle(vol_read(h, name)) && resume_waits(h, name) {
+        start_after_resume(mut h, name)
+        return
+    }
+    let g = match group_row(h, name) {
+        Ok(Some(g)) => g,
+        Ok(None) => return,
+        Error(why) => {
+            if retryable_store_error(why) {
+                hold_group(mut h, unread_group(name), why)
+            }
+            return
+        },
+    }
+    if option.is_some(g.retiring) {
+        list.push(mut out, Retire(group_of(name, g.incarnation)))
+        return
+    }
+    if launch_idle(vol_read(h, name)) {
+        launch_or_retry(mut h, name, true, now.mono_ns, mut out)
+    }
+}
+
+// Takes up each child the launcher still holds, or stops the ones no record wants.
+fn recover_children(
+    mut h: Host,
+    children: List[launcher.ChildState],
+    held: List[launcher.CutoverKey],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let mut read: Map[String, GroupRows] = map.new()
+    for s in children {
+        let name = view s.child.group.name
+        if map.contains(read, name) || group_unread(h, name) {
+            continue
+        }
+        if let Reader(_) = s.child.role {
+            continue
+        }
+        match group_rows(h, name) {
+            Ok(take rows) => map.insert(mut read, string.from(name), take rows),
+            Error(why) => {
+                if let Store(Poisoned(_)) = why {
+                    fail_catalog(mut h)
+                    return
+                }
+                if retryable_store_error(why) {
+                    let mut group = unread_group(name)
+                    for other in children {
+                        if other.child.group.name == name {
+                            if let Reader(_) = other.child.role {
+                                continue
+                            }
+                            list.push(mut group.children, clone(other))
+                        }
+                    }
+                    for k in held {
+                        if k.old.group.name == name {
+                            list.push(mut group.held, clone(k))
+                        }
+                    }
+                    hold_group(mut h, take group, why)
+                }
+            },
+        }
+    }
     let mut answers: List[(launcher.Child, runner.HostReply)] = list.new()
     let mut ends: List[(launcher.Child, launcher.End, bool)] = list.new()
     for s in children {
@@ -1304,25 +1491,37 @@ fn reconcile(
             stop_or_ack(c, s.phase, mut out)
             continue
         }
-        let Some(group) = current(h, c) else {
-            stop_or_ack(c, s.phase, mut out);
+        if group_unread(h, c.group.name) {
             continue
         }
-        if let Install(gen) = c.role {
-            if is_cold_class_install(h, c.group.name, gen) {
+        let Some(rows) = view map.get(read, c.group.name) else {
+            stop_or_ack(c, s.phase, mut out)
+            continue
+        }
+        let group = match view rows.group {
+            Some(g) if g.incarnation == c.group.incarnation => clone(g),
+            _ => {
+                stop_or_ack(c, s.phase, mut out);
                 continue
+            },
+        }
+        if let Install(gen) = c.role {
+            if let Some(DeployRow(old, outcome: ColdInstalling(..), ..)) = view rows.deploy {
+                if old == gen {
+                    continue
+                }
             }
         }
         if let StoreControl(gen) = c.role {
             let name = view c.group.name
-            let Ok(Some(d)) = class_deploy_row(h, name) else {
+            let Some(d) = view rows.deploy else {
                 stop_or_ack(c, s.phase, mut out)
                 continue
             }
             let active = match d.outcome {
                 Preparing(_) => d.old == gen,
                 Pending(_) => d.old == gen,
-                Undecided(..) => match wake_row(h, name) {
+                Undecided(..) => match view rows.wake {
                     Some(WakeRow(wake: Dirty(active_gen), ..)) => active_gen == gen,
                     _ => false,
                 },
@@ -1360,7 +1559,7 @@ fn reconcile(
             continue
         }
         let name = string.from(c.group.name)
-        let Some(w) = wake_row(h, name) else {
+        let Some(w) = view rows.wake else {
             stop_or_ack(c, s.phase, mut out);
             continue
         }
@@ -1393,25 +1592,7 @@ fn reconcile(
             Dirty(a) => a == gen,
             Clean(_) => false
         }
-        let pending: Option[
-            DeployRow,
-        ] = match store.get(
-            result.unwrap(store.reader(h.db)),
-            store.snapshot(h.db),
-            h.t.deploys,
-            name,
-        ) {
-            Ok(Some(d)) => Some(d),
-            Ok(None) => None,
-            Error(_) => {
-                // Its deploy may be unfinished, so an end must not mark the group clean.
-                if let Exited(_) = s.phase {
-                    list.push(mut out, Acknowledge(clone(c)))
-                    continue
-                }
-                None
-            },
-        }
+        let pending = clone(rows.deploy)
         let candidate = match pending {
             Some(DeployRow(outcome: Pending(p), ..)) if p.candidate == gen => Some(p),
             _ => None,
@@ -1457,10 +1638,7 @@ fn reconcile(
                 },
                 None => false,
             }
-            let routable = match open_child_runnable(h, group) {
-                Ok(permitted) => permitted,
-                Error(_) => false,
-            }
+            let routable = rows.routable
             if !routable {
                 if let Started = s.phase {
                     list.push(mut out, SuspendServing(clone(c)))
@@ -1535,35 +1713,6 @@ fn reconcile(
             }
         }
     }
-    resume_cuts(mut h, held, None, mut out)
-    interrupt_unstarted_upgrades(mut h)
-    for name in dirty_names(h) {
-        if launch_idle(vol_read(h, name)) && resume_waits(h, name) {
-            start_after_resume(mut h, name)
-            continue
-        }
-        let Ok(Some(g)) = group_row(h, name) else {
-            continue
-        }
-        if let Some(_) = g.retiring {
-            list.push(mut out, Retire(group_of(name, g.incarnation)));
-            continue
-        }
-        if launch_idle(vol_read(h, name)) {
-            launch_or_retry(mut h, name, true, now.mono_ns, mut out)
-        }
-    }
-    roll_live_class(mut h, None, mut out)
-    scheduler_reconcile(mut h, mut out)
-    for g in readable {
-        let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
-    }
-    due_wakes(mut h, now, mut out)
-    if h.policy.certs {
-        let _ = wake_cause(mut h, CERTS_GROUP, Arrival, now, mut out)
-    }
-    h.link.running = false
-    start_link(mut h, now.mono_ns, mut out)
 }
 
 // The Preparing and the Pending deploys no turn of this Platform has started or resumed.
@@ -1587,6 +1736,9 @@ fn interrupted_deploys(
                 continue
             }
         }
+        if group_unread(h, name) {
+            continue
+        }
         let ours = match cut_of(h, name) {
             Some(cut) => cut.recovered,
             None => option.is_none(prep_of(h, name)),
@@ -1601,6 +1753,32 @@ fn interrupted_deploys(
         }
     }
     Ok((take preps, take rows))
+}
+
+/// The child a launcher event speaks of, when what Platform does with it needs the records of
+/// the child's group.
+fn child_event(e: launcher.Event) -> Option[launcher.Child] {
+    match e {
+        Launched(c, _)
+            | Refused(c, _)
+            | Ended(c, _)
+            | Placed(c, _)
+            | Answered(c, _)
+            | CutoverResult(c, _, _)
+            | PlacesAsked(c, _, _, _)
+            | PlacesCancelled(c, _)
+            | HandoverEnded(c, _, _, _)
+            | HandoverClaimed(c, _, _)
+            | HandoverRefused(c, _, _)
+            | HandoverCleanupFailed(c, _, _, _)
+            | HandoverClaimRetained(c, _, _)
+            | HandoverClaimLost(c, _)
+            | PlaceLink(c, _, _, _, _) => match c.role {
+            Reader(_) => None,
+            _ => Some(clone(c)),
+        },
+        _ => None,
+    }
 }
 
 /// Resumes the deploys a restart interrupted, or those of the groups in `only`. What it
@@ -1710,6 +1888,9 @@ fn resume_cuts(
     }
     let mut kept: List[launcher.CutoverKey] = list.new()
     for k in held {
+        if group_unread(h, k.old.group.name) {
+            continue
+        }
         if list_has_name(unread, k.old.group.name) {
             list.push(mut kept, clone(k))
             continue

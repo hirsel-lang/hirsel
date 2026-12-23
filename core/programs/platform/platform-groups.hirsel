@@ -806,18 +806,32 @@ pub fn status(h: Host) -> Status waits {
     )
 }
 
-fn binds(mut h: Host, mut out: List[launcher.Request]) waits {
+/// Asks for the listener of every group that has none, and says whether some are left for a
+/// retry to read.
+fn binds(mut h: Host, mut out: List[launcher.Request]) -> bool waits {
     let read_handle = result.unwrap(store.reader(h.db))
-    let Ok(
-        take scanned,
-    ) = store.scan(read_handle, store.snapshot(h.db), h.t.groups, Unbounded, Unbounded) else {
-        return
+    let mut rows = match store.scan(
+        read_handle,
+        store.snapshot(h.db),
+        h.t.groups,
+        Unbounded,
+        Unbounded,
+    ) {
+        Ok(take scanned) => take scanned,
+        Error(take why) => return retryable_store_error(Store(take why)),
     }
-    let mut rows = take scanned
-    while let Ok(Some((name, g))) = store.next(read_handle, mut rows) {
+    loop {
+        let (name, g) = match store.next(read_handle, mut rows) {
+            Ok(Some(row)) => row,
+            Ok(None) => return false,
+            Error(take why) => return retryable_store_error(Store(take why)),
+        }
         // A package dev member's persisted address belongs to a past session; the member
         // binds the listener it registers with (`dev_register_group`).
         if dev_group(h, name) {
+            continue
+        }
+        if h.store_retries.binds && listener_asked(h, name, g.incarnation) {
             continue
         }
         if let Error(_) = check_front_listeners(g.listen, g.stream_listen, g.fronts) {
@@ -827,6 +841,22 @@ fn binds(mut h: Host, mut out: List[launcher.Request]) waits {
         list.push(mut out, bind_request(name, g))
         map.insert(mut h.binding, string.from(name), g.incarnation)
     }
+}
+
+fn listener_asked(h: Host, name: String, incarnation: u64) -> bool {
+    if let Some(asked) = map.get(h.binding, name) {
+        return asked == incarnation
+    }
+    match map.get(h.listeners, name) {
+        Some((bound, _, _)) => bound == incarnation,
+        None => false,
+    }
+}
+
+/// Whether an unfinished read of the groups has yet to ask for this group's listener, without
+/// which the launcher refuses to start it.
+fn listener_waits(h: Host, name: String, g: GroupRow) -> bool {
+    h.store_retries.binds && !dev_group(h, name) && !listener_asked(h, name, g.incarnation)
 }
 
 type BirthService: codec + send {
@@ -1357,6 +1387,7 @@ fn endpoint_status(
         || option.is_some(group.retiring)
         || option.is_some(group.readers)
         || option.is_some(cut_of(h, birth))
+        || group_unread(h, birth)
         || option.is_some(group.recovery)
         || !service_allowed(row, birth, service.surface, service.admission) {
         return Ok(Unavailable)

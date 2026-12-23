@@ -245,6 +245,19 @@ type StoreRetries {
     undecided_resumes: List[String],
     cut_resumes: List[(String, launcher.Attempt)],
     cut_scan: Option[CutScan],
+    groups: List[UnreadGroup],
+    binds: bool,
+    dirty: bool,
+}
+
+// A group whose records could not be read. Its children and what the launcher says of them
+// wait here, and nothing of it is started or stopped, until a retry reads the records.
+type UnreadGroup {
+    name: String,
+    children: List[launcher.ChildState],
+    held: List[launcher.CutoverKey],
+    events: List[launcher.Event],
+    wanted: bool,
 }
 
 // Deploys a restart left to resume whose records could not be read: the named groups', or
@@ -268,6 +281,7 @@ type CutBlock {
 type CutWaits {
     names: List[String],
     all: bool,
+    groups: List[String],
     lines: List[String],
 }
 
@@ -767,7 +781,14 @@ fn launch_dirty(
     probe: bool,
     mut out: List[launcher.Request],
 ) -> Result[(), Refused] waits {
+    if group_unread(h, name) {
+        return Ok(())
+    }
     if let Some(g) = group_row(h, name)? {
+        if listener_waits(h, name, g) {
+            hold_group(mut h, unread_group(name), Missing("every listener"))
+            return Ok(())
+        }
         if option.is_some(g.place_template) {
             if let Some(d) = class_deploy_row(h, name)? {
                 if let Undecided(..) = d.outcome {
@@ -1033,7 +1054,14 @@ fn wake_cause(
     if dev_group(h, name) {
         return Ok(())
     }
-    let g = group_row(h, name)? ?=> |_| Unknown
+    let g = match group_row(h, name) {
+        Ok(Some(g)) => g,
+        Ok(None) => return Error(Unknown),
+        Error(why) => {
+            want_unread(mut h, name)
+            return Error(why)
+        },
+    }
     wake_registered(mut h, name, g, cause, now, mut out)
 }
 
@@ -1088,6 +1116,9 @@ fn wake_registered(
     }
     if option.is_some(v.run) || option.is_some(v.class_install) {
         return Ok(())
+    }
+    if listener_waits(h, name, g) {
+        hold_group(mut h, unread_group(name), Missing("every listener"))
     }
     if resume_waits(h, name) {
         start_after_resume(mut h, name)
@@ -1294,6 +1325,12 @@ fn ended(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
+    if let Error(why) = group_row(h, c.group.name) {
+        if retryable_store_error(why) {
+            hold_event(mut h, c.group.name, Ended(clone(c), clone(e)), why)
+            return
+        }
+    }
     let Some(g) = current(h, c) else {
         list.push(mut out, Acknowledge(clone(c)));
         return
@@ -1516,19 +1553,27 @@ fn stop_or_ack(c: launcher.Child, p: launcher.Phase, mut out: List[launcher.Requ
     }
 }
 
-fn dirty_names(h: Host) -> List[String] waits {
+// The dirty groups that could be read, and whether some are left for a retry to read.
+fn dirty_names(h: Host) -> (List[String], bool) waits {
     let read_handle = result.unwrap(store.reader(h.db))
     let mut names: List[String] = list.new()
-    let Ok(
-        take scanned,
-    ) = store.scan(read_handle, store.snapshot(h.db), h.t.dirty, Unbounded, Unbounded) else {
-        return names
+    let mut rows = match store.scan(
+        read_handle,
+        store.snapshot(h.db),
+        h.t.dirty,
+        Unbounded,
+        Unbounded,
+    ) {
+        Ok(take scanned) => take scanned,
+        Error(take why) => return (names, retryable_store_error(Store(take why))),
     }
-    let mut rows = take scanned
-    while let Ok(Some((name, _))) = store.next(read_handle, mut rows) {
-        list.push(mut names, take name)
+    loop {
+        match store.next(read_handle, mut rows) {
+            Ok(Some((name, _))) => list.push(mut names, take name),
+            Ok(None) => return (names, false),
+            Error(take why) => return (names, retryable_store_error(Store(take why))),
+        }
     }
-    names
 }
 
 pub fn event(mut h: Host, take e: launcher.Event, now: Now) -> List[launcher.Request] waits {
@@ -1536,6 +1581,11 @@ pub fn event(mut h: Host, take e: launcher.Event, now: Now) -> List[launcher.Req
     h.observed_ms = now.wall_ms
     h.observed_mono_ns = now.mono_ns
     let mut out: List[launcher.Request] = list.new()
+    if let Some(c) = child_event(e) {
+        if hold_unread_event(mut h, c.group.name, e) {
+            return turned(mut h, take out)
+        }
+    }
     let asset_attempt: Option[launcher.Attempt] = match e {
         AssetsNeed(a, ..)
             | AssetsStaged(a, _)
@@ -1614,6 +1664,11 @@ pub fn event(mut h: Host, take e: launcher.Event, now: Now) -> List[launcher.Req
                 Ok(
                     Some(row),
                 ) if row.incarnation == g.incarnation => listener_failed(mut h, g, why, mut out),
+                Error(
+                    read,
+                ) if retryable_store_error(
+                    read,
+                ) => hold_event(mut h, g.name, BindFailed(clone(g), clone(why)), read),
                 _ => bind_answered(mut h, g, false, mut out),
             }
         },

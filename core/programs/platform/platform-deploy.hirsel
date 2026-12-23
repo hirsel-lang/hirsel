@@ -33,7 +33,68 @@ fn empty_store_retries() -> StoreRetries {
         undecided_resumes: list.new(),
         cut_resumes: list.new(),
         cut_scan: None,
+        groups: list.new(),
+        binds: false,
+        dirty: false,
     )
+}
+
+fn group_unread(h: Host, name: String) -> bool noalloc {
+    for g in h.store_retries.groups {
+        if g.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn hold_group(mut h: Host, take group: UnreadGroup, why: Refused) {
+    if !list_has_name(h.cut_waits.groups, group.name) {
+        list.push(mut h.cut_waits.groups, string.from(group.name))
+        list.push(
+            mut h
+                .cut_waits
+                .lines, "hirsel platform: `\(group.name)` is left as it is: Platform cannot read its records (\(refused_text(why))) and is retrying\n",
+        )
+    }
+    if !group_unread(h, group.name) {
+        list.push(mut h.store_retries.groups, take group)
+    }
+    arm_store_retries(mut h)
+}
+
+fn unread_group(name: String) -> UnreadGroup {
+    UnreadGroup(
+        name: string.from(name),
+        children: list.new(),
+        held: list.new(),
+        events: list.new(),
+        wanted: false,
+    )
+}
+
+fn hold_event(mut h: Host, name: String, take e: launcher.Event, why: Refused) {
+    hold_group(mut h, unread_group(name), why)
+    let _ = hold_unread_event(mut h, name, e)
+}
+
+/// Keeps an event of a group whose records are unread for the retry that reads them.
+fn hold_unread_event(mut h: Host, name: String, e: launcher.Event) -> bool {
+    for i in 0u64 .. list.len(h.store_retries.groups) {
+        if h.store_retries.groups[i].name == name {
+            list.push(mut h.store_retries.groups[i].events, clone(e))
+            return true
+        }
+    }
+    false
+}
+
+fn want_unread(mut h: Host, name: String) {
+    for i in 0u64 .. list.len(h.store_retries.groups) {
+        if h.store_retries.groups[i].name == name {
+            h.store_retries.groups[i].wanted = true
+        }
+    }
 }
 
 fn store_retry_timer(h: Host, mono: Option[u64]) -> Option[u64] {
@@ -277,6 +338,9 @@ fn defer_cut_scan(
 
 /// Whether a restart left this group a deploy that Platform has yet to read and resume.
 fn resume_waits(h: Host, name: String) -> bool waits {
+    if group_unread(h, name) {
+        return true
+    }
     let Some(scan) = view h.store_retries.cut_scan else {
         return false
     }
@@ -297,6 +361,10 @@ fn resume_waits(h: Host, name: String) -> bool waits {
 }
 
 fn start_after_resume(mut h: Host, name: String) {
+    if group_unread(h, name) {
+        want_unread(mut h, name)
+        return
+    }
     if let Some(take scan) = replace(mut h.store_retries.cut_scan, None) {
         let mut kept = take scan
         if !list_has_name(kept.idle, name) {
@@ -320,6 +388,17 @@ fn end_cut_waits(mut h: Host) {
             mut h.cut_waits.lines,
             "hirsel platform: unfinished deploys are no longer waiting for the deploy list\n",
         )
+    }
+    for name in replace(mut h.cut_waits.groups, list.new()) {
+        if group_unread(h, name) {
+            list.push(mut h.cut_waits.groups, string.from(name))
+        } else {
+            list.push(
+                mut h
+                    .cut_waits
+                    .lines, "hirsel platform: the records of `\(name)` no longer wait to be read\n",
+            )
+        }
     }
     let names = replace(mut h.cut_waits.names, list.new())
     for name in names {
@@ -440,6 +519,8 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
     let resumes = replace(mut h.store_retries.undecided_resumes, list.new())
     let cuts = replace(mut h.store_retries.cut_resumes, list.new())
     let unread = replace(mut h.store_retries.cut_scan, None)
+    let groups = replace(mut h.store_retries.groups, list.new())
+    let dirty = replace(mut h.store_retries.dirty, false)
     let prior_count = h.store_retries.count
     h.store_retries.retry_at = None
     h.store_retries.count = 0u64
@@ -507,7 +588,33 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
             Error(_) => list.push(mut h.store_retries.cut_resumes, (string.from(name), attempt)),
         }
     }
-    if let Some(scan) = unread {
+    if h.store_retries.binds && !binds(mut h, mut out) {
+        progressed = true
+        h.store_retries.binds = false
+        sync_edge_routes(mut h, true, mut out)
+    }
+    let read = recover_unread(mut h, groups, now, mut out)
+    if h.failed {
+        return
+    }
+    progressed = progressed || list.len(read) != 0u64
+    let mut scan = unread
+    if list.len(read) != 0u64 {
+        let mut more = option.unwrap_or(
+            take scan,
+            CutScan(unread: Some(list.new()), held: list.new(), idle: list.new()),
+        )
+        for g in read {
+            if let Some(mut names) = more.unread {
+                list.push(mut names, string.from(g.name))
+            }
+            for k in g.held {
+                list.push(mut more.held, clone(k))
+            }
+        }
+        scan = Some(take more)
+    }
+    if let Some(scan) = scan {
         resume_cuts(mut h, scan.held, scan.unread, mut out)
         for name in scan.idle {
             if resume_waits(h, name) {
@@ -522,12 +629,29 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
         }
         progressed = progressed || option.is_none(h.store_retries.cut_scan)
     }
+    for g in read {
+        for e in g.events {
+            for request in event(mut h, clone(e), now) {
+                list.push(mut out, clone(request))
+            }
+        }
+    }
+    for g in read {
+        start_unread(mut h, g, now, mut out)
+    }
+    if dirty {
+        start_dirty(mut h, now, mut out)
+        progressed = progressed || !h.store_retries.dirty
+    }
     end_cut_waits(mut h)
     let remaining = list.len(h.store_retries.store_deletes) > 0u64
         || list.len(h.store_retries.seat_erases) > 0u64
         || list.len(h.store_retries.undecided_resumes) > 0u64
         || list.len(h.store_retries.cut_resumes) > 0u64
         || option.is_some(h.store_retries.cut_scan)
+        || list.len(h.store_retries.groups) > 0u64
+        || h.store_retries.binds
+        || h.store_retries.dirty
     if remaining {
         let next_count = if progressed {
             1u64
