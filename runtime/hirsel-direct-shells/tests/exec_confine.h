@@ -36,7 +36,7 @@ static Process hostile(Word ctx, char *profile, char *attempt, unsigned mask) {
     snprintf(id,sizeof id,"%d",victim);
     Buffer prog = text(profile);
     Buffer values[] = {text(attempt),text(id),text(port),
-        text(strcmp(profile,"static") ? "../exec-hostile" : "../exec-hostile-static")}, args = {values,4,4};
+        text(strstr("static swarm",profile) ? "../exec-hostile-static" : "../exec-hostile")}, args = {values,4,4};
     Buffer empty = {0}, label = text("work"), sub = text("hostile");
     return hirsel_core_exec_spawn(ctx,14,&prog,&args,&empty,&label,&sub,mask & 1,(mask >> 1) & 1,mask >> 2,0);
 }
@@ -221,7 +221,7 @@ static uint8_t absent(Word ctx, Word cfg, Word out) {
 static int swarm_link;
 static uint8_t swarms(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
-    Process p = hostile(ctx,"static","swarm",2);
+    Process p = hostile(ctx,"swarm","swarm",2);
     pid_t ids[2];
     Buffer buf = {ids,0,sizeof ids};
     while (buf.len < sizeof ids) assert(ok(recv_bytes(ctx,p.output,&buf,sizeof ids-buf.len)));
@@ -320,7 +320,7 @@ static uint8_t bounds(Word ctx, Word cfg, Word out) {
 static void confined(Word *input) {
     static const char landlock[] = "A confined Exec profile requires Landlock ABI 3 (Linux 6.2 or later)\n";
     static const char listener[] = "A confined Exec profile requires a seccomp filter with a listener\n";
-    load_binding("confine.binding","confine.hdata confined,control,static");
+    load_binding("confine.binding","confine.hdata confined,control,static,swarm");
     if (syscall(SYS_landlock_create_ruleset,NULL,0,1) < 3) {
         startup(input,0,0,landlock);
         fputs("Skipped Exec confinement: this kernel has no Landlock ABI 3\n",stderr);
@@ -354,7 +354,7 @@ static void confined(Word *input) {
         widest = i == 1;
         assert(!hirsel_core_os_run(input,0,i < 2 ? bounds : malformed));
     }
-    load_binding("confine.binding","confine.hdata confined,control,static");
+    load_binding("confine.binding","confine.hdata confined,control,static,swarm");
     assert(!hirsel_core_os_run(input,0,swarms));
     no_children();
     orphans(input,true);
