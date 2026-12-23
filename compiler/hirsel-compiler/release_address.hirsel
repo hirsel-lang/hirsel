@@ -7,7 +7,7 @@ pub type Identity {
     closures: List[Hash],
 }
 
-pub type Binding = Member(group: u32, ordinal: u32) | Builtin(u32) | Value(Hash)
+pub type Binding = Member(group: u32, ordinal: u32) | External(Hash) | Builtin(u32) | Value(Hash)
 
 pub type Unit {
     body: Bytes,
@@ -143,6 +143,10 @@ fn group(mut inv: Inventory, take units: List[Unit]) -> Result[(), String] {
                     ir.push(mut raw, 1)
                     put_hash(mut raw, address(inv, g, k)?)
                 },
+                External(at) => {
+                    ir.push(mut raw, 1)
+                    put_hash(mut raw, at)
+                },
                 Builtin(version) => {
                     ir.push(mut raw, 2)
                     ir.put_word_le(mut raw, version)
@@ -201,8 +205,20 @@ pkg fn entry_revision(
     facts: closed.ProgramFacts,
     target: u32,
 ) -> Result[Bytes, String] {
+    let mut members: List[u32] = ir.empty_list()
+    linked_revision(m, c, facts, target, mut members)
+}
+
+// Also adds to `members` each function that the entry's code is made of.
+pkg fn linked_revision(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: closed.ProgramFacts,
+    target: u32,
+    mut members: List[u32],
+) -> Result[Bytes, String] {
     let mut data: Bytes = ir.empty_list()
-    put_hash(mut data, revision_address(m, c, facts, target)?)
+    put_hash(mut data, revision_address(m, c, facts, target, mut members)?)
     let mut raw: Bytes = ir.empty_list()
     put_hash(mut raw, digest("hirsel.code-revision.v2", data))
     Ok(take raw)
@@ -242,6 +258,7 @@ fn revision_address(
     c: check.Checked,
     facts: closed.ProgramFacts,
     target: u32,
+    mut members: List[u32],
 ) -> Result[Hash, String] {
     if check.revision_builtin(m, target) {
         let name = check.normal_definition(m, target)?
@@ -258,11 +275,86 @@ fn revision_address(
         ir.put_word_le(mut data, 1u32)
         return Ok(digest("hirsel.code-builtin.v1", data))
     }
-    let groups = closed.normalized_entry(m, c, facts, target)?
-    let program = normalized_program(take groups, target, ir.empty_list(), ir.empty_list())?
+    if check.foreign_code(m, target) {
+        return foreign_address(m, c, target)
+    }
+    let groups = closed.normalized_entry(m, c, facts, target, mut members)?
+    let mut foreign: Map[u32, Hash] = map.new()
+    for i in members {
+        if check.foreign_code(m, i) {
+            map.insert(mut foreign, i, foreign_address(m, c, i)?)
+        }
+    }
+    let program = normalized_program(
+        take groups,
+        target,
+        ir.empty_list(),
+        ir.empty_list(),
+        foreign,
+    )?
     let Program(groups: take rows, entry: pos, ..) = take program
     let inv = inventory(take rows)?
     address(inv, pos.0, pos.1)
+}
+
+// FFI-9 and FFI-16: the address of code outside the compiler, from its identity, its
+// header, its symbol and its module's pinned bytes.
+fn foreign_address(m: source.syntax.Module, c: check.Checked, target: u32) -> Result[Hash, String] {
+    let name = check.normal_definition(m, target)?
+    let f = view m.functions[int.widen(target)]
+    let Ok(described) = closed.identity(m, c, ir.empty_list(), target) else {
+        return Error(ir.cat2("unsupported foreign header of ", name))
+    }
+    // The descriptor's bytes are a version, the definition and then the header text.
+    let Ok(
+        header,
+    ) = ir
+        .from_utf8(clone(list.slice(
+        described,
+        1 + string.byte_len(name),
+        list.len(described),
+    ))) else {
+        return Error("invalid foreign header text")
+    }
+    for row in c.foreign {
+        if row.unit != f.unit {
+            continue
+        }
+        let Some(code) = view row.code else {
+            return Error(ir.cat3(
+                "the address of ",
+                name,
+                " needs the lengths of its archives, which only a packed package states",
+            ))
+        }
+        let mut data: Bytes = ir.empty_list()
+        identity(
+            mut data,
+            Identity(
+                definition: ir.dup(name),
+                dictionaries: ir.empty_list(),
+                closures: ir.empty_list(),
+            ),
+        )
+        text(mut data, header)
+        text(mut data, ir.cat2(row.prefix, check.token_text(m, f.name)))
+        if !row.contained {
+            let hash = standalone.sha256_bytes(code)
+            for i in 0u64 .. 32 {
+                ir.push(mut data, hash[i])
+            }
+            return Ok(digest("hirsel.code-foreign.v1", data))
+        }
+        ir.extend(mut data, code)
+        // FFI-16's table for a module without imports: table version 4, ABI 4, meter 1, no
+        // state, no rows, a task instance, no named memory, initializer or allocator, then
+        // no exports, results, memory or allocator row.
+        let mut table = b"\x04\x04\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"
+        text(mut table, row.prefix)
+        put_hash(mut data, digest("hirsel.contained-imports.v4", table))
+        return Ok(digest("hirsel.code-contained.v2", data))
+    }
+    Error(ir.cat2("missing foreign module of ", name))
 }
 
 fn normalized_program(
@@ -270,6 +362,7 @@ fn normalized_program(
     entry: u32,
     take sources: List[(String, Hash)],
     take toolchain: List[(String, String)],
+    foreign: Map[u32, Hash],
 ) -> Result[Program, String] {
     let mut positions: Map[u32, (u32, u32)] = map.new()
     for g in 0u64 .. list.len(groups) {
@@ -321,10 +414,13 @@ fn normalized_program(
             ) = take item
             let mut bindings: List[Binding] = ir.empty_list()
             for id in slots {
-                let Some(at) = map.get(positions, id) else {
+                if let Some(at) = map.get(positions, id) {
+                    ir.push(mut bindings, Member(group: at.0, ordinal: at.1))
+                } else if let Some(at) = map.get(foreign, id) {
+                    ir.push(mut bindings, External(at))
+                } else {
                     return Error("missing normalized callee")
                 }
-                ir.push(mut bindings, Member(group: at.0, ordinal: at.1))
             }
             ir.push(mut units, Unit(body: take body, annex: take annex, slots: take bindings))
         }

@@ -401,6 +401,12 @@ pub fn foreign_unit(m: source.syntax.Module, u: u32) -> bool {
     i < list.len(m.staged) && m.staged[i] && m.units[i].package > STD_PACKAGE
 }
 
+// Whether function `i` is foreign code: a header whose body is in an archive or Wasm module.
+pub fn foreign_code(m: source.syntax.Module, i: u32) -> bool {
+    let f = view m.functions[int.widen(i)]
+    signature_only(f) && foreign_unit(m, f.unit)
+}
+
 // FFI-2: a foreign module holds only bodyless `pub fn` headers, with no attribute, type
 // parameter or `noalloc`. Any other function without a body is outside the subset.
 fn foreign_declarations(m: source.syntax.Module) -> Result[(), Refusal] {
@@ -443,15 +449,15 @@ type MarkerUse {
 
 fn member_foreign_headers(m: source.syntax.Module, c: Ctx, selected: Option[MemberEntry]) -> Result[(), Refusal] {
     match view selected {
-        Some(e) => foreign_headers(m, c, e.pinned, e.contained),
-        None => foreign_headers(m, c, ir.empty_list(), ir.empty_list()),
+        Some(e) => foreign_headers(m, c, e.foreign),
+        None => foreign_headers(m, c, ir.empty_list()),
     }
 }
 
 // FFI-4..6 on the resolved headers of every foreign function.
 // FFI-7: every function of a pinned interface is declared `waits`.
 // FFI-12: a contained function returns Result[T, foreign.GuestStop] and takes no Dir.
-fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32], contained: List[u32]) -> Result[(), Refusal] {
+fn foreign_headers(m: source.syntax.Module, c: Ctx, units: List[ForeignUnit]) -> Result[(), Refusal] {
     let mut interfaces: List[MarkerUse] = ir.empty_list()
     let mut kinds: List[MarkerUse] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
@@ -460,7 +466,7 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32], contained
         let sig = view c.signatures[i]
         // The header round left this one unchecked: it reads a refused declaration.
         if sig.result == types.NO_TYPE { continue }
-        let wasm = list.contains(contained, f.unit)
+        let (thread_pinned, wasm) = foreign_kind(units, f.unit)
         let first = low(f.params)
         if list.is_empty(sig.params) { return Error(refuse(m, f.name, "FFI-2", "a foreign function takes Foreign first")) }
         let site = type_token(m, m.params[first].ty)
@@ -482,7 +488,7 @@ fn foreign_headers(m: source.syntax.Module, c: Ctx, pinned: List[u32], contained
             if u.record == record { known = true }
         }
         if !known { ir.push(mut interfaces, MarkerUse(record: record, unit: f.unit, made: false, releases: 0, site: f.name)) }
-        if list.contains(pinned, f.unit) && !f.waits {
+        if thread_pinned && !f.waits {
             let name = token_text(m, m.records[int.widen(record)].name)
             return Error(refuse(m, f.name, "FFI-7", ir.cat3("a function of the pinned interface ", name, " is waits")))
         }
@@ -579,13 +585,13 @@ fn guest_value(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
     Some(ok)
 }
 
-// FFI-12: the records the headers of the `contained` units name as handle kinds, whose
+// FFI-12: the records the headers of the contained units name as handle kinds, whose
 // handles are neither `send` nor `cross`.
-fn contained_kinds(m: source.syntax.Module, contained: List[u32]) -> List[u32] {
+fn contained_kinds(m: source.syntax.Module, units: List[ForeignUnit]) -> List[u32] {
     let mut out: List[u32] = ir.empty_list()
-    if list.is_empty(contained) { return take out }
+    if list.is_empty(units) { return take out }
     for f in m.functions {
-        if !list.contains(contained, f.unit) { continue }
+        if !foreign_kind(units, f.unit).1 { continue }
         let mut pending: List[source.syntax.TypeId] = ir.empty_list()
         for k in low(f.params) .. high(f.params) { ir.push(mut pending, m.params[k].ty) }
         if let Some(r) = f.result { ir.push(mut pending, r) }
@@ -608,7 +614,7 @@ fn contained_kinds(m: source.syntax.Module, contained: List[u32]) -> List[u32] {
 // What a selected member's manifest adds to a fresh context.
 fn launch_rows(m: source.syntax.Module, mut c: Ctx, row: MemberEntry) {
     c.stated_loops = ir.dup(row.stated_loops)
-    c.contained_kinds = contained_kinds(m, row.contained)
+    c.contained_kinds = contained_kinds(m, row.foreign)
 }
 
 // Whether `t` is `foreign.Ptr` of a contained handle kind.
@@ -1015,7 +1021,7 @@ pub fn inspect_foreign(input: MemberInput, mut m: source.syntax.Module, path: St
     let mut count = 0u64
     let mut stats = compile_stats.no_check_stats()
     let (take c, _, _) = resolve_member(mut m, Some(take entry), mut count, false, true, mut stats) ?=> |r| ruled_text(r)
-    foreign_headers(m, c, pinned_units(input), contained_units(input)) ?=> |r| ruled_text(r)
+    foreign_headers(m, c, foreign_units(input)) ?=> |r| ruled_text(r)
     let mut functions: List[source.foreign_header.Function] = ir.empty_list()
     for i in 0u64 .. list.len(m.functions) {
         if int.widen::[u32, u64](m.functions[i].unit) == unit {
@@ -1059,20 +1065,85 @@ fn one_initial(input: MemberInput, claims: List[u64]) -> Result[(), String] {
     Error("FFI-7: \(names[0]) and \(names[1]) both claim the initial thread")
 }
 
-// The foreign units whose thread declaration pins their interface (FFI-7).
-pub fn pinned_units(input: MemberInput) -> List[u32] {
-    let mut out: List[u32] = ir.empty_list()
-    for (u, code) in input.foreign {
-        if let NativeCode(native) = view code && native.thread != "any" { ir.push(mut out, ir.narrow(u)) }
-    }
+// One foreign unit as the check and a revision read it: whether its thread declaration
+// pins its interface (FFI-7), whether it is a contained module (FFI-10), its symbol prefix
+// and the bytes its functions' addresses commit (FFI-9, FFI-16). These are a contained
+// module's pin, or a native module's thread byte and archive table. They are absent for a
+// workspace archive, whose length only its file gives.
+pub type ForeignUnit: key { unit: u32, pinned: bool, contained: bool, prefix: String, code: Option[Bytes] }
+
+pub fn foreign_units(input: MemberInput) -> List[ForeignUnit] {
+    let mut out: List[ForeignUnit] = ir.empty_list()
+    for (u, code) in input.foreign { ir.push(mut out, foreign_row(ir.narrow(u), code)) }
     out
 }
 
-// The foreign units that are contained modules (FFI-10).
-pub fn contained_units(input: MemberInput) -> List[u32] {
-    let mut out: List[u32] = ir.empty_list()
-    for (u, code) in input.foreign {
-        if let ContainedCode(_) = view code { ir.push(mut out, ir.narrow(u)) }
+pub fn foreign_row(unit: u32, code: ForeignCode) -> ForeignUnit {
+    match view code {
+        NativeCode(native) => ForeignUnit(unit: unit, pinned: native.thread != "any", contained: false,
+            prefix: ir.dup(native.prefix), code: archive_table(native)),
+        ContainedCode(wasm) => {
+            let mut pin: Bytes = ir.empty_list()
+            put_pin(mut pin, wasm.sha256)
+            ForeignUnit(unit: unit, pinned: false, contained: true, prefix: ir.dup(wasm.prefix), code: Some(take pin))
+        }
     }
-    out
+}
+
+// Whether `unit` is pinned, and whether it is contained.
+pub fn foreign_kind(units: List[ForeignUnit], unit: u32) -> (bool, bool) {
+    for row in units {
+        if row.unit == unit { return (row.pinned, row.contained) }
+    }
+    (false, false)
+}
+
+fn put_pin(mut out: Bytes, digest: String) {
+    let hex = string.as_bytes(digest)
+    for i in 0u64 .. list.len(hex) / 2 {
+        ir.push(mut out, (hex_digit(hex[2 * i]) << 4) | hex_digit(hex[2 * i + 1]))
+    }
+}
+
+// A digit of a pin, which every reader of one has checked is lower-case hex.
+fn hex_digit(b: u8) -> u8 { if b <= b'9' { b - b'0' } else { b - b'a' + 10 } }
+
+fn put_table_text(mut out: Bytes, s: String) {
+    bytebuf.append_uleb(mut out, string.byte_len(s))
+    ir.extend(mut out, string.as_bytes(s))
+}
+
+// FFI-9's archive-set bytes, whose rows ascend by target whatever order the manifest has.
+fn archive_table(native: NativeSymbols) -> Option[Bytes] {
+    let mut out: Bytes = [if native.thread == "own" { 1u8 } else if native.thread == "initial" { 2u8 } else { 0u8 }]
+    let mut order: List[(String, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(native.archives) { ir.push(mut order, (ir.dup(native.archives[i].target), i)) }
+    list.sort_ordered(mut order)
+    for (target, i) in order {
+        let row = view native.archives[i]
+        let Some(data) = view row.data else { return None }
+        put_table_text(mut out, target)
+        put_pin(mut out, row.sha256)
+        bytebuf.append_uleb(mut out, list.len(data))
+        let mut system = ir.dup(row.system)
+        list.sort_ordered(mut system)
+        bytebuf.append_uleb(mut out, list.len(system))
+        for name in system { put_table_text(mut out, name) }
+    }
+    Some(take out)
+}
+
+fn put_foreign_units(mut buf: Bytes, units: List[ForeignUnit]) {
+    put_u64(mut buf, list.len(units))
+    for row in units {
+        put_u32(mut buf, row.unit)
+        put_bool(mut buf, row.pinned)
+        put_bool(mut buf, row.contained)
+        put_str(mut buf, row.prefix)
+        put_bool(mut buf, option.is_some(row.code))
+        if let Some(code) = view row.code {
+            put_u64(mut buf, list.len(code))
+            ir.extend(mut buf, code)
+        }
+    }
 }

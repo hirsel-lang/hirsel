@@ -565,10 +565,16 @@ positions or optimisation hints. So:
   compiler that lowers a reached body differently gives a different one.
 
 The revision is never part of equality: two `StaticFn` values with equal identity bytes are
-equal whatever their revisions. It is `None` only when the program was assembled without its
-revisions, which a program `hirsel build` links never is; a validation hook's or evaluated
-guest's code always is (HDATA-VALIDATE-1); a core function the compiler
-implements has its revision in any program. A store, registry or recording that keeps only
+equal whatever their revisions. It is `None` in two cases:
+
+- In a test that `hirsel test` runs, when the function reaches code that a revision cannot
+  yet hold: a core operation, a type or foreign code that code recipes do not carry. A
+  function has a whole revision or none, never one that leaves a part out.
+- When the program was assembled without its revisions, as a validation hook's or evaluated
+  guest's code always is (HDATA-VALIDATE-1).
+
+It is never `None` in a program that `hirsel build` links, nor for a core function the compiler
+implements. A store, registry or recording that keeps only
 identity bytes matches by identity alone, so a changed body under an unchanged identity is
 not detected; one that keeps the revision as well detects it. Storage identity is not the
 code revision: a store keys stored data on its codecs' storage fingerprints
