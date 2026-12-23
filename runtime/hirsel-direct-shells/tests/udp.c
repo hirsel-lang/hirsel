@@ -258,7 +258,9 @@ static uint8_t unix_server(Word ctx, Word *result, Word *input) {
     Buffer pong = {"pong", 4, 4};
     assert(ok(hirsel_core_port_fill(ctx, port, call, &pong, 0)) == 4);
     reply(ctx, port, call, 3, 4, 0);
-    call = request(ctx, port, 8, 72, 0, 0);
+    call = request(ctx, port, 8, 72, 1, 0);
+    reply(ctx, port, call, 0, 0, 0);
+    call = request(ctx, port, 8, 72, 2, 0);
     reply(ctx, port, call, 0, 0, 0);
     *result = 1;
     return 0;
@@ -304,8 +306,10 @@ static void unix_control(Word ctx) {
     Buffer data = {bytes, 1, 5};
     assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &data, 4, 0, 0, 0, 0)) == 4);
     assert(data.len == 5 && !memcmp(bytes, "!pong", 5));
-    assert(ok(hirsel_core_net_join(ctx, reader, writer, 0)) == socket);
-    hirsel_core_socket_drop(ctx, socket);
+    Outcome unjoined = hirsel_core_net_join(ctx, reader, writer, 0);
+    assert(unjoined.error == 1 && unjoined.value == reader && unjoined.written == writer);
+    hirsel_core_socket_drop(ctx, reader);
+    hirsel_core_socket_drop(ctx, writer);
     assert(hirsel_core_net_split(ctx, socket, 0).error == 1);
     Word result = 0;
     Join j = hirsel_core_join(ctx, task.task, &result, 0);
@@ -339,7 +343,9 @@ static uint8_t listener_server(Word ctx, Word *result, Word *input) {
     Buffer hi = {"hi", 2, 2};
     assert(ok(hirsel_core_port_fill(ctx, port, call, &hi, 0)) == 2);
     reply(ctx, port, call, 3, 2, 0);
-    call = request(ctx, port, 8, 82, 0, 0);
+    call = request(ctx, port, 8, 82, 1, 0);
+    reply(ctx, port, call, 0, 0, 0);
+    call = request(ctx, port, 8, 82, 2, 0);
     reply(ctx, port, call, 0, 0, 0);
     *result = 1;
     return 0;
@@ -388,8 +394,9 @@ static void unix_listener(Word ctx) {
     Buffer data = {bytes, 0, 2};
     assert(ok(hirsel_core_host_recv_bounded(ctx, reader, &data, 2, 0, 0, 0, 0)) == 2);
     assert(data.len == 2 && !memcmp(bytes, "hi", 2));
-    assert(ok(hirsel_core_net_join(ctx, reader, reader + 1, 0)) == peer);
-    hirsel_core_socket_drop(ctx, peer);
+    assert(hirsel_core_net_join(ctx, reader, reader + 1, 0).error == 1);
+    hirsel_core_socket_drop(ctx, reader);
+    hirsel_core_socket_drop(ctx, reader + 1);
     Word result = 0;
     Join j = hirsel_core_join(ctx, task.task, &result, 0);
     assert(!j.status && !j.kind && result == 1);
