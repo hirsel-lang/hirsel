@@ -450,360 +450,11 @@ pkg fn unexpected_mut(m: source.syntax.Module, e: source.syntax.ExprId) -> Refus
     r
 }
 
-/// OWN-10 at a write while a kept view reads the place. When the view is the guard
-/// `let Some(v) = list.get(p, i) else { .. }` and the write is `list.set(mut p, i, R(f: e, ..))`,
-/// suggest a length guard and writing the changed fields in place as `p[i].f = e`, reading
-/// `v.f` as `p[i].f`. `fix` keeps it only if the rewrite checks.
-pkg fn viewed_write(m: source.syntax.Module, n: u32, x: source.syntax.ExprId, take message: String) -> Refusal {
-    let mut r = refuse(m, n, "OWN-10", take message)
-    if let Some(take edit) = indexed_rewrite(m, x) {
-        r.detail.rows[0].edits = [take edit]
-    } else if let Some(take edit) = narrow_scope_rewrite(m, x) {
-        r.detail.rows[0].edits = [take edit]
-    }
-    r
-}
-
 fn source_text(m: source.syntax.Module, lo: u64, hi: u64) -> String {
     match ir.from_utf8(ir.dup(ir.slice_list(m.source, lo, hi))) {
         Ok(take t) => take t,
         Error(_) => "",
     }
-}
-
-fn expr_text(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
-    let s = source.syntax.expr_span(m, e)
-    source_text(m, int.widen(s.start), source.lex.end(s))
-}
-
-fn word_byte(b: u8) -> bool {
-    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
-}
-
-// `text` with each `from.` that starts a word read as `to.` instead, or None when `text`
-// holds a string literal and names `from`: a literal's text is not a read of the view.
-fn reread(text: String, from: String, to: String) -> Option[String] {
-    let t = string.as_bytes(text)
-    let f = string.as_bytes(from)
-    if names_word(text, from) {
-        for b in t {
-            if b == b'"' || b == b'#' { return None }
-        }
-    }
-    let mut out: Bytes = ir.empty_list()
-    let mut i = 0u64
-    while i < list.len(t) {
-        let end = i + list.len(f)
-        if end < list.len(t) && t[end] == b'.' && ir.slice_list(t, i, end) == f && (i == 0 || !word_byte(t[i - 1])) {
-            ir.extend(mut out, string.as_bytes(to))
-            i = end
-        } else {
-            ir.push(mut out, t[i])
-            i += 1
-        }
-    }
-    match ir.from_utf8(take out) {
-        Ok(take r) => Some(take r),
-        Error(_) => None,
-    }
-}
-
-// Whether `text` names `v` as a whole word.
-fn names_word(text: String, v: String) -> bool {
-    let t = string.as_bytes(text)
-    let w = string.as_bytes(v)
-    for i in 0u64 .. list.len(t) {
-        let end = i + list.len(w)
-        if end > list.len(t) { return false }
-        if ir.slice_list(t, i, end) == w && (i == 0 || !word_byte(t[i - 1])) && (end == list.len(t) || !word_byte(t[end])) {
-            return true
-        }
-    }
-    false
-}
-
-// Whether `e` is `v.label` or `clone(v.label)`, so the field keeps its value.
-fn kept_field(m: source.syntax.Module, e: source.syntax.ExprId, v: String, label: String) -> bool {
-    match source.syntax.expr(m, e) {
-        Field(base: b, name: f) => match source.syntax.expr(m, b) {
-            Name(token: t) => token_text(m, f) == label && token_text(m, t) == v,
-            _ => false,
-        },
-        Call(callee: c, args: a, ..) if a.len == 1 => match source.syntax.expr(m, c) {
-            Name(token: t) => token_text(m, t) == "clone" && kept_field(m, m.args[int.widen(a.start)].value, v, label),
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-fn simple_place(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
-    match source.syntax.expr(m, e) {
-        Name(..) | Literal(..) => true,
-        Field(base: b, ..) => simple_place(m, b),
-        _ => false,
-    }
-}
-
-// Whether callee `f` is `list.<name>`.
-fn list_fn(m: source.syntax.Module, f: source.syntax.ExprId, name: String) -> bool {
-    match source.syntax.expr(m, f) {
-        Field(base: b, name: n) => token_text(m, n) == name && match source.syntax.expr(m, b) {
-            Name(token: t) => token_text(m, t) == "list",
-            _ => false,
-        },
-        _ => false,
-    }
-}
-
-// The call `list.<name>(p, i, ..)` with `n` arguments at expression `k`, as `(p, i)`.
-fn list_call_at(m: source.syntax.Module, k: u64, name: String, n: u32) -> Option[(source.syntax.ExprId, source.syntax.ExprId)] {
-    let Call(callee: f, args: a, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(k))) else {
-        return None
-    }
-    if a.len != n || !list_fn(m, f, name) { return None }
-    let s: u64 = int.widen(a.start)
-    Some((m.args[s].value, m.args[s + 1].value))
-}
-
-// The guard `let Some(v) = list.get(p, i) else { .. }` around `at`, written `place` as
-// `p[i]`: its `let` token, the name `v`, the `else` block and where `v` goes out of scope.
-fn get_guard(m: source.syntax.Module, place: String, at: source.lex.Span) -> Option[(u32, String, source.syntax.ExprId, u64)] {
-    for k in 0u64 .. source.syntax.expr_count(m) {
-        let Match(subject: s, arms: a, token: t) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(k))) else {
-            continue
-        }
-        if a.len != 2 || !spelled(m, t, "let") { continue }
-        let Some((p, i)) = list_call_at(m, int.widen(s.index), "get", 2) else { continue }
-        if ir.cat4(expr_text(m, p), "[", expr_text(m, i), "]") != place { continue }
-        let rest = m.arms[int.widen(a.start)]
-        let body = source.syntax.expr_span(m, rest.body)
-        if body.start > at.start || source.lex.end(body) < source.lex.end(at) { continue }
-        let Ctor(name: c, fields: f, ..) = source.syntax.pattern_of(m, rest.pattern) else { return None }
-        if f.len != 1 || token_text(m, c) != "Some" { return None }
-        let Bind(name: v, ..) = source.syntax.pattern_of(m, m.pat_fields[int.widen(f.start)].pattern) else {
-            return None
-        }
-        return Some((t, token_text(m, v), m.arms[int.widen(a.start) + 1].body, source.lex.end(body)))
-    }
-    None
-}
-
-fn indexed_rewrite(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[Repair] {
-    for k in 0u64 .. source.syntax.expr_count(m) {
-        let Some((p, index)) = list_call_at(m, k, "set", 3) else { continue }
-        if p.index != x.index { continue }
-        if !simple_place(m, x) || !simple_place(m, index) { return None }
-        let call = source.syntax.ExprId(index: ir.narrow(k))
-        let Call(args: a, ..) = source.syntax.expr(m, call) else { return None }
-        let Call(args: fields, ..) = source.syntax.expr(m, m.args[int.widen(a.start) + 2].value) else { return None }
-        let place = ir.cat4(expr_text(m, x), "[", expr_text(m, index), "]")
-        let span = source.syntax.expr_span(m, call)
-        let Some((guard, v, otherwise, get_end)) = get_guard(m, place, span) else { return None }
-        // Each changed field as its label, its text and that text reading `v.f` as `p[i].f`.
-        let mut changed: List[(String, String, String)] = ir.empty_list()
-        let first: u64 = int.widen(fields.start)
-        let count: u64 = int.widen(fields.len)
-        for j in first .. first + count {
-            let f = m.args[j]
-            if f.label == source.syntax.NO_TOKEN { return None }
-            let label = token_text(m, f.label)
-            if kept_field(m, f.value, v, label) { continue }
-            let original = expr_text(m, f.value)
-            let Some(take value) = reread(original, v, place) else { return None }
-            if names_word(value, v) { return None }
-            // The writes run in order, so a value must not read a field or the list an
-            // earlier write has changed.
-            for (k, _, _) in changed {
-                if names_word(original, ir.cat3(v, ".", k)) || names_word(original, expr_text(m, x)) { return None }
-            }
-            ir.push(mut changed, (take label, take original, take value))
-        }
-        if list.is_empty(changed) { return None }
-        let mut write: u64 = int.widen(span.start)
-        for st in m.stmts {
-            if let Let(name: name, value: e, ..) = st {
-                if e.index == call.index && name > 0 && spelled(m, name - 1, "let") {
-                    write = int.widen(source.syntax.token(m, name - 1).span.start)
-                }
-            }
-        }
-        let mut line = write
-        while line > 0 && m.source[line - 1] != b'\n' { line -= 1 }
-        let indent = source_text(m, line, write)
-        let Some(between) = reread(source_text(m, source.lex.end(source.syntax.expr_span(m, otherwise)), write), v, place) else {
-            return None
-        }
-        let after = source_text(m, source.lex.end(span), get_end)
-        if names_word(between, v) || names_word(after, v) { return None }
-        let mut text = ir.cat7("if ", expr_text(m, index), " >= list.len(", expr_text(m, x), ") ", expr_text(m, otherwise), between)
-        let mut lead = ""
-        for (label, _, value) in changed {
-            text = ir.cat7(text, lead, place, ".", label, " = ", value)
-            lead = ir.cat2("\n", indent)
-        }
-        let start: u64 = int.widen(source.syntax.token(m, guard).span.start)
-        return Some(Repair(kind: SuggestedEdit, start: start, end: source.lex.end(span), text: take text))
-    }
-    None
-}
-
-// Byte range of a block statement `[start, end]`, or None if `let` cannot be located.
-fn stmt_bounds(m: source.syntax.Module, st: source.syntax.Stmt) -> Option[(u64, u64)] {
-    match st {
-        Let(name: n, value: v, ..) => {
-            let mut k = n
-            let mut steps = 0u64
-            while k > 0 && steps < 4 && !spelled(m, k, "let") {
-                k -= 1
-                steps += 1
-            }
-            if !spelled(m, k, "let") { return None }
-            Some((int.widen(source.syntax.token(m, k).span.start), source.lex.end(source.syntax.expr_span(m, v))))
-        }
-        Eval(e) => {
-            let s = source.syntax.expr_span(m, e)
-            Some((int.widen(s.start), source.lex.end(s)))
-        }
-        Assign(target: t, value: v, ..) => {
-            let s = source.syntax.expr_span(m, t)
-            let e = source.syntax.expr_span(m, v)
-            Some((int.widen(s.start), source.lex.end(e)))
-        }
-    }
-}
-
-// Whether `e` is a direct view expression that cannot safely outlive a narrowed block.
-fn direct_view_expr(m: source.syntax.Module, e: source.syntax.ExprId, v: String) -> bool {
-    match source.syntax.expr(m, e) {
-        Name(token: t) => token_text(m, t) == v,
-        Moved(mode: md, ..) => md == source.syntax.VIEW,
-        _ => false,
-    }
-}
-
-// When a lexical `let v = ...` viewing `x` is dead at and after the write to `x`,
-// suggest narrowing `v` to a sub-block covering only its uses before the write.
-fn narrow_scope_rewrite(m: source.syntax.Module, x: source.syntax.ExprId) -> Option[Repair] {
-    if !simple_place(m, x) { return None }
-    let target = expr_text(m, x)
-    let at = source.syntax.expr_span(m, x)
-    let at_start: u64 = int.widen(at.start)
-    let at_end = source.lex.end(at)
-    let mut best: Option[u64] = None
-    let mut best_len = 0u64
-    for k in 0u64 .. source.syntax.expr_count(m) {
-        let Block(..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(k))) else { continue }
-        let s = source.syntax.expr_span(m, source.syntax.ExprId(index: ir.narrow(k)))
-        let lo: u64 = int.widen(s.start)
-        let hi = source.lex.end(s)
-        if lo <= at_start && hi >= at_end {
-            let len = hi - lo
-            if best == None || len < best_len {
-                best = Some(k)
-                best_len = len
-            }
-        }
-    }
-    let Some(bk) = best else { return None }
-    let Block(stmts: r, tail: tail, ..) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(bk))) else {
-        return None
-    }
-    let block_end = source.lex.end(source.syntax.expr_span(m, source.syntax.ExprId(index: ir.narrow(bk))))
-    let lo: u64 = int.widen(r.start)
-    let hi: u64 = lo + int.widen(r.len)
-    let mut w_idx = hi
-    let mut rest_start = block_end
-    for i in lo .. hi {
-        let Some((s, e)) = stmt_bounds(m, m.stmts[i]) else { continue }
-        if s <= at_start && e >= at_end {
-            w_idx = i
-            rest_start = s
-            break
-        }
-    }
-    if w_idx == hi {
-        let Some(t) = tail else { return None }
-        let ts = source.syntax.expr_span(m, t)
-        if int.widen(ts.start) > at_start || source.lex.end(ts) < at_end { return None }
-        rest_start = int.widen(ts.start)
-    }
-    if w_idx <= lo + 1 { return None }
-    let rest_text = source_text(m, rest_start, block_end)
-    let mut j = w_idx - 1
-    while j > lo {
-        j -= 1
-        let Let(name: vn, mutable: false, value: v_init, ..) = m.stmts[j] else { continue }
-        let v = token_text(m, vn)
-        if v == "_" || !names_word(expr_text(m, v_init), target) || names_word(rest_text, v) { continue }
-        let Some((v_start, v_end)) = stmt_bounds(m, m.stmts[j]) else { continue }
-        // Single `let u = <expr using v>` between `let v` and the write: fold `let v` into `u`'s initializer.
-        if w_idx == j + 2 {
-            if let Let(name: un, value: u_val, ..) = m.stmts[j + 1] {
-                let u = token_text(m, un)
-                if u == "_" || !names_word(expr_text(m, u_val), v) || names_word(expr_text(m, v_init), u)
-                    || direct_view_expr(m, u_val, v) { return None }
-                let Some((u_start, u_end)) = stmt_bounds(m, m.stmts[j + 1]) else { return None }
-                let val_start: u64 = int.widen(source.syntax.expr_span(m, u_val).start)
-                if val_start <= u_start { return None }
-                let text = ir.cat7(
-                    source_text(m, u_start, val_start),
-                    "{ ",
-                    source_text(m, v_start, v_end),
-                    "; ",
-                    source_text(m, val_start, u_end),
-                    " }",
-                    "",
-                )
-                return Some(Repair(kind: SuggestedEdit, start: v_start, end: u_end, text: take text))
-            }
-        }
-        // Only non-binding statements between `let v` and the write: wrap them in a block.
-        let mut all_non_let = true
-        for k in j + 1 .. w_idx {
-            if let Let(..) = m.stmts[k] { all_non_let = false; break }
-        }
-        if !all_non_let { return None }
-        let Some((mid_start, _)) = stmt_bounds(m, m.stmts[j + 1]) else { return None }
-        let Some((_, last_end)) = stmt_bounds(m, m.stmts[w_idx - 1]) else { return None }
-        if !names_word(source_text(m, mid_start, last_end), v) { return None }
-        let mut line = v_start
-        while line > 0 && m.source[line - 1] != b'\n' { line -= 1 }
-        let indent = source_text(m, line, v_start)
-        let body = source_text(m, v_start, last_end)
-        let mut out: Bytes = ir.empty_list()
-        if names_newline(body) {
-            ir.extend(mut out, string.as_bytes("{\n"))
-            ir.extend(mut out, string.as_bytes(indent))
-            ir.extend(mut out, string.as_bytes("    "))
-            let bs = string.as_bytes(body)
-            for b in bs {
-                ir.push(mut out, b)
-                if b == b'\n' {
-                    ir.extend(mut out, string.as_bytes("    "))
-                }
-            }
-            ir.extend(mut out, string.as_bytes("\n"))
-            ir.extend(mut out, string.as_bytes(indent))
-            ir.extend(mut out, string.as_bytes("}"))
-        } else {
-            ir.extend(mut out, string.as_bytes("{ "))
-            ir.extend(mut out, string.as_bytes(body))
-            ir.extend(mut out, string.as_bytes(" }"))
-        }
-        match ir.from_utf8(take out) {
-            Ok(take text) => return Some(Repair(kind: SuggestedEdit, start: v_start, end: last_end, text: take text)),
-            Error(_) => return None,
-        }
-    }
-    None
-}
-
-fn names_newline(text: String) -> bool {
-    for b in string.as_bytes(text) {
-        if b == b'\n' { return true }
-    }
-    false
 }
 
 pkg fn missing_waits(m: source.syntax.Module, t: u32) -> Refusal {
@@ -878,7 +529,19 @@ pkg fn uncovered(m: source.syntax.Module, t: u32, e: source.syntax.ExprId, take 
 
 /// The declaration, the module path a repair may replace, the prior move, or where a constant's run
 /// stopped with the calls (each made that many times) and constant reads out to its initialiser.
-pub type SiteRole: plain + key = DefinitionSite | QualifierSite | MoveSite | StopSite | CallSite(u32) | ReadSite
+pub type SiteRole: plain + key =
+    DefinitionSite
+    | QualifierSite
+    | MoveSite
+    | StopSite
+    | CallSite(u32)
+    | ReadSite
+    | BorrowSite
+    | LaterSite
+    | ContractSite
+    | WholeLoanSite
+    | NarrowSite
+    | AnchorSite
 
 /// `text` as a string literal.
 pub fn quote_literal(text: String) -> String {
@@ -915,8 +578,33 @@ pub fn run_sites(f: Finding) -> List[(source.lex.Span, String, String)] {
             CallSite(1) => ir.push(mut out, (span, "called_here", "called here")),
             CallSite(n) => {
                 let count: u64 = int.widen(n)
-                ir.push(mut out, (span, "called_here", ir.cat3("called here ", ir.int_text(count), " times")))
+                ir.push(
+                    mut out,
+                    (span, "called_here", ir.cat3("called here ", ir.int_text(count), " times")),
+                )
             }
+            WholeLoanSite => ir.push(
+                mut out,
+                (span, "whole_loan", "this argument lends the whole place"),
+            ),
+            NarrowSite => ir.push(
+                mut out,
+                (
+                    span,
+                    "narrow_loan",
+                    "this argument lends the whole place. If the helper only needs another field, lend that field instead",
+                ),
+            ),
+            AnchorSite => ir.push(
+                mut out,
+                (span, "result_anchor", "the result borrows this parameter"),
+            ),
+            BorrowSite => ir.push(mut out, (span, "borrow_here", "borrow starts here")),
+            LaterSite => ir.push(mut out, (span, "later_use", "this use still needs the borrow")),
+            ContractSite => ir.push(
+                mut out,
+                (span, "borrow_contract", "this loan lasts for its declared extent"),
+            ),
             ReadSite => ir.push(mut out, (span, "read_here", "read here")),
             _ => {}
         }

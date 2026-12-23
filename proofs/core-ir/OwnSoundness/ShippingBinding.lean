@@ -290,6 +290,7 @@ theorem ptr_join_refused_faults {c : PtrJoinCase} {k : Fault} (h : ptrJoinVerdic
 
 inductive AnchorCase where
   | readAnchorWhileViewed
+  | rewriteAfterLastRead
   | rewriteAnchorAfterViewEnds
   | rewriteAnchorWhileViewed
   | moveAnchorWhileViewed
@@ -297,10 +298,11 @@ inductive AnchorCase where
   | dropViewParam
 deriving DecidableEq, Repr
 
-/-- Expected verdict of `check_freeze.hirsel` (`Held`/`touch`/`released`, OWN-20)
+/-- Expected verdict of `check_freeze.hirsel` (`check_loans`/`released`, OWN-10, OWN-20)
 and `check_moves.hirsel` (`view_parameter`, R3) on each anchor case. -/
 def anchorVerdict : AnchorCase → Except Fault Unit
   | .readAnchorWhileViewed => .ok ()
+  | .rewriteAfterLastRead => .ok ()
   | .rewriteAnchorAfterViewEnds => .ok ()
   | .rewriteAnchorWhileViewed => .error .danglingView
   | .moveAnchorWhileViewed => .error .danglingView
@@ -330,6 +332,7 @@ def anchorProg : AnchorCase → Prog
   | c =>
     let acts : List Act := match c with
       | .readAnchorWhileViewed => [.lend 0, .use 0, .use 1]
+      | .rewriteAfterLastRead => [.lend 0, .use 1, .write 0, .use 0]
       | .rewriteAnchorAfterViewEnds => [.lend 0, .write 1, .write 0, .use 1]
       | .rewriteAnchorWhileViewed => [.lend 0, .write 0, .use 1]
       | .moveAnchorWhileViewed => [.lend 0, .drop 0, .use 1]

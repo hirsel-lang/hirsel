@@ -91,10 +91,10 @@ project fails if the law's table is not the one `Correspondence.lean` computes.
 ### Proved
 
 * Everything under "What is proved", about the model.
-* `Correspondence.holds_all`: for each of the 577 bodies of `Correspondence.cases`, the
-  verdict `verdict` gives for its lowering `lower` is checked by the kernel: 328 are
-  `Accepted` (`validate` passes on the solved start states) and 249 run in the machine
-  to the named fault (142 use after drop, 85 double drop, 13 view drop, 9 dangling view),
+* `Correspondence.holds_all`: for each of the 580 bodies of `Correspondence.cases`, the
+  verdict `verdict` gives for its lowering `lower` is checked by the kernel: 329 are
+  `Accepted` (`validate` passes on the solved start states) and 251 run in the machine
+  to the named fault (142 use after drop, 85 double drop, 13 view drop, 11 dangling view),
   so are not `Accepted`. None is left open.
 * `Correspondence.model_refusal_is_refused`: each of those bodies the model rejects, the
   source rules (`rules`) refuse.
@@ -110,14 +110,14 @@ Hirsel program over a `Note` resource, an owned local or a `view` parameter, wit
 drops, moves, assignments, `if` joins, two-pass `while` loops, early `return`, `core.fail`
 and scoped `view` anchors. For each:
 
-* where `rules` refuses, the shipping checker must refuse with exactly that message (249
-  model rejections and 9 bodies the model accepts but the rules refuse, below);
+* where `rules` refuses, the shipping checker must refuse with exactly that message (251
+  model rejections and 4 bodies the model accepts but the rules refuse, below);
 * otherwise the checker must accept, and the lowered bodies, run by the independent
   evaluator of `resource_native_laws.hirsel` (whose blocks are never reused, so a double
   drop or dangling read faults), must print what `output` derives from the source rules:
   each finalization, in order, on every path, including drop-flag-guarded finalization of
   an assignment over a maybe-moved value, finalization on early return and `core.fail`,
-  and leak nothing (319 bodies, 49 of which end in a failure).
+  and leak nothing (325 bodies, 49 of which end in a failure).
 
 The expected values come from `rules` and `output` in Lean, which are written from the
 source rules, not from the checker or the lowering.
@@ -147,15 +147,12 @@ edits, and emits zero evidence on ownership refusal).
 
 ### Divergences
 
-The shipping checker is stricter than the model. Nine bodies are marked `strict` in the
-table:
-
-* It refuses a move, drop or assignment of `x` anywhere in the block of a `view x` anchor
-  ("`x` is viewed"), whether or not the view is used after. The model faults only on a
-  use of the view after its anchor changes. Inside such a block this refusal also comes
-  before "`x` was moved", "`x` may have been moved" and "cannot move out of a view".
-* It refuses a loop whose body leaves `x` in another state than at its head. The model
-  accepts a loop that drops and reassigns.
+Four loop bodies are marked `strict`. A back edge must preserve the owner's entry
+state even when the model finds no fault. An ordinary view blocks an overlapping
+change only when the view can be observed afterwards. `demand_covers` proves that
+backward propagation covers every finite path to an observation before the next
+definition. `no_stale_use` gives the safety consequence for such a path. These
+theorems assume the graph includes the execution edges and observations.
 
 No body the checker accepts is rejected by the model.
 

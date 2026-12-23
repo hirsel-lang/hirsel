@@ -19,10 +19,9 @@ scoped anchor block. This file does three things with it.
   independent evaluator and requires the refusal or the output the table gives.
 
 `model_refusal_is_refused` is kernel-checked over the cases: every body the model rejects,
-the rules refuse. The converse does not hold. The rules refuse a move or assignment of an
-anchor anywhere in the anchor's block, before any other refusal, and a loop whose body
-leaves `x` in another state than at its head. The model faults
-only on a later use of the view or a second drop. `table` marks those cases `strict`.
+the rules refuse. The converse does not hold. An anchor change conflicts with a reachable
+observation of that incarnation of the view. Owner state must still agree at a loop head,
+even when the model finds no fault. The table marks those cases `strict`.
 
 The cases are examples. They do not prove that the checker implements the rules, or that the
 lowering of an arbitrary body is the `Prog` `lower` gives.
@@ -245,18 +244,56 @@ def joinOpt : Option X → Option X → Option X
   | a, none => a
   | some a, some b => some (a.join b)
 
-mutual
-/-- Whether a block moves, drops or assigns `x` inside an anchor block. -/
-def changesSeq (anch : Bool) : List S → Bool
-  | [] => false
-  | s :: rest => changesOne anch s || changesSeq anch rest
+/-- Steps of a control path for one holder. A definition starts a new incarnation. -/
+inductive LoanStep where
+  | observe | define | other
+deriving DecidableEq
 
-def changesOne (anch : Bool) : S → Bool
-  | .drop | .move | .assign => anch
-  | .branch yes no => changesSeq anch yes || changesSeq anch no
-  | .loop body => changesSeq anch body
-  | .anchor body => changesSeq true body
-  | _ => false
+variable {Point : Type}
+
+/-- Forward observation at distance n before the next definition. -/
+inductive Sees (edge : Point → Point → Prop) (op : Point → LoanStep) : Point → Nat → Prop
+  | here {p} : op p = .observe → Sees edge op p 0
+  | next {p q n} : edge p q → op p ≠ .define → Sees edge op q n → Sees edge op p (n+1)
+
+/-- Backward propagation starts at observations and unions successors until a definition. -/
+def demand (edge : Point → Point → Prop) (op : Point → LoanStep) : Nat → Point → Prop
+  | 0, p => op p = .observe
+  | n+1, p => op p = .observe ∨ (op p ≠ .define ∧ ∃ q, edge p q ∧ demand edge op n q)
+
+theorem demand_covers {edge : Point → Point → Prop} {op : Point → LoanStep}
+    {p : Point} {n : Nat} (h : Sees edge op p n) : demand edge op n p := by
+  induction h with
+  | here use => exact use
+  | next step keep _ ih => exact Or.inr ⟨keep, _, step, ih⟩
+
+theorem no_stale_use {edge : Point → Point → Prop} {op : Point → LoanStep}
+    {after : Point} (allowed : ∀ n, ¬ demand edge op n after) :
+    ¬ ∃ n, Sees edge op after n := by
+  rintro ⟨n, seen⟩
+  exact allowed n (demand_covers seen)
+
+mutual
+/-- Entry demand and conflicting actions for the single-view case language. -/
+def needsSeq : List S → Bool → Bool × Bool
+  | [], later => (later, false)
+  | s :: rest, later =>
+    let tail := needsSeq rest later
+    let here := needsOne s tail.1
+    (here.1, here.2 || tail.2)
+
+def needsOne : S → Bool → Bool × Bool
+  | .look, _ => (true, false)
+  | .exit, _ | .fail, _ => (false, false)
+  | .assign, later | .drop, later | .move, later => (later, later)
+  | .branch yes no, later =>
+    let y := needsSeq yes later
+    let n := needsSeq no later
+    (y.1 || n.1, y.2 || n.2)
+  | .loop body, later =>
+    let head := later || (needsSeq body false).1
+    (head, (needsSeq body head).2)
+  | .anchor _, later | .read, later => (later, false)
 end
 
 mutual
@@ -283,14 +320,13 @@ def rulesOne (view : Bool) : S → Option X → Except String (Option X)
         if e == x then .ok (some x)
         else .error "`x` is not in its loop-entry state when the loop repeats"
       | none => .ok (some x)
-  | .anchor body, some x => (avail x).bind fun _ => rulesSeq view body (some x)
+  | .anchor body, some x => (avail x).bind fun _ =>
+    if (needsSeq body false).2 then .error "`x` is viewed"
+    else rulesSeq view body (some x)
 end
 
-/-- The refusal of the ownership rules. A move, drop or assignment of `x` in an anchor block
-is refused first, wherever it is; then the move rules in source order. -/
 def rules (view : Bool) (ss : List S) : Except String Unit :=
-  if changesSeq false ss then .error "`x` is viewed"
-  else (rulesSeq view ss (some .live)).map fun _ => ()
+  (rulesSeq view ss (some .live)).map fun _ => ()
 
 /-! ## What an accepted program prints
 
@@ -447,7 +483,9 @@ def owned : List (List S) :=
       [.branch [.look] [.read]], [.loop [.look]], [.fail]]
   let anchors := pre.flatMap fun p => views.flatMap fun b => [[], [.read], [.drop]].map
     fun t => p ++ [.anchor b] ++ t
-  seqs ++ branches ++ loops ++ anchors
+  seqs ++ branches ++ loops ++ anchors ++
+    [[.anchor [.branch [.look] [.drop]]], [.anchor [.branch [.look] [.drop], .look]],
+      [.anchor [.loop [.look, .assign]]]]
 
 def viewed : List (List S) :=
   let atoms : List S := [.read, .drop, .move]
@@ -460,14 +498,101 @@ def cases : List (Bool × List S) := owned.map (false, ·) ++ viewed.map (true, 
 
 def table : List String := cases.map fun c => line c.1 c.2
 
-/-- Every case's verdict is checked: `Accepted` through `validate`, a fault through `faults`. -/
-theorem holds_all : (cases.all fun c => holds c.1 c.2) = true := by decide +kernel
+private def consistent (c : Bool × List S) : Bool :=
+  match verdict c.1 c.2, rules c.1 c.2 with
+    | .reject _, .ok () => false
+    | _, _ => true
+
+private def checked (c : Bool × List S) : Bool := holds c.1 c.2 && consistent c
+
+-- Keep the kernel's reduction cache bounded by checking independent slices.
+private def slice (i : Nat) : Prop := ((cases.drop i).take 20).all checked = true
+
+private theorem joinSlice (i : Nat) (a : slice i)
+    (b : (cases.drop (i + 20)).all checked = true) : (cases.drop i).all checked = true := by
+  rw [← List.take_append_drop 20 (cases.drop i), List.all_append, List.drop_drop, b]
+  exact Bool.and_eq_true_iff.mpr ⟨a, rfl⟩
+
+private theorem part0 : slice 0 := by unfold slice; decide +kernel
+private theorem part20 : slice 20 := by unfold slice; decide +kernel
+private theorem part40 : slice 40 := by unfold slice; decide +kernel
+private theorem part60 : slice 60 := by unfold slice; decide +kernel
+private theorem part80 : slice 80 := by unfold slice; decide +kernel
+private theorem part100 : slice 100 := by unfold slice; decide +kernel
+private theorem part120 : slice 120 := by unfold slice; decide +kernel
+private theorem part140 : slice 140 := by unfold slice; decide +kernel
+private theorem part160 : slice 160 := by unfold slice; decide +kernel
+private theorem part180 : slice 180 := by unfold slice; decide +kernel
+private theorem part200 : slice 200 := by unfold slice; decide +kernel
+private theorem part220 : slice 220 := by unfold slice; decide +kernel
+private theorem part240 : slice 240 := by unfold slice; decide +kernel
+private theorem part260 : slice 260 := by unfold slice; decide +kernel
+private theorem part280 : slice 280 := by unfold slice; decide +kernel
+private theorem part300 : slice 300 := by unfold slice; decide +kernel
+private theorem part320 : slice 320 := by unfold slice; decide +kernel
+private theorem part340 : slice 340 := by unfold slice; decide +kernel
+private theorem part360 : slice 360 := by unfold slice; decide +kernel
+private theorem part380 : slice 380 := by unfold slice; decide +kernel
+private theorem part400 : slice 400 := by unfold slice; decide +kernel
+private theorem part420 : slice 420 := by unfold slice; decide +kernel
+private theorem part440 : slice 440 := by unfold slice; decide +kernel
+private theorem part460 : slice 460 := by unfold slice; decide +kernel
+private theorem part480 : slice 480 := by unfold slice; decide +kernel
+private theorem part500 : slice 500 := by unfold slice; decide +kernel
+private theorem part520 : slice 520 := by unfold slice; decide +kernel
+private theorem part540 : slice 540 := by unfold slice; decide +kernel
+private theorem part560 : slice 560 := by unfold slice; decide +kernel
+
+private theorem allChecked : cases.all checked = true := by
+  change (cases.drop 0).all checked = true
+  apply joinSlice 0 part0
+  apply joinSlice 20 part20
+  apply joinSlice 40 part40
+  apply joinSlice 60 part60
+  apply joinSlice 80 part80
+  apply joinSlice 100 part100
+  apply joinSlice 120 part120
+  apply joinSlice 140 part140
+  apply joinSlice 160 part160
+  apply joinSlice 180 part180
+  apply joinSlice 200 part200
+  apply joinSlice 220 part220
+  apply joinSlice 240 part240
+  apply joinSlice 260 part260
+  apply joinSlice 280 part280
+  apply joinSlice 300 part300
+  apply joinSlice 320 part320
+  apply joinSlice 340 part340
+  apply joinSlice 360 part360
+  apply joinSlice 380 part380
+  apply joinSlice 400 part400
+  apply joinSlice 420 part420
+  apply joinSlice 440 part440
+  apply joinSlice 460 part460
+  apply joinSlice 480 part480
+  apply joinSlice 500 part500
+  apply joinSlice 520 part520
+  apply joinSlice 540 part540
+  apply joinSlice 560 part560
+  decide +kernel
+
+private theorem allBoth {p q : α → Bool} : ∀ l : List α,
+    (l.all fun a => p a && q a) = true → l.all p = true ∧ l.all q = true
+  | [], _ => ⟨rfl, rfl⟩
+  | _ :: l, h =>
+    let step := Bool.and_eq_true_iff.mp h
+    let here := Bool.and_eq_true_iff.mp step.1
+    let rest := allBoth l step.2
+    ⟨Bool.and_eq_true_iff.mpr ⟨here.1, rest.1⟩, Bool.and_eq_true_iff.mpr ⟨here.2, rest.2⟩⟩
+
+/-- Every case's verdict is checked through validate or a concrete fault. -/
+theorem holds_all : (cases.all fun c => holds c.1 c.2) = true := (allBoth cases allChecked).1
 
 /-- Every case the model rejects, the source rules refuse. -/
 theorem model_refusal_is_refused :
     (cases.all fun c => match verdict c.1 c.2, rules c.1 c.2 with
       | .reject _, .ok () => false
-      | _, _ => true) = true := by decide +kernel
+      | _, _ => true) = true := (allBoth cases allChecked).2
 
 /-- The law file's table is `table`, line for line. -/
 def lawTable (text : String) : List String :=

@@ -3,6 +3,9 @@
 
 /// A place a `for` iterates: its root local and the place expression.
 pub type Frozen {
+    holder: u32,
+    pattern: bool,
+    declared: u32,
     local: u32,
     place: source.syntax.ExprId,
     // The anchor token naming the whole local when `place` does not, as a slot's written
@@ -38,16 +41,31 @@ fn anchor(
                     || borrows_first(k)) {
                 anchor(m, c, arg(m, a, 0).value)
             } else if k == FUNCTION && !is_view_option(c, c.types[at]) {
-                let f = m.functions[int.widen(c.target[at])]
-                match view_parameter(m, f) {
-                    Ok(Some(i)) if i < int.widen(a.len) && arg(m, a, i).mode != source.syntax.MUT => {
-                        anchor(m, c, arg(m, a, i).value)
-                    }
-                    _ => None,
-                }
+                lent_argument(m, c, e)
             } else {
                 None
             }
+        }
+        Try(value: v, ..) | TryMap(value: v, ..) if lending_result(m, c, v) => {
+            let mut x = v
+            loop {
+                match source.syntax.expr(m, x) {
+                    Try(value: y, ..) | TryMap(value: y, ..) => { x = y }
+                    _ => break,
+                }
+            }
+            lent_argument(m, c, x)
+        }
+        _ => None,
+    }
+}
+
+// The place behind the argument whose view function call `e` returns.
+fn lent_argument(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> Option[source.syntax.ExprId] {
+    let Call(args: a, ..) = source.syntax.expr(m, e) else { return None }
+    match view_parameter(m, m.functions[int.widen(c.target[int.widen(e.index)])]) {
+        Ok(Some(i)) if i < int.widen(a.len) && arg(m, a, i).mode != source.syntax.MUT => {
+            anchor(m, c, arg(m, a, i).value)
         }
         _ => None,
     }
@@ -100,10 +118,21 @@ pub fn freeze_subject(
                 _ => None,
             }
             for i in 0u64 .. int.widen(r.len) {
-                if let Some(pr) = parts && !binds_any(m, c, m.pat_fields[low(pr) + i].pattern) { continue }
+                if let Some(pr) = parts && !binds_any(m, c, m.pat_fields[low(pr) + i].pattern) {
+                    continue
+                }
                 let v = m.args[low(r) + i].value
-                if types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)]) && !element_view(m, v) { continue }
-                let _ = freeze(m, mut c, v)
+                if types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)])
+                    && !element_view(m, v) {
+                    continue
+                }
+                if freeze(m, mut c, v) {
+                    if let Some(pr) = parts && !lends_mut(m, p) {
+                        let j = list.len(c.frozen) - 1
+                        c.frozen[j].holder = m.pat_fields[low(pr) + i].pattern.index
+                        c.frozen[j].pattern = true
+                    }
+                }
             }
         }
     } else if borrows_first(c.kind[at]) {
@@ -187,18 +216,18 @@ fn mark_view_tuples(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId
 // The inner match's arm loans end before the outer destructure. Retain
 // the subject that supplied the bindings and any explicit view arguments
 // for the lifetime of the destructured tuple.
-fn freeze_tuple_sources(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> Result[(), Refusal] {
+fn freeze_branches(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> Result[(), Refusal] {
     if c.types[int.widen(e.index)] == types.NEVER { return Ok(()) }
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => freeze_tuple_sources(m, mut c, x)?,
+        Block(tail: Some(x), ..) => freeze_branches(m, mut c, x)?,
         If(yes: y, no: Some(n), ..) => {
-            freeze_tuple_sources(m, mut c, y)?
-            freeze_tuple_sources(m, mut c, n)?
+            freeze_branches(m, mut c, y)?
+            freeze_branches(m, mut c, n)?
         }
         Match(subject: x, arms: r, ..) => {
             for i in low(r) .. high(r) {
                 let mark = list.len(c.frozen)
-                freeze_tuple_sources(m, mut c, m.arms[i].body)?
+                freeze_branches(m, mut c, m.arms[i].body)?
                 lift_arm_loans(m, mut c, x, m.arms[i].pattern, mark)?
             }
         }
@@ -213,7 +242,7 @@ fn freeze_tuple_sources(m: source.syntax.Module, mut c: Ctx, e: source.syntax.Ex
                 }
             } else if !freeze(m, mut c, v) { freeze_binding(m, mut c, v)? }
         }
-        _ => {}
+        _ => if !freeze(m, mut c, e) { freeze_binding(m, mut c, e)? },
     }
     Ok(())
 }
@@ -414,7 +443,7 @@ fn freeze_binding(
             return Ok(())
         }
         Ascribe(value: x, ..) if reader || optional => return freeze_binding(m, mut c, x),
-        Try(value: x, ..) | TryMap(value: x, ..) if reader || optional || view_result(m, c, x) => {
+        Try(value: x, ..) | TryMap(value: x, ..) if reader || optional || lending_result(m, c, x) => {
             return freeze_binding(m, mut c, x)
         }
         If(yes: a, no: Some(b), ..) => {
@@ -501,8 +530,13 @@ fn freeze_binding(
                 Elements(..) | Literal(..) | Repeat(..) => true,
                 _ => false,
             }
-            if !fresh && !freeze(m, mut c, x) && reader {
-                return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
+            if !fresh {
+                if freeze(m, mut c, x) {
+                    let row = list.len(c.frozen) - 1
+                    c.frozen[row].declared = t.anchor
+                } else if reader {
+                    return Error(refuse(m, token_of(m, x), "OWN-20", "a scoped result needs a stable place"))
+                }
             }
         }
     }
@@ -517,7 +551,17 @@ pub fn freeze(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) -> b
     let Some(local) = root_local(m, c, place) else {
         return false
     }
-    ir.push(mut c.frozen, Frozen(local: local, place: place, name: source.syntax.NO_TOKEN))
+    ir.push(
+        mut c.frozen,
+        Frozen(
+            declared: source.syntax.NO_TOKEN,
+            holder: NONE,
+            pattern: false,
+            local: local,
+            place: place,
+            name: source.syntax.NO_TOKEN,
+        ),
+    )
     true
 }
 
@@ -587,30 +631,133 @@ fn shown(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
     }
 }
 
-/// Refuse writing or moving place `x` while a `for` views an overlapping place.
-pub fn unfrozen(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Result[(), Refusal] {
-    unfrozen_at(m, c, x, source.syntax.NO_TOKEN)
+fn assign_holder(mut c: Ctx, mark: u64, holder: u32, pattern: bool) {
+    for i in mark .. list.len(c.frozen) {
+        if c.frozen[i].name == source.syntax.NO_TOKEN && c.frozen[i].holder == NONE {
+            c.frozen[i].holder = holder
+            c.frozen[i].pattern = pattern
+        }
+    }
 }
 
-pub fn unfrozen_at(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, site: u32) -> Result[(), Refusal] {
-    let Some(n) = assigned(m, x) else {
+fn loan_error(
+    m: source.syntax.Module,
+    at: u32,
+    x: source.syntax.ExprId,
+    f: Frozen,
+    until: u32,
+) -> Refusal {
+    let written = f.name != source.syntax.NO_TOKEN
+    let what = if written {
+        token_text(m, f.name)
+    } else {
+        shown(m, f.place)
+    }
+    let mut r = refuse(m, at, "OWN-10", ir.cat3("`", what, "` is viewed"))
+    let start = if written {
+        source.syntax.token(m, f.name).span
+    } else {
+        source.syntax.expr_span(m, f.place)
+    }
+    ir.push(mut r.detail.rows[0].finding.related, (BorrowSite, start))
+    if f.declared != source.syntax.NO_TOKEN {
+        ir.push(
+            mut r.detail.rows[0].finding.related,
+            (AnchorSite, source.syntax.token(m, f.declared).span),
+        )
+    }
+    if spelled(m, at, "mut") {
+        if let Name(..) = source.syntax.expr(m, x) {
+            let narrow = match source.syntax.expr(m, f.place) {
+                Field(..) => true,
+                _ => false
+            }
+            let role = if narrow {
+                NarrowSite
+            } else {
+                WholeLoanSite
+            }
+            ir.push(mut r.detail.rows[0].finding.related, (role, source.syntax.expr_span(m, x)))
+        }
+    }
+    if until != source.syntax.NO_TOKEN {
+        ir.push(
+            mut r.detail.rows[0].finding.related,
+            (LaterSite, source.syntax.token(m, until).span),
+        )
+    } else {
+        ir.push(mut r.detail.rows[0].finding.related, (ContractSite, start))
+    }
+    take r
+}
+
+// Typing reserves temporary operand destinations.
+// Ordinary holders are associated with their loans in the resolved body walk.
+fn reservation(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Result[(), Refusal] {
+    if list.is_empty(c.frozen) {
         return Ok(())
     }
     let Some(local) = root_local(m, c, x) else {
         return Ok(())
     }
-    let mut to: List[u32] = ir.empty_list()
-    steps(m, x, mut to)
+    let Some(n) = assigned(m, x) else {
+        return Ok(())
+    }
+    for f in c.frozen {
+        if f.local == local && overlapping(m, f.place, x) {
+            let at = if n > 0 && spelled(m, n - 1, "mut") {
+                n - 1
+            } else {
+                n
+            }
+            return Error(loan_error(m, at, x, f, source.syntax.NO_TOKEN))
+        }
+    }
+    Ok(())
+}
+
+fn check_loans(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    w: Flow,
+    local: u32,
+    x: source.syntax.ExprId,
+    at: u32,
+    whole: bool,
+) -> Result[(), Refusal] {
     for i in 0u64 .. list.len(c.frozen) {
         let f = c.frozen[i]
-        if f.local == local {
-            let mut from: List[u32] = ir.empty_list()
-            if f.name == source.syntax.NO_TOKEN { steps(m, f.place, mut from) }
-            if overlaps(m, from, to) {
-                let at = if site != source.syntax.NO_TOKEN { site } else { n }
-                let what = if f.name == source.syntax.NO_TOKEN { shown(m, f.place) } else { token_text(m, f.name) }
-                return Error(viewed_write(m, at, x, ir.cat3("`", what, "` is viewed")))
+        if f.local != local
+            || !whole && f.name == source.syntax.NO_TOKEN && !overlapping(m, f.place, x) {
+            continue
+        }
+        if f.holder != NONE {
+            if let Some(body) = c.demand.body {
+                c.demand = analyze_loans(m, c, body)
             }
+        }
+        if let Some(t) = held_until(m, c, f, x) {
+            return Error(loan_error(m, at, x, f, t))
+        }
+    }
+    for h in w.held {
+        if w.base + h.local != int.widen(local) {
+            continue
+        }
+        let retained = h.kept
+            || h.holder != int.widen(NONE)
+                && c.local_mut[w.base + h.holder]
+                && keeps_view(c, c.local_ty[w.base + h.holder])
+        if retained && (whole || overlapping(m, h.place, x)) {
+            let f = Frozen(
+                declared: source.syntax.NO_TOKEN,
+                holder: NONE,
+                pattern: false,
+                local: local,
+                place: h.place,
+                name: source.syntax.NO_TOKEN,
+            )
+            return Error(loan_error(m, at, x, f, source.syntax.NO_TOKEN))
         }
     }
     Ok(())
@@ -784,7 +931,9 @@ fn named(
                         mut w,
                         Held(holder: k, local: slot, place: v, kept: kept, turns: turns),
                     )?
-                    if k == int.widen(NONE) { lent_only(m, c, mut w, before, v) }
+                    // An owner moved into the slot, or handed out by the block it ended with, is
+                    // no longer storage the slot reads.
+                    if k == int.widen(NONE) || w.state[slot] != LIVE || ended(w, slot) { lent_only(m, c, mut w, before, v) }
                 }
             }
         },
@@ -827,6 +976,33 @@ fn named(
         _ => {}
     }
     Ok(())
+}
+
+// Whether the block or arm that bound slot `k` is over.
+fn ended(w: Flow, k: u64) -> bool {
+    if k < w.first + int.widen(w.params.len) { return false }
+    for local in w.active {
+        if int.widen(local) == w.base + k { return false }
+    }
+    true
+}
+
+// Whether a branch of `e` ends in a name that only views an owner.
+fn lent_tail(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Block(tail: Some(x), ..) => match source.syntax.expr(m, x) {
+            Name(..) => owning_type(m, c, c.types[int.widen(x.index)]) && borrowed(m, c, w, x),
+            _ => lent_tail(m, c, w, x),
+        },
+        If(yes: a, no: Some(b), ..) => lent_tail(m, c, w, a) || lent_tail(m, c, w, b),
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                if lent_tail(m, c, w, m.arms[i].body) { return true }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 // Each binding reads its subject. A tuple literal gives each subpattern
@@ -950,7 +1126,12 @@ fn turned(m: source.syntax.Module, w: Flow, top: u64, t: u32) -> Result[(), Refu
     Ok(())
 }
 
-fn step_write(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+fn step_write(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    w: Flow,
+    e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
     if let Some(floor) = w.step_floor {
         if let Some(local) = root_local(m, c, e) {
             if int.widen(local) < floor {
@@ -958,8 +1139,7 @@ fn step_write(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId)
             }
         }
     }
-    unfrozen(m, c, e)?
-    touch(m, c, w, e)
+    touch(m, mut c, w, e)
 }
 
 fn step_moves(
@@ -975,20 +1155,24 @@ fn step_moves(
     Ok(join(mut w, take saved, true, alive))
 }
 
-// Refuse writing or moving place `x` while a kept view reads an overlapping place.
-fn touch(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId) -> Result[(), Refusal] {
+fn touch(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    w: Flow,
+    x: source.syntax.ExprId,
+) -> Result[(), Refusal] {
     let Some(n) = assigned(m, x) else {
         return Ok(())
     }
     let Some(local) = root_local(m, c, x) else {
         return Ok(())
     }
-    for i in 0u64 .. list.len(w.held) {
-        let h = w.held[i]
-        if h.kept && w.base + h.local == int.widen(local) && overlapping(m, h.place, x) {
-            return Error(refuse(m, n, "OWN-10", ir.cat3("`", shown(m, h.place), "` is viewed")))
-        }
+    let at = if n > 0 && (spelled(m, n - 1, "mut") || spelled(m, n - 1, "take")) {
+        n - 1
+    } else {
+        n
     }
+    check_loans(m, mut c, w, local, x, at, false)?
     call_check_write(m, c, w, x)
 }
 
@@ -1240,7 +1424,7 @@ fn mark_returned(m: source.syntax.Module, c: Ctx, mut w: Flow, e: source.syntax.
                 }
             }
         },
-        Tuple(..) => ir.push(mut w.returned, int.widen(e.index)),
+        Name(..) | Tuple(..) => ir.push(mut w.returned, int.widen(e.index)),
         _ => {}
     }
 }
@@ -1339,7 +1523,10 @@ fn iteration(
             item_slots(m, c, mut w, p)
         }
     }
+    let active = list.len(w.active)
+    pattern_slots(m, c, p, mut w.active)
     let reached = repeated(m, mut c, mut w, b, true, false, take entry, floor, label)?
+    ir.truncate(mut w.active, active)
     if frozen {
         let _ = ir.pop(mut c.frozen)
     }
@@ -1415,6 +1602,14 @@ fn unwrapped_view(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> b
 }
 
 // As Rust: `?` or `?=>` on a call that gives back a view yields that view without moving it.
+// Whether call `x`, or the call unwrapped in it, gives a view.
+fn lending_result(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Try(value: v, ..) | TryMap(value: v, ..) => lending_result(m, c, v),
+        _ => view_result(m, c, x),
+    }
+}
+
 fn view_try(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -> bool {
     let x = match source.syntax.expr(m, v) {
         Try(value: x, ..) | TryMap(value: x, ..) => x,
@@ -1422,6 +1617,7 @@ fn view_try(m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId) -
     }
     match source.syntax.expr(m, x) {
         Call(..) => borrowed(m, c, w, x),
+        Try(..) | TryMap(..) => view_try(m, c, w, x),
         _ => false,
     }
 }
@@ -1493,6 +1689,9 @@ fn fresh_subject(
                     return Ok(None)
                 }
             }
+        }
+        if binds_any(m, c, p) && lent_tail(m, c, w, x) {
+            return Error(refuse(m, token_of(m, x), "OWN-8", "cannot move out of a view"))
         }
         fresh_bindings(m, c, mut w, p)
     }
@@ -1899,7 +2098,8 @@ fn walk_place_base(
     match source.syntax.expr(m, e) {
         Name(token: n) => {
             if c.kind[at] == LOCAL {
-                used(m, c, mut w, e, c.target[at], n, false)?
+                let used_local = c.target[at]
+                used(m, mut c, mut w, e, used_local, n, false)?
             }
             Ok(true)
         }
@@ -1987,7 +2187,8 @@ fn walk_format_fields_inner(
 fn held_freeze(m: source.syntax.Module, mut c: Ctx, v: source.syntax.ExprId, local: u32) -> Result[(), Refusal] {
     freeze_binding(m, mut c, v)?
     let at: u64 = int.widen(v.index)
-    if local != NONE && c.local_view[int.widen(local)] && held_reaches(c, c.types[at], c.local_ty[int.widen(local)])
+    if local != NONE && c.local_view[int.widen(local)]
+        && (root_local(m, c, v) != None || held_reaches(c, c.types[at], c.local_ty[int.widen(local)]))
         && !freeze(m, mut c, v) {
         return Error(refuse(m, token_of(m, v), "OWN-20", "a scoped result needs a stable place"))
     }

@@ -352,13 +352,15 @@ fn f(mut x: u64) { let y = mut x }                        // refused: OWN-7, mut
 
 ### OWN-8: Views
 
-`view p` makes a read-only **view** of the live place `p`, of type `View[T]`. A view lasts
-for a lexical **extent**:
+`view p` makes a read-only **view** of the live place `p`, of type `View[T]`. A binding
+stays in scope until its lexical end. An ordinary immutable view
+requires the storage only through its last reachable use. You may change or move the owner
+when no path from that action can still observe the view. This includes uses through a
+projection, another binding, a pattern, an anchored result or a captured callback.
+A plain copy observes the value at evaluation, even if its bits are read later.
 
-- bound by `let`, `let .. else` included: to the end of the enclosing block;
-- bound by a match arm or `if let`: to the end of the arm;
-- bound by `while let` or a `for` pattern: to the end of the body, in each iteration
-  ([OWN-17](#own-17-loops));
+Some views have an explicit extent.
+
 - held by the scrutinee of a `match`, `if let`, `while let` or `let`, `let .. else`
   included: while its patterns and guards are tested. Once a pattern and its guard
   succeed, it lasts only as a binding that reaches it does, for that binding's extent; it
@@ -384,8 +386,7 @@ lends it where `mut T` is expected; a payload reached through an `Rc`, `Arc` or 
 way is not one. Reading through a holder never fixes a bare type parameter `T` (so `Arc[X]` meets `T` as `Arc[X]`, not `X`); when the expected parameter type is a structured non-holder type such as `List[I]` or `Readers[V]`, reading through the holder unwraps to match that structure and fixes its type arguments. A core operation may return a view of part
 of an argument's storage that its signature names (a sub-range, `string.slice`; the same
 bytes at another type, `string.as_bytes`): such a **sub-view** is a view with the anchors
-and freezes of a view of the whole argument (OWN-20). There is no last-use end and no
-mutable view. While a view lives, no permitted operation, through the view or through any
+and freezes of a view of the whole argument (OWN-20). There is no mutable view. While a view lives, no permitted operation, through the view or through any
 other alias, writes, moves or frees storage the view exposes, a view in a result anchored
 to a `mut` parameter (OWN-20) included; an operation given a view may still change hidden
 bookkeeping that no view exposes: a counted holder's count, a channel's queue, a region's
@@ -478,21 +479,36 @@ fn f(mut xs: List[List[u8]], i: u64, j: u64) {
 
 ### OWN-10: Freezes
 
-A live view **freezes** every place in its anchor set, whatever the place's kind, for the
-view's extent: moving, lending `mut`, assigning, replacing, destructuring or dropping an
-overlapping place is refused. Several views of overlapping places may coexist. Copying a
-view into another slot or aggregate extends its anchors' freezes to that slot's extent,
-which must end before every anchor's scope does: a view whose extent outlives the scope of
-an anchor is refused at the closing `}` of the block whose cleanup would drop the frozen
-place, with the view as a secondary site. A freeze ends on every exit edge of its
-extent, before the owners of the exited blocks are cleaned
-([FAIL-8](failure.md#fail-8-exit-edge-cleanup)). A view of a region value is anchored to its
+A live view **freezes** every place in its anchor set. Moving, lending `mut`,
+assigning, replacing, destructuring or dropping an overlapping place conflicts if any
+holder can still observe the storage. The refusal points to that action, the borrow
+and the reachable use or contract requiring it. A whole-place argument lends all
+fields even if its callee changes only one. When the live view is of another field,
+a helper can take the field it changes instead.
+
+Each arm starts with its own continuation. Before the choice either arm can run.
+Two tests of the same predicate are separate choices. A result carries the dependencies
+of its declared anchors. A callback can be activated again, including during a call
+that also activates a sibling callback. A pending view argument remains live through
+the call. A scalar argument finishes at its evaluation point (OWN-9). A move happens
+at the moving argument, even when later arguments have yet to run.
+
+Written anchor promises (OWN-19), views retained by mutable slots, mutable pattern
+loans, iteration sources and private payload loans keep their contracted extents.
+Parameters and returned views keep their declared boundaries (OWN-20). A view
+that escapes the scope of its anchor is refused at that scope's closing `}`, or at the
+block value or `return` that carries it out, however the view was bound.
+On every exit edge views end before owner cleanup
+([FAIL-8](failure.md#fail-8-exit-edge-cleanup)). An immutable scoped value's
+owned fields still drop in lexical order. This cleanup cannot read its borrowed fields.
+A view of a region value is anchored to its
 region, not to a place, and freezes nothing: region storage is never written.
 
 ```hirsel
 type Inbox { items: List[String] }
 fn f(mut m: Inbox) -> u64 {
-  let n = { let items = view m.items; list.len(items) }
+  let items = view m.items
+  let n = list.len(items)
   list.clear(mut m.items)
   n
 }
@@ -519,7 +535,14 @@ fn reset(mut m: Map[u64, String], k: u64) -> u64 {
 ```
 ```hirsel
 type Inbox { items: List[String] }
-fn f(take m: Inbox) -> Inbox { let v = view m.items; m }     // refused: OWN-10
+fn f(take m: Inbox) -> Inbox { let v = view m.items; let _ = list.len(v); m }
+```
+```hirsel
+fn first(s: List[String]) -> Option[View[String]] in s {
+  let owned = clone(s)
+  let Some(x) = list.get(owned, 0) else { return None }
+  Some(x)                                                 // refused: OWN-10, owned ends here
+}
 ```
 ```hirsel
 fn f(take o: Option[String]) -> u64 {
@@ -836,7 +859,10 @@ loop reaches every back edge with the anchor set it had at the head, and a scope
 with the same capture descriptor (OWN-21): the same captured places, each in the same
 mode. Reassigning it in the body to an equal set is accepted; a different set is refused
 at that edge. A `while` condition's false edge and
-each `break` merge into the loop's exit state by OWN-16. Nothing is iterated to a fixpoint.
+each `break` merge into the loop's exit state by OWN-16. An outer view is needed across a back edge if another turn can read it.
+A fresh binding on each turn ends demand for the previous binding. A `break` follows
+the loop exit. A `return` and the error edge of `?` follow the function exit.
+Iteration itself reads its source for the whole loop, including through a reborrow.
 
 ```hirsel
 fn drain(mut q: List[String]) {
@@ -968,7 +994,9 @@ fn keep(xs: List[String]) -> List[View[String]] { list.new() }  // refused: OWN-
 A function that returns a scoped value writes its anchors in the result type: `View[T] in
 p` for one, `R[in a, in b]` for a scoped type with several. Each names a view parameter, a
 `mut` parameter, or a region whose region values the result reads; a projected formal such
-as `p.f` is not an anchor. The caller's argument for each stays frozen for the result's
+as `p.f` is not an anchor. A direct view result needs a borrowed parameter as its
+anchor even in a generic declaration. A region parameter alone provides no access
+to a field hidden by a scoped type. The caller's argument for each stays frozen for the result's
 extent: a view argument's from its evaluation (OWN-10), a `mut` argument's from the call's
 completed return (OWN-11). The result may denote the anchored argument, a part of it (a
 field, element or payload, at any depth), or a sub-view that a call gave for the argument
@@ -1241,7 +1269,7 @@ after a failure ([FAIL-7](failure.md#fail-7-one-owner-per-survivor)).
 | T2.1 | `let y = x`, `x` moves | `y` L, `x` M | | |
 | T2.2 | `let y = x`, `x` copyable | both L | | |
 | T2.3 | `take x` argument | `x` M; a caller temporary until entry | callee fails | before entry the caller's cleanup, after it the callee's |
-| T2.4 | `let v = view p` | `p` frozen to block end | | |
+| T2.4 | `let v = view p` | `p` frozen through the last reachable observation of this view (OWN-10) | | |
 | T2.5 | `mut x` argument | `x` L with the last installed value; if the result is anchored to `x` (OWN-20), `x` frozen for the result's extent | callee fails | `x` L with the last installed value; no freeze; the caller's cleanup; a pending result dropped by a failing cleanup is T6.3 |
 | T2.6 | exit edge | views end, then owners are cleaned | | |
 

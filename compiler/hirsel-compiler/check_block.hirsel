@@ -128,15 +128,6 @@ fn slot_reads(
     Error(refuse(m, at, "OWN-19", "a scoped slot may read only its declared anchors"))
 }
 
-// OWN-19: each anchor written on a slot stays frozen while the slot is in scope.
-fn freeze_written(m: source.syntax.Module, mut c: Ctx, tt: source.syntax.TypeId, last: u32, v: source.syntax.ExprId) {
-    let mut t = tt.anchor
-    while t <= last {
-        if let Some(l) = local_of(m, c, t) { ir.push(mut c.frozen, Frozen(local: l, place: v, name: t)) }
-        t += 2
-    }
-}
-
 // The written type of the scoped record slot `x` names, when it writes its anchors, and the
 // last of them.
 fn written_slot(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> Option[(source.syntax.TypeId, u32)] {
@@ -195,7 +186,7 @@ fn slot_value(
     let Moved(mode: md, operand: y, ..) = source.syntax.expr(m, v) else { return walk(m, mut c, mut w, v, false) }
     if md != source.syntax.TAKE || c.kind[int.widen(y.index)] != LOCAL { return walk(m, mut c, mut w, v, false) }
     let alive = walk(m, mut c, mut w, y, false)?
-    explicit_mode(m, c, mut w, y, md)?
+    explicit_mode(m, mut c, mut w, y, md)?
     Ok(alive)
 }
 
@@ -472,15 +463,31 @@ fn check_statement(
             }
             let mut view_decl = false
             let declared = match ty {
-                Some(tt) if tt.anchor != source.syntax.NO_TOKEN && option_view_item(m, tt) != None => {
-                    let Some(item) = option_view_item(m, tt) else { return Error(refuse(m, n, "OWN-19", REGION_VALUE)) }
-                    let Some((name, element)) = compact_name(m, c.unit, item) else {
-                        return Error(refuse(m, tt.anchor, "MEM-2", "region data is outside the subset"))
+                Some(
+                    tt,
+                ) if tt.anchor != source.syntax.NO_TOKEN && option_view_item(m, tt) != None => {
+                    let Some(item) = option_view_item(m, tt) else {
+                        return Error(refuse(m, n, "OWN-19", REGION_VALUE))
                     }
-                    let Some(root) = local_of(m, c, tt.anchor) else { return Error(refuse(m, tt.anchor, "LANG-7", "unknown anchor")) }
-                    if !borrowed_compact(c, c.local_ty[int.widen(root)]) { return Error(refuse(m, tt.anchor, "OWN-19", REGION_VALUE)) }
-                    let t = intern(mut c, types.CompactRef(name: name, indexed: element != None, region: source.syntax.NO_TOKEN))
-                    intern(mut c, types.OptionViewOf(payload: t, tuple_views: false))
+                    let Some(root) = local_of(m, c, tt.anchor) else {
+                        return Error(refuse(m, tt.anchor, "LANG-7", "unknown anchor"))
+                    }
+                    if let Some((name, element)) = compact_name(m, c.unit, item) {
+                        if !borrowed_compact(c, c.local_ty[int.widen(root)]) {
+                            return Error(refuse(m, tt.anchor, "OWN-19", REGION_VALUE))
+                        }
+                        let t = intern(
+                            mut c,
+                            types.CompactRef(
+                                name: name,
+                                indexed: element != None,
+                                region: source.syntax.NO_TOKEN,
+                            ),
+                        )
+                        intern(mut c, types.OptionViewOf(payload: t, tuple_views: false))
+                    } else {
+                        signature_type(m, mut c, c.unit, tt, true)?
+                    }
                 }
                 Some(tt) if tt.anchor != source.syntax.NO_TOKEN && direct_view(m, tt) => {
                     if mutable { return Error(refuse(m, n, "OWN-8", "cannot make a view mutable")) }
@@ -555,7 +562,6 @@ fn check_statement(
             if let Some(tt) = ty {
                 if held {
                     slot_reads(m, c, tt, last, v)?
-                    freeze_written(m, mut c, tt, last, v)
                 }
             }
             // A call returning a direct `View[T]` binds a view, as Rust types the local `View[T]`.
@@ -583,7 +589,9 @@ fn check_statement(
                 }
             }
             c.binds[s] = local
+            let validation = list.len(c.frozen)
             held_freeze(m, mut c, v, local)?
+            ir.truncate(mut c.frozen, validation)
         }
         Eval(x) => {
             let got = expr(m, mut c, x, types.NO_TYPE)?
@@ -621,7 +629,7 @@ fn check_statement(
             if !c.local_mut[int.widen(local)] {
                 return Error(refuse(m, n, "OWN-12", "assignment to an immutable binding"))
             }
-            unfrozen(m, c, x)?
+            reservation(m, c, x)?
             written(mut c, local)
             let lt = expr(m, mut c, x, types.NO_TYPE)?
             unshared(m, c, x)?
@@ -964,6 +972,23 @@ fn borrowing_reader(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.E
         && !w.views[k] && !borrowed_parameter(m, w, k)
 }
 
+fn escaping_value(
+    m: source.syntax.Module,
+    c: Ctx,
+    at: u32,
+    result: source.syntax.ExprId,
+    place: source.syntax.ExprId,
+) -> Refusal {
+    let rule = if types.scoped_callable(c.tys, c.types[int.widen(result.index)]) {
+        "OWN-19"
+    } else {
+        "OWN-10"
+    }
+    let mut r = refuse(m, at, take rule, ir.cat3("`", shown(m, place), "` is viewed"))
+    ir.push(mut r.detail.rows[0].finding.related, (BorrowSite, source.syntax.expr_span(m, place)))
+    r
+}
+
 // The place of a `view` that `e` yields of a slot whose storage ends with it: a slot from
 // `floor` on, or one that `arm` binds, which holds its own storage (OWN-10).
 fn escaping(
@@ -975,7 +1000,21 @@ fn escaping(
     arm: Option[source.syntax.PatId],
 ) -> Option[source.syntax.ExprId] {
     match source.syntax.expr(m, e) {
-        Block(tail: Some(x), ..) => escaping(m, c, w, x, floor, arm),
+        Block(tail: Some(x), ..) => match escaping(m, c, w, x, floor, arm) {
+            Some(place) => Some(place),
+            // The slots of the block have ended, so its outer reads stand for them.
+            None => {
+                for y in c.yields {
+                    let f = y.1
+                    if y.0 == e.index && int.widen(f.local) >= w.base
+                        && ends_here(m, c, w, int.widen(f.local) - w.base, floor, arm)
+                        && !through_view(m, c, f.place) {
+                        return Some(f.place)
+                    }
+                }
+                None
+            }
+        },
         If(yes: a, no: Some(b), ..) => match escaping(m, c, w, a, floor, arm) {
             Some(x) => Some(x),
             None => escaping(m, c, w, b, floor, arm),
@@ -998,6 +1037,9 @@ fn escaping(
             let at: u64 = int.widen(e.index)
             let t = c.types[at]
             let lent = callback_slot(c, t) || scoped_reader(m, c, t)
+            if let Name(..) = source.syntax.expr(m, e) && lends_name(m, c, w, e) {
+                return escaping_loan(m, c, w, int.widen(c.target[at]) - w.base, floor, arm)
+            }
             if !lent && !keeps_view(c, t) && (types.plain(m, c.tys, c.field_ty, t) || !lending_call(m, c, w, e)) { return None }
             match source.syntax.expr(m, e) {
                 Name(..) if lent => if c.kind[at] == LOCAL {
@@ -1049,8 +1091,33 @@ fn escaping_place(
     let local = root_local(m, c, x)?
     if int.widen(local) < w.base { return None }
     let k = int.widen(local) - w.base
-    if viewing(m, c, w, k) { return escaping_loan(m, c, w, k, floor, arm) }
+    if viewing(m, c, w, k) || through_view(m, c, x) { return escaping_loan(m, c, w, k, floor, arm) }
     if ends_here(m, c, w, k, floor, arm) { Some(x) } else { None }
+}
+
+// Whether name `e` gives up the view its slot holds. A plain value is copied out of the slot
+// unless the function returns it as a view.
+fn lends_name(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] != LOCAL || int.widen(c.target[at]) < w.base { return false }
+    let k = int.widen(c.target[at]) - w.base
+    if !w.views[k] && !w.indexed[k] && !c.local_view[w.base + k] { return false }
+    if !types.plain(m, c.tys, c.field_ty, c.types[at]) { return true }
+    if list.is_empty(w.anchored) { return false }
+    for r in w.returned {
+        if r == at { return true }
+    }
+    false
+}
+
+// Whether place `e` lies behind a view field, whose storage belongs to what its record reads.
+fn through_view(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) => c.kind[int.widen(e.index)] == VIEW_FIELD || through_view(m, c, b),
+        Index(base: b, ..) => through_view(m, c, b),
+        Moved(operand: x, ..) | Ascribe(value: x, ..) => through_view(m, c, x),
+        _ => false,
+    }
 }
 
 // The place slot `k` reads whose storage ends here.
@@ -1058,7 +1125,8 @@ fn escaping_loan(
     m: source.syntax.Module, c: Ctx, w: Flow, k: u64, floor: u64, arm: Option[source.syntax.PatId],
 ) -> Option[source.syntax.ExprId] {
     for h in w.held {
-        if h.holder == k && ends_here(m, c, w, h.local, floor, arm) && !viewing(m, c, w, h.local) {
+        if h.holder == k && ends_here(m, c, w, h.local, floor, arm) && !viewing(m, c, w, h.local)
+            && !through_view(m, c, h.place) {
             return Some(h.place)
         }
     }
@@ -1071,7 +1139,7 @@ fn yielded(
     m: source.syntax.Module, mut c: Ctx, mut w: Flow, x: source.syntax.ExprId, floor: u64, b: source.syntax.ExprId,
 ) -> Result[(), Refusal] {
     if let Some(v) = escaping(m, c, w, x, floor, None) {
-        return Error(refuse(m, closing(m, b), "OWN-10", ir.cat3("`", shown(m, v), "` is viewed")))
+        return Error(escaping_value(m, c, closing(m, b), x, v))
     }
     if types.plain(m, c.tys, c.field_ty, c.types[int.widen(x.index)]) { return Ok(()) }
     let mark = list.len(c.frozen)
@@ -1089,7 +1157,20 @@ fn yielded(
     for i in from .. list.len(w.held) {
         let h = w.held[i]
         if h.holder == holder && h.local < floor && !viewing(m, c, w, h.local) {
-            ir.push(mut c.yields, (b.index, Frozen(local: ir.narrow(w.base + h.local), place: h.place, name: source.syntax.NO_TOKEN)))
+            ir.push(
+                mut c.yields,
+                (
+                    b.index,
+                    Frozen(
+                        declared: source.syntax.NO_TOKEN,
+                        holder: NONE,
+                        pattern: false,
+                        local: ir.narrow(w.base + h.local),
+                        place: h.place,
+                        name: source.syntax.NO_TOKEN,
+                    ),
+                ),
+            )
         }
     }
     ir.truncate(mut w.held, from)
@@ -1115,6 +1196,7 @@ fn plain_copy(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId)
         || c.kind[at] == VIEW_FIELD || projected_view(m, c, x) { return false }
     match source.syntax.expr(m, x) {
         Field(..) | Index(..) => true,
+        Name(..) => c.kind[at] == LOCAL && int.widen(c.target[at]) >= w.base && !lends_name(m, c, w, x),
         _ => owned_operand(m, c, w, x),
     }
 }
@@ -1267,6 +1349,7 @@ fn install_view(
     let from = list.len(w.held)
     freeze_binding(m, mut c, v)?
     reads(m, c, mut w, k, mark, v, true)?
+    check_slot_source(m, w, k, from, v)?
     ir.truncate(mut c.frozen, mark)
     if k < w.first || k - w.first >= int.widen(w.params.len)
         || m.params[low(w.params) + k - w.first].mode != source.syntax.MUT { return Ok(()) }

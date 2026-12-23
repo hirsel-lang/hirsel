@@ -1,0 +1,663 @@
+// The continuation of an action is the point at which its write takes effect.
+// Predecessors include back edges. A definition cuts the previous incarnation.
+type LoanPoint {
+    previous: List[u64],
+    defines: List[u32],
+    needed: List[(u32, u32)]
+}
+
+// What a jump can name. `read` is the owner an enclosing `for` still iterates.
+type LoanTarget: plain {
+    label: u32,
+    is_block: bool,
+    leave: u64,
+    again: u64,
+    value_of: u32,
+    read: Option[source.syntax.ExprId]
+}
+
+pub type LoanDemand {
+    body: Option[source.syntax.ExprId],
+    points: List[LoanPoint],
+    targets: List[LoanTarget],
+    after: Map[u32, u64],
+    sources: Map[u32, List[u32]],
+    observations: List[(u64, u32, u32)],
+    exits: List[(u32, source.syntax.ExprId)],
+    arguments: List[(u64, source.syntax.ExprId)],
+    bindings: List[(u32, source.syntax.ExprId)]
+}
+
+fn no_demand() -> LoanDemand {
+    LoanDemand(
+        body: None,
+        points: ir.empty_list(),
+        targets: ir.empty_list(),
+        after: map.new(),
+        sources: map.new(),
+        observations: ir.empty_list(),
+        exits: ir.empty_list(),
+        arguments: ir.empty_list(),
+        bindings: ir.empty_list(),
+    )
+}
+
+fn loan_point(mut d: LoanDemand) -> u64 {
+    let n = list.len(d.points)
+    ir.push(
+        mut d.points,
+        LoanPoint(previous: ir.empty_list(), defines: ir.empty_list(), needed: ir.empty_list()),
+    )
+    n
+}
+
+fn predecessor(mut d: LoanDemand, next: u64) -> u64 {
+    let n = loan_point(mut d)
+    ir.push(mut d.points[next].previous, n)
+    n
+}
+
+fn either_edge(mut d: LoanDemand, a: u64, b: u64) -> u64 {
+    if a == b {
+        return a
+    }
+    let n = predecessor(mut d, a)
+    ir.push(mut d.points[b].previous, n)
+    n
+}
+
+fn pattern_slots(m: source.syntax.Module, c: Ctx, p: source.syntax.PatId, mut xs: List[u32]) {
+    let i: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Bind(..) => if c.pat_kind[i] == patterns.P_BIND {
+            note(mut xs, c.pat_target[i])
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => {
+            for j in low(r) .. high(r) {
+                pattern_slots(m, c, m.pat_fields[j].pattern, mut xs)
+            }
+        }
+        _ => {}
+    }
+}
+
+fn carries_loan(m: source.syntax.Module, c: Ctx, slot: u32) -> bool {
+    let i: u64 = int.widen(slot)
+    let t = c.local_ty[i]
+    c.local_view[i]
+        || !types.plain(m, c.tys, c.field_ty, t)
+        || scoped_reader(m, c, t)
+        || keeps_view(c, t)
+        || types.scoped_callable(c.tys, t)
+}
+
+// Only dependencies of the result survive evaluation. In particular a scalar
+// subexpression and an unanchored input of a declared result leave no loan.
+fn loan_inputs(
+    m: source.syntax.Module,
+    c: Ctx,
+    exits: List[(u32, source.syntax.ExprId)],
+    e: source.syntax.ExprId,
+    mut xs: List[u32],
+) {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Name(..) => if c.kind[at] == LOCAL {
+            note(mut xs, c.target[at])
+        },
+        Field(base: v, ..)
+            | Index(base: v, ..)
+            | Try(value: v, ..)
+            | TryMap(value: v, ..)
+            | Moved(operand: v, ..)
+            | Ascribe(value: v, ..)
+            | Entered(body: v, ..)
+            | RegionBlock(body: v, ..)
+            | Bound(body: v, ..)
+            | StepBound(body: v, ..) => loan_inputs(m, c, exits, v, mut xs),
+        Block(tail: x, label: l, ..) => {
+            if let Some(v) = x {
+                loan_inputs(m, c, exits, v, mut xs)
+            }
+            if l != source.syntax.NO_TOKEN {
+                exit_inputs(m, c, exits, e.index, mut xs)
+            }
+        }
+        If(yes: a, no: Some(b), ..) => {
+            loan_inputs(m, c, exits, a, mut xs)
+            loan_inputs(m, c, exits, b, mut xs)
+        }
+        Match(arms: r, ..) => for i in low(r) .. high(r) {
+            loan_inputs(m, c, exits, m.arms[i].body, mut xs)
+        },
+        Loop(..) => exit_inputs(m, c, exits, e.index, mut xs),
+        Update(source: base, fields: r, ..) => {
+            loan_inputs(m, c, exits, base, mut xs)
+            for i in low(r) .. high(r) {
+                loan_inputs(m, c, exits, m.args[i].value, mut xs)
+            }
+        }
+        Closure(..) => for slot in c.lifted[int.widen(c.target[at])].captures {
+            note(mut xs, slot)
+        },
+        Call(args: r, ..)
+            | Tuple(items: r, ..)
+            | Elements(items: r, ..)
+            | Format(fields: r, ..) => {
+            if c.kind[at] == CLONE {
+                return
+            }
+            if c.kind[at] == FUNCTION {
+                let f = m.functions[int.widen(c.target[at])]
+                let mut known = false
+                if let Ok(Some(k)) = view_parameter(m, f) && k < int.widen(r.len) {
+                    loan_inputs(m, c, exits, arg(m, r, k).value, mut xs)
+                    known = true
+                }
+                if let Ok(roots) = result_regions(m, f) {
+                    for root in roots {
+                        if root.1 < int.widen(r.len) {
+                            loan_inputs(m, c, exits, arg(m, r, root.1).value, mut xs)
+                            known = true
+                        }
+                    }
+                }
+                if known
+                    || !view_result(m, c, e)
+                        && !scoped_reader(m, c, c.types[at])
+                        && !keeps_view(c, c.types[at]) {
+                    return
+                }
+            }
+            if c.kind[at] == CALL_VALUE {
+                if let Call(callee: f, ..) = source.syntax.expr(m, e) {
+                    loan_inputs(m, c, exits, f, mut xs)
+                }
+            }
+            for i in low(r) .. high(r) {
+                let a = m.args[i]
+                if a.mode == source.syntax.VIEW
+                    || !is_scalar_arg_type(c, c.types[int.widen(a.value.index)]) {
+                    loan_inputs(m, c, exits, a.value, mut xs)
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn exit_inputs(
+    m: source.syntax.Module,
+    c: Ctx,
+    exits: List[(u32, source.syntax.ExprId)],
+    of: u32,
+    mut xs: List[u32],
+) {
+    for exit in exits {
+        if exit.0 == of {
+            loan_inputs(m, c, exits, exit.1, mut xs)
+        }
+    }
+}
+
+fn observe_inputs(mut d: LoanDemand, v: source.syntax.ExprId, point: u64) {
+    ir.push(mut d.arguments, (point, v))
+}
+
+// The target `label` names, or the innermost loop. A jump out of a `for` still reads its owner.
+fn jump_target(
+    m: source.syntax.Module,
+    mut d: LoanDemand,
+    label: u32,
+    again: bool,
+) -> Option[(u64, u32)] {
+    let n = list.len(d.targets)
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        let t = d.targets[i]
+        let named = if label == source.syntax.NO_TOKEN {
+            !t.is_block
+        } else {
+            t.label != source.syntax.NO_TOKEN && same_name(m, t.label, label)
+        }
+        if named {
+            let mut next = if again {
+                t.again
+            } else {
+                t.leave
+            }
+            for k in i + 1 .. n {
+                if let Some(x) = d.targets[k].read {
+                    next = predecessor(mut d, next)
+                    observe_inputs(mut d, x, next)
+                }
+            }
+            return Some((next, t.value_of))
+        }
+    }
+    None
+}
+
+fn define_loan(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut d: LoanDemand,
+    slot: u32,
+    v: source.syntax.ExprId,
+    out: u64,
+) -> u64 {
+    let n = predecessor(mut d, out)
+    ir.push(mut d.points[n].defines, slot)
+    if carries_loan(m, c, slot) || element_view(m, v) {
+        ir.push(mut d.bindings, (slot, v))
+    }
+    n
+}
+
+fn define_pattern(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut d: LoanDemand,
+    p: source.syntax.PatId,
+    x: source.syntax.ExprId,
+    out: u64,
+) -> u64 {
+    if let TuplePattern(items: parts, ..) = source.syntax.pattern_of(m, p) {
+        if let Tuple(items: items, ..) = source.syntax.expr(m, x) && parts.len == items.len {
+            let mut next = out
+            for i in 0u64 .. int.widen(parts.len) {
+                let child = m.pat_fields[low(parts) + i].pattern
+                next = define_pattern(m, c, mut d, child, m.args[low(items) + i].value, next)
+            }
+            return next
+        }
+    }
+    let mut ids: List[u32] = ir.empty_list()
+    pattern_slots(m, c, p, mut ids)
+    let mut next = out
+    for slot in ids {
+        next = define_loan(m, c, mut d, slot, x, next)
+    }
+    next
+}
+
+fn loan_args(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut d: LoanDemand,
+    e: source.syntax.ExprId,
+    r: source.syntax.Range,
+    f: Option[source.syntax.ExprId],
+    out: u64,
+    done: u64,
+) -> u64 {
+    let at: u64 = int.widen(e.index)
+    let call = predecessor(mut d, out)
+    let mut next = call
+    let mut i = high(r)
+    while i > low(r) {
+        i -= 1
+        let a = m.args[i]
+        let t = c.types[int.widen(a.value.index)]
+        if a.mode == source.syntax.VIEW
+            || a.mode == source.syntax.TAKE
+                && (scoped_reader(m, c, t) || keeps_view(c, t) || types.scoped_callable(c.tys, t))
+            || a.mode == source.syntax.PLAIN
+                && (
+                    !is_scalar_arg_type(c, t)
+                        || call_param_anchored(m, c, c.kind[at], c.target[at], i - low(r))
+                ) {
+            observe_inputs(mut d, a.value, call)
+        }
+        next = loan_expr(m, c, mut d, a.value, next, done)
+        if a.mode == source.syntax.MUT || types.scoped_callable(c.tys, t) {
+            ir.map_insert(mut d.after, a.value.index, call)
+        }
+    }
+    if let Some(x) = f && c.kind[at] == CALL_VALUE {
+        observe_inputs(mut d, x, call)
+        next = loan_expr(m, c, mut d, x, next, done)
+        ir.map_insert(mut d.after, x.index, call)
+    }
+    next
+}
+
+fn loan_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut d: LoanDemand,
+    e: source.syntax.ExprId,
+    out: u64,
+    done: u64,
+) -> u64 {
+    let at: u64 = int.widen(e.index)
+    ir.map_insert(mut d.after, e.index, out)
+    match source.syntax.expr(m, e) {
+        Literal(..) | Unit(..) | SizeOf(..) => out,
+        Name(token: t) => {
+            if c.kind[at] != LOCAL {
+                return out
+            }
+            let n = predecessor(mut d, out)
+            ir.push(mut d.observations, (n, c.target[at], t))
+            n
+        }
+        Unary(operand: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..)
+            | Entered(body: x, ..)
+            | Moved(operand: x, ..) => loan_expr(m, c, mut d, x, out, done),
+        Binary(op: op, left: a, right: b, ..) => {
+            let mut end = out
+            if !is_scalar_arg_type(c, c.types[int.widen(a.index)]) {
+                end = predecessor(mut d, out)
+                observe_inputs(mut d, a, end)
+            }
+            let mut right = loan_expr(m, c, mut d, b, end, done)
+            if op == source.syntax.AND || op == source.syntax.OR {
+                right = either_edge(mut d, out, right)
+            }
+            loan_expr(m, c, mut d, a, right, done)
+        }
+        Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..) => {
+            let mut end = out
+            if let Index(..) = source.syntax.expr(m, e) {
+                end = predecessor(mut d, out)
+                observe_inputs(mut d, a, end)
+            }
+            let right = loan_expr(m, c, mut d, b, end, done)
+            loan_expr(m, c, mut d, a, right, done)
+        }
+        Call(callee: f, args: r, ..) => loan_args(m, c, mut d, e, r, Some(f), out, done),
+        Elements(items: r, ..)
+            | Tuple(items: r, ..)
+            | Format(fields: r, ..) => loan_args(m, c, mut d, e, r, None, out, done),
+        Update(source: s, fields: r, ..) => {
+            let moved = loan_expr(m, c, mut d, s, out, done)
+            loan_args(m, c, mut d, e, r, None, moved, done)
+        }
+        Block(stmts: r, tail: end, label: l, ..) => {
+            let mut next = out
+            if l != source.syntax.NO_TOKEN {
+                ir.push(
+                    mut d.targets,
+                    LoanTarget(
+                        label: l,
+                        is_block: true,
+                        leave: out,
+                        again: out,
+                        value_of: e.index,
+                        read: None,
+                    ),
+                )
+            }
+            if let Some(x) = end {
+                next = loan_expr(m, c, mut d, x, next, done)
+            }
+            let mut i = high(r)
+            while i > low(r) {
+                i -= 1
+                match m.stmts[i] {
+                    Eval(x) => {
+                        next = loan_expr(m, c, mut d, x, next, done)
+                    }
+                    Let(value: x, ..) => {
+                        if c.binds[i] != NONE {
+                            next = define_loan(m, c, mut d, c.binds[i], x, next)
+                        }
+                        next = loan_expr(m, c, mut d, x, next, done)
+                    }
+                    Assign(target: x, value: v, ..) => {
+                        let write = next
+                        let target = c.types[int.widen(x.index)]
+                        if types.scoped_callable(c.tys, target)
+                            || types.callback_option(c.tys, target)
+                            || scoped_reader(m, c, target)
+                            || keeps_view(c, target) {
+                            if let Some(slot) = root_local(m, c, x) {
+                                ir.push(mut d.bindings, (slot, v))
+                            }
+                        }
+                        next = loan_expr(m, c, mut d, v, next, done)
+                        next = loan_expr(m, c, mut d, x, next, done)
+                        ir.map_insert(mut d.after, x.index, write)
+                    }
+                }
+            }
+            if l != source.syntax.NO_TOKEN {
+                let _ = ir.pop(mut d.targets)
+            }
+            next
+        }
+        If(condition: x, yes: y, no: z, ..) => {
+            let yes = loan_expr(m, c, mut d, y, out, done)
+            let no = match z {
+                Some(n) => loan_expr(m, c, mut d, n, out, done),
+                None => out
+            }
+            let choice = either_edge(mut d, yes, no)
+            loan_expr(m, c, mut d, x, choice, done)
+        }
+        Match(subject: x, arms: r, ..) => {
+            let mut rest: Option[u64] = None
+            let mut i = high(r)
+            while i > low(r) {
+                i -= 1
+                let a = m.arms[i]
+                let mut arm = loan_expr(m, c, mut d, a.body, out, done)
+                if let Some(g) = a.guard {
+                    if let Some(other) = rest {
+                        arm = either_edge(mut d, arm, other)
+                    }
+                    let pass = predecessor(mut d, arm)
+                    observe_inputs(mut d, x, pass)
+                    arm = loan_expr(m, c, mut d, g, pass, done)
+                }
+                arm = define_pattern(m, c, mut d, a.pattern, x, arm)
+                if let Some(other) = rest {
+                    arm = either_edge(mut d, arm, other)
+                }
+                rest = Some(arm)
+            }
+            loan_expr(m, c, mut d, x, option.unwrap_or(rest, out), done)
+        }
+        Loop(body: b, limit: lim, label: l, ..) | While(body: b, limit: lim, label: l, ..) => {
+            let head = loan_point(mut d)
+            ir.push(
+                mut d.targets,
+                LoanTarget(
+                    label: l,
+                    is_block: false,
+                    leave: out,
+                    again: head,
+                    value_of: e.index,
+                    read: None,
+                ),
+            )
+            let mut start = loan_expr(m, c, mut d, b, head, done)
+            if let While(condition: x, ..) = source.syntax.expr(m, e) {
+                let choice = either_edge(mut d, start, out)
+                start = loan_expr(m, c, mut d, x, choice, done)
+            }
+            let _ = ir.pop(mut d.targets)
+            ir.push(mut d.points[start].previous, head)
+            match lim {
+                Some(v) => loan_expr(m, c, mut d, v, head, done),
+                None => head
+            }
+        }
+        For(iter: x, body: b, pattern: p, label: l, token: t) => {
+            let head = predecessor(mut d, out)
+            let mut leave = out
+            let mut finish = done
+            let mut read: Option[source.syntax.ExprId] = None
+            if !spelled(m, t + 1, "take") {
+                leave = predecessor(mut d, out)
+                finish = predecessor(mut d, done)
+                read = Some(x)
+                observe_inputs(mut d, x, head)
+                observe_inputs(mut d, x, leave)
+                observe_inputs(mut d, x, finish)
+            }
+            ir.push(
+                mut d.targets,
+                LoanTarget(
+                    label: l,
+                    is_block: false,
+                    leave: leave,
+                    again: head,
+                    value_of: e.index,
+                    read: read,
+                ),
+            )
+            let body = loan_expr(m, c, mut d, b, head, finish)
+            let _ = ir.pop(mut d.targets)
+            let start = define_pattern(m, c, mut d, p, x, body)
+            ir.push(mut d.points[start].previous, head)
+            loan_expr(m, c, mut d, x, head, done)
+        }
+        Continue(label: l, ..) => match jump_target(m, mut d, l, true) {
+            Some((next, _)) => next,
+            None => done,
+        },
+        Break(label: l, value: v, ..) => {
+            let (next, value_of) = option.unwrap_or(jump_target(m, mut d, l, false), (done, NONE))
+            match v {
+                Some(x) => {
+                    ir.push(mut d.exits, (value_of, x))
+                    loan_expr(m, c, mut d, x, next, done)
+                }
+                None => next,
+            }
+        }
+        Return(value: v, ..) => match v {
+            Some(x) => loan_expr(m, c, mut d, x, done, done),
+            None => done,
+        },
+        Try(value: x, ..) => {
+            let branch = either_edge(mut d, out, done)
+            loan_expr(m, c, mut d, x, branch, done)
+        }
+        TryMap(value: x, mapper: f, ..) => {
+            let failed = loan_expr(m, c, mut d, f, done, done)
+            let branch = either_edge(mut d, out, failed)
+            loan_expr(m, c, mut d, x, branch, done)
+        }
+        Closure(body: b, ..) => {
+            let repeat = predecessor(mut d, out)
+            observe_inputs(mut d, e, repeat)
+            let outer = replace(mut d.targets, ir.empty_list())
+            let _ = loan_expr(m, c, mut d, b, repeat, repeat)
+            d.targets = take outer
+            repeat
+        }
+    }
+}
+
+fn loan_family(d: LoanDemand, local: u32) -> List[u32] {
+    let mut xs: List[u32] = [local]
+    let mut i = 0u64
+    while i < list.len(xs) {
+        if let Some(from) = map.get(d.sources, xs[i]) {
+            for x in from {
+                note(mut xs, x)
+            }
+        }
+        i += 1
+    }
+    xs
+}
+
+fn witness(d: LoanDemand, n: u64, local: u32) -> Option[u32] {
+    for pair in d.points[n].needed {
+        if pair.0 == local {
+            return Some(pair.1)
+        }
+    }
+    None
+}
+
+// Spread each observation through predecessors up to its definition. A pair
+// (point, holder) is inserted once, even on irreducible reporting paths.
+fn analyze_loans(m: source.syntax.Module, c: Ctx, body: source.syntax.ExprId) -> LoanDemand {
+    let mut d = no_demand()
+    let exit = loan_point(mut d)
+    let _ = loan_expr(m, c, mut d, body, exit, exit)
+    for binding in d.bindings {
+        let mut xs = match map.get(d.sources, binding.0) {
+            Some(prev) => ir.dup(prev),
+            None => ir.empty_list(),
+        }
+        loan_inputs(m, c, d.exits, binding.1, mut xs)
+        ir.map_insert(mut d.sources, binding.0, take xs)
+    }
+    for pending in d.arguments {
+        let mut xs: List[u32] = ir.empty_list()
+        loan_inputs(m, c, d.exits, pending.1, mut xs)
+        for x in xs {
+            ir.push(mut d.observations, (pending.0, x, token_of(m, pending.1)))
+        }
+    }
+    ir.clear(mut d.arguments)
+    ir.clear(mut d.exits)
+    ir.clear(mut d.bindings)
+    let mut work: List[u64] = ir.empty_list()
+    for i in 0u64 .. list.len(d.observations) {
+        let (point, slot, t) = d.observations[i]
+        let family = loan_family(d, slot)
+        for local in family {
+            if !ir.map_contains(d.sources, local) {
+                continue
+            }
+            ir.push(mut work, point)
+            while !list.is_empty(work) {
+                let Some(n) = ir.pop(mut work) else {
+                    break
+                }
+                if holds(d.points[n].defines, local) || witness(d, n, local) != None {
+                    continue
+                }
+                ir.push(mut d.points[n].needed, (local, t))
+                for p in d.points[n].previous {
+                    ir.push(mut work, p)
+                }
+            }
+        }
+    }
+    ir.clear(mut d.observations)
+    take d
+}
+
+fn held_until(
+    m: source.syntax.Module,
+    c: Ctx,
+    f: Frozen,
+    site: source.syntax.ExprId,
+) -> Option[u32] {
+    if f.holder == NONE {
+        return Some(source.syntax.NO_TOKEN)
+    }
+
+    let Some(point) = map.get(c.demand.after, site.index) else {
+        return Some(source.syntax.NO_TOKEN)
+    }
+    let mut ids: List[u32] = ir.empty_list()
+    if f.pattern {
+        pattern_slots(m, c, source.syntax.PatId(index: f.holder), mut ids)
+    } else {
+        ir.push(mut ids, f.holder)
+    }
+    for id in ids {
+        if let Some(t) = witness(c.demand, point, id) {
+            return Some(t)
+        }
+    }
+    None
+}
