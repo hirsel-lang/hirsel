@@ -140,6 +140,28 @@ fn arms_may_lend(
     !indirect || !arms_have_guard(m, arms) && !arms_lend_copy(m, c, l, arms)
 }
 
+// Whether a guard may change `root`, or an arm the place `x` in it whose payload the arm lends.
+fn arms_change_place(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    root: u64,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+) -> bool {
+    for i in check.low(arms) .. check.high(arms) {
+        let a = m.arms[i]
+        if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
+            return true
+        }
+        if pattern_lends_wide_imm(m, c, l, a.pattern)
+            && expr_may_change(m, c, a.body, root, Some(x)) {
+            return true
+        }
+    }
+    false
+}
+
 fn pattern_lends_wide_imm_local(
     m: source.syntax.Module,
     c: check.Checked,
@@ -336,11 +358,16 @@ fn match_expr(
     }
     // Take the whole local before branching on its tag. Both the error
     // edge and implicit success bindings can carry noncopyable owners.
-    let tried_owner = match source.syntax.expr(m, x) {
+    let tried = match source.syntax.expr(m, x) {
+        Moved(mode: md, operand: y, ..) if md == source.syntax.TAKE => y,
+        _ => x,
+    }
+    let tried_owner = match source.syntax.expr(m, tried) {
         Try(
             value: y,
             ..,
-        ) if kind != check.UNWRAP_VIEW && c.kind[int.widen(y.index)] == check.LOCAL => {
+        ) if c.kind[int.widen(tried.index)] != check.UNWRAP_VIEW
+            && c.kind[int.widen(y.index)] == check.LOCAL => {
             binding(l, int.widen(c.target[int.widen(y.index)])).held != NO_MARK
         }
         _ => false,
@@ -349,6 +376,9 @@ fn match_expr(
     let wide = words(m, c, st) >= WIDE && !arms_lend_mut(m, c, arms)
     let mut imm_root = 0u64
     let mut lend_view_ptr = false
+    // An arm that may change the subject reads the words it binds before any of its code runs.
+    let readable = wide && !arms_have_guard(m, arms)
+    let mut on_entry = false
     let lend_imm = if !lend_root
         && !check.spelled(m, tok, "|")
         && kind != check.VIEW_BINDING
@@ -365,24 +395,10 @@ fn match_expr(
             let ok = match view_ptr_anchor_info(m, c, l.program, x) {
                 AnchorStatic => true,
                 AnchorLocal(root) => {
-                    if !arms_may_lend(m, c, l, root, arms) {
-                        false
-                    } else {
-                        let mut safe = true
-                        for i in 0u64 .. int.widen(arms.len) {
-                            let a = m.arms[int.widen(arms.start) + i]
-                            if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
-                                safe = false
-                                break
-                            }
-                            if pattern_lends_wide_imm(m, c, l, a.pattern)
-                                && expr_may_modify_local(m, c, a.body, root) {
-                                safe = false
-                                break
-                            }
-                        }
-                        safe
-                    }
+                    let lent = arms_may_lend(m, c, l, root, arms)
+                        && !arms_change_place(m, c, l, root, x, arms)
+                    on_entry = !lent && readable
+                    lent || on_entry
                 }
                 AnchorUnknown => false,
             }
@@ -396,26 +412,14 @@ fn match_expr(
             m,
             c,
             x,
-        ) && arms_may_lend(m, c, l, root, arms)
-            && !(
-                check.spelled(m, tok, "let")
-                    && kind == check.LOCAL
-                    && binding(l, root).held != NO_MARK
-            )
+        ) && !(
+            check.spelled(m, tok, "let") && kind == check.LOCAL && binding(l, root).held != NO_MARK
+        )
             && can_borrow_place(m, c, l, x, root) {
-            let mut ok = true
-            for i in 0u64 .. int.widen(arms.len) {
-                let a = m.arms[int.widen(arms.start) + i]
-                if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
-                    ok = false
-                    break
-                }
-                if pattern_lends_wide_imm(m, c, l, a.pattern)
-                    && expr_may_modify_local(m, c, a.body, root) {
-                    ok = false
-                    break
-                }
-            }
+            let lent = arms_may_lend(m, c, l, root, arms)
+                && !arms_change_place(m, c, l, root, x, arms)
+            on_entry = !lent && readable
+            let ok = lent || on_entry
             if ok {
                 imm_root = root
             }
@@ -734,7 +738,7 @@ fn match_expr(
                         Lent => 1u8,
                         LentOutliving => 2u8,
                     }
-                } else if !lend_imm {
+                } else if !lend_imm || on_entry {
                     0u8
                 } else if l.view_ptr && (lend_view_ptr || binding(l, imm_root).outliving) {
                     2u8
