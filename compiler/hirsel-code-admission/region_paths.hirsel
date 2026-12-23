@@ -15,6 +15,7 @@ type RegionBinding {
 
 type CarrierMemory {
     words: WordPaths,
+    views: List[u64],
     tracked: List[u64],
     inputs: List[RegionInput],
     bindings: List[RegionBinding],
@@ -23,7 +24,14 @@ type CarrierMemory {
 
 fn empty_memory() -> CarrierMemory {
     let words = WordPaths(paths: list.new(), depths: list.new(), ids: map.new(), names: list.new())
-    CarrierMemory(words: take words, tracked: list.new(), inputs: list.new(), bindings: list.new(), copies: list.new())
+    CarrierMemory(
+        words: take words,
+        views: list.new(),
+        tracked: list.new(),
+        inputs: list.new(),
+        bindings: list.new(),
+        copies: list.new(),
+    )
 }
 
 fn word_root(w: WordPaths, id: u64) -> u64 {
@@ -124,6 +132,9 @@ fn index_carriers(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, mut p: Pla
             p.borrowers[v] = 1
         }
     }
+    if carried_result(sig) != None {
+        index_source_fields(raw, m, b, mut p.memory, mut d)?
+    }
     region_inputs(raw, m, b, sig, mut p.memory, mut d)?
     for inst in b.instructions {
         let r = view inst.operands.refs
@@ -172,5 +183,266 @@ fn index_carriers(raw: Bytes, m: Module, b: LocalBody, sig: TableRow, mut p: Pla
     p.borrowers = take rows
     d.decoded -= count*8
     for word in p.memory.tracked { p.borrowers[count+word] = 1 }
+    Ok(())
+}
+
+// A view marker belongs to a field, even when the address names the
+// whole record. Do not treat the other fields of a scoped row as views.
+fn index_source_fields(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    mut mem: CarrierMemory,
+    mut d: Debit,
+) -> Result[(), AdmissionError] {
+    let mut pending: List[(u32, u64, bool)] = list.new()
+    let mut space = growth()
+    for arg in b.blocks[0].params.refs {
+        let Some(t) = projected_row(raw, m, b, arg)? else {
+            continue
+        }
+        for word in mem.words.names[local_id(b, arg)] {
+            reserve_rows(mut d, mut space, 1, 24)?
+            list.push(mut pending, (t, word, false))
+        }
+    }
+    for i in 0u64 .. list.len(b.slots) {
+        let Declared(t) = storage_type(raw, b.slots[i].place_at)? else {
+            continue
+        }
+        let root = intern_word(mut mem.words, i, 255, 0, 0, mut d)?
+        reserve_rows(mut d, mut space, 1, 24)?
+        list.push(mut pending, (t, root, false))
+    }
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let (ty, parent, wrapped) = pending[at]
+        at += 1
+        let shape = view m.tables.shapes[int.widen(ty)]
+        if !wrapped && row_repr(raw, shape)? != 4 {
+            continue
+        }
+        if mem.words.paths[parent].tag == 8 {
+            return Error(InvalidCoreIr("cannot resolve a carried field path"))
+        }
+        for c in 0u64 .. list.len(shape.cases) {
+            let fields = view shape.cases[c]
+            for j in fields.start .. fields.end {
+                let mut pos = shape.field_ranges[j].start
+                let mut kind = byte(raw, mut pos)?
+                let borrowed = kind == 11 || wrapped
+                if kind == 11 {
+                    kind = byte(raw, mut pos)?
+                }
+                if kind != 1 && (!borrowed || kind == 0) {
+                    continue
+                }
+                let k: u32 = int.truncate(j - fields.start)
+                let word = if shape.is_variant {
+                    intern_word(mut mem.words, parent, 2, int.truncate(c), k, mut d)?
+                } else {
+                    intern_word(mut mem.words, parent, 1, k, 0, mut d)?
+                }
+                if mem.words.paths[word].tag == 8 {
+                    return Error(InvalidCoreIr("cannot resolve a carried field path"))
+                }
+                if kind == 1 {
+                    let child = index(raw, mut pos)?
+                    let row = view m.tables.shapes[int.widen(child)]
+                    // The view wrapper around a Result covers its payload,
+                    // not the tag. Index the active alternative separately.
+                    if !borrowed || row.is_variant || row_repr(raw, row)? == 4 {
+                        reserve_rows(mut d, mut space, 1, 24)?
+                        list.push(mut pending, (child, word, borrowed && row.is_variant))
+                        continue
+                    }
+                }
+                let _ = add_word(mut mem.views, word, mut d)?
+            }
+        }
+    }
+    d.decoded -= space.capacity * 24
+    Ok(())
+}
+
+fn unrelated_source(mem: CarrierMemory, unrelated: Bytes, addr: u64, carried: bool) -> bool {
+    let w = view mem.words
+    if list.is_empty(w.names[addr]) {
+        return true
+    }
+    for name in w.names[addr] {
+        // An aggregate's own storage is never established by a successful
+        // write to its borrowed fields. A broad call needs the former.
+        let mut proven = false
+        let mut aggregate = false
+        for word in mem.views {
+            if word_under(w, word, name) {
+                if unrelated[word] != 0 {
+                    return true
+                }
+                proven = true
+            } else if word_under(w, name, word) {
+                aggregate = true
+                // Bit 2 represents an inactive variant, never evidence for
+                // a direct read or for a later change of discriminant.
+                if carried && unrelated[word] & 1 != 0 {
+                    return true
+                }
+            }
+        }
+        if !proven && !(carried && aggregate) && (aggregate || unrelated[name] != 0) {
+            return true
+        }
+    }
+    false
+}
+
+fn write_source(mem: CarrierMemory, mut unrelated: Bytes, addr: u64, bad: bool) {
+    let w = view mem.words
+    let bits = if bad {
+        1u8
+    } else {
+        0u8
+    }
+    if !bad && list.len(w.names[addr]) != 1 {
+        return
+    }
+    for name in w.names[addr] {
+        unrelated[name] = bits
+        for word in mem.views {
+            if word_under(w, name, word) || bad && word_under(w, word, name) {
+                unrelated[word] = bits
+            }
+        }
+    }
+}
+
+fn source_step(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    mem: CarrierMemory,
+    inst: Instruction,
+    mut unrelated: Bytes,
+) -> Result[(), AdmissionError] {
+    let t = inst.opcode
+    let r = view inst.operands.refs
+    if t == 14 || t == 15 {
+        for word in 0u64 .. list.len(unrelated) {
+            let root = view mem.words.paths[word_root(mem.words, word)]
+            if root.x == 0 && root.parent == int.widen(r[0].id) {
+                unrelated[word] = 1
+            }
+        }
+    } else if t == 17 {
+        let call = view b.calls[int.widen(r[0].id)]
+        let sig = call_sig(m, call)
+        let skip = if raw[call.row.start] == 4 {
+            1u64
+        } else {
+            0u64
+        }
+        let dest = if option.is_some(sig.dest) {
+            1u64
+        } else {
+            0u64
+        }
+        // A kept argument can add a new root to an existing reader. A
+        // write on one path must never erase the other incoming paths.
+        for a in sig.anchors {
+            if a.held != 1 {
+                continue
+            }
+            let target: u64 = int.widen(a.target)
+            let src: u64 = int.widen(a.param)
+            if target < skip {
+                return Error(InvalidCoreIr("unresolved captured destination"))
+            }
+            let out = local_id(b, call.row.refs[call.args + dest + target - skip])
+            if src < skip
+                || a.source != 0
+                || unrelated_source(
+                    mem,
+                    unrelated,
+                    local_id(b, call.row.refs[call.args + dest + src - skip]),
+                    false,
+                ) {
+                write_source(mem, mut unrelated, out, true)
+            }
+        }
+        if dest == 0 {
+            return Ok(())
+        }
+        let mut known = false
+        for a in sig.anchors {
+            if a.held != 0 {
+                continue
+            }
+            let src: u64 = int.widen(a.param)
+            if src < skip || a.source != 0 && a.source != CARRIED_SOURCE {
+                known = false
+                break
+            }
+            let input = local_id(b, call.row.refs[call.args + 1 + src - skip])
+            known = !unrelated_source(mem, unrelated, input, a.source == CARRIED_SOURCE)
+            if !known {
+                break
+            }
+        }
+        write_source(mem, mut unrelated, local_id(b, call.row.refs[call.args]), !known)
+    } else if t == 22 || t == 44 || t == 55 {
+        let mut bad = true
+        if t == 55 {
+            let kind = raw[r[0].end]
+            if kind == 0 || kind == 4 || kind == 5 || kind == 13 {
+                bad = false
+            } else if kind == 2 || kind == 3 || kind >= 10 && kind <= 12 {
+                bad = unrelated_source(mem, unrelated, local_id(b, r[1]), false)
+            }
+        } else if raw[r[1].end] == 0 {
+            // A partial copy cannot establish the remaining destination.
+            let view_word = sequence_access(raw, m, b.addresses[int.widen(r[1].id)], OwningStorage)?
+                == ViewStorage
+            bad = unrelated_source(
+                mem,
+                unrelated,
+                local_id(b, r[1]),
+                view_word || t == 44 || raw[inst.operands.end - 1] != 2,
+            )
+        }
+        write_source(mem, mut unrelated, local_id(b, r[0]), bad)
+    } else if t == 25 {
+        let mut pos = r[0].end
+        let tag = index(raw, mut pos)?
+        let w = view mem.words
+        for root in w.names[local_id(b, r[0])] {
+            for word in mem.views {
+                if word == root || !word_under(w, root, word) {
+                    continue
+                }
+                let mut here = word
+                while w.paths[here].parent != root {
+                    here = w.paths[here].parent
+                }
+                if w.paths[here].tag != 2 {
+                    continue
+                }
+                if w.paths[here].x != tag {
+                    if list.len(w.names[local_id(b, r[0])]) == 1 {
+                        unrelated[word] = 2
+                    }
+                } else if unrelated[word] & 2 != 0 {
+                    unrelated[word] = 1
+                }
+            }
+        }
+    } else if t == 13 || t == 42 || t == 54 || t >= 56 && t <= 59 {
+        write_source(mem, mut unrelated, local_id(b, r[0]), true)
+        if t == 57 || t == 59 {
+            write_source(mem, mut unrelated, local_id(b, r[1]), true)
+        }
+    } else if t == 23 {
+        write_source(mem, mut unrelated, local_id(b, r[2]), true)
+    }
     Ok(())
 }

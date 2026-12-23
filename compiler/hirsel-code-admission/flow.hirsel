@@ -13,6 +13,7 @@ type Flow {
     active: Bytes,
     consumed: Bytes,
     anchors: List[u64],
+    unrelated: Bytes,
     guards: Bytes,
     stale_reads: Bytes,
 }
@@ -91,7 +92,20 @@ fn union_bits(mut a: Bytes, other: Bytes) -> bool {
 
 // A copy of a state without the row table.
 fn copy_flow(state: Flow) -> Flow {
-    Flow(access: clone(state.access), loans: clone(state.loans), rows: no_rows(), missing: clone(state.missing), slots: clone(state.slots), derived: clone(state.derived), active: clone(state.active), consumed: clone(state.consumed), anchors: clone(state.anchors), guards: clone(state.guards), stale_reads: clone(state.stale_reads))
+    Flow(
+        unrelated: clone(state.unrelated),
+        access: clone(state.access),
+        loans: clone(state.loans),
+        rows: no_rows(),
+        missing: clone(state.missing),
+        slots: clone(state.slots),
+        derived: clone(state.derived),
+        active: clone(state.active),
+        consumed: clone(state.consumed),
+        anchors: clone(state.anchors),
+        guards: clone(state.guards),
+        stale_reads: clone(state.stale_reads),
+    )
 }
 
 // A copy that borrows the row table until it is handed back.
@@ -125,7 +139,18 @@ fn send_flow(mut work: Worklist, target: u64, mut state: Flow, mut d: Debit) -> 
         let access = union_bits(mut acc.access, state.access)
         let guards = union_bits(mut acc.guards, state.guards)
         let stale = union_bits(mut acc.stale_reads, state.stale_reads)
-        changed = a || b || d || e || active || used || loans || access || guards || stale
+        let origins = union_bits(mut acc.unrelated, state.unrelated)
+        changed = origins
+            || a
+            || b
+            || d
+            || e
+            || active
+            || used
+            || loans
+            || access
+            || guards
+            || stale
         work.incoming[target] = Some(take acc)
     } else {
         charge(mut d, work.cost)?
@@ -421,7 +446,14 @@ fn write_place(dg: DropGuards, b: LocalBody, mut now: Flow, o: List[u64], r: Ref
     }
 }
 
-fn keep_from(b: LocalBody, mut now: Flow, o: List[u64], dest: Reference, source: Reference) {
+fn keep_from(
+    b: LocalBody,
+    mut now: Flow,
+    o: List[u64],
+    dest: Reference,
+    source: Reference,
+    carried: bool,
+) {
     let n = list.len(now.slots)
     let to = local_id(b, dest)*row_bits(n)
     let from = local_id(b, source)*row_bits(n)
@@ -430,7 +462,9 @@ fn keep_from(b: LocalBody, mut now: Flow, o: List[u64], dest: Reference, source:
         for s in 0u64 .. n {
             if !contains_slot(o, from, s) { continue }
             let width = row_bits(n)
-            insert_slot(mut now.anchors, k*width, s)
+            if !carried {
+                insert_slot(mut now.anchors, k * width, s)
+            }
             if width == 8 {
                 let v = short_row(now.anchors, k*width) | short_row(now.anchors, s*width)
                 set_short_row(mut now.anchors, k*width, v)
@@ -454,7 +488,9 @@ fn call_effect(dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flo
     }
     if dest != 0 { write_place(dg, b, mut now, o, args[0], None) }
     for a in sig.anchors {
-        if a.held == 2 || a.source != 0 { continue }
+        if a.held == 2 || a.source != 0 && a.source != CARRIED_SOURCE {
+            continue
+        }
         let src: u64 = int.widen(a.param)
         let to: u64 = int.widen(a.target)
         if src >= list.len(sig.params) || (a.held != 0 && to >= list.len(sig.params)) || (a.held == 0 && dest == 0) {
@@ -462,7 +498,7 @@ fn call_effect(dg: DropGuards, raw: Bytes, m: Module, b: LocalBody, mut now: Flo
         }
         if src < skip || (a.held != 0 && to < skip) { continue }
         let out = if a.held == 0 { 0u64 } else { dest + to - skip }
-        keep_from(b, mut now, o, args[out], args[dest + src - skip])
+        keep_from(b, mut now, o, args[out], args[dest + src - skip], a.source == CARRIED_SOURCE)
     }
     Ok(())
 }
@@ -531,6 +567,9 @@ fn step_flow(modes: List[PointerMode], p: Places, dg: DropGuards, raw: Bytes, m:
     }
     access_effect(raw, m, b, p, inst, results, mut now)
     loan_effect(raw, b, p, inst, results, mut now)?
+    if !list.is_empty(now.unrelated) {
+        source_step(raw, m, b, p.memory, inst, mut now.unrelated)?
+    }
     if t == 12 {
         if let Some(ri) = dg.read_idx[int.widen(refs[0].id)] { now.stale_reads[ri] = 0 }
     }
@@ -649,6 +688,19 @@ fn terminate_flow(modes: List[PointerMode], sig: TableRow, p: Places, dg: DropGu
         carrier_exit(p, b, sig, now, term.opcode == 3, f, bi)?
     }
     if term.opcode == 3 {
+        if !list.is_empty(now.unrelated)
+            && unrelated_source(
+                p.memory,
+                now.unrelated,
+                local_id(b, b.blocks[0].params.refs[0]),
+                true,
+            ) {
+            return Error(invalid_block(
+                f,
+                bi,
+                "result does not derive from the parameter's borrowed input",
+            ))
+        }
         for i in 0u64 .. list.len(sig.returns) {
             if sig.returns[i].mode == 1 { owner_use(p, modes, mut now, term.row.refs[i].id, true, f, bi)? }
         }
@@ -683,7 +735,8 @@ fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, recipes: 
     // Loan rows are charged per cell once, when the row table stores them.
     let anchor_words = slot_words(n, n)
     let state_bytes = int.saturating_add(int.saturating_add(width, int.saturating_add(n, int.saturating_mul(anchor_words, 8))), int.saturating_add(handle_bytes, guard_bytes))
-    let fixed = 264+list.len(dg.borrows)+list.len(dg.names.tracked)+list.len(b.values)
+    let origins = if carried_result(sig) != None { list.len(p.memory.words.paths) } else { 0u64 }
+    let fixed = 288+origins+list.len(dg.borrows)+list.len(dg.names.tracked)+list.len(b.values)
     let cost = int.saturating_add(int.saturating_add(state_bytes, fixed), list.len(access))
     // The entry state, the active state and an edge copy. Each further
     // incoming state is charged when it is created and refunded once
@@ -694,7 +747,30 @@ fn flow(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, recipes: 
     let mut rows = if p.loan_count == 0 { no_rows() } else { new_rows(p.cols+1, mut d)? }
     let mut handles: List[u32] = list.with_capacity(p.loan_count)
     list.fill(mut handles, p.loan_count, 0u32)
-    let mut initial = Flow(access: take access, loans: take handles, rows: no_rows(), consumed: filled(list.len(b.values), 0), missing: filled(width, 1), slots: filled(n, 0), derived: filled(list.len(dg.names.tracked), 0), active: filled(list.len(dg.borrows), 0), anchors: zeros(anchor_words), guards: filled(list.len(dg.flags), 3), stale_reads: filled(list.len(dg.read_flag), 1))
+    let mut initial = Flow(
+        unrelated: filled(origins, 1),
+        access: take access,
+        loans: take handles,
+        rows: no_rows(),
+        consumed: filled(list.len(b.values), 0),
+        missing: filled(width, 1),
+        slots: filled(n, 0),
+        derived: filled(list.len(dg.names.tracked), 0),
+        active: filled(list.len(dg.borrows), 0),
+        anchors: zeros(anchor_words),
+        guards: filled(list.len(dg.flags), 3),
+        stale_reads: filled(list.len(dg.read_flag), 1),
+    )
+    if let Some(param) = carried_result(sig) {
+        let input = local_id(b, b.blocks[0].params.refs[1 + param])
+        for root in p.memory.words.names[input] {
+            for word in p.memory.views {
+                if word_under(p.memory.words, root, word) {
+                    initial.unrelated[word] = 0
+                }
+            }
+        }
+    }
     if p.carries {
         initial.rows = replace(mut rows, no_rows())
         settle_rows(mut initial.rows, mut d)?

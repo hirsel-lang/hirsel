@@ -33,6 +33,8 @@ type Flow {
     param_parts: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
+    source_param: Option[u64],
+    static_readers: List[u64],
     // In a generic instance, the arguments of its parameters that are not bound `plain`.
     formal_args: List[u32],
     region_name: u32,
@@ -188,6 +190,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         projected_span: ir.empty_list(),
         param_parts: ir.empty_list(),
         anchored: ir.empty_list(),
+        source_param: None,
+        static_readers: ir.empty_list(),
         formal_args: ir.empty_list(),
         region_name: source.syntax.NO_TOKEN,
         slot_roots: ir.empty_list(),
@@ -268,9 +272,15 @@ fn move_body(
     if let Some(k) = root {
         w.region_name = region_name
         ir.fill(mut w.anchored, n, false)
-        w.anchored[k] = true
-        for i in 0u64 .. int.widen(def.params.len) {
-            if view_input(m, def.params, i)? == Some(k) { w.anchored[i] = true }
+        if def.source_result {
+            w.source_param = Some(k)
+        } else {
+            w.anchored[k] = true
+            for i in 0u64 .. int.widen(def.params.len) {
+                if view_input(m, def.params, i)? == Some(k) {
+                    w.anchored[i] = true
+                }
+            }
         }
     }
     let walked = returned(m, mut c, mut w, def.body)
@@ -612,7 +622,20 @@ fn walk(
                     let rat: u64 = int.widen(root.index)
                     let parameter = c.kind[rat] == LOCAL && int.widen(c.target[rat]) - w.base < int.widen(w.params.len)
                         && w.anchored[int.widen(c.target[rat]) - w.base]
-                    if parameter || anchored(m, c, w, x) {
+                    let unpack = c.kind[rat] == LOCAL
+                        && w.source_param == Some(int.widen(c.target[rat]) - w.base)
+                        && (
+                            c.pat_kind[int.widen(a.pattern.index)] == patterns.P_RECORD
+                                || c.pat_kind[int.widen(a.pattern.index)] == patterns.P_TAG
+                        )
+                    let owned_arm = w.source_param != None
+                        && match result_arm(m, c, x, a.pattern) {
+                            Some(
+                                t,
+                            ) => !holds_borrow(m, m.functions[int.widen(c.target[at])].unit, t),
+                            None => false,
+                        }
+                    if !owned_arm && (unpack || parameter || anchored(m, c, w, x)) {
                         anchor_pattern(m, c, mut w, a.pattern)
                     }
                 }
@@ -632,6 +655,7 @@ fn walk(
                     if keeps_view(c, c.types[at]) && binds_kept(m, c, a.pattern, false) { freeze_binding(m, mut c, x)? }
                     fresh_subject(m, mut c, mut w, x, a.pattern, t)?
                 }
+                resolve_sources(m, mut c, w, frozen)?
                 bound_reads(m, c, mut w, a.pattern, frozen, x)?
                 let mut through = match a.guard {
                     Some(g) => {
@@ -1363,6 +1387,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             let mark = list.len(c.frozen)
             held_freeze(m, mut c, v, local)?
+            resolve_sources(m, mut c, w, mark)?
             if local != NONE && types.scoped_callable(c.tys, c.local_ty[int.widen(local)]) {
                 freeze_callback(m, mut c, v)
             }
@@ -1392,6 +1417,11 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
             }
             let initial = list.len(w.held)
             reads(m, c, mut w, k, mark, v, false)?
+            if list.len(w.held) == initial
+                && scoped_reader(m, c, c.local_ty[int.widen(local)])
+                && static_input(m, c, w, v) {
+                ir.push(mut w.static_readers, k)
+            }
             w.views[
                 k
             ] = payload || view_value(m, c, w, v) && !literal_view(m, v) || view_arms(m, c, v)
@@ -1418,6 +1448,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     ir.push(
                         mut c.frozen,
                         Frozen(
+                            carried: false,
                             holder: NONE,
                             pattern: false,
                             local: root,
@@ -1426,6 +1457,23 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                             declared: source.syntax.NO_TOKEN,
                         ),
                     )
+                    if scoped_reader(m, c, c.local_ty[int.widen(local)]) {
+                        let j = int.widen(root) - w.base
+                        let turns = list.len(w.heads)
+                        keep(
+                            m,
+                            c,
+                            mut w,
+                            Held(
+                                carried: false,
+                                holder: k,
+                                local: j,
+                                place: v,
+                                kept: false,
+                                turns: turns,
+                            ),
+                        )?
+                    }
                     if option_view_item(m, t) != None {
                         let j = int.widen(root) - w.base
                         ir.push(mut w.slot_roots, (k, j))
@@ -1437,7 +1485,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     name += 2
                 }
             }
-            if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
+            if !list.is_empty(w.anchored) && scoped_reader(m, c, c.local_ty[int.widen(local)]) {
+                w.anchored[k] = anchored(m, c, w, v)
+            } else if list.len(w.anchored) > 0 && !c.local_mut[int.widen(local)] {
                 let derived = (by_view || !types.plain(m, c.tys, c.field_ty, c.types[at]))
                     && anchored(m, c, w, v)
                 w.anchored[k] = derived
@@ -1493,7 +1543,7 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                 let k = int.widen(c.target[int.widen(x.index)]) - w.base
                 if !list.is_empty(w.anchored)
                     && w.anchored[k]
-                    && is_view_option(c, target)
+                    && (is_view_option(c, target) || scoped_reader(m, c, target))
                     && !anchored(m, c, w, v) {
                     return Error(refuse(
                         m,
@@ -1594,10 +1644,20 @@ pub fn view_parameter(
         if same_name(m, p.name, t.anchor)
             && !spelled(m, p.name, "_")
             && p.mode != source.syntax.TAKE {
+            if f.source_result
+                && scoped_record(m, f.unit, p.ty) == None
+                && scoped_sum(m, f.unit, p.ty) == None {
+                return Error(refuse(
+                    m,
+                    t.anchor,
+                    "OWN-20",
+                    "source requires a borrowed scoped parameter",
+                ))
+            }
             if mentions_view(m, t) || scoped_result(m, f.unit, t) {
                 return Ok(Some(k - low(f.params)))
             }
-            if region_name(m, f.unit, p.ty)
+            if !f.source_result && region_name(m, f.unit, p.ty)
                 && (f.generics.len > 0 || compact_name(m, f.unit, t) != None || builtin_region(m, f.unit, t)) {
                 return Ok(None)
             }
@@ -1605,7 +1665,8 @@ pub fn view_parameter(
         }
     }
     for i in low(f.generics) .. high(f.generics) {
-        if !mentions_view(m, t)
+        if !f.source_result
+            && !mentions_view(m, t)
             && m.generics[i].is_region
             && same_name(m, m.generics[i].name, t.anchor) {
             return Ok(None)
@@ -1624,6 +1685,19 @@ fn returned(
     mark_returned(m, c, mut w, e)
     let alive = walk(m, mut c, mut w, e, !view_result && !held_value(m, c, c.types[int.widen(e.index)], c.result))?
     if alive && view_result && !derived(m, c, w, e, w.region_name) {
+        if let Some(k) = w.source_param {
+            let name = token_text(m, w.names[k])
+            return Error(refuse(
+                m,
+                token_of(m, e),
+                "OWN-20",
+                ir.cat3(
+                    "return only borrowed input or static data, or use `in ",
+                    name,
+                    "` to borrow the reader itself",
+                ),
+            ))
+        }
         return Error(refuse(m, token_of(m, e), "OWN-20", "returned view is not derived from its anchor"))
     }
     Ok(alive)
@@ -1707,6 +1781,32 @@ fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax
         Ctor(fields: r, ..)
             | TuplePattern(items: r, ..)
             | Alt(items: r) => for i in low(r) .. high(r) {
+            // Destructuring a mixed aggregate must not promote its owned
+            // fields to incoming borrows along with its view fields.
+            if w.source_param != None {
+                let t = c.pat_ty[at]
+                let field: u64 = int.widen(c.pat_field[i])
+                if c.pat_kind[at] == patterns.P_RECORD
+                    && scoped_reader(m, c, t)
+                    && (
+                        match c.tys[int.widen(t)] {
+                            types.RecordOf(..) => !borrowed_field(m, c, t, field),
+                            _ => false
+                        }
+                    ) {
+                    continue
+                }
+                if c.pat_kind[at] == patterns.P_TAG {
+                    if let types.SumOf(
+                        x,
+                    ) = c.tys[
+                        int.widen(t)
+                    ] && m.sums[int.widen(x)].is_scoped
+                        && !variant_view(m, x, c.pat_target[at], field) {
+                        continue
+                    }
+                }
+            }
             anchor_pattern(m, c, mut w, m.pat_fields[i].pattern)
         },
         _ => {}
@@ -1717,6 +1817,15 @@ fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax
 // exits or a variant carrying no view contributes no borrow.
 fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
     derived(m, c, w, e, source.syntax.NO_TOKEN)
+}
+
+fn carried_origin(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == LOCAL {
+        let slot = int.widen(c.target[at]) - w.base
+        return w.source_param == Some(slot) || w.anchored[slot]
+    }
+    anchored(m, c, w, e)
 }
 
 fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, region_name: u32) -> bool {
@@ -1731,16 +1840,24 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
             && (!scoped_reader(m, c, c.types[at]) || compact_result(c, c.types[at])
             || c.tys[int.widen(c.types[at])] == types.RegionParam
             || int.widen(c.target[at]) - w.base >= int.widen(w.params.len)),
-        Field(base: b, ..) if (k == VIEW_FIELD || k == FIELD && scoped_reader(m, c, c.types[int.widen(b.index)]))
-            && c.kind[int.widen(b.index)] == LOCAL => {
-            w.anchored[int.widen(c.target[int.widen(b.index)]) - w.base]
+        Field(base: b, ..) if k == VIEW_FIELD => carried_origin(m, c, w, b),
+        Field(base: b, ..) if k == FIELD && scoped_reader(m, c, c.types[int.widen(b.index)]) => {
+            let base: u64 = int.widen(b.index)
+            if scoped_reader(m, c, c.types[at]) {
+                carried_origin(m, c, w, b)
+            } else if c.kind[base] == LOCAL {
+                let slot = int.widen(c.target[base]) - w.base
+                slot < int.widen(w.params.len) && w.anchored[slot]
+            } else {
+                through_view(m, c, b) && anchored(m, c, w, b)
+            }
         }
         Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
         Moved(mode: md, operand: x, ..) => (md == source.syntax.VIEW
             || md == source.syntax.TAKE && (c.kind[int.widen(x.index)] == LOCAL || is_view_option(c, c.types[at]) && projected_view(m, c, x)))
             && anchored(m, c, w, x),
         Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) => derived(m, c, w, x, region_name),
-        Block(..) => {
+        Block(..) | Loop(..) => {
             let ends = block_ends(m, e)
             for x in ends { if !derived(m, c, w, x, region_name) { return false } }
             !list.is_empty(ends)
@@ -1771,10 +1888,22 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
                 let Some(i) = root else { return false }
                 // Passing the scoped parameter as the declared source of
                 // a borrow does not return the scoped record itself.
-                let source_at: u64 = int.widen(arg(m, r, i).value.index)
+                if f.source_result {
+                    return carried_origin(m, c, w, arg(m, r, i).value)
+                }
+                let subject = arg(m, r, i).value
+                let source_at: u64 = int.widen(subject.index)
+                // A broad call may return a borrow of the nested reader's
+                // own fields. Only a view of that whole reader suffices.
+                if w.source_param != None
+                    && !through_view(m, c, subject)
+                    && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None {
+                    return false
+                }
                 if c.kind[source_at] == LOCAL {
                     let slot = int.widen(c.target[source_at]) - w.base
                     if slot < int.widen(w.params.len) { return w.anchored[slot] }
+                    if w.owning[slot] && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None { return false }
                 }
                 return anchored(m, c, w, arg(m, r, i).value)
             }
@@ -1784,7 +1913,7 @@ fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, re
                 || k == STRING_SLICE
                 || k == SAME_WORDS
                 || borrows_first(k)
-                || k == LIBRARY_CALL {
+                || k == LIBRARY_CALL && w.source_param == None {
                 return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
             }
             if k == VARIANT && c.target[at] == 1 && (types.reader_result(m, c.tys, c.types[at]) || owned_error(m, c, w, at)) {

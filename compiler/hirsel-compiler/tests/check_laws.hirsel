@@ -2142,3 +2142,198 @@ fn a_described_generic_function_is_the_instance_its_descriptor_type_fixes() -> R
     ))
     Ok(())
 }
+
+@test
+fn source_result_distinguishes_storage_from_its_reader() -> Result[(), ()] {
+    let reader =
+        #|scoped type Reader { input: View[Bytes], scratch: Bytes }
+        #|fn part(x: Bytes) -> View[Bytes] in x { list.slice(x, 0, 1) }
+        #|fn broad(c: Reader) -> View[Bytes] in c { part(c.scratch) }
+        #|fn named(source: Bytes) -> View[Bytes] in source { view source }
+        #|
+    let head = "\(reader)fn first(c: Reader) -> View[Bytes] in source(c) {"
+    let good = "\(head) let alias = part(c.input)\n alias }\n"
+    assert(checked(good) == Ok(()))
+    for body in [
+        "view c.scratch",
+        "let alias = view c.scratch\n part(alias)",
+        "if list.len(c.input) > 0 { part(c.input) } else { part(c.scratch) }",
+        "if list.len(c.input) == 0 { return part(c.scratch) }\n part(c.input)",
+        "broad(c)",
+        "part(broad(c))",
+        "'done: { if list.len(c.input) == 0 { break 'done part(c.scratch) }; part(c.input) }",
+        "loop { if list.len(c.input) == 0 { break part(c.scratch) }; break part(c.input) }",
+    ] {
+        let code = "\(head) \(body) }\n"
+        assert(checked(swap(code, "source(c)", "c")) == Ok(()))
+        assert(checked(code) != Ok(()))
+        assert(checked(swap(code, "first(", "first[T](")) != Ok(()))
+    }
+    assert(checked(swap(good, "first(", "first[T](")) == Ok(()))
+    let unpack = "\(head) match c { Reader(input: x, scratch: y) => part(x) } }\n"
+    for prefix in ["first(", "first[T]("] {
+        let code = swap(unpack, "first(", prefix)
+        if let Error(reason) = checked(code) {
+            fail(reason)
+        }
+        assert(checked(swap(code, "=> part(x)", "=> part(y)")) != Ok(()))
+    }
+    let nested =
+        #|scoped type Outer { child: Reader }
+        #|fn inner(c: Reader) -> View[Bytes] in source(c) { part(c.input) }
+        #|fn outer(r: Outer) -> View[Bytes] in source(r) { inner(r.child) }
+        #|
+    let safe = "\(reader)\(nested)"
+    assert(checked(safe) == Ok(()))
+    assert(checked(swap(safe, "inner(r.child)", "broad(r.child)")) != Ok(()))
+    for prefix in ["first(", "first[T]("] {
+        let start = swap(head, "first(", prefix)
+        let bad = "\(start) let local = Reader(input: view c.input, scratch: b\"local\")\n part(local.scratch) }\n"
+        assert(checked(bad) != Ok(()))
+    }
+    assert(checked("\(head) let x: Bytes = [1]\n part(x) }\n") != Ok(()))
+    assert(
+        checked("\(head) if list.len(c.input) == 0 { b\"\" } else { part(c.input) } }\n") == Ok(()),
+    )
+    assert(
+        checked("fn f(x: Bytes) -> View[Bytes] in source(x) { view x }\n")
+            == Error("source requires a borrowed scoped parameter"),
+    )
+    Ok(())
+}
+
+@test
+fn carried_result_freezes_every_input_across_reader_exit() -> Result[(), ()] {
+    let reader =
+        #|scoped type Reader { a: View[Bytes], b: View[Bytes], pos: u64 }
+        #|fn next(mut c: Reader) -> View[Bytes] in source(c) { c.pos += 1
+        #| list.slice(c.a, 0, 1) }
+        #|fn again(mut c: Reader) -> View[Bytes] in source(c) { next(mut c) }
+        #|fn use(mut a: Bytes, mut b: Bytes, mut other: Bytes) -> u8 {
+        #| let v = {
+        #|     let mut c = Reader(a: view a, b: view b, pos: 0)
+        #|     let first = next(mut c)
+        #|     let second = again(mut c)
+        #|     assert(first[0] == second[0])
+        #|     again(mut c)
+        #| }
+        #| list.clear(mut other)
+        #| let byte = v[0]
+        #| list.clear(mut b)
+        #| list.clear(mut a)
+        #| byte
+        #|}
+        #|
+    if let Error(reason) = checked(reader) {
+        fail(reason)
+    }
+    for name in ["a", "b"] {
+        assert(twins(swap(reader, "mut other)", "mut \(name))"), reader, "`\(name)` is viewed"))
+    }
+    Ok(())
+}
+
+@test
+fn carried_calls_preserve_independent_loans_and_exclusivity() -> Result[(), ()] {
+    let code =
+        #|scoped type R { input: View[Bytes], scratch: Bytes }
+        #|fn read(c: R) -> View[Bytes] in source(c) { list.slice(c.input, 0, 1) }
+        #|fn scratch(c: R) -> View[Bytes] in c { list.slice(c.scratch, 0, 1) }
+        #|fn both(mut c: R, s: Bytes) -> View[Bytes] in source(c) { read(c) }
+        #|fn call(mut c: R, x: Bytes) -> u8 {
+        #| let a = read(c)
+        #| let b = both(mut c, x)
+        #| let f: scoped fn() -> u8 = fn() -> u8 { a[0] + b[0] }
+        #| c.scratch = b"new"
+        #| f()
+        #|}
+        #|
+    if let Error(reason) = checked(code) {
+        fail(reason)
+    }
+    assert(checked(swap(code, "a = read(c)", "a = scratch(c)")) == Error("`c` is viewed"))
+    assert(checked(swap(code, "both(mut c, x)", "both(mut c, c.scratch)")) != Ok(()))
+    let from_literal =
+        #|fn start(x: Bytes) -> R in x { R(input: view x, scratch: b"old") }
+        #|fn static_field() -> u8 {
+        #| let mut c = start(b"abc")
+        #| let v = read(c)
+        #| c.scratch = b"new"
+        #| v[0]
+        #|}
+        #|
+    if let Error(reason) = checked("\(code)\(from_literal)") {
+        fail(reason)
+    }
+    let join =
+        #|scoped type Pair { a: View[Bytes], b: View[Bytes] }
+        #|fn join(mut c: R) -> u8 {
+        #| let pair = Pair(a: read(c), b: scratch(c))
+        #| c.scratch = b"new"
+        #| pair.a[0] + pair.b[0]
+        #|}
+        #|
+    let joined = "\(code)\(join)"
+    assert(twins(joined, swap(joined, "b: scratch(c)", "b: read(c)"), "`c` is viewed"))
+    Ok(())
+}
+
+@test
+fn normalized_carried_calls_pass_independent_admission() -> Result[(), ()] {
+    let source =
+        #|scoped type R { input: View[Bytes], pos: u64 }
+        #|fn read(mut c: R) -> View[Bytes] in source(c) {
+        #|    c.pos += 1
+        #|    list.slice(c.input, c.pos - 1, c.pos)
+        #|}
+        #|fn forward(mut c: R) -> View[Bytes] in source(c) { read(mut c) }
+        #|fn field(mut c: R) -> Result[View[Bytes], u8] in source(c) {
+        #|    if c.pos == list.len(c.input) { return Error(0) }
+        #|    Ok(forward(mut c))
+        #|}
+        #|pub fn use(input: Bytes) -> u8 {
+        #|    let mut c = R(input: view input, pos: 0)
+        #|    let Ok(a) = field(mut c) else { return 0 }
+        #|    let b = read(mut c)
+        #|    a[0] + b[0]
+        #|}
+        #|
+    let mut m = inc_read_units([("app", clone(source))])
+    let Ok(take c) = check.check(mut m) else {
+        fail("checker")
+    }
+    let entry: u32 = int.narrow(wf_fn_index(m, "use"))
+    let groups = match closed.normalized_program(m, c, entry) {
+        Ok(take gs) => gs,
+        Error(why) => fail(why),
+    }
+    let limits = admission.publication.Limits(
+        recipe_bytes: 65536,
+        closure_objects: 8,
+        object_bytes: 65536,
+        decoded_bytes: 1048576,
+        members: 16,
+        edges: 32,
+        nesting: 16,
+    )
+    let root_id: Inline[u8, 32] = [0; 32]
+    let mut carried = 0u64
+    for group in groups {
+        for item in group {
+            let mut d = admission.publication.debit(limits, root_id)
+            let body = match admission.publication.verify_body(item.body, mut d) {
+                Ok(take b) => b,
+                Error(e) => fail(admission.publication.publication_error(e)),
+            }
+            for sig in body.module.tables.signatures {
+                for a in sig.anchors {
+                    if a.source == 3 {
+                        carried += 1
+                    }
+                }
+            }
+        }
+    }
+    assert(carried >= 3)
+    Ok(())
+}

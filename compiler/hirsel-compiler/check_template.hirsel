@@ -322,7 +322,7 @@ fn scoped_ctor(
 
 // Whether a field of type `t` declared in `unit` can hold a borrow.
 fn holds_borrow(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> bool {
-    direct_view(m, t) || scoped_sum(m, unit, t) != None || scoped_record(m, unit, t) != None
+    mentions_view(m, t) || scoped_sum(m, unit, t) != None || scoped_record(m, unit, t) != None
 }
 
 // Whether each argument in `r` for a borrowing field in `fields` of `unit` is held.
@@ -351,6 +351,144 @@ fn held_args(
     Ok(true)
 }
 
+fn template_source(
+    m: source.syntax.Module,
+    c: Ctx,
+    f: source.syntax.Function,
+    locals: List[TemplateLocal],
+    e: source.syntax.ExprId,
+    carried: bool,
+) -> Result[bool, Refusal] {
+    match source.syntax.expr(m, e) {
+        Name(token: n) => {
+            let mut k = list.len(locals)
+            while k > 0 {
+                k -= 1
+                if same_name(m, locals[k].name, n) {
+                    return Ok(locals[k].anchored)
+                }
+            }
+            let Some(t) = f.result else {
+                return Ok(false)
+            }
+            Ok(
+                carried && same_name(m, n, t.anchor)
+                    || spelled(m, n, "None") && !template_binding(m, f, locals, n),
+            )
+        }
+        Field(base: b, ..) => {
+            if let Some(base) = template_type(m, f, locals, b) {
+                if scoped_record(m, base.unit, base.ty) != None {
+                    let Some(field) = template_type(m, f, locals, e) else {
+                        return Ok(false)
+                    }
+                    if !holds_borrow(m, field.unit, field.ty) {
+                        return Ok(false)
+                    }
+                    return template_source(m, c, f, locals, b, true)
+                }
+                return template_source(m, c, f, locals, b, false)
+            }
+            Ok(false)
+        }
+        Index(base: b, ..) => template_source(m, c, f, locals, b, false),
+        Moved(operand: x, ..)
+            | Ascribe(value: x, ..)
+            | Try(value: x, ..)
+            | TryMap(value: x, ..) => {
+            template_held(m, c, f, locals, x, true)
+        }
+        Tuple(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !template_held(m, c, f, locals, m.args[i].value, true)? {
+                    return Ok(false)
+                }
+            }
+            Ok(true)
+        }
+        Call(callee: target, args: r, ..) => {
+            let callee = match source.syntax.expr(m, target) {
+                Explicit(callee: x, ..) => x,
+                _ => target,
+            }
+            if let Some(i) = template_callee(m, c, f, locals, callee) {
+                let def = m.functions[int.widen(i)]
+                let Some(k) = view_parameter(m, def)? else {
+                    return Ok(false)
+                }
+                if k >= int.widen(r.len) {
+                    return Ok(false)
+                }
+                let x = arg(m, r, k).value
+                if def.source_result {
+                    return template_source(m, c, f, locals, x, true)
+                }
+                if scoped_record(m, def.unit, m.params[low(def.params) + k].ty) != None {
+                    return Ok(false)
+                }
+                return template_held(m, c, f, locals, x, true)
+            }
+            if let Field(base: b, name: n) = source.syntax.expr(m, callee) {
+                if let Name(
+                    token: q,
+                ) = source.syntax.expr(
+                    m,
+                    b,
+                ) && !template_binding(m, f, locals, q)
+                    && (spelled(m, q, "list") || spelled(m, q, "string"))
+                    && (
+                        spelled(m, n, "slice") || spelled(m, n, "view_utf8") || spelled(m, n, "get")
+                    )
+                    && r.len > 0 {
+                    return template_held(m, c, f, locals, arg(m, r, 0).value, true)
+                }
+            }
+            if let Name(
+                token: n,
+            ) = source.syntax.expr(m, callee) && !template_binding(m, f, locals, n) && r.len == 1 {
+                if spelled(m, n, "Error") {
+                    let Some(t) = f.result else {
+                        return Ok(false)
+                    }
+                    let Named(args: a, ..) = source.syntax.type_expr_of(m, t) else {
+                        return Ok(false)
+                    }
+                    if a.len == 2 && !holds_borrow(m, f.unit, m.type_args[low(a) + 1]) {
+                        return Ok(true)
+                    }
+                }
+                if spelled(m, n, "Some") || spelled(m, n, "Ok") || spelled(m, n, "Error") {
+                    return template_held(m, c, f, locals, arg(m, r, 0).value, true)
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(literal_view(m, e)),
+    }
+}
+
+// Only a borrowing field inherits the source of a mixed reader. In
+// particular, unpacking a local reader does not lend its owned scratch.
+fn template_pattern_origin(
+    m: source.syntax.Module,
+    p: source.syntax.PatId,
+    binding: TemplateLocal,
+    anchored: bool,
+) -> bool {
+    if !anchored {
+        return false
+    }
+    let Ctor(name: n, ..) = source.syntax.pattern_of(m, p) else {
+        return true
+    }
+    if let Some(t) = binding.ty {
+        return holds_borrow(m, t.unit, t.ty)
+    }
+    // A built-in success pattern may be taking the view from an
+    // inferred call result. No such inference applies to unknown fields.
+    spelled(m, n, "Ok") || spelled(m, n, "Some")
+}
+
 // Whether every borrow that `e` yields derives from the declared anchor of the result. A call
 // the template cannot see through counts only when not `strict`.
 fn template_held(
@@ -362,16 +500,30 @@ fn template_held(
     strict: bool,
 ) -> Result[bool, Refusal] {
     match source.syntax.expr(m, e) {
-        Moved(mode: md, operand: x, ..) if md == source.syntax.VIEW => Ok(template_borrow(m, f, locals, x)),
+        Moved(mode: md, operand: x, ..) if md == source.syntax.VIEW && !f.source_result => Ok(template_borrow(m, f, locals, x)),
         If(yes: y, no: Some(n), ..) => Ok(template_held(m, c, f, locals, y, strict)? && template_held(m, c, f, locals, n, strict)?),
         Block(stmts: r, tail: Some(x), ..) if r.len == 0 => template_held(m, c, f, locals, x, strict),
         Match(subject: v, arms: r, ..) => {
-            let anchored = template_borrow(m, f, locals, v)
+            let anchored = if f.source_result {
+                template_source(m, c, f, locals, v, true)?
+                    || template_held(m, c, f, locals, v, true)?
+            } else {
+                template_borrow(m, f, locals, v)
+            }
             for i in low(r) .. high(r) {
                 let mut inner = ir.dup(locals)
                 let mark = list.len(inner)
-                hide_pattern(m, mut inner, m.arms[i].pattern)
-                for k in mark .. list.len(inner) { inner[k].anchored = anchored }
+                let p = m.arms[i].pattern
+                if f.source_result {
+                    template_pattern(m, f, locals, p, v, mut inner)
+                } else {
+                    hide_pattern(m, mut inner, p)
+                }
+                for k in mark .. list.len(inner) {
+                    let allowed = !f.source_result
+                        || template_pattern_origin(m, p, inner[k], anchored)
+                    inner[k].anchored = anchored && allowed
+                }
                 if !template_held(m, c, f, inner, m.arms[i].body, strict)? { return Ok(false) }
             }
             Ok(true)
@@ -386,8 +538,12 @@ fn template_held(
                 let def = m.records[int.widen(i)]
                 return held_args(m, c, f, locals, def.unit, def.fields, r, strict)
             }
+            if f.source_result {
+                return template_source(m, c, f, locals, e, false)
+            }
             Ok(!strict || template_borrow(m, f, locals, e))
         }
+        _ if f.source_result => template_source(m, c, f, locals, e, false),
         Name(..) | Field(..) => Ok(template_variant(m, c, f, locals, e)? != None || template_borrow(m, f, locals, e)),
         _ => Ok(template_borrow(m, f, locals, e)),
     }
