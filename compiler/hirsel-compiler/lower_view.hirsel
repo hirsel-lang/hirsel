@@ -1,5 +1,6 @@
 // Direct `View[T]` returns wider than two words return an 8-byte borrowed pointer
 // when every returning path is proven to produce an address in outliving storage.
+// `Option[View[T]]` returns do the same, with a zero address for `None`.
 
 type ViewAnchor: plain = AnchorStatic | AnchorLocal(u64) | AnchorUnknown
 
@@ -37,8 +38,29 @@ fn has_local_id(ids: List[u64], id: u64) -> bool {
     false
 }
 
+// The payload of a borrowed option wide enough to pass by address.
+fn option_view(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[u32] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let types.OptionViewOf(payload: p, tuple_views: false) = c.tys[int.widen(t)] else {
+        return None
+    }
+    if words(m, c, p) > 2
+        && word_view(m, c, p)
+        && !compact(c, p)
+        && !borrows_temp(m, c.tys, p)
+        && resource_of(m, c, p) == None
+        && types.held(c.tys, p) == types.NO_TYPE {
+        Some(p)
+    } else {
+        None
+    }
+}
+
 fn view_ptr_local_bindable(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
     words(m, c, t) > 1
+        && option_view(m, c, t) == None
         && !compact(c, t)
         && resource_of(m, c, t) == None
         && types.held(c.tys, t) == types.NO_TYPE
@@ -105,7 +127,13 @@ fn view_ptr_candidate(
     let Some(res_syntax) = def.result else {
         return false
     }
-    if def.source_result || !check.direct_view(m, res_syntax) {
+    if def.source_result {
+        return false
+    }
+    if option_view(m, c, c.signatures[f].result) != None {
+        return view_anchor_param(m, f) != None && check.inlined(m, c, f) == None
+    }
+    if !check.direct_view(m, res_syntax) {
         return false
     }
     if res_syntax.anchor != source.syntax.NO_TOKEN && view_anchor_param(m, f) == None {
@@ -226,6 +254,11 @@ fn match_subject_lends_outliving(
     let kind = c.kind[int.widen(x.index)]
     let st = type_at(c, x)
     let tok = check.token_of(m, e)
+    if option_view(m, c, st) != None {
+        return !check.spelled(m, tok, "|")
+            && arms_read_payload(m, c, arms)
+            && option_is_outliving(m, c, p, result, x, addr, val)
+    }
     let split = kind == check.SPLIT_BYTE || kind == check.NEXT_LINE
     if check.spelled(m, tok, "|")
         || kind == check.VIEW_BINDING
@@ -505,7 +538,89 @@ fn expr_returns_view_ptr(
             }
             true
         }
-        _ => expr_is_outliving_addr(m, c, p, result, e, addr, val),
+        _ => if option_view(m, c, t) != None {
+            option_is_outliving(m, c, p, result, e, addr, val)
+        } else {
+            expr_is_outliving_addr(m, c, p, result, e, addr, val)
+        },
+    }
+}
+
+// Whether a borrowed option names its payload by an outliving address.
+fn option_is_outliving(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    result: u32,
+    e: source.syntax.ExprId,
+    addr: List[u64],
+    val: List[u64],
+) -> bool {
+    let kind = c.kind[int.widen(e.index)]
+    if kind == check.VARIANT {
+        let Call(args: args, ..) = source.syntax.expr(m, e) else {
+            return true
+        }
+        let x = check.arg(m, args, 0).value
+        return option_view(m, c, type_at(c, e)) == Some(type_at(c, x))
+            && expr_returns_view_ptr(m, c, p, result, x, addr, val)
+    }
+    if let Some((xs, i)) = list_get(m, c, e) {
+        return check_nested_returns(m, c, p, result, i, addr, val)
+            && expr_is_outliving_val(m, c, p, result, xs, addr, val)
+    }
+    kind == check.FUNCTION && expr_is_outliving_addr(m, c, p, result, e, addr, val)
+}
+
+// The list and index of a `list.get` whose element lies whole in the list's storage.
+fn list_get(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+) -> Option[(source.syntax.ExprId, source.syntax.ExprId)] {
+    let Call(args: args, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    if c.kind[int.widen(e.index)] != check.LIST_GET {
+        return None
+    }
+    let xs = check.arg(m, args, 0).value
+    let lt = type_at(c, xs)
+    if int.widen(lt) < types.FIRST_COMPOSITE || column_of(m, c, xs) != None {
+        return None
+    }
+    let types.ListOf(_) = c.tys[int.widen(lt)] else {
+        return None
+    }
+    Some((xs, check.arg(m, args, 1).value))
+}
+
+// Whether no arm keeps the whole option or takes a part of it.
+fn arms_read_payload(
+    m: source.syntax.Module,
+    c: check.Checked,
+    arms: source.syntax.Range,
+) -> bool {
+    for i in check.low(arms) .. check.high(arms) {
+        if names_option(m, c, m.arms[i].pattern) {
+            return false
+        }
+    }
+    !arms_lend_mut(m, c, arms) && !arms_take_bind(m, c, arms)
+}
+
+fn names_option(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
+    match source.syntax.pattern_of(m, p) {
+        source.syntax.Bind(..) => c.pat_kind[int.widen(p.index)] != patterns.P_TAG,
+        source.syntax.Alt(items: is) => {
+            for i in check.low(is) .. check.high(is) {
+                if names_option(m, c, m.pat_fields[i].pattern) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false,
     }
 }
 
@@ -633,7 +748,7 @@ fn expr_is_outliving_val(
                 || types.inline_parts(c.tys, bt) != None)
                 && expr_is_outliving_val(m, c, p, result, b, addr, val)
         }
-        Call(..) if c.kind[at] == check.FUNCTION => {
+        Call(..) if c.kind[at] == check.FUNCTION && option_view(m, c, type_at(c, e)) == None => {
             expr_is_outliving_addr(m, c, p, result, e, addr, val)
         }
         _ => false,
@@ -670,7 +785,17 @@ fn view_ptr_value(
         return Ok(None)
     }
     let at: u64 = int.widen(e.index)
-    if let Some(table) = static_constant(m, c, e) {
+    if let Some(payload) = option_view(m, c, type_at(c, e)) {
+        if c.kind[at] == check.VARIANT {
+            let Call(args: args, ..) = source.syntax.expr(m, e) else {
+                return Ok(Some(constant(mut l, 0)))
+            }
+            return view_ptr_as(m, c, mut l, check.arg(m, args, 0).value, payload)
+        }
+        if let Some((xs, i)) = list_get(m, c, e) {
+            return element_or_zero(m, c, mut l, xs, i, payload)
+        }
+    } else if let Some(table) = static_constant(m, c, e) {
         return Ok(Some(static_data(mut l, table)))
     }
     match source.syntax.expr(m, e) {
@@ -697,6 +822,7 @@ fn view_ptr_value(
                 if !bind_view_ptr_local(m, c, mut l, s, check.high(stmts), Some(t))?
                     && !lend_binding(m, c, mut l, s, check.high(stmts), Some(t))? {
                     statement(m, c, mut l, s)?
+                    keep_outliving(m, c, mut l, s)
                 }
                 l.at = outer
                 if l.cur == None {
@@ -885,6 +1011,68 @@ fn view_ptr_value(
     }
 }
 
+// The address of element `i` of `xs`, or zero past its end.
+fn element_or_zero(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    xs: source.syntax.ExprId,
+    i: source.syntax.ExprId,
+    t: u32,
+) -> Result[Option[ir.ValueId], String] {
+    let list_ptr = one(sub(m, c, mut l, xs)?)
+    if l.cur == None {
+        return Ok(None)
+    }
+    let idx = one(sub(m, c, mut l, i)?)
+    if l.cur == None {
+        return Ok(None)
+    }
+    let found = block(mut l, 0)
+    let join = block(mut l, 1)
+    let len = read_word(mut l, list_ptr, 1)
+    let inside = compare(mut l, ir.Lt, types.U64, idx, len)
+    let zero = constant(mut l, 0)
+    let yes = edge(mut l, found, ir.empty_list())
+    let no = edge(mut l, join, [zero])
+    close(mut l, ir.Branch(condition: inside, yes: yes, no: no))
+    l.cur = Some(found)
+    let addr = element_address(mut l, list_ptr, idx, element_size(m, c, t))
+    jump(mut l, join, [addr])
+    l.cur = Some(join)
+    Ok(Some(params_of(l, join)[0]))
+}
+
+// The words of a result that came back as an address.
+fn view_ptr_words(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    t: u32,
+) -> List[ir.ValueId] {
+    let n = words(m, c, t)
+    let Some(payload) = option_view(m, c, t) else {
+        return read_words(mut l, ptr, 0, n)
+    }
+    let some = block(mut l, 0)
+    let none = block(mut l, 0)
+    let join = join_block(mut l, n)
+    let zero = constant(mut l, 0)
+    let found = compare(mut l, ir.Ne, types.U64, ptr, zero)
+    branch(mut l, found, some, none)
+    l.cur = Some(none)
+    let mut nothing: List[ir.ValueId] = [constant(mut l, 0)]
+    unused_words(m, c, mut l, payload, n - 1, mut nothing)
+    jump(mut l, join, nothing)
+    l.cur = Some(some)
+    let mut out: List[ir.ValueId] = [constant(mut l, 1)]
+    ir.extend(mut out, read_words(mut l, ptr, 0, n - 1))
+    jump(mut l, join, out)
+    l.cur = Some(join)
+    params_of(l, join)
+}
+
 fn call_view_ptr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -915,7 +1103,9 @@ fn has_view_ptr_root(
         Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => {
             typed_as(c, o, type_at(c, x)) && has_view_ptr_root(m, c, p, o)
         }
-        Call(..) if c.kind[at] == check.FUNCTION => is_view_ptr(p, int.widen(c.target[at])),
+        Call(..) if c.kind[at] == check.FUNCTION => {
+            is_view_ptr(p, int.widen(c.target[at])) && option_view(m, c, type_at(c, x)) == None
+        }
         Field(base: b, ..) => {
             if let Some((h, _)) = held_field(m, c, x) {
                 return has_view_ptr_root(m, c, p, h)
@@ -977,6 +1167,92 @@ fn view_ptr_anchor_info(
             }
         }
         _ => AnchorUnknown,
+    }
+}
+
+// How the arms of a match read a borrowed option's payload through its address.
+// `ReadOnEntry` reads the words an arm binds before any of the arm's code runs.
+type OptionLoan: plain + key = NoLoan | ReadOnEntry | Lent | LentOutliving
+
+fn option_loan(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    x: source.syntax.ExprId,
+    arms: source.syntax.Range,
+) -> OptionLoan {
+    let at: u64 = int.widen(x.index)
+    if option_view(m, c, type_at(c, x)) == None || !arms_read_payload(m, c, arms) {
+        return NoLoan
+    }
+    let anchor = if let Some((xs, _)) = list_get(m, c, x) {
+        if l.view_ptr && can_lower_outliving_val(m, c, l, xs) {
+            return LentOutliving
+        }
+        if has_view_ptr_root(m, c, l.program, xs) {
+            view_ptr_anchor_info(m, c, l.program, xs)
+        } else {
+            let Some(root) = borrow_root(m, c, xs) else {
+                return NoLoan
+            }
+            AnchorLocal(root)
+        }
+    } else if c.kind[at] == check.FUNCTION && is_view_ptr(l.program, int.widen(c.target[at])) {
+        if l.view_ptr && can_lower_view_ptr(m, c, l, x) {
+            return LentOutliving
+        }
+        view_ptr_anchor_info(m, c, l.program, x)
+    } else {
+        return NoLoan
+    }
+    let lent = match anchor {
+        AnchorStatic => true,
+        AnchorLocal(root) => arms_may_lend(m, c, l, root, arms) && !arms_change(m, c, l, root, arms),
+        AnchorUnknown => false,
+    }
+    if lent {
+        Lent
+    } else if arms_have_guard(m, arms) {
+        NoLoan
+    } else {
+        ReadOnEntry
+    }
+}
+
+// Whether a guard changes `root`, or an arm does that lends a payload the source copies.
+fn arms_change(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    root: u64,
+    arms: source.syntax.Range,
+) -> bool {
+    for i in check.low(arms) .. check.high(arms) {
+        let a = m.arms[i]
+        if let Some(g) = a.guard && expr_may_modify_local(m, c, g, root) {
+            return true
+        }
+        let lends = if binds_payload_whole(m, a.pattern) {
+            pattern_lends_copy(m, c, l, a.pattern)
+        } else {
+            pattern_lends_wide_imm(m, c, l, a.pattern)
+        }
+        if lends && expr_may_modify_local(m, c, a.body, root) {
+            return true
+        }
+    }
+    false
+}
+
+// Only a name for the whole payload stays recorded as a view; deeper names may be lent on.
+fn binds_payload_whole(m: source.syntax.Module, p: source.syntax.PatId) -> bool {
+    if let source.syntax.Ctor(fields: fs, ..) = source.syntax.pattern_of(m, p) && fs.len == 1 {
+        match source.syntax.pattern_of(m, m.pat_fields[check.low(fs)].pattern) {
+            source.syntax.Bind(..) => true,
+            _ => false,
+        }
+    } else {
+        false
     }
 }
 
@@ -1219,6 +1495,25 @@ fn bind_view_ptr_local(
     Ok(false)
 }
 
+// A one-word name for a handle in outliving storage still leads there.
+fn keep_outliving(m: source.syntax.Module, c: check.Checked, mut l: Lower, s: u64) {
+    let Let(name: n, mutable: false, value: v, ..) = m.stmts[s] else {
+        return
+    }
+    if !l.view_ptr || l.cur == None || check.spelled(m, n, "_") {
+        return
+    }
+    let local: u64 = int.widen(c.binds[s])
+    let t = c.local_ty[local]
+    if words(m, c, t) == 1
+        && type_at(c, v) == t
+        && !l.program.captured[local]
+        && can_lower_outliving_val(m, c, l, v) {
+        let row = bind_local(mut l, local)
+        l.locals[row].outliving = true
+    }
+}
+
 fn can_lower_view_ptr(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1342,7 +1637,9 @@ fn can_lower_outliving_val(
                 || types.inline_parts(c.tys, bt) != None)
                 && can_lower_outliving_val(m, c, l, b)
         }
-        Call(..) if c.kind[at] == check.FUNCTION => can_lower_view_ptr(m, c, l, e),
+        Call(..) if c.kind[at] == check.FUNCTION && option_view(m, c, type_at(c, e)) == None => {
+            can_lower_view_ptr(m, c, l, e)
+        }
         _ => false,
     }
 }
