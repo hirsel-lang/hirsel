@@ -1,0 +1,182 @@
+type Job = std.request.Request[Sender[u64], u64]
+
+fn closed(take _inbox: Receiver[Job]) {}
+
+@test
+fn rejected_payload_and_queue_cleanup(clock: Clock) waits {
+    let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(1)
+    let (first, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let deadline = At(clock, 0)
+    let Ok(Unknown(TimedOut)) = std.request.try_ask_until(to, take first, deadline) else {
+        fail("admitted before work started")
+    }
+    let (other, back): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let Error(Full(take returned)) = std.request.try_ask_until(to, take other, deadline) else {
+        fail("full")
+    }
+    assert(channel.depth(inbox) == 1)
+    closed(take inbox)
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("queued sender leaked")
+    }
+    let Error(Closed(take again)) = std.request.try_ask_until(to, take returned, deadline) else {
+        fail("closed")
+    }
+    let Error(Closed(take saved)) = std.request.ask(to, take again) else {
+        fail("stopped")
+    }
+    result.unwrap(channel.try_send(saved, 91))
+    assert(result.unwrap(channel.try_receive(back)) == 91)
+}
+
+fn ask(take to: Sender[Job], take arg: Sender[u64]) -> std.request.Response[u64] waits {
+    result.unwrap(std.request.ask(to, take arg))
+}
+
+@test
+fn cancel_after_admission(tasks: Tasks) waits {
+    let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let waiter = task.spawn(tasks, bytes 65536, take to, take arg, ask)
+    let std.request.Request(
+        payload: take payload,
+        reply: take reply,
+    ) = result.unwrap(channel.receive(inbox))
+    let Error(Cancelled(_)) = std.task.cancel_join(take waiter) else {
+        fail("cancel")
+    }
+    result.unwrap(channel.try_send(payload, 41))
+    let Error(Closed(73)) = std.request.answer(take reply, 73) else {
+        fail("late")
+    }
+    assert(result.unwrap(channel.try_receive(observe)) == 41)
+    let Error(Closed) = channel.try_receive(inbox) else {
+        fail("second request")
+    }
+}
+
+fn abandon(take _job: Job) {}
+
+@test
+fn lost_answer_does_not_retry(tasks: Tasks) waits {
+    let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let waiter = task.spawn(tasks, bytes 65536, take to, take arg, ask)
+    abandon(result.unwrap(channel.receive(inbox)))
+    let Ok(Unknown(Dropped)) = task.join(take waiter) else {
+        fail("unknown")
+    }
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("payload retained")
+    }
+    let Error(Closed) = channel.try_receive(inbox) else {
+        fail("retried")
+    }
+}
+
+type Payment = std.request.Request[Bytes, Result[u64, u64]]
+
+type Inbox: send = Charge(Payment) | Stop
+
+fn charge(take p: Payment) -> Inbox {
+    Charge(take p)
+}
+
+fn payment(take m: Inbox) -> Payment {
+    let Charge(take p) = take m else {
+        fail("expected charge")
+    }
+    take p
+}
+
+fn decline(take inbox: Receiver[Inbox]) waits {
+    let std.request.Request(
+        payload: take key,
+        reply: take reply,
+    ) = payment(result.unwrap(channel.receive(inbox)))
+    assert(key == b"invoice")
+    result.unwrap(std.request.answer(take reply, Error(17)))
+}
+
+@test
+fn fresh_attempt_preserves_domain_error(tasks: Tasks) waits {
+    let (to, inbox): (Sender[Inbox], Receiver[Inbox]) = channel.new(1)
+    let worker = task.spawn(tasks, bytes 65536, take inbox, decline)
+    let Ok(Answered(Error(17))) = std.request.ask_variant(to, b"invoice", charge, payment) else {
+        fail("provider refused")
+    }
+    result.unwrap(task.join(take worker))
+    let Error(Closed(take key)) = std.request.ask_variant(to, b"other", charge, payment) else {
+        fail("closed")
+    }
+    assert(key == b"other")
+}
+
+@test
+fn admission_budget(clock: Clock) waits {
+    let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let short = bound steps 1 {
+        std.request.try_ask_until(to, take arg, At(clock, 0))
+    }
+    let Error(OutOfTime(..)) = take short else {
+        fail("unmetered")
+    }
+    assert(channel.depth(inbox) == 0)
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("abandoned payload")
+    }
+}
+
+fn next(take to: Sender[Payment]) -> std.request.Response[Result[u64, u64]] waits {
+    result.unwrap(std.request.ask(to, b"next"))
+}
+
+@test
+fn expired_before_start(tasks: Tasks, clock: Clock) waits {
+    let (to, inbox): (Sender[Payment], Receiver[Payment]) = channel.new(1)
+    let Ok(Unknown(TimedOut)) = std.request.try_ask_until(to, b"first", At(clock, 0)) else {
+        fail("reply deadline prevented admission")
+    }
+    let waiter = task.spawn(tasks, bytes 65536, take to, next)
+    let std.request.Request(
+        payload: take first,
+        reply: take late,
+    ) = result.unwrap(channel.receive(inbox))
+    let std.request.Request(
+        payload: take second,
+        reply: take current,
+    ) = result.unwrap(channel.receive(inbox))
+    assert(first == b"first" && second == b"next")
+    let Error(Closed(Ok(13))) = std.request.answer(take late, Ok(13)) else {
+        fail("late")
+    }
+    result.unwrap(std.request.answer(take current, Ok(27)))
+    let Ok(Answered(Ok(27))) = task.join(take waiter) else {
+        fail("stale answer")
+    }
+}
+
+fn no_room(take to: Sender[Job], take arg: Sender[u64]) waits {
+    let _ = bound bytes 0 {
+        std.request.ask(to, take arg)
+    }
+}
+
+@test
+fn setup_refusal_releases_payload(tasks: Tasks) waits {
+    let (to, inbox): (Sender[Job], Receiver[Job]) = channel.new(1)
+    let (arg, observe): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let waiter = task.spawn(tasks, bytes 65536, take to, take arg, no_room)
+    let Error(Failed(causes)) = task.join(take waiter) else {
+        fail("expected capacity")
+    }
+    assert(
+        std.task.causes_text(causes)
+            == "Capacity: requested \(option.unwrap(charge.channel(8, 1))), available 0",
+    )
+    assert(channel.depth(inbox) == 0)
+    let Error(Closed) = channel.try_receive(observe) else {
+        fail("setup leaked")
+    }
+}

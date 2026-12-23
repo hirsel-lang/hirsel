@@ -32,6 +32,8 @@ pub type PinRead: shareable + cross {
     read: StaticFn[fn(store.Reader, store.Snapshot, Bytes) -> Result[Bytes, String] waits],
 }
 
+/// Stopping means the command could not start. OutcomeUnknown means the
+/// inbox accepted it but no answer arrived. Check durable state before retrying.
 pub type Refused: send =
     Unknown
     | Exists
@@ -44,6 +46,7 @@ pub type Refused: send =
     | NotCurrent
     | Failed(String)
     | Stopping
+    | OutcomeUnknown
     | Configuration
     | PinAbsent(String)
     | PinMismatch(u64, u64)
@@ -148,7 +151,7 @@ fn place_sizing(backing: PlaceBacking, streamed: bool, input: store.Opening) -> 
     PlaceSizing(sizes, need: need)
 }
 
-type AccessReply = Sender[Result[Option[Lease], Refused]]
+type AccessReply = std.request.Reply[Result[Option[Lease], Refused]]
 
 pub type ColdCheck: send {
     caller: store.Caller,
@@ -160,11 +163,11 @@ pub type ColdRead: send {
     read: StaticFn[fn(store.ReadOnly, Bytes) -> Result[Bytes, String] waits]
 }
 
-type ReadReply = Sender[Result[Bytes, Refused]]
+type ReadReply = std.request.Reply[Result[Bytes, Refused]]
 
 type PinReply: send =
-    SetPinReply(Sender[Result[PinProof, Refused]])
-    | UnpinReply(Sender[Result[(), Refused]])
+    SetPinReply(std.request.Reply[Result[PinProof, Refused]])
+    | UnpinReply(std.request.Reply[Result[(), Refused]])
     | ProjectPinReply(ReadReply)
 
 type InflightPin: send {
@@ -174,29 +177,64 @@ type InflightPin: send {
     reply: PinReply,
 }
 
-type Downs = Sender[Result[u64, Refused]]
+type Downs = std.request.Reply[Result[u64, Refused]]
+
+type CreateRequest = std.request.Request[(Bytes, Seed), Result[u64, Refused]]
+
+type DeleteRequest = std.request.Request[u64, Result[(), Refused]]
+
+type ListingRequest = std.request.Request[(), List[u64]]
+
+type RouteRequest = std.request.Request[u64, Result[Option[Lease], Refused]]
+
+type AccessRequest = std.request.Request[(u64, ColdCheck, bool), Result[Option[Lease], Refused]]
+
+type PeekRequest = std.request.Request[u64, Result[Lease, Refused]]
+
+type UnloadRequest = std.request.Request[u64, Result[Unloaded, Refused]]
+
+type MarkedRequest = std.request.Request[u64, Marks]
+
+type WatchMarksRequest = std.request.Request[(u64, Sender[()]), u64]
+
+type AwaitDownRequest = std.request.Request[(u64, u64), Result[u64, Refused]]
+
+type ReadRequest = std.request.Request[(u64, ColdRead), Result[Bytes, Refused]]
+
+type SetPinRequest = std.request.Request[(u64, String), Result[PinProof, Refused]]
+
+type UnpinRequest = std.request.Request[(u64, String), Result[(), Refused]]
+
+type ProjectPinRequest = std.request.Request[
+    (u64, String, Option[u64], u64, PinRead),
+    Result[Bytes, Refused],
+]
+
+type HaltRequest = std.request.Request[(), List[Unloaded]]
 
 type In: send =
     HostTick
     | Shard(runner.PlaceEvent)
-    | Create(Bytes, Seed, Sender[Result[u64, Refused]])
-    | Delete(u64, Sender[Result[(), Refused]])
-    | Listing(Sender[List[u64]])
-    | Route(u64, AccessReply)
-    | Access(u64, ColdCheck, bool, AccessReply)
-    | Peek(u64, Sender[Result[Lease, Refused]])
-    | Unload(u64, Sender[Result[Unloaded, Refused]])
+    | Create(CreateRequest)
+    | Delete(DeleteRequest)
+    | Listing(ListingRequest)
+    | Route(RouteRequest)
+    | Access(AccessRequest)
+    | Peek(PeekRequest)
+    | Unload(UnloadRequest)
     | Nudge(u64)
     | ShardEnded
-    | Marked(u64, Sender[Marks])
-    | WatchMarks(u64, Sender[()], Sender[u64])
+    | Marked(MarkedRequest)
+    | WatchMarks(WatchMarksRequest)
     | UnwatchMarks(u64, u64)
-    | AwaitDown(u64, u64, Downs)
-    | Read(u64, ColdRead, ReadReply)
-    | SetPin(u64, String, Sender[Result[PinProof, Refused]])
-    | Unpin(u64, String, Sender[Result[(), Refused]])
-    | ProjectPin(u64, String, Option[u64], u64, PinRead, ReadReply)
-    | Halt(Sender[List[Unloaded]])
+    | AwaitDown(AwaitDownRequest)
+    | Read(ReadRequest)
+    | SetPin(SetPinRequest)
+    | Unpin(UnpinRequest)
+    | ProjectPin(
+        std.request.Request[(u64, String, Option[u64], u64, PinRead), Result[Bytes, Refused]],
+    )
+    | Halt(HaltRequest)
     | Janitor
 
 type Kid {
@@ -257,8 +295,8 @@ type Actor {
     serving: Map[String, launcher.Child],
     routes: List[(String, AccessReply)],
     refused: List[(String, Refused)],
-    unloads: List[(String, Sender[Result[Unloaded, Refused]])],
-    removes: List[(String, Sender[Result[(), Refused]])],
+    unloads: List[(String, std.request.Reply[Result[Unloaded, Refused]])],
+    removes: List[(String, std.request.Reply[Result[(), Refused]])],
     reads: List[(String, ColdRead, ReadReply)],
     next_pin_req: u64,
     pin_ops: List[InflightPin],
@@ -611,6 +649,7 @@ fn refused_text(why: Refused) -> String {
         NotCurrent => string.from("NotCurrent"),
         Failed(e) => string.from(e),
         Stopping => string.from("Stopping"),
+        OutcomeUnknown => string.from("OutcomeUnknown"),
         Configuration => string.from("Configuration"),
         PinAbsent(name) => string.from(name),
         PinMismatch(_, _) => string.from("PinMismatch"),
@@ -714,14 +753,6 @@ fn drop_place(mut a: Actor, place: u64, incarnation: u64, mut events: List[launc
     }
 }
 
-fn reply_once[T: send](to: Sender[T], take value: T) {
-    match channel.try_send(to, take value) {
-        Ok(()) => (),
-        Error(Closed(_)) => (),
-        Error(Full(_)) => assert(false),
-    }
-}
-
 fn closed(mut a: Actor, take g: launcher.Group) {
     let remove_selection = match map.get(a.serving, g.name) {
         Some(held) => launcher.same_group(held.group, g),
@@ -730,10 +761,10 @@ fn closed(mut a: Actor, take g: launcher.Group) {
     if remove_selection {
         let _ = map.remove(mut a.serving, g.name)
     }
-    let mut kept: List[(String, Sender[Result[(), Refused]])] = list.new()
+    let mut kept: List[(String, std.request.Reply[Result[(), Refused]])] = list.new()
     while let Some((name, take reply)) = list.pop(mut a.removes) {
         if name == g.name {
-            reply_once(reply, Ok(()))
+            let _ = std.request.answer(take reply, Ok(()))
         } else {
             list.push(mut kept, (take name, take reply))
         }
@@ -979,7 +1010,9 @@ fn answer_routes(mut a: Actor) waits {
             },
         }
         match take answer {
-            Some(take answered) => reply_once(reply, take answered),
+            Some(take answered) => {
+                let _ = std.request.answer(take reply, take answered)
+            },
             None => list.push(mut kept, (take name, take reply)),
         }
     }
@@ -990,7 +1023,7 @@ fn refuse_routes(mut a: Actor, name: String, why: Refused) {
     let mut kept: List[(String, AccessReply)] = list.new()
     while let Some((take at, take reply)) = list.pop(mut a.routes) {
         if at == name {
-            reply_once(reply, Error(clone(why)))
+            let _ = std.request.answer(take reply, Error(clone(why)))
         } else {
             list.push(mut kept, (take at, take reply))
         }
@@ -1156,10 +1189,10 @@ fn on_down(mut a: Actor, i: u64, take ended: Result[runner.Ended, runner.StartEr
 }
 
 fn answer_unloads(mut a: Actor, name: String, answer: Result[Unloaded, Refused]) {
-    let mut waiting: List[(String, Sender[Result[Unloaded, Refused]])] = list.new()
+    let mut waiting: List[(String, std.request.Reply[Result[Unloaded, Refused]])] = list.new()
     while let Some((take at, take reply)) = list.pop(mut a.unloads) {
         if at == name {
-            reply_once(reply, clone(answer))
+            let _ = std.request.answer(take reply, clone(answer))
         } else {
             list.push(mut waiting, (take at, take reply))
         }
@@ -1508,7 +1541,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
     apply(mut a, take hello)
     dispatch_start(mut a)
     let _ = channel.send(ready, Ok(()))
-    let mut halted: Option[Sender[List[Unloaded]]] = None
+    let mut halted: Option[std.request.Reply[List[Unloaded]]] = None
     let mut janitor: Option[Task[()]] = match janitor_ms {
         Some(ms) => Some(janitor_alarm(tasks, clock, ms, me)),
         None => None,
@@ -1521,81 +1554,102 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
                 apply(mut a, take reqs)
             },
             Shard(take event) => on_shard(mut a, take event),
-            Create(take key, take seeding, take reply) => {
+            Create(std.request.Request(payload: (take key, take seeding), reply: take reply)) => {
                 let answer: Result[u64, Refused] = if a.halting {
                     Error(Stopping)
                 } else {
                     on_create(mut a, take key, take seeding)
                 }
-                reply_once(reply, take answer)
+                let _ = std.request.answer(take reply, take answer)
             },
-            Delete(id, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Delete(std.request.Request(payload: id, reply: take reply)) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_delete(mut a, id, take reply)
             },
-            Listing(take reply) => reply_once(reply, on_listing(a)),
-            Route(id, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Listing(std.request.Request(payload: (), reply: take reply)) => {
+                let _ = std.request.answer(take reply, on_listing(a))
+            },
+            Route(std.request.Request(payload: id, reply: take reply)) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_route(mut a, id, take reply)
             },
-            Access(id, take check, wake, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Access(
+                std.request.Request(payload: (id, take check, wake), reply: take reply),
+            ) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_access(mut a, id, check, wake, take reply)
             },
-            Peek(id, take reply) => reply_once(
-                reply,
-                if a.halting {
-                    Error(Stopping)
-                } else {
-                    on_peek(a, id)
-                },
-            ),
-            Unload(id, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Peek(std.request.Request(payload: id, reply: take reply)) => {
+                let _ = std.request.answer(
+                    take reply,
+                    if a.halting {
+                        Error(Stopping)
+                    } else {
+                        on_peek(a, id)
+                    },
+                )
+            },
+            Unload(std.request.Request(payload: id, reply: take reply)) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_unload(mut a, id, take reply)
             },
             Nudge(id) => on_nudge(mut a, id),
             ShardEnded => (),
-            Marked(id, take reply) => reply_once(reply, marks_of(a, id)),
-            WatchMarks(id, take notify, take reply) => on_watch(mut a, id, take notify, reply),
+            Marked(std.request.Request(payload: id, reply: take reply)) => {
+                let _ = std.request.answer(take reply, marks_of(a, id))
+            },
+            WatchMarks(
+                std.request.Request(payload: (id, take notify), reply: take reply),
+            ) => on_watch(mut a, id, take notify, take reply),
             UnwatchMarks(id, token) => on_unwatch(mut a, id, token),
-            Read(id, take r, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Read(std.request.Request(payload: (id, take r), reply: take reply)) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_read(mut a, id, take r, take reply)
             },
-            SetPin(id, take name, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            SetPin(
+                std.request.Request(payload: (id, take name), reply: take reply),
+            ) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_set_pin(mut a, id, take name, take reply)
             },
-            Unpin(id, take name, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            Unpin(
+                std.request.Request(payload: (id, take name), reply: take reply),
+            ) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_unpin(mut a, id, take name, take reply)
             },
-            ProjectPin(id, take name, expected, budget, take r, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            ProjectPin(
+                std.request.Request(
+                    payload: (id, take name, expected, budget, take r),
+                    reply: take reply,
+                ),
+            ) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_project_pin(mut a, id, take name, expected, budget, take r, take reply)
             },
-            AwaitDown(id, after, take reply) => if a.halting {
-                reply_once(reply, Error(Stopping))
+            AwaitDown(
+                std.request.Request(payload: (id, after), reply: take reply),
+            ) => if a.halting {
+                let _ = std.request.answer(take reply, Error(Stopping))
             } else {
                 on_await(mut a, id, after, take reply)
             },
-            Halt(take reply) => {
+            Halt(std.request.Request(payload: (), reply: take reply)) => {
                 a.halting = true
                 halted = Some(take reply)
                 for i in 0 .. list.len(a.kids) {
                     stop_kid(mut a.kids[i])
                 }
                 while let Some((_, take r)) = list.pop(mut a.routes) {
-                    reply_once(r, Error(Stopping))
+                    let _ = std.request.answer(take r, Error(Stopping))
                 }
             },
             Janitor => {
@@ -1616,13 +1670,13 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
     }
     let _ = take janitor
     while let Some((_, take r)) = list.pop(mut a.unloads) {
-        reply_once(r, Error(Stopping))
+        let _ = std.request.answer(take r, Error(Stopping))
     }
     while let Some((_, take r)) = list.pop(mut a.removes) {
-        reply_once(r, Error(Stopping))
+        let _ = std.request.answer(take r, Error(Stopping))
     }
     while let Some((_, _, take r)) = list.pop(mut a.reads) {
-        reply_once(r, Error(Stopping))
+        let _ = std.request.answer(take r, Error(Stopping))
     }
     while let Some(take op) = list.pop(mut a.pin_ops) {
         let InflightPin(shard: shard, charge: charge, reply: take pin_reply, ..) = take op
@@ -1640,7 +1694,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
     ) = take a
     for take (_, waiting) in take waiters {
         for take (_, r) in take waiting {
-            reply_once(r, Error(Stopping))
+            let _ = std.request.answer(take r, Error(Stopping))
         }
     }
     platform.local_stop(take ended_timers)
@@ -1656,7 +1710,7 @@ fn run_local[T: cross](take begin: Begin[T]) -> () waits {
     let _ = take inbox
     let _ = task.join(take forwarding_places)
     let _ = task.join(take forwarding)
-    if let Some(reply) = take halted {
-        let _ = channel.send(reply, take unloaded)
+    if let Some(take reply) = take halted {
+        let _ = std.request.answer(take reply, take unloaded)
     }
 }
