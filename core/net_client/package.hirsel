@@ -173,14 +173,12 @@ pub fn archive_redirect(
 pub type Credential: send =
     Anonymous
     | WorkspaceBearer(String, Secret[Bytes])
-    | WorkspaceBasic(String, Secret[Bytes])
     | Workspace(git_custody.Custody)
 
 type Operation: send =
     Discover
     | ListRefs(git.wire.Capabilities, List[String])
     | Upload(git.wire.Capabilities, String)
-    | History(git.wire.Capabilities, List[String])
 
 pub type Outcome: send = Answer(git.wire.Reply) | Moved(Follow)
 
@@ -248,7 +246,6 @@ fn authorize_git(
         Anonymous => None,
         Workspace(custody) => Some(git_custody.transport(custody)),
         WorkspaceBearer(bound, key) => Some(Bearer(clone(bound), secret.share(key))),
-        WorkspaceBasic(bound, key) => Some(Basic(clone(bound), secret.share(key))),
     }
     if let Some(take value) = take field_value {
         let (take bound, take key, take prefix) = match take value {
@@ -279,10 +276,6 @@ fn git_request(
             caps,
             prefixes,
         ) => (git.wire.listing(caps, prefixes), git.wire.ListRefs(caps.format)),
-        History(
-            caps,
-            wants,
-        ) => (git.wire.upload(caps, wants, false) ?=> Protocol, git.wire.Upload(caps.format, "")),
         Upload(
             caps,
             rev,
@@ -465,154 +458,4 @@ fn git_follow(
         connect_ns,
         silence_ns,
     )
-}
-
-pub opaque type Remote {
-    pool: client.Session,
-    auth: Credential,
-    clock: Clock,
-    limit: git.wire.Budget,
-}
-
-pub fn remote(
-    network: Net,
-    clock: Clock,
-    tasks: Tasks,
-    take trust: Trust,
-    url: String,
-    take auth: Credential,
-) -> Result[Remote, String] {
-    let _ = binding(url) ?=> |_| "expected an HTTPS Git repository URL"
-    match auth {
-        Anonymous => (),
-        WorkspaceBearer(scope, _) | WorkspaceBasic(scope, _) => {
-            if scope != url {
-                return Error("credential does not belong to this Git repository")
-            }
-        },
-        Workspace(_) => return Error("expected a Git transport credential"),
-    }
-    let pool = client.open(network, clock, tasks, take trust, Git(clone(url)), 1)
-        ?=> |_| "cannot open Git HTTPS client"
-    Ok(Remote(pool: take pool, auth: take auth, clock, limit: git.wire.budget("Git transfer")))
-}
-
-fn http_git(
-    remote: Remote,
-    req: std.http_client.Fetch,
-    content: String,
-) -> Result[client.Response, String] waits {
-    task.check_cancel()
-    let deadline = clock.deadline_after_ms(host.mono_ns(remote.clock), 120000)
-    let reply = client.issue(
-        remote.pool,
-        req,
-        0,
-        deadline,
-        client.DEFAULT_CONNECT_NS,
-        client.DEFAULT_SILENCE_NS,
-    )
-        ?=> |_| "Git HTTPS request failed"
-    {
-        let h = client.head(reply)
-        let status = std.http_client.status(h)
-        if status == 401 || status == 403 {
-            return Error("Git authentication failed")
-        }
-        if status != 200 {
-            return Error("Git server returned HTTP \(status)")
-        }
-        let mut matched = false
-        for i in 0u64 .. std.http_client.field_count(h) {
-            let (key, value) = option.unwrap(std.http_client.field_at(h, i))
-            if std.http1.equal_ascii(key, b"content-encoding") {
-                return Error("unsupported Git content encoding")
-            }
-            if std.http1.equal_ascii(key, b"content-type") {
-                if matched || !std.http1.equal_ascii(value, string.as_bytes(content)) {
-                    return Error("unexpected Git content type")
-                }
-                matched = true
-            }
-        }
-        if !matched {
-            return Error("missing Git content type")
-        }
-    }
-    Ok(take reply)
-}
-
-fn full_exchange(
-    mut remote: Remote,
-    op: Operation,
-    take store: Option[HostFile],
-) -> Result[git.wire.Reply, String] waits {
-    let Git(url) = client.authority(remote.pool) else {
-        return Error("expected a Git endpoint")
-    }
-    let (req, request) = git_request(url, remote.auth, op) ?=> |_| "invalid Git request"
-    let content = match op {
-        Discover => "application/x-git-upload-pack-advertisement",
-        _ => "application/x-git-upload-pack-result",
-    }
-    let mut reply = http_git(remote, req, content)?
-    let mut parser = git.wire.response(request, false, take store)
-    let mut buf: Bytes = list.with_capacity(65536)
-    let mut done = false
-    loop {
-        list.clear(mut buf)
-        let size = client.read(mut reply, mut buf) ?=> |_| "incomplete Git HTTPS response"
-        if size == 0 {
-            break
-        }
-        if done {
-            return Error("trailing Git response data")
-        }
-        done = match git.wire.consume(mut parser, mut remote.limit, buf) {
-            Ok(complete) => complete,
-            Error(take why) => {
-                if git.wire.plain(parser) {
-                    return Error("cannot receive the Git pack: \(why)")
-                }
-                return Error("invalid Git response")
-            },
-        }
-    }
-    let plain = git.wire.plain(parser)
-    match git.wire.finish(take parser) {
-        Ok(take reply) => Ok(take reply),
-        Error(take why) => if plain {
-            Error("cannot receive the Git pack: \(why)")
-        } else {
-            Error("invalid or incomplete Git response")
-        },
-    }
-}
-
-pub fn advertised(
-    mut remote: Remote,
-) -> Result[(git.wire.Capabilities, List[git.wire.Reference]), String] waits {
-    let Advertised(caps) = full_exchange(mut remote, Discover, None)? else {
-        return Error("missing Git advertisement")
-    }
-    let names: List[String] = ["HEAD", "refs/heads/", "refs/tags/"]
-    let Listed(take rows) = full_exchange(mut remote, ListRefs(caps, take names), None)? else {
-        return Error("missing Git refs")
-    }
-    Ok((caps, take rows))
-}
-
-/// Fetches the full history of some commits. The pack stays in `store`, an empty file.
-pub fn history(
-    mut remote: Remote,
-    caps: git.wire.Capabilities,
-    wants: List[String],
-    take store: HostFile,
-) -> Result[git.wire.Pack, String] waits {
-    git.wire.begin_fetch(mut remote.limit)?
-    let op: Operation = History(caps, clone(wants))
-    let Received(take pack) = full_exchange(mut remote, op, Some(take store))? else {
-        return Error("missing Git pack")
-    }
-    Ok(take pack)
 }
