@@ -446,33 +446,190 @@ fn darwin_object_carries_the_host_command_policy() -> Result[(), ()] {
     Ok(())
 }
 
-// A routine returns its cause in x1, zero for success. Only the excepted ones can fail.
+// Where the direct jumps of `code` land. A jump out of the routine or through a register is a
+// fault, because its return would go unread.
+fn jump_targets(code: Bytes, arm: bool) -> Result[List[u64], String] {
+    let mut out: List[u64] = []
+    let mut far: List[(u64, i64)] = []
+    if arm {
+        for i in 0u64 .. list.len(code) / 4 {
+            let word = darwin_u32(code, 4 * i)
+            let here = int.narrow::[u64, i64](4 * i)
+            let (field, bits) = if word & 0xfc000000 == 0x14000000 {
+                (word & 0x3ffffff, 26u32)
+            } else if word & 0xff000010 == 0x54000000 || word & 0x7e000000 == 0x34000000 {
+                ((word >> 5) & 0x7ffff, 19)
+            } else if word & 0x7e000000 == 0x36000000 {
+                ((word >> 5) & 0x3fff, 14)
+            } else if word & 0xfffffc1f == 0xd61f0000 {
+                return Error("jumps through a register at \(4 * i)")
+            } else {
+                continue
+            }
+            let mut words: i64 = int.widen(field)
+            if (field >> (bits - 1)) & 1 == 1 {
+                words -= int.widen(1u32 << bits)
+            }
+            list.push(mut far, (4 * i, here + 4 * words))
+        }
+    } else {
+        for i in direct_check.decode(code) ?=> |_| "does not decode" {
+            if code[i.at] == 0xff && (code[i.at + 1] >> 3) & 7 == 4 {
+                return Error("jumps through a register at \(i.at)")
+            }
+            if let Some(by) = i.rel && i.opcode != 0xe8 {
+                let end = int.narrow::[u64, i64](i.at + i.len)
+                list.push(mut far, (i.at, end + by))
+            }
+        }
+    }
+    for (at, to) in far {
+        if to < 0 || to >= int.narrow(list.len(code)) {
+            return Error("leaves at \(at)")
+        }
+        list.push(mut out, int.narrow(to))
+    }
+    Ok(out)
+}
+
+// The first return of `code` that may carry a cause. Between the zeroing of the failure register
+// and the return only the frame may be restored, and no jump may land there. A call inside the
+// routine zeroes it too, because every return of `code` is held to the same rule.
+fn cause_fault(code: Bytes, arm: bool, targets: List[u64]) -> Option[String] {
+    let mut returns: List[(u64, Option[u64])] = []
+    let mut zeroed: Option[u64] = None
+    if arm {
+        for i in 0u64 .. list.len(code) / 4 {
+            let word = darwin_u32(code, 4 * i)
+            if word == 0xd65f03c0 {
+                list.push(mut returns, (4 * i, zeroed))
+            }
+            let restores = word & 0xfc400000 == 0xa8400000 && word & 31 != 1 && (word >> 10) & 31 != 1
+            if word == 0xd2800001 || word == 0xaa1f03e1 || word & 0xfc000000 == 0x94000000 && word != 0x94000000 {
+                zeroed = Some(4 * i + 4)
+            } else if !restores {
+                zeroed = None
+            }
+        }
+    } else {
+        let Ok(insns) = direct_check.decode(code) else { return Some("does not decode") }
+        for i in insns {
+            if code[i.at] == 0xc3 {
+                list.push(mut returns, (i.at, zeroed))
+            }
+            if i.len == 2 && code[i.at] == 0x31 && code[i.at + 1] == 0xd2 {
+                zeroed = Some(i.at + 2)
+            } else if code[i.at] != 0xc9 {
+                zeroed = None
+            }
+        }
+    }
+    if list.is_empty(returns) {
+        return Some("never returns")
+    }
+    for (at, from) in returns {
+        let Some(start) = from else { return Some("may return a cause at \(at)") }
+        for to in targets {
+            if to >= start && to <= at {
+                return Some("a jump may return a cause at \(at)")
+            }
+        }
+    }
+    None
+}
+
+// Compiled code leaves the failure register (rdx, x1) untested after a clean operation, so a
+// failure returned by the operation would be lost. This reads the code each kind of program links.
 @test
-fn arm_cpu_routines_that_cannot_fail_return_no_cause() -> Result[(), ()] {
-    for name in direct.runtime_names() {
-        if !native.is_arm_pure_cpu(name) || name == "list_at" || name == "narrow" || name == "ct_eq_fixed" {
-            continue
-        }
-        for target in [member.Aarch64Linux, member.Aarch64Darwin] {
-            let darwin = target == member.Aarch64Darwin
-            let own = if darwin { native.arm_darwin(name) } else { None }
-            let (code, literal) = match own {
-                Some((take code, literal, _)) => (take code, literal),
-                None => option.unwrap(native.arm_pure(name, target, false)),
-            }
-            let mut returns = 0u64
-            let mut at = 4u64
-            while at + 4 <= list.len(code) - literal {
-                if darwin_u32(code, at) == 0xd65f03c0 {
-                    if darwin_u32(code, at - 4) != 0xd2800001 {
-                        fail("\(name) returns a cause at \(at), darwin \(darwin)")
+fn clean_operations_return_no_cause() -> Result[(), String] {
+    let mut faults: List[String] = []
+    let names = direct.runtime_names()
+    for (target, system) in [
+        (member.X86_64Linux, "x86-64"), (member.Aarch64Linux, "arm64 Linux"), (member.Aarch64Darwin, "macOS"),
+    ] {
+        let arm = target != member.X86_64Linux
+        for (tasks, closed) in [(false, false), (true, false), (false, true)] {
+            for i in 0u64 .. list.len(names) {
+                let clean = names[i]
+                if !list.contains(direct.clean_names(), clean) { continue }
+                let id = direct.FIRST_RUNTIME + int.narrow::[u64, u32](i)
+                let caller = inc_dummy_x86(member.Function(0), b"\xe8\x00\x00\x00\x00\xc3", [
+                    member.Reference(
+                        kind: member.CallRel32, section: 0, insn: 0, field: 1, width: 4,
+                        addend: -4, pc: member.FieldStart, target: member.Runtime(id),
+                    ),
+                ])
+                let mut linked: List[member.Member] = [caller]
+                linked[0].header.target = target
+                let mut code: Bytes = []
+                if arm && closed {
+                    let Some((take own, literal)) = native.arm_pure(clean, target, true) else { continue }
+                    code = own
+                    list.truncate(mut code, list.len(code) - literal)
+                } else {
+                    match target {
+                        X86_64Linux => native.routines_for(mut linked, tasks, closed)?,
+                        Aarch64Linux => native.arm_routines(mut linked, false, tasks)?,
+                        Aarch64Darwin => native.arm_darwin_routines(mut linked, false, tasks)?,
                     }
-                    returns += 1
+                    for m in linked {
+                        if m.header.origin == member.Runtime(id) {
+                            code = clone(m.bytes)
+                            list.truncate(mut code, m.sections[0].len)
+                        }
+                    }
                 }
-                at += 4
+                let fault = match jump_targets(code, arm) {
+                    Ok(targets) => cause_fault(code, arm, targets),
+                    Error(e) => Some(e),
+                }
+                if let Some(e) = fault {
+                    list.push(mut faults, "\(clean), \(system), tasks \(tasks) closed \(closed): \(e)")
+                }
             }
-            assert(returns > 0)
         }
+    }
+    // A closed component frees through its own code, where `failed` abandons the whole session.
+    for arm in [false, true] {
+        let mut a = native.ComponentText(code: [], labels: map.new(), patches: [], imports: [])
+        if arm {
+            native.arm_component_heap(mut a)
+        } else {
+            native.component_heap(mut a)
+        }
+        let start = option.unwrap(map.get(a.labels, "free_list"))
+        let end = option.unwrap(map.get(a.labels, "reserve"))
+        let mut targets: List[u64] = []
+        for (at, name) in a.patches {
+            if at >= start && at < end && name != "failed" {
+                let to = option.unwrap(map.get(a.labels, name))
+                assert(to >= start && to < end)
+                list.push(mut targets, to - start)
+            }
+        }
+        let mut code: Bytes = []
+        for at in start .. end { list.push(mut code, a.code[at]) }
+        // The decoder does not read a component's own code. Any byte of it may be a return.
+        let fault = if arm {
+            cause_fault(code, arm, targets)
+        } else {
+            let mut found: Option[String] = None
+            for at in 0u64 .. list.len(code) {
+                if code[at] == 0xc3
+                    && (code[at - 2] != 0x31 || code[at - 1] != 0xd2 || list.contains(targets, at)) {
+                    found = Some("may return a cause at \(at)")
+                }
+            }
+            found
+        }
+        if let Some(e) = fault {
+            list.push(mut faults, "component arm \(arm): \(e)")
+        }
+    }
+    if !list.is_empty(faults) {
+        let mut all = string.new()
+        string.join(mut all, faults, "\n")
+        fail(all)
     }
     Ok(())
 }
