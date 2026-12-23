@@ -74,5 +74,11 @@ plus `disk_bytes`, the size of the process's own cache. For `lsp`, `launcher.jso
 same for the `hirsel` process that started the server. The charge is read from the process's
 memory, so the driver has to be the one that starts it.
 
+The server can also report its own memory. Start `hirsel-lsp` itself with `HIRSEL_MEMORY_REPORT=FILE`,
+since `hirsel lsp` does not pass the variable on, and read the file with `hirsel prof memory FILE`.
+There is one point, `cycle`, each time the server has published a check and has no message waiting.
+Its count is the number of checks published. The points also tell how much freed memory the server
+still holds, which the driver cannot see.
+
 A last argument `leak` leaves 262,144 bytes behind each round, in the server for `lsp` and in the
 cache for a watch. A check that calls that run flat is broken.
