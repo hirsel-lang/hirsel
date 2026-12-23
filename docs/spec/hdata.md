@@ -552,7 +552,8 @@ define the two subsets used by test overrides.
 | `DirView(path: String, read_only: bool, rights: List[DirRight])` | Path grant with a list of extra rights. Program grants only. See [entry grants](capabilities.md#cap-4-entry-grants). |
 | `InstalledDir(String)` | Read-only directory beneath the installation root, the directory that holds the running image. `.` or a relative path without `.` or `..` components. See [installed directories](launch.md#installed-directories). |
 | `ScopedDir` | Writable directory. `kind: DirectoryKind` is `ConfigDir`, `CacheDir`, `DataDir` or `StateDir`. `app: String` names the application. |
-| Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Process`, `Telemetry`, `Handover`. |
+| Bare cases | `Compiler`, `Clock`, `Random`, `Tasks`, `Stdin`, `Stdout`, `Stderr`, `Args`, `Process`, `HostExec`, `ControllingTerminal`, `Telemetry`, `Handover`. |
+| `Disclose(String)` | Named plaintext delivery rule. See [plaintext delivery](secret.md#secret-7-plaintext-delivery). |
 | `Cores(u32)` | Whole dedicated cores. A zero grant gives an empty capability. |
 | `Net(NetRule)` | A [network rule](#network-rules). |
 | `Env(List[String])` | Environment names. |
