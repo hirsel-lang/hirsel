@@ -563,6 +563,93 @@ fn q_extend(mut c: client.Client, held: QHeld) -> Result[triggers.Renewed, u32] 
     q_call(mut c, client.transact_entry(q_renew), QHeld(id: held.id, fence: held.fence, n: held.n))
 }
 
+fn q_race_claim(mut tx: store.Tx, h: Hd) -> Result[QHeld, u32] {
+    let caller = subject_caller(2u8)
+    let id = q_offer(mut tx, h, caller, QOffer(key: b"race", n: 71, delay_ms: 0, back_ms: 0))?
+    let Some(w) = q_take(mut tx, h, caller, b"race")? else {
+        return Error(7u32)
+    }
+    assert(w.id == id && w.fence == 1 && w.arg == 71)
+    Ok(QHeld(id, fence: w.fence, n: w.arg))
+}
+
+fn q_race_finish(mut tx: store.Tx, env: (Hd, QHeld)) -> Result[u64, u32] {
+    q_done(mut tx, env.0, subject_caller(2u8), clone(env.1))
+}
+
+fn q_race_release(mut tx: store.Tx, env: (Hd, triggers.Pending)) -> Result[(), u32] {
+    triggers.requeue(mut tx, ping_tables(env.0), env.1) ?=> q_code
+    Ok(())
+}
+
+fn q_race_next(mut tx: store.Tx, h: Hd) -> Result[Option[triggers.Claimed[u64]], u32] {
+    q_take(mut tx, h, subject_caller(3u8), b"race")
+}
+
+// Hold the head's observed row across the competing commit.
+fn q_release_race(random: Random, finish_first: bool) waits {
+    let (time, take control) = provide.clock(0, 1000)
+    let mut wall = take control
+    let mut db = result
+        .unwrap(store.memory(
+        time,
+        random,
+        store.writer_opening(Memory, 16777216, store.default_settings()),
+    ))
+    let h = result.unwrap(store.bind_declaration(mut db, Migrate, ping_schema))
+    let Committed(
+        Done(value: take held, ..),
+    ) = result.unwrap(store.run(mut db, None, clone(h), q_race_claim)) else {
+        fail("initial claim")
+    }
+    let pending = option
+        .unwrap(result
+        .unwrap(triggers.pending_at(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        ping_tables(h),
+        held.id,
+    )))
+    clock.set_wall(mut wall, 1000 + Q_LEASE_MS + 1)
+    if finish_first {
+        let Committed(
+            Done(value: 1, ..),
+        ) = result.unwrap(store.run(mut db, None, (clone(h), clone(held)), q_race_finish)) else {
+            fail("unreleased holder lost its completion")
+        }
+        let Aborted(
+            Undone(value: 4, ..),
+        ) = result.unwrap(store.run(mut db, None, (clone(h), take pending), q_race_release)) else {
+            fail("head requeued a completed item")
+        }
+    } else {
+        let Committed(
+            _,
+        ) = result.unwrap(store.run(mut db, None, (clone(h), take pending), q_race_release)) else {
+            fail("head could not requeue")
+        }
+        let Aborted(
+            Undone(value: 4, ..),
+        ) = result.unwrap(store.run(mut db, None, (clone(h), clone(held)), q_race_finish)) else {
+            fail("released holder completed before next claim")
+        }
+    }
+    let Committed(
+        Done(value: take next, ..),
+    ) = result.unwrap(store.run(mut db, None, clone(h), q_race_next)) else {
+        fail("next claim")
+    }
+    let count = result
+        .unwrap(store.get(result.unwrap(store.reader(db)), store.snapshot(db), h.t, 71))
+    if finish_first {
+        assert(count == Some(1) && option.is_none(next))
+    } else {
+        let w = option.unwrap(next)
+        assert(option.is_none(count) && w.id == held.id && w.fence == 2 && w.arg == 71)
+    }
+    result.unwrap(store.close(take db))
+}
+
 pub fn law_queue_lost_claimant(
     clock: Clock,
     random: Random,
@@ -1033,7 +1120,8 @@ pub fn law_queue_serial_turns(
         let a6 = q_put(mut one, key, 36u64, 0u64)
         let a7 = q_put(mut one, key, 37u64, 0u64)
         let once = q_holds(q_claim(mut one, serving_one, 5000u64), a6, 36u64, 1u64)
-        let twice = q_holds(q_claim(mut two, serving_two, 5000u64), a6, 36u64, 2u64)
+        let last = q_claim(mut two, serving_two, 5000u64)
+        let twice = q_holds(last, a6, 36u64, 2u64)
         // The release entry refuses: A6 stays the holder and the head retries it.
         let blocked = option.is_none(q_claim(mut two, serving_two, 2500u64))
             && q_counted(mut one, Q_RELEASED + 36u64) == 0u64
@@ -1046,6 +1134,8 @@ pub fn law_queue_serial_turns(
             && cleared
             && q_holds(after, a7, 37u64, 1u64)
             && q_counted(mut one, Q_RELEASED + 36u64) == 1u64
+            && q_finish(mut two, option.unwrap(last)) == Error(4u32)
+            && q_counted(mut one, 36u64) == 0u64
             && q_finish(mut two, option.unwrap(after)) == Ok(1u64)
     }
     let plain = b"plain"
@@ -1157,6 +1247,8 @@ pub fn law_queue_serial_reopen(
             && q_finish(mut back, old) == Error(4u32)
             && q_counted(mut back, 61u64) == 0u64
             && q_finish(mut two, option.unwrap(second)) == Ok(1u64)
+            && q_finish(mut back, old) == Error(4u32)
+            && q_counted(mut two, 61u64) == 1u64
         let third = q_claim(mut two, serving_two, 5000u64)
         carried = carried
             && q_holds(third, a2, 62u64, 1u64)
@@ -1225,6 +1317,8 @@ fn test_queue_lost_claimant(
     net: Net,
     trace_sink: Telemetry,
 ) -> Result[(), ()] waits {
+    q_release_race(random, true)
+    q_release_race(random, false)
     if law_queue_lost_claimant(clock, random, tasks, net, trace_sink) {
         Ok(())
     } else {
