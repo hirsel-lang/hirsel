@@ -9,6 +9,9 @@ const HELD_WORDS: u64 = 32
 
 const HELD_BLOCKS: u64 = 512
 
+// How many times a loop of block parameters is searched for one that isn't an element.
+const ELEMENT_ROUNDS: u64 = 64
+
 // Where a list keeps its elements, their count and its capacity.
 const LIST_BYTES: u64 = 24
 
@@ -39,6 +42,20 @@ type Sums {
     list: List[bool],
     // The parameters of the body.
     given: List[bool],
+    // The parameters that are addresses the caller vouches for.
+    given_ptr: List[bool],
+    // Those that lead to one word, which holds a list.
+    bare_handle: List[bool],
+    // The list parameters nothing in the body changes or passes on.
+    fixed_list: List[bool],
+    // The word each value was read from, or the value itself, at no offset, when it is a list
+    // that the body never copies.
+    home: List[(u64, u64)],
+    // The lists the body makes and keeps in at most one word.
+    fresh: List[bool],
+    // What each value moves on from, and whether that is known to lead to no such list.
+    base: List[u64],
+    outside: List[bool],
     names: u64
 }
 
@@ -46,7 +63,7 @@ pkg fn reuse_words(b: ir.Body) -> Option[ir.Body] {
     let mut w = ir.dup(b)
     let split = split_remainders(mut w)
     let mut defs: List[u64] = ir.empty_list()
-    let before = word_uses(w, mut defs)
+    let _ = word_uses(w, mut defs)
     if !pr_single(w, take defs) {
         return None
     }
@@ -54,7 +71,7 @@ pkg fn reuse_words(b: ir.Body) -> Option[ir.Body] {
     let mut s = plain_sums(w)
     let reused = reuse_results(mut w, f, mut s)
     let covered = drop_covered(mut w, f, s)
-    let dropped = drop_unused(mut w, f, before)
+    let dropped = drop_unused(mut w, f)
     if split || reused || covered || dropped {
         Some(w)
     } else {
@@ -82,6 +99,13 @@ fn plain_sums(b: ir.Body) -> Sums {
         element: ir.empty_list(),
         list: ir.empty_list(),
         given: ir.empty_list(),
+        given_ptr: ir.empty_list(),
+        bare_handle: ir.empty_list(),
+        fixed_list: ir.empty_list(),
+        home: ir.empty_list(),
+        fresh: ir.empty_list(),
+        base: ir.empty_list(),
+        outside: ir.empty_list(),
         names: ir.names(b),
     )
     list_words(b, mut s)
@@ -109,6 +133,23 @@ fn list_words(b: ir.Body, mut s: Sums) {
             _ => {}
         }
     }
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[i] {
+            let row = b.calls[int.widen(c.id)]
+            if let ir.Runtime(r) = row.callee {
+                if ir.spelled(b, r, "list_new") && row.results.len == 1 {
+                    s.list[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                } else if ir.spelled(b, r, "list_reserve") && row.args.len > 0 {
+                    if let ir.ByValue(ptr) = b.args[int.widen(row.args.start)] {
+                        s.list[ir.value_name(ptr)] = true
+                    }
+                    if row.results.len == 1 {
+                        s.element[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                    }
+                }
+            }
+        }
+    }
     for row in b.addresses {
         let ir.ValueBase(base) = row.base else {
             continue
@@ -130,15 +171,411 @@ fn list_words(b: ir.Body, mut s: Sums) {
             s.list[owner] = true
         }
     }
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Read(result: r, address: a) = b.insts[i] {
+            if let Some(owner) = first_word_of(b, a) && s.list[owner] {
+                s.element[ir.value_name(r)] = true
+            }
+        }
+    }
     for v in 0u64 .. n {
         let mut at = v
         while let Some((left, _)) = moved_from(b, def, at) {
             at = left
         }
-        s.element[v] = s.element[at]
+        if s.element[at] {
+            s.element[v] = true
+        }
+    }
+    element_params(b, def, mut s)
+    for v in 0u64 .. n {
+        let mut at = v
+        while let Some((left, _)) = moved_from(b, def, at) {
+            at = left
+        }
         // An address inside the elements is no list, whatever is stored there.
         s.list[v] = s.list[v] && at == v && !s.element[v]
     }
+    list_invariants(b, def, mut s)
+}
+
+// Marks the block parameters every edge gives an address inside the elements of a list, a
+// loop's own among them, and what moves on from one.
+fn element_params(b: ir.Body, def: List[u64], mut s: Sums) {
+    let n = list.len(s.element)
+    let mut base: List[u64] = list.with_capacity(n)
+    for v in 0u64 .. n {
+        ir.push(mut base, moved_base(b, def, v))
+    }
+    let mut met: List[bool] = ir.empty_list()
+    ir.fill(mut met, n, false)
+    for e in b.edges {
+        let params = b.blocks[int.widen(e.target.id)].params
+        for k in int.widen(params.start) .. ir.end(params) {
+            met[ir.value_name(b.pool[k])] = true
+        }
+    }
+    for t in 0u64 .. ELEMENT_ROUNDS {
+        let mut stable = true
+        for e in b.edges {
+            let params = b.blocks[int.widen(e.target.id)].params
+            for k in 0u64 .. int.widen(params.len) {
+                let p = ir.value_name(b.pool[int.widen(params.start) + k])
+                let from = k < int.widen(e.args.len)
+                    && inside_elements(
+                        s,
+                        met,
+                        base,
+                        ir.value_name(b.pool[int.widen(e.args.start) + k]),
+                    )
+                if met[p] && !from {
+                    met[p] = false
+                    stable = false
+                }
+            }
+        }
+        if stable {
+            break
+        }
+        if t + 1 == ELEMENT_ROUNDS {
+            return
+        }
+    }
+    for v in 0u64 .. n {
+        s.element[v] = s.element[v] || met[base[v]]
+    }
+}
+
+fn inside_elements(s: Sums, met: List[bool], base: List[u64], v: u64) -> bool {
+    s.element[v] || s.element[base[v]] || met[base[v]]
+}
+
+fn moved_base(b: ir.Body, def: List[u64], v: u64) -> u64 {
+    let mut at = v
+    while let Some((left, _)) = moved_from(b, def, at) {
+        at = left
+    }
+    at
+}
+
+// How a body uses each value but as an address it reads or writes.
+type Used {
+    // Reached into.
+    deref: List[bool],
+    // Compared, computed with, copied to memory or to a block.
+    tested: List[bool],
+    // Passed to a call, or located.
+    passed: List[bool],
+    dropped: List[bool],
+    stored: List[bool]
+}
+
+fn uses_of(b: ir.Body, s: Sums, def: List[u64]) -> Used {
+    let n: u64 = int.widen(b.values)
+    let mut u = Used(
+        deref: ir.empty_list(),
+        tested: ir.empty_list(),
+        passed: ir.empty_list(),
+        dropped: ir.empty_list(),
+        stored: ir.empty_list(),
+    )
+    ir.fill(mut u.deref, n, false)
+    ir.fill(mut u.dropped, n, false)
+    ir.fill(mut u.stored, n, false)
+    ir.fill(mut u.tested, n, false)
+    ir.fill(mut u.passed, n, false)
+    for inst in b.insts {
+        match inst {
+            ir.Binary(result: r, left: l, right: x, ..) => {
+                u.tested[moved_base(b, def, ir.value_name(x))] = true
+                if moved_from(b, def, ir.value_name(r)) == None {
+                    u.tested[moved_base(b, def, ir.value_name(l))] = true
+                }
+            }
+            ir.Compare(left: l, right: x, ..) => {
+                u.tested[moved_base(b, def, ir.value_name(l))] = true
+                u.tested[moved_base(b, def, ir.value_name(x))] = true
+            }
+            ir.Read(address: a, ..) => reach_into(b, def, mut u.deref, a),
+            ir.Store(address: a, value: v) => {
+                reach_into(b, def, mut u.deref, a)
+                u.stored[moved_base(b, def, ir.value_name(v))] = true
+            }
+            ir.Drop(address: a, ..) => reach_into(b, def, mut u.dropped, a),
+            ir.Locate(address: a, ..) => reach_into(b, def, mut u.passed, a),
+            ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                let row = b.calls[int.widen(c.id)]
+                let grown = list_reserve_target(b, s, row) != PR_NONE
+                let freed = frees_list(b, row)
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    match b.args[i] {
+                        ir.ByValue(v) if freed => {
+                            u.dropped[moved_base(b, def, ir.value_name(v))] = true
+                        }
+                        ir.ByValue(v) => if !grown || i > int.widen(row.args.start) {
+                            u.passed[moved_base(b, def, ir.value_name(v))] = true
+                        },
+                        ir.ByAddress(a) => reach_into(b, def, mut u.passed, a),
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for e in b.edges {
+        for i in int.widen(e.args.start) .. ir.end(e.args) {
+            u.tested[moved_base(b, def, ir.value_name(b.pool[i]))] = true
+        }
+    }
+    for block in b.blocks {
+        if let ir.Switch(value: v, ..) = block.term {
+            u.tested[ir.value_name(v)] = true
+        }
+        if let ir.Branch(condition: v, ..) = block.term {
+            u.tested[ir.value_name(v)] = true
+        }
+    }
+    u
+}
+
+fn frees_list(b: ir.Body, row: ir.CallRow) -> bool {
+    match row.callee {
+        ir.Runtime(r) => ir.spelled(b, r, "free_list"),
+        _ => false,
+    }
+}
+
+// The value an address starts from, or `PR_NONE`.
+fn address_value(b: ir.Body, a: ir.AddressId) -> u64 {
+    let mut at = a
+    while let ir.BaseAddress(outer) = b.addresses[int.widen(at.id)].base {
+        at = outer
+    }
+    if let ir.ValueBase(base) = b.addresses[int.widen(at.id)].base {
+        return ir.value_name(base)
+    }
+    PR_NONE
+}
+
+// Marks the value an address starts from, and what a distance only the run knows moved.
+fn reach_into(b: ir.Body, def: List[u64], mut into: List[bool], a: ir.AddressId) {
+    let start = address_value(b, a)
+    if start != PR_NONE {
+        let mut v = start
+        into[v] = true
+        while let Some((left, by)) = moved_from(b, def, v) {
+            if !is_constant(b, def, by) {
+                break
+            }
+            v = left
+            into[v] = true
+        }
+    }
+}
+
+// The object a word lies in and its offset there, a slot's word being the slot that holds it.
+fn home_word(b: ir.Body, s: Sums, def: List[u64], at: List[u64], a: ir.AddressId) -> (u64, u64) {
+    let none = (PR_NONE, 0u64)
+    let mut row = b.addresses[int.widen(a.id)]
+    let mut offset = 0u64
+    for _ in 0u64 .. LOOP_DEPTH {
+        if row.steps.len > 1 {
+            return none
+        }
+        if row.steps.len == 1 {
+            let ir.Field(k) = b.steps[int.widen(row.steps.start)] else {
+                return none
+            }
+            offset += int.widen::[u32, u64](k) * 8
+        }
+        let mut v = match row.base {
+            ir.SlotBase(slot) => {
+                let down = offset / 8
+                if offset % 8 != 0 || down > int.widen(slot.id) {
+                    return none
+                }
+                return (s.names + int.widen(slot.id) - down, 0)
+            }
+            ir.ValueBase(base) => ir.value_name(base),
+            _ => {
+                return none
+            }
+        }
+        while let Some((left, by)) = moved_from(b, def, v) {
+            if !is_constant(b, def, by) {
+                return none
+            }
+            if let ir.Const(bits: bits, ..) = b.insts[def[by]] {
+                if bits > LOOP_REACH {
+                    return none
+                }
+                offset += bits
+            }
+            v = left
+        }
+        if s.given[v] {
+            return (v, offset)
+        }
+        if at[v] == PR_NONE {
+            return none
+        }
+        row = b.addresses[at[v]]
+    }
+    none
+}
+
+fn list_invariants(b: ir.Body, def: List[u64], mut s: Sums) {
+    let n: u64 = int.widen(b.values)
+    ir.fill(mut s.given_ptr, n, false)
+    ir.fill(mut s.bare_handle, n, false)
+    ir.fill(mut s.fixed_list, n, false)
+    ir.fill(mut s.home, n, (PR_NONE, 0u64))
+    ir.fill(mut s.fresh, n, false)
+    s.outside = clone(s.given)
+    for v in 0u64 .. n {
+        ir.push(mut s.base, moved_base(b, def, v))
+    }
+    let used = uses_of(b, s, def)
+    // The address each located value is of.
+    let mut at: List[u64] = ir.empty_list()
+    ir.fill(mut at, n, PR_NONE)
+    let mut made: List[bool] = clone(s.given)
+    for inst in b.insts {
+        match inst {
+            ir.Locate(result: r, address: a) => {
+                at[ir.value_name(r)] = int.widen(a.id)
+                s.outside[ir.value_name(r)] = match b.addresses[int.widen(a.id)].base {
+                    ir.ValueBase(_) | ir.BaseAddress(_) => false,
+                    _ => true,
+                }
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if let ir.Runtime(
+                    r,
+                ) = row.callee && ir.spelled(b, r, "list_new") && row.results.len == 1 {
+                    made[ir.value_name(b.pool[int.widen(row.results.start)])] = true
+                }
+            }
+            _ => {}
+        }
+    }
+    // Parameters whose object is more than a word that only ever leads to a list. A sum is
+    // tested, or keeps its tag beside what it holds.
+    let mut wide: List[bool] = ir.empty_list()
+    ir.fill(mut wide, n, false)
+    let mut lost = false
+    // The one word each value is stored in.
+    let mut put: List[(u64, u64)] = ir.empty_list()
+    ir.fill(mut put, n, (PR_NONE, 0u64))
+    let mut moved: List[bool] = ir.empty_list()
+    ir.fill(mut moved, n, false)
+    for inst in b.insts {
+        match inst {
+            ir.Read(result: r, address: a) => {
+                let v = ir.value_name(r)
+                let (root, offset) = home_word(b, s, def, at, a)
+                s.home[v] = (root, offset)
+                let start = address_value(b, a)
+                if start != PR_NONE {
+                    let owner = moved_base(b, def, start)
+                    wide[
+                        owner
+                    ] = wide[owner]
+                        || root != owner
+                        || offset != 0
+                        || used.tested[v]
+                        || used.stored[v]
+                }
+            }
+            ir.Store(address: a, value: x) => {
+                let (root, offset) = home_word(b, s, def, at, a)
+                let x = moved_base(b, def, ir.value_name(x))
+                moved[
+                    x
+                ] = moved[x]
+                    || root == PR_NONE
+                    || put[x] != (PR_NONE, 0) && put[x] != (root, offset)
+                put[x] = (root, offset)
+                let start = address_value(b, a)
+                match held_at(b, s, a) {
+                    Some(word) => if start != PR_NONE {
+                        let owner = moved_base(b, def, start)
+                        wide[owner] = wide[owner] || root != owner || offset != 0
+                        // A list's own words, or ones an offset the run decides may reach.
+                        made[
+                            owner
+                        ] = made[owner]
+                            && word.root == owner
+                            && word.index == PR_NONE
+                            && (root == owner || !s.given[owner])
+                    },
+                    None => {
+                        lost = true
+                    }
+                }
+                if root == PR_NONE {
+                    if start != PR_NONE {
+                        s.fixed_list[moved_base(b, def, start)] = true
+                    }
+                } else if root < n && offset < LIST_BYTES {
+                    wide[root] = wide[root] || offset != 0
+                    s.fixed_list[root] = true
+                }
+            }
+            _ => {}
+        }
+    }
+    for v in 0u64 .. n {
+        let whole = s.list[v] && !used.tested[v] && !used.passed[v]
+        let alone = whole && !used.stored[v]
+        let kept = alone && !used.dropped[v]
+        // Until here `fixed_list` marks the parameters a store writes into.
+        s.fixed_list[v] = !lost && s.given[v] && kept && !s.fixed_list[v]
+        s.fresh[v] = made[v] && whole && !moved[v] && !s.given[v]
+        if made[v] && alone {
+            s.home[v] = (v, PR_NONE)
+        } else if made[v] && whole && !moved[v] {
+            s.home[v] = put[v]
+        } else if used.stored[v] && (moved[v] || put[v] != s.home[v]) {
+            // A list that moved is in two words, and one of them may be read again.
+            s.home[v] = (PR_NONE, 0)
+        }
+    }
+    // A sum passes its tag before what it holds, and nothing reaches into a tag.
+    for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+        let v = ir.value_name(b.pool[i])
+        if !used.deref[v] {
+            break
+        }
+        s.given_ptr[v] = !used.tested[v] && !used.stored[v] && !used.dropped[v]
+        s.bare_handle[v] = s.given_ptr[v] && !wide[v]
+    }
+}
+
+// Whether two values are different lists wherever the body changes either. A list has one
+// owner, and what changes it is the only way to it, so lists read from two words are two.
+fn two_lists(s: Sums, x: u64, y: u64) -> bool {
+    let n = list.len(s.home)
+    if x == y || x >= n || y >= n || !s.list[x] || !s.list[y] {
+        return false
+    }
+    let (from, _) = s.home[x]
+    let (other, _) = s.home[y]
+    from != PR_NONE && other != PR_NONE && s.home[x] != s.home[y]
+}
+
+fn list_reserve_target(b: ir.Body, s: Sums, row: ir.CallRow) -> u64 {
+    let ir.Runtime(r) = row.callee else {
+        return PR_NONE
+    }
+    if row.args.len == 0 || !ir.spelled(b, r, "list_reserve") {
+        return PR_NONE
+    }
+    let ir.ByValue(v) = b.args[int.widen(row.args.start)] else {
+        return PR_NONE
+    }
+    s.root[ir.value_name(v)]
 }
 
 fn packed_step(step: ir.Step) -> bool {
@@ -297,17 +734,74 @@ fn may_overlap(s: Sums, x: HeldWord, y: HeldWord) -> bool {
     if x.root >= s.names && y.root >= s.names && whole_slot(x) && whole_slot(y) {
         return false
     }
-    !private_slot(s, x) && !private_slot(s, y) && !apart(s, x, y) && !apart(s, y, x)
+    !private_slot(s, x)
+        && !private_slot(s, y)
+        && !apart(s, x, y)
+        && !apart(s, y, x)
+        && !(own_word(s, x) && own_word(s, y) && two_lists(s, x.root, y.root))
+        && !(own_word(s, x) && list_word(s, y))
+        && !(own_word(s, y) && list_word(s, x))
+        && !(own_word(s, x) && elsewhere(s, y, x.root))
+        && !(own_word(s, y) && elsewhere(s, x, y.root))
+}
+
+// Whether a word was reached some way that never leads to a list the body made.
+fn elsewhere(s: Sums, x: HeldWord, made: u64) -> bool {
+    if !s.fresh[made] {
+        return false
+    }
+    if x.root >= s.names {
+        return true
+    }
+    if x.root >= list.len(s.base) {
+        return false
+    }
+    let from = s.base[x.root]
+    let (root, _) = s.home[from]
+    s.outside[from] || root != PR_NONE && s.home[from] != s.home[made]
+}
+
+// Whether a word holds a list, which no list's own words do.
+fn list_word(s: Sums, x: HeldWord) -> bool {
+    whole_word(x) && x.value < list.len(s.list) && s.list[x.value]
+}
+
+// Whether `x` is one of the words a list keeps outside its elements.
+fn own_word(s: Sums, x: HeldWord) -> bool {
+    x.root < list.len(s.list)
+        && s.list[x.root]
+        && !x.packed
+        && x.index == PR_NONE
+        && x.offset < LIST_BYTES
+}
+
+// Whether growing the list `grown` leaves a word alone: another list's own, or one that
+// holds a list where no elements lie.
+fn outgrown(s: Sums, x: HeldWord, grown: u64) -> bool {
+    if own_word(s, x) {
+        return two_lists(s, x.root, grown)
+    }
+    list_word(s, x) && (x.root >= s.names || x.root < list.len(s.given) && s.given[x.root])
+}
+
+fn whole_word(x: HeldWord) -> bool {
+    !x.packed && x.index == PR_NONE && x.width == 8
 }
 
 // Whether `x` lies in the elements of a list, and `y` where no elements do: a list's own
 // words, a word that holds a list where `x` is a packed number, or one the caller lent,
 // whose elements the body can't also reach.
 fn apart(s: Sums, x: HeldWord, y: HeldWord) -> bool {
-    if x.root >= list.len(s.element) || !s.element[x.root] || y.root >= list.len(s.list) {
+    if x.root >= list.len(s.element) || !s.element[x.root] {
         return false
     }
     if y.packed || y.width != 8 {
+        return false
+    }
+    if y.root >= s.names {
+        return y.value < list.len(s.list) && s.list[y.value] && whole_slot(y)
+    }
+    if y.root >= list.len(s.list) {
         return false
     }
     if s.list[y.root] {
@@ -350,12 +844,26 @@ fn hold(mut held: List[HeldWord], at: HeldWord, value: u64) {
 // Forgets the memory an instruction may change.
 fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
     match inst {
-        ir.Store(address: a, ..) => match held_at(b, s, a) {
-            Some(at) => forget(mut held, s, at),
+        ir.Store(address: a, value: v) => match held_at(b, s, a) {
+            Some(mut at) => {
+                at.value = ir.value_name(v)
+                forget(mut held, s, at)
+            }
             None => ir.clear(mut held),
         },
         ir.Call(call: c) => if !s.quiet[int.widen(c.id)] {
-            ir.clear(mut held)
+            let row = b.calls[int.widen(c.id)]
+            let reserve = list_reserve_target(b, s, row)
+            let mut kept = 0u64
+            for i in 0u64 .. list.len(held) {
+                let h = held[i]
+                let fixed = own_word(s, h) && s.fixed_list[h.root]
+                if fixed || reserve != PR_NONE && outgrown(s, h, reserve) {
+                    held[kept] = h
+                    kept += 1
+                }
+            }
+            ir.truncate(mut held, kept)
         },
         ir.Drop(..) | ir.Tick(..) => ir.clear(mut held),
         _ => {}
@@ -478,6 +986,35 @@ fn reuse_results(mut w: ir.Body, f: PrFlow, mut s: Sums) -> bool {
             if never_fails(w, f, k.idom, s, to, facts, w.insts[i], t) {
                 w.insts[i] = unchecked(w.insts[i])
                 any = true
+            }
+            if let ir.Binary(
+                op: ir.Sub,
+                ty: ty,
+                result: r,
+                left: l,
+                right: x,
+                fail: None,
+            ) = w.insts[
+                i
+            ] && (ty == ir.I64 || ty == ir.U64)
+                && !facts.exact[ir.value_name(r)]
+                && below(
+                    w,
+                    f,
+                    k.idom,
+                    s,
+                    to,
+                    facts,
+                    Order(
+                        low: pr_resolve(to, ir.value_name(x)),
+                        high: pr_resolve(to, ir.value_name(l)),
+                        strict: false,
+                    ),
+                    t,
+                ) {
+                let name = ir.value_name(r)
+                facts.exact[name] = true
+                facts.signed[name] = false
             }
             if let ir.Compare(result: r, ..) = w.insts[i] {
                 let holds = decided(w, f, k.idom, s, to, facts, w.insts[i], t)
@@ -958,8 +1495,8 @@ fn word_uses(b: ir.Body, mut defs: List[u64]) -> List[u64] {
     count
 }
 
-// Removes what only the reused words needed, and unused constants.
-fn drop_unused(mut w: ir.Body, f: PrFlow, before: List[u64]) -> bool {
+// Removes what nothing uses.
+fn drop_unused(mut w: ir.Body, f: PrFlow) -> bool {
     let mut defs: List[u64] = ir.empty_list()
     let mut uses = word_uses(w, mut defs)
     let mut gone: List[bool] = ir.empty_list()
@@ -973,19 +1510,19 @@ fn drop_unused(mut w: ir.Body, f: PrFlow, before: List[u64]) -> bool {
         let mut i = ir.end(r)
         while i > int.widen(r.start) {
             i -= 1
-            let constant = match w.insts[i] {
-                ir.Const(..) => true,
-                ir.Compare(..)
+            match w.insts[i] {
+                ir.Const(..)
+                    | ir.Compare(..)
                     | ir.Read(..)
                     | ir.Locate(..)
                     | ir.Binary(fail: None, ..)
-                    | ir.Place(fail: None, ..) => false,
+                    | ir.Place(fail: None, ..) => {}
                 _ => continue,
             }
             ir.clear(mut used)
             ir.clear(mut defs)
             ir.operands(w, w.insts[i], mut used, mut defs)
-            if uses[defs[0]] != 0 || !constant && before[defs[0]] == 0 {
+            if uses[defs[0]] != 0 {
                 continue
             }
             gone[i] = true

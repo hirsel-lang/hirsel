@@ -1,0 +1,558 @@
+// How many times a body retains a list over a loop.
+const RETAINED_LISTS: u64 = 8
+
+// Retains `(base, len, cap)` of a growing list in SSA block parameters across a loop,
+// reloading only after `list_reserve` and flushing `len` before growth, cancellation,
+// failure, cleanup, or any loop exit so the initialized prefix is always preserved.
+fn retain_list_headers(b: ir.Body) -> Option[ir.Body] {
+    let mut done: List[(u64, u64)] = ir.empty_list()
+    let mut cur = retain_one_each(b, mut done)?
+    while list.len(done) < RETAINED_LISTS {
+        let Some(take next) = retain_one_each(cur, mut done) else {
+            break
+        }
+        cur = take next
+    }
+    Some(take cur)
+}
+
+// Retains one more list in each innermost loop, by its head and list one `done` doesn't have.
+fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)]) -> Option[ir.Body] {
+    if b.packed != 0 {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let _ = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let f = pr_flow(b)?
+    let mut s = plain_sums(b)
+    follow_sums(b, f, mut s)
+    let orig_blocks = list.len(b.blocks)
+    let mut touched: List[bool] = ir.empty_list()
+    ir.fill(mut touched, orig_blocks, false)
+    let mut w = ir.dup(b)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, int.widen(w.values))
+    let mut blk_insts: List[List[ir.Inst]] = list.with_capacity(orig_blocks)
+    let mut blk_origins: List[List[ir.Origin]] = list.with_capacity(orig_blocks)
+    for t in 0u64 .. orig_blocks {
+        let mut is: List[ir.Inst] = ir.empty_list()
+        let mut os: List[ir.Origin] = ir.empty_list()
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.push(mut is, b.insts[i])
+            ir.push(mut os, b.origins[i])
+        }
+        ir.push(mut blk_insts, take is)
+        ir.push(mut blk_origins, take os)
+    }
+    let mut any = false
+    for q in turning_loops(b, f, s, true, false) {
+        if list.len(q.into) != 1 {
+            continue
+        }
+        let p = f.src[q.into[0]]
+        let ir.Jump(_) = b.blocks[p].term else {
+            continue
+        }
+        if touched[p] {
+            continue
+        }
+        let mut ok = true
+        for t in q.blocks {
+            if touched[t] {
+                ok = false
+            }
+        }
+        if !ok {
+            continue
+        }
+        let u = turned(b, s, q)
+        let mut held: List[HeldWord] = ir.empty_list()
+        let mut known = reached(b, f, s, p, mut held)
+        for v in 0u64 .. list.len(s.given_ptr) {
+            if s.given_ptr[v] {
+                ir.push(mut known, v)
+            }
+        }
+        let Some(take lists) = retain_candidates(b, f, s, q, u, known) else {
+            continue
+        }
+        let mut ptr = PR_NONE
+        let mut has_reserve = false
+        for x in lists {
+            let mut again = false
+            for pair in done {
+                again = again || pair == (q.head, x)
+            }
+            if !again {
+                if let Some(grows) = retain_fits(b, s, q, x) {
+                    ptr = x
+                    has_reserve = grows
+                    break
+                }
+            }
+        }
+        if ptr == PR_NONE {
+            continue
+        }
+        if !retain_apply(
+            b,
+            f,
+            s,
+            q,
+            p,
+            ptr,
+            has_reserve,
+            mut w,
+            mut to,
+            mut blk_insts,
+            mut blk_origins,
+        ) {
+            continue
+        }
+        ir.push(mut done, (q.head, ptr))
+        touched[p] = true
+        for t in q.blocks {
+            touched[t] = true
+        }
+        any = true
+    }
+    if !any {
+        return None
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 32)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 32)
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        for i in 0u64 .. list.len(blk_insts[t]) {
+            ir.push(mut insts, blk_insts[t][i])
+            ir.push(mut origins, blk_origins[t][i])
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    pr_grow(mut to, int.widen(w.values))
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(w.insts), false)
+    pr_apply(mut w, to, gone)
+    Some(w)
+}
+
+fn retain_header_field(b: ir.Body, s: Sums, ptr: u64, a: ir.AddressId) -> Option[u64] {
+    let at = held_at(b, s, a)?
+    if at.root == ptr
+        && !at.packed
+        && at.index == PR_NONE
+        && at.width == 8
+        && at.offset < LIST_BYTES
+        && at.offset % 8 == 0 {
+        Some(at.offset)
+    } else {
+        None
+    }
+}
+
+// Whether an address could lead into the words the list at `ptr` keeps outside its elements.
+fn meets_header(b: ir.Body, s: Sums, ptr: u64, a: ir.AddressId, value: u64) -> bool {
+    let Some(mut at) = held_at(b, s, a) else {
+        return true
+    }
+    at.value = value
+    for k in 0u64 .. LIST_BYTES / 8 {
+        let word = HeldWord(
+            root: ptr,
+            index: PR_NONE,
+            offset: k * 8,
+            width: 8,
+            signed: false,
+            packed: false,
+            value: PR_NONE,
+        )
+        if may_overlap(s, word, at) {
+            return true
+        }
+    }
+    false
+}
+
+// The lists a loop grows or counts down that it finds already made.
+fn retain_candidates(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    u: Turned,
+    known: List[u64],
+) -> Option[List[u64]] {
+    let mut out: List[u64] = ir.empty_list()
+    let mut seen_order: List[bool] = ir.empty_list()
+    ir.fill(mut seen_order, list.len(b.blocks), false)
+    for t in q.blocks {
+        if t != q.head && list.len(f.preds[t]) == 1 && !seen_order[f.preds[t][0]] {
+            return None
+        }
+        seen_order[t] = true
+        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term && q.inside[int.widen(c.id)] {
+            return None
+        }
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let inst = b.insts[i]
+            if let Some(fb) = ir.fail_of(b, inst) && q.inside[int.widen(fb.id)] {
+                return None
+            }
+            match inst {
+                ir.Drop(..) => return None,
+                ir.Store(address: a, ..) => {
+                    let Some(at) = held_at(b, s, a) else {
+                        return None
+                    }
+                    if !at.packed
+                        && at.index == PR_NONE
+                        && at.width == 8
+                        && at.offset == 8
+                        && at.root < list.len(s.list)
+                        && !u.within[at.root]
+                        && s.list[at.root]
+                        && listed_in(known, at.root)
+                        && !listed_in(out, at.root) {
+                        ir.push(mut out, at.root)
+                    }
+                }
+                ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    if target == PR_NONE {
+                        return None
+                    }
+                    if target < list.len(s.list)
+                        && !u.within[target]
+                        && s.list[target]
+                        && listed_in(known, target)
+                        && !listed_in(out, target) {
+                        ir.push(mut out, target)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Some(out)
+}
+
+// Whether every access a loop makes to the list at `ptr` can use its retained words, and
+// whether the loop grows it.
+fn retain_fits(b: ir.Body, s: Sums, q: Turning, ptr: u64) -> Option[bool] {
+    let mut has_reserve = false
+    let mut has_store = false
+    let mut has_read = false
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Store(address: a, value: v) => {
+                    if retain_header_field(b, s, ptr, a) == Some(8) {
+                        has_store = true
+                    } else if meets_header(b, s, ptr, a, ir.value_name(v)) {
+                        return None
+                    }
+                }
+                ir.Read(result: r, address: a) => {
+                    if retain_header_field(b, s, ptr, a) != None {
+                        has_read = true
+                    } else if meets_header(b, s, ptr, a, ir.value_name(r)) {
+                        return None
+                    }
+                }
+                ir.Locate(address: a, ..) => if meets_header(b, s, ptr, a, PR_NONE) {
+                    return None
+                },
+                ir.Call(call: c) if !s.quiet[int.widen(c.id)] => {
+                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    if target == ptr {
+                        has_reserve = true
+                    } else if !two_lists(s, target, ptr) {
+                        return None
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_store && has_read {
+        Some(has_reserve)
+    } else {
+        None
+    }
+}
+
+fn retain_rewrite_fail(mut w: ir.Body, inst: ir.Inst, flush_blk: ir.BlockId) -> ir.Inst {
+    match inst {
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(_)) => {
+            ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: Some(flush_blk))
+        }
+        ir.Place(address: a, fail: Some(_)) => ir.Place(address: a, fail: Some(flush_blk)),
+        ir.Drop(address: a, fail: Some(_)) => ir.Drop(address: a, fail: Some(flush_blk)),
+        ir.Tick(fail: Some(_)) => ir.Tick(fail: Some(flush_blk)),
+        ir.Call(call: c) => {
+            w.calls[int.widen(c.id)].fail = Some(flush_blk)
+            ir.Call(call: c)
+        }
+        other => other,
+    }
+}
+
+fn retain_flush_block(
+    mut w: ir.Body,
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+    ptr: u64,
+    len_val: u64,
+    target: u64,
+    args: ir.Range,
+    origin: ir.Origin,
+) -> ir.BlockId {
+    let mut is: List[ir.Inst] = ir.empty_list()
+    let mut os: List[ir.Origin] = ir.empty_list()
+    fresh_store(mut w, ptr, 8, len_val, mut is, mut os, origin)
+    let id = list.len(w.blocks)
+    ir.push(mut w.edges, ir.Edge(target: ir.BlockId(id: ir.narrow(target)), args: args))
+    let edge = ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
+    ir.push(
+        mut w.blocks,
+        ir.Block(
+            params: ir.Range(start: 0, len: 0),
+            insts: ir.Range(start: 0, len: 0),
+            term: ir.Jump(edge),
+        ),
+    )
+    ir.push(mut w.raises, 0)
+    ir.push(mut blk_insts, take is)
+    ir.push(mut blk_origins, take os)
+    ir.BlockId(id: ir.narrow(id))
+}
+
+fn retain_append_pool(mut w: ir.Body, range: ir.Range, extra: List[u64]) -> ir.Range {
+    let mut xs: List[ir.ValueId] = list.with_capacity(int.widen(range.len) + list.len(extra))
+    for i in int.widen(range.start) .. ir.end(range) {
+        ir.push(mut xs, w.pool[i])
+    }
+    for x in extra {
+        ir.push(mut xs, value_of(x))
+    }
+    pk_pool(mut w, xs)
+}
+
+fn retain_apply(
+    b: ir.Body,
+    f: PrFlow,
+    s: Sums,
+    q: Turning,
+    p: u64,
+    ptr: u64,
+    has_reserve: bool,
+    mut w: ir.Body,
+    mut to: List[u64],
+    mut blk_insts: List[List[ir.Inst]],
+    mut blk_origins: List[List[ir.Origin]],
+) -> bool {
+    let n = list.len(b.blocks)
+    let zero_orig = ir.origin(0, false, 0)
+    let mut pre_is: List[ir.Inst] = ir.empty_list()
+    let base0 = fresh_read(mut w, ptr, 0, mut pre_is)
+    let len0 = fresh_read(mut w, ptr, 8, mut pre_is)
+    let cap0 = if has_reserve {
+        fresh_read(mut w, ptr, 16, mut pre_is)
+    } else {
+        PR_NONE
+    }
+    for inst in pre_is {
+        ir.push(mut blk_insts[p], inst)
+        ir.push(mut blk_origins[p], zero_orig)
+    }
+    let mut needs_param: List[bool] = ir.empty_list()
+    ir.fill(mut needs_param, n, false)
+    let mut in_base: List[u64] = ir.empty_list()
+    let mut in_len: List[u64] = ir.empty_list()
+    let mut in_cap: List[u64] = ir.empty_list()
+    let mut out_base: List[u64] = ir.empty_list()
+    let mut out_len: List[u64] = ir.empty_list()
+    let mut out_cap: List[u64] = ir.empty_list()
+    ir.fill(mut in_base, n, PR_NONE)
+    ir.fill(mut in_len, n, PR_NONE)
+    ir.fill(mut in_cap, n, PR_NONE)
+    ir.fill(mut out_base, n, PR_NONE)
+    ir.fill(mut out_len, n, PR_NONE)
+    ir.fill(mut out_cap, n, PR_NONE)
+    for t in q.blocks {
+        if t == q.head || list.len(f.preds[t]) > 1 {
+            needs_param[t] = true
+            let lv = ir.value_name(fresh_value(mut w))
+            in_len[t] = lv
+            let old_params = w.blocks[t].params
+            let new_params = if has_reserve {
+                let bv = ir.value_name(fresh_value(mut w))
+                let cv = ir.value_name(fresh_value(mut w))
+                in_base[t] = bv
+                in_cap[t] = cv
+                retain_append_pool(mut w, old_params, [bv, lv, cv])
+            } else {
+                in_base[t] = base0
+                retain_append_pool(mut w, old_params, [lv])
+            }
+            w.blocks[t].params = new_params
+        }
+    }
+    pr_grow(mut to, int.widen(w.values))
+    for t in q.blocks {
+        let mut cur_base = in_base[t]
+        let mut cur_len = in_len[t]
+        let mut cur_cap = in_cap[t]
+        if !needs_param[t] {
+            let pred = f.preds[t][0]
+            cur_base = out_base[pred]
+            cur_len = out_len[pred]
+            cur_cap = out_cap[pred]
+        }
+        let mut next_is: List[ir.Inst] = ir.empty_list()
+        let mut next_os: List[ir.Origin] = ir.empty_list()
+        let start: u64 = int.widen(b.blocks[t].insts.start)
+        let end = ir.end(b.blocks[t].insts)
+        for i in start .. end {
+            let inst = b.insts[i]
+            let orig = b.origins[i]
+            match inst {
+                ir.Read(result: r, address: a) => {
+                    if let Some(off) = retain_header_field(b, s, ptr, a) {
+                        if off == 0 || off == 8 || has_reserve {
+                            let repl = if off == 0 {
+                                cur_base
+                            } else if off == 8 {
+                                cur_len
+                            } else {
+                                cur_cap
+                            }
+                            to[ir.value_name(r)] = repl
+                            continue
+                        }
+                    }
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                }
+                ir.Store(address: a, value: v) => {
+                    if retain_header_field(b, s, ptr, a) == Some(8) {
+                        cur_len = pr_resolve(to, ir.value_name(v))
+                        continue
+                    }
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                }
+                ir.Call(call: c) if list_reserve_target(b, s, b.calls[int.widen(c.id)]) == ptr => {
+                    fresh_store(mut w, ptr, 8, cur_len, mut next_is, mut next_os, orig)
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                    let mut reload: List[ir.Inst] = ir.empty_list()
+                    cur_base = fresh_read(mut w, ptr, 0, mut reload)
+                    cur_len = fresh_read(mut w, ptr, 8, mut reload)
+                    cur_cap = fresh_read(mut w, ptr, 16, mut reload)
+                    pr_grow(mut to, int.widen(w.values))
+                    for ri in reload {
+                        ir.push(mut next_is, ri)
+                        ir.push(mut next_os, orig)
+                    }
+                }
+                ir.Tick(..) => {
+                    fresh_store(mut w, ptr, 8, cur_len, mut next_is, mut next_os, orig)
+                    ir.push(mut next_is, inst)
+                    ir.push(mut next_os, orig)
+                }
+                _ => {
+                    let mut emitted = inst
+                    if let Some(fb) = ir.fail_of(w, inst) {
+                        let flush = retain_flush_block(
+                            mut w,
+                            mut blk_insts,
+                            mut blk_origins,
+                            ptr,
+                            cur_len,
+                            int.widen(fb.id),
+                            ir.Range(start: 0, len: 0),
+                            orig,
+                        )
+                        emitted = retain_rewrite_fail(mut w, inst, flush)
+                    }
+                    ir.push(mut next_is, emitted)
+                    ir.push(mut next_os, orig)
+                }
+            }
+        }
+        match w.blocks[t].term {
+            ir.Return(..) | ir.Raise(..) | ir.Propagate => {
+                fresh_store(mut w, ptr, 8, cur_len, mut next_is, mut next_os, zero_orig)
+            }
+            _ => {}
+        }
+        blk_insts[t] = take next_is
+        blk_origins[t] = take next_os
+        out_base[t] = cur_base
+        out_len[t] = cur_len
+        out_cap[t] = cur_cap
+    }
+    let entry_edge = q.into[0]
+    let old_entry_args = w.edges[entry_edge].args
+    let entry_extra: List[u64] = if has_reserve {
+        [base0, len0, cap0]
+    } else {
+        [len0]
+    }
+    let new_entry_args = retain_append_pool(mut w, old_entry_args, entry_extra)
+    w.edges[entry_edge].args = new_entry_args
+    let mut term_edges: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        ir.clear(mut term_edges)
+        match w.blocks[t].term {
+            ir.Jump(e) => ir.push(mut term_edges, int.widen(e.id)),
+            ir.Branch(yes: y, no: n, ..) => {
+                ir.push(mut term_edges, int.widen(y.id))
+                ir.push(mut term_edges, int.widen(n.id))
+            }
+            ir.Switch(arms: arms, otherwise: other, ..) => {
+                for a in int.widen(arms.start) .. ir.end(arms) {
+                    ir.push(mut term_edges, int.widen(w.arms[a].edge.id))
+                }
+                ir.push(mut term_edges, int.widen(other.id))
+            }
+            _ => {}
+        }
+        for e in term_edges {
+            let dst: u64 = int.widen(w.edges[e].target.id)
+            if q.inside[dst] {
+                if needs_param[dst] {
+                    let old_args = w.edges[e].args
+                    let edge_extra: List[u64] = if has_reserve {
+                        [out_base[t], out_len[t], out_cap[t]]
+                    } else {
+                        [out_len[t]]
+                    }
+                    let new_args = retain_append_pool(mut w, old_args, edge_extra)
+                    w.edges[e].args = new_args
+                }
+            } else {
+                let exit_args = w.edges[e].args
+                let flush = retain_flush_block(
+                    mut w,
+                    mut blk_insts,
+                    mut blk_origins,
+                    ptr,
+                    out_len[t],
+                    dst,
+                    exit_args,
+                    zero_orig,
+                )
+                w.edges[e].target = flush
+                w.edges[e].args = ir.Range(start: 0, len: 0)
+            }
+        }
+    }
+    true
+}

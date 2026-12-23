@@ -1,45 +1,99 @@
-// A preference never merges live ranges. Each allocator must still find
-// the incoming register free, including along failure edges.
-fn edge_preferences(b: ir.Body, names: u64, enabled: bool) -> List[u64] {
-    let mut hints: List[u64] = ir.empty_list()
-    if !enabled {
-        return take hints
-    }
-    for edge in b.edges {
-        if edge.args.len == 0 {
-            continue
-        }
-        if list.is_empty(hints) {
-            ir.fill(mut hints, names, NO_SPILL)
-        }
-        let t: u64 = int.widen(edge.target.id)
-        for i in 0u64 .. int.widen(edge.args.len) {
-            let from = ir.value_name(b.pool[int.widen(edge.args.start) + i])
-            let to = ir.value_name(ir.param(b, t, i))
-            if from == to {
-                continue
-            }
-            if hints[to] == NO_SPILL || hints[to] > to {
-                hints[to] = from
-            }
-            if hints[from] == NO_SPILL || hints[from] > from {
-                hints[from] = to
-            }
-        }
-    }
-    take hints
+// The names each name trades places with along an edge, the ones of `x` from `first[x]` on,
+// and how often a register both hold saves a move.
+type Partners {
+    first: List[u64],
+    names: List[u64],
+    often: List[u64],
 }
 
-fn preferred(hints: List[u64], x: u64, locs: List[machine.Loc], limits: Limits) -> Option[u8] {
-    let near = if x < list.len(hints) {
-        hints[x]
-    } else {
-        NO_SPILL
+// A preference never merges live ranges. Each allocator must still find
+// the incoming register free, including along failure edges.
+fn edge_preferences(b: ir.Body, names: u64, enabled: bool) -> Partners {
+    let mut p = Partners(first: ir.empty_list(), names: ir.empty_list(), often: ir.empty_list())
+    let mut passed = false
+    for edge in b.edges {
+        passed = passed || edge.args.len != 0
     }
-    if near < list.len(locs) {
-        if let machine.Reg(r) = locs[near] && !shuns(limits, x, r) {
-            return Some(r)
+    if !enabled || !passed {
+        return take p
+    }
+    let weight = block_weights(b)
+    let mut moves: List[(u64, u64, u64)] = ir.empty_list()
+    ir.fill(mut p.first, names + 1, 0)
+    let mut edges: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        ir.clear(mut edges)
+        terminator_edges(b, t, mut edges)
+        for e in edges {
+            let edge = b.edges[e]
+            let s: u64 = int.widen(edge.target.id)
+            for i in 0u64 .. int.widen(edge.args.len) {
+                let from = ir.value_name(b.pool[int.widen(edge.args.start) + i])
+                let to = ir.value_name(ir.param(b, s, i))
+                if from != to {
+                    let often = if weight[t] < weight[s] {
+                        weight[t]
+                    } else {
+                        weight[s]
+                    }
+                    ir.push(mut moves, (from, to, often))
+                    p.first[from] += 1
+                    p.first[to] += 1
+                }
+            }
         }
+    }
+    let mut end = 0u64
+    for x in 0u64 .. names + 1 {
+        end += p.first[x]
+        p.first[x] = end
+    }
+    ir.fill(mut p.names, end, 0)
+    ir.fill(mut p.often, end, 0)
+    for (from, to, often) in moves {
+        for (x, y) in [(from, to), (to, from)] {
+            p.first[x] -= 1
+            p.names[p.first[x]] = y
+            p.often[p.first[x]] = often
+        }
+    }
+    take p
+}
+
+// The register `x` would rather have: the one its likeliest partner holds that isn't `taken`.
+fn preferred(
+    hints: Partners,
+    x: u64,
+    locs: List[machine.Loc],
+    limits: Limits,
+    taken: Inline[u64, 4],
+) -> Option[u8] {
+    let mut near = NO_SPILL
+    let mut most = 0u64
+    let mut held: Option[u8] = None
+    let mut best = 0u64
+    if !list.is_empty(hints.first) {
+        for i in hints.first[x] .. hints.first[x + 1] {
+            let y = hints.names[i]
+            let often = hints.often[i]
+            if often > most {
+                near = y
+                most = often
+            }
+            if often <= best {
+                continue
+            }
+            if let machine.Reg(r) = locs[y] {
+                let k: u64 = int.widen(r)
+                if (taken[k / 64] & (1u64 << ir.narrow(k % 64))) == 0 && !shuns(limits, x, r) {
+                    held = Some(r)
+                    best = often
+                }
+            }
+        }
+    }
+    if held != None {
+        return held
     }
     let counts = shift_counts(limits, x, near)
     if !list.is_empty(limits.arg) && limits.arg[x] < machine.ARGS && counts <= ONCE {
@@ -191,8 +245,9 @@ fn register_limits(
         let mut needs_scan = false
         for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
             match b.insts[k] {
-                ir.Call(call: c) if !machine.inline_call(b, k)
-                    && machine.inline_task_guard(b, k) == None => {
+                ir.Call(
+                    call: c,
+                ) if !machine.inline_call(b, k) && machine.inline_task_guard(b, k) == None => {
                     let call = b.calls[int.widen(c.id)]
                     for j in 0u64 .. int.widen(call.args.len) {
                         let x = match b.args[int.widen(call.args.start) + j] {
@@ -213,7 +268,9 @@ fn register_limits(
                     needs_scan = true
                 }
                 _ => {
-                    if rdx_clobber(b, k) || r11_clobber(b, consts, k) || counted(b, consts, k) != None {
+                    if rdx_clobber(b, k)
+                        || r11_clobber(b, consts, k)
+                        || counted(b, consts, k) != None {
                         needs_scan = true
                     }
                 }
@@ -412,13 +469,17 @@ fn prefer_results(b: ir.Body, mut m: Limits, r: ir.Range) {
 
 fn rdx_clobber(b: ir.Body, k: u64) -> bool {
     match b.insts[k] {
-        ir.Call(..) => !machine.inline_call(b, k)
+        ir.Call(
+            ..,
+        ) => !machine.inline_call(b, k)
             || machine.inline_mul_wide(b, k)
             || machine.inline_div_wide(b, k),
         ir.Drop(..) => true,
-        ir.Binary(op: op, ty: ty, ..) => op == ir.Div
-            || op == ir.Rem
-            || (op == ir.Mul && ty == ir.U64),
+        ir.Binary(
+            op: op,
+            ty: ty,
+            ..,
+        ) => op == ir.Div || op == ir.Rem || (op == ir.Mul && ty == ir.U64),
         _ => false,
     }
 }
@@ -427,9 +488,11 @@ fn r11_clobber(b: ir.Body, consts: List[Option[u64]], k: u64) -> bool {
     match b.insts[k] {
         ir.Call(..) => !machine.inline_call(b, k),
         ir.Drop(..) => true,
-        ir.Binary(op: op, fail: f, ..) => op == ir.Div
-            || op == ir.Rem
-            || (f != None && counted(b, consts, k) != None),
+        ir.Binary(
+            op: op,
+            fail: f,
+            ..,
+        ) => op == ir.Div || op == ir.Rem || (f != None && counted(b, consts, k) != None),
         _ => false,
     }
 }
@@ -462,11 +525,13 @@ fn count_uses(b: ir.Body, names: u64, weight: List[u64], internal: bool, mut m: 
                         fail: None,
                         ..,
                     ) if l != r
-                        && (op == ir.Add
-                            || op == ir.Sub
-                            || op == ir.BitAnd
-                            || op == ir.BitOr
-                            || op == ir.BitXor) => Some(ir.value_name(r)),
+                        && (
+                            op == ir.Add
+                                || op == ir.Sub
+                                || op == ir.BitAnd
+                                || op == ir.BitOr
+                                || op == ir.BitXor
+                        ) => Some(ir.value_name(r)),
                     ir.Compare(left: l, right: r, ..) if l != r => Some(ir.value_name(r)),
                     _ => None,
                 }
@@ -709,8 +774,9 @@ fn price_saves(m: Limits, mut h: Homes) {
     }
     let mut cost: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x]
-            && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
+        if let machine.Reg(
+            r,
+        ) = h.locs[x] && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
             cost[int.widen(r)] += m.value[x]
             if !list.is_empty(m.across) && m.across[x] {
                 cost[int.widen(r)] += m.entered
@@ -719,8 +785,9 @@ fn price_saves(m: Limits, mut h: Homes) {
     }
     let mut slot: Inline[u64, 32] = [0; 32]
     for x in 0u64 .. list.len(h.locs) {
-        if let machine.Reg(r) = h.locs[x]
-            && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
+        if let machine.Reg(
+            r,
+        ) = h.locs[x] && (keeps(m.convention, r) || m.convention == X86Native && r == machine.R14) {
             let i: u64 = int.widen(r)
             if cost[i] <= 2 * m.entered {
                 if slot[i] == 0 {

@@ -301,9 +301,80 @@ fn defined_below(b: ir.Body, s: Sums, to: List[u64], k: Facts, q: Order, depth: 
         }
     }
     if let Some((ir.Sub, l, x)) = exact_parts(b, to, k, a) {
+        // `whole - x <= whole - y` whenever `y <= x` (and neither underflows).
+        if let Some((ir.Sub, l2, x2)) = exact_parts(b, to, k, c) && equal_words(s, l, l2) {
+            if defined_below(b, s, to, k, Order(low: x2, high: x, strict: q.strict), depth - 1) {
+                return true
+            }
+        }
         let shrinks = s.root[x] == PR_NONE && s.offset[x] > 0
         let whole = Order(low: l, high: c, strict: q.strict && !shrinks)
-        return defined_below(b, s, to, k, whole, depth - 1)
+        if defined_below(b, s, to, k, whole, depth - 1) {
+            return true
+        }
+    }
+    if k.at[a] != PR_NONE {
+        match b.insts[k.at[a]] {
+            ir.Binary(op: ir.BitAnd, left: l, right: x, ..) => {
+                let la = pr_resolve(to, ir.value_name(l))
+                let xa = pr_resolve(to, ir.value_name(x))
+                if defined_below(b, s, to, k, Order(low: la, high: c, strict: q.strict), depth - 1)
+                    || defined_below(
+                        b,
+                        s,
+                        to,
+                        k,
+                        Order(low: xa, high: c, strict: q.strict),
+                        depth - 1,
+                    ) {
+                    return true
+                }
+            }
+            ir.Binary(op: ir.Shr, ty: ty, left: l, right: x, ..)
+                | ir.Binary(op: ir.Div, ty: ty, left: l, right: x, ..) => {
+                let la = pr_resolve(to, ir.value_name(l))
+                let xa = pr_resolve(to, ir.value_name(x))
+                if (!rw_signed(ty) || more(k.top[la], k.top[xa]) <= 9223372036854775807)
+                    && defined_below(
+                        b,
+                        s,
+                        to,
+                        k,
+                        Order(low: la, high: c, strict: q.strict),
+                        depth - 1,
+                    ) {
+                    return true
+                }
+            }
+            ir.Binary(op: ir.Rem, ty: ty, left: l, right: x, ..) => {
+                let la = pr_resolve(to, ir.value_name(l))
+                let xa = pr_resolve(to, ir.value_name(x))
+                let nonneg = !rw_signed(ty)
+                    || (k.top[la] <= 9223372036854775807 && k.top[xa] <= 9223372036854775807)
+                if nonneg
+                    && (
+                        defined_below(
+                            b,
+                            s,
+                            to,
+                            k,
+                            Order(low: la, high: c, strict: q.strict),
+                            depth - 1,
+                        )
+                            || defined_below(
+                                b,
+                                s,
+                                to,
+                                k,
+                                Order(low: xa, high: c, strict: false),
+                                depth - 1,
+                            )
+                    ) {
+                    return true
+                }
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -324,6 +395,8 @@ fn exact_parts(b: ir.Body, to: List[u64], k: Facts, v: u64) -> Option[(ir.Binary
     Some((op, a, c))
 }
 
+const FACT_EDGES: u64 = 16
+
 // Whether `x <= y` at every point the edges into dominators of block `t` allow.
 fn below(
     b: ir.Body,
@@ -338,22 +411,47 @@ fn below(
     if defined_below(b, s, to, k, q, FACT_DEPTH) {
         return true
     }
+    if s.root[q.high] == PR_NONE {
+        let cap = most_at(b, f, idom, s, to, k, q.low, t, FACT_DEPTH)
+        let bound = s.offset[q.high]
+        if cap < bound || !q.strict && cap == bound {
+            return true
+        }
+    }
     let sum = exact_parts(b, to, k, q.low)
+    let mut edges: List[Order] = ir.empty_list()
     let mut node = t * 2
     for _ in 0u64 .. FACT_CLIMB {
         if let Some(o) = edge_order(b, f, s, to, k, node) {
             let strict = q.strict && !o.strict
             if equal_words(s, o.low, q.low)
-                && defined_below(b, s, to, k, Order(low: o.high, high: q.high, strict: strict), 1) {
+                && defined_below(
+                    b,
+                    s,
+                    to,
+                    k,
+                    Order(low: o.high, high: q.high, strict: strict),
+                    FACT_DEPTH,
+                ) {
                 return true
             }
             if equal_words(s, o.high, q.high)
-                && defined_below(b, s, to, k, Order(low: q.low, high: o.low, strict: strict), 1) {
+                && defined_below(
+                    b,
+                    s,
+                    to,
+                    k,
+                    Order(low: q.low, high: o.low, strict: strict),
+                    FACT_DEPTH,
+                ) {
                 return true
             }
-            // `x + y <= z` where `y <= z - x`.
-            if let Some((ir.Add, x, y)) = sum && !strict && room(b, s, to, k, o, x, y) == q.high {
+            // `x + y <= z` (or `< z`) where `o` bounds one term by `z - taken` and the other <= `taken`.
+            if let Some((ir.Add, x, y)) = sum && room_fits(b, s, to, k, o, x, y, q.high, q.strict) {
                 return true
+            }
+            if list.len(edges) < FACT_EDGES {
+                ir.push(mut edges, o)
             }
         }
         if node == 0 || idom[node] == PR_NONE {
@@ -361,16 +459,66 @@ fn below(
         }
         node = idom[node]
     }
+    // Two-hop transitive chains across dominating guards, e.g. `at <= stop <= len - 8`.
+    for o1 in edges {
+        if equal_words(s, o1.low, q.low) {
+            for o2 in edges {
+                if equal_words(s, o1.high, o2.low) {
+                    let strict = q.strict && !o1.strict && !o2.strict
+                    if defined_below(
+                        b,
+                        s,
+                        to,
+                        k,
+                        Order(low: o2.high, high: q.high, strict: strict),
+                        FACT_DEPTH,
+                    ) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
     false
 }
 
-// The word `x + y` stays within when `o` bounds one term by that word less the other.
+// Whether `x + y <= target` (or `< target` when `strict`) follows from `o` bounding one term
+// by `target - taken` with the other term at most `taken`.
+fn room_fits(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    o: Order,
+    x: u64,
+    y: u64,
+    target: u64,
+    strict: bool,
+) -> bool {
+    let Some((ir.Sub, whole, taken)) = exact_parts(b, to, k, o.high) else {
+        return false
+    }
+    if target != PR_NONE && !equal_words(s, whole, target) {
+        return false
+    }
+    let need = strict && !o.strict
+    if equal_words(s, o.low, x)
+        && defined_below(b, s, to, k, Order(low: y, high: taken, strict: need), 1) {
+        return true
+    }
+    equal_words(s, o.low, y)
+        && defined_below(b, s, to, k, Order(low: x, high: taken, strict: need), 1)
+}
+
+// The word `x + y` stays within when `o` bounds one term by that word less a value >= the other.
 fn room(b: ir.Body, s: Sums, to: List[u64], k: Facts, o: Order, x: u64, y: u64) -> u64 {
     let Some((ir.Sub, whole, taken)) = exact_parts(b, to, k, o.high) else {
         return PR_NONE
     }
-    let fits = equal_words(s, taken, x) && equal_words(s, o.low, y)
-        || equal_words(s, taken, y) && equal_words(s, o.low, x)
+    let fits = equal_words(s, o.low, x)
+        && defined_below(b, s, to, k, Order(low: y, high: taken, strict: false), 1)
+        || equal_words(s, o.low, y)
+            && defined_below(b, s, to, k, Order(low: x, high: taken, strict: false), 1)
     if fits {
         whole
     } else {
@@ -389,11 +537,31 @@ fn most(
     x: u64,
     t: u64,
 ) -> u64 {
+    most_at(b, f, idom, s, to, k, x, t, FACT_DEPTH)
+}
+
+fn most_at(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: Sums,
+    to: List[u64],
+    k: Facts,
+    x: u64,
+    t: u64,
+    depth: u64,
+) -> u64 {
     let mut top = k.top[x]
     let mut node = t * 2
     for _ in 0u64 .. FACT_CLIMB {
         if let Some(o) = edge_order(b, f, s, to, k, node) && o.low == x {
-            let high = k.top[o.high]
+            let high = if s.root[o.high] == PR_NONE {
+                s.offset[o.high]
+            } else if depth > 0 {
+                most_at(b, f, idom, s, to, k, o.high, t, depth - 1)
+            } else {
+                k.top[o.high]
+            }
             top = fewer(
                 top,
                 if o.strict && high > 0 {
@@ -408,7 +576,51 @@ fn most(
         }
         node = idom[node]
     }
-    top
+    if depth == 0 || k.at[x] == PR_NONE {
+        return top
+    }
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: fail, ..) = b.insts[k.at[x]] else {
+        return top
+    }
+    let a = most_at(b, f, idom, s, to, k, pr_resolve(to, ir.value_name(l)), t, depth - 1)
+    let y = pr_resolve(to, ir.value_name(r))
+    let c = most_at(b, f, idom, s, to, k, y, t, depth - 1)
+    let limit = greatest(ty)
+    let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
+    let plain = !rw_signed(ty) || a <= limit && c <= limit
+    let derived = match op {
+        ir.BitAnd => fewer(a, c),
+        ir.BitOr | ir.BitXor => filled(a | c),
+        ir.Add if word64 => option.unwrap_or(int.checked_add(a, c), 18446744073709551615),
+        ir.Add if plain && k.exact[x] => fewer(added(a, c), limit),
+        ir.Mul if word64 => option.unwrap_or(int.checked_mul(a, c), 18446744073709551615),
+        ir.Mul if plain && k.exact[x] => fewer(multiplied(a, c), limit),
+        ir.Sub if k.exact[x] && !k.signed[x] => a,
+        ir.Div if plain && s.root[y] == PR_NONE && s.offset[y] > 0 => a / s.offset[y],
+        ir.Div if plain => a,
+        ir.Rem if plain => fewer(a, more(c, 1) - 1),
+        ir.Shr if plain && s.root[y] == PR_NONE && s.offset[y] < direct_bits(ty) => {
+            a >> s.offset[y]
+        }
+        ir.Shr if plain => a,
+        ir.Shl if (word64 || plain && k.exact[x])
+            && s.root[y] == PR_NONE
+            && s.offset[y] < direct_bits(ty) => {
+            let sh = s.offset[y]
+            let ceiling = if word64 {
+                18446744073709551615u64
+            } else {
+                limit
+            }
+            if a <= (ceiling >> sh) {
+                a << sh
+            } else {
+                18446744073709551615
+            }
+        }
+        _ => 18446744073709551615,
+    }
+    fewer(top, derived)
 }
 
 // Whether a checked operation in block `t` always succeeds.

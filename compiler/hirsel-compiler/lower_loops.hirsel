@@ -61,8 +61,8 @@ type Counted: plain {
     wraps: bool
 }
 
-// The loops of a body whose memory stays as they find it but for plain stores.
-fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool) -> List[Turning] {
+// The loops of a body. When `strict` holds, memory stays as they find it but for plain stores.
+fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool, strict: bool) -> List[Turning] {
     let n = list.len(b.blocks)
     let idom = pr_idoms(f, n)
     let mut out: List[Turning] = ir.empty_list()
@@ -98,7 +98,7 @@ fn turning_loops(b: ir.Body, f: PrFlow, s: Sums, innermost: bool) -> List[Turnin
                 continue
             }
             ir.push(mut blocks, t)
-            fits = fits && !f.exc[t] && still_block(b, s, t)
+            fits = fits && !f.exc[t] && (!strict || still_block(b, s, t))
             if innermost && t != head {
                 for p in f.preds[t] {
                     fits = fits && !pr_dominates(idom, t, p)
@@ -208,8 +208,14 @@ fn turned(b: ir.Body, s: Sums, q: Turning) -> Turned {
 fn lasting(b: ir.Body, s: Sums, u: Turned, r: ir.ValueId, a: ir.AddressId) -> Option[HeldWord] {
     let mut at = held_at(b, s, a)?
     at.value = ir.value_name(r)
-    let listed = at.root < list.len(s.list) && (s.list[at.root] || s.list[at.value])
-    if !listed || at.packed || at.index != PR_NONE || at.offset % 8 != 0 || at.offset > LOOP_REACH {
+    let listed = (at.root < list.len(s.list) && s.list[at.root])
+        || (at.value < list.len(s.list) && s.list[at.value])
+    if !listed
+        || at.packed
+        || at.index != PR_NONE
+        || at.width != 8
+        || at.offset % 8 != 0
+        || at.offset > LOOP_REACH {
         return None
     }
     for x in u.stores {
@@ -241,8 +247,12 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
             }
             match inst {
                 ir.Read(result: r, address: a) => if let Some(at) = held_at(b, s, a) {
+                    let v = ir.value_name(r)
                     ir.push(mut out, at.root)
-                    hold(mut held, at, ir.value_name(r))
+                    if at.root < list.len(s.list) && s.bare_handle[at.root] && s.list[v] {
+                        ir.push(mut out, v)
+                    }
+                    hold(mut held, at, v)
                 },
                 ir.Store(address: a, value: v) => if let Some(at) = held_at(b, s, a) {
                     ir.push(mut out, at.root)
@@ -250,6 +260,19 @@ fn reached(b: ir.Body, f: PrFlow, s: Sums, t: u64, mut held: List[HeldWord]) -> 
                         hold(mut held, at, ir.value_name(v))
                     }
                 },
+                ir.Call(call: c) => {
+                    let row = b.calls[int.widen(c.id)]
+                    if let ir.Runtime(
+                        r,
+                    ) = row.callee && ir.spelled(b, r, "list_new") && row.results.len == 1 {
+                        ir.push(mut out, ir.value_name(b.pool[int.widen(row.results.start)]))
+                    } else {
+                        let target = list_reserve_target(b, s, row)
+                        if target != PR_NONE {
+                            ir.push(mut out, target)
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -304,16 +327,71 @@ fn fresh_read(mut w: ir.Body, from: u64, offset: u64, mut out: List[ir.Inst]) ->
     ir.value_name(r)
 }
 
-// `reuse_words` with the words of a list read before the loops that keep them.
+// A read of a whole local slot at offset 0.
+fn fresh_slot_read(mut w: ir.Body, slot: u64, mut out: List[ir.Inst]) -> u64 {
+    let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(
+            base: ir.SlotBase(ir.SlotId(id: ir.narrow(slot))),
+            steps: ir.Range(start: 0, len: 0),
+        ),
+    )
+    let r = fresh_value(mut w)
+    ir.push(mut out, ir.Place(address: a, fail: None))
+    ir.push(mut out, ir.Read(result: r, address: a))
+    ir.value_name(r)
+}
+
+// A store of `val` into the word `offset` bytes past `from`.
+fn fresh_store(
+    mut w: ir.Body,
+    from: u64,
+    offset: u64,
+    val: u64,
+    mut out: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    origin: ir.Origin,
+) {
+    let start = list.len(w.steps)
+    ir.push(mut w.steps, ir.Field(ir.narrow(offset / 8)))
+    let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(
+            base: ir.ValueBase(value_of(from)),
+            steps: ir.Range(start: ir.narrow(start), len: 1),
+        ),
+    )
+    ir.push(mut out, ir.Place(address: a, fail: None))
+    ir.push(mut origins, origin)
+    ir.push(mut out, ir.Store(address: a, value: value_of(val)))
+    ir.push(mut origins, origin)
+}
+
+// `reuse_words` with list header reads led before loops and growing list headers retained
+// across loop iterations.
 pkg fn reuse_led(b: ir.Body) -> Option[ir.Body] {
-    let Some(take led) = lead_reads(b) else {
-        return reuse_words(b)
+    let mut cur: Option[ir.Body] = lead_reads(b)
+    let reused = match view cur {
+        Some(w) => reuse_words(w),
+        None => reuse_words(b),
     }
-    let reused = reuse_words(led)
-    if reused == None {
-        return Some(take led)
+    if reused != None {
+        cur = take reused
     }
-    reused
+    let retained = match view cur {
+        Some(w) => retain_list_headers(w),
+        None => retain_list_headers(b),
+    }
+    if let Some(take r) = take retained {
+        let again = reuse_words(r)
+        if again != None {
+            return again
+        }
+        return Some(take r)
+    }
+    cur
 }
 
 // `split_loops`, and the copies without what their tests made needless.
@@ -336,12 +414,17 @@ fn lead_reads(b: ir.Body) -> Option[ir.Body] {
     let mut s = plain_sums(b)
     follow_sums(b, f, mut s)
     let mut w = ir.dup(b)
+    let b_values: u64 = int.widen(b.values)
+    let mut to: List[u64] = ir.empty_list()
+    pr_grow(mut to, b_values)
+    let mut gone: List[bool] = ir.empty_list()
+    ir.fill(mut gone, list.len(b.insts), false)
     let mut more: List[List[ir.Inst]] = list.with_capacity(list.len(b.blocks))
     for _ in b.blocks {
         ir.push(mut more, ir.empty_list())
     }
     let mut any = false
-    for q in turning_loops(b, f, s, false) {
+    for q in turning_loops(b, f, s, false, false) {
         if list.len(q.into) != 1 {
             continue
         }
@@ -349,20 +432,62 @@ fn lead_reads(b: ir.Body) -> Option[ir.Body] {
         let ir.Jump(_) = b.blocks[p].term else {
             continue
         }
+        let mut loop_still = true
+        let mut reserve_only = true
+        let mut reserved: List[u64] = ir.empty_list()
+        for t in q.blocks {
+            for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                let inst = b.insts[i]
+                if still_inst(b, s, inst) {
+                    continue
+                }
+                loop_still = false
+                if let ir.Call(call: c) = inst {
+                    let target = list_reserve_target(b, s, b.calls[int.widen(c.id)])
+                    if target != PR_NONE {
+                        ir.push(mut reserved, target)
+                        continue
+                    }
+                }
+                reserve_only = false
+            }
+        }
         let u = turned(b, s, q)
         let mut held: List[HeldWord] = ir.empty_list()
-        let known = reached(b, f, s, p, mut held)
+        let mut known = reached(b, f, s, p, mut held)
+        for v in 0u64 .. list.len(s.given_ptr) {
+            if s.given_ptr[v] {
+                ir.push(mut known, v)
+            }
+        }
+        for j in 0u64 .. list.len(known) {
+            if known[j] < b_values {
+                known[j] = pr_resolve(to, known[j])
+            }
+        }
+        for j in 0u64 .. list.len(held) {
+            if held[j].root < b_values {
+                held[j].root = pr_resolve(to, held[j].root)
+            }
+            if held[j].value < b_values {
+                held[j].value = pr_resolve(to, held[j].value)
+            }
+        }
         let mut led: List[(u64, u64)] = ir.empty_list()
         for t in q.blocks {
             for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if gone[i] {
+                    continue
+                }
                 let ir.Read(result: r, address: a) = b.insts[i] else {
                     continue
                 }
                 let Some(take at) = lasting(b, s, u, r, a) else {
                     continue
                 }
+                let is_slot = at.root >= s.names
                 let mut word = at
-                if u.within[at.root] {
+                if !is_slot && at.root < list.len(u.within) && u.within[at.root] {
                     word.root = PR_NONE
                     for (old, new) in led {
                         if old == at.root {
@@ -372,17 +497,45 @@ fn lead_reads(b: ir.Body) -> Option[ir.Body] {
                     if word.root == PR_NONE {
                         continue
                     }
+                } else if !is_slot && at.root < b_values {
+                    word.root = pr_resolve(to, at.root)
+                }
+                if !loop_still {
+                    let mut stays = own_word(s, at) && s.fixed_list[at.root]
+                    if !stays && reserve_only {
+                        stays = true
+                        for x in reserved {
+                            stays = stays && outgrown(s, at, x)
+                        }
+                    }
+                    if !stays {
+                        continue
+                    }
                 }
                 let mut value = word_held(held, word)
                 if value == PR_NONE {
-                    if !listed_in(known, word.root) {
+                    // Past the names a new value would pass for a slot.
+                    if !listed_in(known, word.root) || int.widen(w.values) >= s.names {
                         continue
                     }
-                    value = fresh_read(mut w, word.root, word.offset, mut more[p])
+                    if is_slot {
+                        if word.offset != 0 {
+                            continue
+                        }
+                        value = fresh_slot_read(mut w, at.root - s.names, mut more[p])
+                    } else {
+                        value = fresh_read(mut w, word.root, word.offset, mut more[p])
+                    }
+                    pr_grow(mut to, int.widen(w.values))
                     word.value = value
                     ir.push(mut held, word)
-                    any = true
                 }
+                if at.root < list.len(s.list) && s.bare_handle[at.root] && s.list[at.value] {
+                    ir.push(mut known, value)
+                }
+                to[at.value] = value
+                gone[i] = true
+                any = true
                 ir.push(mut led, (at.value, value))
             }
         }
@@ -392,20 +545,25 @@ fn lead_reads(b: ir.Body) -> Option[ir.Body] {
     }
     let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    let mut gone_w: List[bool] = list.with_capacity(list.len(b.insts))
     for t in 0u64 .. list.len(b.blocks) {
         let start = list.len(insts)
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
             ir.push(mut insts, b.insts[i])
             ir.push(mut origins, b.origins[i])
+            ir.push(mut gone_w, gone[i])
         }
         for inst in more[t] {
             ir.push(mut insts, inst)
             ir.push(mut origins, ir.origin(0, false, 0))
+            ir.push(mut gone_w, false)
         }
         w.blocks[t].insts = pk_range(start, list.len(insts))
     }
     w.insts = take insts
     w.origins = take origins
+    pr_grow(mut to, int.widen(w.values))
+    pr_apply(mut w, to, gone_w)
     Some(w)
 }
 
@@ -423,7 +581,7 @@ fn split_loops(b: ir.Body) -> Option[ir.Body] {
     follow_sums(b, f, mut s)
     let mut w = ir.dup(b)
     let mut any = false
-    for q in turning_loops(b, f, s, true) {
+    for q in turning_loops(b, f, s, true, true) {
         let mut size = 0u64
         for t in q.blocks {
             for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
@@ -965,6 +1123,36 @@ fn bound_of(
         if let Some(found) = bound_by(b, s, u, c, g, small, large, more, !fails) {
             return Some(found)
         }
+        // `small <= from - const`, as emitted by `range_within(at, count, len)`.
+        if u.def[large] != PR_NONE {
+            if let ir.Binary(
+                op: ir.Sub,
+                left: from,
+                right: x,
+                fail: None,
+                ty: ty,
+                ..,
+            ) = b.insts[u.def[large]] && (ty == ir.I64 || ty == ir.U64) {
+                let sub = ir.value_name(x)
+                if s.root[sub] == PR_NONE && s.offset[sub] <= LOOP_REACH {
+                    if let Some(
+                        found,
+                    ) = bound_by(
+                        b,
+                        s,
+                        u,
+                        c,
+                        g,
+                        small,
+                        ir.value_name(from),
+                        more + s.offset[sub],
+                        !fails,
+                    ) {
+                        return Some(found)
+                    }
+                }
+            }
+        }
         // What a list has left past an index, against a constant.
         if s.root[small] != PR_NONE || u.def[large] == PR_NONE || s.offset[small] > LOOP_REACH {
             continue
@@ -1002,10 +1190,10 @@ fn bound_by(
         return None
     }
     let mut line = line_of(b, s, u, c, g, small, LOOP_DEPTH)?
-    if line.scale == 0 && line.from == PR_NONE {
+    line.offset += more
+    if line.scale == 0 && line.from == PR_NONE && (line.offset == 0 || large == PR_NONE) {
         return None
     }
-    line.offset += more
     Some((line, front_name(u, g, large), holds))
 }
 
@@ -1117,8 +1305,15 @@ fn lead(
                     }
                     test_due(b, s, q, u, mut g, mut w)
                 }
-                word.root = carry(b, s, u, mut g, mut w, at.root)
-                value = fresh_read(mut w, word.root, word.offset, mut g.insts)
+                if at.root >= s.names {
+                    if word.offset != 0 {
+                        return true
+                    }
+                    value = fresh_slot_read(mut w, at.root - s.names, mut g.insts)
+                } else {
+                    word.root = carry(b, s, u, mut g, mut w, at.root)
+                    value = fresh_read(mut w, word.root, word.offset, mut g.insts)
+                }
                 word.value = value
                 ir.push(mut g.held, word)
                 ir.push(mut g.known, word.root)
