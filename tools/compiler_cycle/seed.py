@@ -160,10 +160,10 @@ def guest_producer(package: Path | str = PACKAGE) -> GuestProducer:
     return GuestProducer(manifest, tuple(sources))
 
 
-def elf_dependencies(data: bytes) -> tuple[list[bytes], list[str]]:
-    """Read x86-64 ELF program headers for PT_INTERP and DT_NEEDED."""
-    if data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != b"\x3e\0":
-        raise ValueError("expected an x86-64 ELF")
+def elf_dependencies(data: bytes, machine: str) -> tuple[list[bytes], list[str]]:
+    """Read `machine`'s ELF program headers for PT_INTERP and DT_NEEDED."""
+    if data[:7] != b"\x7fELF\x02\x01\x01" or data[18:20] != {"x86_64": b"\x3e\0", "aarch64": b"\xb7\0"}[machine]:
+        raise ValueError(f"expected an {machine} ELF")
     (phoff,) = struct.unpack_from("<Q", data, 32)
     stride, count = struct.unpack_from("<HH", data, 54)
     if stride != 56 or not count or phoff + count * stride > len(data):
@@ -227,11 +227,11 @@ def macho_dependencies(data: bytes) -> list[str]:
 def check_seed_image(path: Path, host: tuple[str, str]) -> None:
     """Refuse a seed executable that cannot run standalone on `host`.
 
-    Linux x86-64 takes a static x86-64 ELF. macOS arm64 takes a signed arm64 Mach-O that links only libSystem."""
+    Linux takes a static ELF for its machine. macOS arm64 takes a signed arm64 Mach-O that links only libSystem."""
     try:
         data = path.read_bytes()
-        if host == ("linux", "x86_64"):
-            ok = elf_dependencies(data) == ([], [])
+        if host in (("linux", "x86_64"), ("linux", "aarch64")):
+            ok = elf_dependencies(data, host[1]) == ([], [])
         elif host == ("darwin", "arm64"):
             ok = macho_dependencies(data) == ["/usr/lib/libSystem.B.dylib"]
         else:
@@ -263,6 +263,7 @@ def read_sources(compiler_root: Path):
 # Host helpers each seed carries for the CI jobs on that host.
 NATIVE_HELPERS = {
     ("linux", "x86_64"): (),
+    ("linux", "aarch64"): (),
     ("darwin", "arm64"): (),
 }
 NATIVE_SEEDS = {

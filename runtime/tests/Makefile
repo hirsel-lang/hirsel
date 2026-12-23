@@ -9,7 +9,7 @@ TARGET = darwin-arm64
 SDK = $(shell xcrun --sdk macosx --show-sdk-path)/usr/lib/libSystem.tbd
 else
 OS = linux
-TARGET = linux-x86_64
+TARGET = linux-$(subst aarch64,arm64,$(shell uname -m))
 endif
 
 .PHONY: all
