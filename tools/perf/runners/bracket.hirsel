@@ -22,6 +22,8 @@ pub type Arm: key {
     name: String,
     commit: String,
     landed: Option[u64],
+    helpers: List[String],
+    libraries: List[String],
     kit: Option[String]
 }
 
@@ -169,7 +171,26 @@ fn arm_of(j: std.json.Json) -> Result[Arm, String] {
         Ok(n) => n,
         Error(_) => return Error("arm \(name): landed is not a Unix time"),
     }
-    Ok(Arm(name: name, commit: commit, landed: landed, kit: path_or_none(j, "kit")?))
+    let helpers = words_of(j, "helpers")?
+    let libraries = words_of(j, "libraries")?
+    let mut files = clone(helpers)
+    for path in libraries {
+        list.push(mut files, clone(path))
+    }
+    distinct(files, "shipped file")?
+    for path in files {
+        if !below(path) || string.contains(path, "//") || string.contains(path, "/./") {
+            return Error("invalid file \(path)")
+        }
+    }
+    Ok(Arm(
+        name: name,
+        commit: commit,
+        landed: landed,
+        helpers: helpers,
+        libraries: libraries,
+        kit: path_or_none(j, "kit")?,
+    ))
 }
 
 fn source_of(j: std.json.Json) -> Result[Source, String] {
@@ -487,6 +508,8 @@ pub fn plan_text(p: Plan) -> String {
         if let Some(t) = a.landed {
             std.json.builder_field_u64(mut b, "landed", t)
         }
+        write_words(mut b, "helpers", a.helpers)
+        write_words(mut b, "libraries", a.libraries)
         std.json.builder_field_opt_str(mut b, "kit", a.kit)
         std.json.end_object(mut b)
     }
@@ -704,6 +727,11 @@ pub fn script(p: Plan) -> String {
         }
     }
     string.push(mut out, "arms\n")
+    for a in p.arms {
+        for path in a.libraries {
+            string.push(mut out, "library arms/\(a.name)/\(path)\n")
+        }
+    }
     for x in p.sources {
         let pin = match x.pin {
             At(c) => "at \(c)",
@@ -796,6 +824,7 @@ pub type Window {
     stopped: bool,
     /// The digest and size of every executable, by its path below the bundle.
     exes: Map[String, (String, u64)],
+    libraries: Map[String, (String, u64)],
     /// Every kit's compiler digest, the commit it was built from and the digest of all its files,
     /// by arm.
     kits: Map[String, (String, String, String)],
@@ -861,6 +890,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
         ended_at: 0u64,
         stopped: false,
         exes: map.new(),
+        libraries: map.new(),
         kits: map.new(),
         sources: list.new(),
         failed: list.new(),
@@ -893,6 +923,12 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                 w.cpu = clone(f[2])
                 w.kernel = clone(f[3])
             },
+            "library" if n
+                == 4u64 => map.insert(
+                mut w.libraries,
+                clone(f[1]),
+                (clone(f[2]), whole(f[3], "library size")?),
+            ),
             "exe" if n
                 == 4u64 => map.insert(
                 mut w.exes,
@@ -1020,7 +1056,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                 if wants[ci] == None {
                     wants[ci] = Some(clone(f[6]))
                 }
-                match run_of(c, a, round, f, mut said, here) {
+                match run_of(c, a, p.arms[a].helpers, round, f, mut said, here) {
                     Ok(take r) => {
                         if wants[ci] != Some(clone(f[6])) {
                             failing(
@@ -1078,6 +1114,7 @@ fn index_of(cases: List[Case], name: String) -> Option[u64] {
 fn run_of(
     c: Case,
     arm: u64,
+    helpers: List[String],
     round: u64,
     f: List[String],
     mut said: Map[String, String],
@@ -1095,6 +1132,7 @@ fn run_of(
             map.remove(mut said, "work \(f[1])"),
             here,
             c.state,
+            helpers,
             map.remove(mut said, "job \(f[1])"),
         )?,
         product: None,
@@ -1309,6 +1347,7 @@ pub type Level: key {
 
 /// What one arm's runs of a case measured themselves, compared with nothing.
 pub type Levels {
+    shipped: Option[(u64, u64, u64)],
     runs: u64,
     rows: List[(String, Level)]
 }
@@ -1401,7 +1440,9 @@ fn program_of(
     }
     for b in bs {
         if b.arm == arm && b.exe == exe && b.identity == digest {
-            return Ok((clone(digest), size))
+            let (_, helpers) = shipped_bytes(a.name, a.helpers, w.exes, exe)?
+            let (_, libraries) = shipped_bytes(a.name, a.libraries, w.libraries, exe)?
+            return Ok(("\(digest)\(helpers)|\(libraries)", size))
         }
     }
     Error(Broken("\(path) is not the executable its build recorded"))
@@ -1610,7 +1651,7 @@ fn levels(w: Window, ci: u64, arm: u64) -> Levels {
             list.push(mut rows, (string.from(name), l))
         }
     }
-    Levels(runs: runs, rows: rows)
+    Levels(shipped: None, runs: runs, rows: rows)
 }
 
 /// What the parent did to itself in one case: the change within each block, and its median
@@ -1795,8 +1836,18 @@ fn scored(p: Plan, w: Window, bs: List[Built], ci: u64) -> Result[Scored, Refusa
     let mut own: List[Levels] = list.new()
     let mut row: List[Effect] = list.new()
     for a in 0u64 .. list.len(p.arms) {
-        let _ = program_of(p, w, bs, ci, a)?
-        list.push(mut own, levels(w, ci, a))
+        let (_, size) = program_of(p, w, bs, ci, a)?
+        let mut l = levels(w, ci, a)
+        if p.cases[ci].state != None {
+            let arm = view p.arms[a]
+            let (helpers, _) = shipped_bytes(arm.name, arm.helpers, w.exes, p.cases[ci].exe)?
+            let (
+                libraries,
+                _,
+            ) = shipped_bytes(arm.name, arm.libraries, w.libraries, p.cases[ci].exe)?
+            l.shipped = Some((size, helpers, libraries))
+        }
+        list.push(mut own, take l)
         if a > 0u64 {
             list.push(mut row, effect(p, w, bs, ci, a)?)
         }
