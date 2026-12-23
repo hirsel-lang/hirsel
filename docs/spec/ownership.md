@@ -380,6 +380,9 @@ Some views have an explicit extent.
   value reaches it ([LANG-6](language.md#lang-6-evaluation-order));
 - a parameter view: for the call.
 
+What `?` or `?=>` takes out of a value keeps the anchors of that value, so a block that ends in
+`rows(xs)?` gives a value that reads `xs`, and `xs` may not be a local of that block.
+
 A view of a record reads its fields as views, and a view of a `Box`, `Rc`, `Arc` or `Shared`
 reads as a view of its payload, with the same anchors. Such a **holder** is used as itself wherever
 its own type fits, and wherever it does not, through its payloads, outermost first, as far
