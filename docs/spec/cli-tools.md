@@ -1016,8 +1016,8 @@ The client discovers signers in this order and reports the one it chose:
    Ed25519-family keys, then `~/.ssh/id_ed25519`.
 
 The key store holds Ed25519 keys as RFC 8410 PKCS#8 and ML-DSA-65 keys as RFC 9881 seed-only
-PKCS#8, one file per scope named by the scope with `/` written as `_`, mode 0600. Without an
-explicit signer the client signs with the **least-privileged** candidate whose grant permits
+PKCS#8, one file per scope named by the scope with `/` written as `_`. Each must be a regular
+file owned by the user running the command, mode 0600. Without an explicit signer the client signs with the **least-privileged** candidate whose grant permits
 the action: a publisher listing packages, then a publisher for every package, then a
 publisher with `advise`, then an owner. Ties go to discovery order. A publish therefore signs
 with a publisher key whenever one holds a grant, and owner keys sign only grant changes,

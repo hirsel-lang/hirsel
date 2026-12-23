@@ -23,12 +23,12 @@ refresh:
 	file=$$(printf '%s' "$$new" | sed 's|^..|&/|'); \
 	mkdir -p "core/vendor/$${file%/*}"; \
 	cp "$$work/store/$$file" "core/vendor/$$file"; \
-	for manifest in compiler/hirsel-{cli-args,git-workspace,git-impact,git-changes,git-changes/agent}/hirsel.hdata core/net_client/hirsel.hdata tools/{hirsel-ci,perf/cli}/hirsel.hdata; do \
+	for manifest in compiler/hirsel-{cli-args,git-workspace,git-impact,git-changes,git-changes/agent}/hirsel.hdata tools/{hirsel-ci,perf/cli}/hirsel.hdata; do \
 		grep -Fq "sha256:$$old" "$$manifest"; \
 		sed "s/sha256:$$old/sha256:$$new/g" "$$manifest" > "$$work/new"; \
 		cat "$$work/new" > "$$manifest"; \
 	done; \
-	for package in compiler core/net_client tools/perf tools/hirsel-ci; do \
+	for package in compiler tools/perf tools/hirsel-ci; do \
 		"$$HIRSEL" lock "$$package" --offline --package-store core/vendor; \
 	done; \
 	if test "$$new" != "$$old"; then rm "core/vendor/$$(printf '%s' "$$old" | sed 's|^..|&/|')"; fi; \

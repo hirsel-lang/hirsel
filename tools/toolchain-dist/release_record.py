@@ -110,13 +110,13 @@ def git_material(commit):
         return subprocess.check_output(['git', 'cat-file', 'blob', f'{commit}:{path}'], cwd=ROOT)
 
     roots = set()
-    for path in ('core/net_client/hirsel.lock', 'compiler/hirsel.lock', 'compiler/hirsel-cli-args/hirsel.hdata'):
+    for path in ('compiler/hirsel.lock', 'compiler/hirsel-cli-args/hirsel.hdata'):
         start = (r'package:\s*"hirsel\.ai/git",\s*major:\s*1,' if path.endswith('.hdata') else
                  r'\("hirsel\.ai/git@1",\s*LockRow\(\s*kind:\s*Published\(\s*version:\s*"[^"]+",')
         pins = re.findall(start + r'\s*root:\s*"sha256:([a-f0-9]{64})"', blob(path).decode())
         check(len(pins) == 1, f"missing or ambiguous Git library in {path}")
         roots.add(pins[0])
-    check(len(roots) == 1, "compiler and network Git roots differ")
+    check(len(roots) == 1, "compiler Git roots differ")
     root, = roots
     shard = f'vendor/{root[:2]}/{root[2:]}'
     data = blob('core/' + shard)

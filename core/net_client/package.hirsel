@@ -1,5 +1,3 @@
-const DISCOVERY: String = "/info/refs?service=git-upload-pack"
-
 fn get(url: String, take headers: List[std.http_client.Header]) -> std.http_client.Fetch {
     let mut fields = take headers
     list.push(mut fields, field("Accept-Encoding", b"identity"))
@@ -99,8 +97,7 @@ pub fn registry_bytes(
 // Redirects return control to the paid scope. A different origin needs fresh authority.
 pub opaque type Follow: send {
     route: client.Route,
-    count: u64,
-    goal: Option[Goal]
+    count: u64
 }
 
 pub fn destination(f: Follow) -> View[client.Route] in f {
@@ -132,7 +129,7 @@ fn archive_hop(
             }
             let route: client.Route = Archive(client.location(r)?)
             let _ = client.endpoint(route)?
-            return Ok(Redirect(Follow(route: take route, count: hops + 1, goal: None)))
+            return Ok(Redirect(Follow(route: take route, count: hops + 1)))
         },
         _ => {},
     }
@@ -168,184 +165,4 @@ pub fn archive_redirect(
         return Error(Denied)
     }
     archive_hop(s, url, prior.count, deadline_ns, connect_ns, silence_ns)
-}
-
-type Operation: send =
-    Discover
-    | ListRefs(git.wire.Capabilities, List[String])
-    | Upload(git.wire.Capabilities, String)
-
-pub type Outcome: send = Answer(git.wire.Reply) | Moved(Follow)
-
-fn git_redirect(r: client.Response, code: u16, hops: u64) -> Result[Follow, client.Error] {
-    if hops >= 3 {
-        return Error(Protocol("too many redirects"))
-    }
-    let next = client.location(r) ?=> |_| Protocol("the server answered \(code)")
-    let shown = git.wire.quote(string.as_bytes(next))
-    if !std.string.starts_with(next, "https://") {
-        return Error(Protocol("redirected to \(shown), which is not https"))
-    }
-    if !std.string.ends_with(next, DISCOVERY) {
-        return Error(Protocol("redirected to \(shown), which is not a Git endpoint"))
-    }
-    let route: client.Route = Git(clone(string.slice(
-        next,
-        0,
-        string.byte_len(next) - string.byte_len(DISCOVERY),
-    )))
-    let _ = client.endpoint(route)
-        ?=> |_| Protocol("redirected to \(shown), which is not a Git endpoint")
-    Ok(Follow(route: take route, count: hops + 1, goal: None))
-}
-
-fn git_request(
-    repository: String,
-    op: Operation,
-) -> Result[(std.http_client.Fetch, git.wire.Request), client.Error] {
-    let mut headers: List[std.http_client.Header] = [field("Git-Protocol", b"version=2")]
-    let (take data, take parser) = match op {
-        Discover => return Ok((get("\(repository)\(DISCOVERY)", take headers), git.wire.Discover)),
-        ListRefs(
-            caps,
-            prefixes,
-        ) => (git.wire.listing(caps, prefixes), git.wire.ListRefs(caps.format)),
-        Upload(
-            caps,
-            rev,
-        ) => (git.wire.fetch(caps, rev) ?=> Protocol, git.wire.Upload(caps.format, clone(rev))),
-    }
-    list.push(mut headers, field("Accept-Encoding", b"identity"))
-    list.push(mut headers, field("Content-Type", b"application/x-git-upload-pack-request"))
-    list.push(mut headers, field("Accept", b"application/x-git-upload-pack-result"))
-    let request = std.http_client.Fetch(
-        method: "POST",
-        url: "\(repository)/git-upload-pack",
-        headers: take headers,
-        body: [Plain(take data)],
-    )
-    Ok((take request, take parser))
-}
-
-fn git_failure(take e: client.Error) -> client.Error {
-    match e {
-        Transport(Http(Deadline))
-            | Transport(Uncertain(Deadline))
-            | Transport(
-                Http(Receive(TimedOut)),
-            ) => return Protocol("the server sent nothing for 60 s"),
-        _ => {},
-    }
-    take e
-}
-
-fn git_hop(
-    s: client.Session,
-    repository: String,
-    op: Operation,
-    take store: Option[HostFile],
-    hops: u64,
-    mut budget: git.wire.Budget,
-    deadline_ns: u64,
-    connect_ns: u64,
-    silence_ns: u64,
-) -> Result[Outcome, client.Error] waits {
-    let Git(bound) = client.authority(s) else {
-        return Error(Denied)
-    }
-    if bound != repository {
-        return Error(Denied)
-    }
-    let (take req, take request) = git_request(repository, op)?
-    let mut r = client.issue(s, req, hops, deadline_ns, connect_ns, silence_ns) ?=> git_failure
-    {
-        let h = client.head(r)
-        let code = std.http_client.status(h)
-        if code >= 300 && code < 400 {
-            if let Discover = op {
-                return Ok(Moved(git_redirect(r, code, hops)?))
-            }
-        }
-        if code == 401 || code == 403 {
-            return Error(Protocol(
-                "the repository does not exist or requires authentication; no Git credential was sent",
-            ))
-        }
-        if code != 200 {
-            return Error(Protocol("the server answered \(code)"))
-        }
-        for i in 0 .. std.http_client.field_count(h) {
-            let (key, value) = option.unwrap(std.http_client.field_at(h, i))
-            if std.http1.equal_ascii(key, b"content-encoding") {
-                return Error(Protocol(
-                    "the server answered with Content-Encoding \(git.wire.quote(value))",
-                ))
-            }
-        }
-    }
-    let advertised = std.http_client.advertised_length(client.head(r))
-    let mut received = 0u64
-    let mut parser = git.wire.response(request, false, take store)
-    let mut buf: Bytes = list.with_capacity(65536)
-    loop {
-        list.clear(mut buf)
-        let size = client.read(mut r, mut buf) ?=> git_failure
-        if size == 0 {
-            break
-        }
-        let done = git.wire.consume(mut parser, mut budget, buf) ?=> Protocol
-        received += size
-        // At an exact HTTP boundary, consume EOF so the pool can reuse the connection.
-        // Never drain an untrusted suffix after a protocol flush.
-        if done && advertised != Some(received) {
-            break
-        }
-    }
-    let answer = git.wire.finish(take parser) ?=> Protocol
-    let Upload(_, rev) = op else {
-        return Ok(Answer(take answer))
-    }
-    let Received(take pack) = take answer else {
-        return Error(Protocol("the server sent a malformed fetch response"))
-    }
-    let mut whole = take pack
-    let _ = git.wire.root(mut whole, rev) ?=> Protocol
-    Ok(Answer(Received(take whole)))
-}
-
-fn git_exchange(
-    s: client.Session,
-    repository: String,
-    op: Operation,
-    take store: Option[HostFile],
-    mut budget: git.wire.Budget,
-    deadline_ns: u64,
-    connect_ns: u64,
-    silence_ns: u64,
-) -> Result[Outcome, client.Error] waits {
-    git_hop(s, repository, op, take store, 0, mut budget, deadline_ns, connect_ns, silence_ns)
-}
-
-fn git_follow(
-    s: client.Session,
-    take prior: Follow,
-    mut budget: git.wire.Budget,
-    deadline_ns: u64,
-    connect_ns: u64,
-    silence_ns: u64,
-) -> Result[Outcome, client.Error] waits {
-    let Git(repository) = view prior.route else {
-        return Error(Denied)
-    }
-    git_hop(
-        s,
-        repository,
-        Discover,
-        None,
-        prior.count,
-        mut budget,
-        deadline_ns,
-        connect_ns,
-        silence_ns,
-    )
 }

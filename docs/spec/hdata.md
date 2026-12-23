@@ -725,8 +725,8 @@ For example:
 user_v1.Config(
     routes: [],
     git_auth: [
-        GitAuth(repository: "https://git.example/owner/lib.git", credential: BearerFile("/run/secrets/git-bearer")),
-        GitAuth(repository: "https://git.example/owner/other.git", credential: BasicTokenFile(user: "ci", file: "/run/secrets/git-password")),
+        GitAuth(repository: "https://git.example/owner/lib.git", credential: BearerFile("/home/ada/.config/hirsel/git-bearer")),
+        GitAuth(repository: "https://git.example/owner/other.git", credential: BasicTokenFile(user: "ci", file: "/home/ada/.config/hirsel/git-password")),
     ],
 )
 ```
@@ -734,9 +734,21 @@ user_v1.Config(
 `BearerFile` supplies a Bearer token. `BasicTokenFile` uses the file's token as
 its password and a public username that is nonempty and contains no colon or
 control character. A path must be absolute. On use the file must open without
-following a final symlink, be a regular file owned by the operator with no
-group or other access, and be at most 16 KiB. After removing at most one final LF
-or CRLF, it must contain a nonempty printable ASCII token without whitespace.
+following a final symlink, be a regular file owned by the user running the
+command with no group or other access, and be at most 16 KiB. After removing at
+most one final LF or CRLF, it must contain a nonempty printable ASCII token
+without whitespace.
+
+Copy a mounted secret into a directory of the user who runs `hirsel`, and name the
+copy in `git_auth`:
+
+```sh
+install -m 600 /run/secrets/git-bearer ~/.config/hirsel/git-bearer
+```
+
+The mounted file itself is refused when it is a link, belongs to root or is readable by
+all, because then someone other than that user can replace or read the token. The refusal
+names the file, what is wrong and the command that corrects it.
 
 An entry matches the entire HTTPS repository path (including any `.git`),
 case-insensitive ASCII host and effective port. Duplicate routes are refused.
