@@ -42,11 +42,12 @@ fn data_rejects_changes() -> Result[(), String] {
         "a.B((1,),\n// note\n2)",
         "a.B((1,), // note\n\n2)",
     ] {
-        let Error(Changed) = verify_data(before, bytes_of(wrong), limits) else {
+        let Error(Changed(..)) = verify_data(before, Formatted(text: bytes_of(wrong), anchors: []), limits) else {
             return Error(clone(wrong))
         }
     }
-    verify_data(before, bytes_of("a.B(\n    (1,), // note\n    2,\n)\n"), limits) ?=> |_| "layout"
+    let moved = Formatted(text: bytes_of("a.B(\n    (1,), // note\n    2,\n)\n"), anchors: [])
+    verify_data(before, moved, limits) ?=> |_| "layout"
     let Error(Invalid(r)) = data(bytes_of("a.B("), limits) else {
         return Error("missing delimiter")
     }
@@ -59,27 +60,91 @@ fn data_rejects_changes() -> Result[(), String] {
 }
 
 /// bug: Whitespace can change which expression a return consumes, or move a doc comment.
-/// oracle: The parsed expressions, significant commas and comment attachments survive the edit.
+/// A formatter that stops on a valid file does not say where.
+/// oracle: The parsed expressions, significant commas and comment attachments survive the edit, and the refusal names the first original token the edit changed.
 @test
 fn source_rejects_changes() -> Result[(), String] {
     let limit = source.hdata.limits().bytes
     for (
         original,
         wrong,
+        site,
     ) in [
-        ("fn f() {}", "fn f() {"),
-        ("fn f() { 1 }", "fn f() { 2 }"),
-        ("fn f() { return\n(x) }", "fn f() { return (x) }"),
-        ("fn f() {} /// doc\nfn g() {}", "fn f() {}\n/// doc\nfn g() {}"),
-        ("type T { t: ((u8,),u8) }", "type T { t: ((u8),u8) }"),
-        ("fn f() { ((1,),2) }", "fn f() { ((1),2) }"),
-        ("fn f() { g(x\n// side\n,) }", "fn f() { g(x,\n// side\n) }"),
+        ("fn f() {}", "fn f() {", "1:1"),
+        ("fn f() { 1 }", "fn f() { 2 }", "1:10-11"),
+        ("fn f() { return\n(x) }", "fn f() { return (x) }", "1:10-16"),
+        ("fn f() {} /// doc\nfn g() {}", "fn f() {}\n/// doc\nfn g() {}", "1:11-18"),
+        ("type T { t: ((u8,),u8) }", "type T { t: ((u8),u8) }", "1:1-5"),
+        ("fn f() { ((1,),2) }", "fn f() { ((1),2) }", "1:12-13"),
+        ("fn f() { g(x\n// side\n,) }", "fn f() { g(x,\n// side\n) }", "2:1-8"),
     ] {
         let m = parsed(bytes_of(original), limit, Source) ?=> |_| "input"
         let f = file(m, limit) ?=> |_| "tokens"
-        let Error(Changed) = verify_program(m, f, [], bytes_of(wrong), limit) else {
-            return Error(clone(wrong))
+        let edited = Formatted(text: bytes_of(wrong), anchors: [])
+        let Error(change) = verify_program(m, f, [], edited, limit) else { return Error(clone(wrong)) }
+        let (status, shown) = diagnostic("x.hirsel", bytes_of(original), change)
+        if status != 70 || !string.starts_with(shown, "x.hirsel:\(site): the formatter stopped here") {
+            return Error("\(wrong): \(shown)")
         }
+    }
+    let joined = "type A = u64\ntype B = u8"
+    let m = parsed(bytes_of(joined), limit, Source) ?=> |_| "input"
+    let f = file(m, limit) ?=> |_| "tokens"
+    let mut separators: List[u64] = list.new()
+    let mut plan = program_rows(m, f, mut separators) ?=> |_| "rows"
+    plan[separators[0]].gap = SPACE
+    let done = render(m.source, f.tokens, take plan, limit) ?=> |_| "render"
+    let Error(change) = verify_program(m, f, separators, done, limit) else { return Error("joined items") }
+    let (_, shown) = diagnostic("x.hirsel", bytes_of(joined), change)
+    assert(string.starts_with(shown, "x.hirsel:2:1-5: the formatter stopped here"))
+    assert(string.contains(shown, "expected the end of the line"))
+    Ok(())
+}
+
+/// bug: An item that opens with a word the formatter does not know joins the line above, or a line inside an item is split off as an item of its own.
+/// oracle: One blank line stands between any two items the grammar has, and none stands inside one.
+@test
+fn items_separate_and_stay_whole() -> Result[(), String] {
+    let limit = source.hdata.limits().bytes
+    let items = [
+        "fn f() {}",
+        "pub fn f() {}",
+        "pkg fn f() {}",
+        "cold fn f() {}",
+        "pub secret fn f() {}",
+        "secret fn f() {}",
+        "@test\nfn f() {}",
+        "clone(x: X) {\n    x\n}",
+        "clone[T](x: X[T]) {\n    x\n}",
+        "const N: u64 = 1",
+        "bound B = ordered",
+        "type A = u64",
+        "type S = A | B",
+        "@validate(ok)\ntype V {\n    id: u64\n}",
+        "resource type R {\n    id: u64\n}",
+        "scoped type D[Op] {\n    id: u64\n}",
+        "pub scoped type D {\n    id: u64\n}",
+        "pub opaque type O {\n    id: u64\n}",
+    ]
+    for first in items {
+        for second in items {
+            let expected = "\(first)\n\n\(second)\n"
+            for given in ["\(first)\n\(second)", clone(expected)] {
+                let Ok(done) = program(bytes_of(given), limit, Source) else {
+                    return Error("refused \(given)")
+                }
+                if done.text != string.as_bytes(expected) { return Error("wrong layout of \(given):\n\(string.lossy_utf8(done.text))") }
+            }
+        }
+    }
+    for (given, expected) in [
+        ("const A: u64 = if B { 1 } else { 2 }", "const A: u64 = if B {\n    1\n} else {\n    2\n}\n"),
+        ("const A: u64 = match B { _ => 1 } + 2", "const A: u64 = match B {\n    _ => 1\n}\n    + 2\n"),
+        ("type F =\n    fn(u64) -> u64", "type F = fn(u64) -> u64\n"),
+        ("type K:key{id:u64}drop(k)noalloc{}", "type K: key {\n    id: u64\n} drop(k) noalloc {}\n"),
+    ] {
+        let Ok(done) = program(bytes_of(given), limit, Source) else { return Error("refused \(given)") }
+        if done.text != string.as_bytes(expected) { return Error("wrong layout of \(given):\n\(string.lossy_utf8(done.text))") }
     }
     Ok(())
 }
@@ -196,27 +261,23 @@ fn stdin_refusals_keep_the_rule_spelling_and_scalar_range() -> Result[(), String
         let Error(refusal) = program(clone(input), limit, Source) else {
             return Error("accepted input for \(expected)")
         }
-        let Some(actual) = stdin_diagnostic(input, refusal) else {
-            return Error("missing diagnostic for \(expected)")
-        }
-        assert(actual == expected)
+        assert(diagnostic("<stdin>", input, refusal) == (1u8, clone(expected)))
     }
-    assert(stdin_diagnostic(b"", Changed) == None)
-    assert(stdin_diagnostic(b"", TooLarge) == Some("<stdin>:1:1: LANG-4: source exceeds size limit\n"))
+    assert(diagnostic("<stdin>", b"", TooLarge) == (1u8, "<stdin>:1:1: LANG-4: source exceeds size limit\n"))
     let bad = bytes_of("// header\r\nfn bad() { \"  é→😀  \" # }\r\n")
     let Error(refusal) = program(clone(bad), limit, Source) else {
         return Error("accepted bad scalar input")
     }
     assert(
         diagnostic("dir/bad.hirsel", bad, refusal)
-            == Some("dir/bad.hirsel:2:22-23: LANG-1: invalid source character\n"),
+            == (1u8, "dir/bad.hirsel:2:22-23: LANG-1: invalid source character\n"),
     )
     let Error(broken) = program(b"fn broken(", limit, Source) else {
         return Error("accepted broken input")
     }
     assert(
         diagnostic("./broken.hirsel", b"fn broken(", broken)
-            == Some("./broken.hirsel:1:11: LANG-5: expected `)` to close `(`\n"),
+            == (1u8, "./broken.hirsel:1:11: LANG-5: expected `)` to close `(`\n"),
     )
     Ok(())
 }
@@ -260,10 +321,7 @@ fn data_refusals_keep_rule_status_and_scalar_range() -> Result[(), String] {
         let Error(refusal) = data(clone(input), limits) else {
             return Error("accepted data input for \(expected)")
         }
-        let Some((got_status, actual)) = data_diagnostic("<stdin>", input, refusal) else {
-            return Error("missing data diagnostic for \(expected)")
-        }
-        assert(got_status == status && actual == expected)
+        assert(data_diagnostic("<stdin>", input, refusal) == (status, clone(expected)))
     }
     let mut deep = string.from("p.P(a: ")
     for _ in 0u64 .. 64 { string.push(mut deep, "[") }
@@ -276,18 +334,16 @@ fn data_refusals_keep_rule_status_and_scalar_range() -> Result[(), String] {
     }
     assert(
         data_diagnostic("<stdin>", deep_bytes, deep_refusal)
-            == Some((
+            == (
                 2u8,
                 "<stdin>:1:72-73: resource: parser nesting limit of 128 active productions reached at bytes 71..72\n",
-            )),
+            ),
     )
     let Error(broken) = data(b"p.P(", limits) else { return Error("accepted p.P(") }
     assert(
         data_diagnostic("bad.hdata", b"p.P(", broken)
-            == Some((1u8, "bad.hdata:1:5: LANG-5: expected `)` to close `(`\n")),
+            == (1u8, "bad.hdata:1:5: LANG-5: expected `)` to close `(`\n"),
     )
-    assert(data_diagnostic("<stdin>", b"", Changed) == None)
-    assert(data_diagnostic("<stdin>", b"", TooLarge) == None)
     Ok(())
 }
 
@@ -340,7 +396,7 @@ fn assert_data_refused(raw: Bytes) -> Result[(), String] {
         return Error("accepted invalid data input")
     }
     match err {
-        Changed | TooLarge => return Error("unexpected refusal kind for invalid data input"),
+        Changed(..) | TooLarge => return Error("unexpected refusal kind for invalid data input"),
         _ => {}
     }
     Ok(())
@@ -369,7 +425,7 @@ fn assert_program_refused(raw: Bytes, mode: source.syntax.DocumentMode) -> Resul
         return Error("accepted invalid source input")
     }
     match err {
-        Changed | TooLarge => return Error("unexpected refusal kind for invalid source input"),
+        Changed(..) | TooLarge => return Error("unexpected refusal kind for invalid source input"),
         _ => {}
     }
     Ok(())

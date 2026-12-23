@@ -148,6 +148,8 @@ example, and `hirsel explain --list` lists them all.
 `hirsel fmt PATH...` formats in place. Each path is a file or a directory; a directory
 stands for every `.hirsel` file in its tree. `--check` takes the same paths and walks them
 the same way. A source refusal prevents writes to the whole batch.
+If the formatter cannot lay out a valid file, it names the line and the reason, writes
+nothing and exits 70.
 `hirsel fmt --stdin` reads one source from standard input and sends formatted bytes to
 standard output. `--check` exits 1 when the input differs from its formatted form (listing
 differing paths for a file or directory, and writing no formatted bytes for stdin). Use

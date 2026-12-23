@@ -107,13 +107,13 @@ fn comma_side(ts: List[source.lex.Token], i: u64) -> u8 {
     0u8
 }
 
-fn same_tokens(
+fn token_change(
     a: Bytes,
     left: List[source.lex.Token],
     b: Bytes,
     right: List[source.lex.Token],
     separators: List[u64],
-) -> bool {
+) -> Option[Failure] {
     let mut at = 0u64
     let mut j = 0u64
     for i in 0u64 .. list.len(left) {
@@ -128,13 +128,13 @@ fn same_tokens(
         if x.kind != y.kind
             || list.slice(a, int.widen(x.span.start), source.lex.end(x.span))
                 != list.slice(b, int.widen(y.span.start), source.lex.end(y.span)) {
-            return false
+            return Some(Changed(at: x.span, why: "the output has other text here"))
         }
         if comment(x.kind) {
             let left_side = comma_side(left, i)
             let right_side = comma_side(right, j)
             if left_side != 0 && right_side != 0 && left_side != right_side {
-                return false
+                return Some(Changed(at: x.span, why: "the output moves this comment past a comma"))
             }
             while at < list.len(separators) && separators[at] < i {
                 at += 1
@@ -154,32 +154,46 @@ fn same_tokens(
                 blank || gap == i + 1,
             )
             if expected != attachment(b, right, j) {
-                return false
+                return Some(Changed(at: x.span, why: "the output attaches this comment elsewhere"))
             }
         }
         j += 1
     }
-    j == list.len(right)
+    if j == list.len(right) { return None }
+    Some(Changed(at: left[list.len(left) - 1].span, why: "the output goes on past the end"))
+}
+
+/// The change that makes the output unreadable, at the original token the reader stops on.
+fn unreadable(done: Formatted, failure: Failure) -> Failure {
+    let (span, why) = match failure {
+        Invalid(r) | Syntax(Lexical(r)) => (r.span, "the output does not read back here"),
+        Syntax(Syntax(code: c, span: s)) =>
+            (s, "the output does not read back here: \(source.syntax.fault_text(c))"),
+        Changed(at: s, why: w) => return Changed(at: s, why: clone(w)),
+        TooLarge => return TooLarge,
+    }
+    let mut at = source.lex.span(0, 0)
+    for a in done.anchors {
+        at = a.original
+        if source.lex.end(a.output) > int.widen(span.start) { break }
+    }
+    Changed(at: at, why: why)
 }
 
 pub fn verify_data(
     before: source.hdata.Document,
-    take candidate: Bytes,
+    done: Formatted,
     limits: source.hdata.Limits,
 ) -> Result[(), Failure] {
-    let after = read_data(take candidate, limits)?
-    if list.len(before.nodes) != list.len(after.nodes) {
-        return Error(Changed)
-    }
+    let after = read_data(clone(done.text), limits) ?=> |failure| unreadable(done, failure)
     for i in 0u64 .. list.len(before.nodes) {
         let a = before.nodes[i]
-        let b = after.nodes[i]
-        if a.kind != b.kind || a.count != b.count {
-            return Error(Changed)
+        if i == list.len(after.nodes) || a.kind != after.nodes[i].kind || a.count != after.nodes[i].count {
+            return Error(Changed(at: a.span, why: "the output reads this value differently"))
         }
     }
-    if !same_tokens(before.source, before.tokens, after.source, after.tokens, []) {
-        return Error(Changed)
+    if let Some(take change) = token_change(before.source, before.tokens, after.source, after.tokens, []) {
+        return Error(take change)
     }
     Ok(())
 }
@@ -188,7 +202,7 @@ pub fn data(take text: Bytes, limits: source.hdata.Limits) -> Result[Formatted, 
     let doc = read_data(take text, limits)?
     let result = render(doc.source, doc.tokens, data_rows(doc), limits.bytes)?
     if result.text != doc.source {
-        verify_data(doc, clone(result.text), limits)?
+        verify_data(doc, result, limits)?
     }
     Ok(take result)
 }
@@ -325,8 +339,16 @@ fn data_refusal_in_tokens(
     None
 }
 
-pub fn data_diagnostic(label: String, raw: Bytes, failure: Failure) -> Option[(u8, String)] {
-    let Invalid(r) = failure else { return None }
+/// The exit status and message of a failure on the data document `raw`, named `label`.
+pub fn data_diagnostic(label: String, raw: Bytes, failure: Failure) -> (u8, String) {
+    let Invalid(r) = failure else { return own_diagnostic(label, raw, failure) }
+    match data_refusal(label, raw, r) {
+        Some(take shown) => shown,
+        None => (1, unexplained(label, raw, r.span, r.code)),
+    }
+}
+
+fn data_refusal(label: String, raw: Bytes, r: source.lex.Refusal) -> Option[(u8, String)] {
     if r.code == source.lex.TOO_LARGE {
         return Some((
             2u8,
