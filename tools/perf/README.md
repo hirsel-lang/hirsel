@@ -379,3 +379,30 @@ up, two captures with different events, and the same capture twice.
 
 Without `--observed`, `costliest` ranks remarks from builds by the instructions left at each site.
 Nothing in that ranking was run.
+
+# Long-lived memory
+
+A long-lived row repeats a cycle in one process, for example 4,000 times, and
+says whether its memory is `bounded`, `growing` or `inconclusive`. The program
+closes everything a cycle opened, then calls `prof.memory_point("cycle", count)`
+at each count in its arguments. Set `HIRSEL_MEMORY_REPORT` to the file that gets
+the points.
+
+`suites/longlived.hirsel` holds every row with its bound. Write the bound from
+what the program is meant to keep, before reading a result:
+
+- `keeps` names each cache and its cap. A cache the program reports with
+  `prof.memory_cache` may fill to its cap. If it is not reported, growth within
+  its cap is inconclusive.
+- `warm` is the count by which all of them are full. Sample at that count and at
+  two and four times it, or at more counts. A leak into storage that doubles can
+  look level between two samples, but not across all three.
+- `jitter_bytes` is how far two quiet points may differ, for a reason you can name.
+
+Live and charged bytes decide the verdict. Resident memory that rises while live
+bytes stay level is reported as `slack_bytes`, not as a leak. Without live bytes
+a run is inconclusive.
+
+The `longlived/control` rows have a known answer: two leaks, a cache that fills,
+heavy churn and slack. If one of them gets a different verdict, do not trust the
+others from that run.
