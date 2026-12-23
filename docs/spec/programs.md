@@ -252,8 +252,10 @@ keeps its configured scheduling and executes.
 The pass key covers the test identity and entry ABI, retained code, the source sites of
 that code where the run can observe one, constant slots and foreign bindings, effective
 grant bindings and limits, the entry provider bound to each entry parameter, each task's
-stack reservation and the instance limit, native toolchain and run profile, effective
-dispatch ISA (including `HIRSEL_ISA_CAP` on x86-64), seed and requested observations.
+stack reservation and the instance limit, native toolchain and run profile, every
+runtime shell a test launch can use, the CPU features by which a program can select code,
+seed and requested observations. Where the host cannot list its CPU features, a run
+neither reuses nor records a pass.
 The execution timeout is outside the key: a run cannot observe it, and a run that times
 out records no pass. An absent seed and seed zero have distinct keys. An edit outside
 the retained closure preserves a matching key. A reused pass reproduces the result,
