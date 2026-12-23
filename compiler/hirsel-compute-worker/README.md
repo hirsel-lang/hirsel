@@ -82,6 +82,10 @@ none of these, so a candidate's row stays good when it becomes the selection. A 
 new activation, even of the same generation. It starts with no proof and needs a new build and
 a new passing test, each started and ended under it.
 
+A candidate's build and test come from a separate qualification client whose own
+`rollout/active.json` names the candidate. The ordinary client reads the real selection and
+refuses any generation that is fenced or not selected.
+
 Every five seconds the worker replaces the rows for its own generation, or writes nothing if
 any fact is missing. Fleet then sees the old ones expire. Workers of two generations can
 share the file. Each takes `qualification.lock`, reads the rollout and the file again, and
