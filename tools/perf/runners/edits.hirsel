@@ -1,11 +1,17 @@
 // The edit loop of the compiler: what a developer waits for after each kind of change, with the
-// compiler of an earlier commit and of a later one on the same sources. The two commits are the
-// last one compared and the last one that qualified. A window gives few pairs, so the windows of
-// two commits are pooled until a median is worth stating. A time never comes from a diagnostic
+// compiler of an earlier commit and of a later one on the same sources. The later one is the last
+// that qualified, and the earlier one stays until a figure moves. A window gives few pairs, so the
+// windows of two commits are pooled until they show a moderate slowdown or rule it out. A time never comes from a diagnostic
 // run, nor from a place where a command did something wrong.
 
 /// Pairs a median takes. `bracket.level` decides when there are runs enough for a 95th percentile.
 pub const PAIRS: u64 = 20
+
+/// Pairs after which a figure that is still open stays so.
+const PAIRS_MAX: u64 = 60
+
+/// A slowdown a comparison must be able to see before it says that there is none.
+const MODERATE: f64 = 0.05
 
 /// How many windows of one workload two commits get at most, and how many when none gives a pair.
 const TRIES: u64 = 30
@@ -44,8 +50,15 @@ pub fn workload(raw: String, parent: String) -> Result[String, String] {
     Ok(out)
 }
 
-/// The bracket plan without cases and sources, which the workload gives it.
-pub fn head(id: String, parent: change.Side, later: change.Side, rounds: u64) -> String {
+/// The bracket plan without cases and sources, which the workload gives it. `turned` runs the
+/// later compiler's diagnostic commands first.
+pub fn head(
+    id: String,
+    parent: change.Side,
+    later: change.Side,
+    rounds: u64,
+    turned: bool,
+) -> String {
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "id", id)
@@ -53,6 +66,7 @@ pub fn head(id: String, parent: change.Side, later: change.Side, rounds: u64) ->
     std.json.builder_field_str(mut b, "cpus", compile.cpus(4))
     std.json.builder_field_u64(mut b, "rounds", rounds)
     std.json.builder_field_u64(mut b, "budget_s", bracket.BUDGET_MAX_S)
+    std.json.builder_field_bool(mut b, "turned", turned)
     std.json.builder_field_array(mut b, "arms")
     for (name, side) in [(change.PARENT, clone(parent)), (change.CHANGE, clone(later))] {
         std.json.begin_object(mut b)
@@ -71,6 +85,7 @@ pub fn head(id: String, parent: change.Side, later: change.Side, rounds: u64) ->
 pub fn setting(p: bracket.Plan, w: bracket.Window) -> String {
     let mut plan = clone(p)
     plan.id = string.new()
+    plan.turned = false
     let mut out = "\(w.host)\n\(w.cpu)\n\(w.kernel)\n\(std.sha256.hex(string.as_bytes(bracket.plan_text(plan))))"
     for a in p.arms {
         if let Some((_, _, files)) = map.get(w.kits, a.name) {
@@ -252,21 +267,86 @@ pub fn pooled(name: String, w: workflow.Work, same: bool, windows: List[Ran]) ->
     Pool(workload: clone(name), windows: clone(windows), same: same, timed: take timed)
 }
 
+/// Whether the next window runs the later compiler's diagnostic commands first.
+pub fn turns(p: Pool) -> bool {
+    let mut n = 0u64
+    for x in p.windows {
+        if result.is_ok(x.rows) {
+            n += 1u64
+        }
+    }
+    n % 2u64 == 1u64
+}
+
+/// What a figure shows. Early: how many pairs there are. Within: no slowdown above this one.
+/// Open: a slowdown up to this one, which is more than a moderate one, would not show.
+pub type Shown = Early(u64) | Moved(bool) | Alike | Apart | Within(f64) | Open(f64)
+
+fn reading(p: Pool, t: Timed) -> bracket.Reading {
+    bracket.paired(t.runs, p.same, list.len(p.timed))
+}
+
+pub fn shown(p: Pool, t: Timed) -> Shown {
+    let n = list.len(t.runs)
+    if n < PAIRS {
+        return Early(n)
+    }
+    let r = reading(p, t)
+    match r.verdict {
+        Faster => Moved(false),
+        Slower => Moved(true),
+        Same => Alike,
+        Inconclusive(Twins) => Apart,
+        Inconclusive(_) => {
+            let most = bracket.unseen(r)
+            if most <= MODERATE {
+                Within(most)
+            } else {
+                Open(most)
+            }
+        },
+    }
+}
+
 /// Whether more windows of a workload can still add anything. A figure no window ever gave does
 /// not hold up the others.
 pub fn finished(p: Pool) -> bool {
     let n = list.len(p.windows)
-    let mut fewest: Option[u64] = None
+    let mut any = false
     for t in p.timed {
         let have = list.len(t.runs)
-        if have > 0u64 {
-            fewest = Some(order.min(have, option.unwrap_or(fewest, have)))
+        if have == 0u64 {
+            continue
+        }
+        any = true
+        let more = match shown(p, t) {
+            Early(_) => true,
+            Open(_) | Apart => have < PAIRS_MAX,
+            _ => false,
+        }
+        if more && n < TRIES {
+            return false
         }
     }
-    match fewest {
-        Some(have) => have >= PAIRS || n >= TRIES,
-        None => n >= BARREN,
+    any || n >= BARREN
+}
+
+/// Whether the next comparison starts from the later commit: when a figure moved, or when a
+/// workload gave no pair. Otherwise the parent stays, so that small steps add up.
+fn moves_on(pools: List[Pool]) -> bool {
+    for p in pools {
+        let mut any = false
+        for t in p.timed {
+            any = any || !list.is_empty(t.runs)
+            if let Moved(_) = shown(p, t) {
+                return true
+            }
+        }
+        if !any {
+            return true
+        }
     }
+    false
 }
 
 // ---- report -------------------------------------------------------------------------------
@@ -314,12 +394,15 @@ pub fn timed_text(p: Pool, t: Timed) -> String {
     if n < PAIRS {
         return "\(t.what) has \(n) of the \(PAIRS) pairs a median takes"
     }
-    let r = bracket.paired(t.runs, p.same, list.len(p.timed))
-    let found = match r.verdict {
-        Faster => "faster",
-        Slower => "slower",
-        Same => "the same compiler",
-        Inconclusive(_) => "no change detected",
+    let r = reading(p, t)
+    let found = match shown(p, t) {
+        Early(_) => "too early to say",
+        Moved(true) => "slower",
+        Moved(false) => "faster",
+        Alike => "the same compiler",
+        Apart => "inconclusive: one compiler came out apart from itself",
+        Within(most) => "no slowdown above \(bracket.percent(most))",
+        Open(most) => "inconclusive: a slowdown of up to \(bracket.percent(most)) would not show",
     }
     "\(t.what) \(seconds(a.p50)) to \(seconds(b.p50)), \(found), \(bracket.percent(r.delta)) within \(bracket.percent(r.low)) and \(bracket.percent(r.high)) from \(n) pairs, p95 \(tail_text(before)) to \(tail_text(after))"
 }
@@ -574,8 +657,8 @@ pub type Ended: key {
     lines: List[(String, String)]
 }
 
-/// The last commit compared, the one under comparison with what its windows show so far, and the
-/// last comparison that ended.
+/// The commit later ones are compared with, the one under comparison with what its windows show so
+/// far, and the last comparison that ended.
 pub type State: key {
     base: String,
     target: Option[String],
@@ -591,6 +674,13 @@ pub fn next(s: State, qualified: String, pools: List[Pool], quiet: bool, now: u6
     let Some(target) = s.target else {
         if qualified == s.base {
             return Idle("no commit has qualified since \(qualified)")
+        }
+        if let Some(x) = s.last {
+            if x.change == qualified {
+                return Idle(
+                    "no commit has qualified since \(qualified), which was compared with \(s.base)",
+                )
+            }
         }
         let mut out = clone(s)
         out.target = Some(clone(qualified))
@@ -614,7 +704,11 @@ pub fn next(s: State, qualified: String, pools: List[Pool], quiet: bool, now: u6
         Some((_, name)) if quiet => Run(clone(name)),
         Some(_) => Idle("a timed window waits for the night to pass"),
         None => Become(State(
-            base: clone(target),
+            base: if moves_on(pools) {
+                clone(target)
+            } else {
+                clone(s.base)
+            },
             target: None,
             lines: list.new(),
             last: Some(Ended(

@@ -210,24 +210,30 @@ changes" section shows the comparison under way and how the last ones ended, and
 ## The edit loop
 
 The `edits` job times what a developer waits for: the first answer of a check, one selected test and,
-for the compiler's own source, a candidate that is ready to land. It compares the last commit it
-compared with the last qualified one, on the same sources, with `suites/workflow/compiler.json` and
+for the compiler's own source, a candidate that is ready to land. It compares an earlier commit with
+the last qualified one, on the same sources, with `suites/workflow/compiler.json` and
 `git.json`. It takes at most one window every two hours on the timing host, and none that could run
 into the nightly flight. `hirsel-perf edits` takes the next step by hand.
 
 A time starts at the edit, or at the rebase, and ends with the answer. The windows of two commits
 are pooled. A median takes 20 pairs, each one run of the later compiler between two of the parent's,
 and a 95th percentile takes 59 runs. A command that did something wrong gives no time, and one
-whose test came from another source than expected does. The comparison ends when every figure
-has its median or no more windows are allowed, and the next starts from its later commit. The
-board's section gives each figure, or says what it still lacks.
+whose test came from another source than expected does. The board's section gives each figure, or
+says what it still lacks.
+
+A figure is `slower`, `faster`, or has `no slowdown above` a size that is at most 5%. When a larger
+slowdown would not show, the figure is `inconclusive` with that size, and windows are added up to 60
+pairs or 30 windows. The earlier commit stays until a figure moves or a workload gives no pair, so
+steps too small to show one by one add up.
 
 Each window also runs every compiler command once more with its stages. `PARENT-CHANGE-stages.txt`
 beside the report matches the two compilers' runs stage by stage: the main thread's time in each
 stage without the stages in it, what no stage accounts for, the time of threads, and the work and
 cache misses behind them. These times are never set beside the timed ones. A run that lacks a stage
-it should have gives no pair, and a stage only one compiler has is not counted as zero. A difference
-takes 20 pairs and says where to look; the timed figures decide. Under each table are the runs it
+it should have gives no pair, and a stage only one compiler has is not counted as zero. Which
+compiler runs first alternates between windows. A difference takes 20 pairs, ten of each order, and
+must be larger than what one compiler shows between first and second place. It says where to look;
+the timed figures decide. Under each table are the runs it
 comes from, and the file on the site that holds every command of their window.
 
 # Comparing variants with a parent
