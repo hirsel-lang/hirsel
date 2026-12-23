@@ -1,0 +1,163 @@
+// Where the suites of one run go under `--pool`: the worker pool, or one Boat guest that
+// `hirsel-perf boat overflow` starts when the pool stays full. A suite whose grants reach the
+// network, host programs, a secret or another directory runs here.
+
+pub type Answer: key {
+    code: u64,
+    out: String,
+    err: String,
+}
+
+pub type Place = Here | OnPool | OnBoat(List[Answer])
+
+/// Each suite's place, and the overflow to close once the pool has done its work, if any.
+type Away {
+    places: List[Place],
+    resume: String,
+}
+
+fn place_name(p: Place) -> Option[String] {
+    match p {
+        Here => None,
+        OnPool => Some("pool"),
+        OnBoat(_) => Some("boat"),
+    }
+}
+
+fn may_leave(r: Ready) -> Option[Prepared] {
+    match r {
+        Runs(p) => {
+            let grants = view p.plan.grants
+            if option.is_none(p.tally.refusal)
+                && list.all(
+                    grants,
+                    scoped fn(g: String) -> bool {
+                        list.contains(["Clock", "Random", "Tasks", "Dir=."], g)
+                    },
+                ) {
+                Some(clone(p))
+            } else {
+                None
+            }
+        },
+        Listed(_) => None,
+    }
+}
+
+/// What `boat overflow` answered for `parts` runs: their reports, or None when nothing ran. A
+/// report counts only if the guest's compiler is this run's.
+pub fn answers(
+    said: String,
+    parts: u64,
+    o: Options,
+    producer: doc.json.Value,
+) -> Result[Option[List[Answer]], String] {
+    let answer = doc.json.parse(said) ?=> |e| "invalid overflow answer: \(e)"
+    let Some(rows) = doc.json.items(answer, "parts") else {
+        return Error("invalid overflow answer: missing parts")
+    }
+    if list.is_empty(rows) {
+        return Ok(None)
+    }
+    if list.len(rows) != parts {
+        return Error("the guest answered \(list.len(rows)) of \(parts) runs")
+    }
+    let there = compiler_of(option.unwrap_or(doc.json.str_at(answer, "version"), string.new()), o)?
+    if doc.json.compact(there) != doc.json.compact(producer) {
+        return Error("the guest ran another compiler")
+    }
+    let mut out: List[Answer] = []
+    for row in rows {
+        let (
+            Some(code),
+            Some(text),
+            Some(err),
+        ) = (
+            doc.json.int_at(row, "code"),
+            doc.json.str_at(row, "out"),
+            doc.json.str_at(row, "err"),
+        ) else {
+            return Error("invalid overflow answer: incomplete run")
+        }
+        list.push(mut out, Answer(code: code, out: text, err: err))
+    }
+    Ok(Some(take out))
+}
+
+/// Asks for a place for every suite that may leave. All of them share one place.
+fn places(h: Host, r: Run, files: String, ready: List[Ready]) -> Result[Away, String] waits {
+    let o = view r.o
+    let mut parts: List[doc.json.Value] = []
+    for one in ready {
+        let Some(p) = may_leave(one) else {
+            continue
+        }
+        for _ in 0u64 .. p.plan.repeat {
+            let mut argv: List[doc.json.Value] = []
+            for w in p.argv {
+                list.push(mut argv, Str(clone(w)))
+            }
+            let cwd = if p.cwd == "" {
+                "."
+            } else {
+                clone(p.cwd)
+            }
+            list.push(mut parts, Obj([("cwd", Str(cwd)), ("argv", Arr(take argv))]))
+        }
+    }
+    let count = list.len(parts)
+    let mut found: Option[List[Answer]] = None
+    let mut resume = string.new()
+    if count > 0 {
+        let lane = match o.suite_group {
+            Some(g) => clone(g),
+            None => match list.get(o.suites, 0) {
+                Some(s) => clone(s),
+                None => "tests",
+            },
+        }
+        let request: doc.json.Value = Obj([
+            ("lane", Str(lane)),
+            ("root", Str(clone(o.root))),
+            ("files", Str(joined(o.root, checkout_path(o.root, files, "--pool")?))),
+            ("kit", Str(parent(o.hirsel))),
+            ("image", Str(clone(o.hirsel_sha256))),
+            ("seconds", doc.json.num(count * o.test_timeout)),
+            ("parts", Arr(take parts)),
+        ])
+        let ran = perf(h, ["boat", "overflow", doc.json.compact(request)])?
+        if ran.code != 0 {
+            // Some of the work may have run, so none of it runs again.
+            return Error("overflow failed (exit \(ran.code)): \(tail(ran.err, 2000))")
+        }
+        found = answers(ran.out, count, o, r.producer)?
+        let answer = doc.json.parse(ran.out) ?=> |e| "invalid overflow answer: \(e)"
+        if found == None {
+            resume = option.unwrap_or(doc.json.str_at(answer, "id"), string.new())
+            let why = option.unwrap_or(doc.json.str_at(answer, "limit"), string.new())
+            say(h, "hirsel-test: on the worker pool: \(why)")?
+        } else {
+            say(h, "hirsel-test: on a Boat guest, as the worker pool stayed full")?
+        }
+    }
+    let mut out: List[Place] = []
+    let mut at = 0u64
+    for one in ready {
+        let place = match may_leave(one) {
+            None => Here,
+            Some(p) => match found {
+                None => OnPool,
+                Some(all) => {
+                    let mut own: List[Answer] = []
+                    for i in at .. at + p.plan.repeat {
+                        list.push(mut own, clone(all[i]))
+                    }
+                    at += p.plan.repeat
+                    OnBoat(take own)
+                },
+            },
+        }
+        list.push(mut out, take place)
+    }
+    Ok(Away(places: take out, resume: take resume))
+}

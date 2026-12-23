@@ -12,7 +12,7 @@
 // README.md beside this file has the policy and the workflow commands.
 
 const USAGE: String =
-    "usage: hirsel-test --root ABS --scratch DIR --hirsel BIN --hirsel-sha256 HEX (--package DIR | --suite NAME | --suite-group NAME) [--release] [--shard I/N] [--part I/N] [--exact D] [--exact-file F] [--filter T] [--seed S] [--grant KIND] [--rerun] [--no-locked] [--package-store DIR] [--cache-dir DIR] [--test-cache DIR] [--test-timeout S] [-j N] [--known-reds F] [--allow-known-reds] [--report F] [--labels F] [--bodies F] [--list-only]"
+    "usage: hirsel-test --root ABS --scratch DIR --hirsel BIN --hirsel-sha256 HEX (--package DIR | --suite NAME | --suite-group NAME) [--release] [--shard I/N] [--part I/N] [--exact D] [--exact-file F] [--filter T] [--seed S] [--grant KIND] [--rerun] [--no-locked] [--package-store DIR] [--cache-dir DIR] [--test-cache DIR] [--test-timeout S] [-j N] [--known-reds F] [--allow-known-reds] [--report F] [--labels F] [--bodies F] [--pool FILES] [--list-only]"
 
 pub type Options {
     root: String,
@@ -42,6 +42,7 @@ pub type Options {
     report: Option[String],
     labels: Option[String],
     bodies: Option[String],
+    pool: Option[String],
     list_only: bool,
 }
 
@@ -74,6 +75,7 @@ fn options(words: List[String]) -> Result[Options, String] {
         report: None,
         labels: None,
         bodies: None,
+        pool: None,
         list_only: false,
     )
     let n = list.len(words)
@@ -163,6 +165,8 @@ fn options(words: List[String]) -> Result[Options, String] {
             o.labels = Some(v)
         } else if w == "--bodies" {
             o.bodies = Some(v)
+        } else if w == "--pool" {
+            o.pool = Some(v)
         } else {
             return Error("unknown option \(w)\n\(USAGE)")
         }
@@ -411,7 +415,20 @@ pub type Run {
     suite_mode: bool,
 }
 
-fn run_suite(h: Host, r: Run, s: Suite) -> Result[(u64, doc.json.Value), String] waits {
+/// One suite with its selection made: the `hirsel test` arguments, where they run and what they
+/// must report.
+pub type Prepared {
+    plan: Plan,
+    tally: Tally,
+    argv: List[String],
+    cwd: String,
+    env: List[(String, String)],
+    member: String,
+}
+
+type Ready = Listed(doc.json.Value) | Runs(Prepared)
+
+fn prepare(h: Host, r: Run, s: Suite) -> Result[Ready, String] waits {
     let o = clone(r.o)
     let package = checkout_path(o.root, s.package, "--package")?
     if !exists(h, joined(package, "hirsel.hdata")) {
@@ -572,7 +589,7 @@ fn run_suite(h: Host, r: Run, s: Suite) -> Result[(u64, doc.json.Value), String]
         grants: grants,
     )
     if o.list_only && option.is_none(t.refusal) {
-        return Ok((0, list_receipt(p, r.producer)))
+        return Ok(Listed(list_receipt(p, r.producer)))
     }
     let mut cmd = clone(base)
     list.push(mut cmd, "--json")
@@ -616,20 +633,51 @@ fn run_suite(h: Host, r: Run, s: Suite) -> Result[(u64, doc.json.Value), String]
         Some(n) => clone(n),
         None => basename(package),
     }
-    if option.is_none(t.refusal) {
+    Ok(Runs(Prepared(
+        plan: take p,
+        tally: take t,
+        argv: take cmd,
+        cwd: take cwd,
+        env: take env,
+        member: take member,
+    )))
+}
+
+/// Runs a prepared suite, or takes what a guest reported for it, and judges the reports.
+fn finish(
+    h: Host,
+    r: Run,
+    ready: Prepared,
+    place: Place,
+) -> Result[(u64, doc.json.Value), String] waits {
+    let o = view r.o
+    let p = view ready.plan
+    let mut t = clone(ready.tally)
+    let mut cmd = clone(ready.argv)
+    if let OnPool = place {
+        list.push(mut cmd, "--remote")
+    }
+    if let OnBoat(answers) = place {
+        for i in 0u64 .. list.len(answers) {
+            let a = view answers[i]
+            if !absorb(mut t, p, i + 1, a.code, a.err, a.out) {
+                break
+            }
+        }
+    } else if option.is_none(t.refusal) {
         let scratch = std.dir.create_dir_all(h.root, o.scratch) ?=> |_| "cannot create \(o.scratch)"
-        for iteration in 1u64 .. s.repeat + 1 {
+        for iteration in 1u64 .. p.repeat + 1 {
             let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 64)
             string.push(mut name, "hirsel-laws-")
-            string.push_replaced(mut name, member, "/", "-")
+            string.push_replaced(mut name, ready.member, "/", "-")
             string.push(mut name, "-")
             let ran = tool.scratch.with_dir(
                 scratch,
                 name,
                 scoped fn(_dir: Dir, relative: String) -> Result[tool.command.Text, String] waits {
-                    let mut run_env = clone(env)
+                    let mut run_env = clone(ready.env)
                     list.push(mut run_env, ("TMPDIR", "\(o.root)/\(o.scratch)/\(relative)"))
-                    hirsel(h, cmd, run_env, cwd)
+                    hirsel(h, cmd, run_env, ready.cwd)
                 },
             )?
             if !absorb(mut t, p, iteration, ran.code, ran.err, ran.out) {
@@ -637,9 +685,10 @@ fn run_suite(h: Host, r: Run, s: Suite) -> Result[(u64, doc.json.Value), String]
             }
         }
     }
+    let direct = r.suite_mode && direct_package(p.package)
     let v = judge(t, p, r.reds, o.allow_known_reds && !direct)
     let code = v.exit_code
-    Ok((code, receipt(t, p, v, r.producer)))
+    Ok((code, receipt(t, p, v, r.producer, place_name(place))))
 }
 
 fn exists(h: Host, path: String) -> bool waits {
@@ -662,8 +711,13 @@ fn producer(h: Host, o: Options) -> Result[doc.json.Value, String] waits {
     if ran.code != 0 {
         return Error("hirsel version --json failed (exit \(ran.code)): \(string.trim(ran.err))")
     }
+    compiler_of(ran.out, o)
+}
+
+/// The identity a `version --json` answer gives a compiler with this run's image.
+fn compiler_of(said: String, o: Options) -> Result[doc.json.Value, String] {
     let invalid = "invalid hirsel version --json output"
-    let envelope = doc.json.parse(string.from(string.trim(ran.out))) ?=> |e| "\(invalid): \(e)"
+    let envelope = doc.json.parse(string.from(string.trim(said))) ?=> |e| "\(invalid): \(e)"
     let ok = doc.json.int_at(envelope, "v") == Some(2)
         && doc.json.str_at(envelope, "command") == Some("version")
         && doc.json.int_at(envelope, "exit") == Some(0)
@@ -862,8 +916,32 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
     let mut overall = 0u64
     let mut labels: List[String] = list.new()
     let mut bodies = 0u64
-    for s in specs {
-        let (code, receipt) = run_suite(h, r, s)?
+    // Suites that share one guest are all prepared before the first one runs.
+    let mut ready: List[Ready] = []
+    let mut away = Away(places: [], resume: string.new())
+    if let (Some(files), false) = (clone(o.pool), o.list_only) {
+        for s in specs {
+            list.push(mut ready, prepare(h, r, s)?)
+        }
+        away = places(h, r, files, ready)?
+    }
+    for i in 0u64 .. list.len(specs) {
+        let next = if i < list.len(ready) {
+            clone(ready[i])
+        } else {
+            prepare(h, r, specs[i])?
+        }
+        let (code, receipt) = match next {
+            Listed(l) => (0u64, clone(l)),
+            Runs(p) => {
+                let place = if i < list.len(away.places) {
+                    clone(away.places[i])
+                } else {
+                    Here
+                }
+                finish(h, r, p, place)?
+            },
+        }
         summarize(h, receipt)?
         if o.list_only && code == 0 {
             for d in option.unwrap_or(doc.json.items(receipt, "selected_definitions"), list.new()) {
@@ -880,6 +958,9 @@ fn run(h: Host, words: List[String]) -> Result[u64, String] waits {
             bodies = bodies + option.unwrap_or(doc.json.int_at(c, "executed"), 0)
         }
         list.push(mut receipts, take receipt)
+    }
+    if away.resume != "" {
+        let _ = perf(h, ["boat", "resumed", clone(away.resume)])?
     }
     let payload = if list.len(receipts) == 1 {
         clone(receipts[0])

@@ -30,6 +30,25 @@ cached or unobserved bodies. The 16 nightly parts must report all 54 distinct su
 
 The laws run with `hirsel test tools/ci/cli --all`.
 
+## Running on the worker pool
+
+`--pool FILES` sends every suite whose grants are only Clock, Random, Tasks and `Dir=.` to the worker
+pool. If the pool stays full, all of them go to one Boat guest instead, with the same compiler,
+sources and selection. Other suites run here as before. `FILES` lists the checkout paths the tests
+need, one a line:
+
+```bash
+git ls-files compiler core/vendor core/std > "$work/pool.files"
+```
+
+`--hirsel` must then name the real file inside its kit, not a link to it. The policy needs a second
+profile, `hirsel-perf`: the installed `bin/hirsel-perf` with `args: [[Rest]]`, no environment and its
+data directory as `("data", DIR)`. Add it to the `Exec` grant too.
+
+`hirsel-perf boat overflow` makes the decision and does all the timing; `tools/perf/README.md`
+describes it. The receipt's `place` is `pool` or `boat`. Work that failed on the pool or on a guest is
+reported and never run again elsewhere.
+
 Use `--suite-group direct-pr --seed 15485863` for focused native checks or
 `--suite-group direct-nightly --seed N --grant Fs` for both full packages. Each group compares
 registered source declarations with native discovery before running any selected
