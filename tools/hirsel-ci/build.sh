@@ -135,23 +135,26 @@ build() {
     RT_BUILD=$PWD/$work/rt-build
     mv -f "$stage/rt-build" "$RT_BUILD"
     workspace "$stage/work"
-    local git_dir=. kit_grant=. kit kit_at
+    local grants='Dir(".")' kit
+    local -a drop=()
     if [[ -n ${HIRSEL_CI_GIT_DIR:-} ]]; then
         HIRSEL_CI_GIT_DIR=$(realpath "$HIRSEL_CI_GIT_DIR")
-        git_dir=$HIRSEL_CI_GIT_DIR
+        grants+=", ReadOnlyDir(\"$HIRSEL_CI_GIT_DIR\")"
+    else
+        drop+=(-e '/@LINKED@/d')
     fi
     kit=$(realpath --relative-to="$(pwd -P)" "$(dirname "$HIRSEL")")
-    kit_at=$kit
-    if [[ $kit == . || $kit == ..* ]]; then
+    if [[ $kit != . && $kit != ..* ]]; then
+        drop+=(-e '/@INSTALLED@/d')
+    elif [[ -n ${HIRSEL_CI_KIT_DIR:-} ]]; then
+        kit=$(realpath "$HIRSEL_CI_KIT_DIR")
+        [[ $kit == "$(dirname "$HIRSEL")" ]] || { echo "HIRSEL_CI_KIT_DIR is not the directory of $HIRSEL" >&2; exit 1; }
+        grants+=", ReadOnlyDir(\"$kit\")"
+    else
         kit=
-        if [[ -n ${HIRSEL_CI_KIT_DIR:-} ]]; then
-            kit=$(realpath "$HIRSEL_CI_KIT_DIR")
-            [[ $kit == "$(dirname "$HIRSEL")" ]] || { echo "HIRSEL_CI_KIT_DIR is not the directory of $HIRSEL" >&2; exit 1; }
-            kit_at=. kit_grant=$kit
-        fi
+        drop+=(-e '/@INSTALLED@/d')
     fi
-    local grants="Dir(\".\"), ReadOnlyDir(\"$git_dir\"), ReadOnlyDir(\"$kit_grant\")"
-    sed "s|@KIT@|$kit|g; s|@KIT_AT@|$kit_at|; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|g; s|@CHECKOUT@|$(pwd -P)|" \
+    sed "${drop[@]}" -e "s|@KIT@|$kit|g; s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|g; s|@CHECKOUT@|$(pwd -P)|" \
         "$native/process.hirsel" >"$stage/work/ci/process.hirsel"
     sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
