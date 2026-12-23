@@ -1599,13 +1599,15 @@ stages of a check are:
 | `generic_rounds` | Making the generic copies the last round asked for. | Rounds |
 | `ownership` | Move and borrow checking of bodies that did not replay. | Bodies |
 | `constants` | Evaluating constants and the checks of the whole program. | Constants |
-| `proof_write`, `parse_write` | Packing proofs and parsed files to save. | Items |
+| `proof_write` | Packing proofs to save. | Items |
 
 A stage that did not run has no row. Within `bodies`, `body_keys`, `proof_decode`,
 `dependency_visits`, `recheck` and `proof_capture` divide `worker_work_ns`.
 Their counts cover every round: `dependency_visits` counts the declarations the compared
 proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
+
+`parse_write`, within `source_read_parse`, is the time spent saving newly parsed files.
 
 Reading what an earlier compile saved has rows of its own, within the phase or check stage that
 did the reading. `bytes` is what was read, after decryption, and one row adds up every read of

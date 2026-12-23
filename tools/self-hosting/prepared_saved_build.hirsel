@@ -159,6 +159,137 @@ fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> Li
     []
 }
 
+const PARSE_INDEX: String = "parse-index.hpack"
+
+fn read_parse_index(store: self_host.BuildCache) -> List[check.ParseRow] waits {
+    let Some(take raw) = open_record_in(store, parse_scope(), PARSE_INDEX, parse_scope()) else {
+        return []
+    }
+    let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
+    result.unwrap_or(std.codec.decode(codec, raw), [])
+}
+
+fn charge_parses(mut live: Map[String, bool], rows: List[check.ParseRow]) -> u64 {
+    let mut size = 0u64
+    for (_, files) in rows {
+        for (hash, n) in files {
+            size = int.saturating_add(size, charge_file(mut live, parse_blob_name(hash), n))
+        }
+    }
+    size
+}
+
+pub fn load_parse_cache(
+    store: self_host.BuildCache,
+    identity: Bytes,
+) -> check.UnitParseCache waits {
+    let mut cache = check.empty_parse_cache()
+    for (pin, files) in read_parse_index(store) {
+        if pin != identity {
+            continue
+        }
+        for (hash, n) in files {
+            let key = cache_auth.inline32_to_bytes(hash)
+            if let Some(
+                take data,
+            ) = open_record_in(store, parse_scope(), parse_blob_name(hash), key) {
+                if list.len(data) == n && !check.merge_std_refs(mut cache, data) {
+                    let _ = check.merge_parse_page(mut cache, hash, take data)
+                }
+            }
+        }
+    }
+    take cache
+}
+
+fn write_parse_record(
+    store: self_host.BuildCache,
+    dir: Dir,
+    name: String,
+    key: Bytes,
+    data: Bytes,
+) -> bool waits {
+    let limit = cache_auth.MAX_PACK_BYTES
+    let Ok(sealed) = cache_auth.seal_record(store.master, parse_scope(), key, data, limit) else {
+        return false
+    }
+    result.is_ok(publish_unsynced(dir, name, sealed))
+}
+
+// Another process may have dropped a page since this one loaded it, so a page in use is
+// written again when its file is gone.
+fn write_parses(
+    store: self_host.BuildCache,
+    dir: Dir,
+    identity: Bytes,
+    cache: check.UnitParseCache,
+    made: List[(check.ParseFile, check.ParsePage)],
+) waits {
+    let mut rows = read_parse_index(store)
+    let mut files: List[check.ParseFile] = list.with_capacity(list.len(made))
+    for (file, _) in made {
+        list.push(mut files, file)
+    }
+    let dropped = check.replace_parse_row(
+        mut rows,
+        (clone(identity), take files),
+        store.capacity / PARSE_SHARE,
+    )
+    if !list.is_empty(rows) && rows[0].0 == identity {
+        for ((hash, _), page) in made {
+            let name = parse_blob_name(hash)
+            if object_exists(dir, clone(name)) {
+                continue
+            }
+            let key = cache_auth.inline32_to_bytes(hash)
+            let ok = match view page {
+                LoadedPage(_, at) => write_parse_record(store, dir, name, key, cache.pages[at]),
+                ChangedPage(data) => write_parse_record(store, dir, name, key, data),
+            }
+            if !ok {
+                return
+            }
+        }
+    }
+    let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
+    let mut raw: Bytes = []
+    if result.is_err(std.codec.encode(codec, mut raw, rows))
+        || !write_parse_record(store, dir, PARSE_INDEX, parse_scope(), raw) {
+        return
+    }
+    for hash in dropped {
+        let _ = std.file.remove(dir, parse_blob_name(hash))
+    }
+}
+
+// The part of the store that saved parses may fill, as one in this many.
+const PARSE_SHARE: u64 = 4
+
+pub fn save_parse_cache(
+    store: self_host.BuildCache,
+    identity: Bytes,
+    cache: check.UnitParseCache,
+) waits {
+    let mut made: List[(check.ParseFile, check.ParsePage)] = []
+    let mut pages = check.parse_cache_pages(cache)
+    list.push(mut pages, check.ChangedPage(check.encode_std_refs(cache)))
+    for take page in pages {
+        let file = match view page {
+            LoadedPage(name, at) => (name, list.len(cache.pages[at])),
+            ChangedPage(data) => (std.sha256.hash(data), list.len(data)),
+        }
+        list.push(mut made, (file, take page))
+    }
+    let Ok(dir) = host.open_dir(store.workspace, self_host.history_rel(store)) else {
+        return
+    }
+    let Ok(lock) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
+        return
+    }
+    write_parses(store, dir, identity, cache, made)
+    self_host.release_lock(take lock)
+}
+
 fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
@@ -168,7 +299,8 @@ fn commit_revision(
         ?=> |_| "cannot open native packs"
     let mut rows: List[Revision] = []
     let mut live: Map[String, bool] = map.new()
-    let mut used = 0u64
+    let parses = read_parse_index(store)
+    let mut used = charge_parses(mut live, parses)
     let codec: std.codec.Codec[List[Revision]] = std.codec.of()
     let single: std.codec.Codec[Revision] = std.codec.of()
     let mut index_len = std.codec.encoded_len(codec, rows) ?=> |_| "cannot measure native index"
@@ -195,12 +327,14 @@ fn commit_revision(
         } else if list.is_empty(rows) {
             evicted = true
             live = map.new()
+            used = charge_parses(mut live, parses)
         } else {
             evicted = true
             break
         }
     }
     live = map.new()
+    let _ = charge_parses(mut live, parses)
     if list.is_empty(rows) {
         evicted = true
         match std.file.remove(dir, INDEX_NAME) {

@@ -1377,8 +1377,6 @@ type HistoryIndex = (u64, List[Revision])
 
 type Objects = Map[Inline[u8, 32], Bytes]
 
-type ParseIndex = (Option[Blob], List[Blob])
-
 pub type Artifact = (Bytes, String, Option[(u64, u64)], Option[Bytes], Bytes)
 
 const INDEX_NAME: String = "direct-index.hpack"
@@ -1407,11 +1405,6 @@ fn blob_name(hash: Inline[u8, 32]) -> String {
 
 fn parse_blob_name(hash: Inline[u8, 32]) -> String {
     "parse-\(std.sha256.hex_of(hash)).hpack"
-}
-
-fn parse_index_name(identity: Bytes) -> String {
-    let h = std.sha256.hex_of(std.sha256.hash(identity))
-    "parse-index-\(string.slice(h, 0, 16)).hpack"
 }
 
 // Publishing keeps an object already at its address, so a damaged one is dropped here for the
@@ -1691,106 +1684,6 @@ pub fn prior_members(
     take members
 }
 
-fn read_parse_page(store: self_host.BuildCache, ref: Blob) -> Option[Bytes] waits {
-    let key = cache_auth.inline32_to_bytes(ref.0)
-    let data = open_record_in(store, parse_scope(), parse_blob_name(ref.0), key)?
-    if list.len(data) == ref.1 {
-        Some(take data)
-    } else {
-        None
-    }
-}
-
-pub fn load_parse_cache(
-    store: self_host.BuildCache,
-    identity: Bytes,
-) -> check.UnitParseCache waits {
-    let mut cache = check.empty_parse_cache()
-    let name = parse_index_name(identity)
-    let Some(take raw_idx) = open_record_in(store, parse_scope(), name, identity) else {
-        return take cache
-    }
-    let codec: std.codec.Codec[ParseIndex] = std.codec.of()
-    let Ok((take sr_opt, take pages)) = std.codec.decode(codec, raw_idx) else {
-        return take cache
-    }
-    if let Some(sr) = view sr_opt {
-        if let Some(take data) = read_parse_page(store, sr) {
-            let _ = check.merge_std_refs(mut cache, data)
-        }
-    }
-    for blob in pages {
-        if let Some(take data) = read_parse_page(store, blob) {
-            let _ = check.merge_parse_page(mut cache, take data)
-        }
-    }
-    take cache
-}
-
-pub fn save_parse_cache(
-    store: self_host.BuildCache,
-    identity: Bytes,
-    cache: check.UnitParseCache,
-) waits {
-    let Ok(dir) = host.open_dir(store.workspace, self_host.history_rel(store)) else {
-        return
-    }
-    let scope = parse_scope()
-    let mut page_blobs: List[Blob] = []
-    for (pd, page) in check.parse_cache_pages(cache) {
-        let _ = pd
-        let hash = std.sha256.hash(page)
-        let name = parse_blob_name(hash)
-        let n = list.len(page)
-        if !object_exists(dir, clone(name)) {
-            if let Ok(
-                sealed,
-            ) = cache_auth.seal_record(
-                store.master,
-                scope,
-                cache_auth.inline32_to_bytes(hash),
-                page,
-                cache_auth.MAX_PACK_BYTES,
-            ) {
-                let _ = publish_unsynced(dir, name, sealed)
-            }
-        }
-        list.push(mut page_blobs, (hash, n))
-    }
-    let sr_bytes = check.encode_std_refs(cache)
-    let sr_hash = std.sha256.hash(sr_bytes)
-    let sr_name = parse_blob_name(sr_hash)
-    if !object_exists(dir, clone(sr_name)) {
-        if let Ok(
-            sealed,
-        ) = cache_auth.seal_record(
-            store.master,
-            scope,
-            cache_auth.inline32_to_bytes(sr_hash),
-            sr_bytes,
-            cache_auth.MAX_PACK_BYTES,
-        ) {
-            let _ = publish_unsynced(dir, sr_name, sealed)
-        }
-    }
-    let idx: ParseIndex = (Some((sr_hash, list.len(sr_bytes))), take page_blobs)
-    let codec: std.codec.Codec[ParseIndex] = std.codec.of()
-    let mut encoded: Bytes = []
-    if result.is_ok(std.codec.encode(codec, mut encoded, idx)) {
-        if let Ok(
-            sealed,
-        ) = cache_auth.seal_record(
-            store.master,
-            scope,
-            identity,
-            encoded,
-            cache_auth.MAX_PACK_BYTES,
-        ) {
-            let _ = publish_unsynced(dir, parse_index_name(identity), sealed)
-        }
-    }
-}
-
 fn add_object(mut objects: Objects, take data: Bytes) -> Blob {
     let hash = std.sha256.hash(data)
     let n = list.len(data)
@@ -1838,13 +1731,16 @@ fn add_proofs(
 }
 
 fn charge_blob(mut live: Map[String, bool], blob: Blob) -> u64 {
-    let name = blob_name(blob.0)
+    charge_file(mut live, blob_name(blob.0), blob.1)
+}
+
+fn charge_file(mut live: Map[String, bool], name: String, size: u64) -> u64 {
     if map.contains(live, name) {
         return 0
     }
-    map.insert(mut live, take name, true)
+    map.insert(mut live, clone(name), true)
     option.unwrap_or(
-        pack.record_pack_bytes((blob.1 + 7) / 8 * 8, 1, HISTORY_OBJECT_BYTES),
+        pack.record_pack_bytes((size + 7) / 8 * 8, 1, HISTORY_OBJECT_BYTES),
         int.U64_MAX,
     )
 }
@@ -1903,6 +1799,26 @@ fn write_record(
     publish_unsynced(dir, clone(name), sealed)
 }
 
+// A pack or saved parse under its content's name, or a parse index that `PARSE_INDEX` replaced.
+fn swept_name(name: String) -> bool {
+    if !string.ends_with(name, ".hpack") {
+        return false
+    }
+    let stem = string.slice(name, 0, string.byte_len(name) - 6)
+    if string.starts_with(stem, "parse-index-") {
+        return string.byte_len(stem) == 28
+    }
+    let at = if string.starts_with(stem, "direct-") {
+        7u64
+    } else if string.starts_with(stem, "parse-") {
+        6u64
+    } else {
+        return false
+    }
+    string.byte_len(stem) == at + 64
+        && option.is_some(self_host.hex_decode_32(string.slice(stem, at, at + 64)))
+}
+
 fn sweep_objects(dir: Dir, live: Map[String, bool]) -> Result[(), String] waits {
     let mut files: List[std.dir.Entry] = []
     std.dir.list(dir, mut files, None) ?=> |_| "cannot list native packs"
@@ -1912,12 +1828,7 @@ fn sweep_objects(dir: Dir, live: Map[String, bool]) -> Result[(), String] waits 
             break
         }
         let name = view file.name
-        if let File = file
-            .kind && string.byte_len(name) == 77
-            && string.starts_with(name, "direct-")
-            && string.ends_with(name, ".hpack")
-            && !map.contains(live, name)
-            && option.is_some(self_host.hex_decode_32(string.slice(name, 7, 71))) {
+        if let File = file.kind && !map.contains(live, name) && swept_name(name) {
             match std.file.remove(dir, clone(name)) {
                 Ok(()) | Error(NotFound) => {},
                 Error(_) => return Error("cannot reclaim \(name)"),

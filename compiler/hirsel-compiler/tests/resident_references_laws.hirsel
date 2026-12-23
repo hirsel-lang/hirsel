@@ -702,18 +702,62 @@ fn dense_type_cycles_key_once_and_a_far_edit_rechecks_their_user() -> Result[(),
     Ok(())
 }
 
-// One process's read: load what the last one saved, read, and save again.
-fn saved_request(mut saved: List[Bytes], mut refs: Bytes, srcs: List[(String, String)]) -> u64 {
+type SavedParses {
+    rows: List[check.ParseRow],
+    files: Map[Inline[u8, 32], Bytes],
+    most: u64
+}
+
+fn no_saved_parses(most: u64) -> SavedParses {
+    SavedParses(rows: [], files: map.new(), most: most)
+}
+
+fn load_parses(saved: SavedParses, pin: Bytes) -> check.UnitParseCache {
     let mut cache = check.empty_parse_cache()
-    for page in saved { assert(check.merge_parse_page(mut cache, clone(page))) }
-    if !list.is_empty(refs) { assert(check.merge_std_refs(mut cache, clone(refs))) }
-    let mut done = std_request_into(check.source_reads(false), check.source_reads_cached(false, take cache), srcs)
+    for (owner, files) in saved.rows {
+        if owner == pin {
+            for (name, size) in files {
+                let Some(page) = map.get(saved.files, name) else { fail("a named file is gone") }
+                assert(list.len(page) == size)
+                assert(check.merge_std_refs(mut cache, page) || check.merge_parse_page(mut cache, name, clone(page)))
+            }
+        }
+    }
+    take cache
+}
+
+fn save_parses(mut saved: SavedParses, pin: Bytes, cache: check.UnitParseCache) {
+    let mut row: List[check.ParseFile] = []
+    let mut pages = check.parse_cache_pages(cache)
+    list.push(mut pages, check.ChangedPage(check.encode_std_refs(cache)))
+    for made in pages {
+        let page = match view made {
+            check.ChangedPage(page) => clone(page),
+            check.LoadedPage(_, at) => clone(cache.pages[at]),
+        }
+        let name = std.sha256.hash(page)
+        if let check.LoadedPage(old, _) = view made { assert(old == name) }
+        list.push(mut row, (name, list.len(page)))
+        map.insert(mut saved.files, name, take page)
+    }
+    for name in check.replace_parse_row(mut saved.rows, (clone(pin), take row), saved.most) {
+        assert(option.is_some(map.remove(mut saved.files, name)))
+    }
+}
+
+// One process's read, from the parses it loaded. The count is of the units it lexed.
+fn cached_request(take cache: check.UnitParseCache, srcs: List[(String, String)]) -> (u64, check.UnitParseCache) {
+    let reads = check.source_reads_cached(false, take cache)
+    let mut done = std_request_into(check.source_reads(false), take reads, srcs)
     let w = check.lex_work(done)
     let (take kept, _) = check.take_parse_cache(mut done)
-    saved = []
-    for (_, page) in check.parse_cache_pages(kept) { list.push(mut saved, clone(page)) }
-    refs = check.encode_std_refs(kept)
-    w.handed + w.read
+    (w.handed + w.read, take kept)
+}
+
+fn saved_request(mut saved: SavedParses, srcs: List[(String, String)]) -> u64 {
+    let (lexed, take kept) = cached_request(load_parses(saved, b"one"), srcs)
+    save_parses(mut saved, b"one", kept)
+    lexed
 }
 
 // A program that names a spawn as a value or derives a codec takes the read through another assembly, which must
@@ -724,21 +768,20 @@ fn saved_parses_serve_every_unit_but_the_edited_one() -> Result[(), ()] {
     let plain = "pub fn g() -> u64 { 7 }\n"
     let spawning = "pub fn g() -> u64 {\n    let run = task.spawn\n    7\n}\n"
     for lib in [plain, spawning] {
-        let mut saved: List[Bytes] = []
-        let mut refs: Bytes = []
+        let mut saved = no_saved_parses(1 << 30)
         let base: List[(String, String)] = [("main", clone(main)), ("lib", clone(lib))]
-        assert(saved_request(mut saved, mut refs, base) == 4)
-        assert(saved_request(mut saved, mut refs, base) == 0)
+        assert(saved_request(mut saved, base) == 4)
+        assert(saved_request(mut saved, base) == 0)
         // Edits of another length move every later unit.
         let named: List[(String, String)] = [("main", swap(main, "f()", "longer()")), ("lib", clone(lib))]
-        assert(saved_request(mut saved, mut refs, named) == 1)
+        assert(saved_request(mut saved, named) == 1)
         let body: List[(String, String)] = [("main", clone(main)), ("lib", swap(lib, "7", "1234"))]
-        assert(saved_request(mut saved, mut refs, body) == 1)
-        assert(saved_request(mut saved, mut refs, base) == 0)
+        assert(saved_request(mut saved, body) == 1)
+        assert(saved_request(mut saved, base) == 0)
         // The same bytes under other names and in the other order, then one unit fewer.
         let moved: List[(String, String)] = [("other", clone(lib)), ("main", clone(main))]
-        assert(saved_request(mut saved, mut refs, moved) == 0)
-        assert(saved_request(mut saved, mut refs, [("main", clone(main))]) == 0)
+        assert(saved_request(mut saved, moved) == 0)
+        assert(saved_request(mut saved, [("main", clone(main))]) == 0)
     }
     Ok(())
 }
@@ -776,4 +819,65 @@ fn a_pattern_name_rechecks_newly_visible_constructors() {
         }
         assert(kept == fresh)
     }
+}
+
+fn versions(files: u64, version: u64) -> List[(String, String)] {
+    let mut srcs: List[(String, String)] = [("main", "pub fn f() -> u64 { std.demo.ok() }\n")]
+    for i in 0u64 .. files { list.push(mut srcs, ("m\(i)", "pub fn f\(i)() -> u64 { \(version) }\n")) }
+    take srcs
+}
+
+// The store has room for 2048 files. One program may need more, and then every one of them is
+// kept. Older versions of edited files are dropped before the files read last.
+@test
+fn saved_parses_keep_every_file_in_use_and_drop_the_oldest_versions() -> Result[(), ()] {
+    let mut saved = no_saved_parses(1 << 30)
+    let large = versions(2200, 100)
+    assert(saved_request(mut saved, large) == 2203)
+    assert(saved_request(mut saved, large) == 0)
+    for version in 0u64 .. 8 { assert(saved_request(mut saved, versions(300, version)) == 300) }
+    assert(check.parse_cache_units_len(load_parses(saved, b"one")) <= 2048)
+    for version in 6u64 .. 8 { assert(saved_request(mut saved, versions(300, version)) == 0) }
+    Ok(())
+}
+
+fn saved_size(saved: SavedParses) -> u64 {
+    let mut size = 0u64
+    for (_, page) in saved.files { size += list.len(page) }
+    size
+}
+
+// A save drops the files it replaces, whichever process saved them, but none that another
+// compiler's row or a process at work still needs.
+@test
+fn saved_parse_files_stay_bounded_across_edits_processes_and_compilers() -> Result[(), ()] {
+    let mut saved = no_saved_parses(1 << 30)
+    for version in 0u64 .. 40 {
+        let (_, take early) = cached_request(load_parses(saved, b"one"), versions(1, version))
+        assert(saved_request(mut saved, versions(2, version + 100)) > 0)
+        // This process loaded pages that the other one has since replaced.
+        save_parses(mut saved, b"one", early)
+        assert(saved_request(mut saved, versions(1, version)) == 0)
+        // Sixteen buckets and the std lists.
+        assert(map.len(saved.files) <= 17)
+    }
+    let one = saved_size(saved)
+    let shared = load_parses(saved, b"one")
+    save_parses(mut saved, b"two", shared)
+    assert(saved_size(saved) == one)
+    // Room for two compilers' files and no third.
+    let mut tight = no_saved_parses(0)
+    for pin in 0u8 .. 6 {
+        let (_, take kept) = cached_request(check.empty_parse_cache(), versions(4, int.widen(pin)))
+        if pin == 0 {
+            let mut probe = no_saved_parses(1 << 30)
+            save_parses(mut probe, [pin], kept)
+            tight.most = saved_size(probe) * 5 / 2
+        }
+        save_parses(mut tight, [pin], kept)
+        assert(saved_size(tight) <= tight.most)
+        assert(check.parse_cache_units_len(load_parses(tight, [pin])) == 7)
+    }
+    assert(check.parse_cache_units_len(load_parses(tight, [4u8])) == 7)
+    Ok(())
 }

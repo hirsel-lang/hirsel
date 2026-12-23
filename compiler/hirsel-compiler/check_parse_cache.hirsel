@@ -10,7 +10,62 @@ pub type UnitParseCache: codec {
     record: bool,
     pages: List[Bytes],
     units: Map[Digest, UnitParseRef],
-    std_refs: Map[Digest, List[String]]
+    // Each file's std modules, with the place of its row in the saved list.
+    std_refs: Map[Digest, (u64, List[String])],
+    // The saved name and row count of each loaded page, which come first in `pages`.
+    loaded: List[(Inline[u8, 32], u64)],
+    // What this command read, which a full bucket keeps before anything else.
+    used: Map[Digest, bool]
+}
+
+/// A saved bucket: the loaded page's name and its place in `pages` when nothing in it changed,
+/// else its new bytes.
+pub type ParsePage = LoadedPage(Inline[u8, 32], u64) | ChangedPage(Bytes)
+
+/// A saved file's content hash and size.
+pub type ParseFile = (Inline[u8, 32], u64)
+
+/// The files one compiler saved last. Rows are kept from the latest save to the oldest.
+pub type ParseRow = (Bytes, List[ParseFile])
+
+/// Puts `row` first in place of its compiler's last one, then drops the oldest rows until the
+/// files of the rest fit in `most` bytes. Returns the files that no row left names.
+pub fn replace_parse_row(mut rows: List[ParseRow], take row: ParseRow, most: u64) -> List[Inline[u8, 32]] {
+    let mut old = replace(mut rows, ir.empty_list())
+    let mut named: Map[Inline[u8, 32], bool] = map.new()
+    let mut gone: List[Inline[u8, 32]] = ir.empty_list()
+    let mut room = most
+    let mut full = false
+    let pin = ir.dup(row.0)
+    list.insert(mut old, 0, take row)
+    for take next in old {
+        let replaced = !list.is_empty(rows) && next.0 == pin
+        let mut size = 0u64
+        for (name, n) in next.1 {
+            if !map.contains(named, name) {
+                size = int.saturating_add(size, n)
+            }
+        }
+        full = full || !replaced && size > room
+        if replaced || full {
+            for (name, _) in next.1 {
+                ir.push(mut gone, name)
+            }
+            continue
+        }
+        room -= size
+        for (name, _) in next.1 {
+            ir.map_insert(mut named, name, true)
+        }
+        ir.push(mut rows, take next)
+    }
+    let mut dropped: List[Inline[u8, 32]] = ir.empty_list()
+    for name in gone {
+        if !map.contains(named, name) {
+            ir.push(mut dropped, name)
+        }
+    }
+    take dropped
 }
 
 const PARSE_CACHE_BUCKETS: u64 = 16
@@ -23,6 +78,8 @@ pub fn empty_parse_cache() -> UnitParseCache {
         pages: ir.empty_list(),
         units: map.new(),
         std_refs: map.new(),
+        loaded: ir.empty_list(),
+        used: map.new(),
     )
 }
 
@@ -113,7 +170,8 @@ fn std_refs_key(prefix: Bytes, data: Bytes) -> Digest {
     digest_bytes(buf)
 }
 
-pub fn merge_parse_page(mut cache: UnitParseCache, take raw: Bytes) -> bool {
+/// Adds the page saved as `name`. Every page is merged before the cache serves a read.
+pub fn merge_parse_page(mut cache: UnitParseCache, name: Inline[u8, 32], take raw: Bytes) -> bool {
     let n = list.len(raw)
     if n < 12 || raw[0] != 72u8 || raw[1] != 80u8 || raw[2] != 67u8 || raw[3] != 80u8 {
         return false
@@ -158,14 +216,51 @@ pub fn merge_parse_page(mut cache: UnitParseCache, take raw: Bytes) -> bool {
         return false
     }
     ir.push(mut cache.pages, take raw)
+    ir.push(mut cache.loaded, (name, count))
     for (d, r) in parsed {
         ir.map_insert(mut cache.units, d, r)
     }
     true
 }
 
-pub fn parse_cache_pages(cache: UnitParseCache) -> List[(Digest, Bytes)] {
-    let mut buckets: List[List[(Digest, UnitParseRef)]] = list.with_capacity(PARSE_CACHE_BUCKETS)
+// The page a bucket was loaded from, when it holds all of these rows and no other.
+fn unchanged_page(cache: UnitParseCache, rows: List[(Digest, u64, UnitParseRef)]) -> Option[u64] {
+    let p: u64 = int.widen(rows[0].2.page)
+    if p >= list.len(cache.loaded) || cache.loaded[p].1 != list.len(rows) {
+        return None
+    }
+    for (_, _, r) in rows {
+        if int.widen::[u32, u64](r.page) != p {
+            return None
+        }
+    }
+    Some(p)
+}
+
+// Order rows so that those this command read come first, by digest, then the rest in their
+// saved order, and drop what is past `most` from the end. A saved list thus runs from the
+// latest read to the oldest, and no row this command read is dropped.
+fn keep_latest[T](mut rows: List[(Digest, u64, T)], used: Map[Digest, bool], most: u64) {
+    list.sort(
+        mut rows,
+        fn(a: (Digest, u64, T), b: (Digest, u64, T)) -> Order {
+            let late = map.contains(used, a.0)
+            if late != map.contains(used, b.0) {
+                return if late { Less } else { Greater }
+            }
+            if late || a.1 == b.1 {
+                return parse_digest_cmp(a.0, b.0)
+            }
+            order.compare(a.1, b.1)
+        },
+    )
+    while list.len(rows) > most && !map.contains(used, rows[list.len(rows) - 1].0) {
+        let _ = ir.pop(mut rows)
+    }
+}
+
+pub fn parse_cache_pages(cache: UnitParseCache) -> List[ParsePage] {
+    let mut buckets: List[List[(Digest, u64, UnitParseRef)]] = list.with_capacity(PARSE_CACHE_BUCKETS)
     for _ in 0u64 .. PARSE_CACHE_BUCKETS {
         ir.push(mut buckets, ir.empty_list())
     }
@@ -177,27 +272,23 @@ pub fn parse_cache_pages(cache: UnitParseCache) -> List[(Digest, Bytes)] {
             continue
         }
         let b: u64 = int.widen(d[0] & 15u32)
-        ir.push(mut buckets[b], (d, r))
+        ir.push(mut buckets[b], (d, (p << 32) | off, r))
     }
-    let mut out: List[(Digest, Bytes)] = list.with_capacity(PARSE_CACHE_BUCKETS)
+    let mut out: List[ParsePage] = list.with_capacity(PARSE_CACHE_BUCKETS)
     for b in 0u64 .. PARSE_CACHE_BUCKETS {
         let mut rows = replace(mut buckets[b], ir.empty_list())
         if list.is_empty(rows) {
             continue
         }
-        list.sort(
-            mut rows,
-            fn(a: (Digest, UnitParseRef), x: (Digest, UnitParseRef)) -> Order {
-                parse_digest_cmp(a.0, x.0)
-            },
-        )
-        let mut keep = list.len(rows)
-        if keep > PARSE_CACHE_BUCKET_MAX {
-            keep = PARSE_CACHE_BUCKET_MAX
+        if let Some(p) = unchanged_page(cache, rows) {
+            ir.push(mut out, LoadedPage(cache.loaded[p].0, p))
+            continue
         }
+        keep_latest(mut rows, cache.used, PARSE_CACHE_BUCKET_MAX)
+        let keep = list.len(rows)
         let mut total = 12u64
         for i in 0u64 .. keep {
-            total += 52u64 + int.widen::[u32, u64](rows[i].1.len)
+            total += 52u64 + int.widen::[u32, u64](rows[i].2.len)
         }
         let mut page: Bytes = list.with_capacity(total)
         ir.push(mut page, 72u8)
@@ -207,7 +298,7 @@ pub fn parse_cache_pages(cache: UnitParseCache) -> List[(Digest, Bytes)] {
         put_u32(mut page, 1u32)
         put_u32(mut page, ir.narrow(keep))
         for i in 0u64 .. keep {
-            let (d, r) = rows[i]
+            let (d, _, r) = rows[i]
             let p: u64 = int.widen(r.page)
             let off: u64 = int.widen(r.offset)
             let len: u64 = int.widen(r.len)
@@ -217,8 +308,7 @@ pub fn parse_cache_pages(cache: UnitParseCache) -> List[(Digest, Bytes)] {
             put_u32(mut page, r.len)
             ir.extend(mut page, ir.slice_list(cache.pages[p], off, off + len))
         }
-        let pd = digest_bytes(page)
-        ir.push(mut out, (pd, take page))
+        ir.push(mut out, ChangedPage(take page))
     }
     take out
 }
@@ -235,7 +325,7 @@ pub fn merge_std_refs(mut cache: UnitParseCache, raw: Bytes) -> bool {
     if !ok || ver != 1u32 {
         return false
     }
-    for _ in 0u64 .. count {
+    for place in 0u64 .. count {
         let d = parse_rd_digest(raw, mut pos, mut ok)
         let nrefs: u64 = int.widen(par_rd_u32(raw, mut pos, mut ok))
         if !ok {
@@ -253,26 +343,18 @@ pub fn merge_std_refs(mut cache: UnitParseCache, raw: Bytes) -> bool {
             pos += slen
             ir.push(mut refs, take s)
         }
-        ir.map_insert(mut cache.std_refs, d, take refs)
+        ir.map_insert(mut cache.std_refs, d, (place, take refs))
     }
     pos == n
 }
 
 pub fn encode_std_refs(cache: UnitParseCache) -> Bytes {
-    let mut rows: List[(Digest, List[String])] = list.with_capacity(map.len(cache.std_refs))
-    for (d, refs) in cache.std_refs {
-        ir.push(mut rows, (d, ir.dup(refs)))
+    let mut rows: List[(Digest, u64, List[String])] = list.with_capacity(map.len(cache.std_refs))
+    for (d, (place, refs)) in cache.std_refs {
+        ir.push(mut rows, (d, place, ir.dup(refs)))
     }
-    list.sort(
-        mut rows,
-        fn(a: (Digest, List[String]), b: (Digest, List[String])) -> Order {
-            parse_digest_cmp(a.0, b.0)
-        },
-    )
-    let mut keep = list.len(rows)
-    if keep > PARSE_CACHE_STD_MAX {
-        keep = PARSE_CACHE_STD_MAX
-    }
+    keep_latest(mut rows, cache.used, PARSE_CACHE_STD_MAX)
+    let keep = list.len(rows)
     let mut out: Bytes = list.with_capacity(12 + keep * 64)
     ir.push(mut out, 72u8)
     ir.push(mut out, 80u8)
@@ -282,7 +364,7 @@ pub fn encode_std_refs(cache: UnitParseCache) -> Bytes {
     put_u32(mut out, ir.narrow(keep))
     for i in 0u64 .. keep {
         parse_put_digest(mut out, rows[i].0)
-        let refs = view rows[i].1
+        let refs = view rows[i].2
         put_u32(mut out, ir.narrow(list.len(refs)))
         for s in refs {
             put_str(mut out, s)
@@ -418,13 +500,52 @@ fn standard_paths(
     Ok(())
 }
 
-fn discovery_scan(
+type StdRefs {
+    refs: List[String],
+    // What a fresh scan gave, for the read that follows.
+    lexed: Option[Result[List[source.lex.Token], source.lex.Refusal]]
+}
+
+// The std modules one unit names: from the saved lists, from the prior read's tokens, or from
+// a fresh scan. `prefix` is the part of the saved key that the unit's package fixes.
+fn unit_std_refs(
+    prior: SourceReads,
     mut next: SourceReads,
+    prefix: Option[Bytes],
+    slot: u64,
+    name: String,
     data: Bytes,
-) -> Result[List[source.lex.Token], source.lex.Refusal] {
+    aliases: Map[String, bool],
+    internal: bool,
+    modules: Map[String, List[u64]],
+) -> Result[StdRefs, String] {
+    let key = match view prefix {
+        Some(fixed) => Some(std_refs_key(fixed, data)),
+        None => None,
+    }
+    if let Some(sk) = key {
+        ir.map_insert(mut next.parse_cache.used, sk, true)
+        if let Some((_, cached)) = map.get(next.parse_cache.std_refs, sk) {
+            next.lex.discovery_reused += 1
+            return Ok(StdRefs(refs: ir.dup(cached), lexed: None))
+        }
+    }
+    if let Some(saved) = source.syntax.saved_tokens(prior.rows, slot, name, data) {
+        next.lex.discovery_reused += 1
+        return Ok(StdRefs(refs: discover_unit_std_refs(data, saved, aliases, internal, modules)?, lexed: None))
+    }
     next.lex.discovery += 1
     next.lex.discovery_bytes += list.len(data)
-    source.lex.scan_source(data, list.len(data))
+    let lexed = source.lex.scan_source(data, list.len(data))
+    let mut refs: List[String] = ir.empty_list()
+    if let Ok(tokens) = view lexed {
+        refs = discover_unit_std_refs(data, tokens, aliases, internal, modules)?
+        if let Some(sk) = key && next.parse_cache.record {
+            ir.map_insert(mut next.parse_cache.std_refs, sk, (0, ir.dup(refs)))
+            next.parse_dirty = true
+        }
+    }
+    Ok(StdRefs(refs: take refs, lexed: Some(take lexed)))
 }
 
 pub fn standard_units(
@@ -479,9 +600,9 @@ fn standard_read_units(
             }
         }
         let prefix = if use_cache {
-            sorted_alias_bytes(inv_key, aliases, false)
+            Some(sorted_alias_bytes(inv_key, aliases, false))
         } else {
-            ir.empty_list()
+            None
         }
         for k in 0u64 .. list.len(units) {
             let u = view units[k]
@@ -489,43 +610,11 @@ fn standard_read_units(
                 continue
             }
             let data = ir.slice_list(text, u.start, u.start + u.len)
-            if use_cache {
-                let sk = std_refs_key(prefix, data)
-                if let Some(cached) = map.get(next.parse_cache.std_refs, sk) {
-                    next.lex.discovery_reused += 1
-                    apply_std_refs(ir.dup(cached), modules, mut needed, mut pending)
-                    continue
-                }
-                if let Some(saved) = source.syntax.saved_tokens(prior.rows, k, u.name, data) {
-                    next.lex.discovery_reused += 1
-                    let refs = discover_unit_std_refs(data, saved, aliases, false, modules)?
-                    apply_std_refs(refs, modules, mut needed, mut pending)
-                    continue
-                }
-                let lexed = discovery_scan(mut next, data)
-                if let Ok(tokens) = view lexed {
-                    let refs = discover_unit_std_refs(data, tokens, aliases, false, modules)?
-                    apply_std_refs(refs, modules, mut needed, mut pending)
-                    if next.parse_cache.record {
-                        ir.map_insert(mut next.parse_cache.std_refs, sk, take refs)
-                        next.parse_dirty = true
-                    }
-                }
-                hand(mut next, k, u.name, data, take lexed)
-                continue
+            let StdRefs(refs: take refs, lexed: take lexed) = unit_std_refs(prior, mut next, prefix, k, u.name, data, aliases, false, modules)?
+            apply_std_refs(refs, modules, mut needed, mut pending)
+            if let Some(take tokens) = take lexed {
+                hand(mut next, k, u.name, data, take tokens)
             }
-            if let Some(saved) = source.syntax.saved_tokens(prior.rows, k, u.name, data) {
-                next.lex.discovery_reused += 1
-                let refs = discover_unit_std_refs(data, saved, aliases, false, modules)?
-                apply_std_refs(refs, modules, mut needed, mut pending)
-                continue
-            }
-            let lexed = discovery_scan(mut next, data)
-            if let Ok(tokens) = view lexed {
-                let refs = discover_unit_std_refs(data, tokens, aliases, false, modules)?
-                apply_std_refs(refs, modules, mut needed, mut pending)
-            }
-            hand(mut next, k, u.name, data, take lexed)
         }
     }
     if has_name(needed, "@decode") && !list.is_empty(decoder) && !decoder_bound(packages) {
@@ -548,54 +637,19 @@ fn standard_read_units(
         let mut std_only: Map[String, bool] = map.new()
         mark_name(mut std_only, "std")
         let dec_prefix = if use_cache {
-            sorted_alias_bytes(inv_key, std_only, false)
+            Some(sorted_alias_bytes(inv_key, std_only, false))
         } else {
-            ir.empty_list()
+            None
         }
         for d in decoder {
             let package = first + ir.narrow::[u64, u32](d.0)
             let name = ir.cat3(packages[int.widen(package)].id, "/", d.2)
             let data = view d.3
             let k = list.len(units)
-            let mut hit = false
-            if use_cache {
-                let sk = std_refs_key(dec_prefix, data)
-                if let Some(cached) = map.get(next.parse_cache.std_refs, sk) {
-                    next.lex.discovery_reused += 1
-                    apply_std_refs(ir.dup(cached), modules, mut needed, mut pending)
-                    hit = true
-                } else if let Some(saved) = source.syntax.saved_tokens(prior.rows, k, name, data) {
-                    next.lex.discovery_reused += 1
-                    let refs = discover_unit_std_refs(data, saved, std_only, false, modules)?
-                    apply_std_refs(refs, modules, mut needed, mut pending)
-                    hit = true
-                } else {
-                    let lexed = discovery_scan(mut next, data)
-                    if let Ok(tokens) = view lexed {
-                        let refs = discover_unit_std_refs(data, tokens, std_only, false, modules)?
-                        apply_std_refs(refs, modules, mut needed, mut pending)
-                        if next.parse_cache.record {
-                            ir.map_insert(mut next.parse_cache.std_refs, sk, take refs)
-                            next.parse_dirty = true
-                        }
-                    }
-                    hand(mut next, k, name, data, take lexed)
-                    hit = true
-                }
-            }
-            if !hit {
-                if let Some(saved) = source.syntax.saved_tokens(prior.rows, k, name, data) {
-                    next.lex.discovery_reused += 1
-                    let refs = discover_unit_std_refs(data, saved, std_only, false, modules)?
-                    apply_std_refs(refs, modules, mut needed, mut pending)
-                } else {
-                    let lexed = discovery_scan(mut next, data)
-                    if let Ok(tokens) = view lexed {
-                        let refs = discover_unit_std_refs(data, tokens, std_only, false, modules)?
-                        apply_std_refs(refs, modules, mut needed, mut pending)
-                    }
-                    hand(mut next, k, name, data, take lexed)
-                }
+            let StdRefs(refs: take refs, lexed: take lexed) = unit_std_refs(prior, mut next, dec_prefix, k, name, data, std_only, false, modules)?
+            apply_std_refs(refs, modules, mut needed, mut pending)
+            if let Some(take tokens) = take lexed {
+                hand(mut next, k, name, data, take tokens)
             }
             ir.push(
                 mut units,
@@ -616,49 +670,16 @@ fn standard_read_units(
     }
     let first_std = list.len(units)
     let std_prefix = if use_cache {
-        sorted_alias_bytes(inv_key, map.new(), true)
+        Some(sorted_alias_bytes(inv_key, map.new(), true))
     } else {
-        ir.empty_list()
+        None
     }
     while let Some(i) = ir.pop(mut pending) {
         let data = view sources[i].2
-        if use_cache {
-            let sk = std_refs_key(std_prefix, data)
-            if let Some(cached) = map.get(next.parse_cache.std_refs, sk) {
-                next.lex.discovery_reused += 1
-                apply_std_refs(ir.dup(cached), modules, mut needed, mut pending)
-                continue
-            }
-            if let Some(saved) = source.syntax.saved_tokens(prior.rows, first_std, ir.cat2("std@1/", sources[i].1), data) {
-                next.lex.discovery_reused += 1
-                let refs = discover_unit_std_refs(data, saved, map.new(), true, modules)?
-                apply_std_refs(refs, modules, mut needed, mut pending)
-                continue
-            }
-            let lexed = discovery_scan(mut next, data)
-            if let Ok(tokens) = view lexed {
-                let refs = discover_unit_std_refs(data, tokens, map.new(), true, modules)?
-                apply_std_refs(refs, modules, mut needed, mut pending)
-                if next.parse_cache.record {
-                    ir.map_insert(mut next.parse_cache.std_refs, sk, take refs)
-                    next.parse_dirty = true
-                }
-            }
-            std_lexed[i] = Some(take lexed)
-            continue
-        }
-        if let Some(saved) = source.syntax.saved_tokens(prior.rows, first_std, ir.cat2("std@1/", sources[i].1), data) {
-            next.lex.discovery_reused += 1
-            let refs = discover_unit_std_refs(data, saved, map.new(), true, modules)?
-            apply_std_refs(refs, modules, mut needed, mut pending)
-            continue
-        }
-        let lexed = discovery_scan(mut next, data)
-        if let Ok(tokens) = view lexed {
-            let refs = discover_unit_std_refs(data, tokens, map.new(), true, modules)?
-            apply_std_refs(refs, modules, mut needed, mut pending)
-        }
-        std_lexed[i] = Some(take lexed)
+        let name = ir.cat2("std@1/", sources[i].1)
+        let StdRefs(refs: take refs, lexed: take lexed) = unit_std_refs(prior, mut next, std_prefix, first_std, name, data, map.new(), true, modules)?
+        apply_std_refs(refs, modules, mut needed, mut pending)
+        std_lexed[i] = take lexed
     }
     if has_name(needed, "@verification") {
         for (name, data) in verifiers {
