@@ -1686,3 +1686,9 @@ top-level `diagnostics` with severity `warning`. Distinct offline failures use d
 
 Run `hirsel explain index` for the task map (`guide/index`). The compiler embeds
 `index`, `primer`, `first-day` and `cookbook`. All four work offline without the sidecar.
+
+`hirsel explain --agent-bundle` prints one text of about 80 KB: the task map, the primer,
+the usage and description of every command, the ID and title of every rule, and the names of
+the `core` and `std` modules that have public declarations. It gives the command that prints
+one module's signatures. It takes no topic, `--list` or `--shape`. With `--json`, `result`
+is `{"name": "agent-bundle", "text": TEXT}`.

@@ -10,7 +10,7 @@ Run `hirsel explain index` for this map. With the signed docs bundle, try `hirse
 - Place: `hirsel new notes --place`. In `notes/`, run the `hirsel test` command that `hirsel new` prints and `hirsel dev`, then open the sign-in link. `guide/places`
 - Learn the language with `hirsel docs show guide/primer` or `hirsel explain primer` without the bundle. `guide/cookbook` has worked examples.
 - Install and toolchains: `guide/faq`, `guide/building`, `hirsel help toolchain`. Readiness: `guide/status`
-- Working with a coding agent: `guide/with-agents`
+- Working with a coding agent: `guide/with-agents`. `hirsel explain --agent-bundle` prints this map, the primer, every command, every rule title and every library module in one text.
 
 ## Find docs, signatures and packages
 

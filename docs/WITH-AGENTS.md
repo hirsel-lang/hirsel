@@ -19,6 +19,8 @@ hirsel docs show guide/primer
 hirsel docs search ownership --json
 ```
 
+To give the agent the reference in one step, run `hirsel explain --agent-bundle`. It prints about 80 KB: the task map, the primer, every command, every rule title and every library module, with the command that prints one module's signatures.
+
 Use `hirsel search` and `hirsel info` to query the registry and inspect a package card before adding a dependency. With an older CLI that predates those commands, open the [registry index](https://pkg.hirsel.ai/llms.txt) or the [decimal package card](https://pkg.hirsel.ai/p/hirsel.ai/decimal@1/overview.md) directly.
 
 ```sh
