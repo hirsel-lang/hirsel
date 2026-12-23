@@ -1638,15 +1638,19 @@ only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides th
 | `environment_changed` | The compiler, the target or the settings changed. |
 | `new_body` | The last check did not have it. |
 | `body_changed`, `signature_changed` | Its own text changed. |
-| `dependency_changed` | A declaration it uses changed. |
+| `dependency_changed` | A declaration that its body or its signature names changed. |
 | `lookup_changed` | A name it looks up now finds something else. |
 | `instances_changed` | A generic copy it uses changed. |
 | `proof_unreadable`, `replay_failed` | Its saved proof could not be used. |
 
-`bodies` names the first 32 in source order as `{"name", "reason", "via"}`, where `via` is the
-declaration that caused it or null, and `unnamed` counts the rest. As text these are an
-`invalidation` line, `rechecked NAME reason=REASON via=NAME` lines and a `check NAME` line for
-each check, with the counts as `KEY=N`.
+`bodies` names the first 32 in source order as `{"name", "reason", "path"}`, and `unnamed`
+counts the rest. `path` is a list of declarations. The first is the changed one that the body or
+its signature names, each names the next, and the last names no other that changed, so the change
+started there. A declaration that was itself edited and also names a changed one is not the last.
+Types that name each other change together, and a path into such a group ends at the first it
+meets. The list is empty when no declaration is the cause, or none is known. As text these are
+an `invalidation` line, `rechecked NAME reason=REASON path=NAME>NAME` lines and a `check NAME`
+line for each check, with the counts as `KEY=N`.
 
 Each row of `result.cache` also has the time its tier took, as `queue_ns` (waiting for a lock),
 `connect_ns`, `transfer_ns` (requests that read), `validation_ns` (checking and unpacking what
