@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <assert.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,7 +11,7 @@
 typedef struct { const char *name; size_t length; } View;
 typedef struct { View name; uintptr_t address; } Symbol;
 typedef uint64_t (*Entry)(void);
-typedef struct { uint64_t size; uint8_t digest[32], key[32], raw[4760]; } Frame;
+typedef struct { uint64_t size; uint8_t digest[32], key[32], raw[8192]; } Frame;
 
 extern uint64_t hirsel_pack_open_pool(View);
 extern long hirsel_core_pool_admit(uint64_t, const void *, size_t, const void *, void *);
@@ -32,13 +33,17 @@ extern long hirsel_core_slab_install(const void *, size_t, const Symbol *, size_
 
 static uint8_t member[32] = {4}, sig[32] = {5};
 
+static void next_frame(Frame *f) {
+    assert(fread(f, offsetof(Frame, raw), 1, stdin) == 1 && f->size && f->size <= sizeof f->raw);
+    assert(fread(f->raw, f->size, 1, stdin) == 1);
+}
+
 static void *load(uint64_t pool, Frame *f) {
     uint8_t key[32] = {0};
     void *h = NULL;
-    assert(f->size == sizeof f->raw);
-    f->raw[369] ^= 1;
+    f->raw[f->size - 1] ^= 1;
     assert(hirsel_core_pool_admit(pool, f->raw, f->size, f->digest, key) == -EBADMSG);
-    f->raw[369] ^= 1;
+    f->raw[f->size - 1] ^= 1;
     assert(hirsel_core_code_load(pool, f->key, member, sig, 0, &h, NULL, NULL) == 1 && !h);
     assert(!hirsel_core_pool_admit(pool, f->raw, f->size, f->digest, key));
     assert(!memcmp(key, f->key, 32));
@@ -50,7 +55,8 @@ static void *load(uint64_t pool, Frame *f) {
 
 int main(void) {
     Frame f[2];
-    assert(fread(f, sizeof *f, 2, stdin) == 2);
+    next_frame(&f[0]);
+    next_frame(&f[1]);
     uint64_t pool = hirsel_pack_open_pool((View){"a\0b",3});
     assert(pool && pool == hirsel_pack_open_pool((View){"a\0b",3}));
     uint64_t other = hirsel_pack_open_pool((View){"a",1});
@@ -82,25 +88,24 @@ int main(void) {
     assert(mincore((void *)b, 1, &mapped) == -1 && errno == ENOMEM);
     puts("HIRMOD: authenticated roots and keys, signature and pool refusals, 41 -> 42, pins drain after eviction");
     for (int privileged = 0; privileged <= 1; ++privileged) {
-        uint64_t size, offset;
-        uint8_t digest[32], key[32], out[32], raw[8192];
-        assert(fread(&size, 8, 1, stdin) == 1 && size <= sizeof raw);
-        assert(fread(digest, 32, 1, stdin) == 1 && fread(key, 32, 1, stdin) == 1);
-        assert(fread(raw, size, 1, stdin) == 1);
-        long rc = hirsel_core_pool_admit(pool, raw, size, digest, out);
+        uint64_t offset;
+        uint8_t out[32];
+        Frame g;
+        next_frame(&g);
+        long rc = hirsel_core_pool_admit(pool, g.raw, g.size, g.digest, out);
         if (privileged) {
             assert(rc == -EINVAL);
             continue;
         }
-        assert(!rc && !memcmp(key, out, 32));
+        assert(!rc && !memcmp(g.key, out, 32));
         void *code = NULL;
-        assert(!hirsel_core_code_load(pool, key, member, sig, 0, &code, NULL, NULL));
+        assert(!hirsel_core_code_load(pool, g.key, member, sig, 0, &code, NULL, NULL));
         uintptr_t *header = code;
         Entry entry = (Entry)((uintptr_t)code + header[0]);
         assert(entry() == 43);
         uintptr_t pin = hirsel_core_pool_pin_pc((uintptr_t)entry + 1, out, &offset);
-        assert(pin && offset == 1 && !memcmp(out, digest, 32));
-        assert(!hirsel_core_pool_evict(pool, key));
+        assert(pin && offset == 1 && !memcmp(out, g.digest, 32));
+        assert(!hirsel_core_pool_evict(pool, g.key));
         void *bound = hirsel_core_code_bind((void *)header[1]);
         assert(bound && !((uintptr_t)bound & 1));
         hirsel_core_code_drop(code);
