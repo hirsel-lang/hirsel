@@ -105,18 +105,23 @@ has a 900-second TTL in case the operator itself is lost.
 
 # Work the worker pool has no room for
 
-`hirsel-perf boat overflow REQUEST [--machine small|default|large] [--base] [--now]` runs test work on one new
+`hirsel-perf boat overflow REQUEST [--machine default|large] [--base] [--now]` runs test work on one new
 Boat guest when the worker pool stays full. `REQUEST` is the JSON itself:
 
 ```json
-{"lane": "direct-pr", "root": "/abs/checkout", "files": "/abs/inputs.txt", "kit": "/abs/kit",
+{"lane": "direct-pr", "root": "/abs/checkout", "files": "/abs/inputs.txt",
+ "names": "SHA256_OF_FILES", "kit": "/abs/kit",
  "image": "SHA256_OF_KIT/hirsel", "seconds": 600,
  "parts": [{"cwd": ".", "argv": ["test", "compiler", "--exact", "PKG@1/MODULE/TEST"]}]}
 ```
 
-`files` lists checkout paths, one a line. The guest checks both archives and the compiler image before
+`files` lists checkout paths, one a line. The caller first checks that each is a plain file below plain
+folders of the checkout, because `tar` would follow a linked folder out of it. `names` is the SHA-256 of
+the list it checked. The command refuses an archive with any other names, and any name that leaves the
+checkout or belongs on this host. The guest checks both archives and the compiler image before
 it runs a part. `--base` starts from the runner snapshot. The command never changes a snapshot.
-`--now` does not look at the pool. It is for measuring what a guest costs, not for work.
+`hirsel-perf boat overflow REQUEST --now` does not look at the pool. It is for measuring what a guest
+costs, not for work.
 
 It first looks at the test slot of every machine in the deployment's `pool`, each a `destination` and
 a `known_hosts` path. With a free slot, or no machine that answers, it sends the caller to the pool.
