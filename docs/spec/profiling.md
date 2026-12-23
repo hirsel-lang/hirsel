@@ -611,7 +611,7 @@ from `/proc/self/statm` with contemporaneous payload snapshots.
 measures allocator overhead. With no successful reads the corresponding
 `resident_status` or `rss_status` is `unavailable`.
 
-Allocation-only executables, including those captured with `prof exec`
+Allocation-only executables, including those the standalone profiler captures
 without the diagnostic runtime, report metric version 1 and name the
 unavailable metrics in `mem_absent_metrics`. Their budget table is null.
 
@@ -985,7 +985,7 @@ gap summaries, a writer census, the recorder thread stack and a separate
 serialized cut. A writer that cannot take its slot immediately records a
 drop. The reader copies only complete events under exclusive access to one
 slot at a time. It releases all slots before writing the cut. The offline
-profiler converts the finished stream into a `.hprof` v1 archive outside the target process.
+profiler converts the finished stream into a `.hprof` archive outside the target process.
 Memory collection stays disabled.
 
 With sampling, each cut includes only CPU samples through `snapshot_ns`.

@@ -121,7 +121,7 @@ For just this pair, build the reader above with entry
 `local/perf_runtime@1/report/bursts`. The reader rejects missing threads,
 mismatched arms and idle intervals outside 100–110 ms.
 
-Keep `hirsel prof exec` runs separate. Samples can locate CPU costs.
+Keep [profiler runs](../../../prof/README.md) separate. Samples can locate CPU costs.
 Exact scheduler events require an independent observer build. Count a
 steal attempt on entry to a peer's `next_unit`, an empty steal on a null
 return and an overlap if another thief is already inside the same donor

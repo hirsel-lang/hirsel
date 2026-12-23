@@ -82,8 +82,8 @@ It only embeds lines referenced by captured frames.
 Use `--mem --set host.prof.mem_rate=1` for every allocation. On Linux x86-64,
 `prof run --mem` selects the kit's pinned memory shell. It adds [root charges,
 region slack, release frames and residency](../../docs/spec/profiling.md#memory-and-budgets)
-to the allocation stream. For an allocation-only capture use `prof exec --mem`
-with a regular build.
+to the allocation stream. For an allocation-only capture use
+`target/prof exec APP --mem --out FILE` with a regular build.
 The observer records aligned payload allocations, releases, allocation sites and timestamps
 on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
