@@ -1,0 +1,206 @@
+// Runs one workload against a real Store and kills the process on the way. Every
+// `crash` line is a SIGKILL, and others land at seeded moments inside a commit or
+// an open. A SIGKILL keeps what the kernel already has, so this shows what a dead
+// process leaves behind, not what a power cut does.
+
+type Spoken {
+    pipe: ReadHalf,
+    raw: Bytes,
+}
+
+fn next_line(mut s: Spoken) -> Result[Option[String], String] waits {
+    loop {
+        if let Some(at) = list.find_byte(s.raw, 0, list.len(s.raw), 10) {
+            let line = string.from_utf8(clone(list.slice(s.raw, 0, at))) ?=> |_| "not UTF-8"
+            let rest = clone(list.slice(s.raw, at + 1, list.len(s.raw)))
+            s.raw = take rest
+            return Ok(Some(take line))
+        }
+        list.reserve(mut s.raw, 4096)
+        let got = host.recv_bounded(mut s.pipe, mut s.raw, 4096, Never) ?=> |_| "cannot read"
+        if got == 0 {
+            return Ok(None)
+        }
+    }
+}
+
+fn launch(words: List[String]) -> Launch {
+    let mut raw: List[Bytes] = []
+    for word in words {
+        list.push(mut raw, string.into_bytes(clone(word)))
+    }
+    Launch(
+        program: "modes",
+        args: take raw,
+        env: [],
+        dir: "home",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+}
+
+type Tally {
+    acked: u64,
+    tried: u64,
+    crashes: u64,
+    made: bool,
+    runs: u64,
+    in_commit: u64,
+    in_open: u64,
+    kept: u64,
+    lost: u64,
+}
+
+fn marks_in(mut dice: std.rand.Pcg, commits: u64, kills: u64) -> List[u64] {
+    let mut all: List[u64] = []
+    for n in 1 .. commits + 1 {
+        list.push(mut all, n)
+    }
+    std.rand.shuffle(mut dice, mut all)
+    list.truncate(mut all, std.order.min(kills, commits))
+    list.sort(mut all, std.order.cmp)
+    take all
+}
+
+fn number(text: String) -> Result[u64, String] {
+    let n: u64 = int.parse(text) ?=> |_| "not a number: \(text)"
+    Ok(n)
+}
+
+/// Runs the program once. Returns its last words when it finished.
+fn once(
+    e: Exec,
+    c: Clock,
+    words: List[String],
+    mut dice: std.rand.Pcg,
+    mut marks: List[u64],
+    mut t: Tally,
+) -> Result[Option[String], String] waits {
+    let Spawned(
+        take proc,
+        take input,
+        take output,
+        _,
+    ) = std.process.spawn(e, launch(words)) ?=> |_| "cannot start the program"
+    let mut child = take proc
+    let _held = option.unwrap(take input)
+    let mut said = Spoken(pipe: option.unwrap(take output), raw: [])
+    let mut opening = t.made
+    let mut killed = false
+    if t.made && !list.is_empty(marks) && std.rand.below(mut dice, 10) < 3 {
+        std.clock.sleep_ns(c, std.rand.below(mut dice, 50000000))
+        std.process.kill(mut child) ?=> |_| "cannot kill"
+        killed = true
+        t.in_open = t.in_open + 1
+    }
+    let mut last: Option[String] = None
+    while let Some(line) = next_line(mut said)? {
+        let (word, rest) = match string.split_once(line, " ") {
+            Some((a, b)) => (string.from(a), string.from(b)),
+            None => (clone(line), string.new()),
+        }
+        if word == "ACK" {
+            let n = number(rest)?
+            if opening {
+                if n < t.acked || n > t.tried {
+                    std.process.kill(mut child) ?=> |_| "cannot kill"
+                    return Error("held \(n), not \(t.acked)..\(t.tried)")
+                }
+                if n > t.acked {
+                    t.kept = t.kept + 1
+                }
+                if n < t.tried {
+                    t.lost = t.lost + 1
+                }
+                t.tried = n
+                opening = false
+            }
+            t.made = true
+            t.acked = std.order.max(t.acked, n)
+        } else if word == "TRY" {
+            t.tried = std.order.max(t.tried, number(rest)?)
+            if !killed && !list.is_empty(marks) && t.tried >= marks[0] {
+                list.remove(mut marks, 0)
+                let pauses: List[u64] = [0, 200000, 1000000, 3000000]
+                std.clock.sleep_ns(c, pauses[std.rand.below(mut dice, 4)])
+                std.process.kill(mut child) ?=> |_| "cannot kill"
+                killed = true
+                t.in_commit = t.in_commit + 1
+            }
+        } else if word == "CRASH" {
+            t.crashes = number(rest)?
+            if !killed {
+                std.process.kill(mut child) ?=> |_| "cannot kill"
+                killed = true
+            }
+        } else if word == "WRONG" {
+            return Error(rest)
+        } else if word == "DONE" && !killed {
+            last = Some(rest)
+        }
+    }
+    match std.process.wait(mut child, Never) ?=> |_| "cannot wait" {
+        Exited(0) => Ok(take last),
+        Signalled(9) => if killed {
+            Ok(None)
+        } else {
+            Error("killed from outside")
+        },
+        _ => Error("the program failed"),
+    }
+}
+
+fn drive_all(
+    e: Exec,
+    c: Clock,
+    workload: String,
+    mode: String,
+    seed: u64,
+    kills: u64,
+    extra: List[String],
+    commits: u64,
+) -> Result[String, String] waits {
+    let mut salt = 0u64
+    for b in string.as_bytes("\(mode)/\(workload)") {
+        salt = salt * 131 % 1000000007 + int.widen(b)
+    }
+    let mut dice = std.rand.new(seed, salt)
+    let mut marks = marks_in(mut dice, commits, kills)
+    let mut t = Tally(
+        acked: 0,
+        tried: 0,
+        crashes: 0,
+        made: false,
+        runs: 0,
+        in_commit: 0,
+        in_open: 0,
+        kept: 0,
+        lost: 0,
+    )
+    let began = host.mono_ns(c)
+    while t.runs < 4 * (kills + 8) {
+        t.runs = t.runs + 1
+        let start: String = if t.made {
+            "resume"
+        } else {
+            "fresh"
+        }
+        let mut words: List[String] = [clone(mode), clone(workload), take start]
+        list.push(mut words, "\(t.acked)")
+        list.push(mut words, "\(t.tried)")
+        list.push(mut words, "\(t.crashes)")
+        for word in extra {
+            list.push(mut words, clone(word))
+        }
+        if let Some(last) = once(e, c, words, mut dice, mut marks, mut t)? {
+            if t.acked != commits {
+                return Error("acknowledged \(t.acked) of \(commits)")
+            }
+            let ms = (host.mono_ns(c) - began) / 1000000
+            let killed = "file_kills=\(t.crashes) commit_kills=\(t.in_commit) open_kills=\(t.in_open)"
+            let left = "unacked_kept=\(t.kept) unacked_lost=\(t.lost)"
+            return Ok("commits=\(commits) runs=\(t.runs) \(killed) \(left) ms=\(ms) | \(last)")
+        }
+    }
+    Error("too many runs")
+}

@@ -1,0 +1,1281 @@
+// Runs one workload file against one Store and compares every answer with the
+// one the file gives. `core/tools/store_workload` writes the files from its own
+// model. Nothing here works out what an answer should be.
+
+/// The workloads by name.
+pub fn workload(name: String) -> Option[String] {
+    match name {
+        "mixed_1" => Some(MIXED_1),
+        "mixed_2" => Some(MIXED_2),
+        "wide_3" => Some(WIDE_3),
+        _ => None,
+    }
+}
+
+const STEPS: u64 = 1000000000
+
+const PAGE_ROWS: u64 = 7
+
+const TEXT_BYTES: u64 = 16777216
+
+const OP_MS: u64 = 30000
+
+const STREAM_ROOT: String = "streams"
+
+const PLACE_PREFIX: String = "p1/"
+
+pub type Row: codec + shareable + send {
+    code: u64,
+    tags: List[u64],
+    body: Bytes
+}
+
+type Handles: shareable + send {
+    rows: store.Table[u64, Row],
+    by_tag: store.Index[u64, u64, Row, ()],
+    by_code: store.Index[u64, u64, Row, ()],
+    names: store.Table[String, u64],
+    meta: store.Table[u64, u64]
+}
+
+type Edit: send =
+    Put(u64, u64, u64, u64, List[u64])
+    | Remove(u64)
+    | Name(String, u64)
+    | Unname(String)
+    | Long(u64)
+    | Fail
+    | Look(store.Bound[u64], store.Bound[u64], u64, String)
+    | Seek(bool, store.Bound[u64], store.Bound[u64], u64, String)
+
+type Halt: send = Broke(store.Error) | Asked | Wrong(String)
+
+type Work: send {
+    handles: Handles,
+    commit: u64,
+    edits: List[Edit]
+}
+
+type Entries: send {
+    count: u64,
+    digest: String,
+    faults: u64
+}
+
+pub type Link: send =
+    SimLink(s3.sim.Endpoint)
+    | RealLink(Net, s3.Bucket, String, Secret[Bytes], Bytes)
+
+pub type Site =
+    Ram
+    | Held(Dir)
+    | Simulated(Option[(Dir, Task[std.sim.fs.Fs])])
+    | Cloud(Link, Option[store.JournalService])
+
+pub type Place {
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    tiered: bool,
+    streamed: bool,
+    opens: u64,
+    site: Site
+}
+
+/// Where a run starts and what it may find: an empty Store, or one whose last
+/// commit lies in `floor ..= ceiling`. `crashes` counts the file's `crash`
+/// lines that earlier runs reached.
+pub type Start {
+    fresh: bool,
+    floor: u64,
+    ceiling: u64,
+    crashes: u64
+}
+
+pub type Voice = Quiet | Aloud(Stdout, Stdin)
+
+/// `faults` counts frames read back from disk or bucket. A resident directory
+/// opens lazily, so it has some after every open. `first_faults` stops at the
+/// first reopen, where only Tiered data has any.
+pub type Report {
+    commits: u64,
+    refused: u64,
+    states: u64,
+    reads: u64,
+    snapshots: u64,
+    snapshots_lost: u64,
+    opens: u64,
+    crashes: u64,
+    rewound: u64,
+    fenced: u64,
+    faults: u64,
+    first_faults: u64
+}
+
+pub fn report_text(r: Report) -> String {
+    "commits=\(r.commits) refused=\(r.refused) states=\(r.states) reads=\(r.reads) snapshots=\(r.snapshots) snapshots_lost=\(r.snapshots_lost) opens=\(r.opens) crashes=\(r.crashes) rewound=\(r.rewound) fenced=\(r.fenced) cold_faults=\(r.faults) first_open_faults=\(r.first_faults)"
+}
+
+fn speak(v: Voice, text: String) waits {
+    if let Aloud(out, _) = v {
+        let _ = stdout.write(out, "\(text)\n")
+    }
+}
+
+fn told[T](what: String, take got: Result[T, store.Error]) -> Result[T, String] {
+    match take got {
+        Ok(take value) => Ok(take value),
+        Error(take e) => Error("\(what): \(store.refusal_text(e))"),
+    }
+}
+
+fn row_tags(_k: u64, v: Row) -> Result[List[u64], Capacity] {
+    Ok(clone(v.tags))
+}
+
+fn row_code(_k: u64, v: Row) -> Result[List[u64], Capacity] {
+    Ok([v.code])
+}
+
+fn row_body(salt: u64, len: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(len)
+    for i in 0 .. len {
+        list.push(mut out, int.truncate(salt * 31 + i * 7 + (i >> 8)))
+    }
+    take out
+}
+
+fn put_row(mut out: Bytes, key: u64, row: Row) {
+    list.put_word_be(mut out, key)
+    list.put_word_be(mut out, list.len(row.tags))
+    for tag in row.tags {
+        list.put_word_be(mut out, tag)
+    }
+    list.put_word_be(mut out, row.code)
+    list.put_word_be(mut out, list.len(row.body))
+    list.extend(mut out, row.body)
+}
+
+fn put_name(mut out: Bytes, name: String, value: u64) {
+    list.put_word_be(mut out, string.byte_len(name))
+    list.extend(mut out, string.as_bytes(name))
+    list.put_word_be(mut out, value)
+}
+
+fn short(raw: Bytes) -> String {
+    let full = std.digest.sha256_hex(raw)
+    string.from(string.slice(full, 0, 16))
+}
+
+fn declare_all(
+    mut db: store.Db,
+    mode: store.Mode,
+) -> Result[(Handles, store.Ticket), store.Error] waits {
+    let mut d = store.declare(db, mode)?
+    let row: std.codec.Codec[Row] = std.codec.of()
+    let mut declared = store.declare_table_with(mut d, "rows", std.codec.key_u64(), take row)?
+    let by_tag = store.index(mut d, mut declared, "by_tag", Many, row_tags, std.codec.key_u64())?
+    let by_code = store.index(
+        mut d,
+        mut declared,
+        "by_code",
+        Unique,
+        row_code,
+        std.codec.key_u64(),
+    )?
+    let rows = store.finish(mut d, take declared)?
+    let names = store.declare_table_with(
+        mut d,
+        "names",
+        std.codec.key_string(),
+        std.codec.of_u64(),
+    )?
+    let names = store.finish(mut d, take names)?
+    let meta = store.declare_table_with(mut d, "meta", std.codec.key_u64(), std.codec.of_u64())?
+    let meta = store.finish(mut d, take meta)?
+    let sealed = store.seal(mut db, take d)?
+    Ok((Handles(rows, by_tag, by_code, names, meta), sealed))
+}
+
+fn collection_ids(db: store.Db) -> Result[List[(u32, String)], store.Error] waits {
+    let mut ids: List[(u32, String)] = []
+    let rd = store.reader(db)?
+    for entry in store.catalog_entries(rd, store.snapshot(db))? {
+        list.push(mut ids, (entry.id, clone(entry.name)))
+    }
+    Ok(take ids)
+}
+
+fn collection_id(db: store.Db, name: String) -> Result[u32, store.Error] waits {
+    for (id, held) in collection_ids(db)? {
+        if held == name {
+            return Ok(id)
+        }
+    }
+    Error(Missing("a collection"))
+}
+
+/// Tiered places keep `rows` and `by_tag` Tiered and the rest resident. Other
+/// places on disk keep everything resident.
+fn set_places(mut db: store.Db, tiered: bool) -> Result[(), store.Error] waits {
+    for name in ["rows", "by_tag", "by_code", "names", "meta"] {
+        let id = collection_id(db, name)?
+        let wanted: store.Residency = if tiered && (name == "rows" || name == "by_tag") {
+            Tiered(compress: true)
+        } else {
+            Memory
+        }
+        store.set_residency(mut db, id, wanted)?
+    }
+    Ok(())
+}
+
+fn settings_for(p: Place, create: bool) -> store.Settings {
+    let mut s = store.default_settings()
+    s.create = Some(create)
+    if p.tiered {
+        s.resident_limit = Some(268435456)
+        s.writer_pin_bytes = Some(34471936)
+        s.cache_bytes = Some(83886080)
+    }
+    take s
+}
+
+fn lanes() -> s3.LaneConfig {
+    s3.LaneConfig(requested_lanes: 0, lane_bytes: 1048576)
+}
+
+fn cloud_client(
+    p: Place,
+    link: Link,
+    prefix: String,
+    wanted: s3.LaneConfig,
+) -> Result[s3.Client, store.Error] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(p.clock), OP_MS)
+    let started = match link {
+        SimLink(endpoint) => {
+            let raw = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
+            let key = result.unwrap(secret.seal(take raw, "kdf"))
+            s3.start_simulated(
+                endpoint,
+                p.tasks,
+                s3.Bucket(
+                    endpoint: "http://s3.test:8080",
+                    aws_region: "us-east-1",
+                    bucket: "bucket",
+                    prefix: string.from(prefix),
+                    style: Virtual,
+                ),
+                std.cred.from_secret("AKIAIOSFODNN7EXAMPLE", take key, ""),
+                p.clock,
+                provide.random(1000 + p.opens),
+                wanted,
+                deadline,
+            )
+        },
+        RealLink(net, spot, access, key, roots) => {
+            let mut place = clone(spot)
+            string.push(mut place.prefix, prefix)
+            s3.start(
+                net,
+                p.tasks,
+                take place,
+                std.cred.from_secret(string.from(access), secret.share(key), ""),
+                None,
+                Roots(clone(roots)),
+                p.clock,
+                p.random,
+                wanted,
+                deadline,
+            )
+        },
+    }
+    match take started {
+        Ok(take client) => Ok(take client),
+        Error(take e) => Error(Remote(take e)),
+    }
+}
+
+fn stream_plan() -> store.StreamPlan {
+    store.StreamPlan(
+        sid: store.host_stream.Id(hi: 11, lo: 7),
+        prefix: string.from(STREAM_ROOT),
+        batching: store.Batching(max_wait_ms: Some(0), max_batch_bytes: Some(16781392)),
+        stream: store.StreamSettings(
+            max_slots: Some(8),
+            max_pins: Some(16),
+            hold_ms: Some(4 * OP_MS),
+            idle_poll_ms: Some(1000),
+            index_every: Some(512),
+            pin_ttl_s: Some(86400),
+            slot_bytes: Some(65536),
+            max_parked: Some(64),
+        ),
+        pool: store.StreamPool(lanes: Some(8), reserve: Some(1)),
+    )
+}
+
+fn stream_service(p: Place, link: Link) -> Result[store.JournalService, store.Error] waits {
+    let plan = stream_plan()
+    let journal = store.object_authority(cloud_client(p, link, "", lanes())?, "bucket", OP_MS)
+    let pool = store.object_authority(
+        cloud_client(p, link, "", s3.LaneConfig(requested_lanes: 8, lane_bytes: 1048576))?,
+        "bucket",
+        OP_MS,
+    )
+    let funded = store.stream_service_bytes(plan, OP_MS)?
+    Ok(
+        store.journal_service(
+            p.tasks,
+            take journal,
+            take pool,
+            plan,
+            funded,
+            p.clock,
+            p.random,
+            store.stream_links(s3.serve_link, s3.serve_link_stream, s3.relayed, net.split),
+        )
+            ?=> |refused| clone(refused.error),
+    )
+}
+
+fn open_cloud(
+    p: Place,
+    link: Link,
+    mut service: Option[store.JournalService],
+    create: bool,
+) -> Result[store.Db, store.Error] waits {
+    let (take authority, kind): (store.Authority, store.Kind) = if p.streamed {
+        if option.is_none(service) {
+            service = Some(stream_service(p, link)?)
+        }
+        let slot = match service {
+            Some(mut running) => store.journal_slot(mut running, PLACE_PREFIX)?,
+            None => return Error(Missing("stream service")),
+        }
+        (store.streamed(p.tasks, p.clock, p.random, take slot, s3.relayed)?, Bucket(Relayed(false)))
+    } else {
+        let client = cloud_client(p, link, PLACE_PREFIX, lanes())?
+        (store.object_authority(take client, "bucket", OP_MS), Bucket(Lanes(lanes())))
+    }
+    let mut opening = store.writer_opening(kind, 2147483648, settings_for(p, create))
+    opening
+        .claim_auth = Some(store.ClaimAuth(
+        expect: None,
+        expect_progress: None,
+        attempt: store.fresh_attempt(p.random),
+        class: Adopt,
+    ))
+    Ok(
+        store.open_authority(p.tasks, take authority, p.clock, p.random, opening)
+            ?=> |refused| clone(refused.error),
+    )
+}
+
+fn open_dir(p: Place, d: Dir, create: bool, patient: bool) -> Result[store.Db, store.Error] waits {
+    let mut settings = settings_for(p, create)
+    if !patient {
+        settings.lock_wait_ms = Some(0)
+    }
+    let opening = store.writer_opening(Directory, 2147483648, settings)
+    store.open(p.tasks, d, p.clock, p.random, opening)
+}
+
+fn open_place(mut p: Place, create: bool) -> Result[store.Db, store.Error] waits {
+    p.opens += 1
+    let mut site = replace(mut p.site, Ram)
+    let opened = match site {
+        Ram => store.memory(
+            p.clock,
+            p.random,
+            store.writer_opening(Memory, 2147483648, store.default_settings()),
+        ),
+        Held(d) => open_dir(p, d, create, true),
+        Simulated(Some((d, _))) => open_dir(p, d, create, true),
+        Simulated(None) => Error(NotFound),
+        Cloud(link, mut service) => open_cloud(p, link, mut service, create),
+    }
+    p.site = take site
+    take opened
+}
+
+// A simulated power cut, or the loss of a Bucket's writer and its stream service.
+fn crash_site(mut p: Place) -> Result[(), String] waits {
+    match replace(mut p.site, Ram) {
+        Simulated(Some((take d, take server))) => {
+            drop(take d)
+            let cut = std.sim.world.plan(7000 + p.opens)
+            let image = std.sim.fs.power_cut(take server, take cut)
+                ?=> |_| "the simulated disk ended"
+            p
+                .site = Simulated(Some(std.sim.fs.mount(
+                p.tasks,
+                p.clock,
+                take image,
+                1048576,
+                bytes 67108864,
+            )))
+        },
+        Cloud(take link, take service) => {
+            drop(take service)
+            p.site = Cloud(take link, None)
+        },
+        take other => {
+            p.site = take other
+            return Error("this place has no crash")
+        },
+    }
+    Ok(())
+}
+
+fn halted[T](take got: Result[T, store.Error]) -> Result[T, Halt] {
+    match take got {
+        Ok(take value) => Ok(take value),
+        Error(take e) => Error(Broke(take e)),
+    }
+}
+
+fn entries_in(
+    tx: store.Tx,
+    ix: store.Index[u64, u64, Row, ()],
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+) -> Result[(u64, String), store.Error] {
+    let mut raw: Bytes = list.new()
+    let mut count = 0u64
+    let mut found = store.entries(tx, ix, lo, hi)?
+    while let Some((j, k, _)) = store.next_entry(mut found)? forever {
+        list.put_word_be(mut raw, j)
+        list.put_word_be(mut raw, k)
+        count += 1
+    }
+    Ok((count, short(raw)))
+}
+
+fn range_in(
+    tx: store.Tx,
+    rows: store.Table[u64, Row],
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+) -> Result[(u64, String), store.Error] {
+    let mut raw: Bytes = list.new()
+    let mut count = 0u64
+    let mut found = store.range(tx, rows, lo, hi)?
+    while let Some((k, v)) = store.next_in(tx, mut found)? forever {
+        put_row(mut raw, k, v)
+        count += 1
+    }
+    if store.count(tx, rows, lo, hi)? != count {
+        return Ok((count, "count differs from range"))
+    }
+    Ok((count, short(raw)))
+}
+
+fn expect_same(what: String, got: String, wanted: String) -> Result[(), Halt] {
+    if got != wanted {
+        return Error(Wrong("\(what): got \(got), expected \(wanted)"))
+    }
+    Ok(())
+}
+
+fn work_body(mut tx: store.Tx, w: Work) -> Result[(), Halt] {
+    let h = view w.handles
+    for edit in w.edits {
+        match edit {
+            Put(key, code, salt, len, tags) => {
+                let row = Row(code, tags: clone(tags), body: row_body(salt, len))
+                halted(store.put(mut tx, h.rows, key, row))?
+            },
+            Remove(key) => {
+                let _ = halted(store.delete(mut tx, h.rows, key))?
+            },
+            Name(name, value) => halted(store.put(mut tx, h.names, clone(name), value))?,
+            Unname(name) => {
+                let _ = halted(store.delete(mut tx, h.names, clone(name)))?
+            },
+            Long(len) => {
+                let mut name = string.with_capacity(len)
+                string.push_repeat(mut name, "k", len)
+                halted(store.put(mut tx, h.names, take name, 1))?
+            },
+            Fail => return Error(Asked),
+            Look(lo, hi, count, wanted) => {
+                let (n, got) = halted(range_in(tx, h.rows, lo, hi))?
+                expect_same("range in a transaction", "\(n) \(got)", "\(count) \(wanted)")?
+            },
+            Seek(tags, lo, hi, count, wanted) => {
+                let ix = if tags {
+                    clone(h.by_tag)
+                } else {
+                    clone(h.by_code)
+                }
+                let (n, got) = halted(entries_in(tx, ix, lo, hi))?
+                expect_same("index in a transaction", "\(n) \(got)", "\(count) \(wanted)")?
+            },
+        }
+    }
+    halted(store.put(mut tx, h.meta, 0, w.commit))
+}
+
+fn seen_entries(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    tags: bool,
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+) -> Result[Entries, String] waits {
+    let ix = if tags {
+        clone(h.by_tag)
+    } else {
+        clone(h.by_code)
+    }
+    let looked = told(
+        "index entries",
+        store.look(
+            rd,
+            s,
+            Some(STEPS),
+            store.copy_env((ix, clone(lo), clone(hi))),
+            fn(
+                tx: store.Tx,
+                env: (store.Index[u64, u64, Row, ()], store.Bound[u64], store.Bound[u64]),
+            ) -> Result[Entries, store.Error] {
+                let (count, digest) = entries_in(tx, env.0, env.1, env.2)?
+                Ok(Entries(count, digest, faults: option.unwrap_or(store.tiered_faults(tx), 0)))
+            },
+        ),
+    )?
+    match take looked {
+        Seen(take seen) => told("index entries", clone(seen.value)),
+        _ => Error("index entries: the look did not finish"),
+    }
+}
+
+fn seen_rows(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+) -> Result[Entries, String] waits {
+    let looked = told(
+        "range",
+        store.look(
+            rd,
+            s,
+            Some(STEPS),
+            store.copy_env((clone(h.rows), clone(lo), clone(hi))),
+            fn(
+                tx: store.Tx,
+                env: (store.Table[u64, Row], store.Bound[u64], store.Bound[u64]),
+            ) -> Result[Entries, store.Error] {
+                let (count, digest) = range_in(tx, env.0, env.1, env.2)?
+                Ok(Entries(count, digest, faults: option.unwrap_or(store.tiered_faults(tx), 0)))
+            },
+        ),
+    )?
+    match take looked {
+        Seen(take seen) => told("range", clone(seen.value)),
+        _ => Error("range: the look did not finish"),
+    }
+}
+
+fn drained(
+    rd: store.Reader,
+    take found: store.Rows[u64, Row],
+) -> Result[(u64, String), store.Error] waits {
+    let mut rows = take found
+    let mut raw: Bytes = list.new()
+    let mut count = 0u64
+    while let Some((k, v)) = store.next(rd, mut rows)? forever {
+        put_row(mut raw, k, v)
+        count += 1
+    }
+    Ok((count, short(raw)))
+}
+
+fn paged(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+) -> Result[(u64, String), store.Error] waits {
+    let limits = store.Limits(rows: PAGE_ROWS, byte_limit: 1048576, postings: 4096)
+    let mut raw: Bytes = list.new()
+    let mut count = 0u64
+    let mut page = store.scan_page(rd, s, h.rows, lo, hi, limits)?
+    loop forever {
+        for (k, v) in page.rows {
+            put_row(mut raw, k, v)
+            count += 1
+        }
+        let store.Page(next: take more, ..) = take page
+        let Some(take resume) = take more else {
+            return Ok((count, short(raw)))
+        }
+        let Paged(take following) = store.scan_next(rd, s, h.rows, take resume, limits)? else {
+            return Ok((count, "a page moved"))
+        }
+        page = take following
+    }
+}
+
+fn agree(what: String, got: (u64, String), count: u64, wanted: String) -> Result[(), String] {
+    if got.0 != count || got.1 != wanted {
+        return Error("\(what): got \(got.0) \(got.1), expected \(count) \(wanted)")
+    }
+    Ok(())
+}
+
+fn check_scan(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+    count: u64,
+    forward: String,
+    backward: String,
+) -> Result[u64, String] waits {
+    let ranged = seen_rows(rd, s, h, lo, hi)?
+    agree("range", (ranged.count, clone(ranged.digest)), count, forward)?
+    let found = told("scan", store.scan(rd, s, h.rows, lo, hi))?
+    agree("scan", told("scan", drained(rd, take found))?, count, forward)?
+    let found = told("reverse scan", store.scan_reverse(rd, s, h.rows, lo, hi))?
+    agree("reverse scan", told("reverse scan", drained(rd, take found))?, count, backward)?
+    agree("paged scan", told("paged scan", paged(rd, s, h, lo, hi))?, count, forward)?
+    if told("count", store.count_at(rd, s, h.rows, lo, hi))? != count {
+        return Error("count differs from the rows")
+    }
+    Ok(ranged.faults)
+}
+
+fn check_find(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    tags: bool,
+    lo: store.Bound[u64],
+    hi: store.Bound[u64],
+    count: u64,
+    rows: String,
+    pairs: String,
+) -> Result[u64, String] waits {
+    let what = if tags {
+        "by_tag"
+    } else {
+        "by_code"
+    }
+    let seen = seen_entries(rd, s, h, tags, lo, hi)?
+    agree("\(what) entries", (seen.count, clone(seen.digest)), count, pairs)?
+    let found = told(
+        what,
+        if tags {
+            store.find(rd, s, h.by_tag, lo, hi)
+        } else {
+            store.find(rd, s, h.by_code, lo, hi)
+        },
+    )?
+    agree("\(what) rows", told(what, drained(rd, take found))?, count, rows)?
+    Ok(seen.faults)
+}
+
+fn commit_at(rd: store.Reader, s: store.Snapshot, h: Handles) -> Result[u64, String] waits {
+    Ok(option.unwrap_or(told("the commit number", store.get(rd, s, h.meta, 0))?, 0))
+}
+
+fn check_state(
+    rd: store.Reader,
+    s: store.Snapshot,
+    h: Handles,
+    wanted: String,
+) -> Result[u64, String] waits {
+    let parts = string.split(wanted, ".")
+    if string.piece_count(parts) != 8 {
+        return Error("a state has eight parts")
+    }
+    let mut part: List[String] = list.with_capacity(8)
+    for i in 0u64 .. 8 {
+        list.push(mut part, string.from(option.unwrap(string.piece(parts, i))))
+    }
+    let commit = commit_at(rd, s, h)?
+    let rows = told("count", store.count_at(rd, s, h.rows, Unbounded, Unbounded))?
+    let mut raw: Bytes = list.new()
+    let mut names = 0u64
+    let mut found = told("names", store.scan(rd, s, h.names, Unbounded, Unbounded))?
+    while let Some((k, v)) = told("names", store.next(rd, mut found))? forever {
+        put_name(mut raw, k, v)
+        names += 1
+    }
+    let mut found = told("names", store.scan_reverse(rd, s, h.names, Unbounded, Unbounded))?
+    while let Some((k, v)) = told("names", store.next(rd, mut found))? forever {
+        put_name(mut raw, k, v)
+    }
+    let mut head: Bytes = list.new()
+    list.put_word_be(mut head, commit)
+    list.put_word_be(mut head, rows)
+    list.put_word_be(mut head, names)
+    let at = "state at commit \(commit) (\(rows) rows, \(names) names)"
+    agree("\(at), commit and counts", (0, short(head)), 0, part[0])?
+    agree("\(at), names", (0, short(raw)), 0, part[7])?
+    let mut faults = check_scan(rd, s, h, Unbounded, Unbounded, rows, part[1], part[2])
+        ?=> |e| "\(at), \(e)"
+    let tags = seen_entries(rd, s, h, true, Unbounded, Unbounded)?.count
+    faults += check_find(rd, s, h, true, Unbounded, Unbounded, tags, part[3], part[4])
+        ?=> |e| "\(at), \(e)"
+    faults += check_find(rd, s, h, false, Unbounded, Unbounded, rows, part[5], part[6])
+        ?=> |e| "\(at), \(e)"
+    Ok(faults)
+}
+
+fn number(text: View[String]) -> Result[u64, String] {
+    Ok(int.parse_uint(text, 10u32) ?=> |_| "not a number: \(text)")
+}
+
+fn bound(text: View[String]) -> Result[store.Bound[u64], String] {
+    if text == "*" {
+        return Ok(Unbounded)
+    }
+    let edge = string.slice(text, 1, string.byte_len(text))
+    if string.starts_with(text, "i") {
+        return Ok(Included(number(edge)?))
+    }
+    if string.starts_with(text, "x") {
+        return Ok(Excluded(number(edge)?))
+    }
+    Error("not a bound: \(text)")
+}
+
+type Line {
+    words: List[String]
+}
+
+fn word(l: Line, i: u64) -> Result[View[String], String] in l {
+    if i >= list.len(l.words) {
+        return Error("a line is short")
+    }
+    Ok(view l.words[i])
+}
+
+fn read_lines(text: String) -> List[Line] {
+    let mut out: List[Line] = list.new()
+    let pieces = string.split_lines(text)
+    for i in 0 .. string.piece_count(pieces) {
+        let mut words: List[String] = list.new()
+        let line = option.unwrap(string.piece(pieces, i))
+        let parts = string.split(line, " ")
+        for k in 0 .. string.piece_count(parts) {
+            list.push(mut words, string.from(option.unwrap(string.piece(parts, k))))
+        }
+        list.push(mut out, Line(words: take words))
+    }
+    take out
+}
+
+fn read_edit(l: Line) -> Result[Edit, String] {
+    let verb = word(l, 0)?
+    if verb == "put" {
+        let mut tags: List[u64] = list.new()
+        for i in 5 .. list.len(l.words) {
+            list.push(mut tags, number(word(l, i)?)?)
+        }
+        return Ok(Put(
+            number(word(l, 1)?)?,
+            number(word(l, 2)?)?,
+            number(word(l, 3)?)?,
+            number(word(l, 4)?)?,
+            take tags,
+        ))
+    }
+    if verb == "del" {
+        return Ok(Remove(number(word(l, 1)?)?))
+    }
+    if verb == "name" {
+        return Ok(Name(string.from(word(l, 1)?), number(word(l, 2)?)?))
+    }
+    if verb == "unname" {
+        return Ok(Unname(string.from(word(l, 1)?)))
+    }
+    if verb == "long" {
+        return Ok(Long(number(word(l, 1)?)?))
+    }
+    if verb == "fail" {
+        return Ok(Fail)
+    }
+    if verb == "look" {
+        return Ok(Look(
+            bound(word(l, 1)?)?,
+            bound(word(l, 2)?)?,
+            number(word(l, 3)?)?,
+            string.from(word(l, 4)?),
+        ))
+    }
+    if verb == "seek" {
+        return Ok(Seek(
+            word(l, 1)? == "tag",
+            bound(word(l, 2)?)?,
+            bound(word(l, 3)?)?,
+            number(word(l, 4)?)?,
+            string.from(word(l, 5)?),
+        ))
+    }
+    Error("unknown edit \(verb)")
+}
+
+// The line after commit `n`, and the state the file gives for it.
+fn after_commit(lines: List[Line], n: u64) -> Result[(u64, Option[String]), String] {
+    if n == 0 {
+        return Ok((2, None))
+    }
+    let mut state: Option[String] = None
+    for i in 2 .. list.len(lines) {
+        let l = view lines[i]
+        let verb = word(l, 0)?
+        if verb == "tx" && word(l, 1)? == "ok" && number(word(l, 3)?)? == n {
+            state = Some(string.from(word(l, 4)?))
+        } else if verb == "end" && option.is_some(state) {
+            return Ok((i + 1, take state))
+        }
+    }
+    Error("the file has no commit \(n)")
+}
+
+type Run {
+    db: Option[store.Db],
+    handles: Handles,
+    at: u64,
+    commit: u64,
+    acked: u64,
+    last: Option[store.Ticket],
+    held: List[(String, store.Snapshot)],
+    report: Report
+}
+
+fn same_error(outcome: String, halt: Halt) -> bool {
+    match halt {
+        Broke(Conflict(name)) => outcome == "conflict" && name == "by_code",
+        Broke(Limit(Key)) => outcome == "limit",
+        Asked => outcome == "abort",
+        _ => false,
+    }
+}
+
+fn halt_text(halt: Halt) -> String {
+    match halt {
+        Broke(e) => store.refusal_text(e),
+        Asked => "the body's own refusal",
+        Wrong(text) => string.from(text),
+    }
+}
+
+fn check_head(mut run: Run, wanted: String) -> Result[(), String] waits {
+    let Some(db) = view run.db else {
+        return Error("no Store is open")
+    }
+    let rd = told("reader", store.reader(db))?
+    let faults = check_state(rd, store.snapshot(db), run.handles, wanted)?
+    run.report.states += 1
+    run.report.faults += faults
+    Ok(())
+}
+
+fn settled(mut run: Run, voice: Voice) -> Result[(), String] waits {
+    if run.acked < run.commit {
+        run.acked = run.commit
+        speak(voice, "ACK \(run.acked)")
+    }
+    Ok(())
+}
+
+fn settle(mut run: Run, voice: Voice) -> Result[(), String] waits {
+    if let Some(ticket) = replace(mut run.last, None) {
+        match run.db {
+            Some(mut db) => told("durable", store.durable(mut db, ticket))?,
+            None => return Error("no Store is open"),
+        }
+    }
+    settled(mut run, voice)
+}
+
+fn transact(mut run: Run, lines: List[Line], voice: Voice) -> Result[(), String] waits {
+    let l = view lines[run.at]
+    let outcome = string.from(word(l, 1)?)
+    let sync = word(l, 2)? == "sync"
+    let commit = number(word(l, 3)?)?
+    let wanted = string.from(word(l, 4)?)
+    let mut edits: List[Edit] = list.new()
+    let mut at = run.at + 1
+    while word(lines[at], 0)? != "end" {
+        list.push(mut edits, read_edit(lines[at])?)
+        at += 1
+    }
+    let work = Work(handles: clone(run.handles), commit, edits: take edits)
+    if outcome == "ok" {
+        speak(voice, "TRY \(commit)")
+    }
+    let ran = match run.db {
+        Some(
+            mut db,
+        ) => told(
+            "commit \(commit)",
+            store.run(mut db, Some(STEPS), store.copy_env(work), work_body),
+        )?,
+        None => return Error("no Store is open"),
+    }
+    match take ran {
+        Committed(take done) => {
+            if outcome != "ok" {
+                return Error("a transaction committed where \(outcome) was expected")
+            }
+            run.commit = commit
+            run.last = Some(done.ticket)
+            run.report.commits += 1
+        },
+        Aborted(take undone) => {
+            if !same_error(outcome, undone.value) {
+                return Error("expected \(outcome), got \(halt_text(undone.value))")
+            }
+            run.report.refused += 1
+        },
+        _ => return Error("a transaction neither committed nor aborted"),
+    }
+    if sync {
+        settle(mut run, voice)?
+    }
+    run.at = at
+    check_head(mut run, wanted)
+}
+
+// Opens the Store again, reads which commit it holds, and continues after it.
+fn resume(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    floor: u64,
+    ceiling: u64,
+) -> Result[(), String] waits {
+    let mut db = told("reopen", open_place(mut p, false))?
+    let (handles, _) = told("the schema after reopen", declare_all(mut db, Open))?
+    run.handles = handles
+    let found = {
+        let rd = told("reader", store.reader(db))?
+        commit_at(rd, store.snapshot(db), run.handles)?
+    }
+    run.db = Some(take db)
+    if found < floor {
+        return Error("commit \(floor) was acknowledged, but the Store reopened at \(found)")
+    }
+    if found > ceiling {
+        return Error("the Store reopened at commit \(found), past the last attempt \(ceiling)")
+    }
+    run.report.rewound += run.commit - order.min(run.commit, found)
+    run.commit = found
+    run.acked = found
+    run.last = None
+    let (_, wanted) = after_commit(lines, found)?
+    if let Some(state) = wanted {
+        check_head(mut run, state)?
+    }
+    Ok(())
+}
+
+fn forget_snapshots(mut run: Run) {
+    list.clear(mut run.held)
+}
+
+// A second writer. A Directory refuses it while the first is open. A Bucket
+// lets it take over, and then the first can acknowledge nothing more.
+fn rival(mut run: Run, mut p: Place, lines: List[Line], voice: Voice) -> Result[(), String] waits {
+    settle(mut run, voice)?
+    let dir: Option[Dir] = match p.site {
+        Ram => return Ok(()),
+        Held(d) => Some(d),
+        Simulated(Some((d, _))) => Some(d),
+        _ => None,
+    }
+    if let Some(d) = dir {
+        match open_dir(p, d, false, false) {
+            Error(Held) => (),
+            Error(take e) => return Error("a second writer got \(store.refusal_text(e))"),
+            Ok(_) => return Error("a Directory opened for two writers"),
+        }
+        run.report.fenced += 1
+        return Ok(())
+    }
+    let commit = run.commit
+    let Some(take old) = replace(mut run.db, None) else {
+        return Error("no Store is open")
+    }
+    let old_handles = clone(run.handles)
+    forget_snapshots(mut run)
+    resume(mut run, mut p, lines, commit, commit)?
+    let mut loser = take old
+    store.allow_unverified_teardown(mut loser)
+    let mut edits: List[Edit] = list.new()
+    list.push(mut edits, Remove(0))
+    list.push(mut edits, Name("the-old-writer", 1))
+    let late = Work(handles: take old_handles, commit: 999999, edits: take edits)
+    let wrote = match store.run(mut loser, Some(STEPS), store.copy_env(late), work_body) {
+        Ok(Committed(take done)) => store.durable(mut loser, done.ticket),
+        Ok(_) => return Error("the old writer's transaction did not run"),
+        Error(take e) => Error(take e),
+    }
+    match take wrote {
+        Error(Fenced(_)) => (),
+        Error(take e) => return Error("the old writer got \(store.refusal_text(e))"),
+        Ok(()) => return Error("the old writer was not fenced: its write was acknowledged"),
+    }
+    drop(take loser)
+    run.report.fenced += 1
+    let (_, wanted) = after_commit(lines, commit)?
+    check_head(mut run, option.unwrap(wanted))
+}
+
+fn step(
+    mut run: Run,
+    mut p: Place,
+    lines: List[Line],
+    mut crashes: u64,
+    fired: u64,
+    voice: Voice,
+) -> Result[(), String] waits {
+    let l = view lines[run.at]
+    let verb = word(l, 0)?
+    let ram = match p.site {
+        Ram => true,
+        _ => false,
+    }
+    if verb == "tx" {
+        transact(mut run, lines, voice)?
+    } else if verb == "state" {
+        let wanted = string.from(word(l, 1)?)
+        check_head(mut run, wanted)?
+    } else if verb == "scan" || verb == "find" {
+        let Some(db) = view run.db else {
+            return Error("no Store is open")
+        }
+        let rd = told("reader", store.reader(db))?
+        let s = store.snapshot(db)
+        let faults = if verb == "scan" {
+            check_scan(
+                rd,
+                s,
+                run.handles,
+                bound(word(l, 1)?)?,
+                bound(word(l, 2)?)?,
+                number(word(l, 3)?)?,
+                word(l, 4)?,
+                word(l, 5)?,
+            )?
+        } else {
+            check_find(
+                rd,
+                s,
+                run.handles,
+                word(l, 1)? == "tag",
+                bound(word(l, 2)?)?,
+                bound(word(l, 3)?)?,
+                number(word(l, 4)?)?,
+                word(l, 5)?,
+                word(l, 6)?,
+            )?
+        }
+        run.report.reads += 1
+        run.report.faults += faults
+    } else if verb == "snap" {
+        let Some(db) = view run.db else {
+            return Error("no Store is open")
+        }
+        list.push(mut run.held, (string.from(word(l, 1)?), store.snapshot(db)))
+    } else if verb == "check" {
+        let name = word(l, 1)?
+        let Some(db) = view run.db else {
+            return Error("no Store is open")
+        }
+        let mut found = false
+        for (held, s) in run.held {
+            if held == name {
+                let rd = told("reader", store.reader(db))?
+                let _ = check_state(rd, s, run.handles, word(l, 2)?)
+                    ?=> |e| "snapshot \(name): \(e)"
+                found = true
+            }
+        }
+        if found {
+            run.report.snapshots += 1
+        } else {
+            run.report.snapshots_lost += 1
+        }
+    } else if verb == "drop" {
+        let name = word(l, 1)?
+        let mut kept: List[(String, store.Snapshot)] = list.new()
+        for take (take held, take s) in replace(mut run.held, list.new()) {
+            if held != name {
+                list.push(mut kept, (take held, take s))
+            }
+        }
+        run.held = take kept
+    } else if verb == "cut" {
+        match run.db {
+            Some(mut db) => {
+                let cut = told("checkpoint", store.checkpoint(mut db))?
+                told("checkpoint", store.durable(mut db, cut))?
+            },
+            None => return Error("no Store is open"),
+        }
+        run.last = None
+        settled(mut run, voice)?
+    } else if verb == "flip" {
+        if p.tiered {
+            match run.db {
+                Some(mut db) => {
+                    let id = told("flip", collection_id(db, "by_tag"))?
+                    told("flip", store.set_residency(mut db, id, Memory))?
+                    told("flip", store.set_residency(mut db, id, Tiered(compress: true)))?
+                },
+                None => return Error("no Store is open"),
+            }
+        }
+    } else if verb == "rival" {
+        rival(mut run, mut p, lines, voice)?
+    } else if verb == "reopen" {
+        if !ram {
+            settle(mut run, voice)?
+            forget_snapshots(mut run)
+            let commit = run.commit
+            let Some(take db) = replace(mut run.db, None) else {
+                return Error("no Store is open")
+            }
+            told("close", store.close(take db))?
+            resume(mut run, mut p, lines, commit, commit)?
+        }
+    } else if verb == "crash" {
+        crashes += 1
+        if !ram && crashes > fired {
+            if let Aloud(_, input) = voice {
+                speak(voice, "CRASH \(crashes)")
+                let mut ignored: Bytes = list.with_capacity(1)
+                let _ = stdin.read(input, mut ignored, Never)
+                return Error("the program was not stopped")
+            }
+            forget_snapshots(mut run)
+            let (floor, ceiling) = (run.acked, run.commit)
+            let Some(take held) = replace(mut run.db, None) else {
+                return Error("no Store is open")
+            }
+            let mut db = take held
+            store.allow_unverified_teardown(mut db)
+            drop(take db)
+            crash_site(mut p)?
+            run.report.crashes += 1
+            resume(mut run, mut p, lines, floor, ceiling)?
+            if run.commit < ceiling {
+                let (next, _) = after_commit(lines, run.commit)?
+                run.at = next
+                return Ok(())
+            }
+        }
+    } else {
+        return Error("unknown line \(verb)")
+    }
+    run.at += 1
+    Ok(())
+}
+
+fn crashes_before(lines: List[Line], at: u64) -> Result[u64, String] {
+    let mut n = 0u64
+    for i in 0 .. at {
+        if word(lines[i], 0)? == "crash" {
+            n += 1
+        }
+    }
+    Ok(n)
+}
+
+pub fn run_workload(
+    mut p: Place,
+    text: String,
+    start: Start,
+    voice: Voice,
+) -> Result[Report, String] waits {
+    let lines = read_lines(text)
+    if list.len(lines) < 3 || word(lines[0], 0)? != "store-workload" || word(lines[0], 1)? != "1" {
+        return Error("not a version 1 workload")
+    }
+    let mut db = told("open", open_place(mut p, start.fresh))?
+    let (handles, sealed) = told(
+        "schema",
+        declare_all(
+            mut db,
+            if start.fresh {
+                Migrate
+            } else {
+                Open
+            },
+        ),
+    )?
+    if start.fresh {
+        told("schema", store.durable(mut db, sealed))?
+        match p.site {
+            Ram => {},
+            _ => told("residency", set_places(mut db, p.tiered))?,
+        }
+        speak(voice, "ACK 0")
+    }
+    let mut run = Run(
+        db: Some(take db),
+        handles,
+        at: 2,
+        commit: 0,
+        acked: 0,
+        last: None,
+        held: list.new(),
+        report: Report(
+            commits: 0,
+            refused: 0,
+            states: 0,
+            reads: 0,
+            snapshots: 0,
+            snapshots_lost: 0,
+            opens: 0,
+            crashes: 0,
+            rewound: 0,
+            fenced: 0,
+            faults: 0,
+            first_faults: 0,
+        ),
+    )
+    if !start.fresh {
+        let Some(take first) = replace(mut run.db, None) else {
+            return Error("no Store is open")
+        }
+        told("close", store.close(take first))?
+        resume(mut run, mut p, lines, start.floor, start.ceiling)?
+        run.at = after_commit(lines, run.commit)?.0
+        speak(voice, "ACK \(run.commit)")
+    }
+    let mut fired = start.crashes
+    while run.at < list.len(lines) forever {
+        let mut crashes = crashes_before(lines, run.at)?
+        let at = run.at
+        step(mut run, mut p, lines, mut crashes, fired, voice) ?=> |e| "line \(at + 1): \(e)"
+        fired = order.max(fired, crashes)
+        if p.opens == 1 {
+            run.report.first_faults = run.report.faults
+        }
+    }
+    if let Some(take db) = replace(mut run.db, None) {
+        forget_snapshots(mut run)
+        told("close", store.close(take db))?
+    }
+    if let Cloud(_, take service) = replace(mut p.site, Ram) {
+        if let Some(take running) = take service {
+            told("close the stream service", store.close_journal_service(take running))?
+        }
+    }
+    let mut report = take run.report
+    report.opens = p.opens
+    Ok(take report)
+}
