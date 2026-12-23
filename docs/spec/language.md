@@ -757,8 +757,9 @@ A labelled block ends at its last expression and at each `break` that leaves it,
 an owned value, as the branches of an `if` do; the first that differs from the first is
 refused by [LANG-11](#lang-11-typing-is-local).
 An `if` or `match` arm, or such a value, that names a place without `take` where the
-result is only viewed gives a view of that place. Beside an owned value LANG-11 refuses it
-when `clone` refuses its type: `take` the place, or make every one of them a view.
+result is only viewed gives a view of that place. Beside an owned value that place would
+have to be copied, so LANG-11 refuses it: write `clone(..)`, `take` a place the function
+owns, or make every one of them a view. A literal or a constant may stand beside either.
 Every exit cleans up the scopes it leaves ([FAIL-8](failure.md#fail-8-exit-edge-cleanup)).
 
 ```hirsel
