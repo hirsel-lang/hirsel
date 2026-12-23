@@ -1,0 +1,278 @@
+// Live A/A windows. One window measures a request's rows twice, as two leases of one staged kit
+// on the host those rows are timed on, because a night's head and its base are separate leases
+// too. Each window is recorded as it completes, so an interrupted calibration goes on from there.
+
+/// Time kept after the last window to admit its series and close the night.
+const CLOSING_S: u64 = 300u64
+
+/// The selected rows with a series at `head` that no admission covers under its own method,
+/// host and engine, and how many more windows each row needs before it can be admitted.
+pub fn uncalibrated(
+    s: ledger.fold.State,
+    picked: List[String],
+    head: String,
+) -> List[(String, u64)] {
+    let mut open: Map[String, u64] = map.new()
+    for (_, p) in control.series.at(s, head) {
+        if !list.contains(picked, p.row) {
+            continue
+        }
+        if let Some(a) = map.get(s.admissions, control.series.key(p)) {
+            if a.method == p.method {
+                continue
+            }
+        }
+        let mut have = 0u64
+        for w in control.qualify.windows(s, p.row, p.metric, p.host_id, p.newest.engine) {
+            if w.window.sealed && w.window.method == p.method {
+                have += 1u64
+            }
+        }
+        // A metric some windows lack does not make its row run again.
+        let need = int.saturating_sub(model.policy.ADMISSION_WINDOWS, have)
+        let least = match map.get(open, p.row) {
+            Some(n) => order.min(n, need),
+            None => need,
+        }
+        map.insert(mut open, clone(p.row), least)
+    }
+    let mut out: List[(String, u64)] = list.new()
+    for id in picked {
+        if let Some(n) = map.get(open, id) {
+            list.push(mut out, (clone(id), n))
+        }
+    }
+    out
+}
+
+/// Runs up to `want` windows of each request of one group and records them. A window starts
+/// only while both its arms can still end before `until`; what did not run comes back with why.
+fn group_windows(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    g: Group,
+    rows: List[String],
+    want: u64,
+    rehearsed: bool,
+    until: u64,
+) -> Result[(u64, List[Unrun]), String] waits {
+    let day = control.nightly.day_of(env.now)
+    let mut parts: List[control.measure.Request] = list.new()
+    for part in requests(g.family, rows) {
+        let lease = lease_name(day, g.id, "\(g.family)-aa", env.now, list.len(parts))
+        list.push(mut parts, group_request(env, g, lease, part)?)
+    }
+    let _held = send_group(env, d, g)?
+    let mut done = 0u64
+    let mut left: List[Unrun] = list.new()
+    for r in parts {
+        if !rehearsed {
+            if let Error(why) = rehearse(env, d, g, r) {
+                list.push(mut left, Unrun(refused: clone(r.rows), why: take why))
+                continue
+            }
+        }
+        for w in 0u64 .. want {
+            let ends = int.saturating_add(
+                core.host.mono_ns(env.c),
+                2u64 * WINDOW_WAIT_S * 1000000000u64,
+            )
+            if ends > until {
+                let why = "no time left for \(want - w) more \(g.family) windows"
+                list.push(mut left, Unrun(refused: clone(r.rows), why: take why))
+                break
+            }
+            match one_window(env, d, p, g, r, w) {
+                Ok(()) => {
+                    done += 1u64
+                },
+                Error(why) => {
+                    list.push(mut left, Unrun(refused: clone(r.rows), why: take why))
+                    break
+                },
+            }
+        }
+    }
+    Ok((done, left))
+}
+
+/// Both arms of one window, recorded only when each delivered every row the other did.
+fn one_window(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    g: Group,
+    r: control.measure.Request,
+    n: u64,
+) -> Result[(), String] waits {
+    let mut runs: List[List[Verified]] = list.new()
+    for arm in [control.qualify.ARM_A, control.qualify.ARM_B] {
+        let mut x = clone(r)
+        x.lease = "\(r.lease)-\(n)\(arm)"
+        let reply = timed(env, g, x)?
+        let (_, good, _) = received(env, d, x, reply) ?=> |e| fail_text(e)
+        list.push(mut runs, take good)
+    }
+    let mut attempts: List[Attempted] = list.new()
+    for a in runs[0u64] {
+        for b in runs[1u64] {
+            if a.row == b.row && a.engine == b.engine {
+                list.push(
+                    mut attempts,
+                    Attempted(
+                        row: clone(a.row),
+                        measured_at: None,
+                        arms: [
+                            (control.qualify.ARM_A, clone(a)),
+                            (control.qualify.ARM_B, clone(b)),
+                        ],
+                    ),
+                )
+            }
+        }
+    }
+    if list.is_empty(attempts) {
+        return Error("\(lease_label(r)): no row ran in both arms")
+    }
+    let l = read(env) ?=> |e| fail_text(e)
+    let recs = window_records(
+        l.state,
+        p.hash,
+        registry.rows(),
+        r.commit,
+        r.host,
+        env.now,
+        attempts,
+    )?
+    let _ = record_all(env, recs) ?=> |e| fail_text(e)
+    Ok(())
+}
+
+/// Windows of the selected rows now, at the head, whatever was calibrated before.
+fn measure_windows(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    picked: List[String],
+    want: u64,
+) -> Result[String, Fail] waits {
+    let sha = head(env)?
+    let mut text = string.new()
+    for (class, family, ids) in groups(registry.rows(), picked) {
+        let mut rows: List[String] = list.new()
+        for id in ids {
+            match no_window(id) {
+                None => list.push(mut rows, clone(id)),
+                Some(why) => string.push(mut text, "not run \(id): \(why)\n"),
+            }
+        }
+        if !list.is_empty(rows) {
+            let got = calibrate_group(env, d, p, sha, class, family, rows, want, false, int.U64_MAX)
+            string.push(mut text, take got)
+        }
+    }
+    Ok(text)
+}
+
+fn calibrate_group(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    sha: String,
+    class: String,
+    family: String,
+    rows: List[String],
+    want: u64,
+    rehearsed: bool,
+    until: u64,
+) -> String waits {
+    let got = match open_group(env, d, class, family, sha) {
+        Ok(g) => group_windows(env, d, p, g, rows, want, rehearsed, until),
+        Error(why) => Error(why),
+    }
+    match got {
+        Ok((n, left)) => {
+            let mut text = "recorded \(n) A/A windows of \(list.len(rows)) \(family) rows on \(class)\n"
+            for x in left {
+                string.push(mut text, "not run \(family) on \(class): \(x.why)\n")
+            }
+            text
+        },
+        Error(why) => "not run \(family) on \(class): \(why)\n",
+    }
+}
+
+/// Calibrates what tonight's flight measured and could not judge, for as long as the night has
+/// time and at most three hours, one group to the end before the next. What does not fit
+/// tonight stays shown as not calibrated and is taken up by the next night.
+fn calibrate(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    f: control.nightly.Flight,
+    began: u64,
+) -> String waits {
+    let after = fn(from: u64, seconds: u64) -> u64 {
+        int.saturating_add(from, int.saturating_mul(seconds, 1000000000u64))
+    }
+    let until = order.min(
+        after(core.host.mono_ns(env.c), control.nightly.QUALIFY_MAX_S),
+        order.min(
+            after(began, int.saturating_sub(f.end_left, CLOSING_S)),
+            // The second arm's lease may still start before the last lease start.
+            after(began, f.lease_left + WINDOW_WAIT_S),
+        ),
+    )
+    match calibrated(env, d, p, f, until) {
+        Ok(text) => text,
+        Error(e) => "calibration stopped: \(fail_text(e))\n",
+    }
+}
+
+fn calibrated(
+    env: Env,
+    d: control.plan.Deployment,
+    p: control.plan.Plan,
+    f: control.nightly.Flight,
+    until: u64,
+) -> Result[String, Fail] waits {
+    let mut text = string.new()
+    let open = uncalibrated(read(env)?.state, f.rows, f.head)
+    let mut picked: List[String] = list.new()
+    let mut needs: Map[String, u64] = map.new()
+    for (id, n) in open {
+        list.push(mut picked, clone(id))
+        map.insert(mut needs, clone(id), n)
+    }
+    for (class, family, ids) in groups(registry.rows(), picked) {
+        let mut rows: List[String] = list.new()
+        let mut want = 0u64
+        for id in ids {
+            if let Some(n) = map.get(needs, id) {
+                if n > 0u64 {
+                    list.push(mut rows, clone(id))
+                    want = order.max(want, n)
+                }
+            }
+        }
+        if want > 0u64 {
+            let got = calibrate_group(env, d, p, f.head, class, family, rows, want, true, until)
+            string.push(mut text, take got)
+        }
+    }
+    if list.is_empty(picked) {
+        return Ok(text)
+    }
+    let a = admissions(
+        read(env)?.state,
+        registry.rows(),
+        picked,
+        control.publish.stamp(core.host.wall_ms(env.c) / 1000u64),
+    )
+    if !list.is_empty(a.records) {
+        let _ = record_all(env, a.records)?
+    }
+    string.push(mut text, "calibrated \(a.series - a.missed) of \(a.series) series\n")
+    Ok(text)
+}

@@ -823,8 +823,8 @@ fn night(
             }
             // Rows whose kit did not build are refused with the reason; the others still fly.
             let mut stopped: List[Unrun] = list.new()
+            let began = core.host.mono_ns(env.c)
             if evidence == None {
-                let began = core.host.mono_ns(env.c)
                 let staged = prepare_flight(env, d, f.head, f.rows)
                 if staged.ready == 0u64 {
                     record_refusals(env, f, staged.stopped)?
@@ -860,6 +860,7 @@ fn night(
                     },
                     None => {
                         let xs = fly(env, d, p, f, stopped)
+                        string.push(mut text, calibrate(env, d, p, f, began))
                         match record_refusals(env, f, xs) {
                             Ok(()) => unrun_text(xs),
                             Error(
@@ -985,17 +986,16 @@ fn groups(
     out
 }
 
-/// A box's answer to one MEASURE request, recorded: an `ok:` answer's row folders are kept
-/// under evidence/LEASE and go through the same verified ingestion as `run store --evidence`,
-/// under the request's host and commit. Any other answer is the box's failure. The long-lived
-/// rows are judged one by one, and the red ones come back unrecorded.
-fn measured(
+/// A box's answer to one MEASURE request, verified: an `ok:` answer's row folders are kept
+/// under evidence/LEASE and go through the same ingestion as `run store --evidence`, under the
+/// request's host and commit. Any other answer is the box's failure. The long-lived rows are
+/// judged one by one, and the red ones come back beside the good.
+fn received(
     env: Env,
     d: control.plan.Deployment,
-    catalog: String,
     r: control.measure.Request,
     reply: String,
-) -> Result[List[Unrun], Fail] waits {
+) -> Result[(Dir, List[Verified], List[Unrun]), Fail] waits {
     let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
     if !measures(r.family) {
         return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
@@ -1014,12 +1014,27 @@ fn measured(
             put(row, name, clone(text))?
         }
     }
-    let label = "\(r.host) lease \(r.lease)"
     let (runs, red) = if r.family == registry.LONGLIVED {
         longlived_runs(base, r.rows, r.commit)?
     } else {
-        (local_runs(d, r.rows, base, label, r.commit, r.host)?, [])
+        (local_runs(d, r.rows, base, lease_label(r), r.commit, r.host)?, [])
     }
+    Ok((base, runs, red))
+}
+
+fn lease_label(r: control.measure.Request) -> String {
+    "\(r.host) lease \(r.lease)"
+}
+
+/// A box's answer recorded as ordinary samples. Returns the red rows, unrecorded.
+fn measured(
+    env: Env,
+    d: control.plan.Deployment,
+    catalog: String,
+    r: control.measure.Request,
+    reply: String,
+) -> Result[List[Unrun], Fail] waits {
+    let (base, runs, red) = received(env, d, r, reply)?
     if list.is_empty(runs) {
         return Ok(red)
     }
@@ -1039,7 +1054,7 @@ fn measured(
         env.now,
         attempts,
     )
-        ?=> |why| Invalid("\(label): \(why)")
+        ?=> |why| Invalid("\(lease_label(r)): \(why)")
     keep_images(env, base, runs)?
     let _ = record_all(env, records)?
     Ok(red)
@@ -1387,9 +1402,86 @@ fn lease_name(day: u64, host: String, family: String, now: u64, n: u64) -> Strin
     "\(day)-\(host)-\(family)-\(now)-\(n)"
 }
 
-/// One group's windows on the first enabled host of its class, each once a build host of the
-/// class has run its rows untimed. The kit reaches each host once. A failed request leaves the
-/// others to run and is returned with its rows; an error stopped the whole group.
+/// One group ready to be measured: the first enabled host of its class and the kit staged here
+/// for its commit.
+type Group: key {
+    id: String,
+    class: String,
+    family: String,
+    sha: String,
+    kit: String,
+    digest: String,
+    manifest: String,
+    carrier: Carrier
+}
+
+fn open_group(
+    env: Env,
+    d: control.plan.Deployment,
+    class: String,
+    family: String,
+    sha: String,
+) -> Result[Group, String] waits {
+    let (id, carrier) = flight_host(d, class)?
+    let kit = ensure_kit(env, family, sha) ?=> |e| fail_text(e)
+    let dir = std.dir.narrow(env.data, kit.at) ?=> |_| "cannot open \(kit.at)"
+    let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
+        ?=> |e| fail_text(e)
+    Ok(Group(
+        id,
+        class: clone(class),
+        family: clone(family),
+        sha: clone(sha),
+        kit: clone(kit.at),
+        digest: std.sha256.hex(string.as_bytes(manifest)),
+        manifest,
+        carrier,
+    ))
+}
+
+/// The request that runs `rows` of a group's kit under `lease`, checked against that kit.
+fn group_request(
+    env: Env,
+    g: Group,
+    lease: String,
+    rows: List[String],
+) -> Result[control.measure.Request, String] waits {
+    let r = control.measure.Request(
+        lease: clone(lease),
+        host: clone(g.id),
+        class: clone(g.class),
+        family: clone(g.family),
+        kit: clone(g.digest),
+        commit: clone(g.sha),
+        rows: clone(rows),
+    )
+    let dir = std.dir.narrow(env.data, g.kit) ?=> |_| "cannot open \(g.kit)"
+    let receiver = control.measure.Box(host: clone(g.id), class: clone(g.class))
+    check_transfer(dir, r, receiver, g.manifest) ?=> |why| "\(g.kit): \(why)"
+    Ok(r)
+}
+
+/// Puts a group's kit on its build host and its own, once each. The boxes stay this caller's
+/// while it keeps the returned lock.
+fn send_group(
+    env: Env,
+    d: control.plan.Deployment,
+    g: Group,
+) -> Result[Option[std.file.Lock], String] waits {
+    let Lease(remote) = clone(g.carrier) else {
+        return Ok(None)
+    }
+    let held = hold_boxes(env) ?=> |e| fail_text(e)
+    let dir = std.dir.narrow(env.data, g.kit) ?=> |_| "cannot open \(g.kit)"
+    let (build, by) = build_host(d, g.class)?
+    upload(env, by, dir, clone(g.digest), clone(g.manifest)) ?=> |why| "\(build): \(why)"
+    upload(env, remote, dir, clone(g.digest), clone(g.manifest)) ?=> |why| "\(g.id): \(why)"
+    Ok(Some(held))
+}
+
+/// One group's windows, each once a build host of the class has run its rows untimed. A failed
+/// request leaves the others to run and is returned with its rows; an error stopped the whole
+/// group.
 fn fly_group(
     env: Env,
     d: control.plan.Deployment,
@@ -1400,38 +1492,27 @@ fn fly_group(
     family: String,
     rows: List[String],
 ) -> Result[List[Unrun], String] waits {
-    let (id, carrier) = flight_host(d, class)?
-    let kit = ensure_kit(env, family, sha) ?=> |e| fail_text(e)
-    let dir = std.dir.narrow(env.data, kit.at) ?=> |_| "cannot open \(kit.at)"
-    let manifest = need_text(dir, host.bundle.MANIFEST_NAME, host.bundle.MANIFEST_BYTES_MAX)
-        ?=> |e| fail_text(e)
-    let digest = std.sha256.hex(string.as_bytes(manifest))
-    let receiver = control.measure.Box(host: clone(id), class: clone(class))
+    let g = open_group(env, d, class, family, sha)?
     let mut windows: List[control.measure.Request] = list.new()
     for part in requests(family, rows) {
-        let r = control.measure.Request(
-            lease: lease_name(day, id, family, env.now, list.len(windows)),
-            host: clone(id),
-            class: clone(class),
-            family: clone(family),
-            kit: clone(digest),
-            commit: clone(sha),
-            rows: clone(part),
-        )
-        check_transfer(dir, r, receiver, manifest) ?=> |why| "\(kit.at): \(why)"
-        list.push(mut windows, take r)
+        let lease = lease_name(day, g.id, family, env.now, list.len(windows))
+        list.push(mut windows, group_request(env, g, lease, part)?)
     }
-    let mut held: Option[std.file.Lock] = None
-    if let Lease(remote) = carrier {
-        held = Some(hold_boxes(env) ?=> |e| fail_text(e))
-        let (build, by) = build_host(d, class)?
-        upload(env, by, dir, clone(digest), clone(manifest)) ?=> |why| "\(build): \(why)"
-        upload(env, remote, dir, digest, manifest) ?=> |why| "\(id): \(why)"
-    }
+    let _held = send_group(env, d, g)?
     let mut failures: List[Unrun] = list.new()
     for i in 0u64 .. list.len(windows) {
         let r = clone(windows[i])
-        match fly_window(env, d, p, day, i, kit.at, clone(carrier), clone(r)) {
+        let red = match rehearse(env, d, g, r) {
+            Ok(()) => match timed(env, g, r) {
+                Ok(reply) => match measured(env, d, clone(p.hash), r, reply) {
+                    Ok(red) => Ok(red),
+                    Error(e) => Error(fail_text(e)),
+                },
+                Error(why) => Error(why),
+            },
+            Error(why) => Error(why),
+        }
+        match red {
             Ok(red) => for x in red {
                 list.push(mut failures, clone(x))
             },
@@ -1446,38 +1527,38 @@ fn fly_group(
     Ok(failures)
 }
 
-/// One request: untimed on the build host, then timed on its own host, then recorded. Returns
-/// the rows that ran and were refused.
-fn fly_window(
+/// Runs a request's rows untimed on the class's build host, so that a kit which cannot run
+/// takes no time on a timing box. A guest needs none: it is thrown away.
+fn rehearse(
     env: Env,
     d: control.plan.Deployment,
-    p: control.plan.Plan,
-    day: u64,
-    n: u64,
-    kit: String,
-    carrier: Carrier,
+    g: Group,
     r: control.measure.Request,
-) -> Result[List[Unrun], String] waits {
-    let reply = match carrier {
-        Lease(remote) => {
-            let (build, by) = build_host(d, r.class)?
-            let mut first = clone(r)
-            first.lease = lease_name(day, build, r.family, env.now, n)
-            first.host = clone(build)
-            first.class = control.measure.build_class(r.class)
-            let tried = leased(env, by, first) ?=> |why| "\(build): \(why)"
-            if !string.starts_with(tried, "deferred: \(control.measure.DRY_RUN)") {
-                return Error("\(build): \(tried)")
-            }
-            leased(env, remote, clone(r)) ?=> |why| "\(r.host): \(why)"
-        },
-        Guest => control.measure.frame(
-            r.lease,
-            guest_window(env, kit, clone(r)) ?=> |e| "\(r.host): \(fail_text(e))",
-        ),
+) -> Result[(), String] waits {
+    if g.carrier == Guest {
+        return Ok(())
     }
-    let red = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
-    Ok(red)
+    let (build, by) = build_host(d, r.class)?
+    let mut first = clone(r)
+    first.lease = "\(r.lease)-dry"
+    first.host = clone(build)
+    first.class = control.measure.build_class(r.class)
+    let tried = leased(env, by, first) ?=> |why| "\(build): \(why)"
+    if !string.starts_with(tried, "deferred: \(control.measure.DRY_RUN)") {
+        return Error("\(build): \(tried)")
+    }
+    Ok(())
+}
+
+/// The answer of one request's timed run on its own host.
+fn timed(env: Env, g: Group, r: control.measure.Request) -> Result[String, String] waits {
+    match clone(g.carrier) {
+        Lease(remote) => Ok(leased(env, remote, clone(r)) ?=> |why| "\(r.host): \(why)"),
+        Guest => Ok(control.measure.frame(
+            r.lease,
+            guest_window(env, g.kit, clone(r)) ?=> |e| "\(r.host): \(fail_text(e))",
+        )),
+    }
 }
 
 /// Asks a box's lease service to run the rows of its staged kit.
@@ -2469,8 +2550,8 @@ pub type Admissions: key {
     missed: u64
 }
 
-/// Admits every metric of every selected row, on each host that measured windows of it, from
-/// its newest three sealed windows under the method of its newest sealed window there
+/// Admits every metric of every selected row, by each engine on each host that
+/// measured windows of it, from its newest three sealed windows under the method of its newest sealed window there
 /// (control.qualify), so windows of an older build never make up a newer one's admission. A
 /// series without them is refused with the reason; an unqualified one is recorded with its
 /// spread and no bound.
@@ -2485,15 +2566,15 @@ pub fn admissions(
         let Some(r) = declared_row(rows, id) else {
             continue
         }
-        let hosts = control.qualify.hosts(s, id)
-        if list.is_empty(hosts) {
+        let runs = control.qualify.runs(s, id)
+        if list.is_empty(runs) {
             out.series += list.len(r.metrics)
             out.missed += list.len(r.metrics)
             string.push(mut out.text, "refused \(id): no A/A window\n")
         }
-        for h in hosts {
+        for (h, engine) in runs {
             for m in r.metrics {
-                admit_one(mut out, s, id, m, h, at)
+                admit_one(mut out, s, id, m, h, engine, at)
             }
         }
     }
@@ -2506,12 +2587,13 @@ fn admit_one(
     row: String,
     m: model.wire.MetricDecl,
     host_id: String,
+    engine: String,
     at: String,
 ) {
     out.series += 1u64
-    let key = control.qualify.series(row, m.name, host_id)
+    let key = control.qualify.series(row, m.name, host_id, engine)
     let mut current: Option[String] = None
-    for f in control.qualify.windows(s, row, m.name, host_id) {
+    for f in control.qualify.windows(s, row, m.name, host_id, engine) {
         if f.window.sealed {
             current = Some(clone(f.window.method))
             break
@@ -2523,7 +2605,7 @@ fn admit_one(
         return
     }
     let class = control.qualify.class_of(m)
-    match control.qualify.qualify(s, row, m.name, host_id, class, method, at) {
+    match control.qualify.qualify(s, row, m.name, host_id, engine, class, method, at) {
         Ok(o) => {
             let spread = control.qualify.spread_text(o.spread_ppm)
             match o.qualification {
@@ -2557,6 +2639,7 @@ fn arm_dir(base: Dir, dir: String, w: u64, arm: String) -> Result[(Dir, String),
 /// recorded first: DIR/w<i>/a and DIR/w<i>/b each hold every selected row's evidence of one
 /// run of the same build (as `local_run` reads it), and both arms of a row must verify under
 /// one method; missing, partial or unverifiable evidence refuses before anything is recorded.
+/// With `measure` the windows are run now, at the head, on the rows' own hosts.
 /// Then each metric of each selected row is admitted from its newest three sealed windows
 /// under the method of its newest one (control.qualify). A series that cannot be admitted is
 /// named with its reason, and so is a recorded but unqualified one; either exits nonzero.
@@ -2564,11 +2647,15 @@ pub fn qualify(
     env: Env,
     rows: Option[String],
     windows: u64,
+    measure: bool,
     evidence: Option[args.Evidence],
 ) -> Result[Report, Fail] waits {
     let (d, p) = load(env)?
     let picked = selected(p, rows)?
     let mut text = string.new()
+    if measure {
+        string.push(mut text, measure_windows(env, d, p, picked, windows)?)
+    }
     if let Some(ev) = evidence {
         let base = open_evidence(env, ev.dir)?
         let mut attempts: List[Attempted] = list.new()
