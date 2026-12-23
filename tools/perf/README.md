@@ -312,6 +312,10 @@ cp tools/perf/suites/workflow/git.json DIR/workflow.json
 hirsel-perf bracket DIR --host HOST
 ```
 
+`git-987c40f886.json` is the same work on a later Git client. Each file keeps its commit, so a result
+always names the source it came from, and results from the two are never compared. `jobs` is the
+number of workers: for one worker, set it to 1 in the copy and measure that as a window of its own.
+
 `selected` and `control` are exact test names. An edit says whether each is `executed` or `cached`
 after it, and leaves one out when either is right. `unchanged` says it for a source already
 tested. Leave these out for a package whose tests the compiler never reuses:
