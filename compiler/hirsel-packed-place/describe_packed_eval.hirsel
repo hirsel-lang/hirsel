@@ -237,18 +237,82 @@ fn binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
         2 => int.checked_mul(a, b),
         3 if b != 0 => Some(a/b),
         4 if b != 0 => Some(a%b),
-        5 if b < width => Some(a << b),
+        5 if b < width => Some((a << b) & width_mask(width)),
         6 if b < width => Some(a >> b),
         7 => Some(a & b),
         8 => Some(a | b),
         9 => Some(a ^ b),
         10 => Some(if a < b { a } else { b }),
         11 => Some(if a > b { a } else { b }),
+        14 => {
+            let n = b % width
+            Some(if n == 0 { a } else { ((a << n) | (a >> (width-n))) & width_mask(width) })
+        },
+        15 if width == 64 => Some(high_product(a, b)),
         _ => None,
     }
     let Some(v) = result else { return Error(unsupported("Describe arithmetic failure or unsupported operator \(op)")) }
     if width < 64 && v >= (1u64 << width) { return Error(unsupported("Describe arithmetic overflow")) }
     Ok(v)
+}
+
+fn width_mask(width: u64) -> u64 { 0xffffffffffffffffu64 >> (64-width) }
+
+fn signed_value(bits: u64, width: u64) -> i64 {
+    let half = 1u64 << (width-1)
+    int.truncate::[u64, i64](int.wrapping_sub((bits & width_mask(width)) ^ half, half))
+}
+
+fn signed_bits(value: i64, width: u64) -> u64 { int.truncate::[i64, u64](value) & width_mask(width) }
+
+fn signed_fits(value: i64, width: u64) -> bool { signed_value(signed_bits(value, width), width) == value }
+
+fn signed_exact(op: u8, x: i64, y: i64, width: u64) -> Option[i64] {
+    let exact = match op {
+        0 => int.checked_add(x, y),
+        1 => int.checked_sub(x, y),
+        2 => int.checked_mul(x, y),
+        3 => int.checked_div(x, y),
+        4 => int.checked_rem(x, y),
+        _ => None,
+    }
+    match exact { Some(v) if signed_fits(v, width) => Some(v), _ => None }
+}
+
+fn signed_binary(op: u8, a: u64, b: u64, width: u64) -> Result[u64, Fault] {
+    if op == 5 || op >= 7 && op <= 9 || op == 14 {
+        let a = a & width_mask(width)
+        let v = binary(op, a, b, width)?
+        return Ok(v & width_mask(width))
+    }
+    let x = signed_value(a, width)
+    let y = signed_value(b, width)
+    let result = match op {
+        6 if b < width => Some(x >> int.truncate::[u64, i64](b)),
+        10 => Some(if x < y { x } else { y }),
+        11 => Some(if x > y { x } else { y }),
+        _ => signed_exact(op, x, y, width),
+    }
+    let Some(v) = result else { return Error(unsupported("Describe signed arithmetic failure or unsupported operator \(op)")) }
+    Ok(signed_bits(v, width))
+}
+
+fn signed_integer(op: u8, mode: u8, a: u64, b: u64, width: u64) -> Result[(u64, bool), Fault] {
+    let x = signed_value(a, width)
+    let y = signed_value(b, width)
+    if let Some(v) = signed_exact(op, x, y, width) { return Ok((signed_bits(v, width), false)) }
+    if op == 3 && y == 0 {
+        return if mode == 2 { Ok((0u64, true)) } else { Error(unsupported("Describe division by zero")) }
+    }
+    if mode == 1 {
+        let low = if op == 2 { (x < 0) != (y < 0) } else { op != 3 && x < 0 }
+        let top = width_mask(width) >> 1
+        return Ok((if low { top+1 } else { top }, true))
+    }
+    let wrapped = match op {
+        0 => int.wrapping_add(a, b), 1 => int.wrapping_sub(a, b), 2 => int.wrapping_mul(a, b), _ => a,
+    }
+    Ok((wrapped & width_mask(width), true))
 }
 
 fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[u64, Fault] {
@@ -265,17 +329,18 @@ fn scalar(raw: Bytes, b: Body, t: u8, r: List[Ref], f: Frame) -> Result[u64, Fau
         5 | 9 | 12 => 64u64,
         _ => return Error(unsupported("Describe scalar lane \(lane)")),
     }
+    let signed = lane >= 2 && lane <= 5
     if t == 4 {
-        if op == 2 { return Ok((~a) & (0xffffffffffffffffu64 >> (64-width))) }
+        if op == 0 && signed { return signed_binary(1, 0, a, width) }
+        if op == 2 { return Ok((~a) & width_mask(width)) }
         return Error(unsupported("Describe unary operation \(op)"))
     }
     let right = f.values[id(r[2])]
-    let signed = lane >= 2 && lane <= 5
     if t == 6 {
         let bias = if signed { 1u64 << (width-1) } else { 0u64 }
         return Ok(if comparison(op, a ^ bias, right ^ bias) { 1u64 } else { 0u64 })
     }
-    if signed { return Error(unsupported("Describe signed arithmetic")) }
+    if signed { return signed_binary(op, a, right, width) }
     binary(op, a, right, width)
 }
 
@@ -345,15 +410,18 @@ fn run(u: Unit, mut f: Frame, mut vm: Machine) -> Result[Action, Fault] {
                 15 | 37 | 43 | 48 | 49 | 50 => (),
                 10 => {
                     let lane = b.lanes[id(r[1])]
-                    let arg = f.values[id(r[1])]
                     let width = match lane {
                         2 | 6 => 8u64, 3 | 7 => 16u64, 4 | 8 => 32u64, 5 | 9 => 64u64,
                         _ => return Error(unsupported("Describe bit count lane")),
                     }
+                    let arg = f.values[id(r[1])] & width_mask(width)
                     f.values[id(r[0])] = match raw[r[0].end] {
                         7 => (int.widen(int.leading_zeros(arg)) : u64)-(64-width),
                         8 => if arg == 0 { width } else { int.widen(int.trailing_zeros(arg)) },
                         9 => int.widen(int.count_ones(arg)),
+                        6 if lane >= 2 && lane <= 5 => if signed_value(arg, width) < 0 { signed_binary(1, 0, arg, width)? } else { arg },
+                        10 => int.swap_bytes(arg) >> (64-width),
+                        11 => int.reverse_bits(arg) >> (64-width),
                         _ => return Error(unsupported("Describe scalar unary")),
                     }
                 },
@@ -464,11 +532,17 @@ fn integer_op(raw: Bytes, b: Body, ins: admission.publication.Instruction, mut f
         if n == 2 { f.values[id(r[1])] = if fits { 1u64 } else { 0u64 } }
         return Ok(())
     }
-    if lane >= 2 && lane <= 5 { return Error(unsupported("Describe signed integer arithmetic")) }
     let at = if n == 2 { r[1].end } else { r[0].end+1 }
     let op = raw[at]
     let mode = raw[at+1]
     let rhs = f.values[id(r[n+1])]
+    if lane >= 2 && lane <= 5 {
+        let width = match lane { 2 => 8u64, 3 => 16u64, 4 => 32u64, _ => 64u64 }
+        let (value, overflow) = signed_integer(op, mode, a, rhs, width)?
+        f.values[id(r[0])] = value
+        if n == 2 { f.values[id(r[1])] = if overflow { 1u64 } else { 0u64 } }
+        return Ok(())
+    }
     let (wrapped, overflow) = match op {
         0 => (int.wrapping_add(a, rhs), a > mask-rhs),
         1 => (int.wrapping_sub(a, rhs), a < rhs),
