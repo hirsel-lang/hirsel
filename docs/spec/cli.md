@@ -1602,14 +1602,17 @@ On Linux it also writes the debug file that `--report-frames` writes.
 
 ### Structured execution
 
-The entry runs in the same process group as `hirsel run`. A foreground SIGINT or
-SIGQUIT reaches the entry directly. The CLI waits for the entry to finish handling it.
-A SIGHUP or SIGTERM directed at the CLI is forwarded to the entry. If the CLI dies,
-Linux kills the entry through its parent-death signal. On macOS the native entry watches
-the CLI's exit before acquiring its grants.
+The entry leads its own session, so a terminal's signals reach only the CLI. The CLI
+forwards each SIGHUP, SIGINT, SIGQUIT and SIGTERM to the entry and waits for the entry to
+finish handling it. A signal that arrives while the entry starts is forwarded once it has
+started. The CLI leaves alone a signal that its caller ignored. Before the CLI starts the
+entry, a signal ends the CLI and no entry runs. If the CLI dies, Linux kills the entry
+through its parent-death signal. On macOS the native entry watches the CLI's exit before
+acquiring its grants.
 
 The CLI reaps the entry and returns its exit code, or 128 plus the signal number if a
-signal killed it. The plain command also reports a nonzero outcome on stderr.
+signal killed it. The first signal after the entry has ended does not replace that status.
+The plain command also reports a nonzero outcome on stderr.
 
 The entry sees the caller's environment through its `Env` grant, except the names
 [no `Env` grant covers](launch.md). A package or source that `hirsel run` refuses exits 1

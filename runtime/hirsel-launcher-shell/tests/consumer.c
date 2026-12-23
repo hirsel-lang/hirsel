@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +13,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/ptrace.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -101,6 +103,48 @@ static void refuse_clone3(void) {
     assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
     assert(syscall(435,NULL,0) == -1 && errno == ENOSYS);
 }
+
+// Hold the launcher inside its clone until the program has written, then signal it.
+static void early_signal(W dir, Result exe, int sig) {
+    int in[2], out[2], status;
+    assert(!pipe2(in,O_CLOEXEC) && !pipe2(out,O_CLOEXEC));
+    pid_t launcher = fork();
+    assert(launcher >= 0);
+    if (!launcher) {
+        assert(dup2(in[0],0) == 0 && dup2(out[1],1) == 1);
+        assert(signal(sig,SIG_DFL) != SIG_ERR);
+        assert(!ptrace(PTRACE_TRACEME,0,0,0) && !raise(SIGSTOP));
+        List session = TEXT("\001"), shell = Z("dash"), flag = Z("-c");
+        List script = Z("printf 1; read -r x");
+        List *items[] = {&session,&shell,&flag,&script};
+        List args = {items,4,4};
+        CALL(1, exe.a, exe.b, exe.c, dir, ARG(args));
+        pid_t program = (int)ok();
+        assert(waitpid(program,&status,0) == program);
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == sig);
+        raise(sig);
+        _exit(0);
+    }
+    close(in[0]);
+    close(out[1]);
+    assert(waitpid(launcher,&status,0) == launcher && WIFSTOPPED(status));
+    assert(!ptrace(PTRACE_SETOPTIONS,launcher,0,PTRACE_O_TRACEFORK|PTRACE_O_EXITKILL));
+    assert(!ptrace(PTRACE_CONT,launcher,0,0));
+    assert(waitpid(launcher,&status,0) == launcher);
+    assert(status >> 8 == (SIGTRAP | PTRACE_EVENT_FORK << 8));
+    unsigned long program;
+    assert(!ptrace(PTRACE_GETEVENTMSG,launcher,0,&program));
+    assert(waitpid(program,&status,__WALL) == (pid_t)program && WIFSTOPPED(status));
+    assert(!ptrace(PTRACE_DETACH,program,0,0));
+    char byte;
+    assert(read(out[0],&byte,1) == 1 && byte == '1');
+    assert(!kill(launcher,sig) && !ptrace(PTRACE_DETACH,launcher,0,0));
+    assert(waitpid(launcher,&status,0) == launcher);
+    if (WIFSIGNALED(status)) fprintf(stderr,"early signal %d killed the launcher\n",sig);
+    assert(WIFEXITED(status) && !WEXITSTATUS(status));
+    close(in[1]);
+    close(out[0]);
+}
 #endif
 
 static void processes(W dir, Result fixture) {
@@ -123,6 +167,10 @@ static void processes(W dir, Result fixture) {
     assert(r.tag == 1 && !r.a && !r.b);
     CALL(1, exe.a, exe.b, exe.c, dir, ARG(args));
     reap(0, "");
+#ifdef __x86_64__
+    int stops[] = {SIGHUP,SIGINT,SIGQUIT,SIGTERM};
+    for (int i=0;i<4;i++) early_signal(dir,exe,stops[i]);
+#endif
     script = Z("printf tested");
     CALL(2, exe.a, exe.b, exe.c, dir, ARG(args));
     reap(1, "tested");

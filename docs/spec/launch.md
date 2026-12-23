@@ -5228,6 +5228,9 @@ launcher checks the child's instance and its Net or credential grant before look
 The public `hirsel` command (the `hirsel-launcher-<host>` release asset) serves this command itself.
 It needs no installed toolchain and no manager home, so a host that only runs built programs ships that one file.
 An image that designates a compiler worker is the exception: it runs under the selected toolchain.
+The command handles signals and reports the program's status [as `hirsel run`
+does](cli.md#structured-execution).
+
 `hirsel run`, `hirsel dev` and `hirsel test` also supply the resolver for programs
 with these grants. A raw `./image` makes its own `Resolve` lookups. A raw
 serving Place or STS image whose grants need the resolver does not start ([launcher

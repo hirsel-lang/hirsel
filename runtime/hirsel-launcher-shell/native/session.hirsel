@@ -84,15 +84,62 @@ fn session_stream(i: u64) -> u64 noalloc {
     }
 }
 
-// The running session child, or 0.
+// The running session child, or 0. While it starts, bit 63 with bit N for each signal N
+// that arrived. A child may run before its handle is known here.
 const session_child: u64 = 0
+
+// The launcher's own process.
+const session_owner: u64 = 0
 
 // The child leads its own session, so a terminal's signals reach only the launcher.
 @private_kernel
 fn session_signal(sig: i32) noalloc {
-    let child = rt.atomic_load64(rt.global(session_child), Acquire)
-    if child == 0 || failed(signal_child(child, rt.u64(sig))) {
+    let state = rt.global(session_child)
+    let mut child = rt.atomic_load64(state, Acquire)
+    // A process forked during the start holds a copy of the state that nobody reads.
+    if child == 0 || pid() != rt.load64(rt.global(session_owner)) {
         end_by(sig)
+    }
+    let mut kept = false
+    while (child >> 63) != 0 && !kept {
+        let seen = rt.atomic_cas64(state, child, child | (1 << rt.u64(sig)), AcqRel)
+        kept = seen == child
+        child = seen
+    }
+    // The launcher still has an ended child's status to report. Only a second signal ends it.
+    if !kept && failed(signal_child(child, rt.u64(sig))) {
+        let cleared = rt.atomic_cas64(state, child, 0, AcqRel)
+    }
+}
+
+@private_kernel
+fn session_begin() -> u64 noalloc {
+    let state = rt.global(session_child)
+    rt.store64(rt.global(session_owner), pid())
+    rt.atomic_store64(state, 1 << 63, Release)
+    let rc = session_handlers()
+    if failed(rc) {
+        rt.atomic_store64(state, 0, Release)
+    }
+    rc
+}
+
+// Publish the started child, or 0 after a failed start, and pass on what arrived meanwhile.
+@private_kernel
+fn session_started(child: u64) noalloc {
+    let state = rt.global(session_child)
+    let mut early = 0
+    let mut seen = rt.atomic_load64(state, Acquire)
+    while early != seen {
+        early = seen
+        seen = rt.atomic_cas64(state, early, child, AcqRel)
+    }
+    let mut sig = 1
+    while child != 0 && sig <= 15 {
+        if ((early >> sig) & 1) != 0 {
+            let sent = signal_child(child, sig)
+        }
+        sig = sig + 1
     }
 }
 
@@ -131,9 +178,7 @@ fn issue_session(
     args: u64,
     flags: u64,
 ) -> Reply noalloc {
-    let child = rt.global(session_child)
-    rt.atomic_store64(child, 0, Release)
-    let rc = session_handlers()
+    let rc = session_begin()
     if failed(rc) {
         execution(out, rc)
     } else {
@@ -147,9 +192,13 @@ fn issue_session(
         let r = issue(out, image, dev, ino, dir, args, 0, 0, 0, 0)
         rt.store64(rt.global(session), 0)
         rt.store64(rt.global(compiler_limits), 0)
-        if rt.load64(out) == 0 {
-            rt.atomic_store64(child, rt.load64(out + 8), Release)
-        }
+        session_started(
+            if rt.load64(out) == 0 {
+                rt.load64(out + 8)
+            } else {
+                0
+            },
+        )
         r
     }
 }
