@@ -69,7 +69,7 @@ seed and otherwise takes another seed's.
 The stage reuses, from the user's caches:
 
 - the fixed point, the launcher and each tool, by the compiler and their sources
-- the launcher, Tasks, Exec and profiler shells, from a kit that records the same sources
+- the launcher, Tasks, Exec and profiler shells, from a kit that records the same sources and compiler
 - the Place client and host images, by the compiler, those shells and their sources
 
 `tools/compiler-bootstrap --fresh` and `hirsel self-host stage --fresh` use none of

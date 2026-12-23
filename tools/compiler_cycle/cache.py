@@ -416,7 +416,7 @@ def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
 
 # Every source a staged launcher, Tasks, Exec, recording or profiler shell and the Exec helper are linked from,
 # and the core packages those sources import.
-# A kit's shells are current only for the fingerprint of these trees.
+# A kit's shells are current only for the fingerprint of these trees and the compiler that built their linker.
 SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-macho-input",
                "compiler/hirsel-source", "tools/prof", "core")
 SHELL_INPUTS = "shell.inputs.json"
@@ -463,10 +463,10 @@ def _recorded_shell_inputs(dest: Path) -> dict | None:
         return None
 
 
-def _shell_record(inputs: str, launcher_shell: bytes, tasks_shell: bytes,
+def _shell_record(inputs: str, compiler: str, launcher_shell: bytes, tasks_shell: bytes,
                   exec_runtime: tuple[bytes, bytes] | None, prof_shell: bytes | None,
                   recording_shell: bytes | None = None) -> dict:
-    record = {"inputs": inputs, "launcher_shell_digest": sha256_bytes(launcher_shell),
+    record = {"inputs": inputs, "compiler": compiler, "launcher_shell_digest": sha256_bytes(launcher_shell),
               "tasks_shell_digest": sha256_bytes(tasks_shell)}
     if exec_runtime is not None:
         record["exec_shell_digest"] = sha256_bytes(exec_runtime[0])
@@ -481,10 +481,10 @@ def _shell_record(inputs: str, launcher_shell: bytes, tasks_shell: bytes,
 Shells = tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes, bytes]
 
 
-def _linked_shells(dest: Path, inputs: str) -> Shells | None:
-    """The launcher, Tasks, Exec, recording and profiler shells `dest` holds when it records them as linked from `inputs`."""
+def _linked_shells(dest: Path, inputs: str, compiler: str) -> Shells | None:
+    """The launcher, Tasks, Exec, recording and profiler shells `dest` records as linked from `inputs` with `compiler`."""
     recorded = _recorded_shell_inputs(dest)
-    if recorded is None or recorded.get("inputs") != inputs:
+    if recorded is None or recorded.get("inputs") != inputs or recorded.get("compiler") != compiler:
         return None
     try:
         launcher = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
@@ -494,29 +494,30 @@ def _linked_shells(dest: Path, inputs: str) -> Shells | None:
         prof = _profiler_shell(_read_regular_nofollow(dest / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20))
     except Refused:
         return None
-    if prof is None or _shell_record(inputs, launcher, tasks, exec_runtime, prof, recording) != recorded:
+    if prof is None or _shell_record(inputs, compiler, launcher, tasks, exec_runtime, prof, recording) != recorded:
         return None
     return launcher, tasks, exec_runtime, prof, recording
 
 
 def link_shells(cli: Path, root: Path = ROOT) -> Shells:
-    """The launcher, Tasks, Exec and profiler shells of this checkout, linked with `cli` side by side.
+    """The launcher, Tasks, Exec, recording and profiler shells of this checkout, linked with `cli` side by side.
 
-    Their sources decide their bytes and `cli` only runs the linker, so any CLI that can build it serves."""
+    `cli` compiles the linker that makes them, so a fault in its compiler can reach their bytes."""
     with ThreadPoolExecutor(4) as pool:
         launcher, direct, prof, recording = (pool.submit(build, cli, root) for build in (
             build_launcher_shell, build_direct_shells, build_prof_shell, build_recording_shell))
         return launcher.result(), *direct.result(), prof.result(), recording.result()
 
 
-def _cached_images(seed: Path, root: Path, shells: Shells, work: Path) -> dict:
-    """The Place client and HOST_IMAGES the user cache holds for the compiler `seed` makes of this checkout.
-
-    The stage that follows reuses that compiler. A seed that cannot make it stages without the images."""
+def _checkout_compiler(seed: Path, root: Path) -> str | None:
+    """The digest of the compiler `seed` makes of this checkout, or None when it cannot make it."""
     boot = subprocess.run([str(seed), "self-host", "bootstrap-driver"], cwd=root, capture_output=True, text=True)
-    if boot.returncode:
-        return {}
-    pins = (json.loads(boot.stdout)["digest"], *shells[:2], root)
+    return None if boot.returncode else json.loads(boot.stdout)["digest"]
+
+
+def _cached_images(compiler: str, root: Path, shells: Shells, work: Path) -> dict:
+    """The Place client and HOST_IMAGES the user cache holds for `compiler` and `shells`, or nothing."""
+    pins = (compiler, *shells[:2], root)
     client = _cached_place_client(_image_key(PLACE_CLIENT, *pins, PLACE_CLIENT_TREES, *_place_client_extra()))
     images = cache_root() / "host-images" / _image_key(HOST_IMAGE_KIND, *pins, HOST_IMAGE_TREES, *_host_images_extra())
     if client is None or not images.is_dir() or images.is_symlink():
@@ -528,10 +529,11 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
                     remote_client: bytes | None = None) -> None:
     """Stage `dest` with `seed`, then restage it through its own CLI, so its bytes depend on this checkout alone.
 
-    On Linux x86-64 the first stage already carries this checkout's shells, from the `seed`, `dest` or `reuse`
-    kit that records these sources or linked with `seed`. When the user cache holds the Place client and
-    HOST_IMAGES of this compiler it carries them too, and the restage finds every component cached.
-    Otherwise the staged CLI builds them before the restage pins them.
+    On Linux x86-64 the first stage already carries this checkout's shells when the `seed`, `dest` or `reuse`
+    kit records them as linked from these sources with this checkout's compiler. When the user cache holds the
+    Place client and HOST_IMAGES of this compiler it carries them too, and the restage finds every component
+    cached. Otherwise the staged CLI builds them before the restage pins them. It also links any missing shells:
+    the seed's compiler may have a fault that this checkout's does not.
     Other hosts link the Tasks shell and keep the seed's launcher."""
     inputs = shell_inputs_fingerprint(root)
     cli = dest / "hirsel"
@@ -541,8 +543,8 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         tasks = build_tasks_shell(cli, root)
         stage_hirsel(dest, root=root, tasks_shell=tasks, seed=cli)
         launcher = _read_regular_nofollow(dest / "toolchain/launcher-shell", max_bytes=64 << 20)
-        atomic_write_bytes(dest / SHELL_INPUTS,
-                           canonical_json(_shell_record(inputs, launcher, tasks, None, None)), mode=0o400)
+        record = _shell_record(inputs, _compiler_digest(cli), launcher, tasks, None, None)
+        atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(record), mode=0o400)
         return
 
     def pins(shells: Shells) -> dict:
@@ -551,18 +553,16 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
                 "prof_shell": prof, "remote_client": remote_client}
 
     # Read before staging: a stage without --exec-shell removes the staged Exec shell.
-    shells = next(filter(None, (_linked_shells(kit, inputs) for kit in (dest, seed.parent, reuse) if kit)), None)
+    compiler = _checkout_compiler(seed, root)
+    shells = None if compiler is None else next(
+        filter(None, (_linked_shells(kit, inputs, compiler) for kit in (dest, seed.parent, reuse) if kit)), None)
     (root / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=root / "target", prefix=".host-images-") as held:
         work = Path(held)
-        try:
-            shells = shells or link_shells(seed, root)
-        except Refused:
-            pass
         if shells is not None:
             try:
                 _stage_from_seed(dest, root=root, seed=seed, **pins(shells),
-                                 **_cached_images(seed, root, shells, work))
+                                 **_cached_images(compiler, root, shells, work))
             except Refused as exc:
                 if "invalid --tasks-shell: standalone.read_shell refused" not in str(exc):
                     raise
@@ -573,13 +573,18 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             _drop_exec_runtime(dest)
             _stage_from_seed(dest, root=root, seed=seed)
             shells = link_shells(cli, root)
-            stage_hirsel(dest, root=root, seed=cli, **pins(shells))
+            # The seed has the rest of this stage cached. The new CLI would do it all before the images can start.
+            try:
+                _stage_from_seed(dest, root=root, seed=seed, **pins(shells))
+            except Refused:
+                stage_hirsel(dest, root=root, seed=cli, **pins(shells))
         with ThreadPoolExecutor(2) as pool:
             client = pool.submit(build_place_client, cli, root)
             images = pool.submit(build_host_images, cli, work, root)
             built = {"place_client": client.result(), "serving_helpers": images.result()}
         stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], **pins(shells), **built)
-    atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(_shell_record(inputs, *shells)), mode=0o400)
+    record = _shell_record(inputs, _compiler_digest(cli), *shells)
+    atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(record), mode=0o400)
 
 
 # Every tree a staged kit is built from, and the tools that stage it.
