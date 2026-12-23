@@ -1035,6 +1035,10 @@ because callsite IDs are local to a capture. It is null when either has no memor
   observed. Otherwise the figures are weighted estimates or incomplete, and `inexact_because`
   names each capture that is not exact and why: it is sampled, lost records or track of
   allocations, has events without a partner, or stops before the end of the program's records.
+- `withheld` is null when differences are given. When a capture lost memory records, has events
+  without a partner or lost track of allocations, any number of bytes may be missing at any site.
+  `withheld` then names each such capture and what is missing, and both tables are empty. A
+  sampled capture, or one that stops early, keeps its rows.
 - `sites` compares all allocation traffic, also by allocation kind. Rows report `match`, then
   base, head and delta of the bytes, the count and the freed count, and the mean lifetime of the
   freed allocations on each side. In a sampled capture, freed counts and lifetimes are weighted
