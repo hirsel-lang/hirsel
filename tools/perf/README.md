@@ -111,10 +111,11 @@ sealed library checker check a small library, whose peak memory a published libr
 cover. It takes each commit's compile kit, building one that is not there yet, and needs full
 commit names.
 
-Without `--timed` it measures what needs no quiet host: the compiler's own work counts,
+On its own the command measures what needs no quiet host: the compiler's own work counts,
 instructions, program sizes and memory, for a cold build, a build after one edit and a run of the
-program. With `--timed` it holds the box lease and measures times, eight rounds for each program.
-Without `--host` it reads the windows that have already run again.
+program. `hirsel-perf change PARENT CHANGE --host HOST --timed` instead holds the box lease and
+measures times, eight rounds for each program. With no host named, either form reads the windows
+that have already run again.
 
 Both compilers build the same sources with the same arguments on the same host: the parent's own
 tree, and the Git client as it stood when the parent landed. Every window is a comparison as
@@ -143,7 +144,7 @@ The controller's tick runs these comparisons by itself, a step at a time, from i
 `hirsel-perf change --next` takes the next steps by hand. Only revisions listed in the data root's
 `qualified` file are ever compared, one to a line and in any order:
 
-```
+```text
 # COMMIT timed, or COMMIT counted WHY
 3feb8927775e202f71705945c2caf29f9d77a858 timed
 4ff7624ddba2752a93030695fd4d831fa29a6a17 counted its first build after an edit can fail
@@ -385,7 +386,7 @@ their own block, and holds that to the same standard. A variant that is ahead of
 runs are.
 
 A comparison is void, with exit 65, when an arm is not the file its build recorded or a
-run fails or gives a wrong answer. `raw.tsv` keeps every run. Without `--host` the
+run fails or gives a wrong answer. `raw.tsv` keeps every run. With no host named, the
 command scores that file again. Use a new `DIR` for each window.
 
 ## Recalling a result
@@ -471,7 +472,7 @@ says how much of it is avoidable, undecided by the compiler, required, or in no 
 samples may be incomplete. The command refuses a result with rows left out, samples that do not add
 up, two captures with different events, and the same capture twice.
 
-Without `--observed`, `costliest` ranks remarks from builds by the instructions left at each site.
+With no observed files, `costliest` ranks remarks from builds by the instructions left at each site.
 Nothing in that ranking was run.
 
 # Long-lived memory
