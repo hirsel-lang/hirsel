@@ -14,6 +14,11 @@ store_bench omap   --host DIR [--profile dev|release]... [--runtime ARCHIVE] [--
   `store@1/bench/main`). `--store-source` freezes another `store.hirsel` in its place.
 - `disk` builds R4-R8, RB and BL15 with `disk_bench.hirsel` appended to the store module and the
   store's test sources as ordinary sources (entry `store@1/store/disk_bench_main`).
+  `store/r5/release` uses workload `r5/v2`. Earlier R5 samples are invalid. Create
+  `r5.ctl` and `r5.ack` with `mkfifo` beside the two-byte `gate` and run the disk image
+  with `R5` under `perf stat -D -1 --control=fifo:r5.ctl,r5.ack`. The image waits for
+  both acknowledgements and reports the checked version and balances after reopen.
+  Divide gated user instructions by `DONE`. `COMMITS` includes 64 additional commits.
   `--runtime` builds the allocation-counting `hirsel-<profile>-allocations`.
 - `read` builds the `store/read/` rows with `read_bench.hirsel` appended to the store module
   and no test sources (entry `store@1/store/read_bench_main`). Its first argument names a
