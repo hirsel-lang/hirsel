@@ -502,12 +502,21 @@ distinct projections and `stats.realizations` counts queued representatives.
 `witnessed` counts model coverage predicates on the first matching visible
 transition for each successful application.
 
+```hirsel
+pub type DrivePath: key {
+    initial: u64,
+    choices: List[u64],
+    restored_from: Option[Path]
+}
+```
+
 `Bounded(stats, limit, path)` leaves coverage open. `ModelLimit(Depth)` and
 `ModelLimit(States)` retain the model bounds. Depth also limits input histories.
 `Edges` limits the sum of applications and refusal probes. `ConcretePerState`
 and `ConcreteTotal` limit snapshots including roots. `Stutter` limits silent
 closure. `Resource(name, cause)` reports callback budget exhaustion. Model
-exploration paths use action indices. Driver paths use input indices.
+exploration paths use action indices. A `DrivePath` uses input indices, and its
+`restored_from` is `None` except as described below.
 `drive_check(outcome)` accepts only `Verified` and fails with a diagnostic for
 other outcomes.
 
@@ -516,9 +525,24 @@ and input indices in the standard base64 tape format. Breadth-first traversal
 finds a shortest failing input prefix. The driver repeats a failing sequence
 from reset and compares each step result and projection. `Flaky(k)` identifies
 the first difference, counting reset as zero and the first input as one.
+
+A restore before an input can fail because of the state the implementation was
+in, which may belong to another branch. `path` then names the state being
+restored and `path.restored_from` names where the implementation was: the last
+input it took, or the root it was last reset to. After `RestoreBroken` the driver
+rebuilds both from reset and repeats that restore. If it does not fail again the
+fault is `Flaky(k)`, with `k` one more than the number of inputs in `path`: the
+failure depended on something the saved key does not capture. A restore that
+raises is `DriveHandler` with the same `path`. It is not repeated, because the
+failed call took the implementation.
+
 `drive_replay(m, d, Some(snap), bounds, take c, token)` returns the reproduced
 `DriveFailed` or `ReplayPassed` when the prefix succeeds. For reset replay,
-pass a typed `None` of type `Option[DriveSnapshot[C, ()]]`. Replay checks only
+pass a typed `None` of type `Option[DriveSnapshot[C, ()]]`. A token whose path
+has `restored_from` carries a second count and tape for it after the first.
+Replay then repeats that one restore, returns `ReplayPassed` if it succeeds, and
+raises `model: config: token replays a restore and needs a snapshot` without a
+snapshot. A token with one tape replays its inputs only. Replay checks only
 the selected history and skips full model exploration. It can also report
 a bound. The tape records choices only, so retain the original fault to
 compare across implementations.
