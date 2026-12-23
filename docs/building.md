@@ -45,7 +45,7 @@ The installed prefix supplies its toolchain dependencies.
 The WebRTC stack, WebTransport, MoQ, SFrame and the media packages are published from the
 [realtime repository](https://github.com/hirsel-lang/realtime) as `hirsel.ai/<name>@1`.
 [QUIC](https://github.com/hirsel-lang/quic) and [HTTP/3](https://github.com/hirsel-lang/h3)
-are published as `hirsel.ai/quic@1` and `hirsel.ai/h3@1`.
+are published as `hirsel.ai/quic@1` and `hirsel.ai/h3@2`.
 Add [`hirsel.ai/cli`](https://github.com/hirsel-lang/cli),
 [`hirsel.ai/certs`](https://github.com/hirsel-lang/certs), and
 [`hirsel.ai/mcp`](https://github.com/hirsel-lang/mcp) as package dependencies.

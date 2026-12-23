@@ -507,14 +507,20 @@ credit. A frame that would exceed
 [`place.quic.max_gaps`](https://github.com/hirsel-lang/quic/blob/a5748c22884d8d3458ca756599f0e289aff046d4/admission.hirsel#L55) disjoint out-of-order ranges is
 dropped without an ACK, so the sender can retransmit.
 
-`send_bytes` bounds queued and unacknowledged data across the connection's streams.
-`write` returns the count that fits stream credit and the remaining local budget,
+`send_bytes` bounds queued and unacknowledged data across the connection's streams. The
+queue stops at the peer's initial connection window where that is less, though never below
+320 KiB of a larger `send_bytes`: more would only wait behind the next window of credit.
+`write` returns the count that fits stream credit and the remaining room in the queue,
 including rounding. `write_shared` admits a whole slice with `Ok(true)` or returns
-`Ok(false)` when its charge would exceed the budget. A short `write` or an `Ok(false)`
-requests one `Writable` for that stream, emitted when ACKs or peer credit leave room.
-Waiting streams take turns at returned room, a full packet's worth each, the one served the
-fewest bytes first. A stream that asks again while it waits keeps its position. A write may
-therefore return less than the whole remaining budget. QUIC-9 owns the charges.
+`Ok(false)` when its charge would exceed the room. An empty queue admits a larger slice up
+to `send_bytes`. A short `write` or an `Ok(false)` requests one `Writable` for that stream,
+emitted when ACKs or stream credit leave room. Waiting streams take turns at returned room, in
+whole packets, the one served the fewest bytes first. A stream that asks
+again while it waits keeps its position. `send_room` is what is left of `send_bytes`, so a
+write may take less than it. QUIC-9 owns the charges.
+
+Data claims the peer's connection credit when it goes into a packet, not when it is written.
+Once that credit is used up, written data waits in the queue and counts against `send_bytes`.
 
 `reset(e, c, s, code, reliable)` sends RESET_STREAM for zero reliable size. For a
 positive size it sends RESET_STREAM_AT (type `0x24`) only if the peer advertised

@@ -8,7 +8,7 @@ pinned QUIC package and its dependencies offline in the revision's `vendor`.
 
 ```bash
 set -euo pipefail
-pin=9ad9c2b84887948b3200f0a522537f37b4170a00
+pin=471b66562413fe932bc428e38be2131bd88d03a8
 mkdir -m 700 .hirsel-ci-inputs .hirsel-ci-inputs/iroh@"$pin"
 git -C "$IROH" archive "$pin" -- iroh tests/network_lab libs/paths libs/nat_traversal libs/path_driver \
   libs/relay_wire libs/relay libs/blake3 libs/relay_transport vendor |

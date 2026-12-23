@@ -18,7 +18,7 @@ REALTIME = ROOT / 'core/programs/realtime_cohort'
 # Store content omits tests, vectors and runners. These commits supply them, subject to
 # reproducing the cohort's library roots with the same v7 bindings as core/vendor.
 REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', 'b77fc5fd668b9357e8e7326083a6a187469fde38')
-QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '1f2e6e0548eddb2b982ff5cb5097177602f656ec')
+QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', 'a61a1f7728587133d8ffdb6f96349971c3a6a678')
 
 
 def verify_vendor(vendor, root):
@@ -82,22 +82,29 @@ def checkout_revision(stage, url, rev, *, env=None):
 
 def store_manifests(pinset, stage, members, compiler):
     lock = hdata.read(pinset.parent / 'hirsel.lock', 'pkg_v1.Lock', compiler)
-    roots = {key: row['kind']['fields']['root'] for key, row in lock['packages']
-             if row['kind']['case'] == 'Published'}
+    rows = {key: row['kind']['fields'] for key, row in lock['packages'] if row['kind']['case'] == 'Published'}
+    roots = {key: row['root'] for key, row in rows.items()}
 
     def binding(match):
-        key = f'{match[2]}@{match[3]}'
-        if key not in roots:
-            raise ValueError(f'{pinset}: no locked root for {key}')
-        return f'{match[1]}root: "{roots[key]}", locator: Store, authority:'
+        # The lock may bind a later major than the pinned commit names.
+        keys = [key for key in roots if key.rpartition('@')[0] == match[2]]
+        if len(keys) != 1:
+            raise ValueError(f'{pinset}: the lock binds {match[2]} {len(keys)} times')
+        major = keys[0].rpartition('@')[2]
+        return f'{match[1]}{major}{match[3]}root: "{roots[keys[0]]}", locator: Store, authority:'
 
     for source in members.values():
         if roots.get(source['package']) != source['root']:
             raise ValueError(f'{pinset}: {source["package"]} does not match the locked root')
         path = stage / source['member'] / 'hirsel.hdata'
         text = path.read_text().replace('min_hirsel: "0.5.0"', 'min_hirsel: "0.6.0"')
-        text = re.sub(r'(Published\(\s*package: "([^"]+)",\s*major: (\d+),\s*)'
+        # The cohort takes a repository's root package without the workspace around it.
+        text = re.sub(r'\Apkg_v1\.Workspace\(.*?root_package: Some\((Package\(.*\))\)\s*\)\s*\Z', r'pkg_v1.\1\n', text,
+                      flags=re.S)
+        text = re.sub(r'(Published\(\s*package: "([^"]+)",\s*major: )\d+(,\s*)'
                       r'root: "sha256:[0-9a-f]{64}",\s*locator: .*?authority:', binding, text, flags=re.S)
+        # A package rebuilt on new roots has its own version, and the version is part of its root.
+        text = re.sub(r'(\bversion: )"[^"]+"', rf'\1"{rows[source["package"]]["version"]}"', text, count=1)
         path.write_text(text)
 
 

@@ -65,9 +65,11 @@ pub fn h2_front_limits(cfg: H2FrontConfig) -> h2.Limits {
     h2.Limits(tuning: t, max_concurrent_streams: cfg.max_concurrent_streams)
 }
 
-/// What one connection may hold in HPACK tables beyond its idle reservation.
+/// What one connection may hold in HPACK tables and the encoder's index beyond its idle
+/// reservation.
 pub fn h2_header_tables_bytes() -> u64 {
     2u64 * h2.hpack.table_charge(H2_HEADER_TABLE)
+        + http_wire.field_index.index_charge(H2_HEADER_TABLE / h2.hpack.FIELD_OVERHEAD)
 }
 
 pub fn h2_idle_engine_bytes(cfg: H2FrontConfig) -> u64 {
@@ -212,7 +214,8 @@ type H2Stream {
     place_done: bool,
     own_target: bool,
     inert: bool,
-    leg_id: LegId,
+    // The origin the Place's answer named, or 0 before one.
+    leg_origin: u64,
     session: Option[u64],
     read_credit: u64,
     body_queued: u64,
@@ -291,10 +294,10 @@ type H2FrontConn {
     plain_writer: bool,
     write_blocked: bool,
     queued: bool,
-    receipts: Deque[H2WriteReceipt],
+    // None while no write owes its session a receipt.
+    receipts: Option[Box[Deque[H2WriteReceipt]]],
     streams: Map[u32, Box[H2Stream]],
     stream_order: List[u32],
-    next_serial: u64,
     connection_id: u64,
     peer: Addr,
     tick_at: u64,
@@ -401,6 +404,36 @@ fn h2_mark_ready(mut h2p: H2FrontPool, mut conn: H2FrontConn) {
     if !conn.queued {
         conn.queued = true
         deque.push_back(mut h2p.ready, conn.connection_id)
+    }
+}
+
+// A stream id is never reused on its connection, so it tells the connection's legs apart.
+fn h2_leg_id(conn: H2FrontConn, s: H2Stream) -> LegId noalloc {
+    (s.leg_origin, conn.connection_id, int.widen(s.id))
+}
+
+fn h2_owes_receipts(conn: H2FrontConn) -> bool noalloc {
+    option.is_some(conn.receipts)
+}
+
+fn h2_owe_receipt(mut conn: H2FrontConn, take receipt: H2WriteReceipt) {
+    if let Some(mut owed) = conn.receipts {
+        deque.push_back(mut owed, take receipt)
+        return
+    }
+    let mut owed: Deque[H2WriteReceipt] = deque.new()
+    deque.push_back(mut owed, take receipt)
+    conn.receipts = Some(box.new(take owed))
+}
+
+fn h2_drop_receipt(mut conn: H2FrontConn) {
+    let mut last = false
+    if let Some(mut owed) = conn.receipts {
+        let _ = deque.pop_front(mut owed)
+        last = deque.len(owed) == 0u64
+    }
+    if last {
+        conn.receipts = None
     }
 }
 
@@ -743,7 +776,6 @@ fn h2_new_stream(
     chunked_req: bool,
     req_ended: bool,
     take req_head: Bytes,
-    leg_id: LegId,
     take port: Option[Sender[FrontEvent]],
     take opening: Option[FrontHead],
     take coding: FrontCoding,
@@ -775,7 +807,7 @@ fn h2_new_stream(
         place_done,
         own_target: false,
         inert: false,
-        leg_id,
+        leg_origin: 0u64,
         session: None,
         read_credit: 0u64,
         body_queued: 0u64,
@@ -874,8 +906,6 @@ fn h2_open_stream(
     let is_head = method == b"HEAD"
     let chunked_req = !end_stream && !has_content_length
     let accepted = host.mono_ns(clock)
-    conn.next_serial += 1u64
-    let serial = conn.next_serial
     let target = edge_front_target(policy, path)
     let inert = place_relay_inert(target)
     let mut http1_head = take http1_head
@@ -893,7 +923,6 @@ fn h2_open_stream(
                 chunked_req,
                 end_stream,
                 list.new(),
-                (0u64, conn.connection_id, serial),
                 None,
                 None,
                 front_coding(std.http1.dynamic_request(), false),
@@ -926,7 +955,6 @@ fn h2_open_stream(
                 chunked_req,
                 end_stream,
                 list.new(),
-                (0u64, conn.connection_id, serial),
                 None,
                 None,
                 front_coding(std.http1.dynamic_request(), false),
@@ -945,7 +973,6 @@ fn h2_open_stream(
             )
         },
         OwnTarget => {
-            let leg_id: LegId = (0u64, conn.connection_id, serial)
             let opening = front_mux_opening(
                 source_peer,
                 take method,
@@ -962,13 +989,13 @@ fn h2_open_stream(
                 chunked_req,
                 end_stream,
                 take http1_head,
-                leg_id,
                 Some(channel.sender(group_events)),
                 None,
                 take coding,
                 false,
             )
             s.own_target = true
+            let leg_id = h2_leg_id(conn, s)
             h2_insert_stream(mut conn, take s)
             let leg = MuxRouteLeg(
                 id: leg_id,
@@ -999,7 +1026,6 @@ fn h2_open_stream(
                 trace,
                 mut stripped_head,
             )
-            let leg_id: LegId = (0u64, conn.connection_id, serial)
             let mut s = h2_new_stream(
                 take policy,
                 stream_id,
@@ -1008,7 +1034,6 @@ fn h2_open_stream(
                 chunked_req,
                 end_stream,
                 take stripped_head,
-                leg_id,
                 None,
                 Some(take opening),
                 take coding,
@@ -1071,7 +1096,7 @@ fn h2_on_wire_reset(
     s.state = StreamAborted
     front_mux_release_response(mut s.resp)
     h2_clear_stream_out(mut conn, mut s)
-    let leg_id = s.leg_id
+    let leg_id = h2_leg_id(conn, s)
     let target_port = match view s.port {
         Some(p) => Some(channel.sender(p)),
         None => None,
@@ -1427,8 +1452,8 @@ fn h2_transfer_stream_receipts(mut conn: H2FrontConn, mut s: H2Stream, mut o: H2
         }
         if let Some(take r) = deque.pop_front(mut o.receipts) {
             let H2StreamReceipt(body_end: _, session, count, own_target, port: take port) = take r
-            deque.push_back(
-                mut conn.receipts,
+            h2_owe_receipt(
+                mut conn,
                 H2WriteReceipt(out_end, session, count, own_target, port: take port),
             )
         }
@@ -1447,7 +1472,10 @@ fn h2_emit_committed_receipts(
 ) -> bool {
     let mut blocked = false
     loop {
-        let next = match deque.front(conn.receipts) {
+        let Some(owed) = conn.receipts else {
+            break
+        }
+        let next = match deque.front(owed) {
             Some(
                 r,
             ) if r.out_end
@@ -1469,26 +1497,23 @@ fn h2_emit_committed_receipts(
                     blocked = true
                     break
                 }
-                let _ = deque.pop_front(mut conn.receipts)
+                h2_drop_receipt(mut conn)
                 let _ = front_send(mut group, place_out, Written(session, count))
                 continue
             }
         }
         match channel.try_send(port, ToPlace(box.new(Written(session, count)))) {
             Ok(()) => {
-                let _ = deque.pop_front(mut conn.receipts)
+                h2_drop_receipt(mut conn)
             },
             Error(Closed(_)) => {
-                let _ = deque.pop_front(mut conn.receipts)
+                h2_drop_receipt(mut conn)
             },
             Error(Full(_)) => {
                 blocked = true
                 break
             },
         }
-    }
-    if deque.len(conn.receipts) == 0u64 {
-        conn.receipts = deque.new()
     }
     !blocked
 }
@@ -1657,7 +1682,7 @@ fn h2_settled(conn: H2FrontConn) -> bool {
         && h2.engine.quiescent(conn.c)
         && map.len(conn.streams) == 0u64
         && h2.engine.live_work(conn.c) == 0u64
-        && deque.len(conn.receipts) == 0u64
+        && !h2_owes_receipts(conn)
         && !conn.req_flush_pending
 }
 
@@ -1668,7 +1693,7 @@ fn h2_conn_idle(conn: H2FrontConn) -> bool {
         && map.len(conn.streams) == 0u64
         && h2.engine.live_streams(conn.c) == 0u64
         && h2.engine.live_work(conn.c) == 0u64
-        && deque.len(conn.receipts) == 0u64
+        && !h2_owes_receipts(conn)
         && !conn.req_flush_pending
 }
 
@@ -1760,7 +1785,8 @@ fn h2_close_conn(mut h2p: H2FrontPool, mut group: FrontGroup, take held: Box[H2F
     let remaining: List[u32] = clone(conn.stream_order)
     for sid in remaining {
         if let Some(take s_box) = map.remove(mut conn.streams, sid) {
-            let H2Stream(state, leg_id, port: take port, ..) = box.unbox(take s_box)
+            let leg_id = h2_leg_id(conn, s_box)
+            let H2Stream(state, port: take port, ..) = box.unbox(take s_box)
             if state == StreamActive {
                 if let Some(take p) = take port {
                     front_deliver_event(mut group, take p, RelayGone(leg_id))
@@ -1846,7 +1872,7 @@ fn h2_flush_conn(
             }
         }
     }
-    if !receipts_blocked && deque.len(conn.receipts) > 0u64 {
+    if !receipts_blocked && h2_owes_receipts(conn) {
         if !h2_emit_committed_receipts(mut conn, mut group, out) {
             receipts_blocked = true
         }
@@ -1864,9 +1890,7 @@ fn h2_wake_retrying(mut group: FrontGroup) {
     let mut h2p = take h2_box
     let mut ids: List[u64] = list.new()
     for (id, conn) in h2p.conns {
-        if conn.retry_at != H2_NEVER_NS
-            || conn.req_flush_pending
-            || deque.len(conn.receipts) > 0u64 {
+        if conn.retry_at != H2_NEVER_NS || conn.req_flush_pending || h2_owes_receipts(conn) {
             list.push(mut ids, id)
         }
     }
@@ -2078,8 +2102,8 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                                 None => None,
                             }
                             if let Some(take opening) = take opening_opt {
-                                let leg_id: LegId = (origin, conn.connection_id, s.leg_id.2)
-                                s.leg_id = leg_id
+                                s.leg_origin = origin
+                                let leg_id = h2_leg_id(conn, s)
                                 s.state = StreamActive
                                 s.port = Some(channel.sender(port))
                                 map.insert(mut conn.streams, sid, take s)
@@ -2209,7 +2233,7 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                                     code,
                                     mut conn.out,
                                 )
-                                let leg_id = s.leg_id
+                                let leg_id = h2_leg_id(conn, s)
                                 let target_port = match view s.port {
                                     Some(p) => Some(channel.sender(p)),
                                     None => None,
@@ -2260,8 +2284,8 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
                                             conn.out_written,
                                             list.len(conn.out),
                                         )
-                                        deque.push_back(
-                                            mut conn.receipts,
+                                        h2_owe_receipt(
+                                            mut conn,
                                             H2WriteReceipt(
                                                 out_end,
                                                 session,

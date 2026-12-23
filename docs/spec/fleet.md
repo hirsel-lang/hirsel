@@ -1334,8 +1334,9 @@ together before enabling remote legs. There is no protocol fallback.
   reserves one bidirectional control stream (`PlaceControlStream`) with dedicated send and read
   allowance for link health and tenure revocations. Every admitted logical session occupies one
   ordered bidirectional stream (`PlaceSessionStream`) drawn from the remaining finite stream
-  grant. An answer to an open or a close that finds no room is kept and sent when the
-  stream becomes writable.
+  grant. Session data leaves the control allowance free within one link window, or within
+  `send_bytes` if that is less. An answer to an open or a close that finds no room is kept and
+  sent when the stream becomes writable.
 - **Session end.** A session ends with `SessionRefused` or `SessionClose`, the sender's last
   message, sent with FIN. The sender reads and drops what still arrives. The receiver resets its
   own half once it has read that message, so both halves end and the stream returns to the grant.

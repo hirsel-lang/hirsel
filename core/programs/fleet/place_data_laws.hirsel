@@ -1534,8 +1534,8 @@ fn place_data_bulk_leaves_room_for_other_places_and_control(
     Ok(())
 }
 
-/// Control messages fill the link until it refuses more. Closes said after that wait for the
-/// receiver to read, but neither is lost.
+/// The receiving host grants credit for only a few frames. Bulk data takes all of it, and what is
+/// said after that waits for the receiver to read, but nothing said is lost.
 @test
 fn place_data_messages_survive_used_up_peer_credit(
     network: Net,
@@ -1545,42 +1545,87 @@ fn place_data_messages_survive_used_up_peer_credit(
     let mut cfg = host_links.place_data_transport_defaults()
     cfg.send_bytes = Some(65536u64)
     cfg.frame_bytes = Some(8192u32)
-    cfg.stream_window = Some(65536u64)
-    cfg.link_window = Some(65536u64)
+    cfg.stream_window = Some(4096u64)
+    cfg.link_window = Some(6144u64)
+    let (take root, take peer) = pd_pair(network, clock, random, cfg)
+    let mut root = take root
+    let mut peer = take peer
+    let calls = pd_place_session(mut root, mut peer, clock, b"calls")
+    let left = pd_place_session(mut root, mut peer, clock, b"left")
+    let right = pd_place_session(mut root, mut peer, clock, b"right")
+    let sent = pd_fill(mut peer, left) + pd_fill(mut peer, right)
+    if sent <= 6144 {
+        return Error("\(sent) bytes of bulk leave the peer's connection credit unused")
+    }
+    // Only the sender runs, so its packets use the credit and no more comes back.
+    for _ in 0u32 .. 8 {
+        pd_tick(mut peer, clock)
+    }
+    result.unwrap(host_links.place_data_send_control(mut peer.hub, 0, ControlPing(7u64)))
+    result.unwrap(host_links.place_data_send_frame(mut peer.hub, 0, calls, clone(b"call")))
+    result.unwrap(host_links.place_data_close_session(mut peer.hub, 0, left, 1001u16))
+    result.unwrap(host_links.place_data_close_session(mut peer.hub, 0, right, 1002u16))
+    let began = host.mono_ns(clock)
+    let mut pinged = false
+    let mut called = false
+    let mut arrived = 0u64
+    let mut codes = 0u64
+    while !pinged || !called || codes != 2003 {
+        pd_tick(mut peer, clock)
+        pd_tick(mut root, clock)
+        for ev in root.pd {
+            match ev {
+                PlaceDataControlMsg(msg: ControlPing(7), ..) => {
+                    pinged = true
+                },
+                PlaceDataSessionFrame(stream: s, payload: payload, ..) => {
+                    if s == calls {
+                        called = payload == b"call"
+                    } else {
+                        arrived += list.len(payload)
+                    }
+                },
+                PlaceDataSessionClosed(code: code, ..) => {
+                    codes += int.widen(code)
+                },
+                _ => (),
+            }
+        }
+        check_time(clock, began, "a message sent without peer credit never arrived")
+    }
+    if arrived != sent {
+        return Error("\(arrived) of \(sent) bulk bytes arrived before the sessions closed")
+    }
+    Ok(())
+}
+
+/// QUIC queues less than `send_bytes` on a link with a small window. Control keeps its reserve.
+@test
+fn place_data_control_keeps_its_reserve_on_a_small_window(
+    network: Net,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut cfg = host_links.place_data_transport_defaults()
+    cfg.stream_window = Some(262144u64)
+    cfg.link_window = Some(262144u64)
     let (take root, take peer) = pd_pair(network, clock, random, cfg)
     let mut root = take root
     let mut peer = take peer
     let left = pd_place_session(mut root, mut peer, clock, b"left")
     let right = pd_place_session(mut root, mut peer, clock, b"right")
-    // Only the sender runs, so its packets use the credit and no more comes back.
-    let mut refused = false
+    // QUIC favors streams that have only begun, and control is an old one.
     for _ in 0u32 .. 8 {
-        for _ in 0u32 .. 65536 {
-            if let Error(
-                _,
-            ) = host_links.place_data_send_control(mut peer.hub, 0, ControlPing(7u64)) {
-                refused = true
-                break
-            }
+        for _ in 0u32 .. 32 {
+            result.unwrap(host_links.place_data_send_control(mut peer.hub, 0, ControlPing(1u64)))
         }
-        pd_tick(mut peer, clock)
-    }
-    if !refused {
-        return Error("the link never ran out of room")
-    }
-    result.unwrap(host_links.place_data_close_session(mut peer.hub, 0, left, 1001u16))
-    result.unwrap(host_links.place_data_close_session(mut peer.hub, 0, right, 1002u16))
-    let began = host.mono_ns(clock)
-    let mut codes = 0u64
-    while codes != 2003 {
         pd_tick(mut peer, clock)
         pd_tick(mut root, clock)
-        for ev in root.pd {
-            if let PlaceDataSessionClosed(code: code, ..) = ev {
-                codes += int.widen(code)
-            }
-        }
-        check_time(clock, began, "a close sent without room never arrived")
+    }
+    let _ = pd_fill(mut peer, left)
+    let _ = pd_fill(mut peer, right)
+    if let Error(_) = host_links.place_data_send_control(mut peer.hub, 0, ControlPing(2u64)) {
+        return Error("control was refused behind bulk that fills the link window")
     }
     Ok(())
 }
