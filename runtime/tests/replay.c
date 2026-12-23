@@ -18,6 +18,15 @@ extern Transfer hirsel_core_send(void *, word, void *, word);
 extern Transfer hirsel_core_receive(void *, word, void *, word);
 extern void hirsel_core_sender_drop(word);
 extern byte hirsel_core_receiver_drop(void *, word);
+typedef struct { word ptr, requested, available; } Allocation;
+typedef struct { word first, second; } Pair;
+extern Channel hirsel_core_conn_new(void *, word, word, const word *, word, word);
+extern Transfer hirsel_core_conn_send(void *, word, word *, word, bool);
+extern Pair hirsel_core_conn_receive(void *, word, word *, word, bool);
+extern void hirsel_core_client_drop(void *, word);
+extern byte hirsel_core_inbox_drop(void *, word);
+extern Allocation hirsel_core_alloc(void *, word, word, word, word, bool, byte);
+extern void hirsel_core_free_value(void *, word, word);
 extern void hirsel_core_raise_builtin(void *, byte, word);
 extern void hirsel_core_raise_capacity(void *, word, word, word);
 extern byte hirsel_core_work_steps(void *, word, word, word, word);
@@ -57,6 +66,74 @@ static byte clock_root(void *ctx, word *cfg, byte *out) {
     hirsel_outcome supplied = hirsel_core_provide_clock(ctx, 42, 0, 0);
     assert(!supplied.status && !supplied.error && supplied.value);
     check_epoch(ctx, supplied.value, 0);
+    return 0;
+}
+
+static byte closed_root(void *ctx, word *cfg, byte *out) {
+    (void)cfg; (void)out;
+    word value = 7;
+    Channel c = hirsel_core_channel_new(ctx, 1, (Layout){8,8,8,0}, 0);
+    assert(!c.status && c.sender && c.receiver);
+    assert(hirsel_core_send(ctx,c.sender,&value,0).kind == 1);
+    hirsel_core_sender_drop(c.sender);
+    value = 0;
+    Transfer t = hirsel_core_receive(ctx,c.receiver,&value,0);
+    assert(t.kind == 1 && !t.status && value == 7);
+    t = hirsel_core_receive(ctx,c.receiver,&value,0);
+    assert(!t.kind && !t.status && value == 7);
+    assert(!hirsel_core_receiver_drop(ctx,c.receiver));
+    c = hirsel_core_channel_new(ctx, 1, (Layout){8,8,8,0}, 0);
+    assert(!c.status && c.sender && c.receiver);
+    assert(!hirsel_core_receiver_drop(ctx,c.receiver));
+    t = hirsel_core_send(ctx,c.sender,&value,0);
+    assert(!t.kind && !t.status && value == 7);
+    hirsel_core_sender_drop(c.sender);
+    return 0;
+}
+
+// Five variants: the first holds a list of words, the last a list of bytes, and
+// the rest own nothing. Both lists cross in the three words after the payload.
+static byte sum_root(void *ctx, word *cfg, byte *out) {
+    (void)cfg; (void)out;
+    static const word rows[] = {
+        0, 8, 32 | 96UL << 32, 96 | 96UL << 32,
+        64, 0, 0, 0,
+        32, 32UL << 32, 8, 8,
+        32, 0, 1, 1,
+    };
+    static const struct { word tag, len, cap, width; } arms[] = {{0,2,3,8}, {4,9,16,1}};
+    word room = **(word **)ctx;
+    word cross[] = {56, (word)rows, 4};
+    Channel c = hirsel_core_conn_new(ctx, 1, 16, cross, 56, 0);
+    assert(!c.status && c.sender && c.receiver);
+    word open = **(word **)ctx;
+    for (word i = 0; i < 2; i++) {
+        word bytes = arms[i].len * arms[i].width, charge = arms[i].cap * arms[i].width;
+        word old = hirsel_core_alloc(ctx, 0, charge, 8, charge, false, 0).ptr;
+        assert(old);
+        memset((void *)old, 41 + (int)i, charge);
+        word item[7] = {arms[i].tag, 0, 0, 0, old, arms[i].len, arms[i].cap};
+        Transfer t = hirsel_core_conn_send(ctx, c.sender, item, 0, false);
+        assert(!t.kind && !t.status && **(word **)ctx == open);
+        Pair r = hirsel_core_conn_receive(ctx, c.receiver, item, 0, false);
+        assert(!r.first && item[0] == arms[i].tag);
+        assert(item[4] != old && item[5] == arms[i].len && item[6] == arms[i].len);
+        for (word j = 0; j < bytes; j++) assert(((byte *)item[4])[j] == 41 + i);
+        assert(**(word **)ctx == open - ((bytes + 7) & ~7UL));
+        hirsel_core_free_value(ctx, item[4], (bytes + 7) & ~7UL);
+        assert(**(word **)ctx == open);
+    }
+    for (word tag = 1; tag < 4; tag++) {
+        word item[7] = {tag, 5, 6, 7, 1, 4096, 4096}, sent[7];
+        memcpy(sent, item, sizeof item);
+        Transfer t = hirsel_core_conn_send(ctx, c.sender, item, 0, false);
+        assert(!t.kind && !t.status);
+        memset(item, 0, sizeof item);
+        assert(!hirsel_core_conn_receive(ctx, c.receiver, item, 0, false).first);
+        assert(!memcmp(item, sent, sizeof item) && **(word **)ctx == open);
+    }
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver) && **(word **)ctx == room);
     return 0;
 }
 
@@ -287,6 +364,8 @@ static byte wrap_entry(void *ctx, word *cfg, byte *out) {
 void replay_checks(void) {
     word clock = 3, plain[32] = {65536,0,0,(word)&clock,0};
     assert(!hirsel_core_run(plain,clock_root));
+    assert(!hirsel_core_run(plain,closed_root));
+    assert(!hirsel_core_run(plain,sum_root));
     plain[4] = 1;
     expected_epoch = 1;
     assert(!hirsel_core_run(plain,clock_root));
