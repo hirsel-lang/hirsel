@@ -466,7 +466,12 @@ Disconnect receives the Caller, SessionId and terminal cause. Cleanup and remova
 of the row commit in one transaction. On writer open Runner processes surviving
 rows as `Orphaned` in key order and waits for each transaction to become durable
 before taking another row. While an obligation survives, Runner refuses an
-activation that removes or changes the disconnect contract recorded in Store.
+open or activation that removes or changes the recorded disconnect hook, including
+its code revision and byte and step limits. A compiler upgrade can change that
+revision even with unchanged source. Preparation and `migrate` check the same
+obligation before replacing the contract. To finish cleanup, start the original
+Place build as writer with new clients blocked, wait for Ready, stop it cleanly,
+then retry the upgrade. An install alone does not run cleanup.
 A hook fault leaves its obligation recoverable and reports the SessionId, close
 cause and Store failure. A transact body reads the session that sent its call
 with `runner.call_session(tx)`. It is `None` for a trigger run, for a keyed claim
