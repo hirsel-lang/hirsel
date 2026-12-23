@@ -26,7 +26,10 @@ Linux CI passes a NUL-delimited list from `git diff --no-renames --name-only -z`
 `--changed FILE`. Changes under `core/std` and `core/core` also select their vector or
 standard-library consumers. A changed package also selects every member that imports it by
 `Path`, directly, from its tests or through other libraries. Files that only the changed
-package's own tests compile select no importers. Nightly uses `--scope libraries` for hosts,
+package's own tests compile select no importers. With `--changed`, every `--part` computes that
+same selection before dividing the work. Fleet and platform each take two batches, Runner
+and Store four each. Batches take every nth sorted definition and the first also runs
+refusal cases. Parts with no assignment report that fact. Nightly uses `--scope libraries` for hosts,
 tools, SDK, standard library and vector packages. Both runs stage private copies of
 `core/net_client` and `core/hosts/prof_image` under `$work/isolated/core/` at the same
 relative paths.
