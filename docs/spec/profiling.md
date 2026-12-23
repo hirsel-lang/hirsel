@@ -592,7 +592,8 @@ the capture is not a snapshot of a running program.
 A position is the innermost frame that has a file and line. Storage that a
 list, map or text operation allocates counts at the line that called it. An
 allocation the runtime makes for itself has no position. `peak_live_bytes` and
-`live_bytes` give the maximum and final live payload. At rate one the
+`live_bytes` give the maximum and final live payload. When the maximum is
+reached more than once, the peak is the first time. At rate one the
 allocation rows sum to `mem_stacks`,
 `mem_allocated_bytes` and `mem_frees`. Freed bytes plus live bytes equal
 allocated bytes. `mem_attributed_ppm` is the share of allocated bytes with

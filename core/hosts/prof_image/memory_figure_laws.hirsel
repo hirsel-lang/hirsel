@@ -1,0 +1,779 @@
+// Allocation figures checked against a model that keeps every block's whole life and asks, for
+// any moment, which blocks were alive and how large they were.
+
+// `sizes` is when the block took each size, oldest first. A sampled block stands for `weight`
+// blocks like it.
+type SynBlock {
+    id: u64,
+    address: u64,
+    heap: bool,
+    weight: u64,
+    stack: List[u64],
+    leaf: u64,
+    start: u64,
+    sizes: List[(u64, u64)],
+    freed: Option[u64],
+}
+
+fn size_at(b: SynBlock, at: u64) -> Option[u64] {
+    if let Some(end) = b.freed {
+        if end <= at {
+            return None
+        }
+    }
+    let mut size: Option[u64] = None
+    for (from, n) in b.sizes {
+        if from <= at {
+            size = Some(n)
+        }
+    }
+    size
+}
+
+// The first moment at which the live bytes are at their highest.
+fn peak_of(blocks: List[SynBlock]) -> (u64, u64) {
+    let mut best = (0u64, 0u64)
+    let mut moments: List[u64] = []
+    for b in blocks {
+        for (from, _) in b.sizes {
+            list.push(mut moments, from)
+        }
+    }
+    std.list.sort_ordered(mut moments)
+    for at in moments {
+        let mut total = 0u64
+        for b in blocks {
+            total += option.unwrap_or(size_at(b, at), 0)
+        }
+        if total > best.1 {
+            best = (at, total)
+        }
+    }
+    best
+}
+
+// Allocations, frees and, where the form has them, resizes. Addresses of freed blocks are taken
+// again before new ones.
+fn random_blocks(mut r: Rng, mut t: Syn, ops: u64, resizes: bool, weights: u64) -> List[SynBlock] {
+    let mut blocks: List[SynBlock] = []
+    let mut live: List[u64] = []
+    let mut spare: List[u64] = []
+    let mut now = SYN_START + 100
+    for _ in 0u64 .. ops {
+        now = tick(mut t, now + 1 + draw(mut r, 300))
+        let choice = draw(mut r, 8)
+        if list.is_empty(live) || choice < 4 {
+            let address = option.unwrap_or(list.pop(mut spare), 4096 + 64 * list.len(blocks))
+            let mut stack: List[u64] = [draw(mut r, 2)]
+            for _ in 0u64 .. 1 + draw(mut r, 3) {
+                list.push(mut stack, 2 + draw(mut r, 6))
+            }
+            let size = 1 + draw(mut r, 5000)
+            list.push(mut live, list.len(blocks))
+            let block = SynBlock(
+                id: 9000 - list.len(blocks),
+                address: address,
+                heap: draw(mut r, 2) == 0,
+                weight: 1 << draw(mut r, weights),
+                stack: take stack,
+                leaf: draw(mut r, 3),
+                start: now,
+                sizes: [(now, size)],
+                freed: None,
+            )
+            list.push(mut blocks, take block)
+        } else {
+            let at = draw(mut r, list.len(live))
+            let i = live[at]
+            if resizes && choice == 4 {
+                let size = 1 + draw(mut r, 5000)
+                list.push(mut blocks[i].sizes, (now, size))
+            } else {
+                blocks[i].freed = Some(now)
+                list.push(mut spare, blocks[i].address)
+                live[at] = live[list.len(live) - 1]
+                let _ = list.pop(mut live)
+            }
+        }
+    }
+    blocks
+}
+
+// The registers and stack at an allocation, as `memory_callsite` is given them.
+fn block_snapshot(b: SynBlock) -> Bytes {
+    let s = SynSample(
+        ts: b.start,
+        worker: 0,
+        event: 0,
+        period: 1,
+        stack: clone(b.stack),
+        leaf: b.leaf,
+        copied: 0,
+        chained: false,
+        task: None,
+    )
+    let pcs = syn_pcs(s)
+    let sp = 0x7f0000000000u64
+    let mut out: Bytes = []
+    put_all(mut out, 8, [pcs[0], sp, sp + 16, 0])
+    for k in 1u64 .. list.len(pcs) {
+        pad_to(mut out, 32 + 16 + 32 * (k - 1))
+        put_all(mut out, 8, [sp + 16 + 32 * k, pcs[k]])
+    }
+    pad_to(mut out, 32 + 32 * list.len(pcs))
+    out
+}
+
+fn bits_of(weight: u64) -> u64 {
+    let w: f64 = float.from_int(weight)
+    float.to_bits64(1.0 / w)
+}
+
+type SynPeak {
+    metric: u64,
+    scope: u64,
+    at: u64,
+    size: u64,
+}
+
+// The records an exact or sampled replay leaves. Its order of allocation events is a count of
+// its own, and each record may come from any worker.
+fn note_replay(mut r: Rng, mut t: Syn, blocks: List[SynBlock], peaks: List[SynPeak]) {
+    let mut moments: List[u64] = []
+    for b in blocks {
+        for (from, _) in b.sizes {
+            list.push(mut moments, from)
+        }
+        if let Some(end) = b.freed {
+            list.push(mut moments, end)
+        }
+    }
+    std.list.sort_ordered(mut moments)
+    let epoch = scoped fn(at: u64) -> u64 {
+        let mut n = 0u64
+        for m in moments {
+            if m <= at {
+                n += 1
+            }
+        }
+        n
+    }
+    note_blocks(mut r, mut t, blocks, epoch)
+    for p in peaks {
+        let at = tick(mut t, t.end)
+        let worker = draw(mut r, t.workers)
+        note(mut t, at, worker, at, 17, [p.metric, p.scope, p.at, p.size, epoch(p.at)])
+    }
+    let at = tick(mut t, t.end)
+    note(mut t, at, 0, at, 20, [2, 0])
+}
+
+fn note_blocks(mut r: Rng, mut t: Syn, blocks: List[SynBlock], epoch: scoped fn(u64) -> u64) {
+    for b in blocks {
+        for i in 0u64 .. list.len(b.sizes) {
+            let (at, size) = b.sizes[i]
+            let worker = draw(mut r, t.workers)
+            if i > 0 {
+                note(mut t, at, worker, at, 16, [2, b.id, size, 0, 0, epoch(at)])
+                continue
+            }
+            let kind = if b.heap {
+                1u64
+            } else {
+                2u64
+            }
+            let words: List[u64] = [0u64, b.id, size, kind, bits_of(b.weight), epoch(at)]
+            let payload = block_snapshot(b)
+            list.push(
+                mut t.records,
+                SynRec(ts: at, worker, part: at, kind: 16, words, payload: take payload),
+            )
+        }
+        if let Some(end) = b.freed {
+            let worker = draw(mut r, t.workers)
+            note(mut t, end, worker, end, 16, [1, b.id, 0, 0, 0, epoch(end)])
+        }
+    }
+}
+
+// Replays and runtimes stop at the allocator's own frames, so a site starts at the innermost
+// Hirsel function when the stack has one.
+fn site_text(stack: List[u64], trimmed: bool) -> String {
+    let mut kept = list.len(stack)
+    if trimmed {
+        for i in 0u64 .. list.len(stack) {
+            if stack[i] >= 2 && stack[i] % 2 == 0 {
+                kept = i + 1
+            }
+        }
+    }
+    stack_text(list.slice(stack, 0, kept))
+}
+
+fn kind_name(heap: bool, direct: bool) -> String {
+    if direct {
+        if heap {
+            clone("heap")
+        } else {
+            clone("arena")
+        }
+    } else if heap {
+        clone("task_heap")
+    } else {
+        clone("region")
+    }
+}
+
+fn traffic_truth(mut m: Map[String, u64], blocks: List[SynBlock], direct: bool) {
+    for b in blocks {
+        let key = "\(kind_name(b.heap, direct)) \(site_text(b.stack, !direct))"
+        let size = b.sizes[0].1
+        add_to(mut m, "allocations \(key)", 1)
+        add_to(mut m, "bytes \(key)", size)
+        add_to(mut m, "estimated allocations \(key)", 1000 * b.weight)
+        add_to(mut m, "estimated bytes \(key)", 1000 * b.weight * size)
+        if let Some(end) = b.freed {
+            add_to(mut m, "frees \(key)", 1)
+            add_to(mut m, "lifetime \(key)", end - b.start)
+        }
+    }
+}
+
+fn live_truth(
+    mut m: Map[String, u64],
+    blocks: List[SynBlock],
+    label: String,
+    at: u64,
+    direct: bool,
+) {
+    for b in blocks {
+        if let Some(size) = size_at(b, at) {
+            let site = site_text(b.stack, !direct)
+            add_to(mut m, "\(label) \(at) total", b.weight * size)
+            add_to(mut m, "\(label) \(at) bytes \(site)", b.weight * size)
+            add_to(mut m, "\(label) \(at) blocks \(site)", b.weight)
+        }
+    }
+}
+
+fn reported_site(p: hprof_format.Hprof, id: u64) -> String {
+    let mut names: List[String] = []
+    let mut next = Some(id)
+    while let Some(at) = next {
+        let site = option.unwrap(hprof_format.find_callsite(p, at))
+        let frame = option.unwrap(hprof_format.find_frame(p, site.frame_id))
+        match frame.function_id {
+            Some(f) => {
+                let function = option.unwrap(hprof_format.find_function(p, f))
+                list.push(mut names, clone(function.name))
+            },
+            None => list.push(mut names, "unknown"),
+        }
+        next = site.parent_id
+    }
+    let mut s = clone("")
+    for i in 0u64 .. list.len(names) {
+        if i > 0 {
+            string.push(mut s, ";")
+        }
+        string.push(mut s, names[list.len(names) - 1 - i])
+    }
+    s
+}
+
+fn nearest(x: f64) -> u64 {
+    result.unwrap(float.to_int(float.round(x * 1000.0)))
+}
+
+fn memory_reported(p: hprof_format.Hprof) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    let q = result.unwrap(prof_query.query_peak_mem(p, 100000))
+    let mut last: f64 = 1.0e300
+    for row in q.allocations.rows {
+        assert(float.le(row.estimated_bytes, last))
+        last = row.estimated_bytes
+        let key = "\(row.allocation_kind) \(reported_site(p, row.callsite_id))"
+        add_to(mut m, "allocations \(key)", row.observed_count)
+        add_to(mut m, "bytes \(key)", row.observed_bytes)
+        add_to(mut m, "estimated allocations \(key)", nearest(row.estimated_count))
+        add_to(mut m, "estimated bytes \(key)", nearest(row.estimated_bytes))
+        if row.freed_count > 0 {
+            add_to(mut m, "frees \(key)", row.freed_count)
+            add_to(mut m, "lifetime \(key)", row.lifetime_ns)
+        }
+    }
+    let mut at: Map[u64, u64] = map.new()
+    for row in q.peaks.rows {
+        map.insert(mut at, row.id, row.ts_ns)
+        add_to(mut m, "\(row.metric) \(row.ts_ns) total", row.total_bytes)
+        if let Some(n) = row.resident_bytes {
+            add_to(mut m, "\(row.metric) \(row.ts_ns) resident", n)
+        }
+    }
+    for row in q.rss.rows {
+        add_to(mut m, "rss \(row.reading) \(row.ts_ns)", row.rss_bytes)
+    }
+    for row in q.scope_peaks.rows {
+        let scope = option.unwrap(row.scope_id)
+        add_to(mut m, "scope \(scope) \(row.metric) \(row.ts_ns)", row.total_bytes)
+    }
+    for row in q.peak_callsites.rows {
+        let label = "\(row.metric) \(option.unwrap(option.copied(map.get(at, row.snapshot_id))))"
+        let site = reported_site(p, row.callsite_id)
+        add_to(mut m, "\(label) bytes \(site)", row.live_bytes)
+        add_to(mut m, "\(label) blocks \(site)", row.live_count)
+        if let Some(n) = row.resident_bytes {
+            add_to(mut m, "\(label) resident \(site)", n)
+        }
+    }
+    lines_of(m)
+}
+
+fn check_memory(tasks: Tasks, t: Syn, shape: Shape, want: List[String]) waits {
+    let label = "seed \(t.seed) \(shape.form) segments \(shape.segments) grouped \(shape.grouped)"
+    match captured(tasks, t, shape) {
+        Ok(p) => {
+            assert_same_lines(label, want, memory_reported(p))
+            assert_same_lines(label, cpu_truth(t), cpu_reported(p, t.events))
+        },
+        Error(why) => fail("\(label): refused with \(why)"),
+    }
+}
+
+// A process's own reading of its resident pages: `which` is 0 for the highest and 1 for the
+// last, and each live block's part is known unless its reading was dropped.
+fn note_resident(
+    mut r: Rng,
+    mut t: Syn,
+    mut m: Map[String, u64],
+    blocks: List[SynBlock],
+    which: u64,
+    at: u64,
+    dropped: Option[u64],
+) {
+    let rss = 100000 + draw(mut r, 100000)
+    note(mut t, at, draw(mut r, t.workers), at, 22, [which, rss])
+    let label = if which == 0 {
+        "peak"
+    } else {
+        "last"
+    }
+    add_to(mut m, "rss \(label) \(at)", rss)
+    add_to(mut m, "retained_bytes \(at) total", 0)
+    live_truth(mut m, blocks, "retained_bytes", at, false)
+    let mut unknown: List[String] = []
+    let mut parts: List[(String, u64)] = []
+    for b in blocks {
+        let Some(size) = size_at(b, at) else {
+            continue
+        }
+        let site = site_text(b.stack, true)
+        if dropped == Some(b.id) {
+            list.push(mut unknown, take site)
+            continue
+        }
+        let n = draw(mut r, size + 1)
+        let when = tick(mut t, at)
+        note(mut t, when, draw(mut r, t.workers), when, 23, [which, b.id, n])
+        list.push(mut parts, (take site, n * b.weight))
+    }
+    if list.is_empty(unknown) {
+        add_to(mut m, "retained_bytes \(at) resident", 0)
+    }
+    for (site, n) in parts {
+        if list.is_empty(unknown) {
+            add_to(mut m, "retained_bytes \(at) resident", n)
+        }
+        if !std.list.contains(unknown, site) {
+            add_to(mut m, "retained_bytes \(at) resident \(site)", n)
+        }
+    }
+}
+
+// The allocator's own stream, one event after another, with the callers of an allocation just
+// before it.
+fn direct_trace(blocks: List[SynBlock], end: u64) -> Bytes {
+    let mut events: List[(u64, u64)] = []
+    for i in 0u64 .. list.len(blocks) {
+        list.push(mut events, (blocks[i].start, i))
+        if let Some(at) = blocks[i].freed {
+            list.push(mut events, (at, i))
+        }
+    }
+    std.list.sort_ordered(mut events)
+    let mut out: Bytes = []
+    put_le(mut out, 5, 8)
+    for (at, i) in events {
+        let b = view blocks[i]
+        if at != b.start {
+            put_all(mut out, 8, [at, b.address, 1, 256, 0])
+            continue
+        }
+        let mut pcs: List[u64] = []
+        for k in 0u64 .. list.len(b.stack) {
+            let f = b.stack[list.len(b.stack) - 1 - k]
+            list.push(mut pcs, SYN_TEXT + f * SYN_FN + 1 + b.leaf * k)
+        }
+        let mut k = 1u64
+        while k < list.len(pcs) {
+            let further = if k + 1 < list.len(pcs) {
+                pcs[k + 1]
+            } else {
+                0u64
+            }
+            put_all(mut out, 8, [at, b.address, pcs[k], 257, further])
+            k += 2
+        }
+        let class = if b.heap {
+            255u64
+        } else {
+            b.id % 200
+        }
+        put_all(mut out, 8, [at, b.address, b.sizes[0].1, class, pcs[0]])
+    }
+    put_all(mut out, 8, [SYN_START, end, SYN_PID])
+    out
+}
+
+fn direct_profile(tasks: Tasks, take trace: Bytes, rate: String) -> hprof_format.Hprof waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 9437184)
+    let server = task.spawn(tasks, bytes 37748736, Disk(port: take port, clock: c), serve_disk)
+    write_all(d, [("app", syn_elf(0, SYN_IN_MAIN)), ("heap", take trace)])
+    let words: List[
+        String,
+    ] = ["heap=heap", "app", "exec", "app", "--mem", "--out", "o", "--set", clone(rate)]
+    let raw = result.unwrap(main.mach_command(d, words))
+    let _ = take d
+    result.unwrap(task.join(take server))
+    result.unwrap(hprof_format.decode(raw))
+}
+
+fn direct_reported(p: hprof_format.Hprof) -> List[String] {
+    let mut out = memory_reported(p)
+    for key in [
+        "live_bytes",
+        "mem_allocated_bytes",
+        "mem_freed_bytes",
+        "mem_frees",
+        "mem_live_count",
+        "peak_live_bytes",
+    ] {
+        list.push(mut out, "\(key) \(option.unwrap(result.unwrap(hprof_format.meta_u64(p, key))))")
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn direct_truth(blocks: List[SynBlock], end: u64) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    traffic_truth(mut m, blocks, true)
+    let (at, peak) = peak_of(blocks)
+    live_truth(mut m, blocks, "retained_bytes", at, true)
+    add_to(mut m, "retained_bytes \(end) total", 0)
+    live_truth(mut m, blocks, "retained_bytes", end, true)
+    add_to(mut m, "peak_live_bytes", peak)
+    for key in ["live_bytes", "mem_freed_bytes", "mem_frees", "mem_live_count"] {
+        add_to(mut m, key, 0)
+    }
+    for b in blocks {
+        add_to(mut m, "mem_allocated_bytes", b.sizes[0].1)
+        if option.is_some(b.freed) {
+            add_to(mut m, "mem_frees", 1)
+            add_to(mut m, "mem_freed_bytes", b.sizes[0].1)
+        } else {
+            add_to(mut m, "mem_live_count", 1)
+            add_to(mut m, "live_bytes", b.sizes[0].1)
+        }
+    }
+    lines_of(m)
+}
+
+// --- Laws ---
+
+fn worked_block(id: u64, address: u64, stack: List[u64], start: u64, size: u64) -> SynBlock {
+    SynBlock(
+        id: id,
+        address: address,
+        heap: false,
+        weight: 1,
+        stack: clone(stack),
+        leaf: 0,
+        start: SYN_START + start,
+        sizes: [(SYN_START + start, size)],
+        freed: None,
+    )
+}
+
+// 1000 and 500 bytes, then 300 at the first one's address and 700: 1500 bytes are live at 200
+// and again at 500.
+fn worked_blocks() -> List[SynBlock] {
+    let mut blocks: List[
+        SynBlock,
+    ] = [
+        worked_block(1, 64, [0, 2, 5], 100, 1000),
+        worked_block(2, 128, [0, 4], 200, 500),
+        worked_block(3, 64, [0, 2, 3], 400, 300),
+        worked_block(4, 192, [0, 4], 500, 700),
+    ]
+    blocks[0].freed = Some(SYN_START + 300)
+    blocks[1].freed = Some(SYN_START + 600)
+    blocks
+}
+
+fn worked_trace() -> Syn {
+    let mut t = empty_syn(0, 2, ["cpu-clock"])
+    list.push(
+        mut t.samples,
+        SynSample(
+            ts: SYN_START + 50,
+            worker: 0,
+            event: 0,
+            period: 1,
+            stack: [1, 3],
+            leaf: 0,
+            copied: 64,
+            chained: false,
+            task: None,
+        ),
+    )
+    t.end = SYN_START + 900
+    t
+}
+
+@test
+fn memory_figures_of_a_worked_trace(tasks: Tasks) waits {
+    let two = "enter_task;\(syn_name(2))"
+    let four = "enter_task;\(syn_name(4))"
+    let shape = Shape(form: "run", segments: 1, grouped: false, padding: 0)
+    let traffic: List[
+        String,
+    ] = [
+        "allocations region \(two) 2", "allocations region \(four) 2", "bytes region \(two) 1300", "bytes region \(four) 1200", "estimated allocations region \(two) 2000", "estimated allocations region \(four) 2000", "estimated bytes region \(two) 1300000", "estimated bytes region \(four) 1200000", "frees region \(two) 1", "frees region \(four) 1", "lifetime region \(two) 200", "lifetime region \(four) 400",
+    ]
+    // The replay grows its third block to 2000 bytes at 650.
+    let mut blocks = worked_blocks()
+    list.push(mut blocks[2].sizes, (SYN_START + 650, 2000))
+    let mut t = worked_trace()
+    t.memory = "exact"
+    let mut r = Rng(state: 0)
+    let peaks: List[
+        SynPeak,
+    ] = [
+        SynPeak(metric: 1, scope: 0, at: SYN_START + 650, size: 2700),
+        SynPeak(metric: 1, scope: 0, at: SYN_START + 500, size: 1500),
+        SynPeak(metric: 0, scope: 0, at: SYN_START + 250, size: 7777),
+        SynPeak(metric: 0, scope: 9, at: SYN_START + 260, size: 555),
+    ]
+    note_replay(mut r, mut t, blocks, peaks)
+    let mut want = clone(traffic)
+    for line in [
+        "charged_bytes 1000250 blocks unknown 0",
+        "charged_bytes 1000250 bytes unknown 7777",
+        "charged_bytes 1000250 total 7777", "retained_bytes 1000500 blocks \(two) 1", "retained_bytes 1000500 blocks \(four) 2", "retained_bytes 1000500 bytes \(two) 300", "retained_bytes 1000500 bytes \(four) 1200",
+        "retained_bytes 1000500 total 1500", "retained_bytes 1000650 blocks \(two) 1", "retained_bytes 1000650 blocks \(four) 1", "retained_bytes 1000650 bytes \(two) 2000", "retained_bytes 1000650 bytes \(four) 700",
+        "retained_bytes 1000650 total 2700",
+        "scope 9 charged_bytes 1000260 555",
+    ] {
+        list.push(mut want, clone(line))
+    }
+    std.list.sort_ordered(mut want)
+    let p = result.unwrap(captured(tasks, t, shape))
+    assert_same_lines("replay", want, memory_reported(p))
+    assert(hprof_format.meta_get(p, "mem_callsites_exact") == Some("1"))
+
+    // The same blocks as a program saw them itself, the 500 bytes standing for four such.
+    let mut blocks = worked_blocks()
+    blocks[1].weight = 4
+    let mut t = worked_trace()
+    t.memory = "sampled"
+    t.live = true
+    note_blocks(
+        mut r,
+        mut t,
+        blocks,
+        scoped fn(at: u64) -> u64 {
+            at
+        },
+    )
+    let readings: List[
+        (u64, u16, List[u64]),
+    ] = [
+        (250u64, 22u16, [0u64, 9000]),
+        (251u64, 23u16, [0u64, 1, 600]),
+        (252u64, 23u16, [0u64, 2, 100]),
+        (700u64, 22u16, [1u64, 8000]),
+        (701u64, 23u16, [1u64, 3, 300]),
+    ]
+    for (at, kind, words) in readings {
+        note(mut t, SYN_START + at, 1, at, kind, clone(words))
+    }
+    let mut want: List[
+        String,
+    ] = [
+        "allocations region \(two) 2", "allocations region \(four) 2", "bytes region \(two) 1300", "bytes region \(four) 1200", "estimated allocations region \(two) 2000", "estimated allocations region \(four) 5000", "estimated bytes region \(two) 1300000", "estimated bytes region \(four) 2700000", "frees region \(two) 1", "frees region \(four) 1", "lifetime region \(two) 200", "lifetime region \(four) 400", "retained_bytes 1000250 blocks \(two) 1", "retained_bytes 1000250 blocks \(four) 4", "retained_bytes 1000250 bytes \(two) 1000", "retained_bytes 1000250 bytes \(four) 2000",
+        "retained_bytes 1000250 resident 1000", "retained_bytes 1000250 resident \(two) 600", "retained_bytes 1000250 resident \(four) 400",
+        "retained_bytes 1000250 total 3000", "retained_bytes 1000700 blocks \(two) 1", "retained_bytes 1000700 blocks \(four) 1", "retained_bytes 1000700 bytes \(two) 300", "retained_bytes 1000700 bytes \(four) 700", "retained_bytes 1000700 resident \(two) 300",
+        "retained_bytes 1000700 total 1000",
+        "rss last 1000700 8000",
+        "rss peak 1000250 9000",
+    ]
+    std.list.sort_ordered(mut want)
+    assert_same_lines("live", want, memory_reported(result.unwrap(captured(tasks, t, shape))))
+
+    let whole_stacks = [
+        ("enter_task;\(syn_name(2));lib_5", 1000u64, 1u64),
+        ("enter_task;\(syn_name(2));lib_3", 300u64, 0u64),
+    ]
+    let mut want: List[
+        String,
+    ] = [
+        "allocations arena \(four) 2", "bytes arena \(four) 1200", "estimated allocations arena \(four) 2000", "estimated bytes arena \(four) 1200000", "frees arena \(four) 1", "lifetime arena \(four) 400", "lifetime arena \(whole_stacks[0].0) 200",
+        "live_bytes 1000",
+        "mem_allocated_bytes 2500",
+        "mem_freed_bytes 1500",
+        "mem_frees 2",
+        "mem_live_count 2",
+        "peak_live_bytes 1500", "retained_bytes 1000200 blocks \(whole_stacks[0].0) 1", "retained_bytes 1000200 blocks \(four) 1", "retained_bytes 1000200 bytes \(whole_stacks[0].0) 1000", "retained_bytes 1000200 bytes \(four) 500",
+        "retained_bytes 1000200 total 1500", "retained_bytes 1000900 blocks \(whole_stacks[1].0) 1", "retained_bytes 1000900 blocks \(four) 1", "retained_bytes 1000900 bytes \(whole_stacks[1].0) 300", "retained_bytes 1000900 bytes \(four) 700",
+        "retained_bytes 1000900 total 1000",
+    ]
+    for (site, size, frees) in whole_stacks {
+        list.push(mut want, "allocations arena \(site) 1")
+        list.push(mut want, "bytes arena \(site) \(size)")
+        list.push(mut want, "estimated allocations arena \(site) 1000")
+        list.push(mut want, "estimated bytes arena \(site) \(size)000")
+        if frees > 0 {
+            list.push(mut want, "frees arena \(site) \(frees)")
+        }
+    }
+    std.list.sort_ordered(mut want)
+    let trace = direct_trace(worked_blocks(), SYN_START + 900)
+    let p = direct_profile(tasks, take trace, "host.prof.mem_rate=1")
+    assert_same_lines("direct", want, direct_reported(p))
+}
+
+@test
+fn replayed_and_live_memory_matches_generated_traces(tasks: Tasks) waits {
+    for seed in 1u64 .. 31 {
+        for live in [false, true] {
+            let mut t = random_syn(2000 + seed, 6, ["cpu-clock"])
+            let mut r = Rng(state: seed)
+            let weights = if live {
+                4u64
+            } else {
+                1u64
+            }
+            let blocks = random_blocks(mut r, mut t, 10 + 3 * seed, !live, weights)
+            let mut m: Map[String, u64] = map.new()
+            traffic_truth(mut m, blocks, false)
+            t.live = live
+            if live {
+                t.memory = "sampled"
+                note_blocks(
+                    mut r,
+                    mut t,
+                    blocks,
+                    scoped fn(at: u64) -> u64 {
+                        at
+                    },
+                )
+                let middle = blocks[draw(mut r, list.len(blocks))].start
+                let first = tick(mut t, middle + 1)
+                let last = tick(mut t, t.end)
+                let dropped = if seed % 3 == 0 {
+                    Some(blocks[draw(mut r, list.len(blocks))].id)
+                } else {
+                    None
+                }
+                note_resident(mut r, mut t, mut m, blocks, 0, first, dropped)
+                note_resident(mut r, mut t, mut m, blocks, 1, last, None)
+            } else {
+                t.memory = "exact"
+                let (at, size) = peak_of(blocks)
+                let limit = SynPeak(metric: 0, scope: 1 + seed, at, size: size + 5)
+                let mut peaks: List[SynPeak] = [SynPeak(metric: 1, scope: 0, at, size), limit]
+                live_truth(mut m, blocks, "retained_bytes", at, false)
+                add_to(mut m, "scope \(1 + seed) charged_bytes \(at)", size + 5)
+                let end = t.end
+                let mut left = 0u64
+                for b in blocks {
+                    left += option.unwrap_or(size_at(b, end), 0)
+                }
+                add_to(mut m, "retained_bytes \(end) total", 0)
+                live_truth(mut m, blocks, "retained_bytes", end, false)
+                list.push(mut peaks, SynPeak(metric: 1, scope: 0, at: end, size: left))
+                note_replay(mut r, mut t, blocks, peaks)
+            }
+            let want = lines_of(m)
+            for (form, segments, grouped) in [("run", 1u64, false), ("runtime", 3u64, true)] {
+                check_memory(
+                    tasks,
+                    t,
+                    Shape(form: clone(form), segments, grouped, padding: 0),
+                    want,
+                )
+            }
+        }
+    }
+}
+
+fn direct_blocks(seed: u64, ops: u64) -> (Syn, List[SynBlock]) {
+    let mut t = empty_syn(seed, 1, ["cpu-clock"])
+    let mut r = Rng(state: 3000 + seed)
+    let blocks = random_blocks(mut r, mut t, ops, false, 1)
+    (take t, take blocks)
+}
+
+// Whether the first 163840 bytes read from the stream end between a call chain and the
+// allocation it belongs to, with the peak still to come.
+fn read_ends_in_a_chain(blocks: List[SynBlock], end: u64) -> bool {
+    let trace = direct_trace(blocks, end)
+    let cut: u64 = 8 + 4096 * 40
+    if object.word_at(trace, cut - 16, U64Le) != Some(257) {
+        return false
+    }
+    peak_of(blocks).0 > option.unwrap(object.word_at(trace, cut, U64Le))
+}
+
+@test
+fn an_allocators_stream_matches_generated_traces_at_every_rate(tasks: Tasks) waits {
+    for (
+        seed,
+        ops,
+    ) in [
+        (1u64, 1u64),
+        (2u64, 12u64),
+        (3u64, 40u64),
+        (4u64, 90u64),
+        (5u64, 200u64),
+        (6u64, 400u64),
+        (0u64, 3000u64),
+    ] {
+        let mut seed = seed
+        let (mut t, mut blocks) = direct_blocks(seed, ops)
+        while ops == 3000 && !read_ends_in_a_chain(blocks, t.end) {
+            seed += 7
+            let (next, others) = direct_blocks(seed, ops)
+            t = take next
+            blocks = take others
+        }
+        let end = t.end + 100
+        let want = direct_truth(blocks, end)
+        let exact = direct_profile(tasks, direct_trace(blocks, end), "host.prof.mem_rate=1")
+        assert_same_lines("seed \(seed)", want, direct_reported(exact))
+        // Sampling thins the allocation rows only.
+        let kept = scoped fn(lines: List[String]) -> List[String] {
+            let mut out: List[String] = []
+            for line in lines {
+                if string.starts_with(line, "retained_bytes") || string.starts_with(line, "mem_") {
+                    list.push(mut out, clone(line))
+                }
+            }
+            out
+        }
+        let sampled = direct_profile(tasks, direct_trace(blocks, end), "host.prof.mem_rate=4096")
+        let got = kept(direct_reported(sampled))
+        assert_same_lines("seed \(seed) sampled", kept(want), got)
+    }
+}
