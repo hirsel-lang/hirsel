@@ -65,13 +65,13 @@ resource type ActiveTest {
     hosts: List[Proc],
 }
 
-// A test always starts in <workspace>/<private root>/<case>, including
-// sweeps and replays. Only declared inputs refer back to the workspace.
+// A test always starts in <run>/<round>/<case>, including sweeps and replays. Only declared
+// inputs name <run>/in, which leads to the invoking directory.
 fn test_input_path(path: String) -> String {
     if string.starts_with(path, "/") {
         clone(path)
     } else {
-        "../../\(path)"
+        "../../in/\(path)"
     }
 }
 
@@ -86,7 +86,7 @@ fn member_path(directory: String, path: String) -> String {
 // the same file from the invoking directory.
 fn refused_source(take err: Bytes) -> Bytes {
     match string.from_utf8(take err) {
-        Ok(take text) => match string.split_once(text, "file:../../") {
+        Ok(take text) => match string.split_once(text, "file:../../in/") {
             Some((before, after)) => string.into_bytes("\(before)file:\(after)"),
             None => string.into_bytes(take text),
         },
@@ -105,6 +105,289 @@ fn test_root(parent: Dir) -> Result[String, ExecError] waits {
     }
 }
 
+// The launcher starts a test only in a directory so named.
+const RUN_PREFIX: String = ".hirsel-test-"
+
+// A new directory for the tests of one run, and the lock that says it is in use. Its name is
+// random, and its path reaches neither the test image nor a report.
+resource type TestRun {
+    area: Dir,
+    name: String,
+    lock: HostFile,
+}
+
+// Beneath the user cache root, or beneath the workspace for a user without one.
+fn open_run(mut p: Prepared) -> Result[TestRun, ExecError] waits {
+    let kept = match cache_root_dir() {
+        Ok(root) => std.dir.create_dir_all(root, "tests"),
+        Error(e) => Error(e),
+    }
+    let area = match kept {
+        Ok(d) => d,
+        Error(_) => std.dir.create_dir_all(p.workspace, "target/hirsel-tests") ?=> dir_fault,
+    }
+    let back = workspace_path(p.workspace)?
+    clear_dead_runs(area)
+    let gate = self_host.acquire_lock(area, "lock", true) ?=> |_| Other(5)
+    let made = make_run(area, back, mut p)
+    self_host.release_lock(take gate)
+    made
+}
+
+// `absolute_dir` resolves only a directory closed to others, which the invoking one need not be.
+fn workspace_path(d: Dir) -> Result[String, ExecError] waits {
+    if let Ok((_, device, inode)) = readonly_dir(".") {
+        if let Ok((held, slot)) = dir_identity(d, ".") {
+            if held == device && slot == inode {
+                if let Ok(Some(take cwd)) = generation_platform.working_directory() {
+                    return Ok(take cwd)
+                }
+            }
+        }
+    }
+    Ok(absolute_dir(d, ".") ?=> |_| Other(5))
+}
+
+// The relative path from the directory `from` to `to`. Both are absolute and pass through no link.
+fn way_between(from: String, to: String) -> String {
+    let mut way = ""
+    for b in string.as_bytes(from) {
+        if b == b'/' {
+            string.push(mut way, "../")
+        }
+    }
+    match string.strip_prefix(to, "/") {
+        Some(rest) => string.push(mut way, rest)
+        None => string.push(mut way, to)
+    }
+    way
+}
+
+fn make_run(area: Dir, back: String, mut p: Prepared) -> Result[TestRun, ExecError] waits {
+    let mut name = string.with_capacity(string.byte_len(RUN_PREFIX) + host.TEMP_NAME_SPARE_BYTES)
+    string.push(mut name, RUN_PREFIX)
+    let dir = host.mkdtemp(area, mut name) ?=> dir_fault
+    let mut lock = host.open(dir, "lock", ReadWrite) ?=> dir_fault
+    if !(host.try_lock(mut lock) ?=> dir_fault) {
+        return Error(Other(5))
+    }
+    let here = absolute_dir(area, name) ?=> |_| Other(5)
+    let mut out: Bytes = []
+    // Operation 3 makes a link, only in a private directory and only to a relative path.
+    if release_file(mut out, dir, b"in", 3, string.as_bytes(way_between(here, back)), 0) != 1 {
+        return Error(start_fault_at(dir))
+    }
+    p.tests = dir
+    match TestRun(area, name: take name, lock: take lock) {
+        Ok(take run) => Ok(take run),
+        Error(_) => Error(Other(12)),
+    }
+}
+
+// The lock goes last, so a removal that was cut short is still known as a dead run.
+fn remove_run(area: Dir, name: String) -> Result[(), IoError] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(area, mut entries, Some(clone(name))) ?=> |_| Other(5)
+    for entry in entries {
+        if entry.name != "lock" {
+            let path = "\(name)/\(entry.name)"
+            match entry.kind {
+                Directory => std.dir.remove_all(area, path)?,
+                _ => std.file.remove(area, path)?,
+            }
+        }
+    }
+    std.dir.remove_all(area, name)
+}
+
+// Removes the run directories whose runner died: those of a runner's name, whose lock is there
+// and nobody holds. A run directory is made and locked under the same `lock` as this looks.
+fn clear_dead_runs(area: Dir) waits {
+    let Ok(take gate) = self_host.acquire_lock(area, "lock", true) else {
+        return
+    }
+    let mut entries: List[std.dir.Entry] = []
+    let mut dead: List[(String, HostFile)] = []
+    if result.is_ok(std.dir.list(area, mut entries, None)) {
+        for entry in entries {
+            match entry.kind {
+                Directory => {},
+                _ => continue,
+            }
+            if !string.starts_with(entry.name, RUN_PREFIX) {
+                continue
+            }
+            let Ok(take file) = host.open(area, "\(entry.name)/lock", Read) else {
+                continue
+            }
+            let mut lock = take file
+            if let Ok(true) = host.try_lock(mut lock) {
+                list.push(mut dead, (clone(entry.name), take lock))
+            }
+        }
+    }
+    self_host.release_lock(take gate)
+    let Ok((device, _)) = dir_identity(area, ".") else {
+        return
+    }
+    for (name, _) in dead {
+        if !mounted_beneath(area, name) && one_device(area, name, device) {
+            let _ = remove_run(area, name)
+        }
+    }
+}
+
+// Whether the mount table names a path beneath `name`. A bind mount can be on the device of the
+// directory that holds it, so its device does not show it. A system without the table has none.
+fn mounted_beneath(area: Dir, name: String) -> bool waits {
+    let Ok((process, _, _)) = readonly_dir("/proc/self") else {
+        return false
+    }
+    let mut table = string.new()
+    let Ok(path) = absolute_dir(area, name) else {
+        return true
+    }
+    if result.is_err(std.file.read_string_bounded(process, mut table, "mountinfo", 4194304)) {
+        return true
+    }
+    let mut row: Bytes = [b' ']
+    for b in string.as_bytes(path) {
+        // The table writes these four bytes in octal.
+        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\\' {
+            list.push(mut row, b'\\')
+            list.push(mut row, b'0' + (b >> 6u8))
+            list.push(mut row, b'0' + ((b >> 3u8) & 7u8))
+            list.push(mut row, b'0' + (b & 7u8))
+        } else {
+            list.push(mut row, b)
+        }
+    }
+    list.push(mut row, b'/')
+    let Ok(row) = string.from_utf8(take row) else {
+        return true
+    }
+    string.contains(table, row)
+}
+
+// Whether every directory beneath `name` is on `device`. One that cannot be listed, or whose
+// name is not UTF-8, is not.
+fn one_device(area: Dir, name: String, device: u64) -> bool waits {
+    let mut pending: List[String] = [clone(name)]
+    while let Some(take at) = list.pop(mut pending) {
+        match dir_identity(area, at) {
+            Ok((found, _)) if found == device => {},
+            _ => return false,
+        }
+        let Ok(take listing) = host.entries(area, Some(clone(at))) else {
+            return false
+        }
+        let mut rows = take listing
+        let mut buf: Bytes = list.with_capacity(4096)
+        loop {
+            let Ok(count) = host.next_entries(mut rows, mut buf) else {
+                return false
+            }
+            if count == 0 {
+                break
+            }
+            // Each row is a kind, the name's length and the name.
+            let mut row = 0u64
+            for _ in 0u64 .. count {
+                let size: u16 = list.word_le(buf, row + 1)
+                let end = row + 3 + int.widen(size)
+                if buf[row] == 1 {
+                    let Ok(
+                        take below,
+                    ) = string.from_utf8(clone(list.slice(buf, row + 3, end))) else {
+                        return false
+                    }
+                    list.push(mut pending, "\(at)/\(below)")
+                }
+                row = end
+            }
+            list.clear(mut buf)
+        }
+    }
+    true
+}
+
+// Beyond every OS error, so that the message can name what is full.
+pub const TESTS_FULL: u32 = 4124
+
+fn full(e: IoError) -> bool {
+    match e {
+        NoSpace | Other(28) | Other(122) => true,
+        _ => false,
+    }
+}
+
+fn dir_fault(take e: IoError) -> ExecError {
+    if full(e) {
+        Other(TESTS_FULL)
+    } else {
+        Other(5)
+    }
+}
+
+// The fault of a directory that could not be made. `private_dir` does not say why.
+fn start_fault(p: Prepared) -> ExecError waits {
+    start_fault_at(p.tests)
+}
+
+fn start_fault_at(tests: Dir) -> ExecError waits {
+    if tests_full(tests) {
+        Other(TESTS_FULL)
+    } else {
+        Other(5)
+    }
+}
+
+// Whether the file system of the test directories has less than 1 MiB left. A test that failed
+// for lack of space often leaves some: the write that did not fit gives its part back.
+fn tests_full(tests: Dir) -> bool waits {
+    let data: Bytes = list.filled(1048576, 1u8)
+    let wrote = std.file.write(tests, "space", data)
+    let _ = std.file.remove(tests, "space")
+    match wrote {
+        Ok(()) => false,
+        Error(e) => full(e),
+    }
+}
+
+// The tests of a run share one file system, so a test that fails while it is full may have
+// done nothing wrong. Looks before the directory of the test is removed.
+fn space_failure(
+    p: Prepared,
+    mut row: evaluator.test_report.TestResult,
+    mut progress: Progress,
+) waits {
+    if row.timed_out || evaluator.test_report.succeeded(row) {
+        return
+    }
+    let now = sample_time()
+    if tests_full(p.tests) {
+        progress.full_ns = now
+    }
+    if progress.full_ns == 0 || progress.full_ns + row.elapsed_ns < now {
+        return
+    }
+    if let Some(kind) = replace(mut row.cause, Some("space_full")) {
+        list.insert(
+            mut row.causes,
+            0,
+            evaluator.test_report.Cause(
+                kind: clone(kind),
+                site: option.unwrap_or(clone(row.site), ""),
+                detail: clone(row.detail),
+            ),
+        )
+    }
+    row.detail = Some(SPACE_FULL)
+}
+
+pub const SPACE_FULL: String =
+    "the file system of the tests' private directories is full or nearly full; free space on it or set HIRSEL_CACHE_DIR to a directory on another one"
+
 const TEST_REPORT: String = ".hirsel-test-control/report"
 
 fn spawn_test(
@@ -122,16 +405,16 @@ fn spawn_test(
     let start_ns = sample_time()
     phase(mut progress, "worker_process", start_ns, None, Some(id))?
     let (take proc, take out, take err) = if seeded && list.len(p.images) > 1 {
-        issue_test(p.images[1], p.twin.0, p.twin.1, p.workspace, args)?
+        issue_test(p.images[1], p.twin.0, p.twin.1, p.tests, args)?
     } else if !list.is_empty(p.rights) {
-        issue_test_rights(p.images[0], p.workspace, args, p.rights, [p.device, p.inode])?
+        issue_test_rights(p.images[0], p.tests, args, p.rights, [p.device, p.inode])?
     } else if list.is_empty(p.fixtures) {
-        issue_test(p.images[0], p.device, p.inode, p.workspace, args)?
+        issue_test(p.images[0], p.device, p.inode, p.tests, args)?
     } else {
         let fx = view p.fixtures[0]
         issue_test_fixture(
             p.images[0],
-            p.workspace,
+            p.tests,
             args,
             fx.fd,
             [p.device, p.inode, fx.device, fx.inode],
@@ -513,8 +796,8 @@ fn replay_test(
     limit: u64,
 ) -> Result[evaluator.test_report.TestResult, ExecError] waits {
     let mut elapsed = 0u64
-    let (path, child_path) = if let Some(path) = view opts.tape {
-        (clone(path), test_input_path(path))
+    let (dir, path, child_path) = if let Some(path) = view opts.tape {
+        (p.workspace, clone(path), test_input_path(path))
     } else {
         let live = timed_test(
             p,
@@ -535,9 +818,9 @@ fn replay_test(
             return Ok(take failed)
         }
         elapsed = live.elapsed_ns
-        ("\(cwd)/run.tape", "run.tape")
+        (p.tests, "\(cwd)/run.tape", "run.tape")
     }
-    let Ok(tape) = self_host.product_input(p.workspace, path, 67108864) else {
+    let Ok(tape) = self_host.product_input(dir, path, 67108864) else {
         return Ok(replay_rejected(name, "cannot read tape"))
     }
     let header = match format36.replay_header(tape) {
@@ -671,7 +954,7 @@ fn dispatch_suite(
             return Ok(Some([evaluator.test_report.not_run(names[0], None)]))
         }
         let cwd = "\(root)/0"
-        private_dir(p.workspace, cwd) ?=> |_| Other(5)
+        private_dir(p.tests, cwd) ?=> |_| start_fault(p)
         event(mut progress, first, "started")?
         let row = replay_test(p, cwd, opts, names[0], option.unwrap_or(limit_ns, int.U64_MAX))?
         event(mut progress, first, "executed")?
@@ -711,7 +994,7 @@ fn dispatch_suite(
                 }
             }
             let cwd = "\(root)/\(idx)"
-            private_dir(p.workspace, cwd) ?=> |_| Other(5)
+            private_dir(p.tests, cwd) ?=> |_| start_fault(p)
             let base = if list.is_empty(env) {
                 test_argv(p, names, idx, seed_lines(seed))?
             } else {
@@ -725,11 +1008,11 @@ fn dispatch_suite(
                     let _ = list.set(mut slots, idx, Some(refused_row(names[idx], why)))
                     continue
                 }
-                private_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+                private_dir(p.tests, "\(cwd)/.hirsel-test-control") ?=> |_| start_fault(p)
                 controls = test_controls.reactor_env(kind, TEST_REPORT)
             } else if let Some(plan) = view opts.controls.sim {
                 // The settings were checked before the first launch, so only the path is new.
-                private_dir(p.workspace, "\(cwd)/.hirsel-test-control") ?=> |_| Other(5)
+                private_dir(p.tests, "\(cwd)/.hirsel-test-control") ?=> |_| start_fault(p)
                 controls = test_controls.sim_launch(plan, seed, TEST_REPORT) ?=> |_| Denied
             }
             let argv = test_control_args(base, controls)?
@@ -919,10 +1202,11 @@ pub fn run_tests(
     jobs: Option[u64],
     timeout_secs: Option[u64],
 ) -> Result[Outcome, ExecError] waits {
+    let mut p = take p
     if let Member(_, _, streams) = p.invocation {
         return Ok(Program(execute(p, streams)?))
     }
-    let Tests(names, _, _) = view p.invocation else {
+    let Tests(names, _, _) = clone(p.invocation) else {
         return Error(Other(4))
     }
     if let Some(take why) = replay_refusal(p) {
@@ -931,7 +1215,7 @@ pub fn run_tests(
     let never = scoped fn() -> bool waits {
         false
     }
-    match run_suite_inner(p, names, mut progress, jobs, timeout_secs, false, never)? {
+    match run_suite_inner(mut p, names, mut progress, jobs, timeout_secs, false, never)? {
         Some(take rows) => Ok(Suite(take rows)),
         None => Error(Other(4)),
     }
@@ -945,16 +1229,17 @@ pub fn run_tests_watching(
     timeout_secs: Option[u64],
     cancel: scoped fn() -> bool waits,
 ) -> Result[Option[Outcome], ExecError] waits {
+    let mut p = take p
     if let Member(_, _, streams) = p.invocation {
         return Ok(Some(Program(execute(p, streams)?)))
     }
-    let Tests(names, _, _) = view p.invocation else {
+    let Tests(names, _, _) = clone(p.invocation) else {
         return Error(Other(4))
     }
     if let Some(take why) = replay_refusal(p) {
         return Ok(Some(Suite(replay_rows(p, why))))
     }
-    match run_suite_inner(p, names, mut progress, jobs, timeout_secs, true, cancel)? {
+    match run_suite_inner(mut p, names, mut progress, jobs, timeout_secs, true, cancel)? {
         Some(take rows) => Ok(Some(Suite(take rows))),
         None => Ok(None),
     }
@@ -1216,7 +1501,28 @@ fn check_cases_parallel(plan: CasePlan, jobs: Option[u64]) -> Option[List[List[S
     Some(take results)
 }
 
+// Runs a suite whose tests get their directories in one new run directory, and removes it.
 fn run_suite_inner(
+    mut p: Prepared,
+    names: List[String],
+    mut progress: Progress,
+    jobs: Option[u64],
+    timeout_secs: Option[u64],
+    watching: bool,
+    cancel: scoped fn() -> bool waits,
+) -> Result[Option[List[evaluator.test_report.TestResult]], ExecError] waits {
+    if list.is_empty(p.images) {
+        return suite_rounds(p, names, mut progress, jobs, timeout_secs, watching, cancel)
+    }
+    let run = open_run(mut p)?
+    let ran = suite_rounds(p, names, mut progress, jobs, timeout_secs, watching, cancel)
+    let removed = remove_run(run.area, run.name)
+    let rows = ran?
+    removed ?=> |_| Other(5)
+    Ok(take rows)
+}
+
+fn suite_rounds(
     p: Prepared,
     names: List[String],
     mut progress: Progress,
@@ -1345,7 +1651,7 @@ fn run_suite_inner(
         } else {
             // The outer directory also owns unfinished tests. On cancellation
             // or an error dispatch drops and reaps all children before cleanup.
-            let root = test_root(p.workspace)?
+            let root = test_root(p.tests)?
             let mut round_opts = clone(opts)
             if round_sim && option.is_none(round_opts.controls.sim) {
                 round_opts.controls.sim = Some(test_controls.default_sim())
@@ -1364,7 +1670,7 @@ fn run_suite_inner(
                 [],
             )
             let ended = native.clock_ns()
-            std.dir.remove_all(p.workspace, root) ?=> |_| Other(5)
+            std.dir.remove_all(p.tests, root) ?=> |_| Other(5)
             progress.observed.cleanup_ns += native.clock_ns() - ended
             result?
         }

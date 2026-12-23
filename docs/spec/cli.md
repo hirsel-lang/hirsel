@@ -1912,9 +1912,10 @@ transfer `limits`. `store` holds the compiler store's path, files, bytes and cap
 export for CI. A configuration or signing key it cannot read exits 1.
 
 The user cache root (`HIRSEL_CACHE_DIR`, else `$XDG_CACHE_HOME/hirsel`, else
-`$HOME/.cache/hirsel`) keeps three directories: the compiler store with its
-package images (`store`), fetched packages and each registry's verified state (`packages`), and guest
-archives assembled from package sources (`guest-archives`). The self-hosted
+`$HOME/.cache/hirsel`) keeps four directories: the compiler store with its
+package images (`store`), fetched packages and each registry's verified state (`packages`), guest
+archives assembled from package sources (`guest-archives`), and the private directories
+of running tests (`tests`). The self-hosted
 toolchain also keeps sealed build packs in `native-build-cache`, with
 `native-build-cache.key` and `native-build-cache.lock` beside it. Self-host
 staging and the native `check`, `build` and `test` share it across every
@@ -2076,7 +2077,7 @@ It also carries the directories the selected tests read, when both of these hold
 - the manifest declares each one as `ReadOnlyDir("PATH")`, for the tests or in the
   selected test's run;
 - the command approves it, with `--grant Fs` for every declared directory or
-  `--grant ReadOnlyDir=PATH` for one of them.
+  `--grant ReadOnlyDir=PATH` for one of them. `--grant Dir=.` approves only `Dir(".")`.
 
 `PATH` is relative to the invoking directory, as it is locally. That directory and
 the package must be in one Git checkout. The client sends every file beneath `PATH`
@@ -2085,9 +2086,13 @@ answer it. The worker checks the paths again and opens the directories read-only
 Without approval, `hirsel test` neither sends a directory nor offloads a run that
 approves one.
 
+`--grant Fs` also approves `Dir(".")`, the
+[private directory of each test](capabilities.md#the-private-directory-of-a-test). It is empty,
+so the client sends nothing for it, and the worker makes one for each test as a local run does.
+
 The command is refused before anything is sent when:
 
-- a selected directory is writable, or is an `InstalledDir`, a directory view or a
+- a selected directory is writable and is not `Dir(".")`, or is an `InstalledDir`, a directory view or a
   path that the launcher resolves;
 - `--grant ReadOnlyDir=PATH` names a directory that the selected tests do not declare;
 - `PATH` is absolute, or has a `.`, `..`, `.git` or `@store` component;

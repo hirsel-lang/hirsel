@@ -107,7 +107,7 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
 }
 ```
 
-Put `Dir(".")` in the `tests` `grants` list of `hirsel.hdata`, then run `hirsel test --all --grant Fs`. Each test starts in an empty temporary folder so file writes stay isolated.
+Put `Dir(".")` in the `tests` `grants` list of `hirsel.hdata`, then run `hirsel test --all --grant Fs`. Each test gets a new, empty directory of its own, and `hirsel` removes it when the test ends. Tests cannot see each other's files. `hirsel test --remote` does the same.
 
 ### Release a lock on every exit
 

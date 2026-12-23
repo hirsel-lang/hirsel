@@ -64,7 +64,7 @@ fn reads_utf8(files: Dir, out: Stdout) -> Result[(), ()] waits {
 }
 ```
 
-In `hirsel.hdata`, update the `tests` block. Each test starts in an empty temporary directory, so putting `Dir(".")` in `grants` gives your test access to that scratch directory.
+In `hirsel.hdata`, update the `tests` block. Each test gets a new, empty directory, which `hirsel` removes when the test ends. Putting `Dir(".")` in `grants` lets your tests use it. It does not hold the package's own files; declare a `ReadOnlyDir` for those.
 
 ```hdata
 tests: Some(Tests(sources: [], root_limit: Some(67108864), grants: [Stdout, Dir(".")], runs: [])),

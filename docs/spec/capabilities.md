@@ -188,6 +188,29 @@ ignores `SIGPIPE`, so the write returns rather than ending the run. A recording 
 this rule replays its recorded `Other(32)`. A socket's or child pipe's `EPIPE` is not an
 `IoError`: those halves report `Reset` ([net](net.md), [exec](exec.md)).
 
+#### The private directory of a test
+
+`.` means each test's private directory in `hirsel test`, but the working directory in `hirsel run`.
+
+In a `tests` list, `Dir(".")` grants a new, empty directory that belongs to one test. It never
+holds the package or the files of the directory `hirsel` was started from, and no other test can
+reach it. `--grant Fs` approves it with every other declared directory; `--grant Dir=.` approves it
+alone. `hirsel test --remote` gives a test the same directory.
+
+A manifest must write it `Dir(".")`. Any other path that leads back to `.`, such as `./` or `x/..`,
+is refused in a `tests` list. `--grant Dir=.` has no other spelling either.
+
+The directories of one run are under `tests` in the
+[user cache root](cli.md#portable-compilation-cache), or under `target/hirsel-tests` in the working directory
+when there is none. They may be on another file system than the package. `hirsel` removes each one
+when its test ends, however it ends. A run that cannot remove its directories fails. If `hirsel`
+itself is killed, a later `hirsel test` removes what it left. It follows no link, and leaves alone
+a directory that another file system is mounted in.
+
+The tests of a run share the space of that file system. While it has less than 1 MiB left, a test
+that fails is reported as `incomplete` with the cause `space_full`, since another test may have
+filled it.
+
 #### Host phases of a driver
 
 A driver release with a host protocol has no `main` to grant. Its typed inventory
