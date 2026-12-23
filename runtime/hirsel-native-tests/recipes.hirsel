@@ -1,5 +1,5 @@
 fn recipe_probe(h: Host) -> String waits {
-    let probe = "\(h.work)/probe"
+    let probe = "\(h.work)/inputs"
     result.unwrap(std.dir.create_dir(h.root, probe))
     put(h, "\(probe)/hirsel.hdata", load(h, "\(KERNEL)/tests/programs/hirsel.hdata"))
     run(h, [clone(h.cli), "lock", clone(probe), "--offline"])
@@ -48,8 +48,8 @@ fn recipe_bodies(h: Host, store: String) -> List[String] waits {
 
 fn recipe_inputs(h: Host) waits {
     let probe = recipe_probe(h)
-    let store = "\(h.work)/code"
-    let other = "\(h.work)/other"
+    let store = "\(h.work)/inputs-code"
+    let other = "\(h.work)/inputs-other"
     recipe_edit(h, probe, 31)
     let first = emit_probe(h, probe, store, 8001, "")
     let mut union = recipe_bodies(h, store)
@@ -171,4 +171,228 @@ fn recipe_overrides(h: Host, root: String) waits {
         assert(load(h, "\(w)/stdout") == b"")
         assert(text(h, "\(w)/stderr") == "hirsel: \(why)\n")
     }
+}
+
+fn made_folders(h: Host, dir: String) waits {
+    for part in ["", "/app", "/values"] {
+        result.unwrap(std.dir.create_dir(h.root, "\(dir)\(part)"))
+    }
+}
+
+// Write one made program into `dir` and lock it.
+fn made_program(h: Host, dir: String, plan: generated.Plan) -> generated.Made waits {
+    let made = generated.generated(plan)
+    for (name, data) in made.files {
+        put(h, "\(dir)/\(name)", string.as_bytes(data))
+    }
+    run(h, [clone(h.cli), "lock", clone(dir), "--offline"])
+    take made
+}
+
+fn made_recipe(h: Host, dir: String, store: String) -> String waits {
+    let printed = capture(
+        h,
+        [
+            clone(h.cli),
+            "build", "\(dir)/app",
+            "--emit",
+            "recipe",
+            "--code-store",
+            clone(store),
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Stdout",
+        ],
+    )
+    clone(string.trim(printed))
+}
+
+fn made_from_recipe(h: Host, root: String, store: String, exe: String) waits {
+    run(
+        h,
+        [
+            clone(h.cli),
+            "build",
+            "--recipe",
+            clone(root),
+            "--code-store",
+            clone(store),
+            "-o",
+            clone(exe),
+        ],
+    )
+}
+
+// The first case whose line differs from what the model expects, if any does.
+fn first_difference(got: String, want: String, from: u64) -> Option[u64] {
+    if got == want {
+        return None
+    }
+    let had = lines(got)
+    let wanted = lines(want)
+    for i in 0u64 .. list.len(wanted) {
+        if i >= list.len(had) || had[i] != wanted[i] {
+            return Some(from + i)
+        }
+    }
+    Some(from + list.len(wanted) - 1)
+}
+
+fn made_output(h: Host, exe: String) -> (u64, String) waits {
+    let path = "\(h.work)/made.out"
+    let status = invoke(h, "", [(1, ">\(path)")], "", "", [clone(exe)])
+    (status, text(h, path))
+}
+
+// Check a program against the model. On a difference, print the seed and the shortest form of
+// the first case that still differs, so the line alone is enough to make it again.
+fn made_matches(
+    h: Host,
+    how: String,
+    exe: String,
+    plan: generated.Plan,
+    made: generated.Made,
+    recipe: bool,
+) waits {
+    let (status, got) = made_output(h, exe)
+    let Some(n) = first_difference(got, made.expected, plan.from) else {
+        if status == made.status {
+            return
+        }
+        note(h, "\(how) seed \(plan.seed) exited \(status), expected \(made.status)")
+        fail("generated program")
+    }
+    note(h, "\(how) seed \(plan.seed) case \(n) differs, exit \(status)")
+    for steps in 0u64 .. plan.steps + 1 {
+        let one = generated.Plan(
+            seed: plan.seed,
+            from: n,
+            to: n + 1,
+            steps: steps,
+            edit: plan.edit && n + 1 == plan.to,
+        )
+        let dir = "\(h.work)/one\(steps)"
+        made_folders(h, dir)
+        let small = made_program(h, dir, one)
+        if recipe {
+            let root = made_recipe(h, dir, "\(dir)/code")
+            made_from_recipe(h, root, "\(dir)/code", "\(dir)/exe")
+        } else {
+            made_native(h, dir, "\(dir)/exe")
+        }
+        let (code, shown) = made_output(h, "\(dir)/exe")
+        if shown != small.expected || code != small.status {
+            note(
+                h, "with \(steps) steps, exit \(code)\n got \(shown)want \(small.expected)\(small.source)",
+            )
+            break
+        }
+    }
+    fail("generated program")
+}
+
+fn made_native(h: Host, dir: String, exe: String) waits {
+    run(
+        h,
+        [
+            clone(h.cli),
+            "build", "\(dir)/app",
+            "--grant",
+            "Tasks",
+            "--grant",
+            "Stdout",
+            "-o",
+            clone(exe),
+        ],
+    )
+}
+
+// Every file of a code store with its bytes.
+fn stored(h: Host, store: String) -> List[(String, Bytes)] waits {
+    let mut all: List[(String, Bytes)] = []
+    for part in ["bodies", "recipes"] {
+        let mut files: List[std.dir.Entry] = []
+        result.unwrap(std.dir.list(h.root, mut files, Some("\(store)/\(part)")))
+        for file in files {
+            let name = "\(part)/\(file.name)"
+            let data = load(h, "\(store)/\(name)")
+            list.push(mut all, (take name, take data))
+        }
+    }
+    list.sort_ordered(mut all)
+    take all
+}
+
+// Generated programs print what the model expects, built natively and from a recipe. An
+// unchanged build, and an edit undone, give the clean build's recipe and objects.
+fn generated_recipes(h: Host) waits {
+    let mut ran: List[String] = []
+    for seed in [1u64, 2u64] {
+        let plan = generated.Plan(seed: seed, from: 0, to: 60, steps: 3, edit: false)
+        let dir = "\(h.work)/made\(seed)"
+        made_folders(h, dir)
+        let made = made_program(h, dir, plan)
+        append_args(mut ran, made.ran)
+        let root = made_recipe(h, dir, "\(dir)/clean")
+        made_from_recipe(h, root, "\(dir)/clean", "\(dir)/recipe")
+        made_matches(h, "recipe", "\(dir)/recipe", plan, made, true)
+        made_native(h, dir, "\(dir)/native")
+        made_matches(h, "native", "\(dir)/native", plan, made, false)
+        note(h, "recipe-generated seed \(seed): 60 cases")
+        if seed != 1 {
+            continue
+        }
+        let clean = stored(h, "\(dir)/clean")
+        assert(made_recipe(h, dir, "\(dir)/again") == root)
+        assert(stored(h, "\(dir)/again") == clean)
+        let changed = generated.Plan(seed: seed, from: 0, to: 60, steps: 3, edit: true)
+        let edited = made_program(h, dir, changed)
+        assert(edited.expected != made.expected)
+        let other = made_recipe(h, dir, "\(dir)/edited")
+        assert(other != root)
+        made_from_recipe(h, other, "\(dir)/edited", "\(dir)/recipe")
+        made_matches(h, "edited recipe", "\(dir)/recipe", changed, edited, true)
+        let _ = made_program(h, dir, plan)
+        assert(made_recipe(h, dir, "\(dir)/undone") == root)
+        assert(stored(h, "\(dir)/undone") == clean)
+    }
+    list.sort_ordered(mut ran)
+    let mut missing = string.new()
+    for route in generated.ROUTES {
+        let n = chosen(ran, "\(route) ")
+        note(h, "recipe-generated \(route): \(n)")
+        if n == 0 {
+            string.push(mut missing, " \(route);")
+        }
+    }
+    for kind in generated.KINDS {
+        let n = chosen(ran, "made \(kind)")
+        note(h, "recipe-generated values of kind \(kind): \(n)")
+        if n == 0 {
+            string.push(mut missing, " \(kind);")
+        }
+    }
+    for length in generated.LENGTHS {
+        if !list.contains(ran, "length \(length)") {
+            string.push(mut missing, " length \(length);")
+        }
+    }
+    for shape in generated.LEFT_OUT {
+        note(h, "recipe-generated leaves out \(shape)")
+    }
+    if missing != "" {
+        fail("no generated case covers:\(missing)")
+    }
+}
+
+// How many of the choices begin with `name`.
+fn chosen(ran: List[String], name: String) -> u64 {
+    let mut n = 0u64
+    for one in ran {
+        if string.starts_with(one, name) {
+            n += 1
+        }
+    }
+    n
 }
