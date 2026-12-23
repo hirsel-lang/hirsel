@@ -152,7 +152,7 @@ shard() {
   mkdir "$TMPDIR"
   printf '%s\n' 'host_v1.Network(udp: Some(UdpSettings(backend: Some(Epoll))))' > "$HIRSEL_NETWORK_SETTINGS"
   export TMPDIR HIRSEL_NETWORK_SETTINGS
-  local compiler="$built/kit/hirsel" runtime="$built/kit/toolchain/shell"
+  local compiler="$built/kit/hirsel"
   vopr_tool "$compiler"
   export HIRSEL_CONFIG_EXPORTER="$built/config-export/hirsel-config-export"
   local crash_runtime="$built/w2-shell"
@@ -223,9 +223,9 @@ shard() {
     step "$phase" -- "$compiler" test core/programs/store --all --package-store core/vendor \
       --filter /test_ace_exhaustive_ --grant Tasks --rerun --json \
       >"$run/ace.json" || status=$?
-    step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
+    step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" \
       "$scratch/second-witness" "$run/second-witness.jsonl" || status=$?
-    step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" "$runtime" \
+    step "$phase" -- python3 core/tools/vopr_second_witness.py "$compiler" \
       "$scratch/runner-events-witness" "$run/runner-events-witness.jsonl" --runner-events || status=$?
   fi
 

@@ -54,10 +54,10 @@ def replay(compiler, package, inputs, tape, work, *, diagnose=False):
             "stderr": completed.stderr}
 
 
-def check(compiler, runtime, work):
+def check(compiler, work):
     package, flags = prepare(compiler, work)
     tape = work / "call.tape"
-    inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
+    inputs = [*flags, "--set", "build.root_limit=1073741824"]
     recorded = subprocess.run([
         compiler, "run", package, *inputs, "--record", tape,
         "--grant", "Clock", "--grant", "Random", "--grant", "Stdout",
@@ -76,10 +76,10 @@ def check(compiler, runtime, work):
     return result
 
 
-def runner_events(compiler, runtime, work):
+def runner_events(compiler, work):
     package, flags = prepare(compiler, work, events=True)
     candidate = work / package / "runner-event-publication-law.hirsel"
-    inputs = [*flags, "--runtime", runtime, "--set", "build.root_limit=1073741824"]
+    inputs = [*flags, "--set", "build.root_limit=1073741824"]
     original = candidate.read_text()
     command = [compiler, "run", package, *inputs, "--grant", "Stdout",
                "--grant", "Stderr", "--grant", "Tasks"]
@@ -142,14 +142,13 @@ def runner_events(compiler, runtime, work):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
-    parser.add_argument("runtime", type=Path)
     parser.add_argument("work", type=Path)
     parser.add_argument("receipt", type=Path)
     parser.add_argument("--runner-events", action="store_true")
     args = parser.parse_args()
     try:
         law = runner_events if args.runner_events else check
-        result = law(args.compiler.resolve(), args.runtime.resolve(), args.work.resolve())
+        result = law(args.compiler.resolve(), args.work.resolve())
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         result = {"status": "failed", "reason": str(error)}
         print(f"second witness: {error}", file=sys.stderr)
