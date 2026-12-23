@@ -716,7 +716,8 @@ for every projection that the chosen binding could name. Storing through the bin
 must respect the original anchors of each possible destination.
 
 `let p = e` with an owning `e` is a whole destructure; with a view, its bindings
-are views, and `take` under a view is refused. A tuple scrutinee whose items are `view`s of
+are views, and `take` under a view is refused, as it is on a part whose type is declared
+`View[T]` in an owned value. A tuple scrutinee whose items are `view`s of
 places, or call results beside at least one such view, is a tuple of views: every part binds a
 view, a call result's part included, and the call result is held until its scope ends and then
 dropped, so `take` of any of its parts is refused. An arm that reads through a holder (OWN-8)
