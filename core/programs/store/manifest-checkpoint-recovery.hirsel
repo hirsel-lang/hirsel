@@ -51,6 +51,18 @@ pkg fn open_checkpoint_reader(
     open_checkpoint_reader_mode(d, id, root, next_stamp, false)
 }
 
+pkg fn checked_index(record: PageManifest) -> page_layout.CheckpointRoot {
+    if let Some(index) = record.checkpoint {
+        return index
+    }
+    // MANIFEST encodes an absent index as a zero extent. Only a capture
+    // that has already proved every edge may read such a tree by pointer.
+    page_layout.CheckpointRoot(
+        pack: 0,
+        node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32]),
+    )
+}
+
 fn open_checkpoint_reader_mode(
     d: Dir,
     id: store.StoreId,
@@ -59,6 +71,34 @@ fn open_checkpoint_reader_mode(
     allow_bulk: bool,
 ) -> Result[CheckpointReader, store.Error] waits {
     let path = paged_pack_path(root.pack)?
+    if root.pack == 0 {
+        return Ok(CheckpointReader(
+            d,
+            id,
+            root,
+            file: None,
+            path: take path,
+            size: 0,
+            tables: CheckpointTables(frames: root.node, packs: root.node),
+            next_stamp,
+            cached: None,
+            shared: None,
+            index_raw: None,
+            index_raw_new: false,
+            index_reads: 0,
+            allow_bulk,
+            pack_bulk_after: if allow_bulk {
+                CHECKPOINT_PACK_BULK_AFTER
+            } else {
+                0u64
+            },
+            nodes: map.new(),
+            dirty_nodes: list.new(),
+            dirty_packs: list.new(),
+            pack_nodes: map.new(),
+            packs: map.new(),
+        ))
+    }
     let mut file = match host.open(d, path, Read) {
         Ok(take opened) => take opened,
         Error(NotFound) => return Error(format.disk_fault(path, 0, Absent)),
@@ -987,6 +1027,23 @@ fn recovery_frame(
     if place.stamp == 0 || place.stamp >= source.next_stamp {
         return Error(format.disk_fault(path, place.offset, Malformed))
     }
+    if source.root.pack == 0 {
+        let expected = CheckpointFrame(place, class, digest: [0; 32])
+        let mut file = checkpoint_frame_file(source.d, expected, place, class)?
+        let header = disk_read_header(
+            path,
+            read_disk_bytes(mut file, path, 0, 72)?,
+            3,
+            Some(place.pack),
+            Some(source.id),
+        )?
+        if header.class != class {
+            return Error(format.disk_fault(path, 0, Header))
+        }
+        let raw = read_disk_bytes(mut file, path, place.offset, 16 + int.widen(place.wire))?
+        disk_io(host.close(take file))?
+        return Ok(take raw)
+    }
     let frames = source.tables.frames
     let Some(frame) = reader_find_frame(mut source, frames, place.stamp)? else {
         return Error(format.disk_fault(path, place.offset, Dangling(place.stamp)))
@@ -1003,6 +1060,10 @@ fn recovery_page_image(
     let path = paged_pack_path(place.pack)?
     if place.stamp == 0 || place.stamp >= source.next_stamp {
         return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    if source.root.pack == 0 {
+        let raw = recovery_frame(mut source, place, 0)?
+        return decode_memory_page(path, source.id, ptr, take raw, domain)
     }
     let frames = source.tables.frames
     let Some(indexed) = reader_find_frame(mut source, frames, place.stamp)? else {
@@ -1341,6 +1402,33 @@ pkg fn recover_indexed_with_reader(
             checkpoint_cache: take checkpoint_cache,
         ),
     ))
+}
+
+pkg fn checked_holder_graph(
+    d: Dir,
+    id: store.StoreId,
+    record: PageManifest,
+    lists: ListedPages,
+) -> Result[PageGraph, store.Error] waits {
+    let inventory = RecoveryInventory(
+        packs: view lists.packs,
+        next_stamp: record.next_stamp,
+        allow_tiered: true,
+    )
+    for queued in lists.deferred {
+        validate_deferred_target(inventory, queued.target)?
+    }
+    let mut source = open_checkpoint_reader(d, id, checked_index(record), record.next_stamp)?
+    let mut graph = clone(lists.live_graph)
+    let mut tiered = false
+    for tip in record.branches {
+        recovery_roots(mut source, Some(inventory), tip.roots, false, mut tiered, mut graph)?
+    }
+    for held in record.pins {
+        recovery_roots(mut source, Some(inventory), held.roots, false, mut tiered, mut graph)?
+    }
+    close_checkpoint_reader(take source)?
+    Ok(take graph)
 }
 
 pkg fn recover_indexed_holders_from_packs(

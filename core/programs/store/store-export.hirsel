@@ -580,22 +580,11 @@ fn open_selected_copy(
     open_copy_at(d, c, take stamp, deploy, fund)
 }
 
-fn open_copy_at(
+fn deployment_checkpoint(
     d: Dir,
-    c: Clock,
-    take stamp: ExportStamp,
-    deploy: bool,
-    fund: scoped fn(StoreId, StoreLimits, u64) -> Result[OpenPlan, Error],
-) -> Result[Preparation, DeployError] waits {
-    let (id, take page_record) = transfer.deploy_result(read_page_manifest_file(d))?
-    if id.hi != stamp.store_hi
-        || id.lo != stamp.store_lo
-        || (deploy && page_record.fence < 1)
-        || page_record.first_live > stamp.terminal
-        || page_record.next_table > stamp.next_table {
-        return Error(ExportMismatch)
-    }
-    let options = transfer.deploy_result(fund(id, page_record.limits, page_record.streams_max))?
+    id: StoreId,
+    take page_record: manifest.PageManifest,
+) -> Result[(pager.JournalReplay, bool), DeployError] waits {
     let validated = transfer
         .deploy_result(validate_export_manifest(d, id, take page_record, true, true))?
     let manifest.ValidatedPageManifest(
@@ -624,12 +613,6 @@ fn open_copy_at(
                 empty_collection,
             )?
             let tiered = pages.holders_tiered(holders)
-            if tiered && !tiered_open_funded(options) {
-                return Error(Missing("cache_bytes"))
-            }
-            if tiered {
-                directory_pager_floor_funded(options)?
-            }
             if tiered {
                 let paging = manifest.manifest_tiered_inventory(
                     None,
@@ -647,7 +630,38 @@ fn open_copy_at(
             Ok((take state, tiered))
         },
     ))?
-    let mut replay = transfer.deploy_result(pager.journal_replay_manifest(take initial, selected))?
+    Ok((transfer.deploy_result(pager.journal_replay_manifest(take initial, selected))?, has_tiered))
+}
+
+fn open_copy_at(
+    d: Dir,
+    c: Clock,
+    take stamp: ExportStamp,
+    deploy: bool,
+    fund: scoped fn(StoreId, StoreLimits, u64) -> Result[OpenPlan, Error],
+) -> Result[Preparation, DeployError] waits {
+    let (id, take page_record) = transfer.deploy_result(read_page_manifest_file(d))?
+    if id.hi != stamp.store_hi
+        || id.lo != stamp.store_lo
+        || (deploy && page_record.fence < 1)
+        || page_record.first_live > stamp.terminal
+        || page_record.next_table > stamp.next_table {
+        return Error(ExportMismatch)
+    }
+    let options = transfer.deploy_result(fund(id, page_record.limits, page_record.streams_max))?
+    let selected = take page_record
+    let (take base, has_tiered) = if deploy {
+        deployment_checkpoint(d, id, clone(selected))?
+    } else {
+        transfer.deploy_result(checked_checkpoint(d, id, selected, None))?
+    }
+    if has_tiered {
+        if !tiered_open_funded(options) {
+            return Error(Store(Missing("cache_bytes")))
+        }
+        transfer.deploy_result(directory_pager_floor_funded(options))?
+    }
+    let mut replay = take base
     let (
         stamp_high,
         pack_high,
@@ -679,7 +693,20 @@ fn open_copy_at(
     if replayed.state.tips[0].head != stamp.head {
         return Error(ExportMismatch)
     }
-    let live_bytes = transfer.deploy_result(journal.journal_account(replayed))?
+    let live_bytes = if deploy {
+        transfer.deploy_result(journal.journal_account(replayed))?
+    } else if !options.price_restore_images {
+        transfer.deploy_result(checked_row_account(d, replayed))?
+    } else {
+        transfer.deploy_result(disk_allocation(
+            scoped fn() -> Result[u64, Error] {
+                Ok(manifest.resident_images(
+                    types.capacity(pages.state_roots(replayed.state))?,
+                    None,
+                ))
+            },
+        ))?
+    }
     let pager.JournalReplay(
         state: take state,
         next_node: ids,
@@ -693,7 +720,10 @@ fn open_copy_at(
     }
     transfer.deploy_result(catalog.over_ceiling(admitted, options.resident_limit))?
     let mut db = empty_db(c, id, options)
-    transfer.deploy_result(open_heads(mut db, take state, false))?
+    if !deploy {
+        db.checked_directory = Some(d)
+    }
+    transfer.deploy_result(open_heads(mut db, take state, !deploy))?
     db.accounting.resident = live_bytes
     db.accounting.tiered = tiered_account.total
     catalog.restore_fence(mut db.schema, selected.fence)
@@ -828,7 +858,7 @@ fn replay_export_with_rows(
                         observe(recovered_state.state.tips[0].roots.collections, main.data)
                     }
                 }
-                journal_apply(path, mut recovered_state, take captured)
+                apply_capture_event(d, path, mut recovered_state, take captured)
             },
         )?
         let file = format.take_journal_file(take source)

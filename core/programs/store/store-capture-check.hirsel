@@ -10,6 +10,7 @@ pub type CheckTotals: key + send {
 pub type CheckError: send = CheckStore(Error) | CheckBudget(Capacity) | CheckRepeats(Capacity)
 
 fn check_blob(
+    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
     mut walk: capture.CheckWalk,
     reference: page_layout.BlobRef,
     class: u8,
@@ -70,14 +71,18 @@ fn check_blob(
     )?
     if frame.stamp != Some(ptr.stamp)
         || frame.size != int.widen(ptr.wire)
+        || frame.logical != int.widen(ptr.len)
         || frame.checksum != ptr.checksum {
         return Error(format.disk_fault(path, ptr.offset, Checksum))
     }
-    let _ = capture.check_arrive(mut walk, path, ptr, location)?
+    if capture.check_arrive(mut walk, path, ptr, location)? && walk.locate {
+        visit(pack_class, page_layout.blob_frame(reference))?
+    }
     Ok(())
 }
 
 fn check_page(
+    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
     mut walk: capture.CheckWalk,
     ptr: page_layout.PagePtr,
     class: u8,
@@ -144,6 +149,9 @@ fn check_page(
     if !capture.check_arrive(mut walk, path, ptr, location)? {
         return Ok(())
     }
+    if walk.locate {
+        visit(class, page_layout.page_frame(ptr))?
+    }
     walk.visits.pages += 1
     let height = page_layout.level(image)
     let blob_class = if class == 3 {
@@ -158,35 +166,43 @@ fn check_page(
                     format.page_edge_order(path, ptr, child)?
                 }
                 if let Some(_) = page_layout.tiered_root_at(image, i) {
-                    check_page(mut walk, child, 3, Collection, None)?
+                    check_page(visit, mut walk, child, 3, Collection, None)?
                 } else if height == 0 {
-                    check_page(mut walk, child, class, Collection, None)?
+                    check_page(visit, mut walk, child, class, Collection, None)?
                 } else {
-                    check_page(mut walk, child, class, domain, Some(height - 1))?
+                    check_page(visit, mut walk, child, class, domain, Some(height - 1))?
                 }
             },
-            Some(BlobEdge(value)) => check_blob(mut walk, value, blob_class)?,
+            Some(BlobEdge(value)) => check_blob(visit, mut walk, value, blob_class)?,
             None => (),
         }
     }
     Ok(())
 }
 
-fn check_roots(mut walk: capture.CheckWalk, roots: pages.LocatedRoots) -> Result[(), Error] waits {
-    check_page(mut walk, roots.collections, 0, CollectionMap, None)?
+fn check_roots(
+    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    mut walk: capture.CheckWalk,
+    roots: pages.LocatedRoots,
+) -> Result[(), Error] waits {
+    check_page(visit, mut walk, roots.collections, 0, CollectionMap, None)?
     for root in [roots.streams, roots.catalog] {
-        check_page(mut walk, root, 0, Unprefixed, None)?
+        check_page(visit, mut walk, root, 0, Unprefixed, None)?
     }
     for root in roots.keyed {
-        check_page(mut walk, root, 0, Unprefixed, None)?
+        check_page(visit, mut walk, root, 0, Unprefixed, None)?
     }
     Ok(())
 }
 
-fn check_reachable(p: PreparedCapture, mut walk: capture.CheckWalk) -> Result[(), Error] waits {
+fn check_reachable(
+    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    p: PreparedCapture,
+    mut walk: capture.CheckWalk,
+) -> Result[(), Error] waits {
     let m = capture.prepared_manifest(p.state)
     for root in [m.pack_root, m.deferred_frees, m.lineage] {
-        check_page(mut walk, root, 2, Unprefixed, None)?
+        check_page(visit, mut walk, root, 2, Unprefixed, None)?
     }
     if m.deferred_frees.stamp != 0 {
         let mut packs = capture.capture_packs(
@@ -226,17 +242,17 @@ fn check_reachable(p: PreparedCapture, mut walk: capture.CheckWalk) -> Result[()
                     capture.prepared_manifest(p.state),
                 )?
                 match queued.target {
-                    TieredPage(ptr) => check_page(mut current, ptr, 3, Collection, None),
-                    TieredBlob(body) => check_blob(mut current, body, 4),
+                    TieredPage(ptr) => check_page(visit, mut current, ptr, 3, Collection, None),
+                    TieredBlob(body) => check_blob(visit, mut current, body, 4),
                 }
             },
         )?
     }
     for holder in m.branches {
-        check_roots(mut walk, holder.roots)?
+        check_roots(visit, mut walk, holder.roots)?
     }
     for kept in m.pins {
-        check_roots(mut walk, kept.roots)?
+        check_roots(visit, mut walk, kept.roots)?
     }
     Ok(())
 }
@@ -253,6 +269,10 @@ fn check_emit(
         },
         take other => Error(take other),
     }
+}
+
+fn ignore_frame(_class: u8, _frame: page_layout.LocatedFrame) -> Result[(), Error] {
+    Ok(())
 }
 
 fn check_mark(
@@ -312,7 +332,7 @@ fn check_mark(
         next_stamp: capture.prepared_manifest(p.state).next_stamp,
         zstd: manifest.zstd_slot(),
     )
-    match check_reachable(p, mut walk) {
+    match check_reachable(ignore_frame, p, mut walk) {
         Ok(()) => Ok(Some(take walk)),
         Error(take problem) => {
             check_emit(take problem, mut summary, fault)?
@@ -323,13 +343,17 @@ fn check_mark(
 
 // The initial scope refunds its scratch after marking. The repeat table is
 // reserved from the enclosing limit before a second scratch scope is taken.
-fn check_prepared(
-    mut p: PreparedCapture,
+fn check_prepared_pages(
+    visit: scoped[view] fn(u8, page_layout.LocatedFrame) -> Result[(), Error] waits,
+    p: PreparedCapture,
     target: Option[Dir],
     fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
-) -> Result[(CheckTotals, u64), CheckError] waits {
+) -> Result[CheckTotals, CheckError] waits {
     let mut summary = CheckTotals(scrubbed: 0, pages: 0, journal: 0, faults: 0, repeats: 0)
-    let marked = bound bytes capture.capture_check_need(p.state, p.purpose == Copy) {
+    let marked = bound bytes capture.check_scope(
+        p.state,
+        capture.capture_check_need(p.state, p.purpose == Copy),
+    ) {
         check_mark(p, target, mut summary, fault)
     }
         ?=> CheckBudget
@@ -344,13 +368,16 @@ fn check_prepared(
         summary.pages = walk.visits.pages
         summary.repeats = capture.capture_mul(16, walk.visits.repeats)
         let scratch = capture.capture_check_scratch(p.state)
-        let located = bound bytes capture.capture_add(scratch, summary.repeats) {
+        let located = bound bytes capture.check_scope(
+            p.state,
+            capture.capture_add(scratch, summary.repeats),
+        ) {
             walk.locations = capture.check_repeat_slots(walk.visits)
             for i in 0 .. list.len(walk.visits.visited) {
                 walk.visits.visited[i] = 0u8
             }
             walk.locate = true
-            check_reachable(p, mut walk)
+            check_reachable(visit, p, mut walk)
         }
             ?=> |cause| CheckRepeats(Capacity(
                 requested: summary.repeats,
@@ -361,7 +388,39 @@ fn check_prepared(
         }
     }
     let _ = take thorough
-    let journal = bound bytes capture.capture_check_scratch(p.state) {
+    Ok(take summary)
+}
+
+fn check_checkpoint_pages(
+    d: Dir,
+    id: StoreId,
+    record: manifest.PageManifest,
+) -> Result[(), Error] waits {
+    let prepared = PreparedCapture(
+        purpose: Check,
+        state: capture.prepare_checkpoint(d, id, record)?,
+    )
+    match check_prepared_pages(
+        ignore_frame,
+        prepared,
+        None,
+        scoped fn(found: Fault) -> Result[(), Error] {
+            Error(Corrupt(clone(found)))
+        },
+    ) {
+        Ok(_) => Ok(()),
+        Error(CheckStore(take problem)) => Error(take problem),
+        Error(CheckBudget(cause)) | Error(CheckRepeats(cause)) => Error(Full(Allocation(cause))),
+    }
+}
+
+fn check_prepared(
+    mut p: PreparedCapture,
+    target: Option[Dir],
+    fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
+) -> Result[(CheckTotals, u64), CheckError] waits {
+    let mut summary = check_prepared_pages(ignore_frame, p, target, fault)?
+    let journal = bound bytes capture.check_scope(p.state, capture.capture_check_scratch(p.state)) {
         check_journal(mut p, target, mut summary.journal)
     }
         ?=> CheckBudget
@@ -402,4 +461,126 @@ pub fn scrub_directory(d: Dir, c: Clock) -> Result[CheckTotals, Error] waits {
         Error(CheckStore(take problem)) => Error(take problem),
         Error(CheckBudget(cause)) | Error(CheckRepeats(cause)) => Error(Full(Allocation(cause))),
     }
+}
+
+fn checked_checkpoint(
+    d: Dir,
+    id: StoreId,
+    record: manifest.PageManifest,
+    directory: Option[(StoreId, Inline[u8, 32])],
+) -> Result[(pager.JournalReplay, bool), Error] waits {
+    let mut repaired: Map[u64, ()] = map.new()
+    let mut reader: Option[manifest.CheckpointReader] = None
+    let lists = directory_list_roots(
+        d,
+        id,
+        record,
+        record.checkpoint,
+        mut reader,
+        list.new(),
+        None,
+        mut repaired,
+    )?
+    pager.check_listed_tiered_present(d, lists.packs)?
+    check_checkpoint_pages(d, id, record)?
+    pager.check_cold_indexes(d, id, lists.packs, record.next_stamp)?
+    let mut graph = manifest.checked_holder_graph(d, id, record, lists)?
+    let empty = page_layout.empty(0, 0, Collection)
+    let nodes = manifest.attach_page_graph(mut graph, empty)?
+    let (take state, tiered) = disk_allocation(
+        scoped fn() -> Result[(pages.State, bool), Error] {
+            let mut holders = manifest.attach_manifest_holders(record, nodes, empty)?
+            let mut paging: Option[Arc[pages.TieredReadInventory]] = None
+            let branches = list.len(record.branches)
+            for i in 0 .. list.len(holders) {
+                let ptr = if i < branches {
+                    record.branches[i].roots.collections
+                } else {
+                    record.pins[i - branches].roots.collections
+                }
+                if ptr.stamp != 0 {
+                    holders[i]
+                        .collections
+                        .checkpoint = Some(arc
+                        .new(pages.DirectoryTree(
+                        store: id,
+                        index: manifest.checked_index(record),
+                        root: ptr,
+                        next_stamp: record.next_stamp,
+                        lease: None,
+                        cache: None,
+                    )))
+                }
+                if pages.tiered_collections(holders[i].collections.root) {
+                    if option.is_none(paging) {
+                        paging = Some(
+                            manifest.manifest_tiered_inventory(
+                                directory,
+                                lists.packs,
+                                record.generation,
+                                record.next_stamp,
+                            )?,
+                        )
+                    }
+                    holders[i].collections.paging = clone(paging)
+                }
+            }
+            Ok((types.capacity(manifest.manifest_state(record, holders))?, option.is_some(paging)))
+        },
+    )?
+    let mut replay = pager.journal_replay_manifest(take state, record)?
+    replay.immutable = true
+    Ok((take replay, tiered))
+}
+
+fn apply_capture_event(
+    d: Dir,
+    path: String,
+    mut replay: pager.JournalReplay,
+    take event: format.JournalEvent,
+) -> Result[(), Error] waits {
+    let Some(tree) = find_lazy_backing(replay.state) else {
+        return journal_apply(path, mut replay, take event)
+    }
+    let commit = match take event {
+        Commit(take value) => take value,
+        Fork(take encoded) => return journal_apply(path, mut replay, Fork(take encoded)),
+    }
+    let mut reader = manifest.open_checkpoint_reader_for(d, tree)?
+    let mut loaded: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])] = map.new()
+    let missed: core.Cell[Option[page_layout.PagePtr]] = cell.new(None)
+    let roots: core.Cell[Option[pages.Roots]] = cell.new(None)
+    let mut start = 0u64
+    loop forever {
+        let applied = lazy_apply_commit_once(
+            path,
+            mut replay,
+            loaded,
+            commit,
+            mut start,
+            roots,
+            missed,
+        )
+        if let Some(ptr) = cell.replace(missed, None) {
+            let _ = lazy_load_page_cached(mut reader, mut loaded, ptr)?
+            continue
+        }
+        let closed = manifest.close_checkpoint_reader(take reader)
+        applied?
+        return closed
+    }
+}
+
+fn checked_row_account(d: Dir, replay: pager.JournalReplay) -> Result[u64, Error] waits {
+    let Some(tree) = find_lazy_backing(replay.state) else {
+        return journal.journal_account(replay)
+    }
+    let mut reader = manifest.open_checkpoint_reader_for(d, tree)?
+    let mut loaded: Map[u64, (page_layout.PagePtr, Arc[page_layout.Page])] = map.new()
+    let mut blobs: Map[u64, Arc[Bytes]] = map.new()
+    let result = lazy_state_account(mut reader, mut loaded, mut blobs, replay.state)
+    let closed = manifest.close_checkpoint_reader(take reader)
+    let amount = result?
+    closed?
+    Ok(amount)
 }
