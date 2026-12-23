@@ -82,6 +82,10 @@ usual. The runner checks a passing run against its private tape on one
 worker, then removes the tape. A failed live run always fails the row.
 The report gives the replay verdict for each replayed test.
 
+A replay checks the grants that each selected test takes, not those of its package's
+other tests. A selected test with an unsupported grant is refused before its sources open
+or the test starts.
+
 Use `--replay --tape FILE` with one selected test and no grants to check
 an existing raw test tape. A different image is refused before entry with
 `ReleaseMismatch` (exit 2). A frame mismatch reports its first position
