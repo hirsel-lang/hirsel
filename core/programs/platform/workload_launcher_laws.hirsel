@@ -76,6 +76,7 @@ fn seen(actions: List[Action]) -> String {
             Tell(event) => match event {
                 AdmissionFailed(_, Invalid(why)) => clone(why),
                 AdmissionFailed(_, Unassembled(why)) => clone(why),
+                AdmissionFailed(_, CodeMissing(_, why)) => clone(why),
                 Need(..) => "need",
                 Launched(_, Started) => "launched",
                 Launched(_, Exited(_)) => "gone",
@@ -157,6 +158,7 @@ fn seen(actions: List[Action]) -> String {
             CloseAssembly(op) => "close-\(op)",
             Resolve(op, _) => "resolve-\(op)",
             Run(op, _) => "run-\(op)",
+            RunHelper(op, _) => "help-\(op)",
             SignalProcess(op, kill) => "signal-\(op)-\(kill)",
             Write(op, HostPlaceCall(..)) => "call-\(op)",
             Write(op, HostPlaceCancel(_)) => "uncall-\(op)",
@@ -1554,6 +1556,160 @@ fn a_sweep_keeps_what_children_and_unreleased_attempts_hold() -> Result[(), Stri
     expect(reported(mut l, AssemblyEvent(op, Collected(0))), "sweep-9.")?
     expect(assets_swept(mut l, Error("full")), "complain (collection failed: full) collect-failed")?
     expect(asked(mut l, Collect([], 60)), "collected-0")
+}
+
+fn bucket() -> Option[launcher.CodePrefix] {
+    Some(launcher.CodePrefix(
+        seat: launcher.Seat(
+            endpoint: "http://127.0.0.1:9",
+            aws_region: "r",
+            bucket: "b",
+            prefix: "p/code/",
+        ),
+        prior: [],
+    ))
+}
+
+fn helped(actions: List[Action]) -> Result[u64, String] {
+    let RunHelper(op, _) = actions[0] else {
+        return Error("no helper started: [\(seen(actions))]")
+    }
+    expect(actions, "help-\(op)")?
+    Ok(op)
+}
+
+fn helper_left(mut l: State, op: u64, status: launcher.Status) -> Result[List[Action], String] {
+    expect(reported(mut l, ProcessExited(op, status, None)), "drain-\(op)")?
+    Ok(reported(mut l, StreamClosed(op, true)))
+}
+
+fn code_part(a: launcher.Attempt, fill: u8, head: Option[launcher.CodeHead]) -> launcher.Event {
+    CodeListed(
+        a,
+        [launcher.CodeMember(want: BodyKey(digest(fill)), len: 3, prior: [])],
+        clone(head),
+    )
+}
+
+// Assembly record 5 of attempt `a`, with its upload running.
+fn uploading(mut l: State, worker: u64, a: launcher.Attempt) -> Result[u64, String] {
+    let key = helped(asked(mut l, Assemble(a, bucket())))?
+    expect(reported(mut l, ProcessStarted(key)), "")?
+    expect(helper_left(mut l, key, Code(0))?, "send-\(worker)")?
+    expect(reported(mut l, AssemblyEvent(worker, code_part(a, 1, None))), "")?
+    let head = launcher.CodeHead(recipe: digest(4), recipe_len: 9, prior: [])
+    expect(reported(mut l, AssemblyEvent(worker, code_part(a, 2, Some(take head)))), "")?
+    let actions = reported(mut l, AssemblyEvent(worker, assembled(a, 5)))
+    let op = helped(actions)?
+    let RunHelper(_, order) = actions[0] else {
+        return Error("no upload")
+    }
+    let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
+    let Ok(Publish(job)) = std.codec.decode(codec, order) else {
+        return Error("the helper got no job")
+    }
+    let BodyKey(last) = job.members[1].want else {
+        return Error("the last code object is not a body")
+    }
+    assert(list.len(job.members) == 2 && last == digest(2))
+    assert(job.head.recipe == digest(4) && job.seat.prefix == "p/code/" && job.deadline_ms == 100)
+    Ok(op)
+}
+
+// The roots a sweep would keep now.
+fn swept(mut l: State) -> Result[String, String] {
+    let op = option.unwrap(l.assembly)
+    let _ = asked(mut l, CollectBegin)
+    expect(reported(mut l, AssemblyEvent(op, Fenced)), "fenced")?
+    let actions = asked(mut l, Collect([], 60))
+    let _ = reported(mut l, AssemblyEvent(op, Collected(0)))
+    let _ = assets_swept(mut l, Ok(0))
+    match actions[0] {
+        SendAssembly(_, Collect(roots, _)) => Ok(fills(roots)),
+        _ => Error("no sweep reached the worker"),
+    }
+}
+
+@test
+fn a_bucket_deploy_answers_only_after_its_upload() -> Result[(), String] {
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let worker = first_publication(mut l, a)?
+    let op = uploading(mut l, worker, a)?
+    assert(swept(mut l)? == "5.")
+    expect(helper_left(mut l, op, Code(0))?, "event")?
+    assert(swept(mut l)? == "5.")
+    expect(asked(mut l, Release(a)), "send-\(worker)")?
+    assert(swept(mut l)? == "")
+
+    // The same attempt fails, and then succeeds without a new worker.
+    expect(asked(mut l, publishing(group(), a)), "send-\(worker)")?
+    let failed = uploading(mut l, worker, a)?
+    expect(reported(mut l, ChildAnswered(failed, b"PutObject: 503\n")), "")?
+    expect(helper_left(mut l, failed, Code(1))?, "PutObject: 503 send-\(worker)")?
+    assert(swept(mut l)? == "")
+    expect(asked(mut l, publishing(group(), a)), "send-\(worker)")?
+    let again = uploading(mut l, worker, a)?
+    expect(helper_left(mut l, again, Code(0))?, "event")
+}
+
+@test
+fn a_deploy_without_its_key_never_reaches_the_assembler() -> Result[(), String] {
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let worker = first_publication(mut l, a)?
+    let op = helped(asked(mut l, Assemble(a, bucket())))?
+    expect(
+        reported(
+            mut l,
+            ProcessFailed(op, 13, 0),
+        ), "this host cannot open the key that host.bucket.cred names send-\(worker)",
+    )?
+    // A host without a bucket starts no helper.
+    expect(asked(mut l, publishing(group(), a)), "send-\(worker)")?
+    expect(asked(mut l, Assemble(a, None)), "send-\(worker)")?
+    expect(reported(mut l, AssemblyEvent(worker, assembled(a, 5))), "event")
+}
+
+@test
+fn an_ended_upload_keeps_its_code_until_the_helper_is_gone() -> Result[(), String] {
+    let late = "the deadline passed while code_publish ran "
+    for (cut, told) in [("deadline", late), ("release", ""), ("retire", ""), ("hello", "")] {
+        let mut l = hosted()
+        let a = launcher.Attempt(hi: 0, lo: 1)
+        let worker = first_publication(mut l, a)?
+        let op = uploading(mut l, worker, a)?
+        let actions = match cut {
+            "deadline" => {
+                assert(next_due(l) == Some(100000000))
+                expect(passed(mut l, 99999999), "")?
+                passed(mut l, 100000000)
+            },
+            "release" => asked(mut l, Release(a)),
+            "retire" => asked(mut l, Retire(group())),
+            _ => asked(mut l, Hello),
+        }
+        let mut signals = 0u64
+        for action in actions {
+            if let SignalProcess(at, true) = action {
+                assert(at == op)
+                signals += 1
+            }
+        }
+        assert(signals == 1)
+        assert(swept(mut l)? == "5.")
+        expect(helper_left(mut l, op, Signal(9))?, "\(told)send-\(worker)")?
+        assert(swept(mut l)? == "")
+    }
+    // Nobody saw this helper leave, so it may still read what it was given.
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let worker = first_publication(mut l, a)?
+    let op = uploading(mut l, worker, a)?
+    expect(helper_left(mut l, op, Unconfirmed)?, "nobody saw code_publish leave")?
+    let _ = asked(mut l, Release(a))
+    assert(swept(mut l)? == "5.")
+    Ok(())
 }
 
 @test

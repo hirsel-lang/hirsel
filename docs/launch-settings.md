@@ -676,7 +676,7 @@ Sets the host's optional, case-sensitive Fleet region label for reader placement
 
 ## `host.bucket.cred`
 
-Names a host-sealed Fleet seat credential as `sealed:NAME`. It has no default. Host startup opens the envelope, and each seat launch reads its current generation. The catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
+Says that the host holds the Fleet bucket's key. The only value is `sealed:fleet_bucket`: any other value, or a second row, refuses the launch by name. It has no default. The launcher never receives the key: host-run opens the sealed value `fleet_bucket` for each `code_publish` it starts, and without that value the deploy is refused with `CodeMissing`. Without this setting the catalog refuses a bucket-backed order with `NoCredentials` before recording its generation.
 
 <a id="host-journal"></a>
 

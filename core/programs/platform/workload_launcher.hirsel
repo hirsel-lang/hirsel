@@ -24,6 +24,8 @@ pub type Action: send =
     | CloseAssembly(u64)
     | Resolve(u64, Bytes)
     | Run(u64, Process)
+    // Start code_publish with its order on stdin.
+    | RunHelper(u64, Bytes)
     | SignalProcess(u64, bool)
     | Write(u64, runner.HostCommand)
     | DrainStream(u64)
@@ -108,7 +110,8 @@ pub opaque type State {
     supervisor: supervision.State,
     next_op: u64,
     assembly: Option[u64],
-    attempts: Map[launcher.Attempt, launcher.Group],
+    attempts: Map[launcher.Attempt, Admission],
+    publishing: Map[launcher.Attempt, Publication],
     // The record of each assembled attempt until its release. The worker reserves it too,
     // but the worker can die first.
     assembled: Map[launcher.Attempt, Bytes],
@@ -126,6 +129,7 @@ pub opaque type State {
     ordered_stops: std.set.Set[launcher.Child],
     // Monotonic nanoseconds, as last told by the clock.
     now: u64,
+    wall_ms: u64,
     places: Map[u64, PlacesSide],
     places_serial: u64,
     // The newest withdrawal fence of each namespace generation.
@@ -146,6 +150,7 @@ pub fn initial() -> State {
         next_op: 1,
         assembly: None,
         attempts: map.new(),
+        publishing: map.new(),
         assembled: map.new(),
         sweep: None,
         unconfirmed: list.new(),
@@ -158,6 +163,7 @@ pub fn initial() -> State {
         ops: map.new(),
         ordered_stops: std.set.new(),
         now: 0,
+        wall_ms: 0,
         places: map.new(),
         places_serial: 0,
         fences: map.new(),
@@ -926,10 +932,10 @@ fn exited(mut l: State, op: u64, status: launcher.Status, oom: Option[u64], mut 
 fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
     l.assembly = None
     list.push(mut out, CloseAssembly(op))
-    for (id, _) in l.attempts {
+    for (id, _) in replace(mut l.attempts, map.new()) {
         tell(mut out, AdmissionFailed(id, Unassembled(clone(why))))
+        let _ = stop_publication(mut l, id, Forgotten, mut out)
     }
-    l.attempts = map.new()
     match l.sweep {
         Some(Fencing(_)) => {
             l.sweep = Some(Fenced(op))
@@ -945,7 +951,22 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
         return
     }
     let deliver = match view event {
-        Need(a, ..) | Admitted(a, ..) | PublishAdmitted(a, ..) => map.contains(l.attempts, a),
+        Need(a, ..) => map.contains(l.attempts, a),
+        Admitted(a, recipe, ..) | PublishAdmitted(a, recipe, ..) => {
+            match map.remove(mut l.attempts, a) {
+                Some(take held) => {
+                    let mut admission = take held
+                    admission.recipe = clone(recipe)
+                    map.insert(mut l.attempts, a, take admission)
+                    true
+                },
+                None => false,
+            }
+        },
+        CodeListed(a, members, head) => {
+            code_listed(mut l, a, members, head)
+            return
+        },
         AdmissionFailed(a, _)
             | Assembled(a, ..)
             | DescribedAssembly(a, ..)
@@ -957,19 +978,33 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
         },
         _ => return,
     }
-    match view event {
+    if !deliver {
+        return
+    }
+    let ended = match view event {
         Assembled(a, key, ..)
             | DescribedAssembly(a, key, ..)
             | RecoveredAssembly(a, key, ..)
-            | PublishAssembled(a, key, ..) if deliver => map.insert(mut l.assembled, a, clone(key)),
-        _ => (),
+            | PublishAssembled(a, key, ..) => {
+            map.insert(mut l.assembled, a, clone(key))
+            Some(a)
+        },
+        AdmissionFailed(a, _) => Some(a),
+        _ => None,
     }
-    if deliver {
-        tell(mut out, take event)
+    let told = match ended {
+        Some(id) => upload(mut l, id, take event, mut out),
+        None => Some(take event),
+    }
+    if let Some(take answer) = take told {
+        tell(mut out, take answer)
     }
 }
 
 fn handle_report(mut l: State, take report: Report, mut out: List[Action]) {
+    if helper_report(mut l, report, mut out) {
+        return
+    }
     match take report {
         AssemblyEvent(op, take event) => assembly_event(mut l, op, take event, mut out),
         AssemblyClosed(op) => if l.assembly == Some(op) {
@@ -1329,6 +1364,7 @@ fn front_gone(mut l: State, number: u64, capacity: Option[(u64, u64)], mut out: 
 }
 
 fn hello(mut l: State, mut out: List[Action]) {
+    forget_publications(mut l, mut out)
     collection(mut l, Reset)
     l.sweep = None
     let mut cuts: List[launcher.CutoverKey] = list.new()
@@ -1353,7 +1389,13 @@ fn collection(mut l: State, action: supervision.CollectionInput) {
         match supervision.collection(mut l.supervisor, step) {
             Fenced(_) => return,
             DropAll => {
-                l.assembled = map.new()
+                let mut kept: Map[launcher.Attempt, Bytes] = map.new()
+                for (id, _) in l.publishing {
+                    if let Some(key) = map.get(l.assembled, id) {
+                        map.insert(mut kept, id, clone(key))
+                    }
+                }
+                l.assembled = take kept
                 return
             },
             Drop(take attempts, more) => {
@@ -1485,13 +1527,22 @@ fn forward_admission(
 
 fn close_admissions(mut l: State, g: launcher.Group, mut out: List[Action]) {
     let mut ids: List[launcher.Attempt] = []
-    for (id, owner) in l.attempts {
-        if owner == g {
+    for (id, admission) in l.attempts {
+        if admission.group == g {
             list.push(mut ids, id)
         }
     }
+    for (id, p) in l.publishing {
+        if let (Uploading(_), Wanted | Failed(_)) = (view p.stage, view p.verdict) {
+            if p.admission.group == g {
+                list.push(mut ids, id)
+            }
+        }
+    }
     for id in ids {
-        forward_admission(mut l, id, Release(id), mut out)
+        if !stop_publication(mut l, id, Forgotten, mut out) {
+            forward_admission(mut l, id, Release(id), mut out)
+        }
         let _ = map.remove(mut l.attempts, id)
         tell(mut out, AdmissionFailed(id, Invalid("group closed during admission")))
     }
@@ -1567,13 +1618,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         CutoverAck(take c, a) => {
             let _ = supervision.cutover(mut l.supervisor, Ack(take c, a))
         },
-        Release(a) => {
-            collection(mut l, Release(a))
-            let _ = map.remove(mut l.attempts, a)
-            if let Some(op) = l.assembly {
-                list.push(mut out, SendAssembly(op, Release(a)))
-            }
-        },
+        Release(a) => release_admission(mut l, a, mut out),
         CollectBegin => {
             collection(mut l, Begin)
             let op = assembly_worker(mut l, mut out)
@@ -1591,8 +1636,10 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         },
         CheckCustody(sequence, _) => tell(mut out, CustodyChecked(sequence, None)),
         Admit(take g, id, take input, take approvals, deadline) => {
-            if map.contains(l.attempts, id) {
-                forward_admission(mut l, id, Release(id), mut out)
+            if map.contains(l.attempts, id) || map.contains(l.publishing, id) {
+                if !stop_publication(mut l, id, Forgotten, mut out) {
+                    forward_admission(mut l, id, Release(id), mut out)
+                }
                 let _ = map.remove(mut l.attempts, id)
                 tell(mut out, AdmissionFailed(id, Invalid("attempt already admitting")))
             } else if map.get(l.groups, g) != Some(false) {
@@ -1604,7 +1651,8 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
                 tell(mut out, AdmissionFailed(id, Invalid(why)))
             } else {
                 let _ = assembly_worker(mut l, mut out)
-                map.insert(mut l.attempts, id, clone(g))
+                let due = wall_due(l, deadline)
+                map.insert(mut l.attempts, id, Admission(group: clone(g), due, recipe: list.new()))
                 forward_admission(
                     mut l,
                     id,
@@ -1615,14 +1663,11 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
         },
         AdmitData(id, take data) => forward_admission(mut l, id, AdmitData(id, take data), mut out),
         AdmitEnd(id) => forward_admission(mut l, id, AdmitEnd(id), mut out),
-        Assemble(
-            id,
-            take prefix,
-        ) => forward_admission(mut l, id, Assemble(id, take prefix), mut out),
+        Assemble(id, prefix) => assemble(mut l, id, prefix, Assemble(id, clone(prefix)), mut out),
         AssembleDescribe(
             id,
-            take prefix,
-        ) => forward_admission(mut l, id, AssembleDescribe(id, take prefix), mut out),
+            prefix,
+        ) => assemble(mut l, id, prefix, AssembleDescribe(id, clone(prefix)), mut out),
         HoldAdmission(id) => {
             forward_admission(mut l, id, HoldAdmission(id), mut out)
             let _ = map.remove(mut l.attempts, id)
@@ -2591,6 +2636,7 @@ pub fn serve(
         }
         let mut settled: Option[u64] = None
         let mut consumed: Option[Sender[()]] = None
+        l.wall_ms = host.wall_ms(c)
         let mut actions = passed(mut l, host.mono_ns(c))
         let mut fresh: List[Action] = match take fed {
             None => list.new(),
@@ -2697,6 +2743,31 @@ pub fn serve(
                                     list.push(mut next, take more)
                                 }
                             },
+                            NoCustody => {
+                                running = false
+                            },
+                        }
+                    },
+                    RunHelper(op, take order) => {
+                        let process = Process(
+                            group: "",
+                            assembly: list.new(),
+                            memory: None,
+                            assets: None,
+                            pool: None,
+                            stream: AnswerOnly(HELPER_ANSWER_BYTES),
+                            places: None,
+                            args: list.new(),
+                            input: take order,
+                        )
+                        match open_child(tasks, n, op, process, to) {
+                            Opened(take side) => {
+                                map.insert(mut sides, op, take side)
+                                let frame = custody_frame(11, op, CODE_PUBLISH_HELPER, 0, [])
+                                running = running
+                                    && result.is_ok(net.send_all(mut custody, frame, b"", Never))
+                            },
+                            NoRoom => handle_report(mut l, ProcessFailed(op, 7, 0), mut next),
                             NoCustody => {
                                 running = false
                             },

@@ -1,0 +1,897 @@
+// host-run starts this image as its Catalog and as its workload launcher. The launcher is
+// the shipped one. The Catalog side drives a real Platform host: requests about code cross
+// the launcher's socket, and a stand-in answers those about children.
+type Launcher = platform.launcher.Request
+
+type Desk {
+    host: platform.Host,
+    children: platform.launcher.Fake,
+    // Assemblies that Platform asked to launch, but the one each group began with.
+    launched: List[Bytes],
+    input: ReadHalf,
+    output: WriteHalf,
+    state: Dir,
+    code: Dir,
+    clock: Clock,
+    random: Random,
+    seen: u64,
+    asks: u8,
+    // How the last deploy stands with its operator.
+    phase: String
+}
+
+const FIRST_ASSEMBLY: u8 = 7
+
+const NODE: u64 = 7
+
+// The first test key of RFC 8032, and its public half.
+const FLEET_KEY: String =
+    "302e020100300506032b6570042204209d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+const FLEET_PUBLIC: String = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"
+
+const ROOMY_MS: u64 = 120000
+
+const TIGHT_MS: u64 = 10000
+
+// Within the time the test waits for a host.
+const ANSWER_MS: u64 = 45000
+
+const POLL_NS: u64 = 20000000
+
+fn filled(size: u64, byte: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    list.fill(mut out, size, byte)
+    take out
+}
+
+fn now(d: Desk) -> platform.Now {
+    platform.Now(wall_ms: host.wall_ms(d.clock), mono_ns: host.mono_ns(d.clock))
+}
+
+fn send(mut d: Desk, request: Launcher) waits {
+    let codec: std.codec.Codec[Launcher] = std.codec.of()
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut raw, request))
+    assert(platform.launcher.send_frame(mut d.output, raw, Never))
+}
+
+fn answer(mut d: Desk) -> Result[platform.launcher.Event, String] waits {
+    let until: Until = At(d.clock, std.clock.deadline_after_ms(host.mono_ns(d.clock), ANSWER_MS))
+    let Some(take raw) = platform.launcher.read_frame(mut d.input, until) else {
+        return Error("the launcher did not answer, \(d.phase)")
+    }
+    let codec: std.codec.Codec[platform.launcher.Event] = std.codec.of()
+    Ok(std.codec.decode(codec, raw) ?=> |_| "the launcher's answer does not decode")
+}
+
+fn claimed() -> Bytes {
+    let holder = store.HolderId(hi: 5, lo: 6)
+    let read = runner.PlaceRead(
+        store_hi: 1,
+        store_lo: 2,
+        binding: [],
+        n_place: None,
+        prepared: [],
+        witness_present: false,
+        claim: Some(runner.PlaceClaim(claim: store.Claim(epoch: 3, holder), attempt: None)),
+    )
+    let codec: std.codec.Codec[runner.PlaceRead] = std.codec.of()
+    let mut raw: Bytes = []
+    result.unwrap(std.codec.encode(codec, mut raw, read))
+    take raw
+}
+
+// What the group's children say until the new release's first child starts.
+fn child_says(asked: Launcher) -> List[platform.launcher.Event] {
+    match asked {
+        Start(launch) => match launch.mode {
+            ServingMode(
+                ..,
+            ) => [
+                Placed(
+                    child_of(launch),
+                    PlaceOpened(runner.PlaceReady(
+                        version: 1,
+                        store_hi: 1,
+                        store_lo: 2,
+                        release: filled(32, 3),
+                        ready_ns: 0,
+                        ingress_sockets: 0,
+                        read: if option.is_some(launch.seat) {
+                            claimed()
+                        } else {
+                            []
+                        },
+                        describe: [],
+                    )),
+                ),
+            ],
+            DescribeMode(
+                _,
+            ) => [
+                Answered(
+                    child_of(launch),
+                    result
+                        .unwrap(runner
+                        .encode_describe(runner.Describe(
+                        digest: clone(launch.assembly),
+                        target: "x86_64-unknown-linux-gnu",
+                        n_place: 1,
+                        revision: clone(launch.assembly),
+                        exported: [],
+                        tables: [],
+                        bindings: [],
+                        hooks: [],
+                        host_entries: [],
+                        sizing: None,
+                    ))),
+                ),
+            ],
+            _ => [],
+        },
+        Command(child, HostHold(_)) => [Placed(clone(child), PlaceHeld(true))],
+        Command(child, HostSnapshot) => [Placed(clone(child), PlaceSnapshot([]))],
+        _ => [],
+    }
+}
+
+fn ended_helper(asked: Launcher) -> Option[platform.launcher.Child] {
+    if let Start(launch) = asked {
+        if let DescribeMode(_) = launch.mode {
+            return Some(child_of(launch))
+        }
+    }
+    None
+}
+
+fn child_of(launch: platform.launcher.Launch) -> platform.launcher.Child {
+    platform.launcher.Child(
+        group: clone(launch.group),
+        role: platform.launcher.role_of(launch.mode),
+    )
+}
+
+fn route(mut d: Desk, take requests: List[Launcher], budget_ms: u64) waits {
+    let mut pending = take requests
+    while !list.is_empty(pending) {
+        let mut events: List[platform.launcher.Event] = []
+        match list.remove(mut pending, 0) {
+            Admit(take g, id, take input, take approvals, _) => {
+                let due = host.wall_ms(d.clock) + budget_ms
+                send(mut d, Admit(take g, id, take input, take approvals, due))
+            },
+            Bind(take g, take address, take stream) => {
+                let _ = platform.launcher.handle(
+                    mut d.children,
+                    Bind(clone(g), clone(address), clone(stream)),
+                )
+                send(mut d, Bind(take g, take address, take stream))
+            },
+            Hello => send(mut d, Hello),
+            Assemble(id, take prefix) => send(mut d, Assemble(id, take prefix)),
+            Release(id) => send(mut d, Release(id)),
+            take other => {
+                if let Start(launch) = view other {
+                    if launch.assembly != filled(32, FIRST_ASSEMBLY) {
+                        list.push(mut d.launched, clone(launch.assembly))
+                    }
+                }
+                let said = child_says(other)
+                let ends = ended_helper(other)
+                events = platform.launcher.handle(mut d.children, take other)
+                for take word in take said {
+                    list.push(mut events, take word)
+                }
+                if let Some(helper) = ends {
+                    for take end in platform.launcher.end(mut d.children, helper, Code(0), None) {
+                        list.push(mut events, take end)
+                    }
+                }
+            },
+        }
+        for take event in take events {
+            let at = now(d)
+            for take more in platform.event(mut d.host, take event, at) {
+                list.push(mut pending, take more)
+            }
+        }
+    }
+}
+
+fn feed(mut d: Desk, take event: platform.launcher.Event, budget_ms: u64) waits {
+    let at = now(d)
+    let more = platform.event(mut d.host, take event, at)
+    route(mut d, take more, budget_ms)
+    note_phase(mut d)
+}
+
+fn note_phase(mut d: Desk) {
+    for sent in platform.outgoing(mut d.host, host.mono_ns(d.clock)) {
+        match sent.answer {
+            StateAnswer(_, _, _, _, phase) => {
+                d.phase = match phase {
+                    FailedPhase(_, why, _) => "failed: \(why)",
+                    UndecidedPhase(_, _, why) => "undecided: \(why)",
+                    PreparingPhase(_) => "preparing",
+                    PendingPhase(..) => "pending",
+                    InstalledPhase(..) => "installed",
+                    _ => "at another phase",
+                }
+            },
+            ErrorAnswer(_, why) => {
+                d.phase = "refused: \(why)"
+            },
+            _ => (),
+        }
+    }
+}
+
+fn log(mut d: Desk) -> List[String] waits {
+    let mut raw = ""
+    let mut lines: List[String] = []
+    if result.is_err(std.file.read_string(d.state, mut raw, "bucket/log")) {
+        return lines
+    }
+    let mut at = d.seen
+    while let Some((line, next)) = std.string.next_split(raw, at, "\n") {
+        if !string.is_empty(line) {
+            list.push(mut lines, string.from(line))
+        }
+        at = next
+    }
+    take lines
+}
+
+fn skip_log(mut d: Desk) waits {
+    let mut raw = ""
+    if result.is_ok(std.file.read_string(d.state, mut raw, "bucket/log")) {
+        d.seen = string.byte_len(raw)
+    }
+}
+
+fn await_line(mut d: Desk, line: String) -> Result[(), String] waits {
+    let until = std.clock.deadline_after_ms(host.mono_ns(d.clock), ANSWER_MS)
+    while !std.list.contains(log(mut d), line) {
+        if host.mono_ns(d.clock) >= until {
+            return Error("the store never logged `\(line)`")
+        }
+        std.clock.sleep_ns(d.clock, POLL_NS)
+    }
+    Ok(())
+}
+
+fn rule(d: Desk, text: String) waits {
+    result.unwrap(std.file.write(d.state, "bucket/rules", string.as_bytes(text)))
+}
+
+fn recorded(d: Desk, name: String) -> bool waits {
+    option.is_some(platform.deploy_outcome(d.host, name))
+}
+
+fn add_group(mut d: Desk, name: String) -> Result[(), String] waits {
+    let requests = platform.add_group(
+        mut d.host,
+        platform.NewGroup(
+            name: string.from(name),
+            tenant: "t",
+            author: Trusted,
+            listen: "127.0.0.1:0",
+            fronts: [],
+            memory: None,
+            assembly: filled(32, FIRST_ASSEMBLY),
+            activation: 1,
+            args: [],
+            record: None,
+        ),
+    )
+        ?=> |_| "cannot add the group"
+    route(mut d, take requests, ROOMY_MS)
+    let event = answer(mut d)?
+    let Bound(group, ..) = view event else {
+        return Error("the group's listener was not bound")
+    }
+    let woken: platform.launcher.Event = Arrived(clone(group))
+    let incarnation = group.incarnation
+    feed(mut d, take event, ROOMY_MS)
+    if option.is_some(platform.enrolled(d.host)) {
+        seat(mut d, name, incarnation)?
+    } else {
+        feed(mut d, take woken, ROOMY_MS)
+    }
+    Ok(())
+}
+
+// A bucket host runs a group only on a seat that its Fleet signed.
+fn seat(mut d: Desk, name: String, incarnation: u64) -> Result[(), String] waits {
+    let order = platform.Assignment(
+        group: string.from(name),
+        place: incarnation,
+        node: NODE,
+        incarnation: 1,
+        generation: 1,
+        scope: platform
+            .operator
+            .encode_horizon_scope(HorizonGroupScope(string.from(name), incarnation)),
+    )
+    let mut raw: Bytes = []
+    assert(std.hex.decode(mut raw, string.as_bytes(FLEET_KEY)))
+    let key = result.unwrap(secret.seal(take raw, "sign(ed25519)"))
+    let mut signature: Bytes = list.with_capacity(64)
+    let _ = result
+        .unwrap(secret.sign(
+        key,
+        Ed25519,
+        d.random,
+        platform.assignment_message(order),
+        mut signature,
+    ))
+    let requests = platform.assign(mut d.host, order, signature)
+        ?=> |_| "the host refused the seat of \(name)"
+    route(mut d, take requests, ROOMY_MS)
+    Ok(())
+}
+
+fn reason(event: platform.launcher.Event) -> String {
+    match event {
+        AdmissionFailed(_, Unassembled(why) | Invalid(why) | Denied(why) | CodeMissing(_, why)) => {
+            clone(why)
+        },
+        AdmissionFailed(..) => "another failure",
+        _ => "another answer",
+    }
+}
+
+// Asks for one deploy, up to the launcher holding its Assemble.
+fn deploy(mut d: Desk, name: String, root: Bytes, budget_ms: u64) -> Result[(), String] waits {
+    skip_log(mut d)
+    let user: platform.OperatorIdentity = Uid(1001)
+    let at = now(d)
+    let _ = platform.asked(
+        mut d.host,
+        1,
+        user,
+        platform.operator.ask_bytes(ObserveGroupAsk(string.from(name))),
+        at,
+    )
+    let mut observed: Option[platform.operator.Precondition] = None
+    for sent in platform.outgoing(mut d.host, at.mono_ns) {
+        if let PreconditionAnswer(subject) = view sent.answer {
+            observed = Some(clone(subject))
+        }
+    }
+    let Some(take subject) = take observed else {
+        return Error("the group is gone")
+    }
+    d.asks += 1
+    let begin: platform.operator.Ask = BeginAsk(
+        filled(16, d.asks),
+        take subject,
+        AttestedBegin(clone(root)),
+        [],
+        [],
+        platform.operator.Registration(
+            name: string.from(name),
+            tenant: "t",
+            trusted: true,
+            listen: "127.0.0.1:0",
+            stream_listen: "",
+            memory: None,
+            args: [],
+            record: None,
+            fronts: [],
+            packages: [],
+            classes: [],
+            desired: b"second release",
+            assets: None,
+            pitr_days: None,
+            affinity: None,
+            net_allowances: None,
+            core_allowances: None,
+        ),
+        false,
+    )
+    let asked = platform.asked(mut d.host, 2, user, platform.operator.ask_bytes(begin), at)
+    route(mut d, take asked, budget_ms)
+    note_phase(mut d)
+    let event = answer(mut d)?
+    let Admitted(..) = view event else {
+        return Error("the release was not admitted: \(reason(event))")
+    }
+    feed(mut d, take event, budget_ms)
+    Ok(())
+}
+
+fn stored(lines: List[String]) -> List[String] {
+    let mut keys: List[String] = []
+    for line in lines {
+        if let Some(rest) = std.string.strip_prefix(line, "PUT ") {
+            if let Some((key, status)) = std.string.split_once(rest, " ") {
+                if status == "200" {
+                    list.push(mut keys, string.from(key))
+                }
+            }
+        }
+    }
+    take keys
+}
+
+fn keys(r: release.Release) -> List[String] {
+    let mut out: List[String] = []
+    for (key, _) in r.objects {
+        list.push(mut out, clone(key))
+    }
+    take out
+}
+
+// The answer arrives with the whole upload in the log, and Platform records only then.
+fn published(
+    mut d: Desk,
+    name: String,
+    r: release.Release,
+    uploads: List[String],
+) -> Result[(), String] waits {
+    let event = answer(mut d)?
+    if let AdmissionFailed(_, CodeMissing(_, why)) = view event {
+        return Error("\(name) was refused: \(why)")
+    }
+    let Assembled(_, assembly, ..) = view event else {
+        return Error("\(name) was not answered with its assembly")
+    }
+    if assembly != r.head.recipe {
+        return Error("\(name) was answered with another assembly")
+    }
+    let lines = log(mut d)
+    if stored(lines) != uploads {
+        let mut text = ""
+        std.string.join(mut text, lines, "\n")
+        return Error("\(name) uploaded something else:\n\(text)")
+    }
+    if recorded(d, name) || !list.is_empty(d.launched) {
+        return Error("\(name) was recorded before its answer")
+    }
+    feed(mut d, take event, ROOMY_MS)
+    if !recorded(d, name) {
+        return Error("\(name) was not recorded, \(d.phase)")
+    }
+    if d.launched != [clone(r.head.recipe)] {
+        let mut text = ""
+        for assembly in d.launched {
+            string.push(mut text, " \(assembly:x)")
+        }
+        return Error("\(name) did not launch just its release but [\(text)], \(d.phase)")
+    }
+    list.clear(mut d.launched)
+    Ok(())
+}
+
+fn refused(
+    mut d: Desk,
+    name: String,
+    r: release.Release,
+    because: String,
+) -> Result[(), String] waits {
+    let event = answer(mut d)?
+    let AdmissionFailed(_, CodeMissing(recipe, why)) = view event else {
+        return Error("\(name) was not refused as CodeMissing")
+    }
+    if recipe != r.head.recipe || !std.string.contains(why, because) {
+        return Error("\(name) was refused with: \(why)")
+    }
+    feed(mut d, take event, ROOMY_MS)
+    if recorded(d, name) {
+        return Error("\(name) left a pending record")
+    }
+    if !list.is_empty(d.launched) {
+        return Error("\(name) launched after its refusal")
+    }
+    Ok(())
+}
+
+fn fresh(mut d: Desk, name: String) -> Result[release.Release, String] waits {
+    add_group(mut d, name)?
+    Ok(release.write(d.code, name))
+}
+
+fn part(all: List[String], from: u64, to: u64) -> List[String] {
+    let mut out: List[String] = []
+    for i in from .. to {
+        list.push(mut out, clone(all[i]))
+    }
+    take out
+}
+
+fn in_order(mut d: Desk) -> Result[(), String] waits {
+    let r = fresh(mut d, "order")?
+    deploy(mut d, "order", r.head.recipe, ROOMY_MS)?
+    published(mut d, "order", r, keys(r))
+}
+
+// Fails one upload, which stores the first `kept` objects.
+fn failed(
+    mut d: Desk,
+    name: String,
+    mode: String,
+    at: u64,
+    kept: u64,
+    because: String,
+) -> Result[release.Release, String] waits {
+    let r = fresh(mut d, name)?
+    let all = keys(r)
+    rule(d, "\(mode) \(all[at])")
+    let budget = if mode == "deny" {
+        ROOMY_MS
+    } else {
+        TIGHT_MS
+    }
+    deploy(mut d, name, r.head.recipe, budget)?
+    refused(mut d, name, r, because)?
+    let lines = log(mut d)
+    if stored(lines) != part(all, 0, kept) {
+        return Error("\(name) stored \(list.len(stored(lines))) objects")
+    }
+    rule(d, "")
+    if mode != "deny" {
+        await_line(mut d, "gone \(all[at])")?
+    }
+    Ok(take r)
+}
+
+// Deploys again after a failure. Only what is absent goes up.
+fn retried(mut d: Desk, name: String, r: release.Release, kept: u64) -> Result[(), String] waits {
+    let all = keys(r)
+    deploy(mut d, name, r.head.recipe, ROOMY_MS)?
+    published(mut d, name, r, part(all, kept, list.len(all)))
+}
+
+fn failing() -> List[(String, String, u64, u64, String)] {
+    [
+        ("member", "deny", 2, 2, ""),
+        ("recipe", "deny", 5, 5, ""),
+        ("answer", "late", 5, 6, "the deadline passed while code_publish ran"),
+    ]
+}
+
+fn swept_while_uploading(mut d: Desk) -> Result[(), String] waits {
+    let r = fresh(mut d, "sweep")?
+    let all = keys(r)
+    rule(d, "hold \(all[0])")
+    deploy(mut d, "sweep", r.head.recipe, ROOMY_MS)?
+    await_line(mut d, "held \(all[0])")?
+    let orphan = "bodies/\(filled(32, 9):x)"
+    result.unwrap(std.file.write(d.code, orphan, b"orphan"))
+    send(mut d, CollectBegin)
+    let Fenced = answer(mut d)? else {
+        return Error("the sweep was not fenced")
+    }
+    send(mut d, Collect([], 0))
+    let Collected(_) = answer(mut d)? else {
+        return Error("the sweep did not finish")
+    }
+    if result.is_ok(std.dir.stat(d.code, orphan)) {
+        return Error("the sweep left the orphan")
+    }
+    rule(d, "")
+    published(mut d, "sweep", r, all)
+}
+
+fn uploads(mut d: Desk) -> Result[(), String] waits {
+    in_order(mut d)?
+    for (name, mode, at, kept, because) in failing() {
+        let r = failed(mut d, name, mode, at, kept, because)?
+        retried(mut d, name, r, kept)?
+    }
+    let r = failed(mut d, "deadline", "hold", 3, 3, "the deadline passed while code_publish ran")?
+    retried(mut d, "deadline", r, 3)?
+    swept_while_uploading(mut d)
+}
+
+fn without_key(mut d: Desk, why: String) -> Result[(), String] waits {
+    let r = fresh(mut d, "keyless")?
+    deploy(mut d, "keyless", r.head.recipe, ROOMY_MS)?
+    refused(mut d, "keyless", r, why)?
+    let mut asked = ""
+    result.unwrap(std.file.read_string(d.code, mut asked, "asked"))
+    if asked != "admit \(r.head.recipe:x)\n" {
+        return Error("the worker was asked to assemble")
+    }
+    if !list.is_empty(log(mut d)) {
+        return Error("the store was asked something")
+    }
+    Ok(())
+}
+
+// Leaves an upload running for the test to end this host.
+fn left_running(mut d: Desk) -> Result[(), String] waits {
+    let r = fresh(mut d, "lost")?
+    let all = keys(r)
+    rule(d, "hold \(all[1])")
+    deploy(mut d, "lost", r.head.recipe, ROOMY_MS)?
+    await_line(mut d, "held \(all[1])")
+}
+
+// Leaves every failure for the next host to find.
+fn failures(mut d: Desk) -> Result[(), String] waits {
+    for (name, mode, at, kept, because) in failing() {
+        let _ = failed(mut d, name, mode, at, kept, because)?
+    }
+    Ok(())
+}
+
+fn reopened(mut d: Desk) -> Result[(), String] waits {
+    for _ in failing() {
+        let bound = answer(mut d)?
+        feed(mut d, take bound, ROOMY_MS)
+    }
+    for (name, _, _, _, _) in failing() {
+        if recorded(d, name) {
+            return Error("\(name) left a pending record")
+        }
+    }
+    if !list.is_empty(d.launched) {
+        return Error("a failed release was launched after the reopen")
+    }
+    // The failed deploys keep the ids of the first host.
+    d.asks = 100
+    for (name, _, _, kept, _) in failing() {
+        let r = release.write(d.code, name)
+        retried(mut d, name, r, kept)?
+    }
+    Ok(())
+}
+
+fn resumed(mut d: Desk) -> Result[(), String] waits {
+    if recorded(d, "lost") {
+        return Error("the lost deploy left a pending record")
+    }
+    let r = release.write(d.code, "lost")
+    deploy(mut d, "lost", r.head.recipe, ROOMY_MS)?
+    published(mut d, "lost", r, part(keys(r), 1, 6))
+}
+
+fn opened(
+    state: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+) -> Result[(platform.Host, List[Launcher]), String] waits {
+    let home = std.dir.create_dir_all(state, "platform") ?=> |_| "cannot open the store's directory"
+    let mut options = store.writer_opening(Directory, 268435456, store.default_settings())
+    options.settings.resident_limit = Some(1048576)
+    let mut db = store.open(tasks, home, clock, random, options) ?=> |_| "cannot open the store"
+    store.allow_unverified_teardown(mut db)
+    let mut settings = platform.settings_bytes(Some(16777216), Some(1000))
+    settings
+        .fleet = Some(platform.FleetSettings(
+        region: None,
+        listen: None,
+        bucket_credential: Some("sealed:fleet_bucket"),
+        background: None,
+        score_window_s: None,
+        capacity_bytes: None,
+    ))
+    Ok(platform.open(take db, random, take settings) ?=> |_| "cannot open the host")
+}
+
+fn enroll(mut h: platform.Host, state: Dir) -> Result[(), String] waits {
+    let mut public: Bytes = []
+    assert(std.hex.decode(mut public, string.as_bytes(FLEET_PUBLIC)))
+    let mut port = ""
+    result.unwrap(std.file.read_string(state, mut port, "bucket/port"))
+    platform.enroll(
+        mut h,
+        NODE,
+        platform.operator.Seed(
+            controller: b"\x01",
+            fleet_key: take public,
+            bucket: platform.operator.BucketCoordinates(
+                endpoint: "http://127.0.0.1:\(port)",
+                aws_region: "us-east-1",
+                name: "places",
+                prefix: "f/",
+            ),
+        ),
+    )
+        ?=> |_| "cannot enroll the host"
+    Ok(())
+}
+
+fn catalog(
+    mode: String,
+    take socket: Socket,
+    state: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    err: Stderr,
+) -> Result[(), String] waits {
+    let (take h, take hello) = opened(state, clock, random, tasks)?
+    let mut opened_host = take h
+    if mode != "local" && mode != "resumed" && mode != "reopened" {
+        enroll(mut opened_host, state)?
+    }
+    platform.set_operator_bounds(
+        mut opened_host,
+        platform.operator.Bounds(
+            recipe_bytes: 1048576,
+            closure_objects: 64,
+            object_bytes: 1048576,
+            decoded_bytes: 1048576,
+            members: 64,
+            edges: 64,
+            source_bytes: 1048576,
+            manifest_bytes: 1048576,
+            reply_bytes: 1048576,
+            state: "",
+            target: "x86_64-unknown-linux-gnu",
+        ),
+    )
+    let (take input, take output) = net.split(take socket)
+    let mut d = Desk(
+        host: take opened_host,
+        children: platform.launcher.fake(),
+        launched: [],
+        input: take input,
+        output: take output,
+        state,
+        code: std.dir.create_dir_all(state, "objects") ?=> |_| "cannot make the code store",
+        clock,
+        random,
+        seen: 0,
+        asks: 0,
+        phase: "",
+    )
+    skip_log(mut d)
+    route(mut d, take hello, ROOMY_MS)
+    let inventory = answer(mut d)?
+    let Inventory(..) = view inventory else {
+        return Error("the launcher did not answer Hello")
+    }
+    feed(mut d, take inventory, ROOMY_MS)
+    let done = scenario(mut d, mode)
+    // The launcher ends with this socket, so it stays open while the test reads the result.
+    told(err, mode, take done)
+    idle_with(d)
+}
+
+fn scenario(mut d: Desk, mode: String) -> Result[(), String] waits {
+    match mode {
+        "uploads" => uploads(mut d),
+        "local" => {
+            let r = fresh(mut d, "local")?
+            deploy(mut d, "local", r.head.recipe, ROOMY_MS)?
+            published(mut d, "local", r, [])
+        },
+        "keyless" => without_key(
+            mut d,
+            "this host cannot open the key that host.bucket.cred names",
+        ),
+        "badkey" => without_key(
+            mut d,
+            "code_publish cannot start with the key that host.bucket.cred names",
+        ),
+        "lost" => left_running(mut d),
+        "failures" => failures(mut d),
+        "reopened" => reopened(mut d),
+        "resumed" => {
+            let bound = answer(mut d)?
+            feed(mut d, take bound, ROOMY_MS)
+            resumed(mut d)
+        },
+        _ => Error("unknown mode \(mode)"),
+    }
+}
+
+// Asks host-run to start helper `program` as the launcher would.
+fn helper_asked(
+    n: Net,
+    mut custody: WriteHalf,
+    mut replies: ReadHalf,
+    op: u64,
+    program: u64,
+) -> (u32, u64) waits {
+    let stream = result.unwrap(host.connect_unix(n, "ctl", "custody.sock", Never))
+    let (_, take half) = net.split(take stream)
+    let mut named = take half
+    let mut name: Bytes = []
+    std.codec.put_u64(mut name, op)
+    result.unwrap(net.send_all(mut named, name, b"", Never))
+    let mut frame: Bytes = []
+    std.codec.put_u32(mut frame, 11)
+    std.codec.put_u32(mut frame, 0)
+    std.codec.put_u64(mut frame, op)
+    std.codec.put_u64(mut frame, program)
+    std.codec.put_u64(mut frame, 0)
+    result.unwrap(net.send_all(mut custody, frame, b"", Never))
+    let mut reply: Bytes = []
+    assert(result.unwrap(net.read_exact(mut replies, mut reply, 32, Never)))
+    let mut at = 0u64
+    let kind = result.unwrap(std.codec.take_u32(reply, mut at))
+    at = 16
+    (kind, result.unwrap(std.codec.take_u64(reply, mut at)))
+}
+
+// Without a key, the listed helper gets as far as its key and another one does not.
+fn unlisted(n: Net, clock: Clock, err: Stderr) -> Result[(), Exit] waits {
+    let socket = result.unwrap(host.connect_unix(n, "ctl", "custody.sock", Never))
+    let (take reader, take writer) = net.split(take socket)
+    let mut replies = take reader
+    let mut custody = take writer
+    let mut op = 1u64
+    let mut done: Result[(), String] = Ok(())
+    for (
+        program,
+        code,
+    ) in [(1u64, 13u64), (0u64, 3u64), (2u64, 3u64), (0xffffffffffffffffu64, 3u64)] {
+        let (kind, got) = helper_asked(n, mut custody, mut replies, op, program)
+        if kind != 3 || got != code {
+            done = Error("helper \(program) was answered \(kind) with \(got)")
+        }
+        op += 1
+    }
+    // host-run ends with this session.
+    told(err, "unlisted", take done)
+    loop {
+        std.clock.sleep_ns(clock, 1000000000)
+        assert(result.is_ok(net.send_all(mut custody, b"", b"", Never)))
+    }
+}
+
+fn told(err: Stderr, mode: String, done: Result[(), String]) waits {
+    let line = match done {
+        Ok(()) => "passed \(mode)\n",
+        Error(why) => "failed \(mode): \(why)\n",
+    }
+    let _ = stderr.write(err, take line)
+}
+
+pub fn main(
+    state: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    input: Stdin,
+    output: Stdout,
+    err: Stderr,
+    n: Net,
+    argv: Args,
+) -> Result[(), Exit] waits {
+    let mut mode = ""
+    result.unwrap(std.file.read_string(state, mut mode, "mode"))
+    match args.get(argv, 0) {
+        Some("workloads") => {
+            if mode == "unlisted" {
+                return unlisted(n, clock, err)
+            }
+            let assets = result.unwrap(std.dir.narrow(state, "assets"))
+            platform.workload_launcher.serve(assets, tasks, clock, n, input, output, err)
+        },
+        Some("ingress") => {
+            if let Error(why) = runner.serve_ingress(tasks, clock, n, random, 64) {
+                told(err, "ingress", Error(runner.start_text(why)))
+            }
+            Ok(())
+        },
+        _ => {
+            let socket = host.connect_unix(n, "ctl", "launcher.sock", Never)
+                ?=> |_| Exit(status: 75)
+            if mode == "unlisted" {
+                return idle(clock)
+            }
+            told(err, mode, catalog(mode, take socket, state, clock, random, tasks, err))
+            idle(clock)
+        },
+    }
+}
+
+fn idle_with(d: Desk) -> Result[(), String] waits {
+    loop {
+        std.clock.sleep_ns(d.clock, 1000000000)
+    }
+}
+
+fn idle(clock: Clock) -> Result[(), Exit] waits {
+    loop {
+        std.clock.sleep_ns(clock, 1000000000)
+    }
+}

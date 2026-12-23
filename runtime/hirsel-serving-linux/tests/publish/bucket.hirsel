@@ -1,0 +1,185 @@
+// An object store on loopback. A relay in front of it logs each request and applies the
+// rules that the test writes: `deny KEY`, `hold KEY` before the store sees the request, and
+// `late KEY` after the store has answered.
+const POLL_NS: u64 = 20000000
+
+type Relayed: send {
+    client: Socket,
+    n: Net,
+    clock: Clock,
+    root: Dir,
+    store: Addr
+}
+
+type Serving: send {
+    listener: Listener,
+    service: s3.sim.Loopback,
+    clock: Clock
+}
+
+fn serve(take job: Serving) waits {
+    let Serving(listener: take listener, service: take service, clock) = take job
+    let mut serving = take listener
+    let _ = s3.sim.serve_loopback(mut serving, take service, clock)
+}
+
+fn noted(root: Dir, line: String) waits {
+    let mut f = result.unwrap(std.file.open(root, "log", Append))
+    result.unwrap(std.file.write_all(mut f, string.as_bytes("\(line)\n")))
+}
+
+fn ruled(root: Dir, mode: String, key: String) -> bool waits {
+    let mut rules = ""
+    if result.is_err(std.file.read_string(root, mut rules, "rules")) {
+        return false
+    }
+    rules == "\(mode) \(key)"
+}
+
+fn soon(clock: Clock) -> Until {
+    At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 100))
+}
+
+// Waits while the rule stands. False when the client has gone by then.
+fn waited(clock: Clock, root: Dir, mut client: ReadHalf, mode: String, key: String) -> bool waits {
+    if !ruled(root, mode, key) {
+        return true
+    }
+    noted(root, "held \(key)")
+    while ruled(root, mode, key) {
+        std.clock.sleep_ns(clock, POLL_NS)
+    }
+    let mut more: Bytes = list.with_capacity(1)
+    if let Error(TimedOut) = host.recv_bounded(mut client, mut more, 1, soon(clock)) {
+        return true
+    }
+    noted(root, "gone \(key)")
+    false
+}
+
+fn head_end(raw: Bytes) -> Option[u64] {
+    std.list.find_slice(raw, b"\r\n\r\n")
+}
+
+fn body_size(head: String) -> u64 {
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_split(head, at, "\r\n") {
+        at = next
+        if let Some((name, value)) = std.string.split_once(line, ":") {
+            if std.string.eq_ignore_ascii_case(name, "content-length") {
+                return option.unwrap(result.ok(std.int.parse_uint(std.string.trim(value), 10)))
+            }
+        }
+    }
+    0
+}
+
+fn relay(take job: Relayed) waits {
+    let Relayed(client: take client, n, clock, root, store) = take job
+    let (take reader, take writer) = net.split(take client)
+    let mut from = take reader
+    let mut to = take writer
+    let mut raw: Bytes = []
+    let mut end = head_end(raw)
+    while option.is_none(end) {
+        list.reserve(mut raw, 65536)
+        match host.recv_bounded(mut from, mut raw, 65536, Never) {
+            Ok(0) | Error(_) => return,
+            Ok(_) => (),
+        }
+        end = head_end(raw)
+    }
+    let at = option.unwrap(end) + 4
+    let head = result.unwrap(string.from_utf8(clone(list.slice(raw, 0, at))))
+    let total = at + body_size(head)
+    if !result.is_ok(net.read_exact_to(mut from, mut raw, total, Never)) {
+        return
+    }
+    let Some((method, rest)) = std.string.split_once(head, " ") else {
+        return
+    }
+    let Some((target, _)) = std.string.split_once(rest, " ") else {
+        return
+    }
+    let mut key = string.from(target)
+    if let Some(i) = std.string.find(key, 0, "objects/") {
+        key = string.from(string.slice(key, i, string.byte_len(key)))
+    }
+    if let Some((before, _)) = std.string.split_once(key, "?") {
+        key = string.from(before)
+    }
+    if method == "PUT" && ruled(root, "deny", key) {
+        noted(root, "\(method) \(key) 403")
+        let _ = net.send_all(
+            mut to,
+            b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"",
+            Never,
+        )
+        return
+    }
+    if method == "PUT" && !waited(clock, root, mut from, "hold", key) {
+        return
+    }
+    let (take back_from, take back_to) = net.split(result.unwrap(host.connect(n, store, Never)))
+    let mut answers = take back_from
+    let mut asks = take back_to
+    result.unwrap(net.send_all(mut asks, raw, b"", Never))
+    let mut answer: Bytes = []
+    loop {
+        list.reserve(mut answer, 65536)
+        match host.recv_bounded(mut answers, mut answer, 65536, Never) {
+            Ok(0) | Error(_) => break,
+            Ok(_) => (),
+        }
+    }
+    let status = string.from_utf8(clone(list.slice(answer, 9, 12)))
+    noted(root, "\(method) \(key) \(result.unwrap(take status))")
+    if method == "PUT" && !waited(clock, root, mut from, "late", key) {
+        return
+    }
+    let _ = net.send_all(mut to, answer, b"", Never)
+}
+
+pub fn main(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    output: Stdout,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let (take real, store) = result.unwrap(host.listen(n, std.net.localhost(0), 64))
+    let (take front, at) = result.unwrap(host.listen(n, std.net.localhost(0), 64))
+    let secret_key = result.unwrap(secret.seal(b"synthetic-publish-key", "kdf"))
+    let service = s3.sim.Loopback(
+        bucket: "places",
+        access_key: "AKIDPUBLISHTEST",
+        aws_region: "us-east-1",
+        root: take secret_key,
+        exists_status: 412,
+        max_body: 1048576,
+    )
+    let serving = task.spawn(
+        tasks,
+        bytes 33554432,
+        Serving(listener: take real, service: take service, clock),
+        serve,
+    )
+    result.unwrap(std.file.write(root, "log", b""))
+    result.unwrap(std.file.write(root, "port", string.as_bytes("\(at.port)")))
+    result.unwrap(stdout.write_bytes(output, b"ready\n"))
+    let mut accepting = take front
+    let mut relays: List[Task[()]] = []
+    loop {
+        let (take client, _) = result.unwrap(host.accept(mut accepting, Never))
+        list.push(
+            mut relays,
+            task.spawn(
+                tasks,
+                bytes 4194304,
+                Relayed(client: take client, n, clock, root, store),
+                relay,
+            ),
+        )
+    }
+}

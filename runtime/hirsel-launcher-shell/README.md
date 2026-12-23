@@ -511,16 +511,23 @@ At each start host-run reads the `sealed:` Secret and Cred grants in the checked
 image. It writes only those values to a new pipe as set 4 and set 5 records under
 the grants' own policies, and passes it as descriptor 3 with
 `HIRSEL_SECRET_RIGHTS=<host-run pid>:3`. A grant whose name it was not given
-refuses the start. Every other child receives neither the values nor a pipe.
+refuses the start.
 
-SETTINGS is `NAME=NUMBER` rows separated by `;`, or empty. host-run passes it
-on unread. The Catalog refuses an unknown name, a repeat, or a value out of
-range, names the setting on stderr and exits 64.
+The launcher can also ask host-run to start `code_publish`, the only helper on its
+list. host-run checks the installed file against its pin and passes the value named
+`fleet_bucket` as the set 7 writer record, in the same kind of pipe. Without that
+value the start is refused. The launcher receives neither the value nor a pipe, and
+nor does any other child.
+
+SETTINGS is `NAME=NUMBER` rows separated by `;`, or empty. One row takes text:
+`host.bucket.cred=sealed:fleet_bucket`. host-run passes SETTINGS on unread. The
+Catalog refuses an unknown name, a repeat, or a value out of range, names the
+setting on stderr and exits 64.
 
 Select only the fixed control and operator socket names under STATE. The
 launcher supplies `HIRSEL_SERVING_PINS` from the kit. It concatenates the hex
-digests of platform_main, the compiler, assembly-worker and packed-place in
-that order. The Catalog publishes only as that compiler.
+digests of platform_main, the compiler, assembly-worker, packed-place and
+code_publish in that order. The Catalog publishes only as that compiler.
 
 Under the state lock, host-run checks the pinned executable and starts it with
 an empty environment in STATE as one of

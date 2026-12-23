@@ -49,7 +49,7 @@ packed:
 	    cd $(OUT)
 	    ./laws
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -109,7 +109,7 @@ packed-rounds:
 	    state=$$PWD/$$rounds/$$case
 	    cp -R state "$$state"
 	    printf '%s%s' "$${case:0:1}" $(ROUNDS) > "$$state/rounds"
-	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
 	    passed=0
@@ -152,11 +152,12 @@ assembly-run:
 	pin=$$(sha256sum platform | cut -d' ' -f1)
 	worker=$$(sha256sum "$$helpers/assembly-worker" | cut -d' ' -f1)
 	packed=$$(sha256sum "$$helpers/packed-place" | cut -d' ' -f1)
+	publisher=$$(sha256sum "$$helpers/code_publish" | cut -d' ' -f1)
 	test ! -e state/objects
 	mkdir -m700 scratch
 	touch store secret
 	./platform "$$kit" scratch store secret
-	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 41783 2>&1; }
+	coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD/state" dev-launcher "$$PWD/platform" test 41783 2>&1; }
 	parent=$$TEST_PID
 	channel=$${TEST[0]}
 	passed=0
@@ -210,6 +211,7 @@ catalog-run:
 	pin=$$(sha256sum "$$helpers/platform_main" | cut -d' ' -f1)
 	worker=$$(sha256sum "$$helpers/assembly-worker" | cut -d' ' -f1)
 	packed=$$(sha256sum "$$helpers/packed-place" | cut -d' ' -f1)
+	publisher=$$(sha256sum "$$helpers/code_publish" | cut -d' ' -f1)
 	test ! -e objects
 	mkdir -p positional/{assets,catalog}
 	status=0
@@ -218,7 +220,7 @@ catalog-run:
 	    1073741824 "$$compiler" "$$(id -u)" - 8388608 1024 8388608 8388608 64 64 "$$PWD" linux-x86_64 1000 4 0 dedicated) || status=$$?
 	test "$$status" = 64
 	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog"
-	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 41784 >host.log 2>&1 &
+	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed$$publisher" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 41784 >host.log 2>&1 &
 	parent=$$!
 	stop_test_host() {
 	    if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
@@ -278,6 +280,121 @@ catalog-run:
 	test "$$(sha256sum objects/images/* | cut -d' ' -f1)" = "$$(basename objects/images/*)"
 	test -z "$$(compgen -G 'objects/.work-*')"
 	echo "Catalog installed $$(basename objects/assemblies/*) after a worker exit"
+
+# Deploys to a host with a bucket. host-run, the launcher and code_publish are the shipped
+# ones. The assembly worker is a stand-in that only lists a synthetic release.
+.PHONY: publish
+publish:
+	@test -n "$(OUT)"
+	cp -R $(HERE)/publish $(OUT)/probe
+	entry=local/publish_probe@0
+	"$(HIRSEL)" build $(OUT)/probe --frozen --entry $$entry/host/main --dir . --grant Clock --grant Random \
+	    --grant Tasks --grant Stdin --grant Stdout --grant Stderr --grant Args \
+	    --grant 'Net=UnixRoot ctl /proc/self/cwd;UnixConnect ctl launcher.sock;UnixConnect ctl custody.sock' \
+	    -o $(OUT)/platform
+	"$(HIRSEL)" build $(OUT)/probe --frozen --entry $$entry/worker/main --dir . --grant Stdin --grant Stdout \
+	    -o $(OUT)/worker
+	"$(HIRSEL)" build $(OUT)/probe --frozen --entry $$entry/bucket/main --dir . --grant Clock --grant Tasks \
+	    --grant Stdout --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' -o $(OUT)/bucket
+	$(MAKE) -sf $(HERE)/Makefile publish-run OUT=$(OUT) HIRSEL=$(HIRSEL)
+
+.PHONY: publish-run
+publish-run: HELPERS ?= $(KIT)toolchain/libexec/hirsel
+publish-run:
+	@bin=$(OUT)/kit/toolchain/libexec/hirsel
+	mkdir -p "$$bin" $(OUT)/kit/core-packages
+	cp "$(HIRSEL)" $(OUT)/kit/hirsel
+	cp "$(HELPERS)"/{host-run,code_publish,packed-place} "$$bin/"
+	install -m500 $(OUT)/worker "$$bin/assembly-worker"
+	compiler=$$("$(HIRSEL)" --version | awk '$$1=="compiler"{print $$2}')
+	cd $(OUT)
+	chmod 500 platform
+	top=$$PWD
+	bin=$$top/kit/toolchain/libexec/hirsel
+	pin() { sha256sum "$$1" | cut -d' ' -f1; }
+	pins=$$(pin platform)$$compiler$$(pin "$$bin/assembly-worker")$$(pin "$$bin/packed-place")$$(pin "$$bin/code_publish")
+	good='{"AccessKeyId":"AKIDPUBLISHTEST","SecretAccessKey":"synthetic-publish-key","Token":"","Expiration":"never"}'
+	bad=unreadable-publish-key
+	sealed() {
+	    printf '\1\0\0\0\0\10\0\0\0\14\0fleet_bucket'
+	    printf "$$(printf '\\x%02x' $${#1})\0\0\0"
+	    printf %s "$$1"
+	}
+	# Runs one host until its test answers. `parent` is that host.
+	host() {
+	    local mode=$$1 key=$$2 line verdict=
+	    printf %s "$$mode" > mode
+	    if [[ -n $$key ]]; then
+	        exec {said}< <(HIRSEL_SERVING_PINS=$$pins exec "$$bin/host-run" "$$PWD" dev-launcher "$$top/platform" test "$$port" 2>&1 7< <(sealed "$$key"))
+	    else
+	        exec {said}< <(HIRSEL_SERVING_PINS=$$pins exec "$$bin/host-run" "$$PWD" dev-launcher "$$top/platform" test "$$port" 2>&1 7<&-)
+	    fi
+	    parent=$$!
+	    while read -r -t 120 -u "$$said" line; do
+	        printf '%s\n' "$$line" >> messages
+	        case "$$line" in
+	        *"passed $$mode") verdict=passed; break ;;
+	        *"failed $$mode"*) break ;;
+	        esac
+	    done
+	    if [[ -z $$verdict ]]; then
+	        tail -20 messages >&2
+	        end_host
+	        return 1
+	    fi
+	}
+	end_host() {
+	    if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
+	    wait "$$parent" || true
+	}
+	case_run() (
+	    port=$$2
+	    mkdir -m700 "$$1"
+	    cd "$$1"
+	    umask 077
+	    mkdir bucket
+	    exec {store}< <(cd bucket; exec "$$top/bucket" 2> ../bucket.err)
+	    server=$$!
+	    trap 'if test "$$(ps -o comm= -p "$$server")" = bucket; then kill -TERM "$$server"; fi' EXIT
+	    read -r -t 30 -u "$$store" ready
+	    test "$$ready" = ready
+	    host "$$1" "$$3"
+	    if [[ $$1 == lost ]]; then
+	        helper=$$(ps -o pid=,comm= --ppid "$$parent" | awk '$$2=="code_publish"{print $$1}')
+	        if [[ -z $$helper ]]; then
+	            ps -o pid,ppid,comm,args --ppid "$$parent" >&2
+	            echo 'publish: no upload was running' >&2
+	            exit 1
+	        fi
+	        end_host
+	        if [[ -e /proc/$$helper ]]; then echo 'publish: the upload outlived its host' >&2; exit 1; fi
+	        if grep '^PUT objects/recipe' bucket/log >&2; then exit 1; fi
+	        : > bucket/rules
+	        host resumed "$$3"
+	    elif [[ $$1 == failures ]]; then
+	        end_host
+	        host reopened "$$3"
+	    fi
+	    end_host
+	)
+	declare -A runs
+	case_run uploads 41785 "$$good" & runs[uploads]=$$!
+	case_run lost 41786 "$$good" & runs[lost]=$$!
+	case_run local 41787 "$$bad" & runs[local]=$$!
+	case_run keyless 41788 "" & runs[keyless]=$$!
+	case_run badkey 41789 "$$bad" & runs[badkey]=$$!
+	case_run unlisted 41790 "" & runs[unlisted]=$$!
+	case_run failures 41791 "$$good" & runs[failures]=$$!
+	red=0
+	for name in "$${!runs[@]}"; do
+	    wait "$${runs[$$name]}" || { echo "publish: $$name failed" >&2; red=1; }
+	done
+	test "$$red" = 0
+	if grep -rFq -e synthetic-publish-key -e "$$bad" uploads lost local keyless badkey unlisted failures; then
+	    echo 'publish: a key reached a file or an output' >&2
+	    exit 1
+	fi
+	echo 'Fleet bucket publication laws passed'
 
 .PHONY: upload
 upload:

@@ -1,0 +1,360 @@
+// Runs code_publish between an assembly and its answer. host-run holds the key, so
+// the first run of each attempt only opens it, before the worker assembles.
+type Admission {
+    group: launcher.Group,
+    // Monotonic, from the Catalog's wall-clock deadline.
+    due: u64,
+    recipe: Bytes
+}
+
+type Stage = Opening(launcher.Request) | Assembling | Uploading(launcher.Event)
+
+type Helper {
+    op: u64,
+    said: String,
+    exit: Option[launcher.Status],
+    closed: bool
+}
+
+type Verdict = Wanted | Forgotten | Failed(launcher.Failure)
+
+type Publication {
+    admission: Admission,
+    seat: launcher.Seat,
+    members: List[launcher.CodeMember],
+    head: Option[launcher.CodeHead],
+    stage: Stage,
+    helper: Option[Helper],
+    verdict: Verdict
+}
+
+// host-run's number for the program.
+const CODE_PUBLISH_HELPER: u64 = 1
+
+const HELPER_ANSWER_BYTES: u64 = 4096
+
+// A program refuses a malformed right before its main starts.
+const HELPER_REFUSED_RIGHT: i32 = 103
+
+fn wall_due(l: State, wall: u64) -> u64 {
+    if l.wall_ms >= wall {
+        return l.now
+    }
+    int.saturating_add(l.now, order.min(wall - l.wall_ms, 18446744073709u64) * 1000000)
+}
+
+fn missing(p: Publication, why: String) -> launcher.Failure {
+    CodeMissing(clone(p.admission.recipe), clone(why))
+}
+
+fn run_helper(
+    mut l: State,
+    mut p: Publication,
+    order: launcher.CodeOrder,
+    mut out: List[Action],
+) -> bool {
+    let codec: std.codec.Codec[launcher.CodeOrder] = std.codec.of()
+    let mut input: Bytes = list.new()
+    if result.is_err(std.codec.encode(codec, mut input, order)) {
+        return false
+    }
+    let op = fresh_op(mut l)
+    p.helper = Some(Helper(op, said: "", exit: None, closed: false))
+    list.push(mut out, RunHelper(op, take input))
+    true
+}
+
+fn assemble(
+    mut l: State,
+    id: launcher.Attempt,
+    prefix: Option[launcher.CodePrefix],
+    take request: launcher.Request,
+    mut out: List[Action],
+) {
+    let Some(at) = prefix else {
+        forward_admission(mut l, id, take request, mut out)
+        return
+    }
+    if map.contains(l.publishing, id) {
+        return
+    }
+    let Some(admission) = map.get(l.attempts, id) else {
+        return
+    }
+    let mut p = Publication(
+        admission: clone(admission),
+        seat: clone(at.seat),
+        members: list.new(),
+        head: None,
+        stage: Opening(take request),
+        helper: None,
+        verdict: Wanted,
+    )
+    let _ = run_helper(mut l, mut p, OpenKey, mut out)
+    map.insert(mut l.publishing, id, take p)
+}
+
+fn code_listed(
+    mut l: State,
+    id: launcher.Attempt,
+    members: List[launcher.CodeMember],
+    head: Option[launcher.CodeHead],
+) {
+    let Some(take held) = map.remove(mut l.publishing, id) else {
+        return
+    }
+    let mut p = take held
+    if let Assembling = p.stage {
+        for member in members {
+            list.push(mut p.members, clone(member))
+        }
+        p.head = clone(head)
+    }
+    map.insert(mut l.publishing, id, take p)
+}
+
+// Takes the worker's answer when an upload must come first.
+fn upload(
+    mut l: State,
+    id: launcher.Attempt,
+    take event: launcher.Event,
+    mut out: List[Action],
+) -> Option[launcher.Event] {
+    if let AdmissionFailed(..) = event {
+        let _ = stop_publication(mut l, id, Forgotten, mut out)
+        return Some(take event)
+    }
+    let Some(take held) = map.remove(mut l.publishing, id) else {
+        return Some(take event)
+    }
+    let mut p = take held
+    let left = int.saturating_sub(p.admission.due, l.now) / 1000000
+    let mut started = false
+    if let Some(take head) = replace(mut p.head, None) {
+        let job = launcher.CodeJob(
+            seat: clone(p.seat),
+            head: take head,
+            members: replace(mut p.members, list.new()),
+            deadline_ms: left,
+        )
+        started = run_helper(mut l, mut p, Publish(take job), mut out)
+    }
+    if !started {
+        let why = missing(p, "the assembly worker listed no code objects")
+        tell(mut out, AdmissionFailed(id, take why))
+        let_go(mut l, id, mut out)
+        return None
+    }
+    p.stage = Uploading(take event)
+    map.insert(mut l.publishing, id, take p)
+    None
+}
+
+fn release_admission(mut l: State, id: launcher.Attempt, mut out: List[Action]) {
+    if stop_publication(mut l, id, Forgotten, mut out) {
+        let _ = map.remove(mut l.attempts, id)
+    } else {
+        let_go(mut l, id, mut out)
+    }
+}
+
+fn let_go(mut l: State, id: launcher.Attempt, mut out: List[Action]) {
+    collection(mut l, Release(id))
+    let _ = map.remove(mut l.attempts, id)
+    if let Some(op) = l.assembly {
+        list.push(mut out, SendAssembly(op, Release(id)))
+    }
+}
+
+// Ends one publication. While its helper lives, the reservations stay and the
+// answer waits. False when nothing of it is left to wait for.
+fn stop_publication(
+    mut l: State,
+    id: launcher.Attempt,
+    take verdict: Verdict,
+    mut out: List[Action],
+) -> bool {
+    let Some(take held) = map.remove(mut l.publishing, id) else {
+        return false
+    }
+    let mut p = take held
+    let Some(helper) = p.helper else {
+        return false
+    }
+    if let Wanted = p.verdict {
+        list.push(mut out, SignalProcess(helper.op, true))
+    }
+    p.verdict = take verdict
+    map.insert(mut l.publishing, id, take p)
+    true
+}
+
+fn publication_of(l: State, op: u64) -> Option[launcher.Attempt] {
+    for (id, p) in l.publishing {
+        if let Some(helper) = p.helper {
+            if helper.op == op {
+                return Some(id)
+            }
+        }
+    }
+    None
+}
+
+fn helper_failure(code: u64, errno: u64) -> String {
+    match code {
+        3 => "this kit has no valid code_publish",
+        13 => "this host cannot open the key that host.bucket.cred names",
+        5 => "code_publish did not accept its stream",
+        7 => "the launcher has no room for code_publish",
+        _ => "code_publish did not start (error \(errno))",
+    }
+}
+
+fn helper_report(mut l: State, report: Report, mut out: List[Action]) -> bool {
+    let op = match report {
+        ProcessStarted(op)
+            | ProcessFailed(op, ..)
+            | ProcessExited(op, ..)
+            | ChildAnswered(op, _)
+            | StreamClosed(op, _) => op,
+        _ => return false,
+    }
+    let Some(id) = publication_of(l, op) else {
+        return false
+    }
+    let mut p = option.unwrap(map.remove(mut l.publishing, id))
+    let mut helper = option.unwrap(replace(mut p.helper, None))
+    match report {
+        ProcessFailed(_, code, errno) => {
+            helper.said = helper_failure(code, errno)
+            helper.exit = Some(Code(1))
+            helper.closed = true
+        },
+        ProcessExited(_, status, _) => {
+            helper.exit = Some(status)
+            if !helper.closed {
+                list.push(mut out, DrainStream(op))
+            }
+        },
+        ChildAnswered(_, raw) => if let Ok(take text) = string.from_utf8(clone(raw)) {
+            helper.said = string.from(std.string.trim(text))
+        },
+        StreamClosed(..) => {
+            helper.closed = true
+        },
+        _ => (),
+    }
+    let over = if helper.closed {
+        helper.exit
+    } else {
+        None
+    }
+    p.helper = Some(take helper)
+    map.insert(mut l.publishing, id, take p)
+    if let Some(status) = over {
+        helper_ended(mut l, id, status, mut out)
+    }
+    true
+}
+
+fn helper_ended(
+    mut l: State,
+    id: launcher.Attempt,
+    status: launcher.Status,
+    mut out: List[Action],
+) {
+    let mut p = option.unwrap(map.remove(mut l.publishing, id))
+    let helper = option.unwrap(replace(mut p.helper, None))
+    if let Unconfirmed = status {
+        // It may still read what it was given, so its reservations never end.
+        if let Forgotten = p.verdict {} else {
+            tell(mut out, AdmissionFailed(id, missing(p, "nobody saw code_publish leave")))
+        }
+        p.verdict = Forgotten
+        p.helper = Some(take helper)
+        map.insert(mut l.publishing, id, take p)
+        return
+    }
+    match replace(mut p.verdict, Forgotten) {
+        Forgotten => let_go(mut l, id, mut out),
+        Failed(take why) => {
+            tell(mut out, AdmissionFailed(id, take why))
+            let_go(mut l, id, mut out)
+        },
+        Wanted => if let Code(0) = status {
+            match replace(mut p.stage, Assembling) {
+                Opening(take request) => {
+                    if map.contains(l.attempts, id) {
+                        p.verdict = Wanted
+                        map.insert(mut l.publishing, id, take p)
+                        forward_admission(mut l, id, take request, mut out)
+                    }
+                },
+                Uploading(take event) => tell(mut out, take event),
+                Assembling => (),
+            }
+        } else {
+            let why = if helper.said != "" {
+                clone(helper.said)
+            } else {
+                match status {
+                    Code(n) if n == HELPER_REFUSED_RIGHT => {
+                        "code_publish cannot start with the key that host.bucket.cred names"
+                    },
+                    Code(n) => "code_publish exited with \(n)",
+                    Signal(n) => "code_publish ended by signal \(n)",
+                    Unconfirmed => "",
+                }
+            }
+            tell(mut out, AdmissionFailed(id, missing(p, why)))
+            let_go(mut l, id, mut out)
+        },
+    }
+}
+
+fn due_publication(p: Publication) -> Option[u64] {
+    match (view p.verdict, view p.helper) {
+        (Wanted, Some(_)) => Some(p.admission.due),
+        _ => None,
+    }
+}
+
+fn publications_passed(mut l: State, mut out: List[Action]) {
+    let mut late: List[launcher.Attempt] = list.new()
+    for (id, p) in l.publishing {
+        if let Some(due) = due_publication(p) {
+            if due <= l.now {
+                list.push(mut late, id)
+            }
+        }
+    }
+    for id in late {
+        let why = missing(
+            option.unwrap(map.get(l.publishing, id)),
+            "the deadline passed while code_publish ran",
+        )
+        let _ = stop_publication(mut l, id, Failed(take why), mut out)
+    }
+}
+
+// A new Catalog knows no attempt of the last one.
+fn forget_publications(mut l: State, mut out: List[Action]) {
+    let mut ids: List[launcher.Attempt] = list.new()
+    for (id, _) in l.publishing {
+        list.push(mut ids, id)
+    }
+    for id in ids {
+        let _ = stop_publication(mut l, id, Forgotten, mut out)
+        let _ = map.remove(mut l.attempts, id)
+    }
+}
+
+fn next_deadline(l: State) -> Option[u64] {
+    let mut next: Option[u64] = None
+    for (_, p) in l.publishing {
+        if let Some(due) = due_publication(p) {
+            next = Some(order.min(due, option.unwrap_or(next, due)))
+        }
+    }
+    next
+}

@@ -986,10 +986,10 @@ build cache, where a power cut may turn a write into a miss, is never used for t
 3. Assembly writes the executable in staging. The host syncs it, renames it into the image store
    by digest and syncs that directory, then writes, syncs and renames the assembly record and
    syncs its directory.
-4. On a Fleet bucket host, the launcher runs `code_publish` with the seat credential to publish
-   the recipe's missing closure objects and then the recipe object under `<prefix>code/objects/`
-   with create-only PUTs before answering the assembly ([Fleet](fleet.md) FLT-6). A failure or
-   deadline timeout ends the attempt as `CodeMissing` and writes no pending record.
+4. On a Fleet bucket host, host-run starts `code_publish` with the bucket key when the launcher
+   asks. It puts the recipe's missing closure objects and then the recipe object under
+   `<prefix>code/objects/`, create-only, before the launcher answers the assembly ([Fleet](fleet.md)
+   FLT-6). A failure or deadline timeout ends the attempt as `CodeMissing`, with no pending record.
 5. The host writes, syncs and renames the attempt's **pending record**, naming the attempt and
    its assembly record, and syncs its directory. The reservations become the pending record's
    roots. Nothing after this point, preview included, runs before this sync.
@@ -4647,10 +4647,12 @@ read it from the same serving record. Fleet's claim protocol is specified in
      author's deploy is source only, without Foreign or `Exec` grants, and is refused
      before `Admit`. The host checks NEW's preview against the target and allowance, and records its identity digest.
   4. `Assemble(attempt, code_prefix)` builds and syncs the image and its assembly record; when
-     `code_prefix` is `Some`, it then publishes the recipe's closure and recipe to the Fleet
-     bucket's code prefix (`code_publish`) before answering. The isolated
-     host-run assembly worker has no bucket authority. It refuses a nonempty
-     prefix with `CodeMissing` before writing an assembly record.
+     `code_prefix` is `Some`, the launcher then publishes the recipe's closure and recipe to
+     the Fleet bucket's code prefix (`code_publish`) before answering. The assembly worker
+     has no bucket authority. It assembles, then lists every closure object to the launcher
+     with the kept prior recipes that also hold it. The helper skips an object that a
+     published prior holds. A closure the worker cannot list, or a publish that fails or
+     passes the deadline, answers `CodeMissing`.
      `Assembled(attempt, assembly, digest, fetch, assembly_ns)` answers it with the
      assembly name, the image digest and the fetch and assembly times in nanoseconds. The
      launcher then holds a reservation of the assembly for the attempt until the host
@@ -5984,7 +5986,8 @@ operator's settings decide. A secret right can.
   `runner.dns_cred(label)` gives out; `runner.secret_rights()` cannot see set 6. A
   launcher refuses a key id or secret key that holds a quote or backslash. Only a
   dedicated process takes set 6: a packed Start that carries one is refused.
-  Set 7 is a Store bucket helper's object store key pairs (`bucket_tool`, `bucket_open`):
+  Set 7 is a bucket helper's object store key pairs (`bucket_tool`, `bucket_open`,
+  `code_publish`):
   number 0 reads a Place's objects and number 1 writes the Bucket. Each is a `kdf`
   credential document as set 6's is, with a session token and its RFC 3339 `Expiration`
   for a temporary key. The runtime holds each as a sealed `Cred` that only the Runner's

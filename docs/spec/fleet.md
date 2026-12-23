@@ -1900,12 +1900,12 @@ The bucket's coordinates are public and have one source, the Fleet.
   A conflicting enrollment is denied.
 - **A host sets no coordinate.** The host settings are `host.fleet.listen` (the link
   endpoint's IP:PORT), and the bucket credential `host.bucket.cred`, a BB-6
-  `sealed:NAME` Cred source ([TLS-7](tls.md#tls-7-credential-grants)). For an enrolled or
+  Cred source ([TLS-7](tls.md#tls-7-credential-grants)). For an enrolled or
   joined host, `host.fleet.listen` is derived from the pinned enrollment (a conflicting
-  explicit value is refused); for an installed Fleet host, an unset `host.bucket.cred`
-  defaults to `sealed:fleet_bucket` (a different sealed name is refused with
-  `CredentialSourceConflict`, while non-installed contexts still have no default). Host
-  startup refuses a configured credential it cannot open.
+  explicit value is refused). `host.bucket.cred` has no default, and its only value is
+  `sealed:fleet_bucket`: host startup refuses any other value and names the setting.
+  host-run opens the sealed value when it starts the publish helper. A key it cannot open
+  refuses that deploy `CodeMissing`, and no release is recorded.
 
 Rejected: `host.bucket.endpoint`, `.name` and `.prefix` as host settings mirroring
 `fleet.bucket.*`. A host whose prefix differed from the controller's would open a Store
