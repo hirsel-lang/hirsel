@@ -1,0 +1,259 @@
+// What the bytes of a linked little-endian 64-bit Mach-O image hold, read from its load
+// commands.
+
+type Symbols: key {
+    at: u64,
+    count: u64,
+    names: u64,
+    names_end: u64
+}
+
+fn fixed_name(raw: Bytes, at: u64) -> Result[String, String] {
+    let end = parts.range_end(raw, "a Mach-O name", at, 16)?
+    let stop = option.unwrap_or(list.find_byte(raw, at, end, 0u8), end)
+    Ok(string.lossy_utf8_range(raw, at, stop))
+}
+
+fn section_class(segment: String, name: String, flags: u64) -> parts.Class {
+    if segment == "__DWARF" {
+        Debug
+    } else if name == "__unwind_info" || name == "__eh_frame" || name == "__gcc_except_tab" {
+        Unwind
+    } else if flags & 0x80000400 != 0 {
+        Text
+    } else if segment == "__TEXT" {
+        Rodata
+    } else {
+        Data
+    }
+}
+
+/// Adds a segment's stored sections and returns the memory its zero-fill sections take.
+fn segment(
+    raw: Bytes,
+    at: u64,
+    end: u64,
+    mut found: List[parts.Part],
+    mut homes: List[parts.Part],
+) -> Result[u64, String] {
+    let what = "a Mach-O segment"
+    let stored = parts.word(raw, what, at + 48, 8)?
+    parts.range_end(raw, what, parts.word(raw, what, at + 40, 8)?, stored)?
+    if parts.word(raw, what, at + 32, 8)? < stored {
+        return Error(string.from("a Mach-O segment stores more than it maps"))
+    }
+    let count = parts.word(raw, what, at + 64, 4)?
+    if at + 72 + count * 80 > end {
+        return Error(string.from("the Mach-O sections do not fit their load command"))
+    }
+    let mut zero = 0u64
+    for i in 0u64 .. count {
+        let s = at + 72 + i * 80
+        let name = fixed_name(raw, s)?
+        let owner = fixed_name(raw, s + 16)?
+        let address = parts.word(raw, what, s + 32, 8)?
+        let size = parts.word(raw, what, s + 40, 8)?
+        let flags = parts.word(raw, what, s + 64, 4)?
+        let class = section_class(owner, name, flags)
+        let full = "\(owner),\(name)"
+        list.push(
+            mut homes,
+            parts.Part(name: clone(full), class: class, at: 0, size: size, address: address),
+        )
+        let kind = flags & 255
+        if kind == 1 || kind == 12 || kind == 18 {
+            let Some(sum) = int.checked_add(zero, size) else {
+                return Error(string.from("Mach-O zero-fill memory overflows the address space"))
+            }
+            zero = sum
+        } else {
+            let from = parts.word(raw, what, s + 48, 4)?
+            parts.add(raw, mut found, full, class, from, size, address)?
+        }
+    }
+    Ok(zero)
+}
+
+/// Functions by the symbols of the code sections. A symbol has no size, so a function ends at
+/// the next symbol or at the end of its section.
+fn functions(
+    raw: Bytes,
+    symbols: Symbols,
+    homes: List[parts.Part],
+) -> Result[List[parts.Function], String] {
+    let what = "a Mach-O symbol"
+    let mut starts: List[(u64, u64, u64)] = list.new()
+    for i in 0u64 .. symbols.count {
+        let at = symbols.at + i * 16
+        let kind = parts.word(raw, what, at + 4, 1)?
+        let home = parts.word(raw, what, at + 5, 1)?
+        if kind & 0xe0 != 0 || kind & 14 != 14 || home == 0 || home > list.len(homes) {
+            continue
+        }
+        if homes[home - 1].class == Text {
+            let name = parts.word(raw, what, at, 4)?
+            list.push(mut starts, (home, parts.word(raw, what, at + 8, 8)?, name))
+        }
+    }
+    list.sort_ordered(mut starts)
+    let mut out: List[parts.Function] = list.new()
+    let count = list.len(starts)
+    for i in 0u64 .. count {
+        let (home, address, name) = starts[i]
+        if i > 0 && starts[i - 1].0 == home && starts[i - 1].1 == address {
+            continue
+        }
+        let owner = view homes[home - 1]
+        let mut end = int.saturating_add(owner.address, owner.size)
+        for j in i + 1 .. count {
+            if starts[j].0 != home {
+                break
+            }
+            if starts[j].1 != address {
+                end = starts[j].1
+                break
+            }
+        }
+        if address < owner.address || end <= address {
+            continue
+        }
+        list.push(
+            mut out,
+            parts.Function(
+                section: clone(owner.name),
+                name: parts.cstring(raw, what, symbols.names + name, symbols.names_end)?,
+                size: end - address,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+pub fn read(raw: Bytes) -> Result[parts.Layout, String] {
+    let head = "Mach-O header"
+    let machine = match parts.word(raw, head, 4, 4)? {
+        0x100000c => "aarch64",
+        0x1000007 => "x86_64",
+        _ => return Error(string.from("unknown Mach-O processor")),
+    }
+    let kind = parts.word(raw, head, 12, 4)?
+    if kind != 2 && kind != 6 && kind != 8 {
+        return Error(string.from("not a linked Mach-O image"))
+    }
+    let count = parts.word(raw, head, 16, 4)?
+    let end = parts.range_end(raw, "Mach-O load commands", 32, parts.word(raw, head, 20, 4)?)?
+    let mut found: List[parts.Part] = list.new()
+    parts.add(raw, mut found, "headers", Headers, 0, end, 0)?
+    let mut homes: List[parts.Part] = list.new()
+    let mut needed: List[String] = list.new()
+    let mut symbols: Option[Symbols] = None
+    let mut zero_fill = 0u64
+    let mut system = "unknown"
+    let what = "a Mach-O load command"
+    let mut at = 32u64
+    for _ in 0u64 .. count {
+        let command = parts.word(raw, what, at, 4)?
+        let size = parts.word(raw, what, at + 4, 4)?
+        if size < 8 || at + size > end {
+            return Error("\(what) does not fit the header")
+        }
+        let least = match command & 0x7fffffff {
+            0x19 => 72u64,
+            2 => 24,
+            11 => 80,
+            0x22 => 48,
+            0xc | 0x18 | 0x1f | 0x20 | 0x23 => 24,
+            0x32 => 12,
+            0x1d | 0x1e | 0x26 | 0x29 | 0x2b | 0x2e | 0x33 | 0x34 => 16,
+            _ => 8,
+        }
+        if size < least {
+            return Error("\(what) is too short")
+        }
+        match command & 0x7fffffff {
+            0x19 => {
+                let zero = segment(raw, at, at + size, mut found, mut homes)?
+                let Some(sum) = int.checked_add(zero_fill, zero) else {
+                    return Error(string.from("Mach-O zero-fill memory overflows the address space"))
+                }
+                zero_fill = sum
+            },
+            2 => {
+                let from = parts.word(raw, what, at + 8, 4)?
+                let n = parts.word(raw, what, at + 12, 4)?
+                let names = parts.word(raw, what, at + 16, 4)?
+                let names_size = parts.word(raw, what, at + 20, 4)?
+                parts.add(raw, mut found, "symbol table", Symbols, from, n * 16, 0)?
+                parts.add(raw, mut found, "symbol names", Symbols, names, names_size, 0)?
+                symbols = Some(Symbols(
+                    at: from,
+                    count: n,
+                    names: names,
+                    names_end: names + names_size,
+                ))
+            },
+            11 => {
+                let from = parts.word(raw, what, at + 56, 4)?
+                let n = parts.word(raw, what, at + 60, 4)?
+                parts.add(raw, mut found, "indirect symbols", Symbols, from, n * 4, 0)?
+            },
+            0x22 => {
+                for (
+                    i,
+                    name,
+                ) in [
+                    (0u64, "rebase table"),
+                    (1u64, "bind table"),
+                    (2u64, "weak bind table"),
+                    (3u64, "lazy bind table"),
+                    (4u64, "export table"),
+                ] {
+                    let from = parts.word(raw, what, at + 8 + i * 8, 4)?
+                    let n = parts.word(raw, what, at + 12 + i * 8, 4)?
+                    parts.add(raw, mut found, name, Other, from, n, 0)?
+                }
+            },
+            0xc | 0x18 | 0x1f | 0x20 | 0x23 => {
+                let name = parts.word(raw, what, at + 8, 4)?
+                list.push(
+                    mut needed,
+                    parts.cstring(raw, "a Mach-O library name", at + name, at + size)?,
+                )
+            },
+            0x32 => {
+                system = match parts.word(raw, what, at + 8, 4)? {
+                    1 => "macos",
+                    2 => "ios",
+                    7 => "ios-simulator",
+                    _ => "unknown",
+                }
+            },
+            0x1d | 0x1e | 0x26 | 0x29 | 0x2b | 0x2e | 0x33 | 0x34 => {
+                let name = match command & 0x7fffffff {
+                    0x1d => "code signature",
+                    0x26 => "function starts",
+                    0x33 => "export table",
+                    0x34 => "chained fixups",
+                    _ => "link edit data",
+                }
+                let from = parts.word(raw, what, at + 8, 4)?
+                parts.add(raw, mut found, name, Other, from, parts.word(raw, what, at + 12, 4)?, 0)?
+            },
+            _ => {},
+        }
+        at += size
+    }
+    let named = match symbols {
+        Some(s) => functions(raw, s, homes)?,
+        None => list.new(),
+    }
+    Ok(parts.Layout(
+        target: "\(machine)-\(system)",
+        complete: true,
+        parts: parts.fill(raw, take found)?,
+        zero_fill: Some(zero_fill),
+        external: None,
+        needed: needed,
+        functions: named,
+    ))
+}

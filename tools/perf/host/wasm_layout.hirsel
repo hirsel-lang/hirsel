@@ -1,0 +1,230 @@
+// What the bytes of a WebAssembly module hold, read from its sections. Constants share the data
+// section with writable data and the engine keeps unwind state, so neither has a size here.
+
+fn text(raw: Bytes, what: String, at: u64, end: u64) -> Result[(String, u64), String] {
+    let (size, from) = parts.uleb(raw, what, at, end)?
+    let Some(stop) = int.checked_add(from, size) else {
+        return Error("\(what) overflows")
+    }
+    if stop > end {
+        return Error("\(what) does not fit its section")
+    }
+    Ok((string.lossy_utf8_range(raw, from, stop), stop))
+}
+
+fn limits(raw: Bytes, at: u64, end: u64) -> Result[(bool, u64), String] {
+    let what = "a Wasm limit"
+    let (flags, least) = parts.uleb(raw, what, at, end)?
+    let mut next = parts.uleb(raw, what, least, end)?.1
+    if flags & 1 != 0 {
+        next = parts.uleb(raw, what, next, end)?.1
+    }
+    Ok((flags & 4 != 0, next))
+}
+
+type Imports: key {
+    modules: List[String],
+    functions: u64,
+    wide: bool
+}
+
+fn imports(raw: Bytes, from: u64, end: u64) -> Result[Imports, String] {
+    let what = "a Wasm import"
+    let mut out = Imports(modules: list.new(), functions: 0, wide: false)
+    let (count, first) = parts.uleb(raw, what, from, end)?
+    let mut at = first
+    for _ in 0u64 .. count {
+        let (module, field_at) = text(raw, what, at, end)?
+        let kind_at = text(raw, what, field_at, end)?.1
+        if !list.contains(out.modules, module) {
+            list.push(mut out.modules, take module)
+        }
+        let kind = parts.word(raw, what, kind_at, 1)?
+        at = kind_at + 1
+        match kind {
+            0 => {
+                out.functions += 1
+                at = parts.uleb(raw, what, at, end)?.1
+            },
+            1 => {
+                at = limits(raw, at + 1, end)?.1
+            },
+            2 => {
+                let (wide, next) = limits(raw, at, end)?
+                out.wide = out.wide || wide
+                at = next
+            },
+            3 => {
+                at += 2
+            },
+            4 => {
+                at = parts.uleb(raw, what, at + 1, end)?.1
+            },
+            _ => return Error("\(what) has an unknown kind"),
+        }
+    }
+    if at != end {
+        return Error(string.from("the Wasm imports do not fill their section"))
+    }
+    Ok(out)
+}
+
+/// The size of each function body, its length prefix included.
+fn bodies(raw: Bytes, from: u64, end: u64) -> Result[List[u64], String] {
+    let what = "a Wasm function body"
+    let mut out: List[u64] = list.new()
+    let (count, first) = parts.uleb(raw, what, from, end)?
+    let mut at = first
+    for _ in 0u64 .. count {
+        let (size, body) = parts.uleb(raw, what, at, end)?
+        if size > end - body {
+            return Error("\(what) does not fit its section")
+        }
+        list.push(mut out, body + size - at)
+        at = body + size
+    }
+    if at != end {
+        return Error(string.from("the Wasm function bodies do not fill their section"))
+    }
+    Ok(out)
+}
+
+/// Function names by function index.
+fn names(raw: Bytes, from: u64, end: u64) -> Result[List[(u64, String)], String] {
+    let what = "a Wasm function name"
+    let mut out: List[(u64, String)] = list.new()
+    let mut at = from
+    while at < end {
+        let kind = parts.word(raw, what, at, 1)?
+        let (size, body) = parts.uleb(raw, what, at + 1, end)?
+        if size > end - body {
+            return Error(string.from("the Wasm names do not fit their section"))
+        }
+        at = body + size
+        if kind != 1 {
+            continue
+        }
+        let (count, first) = parts.uleb(raw, what, body, at)?
+        let mut next = first
+        for _ in 0u64 .. count {
+            let (index, name_at) = parts.uleb(raw, what, next, at)?
+            let (name, after) = text(raw, what, name_at, at)?
+            list.push(mut out, (index, name))
+            next = after
+        }
+    }
+    Ok(out)
+}
+
+fn section_name(id: u64) -> Option[String] {
+    let names: List[
+        String,
+    ] = [
+        "custom",
+        "type",
+        "import",
+        "function",
+        "table",
+        "memory",
+        "global",
+        "export",
+        "start",
+        "element",
+        "code",
+        "data",
+        "data count",
+        "tag",
+    ]
+    if id >= list.len(names) {
+        return None
+    }
+    Some(clone(names[id]))
+}
+
+pub fn read(raw: Bytes) -> Result[parts.Layout, String] {
+    if parts.word(raw, "Wasm header", 4, 4)? != 1 {
+        return Error(string.from("not a version 1 Wasm module"))
+    }
+    let what = "a Wasm section"
+    let total = list.len(raw)
+    let mut found: List[parts.Part] = list.new()
+    parts.add(raw, mut found, "module header", Headers, 0, 8, 0)?
+    let mut imported = Imports(modules: list.new(), functions: 0, wide: false)
+    let mut sizes: List[u64] = list.new()
+    let mut named: List[(u64, String)] = list.new()
+    let mut external: Option[String] = None
+    let mut at = 8u64
+    while at < total {
+        let id = parts.word(raw, what, at, 1)?
+        let (size, body) = parts.uleb(raw, what, at + 1, total)?
+        let Some(known) = section_name(id) else {
+            return Error("\(what) has an unknown id")
+        }
+        let end = parts.range_end(raw, what, body, size)?
+        parts.add(raw, mut found, "section headers", Headers, at, body - at, 0)?
+        let mut name = clone(known)
+        let mut class: parts.Class = Other
+        match id {
+            0 => {
+                let (custom, rest) = text(raw, "a Wasm section name", body, end)?
+                if custom == "name" {
+                    class = Symbols
+                    named = names(raw, rest, end)?
+                } else if string.starts_with(custom, ".debug_") {
+                    class = Debug
+                } else if custom == "sourceMappingURL" || custom == "external_debug_info" {
+                    let (file, _) = text(raw, "a Wasm debug location", rest, end)?
+                    external = Some(file)
+                }
+                name = custom
+            },
+            2 => {
+                imported = imports(raw, body, end)?
+            },
+            5 => {
+                let (count, first) = parts.uleb(raw, what, body, end)?
+                if count > 0 {
+                    imported.wide = imported.wide || limits(raw, first, end)?.0
+                }
+            },
+            10 => {
+                class = Text
+                sizes = bodies(raw, body, end)?
+            },
+            11 => {
+                class = Data
+            },
+            _ => {},
+        }
+        parts.add(raw, mut found, name, class, body, size, 0)?
+        at = end
+    }
+    let mut functions: List[parts.Function] = list.new()
+    for (index, name) in named {
+        if index >= imported.functions && index - imported.functions < list.len(sizes) {
+            list.push(
+                mut functions,
+                parts.Function(
+                    section: string.from("code"),
+                    name: clone(name),
+                    size: sizes[index - imported.functions],
+                ),
+            )
+        }
+    }
+    Ok(parts.Layout(
+        target: string.from(
+            if imported.wide {
+                "wasm64"
+            } else {
+                "wasm32"
+            },
+        ),
+        complete: true,
+        parts: parts.fill(raw, take found)?,
+        zero_fill: None,
+        external: external,
+        needed: clone(imported.modules),
+        functions: functions,
+    ))
+}

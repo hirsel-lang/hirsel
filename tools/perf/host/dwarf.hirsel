@@ -1,0 +1,170 @@
+// The functions DWARF names, with their addresses and sizes. Units before version 5 that use
+// only the common forms are read. Any other unit is passed over: a function it names stays part
+// of its section's row.
+
+pub type Named: key {
+    name: String,
+    address: u64,
+    size: u64
+}
+
+/// One abbreviation: its tag and its (attribute, form) pairs.
+type Shape: key {
+    tag: u64,
+    fields: List[(u64, u64)]
+}
+
+const SUBPROGRAM: u64 = 0x2e
+
+fn shapes(raw: Bytes, at: u64, end: u64) -> Result[Map[u64, Shape], String] {
+    let what = "a DWARF abbreviation"
+    let mut out: Map[u64, Shape] = map.new()
+    let mut i = at
+    loop {
+        let (code, tag_at) = parts.uleb(raw, what, i, end)?
+        if code == 0 {
+            return Ok(out)
+        }
+        let (tag, children) = parts.uleb(raw, what, tag_at, end)?
+        i = children + 1
+        let mut fields: List[(u64, u64)] = list.new()
+        loop {
+            let (attribute, form_at) = parts.uleb(raw, what, i, end)?
+            let (form, next) = parts.uleb(raw, what, form_at, end)?
+            i = next
+            if attribute == 0 && form == 0 {
+                break
+            }
+            list.push(mut fields, (attribute, form))
+        }
+        map.insert(mut out, code, Shape(tag: tag, fields: fields))
+    }
+}
+
+/// The value of a field and the offset after it: a number, or where an inline string starts.
+/// None for a form this reader does not know.
+fn field(raw: Bytes, form: u64, at: u64, end: u64) -> Result[Option[(u64, u64)], String] {
+    let what = "a DWARF attribute"
+    let width = match form {
+        0x01 | 0x07 | 0x14 | 0x20 => 8u64,
+        0x06 | 0x0e | 0x10 | 0x13 | 0x17 => 4u64,
+        0x05 | 0x12 => 2u64,
+        0x0b | 0x0c | 0x11 => 1u64,
+        0x19 => 0u64,
+        0x08 => {
+            let Some(stop) = list.find_byte(raw, at, end, 0u8) else {
+                return Error("\(what) has no end")
+            }
+            return Ok(Some((at, stop + 1)))
+        },
+        0x0d | 0x0f | 0x15 => {
+            return Ok(Some(parts.uleb(raw, what, at, end)?))
+        },
+        0x09 | 0x18 => {
+            let (size, from) = parts.uleb(raw, what, at, end)?
+            return Ok(Some((size, parts.range_end(raw, what, from, size)?)))
+        },
+        _ => return Ok(None),
+    }
+    let next = parts.range_end(raw, what, at, width)?
+    Ok(Some((parts.word(raw, what, at, width)?, next)))
+}
+
+pub fn functions(
+    raw: Bytes,
+    find: scoped fn(String) -> Option[(u64, u64)],
+) -> Result[List[Named], String] {
+    let mut out: List[Named] = list.new()
+    let (
+        Some((info, info_end)),
+        Some((abbrev, abbrev_end)),
+        Some((strs, strs_end)),
+    ) = (find(".debug_info"), find(".debug_abbrev"), find(".debug_str")) else {
+        return Ok(out)
+    }
+    let what = "a DWARF unit"
+    let mut at = info
+    while at < info_end {
+        let size = parts.word(raw, what, at, 4)?
+        if size >= 0xfffffff0 {
+            break
+        }
+        let end = parts.range_end(raw, what, at + 4, size)?
+        if end > info_end || size < 7 {
+            return Error("\(what) does not fit its section")
+        }
+        let version = parts.word(raw, what, at + 4, 2)?
+        let table = parts.word(raw, what, at + 6, 4)?
+        if version >= 2 && version < 5 && raw[at + 10] == 8u8 {
+            let from = parts.range_end(raw, what, abbrev, table)?
+            unit(raw, shapes(raw, from, abbrev_end)?, at + 11, end, (strs, strs_end), mut out)?
+        }
+        at = end
+    }
+    Ok(out)
+}
+
+fn unit(
+    raw: Bytes,
+    known: Map[u64, Shape],
+    from: u64,
+    end: u64,
+    strs: (u64, u64),
+    mut out: List[Named],
+) -> Result[(), String] {
+    let mut i = from
+    while i < end {
+        let (code, next) = parts.uleb(raw, "a DWARF entry", i, end)?
+        i = next
+        if code == 0 {
+            continue
+        }
+        let Some(shape) = map.get(known, code) else {
+            return Error(string.from("a DWARF entry has no abbreviation"))
+        }
+        let mut name: Option[String] = None
+        let mut address: Option[u64] = None
+        let mut high: Option[(u64, bool)] = None
+        for (attribute, form) in shape.fields {
+            let Some((value, after)) = field(raw, form, i, end)? else {
+                return Ok(())
+            }
+            i = after
+            if shape.tag != SUBPROGRAM {
+                continue
+            }
+            match attribute {
+                0x03 => {
+                    name = Some(
+                        if form == 0x08 {
+                            parts.cstring(raw, "a DWARF name", value, end)?
+                        } else {
+                            let Some(name_at) = int.checked_add(strs.0, value) else {
+                                return Error(string.from("a DWARF name overflows"))
+                            }
+                            parts.cstring(raw, "a DWARF name", name_at, strs.1)?
+                        },
+                    )
+                },
+                0x11 => {
+                    address = Some(value)
+                },
+                0x12 => {
+                    high = Some((value, form == 0x01))
+                },
+                _ => {},
+            }
+        }
+        if let (Some(n), Some(a), Some((h, absolute))) = (name, address, high) {
+            let size = if absolute {
+                int.saturating_sub(h, a)
+            } else {
+                h
+            }
+            if size > 0 {
+                list.push(mut out, Named(name: clone(n), address: a, size: size))
+            }
+        }
+    }
+    Ok(())
+}

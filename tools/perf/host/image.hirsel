@@ -1,0 +1,222 @@
+// The size of a finished ELF, Mach-O or Wasm image by what its bytes hold, and what made one
+// image larger than another.
+
+/// The class sizes that are present add up to `total`, the length of the file. A class is None
+/// when the format or `basis` cannot tell it apart, and then its bytes are in another class.
+/// `zero_fill` is memory the loader clears and is in no file byte. `basis` is `sections`, or
+/// `segments` for an image whose section table was removed.
+pub type Image: key {
+    sha256: String,
+    format: String,
+    target: String,
+    basis: String,
+    total: u64,
+    text: Option[u64],
+    rodata: Option[u64],
+    data: Option[u64],
+    unwind: Option[u64],
+    symbols: Option[u64],
+    debug: Option[u64],
+    headers: Option[u64],
+    padding: Option[u64],
+    other: Option[u64],
+    zero_fill: Option[u64],
+    debug_info: String,
+    debug_file: Option[String],
+    needed: List[String]
+}
+
+/// One section, or one function of it when `function` names it. A section's row includes its
+/// functions' bytes. Header, padding and unexplained bytes have rows named for their class.
+pub type Growth: key {
+    class: String,
+    section: String,
+    function: Option[String],
+    before: u64,
+    after: u64
+}
+
+fn layout(raw: Bytes) -> Result[(String, parts.Layout), String] {
+    if elf.is_elf(raw) {
+        return Ok((string.from("elf"), elf_layout.read(raw)?))
+    }
+    match parts.word(raw, "the file", 0, 4)? {
+        0xfeedfacf => Ok((string.from("macho"), macho_layout.read(raw)?)),
+        0x6d736100 => Ok((string.from("wasm"), wasm_layout.read(raw)?)),
+        0xbebafeca | 0xbfbafeca => {
+            Error(string.from("a universal file holds several images; read one of them"))
+        },
+        _ => Error(string.from("not an ELF64, 64-bit Mach-O or Wasm image")),
+    }
+}
+
+fn basis(l: parts.Layout) -> String {
+    string.from(
+        if l.complete {
+            "sections"
+        } else {
+            "segments"
+        },
+    )
+}
+
+fn class_size(l: parts.Layout, wasm: bool, class: parts.Class) -> Option[u64] {
+    let absent = match class {
+        Unwind => wasm || !l.complete,
+        Symbols | Debug => !l.complete,
+        Rodata => wasm,
+        _ => false,
+    }
+    if absent {
+        return None
+    }
+    let mut sum = 0u64
+    for p in l.parts {
+        if p.class == class {
+            sum += p.size
+        }
+    }
+    Some(sum)
+}
+
+pub fn read(raw: Bytes) -> Result[Image, String] {
+    let (format, l) = layout(raw)?
+    let wasm = format == "wasm"
+    let debug = class_size(l, wasm, Debug)
+    let debug_info = if option.unwrap_or(debug, 0u64) > 0 {
+        "embedded"
+    } else if option.is_some(l.external) {
+        "external"
+    } else {
+        "none"
+    }
+    Ok(Image(
+        sha256: std.sha256.hex(raw),
+        format: clone(format),
+        target: clone(l.target),
+        basis: basis(l),
+        total: list.len(raw),
+        text: class_size(l, wasm, Text),
+        rodata: class_size(l, wasm, Rodata),
+        data: class_size(l, wasm, Data),
+        unwind: class_size(l, wasm, Unwind),
+        symbols: class_size(l, wasm, Symbols),
+        debug: debug,
+        headers: class_size(l, wasm, Headers),
+        padding: class_size(l, wasm, Padding),
+        other: class_size(l, wasm, Other),
+        zero_fill: l.zero_fill,
+        debug_info: string.from(debug_info),
+        debug_file: clone(l.external),
+        needed: clone(l.needed),
+    ))
+}
+
+type Row: key {
+    class: parts.Class,
+    section: String,
+    function: Option[String]
+}
+
+fn add(mut rows: Map[Row, (u64, u64)], take row: Row, size: u64, after: bool) {
+    let (b, a) = map.get_or(rows, row, (0u64, 0u64))
+    map.put(
+        mut rows,
+        take row,
+        if after {
+            (b, a + size)
+        } else {
+            (b + size, a)
+        },
+    )
+}
+
+fn count(l: parts.Layout, mut rows: Map[Row, (u64, u64)], after: bool) {
+    let mut classes: Map[String, parts.Class] = map.new()
+    for p in l.parts {
+        let name = if p.class == Headers {
+            parts.class_name(Headers)
+        } else {
+            clone(p.name)
+        }
+        add(mut rows, Row(class: p.class, section: name, function: None), p.size, after)
+        map.put(mut classes, clone(p.name), p.class)
+    }
+    for f in l.functions {
+        add(
+            mut rows,
+            Row(
+                class: map.get_or(classes, f.section, Text),
+                section: clone(f.section),
+                function: Some(clone(f.name)),
+            ),
+            f.size,
+            after,
+        )
+    }
+}
+
+/// The sections that grew, largest growth first, then the functions that grew, likewise. Each
+/// list has at most `limit` rows. Functions come from the symbols and debug information the
+/// images carry, so an image without them has section rows only.
+pub fn growth(before: Bytes, after: Bytes, limit: u64) -> Result[List[Growth], String] {
+    let (old_format, old) = layout(before)?
+    let (new_format, new) = layout(after)?
+    if old_format != new_format || old.target != new.target || old.complete != new.complete {
+        return Error(
+            "a \(old.target) image read by \(basis(old)) does not compare with a \(new.target) image read by \(basis(new))",
+        )
+    }
+    let mut rows: Map[Row, (u64, u64)] = map.new()
+    count(old, mut rows, false)
+    count(new, mut rows, true)
+    let mut grown: List[Growth] = list.new()
+    for (row, (b, a)) in rows {
+        if a > b {
+            list.push(
+                mut grown,
+                Growth(
+                    class: parts.class_name(row.class),
+                    section: clone(row.section),
+                    function: clone(row.function),
+                    before: b,
+                    after: a,
+                ),
+            )
+        }
+    }
+    list.sort(
+        mut grown,
+        fn(x: Growth, y: Growth) -> Order {
+            larger(x, y)
+        },
+    )
+    let mut out: List[Growth] = list.new()
+    let mut taken = (0u64, 0u64)
+    for g in grown {
+        if option.is_none(g.function) && taken.0 < limit {
+            taken.0 += 1
+            list.push(mut out, clone(g))
+        } else if option.is_some(g.function) && taken.1 < limit {
+            taken.1 += 1
+            list.push(mut out, clone(g))
+        }
+    }
+    Ok(out)
+}
+
+fn larger(x: Growth, y: Growth) -> Order {
+    let kind = order.compare(option.is_some(x.function), option.is_some(y.function))
+    if kind != Equal {
+        return kind
+    }
+    let size = order.compare(y.after - y.before, x.after - x.before)
+    if size != Equal {
+        return size
+    }
+    let section = order.compare(x.section, y.section)
+    if section != Equal {
+        return section
+    }
+    order.compare(option.unwrap_or(x.function, ""), option.unwrap_or(y.function, ""))
+}

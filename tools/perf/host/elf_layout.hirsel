@@ -1,0 +1,363 @@
+// What the bytes of a linked little-endian ELF64 image hold. The section table says so when
+// there is one. A stripped table leaves the program headers, which tell code, read-only data and
+// writable data apart and nothing finer.
+
+const NOBITS: u64 = 8
+
+const SYMTAB: u64 = 2
+
+const LOAD: u64 = 1
+
+const DYNAMIC: u64 = 2
+
+type Section: key {
+    name: String,
+    kind: u64,
+    flags: u64,
+    address: u64,
+    at: u64,
+    size: u64,
+    link: u64
+}
+
+type Segment: key {
+    kind: u64,
+    flags: u64,
+    at: u64,
+    address: u64,
+    stored: u64,
+    memory: u64
+}
+
+/// A header table: where it starts, the width of an entry and how many it has.
+type Table: key {
+    at: u64,
+    width: u64,
+    count: u64
+}
+
+fn header_table(
+    raw: Bytes,
+    what: String,
+    at: u64,
+    width_at: u64,
+    least: u64,
+) -> Result[Table, String] {
+    let start = parts.word(raw, what, at, 8)?
+    let width = parts.word(raw, what, width_at, 2)?
+    let count = parts.word(raw, what, width_at + 2, 2)?
+    if start == 0 && count == 0 {
+        return Ok(Table(at: 0, width: least, count: 0))
+    }
+    if start == 0 || count == 0 || count >= 0xff00 || width < least {
+        return Error("invalid \(what)")
+    }
+    parts.range_end(raw, what, start, count * width)?
+    Ok(Table(at: start, width: width, count: count))
+}
+
+fn read_sections(raw: Bytes, t: Table) -> Result[List[Section], String] {
+    let what = "ELF64 section header table"
+    let mut out: List[Section] = list.new()
+    let mut names: List[u64] = list.new()
+    for i in 0u64 .. t.count {
+        let at = t.at + i * t.width
+        list.push(mut names, parts.word(raw, what, at, 4)?)
+        list.push(
+            mut out,
+            Section(
+                name: string.from(""),
+                kind: parts.word(raw, what, at + 4, 4)?,
+                flags: parts.word(raw, what, at + 8, 8)?,
+                address: parts.word(raw, what, at + 16, 8)?,
+                at: parts.word(raw, what, at + 24, 8)?,
+                size: parts.word(raw, what, at + 32, 8)?,
+                link: parts.word(raw, what, at + 40, 4)?,
+            ),
+        )
+    }
+    if t.count == 0 {
+        return Ok(out)
+    }
+    let index = parts.word(raw, what, 0x3e, 2)?
+    if index >= t.count {
+        return Error(string.from("the ELF64 section names are in no section"))
+    }
+    let (from, size) = (out[index].at, out[index].size)
+    let end = parts.range_end(raw, "ELF64 section names", from, size)?
+    for i in 1u64 .. t.count {
+        let Some(at) = int.checked_add(from, names[i]) else {
+            return Error(string.from("an ELF64 section name overflows the address space"))
+        }
+        out[i].name = parts.cstring(raw, "an ELF64 section name", at, end)?
+    }
+    Ok(out)
+}
+
+fn read_segments(raw: Bytes, t: Table) -> Result[List[Segment], String] {
+    let what = "ELF64 program header table"
+    let mut out: List[Segment] = list.new()
+    for i in 0u64 .. t.count {
+        let at = t.at + i * t.width
+        let s = Segment(
+            kind: parts.word(raw, what, at, 4)?,
+            flags: parts.word(raw, what, at + 4, 4)?,
+            at: parts.word(raw, what, at + 8, 8)?,
+            address: parts.word(raw, what, at + 16, 8)?,
+            stored: parts.word(raw, what, at + 32, 8)?,
+            memory: parts.word(raw, what, at + 40, 8)?,
+        )
+        if s.kind == LOAD {
+            parts.range_end(raw, "a loaded ELF64 segment", s.at, s.stored)?
+            if s.memory < s.stored {
+                return Error(string.from("a loaded ELF64 segment stores more than it maps"))
+            }
+        }
+        list.push(mut out, s)
+    }
+    Ok(out)
+}
+
+fn section_class(s: Section, symbol_names: bool) -> parts.Class {
+    if s.flags & 2 == 0 {
+        return if s.kind == SYMTAB || symbol_names {
+            Symbols
+        } else if string.starts_with(s.name, ".debug") || string.starts_with(s.name, ".zdebug") {
+            Debug
+        } else if s.name == ".shstrtab" {
+            Headers
+        } else {
+            Other
+        }
+    }
+    if s.flags & 4 != 0 {
+        Text
+    } else if string.starts_with(s.name, ".eh_frame") || s.name == ".gcc_except_table" {
+        Unwind
+    } else if s.flags & 1 != 0 {
+        Data
+    } else {
+        Rodata
+    }
+}
+
+/// Splits each loaded segment around the header tables it maps.
+fn segment_parts(
+    raw: Bytes,
+    segments: List[Segment],
+    mut out: List[parts.Part],
+) -> Result[(), String] {
+    let mut headers: List[(u64, u64)] = list.new()
+    for p in out {
+        list.push(mut headers, (p.at, p.at + p.size))
+    }
+    list.sort_ordered(mut headers)
+    for s in segments {
+        if s.kind != LOAD {
+            continue
+        }
+        let (name, class): (String, parts.Class) = if s.flags & 1 != 0 {
+            (string.from("code segment"), Text)
+        } else if s.flags & 2 != 0 {
+            (string.from("writable segment"), Data)
+        } else {
+            (string.from("read-only segment"), Rodata)
+        }
+        let end = s.at + s.stored
+        let mut at = s.at
+        for (from, to) in headers {
+            if to <= at || from >= end {
+                continue
+            }
+            if from > at {
+                parts.add(raw, mut out, name, class, at, from - at, s.address + (at - s.at))?
+            }
+            at = to
+        }
+        if at < end {
+            parts.add(raw, mut out, name, class, at, end - at, s.address + (at - s.at))?
+        }
+    }
+    Ok(())
+}
+
+/// The libraries the dynamic loader must find, in the order the image names them.
+fn needed(raw: Bytes, segments: List[Segment]) -> Result[List[String], String] {
+    let what = "the ELF64 dynamic table"
+    let mut out: List[String] = list.new()
+    let mut names: List[u64] = list.new()
+    let mut table = 0u64
+    let mut size = 0u64
+    for s in segments {
+        if s.kind != DYNAMIC {
+            continue
+        }
+        let end = parts.range_end(raw, what, s.at, s.stored)?
+        let mut at = s.at
+        while end - at >= 16 {
+            let tag = parts.word(raw, what, at, 8)?
+            let value = parts.word(raw, what, at + 8, 8)?
+            match tag {
+                0 => break,
+                1 => list.push(mut names, value),
+                5 => {
+                    table = value
+                },
+                10 => {
+                    size = value
+                },
+                _ => {},
+            }
+            at += 16
+        }
+    }
+    if list.is_empty(names) {
+        return Ok(out)
+    }
+    for s in segments {
+        if s.kind != LOAD || table < s.address || table - s.address >= s.stored {
+            continue
+        }
+        let from = s.at + (table - s.address)
+        let end = parts.range_end(raw, "the ELF64 dynamic names", from, size)?
+        for n in names {
+            if n >= size {
+                return Error(string.from("an ELF64 library name is outside the dynamic names"))
+            }
+            list.push(mut out, parts.cstring(raw, "an ELF64 library name", from + n, end)?)
+        }
+        return Ok(out)
+    }
+    Error(string.from("the ELF64 dynamic names are in no loaded segment"))
+}
+
+/// Functions of the symbol table, then those only the debug information names.
+fn functions(raw: Bytes, sections: List[Section]) -> Result[List[parts.Function], String] {
+    let what = "an ELF64 symbol"
+    let mut out: List[parts.Function] = list.new()
+    let mut seen: Map[u64, bool] = map.new()
+    for s in sections {
+        if s.kind != SYMTAB {
+            continue
+        }
+        if s.link >= list.len(sections) {
+            return Error(string.from("the ELF64 symbol names are in no section"))
+        }
+        let names = view sections[s.link]
+        let end = parts.range_end(raw, "the ELF64 symbol names", names.at, names.size)?
+        for i in 0u64 .. s.size / 24 {
+            let at = s.at + i * 24
+            let kind = parts.word(raw, what, at + 4, 1)? & 15
+            let home = parts.word(raw, what, at + 6, 2)?
+            let address = parts.word(raw, what, at + 8, 8)?
+            let size = parts.word(raw, what, at + 16, 8)?
+            if kind != 2 || home == 0 || home >= list.len(sections) || size == 0 {
+                continue
+            }
+            if map.contains(seen, address) {
+                continue
+            }
+            map.insert(mut seen, address, true)
+            let name_at = names.at + parts.word(raw, what, at, 4)?
+            list.push(
+                mut out,
+                parts.Function(
+                    section: clone(sections[home].name),
+                    name: parts.cstring(raw, what, name_at, end)?,
+                    size: size,
+                ),
+            )
+        }
+    }
+    for f in dwarf.functions(
+        raw,
+        fn(name: String) -> Option[(u64, u64)] {
+            stored(sections, name)
+        },
+    )? {
+        if map.contains(seen, f.address) {
+            continue
+        }
+        for s in sections {
+            if s.flags & 4 != 0 && f.address >= s.address && f.address - s.address < s.size {
+                list.push(
+                    mut out,
+                    parts.Function(section: clone(s.name), name: clone(f.name), size: f.size),
+                )
+                map.insert(mut seen, f.address, true)
+                break
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn stored(sections: List[Section], name: String) -> Option[(u64, u64)] {
+    for s in sections {
+        if s.name == name && s.kind != NOBITS {
+            return Some((s.at, s.at + s.size))
+        }
+    }
+    None
+}
+
+pub fn read(raw: Bytes) -> Result[parts.Layout, String] {
+    if !elf.is_elf(raw) || list.len(raw) < 64 || raw[4u64] != 2u8 || raw[5u64] != 1u8 {
+        return Error(string.from("not a little-endian ELF64 file"))
+    }
+    let kind = parts.word(raw, "ELF64 header", 0x10, 2)?
+    if kind != 2 && kind != 3 {
+        return Error(string.from("not a linked ELF64 image"))
+    }
+    let machine = parts.word(raw, "ELF64 header", 0x12, 2)?
+    let target = match machine {
+        62 => string.from("x86_64-elf"),
+        183 => string.from("aarch64-elf"),
+        _ => return Error("unknown ELF64 machine \(machine)"),
+    }
+    let programs = header_table(raw, "ELF64 program header table", 0x20, 0x36, 56)?
+    let headers = header_table(raw, "ELF64 section header table", 0x28, 0x3a, 64)?
+    let segments = read_segments(raw, programs)?
+    let sections = read_sections(raw, headers)?
+    let mut found: List[parts.Part] = list.new()
+    parts.add(raw, mut found, "ELF header", Headers, 0, 64, 0)?
+    for (name, t) in [("program headers", programs), ("section headers", headers)] {
+        parts.add(raw, mut found, name, Headers, t.at, t.count * t.width, 0)?
+    }
+    let mut external: Option[String] = None
+    if headers.count == 0 {
+        segment_parts(raw, segments, mut found)?
+    }
+    for i in 1u64 .. list.len(sections) {
+        let s = view sections[i]
+        if s.kind == NOBITS || s.kind == 0 {
+            continue
+        }
+        let mut names = false
+        for t in sections {
+            names = names || (t.kind == SYMTAB && t.link == i)
+        }
+        parts.add(raw, mut found, s.name, section_class(s, names), s.at, s.size, s.address)?
+        if s.name == ".gnu_debuglink" {
+            external = Some(parts.cstring(raw, "the ELF64 debug link", s.at, s.at + s.size)?)
+        }
+    }
+    let mut zero_fill = 0u64
+    for s in segments {
+        if s.kind == LOAD {
+            let Some(sum) = int.checked_add(zero_fill, s.memory - s.stored) else {
+                return Error(string.from("ELF64 zero-fill memory overflows the address space"))
+            }
+            zero_fill = sum
+        }
+    }
+    Ok(parts.Layout(
+        target: target,
+        complete: headers.count != 0,
+        parts: parts.fill(raw, take found)?,
+        zero_fill: Some(zero_fill),
+        external: external,
+        needed: needed(raw, segments)?,
+        functions: functions(raw, sections)?,
+    ))
+}
