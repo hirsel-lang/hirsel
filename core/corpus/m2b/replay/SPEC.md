@@ -1,11 +1,9 @@
 # M2b replay cases
 
 Program: `core/programs/m2b/replay/` (library module `m2b.journal` in `journal.hirsel`, cases
-in `main.hirsel`, package `app`). Runner: `core/tools/m2b.py` (Buck `//:core-m2b`): the
-evaluator runs `case_<name>` with each capability parameter bound to handle 0 of its model
-world (clock at 0, +1 per reading, `sleep_until` moves it to the deadline); Cranelift and
-LLVM run `main <name>` with `Clock` granted. Every value is derived by hand below from the
-journal's rules; none was pasted from a run. `used` is 0: every case frees what it made.
+in `main.hirsel`, package `app`). Runner: `core/tools/m2b.py`, which runs
+`main <name>` from a development and a release build with `Clock` granted. Every value is
+derived by hand below from the journal's rules; none was pasted from a run. `used` is 0: every case frees what it made.
 
 A divergence is reported as `kind × 100 + entry index`: Missing 1, Code 2, Arg 3, Outcome 4,
 Extra 5. An outcome is stored as tag 0 plus the result bytes, or tag 1 plus the refused
@@ -66,9 +64,9 @@ treated as a divergence or dropped from the outcome.
 `code.identity(code.describe(double))` must equal the PROG-9 encoding of the staged function
 `\x03local%2Fapp@1/main/double(core@1/core/List[u8])->core@1/core/Result[core@1/core/List[u8],core@1/core/Capacity]`.
 Catches: an encoder that writes the default `view` mode or spaces around `->` and after
-`,` (the front end did before core-form-883's encoder; the case gave 0).
+`,` (an earlier encoder did; the case gave 0).
 
 ## bench (measurement only, not a case)
 `bench(100000)` records 100000 calls of `double` on k's 8 little-endian bytes and replays
 them. Value `entries + Σ (k mod 256)` = 100000 + 390 × 32640 + Σ 0..159 = 12842320; the
-Rust twin `twins/m2b/replay.rs` in the hirsel-benchmarks repository prints the same.
+matched twin `twins/m2b/replay.rs` in the hirsel-benchmarks repository prints the same.

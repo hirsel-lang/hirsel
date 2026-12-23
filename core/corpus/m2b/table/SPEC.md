@@ -1,9 +1,8 @@
 # M2b table cases
 
 Program: `core/programs/m2b/table/` (library module `m2b.table`, cases in `main.hirsel`).
-Runner: `core/tools/m2b.py` (Buck `//:core-m2b`): evaluator through
-`hirsel-core-contract-eval` on `case_<name>`, Cranelift and LLVM through the built
-`main <name>`, which prints the same value. Every value is derived by hand below from
+Runner: `core/tools/m2b.py`, which runs `main <name>` from a development and a release build;
+both print the same value. Every value is derived by hand below from
 the codec layout and MEM-24 charges; none was pasted from a run. `used` is the bytes
 still admitted when the case returns: every case frees what it made, so it is 0.
 

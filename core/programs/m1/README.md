@@ -3,7 +3,7 @@
 Run every manifest entry and its corpus cases as native code:
 
 ```sh
-python3 core/tools/m1.py --compiler /path/to/hirsel-core --runtime /path/to/libhirsel_core_rt.a --report /tmp/m1.json
+python3 core/tools/m1.py --compiler /path/to/hirsel --report /tmp/m1.json
 ```
 
 `--only bfs json` selects workloads for iteration. `--store` retains checked,
@@ -30,11 +30,6 @@ applicable case runs even after a case fails; the table retains the first failur
 A checker refusal/gap, unsupported emission, link error or missing native product
 produces a failing row. Empty entry/case selections fail. JSON reports retain
 all checker diagnostics and the table is written beside them as Markdown.
-
-The native assembly target `//:core-driver-native` is separate from M1.
-It builds real source Result/Exit entries on both engines and tests success,
-failure and cache behavior. The source Exit-7 smoke is acceptance for that
-program; the M1 program rows and OS grant integration remain separate.
 
 Build/run acceptance belongs to the driver and covers every definition of the
 supplied sources, reached or not, as package `check` and image production do.

@@ -48,8 +48,7 @@ and in replay ([SEM-8](semantics.md#sem-8-determinism)).
 - **std code, std constants.** The tables are std constants
   ([LANG-20](language.md#lang-20-constants)) and the functions are ordinary std bodies over
   them. They add no core function and no engine operation, and no engine, evaluator or
-  runtime answers them from a table of its own (the host's C library, ICU, or the
-  Unicode version of the Rust toolchain that built the compiler). A toolchain whose std has
+  runtime answers them from a table of its own (the host's C library or ICU). A toolchain whose std has
   other tables is a different std, and its programs are different programs.
 - **No locale.** Nothing here reads a locale, an environment variable or any other input. The
   SpecialCasing entries with a condition (the `tr`, `az` and `lt` language tailorings, and the
@@ -270,8 +269,7 @@ implementation is correct on these rows and on the laws of UNI-2 to UNI-5.
 | U+1DF95 | `upper`, `lower` | `SS`, U+1DF95 | SpecialCasing `1DF95; 1DF95; 0053 0073; 0053 0053;` (unassigned in 17.0) |
 
 The last five rows separate 18.0 from earlier versions. 17.0 is the version of Go's `unicode`
-package and of the Rust toolchains this repository pins, so a body that answers from host tables
-fails the last three, and one built from 16.0 data fails all five.
+package, so a body that answers from 17.0 tables fails the last three, and one built from 16.0 data fails all five.
 
 ### UNI-8: Normalization
 

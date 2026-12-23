@@ -6,7 +6,7 @@ idiomatic entry; `matched.hirsel`, where present, is the matched entry. Sources 
 the canonical declarations in `core/` and the seed API in `std/`; shared fixture
 I/O, explicit Capacity conversion and resource traces live in `programs/m1/support.hirsel`.
 `programs/m1/manifest.json` maps packages, modules and exact dependencies for the
-real parser/resolver; core's package is not listed there but derived from `core/core`,
+compiler; core's package is not listed there but derived from `core/core`,
 as the bundle is. Each package uses `charge-v1`. Per-workload `DERIVATION.md`
 contains the hand-check output and named-site charge calculation.
 
@@ -25,7 +25,7 @@ files are now frozen. Each SPEC states the derivation of every input and expecte
 case family.
 Checksums are unsigned sums of UTF-8 output bytes, without modulo reduction. They are
 known-answer checks, not collision-resistant integrity checks. Small cases also show
-full values, paths or pretty output. Arithmetic is checked in both Rust profiles;
+full values, paths or pretty output. Arithmetic is checked in both of the Rust twins' profiles;
 only the matched map's private hash uses explicit wrapping arithmetic.
 
 The M1 comparison uses the frozen Rust workspace described by `twins/README.md`<!-- doc-ref: external -->
@@ -38,17 +38,8 @@ other idiomatic payloads. A named Capacity injection occurs before the named all
 or commit. It models portable admission, not a host allocator OOM or a guess at future
 canonical byte charges. Ordinary Rust allocation exhaustion remains environmental.
 
-To run the new-source acceptance gate once:
-
-```sh
-tools/test-filter //:hirsel-core-front-unittest -- tests::m1_program_manifest --exact --nocapture
-```
-
-It fails on a parse or resolve refusal, a formatter refusal or non-idempotence.
-It also visits the real declaration/body checker and prints every current refusal
-and implementation gap. Manifest `checker: "report"` makes that slice diagnostic;
-change it to `"require"` when those checker constructs are implemented. This is not
-native execution evidence. The manifest includes all eighteen entries. JSON's matched entry uses `std.json`
+[`programs/m1/README.md`](programs/m1/README.md) gives the command that runs the corpus as
+native code. The manifest includes all eighteen entries. JSON's matched entry uses `std.json`
 to size once and publish one closed indexed blob per document.
 `files` shares one implementation across its two entries, as its Rust twins do.
 The host outcome contract records the required mapping from `support.Error.code`

@@ -32,8 +32,8 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
   HTTP/3 path: quinn fetches 1 MiB from a server that starts its GOAWAY drain
   once it accepts the request, and the trace must show GOAWAY IDs that never
   increase and end one stream past the request (RFC 9114 §5.2). Linux CI's
-  `h3spec` step runs h3spec 0.1.15 (`//:core-h3spec`) on the same paths; each
-  real red is its own `//:core-h3spec-<slug>` leaf with a known-reds entry.
+  `h3spec` step runs h3spec 0.1.15 on the same paths through
+  `tools/qns/gate`. Its known-reds entry is `gate:h3spec`.
 
 `store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA. A Mac cannot build its own compiler, so the Linux job cross-builds the kit with `.github/actions/build-mac-kit`, and the Mac jobs here and in `mac-ci.yml` check its digest and signature with `.github/actions/mac-kit`. GitHub takes both actions from the commit being tested, so a run whose `source_commit` is older than these actions fails.
 

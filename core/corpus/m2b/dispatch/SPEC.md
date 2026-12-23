@@ -2,13 +2,12 @@
 
 Program: `core/programs/m2b/dispatch/` (`server.hirsel`, `client.hirsel`, library
 `m2b.spool`, handlers `rpc.hirsel` and `rpc_changed.hirsel`). Runner: `core/tools/m2b.py
---host`, case kind `pair`: for Cranelift and LLVM it builds the case's `server` and `client`
-workloads against one empty spool directory, starts the server with `serve` (it answers
+--host`, case kind `pair`: in a development and in a release build, it runs the case's
+`server` and `client` against one empty spool directory: it starts the server with `serve` (it answers
 request 0 and prints 1), runs the client with the case's arguments (default: the case name),
 and passes when the client prints `value`, the server prints `server_value` and neither
-writes to stderr. The evaluator has no second process; each role runs alone there
-(`../dispatch_server`, `../dispatch_client`). Values are derived by hand from the frame rules
-in `spool.hirsel` and the handlers' source; none was pasted from a run.
+writes to stderr. Each role also runs alone (`../dispatch_server`, `../dispatch_client`). Values are derived
+by hand from the frame rules in `spool.hirsel` and the handlers' source; none was pasted from a run.
 
 Reply values: `Done(o)` 100 + len(o), `NoCode` 1, `Bad` 2, `Refused` 3; failures Io 901,
 Full 902, Timeout 903, Garbled 904. Every server prints 1: it answered one request, whatever

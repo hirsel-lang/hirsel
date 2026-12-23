@@ -1,7 +1,7 @@
 # M2b transaction cases
 
 Program: `core/programs/m2b/tx/` (library module `m2b.tx`, cases in `main.hirsel`).
-Runner: `core/tools/m2b.py` (Buck `//:core-m2b`), as for the table cases. Every value is
+Runner: `core/tools/m2b.py`, as for the table cases. Every value is
 derived by hand below; none was pasted from a run.
 
 Every case starts from the bank: accounts 1 = 10, 2 = 20, 3 = i64 max, 4 = 40, owners
@@ -61,10 +61,7 @@ refused, and the value is 410512072. That was confirmed red.
 
 ## generic_relay = 2
 
-Not a transaction. This is the smallest shape found that the evaluator refuses with `not
-well formed: direct call through another signature`. `apply[A, R]` is instantiated
+Not a transaction. This is the smallest shape found that an earlier evaluator refused with
+`not well formed: direct call through another signature`. `apply[A, R]` is instantiated
 at one type from a generic caller's fn parameter and from a plain callee's fn item.
-`direct()` is `successor(1)` = 2, which the case returns. Red on the evaluator until
-core-form-883 fixes it.
-
-On Cranelift every row is red until core-cranelift-904 lowers `isolate`.
+`direct()` is `successor(1)` = 2, which the case returns.

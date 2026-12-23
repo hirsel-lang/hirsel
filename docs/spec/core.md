@@ -445,11 +445,8 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   little-endian words of an `Inline[u64, 16]`. The charge is
   `sha256.blocks`' charge over `128 × count` bytes: each call is `noalloc` and takes one
   Step, and `blocks` also its work steps ([MEM-30](budgets.md#mem-30-step-bounds)). SHA-384 uses the same compression
-  from its own initial words, so there is one kernel for both. The kernel is Hirsel's own
-  compression in `hirsel-core-rt`, beside the SHA-256 and SHA-1 ones, and not ring's:
-  ring 0.17.14 offers SHA-384 and SHA-512 only as whole digests (`ring::digest::Context`),
-  and its block function (`BlockContext`) is crate-private, so it cannot take given state
-  words, as `start_from` and this kernel need. An engine may use the CPU's SHA-512
+  from its own initial words, so there is one kernel for both. It takes given state words,
+  as `start_from` needs. An engine may use the CPU's SHA-512
   instructions; the state words are the same on every CPU, so by
   [SEM-8](semantics.md#sem-8-determinism) a run behaves the same on every CPU.
   `std.sha512` extends this module with the streaming hash, shaped as `std.sha256` is:

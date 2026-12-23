@@ -36,7 +36,7 @@ successful forwarding, including when join returns Cancelled. Full is a
 SendError carrying the pending owner; it is never mapped to Capacity.
 FOR SPEC: the cancel-send fixture's specified delivery gate observes cancellation
 at send issue after drain, not proof of a previously blocked OS send. It preserves
-the written release schedule, matching the Rust fixture's pending-owner gate.
+the written release schedule, matching the Rust twin's pending-owner gate.
 
 All charges use MEM-24, charge-v1. Empty owners and static literals charge 0.
 A growth block has capacity max(needed,4,2×old), and is admitted before the old

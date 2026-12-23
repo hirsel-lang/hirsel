@@ -7,7 +7,7 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
 ## Artifacts
 
 - [`register_model.hirsel`](../../core/programs/fleet_kernel/register_model.hirsel) is the
-  executable abstract specification of FLT-2. The Cranelift law requires
+  executable abstract specification of FLT-2. Its law requires
   `std.model.explore` to return `Closed` at three nodes, four epochs and three in-flight
   claims. It checks all six FLT-2 invariants and witnesses each boundary label, including a
   Permit CAS winner while its competing Permit is still in flight. A negative control keeps
@@ -31,8 +31,7 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
   reply before any controller notification have no V1 action.
 - [Fleet N3 prefix corpus and restart/fault-point sweep](../../core/programs/fleet/move_restart_sweep_laws.hirsel)
   drives durable controller `PlaceRow` persistence on simulated disk across all
-  8 deterministic single-draw restart/fault points via `tools/sim-campaign corpus-sweep`
-  (wired into `//:core-fleet-n3-prefix-sweep` and nightly VOPR). Every restart checks
+  8 deterministic single-draw restart/fault points via `tools/sim-campaign corpus-sweep`. Every restart checks
   exact durable `PlaceRow.kernel` and encoded `control_bytes` restoration, checks
   two-provider prefix replay across varied tail seeds, and follows every projected trace
   through V1 covering all 14/14 witness labels. Point 0 crashes before a recovery permit

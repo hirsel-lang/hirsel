@@ -13,15 +13,15 @@ Rust is 1.99.0, edition 2024, target `x86_64-unknown-linux-gnu`, target CPU `x86
 The standard library is the toolchain's prebuilt library. Both profiles enable overflow
 checks, disable incremental compilation and debug info, and use one codegen unit.
 Dev uses opt-level 0 and debug assertions; release uses opt-level 3 without debug
-assertions or LTO. Cargo manifests pin the same profile choices. Nothing is fetched at
+assertions or LTO. The twins' Cargo manifests pin the same profile choices. Nothing is fetched at
 build or measurement time. Record `rustc -vV`, host CPU/OS, source base and profile flags
 beside the table.
 
 ## Artifacts
 
 Run `python3 core/tools/measurement_artifacts.py > /tmp/measurement-artifacts.json`.
-The tool uses the native kit selected by `HIRSEL_BIN` or `hirsel` on PATH.
-It pins the executable with its adjacent toolchain and the kit's
+The tool uses the native kit selected by `HIRSEL_BIN` or `hirsel` on PATH, and stops if
+that kit has no runtime archive. It pins the executable with its adjacent toolchain and the kit's
 `lib/libhirsel_core_rt.a` under `target/measurement`. Use the returned `compiler`
 and `runtime` paths for archive-based measurements. Native package builds use
 the pinned compiler's own target shell. The archive profile is `shipping-native`.
@@ -37,12 +37,12 @@ artifacts; preserve the original observations as diagnostics.
 
 ## Twins
 
-Each workload has two Rust twins, measured and reported separately; no ratio, total or
+Each workload has two Rust twins in the hirsel-benchmarks repository, measured and reported separately; no ratio, total or
 geomean combines them.
 
 - **Idiomatic.** The M1 programs' idiomatic twin is `twins/<program>`, which has no crate
   dependencies. A LangArena task's idiomatic twin is the upstream Rust at kostya/LangArena
-  3c9f84d, unchanged. Its crates are vendored into the repository (`cargo vendor`) at the
+  3c9f84d, unchanged. Its crates are vendored there (`cargo vendor`) at the
   versions in upstream's Cargo.lock and built with `--offline --locked`: serde 1.0.229,
   serde_json 1.0.154, regex 1.13.1, once_cell 1.21.4, base64-simd 0.8.0, simd-csv 0.14.0,
   rayon 1.12.0 and tokio 1.53.3, with their transitive dependencies as locked. A vendored
@@ -63,11 +63,9 @@ serial baseline. This is a baseline of total work, not a multicore-throughput cl
 Later wall-scaling runs use jobs 1/2/4/8 on allowed CPUs with matching limits on both
 sides and are separate configurations. Do not add them to a serial instruction ratio.
 
-The script invokes pinned rustc directly, rather than measuring the Cargo shim's
-systemd launcher. `check` emits metadata; `build` emits and links the executable.
-This keeps every compiler/linker child under the measured process. Cargo builds remain
-the normal CI and development path. End-to-end Cargo orchestration is not included in
-these rustc numbers and must not be included on only the Hirsel side of a ratio.
+For the Rust side, invoke pinned rustc directly rather than Cargo. `check` emits metadata;
+`build` emits and links the executable. This keeps every compiler and linker child under the
+measured process. Build orchestration must not be included on only one side of a ratio.
 
 ## Source-line denominator
 
@@ -142,8 +140,7 @@ and RSS measurements.
 
 ## Reproduction and reporting
 
-The twins and their frozen workspace live in the hirsel-benchmarks repository, and so does
-any sampler run against them. The evidence directory must be new and outside both
+The sampler lives beside the twins and their frozen workspace in hirsel-benchmarks. The evidence directory must be new and outside both
 checkouts. The table is written incrementally to `baseline.tsv` in that directory (all
 216 configurations) with the environment recorded beside it. Every normal run is compared against committed EXPECTED
 stdout. Nothing from a run enters Git.
