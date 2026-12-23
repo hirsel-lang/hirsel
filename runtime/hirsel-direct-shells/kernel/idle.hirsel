@@ -90,15 +90,30 @@ fn finished(ctx: u64) -> bool noalloc {
     task != 0 && rt.atomic_load64(task + 40, Acquire) == 1
 }
 
-// Whether a task has nothing to do until its wait word changes. Cancellation
-// wakes a task without changing the word. The caller holds the guard.
+// Whether a task's wait word is unchanged. Cancellation wakes a task without
+// changing the word. The caller holds the guard.
 @private_kernel
-fn waiting(ctx: u64) -> bool noalloc {
+fn word_holds(ctx: u64) -> bool noalloc {
     let node = rt.borrow(IdleTask, idle_task(ctx))
     node.word != 0
-        && !shared_pending(ctx)
         && hirsel_core_cancel_visible(ctx) == 0u8
         && rt.atomic_load64(node.word, Acquire) == node.expected
+}
+
+// Whether nothing outside the run can end the wait. The word still holds.
+@private_kernel
+fn predicate_holds(ctx: u64) -> bool noalloc {
+    let node = rt.borrow(IdleTask, idle_task(ctx))
+    node.predicate == 0
+        || node.predicate == 4
+        || ((node.predicate == 1 || node.predicate == 3) && !predicate_ready(node.word))
+}
+
+// Whether a task has nothing to do until its wait word changes and its unit has
+// no poll due or running. The caller holds the guard.
+@private_kernel
+fn waiting(ctx: u64) -> bool noalloc {
+    word_holds(ctx) && !shared_pending(ctx) && (rt.atomic_load64(unit_polls(ctx), Acquire) & 1) == 0
 }
 
 // Take every guard, or none and return the first task other than `skip` that is
@@ -157,35 +172,37 @@ fn busy_task(root: u64, skip: u64) -> u64 noalloc {
     found
 }
 
+// The caller holds every guard, which stops tasks but not polls. A poll can wake
+// a task that this pass has already read. Only a pass that saw no poll since the
+// last one is quiet.
 @private_kernel
 fn busy_held(root: u64, skip: u64) -> u64 noalloc {
-    let mut at = root
     let mut found = 0
-    while found == 0 && at != 0 {
-        let node = rt.borrow(IdleTask, idle_task(at))
-        if at != skip && !finished(at) {
-            let quiet = waiting(at)
-                && (
-                    node.predicate == 0
-                        || node.predicate == 4
-                        || (
-                            (node.predicate == 1 || node.predicate == 3)
-                                && !predicate_ready(node.word)
-                        )
-                )
-            if !quiet {
-                found = at
+    let mut seen = 0
+    let mut again = true
+    while found == 0 && again {
+        let mut at = root
+        let mut polls = 0
+        while found == 0 && at != 0 {
+            if at != skip && !finished(at) {
+                if waiting(at) && predicate_holds(at) {
+                    polls = polls + rt.atomic_load64(unit_polls(at), Acquire)
+                } else {
+                    found = at
+                }
             }
+            at = rt.load64(idle_task(at))
         }
-        at = node.next
+        again = polls != seen
+        seen = polls
     }
     found
 }
 
 // While a hand or server is parked, the root names one busy task, or 1 for any.
 // A task turns quiet by publishing a wait or completing, both seen here under the
-// registry lock, or when its unit consumes shared readiness, which takes no lock.
-// The scan therefore wakes such a unit after naming its task, and every unit looks
+// registry lock, or when its unit finishes a poll, which takes no lock. The scan
+// therefore wakes such a unit after naming its task, and every unit looks
 // at `busy` as it goes to sleep. `busy` is 1 during a scan, so a task that waits
 // after the scan passed it asks for another. One waiter is answered at a time and
 // is then the busy task itself. Hands come before servers, but if nothing has
@@ -201,7 +218,11 @@ fn wake_idling(root: u64, ctx: u64) -> u64 noalloc {
         let found = busy_task(root, 0)
         if found != 0 {
             rt.atomic_store64(word, found, Relaxed)
-            if shared_pending(found) {
+            // The guard keeps the wait word alive while it is read.
+            lock(guard(found))
+            let polled = word_holds(found) && predicate_holds(found)
+            unlock(guard(found))
+            if polled {
                 owed = notify_ready(found, 0)
             }
         } else {
@@ -449,7 +470,8 @@ fn run_deadlocked_state(root: u64, sim: bool) -> u64 noalloc {
             }
             at = node.next
         }
-        if live == 0 {
+        // A unit with its own thread can be polling while the pool sleeps.
+        if live == 0 || (state != 0 && !sim && busy_held(root, 0) != 0) {
             state = 0
         }
         if held {

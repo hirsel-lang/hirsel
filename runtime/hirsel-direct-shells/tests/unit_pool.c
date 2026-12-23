@@ -63,6 +63,12 @@ extern Transfer hirsel_core_send(Word, Word, const Word *, Word);
 extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
 extern void hirsel_core_sender_drop(Word);
 extern uint8_t hirsel_core_receiver_drop(Word, Word);
+extern Channel hirsel_core_conn_new(Word, Word, Word, const Word *, Word, Word);
+extern Transfer hirsel_core_conn_send(Word, Word, const Word *, Word, bool);
+extern void hirsel_core_client_drop(Word, Word);
+extern uint8_t hirsel_core_inbox_drop(Word, Word);
+extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
+extern void __real_hirsel_core_shared_poll(Word, bool);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
@@ -818,6 +824,79 @@ static void dedicated_wakes(void) {
     }
 }
 
+enum { OPEN, ARMED, HELD, ASKED };
+static atomic_int gate, heard;
+
+// Holds one poll, after its unit has cleared the pending word, until another
+// thread has had time to look for work.
+void __wrap_hirsel_core_shared_poll(Word ctx, bool finish) {
+    int armed = ARMED;
+    if (atomic_compare_exchange_strong(&gate, &armed, HELD)) {
+        while (atomic_load(&gate) == HELD) sched_yield();
+        assert(!usleep(20000));
+    }
+    __real_hirsel_core_shared_poll(ctx, finish);
+}
+
+static void await_hold(void) {
+    while (atomic_load(&gate) != HELD) sched_yield();
+    atomic_store(&gate, ASKED);
+}
+
+static uint8_t told(Word ctx, Word *result, Word *input) {
+    Word cross[] = {8, 0, 0};
+    Channel local = hirsel_core_conn_new(ctx, 1, 16, cross, 8, 0);
+    Channel notes = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    Outcome set = hirsel_core_host_shared_receive(ctx, notes.sender, 77, 0);
+    assert(local.sender && notes.sender && set.value && !set.error);
+    Word watch[] = {local.receiver, 1};
+    assert(!hirsel_core_host_io(ctx, 221, set.value, (Word)watch, 21, 0).error);
+    assert(!hirsel_core_conn_send(ctx, local.sender, input, 0, false).kind);
+    // Only the held poll can end this wait.
+    atomic_store(&gate, ARMED);
+    assert(hirsel_core_receive(ctx, notes.receiver, result, 0).kind == 1 && *result == 77);
+    atomic_store(&heard, 1);
+    assert(!hirsel_core_host_io(ctx, 221, set.value, (Word)watch, 23, 0).error);
+    hirsel_core_client_drop(ctx, local.sender);
+    hirsel_core_sender_drop(notes.sender);
+    assert(!hirsel_core_inbox_drop(ctx, local.receiver) && !hirsel_core_receiver_drop(ctx, notes.receiver));
+    return 0;
+}
+
+static uint8_t idles(Word ctx, Word *result, Word *input) {
+    await_hold();
+    Outcome next = hirsel_core_clock_idle(ctx, clocks[0].hand, 0);
+    assert(!next.status && !next.written && atomic_load(&heard));
+    *result = *input;
+    return 0;
+}
+
+// A poll about to wake a task is work. Neither an idling hand nor, for a unit
+// with a thread of its own, the sleeping pool may take the run for quiet.
+static uint8_t held_polls(Word ctx, Word config, Word out) {
+    (void)out;
+    Word root = hirsel_core_entry_grant(config, 23, 0);
+    Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+    assert(root && clock.value && clock.written);
+    clocks[0].hand = clock.written;
+    atomic_store(&heard, 0);
+    Word waiter = place(ctx, 0, told, 5);
+    collect(ctx, place(ctx, 0, idles, 0));
+    assert(collect(ctx, waiter) == 77);
+    waiter = place(ctx, root, told, 5);
+    await_hold();
+    assert(collect(ctx, waiter) == 77);
+    return 0;
+}
+
+static void quiet_runs(void) {
+    Word params[] = {9, 0, 2, 0, 23, 0};
+    Word input[40] = {1048576, [5]=(1 << 9) | 4 | (1 << 23), [7]=(Word)params, [8]=3, [35]=2, [38]=1 + 1};
+    width = 3;
+    created = joined = 0;
+    assert(!hirsel_core_os_run(input, 0, held_polls) && created == width && joined == width);
+}
+
 static void *starve(void *input) {
     pthread_barrier_wait(&ready);
     pthread_barrier_wait(&ready);
@@ -947,6 +1026,7 @@ int main(void) {
     core_grants();
     foreign_calls();
     dedicated_wakes();
+    quiet_runs();
     refusals();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
@@ -973,5 +1053,5 @@ int main(void) {
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans and dedicated wakes passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans, dedicated wakes and held polls passed");
 }
