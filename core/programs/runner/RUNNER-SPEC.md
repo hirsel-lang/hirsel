@@ -1053,7 +1053,7 @@ The release is the place's **release identity** and the encoded `Describe` that 
   - a defaulted field added to A: `Resolve(slot, writer_args)`;
   - a changed R or a changed published row: requires the matching result and slot schemas under SEM-10; otherwise Gone;
   - a renamed or removed entry, a changed type path or a package major: `Placed(Gone)` for that want. The TypeScript SDK resolves pending and fresh calls to that entry with `Failed(Gone)` locally. It retires the stream of a pending recovered call without resending it. Other placed entries remain usable.
-- **Rollback (D2).** An old reader must match the result and slot schemas under SEM-10. An incompatible entry is Gone. Opening a catalog whose table schema the older code cannot declare gives `Missing("schema")`; rolling back requires an explicit migration to the accepted schema. A rollback is a deploy of the retained release, so its `schema` runs in mode `Migrate` and a store it cannot read refuses it with `Refused`. Each evolution plan says beforehand whether the previous release still opens the store (STORE-SPEC §1.2 "The rollback verdict").
+- **Rollback (D2).** An old reader must match the result and slot schemas under SEM-10. An incompatible entry is Gone. Opening a catalog whose table schema the older code cannot declare gives `Missing("schema")`; rolling back requires an explicit migration to the accepted schema. A rollback is a deploy of a release the host still keeps (launch.md "Durable publication"), so its `schema` runs in mode `Migrate` and a store it cannot read refuses it with `Refused`. Each evolution plan says beforehand whether the previous release still opens the store (STORE-SPEC §1.2 "The rollback verdict").
 
 <a id="7-recording-r5"></a>
 ## 7. Recording
@@ -1077,7 +1077,7 @@ Nothing that exists only to debug, replay, witness or audit a call runs or is st
   - no replay identity for its activation;
   - no replay closure or revision copy in a `transact` or `transact_via` registration, which holds its run function and its schemas;
   - no keyed claim call record, and no call term in a claim's journal credit or terminal reserve (STORE AP1a "Writer"); the Admitted row keeps its arguments for recovery (http.md K-8);
-  - no activation floor in `Status` or the place report; the host roots only current, retained, pending and pinned assemblies (launch.md "Release recipe and host assembly").
+  - no activation floor in `Status` or the place report; the host roots only current, retained, pending and pinned assemblies and those a deployment revision in the rollback window can restore (launch.md "Release recipe and host assembly").
 
   A replay adapter exists only in a registry built from a materialized `Replay` export (launch.md "Replay of a served call"). Tape replay re-runs the program itself and needs no adapter (recording.md).
 

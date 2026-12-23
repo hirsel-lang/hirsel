@@ -176,11 +176,15 @@ rolls back an entire saved deployment revision identified by its 64-character he
 digest `REV`, without requiring `app.hirsel` on disk. If `REV` is the App release's current
 head revision, each non-job member reverts to the predecessor release it held before `REV`
 (or proposes retiring a genesis member with its store kept); if `REV` is an earlier
-revision, each non-job member targets the candidate release `REV` installed. Members are
-ordered in reverse dependency order, saved as a successor deployment revision linked to the
-current head, and executed through the standard deploy and migration-refusal gates.
-Members already at the target activation and release jobs are reported as unchanged; if
-every member is already at its target, the command exits 0 with `AlreadyAt`.
+revision, each non-job member targets the candidate release `REV` installed. `REV` must be the
+current head or one of the 7 revisions before it: the host keeps the code of those revisions and
+refuses an older one with an error that names this window, before it writes anything
+([launch.md](launch.md#release-recipe-and-host-assembly)). `--plan` gives the same refusal. The
+host also refuses an earlier revision that never installed a release for a member whose group
+still exists. Members are ordered in reverse dependency order, saved as a successor deployment
+revision linked to the current head, and executed through the standard deploy and
+migration-refusal gates. Members already at the target activation and release jobs are reported
+as unchanged; if every member is already at its target, the command exits 0 with `AlreadyAt`.
 
 For an installed App, save and review the rollback with
 `hirsel rollback --revision REV --plan --plan-out rollback.json`.

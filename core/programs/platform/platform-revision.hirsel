@@ -2,6 +2,8 @@ const DEPLOYMENT_MEMBERS_MAX: u64 = 64u64
 
 const DEPLOYMENT_EDGES_MAX: u64 = 256u64
 
+const DEPLOYMENT_WINDOW: u64 = 8u64
+
 type DeploymentRevision: codec + send {
     author: OperatorIdentity,
     park: Option[ParkedDecision] = None,
@@ -33,6 +35,15 @@ type DeploymentMemberRow: codec + send {
     // rollback to either stages again.
     predecessor_assets: Option[operator.AssetManifest] = None,
     candidate_assets: Option[operator.AssetManifest] = None,
+    predecessor_generation: Option[Bytes] = None,
+    candidate_generation: Option[Bytes] = None,
+}
+
+type DeploymentTarget {
+    selection: Option[operator.DeploymentSelection],
+    recipe: Bytes,
+    assets: Option[operator.AssetManifest],
+    generation: Option[Bytes],
 }
 
 type DeploymentError: send =
@@ -85,6 +96,104 @@ fn deployment_current(h: Host, digest: Bytes) -> Result[DeploymentRevision, Depl
         return Error(DeploymentConflict("the deployment revision was superseded"))
     }
     Ok(take revision)
+}
+
+fn deployment_history(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    name: String,
+    count: u64,
+) -> Result[List[(Bytes, DeploymentRevision)], Refused] waits {
+    let mut found: List[(Bytes, DeploymentRevision)] = list.new()
+    let mut next: Option[Bytes] = st(store.get(reader, snap, t.deployment_heads, name))?
+    while list.len(found) < count {
+        let Some(take digest) = replace(mut next, None) else {
+            break
+        }
+        let revision = st(store.get(reader, snap, t.deployment_revisions, digest))?
+            ?=> |_| Missing("deployment revision")
+        next = clone(revision.previous)
+        list.push(mut found, (take digest, take revision))
+    }
+    Ok(take found)
+}
+
+fn deployment_target(member: DeploymentMemberRow, head: bool) -> DeploymentTarget {
+    if head {
+        DeploymentTarget(
+            selection: clone(member.predecessor),
+            recipe: clone(member.predecessor_recipe),
+            assets: clone(member.predecessor_assets),
+            generation: clone(member.predecessor_generation),
+        )
+    } else {
+        DeploymentTarget(
+            selection: clone(member.candidate),
+            recipe: clone(member.candidate_recipe),
+            assets: clone(member.candidate_assets),
+            generation: clone(member.candidate_generation),
+        )
+    }
+}
+
+fn deployment_installed(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    member: DeploymentMemberRow,
+) -> Result[bool, Refused] waits {
+    let Some(sel) = view member.candidate else {
+        return Ok(false)
+    }
+    let indexed = st(store.get(reader, snap, t.activations, (sel.incarnation, sel.activation)))?
+    Ok(indexed == Some(clone(sel.assembly)))
+}
+
+// An unsettled head may be a rollback to a release that only its predecessor's window held.
+fn deployment_roots(
+    reader: store.Reader,
+    snap: store.Snapshot,
+    t: Tables,
+    name: String,
+    mut roots: List[Bytes],
+) -> Result[(), Refused] waits {
+    let history = deployment_history(reader, snap, t, name, DEPLOYMENT_WINDOW + 1u64)?
+    let mut settled = true
+    for at in 0 .. list.len(history) {
+        let (_, revision) = view history[at]
+        for id in revision.requests {
+            let member = st(store.get(reader, snap, t.deployment_members, id))?
+                ?=> |_| Missing("deployment revision member")
+            if member.job {
+                continue
+            }
+            let installed = deployment_installed(reader, snap, t, member)?
+            if at == 0u64 && !installed {
+                settled = false
+            }
+            let Some(g) = st(store.get(reader, snap, t.groups, member.name))? else {
+                continue
+            }
+            if installed && (at < DEPLOYMENT_WINDOW || !settled) {
+                push_target(mut roots, g, deployment_target(member, false))
+            }
+            if at == 0u64 || (at == 1u64 && !settled) {
+                push_target(mut roots, g, deployment_target(member, true))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_target(mut roots: List[Bytes], g: GroupRow, target: DeploymentTarget) {
+    let Some(sel) = view target.selection else {
+        return
+    }
+    if sel.incarnation == g.incarnation && list.len(sel.assembly) > 0u64 {
+        list.push(mut roots, clone(sel.assembly))
+        push_generation(mut roots, target.generation)
+    }
 }
 
 fn deployment_selection(
@@ -394,10 +503,12 @@ fn deployment_new_member(
         predecessor,
         predecessor_recipe,
         predecessor_assets,
+        predecessor_generation,
     ): (
         Option[operator.DeploymentSelection],
         Bytes,
         Option[operator.AssetManifest],
+        Option[Bytes],
     ) = match group_row(h, subject.name) ?=> |e| DeploymentStore(take e) {
         Some(g) => {
             if create
@@ -413,7 +524,12 @@ fn deployment_new_member(
                 return Error(DeploymentConflict("the release changes an existing group binding"))
             }
             let rec: Bytes = clone(g.recipe)
-            (Some(deployment_selection(h, subject.name, g)?), take rec, clone(g.asset_manifest))
+            (
+                Some(deployment_selection(h, subject.name, g)?),
+                take rec,
+                clone(g.asset_manifest),
+                clone(g.assets),
+            )
         },
         None => {
             if !create {
@@ -422,7 +538,7 @@ fn deployment_new_member(
             if let Some((kind, why)) = registration_policy_refusal(h, spec) {
                 return Error(DeploymentRegistration(kind, take why))
             }
-            (None, list.new(), None)
+            (None, list.new(), None, None)
         },
     }
     let publication = origin_submission(saved)
@@ -436,6 +552,7 @@ fn deployment_new_member(
     }
     let mut already_at = false
     let mut candidate: Option[operator.DeploymentSelection] = None
+    let mut candidate_generation: Option[Bytes] = None
     if !root.job && !publication {
         if let BeginAsk(_, _, input, foreign, exec, _, _) = fields {
             if let Ok(Some(g)) = group_row(h, subject.name) {
@@ -443,6 +560,7 @@ fn deployment_new_member(
                     .is_some(group_already_at(h, subject.name, g, input, foreign, exec, spec)) {
                     already_at = true
                     candidate = clone(predecessor)
+                    candidate_generation = clone(predecessor_generation)
                 }
             }
         }
@@ -465,6 +583,8 @@ fn deployment_new_member(
         dispatch_failure: None,
         predecessor_assets: take predecessor_assets,
         candidate_assets: clone(spec.assets),
+        predecessor_generation: take predecessor_generation,
+        candidate_generation: take candidate_generation,
     ))
 }
 
@@ -1161,9 +1281,14 @@ fn deployment_deploy_receipt(
             generation: Some(d.old),
         ))
     }
+    if let ColdInstalled(..) = d.outcome {
+        return st(store.put(mut tx, t.deployment_members, request, member))
+    }
     member.candidate = None
+    member.candidate_generation = None
     if let Some(p) = current_cut(d.outcome) {
         let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+        member.candidate_generation = clone(d.assets)
         member
             .candidate = Some(operator.DeploymentSelection(
             incarnation: g.incarnation,
@@ -1203,6 +1328,7 @@ fn deployment_installed_receipt(
             assembly: clone(assembly),
             generation: generation,
         ))
+        member.candidate_generation = clone(row.assets)
         st(store.put(mut tx, t.deployment_members, id, member))?
     }
     Ok(())
@@ -1296,6 +1422,21 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
     let current_head = deployment_get(h, h.t.deployment_heads, revision.name)?
         ?=> |_| DeploymentUnknown
     let head_revision = deployment_current(h, current_head)?
+    let reader = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
+    let snap = store.snapshot(h.db)
+    let window = deployment_history(reader, snap, h.t, revision.name, DEPLOYMENT_WINDOW)
+        ?=> |e| DeploymentStore(take e)
+    let mut retained = false
+    for (kept, _) in window {
+        if kept == digest {
+            retained = true
+        }
+    }
+    if !retained {
+        return Error(DeploymentConflict(
+            "deployment revision \(std.hex.encode(digest)) is outside the rollback window: \(revision.name) keeps its current head and the \(DEPLOYMENT_WINDOW - 1u64) revisions before it",
+        ))
+    }
     for id in head_revision.requests {
         if let Some(r) = deployment_request(h, id)? {
             if !operator.terminal(phase_of(h, id, r)) {
@@ -1303,8 +1444,6 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
             }
         }
     }
-    let reader = st(store.reader(h.db)) ?=> |e| DeploymentStore(take e)
-    let snap = store.snapshot(h.db)
     let mut roots: List[
         operator.DeploymentRollbackMember,
     ] = list.with_capacity(list.len(revision.requests))
@@ -1324,30 +1463,12 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
             )
             continue
         }
-        let (
-            target,
-            target_recipe,
-            target_assets,
-        ): (
-            Option[operator.DeploymentSelection],
-            Bytes,
-            Option[operator.AssetManifest],
-        ) = if is_current {
-            (
-                clone(member.predecessor),
-                clone(member.predecessor_recipe),
-                clone(member.predecessor_assets),
-            )
-        } else {
-            (
-                clone(member.candidate),
-                clone(member.candidate_recipe),
-                clone(member.candidate_assets),
-            )
-        }
+        let target = deployment_target(member, is_current)
+        let restorable = is_current
+            || deployment_installed(reader, snap, h.t, member) ?=> |e| DeploymentStore(take e)
         let action: operator.DeploymentRollbackAction = match group_row(h, member.name)
             ?=> |e| DeploymentStore(take e) {
-            None => match target {
+            None => match view target.selection {
                 None => RollbackUnchanged("group is already absent"),
                 Some(
                     _,
@@ -1361,7 +1482,12 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                     || registering(h, member.name) {
                     return Error(DeploymentConflict("\(member.name) is not an available member"))
                 }
-                match target {
+                if !restorable {
+                    return Error(DeploymentConflict(
+                        "the revision never installed a release for \(member.name)",
+                    ))
+                }
+                match view target.selection {
                     None => {
                         let subject = subject_of(h, member.name) ?=> |e| DeploymentStore(take e)
                         RollbackRetire(take subject)
@@ -1375,34 +1501,26 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                         if g.activation == sel.activation && g.assembly == sel.assembly {
                             RollbackUnchanged("already at activation \(sel.activation)")
                         } else {
-                            let retained = st(store.get(
-                                reader,
-                                snap,
-                                h.t.activations,
-                                (g.incarnation, sel.activation),
-                            ))
-                                ?=> |e| DeploymentStore(take e)
-                            let root: Bytes = match retained {
-                                Some(found) => clone(found),
-                                None if list.len(sel.assembly) > 0u64 => clone(sel.assembly),
-                                None => return Error(DeploymentConflict(
-                                    "root \(member.name) has no retained release at activation \(sel.activation)",
-                                )),
-                            }
-                            if !retains_activation(g, sel.activation, root) {
+                            let held = option.is_none(target.assets)
+                                || option.is_some(target.generation)
+                                || (
+                                    option.is_some(g.retained_assets)
+                                        && g.retained_activation == Some(sel.activation)
+                                )
+                            if list.len(sel.assembly) == 0u64 || !held {
                                 return Error(DeploymentConflict(
                                     "root \(member.name) has no retained release at activation \(sel.activation)",
                                 ))
                             }
                             let subject = subject_of(h, member.name) ?=> |e| DeploymentStore(take e)
                             let mut reg = group_registration(h, member.name, g)?
-                            reg.assets = take target_assets
+                            reg.assets = clone(target.assets)
                             RollbackRelease(
                                 take subject,
                                 take reg,
                                 sel.activation,
-                                take root,
-                                take target_recipe,
+                                clone(sel.assembly),
+                                clone(target.recipe),
                             )
                         }
                     },

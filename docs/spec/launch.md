@@ -989,16 +989,33 @@ build cache, where a power cut may turn a write into a miss, is never used for t
 Pin acquisition, reservation and deletion take one collection lock, so no object or image is
 removed between a presence check and the pin that keeps it. Collection removes only what no
 root reaches. The roots are the union of: the assembly record of each retained activation
-(current and previous), each pending record, each recording pin, and each live reservation. No
-older `releases` interval is a root: nothing re-runs a stored call, so no retained journal needs its
-code (RUNNER-SPEC §7). An assembly record keeps its image, its recipe and the recipe's closure.
-The host keeps a per-store index from activation version to the assembly record that serves it,
-so the store's `releases` rows keep their format. A decided selection, a commit, an Installed
-outcome (at the attempt's `v`), a genesis adoption, a no-record group's adoption (at the read's
-activation) and a host-run install write it; a probe's
-intent never does (RUNNER-SPEC §14.3 "What serves"), and a recording pin names the assembly record of
-the run it records and is synced before `Pinned` is answered. A retained image carries its runtime. The host reads its recipe envelope to recover
-launch settings and keep referenced objects. A retained digest whose image is missing gives `ImageGone`.
+(current and previous), each release a deployment revision in the rollback window can restore,
+each pending record, each recording pin, and each live reservation. No other older `releases`
+interval is a root: nothing re-runs a stored call, so no retained journal needs its code
+(RUNNER-SPEC §7), but `hirsel rollback --revision` starts an older release again, so its code
+stays while the host accepts the revision.
+
+The **rollback window** of an App is its current head deployment revision and the 7 revisions
+before it, following each revision's saved predecessor. The number is fixed. For each non-job
+member of a revision in the window, the release that the revision installed is a root. For the
+head, so is the release that each member held before it. While a non-job member of the head has
+no installed release, the roots also include everything that the previous head's window could
+restore, because saving a rollback moves the window before its target is admitted. A member
+whose group is gone, or was registered again since, roots nothing. The host derives these roots
+from the saved revisions, in the catalog snapshot that the collection reads, and keeps no
+separate list. If it cannot read a revision, the collection removes nothing. The host refuses a
+revision outside the window before it writes anything. That holds even when a retained revision
+shares its code.
+
+An assembly record keeps its image, its recipe and the recipe's closure. The host keeps a
+per-store index from activation version to the assembly record that serves it, so the store's
+`releases` rows keep their format. A decided selection, a commit, an Installed outcome (at the
+attempt's `v`), a genesis adoption, a no-record group's adoption (at the read's activation) and
+a host-run install write it; a probe's intent never does (RUNNER-SPEC §14.3 "What serves"), and
+a recording pin names the assembly record of the run it records and is synced before `Pinned` is
+answered. A retained image carries its runtime. The host reads its recipe envelope to recover
+launch settings and keep referenced objects. A retained digest whose image is missing gives
+`ImageGone`.
 
 A group supplies a
 [`host.recording.retention_days`](../launch-settings.md#host-recording-retention-days)
@@ -4635,18 +4652,20 @@ read it from the same serving record. Fleet's claim protocol is specified in
   its lock ("When the host starts" above). The hot deploy protocol still uses
   OLD's cutover and a serving candidate.
 - **Collect.** It removes objects only when the host names the full root set: the union
-  that "Durable publication" lists, which the host reads from `groups`, `deploys` and `pins`,
-  together with the launcher's own live reservations. A reservation is an object set that
-  the launcher has synced for an attempt whose pending row the host has not yet committed;
-  it lives in the launcher's memory and ends when the host commits or abandons the row. The
-  host releases a reservation only after its pending row's commit is durable. "Durable
-  publication" requires one collection lock; the root read and the unlink are now in two
-  processes, so the lock becomes a **collection fence** that spans both, in this order:
+  that "Durable publication" lists, which the host reads from `groups`, `deploys`, `pins`
+  and the saved deployment revisions, together with the launcher's own live reservations. A
+  reservation is an object set that the launcher has synced for an attempt whose pending row
+  the host has not yet committed; it lives in the launcher's memory and ends when the host
+  commits or abandons the row. The host releases a reservation only after its pending row's
+  commit is durable. "Durable publication" requires one collection lock; the root read and the
+  unlink are now in two processes, so the lock becomes a **collection fence** that spans both,
+  in this order:
   1. The host sends `CollectBegin`. The launcher takes the fence and answers. While it is
      held, the launcher still makes reservations, but it ends none: a release the host
      sends is deferred until the fence ends.
   2. The host reads the roots from one catalog snapshot taken after that answer, and
-     sends them in `Collect(roots)`: each group's current and retained assemblies, NEW's
+     sends them in `Collect(roots)`: each group's current and retained assemblies, the
+     assemblies that the rollback window's revisions can restore ("Durable publication"), NEW's
      assembly of each Preparing, Pending or Undecided deploy (OLD's is the group's current
      one, so an unresolved deploy keeps both choices), and each unexpired recording pin's.
      A Failed or Installed deploy row is history and roots nothing. The host starts a
@@ -4681,9 +4700,12 @@ read it from the same serving record. Fleet's claim protocol is specified in
   [hdata](hdata.md#deployment-declarations)) is an immutable generation
   `STATE/assets/generations/<digest>`, copied
   from content-addressed blobs in `STATE/assets/blobs`. `Collect(roots)` names the generation each root release was staged with:
-  the group's current release and, while a deploy is Preparing, ColdInstalling, Pending or
-  Undecided, both OLD's and NEW's. The launcher keeps every generation that the roots name,
-  and three more kinds the host cannot name:
+  the group's current and retained releases, each release that the rollback window can restore
+  and, while a deploy is Preparing, ColdInstalling, Pending or Undecided, both OLD's and NEW's.
+  A deployment member records the generation of the release it replaced and of the one it
+  installed. A member saved without that record names no generation, and the host refuses to
+  restore its asset release unless the group still retains it. The launcher keeps every
+  generation that the roots name, and three more kinds the host cannot name:
   - a generation a child of this launcher holds: a dedicated child while its process lives,
     and a packed Place while the pack host starts or serves it;
   - a generation a request in flight holds: a child pending its start, queued, waiting on
