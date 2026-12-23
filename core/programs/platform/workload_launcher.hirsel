@@ -1,5 +1,5 @@
-// Answers the Catalog's launcher requests for dedicated workloads. This process
-// decides what runs. host-run owns every process, image check and cgroup, and
+// Answers the Catalog's launcher requests for dedicated and packed workloads.
+// This process decides what runs. host-run owns workers, image checks and cgroups, and
 // this side reaches it only through the custody stream.
 pub type ChildStream: send = Lifecycle | AnswerOnly(u64)
 
@@ -9,6 +9,7 @@ pub type Process: send {
     memory: Option[u64],
     // The generation whose release files an installing or serving start reads.
     assets: Option[Inline[u8, 32]],
+    pool: Option[runner.PoolId],
     stream: ChildStream,
     // The namespace generation a Places stream serves.
     places: Option[u64],
@@ -198,9 +199,6 @@ fn unsupported(launch: launcher.Launch) -> Option[String] {
     }
     match launch.mode {
         ServingMode(_, serve) => {
-            if let RequiredRoom(Pool(_)) = serve.room {
-                return Some("this host has no packed pool")
-            }
             if list.len(serve.horizon) != 0 {
                 return Some("this host does not deliver retention grants")
             }
@@ -466,8 +464,14 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
     let mut input: Bytes = list.new()
     let places = "--hirsel-n-place=\(n_place)"
     let mut stream: ChildStream = Lifecycle
+    let mut pool: Option[runner.PoolId] = None
     match launch.mode {
         ServingMode(generation, serve) => {
+            pool = match serve.room {
+                OwnerPool(name) => Some(Static(clone(name))),
+                RequiredRoom(Pool(id)) => Some(clone(id)),
+                RequiredRoom(Process) => None,
+            }
             if list.len(serve.move_envelope) != 0 {
                 list.push(mut words, "--hirsel-move-envelope=\(serve.move_envelope:x)")
             }
@@ -515,6 +519,7 @@ pub fn process_of(launch: launcher.Launch, n_place: u64) -> Process {
                 | InstallMode(..) if launch.generation != [0u8; 32] => Some(launch.generation),
             _ => None,
         },
+        pool: take pool,
         stream,
         places: launch.places,
         args: take words,
@@ -611,6 +616,8 @@ fn failure_text(code: u64, errno: u64) -> launcher.Refusal {
         5 => Spawn("the child stream was not accepted"),
         8 => Spawn("the release files are not stored on this host"),
         9 => Spawn("a sealed value this Place's grants name was not given to this host"),
+        10 => Spawn("the pool worker cannot take this Place"),
+        11 => Image("the assembly is not a packed image"),
         7 => Spawn("the launcher has no room for the child's stream"),
         _ => Spawn("the process did not start (error \(errno))"),
     }
@@ -1846,7 +1853,7 @@ fn push_text(mut body: Bytes, text: String) {
     list.push(mut body, 0u8)
 }
 
-fn start_frame(op: u64, process: Process) -> Bytes {
+fn start_frame(op: u64, process: Process) -> Result[Bytes, String] {
     let mut body: Bytes = list.new()
     push_text(mut body, "\(process.assembly:x)")
     push_text(mut body, process.group)
@@ -1864,6 +1871,18 @@ fn start_frame(op: u64, process: Process) -> Bytes {
             None => "",
         },
     )
+    // The pool key is a custody word, outside argv. Preserve the complete
+    // identity, including the partition variant and the owning Store birth.
+    let kind: u32 = match process.pool {
+        Some(id) => {
+            let mut key: Bytes = list.new()
+            let codec: std.codec.Codec[runner.PoolId] = std.codec.of()
+            std.codec.encode(codec, mut key, id) ?=> |_| "cannot encode the pool identity"
+            push_text(mut body, std.hex.encode(key))
+            9
+        },
+        None => 2,
+    }
     push_text(mut body, process.group)
     for word in process.args {
         push_text(mut body, word)
@@ -1886,7 +1905,10 @@ fn start_frame(op: u64, process: Process) -> Bytes {
         environment += 1
         mode |= 4
     }
-    custody_frame(2, op, mode, list.len(process.args) + 1 | environment << 32, body)
+    if list.len(body) > launcher.MAX_FRAME {
+        return Error("the start exceeds the custody frame limit")
+    }
+    Ok(custody_frame(kind, op, mode, list.len(process.args) + 1 | environment << 32, body))
 }
 
 type Opening = Opened(ChildSide) | NoRoom | NoCustody
@@ -2123,10 +2145,18 @@ pub fn serve(
                             && result.is_ok(net.send_all(mut custody, frame, b"", Never))
                     },
                     Run(op, process) => {
+                        // Hex expansion can exceed the custody limit. Refuse before
+                        // connecting any stream that a later start could inherit.
+                        let frame = match start_frame(op, process) {
+                            Ok(take raw) => take raw,
+                            Error(take why) => {
+                                refuse(mut l, op, Spawn(take why), mut next)
+                                continue
+                            },
+                        }
                         match open_child(tasks, n, op, process, to) {
                             Opened(take side) => {
                                 map.insert(mut sides, op, take side)
-                                let frame = start_frame(op, process)
                                 running = running
                                     && result.is_ok(net.send_all(mut custody, frame, b"", Never))
                             },
