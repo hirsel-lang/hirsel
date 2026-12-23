@@ -430,7 +430,8 @@ also matches the parameter kinds and directory count against the declared list.
 
 A driver with an `Open` client needs the selecting application to supply its client
 types and functions. Checking that driver on its own reports the unbound slot at
-`Open`. A driver author can pack it with a closed example client.
+`Open`. A driver author can pack it with a closed example client. A package that lists such
+a driver in `dependencies` is refused, with the driver and its client slot named.
 
 Each `Export` requires `role: Role` and `function: String`. Its
 `module: Option[String]` defaults to `main`. `Role` has four cases: `Replay`
