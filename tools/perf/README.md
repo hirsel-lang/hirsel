@@ -308,6 +308,15 @@ A comparison is void, with exit 65, when an arm is not the file its build record
 run fails or gives a wrong answer. `raw.tsv` keeps every run. Without `--host` the
 command scores that file again. Use a new `DIR` for each window.
 
+## Recalling a result
+
+`hirsel-perf recall --reason TEXT ATTEMPT...` withdraws the results of finished attempts, for
+example after a fault in the build that produced them. The samples stay in the ledger with the
+reason. Nothing is judged against them again: they are never a base, a first cell or a displayed
+value, and an admission that used one of their windows is dropped. A night whose head has only
+recalled results stops being the base, and the one before it takes over. The same commit can be
+measured again. A recall cannot be undone.
+
 ## Qualifying a library feature
 
 Use the bracket layout above. Build each arm with `hirsel build --release --json`, save

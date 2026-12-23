@@ -34,6 +34,7 @@ pub type FoldError: key =
     | Missing(String)
     | Busy(String)
     | Fenced(String)
+    | Recalled(String)
     | ExtraDelivery(String)
     | DuplicateArm(String)
     | Identity(String)
@@ -51,6 +52,7 @@ pub fn error_text(e: FoldError) -> String {
         Missing(k) => "\(k) does not exist",
         Busy(k) => "\(k) is held by another live attempt",
         Fenced(k) => "\(k) is fenced or released",
+        Recalled(k) => "\(k) was recalled",
         ExtraDelivery(k) => "\(k) is outside the attempt's declared delivery set",
         DuplicateArm(k) => "\(k) already delivered this logical arm",
         Identity(k) => "event \(k) conflicts with its admitted receipt",
@@ -95,7 +97,9 @@ pub type Attempt: key {
     released_at: Option[String],
     fenced_at: Option[String],
     fence_reason: Option[String],
-    disposition: Option[String]
+    disposition: Option[String],
+    /// When and why its results were withdrawn after the fact.
+    recalled: Option[(String, String)]
 }
 
 pub type Event: key {
@@ -429,12 +433,12 @@ pub fn holds_claim(a: Attempt) -> bool {
     a.purpose == ORDINARY && a.claimed_at != None && is_live(a)
 }
 
-/// Whether the attempt finished complete and was never fenced.
+/// Whether the attempt finished complete and was never fenced or recalled.
 pub fn complete(s: State, attempt: String) -> bool {
     let Some(a) = map.get(s.attempts, attempt) else {
         return false
     }
-    if a.fenced_at != None {
+    if a.fenced_at != None || a.recalled != None {
         return false
     }
     match map.get(s.finishes, attempt) {
@@ -610,6 +614,9 @@ pub fn apply(mut s: State, fs: List[String]) -> Result[(), FoldError] {
     if kind == "fence" {
         return on_fence(mut s, mut r)
     }
+    if kind == "recall" {
+        return on_recall(mut s, mut r)
+    }
     if kind == "outcome" {
         return on_outcome(mut s, mut r)
     }
@@ -777,6 +784,7 @@ fn on_select(mut s: State, mut r: Rd) -> Result[(), FoldError] {
         fenced_at: None,
         fence_reason: None,
         disposition: None,
+        recalled: None,
     )
     done(r)?
     if map.contains(s.attempts, a.id) {
@@ -913,6 +921,32 @@ fn on_fence(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     }
     a.fenced_at = Some(at)
     a.fence_reason = reason
+    map.insert(mut s.attempts, take id, take a)
+    Ok(())
+}
+
+/// Withdraws an attempt's results for good: they stay in the ledger with the reason, but no
+/// value, baseline or admission is taken from them again. An admission that rests on one of
+/// its windows goes with it. The same commit may be measured again by another attempt.
+fn on_recall(mut s: State, mut r: Rd) -> Result[(), FoldError] {
+    let id = word(mut r)?
+    let at = word(mut r)?
+    let reason = word(mut r)?
+    done(r)?
+    let mut a = attempt_of(s, id)?
+    if a.recalled != None {
+        return Error(Duplicate("recall of \(id)"))
+    }
+    a.recalled = Some((at, reason))
+    let mut gone: List[String] = list.new()
+    for (k, x) in s.admissions {
+        if list.contains(x.attempts, id) {
+            list.push(mut gone, clone(k))
+        }
+    }
+    for k in gone {
+        let _ = map.remove(mut s.admissions, k)
+    }
     map.insert(mut s.attempts, take id, take a)
     Ok(())
 }
@@ -1163,8 +1197,8 @@ fn on_check(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     Ok(())
 }
 
-/// Publication makes a delivered sample eligible. Diagnostic and fenced attempts never
-/// publish, so they never advance a value or an anchor.
+/// Publication makes a delivered sample eligible. Diagnostic, fenced and recalled attempts
+/// never publish, so they never advance a value or an anchor.
 fn on_publish(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     let attempt = word(mut r)?
     let row = word(mut r)?
@@ -1175,6 +1209,9 @@ fn on_publish(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     let a = attempt_of(s, attempt)?
     if a.fenced_at != None {
         return Error(Fenced("attempt \(attempt)"))
+    }
+    if a.recalled != None {
+        return Error(Recalled("attempt \(attempt)"))
     }
     if a.purpose != ORDINARY {
         return Error(Fenced("diagnostic attempt \(attempt)"))
@@ -1653,7 +1690,8 @@ fn on_nightly(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     Ok(())
 }
 
-/// The latest qualification of a series replaces its predecessor; every window run exists.
+/// The latest qualification of a series replaces its predecessor; every window run exists and
+/// none was recalled.
 fn on_admission(mut s: State, mut r: Rd) -> Result[(), FoldError] {
     let a = Admitted(
         series: str(mut r)?,
@@ -1667,8 +1705,8 @@ fn on_admission(mut s: State, mut r: Rd) -> Result[(), FoldError] {
         return Error(Malformed(string.from("admission")))
     }
     for id in a.attempts {
-        if !map.contains(s.attempts, id) {
-            return Error(Missing("attempt \(id)"))
+        if attempt_of(s, id)?.recalled != None {
+            return Error(Recalled("attempt \(id)"))
         }
     }
     map.insert(mut s.admissions, clone(a.series), take a)
