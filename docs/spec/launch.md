@@ -888,18 +888,18 @@ objects it lacks.
    by the function's name. An address that neither a group nor a leaf gives is `Missing`. A
    leaf, or a function of one, that no slot reaches is `Extra`. Each leaf's table has a row
    for the recipe's target (`Missing` otherwise), and the foreign archives part is exactly the
-   set of the pins and lengths selected by those rows and by the `Foreign` bindings
-   (`Missing`, `Extra`). Each body's computed constant slots name, through its member's
+   set of the pins selected by those rows and by the `Foreign` bindings (`Missing`, `Extra`),
+   each with the length that every row and binding selecting it gives (`Binding`). Each body's computed constant slots name, through its member's
    `Value(h)` bindings, exactly the listed values: a value no slot binds is `Extra(h)`, a slot
    whose value is not listed is `Missing(h)`. Each value fits its constant's type and hashes,
    with that type's closure hash, to `h` (`Binding`). Admission binds each constant to its value
    here, so every body that leaves admission is lowered with its constants bound.
 7. Every slot's identity equals the bound member's or builtin's identity, every `Internal`
-   index is in range, each group's members form one strongly connected component, each
-   export's member identity and closed signature match its listed ones, and the closure has
-   one address per identity with every slot's signature
-   equal to its target's (PROG-10), a foreign function's signature being the one its header
-   text states (`Binding`, `Conflict(identity)`). Each export is checked against its role
+   index is in range, each group's members form one strongly connected component and are listed
+   in ascending identity order, each export's member identity and closed signature match its
+   listed ones, and a slot bound to a foreign function has the signature its header text states
+   (`Binding`). The closure has one address per identity, and a slot bound to a listed member
+   has that member's signature (PROG-10) (`Conflict(identity)`). Each export is checked against its role
    (`Binding` otherwise). For `Serve`: the `main` annex carries the checked
    parameter types in declaration order. Each `main` parameter is a 64-bit word in
    CoreIR and has exactly one grant binding at its ordinal. The binding's kind must
