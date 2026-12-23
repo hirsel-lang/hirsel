@@ -2571,8 +2571,11 @@ starts it again with the same argv: at once the first time, then with a doubling
 through [`host.restart.max`](../launch-settings.md#host-restart-max).
 A run lasting [`host.restart.healthy_reset`](../launch-settings.md#host-restart-healthy-reset) resets the delay. Groups, listeners, retained
 cutover replies and cgroups stay live across the restart, and the new host's `Hello`
-reconciles them. A host that ends 64 (usage) or 74 (catalog or installation) is not started
-again: the launcher ends with that status.
+reconciles them. If the new host cannot read a group's records, that group's running child
+keeps serving with the permission it already had, even if that was revoked just before the
+restart. The host retries the read and stops a revoked child once it succeeds. A host that
+ends 64 (usage) or 74 (catalog or installation) is not started again: the launcher ends
+with that status.
 
 **Operator loop.** Beside the launcher reader and both alarms, an accept task posts each
 operator connection into the host's one queue, a reader task per connection posts its
