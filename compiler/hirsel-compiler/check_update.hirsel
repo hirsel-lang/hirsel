@@ -173,11 +173,14 @@ type HeaderCache {
     // `Ctx.function_names` over the functions parsed before the first round.
     function_names: List[u64],
     program: Option[u32],
+    // The first use of a prelude resource in a header, and whether one names a box.
+    prelude_resource: u32,
+    program_box: bool,
     constants: Option[KeptConstants]
 }
 
 // What one sweep over the constants and the field bounds left in a round with no awaited instance.
-// Later discovery rounds start from it. The complete round sweeps again.
+// Later rounds start from it.
 type KeptConstants {
     ty: List[u32],
     bits: List[u64],
@@ -267,8 +270,8 @@ fn restore_constants(k: KeptConstants, mut c: Ctx) {
     c.lifted = ir.dup(k.lifted)
     c.lifted_sigs = ir.dup(k.lifted_sigs)
     c.called = ir.dup(k.called)
-    c.prelude_resource = k.prelude_resource
-    c.program_box = k.program_box
+    if c.prelude_resource == NONE { c.prelude_resource = k.prelude_resource }
+    c.program_box = c.program_box || k.program_box
     c.generic.function_uses = ir.dup(k.function_uses)
     c.literals = ir.dup(k.literals)
     c.statics = ir.dup(k.statics)
@@ -335,7 +338,8 @@ fn no_headers() -> HeaderCache {
         field_ty: ir.empty_list(), signatures: ir.empty_list(),
         records: 0, sums: 0, fields: 0, functions: 0, entry: None, has_compact: false, settled: false,
         counts: None,
-        spare: no_node_tables(), function_names: ir.empty_list(), program: None, constants: None,
+        spare: no_node_tables(), function_names: ir.empty_list(), program: None,
+        prelude_resource: NONE, program_box: false, constants: None,
     )
 }
 
@@ -401,6 +405,14 @@ fn save_headers(mut headers: HeaderCache, mut c: Ctx) {
         ir.truncate(mut c.signatures, headers.functions)
         headers.signatures = replace(mut c.signatures, ir.empty_list())
     }
+}
+
+// Index `tys` with room for one more row.
+fn reserve_types(tys: List[types.TypeRow], mut slots: List[u32]) {
+    let count = list.len(tys) - types.FIRST_COMPOSITE
+    let mut cap = 64u64
+    while (count + 1) * 10 >= cap * 7 { cap *= 2 }
+    rehash_types(tys, mut slots, cap)
 }
 
 fn rehash_types(tys: List[types.TypeRow], mut slots: List[u32], cap: u64) {
@@ -501,13 +513,15 @@ fn next_round(
     mut tys: List[types.TypeRow],
     mut generic: Instances,
     settle: bool,
+    accepted: bool,
 ) -> List[types.TypeRow] {
+    let keep = accepted && !requested(c) && list.is_empty(c.inspection.refusals) && option.is_some(headers.constants)
     save_headers(mut headers, mut c)
     entered = replace(mut c.entered, ir.empty_list())
     tys = replace(mut c.tys, ir.empty_list())
     generic = replace(mut c.generic.instances, no_instances())
     if settle {
-        settle_types(mut tys, mut generic, mut headers)
+        settle_types(mut tys, mut generic, mut headers, keep)
     } else {
         ir.empty_list()
     }
@@ -515,12 +529,14 @@ fn next_round(
 
 // Discovery rounds leave the rows of abandoned and provisional bodies
 // behind. Before the complete round keep only the rows that instance
-// arguments name, in instance order, and rebuild the headers on them. A
-// fresh check and a resident replay then enter that round with one table.
+// arguments name, in instance order, then those of the headers and constants
+// in the order of the source. A fresh check and a resident replay then enter
+// that round with one table. Without `keep` that round checks every header again.
 fn settle_types(
     mut tys: List[types.TypeRow],
     mut g: Instances,
     mut headers: HeaderCache,
+    keep: bool,
 ) -> List[types.TypeRow] {
     let old = replace(mut tys, ir.empty_list())
     let mut to = Settle(
@@ -538,10 +554,48 @@ fn settle_types(
     if !list.is_empty(g.slots) {
         rehash_instances(mut g, list.len(g.slots))
     }
+    if keep { move_headers(old, mut to, mut headers) } else { headers = no_headers() }
     let Settle(rows: take kept, ..) = take to
     tys = take kept
-    headers = no_headers()
+    ir.clear(mut headers.type_slots)
+    if keep { reserve_types(tys, mut headers.type_slots) }
     old
+}
+
+fn move_all(old: List[types.TypeRow], mut to: Settle, mut ids: List[u32]) {
+    for i in 0u64 .. list.len(ids) { ids[i] = transplant(old, mut to, ids[i]) }
+}
+
+fn move_signatures(old: List[types.TypeRow], mut to: Settle, mut sigs: List[Signature]) {
+    for i in 0u64 .. list.len(sigs) {
+        move_all(old, mut to, mut sigs[i].params)
+        sigs[i].result = transplant(old, mut to, sigs[i].result)
+    }
+}
+
+// Move every type the settled headers and constants hold onto the rows of `to`.
+fn move_headers(old: List[types.TypeRow], mut to: Settle, mut headers: HeaderCache) {
+    move_all(old, mut to, mut headers.field_ty)
+    move_signatures(old, mut to, mut headers.signatures)
+    let Some(take kept) = replace(mut headers.constants, None) else { return }
+    let mut k = take kept
+    move_all(old, mut to, mut k.ty)
+    move_all(old, mut to, mut k.local_ty)
+    move_signatures(old, mut to, mut k.lifted_sigs)
+    for i in 0u64 .. list.len(k.lifted) { k.lifted[i].ty = transplant(old, mut to, k.lifted[i].ty) }
+    for i in 0u64 .. list.len(k.called) { k.called[i].1 = transplant(old, mut to, k.called[i].1) }
+    // `keep_constants` numbers the tables: 0 and 2 hold types, 3 kinds and 5 targets.
+    let mut kinds: Map[u32, u8] = map.new()
+    for (table, row, x) in k.words {
+        if table == 3 { ir.map_insert(mut kinds, row, int.narrow(x)) }
+    }
+    for i in 0u64 .. list.len(k.words) {
+        let (table, row, x) = k.words[i]
+        let typed = table == 0 || table == 2
+            || table == 5 && holds_type(option.unwrap_or(ir.map_get(kinds, row), 0), x)
+        if typed { k.words[i].2 = transplant(old, mut to, x) }
+    }
+    headers.constants = Some(take k)
 }
 
 // The rows a settle builds, or with `find` the table it looks rows up in.
