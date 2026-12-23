@@ -87,9 +87,14 @@ fn st_pad(mut b: Bytes, to: u64) {
 }
 
 // Construct a valid unfilled ELF64 PIE target shell with real program headers,
-// entry stub, zeroed .hirsel_atom_data, export table + RELATIVE relocations,
+// entry stub, .hirsel_atom_data, export table + RELATIVE relocations,
 // .dynamic, .eh_frame_hdr, and symbol/string tables.
-fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes {
+fn st_make_shell(target: member.Target) -> Bytes {
+    st_make_reserved_shell(target, 0)
+}
+
+// Older shells keep `reserved` zero bytes in .hirsel_atom_data.
+fn st_make_reserved_shell(target: member.Target, reserved: u64) -> Bytes {
     let page: u64 = match target {
         member.X86_64Linux => 4096,
         member.Aarch64Linux | member.Aarch64Darwin => 65536,
@@ -156,7 +161,7 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
     // Page 0: ELF header, 10 PHDRs, .interp, .rela.dyn, .eh_frame_hdr, .eh_frame
     // Page 1 (RX): _start / export functions / .hirsel_host_entry
     // Page 2 (RW RELRO): .dynamic, .data.rel.ro.hirsel_host_imports
-    // Page 3 (RW): .hirsel_atom_data (size `data_size`)
+    // Page 3 (RW): .hirsel_atom_data (size `reserved`)
     let phoff = 64u64
     let phnum = 10u16
     let interp_off = 624u64
@@ -182,11 +187,6 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
     let imports_len = 24u64
 
     let data_off = page * 3
-    let data_load_extra: u64 = if growable {
-        0
-    } else {
-        64
-    }
 
     let mut b: Bytes = list.new()
     let ident: Bytes = [0x7Fu8, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
@@ -217,8 +217,8 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
         6,
         data_off,
         data_off,
-        data_size + data_load_extra,
-        data_size + data_load_extra,
+        reserved,
+        reserved,
         page,
     )
     st_put_phdr(mut b, 0x6474E551, 6, 0, 0, 0, 0, 16)
@@ -316,7 +316,7 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
         list.push(mut b, 0u8)
     }
 
-    st_pad(mut b, data_off + data_size + data_load_extra)
+    st_pad(mut b, data_off + reserved)
 
     // Non-alloc sections: .hirsel_host_names, .strtab, .symtab, .shstrtab
     let names_off = list.len(b)
@@ -375,7 +375,7 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
     st_put_shdr(mut b, sh_entry, 1, 6, entry_off, entry_off, 16, 0, 0, 16, 0)
     st_put_shdr(mut b, sh_dyn, 6, 3, dyn_off, dyn_off, dyn_len, 0, 0, 8, 16)
     st_put_shdr(mut b, sh_imp, 1, 3, imports_off, imports_off, imports_len, 0, 0, 8, 0)
-    st_put_shdr(mut b, sh_data, 1, 3, data_off, data_off, data_size, 0, 0, page, 0)
+    st_put_shdr(mut b, sh_data, 1, 3, data_off, data_off, reserved, 0, 0, page, 0)
     st_put_shdr(mut b, sh_hnames, 1, 0, 0, names_off, names_len, 0, 0, 1, 0)
     st_put_shdr(mut b, sh_sym, 2, 0, 0, symtab_off, symtab_len, 9, 2, 8, 24)
     st_put_shdr(mut b, sh_str, 3, 0, 0, strtab_off, strtab_len, 0, 0, 1, 0)
@@ -387,6 +387,47 @@ fn st_make_shell(target: member.Target, data_size: u64, growable: bool) -> Bytes
     b[62] = 10u8
     b[63] = 0u8
     b
+}
+
+// A readable shell whose data segment leaves no room for code within the entry jump's reach.
+fn st_make_crowded_shell() -> Bytes {
+    let mut raw = st_make_shell(member.X86_64Linux)
+    let d = 0x80000000u64
+    let phoff = st_u64(raw, 32)
+    let relro = st_u64(raw, phoff + 4 * 56 + 16)
+    st_set_u64(mut raw, phoff + 4 * 56 + 40, d - relro)
+    st_set_u64(mut raw, phoff + 7 * 56 + 40, d - relro)
+    st_set_u64(mut raw, phoff + 5 * 56 + 16, d)
+    st_set_u64(mut raw, phoff + 5 * 56 + 24, d)
+    st_set_u64(mut raw, st_u64(raw, 40) + 6 * 64 + 16, d)
+    raw
+}
+
+// Read memory as a loader maps it: file bytes, then zeros up to each segment's memory size.
+fn st_loaded(image: Bytes, address: u64, len: u64) -> Option[Bytes] {
+    let phoff = st_u64(image, 32)
+    let count: u64 = int.widen(image[56])
+    for i in 0u64 .. count {
+        let at = phoff + i * 56
+        let kind: u32 = list.word_le(image, at)
+        let start = st_u64(image, at + 16)
+        let file = st_u64(image, at + 32)
+        if kind == 1 && address >= start && address + len <= start + st_u64(image, at + 40) {
+            let mut out: Bytes = list.new()
+            for k in address - start .. address - start + len {
+                list.push(
+                    mut out,
+                    if k < file {
+                        image[st_u64(image, at + 8) + k]
+                    } else {
+                        0u8
+                    },
+                )
+            }
+            return Some(out)
+        }
+    }
+    None
 }
 
 fn st_shell_fault(take r: Result[standalone.Shell, standalone.Fault]) -> Option[standalone.Fault] {
@@ -514,12 +555,12 @@ fn standalone_shell_reader_verifies_geometry_digests_and_refuses_malformed_shell
     (),
     (),
 ] {
-    let x86_raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let x86_raw = st_make_shell(member.X86_64Linux)
     let Ok(take x86_shell) = standalone.read_shell(member.X86_64Linux, x86_raw) else {
         return Error(())
     }
     assert(x86_shell.page == 4096)
-    assert(x86_shell.data_load == Some(5u64))
+    assert(x86_shell.data_load == 5)
     assert(list.len(x86_shell.exports) == 3)
     assert(x86_shell.exports[0].name == "hirsel_core_main_error")
     assert(list.len(x86_shell.image_digest) == 32)
@@ -527,12 +568,12 @@ fn standalone_shell_reader_verifies_geometry_digests_and_refuses_malformed_shell
     assert(list.len(x86_shell.descriptor_digest) == 32)
     assert(x86_shell.relro_growth > 8192)
 
-    let arm_raw = st_make_shell(member.Aarch64Linux, 65536, true)
+    let arm_raw = st_make_shell(member.Aarch64Linux)
     let Ok(take arm_shell) = standalone.read_shell(member.Aarch64Linux, arm_raw) else {
         return Error(())
     }
     assert(arm_shell.page == 65536)
-    assert(arm_shell.data_load == Some(5u64))
+    assert(arm_shell.data_load == 5)
     assert(arm_shell.descriptor_digest != x86_shell.descriptor_digest)
 
     // The section table cannot stand in for the loader's mapped PT_DYNAMIC.
@@ -557,11 +598,22 @@ fn standalone_shell_reader_verifies_geometry_digests_and_refuses_malformed_shell
             == Some(standalone.ShellEntryNotInitial),
     )
 
-    // Non-zero .hirsel_atom_data refused.
-    let mut dirty_data = clone(x86_raw)
-    dirty_data[x86_shell.sections[x86_shell.data_index].offset + 17] = 1u8
+    // Reserved bytes that are not zero, or that the section and its load count differently.
+    let reserved_raw = st_make_reserved_shell(member.X86_64Linux, 4096)
+    let load_at = x86_shell.phoff + x86_shell.data_load * 56
+    let header_at = st_u64(reserved_raw, 40) + x86_shell.data_index * 64
+    for (at, size) in [(load_at + 32, 4095u64), (load_at + 40, 8192u64), (header_at + 32, 0u64)] {
+        let mut uneven = clone(reserved_raw)
+        st_set_u64(mut uneven, at, size)
+        assert(
+            st_shell_fault(standalone.read_shell(member.X86_64Linux, uneven))
+                == Some(standalone.ShellSection(what: ".hirsel_atom_data")),
+        )
+    }
+    let mut used = clone(reserved_raw)
+    used[x86_shell.sections[x86_shell.data_index].offset + 4095] = 1u8
     assert(
-        st_shell_fault(standalone.read_shell(member.X86_64Linux, dirty_data))
+        st_shell_fault(standalone.read_shell(member.X86_64Linux, used))
             == Some(standalone.ShellDataNotZero),
     )
 
@@ -595,7 +647,7 @@ fn standalone_lay_out_links_actual_direct_members_with_imports_relocs_relro_and_
     (),
     (),
 ] {
-    let x86_raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let x86_raw = st_make_shell(member.X86_64Linux)
     let Ok(take x86_shell) = standalone.read_shell(member.X86_64Linux, x86_raw) else {
         return Error(())
     }
@@ -654,7 +706,7 @@ fn standalone_lay_out_links_actual_direct_members_with_imports_relocs_relro_and_
     ]
     let m0 = st_x86_member(0, code_bytes)
     let mut payload: Bytes = list.new()
-    list.fill(mut payload, 32, 0)
+    list.fill(mut payload, 4152, 0)
     let prog_link = st_link(layout.Plan(cell: 64, fill: 0xCC), [m0])
     let prog = standalone.Program(
         entry: member.Function(0),
@@ -689,14 +741,14 @@ fn standalone_lay_out_links_actual_direct_members_with_imports_relocs_relro_and_
 
     // AArch64 target shell layout: 64 KiB pages, B imm26 entry, ADRP+ADD data fixup,
     // R_AARCH64_RELATIVE, and AArch64 unwind FDE.
-    let arm_raw = st_make_shell(member.Aarch64Linux, 65536, true)
+    let arm_raw = st_make_shell(member.Aarch64Linux)
     let Ok(take arm_shell) = standalone.read_shell(member.Aarch64Linux, arm_raw) else {
         return Error(())
     }
     // adrp x0, #0 (0x90000000); add x0, x0, #0 (0x91000000); mov w0, #42 (0x52800540); ret (0xd65f03c0)
     let arm_m0 = st_arm_member(0, [0x90000000u32, 0x91000000u32, 0x52800540u32, 0xD65F03C0u32])
     let mut arm_data: Bytes = list.new()
-    list.fill(mut arm_data, 16, 0)
+    list.fill(mut arm_data, 65536, 0)
     let arm_prog_link = st_link(layout.Plan(cell: 64, fill: 0), [arm_m0])
     let arm_prog = standalone.Program(
         entry: member.Function(0),
@@ -727,7 +779,7 @@ fn standalone_lay_out_links_actual_direct_members_with_imports_relocs_relro_and_
 
 @test
 fn standalone_places_large_text_with_room_for_one_output() -> Result[(), ()] {
-    let raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let raw = st_make_shell(member.X86_64Linux)
     let Ok(shell) = standalone.read_shell(member.X86_64Linux, raw) else { return Error(()) }
     let pin = st_pin_for(shell, Some(member.Function(0)), 1048576)
     let mut m = st_x86_member(0, [0xC3u8])
@@ -750,11 +802,11 @@ fn standalone_places_large_text_with_room_for_one_output() -> Result[(), ()] {
 }
 
 @test
-fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or_oversize() -> Result[
+fn standalone_places_data_at_its_address_and_refuses_what_does_not_fit() -> Result[
     (),
     (),
 ] {
-    let shell_raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let shell_raw = st_make_shell(member.X86_64Linux)
     let Ok(take shell) = standalone.read_shell(member.X86_64Linux, shell_raw) else {
         return Error(())
     }
@@ -762,7 +814,6 @@ fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or
     let mut big_data: Bytes = list.new()
     list.fill(mut big_data, 16384, 0x5Au8)
 
-    // Crosses old 8192-byte reservation with 12288 bytes of RELRO growth.
     let prog_link = st_link(layout.Plan(cell: 64, fill: 0xCC), [clone(m0)])
     let prog = standalone.Program(
         entry: member.Function(0),
@@ -783,23 +834,70 @@ fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or
     let Ok(take grown) = standalone.lay_out(shell_raw, pin, prog, prog_link) else {
         return Error(())
     }
-    // Old reservation must remain strictly zeroed.
-    let old_data_off = shell.sections[shell.data_index].offset
-    for i in 0u64 .. 8192 {
-        assert(grown[old_data_off + i] == 0)
-    }
-    // Rebound data load sits at shell.window.start with the payload.
-    assert(grown[shell.window.start] == 0x5Au8)
-    assert(grown[shell.window.start + 16383] == 0x5Au8)
-
-    // Dirtying a byte in the old data reservation after growth MUST be refused.
-    let mut dirty_old = clone(grown)
-    dirty_old[old_data_off + 4] = 1u8
     let pin_v = st_pin_for(shell, None, 4194304)
-    assert(
-        standalone.verify_filled(shell_raw, pin_v, dirty_old)
-            == Error(standalone.VerifyStray(at: old_data_off + 4)),
-    )
+    assert(standalone.verify_filled(shell_raw, pin_v, grown) == Ok(()))
+
+    // Empty, sparse and full data on both sides of a page boundary.
+    for (target, reserved) in [
+        (member.X86_64Linux, 0u64),
+        (member.X86_64Linux, 8u64),
+        (member.X86_64Linux, 65536u64),
+        (member.Aarch64Linux, 0u64),
+        (member.Aarch64Linux, 8u64),
+        (member.Aarch64Linux, 65536u64),
+    ] {
+        let raw = st_make_reserved_shell(target, reserved)
+        let Ok(take empty) = standalone.read_shell(target, raw) else {
+            return Error(())
+        }
+        let code = match target {
+            member.X86_64Linux => clone(m0),
+            _ => st_arm_member(0, [0xD65F03C0u32]),
+        }
+        let link = st_link(layout.Plan(cell: 64, fill: 0), [take code])
+        for (len, step) in [
+            (0u64, 1u64),
+            (1u64, 1u64),
+            (empty.page, empty.page),
+            (empty.page - 1, 1u64),
+            (empty.page, 1u64),
+            (empty.page + 1, 1u64),
+            (3 * empty.page + 8, 4099u64),
+        ] {
+            let mut data: Bytes = list.filled(len, 0u8)
+            for i in 0u64 .. len {
+                if i % step == 0 {
+                    data[i] = int.truncate(i * 7 + 1)
+                }
+            }
+            let growth = len / empty.page * empty.page
+            let small = standalone.Program(
+                entry: member.Function(0),
+                prefix: [],
+                enter_prefix: false,
+                text_align: 16,
+                code_fixups: [],
+                imports: [],
+                data: clone(data),
+                data_align: 8,
+                data_relocs: [],
+                relro_growth: growth,
+                unwind: [],
+                named_data: [],
+                notes: [],
+            )
+            let Ok(image) = standalone.lay_out(
+                raw,
+                st_pin_for(empty, Some(member.Function(0)), 4194304),
+                small,
+                link,
+            ) else {
+                return Error(())
+            }
+            assert(standalone.verify_filled(raw, st_pin_for(empty, None, 4194304), image) == Ok(()))
+            assert(st_loaded(image, empty.sections[empty.data_index].address, len) == Some(data))
+        }
+    }
 
     // A descriptor stores a bias-independent delta from its virtual site,
     // even after data growth changes the file offset. Only absolute words
@@ -825,12 +923,11 @@ fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or
     desc.data_relocs[1] = standalone.RelData(site: 20, target_offset: 0)
     assert(standalone.lay_out(shell_raw, pin, desc, prog_link) == Error(standalone.RelocInvalid(index: 1)))
 
-    // Non-growable shell refuses crossing capacity.
-    let fixed_raw = st_make_shell(member.X86_64Linux, 8192, false)
+    // Data that pushes the code past the entry jump's reach is refused.
+    let fixed_raw = st_make_crowded_shell()
     let Ok(take fixed_shell) = standalone.read_shell(member.X86_64Linux, fixed_raw) else {
         return Error(())
     }
-    assert(fixed_shell.data_load == None)
     let prog_fixed_link = st_link(layout.Plan(cell: 64, fill: 0xCC), [clone(m0)])
     let prog_fixed = standalone.Program(
         entry: member.Function(0),
@@ -854,7 +951,7 @@ fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or
             prog_fixed,
             prog_fixed_link,
         )
-            == Error(standalone.DataNotGrowable),
+            == Error(standalone.GeometryOverflow),
     )
 
     // Unaligned RELRO growth refused.
@@ -927,7 +1024,7 @@ fn standalone_data_growth_crosses_old_shell_capacity_and_refuses_non_growable_or
 
 @test
 fn standalone_refuses_stale_wrong_origin_wrong_pin_and_corrupt_outputs() -> Result[(), ()] {
-    let shell_raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let shell_raw = st_make_shell(member.X86_64Linux)
     let Ok(take shell) = standalone.read_shell(member.X86_64Linux, shell_raw) else {
         return Error(())
     }
@@ -940,7 +1037,7 @@ fn standalone_refuses_stale_wrong_origin_wrong_pin_and_corrupt_outputs() -> Resu
         text_align: 16,
         code_fixups: [],
         imports: ["hirsel_core_main_error"],
-        data: [0u8; 16],
+        data: [0u8; 4096],
         data_align: 8,
         data_relocs: [standalone.RelCode(site: 8, code_offset: 0)],
         relro_growth: 4096,
@@ -1093,7 +1190,7 @@ fn direct_aarch64_tasks_preserve_context_and_report_the_original_site() -> Resul
 
 @test
 fn one_shot_layout_keeps_the_checked_link_without_retaining_lowered_bodies() -> Result[(), ()] {
-    let raw = st_make_shell(member.X86_64Linux, 8192, true)
+    let raw = st_make_shell(member.X86_64Linux)
     let Ok(take shell) = standalone.read_shell(member.X86_64Linux, raw) else { return Error(()) }
     let pin = st_pin_for(shell, Some(member.Runtime(native.START)), 4194304)
     let (m, c) = st_check_source("fn answer() -> i64 { 42 }\nfn main() -> i64 { answer() }\n")?
@@ -1267,7 +1364,7 @@ fn standalone_never_runs_the_recursive_data_intrinsic_bodies() -> Result[(), ()]
     let make = "let w: std.data.Witness[std.t.T] = std.data.witness(\"t_v1\")"
     let mut rs = main.resident_session()
     for arch in [member.X86_64Linux, member.Aarch64Linux] {
-        let shell = st_make_shell(arch, 65536, true)
+        let shell = st_make_shell(arch)
         let Ok(pin) = standalone.read_shell(arch, shell) else { return Error(()) }
         for (src, reason) in [
             ("fn main() -> i64 { \(make)\n\(read) }\n", "main:2:28: std.data.decode requires the data decoder\n"),
@@ -1342,7 +1439,6 @@ fn st_make_empty_shell(
     let dyn_len = (6 + list.len(need_offs)) * 16
     let imports_off = (dyn_off + dyn_len + 7) / 8 * 8
     let data_off = page * 3
-    let data_size = page
 
     let mut b: Bytes = [0x7Fu8, 0x45, 0x4C, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     list.put_word_le(mut b, 3u16)
@@ -1365,7 +1461,7 @@ fn st_make_empty_shell(
     st_put_phdr(mut b, 1, 4, 0, 0, page, page, page)
     st_put_phdr(mut b, 1, 5, text_off, text_off, text_len, text_len, page)
     st_put_phdr(mut b, 1, 6, relro_off, relro_off, page, page, page)
-    st_put_phdr(mut b, 1, 6, data_off, data_off, data_size, data_size, page)
+    st_put_phdr(mut b, 1, 6, data_off, data_off, 0, 0, page)
     st_put_phdr(mut b, 0x6474E551, 6, 0, 0, 0, 0, 16)
     st_put_phdr(mut b, 0x6474E552, 4, relro_off, relro_off, page, page, 1)
     st_put_phdr(mut b, 0x6474E550, 4, eh_hdr_off, eh_hdr_off, eh_hdr_len, eh_hdr_len, 4)
@@ -1403,7 +1499,7 @@ fn st_make_empty_shell(
     list.put_word_le(mut b, 0u64)
     list.put_word_le(mut b, 0u64)
 
-    st_pad(mut b, data_off + data_size)
+    st_pad(mut b, data_off)
     let names_off = list.len(b)
     let names_len = list.len(host_names)
     list.append(mut b, host_names)
@@ -1457,7 +1553,7 @@ fn st_make_empty_shell(
     st_put_shdr(mut b, sh_entry, 1, 6, entry_off, entry_off, 16, 0, 0, 16, 0)
     st_put_shdr(mut b, sh_dyn, 6, 3, dyn_off, dyn_off, dyn_len, 0, 0, 8, 16)
     st_put_shdr(mut b, sh_imp, 1, 3, imports_off, imports_off, 0, 0, 0, 8, 0)
-    st_put_shdr(mut b, sh_data, 1, 3, data_off, data_off, data_size, 0, 0, page, 0)
+    st_put_shdr(mut b, sh_data, 1, 3, data_off, data_off, 0, 0, 0, page, 0)
     st_put_shdr(mut b, sh_hnames, 1, 0, 0, names_off, names_len, 0, 0, 1, 0)
     st_put_shdr(mut b, sh_sym, 2, 0, 0, symtab_off, symtab_len, 10, 2, 8, 24)
     st_put_shdr(mut b, sh_str, 3, 0, 0, strtab_off, strtab_len, 0, 0, 1, 0)

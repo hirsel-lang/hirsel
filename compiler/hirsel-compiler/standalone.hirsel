@@ -203,7 +203,7 @@ pub type Shell {
     rela_index: u64,
     plt_index: Option[u64],
     eh_frame_hdr_index: Option[u64],
-    data_load: Option[u64],
+    data_load: u64,
     eh_frame: ProgramHeader,
     rela_at: u64,
     rela_size_at: u64,
@@ -310,7 +310,6 @@ pub type Fault: key =
     | UnauthorizedImport(name: String)
     | InvalidAlignment
     | RelroGrowth(growth: u64)
-    | DataNotGrowable
     | GeometryOverflow
     | EntryRange
     | FixupOutOfRange(index: u64)
@@ -1029,7 +1028,7 @@ fn read_darwin_shell(raw: Bytes) -> Result[Shell, Fault] {
         rela_index: 0,
         plt_index: None,
         eh_frame_hdr_index: None,
-        data_load: None,
+        data_load: 0,
         eh_frame: ProgramHeader(
             kind: 0,
             flags: 0,
@@ -1064,9 +1063,10 @@ fn shell_window(
     grown_size: u64,
     entry_address: u64,
     data_sec: SectionHeader,
-) -> Result[(List[ByteRange], ByteRange, Option[u64], u64), Fault] {
+) -> Result[(List[ByteRange], ByteRange, u64, u64, u64), Fault] {
     let mut occupied: List[ByteRange] = list.with_capacity(list.len(loads))
     let mut max_end = total
+    let mut fixed_end = total
     for i in 0u64 .. list.len(loads) {
         let l = loads[i]
         let st = page_floor(l.address, page)
@@ -1079,9 +1079,15 @@ fn shell_window(
         if en > max_end {
             max_end = en
         }
+        if en > fixed_end && l.address != data_sec.address {
+            fixed_end = en
+        }
         ir.push(mut occupied, ByteRange(start: st, len: en - st))
     }
     let Some(window_start) = page_ceil(max_end, page) else {
+        return Error(ShellWindow)
+    }
+    let Some(start) = page_ceil(fixed_end, page) else {
         return Error(ShellWindow)
     }
     let Some(reach) = int.checked_add(entry_address, target_reach(target)) else {
@@ -1130,32 +1136,25 @@ fn shell_window(
         }
     }
 
-    let base_relro = page_floor(data_sec.size, page)
-    let relro_growth = if data_load != None {
-        let Some(ph_pages) = page_ceil(grown_size, page) else {
-            return Error(ShellWindow)
-        }
-        let Some(code_and_headers) = int.checked_add(ph_pages, page) else {
-            return Error(ShellWindow)
-        }
-        let avail = reach - window_start - 1
-        let room = if avail > code_and_headers {
-            avail - code_and_headers
-        } else {
-            0u64
-        }
-        let grown = page_floor(room, page)
-        if grown > base_relro {
-            grown
-        } else {
-            base_relro
-        }
-    } else {
-        base_relro
+    let Some(data_index) = data_load else {
+        return Error(ShellSection(what: ".hirsel_atom_data"))
     }
+    let Some(ph_pages) = page_ceil(grown_size, page) else {
+        return Error(ShellWindow)
+    }
+    let Some(code_and_headers) = int.checked_add(ph_pages, page) else {
+        return Error(ShellWindow)
+    }
+    let avail = reach - window_start - 1
+    let room = if avail > code_and_headers {
+        avail - code_and_headers
+    } else {
+        0u64
+    }
+    let relro_growth = page_floor(room, page)
 
     let window = ByteRange(start: window_start, len: reach - window_start)
-    Ok((take occupied, window, data_load, relro_growth))
+    Ok((take occupied, window, start, data_index, relro_growth))
 }
 
 fn shell_loads(
@@ -1608,18 +1607,20 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
 
     let (
         take occupied,
-        window,
+        described_window,
+        start,
         data_load,
         relro_growth,
     ) = shell_window(target, programs, loads, total, page, grown_size, entry_sec.address, data_sec)?
 
-    let mut patchable: List[
+    let patchable: List[ByteRange] = [ByteRange(start: entry_sec.offset, len: entry_sec.size)]
+    let mut described: List[
         ByteRange,
     ] = [
         ByteRange(start: entry_sec.offset, len: entry_sec.size),
         ByteRange(start: data_sec.offset, len: data_sec.size),
     ]
-    sort_ranges(mut patchable)
+    sort_ranges(mut described)
     let mut link_fields: List[
         ByteRange,
     ] = [
@@ -1654,9 +1655,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         if marker.kind != SHT_PROGBITS
             || marker.flags != 0x200000
             || marker.size != string.byte_len(EXEC_ABI)
-            || !bytes_eq_at(raw, marker.offset, string.as_bytes(EXEC_ABI), 0, marker.size)
-            || data_load == None
-            || data_sec.size < page {
+            || !bytes_eq_at(raw, marker.offset, string.as_bytes(EXEC_ABI), 0, marker.size) {
             return Error(ShellSection(what: EXEC_MARKER))
         }
         let index = find_unique_section(section_names, ".data.rel.ro")?
@@ -1729,11 +1728,11 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         image_digest,
         export_names,
         page,
-        window,
+        described_window,
         occupied,
         total,
         relro_growth,
-        patchable,
+        described,
         link_fields,
         eh_frame.offset,
         binding,
@@ -1810,7 +1809,7 @@ pub fn read_shell(target: member.Target, raw: Bytes) -> Result[Shell, Fault] {
         rela_size_at: rela_size_at,
         exports: take exports,
         occupied: take occupied,
-        window: window,
+        window: ByteRange(start: start, len: described_window.start + described_window.len - start),
         file_extent: total,
         relro_growth: relro_growth,
         patchable: take patchable,
