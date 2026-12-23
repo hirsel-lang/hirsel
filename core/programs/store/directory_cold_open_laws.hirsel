@@ -1281,14 +1281,84 @@ fn cold_open_raw_blob_value(key: u64, generation: u64) -> Bytes {
     take value
 }
 
+fn cold_open_traced_mount(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+) -> (Dir, Task[std.sim.fs.Fs], Receiver[List[std.sim.fs.IoEvent]]) waits {
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        fresh,
+        worker,
+    ) = sim_disk_mount_with(
+        tasks,
+        c,
+        take image,
+        std.sim.world.plan(5517),
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    (take fresh, take worker, take recv)
+}
+
+// The size of every journal segment an open has to replay, by inode.
+fn cold_open_journal(dir: Dir, first: u64) -> Result[Map[u64, u64], Error] waits {
+    let mut segments: Map[u64, u64] = map.new()
+    let mut seq = first
+    loop forever {
+        match host.stat(dir, manifest.journal_path(seq, "")?) {
+            Ok(file) => {
+                map.insert(mut segments, file.inode, file.size)
+            },
+            Error(NotFound) => return Ok(take segments),
+            Error(e) => return Error(Io(e)),
+        }
+        seq += 1
+    }
+}
+
+// Replay reads the journal once. A second pass reads every byte again, so
+// one and a half journals separates the two on any machine at any load.
+fn cold_open_check_single_pass(
+    take trace: Receiver[List[std.sim.fs.IoEvent]],
+    segments: Map[u64, u64],
+) -> Result[(), Error] waits {
+    let mut journal_bytes = 0u64
+    for (_, size) in segments {
+        journal_bytes += size
+    }
+    let mut read_bytes = 0u64
+    for event in result.unwrap(channel.receive(trace)) {
+        match event {
+            FileRead(node, _, bytes_read) if map.contains(segments, node) => {
+                read_bytes += bytes_read
+            },
+            DirectorySynced(0, _) => {
+                if read_bytes < journal_bytes || read_bytes > journal_bytes + journal_bytes / 2 {
+                    fail("open read \(read_bytes) bytes to replay a \(journal_bytes) byte journal")
+                }
+                return Ok(())
+            },
+            _ => (),
+        }
+    }
+    Error(Missing("cold open replay measurement boundary"))
+}
+
 @test
-fn directory_crash_tail_replay_speed_and_equivalence(
-    d: Dir,
+fn directory_crash_tail_replay_single_pass_and_equivalence(
     tasks: Tasks,
     c: Clock,
     r: Random,
 ) -> Result[(), Error] waits {
-    let dir = disk_test_directory(d)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5518), CSIM_ROOM)
+    let dir = csim_publication_set_up(root, "store")?
     let mut options = csim_publication_options()
     options.pack_bytes = 262144
     options.checkpoint_bytes = 8388608
@@ -1336,12 +1406,18 @@ fn directory_crash_tail_replay_speed_and_equivalence(
     if after_record.first_live != cp_first_live {
         fail("crash-tail speed fixture unexpectedly cut a checkpoint")
     }
+    drop(take dir)
+    let (
+        fresh,
+        worker,
+        trace,
+    ) = cold_open_traced_mount(tasks, c, sim_disk_unmount(take root, take server))
+    let directory = host.open_dir(fresh, "store") ?=> Io
+    let segments = cold_open_journal(directory, cp_first_live)?
     options.create = false
-    let t0 = host.mono_ns(c)
-    let mut reopened = open_funded(tasks, dir, c, r, options)?
-    let t1 = host.mono_ns(c)
-    let elapsed_ns = t1 - t0
-    let ns_per_commit = elapsed_ns / commits
+    let mut reopened = open_funded(tasks, directory, c, r, options)?
+    // A barrier on the mount root marks the end of the open.
+    host.sync_dir(fresh) ?=> Io
     if !has_lazy_checkpoint(reopened) {
         fail("crash-tail speed reopen did not stay lazy")
     }
@@ -1370,13 +1446,16 @@ fn directory_crash_tail_replay_speed_and_equivalence(
         fail("crash-tail speed reopen logical waist diverged from oracle")
     }
     close(take reopened)?
-    if ns_per_commit > 8000u64 {
-        fail("crash-tail replay too slow: \(elapsed_ns) ns total, \(ns_per_commit) ns/commit")
-    }
-    // 2. Compressed 0x0014 COMMIT_ZSTD1 512-commit crash tail: proves single-pass
-    // in-place replay decodes Zstd1 frames directly into the reusable scratch buffer
-    // with exact lazy-waist equivalence and bounded latency under unoptimized Cranelift.
-    let zdir = disk_test_directory(d)
+    drop(take directory)
+    let _ = sim_disk_unmount(take fresh, take worker)
+    cold_open_check_single_pass(take trace, segments)?
+    // 2. Compressed 0x0014 COMMIT_ZSTD1 512-commit crash tail: replay decodes
+    // Zstd1 frames in the same single pass with exact lazy-waist equivalence.
+    let (
+        zroot,
+        zserver,
+    ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5519), CSIM_ROOM)
+    let zdir = csim_publication_set_up(zroot, "store")?
     let mut zopts = csim_publication_options()
     zopts.pack_bytes = 262144
     zopts.checkpoint_bytes = 8388608
@@ -1384,6 +1463,7 @@ fn directory_crash_tail_replay_speed_and_equivalence(
     zopts.resident_limit = 67108864
     let mut zdb = open_funded(tasks, zdir, c, r, zopts)?
     let zrows = cold_open_fixture(mut zdb, 128)?
+    let (_, zrecord) = read_page_manifest_file(zdir)?
     let zcommits = 512u64
     for step in 0u64 .. zcommits {
         let written = run(
@@ -1413,11 +1493,17 @@ fn directory_crash_tail_replay_speed_and_equivalence(
     }
     let z_oracle_waist = logical_waist_state(mut zdb)?
     close_without_cut(take zdb)?
+    drop(take zdir)
+    let (
+        zfresh,
+        zworker,
+        ztrace,
+    ) = cold_open_traced_mount(tasks, c, sim_disk_unmount(take zroot, take zserver))
+    let zdirectory = host.open_dir(zfresh, "store") ?=> Io
+    let zsegments = cold_open_journal(zdirectory, zrecord.first_live)?
     zopts.create = false
-    let zt0 = host.mono_ns(c)
-    let mut zreopened = open_funded(tasks, zdir, c, r, zopts)?
-    let zt1 = host.mono_ns(c)
-    let z_ns_per_commit = (zt1 - zt0) / zcommits
+    let mut zreopened = open_funded(tasks, zdirectory, c, r, zopts)?
+    host.sync_dir(zfresh) ?=> Io
     if !has_lazy_checkpoint(zreopened) {
         fail("zstd1 crash-tail reopen did not stay lazy")
     }
@@ -1427,10 +1513,9 @@ fn directory_crash_tail_replay_speed_and_equivalence(
         fail("zstd1 crash-tail reopen logical waist diverged from oracle")
     }
     close(take zreopened)?
-    if z_ns_per_commit > 60000u64 {
-        fail("zstd1 crash-tail replay too slow: \(z_ns_per_commit) ns/commit")
-    }
-    Ok(())
+    drop(take zdirectory)
+    let _ = sim_disk_unmount(take zfresh, take zworker)
+    cold_open_check_single_pass(take ztrace, zsegments)
 }
 
 @test
