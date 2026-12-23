@@ -1,7 +1,7 @@
 # Runtime memory under churn
 
-Two programs repeat one runtime operation and stop at quiet points, so a sampler
-can see which memory a long-running program keeps.
+Two programs repeat one runtime operation and mark a memory point between cycles, so
+its record shows which memory a long-running program keeps.
 
 | Image | Package | Heap | Groups |
 | --- | --- | --- | --- |
@@ -15,7 +15,7 @@ hirsel build tools/perf/suites/longlived/runtime/hosted --release --package-stor
 
 Each run takes one row and rising cumulative cycle counts, in its own empty
 directory: `IMAGE ROW N 2N 4N`. The manifests hold the grants. The program
-prints `QUIET n` at each count, reads one byte, and ends with
+marks the point `cycle` at each count and ends with
 `DONE cycles checksum`. `hosted` opens a listener on `127.0.0.1` for the
 `provide`, `scoped`, `file` and `net` rows and creates `page` in its directory.
 
