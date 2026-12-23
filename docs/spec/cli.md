@@ -1631,6 +1631,12 @@ newest eight of other packages in the same cache, that has the most bodies in co
 the members of a workspace share the checks of their dependencies. A saved check with fewer than
 one body in sixteen in common is not used.
 
+`hirsel test` starts from whichever saved check of the package has the most bodies in common with
+the program it builds, whether `hirsel check` or an earlier test run saved it. It saves its own
+check beside that of `hirsel check`, in place of the last one a test run saved. So a test run
+after a check, or after another test run, checks only the bodies that changed or that no saved
+check had.
+
 `checks` has a row for each check of the command, in order, with a `name` and the same five
 counts for that check alone. A build has one, `program`. `hirsel check` has `program` and, for a
 package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
@@ -1640,7 +1646,7 @@ only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides th
 
 | Reason | The body was checked because |
 | --- | --- |
-| `unrecorded` | This check keeps no proofs, as in `hirsel test`. |
+| `unrecorded` | This check keeps no proofs, as in a `hirsel run`, or a `hirsel test` with a fixture, a seed or a directory bound with `--dir`. |
 | `no_saved_revision` | No saved check of this program, or of another member it could start from, could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`, or a release build after only a dev build. |
 | `environment_changed` | One running compiler checked it before under other conditions. A command that starts afresh gives `no_saved_revision` instead. |
 | `new_body` | A saved check could be used but did not have it, as when the function was just added, the last check chose other tests or the check was another member's. |
