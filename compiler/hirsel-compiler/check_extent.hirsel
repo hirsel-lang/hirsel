@@ -1,0 +1,179 @@
+// An inline edge contributes its target's extent. A sequence checks the element
+// declaration but ends the inline path, so recursive sequences are finite.
+type Extent: key = Unseen | Visiting | Variable | FixedBytes(u64)
+
+const COMPACT_FIELD: String = "unsupported compact field type"
+
+fn compact_field(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+    element: bool,
+    word: u64,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let at = type_token(m, id)
+    let Some((u, n, args)) = named_in(m, unit, id) else {
+        return Error(refuse(m, at, "MEM-9", COMPACT_FIELD))
+    }
+    if id.anchor != source.syntax.NO_TOKEN {
+        return Error(refuse(m, id.anchor, "MEM-9", COMPACT_FIELD))
+    }
+    if let Named(..) = source.syntax.type_expr_of(m, id) {
+        let name = token_text(m, n)
+        if args.len == 0 {
+            if listed(" u8 i8 bool ", name) {
+                return Ok(FixedBytes(1))
+            }
+            if listed(" u16 i16 ", name) {
+                return Ok(FixedBytes(2))
+            }
+            if listed(" u32 i32 f32 char ", name) {
+                return Ok(FixedBytes(4))
+            }
+            if listed(" u64 i64 f64 ", name) {
+                return Ok(FixedBytes(8))
+            }
+        }
+        if record_in(m, u, n) == None && sum_in(m, u, n) == None && alias_in(m, u, n) == None {
+            if name == "Text" && args.len == 0 {
+                return Ok(Variable)
+            }
+            if args.len == 1 && name == "Link" {
+                let _ = compact_field(m, unit, m.type_args[low(args)], true, word, mut sizes)?
+                return Ok(FixedBytes(word))
+            }
+            if args.len == 1 && listed(" FixedSpan SeqSpan IndexedSpan ", name) {
+                let item = compact_field(m, unit, m.type_args[low(args)], true, word, mut sizes)?
+                if name == "FixedSpan" && item == Variable {
+                    return Error(refuse(m, n, "MEM-3", "FixedSpan requires a fixed plain element"))
+                }
+                return Ok(Variable)
+            }
+        }
+    }
+    let (index, width, visibility): (u64, u32, u8) = if let Some(r) = record_in(m, u, n) {
+        let row = m.records[int.widen(r)]
+        (int.widen(r), row.compact, row.visibility)
+    } else if let Some(x) = sum_in(m, u, n) {
+        let row = m.sums[int.widen(x)]
+        (list.len(m.records) + int.widen(x), row.compact, row.visibility)
+    } else {
+        return Error(refuse(m, n, "MEM-9", COMPACT_FIELD))
+    }
+    if width == source.syntax.NO_TOKEN || args.len != 0 {
+        return Error(refuse(m, n, "MEM-9", COMPACT_FIELD))
+    }
+    if !visible(m, visibility, u, unit) {
+        return Error(refuse(m, n, "PROG-2", "type is not public"))
+    }
+    if element {
+        return Ok(Variable)
+    }
+    compact_extent(m, index, mut sizes)
+}
+
+fn compact_row(
+    m: source.syntax.Module,
+    unit: u32,
+    fields: source.syntax.Range,
+    tag: u64,
+    word: u64,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let mut bytes_used = tag
+    let mut fixed = true
+    for i in low(fields) .. high(fields) {
+        let f = m.fields[i]
+        unique_field(m, low(fields), i)?
+        if f.wire != source.syntax.NO_TOKEN || f.default_value != source.syntax.NO_TOKEN {
+            return Error(refuse(
+                m,
+                type_token(m, f.ty),
+                "SEM-10",
+                "compact fields have no codec attributes",
+            ))
+        }
+        if let FixedBytes(n) = compact_field(m, unit, f.ty, false, word, mut sizes)? {
+            if n > 18446744073709551615u64 - bytes_used {
+                return Error(refuse(
+                    m,
+                    type_token(m, f.ty),
+                    "MEM-9",
+                    "compact extent overflows u64",
+                ))
+            }
+            bytes_used += n
+        } else {
+            fixed = false
+            bytes_used = 0
+        }
+    }
+    if fixed {
+        Ok(FixedBytes(bytes_used))
+    } else {
+        Ok(Variable)
+    }
+}
+
+fn compact_extent(
+    m: source.syntax.Module,
+    index: u64,
+    mut sizes: List[Extent],
+) -> Result[Extent, Refusal] {
+    let records = list.len(m.records)
+    if list.len(sizes) == 0 {
+        ir.fill(mut sizes, records + list.len(m.sums), Unseen)
+    }
+    let width = if index < records {
+        m.records[index].compact
+    } else {
+        m.sums[index - records].compact
+    }
+    if sizes[index] == Visiting {
+        return Error(refuse(m, width, "OWN-2", "type contains itself"))
+    }
+    if sizes[index] != Unseen {
+        return Ok(sizes[index])
+    }
+    sizes[index] = Visiting
+    let word: u64 = if spelled(m, width, "u16") {
+        2
+    } else if spelled(m, width, "u64") {
+        8
+    } else {
+        4
+    }
+    let mut size = Unseen
+    if index < records {
+        let r = m.records[index]
+        if r.fields.len == 0 {
+            return Error(refuse(m, r.name, "MEM-9", "compact encoding has zero size"))
+        }
+        size = compact_row(m, r.unit, r.fields, 0, word, mut sizes)?
+    } else {
+        let x = m.sums[index - records]
+        let tag: u64 = if x.variants.len <= 256 {
+            1
+        } else if x.variants.len <= 65536 {
+            2
+        } else {
+            4
+        }
+        for i in low(x.variants) .. high(x.variants) {
+            let row = compact_row(m, x.unit, m.variants[i].fields, tag, word, mut sizes)?
+            if size == Unseen {
+                size = row
+            } else if size != row {
+                size = Variable
+            }
+        }
+    }
+    if let FixedBytes(n) = size {
+        if spelled(m, width, "u16") && n > 65535 || spelled(m, width, "u32") && n > 4294967295 {
+            return Error(refuse(m, width, "MEM-9", "compact extent exceeds its width"))
+        }
+    }
+    sizes[index] = size
+    Ok(size)
+}
