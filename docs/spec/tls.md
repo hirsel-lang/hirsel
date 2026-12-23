@@ -347,25 +347,7 @@ mismatch or an absent request itself, with `Failed(Tls(Key))` or
 `Failed(Tls(Unrequested))`. No signature is made, so a granted key passes here as a
 granted serving key does on a served `accept`.
 
-**Build slices.** The laws are in [Laws](#laws).
-
-1. **The use.** `mtls_client_id(<patterns>)` in the policy grammar, the canonical text,
-   `narrow`, `unwrap` and the seal charge, and the bare word deleted from the grammar and
-   the grant syntax text in the same landing. Depends on nothing. Law:
-   `mtls_client_id_patterns`. Small.
-2. **The handshake.** `tls.connect_presenting`, `TlsFailure.Unrequested`, the OS
-   provider's client credential and its request check, the evaluator's check 6, the
-   `TLS_CONNECT` issue arguments, the tape format word and the `TLS_CONNECT` row of
-   [recording](../recording.md). The `text` fence above becomes a core declaration
-   fence and "(specified, not built)" goes. Depends on slice 1. Laws: `client_presents_to_verifier`,
-   `client_identity_stays_in_pattern`, `client_credential_never_dropped`,
-   `client_certificate_is_never_cleartext` and `client_key_stays_off_tape`. Medium.
-3. **The scripted provider.** `NetOp.Present` in `provide.net`, with
-   [NET](net.md) and [provider operations](provider-operations.md). Depends on slice 2.
-   Law: `client_presents_to_verifier`'s served case. Small.
-4. **The HTTP client.** `pool_presenting` and its laws and slices are
-   [HTTP-18](http.md#http-18-client-fetch-redirects-decoding-and-reuse)'s, under client
-   identity. Depends on slice 2.
+The laws are in [Laws](#laws).
 
 ### TLS-2: Plaintext on a TLS stream
 
@@ -1280,8 +1262,8 @@ and the ciphertext, and only when it holds appends the plaintext, answering
 The table fixes the supported key, nonce and tag lengths. The sink appends only
 to capacity supplied by the caller.
 
-**Nonces.** A nonce derived from key material is a sealed nonce (below; specified, not
-built). The caller must use a fresh nonce for each seal under the same key.
+**Nonces.** A nonce derived from key material is a sealed nonce (below).
+The caller must use a fresh nonce for each seal under the same key.
 The sink keeps no reuse state. Use a counter stored with the key or draw the nonce
 with `host.random`, using at most `2^32` random nonces per key under
 [NIST SP 800-38D §8.3](https://csrc.nist.gov/pubs/sp/800/38/d/final).
@@ -1421,40 +1403,34 @@ the second record of [RFC 8188 §3.2](https://www.rfc-editor.org/rfc/rfc8188#sec
 From a host share the whole chain is opaque: the agreed value, `IKM`, `CEK` and `NONCE`
 are never program bytes, and the opaque nonce meets an opaque key.
 
-**Build slices.**
+**Laws of the sealed nonce.**
 
-1. **The use and the HKDF length rule.** The policy grammar, canonical text, `narrow` and
-   the stand-alone rule gain `nonce(<alg>)`, and `derive_hkdf_sha256` takes `len = 12`
-   under it alone. Law, as cases in `kd2_length_floor` of
-   [HKDF vectors](../../core/core/tests/hkdf_vectors.hirsel): only a stand-alone `nonce`
-   use lifts the floor, and only to 12. A 12-byte `nonce(aes128-gcm)` child issues; 12
-   bytes under `mac`, 11 and 16 bytes under `nonce(aes128-gcm)`, and
-   `nonce(aes128-gcm) mac` at either length are `Invalid`, as is a `nonce` child of
-   `derive_hmac_sha256`. The oracle is this section. The bug it catches is a short child
-   that a MAC can read, review 2452's byte search.
-2. **`Nonce` and the sealed arm.** `aead_seal` and `aead_open` take `Nonce`, every caller
-   passes `Public`, the `Bytes` form is deleted, and the recording's canonical arguments
-   carry the designation and `seq`, all in one landing. Laws:
-   - In `agree_matches_rfc8291` of
-     [the agreement laws](../../core/std/tests/secret_agree.hirsel), the literal `NONCE`
-     becomes the derivation above, sealed with `Sealed(nonce, 0)`, to the RFC's ciphertext.
-     In HKDF vectors, RFC 8188 §3.2's two records open with `seq` 0 and 1 to the RFC's
-     plaintext. The oracle is the RFCs' bytes. They catch a wrong nonce length, a wrong
-     extract or expand input and a `seq` that is not XORed.
-   - In [the AEAD laws](../../core/std/tests/secret_aead.hirsel), AE1's RFC 8439 seal
-     through `Sealed(n, 0x0102030405060708)`, with `n` the RFC's nonce XORed by hand with
-     that `seq` at bytes 4..11, giving the RFC's ciphertext. It catches a wrong byte order
-     or field position, which `seq = 1` cannot. In `ae5_policy`, a `Sealed` secret without
-     `nonce(<alg>)`, or with another algorithm's, is `Denied`.
-   - A granted nonce under a program-sealed key is `Denied` with no frame, and under a
-     granted key it seals, with an issue frame that holds the designation and `seq` and
-     none of the nonce's bytes. No test checks these frames, because no recording admits
-     either key today. `record_refused` in
-     [the secrets checks](../../tools/tests/secrets-gate/README.md) has a recording refuse
-     a granted key, and
-     `a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it` in
-     [the tape laws](../../tools/tests/installed-cli/tape-laws.hirsel) has it refuse a
-     program-sealed key and nonce.
+- `kd2_length_floor` in [HKDF vectors](../../core/core/tests/hkdf_vectors.hirsel): only a
+  stand-alone `nonce` use lifts the floor, and only to 12. A 12-byte
+  `nonce(aes128-gcm)` child issues. 12 bytes under `mac`, 11 and 16 bytes under
+  `nonce(aes128-gcm)`, and `nonce(aes128-gcm) mac` at either length are `Invalid`, as is a
+  `nonce` child of `derive_hmac_sha256`. It catches a short child that a MAC can read.
+  *Oracle:* this section.
+- `agree_matches_rfc8291` in
+  [the agreement laws](../../core/std/tests/secret_agree.hirsel) seals with the derived
+  nonce as `Sealed(nonce, 0)` to the RFC's ciphertext, and `kd4_rfc8188_records` in HKDF
+  vectors opens RFC 8188 §3.2's two records with `seq` 0 and 1 to the RFC's plaintext.
+  They catch a wrong nonce length, a wrong extract or expand input and a `seq` that is not
+  XORed. *Oracle:* the RFCs' bytes.
+- In [the AEAD laws](../../core/std/tests/secret_aead.hirsel), `ae1_rfc8439` seals through
+  `Sealed(n, 0x0102030405060708)`, with `n` the RFC's nonce XORed by hand with that `seq`
+  at bytes 4..11, and gets the RFC's ciphertext. It catches a wrong byte order or field
+  position, which `seq = 1` cannot. In `ae5_policy`, a `Sealed` secret without
+  `nonce(<alg>)`, or with another algorithm's, is `Denied`.
+
+No test checks that a granted nonce is `Denied` with no frame under a program-sealed key
+and seals under a granted key. No test checks the issue frame, which holds the designation
+and `seq` and none of the nonce's bytes, because a recording admits neither key.
+`record_refused` in [the secrets checks](../../tools/tests/secrets-gate/README.md) has a
+recording refuse a granted key, and
+`a_recording_refuses_each_use_of_a_key_and_records_the_same_program_without_it` in
+[the tape laws](../../tools/tests/installed-cli/tape-laws.hirsel) has it refuse a
+program-sealed key and nonce.
 
 **Redaction.**
 
@@ -3293,44 +3269,49 @@ holds for it only in this form: no certificate, credential or key set waits on t
   *Oracle:* a pure model of the five rules. The cases join the credential refresh cases
   in `core/std/tests/cred_rotate.hirsel`, one material at a time.
 
-The client certificate laws (TLS-1) are cases of
-`tls_server_loopback_laws` in the TLS server laws, where a `tls.connect_presenting` client
-meets the built `tls.accept_verified` server under a `TlsClient` rule, except where a law
-names another harness. The fixture CA signs each client leaf, and its names are written in
-the fixture.
+The client certificate laws (TLS-1) are cases of the native TLS tests
+[`tls_live.c`](../../runtime/hirsel-direct-shells/tests/tls_live.c),
+[`tls_connect.c`](../../runtime/hirsel-direct-shells/tests/tls_connect.c) and
+[`tls_tickets.c`](../../runtime/hirsel-direct-shells/tests/tls_tickets.c), except where a
+law names another harness. Each law's name is a label; the tests do not carry it. A fixture
+CA signs each client leaf.
 
 - **`client_presents_to_verifier`.** It catches a client that sends no certificate, the
-  wrong chain order, or a CertificateVerify the leaf's key did not make. A client holding
-  the `alpha.test` leaf and its key as `mtls_client_id(server.test)` connects to
-  `server.test`; the server's `accept_verified` succeeds, its `verified_name` is
-  `alpha.test`, and its `Handshake.peer` is the SHA-256 of the fixture leaf's DER. The
+  wrong chain order, or a CertificateVerify the leaf's key did not make. In `tls_live.c`, a
+  client holding a fixture chain and its key as `mtls_client_id(alpha.test)` connects to
+  `alpha.test`; the server's `accept_verified` succeeds with the expected `verified_name`,
+  and its `Handshake.peer` matches the digest written for that leaf. An OpenSSL server
+  also accepts the client. The
   served case in [served TLS server cases](../../core/std/tests/provide_tls_serve.hirsel)
   checks that `Present` carries the chain's entries and no key. *Oracle:* the server's
-  verifier and the fixture's bytes, neither of which the client code computes.
-- **`client_identity_stays_in_pattern`.** It catches a pattern that is not checked, or is
-  checked against the socket's address or the `Tls` rule instead of the verification name.
-  With a `Tls` rule covering `*.test`, the same key connecting to `other.test` gives
-  `Denied` with `os::probe::CALLS` empty and no byte at the server, and a key holding only
-  `tls_serve` gives the same. *Oracle:* the use table.
+  verifier, OpenSSL and the fixture's bytes, none of which the client code computes.
+- **`client_identity_stays_in_pattern`.** It catches a pattern that is not checked. In
+  `tls_live.c` and, over a provided `Net`, in `tls_connect.c`, a key holding
+  `mtls_client_id(beta.test)` connecting to `alpha.test` gives `Denied`. *Oracle:* the use
+  table. No test passes `connect_presenting` a key that holds only `tls_serve`, or checks
+  that the refused call sent the server no byte. The client pool's refusal of a
+  `tls_serve` key is a case in
+  [the HTTP client secret laws](../../core/std/tests/http_client_secret.hirsel).
 - **`client_credential_never_dropped`.** It catches a credential that is silently unused,
-  and a plain client that hangs or invents one. `connect_presenting` to a plain
-  `tls.accept` server gives `Tls(Unrequested)` and the server's first receive is 0 bytes.
+  and a plain client that hangs or invents one. In `tls_live.c`, `connect_presenting` to a
+  plain `tls.accept` server gives `Tls(Unrequested)` and the server's handshake fails.
   `tls.connect` to an `accept_verified` server gives the server `Certificate(Absent)` and
-  the client `Tls(Protocol(116))` at its first receive. A chain whose leaf holds another
-  key gives `Tls(Key)` and the server's `hello` gives `Tls(Closed)`. *Oracle:* TLS-1's
-  result tables and RFC 8446 §6.2's alert code.
-- **`client_certificate_is_never_cleartext`.** It catches a presenting client that offers
-  TLS 1.2, where the certificate crosses the wire unencrypted, or that offers a ticket.
-  Against a recording test server, the ClientHello's `supported_versions` holds TLS 1.3
-  alone and no `pre_shared_key`, on a second connection to the same name as on the first.
-  *Oracle:* the bytes the test server received, read by its own parser.
-- **`mtls_client_id_patterns`.** It catches a bare use that authorizes every server, and a
-  `narrow` or `unwrap` that widens. As cases in
-  [secret and SCRAM laws](../../core/std/tests/secret_kdf.hirsel): `mtls_client_id` and
+  the client alert 116. *Oracle:* TLS-1's result tables and RFC 8446 §6.2's alert code.
+  No test checks that a chain whose leaf holds another key gives `Tls(Key)`.
+- **`client_certificate_is_never_cleartext`.** It catches a presenting client that accepts
+  TLS 1.2, where the certificate crosses the wire unencrypted, or that offers a ticket. In
+  `tls_live.c`, a TLS 1.2 server gives a presenting client `Tls(Protocol(70))`. In
+  `tls_tickets.c`, a presenting client connects to a name for which a ticket is cached, and
+  the OpenSSL server finds no `pre_shared_key` in its ClientHello. *Oracle:* the OpenSSL
+  servers. No test reads `supported_versions` from the ClientHello.
+- **`mtls_client_id` patterns.** A bare use must not authorize every server, and `narrow`
+  and `unwrap` must not widen. By TLS-3's intersection rules, `mtls_client_id` and
   `mtls_client_id(*)` are `Invalid`; `mtls_client_id(*.a.test)` narrowed by
   `mtls_client_id(x.a.test,b.test)` is `mtls_client_id(x.a.test)`; and an `unwrap` asking
-  for `mtls_client_id(b.test)` of a blob bound to `mtls_client_id(a.test)` is `Denied`.
-  *Oracle:* TLS-3's intersection rules, worked by hand.
+  for `mtls_client_id(b.test)` of a blob bound to `mtls_client_id(a.test)` is `Denied`. No
+  test checks these cases.
+  [The grant text laws](../../compiler/hirsel-compiler/tests/secret_direct_laws.hirsel)
+  check only that `mtls_client_id(peer.test)` is accepted and `mtls_client_id()` is refused.
 - **`client_key_stays_off_tape`.** It catches key bytes or a signature in a recording, and
   a replay that needs the key. A recorded
   `connect_presenting` with a granted key has an issue frame holding the chain and the

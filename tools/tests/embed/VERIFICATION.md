@@ -55,8 +55,9 @@ iOS simulator. Record the results against these criteria.
      `HIRSEL_STOPPED` and a new call succeeds;
    - the `Welcome.target` each slice reports.
 
-   The same XCTest runs on the macOS slice without a simulator. `TLSTests.swift` compiles
-   the private-CA-under-`Trust.System` assertions only for the simulator.
+   The same XCTest runs on the macOS slice without a simulator, leaving out the
+   private-CA-under-`Trust.System` assertions. No Swift test in the tree covers the EMB-7 TLS
+   rows.
 
 ## Frame Pipe probes
 

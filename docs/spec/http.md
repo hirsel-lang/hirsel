@@ -1076,16 +1076,6 @@ laws](tls.md#laws) signs the client leaf `alpha.test`, and the pool holds one en
   `accept_verified` gave `Certificate(Absent)`. *Oracle:* the second server's verifier and
   RFC 8446 §6.2's alert code.
 
-*Build slices.* Both depend on TLS-1's handshake slice.
-
-1. **The presenting connection.** The internal TLS open that takes a chain and key and
-   calls `tls.connect_presenting_profiled`, and the dial's choice between it and the plain open.
-   Law: FE18's covered-name case. Small.
-2. **The table.** `Identity`, `pool_presenting`, `PoolError.Identity`, construction
-   narrowing, selection, the idle key and the construction charge, with `pool` as the
-   empty-table case, and the [API](../../core/std/api/http_client.md#fetch) text. The
-   Depends on slice 1. Laws: FE17, FE18 and FE19. Medium.
-
 ### HTTP-19: Content-coding negotiation and dynamic compression safety
 
 `std.http1.negotiate` is the one Accept-Encoding choice for every Hirsel responder

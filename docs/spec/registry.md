@@ -1,10 +1,11 @@
 # Package registry
 
 Phase 1 specifies online publication and named selection. The registry service, admission
-policy, log writer and bucket protocol are Hirsel programs. The Rust toolchain checks library
-content in a PACK-3 worker. A client needs only HTTPS GET on the static plane to verify a
-release. The public origin is `https://pkg.hirsel.ai`. An installation can serve its own
-origin with its own trust configuration. These are build contracts for Phase 1. The
+policy, log writer and bucket protocol are Hirsel programs. The toolchain's library
+checker, `hirsel-check-library`, checks library content in a PACK-3 worker. A client needs
+only HTTPS GET on the static plane to verify a release. The public origin is
+`https://pkg.hirsel.ai`. An installation can serve its own origin with its own trust
+configuration. These are build contracts for Phase 1. The
 Registry program and its deployment live in
 [`hirsel-lang/registry`](https://github.com/hirsel-lang/registry), which is their source of
 truth.
