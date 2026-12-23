@@ -84,6 +84,7 @@ mapfile -t serving_programs <"$tests/serving_programs"
 mapfile -t linux_helpers <"$tests/linux_helpers"
 if ((!${#only[@]})); then
     spawn exec-helper env HIRSEL="$kit/hirsel" "${runtime[@]}" exec-helper runtime "$work/rt-build" "$work" "$out" "$sdk"
+    spawn confine-launcher "${runtime[@]}" confine-launcher runtime "$work/rt-build" "$out" "$sdk"
     spawn precompile bash tools/hirsel-precompile/build.sh "$kit" "$work/rt-build" "$work" "$sdk" "$out" "${targets[@]}"
     spawn prof env HIRSEL="$kit/hirsel" "${runtime[@]}" --prof runtime "$work/rt-build" kits "$kit" "$work" "$sdk" "$out"
 fi

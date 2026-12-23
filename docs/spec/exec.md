@@ -77,7 +77,8 @@ image does with it.
 
 Isolation is the operator's job. An operator who needs it starts the run inside a container or
 other sandbox, or names a sandboxing program as the profile's image and fixes the helper in
-its literal arguments.
+its literal arguments. On Linux the optional
+[isolating launcher](../../runtime/hirsel-confine/README.md#operating-it) is such a program.
 
 A native CLI entry may take an `Exec` parameter. So may a served Place, a native
 entry that reaches the toolchain Runner, including when assembled from a release
@@ -181,7 +182,8 @@ Every profile has at least one cwd label.
 
 Confined profiles were retired. A policy in which any profile has a `confine` field is refused,
 even when the field is `None` or the profile is not selected. The refusal says so. Nothing
-starts such a profile as an ordinary one.
+starts such a profile as an ordinary one. On Linux, name `hirsel-confine` as the profile's image
+instead ([how to operate it](../../runtime/hirsel-confine/README.md#operating-it)).
 
 The launcher reads the profile file before the run starts. A missing file, a malformed path,
 a non-absolute path in a profile that is not installed, a value with a NUL, a malformed
