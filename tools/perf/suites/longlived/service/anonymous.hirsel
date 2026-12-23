@@ -1,0 +1,136 @@
+const SEATS: u64 = 4
+
+fn toggle(mut tx: store.Tx, h: Hd, _who: runner.Caller, take key: u64) -> Result[u64, u32] {
+    if let Some(value) = store.fetch(tx, h.t, key) ?=> |_| 1u32 {
+        assert(store.delete(mut tx, h.t, key) ?=> |_| 2u32)
+        return Ok(value)
+    }
+    store.put(mut tx, h.t, key, key + 1) ?=> |_| 3u32
+    Ok(0)
+}
+
+fn recovered(mut r: Calls) -> Result[(), runner.RegisterError] {
+    runner.transact_recovered(mut r, toggle, 65536, runner.DEFAULT_STEPS)
+}
+
+type Front: send {
+    listener: Listener,
+    head: Sender[runner.HeadInput],
+    post: runner.PublisherPost,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    config: runner.WireConfig
+}
+
+fn serve(take f: Front) waits {
+    let Front(
+        listener: take listener,
+        head: take head,
+        post: take post,
+        tasks,
+        clock,
+        random,
+        config: take config,
+    ) = take f
+    let allocate = result.unwrap(runner.wire_place_allocator(recovered, 65536))
+    let make: scoped[view] fn() -> runner.Service[
+        runner.WireSession[()],
+    ] = fn() -> runner.Service[runner.WireSession[()]] {
+        runner.wire_target_service(random, None, None, head, clock, tasks, config, "service")
+    }
+    result
+        .unwrap(runner.serve_wire_sessions(
+        take listener,
+        HostSockets,
+        tasks,
+        clock,
+        post,
+        config,
+        SEATS,
+        0,
+        make,
+        take allocate,
+        None,
+    ))
+}
+
+fn wave(clients: List[runner.wire_client.Conn], position: u64) -> u64 waits {
+    for i in 0 .. SEATS {
+        let mut data: Bytes = list.new()
+        std.codec.put_u64(mut data, i)
+        runner.wire_client.send_call(clients[i], clients[i].stream, position, 0, 30000, take data)
+    }
+    let mut total = 0u64
+    for i in 0 .. SEATS {
+        let Batch(_, _, _, _, done, _, _, _, _) = response(clients[i], i) else {
+            fail("service: missing recovered reply")
+        }
+        assert(list.len(done) == 1 && done[0].stream == clients[i].stream && done[0].p == position)
+        let Returned(raw) = view done[0].outcome else {
+            fail("service: recovered call did not return")
+        }
+        let reply: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+        let value = result.unwrap(result.unwrap(std.codec.decode(reply, raw)))
+        assert(value == position * (i + 1))
+        total += value
+    }
+    total
+}
+
+fn concurrent(d: Driver) -> u64 waits {
+    let (listener, address) = result.unwrap(host.listen(d.net, std.net.localhost(0), 16))
+    let mut config = runner.wire_defaults(524288, std.http_origin.native_origin())
+    config.n_pool = 12582912
+    config.budget = 65536
+    config.socket.max_frame = runner.wire_socket_frame_floor()
+    let serving = result
+        .unwrap(runner.serve_wire_bytes(
+        config,
+        bytes[runner.Service[runner.WireSession[()]]],
+        SEATS,
+        0,
+    ))
+    let server = task.spawn(
+        d.tasks,
+        bytes serving + 65536,
+        Front(
+            listener: take listener,
+            head: channel.sender(d.head),
+            post: runner.share_post(d.post),
+            tasks: d.tasks,
+            clock: d.clock,
+            random: d.random,
+            config: clone(config),
+        ),
+        serve,
+    )
+    let reply: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    let key = result
+        .unwrap(runner.transact_key(code.describe(toggle), Recovered, std.codec.of_u64(), reply))
+    let mut clients: List[runner.wire_client.Conn] = list.new()
+    for _ in 0 .. SEATS {
+        let client = result
+            .unwrap(runner.wire_client.connect(
+            d.tasks,
+            runner.client.worker_cost(SocketWorkers),
+            d.net,
+            address,
+            d.clock,
+            d.random,
+            [clone(key)],
+            None,
+            config.socket,
+        ))
+        assert(client.caller.issuer == 1)
+        list.push(mut clients, take client)
+    }
+    assert(wave(clients, 0) == 0)
+    assert(wave(clients, 0) == 0)
+    let total = wave(clients, 1)
+    for take client in clients {
+        assert(runner.wire_client.close(take client))
+    }
+    result.unwrap(task.join(take server))
+    total
+}

@@ -1,0 +1,328 @@
+type Hd: shareable + send {
+    t: store.Table[u64, u64]
+}
+
+type Calls = runner.Registry[(), Hd]
+
+fn schema(mut d: store.Declare) -> Result[Hd, store.Error] {
+    let cv: std.codec.Codec[u64] = std.codec.of()
+    let table = store.declare_table_with(mut d, "data", std.codec.key_u64(), cv)?
+    let t = store.finish(mut d, take table)?
+    Ok(Hd(t: t))
+}
+
+fn replace_row(mut tx: store.Tx, h: Hd, _who: runner.Caller, take s: String) -> Result[u64, u32] {
+    let old = store.fetch(tx, h.t, 0u64) ?=> |_| 1u32
+    let size = string.byte_len(s)
+    if size == 0 {
+        let removed = store.delete(mut tx, h.t, 0u64) ?=> |_| 2u32
+        if !removed {
+            return Error(3u32)
+        }
+    } else {
+        store.put(mut tx, h.t, 0u64, size) ?=> |_| 4u32
+    }
+    Ok(option.unwrap_or(old, 0u64))
+}
+
+fn table(h: Hd) -> store.Table[u64, u64] {
+    clone(h.t)
+}
+
+fn rows(_tx: store.Tx, h: Hd, take _arg: ()) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("data", h.t, Included(0u64), Included(0u64))
+}
+
+fn place(mut r: Calls) -> Result[(), runner.RegisterError] {
+    runner.transact_unrecovered(mut r, replace_row, 65536, runner.DEFAULT_STEPS)?
+    runner.query(mut r, rows, runner.table_slot("data", table)?, 65536, runner.DEFAULT_STEPS)
+}
+
+fn keys() -> List[Bytes] {
+    let reply: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    let write = result
+        .unwrap(runner.transact_key(
+        code.describe(replace_row),
+        Unrecovered,
+        std.codec.of_string(),
+        reply,
+    ))
+    let slots = result.unwrap(runner.table_slot("data", table))
+    let schema = result.unwrap(runner.query_result_schema(std.codec.of_unit(), slots))
+    let read = runner.entry_key(
+        code.identity(code.describe(rows)),
+        result.unwrap(std.codec.schema_fingerprint(std.codec.of_unit())),
+        std.codec.fingerprint_of(schema),
+        None,
+    )
+    [take write, take read]
+}
+
+type Driver: send {
+    head: Sender[runner.HeadInput],
+    post: runner.PublisherPost,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+    random: Random,
+    counts: List[u64],
+    anonymous: bool,
+    out: Stdout
+}
+
+fn open(d: Driver) -> (runner.wire_client.Conn, Task[Result[(), std.wsock.Error]]) waits {
+    let unbound: Option[runner.BindGrant[()]] = None
+    result
+        .unwrap(runner.wire_client.pair(
+        d.tasks,
+        d.net,
+        HostSockets,
+        d.clock,
+        d.random,
+        take unbound,
+        d.head,
+        d.post,
+        place,
+        keys(),
+        None,
+        1,
+        2097152,
+    ))
+}
+
+fn response(c: runner.wire_client.Conn, id: u64) -> runner.Frame waits {
+    loop {
+        match runner.wire_client.next(c) {
+            Ok(Credit(..)) => (),
+            Ok(take f) => return take f,
+            Error(_) => fail("service: peer closed before reply \(id)"),
+        }
+    }
+}
+
+fn answer(c: runner.wire_client.Conn, id: u64) -> runner.Outcome waits {
+    let Batch(_, _, _, groups, remote, take local, _, _, _) = response(c, id) else {
+        fail("service: expected a call batch")
+    }
+    assert(list.len(groups) == 0 && list.len(remote) == 0 && list.len(local) == 1)
+    for take row in local {
+        let runner.LocalDone(id: got, outcome: take outcome) = take row
+        assert(got == id)
+        return take outcome
+    }
+    fail("service: missing reply")
+}
+
+fn write(c: runner.wire_client.Conn, id: u64, size: u64, prior: u64) -> u64 waits {
+    result
+        .unwrap(runner.wire_client.try_send_local(
+        c,
+        id,
+        0,
+        30000,
+        runner.fixture.string_arg(size, false),
+    ))
+    let Returned(take raw) = answer(c, id) else {
+        fail("service: write did not return")
+    }
+    let reply: std.codec.Codec[Result[u64, u32]] = std.codec.of()
+    let old = result.unwrap(result.unwrap(std.codec.decode(reply, raw)))
+    assert(old == prior)
+    old
+}
+
+fn subscribe(c: runner.wire_client.Conn, count: u64) waits {
+    runner.wire_client.send_frame(c, Subscribe(1, 1, list.new(), None, None, None))
+    let Batch(_, _, _, take groups, _, _, _, _, _) = response(c, 0) else {
+        fail("service: missing initial subscription")
+    }
+    let complete = runner.complete_subs(groups)
+    assert(list.len(complete) == 1 && complete[0] == 1)
+    let snapshot = runner.publication_rows(take groups)
+    assert(list.len(snapshot) == count)
+    for row in snapshot {
+        assert(row.sub == 1 && option.is_some(row.value))
+    }
+}
+
+fn half(c: runner.wire_client.Conn, id: u64, deadline: u32) waits {
+    let mut window = cell.get(c.window)
+    let cost = runner.LOCAL_ITEM_HEADER_BYTES + 4096 + runner.CALL_PIECE_HEADER_BYTES
+    let demand = runner.wire_client.one_call(cost)
+    runner.wire_client.send_frame(c, runner.wire_client.report_window(mut window, demand, demand))
+    while !runner.wire_client.can_send(window, cost) {
+        if !c.eager {
+            result.unwrap(channel.send(c.credit, ()))
+        }
+        match result.unwrap(channel.receive(c.from)) {
+            Got(Credit(epoch, grant), _) => runner.wire_client.grant(mut window, epoch, grant),
+            Got(SendCredit(_), _) => (),
+            _ => fail("service: no credit for split call"),
+        }
+    }
+    runner.wire_client.send_frame(
+        c,
+        runner.wire_client.report_window(mut window, runner.wire_client.IDLE_WINDOW, demand),
+    )
+    window.spent_calls += 1
+    window.spent_bytes += cost
+    cell.set(c.window, window)
+    let item = runner.LocalItem(
+        id,
+        slot: 0,
+        deadline_ms: deadline,
+        arg: runner.fixture.string_arg(2044, false),
+        trace: None,
+    )
+    runner.wire_client.send_frame(c, Call([LocalStart(4096, take item)], list.new()))
+}
+
+fn cycle(d: Driver) -> u64 waits {
+    let (a, first) = open(d)
+    result
+        .unwrap(runner.wire_client.try_send_local(
+        a,
+        1,
+        0,
+        30000,
+        runner.fixture.string_arg(4096, true),
+    ))
+    if let Refused(Malformed(_)) = answer(a, 1) {} else {
+        fail("service: malformed call accepted")
+    }
+    half(a, 2, 1)
+    if let Refused(Deadline) = answer(a, 2) {} else {
+        fail("service: incomplete call survived deadline")
+    }
+    let _ = write(a, 3, 4096, 0)
+    let prior = write(a, 4, 2048, 4096)
+    half(a, 5, 30000)
+    // The following initial publication proves the server consumed the preceding half-call.
+    subscribe(a, 1)
+    let runner.wire_client.Conn(reading: take reader, writing: take writer, ..) = take a
+    let _ = std.task.cancel_join(take writer)
+    let _ = std.task.cancel_join(take reader)
+    let _ = result.unwrap(task.join(take first))
+    let (b, second) = open(d)
+    let removed = write(b, 1, 0, 2048)
+    subscribe(b, 0)
+    runner.wire_client.send_frame(b, Unsubscribe(1))
+    assert(runner.wire_client.close(take b))
+    result.unwrap(result.unwrap(task.join(take second)))
+    prior + removed
+}
+
+fn quiet(d: Driver, at: u64) waits {
+    let (to, from): (Sender[runner.StreamTime], Receiver[runner.StreamTime]) = channel.new(1)
+    result.unwrap(channel.send(d.head, ReadStreamTime(take to, None)))
+    let _ = result.unwrap(channel.receive(from))
+    result.unwrap(stdout.write_line(d.out, "QUIET \(at)"))
+}
+
+fn drive(take d: Driver) -> u64 waits {
+    let mut completed = 0u64
+    let mut checksum = 0u64
+    for at in d.counts {
+        while completed < at {
+            checksum += if d.anonymous {
+                concurrent(d)
+            } else {
+                cycle(d)
+            }
+            completed += 1
+        }
+        quiet(d, completed)
+    }
+    checksum
+}
+
+pub fn main(
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    argv: Args,
+    net: Net,
+    trace_sink: Telemetry,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    let anonymous = args.get(argv, 0) == Some("anonymous")
+    if (!anonymous && args.get(argv, 0) != Some("wire")) || args.len(argv) < 2 {
+        return Error(Exit(status: 2))
+    }
+    let mut counts: List[u64] = list.new()
+    let mut last = 0u64
+    for i in 1 .. args.len(argv) {
+        let n = std.int.parse_uint(option.unwrap(args.get(argv, i)), 10) ?=> |_| Exit(status: 2)
+        if n <= last {
+            return Error(Exit(status: 2))
+        }
+        list.push(mut counts, n)
+        last = n
+    }
+    let mut sizes = store.default_settings()
+    sizes.resident_limit = Some(16777216)
+    if anonymous {
+        sizes.resident_limit = Some(1048576)
+        sizes.streams_max = Some(8)
+        sizes.streams_per_caller_max = Some(1)
+        sizes.stream_window_count = Some(2)
+    }
+    sizes.head_directory_bytes = Some(1048576)
+    let mut db = result
+        .unwrap(store.memory(clock, random, store.writer_opening(Memory, 33554432, sizes)))
+    let _ = result.unwrap(store.bind_declaration(mut db, Migrate, schema))
+    let (head, inbox): (Sender[runner.HeadInput], Receiver[runner.HeadInput]) = channel.new(64)
+    let mail = result.unwrap(runner.mailbox(4, RowsOnly))
+    let d = Driver(
+        head: take head,
+        post: runner.post(mail),
+        clock,
+        tasks,
+        counts: take counts,
+        anonymous,
+        net,
+        random,
+        out,
+    )
+    let budget = if anonymous {
+        134217728u64
+    } else {
+        33554432u64
+    }
+    let driving = task.spawn(tasks, bytes budget, take d, drive)
+    let register: StaticFn[fn(mut Calls) -> Result[(), runner.RegisterError]] = if anonymous {
+        code.describe(recovered)
+    } else {
+        code.describe(place)
+    }
+    runner.place_head(
+        take db,
+        register,
+        1048576,
+        schema,
+        take inbox,
+        runner.place_order(),
+        take mail,
+        tasks,
+        1048576,
+        runner.head_telemetry(trace_sink, random, 1000000),
+    )
+        ?=> |_| Exit(status: 4)
+    let checksum = match task.join(take driving) {
+        Ok(value) => value,
+        Error(Failed(cs)) | Error(Cancelled(cs)) => fail(std.task.causes_text(cs)),
+    }
+    assert(
+        checksum
+            == last
+                * (
+                    if anonymous {
+                        10u64
+                    } else {
+                        6144u64
+                    }
+                ),
+    )
+    stdout.write_line(out, "DONE \(last) \(checksum)") ?=> |_| Exit(status: 6)
+    Ok(())
+}
