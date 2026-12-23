@@ -20,7 +20,7 @@ Generate the Exec policy again whenever the compiler, system tools or checkout p
 "$H" build "$P" --frozen --entry "$E/policy" --dir . \
   --grant "ReadOnlyDir=$(dirname "$H")" --grant ReadOnlyDir=/usr/bin --grant Stderr -o "$W/policy"
 "$W/policy" "$PWD" "$HOME" "$H"
-driver=("$H" run "$P" --frozen --dir . --grant Tasks --grant Clock --grant Stdout --grant Stderr)
+driver=("$H" run "$P" --frozen --dir . --grant Tasks --grant Stdout --grant Stderr)
 "${driver[@]}" --grant "Exec=$W/build.hdata hirsel" -- controls
 "${driver[@]}" --grant "Exec=$W/build.hdata hirsel" -- scenario via-helper
 ```

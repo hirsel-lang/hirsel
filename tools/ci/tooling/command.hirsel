@@ -4,6 +4,8 @@ pub type Command {
     env: List[(String, String)],
     dir: String,
     path: String,
+    /// Written to stdin, which then closes. Empty input leaves stdin at EOF.
+    input: Bytes,
 }
 
 pub type Limits {
@@ -12,7 +14,14 @@ pub type Limits {
 }
 
 pub fn new(program: String, dir: String, args: List[String]) -> Command {
-    Command(program: clone(program), dir: clone(dir), path: "", args: clone(args), env: [])
+    Command(
+        program: clone(program),
+        dir: clone(dir),
+        path: "",
+        args: clone(args),
+        env: [],
+        input: list.new(),
+    )
 }
 
 pub fn launch(cmd: Command) -> Launch {
@@ -30,59 +39,106 @@ pub fn launch(cmd: Command) -> Launch {
         env: take env,
         dir: clone(cmd.dir),
         path: clone(cmd.path),
-        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+        io: Streams(
+            stdin: if list.len(cmd.input) == 0 {
+                Discard
+            } else {
+                Piped
+            },
+            stdout: Piped,
+            stderr: Piped,
+        ),
     )
 }
 
-/// Runs a command without input. Limits retain a prefix and report truncation. The deadline
-/// covers both reads and the wait. Any failure, timeouts included, kills the process group.
+type Reader: send {
+    pipe: ReadHalf,
+    limit: u64,
+    until: Until,
+}
+
+// A full prefix still needs an EOF probe, even at a zero limit. Drain any
+// excess so that a writer cannot block while finishing the other stream.
+fn drain(take work: Reader) -> Result[std.exec.Capture, NetError] waits {
+    let Reader(pipe: take half, limit, until) = take work
+    let mut pipe = take half
+    let mut data: Bytes = list.with_capacity(limit)
+    let mut buf: Bytes = list.with_capacity(8192)
+    let mut clipped = false
+    while true {
+        let n = host.recv_bounded(mut pipe, mut buf, 8192, until)?
+        if n == 0 {
+            break
+        }
+        let retained = order.min(n, limit - list.len(data))
+        list.append(mut data, list.slice(buf, 0, retained))
+        if retained < n {
+            clipped = true
+        }
+        list.clear(mut buf)
+    }
+    Ok(std.exec.Capture(data: take data, truncated: clipped))
+}
+
+// Returning drops the pipe, so the child reads EOF after the last byte.
+fn feed(
+    take half: WriteHalf,
+    take data: Bytes,
+    take until: Until,
+) -> Result[(), std.net.SendError] waits {
+    let mut pipe = take half
+    std.net.send_all(mut pipe, data, b"", until)
+}
+
+pub type CaptureError = Collect(std.exec.OutputError) | Stdin(std.net.SendError)
+
+/// Capture a command whose writers close both streams on completion. A task
+/// writes the input while stdout and stderr drain, so neither side can fill a
+/// pipe the other is waiting on. The native scheduler yields on pipe I/O but
+/// can block in wait, so join the stderr reader first. Limits retain a prefix
+/// and report truncation. Deadlines are absolute and apply to the input, both
+/// reads and the wait. Any failure, timeouts included, releases the child,
+/// which kills its process group, and cancels the unjoined pipe tasks.
+/// A write the child refuses by closing stdin early is a Stdin failure.
 pub fn capture(
     tasks: Tasks,
     programs: Exec,
     cmd: Command,
     limits: Limits,
     until: Until,
-) -> Result[std.exec.Output, std.exec.OutputError] waits {
-    std.exec.output(tasks, programs, launch(cmd), bytes limits.stdout, bytes limits.stderr, until)
-}
-
-/// Runs a command that reads input from its stdin. Only a run whose child took all of the
-/// input and ended by itself, with both streams whole, is Ok. The caller checks its status.
-pub fn exchange(
-    tasks: Tasks,
-    programs: Exec,
-    cmd: Command,
-    take input: Bytes,
-    limits: Limits,
-    c: Clock,
-    deadline_ns: u64,
-) -> Result[std.exec.Exchange, String] waits {
-    let program = view cmd.program
-    let mut l = launch(cmd)
-    l.io = Streams(stdin: Piped, stdout: Piped, stderr: Piped)
-    let reply = std.exec.exchange(
+) -> Result[std.exec.Output, CaptureError] waits {
+    let spawned = exec.spawn(programs, launch(cmd)) ?=> |e| Collect(Process(e))
+    let Spawned(take child, take input, Some(take out), Some(take err)) = take spawned else {
+        return Error(Collect(Process(Denied)))
+    }
+    let mut proc = take child
+    let mut writer: Option[Task[Result[(), std.net.SendError]]] = None
+    if let Some(take half) = take input {
+        writer = Some(task.spawn(tasks, bytes 4096, take half, clone(cmd.input), until, feed))
+    }
+    let budget = int.saturating_add(limits.stderr, 16384)
+    let reader = task.spawn(
         tasks,
-        programs,
-        l,
-        take input,
-        bytes limits.stdout,
-        bytes limits.stderr,
-        c,
-        deadline_ns,
+        bytes budget,
+        Reader(pipe: take err, limit: limits.stderr, until: until),
+        drain,
     )
-    let done = match take reply {
-        Ok(take done) => take done,
-        Error(Process(e)) => return Error(describe(program, Process(e))),
-        Error(Worker(take e)) => return Error(describe(program, Worker(take e))),
+    let stdout = drain(Reader(pipe: take out, limit: limits.stdout, until: until))
+        ?=> |e| Collect(Stdout(e))
+    let stderr = match task.join(take reader) {
+        Ok(Ok(take data)) => take data,
+        Ok(Error(e)) => return Error(Collect(Stderr(e))),
+        Error(take e) => return Error(Collect(Worker(take e))),
     }
-    match (done.stop, done.input, done.stdout.end, done.stderr.end) {
-        (None, Sent, Eof, Eof) => Ok(take done),
-        (Some(Deadline), _, _, _) => Error("\(program): timed out"),
-        (Some(StdoutLimit), _, _, _) => Error("\(program): truncated stdout"),
-        (Some(StderrLimit), _, _, _) => Error("\(program): truncated stderr"),
-        (_, Refused, _, _) => Error("\(program): stdin closed after \(done.written) input bytes"),
-        _ => Error("\(program): pipe failed"),
+    let status = exec.wait(mut proc, until) ?=> |e| Collect(Process(e))
+    if let Some(take job) = take writer {
+        match task.join(take job) {
+            Ok(Ok(())) => (),
+            Ok(Error(e)) => return Error(Stdin(e)),
+            Error(take e) => return Error(Collect(Worker(take e))),
+        }
     }
+    Ok(std.exec.Output(termination: status, stdout: take stdout, stderr: take stderr))
 }
 
 pub type Text {
@@ -116,35 +172,19 @@ pub fn text(program: String, take output: std.exec.Output) -> Result[Text, Strin
     Ok(Text(code: status(t), out: take s, err: string.lossy_utf8(err.data)))
 }
 
-/// The text of a run that exchange returned.
-pub fn answer(program: String, take done: std.exec.Exchange) -> Result[Text, String] {
-    let std.exec.Exchange(
-        termination: Some(t),
-        stdout: std.exec.Stream(data: take out, ..),
-        stderr: std.exec.Stream(data: take err, ..),
-        ..,
-    ) = take done else {
-        return Error("\(program): exit not seen")
-    }
-    text(
-        program,
-        std.exec.Output(
-            termination: t,
-            stdout: std.exec.Capture(data: take out, truncated: false),
-            stderr: std.exec.Capture(data: take err, truncated: false),
-        ),
-    )
-}
-
-fn describe(program: String, e: std.exec.OutputError) -> String {
+fn describe(program: String, e: CaptureError) -> String {
     match e {
-        Process(Denied) => "\(program): launch denied",
-        Process(TimedOut) | Stdout(TimedOut) | Stderr(TimedOut) => "\(program): timed out",
-        Process(Other(n)) => "\(program): process error \(n)",
-        Process(_) => "\(program): aborted",
-        Stdout(_) => "\(program): cannot read stdout",
-        Stderr(_) => "\(program): cannot read stderr",
-        Worker(_) => "\(program): pipe task failed",
+        Collect(Process(Denied)) => "\(program): launch denied",
+        Collect(Process(TimedOut))
+            | Collect(Stdout(TimedOut))
+            | Collect(Stderr(TimedOut))
+            | Stdin(std.net.SendError(cause: Network(TimedOut), ..)) => "\(program): timed out",
+        Collect(Process(Other(n))) => "\(program): process error \(n)",
+        Collect(Process(_)) => "\(program): aborted",
+        Collect(Stdout(_)) => "\(program): cannot read stdout",
+        Collect(Stderr(_)) => "\(program): cannot read stderr",
+        Collect(Worker(_)) => "\(program): pipe task failed",
+        Stdin(failed) => "\(program): stdin closed after \(failed.written) input bytes",
     }
 }
 

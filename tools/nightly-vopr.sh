@@ -114,7 +114,7 @@ prepare_w2() {
     "$compiler" build "$pkg" --frozen --entry "$entry/policy" --dir . \
       --grant "ReadOnlyDir=$(dirname "$compiler")" --grant ReadOnlyDir=/usr/bin --grant Stderr -o "$work/policy" &&
     "$work/policy" "$PWD" "$HOME" "$compiler" &&
-    "$compiler" run "$pkg" --frozen --dir . --grant Tasks --grant Clock --grant Stdout --grant Stderr \
+    "$compiler" run "$pkg" --frozen --dir . --grant Tasks --grant Stdout --grant Stderr \
       --grant "Exec=$work/build.hdata hirsel,chmod" -- prepare "$PWD" "$runtime" &&
     "$compiler" build "$pkg" --frozen --entry "$entry/w2" --grant ReadOnlyDir=core/programs/store \
       --dir "$run" --grant "ReadOnlyDir=$scratch/last-green-w2" --grant Tasks --grant Clock \

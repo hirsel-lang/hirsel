@@ -6,6 +6,10 @@ const PACKAGE_STORE: String = "core/vendor"
 
 const IROH_PIN: String = "iroh@471b66562413fe932bc428e38be2131bd88d03a8"
 
+fn iroh_tree() -> String {
+    "\(INPUTS)/\(IROH_PIN)"
+}
+
 const LAUNCHER_TESTS: String = "runtime/hirsel-launcher-shell/tests"
 
 fn test_fixture(dir: String) -> Option[String] {
@@ -367,7 +371,134 @@ fn stage_closure(h: Host, g: Graph, root: String) -> Result[(), String] waits {
     command(h, false, ["lock", take dest, "--frozen", "--package-store", take store])
 }
 
-fn fixture_lock(h: Host, root: String, tracked: bool, dry: bool) -> Result[(), String] waits {
+// Everything a staged fixture reads from outside the checkout.
+fn stage_inputs(root: String) -> Result[List[String], String] {
+    let mut inputs: List[String] = []
+    if root == "compiler" {
+        for file in ["diag_data", "lock_witness_data", "settings_data", "rule_links"] {
+            add(mut inputs, "\(INPUTS)/\(file).hirsel")
+        }
+    } else if root == EXPLAIN {
+        add(mut inputs, "\(INPUTS)/diag_data.hirsel")
+    } else if root == CLIENT || root == "\(CLIENT)/native" || root == WITNESS {
+        for (_, from) in fleet_inputs(root)? {
+            if under(from, INPUTS) {
+                add(mut inputs, from)
+            }
+        }
+    }
+    for (_, from) in fixture_members(root) {
+        if let Some(dir) = from {
+            if under(dir, INPUTS) {
+                add(mut inputs, dir)
+            }
+        }
+    }
+    let store = package_store(root)
+    if under(store, INPUTS) {
+        add(mut inputs, store)
+    }
+    Ok(take inputs)
+}
+
+fn input_producer(path: String) -> String {
+    if path == iroh_tree() || under(path, iroh_tree()) {
+        "the public Iroh tree at that revision"
+    } else if path == "\(INPUTS)/place_sdk" {
+        "hirsel sdk hirsel on the built tools/tests/fixtures/fleet-holder"
+    } else {
+        "hirsel self-host gen-units --write at this revision"
+    }
+}
+
+fn has_input(h: Host, path: String) -> Result[bool, String] waits {
+    match std.dir.stat(h.root, path) {
+        Ok(_) => Ok(true),
+        Error(NotFound) => Ok(false),
+        Error(_) => Error("cannot inspect stage input \(path)"),
+    }
+}
+
+fn require_inputs(h: Host, root: String) -> Result[(), String] waits {
+    let mut missing: List[String] = []
+    for path in stage_inputs(root)? {
+        if has_input(h, path)? {
+            continue
+        }
+        let named_path = if under(path, iroh_tree()) && !has_input(h, iroh_tree())? {
+            iroh_tree()
+        } else {
+            clone(path)
+        }
+        add(mut missing, "\(named_path) (from \(input_producer(named_path)))")
+    }
+    if list.is_empty(missing) {
+        return Ok(())
+    }
+    let mut text = string.new()
+    string.join(mut text, missing, ", ")
+    Error("missing stage inputs: \(text)")
+}
+
+// Whether a refused tracked lock or the kit is out of date. The lock must hold the pins of every
+// toolchain package it binds as this checkout declares them. A kit built from other sources
+// resolves its own copies of those packages and refuses a correct lock.
+fn refused_lock(g: Graph, lock: Doc) -> Result[Option[String], String] {
+    let mut locked: List[String] = []
+    published_rows(lock, mut locked)?
+    let mut agreed: List[String] = []
+    let Ok(Some(rows)) = source.hdata.field(lock, source.hdata.root(), "packages") else {
+        return Error("missing lock packages")
+    }
+    for i in 0u32 .. source.hdata.node(lock, rows).count {
+        let row = source.hdata.child(lock, rows, i)
+        let Ok(
+            Some(kind),
+        ) = source.hdata.field(lock, source.hdata.child(lock, row, 1), "kind") else {
+            return Error("missing lock kind")
+        }
+        if !named(lock, source.hdata.node(lock, kind), "Toolchain") {
+            continue
+        }
+        let key = text_value(lock, source.hdata.child(lock, row, 0))?
+        let Some((name, _)) = string.rsplit_once(key, "@") else {
+            return Error("missing major: \(key)")
+        }
+        for p in g.nodes {
+            if p.name != name {
+                continue
+            }
+            for pin in p.pins {
+                if list.contains(locked, pin) {
+                    add(mut agreed, p.dir)
+                    continue
+                }
+                let Some((package, _)) = string.rsplit_once(pin, "@") else {
+                    return Error("invalid pin \(pin)")
+                }
+                for other in locked {
+                    if string.starts_with(other, "\(package)@") {
+                        return Ok(Some("the lock is stale: \(p.dir) pins \(pin)"))
+                    }
+                }
+            }
+        }
+    }
+    if list.is_empty(agreed) {
+        return Ok(None)
+    }
+    Ok(Some(
+        "the lock matches the pins of \(joined(agreed)) in this checkout, so do not relock it; a kit built from other sources refuses it, so stage with a kit built from this checkout",
+    ))
+}
+
+fn fixture_lock(
+    h: Host,
+    g: Graph,
+    root: String,
+    tracked: bool,
+    dry: bool,
+) -> Result[(), String] waits {
     let path = if staged_root(root) {
         stage_root(root)
     } else {
@@ -376,6 +507,7 @@ fn fixture_lock(h: Host, root: String, tracked: bool, dry: bool) -> Result[(), S
     show(h, "stage \(root) -> \(path)")?
     if !dry {
         if staged_root(root) {
+            require_inputs(h, root)?
             stage_fixture(h, root)?
         } else {
             stage_standalone(h, root, path)?
@@ -384,7 +516,20 @@ fn fixture_lock(h: Host, root: String, tracked: bool, dry: bool) -> Result[(), S
     if !tracked {
         command(h, dry, ["lock", clone(path), "--offline", "--package-store", package_store(root)])?
     }
-    command(h, dry, ["lock", clone(path), "--frozen", "--package-store", package_store(root)])
+    let checked = command(
+        h,
+        dry,
+        ["lock", clone(path), "--frozen", "--package-store", package_store(root)],
+    )
+    if let Error(why) = view checked {
+        if tracked {
+            let lock = document(h.root, relative(root, "hirsel.lock")?)?
+            if let Some(cause) = refused_lock(g, lock)? {
+                return Error("\(why); \(cause)")
+            }
+        }
+    }
+    take checked
 }
 
 fn select_stage(mut plan: Locks, argv: List[String]) -> Result[bool, String] {
@@ -417,7 +562,7 @@ fn fixture_locks(h: Host, g: Graph, plan: Locks, dry: bool) -> Result[(), String
             }
             continue
         }
-        if let Error(why) = fixture_lock(h, root, list.contains(plan.tracked, root), dry) {
+        if let Error(why) = fixture_lock(h, g, root, list.contains(plan.tracked, root), dry) {
             failed += 1
             show(h, "cannot stage \(root): \(why)")?
         }

@@ -257,7 +257,10 @@ hirsel_ci lint
   templates and extracts the launcher's binder for the slot tests.
   It preserves tracked locks, creates missing locks offline and checks
   every staged lock frozen. A failed fixture does not prevent checking
-  the rest. Package lint, check and test use these locations. Formatting
+  the rest. It names every missing input of a fixture and what produces it before copying anything.
+  When Hirsel refuses a tracked lock that holds this checkout's toolchain package pins, stage says
+  so: the kit was built from other sources. Use a kit built from this checkout and keep the lock.
+  Package lint, check and test use these locations. Formatting
   uses tracked source paths.
   A package outside every workspace with path dependencies is staged with their closure under
   `target/hirsel-ci/closure/` instead, replacing any earlier copy.
