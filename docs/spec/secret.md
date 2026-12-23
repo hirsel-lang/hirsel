@@ -195,6 +195,9 @@ an approved line. The refusal names it, says what differs and prints the lines t
 reviewer would have to approve. It shows no protected data, and the build never writes the
 lines itself. A cached kernel is used only under the approval it was compiled with.
 
+Core is compiled into the toolchain, and so are its approvals. `build --source-core` does not
+test an edit of core against them: that takes a compiler built from the edited tree.
+
 Grants survive requalification for the same contract. Changed powers, roles, disclosures or
 result rights require new authorization even under the same name. Missing evidence, a stale
 dependency or an unaccounted target denies access. No caller-supplied callback, generic
