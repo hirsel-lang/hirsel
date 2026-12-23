@@ -640,9 +640,11 @@ Every unsuccessful run carries the same two facts on both outputs:
   the numeric `signal` is also a field of `failure`),
   `timed_out`, `incomplete` (an inconclusive simulated run such as `SimOutsideWait`, exit `102`,
   diagnostic code `unproved`, recording no pass), `stopped` (the runner stopped the run; `site` names a recording refusal
-  site), `unobserved` (the run ended successfully but the law rows `--laws` asked for
-  could not be observed; the cause in `detail`) or `failure` (a failure with no cause
-  line; its last stderr line). `site` and
+  site), `unobserved` (the run ended successfully but the law rows `--laws` asked for, or a
+  seeded run's own output, could not be observed; the cause in `detail`), `sim_capture` (a
+  simulated run whose record is missing, malformed or contradicts its exit or, without `--laws`,
+  whose output was clipped or malformed) or `failure` (a failure with no cause line; its last
+  stderr line). `site` and
   `detail` are null when absent.
 - **Nondeterminism.** An executed determined run whose status, stdout, stderr or
   requested observations contradict the recorded pass under its key
