@@ -27,6 +27,12 @@ result directory. A drained cgroup failure with a recorded memory or task
 peak becomes a declaration-bound resource failure. An unknown drain
 retains occupancy and cannot authorize another execution.
 
+A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
+Scratch, the output limit and 448 MiB for the compiler that runs the tests come off first.
+Each directory then takes 128 MiB and 16 MiB for its test's processes, up to 256 directories.
+A default job gets three. `hirsel test` runs at most that many tests at once, whatever `-j`
+asks for. A job too small for one gets none, and its tests share the scratch space.
+
 ```bash
 hirsel build hirsel-compute-worker --release \
     --grant Args --grant Stderr --grant Clock --grant Random --grant Tasks \
