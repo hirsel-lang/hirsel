@@ -1,7 +1,27 @@
 #ifndef HIRSEL_CORE_DIRECT_H
 #define HIRSEL_CORE_DIRECT_H
+#ifdef HIRSEL_RT_H
+#error "the shell and the unified runtime define hirsel_core_exec_wait differently"
+#endif
 #include "hirsel_core_rt.h"
-/* Direct host entries that emitted code calls. */
+/* Direct host entries that emitted code calls. Link the shell, not the unified
+   runtime, whose hirsel_core_exec_spawn and hirsel_core_exec_wait take other
+   arguments. */
+typedef struct {
+    HirselCoreHostOutcome outcome;
+    uint64_t stdin_pipe, stdout_pipe, stderr_pipe;
+} HirselCoreSpawnOutcome;
+HirselCoreSpawnOutcome hirsel_core_exec_spawn(HirselCoreContext *, uint64_t, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, const HirselCoreBuffer *, uint8_t, uint16_t, uint16_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_exec_wait(HirselCoreContext *, uint64_t, uint8_t, uint64_t, uint64_t, uint64_t);
+HirselCoreHostOutcome hirsel_core_exec_signal(HirselCoreContext *, uint64_t, uint8_t, uint64_t);
+/* args points to words: password, salt, key and data buffers, memory KiB,
+   passes, lanes, length, out buffer. mode 0 hashes with handle 0. */
+HirselCoreHostOutcome hirsel_core_argon2id(HirselCoreContext *, uint64_t handle, const uint64_t *args,
+    uint8_t mode, uint64_t site);
+/* args points to words: hello, chain, key, alpn, until, clock, deadline, 0,
+   receipt, keys. */
+HirselCoreHostOutcome hirsel_core_tls_accept_with_tickets(HirselCoreContext *, uint64_t stream,
+    const uint64_t *args, uint64_t site);
 HirselCoreSpawnUnit hirsel_core_spawn_unit(HirselCoreContext *, uint64_t tasks, uint64_t bytes, void *input,
     const void *entry, uint64_t site);
 /* Connection channels carry cross values between units. cross is (bytes, owner

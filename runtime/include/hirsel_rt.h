@@ -1,5 +1,8 @@
 #ifndef HIRSEL_RT_H
 #define HIRSEL_RT_H
+#ifdef HIRSEL_CORE_DIRECT_H
+#error "the shell and the unified runtime define hirsel_core_exec_wait differently"
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

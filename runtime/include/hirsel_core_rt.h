@@ -1,5 +1,8 @@
 #ifndef HIRSEL_CORE_RT_H
 #define HIRSEL_CORE_RT_H
+/* Entries whose arguments differ between the shell and the unified runtime are
+   declared only in hirsel_core_rt_direct.h and hirsel_rt.h. */
+#pragma GCC diagnostic error "-Wimplicit-function-declaration"
 #include <stdint.h>
 #include <stddef.h>
 /* Diagnostic archive only. Samples do not admit, deliver refunds or emit events.
@@ -205,15 +208,6 @@ void hirsel_core_prof_count(uint64_t counter, uint64_t entity_kind,
 uint64_t hirsel_core_mldsa65_verify(const uint8_t *key, uint64_t key_len,
                                    const uint8_t *msg, uint64_t msg_len,
                                    const uint8_t *sig, uint64_t sig_len);
-
-/* Argon2id uses the current step and byte limits and appends into out's spare.
-   Error: 0 success, 1 Params, 2 Capacity. Status 1 means OutOfTime. */
-typedef struct { uint64_t requested, available; uint8_t error, status; } HirselCoreArgon2Outcome;
-HirselCoreArgon2Outcome hirsel_core_argon2id(
-    HirselCoreContext *, const uint8_t *password, uint64_t password_len,
-    const uint8_t *salt, uint64_t salt_len, const uint8_t *key, uint64_t key_len,
-    const uint8_t *data, uint64_t data_len, uint32_t memory_kib, uint32_t passes,
-    uint32_t lanes, uint64_t len, void *out, uint64_t site);
 
 /* XXH3-64 seed zero for a span of at most 240 bytes. */
 uint64_t hirsel_core_xxh3_short(const uint8_t *data, uint64_t len);
