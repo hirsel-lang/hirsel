@@ -76,6 +76,32 @@ Every run of the command first runs its controls, five builds of one small progr
 compiler. An identical one must come out as the same, and a slower, a larger and a hungrier one
 each as worse. When one does not, the report opens with `UNPROVEN` and its other rows show nothing.
 
+## The automatic comparisons
+
+The controller's tick runs these comparisons by itself, a step at a time, from its `change` job.
+`hirsel-perf change --next` takes the next steps by hand. The newest commit on main is compared
+with the last qualified one, and the report lists every commit that lies between.
+
+1. The windows that need no quiet host run on the build host. When both compilers wrote the same
+   programs and no figure moved, the comparison ends there as `alike`.
+2. The timed windows follow on the timing host, one program at a time under the box lease. None
+   starts that could run into the nightly flight. A window that leaves a figure noisy runs up to
+   three times.
+3. When a figure is worse, the range is halved with the windows that showed it until one commit is
+   left. That commit is recorded as the `regression`.
+
+| Ending | Meaning | The next parent |
+| --- | --- | --- |
+| alike | both compilers write the same programs for the same work | the change |
+| qualified | every figure was measured and none is worse | the change |
+| regression | the named commit made the named figures worse | the change |
+| unresolved | figures stayed noisy or missing, or the change does not build the programs | the same parent |
+| rebased | only the change gives a figure, or it builds its own programs and not the parent's | the change |
+
+An unresolved comparison is taken up again when the next commit lands. The board's "Compiler
+changes" section shows the comparison under way and how the last ones ended, and
+`changes/state.json` holds the same.
+
 # Comparing variants with a parent
 
 `hirsel-perf bracket DIR --host HOST` compares one to four variants with their

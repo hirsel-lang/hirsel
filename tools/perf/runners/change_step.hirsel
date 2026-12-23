@@ -1,0 +1,498 @@
+// Which comparison comes next. The newest commit on main is compared with the last qualified
+// one, however many lie between, and that range is split only when something in it got worse.
+// A commit qualifies when nothing measured of it is worse and nothing is unknown.
+
+/// How a comparison ended. Alike: the compiler writes the same programs for the same work.
+/// Rebased: the parent cannot give a figure the change gives, so the change is the new parent.
+pub type Ending: key = Alike | Qualified | Regression | Unresolved | Rebased
+
+/// A finished comparison of every commit after `parent` up to `change`.
+pub type Past: key {
+    parent: String,
+    change: String,
+    ending: Ending,
+    at: u64,
+    note: String
+}
+
+/// The search for the commit a regression came with: it is after `low` and not after `high`.
+/// `rows` are the figures that are worse, and `windows` the ones that show them.
+pub type Split: key {
+    low: String,
+    high: String,
+    windows: List[String],
+    rows: List[(String, String)]
+}
+
+pub type State: key {
+    /// The last qualified commit.
+    base: String,
+    target: Option[String],
+    split: Option[Split],
+    past: List[Past]
+}
+
+/// How many ended comparisons the state keeps.
+const PAST_KEPT: u64 = 40
+
+/// How often a window that settled nothing runs before its comparison stays unresolved.
+pub const WINDOW_TRIES: u64 = 3
+
+/// One kind of window of a comparison: how often it has run, and whether its newest run left a
+/// figure noisy or lost.
+pub type Ran: key {
+    window: String,
+    timed: bool,
+    times: u64,
+    open: bool
+}
+
+/// What the windows of a comparison that ran have shown so far.
+pub type Found: key {
+    ran: List[Ran],
+    rows: List[Row],
+    unproven: List[String],
+    /// Whether every program both compilers wrote is the same byte for byte.
+    alike: bool,
+    /// Whether the change builds and runs the programs of its own commit, where that was asked.
+    own: Option[bool]
+}
+
+pub type Act: key = Idle(String) | Run(Pair, String) | Become(State)
+
+/// Two commits under comparison.
+pub type Pair: key {
+    parent: String,
+    change: String
+}
+
+/// The comparison the state asks for. `middle` is the commit halfway between a split's ends, or
+/// None when they are neighbours.
+pub fn pair(s: State, middle: Option[String]) -> Option[Pair] {
+    if s.split != None {
+        let m = middle?
+        return Some(Pair(parent: clone(s.base), change: clone(m)))
+    }
+    let t = s.target?
+    Some(Pair(parent: clone(s.base), change: clone(t)))
+}
+
+fn ended(s: State, base: String, change: String, ending: Ending, now: u64, note: String) -> State {
+    let mut past: List[Past] = list.new()
+    let first = list.len(s.past) + 1u64 - order.min(PAST_KEPT, list.len(s.past) + 1u64)
+    for i in first .. list.len(s.past) {
+        list.push(mut past, clone(s.past[i]))
+    }
+    list.push(
+        mut past,
+        Past(
+            parent: clone(s.base),
+            change: clone(change),
+            ending: ending,
+            at: now,
+            note: clone(note),
+        ),
+    )
+    State(base: clone(base), target: None, split: None, past: take past)
+}
+
+/// The state after the kit of a comparison's change could not be built.
+pub fn unbuilt(s: State, change: String, why: String, now: u64) -> State {
+    match s.split {
+        Some(
+            x,
+        ) => ended(
+            s,
+            option.unwrap_or(clone(s.target), clone(x.high)),
+            x.high,
+            Regression,
+            now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high); \(change) has no kit: \(why)",
+        ),
+        None => ended(s, s.base, change, Unresolved, now, "it has no kit: \(why)"),
+    }
+}
+
+/// Whether no known figure moved.
+fn unmoved(rows: List[Row]) -> bool {
+    for r in rows {
+        match r.verdict {
+            Better | Worse | Noisy => return false,
+            Same | Unknown => (),
+        }
+    }
+    true
+}
+
+/// Whether the change fails with a program the parent builds and runs.
+pub fn refuses(rows: List[Row]) -> bool {
+    for r in rows {
+        match (r.before, r.after) {
+            (Missing(_), Refused(_)) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+/// Whether only the parent keeps figures from being known.
+fn parent_lacks(rows: List[Row]) -> bool {
+    let mut any = false
+    for r in rows {
+        match (r.verdict, r.before, r.after) {
+            (Unknown, Measured(_), _) => return false,
+            (Unknown, _, Measured(_)) => {
+                any = true
+            },
+            (Unknown, _, _) | (Noisy, _, _) => return false,
+            _ => (),
+        }
+    }
+    any
+}
+
+fn worse(rows: List[Row]) -> List[(String, String)] {
+    let mut out: List[(String, String)] = list.new()
+    for r in rows {
+        if r.verdict == Worse {
+            list.push(mut out, (clone(r.case), clone(r.what)))
+        }
+    }
+    out
+}
+
+fn named(rows: List[(String, String)]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(rows) {
+        if i > 0u64 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\(rows[i].0) \(rows[i].1)")
+    }
+    out
+}
+
+/// Whether any of `wanted` is worse here too, or None when that is not known of all that are not.
+fn shown_again(wanted: List[(String, String)], rows: List[Row]) -> Option[bool] {
+    let mut known = 0u64
+    for r in rows {
+        if !list.contains(wanted, (clone(r.case), clone(r.what))) {
+            continue
+        }
+        match r.verdict {
+            Worse => return Some(true),
+            Better | Same => {
+                known += 1u64
+            },
+            Noisy | Unknown => (),
+        }
+    }
+    if known == list.len(wanted) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The window a row came from, among those that ran.
+fn sources(rows: List[Row], ran: List[Ran]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in rows {
+        if r.verdict != Worse {
+            continue
+        }
+        let app = match std.string.split_once(r.case, ".") {
+            Some((name, _)) => string.from(name),
+            None => clone(r.case),
+        }
+        let timed = list.contains([TIME, CYCLES], r.what)
+        for x in ran {
+            if x.timed == timed
+                && (!timed || x.window == "timed-\(app)")
+                && !std.string.ends_with(x.window, CONTROL)
+                && !list.contains(out, x.window) {
+                list.push(mut out, clone(x.window))
+            }
+        }
+    }
+    out
+}
+
+/// What to do next. `main` is the newest commit on main and `quiet` whether a timed window may
+/// start now.
+pub fn next(
+    s: State,
+    main: String,
+    middle: Option[String],
+    found: Found,
+    quiet: bool,
+    now: u64,
+) -> Act {
+    let Some(p) = pair(s, middle) else {
+        if let Some(x) = s.split {
+            return Become(ended(
+                s,
+                option.unwrap_or(clone(s.target), clone(x.high)),
+                x.high,
+                Regression,
+                now, "\(named(x.rows)) got worse with \(x.high)",
+            ))
+        }
+        if main == s.base {
+            return Idle("main is the last qualified commit \(main)")
+        }
+        if let Some(last) = list.last(s.past) {
+            if last.ending == Unresolved && last.change == main {
+                return Idle("\(main) stays unresolved until the next commit lands")
+            }
+        }
+        let mut out = clone(s)
+        out.target = Some(clone(main))
+        return Become(take out)
+    }
+    if let Some(x) = s.split {
+        for r in found.ran {
+            let wanted = list.contains(x.windows, r.window)
+            if wanted && (r.times == 0u64 || r.open && r.times < WINDOW_TRIES) {
+                if r.timed && !quiet {
+                    return Idle(string.from("a timed window waits for the night to pass"))
+                }
+                return Run(p, clone(r.window))
+            }
+        }
+        let mut out = clone(s)
+        let mut half = clone(x)
+        match shown_again(x.rows, found.rows) {
+            Some(true) => {
+                half.high = clone(p.change)
+            },
+            Some(false) => {
+                half.low = clone(p.change)
+            },
+            None => return Become(ended(
+                s,
+                option.unwrap_or(clone(s.target), clone(x.high)),
+                x.high,
+                Regression,
+                now, "\(named(x.rows)) got worse after \(x.low), and noise hides with which commit",
+            )),
+        }
+        out.split = Some(take half)
+        return Become(take out)
+    }
+    for timed in [false, true] {
+        for r in found.ran {
+            if r.timed != timed || r.times > 0u64 && !(r.open && r.times < WINDOW_TRIES) {
+                continue
+            }
+            if timed && !quiet {
+                return Idle(string.from("a timed window waits for the night to pass"))
+            }
+            return Run(p, clone(r.window))
+        }
+        if timed || !list.is_empty(found.unproven) || !list.is_empty(worse(found.rows)) {
+            continue
+        }
+        if found.alike && unmoved(found.rows) {
+            return Become(ended(
+                s,
+                p.change,
+                p.change,
+                Alike,
+                now,
+                "both compilers write the same programs",
+            ))
+        }
+        if refuses(found.rows) {
+            let (base, ending, note) = if found.own == Some(true) {
+                (
+                    clone(p.change),
+                    Rebased, "\(p.change) builds its own programs and not those of \(s.base)",
+                )
+            } else {
+                (
+                    clone(s.base),
+                    Unresolved, "\(p.change) builds neither its own programs nor those of \(s.base)",
+                )
+            }
+            return Become(ended(s, base, p.change, ending, now, note))
+        }
+        if parent_lacks(found.rows) {
+            return Become(ended(
+                s,
+                p.change,
+                p.change,
+                Rebased,
+                now, "\(s.base) lacks figures that \(p.change) gives",
+            ))
+        }
+    }
+    if !list.is_empty(found.unproven) {
+        return Become(ended(
+            s,
+            s.base,
+            p.change,
+            Unresolved,
+            now,
+            "a control did not come out as it must",
+        ))
+    }
+    match standing(found.rows) {
+        Clean => Become(ended(s, p.change, p.change, Qualified, now, "no figure is worse")),
+        Regressed => {
+            let mut out = clone(s)
+            out
+                .split = Some(Split(
+                low: clone(s.base),
+                high: clone(p.change),
+                windows: sources(found.rows, found.ran),
+                rows: worse(found.rows),
+            ))
+            Become(take out)
+        },
+        Open => Become(ended(
+            s,
+            s.base,
+            p.change,
+            Unresolved,
+            now,
+            "noisy or missing figures; the next commit on main is compared with the same parent",
+        )),
+    }
+}
+
+pub fn ending_text(e: Ending) -> String {
+    string.from(
+        match e {
+            Alike => "alike",
+            Qualified => "qualified",
+            Regression => "regression",
+            Unresolved => "unresolved",
+            Rebased => "rebased",
+        },
+    )
+}
+
+fn ending_of(s: String) -> Option[Ending] {
+    match s {
+        "alike" => Some(Alike),
+        "qualified" => Some(Qualified),
+        "regression" => Some(Regression),
+        "unresolved" => Some(Unresolved),
+        "rebased" => Some(Rebased),
+        _ => None,
+    }
+}
+
+pub fn state_text(s: State) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "base", s.base)
+    if let Some(t) = s.target {
+        std.json.builder_field_str(mut b, "target", t)
+    }
+    if let Some(x) = s.split {
+        std.json.builder_key(mut b, "split")
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "low", x.low)
+        std.json.builder_field_str(mut b, "high", x.high)
+        std.json.builder_key(mut b, "windows")
+        std.json.begin_array(mut b)
+        for w in x.windows {
+            std.json.builder_string(mut b, w)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_key(mut b, "rows")
+        std.json.begin_array(mut b)
+        for (case, what) in x.rows {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "case", case)
+            std.json.builder_field_str(mut b, "what", what)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.builder_key(mut b, "past")
+    std.json.begin_array(mut b)
+    for x in s.past {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "parent", x.parent)
+        std.json.builder_field_str(mut b, "change", x.change)
+        std.json.builder_field_str(mut b, "ending", ending_text(x.ending))
+        std.json.builder_field_u64(mut b, "at", x.at)
+        std.json.builder_field_str(mut b, "note", x.note)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn said(j: std.json.Json, k: String) -> Result[String, String] {
+    match std.json.opt_text_field(j, k) {
+        Ok(Some(s)) => Ok(string.from(s)),
+        _ => Error("the comparison state has no \(k)"),
+    }
+}
+
+fn split_of(j: std.json.Json) -> Result[Split, String] {
+    let mut out = Split(
+        low: said(j, "low")?,
+        high: said(j, "high")?,
+        windows: bracket.words_of(j, "windows")?,
+        rows: list.new(),
+    )
+    if let Some(rows) = std.json.field(j, "rows") {
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            if let Some(r) = std.json.array_get(rows, i) {
+                list.push(mut out.rows, (said(r, "case")?, said(r, "what")?))
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn state_of(raw: String) -> Result[State, String] {
+    region g {
+        let Ok(j) = std.json.parse(g, raw) else {
+            return Error(string.from("the comparison state is not JSON"))
+        }
+        let mut out = State(
+            base: said(j, "base")?,
+            target: match std.json.opt_text_field(j, "target") {
+                Ok(Some(t)) => Some(string.from(t)),
+                _ => None,
+            },
+            split: match std.json.field(j, "split") {
+                Some(x) => Some(split_of(x)?),
+                None => None,
+            },
+            past: list.new(),
+        )
+        if let Some(past) = std.json.field(j, "past") {
+            for i in 0u64 .. option.unwrap_or(std.json.array_len(past), 0u64) {
+                let Some(x) = std.json.array_get(past, i) else {
+                    break
+                }
+                let word = said(x, "ending")?
+                let Some(ending) = ending_of(word) else {
+                    return Error("no comparison ends \(word)")
+                }
+                list.push(
+                    mut out.past,
+                    Past(
+                        parent: said(x, "parent")?,
+                        change: said(x, "change")?,
+                        ending: ending,
+                        at: option.unwrap_or(
+                            option.unwrap_or(result.ok(std.json.opt_u64_field(x, "at")), None),
+                            0u64,
+                        ),
+                        note: said(x, "note")?,
+                    ),
+                )
+            }
+        }
+        Ok(out)
+    }
+}

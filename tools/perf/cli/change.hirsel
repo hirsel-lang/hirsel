@@ -4,6 +4,11 @@
 
 const CHANGES: String = "changes"
 
+const OWN: String = "own"
+
+/// How long a step waits for the timing host. A window has to end before its worker must.
+const BOXES_WAIT_S: u64 = 300
+
 /// The windows that need no quiet host, and then those that do.
 fn change_windows(timed: bool) -> List[String] {
     let mut out: List[String] = list.new()
@@ -19,13 +24,12 @@ fn change_windows(timed: bool) -> List[String] {
     out
 }
 
-type Pair {
-    parent: String,
-    change: String
+fn pair_dir(p: runners.change.Pair) -> String {
+    "\(CHANGES)/\(pair_name(p.parent, p.change))"
 }
 
-fn pair_dir(p: Pair) -> String {
-    "\(CHANGES)/\(string.slice(p.parent, 0, 12))-\(string.slice(p.change, 0, 12))"
+fn pair_name(parent: String, change: String) -> String {
+    "\(string.slice(parent, 0, 12))-\(string.slice(change, 0, 12))"
 }
 
 /// The compile kit of a commit as one arm of a comparison.
@@ -49,6 +53,9 @@ fn change_plan(
     }
     if window == runners.change.CONTROL {
         return Some(runners.change.controls(id, a, false))
+    }
+    if window == OWN {
+        return Some(runners.change.own(id, b))
     }
     let what = std.string.strip_prefix(window, "timed-")?
     if what == runners.change.CONTROL {
@@ -105,88 +112,214 @@ fn change_window(
     Ok(())
 }
 
-/// The newest directory of a window kind that holds a plan.
-fn newest_window(env: Env, base: String, window: String) -> Result[Option[String], Fail] waits {
+/// The newest directory of a window kind, and how many there are.
+fn newest_window(
+    env: Env,
+    base: String,
+    window: String,
+) -> Result[(Option[String], u64), Fail] waits {
     let mut entries: List[std.dir.Entry] = list.new()
     match std.dir.list(env.data, mut entries, Some(clone(base))) {
         Ok(()) => (),
-        Error(Io(NotFound)) => return Ok(None),
+        Error(Io(NotFound)) => return Ok((None, 0u64)),
         Error(_) => return Error(Unavailable("cannot list \(base)")),
     }
-    let mut last: Option[(u64, String)] = None
+    let mut last = 0u64
+    let mut count = 0u64
     for en in entries {
-        let Some(rest) = std.string.strip_prefix(en.name, "\(window)-") else {
-            continue
-        }
-        let Some(at) = ledger.segment.parse_u64(rest) else {
-            continue
-        }
-        let newer = match last {
-            Some((t, _)) => at > t,
-            None => true,
-        }
-        if newer {
-            last = Some((at, "\(base)/\(en.name)"))
+        if let Some(rest) = std.string.strip_prefix(en.name, "\(window)-") {
+            if let Some(at) = ledger.segment.parse_u64(rest) {
+                last = order.max(last, at)
+                count += 1u64
+            }
         }
     }
-    Ok(
-        match last {
-            Some((_, dir)) => Some(clone(dir)),
-            None => None,
-        },
-    )
+    if count == 0u64 {
+        return Ok((None, 0u64))
+    }
+    Ok((Some("\(base)/\(window)-\(last)"), count))
 }
 
-/// What a comparison shows so far.
+/// What a comparison shows so far. `pending` are the rows of windows that have not run.
 type Shown {
-    rows: List[runners.change.Row],
-    unproven: List[String],
+    found: runners.change.Found,
+    pending: List[runners.change.Row],
     windows: List[String]
 }
 
-fn change_rows(env: Env, p: Pair) -> Result[Shown, Fail] waits {
-    let mut out = Shown(rows: list.new(), unproven: list.new(), windows: list.new())
+/// Whether every program of a window came out of both arms the same byte for byte.
+fn same_programs(b: runners.bracket.Plan, w: runners.bracket.Window) -> bool {
+    let mut any = false
+    for ci in 0u64 .. list.len(b.cases) {
+        let (
+            one,
+            two,
+        ) = (runners.bracket.product_of(w, ci, 0u64), runners.bracket.product_of(w, ci, 1u64))
+        if one != two {
+            return false
+        }
+        any = any || one != None
+    }
+    any
+}
+
+fn change_shown(env: Env, p: runners.change.Pair) -> Result[Shown, Fail] waits {
+    let mut found = runners.change.Found(
+        ran: list.new(),
+        rows: list.new(),
+        unproven: list.new(),
+        alike: false,
+        own: None,
+    )
+    let mut out = Shown(found: take found, pending: list.new(), windows: list.new())
     for timed in [false, true] {
         for window in change_windows(timed) {
-            let control = std.string.ends_with(window, runners.change.CONTROL)
-            let Some(dir) = newest_window(env, pair_dir(p), window)? else {
-                if control {
-                    list.push(mut out.unproven, "the \(window) window has not run")
-                } else {
-                    list.push(mut out.rows, runners.change.unrun(window))
-                }
-                continue
-            }
-            let b = bracketed(env, dir, None)?
-            list.push(mut out.windows, clone(dir))
-            match b.result {
-                Error(
-                    r,
-                ) if control => list.push(
-                    mut out.unproven, "\(window): \(runners.change.refusal_text(r))",
-                ),
-                Error(r) => list.push(mut out.rows, runners.change.failed(window, r)),
-                Ok(c) if control => {
-                    for x in runners.change.uncontrolled(b.plan, c.window, c.results, timed) {
-                        list.push(mut out.unproven, "\(window): \(x)")
-                    }
-                },
-                Ok(c) => {
-                    for r in runners.change.rows(b.plan, c.window, c.results, 1, timed) {
-                        list.push(mut out.rows, clone(r))
-                    }
-                },
-            }
+            change_seen(env, p, window, timed, mut out)?
+        }
+        if !timed && runners.change.refuses(out.found.rows) {
+            change_seen(env, p, OWN, timed, mut out)?
         }
     }
     Ok(out)
 }
 
-fn change_report(env: Env, p: Pair) -> Result[String, Fail] waits {
-    let shown = change_rows(env, p)?
-    let text = runners.change.report(p.parent, p.change, shown.rows, shown.unproven, shown.windows)
+/// Adds what the newest window of a kind shows.
+fn change_seen(
+    env: Env,
+    p: runners.change.Pair,
+    window: String,
+    timed: bool,
+    mut out: Shown,
+) -> Result[(), Fail] waits {
+    let control = std.string.ends_with(window, runners.change.CONTROL)
+    let (newest, times) = newest_window(env, pair_dir(p), window)?
+    let mut ran = runners.change.Ran(window: clone(window), timed: timed, times: times, open: false)
+    let Some(dir) = newest else {
+        list.push(mut out.found.ran, take ran)
+        if control {
+            list.push(mut out.found.unproven, "the \(window) window has not run")
+        } else {
+            list.push(mut out.pending, runners.change.unrun(window))
+        }
+        return Ok(())
+    }
+    list.push(mut out.windows, clone(dir))
+    let (
+        plan,
+        result,
+    ): (
+        Option[runners.bracket.Plan],
+        Result[Compared, runners.bracket.Refusal],
+    ) = match bracketed(env, dir, None) {
+        Ok(b) => (Some(clone(b.plan)), clone(b.result)),
+        Error(f) => (None, Error(Missing(fail_text(f)))),
+    }
+    match (plan, result) {
+        (Some(plan), Ok(c)) if control => {
+            let failed = runners.change.uncontrolled(plan, c.window, c.results, timed)
+            ran.open = timed && !list.is_empty(failed)
+            for x in failed {
+                list.push(mut out.found.unproven, "\(window): \(x)")
+            }
+        },
+        (Some(plan), Ok(c)) if window == OWN => {
+            out.found.own = Some(runners.bracket.complete(plan, c.results))
+        },
+        (Some(plan), Ok(c)) => {
+            for r in runners.change.rows(plan, c.window, c.results, 1, timed) {
+                ran.open = ran.open || r.verdict == Noisy
+                list.push(mut out.found.rows, clone(r))
+            }
+            if !timed {
+                out.found.alike = same_programs(plan, c.window)
+            }
+        },
+        (_, Error(r)) => {
+            ran.open = match r {
+                Broken(_) => false,
+                _ => true,
+            }
+            if control {
+                list.push(mut out.found.unproven, "\(window): \(runners.change.refusal_text(r))")
+            } else if window != OWN {
+                list.push(mut out.found.rows, runners.change.failed(window, r))
+            }
+        },
+        (None, Ok(_)) => (),
+    }
+    list.push(mut out.found.ran, take ran)
+    Ok(())
+}
+
+fn change_report(env: Env, p: runners.change.Pair, shown: Shown) -> Result[String, Fail] waits {
+    let mut rows = clone(shown.found.rows)
+    for r in shown.pending {
+        list.push(mut rows, clone(r))
+    }
+    let covers = change_covers(main_chain(env)?, p.parent, p.change)
+    let text = runners.change.report(
+        p.parent,
+        p.change,
+        covers,
+        rows,
+        shown.found.unproven,
+        shown.windows,
+    )
     put(subdir(env.data, pair_dir(p))?, "report.txt", text)?
+    put(subdir(env.site, CHANGES)?, "\(pair_name(p.parent, p.change)).txt", text)?
     Ok(text)
+}
+
+/// The commits of main, newest first.
+fn main_chain(env: Env) -> Result[List[String], Fail] waits {
+    let mut repo = checkout_repo(env.data, CHECKOUT) ?=> |why| Unavailable(clone(why))
+    let mut out: List[String] = list.new()
+    for id in git.repository.first_parent(mut repo, "refs/remotes/origin/main", Some(20000))
+        ?=> |why| Unavailable("cannot read origin/main: \(why)") {
+        list.push(mut out, git.object.hex(id))
+    }
+    Ok(out)
+}
+
+/// The commits of main after `parent` up to `change`, newest first, or none when main does not
+/// lead from one to the other.
+fn change_covers(chain: List[String], parent: String, change: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    for sha in chain {
+        if sha == parent {
+            return out
+        }
+        if sha == change || !list.is_empty(out) {
+            list.push(mut out, clone(sha))
+        }
+    }
+    list.new()
+}
+
+/// Runs one window of a comparison on a host. A timed one waits `wait_s` for the timing host.
+fn change_run(
+    env: Env,
+    p: runners.change.Pair,
+    window: String,
+    host_name: String,
+    now: u64,
+    wait_s: u64,
+) -> Result[(), Fail] waits {
+    let a = change_side(env, runners.change.PARENT, p.parent)?
+    let b = change_side(env, runners.change.CHANGE, p.change)?
+    let Some(
+        plan,
+    ) = change_plan(window, "\(string.slice(p.change, 0, 12))-\(window)-\(now)", a, b) else {
+        return Error(Invalid("no window named \(window)"))
+    }
+    let held = if string.starts_with(window, "timed-") {
+        Some(hold_lock(env, "boxes", wait_s)?)
+    } else {
+        None
+    }
+    let ran = change_window(env, "\(pair_dir(p))/\(window)-\(now)", plan, host_name)
+    drop(take held)
+    ran
 }
 
 /// Runs every window of one kind on a host, or none without a host, and makes the report again.
@@ -202,22 +335,11 @@ pub fn change(
             return Error(Invalid("\(sha) is not a full commit"))
         }
     }
-    let p = Pair(parent: clone(parent), change: clone(commit))
+    let p = runners.change.Pair(parent: clone(parent), change: clone(commit))
     if let Some(h) = host_name {
-        let a = change_side(env, runners.change.PARENT, parent)?
-        let b = change_side(env, runners.change.CHANGE, commit)?
-        let mut held: Option[std.file.Lock] = None
-        if timed {
-            held = Some(hold_boxes(env)?)
-        }
         for window in change_windows(timed) {
-            let id = "\(string.slice(commit, 0, 12))-\(window)-\(env.now)"
-            let Some(plan) = change_plan(window, id, a, b) else {
-                return Error(Invalid("no window named \(window)"))
-            }
-            change_window(env, "\(pair_dir(p))/\(window)-\(env.now)", plan, h)?
+            change_run(env, p, window, h, env.now, LOCK_WAIT_S)?
         }
-        drop(take held)
     }
-    Ok(said(change_report(env, p)?))
+    Ok(said(change_report(env, p, change_shown(env, p)?)?))
 }

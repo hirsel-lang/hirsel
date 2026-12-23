@@ -1,0 +1,269 @@
+// The automatic comparisons: the worker's `change` job. DATA/changes/state.json holds which
+// commits are under comparison, and change_step.hirsel of the runners decides what comes next.
+// A step that dies loses at most its window, which counts as one try of it.
+
+const CHANGE_STATE: String = "state.json"
+
+const CHANGE_STATE_MAX: u64 = 1048576u64
+
+/// The class of the hosts that time compilers.
+const CHANGE_CLASS: String = "i9"
+
+/// How often the next step is due. A landing makes one due at once.
+const CHANGE_STEP_S: u64 = 1800u64
+
+/// What the pieces of a step take at most. Nothing starts that the worker's budget cannot hold,
+/// but the first piece of a step always starts.
+const CHANGE_BUDGET_S: u64 = 2700u64
+
+const CHANGE_KIT_S: u64 = 1500u64
+
+const CHANGE_COUNTED_S: u64 = 1200u64
+
+const CHANGE_TIMED_S: u64 = 2700u64
+
+/// The job that takes the next step, or None in a deployment without the hosts for it.
+fn change_job(p: control.plan.Plan) -> Option[control.queue.Job] {
+    let far = control.measure.build_class(CHANGE_CLASS)
+    for h in p.catalog.hosts {
+        if h.enabled && h.class == far {
+            return Some(control.queue.Job(
+                suite: string.from(CHANGE_JOB),
+                shard: string.from("step"),
+                host: string.from("controller"),
+                phase: string.from(control.queue.CHECK),
+                pool: string.from(CHANGE_JOB),
+                interval: CHANGE_STEP_S,
+                offset: 0u64,
+                seconds: CHANGE_BUDGET_S,
+                transfer: false,
+                rows: list.new(),
+            ))
+        }
+    }
+    None
+}
+
+/// How long a comparison's windows are kept after the last one ran.
+const CHANGE_KEPT_NS: i64 = 2592000000000000
+
+/// Removes the windows of comparisons past their keep. The reports on the site stay.
+fn sweep_changes(env: Env) -> Result[(), Fail] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(env.data, mut entries, Some(CHANGES)) ?=> |_| Unavailable("cannot list \(CHANGES)")
+    let now: i64 = int.narrow(core.host.wall_ms(env.c))
+    for en in entries {
+        if en.name == CHANGE_STATE {
+            continue
+        }
+        let at = "\(CHANGES)/\(en.name)"
+        let info = std.dir.stat(env.data, at)
+            ?=> |e| Unavailable("\(at): \(host.durable.io_text(e))")
+        if now * 1000000 - info.modified_ns > CHANGE_KEPT_NS {
+            absent(std.dir.remove_all(env.data, at), "remove \(at)")?
+        }
+    }
+    Ok(())
+}
+
+/// The state, or None before the first step.
+fn change_state(env: Env) -> Result[Option[runners.change.State], Fail] waits {
+    match read_text(subdir(env.data, CHANGES)?, CHANGE_STATE, CHANGE_STATE_MAX)? {
+        Some(
+            raw,
+        ) => Ok(Some(
+            runners.change.state_of(raw) ?=> |why| Invalid("\(CHANGES)/\(CHANGE_STATE): \(why)"),
+        )),
+        None => Ok(None),
+    }
+}
+
+/// The commit halfway between a split's ends, or None when they are neighbours on main.
+fn change_middle(chain: List[String], s: runners.change.State) -> Option[String] {
+    let x = s.split?
+    let covers = change_covers(chain, x.low, x.high)
+    if list.len(covers) < 2u64 {
+        return None
+    }
+    Some(clone(covers[list.len(covers) / 2u64]))
+}
+
+/// Whether a commit's compile kit is here. A step that has to build one starts it only when the
+/// night does not need the kit lock.
+fn change_kit_here(env: Env, sha: String) -> bool waits {
+    result.is_ok(std.dir.stat(env.data, "kits/\(sha)/\(registry.COMPILE).inputs"))
+}
+
+/// Whether a window of CHANGE_TIMED_S that starts now keeps clear of the nightly flight. One flight
+/// can still be under way after midnight.
+pub fn clear_of_night(s: ledger.fold.State, now: u64) -> bool {
+    let (day, t) = (control.nightly.day_of(now), control.nightly.second_of_day(now))
+    if t >= control.nightly.START_S {
+        return match map.get(s.nightly, day) {
+            Some(n) => n.state != control.nightly.PLANNED,
+            None => t >= control.nightly.LAST_START_S,
+        }
+    }
+    if t < control.nightly.START_S + control.nightly.MAX_S - control.queue.DAY_S {
+        return match map.get(s.nightly, day - 1u64) {
+            Some(n) => n.state != control.nightly.PLANNED,
+            None => true,
+        }
+    }
+    t + BOXES_WAIT_S + CHANGE_TIMED_S <= control.nightly.START_S
+}
+
+/// Takes steps while the budget holds them, and says what it did.
+fn change_steps(env: Env) -> Result[String, Fail] waits {
+    let (d, _) = load(env)?
+    let main = head(env)?
+    let chain = main_chain(env)?
+    let home = subdir(env.data, CHANGES)?
+    sweep_changes(env)?
+    let began = core.host.mono_ns(env.c)
+    let mut text = string.new()
+    let mut state = match change_state(env)? {
+        Some(take s) => take s,
+        None => {
+            if list.len(chain) < 2u64 {
+                return Error(Unavailable(string.from("main has no commit before its newest")))
+            }
+            runners.change.State(
+                base: clone(chain[1u64]),
+                target: None,
+                split: None,
+                past: list.new(),
+            )
+        },
+    }
+    if state.base != main && list.is_empty(change_covers(chain, state.base, main)) {
+        return Error(Unavailable(
+            "main at \(main) does not hold the last qualified commit \(state.base)",
+        ))
+    }
+    let mut heavy = false
+    loop {
+        let now = core.host.wall_ms(env.c) / 1000u64
+        let quiet = clear_of_night(read(env)?.state, now)
+        let middle = change_middle(chain, state)
+        let mut found = runners.change.Found(
+            ran: list.new(),
+            rows: list.new(),
+            unproven: list.new(),
+            alike: false,
+            own: None,
+        )
+        if let Some(p) = runners.change.pair(state, middle) {
+            let shown = change_shown(env, p)?
+            if !list.is_empty(shown.windows) {
+                let _ = change_report(env, p, shown)?
+            }
+            found = clone(shown.found)
+        }
+        match runners.change.next(state, main, middle, found, quiet, now) {
+            Idle(why) => {
+                string.push(mut text, why)
+                return Ok(text)
+            },
+            Become(s) => {
+                put(home, CHANGE_STATE, runners.change.state_text(s))?
+                state = clone(s)
+            },
+            Run(p, window) => {
+                let timed = string.starts_with(window, "timed-")
+                let mut cost = if timed {
+                    CHANGE_TIMED_S
+                } else {
+                    CHANGE_COUNTED_S
+                }
+                let mut missing: Option[String] = None
+                for sha in [clone(p.parent), clone(p.change)] {
+                    if missing == None && !change_kit_here(env, sha) {
+                        missing = Some(clone(sha))
+                        cost = CHANGE_KIT_S
+                    }
+                }
+                if missing != None && !quiet {
+                    string.push(mut text, "a kit waits for the night to pass")
+                    return Ok(text)
+                }
+                let spent = (core.host.mono_ns(env.c) - began) / 1000000000u64
+                if heavy && spent + cost > CHANGE_BUDGET_S {
+                    string.push(mut text, "the next step goes on")
+                    return Ok(text)
+                }
+                heavy = true
+                if let Some(sha) = missing {
+                    match ensure_kit(env, registry.COMPILE, sha) {
+                        Ok(_) => string.push(mut text, "built the kit of \(sha); "),
+                        Error(Producer(why)) if sha == p.change => {
+                            let s = runners.change.unbuilt(state, sha, why, now)
+                            put(home, CHANGE_STATE, runners.change.state_text(s))?
+                            state = clone(s)
+                        },
+                        Error(f) => return Error(f),
+                    }
+                    continue
+                }
+                let host_name = change_host(d, timed)?
+                match change_run(env, p, window, host_name, now, BOXES_WAIT_S) {
+                    Ok(
+                        (),
+                    ) => string.push(mut text, "ran \(window) of \(p.parent) to \(p.change); "),
+                    Error(f) => return Error(f),
+                }
+            },
+        }
+    }
+}
+
+/// Takes the next steps now instead of from the queue.
+pub fn change_next(env: Env) -> Result[Report, Fail] waits {
+    Ok(said("\(change_steps(env)?)\n"))
+}
+
+/// Where a window runs: timed ones on the timing host, the others on the one that builds.
+fn change_host(d: control.plan.Deployment, timed: bool) -> Result[String, Fail] {
+    if !timed {
+        let (_, remote) = build_host(d, CHANGE_CLASS) ?=> |why| Unavailable(why)
+        return Ok(clone(remote.destination))
+    }
+    match flight_host(d, CHANGE_CLASS) ?=> |why| Unavailable(why) {
+        (_, Lease(remote)) => Ok(clone(remote.destination)),
+        (id, Guest) => Error(Unavailable("\(id) is a guest class")),
+    }
+}
+
+/// The board's section: what is under comparison, and how the last comparisons ended.
+fn change_section(env: Env) -> Result[board.board.SectionIn, Fail] waits {
+    let title = "Compiler changes"
+    let Some(s) = change_state(env)? else {
+        return Ok(section(
+            "changes",
+            title,
+            Some(string.from("no comparison has started yet")),
+            list.new(),
+        ))
+    }
+    let mut lines: List[board.board.Line] = [board_line("last qualified", s.base, None)]
+    if let Some(t) = s.target {
+        let doing = match s.split {
+            Some(x) => "looking for a regression after \(x.low) and by \(x.high)",
+            None => "against \(s.base)",
+        }
+        list.push(mut lines, board_line("under comparison", "\(t) \(doing)", None))
+    }
+    for i in 0u64 .. list.len(s.past) {
+        let x = view s.past[list.len(s.past) - 1u64 - i]
+        let mut at = board_line(
+            "\(string.slice(x.parent, 0, 12)) to \(string.slice(x.change, 0, 12))", "\(runners.change.ending_text(x.ending)) at \(control.publish.stamp(x.at)): \(x.note)",
+            None,
+        )
+        let page = "\(CHANGES)/\(pair_name(x.parent, x.change)).txt"
+        if result.is_ok(std.dir.stat(env.site, page)) {
+            at.link = Some(page)
+        }
+        list.push(mut lines, take at)
+    }
+    Ok(section("changes", title, None, lines))
+}
