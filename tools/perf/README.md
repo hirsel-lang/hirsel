@@ -128,7 +128,9 @@ bundle/inputs/              files the cases read
 Every plan chooses one `stdout_sink`. Use `fresh-file` for a new regular file each run,
 `reused-file` to truncate the same file, or `tmpfs` for fresh files in memory. Creation
 and truncation happen before timing. Output filters write elsewhere. Each run records the
-destination and file identity. A window with mixed destinations or unexpected file reuse is void.
+destination, filesystem type (`stdout_fs`, from `findmnt`) and file identity. Regular
+files require disk storage. A window with mixed destinations, mixed filesystems or
+unexpected file reuse is void.
 
 With `discard`, each invocation first runs separately on a copy of the same working
 directory with the same command, environment and input. Only after the complete nonempty
