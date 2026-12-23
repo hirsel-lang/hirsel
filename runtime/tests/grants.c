@@ -140,9 +140,14 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_env_get(ctx,g[1],&key,0).error);
     key = BUFFER("DEMO_PRIVATE");
     assert(hirsel_core_env_get(ctx,g[0],&key,0).error == 1);
-    key = BUFFER("ABSENT");
-    get = hirsel_core_env_get(ctx,g[0],&key,0);
-    assert(!get.error && !get.value);
+    hirsel_buffer unset[] = {BUFFER("ABSENT"),BUFFER("D"),BUFFER("DEM"),BUFFER("DEMOS"),BUFFER("OMED")};
+    for (unsigned i=0;i<sizeof unset/sizeof *unset;i++) {
+        get = hirsel_core_env_get(ctx,g[0],&unset[i],0);
+        assert(!get.error && !get.value);
+    }
+    hirsel_buffer uncovered[] = {BUFFER(""),BUFFER("DE"),BUFFER("DEMOSS"),BUFFER("DEMO,D"),BUFFER("DEMO=")};
+    for (unsigned i=0;i<sizeof uncovered/sizeof *uncovered;i++)
+        assert(hirsel_core_env_get(ctx,g[0],&uncovered[i],0).error == 1);
     assert(hirsel_core_env_len(ctx,g[0],0).value == 1);
     value = (void *)hirsel_core_env_name(ctx,g[0],0,0).value;
     assert(value && value->len == 4 && !memcmp(value->data,"DEMO",4));
@@ -332,7 +337,7 @@ int main(void) {
     hirsel_os_config config = {.root_limit=1048576,.directories=dirs,.directories_len=2,
         .grant_mask=0x82ce,.parameters=grants,.parameters_len=12,.net_rules=&rule,.net_rules_len=1,
         .secret_grants=secret,.secret_grants_len=3,
-        .env_patterns=VIEW("DEMO,ABSENT"),.compiler_ops=&__hirsel_publication_grant_v1.grant};
+        .env_patterns=VIEW("OMED,DEMOS,DEMO,D,DEM,ABSENT"),.compiler_ops=&__hirsel_publication_grant_v1.grant};
     assert(!mkdir("scope",0700) && !symlink("../outside","scope/alias"));
     byte auth[20];
     memset(auth,0x0b,sizeof auth);
@@ -361,7 +366,7 @@ int main(void) {
     config.compiler_ops = &__hirsel_publication_grant_v1.grant;
     config.env_patterns = (hirsel_view)VIEW("LD_PRELOAD");
     REFUSED();
-    config.env_patterns = (hirsel_view)VIEW("DEMO,ABSENT");
+    config.env_patterns = (hirsel_view)VIEW("OMED,DEMOS,DEMO,D,DEM,ABSENT");
     // Secrets come first in the row order, and the roots that hold them last.
     fd = open("scope/in.key",O_CREAT|O_EXCL|O_WRONLY,0600);
     assert(fd >= 0 && write(fd,sample,32) == 32 && !close(fd) && !symlink("scope","link"));
