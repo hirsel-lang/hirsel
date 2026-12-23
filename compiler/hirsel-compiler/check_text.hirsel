@@ -27,11 +27,114 @@ fn statics_fit(encoded: u64, count: u64) -> bool {
 
 /// The bytes the headers of `c` leave for entry grants.
 pub fn grant_room(c: Checked) -> u64 {
-    STATIC_ROOM - 24 * c.static_count
+    STATIC_ROOM - 24 * header_rows(c)
 }
 
-pub fn static_address(cursor: u64) -> u64 {
-    STATIC + STATIC_ROOM - 24 * ((cursor >> 32) + 1)
+/// Where the header of the literal at `cursor` is, once every body has been checked.
+pub fn static_address(c: Checked, cursor: u64) -> u64 {
+    STATIC + STATIC_ROOM - 24 * (header_row(c, cursor >> 32) + 1)
+}
+
+// A pool this small keeps its literals in first-use order.
+const ORDERED_LITERALS: u64 = 64
+
+/// The header row of each literal and how many rows they span. A larger pool places its literals
+/// by content with gaps between them, so a new literal moves the headers of only a few others.
+type LiteralRows {
+    rows: List[u32],
+    span: u64,
+}
+
+fn ordered_literals() -> LiteralRows {
+    LiteralRows(rows: ir.empty_list(), span: 0)
+}
+
+fn literal_rows(statics: Bytes, count: u64) -> LiteralRows {
+    if count <= ORDERED_LITERALS { return ordered_literals() }
+    let mut order: List[(u64, u32)] = list.with_capacity(count)
+    let mut at = 0u64
+    for i in 0u64 .. count {
+        ir.push(mut order, (literal_hash(statics, at), ir.narrow(i)))
+        at = next_static(statics, at)
+    }
+    list.sort_ordered(mut order)
+    let step = int.next_power_of_two(count) / 16
+    let span = (count + count / 8) / step * step + step
+    let mut rows: List[u32] = ir.empty_list()
+    ir.fill(mut rows, count, 0u32)
+    let mut free = 0u64
+    for (hash, i) in order {
+        let home = (hash >> 32) * span >> 32
+        let row = if home > free { home } else { free }
+        rows[int.widen(i)] = ir.narrow(row)
+        free = row + 1
+    }
+    let end = if free > span { free } else { span }
+    if 24 * end > STATIC_ROOM / 2 { return ordered_literals() }
+    LiteralRows(rows: take rows, span: end)
+}
+
+fn literal_hash(statics: Bytes, at: u64) -> u64 {
+    let mut hash: u64 = ir.word_le::[u64](statics, at)
+    if let Some((words, places)) = static_table(statics, at) {
+        let mut next = 0u64
+        for k in 0u64 .. list.len(words) {
+            let word = if next < list.len(places) && places[next] == k {
+                next += 1
+                literal_hash(statics, static_offset(words[k]))
+            } else {
+                words[k]
+            }
+            hash = mixed_literal(hash, word)
+        }
+        return hash
+    }
+    let mut k = at + 8
+    let end = next_static(statics, at)
+    while k < end {
+        hash = mixed_literal(hash, ir.word_le::[u64](statics, k))
+        k += 8
+    }
+    mixed_literal(hash, 0)
+}
+
+fn mixed_literal(hash: u64, word: u64) -> u64 {
+    let mixed = int.wrapping_mul(hash ^ word, 0x9E3779B97F4A7C15)
+    mixed ^ mixed >> 32
+}
+
+fn header_row(c: Checked, ordinal: u64) -> u64 {
+    let placed = list.len(c.literal_rows.rows)
+    if ordinal < placed {
+        int.widen(c.literal_rows.rows[ordinal])
+    } else {
+        c.literal_rows.span + ordinal - placed
+    }
+}
+
+/// How many header rows the literals of `c` span, with the gaps.
+pub fn header_rows(c: Checked) -> u64 {
+    c.literal_rows.span + c.static_count - list.len(c.literal_rows.rows)
+}
+
+/// Where the record of each header row starts in the pool, or `None` for a gap.
+pub fn row_records(c: Checked) -> List[Option[u64]] {
+    let mut out: List[Option[u64]] = ir.empty_list()
+    ir.fill(mut out, header_rows(c), None)
+    let mut at = 0u64
+    for i in 0u64 .. c.static_count {
+        out[header_row(c, i)] = Some(at)
+        at = next_static(c.statics, at)
+    }
+    take out
+}
+
+/// Which literal has its header in `row`.
+pub fn row_literal(c: Checked, row: u64) -> Option[u64] {
+    for i in 0u64 .. c.static_count {
+        if header_row(c, i) == row { return Some(i) }
+    }
+    None
 }
 
 /// The text of the raw line group from token `t`: each line after its `#|` marker, with
@@ -420,7 +523,7 @@ pkg fn lay_out_descriptors(m: source.syntax.Module, mut c: Checked, kind: u8) ->
         }
         let cursor = append_buffer(m, mut c.statics, c.static_count, m.functions[id].name, data, 0)?
         c.static_count += 1
-        ir.set_word_le(mut offsets, 8 * id, static_address(cursor) - STATIC)
+        ir.set_word_le(mut offsets, 8 * id, static_address(c, cursor) - STATIC)
     }
     // Only a test image reads a slot without an offset, so other tables end at the last one filled.
     let mut end = list.len(offsets)
