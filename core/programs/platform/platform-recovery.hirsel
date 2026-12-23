@@ -446,19 +446,21 @@ fn absence_is_final(opened: bool, read: runner.PlaceRead, old_claim: Option[stor
     }
 }
 
-fn opens_cutover(h: Host, name: String, ready: runner.PlaceReady) -> bool waits {
+fn opens_cutover(h: Host, name: String, ready: runner.PlaceReady) -> Result[bool, Refused] waits {
     let Some(read) = read_place(ready.read) else {
-        return false
+        return Ok(false)
     }
-    match store.get(result.unwrap(store.reader(h.db)), store.snapshot(h.db), h.t.deploys, name) {
-        Ok(
-            Some(DeployRow(outcome: Pending(p), binding: binding, ..)),
-        ) => hash_is(p.digest32, read.prepared)
-            && read.store_hi == ready.store_hi
-            && read.store_lo == ready.store_lo
-            && matches_binding(binding, read)
-            && permission_open(binding, ready),
-        _ => false,
+    match class_deploy_row(h, name)? {
+        Some(
+            DeployRow(outcome: Pending(p), binding: binding, ..),
+        ) => Ok(
+            hash_is(p.digest32, read.prepared)
+                && read.store_hi == ready.store_hi
+                && read.store_lo == ready.store_lo
+                && matches_binding(binding, read)
+                && permission_open(binding, ready),
+        ),
+        _ => Ok(false),
     }
 }
 
@@ -755,44 +757,41 @@ fn verified_recovery_open(
     g: GroupRow,
     name: String,
     ready: runner.PlaceReady,
-) -> bool waits {
-    let Ok(
-        found,
-    ) = store.get(result.unwrap(store.reader(h.db)), store.snapshot(h.db), h.t.deploys, name) else {
-        return false
-    }
-    let Some(deploy) = found else {
-        return option.is_none(g.recovery)
+) -> Result[bool, Refused] waits {
+    let Some(deploy) = class_deploy_row(h, name)? else {
+        return Ok(option.is_none(g.recovery))
     }
     let probing = match deploy.outcome {
         Undecided(..) => true,
         _ => false,
     }
     if !probing && option.is_none(g.recovery) {
-        return true
+        return Ok(true)
     }
     let Some(run) = vol_read(h, name).run else {
-        return false
+        return Ok(false)
     }
     let Some(read) = read_place(ready.read) else {
-        return false
+        return Ok(false)
     }
     if g.store_id != Some((read.store_hi, read.store_lo))
         || read.store_hi != ready.store_hi
         || read.store_lo != ready.store_lo
         || ready.version != run.selected.activation {
-        return false
+        return Ok(false)
     }
-    (
-        run.selected.assembly == deploy.assembly
-            && run.selected.generation == launch_generation(deploy.assets)
-            && matches_binding(deploy.binding, read)
-    )
-        || (
-            run.selected.assembly == deploy.old_assembly
-                && run.selected.generation == launch_generation(deploy.old_assets)
-                && matches_binding(deploy.old_binding, read)
+    Ok(
+        (
+            run.selected.assembly == deploy.assembly
+                && run.selected.generation == launch_generation(deploy.assets)
+                && matches_binding(deploy.binding, read)
         )
+            || (
+                run.selected.assembly == deploy.old_assembly
+                    && run.selected.generation == launch_generation(deploy.old_assets)
+                    && matches_binding(deploy.old_binding, read)
+            ),
+    )
 }
 
 fn placed(
@@ -802,8 +801,13 @@ fn placed(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    let Some(g) = current(h, c) else {
-        return
+    let g = match current(h, c) {
+        Ok(Some(g)) => g,
+        Ok(None) => return,
+        Error(why) => {
+            hold_event(mut h, c.group.name, Placed(clone(c), clone(reply)), why)
+            return
+        },
     }
     if let Prepare(_) = c.role {
         if let Some(take p) = prep_of(h, c.group.name) {
@@ -900,17 +904,31 @@ fn placed(
                 && cut.release == ready.release,
             None => false,
         }
-        let Ok(true) = open_child_runnable(h, g) else {
-            list.push(mut out, SuspendServing(clone(c)))
-            return
+        match open_child_runnable(h, g) {
+            Ok(true) => (),
+            Error(Store(take why)) => {
+                hold_event(mut h, name, Placed(clone(c), clone(reply)), Store(take why))
+                return
+            },
+            _ => {
+                list.push(mut out, SuspendServing(clone(c)))
+                return
+            },
         }
         if !is_current {
             if !is_candidate {
                 return
             }
-            if !opens_cutover(h, name, ready) {
-                list.push(mut out, Kill(clone(c)))
-                return
+            match opens_cutover(h, name, ready) {
+                Ok(true) => (),
+                Ok(false) => {
+                    list.push(mut out, Kill(clone(c)))
+                    return
+                },
+                Error(why) => {
+                    hold_event(mut h, name, Placed(clone(c), clone(reply)), why)
+                    return
+                },
             }
         }
         let actual = (ready.store_hi, ready.store_lo)
@@ -930,17 +948,24 @@ fn placed(
                 return
             }
         }
-        if is_current
-            && (
-                !verified_recovery_open(h, g, name, ready)
-                    || !permission_open(g.open_binding, ready)
-            ) {
+        let verified = match verified_recovery_open(h, g, name, ready) {
+            Ok(held) => held,
+            Error(why) => {
+                hold_event(mut h, name, Placed(clone(c), clone(reply)), why)
+                return
+            },
+        }
+        if is_current && (!verified || !permission_open(g.open_binding, ready)) {
             unsuccessful(mut h, name, "recovery Store evidence mismatch", false, now, mut out)
             list.push(mut out, Kill(clone(c)))
             return
         }
         let accepting_restore = match check_restored_launch(h, g, ready, is_current) {
             Ok(first) => first,
+            Error(Store(take why)) => {
+                hold_event(mut h, name, Placed(clone(c), clone(reply)), Store(take why))
+                return
+            },
             Error(_) => {
                 if is_current {
                     unsuccessful(mut h, name, "restored release mismatch", false, now, mut out)
@@ -1311,7 +1336,7 @@ fn reconcile(
     }
     resume_cuts(mut h, held, None, mut out)
     interrupt_unstarted_upgrades(mut h)
-    start_dirty(mut h, now, mut out)
+    start_dirty(mut h, start_dirty_group, now, mut out)
     roll_live_class(mut h, None, mut out)
     scheduler_reconcile(mut h, mut out)
     for g in readable {
@@ -1353,13 +1378,21 @@ fn group_rows(h: Host, name: String) -> Result[GroupRows, Refused] waits {
 // Reads the records of each group again, and returns those it could read.
 fn recover_unread(
     mut h: Host,
+    rows_of: fn(Host, String) -> Result[GroupRows, Refused] waits,
+    recover: fn(
+        mut Host,
+        List[launcher.ChildState],
+        List[launcher.CutoverKey],
+        Now,
+        mut List[launcher.Request],
+    ) -> () waits,
     groups: List[UnreadGroup],
     now: Now,
     mut out: List[launcher.Request],
 ) -> List[UnreadGroup] waits {
     let mut read: List[UnreadGroup] = list.new()
     for g in groups {
-        match group_rows(h, g.name) {
+        match rows_of(h, g.name) {
             Ok(rows) => if let Some(row) = view rows.group {
                 if list.len(g.children) == 0u64 && listener_waits(h, g.name, row) {
                     hold_group(mut h, clone(g), Missing("every listener"))
@@ -1375,7 +1408,7 @@ fn recover_unread(
                 continue
             },
         }
-        recover_children(mut h, g.children, g.held, now, mut out)
+        recover(mut h, g.children, g.held, now, mut out)
         if h.failed {
             return list.new()
         }
@@ -1394,21 +1427,35 @@ fn recover_unread(
 
 fn start_unread(mut h: Host, g: UnreadGroup, now: Now, mut out: List[launcher.Request]) waits {
     match wake_row(h, g.name) {
-        Some(WakeRow(wake: Dirty(_), ..)) => start_dirty_group(mut h, g.name, now, mut out),
-        _ => if g.wanted {
+        Ok(Some(WakeRow(wake: Dirty(_), ..))) => start_dirty_group(mut h, g.name, now, mut out),
+        Ok(_) => if g.wanted {
             let _ = wake_cause(mut h, g.name, Arrival, now, mut out)
         },
+        Error(why) => hold_start(mut h, g.name, why),
     }
 }
 
-fn start_dirty(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
+// Tries again to start a group whose records could not be read when it was to start.
+fn hold_start(mut h: Host, name: String, why: Refused) {
+    if retryable_store_error(why) {
+        hold_group(mut h, unread_group(name), why)
+        want_unread(mut h, name)
+    }
+}
+
+fn start_dirty(
+    mut h: Host,
+    start: fn(mut Host, String, Now, mut List[launcher.Request]) -> () waits,
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
     let (names, left) = dirty_names(h)
     if left {
         h.store_retries.dirty = true
         arm_store_retries(mut h)
     }
     for name in names {
-        start_dirty_group(mut h, name, now, mut out)
+        start(mut h, name, now, mut out)
     }
 }
 
@@ -1439,14 +1486,14 @@ fn start_dirty_group(mut h: Host, name: String, now: Now, mut out: List[launcher
     }
 }
 
-// Takes up each child the launcher still holds, or stops the ones no record wants.
-fn recover_children(
+// Reads the records these children need, and holds each group it cannot read yet. None when the
+// catalog failed.
+fn read_child_rows(
     mut h: Host,
+    rows_of: fn(Host, String) -> Result[GroupRows, Refused] waits,
     children: List[launcher.ChildState],
     held: List[launcher.CutoverKey],
-    now: Now,
-    mut out: List[launcher.Request],
-) waits {
+) -> Option[Map[String, GroupRows]] waits {
     let mut read: Map[String, GroupRows] = map.new()
     for s in children {
         let name = view s.child.group.name
@@ -1456,12 +1503,12 @@ fn recover_children(
         if let Reader(_) = s.child.role {
             continue
         }
-        match group_rows(h, name) {
+        match rows_of(h, name) {
             Ok(take rows) => map.insert(mut read, string.from(name), take rows),
             Error(why) => {
                 if let Store(Poisoned(_)) = why {
                     fail_catalog(mut h)
-                    return
+                    return None
                 }
                 if retryable_store_error(why) {
                     let mut group = unread_group(name)
@@ -1482,6 +1529,20 @@ fn recover_children(
                 }
             },
         }
+    }
+    Some(take read)
+}
+
+// Takes up each child the launcher still holds, or stops the ones no record wants.
+fn recover_children(
+    mut h: Host,
+    children: List[launcher.ChildState],
+    held: List[launcher.CutoverKey],
+    now: Now,
+    mut out: List[launcher.Request],
+) waits {
+    let Some(read) = read_child_rows(mut h, group_rows, children, held) else {
+        return
     }
     let mut answers: List[(launcher.Child, runner.HostReply)] = list.new()
     let mut ends: List[(launcher.Child, launcher.End, bool)] = list.new()
@@ -1695,9 +1756,15 @@ fn recover_children(
         }
     }
     for (c, reply) in answers {
+        if hold_unread_event(mut h, c.group.name, Placed(clone(c), clone(reply))) {
+            continue
+        }
         placed(mut h, c, reply, now, mut out)
     }
     for (c, e, authoritative) in ends {
+        if hold_unread_event(mut h, c.group.name, Ended(clone(c), clone(e))) {
+            continue
+        }
         let unclean = authoritative && option.is_none(clean_report(e))
         let name = string.from(c.group.name)
         let gen = match c.role {

@@ -77,7 +77,7 @@ fn local_pack_capacity_refusal_never_charges_backoff(
             return Error("PackCapacity round \(round): incremented crash count")
         }
         match wake_row(h, "g1") {
-            Some(WakeRow(wake: Clean(None), ..)) => (),
+            Ok(Some(WakeRow(wake: Clean(None), ..))) => (),
             _ => return Error("PackCapacity round \(round): did not restore Clean(None)"),
         }
     }
@@ -117,5 +117,247 @@ fn local_pack_capacity_refusal_never_charges_backoff(
         return Error("Spawn refusal did not arm 1s backoff timer")
     }
     let _ = store.close(close(take h))
+    Ok(())
+}
+
+fn local_unread_host(c: Clock, rnd: Random, name: String) -> Host waits {
+    let db = result
+        .unwrap(store.memory(
+        c,
+        rnd,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    local_reopened(take db, rnd, name, true)
+}
+
+fn local_reopened(take db: store.Db, rnd: Random, name: String, fresh: bool) -> Host waits {
+    let (
+        take opened,
+        _,
+    ) = must(
+        open(take db, rnd, settings_bytes(Some(8192u64), Some(60000u64))),
+        "open the local host",
+    )
+    let mut h = take opened
+    if fresh {
+        let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+        let _ = local_event(mut h, Inventory(list.new(), list.new(), list.new()), now)
+        let _ = must(
+            local_add_group_with(mut h, local_test_spec(name), None, (), local_test_noop),
+            "add the group",
+        )
+    }
+    take h
+}
+
+fn local_starts(asked: List[launcher.Request]) -> u64 {
+    let mut n = 0u64
+    for q in asked {
+        if let Start(_) = q {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn local_binds(asked: List[launcher.Request], name: String) -> u64 {
+    let mut n = 0u64
+    for q in asked {
+        if let Bind(g, _, _) = q {
+            if g.name == name {
+                n += 1u64
+            }
+        }
+    }
+    n
+}
+
+fn local_note(mut asked: List[launcher.Request], more: List[launcher.Request]) {
+    for q in more {
+        list.push(mut asked, clone(q))
+    }
+}
+
+fn local_unread(
+    mut h: Host,
+    other: Host,
+    table: UnreadTable,
+    take e: launcher.Event,
+    now: Now,
+) -> List[launcher.Request] waits {
+    let kept = store.copy_env(h.t)
+    set_table(mut h, other.t, table)
+    let asked = local_event(mut h, take e, now)
+    set_table(mut h, kept, table)
+    take asked
+}
+
+fn local_retry(mut h: Host, label: String) -> List[launcher.Request] waits {
+    let Some(at) = local_timers(h).mono_ns else {
+        fail("\(label): no retry is scheduled")
+    }
+    let now = Now(wall_ms: T0, mono_ns: at)
+    h.observed_mono_ns = at
+    let mut out: List[launcher.Request] = list.new()
+    local_retry_store_ops(mut h, now, mut out)
+    local_turned(mut h, take out)
+}
+
+fn local_unread_child_case(
+    c: Clock,
+    rnd: Random,
+    table: UnreadTable,
+    end: OldEnd,
+    clean: bool,
+    label: String,
+) waits {
+    let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+    let mut before = local_unread_host(c, rnd, "g")
+    let child = result.unwrap(local_test_child(must(local_wake(mut before, "g", now), "wake g")))
+    let gen = child_gen(child)
+    let mut h = local_reopened(close(take before), rnd, "g", false)
+    let other = local_unread_host(c, rnd, "g")
+    let exit = launcher.End(
+        status: if clean {
+            Code(0i32)
+        } else {
+            Code(1i32)
+        },
+        report: if clean {
+            Some(None)
+        } else {
+            None
+        },
+        readable: false,
+        oom_kills: None,
+        ordered_stop: false,
+    )
+    let selection = launcher.Selection(
+        generation: launch_generation(None),
+        activation: 0u64,
+        assembly: list.new(),
+    )
+    let live = launcher.ChildState(
+        child: clone(child),
+        phase: match end {
+            BeforeRestart => Exited(clone(exit)),
+            _ => Started,
+        },
+        selection: Some(take selection),
+        answer: None,
+        store_accepted: true,
+    )
+    let superseded = child_of("g", child.group.incarnation, gen + 7u64)
+    let removed = child_of("gone", child.group.incarnation, 1u64)
+    let children: List[
+        launcher.ChildState,
+    ] = [take live, started_child(superseded), started_child(removed)]
+    let mut asked = local_unread(
+        mut h,
+        other,
+        table,
+        Inventory(take children, list.new(), list.new()),
+        now,
+    )
+    if let WhileWaiting = end {
+        local_note(mut asked, local_event(mut h, Ended(clone(child), clone(exit)), now))
+    }
+    if let Ok(started) = local_wake(mut h, "g", now) {
+        local_note(mut asked, started)
+    }
+    expect(
+        orders(asked, child) == 0u64
+            && local_starts(asked)
+                == 0u64, "\(label): Platform acted on a process whose records it could not read",
+    )
+    local_note(mut asked, local_retry(mut h, label))
+    expect(
+        orders(asked, superseded) == 1u64
+            && orders(asked, removed)
+                == 1u64, "\(label): a superseded or removed process was not stopped once",
+    )
+    if let NotEnded = end {
+        expect(
+            orders(asked, child) == 0u64
+                && run_gen(h, "g") == Some(gen)
+                && local_starts(asked) == 0u64, "\(label): the healthy process was not taken up",
+        )
+    } else {
+        expect(orders(asked, child) == 1u64, "\(label): the exit was not taken once")
+        // The wake asked for while the group waited starts it again after a clean exit.
+        expect(local_starts(asked) == 1u64, "\(label): the group was not started once")
+    }
+    let _ = store.close(close(take h))
+    let _ = store.close(close(take other))
+}
+
+fn local_unread_start_case(c: Clock, rnd: Random, table: UnreadTable, label: String) waits {
+    let now = Now(wall_ms: T0, mono_ns: SECOND_NS)
+    let mut before = local_unread_host(c, rnd, "g")
+    let first = result.unwrap(local_test_child(must(local_wake(mut before, "g", now), "wake g")))
+    let mut h = local_reopened(close(take before), rnd, "g", false)
+    let other = local_unread_host(c, rnd, "g")
+    let mut asked = local_unread(
+        mut h,
+        other,
+        table,
+        Inventory(list.new(), list.new(), list.new()),
+        now,
+    )
+    expect(local_starts(asked) == 0u64, "\(label): a group was started before it could be read")
+    local_note(mut asked, local_retry(mut h, label))
+    expect(local_binds(asked, "g") == 1u64, "\(label): the listener was not asked for once")
+    expect(local_starts(asked) == 1u64, "\(label): the group was not started once")
+    let bound: launcher.Event = Bound(clone(first.group), "127.0.0.1:4100", "")
+    let _ = local_unread(mut h, other, UnreadGroups, take bound, now)
+    let _ = local_retry(mut h, label)
+    expect(
+        match map.get(h.listeners, "g") {
+            Some((_, address, _)) => address == "127.0.0.1:4100",
+            None => false,
+        }, "\(label): the listener's address was lost",
+    )
+    let _ = store.close(close(take h))
+    let _ = store.close(close(take other))
+}
+
+/// On the local path too, records that cannot be read only delay what Platform does with a
+/// group: its processes, its exits, its start and its listener.
+@test
+fn unread_records_only_delay_a_local_reconnect(c: Clock, rnd: Random) -> Result[(), ()] waits {
+    let tables: List[(UnreadTable, String)] = [(UnreadGroups, "groups"), (UnreadWakes, "wakes")]
+    for (table, name) in tables {
+        local_unread_child_case(c, rnd, table, NotEnded, true, "unread \(name), alive")
+        local_unread_child_case(
+            c,
+            rnd,
+            table,
+            BeforeRestart,
+            true, "unread \(name), stopped before",
+        )
+        local_unread_child_case(
+            c,
+            rnd,
+            table,
+            BeforeRestart,
+            false, "unread \(name), crashed before",
+        )
+        local_unread_child_case(
+            c,
+            rnd,
+            table,
+            WhileWaiting,
+            true, "unread \(name), stopped meanwhile",
+        )
+        local_unread_child_case(
+            c,
+            rnd,
+            table,
+            WhileWaiting,
+            false, "unread \(name), crashed meanwhile",
+        )
+    }
+    local_unread_start_case(c, rnd, UnreadGroups, "unread groups, nothing running")
+    local_unread_start_case(c, rnd, UnreadDirty, "unread dirty list, nothing running")
     Ok(())
 }

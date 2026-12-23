@@ -74,6 +74,10 @@ fn unread_group(name: String) -> UnreadGroup {
 }
 
 fn hold_event(mut h: Host, name: String, take e: launcher.Event, why: Refused) {
+    if !retryable_store_error(why) {
+        fail_catalog(mut h)
+        return
+    }
     hold_group(mut h, unread_group(name), why)
     let _ = hold_unread_event(mut h, name, e)
 }
@@ -507,6 +511,22 @@ fn retry_pending_vol_ops(mut h: Host, now: Now, mut out: List[launcher.Request])
     }
 }
 
+fn retry_store_deletes(mut h: Host, take names: List[String]) -> bool waits {
+    let mut progressed = false
+    for name in names {
+        reconsider(mut h, name)
+        match store_deleted(mut h, string.from(name)) {
+            Ok(()) => {
+                progressed = true
+            },
+            Error(err) => if retryable_store_error(err) {
+                list.push(mut h.store_retries.store_deletes, string.from(name))
+            },
+        }
+    }
+    progressed
+}
+
 fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
     let Some(at) = h.store_retries.retry_at else {
         return
@@ -525,16 +545,8 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
     h.store_retries.retry_at = None
     h.store_retries.count = 0u64
     let mut progressed = false
-    for name in deletes {
-        reconsider(mut h, name)
-        match store_deleted(mut h, string.from(name)) {
-            Ok(()) => {
-                progressed = true
-            },
-            Error(err) => if retryable_store_error(err) {
-                list.push(mut h.store_retries.store_deletes, string.from(name))
-            },
-        }
+    if retry_store_deletes(mut h, take deletes) {
+        progressed = true
     }
     for item in erases {
         match seat_erase_done(mut h, item.place, item.generation, clone(item.raw)) {
@@ -593,7 +605,7 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
         h.store_retries.binds = false
         sync_edge_routes(mut h, true, mut out)
     }
-    let read = recover_unread(mut h, groups, now, mut out)
+    let read = recover_unread(mut h, group_rows, recover_children, groups, now, mut out)
     if h.failed {
         return
     }
@@ -620,7 +632,7 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
             if resume_waits(h, name) {
                 start_after_resume(mut h, name)
             } else if launch_idle(vol_read(h, name)) {
-                if let Some(WakeRow(wake: Clean(_), ..)) = wake_row(h, name) {
+                if let Ok(Some(WakeRow(wake: Clean(_), ..))) = wake_row(h, name) {
                     let _ = wake_cause(mut h, name, Arrival, now, mut out)
                 } else {
                     launch_or_retry(mut h, name, true, now.mono_ns, mut out)
@@ -640,10 +652,14 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
         start_unread(mut h, g, now, mut out)
     }
     if dirty {
-        start_dirty(mut h, now, mut out)
+        start_dirty(mut h, start_dirty_group, now, mut out)
         progressed = progressed || !h.store_retries.dirty
     }
     end_cut_waits(mut h)
+    rearm_store_retries(mut h, progressed, prior_count, now)
+}
+
+fn rearm_store_retries(mut h: Host, progressed: bool, prior_count: u64, now: Now) {
     let remaining = list.len(h.store_retries.store_deletes) > 0u64
         || list.len(h.store_retries.seat_erases) > 0u64
         || list.len(h.store_retries.undecided_resumes) > 0u64
@@ -1154,8 +1170,13 @@ fn cutover_result(
     now: Now,
     mut out: List[launcher.Request],
 ) waits {
-    let Some(g) = current(h, c) else {
-        return
+    let g = match current(h, c) {
+        Ok(Some(g)) => g,
+        Ok(None) => return,
+        Error(why) => {
+            hold_event(mut h, c.group.name, CutoverResult(clone(c), attempt, clone(reply)), why)
+            return
+        },
     }
     let (gen, control) = match c.role {
         Serving(n) => (n, false),
