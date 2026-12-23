@@ -775,7 +775,8 @@ to read the JSON envelope on stdout as usual.
   `miss`. A `test_binary` miss also has `reason`: the first input that changed since
   this selection was last built (`compiler`, `target`, `grants`, `options` or
   `sources`), `first_run` when it never was, `evicted` when nothing changed but the
-  binary is gone, `uncacheable` when the build may not be reused, or `unavailable` when
+  binary is gone, `pass_keys` when a binary is kept but this run must build once to
+  record passes, `uncacheable` when the build may not be reused, or `unavailable` when
   the cache cannot be opened. A `selected_check` miss has the reason `refused`: the
   smaller check was refused, so the full check ran. Records name kinds of input only,
   never a path, value or source text.
