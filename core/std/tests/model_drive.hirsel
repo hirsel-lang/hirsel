@@ -509,3 +509,190 @@ fn limits_and_stutter(tasks: Tasks) waits {
         fail("silent suffix")
     }
 }
+
+/// Reports every callback as it starts and again as it returns, outside the state and the snapshot
+/// key. Mode 1 never returns from a legal application. Mode 2 breaks its first restore and never
+/// returns from its second.
+type Observed: send {
+    value: u64,
+    restores: u64,
+    mode: u64,
+    events: Sender[(u64, bool)]
+}
+
+fn observe_call(c: Observed, callback: u64, returned: bool) {
+    result.unwrap(channel.try_send(c.events, (callback, returned)))
+}
+
+fn observed_drive(
+    tasks: Tasks,
+    mode: u64,
+    snapshots: bool,
+) -> (std.model.DriveOutcome[bool, bool], List[std.model.DriveCalls]) waits {
+    let (take tx, take rx): (Sender[(u64, bool)], Receiver[(u64, bool)]) = channel.new(64)
+    let c = Observed(value: 0, restores: 0, mode, events: take tx)
+    let d: std.model.DriveSut[
+        Observed,
+        u64,
+        Action,
+        bool,
+        bool,
+    ] = std.model.DriveSut(
+        tasks,
+        reset: fn(mut c: Observed, start: u64) {
+            observe_call(c, 0, false)
+            c.value = start
+            observe_call(c, 0, true)
+        },
+        project: fn(c: Observed) -> u64 {
+            c.value
+        },
+        inputs: fn(_s: u64, mut out: List[bool]) {
+            list.push(mut out, false)
+        },
+        input_of: fn(_a: Action) -> bool {
+            true
+        },
+        observe: fn(_s: u64, a: Action, _n: u64) -> Option[bool] {
+            Some(a == Win)
+        },
+        apply: fn(mut c: Observed, play: bool) -> std.model.StepResult[bool] {
+            observe_call(c, 1, false)
+            if play {
+                if c.mode == 1 {
+                    loop {}
+                }
+                c.value = 2
+            }
+            observe_call(c, 1, true)
+            if play {
+                Applied(false)
+            } else {
+                Refused
+            }
+        },
+    )
+    let outcome = if snapshots {
+        let snap: std.model.DriveSnapshot[
+            Observed,
+            u64,
+        ] = std.model.DriveSnapshot(
+            save: fn(c: Observed) -> u64 {
+                observe_call(c, 2, false)
+                observe_call(c, 2, true)
+                c.value
+            },
+            restore: fn(mut c: Observed, saved: u64) {
+                observe_call(c, 3, false)
+                c.restores += 1
+                if c.mode == 2 && c.restores == 2 {
+                    loop {}
+                }
+                c.value = if c.mode == 2 {
+                    saved + 1
+                } else {
+                    saved
+                }
+                observe_call(c, 3, true)
+            },
+        )
+        std.model.drive_snapshot(game(), d, snap, bounds(), take c)
+    } else {
+        std.model.drive_reset(game(), d, bounds(), take c)
+    }
+    let mut seen: List[std.model.DriveCalls] = []
+    for _ in 0u64 .. 4 {
+        list.push(mut seen, calls(0, 0))
+    }
+    while let Ok((callback, returned)) = channel.try_receive(rx) {
+        if returned {
+            seen[callback].successes += 1
+        } else {
+            seen[callback].attempts += 1
+        }
+    }
+    (take outcome, take seen)
+}
+
+fn calls(attempts: u64, successes: u64) -> std.model.DriveCalls {
+    std.model.DriveCalls(attempts, successes)
+}
+
+fn both(a: std.model.DriveCalls, b: std.model.DriveCalls) -> std.model.DriveCalls {
+    calls(a.attempts + b.attempts, a.successes + b.successes)
+}
+
+@test
+fn callback_work(tasks: Tasks) waits {
+    // The root allows true and is probed with false. Either order leaves one successor, probed with
+    // false only.
+    let closed_by_reset = std.model.DriveWork(
+        root_resets: calls(1, 1),
+        history_resets: calls(3, 3),
+        history_applications: calls(1, 1),
+        fresh_applications: calls(3, 3),
+        node_saves: calls(0, 0),
+        check_saves: calls(0, 0),
+        restores: calls(0, 0),
+    )
+    // A restore before each of the three inputs, and one after the input that changed the key.
+    let closed_by_snapshot = std.model.DriveWork(
+        root_resets: calls(1, 1),
+        history_resets: calls(0, 0),
+        history_applications: calls(0, 0),
+        fresh_applications: calls(3, 3),
+        node_saves: calls(4, 4),
+        check_saves: calls(4, 4),
+        restores: calls(4, 4),
+    )
+    // The input the model allows is tried before the probe, and it never returns.
+    let application_cut_off = std.model.DriveWork(
+        root_resets: calls(1, 1),
+        history_resets: calls(1, 1),
+        history_applications: calls(0, 0),
+        fresh_applications: calls(1, 0),
+        node_saves: calls(0, 0),
+        check_saves: calls(0, 0),
+        restores: calls(0, 0),
+    )
+    // The first restore gives another state, so its key is not compared. Confirming it reaches the
+    // root as destination and as source, each with a reset and a checking reset, and saves it once.
+    let confirmation_cut_off = std.model.DriveWork(
+        root_resets: calls(1, 1),
+        history_resets: calls(4, 4),
+        history_applications: calls(0, 0),
+        fresh_applications: calls(0, 0),
+        node_saves: calls(2, 2),
+        check_saves: calls(0, 0),
+        restores: calls(2, 1),
+    )
+    for (
+        mode,
+        snapshots,
+        cut,
+        expected,
+    ) in [
+        (0u64, false, "", take closed_by_reset),
+        (0u64, true, "", take closed_by_snapshot),
+        (1u64, false, "apply", take application_cut_off),
+        (2u64, true, "restore", take confirmation_cut_off),
+    ] {
+        let (take outcome, take seen) = observed_drive(tasks, mode, snapshots)
+        let stats = match take outcome {
+            Verified(take stats) if cut == "" => take stats,
+            Bounded(take stats, Resource(name, "OutOfTime"), _) if name == cut => take stats,
+            _ => fail("unexpected outcome in mode \(mode)"),
+        }
+        let w = view stats.work
+        let totals: List[
+            std.model.DriveCalls,
+        ] = [
+            both(w.root_resets, w.history_resets),
+            both(w.history_applications, w.fresh_applications),
+            both(w.node_saves, w.check_saves),
+            clone(w.restores),
+        ]
+        assert(totals == seen)
+        assert(stats.work == expected)
+    }
+}

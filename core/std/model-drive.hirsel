@@ -25,12 +25,34 @@ pub type DriveSnapshot[C: send, K: DriveValue] {
     restore: fn(mut C, K)
 }
 
+/// Calls of one callback for one purpose. An attempt is a call that started. A success is one that
+/// returned within its bounds, so an input the implementation refused counts as a success.
+pub type DriveCalls: key {
+    attempts: u64,
+    successes: u64
+}
+
+/// The work a drive did through its callbacks. Repeating a recorded path is history, including
+/// everything reset or applied by drive_replay or to confirm a broken restore. A node save follows a
+/// reset or an application, and a check save follows a restore. project runs once after each
+/// successful reset, application and restore, and is not counted.
+pub type DriveWork: key {
+    root_resets: DriveCalls,
+    history_resets: DriveCalls,
+    history_applications: DriveCalls,
+    fresh_applications: DriveCalls,
+    node_saves: DriveCalls,
+    check_saves: DriveCalls,
+    restores: DriveCalls
+}
+
 pub type DriveStats {
     states: u64,
     realizations: u64,
     transitions: u64,
     refusals: u64,
-    witnessed: List[(String, u64)]
+    witnessed: List[(String, u64)],
+    work: DriveWork
 }
 
 pub type DriveLimit: key =
@@ -127,6 +149,7 @@ fn invoke[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, X: DriveValue
     d: DriveSut[C, S, A, I, O],
     b: Bounds,
     mut current: Option[C],
+    mut calls: DriveCalls,
     name: String,
     run: fn(mut C, X) -> R waits,
     input: X,
@@ -144,6 +167,7 @@ fn invoke[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, X: DriveValue
     ) else {
         return Error(CutOff(Resource(string.from(name), "Capacity")))
     }
+    calls.attempts += 1
     let (take c, take actual) = match task.join(take h) {
         Ok(Ok(take pair)) => take pair,
         Ok(Error(_)) => return Error(CutOff(Resource(string.from(name), "OutOfTime"))),
@@ -152,6 +176,7 @@ fn invoke[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, X: DriveValue
                 Cancelled(causes),
             ) => return Error(drive_error(handler_error(name, task.causes_text(causes)))),
     }
+    calls.successes += 1
     let s = bounded(
         b,
         "project",
@@ -345,6 +370,7 @@ fn save_drive[C: send, K: DriveValue](
     snap: Option[DriveSnapshot[C, K]],
     b: Bounds,
     current: Option[C],
+    mut calls: DriveCalls,
 ) -> Result[Option[K], DriveStop] {
     let Some(s) = snap else {
         return Ok(None)
@@ -352,6 +378,7 @@ fn save_drive[C: send, K: DriveValue](
     let Some(c) = current else {
         fail("model: missing implementation")
     }
+    calls.attempts += 1
     let saved = bounded(
         b,
         "save",
@@ -360,6 +387,7 @@ fn save_drive[C: send, K: DriveValue](
         },
     )
         ?=> |e| drive_error(take e)
+    calls.successes += 1
     Ok(Some(take saved))
 }
 
@@ -368,27 +396,43 @@ fn verify_restore[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: Dr
     snap: DriveSnapshot[C, K],
     b: Bounds,
     mut current: Option[C],
+    mut work: DriveWork,
     key: K,
     state: S,
 ) -> Result[bool, DriveStop] waits {
-    let (_, take projection) = invoke(d, b, mut current, "restore", snap.restore, key)?
-    Ok(projection == state && save_drive(Some(snap), b, current)? == Some(clone(key)))
+    let (
+        _,
+        take projection,
+    ) = invoke(d, b, mut current, mut work.restores, "restore", snap.restore, key)?
+    Ok(
+        projection == state
+            && save_drive(Some(snap), b, current, mut work.check_saves)? == Some(clone(key)),
+    )
 }
 
 fn rerun[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue](
     d: DriveSut[C, S, A, I, O],
     b: Bounds,
     mut current: Option[C],
+    mut work: DriveWork,
     initial: S,
     history: List[Sample[S, I, O]],
 ) -> Result[Option[u64], DriveStop] waits {
-    let (_, take s) = invoke(d, b, mut current, "reset", d.reset, initial)?
+    let (_, take s) = invoke(d, b, mut current, mut work.history_resets, "reset", d.reset, initial)?
     if s != initial {
         return Ok(Some(0))
     }
     for i in 0 .. list.len(history) {
         let entry = view history[i]
-        let actual = invoke(d, b, mut current, "apply", d.apply, entry.input)?
+        let actual = invoke(
+            d,
+            b,
+            mut current,
+            mut work.history_applications,
+            "apply",
+            d.apply,
+            entry.input,
+        )?
         if actual != entry.actual {
             return Ok(Some(i + 1))
         }
@@ -455,15 +499,46 @@ fn walk_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveV
         }
         last = Path(initial: i, choices: list.new())
         path = input_path(last)
-        let (_, take state) = invoke(d, b.model, mut current, "reset", d.reset, m.init[i])?
+        let (_, take state) = if replaying {
+            invoke(
+                d,
+                b.model,
+                mut current,
+                mut stats.work.history_resets,
+                "reset",
+                d.reset,
+                m.init[i],
+            )?
+        } else {
+            invoke(
+                d,
+                b.model,
+                mut current,
+                mut stats.work.root_resets,
+                "reset",
+                d.reset,
+                m.init[i],
+            )?
+        }
         if state != m.init[i] {
-            let (_, take again) = invoke(d, b.model, mut current, "reset", d.reset, m.init[i])?
+            let (
+                _,
+                take again,
+            ) = invoke(
+                d,
+                b.model,
+                mut current,
+                mut stats.work.history_resets,
+                "reset",
+                d.reset,
+                m.init[i],
+            )?
             if again != state {
                 return Ok(Broke(Flaky(0)))
             }
             return Ok(Broke(ResetDrift))
         }
-        let saved = save_drive(snap, b.model, current)?
+        let saved = save_drive(snap, b.model, current, mut stats.work.node_saves)?
         enqueue(
             b,
             mut queue,
@@ -480,7 +555,9 @@ fn walk_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveV
         let initial = view m.init[path.initial]
         if let Some(p) = replay_path {
             if depth == list.len(p.choices) {
-                if let Some(step) = rerun(d, b.model, mut current, initial, node.history)? {
+                if let Some(
+                    step,
+                ) = rerun(d, b.model, mut current, mut stats.work, initial, node.history)? {
                     list.truncate(mut path.choices, step)
                     return Ok(Broke(Flaky(step)))
                 }
@@ -513,7 +590,15 @@ fn walk_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveV
                 }
                 let failed: Option[
                     DriveFault[I, O],
-                ] = match verify_restore(d, s, b.model, mut current, key, node.state) {
+                ] = match verify_restore(
+                    d,
+                    s,
+                    b.model,
+                    mut current,
+                    mut stats.work,
+                    key,
+                    node.state,
+                ) {
                     Ok(true) => None,
                     Ok(false) => Some(RestoreBroken),
                     Error(Broken(take e)) => Some(DriveHandler(clone(e.name), clone(e.cause))),
@@ -525,32 +610,66 @@ fn walk_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveV
                     return Ok(Broke(take reason))
                 }
             } else if !replaying {
-                if let Some(step) = rerun(d, b.model, mut current, initial, node.history)? {
+                if let Some(
+                    step,
+                ) = rerun(d, b.model, mut current, mut stats.work, initial, node.history)? {
                     list.truncate(mut path.choices, step)
                     return Ok(Broke(Flaky(step)))
                 }
             }
             let input = view r.inputs[index]
-            let actual = invoke(d, b.model, mut current, "apply", d.apply, input)?
+            let actual = if replaying {
+                invoke(
+                    d,
+                    b.model,
+                    mut current,
+                    mut stats.work.history_applications,
+                    "apply",
+                    d.apply,
+                    input,
+                )?
+            } else {
+                invoke(
+                    d,
+                    b.model,
+                    mut current,
+                    mut stats.work.fresh_applications,
+                    "apply",
+                    d.apply,
+                    input,
+                )?
+            }
             let fault = check_observation(m, d, b, r, input, actual, mut stats)?
             let mut history = clone(node.history)
             let next = clone(actual.1)
             list.push(mut history, Sample(input: clone(input), actual: take actual))
             if let Some(take reason) = take fault {
-                if let Some(step) = rerun(d, b.model, mut current, initial, history)? {
+                if let Some(
+                    step,
+                ) = rerun(d, b.model, mut current, mut stats.work, initial, history)? {
                     list.truncate(mut path.choices, step)
                     return Ok(Broke(Flaky(step)))
                 }
                 return Ok(Broke(take reason))
             }
-            let saved = save_drive(snap, b.model, current)?
+            let saved = save_drive(snap, b.model, current, mut stats.work.node_saves)?
             if let Some(s) = snap {
                 let Some(key) = node.saved else {
                     fail("model: missing snapshot")
                 }
                 if saved != node.saved
-                    && !verify_restore(d, s, b.model, mut current, key, node.state)? {
-                    if let Some(step) = rerun(d, b.model, mut current, initial, history)? {
+                    && !verify_restore(
+                        d,
+                        s,
+                        b.model,
+                        mut current,
+                        mut stats.work,
+                        key,
+                        node.state,
+                    )? {
+                    if let Some(
+                        step,
+                    ) = rerun(d, b.model, mut current, mut stats.work, initial, history)? {
                         list.truncate(mut path.choices, step)
                         return Ok(Broke(Flaky(step)))
                     }
@@ -605,10 +724,10 @@ fn retrace_restore[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: D
         Broke(take reason) => return Ok(Some(take reason)),
         Exhausted => fail("model: replay left its path"),
     }
-    let Some(take key) = save_drive(Some(snap), b.model, current)? else {
+    let Some(take key) = save_drive(Some(snap), b.model, current, mut stats.work.node_saves)? else {
         fail("model: missing snapshot")
     }
-    stats = drive_stats(m)
+    stats = drive_stats(m, clone(stats.work))
     let source = match walk_drive(
         m,
         d,
@@ -626,28 +745,40 @@ fn retrace_restore[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: D
     let mut before = clone(source.history)
     if let Some(take edge) = list.pop(mut before) {
         let initial = view m.init[from.initial]
-        if let Some(step) = rerun(d, b.model, mut current, initial, before)? {
+        if let Some(step) = rerun(d, b.model, mut current, mut stats.work, initial, before)? {
             list.truncate(mut path.choices, step)
             return Ok(Some(Flaky(step)))
         }
-        let Some(take parent) = save_drive(Some(snap), b.model, current)? else {
+        let Some(
+            take parent,
+        ) = save_drive(Some(snap), b.model, current, mut stats.work.node_saves)? else {
             fail("model: missing snapshot")
         }
-        if invoke(d, b.model, mut current, "apply", d.apply, edge.input)? != edge.actual {
+        if invoke(
+            d,
+            b.model,
+            mut current,
+            mut stats.work.history_applications,
+            "apply",
+            d.apply,
+            edge.input,
+        )?
+            != edge.actual {
             return Ok(Some(Flaky(list.len(from.choices))))
         }
         let state = match list.last(before) {
             Some(sample) => clone(sample.actual.1),
             None => clone(initial),
         }
-        if save_drive(Some(snap), b.model, current)? != Some(clone(parent))
-            && !verify_restore(d, snap, b.model, mut current, parent, state)? {
+        if save_drive(Some(snap), b.model, current, mut stats.work.node_saves)?
+            != Some(clone(parent))
+            && !verify_restore(d, snap, b.model, mut current, mut stats.work, parent, state)? {
             return Ok(Some(RestoreBroken))
         }
     }
     path = input_path(to)
     path.restored_from = Some(clone(from))
-    if verify_restore(d, snap, b.model, mut current, key, target.state)? {
+    if verify_restore(d, snap, b.model, mut current, mut stats.work, key, target.state)? {
         return Ok(None)
     }
     Ok(Some(RestoreBroken))
@@ -660,27 +791,47 @@ fn confirm_restore[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: D
     b: DriveBounds,
     mut current: Option[C],
     path: DrivePath,
+    mut work: DriveWork,
 ) -> Result[Option[DriveFault[I, O]], DriveStop] waits {
     let (Some(s), Some(from)) = (snap, path.restored_from) else {
         return Ok(Some(RestoreBroken))
     }
     let to = Path(initial: path.initial, choices: clone(path.choices))
-    let mut stats = drive_stats(m)
+    let mut stats = drive_stats(m, clone(work))
     let mut again = clone(path)
-    let found = retrace_restore(m, d, s, b, mut current, to, from, mut stats, mut again)?
+    let result = retrace_restore(m, d, s, b, mut current, to, from, mut stats, mut again)
+    work = clone(stats.work)
+    let found = take result?
     if found == Some(RestoreBroken) && again == path {
         return Ok(Some(RestoreBroken))
     }
     Ok(Some(Flaky(list.len(path.choices) + 1)))
 }
 
-fn drive_stats[S: DriveValue, A](m: Model[S, A]) -> DriveStats {
+fn no_calls() -> DriveCalls {
+    DriveCalls(attempts: 0, successes: 0)
+}
+
+fn no_work() -> DriveWork {
+    DriveWork(
+        root_resets: no_calls(),
+        history_resets: no_calls(),
+        history_applications: no_calls(),
+        fresh_applications: no_calls(),
+        node_saves: no_calls(),
+        check_saves: no_calls(),
+        restores: no_calls(),
+    )
+}
+
+fn drive_stats[S: DriveValue, A](m: Model[S, A], take work: DriveWork) -> DriveStats {
     DriveStats(
         states: 0,
         realizations: 0,
         transitions: 0,
         refusals: 0,
         witnessed: witness_counts(m),
+        work: take work,
     )
 }
 
@@ -712,7 +863,7 @@ fn run_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveVa
     take c: C,
     replay_path: Option[Path],
 ) -> DriveOutcome[I, O] waits {
-    let mut stats = drive_stats(m)
+    let mut stats = drive_stats(m, no_work())
     let mut path = DrivePath(initial: 0, choices: list.new(), restored_from: None)
     if option.is_none(replay_path) {
         match explore(m, b.model, Counts) {
@@ -734,7 +885,9 @@ fn run_drive[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: DriveVa
     }
     let mut current = Some(take c)
     let result = match walk_drive(m, d, snap, b, mut current, replay_path, mut stats, mut path) {
-        Ok(Broke(RestoreBroken)) => confirm_restore(m, d, snap, b, mut current, path),
+        Ok(
+            Broke(RestoreBroken),
+        ) => confirm_restore(m, d, snap, b, mut current, path, mut stats.work),
         Ok(Broke(take reason)) => Ok(Some(take reason)),
         Ok(_) => Ok(None),
         Error(take stop) => Error(take stop),
@@ -780,7 +933,7 @@ pub fn drive_replay[C: send, S: DriveValue, A, I: DriveValue, O: DriveValue, K: 
         fail("model: config: token replays a restore and needs a snapshot")
     }
     let mut path = input_path(to)
-    let mut stats = drive_stats(m)
+    let mut stats = drive_stats(m, no_work())
     let mut current = Some(take c)
     let result = retrace_restore(m, d, s, b, mut current, to, from, mut stats, mut path)
     drive_outcome(take result, take stats, take path, true)

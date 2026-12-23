@@ -502,6 +502,25 @@ distinct projections and `stats.realizations` counts queued representatives.
 `witnessed` counts model coverage predicates on the first matching visible
 transition for each successful application.
 
+`stats.work` counts callback calls by purpose, each as `attempts` that started
+and `successes` that returned within their bounds. A refused input counts as a
+success. Repeating a recorded path is history, including everything reset or
+applied by `drive_replay` or to confirm a broken restore.
+
+| Field | Calls |
+|---|---|
+| `root_resets` | `reset` to an initial state during the search |
+| `history_resets` | `reset` before repeating a path, or to repeat a reset |
+| `history_applications` | `apply` for an input on a path being repeated |
+| `fresh_applications` | `apply` for an input being tried at a state |
+| `node_saves` | `save` after a reset or an application |
+| `check_saves` | `save` after a restore, to compare its key |
+| `restores` | `restore` |
+
+`project` runs once after each successful reset, application and restore and is
+not counted. `DriveFailed` and `ReplayPassed` carry no stats, so they report no
+work.
+
 ```hirsel
 pub type DrivePath: key {
     initial: u64,
