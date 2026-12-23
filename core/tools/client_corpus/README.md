@@ -1,7 +1,8 @@
 # client_corpus
 
 Regenerates `core/programs/runner/tests/client-corpus.json` from Runner sessions checked against
-Store. It replays the corpus into the generated TypeScript client or the source-only Swift port.
+Store. Each recording must replay through the client kernel in `core/sdk_client`. The tool also
+replays it into the generated TypeScript client or the source-only Swift port.
 
 The tool stages `core/programs/runner` and its path dependencies into a workspace under `--work`
 (default `target/client-corpus`). Published dependencies resolve offline from `--package-store`
@@ -27,17 +28,21 @@ run() { "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --gr
   --grant "Exec=$work/exec.hdata $1" --dir . -- --root "$PWD" "${@:2}"; }
 
 run hirsel --room-playout                                     # replay the playout traces only
-run hirsel                                                    # rewrite client-corpus.json
-run hirsel --check                                            # fail if it is stale
+run hirsel                                                    # replay it, then rewrite client-corpus.json
+run hirsel --check                                            # replay a new recording; write nothing
 run hirsel,sdk-dist,node --check --node --control all         # and replay it in Node
 ```
+
+A recording is the same on each run of one build, but another build can put a call-credit grant
+on a different batch or reset the stalled reader at a different version. `--check` therefore
+judges the new recording by its replay and leaves the checked-in file alone.
 
 `--node` builds `sdk ts-protocol` and `sdk client` with `sdk-dist`, requires the client's shipped
 protocol files to match byte for byte, and replays the corpus with
 `core/programs/runner/tests/client.mjs`. Each `--control NAME` (or `all`) faults the generated
 JavaScript and the replay must reject it. Under `--check`, the generated `clientContractDigest`
 must equal the SHA-256 of `hirsel.client.contract.v1` followed by the SHA-256 of
-`CLIENT-SPEC.md`, `frame-schema.bin`, the step schema and the corpus. Without `--check`, a
+`CLIENT-SPEC.md`, `frame-schema.bin`, the step schema and the checked-in corpus. Without `--check`, a
 mismatch is reported.
 
 ## Swift (macOS)

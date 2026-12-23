@@ -209,7 +209,7 @@ hirsel run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
     --root "$PWD" --check --node --control all
 ```
 
-It regenerates the Runner corpus, requires the checked-in copy to match, and
-runs the generated runtime with it. It uses loss and retry to exercise client-owned
+It records a new Runner corpus, replays it through the client kernel and runs the
+generated runtime with it. It uses loss and retry to exercise client-owned
 positions. The controls introduce individual faults in the generated JavaScript
 and require the replay to reject each one.
