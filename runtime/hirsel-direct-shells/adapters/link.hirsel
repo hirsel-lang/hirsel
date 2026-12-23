@@ -14,7 +14,9 @@ type LinkEnd {
     header: u64,
     incoming: u64,
     staged: u64,
-    used: u64
+    used: u64,
+    older: u64,
+    newer: u64
 }
 
 @private_kernel
@@ -50,19 +52,23 @@ fn link_output(ctx: u64, buf: u64, data: u64, n: u64) -> Outcome noalloc {
 }
 
 @private_kernel
-fn link_slot(service: u64, ordinal: u64) -> u64 noalloc {
-    let mut slot = service + rt.offset_of(LinkService, ends)
-    while rt.load64(slot) != 0 && rt.load64(rt.load64(slot) + 8) != ordinal {
-        slot = rt.load64(slot)
+fn link_row(service: u64, ordinal: u64) -> u64 noalloc {
+    service + rt.offset_of(LinkService, ends) + 8 * (ordinal & 255)
+}
+
+@private_kernel
+fn link_find(service: u64, ordinal: u64) -> u64 noalloc {
+    let mut end = rt.load64(link_row(service, ordinal))
+    while end != 0 && rt.borrow(LinkEnd, end).ordinal != ordinal {
+        end = rt.borrow(LinkEnd, end).next
     }
-    slot
+    end
 }
 
 // An in-flight operation pins the end across waits. The finalizer only
 // marks halves, wakes waiters and unlinks an idle, fully closed end.
 @private_kernel
-fn link_release(slot: u64, close: u64, done: u64) noalloc {
-    let end = rt.load64(slot)
+fn link_release(service: u64, end: u64, close: u64, done: u64) noalloc {
     if end != 0 {
         let e = rt.borrow_mut(LinkEnd, end)
         let mask = close & (3 - e.closed)
@@ -79,7 +85,19 @@ fn link_release(slot: u64, close: u64, done: u64) noalloc {
             link_reset_read(end)
         }
         if retire {
+            let mut slot = link_row(service, e.ordinal)
+            while rt.load64(slot) != end {
+                slot = rt.load64(slot)
+            }
             rt.store64(slot, e.next)
+            if e.newer == 0 {
+                rt.store64(service + rt.offset_of(LinkService, newest), e.older)
+            } else {
+                rt.store64(e.newer + rt.offset_of(LinkEnd, older), e.older)
+            }
+            if e.older != 0 {
+                rt.store64(e.older + rt.offset_of(LinkEnd, newer), e.newer)
+            }
             link_dispose(end + rt.offset_of(LinkEnd, right))
             c_void.hirsel_core_free(end, 12288 + 2 * e.room)
         }
@@ -88,9 +106,9 @@ fn link_release(slot: u64, close: u64, done: u64) noalloc {
 
 @private_kernel
 pub fn hirsel_core_place_links_drop(service: u64) noalloc {
-    let slot = service + rt.offset_of(LinkService, ends)
-    while rt.load64(slot) != 0 {
-        link_release(slot, 3, 0)
+    let newest = service + rt.offset_of(LinkService, newest)
+    while rt.load64(newest) != 0 {
+        link_release(service, rt.load64(newest), 3, 0)
     }
     let mut i = 0
     while i < 9 {
@@ -120,7 +138,7 @@ fn link_frame(
     }
     let n = rt.load64(buf + 8)
     link_lock(service)
-    let end = rt.load64(link_slot(service, id))
+    let end = link_find(service, id)
     let mut r = link_status(3)
     if end != 0 {
         let e = rt.borrow_mut(LinkEnd, end)
@@ -150,7 +168,7 @@ fn link_frame(
             link_read_frame(ctx, end, buf, site)
         }
         link_lock(service)
-        link_release(link_slot(service, id), 0, bit)
+        link_release(service, end, 0, bit)
         link_unlock(service)
     }
     r
@@ -200,14 +218,20 @@ fn link_install(
         let s = rt.borrow_mut(LinkService, service)
         s.last = s.last + 1
         e.ordinal = s.last
-        e.next = s.ends
-        s.ends = end
+        let row = link_row(service, e.ordinal)
+        e.next = rt.load64(row)
+        rt.store64(row, end)
+        e.older = s.newest
+        if e.older != 0 {
+            rt.store64(e.older + rt.offset_of(LinkEnd, newer), end)
+        }
+        s.newest = end
         rt.store64(stamp, e.ordinal)
         link_unlock(service)
         r = link_output(ctx, out, stamp, n)
         if r.error != 0 {
             link_lock(service)
-            link_release(link_slot(service, rt.load64(stamp)), 3, 0)
+            link_release(service, link_find(service, rt.load64(stamp)), 3, 0)
             link_unlock(service)
         }
     }
@@ -382,7 +406,7 @@ pub fn hirsel_core_place_link_io(
         } else {
             if service != 0 {
                 link_lock(service)
-                link_release(link_slot(service, handle), operand, 0)
+                link_release(service, link_find(service, handle), operand, 0)
                 link_unlock(service)
             }
             link_status(0)

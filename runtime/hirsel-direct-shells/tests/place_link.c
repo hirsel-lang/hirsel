@@ -154,6 +154,92 @@ static void exchange(Word ctx, Word a, Word b) {
     assert(io(ctx, a, (Word)&out, 1) == 3);
 }
 
+static int left[2];
+
+static Word arrive(Word ctx, Word entry, int *peer) {
+    static Word offers = 100;
+    int fds[2];
+    Bytes out = {0};
+    Word args[] = {16, (Word)&out};
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, fds));
+    offer(++offers, fds[0]);
+    assert(!io(ctx, entry, (Word)args, 3));
+    Word id = word(out.data);
+    clear(&out);
+    *peer = fds[1];
+    return id;
+}
+
+// Opens and closes links until one has the ordinal `id`.
+static void arrive_as(Word ctx, Word entry, Word id, int *peer) {
+    for (Word n; (n = arrive(ctx, entry, peer)) != id;) {
+        assert(n < id && !io(ctx, n, 3, 2) && !close(*peer));
+    }
+}
+
+static void round_trip(Word ctx, Word id, int peer) {
+    unsigned char sent[12] = {4,0,0,0,0,0,0,0, 'd','a','t','a'}, got[12];
+    Bytes b = {0};
+    assert(write(peer, sent, 12) == 12);
+    assert(!io(ctx, id, (Word)&b, 1) && b.len == 4);
+    assert(!io(ctx, id, (Word)&b, 0));
+    clear(&b);
+    assert(recv(peer, got, 12, MSG_WAITALL) == 12 && !memcmp(got, sent, 12));
+}
+
+static uint8_t closed(Word ctx, Word *result, Word *input) {
+    (void)result;
+    Bytes b = {0};
+    assert(io(ctx, *input, (Word)&b, 1) == 3 && !b.len);
+    return 0;
+}
+
+// What the current limit still allows, read from a refused request.
+static Word spare(Word ctx, Word entry) {
+    Bytes out = {0};
+    Word args[] = {1 << 20, (Word)&out};
+    Outcome r = hirsel_core_host_io(ctx, 240, entry, (Word)args, 3, 0);
+    assert(r.error == 2);
+    return r.written;
+}
+
+// Links 256 ordinals apart are neighbours in the service. One closes while a receive
+// on the next waits, then that one closes too and a new link takes its memory.
+static void neighbours(Word ctx, Word entry) {
+    assert(hirsel_core_limit_enter(ctx, 262144).ptr);
+    for (int cancelled = 0; cancelled < 2; ++cancelled) {
+        Word before = spare(ctx, entry), value;
+        int peers[4];
+        Word old = arrive(ctx, entry, &peers[0]), id = old + 256;
+        arrive_as(ctx, entry, id, &peers[1]);
+        arrive_as(ctx, entry, id + 256, &peers[2]);
+        Value w = {8,8,8,0};
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &id, cancelled ? pending : closed, (Layout){w,w}, 0);
+        assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
+        assert(io(ctx, id, (Word)&(Bytes){0}, 1) == 10);
+        assert(!io(ctx, id + 256, 3, 2));
+        if (cancelled) hirsel_core_cancel(ctx, s.task);
+        assert(!io(ctx, id, 3, 2));
+        Join j = hirsel_core_join(ctx, s.task, &value, 0);
+        assert(!j.status && j.kind == (cancelled ? 2 : 0));
+        if (j.causes) hirsel_core_causes_drop(j.causes);
+        Word fresh = arrive(ctx, entry, &peers[3]);
+        assert(io(ctx, id, (Word)&(Bytes){0}, 1) == 3 && io(ctx, id, (Word)&(Bytes){0}, 0) == 3);
+        assert(!io(ctx, id, 3, 2));
+        round_trip(ctx, fresh, peers[3]);
+        round_trip(ctx, old, peers[0]);
+        assert(!io(ctx, old, 3, 2) && !io(ctx, fresh, 3, 2));
+        for (int i = 0; i < 4; ++i) assert(!close(peers[i]));
+        assert(spare(ctx, entry) == before);
+    }
+    hirsel_core_limit_exit(ctx);
+    int gone;
+    arrive(ctx, entry, &left[0]);
+    Word between = arrive(ctx, entry, &gone);
+    arrive(ctx, entry, &left[1]);
+    assert(!io(ctx, between, 3, 2) && !close(gone));
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
     (void)ignored;
     Word root = hirsel_core_entry_grant(cfg, 17, 0);
@@ -260,6 +346,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word ignored) {
     assert(io(ctx, stream, (Word)&out, 0) == 3);
     assert(!close(sockets[1]));
     assert(!io(ctx, stream, 3, 2));
+    neighbours(ctx, entry);
     int pair[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, pair));
     birth[41] = 1;
@@ -641,6 +728,10 @@ int main(void) {
         assert(!setenv("HIRSEL_PLACES", fd, 1));
         assert(!hirsel_core_os_run(input, 0, i ? refuse : exercise));
         assert(!close(channel[1]));
+        // The run closed the links its program left open.
+        for (int k = 0; i == 0 && k < 2; ++k) {
+            assert(!recv(left[k], &fd, 1, MSG_DONTWAIT) && !close(left[k]));
+        }
     }
     call_run(22, calls, 103);
     call_run(21, invalid_reply, 0);
