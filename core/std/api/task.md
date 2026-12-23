@@ -2,6 +2,17 @@
 
 [API overview](../API.md). [Operations and contracts](../task.hirsel).
 
+A core spawn takes the worker last. Pass its inputs in parameter order after
+the budget, as in `task.spawn(tasks, bytes 4096, take tx, take message, deliver)`.
+Use `task.spawn(tasks, bytes 4096, start)` for a worker with no parameters.
+A tuple supplied to a worker with one parameter stays one input.
+
+`task.try_spawn`, `task.spawn_unit` and `task.spawn_unit_on` return every input
+on refusal. For two inputs match `Error((capacity, (take tx, take message)))`.
+For a single input match `Error((capacity, take input))`, and for none match
+`Error((capacity, ()))`. The two unit operations require each input and the
+result to be `cross`. For a dedicated helper, pass the cores before the budget.
+
 `task.cancel_join` requests cancellation and consumes the handle to join the
 child. A direct call takes the same steps and reaches the same turn points as
 `task.cancel(mut h)` followed by `task.join(take h)`.

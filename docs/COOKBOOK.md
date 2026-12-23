@@ -209,15 +209,7 @@ fn user_by_id(
   Ok(Reply(std.http.response(200, string.into_bytes(take json_text), true)?))
 }
 
-type ServerJob: send {
-  listener: Listener,
-  clock: Clock,
-  tasks: Tasks,
-    errors: Stderr
-}
-
-fn serve_api(take job: ServerJob) waits {
-  let ServerJob(listener: take listener, clock: c, tasks: tasks, errors) = take job
+fn serve_api(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits {
   let listeners: List[Listener] = [take listener]
   let mut builder: std.router.Builder[()] = std.router.builder()
   result.unwrap(std.router.add(mut builder, "GET", "/health", std.router.raw(health)))
@@ -230,7 +222,7 @@ fn serve_api(take job: ServerJob) waits {
 @test
 fn routes_user_json(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
   let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-  let server = task.spawn(tasks, bytes 16777216, ServerJob(listener: take listener, clock: c, tasks: tasks, errors), serve_api)
+  let server = task.spawn(tasks, bytes 16777216, take listener, c, tasks, errors, serve_api)
   let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
   let req = std.http_client.Request(method: "GET", target: "/users/ada", headers: list.new(), body: Fixed(0))
   let mut client = result.unwrap(std.http_client.dial(n, addr, "127.0.0.1", c, req, deadline))
@@ -276,15 +268,7 @@ fn hello(req: std.http.Request, scratch: Region, mut out: std.http.Responder, st
     Ok(Reply(std.http.response(200, b"hello", true)?))
 }
 
-type Server: send {
-    listener: Listener,
-    clock: Clock,
-    tasks: Tasks,
-    errors: Stderr
-}
-
-fn serve(take job: Server) waits {
-    let Server(listener: take listener, clock: c, tasks, errors) = take job
+fn serve(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits {
     let mut listeners: List[Listener] = list.new()
     list.push(mut listeners, take listener)
     let mut builder: std.router.Builder[()] = std.router.builder()
@@ -303,7 +287,7 @@ pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] 
 @test
 fn get_hello(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), ()] waits {
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 8))
-    let server = task.spawn(tasks, bytes 16777216, Server(listener: take listener, clock: c, tasks, errors), serve)
+    let server = task.spawn(tasks, bytes 16777216, take listener, c, tasks, errors, serve)
     let deadline = clock.deadline_after_ms(host.mono_ns(c), 5000)
     let req = std.http_client.Request(method: "GET", target: "/", headers: list.new(), body: Fixed(0))
     let mut client = result.unwrap(std.http_client.dial(n, addr, "127.0.0.1", c, req, deadline))
@@ -699,21 +683,12 @@ determinism. Read the active campaign seed with `std.sim.world.test_seed(env)` s
 fuzz and shrink counterexamples.
 
 ```hirsel
-type SimLink: send {
-  port: Served[NetOp],
-  clock: Clock,
-  plan: std.sim.world.Plan,
-  tasks: Tasks,
-  network: Net
-}
-
 fn drive_clock(take w: std.sim.world.World) waits {
   let mut world = take w
   std.sim.world.run(mut world)
 }
 
-fn serve_net(take link: SimLink) waits {
-  let SimLink(port: take port, clock: c, plan: take initial, tasks, network) = take link
+fn serve_net(take port: Served[NetOp], c: Clock, take initial: std.sim.world.Plan, tasks: Tasks, network: Net) waits {
   let mut plan = take initial
   let cfg = std.sim.net.Config(queue_bytes: 64, fragment_bytes: 4, latency_ns: 1_000_000)
   let net_sim = std.sim.net.new(cfg)
@@ -765,7 +740,7 @@ fn simulated_network_round_trip(tasks: Tasks, env: Env) -> Result[(), ()] waits 
   let (n, port) = provide.net(bytes 16384)
 
   let clock_task = task.spawn(tasks, bytes 65536, take world, drive_clock)
-  let net_task = task.spawn(tasks, bytes 262144, SimLink(port: take port, clock: c, plan: take plan, tasks, network: n), serve_net)
+  let net_task = task.spawn(tasks, bytes 262144, take port, c, take plan, tasks, n, serve_net)
 
   let (listener, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
   let peer = task.spawn(tasks, bytes 65536, take listener, echo_once)

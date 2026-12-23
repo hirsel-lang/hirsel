@@ -26,9 +26,10 @@ fn timing_req(port: u16, path: String) -> std.http_client.Fetch {
 }
 
 fn stalled_connect_worker(
-    take args: (Net, Clock, Tasks),
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
 ) -> Result[std.http_client.Response, std.http_client.FetchError] waits {
-    let (n, c, tasks) = take args
     let mut cfg = std.http_client.limits(1024)
     cfg.conns_max = 1
     cfg.waiters_max = 0
@@ -50,7 +51,7 @@ fn fetch_connect_timeout(_n: Net, _c: Clock, tasks: Tasks) -> bool waits {
     let mut hand = take h
     let (n, take port) = provide.net(bytes 65536)
     let mut peer = take port
-    let child = task.spawn(tasks, bytes 8388608, (n, c, tasks), stalled_connect_worker)
+    let child = task.spawn(tasks, bytes 8388608, n, c, tasks, stalled_connect_worker)
     let Some(take next) = provide.next(mut peer) else {
         return false
     }
@@ -78,15 +79,7 @@ fn fetch_connect_timeout_law(tasks: Tasks, seed_grant: Env) waits {
     assert(support.simulated(tasks, support.seed(seed_grant, 1), fetch_connect_timeout))
 }
 
-type ReadPeer: send {
-    listener: Listener,
-    clock: Clock,
-    deadline: u64,
-    mode: u8
-}
-
-fn read_peer(take job: ReadPeer) -> bool waits {
-    let ReadPeer(listener: take site, clock: c, deadline, mode) = take job
+fn read_peer(take site: Listener, c: Clock, deadline: u64, mode: u8) -> bool waits {
     let mut accepting = take site
     let until = At(c, deadline)
     let (take sock, _) = result.unwrap(host.accept(mut accepting, until))
@@ -168,12 +161,7 @@ fn fetch_stalled_read_timeout(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let (take site, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
     let start = host.mono_ns(c)
     let end = start + 5000000000
-    let server = task.spawn(
-        tasks,
-        bytes 65536,
-        ReadPeer(listener: take site, clock: c, deadline: end, mode: 0),
-        read_peer,
-    )
+    let server = task.spawn(tasks, bytes 65536, take site, c, end, 0, read_peer)
     let mut cfg = std.http_client.limits(1024)
     cfg.decode = false
     let p = result.unwrap(std.http_client.pool(n, c, tasks, System, PublicWeb1, cfg))
@@ -204,12 +192,7 @@ fn fetch_slow_progressing_read(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let (take site, addr) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
     let start = host.mono_ns(c)
     let end = start + 5000000000
-    let server = task.spawn(
-        tasks,
-        bytes 65536,
-        ReadPeer(listener: take site, clock: c, deadline: end, mode: 1),
-        read_peer,
-    )
+    let server = task.spawn(tasks, bytes 65536, take site, c, end, 1, read_peer)
     let mut cfg = std.http_client.limits(1024)
     cfg.conns_max = 1
     cfg.decode = false
@@ -255,12 +238,7 @@ fn fetch_truncated_body_distinct_from_limit(n: Net, c: Clock, tasks: Tasks) -> b
     let mut buf: Bytes = list.with_capacity(8)
     // Mode 2: truncated Content-Length -> PrematureEof (after partial read)
     let (take sa, aa) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let ta = task.spawn(
-        tasks,
-        bytes 65536,
-        ReadPeer(listener: take sa, clock: c, deadline: end, mode: 2),
-        read_peer,
-    )
+    let ta = task.spawn(tasks, bytes 65536, take sa, c, end, 2, read_peer)
     let mut ra = result.unwrap(std.http_client.fetch(bcl, timing_req(aa.port, "/short"), end))
     list.clear(mut buf)
     while list.len(buf) < 2 {
@@ -274,12 +252,7 @@ fn fetch_truncated_body_distinct_from_limit(n: Net, c: Clock, tasks: Tasks) -> b
 
     // Mode 3: malformed chunked -> BodyFraming
     let (take sb, ab) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let tb = task.spawn(
-        tasks,
-        bytes 65536,
-        ReadPeer(listener: take sb, clock: c, deadline: end, mode: 3),
-        read_peer,
-    )
+    let tb = task.spawn(tasks, bytes 65536, take sb, c, end, 3, read_peer)
     let mut rb = result.unwrap(std.http_client.fetch(bcl, timing_req(ab.port, "/bad"), end))
     list.clear(mut buf)
     let Error(Http(BodyFraming)) = std.http_client.fetch_read(mut rb, mut buf) else {
@@ -289,12 +262,7 @@ fn fetch_truncated_body_distinct_from_limit(n: Net, c: Clock, tasks: Tasks) -> b
 
     // Mode 4: body > limit 4 -> TooLarge
     let (take sc, ac) = result.unwrap(host.listen(n, std.net.localhost(0), 4))
-    let tc = task.spawn(
-        tasks,
-        bytes 65536,
-        ReadPeer(listener: take sc, clock: c, deadline: end, mode: 4),
-        read_peer,
-    )
+    let tc = task.spawn(tasks, bytes 65536, take sc, c, end, 4, read_peer)
     let Error(Http(TooLarge)) = std.http_client.fetch(cl, timing_req(ac.port, "/big"), end) else {
         return false
     }
@@ -311,15 +279,12 @@ fn fetch_truncated_body_distinct_from_limit_law(tasks: Tasks, seed_grant: Env) w
     ))
 }
 
-type CancelServer: send {
-    listener: Listener,
-    clock: Clock,
+fn cancel_server(
+    take site: Listener,
+    c: Clock,
     deadline: u64,
-    stalled: Sender[()]
-}
-
-fn cancel_server(take job: CancelServer) -> bool waits {
-    let CancelServer(listener: take site, clock: c, deadline, stalled: take stalled) = take job
+    take stalled: Sender[()],
+) -> bool waits {
     let mut accepting = take site
     let until = At(c, deadline)
     // Connection 1: send 1 byte then wait for client disconnect on cancel.
@@ -367,9 +332,11 @@ fn cancel_server(take job: CancelServer) -> bool waits {
 }
 
 fn stalled_reader_task(
-    take args: (std.http_client.Client, u16, u64, Sender[()]),
+    take cl: std.http_client.Client,
+    port: u16,
+    end: u64,
+    take reading: Sender[()],
 ) -> Result[(), std.http_client.FetchError] waits {
-    let (cl, port, end, take reading) = take args
     let mut r = std.http_client.fetch(cl, timing_req(port, "/stall"), end)?
     let mut buf: Bytes = list.with_capacity(8)
     assert(std.http_client.fetch_read(mut r, mut buf)? == 1 && buf == b"a")
@@ -379,9 +346,10 @@ fn stalled_reader_task(
 }
 
 fn queued_reader_task(
-    take args: (std.http_client.Client, u16, u64),
+    take cl: std.http_client.Client,
+    port: u16,
+    end: u64,
 ) -> Result[Bytes, std.http_client.FetchError] waits {
-    let (cl, port, end) = take args
     let mut out: Bytes = list.with_capacity(8)
     let _ = std.http_client.fetch_all(cl, mut out, timing_req(port, "/second"), end)?
     Ok(take out)
@@ -393,12 +361,7 @@ fn fetch_cancel_stalled_read_releases_pool(n: Net, c: Clock, tasks: Tasks) -> bo
     let end = host.mono_ns(c) + 5000000000
     let (stalled_tx, stalled_rx): (Sender[()], Receiver[()]) = channel.new(1)
     let (reading_tx, reading_rx): (Sender[()], Receiver[()]) = channel.new(1)
-    let server = task.spawn(
-        tasks,
-        bytes 65536,
-        CancelServer(listener: take site, clock: c, deadline: end, stalled: take stalled_tx),
-        cancel_server,
-    )
+    let server = task.spawn(tasks, bytes 65536, take site, c, end, take stalled_tx, cancel_server)
     let mut cfg = std.http_client.limits(1024)
     cfg.conns_max = 1
     cfg.waiters_max = 2
@@ -410,12 +373,15 @@ fn fetch_cancel_stalled_read_releases_pool(n: Net, c: Clock, tasks: Tasks) -> bo
     let first = task.spawn(
         tasks,
         bytes 262144,
-        (take cl1, addr.port, end, take reading_tx),
+        take cl1,
+        addr.port,
+        end,
+        take reading_tx,
         stalled_reader_task,
     )
     result.unwrap(channel.receive(stalled_rx))
     result.unwrap(channel.receive(reading_rx))
-    let second = task.spawn(tasks, bytes 262144, (take cl2, addr.port, end), queued_reader_task)
+    let second = task.spawn(tasks, bytes 262144, take cl2, addr.port, end, queued_reader_task)
     host.sleep_until(c, host.mono_ns(c) + 5000000)
     match std.task.cancel_join(take first) {
         Error(Cancelled(_)) | Ok(Error(Http(Cancelled))) => {},
