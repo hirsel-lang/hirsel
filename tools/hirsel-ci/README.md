@@ -3,7 +3,8 @@
 Run from the checkout root. The program uses Git's index for membership,
 the indexed blob for symbolic link targets, the working tree for regular files
 and a pinned native Hirsel CLI for gates. Git metadata must be inside the
-granted checkout. The native reader rejects empty or conflicted indexes,
+granted checkout or, for a [linked worktree](#linked-worktrees), in the one Git directory
+approved at build time. The native reader rejects empty or conflicted indexes,
 non-UTF-8 paths and unreadable refs. Git subprocesses handle only history
 and diff commands.
 The CI package has no generated build graph or separate result cache.
@@ -58,6 +59,25 @@ hirsel_ci fmt --dry-run
 hirsel_ci check --changed HEAD^ --dry-run
 hirsel_ci test --package runtime/hirsel-rt-reactor
 ```
+
+### Linked worktrees
+
+A linked worktree keeps its index and objects in the main clone. Approve that Git directory
+when building the runner in the worktree:
+
+```bash
+HIRSEL_CI_GIT_DIR="$(git rev-parse --path-format=absolute --git-common-dir)" \
+  tools/hirsel-ci/build.sh linux-x86_64
+```
+
+The image receives a read-only grant for that directory and works only in the worktree that
+built it. The worktree's `.git` file must name a direct entry of `worktrees/` in the approved
+directory. That entry must name this worktree and the approved directory in turn. Every other
+path is refused and never opened. Without the setting, the build has no Git grant
+beyond the checkout and refuses a linked worktree.
+
+`graph`, `affected` and the other commands read the worktree's own index and staged links.
+The `doc-refs` gate still needs an ordinary clone for its release tags.
 
 Linux ARM64 can run under QEMU user emulation with support for the native
 process syscalls. Cross-link inspection alone does not exercise Darwin.
@@ -177,8 +197,8 @@ hirsel_ci lint
   to `iroh@471b66562413fe932bc428e38be2131bd88d03a8/` there. The native client,
   witness and transport fixtures share that revision and resolve QUIC and
   multipath from its `vendor/`.
-* Run from an ordinary clone. The runner reads Git objects inside the granted
-  checkout, so a linked worktree or a `--shared` clone is refused.
+* Run from an ordinary clone or an approved [linked worktree](#linked-worktrees).
+  A `--shared` clone borrows objects from outside its grants and is refused.
 * On Linux x86-64, run `tools/hirsel-ci/build.sh fixtures INPUTS` with
   `RT_BUILD` set to populate the input directory's `macho/` and
   `launcher/host/` test fixtures. The package tests also use the checkout's

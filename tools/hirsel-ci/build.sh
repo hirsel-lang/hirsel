@@ -4,6 +4,7 @@
 # The runtime driver provides the input list. Approval text lives in exec_policy.hirsel.
 #
 #   build.sh TARGET|all [KIT_DIR RT_BUILD [LIBSYSTEM_TBD]]   build target/hirsel-ci/TARGET/native-ci
+#       HIRSEL_CI_GIT_DIR=COMMON_GIT_DIR approves that directory, read-only, for a linked worktree
 #   build.sh workspace DIR                                    stage the laws workspace at DIR
 #   build.sh inspect TARGET                                   check the linked image's linkage
 #   build.sh runner                                           expose `hirsel-ci` on a GitHub runner
@@ -133,8 +134,15 @@ build() {
     RT_BUILD=$PWD/$work/rt-build
     mv -f "$stage/rt-build" "$RT_BUILD"
     workspace "$stage/work"
-    cp "$native/process.hirsel" "$stage/work/ci/"
-    sed -i 's/Program(module: Some("main"))/Program(module: Some("main"), grants: Some([Stdin, Stdout, Stderr, Dir(".")]))/' "$stage/work/ci/hirsel.hdata"
+    local entry=clone grants='Dir(".")'
+    if [[ -n ${HIRSEL_CI_GIT_DIR:-} ]]; then
+        entry=linked
+        HIRSEL_CI_GIT_DIR=$(realpath "$HIRSEL_CI_GIT_DIR")
+        grants+=", ReadOnlyDir(\"$HIRSEL_CI_GIT_DIR\")"
+    fi
+    cat "$native/process.hirsel" "$native/$entry.hirsel" >"$stage/work/ci/process.hirsel"
+    sed -i "s|@GIT_DIR@|${HIRSEL_CI_GIT_DIR:-}|; s|@CHECKOUT@|$(pwd -P)|" "$stage/work/ci/process.hirsel"
+    sed -i "s|Program(module: Some(\"main\"))|Program(module: Some(\"main\"), grants: Some([Stdin, Stdout, Stderr, $grants]))|" "$stage/work/ci/hirsel.hdata"
     mkdir "$stage/compiler"
     cp -R compiler/{hirsel-source,hirsel-unicode-text,hirsel-guest-eval,hirsel-registry-check,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-compiler} "$stage/compiler/"
     cat "$native/emit.hirsel" tools/hirsel-ci/exec_policy.hirsel >"$stage/compiler/hirsel-compiler/main.hirsel"
