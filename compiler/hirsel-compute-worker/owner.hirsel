@@ -16,13 +16,14 @@ type Cmd: send =
     | ResultOf(remote.link.Upload, bool, Sender[compute.session.Event])
     | Advertise(Sender[Option[remote.link.Advertisement]])
 
-// What this process has itself executed and verified.
+// What this process has itself executed and verified under one activation.
 type Known: send {
+    under: Option[Selection],
     build: Option[(String, Bytes)],
+    found: Option[(String, Bytes)],
     test: Option[(String, Bytes)],
-    tests_passed: bool,
-    refused: bool,
-    depot: bool,
+    // The first request that passed, until the reporter takes it.
+    request: Option[Bytes],
     reserved: fleet_resources.vector.Vector,
     busy: bool,
 }
@@ -56,6 +57,7 @@ type Held {
     checkout: Option[compute.service.Checkout],
     waiting: Option[Sender[compute.service.Message]],
     inbox: Option[Sender[Step]],
+    under: Option[Selection],
     handle: Task[()],
 }
 
@@ -74,7 +76,6 @@ type Owner {
     observed: u64,
     seq: u64,
     held: Map[String, Held],
-    probing: Option[u64],
     known: Known,
 }
 
@@ -85,6 +86,41 @@ fn owner_bytes(c: Capacity) -> Option[u64] {
         return None
     }
     int.checked_add(int.checked_add(c.history_bytes, c.supervisor_bytes)?, 268435456)
+}
+
+fn unproven(under: Option[Selection]) -> Known {
+    Known(
+        under: clone(under),
+        build: None,
+        found: None,
+        test: None,
+        request: None,
+        reserved: fleet_resources.vector.zero(),
+        busy: false,
+    )
+}
+
+// The probe's room is fixed when the worker opens, so no job is ever sold it.
+fn job_pool(grant: Allocation, c: Capacity) -> Option[fleet_resources.vector.Vector] {
+    let left = fleet_resources.vector.debit(
+        grant.funded,
+        fleet_resources.vector.metadata(c.history_bytes),
+    )?
+    fleet_resources.vector.debit(left, probe_room())
+}
+
+fn probe_room() -> fleet_resources.vector.Vector {
+    let mut v = fleet_resources.vector.zero()
+    v.cpu = PROBE.cpu
+    v.tasks = PROBE.tasks + 4
+    v.memory_bytes = PROBE.memory_bytes + REPORTER_BYTES
+    v.scratch_bytes = PROBE.scratch_bytes
+    v.scratch_inodes = PROBE.scratch_bytes / 16384
+    v.starts = 1
+    v.fds = 12
+    v.connections = 2
+    v.stacks = 1
+    v
 }
 
 fn open(s: Setup) -> Option[Owner] {
@@ -142,16 +178,7 @@ fn open(s: Setup) -> Option[Owner] {
         observed: 0,
         seq: 0,
         held: map.new(),
-        probing: None,
-        known: Known(
-            build: None,
-            test: None,
-            tests_passed: false,
-            refused: false,
-            depot: false,
-            reserved: none,
-            busy: false,
-        ),
+        known: unproven(None),
     ))
 }
 
@@ -322,6 +349,7 @@ fn seek(
             checkout: None,
             waiting: Some(take reply),
             inbox: Some(take inbox),
+            under: None,
             handle: take handle,
         ),
     )
@@ -462,15 +490,9 @@ fn start(
                 answer,
                 rx,
             ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
-            let probe = held.d.role == Test
-                && !o.known.refused
-                && option.is_some(o.known.build)
-                && option.is_none(o.probing)
-            accepted = result.is_ok(channel.send(inbox, Source(take source, take answer, probe)))
+            held.under = due(s.feed, s.ready.pin.generation)
+            accepted = result.is_ok(channel.send(inbox, Source(take source, take answer)))
             if accepted {
-                if probe {
-                    o.probing = Some(held.seq)
-                }
                 map.insert(
                     mut o.receipts,
                     clone(up.attempt),
@@ -552,16 +574,12 @@ fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
         lease: take lease,
         d: take d,
         principal,
-        seq,
         checkout,
+        under: take began,
         handle: take handle,
         ..,
     ) = take row
     let _ = task.join(take handle)
-    // A failed test or inconclusive probe leaves the next test eligible.
-    if o.probing == Some(seq) {
-        o.probing = None
-    }
     match checkout {
         Some(spent) => advance(mut o, Retire(spent)),
         None => advance(mut o, Withdraw(compute.service.offered(lease).credit)),
@@ -570,17 +588,47 @@ fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
     if !proof.ok {
         return
     }
-    let Evidence(record: take record, tests_passed, depot, refused, ..) = take proof
+    let Some(take now) = settled(began, due(s.feed, s.ready.pin.generation)) else {
+        return
+    }
+    if !proves(o.known, now) {
+        o.known = unproven(Some(take now))
+    }
+    let Evidence(
+        record: take record,
+        tests_passed,
+        found: take found,
+        source: take source,
+        ..,
+    ) = take proof
     if d.role == Test {
         // A later failing run must not retract what a passing one established.
         if tests_passed {
+            if option.is_none(o.known.test) {
+                o.known.request = Some(take source)
+            }
             o.known.test = Some((clone(id), take record))
-            o.known.tests_passed = true
-            o.known.refused = o.known.refused || refused
         }
-    } else if depot {
+    } else if option.is_some(found) {
         o.known.build = Some((clone(id), take record))
-        o.known.depot = true
+        o.known.found = take found
+    }
+}
+
+// A job proves something only for the activation it both started and ended under.
+fn settled(began: Option[Selection], ended: Option[Selection]) -> Option[Selection] {
+    let a = view began?
+    let b = view ended?
+    if !same(a, b) {
+        return None
+    }
+    Some(clone(a))
+}
+
+fn proves(k: Known, t: Selection) -> bool {
+    match view k.under {
+        Some(under) => same(under, t),
+        None => false,
     }
 }
 
@@ -611,7 +659,9 @@ fn own(take s: Setup) -> Result[(), String] waits {
                 let _ = channel.send(reply, result_of(mut o, s, up, ack))
             },
             Inspect(reply) => {
+                let request = replace(mut o.known.request, None)
                 let mut known = clone(o.known)
+                known.request = take request
                 if let Some(state) = view o.state {
                     let free = compute.worker.available(state)
                     known.reserved = option.unwrap(fleet_resources.vector.debit(s.pool, free))

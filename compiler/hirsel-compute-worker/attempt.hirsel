@@ -1,14 +1,16 @@
 // One attempt owns its broker client process for its whole life. Dropping the
 // process closes the launcher's control channel, which cancels the child tree.
-type Step: send = Go | Source(Bytes, Sender[compute.session.Event], bool)
+type Step: send = Go | Source(Bytes, Sender[compute.session.Event])
 
 type Evidence: send {
     drained: bool,
     ok: bool,
     record: Bytes,
     tests_passed: bool,
-    depot: bool,
-    refused: bool,
+    // The scope and name of a build's signed record.
+    found: Option[(String, Bytes)],
+    // The request a passing test ran, and otherwise empty.
+    source: Bytes,
 }
 
 type Broker: shareable + send {
@@ -64,6 +66,10 @@ const SOURCE_MS: u64 = 60000
 
 const ATTEMPT_MS: u64 = 1800000
 
+fn within(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
 fn invoke(b: Broker, words: List[String], input: bool) -> Result[Spawned, String] waits {
     let mut line: List[Bytes] = [b"request", clone(string.as_bytes(b.socket))]
     for word in words {
@@ -96,6 +102,7 @@ fn lease(
     limit: u64,
     r: compute.session.Resources,
     space: TestSpace,
+    until: Until,
 ) -> Option[Lease] waits {
     let started = invoke(
         b,
@@ -112,7 +119,6 @@ fn lease(
     }
     let mut held = Lease(process: take process, input: take input, output: take output)
     let mut first: Bytes = list.with_capacity(1)
-    let until = At(b.clock, std.clock.deadline_after_ms(host.mono_ns(b.clock), OFFER_MS))
     // Byte 1 confirms the lease. A refusal starts with the final packet's tag.
     let got = host.recv_bounded(mut held.output, mut first, 1, until)
     if let Ok(1) = got {
@@ -142,12 +148,11 @@ fn final_packet(mut output: ReadHalf, until: Until) -> Option[Final] waits {
     Some(Final(status: list.word_le(raw, 8), record: clone(list.slice(raw, 24, 24 + size))))
 }
 
-fn execute(b: Broker, take held: Lease, source: Bytes, ms: u64) -> Option[Final] waits {
+fn execute(take held: Lease, source: Bytes, until: Until) -> Option[Final] waits {
     let Lease(process: take process, input: take input, output: take output) = take held
     let mut child = take process
     let mut writer = take input
     let mut reader = take output
-    let until = At(b.clock, std.clock.deadline_after_ms(host.mono_ns(b.clock), ms + SOURCE_MS))
     let mut size: Bytes = []
     list.put_word_le(mut size, list.len(source))
     let sent = std.net.send_all(mut writer, size, source, until)
@@ -212,14 +217,7 @@ fn test_space(d: remote.client.Descriptor) -> TestSpace {
 }
 
 fn nothing() -> Evidence {
-    Evidence(
-        drained: true,
-        ok: false,
-        record: [],
-        tests_passed: false,
-        depot: false,
-        refused: false,
-    )
+    Evidence(drained: true, ok: false, record: [], tests_passed: false, found: None, source: [])
 }
 
 // The checked test result, or the partition's own signed Depot record.
@@ -252,39 +250,79 @@ fn verify(job: Job, source: Bytes, take done: Final) -> Option[(Bytes, Evidence)
         if option.is_none(found) {
             return None
         }
-        proof.depot = true
+        proof.found = Some((take scope, take name))
     }
     proof.ok = true
     proof.record = clone(done.record)
     Some((take answer, take proof))
 }
 
-// Offers the accepted test request to the build role. Only a drained child that
-// its launcher refused to publish counts, never a failure to start one.
-fn wrong_role(job: Job, source: Bytes) -> bool waits {
+// The room set aside for one role probe at a time.
+const PROBE: compute.session.Resources = compute.session.Resources(
+    cpu: 1000,
+    memory_bytes: 268435456,
+    tasks: 128,
+    scratch_bytes: 1048576,
+)
+
+const PROBE_LIMIT: u64 = 65536
+
+const PROBE_MS: u64 = 5000
+
+type Answer: send = WrongRole | Accepted | Unobserved
+
+// One request offered to one role, and the launcher's status if it answered.
+type Crossing: send {
+    answer: Answer,
+    status: Option[u64],
+    began_ms: u64,
+    ended_ms: u64,
+}
+
+// Only the job worker can say that a request is for the other role. Its launcher
+// exits 75 for every other failure, whatever the cause.
+fn judged(f: Final, role: u64, limit: u64) -> Answer {
+    if confirmed(f, role, limit) {
+        return Accepted
+    }
+    if f.status == int.widen(remote.fleet.WRONG_ROLE)
+        && list.len(f.record) == 25
+        && list.word_le::[u64](f.record, 0) == role
+        && list.word_le::[u64](f.record, 16) == limit
+        && f.record[24] == b'1' {
+        return WrongRole
+    }
+    Unobserved
+}
+
+fn cross(
+    b: Broker,
+    random: Random,
+    role: remote.attempts.Role,
+    source: Bytes,
+    r: compute.session.Resources,
+    limit: u64,
+    ms: u64,
+) -> Crossing waits {
+    let (kind, word) = if role == remote.attempts.Test {
+        ("probe-test", 2u64)
+    } else {
+        ("probe-build", 1u64)
+    }
     let mut nonce: Bytes = list.with_capacity(16)
-    host.random(job.random, mut nonce)
+    host.random(random, mut nonce)
     let id = std.hex.encode(nonce)
-    let Some(
-        take held,
-    ) = lease(
-        job.broker,
-        "build",
-        id,
-        120000,
-        remote.fleet.MAX_RECORD,
-        job.d.resources,
-        NO_TEST_SPACE,
-    ) else {
-        return false
+    let until = within(b.clock, ms)
+    let began_ms = host.wall_ms(b.clock)
+    let done = match lease(b, kind, id, ms, limit, r, NO_TEST_SPACE, until) {
+        Some(take held) => execute(take held, source, until),
+        None => None,
     }
-    let Some(take done) = execute(job.broker, take held, source, 120000) else {
-        return false
+    let (answer, status) = match view done {
+        Some(f) => (judged(f, word, limit), Some(f.status)),
+        None => (Unobserved, None),
     }
-    done.status != 0
-        && list.len(done.record) == 25
-        && list.word_le::[u64](done.record, 0) == 1
-        && done.record[24] == b'1'
+    Crossing(answer, status, began_ms, ended_ms: host.wall_ms(b.clock))
 }
 
 fn conduct(job: Job) -> Evidence waits {
@@ -298,6 +336,7 @@ fn conduct(job: Job) -> Evidence waits {
         job_limit(job.d),
         job.d.resources,
         test_space(job.d),
+        within(clock, OFFER_MS),
     )
     let ready = option.is_some(held)
     if !result.is_ok(channel.send(job.up, Leased(clone(job.d.attempt), ready))) {
@@ -306,19 +345,18 @@ fn conduct(job: Job) -> Evidence waits {
     let Some(take ticket) = take held else {
         return nothing()
     }
-    let first = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), OFFER_MS))
-    let Ok(Go) = channel.receive_until(job.inbox, first) else {
+    let Ok(Go) = channel.receive_until(job.inbox, within(clock, OFFER_MS)) else {
         return nothing()
     }
-    let second = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), SOURCE_MS))
-    let Ok(Source(take source, reply, probe)) = channel.receive_until(job.inbox, second) else {
+    let given = channel.receive_until(job.inbox, within(clock, SOURCE_MS))
+    let Ok(Source(take source, reply)) = take given else {
         return nothing()
     }
     if !remote.client.source_matches(job.approved, job.d, source) {
         let _ = channel.send(reply, Rejected(Denied))
         return nothing()
     }
-    let Some(take done) = execute(job.broker, take ticket, source, ATTEMPT_MS) else {
+    let Some(take done) = execute(take ticket, source, within(clock, ATTEMPT_MS + SOURCE_MS)) else {
         let _ = channel.send(reply, Undecided)
         let mut unknown = nothing()
         unknown.drained = false
@@ -348,8 +386,8 @@ fn conduct(job: Job) -> Evidence waits {
         Error(_) => Undecided,
     }
     let _ = channel.send(reply, take event)
-    if probe && proof.tests_passed {
-        proof.refused = wrong_role(job, source)
+    if proof.tests_passed {
+        proof.source = take source
     }
     take proof
 }

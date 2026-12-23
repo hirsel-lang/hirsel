@@ -14,7 +14,7 @@ type Journal: codec {
     cause: String,
 }
 
-type Selection: codec {
+type Selection: codec + send {
     epoch: u64,
     generation: String,
     previous: String,
@@ -45,9 +45,20 @@ type Report: send {
     broker: Broker,
     ready: remote.link.Ready,
     up: Sender[Cmd],
+    depot: remote.client.Session,
+    signer: Bytes,
+    random: Random,
 }
 
 const REPORT_MS: u64 = 5000
+
+// A row lives 30 seconds, so one failed recheck and its successor still fit.
+const RECHECK_MS: u64 = 10000
+
+const DEPOT_MS: u64 = 2000
+
+// It holds one test request and sends it to the broker client.
+const REPORTER_BYTES: u64 = 150994944
 
 fn record[T: codec](d: Dir, path: String) -> Option[T] waits {
     let mut raw = string.new()
@@ -224,11 +235,7 @@ fn sample(
     let d = s.feed
     let b = view s.broker
     let grant = record::[Allocation](d, "capacity.json")?
-    if fleet_resources.vector.debit(
-        grant.funded,
-        fleet_resources.vector.metadata(s.capacity.history_bytes),
-    )
-        != Some(s.pool)
+    if job_pool(grant, s.capacity) != Some(s.pool)
         || remote.link.host_id(grant.name) != s.ready.host {
         return None
     }
@@ -306,7 +313,12 @@ fn sample(
             free.cpu = order.min(free.cpu, int.checked_sub(quota, used)?)
         }
     }
+    // The probe's room is outside the pool, so only what was measured includes it.
+    let room = probe_room()
     let mut promised = charged
+    promised.cpu = int.checked_add(promised.cpu, room.cpu)?
+    promised.memory_bytes = int.checked_add(promised.memory_bytes, room.memory_bytes)?
+    promised.tasks = int.checked_add(promised.tasks, room.tasks)?
     let interval = int.checked_sub(host.mono_ns(b.clock), started)?
     if interval == 0 {
         return None
@@ -392,6 +404,16 @@ fn targets(active: Selection, pending: Option[Journal]) -> List[Selection] {
 fn rollout(d: Dir) -> Option[List[Selection]] waits {
     let active = chosen(d)?
     Some(targets(active, record::[Journal](d, "rollout/journal.json")))
+}
+
+// The one activation this generation owes evidence for.
+fn due(d: Dir, generation: String) -> Option[Selection] waits {
+    for t in rollout(d)? {
+        if t.generation == generation {
+            return Some(clone(t))
+        }
+    }
+    None
 }
 
 fn about(q: Qualification) -> Selection {
@@ -482,55 +504,126 @@ fn publish(d: Dir, c: Clock, generation: String, made: List[Qualification]) -> O
     result.ok(take wrote)
 }
 
-// Writes nothing unless every fact is present, so a missing one goes stale.
-fn qualify(r: Report) -> Option[()] waits {
-    let (reply, answer_rx): (Sender[Known], Receiver[Known]) = channel.new(1)
-    result.ok(channel.send(r.up, Inspect(take reply)))?
-    let known = result.ok(channel.receive(answer_rx))?
-    let generation = view r.ready.pin.generation
-    let mut wanted: List[Selection] = []
-    let mut fenced = false
-    for t in rollout(r.feed)? {
-        if t.generation == generation {
-            fenced = fenced || t.fenced
-            list.push(mut wanted, clone(t))
-        }
-    }
-    if list.is_empty(wanted) {
+// What the reporter keeps for one activation: a test request that activation
+// accepted, and when each costly question was last answered as it must be.
+type Watch: send {
+    under: Selection,
+    request: Bytes,
+    depot_ms: Option[u64],
+    refused_ms: Option[u64],
+}
+
+fn answered(w: Watch) -> Option[u64] {
+    Some(order.min(w.depot_ms?, w.refused_ms?))
+}
+
+// asked_ms precedes every question that is repeated for each row.
+fn proven(
+    known: Known,
+    w: Watch,
+    t: Selection,
+    asked_ms: u64,
+    pin: compute.session.Pin,
+    cordoned: bool,
+    drained: bool,
+) -> Option[Qualification] {
+    if !proves(known, t) || !same(w.under, t) {
         return None
     }
-    let (cordoned, drained) = shield(r.broker, fenced && !known.busy)?
-    let build_record = retained(r.broker, known.build)?
-    let test_record = retained(r.broker, known.test)?
-    let at_ms = host.wall_ms(r.broker.clock)
-    let mut made: List[Qualification] = []
-    for t in wanted {
-        list.push(
-            mut made,
-            Qualification(
-                candidate: clone(t.generation),
-                policy: clone(t.policy),
-                epoch: t.epoch,
-                previous: clone(t.previous),
-                at_ms,
-                reserved: known.reserved,
-                holder: if cordoned {
-                    "cordon"
-                } else {
-                    ""
-                },
-                build_pin: clone(r.ready.pin),
-                build_record: clone(build_record),
-                test_record: clone(test_record),
-                tests_passed: known.tests_passed,
-                test_pin: clone(r.ready.pin),
-                wrong_role_refused: known.refused,
-                depot_verified: known.depot,
-                drained,
-            ),
-        )
+    let (_, build_record) = view known.build?
+    let (_, test_record) = view known.test?
+    Some(Qualification(
+        candidate: clone(t.generation),
+        policy: clone(t.policy),
+        epoch: t.epoch,
+        previous: clone(t.previous),
+        at_ms: order.min(asked_ms, answered(w)?),
+        reserved: known.reserved,
+        holder: if cordoned {
+            "cordon"
+        } else {
+            ""
+        },
+        build_pin: clone(pin),
+        build_record: clone(build_record),
+        test_record: clone(test_record),
+        tests_passed: true,
+        test_pin: clone(pin),
+        wrong_role_refused: true,
+        depot_verified: true,
+        drained,
+    ))
+}
+
+// Looks up the build's signed record and offers the accepted test request to the
+// build role again. No answer leaves the last time, which then grows old. The
+// opposite answer erases it.
+fn recheck(r: Report, known: Known, mut w: Watch) waits {
+    let Some((scope, name)) = view known.found else {
+        return
     }
-    publish(r.feed, r.broker.clock, generation, made)
+    let clock = r.broker.clock
+    let mut depot = remote.link.duplicate(r.depot)
+    depot.deadline = std.clock.deadline_after_ms(host.mono_ns(clock), DEPOT_MS)
+    let asked = host.wall_ms(clock)
+    match remote.client.lookup(depot, r.signer, scope, name) {
+        Ok(Some(_)) => {
+            w.depot_ms = Some(asked)
+        },
+        Ok(None) => {
+            w.depot_ms = None
+        },
+        Error(_) => (),
+    }
+    let build = remote.attempts.Build
+    let seen = cross(r.broker, r.random, build, w.request, PROBE, PROBE_LIMIT, PROBE_MS)
+    match seen.answer {
+        WrongRole => {
+            w.refused_ms = Some(seen.began_ms)
+        },
+        Accepted => {
+            w.refused_ms = None
+        },
+        Unobserved => (),
+    }
+}
+
+fn inspect(r: Report, mut kept: Option[Watch]) -> Option[Known] waits {
+    let (reply, rx): (Sender[Known], Receiver[Known]) = channel.new(1)
+    result.ok(channel.send(r.up, Inspect(take reply)))?
+    let mut known = result.ok(channel.receive(rx))?
+    if let Some(take request) = replace(mut known.request, None) {
+        let under = clone(known.under)?
+        kept = Some(Watch(take under, take request, depot_ms: None, refused_ms: None))
+    }
+    Some(take known)
+}
+
+// Writes nothing unless every fact is present, so a missing one goes stale. The
+// role probe holds a shared lease and has ended before the exclusive drain check.
+fn qualify(r: Report, mut kept: Option[Watch]) -> Option[()] waits {
+    let clock = r.broker.clock
+    let generation = view r.ready.pin.generation
+    let mut known = inspect(r, mut kept)?
+    let mut t = due(r.feed, generation)?
+    let mut asked = false
+    if let Some(mut w) = kept {
+        let age = int.checked_sub(host.wall_ms(clock), option.unwrap_or(answered(w), 0))
+        if proves(known, t) && same(w.under, t) && option.unwrap_or(age, RECHECK_MS) >= RECHECK_MS {
+            recheck(r, known, mut w)
+            asked = true
+        }
+    }
+    if asked {
+        known = inspect(r, mut kept)?
+        t = due(r.feed, generation)?
+    }
+    let asked_ms = host.wall_ms(clock)
+    let (cordoned, drained) = shield(r.broker, t.fenced && !known.busy)?
+    let _ = retained(r.broker, known.build)?
+    let _ = retained(r.broker, known.test)?
+    let made = proven(known, view kept?, t, asked_ms, r.ready.pin, cordoned, drained)?
+    publish(r.feed, clock, generation, [take made])
 }
 
 fn current(r: Report) -> bool waits {
@@ -541,11 +634,12 @@ fn current(r: Report) -> bool waits {
 }
 
 fn report(take r: Report) -> Result[(), String] waits {
+    let mut kept: Option[Watch] = None
     loop {
         if !current(r) {
             return Error("Fleet incarnation changed")
         }
-        let _ = qualify(r)
+        let _ = qualify(r, mut kept)
         let next = std.clock.deadline_after_ms(host.mono_ns(r.broker.clock), REPORT_MS)
         if !result.is_ok(host.wait_until(r.broker.clock, next)) {
             return Ok(())
