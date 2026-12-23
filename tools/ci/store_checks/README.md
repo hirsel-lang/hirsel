@@ -50,7 +50,7 @@ w2=("$W/w2" "--hirsel-exec=$W/w2.hdata disk,journal")
 "${w2[@]}" capture "$night" "$(git rev-parse HEAD)"
 ```
 
-`clean` runs every cut, including zero and the uncut endpoint. `sweep FIRST_SEED` uses four consecutive damage seeds per cut. Both accept `--scenario NAME`. Capture samples at most 16 cuts per scenario and 24 for install, keeping both endpoints and their neighbors. Only a green nightly verdict promotes the staged set. Exit 35 during the read phase identifies a refused disk format. Other errors fail the retired-format check.
+`clean` runs every cut, including zero and the uncut endpoint. `sweep FIRST_SEED` uses four consecutive damage seeds per cut. Both accept `--scenario NAME`. The W2 shell runs every task on one worker, so a scenario's cut count is the same on every run and a cut number always names the same crash. A run that finishes before its cut exits 120 with `W2 cut N was not reached: M steps, completed` and fails the command. Capture samples at most 16 cuts per scenario and 24 for install, keeping both endpoints and their neighbors. Only a green nightly verdict promotes the staged set. Exit 35 during the read phase identifies a refused disk format. Other errors fail the retired-format check.
 
 ## Store laws
 

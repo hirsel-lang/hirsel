@@ -46,7 +46,10 @@ shell and Darwin archive expose `hirsel_core_fault_disk` or
 
 The W2 profile accepts a single HFL1 plan. It runs the
 Store crash model across init, write and recovery, or only recovery for
-`HIRSEL_W2_LOAD_DIR`. The disk profile supports ordinary setup and dump
+`HIRSEL_W2_LOAD_DIR`. All tasks share one worker, whatever width the
+fixture was built with, so the same plan always takes the same steps. A
+numbered cut past the last step exits 120 and names the cut and the steps
+taken. The disk profile supports ordinary setup and dump
 runs and HFD1 runs against the granted root. It binds the plan to the
 executable digest and directory identity before entry. Receipts cover
 synchronous writes, manifest publication and durability barriers. Direct
