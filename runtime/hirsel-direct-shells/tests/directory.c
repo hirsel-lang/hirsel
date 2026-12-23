@@ -988,9 +988,15 @@ static void launch_missing(void) {
     static const struct { const char *slot; Word size; } bad[] = {
         {SLOT("\0xdg-config:")}, {SLOT("\0xdg-config:..")}, {SLOT("\0xdg-config:a/b")},
         {SLOT("\0xdg-config:.a")}, {SLOT("\0xdg-config")}, {SLOT("\0xdg-music:app")},
+        {SLOT("\0xdg-data:-flag")},
+        {SLOT("\0xdg-data:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")},
         {SLOT("\0ro:absent")}, {SLOT("absent/../over")}};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
         assert(note_launch(bad[i].slot, bad[i].size, NULL, 0) == 103);
+    // Only a scoped slot takes its base from the environment. The same text as a path does not.
+    assert(!setenv("XDG_CONFIG_HOME", base, 1) && !note_launch(SLOT("./xdg-config:x"), NULL, 0));
+    noted("xdg-config:x");
+    assert(access("base", F_OK) && !unsetenv("XDG_CONFIG_HOME"));
     // The second grant is refused before the first directory is created.
     assert(note_launch(SLOT("first/new"), SLOT("\0ro:none")) == 103 && access("first", F_OK));
     assert(!note_launch(SLOT("deep/er/"), NULL, 0));
