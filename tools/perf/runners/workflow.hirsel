@@ -794,8 +794,14 @@ pub fn planned(head: String, w: Work) -> Result[String, String] {
 // ---- transcript ---------------------------------------------------------------------------
 
 /// What one command did, from its own report and the counters over it. None is a number nobody
-/// measured, never a zero. `lines` is what a command without a compiler's report printed.
+/// measured, never a zero. `rechecked` is this command's own work, and `restored` says whether it
+/// took its whole result from an earlier one. `covered` is the files and definitions its result
+/// speaks for, and `outcome` the totals of its tests or of its plan. `lines` is what a command
+/// without a compiler's report printed.
 pub type Did: key {
+    restored: Option[bool],
+    covered: (Option[u64], Option[u64]),
+    outcome: List[(String, u64)],
     rechecked: Option[u64],
     reused: Option[u64],
     reasons: Option[u64],
@@ -832,8 +838,44 @@ fn count_at(doc: std.json.Json, path: String) -> Option[u64] {
     }
 }
 
+fn flag_at(doc: std.json.Json, path: String) -> Option[bool] {
+    match std.json.pointer(doc, path) {
+        Some(v) => std.json.as_bool(v),
+        None => None,
+    }
+}
+
+/// The counts of the object at `path` by name, or None when there is no object.
+fn counts_at(doc: std.json.Json, path: String) -> Result[Option[List[(String, u64)]], String] {
+    let Some(Obj(held)) = std.json.pointer(doc, path) else {
+        return Ok(None)
+    }
+    let given = std.json.index(held)
+    let mut out: List[(String, u64)] = list.new()
+    let mut at = 0u64
+    while let Some((name, value)) = std.json.shown(given, at) {
+        let Some(n) = std.json.as_u64(value) else {
+            return Error("its \(name) is not a count")
+        }
+        list.push(mut out, (string.from(name), n))
+        at += 1u64
+    }
+    Ok(Some(take out))
+}
+
+fn sum_of(counts: List[(String, u64)]) -> u64 {
+    let mut sum = 0u64
+    for (_, n) in counts {
+        sum += n
+    }
+    sum
+}
+
 pub fn nothing(shown: String) -> Did {
     Did(
+        restored: None,
+        covered: (None, None),
+        outcome: [],
         rechecked: None,
         reused: None,
         reasons: None,
@@ -857,23 +899,25 @@ pub fn told(response: String, shown: String) -> Result[Did, String] {
         let Ok(doc) = std.json.parse(g, response) else {
             return Error("its response is not JSON")
         }
-        d.rechecked = match count_at(doc, "/result/rechecked") {
-            Some(n) => Some(n),
-            None => count_at(doc, "/result/invalidation/rechecked"),
+        d.restored = match flag_at(doc, "/result/invocation/reused") {
+            Some(x) => Some(x),
+            None => flag_at(doc, "/result/native/artifact_hit"),
+        }
+        d.covered = (count_at(doc, "/result/files"), count_at(doc, "/result/checked_definitions"))
+        d.outcome = option.unwrap_or(counts_at(doc, "/result/summary")?, [])
+        // A restored check repeats the count of the run that it restores.
+        for path in [
+            "/result/invocation/rechecked",
+            "/result/rechecked",
+            "/result/invalidation/rechecked",
+        ] {
+            if d.rechecked == None {
+                d.rechecked = count_at(doc, path)
+            }
         }
         d.reused = count_at(doc, "/result/invalidation/reused")
-        if let Some(Obj(why)) = std.json.pointer(doc, "/result/invalidation/reasons") {
-            let given = std.json.index(why)
-            let mut sum = 0u64
-            let mut at = 0u64
-            while let Some((name, value)) = std.json.shown(given, at) {
-                let Some(n) = std.json.as_u64(value) else {
-                    return Error("its reason \(name) is not a count")
-                }
-                sum += n
-                at += 1u64
-            }
-            d.reasons = Some(sum)
+        if let Some(why) = counts_at(doc, "/result/invalidation/reasons")? {
+            d.reasons = Some(sum_of(why))
         }
         d.compiled = match count_at(doc, "/result/counters/compiled") {
             Some(n) => Some(n),
@@ -999,6 +1043,10 @@ fn seen(w: Work, raw: String) -> Map[String, Seen] {
             while let Some((line, next)) = string.next_line(text, from) {
                 from = next
                 list.push(mut d.lines, string.from(line))
+                if (step.command == Planner && string.starts_with(line, "plan "))
+                    || (step.command == Ready && string.starts_with(line, "dev ")) {
+                    d.outcome = tallies(string.from(line))
+                }
             }
         }
         map.insert(
@@ -1029,6 +1077,21 @@ pub fn identity(lines: List[String]) -> Option[String] {
         }
     }
     None
+}
+
+/// Every number a planner's line gives, by name.
+fn tallies(line: String) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    let mut at = 0u64
+    while let Some((word, next)) = string.next_split(line, at, " ") {
+        at = next
+        if let Some((name, value)) = std.string.split_once(string.from(word), "=") {
+            if let Ok(n) = int.parse_uint(value, 10) {
+                list.push(mut out, (string.from(name), n))
+            }
+        }
+    }
+    out
 }
 
 /// The number a planner's line gives for `name`.
@@ -1117,6 +1180,51 @@ pub fn elsewhere(s: Step, d: Did) -> Option[String] {
     Some("the test was \(d.tests[0].1), not \(expected)")
 }
 
+fn same(a: Option[u64], b: Option[u64]) -> Option[bool] {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x == y),
+        _ => None,
+    }
+}
+
+/// Whether `d` came to what the same command did in an empty cache, for everything such a
+/// command tells. None is a thing one of the two did not tell.
+pub fn agreement(c: Command, d: Did, cold: Did) -> List[(String, Option[bool])] {
+    let mut out: List[(String, Option[bool])] = list.new()
+    if compiles(c) {
+        list.push(mut out, ("diagnostics", Some(d.shown == cold.shown)))
+    }
+    if c == Check || c == Dev || c == Release {
+        list.push(mut out, ("files", same(d.covered.0, cold.covered.0)))
+        list.push(mut out, ("definitions", same(d.covered.1, cold.covered.1)))
+    }
+    if c == Selected || c == Control {
+        let mut alike = list.len(d.tests) == list.len(cold.tests)
+        for i in 0u64 .. list.len(d.tests) {
+            alike = alike && d.tests[i].0 == cold.tests[i].0 && d.tests[i].2 == cold.tests[i].2
+        }
+        list.push(mut out, ("test_result", Some(alike)))
+    }
+    if c == Kit {
+        let own = identity(d.lines)
+        list.push(
+            mut out,
+            (
+                "compiler",
+                if own == None {
+                    None
+                } else {
+                    Some(own == identity(cold.lines))
+                },
+            ),
+        )
+    }
+    if d.product != None || cold.product != None {
+        list.push(mut out, ("program", Some(d.product == cold.product)))
+    }
+    out
+}
+
 /// Why `d` is not what its command had to do, given what it did in an empty cache.
 pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
     let mut out: List[String] = list.new()
@@ -1168,15 +1276,9 @@ pub fn faults(w: Work, s: Step, d: Did, cold: Option[Did]) -> List[String] {
     if s.cold != None {
         match cold {
             None => list.push(mut out, "has no clean reference"),
-            Some(c) => {
-                if compiles(s.command) && d.shown != c.shown {
-                    list.push(mut out, "its diagnostics differ from the clean ones")
-                }
-                if s.command == Kit && identity(d.lines) != identity(c.lines) {
-                    list.push(mut out, "its compiler differs from the clean one")
-                }
-                if d.product != c.product {
-                    list.push(mut out, "its program differs from the clean one")
+            Some(c) => for (what, alike) in agreement(s.command, d, c) {
+                if alike == Some(false) {
+                    list.push(mut out, "another \(what) than the clean one")
                 }
             },
         }

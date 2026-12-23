@@ -336,6 +336,16 @@ nobody measured, which is not 0. `workflow.txt` also adds up each place of a pas
 is up to its first answer, and `all_ns` until everything there was done. Elapsed time is one run
 and decides nothing.
 
+`rechecked` is what the command itself rechecked: 0 when `restored` says it took a whole earlier
+result. `outcome` has the test totals, or those of the landing plan and its run. `beside an empty
+cache` puts every timed command next to the same command on the same source in an empty cache, and
+says for each thing both told whether it is the same: diagnostics, files and definitions covered,
+the test's result, the program's bytes, the kit's compiler. `unknown` there means that one of the two
+did not tell it. The compiler tells nothing about its proofs, so those are not compared. `not
+reported` counts, for each command, how many of its runs or stages came without a counter.
+Arms with the same compiler are repeats, and `same_compiler_as` names the first of them: what
+differs between those is noise. Only arms with different compilers show a change.
+
 Timed commands never pass `--report-phases`. Every plan ends with a pass of its own, `diagnostic`,
 that repeats the first pass's compiler commands with it from an empty cache, and each of its rows names the
 timed case it `diagnoses`. Its `drill` has:
@@ -350,6 +360,7 @@ timed case it `diagnoses`. Its `drill` has:
 | `children_overlap` | whether the stages within share the clock; when true or null, `exclusive_ns` is null |
 | `worker_work_ns`, `queue_ns`, `cpu_ns` | threads' elapsed time added up, waits included; their waiting; processor time |
 | `bytes_read`, `bytes_written`, `bytes_unclassified` | what the stage read or wrote |
+| `count` | how many things the stage went through, such as files or definitions |
 | `heap_change_bytes` | how much more the main thread held after the stage, not its peak |
 | `cache[].lookup` | `hit`, `miss`, `mixed`, `none` for no lookups, or `not_asked` |
 | `cache[].misses_unexplained`, `reasons_unknown` | misses and rechecked bodies without a reason |
