@@ -418,6 +418,14 @@ static void verify_extended_bins_and_slabs(void) {
     assert(hirsel_core_frame_admit(ctx, 32UL << 20, false).pointer);
     hirsel_core_frame_refund(ctx, 32UL << 20);
     hirsel_core_context_free(ctx);
+
+    // Slabs that close with every slot returned leave with their context.
+#ifdef __x86_64__
+    unsigned char vec;
+    uintptr_t page = ~((uintptr_t)sysconf(_SC_PAGESIZE) - 1);
+    assert(mincore((void *)((uintptr_t)held[0] & page), 1, &vec) == -1 && errno == ENOMEM);
+    assert(mincore((void *)((uintptr_t)held[HELD - 1] & page), 1, &vec) == -1 && errno == ENOMEM);
+#endif
 }
 
 int main(int argc, char **argv) {
