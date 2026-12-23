@@ -1614,7 +1614,9 @@ fn probe_then_read_front_twice(take stream: Socket) -> Result[Bytes, NetError] w
 }
 
 @test
-fn front_read_after_a_probe_grants_the_rest_of_its_room(tasks: Tasks) -> Result[(), u64] waits {
+fn front_read_after_a_probe_grants_at_least_the_rest_of_its_room(
+    tasks: Tasks,
+) -> Result[(), u64] waits {
     let (network, take port) = provide.net(bytes 131072u64)
     let (output, events): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
     let service = task.spawn(
@@ -1650,12 +1652,12 @@ fn front_read_after_a_probe_grants_the_rest_of_its_room(tasks: Tasks) -> Result[
     )
     let stream = result.unwrap(front_virtual_socket(network))
     let reader = task.spawn(tasks, bytes 65536u64, take stream, probe_then_read_front_twice)
-    for (allowance, data) in [(1u64, b"a"), (7u64, b"b")] {
+    for (least, most, data) in [(1u64, 1u64, b"a"), (7u64, 1024u64, b"b")] {
         let msg = law_front_queued(result.unwrap(channel.receive(events)))
         let Credit(1u64, n) = msg else {
             return Error(1u64)
         }
-        assert(n == allowance)
+        assert(n >= least && n <= most)
         send_law_front_frame(mut control_input, Chunk([(1u64, 1u64)], clone(data)))
     }
     let Ok(Ok(data)) = task.join(take reader) else {
@@ -1667,6 +1669,132 @@ fn front_read_after_a_probe_grants_the_rest_of_its_room(tasks: Tasks) -> Result[
     let ReleaseExchange(1u64) = law_front_queued(result.unwrap(channel.receive(events))) else {
         return Error(5u64)
     }
+    let _ = take control_input
+    result.unwrap(task.join(take service))
+    Ok(())
+}
+
+type PausedFrontReader: send {
+    stream: Socket,
+    paused: Sender[()],
+    resume: Receiver[()],
+}
+
+fn read_front_after_a_pause(take job: PausedFrontReader) -> Bytes waits {
+    let PausedFrontReader(stream: take stream, paused: take paused, resume: take resume) = take job
+    let (take source, take held) = net.split(take stream)
+    let mut input = take source
+    let mut all: Bytes = list.new()
+    loop {
+        let mut part: Bytes = list.with_capacity(8u64)
+        let Ok(count) = host.recv_bounded(mut input, mut part, 8u64, Never) else {
+            break
+        }
+        if count == 0u64 {
+            break
+        }
+        let first = list.len(all) == 0u64
+        list.append(mut all, part)
+        if first {
+            result.unwrap(channel.send(paused, ()))
+            result.unwrap(channel.receive(resume))
+        }
+    }
+    let _ = take held
+    take all
+}
+
+fn law_front_sequence(from: u64, count: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(count)
+    for value in from .. from + count {
+        list.push(mut data, int.narrow(value))
+    }
+    take data
+}
+
+@test
+fn front_reads_stay_whole_and_bounded_from_an_uneven_start_to_a_close(
+    tasks: Tasks,
+) -> Result[(), u64] waits {
+    let window = 8u64
+    let (network, take port) = provide.net(bytes 131072u64)
+    let (output, events): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
+    let service = task.spawn(
+        tasks,
+        bytes 1048576u64,
+        FrontService(
+            wire: None,
+            wire_routes: None,
+            port: take port,
+            output: take output,
+            maximum: window,
+            wide: 0u64,
+            frame: 1052u64,
+            slots: 1u64,
+        ),
+        serve_front,
+    )
+    let mut control_input = result.unwrap(front_service_input(network))
+    let mut sent = 3u64
+    send_law_front_frame(
+        mut control_input,
+        Open(
+            session: 1u64,
+            peer: host_front_peer(std.net.localhost(8000u16)),
+            method: b"POST",
+            uri: b"/",
+            route_key: None,
+            accepted_ns: 0u64,
+            trace: None,
+            caller: None,
+            credential: list.new(),
+            early: law_front_sequence(0u64, sent),
+        ),
+    )
+    let stream = result.unwrap(front_virtual_socket(network))
+    let (paused, pauses): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let (resume, resumes): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let reader = task.spawn(
+        tasks,
+        bytes 65536u64,
+        PausedFrontReader(stream: take stream, paused: take paused, resume: take resumes),
+        read_front_after_a_pause,
+    )
+    result.unwrap(channel.receive(pauses))
+    for round in 0u64 .. 6u64 {
+        let Credit(1u64, grant) = law_front_queued(result.unwrap(channel.receive(events))) else {
+            return Error(1u64)
+        }
+        assert(grant != 0u64 && grant <= window)
+        let half = (grant + 1u64) / 2u64
+        send_law_front_frame(
+            mut control_input,
+            Chunk([(1u64, half)], law_front_sequence(sent, half)),
+        )
+        sent += half
+        if round == 5u64 {
+            send_law_front_frame(mut control_input, Closed(1u64, Lost))
+            break
+        }
+        if grant > half {
+            send_law_front_frame(
+                mut control_input,
+                Chunk([(1u64, grant - half)], law_front_sequence(sent, grant - half)),
+            )
+            sent += grant - half
+        }
+        if round == 0u64 {
+            // The service has answered the whole grant, and its reader has not asked again.
+            let Error(Empty) = channel.try_receive(events) else {
+                return Error(2u64)
+            }
+            result.unwrap(channel.send(resume, ()))
+        }
+    }
+    let Ok(data) = task.join(take reader) else {
+        return Error(3u64)
+    }
+    assert(data == law_front_sequence(0u64, sent))
     let _ = take control_input
     result.unwrap(task.join(take service))
     Ok(())
