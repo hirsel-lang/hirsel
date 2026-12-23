@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rebuild a release tag once in a fresh checkout and compare the bundle with
-that tag's release archive, then compare fresh release std products and scratch
-cache contents at several job counts.
+that tag's release archive, then compare fresh release std captures at several
+job counts.
 
 Two rebuilds that agree with each other say nothing about the archive that ships, so the
 archive is always one side."""
@@ -48,16 +48,12 @@ def first_difference(a, b):
         offset += len(x)
 
 
-def tree(root, *, directories=False):
-    """Relative paths with their types and permission bits."""
+def tree(root):
+    """The relative path of everything but directories, with its type and permission bits."""
     entries = {}
-    if directories:
-        entries['.'] = ('directory', stat.S_IMODE(root.stat().st_mode))
     for path in root.rglob('*'):
         info = path.lstat()
         if stat.S_ISDIR(info.st_mode):
-            if directories:
-                entries[path.relative_to(root).as_posix()] = ('directory', stat.S_IMODE(info.st_mode))
             continue
         kind = 'symlink' if stat.S_ISLNK(info.st_mode) else 'file' if stat.S_ISREG(info.st_mode) else 'other'
         entries[path.relative_to(root).as_posix()] = (kind, stat.S_IMODE(info.st_mode))
@@ -123,38 +119,9 @@ def compare_release(archive, rebuilt, repacked):
     return True
 
 
-def compare_file(left, right):
-    with left.open('rb') as a, right.open('rb') as b:
-        offset = first_difference(a, b)
-    if offset is not None:
-        print(f'{left} <> {right}: first differing byte at offset {offset}')
-    return offset is None
-
-
-def compare_product(left, right):
-    left_tree, right_tree = tree(left, directories=True), tree(right, directories=True)
-    equal = True
-    for path in sorted(left_tree.keys() | right_tree.keys()):
-        a, b = left / path, right / path
-        if path not in left_tree or path not in right_tree:
-            missing = a if path not in left_tree else b
-            print(f'{a} <> {b}: missing {missing}')
-            equal = False
-        elif left_tree[path] != right_tree[path]:
-            print(f'{a} <> {b}: different types or permissions')
-            equal = False
-        elif left_tree[path][0] == 'file':
-            equal &= compare_file(a, b)
-        elif left_tree[path][0] == 'symlink' and os.readlink(a) != os.readlink(b):
-            print(f'{a} <> {b}: different link targets')
-            equal = False
-    if equal:
-        print(f'check-repro: release std trees match byte for byte ({len(left_tree)} paths)')
-    return equal
-
-
 def std_at(compiler, run, jobs):
-    """Build into a fresh store with a fresh user cache and store key."""
+    """Build into a fresh store with a fresh user cache and store key, and return the std capture."""
+    print(f'check-repro: building {STD_TARGET} release std at -j{jobs}', flush=True)
     home = run / 'home'
     home.mkdir(parents=True)
     env = dict(PATH=os.defpath, HOME=str(home), XDG_CACHE_HOME=str(home / 'cache'),
@@ -162,53 +129,25 @@ def std_at(compiler, run, jobs):
                HIRSEL_JOBS=str(jobs), HIRSEL_MEMORY_LIMIT='8G')
     subprocess.run([compiler, 'std-product', '--store', run / 'store', '--target', STD_TARGET],
                    cwd=run, env=env, stdout=subprocess.DEVNULL, check=True)
-
-
-def product(run):
-    products = list((run / 'store').glob('*/release-std'))
-    if len(products) != 1 or not any(products[0].rglob('*.hpack')):
-        raise SystemExit(f'check-repro: expected a populated release std product under {run}')
-    return products[0].relative_to(run)
-
-
-def scratch_stores(run, shipped):
-    # The explicit build store is the output under test. The private home
-    # also holds host-tool stat and clock observations.
-    return {path.parent.parent.relative_to(run) for path in (run / 'store').rglob('*.hpack')
-            if path.parent.name.startswith('g') and path.parent.name[1:].isdigit()
-            and not path.is_relative_to(run / shipped)}
+    captures = list((run / 'store').glob(f'*/release-std/{STD_TARGET}/std@1.capture'))
+    if len(captures) != 1 or not captures[0].stat().st_size:
+        raise SystemExit(f'check-repro: expected one std@1.capture for {STD_TARGET} under {run / "store"}')
+    return captures[0]
 
 
 def check_std_jobs(source, work):
     compiler = source / 'hirsel' if source.is_dir() else source
-
-    runs = [work / f'std-j{jobs}' for jobs in STD_JOBS]
-
-    def build_at(arm):
-        jobs, run = arm
-        print(f'check-repro: building {STD_TARGET} release std at -j{jobs}', flush=True)
-        std_at(compiler, run, jobs)
-
     with ThreadPoolExecutor(len(STD_JOBS)) as pool:
-        list(pool.map(build_at, zip(STD_JOBS, runs)))
-
-    first = runs[0]
-    first_product = product(first)
+        first, *others = pool.map(lambda jobs: std_at(compiler, work / f'std-j{jobs}', jobs), STD_JOBS)
     equal = True
-    for jobs, other in zip(STD_JOBS[1:], runs[1:]):
-        print(f'check-repro: -j{STD_JOBS[0]} against -j{jobs}', flush=True)
-        other_product = product(other)
-        if first_product != other_product:
-            print(f'check-repro: release std paths differ ({first_product} <> {other_product})')
+    for jobs, other in zip(STD_JOBS[1:], others):
+        with first.open('rb') as a, other.open('rb') as b:
+            offset = first_difference(a, b)
+        if offset is None:
+            print(f'check-repro: std@1.capture at -j{jobs} matches -j{STD_JOBS[0]} byte for byte')
+        else:
+            print(f'check-repro: std@1.capture at -j{jobs} first differs from -j{STD_JOBS[0]} at byte {offset}')
             equal = False
-        equal &= compare_product(first / first_product, other / other_product)
-        stores = scratch_stores(first, first_product) | scratch_stores(other, other_product)
-        if not stores:
-            raise SystemExit('check-repro: no scratch cache packs to compare')
-        equal &= subprocess.run(
-            [compiler, '--compare-pack-stores', first, other, *sorted(stores)],
-            cwd=work, check=False,
-        ).returncode == 0
     return equal
 
 

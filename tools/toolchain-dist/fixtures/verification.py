@@ -564,6 +564,8 @@ def archive(op, args):
             return hashlib.sha256(b''.join(pack['final_chunks'](stream))).hexdigest()
     elif op == 'compare':
         return runpy.run_path(str(DIST / 'check-repro'))['compare_release'](Path(args[0]), prefix, Path(args[1]))
+    elif op == 'jobs':
+        return runpy.run_path(str(DIST / 'check-repro'))['check_std_jobs'](Path(args[0]).resolve(), Path(args[1]).resolve())
     elif op == 'contents':
         with tarfile.open(args[0], 'r|gz') as stream:
             return [[m.name, hashlib.sha256(stream.extractfile(m).read()).hexdigest() if m.isfile()

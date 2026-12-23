@@ -462,7 +462,7 @@ reporting the first differing byte offset in each changed file, starting at zero
 The tag's own packer stages the fixture pair and produces a fresh host archive
 without a fragment cache. When the members match, the compressed length and
 SHA-256 must also match the supplied release archive. Run it inside the release image, as the `repro` job does.
-It then builds the host release std at 1, 2 and 8 jobs. It compares release std
-paths and bytes, and the scratch build stores by their visible keys and exact
-payload bytes. `check-repro --output DIR --std-jobs PREFIX_OR_COMPILER` runs
-only this jobs comparison with an installed bundle or a build-tree compiler.
+It then builds the host release std at 1, 2 and 8 jobs and compares the
+`std@1.capture` files byte for byte. `check-repro --output DIR --std-jobs
+PREFIX_OR_COMPILER` runs only this jobs comparison with an installed bundle or a
+build-tree compiler.
