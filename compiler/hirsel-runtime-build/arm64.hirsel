@@ -13,18 +13,47 @@ fn instruction(apple: bool, mut code: Bytes, x86: Bytes, op: u64) {
 }
 
 fn arm_constant(mut code: Bytes, reg: u64, value: u64) {
-    let mut bits = value
+    let mut ones = 0u64
+    let mut zeros = 0u64
     for part in 0u64 .. 4u64 {
-        if bits == 0 && part > 0 {
-            break
+        let half = value >> part * 16 & 65535
+        if half == 0 {
+            zeros += 1
+        } else if half == 65535 {
+            ones += 1
         }
-        let base = if part == 0 {
-            0xd2800000u64
+    }
+    // Start from zeros or from ones and place each half that differs.
+    let rest = if ones > zeros {
+        65535u64
+    } else {
+        0u64
+    }
+    let mut first = true
+    for part in 0u64 .. 4u64 {
+        let half = value >> part * 16 & 65535
+        if half == rest {
+            continue
+        }
+        let (base, bits) = if !first {
+            (0xf2800000u64, half) // movk
+        } else if rest == 0 {
+            (0xd2800000u64, half) // movz
         } else {
-            0xf2800000u64
+            (0x92800000u64, half ^ 65535) // movn
         }
-        arm_op(mut code, base + part * 0x200000 + (bits & 65535) * 32 + reg)
-        bits = bits >> 16
+        arm_op(mut code, base + part * 0x200000 + bits * 32 + reg)
+        first = false
+    }
+    if first {
+        arm_op(
+            mut code,
+            if rest == 0 {
+                0xd2800000 + reg
+            } else {
+                0x92800000 + reg
+            },
+        )
     }
 }
 
@@ -39,9 +68,8 @@ fn emit_immediate(apple: bool, mut code: Bytes, v: u64) {
 fn emit_pointer_offset(apple: bool, mut code: Bytes, n: u64) {
     if !apple {
         advance(mut code, n)
-    } else if n != 0 {
-        arm_constant(mut code, 12, n)
-        arm_op(mut code, 0x8b0c0129)
+    } else {
+        arm_shift_by(mut code, 9, 9, n, false)
     }
 }
 
@@ -129,11 +157,12 @@ fn boolean_jump(apple: bool, mut code: Bytes, zero: bool) -> u64 {
         arm_op(
             mut code,
             if zero {
-                0xb5000049u64
+                0xb4000009u64
             } else {
-                0xb4000049u64
+                0xb5000009u64
             },
         )
+        return list.len(code) - 4
     } else {
         if zero {
             return branch_false(mut code)
@@ -147,8 +176,15 @@ fn emit_patch_forward(apple: bool, mut code: Bytes, at: u64) {
     if !apple {
         patch_forward(mut code, at)
     } else {
-        let op: u32 = int.narrow(0x14000000 + (list.len(code) - at) / 4)
-        list.set_word_le(mut code, at, op)
+        // An empty hole is a plain jump. Another holds its condition.
+        let words = (list.len(code) - at) / 4
+        let held: u64 = int.widen(list.word_le::[u32](code, at))
+        let op = if held == 0 {
+            0x14000000 + words
+        } else {
+            held + words * 32
+        }
+        list.set_word_le(mut code, at, int.narrow::[u64, u32](op))
     }
 }
 
@@ -196,12 +232,9 @@ fn arm_float(mut code: Bytes, reg: u64, to_fp: bool) {
     }
 }
 
-fn emit_binary(apple: bool, mut code: Bytes, op: u8, k: Kind) -> Result[Kind, String] {
-    if !apple {
-        return binary(mut code, op, k)
-    }
+fn arm_binary(mut code: Bytes, op: u8, k: Kind) -> Result[Kind, String] {
     let fp = floating(k)
-    if !fp && !integer(k) && !(k == Truth && (op == source.syntax.EQ || op == source.syntax.NE)) {
+    if !fp && !integer(k) {
         return Error("invalid runtime operands")
     }
     let precision = if k == Double {
@@ -212,26 +245,6 @@ fn emit_binary(apple: bool, mut code: Bytes, op: u8, k: Kind) -> Result[Kind, St
     if fp {
         arm_float(mut code, 0, true)
         arm_op(mut code, 0x9e670141)
-    }
-    if op >= source.syntax.EQ && op <= source.syntax.GE {
-        let conditions: Bytes = if fp {
-            [0, 1, 4, 9, 12, 10]
-        } else if signed(k) {
-            [0, 1, 11, 13, 12, 10]
-        } else {
-            [0, 1, 3, 9, 8, 2]
-        }
-        let cc: u64 = int.widen(conditions[int.widen::[u8, u64](op - source.syntax.EQ)])
-        arm_op(
-            mut code,
-            if fp {
-                0x1e212000 + precision
-            } else {
-                0xeb0a013fu64
-            },
-        )
-        arm_op(mut code, 0x9a9f07e9 + (cc ^ 1) * 4096)
-        return Ok(Truth)
     }
     if fp {
         let insn: u64 = if op == source.syntax.ADD {
@@ -271,7 +284,9 @@ fn emit_binary(apple: bool, mut code: Bytes, op: u8, k: Kind) -> Result[Kind, St
         }
         arm_op(mut code, insn)
     }
-    arm_normalize(mut code, k)
+    if !fits(op) {
+        arm_normalize(mut code, k)
+    }
     Ok(k)
 }
 
@@ -299,16 +314,28 @@ fn arm_access_at(mut code: Bytes, read: bool, size: u64, addr: u64, off: u64, re
 }
 
 fn arm_index(mut code: Bytes, count: u64, stride: u64) {
-    if count == 0 {
-        arm_op(mut code, 0xf940054c)
+    if count != 0 && count < 4096 {
+        arm_op(mut code, 0xf100013f + count * 1024) // cmp x9, #count
     } else {
-        arm_constant(mut code, 12, count)
+        if count == 0 {
+            arm_op(mut code, 0xf940054c)
+        } else {
+            arm_constant(mut code, 12, count)
+        }
+        arm_op(mut code, 0xeb0c013f)
     }
-    arm_op(mut code, 0xeb0c013f)
     arm_op(mut code, 0x54000043)
     arm_op(mut code, 0xd4200000)
     if count == 0 {
         arm_op(mut code, 0xf940014a)
+    }
+    let mut bits = 0u64
+    while bits < 63 && 1 << bits < stride {
+        bits += 1
+    }
+    if 1 << bits == stride {
+        arm_op(mut code, 0x8b090149 + bits * 1024) // add x9, x10, x9, lsl #bits
+        return
     }
     arm_constant(mut code, 12, stride)
     arm_op(mut code, 0x9b0c2929)
@@ -498,23 +525,22 @@ fn arm_intrinsic(
     name: String,
     count: u64,
     order: String,
-    base: u64,
+    from: List[Operand],
     linux: bool,
 ) -> Result[Kind, String] {
     if name == "syscall" && count > 0 {
-        arm_spill(
+        arm_fetch(
             mut code,
-            base,
+            from[0],
             if linux {
                 8
             } else {
                 16
             },
-            true,
         )
         for i in 0u64 .. 6u64 {
             if i + 1 < count {
-                arm_spill(mut code, base + i + 1, i, true)
+                arm_fetch(mut code, from[i + 1], i)
             } else {
                 arm_constant(mut code, i, 0)
             }
@@ -529,7 +555,7 @@ fn arm_intrinsic(
         return Ok(Word)
     }
     for i in 0u64 .. count {
-        arm_spill(mut code, base + i, i, true)
+        arm_fetch(mut code, from[i], i)
     }
     if name == "sha256_hw" && count == 4 {
         source.crypto_emit.arm64_sha256(mut code)

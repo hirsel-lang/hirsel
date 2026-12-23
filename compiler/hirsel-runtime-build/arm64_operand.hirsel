@@ -1,0 +1,336 @@
+// Loads the value of an operand.
+fn arm_fetch(mut code: Bytes, from: Operand, reg: u64) {
+    match from {
+        Fixed(v) => arm_constant(mut code, reg, v),
+        Slot(slot) => arm_spill(mut code, slot, reg, true),
+    }
+}
+
+fn emit_fetch(apple: bool, mut code: Bytes, mut frame: Frame, from: Operand, reg: u8) {
+    if apple {
+        arm_fetch(mut code, from, 9 + int.widen::[u8, u64](reg))
+    } else {
+        fetch(mut code, mut frame, from, reg)
+    }
+}
+
+// Moves the accumulator to the register of the right operand.
+fn emit_second(apple: bool, mut code: Bytes) {
+    if apple {
+        arm_op(mut code, 0xaa0903ea) // mov x10, x9
+    } else {
+        from_rax(mut code, 1)
+    }
+}
+
+// x`to` = x`from` + v, or - v. Uses x12 for a constant beyond 24 bits.
+fn arm_shift_by(mut code: Bytes, to: u64, from: u64, v: u64, down: bool) {
+    let regs = from * 32 + to
+    let op = if down {
+        0xd1000000u64
+    } else {
+        0x91000000u64
+    }
+    if v >= 1 << 24 {
+        arm_constant(mut code, 12, v)
+        arm_op(mut code, op - 0x6000000 + 12 * 65536 + regs)
+        return
+    }
+    if v % 4096 != 0 {
+        arm_op(mut code, op + v % 4096 * 1024 + regs)
+    }
+    if v >= 4096 {
+        let base = if v % 4096 != 0 {
+            to
+        } else {
+            from
+        }
+        arm_op(mut code, op + 0x400000 + v / 4096 * 1024 + base * 32 + to)
+    }
+}
+
+// Reads or writes x`reg` at x`base` + `off`. Adds an offset out of reach to the base.
+fn arm_access_far(mut code: Bytes, read: bool, size: u64, base: u64, off: u64, reg: u64) {
+    if off % size == 0 && off / size < 4096 {
+        arm_access_at(mut code, read, size, base, off, reg)
+        return
+    }
+    arm_shift_by(mut code, base, base, off, false)
+    arm_access(mut code, read, size, base, reg)
+}
+
+// The rotation and length fields of a 64-bit logical immediate that is one run of ones.
+fn arm_run(v: u64) -> Option[u64] {
+    if v == 0 || v == NOW {
+        return None
+    }
+    let mut start = 0u64
+    let mut bits = v
+    // Rotate a run that wraps so that it starts at bit zero.
+    while bits & 1 == 0 || bits >> 63 == 1 {
+        bits = bits >> 1 | bits << 63
+        start += 1
+        if start == 64 {
+            return None
+        }
+    }
+    let mut len = 0u64
+    while bits & 1 == 1 {
+        bits = bits >> 1
+        len += 1
+    }
+    if bits != 0 {
+        return None
+    }
+    Some((64 - start) % 64 * 65536 + (len - 1) * 1024)
+}
+
+// x9 = x9 op v where one instruction takes the constant.
+fn arm_fold(mut code: Bytes, op: u8, k: Kind, v: u64) -> bool {
+    let back = int.wrapping_sub(0u64, v)
+    if op == source.syntax.ADD || op == source.syntax.SUB {
+        let down = op == source.syntax.SUB
+        if v < 1 << 24 {
+            arm_shift_by(mut code, 9, 9, v, down)
+        } else if back < 1 << 24 {
+            arm_shift_by(mut code, 9, 9, back, !down)
+        } else {
+            return false
+        }
+        return true
+    }
+    let shift = v & 63
+    if op == source.syntax.SHL {
+        // lsl x9, x9, #shift
+        arm_op(mut code, 0xd3400129 + (64 - shift) % 64 * 65536 + (63 - shift) * 1024)
+        return true
+    }
+    if op == source.syntax.SHR {
+        let base = if signed(k) {
+            0x9340fd29u64
+        } else {
+            0xd340fd29u64
+        }
+        arm_op(mut code, base + shift * 65536)
+        return true
+    }
+    if op == source.syntax.MUL && v != 0 && v & (v - 1) == 0 {
+        let mut bits = 0u64
+        while v >> bits != 1 {
+            bits += 1
+        }
+        return arm_fold(mut code, source.syntax.SHL, k, bits)
+    }
+    let base = if op == source.syntax.BIT_AND {
+        0x92400129u64
+    } else if op == source.syntax.BIT_OR {
+        0xb2400129u64
+    } else if op == source.syntax.BIT_XOR {
+        0xd2400129u64
+    } else {
+        return false
+    }
+    let Some(field) = arm_run(v) else {
+        return false
+    }
+    arm_op(mut code, base + field)
+    true
+}
+
+// Sets the flags for a comparison and returns the condition that holds when it does.
+fn arm_compare(
+    m: source.syntax.Module,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[u64, String] {
+    let (k, right) = operands(m, op, l, r, mut frame, mut image)?
+    if let Some(Fixed(v)) = right && !floating(k) {
+        let back = int.wrapping_sub(0u64, v)
+        if v < 4096 {
+            arm_op(mut image.code, 0xf100013f + v * 1024) // cmp x9, #v
+            return arm_condition(op, k)
+        }
+        if back < 4096 {
+            arm_op(mut image.code, 0xb100013f + back * 1024) // cmn x9, #back
+            return arm_condition(op, k)
+        }
+    }
+    if let Some(with) = right {
+        arm_fetch(mut image.code, with, 10)
+    }
+    if floating(k) {
+        arm_float(mut image.code, 0, true)
+        arm_op(mut image.code, 0x9e670141)
+    }
+    arm_op(
+        mut image.code,
+        if k == Double {
+            0x1e612000u64
+        } else if k == Single {
+            0x1e212000u64
+        } else {
+            0xeb0a013fu64
+        },
+    )
+    arm_condition(op, k)
+}
+
+fn arm_condition(op: u8, k: Kind) -> Result[u64, String] {
+    if !floating(k)
+        && !integer(k)
+        && !(k == Truth && (op == source.syntax.EQ || op == source.syntax.NE)) {
+        return Error("invalid runtime operands")
+    }
+    let conditions: Bytes = if floating(k) {
+        [0, 1, 4, 9, 12, 10]
+    } else if signed(k) {
+        [0, 1, 11, 13, 12, 10]
+    } else {
+        [0, 1, 3, 9, 8, 2]
+    }
+    Ok(int.widen(conditions[int.widen::[u8, u64](op - source.syntax.EQ)]))
+}
+
+// Jumps to the returned hole when the comparison is `want`.
+fn arm_jump(
+    m: source.syntax.Module,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    want: bool,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[u64, String] {
+    let mut cc = arm_compare(m, op, l, r, mut frame, mut image)?
+    if !want {
+        cc = cc ^ 1
+    }
+    let at = list.len(image.code)
+    if cc < 2 && list.word_le::[u32](image.code, at - 4) == 0xf100013f {
+        // cbz or cbnz x9 in place of cmp x9, #0
+        list.set_word_le(
+            mut image.code,
+            at - 4,
+            int.narrow::[u64, u32](0xb4000009 + cc * 0x1000000),
+        )
+        return Ok(at - 4)
+    }
+    arm_op(mut image.code, 0x54000000 + cc)
+    Ok(at)
+}
+
+fn arm_arithmetic(
+    m: source.syntax.Module,
+    op: u8,
+    l: source.syntax.ExprId,
+    r: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Kind, String] {
+    if comparison(op) {
+        let cc = arm_compare(m, op, l, r, mut frame, mut image)?
+        arm_op(mut image.code, 0x9a9f07e9 + (cc ^ 1) * 4096) // cset x9, cc
+        return Ok(Truth)
+    }
+    let (k, right) = operands(m, op, l, r, mut frame, mut image)?
+    if let Some(with) = right {
+        if let Fixed(v) = with && integer(k) {
+            if arm_fold(mut image.code, op, k, v) {
+                if !fits(op) {
+                    arm_normalize(mut image.code, k)
+                }
+                return Ok(k)
+            }
+        }
+        arm_fetch(mut image.code, with, 10)
+    }
+    arm_binary(mut image.code, op, k)
+}
+
+// Whether the result of two extended integers is extended already.
+fn fits(op: u8) -> bool {
+    op == source.syntax.BIT_AND
+        || op == source.syntax.BIT_OR
+        || op == source.syntax.BIT_XOR
+        || op == source.syntax.SHR
+}
+
+// A plain load or store. None leaves the call to the general path.
+fn arm_memory(
+    m: source.syntax.Module,
+    name: String,
+    start: u64,
+    count: u64,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[Option[Kind], String] {
+    if let Some(width) = access_width(name, "load") {
+        if count != 1 {
+            return Ok(None)
+        }
+        let off = arm_address_of(m, m.args[start].value, mut frame, mut image)?
+        arm_access_far(mut image.code, true, width / 8, 9, off, 9)
+        return Ok(Some(Word))
+    }
+    let Some(width) = access_width(name, "store") else {
+        return Ok(None)
+    }
+    if count != 2 {
+        return Ok(None)
+    }
+    let to = m.args[start].value
+    let value = m.args[start + 1].value
+    if let Some((from, k, _)) = operand(m, value, frame, mut image) {
+        if !integer(k) && k != Truth {
+            return Error("expected integer intrinsic argument")
+        }
+        let off = arm_address_of(m, to, mut frame, mut image)?
+        arm_store_operand(mut image.code, width / 8, from, off)
+        return Ok(Some(Void))
+    }
+    let base = frame.slots
+    let (slot, off) = if let Some(known) = fixed_address(m, to, true, frame, mut image) {
+        known
+    } else {
+        let spill = reserve(mut frame, 1)?
+        let (_, off) = address(m, to, mut frame, mut image)?
+        arm_spill(mut image.code, spill, 9, false)
+        (spill, off)
+    }
+    let k = expression(m, value, mut frame, mut image)?
+    if !integer(k) && k != Truth {
+        return Error("expected integer intrinsic argument")
+    }
+    arm_spill(mut image.code, slot, 10, true)
+    arm_access_far(mut image.code, false, width / 8, 10, off, 9)
+    frame.slots = base
+    Ok(Some(Void))
+}
+
+// Leaves an address in x9 and returns the constant still to add.
+fn arm_address_of(
+    m: source.syntax.Module,
+    e: source.syntax.ExprId,
+    mut frame: Frame,
+    mut image: Image,
+) -> Result[u64, String] {
+    if let Some((slot, off)) = fixed_address(m, e, false, frame, mut image) {
+        arm_spill(mut image.code, slot, 9, true)
+        return Ok(off)
+    }
+    let (_, off) = address(m, e, mut frame, mut image)?
+    Ok(off)
+}
+
+// [x9 + off] = from
+fn arm_store_operand(mut code: Bytes, size: u64, from: Operand, off: u64) {
+    let mut reg = 31u64
+    if from != Fixed(0) {
+        reg = 11
+        arm_fetch(mut code, from, reg)
+    }
+    arm_access_far(mut code, false, size, 9, off, reg)
+}
