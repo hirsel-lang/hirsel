@@ -3,8 +3,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,6 +14,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -28,6 +31,7 @@ typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
 typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+extern void hirsel_core_sha256_blocks(uint32_t *, const uint8_t *, uint64_t);
 extern uint8_t hirsel_core_os_run(Word *, View *, Entry);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
@@ -80,6 +84,35 @@ static int respond(uint8_t tag, const void *p, Word n) {
     return 0;
 }
 
+// A guest request the worker answers with `tag` and a body of `size` bytes that begins
+// with the worker's own process id, so equal ids mean one worker. With `gate` set it first
+// connects to that program and waits for a byte.
+typedef struct { char kind; uint8_t tag; uint16_t salt; uint32_t gate; Word size; } Guest;
+
+static unsigned char *body(pid_t pid, Word size) {
+    unsigned char *p = malloc(size);
+    for (Word i = 0; i < size; ++i) p[i] = (unsigned char)(i * 7 + (i >> 8) + pid);
+    memcpy(p, &(Word){pid}, 8);
+    return p;
+}
+
+static socklen_t gate_name(struct sockaddr_un *name, uint32_t pid) {
+    *name = (struct sockaddr_un){.sun_family = AF_UNIX};
+    return offsetof(struct sockaddr_un, sun_path) + 1 + sprintf(name->sun_path + 1, "hirsel-compiler-%u", pid);
+}
+
+static int guest(const Guest *g) {
+    if (g->gate) {
+        struct sockaddr_un name;
+        socklen_t n = gate_name(&name, g->gate);
+        int gate = socket(AF_UNIX, SOCK_STREAM, 0);
+        char byte;
+        if (connect(gate, (void *)&name, n)) return 99;
+        full(gate, &byte, 1);
+    }
+    return respond(g->tag, body(getpid(), g->size), g->size);
+}
+
 // The first request byte picks what the worker does. A successful reply is every byte it
 // read after its header, so the program sees exactly what crossed.
 static int worker(int argc, char **argv) {
@@ -120,6 +153,7 @@ static int worker(int argc, char **argv) {
     case 'l': put(1, "\0\5\0\0\0\0\0\0\0abc", 12); return 0;
     case 'r': return 103;
     case 'n': return respond(1, "no", 2);
+    case 'k': return guest((Guest *)seen);
     }
     if (head[0] == LIBRARY) put(1, "\377", 1);
     for (ssize_t r; (r = read(0, seen + n, cap - n)) != 0; n += r) if (r < 0) return 96;
@@ -162,6 +196,27 @@ static void take(Word ctx, Word socket, void *p, Word n) {
 
 static void request(Word ctx, Word call, const void *p, Word n) {
     give(ctx, call, &n, 8);
+    give(ctx, call, p, n);
+}
+
+static void digest(const unsigned char *p, Word n, unsigned char *out) {
+    uint32_t h[] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
+    unsigned char last[128] = {0};
+    Word rest = n % 64, size = rest < 56 ? 64 : 128;
+    hirsel_core_sha256_blocks(h, p, n / 64);
+    memcpy(last, p + n - rest, rest);
+    last[rest] = 0x80;
+    for (int i = 0; i < 8; ++i) last[size - 1 - i] = (unsigned char)(n * 8 >> (8 * i));
+    hirsel_core_sha256_blocks(h, last, size / 64);
+    for (int i = 0; i < 32; ++i) out[i] = (unsigned char)(h[i / 4] >> (24 - 8 * (i % 4)));
+}
+
+// Sends `p` under the key of `named`, which has the same length.
+static void claim(Word ctx, Word call, const void *named, const void *p, Word n) {
+    unsigned char key[32];
+    digest(named, n, key);
+    give(ctx, call, &(Word){n + 32}, 8);
+    give(ctx, call, key, 32);
     give(ctx, call, p, n);
 }
 
@@ -232,6 +287,272 @@ static void library(Word ctx) {
     finish(ctx, r.written);
 }
 
+static const char broken[] = "compiler worker stopped outside its protocol";
+static const char unmatched[] = "request does not match its key";
+static int gate;
+
+static Guest guest_of(uint16_t salt, uint8_t tag, Word size) {
+    return (Guest){'k', tag, salt, (uint32_t)getpid(), size};
+}
+
+static Word ask(Word ctx, Guest g) {
+    Word call = ok(begin(ctx, EVALUATE));
+    claim(ctx, call, &g, &g, sizeof g);
+    return call;
+}
+
+// The next worker to reach the gate.
+static int arrive(pid_t *pid) {
+    struct pollfd wait = {gate, POLLIN, 0};
+    struct ucred who;
+    socklen_t n = sizeof who;
+    assert(poll(&wait, 1, 20000) == 1);
+    int worker = accept(gate, NULL, NULL);
+    assert(worker >= 0 && !getsockopt(worker, SOL_SOCKET, SO_PEERCRED, &who, &n));
+    *pid = who.pid;
+    return worker;
+}
+
+static void pass(int worker) {
+    assert(write(worker, "", 1) == 1 && !close(worker));
+}
+
+static void answered_by(Word ctx, Word call, Guest g, pid_t pid) {
+    unsigned char *p = body(pid, g.size);
+    reply(ctx, call, g.tag, p, g.size);
+    free(p);
+}
+
+// The supervisor reads what earlier calls sent before it takes a new one, and a follower's
+// request one turn after its key.
+static void settle(Word ctx) {
+    for (int i = 0; i < 2; ++i) {
+        Word call = ok(begin(ctx, LIMITS));
+        request(ctx, call, "", 0);
+        reply(ctx, call, 0, limits, sizeof limits);
+    }
+}
+
+// Runs `g` in a new worker.
+static pid_t fresh(Word ctx, Guest g) {
+    pid_t pid;
+    Word call = ask(ctx, g);
+    pass(arrive(&pid));
+    answered_by(ctx, call, g, pid);
+    return pid;
+}
+
+static uint8_t shared(Word ctx, Word cfg, Word out) {
+    (void)cfg, (void)out;
+    ++runs;
+    pid_t pid, other;
+    Word calls[8], call;
+    int worker;
+
+    // A reply is kept when the guest ended or could never run, and only then.
+    for (uint8_t tag = 0; tag <= 17; ++tag) {
+        Guest g = guest_of(100 + tag, tag, 100);
+        pid = fresh(ctx, g);
+        if (tag == 0 || tag == 2 || (tag >= 11 && tag <= 14)) answered_by(ctx, ask(ctx, g), g, pid);
+        else assert(fresh(ctx, g) != pid);
+    }
+
+    // Requests of every padding, and one longer than a stream holds.
+    static const Word sizes[] = {55, 56, 63, 64, 119, 120, 128, 700001};
+    unsigned char *p = calloc(1, 700001);
+    for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        Guest g = guest_of(200, 0, 100);
+        memcpy(p, &g, sizeof g);
+        call = ok(begin(ctx, EVALUATE));
+        claim(ctx, call, p, p, sizes[i]);
+        pass(arrive(&pid));
+        answered_by(ctx, call, g, pid);
+        call = ok(begin(ctx, EVALUATE));
+        claim(ctx, call, p, p, sizes[i]);
+        answered_by(ctx, call, g, pid);
+    }
+    free(p);
+
+    // Callers at once share one worker, whatever it answers, and one may leave.
+    Guest g = guest_of(1, INPUT, 100);
+    for (int i = 0; i < 4; ++i) calls[i] = ask(ctx, g);
+    worker = arrive(&pid);
+    settle(ctx);
+    finish(ctx, calls[1]);
+    settle(ctx);
+    pass(worker);
+    answered_by(ctx, calls[0], g, pid);
+    answered_by(ctx, calls[2], g, pid);
+    answered_by(ctx, calls[3], g, pid);
+
+    // The first caller leaves with its request half sent, and the next sends its own.
+    g = guest_of(2, 0, 100);
+    unsigned char key[32];
+    digest((void *)&g, sizeof g, key);
+    calls[0] = ok(begin(ctx, EVALUATE));
+    give(ctx, calls[0], &(Word){sizeof g + 32}, 8);
+    give(ctx, calls[0], key, 32);
+    give(ctx, calls[0], &g, sizeof g / 2);
+    calls[1] = ask(ctx, g);
+    calls[2] = ask(ctx, g);
+    settle(ctx);
+    finish(ctx, calls[0]);
+    pass(arrive(&pid));
+    answered_by(ctx, calls[1], g, pid);
+    answered_by(ctx, calls[2], g, pid);
+
+    // It leaves once another has joined. The worker goes on until the last one leaves.
+    g = guest_of(3, 0, 100);
+    for (int i = 0; i < 2; ++i) {
+        calls[0] = ask(ctx, g);
+        calls[1] = ask(ctx, g);
+        worker = arrive(&pid);
+        settle(ctx);
+        finish(ctx, calls[0]);
+        settle(ctx);
+        if (i) {
+            pass(worker);
+            answered_by(ctx, calls[1], g, pid);
+        } else {
+            char byte;
+            finish(ctx, calls[1]);
+            assert(!read(worker, &byte, 1) && !close(worker));
+        }
+    }
+
+    // It leaves the queue before it has a seat.
+    Guest busy = guest_of(4, INPUT, 100);
+    call = ask(ctx, busy);
+    worker = arrive(&other);
+    g = guest_of(5, 0, 100);
+    calls[0] = ask(ctx, g);
+    calls[1] = ask(ctx, g);
+    settle(ctx);
+    finish(ctx, calls[0]);
+    settle(ctx);
+    pass(worker);
+    answered_by(ctx, call, busy, other);
+    pass(arrive(&pid));
+    answered_by(ctx, calls[1], g, pid);
+
+    // The worker dies. Everyone who waited is told, and the next request starts another.
+    g = guest_of(6, 0, 100);
+    for (int i = 0; i < 3; ++i) calls[i] = ask(ctx, g);
+    worker = arrive(&pid);
+    settle(ctx);
+    assert(!kill(pid, SIGKILL) && !close(worker));
+    for (int i = 0; i < 3; ++i) reply(ctx, calls[i], INTERNAL, broken, strlen(broken));
+    assert(fresh(ctx, g) != pid);
+
+    // A key for another request: from the first caller, with one waiting behind it, then for
+    // a running worker, then for a kept reply.
+    g = guest_of(7, 0, 100);
+    Guest forged = guest_of(8, 0, 100);
+    call = ask(ctx, busy);
+    worker = arrive(&other);
+    calls[0] = ok(begin(ctx, EVALUATE));
+    claim(ctx, calls[0], &g, &forged, sizeof g);
+    calls[1] = ask(ctx, g);
+    settle(ctx);
+    pass(worker);
+    answered_by(ctx, call, busy, other);
+    reply(ctx, calls[0], INTERNAL, unmatched, strlen(unmatched));
+    worker = arrive(&pid);
+    call = ok(begin(ctx, EVALUATE));
+    claim(ctx, call, &g, &forged, sizeof g);
+    reply(ctx, call, INTERNAL, unmatched, strlen(unmatched));
+    pass(worker);
+    answered_by(ctx, calls[1], g, pid);
+    call = ok(begin(ctx, EVALUATE));
+    claim(ctx, call, &g, &forged, sizeof g);
+    reply(ctx, call, INTERNAL, unmatched, strlen(unmatched));
+    fresh(ctx, forged);
+
+    // With the seat taken and the queue full of callers for one reply, a kept reply is
+    // still returned and another request is refused.
+    call = ask(ctx, busy);
+    worker = arrive(&other);
+    Guest same = guest_of(9, 0, 100);
+    for (Word i = 0; i < limits[QUEUE]; ++i) calls[i] = ask(ctx, same);
+    settle(ctx);
+    calls[limits[QUEUE]] = ok(begin(ctx, EVALUATE));
+    digest((const unsigned char *)&same, sizeof same, key);
+    give(ctx, calls[limits[QUEUE]], &(Word){sizeof same + 32}, 8);
+    give(ctx, calls[limits[QUEUE]], key, 32);
+    reply(ctx, calls[limits[QUEUE]], BUSY, "", 0);
+    reply(ctx, ok(begin(ctx, CHECK)), BUSY, "", 0);
+    answered_by(ctx, ask(ctx, g), g, pid);
+    pass(worker);
+    answered_by(ctx, call, busy, other);
+    pass(arrive(&pid));
+    for (Word i = 0; i < limits[QUEUE]; ++i) answered_by(ctx, calls[i], same, pid);
+
+    // Half a length and half a key hold up nobody.
+    calls[0] = ok(begin(ctx, EVALUATE));
+    give(ctx, calls[0], &(Word){sizeof g + 32}, 5);
+    calls[1] = ok(begin(ctx, EVALUATE));
+    give(ctx, calls[1], &(Word){sizeof g + 32}, 8);
+    give(ctx, calls[1], key, 16);
+    settle(ctx);
+    fresh(ctx, guest_of(10, 0, 100));
+    finish(ctx, calls[0]);
+    finish(ctx, calls[1]);
+    call = ok(begin(ctx, EVALUATE));
+    give(ctx, call, &(Word){31}, 8);
+    reply(ctx, call, INTERNAL, unmatched, strlen(unmatched));
+    call = ok(begin(ctx, EVALUATE));
+    give(ctx, call, &(Word){limits[RAW] + 4096 + 33}, 8);
+    reply(ctx, call, INPUT, "", 0);
+
+    // Four replies fill the bound. A fifth drops the one unused for longest.
+    Word quarter = limits[OUTPUT_BYTES] / 4 - 100;
+    pid_t first[4];
+    for (int i = 0; i < 4; ++i) first[i] = fresh(ctx, guest_of(20 + i, 0, quarter));
+    g = guest_of(20, 0, quarter);
+    answered_by(ctx, ask(ctx, g), g, first[0]);
+    fresh(ctx, guest_of(24, 0, quarter));
+    for (int i = 0; i < 4; ++i) {
+        if (i == 1) continue;
+        g = guest_of(20 + i, 0, quarter);
+        answered_by(ctx, ask(ctx, g), g, first[i]);
+    }
+    assert(fresh(ctx, guest_of(21, 0, quarter)) != first[1]);
+
+    // A reply that a slow caller is still reading keeps its room, so the next is not kept.
+    Word most = limits[OUTPUT_BYTES] - 100;
+    g = guest_of(30, 0, most);
+    Guest late = guest_of(31, 0, most);
+    pid = fresh(ctx, g);
+    call = ask(ctx, g);
+    settle(ctx);
+    other = fresh(ctx, late);
+    answered_by(ctx, call, g, pid);
+    answered_by(ctx, ask(ctx, g), g, pid);
+    settle(ctx);
+    pid = fresh(ctx, late);
+    assert(pid != other);
+    answered_by(ctx, ask(ctx, late), late, pid);
+    return 0;
+}
+
+// The table holds 1,024 replies. One more drops the one unused for longest.
+static uint8_t crowded(Word ctx, Word cfg, Word out) {
+    (void)cfg, (void)out;
+    ++runs;
+    pid_t first = 0, second = 0;
+    for (uint16_t i = 0; i < 1024; ++i) {
+        pid_t pid = fresh(ctx, guest_of(i, 0, 8));
+        if (i == 0) first = pid;
+        if (i == 1) second = pid;
+    }
+    Guest g = guest_of(0, 0, 8);
+    answered_by(ctx, ask(ctx, g), g, first);
+    fresh(ctx, guest_of(1024, 0, 8));
+    answered_by(ctx, ask(ctx, g), g, first);
+    assert(fresh(ctx, guest_of(1, 0, 8)) != second);
+    return 0;
+}
+
 static uint8_t served(Word ctx, Word cfg, Word out) {
     (void)out;
     ++runs;
@@ -255,10 +576,9 @@ static uint8_t served(Word ctx, Word cfg, Word out) {
     reply(ctx, call, INPUT, "", 0);
     free(source);
     call = ok(begin(ctx, EVALUATE));
-    request(ctx, call, "echo", 4);
+    claim(ctx, call, "echo", "echo", 4);
     reply(ctx, call, 0, "echo", 4);
 
-    static const char broken[] = "compiler worker stopped outside its protocol";
     check(ctx, "crash", INTERNAL, broken);
     check(ctx, "unanswered", INTERNAL, broken);
     check(ctx, "long", INTERNAL, broken);
@@ -287,6 +607,10 @@ static uint8_t overdue(Word ctx, Word cfg, Word out) {
     (void)cfg, (void)out;
     ++runs;
     check(ctx, "wait", WALL, "");
+    Word call = ok(begin(ctx, EVALUATE));
+    give(ctx, call, &(Word){64}, 8);
+    give(ctx, call, "half a key", 10);
+    reply(ctx, call, WALL, "", 0);
     return 0;
 }
 
@@ -526,6 +850,16 @@ int main(int argc, char **argv) {
     serve(argv[1], image, -1, absent);
     limits[WALL_MS] = 200;
     serve(argv[1], image, kit, overdue);
-    assert(runs == 7);
-    puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits and queue passed");
+    struct sockaddr_un name;
+    socklen_t n = gate_name(&name, (uint32_t)getpid());
+    gate = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(gate >= 0 && !bind(gate, (void *)&name, n) && !listen(gate, 16));
+    limits[WALL_MS] = base[WALL_MS];
+    limits[QUEUE] = 4;
+    limits[OUTPUT_BYTES] = 1 << 20;
+    serve(argv[1], image, kit, shared);
+    limits[OUTPUT_BYTES] = 1 << 23;
+    serve(argv[1], image, kit, crowded);
+    assert(runs == 9);
+    puts("Compiler binding, idle clocks, calls, producer credits, worker failures, limits, queue, shared workers and kept replies passed");
 }

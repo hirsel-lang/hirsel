@@ -472,6 +472,13 @@ form is a function of the toolchain and the archive and of no guest, so requests
 that share it learn nothing about each other from it. Workers read it and cannot
 write it.
 
+*The held form is not yet built.* `compiler.closure` keeps a copy of the
+archive in the program and checks only that its length is within `raw_bytes`. Each
+request that starts a worker sends the whole archive, and that worker verifies it and
+checks its packages again. A corrupt archive is therefore reported by the first request
+made under the `Closure`, and the held bytes count against the program, not against
+`output_bytes`.
+
 **Guest.** `sources` gives Hirsel source members of the archive's head package by
 relative path. A path that names an existing Hirsel member takes that member's
 place, and a new path adds a member. A path that names a member of another
@@ -578,10 +585,12 @@ take their ordinary byte and step charges, and the caller bounds them with
 
 **Request cache.** A designation keeps one cache of guest replies. The key is the
 digest of the whole request under the designation's toolchain identity, target and
-policy bits: the operation, the closure digest, each source path and text in path
-order, `module`, `export`, the pinned signature, and for `evaluate` the encoded
-input and both limits. Identical requests under one key yield the same reference,
-value, report or stop.
+policy bits: the operation, the closure digest, each source path and text in the order
+submitted, `module`, `export`, the pinned signature, and for `evaluate` the encoded
+input and both limits. Each part of variable length is preceded by its length, except
+the archive, which comes last. Two different requests therefore never digest the same
+bytes. The order counts because a report can point at the first source. Identical
+requests under one key yield the same reference, value, report or stop.
 
 | reply | cached |
 |---|---|
@@ -592,19 +601,38 @@ Requests for one key are single-flight: concurrent requests share one worker and
 receive its reply. A reply that is never cached is delivered to the requests that
 shared the worker, and the next request starts a new one.
 
-The cache belongs to its designation and lives in that designation's scratch
-storage. No other designation reads it. It ends with the designation, and nothing
+The digest a program sends is a claim. The supervisor computes its own from the request
+as it arrives, and keeps or shares a reply only when the two agree. Requests share a
+worker once its whole request has arrived and agreed. Until then the others wait, and
+when the first caller leaves, the next one sends its request to a new worker. A caller
+that leaves later does not stop a worker that others wait for. A waiting request takes a
+place in [`host.compiler.queue`](../operator-settings.md#host-compiler-queue) and no
+worker seat, and a full queue answers it `Busy`. A shared reply that is not kept holds
+its worker's seat until the last of its callers has read it, for at most the worker's
+`wall_ms`.
+
+A cached reply and a shared one charge the caller the steps a new worker would have
+charged, so a step count does not tell a caller that its reply was cached.
+
+The cache belongs to its designation and lives in the memory of that designation's
+supervisor. No other designation reads it. It ends with the designation, and nothing
 of it persists: a program that must keep a result across designations stores the
 source and closure digest, or the evaluated value, and never module bytes. Callers
 that share a designation can learn from timing that an identical request was made
 before. A program that must hide that holds one designation for each class of
-caller it keeps apart.
+caller it keeps apart, or puts a value of its own for each class in the input, so that
+no two classes make the same request. A `Secret` has no encoding, so it is never part of
+an input, but the cache cannot recognize sensitive data in plain bytes. A reply computed
+from such data stays in the supervisor's memory until it is dropped or the designation
+ends.
 
 **Stored modules.** Cached replies and stored module bytes count against the
 designation's `output_bytes`. Storing the same binding again consumes nothing. When
 a new reply needs room, the designation drops cached replies in least recently
 used order, where issuing a reply from the cache or admitting its module is a use.
-It never drops a module that a pool holds (PACK-6). A dropped module's reference
+It never drops a module that a pool holds (PACK-6), or a reply it is still sending. A
+cached reply counts in whole pages of memory, and the supervisor keeps at most 1,024. A
+reply that finds no room is delivered and not kept. A dropped module's reference
 answers `NotAdmitted` at `admit_module`, and compiling the same request again
 yields the same reference, which admits and loads. `Refused(Limit(Output))` is
 returned only when a single reply, or a closure, exceeds the room that dropping

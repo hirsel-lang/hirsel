@@ -536,7 +536,7 @@ Bounds the complete module source and export selection before opening scratch.
 
 Accepts a `u64` in bytes from 1 through 9223372036854775807. Defaults to 67108864 bytes.
 
-The supervisor refuses a module larger than this size.
+The supervisor refuses a module larger than this size. It also bounds the replies the supervisor keeps for [repeated guest requests](spec/packing.md#pack-3-the-compiler-service).
 
 <a id="host-compiler-diagnostics-bytes"></a>
 

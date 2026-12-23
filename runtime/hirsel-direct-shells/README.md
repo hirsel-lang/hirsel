@@ -1919,6 +1919,7 @@ task waits in the op or on either Socket.
 | 2 | check | the check request |
 | 3 | library input | the library manifest |
 | 4 | archive | u64 reply limit, u64 request length, request, archive |
+| 5 | guest evaluation | u64 request length, the request's SHA-256, request |
 
 A request is a u64 length and its bytes. The reply is a tag byte, a u64 length
 and its bytes, then end of stream. Every integer is little endian. The limits
