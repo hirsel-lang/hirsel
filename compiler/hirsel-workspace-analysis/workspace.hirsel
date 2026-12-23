@@ -234,114 +234,6 @@ fn select_published_closure(
     take out
 }
 
-fn stub_fn_body(mut m: source.syntax.Module, fi: u64, clear_result: bool) {
-    if clear_result {
-        m.functions[fi].result = None
-    }
-    let tok = m.functions[fi].name
-    let sp = source.lex.Span(start: source.syntax.token(m, tok).span.start, len: 0)
-    let empty_r = source.syntax.Range(start: 0, len: 0)
-    let blk = source.syntax.add_expr(
-        mut m.exprs,
-        source.syntax.Block(stmts: empty_r, tail: None, label: source.syntax.NO_TOKEN, token: tok),
-        sp,
-    )
-    let lp = source.syntax.add_expr(
-        mut m.exprs,
-        source.syntax.Loop(body: blk, limit: None, label: source.syntax.NO_TOKEN, token: tok),
-        sp,
-    )
-    m.functions[fi].body = lp
-}
-
-fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[(u64, bool)] {
-    let s: u64 = int.widen(sp.start)
-    let e: u64 = s + int.widen(sp.len)
-    for i in 0u64 .. list.len(m.functions) {
-        let f = view m.functions[i]
-        if f.body.index == source.syntax.NO_BODY {
-            continue
-        }
-        let bsp = source.syntax.expr_span(m, f.body)
-        let bs: u64 = int.widen(bsp.start)
-        let be: u64 = bs + int.widen(bsp.len)
-        if bs <= s && e <= be {
-            return Some((i, false))
-        }
-        let ns: u64 = int.widen(source.syntax.token(m, f.name).span.start)
-        if ns <= s && e <= bs {
-            return Some((i, true))
-        }
-    }
-    None
-}
-
-fn recover_partial_checked(
-    m: source.syntax.Module,
-    mut refused_fns: List[bool],
-    initial_err: Option[source.lex.Span],
-) -> Option[
-    (source.syntax.Module, hcompiler.check.Checked, List[bool], List[hcompiler.check.Refusal]),
-] {
-    let n = list.len(m.functions)
-    let mut m_partial = clone(m)
-    let mut cleared_res: List[bool] = list.new()
-    for _ in 0u64 .. n {
-        list.push(mut cleared_res, false)
-    }
-    let mut any_stubbed = false
-    for fi in 0u64 .. n {
-        if fi < list.len(refused_fns) && refused_fns[fi] {
-            stub_fn_body(mut m_partial, fi, false)
-            any_stubbed = true
-        }
-    }
-    if let Some(sp) = initial_err {
-        if let Some((fi, in_sig)) = fn_containing_span(m, sp) {
-            if !refused_fns[fi] || (in_sig && !cleared_res[fi]) {
-                refused_fns[fi] = true
-                if in_sig {
-                    cleared_res[fi] = true
-                }
-                stub_fn_body(mut m_partial, fi, in_sig)
-                any_stubbed = true
-            }
-        }
-    }
-    if !any_stubbed {
-        return None
-    }
-    let mut extra_refusals: List[hcompiler.check.Refusal] = list.new()
-    for _ in 0u64 .. 16u64 {
-        let mut scratch = hcompiler.check.session()
-        let mut trial = clone(m_partial)
-        match hcompiler.check.check_session(mut scratch, mut trial) {
-            Ok((take chk, _)) => {
-                let mut out_emits: List[bool] = list.new()
-                for fi in 0u64 .. n {
-                    list.push(mut out_emits, !refused_fns[fi])
-                }
-                return Some((take trial, take chk, take out_emits, take extra_refusals))
-            },
-            Error(take r) => {
-                let Some((fi, in_sig)) = fn_containing_span(m, r.span) else {
-                    return None
-                }
-                if refused_fns[fi] && (!in_sig || cleared_res[fi]) {
-                    return None
-                }
-                refused_fns[fi] = true
-                if in_sig {
-                    cleared_res[fi] = true
-                }
-                list.push(mut extra_refusals, take r)
-                stub_fn_body(mut m_partial, fi, in_sig)
-            },
-        }
-    }
-    None
-}
-
 fn manifest_error_member(directory: String, message: String) -> CachedMember {
     let (path, detail) = split_manifest_error(directory, message)
     let coverage = if string.starts_with(detail, "hirsel.lock is stale") || string.starts_with(detail, "hirsel.test.lock is stale") {
@@ -625,12 +517,23 @@ fn check_single_member(
         Some(take s) => s,
         None => hcompiler.check.session(),
     }
-    let mut m_inspect = clone(m)
+    let Inspection(
+        tree: take m_inspect,
+        observation: take observation,
+        checked: take whole,
+        entry: take refused_entry,
+    ) = inspect_member(mut session, m, entry)
     let mut rows: List[DiagnosticRow] = list.new()
-    let mut cached_checked: Option[hcompiler.check.Checked] = None
+    let mut cached_checked = take whole
     let mut cached_mod: Option[source.syntax.Module] = None
     let mut emits: List[bool] = list.new()
-    match hcompiler.driver.inspect(mut session, mut m_inspect) {
+    let mut refused_fns: List[bool] = list.new()
+    for _ in 0u64 .. list.len(m.functions) {
+        list.push(mut refused_fns, false)
+    }
+    let mut accepted = false
+    let mut stopped_at: Option[source.lex.Span] = None
+    match observation {
         Ok(obs) => {
             emits = clone(obs.emits)
             for bd in obs.diagnosis.bodies {
@@ -642,66 +545,42 @@ fn check_single_member(
                     }
                 }
             }
-            if list.is_empty(obs.refusals) {
-                let mut m_sem = clone(m)
-                match hcompiler.check.check_session_entry(mut session, mut m_sem, entry) {
-                    Ok((take chk, _)) => {
-                        cached_checked = Some(take chk)
-                        cached_mod = Some(take m_sem)
-                    },
-                    Error(r) => {
-                        if !project_manifest_finding(cap, member_dir, mut rows, r) {
-                            append_refusal_unique(m_inspect, is_single_root, mut rows, r)
-                        }
-                        cached_mod = Some(take m_inspect)
-                    },
-                }
-            } else {
-                let mut refused_fns: List[bool] = list.new()
-                for _ in 0u64 .. list.len(m.functions) {
-                    list.push(mut refused_fns, false)
-                }
-                for (ri, r) in obs.refusals {
-                    if let hcompiler.check.FunctionItem(fi) = ri {
-                        if fi < list.len(refused_fns) {
-                            refused_fns[fi] = true
-                        }
+            accepted = list.is_empty(obs.refusals)
+            for (ri, r) in obs.refusals {
+                if let hcompiler.check.FunctionItem(fi) = ri {
+                    if fi < list.len(refused_fns) {
+                        refused_fns[fi] = true
                     }
-                    append_refusal_unique(m_inspect, is_single_root, mut rows, r)
                 }
-                if let Some(
-                    (take mp, take chk, _, take extras),
-                ) = recover_partial_checked(m, mut refused_fns, None) {
-                    for er in extras {
-                        append_refusal_unique(m_inspect, is_single_root, mut rows, er)
-                    }
-                    cached_checked = Some(take chk)
-                    cached_mod = Some(take mp)
-                } else {
-                    cached_mod = Some(take m_inspect)
-                }
+                append_refusal_unique(m_inspect, is_single_root, mut rows, r)
             }
         },
         Error(r) => {
-            let err_span = r.span
+            stopped_at = Some(r.span)
             append_refusal_unique(m_inspect, is_single_root, mut rows, r)
-            let mut refused_fns: List[bool] = list.new()
-            for _ in 0u64 .. list.len(m.functions) {
-                list.push(mut refused_fns, false)
-            }
-            if let Some(
-                (take mp, take chk, take rec_emits, take extras),
-            ) = recover_partial_checked(m, mut refused_fns, Some(err_span)) {
-                for er in extras {
-                    append_refusal_unique(m_inspect, is_single_root, mut rows, er)
-                }
-                cached_checked = Some(take chk)
-                cached_mod = Some(take mp)
-                emits = take rec_emits
-            } else {
-                cached_mod = Some(take m_inspect)
-            }
         },
+    }
+    if let Some(r) = view refused_entry {
+        if !project_manifest_finding(cap, member_dir, mut rows, r) {
+            append_refusal_unique(m_inspect, is_single_root, mut rows, r)
+        }
+    }
+    if !accepted {
+        if let Some(
+            (take mp, take chk, take rec_emits, take extras),
+        ) = recover_partial_checked(mut session, m, mut refused_fns, stopped_at) {
+            for er in extras {
+                append_refusal_unique(m_inspect, is_single_root, mut rows, er)
+            }
+            cached_checked = Some(take chk)
+            cached_mod = Some(take mp)
+            if option.is_some(view stopped_at) {
+                emits = take rec_emits
+            }
+        }
+    }
+    if option.is_none(view cached_mod) {
+        cached_mod = Some(take m_inspect)
     }
     map.insert(mut ws.sessions, clone(member_dir), take session)
     let coverage = if list.is_empty(rows) {

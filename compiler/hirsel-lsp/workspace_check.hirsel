@@ -75,107 +75,6 @@ fn find_member_file(files: List[compiler.WorkspaceFile], path: String) -> Option
     None
 }
 
-fn stub_fn_body(mut m: source.syntax.Module, fi: u64, clear_result: bool) {
-    if clear_result {
-        m.functions[fi].result = None
-    }
-    let tok = m.functions[fi].name
-    let sp = source.lex.Span(start: source.syntax.token(m, tok).span.start, len: 0)
-    let empty_r = source.syntax.Range(start: 0, len: 0)
-    let blk = source.syntax.add_expr(
-        mut m.exprs,
-        source.syntax.Block(stmts: empty_r, tail: None, label: source.syntax.NO_TOKEN, token: tok),
-        sp,
-    )
-    let lp = source.syntax.add_expr(
-        mut m.exprs,
-        source.syntax.Loop(body: blk, limit: None, label: source.syntax.NO_TOKEN, token: tok),
-        sp,
-    )
-    m.functions[fi].body = lp
-}
-
-fn fn_containing_span(m: source.syntax.Module, sp: source.lex.Span) -> Option[(u64, bool)] {
-    let s: u64 = int.widen(sp.start)
-    let e: u64 = s + int.widen(sp.len)
-    for i in 0u64 .. list.len(m.functions) {
-        let f = view m.functions[i]
-        if f.body.index == source.syntax.NO_BODY {
-            continue
-        }
-        let bsp = source.syntax.expr_span(m, f.body)
-        let bs: u64 = int.widen(bsp.start)
-        let be: u64 = bs + int.widen(bsp.len)
-        if bs <= s && e <= be {
-            return Some((i, false))
-        }
-        let ns: u64 = int.widen(source.syntax.token(m, f.name).span.start)
-        if ns <= s && e <= bs {
-            return Some((i, true))
-        }
-    }
-    None
-}
-
-fn recover_partial_checked(
-    m: source.syntax.Module,
-    mut refused_fns: List[bool],
-    initial_err: Option[source.lex.Span],
-) -> Option[
-    (source.syntax.Module, hcompiler.check.Checked, List[bool], List[hcompiler.check.Refusal]),
-] {
-    let n = list.len(m.functions)
-    let mut cleared_res: List[bool] = list.new()
-    let mut any_stubbed = false
-    for fi in 0u64 .. n {
-        list.push(mut cleared_res, false)
-        any_stubbed = any_stubbed || refused_fns[fi]
-    }
-    if let Some(sp) = initial_err {
-        if let Some((fi, in_sig)) = fn_containing_span(m, sp) {
-            refused_fns[fi] = true
-            cleared_res[fi] = in_sig
-            any_stubbed = true
-        }
-    }
-    if !any_stubbed {
-        return None
-    }
-    let mut extra_refusals: List[hcompiler.check.Refusal] = list.new()
-    for _ in 0u64 .. 16u64 {
-        let mut scratch = hcompiler.check.session()
-        let mut trial = clone(m)
-        for fi in 0u64 .. n {
-            if refused_fns[fi] {
-                stub_fn_body(mut trial, fi, cleared_res[fi])
-            }
-        }
-        match hcompiler.check.check_session(mut scratch, mut trial) {
-            Ok((take chk, _)) => {
-                let mut out_emits: List[bool] = list.new()
-                for fi in 0u64 .. n {
-                    list.push(mut out_emits, !refused_fns[fi])
-                }
-                return Some((take trial, take chk, take out_emits, take extra_refusals))
-            },
-            Error(take r) => {
-                let Some((fi, in_sig)) = fn_containing_span(m, r.span) else {
-                    return None
-                }
-                if refused_fns[fi] && (!in_sig || cleared_res[fi]) {
-                    return None
-                }
-                refused_fns[fi] = true
-                if in_sig {
-                    cleared_res[fi] = true
-                }
-                list.push(mut extra_refusals, take r)
-            },
-        }
-    }
-    None
-}
-
 fn located_member(
     directory: String,
     data: Bytes,
@@ -378,16 +277,11 @@ type Parsed {
     entry: Option[hcompiler.check.MemberEntry],
 }
 
-type Inspection {
-    tree: source.syntax.Module,
-    observation: Result[hcompiler.driver.Observation, hcompiler.check.Refusal],
-}
-
 type Phase =
     Capture
     | Parse(Bytes, hcompiler.check.MemberInput)
     | Inspect(Bytes, Parsed)
-    | Finish(Bytes, Parsed, Inspection)
+    | Finish(Bytes, Parsed, analysis.workspace.Inspection)
 
 fn parse_member(
     prior: hcompiler.check.SourceReads,
@@ -445,12 +339,6 @@ fn parse_member(
     Ok(Parsed(package: take pkg_id, tree: take m, entry: take entry))
 }
 
-fn inspect_member(mut session: hcompiler.check.Session, parsed: Parsed) -> Inspection {
-    let mut tree = clone(parsed.tree)
-    let observation = hcompiler.driver.inspect(mut session, mut tree)
-    Inspection(tree: take tree, observation: take observation)
-}
-
 fn finish_member(
     mut session: hcompiler.check.Session,
     mut checks: u64,
@@ -460,15 +348,19 @@ fn finish_member(
     is_single_root: bool,
     cap: Bytes,
     take parsed: Parsed,
-    take inspected: Inspection,
+    take inspected: analysis.workspace.Inspection,
 ) -> CachedMember {
-    let Parsed(package: take pkg_id, tree: take m, entry: take entry) = take parsed
-    let Inspection(tree: take inspected_tree, observation: take observation) = take inspected
-    let mut m_inspect = take inspected_tree
+    let Parsed(package: take pkg_id, tree: take m, ..) = take parsed
+    let analysis.workspace.Inspection(
+        tree: take m_inspect,
+        observation: take observation,
+        checked: take whole,
+        entry: take refused_entry,
+    ) = take inspected
     let sources = build_member_sources(m.source, m.units, is_single_root)
     let mut rows: List[compiler.Diagnostic] = list.new()
     let mut facts: List[compiler.RowFacts] = list.new()
-    let mut cached_checked: Option[hcompiler.check.Checked] = None
+    let mut cached_checked = take whole
     let mut cached_mod: Option[source.syntax.Module] = None
     let mut emits: List[bool] = list.new()
     let mut parsed_tree: Option[source.syntax.Module] = None
@@ -505,26 +397,25 @@ fn finish_member(
             append_refusal_unique(m_inspect, is_single_root, mut rows, mut facts, r)
         },
     }
-    // The next check reports on its own, so it runs without this one's tree and results.
     let _ = take observation
-    let _ = take m_inspect
-    if accepted {
-        let mut tree = take m
-        match hcompiler.check.check_session_entry(mut session, mut tree, entry) {
-            Ok((take chk, _)) => {
-                cached_checked = Some(take chk)
-            },
-            Error(r) => {
-                if !manifest_finding(cap, member_dir, mut rows, mut facts, r) {
-                    append_refusal_unique(tree, is_single_root, mut rows, mut facts, r)
-                }
-            },
+    if let Some(r) = view refused_entry {
+        if !manifest_finding(cap, member_dir, mut rows, mut facts, r) {
+            append_refusal_unique(m_inspect, is_single_root, mut rows, mut facts, r)
         }
-        cached_mod = Some(take tree)
+    }
+    if accepted {
+        cached_mod = Some(take m_inspect)
     } else {
+        // The next check reports on its own, so it runs without this one's tree.
+        let _ = take m_inspect
         if let Some(
             (take mp, take chk, take rec_emits, take extras),
-        ) = recover_partial_checked(m, mut refused_fns, stopped_at) {
+        ) = analysis.workspace.recover_partial_checked(
+            mut session,
+            m,
+            mut refused_fns,
+            stopped_at,
+        ) {
             for er in extras {
                 append_refusal_unique(m, is_single_root, mut rows, mut facts, er)
             }
@@ -797,7 +688,11 @@ pub fn advance(mut p: Provider, mut job: Check) -> bool {
                 Some(take s) => s,
                 None => hcompiler.check.session(),
             }
-            let inspected = inspect_member(mut session, parsed)
+            let inspected = analysis.workspace.inspect_member(
+                mut session,
+                parsed.tree,
+                parsed.entry,
+            )
             map.insert(mut p.sessions, clone(dir), take session)
             job.phase = Finish(take cap, take parsed, take inspected)
         },
