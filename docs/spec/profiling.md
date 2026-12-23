@@ -808,6 +808,15 @@ nanosecond of the request has one owner, waits that overlap are counted once, an
 beside the path has no share, because ending it sooner would save nothing. The parts always add
 up to the elapsed time.
 
+**One slow request beside an ordinary one.** With two or more closed requests and task records,
+`requests` walks two of them alone: the one at the nearest-rank median duration and the one at
+the 99th percentile. Each has the same five parts, which add up to its elapsed time, and its
+longest `waits` in the order they began: the task that waited, the reason, how long, and what
+ended it. A wait that another task ended names that task as `waker` and overlaps what the waker
+did until then, including the waker's own waits, so the waits do not add up. Requests with only
+one end recorded are counted in `requests_without_ends` and are in no figure, and lost records
+are stated beside the two.
+
 **Observed and estimated.** Running, ready, waiting and I/O times come from task records and are
 `observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
 taken in it, and each row has the half-width of its 95% interval. A ready or waiting row has no

@@ -1,0 +1,255 @@
+// --- Request paths: what one slow request waited for, beside an ordinary one ---
+
+pub type PathStep {
+    // From the start of the request.
+    at_ns: u64,
+    ns: u64,
+    kind: CauseKind,
+    task_id: u64,
+    task: Option[String],
+    reason: String,
+    ended: WaitEnd,
+    // The task that ended the wait. What it did until then is on the path in the wait's place.
+    waker_id: Option[u64],
+    waker: Option[String],
+}
+
+pub type RequestPath {
+    percentile: u64,
+    request_id: u64,
+    elapsed_ns: u64,
+    path: PathTimes,
+    // The longest waits, in the order they began. They can overlap.
+    steps: prof_export.Table[PathStep],
+}
+
+fn path_times(segments: List[Segment]) -> PathTimes {
+    let mut path = PathTimes(on_cpu_ns: 0, ready_ns: 0, waiting_ns: 0, io_ns: 0, unobserved_ns: 0)
+    for s in segments {
+        let ns = s.end_ns - s.start_ns
+        match s.kind {
+            OnCpu => {
+                path.on_cpu_ns += ns
+            },
+            Ready => {
+                path.ready_ns += ns
+            },
+            Waiting => {
+                path.waiting_ns += ns
+            },
+            Provider => {
+                path.io_ns += ns
+            },
+            Unobserved => {
+                path.unobserved_ns += ns
+            },
+        }
+    }
+    path
+}
+
+fn name_of(names: Map[u64, String], task: u64) -> Option[String] {
+    match map.get(names, task) {
+        Some(name) => Some(clone(name)),
+        None => None,
+    }
+}
+
+fn path_steps(
+    names: Map[u64, String],
+    w: PathWalk,
+    start: u64,
+    limit: u64,
+) -> prof_export.Table[PathStep] {
+    let mut steps: List[PathStep] = []
+    for s in w.segments {
+        let kind = match s.kind {
+            Ready => ReadyCause,
+            Waiting => WaitCause,
+            Provider => IoCause,
+            _ => continue,
+        }
+        list.push(
+            mut steps,
+            PathStep(
+                at_ns: s.start_ns - start,
+                ns: s.end_ns - s.start_ns,
+                kind: kind,
+                task_id: s.task,
+                task: name_of(names, s.task),
+                reason: clone(s.cause),
+                ended: clone(s.ended),
+                waker_id: None,
+                waker: None,
+            ),
+        )
+    }
+    for h in w.handoffs {
+        list.push(
+            mut steps,
+            PathStep(
+                at_ns: h.start_ns - start,
+                ns: h.end_ns - h.start_ns,
+                kind: WaitCause,
+                task_id: h.waiter,
+                task: name_of(names, h.waiter),
+                reason: clone(h.reason),
+                ended: EndedBy("task"),
+                waker_id: Some(h.waker),
+                waker: name_of(names, h.waker),
+            ),
+        )
+    }
+    std.list.sort_stable(
+        mut steps,
+        scoped fn(a: PathStep, b: PathStep) -> Order {
+            std.order.then(order.compare(b.ns, a.ns), order.compare(a.at_ns, b.at_ns))
+        },
+    )
+    let mut shown = prof_export.capped(take steps, limit)
+    std.list.sort_stable(
+        mut shown.rows,
+        scoped fn(a: PathStep, b: PathStep) -> Order {
+            std.order.then(order.compare(a.at_ns, b.at_ns), order.compare(b.ns, a.ns))
+        },
+    )
+    take shown
+}
+
+fn request_paths(
+    p: hprof_format.Hprof,
+    ix: TaskIndex,
+    windows: List[RequestWindow],
+    limit: u64,
+) -> List[RequestPath] {
+    let mut ranked = clone(windows)
+    std.list.sort_stable(
+        mut ranked,
+        scoped fn(a: RequestWindow, b: RequestWindow) -> Order {
+            order.compare(a.end_ns - a.start_ns, b.end_ns - b.start_ns)
+        },
+    )
+    let n = list.len(ranked)
+    if n < 2 {
+        return []
+    }
+    let names = task_names(p)
+    let mut out: List[RequestPath] = []
+    for percentile in [50u64, 99u64] {
+        let r = view ranked[(percentile * n + 99) / 100 - 1]
+        let mut w = PathWalk(segments: [], handoffs: [], windows: 0, elapsed_ns: 0)
+        walk_request(p, ix, mut w, r)
+        list.push(
+            mut out,
+            RequestPath(
+                percentile: percentile,
+                request_id: r.id,
+                elapsed_ns: w.elapsed_ns,
+                path: path_times(w.segments),
+                steps: path_steps(names, w, r.start_ns, limit),
+            ),
+        )
+    }
+    take out
+}
+
+fn write_path_times(mut b: std.json.Builder, x: PathTimes) {
+    write_count_field(mut b, "on_cpu_ns", x.on_cpu_ns)
+    write_count_field(mut b, "ready_ns", x.ready_ns)
+    write_count_field(mut b, "waiting_ns", x.waiting_ns)
+    write_count_field(mut b, "io_ns", x.io_ns)
+    write_count_field(mut b, "unobserved_ns", x.unobserved_ns)
+}
+
+fn write_request_paths(mut b: std.json.Builder, r: CausesResult) {
+    write_count_field(mut b, "requests_without_ends", r.requests_without_ends)
+    std.json.builder_key(mut b, "requests")
+    std.json.begin_array(mut b)
+    for x in r.requests {
+        std.json.begin_object(mut b)
+        write_count_field(mut b, "percentile", x.percentile)
+        std.json.builder_field_str(mut b, "request_id", "\(x.request_id)")
+        write_count_field(mut b, "elapsed_ns", x.elapsed_ns)
+        std.json.builder_field_object(mut b, "observed")
+        write_path_times(mut b, x.path)
+        std.json.end_object(mut b)
+        std.json.builder_key(mut b, "waits")
+        std.json.begin_array(mut b)
+        for y in x.steps.rows {
+            std.json.begin_object(mut b)
+            write_count_field(mut b, "at_ns", y.at_ns)
+            write_count_field(mut b, "ns", y.ns)
+            std.json.builder_field_str(mut b, "kind", cause_kind(y.kind))
+            write_count_field(mut b, "task_id", y.task_id)
+            std.json.builder_field_opt_str(mut b, "task", y.task)
+            std.json.builder_field_str(mut b, "reason", y.reason)
+            let ended = if y.kind == ReadyCause {
+                None
+            } else {
+                Some(clone(y.ended))
+            }
+            write_wait_end(mut b, ended)
+            std.json.builder_key(mut b, "waker_id")
+            prof_export.write_optional_count(mut b, y.waker_id)
+            std.json.builder_field_opt_str(mut b, "waker", y.waker)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        write_count_field(mut b, "waits_total", x.steps.total)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn task_text(id: u64, name: Option[String]) -> String {
+    match name {
+        Some(name) => "task \(id) (\(name))",
+        None => "task \(id)",
+    }
+}
+
+fn step_text(s: PathStep) -> String {
+    let what = match s.kind {
+        ReadyCause => return "ready to run, waiting for a worker",
+        IoCause => "waited for I/O",
+        _ => "waited on \(spoken(s.reason))",
+    }
+    match s.waker_id {
+        Some(id) => "\(what), ended by \(task_text(id, s.waker))",
+        None => "\(what), \(end_text(s.ended))",
+    }
+}
+
+fn request_paths_text(mut out: String, r: CausesResult) {
+    if r.requests_without_ends > 0 {
+        string.push(
+            mut out, "\n\(plural(r.requests_without_ends, "request")) had only one end recorded and is in no figure here, so slower requests than these may exist.\n",
+        )
+    }
+    if list.is_empty(r.requests) {
+        return
+    }
+    string.push(mut out, "\nOne request near the median and one near the 99th percentile\n")
+    if r.events_lost > 0 {
+        string.push(
+            mut out, "  \(plural(r.events_lost, "record")) were lost in this capture, so a wait or its cause may be missing.\n",
+        )
+    }
+    for x in r.requests {
+        string.push(
+            mut out, "  p\(x.percentile): request \(x.request_id), \(duration_text(x.elapsed_ns)): \(duration_text(x.path.on_cpu_ns)) running, \(duration_text(x.path.ready_ns)) ready, \(duration_text(x.path.waiting_ns)) waiting, \(duration_text(x.path.io_ns)) in I/O, \(duration_text(x.path.unobserved_ns)) not observed\n",
+        )
+        if list.is_empty(x.steps.rows) {
+            string.push(mut out, "    no wait recorded\n")
+            continue
+        }
+        string.push(
+            mut out, "    \(list.len(x.steps.rows)) longest of \(plural(x.steps.total, "wait")), in order. A wait that a task ended overlaps what that task did, so these do not add up.\n",
+        )
+        for y in x.steps.rows {
+            string.push(
+                mut out, "    +\(duration_text(y.at_ns)): \(task_text(y.task_id, y.task)) for \(duration_text(y.ns)) \(step_text(y))\n",
+            )
+        }
+    }
+}

@@ -31,16 +31,18 @@ type Segment {
     ended: WaitEnd,
 }
 
-type Handoff: key {
-    reason: String,
+// A wait another task ended. The waker's own time stands in for it in the segments.
+type Handoff {
+    waiter: u64,
     waker: u64,
+    reason: String,
+    start_ns: u64,
+    end_ns: u64,
 }
 
 type PathWalk {
     segments: List[Segment],
-    // Waits a task ended: how many, and how long they lasted. The waker's own time stands
-    // in for them in `segments`.
-    handoffs: Map[Handoff, (u64, u64)],
+    handoffs: List[Handoff],
     windows: u64,
     elapsed_ns: u64,
 }
@@ -168,6 +170,10 @@ pub type CausesResult {
     // Waits on a timer, the network or an unknown waker. No line here can be said to save them.
     outside: List[CauseRow],
     handoffs: prof_export.Table[HandoffRow],
+    // One request near the median and one near the 99th percentile.
+    requests: List[RequestPath],
+    // Requests with only one end recorded, which are in no figure here.
+    requests_without_ends: u64,
 }
 
 fn index_tasks(p: hprof_format.Hprof) -> TaskIndex {
@@ -365,15 +371,16 @@ fn walk_window(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64, h
                             && s.state == "waiting"
                             && !list.contains(here, waker)
                             && option.is_some(slice_before(p, ix.slices[waker], t)) {
-                            let key = Handoff(reason: clone(reason), waker: waker)
-                            let (
-                                n,
-                                ns,
-                            ) = option.unwrap_or(
-                                option.copied(map.get(w.handoffs, key)),
-                                (0u64, 0u64),
+                            list.push(
+                                mut w.handoffs,
+                                Handoff(
+                                    waiter: task,
+                                    waker: waker,
+                                    reason: clone(reason),
+                                    start_ns: from,
+                                    end_ns: t,
+                                ),
                             )
-                            map.insert(mut w.handoffs, take key, (n + 1, ns + (t - from)))
                             task = waker
                             list.push(mut here, waker)
                             continue
@@ -421,8 +428,17 @@ fn running_by_thread(p: hprof_format.Hprof) -> Map[u32, List[u64]] {
     take by_tid
 }
 
-fn walk_requests(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk) {
+// A request with both ends. `task` ended it, or is 0 when that is unknown.
+type RequestWindow {
+    id: u64,
+    start_ns: u64,
+    end_ns: u64,
+    task: u64,
+}
+
+fn request_windows(p: hprof_format.Hprof) -> List[RequestWindow] {
     let by_tid = running_by_thread(p)
+    let mut out: List[RequestWindow] = []
     for r in p.stage_intervals {
         if r.stage != "request" || r.entity_kind != "request" || option.is_some(r.boundary) {
             continue
@@ -438,22 +454,39 @@ fn walk_requests(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk) {
             (None, Some(tid)) => running_on(p, by_tid, tid, hi),
             _ => 0,
         }
-        if task == 0 || task > list.len(p.tasks) {
-            w.windows += 1
-            w.elapsed_ns += hi - lo
-            push_segment(
-                mut w,
-                Unobserved,
-                0,
-                0,
-                (lo, hi),
-                "the task that ended it is unknown",
-                Unrecorded,
-            )
-            continue
-        }
-        walk_window(p, ix, mut w, lo, hi, task)
+        list.push(
+            mut out,
+            RequestWindow(
+                id: r.entity_id,
+                start_ns: lo,
+                end_ns: hi,
+                task: if task > list.len(p.tasks) {
+                    0
+                } else {
+                    task
+                },
+            ),
+        )
     }
+    take out
+}
+
+fn walk_request(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, r: RequestWindow) {
+    if r.task != 0 {
+        walk_window(p, ix, mut w, r.start_ns, r.end_ns, r.task)
+        return
+    }
+    w.windows += 1
+    w.elapsed_ns += r.end_ns - r.start_ns
+    push_segment(
+        mut w,
+        Unobserved,
+        0,
+        0,
+        (r.start_ns, r.end_ns),
+        "the task that ended it is unknown",
+        Unrecorded,
+    )
 }
 
 // The whole run ends with the last task to end.
@@ -1350,14 +1383,14 @@ fn operation_rows(rows: List[CauseRow], distinct: u64) -> List[OperationRow] {
 fn handoff_rows(p: hprof_format.Hprof, w: PathWalk, limit: u64) -> prof_export.Table[HandoffRow] {
     let names = task_names(p)
     let mut sums: Map[(String, String), (u64, u64)] = map.new()
-    for (key, (n, ns)) in w.handoffs {
-        let waker = match map.get(names, key.waker) {
+    for h in w.handoffs {
+        let waker = match map.get(names, h.waker) {
             Some(name) => clone(name),
             None => "a task with no samples",
         }
-        let place = (clone(key.reason), take waker)
+        let place = (clone(h.reason), take waker)
         let (had, sum) = option.unwrap_or(option.copied(map.get(sums, place)), (0u64, 0u64))
-        map.insert(mut sums, take place, (had + n, sum + ns))
+        map.insert(mut sums, take place, (had + 1, sum + (h.end_ns - h.start_ns)))
     }
     let mut out: List[HandoffRow] = []
     for ((reason, waker), (n, ns)) in sums {
@@ -1479,11 +1512,16 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let tasks_recorded = !list.is_empty(p.task_slices)
     let by_thread = samples_by_thread(p, q.primary_event)
     let mut charges = Charges(known: map.new(), all: [])
-    let mut w = PathWalk(segments: [], handoffs: map.new(), windows: 0, elapsed_ns: 0)
+    let mut w = PathWalk(segments: [], handoffs: [], windows: 0, elapsed_ns: 0)
     let mut window = "request"
+    let mut requests: List[RequestPath] = []
     if tasks_recorded {
         let ix = index_tasks(p)
-        walk_requests(p, ix, mut w)
+        let windows = request_windows(p)
+        for r in windows {
+            walk_request(p, ix, mut w, r)
+        }
+        requests = request_paths(p, ix, windows, limit)
         if w.windows == 0 {
             window = "run"
             walk_run(p, ix, mut w, start)
@@ -1493,27 +1531,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         w.windows = 1
         w.elapsed_ns = option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0)
     }
-    let mut path = PathTimes(on_cpu_ns: 0, ready_ns: 0, waiting_ns: 0, io_ns: 0, unobserved_ns: 0)
-    for s in w.segments {
-        let ns = s.end_ns - s.start_ns
-        match s.kind {
-            OnCpu => {
-                path.on_cpu_ns += ns
-            },
-            Ready => {
-                path.ready_ns += ns
-            },
-            Waiting => {
-                path.waiting_ns += ns
-            },
-            Provider => {
-                path.io_ns += ns
-            },
-            Unobserved => {
-                path.unobserved_ns += ns
-            },
-        }
-    }
+    let mut path = path_times(w.segments)
     let mut sampled_ns = 0u64
     let table = if tasks_recorded {
         let table = sample_segments(p, by_thread, w.segments, mut charges)
@@ -1614,6 +1632,12 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         }
         shown.rows[i].remarks = line_remarks(p, payer)?
     }
+    let mut unended = 0u64
+    for r in p.stage_intervals {
+        if r.stage == "request" && r.entity_kind == "request" && option.is_some(r.boundary) {
+            unended += 1
+        }
+    }
     Ok(CausesResult(
         window: window,
         windows: w.windows,
@@ -1635,6 +1659,8 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         operations: take operations,
         outside: take outside,
         handoffs: handoff_rows(p, w, limit),
+        requests: take requests,
+        requests_without_ends: unended,
     ))
 }
 
@@ -1650,6 +1676,18 @@ fn cause_kind(k: CauseKind) -> String {
 fn write_count_field(mut b: std.json.Builder, key: String, n: u64) {
     std.json.builder_key(mut b, key)
     prof_export.write_count(mut b, n)
+}
+
+fn write_wait_end(mut b: std.json.Builder, ended: Option[WaitEnd]) {
+    let (how, waker): (Option[String], Option[String]) = match ended {
+        Some(Unrecorded) => (Some("unrecorded"), None),
+        Some(StillOpen) => (Some("still_open"), None),
+        Some(Ambiguous) => (Some("ambiguous"), None),
+        Some(EndedBy(waker)) => (Some("woken"), Some(clone(waker))),
+        None => (None, None),
+    }
+    std.json.builder_field_opt_str(mut b, "wait_end", how)
+    std.json.builder_field_opt_str(mut b, "woken_by", waker)
 }
 
 fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
@@ -1732,15 +1770,7 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
     }
     std.json.end_array(mut b)
     std.json.builder_field_opt_str(mut b, "stage", r.stage)
-    let ended = match r.ended {
-        Some(Unrecorded) => Some("unrecorded"),
-        Some(StillOpen) => Some("still_open"),
-        Some(Ambiguous) => Some("ambiguous"),
-        Some(EndedBy(_)) => Some("woken"),
-        None => None,
-    }
-    std.json.builder_field_opt_str(mut b, "wait_end", ended)
-    std.json.builder_field_opt_str(mut b, "woken_by", woken_by(r))
+    write_wait_end(mut b, r.ended)
     std.json.end_object(mut b)
 }
 
@@ -1752,11 +1782,7 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
     std.json.builder_key(mut b, "observed")
     if r.tasks_recorded {
         std.json.begin_object(mut b)
-        write_count_field(mut b, "on_cpu_ns", r.path.on_cpu_ns)
-        write_count_field(mut b, "ready_ns", r.path.ready_ns)
-        write_count_field(mut b, "waiting_ns", r.path.waiting_ns)
-        write_count_field(mut b, "io_ns", r.path.io_ns)
-        write_count_field(mut b, "unobserved_ns", r.path.unobserved_ns)
+        write_path_times(mut b, r.path)
         std.json.end_object(mut b)
     } else {
         std.json.builder_null(mut b)
@@ -1841,6 +1867,7 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
     }
     std.json.end_array(mut b)
     write_count_field(mut b, "handoffs_total", r.handoffs.total)
+    write_request_paths(mut b, r)
     std.json.end_object(mut b)
 }
 
@@ -2093,5 +2120,6 @@ pub fn causes_text(r: CausesResult) -> String {
             )
         }
     }
+    request_paths_text(mut out, r)
     take out
 }
