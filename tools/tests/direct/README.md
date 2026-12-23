@@ -30,5 +30,8 @@ For Store, use `hirsel run tools/tests/direct --frozen -- seed SHA RUN_NUMBER`
 to derive a seed, or supply an explicit unsigned seed. Pipe two newline-separated
 reports from the exact crash law into
 `hirsel run tools/tests/direct --frozen -- store SEED`. Both runs must report
-one fresh body and the same trace and reached fault. The Linux workflow records
+one fresh body and the same trace and reached fault. Exit status 75 means both
+runs passed with the same trace but reached no fault, so the seed proves nothing
+about crash handling: the Linux workflow then tries the next seed, up to eight,
+and fails if none reaches a fault. The Linux workflow records
 the reproduction command before the first run, including on compiler failure.
