@@ -1334,8 +1334,9 @@ every target whose shell the toolchain has and needs no handler.
 `--runtime` selects a compatible shell for an executable build, recipe
 assembly or `test --entry`. It cannot add recording support.
 `--set build.recording=false` is valid for local source builds and runs.
-True fails with `build.recording=true requires a recording-capable target shell`.
-See [capture and replay refusals](../recording.md#recording-builds).
+On Linux x86-64, `--set build.recording=true` selects the recording shell for
+[supported programs](../recording.md#recording-builds). `hirsel run PACKAGE --record PATH`
+also enables capture. Replay the retained image with `hirsel tape replay PATH`.
 
 Use `--code-store DIR` to reuse authenticated native members. The checker
 still discovers the definitions for the current request. `DIR` may be absolute or

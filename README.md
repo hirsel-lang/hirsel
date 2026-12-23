@@ -43,7 +43,7 @@ pub fn main(out: Stdout, here: Dir) -> Result[(), Exit] waits {
 
 `hirsel build --release` produces a native executable. `--release` selects a separate cache identity and omits the frame of a leaf that cannot fail, calls nothing and uses no stack; it changes no other code. This program can reach only the standard output and directory granted in `hirsel.hdata`.
 
-For repeatable tests, use [deterministic simulation](docs/testing-and-simulation.md). Offline [tape replay](docs/recording.md#recording-builds) requires a recording-capable runtime and is currently unavailable.
+For repeatable tests, use [deterministic simulation](docs/testing-and-simulation.md). On Linux x86-64, [record a supported run](docs/recording.md#recording-builds) with `hirsel run PACKAGE --record PATH`. Use `hirsel tape replay PATH` to replay it without program grants.
 
 ### Durable Place
 
