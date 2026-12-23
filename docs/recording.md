@@ -36,6 +36,11 @@ grants are refused before opening their sources or touching a recording.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
   the program caught is caught again. With helper units, `isolate` is refused.
+- `runtime.measured_steps` returns the same balance in a replay, which charges the same work
+  in the same order of turns, also where several tasks share one bound.
+- A program may link code that shares a `Shared` or drops a `Shared`, `Client` or `Socket`, but
+  not code that makes one. Its package may hold functions that use a sealed key, as long as
+  the recorded entry never reaches them.
 - Each `stdout.write`, `stdout.write_line` and `stdout.write_bytes` is recorded with its
   bytes or their digest and how many of them the host accepted, so a partial write, a
   failed write and a closed pipe replay as they ran. A replay opens no Stdout and prints
