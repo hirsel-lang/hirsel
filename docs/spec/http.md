@@ -227,9 +227,9 @@ connection reservation the supervisor cannot admit is refused like any other, an
 reports the reservation requested and the bytes available. No promotion depends on capacity
 obtained after committing its head.
 
-Cancelling `serve` cancels and joins its children. On `Stop(D)` the server drops its
-listeners, admits no new connections or promotions, and forwards the stop to established
-protocols. Idle connections close immediately. Active connections finish their current
+Cancelling `serve` cancels and joins its children. On `Stop(D)` the server drops its listeners,
+admits no new connections or promotions, and forwards the stop to established protocols. Idle
+connections close immediately, without a response. Active connections finish their current
 exchange and close. A head that arrives whole commits its connection active when its request
 claims its route, before the handler starts. A head that arrives in pieces commits at its first
 bytes, and an error reply commits before it is written. The end of an exchange commits the

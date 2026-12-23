@@ -20,8 +20,6 @@ const H2_PUMP_ROUND: u64 = 32u64
 
 const H2_SHARED_KEY_BIT: u64 = 0x8000000000000000u64
 
-const H2_STOP_POLL_NS: u64 = 50000000u64
-
 const H2_TICK_NS: u64 = 1000000000u64
 
 const H2_SETTINGS_TIMEOUT_NS: u64 = 10000000000u64
@@ -94,7 +92,6 @@ type H2FrontCmd: send =
     | H2LegClosed(u32, MuxLegEnd)
     | H2WorkDone(u32)
     | H2PlaceFound(u32, u64, PlaceAnswer)
-    | H2Stop(u64)
 
 fn h2_build_http1_request(f: h2.hpack.Fields, end_stream: bool) -> Result[MuxParsedRequest, u16] {
     let mut method: Bytes = list.new()
@@ -282,7 +279,7 @@ type H2StopPhase: key =
 type H2ConnEdge {
     binding: Option[EdgeBinding],
     lease: Option[EdgeLease],
-    stop: Option[Receiver[u64]],
+    stop: Option[EdgeStop],
     alt_svc: Option[EdgeAltSvc],
 }
 
@@ -1709,26 +1706,20 @@ fn h2_refresh_idle(mut conn: H2FrontConn, now: u64, idle_ms: u64) -> bool {
     true
 }
 
-fn h2_check_stop(mut conn: H2FrontConn, clock: Clock) {
+fn h2_new_stop(conn: H2FrontConn) -> Option[u64] {
     if conn.stop_phase != NotStopping {
-        return
+        return None
     }
-    let received: Option[u64] = match view conn.edge {
-        Some(edge) => match view edge.stop {
-            Some(rx) => match channel.try_receive(rx) {
-                Ok(d) => Some(d),
-                Error(_) => None,
-            },
-            None => None,
-        },
+    match view conn.edge {
+        Some(edge) => edge_stop_deadline(edge.stop),
         None => None,
     }
-    if let Some(deadline) = received {
+}
+
+fn h2_check_stop(mut conn: H2FrontConn, clock: Clock) {
+    if let Some(deadline) = h2_new_stop(conn) {
         let now = host.mono_ns(clock)
-        let ping_limit = order.min(
-            int.saturating_add(now, H2_STOP_PING_MAX_NS - H2_STOP_POLL_NS),
-            deadline,
-        )
+        let ping_limit = order.min(int.saturating_add(now, H2_STOP_PING_MAX_NS), deadline)
         h2.engine.begin_goaway(mut conn.c, H2_STOP_PING_BYTES, mut conn.out)
         conn.stop_phase = DrainingPhase1(ping_limit, deadline)
     }
@@ -1743,13 +1734,6 @@ fn h2_conn_next_wake(conn: H2FrontConn, now: u64) -> u64 noalloc {
         w = conn.settings_at
     }
     w = order.min(w, order.min(conn.head_deadline, order.min(conn.idle_at, conn.retry_at)))
-    let has_stop = match view conn.edge {
-        Some(edge) => option.is_some(edge.stop),
-        None => false,
-    }
-    if has_stop && conn.stop_phase == NotStopping {
-        w = order.min(w, int.saturating_add(now, H2_STOP_POLL_NS))
-    }
     match conn.stop_phase {
         DrainingPhase1(ping_at, hard) => {
             w = order.min(w, order.min(ping_at, hard))
@@ -2368,17 +2352,6 @@ fn h2_on_cmd(mut group: FrontGroup, id: u64, take cmd: H2FrontCmd, out: Option[S
         H2WorkDone(sid) => {
             h2_retire_stream(mut conn, mut h2p.pool, sid)
         },
-        H2Stop(deadline) => {
-            if conn.stop_phase == NotStopping {
-                let now = host.mono_ns(group.clock)
-                let ping_limit = order.min(
-                    int.saturating_add(now, H2_STOP_PING_MAX_NS - H2_STOP_POLL_NS),
-                    deadline,
-                )
-                h2.engine.begin_goaway(mut conn.c, H2_STOP_PING_BYTES, mut conn.out)
-                conn.stop_phase = DrainingPhase1(ping_limit, deadline)
-            }
-        },
     }
     if alive {
         h2_mark_ready(mut h2p, mut conn)
@@ -2415,19 +2388,9 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
     }
     let now = host.mono_ns(group.clock)
     let mut earliest = H2_NEVER_NS
-    let mut due: List[(u64, Option[u64])] = list.new()
+    let mut due: List[u64] = list.new()
     for (id, conn) in h2p.conns {
-        let mut stop_deadline: Option[u64] = None
-        if conn.stop_phase == NotStopping {
-            if let Some(edge) = view conn.edge {
-                if let Some(rx) = view edge.stop {
-                    if let Ok(d) = channel.try_receive(rx) {
-                        stop_deadline = Some(d)
-                    }
-                }
-            }
-        }
-        let needs_work = option.is_some(stop_deadline)
+        let needs_work = option.is_some(h2_new_stop(conn))
             || now >= conn.tick_at
             || now >= conn.settings_at
             || now >= conn.head_deadline
@@ -2436,30 +2399,19 @@ fn h2_deadlines(mut group: FrontGroup, out: Option[Sender[FrontIn]]) -> u64 {
             || conn.stop_phase != NotStopping
             || map.len(conn.streams) > 0u64
         if needs_work {
-            list.push(mut due, (id, stop_deadline))
+            list.push(mut due, id)
         } else {
             earliest = order.min(earliest, h2_conn_next_wake(conn, now))
         }
     }
     let events = channel.sender(group.events)
-    for (id, stop_deadline) in due {
+    for id in due {
         let Some(take held) = map.remove(mut h2p.conns, id) else {
             continue
         }
         let mut conn = take held
         let mut keep = true
-        if let Some(deadline) = stop_deadline {
-            if conn.stop_phase == NotStopping {
-                let ping_limit = order.min(
-                    int.saturating_add(now, H2_STOP_PING_MAX_NS - H2_STOP_POLL_NS),
-                    deadline,
-                )
-                h2.engine.begin_goaway(mut conn.c, H2_STOP_PING_BYTES, mut conn.out)
-                conn.stop_phase = DrainingPhase1(ping_limit, deadline)
-            }
-        } else {
-            h2_check_stop(mut conn, group.clock)
-        }
+        h2_check_stop(mut conn, group.clock)
         if now >= conn.retry_at {
             conn.retry_at = H2_NEVER_NS
             let (

@@ -580,7 +580,7 @@ fn edge_browser_write(group: FrontGroup, id: u64) -> bool waits {
 pub type EdgeArrivalTransport: send =
     EdgePlainHttp1(Option[EdgeStop], Bytes)
     | EdgeTlsHttp1(Option[EdgeStop], EdgeAltSvc)
-    | EdgeTlsHttp2(Option[Receiver[u64]], EdgeAltSvc)
+    | EdgeTlsHttp2(Option[EdgeStop], EdgeAltSvc)
 
 pub type EdgeArrival: send {
     transport: EdgeArrivalTransport,
@@ -591,11 +591,14 @@ pub type EdgeArrival: send {
     lease: EdgeLease,
 }
 
-pub fn hand_front_edge_client(
+// `EdgeStopping` follows the publication of the stop's deadline, in order with the arrivals.
+pub type EdgeHandoff: send = EdgeHanded(EdgeArrival) | EdgeStopping
+
+pub fn hand_front_edge(
     control: FrontControl,
-    take arrival: EdgeArrival,
-) -> Result[(), core.Closed[EdgeArrival]] waits {
-    match channel.send(control.events, HandedEdge(box.new(take arrival))) {
+    take handed: EdgeHandoff,
+) -> Result[(), core.Closed[EdgeHandoff]] waits {
+    match channel.send(control.events, HandedEdge(box.new(take handed))) {
         Ok(()) => Ok(()),
         Error(Closed(HandedEdge(take back))) => Error(Closed(box.unbox(take back))),
         Error(_) => fail("an edge handoff returned a different event"),
@@ -1129,44 +1132,28 @@ fn cancel_edge_map(mut tasks_map: Map[u64, Task[()]]) waits {
     }
 }
 
-fn drain_closed_leases(
-    closed: Receiver[u64],
-    mut handed: u64,
-    mut h2_stops: Map[u64, Sender[u64]],
-) {
-    while let Ok(id) = channel.try_receive(closed) {
-        let _ = map.remove(mut h2_stops, id)
+fn drain_closed_leases(closed: Receiver[u64], mut handed: u64) {
+    while let Ok(_) = channel.try_receive(closed) {
         if handed > 0u64 {
             handed -= 1u64
         }
     }
 }
 
-fn notify_h2_stops(mut h2_stops: Map[u64, Sender[u64]], deadline: u64) {
-    let mut ids: List[u64] = list.with_capacity(map.len(h2_stops))
-    for (id, _) in h2_stops {
-        list.push(mut ids, id)
-    }
-    for id in ids {
-        if let Some(take tx) = map.remove(mut h2_stops, id) {
-            let _ = channel.try_send(tx, deadline) // try_send-drop-ok: one-shot stop
-        }
-    }
-}
-
 fn edge_handoff_bytes(connections: u64) -> Option[u64] {
     int.checked_add(
-        charge.channel(bytes[EdgeArrival], connections)?,
+        charge.channel(bytes[EdgeHandoff], int.checked_add(connections, 1u64)?)?,
         charge.task(bytes[()], EDGE_HANDOFF_BYTES)?,
     )
 }
 
+// Each arrival waiting here holds one of `connections` leases, so the last slot is the stop's.
 fn edge_handoff(
     tasks: Tasks,
     connections: u64,
-    receiver: Sender[EdgeArrival],
-) -> (Sender[EdgeArrival], Task[()]) {
-    let (to, from): (Sender[EdgeArrival], Receiver[EdgeArrival]) = channel.new(connections)
+    receiver: Sender[EdgeHandoff],
+) -> (Sender[EdgeHandoff], Task[()]) {
+    let (to, from): (Sender[EdgeHandoff], Receiver[EdgeHandoff]) = channel.new(connections + 1u64)
     let passing = task.spawn(
         tasks,
         bytes EDGE_HANDOFF_BYTES,
@@ -1188,7 +1175,7 @@ pub fn serve_edge_https(
     take listener: Listener,
     e: Edge,
     directory: FrontDirectory,
-    handoff: Sender[EdgeArrival],
+    handoff: Sender[EdgeHandoff],
     limits: EdgeLimits,
     take stop: Option[Receiver[u64]],
     n: Net,
@@ -1234,12 +1221,11 @@ pub fn serve_edge_https(
     let mut handshakes: Map[u64, Task[()]] = map.new()
     let mut idle: Map[u64, Task[()]] = map.new()
     let mut streams: Map[u64, Task[()]] = map.new()
-    let mut h2_stops: Map[u64, Sender[u64]] = map.new()
     let mut handed_count = 0u64
     let mut next_id = 0u64
     let mut stopping = false
     while let Ok(take incoming_ev) = channel.receive(events) {
-        drain_closed_leases(closed_rx, mut handed_count, mut h2_stops)
+        drain_closed_leases(closed_rx, mut handed_count)
         match take incoming_ev {
             EdgeAccepted(take socket, peer, accepted) => {
                 let open = map.len(handshakes) + map.len(idle) + map.len(streams) + handed_count
@@ -1393,16 +1379,7 @@ pub fn serve_edge_https(
                     let alt_svc = edge_alt_svc_handle(e)
                     let transport: EdgeArrivalTransport = match protocol {
                         EdgeHttp1 => EdgeTlsHttp1(share_opt_edge_stop(stop_signal), take alt_svc),
-                        EdgeHttp2 => {
-                            let h2_stop: Option[Receiver[u64]] = if let Some(_) = stop_signal {
-                                let (h2_tx, h2_rx): (Sender[u64], Receiver[u64]) = channel.new(1u64)
-                                map.insert(mut h2_stops, id, take h2_tx)
-                                Some(take h2_rx)
-                            } else {
-                                None
-                            }
-                            EdgeTlsHttp2(take h2_stop, take alt_svc)
-                        },
+                        EdgeHttp2 => EdgeTlsHttp2(share_opt_edge_stop(stop_signal), take alt_svc),
                     }
                     handed_count += 1u64
                     let arrival = EdgeArrival(
@@ -1413,8 +1390,8 @@ pub fn serve_edge_https(
                         accepted,
                         lease: take lease,
                     )
-                    let _ = channel.send(pending, take arrival)
-                    drain_closed_leases(closed_rx, mut handed_count, mut h2_stops)
+                    let _ = channel.send(pending, EdgeHanded(take arrival))
+                    drain_closed_leases(closed_rx, mut handed_count)
                 }
             },
             EdgeStreamEnded(id) => {
@@ -1429,7 +1406,8 @@ pub fn serve_edge_https(
                     if let Some(s) = stop_signal {
                         latest.publish(s.deadline, arc.new(Some(deadline)))
                     }
-                    notify_h2_stops(mut h2_stops, deadline)
+                    // try_send-drop-ok: a closed handoff has no group left to stop
+                    let _ = channel.try_send(pending, EdgeStopping)
                     if let Some(take acc) = replace(mut acceptor, None) {
                         let _ = task.cancel_join(take acc)
                     }
@@ -1439,7 +1417,7 @@ pub fn serve_edge_https(
             EdgeStopExpired => break,
             EdgeListenerEnded => break,
         }
-        drain_closed_leases(closed_rx, mut handed_count, mut h2_stops)
+        drain_closed_leases(closed_rx, mut handed_count)
         if stopping
             && map.len(handshakes) == 0u64
             && map.len(idle) == 0u64
@@ -1734,7 +1712,7 @@ type HttpEdgeEvent: send =
     | HttpStopSignal(u64)
     | HttpStopExpired
 
-type HttpEdgeMode: send = HttpRedirect(FrontDirectory) | HttpPlain(Edge, Sender[EdgeArrival])
+type HttpEdgeMode: send = HttpRedirect(FrontDirectory) | HttpPlain(Edge, Sender[EdgeHandoff])
 
 type HttpAcceptJob: send {
     listener: Listener,
@@ -1847,7 +1825,7 @@ pub fn serve_edge_http(
 pub fn serve_edge_plain(
     take listener: Listener,
     e: Edge,
-    handoff: Sender[EdgeArrival],
+    handoff: Sender[EdgeHandoff],
     limits: EdgeLimits,
     take stop: Option[Receiver[u64]],
     clock: Clock,
@@ -1874,7 +1852,7 @@ fn serve_edge_port80(
     if limits.connections_max == 0u64 || limits.handshakes_max == 0u64 {
         return
     }
-    let (take pending, take passing): (Option[Sender[EdgeArrival]], Option[Task[()]]) = match mode {
+    let (take pending, take passing): (Option[Sender[EdgeHandoff]], Option[Task[()]]) = match mode {
         HttpPlain(_, handoff) => {
             let (take to, take ferry) = edge_handoff(tasks, limits.connections_max, handoff)
             (Some(take to), Some(take ferry))
@@ -1885,7 +1863,6 @@ fn serve_edge_port80(
         lease_closed,
         closed_rx,
     ): (Sender[u64], Receiver[u64]) = channel.new(limits.connections_max)
-    let mut no_h2: Map[u64, Sender[u64]] = map.new()
     let mut handed_count = 0u64
     let work_cap = edge_effective_handshakes(limits)
     let (
@@ -1922,7 +1899,7 @@ fn serve_edge_port80(
     let mut next_id = 0u64
     let mut stopping = false
     while let Ok(take incoming_ev) = channel.receive(events) {
-        drain_closed_leases(closed_rx, mut handed_count, mut no_h2)
+        drain_closed_leases(closed_rx, mut handed_count)
         match take incoming_ev {
             HttpAccepted(take socket, peer, accepted) => {
                 if stopping
@@ -2021,8 +1998,8 @@ fn serve_edge_port80(
                             accepted,
                             lease: take lease,
                         )
-                        let _ = channel.send(handoff, take arrival)
-                        drain_closed_leases(closed_rx, mut handed_count, mut no_h2)
+                        let _ = channel.send(handoff, EdgeHanded(take arrival))
+                        drain_closed_leases(closed_rx, mut handed_count)
                     }
                 }
             },
@@ -2033,6 +2010,10 @@ fn serve_edge_port80(
                     if let Some(s) = stop_signal {
                         latest.publish(s.deadline, arc.new(Some(deadline)))
                     }
+                    if let Some(handoff) = pending {
+                        // try_send-drop-ok: a closed handoff has no group left to stop
+                        let _ = channel.try_send(handoff, EdgeStopping)
+                    }
                     if let Some(take acc) = replace(mut acceptor, None) {
                         let _ = task.cancel_join(take acc)
                     }
@@ -2042,7 +2023,7 @@ fn serve_edge_port80(
             HttpStopExpired => break,
             HttpListenerEnded => break,
         }
-        drain_closed_leases(closed_rx, mut handed_count, mut no_h2)
+        drain_closed_leases(closed_rx, mut handed_count)
         if stopping && map.len(idle) == 0u64 && map.len(active) == 0u64 && handed_count == 0u64 {
             break
         }
