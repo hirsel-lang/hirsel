@@ -432,6 +432,11 @@ first.
 
 The same fork trace is also checked against `StoreForkJournal` (below).
 
+The last row of each trace holds `total`, the number of rows. Before it runs TLC, the
+checker refuses a trace whose count is wrong or whose generations skip one, because TLC
+accepts many of these traces with a row missing. `total` cannot show a row the test itself
+never printed.
+
 The [fresh StoreRetention check](../gate/check/README.md#fresh-store-and-runner-traces)
 requires both `test_store_retention_trace` and `test_store_fork_retention_trace` to
 execute successfully in the same run. A missing fork fails the check.
@@ -473,6 +478,9 @@ two runs over a `RefuseRow` constant: TLC must reach that row (`ReachedRefuseRow
 and never pass it (`StoppedAtRefuseRow` holds). The control removes the child from the heads
 of the first reopen after the fork, which is a returned fork lost across a crash. TLC refuses
 that reopen row, because every way to reach it has synced the child's frame.
+With unobserved steps between rows, TLC accepts this trace after any one row is removed.
+The checker therefore also requires the row count, unbroken generations and the fork
+trace's witnesses here.
 
 ## In-place edit
 

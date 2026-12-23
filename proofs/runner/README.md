@@ -87,6 +87,12 @@ independently and rejects a conforming trace that misses a required witness.
 158-row `traces/runner-gate-trace-green.ndjson`. Both checks require TLC to
 refuse `traces/runner-gate-trace-release-at-seal.ndjson` at row 26. The
 `release_at_seal` mutant hands every held group to the publisher at the seal.
+Every run also moves one release of its own trace ahead of the `write_done` that
+lets it go, and TLC must refuse the trace at that release.
+
+The last row holds `total`, the number of rows, and the checker refuses a trace
+that lost a row before it runs TLC. The model leaves `WriteDone` and `Cap`
+unobserved, so TLC alone would accept some traces with a row missing.
 
 ## Call credit
 
@@ -219,7 +225,7 @@ Run the cell locally from the checkout root with the helper in
 ```sh
 mkdir -p target/proofs-gate
 hirsel test core/programs/runner --package-store core/vendor --frozen --all -j 2 \
-  --filter /cut_group_trace_ --grant Random --grant Stdout --rerun --json > target/proofs-gate/cut.json
+  --filter /cut_group_trace_ --grant Stdout --rerun --json > target/proofs-gate/cut.json
 proofs_check runner --module RunnerCutGroup --workers 2 --trace-from-tests target/proofs-gate/cut.json
 lean +"$(cat tools/lean/lean-toolchain)" -DwarningAsError=true proofs/runner/CutGroupConservation.lean
 ```
@@ -276,6 +282,11 @@ The unobserved seal adds one step before install. The checker also requires a
 closed search at the full replay depth. CI compares freshly executed output
 byte for byte with the three committed NDJSON files. For an individual capture
 use `proofs_check runner --module RunnerCutGroup --trace-only --trace PATH`.
+
+The last row holds `total`, the number of rows, and the checker refuses a trace
+that lost one before it runs TLC. Each run also alters its own trace: an install
+moves ahead of the receiver's completed cut, or the recovery trace's stale clear is
+marked as applied. TLC must refuse exactly the altered row.
 
 ### Lean induction
 

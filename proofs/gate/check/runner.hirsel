@@ -635,6 +635,52 @@ fn gate_row_name(rows: List[J], stuck: u64) -> String {
     "row \(stuck) (\(text(r, "kind"))): \(without(r, ["kind"]))"
 }
 
+/// The trace with the first release that needs the write_done row before it moved ahead of that
+/// row, and the 1-based row of the moved release. Record `n` is version `n + 1`.
+pub fn early_release(rows: List[J]) -> Option[(List[J], u64)] {
+    for i in 1u64 .. list.len(rows) {
+        let Some(acked) = num_at(rows[i - 1], "acked") else {
+            continue
+        }
+        if text(rows[i], "kind") != "release" {
+            continue
+        }
+        for reply in items(rows[i], "rows") {
+            if let Arr(
+                parts,
+            ) = reply && list.len(parts) == 3 && as_int(parts[2]) == Some(acked + 1) {
+                let mut out = clone(rows)
+                let release = list.remove(mut out, i)
+                list.insert(mut out, i - 1, take release)
+                return Some((take out, i))
+            }
+        }
+    }
+    None
+}
+
+/// A cut group trace altered against its protocol, and the 1-based row to refuse: an install before
+/// the receiver's cut is complete, or a stale clear that took effect.
+pub fn broken_cut(rows: List[J]) -> Option[(List[J], u64)] {
+    let mut out = clone(rows)
+    for i in 0u64 .. list.len(rows) {
+        if num_at(rows[i], "done") == Some(1) {
+            for j in i + 1 .. list.len(rows) {
+                if text(rows[j], "kind") == "install" {
+                    let install = list.remove(mut out, j)
+                    list.insert(mut out, i, take install)
+                    return Some((take out, i + 1))
+                }
+            }
+        }
+        if text(rows[i], "kind") == "stale_clear" {
+            out[i] = set_field(rows[i], "applied", num(1))
+            return Some((take out, i + 1))
+        }
+    }
+    None
+}
+
 // The fresh schedule establishes every gate witness before the first
 // simulated crash. The archived green reaches some of them after recovery.
 fn fresh_gate_gaps(rows: List[J]) -> List[String] {
@@ -663,6 +709,7 @@ fn gate_traces(
     fresh: bool,
 ) -> Result[(), String] waits {
     say(h, "== gate traces (TraceRunnerGate: the head against RunnerGate)")?
+    let whole = load_trace(h, green)?
     let (ok, stuck, rows, stats) = gate_trace(h, a, green, true, None)?
     let gaps = if fresh {
         fresh_gate_gaps(rows)
@@ -684,6 +731,22 @@ fn gate_traces(
     for gap in gaps {
         fail(mut c, "trace/green-shape")
         say(h, "        vacuous trace: \(gap)")?
+    }
+    // The negative control: this same run, with a reply sent before the write that makes it durable.
+    if let Some((early, at)) = early_release(whole) {
+        let path = "\(a.tmp)/early-release.ndjson"
+        write_text(h, path, ndjson(early))?
+        let (_, stuck, _, stats) = gate_trace(h, a, path, true, Some("early release"))?
+        let hit = stuck == Some(at)
+        say(
+            h, "  \(if hit { "PASS" } else { "FAIL" })  release before its write refused at row \(at): \(stats)",
+        )?
+        if !hit {
+            fail(mut c, "trace/early-release")
+        }
+    } else {
+        fail(mut c, "trace/early-release")
+        say(h, "  FAIL  no release waits for the write before it")?
     }
     // Each head mutant's recorded trace must be refused.
     let mut seal_refused = false
@@ -722,7 +785,7 @@ fn gate_traces(
 // No silent branching here. Every observed row advances once, plus one
 // internal seal before install. Require a complete replay to exactly that depth.
 fn cut_trace(h: Host, a: Area, name: String, path: String) -> Result[bool, String] waits {
-    let rows = load_rows(h, path)?
+    let rows = load_trace(h, path)?
     let mut expect = tlc.pass()
     let extra = if text(rows[list.len(rows) - 1], "kind") == "stale_clear" {
         1u64
@@ -730,10 +793,42 @@ fn cut_trace(h: Host, a: Area, name: String, path: String) -> Result[bool, Strin
         2u64
     }
     expect.depths = Some([list.len(rows) + extra])
-    let (
-        ran,
-        outcome,
-    ) = run_tlc(
+    let (ran, outcome) = cut_tlc(h, a, name, path, take expect)?
+    let ok = option.is_some(outcome)
+    say(
+        h, "  \(if ok { "PASS" } else { "FAIL" })  \(base_name(path)): \(list.len(rows)) rows, \(tlc.stats(ran.out))",
+    )?
+    if !ok {
+        warn(h, ran.out)?
+    }
+    // The negative control stops at the altered row: TraceOK fails in the state that waits for it.
+    let Some((broken, at)) = broken_cut(rows) else {
+        say(h, "  FAIL  no row of the trace to alter")?
+        return Ok(false)
+    }
+    let altered = "\(a.tmp)/cut-\(name)-broken.ndjson"
+    write_text(h, altered, ndjson(broken))?
+    let (ran, outcome) = cut_tlc(h, a, "\(name)-broken", altered, tlc.violated("TraceOK"))?
+    let hit = match outcome {
+        Some(Refuted(depth: Some(d), ..)) => d == at,
+        _ => false,
+    }
+    let kind = text(broken[at - 1], "kind")
+    say(h, "  \(if hit { "PASS" } else { "FAIL" })  wrong \(kind) refused at row \(at)")?
+    if !hit {
+        warn(h, ran.out)?
+    }
+    Ok(ok && hit)
+}
+
+fn cut_tlc(
+    h: Host,
+    a: Area,
+    name: String,
+    path: String,
+    expect: tlc.Expect,
+) -> Result[(Ran, Option[tlc.Outcome]), String] waits {
+    run_tlc(
         h,
         a.cp,
         Tlc(
@@ -744,17 +839,9 @@ fn cut_trace(h: Host, a: Area, name: String, path: String) -> Result[bool, Strin
             workers: 1,
             heap: "1g",
             trace: Some(clone(path)),
-            expect: take expect,
+            expect: clone(expect),
         ),
-    )?
-    let ok = option.is_some(outcome)
-    say(
-        h, "  \(if ok { "PASS" } else { "FAIL" })  \(base_name(path)): \(list.len(rows)) rows, \(tlc.stats(ran.out))",
-    )?
-    if !ok {
-        warn(h, ran.out)?
-    }
-    Ok(ok)
+    )
 }
 
 pub fn runner_checks(h: Host, o: Options) -> Result[bool, String] waits {

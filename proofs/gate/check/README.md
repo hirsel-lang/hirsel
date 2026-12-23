@@ -112,6 +112,22 @@ RunnerGate requires both recoveries and checks for all gate witnesses by the
 first reopen. TLC checks every row, including the suffix whose timings vary.
 Both paths run their negative controls.
 
+The last row of a Store retention, Store fork, RunnerGate or RunnerCutGroup trace holds
+`total`, the number of rows. TLC alone accepts many of these traces after a row is removed,
+because it reads the gap as a step nobody observed. So the checker first refuses a trace
+whose `total` is missing or wrong. Each run also alters its own input once, and TLC must
+refuse the altered row:
+
+| Module | Altered row |
+|---|---|
+| `StoreRetention` | a pack file removed before the Snapshot that leases it drops |
+| `StoreForkJournal` | the first reopen after the fork, without the child |
+| `RunnerGate` | a release sent before the write that makes it durable |
+| `RunnerCutGroup` | an install before the receiver has cut, or a stale clear that took effect |
+
+`--trace FILE` runs the same checks on one file from any run of the trace test, for
+example `proofs_check store --module StoreForkJournal --trace-only --trace FILE`.
+
 The Fleet report must hold all six laws, even when `--module` replays one. Each
 law prints a green and a red stream that differ in one planted state. TLC must
 accept every green row and refuse the red stream at the planted row.
