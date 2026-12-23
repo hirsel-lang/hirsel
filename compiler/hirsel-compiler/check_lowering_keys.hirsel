@@ -51,6 +51,9 @@ pub opaque type LoweringIndex {
     visit: List[u64],
     completed: List[u64],
     statics_hash: Option[Digest],
+    // Each static record by what it holds, and which of those that hold the same it is.
+    literal_ids: List[Digest],
+    literal_by_id: Map[Digest, u32],
 }
 
 fn share_list[T: inert](x: List[T], shared: bool) -> List[T] {
@@ -506,6 +509,8 @@ pub fn lowering_index(
             visit: ir.empty_list(),
             completed: ir.empty_list(),
             statics_hash: None,
+            literal_ids: ir.empty_list(),
+            literal_by_id: map.new(),
         )
     }
     let owners = owner_prefixes(m)
@@ -578,7 +583,10 @@ pub fn lowering_index(
         visit: take visit,
         completed: ir.empty_list(),
         statics_hash: None,
+        literal_ids: ir.empty_list(),
+        literal_by_id: map.new(),
     )
+    number_literals(c, mut idx, build_reverse)
     let mut seen_base: Map[Digest, u32] = map.new()
     let mut buf: Bytes = list.with_capacity(128)
     for i in 0u64 .. nf {
@@ -687,6 +695,8 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         visit: take visit,
         completed: ir.empty_list(),
         statics_hash: idx.statics_hash,
+        literal_ids: share_list(idx.literal_ids, shared),
+        literal_by_id: map.new(),
     )
 }
 
@@ -907,20 +917,80 @@ fn is_static_checked(m: source.syntax.Module, c: Checked, e: u32) -> bool {
     }
 }
 
-fn put_static_cursor(mut buf: Bytes, c: Checked, cursor: u64) {
-    put_u64(mut buf, static_address(c, cursor))
-    let off = static_offset(cursor)
-    if off + 8 <= list.len(c.statics) {
-        let len: u64 = int.widen(ir.word_le::[u32](c.statics, off))
-        let end = off + 8 + ((len + 7) / 8) * 8
-        if end <= list.len(c.statics) {
-            ir.extend(mut buf, ir.slice_list(c.statics, off, end))
-            if let Some((words, places)) = static_table(c.statics, off) {
-                for k in places {
-                    put_static_cursor(mut buf, c, words[k])
-                }
+fn number_literals(c: Checked, mut idx: LoweringIndex, build_reverse: bool) {
+    let mut seen: Map[Digest, u32] = map.new()
+    let mut buf: Bytes = ir.empty_list()
+    let mut at = 0u64
+    for i in 0u64 .. c.static_count {
+        let base = record_digest(c.statics, at)
+        at = next_static(c.statics, at)
+        let nth = match ir.map_get(seen, base) {
+            Some(prev) => prev + 1,
+            None => 0u32,
+        }
+        ir.map_insert(mut seen, base, nth)
+        let id = if nth == 0 {
+            base
+        } else {
+            ir.truncate(mut buf, 0)
+            put_u8(mut buf, 0x79)
+            put_digest(mut buf, base)
+            put_u32(mut buf, nth)
+            digest_bytes(buf)
+        }
+        ir.push(mut idx.literal_ids, id)
+        if build_reverse {
+            ir.map_insert(mut idx.literal_by_id, id, ir.narrow(i))
+        }
+    }
+}
+
+// What the static record at `at` holds. A table names the records its cursors lead to by what
+// they hold, since their numbers and places change with the rest of the program.
+fn record_digest(statics: Bytes, at: u64) -> Digest {
+    let mut buf: Bytes = [0x77]
+    if let Some((words, places)) = static_table(statics, at) {
+        put_u64(mut buf, ir.word_le::[u64](statics, at))
+        let mut next = 0u64
+        for k in 0u64 .. list.len(words) {
+            if next < list.len(places) && places[next] == k {
+                next += 1
+                put_u64(mut buf, k)
+                put_digest(mut buf, record_digest(statics, static_offset(words[k])))
+            } else {
+                put_u64(mut buf, words[k])
             }
         }
+        for k in places {
+            put_u64(mut buf, k)
+        }
+    } else {
+        ir.extend(mut buf, ir.slice_list(statics, at, next_static(statics, at)))
+    }
+    digest_bytes(buf)
+}
+
+pub fn literal_id(idx: LoweringIndex, literal: u32) -> Option[Digest] {
+    let at: u64 = int.widen(literal)
+    if at < list.len(idx.literal_ids) {
+        Some(idx.literal_ids[at])
+    } else {
+        None
+    }
+}
+
+pub fn resolve_literal(idx: LoweringIndex, id: Digest) -> Option[u32] {
+    ir.map_get(idx.literal_by_id, id)
+}
+
+// Code that names a static record has its address filled in, so its key says only which one.
+fn put_static_cursor(mut buf: Bytes, idx: LoweringIndex, cursor: u64) {
+    if cursor >> 32 < list.len(idx.literal_ids) {
+        put_u8(mut buf, 1)
+        put_digest(mut buf, idx.literal_ids[cursor >> 32])
+    } else {
+        put_u8(mut buf, 0)
+        put_u64(mut buf, cursor)
     }
 }
 
@@ -1180,22 +1250,26 @@ fn lowering_body_key_nodes(
                 return None
             }
             let words = view c.const_words[cid]
-            put_u64(mut buf, list.len(words))
-            for w in words {
-                put_u64(mut buf, w)
-            }
-            if let Some(cursor) = ir.map_get(c.const_static, raw_t) {
-                put_u8(mut buf, 1)
-                put_static_cursor(mut buf, c, cursor)
-            } else {
-                put_u8(mut buf, 0)
-            }
             let mut leaves: List[types.StaticLeaf] = ir.empty_list()
             if !list.is_empty(words) {
                 let _ = types.stored_leaves(m, c.tys, c.field_ty, expr_ty, words, mut leaves)?
             }
+            let mut fixed = ir.dup(words)
             for leaf in leaves {
-                put_static_cursor(mut buf, c, words[leaf.leaf])
+                fixed[leaf.leaf] = 0
+            }
+            put_u64(mut buf, list.len(fixed))
+            for w in fixed {
+                put_u64(mut buf, w)
+            }
+            if let Some(cursor) = ir.map_get(c.const_static, raw_t) {
+                put_u8(mut buf, 1)
+                put_static_cursor(mut buf, idx, cursor)
+            } else {
+                put_u8(mut buf, 0)
+            }
+            for leaf in leaves {
+                put_static_cursor(mut buf, idx, words[leaf.leaf])
             }
             if !c.constant[j] && list.is_empty(words) {
                 let x = m.constants[cid].value
@@ -1208,10 +1282,11 @@ fn lowering_body_key_nodes(
                 let xa: u64 = int.widen(x.index)
                 put_type_key(mut buf, m, c, mut idx, c.types[xa])
                 put_u8(mut buf, c.kind[xa])
-                put_u64(mut buf, c.bits[xa])
                 hash_expr_structure(mut buf, m, x)
                 if is_static_checked(m, c, x.index) {
-                    put_static_cursor(mut buf, c, c.bits[xa])
+                    put_static_cursor(mut buf, idx, c.bits[xa])
+                } else {
+                    put_u64(mut buf, c.bits[xa])
                 }
             }
         } else if k == CALL_VALUE {
@@ -1266,10 +1341,10 @@ fn lowering_body_key_nodes(
         }
         put_bool(mut buf, c.constant[j])
         if k == CODE_REVISION || k == CODE_IDENTITY {
-            put_static_cursor(mut buf, c, c.bits[j])
+            put_static_cursor(mut buf, idx, c.bits[j])
             put_digest(mut buf, statics_digest(c, mut idx))
         } else if is_static_checked(m, c, e) {
-            put_static_cursor(mut buf, c, c.bits[j])
+            put_static_cursor(mut buf, idx, c.bits[j])
         } else {
             put_u64(mut buf, c.bits[j])
         }
@@ -1301,7 +1376,7 @@ fn lowering_body_key_nodes(
             put_u32(mut buf, pt)
         }
         if pk == patterns.P_VALUE && is_static_bytes_type(c, pty) {
-            put_static_cursor(mut buf, c, c.pat_bits[j])
+            put_static_cursor(mut buf, idx, c.pat_bits[j])
         } else {
             put_u64(mut buf, c.pat_bits[j])
         }
