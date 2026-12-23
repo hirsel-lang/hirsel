@@ -363,13 +363,14 @@ timed case it `diagnoses`. Its `drill` has:
 | Field | Meaning |
 |---|---|
 | `complete`, `missing`, `error` | whether every expected stage was reported, the ones that were not, and why nothing could be read |
-| `restored` | whether a cache held the whole program, which leaves a build without stages |
+| `restored` | whether a cache held the whole program; a build then has only the stages that read it, if any |
 | `wall_ns`, `unattributed_ns` | the command's time, and what no stage accounts for |
 | `stages[].path` | the stage's name after those of every stage it is within |
 | `elapsed_ns`, `exclusive_ns` | the main thread's time, and that without the stages within |
 | `children_overlap` | whether the stages within share the clock; when true or null, `exclusive_ns` is null |
 | `worker_work_ns`, `queue_ns`, `cpu_ns` | threads' elapsed time added up, waits included; their waiting; processor time |
-| `bytes_read`, `bytes_written`, `bytes_unclassified` | what the stage read or wrote |
+| `bytes_read`, `bytes_written` | what the stage read from or wrote to a cache or source file, each byte in one row |
+| `bytes_unclassified` | the size of what a stage handled when it has neither, as for proofs that another stage writes |
 | `count` | how many things the stage went through, such as files or definitions |
 | `heap_change_bytes` | how much more the main thread held after the stage, not its peak |
 | `cache[].lookup` | `hit`, `miss`, `mixed`, `none` for no lookups, or `not_asked` |
