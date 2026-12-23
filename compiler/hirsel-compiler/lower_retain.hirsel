@@ -138,6 +138,12 @@ fn retain_one_each(b: ir.Body, mut done: List[(u64, u64)]) -> Option[ir.Body] {
     let mut gone: List[bool] = ir.empty_list()
     ir.fill(mut gone, list.len(w.insts), false)
     pr_apply(mut w, to, gone)
+    let mut joined: List[u64] = ir.empty_list()
+    pr_grow(mut joined, int.widen(w.values))
+    join_growth(mut w, mut joined)
+    ir.clear(mut gone)
+    ir.fill(mut gone, list.len(w.insts), false)
+    pr_apply(mut w, joined, gone)
     Some(w)
 }
 
@@ -555,4 +561,268 @@ fn retain_apply(
         }
     }
     true
+}
+
+// What a block that only grows a list passes on: the list's words before and after, and the
+// slot made. `slot` is `base + len * stride` and `next` is `len + count`.
+type Grown {
+    len: u64,
+    slot: u64,
+    base: u64,
+    next: u64,
+    stride: u64,
+    count: u64
+}
+
+fn bits_made(w: ir.Body, def: List[u64], v: u64) -> Option[u64] {
+    if def[v] == PR_NONE {
+        return None
+    }
+    match w.insts[def[v]] {
+        ir.Const(bits: x, ..) => Some(x),
+        _ => None,
+    }
+}
+
+// The word `a` holds past the pointer `ptr`, when it is one of a list's.
+fn bare_word(w: ir.Body, ptr: u64, a: ir.AddressId) -> Option[u64] {
+    let row = w.addresses[int.widen(a.id)]
+    if row.steps.len != 1 || row.base != ir.ValueBase(value_of(ptr)) {
+        return None
+    }
+    match w.steps[int.widen(row.steps.start)] {
+        ir.Field(n) => Some(int.widen(n)),
+        _ => None,
+    }
+}
+
+fn grown_in(w: ir.Body, def: List[u64], t: u64) -> Option[Grown] {
+    let end = ir.end(w.blocks[t].insts)
+    let start: u64 = int.widen(w.blocks[t].insts.start)
+    let mut k = start
+    let mut at = PR_NONE
+    while k < end {
+        if let ir.Call(call: c) = w.insts[k] {
+            if let ir.Runtime(
+                r,
+            ) = w.calls[int.widen(c.id)].callee && ir.spelled(w, r, "list_reserve") {
+                at = k
+            }
+        }
+        k += 1
+    }
+    if at == PR_NONE || at == start {
+        return None
+    }
+    let ir.Call(call: c) = w.insts[at] else {
+        return None
+    }
+    let row = w.calls[int.widen(c.id)]
+    if row.args.len < 3 || row.results.len != 1 {
+        return None
+    }
+    let ir.ByValue(list) = w.args[int.widen(row.args.start)] else {
+        return None
+    }
+    let ir.ByValue(stride) = w.args[int.widen(row.args.start) + 1] else {
+        return None
+    }
+    let ir.ByValue(count) = w.args[int.widen(row.args.start) + 2] else {
+        return None
+    }
+    let ptr = ir.value_name(list)
+    let ir.Store(address: a, value: len) = w.insts[at - 1] else {
+        return None
+    }
+    if bare_word(w, ptr, a) != Some(1) {
+        return None
+    }
+    let mut out = Grown(
+        len: ir.value_name(len),
+        slot: ir.value_name(w.pool[int.widen(row.results.start)]),
+        base: PR_NONE,
+        next: PR_NONE,
+        stride: bits_made(w, def, ir.value_name(stride))?,
+        count: bits_made(w, def, ir.value_name(count))?,
+    )
+    for i in at + 1 .. end {
+        match w.insts[i] {
+            ir.Read(result: r, address: x) => {
+                let word = bare_word(w, ptr, x)
+                if word == Some(0) {
+                    out.base = ir.value_name(r)
+                } else if word == Some(1) {
+                    out.next = ir.value_name(r)
+                }
+            }
+            ir.Place(..) | ir.Const(..) => {}
+            _ => return None,
+        }
+    }
+    if out.base == PR_NONE || out.next == PR_NONE {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+// Whether `v` is the wrapping `x + d`, or with `times` `x * d`.
+fn moved_by(w: ir.Body, def: List[u64], v: u64, x: u64, d: u64, times: bool) -> bool {
+    if def[v] == PR_NONE {
+        return false
+    }
+    let want = if times {
+        ir.Mul
+    } else {
+        ir.Add
+    }
+    match w.insts[def[v]] {
+        ir.Binary(op: op, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..) => {
+            op == want && ir.value_name(l) == x && bits_made(w, def, ir.value_name(r)) == Some(d)
+        }
+        _ => false,
+    }
+}
+
+// Whether `v` is `base + len * stride`.
+fn slot_of_length(w: ir.Body, def: List[u64], v: u64, base: u64, g: Grown) -> bool {
+    if def[v] == PR_NONE {
+        return false
+    }
+    match w.insts[def[v]] {
+        ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..) => {
+            ir.value_name(l) == base
+                && if g.stride == 1 {
+                    ir.value_name(r) == g.len
+                } else {
+                    moved_by(w, def, ir.value_name(r), g.len, g.stride, true)
+                }
+        }
+        _ => false,
+    }
+}
+
+fn arg_at(w: ir.Body, e: u64, v: u64) -> u64 {
+    let args = w.edges[e].args
+    for i in 0u64 .. int.widen(args.len) {
+        if ir.value_name(w.pool[int.widen(args.start) + i]) == v {
+            return i
+        }
+    }
+    PR_NONE
+}
+
+fn arg_of(w: ir.Body, e: u64, i: u64) -> u64 {
+    ir.value_name(w.pool[int.widen(w.edges[e].args.start) + i])
+}
+
+fn without_two(mut w: ir.Body, r: ir.Range, i: u64, j: u64) -> ir.Range {
+    let mut kept: List[ir.ValueId] = ir.empty_list()
+    for k in 0u64 .. int.widen(r.len) {
+        if k != i && k != j {
+            ir.push(mut kept, w.pool[int.widen(r.start) + k])
+        }
+    }
+    pk_pool(mut w, kept)
+}
+
+// Where a list with room and one just grown meet, both have the same slot and new length past
+// the same old length. Each is made once there, so the access can compute its own address and
+// the way with room does nothing.
+fn join_growth(mut w: ir.Body, mut to: List[u64]) {
+    let Some(f) = pr_flow(w) else {
+        return
+    }
+    let mut def: List[u64] = ir.empty_list()
+    ir.fill(mut def, ir.names(w), PR_NONE)
+    for i in 0u64 .. list.len(w.insts) {
+        if let ir.Const(result: r, ..) | ir.Binary(result: r, ..) = w.insts[i] {
+            def[ir.value_name(r)] = i
+        }
+    }
+    let mut heads: List[List[ir.Inst]] = ir.empty_list()
+    for _ in w.blocks {
+        ir.push(mut heads, ir.empty_list())
+    }
+    let mut any = false
+    for t in f.order {
+        let ir.Jump(e) = w.blocks[t].term else {
+            continue
+        }
+        let grown: u64 = int.widen(e.id)
+        let j: u64 = int.widen(w.edges[grown].target.id)
+        if list.len(f.preds[j]) != 2 || f.exc[j] || !list.is_empty(heads[j]) {
+            continue
+        }
+        let Some(g) = grown_in(w, def, t) else {
+            continue
+        }
+        let mut roomy = PR_NONE
+        for x in 0u64 .. list.len(w.edges) {
+            if x != grown && f.src[x] != PR_NONE && int.widen(w.edges[x].target.id) == j {
+                roomy = x
+            }
+        }
+        let at = arg_at(w, grown, g.slot)
+        let next = arg_at(w, grown, g.next)
+        let base = arg_at(w, grown, g.base)
+        if roomy == PR_NONE || at == PR_NONE || next == PR_NONE || base == PR_NONE {
+            continue
+        }
+        if !moved_by(w, def, arg_of(w, roomy, next), g.len, g.count, false)
+            || !slot_of_length(w, def, arg_of(w, roomy, at), arg_of(w, roomy, base), g) {
+            continue
+        }
+        let ps = w.blocks[j].params
+        let first: u64 = int.widen(ps.start)
+        let mut is: List[ir.Inst] = ir.empty_list()
+        let count = fresh_value(mut w)
+        ir.push(mut is, ir.Const(result: count, bits: g.count))
+        let mut far = value_of(g.len)
+        if g.stride != 1 {
+            let stride = fresh_value(mut w)
+            ir.push(mut is, ir.Const(result: stride, bits: g.stride))
+            far = fresh_value(mut w)
+            ir.push(mut is, word_op(ir.Mul, far, value_of(g.len), stride))
+        }
+        let slot = fresh_value(mut w)
+        ir.push(mut is, word_op(ir.Add, slot, w.pool[first + base], far))
+        let longer = fresh_value(mut w)
+        ir.push(mut is, word_op(ir.Add, longer, value_of(g.len), count))
+        pr_grow(mut to, int.widen(w.values))
+        to[ir.value_name(w.pool[first + at])] = ir.value_name(slot)
+        to[ir.value_name(w.pool[first + next])] = ir.value_name(longer)
+        let fewer = without_two(mut w, ps, at, next)
+        w.blocks[j].params = fewer
+        for x in [grown, roomy] {
+            let args = w.edges[x].args
+            let passed = without_two(mut w, args, at, next)
+            w.edges[x].args = passed
+        }
+        heads[j] = take is
+        any = true
+    }
+    if !any {
+        return
+    }
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(w.insts) + 8)
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(w.insts) + 8)
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(insts)
+        for inst in heads[t] {
+            ir.push(mut insts, inst)
+            ir.push(mut origins, ir.origin(0, false, 0))
+        }
+        for i in int.widen(w.blocks[t].insts.start) .. ir.end(w.blocks[t].insts) {
+            ir.push(mut insts, w.insts[i])
+            ir.push(mut origins, w.origins[i])
+        }
+        w.blocks[t].insts = pk_range(start, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+}
+
+fn word_op(op: ir.BinaryOp, result: ir.ValueId, left: ir.ValueId, right: ir.ValueId) -> ir.Inst {
+    ir.Binary(op: op, ty: ir.I64, result: result, left: left, right: right, fail: None)
 }
