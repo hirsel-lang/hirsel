@@ -168,6 +168,9 @@ row naming one is reported as uncovered.
 * Packages follow `affected`. A change also selects every package whose directory encloses it.
   Selected packages get formatting, lock, check and test runs. Each line names the
   changed file, client edge or global input that selected it.
+* A package outside every workspace can only lock itself. When it has path dependencies, the run
+  copies it and their closure to `target/hirsel-ci/closure/` as one workspace, locks the copy
+  offline, and checks and tests it there. Each run makes a fresh copy.
 * A package whose tests hold a `ReadOnlyDir` over a changed path runs only the tests that can
   receive it. A test qualifies unless every parameter is a known capability other than a
   directory.
@@ -182,7 +185,7 @@ row naming one is reported as uncovered.
   evidence. The `test` command and the gates still accept only executions.
 
 A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
-approved, tests that need an Exec policy, a staged copy or a generated fixture, a missing
+approved, tests that need an Exec policy, a fixture workspace or a generated fixture, a missing
 lock (the plan prints the command that writes it),
 or a change that the installed kit was built without (`core/core`, toolchain libraries,
 `compiler/` and `runtime/`). Check those parts with the commands above or a kit built from the
@@ -224,6 +227,8 @@ hirsel_ci lint
   every staged lock frozen. A failed fixture does not prevent checking
   the rest. Package lint, check and test use these locations. Formatting
   uses tracked source paths.
+  A package outside every workspace with path dependencies is staged with their closure under
+  `target/hirsel-ci/closure/` instead, replacing any earlier copy.
   Use `stage --package DIR` to stage a single root from the graph's
   staged lock list with only its required inputs.
 * A trusted runner supplies `.hirsel-ci-inputs` for the tested revision.
