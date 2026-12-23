@@ -37,11 +37,9 @@ HDATA
         # the seed's launcher lacks, so link the launcher from this checkout.
         (cd "$scratch" && make -sf runtime/tests/Makefile OUT=target/rt HIRSEL="$seed" &&
             HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 target/launcher)
-        launcher=target/launcher/linux-x86_64
-        shell=(--launcher-shell "$launcher" "$(sha256sum "$scratch/$launcher" | cut -d' ' -f1)")
+        shell=(--launcher-shell target/launcher/linux-x86_64 "$(sha256sum "$scratch/target/launcher/linux-x86_64" | cut -d' ' -f1)")
     fi
-    # The launcher reads these runtime modules, which an older seed's inventory
-    # lacks. Moving them into the CLI manifest gives them to any seed just once.
+    # An older seed's inventory lacks these runtime modules. The CLI manifest gives them to any seed once.
     cli=$scratch/compiler/hirsel-cli-args
     while read -r package module name; do
         manifest=$scratch/runtime/$package/hirsel.hdata
@@ -54,6 +52,8 @@ HDATA
             sed -i "/(\"test_controls.hirsel\", \"test_controls\"),/i\        (\"runtime_$file.hirsel\", \"$name\")," "$cli/hirsel.hdata"
         done
     done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
+    # An older seed's list of runner files lacks these two, so give it their code in one it knows.
+    (cd "$scratch/tools/self-hosting" && cat prepared_{doc_examples,saved_build}.hirsel >>prepared_results.hirsel && tee prepared_{doc_examples,saved_build}.hirsel </dev/null)
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
