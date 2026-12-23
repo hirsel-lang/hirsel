@@ -61,7 +61,7 @@ type DirectoryOrder: send =
     | InspectRemoteHolder(Bytes, Sender[Option[(u64, u64)]])
     | HoldPlace(Bytes, u64, store.ReaderHoldRequest)
     | DialCertificates(bool, std.wsock.Dial, std.wsock.Config, u64)
-    | FoundPlace(Bytes, PlaceFinding)
+    | FoundPlace(Bytes, PlaceFinding, u64)
     | HintPlace(Bytes, store.Position)
     | RegisterChallenge(Bytes, Bytes)
     | ClearChallenge(Bytes)
@@ -146,17 +146,23 @@ fn local_certs_port(entry: PlaceEntry, holder_only: bool) -> Option[Sender[Front
     }
 }
 
+type LinkWaiter {
+    ticket: u64,
+    waking: bool,
+    reply: Sender[PlaceLink],
+}
+
 type PlaceWaiters {
     asked: bool,
     replies: List[(Option[u64], Sender[PlaceAnswer])],
-    links: List[(u64, Sender[PlaceLink])],
+    links: List[LinkWaiter],
 }
 
 fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) {
-    for (_, link) in waiting.links {
+    for link in waiting.links {
         // try_send-drop-ok: requester-owned reply; failure means it gave up
         let _ = channel.try_send(
-            link,
+            link.reply,
             LinkRefused(
                 if asked {
                     3u8
@@ -179,20 +185,63 @@ fn answer_place_waiters(take waiting: PlaceWaiters, stopped: bool, asked: bool) 
     }
 }
 
+// Cancellation removes even a waking link. A finding consumes only the pending seek.
+fn settle_link(
+    mut waiting: Map[Bytes, PlaceWaiters],
+    take key: Bytes,
+    ticket: u64,
+    finding: Option[PlaceFinding],
+) {
+    let Some(take held) = map.remove(mut waiting, key) else {
+        return
+    }
+    let mut parked = take held
+    for i in 0u64 .. list.len(parked.links) {
+        if parked.links[i].ticket != ticket {
+            continue
+        }
+        match finding {
+            None => {
+                let _ = list.remove(mut parked.links, i)
+            },
+            Some(_) if parked.links[i].waking => {},
+            Some(FoundWaking) => {
+                parked.links[i].waking = true
+            },
+            Some(_) => {
+                let link = list.remove(mut parked.links, i)
+                // try_send-drop-ok: the link may have reached its deadline
+                let _ = channel.try_send(link.reply, LinkRefused(3u8))
+            },
+        }
+        break
+    }
+    if list.len(parked.links) != 0u64 || list.len(parked.replies) != 0u64 {
+        map.insert(mut waiting, take key, take parked)
+    }
+}
+
 // A waking holder may register after the requesting reader was replaced or withdrew.
 fn serve_place_waiters(key: Bytes, entry: PlaceEntry, mut waiting: Map[Bytes, PlaceWaiters]) {
     let Some(take parked) = map.remove(mut waiting, key) else {
         return
     }
     let mut kept: List[(Option[u64], Sender[PlaceAnswer])] = list.new()
-    let mut links: List[(u64, Sender[PlaceLink])] = list.new()
-    for (ticket, link) in parked.links {
+    let mut links: List[LinkWaiter] = list.new()
+    for link in parked.links {
         match holder_link(entry) {
             Some(answer) => {
                 // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(link, answer)
+                let _ = channel.try_send(link.reply, answer)
             },
-            None => list.push(mut links, (ticket, channel.sender(link))),
+            None => list.push(
+                mut links,
+                LinkWaiter(
+                    ticket: link.ticket,
+                    waking: link.waking,
+                    reply: channel.sender(link.reply),
+                ),
+            ),
         }
     }
     for (reader, reply) in parked.replies {
@@ -498,7 +547,7 @@ fn serve_front_directory(
                     },
                     None => 0u64,
                 }
-                list.push(mut parked.links, (ticket, take reply))
+                list.push(mut parked.links, LinkWaiter(ticket, waking: false, reply: take reply))
                 if ticket == 0u64 && !parked.asked {
                     if !ask_place_host(seek, key) {
                         answer_place_waiters(take parked, true, false)
@@ -508,22 +557,16 @@ fn serve_front_directory(
                 }
                 map.insert(mut waiting, take key, take parked)
             },
-            CancelLink(take key, ticket) => {
-                let Some(take held) = map.remove(mut waiting, key) else {
+            CancelLink(take key, ticket) => settle_link(mut waiting, take key, ticket, None),
+            FoundPlace(take key, finding, ticket) => {
+                if ticket != 0 {
+                    settle_link(mut waiting, take key, ticket, Some(finding))
                     continue
                 }
-                let mut parked = take held
-                for i in 0u64 .. list.len(parked.links) {
-                    if parked.links[i].0 == ticket {
-                        let _ = list.remove(mut parked.links, i)
-                        break
-                    }
+                if birth_label(key) {
+                    // Birth links each have a caller. A group wake is for queued calls.
+                    continue
                 }
-                if list.len(parked.links) != 0u64 || list.len(parked.replies) != 0u64 {
-                    map.insert(mut waiting, take key, take parked)
-                }
-            },
-            FoundPlace(take key, finding) => {
                 let Some(take parked) = map.remove(mut waiting, key) else {
                     continue
                 }
@@ -584,8 +627,13 @@ pub fn share_directory(directory: FrontDirectory) -> FrontDirectory {
     )
 }
 
-pub fn found_front_place(directory: FrontDirectory, take key: Bytes, finding: PlaceFinding) waits {
-    let _ = channel.send(directory.orders, FoundPlace(take key, finding))
+pub fn found_front_place(
+    directory: FrontDirectory,
+    take key: Bytes,
+    finding: PlaceFinding,
+    ticket: u64,
+) waits {
+    let _ = channel.send(directory.orders, FoundPlace(take key, finding, ticket))
 }
 
 pub fn link_front_place(

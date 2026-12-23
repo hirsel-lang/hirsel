@@ -3807,8 +3807,10 @@ answers `Deadline` if it never left the launcher and `InDoubt` if it did.
 The launcher sends a call to the selected serving child of the birth's group once that child's
 Store is accepted, with the caller's birth from the confirmation. With no such child,
 `RunningOnly` answers `Unavailable`. `Wake` sends the Catalog one `PlacesWake(group)` and holds
-the call. `PlaceFound` with `Unregistered` answers it `Gone`, and with `Unwakeable`
-`Unavailable`. A target has at most 16 unanswered calls, and the next one answers `Busy`. A
+the call. The group answer `PlaceFound(key, finding, 0)` gives the call `Gone` for
+`Unregistered` and `Unavailable` for `Unwakeable`. A finding for a link carries a
+nonzero ticket and leaves queued calls alone. A target has at most 16 unanswered calls,
+and the next one answers `Busy`. A
 target that ends leaves its unanswered calls `InDoubt`.
 
 Every withdrawal and every new Catalog tenure raises the durable fence of its namespace
@@ -4809,16 +4811,29 @@ stop. The key is the rest of the Attach record, and may be empty. The ingress an
 finished. A withdrawn group stops accepting and keeps its open exchanges. The
 launcher's copy of the listener keeps the backlog. The ingress asks `Sought(5, 0, key)`
 about a key under which no Place is live, and the launcher relays it to the catalog host
-as `PlaceSought(key)`. The host answers `PlaceFound(key, finding)`, which the launcher
-orders as `Found(3, finding, key)`: 1 no Place is registered under the key, 2 the host
-does not wake the Place, 3 the host is waking it. For a non-PublicOnly `0c` the Catalog admitted, the launcher orders
+as `PlaceSought(key)`. The host answers `PlaceFound(key, finding, ticket)`, which the launcher
+orders as `Found(3, ticket, finding, key)`. Both words are little-endian u64s. Finding 1 means
+unregistered, 2 means the host cannot wake the Place and 3 means the host is waking it.
+Only a public seek and a group wake for a confirmed call use ticket zero. Neither can
+settle an individual birth link. For a non-PublicOnly `0c` the Catalog admitted, the launcher orders
 `Link(5, ticket, end_ns, key)`. Its key is the target's birth, `end_ns` is on the host's
 monotonic clock, and its ticket is never reused on an ingress. On a cold birth the directory sends `Sought(5, ticket, key)`
 with the nonzero link ticket. The launcher checks the live request, birth and
-deadline before sending `PlaceLink(child, key, parameter, position)` to the host.
+deadline before sending `PlaceLink(child, key, parameter, position, ticket)` to the host.
 The host checks the serving grant and class before looking up or waking the birth.
-A zero-ticket seek cannot wake a class child. The launcher offers a link only to
-the selected holder of that same birth.
+It returns the same ticket even on refusal. Only the matching live link may consume the
+finding. A refusal ends that link. A waking link waits for its holder to register.
+Unknown, cancelled and duplicate findings do nothing. The ingress rejects a truncated
+record, an unknown finding, an invalid key or a nonzero ticket without a 41-byte birth.
+A zero-ticket seek cannot wake a class child.
+
+The launcher allocates strictly increasing link tickets and refuses further links on
+counter exhaustion. The ingress rejects zero or non-increasing tickets on `Link`.
+The serving host starts ingress, Catalog and the workload launcher from the same
+open Platform image. Their control streams end with that host session. A restart
+starts a new session with new streams, so neither a prior answer nor a different
+version of this internal protocol can reach a new link. The launcher offers a link
+only to the selected holder of that same birth.
 The ingress answers `Linked(8, ticket, answer)` off its order
 loop, so a cold key's wait never holds up the `Found` that ends it. The answer is `00 00`
 for the public route, `00 01 ‖ u64le(transfer)` for the holder attached under that

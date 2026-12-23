@@ -23,11 +23,14 @@ type PlacesAsk {
     link: Option[LinkAsk]
 }
 
+type LinkPhase = AwaitSeek | AwaitFinding | FindingSent
+
 type LinkAsk {
     birth: String,
     policy: u8,
     // The ingress order that looks for the holder, once the Catalog agreed.
-    ticket: Option[u64]
+    ticket: Option[u64],
+    phase: LinkPhase
 }
 
 type PlacesSide {
@@ -125,6 +128,15 @@ const PLACES_WAIT_MS: u64 = 10000
 
 // Management requests carry no number. Theirs are above every child's.
 const PLACES_MANAGED: u64 = 1u64 << 63
+
+// All three users share a session counter. Reserve zero and the management bit.
+fn next_places_serial(mut l: State) -> Option[u64] {
+    if l.places_serial >= PLACES_MANAGED - 1 {
+        return None
+    }
+    l.places_serial += 1
+    Some(l.places_serial)
+}
 
 const PLACES_HELD: u64 = 4096
 
@@ -304,8 +316,10 @@ fn places_asked(
     let numbered = opcode == PLACES_LINK_OPEN
         || opcode >= PLACES_CONFIRM && opcode <= PLACES_WITHDRAW
     if !numbered {
-        l.places_serial += 1
-        let id = PLACES_MANAGED | l.places_serial
+        let Some(serial) = next_places_serial(mut l) else {
+            return false
+        }
+        let id = PLACES_MANAGED | serial
         map.insert(mut side.asks, id, PlacesAsk(opcode, parameter: 0, due: None, link: None))
         tell(mut out, PlacesAsked(clone(side.child), id, "", clone(frame)))
         return true
@@ -379,7 +393,7 @@ fn link_asked(mut side: PlacesSide, id: u64, frame: Bytes, due: u64) -> Option[u
             opcode: PLACES_LINK_OPEN,
             parameter: u64_at(frame, 62 + u64_at(frame, 54)),
             due: Some(due),
-            link: Some(LinkAsk(birth: take birth, policy, ticket: None)),
+            link: Some(LinkAsk(birth: take birth, policy, ticket: None, phase: AwaitSeek)),
         ),
     )
     None
@@ -453,8 +467,9 @@ fn send_call(mut l: State, op: u64, take call: PlacesCall, mut out: List[Action]
         return Some(STATUS_BUSY)
     }
     // The Runner takes only rising numbers, so a call gets its own when it goes.
-    l.places_serial += 1
-    let serial = l.places_serial
+    let Some(serial) = next_places_serial(mut l) else {
+        return Some(STATUS_BUSY)
+    }
     let sent = SentCall(source: Some(call.source), grant: call.grant, op, cancelled: false)
     map.insert(mut l.sent_calls, serial, take sent)
     let PlacesCall(generation, birth, entry: take entry, end_ns, input: take input, ..) = take call
@@ -707,8 +722,10 @@ fn link_admitted(
         places_refuse(op, id, STATUS_UNAVAILABLE, mut out)
         return None
     }
-    l.places_serial += 1
-    let ticket = l.places_serial
+    let Some(ticket) = next_places_serial(mut l) else {
+        places_refuse(op, id, STATUS_BUSY, mut out)
+        return None
+    }
     link.ticket = Some(ticket)
     let mut rest: Bytes = list.new()
     std.codec.put_u64(mut rest, origin + due)
@@ -741,9 +758,48 @@ fn link_of(l: State, ticket: u64) -> Option[CallSource] {
     None
 }
 
+// A seek and its finding each get one turn, while the link still owns the ticket.
+fn advance_link(mut l: State, ticket: u64, key: String, next: LinkPhase) -> Option[CallSource] {
+    let source = link_of(l, ticket)?
+    let now = l.now
+    let advanced = map.update(
+        mut l.places,
+        source.op,
+        scoped fn(mut side: PlacesSide) -> bool {
+            map.update(
+                mut side.asks,
+                source.id,
+                scoped fn(mut ask: PlacesAsk) -> bool {
+                    if option.unwrap_or(ask.due, 0) <= now {
+                        return false
+                    }
+                    if let Some(mut link) = ask.link {
+                        if link.birth == key {
+                            match (link.phase, next) {
+                                (AwaitSeek, AwaitFinding) | (AwaitFinding, FindingSent) => {
+                                    link.phase = next
+                                    return true
+                                },
+                                _ => {},
+                            }
+                        }
+                    }
+                    false
+                },
+            )
+                == Some(true)
+        },
+    )
+    if advanced == Some(true) {
+        Some(source)
+    } else {
+        None
+    }
+}
+
 // The ingress has no live holder for a link it was ordered to find.
-fn link_sought(l: State, ticket: u64, key: String, mut out: List[Action]) {
-    let Some(source) = link_of(l, ticket) else {
+fn link_sought(mut l: State, ticket: u64, key: String, mut out: List[Action]) {
+    let Some(source) = advance_link(mut l, ticket, key, AwaitFinding) else {
         return
     }
     let Some(side) = map.get(l.places, source.op) else {
@@ -752,11 +808,30 @@ fn link_sought(l: State, ticket: u64, key: String, mut out: List[Action]) {
     let Some(ask) = map.get(side.asks, source.id) else {
         return
     }
-    if let Some(link) = ask.link {
-        if link.birth == key && option.unwrap_or(ask.due, 0) > l.now {
-            let child = clone(side.child)
-            tell(mut out, PlaceLink(take child, string.from(key), "", ask.parameter))
-        }
+    tell(mut out, PlaceLink(clone(side.child), string.from(key), "", ask.parameter, ticket))
+}
+
+fn place_found(
+    mut l: State,
+    key: String,
+    finding: launcher.Finding,
+    ticket: u64,
+    mut out: List[Action],
+) {
+    if ticket != 0 && option.is_none(advance_link(mut l, ticket, key, FindingSent)) {
+        return
+    }
+    let answer: u64 = match finding {
+        Unregistered => 1,
+        Unwakeable => 2,
+        Waking => 3,
+    }
+    let mut order = ingress_order(INGRESS_FOUND, ticket, list.new())
+    std.codec.put_u64(mut order, answer)
+    list.append(mut order, string.as_bytes(key))
+    list.push(mut out, OrderIngress(take order))
+    if ticket == 0 {
+        call_found(mut l, key, finding, mut out)
     }
 }
 
