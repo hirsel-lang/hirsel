@@ -1,0 +1,164 @@
+# Isolating launcher for Exec helpers
+
+`hirsel-confine` is a small static Linux program for x86-64 and ARM64. It starts one helper
+that has no network, no files beyond a fixed list, no child processes and fixed limits, or
+it refuses and starts nothing. It is optional. An operator names it as the image of an
+ordinary `Exec` profile, and Hirsel knows nothing about it: `Exec` itself
+[does not isolate a child](../../docs/spec/exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them).
+
+```text
+hirsel-confine run    --memory=BYTES --cpu=SECONDS --files=N [--read=PATH]... [--sha256=HEX] -- HELPER [ARG]...
+hirsel-confine verify --memory=BYTES --cpu=SECONDS --files=N [--read=PATH]... [--sha256=HEX] -- HELPER [ARG]...
+```
+
+* `run` applies the isolation, checks it, then becomes the helper. It needs Linux 6.2 or
+  later with Landlock enabled.
+* `verify` is for isolation that the operator supplies, such as `bwrap`. It adds no Landlock
+  rules or call filter. Started inside that isolation, it checks what is in force, sets the
+  limits, then becomes the helper. It also works on older kernels.
+
+There is no weaker mode. macOS has no launcher, so a host there has to refuse.
+
+## What the helper gets
+
+* **Network:** it cannot create a socket or reach one outside itself.
+* **Files:** it can open for reading only itself, its ELF interpreter and the `--read`
+  paths. It can write nothing.
+* **Processes:** it can start threads but no process, cannot leave its process group and
+  cannot signal another process. Under `run` it cannot execute any program. Under `verify`
+  it may execute itself or the launcher again, because a fixed call filter cannot allow one
+  exec and refuse the next. It then stays the same process with the same filter, limits and
+  rights. Any other program is refused.
+* **Rights and limits:** no capabilities, no new privileges, no core file, and the limits
+  given. Memory is 16777216 to 140737488355328 bytes of address space, CPU time 1 to 86400
+  seconds and open descriptors 3 to 65536, none above the caller's hard limits.
+* **Environment:** exactly `HIRSEL_CONFINED=1`.
+* **Descriptors:** 0, 1 and 2, which must be pipes or the null device.
+
+The launcher keeps the process ID and process group, so a signal or an exit code of the
+helper reaches the caller unchanged. When the caller dies, the kernel kills the helper.
+
+## Operating it
+
+### Write the profile
+
+Give the launcher's options and the helper as literal arguments, so that the program holding
+the grant cannot change them. End the form with `Rest` only if the program may choose the
+helper's own arguments.
+
+```hirsel
+exec_v1.Policy(profiles: [
+    ("convert", Profile(
+        image: "/usr/lib/hirsel/hirsel-confine",
+        argv0: "hirsel-confine",
+        args: [[
+            Lit("run"), Lit("--memory=268435456"), Lit("--cpu=60"), Lit("--files=16"),
+            Lit("--"), Lit("/usr/lib/convert/convert"),
+        ]],
+        env: [],
+        dirs: [("work", "/var/empty")],
+    )),
+])
+```
+
+A literal is a check and not a default. The program passes the same words, in the same order,
+as the arguments of its `Launch`. All three streams must be `Piped` or `Null`.
+
+The launcher and the helper must be regular executable files that others cannot write, owned
+by root or by the user of the run. `HELPER` and `PATH` are absolute. `--sha256` pins the
+helper's bytes. Hashing a large helper counts towards the CPU limit.
+
+A dynamically linked helper needs `--read` for its library directory and
+`/etc/ld.so.cache`. `/`, devices and anything in a proc filesystem are refused as read paths.
+
+### Check before sending input
+
+A helper that was started without the launcher works too, only without isolation. So the
+caller asks first:
+
+1. Open a [session](../../core/std/exec.hirsel) and send a request with no input.
+2. The helper answers an empty request with the value of `HIRSEL_CONFINED`, which is empty
+   when the variable is unset.
+3. Send input only after the answer `1`. Otherwise drop the session.
+
+Give the unisolated helper no profile of its own. The variable protects against a wrong
+setup, and not against an operator who sets it by hand.
+
+### Read a refusal
+
+Before the first answer, these exit codes come from the launcher, with one line on stderr.
+A session shows stderr only at `finish`. The helper must not use these codes itself.
+
+| Code | Line | Cause |
+| --- | --- | --- |
+| 120 | `hirsel-confine: usage: REASON` | The command line or a limit is wrong. |
+| 121 | `hirsel-confine: isolation: REASON` | The isolation is missing, incomplete or unsupported here. |
+| 122 | `hirsel-confine: helper: REASON` | The helper is missing, unsafe to run, has another digest or cannot be executed. |
+
+A helper whose limits are too low to load it ends with a signal instead, because the kernel
+has already replaced the launcher by then.
+
+### Supply the isolation yourself
+
+Use `verify` where `run` cannot work, for example on a kernel older than 6.2. A plain Docker
+container is not enough, because its `/proc`, `/dev` and `/sys` are reachable. `bwrap` can
+satisfy every check:
+
+```text
+prlimit --core=1:1 bwrap --unshare-all --as-pid-1 --new-session --die-with-parent --cap-drop ALL
+    --ro-bind /usr/lib/hirsel/hirsel-confine /hirsel-confine --ro-bind HELPER /helper
+    --seccomp 9 --remount-ro /
+    /hirsel-confine verify --memory=268435456 --cpu=60 --files=16 --read=/hirsel-confine -- /helper
+```
+
+* Descriptor 9 holds the call filter. It must refuse sockets, new processes, shared memory,
+  message queues, keys, `io_uring`, namespaces and every call of a second ABI, and it must
+  answer with an error. A filter that kills ends the launcher with `SIGSYS`.
+  [operator.c](tests/operator.c) opens such a filter, sets the core limit and starts `bwrap`.
+* A core limit of 1 byte writes no core file and, unlike 0, also stops a core pipe program.
+* List the launcher as a read path, or make it unreadable.
+* The helper is process 1 of its namespace. The kernel ignores signals that it raises on
+  itself without a handler, and `bwrap` reports a signal as exit code 128 plus its number.
+* The names in the directories above a read path can be listed.
+* A dynamic helper needs its libraries bound without execute permission.
+
+## Build
+
+The [helper build](../../tools/self-hosting/build_helpers.sh) writes
+`TARGET/hirsel-confine` for each Linux target. To build it alone, build the runtime tools
+with the self-hosted compiler and pass an output directory. Add `linux-arm64` in place of the
+empty argument for both targets.
+
+```sh
+H=$HOME/.cache/hirsel/self-host/hirsel
+make -sf runtime/tests/Makefile HIRSEL="$H"
+target/runtime-tools/host target/runtime-tools/driver confine-launcher runtime target/runtime-tools/rt-build target/confine ""
+```
+
+The release kits do not carry it yet.
+
+## Test
+
+The [native test driver](../hirsel-native-tests/README.md) has two modes. `confine` covers
+`run` and needs Linux 6.2. `confine-verify` covers `verify` and needs `/usr/bin/bwrap`. Both
+need GCC, a static C library and a user other than root. Each builds the launcher from this
+checkout, or tests the image passed after the CLI.
+
+```sh
+"$d/launch" "$d/driver" "$d" confine "$H"
+"$d/launch" "$d/driver" "$d" confine-verify "$H"
+```
+
+[confine.c](tests/confine.c) starts [hostile.c](tests/hostile.c) alone and through the
+launcher. Each forbidden action must work alone and fail through the launcher. It also
+injects failures and kills the launcher at every system call. A
+[Hirsel program](../hirsel-native-tests/confined/main.hirsel) then drives the same helper
+through `std.exec`, with a profile that names it directly as the control.
+
+| System | `run` | `verify` under `bwrap` |
+| --- | --- | --- |
+| Linux 5.15 and 6.1, x86-64 | refuses with 121 and names Linux 6.2 | passes |
+| Linux 6.2, 6.12 and 7.0, x86-64 | passes | passes |
+| Linux 6.12, ARM64 under full emulation | passes | passes |
+
+ARM64 has not been run on hardware. The `std.exec` checks have run on x86-64 only.
