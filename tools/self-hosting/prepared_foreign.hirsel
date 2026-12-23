@@ -1442,3 +1442,295 @@ fn claim_flight(store: TestStore, request: Request) -> Option[HostFile] waits {
     let _ = host.close(take f)
     None
 }
+
+// Standalone recording admission and retained images.
+fn run_program_name(request: Request) -> String {
+    if let Some(path) = view request.native.record_path {
+        "hirsel+record:\(path)"
+    } else {
+        clone(request.member)
+    }
+}
+
+pub fn recording_settings(
+    plan: compiler_flags_core.NativePlan,
+    specs: List[String],
+    n_place: Option[u64],
+    instance_limit: Option[u64],
+    charge_report: Option[String],
+) -> Result[(), String] {
+    if plan.runtime == "recording" {
+        recording_grants(specs)?
+        if n_place != None
+            || instance_limit != None
+            || charge_report != None
+            || plan.workers != None {
+            return Error("unsupported recording launch settings")
+        }
+    }
+    Ok(())
+}
+
+pub fn recording_pin() -> Result[Bytes, String] {
+    let digest = recording_shell_pin()
+    if list.len(digest) != 32 {
+        return Error("recording requires a kit with a recording-shell")
+    }
+    Ok(take digest)
+}
+
+pub fn recording_grants(specs: List[String]) -> Result[(), String] {
+    for spec in specs {
+        if !compiler_flags_core.recording_grant(spec) {
+            return Error("recording refuses an unsupported grant")
+        }
+    }
+    Ok(())
+}
+
+pub fn recording_runtime(tools: Dir) -> Result[(Bytes, Bytes), String] waits {
+    let pin = recording_pin()?
+    let live = trusted_input(tools, "recording-shell", pin)
+        ?=> |_| "recording-shell digest mismatch or missing shell"
+    let parsed = standalone.read_shell(member.X86_64Linux, live) ?=> |f| standalone.fault_text(f)
+    if !standalone.sim_shell(parsed) || std.list.find_slice(live, b"HIRSEL_RECORD\x00") == None {
+        return Error("recording-shell is missing its recording entry")
+    }
+    Ok((take live, clone(parsed.descriptor_digest)))
+}
+
+fn recording_state(launcher: Launcher, requested: Option[String]) -> Result[String, String] waits {
+    let path = if let Some(name) = view requested {
+        clone(name)
+    } else if let Some(take name) = environment(launcher, "HIRSEL_REPLAY_STATE") {
+        take name
+    } else {
+        let Some(
+            take name,
+        ) = pkg_registry.state_path(
+            scoped fn(key: String) -> Option[String] waits {
+                environment(launcher, key)
+            },
+            "replay",
+        ) else {
+            return Error("missing replay state directory")
+        }
+        take name
+    }
+    if string.starts_with(path, "/") {
+        return Ok(take path)
+    }
+    if !watch_cli.relative_path(path) {
+        return Error("invalid replay state directory")
+    }
+    let Some(cwd) = generation_platform.working_directory()? else {
+        return Error("cannot resolve replay state directory")
+    }
+    Ok("\(cwd)/\(path)")
+}
+
+fn retained_bytes(
+    root: String,
+    name: String,
+    missing: String,
+    limit: u64,
+) -> Result[Bytes, String] waits {
+    let (dir, dev, ino) = readonly_dir(root)
+        ?=> |why| match why {
+            NotFound => clone(missing),
+            _ => "ReleaseMismatch",
+        }
+    let Some((parent, leaf)) = string.rsplit_once(root, "/") else {
+        return Error("ReleaseMismatch")
+    }
+    let base = if string.is_empty(parent) {
+        "/"
+    } else {
+        clone(parent)
+    }
+    let (ancestor, _, _) = readonly_dir(base) ?=> |_| "ReleaseMismatch"
+    let (
+        take held,
+        device,
+        inode,
+    ) = open_installed_file(ancestor, string.as_bytes(leaf), 0x41c0) ?=> |_| "ReleaseMismatch"
+    let _ = host.close(take held)
+    if dev != device || ino != inode {
+        return Error("ReleaseMismatch")
+    }
+    let (
+        mut handle,
+        _,
+        _,
+    ) = open_installed_file(dir, string.as_bytes(name), 384)
+        ?=> |why| match why {
+            NotFound => clone(missing),
+            _ => "ReleaseMismatch",
+        }
+    let read = read_installed_all(mut handle, limit)
+    let _ = host.close(take handle)
+    Ok(read ?=> |_| "ReleaseMismatch")
+}
+
+fn keep_recording_object(
+    launcher: Launcher,
+    root: String,
+    name: String,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let path = "\(root)/\(name)"
+    let mut out: Bytes = list.with_capacity(16)
+    match release_file(mut out, launcher.workspace, string.as_bytes(path), 29, data, 0) {
+        1 => Ok(()),
+        2 => {
+            let existing = retained_bytes(root, name, "ReleaseMismatch", list.len(data))?
+            if existing != data {
+                return Error("ReleaseMismatch")
+            }
+            Ok(())
+        },
+        _ => Error("cannot publish recording image in the private replay state directory"),
+    }
+}
+
+fn standalone_record(
+    image_digest: Bytes,
+    size: u64,
+    target: String,
+    shell: Bytes,
+    name: Bytes,
+    revision: Bytes,
+    build: Bytes,
+) -> Bytes {
+    let mut record = b"hirsel.standalone-recording.v1\x00"
+    list.append(mut record, image_digest)
+    list.put_word_le(mut record, size)
+    pkg_archive_core.write_text(mut record, target)
+    list.append(mut record, shell)
+    pkg_archive_core.write_frame(mut record, name)
+    list.append(mut record, revision)
+    list.append(mut record, build)
+    let hash = standalone.sha256_bytes(record)
+    list.append(mut record, hash)
+    take record
+}
+
+fn retain_recording(launcher: Launcher, image: Bytes, identity: Bytes) -> Result[(), String] waits {
+    let n = list.len(identity)
+    if n <= 64 {
+        return Error("missing recording build identity")
+    }
+    let root = recording_state(launcher, None)?
+    let shell = recording_pin()?
+    let digest = standalone.sha256_bytes(image)
+    let leaf = std.hex.encode(digest)
+    let record = standalone_record(
+        digest,
+        list.len(image),
+        standalone.shell_triple(image),
+        shell,
+        list.slice(identity, 32, n - 32),
+        list.slice(identity, 0, 32),
+        list.slice(identity, n - 32, n),
+    )
+    keep_recording_object(launcher, root, "\(leaf).image", image)?
+    keep_recording_object(launcher, root, "\(leaf).record", record)
+}
+
+fn replay_input_error(take fault: format36.Fault) -> String {
+    match fault {
+        Short | Incomplete => "Truncated",
+        Damaged(block) => "Damaged at block \(block)",
+        Unsupported(version) => "unsupported recording version \(version)",
+        UnsupportedFrame(tag) => "unsupported recording frame \(tag)",
+        _ => "Corrupt",
+    }
+}
+
+fn recorded_image(
+    launcher: Launcher,
+    tape: Bytes,
+    state: Option[String],
+    entry: Option[String],
+) -> Result[Bytes, String] waits {
+    let shell = recording_pin()?
+    let index = format36.scan(tape) ?=> replay_input_error
+    let h = format36.header(index)
+    if let Some(name) = view entry && h.identity != string.as_bytes(name) {
+        return Error("Mismatch(entry)")
+    }
+    let launch = format36.standalone_launch(h) ?=> |_| "unsupported recording launch"
+    if list.is_empty(launch.image) {
+        return Error("no recorded image digest")
+    }
+    if launch.target != host_triple() || launch.target != "x86_64-unknown-linux-gnu" {
+        return Error("Mismatch(target)")
+    }
+    if launch.argc != 0
+        || launch.explicit_place
+        || launch.n_place != 16777216
+        || launch.wasm_stack != 1048576 {
+        return Error("unsupported recording launch")
+    }
+    if !format36.complete(index) {
+        return Error("Truncated")
+    }
+    let _ = format36.decode(tape, h) ?=> replay_input_error
+    for block in format36.blocks(index) {
+        if block.stream != 0 {
+            return Error("unsupported recording stream")
+        }
+    }
+    let root = recording_state(launcher, state)?
+    let leaf = std.hex.encode(launch.image)
+    let record = retained_bytes(root, "\(leaf).record", "RevisionUnknown", 1049088)?
+    let image = retained_bytes(root, "\(leaf).image", "ReleaseMismatch", standalone.OUTPUT_LIMIT)?
+    let expected = standalone_record(
+        launch.image,
+        list.len(image),
+        launch.target,
+        shell,
+        h.identity,
+        h.revision,
+        launch.build,
+    )
+    if record != expected
+        || standalone.sha256_bytes(image) != launch.image
+        || !compiler_flags_core.executable_header(launch.target, image) {
+        return Error("ReleaseMismatch")
+    }
+    Ok(take image)
+}
+
+pub type ReplayStatus = MatchedTape | DifferentTape | TapeStop(String, u64)
+
+pub fn replay_standalone(
+    launcher: Launcher,
+    path: String,
+    state: Option[String],
+    entry: Option[String],
+) -> Result[ReplayStatus, String] waits {
+    let tape = self_host.product_input(launcher.workspace, path, 67108864)
+        ?=> |_| "cannot read tape"
+    let image = match recorded_image(launcher, tape, state, entry) {
+        Ok(take executable) => take executable,
+        Error(why) if why == "Truncated" || why == "Corrupt" => {
+            let stop = match format36.root_prefix_length(tape) {
+                Ok(n) => n,
+                Error(_) => 0u64,
+            }
+            return Ok(TapeStop(clone(why), stop))
+        },
+        Error(why) if string.starts_with(why, "Damaged at block ") => {
+            return Ok(TapeStop(clone(why), 0))
+        },
+        Error(take why) => return Error(take why),
+    }
+    let name = "hirsel+replay:\(std.sha256.hex(tape)):\(path)"
+    match run_built_image(launcher, image, true, [], name, []) {
+        Ok(Exited(0u8)) => Ok(MatchedTape),
+        Ok(Exited(1u8)) => Ok(DifferentTape),
+        Ok(Exited(2u8)) => Error("ReleaseMismatch"),
+        _ => Error("could not execute the sealed recording image"),
+    }
+}

@@ -1,9 +1,8 @@
 # Recording and replay
 
 A tape preserves observations from one execution for debugging and testing.
-Capture and replay need a recording-capable runtime. The standalone
-compiler has no tape entry, but `hirsel tape verify`, `inspect`, `prune` and
-`export` work on tape files without one. Recording is outside the program
+The Linux x86-64 kit can capture and replay qualified standalone programs.
+Recording is outside the program
 ([CAP-9](spec/capabilities.md#cap-9-recording-is-outside-the-program)).
 
 A recording is not a way to make durable work. It is never synced, nothing resumes from it,
@@ -16,8 +15,21 @@ contract ([store](../core/std/api/store.md)).
 
 On Linux x86-64 the kit builder stages a separate `toolchain/recording-shell`.
 The stage checks its digest and records the pin separately from `tasks-shell`.
-Ordinary images use the ordinary shell. Staging the recorder alone does
-not enable the recording commands.
+Ordinary images use the ordinary shell.
+
+`hirsel run PACKAGE --record PATH` builds with recording enabled, retains the
+image for [desk replay](#desk-replay), and captures into a new file.
+`hirsel tape replay PATH` runs the retained image with the recorded observations
+and no program grants. Use `--set build.recording=true` on a local build or run
+to select the recording shell with capture initially off.
+
+The first standalone entry supports a single task in a program that already uses
+the scoped runtime, with clock reads and virtual clock creation. A launch may
+declare Clock and Tasks. Other grants, sleeping, spawning tasks, native foreign
+code, program arguments and custom runtimes are outside this entry. The compiler
+checks the linked operations before starting the program. The standalone command
+currently accepts raw, same-build tapes. The full runtime contract below also
+describes operations and replay modes outside this initial set.
 
 The compiler always applies its
 optimizations. Neither `--release` nor selecting a target or
@@ -27,16 +39,14 @@ the manifest. An explicit value fails package checking.
 
 | Request | Exit | Diagnostic |
 |---|---|---|
-| `build` or `run` with `--set build.recording=true` | 2 | `build.recording=true requires a recording-capable target shell` |
 | `--set build.recording=yes` | 2 | `build.recording requires true or false` |
-| `run --record PATH` | 75 | `run --record requires a recording runtime entry, which is unavailable` |
+| `run --record PATH` with an unsupported explicit grant | 75 | `recording refuses an unsupported grant` |
 | `dev --record` | 1 (2 with `--json`) | `hirsel dev does not support --record` |
 | `test --all --replay` | 2 | `--replay requires a target shell with recording and sealed replay` |
 | `test --all --expect-verdict VERDICT` | 2 | `--expect-verdict requires --replay` |
 | `test --all --tape FILE` | 2 | `--tape requires --replay` |
 | `test --all --debug` | 2 | `test failure tapes require a recording-capable target shell` |
 | `tape capture GROUP --for DURATION` | 75 | `there is no recording runtime entry for capture` |
-| `tape replay FILE` | 75 | `there is no recording runtime entry for replay` |
 
 Use `hirsel test --all --laws` for [law observation](laws.md#observation)
 without a tape. Simulation replay takes a simulation token. It cannot consume
@@ -418,15 +428,35 @@ the request of a compile it replays is `Truncated` at that delivery.
 ### Desk replay
 
 `hirsel tape replay FILE` opens a raw or sealed run tape and selects the recording image
-by its recorded executable digest. `--state DIR` or `HIRSEL_REPLAY_STATE` names a local
-release store containing the retained assembly, recipe and image. The assembly must
+by its recorded executable digest. `--state DIR` selects the local replay store.
+Without that flag, replay and capture use `HIRSEL_REPLAY_STATE`, then
+`$XDG_STATE_HOME/hirsel/replay` or `$HOME/.local/state/hirsel/replay`.
+
+A standalone `run --record` retains the exact image and a local recording record before
+entering the program. The directory is private to the user (0700). Each object is published
+atomically, mode 0600, under the image's SHA-256 with suffix `.image` or `.record`.
+Identical objects can be reused. A conflicting object prevents the launch. The record
+binds the image digest and length, target, recording shell digest, entry identity,
+code revision and build digest under the domain `hirsel.standalone-recording.v1`.
+It grants no release or platform authority. The store keeps these objects until the
+user removes them. Removing an image prevents default replay of every tape that uses it.
+
+Before sealing the image for execution, replay verifies the record, hashes and measures
+the image bytes, and compares the target, entry, revision and build with the tape.
+A missing record gives `RevisionUnknown`. A malformed record, conflicting binding or
+missing or mismatched image gives `ReleaseMismatch`. If the executable digest is absent,
+automatic lookup refuses with `no recorded image digest`.
+
+For release and platform tapes the store holds the retained assembly, recipe and image.
+The assembly must
 mark the image as a recording build and bind the verified recipe
 and executable bytes. A missing release gives `RevisionUnknown`. A mismatched binding
-gives `ReleaseMismatch`. A platform run uses its recording pin. Export resolves that
+gives `ReleaseMismatch`. A platform run requires its recording pin and never falls back
+to a standalone record. Export resolves that
 pin on the source host and authenticates its assembly key in the sealed file.
 The desk needs the corresponding release objects. A raw platform tape needs access to
 the pin. A successful same-build desk replay reports a `Sealed` verdict and `build: "Same"`
-in JSON. A standalone tape without a pin needs a unique retained assembly for its image.
+in JSON.
 An optional `--entry NAME` must match the recorded entry.
 
 `--candidate DIR` builds a replay of the candidate package from the recorded entry or
