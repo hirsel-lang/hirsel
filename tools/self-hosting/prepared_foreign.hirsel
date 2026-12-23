@@ -1064,8 +1064,10 @@ type TestStore {
     image: String,
     capture: String,
     member: String,
-    passes: List[(String, Bytes)],
-    // Whether an earlier build settled every selected test's key, or that it has none.
+    passes: Map[String, Bytes],
+    // What builds of this capture settled, by test name hash: its key, or empty for none.
+    index: Map[Bytes, Bytes],
+    // Whether `index` covers every selected test.
     indexed: bool,
     write: bool,
     rerun: bool,
@@ -1126,7 +1128,8 @@ fn test_store(
         image: "",
         capture: "",
         member: "",
-        passes: [],
+        passes: map.new(),
+        index: map.new(),
         indexed: false,
         write: write,
         rerun: opts.rerun || opts.failed,
@@ -1139,7 +1142,7 @@ fn pass_scope() -> Bytes {
 }
 
 fn pass_index_scope() -> Bytes {
-    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.index.v1"))
+    standalone.sha256_bytes(string.as_bytes("hirsel.test.pass.index.v2"))
 }
 
 fn pass_base_identity(
@@ -1170,36 +1173,72 @@ fn pass_base_identity(
     ])
 }
 
-fn pass_index_key(store: TestStore, name: String) -> Bytes {
-    standalone
-        .sha256_bytes(string.as_bytes("\(store.image)/\(store.capture)/\(store.member)/\(name)"))
+fn pass_index_key(store: TestStore) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("\(store.image)/\(store.capture)/\(store.member)"))
+}
+
+fn pass_index_row(name: String) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes(name))
 }
 
 fn semantic_pass_key(store: TestStore, name: String, digest: Bytes) -> Bytes {
     standalone.sha256_bytes(string.as_bytes("\(store.image)/\(name)/\(hex_lower(digest))"))
 }
 
-fn find_pass(passes: List[(String, Bytes)], name: String) -> Option[Bytes] {
-    for (k, v) in passes {
-        if k == name {
-            return Some(clone(v))
-        }
+// One record holds a 32-byte name hash and a 32-byte key per test, zero for a test that has
+// none. Losing a racing writer's rows, or reading a record of another shape, only costs a
+// build that relearns them.
+fn read_pass_index(store: TestStore) -> Map[Bytes, Bytes] waits {
+    let mut rows: Map[Bytes, Bytes] = map.new()
+    let Ok(
+        Some((body, _)),
+    ) = self_host.cache_lookup_quiet(store.cache, pass_index_scope(), pass_index_key(store)) else {
+        return take rows
     }
-    None
+    if list.len(body) % 64 != 0 {
+        return take rows
+    }
+    let mut at = 0u64
+    while at < list.len(body) {
+        let mut key = clone(list.slice(body, at + 32, at + 64))
+        if list.all(
+            key,
+            fn(b) {
+                b == 0
+            },
+        ) {
+            key = []
+        }
+        map.insert(mut rows, clone(list.slice(body, at, at + 32)), take key)
+        at += 64
+    }
+    take rows
 }
 
-fn set_pass(mut passes: List[(String, Bytes)], name: String, take key: Bytes) {
-    for i in 0u64 .. list.len(passes) {
-        if passes[i].0 == name {
-            passes[i].1 = take key
-            return
+// Tests of one capture that need different fixtures run as separate requests, so the record
+// is read again to keep what another request settled since.
+fn write_pass_index(store: TestStore) waits {
+    if !store.write {
+        return
+    }
+    let mut rows = read_pass_index(store)
+    for (row, key) in store.index {
+        map.insert(mut rows, clone(row), clone(key))
+    }
+    let mut body: Bytes = list.with_capacity(map.len(rows) * 64)
+    for (row, key) in rows {
+        list.append(mut body, row)
+        if list.is_empty(key) {
+            list.append(mut body, list.filled(32, 0u8))
+        } else {
+            list.append(mut body, key)
         }
     }
-    list.push(mut passes, (clone(name), take key))
+    let _ = self_host.cache_store(store.cache, pass_index_scope(), pass_index_key(store), body)
 }
 
 fn pass_key(store: TestStore, name: String, seed: Option[u64]) -> Option[Bytes] {
-    let Some(semantic) = find_pass(store.passes, name) else {
+    let Some(semantic) = map.get(store.passes, name) else {
         return None
     }
     let seed_tag = match seed {
@@ -1218,7 +1257,7 @@ fn prepare_test_store(
     found.image = pass_base_identity(launcher, request, opts)
     found.capture = hex_lower(standalone.sha256_bytes(request.capture))
     found.member = clone(request.member)
-    found.passes = []
+    found.passes = map.new()
     let Tests(names, _, _) = view request.invocation else {
         return
     }
@@ -1226,16 +1265,17 @@ fn prepare_test_store(
     if !answerable(found, request) && !found.write {
         return
     }
+    found.index = read_pass_index(found)
     for name in names {
-        let key = pass_index_key(found, name)
-        if let Ok(
-            Some((take body, _)),
-        ) = self_host.cache_lookup_quiet(found.cache, pass_index_scope(), key) {
-            if list.len(body) == 32 {
-                set_pass(mut found.passes, name, take body)
-            }
-        } else {
-            indexed = false
+        match map.get(found.index, pass_index_row(name)) {
+            Some(key) => {
+                if !list.is_empty(key) {
+                    map.insert(mut found.passes, clone(name), clone(key))
+                }
+            },
+            None => {
+                indexed = false
+            },
         }
     }
     found.indexed = indexed
@@ -1247,20 +1287,6 @@ fn keys_settled(store: Option[TestStore]) -> bool {
         Some(found) => found.indexed || !found.write,
         None => true,
     }
-}
-
-// This capture's pass key for `name`, or a one-byte body for a test that has none.
-fn index_pass(found: TestStore, name: String, key: Option[Bytes]) waits {
-    if !found.write {
-        return
-    }
-    let body = option.unwrap_or(key, [0])
-    let _ = self_host.cache_store(
-        found.cache,
-        pass_index_scope(),
-        pass_index_key(found, name),
-        body,
-    )
 }
 
 fn bind_test_pass_keys(
@@ -1288,12 +1314,13 @@ fn bind_test_pass_keys(
         && list.is_empty(fixtures)
         && list.is_empty(rights)
         && option.is_none(foreign)
-    found.passes = []
+    found.passes = map.new()
     found.eligible = eligible
     if !eligible {
         for name in names {
-            index_pass(found, name, None)
+            map.insert(mut found.index, pass_index_row(name), [])
         }
+        write_pass_index(found)
         store = Some(take found)
         return false
     }
@@ -1301,12 +1328,13 @@ fn bind_test_pass_keys(
     for name in names {
         if let Some(digest) = map.get(digests, name) {
             let key = semantic_pass_key(found, name, digest)
-            index_pass(found, name, Some(clone(key)))
-            set_pass(mut found.passes, name, take key)
+            map.insert(mut found.index, pass_index_row(name), clone(key))
+            map.insert(mut found.passes, clone(name), take key)
         } else {
-            index_pass(found, name, None)
+            map.insert(mut found.index, pass_index_row(name), [])
         }
     }
+    write_pass_index(found)
     let all_cached = answerable(found, request) && answered(found, request)
     store = Some(take found)
     all_cached
