@@ -16,7 +16,7 @@ address ([SEM-10](semantics.md#sem-10-codecs)); sockets and every other net reso
 
 Core declares `host.connect`, `host.connect_with`, `host.listen`, `host.listen_with`,
 `host.tcp_set_option`, `host.tcp_quick_ack`, `host.accept`, `host.recv_bounded`,
-`host.recv_stamped`, `host.recv_ready` and `host.send_pair`, alongside `net.tcp_defaults`,
+`host.recv_stamped`, `host.recv_ready`, `host.send_pair` and `host.send_file`, alongside `net.tcp_defaults`,
 `net.tcp_options`, `net.info`, `net.read_info` and `net.write_info`. Each I/O and query
 operation is `waits`. Run `hirsel inspect --core --interface` for their full signatures.
 
@@ -32,6 +32,7 @@ pub fn recv_bounded(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Un
 pub fn recv_stamped(mut r: ReadHalf, mut buf: Bytes, max_receive: u64, until: Until) -> Result[(u64, Option[RxStamp]), NetError] waits
 pub fn recv_ready(mut r: ReadHalf, until: Until) -> Result[(), NetError] waits
 pub fn send_pair(mut w: WriteHalf, prefix: Bytes, tail: Bytes, until: Until) -> Result[u64, NetError] waits
+pub fn send_file(mut w: WriteHalf, head: Bytes, mut source: HostFile, at: u64, length: u64, until: Until) -> Result[u64, NetError] waits
 ```
 
 ```hirsel signatures core/net
@@ -55,6 +56,24 @@ stream receive with `NoSpace`. Datagram
 receives and `recv_ready` take no part. Send attempts the concatenation of its two borrowed slices
 and returns the number of prefix bytes committed across both. Each operation
 keeps one absolute deadline through readiness retries.
+
+`host.send_file` sends `head` and then up to `length` bytes starting at `at` in
+an open readable file. It borrows the writer exclusively and leaves the file
+cursor unchanged. The result counts all bytes accepted by the socket, including
+any prefix of the head. Once any byte is accepted, the call returns a count
+even if the next write would block or fail. Retry only the unsent suffix.
+With an empty head, end of file returns `Ok(0)` even beyond the last byte.
+The host never pads a short file or waits for it to grow.
+
+On Linux and macOS the kernel transfers file data directly to a plain stream
+socket. It can queue references to file pages. Overwriting a page in place can
+change bytes already counted as sent. **Replace files by rename and keep the
+old inode immutable** until the peer has consumed the data. A cold read can
+block the worker on disk just like `read_at`. Each call requests at most 1 MiB
+from the file. Socket readiness, cancellation and timeout follow `send_pair`.
+TLS, simulated networks, provided sockets or files, and recording return
+`Error(Other(host.SEND_FILE_UNAVAILABLE))` before sending even the head.
+The operation never falls back to copying the file through program memory.
 
 `recv_ready` waits, with no buffer and no capacity, until the next receive on the half
 would not wait: bytes are buffered, the peer has ended its write side, or the half has an

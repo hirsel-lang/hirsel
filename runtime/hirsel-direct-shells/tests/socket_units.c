@@ -9,6 +9,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -38,6 +39,7 @@ extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern bool hirsel_core_direct_yield(Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word *, uint8_t, Word);
 extern Outcome hirsel_core_host_connect(Word, Word, uint8_t, Word, Word, uint16_t, uint8_t, Word, Word, Word);
 extern Outcome hirsel_core_net_split(Word, Word, Word);
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
@@ -216,6 +218,79 @@ static Word nanos(void) {
     return (Word)t.tv_sec * 1000000000 + (Word)t.tv_nsec;
 }
 
+static Outcome send_range(Word ctx, Word writer, int fd, Buffer head, Word at, Word size, Word until) {
+    Word args[] = {(Word)&head, (1UL << 32) | fd, at, size, !!until, 3, until};
+    return hirsel_core_host_io(ctx, 216, writer, args, 1, 0);
+}
+
+static void file_stream(Word ctx) {
+    uint16_t port;
+    int accepting = listener(&port);
+    Word key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+    int peer = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+    assert(peer >= 0 && !close(accepting));
+    Outcome halves = hirsel_core_net_split(ctx, key, 0);
+    Word w = halves.written;
+    assert(ok(halves) && w);
+    char path[] = "source-XXXXXX", replacement[] = "next-XXXXXX";
+    int src = mkstemp(path), next = mkstemp(replacement);
+    char body[] = "abcdefghijk", got[sizeof body];
+    Buffer head = {body, 2, 2}, empty = {0};
+    assert(src >= 0 && next >= 0 && write(src, body, sizeof body) == sizeof body);
+    assert(write(next, "new", 3) == 3 && !close(next));
+    Word *slot = (Word *)(*(Word *)(ctx + 160) + 40), own = *slot, tape[6] = {0};
+    *slot = (Word)tape;
+    Outcome refused = send_range(ctx, w, src, head, 2, 2, 0);
+    *slot = own;
+    assert(!refused.status && refused.error == 0x4000000400000008 && !refused.value && !refused.written);
+    Word args[] = {(Word)&head, (Word)src, 2, 2, 0, 0, 0};
+    assert(hirsel_core_host_io(ctx, 216, w, args, 1, 0).error == 1);
+    assert(ok(send_range(ctx, w, src, head, 2, 2, 0)) == 4);
+    assert(!rename(replacement, path) && !unlink(path));
+    assert(ok(send_range(ctx, w, src, empty, 4, UINT64_MAX, 0)) == sizeof body - 4);
+    assert(recv(peer, got, sizeof got, MSG_WAITALL) == sizeof got && !memcmp(got, body, sizeof got));
+    assert(lseek(src, 0, SEEK_CUR) == sizeof body);
+    assert(ok(send_range(ctx, w, src, empty, 0, 5, 0)) == 5);
+    assert(recv(peer, got, 5, MSG_WAITALL) == 5 && !memcmp(got, body, 5));
+    assert(!ftruncate(src, 5));
+    assert(!ok(send_range(ctx, w, src, empty, 5, 10, 0)));
+    assert(!ok(send_range(ctx, w, src, empty, UINT64_MAX, UINT64_MAX, 0)));
+    assert(ok(send_range(ctx, w, src, head, 5, 10, 0)) == head.len);
+    struct pollfd read_head = {peer, POLLIN, 0};
+    assert(poll(&read_head, 1, 100) == 1 && recv(peer, got, 2, MSG_WAITALL) == 2 && !memcmp(got, body, 2));
+
+    assert(!ftruncate(src, 1048576));
+    Word until = nanos() + 50000000, total = 0;
+    for (;;) {
+        Outcome r = send_range(ctx, w, src, empty, 0, 1048576, until);
+        if (r.error) {
+            assert(!r.status && r.error == 6 && !r.written && nanos() >= until && total);
+            break;
+        }
+        total += ok(r);
+        assert(r.value && r.value == r.written && total < 128UL * 1048576);
+    }
+    assert(!close(peer));
+    // A reset may surface once before EPIPE. Neither may terminate an embedding process.
+    struct sigaction prior, now, action = {.sa_handler = SIG_DFL};
+    assert(!sigemptyset(&action.sa_mask) && !sigaction(SIGPIPE, &action, &prior));
+    for (int i = 0; i < 2; ++i) {
+        Outcome r = send_range(ctx, w, src, empty, 0, 5, nanos() + 1000000000);
+        assert(!r.status && r.error == 5 && !r.written);
+    }
+    sigset_t mask, saved, pending;
+    assert(!sigemptyset(&mask) && !sigaddset(&mask, SIGPIPE));
+    assert(!pthread_sigmask(SIG_BLOCK, &mask, &saved) && !raise(SIGPIPE));
+    assert(send_range(ctx, w, src, empty, 0, 5, 0).error == 5);
+    assert(!sigpending(&pending) && sigismember(&pending, SIGPIPE));
+    int sig = 0;
+    assert(!sigwait(&mask, &sig) && sig == SIGPIPE && !pthread_sigmask(SIG_SETMASK, &saved, NULL));
+    assert(!sigaction(SIGPIPE, &prior, &now) && now.sa_handler == SIG_DFL);
+    hirsel_core_socket_drop(ctx, halves.value);
+    hirsel_core_socket_drop(ctx, w);
+    assert(!close(src));
+}
+
 static void nap(Word ns) {
     nanosleep(&(struct timespec){.tv_nsec = (long)ns}, NULL);
 }
@@ -371,6 +446,8 @@ static void together(Word ctx, Body body) {
 
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
+    file_stream(ctx);
+    assert(!hirsel_core_live_sockets(cfg));
     together(ctx, streams);
     assert(!hirsel_core_live_sockets(cfg));
     for (unsigned round = 0; round < GROUPS; ++round) {
