@@ -43,6 +43,7 @@ static Process hostile(Word ctx, char *profile, char *attempt, unsigned mask) {
 
 static Word finish(Word ctx, Process p, char *data, Word size, Word *len) {
     Buffer buf = {data,0,size};
+    ok(p.outcome);
     while (ok(recv_bytes(ctx,p.output,&buf,size-buf.len))) assert(buf.len < size);
     hirsel_core_socket_drop(ctx,p.output);
     Word code = ok(hirsel_core_exec_wait(ctx,ok(p.outcome),0,0,0,0));
@@ -299,11 +300,19 @@ static uint8_t malformed(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static bool widest;
 static uint8_t bounds(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     char got[8];
     Word n;
-    assert(!finish(ctx,hostile(ctx,"static","again",2),got,sizeof got,&n));
+    struct rlimit files;
+    Process p = hostile(ctx,"static","again",2);
+    assert(!getrlimit(RLIMIT_NOFILE,&files));
+    if (widest && files.rlim_max < 65536) {
+        refused(p,EPERM);
+        return 0;
+    }
+    assert(!finish(ctx,p,got,sizeof got,&n));
     assert(n == 5 && !memcmp(got,"again",5));
     return 0;
 }
@@ -342,6 +351,7 @@ static void confined(Word *input) {
         snprintf(name,sizeof name,"confine-%u.binding",i);
         if (access(name,F_OK)) { assert(i > 20); break; }
         load_binding(name,"confine.hdata static");
+        widest = i == 1;
         assert(!hirsel_core_os_run(input,0,i < 2 ? bounds : malformed));
     }
     load_binding("confine.binding","confine.hdata confined,control,static");

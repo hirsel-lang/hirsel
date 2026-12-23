@@ -628,7 +628,7 @@ static void privileged(uint8_t (*run)(Word *, Word, Entry), Word *input, unsigne
     pid_t child = fork();
     assert(child >= 0);
     if (!child) {
-        if (unshare(CLONE_NEWUSER)) _exit(errno == EINVAL ? 78 : EXIT_FAILURE);
+        if (unshare(CLONE_NEWUSER)) _exit(errno == EINVAL || errno == EPERM ? 78 : EXIT_FAILURE);
         assert(write(ready[1],"",1) == 1);
         char mapped;
         assert(read(go[0],&mapped,1) == 1);
@@ -648,7 +648,7 @@ static void privileged(uint8_t (*run)(Word *, Word, Entry), Word *input, unsigne
     int status;
     if (read(ready[0],line,1) != 1) {
         assert(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 78);
-        fputs("Skipped an Exec privilege refusal: QEMU cannot enter a user namespace\n",stderr);
+        fputs("Skipped an Exec privilege refusal: this host cannot enter a user namespace\n",stderr);
         close(ready[0]); close(go[0]); close(go[1]); close(text[0]);
         return;
     }
