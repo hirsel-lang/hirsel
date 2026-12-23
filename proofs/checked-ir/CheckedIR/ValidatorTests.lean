@@ -126,6 +126,49 @@ theorem rejects_signed_binary :
     isErr (validateScalarBody signedOpBody) = true := by
   decide
 
+private def shiftBody (op : BinaryOp) (ty : IntTy) (bits : UInt64) (amount : Nat := 1) : Body :=
+  { baseBody with
+    values := 3
+    origins := [{ site := 0, cleaning := false }, { site := 0, cleaning := false }]
+    blocks := [{ params := ⟨0, 1⟩, insts := ⟨0, 2⟩, term := .ret ⟨1, 1⟩ }]
+    insts := [.const 1 bits, .binary op ty 2 0 amount none]
+    pool := [0, 2] }
+
+private def shiftReturns (op : BinaryOp) (ty : IntTy) (bits arg result : UInt64) : Bool :=
+  match validateScalarBody (shiftBody op ty bits) with
+  | .ok vb => evalValid vb [arg] == .returned [result]
+  | .error _ => false
+
+theorem literal_shifts_at_last_bit :
+    shiftReturns .shl .u64 63 1 9223372036854775808 &&
+    shiftReturns .shr .u64 63 9223372036854775808 1 &&
+    shiftReturns .shl .u8 7 3 128 && shiftReturns .shr .u8 7 128 1 := by decide
+
+private def rejectsShift (op : BinaryOp) (ty : IntTy) (bits : UInt64) : Bool :=
+  isErr (validateScalarBody (shiftBody op ty bits)) &&
+    match evalUnsignedBinary op ty 1 bits none with
+    | .error none => true
+    | _ => false
+
+theorem refuses_oversized_shifts_without_failure_edges :
+    [BinaryOp.shl, .shr].all (fun op =>
+      rejectsShift op .u64 64 && rejectsShift op .u64 65 &&
+      rejectsShift op .u8 8 && rejectsShift op .u8 9) := by decide
+
+theorem refuses_variable_shifts_without_failure_edges :
+    [BinaryOp.shl, .shr].all (fun op =>
+      isErr (validateScalarBody (shiftBody op .u64 6 0))) := by decide
+
+theorem refuses_shift_entered_after_literal :
+    isErr (validateScalarBody { shiftBody .shr .u64 6 with
+      blocks := [{ params := ⟨0, 1⟩, insts := ⟨1, 1⟩, term := .ret ⟨1, 1⟩ }] }) := by decide
+
+theorem refuses_overlapping_entry_at_shift :
+    isErr (validateScalarBody { shiftBody .shr .u64 6 with
+      raises := [0, 0]
+      blocks := [{ params := ⟨0, 1⟩, insts := ⟨1, 1⟩, term := .ret ⟨1, 1⟩ },
+                 { params := ⟨0, 1⟩, insts := ⟨0, 2⟩, term := .ret ⟨1, 1⟩ }] }) := by decide
+
 private def sampleDef : DefinitionEvidence :=
   { selector := "liveness.tail_mask"
     functionId := 0

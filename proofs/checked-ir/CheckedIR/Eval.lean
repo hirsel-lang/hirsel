@@ -88,17 +88,11 @@ def evalUnsignedBinary (op : BinaryOp) (ty : IntTy) (a b : UInt64) (fail : Optio
         if b.toNat == 0 then .error (some (fb, .division))
         else .ok (UInt64.ofNat (a.toNat % b.toNat))
     | .shl =>
-      match fail with
-      | none => .error none
-      | some fb =>
-        if b.toNat ≥ w then .error (some (fb, .overflow))
-        else .ok (UInt64.ofNat ((a.toNat <<< b.toNat) % (2 ^ w)))
+      if b.toNat ≥ w then .error (fail.map (·, .overflow))
+      else .ok (UInt64.ofNat ((a.toNat <<< b.toNat) % (2 ^ w)))
     | .shr =>
-      match fail with
-      | none => .error none
-      | some fb =>
-        if b.toNat ≥ w then .error (some (fb, .overflow))
-        else .ok (UInt64.ofNat (a.toNat >>> b.toNat))
+      if b.toNat ≥ w then .error (fail.map (·, .overflow))
+      else .ok (UInt64.ofNat (a.toNat >>> b.toNat))
     | .min | .max => .error none
 
 def evalUnsignedCompare (op : CompareOp) (ty : IntTy) (a b : UInt64) : Option UInt64 :=

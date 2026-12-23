@@ -131,7 +131,17 @@ private def checkFrameAddress (b : Body) (extra a : Nat) : Except String Unit :=
     | some k => if k < extra then pure () else throw "extra-argument field beyond the frame"
     | none => throw "address is not a fixed field of the extra-argument frame"
 
-private def checkInst (b : Body) (extra : Nat) (inst : Inst) : Except String Unit := do
+-- A block must execute the defining constant immediately before the shift.
+-- In particular, a second block must not enter the same slice at the shift.
+private def literalShift (b : Body) (i amount width : Nat) : Bool :=
+  match i, b.insts[i - 1]? with
+  | _ + 1, some (.const r bits) =>
+    r == amount && bits.toNat < width &&
+    b.blocks.any (fun blk => blk.insts.start < i && i < blk.insts.start + blk.insts.len) &&
+    !b.blocks.any (fun blk => blk.insts.start == i && blk.insts.len != 0)
+  | _, _ => false
+
+private def checkInst (b : Body) (extra i : Nat) (inst : Inst) : Except String Unit := do
   match inst with
   | .const r _ =>
     if r ≥ b.values then throw "const result out of bounds"
@@ -146,7 +156,9 @@ private def checkInst (b : Body) (extra : Nat) (inst : Inst) : Except String Uni
       match f with
       | some fb =>
         if fb ≥ b.blocks.length then throw "binary fail block out of bounds"
-      | none => throw "checked unsigned arithmetic requires failure edge"
+      | none =>
+        unless (op == .shl || op == .shr) && literalShift b i x ty.width do
+          throw "checked unsigned arithmetic requires failure edge"
     | .min | .max => throw "unsupported min/max op in scalar fragment"
   | .compare _ ty r l x =>
     if ty.isSigned then throw "signed compare outside unsigned scalar fragment"
@@ -225,8 +237,8 @@ def validateScalarBody (b : Body) (extra : Nat := 0) : Except String ValidScalar
     | .byAddress _ => throw "by-address call argument outside scalar IR fragment"
   for row in b.calls do
     checkCallRow b row
-  for inst in b.insts do
-    checkInst b extra inst
+  for inst in b.insts, i in [:b.insts.length] do
+    checkInst b extra i inst
   for arm in b.arms do
     if arm.edge ≥ b.edges.length then throw "switch arm edge out of bounds"
   for e in b.edges do

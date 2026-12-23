@@ -109,11 +109,13 @@ def SEnv.denote (args : List UInt64) (s : SEnv) : Env :=
 
 inductive SStep where
   | next (s : SEnv)
+  | require (c : Cond) (s : SEnv)
   | guard (c : Cond) (s : SEnv) (target : Nat) (kind : FailKind)
   | bad (reason : String)
 
 def SStep.denote (args : List UInt64) : SStep → StepOutcome
   | .next s => .next (s.denote args)
+  | .require c s => if c.holds args then .next (s.denote args) else .bad "unsupported binary op"
   | .guard c s fb kind => if c.holds args then .next (s.denote args) else .branchFail fb kind
   | .bad why => .bad why
 
@@ -121,6 +123,7 @@ def symBinary (s : SEnv) (op : BinaryOp) (ty : IntTy) (r : Nat) (a b : Term) (fa
   if ty.isSigned then .bad "unsupported binary op" else
   match op, fail with
   | .bitAnd, none | .bitOr, none | .bitXor, none => .next (s.set r (.bin op ty a b))
+  | .shl, none | .shr, none => .require (.ok op ty a b) (s.set r (.bin op ty a b))
   | .add, some fb | .sub, some fb | .mul, some fb | .shl, some fb | .shr, some fb =>
     .guard (.ok op ty a b) (s.set r (.bin op ty a b)) fb .overflow
   | .div, some fb | .rem, some fb => .guard (.ok op ty a b) (s.set r (.bin op ty a b)) fb .division
@@ -165,6 +168,7 @@ def symInsts (b : Body) (nf : Nat) (k : SEnv → Tree) (kf : Nat → FailKind �
   | s, inst :: rest =>
     match symInst b nf s inst with
     | .next s' => symInsts b nf k kf s' rest
+    | .require c s' => .ite c (symInsts b nf k kf s' rest) (.out (.unsupported "unsupported binary op"))
     | .guard c s' fb kind => .ite c (symInsts b nf k kf s' rest) (kf fb kind)
     | .bad why => .out (.unsupported why)
 
@@ -382,6 +386,12 @@ theorem stepInsts_cases (b : Body) (frame : List UInt64)
     simp only [stepInsts, symInsts, stepInst_denote args b frame s inst hframe]
     cases symInst b frame.length s inst with
     | next s' => exact ih s'
+    | require c s' =>
+      by_cases h : c.holds args = true
+      · simp only [SStep.denote, Tree.denote, h, ↓reduceIte]
+        exact ih s'
+      · simp only [SStep.denote, Tree.denote, h, ↓reduceIte, Bool.false_eq_true]
+        exact .inr (.inr ⟨_, rfl, rfl⟩)
     | guard c s' fb kind =>
       by_cases h : c.holds args = true
       · simp only [SStep.denote, Tree.denote, h, ↓reduceIte]
@@ -535,6 +545,7 @@ def kernelNormalize : Nat → Expr → MetaM Expr
     if ty.isConstOf ``UInt64 then
       return toExpr (UInt64.ofNat (← natOf (mkApp (mkConst ``UInt64.toNat) e)))
     let r ← ofExceptKernelException (Kernel.whnf env {} e)
+    if let .lit (.strVal _) := r then return r
     let .const c _ := r.getAppFn
       | throwError "sym_compute: no constructor at {r}"
     let some (.ctorInfo ci) := env.find? c

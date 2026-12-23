@@ -70,6 +70,10 @@ succeed:
 - The Lean decoder models every member and dependency field. It refuses members
   with references and definitions with callees until those are modeled, so no
   field of a checked definition goes unread.
+- An unsigned shift without a failure edge requires a literal amount below
+  the operand width. Every block executing the shift must execute the defining
+  constant immediately before it. Evaluation independently rejects an
+  out-of-range amount even when there is no failure edge.
 
 ### 2. Claim Declarations and Pinned Contracts
 
