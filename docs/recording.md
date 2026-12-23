@@ -503,7 +503,8 @@ pin on the source host and authenticates its assembly key in the sealed file.
 The desk needs the corresponding release objects. A raw platform tape needs access to
 the pin. A successful same-build desk replay reports a `Sealed` verdict and `build: "Same"`
 in JSON.
-An optional `--entry NAME` must match the recorded entry.
+An optional `--entry NAME` must match the recorded entry. NAME is the full definition, such
+as `local/app@1/main/main`, not the escaped identity that `tape inspect` prints.
 
 `--candidate DIR` builds a replay of the candidate package from the recorded entry or
 the full definition named by `--entry NAME`. `--candidate IMAGE` replays an already
