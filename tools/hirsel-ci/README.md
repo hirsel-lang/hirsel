@@ -176,6 +176,8 @@ row naming one is reported as uncovered.
   directory. A test that takes `Exec` always qualifies, because the manifest does not say what
   the programs it starts read. When no declared read reaches the change, the plan names the
   package as `untracked` and does not select it.
+* `core/std` has no lock. Its lint and check runs verify it through its users' tracked locks and
+  refuse a kit whose sources differ, as described [below](#inputs-and-locks).
 * The relevant gates are those a workflow runs.
 * Required tests come from the manifest's sources. The native listing must agree with them,
   and the report must hold exactly one passing row for each. `--need DEFINITION` also fails the
@@ -193,15 +195,18 @@ Tests that start programs run only under an approval for their package:
 ```bash
 policy=target/tooling-exec.hdata
 hirsel_ci dev run origin/main \
-  --exec "tools/ci/tooling/exec_laws $(sha256sum "$policy" | cut -d' ' -f1) $policy cat,sh"
+  --exec "tools/ci/tooling/exec_laws $commit $compiler $(sha256sum "$policy" | cut -d' ' -f1) $policy cat,sh"
 ```
 
 Write the policy file yourself and read it before approving it. The runner never writes one. The approval names the
-package, the file's SHA-256 digest, and the file and profiles exactly as the manifest declares them.
-A missing approval, a different file or profile list, or a kit that refuses the grant leaves the
-package `uncovered`, with no test credited. The digest is compared before and after the tests.
-Exec tests always execute. The approval does not name a kit: record `hirsel version --json` with
-the result.
+package, the kit, the file's SHA-256 digest, and the file and profiles exactly as the manifest
+declares them. `commit` and `compiler` are the full values that `hirsel version --json` reports for
+the kit you mean to use. The runner asks its own approved `hirsel` the same question, prints the
+answer as `kit`, and compares it and the digest before the tests and again before crediting them.
+A missing approval, a different kit, file or profile list, a kit without an exact identity, or
+one that refuses the grant leaves the package `uncovered`, with no test credited.
+Exec tests always execute. `untracked=N` counts the packages with Exec tests that the plan did not
+select. They are neither covered nor part of `uncovered`.
 
 A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
 approved, Exec tests without a matching approval, tests that need a fixture workspace or a generated fixture, a missing
