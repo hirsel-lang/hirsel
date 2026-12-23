@@ -1242,6 +1242,8 @@ fn write_closed(r: Result[(), WriteError]) -> bool {
 
 const ENDED_OPS: u64 = 28
 
+const ENDED_CLOSE: u64 = 14
+
 fn ended_op(d: Dir, take file: HostFile, take entries: HostEntries, op: u64) -> bool waits {
     let mut f = take file
     let mut listing = take entries
@@ -1280,10 +1282,13 @@ fn ended_op(d: Dir, take file: HostFile, take entries: HostEntries, op: u64) -> 
     }
 }
 
-// Whether `op` answers Closed when its mount ends. With `queued`, the notice
-// of a dropped file is ahead of it, so the port seals while it still waits.
-fn ended_mount(take case: (Tasks, u64, bool)) -> bool waits {
-    let (tasks, op, queued) = take case
+// When an operation is issued: the server takes it as it seals the port, the
+// notice of a dropped file is ahead of it so it still waits then, or the
+// server's end has already withdrawn the port.
+type EndedAt: key = Taken | Queued | Withdrawn
+
+fn ended_mount(take case: (Tasks, u64, EndedAt)) -> bool waits {
+    let (tasks, op, at) = take case
     let (clock, _hand) = provide.clock(0, 0)
     let (ready, got): (Sender[Dir], Receiver[Dir]) = channel.new(1)
     let (
@@ -1303,29 +1308,65 @@ fn ended_mount(take case: (Tasks, u64, bool)) -> bool waits {
     let entries = result.unwrap(host.entries(d, None))
     let spare = result.unwrap(host.open(d, "f", Read))
     result.unwrap(channel.try_send(gate, Unmount))
-    if queued {
-        drop(take spare)
+    match at {
+        Taken => {},
+        Queued => drop(take spare),
+        Withdrawn => {
+            let Error(Closed) = host.stat(d, "f") else {
+                fail("the mount outlived its unmount")
+            }
+            result.unwrap(task.join(take server))
+            if op == ENDED_CLOSE {
+                return result.is_ok(host.close(take file))
+            }
+            return ended_op(d, take file, take entries, op)
+        },
     }
     let closed = ended_op(d, take file, take entries, op)
     result.is_ok(task.join(take server)) && closed
 }
 
-// Sealing completes a call the server took and one still queued alike
-// (provider-operations.md, Provide: Sealing).
+fn unsealed_port(take _: ()) -> (Dir, Served[DirOp]) {
+    provide.dir(bytes 4096)
+}
+
+fn use_unsealed(take case: (Tasks, bool)) -> bool waits {
+    let (tasks, narrow) = take case
+    let (d, _port) = result.unwrap(task.join(task.spawn(tasks, bytes 65536, (), unsealed_port)))
+    if narrow {
+        result.is_ok(std.dir.restrict(d, []))
+    } else {
+        io_closed(host.stat(d, "f"))
+    }
+}
+
+// Sealing completes a call the server took and one still queued alike. Once
+// the port is withdrawn, sealed first or not, a later one fails with Bounds and
+// a close succeeds (provider-operations.md, Provide: Sealing and Cell lifetime).
 @test
 fn ended_mount_closes_every_op(tasks: Tasks) waits {
     let mut wrong = string.new()
     for op in 0u64 .. ENDED_OPS {
-        for queued in [false, true] {
+        for (at, name) in [(Taken, "taken"), (Queued, "queued"), (Withdrawn, "withdrawn")] {
             // A task of its own turns a trap into a named row.
-            let case = task.spawn(tasks, bytes 4194304, (tasks, op, queued), ended_mount)
-            if let Ok(true) = task.join(take case) {
-                continue
+            let case = task.spawn(tasks, bytes 4194304, (tasks, op, at), ended_mount)
+            let ended = support.ended(take case)
+            let traps = at == Withdrawn && op != ENDED_CLOSE
+            let right = if traps {
+                ended == Error("Bounds")
+            } else {
+                ended == Ok(true)
             }
-            string.push(mut wrong, " \(op)/\(queued)")
+            if !right {
+                string.push(mut wrong, " \(op)/\(name)")
+            }
         }
     }
     if string.byte_len(wrong) != 0 {
-        fail("not Closed:\(wrong)")
+        fail("wrong end:\(wrong)")
+    }
+    for narrow in [false, true] {
+        let case = task.spawn(tasks, bytes 262144, (tasks, narrow), use_unsealed)
+        assert(support.ended(take case) == Error("Bounds"))
     }
 }
