@@ -15,8 +15,8 @@ qualification that [Fleet](../../core/programs/fleet/COMPUTE-VERIFICATION.md) re
   Both roles draw from the same funded vector.
 
 At startup the worker takes `history_bytes` and the room for its own role probe off the
-`funded` vector in `capacity.json`, and offers jobs only the rest. It does not start if they
-do not fit, so fund a host for its jobs plus one probe. `PROBE` in
+`funded` vector in `capacity.json`, and offers jobs only the rest. It does not start unless
+one default job fits in that rest, so fund a host for its jobs plus one probe. `PROBE` in
 [attempt.hirsel](attempt.hirsel) and `probe_room` in [owner.hirsel](owner.hirsel) set that
 room.
 
