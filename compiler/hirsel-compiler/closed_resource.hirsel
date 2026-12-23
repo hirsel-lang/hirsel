@@ -552,6 +552,318 @@ fn joined_parts(
     Ok(whole)
 }
 
+// The row of the parts that `x` gives if it lends its success and owns its error, or `NONE`.
+fn error_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+) -> u32 {
+    let is_result = match c.tys[int.widen(c.types[int.widen(x.index)])] {
+        types.ResultOf(..) => true,
+        _ => false,
+    }
+    if !w.normal || !is_result {
+        return check.NONE
+    }
+    option.unwrap_or(error_ends(m, c, ids, x), check.NONE)
+}
+
+// The expressions whose value `x` gives unchanged, or `None` if it makes its own.
+fn passed_on(
+    m: source.syntax.Module,
+    x: source.syntax.ExprId,
+) -> Option[List[source.syntax.ExprId]] {
+    match source.syntax.expr(m, x) {
+        Ascribe(value: v, ..) | RegionBlock(body: v, ..) => Some([v]),
+        Moved(operand: v, mode: mode, ..) if mode == source.syntax.VIEW => Some([v]),
+        If(yes: y, no: Some(n), ..) => Some([y, n]),
+        Match(arms: arms, ..) => {
+            let mut bodies: List[source.syntax.ExprId] = ir.empty_list()
+            for k in check.low(arms) .. check.high(arms) {
+                ir.push(mut bodies, m.arms[k].body)
+            }
+            Some(bodies)
+        },
+        Block(..) | Loop(..) => Some(check.block_ends(m, x)),
+        _ => None,
+    }
+}
+
+// `Some` when no value of `x` owns a success, with the row of one that lends its own. A call
+// does so itself; the other forms pass on what their branches give.
+fn error_ends(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    x: source.syntax.ExprId,
+) -> Option[u32] {
+    let i: u64 = int.widen(x.index)
+    if c.types[i] == types.NEVER || c.kind[i] == check.VARIANT && c.target[i] == 1 {
+        return Some(check.NONE)
+    }
+    let ends: List[source.syntax.ExprId] = match source.syntax.expr(m, x) {
+        Call(..) if c.kind[i] == check.FUNCTION => {
+            let vr = ir.map_get(ids.view_results, function_row(ids, c.target[i]))?
+            return if vr.split {
+                Some(vr.row)
+            } else {
+                None
+            }
+        },
+        _ => passed_on(m, x)?,
+    }
+    let mut row = check.NONE
+    for y in ends {
+        let part = error_ends(m, c, ids, y)?
+        if part != check.NONE {
+            row = part
+        }
+    }
+    Some(row)
+}
+
+// Where a branch of `j` builds its value. One whose error the join owns keeps its own place.
+fn leg_output(w: Writer, j: Join) -> u32 {
+    if j.scalar || ir.map_contains(w.split_joins, j.site) {
+        check.NONE
+    } else {
+        j.result
+    }
+}
+
+// End a branch of `j` with its value `v`.
+fn give_leg(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    mut j: Join,
+    v: u32,
+) -> Result[(), Issue] {
+    let Some(parts) = row_for(w.split_joins, j.site) else {
+        return leg(mut w, mut j, v)
+    }
+    if w.terminated {
+        return Ok(())
+    }
+    if j.block == check.NONE {
+        j.block = block(mut w)
+    }
+    let from = match split_parts(w, v) {
+        Some(at) => at,
+        None => declared_place(mut w, 1, v, j.row),
+    }
+    copy_parts(c, ids, mut w, c.types[int.widen(j.site)], parts, from, 1)?
+    end(mut w, 64)
+    edge(mut w, j.block)
+    Ok(())
+}
+
+// The value of `j` after its branches.
+fn joined(c: check.Checked, ids: Indices, mut w: Writer, j: Join) -> Result[u32, Issue] {
+    let Some(parts) = row_for(w.split_joins, j.site) else {
+        return Ok(resume(mut w, j))
+    }
+    if j.block == check.NONE {
+        return Ok(check.NONE)
+    }
+    start(mut w, j.block, 0)
+    let whole = joined_parts(c, ids, mut w, c.types[int.widen(j.site)], parts, j.result)?
+    Ok(address_of(mut w, whole, j.row))
+}
+
+// What the value `v` of `x` owns while the owners above `mark` are released before it leaves.
+fn leaving(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+    mark: u64,
+) -> (u32, Option[u32]) {
+    if w.terminated || v == check.NONE || !owns_error(m, c, ids, w, x) {
+        return (v, leaving_row(m, c, ids, w, x))
+    }
+    if !releases_fallible(w, mark) {
+        return (v, None)
+    }
+    let Some(parts) = split_parts(w, v) else {
+        return (v, None)
+    }
+    let Some(row) = row_for(w.core.address_rows, parts) else {
+        return (v, None)
+    }
+    (address_of(mut w, parts, row), Some(row))
+}
+
+// Move a result that kept its own place into `output`, if one is named.
+fn given(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    v: u32,
+    output: u32,
+) -> Result[u32, Issue] {
+    if w.terminated || v == check.NONE || output == check.NONE {
+        return Ok(v)
+    }
+    let Some(parts) = split_parts(w, v) else {
+        return Ok(v)
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let whole = joined_parts(c, ids, mut w, t, parts, output)?
+    Ok(address_of(mut w, whole, layout.row))
+}
+
+type Beyond {
+    flag: u32,
+    sites: List[u32],
+}
+
+// The bounded blocks whose value `x` gives and whose body owns its error, with the row and
+// type of that body's value. The row is `NONE` for a value that no such block gives.
+fn bounded_errors(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    w: Writer,
+    x: source.syntax.ExprId,
+    mut out: List[(u32, u32, u32)],
+) {
+    match source.syntax.expr(m, x) {
+        Bound(body: b, ..) | StepBound(body: b, ..) => {
+            let t = c.types[int.widen(b.index)]
+            if let types.ResultOf(..) = c.tys[int.widen(t)] {
+                if let Some(row) = error_ends(m, c, ids, b) {
+                    ir.push(mut out, (x.index, row, t))
+                    return
+                }
+            }
+            bounded_errors(m, c, ids, w, b, mut out)
+        },
+        _ => if let Some(ends) = passed_on(m, x) {
+            for y in ends {
+                bounded_errors(m, c, ids, w, y, mut out)
+            }
+        } else if error_ends(m, c, ids, x) == None {
+            ir.push(mut out, (x.index, check.NONE, types.NO_TYPE))
+        },
+    }
+}
+
+// Make the scope around `x` own the error that a bounded block in it may give. The owner is
+// there before the block runs, with a flag that says whether it holds an error yet.
+fn open_beyond(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[Option[Beyond], Issue] {
+    let types.ResultOf(ok: ok, ..) = c.tys[int.widen(c.types[int.widen(x.index)])] else {
+        return Ok(None)
+    }
+    let types.ResultOf(..) = c.tys[int.widen(ok)] else {
+        return Ok(None)
+    }
+    let mut ends: List[(u32, u32, u32)] = ir.empty_list()
+    bounded_errors(m, c, ids, w, x, mut ends)
+    let mut held = (check.NONE, types.NO_TYPE)
+    for (site, row, t) in ends {
+        if ir.map_contains(w.beyond, site) {
+            return Ok(None)
+        }
+        if row != check.NONE {
+            held = (row, t)
+        }
+    }
+    let (row, t) = held
+    if !w.normal || row == check.NONE {
+        return Ok(None)
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let at = declared_slot(mut w, row, layout.size)
+    let v = address_of(mut w, at, row)
+    track_place_owner(mut w, check.NONE, v, at, row)?
+    let Some(flag) = row_for(w.move_guards, v) else {
+        return Error(Expression(x.index))
+    }
+    set_flag(mut w, flag, 0)?
+    let mut sites: List[u32] = ir.empty_list()
+    for (site, row, _) in ends {
+        if row == check.NONE {
+            // One owner can't hold both the error of a block and one inside another value.
+            return Error(Expression(site))
+        }
+        ir.map_insert(mut w.beyond, site, (at, flag))
+        ir.push(mut sites, site)
+    }
+    Ok(Some(Beyond(flag: flag, sites: take sites)))
+}
+
+// A match that takes the error out of the value `whole` clears the flag of its owner.
+fn close_beyond(mut w: Writer, opened: Beyond, whole: u32) {
+    for site in opened.sites {
+        let _ = ir.map_remove(mut w.beyond, site)
+    }
+    if !w.terminated && whole != check.NONE {
+        bind_row(mut w.move_guards, whole, opened.flag)
+    }
+}
+
+fn set_flag(mut w: Writer, flag: u32, bits: u64) -> Result[(), Issue] {
+    let value = literal(mut w, types.BOOL, bits)?
+    write(mut w, flag, value)
+    Ok(())
+}
+
+// Release the owners above `mark` in a bounded block whose value `v` lies in `dst`. An error
+// that `v` owns moves out to its owner beyond the block.
+fn leave_bound(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    body: source.syntax.ExprId,
+    dst: u32,
+    v: u32,
+    mark: u64,
+) -> Result[(), Issue] {
+    let t = c.types[int.widen(x.index)]
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    if let Some((at, flag)) = ir.map_get(w.beyond, x.index) {
+        if w.terminated {
+            return Ok(())
+        }
+        let inner = c.types[int.widen(body.index)]
+        let Some(parts) = split_parts(w, v) else {
+            return Error(Expression(x.index))
+        }
+        copy_parts(c, ids, mut w, inner, at, parts, 1)?
+        set_flag(mut w, flag, 1)?
+        release_leaving(mut w, mark, check.NONE, None)
+        return Ok(())
+    }
+    let result = address_of(mut w, dst, layout.row)
+    let row = if types.owns(m, c.tys, c.field_ty, t, 0) {
+        Some(layout.row)
+    } else {
+        None
+    }
+    release_leaving(mut w, mark, result, row)
+    Ok(())
+}
+
 // Copy a `Result` of type `t` part by part. The success stays lent; `mode` says
 // whether the error moves (1) or is lent too (2).
 fn copy_parts(
