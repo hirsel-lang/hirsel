@@ -527,7 +527,7 @@ fn explicit_request_store(
 
 /// The options that decide a member's plan. Planning reads no others, and all of them
 /// are in the key of the plan it records.
-pub type PlanOptions {
+pub type PlanOptions: key {
     root_limit: Option[u64],
     tape: bool,
     dirs: List[String],
@@ -551,6 +551,15 @@ fn plan_options(opts: driver.TestOptions) -> PlanOptions {
     )
 }
 
+/// The sources a plan scanned and parsed, for a build of the same capture and options.
+pub type Parsed {
+    options: PlanOptions,
+    input: check.MemberInput,
+    standard: Bytes,
+    shell: Bytes,
+    module: source.syntax.Module,
+}
+
 // A member's row, whether it has cases to run, its groups and the tests that cover its runs.
 type MemberPlan = (evaluator.remote_test_client_plan.Member, bool, Map[String, u64], List[String])
 
@@ -564,7 +573,7 @@ pub fn discover_tests(
     fixtures: List[String],
     opts: driver.TestOptions,
     mut observed: Observed,
-) -> Result[MemberPlan, driver.TestFault] waits {
+) -> Result[(MemberPlan, Option[Parsed]), driver.TestFault] waits {
     let opened = if let Some(path) = view opts.inputs.store {
         discovery_store(launcher, path, opts.write)
     } else {
@@ -615,13 +624,15 @@ pub fn discover_tests(
         let hit = self_host.cache_lookup(cache, scope, key)
             ?=> |why| driver.TestProblem(1u8, clone(why))
         if let Some((take body, _)) = take hit {
-            return Ok(
-                std.codec.decode(codec, body)
-                    ?=> |_| driver.TestProblem(1u8, "invalid test discovery record"),
-            )
+            let row = std.codec.decode(codec, body)
+                ?=> |_| driver.TestProblem(1u8, "invalid test discovery record")
+            return Ok((take row, None))
         }
     }
-    let row = plan_member(launcher, capture, revision, member, fixtures, options, mut observed)?
+    let (
+        take row,
+        take parsed,
+    ) = plan_member(launcher, capture, revision, member, fixtures, options, mut observed)?
     if let Some((cache, true)) = view store {
         let mut data: Bytes = []
         std.codec.encode(codec, mut data, row)
@@ -629,7 +640,7 @@ pub fn discover_tests(
         let _ = self_host.cache_store(cache, scope, key, data)
             ?=> |why| driver.TestProblem(1u8, clone(why))
     }
-    Ok(take row)
+    Ok((take row, Some(take parsed)))
 }
 
 fn plan_member(
@@ -640,10 +651,10 @@ fn plan_member(
     fixtures: List[String],
     opts: PlanOptions,
     mut observed: Observed,
-) -> Result[MemberPlan, driver.TestFault] waits {
+) -> Result[(MemberPlan, Parsed), driver.TestFault] waits {
     let (
         mut input,
-        _,
+        take standard,
         take shell,
     ) = source_input(launcher.toolchain, capture, member, true)
         ?=> |why| match take why {
@@ -732,7 +743,7 @@ fn plan_member(
         )
         list.push(mut edges, take binding)
     }
-    Ok((
+    let row = (
         evaluator.remote_test_client_plan.checked_member(
             meta.id,
             member,
@@ -744,7 +755,15 @@ fn plan_member(
             || opts.run_coverage && !list.is_empty(input.cases.runs),
         take groups,
         take covering,
-    ))
+    )
+    let parsed = Parsed(
+        options: clone(opts),
+        input: take input,
+        standard: take standard,
+        shell: take shell,
+        module: take m,
+    )
+    Ok((take row, take parsed))
 }
 
 fn index_rows(raw: Bytes) -> Result[List[(String, String, String)], PrepareError] {
@@ -1082,10 +1101,26 @@ fn test_grants(
     Ok(take grants)
 }
 
+// What planning parsed, when this request builds the same sources for the same target.
+fn planned_input(request: Request, take parsed: Option[Parsed]) -> Option[Parsed] {
+    let Tests(_, _, opts) = view request.invocation else {
+        return None
+    }
+    let Some(take found) = take parsed else {
+        return None
+    }
+    if found.options != plan_options(opts)
+        || request.native.triple != standalone.shell_triple(found.shell) {
+        return None
+    }
+    Some(take found)
+}
+
 fn emit_image(
     launcher: Launcher,
     tools: Dir,
     request: Request,
+    take parsed: Option[Parsed],
     fixtures: List[HeldFixture],
     explicit: bool,
     mut progress: Progress,
@@ -1112,7 +1147,14 @@ fn emit_image(
             return Ok((streams, take image, take cases, pure, [], None))
         }
     }
-    let (mut input, take standard, take shell) = run_input(tools, request, tests)?
+    let mut planned: Option[source.syntax.Module] = None
+    let (mut input, take standard, take shell) = match planned_input(request, take parsed) {
+        Some(Parsed(input: take i, standard: take s, shell: take h, module: take m, ..)) => {
+            planned = Some(take m)
+            (take i, take s, take h)
+        },
+        None => run_input(tools, request, tests)?,
+    }
     if let Member(_, Some(limit), _) = view request.invocation {
         input.root_limit = Some(limit)
     }
@@ -1124,7 +1166,10 @@ fn emit_image(
         }
         return Ok((input.streams, [], take cases, false, [], None))
     }
-    let mut m = read_target(launcher, input, shell)?
+    let mut m = match take planned {
+        Some(take m) => take m,
+        None => read_target(launcher, input, shell)?,
+    }
     // The check keeps only this launch's tests, and another launch may hold a covering one.
     let wrappers = if request.include_cases {
         run_wrappers(input, m)
@@ -1987,6 +2032,7 @@ pub fn run_program(
         permissions: take permissions,
         invocation: Member(take args, limit, false),
         sites: take named,
+        parsed: None,
     )
     let mut state = new_progress(0)
     let mut sites: Option[Sites] = None
@@ -2002,6 +2048,7 @@ pub fn run_program(
         launcher,
         launcher.toolchain,
         request,
+        None,
         [],
         true,
         mut state,
