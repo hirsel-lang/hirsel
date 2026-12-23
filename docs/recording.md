@@ -33,14 +33,26 @@ grants are refused before opening their sources or touching a recording.
   `host.sleep_until`, spawn, cancellation, join and try-join, channels,
   `Arc` and `Latest`. Each turn identifies the scheduled task and whether
   the previous slice ended. A replayed sleep waits for its recorded delivery.
+- `channel.receive_until` with a deadline on the host's clock records the clock readings that
+  decided it and whether an item, the deadline or the end of the last sender came first.
+  With a deadline on a provided clock, or with an item already waiting, it records nothing,
+  because a replay computes the same answer.
+- A program can drive a provided clock with `clock.advance_to` and `clock.idle_armed`.
+  With helper units, `clock.idle_armed` and `channel.receive_until` are refused.
+- An entry may take `Tasks` alone, without `Clock`.
 - A program without helper units can also use `isolate`. Replay runs the same
   isolated bodies again and must reach the recorded status, so a failure that
   the program caught is caught again. With helper units, `isolate` is refused.
 - `runtime.measured_steps` returns the same balance in a replay, which charges the same work
   in the same order of turns, also where several tasks share one bound.
-- A program may link code that shares a `Shared` or drops a `Shared`, `Client` or `Socket`, but
-  not code that makes one. Its package may hold functions that use a sealed key, as long as
-  the recorded entry never reaches them.
+- Only code that the program links is judged. Its package may hold functions that use a
+  sealed key or an unsupported helper, as long as the recorded entry never reaches them.
+- A program may link code for a handle that it has no way to get, but not code that makes the
+  handle. This covers sharing a `Shared`, dropping a `Shared`, `Client`, `Socket` or
+  `Secret[Bytes]`, reading and writing files and directories, sending and receiving on a
+  connection, publishing to a posted value and writing telemetry. If a run reached one of these
+  file, connection, publisher, telemetry or secret operations anyway, it would stop with
+  status 102 before the operation had any effect, and leave no tape.
 - Each `stdout.write`, `stdout.write_line` and `stdout.write_bytes` is recorded with its
   bytes or their digest and how many of them the host accepted, so a partial write, a
   failed write and a closed pipe replay as they ran. A replay opens no Stdout and prints
