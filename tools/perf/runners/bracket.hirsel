@@ -17,6 +17,9 @@ const ALPHA: f64 = 0.05
 /// The compiler of an arm's kit.
 pub const KIT_COMPILER: String = "kit/hirsel"
 
+/// The host's own Git, which no arm brings.
+pub const HOST_GIT: String = "git"
+
 /// `kit` is a compiler kit below the bundle's `kits`, unpacked as the arm's `kit` directory.
 pub type Arm: key {
     name: String,
@@ -34,13 +37,14 @@ pub type Pin: key = At(String) | By(u64)
 
 /// A public repository, or the named directories of it, that the box fetches to `inputs/NAME`
 /// for every arm to build. With `packages` the parent's compiler fetches what its lock names
-/// to that directory of `inputs`.
+/// to that directory of `inputs`. With `history` it stays a Git repository.
 pub type Source: key {
     name: String,
     repo: String,
     pin: Pin,
     paths: List[String],
-    packages: Option[String]
+    packages: Option[String],
+    history: bool
 }
 
 /// `file` is below the work directory and holds `from`, which becomes `to` wherever it stands.
@@ -62,6 +66,10 @@ pub type Metric: key = Cycles | Wall
 /// `hirsel --json` response, whose work and any `--report-phases` times are compared too and
 /// whose diagnostics are its output. With `memory` the untimed first round records the program's
 /// own memory points, with one job. A case that runs `once` has no other round.
+/// `place` is where the command runs below the work directory. `exe` is in that directory when
+/// `own`, and is the host's Git when it is `git`. An `env` word is NAME=VALUE, and `@work` in it or
+/// in `args` is the work directory. With `tell` the transcript keeps what the command printed,
+/// which is not compared. With `may_fail` a case after it runs even when it failed.
 pub type Case: key {
     name: String,
     exe: String,
@@ -80,7 +88,12 @@ pub type Case: key {
     report: bool,
     memory: bool,
     once: bool,
-    limit_s: u64
+    limit_s: u64,
+    place: Option[String],
+    own: bool,
+    env: List[String],
+    tell: bool,
+    may_fail: bool
 }
 
 /// The first arm is the common parent. `library_change` admits arms whose source roots differ.
@@ -236,6 +249,7 @@ fn source_of(j: std.json.Json) -> Result[Source, String] {
         pin: pin,
         paths: paths,
         packages: path_or_none(j, "packages")?,
+        history: flag(j, "history")?,
     ))
 }
 
@@ -335,9 +349,34 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         memory: flag(j, "memory") ?=> |e| "case \(name): \(e)",
         once: flag(j, "once") ?=> |e| "case \(name): \(e)",
         limit_s: number(j, "limit_s", 1u64, 600u64)?,
+        place: path_or_none(j, "place")?,
+        own: flag(j, "own") ?=> |e| "case \(name): \(e)",
+        env: words_of(j, "env") ?=> |e| "case \(name): \(e)",
+        tell: flag(j, "tell") ?=> |e| "case \(name): \(e)",
+        may_fail: flag(j, "may_fail") ?=> |e| "case \(name): \(e)",
     )
+    for x in c.env {
+        let Some((named, _)) = std.string.split_once(x, "=") else {
+            return Error("case \(name): \(x) sets no variable")
+        }
+        if !word(named, "") {
+            return Error("case \(name): \(x) sets no variable")
+        }
+    }
+    if c.tell && (c.report || c.want != None || c.words != None) {
+        return Error("case \(name) both keeps its output and compares it")
+    }
+    if c.own && c.place == None {
+        return Error("case \(name) has no directory of its own to run from")
+    }
     if let Some(state) = c.state {
-        if c.want == None || c.words != None || c.report || c.edit != None || c.once {
+        if c.want == None
+            || c.words != None
+            || c.report
+            || c.edit != None
+            || c.once
+            || c.place != None
+            || c.may_fail {
             return Error("case \(name) needs complete expected output in every round")
         }
         if (state == "reopened") != (c.after != None) {
@@ -440,7 +479,10 @@ pub fn plan_of(raw: String) -> Result[Plan, String] {
             list.push(mut names, clone(a.name))
             list.push(mut arms, take a)
         }
-        if list.len(arms) < 2u64 || list.len(arms) > VARIANTS_MAX + 1u64 {
+        let rounds = number(doc, "rounds", 0u64, ROUNDS_MAX)?
+        if list.is_empty(arms)
+            || (list.len(arms) == 1u64 && rounds > 0u64)
+            || list.len(arms) > VARIANTS_MAX + 1u64 {
             return Error("a window compares one parent with 1 to \(VARIANTS_MAX) variants")
         }
         distinct(names, "arm")?
@@ -501,7 +543,8 @@ pub fn plan_of(raw: String) -> Result[Plan, String] {
         let sink = text(doc, "stdout_sink")?
         if sink == "discard" {
             for c in cases {
-                if c.exclude == None && (c.want == None || c.report || c.words != None) {
+                if c.exclude == None
+                    && (c.want == None || c.report || c.words != None || c.place != None) {
                     return Error("discard needs full expected stdout for \(c.name)")
                 }
             }
@@ -517,7 +560,7 @@ pub fn plan_of(raw: String) -> Result[Plan, String] {
             } else {
                 cpus
             },
-            rounds: number(doc, "rounds", 0u64, ROUNDS_MAX)?,
+            rounds: rounds,
             seed: number_or(doc, "seed", 0u64, 4294967295u64, 1u64)?,
             budget_s: number(doc, "budget_s", 120u64, BUDGET_MAX_S)?,
             library_change: library_change,
@@ -575,6 +618,7 @@ pub fn plan_text(p: Plan) -> String {
         }
         write_words(mut b, "paths", x.paths)
         std.json.builder_field_opt_str(mut b, "packages", x.packages)
+        std.json.builder_field_bool(mut b, "history", x.history)
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
@@ -615,230 +659,16 @@ pub fn plan_text(p: Plan) -> String {
         std.json.builder_field_bool(mut b, "memory", c.memory)
         std.json.builder_field_bool(mut b, "once", c.once)
         std.json.builder_field_u64(mut b, "limit_s", c.limit_s)
+        std.json.builder_field_opt_str(mut b, "place", c.place)
+        std.json.builder_field_bool(mut b, "own", c.own)
+        write_words(mut b, "env", c.env)
+        std.json.builder_field_bool(mut b, "tell", c.tell)
+        std.json.builder_field_bool(mut b, "may_fail", c.may_fail)
         std.json.end_object(mut b)
     }
     std.json.end_array(mut b)
     std.json.end_object(mut b)
     std.json.finish_builder(take b)
-}
-
-// ---- schedule -----------------------------------------------------------------------------
-
-/// 0 to n in the order `seed` gives them in one round.
-fn shuffled(seed: u64, round: u64, what: String, n: u64) -> List[u64] {
-    let mut keys: List[String] = list.new()
-    for i in 0u64 .. n {
-        list.push(mut keys, std.sha256.hex(string.as_bytes("\(seed)/\(round)/\(what)/\(i)")))
-    }
-    let mut sorted = clone(keys)
-    list.sort_ordered(mut sorted)
-    let mut out: List[u64] = list.new()
-    for k in sorted {
-        for i in 0u64 .. n {
-            if keys[i] == k {
-                list.push(mut out, i)
-            }
-        }
-    }
-    out
-}
-
-/// The arm indexes of one timed block: a parent run before, between and after the variants,
-/// whose order every round draws anew.
-pub fn block(seed: u64, round: u64, variants: u64) -> List[u64] {
-    let mut out: List[u64] = [0u64]
-    for k in shuffled(seed, round, "arm", variants) {
-        list.push(mut out, 1u64 + k)
-        list.push(mut out, 0u64)
-    }
-    out
-}
-
-/// Round 0 warms every arm once; it is never timed.
-fn arms_in(p: Plan, round: u64) -> List[u64] {
-    let variants = list.len(p.arms) - 1u64
-    if round > 0u64 {
-        return block(p.seed, round, variants)
-    }
-    let mut out: List[u64] = list.new()
-    for a in 0u64 .. variants + 1u64 {
-        list.push(mut out, a)
-    }
-    out
-}
-
-/// The case whose work directory a case ends up in, through every one it follows.
-fn first_of(cases: List[Case], ci: u64) -> u64 {
-    let mut at = ci
-    while let Some(name) = cases[at].after {
-        for j in 0u64 .. at {
-            if cases[j].name == name {
-                at = j
-                break
-            }
-        }
-    }
-    at
-}
-
-/// The cases of a round in order. Those that share a work directory stay together.
-pub fn cases_in(p: Plan, round: u64) -> List[u64] {
-    let n = list.len(p.cases)
-    let mut out: List[u64] = list.new()
-    for lead in shuffled(p.seed, round, "case", n) {
-        if p.cases[lead].after != None {
-            continue
-        }
-        for i in lead .. n {
-            if p.cases[i].exclude == None
-                && first_of(p.cases, i) == lead
-                && (round == 0u64 || !p.cases[i].once) {
-                list.push(mut out, i)
-            }
-        }
-    }
-    out
-}
-
-fn quoted(s: String) -> String {
-    let mut out = string.from("'")
-    let mut at = 0u64
-    let mut first = true
-    while let Some((part, next)) = string.next_split(s, at, "'") {
-        at = next
-        if !first {
-            string.push(mut out, "'\\''")
-        }
-        first = false
-        string.push(mut out, part)
-    }
-    string.push(mut out, "'")
-    out
-}
-
-/// The case that writes the program a case runs, when it is no part of the arm.
-fn maker(p: Plan, ci: u64) -> Option[u64] {
-    let mut at = clone(p.cases[ci].after)
-    while let Some(name) = at {
-        for j in 0u64 .. ci {
-            if p.cases[j].name == name {
-                if p.cases[j].product == Some(clone(p.cases[ci].exe)) {
-                    return Some(j)
-                }
-                at = clone(p.cases[j].after)
-                break
-            }
-        }
-    }
-    None
-}
-
-fn command(p: Plan, ci: u64) -> String {
-    let c = view p.cases[ci]
-    let mut out = if maker(p, ci) == None {
-        "./arm/\(c.exe)"
-    } else {
-        "./\(c.exe)"
-    }
-    for x in c.args {
-        string.push(mut out, " \(quoted(x))")
-    }
-    out
-}
-
-fn or_dash(x: Option[String]) -> String {
-    match x {
-        Some(s) => clone(s),
-        None => string.from("-"),
-    }
-}
-
-fn copied(paths: List[String]) -> String {
-    let mut out = string.new()
-    for x in paths {
-        if !string.is_empty(out) {
-            string.push(mut out, ",")
-        }
-        string.push(mut out, x)
-    }
-    if string.is_empty(out) {
-        string.from("-")
-    } else {
-        out
-    }
-}
-
-/// The preparation and run list WINDOW sources from the bundle.
-pub fn script(p: Plan) -> String {
-    let mut out = "destination \(p.stdout_sink) \(std.sha256.hex(string.as_bytes(plan_text(p))))\n"
-    for a in p.arms {
-        if let Some(k) = a.kit {
-            string.push(mut out, "kit \(a.name) \(k)\n")
-        }
-    }
-    string.push(mut out, "arms\n")
-    for a in p.arms {
-        if let Some((_, digest)) = a.external {
-            string.push(mut out, "verify arms/\(a.name)/\(p.cases[0].exe) \(digest)\n")
-        }
-        for path in a.libraries {
-            string.push(mut out, "library arms/\(a.name)/\(path)\n")
-        }
-    }
-    for x in p.sources {
-        let pin = match x.pin {
-            At(c) => "at \(c)",
-            By(t) => "by \(t)",
-        }
-        string.push(
-            mut out, "fetch \(x.name) \(x.repo) \(pin) \(or_dash(x.packages)) \(p.arms[0].name)",
-        )
-        for d in x.paths {
-            string.push(mut out, " \(d)")
-        }
-        string.push(mut out, "\n")
-    }
-    for c in p.cases {
-        if (c.memory || c.state != None) && c.exclude == None {
-            string.push(mut out, "check_tree\n")
-            break
-        }
-    }
-    string.push(mut out, "ready\n")
-    for round in 0u64 .. p.rounds + 1u64 {
-        for ci in cases_in(p, round) {
-            let c = view p.cases[ci]
-            string.push(
-                mut out, "block \(round) \(c.name) \(or_dash(c.after)) \(copied(c.copy)) \(or_dash(c.product)) \(or_dash(c.state)) \(or_dash(c.want))\n",
-            )
-            if let Some(e) = c.edit {
-                string.push(mut out, "edit \(e.file) \(quoted(e.from)) \(quoted(e.to))\n")
-            }
-            let input = match c.stdin {
-                Some(f) => "inputs/\(f)",
-                None => string.from("/dev/null"),
-            }
-            let shown = if c.report {
-                string.from("report")
-            } else if let Some(n) = c.words {
-                "1-\(n)"
-            } else {
-                string.from("-")
-            }
-            let (memory, jobs) = if round == 0u64 && c.memory {
-                ("memory", 1u64)
-            } else {
-                ("-", c.jobs)
-            }
-            for a in arms_in(p, round) {
-                string.push(
-                    mut out, "run \(p.arms[a].name) \(p.cpus) \(jobs) \(c.limit_s) \(input) \(shown) \(memory) \(command(p, ci))\n",
-                )
-            }
-            string.push(mut out, "endblock\n")
-        }
-    }
-    out
 }
 
 // ---- transcript ---------------------------------------------------------------------------
@@ -934,6 +764,9 @@ fn measured(mut r: Run, counts: String, at: String) -> Result[(), Refusal] {
 
 /// What `timeout` exits with when the command passed its limit.
 const TIMED_OUT: String = "124"
+
+/// The exits after which a case that may fail still ends its chain: a limit, a kill or a survivor.
+const LOST: Inline[String, 3] = ["86", "124", "137"]
 
 /// Reads a transcript against its plan. Every run must be the planned one, and only whole blocks
 /// count. A case whose run fails, prints something else or lacks counts has no result, and
@@ -1129,7 +962,8 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
             if let Some(name) = c.after {
                 let before = option.unwrap_or(index_of(p.cases, name), ci)
                 dead[ci] = dead[ci] || dead[before]
-                if w.failed[ci] == None && w.failed[before] != None {
+                let held = p.cases[before].may_fail && !dead[before]
+                if w.failed[ci] == None && w.failed[before] != None && !held {
                     w.failed[ci] = Some(Missing("it goes on after \(name), which has no result"))
                 }
             }
@@ -1158,7 +992,8 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                         map.remove(mut said, "stderr \(f[1])"),
                         string.new(),
                     )
-                    dead[ci] = true
+                    let held = c.may_fail && f[5] != LOST[0] && f[5] != LOST[1] && f[5] != LOST[2]
+                    dead[ci] = !held
                     let affinity = f[5] == "1"
                         && f[7] == "0"
                         && string.starts_with(text, "taskset: failed to set pid ")
@@ -1175,9 +1010,12 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                             Broken("\(here) exited \(f[5]): \(string.trim(text))")
                         },
                     )
+                    if held {
+                        continue
+                    }
                     break
                 }
-                if wants[ci] == None {
+                if wants[ci] == None || c.tell {
                     wants[ci] = Some(clone(f[6]))
                 }
                 match run_of(c, a, p.arms[a].helpers, round, f, mut said, here) {
@@ -1319,7 +1157,11 @@ pub fn brought(p: Plan) -> List[String] {
     let mut out: List[String] = list.new()
     for ci in 0u64 .. list.len(p.cases) {
         let exe = view p.cases[ci].exe
-        if p.cases[ci].exclude == None && maker(p, ci) == None && !list.contains(out, exe) {
+        if p.cases[ci].exclude == None
+            && !p.cases[ci].own
+            && exe != HOST_GIT
+            && maker(p, ci) == None
+            && !list.contains(out, exe) {
             list.push(mut out, clone(exe))
         }
     }

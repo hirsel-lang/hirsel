@@ -227,7 +227,7 @@ An arm with a `kit` runs that compiler as `kit/hirsel`. A case names the program
 and the others keep theirs.
 
 A `workflow.json` beside `plan.json` writes the plan's cases itself, so leave `cases` out and set
-`rounds` to 0. It names one package and its edits, and every arm goes through check, two selected
+`rounds` to 0, and name one arm or more. It names one package and its edits, and every arm goes through check, two selected
 tests, a dev build and a release build after each edit and again after its reversal, running both
 programs. One pass checks first and the other tests first. Each state is also built in an empty
 cache, and its results must agree with that cold reference. Start from `suites/workflow/small.json`,
@@ -242,9 +242,38 @@ hirsel-perf bracket DIR --host HOST
 after it, and leaves one out when either is right. `unchanged` says it for a source already
 tested. Leave these out for a package whose tests the compiler never reuses:
 their source is then reported and not judged. `prints` is the program's whole output.
-`workflow.txt` and `workflow.report.json` give one row per command. `unknown` is a count the compiler
-did not report, which is not 0. Elapsed time is one run and decides nothing. The command fails when
-any output, diagnostic or test source is wrong.
+`orders` keeps one pass, `check-first` or `test-first`, when both do not fit in a window. The command
+fails when any output, diagnostic or test source is wrong.
+
+`suites/workflow/compiler.json` is a day's work on the compiler itself. Its `landing` moves the edits
+to a linked worktree, commits the edit named `topic` there, commits `unrelated` on main, rebases,
+and then asks whether the topic could land: the candidate builds its own kit, and that kit runs
+`hirsel_ci dev plan` and `dev run`. Nothing is pushed. A part the plan leaves uncovered, a required
+test without a result, or a plan made with another kit than the candidate's makes it not ready.
+Its source needs `"history": true`, and its commit should be the kit's.
+
+`workflow.txt` and `workflow.report.json` give one row per command, and `unknown` or null is a count
+nobody measured, which is not 0. `workflow.txt` also adds up each place of a pass: `first_result_ns`
+is up to its first answer, and `all_ns` until everything there was done. Elapsed time is one run
+and decides nothing.
+
+Timed commands never pass `--report-phases`. Every plan ends with a pass of its own, `diagnostic`,
+that repeats the first pass's compiler commands with it from an empty cache, and each of its rows names the
+timed case it `diagnoses`. Its `drill` has:
+
+| Field | Meaning |
+|---|---|
+| `complete`, `missing`, `error` | whether every expected stage was reported, the ones that were not, and why nothing could be read |
+| `restored` | whether a cache held the whole program, which leaves a build without stages |
+| `wall_ns`, `unattributed_ns` | the command's time, and what no stage accounts for |
+| `stages[].path` | the stage's name after those of every stage it is within |
+| `elapsed_ns`, `exclusive_ns` | the main thread's time, and that without the stages within |
+| `children_overlap` | whether the stages within share the clock; when true or null, `exclusive_ns` is null |
+| `worker_work_ns`, `queue_ns`, `cpu_ns` | threads' elapsed time added up, waits included; their waiting; processor time |
+| `bytes_read`, `bytes_written`, `bytes_unclassified` | what the stage read or wrote |
+| `heap_change_bytes` | how much more the main thread held after the stage, not its peak |
+| `cache[].lookup` | `hit`, `miss`, `mixed`, `none` for no lookups, or `not_asked` |
+| `cache[].misses_unexplained`, `reasons_unknown` | misses and rechecked bodies without a reason |
 
 `sources` names public repositories the host fetches to `inputs/NAME` for every arm: `repo`, the
 `commit` or `by`, a Unix time whose newest commit on main is taken, the `paths` to fetch, and

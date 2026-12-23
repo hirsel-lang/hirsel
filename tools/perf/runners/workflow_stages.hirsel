@@ -1,0 +1,385 @@
+// Where one diagnostic command spent its time, from its `--report-phases` response. Main-thread
+// time is only ever added to main-thread time: the work of threads is a column of its own.
+
+/// One stage by its whole path. None is a number nobody measured, never a zero. `exclusive_ns`
+/// is the stage's time without the stages in it, and `children_overlap` says whether those share
+/// the clock, or None when that is unknown. `worker_work_ns` adds up threads, waits included, so
+/// it is no CPU time. `heap_change_bytes` is how much more the main thread held afterwards.
+pub type Stage: key {
+    path: String,
+    name: String,
+    within: Option[String],
+    children_overlap: Option[bool],
+    elapsed_ns: Option[u64],
+    exclusive_ns: Option[u64],
+    worker_work_ns: Option[u64],
+    queue_ns: Option[u64],
+    cpu_ns: Option[u64],
+    instructions_u: Option[u64],
+    heap_change_bytes: Option[i64],
+    bytes_read: Option[u64],
+    bytes_written: Option[u64],
+    bytes_unclassified: Option[u64],
+    count: Option[u64]
+}
+
+/// What one tier of one cache answered. `lookup` is hit, miss, mixed, none or not_asked. A tier
+/// the command did not reach has no row. `misses_unexplained` are the misses without a reason.
+pub type Tier: key {
+    cache: String,
+    tier: String,
+    lookup: String,
+    hits: Option[u64],
+    misses: Option[u64],
+    reason: Option[String],
+    misses_unexplained: Option[u64],
+    numbers: List[(String, Option[u64])]
+}
+
+/// `unattributed_ns` is the command's time outside every stage. `missing` names the stages such a
+/// command always has that this one did not report. `reasons_unknown` counts the rechecked bodies
+/// no reason was given for. `restored` says a cache held the whole program, so a build has no stages.
+pub type Drill: key {
+    complete: bool,
+    restored: Option[bool],
+    missing: List[String],
+    error: Option[String],
+    wall_ns: Option[u64],
+    unattributed_ns: Option[u64],
+    stages: List[Stage],
+    cache: List[Tier],
+    rechecked: Option[u64],
+    reasons: List[(String, u64)],
+    reasons_unknown: Option[u64]
+}
+
+pub fn untold(why: String) -> Drill {
+    Drill(
+        complete: false,
+        restored: None,
+        missing: [],
+        error: Some(clone(why)),
+        wall_ns: None,
+        unattributed_ns: None,
+        stages: [],
+        cache: [],
+        rechecked: None,
+        reasons: [],
+        reasons_unknown: None,
+    )
+}
+
+fn number_of(row: std.json.Json, field: String) -> Result[Option[u64], String] {
+    Ok(std.json.opt_u64_field(row, field) ?=> |_| "\(field) is not a count")
+}
+
+fn stage_of(row: std.json.Json, above: List[Stage]) -> Result[Stage, String] {
+    let name = text(row, "name")?
+    let within = std.json.opt_text_field(row, "within") ?=> |_| "\(name) is within no name"
+    let mut path = clone(name)
+    if let Some(parent) = within {
+        let mut found = false
+        for i in 0u64 .. list.len(above) {
+            let s = view above[list.len(above) - 1u64 - i]
+            if s.name == parent {
+                path = "\(s.path)/\(name)"
+                found = true
+                break
+            }
+        }
+        if !found {
+            return Error("stage \(name) is within \(parent), which is not before it")
+        }
+    }
+    for s in above {
+        if s.path == path {
+            return Error("stage \(path) appears twice")
+        }
+    }
+    let size = number_of(row, "bytes") ?=> |why| "stage \(path): \(why)"
+    let mut read: Option[u64] = None
+    let mut written: Option[u64] = None
+    let mut other: Option[u64] = None
+    if string.ends_with(name, "_read") || name == "source_read_parse" || name == "proof_decode" {
+        read = size
+    } else if string.ends_with(name, "_write") || name == "proof_capture" {
+        written = size
+    } else {
+        other = size
+    }
+    Ok(Stage(
+        path: path,
+        name: name,
+        within: within,
+        children_overlap: None,
+        elapsed_ns: number_of(row, "elapsed_ns") ?=> |why| "stage: \(why)",
+        exclusive_ns: number_of(row, "self_ns") ?=> |why| "stage: \(why)",
+        worker_work_ns: number_of(row, "worker_work_ns") ?=> |why| "stage: \(why)",
+        queue_ns: number_of(row, "queue_ns") ?=> |why| "stage: \(why)",
+        cpu_ns: number_of(row, "cpu_ns") ?=> |why| "stage: \(why)",
+        instructions_u: number_of(row, "instructions_u") ?=> |why| "stage: \(why)",
+        heap_change_bytes: std.json.opt_i64_field(row, "heap_bytes")
+            ?=> |_| "stage: heap_bytes is not a size",
+        bytes_read: read,
+        bytes_written: written,
+        bytes_unclassified: other,
+        count: number_of(row, "count") ?=> |why| "stage: \(why)",
+    ))
+}
+
+/// Whether the rows directly below `parent` share the clock, and the main-thread time they took.
+/// Every row with an elapsed time ran on the main thread, so such rows follow one another. Rows
+/// that all lack one and have worker time are the shares of threads.
+fn below_of(stages: List[Stage], parent: Option[String]) -> (Option[bool], Option[u64]) {
+    let mut timed = 0u64
+    let mut threads = 0u64
+    let mut rows = 0u64
+    let mut sum = 0u64
+    for s in stages {
+        let up = if s.within == None {
+            None
+        } else {
+            let end = string.byte_len(s.path) - string.byte_len(s.name) - 1u64
+            Some(string.from(string.slice(s.path, 0, end)))
+        }
+        if up != parent {
+            continue
+        }
+        rows += 1u64
+        if let Some(ns) = s.elapsed_ns {
+            timed += 1u64
+            sum += ns
+        } else if s.worker_work_ns != None {
+            threads += 1u64
+        }
+    }
+    if timed == rows {
+        (Some(false), Some(sum))
+    } else if threads == rows {
+        (Some(true), None)
+    } else {
+        (None, None)
+    }
+}
+
+/// Reads the stages of a response into whole paths, and gives each its own time where the rows
+/// in it are known to follow one another.
+pub fn stages_of(doc: std.json.Json) -> Result[List[Stage], String] {
+    let Some(rows) = std.json.pointer(doc, "/result/stages") else {
+        return Error("it reported no stages")
+    }
+    let Some(n) = std.json.array_len(rows) else {
+        return Error("its stages are not a list")
+    }
+    let mut out: List[Stage] = list.new()
+    for i in 0u64 .. n {
+        let Some(row) = std.json.array_get(rows, i) else {
+            break
+        }
+        let s = stage_of(row, out)?
+        list.push(mut out, take s)
+    }
+    if list.is_empty(out) {
+        return Error("it reported no stages")
+    }
+    for i in 0u64 .. list.len(out) {
+        let (overlap, inner) = below_of(out, Some(clone(out[i].path)))
+        let own = match (overlap, out[i].elapsed_ns, inner) {
+            (Some(false), Some(all), Some(sum)) => {
+                if sum > all {
+                    return Error("the stages in \(out[i].path) took longer than it did")
+                }
+                if out[i].exclusive_ns != None && out[i].exclusive_ns != Some(all - sum) {
+                    return Error("stage \(out[i].path) does not add up")
+                }
+                Some(all - sum)
+            },
+            _ => None,
+        }
+        out[i].children_overlap = overlap
+        out[i].exclusive_ns = own
+    }
+    Ok(out)
+}
+
+const TIMES: Inline[
+    String,
+    10,
+] = [
+    "queue_ns",
+    "connect_ns",
+    "transfer_ns",
+    "validation_ns",
+    "serialization_ns",
+    "upload_ns",
+    "blocking_ns",
+    "requests",
+    "received",
+    "sent",
+]
+
+fn tiers_of(doc: std.json.Json) -> Result[List[Tier], String] {
+    let mut out: List[Tier] = list.new()
+    let Some(rows) = std.json.pointer(doc, "/result/cache") else {
+        return Ok(out)
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+        let Some(row) = std.json.array_get(rows, i) else {
+            break
+        }
+        let cache = text(row, "cache")?
+        let hits = number_of(row, "hits") ?=> |why| "cache \(cache): \(why)"
+        let misses = number_of(row, "misses") ?=> |why| "cache \(cache): \(why)"
+        let reason = std.json.opt_text_field(row, "reason")
+            ?=> |_| "cache \(cache): reason is not text"
+        let lookup = match (hits, misses) {
+            (None, None) => "not_asked",
+            (Some(h), Some(m)) if h > 0u64 && m > 0u64 => "mixed",
+            (Some(h), _) if h > 0u64 => "hit",
+            (_, Some(m)) if m > 0u64 => "miss",
+            _ => "none",
+        }
+        let mut numbers: List[(String, Option[u64])] = list.new()
+        for name in TIMES {
+            let n = number_of(row, name) ?=> |why| "cache \(cache): \(why)"
+            list.push(mut numbers, (clone(name), n))
+        }
+        let unexplained = match misses {
+            Some(_) if reason != None => Some(0u64),
+            n => n,
+        }
+        list.push(
+            mut out,
+            Tier(
+                cache: cache,
+                tier: text(row, "tier")?,
+                lookup: lookup,
+                hits: hits,
+                misses: misses,
+                reason: reason,
+                misses_unexplained: unexplained,
+                numbers: numbers,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+/// The stages a command always goes through, whatever it could reuse.
+fn expected(c: Command) -> List[String] {
+    match c {
+        Check => ["source_read_parse", "check"],
+        Selected | Control => ["plan", "run"],
+        Dev | Release => ["source_read_parse", "check", "layout_link", "save"],
+        _ => [],
+    }
+}
+
+/// Reads the diagnostic response of `c`, which took `wall_ns` by the counters over it.
+pub fn drilled(response: String, c: Command, wall_ns: Option[u64]) -> Drill {
+    match read_drill(response, c, wall_ns) {
+        Ok(d) => d,
+        Error(why) => untold(why),
+    }
+}
+
+fn read_drill(response: String, c: Command, wall_ns: Option[u64]) -> Result[Drill, String] {
+    region g {
+        let Ok(doc) = std.json.parse(g, response) else {
+            return Error("its response is not JSON")
+        }
+        let restored = match std.json.pointer(doc, "/result/native/artifact_hit") {
+            Some(x) => std.json.as_bool(x),
+            None => None,
+        }
+        let none = match std.json.pointer(doc, "/result/stages") {
+            Some(x) => std.json.array_len(x) == Some(0u64),
+            None => true,
+        }
+        let whole = restored == Some(true) && none
+        let stages = if whole {
+            list.new()
+        } else {
+            stages_of(doc)?
+        }
+        let (_, top) = below_of(stages, None)
+        let unattributed = match (wall_ns, top) {
+            (Some(wall), Some(sum)) => {
+                if sum > wall {
+                    return Error("its stages took longer than the command")
+                }
+                Some(wall - sum)
+            },
+            _ => None,
+        }
+        let mut missing: List[String] = list.new()
+        for name in expected(c) {
+            let mut found = false
+            for s in stages {
+                found = found || (s.path == name && s.elapsed_ns != None)
+            }
+            if !found && !whole {
+                list.push(mut missing, clone(name))
+            }
+        }
+        let mut reasons: List[(String, u64)] = list.new()
+        let mut sum = 0u64
+        if let Some(Obj(why)) = std.json.pointer(doc, "/result/invalidation/reasons") {
+            let given = std.json.index(why)
+            let mut at = 0u64
+            while let Some((name, value)) = std.json.shown(given, at) {
+                let Some(n) = std.json.as_u64(value) else {
+                    return Error("its reason \(name) is not a count")
+                }
+                sum += n
+                list.push(mut reasons, (string.from(name), n))
+                at += 1u64
+            }
+        }
+        let rechecked = count_at(doc, "/result/invalidation/rechecked")
+        let unknown = match rechecked {
+            Some(n) if sum > n => return Error("it gave more reasons than it rechecked bodies"),
+            Some(n) => Some(n - sum),
+            None => None,
+        }
+        Ok(Drill(
+            complete: list.is_empty(missing) && unattributed != None,
+            restored: restored,
+            missing: missing,
+            error: None,
+            wall_ns: wall_ns,
+            unattributed_ns: unattributed,
+            stages: stages,
+            cache: tiers_of(doc)?,
+            rechecked: rechecked,
+            reasons: reasons,
+            reasons_unknown: unknown,
+        ))
+    }
+}
+
+/// The stages with a time of their own, most first, and the time outside them all.
+pub fn ranked(d: Drill) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    for s in d.stages {
+        if let Some(ns) = s.exclusive_ns {
+            list.push(mut out, (clone(s.path), ns))
+        }
+    }
+    if let Some(ns) = d.unattributed_ns {
+        list.push(mut out, ("(unattributed)", ns))
+    }
+    list.sort_stable(
+        mut out,
+        scoped fn(a: (String, u64), b: (String, u64)) -> Order {
+            if a.1 == b.1 {
+                Equal
+            } else if a.1 > b.1 {
+                Less
+            } else {
+                Greater
+            }
+        },
+    )
+    out
+}
