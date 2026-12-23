@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/socket.h>
@@ -47,10 +48,27 @@ static Word kind[] = {(Word)release, 1};
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
+// A new thread runs only once it is recorded.
+static pthread_mutex_t recording = PTHREAD_MUTEX_INITIALIZER;
+typedef struct { void *(*body)(void *); void *arg; } Start;
+static void *recorded(void *p) {
+    Start s = *(Start *)p;
+    free(p);
+    pthread_mutex_lock(&recording);
+    pthread_mutex_unlock(&recording);
+    return s.body(s.arg);
+}
+
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
+    Start *s = malloc(sizeof *s);
+    assert(s);
+    *s = (Start){start, arg};
+    pthread_mutex_lock(&recording);
     assert(created < 8);
-    int rc = __real_pthread_create(id, attr, start, arg);
+    int rc = __real_pthread_create(id, attr, recorded, s);
     if (!rc) threads[created++] = *id;
+    pthread_mutex_unlock(&recording);
+    if (rc) free(s);
     return rc;
 }
 
@@ -473,9 +491,15 @@ static uint8_t initial_lane(Word ctx, Word config, Word out) {
 
 static Word linger(Word *args) {
     (void)args;
+    // Nothing else may take a signal that arrives before the wait.
+    assert(!created);
+    sigset_t stop, open;
+    sigemptyset(&stop);
+    sigaddset(&stop, SIGTERM);
+    assert(!pthread_sigmask(SIG_BLOCK, &stop, &open));
     for (;;) {
         assert(write(custody[1], "p", 1) == 1);
-        pause();
+        sigsuspend(&open);
     }
 }
 
@@ -511,6 +535,7 @@ static void alone(void) {
     input[36] = input[37] = 0;
     input[5] |= 1 << 8;
     input[8] = 4;
+    created = 0;
     pid_t pid = fork();
     if (!pid) {
         alarm(60);

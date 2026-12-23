@@ -85,6 +85,30 @@ static Word now(void) {
     return (Word)t.tv_sec * 1000000000 + t.tv_nsec;
 }
 
+// The runtime's clock stands still until `held_fd` holds `held_bytes`, so a deadline cannot
+// pass before the write that it interrupts.
+extern Word __real_hirsel_core_host_clock_gettime(Word, Word *);
+static _Atomic Word held_at;
+static int held_fd, held_bytes;
+static void hold(int fd, int bytes) {
+    held_fd = fd;
+    held_bytes = bytes;
+    held_at = now();
+}
+Word __wrap_hirsel_core_host_clock_gettime(Word which, Word *ts) {
+    Word at = held_at;
+    if (which != CLOCK_MONOTONIC || !at) return __real_hirsel_core_host_clock_gettime(which, ts);
+    int n;
+    assert(!ioctl(held_fd, FIONREAD, &n));
+    if (n >= held_bytes) {
+        held_at = 0;
+        return __real_hirsel_core_host_clock_gettime(which, ts);
+    }
+    ts[0] = at / 1000000000;
+    ts[1] = at % 1000000000;
+    return 0;
+}
+
 static Word ok(Outcome r) {
     if (r.status || r.error) fprintf(stderr, "status %u error %#lx\n", r.status, r.error);
     assert(!r.status && !r.error);
@@ -264,7 +288,8 @@ static void sends(Word ctx, Word cfg) {
         got.len = 0;
         // End of output, and then the exit itself, without reaping the child.
         if (i == 2) while (ok(hirsel_core_host_recv_bounded(ctx, pipes[1], &got, 64, 0, 0, 0, 0))) {}
-        if (i == 2) usleep(100000);
+        siginfo_t gone_child;
+        if (i == 2) assert(!waitid(P_ALL, 0, &gone_child, WEXITED | WNOWAIT | __WALL));
         Outcome gone = deliver(ctx, 8, pipes[0], both);
         fails(gone, DENIED);
         assert(!gone.value);
@@ -295,6 +320,7 @@ static void sends(Word ctx, Word cfg) {
     Word mark[] = {0, 0, 0, 0}, at = now() + 30000000;
     Buffer wire = {fill, 8192, 0}, held = {&both, 1, 1}, marks = {mark, 4, 4};
     Word words[] = {(Word)&wire, (Word)&held, (Word)&marks, 1, 3, at, 0, 0};
+    hold(out, size);
     late = OP(7, 5, words);
     fails(late, LATE);
     assert(late.value == 1 && read(out, fill, sizeof fill) == size);
@@ -370,7 +396,7 @@ static Outcome ask(Word ctx, uint8_t mode, const char *prompt, void *target, con
     pthread_t thread;
     assert(!tcgetattr(master, &before) && before.c_lflag & ECHO);
     if (line || stage == 2) assert(!pthread_create(&thread, 0, type, &t));
-    Word words[] = {(Word)prompt, strlen(prompt), (Word)target, 1, 3, now() + (line ? 4000000000 : 50000000)};
+    Word words[] = {(Word)prompt, strlen(prompt), (Word)target, 1, 3, now() + (held_at ? 50000000 : 4000000000)};
     Outcome r = OP(mode, 29, words);
     if (line) assert(!pthread_join(thread, 0));
     assert(!tcgetattr(master, &after) && !memcmp(&before, &after, sizeof before));
@@ -396,6 +422,7 @@ static uint8_t terminal(Word ctx, Word cfg, Word unused) {
     Buffer other = {ROLE("host_stdin(other)"), 0}, streamed = {ROLE("host_stdin(streamed)"), 0};
     fails(ask(ctx, 6, "never: ", &other, 0), 0x100000009);
     fails(ask(ctx, 6, "never: ", &streamed, 0), 0x100000009);
+    hold(master, sizeof "late: " - 1);
     fails(ask(ctx, 6, "late: ", &plain, 0), 6);
     expect("late: ");
     Word secret = ok(ask(ctx, 6, "secret: ", &plain, TOKEN "\n"));
