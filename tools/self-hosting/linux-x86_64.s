@@ -1884,8 +1884,7 @@
     mov rsi, rsp
     lea rdx, [rbp-96]
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Ltree_return
     mov [rbp-32], rax
