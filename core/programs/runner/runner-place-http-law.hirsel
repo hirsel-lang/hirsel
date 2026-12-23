@@ -987,6 +987,7 @@ fn run_overload_http_burst_client(
 }
 
 type OverloadPlace {
+    clock: Clock,
     task: Task[Result[runner.Ended, runner.StartError]],
     stop: Sender[()],
     addr: Addr,
@@ -1104,6 +1105,7 @@ fn start_overload_place(
         return Error("overload place missing charge probe")
     }
     Ok(OverloadPlace(
+        clock,
         task: take handle,
         stop: take stop_tx,
         addr,
@@ -1113,9 +1115,13 @@ fn start_overload_place(
 }
 
 fn stop_overload_place(take p: OverloadPlace) -> Result[(), String] waits {
-    let OverloadPlace(task: take t, stop: take stop_tx, ..) = take p
+    let OverloadPlace(clock, task: take t, stop: take stop_tx, ..) = take p
     let _ = channel.send(stop_tx, ())
-    match task.join(take t) {
+    let end = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 20000u64))
+    let Ok(ended) = task.join_until(take t, end) else {
+        return Error("overload Place did not stop after its grace period")
+    }
+    match take ended {
         Ok(Ok(Stopped(_))) => Ok(()),
         Ok(Ok(_)) => Error("ended_not_stopped"),
         Ok(Error(_)) => Error("start_error"),
@@ -1264,6 +1270,67 @@ type OverloadWireBurstJob: send {
     go: Receiver[()],
 }
 
+// Wait for the anchor before signaling ready. After each burst the session
+// must process the Unsubscribes before we send the next wave. Latest consumes
+// no call credit and its reply proves the session reached that point.
+type BurstPhase: key = Anchor | Burst | AfterUnsubscribe
+
+fn overload_wire_replies(
+    conn: wire_client.Conn,
+    tasks: Tasks,
+    clock: Clock,
+    phase: BurstPhase,
+    mut completed: u64,
+    mut overloaded: u64,
+) waits {
+    let ms = match phase {
+        Anchor => 500u64,
+        Burst => 60u64,
+        AfterUnsubscribe => 2000u64,
+    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), ms)
+    let alarm = wire_client.alarm(conn, tasks, clock, deadline, deadline)
+    loop {
+        match wire_client.wait(conn) {
+            Got(Batch(_, _, _, groups, ..), _) => {
+                let mut admitted = false
+                for g in groups {
+                    if let Complete(sub, ..) = g {
+                        completed += 1u64
+                        if sub == 1u32 {
+                            admitted = true
+                        }
+                    }
+                }
+                if phase == Anchor && admitted {
+                    break
+                }
+            },
+            Got(Ended(1u32, _), _) => fail("burst anchor ended"),
+            Got(Ended(_, Refused(Overloaded)), _) => {
+                overloaded += 1u64
+            },
+            Got(Reset(..), _) => fail("burst lost its anchor to a reset"),
+            Got(
+                LatestPosition(stream, None),
+                _,
+            ) if phase == AfterUnsubscribe && stream == conn.stream => break,
+            Got(_, _) => (),
+            Woke(at) if at == deadline => match phase {
+                Anchor => fail("burst anchor was not admitted"),
+                Burst => break,
+                AfterUnsubscribe => fail("session did not answer after unsubscribe"),
+            },
+            Woke(_) => (),
+            Gone => {
+                let code = option.unwrap_or(wire_client.shut_code(conn), 0u16)
+                fail("burst connection closed with code \(code)")
+            },
+        }
+    }
+    let _ = task.cancel_join(take alarm)
+}
+
 fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, u64) waits {
     let OverloadWireBurstJob(
         n,
@@ -1310,26 +1377,10 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
                     None,
                 ),
             )
-            let admit_until = std.clock.deadline_after_ms(host.mono_ns(clock), 500u64)
-            let mut admitted = false
-            while host.mono_ns(clock) < admit_until && !admitted {
-                match wire_client.try_next(conn) {
-                    Ok(Batch(_, _, _, groups, ..)) => {
-                        for g in groups {
-                            if let Complete(1u32, ..) = g {
-                                admitted = true
-                                completed += 1u64
-                            }
-                        }
-                    },
-                    Ok(_) => (),
-                    Error(Empty) => std.clock.sleep_ns(clock, 1000000u64),
-                    Error(Closed) => break,
-                }
-            }
-            let _ = channel.try_send(ready, ())
+            overload_wire_replies(conn, tasks, clock, Anchor, mut completed, mut overloaded)
+            result.unwrap(channel.send(ready, ()))
             let go_until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
-            let _ = channel.receive_until(go, go_until)
+            result.unwrap(channel.receive_until(go, go_until))
             let mut next_sub: u32 = 2u32
             for r in 0u64 .. rounds {
                 let wave_start = next_sub
@@ -1349,35 +1400,24 @@ fn run_overload_wire_burst_client(take job: OverloadWireBurstJob) -> (u64, u64, 
                         ),
                     )
                 }
-                let until = std.clock.deadline_after_ms(host.mono_ns(clock), 60u64)
-                while host.mono_ns(clock) < until {
-                    match wire_client.try_next(conn) {
-                        Ok(Ended(_, Refused(Overloaded))) => {
-                            overloaded += 1u64
-                        },
-                        Ok(Batch(_, _, _, groups, ..)) => {
-                            for g in groups {
-                                if let Complete(..) = g {
-                                    completed += 1u64
-                                }
-                            }
-                        },
-                        Ok(_) => (),
-                        Error(Empty) => std.clock.sleep_ns(clock, 1000000u64),
-                        Error(Closed) => break,
-                    }
-                }
+                overload_wire_replies(conn, tasks, clock, Burst, mut completed, mut overloaded)
                 for i in 0u64 .. 60u64 {
                     let sub: u32 = wave_start + int.narrow(i)
                     wire_client.send_frame(conn, Unsubscribe(sub))
                 }
+                wire_client.send_frame(conn, Latest(conn.stream))
+                overload_wire_replies(
+                    conn,
+                    tasks,
+                    clock,
+                    AfterUnsubscribe,
+                    mut completed,
+                    mut overloaded,
+                )
             }
-            let _ = wire_client.close(take conn)
+            assert(wire_client.close(take conn))
         },
-        Error(_) => {
-            let _ = channel.try_send(ready, ())
-            connect_errs += 1u64
-        },
+        Error(_) => fail("could not connect burst client"),
     }
     // Phase B: abrupt disconnects with 14 concurrent in-flight Subscribes.
     for r in 0u64 .. 16u64 {
@@ -1468,12 +1508,13 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
             task.spawn(tasks, bytes 3145728u64, take job, run_overload_wire_burst_client),
         )
     }
+    drop(take ready_tx)
     let ready_until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
     for _ in 0u64 .. wire_clients {
-        let _ = channel.receive_until(ready_rx, ready_until)
+        result.unwrap(channel.receive_until(ready_rx, ready_until))
     }
     for go_tx in go_txs {
-        let _ = channel.try_send(go_tx, ())
+        result.unwrap(channel.send(go_tx, ()))
     }
     let mut http_workers: List[Task[u16]] = list.with_capacity(12u64)
     for i in 0u64 .. 12u64 {
@@ -1491,10 +1532,15 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
             ),
         )
     }
+    let http_end = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
+    let wire_end = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 120000u64))
     let mut burst_http_503 = 0u64
     while list.len(http_workers) > 0u64 {
         let w = option.unwrap(list.pop(mut http_workers))
-        if result.unwrap(task.join(take w)) == 503u16 {
+        let Ok(answer) = task.join_until(take w, http_end) else {
+            fail("HTTP burst worker did not finish")
+        }
+        if result.unwrap(answer) == 503u16 {
             burst_http_503 += 1u64
         }
     }
@@ -1503,7 +1549,10 @@ fn dedicated_serve_wire_and_http_overload_recovers_after_burst_disconnect(
     let mut total_connect_errs = 0u64
     while list.len(workers) > 0u64 {
         let w = option.unwrap(list.pop(mut workers))
-        let (ov, done, cerrs) = result.unwrap(task.join(take w))
+        let Ok(answer) = task.join_until(take w, wire_end) else {
+            fail("Wire burst worker did not finish")
+        }
+        let (ov, done, cerrs) = result.unwrap(answer)
         total_overloaded += ov
         total_completed += done
         total_connect_errs += cerrs
