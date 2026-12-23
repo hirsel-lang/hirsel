@@ -748,7 +748,14 @@ fn seed_clean(mut r: Rig, n: u64, due: u64) waits {
     }
 }
 
-type CutCrash = BeforeSending | BeforeCutover | BeforeAnswer
+type CutCrash = BeforeSending | BeforeCutover | CutLeft(CutSent)
+
+type CutSent {
+    new_ended: bool,
+    answered: bool,
+}
+
+type SincePolicies: key = SamePolicies | NewerPolicy | FirstPolicy
 
 fn seat_floor(mut r: Rig, place: u64, floor: Option[u64]) waits {
     let made = {
@@ -798,6 +805,7 @@ fn recovery_horizon_case(
     rnd: Random,
     crash: CutCrash,
     unreadable: bool,
+    since: SincePolicies,
     label: String,
 ) waits {
     let mut r = bucket_rig(c, rnd)
@@ -810,8 +818,10 @@ fn recovery_horizon_case(
     old_says(mut r, old, seat_opened_reply(1u64, 3u64, law_holder(0x11u8), None))
     let scope = option.unwrap(must(pinned_scope(r.h, "g"), "recovery horizon: pinned scope"))
     let mut policies: List[store.horizon.SignedHorizonPolicy] = list.new()
-    list.push(mut policies, law16_policy(rnd, clone(scope), 1u64, 7u32))
-    list.push(mut policies, law16_policy(rnd, clone(scope), 2u64, 0u32))
+    if since != FirstPolicy {
+        list.push(mut policies, law16_policy(rnd, clone(scope), 1u64, 7u32))
+        list.push(mut policies, law16_policy(rnd, clone(scope), 2u64, 0u32))
+    }
     let early = prepared(mut r, old)
     pump(mut r, take early)
     let Some(release) = horizon_release_need(r.h) else {
@@ -839,13 +849,26 @@ fn recovery_horizon_case(
             expect(list.len(starts) == 1u64, "recovery horizon: the cut did not start NEW first")
             pump(mut r, take starts)
         },
-        BeforeAnswer => {
+        CutLeft(at) => {
             pump(mut r, take unsent)
-            let new = last(r, "g")
-            finish(mut r, new, Code(1i32), None)
-            let _ = observed_cut(mut r, old, CutInstalled(2u64, true))
-            expect(launcher.held(r.f) == 1u64, "recovery horizon: the launcher holds no answer")
+            if at.new_ended {
+                let new = last(r, "g")
+                finish(mut r, new, Code(1i32), None)
+            }
+            if at.answered {
+                let _ = observed_cut(mut r, old, CutInstalled(2u64, true))
+            }
+            expect(launcher.held(r.f) == 1u64, "recovery horizon: the launcher holds no cutover")
         },
+    }
+    let new = child_of("g", old.group.incarnation, 2u64)
+    if since != SamePolicies {
+        let revision = list.len(policies) + 1u64
+        list.push(mut policies, law16_policy(rnd, clone(scope), revision, 30u32))
+        must(
+            deliver_horizon_policies(mut r.h, clone(scope), clone(policies)),
+            "recovery horizon: deliver another policy",
+        )
     }
     if unreadable {
         seat_floor(mut r, 99u64, Some(2u64))
@@ -906,14 +929,27 @@ fn recovery_horizon_case(
             && sent[0u64]
                 == policies, "\(label): OLD did not get one cutover carrying every retention policy",
     )
-    match crash {
-        BeforeAnswer => expect(
-            launcher.forwards(n.f) == 1u64, "\(label): the held cutover reached OLD twice",
-        ),
-        _ => answer(mut n, old, CutInstalled(2u64, true)),
+    if let Some(Failed(why, _)) = deploy_outcome(n.h, "g") {
+        fail("\(label): resending the cutover failed its deploy: \(why)")
+    }
+    expect(launcher.forwards(n.f) == 1u64, "\(label): OLD did not get the cutover exactly once")
+    let (new_live, answered) = match crash {
+        CutLeft(at) => (!at.new_ended, at.answered),
+        BeforeCutover => (true, false),
+        BeforeSending => (false, false),
+    }
+    if !answered {
+        answer(mut n, old, CutInstalled(2u64, true))
     }
     finish(mut n, old, Code(0i32), None)
-    for l in serving_launches(n, "g") {
+    if new_live {
+        finish(mut n, new, Code(1i32), None)
+        let later = n.now.mono_ns + 3600u64 * SECOND_NS
+        at_mono(mut n, later)
+    }
+    let launched = serving_launches(n, "g")
+    expect(list.len(launched) != 0u64, "\(label): the ended NEW was not started again")
+    for l in launched {
         if let ServingMode(_, serve) = l.mode {
             expect(
                 serve.activation == 2u64
@@ -939,11 +975,34 @@ fn recovery_horizon_case(
 /// so a cut resumed after a restart waits for the list rather than going without it.
 @test
 fn resumed_cut_waits_for_retention_policies(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    recovery_horizon_case(c, rnd, BeforeCutover, false, "NEW started, readable")
-    recovery_horizon_case(c, rnd, BeforeCutover, true, "NEW started, unreadable")
-    recovery_horizon_case(c, rnd, BeforeSending, false, "nothing sent, readable")
-    recovery_horizon_case(c, rnd, BeforeSending, true, "nothing sent, unreadable")
-    recovery_horizon_case(c, rnd, BeforeAnswer, false, "answer held, readable")
-    recovery_horizon_case(c, rnd, BeforeAnswer, true, "answer held, unreadable")
+    let ended = CutLeft(CutSent(new_ended: true, answered: true))
+    recovery_horizon_case(c, rnd, BeforeCutover, false, SamePolicies, "NEW started, readable")
+    recovery_horizon_case(c, rnd, BeforeCutover, true, SamePolicies, "NEW started, unreadable")
+    recovery_horizon_case(c, rnd, BeforeSending, false, SamePolicies, "nothing sent, readable")
+    recovery_horizon_case(c, rnd, BeforeSending, true, SamePolicies, "nothing sent, unreadable")
+    recovery_horizon_case(c, rnd, ended, false, SamePolicies, "answer held, readable")
+    recovery_horizon_case(c, rnd, ended, true, SamePolicies, "answer held, unreadable")
+    Ok(())
+}
+
+fn resent_cut_cases(c: Clock, rnd: Random, answered: bool, new_ended: bool) waits {
+    let at = CutLeft(CutSent(new_ended: new_ended, answered: answered))
+    let label = "answered \(answered), NEW ended \(new_ended)"
+    recovery_horizon_case(c, rnd, at, false, SamePolicies, "\(label), same policies")
+    recovery_horizon_case(c, rnd, at, false, NewerPolicy, "\(label), newer policies")
+    recovery_horizon_case(c, rnd, at, false, FirstPolicy, "\(label), first policy")
+}
+
+/// fleet.md "Delivery without a gated cutover": policies delivered while a cutover is out leave
+/// that cutover's one outcome alone, and reach a Place through its next launch.
+@test
+fn resent_cut_keeps_its_outcome_when_policies_change(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    resent_cut_cases(c, rnd, true, true)
+    resent_cut_cases(c, rnd, true, false)
+    resent_cut_cases(c, rnd, false, true)
+    resent_cut_cases(c, rnd, false, false)
     Ok(())
 }
