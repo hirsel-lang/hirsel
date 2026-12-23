@@ -1,0 +1,363 @@
+// Build programs to recipes, assemble them with the installed command and run them. Every path is
+// relative to `work`, because an executable keeps the path of its `Dir` as it was given.
+type Station {
+    cli: String,
+    work: String
+}
+
+type Ran {
+    status: u64,
+    out: String,
+    err: String
+}
+
+fn step(h: Host, cwd: String, argv: List[String]) -> Ran waits {
+    let out = "\(h.work)/step.out"
+    let err = "\(h.work)/step.err"
+    let status = invoke(h, cwd, [(1, ">\(out)"), (2, ">\(err)")], "", "", argv)
+    Ran(status: status, out: text(h, out), err: text(h, err))
+}
+
+fn ran(h: Host, argv: List[String], status: u64, out: String, err: String) waits {
+    let got = step(h, h.work, argv)
+    if got.status != status || got.out != out || got.err != err {
+        let mut command = string.new()
+        string.join(mut command, argv, " ")
+        note(h, "\(command) exited \(got.status), expected \(status)\n\(got.out)\(got.err)")
+        fail("assembled program")
+    }
+}
+
+fn package(h: Host, s: Station, name: String, source: String) waits {
+    let dir = "\(h.work)/\(name)"
+    let _ = result.unwrap(std.dir.create_dir_all(h.root, dir))
+    let manifest = "pkg_v1.Package(name: \"local/\(name)\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [(\"std\", Toolchain(package: \"std\", major: 1, authority: []))])\n"
+    put(h, "\(dir)/hirsel.hdata", string.as_bytes(manifest))
+    put(h, "\(dir)/main.hirsel", string.as_bytes(source))
+    ran(h, [clone(s.cli), "lock", clone(name), "--offline"], 0, "", "")
+}
+
+fn recipe_of(
+    h: Host,
+    s: Station,
+    name: String,
+    store: String,
+    grants: List[String],
+) -> String waits {
+    let mut argv: List[
+        String,
+    ] = [clone(s.cli), "build", clone(name), "--emit", "recipe", "--code-store", clone(store)]
+    for grant in grants {
+        append_args(mut argv, ["--grant", clone(grant)])
+    }
+    let got = step(h, h.work, argv)
+    if got.status != 0 {
+        note(h, got.err)
+        fail("recipe of \(name)")
+    }
+    clone(string.trim(got.out))
+}
+
+fn assembly(cli: String, root: String, store: String, exe: String) -> List[String] {
+    [clone(cli), "build", "--recipe", clone(root), "--code-store", clone(store), "-o", clone(exe)]
+}
+
+fn assembled(h: Host, s: Station, root: String, store: String, exe: String) waits {
+    ran(h, assembly(s.cli, root, store, exe), 0, "built \(exe)\n", "")
+}
+
+// Every file of a code store as its digest and name.
+fn objects(h: Host, store: String) -> List[String] waits {
+    let mut all = lines(capture(
+        h,
+        ["find", "\(h.work)/\(store)", "-type", "f", "-exec", "sha256sum", "{}", "+"],
+    ))
+    assert(!list.is_empty(all))
+    list.sort_ordered(mut all)
+    take all
+}
+
+const SUM: String =
+    #|pub fn main() -> Result[(), Exit] {
+    #|    let xs = [3u8, 4u8]
+    #|    let mut n = 0u8
+    #|    for x in xs { n += x }
+    #|    Error(Exit(status: n))
+    #|}
+
+// The digits of the first word are added to 250, which leaves room for 5 in a `u8`.
+const DIGITS: String =
+    #|fn total(raw: Bytes, start: u8) -> u8 {
+    #|    let mut sum = start
+    #|    for b in raw { sum += b - 48 }
+    #|    sum
+    #|}
+    #|pub fn main(a: Args, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
+    #|    let Some(word) = args.get(a, 0) else { return Error(Exit(status: 2)) }
+    #|    let raw = string.as_bytes(word)
+    #|    let kept = match result.unwrap(isolate(fn() -> u8 { total(raw, 250) })) {
+    #|        Ok(n) => "sum \(n)",
+    #|        Error(_) => "caught",
+    #|    }
+    #|    result.unwrap(stdout.write_line(out, "\(word): \(kept)"))
+    #|    result.unwrap(stderr.write(err, "done\n"))
+    #|    if args.len(a) == 2 { result.unwrap(stdout.write_line(out, "\(total(raw, 250))")) }
+    #|    Error(Exit(status: 40 + total(raw, 0)))
+    #|}
+
+// Copies data/in to data/out and exits with its size.
+const COPY: String =
+    #|pub fn main(d: Dir, _: Tasks) -> Result[(), Exit] waits {
+    #|    let mut raw: Bytes = []
+    #|    if let Error(_) = std.file.read(d, mut raw, "in") { return Error(Exit(status: 3)) }
+    #|    result.unwrap(std.file.write(d, "out", raw))
+    #|    Error(Exit(status: int.narrow(list.len(raw))))
+    #|}
+
+fn streams() -> List[String] {
+    ["Args", "Stdout", "Stderr"]
+}
+
+fn digits_run(h: Host, exe: String, base: u64) waits {
+    ran(h, ["./\(exe)", "5"], base + 5, "5: sum 255\n", "done\n")
+    ran(h, ["./\(exe)", "6"], base + 6, "6: caught\n", "done\n")
+    ran(h, ["./\(exe)", "12"], base + 3, "12: sum 253\n", "done\n")
+    ran(h, ["./\(exe)"], 2, "", "")
+}
+
+// The same sum outside `isolate` ends the program with the fault's name.
+fn uncaught_run(h: Host, exe: String) waits {
+    let got = step(h, h.work, ["./\(exe)", "6", "again"])
+    assert(got.status == 101)
+    assert(got.out == "6: caught\n")
+    let rows = lines(got.err)
+    assert(list.len(rows) == 2 && rows[0] == "done")
+    assert(string.starts_with(rows[1], "Overflow at "))
+}
+
+fn copy_run(h: Host, argv: List[String], data: String, input: String) waits {
+    put(h, "\(h.work)/\(data)/in", string.as_bytes(input))
+    ran(h, argv, string.byte_len(input), "", "")
+    assert(text(h, "\(h.work)/\(data)/out") == input)
+}
+
+// A folder with the executables and no more, the system's libraries, and nothing else: no
+// network, source, code store or cache.
+fn sealed(exe: String, words: List[String]) -> List[String] {
+    let mut argv: List[
+        String,
+    ] = [
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/lib64",
+        "/lib64",
+        "--bind",
+        "sealed",
+        "/app",
+        "--chdir",
+        "/app",
+        clone(exe),
+    ]
+    append_args(mut argv, words)
+    take argv
+}
+
+fn sealed_runs(h: Host) waits {
+    let _ = result.unwrap(std.dir.create_dir_all(h.root, "\(h.work)/sealed/data"))
+    for exe in ["sum", "digits", "copy"] {
+        run(h, ["cp", "\(h.work)/\(exe).exe", "\(h.work)/sealed/\(exe)"])
+    }
+    let here = clone(string.trim(capture(h, ["realpath", clone(h.work)])))
+    ran(h, sealed("/usr/bin/test", ["!", "-e", here]), 0, "", "")
+    ran(h, sealed("./sum", []), 7, "", "")
+    ran(h, sealed("./digits", ["12"]), 43, "12: sum 253\n", "done\n")
+    ran(h, sealed("./digits", ["6"]), 46, "6: caught\n", "done\n")
+    copy_run(h, sealed("./copy", []), "sealed/data", "two cups")
+}
+
+// Two bindings of one program share its bodies, and each executable uses its own folder.
+fn shared_by_two_grants(h: Host, s: Station, first: String) waits {
+    let bodies = objects(h, "code/bodies")
+    let second = recipe_of(h, s, "copy", "code", ["Dir=second", "Tasks"])
+    assert(second != first)
+    assert(objects(h, "code/bodies") == bodies)
+    assembled(h, s, second, "code", "second.exe")
+    let _ = result.unwrap(std.dir.create_dir(h.root, "\(h.work)/second"))
+    copy_run(h, ["./second.exe"], "second", "three")
+    assert(text(h, "\(h.work)/data/out") == "two cups")
+}
+
+// An edit adds its objects beside the first program's, both run from one store, and the revert
+// adds nothing.
+fn edited_and_reverted(h: Host, s: Station, first: String) waits {
+    let before = objects(h, "code")
+    let exe = load(h, "\(h.work)/digits.exe")
+    let (start, end) = option.unwrap(string.split_once(DIGITS, "status: 40 +"))
+    package(h, s, "digits", "\(start)status: 60 +\(end)")
+    let edited = recipe_of(h, s, "digits", "code", streams())
+    assert(edited != first)
+    let both = objects(h, "code")
+    for row in before {
+        assert(list.contains(both, row))
+    }
+    assembled(h, s, edited, "code", "edited.exe")
+    digits_run(h, "edited.exe", 60)
+    assembled(h, s, first, "code", "kept.exe")
+    assert(load(h, "\(h.work)/kept.exe") == exe)
+
+    package(h, s, "digits", DIGITS)
+    assert(recipe_of(h, s, "digits", "code", streams()) == first)
+    assert(objects(h, "code") == both)
+    assembled(h, s, first, "code", "reverted.exe")
+    assert(load(h, "\(h.work)/reverted.exe") == exe)
+    digits_run(h, "reverted.exe", 40)
+}
+
+// The store holds everything the recipe needs. A refused assembly leaves it alone, writes no
+// executable and doesn't start the program, which would write data/out.
+fn refused(h: Host, argv: List[String], why: String) waits {
+    let store = objects(h, "code")
+    let got = step(h, h.work, argv)
+    if got.status != 2 || got.out != "" || got.err != "hirsel: \(why)\n" {
+        note(h, "expected \(why), exited \(got.status)\n\(got.out)\(got.err)")
+        fail("assembly refusal")
+    }
+    absent(h, "refused.exe")
+    absent(h, "data/out")
+    assert(objects(h, "code") == store)
+}
+
+fn refusals(h: Host, s: Station, root: String) waits {
+    run(h, ["rm", "\(h.work)/data/out"])
+    let plain = assembly(s.cli, root, "code", "refused.exe")
+    put(h, "\(h.work)/other.shell", b"another runtime")
+    let cases: List[
+        (List[String], String),
+    ] = [
+        (["--grant", "Clock"], "--recipe supplies source, target, limits and grants"),
+        (
+            ["--set", "build.root_limit=1048576"],
+            "--recipe supplies source, target, limits and grants",
+        ),
+        (
+            ["--target", "aarch64-unknown-linux-gnu"],
+            "--recipe supplies its target and takes no profile override",
+        ),
+        (["--release"], "--recipe supplies its target and takes no profile override"),
+        (
+            ["--runtime", "other.shell"],
+            "--runtime other.shell does not match the pinned native target shell",
+        ),
+    ]
+    for (words, why) in cases {
+        let mut argv = clone(plain)
+        append_args(mut argv, words)
+        refused(h, argv, why)
+    }
+    changed_shell(h, s, root)
+    changed_policy(h, s)
+    http_client_is_not_assembled_yet(h, s)
+    assembled(h, s, root, "code", "copy.exe")
+    copy_run(h, ["./copy.exe"], "data", "one more")
+}
+
+// A copied installation assembles, until one byte of its shell changes.
+fn changed_shell(h: Host, s: Station, root: String) waits {
+    let kit = option.unwrap(std.path.parent(s.cli))
+    let place = "\(h.work)/installed"
+    result.unwrap(std.dir.create_dir(h.root, place))
+    run(h, ["cp", "-RL", clone(s.cli), "\(place)/hirsel"])
+    run(h, ["cp", "-RL", "\(kit)/toolchain", "\(place)/toolchain"])
+    let shell = "\(place)/toolchain/tasks-shell"
+    run(h, ["chmod", "u+w", clone(shell)])
+    assembled(h, Station(cli: "installed/hirsel", work: clone(s.work)), root, "code", "copied.exe")
+    assert(load(h, "\(h.work)/copied.exe") == load(h, "\(h.work)/copy.exe"))
+    let mut raw = load(h, shell)
+    let middle = list.len(raw) / 2
+    raw[middle] = 255 - raw[middle]
+    put(h, shell, raw)
+    refused(h, assembly("installed/hirsel", root, "code", "refused.exe"), "untrusted Tasks shell")
+}
+
+fn exec_policy(h: Host, s: Station, status: u64) waits {
+    let policy = "exec_v1.Policy(profiles: [(\"sh\", Profile(image: \"/usr/bin/dash\", argv0: \"sh\", args: [[Lit(\"-c\"), Lit(\"exit \(status)\")]], env: [], dirs: [(\"work\", \"\(s.work)/data\")]))])\n"
+    put(h, "\(h.work)/exec.hdata", string.as_bytes(policy))
+}
+
+fn changed_policy(h: Host, s: Station) waits {
+    package(
+        h,
+        s,
+        "helper",
+        "pub fn main(_: Exec) -> Result[(), Exit] waits { Error(Exit(status: 9)) }\n",
+    )
+    exec_policy(h, s, 5)
+    let root = recipe_of(h, s, "helper", "code", ["Exec=exec.hdata sh"])
+    exec_policy(h, s, 6)
+    let argv = assembly(s.cli, root, "code", "refused.exe")
+    refused(h, argv, "recipe Exec policy digest mismatch")
+    run(h, ["rm", "\(h.work)/exec.hdata"])
+    refused(h, argv, "cannot read recipe Exec policy")
+    exec_policy(h, s, 5)
+    assert(step(h, h.work, assembly(s.cli, root, "code", "helper.exe")).status == 0)
+}
+
+// A limit of recipe version 20. Replace this with a run once such a program assembles.
+fn http_client_is_not_assembled_yet(h: Host, s: Station) waits {
+    package(
+        h,
+        s,
+        "client",
+        "pub fn main(_: Dir, _: Net, _: Clock, _: Tasks) -> Result[(), Exit] waits { Error(Exit(status: 41)) }\n",
+    )
+    let grants: List[String] = ["Dir=data", "Net=Connect 127.0.0.1/32 8099-8099", "Clock", "Tasks"]
+    let root = recipe_of(h, s, "client", "code", grants)
+    let got = step(h, h.work, assembly(s.cli, root, "code", "refused.exe"))
+    assert(got.status == 2 && got.out == "")
+    assert(string.contains(got.err, "structured startup policy needs a native binding"))
+    absent(h, "refused.exe")
+}
+
+fn assembled_programs(h: Host) waits {
+    let s = Station(
+        cli: clone(string.trim(capture(h, ["realpath", clone(h.cli)]))),
+        work: clone(string.trim(capture(h, ["realpath", clone(h.work)]))),
+    )
+    result.unwrap(std.dir.create_dir(h.root, "\(h.work)/data"))
+    package(h, s, "sum", SUM)
+    package(h, s, "digits", DIGITS)
+    package(h, s, "copy", COPY)
+    let sum = recipe_of(h, s, "sum", "code", [])
+    let digits = recipe_of(h, s, "digits", "code", streams())
+    let files = recipe_of(h, s, "copy", "code", ["Dir=data", "Tasks"])
+    assembled(h, s, sum, "code", "sum.exe")
+    assembled(h, s, digits, "code", "digits.exe")
+    assembled(h, s, files, "code", "copy.exe")
+
+    ran(h, ["./sum.exe"], 7, "", "")
+    digits_run(h, "digits.exe", 40)
+    uncaught_run(h, "digits.exe")
+    ran(h, ["./copy.exe"], 3, "", "")
+    absent(h, "data/out")
+    copy_run(h, ["./copy.exe"], "data", "two cups")
+    sealed_runs(h)
+    shared_by_two_grants(h, s, files)
+    edited_and_reverted(h, s, digits)
+    refusals(h, s, files)
+
+    for dir in ["sum", "digits", "copy", "code"] {
+        result.unwrap(std.dir.remove_all(h.root, "\(h.work)/\(dir)"))
+    }
+    ran(h, ["./sum.exe"], 7, "", "")
+    digits_run(h, "digits.exe", 40)
+    copy_run(h, ["./copy.exe"], "data", "tea for two")
+}
