@@ -74,7 +74,8 @@
     mov [rdx], al
 .endm
 
-# dir_open(dir, path, mode). Modes 8 and 9 are directory and metadata opens.
+# dir_open(dir, path, mode). Mode 8 opens a directory. Mode 9 reads like mode 0, but refuses a
+# final link and never waits for a FIFO's writer.
 .section .text.dir_open,"ax"
     push rbp
     mov rbp, rsp
@@ -92,7 +93,7 @@
     cmp r8, 8
     je .Ldirectory
     cmp r8, 9
-    je .Lmetadata
+    je .Lregular
     cmp r8, 7
     je .Ldevice_read
     test r9, r9
@@ -122,10 +123,11 @@
 .Lboth:
     or r11d, 0x42
     jmp .Lpath
+.Lregular:
+    or r11d, 0x20800                 # O_NOFOLLOW | O_NONBLOCK
+    jmp .Lpath
 .Ldirectory:
-    or r11d, 0x10000
-.Lmetadata:
-    or r11d, 0x220000                # O_PATH | O_NOFOLLOW
+    or r11d, 0x230000                # O_PATH | O_NOFOLLOW | O_DIRECTORY
 .Lpath:
     mov [rbp-24], r11
     beneath_path .Ldenied, .Llong
@@ -138,12 +140,12 @@
     js .Ldone
     cmp r8, 8
     je .Lchild
-    cmp r8, 9
-    je .Ldone
     # Bit 32 permits reading, bit 33 writing. Zero is a moved-out handle.
     mov rdx, 0x100000000
     test r8, r8
     jz .Lrights
+    cmp r8, 9
+    je .Lrights
     mov rdx, 0x200000000
     cmp r8, 2
     jne .Lnot_append

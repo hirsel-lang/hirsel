@@ -1323,7 +1323,7 @@
     cmp x9, #8
     b.eq .Ldirectory
     cmp x9, #9
-    b.eq .Lmetadata
+    b.eq .Lregular
     cmp x9, #7
     b.eq .Ldevice_read
     cbnz x10, .Ldenied
@@ -1352,9 +1352,12 @@
 .Lboth:
     add x11, x11, #0x42
     b .Lpath
+.Lregular:
+    orr x11, x11, #0x8000           // O_NOFOLLOW
+    orr x11, x11, #0x800            // O_NONBLOCK
+    b .Lpath
 .Ldirectory:
     orr x11, x11, #0x4000
-.Lmetadata:
     orr x11, x11, #0x200000
     orr x11, x11, #0x8000
 .Lpath:
@@ -1417,10 +1420,10 @@
     tbnz x0, #63, .Ldone
     cmp x9, #8
     b.eq .Lrights
-    cmp x9, #9
-    b.eq .Ldone
     mov x10, #0x100000000
     cbz x9, .Lrights
+    cmp x9, #9
+    b.eq .Lrights
     mov x10, #0x200000000
     cmp x9, #2
     b.ne .Lnot_append

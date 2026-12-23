@@ -1223,7 +1223,7 @@
     cmp x20, #8
     b.eq .Ldo_dir
     cmp x20, #9
-    b.eq .Ldo_meta
+    b.eq .Ldo_regular
     cmp x20, #7
     b.eq .Ldo_device_read
     cbnz x21, .Ldo_denied
@@ -1254,9 +1254,8 @@
 .Ldo_dir:
     movz w22, #0x6110, lsl #16      // O_SEARCH | O_CLOEXEC | O_NOFOLLOW_ANY
     b .Ldo_path
-.Ldo_meta:
-    movz w22, #0x8000               // O_EVTONLY
-    movk w22, #0x0120, lsl #16      // | O_SYMLINK | O_CLOEXEC
+.Ldo_regular:
+    add w22, w22, #4                // O_NONBLOCK
 .Ldo_path:
     ldp x4, x5, [x1]
     cmp x5, #4096
@@ -1298,10 +1297,10 @@
     mov w0, w0
     cmp x20, #8
     b.eq .Ldo_rights
-    cmp x20, #9
-    b.eq .Ldo_done
     mov x21, #0x100000000
     cbz x20, .Ldo_rights
+    cmp x20, #9
+    b.eq .Ldo_rights
     mov x21, #0x200000000
     cmp x20, #2
     b.ne .Lnot_append
