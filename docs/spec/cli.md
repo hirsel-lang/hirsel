@@ -1610,6 +1610,10 @@ Their counts cover every round: `dependency_visits` counts the declarations the 
 proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
 
+`reach_walk`, within `finish`, is the time spent finding what the entry reaches, which decides
+the closures and function values a program links. Its `count` is the bodies visited. A program
+without closures, function values or services that depend on use has no such row.
+
 Reading what an earlier compile saved has rows of its own, within the phase or check stage that
 did the reading. `bytes` is what was read, after decryption, and one row adds up every read of
 its kind there:
