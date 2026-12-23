@@ -1,0 +1,625 @@
+// A returned tuple can hold views beside values the caller owns, and the words of both are
+// alike. This pass runs once the bodies are resolved. It writes each view slot of such a result
+// as `ViewParamOf` in its type and gives that type to every expression, pattern and local the
+// value reaches, so each part is released, moved and copied by what the signature says of it.
+// Where values meet, a slot stays a view only if each of them lends it.
+// Native lowering reads the marks. A recipe states what its functions lend in another way, so a
+// program written as one is left unmarked, or cleared first.
+
+/// One marked row of a table of a checked program and the type the checker resolved for it.
+pub type LentMark {
+    table: LentTable,
+    row: u32,
+    ty: u32
+}
+
+type LentTable: key = Expressions | Locals | Patterns | Results
+
+type LentRows {
+    // The first row this pass added.
+    first: u64,
+    // Each type with a view slot, to the type the checker resolved.
+    plain: Map[u32, u32],
+    // Whether some type marks slots of the type at each index. Only such a type can take a mark.
+    bare: List[bool],
+    changed: bool
+}
+
+pub fn mark_lent(m: source.syntax.Module, mut c: Checked) {
+    let mut w = LentRows(
+        first: list.len(c.tys),
+        plain: map.new(),
+        bare: ir.empty_list(),
+        changed: false,
+    )
+    for f in 0u64 .. list.len(m.functions) {
+        let Some(t) = lent_result(m, mut c, mut w, f) else {
+            continue
+        }
+        c.signatures[f].result = t
+        w.changed = true
+    }
+    if !w.changed {
+        return
+    }
+    let count: u32 = ir.narrow(list.len(c.types))
+    let mut near: List[source.syntax.ExprId] = ir.empty_list()
+    for i in 0u32 .. count {
+        let e = source.syntax.ExprId(index: i)
+        if reached(m, c, w, e) {
+            ir.push(mut near, e)
+        }
+    }
+    while w.changed {
+        w.changed = false
+        for e in near {
+            carry_type(m, mut c, mut w, e)
+        }
+    }
+    for f in 0u64 .. list.len(m.functions) {
+        let t = c.signatures[f].result
+        if !can_mark(w, t) {
+            continue
+        }
+        let Some(written) = m.functions[f].result else {
+            continue
+        }
+        if !mentions_view(m, written) {
+            continue
+        }
+        let body = m.functions[f].body
+        give_type(m, mut c, mut w, body, t)
+        for x in returned_values(m, body) {
+            give_type(m, mut c, mut w, x, t)
+        }
+    }
+    for e in near {
+        hand_down(m, mut c, mut w, e)
+    }
+    let mut marks: List[LentMark] = ir.empty_list()
+    note_marks(w, Expressions, c.types, mut marks)
+    note_marks(w, Locals, c.local_ty, mut marks)
+    note_marks(w, Patterns, c.pat_ty, mut marks)
+    let mut results: List[u32] = ir.empty_list()
+    for s in c.signatures {
+        ir.push(mut results, s.result)
+    }
+    note_marks(w, Results, results, mut marks)
+    c.lent = take marks
+}
+
+// Whether `e`, or a value it is made of or takes apart, has a type that a mark can change.
+fn reached(m: source.syntax.Module, c: Checked, w: LentRows, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if can_mark(w, c.types[at]) {
+        return true
+    }
+    let r = match source.syntax.expr(m, e) {
+        Match(subject: x, ..) => return can_mark(w, c.types[int.widen(x.index)]),
+        Block(stmts: r, ..) => {
+            for i in low(r) .. high(r) {
+                if let Let(value: v, ..) = m.stmts[i] && can_mark(w, c.types[int.widen(v.index)]) {
+                    return true
+                }
+            }
+            return false
+        }
+        Tuple(items: r, ..) => r,
+        Call(args: r, ..) if c.kind[at] == VARIANT || c.kind[at] == UNWRAP_OR => r,
+        _ => return false,
+    }
+    for i in low(r) .. high(r) {
+        if can_mark(w, c.types[int.widen(m.args[i].value.index)]) {
+            return true
+        }
+    }
+    false
+}
+
+fn note_marks(w: LentRows, table: LentTable, tys: List[u32], mut marks: List[LentMark]) {
+    for i in 0u64 .. list.len(tys) {
+        if let Some(t) = marked(w, tys[i]) {
+            ir.push(mut marks, LentMark(table: table, row: ir.narrow(i), ty: t))
+        }
+    }
+}
+
+/// Give every marked row its resolved type back.
+pub fn clear_lent(mut c: Checked) {
+    for mark in replace(mut c.lent, ir.empty_list()) {
+        let at: u64 = int.widen(mark.row)
+        match mark.table {
+            Expressions => {
+                c.types[at] = mark.ty
+            }
+            Locals => {
+                c.local_ty[at] = mark.ty
+            }
+            Patterns => {
+                c.pat_ty[at] = mark.ty
+            }
+            Results => {
+                c.signatures[at].result = mark.ty
+            }
+        }
+    }
+}
+
+/// The result type of function `f` as the checker resolved it.
+pub fn plain_result(c: Checked, f: u32) -> u32 {
+    for mark in c.lent {
+        if mark.table == Results && mark.row == f {
+            return mark.ty
+        }
+    }
+    c.signatures[int.widen(f)].result
+}
+
+/// Whether `f` is called through a callable value, whose type does not say what is lent.
+pub fn called_by_value(c: Checked, f: u64) -> bool {
+    for (id, _) in c.called {
+        if int.widen(id) == f {
+            return true
+        }
+    }
+    false
+}
+
+/// The type `e` has as its source makes it, when `e` reads a local, a field, a payload or a call.
+/// The type of `e` itself is the one its use asks for.
+pub fn made_type(m: source.syntax.Module, c: Checked, e: source.syntax.ExprId) -> Option[u32] {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Name(..) if c.kind[at] == LOCAL => Some(c.local_ty[int.widen(c.target[at])]),
+        Field(base: b, ..) if c.kind[at] == FIELD => {
+            let parts = types.items(c.tys, c.types[int.widen(b.index)])
+            let i: u64 = int.widen(c.target[at])
+            if i < list.len(parts) {
+                Some(parts[i])
+            } else {
+                None
+            }
+        }
+        Call(args: r, ..) => {
+            if c.kind[at] == FUNCTION {
+                return Some(c.signatures[int.widen(c.target[at])].result)
+            }
+            if c.kind[at] != UNWRAP && c.kind[at] != UNWRAP_VIEW {
+                return None
+            }
+            ok_type(c, m.args[low(r)].value)
+        }
+        Try(value: x, ..) | TryMap(value: x, ..) => ok_type(c, x),
+        _ => None,
+    }
+}
+
+fn ok_type(c: Checked, x: source.syntax.ExprId) -> Option[u32] {
+    let (ok, _) = types.result_parts(c.tys, c.types[int.widen(x.index)])?
+    Some(ok)
+}
+
+// The result of function `f` with its view slots marked, when it is a tuple, or a `Result`
+// around one, that has something for the caller to release or a payload to lend.
+fn lent_result(m: source.syntax.Module, mut c: Checked, mut w: LentRows, f: u64) -> Option[u32] {
+    let t = c.signatures[f].result
+    let held = match types.result_parts(c.tys, t) {
+        Some((ok, _)) => ok,
+        None => t,
+    }
+    if list.is_empty(types.items(c.tys, held)) {
+        return None
+    }
+    let written = m.functions[f].result?
+    let bare = match source.syntax.type_expr_of(m, written) {
+        TupleType(..) => true,
+        Named(name: n, args: a) => {
+            if a.len != 2 || !spelled(m, n, "Result") {
+                return None
+            }
+            let TupleType(..) = source.syntax.type_expr_of(m, m.type_args[low(a)]) else {
+                return None
+            }
+            false
+        }
+        _ => return None,
+    }
+    if !mentions_view(m, written) || called_by_value(c, f) {
+        return None
+    }
+    let lent = lent_type(m, mut c, mut w, written, t)
+    if lent == t {
+        return None
+    }
+    if bare && !types.owns(m, c.tys, c.field_ty, lent, 0) && !types.lends_slot(c.tys, t) {
+        return None
+    }
+    Some(lent)
+}
+
+fn lent_type(
+    m: source.syntax.Module,
+    mut c: Checked,
+    mut w: LentRows,
+    written: source.syntax.TypeId,
+    t: u32,
+) -> u32 {
+    if direct_view(m, written) {
+        return lent_row(mut c, w, types.ViewParamOf(t))
+    }
+    match source.syntax.type_expr_of(m, written) {
+        TupleType(items: r, ..) => {
+            let mut parts = types.items(c.tys, t)
+            if list.len(parts) != int.widen(r.len) {
+                return t
+            }
+            for i in 0u64 .. list.len(parts) {
+                parts[i] = lent_type(m, mut c, mut w, m.type_args[low(r) + i], parts[i])
+            }
+            lent_tuple(mut c, mut w, parts, t)
+        }
+        Named(name: n, args: a) if a.len == 2 && spelled(m, n, "Result") => {
+            let Some((ok, err)) = types.result_parts(c.tys, t) else {
+                return t
+            }
+            let yes = lent_type(m, mut c, mut w, m.type_args[low(a)], ok)
+            let no = lent_type(m, mut c, mut w, m.type_args[low(a) + 1], err)
+            lent_either(mut c, mut w, yes, no, t)
+        }
+        _ => t,
+    }
+}
+
+// The type of tuple `t` with its parts typed `parts`.
+fn lent_tuple(mut c: Checked, mut w: LentRows, parts: List[u32], t: u32) -> u32 {
+    if parts == types.items(c.tys, t) {
+        return t
+    }
+    let mut out = types.NO_TYPE
+    let mut i = list.len(parts)
+    while i > 0 {
+        i -= 1
+        out = lent_row(mut c, w, types.TupleOf(head: parts[i], rest: out))
+    }
+    note_type(mut w, out, t)
+    out
+}
+
+// The type of `Result` `t` with its payloads typed `yes` and `no`.
+fn lent_either(mut c: Checked, mut w: LentRows, yes: u32, no: u32, t: u32) -> u32 {
+    if types.result_parts(c.tys, t) == Some((yes, no)) {
+        return t
+    }
+    let out = lent_row(mut c, w, types.ResultOf(ok: yes, err: no))
+    note_type(mut w, out, t)
+    out
+}
+
+fn lent_row(mut c: Checked, w: LentRows, row: types.TypeRow) -> u32 {
+    for i in w.first .. list.len(c.tys) {
+        if c.tys[i] == row {
+            return ir.narrow(i)
+        }
+    }
+    ir.push(mut c.tys, row)
+    ir.narrow(list.len(c.tys) - 1)
+}
+
+fn note_type(mut w: LentRows, out: u32, t: u32) {
+    ir.map_insert(mut w.plain, out, t)
+    while list.len(w.bare) <= int.widen(t) {
+        ir.push(mut w.bare, false)
+    }
+    w.bare[int.widen(t)] = true
+}
+
+// The type the checker resolved for `t`, when `t` marks slots of it.
+fn marked(w: LentRows, t: u32) -> Option[u32] {
+    if int.widen(t) < w.first {
+        return None
+    }
+    ir.map_get(w.plain, t)
+}
+
+// Whether `t` marks slots, or some type marks slots of `t`.
+fn can_mark(w: LentRows, t: u32) -> bool {
+    let at: u64 = int.widen(t)
+    at >= w.first || at < list.len(w.bare) && w.bare[at]
+}
+
+fn plain_type(w: LentRows, t: u32) -> u32 {
+    option.unwrap_or(marked(w, t), t)
+}
+
+// The type of a value that is either an `a` or a `b`, which mark one plain type.
+fn met_type(mut c: Checked, mut w: LentRows, a: u32, b: u32) -> u32 {
+    let t = plain_type(w, a)
+    if a == b {
+        return a
+    }
+    if types.shown_type(c.tys, a) == b {
+        return b
+    }
+    if types.shown_type(c.tys, b) == a {
+        return a
+    }
+    if a == t || b == t {
+        return t
+    }
+    if let (
+        Some((ok, err)),
+        Some((yes, no)),
+    ) = (types.result_parts(c.tys, a), types.result_parts(c.tys, b)) {
+        let ok = met_type(mut c, mut w, ok, yes)
+        let err = met_type(mut c, mut w, err, no)
+        return lent_either(mut c, mut w, ok, err, t)
+    }
+    let mut parts = types.items(c.tys, a)
+    let other = types.items(c.tys, b)
+    for i in 0u64 .. list.len(parts) {
+        parts[i] = met_type(mut c, mut w, parts[i], other[i])
+    }
+    lent_tuple(mut c, mut w, parts, t)
+}
+
+// The values each `return` of `body` gives. A closure returns from itself.
+fn returned_values(
+    m: source.syntax.Module,
+    body: source.syntax.ExprId,
+) -> List[source.syntax.ExprId] {
+    let mut out: List[source.syntax.ExprId] = ir.empty_list()
+    let mut inner: Map[u32, bool] = map.new()
+    let exprs = body_expressions(m, body)
+    for e in exprs {
+        if let Closure(body: b, ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+            for x in body_expressions(m, b) {
+                ir.map_insert(mut inner, x, true)
+            }
+        }
+    }
+    for e in exprs {
+        if ir.map_get(inner, e) != None {
+            continue
+        }
+        if let Return(value: Some(x), ..) = source.syntax.expr(m, source.syntax.ExprId(index: e)) {
+            ir.push(mut out, x)
+        }
+    }
+    out
+}
+
+// The values `e` can end with, when it makes none itself.
+fn value_ends(m: source.syntax.Module, e: source.syntax.ExprId) -> List[source.syntax.ExprId] {
+    match source.syntax.expr(m, e) {
+        Block(..) | Loop(..) => block_ends(m, e),
+        If(yes: y, no: Some(n), ..) => [y, n],
+        Match(arms: r, ..) => {
+            let mut out: List[source.syntax.ExprId] = ir.empty_list()
+            for i in low(r) .. high(r) {
+                ir.push(mut out, m.arms[i].body)
+            }
+            out
+        }
+        Ascribe(value: x, ..)
+            | Moved(operand: x, ..)
+            | Bound(body: x, ..)
+            | StepBound(body: x, ..)
+            | Entered(body: x, ..)
+            | RegionBlock(body: x, ..) => [x],
+        _ => ir.empty_list(),
+    }
+}
+
+// Give `e` the type `t`, which marks other slots of the type `e` has, and pass its parts on.
+fn give_type(
+    m: source.syntax.Module,
+    mut c: Checked,
+    mut w: LentRows,
+    e: source.syntax.ExprId,
+    t: u32,
+) {
+    let at: u64 = int.widen(e.index)
+    let old = c.types[at]
+    if old == t || plain_type(w, old) != plain_type(w, t) {
+        return
+    }
+    c.types[at] = t
+    hand_down(m, mut c, mut w, e)
+}
+
+// Give the values `e` is made of the types that the type of `e` asks of them.
+fn hand_down(m: source.syntax.Module, mut c: Checked, mut w: LentRows, e: source.syntax.ExprId) {
+    let at: u64 = int.widen(e.index)
+    let t = c.types[at]
+    if can_mark(w, t) {
+        for x in value_ends(m, e) {
+            give_type(m, mut c, mut w, x, t)
+        }
+    }
+    match source.syntax.expr(m, e) {
+        Tuple(items: r, ..) => {
+            let parts = types.items(c.tys, t)
+            if list.len(parts) != int.widen(r.len) {
+                return
+            }
+            for i in low(r) .. high(r) {
+                give_type(m, mut c, mut w, m.args[i].value, parts[i - low(r)])
+            }
+        }
+        Call(args: r, ..) if c.kind[at] == VARIANT && r.len == 1 => {
+            let Some((ok, err)) = types.result_parts(c.tys, t) else {
+                return
+            }
+            give_type(
+                m,
+                mut c,
+                mut w,
+                m.args[low(r)].value,
+                if c.target[at] == 0 {
+                    ok
+                } else {
+                    err
+                },
+            )
+        }
+        Call(args: r, ..) if c.kind[at] == UNWRAP_OR => {
+            let x = m.args[low(r)].value
+            let first = c.types[int.widen(x.index)]
+            if let Some((_, err)) = types.result_parts(c.tys, first) {
+                let asked = lent_either(mut c, mut w, t, err, plain_type(w, first))
+                give_type(m, mut c, mut w, x, asked)
+            }
+            give_type(m, mut c, mut w, m.args[low(r) + 1].value, t)
+        }
+        _ => {}
+    }
+}
+
+// Whether every value `e` can end with comes from a call that gives back views and nothing to
+// release. Such a value fits any marking, as its copy does.
+fn all_lent(m: source.syntax.Module, c: Checked, w: LentRows, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == FUNCTION {
+        let f: u64 = int.widen(c.target[at])
+        let Some(written) = m.functions[f].result else {
+            return false
+        }
+        return marked(w, c.signatures[f].result) == None
+            && mentions_view(m, written)
+            && !called_by_value(c, f)
+    }
+    let ends = value_ends(m, e)
+    for x in ends {
+        if c.types[int.widen(x.index)] != types.NEVER && !all_lent(m, c, w, x) {
+            return false
+        }
+    }
+    !list.is_empty(ends)
+}
+
+// The type of a value that `e` picks from others. One of unmarked type owns all its parts.
+fn joined_type(
+    m: source.syntax.Module,
+    mut c: Checked,
+    mut w: LentRows,
+    e: source.syntax.ExprId,
+) -> Option[u32] {
+    let at: u64 = int.widen(e.index)
+    let mut ends = value_ends(m, e)
+    let mut out: Option[u32] = None
+    if let Call(args: r, ..) = source.syntax.expr(m, e) && c.kind[at] == UNWRAP_OR {
+        let ok = ok_type(c, m.args[low(r)].value)?
+        if marked(w, ok) == None {
+            return None
+        }
+        out = Some(ok)
+        ir.push(mut ends, m.args[low(r) + 1].value)
+    }
+    for x in ends {
+        let t = c.types[int.widen(x.index)]
+        if t == types.NEVER || all_lent(m, c, w, x) {
+            continue
+        }
+        if marked(w, t) == None {
+            return None
+        }
+        out = Some(
+            match out {
+                Some(o) => met_type(mut c, mut w, o, t),
+                None => t
+            },
+        )
+    }
+    out
+}
+
+fn carry_type(m: source.syntax.Module, mut c: Checked, mut w: LentRows, e: source.syntax.ExprId) {
+    let at: u64 = int.widen(e.index)
+    if can_mark(w, c.types[at]) {
+        let made = match made_type(m, c, e) {
+            Some(t) => Some(t),
+            None => joined_type(m, mut c, mut w, e),
+        }
+        if let Some(t) = made && takes_mark(w, c.types[at], t) {
+            c.types[at] = t
+            w.changed = true
+        }
+    }
+    match source.syntax.expr(m, e) {
+        Match(subject: x, arms: r, ..) => {
+            let t = c.types[int.widen(x.index)]
+            if marked(w, t) == None {
+                return
+            }
+            for i in low(r) .. high(r) {
+                give_pattern(m, mut c, mut w, m.arms[i].pattern, t)
+            }
+        }
+        Block(stmts: r, ..) => for i in low(r) .. high(r) {
+            if let Let(value: v, ..) = m.stmts[i] && c.binds[i] != NONE {
+                give_local(mut c, mut w, c.binds[i], c.types[int.widen(v.index)])
+            }
+        },
+        _ => {}
+    }
+}
+
+// Whether `t` marks the unmarked type `old`.
+fn takes_mark(w: LentRows, old: u32, t: u32) -> bool {
+    marked(w, t) == Some(old)
+}
+
+fn give_local(mut c: Checked, mut w: LentRows, local: u32, t: u32) {
+    let at: u64 = int.widen(local)
+    if !takes_mark(w, c.local_ty[at], t) {
+        return
+    }
+    c.local_ty[at] = t
+    w.changed = true
+}
+
+fn give_pattern(
+    m: source.syntax.Module,
+    mut c: Checked,
+    mut w: LentRows,
+    p: source.syntax.PatId,
+    t: u32,
+) {
+    let at: u64 = int.widen(p.index)
+    if !takes_mark(w, c.pat_ty[at], t) {
+        return
+    }
+    c.pat_ty[at] = t
+    w.changed = true
+    match source.syntax.pattern_of(m, p) {
+        Bind(
+            ..,
+        ) if c.pat_kind[at] != patterns.P_TAG => give_local(mut c, mut w, c.pat_target[at], t),
+        Alt(items: r) => for i in low(r) .. high(r) {
+            give_pattern(m, mut c, mut w, m.pat_fields[i].pattern, t)
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) => {
+            let parts: List[u32] = if let Some((ok, err)) = types.result_parts(c.tys, t) {
+                [
+                    if c.pat_target[at] == 0 {
+                        ok
+                    } else {
+                        err
+                    },
+                ]
+            } else {
+                types.items(c.tys, t)
+            }
+            for i in low(r) .. high(r) {
+                give_pattern(
+                    m,
+                    mut c,
+                    mut w,
+                    m.pat_fields[i].pattern,
+                    parts[int.widen(c.pat_field[i])],
+                )
+            }
+        }
+        _ => {}
+    }
+}
