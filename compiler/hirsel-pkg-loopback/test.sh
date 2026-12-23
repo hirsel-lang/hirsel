@@ -74,7 +74,7 @@ MANIFEST
         case "$fault" in
             bad-log) why='registry Merkle root mismatch' ;;
             bad-leaf) why='does not match computed' ;;
-            redirect) why='refusing registry redirect' ;;
+            redirect) why='refusing redirect' ;;
             oversize) why='response too large' ;;
         esac
         touch "$tmp/$scope/$fault"
