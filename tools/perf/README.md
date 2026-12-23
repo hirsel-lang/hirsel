@@ -140,26 +140,41 @@ each as worse. When one does not, the report opens with `UNPROVEN` and its other
 ## The automatic comparisons
 
 The controller's tick runs these comparisons by itself, a step at a time, from its `change` job.
-`hirsel-perf change --next` takes the next steps by hand. The newest commit on main is compared
-with the last qualified one, and the report lists every commit that lies between.
+`hirsel-perf change --next` takes the next steps by hand. Only revisions listed in the data root's
+`qualified` file are ever compared, one to a line and in any order:
+
+```
+# COMMIT timed, or COMMIT counted WHY
+3feb8927775e202f71705945c2caf29f9d77a858 timed
+4ff7624ddba2752a93030695fd4d831fa29a6a17 counted its first build after an edit can fail
+```
+
+Whoever clears a revision's kit adds its line. One that is `counted` gives work counts, instructions,
+sizes and memory. It is never timed and never becomes the parent of what follows. Without the file,
+or with nothing on main to compare the newest line with, the job says so and runs nothing.
+
+The newest listed commit is compared with the last qualified one, and the report lists every
+commit that lies between. The first parent is the newest `timed` one before it. A parent that is
+taken off the list is replaced the same way.
 
 1. The windows that need no quiet host run on the build host. When both compilers wrote the same
    programs and no figure moved, the comparison ends there as `alike`.
 2. The timed windows follow on the timing host, one program at a time under the box lease. None
    starts that could run into the nightly flight. A window that leaves a figure noisy runs up to
    three times.
-3. When a figure is worse, the range is halved with the windows that showed it until one commit is
-   left. That commit is recorded as the `regression`.
+3. When a figure is worse, the listed commits of the range are halved with the windows that showed it
+   until none is left between. The `regression` came after the one commit named and by the other.
 
 | Ending | Meaning | The next parent |
 | --- | --- | --- |
 | alike | both compilers write the same programs for the same work | the change |
 | qualified | every figure was measured and none is worse | the change |
-| regression | the named commit made the named figures worse | the change |
-| unresolved | figures stayed noisy or missing, or the change does not build the programs | the same parent |
+| regression | the named figures got worse between two listed commits | the change, if its times count |
+| unresolved | figures stayed noisy or missing, times prove nothing, or the change does not build the programs | the same parent |
 | rebased | only the change gives a figure, or it builds its own programs and not the parent's | the change |
 
-An unresolved comparison is taken up again when the next commit lands. The board's "Compiler
+No comparison is made twice. The next one starts when a newer commit is listed, or when the line of
+the last one changes. The board's "Compiler
 changes" section shows the comparison under way and how the last ones ended, and
 `changes/state.json` holds the same.
 

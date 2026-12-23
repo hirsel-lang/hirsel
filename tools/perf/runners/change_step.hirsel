@@ -1,5 +1,5 @@
-// Which comparison comes next. The newest commit on main is compared with the last qualified
-// one, however many lie between, and that range is split only when something in it got worse.
+// Which comparison comes next. The newest listed commit is compared with the last qualified one,
+// however many lie between, and that range is split only when something in it got worse.
 // A commit qualifies when nothing measured of it is worse and nothing is unknown.
 
 /// How a comparison ended. Alike: the compiler writes the same programs for the same work.
@@ -27,8 +27,10 @@ pub type Split: key {
 pub type State: key {
     /// The last qualified commit.
     base: String,
-    target: Option[String],
+    target: Option[Listed],
     split: Option[Split],
+    /// What was last compared to its end, which is not compared again.
+    seen: Option[Listed],
     past: List[Past]
 }
 
@@ -74,7 +76,16 @@ pub fn pair(s: State, middle: Option[String]) -> Option[Pair] {
         return Some(Pair(parent: clone(s.base), change: clone(m)))
     }
     let t = s.target?
-    Some(Pair(parent: clone(s.base), change: clone(t)))
+    Some(Pair(parent: clone(s.base), change: clone(t.commit)))
+}
+
+/// The parent of what follows a comparison that moves it: its target, unless the target's times
+/// prove nothing.
+fn moved_on(s: State) -> String {
+    match s.target {
+        Some(t) if t.counted == None => clone(t.commit),
+        _ => clone(s.base),
+    }
 }
 
 fn ended(s: State, base: String, change: String, ending: Ending, now: u64, note: String) -> State {
@@ -93,7 +104,7 @@ fn ended(s: State, base: String, change: String, ending: Ending, now: u64, note:
             note: clone(note),
         ),
     )
-    State(base: clone(base), target: None, split: None, past: take past)
+    State(base: clone(base), target: None, split: None, seen: clone(s.target), past: take past)
 }
 
 /// The state after the kit of a comparison's change could not be built.
@@ -103,7 +114,7 @@ pub fn unbuilt(s: State, change: String, why: String, now: u64) -> State {
             x,
         ) => ended(
             s,
-            option.unwrap_or(clone(s.target), clone(x.high)),
+            moved_on(s),
             x.high,
             Regression,
             now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high); \(change) has no kit: \(why)",
@@ -217,11 +228,11 @@ fn sources(rows: List[Row], ran: List[Ran]) -> List[String] {
     out
 }
 
-/// What to do next. `main` is the newest commit on main and `quiet` whether a timed window may
+/// What to do next. `newest` is the newest listed commit and `quiet` whether a timed window may
 /// start now.
 pub fn next(
     s: State,
-    main: String,
+    newest: Listed,
     middle: Option[String],
     found: Found,
     quiet: bool,
@@ -231,22 +242,20 @@ pub fn next(
         if let Some(x) = s.split {
             return Become(ended(
                 s,
-                option.unwrap_or(clone(s.target), clone(x.high)),
+                moved_on(s),
                 x.high,
                 Regression,
-                now, "\(named(x.rows)) got worse with \(x.high)",
+                now, "\(named(x.rows)) got worse after \(x.low) and by \(x.high)",
             ))
         }
-        if main == s.base {
-            return Idle("main is the last qualified commit \(main)")
+        if newest.commit == s.base {
+            return Idle("the newest listed commit \(newest.commit) is the last qualified one")
         }
-        if let Some(last) = list.last(s.past) {
-            if last.ending == Unresolved && last.change == main {
-                return Idle("\(main) stays unresolved until the next commit lands")
-            }
+        if s.seen == Some(clone(newest)) {
+            return Idle("\(newest.commit) has been compared; the next one waits to be listed")
         }
         let mut out = clone(s)
-        out.target = Some(clone(main))
+        out.target = Some(clone(newest))
         return Become(take out)
     }
     if let Some(x) = s.split {
@@ -270,7 +279,7 @@ pub fn next(
             },
             None => return Become(ended(
                 s,
-                option.unwrap_or(clone(s.target), clone(x.high)),
+                moved_on(s),
                 x.high,
                 Regression,
                 now, "\(named(x.rows)) got worse after \(x.low), and noise hides with which commit",
@@ -279,7 +288,14 @@ pub fn next(
         out.split = Some(take half)
         return Become(take out)
     }
+    let counted = match s.target {
+        Some(t) => clone(t.counted),
+        None => None,
+    }
     for timed in [false, true] {
+        if timed && counted != None {
+            break
+        }
         for r in found.ran {
             if r.timed != timed || r.times > 0u64 && !(r.open && r.times < WINDOW_TRIES) {
                 continue
@@ -289,7 +305,10 @@ pub fn next(
             }
             return Run(p, clone(r.window))
         }
-        if timed || !list.is_empty(found.unproven) || !list.is_empty(worse(found.rows)) {
+        if timed
+            || counted != None
+            || !list.is_empty(found.unproven)
+            || !list.is_empty(worse(found.rows)) {
             continue
         }
         if found.alike && unmoved(found.rows) {
@@ -336,6 +355,15 @@ pub fn next(
             "a control did not come out as it must",
         ))
     }
+    if let (Some(why), false) = (counted, standing(found.rows) == Regressed) {
+        return Become(ended(
+            s,
+            s.base,
+            p.change,
+            Unresolved,
+            now, "nothing counted is worse, and its times prove nothing: \(why)",
+        ))
+    }
     match standing(found.rows) {
         Clean => Become(ended(s, p.change, p.change, Qualified, now, "no figure is worse")),
         Regressed => {
@@ -355,7 +383,7 @@ pub fn next(
             p.change,
             Unresolved,
             now,
-            "noisy or missing figures; the next commit on main is compared with the same parent",
+            "noisy or missing figures; the next listed commit is compared with the same parent",
         )),
     }
 }
@@ -383,13 +411,35 @@ fn ending_of(s: String) -> Option[Ending] {
     }
 }
 
+fn write_listed(mut b: std.json.Builder, k: String, x: Option[Listed]) {
+    if let Some(x) = x {
+        std.json.builder_key(mut b, k)
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "commit", x.commit)
+        std.json.builder_field_opt_str(mut b, "counted", x.counted)
+        std.json.end_object(mut b)
+    }
+}
+
+fn read_listed(j: std.json.Json, k: String) -> Result[Option[Listed], String] {
+    let Some(x) = std.json.field(j, k) else {
+        return Ok(None)
+    }
+    Ok(Some(Listed(
+        commit: said(x, "commit")?,
+        counted: match std.json.opt_text_field(x, "counted") {
+            Ok(Some(why)) => Some(string.from(why)),
+            _ => None,
+        },
+    )))
+}
+
 pub fn state_text(s: State) -> String {
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "base", s.base)
-    if let Some(t) = s.target {
-        std.json.builder_field_str(mut b, "target", t)
-    }
+    write_listed(mut b, "target", s.target)
+    write_listed(mut b, "seen", s.seen)
     if let Some(x) = s.split {
         std.json.builder_key(mut b, "split")
         std.json.begin_object(mut b)
@@ -459,10 +509,8 @@ pub fn state_of(raw: String) -> Result[State, String] {
         }
         let mut out = State(
             base: said(j, "base")?,
-            target: match std.json.opt_text_field(j, "target") {
-                Ok(Some(t)) => Some(string.from(t)),
-                _ => None,
-            },
+            target: read_listed(j, "target")?,
+            seen: read_listed(j, "seen")?,
             split: match std.json.field(j, "split") {
                 Some(x) => Some(split_of(x)?),
                 None => None,
