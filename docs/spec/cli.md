@@ -2127,6 +2127,11 @@ executable comes whole from the cache or the builder, `checked_definitions`, `re
 and Git commit records its lock selects, so `--package-store` and published
 dependencies work as they do locally.
 
+The worker reads a toolchain package from its own toolchain. A request can pin such a package by
+its content root and size instead of holding its bytes. When a request has any pin, the worker
+refuses it before it compiles anything if a toolchain package that the build reads has no pin,
+has another root or size in the worker's toolchain, or is missing or damaged there.
+
 It also carries the directories the selected tests read, when both of these hold:
 
 - the manifest declares each one as `ReadOnlyDir("PATH")`, for the tests or in the
@@ -2153,7 +2158,7 @@ The command is refused before anything is sent when:
 - `PATH` is absolute, or has a `.`, `..`, `.git` or `@store` component;
 - `PATH` or anything beneath it is a symbolic link, a special file, an empty directory
   or the root of another Git checkout;
-- the request would exceed 32 MiB, 8192 files or 256 directories. It is never truncated.
+- the request would exceed 32 MiB with each pinned package counted whole, 8192 files or 256 directories. It is never truncated.
 
 The following describes the builder service protocol for clients with
 a configured Depot. Configure one trusted builder key and supply its bearer

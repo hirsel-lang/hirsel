@@ -50,6 +50,17 @@ const CELL: String =
     #|}
     #|
 
+const TEXT_MANIFEST: String =
+    #|pkg_v1.Package(name: "local/text", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("main.hirsel", "main")], dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("unicode_text", Toolchain(package: "unicode_text", major: 1, authority: []))], tests: Some(Tests(sources: [], grants: [Tasks], runs: [])))
+    #|
+
+const TEXT: String =
+    #|@test
+    #|fn measures(_: Tasks) {
+    #|    assert(unicode_text.unicode.cells("日本", Narrow, 8) == 4)
+    #|}
+    #|
+
 /// Each test's name, verdict, status, stderr and failure detail from a `--json` reply.
 fn answers(out: Bytes) -> List[String] {
     let Ok(text) = string.from_utf8(clone(out)) else {
@@ -84,51 +95,49 @@ fn answers(out: Bytes) -> List[String] {
     rows
 }
 
-// What a remote caller and a local one read of the same package, and the status of both.
-fn both(
-    manifest: String,
-    source: String,
-    grant: String,
-    work: Dir,
-    clock: Clock,
-    tasks: Tasks,
-    e: Exec,
-) -> (List[String], List[String], u8) waits {
+// The request of a caller that sends `files`.
+fn request(files: List[(String, Bytes)], grant: String) -> Bytes {
     let sent = evaluator.remote_test_client_plan.Snapshot(
         member: ".",
         options: ["--all", "--json", "--grant", clone(grant), "--grant", "Tasks"],
-        files: [
-            ("hirsel.hdata", clone(string.as_bytes(manifest))),
-            ("main.hirsel", clone(string.as_bytes(source))),
-        ],
+        files: clone(files),
     )
-    let raw = match evaluator.remote_test_client_plan.upload(
-        sent,
-        b"0123456789abcdef0123456789abcdef",
-    ) {
+    match evaluator.remote_test_client_plan.upload(sent, b"0123456789abcdef0123456789abcdef") {
         Ok(take raw) => raw,
         Error(why) => fail(why),
     }
-    let reply = match answer(raw, work, clock, tasks, e) {
-        Ok(take data) => data,
-        Error(why) => fail(why),
+}
+
+fn stored(files: List[(String, Bytes)]) -> bool {
+    for (path, _) in files {
+        if string.starts_with(path, "@store/") {
+            return true
+        }
     }
-    let remote_run = match evaluator.remote_test_client_plan.terminal(reply, std.sha256.hash(raw)) {
-        Ok(take done) => done,
-        Error(why) => fail(why),
+    false
+}
+
+// The status and output of `hirsel test` on the files the worker left.
+fn run_locally(store: bool, grant: String, tasks: Tasks, e: Exec) -> (u8, Bytes) waits {
+    let mut args: List[
+        Bytes,
+    ] = [
+        b"test",
+        b".",
+        b"--all",
+        b"--json",
+        b"--grant",
+        clone(string.as_bytes(grant)),
+        b"--grant",
+        b"Tasks",
+    ]
+    if store {
+        list.push(mut args, b"--package-store")
+        list.push(mut args, b"@store")
     }
     let launch = Launch(
         program: "hirsel",
-        args: [
-            b"test",
-            b".",
-            b"--all",
-            b"--json",
-            b"--grant",
-            clone(string.as_bytes(grant)),
-            b"--grant",
-            b"Tasks",
-        ],
+        args: take args,
         env: [],
         dir: "work",
         path: "",
@@ -140,11 +149,74 @@ fn both(
     let Exited(status) = local.termination else {
         fail("hirsel was stopped")
     }
-    assert(remote_run.status == status)
-    (answers(remote_run.out), answers(local.stdout.data), status)
+    (status, clone(local.stdout.data))
 }
 
-// The two share the worker's one directory, so they take turns.
+// What a remote caller and a local one read of the same package, and the status of both.
+fn both(
+    files: List[(String, Bytes)],
+    grant: String,
+    work: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+) -> (List[String], List[String], u8) waits {
+    let raw = request(files, grant)
+    let reply = match answer(raw, work, clock, tasks, e) {
+        Ok(take data) => data,
+        Error(why) => fail(why),
+    }
+    let remote_run = match evaluator.remote_test_client_plan.terminal(reply, std.sha256.hash(raw)) {
+        Ok(take done) => done,
+        Error(why) => fail(why),
+    }
+    let (status, out) = run_locally(stored(files), grant, tasks, e)
+    assert(remote_run.status == status)
+    (answers(remote_run.out), answers(out), status)
+}
+
+// Why the toolchain refuses `files`, for which the worker gives no verdict.
+fn refusal(
+    files: List[(String, Bytes)],
+    work: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    e: Exec,
+) -> String waits {
+    emptied(work)
+    assert(result.is_err(answer(request(files, "Tasks"), work, clock, tasks, e)))
+    let (_, out) = run_locally(stored(files), "Tasks", tasks, e)
+    string.lossy_utf8(out)
+}
+
+fn emptied(work: Dir) waits {
+    let mut left: List[std.dir.Entry] = []
+    assert(result.is_ok(std.dir.list(work, mut left, None)))
+    for entry in left {
+        assert(result.is_ok(
+            match entry.kind {
+                Directory => std.dir.remove_all(work, entry.name),
+                _ => std.file.remove(work, entry.name),
+            },
+        ))
+    }
+}
+
+// The pin of the package this toolchain holds, as its refusal of another pin names it.
+fn held_pin(text: String) -> Bytes {
+    let words = string.split(text, " ")
+    for i in 0u64 .. string.piece_count(words) {
+        if let Some(root) = string.strip_prefix(option.unwrap(string.piece(words, i)), "sha256:") {
+            let size = result
+                .unwrap(std.int.parse_uint(option.unwrap(string.piece(words, i + 2)), 10))
+            return option
+                .unwrap(evaluator.remote_test_client_plan.toolchain_pin("@store/\(root)", size))
+        }
+    }
+    fail("no root in: \(text)")
+}
+
+// The laws share the worker's one directory, so they take turns.
 @test
 fn a_remote_caller_reads_what_a_local_one_does(
     work: Dir,
@@ -152,16 +224,71 @@ fn a_remote_caller_reads_what_a_local_one_does(
     tasks: Tasks,
     e: Exec,
 ) waits {
-    let (far, near, status) = both(MANIFEST, CREW, "Tasks", work, clock, tasks, e)
+    let (
+        far,
+        near,
+        status,
+    ) = both(
+        [("hirsel.hdata", string.into_bytes(MANIFEST)), ("main.hirsel", string.into_bytes(CREW))],
+        "Tasks",
+        work,
+        clock,
+        tasks,
+        e,
+    )
     assert(far == ["local/crew@1/main/joins|||0", "local/crew@1/main/reports|error: 15\n|15|1"])
     assert(far == near && status == 1)
 
-    let mut left: List[std.dir.Entry] = []
-    assert(result.is_ok(std.dir.list(work, mut left, None)))
-    for entry in left {
-        assert(result.is_ok(std.file.remove(work, entry.name)))
-    }
-    let (far, near, status) = both(CELL_MANIFEST, CELL, "Dir=.", work, clock, tasks, e)
+    emptied(work)
+    let (
+        far,
+        near,
+        status,
+    ) = both(
+        [
+            ("hirsel.hdata", string.into_bytes(CELL_MANIFEST)),
+            ("main.hirsel", string.into_bytes(CELL)),
+        ],
+        "Dir=.",
+        work,
+        clock,
+        tasks,
+        e,
+    )
     assert(far == ["local/cell@1/main/one|||0", "local/cell@1/main/two|||0"])
+    assert(far == near && status == 0)
+
+    // The worker reads the package from its own toolchain, and only where the pin is of that one.
+    let pin_path = evaluator.remote_test_client_plan.toolchain_pin_path("unicode_text@1")
+    let other = option
+        .unwrap(evaluator.remote_test_client_plan.toolchain_pin(
+        "@store/\(std.sha256.hex(b"other"))",
+        1,
+    ))
+    let mut files: List[
+        (String, Bytes),
+    ] = [
+        ("hirsel.hdata", string.into_bytes(TEXT_MANIFEST)),
+        ("main.hirsel", string.into_bytes(TEXT)),
+        (clone(pin_path), clone(other)),
+    ]
+    let pin = held_pin(refusal(files, work, clock, tasks, e))
+    let mut resized = clone(pin)
+    resized[32] ^= 1
+    for (
+        path,
+        data,
+        why,
+    ) in [
+        (clone(pin_path), take resized, "the package store pins"),
+        ("@store/toolchain/other@1", take other, "has no pin in the package store"),
+    ] {
+        files[2] = (clone(path), clone(data))
+        assert(string.contains(refusal(files, work, clock, tasks, e), why))
+    }
+    files[2] = (take pin_path, take pin)
+    emptied(work)
+    let (far, near, status) = both(files, "Tasks", work, clock, tasks, e)
+    assert(far == ["local/text@1/main/measures|||0"])
     assert(far == near && status == 0)
 }
