@@ -208,20 +208,3 @@ def wait_load(limit_s=WAIT_LOAD_S):
             print('waiting: host load exceeds 32; no build started', flush=True)
             printed = True
         time.sleep(10)
-
-
-def native_build(compiler, runtime, inputs, entry, store, output, *, limit, release=False,
-                 grants=(), directory=None, cc=None, cwd=None, progress=None):
-    command = [str(compiler), 'build', '--source-core', '--inputs', str(inputs), '--entry', entry,
-               '--runtime', str(runtime), '--store', str(store),
-               '--json', '--set', f'build.root_limit={limit}', '-o', str(output)]
-    if release:
-        command.append('--release')
-    for grant in grants:
-        command.extend(['--grant', grant])
-    if directory is not None:
-        command.extend(['--dir', str(directory)])
-    if cc:
-        command.extend(['--cc', str(cc)])
-    run = progress.run if progress else subprocess.run
-    return run(command, capture_output=True, cwd=cwd)

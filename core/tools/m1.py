@@ -5,31 +5,15 @@ import copy
 import json
 import os
 import re
-import sys
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
 
-ROOT = Path(__file__).resolve().parents[2]
-try:
-    from tools.lib import hdata
-except ModuleNotFoundError:
-    sys.path.insert(0, str(ROOT))
-    from tools.lib import hdata
-
 from case_progress import Case, run_case
 from contract_exec import build_result, library_sources
-DARWIN_TARGET = 'aarch64-apple-darwin'
-DARWIN_REALTIME = frozenset({
-    'dtls', 'media_bits', 'media_container', 'media_record', 'rtp', 'rtp_jitter',
-    'sframe', 'srtp', 'stun_ice', 'turn', 'webrtc_sfu',
-})
-DARWIN_HARVEST = (
-    'dtls', 'ffi_laws', 'jwtbind', 'media_bits', 'media_container', 'media_record',
-    'platform', 'rtp', 'rtp_jitter', 'runner', 'sframe', 'srtp', 'store',
-    'stun_ice', 'turn', 'webrtc_sfu',
-)
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def inputs_for(manifest, entry, root):
@@ -463,70 +447,6 @@ def table(rows):
     return '\n'.join(lines)
 
 
-def darwin_links(compiler, runtime, engines, root, store, packages, cc=None, debug_lines=None):
-    rows = []
-    external = None
-    if DARWIN_REALTIME.intersection(packages):
-        from pinned_workspace import realtime
-
-        external = realtime(store, compiler)
-    for package in packages:
-        directory = (external if package in DARWIN_REALTIME else root / 'core/programs') / package
-        try:
-            tests = hdata.package(directory, compiler=compiler).get('tests', {})
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            rows.extend(dict(program=package, engine=engine, definition=None, linked=False,
-                             stopped=str(error)) for engine in engines)
-            continue
-        grants = [flag for grant in tests.get('grants', []) if grant['case'] == 'Foreign'
-                  for flag in ('--grant', 'Foreign=' + grant['fields'][0])]
-        for engine in engines:
-            command = [str(compiler), 'test', '--all', str(directory), '--link-only', '--json',
-                       '--libraries', str(root / 'core'), '--target', DARWIN_TARGET,
-                       '--runtime', str(runtime),
-                       '--store', str(store / package / engine), *grants]
-            if cc:
-                command.extend(['--cc', str(cc)])
-            if debug_lines is not None:
-                command.extend(['--debug-lines', debug_lines])
-            result = run_case(f'{package}:link', engine, command, cwd=root, capture_output=True)
-            try:
-                envelope = json.loads(result.stdout)
-            except (ValueError, UnicodeDecodeError):
-                envelope = {}
-            product = envelope.get('result') or {} if envelope.get('v') == 2 else envelope
-            if not product.get('tests'):
-                reason = result.stderr.decode(errors='replace').strip()
-                if not reason and envelope.get('diagnostics'):
-                    reason = first_stop(envelope, {'package': {'name': package, 'version': '1'}})
-                reason = reason or (envelope.get('error') or {}).get('message') or product.get('stopped') or 'no test links reported'
-                rows.append(dict(program=package, engine=engine, definition=None, linked=False,
-                                 stopped=f'exit {result.returncode}: {reason}'))
-                continue
-            rows.extend(dict(program=package, engine=engine, **row) for row in product['tests'])
-            if result.returncode and all(row['linked'] for row in product['tests']):
-                rows.append(dict(program=package, engine=engine, definition=None, linked=False,
-                                 stopped=f'test command exited {result.returncode} after linking'))
-    return rows
-
-
-def darwin_table(rows):
-    lines = ['| program | backend | linked / selected | definition / stop |',
-             '|---|---|---:|---|']
-    groups = {}
-    for row in rows:
-        groups.setdefault((row['program'], row['engine']), []).append(row)
-    for (program, engine), group in groups.items():
-        count = sum(row['linked'] for row in group)
-        selected = sum(row['definition'] is not None for row in group)
-        lines.append(f'| {program} | {engine} | {count}/{selected} | |')
-        for row in group:
-            if not row['linked']:
-                stop = row['stopped'].replace('|', r'\|').replace('\n', ' ')
-                lines.append(f"| | | | {row['definition'] or program}: {stop} |")
-    return '\n'.join(lines)
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
@@ -535,7 +455,7 @@ def main():
     parser.add_argument('--root', type=Path, default=ROOT)
     parser.add_argument('--store', type=Path)
     parser.add_argument('--cc', type=Path)
-    parser.add_argument('--target', help='aarch64-apple-darwin links the Mac-day harvest without executing it.')
+    parser.add_argument('--target')
     parser.add_argument('--emulator', type=Path)
     parser.add_argument('--sysroot', type=Path)
     parser.add_argument('--test-threads', type=int, choices=[1], default=1)
@@ -545,15 +465,6 @@ def main():
     parser.add_argument('--report', type=Path)
     parser.add_argument('--timeout-case', action='append', default=[], metavar='PROGRAM/CASE=SECONDS')
     args = parser.parse_args()
-    darwin = args.target == DARWIN_TARGET
-    if darwin and (args.emulator or args.sysroot or args.timeout_case):
-        parser.error('Darwin link-only mode does not accept execution options')
-    if darwin and not args.runtime:
-        parser.error('Darwin link-only mode requires --runtime')
-    if darwin and args.manifest != ROOT / 'core/programs/m1/manifest.json':
-        parser.error('Darwin link-only mode selects packages from the Mac-day harvest')
-    if darwin and args.only and (unknown := set(args.only) - set(DARWIN_HARVEST)):
-        parser.error(f'not in the Darwin harvest: {", ".join(sorted(unknown))}')
     if bool(args.emulator) != bool(args.sysroot):
         parser.error("--emulator and --sysroot must be supplied together")
     case_timeouts = {}
@@ -566,32 +477,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix='hirsel-m1-store-') as store:
         store = args.store.resolve() if args.store else Path(store)
         cc = args.cc.resolve() if args.cc else None
-        if darwin:
-            packages = [p for p in DARWIN_HARVEST if not args.only or p in args.only]
-            rows = darwin_links(args.compiler.resolve(), args.runtime.resolve(), engines,
-                                args.root.resolve(), store, packages, cc, args.debug_lines)
-        else:
-            rows = run(args.compiler.resolve(), args.runtime, engines, args.manifest.resolve(),
-                       args.root.resolve(), store, cc, args.only, case_timeouts, not args.programs_only,
-                       args.target, args.emulator.resolve() if args.emulator else None,
-                       args.sysroot.resolve() if args.sysroot else None, args.debug_lines)
-    rendered = darwin_table(rows) if darwin else report(rows)
+        rows = run(args.compiler.resolve(), args.runtime, engines, args.manifest.resolve(),
+                   args.root.resolve(), store, cc, args.only, case_timeouts, not args.programs_only,
+                   args.target, args.emulator.resolve() if args.emulator else None,
+                   args.sysroot.resolve() if args.sysroot else None, args.debug_lines)
+    rendered = report(rows)
     print(rendered)
-    if darwin:
-        import resource
-
-        maxrss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-        peak_mib = maxrss / (1024 * 1024) if sys.platform == 'darwin' else maxrss / 1024
-        print(
-            f'darwin corpus peak_rss={peak_mib:.1f} MiB ({peak_mib * 1.048576:.1f} MB)',
-            file=sys.stderr,
-            flush=True,
-        )
     if args.report:
         args.report.write_text(json.dumps(rows, indent=2) + '\n')
         args.report.with_suffix('.md').write_text(rendered + '\n')
-    if darwin:
-        return int(any(not row['linked'] for row in rows))
     return int(any(not r['built'] or r['passed'] != r['cases'] for r in rows))
 
 
