@@ -1,0 +1,134 @@
+const WORKERS: u64 = 2
+
+const UNFINISHED: u8 = 3
+
+type Ended: send = Stopped | Finished(String, String)
+
+type Job: send {
+    exec: Exec,
+    tasks: Tasks,
+    clock: Clock,
+    name: String,
+    script: String,
+    token: Bytes
+}
+
+fn watch(take process: Process) -> Ended waits {
+    host.stopped(process)
+    Stopped
+}
+
+fn work(take job: Job) -> Ended waits {
+    let launch = Launch(
+        program: "sh",
+        args: [b"-c", clone(string.as_bytes(job.script))],
+        env: [("TOKEN", clone(job.token))],
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let limit = At(job.clock, std.clock.deadline_after_ms(host.mono_ns(job.clock), 60000))
+    let ended = match std.exec.output(job.tasks, job.exec, launch, bytes 4096, bytes 4096, limit) {
+        Ok(out) => match out.termination {
+            Exited(code) => "exit \((int.widen(code) : u64))",
+            Signalled(signal) => "signal \((int.widen(signal) : u64))",
+        },
+        Error(Process(Denied)) => "denied",
+        Error(Process(TimedOut)) => "timed out",
+        Error(_) => "failed",
+    }
+    Finished(clone(job.name), take ended)
+}
+
+fn text_of(d: Dir, path: String) -> String waits {
+    let mut raw: Bytes = []
+    let _ = std.file.read(d, mut raw, path)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+pub fn main(
+    process: Process,
+    exec: Exec,
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    log: Stderr,
+) -> Result[(), Exit] waits {
+    let token = clone(string.as_bytes(string.trim(text_of(d, "token"))))
+    let drain: u64 = result.unwrap(int.parse(string.trim(text_of(d, "drain"))))
+    let mut queue: List[(String, String)] = []
+    let jobs = text_of(d, "jobs")
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_split(jobs, at, "\n") {
+        at = next
+        if let Some((name, script)) = string.split_once(line, " ") {
+            list.push(mut queue, (clone(name), clone(script)))
+        }
+    }
+    list.reverse(mut queue)
+    let mut active: TaskSet[Ended] = result.unwrap(task.set(WORKERS + 1))
+    let _ = task.add(mut active, task.spawn(tasks, bytes 4096, process, watch))
+    let mut running: List[String] = []
+    let mut stopping = false
+    let mut until: Until = Never
+    let mut expired = false
+    let _ = stderr.write_line(log, "serving")
+    while !expired && !(stopping && list.is_empty(running)) {
+        while !stopping && list.len(running) < WORKERS {
+            let Some((take name, take script)) = list.pop(mut queue) else {
+                break
+            }
+            let _ = stderr.write_line(log, "start \(name)")
+            list.push(mut running, clone(name))
+            let job = Job(
+                exec: exec,
+                tasks: tasks,
+                clock: c,
+                name: take name,
+                script: take script,
+                token: clone(token),
+            )
+            let _ = task.add(mut active, task.spawn(tasks, bytes 65536, take job, work))
+        }
+        match task.next(mut active, until) {
+            Done(_, Ok(Stopped)) => {
+                stopping = true
+                until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), drain))
+                let _ = stderr.write_line(log, "stopping")
+            },
+            Done(_, Ok(Finished(name, ended))) => {
+                let mut left: List[String] = []
+                for other in running {
+                    if other != name {
+                        list.push(mut left, clone(other))
+                    }
+                }
+                running = take left
+                let _ = stderr.write_line(log, "\(name) \(ended)")
+            },
+            Done(_, Error(_)) => return Error(Exit(status: 4)),
+            Empty => return Error(Exit(status: 5)),
+            TimedOut => {
+                expired = true
+            },
+        }
+    }
+    let mut unfinished = string.new()
+    for name in running {
+        string.push(mut unfinished, "\(name)\n")
+    }
+    while let Some((name, _)) = list.pop(mut queue) {
+        string.push(mut unfinished, "\(name)\n")
+    }
+    if let Error(_) = std.file.write(d, "unfinished", string.as_bytes(unfinished)) {
+        return Error(Exit(status: 6))
+    }
+    task.cancel_all(mut active)
+    while let Done(_, _) = task.next(mut active, Never) {}
+    let _ = stderr.write_line(log, "stopped")
+    if expired {
+        Error(Exit(status: UNFINISHED))
+    } else {
+        Ok(())
+    }
+}

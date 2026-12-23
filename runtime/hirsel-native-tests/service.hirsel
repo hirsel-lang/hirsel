@@ -1,0 +1,194 @@
+type Session {
+    name: String,
+    dir: String,
+    container: bool
+}
+
+fn demand(h: Host, s: Session, holds: bool, what: String) waits {
+    if holds {
+        return
+    }
+    let _ = if s.container {
+        invoke(h, "", [(2, ">/dev/null")], "", "", ["docker", "kill", clone(s.name)])
+    } else {
+        invoke(
+            h,
+            clone(s.dir),
+            [],
+            "",
+            "",
+            ["sh", "-c", "test -s status || kill -s KILL \"$(cat pid)\""],
+        )
+    }
+    note(h, "\(s.dir): \(what)")
+    fail("service law")
+}
+
+fn eventually(h: Host, s: Session, test: String, words: List[String], what: String) waits {
+    let mut argv: List[
+        String,
+    ] = ["timeout", "30", "sh", "-c", "until \(test); do sleep 0.05; done", "wait"]
+    for word in words {
+        list.push(mut argv, clone(word))
+    }
+    demand(h, s, invoke(h, clone(s.dir), [], "", "", argv) == 0, "never \(what)")
+}
+
+fn logged(h: Host, s: Session, pattern: String, count: u64) waits {
+    let test = "test \"$(grep -cE \"$1\" log)\" -ge \"$2\""
+    eventually(h, s, test, [clone(pattern), "\(count)"], "logged \(pattern) \(count) times")
+}
+
+fn sleeping(h: Host, s: Session, count: u64) waits {
+    let test = "test \"$(ps -eo args= | grep -c \"^sleep $1\\$\")\" -eq \"$2\""
+    eventually(h, s, test, ["99.\(h.driver)", "\(count)"], "left \(count) sleeping helpers")
+}
+
+fn signal(h: Host, s: Session, name: String) waits {
+    let code = if s.container {
+        invoke(
+            h,
+            "",
+            [(1, ">/dev/null")],
+            "",
+            "",
+            ["docker", "kill", "-s", clone(name), clone(s.name)],
+        )
+    } else {
+        invoke(
+            h,
+            clone(s.dir),
+            [],
+            "",
+            "",
+            ["sh", "-c", "kill -s \"$1\" \"$(cat pid)\"", "signal", clone(name)],
+        )
+    }
+    demand(h, s, code == 0, "\(name) was not sent")
+}
+
+fn serve(h: Host, image: String, name: String, drain: u64, jobs: String) -> Session waits {
+    let dir = "\(h.work)/\(name)"
+    result.unwrap(std.dir.create_dir(h.root, dir))
+    put(h, "\(dir)/exec.hdata", load(h, "\(h.work)/app/exec.hdata"))
+    put(h, "\(dir)/token", b"synthetic-7f3a\n")
+    put(h, "\(dir)/drain", string.as_bytes("\(drain)\n"))
+    put(h, "\(dir)/jobs", string.as_bytes(jobs))
+    put(h, "\(dir)/log", b"")
+    let s = Session(
+        name: "hirsel-service-\(h.driver)-\(name)",
+        dir: clone(dir),
+        container: image != "",
+    )
+    let start = if s.container {
+        #|(docker run --rm --pull never --network none --name "$2" --user "$(id -u):$(id -g)" \
+        #|    -v "$(dirname "$PWD"):$(dirname "$PWD")" -w "$PWD" "$3" ../service "$1" >log 2>&1
+        #|echo $? >status) &
+    } else {
+        #|(sh -c 'echo $$ >pid; exec env --default-signal=INT,TERM ../service "$0"' "$1" >log 2>&1
+        #|echo $? >status) &
+    }
+    expect(
+        h,
+        dir,
+        [],
+        ["sh", "-c", start, "serve", "--hirsel-exec=exec.hdata sh", clone(s.name), clone(image)],
+        0,
+    )
+    take s
+}
+
+fn ended(h: Host, s: Session, status: u64, rows: List[String], unfinished: String) waits {
+    eventually(h, s, "test -s status", [], "ended")
+    let log = text(h, "\(s.dir)/log")
+    let code = text(h, "\(s.dir)/status")
+    demand(h, s, code == "\(status)\n", "exited \(string.trim(code)), expected \(status)\n\(log)")
+    sleeping(h, s, 0)
+    let found = lines(log)
+    for row in rows {
+        demand(h, s, list.contains(found, row), "no \(row) in\n\(log)")
+    }
+    demand(h, s, !string.contains(log, "synthetic-7f3a"), "the log holds the token")
+    if status > 128 {
+        if let Ok(_) = std.dir.stat(h.root, "\(s.dir)/unfinished") {
+            demand(h, s, false, "the second signal waited for the drain")
+        }
+    } else {
+        let left = text(h, "\(s.dir)/unfinished")
+        demand(h, s, left == unfinished, "unfinished was\n\(left)")
+    }
+}
+
+fn service_laws(h: Host, image: String) waits {
+    let app = "\(h.work)/app"
+    result.unwrap(std.dir.create_dir(h.root, app))
+    result.unwrap(std.dir.create_dir(h.root, "\(h.work)/files"))
+    let files = string.trim(capture(h, ["realpath", "\(h.work)/files"]))
+    for name in ["hirsel.hdata", "main.hirsel"] {
+        put(h, "\(app)/\(name)", load(h, "runtime/hirsel-native-tests/service/\(name)"))
+    }
+    put(
+        h, "\(app)/exec.hdata",
+        string.as_bytes(
+            "exec_v1.Policy(profiles: [(\"sh\", Profile(image: \"/usr/bin/dash\", argv0: \"sh\", args: [[Lit(\"-c\"), Any]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"TOKEN\", Caller)], dirs: [(\"work\", \"\(files)\")]))])\n",
+        ),
+    )
+    run(h, [clone(h.cli), "lock", clone(app), "--offline"])
+    let cli = string.trim(capture(h, ["realpath", clone(h.cli)]))
+    expect(h, app, [], [clone(cli), "build", ".", "--release", "-o", "../service"], 0)
+    let nap = "sleep 99.\(h.driver)"
+
+    let outcomes = serve(
+        h,
+        image,
+        "outcomes",
+        20000, "a exit 0\nb echo \"$TOKEN\" >&2; exit 7\nc kill -s SEGV $$\nd setsid \(nap) & exit 0\ne sleep 1 & kill -s KILL $PPID\n",
+    )
+    logged(h, outcomes, "^[a-e] ", 5)
+    sleeping(h, outcomes, 0)
+    if outcomes.container {
+        eventually(
+            h,
+            outcomes,
+            "test \"$(docker top \"$1\" -eo pid,stat,args | wc -l)\" -eq 2",
+            [clone(outcomes.name)],
+            "left the service alone in its container",
+        )
+    }
+    signal(h, outcomes, "TERM")
+    ended(h, outcomes, 0, ["a exit 0", "b exit 7", "c signal 11", "d exit 0", "e failed"], "")
+
+    let drains = serve(h, image, "drains", 20000, "a sleep 1\nb sleep 1\nc exit 0\nd exit 0\n")
+    logged(h, drains, "^start [ab]$", 2)
+    if drains.container {
+        expect(h, "", [(1, ">/dev/null")], ["docker", "stop", "-t", "25", clone(drains.name)], 0)
+    } else {
+        signal(h, drains, "INT")
+    }
+    ended(h, drains, 0, ["a exit 0", "b exit 0"], "c\nd\n")
+
+    let stubborn = "a trap '' TERM; \(nap) & \(nap)\nb setsid \(nap) & wait\nc exit 0\n"
+    let expires = serve(h, image, "expires", 300, stubborn)
+    sleeping(h, expires, 3)
+    signal(h, expires, "TERM")
+    ended(h, expires, 3, ["stopping", "stopped"], "a\nb\nc\n")
+
+    for (name, second, status) in [("again", "TERM", 143u64), ("mixed", "INT", 130u64)] {
+        let s = serve(h, image, name, 20000, stubborn)
+        sleeping(h, s, 3)
+        signal(h, s, "TERM")
+        logged(h, s, "^stopping$", 1)
+        signal(h, s, second)
+        ended(h, s, status, ["stopping"], "")
+    }
+}
+
+fn container_image(h: Host) -> Option[String] waits {
+    let image = arg_or(h, 3, "debian:13-slim")
+    let quiet: List[(u64, String)] = [(1u64, ">/dev/null"), (2u64, ">/dev/null")]
+    if invoke(h, "", quiet, "", "", ["docker", "image", "inspect", clone(image)]) == 0 {
+        Some(image)
+    } else {
+        None
+    }
+}
