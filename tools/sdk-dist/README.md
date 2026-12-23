@@ -187,12 +187,15 @@ rejects a fourth candidate with the wrong version, checks stale activation
 and tampering, rolls back and collects.
 A shared generation lease blocks collection until the holder releases it.
 It also builds a real Wasm export and calls it, measures the combined scalar
-index and codec under 32,768 bytes, and cross-builds the macOS arm64 Compute
-XCFramework. The compiler must support both Compute targets. With a standalone compiler
-that lacks those backends, pass a directory after `--smoke "$cli"` containing
-the digest fixture's `apple/` static library output, `digest.wasm` and the
-Darwin arm64 runtime archive `runtime.a`. The [native consumer checks](../toolchain-dist/ready/consumers.hirsel)
-assemble and exercise the same bundles in both cases.
+index and codec under 32,768 bytes, and assembles the Darwin arm64 runtime.
+The compiler can't build the macOS arm64 Compute library, so the smoke check
+doesn't build one. To check the Compute XCFramework, pass a directory after
+`--smoke "$cli"` containing the digest fixture's prebuilt `apple/` static library
+output, `digest.wasm` and the Darwin arm64 runtime archive `runtime.a`. Then every
+Apple check in the [native consumer checks](../toolchain-dist/ready/consumers.hirsel)
+runs and must pass. Without that directory the last line is
+`not run: Apple Compute library (this compiler can't build it)`, and the run is
+no evidence for the Apple library or its XCFramework.
 The Compute library is freestanding. Its archive, matching header, descriptor,
 Mach-O export and [expected plist](DigestCore.plist) are checked on Linux. Running Swift requires a Mac.
 

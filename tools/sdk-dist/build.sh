@@ -105,27 +105,29 @@ if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then
     install_test
     cp -R "$sdk/http" "$sdk/bundles.test.mjs" "$sdk/DigestCore.plist" "$bootstrap"
     install -m500 "$(command -v node)" "$bootstrap/node"
+    bundles=(bundles)
     if [[ -n ${3:-} ]]; then
+        bundles+=(apple)
         cp -RL "$3/apple" "$3/digest.wasm" "$3/runtime.a" "$bootstrap"
+        chmod u+w "$bootstrap/apple/compute.json"
     else
         cp -R tools/tests/native_compute/fixtures/digest "$bootstrap"
         "$HIRSEL" build compiler/hirsel-runtime-build --frozen --package-store core/vendor -o "${bootstrap#"$repo"/}/rt-build"
         "$bootstrap/rt-build" --runtime-build --target=darwin-arm64 --emit=archive runtime/hirsel-rt-host-darwin >"$bootstrap/runtime.a"
         cd "$bootstrap"
         entry=local/native_digest@1/digest/fold
-        "$HIRSEL" build digest --product compute --emit staticlib --target aarch64-apple-darwin --entry "$entry" -o apple
         "$HIRSEL" build digest --product compute --target wasm32 --emit wasm --entry "$entry" -o digest.wasm
     fi
     cd "$bootstrap"
-    chmod u+w apple/compute.json
     ready_check consumer "$tsc"
-    ./check "--hirsel-exec=$grant" bundles
+    ./check "--hirsel-exec=$grant" "${bundles[@]}"
     for name in place changed; do
         if [[ $name == changed ]]; then cp http/edge_next.hirsel http/edge.hirsel; fi
         "$HIRSEL" build http --set place.n_place=16777216 -o "$name"
         "./$name" --hirsel-n-place=16777216 --hirsel-describe >"$name.bin"
     done
     ./check "--hirsel-exec=$grant" bindings "$tsc" "${TYPE_ROOTS:-$(dirname "$tsc")/../../@types}"
+    if [[ -z ${3:-} ]]; then echo "not run: Apple Compute library (this compiler can't build it)"; fi
     exit
 fi
 work=$(realpath -m "${1:?expected a fresh build directory}")
