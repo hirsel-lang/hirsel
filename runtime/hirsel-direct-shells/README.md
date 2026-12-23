@@ -1627,6 +1627,18 @@ machine words, version `0x31434558454c5248`, `prepare` and `finish`.
 The [private declarations](bare/imports.inc) describe the layouts. The
 ordinary Network and Sim export tables are unchanged.
 
+When the mask holds this grant, `hirsel_core_os_run` checks it with
+`hirsel_core_host_exec_ready` before it opens a descriptor or starts a thread. A
+refusal writes one line to stderr and returns 103 ([EXEC-7](../../docs/spec/exec.md#exec-7-a-run-granted-exec-keeps-its-children-out-of-its-private-state)).
+
+| Verdict | Linux | macOS | Line |
+|---:|---|---|---|
+| 0 | The run becomes non-dumpable. | No setting changes. | none |
+| 1 | The real, effective or saved user ID is 0, or the permitted or effective capability set is not empty. | The real, effective or saved user ID is 0. | `Exec requires an unprivileged run` |
+| 2 | A probe child lacks `CLONE_PIDFD`, `close_range` or no-new-privileges. | Not used. | `Exec requires clone with CLONE_PIDFD and close_range (Linux 5.9 or later)` |
+
+The helper repeats these checks for itself.
+
 The launcher checks the exact `--hirsel-exec=FILE NAME[,NAME]` approval
 before enabling the grant. At offsets 176, 184 and 192 of `OsConfig` it
 sets the binding pointer, count 1 and table pointer. The 64-byte entry
@@ -1683,7 +1695,8 @@ loaded, so `finish` removes the file or clone after the handshake. A failed
 `prepare` removes it at once. A run killed between the two leaves it.
 
 The [dispatch probe](tests/exec.c) uses the real loader, helper and a
-worker. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
+worker. It also starts a run as user ID 0 and one that holds capabilities, each in its own
+user namespace, and prints a line for each case that the host cannot set up. Run just this probe with `"$d/launch" "$d/driver" "$out" direct-exec x86_64`.
 The next argument selects an existing build-host helper image. Pass an
 empty string to build the helper locally. On ARM64 the following argument
 selects the emulator, as in the [dispatch command](#linux-arm64).

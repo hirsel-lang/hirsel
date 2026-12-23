@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -17,6 +18,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/capability.h>
 #include <linux/filter.h>
 #include <linux/seccomp.h>
 #include <sys/syscall.h>
@@ -339,6 +341,7 @@ static uint8_t reader(Word ctx, Word *out, Word *arg) {
 
 static uint8_t live(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
+    assert(!prctl(PR_GET_DUMPABLE));
     Word request = binding[0], len = binding[1];
     binding[0] = (Word)"exec.hdata second";
     assert(launch(ctx,14,"echo",7).outcome.error == 1);
@@ -583,6 +586,64 @@ static void refuse_call(Word *input, unsigned call, unsigned code, Entry entry) 
 }
 #endif
 
+static uint8_t started(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    puts("started");
+    return 0;
+}
+
+// EXEC-7 with a real user namespace. User ID 0 holds no capability here, and the other user
+// ID holds them all, so each case has one reason. The parent writes the map, because a host
+// that restricts unprivileged user namespaces refuses the child's own write.
+static void privileged(Word *input, unsigned user) {
+    int ready[2], go[2], text[2];
+    assert(!pipe(ready) && !pipe(go) && !pipe(text));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        if (unshare(CLONE_NEWUSER)) _exit(errno == EINVAL ? 78 : EXIT_FAILURE);
+        assert(write(ready[1],"",1) == 1);
+        char mapped;
+        assert(read(go[0],&mapped,1) == 1);
+        struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3,0};
+        struct __user_cap_data_struct caps[2] = {0};
+        if (!user) assert(!syscall(SYS_capset,&header,caps));
+        assert(!syscall(SYS_capget,&header,caps) && getuid() == user);
+        if (user && !caps[0].permitted) _exit(77);
+        assert(user || !caps[0].permitted);
+        assert(dup2(text[1],1) == 1 && dup2(text[1],2) == 2);
+        uint8_t status = hirsel_core_os_run(input,0,started);
+        fflush(stdout);
+        _exit(status);
+    }
+    close(text[1]); close(ready[1]);
+    char line[128];
+    int status;
+    if (read(ready[0],line,1) != 1) {
+        assert(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 78);
+        fputs("Skipped an Exec privilege refusal: QEMU cannot enter a user namespace\n",stderr);
+        close(ready[0]); close(go[0]); close(go[1]); close(text[0]);
+        return;
+    }
+    snprintf(line,sizeof line,"/proc/%d/uid_map",child);
+    int map = open(line,O_WRONLY);
+    int n = snprintf(line,sizeof line,"%u %u 1",user,getuid());
+    assert(map >= 0 && write(map,line,n) == n && !close(map));
+    assert(write(go[1],"",1) == 1);
+    size_t got = 0;
+    for (ssize_t rc; (rc = read(text[0],line+got,sizeof line-got)) > 0;) got += rc;
+    assert(waitpid(child,&status,0) == child && WIFEXITED(status));
+    if (user && WEXITSTATUS(status) == 77) {
+        // AppArmor can report a new user namespace's capabilities as none.
+        fputs("Skipped the Exec capability refusal: this host gives a user namespace no capability\n",stderr);
+    } else {
+        const char *expected = "Exec requires an unprivileged run\n";
+        assert(WEXITSTATUS(status) == 103);
+        assert(got == strlen(expected) && !memcmp(line,expected,got));
+    }
+    close(ready[0]); close(go[0]); close(go[1]); close(text[0]);
+}
+
 static unsigned fd_count(void) {
     DIR *d = opendir("/proc/self/fd");
     assert(d);
@@ -613,6 +674,13 @@ int main(void) {
     input[5] = (1 << 13) | (1 << 2);
     input[7] = (Word)params;
     input[8] = 2;
+    input[22] = (Word)binding;
+    input[23] = 1;
+    input[24] = (Word)hirsel_core_os_exec_ops;
+    assert(prctl(PR_GET_DUMPABLE) == 1);
+    privileged(input,0);
+    privileged(input,1234);
+    memset(input+22,0,3*sizeof *input);
     assert(hirsel_core_os_run(input,0,live) == 103);
     input[22] = (Word)binding;
     input[23] = 1;
