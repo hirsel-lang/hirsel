@@ -688,22 +688,19 @@ fn ct_called(
     if kind == RECORD || kind == VARIANT {
         return ct_items(m, c, mut ev, e, JOB_FIELDS, args, 0, list.len(ev.ops))
     }
-    if kind == STATIC_TEXT || kind == LIST_NEW && args.len == 0
-        && types.element(c.tys, c.types[at]) == Some(types.U8) {
-        return GoDone(ct_buffer(mut ev, ir.empty_list()))
-    }
+    if kind == STATIC_TEXT { return GoDone(ct_buffer(mut ev, ir.empty_list())) }
     if kind == ISOLATE { return ct_isolate(m, c, mut ev, e, args) }
     if kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL { return ct_map_called(m, c, mut ev, e, args) }
     if kind == LIST_NEW && args.len == 0 {
         if let Some((k, v)) = types.map_parts(c.tys, c.types[at]) { return GoDone(ct_map_new(m, c, mut ev, k, v)) }
-        let Some(t) = types.element(c.tys, c.types[at]) else { return GoDone(CtNonConst) }
-        let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else { return GoDone(CtNonConst) }
-        let s = ct_storage_of(mut ev, 0, size)
-        return GoDone(ct_list_snapshot(mut ev, ir.empty_list(), s))
+        return GoDone(ct_sequence(m, c, mut ev, c.types[at], 0))
     }
-    if kind == LIST_APPEND || kind == LIST_PUSH {
+    if ct_edits(kind) {
         if c.kind[int.widen(arg(m, args, 0).value.index)] != LOCAL { return GoDone(CtNonConst) }
-        ct_job(mut ev, e, JOB_APPEND, 0, 0, 0, CtUnit)
+        if args.len == 1 { return GoDone(ct_edit(m, c, mut ev, e, args, [CtUnit])) }
+        let base = list.len(ev.ops)
+        ir.push(mut ev.ops, CtUnit)
+        ct_job(mut ev, e, JOB_ARG, 1, base, int.widen(args.len), CtUnit)
         return GoEval(arg(m, args, 1).value)
     }
     let frozen = kind == FREEZE_BYTES
@@ -717,7 +714,7 @@ fn ct_called(
         if is_constant(c, e) { 1 } else { 0 }
     } else if kind == LIST_SLICE || kind == STRING_SLICE {
         3
-    } else if kind == WORD_LE || kind == WORD_BE || kind == CHECKED || kind == WRAPPING || kind == STRING_RESERVE || kind == ASCII_DIGIT || kind == SATURATING || kind == DIV_FLOOR || kind == UNWRAP_OR {
+    } else if kind == WORD_LE || kind == WORD_BE || kind == CHECKED || kind == WRAPPING || kind == LIST_GET || kind == ASCII_DIGIT || kind == SATURATING || kind == DIV_FLOOR || kind == UNWRAP_OR {
         2
     } else if kind == ORDER {
         if c.target[at] < 2 { 2 } else { 3 }
@@ -725,6 +722,7 @@ fn ct_called(
         || kind == SAME_WORDS || kind == CLONE || kind == NARROW || kind == TRY_NARROW || kind == TRUNCATE
         || kind == WRAPPING_NEG || kind == COUNT_ONES || kind == LEADING_ZEROS || kind == TRAILING_ZEROS
         || kind == ILOG2 || kind == UNSIGNED_ABS || kind == INT_ABS || kind == TAG_IS || kind == UNWRAP
+        || kind == UNWRAP_VIEW || kind == INTO_BYTES || kind == LIST_NEW && args.len == 1
         || kind == CHAR_FROM || kind == IS_ASCII_DIGIT {
         1
     } else {
@@ -747,9 +745,9 @@ fn ct_admits(kind: u8, i: u64, v: CtVal) -> bool {
         }
     }
     if kind == FAIL || kind == LIST_LEN || kind == LIST_IS_EMPTY || kind == FREEZE_BYTES || kind == SAME_WORDS
-        || kind == CLONE || kind == TAG_IS || kind == UNWRAP || (kind == LIST_SLICE || kind == STRING_SLICE) && i == 0
-        || (kind == WORD_LE || kind == WORD_BE || kind == STRING_RESERVE) && i == 0
-        || kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL {
+        || kind == CLONE || kind == TAG_IS || kind == UNWRAP || kind == UNWRAP_VIEW || kind == INTO_BYTES
+        || (kind == LIST_SLICE || kind == STRING_SLICE || kind == LIST_GET || kind == WORD_LE || kind == WORD_BE) && i == 0
+        || ct_edits(kind) || kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL {
         return true
     }
     match v {
@@ -808,7 +806,28 @@ fn ct_builtin(
         return CtOk(CtBits(if kind == LIST_LEN { n } else if n == 0 { 1 } else { 0 }))
     }
     if kind == MAP_GET || kind == MAP_INSERT || kind == MAP_CALL { return ct_map_op(m, c, mut ev, target, args, vals) }
-    if kind == FREEZE_BYTES || kind == SAME_WORDS {
+    if ct_edits(kind) { return ct_edit(m, c, mut ev, e, args, vals) }
+    if kind == LIST_NEW { return ct_sequence(m, c, mut ev, c.types[at], a) }
+    if kind == LIST_GET {
+        return match ct_part(ev, x, b) {
+            CtOk(item) => {
+                ct_share(mut ev, item)
+                ct_tagged(mut ev, 1, item)
+            }
+            CtBounds => CtOk(CtTag(tag: 0, start: 0, len: 0)),
+            other => other,
+        }
+    }
+    if kind == INTO_BYTES {
+        let CtBuffer(i) = x else { return CtNonConst }
+        if ev.caps[ev.store[i]] == 0 {
+            let n = list.len(ev.buffers[i])
+            if !ct_work(mut ev, n, 4096) { return CtOutOfTime }
+            return ct_copy(mut ev, x)
+        }
+    }
+    if kind == FREEZE_BYTES || kind == INTO_BYTES || kind == SAME_WORDS {
+        if kind != SAME_WORDS { ct_moved(m, c, mut ev, arg(m, args, 0).value) }
         return CtOk(x)
     }
     if kind == LIST_SLICE || kind == STRING_SLICE {
@@ -819,20 +838,10 @@ fn ct_builtin(
         let CtBuffer(i) = x else { return CtNonConst }
         return ct_word_read(ev.buffers[i], b, c.types[at], kind == WORD_BE)
     }
-    if kind == STRING_RESERVE {
-        let x0 = arg(m, args, 0).value
-        if c.kind[int.widen(x0.index)] != LOCAL { return CtNonConst }
-        return ct_reserve(mut ev, c.target[int.widen(x0.index)], b)
-    }
     if kind == CLONE {
-        let Some(size) = types.logical_size(m, c.tys, c.field_ty, c.types[int.widen(arg(m, args, 0).value.index)]) else {
-            return CtNonConst
-        }
-        let rows = match x {
-            CtBuffer(i) => list.len(ev.buffers[i]),
-            _ => 0,
-        }
-        if !ct_work(mut ev, size, 4096) || !ct_work(mut ev, rows, 4096) { return CtOutOfTime }
+        let ty = c.types[int.widen(arg(m, args, 0).value.index)]
+        let Some(size) = types.logical_size(m, c.tys, c.field_ty, ty) else { return CtNonConst }
+        if !ct_work(mut ev, size, 4096) || !ct_clone_work(m, c, mut ev, ty, x) { return CtOutOfTime }
         return ct_copy(mut ev, x)
     }
     if kind == NARROW {
@@ -924,7 +933,7 @@ fn ct_builtin(
         }
         return CtOk(CtBits(if t == target { 1 } else { 0 }))
     }
-    if kind == UNWRAP {
+    if kind == UNWRAP || kind == UNWRAP_VIEW {
         let CtTag(tag: t, start: start, len: len) = x else {
             return CtNonConst
         }
@@ -1155,6 +1164,21 @@ fn ct_share(mut ev: CtEval, v: CtVal) {
 // Repeated element stores into a private array reuse the same storage under the original pool cap.
 fn ct_store(mut ev: CtEval, group: CtVal, at: u64, end: u64, value: CtVal) -> CtStep {
     if at == end { return CtOk(value) }
+    if let CtBuffer(_) | CtList(_) = group {
+        let i = ct_word(ev, at)
+        let item = match ct_part(ev, group, i) {
+            CtOk(item) => item,
+            other => return other,
+        }
+        let next = match ct_store(mut ev, item, at + 1, end, value) {
+            CtOk(v) => v,
+            other => return other,
+        }
+        return match ct_put(mut ev, group, i, next) {
+            CtOk(_) => CtOk(group),
+            other => other,
+        }
+    }
     let CtGroup(start: s, len: n) = group else { return CtNonConst }
     let start: u64 = int.widen(s)
     let len: u64 = int.widen(n)

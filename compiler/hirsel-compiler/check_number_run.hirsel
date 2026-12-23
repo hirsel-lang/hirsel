@@ -100,7 +100,7 @@ const JOB_CALL: u8 = 38
 
 const JOB_FIELDS: u8 = 39
 
-const JOB_APPEND: u8 = 40
+const JOB_LIST: u8 = 40
 
 const JOB_COMPARE: u8 = 41
 
@@ -402,12 +402,29 @@ fn ct_start(
             GoEval(v)
         }
         Ascribe(value: v, ..) | Moved(operand: v, ..) | Entered(body: v, ..) => GoEval(v),
+        Elements(items: r, ..) if types.element(c.tys, c.types[at]) != None => {
+            match ct_sequence(m, c, mut ev, c.types[at], int.widen(r.len)) {
+                CtOk(v) => {
+                    let base = list.len(ev.ops)
+                    ir.push(mut ev.held, v)
+                    ir.push(mut ev.ops, v)
+                    ct_items(m, c, mut ev, e, JOB_LIST, r, 0, base)
+                }
+                other => GoDone(other),
+            }
+        }
         Tuple(items: r, ..) | Elements(items: r, ..) => ct_items(m, c, mut ev, e, JOB_TUPLE, r, 0, list.len(ev.ops)),
         Repeat(value: x, count: k, ..) => {
-            if repeat_count(m, k) == None {
-                return GoDone(CtNonConst)
+            let Some(n) = repeat_count(m, k) else { return GoDone(CtNonConst) }
+            let mut whole = CtUnit
+            if types.element(c.tys, c.types[at]) != None {
+                whole = match ct_sequence(m, c, mut ev, c.types[at], n) {
+                    CtOk(v) => v,
+                    other => return GoDone(other),
+                }
+                ir.push(mut ev.held, whole)
             }
-            ct_job(mut ev, e, JOB_REPEAT, 0, 0, 0, CtUnit)
+            ct_job(mut ev, e, JOB_REPEAT, 0, 0, 0, whole)
             GoEval(x)
         }
         Index(base: b, ..) => {
@@ -664,12 +681,14 @@ fn ct_path(
     let mut old = current
     for p in base + 1 .. list.len(ev.ops) {
         let w = ct_word(ev, p)
-        let CtGroup(start: start, len: len) = old else { return ct_drop(mut ev, base, CtNonConst) }
-        if w >= int.widen(len) {
-            ev.part = x.index
-            return ct_drop(mut ev, base, CtBounds)
+        old = match ct_part(ev, old, w) {
+            CtOk(item) => item,
+            CtBounds => {
+                ev.part = x.index
+                return ct_drop(mut ev, base, CtBounds)
+            }
+            other => return ct_drop(mut ev, base, other),
         }
-        old = ev.pool[int.widen(start) + w]
     }
     if op == source.syntax.SET {
         ct_job(mut ev, e, JOB_SET, i, held, base, CtUnit)
@@ -911,6 +930,9 @@ fn ct_items(
     if phase == JOB_FORMAT {
         return GoDone(ct_format(c, mut ev, e, gathered))
     }
+    if phase == JOB_LIST {
+        return GoDone(ct_filled(mut ev, gathered[0], ir.slice_list(gathered, 1, list.len(gathered))))
+    }
     let at: u64 = int.widen(e.index)
     let n: u64 = int.widen(r.len)
     let mut vals: List[CtVal] = ir.empty_list()
@@ -1048,24 +1070,7 @@ fn ct_flow(m: source.syntax.Module, mut ev: CtEval, j: CtJob, r: CtStep) -> CtGo
         return GoEval(hi)
     }
     if p == JOB_INDEX {
-        return GoDone(match j.v {
-            CtGroup(start: start, len: len) => if x >= int.widen(len) {
-                CtBounds
-            } else {
-                CtOk(ev.pool[int.widen(start) + x])
-            },
-            CtBuffer(i) => if x >= list.len(ev.buffers[i]) {
-                CtBounds
-            } else {
-                CtOk(CtBits(int.widen(ev.buffers[i][x])))
-            },
-            CtList(i) => if x >= list.len(ev.lists[i]) {
-                CtBounds
-            } else {
-                CtOk(ev.lists[i][x])
-            },
-            _ => CtNonConst,
-        })
+        return GoDone(ct_part(ev, j.v, x))
     }
     GoDone(CtNonConst)
 }
@@ -1107,7 +1112,7 @@ fn ct_resume(
             other => GoDone(other),
         }
     }
-    if p == JOB_TUPLE || p == JOB_FIELDS || p == JOB_FORMAT {
+    if p == JOB_TUPLE || p == JOB_LIST || p == JOB_FIELDS || p == JOB_FORMAT {
         let items = ct_items_of(m, e)
         let CtOk(v) = r else { return ct_drop(mut ev, j.a, r) }
         ir.push(mut ev.ops, v)
@@ -1208,11 +1213,7 @@ fn ct_resume(
         return GoDone(CtReturn(ok))
     }
     if p == JOB_REPEAT {
-        return GoDone(ct_repeat(m, c, mut ev, e, v))
-    }
-    if p == JOB_APPEND {
-        let Call(args: args, ..) = source.syntax.expr(m, e) else { return GoDone(CtNonConst) }
-        return GoDone(ct_append(m, c, mut ev, args, c.kind[at] == LIST_PUSH, v))
+        return GoDone(ct_repeat(m, c, mut ev, e, j.v, v))
     }
     let CtBits(x) = v else { return GoDone(CtNonConst) }
     if p == JOB_SCOPE { return ct_scope(m, mut ev, e, x) }
@@ -1238,8 +1239,10 @@ fn ct_resume(
     GoDone(CtNonConst)
 }
 
-// `[x; n]` once `x` is `val`.
-fn ct_repeat(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, val: CtVal) -> CtStep {
+// `[x; n]` once `x` is `val`: an `Inline`, or the list whose storage `whole` reserved.
+fn ct_repeat(
+    m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, whole: CtVal, val: CtVal,
+) -> CtStep {
     let Repeat(value: x, count: k, ..) = source.syntax.expr(m, e) else { return CtNonConst }
     let Some(n) = repeat_count(m, k) else {
         return CtNonConst
@@ -1249,6 +1252,14 @@ fn ct_repeat(m: source.syntax.Module, c: Ctx, mut ev: CtEval, e: source.syntax.E
             return CtNonConst
         }
         if !ct_work(mut ev, n * size, 4096) { return CtOutOfTime }
+    }
+    if whole != CtUnit {
+        if n > CT_MAX_BYTES { return CtHost }
+        let Some(more) = ct_more(mut ev, whole, val, n) else { return CtNonConst }
+        return match ct_insert(mut ev, whole, 0, more) {
+            CtOk(_) => CtOk(whole),
+            other => other,
+        }
     }
     if list.len(ev.pool) + n > CT_MAX_POOL {
         return CtHost

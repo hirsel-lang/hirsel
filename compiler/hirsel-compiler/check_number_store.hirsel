@@ -1,7 +1,8 @@
 // The constant evaluator's storage: its locals, its value pool and its byte buffers,
 // with the MEM-24 logical charges a run admits against its MEM-34 byte budget.
 //
-// A buffer value is an immutable snapshot of one storage. A storage is live while a
+// A buffer or list value names one storage, which its one owner changes in place; a view
+// freezes it. Static text has capacity 0 and is copied before a change. A storage is live while a
 // root reaches it: a local of the run, or a statement temporary in `held` (LANG's
 // temporary lifetimes). Growth replaces a storage, so the old one dies at once.
 // `charged` bounds the live charge from above; a sweep makes it exact only when an
@@ -171,6 +172,14 @@ fn ct_charge(n: u64) -> u64 {
     n + (8 - n % 8) % 8
 }
 
+// The charge of `cap` elements of logical size `size`, or `2^64 - 1` past the word (MEM-22).
+fn ct_charge_of(cap: u64, size: u64) -> u64 {
+    match int.checked_mul(cap, size) {
+        Some(n) if n <= 18446744073709551608 => ct_charge(n),
+        _ => 18446744073709551615,
+    }
+}
+
 // A new byte storage of capacity `cap`, charged to the run.
 fn ct_storage(mut ev: CtEval, cap: u64) -> u64 {
     ct_storage_of(mut ev, cap, 1)
@@ -188,7 +197,7 @@ fn ct_storage_of(mut ev: CtEval, cap: u64, size: u64) -> u64 {
 
 // The capacity a collection grows to from `cap` to hold `needed` (MEM-24).
 fn ct_grown(cap: u64, needed: u64) -> u64 {
-    let doubled = if cap < 2 { 4u64 } else { 2 * cap }
+    let doubled = if cap < 2 { 4u64 } else { int.saturating_add(cap, cap) }
     if doubled < needed { needed } else { doubled }
 }
 
@@ -326,7 +335,10 @@ fn ct_copy(mut ev: CtEval, v: CtVal) -> CtStep {
             ct_list_snapshot(mut ev, take items, s)
         },
         CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) | CtFn(start: s, len: n, ..) => {
-            if !ct_reaches_buffer(ev, v) { return CtOk(v) }
+            if !ct_reaches_buffer(ev, v) {
+                ct_share(mut ev, v)
+                return CtOk(v)
+            }
             let mut items: List[CtVal] = ir.empty_list()
             for k in 0u64 .. int.widen(n) {
                 let item = ev.pool[int.widen(s) + k]
@@ -414,84 +426,291 @@ fn ct_format(c: Ctx, mut ev: CtEval, e: source.syntax.ExprId, fields: List[CtVal
     ct_snapshot(mut ev, take out, s)
 }
 
-fn ct_append(
+// The items an edit adds, as the sequence it changes holds them.
+type CtMore = MoreBytes(Bytes) | MoreItems(List[CtVal])
+
+// `count` copies of `x` for sequence `v`, or None when `v` cannot hold it.
+fn ct_more(mut ev: CtEval, v: CtVal, x: CtVal, count: u64) -> Option[CtMore] {
+    match v {
+        CtBuffer(_) => {
+            let CtBits(byte) = x else { return None }
+            if byte > 255 { return None }
+            let mut out: Bytes = ir.empty_list()
+            ir.fill(mut out, count, ir.narrow(byte))
+            Some(MoreBytes(take out))
+        }
+        CtList(_) => {
+            if count > 1 { ct_share(mut ev, x) }
+            let mut out: List[CtVal] = ir.empty_list()
+            ir.fill(mut out, count, x)
+            Some(MoreItems(take out))
+        }
+        _ => None,
+    }
+}
+
+// The items of `added` appended to sequence `v`: a scalar's UTF-8 or another sequence's items.
+fn ct_appended(mut ev: CtEval, v: CtVal, added: CtVal, scalar: bool) -> Option[CtMore] {
+    match (v, added) {
+        (CtBuffer(_), CtBits(x)) if scalar => {
+            let mut out: Bytes = ir.empty_list()
+            ct_utf8(mut out, x)
+            Some(MoreBytes(take out))
+        }
+        (CtBuffer(_), CtBuffer(j)) => Some(MoreBytes(ir.dup(ev.buffers[j]))),
+        (CtList(_), CtList(j)) => {
+            let items = ir.dup(ev.lists[j])
+            for item in items { ct_share(mut ev, item) }
+            Some(MoreItems(take items))
+        }
+        _ => None,
+    }
+}
+
+fn ct_more_len(more: CtMore) -> u64 {
+    match more {
+        MoreBytes(b) => list.len(b),
+        MoreItems(xs) => list.len(xs),
+    }
+}
+
+// The length of sequence `v`, its storage and its element size.
+fn ct_extent(ev: CtEval, v: CtVal) -> Option[(u64, u64, u64)] {
+    match v {
+        CtBuffer(i) => Some((list.len(ev.buffers[i]), ev.store[i], 1)),
+        CtList(i) => Some((list.len(ev.lists[i]), ev.list_store[i], ev.sizes[ev.list_store[i]])),
+        _ => None,
+    }
+}
+
+// Item `i` of a group, buffer or list.
+fn ct_part(ev: CtEval, v: CtVal, i: u64) -> CtStep {
+    match v {
+        CtGroup(start: s, len: n) => if i < int.widen(n) { CtOk(ev.pool[int.widen(s) + i]) } else { CtBounds },
+        CtBuffer(k) => if i < list.len(ev.buffers[k]) { CtOk(CtBits(int.widen(ev.buffers[k][i]))) } else { CtBounds },
+        CtList(k) => if i < list.len(ev.lists[k]) { CtOk(ev.lists[k][i]) } else { CtBounds },
+        _ => CtNonConst,
+    }
+}
+
+// Replace item `i` of sequence `v`, which holds it, by `x`.
+fn ct_put(mut ev: CtEval, v: CtVal, i: u64, x: CtVal) -> CtStep {
+    match (v, x) {
+        (CtBuffer(k), CtBits(byte)) if byte <= 255 => {
+            ev.buffers[k][i] = ir.narrow(byte)
+            CtOk(CtUnit)
+        }
+        (CtList(k), _) => {
+            ev.lists[k][i] = x
+            CtOk(CtUnit)
+        }
+        _ => CtNonConst,
+    }
+}
+
+// Sequence `v` with room for `more` items past its own (MEM-24).
+fn ct_room(mut ev: CtEval, v: CtVal, more: u64) -> CtStep {
+    let Some((n, old, size)) = ct_extent(ev, v) else { return CtNonConst }
+    let cap = ev.caps[old]
+    let needed = int.saturating_add(n, more)
+    if more == 0 || size == 0 || needed <= cap { return CtOk(v) }
+    let grown = ct_grown(cap, needed)
+    if !ct_admit(mut ev, ct_charge_of(grown, size)) { return CtBytes }
+    let s = ct_storage_of(mut ev, grown, size)
+    ct_retired(mut ev, old)
+    match v {
+        CtBuffer(i) if cap == 0 => {
+            let data = ir.dup(ev.buffers[i])
+            return ct_snapshot(mut ev, take data, s)
+        }
+        CtBuffer(i) => { ev.store[i] = s }
+        CtList(i) => { ev.list_store[i] = s }
+        _ => {}
+    }
+    CtOk(v)
+}
+
+// Put `more` into sequence `v` before its item `at`, in room it already has. The host bounds
+// all items together.
+fn ct_insert(mut ev: CtEval, v: CtVal, at: u64, more: CtMore) -> CtStep {
+    ev.byte_count += ct_more_len(more)
+    if ev.byte_count > CT_MAX_BYTES { return CtHost }
+    match (v, more) {
+        (CtBuffer(i), MoreBytes(added)) => {
+            let tail = ir.dup(ir.slice_list(ev.buffers[i], at, list.len(ev.buffers[i])))
+            ir.truncate(mut ev.buffers[i], at)
+            ir.extend(mut ev.buffers[i], added)
+            ir.extend(mut ev.buffers[i], tail)
+        }
+        (CtList(i), MoreItems(added)) => {
+            let tail = ir.dup(ir.slice_list(ev.lists[i], at, list.len(ev.lists[i])))
+            ir.truncate(mut ev.lists[i], at)
+            ir.extend(mut ev.lists[i], added)
+            ir.extend(mut ev.lists[i], tail)
+        }
+        _ => return CtNonConst,
+    }
+    CtOk(CtUnit)
+}
+
+// Whether core operation `kind` changes the sequence its first argument names.
+fn ct_edits(kind: u8) -> bool {
+    kind == LIST_PUSH || kind == LIST_APPEND || kind == LIST_INSERT || kind == LIST_POP || kind == LIST_SET
+        || kind == LIST_SWAP || kind == LIST_CLEAR || kind == LIST_TRUNCATE || kind == LIST_FILL
+        || kind == LIST_RESERVE || kind == STRING_RESERVE
+}
+
+// Run the edit `e` (SEM-4) of the local its first argument names over its evaluated arguments,
+// whose first stands for that local.
+fn ct_edit(
     m: source.syntax.Module,
     c: Ctx,
     mut ev: CtEval,
+    e: source.syntax.ExprId,
     args: source.syntax.Range,
-    push: bool,
-    value: CtVal,
+    vals: List[CtVal],
 ) -> CtStep {
+    let kind = c.kind[int.widen(e.index)]
     let local = c.target[int.widen(arg(m, args, 0).value.index)]
-    if let Some(CtList(i)) = ct_get(ev, local) {
-        if !push { return CtNonConst }
-        return ct_list_push(mut ev, local, i, value)
+    let Some(v) = ct_get(ev, local) else { return CtNonConst }
+    let Some((n, _, size)) = ct_extent(ev, v) else { return CtNonConst }
+    let last = list.len(vals) - 1
+    let k = match vals[if last > 0 { 1 } else { 0 }] {
+        CtBits(x) => x,
+        _ => 0,
     }
-    let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
-    let n = list.len(ev.buffers[i])
-    let scalar = c.types[int.widen(arg(m, args, 1).value.index)] == types.CHAR
-    let mut added: Bytes = ir.empty_list()
-    match value {
-        CtBits(x) if push && x <= 255 => ir.push(mut added, ir.narrow(x)),
-        CtBits(x) if scalar => ct_utf8(mut added, x),
-        CtBuffer(j) if !push => { added = ir.dup(ev.buffers[j]) }
-        _ => return CtNonConst,
+    if kind == LIST_POP || kind == LIST_CLEAR || kind == LIST_TRUNCATE {
+        let keep = if kind == LIST_POP { int.saturating_sub(n, 1) } else if kind == LIST_CLEAR { 0 } else { k }
+        if keep >= n { return CtOk(if kind == LIST_POP { CtTag(tag: 0, start: 0, len: 0) } else { CtUnit }) }
+        let lost = ct_part(ev, v, keep)
+        match v {
+            CtBuffer(i) => ir.truncate(mut ev.buffers[i], keep),
+            CtList(i) => ir.truncate(mut ev.lists[i], keep),
+            _ => {}
+        }
+        let CtOk(item) = lost else { return lost }
+        return if kind == LIST_POP { ct_tagged(mut ev, 1, item) } else { CtOk(CtUnit) }
     }
-    let extra = list.len(added)
-    if !push && !ct_work(mut ev, extra, 4096) { return CtOutOfTime }
-    if ev.byte_count + n + extra > CT_MAX_BYTES { return CtHost }
-    let old = ev.store[i]
-    let cap = ev.caps[old]
-    let mut s = old
-    if n + extra > cap {
-        let grown = ct_grown(cap, n + extra)
-        if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
-        s = ct_storage(mut ev, grown)
-        ct_retired(mut ev, old)
+    if kind == LIST_SET || kind == LIST_SWAP {
+        let CtOk(old) = ct_part(ev, v, k) else { return CtBounds }
+        if kind == LIST_SET {
+            ct_moved(m, c, mut ev, arg(m, args, 2).value)
+            return match ct_put(mut ev, v, k, vals[2]) {
+                CtOk(_) => CtOk(old),
+                other => other,
+            }
+        }
+        let CtBits(j) = vals[2] else { return CtNonConst }
+        let CtOk(other) = ct_part(ev, v, j) else { return CtBounds }
+        let _ = ct_put(mut ev, v, k, other)
+        return ct_put(mut ev, v, j, old)
     }
-    let mut next = ir.dup(ev.buffers[i])
-    ir.extend(mut next, added)
-    let CtOk(v) = ct_snapshot(mut ev, take next, s) else { return CtHost }
-    if !ct_set(mut ev, local, v) { return CtNonConst }
-    CtOk(CtUnit)
+    if kind == LIST_INSERT && k > n { return CtBounds }
+    let mut more: Option[CtMore] = None
+    let mut count = if kind == LIST_PUSH || kind == LIST_INSERT { 1 } else { k }
+    if kind == LIST_APPEND {
+        more = ct_appended(mut ev, v, vals[1], c.types[int.widen(arg(m, args, 1).value.index)] == types.CHAR)
+        count = match more {
+            Some(added) => ct_more_len(added),
+            None => return CtNonConst,
+        }
+    }
+    if kind == LIST_APPEND || kind == LIST_FILL {
+        let Some(units) = int.checked_mul(count, size) else { return CtOutOfTime }
+        if !ct_work(mut ev, units, 4096) { return CtOutOfTime }
+    }
+    let grown = match ct_room(mut ev, v, count) {
+        CtOk(grown) => grown,
+        CtBytes if kind == LIST_RESERVE && c.types[int.widen(e.index)] != types.UNIT && !ev.ended => {
+            return ct_refusal(mut ev)
+        }
+        other => return other,
+    }
+    if grown != v && !ct_set(mut ev, local, grown) { return CtNonConst }
+    if kind == LIST_RESERVE || kind == STRING_RESERVE {
+        return if c.types[int.widen(e.index)] == types.UNIT { CtOk(CtUnit) } else { ct_tagged(mut ev, 0, CtUnit) }
+    }
+    if kind != LIST_APPEND {
+        if count > CT_MAX_BYTES { return CtHost }
+        more = ct_more(mut ev, grown, vals[last], count)
+    }
+    if kind == LIST_PUSH || kind == LIST_INSERT { ct_moved(m, c, mut ev, arg(m, args, last).value) }
+    match more {
+        Some(added) => ct_insert(mut ev, grown, if kind == LIST_INSERT { k } else { n }, added),
+        None => CtNonConst,
+    }
 }
 
-// Push `value` onto list `i`, the value of `local`, growing its storage by MEM-24.
-fn ct_list_push(mut ev: CtEval, local: u32, i: u64, value: CtVal) -> CtStep {
-    let n = list.len(ev.lists[i])
-    if ev.byte_count + n + 1 > CT_MAX_BYTES { return CtHost }
-    let old = ev.list_store[i]
-    let cap = ev.caps[old]
-    let size = ev.sizes[old]
-    let mut s = old
-    if n + 1 > cap {
-        let grown = ct_grown(cap, n + 1)
-        if !ct_admit(mut ev, ct_charge(grown * size)) { return CtBytes }
-        s = ct_storage_of(mut ev, grown, size)
-        ct_retired(mut ev, old)
-    }
-    let mut next = ir.dup(ev.lists[i])
-    ir.push(mut next, value)
-    let CtOk(v) = ct_list_snapshot(mut ev, take next, s) else { return CtHost }
-    if !ct_set(mut ev, local, v) { return CtNonConst }
-    CtOk(CtUnit)
+// An empty sequence of type `ty` at capacity `cap`, or None for no list or text.
+fn ct_sequence(m: source.syntax.Module, c: Ctx, mut ev: CtEval, ty: u32, cap: u64) -> CtStep {
+    let element = if ty == types.STRING { Some(types.U8) } else { types.element(c.tys, ty) }
+    let Some(t) = element else { return CtNonConst }
+    let Some(size) = types.logical_size(m, c.tys, c.field_ty, t) else { return CtNonConst }
+    if !ct_admit(mut ev, ct_charge_of(cap, size)) { return CtBytes }
+    let s = ct_storage_of(mut ev, if size == 0 { 0 } else { cap }, size)
+    if t == types.U8 { ct_snapshot(mut ev, ir.empty_list(), s) } else { ct_list_snapshot(mut ev, ir.empty_list(), s) }
 }
 
-// Leave the capacity of string `local` at least its length and `n` (core: `reserve`).
-fn ct_reserve(mut ev: CtEval, local: u32, n: u64) -> CtStep {
-    let Some(CtBuffer(i)) = ct_get(ev, local) else { return CtNonConst }
-    let len = list.len(ev.buffers[i])
-    let old = ev.store[i]
-    let cap = ev.caps[old]
-    if len + n <= cap { return CtOk(CtUnit) }
-    let grown = ct_grown(cap, len + n)
-    if !ct_admit(mut ev, ct_charge(grown)) { return CtBytes }
-    let s = ct_storage(mut ev, grown)
-    ct_retired(mut ev, old)
-    let data = ir.dup(ev.buffers[i])
-    let CtOk(v) = ct_snapshot(mut ev, take data, s) else { return CtHost }
-    if !ct_set(mut ev, local, v) { return CtNonConst }
-    CtOk(CtUnit)
+// Fill the empty sequence `v` of a list literal with its evaluated `items`.
+fn ct_filled(mut ev: CtEval, v: CtVal, items: List[CtVal]) -> CtStep {
+    let more = match v {
+        CtBuffer(_) => {
+            let mut out: Bytes = ir.empty_list()
+            for item in items {
+                let CtBits(byte) = item else { return CtNonConst }
+                ir.push(mut out, ir.narrow(byte))
+            }
+            MoreBytes(take out)
+        }
+        _ => MoreItems(ir.dup(items)),
+    }
+    match ct_insert(mut ev, v, 0, more) {
+        CtOk(_) => CtOk(v),
+        other => other,
+    }
+}
+
+// Take the work steps of cloning `v`, of type `ty` (MEM-30): each sequence's element bytes, and the
+// length of each whose elements own storage.
+fn ct_clone_work(m: source.syntax.Module, c: Ctx, mut ev: CtEval, ty: u32, v: CtVal) -> bool {
+    match v {
+        CtBuffer(i) => {
+            let n = list.len(ev.buffers[i])
+            ct_work(mut ev, n, 4096)
+        }
+        CtList(i) => {
+            let Some(t) = types.element(c.tys, ty) else { return false }
+            let n = list.len(ev.lists[i])
+            let size = ev.sizes[ev.list_store[i]]
+            if !ct_work(mut ev, n * size, 4096) { return false }
+            if types.plain(m, c.tys, c.field_ty, t) { return true }
+            if !ct_work(mut ev, n, 4) { return false }
+            for k in 0u64 .. n {
+                let item = ev.lists[i][k]
+                if !ct_clone_work(m, c, mut ev, t, item) { return false }
+            }
+            true
+        }
+        CtGroup(start: s, len: n) | CtTag(start: s, len: n, ..) => {
+            if !ct_reaches_buffer(ev, v) { return true }
+            let mut parts: List[u32] = ir.empty_list()
+            if let Some((element, _)) = types.inline_parts(c.tys, ty) {
+                ir.fill(mut parts, int.widen(n), element)
+            } else {
+                let tag = match v {
+                    CtTag(tag: t, ..) => t,
+                    _ => 0,
+                }
+                parts = types.payload(m, c.tys, c.field_ty, ty, tag)
+            }
+            for k in 0u64 .. list.len(parts) {
+                let item = ev.pool[int.widen(s) + k]
+                if !ct_clone_work(m, c, mut ev, parts[k], item) { return false }
+            }
+            true
+        }
+        _ => true,
+    }
 }
 
 // Append scalar `x` encoded as UTF-8.
