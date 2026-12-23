@@ -118,7 +118,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 | Name | Measures |
 |---|---|
-| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, and replies alone and under contention |
+| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds and ordered fan-out |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
 | `app` | Place requests to a running server |
@@ -131,6 +131,21 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
+
+In `runtime`, the engines of these rows are variants of one loop or fan-out, so they take turns:
+
+| Row | Engines |
+|---|---|
+| `steps-sum` | The sum of 0 through 65,535 in a plain loop: `none` without a step bound, `fixed` with room to spare, `exact` with just enough steps, `short` with one too few, and `setup` for the part every engine pays before its loop |
+| `steps-codec` | The same, with a record encoded and decoded for each number |
+| `fanout` | `std.task.each_ordered` over 4,096 items at widths 1, 4 and 8 |
+| `fanout-stop` | The same, with a sink that refuses item 2,048 |
+
+A change that moves `steps-sum` and not `steps-codec` is in the code of the loop. These rows
+count `instructions:u` on one CPU, and the same names with `-time` measure wall time. The
+fan-outs of `fanout-time` and `fanout-stop-time` have four CPUs. The separate rows
+`steps-check`, `fanout-check` and `fanout-stop-check` measure nothing: they find where a refused
+loop stopped and how each item ended.
 
 `pinned` builds the same source with each bundle's compiler. Its `frozen-SHA`
 engines are the standard library's DEFLATE and Zstd as they were at that commit,

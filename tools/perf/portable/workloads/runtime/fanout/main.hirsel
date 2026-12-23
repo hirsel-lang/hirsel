@@ -1,0 +1,212 @@
+// Prices `std.task.each_ordered` and prints one JSON object.
+//
+//   run WIDTH ITEMS ROUNDS            hand every result to the sink in order.
+//   stop WIDTH ITEMS ROUNDS AT        the sink refuses item AT. Later items wait until cancelled.
+//   check WIDTH ITEMS ROUNDS [AT]     the same, with a connection in each item that shows how it ended.
+//
+// Early items of every eight take longer, so units on several CPUs finish out of order.
+// Every mode checks the order, the width, the calls to the sink and the refund.
+
+const BUDGET: u64 = 65536
+
+/// More than the fan-out's own charges, and less than one more unit would need.
+const SLACK: u64 = 32768
+
+const NEVER: u64 = 18446744073709551615
+
+const USAGE: u8 = 2u8
+
+const WRITE: u8 = 74u8
+
+type Item: cross {
+    id: u64,
+    wait: bool,
+    ended: Option[Client[u64]]
+}
+
+fn mix(id: u64) -> u64 {
+    let mut x = id
+    for _ in 0u64 .. (8 - id % 8) * 64 {
+        x = int.wrapping_add(int.wrapping_mul(x, 6364136223846793005u64), 1u64)
+    }
+    x
+}
+
+fn never() waits {
+    let (_to, from) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let _ = conn.receive(from)
+    fail("an idle connection answered")
+}
+
+fn work(take item: Item) -> u64 waits {
+    if item.wait {
+        never()
+    }
+    let value = mix(item.id)
+    if let Some(to) = item.ended {
+        result.unwrap(conn.try_send(to, item.id))
+    }
+    value
+}
+
+fn unused() -> u64 {
+    match task.give_back(bytes NEVER) {
+        Ok(()) => fail("gave back more than there is"),
+        Error(c) => c.available,
+    }
+}
+
+type Tally: plain {
+    admitted: u64,
+    accepted: u64,
+    peak: u64,
+    order: u64,
+    refused: bool
+}
+
+fn fan(t: Tasks, width: u64, items: u64, at: u64, mut starts: List[Client[u64]]) -> Tally waits {
+    let state = cell.new(Tally(admitted: 0, accepted: 0, peak: 0, order: 0, refused: false))
+    let ran = bound bytes width * BUDGET + SLACK {
+        std.task.each_ordered(
+            t,
+            width,
+            fn() -> Option[std.task.Work[Item]] waits {
+                let mut n = cell.get(state)
+                if n.refused {
+                    fail("asked for work after the sink failed")
+                }
+                if n.admitted == items {
+                    return None
+                }
+                let id = n.admitted
+                n.admitted += 1
+                n.peak = std.order.max(n.peak, n.admitted - n.accepted)
+                cell.set(state, n)
+                let ended = list.pop(mut starts)
+                Some(std.task.Work(
+                    budget: BUDGET,
+                    input: Item(id: id, wait: id > at, ended: take ended),
+                ))
+            },
+            work,
+            fn(take value: u64) -> Result[(), u64] waits {
+                let mut n = cell.get(state)
+                if n.refused {
+                    fail("called the sink after it failed")
+                }
+                if n.accepted == at {
+                    n.refused = true
+                    cell.set(state, n)
+                    return Error(value)
+                }
+                n.accepted += 1
+                n.order = (n.order * 31 + value % 4294967296) % 4294967296
+                cell.set(state, n)
+                Ok(())
+            },
+        )
+    }
+    let n = cell.get(state)
+    match result.unwrap(take ran) {
+        Ok(done) => assert(!n.refused && done == items && n.accepted == items),
+        Error(
+            Sink(i, value),
+        ) => assert(n.refused && i == at && n.accepted == at && value == mix(at)),
+        Error(_) => fail("a unit was refused or failed"),
+    }
+    assert(n.peak <= width && n.admitted - n.accepted <= width)
+    n
+}
+
+type Watch {
+    starts: List[Client[u64]],
+    ends: List[Inbox[u64]]
+}
+
+/// One connection for each item, made before the fan-out so that its limit funds only units.
+/// The last start is item 0's.
+fn watch(items: u64) -> Watch {
+    let mut w = Watch(starts: [], ends: [])
+    for _ in 0u64 .. items {
+        let (to, from) = result.unwrap(conn.new::[u64](2, bytes 0))
+        list.push(mut w.starts, take to)
+        list.push(mut w.ends, take from)
+    }
+    list.reverse(mut w.starts)
+    w
+}
+
+/// Every unit has been joined when the fan-out returns, so each admitted item's connection is
+/// closed. It holds the item's number once if the item finished, and nothing if it was cancelled.
+fn cancelled(ends: List[Inbox[u64]], n: Tally, at: u64) -> u64 {
+    let mut count = 0u64
+    for id in 0u64 .. n.admitted {
+        if id <= at {
+            match conn.try_receive(ends[id]) {
+                Ok(got) => assert(got == id),
+                Error(_) => fail("an item before the failure did not finish"),
+            }
+        } else {
+            count += 1
+        }
+        match conn.try_receive(ends[id]) {
+            Error(Closed) => (),
+            Error(Empty) => fail("an item outlived the fan-out"),
+            _ => fail("an item ended twice"),
+        }
+    }
+    count
+}
+
+fn number(argv: Args, i: u64) -> Option[u64] {
+    let Some(word) = args.get(argv, i) else {
+        return None
+    }
+    let n: Result[u64, ParseError] = int.parse(word)
+    result.ok(n)
+}
+
+pub fn main(argv: Args, t: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let (
+        Some(mode),
+        Some(width),
+        Some(items),
+        Some(rounds),
+    ) = (args.get(argv, 0), number(argv, 1), number(argv, 2), number(argv, 3)) else {
+        return Error(Exit(status: USAGE))
+    }
+    let at = match (view mode, number(argv, 4)) {
+        ("run", None) | ("check", None) => NEVER,
+        ("stop", Some(at)) | ("check", Some(at)) if at < items => at,
+        _ => return Error(Exit(status: USAGE)),
+    }
+    let mut last = Tally(admitted: 0, accepted: 0, peak: 0, order: 0, refused: false)
+    let mut stopped = 0u64
+    let before = unused()
+    for _ in 0u64 .. rounds {
+        if mode == "check" {
+            let mut w = watch(items)
+            last = fan(t, width, items, at, mut w.starts)
+            stopped = cancelled(w.ends, last, at)
+        } else {
+            let mut starts: List[Client[u64]] = []
+            last = fan(t, width, items, at, mut starts)
+        }
+        if unused() != before {
+            fail("the fan-out kept some of its reservation")
+        }
+    }
+    let mut j = std.json.builder()
+    std.json.begin_object(mut j)
+    std.json.builder_field_u64(mut j, "admitted", last.admitted)
+    std.json.builder_field_u64(mut j, "accepted", last.accepted)
+    std.json.builder_field_u64(mut j, "peak", last.peak)
+    std.json.builder_field_u64(mut j, "order", last.order)
+    std.json.builder_field_u64(mut j, "total_accepted", last.accepted * rounds)
+    if mode == "check" {
+        std.json.builder_field_u64(mut j, "cancelled", stopped)
+    }
+    std.json.end_object(mut j)
+    stdout.write(out, "\(std.json.finish_builder(take j))\n") ?=> |_| Exit(status: WRITE)
+    Ok(())
+}
