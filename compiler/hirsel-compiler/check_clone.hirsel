@@ -141,3 +141,174 @@ fn clone_function(m: source.syntax.Module, c: Ctx, ty: u32) -> Option[u32] {
     }
     None
 }
+
+type StorageUse: key = CopyValue | CloneValue | CellElement | Environment
+
+fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -> bool {
+    storage_forbidden(m, c.tys, c.field_ty, t, use)
+}
+
+fn storage_forbidden(
+    m: source.syntax.Module, tys: List[types.TypeRow], field_ty: List[u32], t: u32, use: StorageUse,
+) -> bool {
+    let mut pending: List[u32] = [t]
+    let mut seen: List[u32] = ir.empty_list()
+    loop {
+        let Some(x) = ir.pop(mut pending) else {
+            break
+        }
+        // Args and Causes are opaque data, not capabilities or resources: a cell or an owning
+        // closure's environment holds them.
+        if (use == CellElement || use == Environment) && (x == types.ARGS || x == types.CAUSES) {
+            continue
+        }
+        // `Cores`, a host file and a clock hand are resources a copy cannot duplicate.
+        if (use == CellElement || use == Environment) && types.is_grant(x) || x >= types.CORES && x <= types.CLOCK_HAND {
+            return true
+        }
+        if types.is_owned_handle(x) || types.is_held(x) {
+            return true
+        }
+        if int.widen(x) < types.FIRST_COMPOSITE {
+            continue
+        }
+        let mut visited = false
+        for i in 0u64 .. list.len(seen) {
+            visited = visited || seen[i] == x
+        }
+        if visited {
+            continue
+        }
+        ir.push(mut seen, x)
+        match tys[int.widen(x)] {
+            types.Stream(role: k, ..) if k != types.CHILD => return true,
+            types.Formal(index: i, bounds: bs) => {
+                if use == CellElement || use == Environment {
+                    if !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert") {
+                        return true
+                    }
+                } else if !formal_bound(m, i, bs, "plain")
+                    && (use == CopyValue || !formal_bound(m, i, bs, "shareable")
+                        && !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert")) {
+                    return true
+                }
+            }
+            types.SenderOf(el) | types.ReceiverOf(el) | types.LatestOf(el) if use == Environment => if x == t { ir.push(mut pending, el) },
+            types.CellOf(el) if use == Environment => ir.push(mut pending, el),
+            types.CellOf(_) if use != CellElement => return true,
+            types.ArcOf(el) | types.SharedOf(el) if use == CellElement || use == Environment => ir.push(mut pending, el),
+            types.OptionViewOf(..) | types.RegionParam | types.CompactRef(..) => return true,
+            types.SecretOf(_) | types.ServedOf(_) | types.CallOf(_) | types.CodeOf(_)
+                | types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
+                | types.TaskOf(_) | types.TaskSetOf(_) | types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) => return true,
+            types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN
+                && !(use == Environment && types.owning_scope(sc)) => return true,
+            types.SumOf(x) if m.sums[int.widen(x)].is_scoped => return true,
+            types.RecordOf(r) if m.records[int.widen(r)].is_resource
+                || m.records[int.widen(r)].is_scoped => return true,
+            types.BoxOf(el) | types.ListOf(el) | types.DequeOf(el) | types.ColumnsOf(el)
+                | types.InlineOf(element: el, ..) => ir.push(mut pending, el),
+            types.MapOf(k: k, v: v) => {
+                ir.push(mut pending, k)
+                ir.push(mut pending, v)
+            }
+            _ => {
+                let n = if types.is_product(tys, x) { 1u32 } else { types.tags(m, tys, x) }
+                for tag in 0u32 .. n {
+                    ir.extend(mut pending, types.payload(m, tys, field_ty, x, tag))
+                }
+            }
+        }
+    }
+    false
+}
+
+// A `?` at `at` whose operand `place` keeps its owner, and the names bound to its payload.
+type Tried { at: source.syntax.ExprId, place: source.syntax.ExprId, names: List[u32] }
+
+/// Whether `e` is a `?` whose payload is a value of its own. Where the operand keeps its
+/// owner, whatever outlives or changes the payload needs a copy. A call that lends its
+/// payload still lends it here, as does a place whose payload no copy can duplicate.
+pub fn copies_tried(m: source.syntax.Module, c: Checked, e: source.syntax.ExprId) -> bool {
+    tried_copies(m, c.tys, c.field_ty, c.kind, c.types, e)
+}
+
+fn tried_copies(
+    m: source.syntax.Module, tys: List[types.TypeRow], field_ty: List[u32], kind: List[u8], typed: List[u32],
+    e: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let Try(value: v, ..) = source.syntax.expr(m, e) else { return false }
+    if kind[at] == UNWRAP_VIEW { return false }
+    match source.syntax.expr(m, v) {
+        Call(..) => false,
+        Try(..) => tried_copies(m, tys, field_ty, kind, typed, v),
+        _ => !storage_forbidden(m, tys, field_ty, typed[at], CloneValue),
+    }
+}
+
+// Record the `?` at `e` when its owning payload comes from a place that keeps its owner.
+fn note_tried(m: source.syntax.Module, c: Ctx, mut w: Flow, e: source.syntax.ExprId, take names: List[u32]) {
+    let mut place = e
+    loop {
+        let Try(value: x, ..) = source.syntax.expr(m, place) else { break }
+        place = x
+    }
+    if place != e && borrowed(m, c, w, place) && owning_type(m, c, c.types[int.widen(e.index)])
+        && tried_copies(m, c.tys, c.field_ty, c.kind, c.types, e) {
+        ir.push(mut w.tried, Tried(at: e, place: place, names: take names))
+    }
+}
+
+// The owning names that an arm of a `match` on the `?` at `x` binds.
+fn note_tried_arm(m: source.syntax.Module, c: Ctx, mut w: Flow, x: source.syntax.ExprId, p: source.syntax.PatId) {
+    let mut slots: List[u32] = ir.empty_list()
+    pattern_slots(m, c, p, mut slots)
+    let mut names: List[u32] = ir.empty_list()
+    for s in slots {
+        if owning_type(m, c, c.local_ty[int.widen(s)]) { ir.push(mut names, s) }
+    }
+    if !list.is_empty(names) { note_tried(m, c, mut w, x, take names) }
+}
+
+// At the end of a body, a name of a payload that the body only reads stays lent when its place
+// cannot change. Any other payload is a copy, which a `noalloc` body cannot make.
+fn settle_tried(m: source.syntax.Module, c: Ctx, mut w: Flow, noalloc: bool) -> Result[(), Refusal] {
+    let tried = replace(mut w.tried, ir.empty_list())
+    for t in tried {
+        let mut reads = !list.is_empty(t.names) && still_place(m, c, w, t.place)
+        for s in t.names {
+            reads = reads && !c.local_mut[int.widen(s)] && whole_owner(c, w, s)
+        }
+        if reads {
+            ir.extend(mut w.lent, ir.dup(t.names))
+        } else if noalloc {
+            return Error(refuse(m, token_of(m, t.at), "LANG-8", "a `noalloc` function copies the value that `?` reads"))
+        }
+    }
+    Ok(())
+}
+
+fn lend_tried(mut c: Ctx, names: List[u32]) {
+    for s in names { c.local_view[int.widen(s)] = true }
+}
+
+// Whether the body neither moves nor captures the slot `s`.
+fn whole_owner(c: Ctx, w: Flow, s: u32) -> bool {
+    if w.moves[int.widen(s) - w.base].len != 0 { return false }
+    for f in c.lifted {
+        if holds(f.captures, s) { return false }
+    }
+    true
+}
+
+// Whether nothing in the body can write or move the root of `place`.
+fn still_place(m: source.syntax.Module, c: Ctx, w: Flow, place: source.syntax.ExprId) -> bool {
+    let Some(s) = root_local(m, c, place) else { return false }
+    let k = int.widen(s) - w.base
+    if c.local_mut[int.widen(s)] { return false }
+    if w.owning[k] { return whole_owner(c, w, s) }
+    w.param_parts[k] || w.items[k]
+        || k >= w.first && k - w.first < int.widen(w.params.len)
+            && m.params[low(w.params) + k - w.first].mode == source.syntax.PLAIN
+}

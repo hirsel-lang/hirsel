@@ -58,6 +58,9 @@ type Flow {
     held: List[Held],
     call_holds: List[CallHold],
     scalar_calls: List[u32],
+    // Each `?` that reads a place which keeps its owner, and the names that stay lent.
+    tried: List[Tried],
+    lent: List[u32],
     // One past the last slot that reads a place.
     seen: u64
 }
@@ -216,6 +219,8 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         held: ir.empty_list(),
         call_holds: ir.empty_list(),
         scalar_calls: ir.empty_list(),
+        tried: ir.empty_list(),
+        lent: ir.empty_list(),
         seen: 0,
     )
     ir.fill(mut w.owning, n, false);
@@ -239,12 +244,16 @@ fn moves(m: source.syntax.Module, mut c: Ctx, f: u64, base: u64, end: u64) -> Re
     c.demand.body = Some(def.body)
     let sources = result_regions(m, def)?
     if list.is_empty(sources) {
-        return move_body(m, mut c, f, base, end, source.syntax.NO_TOKEN, view_parameter(m, def)?)
+        let lent = move_body(m, mut c, f, base, end, source.syntax.NO_TOKEN, view_parameter(m, def)?)?
+        lend_tried(mut c, lent)
+        return Ok(())
     }
+    let mut lent: List[u32] = ir.empty_list()
     // Trace each region separately. A union of the roots would accept swapped fields.
     for source in sources {
-        move_body(m, mut c, f, base, end, source.0, Some(source.1))?
+        lent = move_body(m, mut c, f, base, end, source.0, Some(source.1))?
     }
+    lend_tried(mut c, lent)
     Ok(())
 }
 
@@ -273,7 +282,7 @@ fn move_body(
     end: u64,
     region_name: u32,
     root: Option[u64],
-) -> Result[(), Refusal] {
+) -> Result[List[u32], Refusal] {
     let n = end - base
     let mut w = parameter_flow(m, c, f, base, end)
     let def = m.functions[f]
@@ -297,7 +306,8 @@ fn move_body(
     if def.noalloc {
         cleanup_slots(m, mut c, w)?
     }
-    Ok(())
+    settle_tried(m, c, mut w, def.noalloc)?
+    Ok(replace(mut w.lent, ir.empty_list()))
 }
 
 fn cleanup_bound(m: source.syntax.Module, mut c: Ctx, at: u32, ty: u32) -> Result[(), Refusal] {
@@ -583,7 +593,14 @@ fn walk(
             }
             let consumes = !gives_view && !borrowed(m, c, w, x) && !fresh_scoped(m, c, x)
                 && owning_type(m, c, c.types[int.widen(x.index)])
-            walk(m, mut c, mut w, x, consumes)?
+            let named = w.let_value == e.index && w.let_bind != NONE
+            let names: List[u32] = if named { [w.let_bind] } else { ir.empty_list() }
+            let reaches = walk(m, mut c, mut w, x, consumes)?
+            // The `?` of a `??` counts once.
+            let n = list.len(w.tried)
+            if n > 0 && w.tried[n - 1].at == x { let _ = ir.pop(mut w.tried) }
+            if moving { note_tried(m, c, mut w, e, take names) }
+            reaches
         }
         TryMap(value: x, mapper: f, param: p, ..) => {
             let gives_view = view_try(m, c, w, e)
@@ -645,6 +662,7 @@ fn walk(
                         }
                     }
                 }
+                note_tried_arm(m, c, mut w, x, a.pattern)
                 let active = list.len(w.active)
                 pattern_slots(m, c, a.pattern, mut w.active)
                 let frozen = list.len(c.frozen)
@@ -1911,79 +1929,4 @@ fn template_inline(
         template_inline(m, mut c, unit, g, m.type_args[i], bounds)?
     }
     Ok(())
-}
-
-type StorageUse: key = CopyValue | CloneValue | CellElement | Environment
-
-fn forbidden_storage(m: source.syntax.Module, c: Ctx, t: u32, use: StorageUse) -> bool {
-    let mut pending: List[u32] = [t]
-    let mut seen: List[u32] = ir.empty_list()
-    loop {
-        let Some(x) = ir.pop(mut pending) else {
-            break
-        }
-        // Args and Causes are opaque data, not capabilities or resources: a cell or an owning
-        // closure's environment holds them.
-        if (use == CellElement || use == Environment) && (x == types.ARGS || x == types.CAUSES) {
-            continue
-        }
-        // `Cores`, a host file and a clock hand are resources a copy cannot duplicate.
-        if (use == CellElement || use == Environment) && types.is_grant(x) || x >= types.CORES && x <= types.CLOCK_HAND {
-            return true
-        }
-        if types.is_owned_handle(x) || types.is_held(x) {
-            return true
-        }
-        if int.widen(x) < types.FIRST_COMPOSITE {
-            continue
-        }
-        let mut visited = false
-        for i in 0u64 .. list.len(seen) {
-            visited = visited || seen[i] == x
-        }
-        if visited {
-            continue
-        }
-        ir.push(mut seen, x)
-        match c.tys[int.widen(x)] {
-            types.Stream(role: k, ..) if k != types.CHILD => return true,
-            types.Formal(index: i, bounds: bs) => {
-                if use == CellElement || use == Environment {
-                    if !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert") {
-                        return true
-                    }
-                } else if !formal_bound(m, i, bs, "plain")
-                    && (use == CopyValue || !formal_bound(m, i, bs, "shareable")
-                        && !formal_bound(m, i, bs, "codec") && !formal_bound(m, i, bs, "inert")) {
-                    return true
-                }
-            }
-            types.SenderOf(el) | types.ReceiverOf(el) | types.LatestOf(el) if use == Environment => if x == t { ir.push(mut pending, el) },
-            types.CellOf(el) if use == Environment => ir.push(mut pending, el),
-            types.CellOf(_) if use != CellElement => return true,
-            types.ArcOf(el) | types.SharedOf(el) if use == CellElement || use == Environment => ir.push(mut pending, el),
-            types.OptionViewOf(..) | types.RegionParam | types.CompactRef(..) => return true,
-            types.SecretOf(_) | types.ServedOf(_) | types.CallOf(_) | types.CodeOf(_)
-                | types.SenderOf(_) | types.ReceiverOf(_) | types.ClientOf(_) | types.InboxOf(_)
-                | types.TaskOf(_) | types.TaskSetOf(_) | types.LatestOf(_) | types.PublisherOf(_) | types.ReaderOf(_) => return true,
-            types.CallableOf(scope: sc, ..) if sc != source.syntax.PLAIN
-                && !(use == Environment && types.owning_scope(sc)) => return true,
-            types.SumOf(x) if m.sums[int.widen(x)].is_scoped => return true,
-            types.RecordOf(r) if m.records[int.widen(r)].is_resource
-                || m.records[int.widen(r)].is_scoped => return true,
-            types.BoxOf(el) | types.ListOf(el) | types.DequeOf(el) | types.ColumnsOf(el)
-                | types.InlineOf(element: el, ..) => ir.push(mut pending, el),
-            types.MapOf(k: k, v: v) => {
-                ir.push(mut pending, k)
-                ir.push(mut pending, v)
-            }
-            _ => {
-                let n = if types.is_product(c.tys, x) { 1u32 } else { types.tags(m, c.tys, x) }
-                for tag in 0u32 .. n {
-                    ir.extend(mut pending, types.payload(m, c.tys, c.field_ty, x, tag))
-                }
-            }
-        }
-    }
-    false
 }
