@@ -223,6 +223,17 @@ pub fn same_saved_inputs(a: workspace.Provider, b: workspace.Provider) -> bool {
     true
 }
 
+// The projects of one sync. They move out of the state, so an edit never copies a checked project.
+type Candidates {
+    projects: List[Project],
+    // The revision each project returns to unless its check completes.
+    back: List[Back],
+    // How many plans each project had.
+    plans: List[u64],
+}
+
+type Back = Checked | Edited(workspace.Revision) | Replaced(Project) | Opened
+
 fn sync(
     root: Dir,
     out: Stdout,
@@ -258,8 +269,10 @@ fn sync(
             list.push(mut wanted, (take key, detached))
         }
     }
-    let mut next: List[Project] = list.new()
-    for p in st.projects {
+    let mut c = Candidates(projects: [], back: [], plans: [])
+    let mut closed: List[Project] = []
+    let held = replace(mut st.projects, [])
+    for take p in held {
         let mut keep = false
         for (k, d) in wanted {
             if k == p.key && d == p.detached {
@@ -268,35 +281,93 @@ fn sync(
             }
         }
         if keep {
-            list.push(mut next, clone(p))
+            list.push(mut c.projects, take p)
+            list.push(mut c.back, Checked)
+        } else {
+            list.push(mut closed, take p)
         }
     }
     for (k, d) in wanted {
         let mut found = false
-        for p in next {
+        for p in c.projects {
             if p.key == k {
                 found = true
                 break
             }
         }
         if !found {
-            list.push(mut next, new_project(clone(k), d))
+            list.push(mut c.projects, new_project(clone(k), d))
+            list.push(mut c.back, Opened)
         }
     }
-    let interruptible = !list.is_empty(st.dirty)
-    let mut retained: List[u64] = []
-    for i in 0u64 .. list.len(next) {
-        if interruptible && superseded(input, mut r) {
-            return Ok(false)
+    let Some(
+        take configs,
+    ) = check_projects(root, input, mut r, mut st, refresh, changed, mut c) else {
+        st.projects = previous(take c)
+        for take p in closed {
+            list.push(mut st.projects, take p)
         }
-        let mut reopen = refresh != Overlay || !next[i].opened
+        return Ok(false)
+    }
+    st.projects = replace(mut c.projects, [])
+    st.configs = take configs
+    st.dirty = []
+    publish_all(out, input, mut r, mut st)
+}
+
+// The projects after an interrupted sync: each one whose check completed, and the others as they
+// were. A project that was never checked is opened again by the next sync.
+fn previous(take c: Candidates) -> List[Project] {
+    let Candidates(projects: take projects, back: take back, plans: take plans) = take c
+    let mut kept: List[Project] = []
+    let mut undo = take back
+    let mut i = 0u64
+    for take p in projects {
+        let mut was = take p
+        match replace(mut undo[i], Checked) {
+            Checked => (),
+            Edited(take revision) => workspace.restore_revision(mut was.prov, take revision),
+            Replaced(take old) => {
+                was = take old
+            },
+            Opened => {
+                i += 1
+                continue
+            },
+        }
+        if i < list.len(plans) {
+            list.truncate(mut was.plans, plans[i])
+        }
+        list.push(mut kept, take was)
+        i += 1
+    }
+    take kept
+}
+
+// Checks the changed projects and every open configuration, or returns None when a newer edit
+// arrives first.
+fn check_projects(
+    root: Dir,
+    input: Stdin,
+    mut r: protocol.StreamReader,
+    mut st: State,
+    refresh: Refresh,
+    changed: Map[String, String],
+    mut c: Candidates,
+) -> Option[List[config.CachedConfig]] waits {
+    let interruptible = !list.is_empty(st.dirty)
+    for i in 0u64 .. list.len(c.projects) {
+        if interruptible && superseded(input, mut r) {
+            return None
+        }
+        let mut reopen = refresh != Overlay || !c.projects[i].opened
         let mut edits: List[compiler.WorkspaceEdit] = []
         if !reopen {
             for doc in st.docs {
                 let Some(key) = map.get(changed, doc.path) else {
                     continue
                 }
-                if key != next[i].key {
+                if key != c.projects[i].key {
                     continue
                 }
                 if is_manifest(doc.path) {
@@ -306,7 +377,7 @@ fn sync(
                 if config.is_config(doc.path) {
                     continue
                 }
-                let Some((dir, inner)) = member_for_path(next[i], doc.path) else {
+                let Some((dir, inner)) = member_for_path(c.projects[i], doc.path) else {
                     reopen = true
                     break
                 }
@@ -320,34 +391,42 @@ fn sync(
             }
         }
         if reopen {
-            let mut fresh = new_project(clone(next[i].key), next[i].detached)
+            let mut fresh = new_project(clone(c.projects[i].key), c.projects[i].detached)
             open_project(root, mut st, mut fresh)
             if refresh == Saved
-                && next[i].opened
+                && c.projects[i].opened
                 && fresh.opened
-                && same_saved_inputs(next[i].prov, fresh.prov) {
+                && same_saved_inputs(c.projects[i].prov, fresh.prov) {
                 reopen = false
             } else {
-                next[i] = take fresh
+                workspace.forget_work(mut c.projects[i].prov)
+                let old = replace(mut c.projects[i], take fresh)
+                if let Checked = view c.back[i] {
+                    c.back[i] = Replaced(take old)
+                }
             }
         } else if !list.is_empty(edits) {
-            workspace.apply(mut next[i].prov, edits)
+            c.back[i] = Edited(workspace.keep_revision(c.projects[i].prov))
+            workspace.apply(mut c.projects[i].prov, edits)
         }
-        if next[i].opened && (reopen || !list.is_empty(edits)) {
+        if c.projects[i].opened && (reopen || !list.is_empty(edits)) {
             if !check_candidate(
-                mut next[i].prov,
+                mut c.projects[i].prov,
                 mut r,
                 interruptible,
                 scoped fn(mut stream: protocol.StreamReader) waits {
                     let _ = protocol.poll(input, mut stream)
                 },
             ) {
-                return Ok(false)
+                return None
             }
         }
-        list.push(mut retained, list.len(next[i].plans))
-        for j in 0u64 .. list.len(next[i].plans) {
-            next[i].plans[j].used = false
+        if c.projects[i].opened {
+            c.back[i] = Checked
+        }
+        list.push(mut c.plans, list.len(c.projects[i].plans))
+        for j in 0u64 .. list.len(c.projects[i].plans) {
+            c.projects[i].plans[j].used = false
         }
     }
     let mut next_configs: List[config.CachedConfig] = []
@@ -357,7 +436,7 @@ fn sync(
             continue
         }
         if interruptible && superseded(input, mut r) {
-            return Ok(false)
+            return None
         }
         let prior = if has_string(st.dirty, doc.path) {
             None
@@ -373,46 +452,39 @@ fn sync(
                 }
                 config.prepare_hooks(mut st.schemas, list.slice(st.docs, di, di + 1))
                 if interruptible && superseded(input, mut r) {
-                    return Ok(false)
+                    return None
                 }
-                config.check_builtin(
-                    st.schemas,
-                    doc,
-                    roots,
-                    root_opt,
-                    st.encoding,
-                    st.related_info,
-                )
+                config.check_builtin(st.schemas, doc, roots, root_opt, st.encoding, st.related_info)
             },
-            config.Registered(take schema) => match project_for_list(next, doc.path) {
+            config.Registered(take schema) => match project_for_list(c.projects, doc.path) {
                 Some(pi) => {
-                    let mut plans = replace(mut next[pi].plans, [])
+                    let mut plans = replace(mut c.projects[pi].plans, [])
                     let result = config.prepare_registered(
                         mut plans,
                         doc,
                         schema,
-                        next[pi].prov,
-                        next[pi].path,
-                        next[pi].opened,
-                        next[pi].problem,
+                        c.projects[pi].prov,
+                        c.projects[pi].path,
+                        c.projects[pi].opened,
+                        c.projects[pi].problem,
                         st.encoding,
                     )
-                    next[pi].plans = take plans
+                    c.projects[pi].plans = take plans
                     match result {
                         Error(take issue) => take issue,
                         Ok((index, _)) => {
-                            if index < retained[pi] {
+                            if index < c.plans[pi] {
                                 if let Some(ci) = prior {
                                     list.push(mut next_configs, clone(st.configs[ci]))
                                     continue
                                 }
                             }
                             if interruptible && superseded(input, mut r) {
-                                return Ok(false)
+                                return None
                             }
                             config.check_registered(
                                 doc,
-                                next[pi].plans[index],
+                                c.projects[pi].plans[index],
                                 st.encoding,
                                 st.related_info,
                             )
@@ -431,20 +503,17 @@ fn sync(
         list.push(mut next_configs, take cfg)
     }
     if interruptible && superseded(input, mut r) {
-        return Ok(false)
+        return None
     }
-    for i in 0u64 .. list.len(next) {
-        let plans = replace(mut next[i].plans, [])
+    for i in 0u64 .. list.len(c.projects) {
+        let plans = replace(mut c.projects[i].plans, [])
         for take plan in plans {
             if plan.used {
-                list.push(mut next[i].plans, take plan)
+                list.push(mut c.projects[i].plans, take plan)
             }
         }
     }
-    st.projects = take next
-    st.configs = take next_configs
-    st.dirty = []
-    publish_all(out, input, mut r, mut st)
+    Some(next_configs)
 }
 
 pub fn queue_change(mut st: State, params: std.json.Json) -> Option[()] {
