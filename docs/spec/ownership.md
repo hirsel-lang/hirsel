@@ -1060,6 +1060,25 @@ for the result's extent, past the arm when the result leaves it, so the scrutine
 places above it are not assigned, moved or dropped until the result ends. A call that fails
 delivers no result and leaves no freeze.
 
+A tuple or `Result` may lend some parts and own others, as `(View[T], U) in p` does. The
+caller owns the parts whose written type is not a view, so a value that only lends such a part
+is refused (OWN-8): take it apart and `clone` that part. Branches that meet in one tuple or
+`Result` agree on which of its parts they lend (LANG-11).
+
+```hirsel
+type T { name: String, note: String }
+fn both(t: T) -> (View[String], View[String]) in t { (view t.name, view t.note) }
+fn parts(t: T) -> (View[String], String) in t {
+  let (name, note) = both(t)
+  (name, clone(note))
+}
+```
+```hirsel
+type T { name: String, note: String }
+fn both(t: T) -> (View[String], View[String]) in t { (view t.name, view t.note) }
+fn parts(t: T) -> (View[String], String) in t { both(t) }  // refused: OWN-8, both lends note
+```
+
 ```hirsel
 fn first(xs: List[String]) -> Option[View[String]] in xs { list.get(xs, 0) }
 fn show(mut xs: List[String]) {

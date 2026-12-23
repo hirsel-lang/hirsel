@@ -233,6 +233,168 @@ fn lent_beside_owned(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.
     Error(refuse(m, token_of(m, x), "LANG-11", ir.cat4("`", name, "` ", why)))
 }
 
+// OWN-8: a function that returns views may still own parts of its result. Such a part may not
+// come from a value that only lends it, as it would have to be copied and a copy is written.
+fn owns_returned(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    let mut paths: List[List[Step]] = ir.empty_list()
+    owned_parts(m, c, c.result, w.result, ir.empty_list(), mut paths)
+    for path in paths {
+        let mut lent: Option[source.syntax.ExprId] = None
+        let mut owned = false
+        part_givers(m, c, w, e, path, mut lent, mut owned)
+        if let Some(x) = lent { return Error(lent_part(m, x, path, "OWN-8", "the result owns")) }
+    }
+    Ok(())
+}
+
+// LANG-11: branches that meet in one tuple or `Result` must agree on which of its parts they lend.
+fn parts_agree(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    let mut paths: List[List[Step]] = ir.empty_list()
+    owned_parts(m, c, c.types[int.widen(e.index)], None, ir.empty_list(), mut paths)
+    for path in paths {
+        let mut lent: Option[source.syntax.ExprId] = None
+        let mut owned = false
+        part_givers(m, c, w, e, path, mut lent, mut owned)
+        if let Some(x) = lent && owned { return Error(lent_part(m, x, path, "LANG-11", "another branch owns")) }
+    }
+    Ok(())
+}
+
+fn lent_part(m: source.syntax.Module, x: source.syntax.ExprId, path: List[Step], take rule: String, who: String) -> Refusal {
+    let mut part = ir.empty_text()
+    for s in path {
+        let word = if s.tag == NONE { "item \(s.item)" } else if s.tag == 0 { "`Ok`" } else { "`Error`" }
+        part = if part == "" { word } else { "\(part) of \(word)" }
+    }
+    let why = "\(who) \(part), but this value only lends it: take the value apart and `clone` that part"
+    refuse(m, token_of(m, x), take rule, take why)
+}
+
+// The path of each owning part inside a tuple or `Result` of type `t`, less the parts that
+// `written` declares as views. An `Option` of a view has a type of its own.
+fn owned_parts(
+    m: source.syntax.Module, c: Ctx, t: u32, written: Option[source.syntax.TypeId], path: List[Step], mut out: List[List[Step]],
+) {
+    if let Some(x) = written && slot_lends(m, c.unit, x) {
+        match source.syntax.type_expr_of(m, x) {
+            TupleType(..) => {}
+            Named(name: n, args: r) if r.len == 2 && spelled(m, n, "Result") => {}
+            _ => return,
+        }
+    }
+    if !owning_type(m, c, t) { return }
+    if let Some((ok, err)) = types.result_parts(c.tys, t) {
+        for (tag, x) in [(0u32, ok), (1u32, err)] {
+            let step = under(tag, 0, ir.empty_list())
+            owned_parts(m, c, x, declared_slot(m, written, step), under(tag, 0, path), mut out)
+        }
+        return
+    }
+    let items = types.items(c.tys, t)
+    for i in 0u64 .. list.len(items) {
+        let step = under(NONE, i, ir.empty_list())
+        owned_parts(m, c, items[i], declared_slot(m, written, step), under(NONE, i, path), mut out)
+    }
+    if list.is_empty(items) && !list.is_empty(path) { ir.push(mut out, ir.dup(path)) }
+}
+
+// Whether a value `e` can end with gives the part `path` names as its own, and the first that
+// only lends it. A branch that exits or gives another variant gives nothing.
+fn part_givers(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, path: List[Step],
+    mut lent: Option[source.syntax.ExprId], mut owned: bool,
+) {
+    let at: u64 = int.widen(e.index)
+    let k = c.kind[at]
+    if c.types[at] == types.NEVER { return }
+    let depth = list.len(path)
+    let mut rest = ir.dup(path)
+    if depth > 0 { ir.truncate(mut rest, depth - 1) }
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => {
+            part_givers(m, c, w, y, path, mut lent, mut owned)
+            part_givers(m, c, w, n, path, mut lent, mut owned)
+            return
+        }
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) { part_givers(m, c, w, m.arms[i].body, path, mut lent, mut owned) }
+            return
+        }
+        Block(..) | Loop(..) => {
+            for x in block_ends(m, e) { part_givers(m, c, w, x, path, mut lent, mut owned) }
+            return
+        }
+        Moved(mode: md, operand: x, ..) if md != source.syntax.VIEW => return part_givers(m, c, w, x, path, mut lent, mut owned),
+        Ascribe(value: x, ..) => return part_givers(m, c, w, x, path, mut lent, mut owned),
+        Try(value: x, ..) | TryMap(value: x, ..) => {
+            let whole = over(path, some_tag(c, c.types[int.widen(x.index)]), 0)
+            return part_givers(m, c, w, x, whole, mut lent, mut owned)
+        }
+        Field(base: b, ..) if tuple_item(c, e, b) => {
+            return part_givers(m, c, w, b, over(path, NONE, int.widen(c.target[at])), mut lent, mut owned)
+        }
+        Tuple(items: r, ..) if depth > 0 && path[depth - 1].tag == NONE && path[depth - 1].item < int.widen(r.len) => {
+            return part_givers(m, c, w, arg(m, r, path[depth - 1].item).value, rest, mut lent, mut owned)
+        }
+        Call(args: r, ..) if k == VARIANT && depth > 0 => {
+            if c.target[at] == path[depth - 1].tag && r.len == 1 {
+                part_givers(m, c, w, arg(m, r, 0).value, rest, mut lent, mut owned)
+            }
+            return
+        }
+        Call(args: r, ..) if k == UNWRAP || k == UNWRAP_VIEW => {
+            let x = arg(m, r, 0).value
+            let whole = over(path, some_tag(c, c.types[int.widen(x.index)]), 0)
+            return part_givers(m, c, w, x, whole, mut lent, mut owned)
+        }
+        // The walk of the value around it has judged a name that is the whole part.
+        Name(..) if depth == 0 => return,
+        Name(..) if k == LOCAL => if let Some(paths) = map.get(w.lent_parts, int.widen(c.target[at]) - w.base) {
+            for p in paths {
+                if same_path(p, path) {
+                    if lent == None { lent = Some(e) }
+                    return
+                }
+            }
+            owned = true
+            return
+        },
+        _ => {}
+    }
+    let gives = if k == FUNCTION { call_lends(m, m.functions[int.widen(c.target[at])].result, path) } else { borrowed(m, c, w, e) }
+    if gives {
+        if lent == None { lent = Some(e) }
+    } else if !fixed_value(m, c, e) { owned = true }
+}
+
+// Whether a call declared to give a `whole` gives a view of the part `path` names.
+fn call_lends(m: source.syntax.Module, whole: Option[source.syntax.TypeId], path: List[Step]) -> bool {
+    let Some(t) = whole else { return false }
+    if direct_view(m, t) { return true }
+    let depth = list.len(path)
+    if depth == 0 { return false }
+    let mut rest = ir.dup(path)
+    ir.truncate(mut rest, depth - 1)
+    call_lends(m, declared_slot(m, Some(t), under(path[depth - 1].tag, path[depth - 1].item, ir.empty_list())), rest)
+}
+
+// Record which owning parts of `v`, bound to slot `k` as the part `outer` names, are only lent.
+fn note_lent_parts(m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, v: source.syntax.ExprId, t: u32, outer: List[Step]) {
+    let mut paths: List[List[Step]] = ir.empty_list()
+    owned_parts(m, c, t, None, ir.empty_list(), mut paths)
+    if list.is_empty(paths) { return }
+    let mut out: List[List[Step]] = ir.empty_list()
+    for path in paths {
+        let mut whole = ir.dup(path)
+        for s in outer { ir.push(mut whole, s) }
+        let mut lent: Option[source.syntax.ExprId] = None
+        let mut owned = false
+        part_givers(m, c, w, v, whole, mut lent, mut owned)
+        if lent != None { ir.push(mut out, ir.dup(path)) }
+    }
+    map.insert(mut w.lent_parts, k, take out)
+}
+
 // Notes the values viewed `e` gives as its own: the outermost such expression judges them all,
 // once the locals of the blocks inside it, which their exits move out, have ended.
 fn note_joined(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId) {
