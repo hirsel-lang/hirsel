@@ -55,6 +55,17 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *config, Hir
     for (size_t i = 0; i < BLOCKS; ++i) blocks[i] = allocate(ctx);
     a = hirsel_core_frame_admit(ctx, 1, false);
     assert(!a.pointer && a.capacity.requested == 1 && !a.capacity.available);
+    // A list's header still fits under a full limit, as a new slot and as a returned one, and
+    // leaves the limit full. Its first charged byte is refused.
+    for (int i = 0; i < 2; ++i) {
+        uint64_t *header = hirsel_core_alloc(ctx, NULL, 32, 8, 0, false, 0).pointer;
+        assert(header && !header[0] && !header[1] && !header[2] && !header[3]);
+        header[0] = header[3] = UINT64_MAX;
+        assert(!hirsel_core_alloc(ctx, NULL, 32, 8, 1, false, 0).pointer);
+        hirsel_core_free(header, 0);
+        a = hirsel_core_frame_admit(ctx, 1, false);
+        assert(!a.pointer && a.capacity.requested == 1 && !a.capacity.available);
+    }
 
     pthread_t workers[WORKERS];
     hirsel_core_counted_init(&shared, true);
@@ -366,6 +377,29 @@ static void verify_extended_bins_and_slabs(void) {
         memset(sec.pointer, 0x77, n);
         hirsel_core_free(sec.pointer, n);
     }
+    // Blocks too large for a slab, freed among headers and without a charge like them. Taken
+    // for a slab's slot, one would come back as the next header.
+    for (size_t n = 4097; n <= 300000; n *= 8) {
+        uint64_t *header[3], *large[3];
+        for (size_t i = 0; i < 3; ++i) {
+            header[i] = hirsel_core_alloc(ctx, NULL, 32, 8, 0, false, 0).pointer;
+            large[i] = hirsel_core_alloc(ctx, NULL, n, 16, 0, false, 0).pointer;
+            assert(header[i] && large[i]);
+            memset(header[i], 0x11, 32);
+            memset(large[i], 0x22, n);
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            hirsel_core_free(header[i], 0);
+            hirsel_core_free(large[i], 0);
+        }
+        for (size_t i = 0; i < 3; ++i) {
+            uint64_t *again = hirsel_core_alloc(ctx, NULL, 32, 8, 0, false, 0).pointer;
+            assert(again == header[2 - i]);
+            assert(!again[0] && !again[1] && !again[2] && !again[3]);
+            header[2 - i] = again;
+        }
+        for (size_t i = 0; i < 3; ++i) hirsel_core_free(header[i], 0);
+    }
     for (size_t i = 0; i < HELD; ++i) {
         for (size_t k = 0; k < SMALL; ++k) assert(held[i][k] == i + 1);
         hirsel_core_free(held[i], SMALL);
@@ -501,19 +535,24 @@ static void verify_class_edges(void) {
 }
 #endif
 
-// One payload for each slab class.
+// A list's header: 32 bytes without a charge. No other payload here has this size.
+enum { HEADER = 32 };
+
+static size_t charge_of(size_t n) { return n == HEADER ? 0 : n; }
+
+// One payload for each slab class, and a list's header.
 #ifdef NO_EMITTERS
 static const size_t slab_payloads[] = {224};
 enum { CLASSES = 1, SLAB = 65536, MOST_SLOTS = SLAB / 256, FREERS = 2 };
 #else
-static const size_t slab_payloads[] = {64, 224, 256, 512, 1024, 2240, 4096};
-enum { CLASSES = 7, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
+static const size_t slab_payloads[] = {HEADER, 64, 224, 256, 512, 1024, 2240, 4096};
+enum { CLASSES = 8, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
 #endif
 
 static uintptr_t page_of(const uint64_t *p) { return (uintptr_t)p & ~(uintptr_t)4095; }
 
 static uint64_t *stamped(Context *ctx, size_t n, uint64_t stamp) {
-    uint64_t *p = hirsel_core_alloc(ctx, NULL, n, 8, n, false, 0).pointer;
+    uint64_t *p = hirsel_core_alloc(ctx, NULL, n, 8, charge_of(n), false, 0).pointer;
     assert(p);
     for (size_t k = 0; k < n / 8; ++k) assert(!p[k]);
     p[0] = p[n / 8 - 1] = stamp;
@@ -522,7 +561,7 @@ static uint64_t *stamped(Context *ctx, size_t n, uint64_t stamp) {
 
 static void free_stamped(uint64_t *p, size_t n, uint64_t stamp) {
     assert(p[0] == stamp && p[n / 8 - 1] == stamp);
-    hirsel_core_free(p, n);
+    hirsel_core_free(p, charge_of(n));
 }
 
 struct Batch {
@@ -715,6 +754,23 @@ static void verify_slab_reuse(void) {
     verify_close_during_returns(slots);
 }
 
+static void verify_blocks(void) {
+    verify_extended_bins_and_slabs();
+#ifndef NO_EMITTERS
+    verify_class_edges();
+#endif
+    verify_new_blocks_are_zero();
+    verify_slab_reuse();
+}
+
+// Only a run without a watcher takes and returns slots by the short path.
+static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
+    assert(config && out);
+    verify_blocks();
+    hirsel_core_task_bind(ctx);
+    return 0;
+}
+
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
     if (argc == 2 && !memory) {
@@ -723,12 +779,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     verify_alloc_observer(memory);
-    verify_extended_bins_and_slabs();
-#ifndef NO_EMITTERS
-    verify_class_edges();
-#endif
-    verify_new_blocks_are_zero();
-    verify_slab_reuse();
+    verify_blocks();
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);
@@ -738,6 +789,7 @@ int main(int argc, char **argv) {
     }
     HirselCoreOsConfig input = {.root_limit = 1UL << 20};
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, blocks_in_a_run));
     Context *ctx = hirsel_core_context_new(4096);
     hirsel_core_task_bind(ctx);
     void *last = allocate(ctx);

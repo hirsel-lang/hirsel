@@ -34,6 +34,7 @@ typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { Word ptr, requested, available; } Allocation;
 typedef struct { Word kind, causes; } Pair;
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
+extern void hirsel_core_free_value(Word, Word, Word);
 typedef struct { Word kind, limit; } Grant;
 extern Grant hirsel_core_byte_grant(Word, Word);
 extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
@@ -222,6 +223,34 @@ static uint8_t parked(Word ctx, Word *result, Word *input) {
     *result = *input;
     atomic_fetch_add(&released, 1);
     return 0;
+}
+
+// A list's header: 32 bytes without a charge, marked so that reuse while it is held shows.
+static Word header_new(Word ctx, Word mark) {
+    Allocation a = hirsel_core_alloc(ctx, 0, 32, 8, 0, false, 0);
+    assert(a.ptr);
+    for (int i = 0; i < 4; ++i) {
+        assert(!((Word *)a.ptr)[i]);
+        ((Word *)a.ptr)[i] = mark;
+    }
+    return a.ptr;
+}
+
+static void header_free(Word ctx, Word header, Word mark) {
+    for (int i = 0; i < 4; ++i) assert(((Word *)header)[i] == mark);
+    hirsel_core_free_value(ctx, header, 0);
+}
+
+static Word lent[80];
+
+// Sleeps holding headers and frees them once cancelled. Its canceller frees the lent one.
+static uint8_t parked_with_headers(Word ctx, Word *result, Word *input) {
+    Word held[40], mark = *input + 1;
+    for (int i = 0; i < 40; ++i) held[i] = header_new(ctx, mark);
+    lent[*input] = header_new(ctx, mark);
+    uint8_t status = parked(ctx, result, input);
+    for (int i = 0; i < 40; ++i) header_free(ctx, held[i], mark);
+    return status;
 }
 
 static uint8_t ordinary(Word ctx, Word *result, Word *input) {
@@ -702,11 +731,12 @@ static uint8_t contention(Word ctx, Word config, Word out) {
     Word before = budget(ctx), tasks[80];
     atomic_store(&started, 0);
     atomic_store(&released, 0);
-    for (unsigned i = 0; i < 80; ++i) tasks[i] = launch(ctx, parked, i, 4096);
+    for (unsigned i = 0; i < 80; ++i) tasks[i] = launch(ctx, parked_with_headers, i, 4096);
     while (atomic_load(&started) != 80) { if (!hirsel_core_direct_yield(ctx)) sched_yield(); }
     // With one worker this overflows the injection inbox before any
     // cancelled helper runs. Every handle must still finish exactly once.
     for (unsigned i = 0; i < 80; ++i) hirsel_core_cancel(ctx, tasks[i]);
+    for (unsigned i = 0; i < 80; ++i) header_free(ctx, lent[i], i + 1);
     for (unsigned i = 0; i < 80; ++i) assert(collect(ctx, tasks[i]) == i);
     assert(atomic_load(&released) == 80 && budget(ctx) == before);
     for (unsigned i = 0; i < 8; ++i) tasks[i] = launch(ctx, timed, i, 4096);
