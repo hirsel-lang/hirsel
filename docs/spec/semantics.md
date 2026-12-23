@@ -510,7 +510,10 @@ does. Stored data is keyed on the storage fingerprint below instead.
 bytes, an `Inline[u8, 32]`, that name what `c` stores: the bytes it encodes each value to, the value it decodes
 each accepted byte string to under every writer schema it resolves, which bytes it refuses,
 and, for a key codec, the order of its key bytes. Two codecs with equal fingerprints agree on
-all of that. A codec has one of two forms, and its fingerprint says which:
+all of that, under every writer schema that both resolve. They may differ in which writer
+schemas they resolve, because the fingerprint does not hold a type's arguments, so `Id[A]`
+and `Id[B]` have equal fingerprints where no field uses the argument (**Type arguments**
+below). A codec has one of two forms, and its fingerprint says which:
 
 - **Structural.** The built-in codecs that `of` and `key_of` resolve to, the std codecs of
   `List`, `Bytes`, `Option`, `Map`, `Result`, tuples, `Desc` and the scalars, and every
@@ -641,7 +644,11 @@ beside the rule in `std.codec`. A family's rule is its byte format, its framing,
 key bytes, its schema resolution (defaults, tombstones, appended variants, tags) and the set
 of byte strings it refuses. A change to any of these, for any value or any writer schema,
 increments that family's version in the same change, and a version is never reused; no other
-change does, so a lowering, a charge, a step count or an allocation pattern never does. A
+change does, so a lowering, a charge, a step count or an allocation pattern never does. One
+change to resolution does not increment it either: refusing a writer schema that resolved
+before, when no encoded byte changes and every schema that still resolves gives the same
+values. The refused schema is found when it is resolved, so a new fingerprint would catch
+nothing more. Resolving a schema that was refused before does increment it. A
 version only ever adds an input to a hash. It never replaces a revision, so it can make a
 fingerprint change but can never keep an opaque fingerprint equal across a changed body.
 Programs declare no storage version of their own. Store's frozen format corpus
@@ -668,7 +675,8 @@ depth. Exactly four changes survive old data:
 Every other difference refuses the writer's schema: a field without a default that the
 writer lacks, a writer's field or variant that the reader neither has, removed nor names
 `was`, a matched variant at another position, a definition path the reader neither has nor
-names `was`, and a matched type that does not resolve. So retyping a field, renaming one
+names `was`, a type argument that is not the reader's (below), and a matched type that does
+not resolve. So retyping a field, renaming one
 without `was`, removing one without a tombstone, and reordering variants or inserting one
 before the last need an explicit migration program that decodes with the old declaration
 and builds values of the new one. An `Option` field has no implicit default, and `None` is
@@ -696,6 +704,24 @@ renamed or moved to another module of its package reads what it wrote before, an
 that keeps a stored shape under a new name, `type User1: codec was User { id: u64 }`, reads
 the rows stored at that path. A move to another package, or a package's own rename, has no
 former path.
+
+**Type arguments.** A definition matched by its path also has the reader's type arguments, in
+order and number, whether or not a field uses them: `Id[Entry]` with `type Id[T]: codec {
+slot: u64 }` does not read what `Id[Order]` wrote. Two arguments match by name. A definition
+matches one whose path is the reader's own or one of its former paths and whose own type
+arguments match in turn; a built-in form matches the same form with matching parts. The
+fields and variants of an argument are not compared here, so an `Entry` that gains a field
+is still the same argument. Where a field stores a value of the argument, the field's own
+type is resolved as any other.
+
+A type that gains, loses or reorders its type parameters therefore does not read its old
+data, and neither does one whose changed argument only a tombstone uses. An explicit
+migration reads such data through a kept type that names the stored path and has the stored
+arguments: `type Old[T]: codec was app.Doc { … }`, read as `Old[A]`.
+
+A key schema holds the schemas of a key's parts, but no definition path and no type
+argument. So a key of `Id[A]` and a key of `Id[B]` have equal key schemas, and comparing
+key schemas does not tell them apart.
 
 Earlier names and former paths belong to the reading declaration. A schema's bytes hold
 neither, so a declaration writes the same schema with them as without, and the storage
@@ -741,7 +767,10 @@ writer's order. `Mismatch { at, path, kind, stored, declared }` is `std.codec_mi
 `at` is the byte offset of the part in the writer's schema, `path` names it from the
 writer's root type, and `stored` and `declared` are the two sides' types or names there.
 A writer's definition whose path is neither the reader's own nor one it names `was` is
-`TypeChanged` at the definition. A writer's field that the reader neither has, removed nor
+`TypeChanged` at the definition. A type argument that does not match is `TypeChanged` at the
+writer's argument; when the writer has more arguments, at its first extra one with an empty
+`declared`, and when it has fewer, at the writer's definition with an empty `stored`. The
+fields of that definition are then not reported. A writer's field that the reader neither has, removed nor
 names `was` is `FieldNotDeclared`; `path` ends in its name. A writer's field that reaches a
 reader's field by an earlier name, when another of the writer's fields already does or has
 that field's current name, is `AmbiguousRename`: `path` ends in the writer's name, `stored`
