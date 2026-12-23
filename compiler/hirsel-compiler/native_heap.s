@@ -16,6 +16,7 @@
 .equ CACHE_LIMIT, 33554432
 
 # The native observer writes (time, address, payload, class, caller) atomically.
+# OBSERVE holds the native text start. The caller is relative to it, tagged in bit 63.
 # Class 256 retires the address before it can be reused.
 .equ OBSERVE, STATE+2304
 .macro observe ptr, size, class, caller
@@ -33,6 +34,9 @@
     mov [rsp + 24], \size
     mov [rsp + 32], \class
     mov rdx, [rsp + 88 + \caller]
+    sub rdx, rcx
+    movabs rax, 0x8000000000000000
+    or rdx, rax
     mov [rsp + 40], rdx
     mov edi, 1
     mov rsi, rsp
