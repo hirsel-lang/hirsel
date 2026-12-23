@@ -1007,7 +1007,7 @@ fields:
 | `files` | The number of source files the request read. |
 | `checked_definitions` | The number of definitions checked in the sources, including checks answered from cache. |
 | `rechecked` | The number of bodies recomputed by the run that made this report. A body counts once, even when the check without the tests and the one with them both recomputed it. |
-| `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. The other fields are always those of the run that made the report, so a repeated request keeps the earlier check's `result.rechecked`. A request with `--metrics`, `--report-phases`, `--self-profile`, `--generate-trace`, `--entry` or `--root-limit` always checks, from the saved proofs, and its report answers no later request. |
+| `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. The other fields are always those of the run that made the report, so a repeated request keeps the earlier check's `result.rechecked`. A request with `--metrics`, `--report-phases`, `--self-profile`, `--generate-trace` or `--entry` always checks, from the saved proofs, and its report answers no later request. |
 | `source_bytes` | The total size of the source files in bytes. |
 | `image` | The identity of the library image the request loaded with `--image`, or null. |
 | `native` | Null. `check` builds nothing. |
