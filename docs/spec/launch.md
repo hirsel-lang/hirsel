@@ -1566,6 +1566,8 @@ Exec and Foreign grants, new classes and migrations, which it reports as held.
 An App session takes `--member`, `--port`, `--no-reload`, `--json` and program arguments. It
 refuses the other options, a selected job or local program, a site, an interface binding
 between members, a policy and a readiness rule before it starts the host.
+It also refuses an `app.grants` that leaves out a grant the Place's manifest declares, because
+the build takes every declared grant.
 
 **Addresses.** Dev binds to `127.0.0.1`. The public port defaults to a free one that dev
 chooses, and every other listener to port 0, so sessions from different checkouts can run
@@ -3266,6 +3268,8 @@ The launcher still receives a whole `launcher.Tree`, which the host assembles.
   lists every pin in that member's frozen lock, including exact member roots
   and published dependencies reached through Toolchain rows. Fleet copies the
   list into Register or Begin without inferring approval from uploaded files.
+  A member's `grants` and `dirs` become its tree's grant arguments. The CLI sends both
+  empty for a package that declares `Program.grants`, and the build follows the manifest.
 - **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
   (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
   the operator binds the
@@ -4084,7 +4088,9 @@ Each admission uses the following checks.
    the class. All serving bindings fit the approved valued ceiling.
 2. **The build.** The launcher builds the source. When the package declares Program
    grants, it builds the recipe with those declarations. Otherwise it uses the tree's
-   grant arguments. A refused check answers `Error(Uncompiled(report))`. When an unapproved
+   grant arguments. A tree that also names grants beside such a declaration must name
+   exactly the grants the built recipe declares, spelled as in a manifest's `grants`
+   strings, or it answers `Error(Invalid(text))`. A refused check answers `Error(Uncompiled(report))`. When an unapproved
    pin fails the `SuppliedPure` check, the report names its package and root, the production
    or gate variant, and the member or definition and condition that failed.
 3. **The law gate** uses its test grant allowance. A test granted more than the gate
