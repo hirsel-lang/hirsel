@@ -1,0 +1,528 @@
+fn tunnel_tcp(n: Net, until: Until) -> (Socket, Socket, u16) waits {
+    let (take listener, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let mut l = take listener
+    let client = result.unwrap(host.connect(n, address, until))
+    let (take server, _) = result.unwrap(host.accept(mut l, until))
+    (take client, take server, address.port)
+}
+
+fn tunnel_accept(
+    take socket: Socket,
+    take chain: List[Bytes],
+    take key: Secret[Bytes],
+    take tickets: List[tls.TicketKey],
+    take until: Until,
+) -> Option[(ReadHalf, WriteHalf)] waits {
+    let hello = result.unwrap(tls.hello(take socket, until))
+    let protocols: List[String] = ["h2"]
+    match tls.accept_with_tickets(take hello, chain, key, protocols, tickets, until) {
+        Ok((take r, take w, _)) => Some((take r, take w)),
+        Error(_) => None,
+    }
+}
+
+fn tunnel_proxy(
+    n: Net,
+    tasks: Tasks,
+    until: Until,
+    take tickets: List[tls.TicketKey],
+) -> (ReadHalf, WriteHalf, ReadHalf, WriteHalf, Bytes, u16, Handshake) waits {
+    let (take client, take server, port) = tunnel_tcp(n, until)
+    proxy_handshake(n, tasks, until, take tickets, take client, take server, port)
+}
+
+fn proxy_handshake(
+    n: Net,
+    tasks: Tasks,
+    until: Until,
+    take tickets: List[tls.TicketKey],
+    take client: Socket,
+    take server: Socket,
+    port: u16,
+) -> (ReadHalf, WriteHalf, ReadHalf, WriteHalf, Bytes, u16, Handshake) waits {
+    let (take chain, take key, take roots) = loopback_identity("ws.test")
+    let peer = task.spawn(
+        tasks,
+        bytes 1048576,
+        take server,
+        take chain,
+        take key,
+        take tickets,
+        until,
+        tunnel_accept,
+    )
+    let none: List[String] = []
+    let (
+        take r,
+        take w,
+        h,
+    ) = result.unwrap(tls.connect(n, take client, "ws.test", Roots(clone(roots)), none, until))
+    let (take pr, take pw) = option.unwrap(result.unwrap(task.join(take peer)))
+    (take r, take w, take pr, take pw, take roots, port, h)
+}
+
+fn tunnel_forward(take r: ReadHalf, take w: WriteHalf, take until: Until) -> bool waits {
+    let mut input = take r
+    let mut output = take w
+    loop {
+        let mut piece: Bytes = list.with_capacity(4091)
+        match host.recv_bounded(mut input, mut piece, 4091, until) {
+            Ok(0) => return true,
+            Ok(_) => if let Error(_) = net.send_all(mut output, piece, b"", until) {
+                return false
+            },
+            Error(_) => return false,
+        }
+    }
+}
+
+fn tunnel_expect(mut r: ReadHalf, expected: Bytes, until: Until) waits {
+    result.unwrap(host.recv_ready(mut r, until))
+    let mut received: Bytes = []
+    assert(
+        result.unwrap(net.read_exact_to(mut r, mut received, list.len(expected), until))
+            == Complete,
+    )
+    assert(received == expected)
+}
+
+fn tunnel_eof(mut r: ReadHalf, until: Until) waits {
+    let mut end: Bytes = list.with_capacity(1)
+    assert(result.unwrap(host.recv_bounded(mut r, mut end, 1, until)) == 0)
+}
+
+fn tunnel_data(mut w: WriteHalf, mut r: ReadHalf, until: Until) waits {
+    let mut payload: Bytes = list.with_capacity(32769)
+    for i in 0u64 .. 32769 {
+        list.push(mut payload, int.truncate(i % 251))
+    }
+    result
+        .unwrap(net.send_all(
+        mut w,
+        list.slice(payload, 0, 16383),
+        list.slice(payload, 16383, 32769),
+        until,
+    ))
+    tunnel_expect(mut r, payload, until)
+}
+
+type TunnelCase = Exchange | Third | WrongName | Cut | Truncate
+
+fn tunnel_exchange(n: Net, tasks: Tasks, c: Clock, scenario: TunnelCase) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    let (take client, take a, port) = tunnel_tcp(n, until)
+    let (take b, take service, _) = tunnel_tcp(n, until)
+    let (take ar, take aw) = net.split(take a)
+    let (take br, take bw) = net.split(take b)
+    let toward_proxy = task.spawn(tasks, bytes 1048576, take ar, take bw, until, tunnel_forward)
+    let mut toward_client = task.spawn(
+        tasks,
+        bytes 1048576,
+        take br,
+        take aw,
+        until,
+        tunnel_forward,
+    )
+    let (
+        take read,
+        take write,
+        take pr,
+        take pw,
+        take roots,
+        _,
+        proxy,
+    ) = proxy_handshake(n, tasks, until, [], take client, take service, port)
+    let mut client_read = take read
+    let mut client_write = take write
+    let mut proxy_read = take pr
+    let mut proxy_write = take pw
+    let connect = b"CONNECT origin.test:443 HTTP/1.1\r\nHost: origin.test:443\r\n\r\n"
+    let ready = b"HTTP/1.1 200 OK\r\n\r\n"
+    result.unwrap(net.send_all(mut client_write, connect, b"", until))
+    tunnel_expect(mut proxy_read, connect, until)
+    result.unwrap(net.send_all(mut proxy_write, ready, b"", until))
+    tunnel_expect(mut client_read, ready, until)
+    let (take chain, take key, _) = loopback_identity("origin.test")
+    let (take link, take server, _) = tunnel_tcp(n, until)
+    let (take upstream, take downstream) = net.split(take link)
+    let up = task.spawn(
+        tasks,
+        bytes 1048576,
+        take proxy_read,
+        take downstream,
+        until,
+        tunnel_forward,
+    )
+    let mut down = task.spawn(
+        tasks,
+        bytes 1048576,
+        take upstream,
+        take proxy_write,
+        until,
+        tunnel_forward,
+    )
+    let origin = task.spawn(
+        tasks,
+        bytes 1048576,
+        take server,
+        take chain,
+        take key,
+        [],
+        until,
+        tunnel_accept,
+    )
+    let name = match scenario {
+        WrongName => "ws.test",
+        _ => "origin.test"
+    }
+    let protocols: List[String] = ["http/1.1", "h2"]
+    let inner = tls.connect_over(
+        n,
+        take client_read,
+        take client_write,
+        name,
+        Roots(take roots),
+        protocols,
+        until,
+    )
+    if let WrongName = scenario {
+        let Error(Tls(Certificate(NameMismatch))) = take inner else {
+            fail("wrong origin accepted")
+        }
+        let _ = result.unwrap(task.join(take origin))
+        let _ = result.unwrap(task.join(take up))
+        let _ = result.unwrap(task.join(take down))
+        return
+    }
+    let (take r, take w, h) = result.unwrap(take inner)
+    let (take orx, take otx) = option.unwrap(result.unwrap(task.join(take origin)))
+    let mut input = take orx
+    let mut output = take otx
+    assert(h.protocol == Some(1) && h.peer != proxy.peer)
+    assert(tls.verified_name(w) == "origin.test")
+    let Error(Unjoined(take cr, take cw)) = net.join(take r, take w) else {
+        fail("TLS joined")
+    }
+    let mut rx = take cr
+    let mut tx = take cw
+    if let Third = scenario {
+        let Error(
+            Denied,
+        ) = tls.connect_over(n, take rx, take tx, "origin.test", System, protocols, until) else {
+            fail("third handshake")
+        }
+        tunnel_eof(mut input, until)
+        drop(take output)
+        assert(result.unwrap(task.join(take up)))
+        let _ = result.unwrap(task.join(take down))
+        return
+    } else if (
+        match scenario {
+            Cut | Truncate => true,
+            _ => false
+        }
+    ) {
+        if let Cut = scenario {
+            task.cancel(mut down)
+            let _ = task.join(take down)
+        } else {
+            task.cancel(mut toward_client)
+            let _ = task.join(take toward_client)
+        }
+        let mut end: Bytes = list.with_capacity(1)
+        for _ in 0u64 .. 2 {
+            let Error(Tls(Truncated)) = host.recv_bounded(mut rx, mut end, 1, until) else {
+                fail("outer EOF accepted")
+            }
+        }
+        drop(take tx)
+        assert(result.unwrap(task.join(take up)))
+        return
+    } else {
+        let proxy_only: List[
+            Secret[Bytes],
+        ] = [result.unwrap(secret.seal(b"proxy", "tls_send(ws.test)"))]
+        let origin_only: List[
+            Secret[Bytes],
+        ] = [result.unwrap(secret.seal(b"origin", "tls_send(origin.test)"))]
+        let marks: List[u64] = [1, 0, 0, 0]
+        let Error(
+            tls.SendFailure(cause: Denied, spent: false),
+        ) = tls.send_secret(mut tx, b"[]", proxy_only, marks, until) else {
+            fail("proxy secret accepted")
+        }
+        result.unwrap(tls.send_secret(mut tx, b"[]", origin_only, marks, until))
+        tunnel_expect(mut input, b"[origin]", until)
+        tunnel_data(mut tx, mut input, until)
+        tunnel_data(mut output, mut rx, until)
+        let (release, go): (Sender[()], Receiver[()]) = channel.new(1)
+        let peer = task.spawn(tasks, bytes 1048576, take input, take go, until, pattern_payload)
+        let sent = shared_pattern_send(take tx, c, release)
+        assert(result.unwrap(task.join(take peer)) == sent)
+        assert(result.unwrap(task.join(take up)))
+        assert(result.unwrap(task.join(take toward_proxy)))
+        drop(take output)
+        tunnel_eof(mut rx, until)
+        assert(result.unwrap(task.join(take down)))
+        assert(result.unwrap(task.join(take toward_client)))
+    }
+}
+
+@test
+fn tls_tunnel_exchange(n: Net, tasks: Tasks, c: Clock) waits {
+    tunnel_exchange(n, tasks, c, Exchange)
+    tunnel_exchange(n, tasks, c, Third)
+    tunnel_exchange(n, tasks, c, WrongName)
+    tunnel_exchange(n, tasks, c, Cut)
+    tunnel_exchange(n, tasks, c, Truncate)
+}
+
+fn tunnel_attempt(
+    n: Net,
+    take r: ReadHalf,
+    take w: WriteHalf,
+    take roots: Bytes,
+    take until: Until,
+) -> NetError waits {
+    let none: List[String] = []
+    let trust = Roots(take roots)
+    let before = udp_room()
+    let answer = tls.connect_over(n, take r, take w, "origin.test", trust, none, until)
+    assert(udp_room() == before)
+    drop(take trust)
+    match answer {
+        Error(e) => e,
+        Ok(_) => fail("unexpected tunnel"),
+    }
+}
+
+fn tunnel_invalid(n: Net, take r: ReadHalf, take w: WriteHalf) waits {
+    let none: List[String] = []
+    let Error(Denied) = tls.connect_over(n, take r, take w, "", System, none, Never) else {
+        fail("stream shape must precede name validation")
+    }
+}
+
+@test
+fn tls_tunnel_halves(n: Net, tasks: Tasks, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    let (take socket, _, _) = tunnel_tcp(n, until)
+    let (take r, take w) = net.split(take socket)
+    tunnel_invalid(n, take r, take w)
+    let (take ra, take wa, take pra, take pwa, _, _, _) = tunnel_proxy(n, tasks, until, [])
+    let (take rb, take wb, take prb, take pwb, _, _, _) = tunnel_proxy(n, tasks, until, [])
+    tunnel_invalid(n, take pra, take pwa)
+    tunnel_invalid(n, take ra, take wb)
+    tunnel_invalid(n, take rb, take wa)
+    let mut peer = take prb
+    tunnel_eof(mut peer, until)
+    drop(take pwb)
+}
+
+fn tunnel_rule(name: String, port: u16, roots: Bytes) -> Rule {
+    let mut pin: Bytes = list.with_capacity(32)
+    for b in std.sha256.hash(roots) {
+        list.push(mut pin, b)
+    }
+    Tls(names: clone(name), ports: (port, port), trust: Sha256(take pin))
+}
+
+fn tunnel_ceiling(allow: bool) -> Rule {
+    SocketCeiling(
+        max_recv_bytes: 0,
+        max_send_bytes: 0,
+        max_busy_poll_us: 0,
+        allow_tcp_tuning: false,
+        allow_sw_stamps: false,
+        allow_hw_stamps: false,
+        allowed_dscp: 0,
+        allow_tls_tunnel: allow,
+    )
+}
+
+@test
+fn tls_tunnel_scope(n: Net, tasks: Tasks, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    for i in 0u64 .. 3 {
+        let (
+            take r,
+            take w,
+            take pr,
+            take pw,
+            take roots,
+            port,
+            _,
+        ) = tunnel_proxy(n, tasks, until, [])
+        let mut peer = take pr
+        let rules: List[Rule] = if i == 0 {
+            [tunnel_rule("ws.test", port, roots)]
+        } else if i == 1 {
+            [tunnel_rule("origin.test", 443, roots)]
+        } else {
+            [tunnel_rule("origin.test", port, roots), tunnel_ceiling(false)]
+        }
+        let restricted = result.unwrap(net.narrow(n, rules))
+        let child = result
+            .unwrap(net.narrow(
+            restricted,
+            [tunnel_rule("origin.test", port, roots), tunnel_ceiling(true)],
+        ))
+        let Denied = tunnel_attempt(child, take r, take w, take roots, until) else {
+            fail("scope")
+        }
+        tunnel_eof(mut peer, until)
+        drop(take pw)
+    }
+}
+
+@test
+fn tls_tunnel_unread(n: Net, tasks: Tasks, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    for decrypted in [false, true] {
+        let (take r, take w, take pr, take pw, take roots, _, _) = tunnel_proxy(n, tasks, until, [])
+        let mut client = take r
+        let mut input = take pr
+        let mut output = take pw
+        result.unwrap(net.send_all(mut output, b"ok!", b"", until))
+        if decrypted {
+            tunnel_expect(mut client, b"ok", until)
+        }
+        let Tls(Protocol(0)) = tunnel_attempt(n, take client, take w, take roots, until) else {
+            fail("unread proxy plaintext")
+        }
+        tunnel_eof(mut input, until)
+    }
+}
+
+@test
+fn tls_tunnel_preflight(n: Net, tasks: Tasks, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    for i in 0u64 .. 4 {
+        let (take r, take w, take pr, take pw, take roots, _, _) = tunnel_proxy(n, tasks, until, [])
+        let mut input = take pr
+        let mut output = take pw
+        let restricted = result.unwrap(net.narrow(n, [tunnel_ceiling(false)]))
+        let name = if i == 0 {
+            ""
+        } else {
+            "origin.test"
+        }
+        let alpn: List[String] = if i < 2 {
+            ["h2", "h2"]
+        } else {
+            []
+        }
+        let trust = if i < 3 {
+            Roots(b"invalid")
+        } else {
+            Roots(take roots)
+        }
+        result.unwrap(net.send_all(mut output, b"extra", b"", until))
+        match tls.connect_over(restricted, take r, take w, name, trust, alpn, until) {
+            Error(Tls(Name)) => assert(i == 0),
+            Error(Tls(Alpn)) => assert(i == 1),
+            Error(Tls(Roots)) => assert(i == 2),
+            Error(Denied) => assert(i == 3),
+            _ => fail("tunnel check order"),
+        }
+        tunnel_eof(mut input, until)
+    }
+}
+
+@test
+fn tls_tunnel_interrupted(n: Net, tasks: Tasks, c: Clock, random: Random) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    for action in 0u64 .. 3 {
+        let tickets: List[
+            tls.TicketKey,
+        ] = [
+            tls.TicketKey(
+                key: result.unwrap(secret.ticket_key(random)),
+                issued_at: host.wall_ms(c),
+            ),
+        ]
+        let (
+            take r,
+            take w,
+            take pr,
+            take pw,
+            take roots,
+            port,
+            _,
+        ) = tunnel_proxy(n, tasks, until, take tickets)
+        let mut input = take pr
+        let granted = result
+            .unwrap(net.narrow(n, [tunnel_ceiling(true), tunnel_rule("origin.test", port, roots)]))
+        let end = if action == 0 {
+            At(c, host.mono_ns(c) + 500000000)
+        } else {
+            until
+        }
+        let mut client = task.spawn(
+            tasks,
+            bytes 1048576,
+            granted,
+            take r,
+            take w,
+            take roots,
+            end,
+            tunnel_attempt,
+        )
+        let mut hello: Bytes = list.with_capacity(16384)
+        let count = result.unwrap(host.recv_bounded(mut input, mut hello, 16384, until))
+        assert(count > 5 && hello[0] == 22 && hello[5] == 1)
+        if action == 1 {
+            task.cancel(mut client)
+        } else if action == 2 {
+            drop(take pw)
+        }
+        match result.unwrap(task.join(take client)) {
+            TimedOut => assert(action == 0),
+            Aborted => assert(action == 1),
+            Tls(Closed) => assert(action == 2),
+            _ => fail("handshake did not stop"),
+        }
+        tunnel_eof(mut input, until)
+    }
+}
+
+fn tunnel_pending(
+    n: Net,
+    take r: ReadHalf,
+    take w: WriteHalf,
+    take entered: Sender[()],
+    take go: Receiver[()],
+) waits {
+    result.unwrap(channel.try_send(entered, ()))
+    while result.is_err(channel.try_receive(go)) {}
+    let none: List[String] = []
+    let _ = tls.connect_over(n, take r, take w, "", System, none, Never)
+    fail("pending cancellation lost")
+}
+
+@test
+fn tls_tunnel_cancel_entry(n: Net, tasks: Tasks, c: Clock) waits {
+    let until = At(c, host.mono_ns(c) + 15000000000)
+    let (take r, take w, take pr, take pw, _, _, _) = tunnel_proxy(n, tasks, until, [])
+    let (go, ready): (Sender[()], Receiver[()]) = channel.new(1)
+    let (entered, running): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut child = task.spawn(
+        tasks,
+        bytes 131072,
+        n,
+        take r,
+        take w,
+        take entered,
+        take ready,
+        tunnel_pending,
+    )
+    result.unwrap(channel.receive(running))
+    task.cancel(mut child)
+    result.unwrap(channel.send(go, ()))
+    let Error(Cancelled(_)) = task.join(take child) else {
+        fail("cancelled entry returned")
+    }
+    let mut input = take pr
+    tunnel_eof(mut input, until)
+    drop(take pw)
+}

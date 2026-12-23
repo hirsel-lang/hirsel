@@ -1122,7 +1122,7 @@ The native host binds this `u32` at the run's first TLS use. Defaults to 16 offe
 
 ## `host.tls.ticket_cache`
 
-The native host binds this `u32` at the run's first TLS use. Defaults to 16 MiB per run for retained verified configurations and TLS 1.3 tickets. Accepts 0 through 64 MiB in bytes. Zero disables retention. Full caches count refused insertions and continue with full handshakes when no ticket is available.
+The native host binds this `u32` at the run's first TLS use. Defaults to 16 MiB per run for retained verified configurations and TLS 1.3 tickets. Accepts 0 through 64 MiB in bytes. Zero disables retention. Full caches count refused insertions and continue with full handshakes when no ticket is available. Direct and tunnelled TLS sessions use distinct cache keys. Permission to start an inner session comes from the Net grant. If it has a `SocketCeiling`, `allow_tls_tunnel` must be true.
 
 <a id="host-tls-committed-ciphertext"></a>
 

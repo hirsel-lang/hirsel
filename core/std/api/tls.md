@@ -19,6 +19,21 @@ asks for no certificate gives `Tls(Unrequested)`. Success means the certificate
 was sent; a server that refuses it fails your first receive with
 `Tls(Protocol(alert))`.
 
+To open TLS to a server through an HTTPS proxy, connect to the proxy with
+`tls.connect`, send `CONNECT` and read its whole answer, then call
+`tls.connect_over(n, r, w, name, trust, alpn, until)` with both halves of that
+stream. It consumes them on every result and returns the halves of the inner
+session. The inner handshake is checked by itself against `name` and `trust`, and
+the proxy's session grants it nothing: the Net grant needs a `Tls` rule for the
+proxy and another for `name`. The second rule's ports cover the port the socket is
+connected to, which is the proxy's. For `api.example.test:443` through a proxy on
+port 8443, the rule for `api.example.test` must cover 8443, not 443.
+
+Two layers are the limit. A third, a plain TCP half, halves of different streams
+or a grant whose `SocketCeiling` has `allow_tls_tunnel: false` gives `Denied`. A
+grant without a `SocketCeiling` allows it; once `net.narrow` has removed it, no
+later narrowing gives it back.
+
 Use ordinary `host.recv_bounded` and `host.send_pair` on the returned halves.
 A receive of zero bytes means the peer closed TLS cleanly. Transport EOF
 without a TLS close notification gives `Tls(Truncated)`.

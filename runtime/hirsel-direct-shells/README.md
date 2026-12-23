@@ -598,6 +598,7 @@ pointers. TLS keys are borrowed Secret designations.
 |---|---|---|---|---|---|
 | 220 | 0 | connect | socket, name*, trust, roots*, alpn*, until, clock, deadline, profile, receipt-out, peer-out[4] | TLS socket | selection |
 | 220 | 1 | connect_presenting | same 14 words, chain*, key | TLS socket | selection |
+| 220 | 2 | connect_over | read half, name*, trust, roots*, alpn*, until, clock, deadline, 0, receipt-out, peer-out[4], write half | TLS socket | selection |
 | 224 | 0 | hello | socket, until, clock, deadline | owning Hello | 0 |
 | 224 | 1 | server_name | hello, out* | out* | name bytes |
 | 224 | 2 | alpn_offers | hello, out* | out* | offer count |
@@ -1097,7 +1098,7 @@ ticket fails the handshake. The server never advertises or accepts early data.
 A live client that presents no certificate keeps the TLS 1.3 tickets it
 receives and offers the newest usable one on a later connect. A ticket is used
 once. It serves only a connect with the same verified name, trust source, exact
-root bundle, profile and ordered ALPN offer. The address and port do not matter.
+root bundle, profile, TLS depth and ordered ALPN offer. The address and port do not matter.
 It expires with its lifetime, after seven days or with the first certificate
 of the verified chain to end. Every offer asks for ephemeral key agreement and
 none carries early data. A server that declines the ticket gets a full
@@ -1170,7 +1171,7 @@ lengths followed by each DER certificate. Neither key material nor the
 key designation crosses the port.
 
 The capability symbols are `hirsel_core_tls_connect_live`,
-`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_server`,
+`hirsel_core_tls_connect_presenting`, `hirsel_core_tls_connect_over`, `hirsel_core_tls_server`,
 `hirsel_core_tls_accept_with_tickets` (op 224 mode 4),
 `hirsel_core_tls_accept_verified_v2` (op 224 mode 5) and
 `hirsel_core_tls_verified_name` (op 224 mode 6).

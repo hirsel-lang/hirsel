@@ -109,7 +109,7 @@ pub fn connect(n: Net, take s: Socket, name: String, trust: Trust, alpn: List[St
 - **Peer.** `Handshake.peer` is the observed leaf certificate digest: SHA-256 over
   the DER, split into four big-endian `u64` words. The chain itself is never returned.
 - **Resumption.** The OS provider may resume TLS 1.3 using an in-memory ticket from this
-  run for the same verification name, trust configuration and ordered ALPN offer.
+  run for the same verification name, trust configuration, profile, TLS depth and ordered ALPN offer.
   A run shares one [`host.tls.ticket_cache`](../operator-settings.md#host-tls-ticket-cache)
   byte reservation among its units. Retaining a custom trust bundle, client
   configuration or unused ticket charges the reservation before insertion. Taking a
@@ -166,6 +166,56 @@ When the provider is asked to perform the handshake, these failures are possible
 
 `connect` consumes `s` on every result. Success transfers ownership to the two halves.
 Failure, refusal or cancellation closes the socket exactly once and releases its TLS state.
+
+**Client handshake through TLS.**
+
+```hirsel core
+pub fn connect_over(n: Net, take r: ReadHalf, take w: WriteHalf, name: String, trust: Trust, alpn: List[String], until: Until) -> Result[(ReadHalf, WriteHalf, Handshake), NetError] waits
+```
+
+After a successful CONNECT exchange over a verified HTTPS proxy session, pass its
+halves to `tls.connect_over`. It performs the client handshake above over that
+session. The caller must consume the proxy reply exactly, as for STARTTLS. Only
+the outer handshake can present a client certificate.
+
+Cancellation pending at entry raises `Cancelled` before any effect (CONC-7).
+The first failing check below refuses before issue. No inner bytes are sent.
+
+1. The halves must belong to one live, unnested client TLS stream of the issuing
+   provider. Mismatched halves, plain TCP, Unix, a server stream (including one
+   with a verified client) and a third TLS layer give `Denied`.
+2. Check the verification name, ALPN offer and roots in that order, with
+   `Tls(Name)`, `Tls(Alpn)` and `Tls(Roots)` as above.
+3. The ceiling must permit tunnelling (NET-6) and a `Tls` rule must cover the
+   inner name, trust and underlying peer port (TLS-3). Either failure gives `Denied`.
+4. Unread proxy plaintext gives `Tls(Protocol(0))`. This includes buffered
+   plaintext and application bytes in records already received, including those
+   queued at the socket. Complete a pending record under the same deadline.
+   Process post-handshake control records such as tickets and key updates as
+   control traffic. They do not count as plaintext.
+
+Both halves are consumed on every path. Success gives two owners of the inner
+session, which owns the outer session and its socket. A refusal, failure, timeout
+or cancellation releases both sessions, keys, charges and socket exactly once.
+One absolute `until` covers both layers and every retry. A caller can use the
+same deadline for proxy TLS, CONNECT and origin TLS. After issue cancellation
+returns `Aborted`. The table above applies with these distinctions.
+
+| Event during the inner handshake | Result |
+|---|---|
+| Origin certificate failure | `Tls(Certificate(...))` for the origin alone |
+| Origin alert or protocol error | `Tls(Protocol(d))` as above |
+| Outer `close_notify` | `Tls(Closed)` |
+| Outer truncation, fatal alert or invalid TLS record | `Tls(Truncated)` |
+| Socket error, deadline or cancellation | The transport error, `TimedOut` or `Aborted`, respectively |
+
+The returned handshake, `verified_name`, peer digest, SCRAM channel binding and
+`tls_send` checks all use the origin. The proxy's verified name and
+`mtls_client_id` authority never transfer. No secret policy changes.
+Inner tickets are scoped separately from direct tickets, with the resumption
+checks above. Replay follows the same admission as `connect`. The standalone
+recording shell refuses both operations and live Net grants before execution.
+No handshake wire bytes, tickets, keys or secret material enter a tape.
 
 **Client certificates.**
 
@@ -319,7 +369,7 @@ granted serving key does on a served `accept`.
 
 ### TLS-2: Plaintext on a TLS stream
 
-The halves from `tls.connect` are ordinary halves. The rules of
+The halves from `tls.connect` and `tls.connect_over` are ordinary halves. The rules of
 [NET-1](net.md#net-1-socket-operation-declarations) and
 [NET-7](net.md#net-7-owned-connections) hold for them, with the following meanings:
 
@@ -368,6 +418,16 @@ The halves from `tls.connect` are ordinary halves. The rules of
   frees the session. Hirsel makes no promise that the crypto library wipes key-schedule
   memory.
 
+On an inner stream these rules apply at both layers. An inner record may span
+several outer records. A partial write retains the unsent outer ciphertext and the
+uncommitted suffix of the inner record, in order. A receive can progress from either
+layer's buffered bytes. Only an inner `close_notify` gives clean EOF. Outer EOF,
+including a clean proxy shutdown, gives `Tls(Truncated)` without that alert.
+Dropping the writer makes the nonblocking close attempt in order, inner
+`close_notify`, outer `close_notify`, then `SHUT_WR`. The last owner releases
+both sessions. Plain TCP operations including join, send-file and live TCP
+handover refuse either depth.
+
 A committed send does not acknowledge receipt by the peer.
 
 ### TLS-3: Authority
@@ -391,6 +451,13 @@ Two things are required for a handshake. The socket must exist, which means its
   `System` handshake.
 
 Coverage requires a matching name, peer port and trust in the same rule, before issue.
+For `connect_over`, as for `connect` after plain CONNECT, the port is the proxy's
+socket port. For example, reaching `origin.example:443` through an HTTPS proxy on
+3128 needs a `Connect` rule for the proxy address on 3128, `Tls proxy.example
+3128-3128 System` for the outer session and `Tls origin.example 3128-3128 System`
+for the inner one. Replace either trust with its own roots pin when needed.
+Granting only port 443 for the origin does not cover this handshake. A ceiling
+must also allow tunnelling for the inner handshake (NET-6).
 
 `net.narrow` intersects `Tls` rules as it intersects the other rules. Name patterns
 intersect as sets of names: an exact name with a pattern that covers it gives the exact
@@ -451,6 +518,15 @@ The callbacks work like the other socket operations:
 `hirsel_core_host_tls_connect` is the C entry. It takes the context, the `Net`
 designation, the socket key, the extension fields above and the `Until` triple, and
 returns a `HirselCoreHostOutcome`.
+
+Direct host operation 220 mode 2 takes the read designation in the socket word,
+a zero profile and the write designation after the four peer words. It returns
+a single stream key for the ordinary split. A served `provide.net` receives
+another `Handshake` on the same socket id with the inner name, trust kind and
+ALPN. Its `Secured` reply replaces the verified peer. The server must refuse
+unread proxy plaintext as above. The network simulator refuses the second
+handshake with `Tls(Protocol(0))`. The packed host without TLS refuses both
+handshakes.
 
 TLS halves use the ordinary Net receive and send request layouts, pending states
 and abort results. TLS-2 defines their plaintext effects.
