@@ -57,12 +57,7 @@ def source_at(repo, sha, scratch):
     try:
         yield source
     finally:
-        buck = source / '.buck2/bin/buck2'
-        try:
-            if buck.exists():
-                command(buck, 'kill', cwd=source)
-        finally:
-            git(repo, 'worktree', 'remove', '--force', source)
+        git(repo, 'worktree', 'remove', '--force', source)
 
 
 def build_kit(source, kit, scratch, cache):

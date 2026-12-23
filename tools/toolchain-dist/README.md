@@ -377,9 +377,7 @@ minimum role memberships, file kinds and host ABIs for v1. The build writes
 It lists the platform and catalog, ingress, certificates, Fleet,
 storage, and assembly inputs. The assembly role owns the compiler and host runtime archives.
 On Linux it also owns the optional [isolating launcher](../../runtime/hirsel-confine/README.md),
-which macOS bundles omit. On macOS it also owns the link kit. The v1 contract still
-describes the serving pack role (`libexec/hirsel/pack_host`); release bundles omit it, and installers
-check it only in older bundles that carry it.
+which macOS bundles omit. On macOS it also owns the link kit.
 
 Linux x86-64 and arm64 use glibc 2.28 and the system
 `libc.so.6`, `libdl.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libpthread.so.0`,
