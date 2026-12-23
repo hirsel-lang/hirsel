@@ -1,0 +1,498 @@
+pub fn serve(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut held: List[driver_call.HeldFixture],
+) -> Served waits {
+    let mut note = ""
+    let served = serve_request(d, t, e, commands, request, mut held, mut note)
+    if string.is_empty(note) {
+        return served
+    }
+    match take served {
+        Shown(take mut out) => {
+            out.err = "\(note)\(out.err)"
+            Shown(take out)
+        },
+        Emitted(take mut emission) => {
+            emission.notes = "\(note)\(emission.notes)"
+            Emitted(take emission)
+        },
+        Handed(take mut handoff) => {
+            if let Entry(note: mut text, ..) = handoff {
+                text = take note
+            }
+            Handed(take handoff)
+        },
+    }
+}
+
+fn serve_request(
+    d: Dir,
+    t: Dir,
+    e: driver_call.Backend,
+    commands: List[table.Command],
+    request: parse.Request,
+    mut held: List[driver_call.HeldFixture],
+    mut note: String,
+) -> Served waits {
+    let name = clone(commands[request.command].name)
+    if name == "coverage merge"
+        || name == "coverage diff"
+        || (
+            name == "test"
+                && (
+                    parse.has_option(commands, request, "--coverage")
+                        || parse.has_option(commands, request, "--coverage-out")
+                        || parse.has_option(commands, request, "--coverage-base")
+                        || parse.has_option(commands, request, "--coverage-targets")
+                        || parse.has_option(commands, request, "--coverage-runs")
+                )
+        ) {
+        match commit_lock(d, e, commands, request) {
+            Ok(take text) => {
+                note = take text
+            },
+            Error(take refused) => return Shown(take refused),
+        }
+        return Shown(
+            match coverage_command(d, t, e, commands, request, mut held) {
+                Ok(take output) => take output,
+                Error(why) => {
+                    if parse.has_option(commands, request, "--json") {
+                        if name == "test" {
+                            json_test_check_refusal(clone(why))
+                        } else {
+                            render.negative(clone(name), "read", "failed", clone(why), None)
+                        }
+                    } else {
+                        render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+                    }
+                },
+            },
+        )
+    }
+    if name == "prof builds" {
+        return Shown(
+            match build_costs(d, request) {
+                Ok(take text) => render.Output(status: 0, out: take text, err: ""),
+                Error(why) => render.Output(status: 2, out: "", err: "hirsel: \(why)\n"),
+            },
+        )
+    }
+    if name == "inspect" {
+        return Shown(inspect_package(d, t, e, commands, request))
+    }
+    let Some(
+        chosen,
+    ) = goal(
+        d,
+        commands,
+        request,
+        check.ENTRY_CHARGE,
+        prepared_run.host_triple(),
+        scoped fn(spec: String) -> bool {
+            check.test_credential_flag(spec)
+        },
+    ) else {
+        return Shown(render.unserved_for(name, parse.has_option(commands, request, "--json")))
+    }
+    if let InvalidBuild(out) = view chosen {
+        return Shown(clone(out))
+    }
+    if let InvalidTest(msg, listed, json) = view chosen {
+        if json {
+            let contract = test_contract(listed)
+            return Shown(render.refusal_json(
+                "test",
+                contract,
+                Class(Invalid()),
+                "invalid_input",
+                clone(msg),
+                Some("arguments"),
+            ))
+        }
+        return Shown(render.Output(status: 2, out: "", err: "hirsel: \(msg)\n"))
+    }
+    let libraries = match view chosen {
+        Build(_, _, opts) => Ok(clone(opts.packages.libraries)),
+        Tested(..) => Ok(None),
+        _ => compiler_flags_core.library_root(commands, request),
+    }
+    let verified = match libraries {
+        Ok(Some(path)) => matching_libraries(path),
+        Ok(None) => Ok(()),
+        Error(take why) => Error(take why),
+    }
+    let verified = match take verified {
+        Ok(()) => matching_core(t, commands, request),
+        Error(take why) => Error(take why),
+    }
+    if let Error(why) = verified {
+        return Shown(format_goal_output(
+            chosen,
+            render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+        ))
+    }
+    if let Some(given) = request.positional {
+        if escapes(given) && !(name == "test" && compiler_flags_core.absolute_test_package(given)) {
+            let message = "package path \(given) escapes the workspace"
+            let target: Option[(String, String, Option[String])] = match chosen {
+                Check(true, ..) => Some(("check", "read", Some("package"))),
+                Build(_, true, ..) => Some(("build", "execute", Some("package"))),
+                Tested(_, _, _, _, true, _, _, _) => Some(("test", "execute", None)),
+                _ => None,
+            }
+            let Some((command, contract, field)) = target else {
+                return Shown(render.Output(status: 1, out: "", err: "hirsel: \(message)\n"))
+            }
+            return Shown(render.negative(command, contract, "invalid_input", message, field))
+        }
+    }
+    match commit_lock(d, e, commands, request) {
+        Ok(take text) => {
+            note = take text
+        },
+        Error(take refused) => return Shown(take refused),
+    }
+    if let Tested(filters, exact, fixtures, repro, json, jobs, timeout_secs, asked) = view chosen {
+        let mut opts = clone(asked)
+        if let Some(path) = view asked.cache {
+            match prepared_run.unshared_test_cache(e, path) {
+                Ok(None) => {},
+                Ok(Some(take reason)) => {
+                    if opts.failed {
+                        return Shown(test_problem(
+                            2, "--failed needs its recorded failures, but \(reason)",
+                            json,
+                            opts.listed || opts.explain,
+                        ))
+                    }
+                    string.push(mut note, "hirsel: ignoring \(reason)\n")
+                    opts.cache = None
+                    opts.rerun = true
+                    opts.write = false
+                },
+                Error(
+                    take why,
+                ) => return Shown(test_problem(2, why, json, opts.listed || opts.explain)),
+            }
+        }
+        let operand = match request.positional {
+            Some(path) if compiler_flags_core.absolute_test_package(path) => Some(clone(path)),
+            _ => member(request),
+        }
+        let Some(given) = operand else {
+            return Shown(test_problem(
+                2,
+                "invalid package directory",
+                json,
+                opts.listed || opts.explain,
+            ))
+        }
+        let path = option.unwrap_or(clone(opts.member), take given)
+        if opts.member != None {
+            let mut diagnostic: Option[diagnostic.Diagnostic] = None
+            let roots = match members(d, mut diagnostic) {
+                Ok(take dirs) => take dirs,
+                Error(
+                    o,
+                ) => return Shown(test_problem(o.status, o.err, json, opts.listed || opts.explain)),
+            }
+            if !list.contains(roots, path) {
+                return Shown(test_problem(
+                    2, "unknown workspace member \(path)",
+                    json,
+                    opts.listed || opts.explain,
+                ))
+            }
+        }
+        if opts.workspace && !list.is_empty(fixtures) {
+            return Shown(test_problem(
+                1,
+                "fixtures require one declaring package",
+                json,
+                opts.listed || opts.explain,
+            ))
+        }
+        let mut fixture_names: List[String] = []
+        for fx in fixtures {
+            match driver_call.open_fixture(fx.name, fx.path) {
+                Ok(take opened) => list.push(mut held, take opened),
+                Error(take why) => {
+                    if json {
+                        return Shown(render.negative(
+                            "test",
+                            test_contract(opts.listed || opts.explain),
+                            "invalid_input",
+                            why,
+                            Some("fixture"),
+                        ))
+                    }
+                    return Shown(render.Output(status: 1, out: "", err: "hirsel: \(why)\n"))
+                },
+            }
+            list.push(mut fixture_names, clone(fx.name))
+        }
+        let e = if json {
+            prepared_run.plain(e)
+        } else {
+            clone(e)
+        }
+        let mut observed = prepared_run.observe_tests(
+            opts.report,
+            option.is_some(view opts.trace),
+            option.is_some(view opts.metrics),
+        )
+        return match freeze_tests(
+            d,
+            e,
+            path,
+            filters,
+            exact,
+            fixture_names,
+            opts,
+            timeout_secs,
+            mut observed,
+        ) {
+            Error(
+                TestProblem(status, take why),
+            ) => Shown(test_problem(status, why, json, opts.listed || opts.explain)),
+            Error(LauncherRefused(take member)) => {
+                let contract = test_contract(opts.listed || opts.explain)
+                let f: render.LaunchFault = LaunchRefused()
+                Shown(render.launch_output(json, "test", contract, member, "run", take f))
+            },
+            Ok((take delta, take runs)) => {
+                if opts.listed || opts.explain || list.is_empty(runs) {
+                    let mut recorded: List[(String, Option[u64])] = []
+                    for run in runs {
+                        for (name, seed) in run.recorded {
+                            list.push(mut recorded, (clone(name), seed))
+                        }
+                    }
+                    return Shown(describe_selection(
+                        delta,
+                        opts,
+                        json,
+                        if list.is_empty(runs) {
+                            None
+                        } else {
+                            clone(runs[0].rebound)
+                        },
+                        if opts.failed {
+                            Some(take recorded)
+                        } else {
+                            None
+                        },
+                    ))
+                }
+                Handed(Selected(TestSpec(
+                    options: clone(opts),
+                    observed: take observed,
+                    runs: take runs,
+                    delta: take delta,
+                    fixtures: take fixture_names,
+                    repro: clone(repro),
+                    json: json,
+                    jobs: jobs,
+                    timeout_secs: timeout_secs,
+                    note: clone(note),
+                )))
+            },
+        }
+    }
+    let root_given = match request.positional {
+        None => true,
+        Some(given) => is_root(given),
+    }
+    let mut cache = driver_call.NoStore
+    if name == "check" || name == "build" {
+        let whole = parse.has_option(commands, request, "--workspace")
+        if whole && parse.has_option(commands, request, "--json") {
+            return Shown(compiler_flags_core.invalid_output(
+                name,
+                if name == "check" {
+                    "read"
+                } else {
+                    "execute"
+                },
+                true,
+                Some("arguments"),
+                "--workspace accepts --json only with test",
+            ))
+        }
+        let store = match compiler_flags_core.request_store(commands, request) {
+            Ok(take path) => take path,
+            Error(why) => return Shown(compiler_flags_core.invalid_output(
+                name,
+                if name == "check" {
+                    "read"
+                } else {
+                    "execute"
+                },
+                parse.has_option(commands, request, "--json"),
+                Some("request"),
+                why,
+            )),
+        }
+        let label = match view store {
+            Some(path) => "--store \(path): ",
+            None => "",
+        }
+        let remotes = match driver_call.remotes(e, commands, request) {
+            Ok(take found) => take found,
+            Error(
+                why,
+            ) => return Shown(format_goal_output(
+                chosen,
+                render.Output(status: 1, out: "", err: "hirsel: \(why)\n"),
+            )),
+        }
+        match prepared_run.request_store(e, store) {
+            Ok(Some(take db)) => {
+                cache = driver_call.PublicationStore(take db, clone(remotes))
+            },
+            Ok(None) => {},
+            Error(
+                why,
+            ) => return Shown(format_goal_output(
+                chosen,
+                render.Output(status: 1, out: "", err: "hirsel: \(label)\(why)\n"),
+            )),
+        }
+        if let driver_call.NoStore = view cache && name == "build" {
+            if let Ok(take db) = self_host.cache_open(d, e, ".hirsel/store", None, true) {
+                cache = driver_call.DefaultStore(take db, take remotes)
+            }
+        }
+        if let Error(why) = driver_call.claim_forced(cache) {
+            let refused = render.Output(status: 1, out: "", err: "hirsel: \(why)\n")
+            return Shown(format_goal_output(chosen, take refused))
+        }
+        if let Build(_, _, opts) = view chosen && opts.inputs != None {
+            return compile(d, t, e, ".", chosen, mut cache)
+        }
+        if whole {
+            let Some(path) = member(request) else {
+                return Shown(render.unserved(name))
+            }
+            return Shown(workspace(d, t, e, path, chosen, mut cache))
+        }
+    }
+    let mut diagnostic: Option[diagnostic.Diagnostic] = None
+    if root_given {
+        if dep_edit_cli.has_directory_convention(d) {
+            return compile(d, t, e, ".", chosen, mut cache)
+        }
+        let mut root_raw: Bytes = list.new()
+        if let Ok(()) = std.file.read(d, mut root_raw, "hirsel.hdata") {
+            if let Ok(None) = driver_call.root_workspace_members(root_raw) {
+                match find_enclosing_workspace(d, d, "") {
+                    Error(take o) => return Shown(format_goal_output(chosen, take o)),
+                    Ok(Some((ws_dir, ws_member, up))) => {
+                        let named = prepared_run.within(e, up, ws_member, "")
+                        return compile(ws_dir, t, named, ws_member, chosen, mut cache)
+                    },
+                    Ok(None) => {
+                        return compile(d, t, e, ".", chosen, mut cache)
+                    },
+                }
+            }
+        }
+        match view chosen {
+            Check(true, ..) => {
+                let names = match members(d, mut diagnostic) {
+                    Ok(take n) => take n,
+                    Error(
+                        take o,
+                    ) => return Shown(json_plan_error("check", "read", take diagnostic, take o)),
+                }
+                if list.is_empty(names) {
+                    return compile(d, t, e, ".", chosen, mut cache)
+                }
+                return Shown(json_workspace_root_refusal("check", "read", names))
+            },
+            Build(_, true, ..) => {
+                let names = match members(d, mut diagnostic) {
+                    Ok(take n) => take n,
+                    Error(
+                        take o,
+                    ) => return Shown(json_plan_error("build", "execute", take diagnostic, take o)),
+                }
+                if list.is_empty(names) {
+                    return compile(d, t, e, ".", chosen, mut cache)
+                }
+                return Shown(json_workspace_root_refusal("build", "execute", names))
+            },
+            _ => (),
+        }
+    }
+    if root_given {
+        if let Check(false, ..) = chosen {
+            return Shown(workspace(d, t, e, ".", chosen, mut cache))
+        }
+    }
+    let Some(selected) = member(request) else {
+        return Shown(render.unserved_for(name, parse.has_option(commands, request, "--json")))
+    }
+    let mut cwd_manifest: Bytes = list.new()
+    if let Error(_) = std.file.read(d, mut cwd_manifest, "hirsel.hdata") {
+        let named = prepared_run.within(e, selected, ".", selected)
+        if let Ok(sub_dir) = open_operand(d, selected) {
+            let mut sub_raw: Bytes = list.new()
+            if let Ok(()) = std.file.read(sub_dir, mut sub_raw, "hirsel.hdata") {
+                match driver_call.root_workspace_members(sub_raw) {
+                    Ok(Some(_)) => match view chosen {
+                        Check(
+                            false,
+                            ..,
+                        ) => return Shown(workspace(sub_dir, t, named, ".", chosen, mut cache)),
+                        Check(true, ..) => {
+                            return Shown(
+                                match members(sub_dir, mut diagnostic) {
+                                    Ok(take n) => json_workspace_root_refusal("check", "read", n),
+                                    Error(
+                                        take o,
+                                    ) => json_plan_error("check", "read", take diagnostic, take o),
+                                },
+                            )
+                        },
+                        Build(_, true, ..) => {
+                            return Shown(
+                                match members(sub_dir, mut diagnostic) {
+                                    Ok(
+                                        take n,
+                                    ) => json_workspace_root_refusal("build", "execute", n),
+                                    Error(
+                                        take o,
+                                    ) => json_plan_error(
+                                        "build",
+                                        "execute",
+                                        take diagnostic,
+                                        take o,
+                                    ),
+                                },
+                            )
+                        },
+                        _ => (),
+                    },
+                    Ok(None) => match find_enclosing_workspace(d, sub_dir, selected) {
+                        Error(take o) => return Shown(format_goal_output(chosen, take o)),
+                        Ok(Some((ws_dir, ws_member, up))) => {
+                            let named = prepared_run.within(e, up, ws_member, selected)
+                            return compile(ws_dir, t, named, ws_member, chosen, mut cache)
+                        },
+                        Ok(None) => return compile(sub_dir, t, named, ".", chosen, mut cache),
+                    },
+                    Error(_) => return compile(sub_dir, t, named, ".", chosen, mut cache),
+                }
+            } else if dep_edit_cli.has_directory_convention(sub_dir) {
+                return compile(sub_dir, t, named, ".", chosen, mut cache)
+            }
+        }
+    }
+    compile(d, t, e, selected, chosen, mut cache)
+}
