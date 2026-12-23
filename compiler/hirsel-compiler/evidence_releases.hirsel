@@ -1,0 +1,237 @@
+// The releases a compiled body makes, each with whether the paths that reach it leave
+// anything to release.
+
+// How far back `emptied` reads for one release before it gives up.
+const RELEASE_LOOK_BACK: u64 = 4000
+
+// The words of a released value on one way back from its release: those still in SSA values and
+// those in the frame, by byte.
+type Trail: key {
+    block: u64,
+    values: List[u64],
+    bytes: List[u64]
+}
+
+type Emptied {
+    // Whether some way in leaves every word zero, and whether some way may not.
+    some: bool,
+    other: bool
+}
+
+fn carry(f: Facts, mut t: Trail, v: ir.ValueId) {
+    if constant_of(f, v) != Some(0) && !list.contains(t.values, ir.value_name(v)) {
+        ir.push(mut t.values, ir.value_name(v))
+    }
+}
+
+// The words that releasing operation `k` reads, or nothing when they are not all known.
+fn released_words(mut a: Analysis, s: native.Session, f: Facts, k: u64) -> Option[Trail] {
+    let mut t = Trail(block: f.block[k], values: ir.empty_list(), bytes: ir.empty_list())
+    let row = call_at(f.b, k)?
+    let word = runtime_call(f.b, row)
+    for j in 0u64 .. int.widen(row.args.len) {
+        match f.b.args[int.widen(row.args.start) + j] {
+            ir.ByValue(v) => carry(f, mut t, v),
+            ir.ByAddress(x) => {
+                let at = spot_of(f, x)
+                let ir.Direct(target) = row.callee else {
+                    return None
+                }
+                let u = callee_use(mut a, s, row, target, j)
+                if at.root != FRAME || at.part != 0 || !string.is_empty(u.open) {
+                    return None
+                }
+                for e in u.reads {
+                    if e.part != 0 {
+                        return None
+                    }
+                    for q in e.lo / 8 .. (e.hi + 7) / 8 {
+                        ir.push(mut t.bytes, at.at + q * 8)
+                    }
+                }
+            }
+        }
+        if word != None {
+            break
+        }
+    }
+    Some(take t)
+}
+
+// Follows `t` back over instruction `k`. False when `k` can leave a word that is not zero.
+fn step_back(mut a: Analysis, s: native.Session, f: Facts, mut t: Trail, k: u64) -> bool {
+    let mut values: List[u64] = ir.empty_list()
+    for v in t.values {
+        if f.def[v] != k {
+            ir.push(mut values, v)
+            continue
+        }
+        let ir.Read(result: r, address: x) = f.b.insts[k] else {
+            return false
+        }
+        let from = spot_of(f, x)
+        if from.root != FRAME || from.part != 0 || access_width(f.b, x, r) != 8 {
+            return false
+        }
+        if !list.contains(t.bytes, from.at) {
+            ir.push(mut t.bytes, from.at)
+        }
+    }
+    t.values = take values
+    if list.is_empty(t.bytes) {
+        return true
+    }
+    if let ir.Store(address: x, value: v) = f.b.insts[k] {
+        let to = spot_of(f, x)
+        if to.root == FRAME && to.part == 0 && access_width(f.b, x, v) == 8 {
+            let mut kept: List[u64] = ir.empty_list()
+            for at in t.bytes {
+                if at != to.at {
+                    ir.push(mut kept, at)
+                }
+            }
+            if list.len(kept) != list.len(t.bytes) {
+                t.bytes = take kept
+                carry(f, mut t, v)
+            }
+            return true
+        }
+    }
+    let mut lo = t.bytes[0]
+    let mut hi = t.bytes[0]
+    for at in t.bytes {
+        lo = least(lo, at)
+        hi = most(hi, at)
+    }
+    let span = Spot(root: FRAME, at: lo, part: 0, lo: 0, hi: 0)
+    change_at(mut a, s, f, k, span, hi + 8 - lo) == NO_REASON
+}
+
+fn least(x: u64, y: u64) -> u64 {
+    if x < y {
+        x
+    } else {
+        y
+    }
+}
+
+fn most(x: u64, y: u64) -> u64 {
+    if x < y {
+        y
+    } else {
+        x
+    }
+}
+
+// The trail as it leaves block `from` for the one it is at the top of, by edge `e`.
+fn across(f: Facts, t: Trail, from: u64, e: Option[ir.EdgeId]) -> Option[Trail] {
+    let mut out = Trail(block: from, values: ir.empty_list(), bytes: ir.dup(t.bytes))
+    let row = f.b.blocks[t.block].params
+    for v in t.values {
+        let mut slot = 0u64
+        while slot < int.widen(row.len) && ir.value_name(ir.param(f.b, t.block, slot)) != v {
+            slot += 1
+        }
+        if slot == int.widen(row.len) {
+            ir.push(mut out.values, v)
+            continue
+        }
+        let edge = f.b.edges[int.widen(e?.id)]
+        carry(f, mut out, f.b.pool[int.widen(edge.args.start) + slot])
+    }
+    Some(take out)
+}
+
+// What the ways into releasing operation `k` leave in the words it reads, or None where that
+// could not be followed.
+fn emptied(mut a: Analysis, s: native.Session, f: Facts, k: u64) -> Option[Emptied] {
+    let mut found = Emptied(some: false, other: false)
+    let mut pending: List[(Trail, u64)] = [(released_words(mut a, s, f, k)?, k)]
+    let mut seen: Map[Trail, bool] = map.new()
+    let mut left = RELEASE_LOOK_BACK
+    while let Some((take start, end)) = ir.pop(mut pending) {
+        let mut t = start
+        let first: u64 = int.widen(f.b.blocks[t.block].insts.start)
+        let mut i = end
+        let mut known = true
+        while known && i > first && !(list.is_empty(t.values) && list.is_empty(t.bytes)) {
+            if left == 0 || a.budget == 0 {
+                return None
+            }
+            left -= 1
+            a.budget -= 1
+            i -= 1
+            known = step_back(mut a, s, f, mut t, i)
+        }
+        if known && list.is_empty(t.values) && list.is_empty(t.bytes) {
+            found.some = true
+            continue
+        }
+        if !known || t.block == 0 {
+            found.other = true
+            continue
+        }
+        if map.contains(seen, t) {
+            continue
+        }
+        for p in 0u64 .. list.len(f.b.blocks) {
+            if !list.contains(f.targets[p], t.block) {
+                continue
+            }
+            for e in left_by(f.b, p) {
+                if int.widen(f.b.edges[int.widen(e.id)].target.id) == t.block {
+                    ir.push(mut pending, (across(f, t, p, Some(e))?, ir.end(f.b.blocks[p].insts)))
+                }
+            }
+            for j in int.widen(f.b.blocks[p].insts.start) .. ir.end(f.b.blocks[p].insts) {
+                if let Some(x) = ir.fail_of(f.b, f.b.insts[j]) && int.widen(x.id) == t.block {
+                    ir.push(mut pending, (across(f, t, p, None)?, j + 1))
+                }
+            }
+        }
+        map.insert(mut seen, take t, true)
+    }
+    Some(found)
+}
+
+fn release_site(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: Loops,
+    k: u64,
+    word: String,
+) -> CostSite {
+    let mut site = cost_site(f.b, k, ReleaseCost, word)
+    site.in_loop = innermost(w, f.block[k]) != None
+    site.reason = if site.cleaning {
+        "failure_cleanup"
+    } else {
+        "end_of_use"
+    }
+    let Some(e) = emptied(mut a, s, f, k) else {
+        return site
+    }
+    // One failure block serves many failures, so some of them always find a value moved.
+    if !e.some || site.cleaning && e.other {
+        return site
+    }
+    if e.other {
+        site.outcome = "unknown"
+        site.reason = "holds_nothing_on_some_paths"
+    } else {
+        site.outcome = "avoidable"
+        site.reason = "holds_nothing"
+    }
+    site.fact = Some(SiteFact(
+        needed: "owns_nothing",
+        state: if e.other {
+            "never_proven"
+        } else {
+            "not_used"
+        },
+        pass: None,
+        why: None,
+    ))
+    site
+}

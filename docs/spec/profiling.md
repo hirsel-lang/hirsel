@@ -1203,6 +1203,20 @@ function that returns `look(n)` writes the bytes for its own caller, so its row 
 `callee` is the function called, or for a copy or a value the one function that reads it.
 `callee_package` is that function's package when the expression is written in another.
 
+A `direct_release` row says whether the paths that reach the release leave anything to release.
+`callee` names the released type where a function made for that type does it, and `in_loop` is
+true for a release inside a loop.
+
+| `outcome` | `reason` | What reaches the release |
+|---|---|---|
+| `avoidable` | `holds_nothing` | On every path the value was moved away or never filled, so its words are all zero. |
+| `unknown` | `holds_nothing_on_some_paths` | On some paths that is so. On others the value may own something. |
+| `required` | `end_of_use` | No path was found that leaves it empty, or the search could not follow one. |
+| `required` | `failure_cleanup` | The same, while cleaning up a failure. Other failures that share the cleanup may leave it empty. |
+
+For the first two `fact.needed` is `owns_nothing`, and `pass` and `why` are null: no pass
+follows a move along the paths to a release.
+
 The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`
 or `shift` for a check, and `word_update` for an update. `opportunity` is the change that would
 take the cost out of the loop: `check_before_loop`, `store_after_loop` or `reserve_before_loop`.
