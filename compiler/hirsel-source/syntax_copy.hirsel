@@ -564,6 +564,337 @@ fn r_rows(buf: Bytes, mut pos: u64, within: Range, mut rows: List[u32], mut ok: 
     }
 }
 
+/// What a read may reuse: the units an earlier read saved, or for a joined read the
+/// module it made, which stays the only copy of those rows.
+pub scoped type Prior {
+    reads: View[Reads],
+    module: Option[View[Module]],
+}
+
+pub fn saved_units(r: Reads) -> Prior in r { Prior(reads: view r, module: None) }
+
+// The rows of one parsed unit, wherever they are held.
+scoped type Held {
+    start: u32,
+    base: Bases,
+    // Empty for a joined unit; `append_saved` works these out again when a parse may need them.
+    first: View[List[bool]],
+    text: View[Bytes],
+    tokens: View[List[lex.Token]],
+    // Expression rows, packed or as rows `from .. to` of a table.
+    exprs: View[Bytes],
+    table: Option[View[ExprTable]],
+    from: u64,
+    to: u64,
+    stmts: View[List[Stmt]],
+    args: View[List[Arg]],
+    generics: View[List[Generic]],
+    params: View[List[Param]],
+    fields: View[List[FieldDef]],
+    types: View[List[TypeExpr]],
+    type_args: View[List[TypeId]],
+    variants: View[List[Variant]],
+    patterns: View[List[Pattern]],
+    pat_fields: View[List[PatField]],
+    arms: View[List[Arm]],
+    outlives: View[List[(u32, u32)]],
+    functions: View[List[Function]],
+    clones: View[List[Function]],
+    constants: View[List[Constant]],
+    records: View[List[Record]],
+    sums: View[List[Sum]],
+    aliases: View[List[Alias]],
+}
+
+fn unit_held(row: Option[ParsedUnit]) -> Option[Held] in row {
+    let Some(x) = view row else { return None }
+    Some(Held(
+        start: x.start, base: x.base, first: view x.first, text: view x.text, tokens: view x.tokens,
+        exprs: view x.exprs, table: None, from: 0, to: 0,
+        stmts: view x.stmts,
+        args: view x.args,
+        generics: view x.generics,
+        params: view x.params,
+        fields: view x.fields,
+        types: view x.types,
+        type_args: view x.type_args,
+        variants: view x.variants,
+        patterns: view x.patterns,
+        pat_fields: view x.pat_fields,
+        arms: view x.arms,
+        outlives: view x.outlives,
+        functions: view x.functions,
+        clones: view x.clones,
+        constants: view x.constants,
+        records: view x.records,
+        sums: view x.sums,
+        aliases: view x.aliases,
+    ))
+}
+
+fn module_held(m: Module, reads: Reads, u: u64) -> Held in m {
+    let a = m.starts[u]
+    let b = unit_end(m, reads, u)
+    let unit = view m.units[u]
+    Held(
+        start: int.narrow(unit.start), base: a, first: list.slice(m.staged, 0, 0),
+        text: list.slice(m.source, unit.start, unit.start + unit.len),
+        tokens: list.slice(m.tokens, int.widen(a.tokens), int.widen(b.tokens)),
+        exprs: list.slice(m.source, 0, 0), table: Some(view m.exprs), from: int.widen(a.exprs), to: int.widen(b.exprs),
+        stmts: list.slice(m.stmts, int.widen(a.stmts), int.widen(b.stmts)),
+        args: list.slice(m.args, int.widen(a.args), int.widen(b.args)),
+        generics: list.slice(m.generics, int.widen(a.generics), int.widen(b.generics)),
+        params: list.slice(m.params, int.widen(a.params), int.widen(b.params)),
+        fields: list.slice(m.fields, int.widen(a.fields), int.widen(b.fields)),
+        types: list.slice(m.types, int.widen(a.types), int.widen(b.types)),
+        type_args: list.slice(m.type_args, int.widen(a.type_args), int.widen(b.type_args)),
+        variants: list.slice(m.variants, int.widen(a.variants), int.widen(b.variants)),
+        patterns: list.slice(m.patterns, int.widen(a.patterns), int.widen(b.patterns)),
+        pat_fields: list.slice(m.pat_fields, int.widen(a.pat_fields), int.widen(b.pat_fields)),
+        arms: list.slice(m.arms, int.widen(a.arms), int.widen(b.arms)),
+        outlives: list.slice(m.outlives, int.widen(a.outlives), int.widen(b.outlives)),
+        functions: list.slice(m.functions, int.widen(a.functions), int.widen(b.functions)),
+        clones: list.slice(m.clones, int.widen(a.clones), int.widen(b.clones)),
+        constants: list.slice(m.constants, int.widen(a.constants), int.widen(b.constants)),
+        records: list.slice(m.records, int.widen(a.records), int.widen(b.records)),
+        sums: list.slice(m.sums, int.widen(a.sums), int.widen(b.sums)),
+        aliases: list.slice(m.aliases, int.widen(a.aliases), int.widen(b.aliases)),
+    )
+}
+
+// A check may add rows after those of the last unit.
+fn unit_end(m: Module, reads: Reads, u: u64) -> Bases {
+    if u + 1 < list.len(m.starts) { return m.starts[u + 1] }
+    let Some(end) = reads.end else { fail("missing row ends") }
+    return end
+}
+
+fn rows[T](table: List[T], from: u32, to: u32) -> View[List[T]] in table {
+    return list.slice(table, int.widen(from), int.widen(to))
+}
+
+fn held_units(prior: Prior) -> u64 {
+    let Some(m) = prior.module else { return list.len(prior.reads.units) }
+    list.len(m.starts)
+}
+
+fn held_rows(prior: Prior, u: u64) -> Option[Held] in prior {
+    let Some(m) = prior.module else {
+        if u >= list.len(prior.reads.units) { return None }
+        return unit_held(prior.reads.units[u])
+    }
+    if u >= list.len(m.starts) { return None }
+    Some(module_held(m, prior.reads, u))
+}
+
+fn unchanged(prior: Prior, u: u64, name: String, piece: Bytes, limit: u64, staged: bool) -> bool {
+    let r = view prior.reads
+    let Some(m) = prior.module else {
+        if u >= list.len(r.units) { return false }
+        let Some(old) = view r.units[u] else { return false }
+        return old.limit == limit && old.staged == staged && old.name == name && old.text == piece
+    }
+    if u >= list.len(m.starts) || r.limit != limit || u < list.len(r.changed) && r.changed[u] { return false }
+    let unit = view m.units[u]
+    (u < list.len(m.staged) && m.staged[u]) == staged && unit.name == name
+        && list.slice(m.source, unit.start, unit.start + unit.len) == piece
+}
+
+fn append_saved(mut toks: List[lex.Token], mut first: List[bool], saved: Held, base: u32) {
+    let at = list.len(toks)
+    list.append(mut toks, saved.tokens)
+    if base != saved.start {
+        for i in at .. list.len(toks) {
+            toks[i].span.start = toks[i].span.start - saved.start + base
+        }
+    }
+    let count = list.len(saved.tokens)
+    if list.len(saved.first) == count {
+        list.append(mut first, saved.first)
+        return
+    }
+    // Only a parse reads these, and only a unit with no type argument ahead is parsed again.
+    if saved.base.type_args != 0 {
+        list.fill(mut first, count, false)
+        return
+    }
+    let mut last = 0u64
+    let mut fresh = true
+    for t in saved.tokens {
+        let start: u64 = int.widen(t.span.start - saved.start)
+        for i in last .. start {
+            if saved.text[i] == b'\n' { fresh = true }
+        }
+        list.push(mut first, fresh)
+        fresh = t.kind == lex.EOF
+        last = start + int.widen(t.span.len)
+    }
+}
+
+// Copies whole chunks of rows that keep their places, up to the first that a chunk of `t`
+// holds elsewhere, and returns the next row.
+fn copy_exprs(mut t: ExprTable, held: ExprTable, from: u64, to: u64) -> u64 {
+    let mut i = from
+    while i < to {
+        let c = i >> EXPR_CHUNK_BITS
+        let start = expr_offset(held, i)
+        if c == list.len(t.chunks) {
+            list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
+            list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+        }
+        if list.len(t.chunks[c]) != start { return i }
+        let edge = (c + 1) << EXPR_CHUNK_BITS
+        let end = if edge < to { edge } else { to }
+        list.append(mut t.spans[c], list.slice(held.spans[c], expr_index(i), expr_index(end - 1) + EXPR_INDEX_BYTES))
+        list.append(mut t.chunks[c], list.slice(held.chunks[c], start, expr_end(held, end - 1)))
+        t.len = end
+        i = end
+    }
+    return i
+}
+
+fn replay_expr_rows(mut t: ExprTable, row: Held, d: Shift, start: u32, aligned: bool) {
+    if let Some(held) = row.table {
+        let kept = if aligned && start == row.start { copy_exprs(mut t, held, row.from, row.to) } else { row.from }
+        for i in kept .. row.to {
+            let at = expr_span_row(held, i)
+            let mut pos = expr_offset(held, i)
+            replay_expr(mut t, held.chunks[i >> EXPR_CHUNK_BITS], mut pos, d, lex.Span(start: at.start - row.start + start, len: at.len))
+        }
+        return
+    }
+    let mut pos = 0u64
+    while pos < list.len(row.exprs) {
+        let at: u32 = list.word_le(row.exprs, pos)
+        let len: u32 = list.word_le(row.exprs, pos + 4)
+        pos += 8
+        replay_expr(mut t, row.exprs, mut pos, d, lex.Span(start: at - row.start + start, len: len))
+    }
+}
+
+// Starts a row as `add_expr` does and returns the chunk its caller must append the row to.
+// `add_expr` keeps its own copy: calling this there makes every parse slower.
+fn open_expr(mut t: ExprTable, span: lex.Span) -> u64 {
+    if t.len % EXPR_CHUNK == 0 {
+        list.push(mut t.chunks, list.with_capacity(12 * EXPR_CHUNK))
+        list.push(mut t.spans, list.with_capacity(EXPR_INDEX_BYTES * EXPR_CHUNK))
+    }
+    let last = list.len(t.chunks) - 1
+    w_len(mut t.spans[last], list.len(t.chunks[last]))
+    w_u32(mut t.spans[last], span.start)
+    w_u32(mut t.spans[last], span.len)
+    t.len += 1
+    last
+}
+
+// Moves the row at `pos`. The commonest rows are moved word by word, in `encode_expr`'s order.
+fn replay_expr(mut t: ExprTable, from: Bytes, mut pos: u64, d: Shift, span: lex.Span) {
+    let tag = from[pos]
+    if tag > 6 || tag == 2 || tag == 3 {
+        let _ = add_expr(mut t, move_expr_row(d, local_expr(from, mut pos)), span)
+        return
+    }
+    let last = open_expr(mut t, span)
+    list.push(mut t.chunks[last], tag)
+    pos += 1
+    if tag == 4 {
+        list.push(mut t.chunks[last], from[pos])
+        pos += 1
+    }
+    if tag >= 4 { w_u32(mut t.chunks[last], moved_expr(d, ExprId(index: local_word(from, mut pos))).index) }
+    if tag == 4 { w_u32(mut t.chunks[last], moved_expr(d, ExprId(index: local_word(from, mut pos))).index) }
+    if tag == 5 {
+        let at = local_word(from, mut pos)
+        w_range(mut t.chunks[last], moved_range(Range(start: at, len: local_word(from, mut pos)), d.old.args, d.now.args))
+    }
+    w_u32(mut t.chunks[last], moved_token(d, local_word(from, mut pos)))
+}
+
+/// Note the units of `m`, which a joined read made, that a check has changed in `held`, its
+/// working copy: the next read parses those again. A table added to `Module` must be placed
+/// here, compared or named as one that no read reuses.
+pub fn note_changes(mut reads: Reads, m: Module, held: Module) {
+    let Module(
+        // Made for each module from its own rows, or given by the request.
+        visits: _, faults: _, symbols: _, paths: _, facts: _, packages: _,
+        source: source, tokens: tokens, units: units, starts: starts, staged: staged,
+        exprs: exprs,
+        stmts: stmts,
+        args: args,
+        generics: generics,
+        params: params,
+        fields: fields,
+        types: types,
+        type_args: type_args,
+        variants: variants,
+        patterns: patterns,
+        pat_fields: pat_fields,
+        arms: arms,
+        outlives: outlives,
+        functions: functions,
+        clones: clones,
+        constants: constants,
+        records: records,
+        sums: sums,
+        aliases: aliases,
+    ) = view m
+    let count = list.len(starts)
+    let same = units == held.units && starts == held.starts && staged == held.staged
+    let mut changed: List[bool] = list.with_capacity(count)
+    for u in 0u64 .. count {
+        let a = starts[u]
+        let b = unit_end(m, reads, u)
+        let from = units[u].start
+        list.push(mut changed, !(same
+            && same_rows(source, held.source, int.narrow(from), int.narrow(from + units[u].len))
+            && same_rows(tokens, held.tokens, a.tokens, b.tokens)
+            && same_exprs(exprs, held.exprs, int.widen(a.exprs), int.widen(b.exprs))
+            && same_rows(stmts, held.stmts, a.stmts, b.stmts)
+            && same_rows(args, held.args, a.args, b.args)
+            && same_rows(generics, held.generics, a.generics, b.generics)
+            && same_rows(params, held.params, a.params, b.params)
+            && same_rows(fields, held.fields, a.fields, b.fields)
+            && same_rows(types, held.types, a.types, b.types)
+            && same_rows(type_args, held.type_args, a.type_args, b.type_args)
+            && same_rows(variants, held.variants, a.variants, b.variants)
+            && same_rows(patterns, held.patterns, a.patterns, b.patterns)
+            && same_rows(pat_fields, held.pat_fields, a.pat_fields, b.pat_fields)
+            && same_rows(arms, held.arms, a.arms, b.arms)
+            && same_rows(outlives, held.outlives, a.outlives, b.outlives)
+            && same_rows(functions, held.functions, a.functions, b.functions)
+            && same_rows(clones, held.clones, a.clones, b.clones)
+            && same_rows(constants, held.constants, a.constants, b.constants)
+            && same_rows(records, held.records, a.records, b.records)
+            && same_rows(sums, held.sums, a.sums, b.sums)
+            && same_rows(aliases, held.aliases, a.aliases, b.aliases)))
+    }
+    reads.changed = take changed
+}
+
+fn same_rows[T: key](a: List[T], b: List[T], from: u32, to: u32) -> bool {
+    if from == to { return true }
+    if int.widen(to) > list.len(b) { return false }
+    return list.slice(a, int.widen(from), int.widen(to)) == list.slice(b, int.widen(from), int.widen(to))
+}
+
+fn same_exprs(a: ExprTable, b: ExprTable, from: u64, to: u64) -> bool {
+    if to > b.len { return false }
+    let mut i = from
+    while i < to {
+        let c = i >> EXPR_CHUNK_BITS
+        let edge = (c + 1) << EXPR_CHUNK_BITS
+        let end = if edge < to { edge } else { to }
+        let start = expr_offset(a, i)
+        let stop = expr_end(a, end - 1)
+        if start != expr_offset(b, i) || stop != expr_end(b, end - 1)
+            || list.slice(a.spans[c], expr_index(i), expr_index(end - 1) + EXPR_INDEX_BYTES)
+                != list.slice(b.spans[c], expr_index(i), expr_index(end - 1) + EXPR_INDEX_BYTES)
+            || list.slice(a.chunks[c], start, stop) != list.slice(b.chunks[c], start, stop) { return false }
+        i = end
+    }
+    true
+}
+
 fn empty_paths() -> ModulePaths {
     ModulePaths(
         names: map.new(),
@@ -623,6 +954,7 @@ pub fn drop_projection(mut m: Module, mut next: Reads) {
     }
     next.projecting = false
     next.projected_at = None
+    next.end = Some(b)
 }
 
 pub fn note_derivation(mut next: Reads, supplied: bool, visits: u64, count: u64, size: u64) {
@@ -643,7 +975,7 @@ pub fn resume_units(
     ends: List[u64],
     max_bytes: u64,
     signatures: List[bool],
-    prior: Reads,
+    prior: Prior,
     mut next: Reads,
 ) -> Result[Module, Fault] {
     let Module(
@@ -728,7 +1060,7 @@ pub fn resume_units(
 // A projection may move between the derive view and the final module. Only the exact
 // generated source may carry rows between those positions.
 fn projection_hit(
-    prior: Reads,
+    prior: Prior,
     mut next: Reads,
     u: u64,
     name: String,
@@ -737,7 +1069,7 @@ fn projection_hit(
     staged: bool,
 ) -> bool {
     if next.projecting {
-        for slot in prior.originals .. list.len(prior.units) {
+        for slot in prior.reads.originals .. held_units(prior) {
             if unchanged(prior, slot, name, piece, limit, staged) {
                 next.projected_from = Some(slot)
                 next.projected_at = Some(u)
@@ -777,7 +1109,7 @@ fn append_scanned_units(
     ends: List[u64],
     max_bytes: u64,
     signatures: List[bool],
-    prior: Reads,
+    prior: Prior,
     mut next: Reads,
     originals: u64,
     mut units: List[Unit],
@@ -800,9 +1132,9 @@ fn append_scanned_units(
             && u >= originals
             && projection_hit(prior, mut next, u, names[u], piece, max_bytes, staged) {
             let Some(saved) = (if let Some(slot) = next.projected_from {
-                view prior.units[slot]
+                held_rows(prior, slot)
             } else {
-                view next.projection
+                unit_held(next.projection)
             }) else {
                 fail("missing projection")
             }
@@ -813,7 +1145,7 @@ fn append_scanned_units(
         }
         list.push(mut hits, hit)
         if hit {
-            if let Some(saved) = view prior.units[u] {
+            if let Some(saved) = held_rows(prior, u) {
                 rows += list.len(saved.tokens)
             }
         } else {
@@ -835,15 +1167,15 @@ fn append_scanned_units(
         let piece = list.slice(source, begin, stop)
         if next.projected_at == Some(u) {
             let Some(saved) = (if let Some(slot) = next.projected_from {
-                view prior.units[slot]
+                held_rows(prior, slot)
             } else {
-                view next.projection
+                unit_held(next.projection)
             }) else {
                 fail("missing projection")
             }
             append_saved(mut toks, mut first, saved, base)
         } else if u >= prepared && hits[u] {
-            let Some(saved) = view prior.units[u] else {
+            let Some(saved) = held_rows(prior, u) else {
                 fail("missing parse")
             }
             append_saved(mut toks, mut first, saved, base)
@@ -900,7 +1232,7 @@ fn append_parsed_units(
     signatures: List[bool],
     max_bytes: u64,
     originals: u64,
-    prior: Reads,
+    prior: Prior,
     mut next: Reads,
     mode: Option[DocumentMode],
 ) -> Result[(), Fault] {
@@ -913,11 +1245,11 @@ fn append_parsed_units(
         let temporary = next.projecting && u >= originals
         if projected || hits[u] {
             let Some(saved) = (if !projected {
-                view prior.units[u]
+                held_rows(prior, u)
             } else if let Some(slot) = next.projected_from {
-                view prior.units[slot]
+                held_rows(prior, slot)
             } else {
-                view next.projection
+                unit_held(next.projection)
             }) else {
                 fail("missing parse")
             }
@@ -955,6 +1287,7 @@ fn append_parsed_units(
                         next.reused += 1
                     }
                 }
+                if next.joined && !temporary && !projected { next.reused += 1 }
                 continue
             }
         }
@@ -995,6 +1328,7 @@ fn append_parsed_units(
             }
         }
     }
+    next.end = Some(bases(p, functions, clones, constants, items))
     Ok(())
 }
 
@@ -1013,7 +1347,7 @@ fn finish_units(
     ends: List[u64],
     max_bytes: u64,
     signatures: List[bool],
-    prior: Reads,
+    prior: Prior,
     mut next: Reads,
 ) -> Result[Module, Fault] {
     let mut p = take parser

@@ -1,0 +1,398 @@
+// A server that has followed a run of edits answers as one that opens the same files now.
+
+// A check rewrites the rows of a stored codec, which a later parse cannot read as its own.
+fn codec() -> Bytes {
+    b"pub type Event: codec = Now(u64) | removed Past(u64) | Later(u64, u64)\n"
+}
+
+// It also rewrites those of a borrowed result and of ascribed places.
+fn places() -> Bytes {
+    joined([
+        "pub fn checked(xs: List[u64], i: u64) -> Result[View[u64] in xs, u64] {",
+        "    if i < list.len(xs) { Ok(view xs[i]) } else { Error(i) }",
+        "}",
+        "pub fn bump(mut n: u64) { n += 1 }",
+        "pub fn places(xs: List[u64], mut n: u64) -> u64 {",
+        "    for x in (xs : List[u64]) { n += x }",
+        "    bump(mut (n : u64))",
+        "    (n : u64) = n + 1",
+        "    match (n : u64) { 0u64 => 1u64, k => k }",
+        "}",
+    ])
+}
+
+fn kinds() -> Bytes {
+    b"pub scoped type Part { at: View[Bytes] }\n"
+}
+
+// Whether a check rewrites this result depends on a type another file declares. Nothing else
+// here is rewritten, so only the result's own rows can have the file parsed again.
+fn borrows() -> Bytes {
+    joined([
+        "pub fn part(xs: Bytes) -> Result[kinds.Part in xs, u64] {",
+        "    Ok(kinds.Part(at: list.slice(xs, 0, 1)))",
+        "}",
+    ])
+}
+
+// No check rewrites these, so they are moved when a file ahead grows.
+fn calls() -> Bytes {
+    joined([
+        "pub fn sum(a: u64, b: u64) -> u64 { a + b }",
+        "pub fn calls(n: u64) -> u64 { if n > 3 { sum(n, 4) } else { sum(1, n) - n } }",
+    ])
+}
+
+// A parse of these reads where each line starts.
+fn starts_lines() -> Bytes {
+    joined(["pub fn pair() -> u64 {", "    let x = 1u64", "    (x) + 1", "}"])
+}
+
+fn joined(lines: List[String]) -> Bytes {
+    let mut out = ""
+    for line in lines {
+        string.push(mut out, "\(line)\n")
+    }
+    string.into_bytes(take out)
+}
+
+type HeldFile {
+    dir: String,
+    path: String,
+    content: Bytes
+}
+
+fn reuse_manifest(dir: String, paths: List[String]) -> Bytes {
+    let mut rows = ""
+    for path in paths {
+        string.push(mut rows, "(\"\(path).hirsel\", \"\(path)\"), ")
+    }
+    let deps = if dir == "app" {
+        "(\"lib\", Path(package: \"local/lib\", major: 0, path: \"../lib\", authority: []))"
+    } else {
+        ""
+    }
+    string.into_bytes(
+        "pkg_v1.Package(name: \"local/\(dir)\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [\(rows)], dependencies: [\(deps)])\n",
+    )
+}
+
+fn put_held(mut files: List[HeldFile], dir: String, path: String, content: Bytes) {
+    for i in 0u64 .. list.len(files) {
+        if files[i].dir == dir && files[i].path == path {
+            files[i].content = clone(content)
+            return
+        }
+    }
+    list.push(mut files, HeldFile(dir: clone(dir), path: clone(path), content: clone(content)))
+}
+
+fn load_held(files: List[HeldFile]) -> workspace.Provider {
+    let mut members: List[compiler.WorkspaceMember] = []
+    for dir in ["lib", "app"] {
+        let mut rows: List[compiler.WorkspaceFile] = []
+        for f in files {
+            if f.dir == dir {
+                list.push(
+                    mut rows,
+                    compiler.WorkspaceFile(path: clone(f.path), content: clone(f.content)),
+                )
+            }
+        }
+        list.push(mut members, compiler.WorkspaceMember(directory: clone(dir), files: take rows))
+    }
+    let mut p = workspace.new()
+    workspace.load(
+        mut p,
+        compiler.Workspace(members: take members, pins: [], target: "host", include_tests: true),
+        Some(b"pkg_v1.Workspace(members: [\"lib\", \"app\"])\n"),
+        None,
+        None,
+    )
+    take p
+}
+
+fn held_answers(p: workspace.Provider, files: List[HeldFile]) -> List[String] {
+    let mut docs: List[text.Document] = []
+    for f in files {
+        let path = "/w/\(f.dir)/\(f.path)"
+        list.push(mut docs, text.open_document("file://\(path)", clone(path), 1, clone(f.content)))
+    }
+    let mut out: List[String] = []
+    for group in diagnostics.project_answer(
+        workspace.diagnostics(p),
+        "/w",
+        docs,
+        text.ENC_UTF16,
+        true,
+    ) {
+        list.push(mut out, clone(group.uri))
+        for item in group.items {
+            list.push(mut out, clone(item))
+        }
+    }
+    take out
+}
+
+// How many bodies a new server checks when it starts from the facts `p` saved.
+fn checked_again(p: workspace.Provider, files: List[HeldFile]) -> u64 {
+    let mut next = load_held(files)
+    next.sessions = clone(p.sessions)
+    workspace.edit(mut next, [])
+    let (checked, _) = workspace.last_work_stats(next)
+    checked
+}
+
+// Compares `p` with a new server on the same files: its answers, and what its saved facts
+// are found for.
+fn same_as_opened(
+    p: workspace.Provider,
+    files: List[HeldFile],
+    step: String,
+    accepted: bool,
+) -> Result[(), String] {
+    let mut now = load_held(files)
+    workspace.edit(mut now, [])
+    let answers = held_answers(now, files)
+    if held_answers(p, files) != answers {
+        return Error("\(step): the diagnostics differ")
+    }
+    if list.is_empty(answers) != accepted {
+        let mut shown = "\(step): not the answers the step expects"
+        for x in answers {
+            string.push(mut shown, "\n\(x)")
+        }
+        return Error(take shown)
+    }
+    if !accepted {
+        return Ok(())
+    }
+    // A second check can save a fact the first one did not, so `p` may have more of them.
+    let held = checked_again(p, files)
+    let own = checked_again(now, files)
+    if held > own {
+        return Error("\(step): \(held) bodies are checked again, not \(own)")
+    }
+    Ok(())
+}
+
+// A file is parsed again when a check has rewritten any of its rows, found by comparing them.
+// This law still passes without the comparison of these tables, because the answers stay right:
+// - `exprs`, `args` and `stmts`: only `source.syntax.place_ascriptions` rewrites them. Every
+//   check runs it again, it reads nothing but the file, and its own result does not change it.
+// - `functions` or `type_args`, one without the other: `payload_anchors` rewrites both at once,
+//   so either finds the file. Leaving out both fails at "a borrowed result's type owns its data".
+// - `generics` and `records`: only `expand_bounds` rewrites them, and `restore_bounds` puts
+//   them back in the same check.
+// - `source`, `tokens`, `params`, `fields`, `types`, `variants`, `patterns`, `pat_fields`,
+//   `arms`, `outlives`, `clones`, `constants` and `aliases`: no check of a workspace rewrites
+//   a row. Checks only add rows after them, which are cut. Comparing them guards against a
+//   check that starts to.
+// `schema_variants` rewrites `sums`. Leaving that one out fails at the first edit.
+@test
+fn edits_answer_as_newly_opened_files_do() -> Result[(), String] waits {
+    let lib: List[
+        String,
+    ] = ["plain", "calls", "lines", "codec", "kinds", "borrows", "places", "answer"]
+    let app: List[String] = ["run"]
+    let answer = b"pub fn answer() -> u64 { 42u64 }\n"
+    let mut files: List[HeldFile] = []
+    put_held(mut files, "lib", "hirsel.hdata", reuse_manifest("lib", lib))
+    put_held(mut files, "lib", "plain.hirsel", b"pub fn plain() -> u64 { 7u64 }\n")
+    put_held(mut files, "lib", "calls.hirsel", calls())
+    put_held(mut files, "lib", "lines.hirsel", starts_lines())
+    put_held(mut files, "lib", "codec.hirsel", codec())
+    put_held(mut files, "lib", "kinds.hirsel", kinds())
+    put_held(mut files, "lib", "borrows.hirsel", borrows())
+    put_held(mut files, "lib", "places.hirsel", places())
+    put_held(mut files, "lib", "answer.hirsel", answer)
+    put_held(mut files, "app", "hirsel.hdata", reuse_manifest("app", app))
+    put_held(mut files, "app", "run.hirsel", b"pub fn run() -> u64 { lib.answer.answer() }\n")
+    let mut p = load_held(files)
+    workspace.edit(mut p, [])
+    same_as_opened(p, files, "open", true)?
+    let steps: List[
+        (String, String, Bytes, bool),
+    ] = [
+        (
+            "longer body",
+            "answer.hirsel",
+            b"pub fn answer() -> u64 { let more = 41u64; more + 1 }\n",
+            true,
+        ),
+        (
+            "a borrowed result's type owns its data",
+            "kinds.hirsel",
+            b"pub type Part { at: Bytes }\n",
+            false,
+        ),
+        ("it borrows again", "kinds.hirsel", kinds(), true),
+        ("refused", "answer.hirsel", b"pub fn answer() -> u64 { true }\n", false),
+        (
+            "refused again",
+            "plain.hirsel",
+            b"pub fn plain() -> u64 { let same = 7u64; same + none }\n",
+            false,
+        ),
+        ("half repaired", "plain.hirsel", b"pub fn plain() -> u64 { 8u64 }\n", false),
+        (
+            "comment ahead of the refused file",
+            "plain.hirsel",
+            b"// The same rows, further on.\npub fn plain() -> u64 { 8u64 }\n",
+            false,
+        ),
+        ("repaired", "answer.hirsel", clone(answer), true),
+        (
+            "first type argument",
+            "plain.hirsel",
+            b"pub fn plain() -> u64 { let xs: List[u64] = [1]; xs[0] }\n",
+            true,
+        ),
+        ("syntax error", "answer.hirsel", b"pub fn answer( -> u64 { 42u64 }\n", false),
+        ("edit beside a syntax error", "lines.hirsel", b"pub fn pair() -> u64 { 2u64 }\n", false),
+        ("syntax repaired", "answer.hirsel", clone(answer), true),
+        (
+            "call ahead of other files' calls",
+            "plain.hirsel",
+            b"pub fn ahead(a: bool, b: bool) -> bool { a && b }\npub fn plain() -> bool { ahead(true, false) }\n",
+            true,
+        ),
+        ("reverted first file", "plain.hirsel", b"pub fn plain() -> u64 { 7u64 }\n", true),
+        ("reverted lines", "lines.hirsel", starts_lines(), true),
+    ]
+    for round in 0u64 .. 2 {
+        for (step, path, content, accepted) in steps {
+            put_held(mut files, "lib", path, content)
+            workspace.edit(
+                mut p,
+                [
+                    Put(
+                        directory: "lib",
+                        file: compiler.WorkspaceFile(path: clone(path), content: clone(content)),
+                    ),
+                ],
+            )
+            same_as_opened(p, files, "round \(round), \(step)", accepted)?
+            if step == "repaired" {
+                let Some(reads) = view p.cached[0].reads else {
+                    return Error("the repaired member kept no parse")
+                }
+                let work = hcompiler.check.read_work(reads)
+                if work.parsed != 1 {
+                    return Error("a repair parsed \(work.parsed) files again")
+                }
+            }
+        }
+    }
+
+    // One file more, an edit beside it, and one file fewer.
+    let extra = compiler.WorkspaceFile(
+        path: "extra.hirsel",
+        content: b"pub fn extra(xs: List[u64]) -> u64 { xs[0] }\n",
+    )
+    let mut more: List[String] = ["extra"]
+    for name in lib {
+        list.push(mut more, clone(name))
+    }
+    let wide = reuse_manifest("lib", more)
+    put_held(mut files, "lib", extra.path, extra.content)
+    put_held(mut files, "lib", "hirsel.hdata", wide)
+    workspace.edit(
+        mut p,
+        [
+            Put(directory: "lib", file: clone(extra)),
+            Put(
+                directory: "lib",
+                file: compiler.WorkspaceFile(path: "hirsel.hdata", content: clone(wide)),
+            ),
+        ],
+    )
+    same_as_opened(p, files, "file added", true)?
+    let _ = list.remove(mut files, list.len(files) - 1)
+    put_held(mut files, "lib", "hirsel.hdata", reuse_manifest("lib", lib))
+    workspace.edit(
+        mut p,
+        [
+            Delete(directory: "lib", path: "extra.hirsel"),
+            Put(
+                directory: "lib",
+                file: compiler.WorkspaceFile(
+                    path: "hirsel.hdata",
+                    content: reuse_manifest("lib", lib),
+                ),
+            ),
+        ],
+    )
+    same_as_opened(p, files, "file removed", true)?
+
+    // A quick fix that its trial refuses, and one it accepts, leave the held rows alone.
+    let bad = b"pub fn answer() -> u64 { true }\n"
+    put_held(mut files, "lib", "answer.hirsel", bad)
+    workspace.edit(
+        mut p,
+        [
+            Put(
+                directory: "lib",
+                file: compiler.WorkspaceFile(path: "answer.hirsel", content: clone(bad)),
+            ),
+        ],
+    )
+    let path = "/w/lib/answer.hirsel"
+    let mut sources: Map[String, Bytes] = map.new()
+    map.insert(mut sources, clone(path), clone(bad))
+    for (
+        old,
+        start,
+        replacement,
+        expected,
+    ) in [("u64", 19u32, "bool", false), ("true", 25u32, "8u64", true)] {
+        let mut batch = evaluator.request_fix.batch()
+        let edit = evaluator.request_fix.FixEdit(
+            module: clone(path),
+            start: start,
+            end: start + int.narrow(string.byte_len(old)),
+            old: clone(old),
+            text: clone(replacement),
+        )
+        assert(evaluator.request_fix.accept(mut batch, sources, [take edit]) == Ok(()))
+        assert(workspace.validates_fixes(p, "/w", batch, sources) == expected)
+        same_as_opened(p, files, "trial", false)?
+    }
+    put_held(mut files, "lib", "answer.hirsel", answer)
+    workspace.edit(
+        mut p,
+        [
+            Put(
+                directory: "lib",
+                file: compiler.WorkspaceFile(path: "answer.hirsel", content: clone(answer)),
+            ),
+        ],
+    )
+    same_as_opened(p, files, "repaired after trials", true)?
+
+    // A check refused memory at any stage gives every held row back with it.
+    let mut r = protocol.reader()
+    let mut refused = 0u64
+    for room in [65536u64, 262144u64, 1048576u64, 2097152u64, 4194304u64, 8388608u64, 33554432u64] {
+        let run = bound bytes room {
+            server.check_candidate(
+                mut p,
+                mut r,
+                false,
+                scoped fn(mut stream: protocol.StreamReader) waits {},
+            )
+        }
+        let Ok(end) = run else {
+            return Error("the law's own limit does not cover this bound")
+        }
+        if end == OutOfMemory {
+            refused += 1
+            assert(list.is_empty(p.cached) && map.is_empty(p.sessions))
+            p = load_held(files)
+            workspace.edit(mut p, [])
+        }
+        same_as_opened(p, files, "check in \(room) bytes", true)?
+    }
+    assert(refused != 0 && !list.is_empty(p.cached))
+    Ok(())
+}
