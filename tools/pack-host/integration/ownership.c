@@ -360,6 +360,13 @@ static void bound_code(void) {
     backing(&old, false);
 }
 
+typedef struct { uint8_t kind, status; } Sent;
+extern HirselCoreChannelNew hirsel_core_conn_new(HirselCoreContext *, uint64_t, uint64_t, const void *, uint64_t, uint64_t);
+extern Sent hirsel_core_conn_send(HirselCoreContext *, HirselCoreChannel *, void *, uint64_t, bool);
+extern void hirsel_core_client_drop(HirselCoreContext *, HirselCoreChannel *);
+extern uint8_t hirsel_core_inbox_drop(HirselCoreContext *, HirselCoreChannel *);
+extern uint64_t hirsel_core_secret_share(HirselCoreContext *, uint64_t);
+extern void hirsel_core_secret_drop(HirselCoreContext *, uint64_t);
 static int listeners[2];
 static uint16_t tcp_port;
 
@@ -399,6 +406,34 @@ static uint8_t rejoin(HirselCoreContext *ctx, const HirselCoreProcessConfig *con
     return 0;
 }
 
+// An unread item closes its socket and gives up one of the two holds on its Secret.
+static uint8_t unread(HirselCoreContext *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *result) {
+    assert(config->grants_len == 1 && !result->kind);
+    uint8_t raw[] = {1, 2, 3, 4}, got;
+    HirselCoreBuffer bytes = {raw, 4, 0}, policy = {(uint8_t *)"mac", 3, 0};
+    uint64_t socket = hirsel_core_host_connect(ctx, config->grants[0], 0, 0, INADDR_LOOPBACK, tcp_port, 0, 0, 0, 0).value;
+    uint64_t key = hirsel_core_secret_seal(ctx, &bytes, &policy, 0).value;
+    int peer = accept4(listeners[1], NULL, NULL, SOCK_CLOEXEC);
+    assert(socket && key && peer >= 0 && hirsel_core_secret_share(ctx, key) == key);
+    const uint64_t rows[] = {0, 4, 0, 0, 8, 5, 0, 0}, cross[] = {16, (uintptr_t)rows, 2};
+    uint64_t item[] = {socket, key};
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 16, 0);
+    assert(c.sender && c.receiver && !c.status);
+    Sent sent = hirsel_core_conn_send(ctx, c.sender, item, 0, false);
+    assert(!sent.kind && !sent.status);
+    assert(recv(peer, &got, 1, MSG_DONTWAIT) == -1 && errno == EAGAIN);
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    assert(recv(peer, &got, 1, MSG_DONTWAIT) == 0 && !close(peer));
+    int holds = 0;
+    for (; hirsel_core_secret_share(ctx, key); holds++) {
+        hirsel_core_secret_drop(ctx, key);
+        hirsel_core_secret_drop(ctx, key);
+    }
+    assert(holds == 1);
+    return 0;
+}
+
 static void joins(void) {
     struct sockaddr_un local = {.sun_family = AF_UNIX, .sun_path = "peer.sock"};
     struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
@@ -419,6 +454,7 @@ static void joins(void) {
         .parameters = &net, .parameters_len = 1,
         .net_rules = rules, .net_rules_len = sizeof rules / sizeof *rules};
     assert(!hirsel_core_os_run(&launch, NULL, rejoin));
+    assert(!hirsel_core_os_run(&launch, NULL, unread));
     assert(!close(listeners[0]) && !close(listeners[1]) && !unlink("peer.sock"));
     puts("TCP halves rejoined, and a Unix stream's halves stayed apart and still carried bytes both ways");
 }

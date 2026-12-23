@@ -54,6 +54,71 @@ static void nest(const char *name, unsigned levels) {
     assert(!close(fd));
 }
 
+typedef struct { word sender, receiver, available; byte status; } Channel;
+typedef struct { byte kind, status; } Transfer;
+typedef struct { word first, second; } Pair;
+extern Channel hirsel_core_conn_new(void *, word, word, const word *, word, word);
+extern Transfer hirsel_core_conn_send(void *, word, word *, word, bool);
+extern Pair hirsel_core_conn_receive(void *, word, word *, word, bool);
+extern void hirsel_core_client_drop(void *, word);
+extern byte hirsel_core_inbox_drop(void *, word);
+extern Pair hirsel_core_shared_new(void *, const word *, const word *, word);
+extern word hirsel_core_shared_share(word);
+extern void hirsel_core_shared_release(void *, word);
+
+// An unread item and the last holder of a Shared give up one hold on what the
+// live arm holds: a listener, a Secret or nothing. A received item and the idle
+// arms keep theirs.
+static void handles_in_transit(void *ctx, word net, word kdf) {
+    static const word arms[] = {
+        0, 8, 64UL << 32, 96,
+        8, 4, 0, 0,
+        0, 64 | 32UL << 32, 0, 0,
+        16, 5, 0, 0,
+    }, node[] = {0, 3, 0, 0};
+    word direct[] = {24, (word)arms, 4}, shared[] = {8, (word)node, 1};
+    hirsel_buffer salt = BUFFER(""), input = BUFFER("queued"), mac = BUFFER("mac");
+    for (word i = 0; i < 15; i++) {
+        word tag = i % 3;
+        bool sent = i < 12, boxed = !sent || i / 3 % 2, read = i / 6;
+        int fd = lowest_fd();
+        word socket = hirsel_core_host_listen(ctx,net,0,0,0x7f000001,0,8,0).value;
+        word key = hirsel_core_secret_derive_hmac_sha256(ctx,kdf,&salt,&input,&mac,0).value;
+        assert(socket && key && lowest_fd() != fd);
+        assert(hirsel_core_secret_share(ctx,key) == key);
+        word item[3] = {tag, socket, key}, got[3] = {0};
+        if (boxed) item[0] = hirsel_core_shared_new(ctx,item,direct,24).first;
+        assert(!boxed || item[0]);
+        if (sent) {
+            word *cross = boxed ? shared : direct;
+            Channel c = hirsel_core_conn_new(ctx,1,0,cross,cross[0],0);
+            assert(c.sender && c.receiver && !c.status);
+            Transfer t = hirsel_core_conn_send(ctx,c.sender,item,0,false);
+            assert(!t.kind && !t.status);
+            if (read) assert(!hirsel_core_conn_receive(ctx,c.receiver,got,0,false).first && !memcmp(got,item,cross[0]));
+            assert(lowest_fd() != fd);
+            hirsel_core_client_drop(ctx,c.sender);
+            assert(!hirsel_core_inbox_drop(ctx,c.receiver));
+        }
+        if (read && boxed) {
+            assert(hirsel_core_shared_share(item[0]) == item[0]);
+            hirsel_core_shared_release(ctx,item[0]);
+            assert(lowest_fd() != fd);
+            hirsel_core_shared_release(ctx,item[0]);
+        }
+        bool dropped = boxed || !read;
+        assert((lowest_fd() == fd) == (dropped && tag == 0));
+        int holds = 0;
+        for (; hirsel_core_secret_share(ctx,key); holds++) {
+            hirsel_core_secret_drop(ctx,key);
+            hirsel_core_secret_drop(ctx,key);
+        }
+        assert(holds == (dropped && tag == 1 ? 1 : 2));
+        hirsel_core_socket_drop(ctx,socket);
+        assert(lowest_fd() == fd);
+    }
+}
+
 static atomic_int swapping;
 static void *swap(void *arg) {
     (void)arg;
@@ -197,6 +262,7 @@ static byte root(void *ctx, word *cfg, byte *out) {
     assert(hirsel_core_host_listen(ctx,g[4],0,0,0x7f000001,0,8,0).error);
     assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000002,0,8,0).error);
     assert(hirsel_core_host_listen(ctx,g[5],0,0,0x7f000001,0,8,0).port);
+    handles_in_transit(ctx,g[5],g[11]);
     assert(g[6] == 10);
     uint32_t crc = 0;
     assert(!hirsel_core_crc32_work(ctx,&crc,(const byte *)"1234",4,0));
