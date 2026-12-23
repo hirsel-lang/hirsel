@@ -65,6 +65,8 @@ pub type CpuTimes {
     charged_ns: u64,
     profiler_ns: u64,
     unnamed_ns: u64,
+    // `unnamed_ns` by the image the code was in, longest first.
+    unnamed: List[(String, u64)],
     unsampled_ns: u64,
 }
 
@@ -621,7 +623,34 @@ type CpuTable {
     index: Map[Payer, u64],
     total: u64,
     profiler: u64,
-    unnamed: u64,
+    unnamed: Map[String, u64],
+}
+
+const KERNEL_EDGE: String = "entering or leaving the kernel"
+
+// Where a sample was when nothing in its stack has a name.
+fn unnamed_place(p: hprof_format.Hprof, sample: u64) -> String {
+    if p.cpu_samples[sample].class == hprof_format.ContradictoryClass {
+        return clone(KERNEL_EDGE)
+    }
+    let mut next = Some(p.cpu_samples[sample].callsite_id)
+    while let Some(id) = next {
+        let Some(site) = hprof_format.find_callsite(p, id) else {
+            break
+        }
+        next = site.parent_id
+        let Some(frame) = hprof_format.find_frame(p, site.frame_id) else {
+            continue
+        }
+        if let Some(m) = frame.mapping_id {
+            if let Some(mapping) = hprof_format.find_mapping(p, m) {
+                if mapping.path != "" {
+                    return clone(mapping.path)
+                }
+            }
+        }
+    }
+    clone("no mapped image")
 }
 
 fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u64, weight: u64) {
@@ -636,7 +665,9 @@ fn add_sample(p: hprof_format.Hprof, mut c: Charges, mut t: CpuTable, sample: u6
         (Some(payer), _) => take payer,
         (None, Some(routine)) => Payer(definition: take routine, file: None, line: None),
         (None, None) => {
-            t.unnamed += weight
+            let place = unnamed_place(p, sample)
+            let had = option.unwrap_or(option.copied(map.get(t.unnamed, place)), 0u64)
+            map.insert(mut t.unnamed, take place, had + weight)
             return
         },
     }
@@ -719,7 +750,7 @@ fn first_sample(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> u64 {
 }
 
 fn new_cpu_table() -> CpuTable {
-    CpuTable(rows: [], index: map.new(), total: 0, profiler: 0, unnamed: 0)
+    CpuTable(rows: [], index: map.new(), total: 0, profiler: 0, unnamed: map.new())
 }
 
 fn sample_segments(
@@ -1557,11 +1588,28 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
         charged += r.ns
     }
     let profiler = scaled(table.profiler, table.total, sampled_ns)
-    let unnamed = scaled(table.unnamed, table.total, sampled_ns)
+    let mut unnamed = 0u64
+    let mut unnamed_places: List[(String, u64)] = []
+    for (place, weight) in table.unnamed {
+        let ns = scaled(weight, table.total, sampled_ns)
+        unnamed += ns
+        list.push(mut unnamed_places, (clone(place), ns))
+    }
+    std.list.sort_stable(
+        mut unnamed_places,
+        scoped fn(a: (String, u64), b: (String, u64)) -> Order {
+            if a.1 == b.1 {
+                order.compare(a.0, b.0)
+            } else {
+                order.compare(b.1, a.1)
+            }
+        },
+    )
     let cpu = CpuTimes(
         charged_ns: charged,
         profiler_ns: profiler,
         unnamed_ns: unnamed,
+        unnamed: unnamed_places,
         unsampled_ns: path.on_cpu_ns - std.order.min(path.on_cpu_ns, charged + profiler + unnamed),
     )
     let mut outside: List[CauseRow] = []
@@ -1791,6 +1839,14 @@ pub fn write_causes(mut b: std.json.Builder, r: CausesResult) {
     write_count_field(mut b, "charged_ns", r.cpu.charged_ns)
     write_count_field(mut b, "profiler_ns", r.cpu.profiler_ns)
     write_count_field(mut b, "unnamed_ns", r.cpu.unnamed_ns)
+    std.json.builder_field_array(mut b, "unnamed")
+    for (place, ns) in r.cpu.unnamed {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "place", place)
+        write_count_field(mut b, "ns", ns)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
     write_count_field(mut b, "unsampled_ns", r.cpu.unsampled_ns)
     if !r.tasks_recorded {
         write_count_field(mut b, "no_thread_seen_ns", r.path.unobserved_ns)
@@ -2030,7 +2086,9 @@ pub fn causes_text(r: CausesResult) -> String {
     string.push(mut out, "\nEstimated from \(plural(r.samples, "CPU sample")):\n")
     time_line(mut out, "charged to the rows below", r.cpu.charged_ns, r)
     time_line(mut out, "the profiler's own work", r.cpu.profiler_ns, r)
-    time_line(mut out, "in code with no name", r.cpu.unnamed_ns, r)
+    for (place, ns) in r.cpu.unnamed {
+        time_line(mut out, "in code with no name (\(place))", ns, r)
+    }
     if r.tasks_recorded {
         time_line(mut out, "running but not sampled (kernel or descheduled)", r.cpu.unsampled_ns, r)
     } else {

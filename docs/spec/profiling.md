@@ -820,8 +820,10 @@ are stated beside the two.
 **Observed and estimated.** Running, ready, waiting and I/O times come from task records and are
 `observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
 taken in it, and each row has the half-width of its 95% interval. A ready or waiting row has no
-error. The time a task ran without a sample is reported apart and charged to nobody. Allocation
-counts and bytes are observed in an exact capture and estimated in a sampled one.
+error. The time a task ran without a sample is reported apart and charged to nobody. So are samples
+with no name in their stack, listed in `unnamed` by the image the code was in. A `contradictory`
+sample is listed there as `entering or leaving the kernel`. Allocation counts and bytes are observed
+in an exact capture and estimated in a sampled one.
 
 Without task records the run is divided into slices of 20 sampling periods. Threads seen in one
 slice share it, and a slice without a sample has no known cause.
