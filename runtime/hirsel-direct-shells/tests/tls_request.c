@@ -59,20 +59,26 @@ static void extend(X509 *cert, int nid, const char *value) {
 
 static char note[6301];
 
-static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, const char *hash, int pss) {
+static X509 *issue_named(const char *subject, EVP_PKEY *public, const char *issuer, EVP_PKEY *signer,
+                         const char *hash, int pss, const char *mode) {
+    static long serial;
     X509 *cert = X509_new();
     X509_NAME *name = X509_NAME_new();
-    assert(cert && name && X509_set_version(cert, 2) && ASN1_INTEGER_set(X509_get_serialNumber(cert), 7));
-    assert(X509_gmtime_adj(X509_getm_notBefore(cert), -86400) && X509_gmtime_adj(X509_getm_notAfter(cert), 86400));
-    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const void *)"signature CA", -1, -1, 0));
+    assert(cert && name && X509_set_version(cert, 2) && ASN1_INTEGER_set(X509_get_serialNumber(cert), ++serial));
+    assert(X509_gmtime_adj(X509_getm_notBefore(cert), -86400) && X509_gmtime_adj(X509_getm_notAfter(cert), !strcmp(mode, "expired") ? -60 : 86400));
+    assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const void *)issuer, -1, -1, 0));
     assert(X509_set_issuer_name(cert, name));
-    if (subject) {
-        assert(X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC, (const void *)subject, -1, -1, 0));
+    X509_NAME_free(name);
+    name = X509_NAME_new();
+    assert(name && X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, (const void *)subject, -1, -1, 0));
+    if (!strcmp(subject, "leaf")) {
         extend(cert, NID_subject_alt_name, "DNS:alpha.test");
         if (*note) extend(cert, NID_netscape_comment, note);
     } else {
-        extend(cert, NID_basic_constraints, "critical,CA:TRUE");
-        extend(cert, NID_key_usage, "critical,keyCertSign");
+        extend(cert, NID_basic_constraints, !strcmp(mode, "pathlen") ? "critical,CA:TRUE,pathlen:0" :
+               !strcmp(mode, "not-ca") ? "critical,CA:FALSE" : "critical,CA:TRUE");
+        extend(cert, NID_key_usage, !strcmp(mode, "usage") ? "critical,digitalSignature" : "critical,keyCertSign");
+        if (!strcmp(mode, "constrained")) extend(cert, NID_name_constraints, "critical,excluded;DNS:alpha.test");
     }
     assert(X509_set_subject_name(cert, name) && X509_set_pubkey(cert, public));
     EVP_MD_CTX *md = EVP_MD_CTX_new();
@@ -84,6 +90,10 @@ static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, cons
     EVP_MD_CTX_free(md);
     X509_NAME_free(name);
     return cert;
+}
+
+static X509 *issue(const char *subject, EVP_PKEY *public, EVP_PKEY *signer, const char *hash, int pss) {
+    return issue_named(subject ? subject : "signature CA", public, "signature CA", signer, hash, pss, "");
 }
 
 // These produce well-formed signatures over altered input, so only the
@@ -124,13 +134,45 @@ static EVP_PKEY *spoil(EVP_PKEY *good) {
     return bad;
 }
 
+static X509 *path_identity(SSL_CTX *ctx, EVP_PKEY *leaf, EVP_PKEY *root_key, const char *shape, X509 **root) {
+    EVP_PKEY *other = EVP_EC_gen("P-384"), *middle = EVP_EC_gen("P-256");
+    assert(other && middle);
+    *root = issue_named("root", root_key, "root", root_key, "SHA384", 0, !strcmp(shape, "pathlen") ? shape : "");
+    X509 *cert = issue_named("leaf", leaf, "middle", middle, "SHA256", 0, "");
+    int expired_bridge = !strcmp(shape, "expired-bridge");
+    int cross = expired_bridge || !strcmp(shape, "cross") || !strcmp(shape, "reordered");
+    int missing = !strcmp(shape, "missing");
+    X509 *ca = issue_named("middle", middle, missing ? "other" : "root",
+                           missing || !strcmp(shape, "wrong-key") ? other : root_key, "SHA384", 0,
+                           !strcmp(shape, "pathlen") ? "" : shape);
+    if (cross) {
+        X509 *bridge = issue_named("root", root_key, "other", other, "SHA384", 0, expired_bridge ? "expired" : "");
+        int reverse = !strcmp(shape, "reordered");
+        assert(SSL_CTX_add_extra_chain_cert(ctx, reverse ? bridge : ca));
+        assert(SSL_CTX_add_extra_chain_cert(ctx, reverse ? ca : bridge));
+    } else {
+        int count = !strcmp(shape, "branch") ? 1 : !strcmp(shape, "crowded") ? 6 : !strcmp(shape, "overflow") ? 7 : 0;
+        for (int i = 0; i < count; ++i) {
+            X509 *dead = issue_named("middle", middle, "other", other, "SHA384", 0, "");
+            assert(SSL_CTX_add_extra_chain_cert(ctx, dead));
+        }
+        assert(SSL_CTX_add_extra_chain_cert(ctx, ca));
+        if (missing) assert(SSL_CTX_add_extra_chain_cert(ctx, issue_named("other", other, "other", other, "SHA384", 0, "")));
+    }
+    EVP_PKEY_free(other);
+    EVP_PKEY_free(middle);
+    return cert;
+}
+
 // Arguments: leaf key, TLS signature scheme, CA key, CA hash, CA padding
 // and the fault or chain shape. The CA goes to signature-ca.pem before the
 // port is sent.
 static void identity(SSL_CTX *ctx, char **arg) {
     EVP_PKEY *leaf = key(arg[0]), *ca = key(arg[2]);
     int pss = !strcmp(arg[4], "pss");
-    X509 *root = issue(NULL, ca, ca, arg[3], pss);
+    X509 *root = NULL, *cert = NULL;
+    if (!strncmp(arg[5], "path-", 5)) cert = path_identity(ctx, leaf, ca, arg[5] + 5, &root);
+    else root = issue(NULL, ca, ca, arg[3], pss);
     if (!strcmp(arg[5], "intermediate")) {
         EVP_PKEY *middle = key("rsa3072");
         assert(SSL_CTX_add_extra_chain_cert(ctx, issue(NULL, middle, ca, arg[3], pss)));
@@ -138,7 +180,7 @@ static void identity(SSL_CTX *ctx, char **arg) {
     }
     // The next handshake message outgrows the client's first 8 KiB transcript.
     if (!strcmp(arg[5], "long")) memset(note, 'n', sizeof note - 1);
-    X509 *cert = issue("leaf", leaf, ca, arg[3], pss);
+    if (!cert) cert = issue("leaf", leaf, ca, arg[3], pss);
     if (!strcmp(arg[5], "chain")) {
         const ASN1_BIT_STRING *sig;
         X509_get0_signature(&sig, NULL, cert);
@@ -196,6 +238,8 @@ int main(int argc, char **argv) {
     assert(argc == 3 || argc == 9);
     const char *mode = argc == 9 ? argv[8] : "none";
     int refused = strcmp(mode, "none") && strcmp(mode, "intermediate") && strcmp(mode, "long") && strcmp(mode, "renegotiate");
+    if (!strcmp(mode, "path-cross") || !strcmp(mode, "path-reordered") ||
+        !strcmp(mode, "path-branch") || !strcmp(mode, "path-crowded") || !strcmp(mode, "path-expired-bridge")) refused = 0;
     int legacy = strncmp(argv[1], "TLS_", 4), downgrade = !strcmp(mode, "downgrade");
     SSL_CTX *ctx = SSL_CTX_new(TLS_server_method());
     assert(ctx && SSL_CTX_set_min_proto_version(ctx, legacy ? TLS1_2_VERSION : TLS1_3_VERSION));

@@ -149,16 +149,12 @@ fn tls_constraints(at: u64, key: u64, size: u64, depth: u64) -> u64 noalloc {
 }
 
 @private_kernel
-fn tls_check_cert(at: u64, session: u64, key: u64, size: u64, depth: u64) -> u64 noalloc {
-    let cert = rt.borrow(TlsCert, at)
+fn tls_check_cert(at: u64, today: u64, key: u64, size: u64, depth: u64) -> u64 noalloc {
+    let cert = rt.borrow_mut(TlsCert, at)
     let start = tls_date(cert.dates, cert.dates_end)
     let stop = if start == 0 { 0 } else { cert.dates + 2 + rt.load8(cert.dates + 1) }
     let last = if stop == 0 { 0 } else { tls_date(stop, cert.dates_end) }
-    let today = tls_today()
-    if session != 0 {
-        let keep = rt.borrow_mut(TlsSession, session)
-        if last < keep.until { keep.until = last }
-    }
+    cert.until = last
     if today == 0 || last == 0 || stop + 2 + rt.load8(stop + 1) != cert.dates_end { 4 }
     else if today < start { 3 }
     else if today > last { 2 }
@@ -175,15 +171,19 @@ fn tls_signed_by(child: u64, issuer: u64) -> bool noalloc {
 
 @private_kernel
 fn tls_anchor(child: u64, der: u64, size: u64) noalloc {
-    let a = rt.borrow_mut(TlsCert, child)
     let at = rt.stack_alloc(bytes[TlsCert], 8)
-    if a.trusted != 1 && tls_parse_cert(der, size, at) {
+    if rt.borrow(TlsCert, child).trusted != 1 && tls_parse_cert(der, size, at) {
         let b = rt.borrow(TlsCert, at)
-        if matches_text(a.issuer, a.issuer_len, b.subject, b.subject_len) {
-            let ok = if a.client != 0 { tls_client_constraints(at, a.depth + 1, 0) }
-                else { tls_constraints(at, 0, 0, a.depth + 1) == 0 }
-            if ok && tls_signed_by(child, at) { a.trusted = 1 }
-            else { a.trusted = 2 }
+        let mut current = child
+        while current != 0 {
+            let a = rt.borrow_mut(TlsCert, current)
+            if a.trusted != 1 && matches_text(a.issuer, a.issuer_len, b.subject, b.subject_len) {
+                let ok = if a.client != 0 { tls_client_constraints(at, a.depth + 1, 0) }
+                    else { tls_constraints(at, 0, 0, a.depth + 1) == 0 }
+                if ok && tls_signed_by(current, at) { a.trusted = 1 }
+                else { a.trusted = 2 }
+            }
+            current = if a.trusted == 1 { 0 } else { a.next }
         }
     }
 }
@@ -231,53 +231,101 @@ fn tls_system(child: u64) -> bool noalloc {
 }
 
 @private_kernel
+fn tls_paths(leaf: u64, peers: u64, count: u64, today: u64, request: u64, session: u64) -> u64 noalloc {
+    // A shorter path cannot tighten pathLenConstraint. Name constraints are
+    // refused outright, so the first valid breadth-first visit suffices.
+    let mut current = leaf
+    let mut tail = leaf
+    let mut detail = 0
+    while current != 0 {
+        let child = rt.borrow(TlsCert, current)
+        let mut i = 0
+        while i < count {
+            let at = peers + i * bytes[TlsCert]
+            let ca = rt.borrow_mut(TlsCert, at)
+            if ca.depth == 0 && matches_text(child.issuer, child.issuer_len, ca.subject, ca.subject_len) {
+                let check = tls_check_cert(at, today, 0, 0, child.depth + 1)
+                if check != 0 { detail = check }
+                else if !tls_signed_by(current, at) { detail = 4 }
+                else {
+                    ca.depth = child.depth + 1
+                    if child.until < ca.until { ca.until = child.until }
+                    let last = rt.borrow_mut(TlsCert, tail)
+                    last.next = at
+                    tail = at
+                }
+            }
+            i = i + 1
+        }
+        current = child.next
+    }
+    let t = rt.borrow(TlsConnect, request)
+    let loaded = if t.trust == 0 { tls_system(leaf) }
+        else { tls_bundle(leaf, rt.load64(t.roots), rt.load64(t.roots + 8)) }
+    if loaded {
+        current = leaf
+        while current != 0 {
+            let cert = rt.borrow(TlsCert, current)
+            if cert.trusted == 1 {
+                if session != 0 {
+                    let keep = rt.borrow_mut(TlsSession, session)
+                    if cert.until < keep.until { keep.until = cert.until }
+                }
+                detail = 6
+                current = 0
+            } else {
+                if cert.trusted == 2 { detail = 4 }
+                current = cert.next
+            }
+        }
+    }
+    detail
+}
+
+@private_kernel
 fn tls_validate(io: u64, request: u64, key: u64, size: u64, leaf: u64, digest: u64) -> bool noalloc {
     let a = rt.borrow(TlsIo, io)
     let s = rt.borrow(TlsStream, a.stream)
-    let t = rt.borrow(TlsConnect, request)
     let p = s.message
     let end = p + s.size
     // TLS 1.2 has neither the request context nor per-certificate extensions.
     let skip = if s.legacy == 0 { 1 } else { 0 }
     let mut ok = s.size > 4 && number(p, 3 + skip) == s.size - 3 - skip
     let mut i = p + 3 + skip
-    let mut depth = 0
-    let mut last = leaf
-    let first = rt.stack_alloc(bytes[TlsCert], 8)
-    let second = rt.stack_alloc(bytes[TlsCert], 8)
+    let mut count = 0
+    let peers = rt.stack_alloc(bytes[Inline[TlsCert, 7]], 8)
+    let today = tls_today()
     let mut detail = 4
     while ok && i < end {
-        ok = end - i >= 3 + 2 * skip && depth < 8
+        ok = end - i >= 3 + 2 * skip && count < 8
         if ok {
             let n = number(i, 3)
-            let at = if depth == 0 { leaf } else if (depth & 1) == 1 { first } else { second }
+            let at = if count == 0 { leaf } else { peers + (count - 1) * bytes[TlsCert] }
             ok = n <= end - i - 3 - 2 * skip && tls_parse_cert(i + 3, n, at)
-            if ok {
-                let cert = rt.borrow_mut(TlsCert, at)
-                cert.depth = depth
-                detail = tls_check_cert(at, s.session, key, size, depth)
+            if ok && count == 0 {
+                detail = tls_check_cert(leaf, today, key, size, 0)
                 ok = detail == 0
                 if ok {
                     detail = 4
-                    ok = if depth == 0 { hash_bytes(32, i + 3, n, digest) } else { tls_signed_by(last, at) }
+                    ok = hash_bytes(32, i + 3, n, digest)
                 }
-                last = at
+            }
+            if ok {
                 i = i + 3 + n
                 if skip != 0 {
                     let ext = number(i, 2)
-                    ok = ok && ext <= end - i - 2
+                    ok = ext <= end - i - 2
                     i = i + 2 + ext
                 }
-                depth = depth + 1
+                count = count + 1
             }
         }
     }
     if ok {
-        let loaded = if t.trust == 0 { tls_system(last) }
-            else { tls_bundle(last, rt.load64(t.roots), rt.load64(t.roots + 8)) }
-        let cert = rt.borrow(TlsCert, last)
-        ok = loaded && cert.trusted == 1
-        detail = if cert.trusted == 2 { 4 } else { 0 }
+        detail = tls_paths(leaf, peers, count - 1, today, request, s.session)
+        let cert = rt.borrow_mut(TlsCert, leaf)
+        cert.next = 0
+        ok = detail == 6
     }
     ok || tls_error(io, detail << 8)
 }

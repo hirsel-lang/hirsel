@@ -562,6 +562,21 @@ static void check_signatures(Word ctx) {
         ca_hash = large[i][3];
         openssl_peer(ctx, SIGNED, 29, args);
     }
+    static const struct { char *mode; Word error; } paths[] = {
+        {"path-cross", 0}, {"path-reordered", 0}, {"path-expired-bridge", 0},
+        {"path-branch", 0}, {"path-crowded", 0}, {"path-overflow", TLS(1024)},
+        {"path-missing", TLS(0)}, {"path-wrong-key", TLS(1024)}, {"path-expired", TLS(512)},
+        {"path-usage", TLS(1024)}, {"path-not-ca", TLS(1024)}, {"path-pathlen", TLS(1024)},
+        {"path-constrained", TLS(1024)}
+    };
+    char *path_args[] = {"./tls_request", "TLS_AES_128_GCM_SHA256", "X25519", "alpha",
+                         "ecdsa_secp256r1_sha256", "alpha-p384", "SHA384", "", NULL, NULL};
+    ca_hash = "SHA256";
+    for (size_t i = 0; i < sizeof paths / sizeof *paths; i++) {
+        path_args[8] = paths[i].mode;
+        bad_peer = paths[i].error;
+        openssl_peer(ctx, bad_peer ? BAD_PEER : SIGNED, 29, path_args);
+    }
     memcpy(args + 5, issuers[0], sizeof *issuers);
     args[8] = "untrusted";
     char *others[] = {"server/ca.pem", "", NULL};
