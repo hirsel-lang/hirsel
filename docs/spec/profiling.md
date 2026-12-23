@@ -1544,7 +1544,7 @@ record kind outside this table:
 | 6–7 | HostBegin, HostEnd |
 | 8–11 | IoBegin, IoCallback, IoPending, IoEnd |
 | 12 | Mapping |
-| 13–14 | CpuSample, CodeFrames |
+| 13 | CpuSample |
 | 16–23 | Alloc, Peak, BudgetScope, ScopeStack, MemoryMeta, SlackMember, ResidentSnapshot, ResidentMember |
 | 24–29 | Mark, Link, UnitState, Counter, Gap, UnitTime |
 | 31 | Snapshot (trigger, request, begin, threshold, budget, charge, pooled count, active pooled count, missed watches) |
@@ -1845,18 +1845,19 @@ limit, longest `elapsed_ns` first.
 the time spent with eligible work pending. `counter_rate` gives each counter
 per second of the join window and per completed request.
 
-Writers keep separate gap windows by cause and category. `lost` means all
-available chunks await the drain or a rolling slot is unavailable. `omitted` covers
-oversized and reentrant writes. `evicted` counts stored events
-removed by reuse. The category tag is the kind number of Task, Wake, Mark,
-Link, Counter, UnitState, Alloc or CpuSample. A missing Link can withhold
-attribution while leaving elapsed time intact.
-Ordinary capture writes pending gaps before the next record. At retirement the drain writes any
-remaining gaps before LOSS, even when all chunks were full. `runtime_gap`
-holds the windows. `loss_ledger` lists located gaps, interval boundaries,
-open waits and Unit observations, `unlocated` drops per footer,
-`missing_worker` counts and `truncated` streams. Ordinary capture never overwrites stored records. Any non-empty `loss_ledger` degrades `quality.verdict`
-with explicit warnings and surfaces in `prof summary`, `prof stages`,
+A gap window counts the records one writer lost for one cause in one category. The
+causes are `lost`, `omitted` and `evicted`. A `--tasks` program writes only `lost`:
+the buffer or one of its fixed tables was full, or the record came from a thread
+past the 256th. It keeps one window per writer under Task for every record that is not
+a counter. Lost counters and lost allocations of the whole run go to the first
+writer, under Counter and Alloc. The category tag is the kind number of Task,
+Wake, Mark, Link, Counter, UnitState, Alloc or CpuSample. A missing Link can
+withhold attribution while leaving elapsed time intact.
+As the program finishes, it writes each writer's gaps and then its LOSS after the
+buffer, so a full buffer never hides them. `runtime_gap` holds the windows.
+`loss_ledger` lists located gaps, interval boundaries, open waits and Unit observations, `unlocated` drops per footer,
+`missing_worker` counts and `truncated` streams. Any non-empty `loss_ledger`
+degrades `quality.verdict` with explicit warnings and surfaces in `prof summary`, `prof stages`,
 `prof units` and `prof losses`.
 
 Hirsel code can emit join records through `core.prof::{mark, link,

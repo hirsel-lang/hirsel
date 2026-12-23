@@ -1014,10 +1014,8 @@ classes. The concrete host binds row addresses when it loads the module.
    A consumer thread fetches `spans`, `names` and `cfi` by digest and uses the CFI to
    decide whether the PC was in a prologue or epilogue, where the candidate is the caller.
 
-   The runtime's sampler writes the pairs as one `CodeFrames` record (kind 14) directly
-   after the sample's `CpuSample` record, and only when the table gave at least one. Its
-   words are the thread id, then four words for each address an image owns: the address's
-   index in the sample, its text offset, and the digest prefix as two little-endian words.
+   The runtime observation stream has no record for these pairs, so `hirsel prof` cannot
+   name an address in a loaded image from them.
 6. **Faults.** A hardware fault whose PC is in the text band, taken while a task of an
    execution runs, is a fault in loaded code. In a serving pool the process exits with
    status 102. In an embedded loader pool the execution stops with the run stop `Code`
