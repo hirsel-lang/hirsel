@@ -651,6 +651,14 @@ def _publish_kit(kit: Path, key: str, *, root: Path, seed: Path, archive: Path) 
     return sent.stderr.strip() or None if sent.returncode else None
 
 
+def check_compiler_library(kit: Path, *, root: Path = ROOT) -> None:
+    """Refuse a staged kit whose own compiler cannot check the compiler library packed in it."""
+    proc = subprocess.run([str(kit / "hirsel"), "self-host", "check-compiler-library", _within(kit, root)],
+                          cwd=root, capture_output=True, text=True)
+    if proc.returncode:
+        raise Refused(f"the kit's compiler library does not check: {proc.stderr.strip()}")
+
+
 def _install_kit(kit: Path, out: Path) -> None:
     """Replace `out` atomically with `kit`, copying across filesystems when needed."""
     with tempfile.TemporaryDirectory(dir=out.parent, prefix=".kit-") as held:
@@ -689,6 +697,7 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
         unsent = None
         if missed is not None:
             stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
+            check_compiler_library(kit, root=root)
             if key is not None:
                 unsent = _publish_kit(kit, key, root=root, seed=seed, archive=archive)
         if key is not None:

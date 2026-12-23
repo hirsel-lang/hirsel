@@ -435,16 +435,25 @@ fn staged_library(
     pkg_archive_core.encode_installed_library(name, root, take entries)
 }
 
-// Build in an isolated source directory. Use exactly the lock inventory,
-// checked archives and vendored published closure supplied by the action.
-pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits {
-    let original = read_regular_bounded(
-        d,
-        "hirsel.hdata",
-        "hirsel.hdata",
-        source.hdata.limits().bytes,
-    )?
-    let (take edited, take closed, take header) = dep_edit_cli.installed_manifest(name, original)?
+type CheckedLibrary {
+    entries: List[(Inline[u8, 32], Bytes)],
+    root: Inline[u8, 32],
+    encoded: Bytes,
+    lock: Bytes,
+}
+
+// Checks one toolchain library over the files its archive ships and no others. `d` holds its
+// sources and `archives` the libraries it binds.
+fn checked_library(
+    d: Dir,
+    archives: Dir,
+    t: Dir,
+    name: String,
+    original: Bytes,
+    closed: Bytes,
+    header: Option[check.InstalledDriver],
+    store: Option[Dir],
+) -> Result[CheckedLibrary, String] waits {
     let mut example: Map[String, Bytes] = map.new()
     let path = "closed-example/hirsel.hdata"
     let raw = read_optional_regular(d, path, source.hdata.limits().bytes)?
@@ -483,7 +492,7 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
     for row in source.lock.read(clone(lock))? {
         if row.kind == source.lock.Toolchain && row.id != "std@1" {
             driver.capture_toolchain(
-                Ok(d),
+                Ok(archives),
                 row.id,
                 generation_platform.release(),
                 mut capture,
@@ -501,7 +510,7 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
         [0u64],
         map.new(),
         map.new(),
-        pack_open_store_readonly(Some("vendor"))?,
+        store,
         mut entries,
         mut meta,
         mut seen,
@@ -526,6 +535,27 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
     }
     let library = driver.standard(t, plan.standard) ?=> |o| render.bare_reason(o.err)
     driver_call.check_installed(capture, library, original, header, raw, example)?
+    Ok(CheckedLibrary(entries: take entries, root: root, encoded: take encoded, lock: take lock))
+}
+
+// Build in an isolated source directory. Use exactly the lock inventory,
+// checked archives and vendored published closure supplied by the action.
+pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits {
+    let original = read_regular_bounded(
+        d,
+        "hirsel.hdata",
+        "hirsel.hdata",
+        source.hdata.limits().bytes,
+    )?
+    let (take edited, take closed, take header) = dep_edit_cli.installed_manifest(name, original)?
+    let store = pack_open_store_readonly(Some("vendor"))?
+    let CheckedLibrary(
+        entries: take checked,
+        root: root,
+        encoded: take encoded,
+        lock: take lock,
+    ) = checked_library(d, d, t, name, original, closed, header, store)?
+    let mut entries = take checked
     list.push(mut entries, (root, take encoded))
     let archive = pkg_archive_core.encode_installed_library(name, root, take entries)?
     if edited != original {
@@ -533,6 +563,69 @@ pub fn pack_toolchain(d: Dir, t: Dir, name: String) -> Result[(), String] waits 
     }
     atomic_write_rel(d, "", "hirsel.lock", lock)?
     atomic_write_rel(d, "", "\(name)-1.hpkg", archive)
+}
+
+// The files a package manifest lists, tests aside.
+fn listed_sources(raw: Bytes, path: String) -> Result[List[String], String] {
+    let Ok(doc) = source.hdata.read(clone(raw), source.hdata.limits()) else {
+        return Error("invalid \(path)")
+    }
+    let Ok(Some(items)) = source.hdata.field(doc, source.hdata.root(), "sources") else {
+        return Error("\(path) lists no sources")
+    }
+    let mut files: List[String] = []
+    for i in 0u32 .. source.hdata.node(doc, items).count {
+        let row = source.hdata.child(doc, items, i)
+        let Some(file) = dep_edit_core.dep_cfg_text(doc, source.hdata.child(doc, row, 0)) else {
+            return Error("invalid source in \(path)")
+        }
+        if !string.starts_with(file, "tests/") {
+            list.push(mut files, take file)
+        }
+    }
+    Ok(take files)
+}
+
+/// Checks the `hcompiler` library packed into the kit at `out`, against that kit's `std`, as
+/// this compiler checks it for a program that binds it. Its manifest repeats the compiler's
+/// own file list, so a file added to one alone breaks only the library.
+pub fn check_compiler_library(d: Dir, out: String) -> Result[(), String] waits {
+    let name = "hcompiler"
+    let packages = "\(out)/core-packages"
+    let toolchain = "\(out)/toolchain"
+    let (
+        t,
+        _,
+        _,
+    ) = driver_call.open_readonly_dir(clone(toolchain)) ?=> |_| "cannot open \(toolchain)"
+    let (
+        archives,
+        _,
+        _,
+    ) = driver_call.open_readonly_dir(clone(packages)) ?=> |_| "cannot open \(packages)"
+    let file = "core/programs/\(name)/hirsel.hdata"
+    let original = read_regular_bounded(d, file, file, source.hdata.limits().bytes)?
+    let (_, take closed, take header) = dep_edit_cli.installed_manifest(name, original)?
+    let base = "compiler/hirsel-compiler"
+    let (src, _, _) = driver_call.open_readonly_dir(clone(base)) ?=> |_| "cannot open \(base)"
+    let store = pack_open_store_readonly(Some("core/vendor"))?
+    let Error(why) = checked_library(src, archives, t, name, original, closed, header, store) else {
+        return Ok(())
+    }
+    let whole = "\(base)/hirsel.hdata"
+    let mut missing = ""
+    let shipped = listed_sources(original, file)?
+    let raw = read_regular_bounded(d, whole, whole, source.hdata.limits().bytes)?
+    for path in listed_sources(raw, whole)? {
+        // The compiler's own program is no part of the library.
+        if path != "main.hirsel" && !list.contains(shipped, path) {
+            string.push(mut missing, "\n  \(path)")
+        }
+    }
+    if missing == "" {
+        return Error("\(name)@1: \(why)")
+    }
+    Error("\(name)@1: \(why)\n\(file) leaves out files that \(whole) lists:\(missing)")
 }
 
 fn pack_identity(d: Dir, path: String) -> Result[Option[(u64, u64, i64)], String] waits {
