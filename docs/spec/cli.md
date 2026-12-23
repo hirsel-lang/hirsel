@@ -1492,8 +1492,17 @@ With `--json`,
 array of `{"function", "frame_bytes", ...}`. For Linux targets each entry also has `names`,
 the values and addresses the compiled body gave the register allocator, and the code offsets
 of its stack accesses: `traffic` on x86-64, and `stack_traffic` on Arm64 with the lists
-`spills`, `reloads`, `frame_stores` and `frame_loads`. Neither
-report changes the executable: a build with them writes the same bytes as one without.
+`spills`, `reloads`, `frame_stores` and `frame_loads`. Both objects also have:
+
+- `branches`: the code offset of each conditional branch.
+- `loops`: each loop's first instruction as `start`, the `code_bytes` of the instructions in
+  it, and the `function` it was written in. That is the innermost function whose code holds
+  the whole loop, so a loop that came with an inlined call belongs to the function called.
+- `inlined`: for each function with code inlined here, its `function` name, `code_bytes`,
+  number of `branches`, `spills` and `reloads`, and `ranges`, the start and end offset of
+  each stretch in turn. The rest of the code is the entry's own.
+
+Neither report changes the executable: a build with them writes the same bytes as one without.
 
 `--report-frames` also reports who asked for each generic function, as `result.generics`. A
 request is a call, a function value or a text field in a checked body that names one copy of a

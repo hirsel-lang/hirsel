@@ -1,0 +1,338 @@
+// Where a function's code tests and turns, and which source function wrote each stretch of it.
+
+// One instruction: where it goes when it jumps, and whether the next one can follow it.
+type CodeStep {
+    at: u64,
+    len: u64,
+    to: Option[u64],
+    test: bool,
+    falls: bool,
+}
+
+fn x86_steps(code: Bytes) -> Result[List[CodeStep], String] {
+    let Ok(insns) = direct_check.decode(code) else {
+        return Error("cannot decode member")
+    }
+    let mut out: List[CodeStep] = list.with_capacity(list.len(insns))
+    for i in insns {
+        let op = i.opcode
+        let test = op >= 0x70 && op <= 0x7F || op >= 0x0F80 && op <= 0x0F8F
+        let jump = op == 0xEB || op == 0xE9
+        // A jump out of the function has no displacement before the link.
+        let to = match i.rel {
+            Some(d) if (test || jump) && d != 0 => landing(i.at + i.len, d),
+            _ => None,
+        }
+        // `jmp r`, whose last byte names the register.
+        let away = op == 0xFF && code[i.at + i.len - 1] & 0xF8 == 0xE0
+        ir.push(
+            mut out,
+            CodeStep(
+                at: i.at,
+                len: i.len,
+                to: to,
+                test: test,
+                falls: !jump && !away && op != 0xC3 && op != 0x0F0B,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn arm_steps(code: Bytes, insns: List[u64]) -> List[CodeStep] {
+    let mut out: List[CodeStep] = list.with_capacity(list.len(insns))
+    for at in insns {
+        if at + 4 > list.len(code) {
+            break
+        }
+        let w = ir.word_le::[u32](code, at)
+        let test = direct_check.is_bcond(w) || direct_check.is_cbz(w) || direct_check.is_tbz(w)
+        let jump = direct_check.is_b(w)
+        let to = match direct_check.arm_branch(w) {
+            Some(d) if (test || jump) && d != 0 => landing(at, d),
+            _ => None,
+        }
+        // `br`, `ret` and `brk`.
+        let away = w & 0xFFFFFC1F == 0xD61F0000
+            || w & 0xFFFFFC1F == 0xD65F0000
+            || w & 0xFFE0001F == 0xD4200000
+        ir.push(mut out, CodeStep(at: at, len: 4, to: to, test: test, falls: !jump && !away))
+    }
+    take out
+}
+
+fn landing(from: u64, d: i64) -> Option[u64] {
+    let start: i64 = ir.narrow(from)
+    if start + d < 0 {
+        None
+    } else {
+        Some(ir.narrow(start + d))
+    }
+}
+
+type CodeLoop {
+    head: u64,
+    steps: List[u64],
+}
+
+// The loops of the code by the instructions in them, in the order of their first ones.
+fn code_loops(steps: List[CodeStep]) -> List[CodeLoop] {
+    let n = list.len(steps)
+    let mut index: Map[u64, u64] = map.new()
+    for k in 0u64 .. n {
+        ir.map_insert(mut index, steps[k].at, k)
+    }
+    let mut next: List[(Option[u64], Option[u64])] = list.with_capacity(n)
+    let mut before: List[List[u64]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        ir.push(mut before, ir.empty_list())
+    }
+    for k in 0u64 .. n {
+        let falls = if steps[k].falls && k + 1 < n {
+            Some(k + 1)
+        } else {
+            None
+        }
+        let jumps = match steps[k].to {
+            Some(at) => ir.map_get(index, at),
+            None => None,
+        }
+        for s in [falls, jumps] {
+            if let Some(to) = s {
+                ir.push(mut before[to], k)
+            }
+        }
+        ir.push(mut next, (falls, jumps))
+    }
+    // 1 while the walk is below an instruction, 2 once it has left it.
+    let mut seen: List[u8] = ir.empty_list()
+    ir.fill(mut seen, n, 0)
+    let mut backs: Map[u64, List[u64]] = map.new()
+    let mut stack: List[(u64, u8)] = ir.empty_list()
+    if n > 0 {
+        ir.push(mut stack, (0, 0))
+        seen[0] = 1
+    }
+    while let Some((k, turn)) = ir.pop(mut stack) {
+        if turn == 2 {
+            seen[k] = 2
+            continue
+        }
+        ir.push(mut stack, (k, turn + 1))
+        let to = if turn == 0 {
+            next[k].0
+        } else {
+            next[k].1
+        }
+        let Some(s) = to else {
+            continue
+        }
+        if seen[s] == 0 {
+            seen[s] = 1
+            ir.push(mut stack, (s, 0))
+        } else if seen[s] == 1 {
+            let mut from: List[u64] = match map.get(backs, s) {
+                Some(have) => clone(have),
+                None => ir.empty_list(),
+            }
+            ir.push(mut from, k)
+            map.insert(mut backs, s, take from)
+        }
+    }
+    let mut out: List[CodeLoop] = ir.empty_list()
+    let mut inside: List[u64] = ir.empty_list()
+    ir.fill(mut inside, n, n)
+    for head in 0u64 .. n {
+        let Some(from) = map.get(backs, head) else {
+            continue
+        }
+        let mut work = clone(from)
+        inside[head] = head
+        let mut members: List[u64] = [head]
+        while let Some(k) = ir.pop(mut work) {
+            if inside[k] == head || seen[k] == 0 {
+                continue
+            }
+            inside[k] = head
+            ir.push(mut members, k)
+            for p in before[k] {
+                ir.push(mut work, p)
+            }
+        }
+        ir.push(mut out, CodeLoop(head: head, steps: take members))
+    }
+    take out
+}
+
+fn outer_call(source: member.CodeSource, row: u64) -> u64 {
+    let call: u64 = int.widen(source.inlined[row - 1].call)
+    let next = call >> ir.INLINE_SITE
+    // An embedded body only holds calls embedded after it.
+    if next < row {
+        next
+    } else {
+        0
+    }
+}
+
+// The innermost body that holds the code of both.
+fn shared_body(source: member.CodeSource, a: u64, b: u64) -> u64 {
+    let mut x = a
+    let mut y = b
+    while x != y {
+        if x > y {
+            x = outer_call(source, x)
+        } else {
+            y = outer_call(source, y)
+        }
+    }
+    x
+}
+
+type InlinedCode {
+    name: String,
+    code_bytes: u64,
+    branches: u64,
+    spills: u64,
+    reloads: u64,
+    ranges: List[u64],
+}
+
+fn within(ranges: List[u64], sites: List[u64]) -> u64 {
+    let mut n = 0u64
+    for at in sites {
+        for k in 0u64 .. list.len(ranges) / 2 {
+            if ranges[2 * k] <= at && at < ranges[2 * k + 1] {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+// `names[0]` is the function's own name and `names[k]` that of the body `inlined[k - 1]` embeds.
+fn push_branches(
+    mut out: String,
+    item: member.Member,
+    code: Bytes,
+    names: List[String],
+    spills: List[u64],
+    reloads: List[u64],
+) -> Result[(), String] {
+    let steps = if member.is_arm64(item.header.target) {
+        arm_steps(code, item.exec.insns)
+    } else {
+        x86_steps(code)?
+    }
+    let mut tests: List[u64] = ir.empty_list()
+    for i in steps {
+        if i.test {
+            ir.push(mut tests, i.at)
+        }
+    }
+    ir.put_text(mut out, ",\"branches\":")
+    push_u64_list(mut out, tests)
+    let source = view item.exec.source
+    let named = list.len(names) == list.len(source.inlined) + 1
+    // The embedded call each instruction is in, where its place is known.
+    let mut calls: List[Option[u64]] = list.with_capacity(list.len(steps))
+    let mut row = 0u64
+    let mut parts: List[InlinedCode] = ir.empty_list()
+    let mut part_of: Map[String, u64] = map.new()
+    for i in steps {
+        while row < list.len(source.rows) && source.rows[row].insn <= i.at {
+            row += 1
+        }
+        let place = if row == 0 {
+            0
+        } else {
+            source.rows[row - 1].at
+        }
+        if place == 0 || !named {
+            ir.push(mut calls, None)
+            continue
+        }
+        let site: u64 = int.widen(place)
+        let call = if list.is_empty(source.inlined) {
+            0u64
+        } else {
+            site >> ir.INLINE_SITE
+        }
+        ir.push(mut calls, Some(call))
+        if call == 0 {
+            continue
+        }
+        let id = match map.get(part_of, names[call]) {
+            Some(have) => have,
+            None => {
+                let fresh = list.len(parts)
+                map.insert(mut part_of, clone(names[call]), fresh)
+                ir.push(
+                    mut parts,
+                    InlinedCode(
+                        name: clone(names[call]),
+                        code_bytes: 0,
+                        branches: 0,
+                        spills: 0,
+                        reloads: 0,
+                        ranges: [],
+                    ),
+                )
+                fresh
+            }
+        }
+        parts[id].code_bytes += i.len
+        if i.test {
+            parts[id].branches += 1
+        }
+        let last = list.len(parts[id].ranges)
+        if last > 0 && parts[id].ranges[last - 1] == i.at {
+            parts[id].ranges[last - 1] = i.at + i.len
+        } else {
+            ir.push(mut parts[id].ranges, i.at)
+            ir.push(mut parts[id].ranges, i.at + i.len)
+        }
+    }
+    ir.put_text(mut out, ",\"loops\":[")
+    let mut first = true
+    for l in code_loops(steps) {
+        let mut size = 0u64
+        let mut body: Option[u64] = None
+        for k in l.steps {
+            size += steps[k].len
+            if let Some(call) = calls[k] {
+                body = Some(match body {
+                    Some(have) => shared_body(source, have, call),
+                    None => call,
+                })
+            }
+        }
+        if !first {
+            ir.put_text(mut out, ",")
+        }
+        first = false
+        push_kv_u64(mut out, "{\"start\":", steps[l.head].at)
+        push_kv_u64(mut out, ",\"code_bytes\":", size)
+        if let Some(call) = body {
+            push_kv_str(mut out, ",\"function\":", names[call])
+        }
+        ir.put_text(mut out, "}")
+    }
+    ir.put_text(mut out, "],\"inlined\":[")
+    for k in 0u64 .. list.len(parts) {
+        if k > 0 {
+            ir.put_text(mut out, ",")
+        }
+        let p = view parts[k]
+        push_kv_str(mut out, "{\"function\":", p.name)
+        push_kv_u64(mut out, ",\"code_bytes\":", p.code_bytes)
+        push_kv_u64(mut out, ",\"branches\":", p.branches)
+        push_kv_u64(mut out, ",\"spills\":", within(p.ranges, spills))
+        push_kv_u64(mut out, ",\"reloads\":", within(p.ranges, reloads))
+        ir.put_text(mut out, ",\"ranges\":")
+        push_u64_list(mut out, p.ranges)
+        ir.put_text(mut out, "}")
+    }
+    ir.put_text(mut out, "]")
+    Ok(())
+}
