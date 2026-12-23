@@ -1,0 +1,357 @@
+type Rig {
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+    d: Dir,
+    fds: Dir
+}
+
+type Stuck: send {
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+    profile: String,
+    argv: List[Bytes],
+    // A launcher that is still setting up answers nothing, not even the empty frame.
+    ready: bool,
+    events: Sender[()]
+}
+
+const CAP: u64 = 8388608
+
+fn soon(clock: Clock, ms: u64) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(clock), ms)
+}
+
+// PROFILE.args holds the literal words that the policy requires before the helper's own.
+fn full(r: Rig, profile: String, words: List[String]) -> List[Bytes] waits {
+    let mut raw: Bytes = []
+    let _ = std.file.read(r.d, mut raw, "\(profile).args")
+    let fixed = result.unwrap(string.from_utf8(take raw))
+    let mut argv: List[Bytes] = []
+    let mut at = 0u64
+    while at < string.byte_len(fixed) {
+        let Some((word, next)) = string.next_split(fixed, at, "\n") else {
+            break
+        }
+        at = next
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    for word in words {
+        list.push(mut argv, clone(string.as_bytes(word)))
+    }
+    argv
+}
+
+fn helper(r: Rig, profile: String, words: List[String]) -> Launch waits {
+    piped(profile, full(r, profile, words), [])
+}
+
+fn piped(profile: String, take argv: List[Bytes], take env: List[(String, Bytes)]) -> Launch {
+    Launch(
+        program: clone(profile),
+        args: take argv,
+        env: take env,
+        dir: "work",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
+    )
+}
+
+fn answer(r: Rig, l: Launch, input: Bytes) -> std.exec.Exchange waits {
+    let until = soon(r.clock, 60000)
+    match std.exec.exchange(
+        r.tasks,
+        r.programs,
+        l,
+        clone(input),
+        bytes CAP,
+        bytes 4096,
+        r.clock,
+        until,
+    ) {
+        Ok(take done) => take done,
+        Error(_) => fail("\(l.program) did not start"),
+    }
+}
+
+fn shell(r: Rig, script: String, mark: String) -> std.exec.Exchange waits {
+    answer(
+        r,
+        piped(
+            "sh",
+            [b"-c", clone(string.as_bytes(script))],
+            [("MARK", clone(string.as_bytes(mark)))],
+        ),
+        b"",
+    )
+}
+
+fn passes(done: std.exec.Exchange) -> bool {
+    match done.termination {
+        Some(Exited(0)) => true,
+        _ => false,
+    }
+}
+
+fn setting_up(r: Rig, mark: String) waits {
+    let script =
+        #|i=0; until ps -eo comm=,args= | awk '$1 == "hirsel-confine" && index($0, ENVIRON["MARK"]) {f=1} END {exit !f}'
+        #|do i=$((i+1)); [ $i -lt 300 ] || exit 1; done
+    if !passes(shell(r, script, mark)) {
+        fail("no launcher was setting up \(mark)")
+    }
+}
+
+fn gone(r: Rig, mark: String) waits {
+    let script =
+        #|i=0; while ps -eo comm=,args= | awk '$1 != "confined" && index($0, ENVIRON["MARK"]) {f=1} END {exit !f}'
+        #|do i=$((i+1)); [ $i -lt 50 ] || exit 1; sleep 0.1; done
+    if !passes(shell(r, script, mark)) {
+        fail("\(mark) is still running")
+    }
+}
+
+fn start(r: Rig, l: Launch) -> std.exec.Session waits {
+    match std.exec.open(
+        r.tasks,
+        r.programs,
+        l,
+        bytes CAP,
+        bytes 4096,
+        r.clock,
+        soon(r.clock, 60000),
+    ) {
+        Ok(take s) => take s,
+        Error(_) => fail("\(l.program) did not start"),
+    }
+}
+
+fn ask(clock: Clock, mut s: std.exec.Session, take body: Bytes) -> Bytes waits {
+    match std.exec.request(mut s, take body, soon(clock, 60000)) {
+        Ok(take reply) => take reply,
+        Error(_) => fail("no reply"),
+    }
+}
+
+fn payload(size: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(size)
+    for i in 0u64 .. size {
+        let byte: u8 = int.truncate(i % 251)
+        list.push(mut data, byte)
+    }
+    data
+}
+
+fn environment(profile: String) -> String {
+    if profile == "plain" {
+        "MARK=hidden"
+    } else {
+        "HIRSEL_CONFINED=1"
+    }
+}
+
+// The helper prints its environment, arguments and descriptors, then copies stdin to its end.
+fn exchanges(r: Rig, profile: String) waits {
+    let input = payload(4194304)
+    let done = answer(r, helper(r, profile, ["report", "a b", ""]), input)
+    let mut expected = clone(string.as_bytes("\(environment(profile))\n[a b][] 0 1 2\n"))
+    list.append(mut expected, input)
+    assert(done.stdout.data == expected)
+    let (
+        None,
+        Some(Exited(7)),
+        Sent,
+        Eof,
+        Eof,
+    ) = (done.stop, done.termination, done.input, done.stdout.end, done.stderr.end) else {
+        fail("\(profile) changed the outcome of an exchange")
+    }
+    assert(done.written == list.len(input) && list.is_empty(done.stderr.data))
+
+    // Process 1 of a container ignores the signal it raises, so that helper goes on to exit.
+    let argv = full(r, profile, ["report", "a", "raise"])
+    let mut first = false
+    for word in argv {
+        first = first || word == b"--as-pid-1"
+    }
+    let ended = answer(r, piped(profile, take argv, []), b"")
+    let same = match ended.termination {
+        Some(Signalled(15)) => !first,
+        Some(Exited(7)) => first,
+        _ => false,
+    }
+    assert(same)
+}
+
+// Input goes only to a helper whose first reply says that it was isolated.
+fn sessions(r: Rig, profile: String) waits {
+    let mut s = start(r, helper(r, profile, ["frames"]))
+    let hello = ask(r.clock, mut s, b"")
+    if profile == "plain" {
+        assert(hello == b"")
+    } else {
+        assert(hello == b"1")
+        for size in [1u64, 65533u64, 1048576u64, 3u64] {
+            let body = payload(size)
+            let mut flipped: Bytes = list.with_capacity(size)
+            for byte in body {
+                list.push(mut flipped, byte ^ 0x5a)
+            }
+            assert(ask(r.clock, mut s, take body) == flipped)
+        }
+    }
+    let report = std.exec.finish(take s, soon(r.clock, 30000))
+    let (None, Some(Exited(0))) = (report.failure, report.termination) else {
+        fail("\(profile) did not end with its input")
+    }
+    assert(list.is_empty(report.stderr.data))
+}
+
+// The launcher refuses before it reads, so neither call can pass its input on.
+fn refusals(r: Rig) waits {
+    for (
+        profile,
+        code,
+        kind,
+    ) in [("usage", 120u8, "usage"), ("alone", 121u8, "isolation"), ("absent", 122u8, "helper")] {
+        let l = helper(r, profile, ["frames"])
+        let done = answer(r, l, payload(4194304))
+        let (None, Some(Exited(status)), Refused) = (done.stop, done.termination, done.input) else {
+            fail("\(profile) was not refused")
+        }
+        assert(status == code && list.is_empty(done.stdout.data))
+        one_line(done.stderr.data, kind)
+
+        let mut s = start(r, l)
+        let Error(Ended(Exited(status))) = std.exec.request(mut s, b"", soon(r.clock, 30000)) else {
+            fail("\(profile) answered a request")
+        }
+        assert(status == code)
+        one_line(std.exec.finish(take s, soon(r.clock, 30000)).stderr.data, kind)
+    }
+}
+
+fn one_line(said: Bytes, kind: String) {
+    let line = result.unwrap(string.from_utf8(clone(said)))
+    assert(string.starts_with(line, "hirsel-confine: \(kind): ") && string.ends_with(line, "\n"))
+    assert(option.unwrap(string.find(line, 0, "\n")) == string.byte_len(line) - 1)
+}
+
+fn stuck(take job: Stuck) waits {
+    let l = piped(job.profile, clone(job.argv), [])
+    let opened = std.exec.open(
+        job.tasks,
+        job.programs,
+        l,
+        bytes CAP,
+        bytes 4096,
+        job.clock,
+        soon(job.clock, 60000),
+    )
+    let Ok(take s) = take opened else {
+        fail("\(job.profile) did not start")
+    }
+    let mut own = take s
+    if job.ready {
+        let _ = ask(job.clock, mut own, b"")
+        let _ = channel.send(job.events, ())
+    }
+    let _ = ask(job.clock, mut own, b"unanswered")
+}
+
+fn stops(r: Rig, profile: String, mark: String) waits {
+    let ready = profile != "slow"
+    let l = helper(r, profile, ["held", clone(mark)])
+    let mut dropped = start(r, l)
+    if ready {
+        let _ = ask(r.clock, mut dropped, b"")
+    } else {
+        setting_up(r, mark)
+    }
+    drop(take dropped)
+    gone(r, mark)
+
+    let (events, started): (Sender[()], Receiver[()]) = channel.new(1)
+    let job = Stuck(
+        tasks: r.tasks,
+        clock: r.clock,
+        programs: r.programs,
+        profile: clone(profile),
+        argv: full(r, profile, ["held", clone(mark)]),
+        ready: ready,
+        events: take events,
+    )
+    let mut running = task.spawn(r.tasks, bytes 16777216, take job, stuck)
+    if ready {
+        let Ok(_) = channel.receive(started) else {
+            fail("\(profile) sent no first reply")
+        }
+    } else {
+        setting_up(r, mark)
+    }
+    task.cancel(mut running)
+    let Error(Cancelled(_)) = task.join(take running) else {
+        fail("the request outlived its cancellation")
+    }
+    gone(r, mark)
+}
+
+// The open descriptors of this process and its children, a zombie included.
+fn held(r: Rig) -> (u64, Bytes) waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let Ok(()) = std.dir.list(r.fds, mut entries, None) else {
+        fail("could not count descriptors")
+    }
+    (list.len(entries), clone(shell(r, "ps -o pid= --ppid $PPID | wc -l", "").stdout.data))
+}
+
+fn laws(r: Rig, profile: String, mark: String) waits {
+    // The first launch may open what the runtime keeps for all later ones.
+    let _ = held(r)
+    let before = held(r)
+    for name in ["plain", clone(profile)] {
+        exchanges(r, name)
+        sessions(r, name)
+        stops(r, name, mark)
+    }
+    stops(r, "slow", mark)
+    refusals(r)
+    let mut tries = 0u64
+    while held(r) != before {
+        tries += 1
+        assert(tries < 50)
+        host.sleep_until(r.clock, soon(r.clock, 100))
+    }
+}
+
+pub fn main(
+    a: Args,
+    programs: Exec,
+    tasks: Tasks,
+    d: Dir,
+    fds: Dir,
+    clock: Clock,
+    log: Stderr,
+) -> Result[(), Exit] waits {
+    let r = Rig(tasks: tasks, clock: clock, programs: programs, d: d, fds: fds)
+    let (
+        Some(mode),
+        Some(profile),
+        Some(mark),
+    ) = (args.get(a, 0), args.get(a, 1), args.get(a, 2)) else {
+        return Error(Exit(status: 2))
+    }
+    if mode == "laws" {
+        laws(r, profile, mark)
+        return Ok(())
+    }
+    // Holds a helper until this process is killed from outside.
+    let mut s = start(r, helper(r, profile, ["held", clone(mark)]))
+    if profile != "slow" {
+        let _ = ask(clock, mut s, b"")
+    }
+    let _ = stderr.write_line(log, "holding")
+    let _ = ask(clock, mut s, b"unanswered")
+    Ok(())
+}

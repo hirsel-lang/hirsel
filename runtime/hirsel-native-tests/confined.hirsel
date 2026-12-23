@@ -1,0 +1,225 @@
+const CONFINE: String = "runtime/hirsel-confine"
+
+fn confined_tools(h: Host) -> (String, String) waits {
+    let w = view h.work
+    run(h, ["mkdir", "\(w)/bin", "\(w)/cases"])
+    let given = arg_or(h, 3, "")
+    if given == "" {
+        emit(
+            h,
+            "confine.o",
+            "obj",
+            ["--entry=hirsel_core_confine_entry", CONFINE, "\(TLS)/bare/sha256.hirsel"],
+        )
+        static_link(h, "bin/hirsel-confine", "confine_entry", ["confine.o"])
+    } else {
+        run(h, ["cp", clone(given), "\(w)/bin/hirsel-confine"])
+    }
+    for (
+        name,
+        source,
+        how,
+    ) in [
+        ("hostile", "hostile", "-static"),
+        ("hostile-dynamic", "hostile", "-pie"),
+        ("operator", "operator", "-static"),
+        ("harness", "confine", "-pie"),
+    ] {
+        run(
+            h,
+            [
+                "gcc",
+                "-O1",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-pthread",
+                clone(how), "\(CONFINE)/tests/\(source).c",
+                "-o", "\(w)/bin/\(name)",
+            ],
+        )
+    }
+    // Hashing the hole keeps a launcher in its setup for seconds.
+    run(h, ["cp", "\(w)/bin/hostile", "\(w)/bin/slow"])
+    run(h, ["truncate", "-s", "16G", "\(w)/bin/slow"])
+    run(h, ["sh", "-c", "chmod 555 \"$1\"/*", "modes", "\(w)/bin"])
+    let bin = clone(string.trim(capture(h, ["realpath", "\(w)/bin"])))
+    (take bin, clone(string.trim(capture(h, ["realpath", "\(w)/cases"]))))
+}
+
+fn harness(h: Host, bin: String, mode: String, words: List[String]) waits {
+    let dir = "\(h.work)/cases/\(mode)"
+    result.unwrap(std.dir.create_dir(h.root, dir))
+    let mut argv: List[String] = ["\(bin)/harness", clone(mode), "\(bin)/hirsel-confine"]
+    for word in words {
+        list.push(mut argv, clone(word))
+    }
+    expect(h, dir, [], argv, 0)
+}
+
+fn quoted(words: List[String]) -> String {
+    let mut out = string.new()
+    for word in words {
+        string.push(mut out, "Lit(\"\(word)\"), ")
+    }
+    take out
+}
+
+// The profile `guarded` starts HELPER through the launcher, and `slow` one that is still
+// being checked. Each PROFILE.args repeats the literals that the program has to pass.
+fn confined_app(h: Host, verify: bool, bin: String, cases: String) waits {
+    let app = "\(h.work)/app"
+    result.unwrap(std.dir.create_dir(h.root, app))
+    for name in ["hirsel.hdata", "main.hirsel"] {
+        put(h, "\(app)/\(name)", load(h, "runtime/hirsel-native-tests/confined/\(name)"))
+    }
+    let launcher = "\(bin)/hirsel-confine"
+    let limits: List[String] = ["--memory=268435456", "--cpu=60", "--files=16"]
+    let zeros = "--sha256=0000000000000000000000000000000000000000000000000000000000000000"
+    let mut policy = string.new()
+    for name in ["guarded", "slow", "usage", "alone", "absent"] {
+        let mut image = clone(launcher)
+        let mut words: List[String] = []
+        let target = match name {
+            "slow" => "\(bin)/slow",
+            "absent" => "\(bin)/absent",
+            _ => "\(bin)/hostile",
+        }
+        let contained = verify && (name == "guarded" || name == "slow")
+        if contained {
+            image = "\(bin)/operator"
+            words = [
+                "none",
+                "/usr/bin/bwrap",
+                "--unshare-all",
+                "--as-pid-1",
+                "--new-session",
+                "--die-with-parent",
+                "--cap-drop",
+                "ALL",
+                "--ro-bind",
+                clone(launcher),
+                "/hirsel-confine",
+                "--ro-bind",
+                clone(target),
+                "/helper",
+                "--seccomp",
+                "9",
+                "--remount-ro",
+                "/",
+                "/hirsel-confine",
+            ]
+        }
+        list.push(
+            mut words,
+            if contained || name == "alone" {
+                "verify"
+            } else {
+                "run"
+            },
+        )
+        if name == "usage" {
+            list.push(mut words, "--memory=1")
+        } else {
+            for word in limits {
+                list.push(mut words, clone(word))
+            }
+        }
+        if contained {
+            list.push(mut words, "--read=/hirsel-confine")
+        }
+        if name == "slow" {
+            list.push(mut words, clone(zeros))
+        }
+        list.push(mut words, "--")
+        list.push(
+            mut words,
+            if contained {
+                "/helper"
+            } else {
+                take target
+            },
+        )
+        let mut rows = string.new()
+        for word in words {
+            string.push(mut rows, "\(word)\n")
+        }
+        put(h, "\(app)/\(name).args", string.as_bytes(rows))
+        string.push(
+            mut policy, "(\"\(name)\", Profile(image: \"\(image)\", argv0: \"\(name)\", args: [[\(quoted(words))Rest]], env: [(\"MARK\", Fixed(\"hidden\")), (\"HIRSEL_CONFINED\", Fixed(\"0\"))], dirs: [(\"work\", \"\(cases)\")])),\n",
+        )
+    }
+    string.push(
+        mut policy, "(\"plain\", Profile(image: \"\(bin)/hostile\", argv0: \"plain\", args: [[Rest]], env: [(\"MARK\", Fixed(\"hidden\"))], dirs: [(\"work\", \"\(cases)\")])),\n",
+    )
+    string.push(
+        mut policy, "(\"sh\", Profile(image: \"/usr/bin/dash\", argv0: \"sh\", args: [[Lit(\"-c\"), Any]], env: [(\"PATH\", Fixed(\"/usr/bin:/bin\")), (\"MARK\", Caller)], dirs: [(\"work\", \"\(cases)\")])),\n",
+    )
+    put(h, "\(app)/plain.args", b"")
+    put(h, "\(app)/exec.hdata", string.as_bytes("exec_v1.Policy(profiles: [\n\(policy)])\n"))
+    run(h, [clone(h.cli), "lock", clone(app), "--offline"])
+    let cli = string.trim(capture(h, ["realpath", clone(h.cli)]))
+    expect(h, app, [], [clone(cli), "build", ".", "--release", "-o", "confined"], 0)
+}
+
+// Kills the program that holds the helper, once in the launcher's setup and once after it.
+fn killed_callers(h: Host) waits {
+    let script =
+        #|export NAME="$2" MARK="$3"
+        #|./confined "--hirsel-exec=exec.hdata $4" "$1" "$2" "$3" 2>"$2.log" &
+        #|caller=$!
+        #|i=0; until grep -q holding "$2.log" && ps -eo comm=,args= | awk '
+        #|    $1 !~ /^(sh|dash|confined)$/ && index($0, ENVIRON["MARK"]) && (ENVIRON["NAME"] != "slow" || $1 == "hirsel-confine") {f=1}
+        #|    END {exit !f}'
+        #|do i=$((i+1)); [ $i -lt 300 ] || { kill -KILL $caller; exit 1; }; sleep 0.02; done
+        #|kill -KILL $caller; wait $caller
+        #|i=0; while ps -eo comm=,args= | awk '$1 !~ /^(sh|dash)$/ && index($0, ENVIRON["MARK"]) {f=1} END {exit !f}'
+        #|do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done
+    for name in ["guarded", "slow"] {
+        expect(
+            h, "\(h.work)/app",
+            [(2, ">/dev/null")],
+            [
+                "sh",
+                "-c",
+                clone(script),
+                "killed",
+                "hold",
+                clone(name), "confined-\(h.driver)",
+                profiles(),
+            ],
+            0,
+        )
+    }
+}
+
+fn profiles() -> String {
+    "absent,alone,guarded,plain,sh,slow,usage"
+}
+
+fn confine_laws(h: Host, verify: bool) waits {
+    let (bin, cases) = confined_tools(h)
+    if verify {
+        harness(h, bin, "verify", ["\(bin)/hostile", "\(bin)/operator", "/usr/bin/bwrap"])
+    } else {
+        harness(h, bin, "run", ["\(bin)/hostile"])
+        harness(
+            h,
+            bin,
+            "attempts",
+            ["\(bin)/hostile-dynamic", "--read=/usr/lib", "--read=/etc/ld.so.cache"],
+        )
+    }
+    confined_app(h, verify, bin, cases)
+    expect(
+        h, "\(h.work)/app",
+        [],
+        [
+            "./confined", "--hirsel-exec=exec.hdata \(profiles())",
+            "laws",
+            "guarded", "confined-\(h.driver)",
+        ],
+        0,
+    )
+    killed_callers(h)
+}
