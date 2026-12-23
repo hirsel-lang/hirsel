@@ -411,7 +411,8 @@ N, wrote M` (`backfill T (evolve)` or `(compact)` for a table rewritten as a new
 remedy: REMEDY`. The codes are SE101 (a stored field is not declared), SE102 (a declared
 field is not stored and has no default), SE103 (a stored variant is not declared), SE104
 (a variant moved), SE105 (a type changed), SE106 (the key changed), SE107 (a stored field is an earlier
-name of a field that is also stored), SE201 (a stored collection is not declared), SE202 (a collection changed kind), SE203 (a collection
+name of a field that is also stored), SE108 (only one variant payload has field names),
+SE201 (a stored collection is not declared), SE202 (a collection changed kind), SE203 (a collection
 stated as former or renamed away is also declared), SE204 (the old and the new name of a
 renamed collection are both stored), SE205 (a collection is declared above the
 `store.renamed` line that names it), SE206 (a table is declared above the `store.evolve` or
