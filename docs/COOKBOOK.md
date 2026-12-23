@@ -280,7 +280,7 @@ fn serve(take listener: Listener, c: Clock, tasks: Tasks, errors: Stderr) waits 
 
 pub fn main(n: Net, c: Clock, tasks: Tasks, errors: Stderr) -> Result[(), Exit] waits {
     let (take listener, _) = result.unwrap(host.listen(n, std.net.localhost(8080), 8))
-    serve(Server(listener: take listener, clock: c, tasks, errors))
+    serve(take listener, c, tasks, errors)
     Ok(())
 }
 
