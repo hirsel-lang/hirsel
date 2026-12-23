@@ -2,7 +2,6 @@
 
 Regenerates `core/programs/runner/tests/client-corpus.json` from Runner sessions checked against
 Store. It replays the corpus into the generated TypeScript client or the source-only Swift port.
-It replaces `core/tools/client_corpus.py`, `client_erasure.py` and `frame_timing.py`.
 
 The tool stages `core/programs/runner` and its path dependencies into a workspace under `--work`
 (default `target/client-corpus`). Published dependencies resolve offline from `--package-store`
@@ -62,9 +61,5 @@ printf 'exec_v1.Policy(profiles: [%s])\n' "$profiles" > "$work/swift.hdata"
 "$HIRSEL_BIN" run core/tools/client_corpus --offline --grant Stdout --grant Stderr \
   --grant "Exec=$work/swift.hdata place,corpus,corpus-tap" --dir . -- --root "$PWD" --swift replay
 ```
-
-The Rust consumer (`--rust`, `--frames`, `--frame-seconds`) is retired. It checked the customer
-packages against the root `Cargo.toml`, which the repository no longer has. The command line
-refuses those flags.
 
 The laws run with `hirsel test core/tools/client_corpus --all`.
