@@ -3,6 +3,7 @@
 The [build driver](tests/driver/build.hirsel) compiles the [kernel](hirsel-rt-kernel) and its
 runtime services in one invocation of [rt-build](../compiler/hirsel-runtime-build/README.md).
 Desktop archives also contain [native host members](hirsel-native-host).
+The [pack host](../tools/pack-host) loader builds their `shared_*.hirsel` files too.
 Linux uses libc, pthread and libm. Darwin uses libSystem. Both arm64 targets
 require LSE. The Linux ring and profiler assume 4 KiB pages.
 
