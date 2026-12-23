@@ -1779,6 +1779,25 @@
     ldp x29, x30, [sp], #16
     finish
 
+// poll([{fd: 0, events: POLLIN}], 1, 0).
+.section .text.stdin_ready,"ax"
+    stp x29, x30, [sp, #-32]!
+    mov x9, #0x100000000
+    str x9, [sp, #16]
+    add x0, sp, #16
+    mov x1, #1
+    mov w2, #0
+    bl poll
+    mov w0, w0
+    tbz w0, #31, .Lstdin_polled
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+.Lstdin_polled:
+    ldp x29, x30, [sp], #32
+    finish
+
 .section .text.stdin_terminal,"ax"
     stp x29, x30, [sp, #-16]!
     mov w0, #0

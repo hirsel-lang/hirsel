@@ -33,10 +33,10 @@ terminal can deliver more after Ctrl-D, as in Go's `os.Stdin.Read` and Rust's
 read one stream: each byte the host supplies is delivered by exactly one read. Bytes
 reach one task's successive reads in stream order.
 
-**Checking for input.** On Linux x86-64 and AArch64, `try_read` checks readiness
-with a zero timeout and leaves the inherited descriptor flags unchanged. `Ok(None)`
-means no input is ready. Otherwise it makes one `read` into the spare capacity and
-returns `Ok(Some(n))`. `Some(0)` always means EOF. With no spare capacity it returns
+**Checking for input.** On Linux and macOS, `try_read` checks readiness with a zero
+timeout and leaves the inherited descriptor flags unchanged. `Ok(None)` means no input
+is ready. Otherwise it makes one `read` into the spare capacity and returns
+`Ok(Some(n))`. `Some(0)` always means EOF. With no spare capacity it returns
 `Error(NoSpace)`, whether or not input is ready. A pipe whose
 writer has closed still delivers its buffered bytes before EOF. Use one reader for
 the stream so another reader cannot consume the bytes between the check and the read.
