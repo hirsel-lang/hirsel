@@ -704,6 +704,183 @@ fn join_truth(j: SynJoins, last: u64) -> List[String] {
     out
 }
 
+// Each wait a request's work went through: how much of it fell inside the request, how much
+// earlier than the last of its kind it ended, and how many ended last. `lost` is when a link was.
+fn linked_truth(j: SynJoins, lost: Option[u64]) -> List[String] {
+    let mut out: List[String] = []
+    for q in j.stages {
+        if q.stage != "request" {
+            continue
+        }
+        let id = q.requests[0]
+        let mut uses = 0u64
+        let mut whole = true
+        let mut waits: List[SynStage] = []
+        for s in j.stages {
+            if !std.list.contains(s.requests, id) {
+                continue
+            }
+            if s.stage == "request" {
+                uses += 1
+                continue
+            }
+            whole = whole && option.is_some(s.start) && option.is_some(s.end)
+            let before = option.unwrap_or(s.end, int.U64_MAX) <= option.unwrap(q.start)
+            let after = option.unwrap_or(s.start, 0) >= option.unwrap_or(q.end, int.U64_MAX)
+            let named: List[String] = ["head_queue", "seal_wait", "cut_wait", "release_wait"]
+            if std.list.contains(named, s.stage) && !before && !after {
+                list.push(mut waits, clone(s))
+            }
+        }
+        let status = if option.is_none(q.end) {
+            "open"
+        } else if uses > 1 {
+            "reused_request_id"
+        } else if !whole {
+            "incomplete_dependency"
+        } else if option.unwrap_or(lost, int.U64_MAX) <= option.unwrap(q.end) {
+            "possible_missing_link"
+        } else {
+            "observed"
+        }
+        let key = "request \(id) at \(option.unwrap(q.start)) \(status)"
+        if list.is_empty(waits) {
+            list.push(mut out, "\(key): no wait")
+        }
+        for w in waits {
+            let mut inside: Option[u64] = None
+            if let (Some(a), Some(b), Some(lo), Some(hi)) = (w.start, w.end, q.start, q.end) {
+                if uses == 1 {
+                    inside = Some(std.order.min(b, hi) - std.order.max(a, lo))
+                }
+            }
+            let mut slack: Option[u64] = None
+            let mut latest: Option[u64] = None
+            if status == "observed" {
+                let mut last = 0u64
+                let mut times = 0u64
+                for other in waits {
+                    let end = option.unwrap(other.end)
+                    if other.stage != w.stage || end < last {
+                        continue
+                    }
+                    times = if end == last {
+                        times + 1
+                    } else {
+                        1
+                    }
+                    last = end
+                }
+                slack = Some(last - option.unwrap(w.end))
+                latest = Some(times)
+            }
+            list.push(
+                mut out, "\(key): \(w.stage) \(shown(w.start)) to \(shown(w.end)) inside \(shown(inside)) slack \(shown(slack)) latest \(shown(latest))",
+            )
+        }
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+// What each interval cost, and the part of the requests it was the last to start in.
+fn cost_truth(j: SynJoins, lost: Option[u64]) -> List[String] {
+    let mut owned: List[(u64, u64)] = list.filled(list.len(j.stages), (0u64, 0u64))
+    for q in j.stages {
+        let (Some(from), Some(to)) = (q.start, q.end) else {
+            continue
+        }
+        if q.stage != "request" || option.unwrap_or(lost, int.U64_MAX) <= to {
+            continue
+        }
+        let mut spans: List[(u64, u64)] = [(from, to)]
+        let mut work: List[(u64, u64, u64)] = []
+        for i in 0u64 .. list.len(j.stages) {
+            let s = view j.stages[i]
+            if s.stage == "request" || !std.list.contains(s.requests, q.requests[0]) {
+                continue
+            }
+            if let (Some(start), Some(end)) = (s.start, s.end) {
+                list.push(mut spans, (start, end))
+                list.push(mut work, (start, end, i))
+            }
+        }
+        let mut mine: Map[u64, u64] = map.new()
+        for (a, b) in stretches(spans) {
+            let mut owner: Option[(u64, u64)] = None
+            for (start, end, i) in work {
+                if from <= a && b <= to && start <= a && b <= end && Some((start, i)) > owner {
+                    owner = Some((start, i))
+                }
+            }
+            if let Some((_, i)) = owner {
+                let had = option.unwrap_or(option.copied(map.get(mine, i)), 0)
+                map.insert(mut mine, i, had + b - a)
+            }
+        }
+        for (i, ns) in mine {
+            owned[i] = (owned[i].0 + 1, owned[i].1 + ns)
+        }
+    }
+    let mut out: List[String] = []
+    for i in 0u64 .. list.len(j.stages) {
+        let s = view j.stages[i]
+        if s.stage == "request" {
+            continue
+        }
+        let mut wall: Option[u64] = None
+        let mut size: Option[u64] = None
+        if let (Some(start), Some(end)) = (s.start, s.end) {
+            wall = Some(end - start)
+            size = Some(s.size)
+        }
+        let (requests, ns): (Option[u64], Option[u64]) = if owned[i].0 == 0 {
+            (None, None)
+        } else {
+            (Some(owned[i].0), Some(owned[i].1))
+        }
+        list.push(
+            mut out, "\(s.stage) of \(s.entity) \(shown(s.start)) to \(shown(s.end)): wall \(shown(wall)) bytes \(shown(size)) in \(shown(requests)) requests for \(shown(ns))",
+        )
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn linked_reported(p: hprof_format.Hprof, d: prof_query_joins.StagesDetail) -> List[String] {
+    let mut out: List[String] = []
+    let waits = option.unwrap(clone(d.linked_waits))
+    for w in waits.rows {
+        let root = view p.stage_intervals[w.root - 1]
+        let key = "request \(w.request_id) at \(option.unwrap(root.start_ns)) \(w.status)"
+        let Some(id) = w.interval_id else {
+            list.push(mut out, "\(key): no wait")
+            continue
+        }
+        let s = view p.stage_intervals[id - 1]
+        list.push(
+            mut out, "\(key): \(s.stage) \(shown(s.start_ns)) to \(shown(w.end_ns)) inside \(shown(w.overlap_ns)) slack \(shown(w.slack_ns)) latest \(shown(w.latest_count))",
+        )
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn cost_reported(p: hprof_format.Hprof, d: prof_query_joins.StagesDetail) -> List[String] {
+    let mut out: List[String] = []
+    let mut last: Option[u64] = Some(int.U64_MAX)
+    for c in d.interval_costs.rows {
+        assert(c.wall_ns <= last)
+        last = c.wall_ns
+        let s = view p.stage_intervals[c.interval_id - 1]
+        list.push(
+            mut out, "\(c.stage) of \(c.entity_kind) \(shown(s.start_ns)) to \(shown(s.end_ns)): wall \(shown(c.wall_ns)) bytes \(shown(c.bytes)) in \(shown(c.attributed_requests)) requests for \(shown(c.attributed_ns))",
+        )
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
 // --- What the profile says ---
 
 fn rate_text(x: Option[f64]) -> String {
@@ -1186,6 +1363,93 @@ fn random_requests(mut r: Rng, mut t: Syn, mut j: SynJoins, count: u64) {
     )
 }
 
+// Waits of requests, of the batches they were in and of the group those were in. Some are still
+// open, some began before the capture, and a request's own can end with its batch's.
+fn random_waits(mut r: Rng, mut t: Syn, mut j: SynJoins) {
+    let names = ["seal_wait", "cut_wait", "release_wait"]
+    let mut batches = 0u64
+    for i in 0u64 .. list.len(j.stages) {
+        let at = clone(j.stages[i])
+        let (entity, id) = if at.stage == "request" {
+            (1u64, at.requests[0])
+        } else if at.stage == "head_run" && option.is_some(at.start) {
+            batches += 1
+            (4u64, 999 + batches)
+        } else if at.stage == "log_dsync" {
+            (5u64, 2000u64)
+        } else {
+            continue
+        }
+        let begin = option.unwrap(at.start)
+        for k in 0u64 .. 3 {
+            let w = SynWork(
+                code: 20 + k,
+                stage: clone(names[k]),
+                entity,
+                kind: clone(at.entity),
+                id,
+            )
+            let from = begin + draw(mut r, 12000)
+            let to = from + 10 + draw(mut r, 9000)
+            match draw(mut r, 24) {
+                0 => work(mut r, mut t, mut j, w, (from, None), clone(at.requests)),
+                1 => {
+                    let end = tick(mut t, to)
+                    let worker = mark(mut r, mut t, end, w, 2, 3, 4)
+                    list.push(
+                        mut j.stages,
+                        SynStage(
+                            stage: clone(names[k]),
+                            entity: clone(at.entity),
+                            start: None,
+                            end: Some(end),
+                            width: 3,
+                            size: 4,
+                            requests: clone(at.requests),
+                            worker,
+                        ),
+                    )
+                },
+                n => if n < 12 {
+                    work(mut r, mut t, mut j, w, (from, Some(to)), clone(at.requests))
+                },
+            }
+        }
+        if at.stage != "head_run" {
+            continue
+        }
+        let queue = SynWork(code: 8, stage: "head_queue", entity: 4, kind: "batch", id)
+        let to = Some(begin + 10 + draw(mut r, 9000))
+        work(mut r, mut t, mut j, queue, (begin, to), clone(at.requests))
+        let end = option.unwrap(j.stages[list.len(j.stages) - 1].end)
+        for member in at.requests {
+            if draw(mut r, 2) == 0 {
+                continue
+            }
+            let own = SynWork(code: 8, stage: "head_queue", entity: 1, kind: "request", id: member)
+            let start = tick(mut t, begin + 1)
+            if start >= end {
+                continue
+            }
+            let _ = mark(mut r, mut t, start, own, 1, 40, 7)
+            let worker = mark(mut r, mut t, end, own, 2, 1, 9)
+            list.push(
+                mut j.stages,
+                SynStage(
+                    stage: "head_queue",
+                    entity: "request",
+                    start: Some(start),
+                    end: Some(end),
+                    width: 1,
+                    size: 9,
+                    requests: [member],
+                    worker,
+                ),
+            )
+        }
+    }
+}
+
 // Counted operations, turns waiting in the Unit queue, and Units' running totals of the time
 // spent in each state beside the spans themselves.
 fn random_units(mut r: Rng, mut t: Syn, mut j: SynJoins, count: u64) {
@@ -1290,6 +1554,45 @@ fn waits_stages_and_units_match_generated_traces(tasks: Tasks) waits {
         // A rolling capture ends with its writers' footers, a nanosecond after the trace.
         let rolling = Shape(form: "rolling", segments: 2, grouped: true, padding: 0)
         check_joins(tasks, t, join_truth(j, t.end + 1), rolling)
+    }
+}
+
+@test
+fn linked_waits_and_interval_costs_match_generated_traces(tasks: Tasks) waits {
+    for seed in 1u64 .. 41 {
+        let mut r = Rng(state: 7000 + seed)
+        let mut t = empty_syn(seed, 1 + draw(mut r, 4), ["cpu-clock"])
+        let mut j = empty_joins()
+        random_requests(mut r, mut t, mut j, 1 + seed / 4)
+        random_waits(mut r, mut t, mut j)
+        let reused = seed % 5 == 0
+        if reused {
+            let again = SynWork(code: 1, stage: "request", entity: 1, kind: "request", id: 1)
+            let from = t.end + 10
+            work(mut r, mut t, mut j, again, (from, Some(from + 4000)), [1])
+        }
+        let lost = if seed % 4 == 1 {
+            let first = SYN_START + 20000 + draw(mut r, 60000)
+            let at = tick(mut t, std.order.max(t.end, first + 5))
+            note(mut t, at, 0, at, 28, [1, 2, first, first + 5, 25])
+            Some(first)
+        } else {
+            None
+        }
+        t.end += 500
+        let mut shapes = join_shapes()
+        list.push(mut shapes, Shape(form: "rolling", segments: 2, grouped: true, padding: 0))
+        for shape in shapes {
+            let label = "seed \(seed) \(shape.form)"
+            let p = result.unwrap(captured(tasks, t, shape))
+            let stages = result.unwrap(prof_query_joins.query_stages(p, 1000))
+            let d = option.unwrap(clone(stages.detail))
+            assert_same_lines(label, linked_truth(j, lost), linked_reported(p, d))
+            // Who owns the time of two requests with one ID is not settled.
+            if !reused {
+                assert_same_lines(label, cost_truth(j, lost), cost_reported(p, d))
+            }
+        }
     }
 }
 
