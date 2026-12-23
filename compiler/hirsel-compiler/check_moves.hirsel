@@ -33,6 +33,8 @@ type Flow {
     param_parts: List[bool],
     // In a function returning a view, locals derived from the declared parameter.
     anchored: List[bool],
+    // In such a function, what each part of a bound value reads.
+    parts: Map[u64, List[Traced]],
     source_param: Option[u64],
     static_readers: List[u64],
     // In a generic instance, the arguments of its parameters that are not bound `plain`.
@@ -190,6 +192,7 @@ fn move_flow(base: u64, end: u64, params: source.syntax.Range, codec: bool) -> F
         projected_span: ir.empty_list(),
         param_parts: ir.empty_list(),
         anchored: ir.empty_list(),
+        parts: map.new(),
         source_param: None,
         static_readers: ir.empty_list(),
         formal_args: ir.empty_list(),
@@ -636,8 +639,10 @@ fn walk(
                             ) => !holds_borrow(m, m.functions[int.widen(c.target[at])].unit, t),
                             None => false,
                         }
-                    if !owned_arm && (unpack || parameter || anchored(m, c, w, x)) {
-                        anchor_pattern(m, c, mut w, a.pattern)
+                    if !owned_arm {
+                        if unpack || parameter { anchor_pattern(m, c, mut w, a.pattern) } else {
+                            anchor_parts(m, c, mut w, a.pattern, x, ir.empty_list(), true)
+                        }
                     }
                 }
                 let active = list.len(w.active)
@@ -1506,6 +1511,9 @@ fn statement(m: source.syntax.Module, mut c: Ctx, mut w: Flow, s: u64) -> Result
                     && anchored(m, c, w, v)
                 w.anchored[k] = derived
             }
+            if !list.is_empty(w.anchored) && !c.local_mut[int.widen(local)] {
+                note_parts(m, c, mut w, k, v, c.types[at], !by_view && types.plain(m, c.tys, c.field_ty, c.types[at]))
+            }
             if !w.owning[k]
                 && c.local_mut[int.widen(local)]
                 && owning_type(m, c, c.local_ty[int.widen(local)]) {
@@ -1698,7 +1706,8 @@ fn returned(
     let view_result = list.len(w.anchored) != 0
     mark_returned(m, c, mut w, e)
     let alive = walk(m, mut c, mut w, e, !view_result && !held_value(m, c, c.types[int.widen(e.index)], c.result))?
-    if alive && view_result && !derived(m, c, w, e, w.region_name) {
+    if alive && view_result && !(derived(m, c, w, e, w.region_name, false)
+        && (w.region_name != source.syntax.NO_TOKEN || lends_declared(m, c, w, e, w.result, ir.empty_list()))) {
         if let Some(k) = w.source_param {
             let name = token_text(m, w.names[k])
             return Error(refuse(
@@ -1824,153 +1833,6 @@ fn anchor_pattern(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax
             anchor_pattern(m, c, mut w, m.pat_fields[i].pattern)
         },
         _ => {}
-    }
-}
-
-// Every path producing a view must trace back to the same input. A path that
-// exits or a variant carrying no view contributes no borrow.
-fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
-    derived(m, c, w, e, source.syntax.NO_TOKEN)
-}
-
-fn carried_origin(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
-    let at: u64 = int.widen(e.index)
-    if c.kind[at] == LOCAL {
-        let slot = int.widen(c.target[at]) - w.base
-        return w.source_param == Some(slot) || w.anchored[slot]
-    }
-    anchored(m, c, w, e)
-}
-
-fn derived(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, region_name: u32) -> bool {
-    let at: u64 = int.widen(e.index)
-    let k = c.kind[at]
-    if c.types[at] == types.NEVER {
-        return true
-    }
-    match source.syntax.expr(m, e) {
-        // A scoped parameter is the anchor itself; a scoped local carries its initialiser's anchor.
-        Name(..) => k == VARIANT || k == LOCAL && w.anchored[int.widen(c.target[at]) - w.base]
-            && (!scoped_reader(m, c, c.types[at]) || compact_result(c, c.types[at])
-            || c.tys[int.widen(c.types[at])] == types.RegionParam
-            || int.widen(c.target[at]) - w.base >= int.widen(w.params.len)),
-        Field(base: b, ..) if k == VIEW_FIELD => carried_origin(m, c, w, b),
-        Field(base: b, ..) if k == FIELD && scoped_reader(m, c, c.types[int.widen(b.index)]) => {
-            let base: u64 = int.widen(b.index)
-            if scoped_reader(m, c, c.types[at]) {
-                carried_origin(m, c, w, b)
-            } else if c.kind[base] == LOCAL {
-                let slot = int.widen(c.target[base]) - w.base
-                slot < int.widen(w.params.len) && w.anchored[slot]
-            } else {
-                through_view(m, c, b) && anchored(m, c, w, b)
-            }
-        }
-        Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
-        Moved(mode: md, operand: x, ..) => (md == source.syntax.VIEW
-            || md == source.syntax.TAKE && (c.kind[int.widen(x.index)] == LOCAL || is_view_option(c, c.types[at]) && projected_view(m, c, x)))
-            && anchored(m, c, w, x),
-        Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) => derived(m, c, w, x, region_name),
-        Block(..) | Loop(..) => {
-            let ends = block_ends(m, e)
-            for x in ends { if !derived(m, c, w, x, region_name) { return false } }
-            !list.is_empty(ends)
-        }
-        If(yes: y, no: n, ..) => match n {
-            Some(x) => derived(m, c, w, y, region_name) && derived(m, c, w, x, region_name),
-            None => false,
-        },
-        Match(arms: r, ..) => {
-            for i in low(r) .. high(r) {
-                if !derived(m, c, w, m.arms[i].body, region_name) {
-                    return false
-                }
-            }
-            true
-        }
-        Call(args: r, ..) | Tuple(items: r, ..) => {
-            if k == FUNCTION {
-                let f = m.functions[int.widen(c.target[at])]
-                let Ok(single) = view_parameter(m, f) else { return false }
-                let mut root = single
-                if region_name != source.syntax.NO_TOKEN {
-                    let Ok(take sources) = result_regions(m, f) else { return false }
-                    for source in sources {
-                        if same_name(m, region_name, source.0) { root = Some(source.1) }
-                    }
-                }
-                let Some(i) = root else { return false }
-                // Passing the scoped parameter as the declared source of
-                // a borrow does not return the scoped record itself.
-                if f.source_result {
-                    return carried_origin(m, c, w, arg(m, r, i).value)
-                }
-                let subject = arg(m, r, i).value
-                let source_at: u64 = int.widen(subject.index)
-                // A broad call may return a borrow of the nested reader's
-                // own fields. Only a view of that whole reader suffices.
-                if w.source_param != None
-                    && !through_view(m, c, subject)
-                    && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None {
-                    return false
-                }
-                if c.kind[source_at] == LOCAL {
-                    let slot = int.widen(c.target[source_at]) - w.base
-                    if slot < int.widen(w.params.len) { return w.anchored[slot] }
-                    if w.owning[slot] && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None { return false }
-                }
-                return anchored(m, c, w, arg(m, r, i).value)
-            }
-            // The packed copy backing an inline byte view lives in this frame.
-            if k == INLINE_VIEW { return false }
-            if k == LIST_SLICE
-                || k == STRING_SLICE
-                || k == SAME_WORDS
-                || borrows_first(k)
-                || k == LIBRARY_CALL && w.source_param == None {
-                return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
-            }
-            if k == VARIANT && c.target[at] == 1 && (types.reader_result(m, c.tys, c.types[at]) || owned_error(m, c, w, at)) {
-                return true
-            }
-            if k != VARIANT && !(k == RECORD && scoped_reader(m, c, c.types[at])) {
-                let Tuple(..) = source.syntax.expr(m, e) else {
-                    return false
-                }
-            }
-            for i in low(r) .. high(r) {
-                let x = m.args[i].value
-                let t = c.types[int.widen(x.index)]
-                // Fresh owned fields carry no borrow. The ordinary move
-                // walk has already checked their transfers.
-                if k == RECORD && !borrowed_field(m, c, c.types[at], int.widen(c.arg_field[i])) {
-                    continue
-                }
-                if k == RECORD && region_name != source.syntax.NO_TOKEN {
-                    let fs = m.records[int.widen(c.target[at])].fields
-                    let name = m.fields[low(fs) + int.widen(c.arg_field[i])].ty.anchor
-                    if name == source.syntax.NO_TOKEN { return false }
-                    if !same_name(m, name, region_name) { continue }
-                }
-                if k == VARIANT && sum_view(m, c, at, r, i - low(r)) {
-                    if !anchored(m, c, w, x) { return false }
-                    continue
-                }
-                if k == VARIANT && owned_sum_payload(m, c, c.types[at], t) { continue }
-                if k == VARIANT && returned_tuple(m, w, x) && derived(m, c, w, x, region_name) { continue }
-                // A plain item, or one in an owned slot of a returned tuple, borrows nothing.
-                if k != VARIANT && k != RECORD && (types.plain(m, c.tys, c.field_ty, t) || owned_slot(m, w, e, i - low(r))) {
-                    continue
-                }
-                if (k == RECORD || is_view_option(c, c.types[at]) || is_view_option(c, t)
-                    || owning_type(m, c, t) || scoped_reader(m, c, t) || view_value(m, c, w, x)
-                    || types.callable_parts(c.tys, t) != None) && !anchored(m, c, w, x) {
-                    return false
-                }
-            }
-            true
-        }
-        _ => literal_view(m, e),
     }
 }
 

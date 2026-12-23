@@ -1093,6 +1093,382 @@ fn escaping(
     }
 }
 
+// Every path producing a view must trace back to the same input. A path that
+// exits or a variant carrying no view contributes no borrow.
+fn anchored(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    derived(m, c, w, e, source.syntax.NO_TOKEN, true)
+}
+
+fn carried_origin(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.kind[at] == LOCAL {
+        let slot = int.widen(c.target[at]) - w.base
+        return w.source_param == Some(slot) || w.anchored[slot]
+    }
+    anchored(m, c, w, e)
+}
+
+// `strict` also asks of each plain tuple item that it is a copy or reads the anchor.
+fn derived(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, region_name: u32, strict: bool,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let k = c.kind[at]
+    if c.types[at] == types.NEVER {
+        return true
+    }
+    match source.syntax.expr(m, e) {
+        // A scoped parameter is the anchor itself; a scoped local carries its initialiser's anchor.
+        Name(..) => k == VARIANT || k == LOCAL && w.anchored[int.widen(c.target[at]) - w.base]
+            && (!scoped_reader(m, c, c.types[at]) || compact_result(c, c.types[at])
+            || c.tys[int.widen(c.types[at])] == types.RegionParam
+            || int.widen(c.target[at]) - w.base >= int.widen(w.params.len)),
+        Field(base: b, ..) if k == VIEW_FIELD => carried_origin(m, c, w, b),
+        Field(base: b, ..) if k == FIELD && scoped_reader(m, c, c.types[int.widen(b.index)]) => {
+            let base: u64 = int.widen(b.index)
+            if scoped_reader(m, c, c.types[at]) {
+                carried_origin(m, c, w, b)
+            } else if c.kind[base] == LOCAL {
+                let slot = int.widen(c.target[base]) - w.base
+                slot < int.widen(w.params.len) && w.anchored[slot]
+            } else {
+                through_view(m, c, b) && anchored(m, c, w, b)
+            }
+        }
+        Field(base: b, ..) if tuple_item(c, e, b) => part_of(m, c, w, e, ir.empty_list()) == PART_OUTER,
+        Field(base: b, ..) | Index(base: b, ..) => anchored(m, c, w, b),
+        Moved(mode: md, operand: x, ..) => (md == source.syntax.VIEW
+            || md == source.syntax.TAKE && (c.kind[int.widen(x.index)] == LOCAL || is_view_option(c, c.types[at]) && projected_view(m, c, x)))
+            && anchored(m, c, w, x),
+        Ascribe(value: x, ..) | Try(value: x, ..) | TryMap(value: x, ..) => derived(m, c, w, x, region_name, strict),
+        Block(..) | Loop(..) => {
+            let ends = block_ends(m, e)
+            for x in ends { if !derived(m, c, w, x, region_name, strict) { return false } }
+            !list.is_empty(ends)
+        }
+        If(yes: y, no: n, ..) => match n {
+            Some(x) => derived(m, c, w, y, region_name, strict) && derived(m, c, w, x, region_name, strict),
+            None => false,
+        },
+        Match(arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !derived(m, c, w, m.arms[i].body, region_name, strict) {
+                    return false
+                }
+            }
+            true
+        }
+        Call(args: r, ..) | Tuple(items: r, ..) => {
+            if k == FUNCTION {
+                let f = m.functions[int.widen(c.target[at])]
+                let Ok(single) = view_parameter(m, f) else { return false }
+                let mut root = single
+                if region_name != source.syntax.NO_TOKEN {
+                    let Ok(take sources) = result_regions(m, f) else { return false }
+                    for source in sources {
+                        if same_name(m, region_name, source.0) { root = Some(source.1) }
+                    }
+                }
+                let Some(i) = root else { return false }
+                // Passing the scoped parameter as the declared source of
+                // a borrow does not return the scoped record itself.
+                if f.source_result {
+                    return carried_origin(m, c, w, arg(m, r, i).value)
+                }
+                let subject = arg(m, r, i).value
+                let source_at: u64 = int.widen(subject.index)
+                // A broad call may return a borrow of the nested reader's
+                // own fields. Only a view of that whole reader suffices.
+                if w.source_param != None
+                    && !through_view(m, c, subject)
+                    && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None {
+                    return false
+                }
+                if c.kind[source_at] == LOCAL {
+                    let slot = int.widen(c.target[source_at]) - w.base
+                    if slot < int.widen(w.params.len) { return w.anchored[slot] }
+                    if w.owning[slot] && scoped_record(m, f.unit, m.params[low(f.params) + i].ty) != None { return false }
+                }
+                return anchored(m, c, w, arg(m, r, i).value)
+            }
+            // The packed copy backing an inline byte view lives in this frame.
+            if k == INLINE_VIEW { return false }
+            if k == LIST_SLICE
+                || k == STRING_SLICE
+                || k == SAME_WORDS
+                || borrows_first(k)
+                || k == LIBRARY_CALL && w.source_param == None {
+                return r.len > 0 && anchored(m, c, w, arg(m, r, 0).value)
+            }
+            if k == VARIANT && c.target[at] == 1 && (types.reader_result(m, c.tys, c.types[at]) || owned_error(m, c, w, at)) {
+                return true
+            }
+            if k != VARIANT && !(k == RECORD && scoped_reader(m, c, c.types[at])) {
+                let Tuple(..) = source.syntax.expr(m, e) else {
+                    return false
+                }
+            }
+            for i in low(r) .. high(r) {
+                let x = m.args[i].value
+                let t = c.types[int.widen(x.index)]
+                // Fresh owned fields carry no borrow. The ordinary move
+                // walk has already checked their transfers.
+                if k == RECORD && !borrowed_field(m, c, c.types[at], int.widen(c.arg_field[i])) {
+                    continue
+                }
+                if k == RECORD && region_name != source.syntax.NO_TOKEN {
+                    let fs = m.records[int.widen(c.target[at])].fields
+                    let name = m.fields[low(fs) + int.widen(c.arg_field[i])].ty.anchor
+                    if name == source.syntax.NO_TOKEN { return false }
+                    if !same_name(m, name, region_name) { continue }
+                }
+                if k == VARIANT && sum_view(m, c, at, r, i - low(r)) {
+                    if !anchored(m, c, w, x) { return false }
+                    continue
+                }
+                if k == VARIANT && owned_sum_payload(m, c, c.types[at], t) { continue }
+                if k == VARIANT && returned_tuple(m, w, x) && derived(m, c, w, x, region_name, strict) { continue }
+                if strict && k != VARIANT && k != RECORD && types.plain(m, c.tys, c.field_ty, t)
+                    && part_of(m, c, w, x, ir.empty_list()) == PART_LOCAL {
+                    return false
+                }
+                // A plain item, or one in an owned slot of a returned tuple, borrows nothing.
+                if k != VARIANT && k != RECORD && (types.plain(m, c.tys, c.field_ty, t) || owned_slot(m, w, e, i - low(r))) {
+                    continue
+                }
+                if (k == RECORD || is_view_option(c, c.types[at]) || is_view_option(c, t)
+                    || owning_type(m, c, t) || scoped_reader(m, c, t) || view_value(m, c, w, x)
+                    || types.callable_parts(c.tys, t) != None) && !anchored(m, c, w, x) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => literal_view(m, e),
+    }
+}
+
+// One step into a value: item `item` of a tuple, or of the payload of variant `tag`.
+type Step { tag: u32, item: u64 }
+
+// What the part of a bound value that `path` names reads. The outermost step is last.
+type Traced { path: List[Step], reads: u8 }
+
+// A copy or an owner in this frame, storage that may end with this frame, or the anchor.
+const PART_COPY: u8 = 0
+const PART_LOCAL: u8 = 1
+const PART_OUTER: u8 = 2
+
+fn over(path: List[Step], tag: u32, item: u64) -> List[Step] {
+    let mut out = ir.dup(path)
+    ir.push(mut out, Step(tag: tag, item: item))
+    out
+}
+
+fn under(tag: u32, item: u64, path: List[Step]) -> List[Step] {
+    let mut out: List[Step] = ir.empty_list()
+    ir.push(mut out, Step(tag: tag, item: item))
+    for s in path { ir.push(mut out, s) }
+    out
+}
+
+fn same_path(a: List[Step], b: List[Step]) -> bool {
+    if list.len(a) != list.len(b) { return false }
+    for i in 0u64 .. list.len(a) {
+        if a[i].tag != b[i].tag || a[i].item != b[i].item { return false }
+    }
+    true
+}
+
+fn tuple_type(c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return false }
+    match c.tys[int.widen(t)] { types.TupleOf(..) => true, _ => false }
+}
+
+fn tuple_item(c: Ctx, e: source.syntax.ExprId, base: source.syntax.ExprId) -> bool {
+    c.kind[int.widen(e.index)] == FIELD && tuple_type(c, c.types[int.widen(base.index)])
+}
+
+// What the part of `e` that `path` names reads. A branch that exits or gives another variant reads nothing.
+fn part_of(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, path: List[Step]) -> u8 {
+    let at: u64 = int.widen(e.index)
+    let k = c.kind[at]
+    if c.types[at] == types.NEVER { return PART_OUTER }
+    match source.syntax.expr(m, e) {
+        Name(..) if k == LOCAL => {
+            if let Some(parts) = map.get(w.parts, int.widen(c.target[at]) - w.base) {
+                for p in parts {
+                    if list.is_empty(p.path) && p.reads == PART_COPY || same_path(p.path, path) { return p.reads }
+                }
+            }
+        }
+        Field(base: b, ..) if tuple_item(c, e, b) => return part_of(m, c, w, b, over(path, NONE, int.widen(c.target[at]))),
+        _ => {}
+    }
+    if list.is_empty(path) {
+        if anchored(m, c, w, e) { return PART_OUTER }
+        return if types.plain(m, c.tys, c.field_ty, c.types[at]) && !view_value(m, c, w, e) { PART_COPY } else { PART_LOCAL }
+    }
+    let last = path[list.len(path) - 1]
+    let mut rest = ir.dup(path)
+    ir.truncate(mut rest, list.len(path) - 1)
+    match source.syntax.expr(m, e) {
+        Moved(operand: x, ..) | Ascribe(value: x, ..) => return part_of(m, c, w, x, path),
+        Try(value: x, ..) | TryMap(value: x, ..) => {
+            return part_of(m, c, w, x, over(path, some_tag(c, c.types[int.widen(x.index)]), 0))
+        }
+        Block(..) | Loop(..) => {
+            let mut reads = PART_OUTER
+            let ends = block_ends(m, e)
+            for x in ends { reads = least(reads, part_of(m, c, w, x, path)) }
+            return if list.is_empty(ends) { PART_LOCAL } else { reads }
+        }
+        If(yes: y, no: Some(n), ..) => return least(part_of(m, c, w, y, path), part_of(m, c, w, n, path)),
+        Match(arms: r, ..) => {
+            let mut reads = PART_OUTER
+            for i in low(r) .. high(r) { reads = least(reads, part_of(m, c, w, m.arms[i].body, path)) }
+            return reads
+        }
+        Tuple(items: r, ..) => if last.tag == NONE && last.item < int.widen(r.len) {
+            return part_of(m, c, w, arg(m, r, last.item).value, rest)
+        },
+        Call(args: r, ..) => if k == VARIANT {
+            if c.target[at] != last.tag { return PART_OUTER }
+            for i in low(r) .. high(r) {
+                let item = if c.arg_field[i] == NONE { i - low(r) } else { int.widen(c.arg_field[i]) }
+                if item == last.item { return part_of(m, c, w, m.args[i].value, rest) }
+            }
+        } else if k == FUNCTION {
+            let f = m.functions[int.widen(c.target[at])]
+            if let Some(t) = declared_slot(m, f.result, path) && !slot_lends(m, f.unit, t) { return PART_COPY }
+        },
+        _ => if k == VARIANT { return PART_OUTER },
+    }
+    if anchored(m, c, w, e) { PART_OUTER } else { PART_LOCAL }
+}
+
+fn least(a: u8, b: u8) -> u8 {
+    if a == PART_LOCAL || b == PART_LOCAL { PART_LOCAL } else if a == PART_COPY || b == PART_COPY { PART_COPY } else { PART_OUTER }
+}
+
+fn some_tag(c: Ctx, t: u32) -> u32 {
+    match c.tys[int.widen(t)] { types.ResultOf(..) => 0, _ => 1 }
+}
+
+// The written type of the part `path` names, where tuples, `Option` and `Result` spell it out.
+fn declared_slot(
+    m: source.syntax.Module, whole: Option[source.syntax.TypeId], path: List[Step],
+) -> Option[source.syntax.TypeId] {
+    let mut t = whole?
+    for i in 0u64 .. list.len(path) {
+        let s = path[list.len(path) - 1 - i]
+        t = match source.syntax.type_expr_of(m, t) {
+            TupleType(items: r, ..) if s.tag == NONE && s.item < int.widen(r.len) => m.type_args[low(r) + s.item],
+            Named(name: n, args: r) if s.tag == 1 && r.len == 1 && spelled(m, n, "Option") => m.type_args[low(r)],
+            Named(name: n, args: r) if s.tag < 2 && r.len == 2 && spelled(m, n, "Result") => m.type_args[low(r) + int.widen(s.tag)],
+            _ => return None,
+        }
+    }
+    Some(t)
+}
+
+fn slot_lends(m: source.syntax.Module, unit: u32, t: source.syntax.TypeId) -> bool {
+    mentions_view(m, t) || scoped_result(m, unit, t) || t.anchor != source.syntax.NO_TOKEN
+        || compact_name(m, unit, t) != None || builtin_region(m, unit, t)
+}
+
+// Whether every slot of `t` declared as a view reads the anchor in the returned `e`. Resolved
+// types erase `View`, so only the declaration tells a view of a plain value from a copy.
+fn lends_declared(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, t: Option[source.syntax.TypeId], path: List[Step],
+) -> bool {
+    let Some(t) = t else { return true }
+    if !mentions_view(m, t) { return true }
+    match source.syntax.type_expr_of(m, t) {
+        TupleType(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                if !lends_declared(m, c, w, e, Some(m.type_args[i]), under(NONE, i - low(r), path)) { return false }
+            }
+            true
+        }
+        Named(name: n, args: r) if r.len == 1 && spelled(m, n, "Option") => {
+            lends_declared(m, c, w, e, Some(m.type_args[low(r)]), under(1, 0, path))
+        }
+        Named(name: n, args: r) if r.len == 2 && spelled(m, n, "Result") => {
+            lends_declared(m, c, w, e, Some(m.type_args[low(r)]), under(0, 0, path))
+                && lends_declared(m, c, w, e, Some(m.type_args[low(r) + 1]), under(1, 0, path))
+        }
+        Named(name: n, args: r) if borrowed_view(m, n, r) => part_of(m, c, w, e, path) == PART_OUTER,
+        _ => true,
+    }
+}
+
+// Record what each part of `v`, bound to slot `k`, reads. Tuples are followed inside `Option` and `Result`.
+fn note_parts(m: source.syntax.Module, c: Ctx, mut w: Flow, k: u64, v: source.syntax.ExprId, t: u32, copied: bool) {
+    let mut parts: List[Traced] = ir.empty_list()
+    if copied { ir.push(mut parts, Traced(path: ir.empty_list(), reads: PART_COPY)) } else {
+        let empty: List[Step] = ir.empty_list()
+        parts_under(m, c, w, v, t, empty, empty, mut parts)
+    }
+    map.insert(mut w.parts, k, take parts)
+}
+
+fn parts_under(
+    m: source.syntax.Module, c: Ctx, w: Flow, v: source.syntax.ExprId, t: u32, path: List[Step], outer: List[Step],
+    mut parts: List[Traced],
+) {
+    let mut whole = ir.dup(path)
+    for s in outer { ir.push(mut whole, s) }
+    ir.push(mut parts, Traced(path: ir.dup(path), reads: part_of(m, c, w, v, whole)))
+    if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return }
+    match c.tys[int.widen(t)] {
+        types.TupleOf(..) => {
+            let xs = types.items(c.tys, t)
+            for i in 0u64 .. list.len(xs) { parts_under(m, c, w, v, xs[i], under(NONE, i, path), outer, mut parts) }
+        }
+        types.OptionOf(x) | types.OptionViewOf(payload: x, ..) => parts_under(m, c, w, v, x, under(1, 0, path), outer, mut parts),
+        types.ResultOf(ok: x, err: y) => {
+            parts_under(m, c, w, v, x, under(0, 0, path), outer, mut parts)
+            parts_under(m, c, w, v, y, under(1, 0, path), outer, mut parts)
+        }
+        _ => {}
+    }
+}
+
+// Anchor each name of `p` whose own part of subject `x` reads the anchor. Every alternative must agree.
+fn anchor_parts(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId, x: source.syntax.ExprId, path: List[Step], first: bool,
+) {
+    let at: u64 = int.widen(p.index)
+    let t = c.pat_ty[at]
+    let variant = if c.pat_kind[at] == patterns.P_TAG {
+        match c.tys[int.widen(t)] { types.OptionOf(_) | types.OptionViewOf(..) | types.ResultOf(..) => true, _ => false }
+    } else { false }
+    match source.syntax.pattern_of(m, p) {
+        Bind(..) => if c.pat_kind[at] == patterns.P_BIND {
+            let k = int.widen(c.pat_target[at]) - w.base
+            let outer = part_of(m, c, w, x, path) == PART_OUTER
+            let mut parts: List[Traced] = ir.empty_list()
+            parts_under(m, c, w, x, t, ir.empty_list(), path, mut parts)
+            if let Some(before) = map.get(w.parts, k) && !first {
+                for i in 0u64 .. list.len(before) { parts[i].reads = least(parts[i].reads, before[i].reads) }
+            }
+            w.anchored[k] = outer && (first || w.anchored[k])
+            map.insert(mut w.parts, k, take parts)
+        },
+        TuplePattern(items: r, ..) => for i in low(r) .. high(r) {
+            anchor_parts(m, c, mut w, m.pat_fields[i].pattern, x, under(NONE, i - low(r), path), first)
+        },
+        Ctor(fields: r, ..) if variant => for i in low(r) .. high(r) {
+            anchor_parts(m, c, mut w, m.pat_fields[i].pattern, x, under(c.pat_target[at], int.widen(c.pat_field[i]), path), first)
+        },
+        Alt(items: r) => for i in low(r) .. high(r) {
+            anchor_parts(m, c, mut w, m.pat_fields[i].pattern, x, path, first && i == low(r))
+        },
+        _ => if part_of(m, c, w, x, path) == PART_OUTER { anchor_pattern(m, c, mut w, p) },
+    }
+}
+
 fn escaping_items(
     m: source.syntax.Module, c: Ctx, w: Flow, r: source.syntax.Range,
     floor: u64, arm: Option[source.syntax.PatId],
