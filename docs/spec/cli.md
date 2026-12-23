@@ -792,7 +792,7 @@ exits 2 with `OPTION is unavailable for compute`. A Wasm32 module takes exports 
 every [role](#compute-export-roles) with any codec types. A native library
 takes stateless scalar call exports (immutable `u64` parameters and a `u64`
 result) only, and a package that names a state type is refused there with
-`compute does not support stateful exports`.
+`a native compute library does not support stateful exports`.
 `hirsel sdk ts` builds the same Wasm32 module and writes its
 [TypeScript bindings](sdk.md#freestanding-compute-bindings).
 `sdk swift --product compute` refuses to generate Compute bindings.
