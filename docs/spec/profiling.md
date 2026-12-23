@@ -139,7 +139,9 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,
 `unresolved_samples`, `host_root_samples`, `fiber_root_samples` and
 `kernel_samples`. A capture with CPU sampling adds `cpu_scope_requested` and
-`cpu_scope_achieved`.
+`cpu_scope_achieved`. On Linux it also adds `cpu_period_sampled`,
+`cpu_throttled`, and either `cpu_period_counted` or, with the reason there is no
+count, `cpu_period_uncounted`.
 
 Addresses, timestamps, run times and sample periods are stored as exact
 unsigned 64-bit little-endian integers (`u64`) in nanoseconds or event units.
@@ -191,6 +193,19 @@ a library one thread loads names the later samples of every thread. The
 capture records kernel-reported losses. The observer binds [CPU frequency](../operator-settings.md#host-prof-cpu-hz) and [Linux stack bytes](../operator-settings.md#host-prof-stack-bytes) at capture start. Linux
 refuses a rate above `/proc/sys/kernel/perf_event_max_sample_rate` before it builds
 or starts the program, naming the setting and the ceiling.
+
+Close to that ceiling the kernel throttles the sampler: it stops the event until
+the next timer tick, and the time in between leaves no sample. So the default rate
+is 997 Hz only when the ceiling is at least 4000. Below that it is one below a
+tenth of the ceiling, 99 Hz for a ceiling of 1000.
+
+Beside the sampled primary event, the profiler opens the same event as a plain
+counter, which throttling does not stop. On a machine with two types of core it
+opens one counter for each type. `cpu_period_sampled` is the sum of
+the sampled periods, `cpu_period_counted` is the counter's total, and
+`cpu_throttled` is how often the kernel throttled the sampler. For `cpu-clock`
+without `--kernel`, the count is at most the user time of the exited program,
+because that counter includes kernel time. [Coverage](#coverage) compares the totals.
 
 Full Linux captures choose power-of-two data pages per ring from the stack
 copy size and frequency. Growth above 64 data pages accounts for all CPU
@@ -775,15 +790,26 @@ A period is attributable when its sample is user or kernel and its leaf frame
 has a name. `prof summary` and `prof top` give the `coverage` of each event
 they rank: the `total` and `attributable` samples and periods, the
 `attributable_fraction`, the `required_fraction`, and whether the `ranking`
-is `shown` or `withheld`.
+is `shown`, `withheld`, or `empty` because the event has no sample.
 
 A ranking needs at least half of the event's period to be attributable. Below
 half, the period that has no name outweighs every listed row together, so one
 hidden function could outrank the whole table and no order among the rows can
 be trusted. The rows are then empty, `reason` says why, and the summary warns
 with `low_cpu_coverage`. At half and above, the coverage figure shows how much
-can still be hidden. The folded, pprof and timeline exports keep every sample
-at any coverage.
+can still be hidden.
+
+For the primary event of a Linux capture, `coverage` also has a `sampling` object:
+`sampled_period`, `counted_period`, `uncounted`, `sampled_fraction`,
+`required_fraction` and `throttled`. A ranking needs samples for at least 75% of
+the counted period. Below that it is withheld, because the missing time does not
+fall evenly on every function. `reason` states the share and, if the
+kernel throttled the sampler, says to lower `host.prof.cpu_hz`. Below 90% the
+ranking is shown and the summary warns with `cpu_sampling_shortfall`. Without a
+counted total the ranking is shown, `uncounted` says why there is none, and the
+summary warns with `uncounted_cpu_total`.
+
+The folded, pprof and timeline exports keep every sample at any coverage.
 
 ### Summary and schema
 

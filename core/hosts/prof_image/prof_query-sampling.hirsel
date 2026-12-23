@@ -1,0 +1,131 @@
+// --- What the CPU samples stand for, held against what the kernel counted ---
+//
+// A counter beside the sampled event sees all of the program's work, while a
+// throttled, starved or lost sample leaves a hole. Samples do not say which
+// functions a hole took, so a large one can put the wrong function first.
+
+// The least share of the counted work the samples must stand for before
+// functions are ranked, and before the capture is healthy.
+const SAMPLED_COVERAGE: f64 = 0.75
+
+const SAMPLED_HEALTHY: f64 = 0.9
+
+// The primary event's totals over the whole capture. `counted` is None when
+// `uncounted` says why there is no count.
+pub type CpuTotals {
+    unit: String,
+    sampled: u64,
+    counted: Option[u64],
+    uncounted: String,
+    throttled: u64,
+    lost: u64,
+}
+
+// None for a capture that keeps no totals.
+fn cpu_totals(p: hprof_format.Hprof) -> Result[Option[CpuTotals], String] {
+    let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled")? else {
+        return Ok(None)
+    }
+    Ok(Some(CpuTotals(
+        unit: option.unwrap_or(hprof_format.meta_get(p, "primary_unit"), "events"),
+        sampled: sampled,
+        counted: hprof_format.meta_u64(p, "cpu_period_counted")?,
+        uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted"), ""),
+        throttled: require_counter(p, "cpu_throttled")?,
+        lost: require_counter(p, "samples_lost")?,
+    )))
+}
+
+fn sampled_share(t: CpuTotals) -> Option[f64] {
+    prof_export.ratio(t.sampled, t.counted?, 1.0)
+}
+
+fn sampled_below(c: EventClasses, least: f64) -> bool {
+    if let Some(t) = c.totals {
+        if let Some(share) = sampled_share(t) {
+            return float.lt(share, least)
+        }
+    }
+    false
+}
+
+// Why an event's functions are not ranked, without a final period.
+fn unranked(c: EventClasses) -> Option[String] {
+    if sampled_below(c, SAMPLED_COVERAGE) {
+        if let Some(t) = c.totals {
+            let mut share = ""
+            std.float.push_fixed64(mut share, option.unwrap_or(sampled_share(t), 0.0) * 100.0, 1)
+            let cause = if t.throttled != 0 {
+                ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz"
+            } else if t.lost != 0 {
+                ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz"
+            } else {
+                ""
+            }
+            return Some(
+                "The CPU samples stand for \(share)% of the \(t.unit) counted for this program, and the rest could change the order\(cause)",
+            )
+        }
+    }
+    if c.total.samples == 0 {
+        return Some("No CPU sample was taken")
+    }
+    if c.attributable.period < c.total.period - c.attributable.period {
+        return Some(
+            "Less than half of this event's period can be attributed to named code. quality.cpu_classes shows where the rest went",
+        )
+    }
+    None
+}
+
+fn write_totals(mut b: std.json.Builder, t: CpuTotals) {
+    std.json.begin_object(mut b)
+    std.json.builder_key(mut b, "sampled_period")
+    prof_export.write_count(mut b, t.sampled)
+    std.json.builder_key(mut b, "counted_period")
+    match t.counted {
+        Some(n) => prof_export.write_count(mut b, n),
+        None => std.json.builder_null(mut b),
+    }
+    if option.is_none(t.counted) {
+        std.json.builder_field_str(mut b, "uncounted", t.uncounted)
+    }
+    std.json.builder_key(mut b, "sampled_fraction")
+    prof_export.write_real(mut b, sampled_share(t))
+    std.json.builder_key(mut b, "required_fraction")
+    std.json.builder_f64(mut b, SAMPLED_COVERAGE)
+    std.json.builder_key(mut b, "throttled")
+    prof_export.write_count(mut b, t.throttled)
+    std.json.end_object(mut b)
+}
+
+fn write_coverage(mut b: std.json.Builder, c: EventClasses) {
+    let share = prof_export.ratio(c.attributable.period, c.total.period, 1.0)
+    std.json.begin_object(mut b)
+    write_weight(mut b, "total", c.total)
+    write_weight(mut b, "attributable", c.attributable)
+    std.json.builder_key(mut b, "attributable_fraction")
+    prof_export.write_real(mut b, share)
+    std.json.builder_key(mut b, "required_fraction")
+    std.json.builder_f64(mut b, RANKING_COVERAGE)
+    if let Some(t) = c.totals {
+        std.json.builder_key(mut b, "sampling")
+        write_totals(mut b, t)
+    }
+    let reason = unranked(c)
+    std.json.builder_field_str(
+        mut b,
+        "ranking",
+        if option.is_none(reason) {
+            "shown"
+        } else if c.total.samples == 0 && !sampled_below(c, SAMPLED_COVERAGE) {
+            "empty"
+        } else {
+            "withheld"
+        },
+    )
+    if let Some(text) = reason {
+        std.json.builder_field_str(mut b, "reason", "\(text).")
+    }
+    std.json.end_object(mut b)
+}

@@ -30,6 +30,68 @@ pub fn perf_buffers(
     )
 }
 
+// What one counter saw, scaled up for the time it had to share its hardware.
+fn counted_period(value: u64, enabled: u64, running: u64) -> Option[u64] {
+    if running == 0 || running >= enabled {
+        return Some(value)
+    }
+    let share: f64 = option.unwrap_or(prof_export.ratio(enabled, running, 1.0), 1.0)
+    let whole: f64 = float.from_int(value)
+    let scaled: Result[u64, FloatError] = float.to_int(float.round(whole * share))
+    result.ok(scaled)
+}
+
+// Record the launcher's sampled and counted totals of the primary event. Each
+// type of core has its own counter, which stops while a thread runs on the
+// other type, so only their running times together show a counter that shared
+// its hardware. Returns the lost samples that no record reports.
+fn sampling_totals(
+    mut c: std.cursor.Cursor,
+    mut meta: List[hprof_format.MetaEntry],
+) -> Result[u64, String] {
+    hprof_format.meta_set(mut meta, "cpu_period_sampled", "\(cap_u64(mut c)?)", true)
+    hprof_format.meta_set(mut meta, "cpu_throttled", "\(cap_u64(mut c)?)", true)
+    let unreported = cap_u64(mut c)?
+    let refused = cap_u64(mut c)?
+    let mut seen: Option[u64] = Some(0)
+    let mut enabled = 0u64
+    let mut running = 0u64
+    for _ in 0u64 .. 2 {
+        let value = cap_u64(mut c)?
+        let on = cap_u64(mut c)?
+        let ran = cap_u64(mut c)?
+        enabled = std.order.max(enabled, on)
+        running = int.saturating_add(running, ran)
+        if let Some(sum) = seen {
+            seen = int.checked_add(sum, value)
+        }
+    }
+    let counted = match seen {
+        Some(value) => counted_period(value, enabled, running),
+        None => None,
+    }
+    let uncounted = if refused != 0 {
+        "the kernel refused the counter (errno \(refused))"
+    } else if enabled == 0 {
+        "the program had no final CPU time at this point"
+    } else if running == 0 {
+        "no hardware counter was free"
+    } else if option.is_none(counted) {
+        "the count exceeds u64"
+    } else {
+        ""
+    }
+    if let Some(n) = counted {
+        if string.is_empty(uncounted) {
+            hprof_format.meta_set(mut meta, "cpu_period_counted", "\(n)", true)
+        }
+    }
+    if !string.is_empty(uncounted) {
+        hprof_format.meta_set(mut meta, "cpu_period_uncounted", uncounted, false)
+    }
+    Ok(unreported)
+}
+
 pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Bytes, String] waits {
     let raw = read_dir_bytes(d, "facts")?
     let mut c = std.cursor.new(raw)
@@ -44,6 +106,8 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
     let mut meta = clone(r.meta)
     let mut sampling = clone(r.event)
     let mut fallback = ""
+    let mut hz = r.hz
+    let mut unreported = 0u64
     if !r.no_cpu && !r.replay && r.hz != 0 {
         let layout = perf_buffers(
             cap_u64(mut c)?,
@@ -58,6 +122,8 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             sampling = "cpu-clock"
             fallback = "this machine has no hardware cycles event (errno \(refused))"
         }
+        hz = cap_u64(mut c)?
+        unreported = sampling_totals(mut c, mut meta)?
     }
     if std.cursor.remaining(c) != 0 {
         return Error("trailing capture facts")
@@ -175,6 +241,8 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
             option.unwrap(take flight),
             arm,
             ordinal,
+            hz,
+            unreported,
             take meta,
         )
     }
@@ -215,7 +283,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         pid: pid,
         start_ns: start,
         end_ns: end,
-        freq_hz: r.hz,
+        freq_hz: hz,
         main_dev_major: ((dev >> 8) & 0xfff) | ((dev >> 32) & 0xfffff000),
         main_dev_minor: (dev & 255) | ((dev >> 12) & 0xffffff00),
         main_inode: inode,
@@ -261,6 +329,7 @@ pub fn native_capture(d: Dir, r: supervisor.Request, ordinal: u64) -> Result[Byt
         } else {
             "perf.bin"
         },
+        samples_unreported: unreported,
         aux: read_aux_manifest(d)?,
     )
     let heap = if r.mem_rate == 0 {
@@ -1583,12 +1652,14 @@ fn rolling_exit(
     take flight: FlightData,
     arm: bool,
     ordinal: u64,
+    hz: u64,
+    unreported: u64,
     take meta: List[hprof_format.MetaEntry],
 ) -> Result[Bytes, String] waits {
     let mut records: List[RawPerfRecord] = []
     let mut evicted = 0u64
     let mut through = 0u64
-    if r.hz != 0 {
+    if hz != 0 {
         let raw = read_dir_bytes(d, "perf.bin")?
         let mut c = std.cursor.new(raw)
         evicted = cap_u64(mut c)?
@@ -1638,9 +1709,9 @@ fn rolling_exit(
         pid: pid,
         start_ns: start,
         expected_runtime_bytes: r.recorder - r.cpu_budget,
-        cpu_requested_hz: r.hz,
+        cpu_requested_hz: hz,
         cpu_recorder_bytes: r.cpu_budget,
-        cpu_enabled: r.hz != 0,
+        cpu_enabled: hz != 0,
         cpu_is_linux: true,
         cpu_evicted: evicted,
         cpu_evicted_through_ns: through,
@@ -1660,6 +1731,7 @@ fn rolling_exit(
         cpu_fallback_reason: "",
         flight: take flight,
         perf_records: take records,
+        samples_unreported: unreported,
         aux_images: read_rolling_aux_manifest(d)?,
     )
     if ordinal != 0 {

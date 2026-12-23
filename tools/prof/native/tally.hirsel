@@ -1,0 +1,202 @@
+// What the kernel counted, to hold against what it sampled. A counter without
+// a sampling period is never throttled, so it sees all of the program's work.
+// The totals start 262144 bytes into the group's shared scratch: +0 sampled
+// periods and +8 throttle records from the drains, +16 records lost with no
+// record of the loss, +24 the errno of a refused counter, +32 and +56 the
+// value, enabled and running times of closed counters for each core type,
+// +80 and +88 the first task's counters, +96 its resource usage at exit, +240
+// set when those counters take in the threads it starts. An attached thread
+// keeps its counters at +88 and +96 of its ring. A counter is held as its
+// descriptor plus one.
+@private_kernel
+fn tally(root: u64) -> u64 noalloc {
+    root + 256 + 262144
+}
+
+// The two core types of a hybrid x86 processor. A generic event counts on
+// just the first.
+const core_types: Inline[
+    u64,
+    14,
+] = [
+    0x7375622f7379732f,
+    0x735f746e6576652f,
+    0x65642f656372756f,
+    0x70632f7365636976,
+    0x742f65726f635f75,
+    0x657079,
+    0,
+    0x7375622f7379732f,
+    0x735f746e6576652f,
+    0x65642f656372756f,
+    0x70632f7365636976,
+    0x742f6d6f74615f75,
+    0x657079,
+    0,
+]
+
+@private_kernel
+fn core_type(index: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(32, 8)
+    let fd = open_file(0 - 100, rt.global(core_types) + index * 56)
+    let mut id = 0
+    if rt.sys_errno(fd) == 0 {
+        let n = rt.syscall(0, fd, buf, 32)
+        close_file(fd)
+        let mut i = 0
+        while i < n && n <= 11 && (rt.load8(buf + i) - 48) < 10 {
+            id = id * 10 + rt.load8(buf + i) - 48
+            i = i + 1
+        }
+    }
+    id
+}
+
+// Count the plan's first event for `tid` in the two words at `out`. A launch
+// counts from exec.
+@private_kernel
+fn tally_open(root: u64, tid: u64, launch: u64, out: u64) noalloc {
+    let plan = rt.load64(root + 128)
+    rt.zero(out, 16)
+    let kind = rt.load64(plan + 40)
+    if kind < 2 {
+        let attr = rt.stack_alloc(96, 8)
+        let mut core = 0
+        let mut atom = 0
+        if kind == 0 {
+            core = core_type(0)
+            atom = core_type(1)
+        }
+        let mut i = 0
+        while i < 2 {
+            rt.zero(attr, 96)
+            rt.store32(attr, kind)
+            rt.store32(attr + 4, 96)
+            rt.store64(
+                attr + 8,
+                (rt.load64(plan + 48) & 15)
+                    | if core != 0 && atom != 0 {
+                        if i == 0 {
+                            core << 32
+                        } else {
+                            atom << 32
+                        }
+                    } else {
+                        0
+                    },
+            )
+            rt.store64(attr + 32, 3)
+            // exclude_hv, exclude_kernel, then inherit_thread, enable_on_exec, inherit and disabled
+            rt.store64(
+                attr + 40,
+                64
+                    | if (rt.load64(plan + 56) & 1) == 0 {
+                        32
+                    } else {
+                        0
+                    }
+                    | if launch != 0 {
+                        0x800001003
+                    } else {
+                        0
+                    },
+            )
+            let fd = rt.syscall(298, attr, tid, 0 - 1, 0 - 1, 8)
+            if rt.sys_errno(fd) == 0 {
+                rt.store64(out + i * 8, fd + 1)
+            } else if fd != 0 - 3 {
+                rt.store64(tally(root) + 24, 0 - fd)
+            }
+            i = if core != 0 && atom != 0 {
+                i + 1
+            } else {
+                2
+            }
+        }
+    }
+}
+
+// Add the counters at `held` to the three words of each core type at `to`.
+@private_kernel
+fn tally_read(root: u64, held: u64, to: u64) noalloc {
+    let buf = rt.stack_alloc(24, 8)
+    let mut i = 0
+    while i < 2 {
+        let fd = rt.load64(held + i * 8)
+        if fd != 0 {
+            if rt.syscall(0, fd - 1, buf, 24) == 24 {
+                let at = to + i * 24
+                rt.store64(at, rt.load64(at) + rt.load64(buf))
+                rt.store64(at + 8, rt.load64(at + 8) + rt.load64(buf + 8))
+                rt.store64(at + 16, rt.load64(at + 16) + rt.load64(buf + 16))
+            } else {
+                rt.store64(tally(root) + 24, 5)
+            }
+        }
+        i = i + 1
+    }
+}
+
+@private_kernel
+fn tally_close(held: u64) noalloc {
+    let mut i = 0
+    while i < 2 {
+        if rt.load64(held + i * 8) != 0 {
+            close_file(rt.load64(held + i * 8) - 1)
+            rt.store64(held + i * 8, 0)
+        }
+        i = i + 1
+    }
+}
+
+// The kernel reports a loss in the record after it, so a ring's last losses
+// have none.
+@private_kernel
+fn unreported(ring: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(16, 8)
+    let known = rt.load64(ring + 40)
+    if rt.syscall(0, rt.load64(ring + 16), buf, 16) == 16 && rt.load64(buf + 8) > known {
+        rt.load64(buf + 8) - known
+    } else {
+        0
+    }
+}
+
+// Stop the counters at `held` and keep their counts.
+@private_kernel
+fn tally_fold(root: u64, held: u64) noalloc {
+    tally_read(root, held, tally(root) + 32)
+    tally_close(held)
+}
+
+// Eleven words for the reader: the sampling rate, the sampled periods, the
+// throttle records, the unreported losses, the errno of a refused counter and
+// both core types' counts. The kernel's clock counts kernel time even when told
+// not to, so the exited program's user time caps it. A running program has none.
+@private_kernel
+fn tally_facts(root: u64, out: u64) noalloc {
+    let t = tally(root)
+    let plan = rt.load64(root + 128)
+    let slots = rt.load64(root + 96)
+    rt.store64(out, rt.load64(plan + 24))
+    rt.copy(out + 8, t, 24)
+    rt.copy(out + 40, t + 32, 48)
+    let mut lost = rt.load64(t + 16) + unreported(root)
+    tally_read(root, t + 80, out + 40)
+    let mut i = 0
+    while i < rt.load64(root + 104) {
+        lost = lost + unreported(slots + i * 160)
+        i = i + 1
+    }
+    rt.store64(out + 24, lost)
+    rt.store64(out + 32, rt.load64(t + 24))
+    if rt.load64(plan + 40) == 1 && (rt.load64(plan + 56) & 1) == 0 {
+        let user = rt.load64(t + 96) * 1000000000 + rt.load64(t + 104) * 1000
+        // ru_maxrss is zero until the program is reaped
+        if rt.load64(t + 128) == 0 {
+            rt.zero(out + 40, 24)
+        } else if user < rt.load64(out + 40) {
+            rt.store64(out + 40, user)
+        }
+    }
+}
