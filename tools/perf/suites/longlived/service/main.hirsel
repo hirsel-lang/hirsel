@@ -58,6 +58,8 @@ fn keys() -> List[Bytes] {
     [take write, take read]
 }
 
+type Kind: key + send = Wire | Anonymous | Ranges
+
 type Driver: send {
     head: Sender[runner.HeadInput],
     post: runner.PublisherPost,
@@ -66,10 +68,14 @@ type Driver: send {
     net: Net,
     random: Random,
     counts: List[u64],
-    anonymous: bool
+    kind: Kind
 }
 
-fn open(d: Driver) -> (runner.wire_client.Conn, Task[Result[(), std.wsock.Error]]) waits {
+fn open(
+    d: Driver,
+    calls: StaticFn[fn(mut Calls) -> Result[(), runner.RegisterError]],
+    names: List[Bytes],
+) -> (runner.wire_client.Conn, Task[Result[(), std.wsock.Error]]) waits {
     let unbound: Option[runner.BindGrant[()]] = None
     result
         .unwrap(runner.wire_client.pair(
@@ -81,8 +87,8 @@ fn open(d: Driver) -> (runner.wire_client.Conn, Task[Result[(), std.wsock.Error]
         take unbound,
         d.head,
         d.post,
-        place,
-        keys(),
+        calls,
+        names,
         None,
         1,
         2097152,
@@ -177,7 +183,7 @@ fn half(c: runner.wire_client.Conn, id: u64, deadline: u32) waits {
 }
 
 fn cycle(d: Driver) -> u64 waits {
-    let (a, first) = open(d)
+    let (a, first) = open(d, code.describe(place), keys())
     result
         .unwrap(runner.wire_client.try_send_local(
         a,
@@ -202,7 +208,7 @@ fn cycle(d: Driver) -> u64 waits {
     let _ = std.task.cancel_join(take writer)
     let _ = std.task.cancel_join(take reader)
     let _ = result.unwrap(task.join(take first))
-    let (b, second) = open(d)
+    let (b, second) = open(d, code.describe(place), keys())
     let removed = write(b, 1, 0, 2048)
     subscribe(b, 0)
     runner.wire_client.send_frame(b, Unsubscribe(1))
@@ -221,16 +227,29 @@ fn quiet(d: Driver, at: u64) waits {
 fn drive(take d: Driver) -> u64 waits {
     let mut completed = 0u64
     let mut checksum = 0u64
+    // The range reads share one session, so only their own memory can add up.
+    let held = if d.kind == Ranges {
+        Some(open(d, code.describe(ranged), ranged_keys()))
+    } else {
+        None
+    }
     for at in d.counts {
         while completed < at {
-            checksum += if d.anonymous {
-                concurrent(d)
-            } else {
-                cycle(d)
+            checksum += match view held {
+                Some((c, _)) => ranges(c, completed + 1),
+                None => if d.kind == Anonymous {
+                    concurrent(d)
+                } else {
+                    cycle(d)
+                },
             }
             completed += 1
         }
         quiet(d, completed)
+    }
+    if let Some((take c, take serving)) = take held {
+        assert(runner.wire_client.close(take c))
+        result.unwrap(result.unwrap(task.join(take serving)))
     }
     checksum
 }
@@ -244,8 +263,14 @@ pub fn main(
     trace_sink: Telemetry,
     out: Stdout,
 ) -> Result[(), Exit] waits {
-    let anonymous = args.get(argv, 0) == Some("anonymous")
-    if (!anonymous && args.get(argv, 0) != Some("wire")) || args.len(argv) < 2 {
+    let kind: Kind = match args.get(argv, 0) {
+        Some("wire") => Wire,
+        Some("anonymous") => Anonymous,
+        Some("ranges") => Ranges,
+        _ => return Error(Exit(status: 2)),
+    }
+    let anonymous = kind == Anonymous
+    if args.len(argv) < 2 {
         return Error(Exit(status: 2))
     }
     let mut counts: List[u64] = list.new()
@@ -278,7 +303,7 @@ pub fn main(
         clock,
         tasks,
         counts: take counts,
-        anonymous,
+        kind,
         net,
         random,
     )
@@ -288,10 +313,10 @@ pub fn main(
         33554432u64
     }
     let driving = task.spawn(tasks, bytes budget, take d, drive)
-    let register: StaticFn[fn(mut Calls) -> Result[(), runner.RegisterError]] = if anonymous {
-        code.describe(recovered)
-    } else {
-        code.describe(place)
+    let register: StaticFn[fn(mut Calls) -> Result[(), runner.RegisterError]] = match kind {
+        Wire => code.describe(place),
+        Anonymous => code.describe(recovered),
+        Ranges => code.describe(ranged),
     }
     runner.place_head(
         take db,
@@ -310,17 +335,13 @@ pub fn main(
         Ok(value) => value,
         Error(Failed(cs)) | Error(Cancelled(cs)) => fail(std.task.causes_text(cs)),
     }
-    assert(
-        checksum
-            == last
-                * (
-                    if anonymous {
-                        10u64
-                    } else {
-                        6144u64
-                    }
-                ),
-    )
+    let each = match kind {
+        Wire => 6144u64,
+        Anonymous => 10u64,
+        // 1 to 256, then 101 to 200.
+        Ranges => 47946u64,
+    }
+    assert(checksum == last * each)
     stdout.write_line(out, "DONE \(last) \(checksum)") ?=> |_| Exit(status: 6)
     Ok(())
 }
