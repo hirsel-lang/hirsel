@@ -725,8 +725,8 @@ For example:
 user_v1.Config(
     routes: [],
     git_auth: [
-        GitAuth(repository: "https://git.example/owner/lib.git", credential: BearerFile("/home/ada/.config/hirsel/git-bearer")),
-        GitAuth(repository: "https://git.example/owner/other.git", credential: BasicTokenFile(user: "ci", file: "/home/ada/.config/hirsel/git-password")),
+        GitAuth(repository: "https://git.example/owner/lib.git", credential: BearerFile("/home/alice/.config/hirsel/git-bearer")),
+        GitAuth(repository: "https://git.example/owner/other.git", credential: BasicTokenFile(user: "ci", file: "/home/alice/.config/hirsel/git-password")),
     ],
 )
 ```
