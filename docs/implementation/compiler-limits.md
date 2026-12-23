@@ -47,3 +47,5 @@ of 256, on top of the nesting levels. The shortest chain that overflows the comp
 stack has about 2,125 links, in `build`. When changing `MAX_LINKS` or a stage's frames, check
 that a chain at the limit, inside expressions at the nesting limit, still passes `check`,
 `build` and the guest worker.
+
+A chain of binary operators has no limit: the stages walk a long one in a loop.

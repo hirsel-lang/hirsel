@@ -36,40 +36,116 @@ pub fn token_of(m: source.syntax.Module, e: source.syntax.ExprId) -> u32 {
     }
 }
 
-// Whether `e` is a number whose type comes from its context: an unsuffixed literal, or
-// unary minus, complement and arithmetic over such numbers only (LANG-21).
-pub fn untyped(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+// How a number gets its type: its own, or its context's because it holds only unsuffixed
+// literals, or those and conversions.
+const OWN_TYPE: u8 = 0
+
+const UNTYPED: u8 = 1
+
+const CONVERTED: u8 = 2
+
+// The form of an operation on numbers of the forms `a` and `b`.
+fn joined_form(a: u8, b: u8) -> u8 {
+    if a == OWN_TYPE || b == OWN_TYPE {
+        OWN_TYPE
+    } else {
+        if a > b {
+            a
+        } else {
+            b
+        }
+    }
+}
+
+fn number_form(m: source.syntax.Module, e: source.syntax.ExprId) -> u8 {
+    let tag = source.syntax.form(m, e)
+    if tag == source.syntax.NAME_TAG || tag > source.syntax.CALL_TAG {
+        return OWN_TYPE
+    }
     match source.syntax.expr(m, e) {
         Literal(token: t) => {
             let k = source.syntax.token(m, t)
-            k.kind == source.lex.INTEGER && source.number.suffix_type(m.source, k.span) == 0
-                || k.kind == source.lex.FLOAT && !float_suffixed(m, t)
+            if k.kind == source.lex.INTEGER && source.number.suffix_type(m.source, k.span) == 0
+                || k.kind == source.lex.FLOAT && !float_suffixed(m, t) {
+                UNTYPED
+            } else {
+                OWN_TYPE
+            }
         }
-        Unary(
-            op: op,
-            operand: x,
-            ..,
-        ) => (op == source.syntax.NEG || op == source.syntax.INVERT) && untyped(m, x),
-        Binary(op: op, left: l, right: r, ..) => {
-            op <= source.syntax.BIT_OR && untyped(m, l) && untyped(m, r)
+        Unary(op: op, operand: v, ..) if op == source.syntax.NEG || op == source.syntax.INVERT => {
+            let operand = number_form(m, v)
+            if op == source.syntax.INVERT && operand != UNTYPED {
+                OWN_TYPE
+            } else {
+                operand
+            }
         }
-        _ => false,
+        Binary(op: op, left: l, right: r, ..) if op <= source.syntax.BIT_OR => {
+            let mut form = number_form(m, r)
+            let mut x = l
+            while form != OWN_TYPE && source.syntax.is_binary(m, x) {
+                let Binary(op: o, left: a, right: b, ..) = source.syntax.expr(m, x) else {
+                    break
+                }
+                if o > source.syntax.BIT_OR {
+                    return OWN_TYPE
+                }
+                form = joined_form(form, number_form(m, b))
+                x = a
+            }
+            if form == OWN_TYPE {
+                OWN_TYPE
+            } else {
+                joined_form(form, number_form(m, x))
+            }
+        }
+        Call(callee: f, ..) => if converts(m, f) {
+            CONVERTED
+        } else {
+            OWN_TYPE
+        },
+        _ => OWN_TYPE,
     }
+}
+
+// Whether `f` names a number conversion whose result type comes from its context.
+fn converts(m: source.syntax.Module, f: source.syntax.ExprId) -> bool {
+    let Field(base: b, name: n) = source.syntax.expr(m, f) else {
+        return false
+    }
+    let Name(token: q) = source.syntax.expr(m, b) else {
+        return false
+    }
+    spelled(m, q, "int")
+        && (spelled(m, n, "widen") || spelled(m, n, "narrow") || spelled(m, n, "truncate"))
+        || spelled(m, q, "float") && spelled(m, n, "from_int")
+}
+
+// Whether `e` is a number whose type comes from its context: an unsuffixed literal, or
+// unary minus, complement and arithmetic over such numbers only (LANG-21).
+pub fn untyped(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    source.syntax.form(m, e) != source.syntax.CALL_TAG && number_form(m, e) == UNTYPED
 }
 
 // Whether `e` has its own type in any context: a name, a field, an element, a byte or
 // suffixed literal, or an operator with an operand that has one (a shift's left operand).
 fn self_typed(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
-    match source.syntax.expr(m, e) {
+    let mut x = e
+    while source.syntax.is_binary(m, x) {
+        let Binary(op: op, left: l, right: r, ..) = source.syntax.expr(m, x) else {
+            break
+        }
+        if op != source.syntax.SHL && op != source.syntax.SHR && self_typed(m, r) {
+            return true
+        }
+        x = l
+    }
+    match source.syntax.expr(m, x) {
         Name(..) | Field(..) | Index(..) | SizeOf(..) => true,
         Literal(token: t) => {
             let k = source.syntax.token(m, t)
             k.kind == source.lex.BYTE
                 || k.kind == source.lex.INTEGER && source.number.suffix_type(m.source, k.span) != 0
-        }
-        Binary(op: op, left: l, right: r, ..) => {
-            self_typed(m, l)
-                || op != source.syntax.SHL && op != source.syntax.SHR && self_typed(m, r)
         }
         _ => false,
     }
@@ -79,27 +155,7 @@ fn self_typed(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
 // or arithmetic over such conversions and unsuffixed numbers, so that a sibling operand with
 // a type of its own gives it one.
 pub fn contextual(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
-    match source.syntax.expr(m, e) {
-        Call(callee: f, ..) => {
-            let Field(base: b, name: n) = source.syntax.expr(m, f) else {
-                return false
-            }
-            let Name(token: q) = source.syntax.expr(m, b) else {
-                return false
-            }
-            spelled(m, q, "int")
-                && (spelled(m, n, "widen") || spelled(m, n, "narrow") || spelled(m, n, "truncate"))
-                || spelled(m, q, "float") && spelled(m, n, "from_int")
-        }
-        Unary(op: op, operand: x, ..) => op == source.syntax.NEG && contextual(m, x),
-        Binary(op: op, left: l, right: r, ..) => {
-            op <= source.syntax.BIT_OR
-                && (contextual(m, l) || untyped(m, l))
-                && (contextual(m, r) || untyped(m, r))
-                && (contextual(m, l) || contextual(m, r))
-        }
-        _ => false,
-    }
+    number_form(m, e) == CONVERTED
 }
 
 // Whether a branch or arm value takes its type only from its join (LANG-12): `None`, an `Ok`
