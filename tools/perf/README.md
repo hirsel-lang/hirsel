@@ -127,8 +127,9 @@ Each row has one verdict:
 | noisy | the change lies within what the parent does by itself; run the window again |
 | no verdict | a value is missing or refused, and the row says why |
 
-The report opens with `CLEAN` only when every row is better or same. A worse compile row names the
-phase and a worse size the packages that grew most.
+The report opens with `CLEAN` only when every row is better or same. A compile that takes
+more time or instructions names the phase that slowed most, a worse size the packages that grew most, and
+memory that rose the interval and the cache that hold more.
 
 Every run of the command first runs its controls, five builds of one small program by the parent's
 compiler. An identical one must come out as the same, and a slower, a larger and a hungrier one
