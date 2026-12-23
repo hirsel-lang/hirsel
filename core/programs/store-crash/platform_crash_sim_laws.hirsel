@@ -2,7 +2,7 @@
 
 const PLAT_MARKER_PREFIX: String = "plat-law-marker-"
 
-type PlatProxyMode: key = PlatPoisonSegment | PlatCut(Option[u64])
+type PlatProxyMode: key = PlatPoisonSegment | PlatCut(Option[u64]) | PlatTear(u64)
 
 type PlatProxyFile {
     file: HostFile,
@@ -14,7 +14,16 @@ type PlatProxyResult: send {
     events: u64,
     failed_syncs: u64,
     done: bool,
+    attempt: String,
+    armed_at: u64,
     crashed: bool
+}
+
+type PlatRun: send {
+    events: u64,
+    armed_at: u64,
+    done: bool,
+    landed: bool
 }
 
 fn plat_is_segment(name: String) -> bool {
@@ -65,14 +74,48 @@ fn plat_closed_reply(op: DirOp) -> DirReply {
     }
 }
 
+fn plat_target(mode: PlatProxyMode) -> Option[u64] {
+    match mode {
+        PlatCut(target) => target,
+        PlatTear(k) => Some(k),
+        PlatPoisonSegment => None,
+    }
+}
+
+// The write the power cut lands on keeps only its first half.
+fn plat_tear(mut files: Map[u64, PlatProxyFile], req: Call[DirOp], op: DirOp) waits {
+    let (id, len, slot) = match op {
+        Write(file: id, len: len) => (id, len, 1u64),
+        WriteAt(file: id, len: len, ..) => (id, len, 2u64),
+        _ => return,
+    }
+    let mut data: Bytes = list.with_capacity_aligned(order.max(len, 1u64), 4096u64)
+    provide.payload(req, slot, mut data)
+    let half = list.slice(data, 0u64, len / 2u64)
+    let mut entry = option.unwrap(map.remove(mut files, id))
+    match op {
+        WriteAt(at: at, ..) => {
+            let _ = host.write_at(mut entry.file, at, half)
+        },
+        _ => {
+            let _ = host.write(mut entry.file, half)
+        },
+    }
+    map.insert(mut files, id, take entry)
+}
+
 fn plat_proxy_serve(
     base: Dir,
     take port: core.Served[DirOp],
     take mode: PlatProxyMode,
 ) -> PlatProxyResult waits {
     let mut server = take port
+    let counts = mode != PlatPoisonSegment
+    let target = plat_target(mode)
     let mut armed = false
     let mut done = false
+    let mut attempt = ""
+    let mut armed_at = 0u64
     let mut crashed = false
     let mut events = 0u64
     let mut failed_syncs = 0u64
@@ -94,8 +137,14 @@ fn plat_proxy_serve(
             if let Some(msg) = string.strip_prefix(name, PLAT_MARKER_PREFIX) {
                 if msg == "ARM" && !crashed {
                     armed = true
-                } else if msg == "DONE" {
+                    armed_at = events
+                } else if let Some(names) = string.strip_prefix(msg, "DONE") {
                     done = true
+                    attempt = string.from(names)
+                    if counts && !crashed {
+                        crashed = target == Some(events)
+                        events += 1u64
+                    }
                 }
                 let _ = provide.reply(mut server, take req, provide.dir_reply(Failed(NotFound)))
                 continue
@@ -105,19 +154,20 @@ fn plat_proxy_serve(
             let _ = provide.reply(mut server, take req, provide.dir_reply(plat_closed_reply(op)))
             continue
         }
-        if let PlatCut(target) = mode {
-            if plat_is_mutating(op) {
-                let n = events
-                events += 1u64
-                if target == Some(n) {
-                    crashed = true
-                    let _ = provide.reply(
-                        mut server,
-                        take req,
-                        provide.dir_reply(plat_closed_reply(op)),
-                    )
-                    continue
+        if counts && plat_is_mutating(op) {
+            let n = events
+            events += 1u64
+            if target == Some(n) {
+                crashed = true
+                if let PlatTear(_) = mode {
+                    plat_tear(mut files, req, op)
                 }
+                let _ = provide.reply(
+                    mut server,
+                    take req,
+                    provide.dir_reply(plat_closed_reply(op)),
+                )
+                continue
             }
         }
         let reply: DirReply = match op {
@@ -358,7 +408,7 @@ fn plat_proxy_serve(
         }
         let _ = provide.reply(mut server, take req, provide.dir_reply(reply))
     }
-    PlatProxyResult(events, failed_syncs, done, crashed)
+    PlatProxyResult(events, failed_syncs, done, attempt, armed_at, crashed)
 }
 
 fn plat_power_cut_plan() -> std.sim.world.Plan {
@@ -385,20 +435,22 @@ type PlatWriteJob: send {
     r: Random,
     tasks: Tasks,
     out: Stdout,
+    turn: CrashTurn,
     poisoned: bool,
     cut_run: bool
 }
 
 fn plat_run_write(take job: PlatWriteJob) waits {
-    let PlatWriteJob(d, c, r, tasks, out, poisoned, cut_run) = take job
-    crash_write_mode(d, c, r, tasks, out, poisoned, cut_run)
+    let PlatWriteJob(d, c, r, tasks, out, turn, poisoned, cut_run) = take job
+    crash_write_mode(d, c, r, tasks, out, turn, poisoned, cut_run)
 }
 
 fn plat_run_one(
     tasks: Tasks,
     take initial: std.sim.fs.Fs,
+    turn: CrashTurn,
     take mode: PlatProxyMode,
-) -> Result[u64, String] waits {
+) -> Result[PlatRun, String] waits {
     let poisoned = mode == PlatPoisonSegment
     let (c, hand) = provide.clock(0, 1000)
     let r = provide.random(2u64)
@@ -407,14 +459,11 @@ fn plat_run_one(
     let proxy = task.spawn(tasks, bytes 16777216u64, backing, take port, mode, plat_proxy_serve)
     let (out, sport) = provide.stdout(bytes 256, None)
     let markers = task.spawn(tasks, bytes 16384, proxy_d, take sport, plat_markers)
-    let cut_run = match mode {
-        PlatCut(Some(_)) => true,
-        _ => false,
-    }
+    let cut_run = option.is_some(plat_target(mode))
     let writer = task.spawn(
         tasks,
         bytes 33554432u64,
-        PlatWriteJob(d: proxy_d, c, r, tasks, out, poisoned, cut_run),
+        PlatWriteJob(d: proxy_d, c, r, tasks, out, turn, poisoned, cut_run),
         plat_run_write,
     )
     let writer_outcome = task.join(take writer)
@@ -461,7 +510,7 @@ fn plat_run_one(
                 return Error("platform poison-segment: write did not emit DONE")
             }
         },
-        PlatCut(Some(k)) => if !res.crashed {
+        PlatCut(Some(k)) | PlatTear(k) => if !res.crashed {
             drop(take hand)
             return Error("platform-turn: cut \(k) did not trigger (events=\(res.events))")
         },
@@ -480,11 +529,38 @@ fn plat_run_one(
     let has_a = has(h, "a")
     let has_b = has(h, "b")
     result.unwrap(store.close(platform.close(take h)))
+    let deploy = plat_deploy_row(read_d, c)
     drop(take read_d)
     let _ = result.unwrap(task.join(take read_disk))
     drop(take hand)
     if !has_a {
         return Error("platform crash: init turn group a was lost")
+    }
+    if turn == PrepareDeploy {
+        if res.done {
+            let Some(row) = view deploy else {
+                return Error("platform-deploy: a launch went out and its deploy row was lost")
+            }
+            let Preparing(a) = row.outcome else {
+                return Error("platform-deploy: the deploy row left Preparing")
+            }
+            if res.attempt != " \(a.hi) \(a.lo)" {
+                return Error(
+                    "platform-deploy: a launch went out for an attempt the row does not name",
+                )
+            }
+        }
+        if let Some(row) = view deploy {
+            if row.assembly != digest(9u8) || row.image != digest(10u8) {
+                return Error("platform-deploy: the row does not name the attempt's assembly")
+            }
+        }
+        return Ok(PlatRun(
+            events: res.events,
+            armed_at: res.armed_at,
+            done: res.done,
+            landed: option.is_some(deploy),
+        ))
     }
     if poisoned && has_b {
         return Error("platform poison-segment: failed turn left group b")
@@ -492,40 +568,85 @@ fn plat_run_one(
     if !poisoned && res.done && !has_b {
         return Error("platform-turn: answered turn lost group b after power cut")
     }
-    Ok(res.events)
+    Ok(PlatRun(events: res.events, armed_at: res.armed_at, done: res.done, landed: has_b))
+}
+
+fn plat_deploy_row(d: Dir, c: Clock) -> Option[platform.DeployRow] waits {
+    let reader = result.unwrap(store.open_read_only(d, c, crash_options()))
+    let table: store.Table[
+        String,
+        platform.DeployRow,
+    ] = result
+        .unwrap(store.read_only_table(
+        reader,
+        "platform.deploys",
+        std.codec.key_string(),
+        std.codec.of(),
+    ))
+    result.unwrap(store.read_only_get(reader, table, "a"))
+}
+
+fn plat_cut(
+    tasks: Tasks,
+    initial: std.sim.fs.Fs,
+    turn: CrashTurn,
+    mode: PlatProxyMode,
+) -> Result[PlatRun, String] waits {
+    let step = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        tasks,
+        clone(initial),
+        turn,
+        clone(mode),
+        plat_run_one,
+    )
+    let named = match mode {
+        PlatCut(Some(k)) => "cut \(k)",
+        PlatTear(k) => "tear \(k)",
+        _ => "uncut",
+    }
+    match task.join(take step) {
+        Ok(Ok(take run)) => Ok(take run),
+        Ok(Error(e)) => Error("\(named): \(e)"),
+        Error(Failed(causes)) => Error("\(named) panicked: \(std.task.causes_text(causes))"),
+        Error(Cancelled(_)) => Error("\(named) cancelled"),
+    }
 }
 
 @test
 fn platform_test_turn_cuts(tasks: Tasks) -> Result[(), String] waits {
     let initial = plat_init(tasks)
-    let uncut = task.spawn(
-        tasks,
-        bytes 134217728u64,
-        tasks,
-        clone(initial),
-        PlatCut(None),
-        plat_run_one,
-    )
-    let total = result.unwrap(task.join(take uncut))?
-    for k in 0u64 .. total {
-        let step = task.spawn(
-            tasks,
-            bytes 134217728u64,
-            tasks,
-            clone(initial),
-            PlatCut(Some(k)),
-            plat_run_one,
-        )
-        match task.join(take step) {
-            Ok(Ok(_)) => (),
-            Ok(Error(e)) => return Error("platform-turn cut \(k)/\(total): \(e)"),
-            Error(
-                Failed(causes),
-            ) => return Error(
-                "platform-turn cut \(k)/\(total) panicked: \(std.task.causes_text(causes))",
-            ),
-            Error(Cancelled(_)) => return Error("platform-turn cut \(k)/\(total) cancelled"),
+    let uncut = plat_cut(tasks, initial, AddGroup, PlatCut(None))?
+    for k in 0u64 .. uncut.events {
+        let _ = plat_cut(tasks, initial, AddGroup, PlatCut(Some(k)))?
+    }
+    Ok(())
+}
+
+@test
+fn platform_test_deploy_row_precedes_launch(tasks: Tasks) -> Result[(), String] waits {
+    let initial = plat_init(tasks)
+    let uncut = plat_cut(tasks, initial, PrepareDeploy, PlatCut(None))?
+    let mut before = 0u64
+    let mut during = 0u64
+    let mut after = 0u64
+    for k in uncut.armed_at .. uncut.events {
+        let cut = plat_cut(tasks, initial, PrepareDeploy, PlatCut(Some(k)))?
+        let torn = plat_cut(tasks, initial, PrepareDeploy, PlatTear(k))?
+        if cut.done {
+            after += 1u64
+        } else if !cut.landed {
+            before += 1u64
         }
+        if !torn.landed {
+            during += 1u64
+        }
+    }
+    if before == 0u64 || during == 0u64 || after == 0u64 {
+        return Error(
+            "platform-deploy: \(before) cuts before the commit, \(during) during it, \(after) after the launch",
+        )
     }
     Ok(())
 }
@@ -538,6 +659,7 @@ fn platform_test_poison_segment(tasks: Tasks) -> Result[(), String] waits {
         bytes 134217728u64,
         tasks,
         take initial,
+        AddGroup,
         PlatPoisonSegment,
         plat_run_one,
     )
