@@ -781,7 +781,8 @@ The helper pool starts at the first `waits` foreign call that needs a helper.
 A solitary root makes its own ([FFI-7](../../docs/spec/foreign.md#ffi-7-host-stack-and-waits)).
 Setting the pool's width or stack in a program granted Foreign starts it before main. A host that
 cannot start every helper refuses that run with `foreign helpers: errno N`
-and status 103. Stacks round up to 16 KiB.
+and status 103. A pool that starts at a call stops the run with the same line
+and status 102. Stacks round up to 16 KiB.
 
 The global ELF function `hirsel_core_launcher_right_io` marks op 242 for
 trusted Runner calls on Linux. Pass the index in `handle` and the scalar

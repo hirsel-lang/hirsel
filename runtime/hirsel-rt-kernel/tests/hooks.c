@@ -6,6 +6,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 typedef uintptr_t W;
 typedef uint8_t B;
@@ -212,12 +214,79 @@ static void statuses(void) {
     }
 }
 
+typedef struct { W size, align, logical, clean; } Value;
+typedef B (*UnitBody)(W, W *, W *);
+typedef struct { UnitBody bridge; W adapter; Value input, result; W inputs[5], outputs[5]; } Unit;
+typedef struct { W task, requested, available; B status; } UnitSpawn;
+typedef struct { B kind; W causes; B status; } Join;
+extern UnitSpawn hirsel_core_spawn_unit(W,W,W,W *,const Unit *,W);
+extern Join hirsel_core_join(W,W,W *,W);
+extern B hirsel_core_foreign_wait(W,W (*)(W *),W *,B,W *,W);
+
+// No host can map these stacks, so every later thread is refused.
+static void refuse(void) {
+    pthread_attr_t attr;
+    assert(!pthread_attr_init(&attr) && !pthread_attr_setstacksize(&attr,1UL<<47));
+    assert(!pthread_setattr_default_np(&attr));
+}
+static pthread_barrier_t both;
+static W thread_body(W *args) { return *args; }
+static B calls(W ctx,W *result,W *input) {
+    if (pthread_barrier_wait(&both) == PTHREAD_BARRIER_SERIAL_THREAD) refuse();
+    pthread_barrier_wait(&both);
+    return hirsel_core_foreign_wait(ctx,thread_body,input,0,result,0);
+}
+static B two_units(W ctx,W cfg,B *out) {
+    (void)cfg, (void)out;
+    static const Value word = {8,8,8,0};
+    Unit unit = {.bridge=calls,.input=word,.result=word,.inputs={8},.outputs={8}};
+    W tasks[2], value = 9;
+    for (int i = 0; i < 2; i++) {
+        UnitSpawn s = hirsel_core_spawn_unit(ctx,10,4096,&value,&unit,0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    for (int i = 0; i < 2; i++) hirsel_core_join(ctx,tasks[i],&value,0);
+    return 0;
+}
+static B refused_unit(W ctx,W cfg,B *out) {
+    refuse();
+    return two_units(ctx,cfg,out);
+}
+static void refused(Body body,const char *reason) {
+    int fds[2], status;
+    assert(!pipe(fds));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(30);
+        assert(dup2(fds[1],2) == 2);
+        W input[64] = {1048576};
+        hirsel_core_os_run_with_sources(input,0,0,body);
+        _exit(0);
+    }
+    close(fds[1]);
+    char text[96] = {0};
+    size_t n = 0;
+    for (ssize_t rc; (rc = read(fds[0],text+n,sizeof text-1-n)) > 0;) n += rc;
+    close(fds[0]);
+    assert(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
+    assert(!strcmp(text,reason));
+}
+static void refusals(void) {
+    refused(refused_unit,"workers (2 requested): pthread_create 11\n");
+    assert(!pthread_barrier_init(&both,NULL,2));
+    for (int i = 0; i < 32; i++) refused(two_units,"foreign helpers: errno 11\n");
+    assert(!pthread_barrier_destroy(&both));
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     if (!strcmp(argv[1],"slots")) slots();
     else if (!strcmp(argv[1],"observers")) observe();
     else if (!strcmp(argv[1],"serving")) serving();
     else if (!strcmp(argv[1],"statuses")) statuses();
+    else if (!strcmp(argv[1],"refused")) refusals();
     else {
         W input[64] = {4096}, len;
         hirsel_core_law_timing_init();

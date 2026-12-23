@@ -71,6 +71,7 @@ extern void hirsel_core_step_leave(Word);
 extern void hirsel_core_causes_drop(Word);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
 static unsigned width, created, joined, refuse;
+static bool together;
 static pthread_t initial_thread;
 static const Word pool_reach = 1UL << 61;
 static pthread_t threads[8];
@@ -78,8 +79,11 @@ static pthread_barrier_t ready;
 static const Layout words = {{8, 8, 8, 0}, {8, 8, 8, 0}};
 
 int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, void *(*start)(void *), void *arg) {
+    if (refuse && created + 1 == refuse) {
+        if (together) pthread_barrier_wait(&ready);
+        return EAGAIN;
+    }
     assert(created < width);
-    if (refuse && created + 1 == refuse) return EAGAIN;
     int rc = __real_pthread_create(id, attr, start, arg);
     if (!rc) threads[created++] = *id;
     return rc;
@@ -465,25 +469,6 @@ static void startup(void) {
         input[5] = 1 << 9 | (i < 3 ? 0 : pool_reach);
         assert(!hirsel_core_os_run(input, 0, short_entry) && entries == i + 1 && !created && !joined);
     }
-    // A host that refuses a worker stops the run at its first unit.
-    int fds[2], status;
-    assert(!pipe(fds));
-    pid_t child = fork();
-    assert(child >= 0);
-    if (!child) {
-        assert(dup2(fds[1], 2) == 2);
-        input[35] = width = 4;
-        refuse = 3;
-        hirsel_core_os_run(input, 0, first_unit);
-        _exit(0);
-    }
-    close(fds[1]);
-    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
-    char text[96] = {0};
-    assert(read(fds[0], text, sizeof text) > 0);
-    close(fds[0]);
-    assert(!strcmp(text, "workers (4 requested): pthread_create 11\n"));
-
     // Limit this law's inherited affinity on hosts with large CPU sets.
     cpu_set_t old, limited;
     assert(!sched_getaffinity(0, sizeof old, &old));
@@ -827,12 +812,85 @@ static void dedicated_wakes(void) {
     }
 }
 
+// Every thread the host can refuse after a run starts stops it with one line.
+static void refused(Word *input, Entry entry, const char *reason) {
+    int fds[2], status;
+    assert(!pipe(fds));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        alarm(30);
+        assert(dup2(fds[1], 2) == 2);
+        created = joined = 0;
+        hirsel_core_os_run(input, 0, entry);
+        _exit(0);
+    }
+    close(fds[1]);
+    char text[96] = {0};
+    size_t n = 0;
+    for (ssize_t rc; (rc = read(fds[0], text + n, sizeof text - 1 - n)) > 0;) n += rc;
+    close(fds[0]);
+    assert(waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 102);
+    assert(!strcmp(text, reason));
+}
+
+static uint8_t refused_call(Word ctx, Word config, Word out) {
+    Word call[6] = {(Word)caller, [4]=1UL << 8}, args[2] = {0}, thread;
+    (void)config; (void)out;
+    collect(ctx, launch(ctx, echo, 9, 4096));
+    return hirsel_core_foreign_call(ctx, call, args, &thread, 0);
+}
+
+static uint8_t refused_unit(Word ctx, Word config, Word out) {
+    (void)out;
+    place(ctx, hirsel_core_entry_grant(config, 23, 0), echo, 9);
+    return 0;
+}
+
+static uint8_t lend(Word ctx, Word *result, Word *input) {
+    Unit unit = {.bridge=echo, .layout=words, .input={8}, .output={8}};
+    assert(hirsel_core_spawn_unit_on(ctx, 10, *input, 4096, result, &unit, 0).task);
+    return 0;
+}
+
+static uint8_t refused_units(Word ctx, Word config, Word out) {
+    (void)out;
+    Word root = hirsel_core_entry_grant(config, 23, 0), tasks[2];
+    for (unsigned i = 0; i < 2; ++i) tasks[i] = place(ctx, 0, lend, hirsel_core_cores_split(ctx, root, 1).ptr);
+    for (unsigned i = 0; i < 2; ++i) collect(ctx, tasks[i]);
+    return 0;
+}
+
+static void refusals(void) {
+    Word params[] = {9, 0, 12, 0, 23, 0};
+    uint8_t initial = 2;
+    Word input[40] = {1048576, [5]=(1 << 9) | (1 << 12) | (1 << 23), [7]=(Word)params, [8]=3, [35]=4, [38]=4 + 1};
+    width = 4;
+    early = 0;
+    refuse = 3;
+    refused(input, first_unit, "workers (4 requested): pthread_create 11\n");
+    refuse = 5;
+    refused(input, refused_call, "foreign helpers: errno 11\n");
+    refused(input, refused_unit, "workers (1 requested): pthread_create 11\n");
+    // Both units are refused before either can report it.
+    assert(!pthread_barrier_init(&ready, NULL, 2));
+    together = true;
+    for (unsigned i = 0; i < 32; ++i) refused(input, refused_units, "workers (1 requested): pthread_create 11\n");
+    together = false;
+    assert(!pthread_barrier_destroy(&ready));
+    input[36] = (Word)&initial;
+    input[37] = refuse = 1;
+    refused(input, short_entry, "workers (1 requested): pthread_create 11\n");
+    refuse = 0;
+}
+
 int main(void) {
     initial_thread = pthread_self();
     startup();
     core_grants();
     foreign_calls();
     dedicated_wakes();
+    refusals();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
     for (unsigned requested = 0; requested <= 4; ++requested) {
