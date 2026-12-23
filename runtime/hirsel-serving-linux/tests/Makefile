@@ -27,7 +27,6 @@ packed:
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	$(R) --runtime-build --target=linux-x86_64 --emit=obj $(HERE)/serve.hirsel > $(OUT)/state/serve.o
-	(cd $(OUT)/state && ../make-fixture > keys)
 	for suite in packed laws; do
 	    main=hirsel_core_test_platform
 	    if [[ $$suite == laws ]]; then main=hirsel_core_serving_tests; fi
@@ -39,6 +38,8 @@ packed:
 	    cd $(OUT)
 	    ./laws
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
+	    cp packed state/dedicated
+	    (cd state && ../make-fixture > keys && mv dedicated "objects/images/$$pin")
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
