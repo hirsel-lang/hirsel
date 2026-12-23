@@ -25,7 +25,7 @@ driver=("$H" run "$P" --frozen --dir . --grant Tasks --grant Stdout --grant Stde
 "${driver[@]}" --grant "Exec=$W/build.hdata hirsel" -- scenario via-helper
 ```
 
-After a disk format change, run `freeze` to replace the corpus and generated source. To derive just the interop vectors from the committed packs, use `zstd1`. Both require the system zstd CLI.
+After a disk format change, run `freeze` to replace the corpus and generated source. Don't refreeze for a compiler change that only moves extractor revisions: `test_frozen_format_corpus` migrates those indexes. To derive just the interop vectors from the committed packs, use `zstd1`. Both require the system zstd CLI.
 
 ```bash
 "${driver[@]}" --grant "Exec=$W/build.hdata hirsel,zstd" -- freeze

@@ -35,37 +35,45 @@ fn corpus_bucket_parts(k: u64, v: Bytes) -> Result[List[(u64, u64)], Capacity] {
 
 fn corpus_schema(mut db: Db, mode: Mode) -> Result[CorpusSchema, Error] waits {
     let mut d = declare(db, mode)?
-    let schema = corpus_declare(mut d, corpus_tag_keys)?
+    let schema = corpus_current(mut d)?
     let _ = seal(mut db, take d)?
     Ok(take schema)
+}
+
+fn corpus_items(mut d: Declare) -> Result[TableDecl[u64, Bytes], Error] {
+    declare_table_with(mut d, "items", std.codec.key_u64(), std.codec.of_bytes())
+}
+
+fn corpus_by_tag(
+    mut d: Declare,
+    mut items: TableDecl[u64, Bytes],
+    tag_keys: StaticFn[fn(u64, Bytes) -> Result[List[u64], Capacity]],
+) -> Result[Index[u64, u64, Bytes, ()], Error] {
+    index(mut d, mut items, "by_tag", Many, tag_keys, std.codec.key_u64())
+}
+
+fn corpus_by_code(
+    mut d: Declare,
+    mut items: TableDecl[u64, Bytes],
+) -> Result[Index[u64, u64, Bytes, ()], Error] {
+    index(mut d, mut items, "by_code", Unique, corpus_code_keys, std.codec.key_u64())
+}
+
+fn corpus_by_bucket(
+    mut d: Declare,
+    mut items: TableDecl[u64, Bytes],
+) -> Result[Aggregate[u64], Error] {
+    aggregate(mut d, mut items, "by_bucket", corpus_bucket_parts, std.codec.key_u64())
 }
 
 fn corpus_declare(
     mut d: Declare,
     tag_keys: StaticFn[fn(u64, Bytes) -> Result[List[u64], Capacity]],
 ) -> Result[CorpusSchema, Error] {
-    let mut items_decl = declare_table_with(
-        mut d,
-        "items",
-        std.codec.key_u64(),
-        std.codec.of_bytes(),
-    )?
-    let by_tag = index(mut d, mut items_decl, "by_tag", Many, tag_keys, std.codec.key_u64())?
-    let by_code = index(
-        mut d,
-        mut items_decl,
-        "by_code",
-        Unique,
-        corpus_code_keys,
-        std.codec.key_u64(),
-    )?
-    let by_bucket = aggregate(
-        mut d,
-        mut items_decl,
-        "by_bucket",
-        corpus_bucket_parts,
-        std.codec.key_u64(),
-    )?
+    let mut items_decl = corpus_items(mut d)?
+    let by_tag = corpus_by_tag(mut d, mut items_decl, tag_keys)?
+    let by_code = corpus_by_code(mut d, mut items_decl)?
+    let by_bucket = corpus_by_bucket(mut d, mut items_decl)?
     let items = finish(mut d, take items_decl)?
     let counter = declare_cell(mut d, "counter", std.codec.of_u64())?
     let banner = declare_cell(mut d, "banner", std.codec.of_bytes())?
@@ -81,22 +89,99 @@ fn corpus_declare(
     ))
 }
 
+fn corpus_current(mut d: Declare) -> Result[CorpusSchema, Error] {
+    corpus_declare(mut d, corpus_tag_keys)
+}
+
 fn corpus_changed_tags(mut d: Declare) -> Result[CorpusSchema, Error] {
     corpus_declare(mut d, corpus_code_keys)
 }
 
-// Each of the five rows has two stored tags. The alternate extractor gives each
-// row one different tag, so both phases of the report walk must find drift.
-fn corpus_verify_changed_tags(mut db: Db) -> Result[(), Error] waits {
-    let report = verify_release(mut db, corpus_changed_tags)?
-    if list.len(report.changed) != 1
-        || report.changed[0] != "by_tag"
-        || list.len(report.faults) != 0 {
-        fail("verify did not identify the changed by_tag extractor on the intact corpus")
+// The indexes whose stored extractor revision is not this build's, in
+// declaration order. A compiler change may move any of them.
+fn corpus_moved_extractors(db: Db) -> Result[List[String], Error] waits {
+    let entries = catalog_entries(reader(db)?, snapshot(db))?
+    let built = [
+        ("by_tag", catalog.declaration_revision(true, corpus_tag_keys)?),
+        ("by_code", catalog.declaration_revision(true, corpus_code_keys)?),
+        ("by_bucket", catalog.declaration_revision(true, corpus_bucket_parts)?),
+    ]
+    let mut moved: List[String] = list.new()
+    for (name, revision) in built {
+        let mut found = false
+        for entry in entries {
+            if entry.table == "items" && entry.name == name {
+                found = true
+                if list.len(entry.revision) != indexes.INDEX_IDENTITY_BYTES {
+                    fail("frozen index \(name) holds no composite identity")
+                }
+                if list.slice(entry.revision, 0, 32) != list.slice(revision, 0, 32) {
+                    list.push(mut moved, string.from(name))
+                }
+            }
+        }
+        if !found {
+            fail("the frozen catalog holds no index \(name)")
+        }
+    }
+    Ok(take moved)
+}
+
+fn corpus_names(names: List[String]) -> String {
+    let mut out = string.from("[")
+    string.join(mut out, names, ", ")
+    string.push(mut out, "]")
+    take out
+}
+
+fn corpus_verify(
+    mut db: Db,
+    schema: StaticFn[fn(mut Declare) -> Result[CorpusSchema, Error]],
+    changed: List[String],
+) -> Result[List[WalkFinding], Error] waits {
+    let VerifyOutcome(
+        changed: take reported,
+        faults: take faults,
+        findings: take findings,
+        coverage: take coverage,
+        ..,
+    ) = verify_release(mut db, schema)?
+    if reported != changed {
+        fail(
+            "verify reported changed indexes \(corpus_names(reported)), the stored extractors say \(corpus_names(changed))",
+        )
+    }
+    if list.len(faults) != 0 {
+        fail("scrub found a fault in the frozen packs")
+    }
+    if list.len(coverage) != 3 {
+        fail("verify did not cover the three frozen indexes")
+    }
+    for entry in coverage {
+        if let Walked = entry.coverage {} else {
+            fail("verify skipped a frozen index")
+        }
+    }
+    Ok(take findings)
+}
+
+// Checks the stored entries against the rows, before a Migrate can rebuild
+// them. Each of the five rows has two stored tags, and the alternate extractor
+// gives it one different tag, so both phases of the report walk must find drift.
+fn corpus_verify_entries(mut db: Db, moved: List[String]) -> Result[(), Error] waits {
+    for finding in corpus_verify(mut db, corpus_current, moved)? {
+        fail("frozen index \(finding.index) has a missing or wrong entry")
+    }
+    let mut changed: List[String] = list.new()
+    list.push(mut changed, string.from("by_tag"))
+    for name in moved {
+        if name != "by_tag" {
+            list.push(mut changed, string.from(name))
+        }
     }
     let mut missing_count = 0u64
     let mut extra_count = 0u64
-    for finding in report.findings {
+    for finding in corpus_verify(mut db, corpus_changed_tags, changed)? {
         if finding.index != "by_tag" {
             fail("verify reported drift outside by_tag")
         }
@@ -113,12 +198,104 @@ fn corpus_verify_changed_tags(mut db: Db) -> Result[(), Error] waits {
     if missing_count != 5 || extra_count != 10 {
         fail("verify did not report the five missing and ten extra by_tag entries")
     }
-    for entry in report.coverage {
-        if let Walked = entry.coverage {} else {
-            fail("verify skipped a frozen index")
+    Ok(())
+}
+
+// A moved extractor revision is the only difference this build may have from
+// the frozen declaration. Any other changed part is a step, or a build's cause.
+// A rebuilt index has a new id, so the plan also creates it and drops the old one.
+fn corpus_plan_rebuilds_only(db: Db, moved: List[String]) -> Result[(), Error] waits {
+    let plan = plan_evolution(db, corpus_current)?
+    if let Some(problem) = plan.failure {
+        fail("this build cannot declare the frozen schema: \(refusal_text(problem))")
+    }
+    for refused in plan.refusals {
+        fail("the frozen schema of \(refused.collection) no longer resolves at \(refused.path)")
+    }
+    let mut rebuilt: List[String] = list.new()
+    for step in plan.steps {
+        match step {
+            Builds(build) => {
+                let name = option.unwrap(clone(build.index))
+                let cause = option.unwrap(clone(build.cause))
+                if cause != "extractor code" {
+                    fail("frozen index \(name) differs in \(cause)")
+                }
+                list.push(mut rebuilt, take name)
+            },
+            Resolves(name, _, _) => fail("the value schema of \(name) changed"),
+            Creates(made) => if !list.contains(moved, made.name) {
+                fail("the frozen store has no \(made.name)")
+            },
+            Drops(gone, _) => if !list.contains(moved, gone.name) {
+                fail("this build drops \(gone.name)")
+            },
+            Renames(old, _) => fail("this build renames \(old.name)"),
         }
     }
+    if rebuilt != moved {
+        fail(
+            "Migrate would rebuild \(corpus_names(rebuilt)), the stored extractors say \(corpus_names(moved))",
+        )
+    }
     Ok(())
+}
+
+fn corpus_open_answer(name: String, answer: Result[(), Error], moved: bool) {
+    match answer {
+        Ok(()) => if moved {
+            fail("Open accepted \(name) with another extractor revision")
+        },
+        Error(Changed(refused)) => if !moved || refused != name {
+            fail("Open refused \(name) as Changed(\(refused)) with moved=\(moved)")
+        },
+        Error(problem) => fail("Open refused \(name): \(refusal_text(problem))"),
+    }
+}
+
+fn corpus_open_index(db: Db, name: String) -> Result[(), Error] {
+    let mut d = declare(db, Open)?
+    let mut items = corpus_items(mut d)?
+    if name == "by_tag" {
+        let _ = corpus_by_tag(mut d, mut items, corpus_tag_keys)?
+    } else if name == "by_code" {
+        let _ = corpus_by_code(mut d, mut items)?
+    } else {
+        let _ = corpus_by_bucket(mut d, mut items)?
+    }
+    Ok(())
+}
+
+fn corpus_open_changed_tags(db: Db) -> Result[(), Error] {
+    let mut d = declare(db, Open)?
+    let _ = corpus_changed_tags(mut d)?
+    Ok(())
+}
+
+// Binds a frozen store to this build. Returns its handles and the version it
+// was frozen at, which a rebuild's schema cut passes by one.
+fn corpus_adopt(mut db: Db) -> Result[(CorpusSchema, u64), Error] waits {
+    let moved = corpus_moved_extractors(db)?
+    corpus_verify_entries(mut db, moved)?
+    corpus_plan_rebuilds_only(db, moved)?
+    let names: Inline[String, 3] = ["by_tag", "by_code", "by_bucket"]
+    for name in names {
+        corpus_open_answer(name, corpus_open_index(db, name), list.contains(moved, name))
+    }
+    corpus_open_answer("by_tag", corpus_open_changed_tags(db), true)
+    let frozen = version(snapshot(db))
+    let schema = bind_declaration(mut db, Migrate, corpus_current)?
+    let cut = if list.len(moved) == 0 {
+        0u64
+    } else {
+        1u64
+    }
+    if version(snapshot(db)) != frozen + cut {
+        fail(
+            "Migrate made \(version(snapshot(db)) - frozen) cuts to rebuild \(corpus_names(moved))",
+        )
+    }
+    Ok((take schema, frozen))
 }
 
 fn corpus_pattern(len: u64, seed: u8) -> Bytes {
@@ -228,12 +405,16 @@ fn corpus_push_bytes(mut out: String, raw: Bytes) {
     string.push(mut out, "\(raw:x)")
 }
 
-fn corpus_canonical_dump(mut db: Db, schema: CorpusSchema) -> Result[String, Error] waits {
+fn corpus_canonical_dump(
+    mut db: Db,
+    schema: CorpusSchema,
+    head: u64,
+) -> Result[String, Error] waits {
     let mut out = string.from("format ")
     string.push(mut out, "\(format.DISK_FORMAT)")
     string.push(mut out, "\nhead ")
     let main_snap = snapshot(db)
-    string.push(mut out, "\(version(main_snap))")
+    string.push(mut out, "\(head)")
     string.push(mut out, "\n")
     let rd = result.unwrap(reader(db))
     if let Some(p) = pinned(db, "v_early") {
@@ -365,7 +546,8 @@ fn corpus_freeze_directory(
     )?
     let schema = corpus_populate(mut db, true)?
     trust_store(mut db)?
-    let dump = corpus_canonical_dump(mut db, schema)?
+    let head = version(snapshot(db))
+    let dump = corpus_canonical_dump(mut db, schema, head)?
     // A clean close would checkpoint the tail commit away; keep it in j-* so the
     // corpus exercises journal replay over the Cold `by_tag` root.
     close_without_cut(take db)?
@@ -394,7 +576,8 @@ fn corpus_freeze_bucket(
     }
     let schema = corpus_populate(mut db, false)?
     trust_store(mut db)?
-    let dump = corpus_canonical_dump(mut db, schema)?
+    let head = version(snapshot(db))
+    let dump = corpus_canonical_dump(mut db, schema, head)?
     close(take db)?
     let report = s3.bucket.finish(take sim)
     manifest.disk_write_synced(meta_out, "bucket.dump", string.into_bytes(take dump))?
@@ -504,9 +687,9 @@ fn corpus_verify_bucket(
     bucket_objects: List[(String, Bytes)],
 ) -> Result[(), Error] waits {
     let mut bucket_db = corpus_open_bucket(sim, r, tasks, bucket_objects)?
-    let bucket_schema = corpus_schema(mut bucket_db, Open)?
+    let (take bucket_schema, bucket_head) = corpus_adopt(mut bucket_db)?
     trust_store(mut bucket_db)?
-    let bucket_dump = corpus_canonical_dump(mut bucket_db, bucket_schema)?
+    let bucket_dump = corpus_canonical_dump(mut bucket_db, bucket_schema, bucket_head)?
     if bucket_dump != corpus_bucket_dump() {
         fail("frozen Bucket corpus logical dump mismatch")
     }
@@ -589,13 +772,14 @@ fn test_frozen_format_corpus(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Resul
     // indexes + exact canonical logical dump, then write, checkpoint, reopen.
     let dir_copy = disk_test_directory(d)
     let mut dir_db = corpus_open_directory(dir_copy, c, r, tasks, dir_files)?
-    corpus_verify_changed_tags(mut dir_db)?
-    let dir_schema = corpus_schema(mut dir_db, Open)?
-    trust_store(mut dir_db)?
-    if residency_mode(dir_db, dir_schema.by_tag.id)? != (IndexCollection, ResidentTiered) {
-        fail("frozen Directory corpus must hold `by_tag` as a Tiered index")
+    for entry in catalog_entries(reader(dir_db)?, snapshot(dir_db))? {
+        if entry.name == "by_tag" && !entry.tiered {
+            fail("frozen Directory corpus must hold `by_tag` as a Tiered index")
+        }
     }
-    let dir_dump = corpus_canonical_dump(mut dir_db, dir_schema)?
+    let (take dir_schema, dir_head) = corpus_adopt(mut dir_db)?
+    trust_store(mut dir_db)?
+    let dir_dump = corpus_canonical_dump(mut dir_db, dir_schema, dir_head)?
     if dir_dump != corpus_directory_dump() {
         fail("frozen Directory corpus logical dump mismatch")
     }
