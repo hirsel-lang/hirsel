@@ -1,0 +1,1437 @@
+// Task, wait and stage figures checked against a model that looks at a trace instant by instant:
+// which spans were in progress then, and which of them owns it.
+
+// What one task was doing, or a turn in the Unit queue. `wakes` counts the wakes recorded at the
+// instant the span ended, and `source` and `waker` say what the only one came from.
+type SynSpan {
+    task: Option[u64],
+    label: String,
+    worker: u64,
+    start: u64,
+    end: Option[u64],
+    wakes: u64,
+    source: String,
+    waker: Option[u64],
+}
+
+fn span_of(task: Option[u64], label: String, start: u64, end: Option[u64]) -> SynSpan {
+    SynSpan(task, label: clone(label), worker: 0, start, end, wakes: 0, source: "", waker: None)
+}
+
+type SynHost {
+    site: u64,
+    task: u64,
+    start: u64,
+    end: Option[u64],
+}
+
+// `requests` are those the work was done for. An interval without a start began before the
+// capture did.
+type SynStage {
+    stage: String,
+    entity: String,
+    start: Option[u64],
+    end: Option[u64],
+    width: u64,
+    size: u64,
+    requests: List[u64],
+    // Where its end was recorded.
+    worker: u64,
+}
+
+type SynUnitSpan {
+    unit: u64,
+    state: String,
+    pending: u64,
+    start: u64,
+    end: Option[u64],
+}
+
+type SynTask {
+    parent: Option[u64],
+    start: u64,
+    end: Option[u64],
+}
+
+type SynJoins {
+    lives: List[SynTask],
+    waits: List[SynSpan],
+    turns: List[SynSpan],
+    hosts: List[SynHost],
+    stages: List[SynStage],
+    tasks: Map[String, u64],
+    counters: Map[String, u64],
+    unit_times: Map[(u64, String), (u64, u64)],
+    unit_spans: List[SynUnitSpan],
+}
+
+fn empty_joins() -> SynJoins {
+    SynJoins(
+        lives: [],
+        waits: [],
+        turns: [],
+        hosts: [],
+        stages: [],
+        tasks: map.new(),
+        counters: map.new(),
+        unit_times: map.new(),
+        unit_spans: [],
+    )
+}
+
+// --- The model ---
+
+// Every stretch between two neighbouring ends of `spans`, inside which nothing begins or ends.
+fn stretches(spans: List[(u64, u64)]) -> List[(u64, u64)] {
+    let mut cuts: List[u64] = []
+    for (start, end) in spans {
+        list.push(mut cuts, start)
+        list.push(mut cuts, end)
+    }
+    std.list.sort_ordered(mut cuts)
+    let mut out: List[(u64, u64)] = []
+    for i in 1u64 .. list.len(cuts) {
+        if cuts[i - 1] < cuts[i] {
+            list.push(mut out, (cuts[i - 1], cuts[i]))
+        }
+    }
+    out
+}
+
+fn time_in_progress(spans: List[(u64, u64)]) -> u64 {
+    let mut ns = 0u64
+    for (from, to) in stretches(spans) {
+        for (start, end) in spans {
+            if start <= from && to <= end {
+                ns += to - from
+                break
+            }
+        }
+    }
+    ns
+}
+
+fn sum_of(values: List[u64]) -> u64 {
+    let mut total = 0u64
+    for v in values {
+        total += v
+    }
+    total
+}
+
+// The smallest value that at least `pct` percent of the values do not exceed.
+fn percentile(values: List[u64], pct: u64) -> Option[u64] {
+    let mut best: Option[u64] = None
+    for v in values {
+        let mut within = 0u64
+        for other in values {
+            if other <= v {
+                within += 1
+            }
+        }
+        if within * 100 >= pct * list.len(values) && v <= option.unwrap_or(best, v) {
+            best = Some(v)
+        }
+    }
+    best
+}
+
+// A percentile stands when it is the same with every unfinished span at its shortest and at an
+// endless length.
+fn settled(known: List[u64], least: List[u64], pct: u64) -> Option[u64] {
+    let mut short = clone(known)
+    let mut long = clone(known)
+    for v in least {
+        list.push(mut short, v)
+        list.push(mut long, int.U64_MAX)
+    }
+    let at = percentile(short, pct)
+    if at == percentile(long, pct) {
+        at
+    } else {
+        None
+    }
+}
+
+fn shown(n: Option[u64]) -> String {
+    match n {
+        Some(v) => "\(v)",
+        None => "unknown",
+    }
+}
+
+fn per(n: u64, of: u64) -> String {
+    if of == 0 {
+        return "unknown"
+    }
+    let a: f64 = float.from_int(n)
+    let b: f64 = float.from_int(of)
+    "\(a / b)"
+}
+
+// Rows numbered from the largest `n` down, by name where that is equal.
+fn ranked(rows: List[(u64, String, String)]) -> List[String] {
+    let mut order: List[(u64, String, String)] = []
+    for (n, name, line) in rows {
+        list.push(mut order, (int.U64_MAX - n, clone(name), clone(line)))
+    }
+    std.list.sort_ordered(mut order)
+    let mut out: List[String] = []
+    for i in 0u64 .. list.len(order) {
+        list.push(mut out, "\(i + 1). \(order[i].1): \(order[i].2)")
+    }
+    out
+}
+
+fn distinct(names: List[String]) -> List[String] {
+    let mut out = clone(names)
+    std.list.sort_ordered(mut out)
+    std.list.dedup(mut out)
+    out
+}
+
+fn wait_truth(j: SynJoins, last: u64) -> List[String] {
+    let mut names: List[String] = []
+    for s in j.waits {
+        list.push(mut names, clone(s.label))
+    }
+    let mut rows: List[(u64, String, String)] = []
+    for name in distinct(names) {
+        let mut seen: List[(u64, u64)] = []
+        let mut known: List[u64] = []
+        let mut least: List[u64] = []
+        let mut woken = 0u64
+        let mut ambiguous = 0u64
+        for s in j.waits {
+            if s.label != name {
+                continue
+            }
+            list.push(mut seen, (s.start, option.unwrap_or(s.end, last)))
+            match s.end {
+                Some(end) => list.push(mut known, end - s.start),
+                None => list.push(mut least, last - s.start),
+            }
+            if s.wakes == 1 {
+                woken += 1
+            } else if s.wakes > 1 {
+                ambiguous += 1
+            }
+        }
+        let total = if list.is_empty(known) {
+            None
+        } else {
+            Some(sum_of(known))
+        }
+        let elapsed = time_in_progress(seen)
+        let ranks = "\(shown(settled(known, least, 50))) \(shown(settled(known, least, 95))) \(shown(settled(known, least, 99))) \(shown(settled(known, least, 100)))"
+        list.push(
+            mut rows,
+            (
+                elapsed,
+                clone(
+                    name,
+                ), "elapsed \(elapsed) closed \(list.len(known)) for \(shown(total)) open \(list.len(least)) for \(sum_of(least)) woken \(woken) ambiguous \(ambiguous) ranks \(ranks)",
+            ),
+        )
+    }
+    ranked(rows)
+}
+
+fn host_truth(j: SynJoins) -> List[String] {
+    let mut sites: List[String] = []
+    for h in j.hosts {
+        list.push(mut sites, "\(h.site)")
+    }
+    let mut rows: List[(u64, String, String)] = []
+    for site in distinct(sites) {
+        let mut tasks: List[String] = []
+        let mut total = 0u64
+        let mut open = 0u64
+        let mut longest: Option[(u64, u64)] = None
+        for h in j.hosts {
+            if "\(h.site)" != site {
+                continue
+            }
+            list.push(mut tasks, "\(h.task)")
+            let Some(end) = h.end else {
+                open += 1
+                continue
+            }
+            total += end - h.start
+            let span = (end - h.start, runtime_of(h.task))
+            longest = Some(std.order.max(option.unwrap_or(longest, span), span))
+        }
+        let most = match longest {
+            Some((ns, task)) => "\(ns) in \(task)",
+            None => clone("unknown"),
+        }
+        list.push(
+            mut rows,
+            (
+                total,
+                clone(
+                    site,
+                ), "summed \(total) over \(list.len(tasks)), open \(open), tasks \(list.len(distinct(tasks))), longest \(most)",
+            ),
+        )
+    }
+    ranked(rows)
+}
+
+type SynLimit {
+    stage: String,
+    line: String,
+    least: u64,
+    most: u64,
+}
+
+fn limit_of(stages: List[SynStage], stage: String, last: u64) -> SynLimit {
+    let mut seen: List[(u64, u64)] = []
+    let mut widest: List[(u64, u64)] = []
+    let mut lengths: List[u64] = []
+    let mut closed = 0u64
+    let mut open = 0u64
+    let mut unsure = 0u64
+    let mut items = 0u64
+    let mut size = 0u64
+    for s in stages {
+        if s.stage != stage {
+            continue
+        }
+        let span = (option.unwrap_or(s.start, SYN_START), option.unwrap_or(s.end, last))
+        list.push(mut widest, span)
+        if option.is_none(s.start) {
+            unsure += 1
+            continue
+        }
+        list.push(mut seen, span)
+        list.push(mut lengths, span.1 - span.0)
+        if option.is_some(s.end) {
+            closed += 1
+            items += s.width
+            size += s.size
+        } else {
+            open += 1
+        }
+    }
+    let busy = time_in_progress(seen)
+    let costs = if open + unsure == 0 {
+        "\(per(busy, items)) each \(per(busy, closed)) an interval"
+    } else {
+        clone("unknown each unknown an interval")
+    }
+    let most = time_in_progress(widest)
+    SynLimit(
+        stage: clone(stage),
+        line: "busy \(busy) to \(most) of \(per(busy, last - SYN_START)) summed \(sum_of(lengths)) closed \(closed) open \(open) unsure \(unsure) items \(items) bytes \(size) costs \(costs)",
+        least: busy,
+        most,
+    )
+}
+
+// A stage has a rank when it comes at the same place with itself at its longest and every other
+// at its shortest as the other way round.
+fn limit_truth(j: SynJoins, last: u64) -> List[String] {
+    let mut names: List[String] = []
+    for s in j.stages {
+        if s.stage != "request" {
+            list.push(mut names, clone(s.stage))
+        }
+    }
+    let mut limits: List[SynLimit] = []
+    for name in distinct(names) {
+        list.push(mut limits, limit_of(j.stages, name, last))
+    }
+    let mut rows: List[(u64, String, String)] = []
+    for one in limits {
+        let mut ahead_at_best = 0u64
+        let mut ahead_at_worst = 0u64
+        for other in limits {
+            if other.stage == one.stage {
+                continue
+            }
+            if other.least > one.most {
+                ahead_at_best += 1
+            }
+            if other.most > one.least {
+                ahead_at_worst += 1
+            }
+        }
+        let place = if ahead_at_best == ahead_at_worst {
+            "\(ahead_at_best + 1)"
+        } else {
+            clone("unknown")
+        }
+        list.push(mut rows, (one.least, clone(one.stage), "rank \(place) \(one.line)"))
+    }
+    ranked(rows)
+}
+
+fn lengths_of(
+    stages: List[SynStage],
+    stage: String,
+    entity: String,
+    last: u64,
+) -> (List[u64], List[u64]) {
+    let mut known: List[u64] = []
+    let mut least: List[u64] = []
+    for s in stages {
+        if s.stage != stage || s.entity != entity {
+            continue
+        }
+        match (s.start, s.end) {
+            (Some(start), Some(end)) => list.push(mut known, end - start),
+            (Some(start), None) => list.push(mut least, last - start),
+            _ => list.push(mut least, 0),
+        }
+    }
+    (known, least)
+}
+
+fn duration_truth(j: SynJoins, last: u64) -> List[String] {
+    let mut names: List[String] = []
+    for s in j.stages {
+        list.push(mut names, "\(s.stage) \(s.entity)")
+    }
+    let mut rows: List[(u64, String, String)] = []
+    for name in distinct(names) {
+        let mut items = 0u64
+        let mut size = 0u64
+        let mut stage = clone("")
+        let mut entity = clone("")
+        for s in j.stages {
+            if "\(s.stage) \(s.entity)" == name {
+                stage = clone(s.stage)
+                entity = clone(s.entity)
+                if option.is_some(s.start) && option.is_some(s.end) {
+                    items += s.width
+                    size += s.size
+                }
+            }
+        }
+        let (known, least) = lengths_of(j.stages, stage, entity, last)
+        let total = sum_of(known)
+        let mut ranks = clone("")
+        for pct in [0u64, 50u64, 95u64, 99u64, 100u64] {
+            string.push(mut ranks, " \(shown(settled(known, least, pct)))")
+        }
+        list.push(
+            mut rows,
+            (
+                total,
+                clone(
+                    name,
+                ), "summed \(total) closed \(list.len(known)) others \(list.len(least)) items \(items) bytes \(size) ranks\(ranks)",
+            ),
+        )
+    }
+    ranked(rows)
+}
+
+// At each instant of a slow request, the work on it that started last owns the time.
+fn tail_truth(j: SynJoins, slow: Option[u64]) -> List[String] {
+    let mut owned: Map[String, u64] = map.new()
+    let mut requests = 0u64
+    let mut whole = 0u64
+    for r in j.stages {
+        let (Some(from), Some(to), Some(least)) = (r.start, r.end, slow) else {
+            continue
+        }
+        if r.stage != "request" || to - from < least {
+            continue
+        }
+        requests += 1
+        whole += to - from
+        let mut spans: List[(u64, u64)] = [(from, to)]
+        let mut work: List[(u64, u64, String)] = []
+        for s in j.stages {
+            if s.stage == "request" || !std.list.contains(s.requests, r.requests[0]) {
+                continue
+            }
+            if let (Some(start), Some(end)) = (s.start, s.end) {
+                list.push(mut spans, (start, end))
+                list.push(mut work, (start, end, clone(s.stage)))
+            }
+        }
+        for (a, b) in stretches(spans) {
+            if a < from || to < b {
+                continue
+            }
+            let mut owner = (0u64, clone("unattributed"))
+            for (start, end, stage) in work {
+                if start <= a && b <= end && start > owner.0 {
+                    owner = (start, clone(stage))
+                }
+            }
+            add_to(mut owned, owner.1, b - a)
+        }
+    }
+    let mut rows: List[(u64, String, String)] = []
+    for (stage, ns) in owned {
+        list.push(
+            mut rows,
+            (ns, clone(stage), "\(ns) or \(per(ns, whole)) of \(requests) requests"),
+        )
+    }
+    ranked(rows)
+}
+
+fn said(reason: String) -> String {
+    match reason {
+        "timer" => "waiting for a timer",
+        "channel_recv" => "waiting on channel recv",
+        "channel_send" => "waiting on channel send",
+        _ => "waiting on \(reason)",
+    }
+}
+
+fn doing_before(j: SynJoins, task: u64, ts: u64) -> Option[SynSpan] {
+    for spans in [clone(j.turns), clone(j.waits)] {
+        for s in spans {
+            if s.task == Some(task) && s.start < ts && ts <= option.unwrap_or(s.end, ts) {
+                return Some(clone(s))
+            }
+        }
+    }
+    None
+}
+
+// Back from `hi`: what the task was doing, or while it waited for another task, what that one
+// was. Before a task began its parent is followed.
+fn walk_back(j: SynJoins, mut m: Map[String, u64], last: u64, lo: u64, hi: u64) {
+    let mut task = last
+    let mut at = hi
+    while at > lo {
+        let Some(s) = doing_before(j, task, at) else {
+            let life = view j.lives[task]
+            if let Some(parent) = life.parent {
+                if life.start == at {
+                    task = parent
+                    continue
+                }
+            }
+            add_to(mut m, "path unobserved", at - lo)
+            return
+        }
+        let from = std.order.max(lo, s.start)
+        if let Some(reason) = string.strip_prefix(s.label, "waiting ") {
+            let ended = s.end == Some(at)
+            if let Some(waker) = s.waker {
+                if ended && s.wakes == 1 {
+                    add_to(mut m, "handed over after \(reason) times", 1)
+                    add_to(mut m, "handed over after \(reason) ns", at - from)
+                    task = waker
+                    continue
+                }
+            }
+            let how = if option.is_none(s.end) {
+                clone("still open")
+            } else if !ended {
+                clone("unrecorded")
+            } else if s.wakes > 1 {
+                clone("ambiguous")
+            } else {
+                clone(s.source)
+            }
+            if reason == "provider_io" {
+                add_to(mut m, "path io", at - from)
+            } else {
+                add_to(mut m, "path waiting", at - from)
+                add_to(mut m, "outside \(said(reason)) \(how)", at - from)
+            }
+        } else if s.label == "running" {
+            add_to(mut m, "path running", at - from)
+        } else {
+            add_to(mut m, "path ready", at - from)
+        }
+        at = from
+    }
+}
+
+// The path of every closed request from the task that ended it, or without any the path of the
+// run from the last task to end.
+fn path_truth(j: SynJoins) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    for part in ["running", "ready", "waiting", "io", "unobserved"] {
+        map.insert(mut m, "path \(part)", 0)
+    }
+    let mut windows = 0u64
+    for r in j.stages {
+        let (Some(from), Some(to)) = (r.start, r.end) else {
+            continue
+        }
+        if r.stage != "request" {
+            continue
+        }
+        windows += 1
+        add_to(mut m, "path of request", to - from)
+        let mut by: Option[u64] = None
+        for s in j.turns {
+            if s.worker == r.worker && s.start < to && to <= option.unwrap_or(s.end, to) {
+                by = s.task
+            }
+        }
+        match by {
+            Some(task) => walk_back(j, mut m, task, from, to),
+            None => add_to(mut m, "path unobserved", to - from),
+        }
+    }
+    let mut last = (0u64, 0u64)
+    for i in 0u64 .. list.len(j.lives) {
+        last = std.order.max(last, (option.unwrap_or(j.lives[i].end, 0), i))
+    }
+    if windows == 0 && last.0 > 0 {
+        windows = 1
+        add_to(mut m, "path of run", last.0 - SYN_START)
+        walk_back(j, mut m, last.1, SYN_START, last.0)
+    }
+    add_to(mut m, "path windows", windows)
+    lines_of(m)
+}
+
+fn put_rows(mut out: List[String], take rows: List[String]) {
+    for row in rows {
+        list.push(mut out, clone(row))
+    }
+}
+
+fn put_section(mut out: List[String], name: String, take rows: List[String]) {
+    for row in rows {
+        list.push(mut out, "\(name) \(row)")
+    }
+}
+
+fn per_second(n: u64, ns: u64) -> String {
+    let a: f64 = float.from_int(n)
+    let b: f64 = float.from_int(ns)
+    "\((a / b) * 1000000000.0)"
+}
+
+fn unit_truth(j: SynJoins) -> List[String] {
+    let mut units: List[u64] = []
+    for ((unit, _), _) in j.unit_times {
+        list.push(mut units, unit)
+    }
+    std.list.sort_ordered(mut units)
+    std.list.dedup(mut units)
+    let mut rows: List[(u64, String, String)] = []
+    let mut out: List[String] = []
+    for unit in units {
+        let mut whole = 0u64
+        let mut entries = 0u64
+        let mut parts: Map[String, u64] = map.new()
+        for part in [
+            "blocked",
+            "blocked timer",
+            "blocked vacate",
+            "blocked wake",
+            "runnable",
+            "running",
+        ] {
+            map.insert(mut parts, clone(part), 0)
+        }
+        for ((other, state), (ns, times)) in j.unit_times {
+            if other == unit {
+                whole += ns
+                entries += times
+                add_to(mut parts, state, ns)
+                if string.starts_with(state, "blocked ") {
+                    add_to(mut parts, "blocked", ns)
+                }
+            }
+        }
+        for ((other, state), (ns, times)) in j.unit_times {
+            if other == unit {
+                list.push(
+                    mut out, "unit \(unit) \(state): \(ns) or \(per(ns, whole)) in \(times) entries",
+                )
+            }
+        }
+        let mut line = clone("\(whole) in \(entries) entries")
+        for (part, ns) in parts {
+            string.push(mut line, ", \(part) \(ns)")
+        }
+        list.push(mut rows, (whole, "\(unit)", take line))
+    }
+    put_section(mut out, "unit total", ranked(rows))
+    let mut slices: Map[String, u64] = map.new()
+    for s in j.unit_spans {
+        let key = "unit \(s.unit) slices \(s.state)"
+        add_to(mut slices, key, 1)
+        match s.end {
+            Some(end) => {
+                add_to(mut slices, "\(key) ns", end - s.start)
+                let ns = if s.pending > 0 {
+                    end - s.start
+                } else {
+                    0u64
+                }
+                add_to(mut slices, "\(key) pending ns", ns)
+            },
+            None => add_to(mut slices, "\(key) open", 1),
+        }
+    }
+    put_rows(mut out, lines_of(slices))
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn join_truth(j: SynJoins, last: u64) -> List[String] {
+    let (known, least) = lengths_of(j.stages, "request", "request", last)
+    let mut out: List[String] = lines_of(j.tasks)
+    put_section(mut out, "wait", wait_truth(j, last))
+    put_section(mut out, "host", host_truth(j))
+    list.push(mut out, "window \(last - SYN_START)")
+    let mut latency = clone("requests \(list.len(known)) others \(list.len(least)) ranks")
+    for pct in [50u64, 95u64, 99u64] {
+        string.push(mut latency, " \(shown(settled(known, least, pct)))")
+    }
+    list.push(mut out, take latency)
+    put_section(mut out, "limit", limit_truth(j, last))
+    put_section(mut out, "duration", duration_truth(j, last))
+    put_section(mut out, "slow", tail_truth(j, settled(known, least, 99)))
+    let mut counters: List[(u64, String, String)] = []
+    for (name, n) in j.counters {
+        let rate = per_second(n, last - SYN_START)
+        list.push(
+            mut counters,
+            (n, clone(name), "\(n) or \(rate) a second, \(per(n, list.len(known))) a request"),
+        )
+    }
+    put_section(mut out, "counter", ranked(counters))
+    put_rows(mut out, unit_truth(j))
+    put_rows(mut out, path_truth(j))
+    out
+}
+
+// --- What the profile says ---
+
+fn rate_text(x: Option[f64]) -> String {
+    match x {
+        Some(v) => "\(v)",
+        None => "unknown",
+    }
+}
+
+fn task_lines(p: hprof_format.Hprof) -> List[String] {
+    let mut m: Map[String, u64] = map.new()
+    let runtime = scoped fn(id: u64) -> u64 {
+        p.tasks[id - 1].runtime_id
+    }
+    for task in p.tasks {
+        let name = "task \(task.runtime_id) of unit \(task.unit_id)"
+        if let Some(parent) = task.parent_id {
+            add_to(mut m, "\(name) child of", runtime(parent))
+        }
+        if let Some(at) = task.start_ns {
+            add_to(mut m, "\(name) started", at)
+        }
+        if let Some(at) = task.end_ns {
+            add_to(mut m, "\(name) ended", at)
+        }
+    }
+    for s in p.task_slices {
+        if s.state == "running" {
+            let worker = shown(s.worker_id)
+            let key = "task \(runtime(s.task_id)) on worker \(worker)"
+            match s.end_ns {
+                Some(end) => add_to(mut m, key, end - s.start_ns),
+                None => add_to(mut m, "\(key) since", s.start_ns),
+            }
+        }
+    }
+    for e in p.causal_edges {
+        let from = match e.src_id {
+            Some(id) => "\(runtime(id))",
+            None => clone("nobody"),
+        }
+        let object = shown(e.object_id)
+        add_to(mut m, "wake of \(runtime(e.dst_task_id)) by \(e.src_kind) \(from) for \(object)", 1)
+    }
+    lines_of(m)
+}
+
+fn path_reported(p: hprof_format.Hprof) -> List[String] {
+    let c = result.unwrap(prof_query.query_causes(p, 1000))
+    let mut m: Map[String, u64] = map.new()
+    map.insert(mut m, "path running", c.path.on_cpu_ns)
+    map.insert(mut m, "path ready", c.path.ready_ns)
+    map.insert(mut m, "path waiting", c.path.waiting_ns)
+    map.insert(mut m, "path io", c.path.io_ns)
+    map.insert(mut m, "path unobserved", c.path.unobserved_ns)
+    map.insert(mut m, "path windows", c.windows)
+    if c.windows > 0 {
+        map.insert(mut m, "path of \(c.window)", c.elapsed_ns)
+    }
+    for h in c.handoffs.rows {
+        add_to(mut m, "handed over after \(h.reason) times", h.count)
+        add_to(mut m, "handed over after \(h.reason) ns", h.waited_ns)
+    }
+    for w in c.outside {
+        let how = match w.ended {
+            Some(prof_query.StillOpen) => clone("still open"),
+            Some(prof_query.Ambiguous) => clone("ambiguous"),
+            Some(prof_query.EndedBy(source)) => clone(source),
+            _ => clone("unrecorded"),
+        }
+        add_to(mut m, "outside \(w.payer.definition) \(how)", w.ns)
+    }
+    lines_of(m)
+}
+
+fn unit_lines(u: prof_query_joins.UnitsResult) -> List[String] {
+    let mut out: List[String] = []
+    for r in u.breakdown.rows {
+        let state = match r.cause {
+            Some(cause) => "\(r.state) \(cause)",
+            None => clone(r.state),
+        }
+        list.push(
+            mut out, "unit \(r.unit_id) \(state): \(r.ns) or \(rate_text(r.share)) in \(r.entries) entries",
+        )
+    }
+    for i in 0u64 .. list.len(u.units.rows) {
+        let r = u.units.rows[i]
+        list.push(
+            mut out, "unit total \(i + 1). \(r.unit_id): \(r.total_ns) in \(r.entries) entries, blocked \(r.blocked_ns), blocked timer \(r.blocked_timer_ns), blocked vacate \(r.blocked_vacate_ns), blocked wake \(r.blocked_wake_ns), runnable \(r.runnable_ns), running \(r.running_ns)",
+        )
+    }
+    for r in u.state_slices.rows {
+        let state = match r.cause {
+            Some(cause) => "\(r.state) \(cause)",
+            None => clone(r.state),
+        }
+        let key = "unit \(r.unit_id) slices \(state)"
+        list.push(mut out, "\(key) \(r.slices)")
+        if let Some(ns) = r.ns {
+            list.push(mut out, "\(key) ns \(ns)")
+        }
+        if let Some(ns) = r.pending_ns {
+            list.push(mut out, "\(key) pending ns \(ns)")
+        }
+        if r.open_slices > 0 {
+            list.push(mut out, "\(key) open \(r.open_slices)")
+        }
+    }
+    std.list.sort_ordered(mut out)
+    out
+}
+
+fn join_reported(p: hprof_format.Hprof) -> List[String] {
+    let units = result.unwrap(prof_query_joins.query_units(p, 1000))
+    let stages = result.unwrap(prof_query_joins.query_stages(p, 1000))
+    let hosts = result.unwrap(prof_query.host_sites(p))
+    let mut out = task_lines(p)
+    for i in 0u64 .. list.len(units.waits.rows) {
+        let w = units.waits.rows[i]
+        list.push(
+            mut out, "wait \(i + 1). \(w.state) \(w.cause): elapsed \(w.elapsed_ns) closed \(w.spans) for \(shown(w.total_ns)) open \(w.open) for \(w.open_ns) woken \(w.woken) ambiguous \(w.ambiguous) ranks \(shown(w.p50_ns)) \(shown(w.p95_ns)) \(shown(w.p99_ns)) \(shown(w.max_ns))",
+        )
+    }
+    for i in 0u64 .. list.len(hosts) {
+        let h = hosts[i]
+        let most = match (h.max_ns, h.max_task_id) {
+            (Some(ns), Some(id)) => "\(ns) in \(p.tasks[id - 1].runtime_id)",
+            _ => clone("unknown"),
+        }
+        list.push(
+            mut out, "host \(i + 1). \(h.site): summed \(h.total_ns) over \(h.intervals), open \(h.open), tasks \(h.tasks), longest \(most)",
+        )
+    }
+    list.push(mut out, "window \(stages.join_window_ns)")
+    let r = view stages.request_latency
+    list.push(
+        mut out, "requests \(r.requests) others \(r.boundary_requests) ranks \(shown(r.p50_ns)) \(shown(r.p95_ns)) \(shown(r.p99_ns))",
+    )
+    let limits = view stages.limits
+    for i in 0u64 .. list.len(limits.rows) {
+        let l = limits.rows[i]
+        list.push(
+            mut out, "limit \(i + 1). \(l.stage): rank \(shown(l.rank)) busy \(l.busy_ns) to \(l.most_busy_ns) of \(rate_text(l.occupancy)) summed \(l.summed_ns) closed \(l.intervals) open \(l.open_intervals) unsure \(l.unsure_intervals) items \(l.items) bytes \(l.bytes) costs \(rate_text(l.per_item_ns)) each \(rate_text(l.per_interval_ns)) an interval",
+        )
+    }
+    let durations = view stages.durations
+    for i in 0u64 .. list.len(durations.rows) {
+        let d = durations.rows[i]
+        list.push(
+            mut out, "duration \(i + 1). \(d.stage) \(d.entity_kind): summed \(d.total_ns) closed \(d.intervals) others \(d.boundary_intervals) items \(d.items) bytes \(d.bytes) ranks \(shown(d.min_ns)) \(shown(d.p50_ns)) \(shown(d.p95_ns)) \(shown(d.p99_ns)) \(shown(d.max_ns))",
+        )
+    }
+    let tail = view stages.tail_stages
+    for s in tail.rows {
+        list.push(
+            mut out, "slow \(s.rank). \(s.stage): \(s.ns) or \(rate_text(s.share)) of \(s.requests) requests",
+        )
+    }
+    let counters = view stages.counters
+    for i in 0u64 .. list.len(counters.rows) {
+        let c = counters.rows[i]
+        list.push(
+            mut out, "counter \(i + 1). \(c.counter): \(c.total) or \(rate_text(c.per_s)) a second, \(rate_text(c.per_request)) a request",
+        )
+    }
+    put_rows(mut out, unit_lines(units))
+    put_rows(mut out, path_reported(p))
+    out
+}
+
+// --- Traces ---
+
+fn wait_reason(code: u64) -> String {
+    match code {
+        1 => "channel_recv",
+        2 => "channel_send",
+        3 => "join",
+        4 => "timer",
+        5 => "provider_io",
+        _ => "predicate",
+    }
+}
+
+// A turn some other task was in for a while after `ts`: that task, its worker and when.
+fn turn_after(
+    mut r: Rng,
+    turns: List[SynSpan],
+    task: u64,
+    ts: u64,
+) -> Option[(u64, u64, u64, u64)] {
+    let mut found: List[(u64, u64, u64, u64)] = []
+    for s in turns {
+        if let (Some(other), Some(end)) = (s.task, s.end) {
+            let from = std.order.max(s.start, ts)
+            if other != task && from + 300 < end {
+                list.push(mut found, (other, s.worker, from, end))
+            }
+        }
+    }
+    if list.is_empty(found) {
+        None
+    } else {
+        Some(found[draw(mut r, list.len(found))])
+    }
+}
+
+// Tasks take turns on workers, call the host, park for a reason and are woken by one that is
+// running or from outside. The last turn may still be running when the capture ends.
+fn random_turns(mut r: Rng, mut t: Syn, mut j: SynJoins, runs: u64) {
+    let count = 2 + draw(mut r, 4)
+    let mut clocks = list.filled(t.workers, SYN_START + 100)
+    let mut free: List[Option[u64]] = []
+    // The latest wait of each task, by its place in `waits`.
+    let mut latest: List[u64] = []
+    for i in 0u64 .. count {
+        let name = "task \(runtime_of(i)) of unit \(unit_of(i))"
+        let at = tick(mut t, SYN_START + 10 + 20 * i + draw(mut r, 15))
+        let mut words: List[u64] = [unit_of(i), runtime_of(i), 0, 0]
+        let mut parent: Option[u64] = None
+        if i > 0 {
+            let from = draw(mut r, i)
+            words = [unit_of(i), runtime_of(i), unit_of(from), runtime_of(from)]
+            add_to(mut j.tasks, "\(name) child of", runtime_of(from))
+            parent = Some(from)
+        }
+        note(mut t, at, 0, 0, 1, take words)
+        note(mut t, at, 0, 0, 2, [unit_of(i), runtime_of(i), 0, 0, 0])
+        add_to(mut j.tasks, "\(name) started", at)
+        list.push(mut j.lives, SynTask(parent, start: at, end: None))
+        list.push(mut latest, list.len(j.waits))
+        list.push(mut j.waits, span_of(Some(i), "ready spawn", at, None))
+        list.push(mut free, Some(at))
+    }
+    for run in 0u64 .. runs {
+        let task = draw(mut r, count)
+        let Some(from) = free[task] else {
+            continue
+        }
+        let worker = draw(mut r, t.workers)
+        let unit = unit_of(task)
+        let runtime = runtime_of(task)
+        let on = "task \(runtime) on worker \(worker)"
+        let begin = tick(mut t, std.order.max(clocks[worker], from) + 200 + draw(mut r, 4000))
+        note(mut t, begin, worker, run, 3, [unit, runtime, worker])
+        j.waits[latest[task]].end = Some(begin)
+        let cut_short = run + 1 == runs && draw(mut r, 2) == 0
+        if draw(mut r, 2) == 0 {
+            let site = 700 + draw(mut r, 3)
+            let from = tick(mut t, begin + 100 + draw(mut r, 1000))
+            note(mut t, from, worker, run, 6, [unit, runtime, site])
+            let mut end: Option[u64] = None
+            if !cut_short {
+                let to = tick(mut t, from + 100 + draw(mut r, 3000))
+                note(mut t, to, worker, run, 7, [unit, runtime, site])
+                end = Some(to)
+            }
+            list.push(mut j.hosts, SynHost(site, task, start: from, end))
+        }
+        let mut turn = span_of(Some(task), "running", begin, None)
+        turn.worker = worker
+        if cut_short {
+            list.push(mut j.turns, take turn)
+            add_to(mut j.tasks, "\(on) since", begin)
+            continue
+        }
+        let end = tick(mut t, begin + 5000 + draw(mut r, 20000))
+        note(mut t, end, worker, run, 4, [unit, runtime, worker])
+        add_to(mut j.tasks, on, end - begin)
+        turn.end = Some(end)
+        list.push(mut j.turns, take turn)
+        clocks[worker] = end + 100
+        latest[task] = list.len(j.waits)
+        free[task] = None
+        let choice = draw(mut r, 8)
+        if choice == 0 {
+            note(mut t, end, worker, run, 2, [unit, runtime, 4, 0, 0])
+            add_to(mut j.tasks, "task \(runtime) of unit \(unit) ended", end)
+            j.lives[task].end = Some(end)
+            continue
+        }
+        if choice == 1 {
+            note(mut t, end, worker, run, 2, [unit, runtime, 0, 6, 0])
+            list.push(mut j.waits, span_of(Some(task), "ready yield", end, None))
+            free[task] = Some(end)
+            continue
+        }
+        let code = [1u64, 2u64, 3u64, 4u64, 5u64, 7u64][draw(mut r, 6)]
+        let object = 70 + draw(mut r, 3)
+        note(mut t, end, worker, run, 2, [unit, runtime, 2, code, object])
+        let mut wait = span_of(Some(task), "waiting \(wait_reason(code))", end, None)
+        if choice == 2 {
+            list.push(mut j.waits, take wait)
+            continue
+        }
+        let mut at = 0u64
+        let mut waker = draw(mut r, t.workers)
+        let who = "wake of \(runtime) by"
+        if let Some((other, on, from, to)) = turn_after(mut r, j.turns, task, end) {
+            at = tick(mut t, from + 1 + draw(mut r, to - from - 200))
+            waker = on
+            let ids = (unit_of(other), runtime_of(other))
+            note(mut t, at, waker, run, 5, [unit, runtime, 1, ids.0, ids.1, object])
+            add_to(mut j.tasks, "\(who) task \(ids.1) for \(object)", 1)
+            wait.source = "task"
+            wait.waker = Some(other)
+        } else {
+            at = tick(mut t, end + 100 + draw(mut r, 30000))
+            note(mut t, at, waker, run, 5, [unit, runtime, 2, 0, 0, object])
+            add_to(mut j.tasks, "\(who) timer nobody for \(object)", 1)
+            wait.source = "timer"
+        }
+        wait.wakes = 1
+        if draw(mut r, 6) == 0 {
+            note(mut t, at, waker, run, 5, [unit, runtime, 3, 0, 0, 0])
+            add_to(mut j.tasks, "\(who) net nobody for unknown", 1)
+            wait.wakes = 2
+        }
+        note(mut t, at, waker, run, 2, [unit, runtime, 0, 0, 0])
+        wait.end = Some(at)
+        list.push(mut j.waits, take wait)
+        latest[task] = list.len(j.waits)
+        list.push(mut j.waits, span_of(Some(task), "ready wake", at, None))
+        free[task] = Some(at)
+    }
+}
+
+// Work of one kind on one thing: `code` and `entity` as recorded, with their names.
+type SynWork {
+    code: u64,
+    stage: String,
+    entity: u64,
+    kind: String,
+    id: u64,
+}
+
+fn mark(mut r: Rng, mut t: Syn, at: u64, w: SynWork, edge: u64, width: u64, size: u64) -> u64 {
+    let worker = draw(mut r, t.workers)
+    note(mut t, at, worker, at, 24, [w.code, edge, w.entity, w.id, width, size, 0])
+    worker
+}
+
+// Its begin says other sizes than its end, and the end's stand.
+fn work(
+    mut r: Rng,
+    mut t: Syn,
+    mut j: SynJoins,
+    w: SynWork,
+    span: (u64, Option[u64]),
+    take requests: List[u64],
+) {
+    let start = tick(mut t, span.0)
+    let width = 1 + draw(mut r, 9)
+    let size = draw(mut r, 5000)
+    let mut end: Option[u64] = None
+    let mut worker = 0u64
+    if let Some(at) = span.1 {
+        let at = tick(mut t, std.order.max(at, start + 1))
+        let _ = mark(mut r, mut t, start, w, 1, 40, 7)
+        worker = mark(mut r, mut t, at, w, 2, width, size)
+        end = Some(at)
+    } else {
+        let _ = mark(mut r, mut t, start, w, 1, width, size)
+    }
+    list.push(
+        mut j.stages,
+        SynStage(
+            stage: clone(w.stage),
+            entity: clone(w.kind),
+            start: Some(start),
+            end,
+            width,
+            size,
+            requests: take requests,
+            worker,
+        ),
+    )
+}
+
+// Requests overlap, their own stages overlap within them and run past their ends, and batches,
+// the groups holding batches and the replies held by requests do work for several at once.
+fn random_requests(mut r: Rng, mut t: Syn, mut j: SynJoins, count: u64) {
+    let span: u64 = 60000
+    let mut batches: List[List[u64]] = [[], [], []]
+    let links = scoped fn(mut r: Rng, mut t: Syn, words: List[u64]) {
+        let at = tick(mut t, SYN_START + draw(mut r, 60000))
+        let worker = draw(mut r, t.workers)
+        note(mut t, at, worker, at, 25, clone(words))
+    }
+    for id in 1u64 .. count + 1 {
+        let begin = SYN_START + 100 + draw(mut r, span)
+        let length = 500 + draw(mut r, 20000)
+        let end = if draw(mut r, 3 * count) == 0 {
+            None
+        } else {
+            Some(begin + length)
+        }
+        let request = SynWork(code: 1, stage: "request", entity: 1, kind: "request", id)
+        work(mut r, mut t, mut j, request, (begin, end), [id])
+        let names = ["issue", "socket_write", "socket_read", "front_admit", "serve"]
+        for k in 0u64 .. 5 {
+            if draw(mut r, 2) == 0 {
+                let from = begin + draw(mut r, length)
+                let own = SynWork(
+                    code: 3 + k,
+                    stage: clone(names[k]),
+                    entity: 1,
+                    kind: "request",
+                    id,
+                )
+                let to = Some(from + 10 + draw(mut r, 9000))
+                work(mut r, mut t, mut j, own, (from, to), [id])
+            }
+        }
+        if draw(mut r, 3) == 0 {
+            let from = begin + draw(mut r, length)
+            let reply = SynWork(code: 7, stage: "serve", entity: 8, kind: "reply", id: 3000 + id)
+            let to = Some(from + 10 + draw(mut r, 4000))
+            work(mut r, mut t, mut j, reply, (from, to), [id])
+            links(mut r, mut t, [8, 3000 + id, 1, id])
+        }
+        let batch = draw(mut r, 4)
+        if batch < 3 {
+            list.push(mut batches[batch], id)
+            links(mut r, mut t, [1, id, 4, 1000 + batch])
+        }
+    }
+    let mut grouped: List[u64] = []
+    for b in 0u64 .. 3 {
+        let from = SYN_START + 100 + draw(mut r, span)
+        let to = if draw(mut r, 5) == 0 {
+            None
+        } else {
+            Some(from + 10 + draw(mut r, 30000))
+        }
+        let batch = SynWork(code: 9, stage: "head_run", entity: 4, kind: "batch", id: 1000 + b)
+        work(mut r, mut t, mut j, batch, (from, to), clone(batches[b]))
+        if draw(mut r, 2) == 0 {
+            list.append(mut grouped, clone(batches[b]))
+            links(mut r, mut t, [4, 1000 + b, 5, 2000])
+        }
+        if draw(mut r, 6) == 0 {
+            let at = tick(mut t, SYN_START + 100 + draw(mut r, 5000))
+            let early = SynWork(code: 9, stage: "head_run", entity: 4, kind: "batch", id: 1500 + b)
+            let worker = mark(mut r, mut t, at, early, 2, 3, 4)
+            list.push(
+                mut j.stages,
+                SynStage(
+                    stage: "head_run",
+                    entity: "batch",
+                    start: None,
+                    end: Some(at),
+                    width: 3,
+                    size: 4,
+                    requests: [],
+                    worker,
+                ),
+            )
+        }
+    }
+    let group = SynWork(code: 27, stage: "log_dsync", entity: 5, kind: "group", id: 2000)
+    let from = SYN_START + 100 + draw(mut r, span)
+    let to = from + 10 + draw(mut r, 30000)
+    work(mut r, mut t, mut j, group, (from, Some(to)), clone(grouped))
+    let point = SynWork(code: 29, stage: "drain", entity: 5, kind: "group", id: 2000)
+    let at = tick(mut t, from)
+    let worker = mark(mut r, mut t, at, point, 0, 5, 6)
+    list.push(
+        mut j.stages,
+        SynStage(
+            stage: "drain",
+            entity: "group",
+            start: Some(at),
+            end: Some(at),
+            width: 5,
+            size: 6,
+            requests: take grouped,
+            worker,
+        ),
+    )
+}
+
+// Counted operations, turns waiting in the Unit queue, and Units' running totals of the time
+// spent in each state beside the spans themselves.
+fn random_units(mut r: Rng, mut t: Syn, mut j: SynJoins, count: u64) {
+    let queues = ["ready", "injected", "spill"]
+    for i in 0u64 .. count {
+        let at = tick(mut t, SYN_START + 100 + draw(mut r, 60000))
+        let value = draw(mut r, 1000)
+        let kind = draw(mut r, 2)
+        let worker = draw(mut r, t.workers)
+        note(mut t, at, worker, at, 27, [1 + kind, 1, 1 + i, value])
+        add_to(mut j.counters, clone(["operations", "turns"][kind]), value)
+
+        let queue = draw(mut r, 3)
+        let turn = ((1 + i) << 32) | (5 << 16)
+        let start = tick(mut t, SYN_START + 100 + draw(mut r, 60000))
+        let mut end: Option[u64] = None
+        note(mut t, start, worker, start, 27, [80 + queue, 13, turn, 1])
+        add_to(mut j.counters, "unit_post_\(queues[queue])", 1)
+        if draw(mut r, 8) != 0 {
+            let claimed = tick(mut t, start + 10 + draw(mut r, 9000))
+            let code = if queue == 1 {
+                84u64
+            } else {
+                83u64
+            }
+            note(mut t, claimed, worker, claimed, 27, [code, 13, turn | worker, 1])
+            add_to(mut j.counters, "unit_claim_\(queues[code - 83])", 1)
+            end = Some(claimed)
+        }
+        list.push(mut j.waits, span_of(None, "queued \(queues[queue])", start, end))
+    }
+    for unit in 40u64 .. 43 {
+        let mut now = SYN_START + 100 + draw(mut r, 9000)
+        for _ in 0u64 .. 2 + draw(mut r, 6) {
+            let (code, cause, state) = match draw(mut r, 5) {
+                0 => (1u64, 0u64, "running"),
+                1 => (2, 0, "runnable"),
+                2 => (3, 1, "blocked wake"),
+                3 => (3, 2, "blocked timer"),
+                _ => (3, 3, "blocked vacate"),
+            }
+            let start = tick(mut t, now)
+            let worker = draw(mut r, t.workers)
+            let pending = draw(mut r, 3)
+            note(mut t, start, worker, start, 26, [unit, code, cause, pending])
+            let end = tick(mut t, start + 5 + draw(mut r, 9000))
+            now = end + 1
+            note(mut t, end, worker, end, 26, [unit, 5, 0, 0])
+            list.push(
+                mut j.unit_spans,
+                SynUnitSpan(unit, state: clone(state), pending, start, end: Some(end)),
+            )
+            let old = option.unwrap_or(
+                option.copied(map.get(j.unit_times, (unit, clone(state)))),
+                (0u64, 0u64),
+            )
+            let total = (old.0 + end - start, old.1 + 1)
+            let told = tick(mut t, end + 1)
+            note(mut t, told, worker, told, 29, [unit, code, cause, total.0, total.1])
+            map.insert(mut j.unit_times, (unit, clone(state)), total)
+        }
+        let start = tick(mut t, now)
+        note(mut t, start, 0, start, 26, [unit, 1, 0, 1])
+        list.push(
+            mut j.unit_spans,
+            SynUnitSpan(unit, state: "running", pending: 1, start, end: None),
+        )
+    }
+}
+
+fn check_joins(tasks: Tasks, t: Syn, want: List[String], shape: Shape) waits {
+    let label = "seed \(t.seed) \(shape.form) segments \(shape.segments) grouped \(shape.grouped)"
+    match captured(tasks, t, shape) {
+        Ok(p) => assert_same_lines(label, want, join_reported(p)),
+        Error(why) => fail("\(label): refused with \(why)"),
+    }
+}
+
+fn join_shapes() -> List[Shape] {
+    [
+        Shape(form: "run", segments: 1, grouped: false, padding: 0),
+        Shape(form: "runtime", segments: 3, grouped: true, padding: 0),
+    ]
+}
+
+@test
+fn waits_stages_and_units_match_generated_traces(tasks: Tasks) waits {
+    for seed in 1u64 .. 31 {
+        let mut r = Rng(state: 5000 + seed)
+        let mut t = empty_syn(seed, 1 + draw(mut r, 4), ["cpu-clock"])
+        let mut j = empty_joins()
+        random_turns(mut r, mut t, mut j, 6 + 2 * seed)
+        // Without requests the summary explains the whole run.
+        if seed % 2 == 0 {
+            random_requests(mut r, mut t, mut j, 1 + seed / 2)
+        }
+        random_units(mut r, mut t, mut j, 1 + seed / 3)
+        t.end += 500
+        for shape in join_shapes() {
+            check_joins(tasks, t, join_truth(j, t.end), shape)
+        }
+        // A rolling capture ends with its writers' footers, a nanosecond after the trace.
+        let rolling = Shape(form: "rolling", segments: 2, grouped: true, padding: 0)
+        check_joins(tasks, t, join_truth(j, t.end + 1), rolling)
+    }
+}
+
+@test
+fn join_figures_of_a_worked_trace(tasks: Tasks) waits {
+    let mut t = empty_syn(0, 2, ["cpu-clock"])
+    // Time after the start, worker, kind and words.
+    let records: List[(u64, u64, u16, List[u64])] = [
+        // Task 500 starts 501 and joins it. 501 receives, then wakes 500 as it ends.
+        (0, 0, 1, [1, 500, 0, 0]),
+        (0, 0, 2, [1, 500, 0, 0, 0]),
+        (10, 0, 3, [1, 500, 0]),
+        (40, 0, 1, [1, 501, 1, 500]),
+        (40, 0, 2, [1, 501, 0, 0, 0]),
+        (50, 1, 3, [1, 501, 1]),
+        (60, 0, 6, [1, 500, 700]),
+        (70, 1, 6, [1, 501, 700]),
+        (80, 0, 7, [1, 500, 700]),
+        (100, 0, 4, [1, 500, 0]),
+        (100, 0, 2, [1, 500, 2, 3, 9]),
+        (120, 1, 7, [1, 501, 700]),
+        (150, 1, 4, [1, 501, 1]),
+        (150, 1, 2, [1, 501, 2, 1, 0]),
+        (200, 0, 5, [1, 501, 2, 0, 0, 0]),
+        (200, 0, 2, [1, 501, 0, 0, 0]),
+        (230, 0, 3, [1, 501, 0]),
+        (300, 0, 4, [1, 501, 0]),
+        (300, 0, 2, [1, 501, 4, 0, 0]),
+        (300, 0, 5, [1, 500, 1, 1, 501, 9]),
+        (300, 0, 2, [1, 500, 0, 0, 0]),
+        (320, 1, 3, [1, 500, 1]),
+        (500, 1, 4, [1, 500, 1]),
+        (500, 1, 2, [1, 500, 2, 4, 0]),
+        // Task 500 ended request 1, so its path runs through both tasks. Nothing ran where
+        // request 2 ended. Two turns wait in the queue at once.
+        (500, 0, 27, [80, 13, 4295294976, 1]),
+        (520, 1, 27, [80, 13, 8590262272, 1]),
+        (540, 1, 27, [83, 13, 8590262273, 1]),
+        (560, 0, 27, [83, 13, 4295294976, 1]),
+        // Request 2 is in batch 40, which is in group 50. Batch 41 never ends, and the serving
+        // of request 9 began before the capture.
+        (100, 1, 24, [1, 1, 1, 1, 1, 0, 0]),
+        (500, 1, 24, [1, 2, 1, 1, 1, 0, 0]),
+        (200, 1, 24, [1, 1, 1, 2, 1, 0, 0]),
+        (1000, 0, 24, [1, 2, 1, 2, 1, 0, 0]),
+        (150, 1, 24, [7, 1, 1, 1, 8, 8, 0]),
+        (350, 0, 24, [7, 2, 1, 1, 1, 5, 0]),
+        (250, 1, 24, [7, 1, 1, 2, 8, 8, 0]),
+        (450, 0, 24, [7, 2, 1, 2, 2, 10, 0]),
+        (130, 0, 24, [7, 2, 1, 9, 6, 6, 0]),
+        (400, 1, 24, [9, 1, 4, 40, 4, 0, 0]),
+        (700, 1, 24, [9, 2, 4, 40, 4, 100, 0]),
+        (880, 1, 24, [9, 1, 4, 41, 7, 7, 0]),
+        (600, 0, 24, [27, 1, 5, 50, 1, 0, 0]),
+        (1000, 1, 24, [27, 2, 5, 50, 1, 0, 0]),
+        (100, 0, 24, [29, 1, 3, 7, 3, 0, 0]),
+        (1000, 0, 24, [29, 2, 3, 7, 3, 0, 0]),
+        (410, 0, 25, [1, 2, 4, 40]),
+        (610, 0, 25, [4, 40, 5, 50]),
+        (420, 0, 27, [1, 1, 1, 600]),
+        (430, 1, 27, [1, 1, 2, 400]),
+        // A Unit's times are running totals.
+        (440, 0, 29, [3, 1, 0, 100, 2]),
+        (640, 1, 29, [3, 1, 0, 300, 5]),
+        (641, 1, 29, [3, 2, 0, 100, 4]),
+        (642, 1, 29, [3, 3, 1, 400, 1]),
+        (643, 1, 29, [3, 3, 2, 200, 1]),
+        (644, 1, 29, [4, 1, 0, 50, 1]),
+        (11, 0, 26, [3, 1, 0, 0]),
+        (111, 1, 26, [3, 2, 0, 2]),
+        (161, 0, 26, [3, 1, 0, 0]),
+        (201, 0, 26, [3, 5, 0, 0]),
+        (501, 1, 26, [4, 1, 0, 3]),
+    ]
+    for (at, worker, kind, words) in records {
+        note(mut t, SYN_START + at, worker, 0, kind, clone(words))
+    }
+    let want: List[
+        String,
+    ] = [
+        "task 500 of unit 1 started 1000000",
+        "task 500 on worker 0 90",
+        "task 500 on worker 1 180",
+        "task 501 of unit 1 child of 500",
+        "task 501 of unit 1 ended 1000300",
+        "task 501 of unit 1 started 1000040",
+        "task 501 on worker 0 70",
+        "task 501 on worker 1 100",
+        "wake of 500 by task 501 for 9 1",
+        "wake of 501 by timer nobody for unknown 1",
+        "wait 1. waiting timer: elapsed 500 closed 0 for unknown open 1 for 500 woken 0 ambiguous 0 ranks unknown unknown unknown unknown",
+        "wait 2. waiting join: elapsed 200 closed 1 for 200 open 0 for 0 woken 1 ambiguous 0 ranks 200 200 200 200",
+        "wait 3. queued ready: elapsed 60 closed 2 for 80 open 0 for 0 woken 0 ambiguous 0 ranks 20 60 60 60",
+        "wait 4. ready wake: elapsed 50 closed 2 for 50 open 0 for 0 woken 0 ambiguous 0 ranks 20 30 30 30",
+        "wait 5. waiting channel_recv: elapsed 50 closed 1 for 50 open 0 for 0 woken 1 ambiguous 0 ranks 50 50 50 50",
+        "wait 6. ready spawn: elapsed 20 closed 2 for 20 open 0 for 0 woken 0 ambiguous 0 ranks 10 10 10 10",
+        "host 1. 700: summed 70 over 2, open 0, tasks 2, longest 50 in 501",
+        "window 1000",
+        "requests 2 others 0 ranks 400 800 800",
+        "limit 1. drain: rank 1 busy 900 to 900 of 0.9 summed 900 closed 1 open 0 unsure 0 items 3 bytes 0 costs 300 each 900 an interval",
+        "limit 2. head_run: rank unknown busy 420 to 420 of 0.42 summed 420 closed 1 open 1 unsure 0 items 4 bytes 100 costs unknown each unknown an interval",
+        "limit 3. log_dsync: rank unknown busy 400 to 400 of 0.4 summed 400 closed 1 open 0 unsure 0 items 1 bytes 0 costs 400 each 400 an interval",
+        "limit 4. serve: rank unknown busy 300 to 430 of 0.3 summed 400 closed 2 open 0 unsure 1 items 3 bytes 15 costs unknown each unknown an interval",
+        "duration 1. request request: summed 1200 closed 2 others 0 items 2 bytes 0 ranks 400 400 800 800 800",
+        "duration 2. drain task: summed 900 closed 1 others 0 items 3 bytes 0 ranks 900 900 900 900 900",
+        "duration 3. log_dsync group: summed 400 closed 1 others 0 items 1 bytes 0 ranks 400 400 400 400 400",
+        "duration 4. serve request: summed 400 closed 2 others 1 items 3 bytes 15 ranks unknown 200 unknown unknown unknown",
+        "duration 5. head_run batch: summed 300 closed 1 others 1 items 4 bytes 100 ranks unknown unknown unknown unknown unknown",
+        "slow 1. log_dsync: 400 or 0.5 of 1 requests",
+        "slow 2. head_run: 200 or 0.25 of 1 requests",
+        "slow 3. serve: 150 or 0.1875 of 1 requests",
+        "slow 4. unattributed: 50 or 0.0625 of 1 requests",
+        "counter 1. operations: 1000 or 1000000000 a second, 500 a request",
+        "counter 2. unit_claim_ready: 2 or 2000000 a second, 1 a request",
+        "counter 3. unit_post_ready: 2 or 2000000 a second, 1 a request",
+        "unit 3 blocked timer: 200 or 0.2 in 1 entries",
+        "unit 3 blocked wake: 400 or 0.4 in 1 entries",
+        "unit 3 runnable: 100 or 0.1 in 4 entries",
+        "unit 3 running: 300 or 0.3 in 5 entries",
+        "unit 3 slices runnable 1",
+        "unit 3 slices runnable ns 50",
+        "unit 3 slices runnable pending ns 50",
+        "unit 3 slices running 2",
+        "unit 3 slices running ns 140",
+        "unit 3 slices running pending ns 0",
+        "unit 4 running: 50 or 1 in 1 entries",
+        "unit 4 slices running 1",
+        "unit 4 slices running open 1",
+        "unit total 1. 3: 1000 in 11 entries, blocked 600, blocked timer 200, blocked vacate 0, blocked wake 400, runnable 100, running 300",
+        "unit total 2. 4: 50 in 1 entries, blocked 0, blocked timer 0, blocked vacate 0, blocked wake 0, runnable 0, running 50",
+        "handed over after join ns 200",
+        "handed over after join times 1",
+        "outside waiting on channel recv timer 50",
+        "path io 0",
+        "path of request 1200",
+        "path ready 50",
+        "path running 300",
+        "path unobserved 800",
+        "path waiting 50",
+        "path windows 2",
+    ]
+    for shape in join_shapes() {
+        check_joins(tasks, t, want, shape)
+    }
+}
