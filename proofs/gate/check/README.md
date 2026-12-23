@@ -48,7 +48,7 @@ proofs_check() {
         done
         echo '])'
     } > target/proofs-gate/exec.hdata
-    hirsel run proofs/gate/check --grant Stdout --grant Stderr \
+    hirsel run proofs/gate/check --grant Stdout --grant Stderr --grant Tasks \
         --grant "Exec=target/proofs-gate/exec.hdata $(IFS=,; echo "${names[*]}")" \
         --dir . --dir target/proofs-gate/tools -- --root "$PWD" --tools "$tools" "$@"
 }
@@ -143,7 +143,7 @@ the checker package, `proofs/checked-ir`, the `verify.json` files from
 and the installed tools.
 
 ```bash
-hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr \
+hirsel run proofs/gate/check --frozen --grant Stdout --grant Stderr --grant Tasks \
   --grant 'Exec=policy.hdata lake,recheck' --dir . --grant ReadOnlyDir=inputs -- \
   --root "$PWD" --tools "$PWD/inputs" lean evidence
 ```
@@ -217,7 +217,7 @@ unchanged through both commands.
 
 ```bash
 umask 022
-hirsel run proofs/gate/check --grant Stdout --grant Stderr \
+hirsel run proofs/gate/check --grant Stdout --grant Stderr --grant Tasks \
   --grant "Exec=target/producer-exec.hdata git,builder,recheck" \
   --dir . --dir target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
   lean produce --base "$base" --candidate "$head"
@@ -248,7 +248,7 @@ before admission. Use a fresh checkout for the gate if the candidate
 could change any files in it.
 
 ```bash
-hirsel run proofs/gate/check --grant Stdout --grant Stderr \
+hirsel run proofs/gate/check --grant Stdout --grant Stderr --grant Tasks \
   --grant "Exec=target/producer-exec.hdata git,lean,checker,recheck" \
   --dir . --grant ReadOnlyDir=target/proof-tools -- --root "$PWD" --tools "$PWD/target/proof-tools" \
   lean admission --base "$base" --candidate "$head"
@@ -372,7 +372,7 @@ rev=$(git rev-parse HEAD)
 run=$(mktemp -d target/repair.XXXXXXXX)
 policy="target/producer-exec.hdata git,builder,recheck"
 hirsel build proofs/gate/check --frozen --entry local/proofs_check@0/main/repair_benchmark \
-  --grant Stdout --grant Stderr --grant Clock --grant "Exec=$policy" \
+  --grant Stdout --grant Stderr --grant Tasks --grant Clock --grant "Exec=$policy" \
   --dir . --grant ReadOnlyDir=target/proof-tools -o "$run/trial"
 mkdir -p "$run/$rev/suggestion_controls"
 "$run/trial" "--hirsel-exec=$policy" "$PWD" "$PWD/target/proof-tools" \
