@@ -643,6 +643,9 @@ pub fn remarks_sidecar(
 
 fn sort_functions(mut fs: List[DebugFunction]) {
     for i in 1u64 .. list.len(fs) {
+        if fs[i - 1].start <= fs[i].start {
+            continue
+        }
         let cur = ir.dup(fs[i])
         let mut j = i
         while j > 0 && fs[j - 1].start > cur.start {
@@ -663,10 +666,31 @@ type DebugSources {
     generated: List[bool],
     lines: List[check.FileLines],
     bodies: List[DebugBody],
-    // The row of `bodies` and the first source byte of each definition, by task base.
+    // The rows of `bodies` and `texts` of each definition, by task base.
     body_ids: Map[u64, u64],
-    starts: Map[u64, Option[u32]],
+    text_ids: Map[u64, u64],
+    texts: List[BodyText],
 }
+
+// The text of a body and the last place found in it, from which the next search starts:
+// code mostly keeps the order it was written in.
+type BodyText: plain {
+    // Its first byte.
+    start: Option[u32],
+    // Whether a place in it was found. Until then the fields below hold nothing.
+    found: bool,
+    unit: u64,
+    file: u64,
+    line: u64,
+    at: u64,
+    column: u64
+}
+
+// How many lines a search goes from the last place found.
+const NEAR_LINES: u64 = 16
+
+// How far into a line a search counts characters itself.
+const NEAR_COLUMNS: u64 = 256
 
 fn debug_sources(m: source.syntax.Module) -> DebugSources {
     DebugSources(
@@ -678,7 +702,8 @@ fn debug_sources(m: source.syntax.Module) -> DebugSources {
         lines: ir.empty_list(),
         bodies: ir.empty_list(),
         body_ids: map.new(),
-        starts: map.new(),
+        text_ids: map.new(),
+        texts: ir.empty_list(),
     )
 }
 
@@ -746,22 +771,106 @@ pkg fn written_at(m: source.syntax.Module, c: check.Checked, i: u64) -> Option[u
     Some(source.syntax.expr_span(m, dropper.body).start)
 }
 
-// Where the body whose task sites count from `base` starts.
-fn body_start(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut d: DebugSources,
-    base: u64,
-) -> Option[u32] {
-    if let Some(known) = ir.map_get(d.starts, base) {
+// The row of `d.texts` for the body whose task sites count from `base`.
+fn body_text(m: source.syntax.Module, c: check.Checked, mut d: DebugSources, base: u64) -> u64 {
+    if let Some(known) = ir.map_get(d.text_ids, base) {
         return known
     }
     let start = match based_definition(c, base) {
         Some(i) => written_at(m, c, i),
         None => None,
     }
-    ir.map_insert(mut d.starts, base, start)
-    start
+    let id = list.len(d.texts)
+    ir.push(
+        mut d.texts,
+        BodyText(start: start, found: false, unit: 0, file: 0, line: 0, at: 0, column: 0),
+    )
+    ir.map_insert(mut d.text_ids, base, id)
+    id
+}
+
+// `debug_place` of byte `at - 1` of body `text`, or no place when `at` is zero.
+fn text_place(m: source.syntax.Module, mut d: DebugSources, text: u64, at: u64) -> DebugPlace {
+    let was = d.texts[text]
+    let start = match was.start {
+        Some(start) if at != 0 => start,
+        _ => return DebugPlace(file: 0, line: 0, column: 0),
+    }
+    let offset: u32 = start + ir.narrow(at - 1)
+    let to: u64 = int.widen(offset)
+    if was.found {
+        if was.file == 0 {
+            return DebugPlace(file: 0, line: 0, column: 0)
+        }
+        if to == was.at {
+            return DebugPlace(file: was.file, line: was.line, column: was.column)
+        }
+        if let Some((line, column)) = near_place(m, d, was, to) {
+            d.texts[text].line = line
+            d.texts[text].at = to
+            d.texts[text].column = column
+            return DebugPlace(file: was.file, line: line, column: column)
+        }
+    }
+    let place = debug_place(m, mut d, Some(offset))
+    d.texts[
+        text
+    ] = BodyText(
+        start: was.start,
+        found: true,
+        unit: check.source_file(m, offset),
+        file: place.file,
+        line: place.line,
+        at: to,
+        column: place.column,
+    )
+    place
+}
+
+// The line and column of source byte `to`, when it is close to the place `was` holds.
+fn near_place(
+    m: source.syntax.Module,
+    d: DebugSources,
+    was: BodyText,
+    to: u64,
+) -> Option[(u64, u64)] {
+    let unit = view m.units[was.unit]
+    if to <= unit.start || to >= unit.start + unit.len {
+        return None
+    }
+    let starts = view d.lines[was.unit].starts
+    let offset: u32 = ir.narrow(to)
+    let mut row = was.line - 1
+    let mut left = NEAR_LINES
+    while starts[row] > offset {
+        if left == 0 {
+            return None
+        }
+        left -= 1
+        row -= 1
+    }
+    while row + 1 < list.len(starts) && starts[row + 1] <= offset {
+        if left == 0 {
+            return None
+        }
+        left -= 1
+        row += 1
+    }
+    let line: u64 = int.widen(starts[row])
+    let (from, mut column) = if row + 1 == was.line && was.at <= to {
+        (was.at, was.column)
+    } else {
+        (line, 1u64)
+    }
+    if to - from > NEAR_COLUMNS {
+        return None
+    }
+    for i in from .. to {
+        if m.source[i] & 0xC0 != 0x80 {
+            column += 1
+        }
+    }
+    Some((row + 1, column))
 }
 
 fn debug_body(m: source.syntax.Module, c: check.Checked, mut d: DebugSources, base: u64) -> u64 {
@@ -803,7 +912,8 @@ fn site_offset(
         source.inlined[row - 1].base
     }
     let at = ir.task_site(source.base, source.inlined, site) - base
-    let offset = match body_start(m, c, mut d, base) {
+    let text = body_text(m, c, mut d, base)
+    let offset = match d.texts[text].start {
         Some(start) if at != 0 => Some(start + ir.narrow(at - 1)),
         _ => None,
     }
@@ -822,6 +932,21 @@ fn site_place(
     (debug_place(m, mut d, offset), row)
 }
 
+// `site_place` for code whose bodies have the rows `texts` of `d.texts`, its own first.
+fn row_place(
+    m: source.syntax.Module,
+    mut d: DebugSources,
+    texts: List[u64],
+    site: u32,
+) -> (DebugPlace, u64) {
+    let word: u64 = int.widen(site)
+    if list.len(texts) == 1 {
+        return (text_place(m, mut d, texts[0], word), 0)
+    }
+    let row = word >> ir.INLINE_SITE
+    (text_place(m, mut d, texts[row], word & ((1u64 << ir.INLINE_SITE) - 1)), row)
+}
+
 // The calls embedded in the code at `start` and where each stretch of it was written.
 fn debug_rows(
     m: source.syntax.Module,
@@ -836,9 +961,15 @@ fn debug_rows(
     if source.base == 0 {
         return (take calls, take rows)
     }
+    // The text of this body, then of each embedded one.
+    let mut texts: List[u64] = list.with_capacity(list.len(source.inlined) + 1)
+    ir.push(mut texts, body_text(m, c, mut d, source.base))
+    for row in source.inlined {
+        ir.push(mut texts, body_text(m, c, mut d, row.base))
+    }
     for k in 0u64 .. list.len(source.inlined) {
         let row = source.inlined[k]
-        let (place, within) = site_place(m, c, mut d, source, row.call)
+        let (place, within) = row_place(m, mut d, texts, row.call)
         // An embedded body only holds calls embedded after it.
         ir.push(
             mut calls,
@@ -857,7 +988,7 @@ fn debug_rows(
         let (place, within) = if r.at == 0 {
             (decl, 0u64)
         } else {
-            site_place(m, c, mut d, source, r.at)
+            row_place(m, mut d, texts, r.at)
         }
         let n = list.len(rows)
         if n == 0 || rows[n - 1].place != place || rows[n - 1].within != within {
@@ -1089,7 +1220,12 @@ fn call_spans(f: DebugFunction) -> List[DebugSpan] {
     let mut spans: List[DebugSpan] = ir.empty_list()
     let mut open: List[u64] = ir.empty_list()
     let mut chain: List[u64] = ir.empty_list()
+    let mut within = 0u64
     for r in f.rows {
+        if r.within == within {
+            continue
+        }
+        within = r.within
         list.clear(mut chain)
         let mut at = r.within
         while at != 0 {
