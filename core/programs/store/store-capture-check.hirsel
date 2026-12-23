@@ -348,7 +348,7 @@ fn check_prepared_pages(
     p: PreparedCapture,
     target: Option[Dir],
     fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
-) -> Result[CheckTotals, CheckError] waits {
+) -> Result[(CheckTotals, List[capture.CheckPack]), CheckError] waits {
     let mut summary = CheckTotals(scrubbed: 0, pages: 0, journal: 0, faults: 0, repeats: 0)
     let marked = bound bytes capture.check_scope(
         p.state,
@@ -387,19 +387,26 @@ fn check_prepared_pages(
             check_emit(take problem, mut summary, fault) ?=> CheckStore
         }
     }
-    let _ = take thorough
-    Ok(take summary)
+    let packs = match take thorough {
+        Some(capture.CheckWalk(packs: take packs, ..)) => take packs,
+        None => list.new(),
+    }
+    Ok((take summary, take packs))
 }
 
 fn check_checkpoint_pages(
     d: Dir,
     id: StoreId,
     record: manifest.PageManifest,
-) -> Result[(), Error] waits {
+    last: Option[u64],
+) -> Result[Option[PhysicalBytes], Error] waits {
     let prepared = PreparedCapture(
         purpose: Check,
         state: capture.prepare_checkpoint(d, id, record)?,
     )
+    if let Some(terminal) = last {
+        return Ok(Some(physical_pages(prepared, terminal)?))
+    }
     match check_prepared_pages(
         ignore_frame,
         prepared,
@@ -408,7 +415,7 @@ fn check_checkpoint_pages(
             Error(Corrupt(clone(found)))
         },
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(None),
         Error(CheckStore(take problem)) => Error(take problem),
         Error(CheckBudget(cause)) | Error(CheckRepeats(cause)) => Error(Full(Allocation(cause))),
     }
@@ -419,7 +426,8 @@ fn check_prepared(
     target: Option[Dir],
     fault: scoped[view] fn(Fault) -> Result[(), Error] waits,
 ) -> Result[(CheckTotals, u64), CheckError] waits {
-    let mut summary = check_prepared_pages(ignore_frame, p, target, fault)?
+    let (take totals, _) = check_prepared_pages(ignore_frame, p, target, fault)?
+    let mut summary = take totals
     let journal = bound bytes capture.check_scope(p.state, capture.capture_check_scratch(p.state)) {
         check_journal(mut p, target, mut summary.journal)
     }
@@ -468,7 +476,8 @@ fn checked_checkpoint(
     id: StoreId,
     record: manifest.PageManifest,
     directory: Option[(StoreId, Inline[u8, 32])],
-) -> Result[(pager.JournalReplay, bool), Error] waits {
+    last: Option[u64],
+) -> Result[(pager.JournalReplay, bool, Option[PhysicalBytes]), Error] waits {
     let mut repaired: Map[u64, ()] = map.new()
     let mut reader: Option[manifest.CheckpointReader] = None
     let lists = directory_list_roots(
@@ -482,7 +491,7 @@ fn checked_checkpoint(
         mut repaired,
     )?
     pager.check_listed_tiered_present(d, lists.packs)?
-    check_checkpoint_pages(d, id, record)?
+    let physical = check_checkpoint_pages(d, id, record, last)?
     pager.check_cold_indexes(d, id, lists.packs, record.next_stamp)?
     let mut graph = manifest.checked_holder_graph(d, id, record, lists)?
     let empty = page_layout.empty(0, 0, Collection)
@@ -530,7 +539,7 @@ fn checked_checkpoint(
     )?
     let mut replay = pager.journal_replay_manifest(take state, record)?
     replay.immutable = true
-    Ok((take replay, tiered))
+    Ok((take replay, tiered, take physical))
 }
 
 fn apply_capture_event(
@@ -583,4 +592,30 @@ fn checked_row_account(d: Dir, replay: pager.JournalReplay) -> Result[u64, Error
     let amount = result?
     closed?
     Ok(amount)
+}
+
+fn physical_pages(p: PreparedCapture, last: u64) -> Result[PhysicalBytes, Error] waits {
+    let reached = cell.new(0u64)
+    let blobs = cell.new(0u64)
+    match check_prepared_pages(
+        scoped fn(class: u8, frame: page_layout.LocatedFrame) -> Result[(), Error] {
+            let width: u64 = int.widen(frame.wire)
+            if class == 1 || class == 4 {
+                cell.set(blobs, capture.capture_add(cell.get(blobs), 16 + width))
+            }
+            cell.set(reached, capture.capture_add(cell.get(reached), 16 + width))
+            Ok(())
+        },
+        p,
+        None,
+        fn(found: Fault) -> Result[(), Error] {
+            Error(Corrupt(clone(found)))
+        },
+    ) {
+        Ok(
+            (_, take packs),
+        ) => capture.physical_bytes(p.state, packs, cell.get(reached), cell.get(blobs), last),
+        Error(CheckStore(take problem)) => Error(take problem),
+        Error(CheckBudget(cause)) | Error(CheckRepeats(cause)) => Error(Full(Allocation(cause))),
+    }
 }

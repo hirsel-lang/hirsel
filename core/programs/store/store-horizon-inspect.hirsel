@@ -87,6 +87,16 @@ pub type HorizonVerdict: codec + key + shareable + send =
     | HorizonUnbounded(List[String])
     | HorizonRefused(String)
 
+pub type PhysicalBytes: codec + key + shareable + send {
+    obsolete_packs: u64,
+    obsolete_blobs: u64,
+    obsolete_journals: u64,
+    replay: u64,
+    saved_replies: bool,
+    unlisted: u64,
+    unknown: Option[String]
+}
+
 /// Complete read-only erasure-horizon report for one Store lineage.
 pub type HorizonReport: codec + key + shareable + send {
     store: StoreId,
@@ -101,6 +111,7 @@ pub type HorizonReport: codec + key + shareable + send {
     tapes: List[HorizonTapeInfo],
     leases: List[HorizonLeaseInfo],
     versioning: HorizonBucketVersioning,
+    physical: Option[PhysicalBytes],
     state_inspected: bool
 }
 
@@ -230,11 +241,37 @@ fn directory_horizon_attempt(
     )? else {
         return Ok(None)
     }
+    let last = if list.len(walk.segments) == 0 {
+        0u64
+    } else {
+        walk.segments[list.len(walk.segments) - 1].seq
+    }
     let (
         take initial,
         _,
-    ) = checked_checkpoint(d, store_rep, record, Some((store_rep, std.sha256.hash(raw))))?
-    let replay = capture_scan(d, store_rep, None, take walk, take initial)?
+        take observed,
+    ) = checked_checkpoint(
+        d,
+        store_rep,
+        record,
+        Some((store_rep, std.sha256.hash(raw))),
+        Some(last),
+    )?
+    let mut physical = option.unwrap(take observed)
+    let stopped = walk.torn_tail
+    let (take replay, replayed) = capture_scan(d, store_rep, None, take walk, take initial)?
+    // Compare the files observed under the fence with the prefix actually
+    // consumed. A writer may have appended a pending transaction in between.
+    if physical.replay < replayed || (!stopped && physical.replay != replayed) {
+        physical.unknown = Some("journal extends beyond the observed durable boundary")
+    } else {
+        physical
+            .obsolete_journals = int.saturating_add(
+            physical.obsolete_journals,
+            physical.replay - replayed,
+        )
+    }
+    physical.replay = replayed
     let mut pins: List[HorizonPinInfo] = list.with_capacity(list.len(replay.state.pins))
     for held in replay.state.pins {
         list.push(
@@ -250,6 +287,8 @@ fn directory_horizon_attempt(
     let mut forks: List[HorizonForkInfo] = list.new()
     let mut head_version = 0u64
     for tip in replay.state.tips {
+        let (rows, _) = page_layout.totals(tip.roots.streams.root)
+        physical.saved_replies = physical.saved_replies || rows != 0
         if tip.id == 0 {
             head_version = tip.head
         } else {
@@ -281,6 +320,7 @@ fn directory_horizon_attempt(
         tapes: list.new(),
         leases: list.new(),
         versioning: NotApplicable,
+        physical: Some(take physical),
         state_inspected: false,
     )))
 }
@@ -465,6 +505,7 @@ pub fn inspect_bucket_horizon(
             tapes: list.new(),
             leases: list.new(),
             versioning: take versioning,
+            physical: None,
             state_inspected: false,
         ))
     }
@@ -516,6 +557,7 @@ pub fn inspect_bucket_horizon(
         tapes: list.new(),
         leases: list.new(),
         versioning: take versioning,
+        physical: None,
         state_inspected: false,
     ))
 }
@@ -529,6 +571,11 @@ pub fn horizon_evaluate(report: HorizonReport) -> HorizonVerdict {
         _ => (),
     }
     let mut unbounded: List[String] = list.new()
+    if let Some(physical) = view report.physical {
+        if physical.saved_replies {
+            list.push(mut unbounded, "stream replay and saved replies")
+        }
+    }
     if let Some(p) = view report.policy {
         if p.time_ms == 0 && (p.days != 0 || list.len(p.residuals) != 0) {
             list.push(mut unbounded, "horizon policy (no Fleet time)")
@@ -729,8 +776,16 @@ pub fn horizon_format(report: HorizonReport) -> String {
             why,
         ) => string.push(mut out, "bucket versioning: refused: \(why)\n"),
     }
+    if let Some(physical) = view report.physical {
+        string.push(mut out, physical_text(physical))
+    } else {
+        string.push(
+            mut out,
+            "physical state: unknown (Directory pack and journal inspection unavailable)\n",
+        )
+    }
     match horizon_evaluate(report) {
-        HorizonNone => string.push(mut out, "horizon: none\n"),
+        HorizonNone => string.push(mut out, "horizon: no logical holds observed\n"),
         HorizonAt(instant) => string.push(mut out, "horizon: \(instant)\n"),
         HorizonUnbounded(reasons) => {
             string.push(mut out, "horizon: unbounded (")
@@ -744,5 +799,37 @@ pub fn horizon_format(report: HorizonReport) -> String {
         },
         HorizonRefused(why) => string.push(mut out, "horizon: refused (\(why))\n"),
     }
+    take out
+}
+
+pub fn physical_text(physical: PhysicalBytes) -> String {
+    let mut out = string.new()
+    string.push(
+        mut out, "obsolete pack bytes: \(physical.obsolete_packs) (wire frames outside checkpoint roots, including envelopes)\n",
+    )
+    string.push(mut out, "  obsolete blob bytes: \(physical.obsolete_blobs) (included above)\n")
+    string.push(
+        mut out, "obsolete journal bytes: \(physical.obsolete_journals) (retired segments and excluded suffixes)\n",
+    )
+    string.push(
+        mut out, "journal replay bytes: \(physical.replay) (may include superseded values until checkpoint)\n",
+    )
+    string.push(
+        mut out, "unlisted pack bytes: \(physical.unlisted) (may be held by a journal or lease)\n",
+    )
+    if physical.saved_replies {
+        string.push(mut out, "logical hold: stream replay and saved replies\n")
+    }
+    if let Some(reason) = physical.unknown {
+        string.push(mut out, "physical state: unknown (\(reason))\n")
+    }
+    string.push(
+        mut out,
+        "Reachable frames can contain separator keys, index and projector rows, or retained history. Their contents are outside the byte count.\n",
+    )
+    string.push(
+        mut out,
+        "scope: Directory Store files only. Other Stores, external caches, earlier backups, filesystem slack and device storage are outside this check.\n",
+    )
     take out
 }

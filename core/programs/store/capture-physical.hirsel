@@ -1,0 +1,150 @@
+// The inventory has passed check_envelope. Only data frames contribute to
+// the byte balance. Pack headers, the Tiered index and the checkpoint index
+// are structural metadata. Each reachable frame cancels its own envelope
+// and wire payload exactly once, even when several holders share it.
+fn physical_unknown(mut total: store.PhysicalBytes, reason: String) {
+    if option.is_none(total.unknown) {
+        total.unknown = Some(clone(reason))
+    }
+}
+
+// Directory cleanup is the only authority to unlink. Here a file outside
+// the positive inventory may belong to a live journal, interrupted cut or
+// lease. Never infer that it can be deleted from absence in the list alone.
+fn physical_entry(
+    p: PreparedState,
+    packs: List[CheckPack],
+    last: u64,
+    mut total: store.PhysicalBytes,
+    kind: u8,
+    buf: Bytes,
+    from: u64,
+    end: u64,
+) -> Result[(), store.Error] waits {
+    let Some((journal, seq, suffix)) = manifest.parse_cleanup_filename(buf, from, end) else {
+        let name = list.slice(buf, from, end)
+        if name == b"EXPORT"
+            || name == b"LOCK"
+            || name == b"MANIFEST.a"
+            || name == b"MANIFEST.b"
+            || name == b"SCRUB" {
+            return Ok(())
+        }
+        // Never echo an arbitrary directory entry into operator output.
+        physical_unknown(
+            mut total,
+            "unclassified directory entry (including temporary or quarantined files)",
+        )
+        return Ok(())
+    }
+    if kind != 0 {
+        physical_unknown(mut total, "non-regular pack or journal entry")
+        return Ok(())
+    }
+    if journal {
+        if seq >= p.manifest.first_live {
+            let slot = seq - p.manifest.first_live
+            if seq > last {
+                physical_unknown(mut total, "journal outside the validated replay chain")
+                return Ok(())
+            }
+            if !suffix {
+                let path = manifest.journal_path(seq, "")?
+                let size = manifest.disk_io(host.stat(p.dir, path))?.size
+                let through = if slot < list.len(p.segments) {
+                    p.segments[slot].end
+                } else {
+                    size
+                }
+                if size < through || through < 72 {
+                    return Error(format.disk_fault(path, size, Truncated))
+                }
+                total.obsolete_journals = capture_add(total.obsolete_journals, size - through)
+                total.replay = capture_add(total.replay, through - 72)
+            }
+        } else {
+            let tail = if suffix {
+                ".end"
+            } else {
+                ""
+            }
+            let path = manifest.journal_path(seq, tail)?
+            let size = manifest.disk_io(host.stat(p.dir, path))?.size
+            total.obsolete_journals = capture_add(total.obsolete_journals, size)
+        }
+    } else {
+        if !suffix {
+            if let Some(index) = p.manifest.checkpoint {
+                if index.pack == seq {
+                    return Ok(())
+                }
+            }
+            if option.is_some(listed_pack_slot(packs, seq)) {
+                return Ok(())
+            }
+        }
+        let tail = if suffix {
+            ".tmp"
+        } else {
+            ""
+        }
+        let path = types.capacity(manifest.disk_path("p-", seq, tail))?
+        let size = manifest.disk_io(host.stat(p.dir, path))?.size
+        total.unlisted = capture_add(total.unlisted, size)
+        physical_unknown(mut total, path)
+    }
+    Ok(())
+}
+
+pkg fn physical_bytes(
+    p: PreparedState,
+    packs: List[CheckPack],
+    reached: u64,
+    blobs: u64,
+    last: u64,
+) -> Result[store.PhysicalBytes, store.Error] waits {
+    let mut emitted = 0u64
+    let mut blob_bytes = 0u64
+    for pack in packs {
+        let end = if pack.class < 3 {
+            pack.size
+        } else {
+            pack.payload_bytes
+        }
+        if end < 72 {
+            return Error(format.disk_fault(manifest.paged_pack_path(pack.seq)?, end, Truncated))
+        }
+        if pack.class == 1 || pack.class == 4 {
+            blob_bytes = capture_add(blob_bytes, end - 72)
+        }
+        emitted = capture_add(emitted, end - 72)
+    }
+    if blobs > blob_bytes || reached > emitted || emitted == 18446744073709551615u64 {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    let mut total = store.PhysicalBytes(
+        obsolete_packs: emitted - reached,
+        obsolete_blobs: blob_bytes - blobs,
+        obsolete_journals: 0,
+        replay: 0,
+        saved_replies: false,
+        unlisted: 0,
+        unknown: None,
+    )
+    let mut listing = manifest.disk_io(host.entries(p.dir, None))?
+    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
+    loop forever {
+        list.clear(mut buf)
+        if manifest.disk_io(host.next_entries(mut listing, mut buf))? == 0 {
+            break
+        }
+        let mut at = 0u64
+        while at < list.len(buf) limit list.len(buf) {
+            let size: u16 = list.word_le(buf, at + 1)
+            let end = at + 3 + int.widen(size)
+            physical_entry(p, packs, last, mut total, buf[at], buf, at + 3, end)?
+            at = end
+        }
+    }
+    Ok(take total)
+}
