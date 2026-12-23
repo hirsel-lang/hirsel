@@ -14,6 +14,11 @@ contract ([store](../core/std/api/store.md)).
 
 ## Recording builds
 
+On Linux x86-64 the kit builder stages a separate `toolchain/recording-shell`.
+The stage checks its digest and records the pin separately from `tasks-shell`.
+Ordinary images use the ordinary shell. Staging the recorder alone does
+not enable the recording commands.
+
 The compiler always applies its
 optimizations. Neither `--release` nor selecting a target or
 runtime archive enables capture. The compiler accepts `--set build.recording=false`
