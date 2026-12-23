@@ -40,12 +40,9 @@ import {OWNER, ROOM, seeding, type ClientLogs, type Failure, type LimitedInstall
   type LimitedTransport, type OutboxEntry, type PlaceEffect, type Release, type Resources, type Seed, type Stamps,
   type WireCounters} from './transport.ts';
 
-
 const now = () => Number(process.hrtime.bigint() / 1000n);
 const intentKey = (bytes: Uint8Array) => bytes.reduce((n, byte) => n << 8n | BigInt(byte), 0n);
 const equalBytes = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((byte, i) => byte === b[i]);
-
-// --- The Place's side of the wire ------------------------------------------------------------------------
 
 interface Stream { through: bigint | undefined; readonly replies: Map<bigint, WireOutcome> }
 type Unit = {readonly kind: 'content'; readonly publisher: number; readonly groups: Group[]; readonly round: Round}
@@ -566,8 +563,6 @@ export class Loopback implements LimitedTransport, Net {
   }
 }
 
-// --- The installation: a real Client plus the glue that reads it -----------------------------------------
-
 interface Durable {
   readonly id: string;
   readonly name: string;
@@ -853,8 +848,6 @@ export class RealInstallation implements LimitedInstallation {
     const inbox = (this.client as unknown as {inbox: {assembling?: {record: Uint8Array}}}).inbox;
     return {snapshots, snapshotBytes, assemblyBytes: inbox.assembling?.record.byteLength ?? 0};
   }
-
-  // --- Receive limits ---
 
   private instance(wire: number): Sub | undefined {
     for (const handle of this.feeds.handles()) {

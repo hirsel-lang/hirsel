@@ -30,8 +30,8 @@ export type Decision<R> = {readonly tag: 'Ok'; readonly value: R} | {readonly ta
 export type CardKey = readonly [bigint, bigint];
 export type CommentKey = readonly [bigint, bigint, bigint];
 
-// The local view shapes the Compiler generates for `board_window`, `board_all` and `board_tally`
-// (`ts_local.rs` `Shape{i}`): `cards` discloses its public interval, `comments` does not.
+// The local view shapes the Compiler generates for `board_window`, `board_all` and `board_tally`:
+// `cards` discloses its public interval, `comments` does not.
 type BoardSlots = {
   readonly cards: {readonly row: Card; readonly key: CardKey; readonly kind: 'table'; readonly disclosed: true};
   readonly comments: {readonly row: Comment; readonly key: CommentKey; readonly kind: 'table'; readonly disclosed: false};

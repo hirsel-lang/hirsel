@@ -55,8 +55,6 @@ export function served(): Served | undefined {
   return place;
 }
 
-// --- The generated bindings ------------------------------------------------------------------------------
-
 interface Codec { encode(value: unknown): Uint8Array; decode(bytes: Uint8Array): unknown }
 interface Stub { readonly key: string; readonly name: string; readonly kind: 'query' | 'transact'; readonly want: Options['wants'][number];
   readonly args: Codec; readonly result: Codec }
@@ -131,8 +129,6 @@ function generatedBinding(g: Generated, codec: Codecs): Binding & {query(kind: k
     query,
   };
 }
-
-// --- The relay between one installation and the Place ----------------------------------------------------
 
 type Batch = Extract<Frame, {tag: 'Batch'}>['values'];
 interface Unit { readonly kind: 'content' | 'fate'; readonly publisher: number; readonly version: bigint; readonly batch: Batch }
@@ -366,8 +362,6 @@ class Relay implements Wire {
     return publisher;
   }
 }
-
-// --- The transport ---------------------------------------------------------------------------------------
 
 export async function seedBoard(client: Client, b: Binding, seed: Seed) {
   for (const [command, args] of seeding(seed)) {

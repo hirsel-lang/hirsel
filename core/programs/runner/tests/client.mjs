@@ -1038,7 +1038,7 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
     await h.time.advance(1000);
     assert.equal(posts,1);assert.equal(effects,1);
   };
-  // Ruling 2A: an unmarked empty 403 is a binding denial or an unmarked NotAllowed with identical
+  // An unmarked empty 403 is a binding denial or an unmarked NotAllowed with identical
   // bytes. It is Forbidden, proves neither dispatch nor its absence, and keeps credential and key.
   tests.http_403_forbidden_keeps_key_and_credential=async()=>{
     const c=source(),sent=[],answers=[];
