@@ -13,7 +13,7 @@ is pinned separately in the lock files.
 | acme, certs, dns_cloudflare, dns_records, dns_route53 | [certs](https://github.com/hirsel-lang/certs/tree/661102109cfe0b5231629eaa5751048fb347862f) |
 | doc | [doc](https://github.com/hirsel-lang/doc/tree/614891f7b7a63f4c99582b07303bb5fb4e657eb4) |
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
-| git | [git](https://github.com/hirsel-lang/git/tree/5fff03dcd6de62c1e76a9f351a07a0d873fc14b4) |
+| git | [git](https://github.com/hirsel-lang/git/tree/e58e818c020b65230e40780fd2de7ad0a748438c) |
 | h2 | [h2](https://github.com/hirsel-lang/h2/tree/7a395dc412c3b6563e2db16bc6fb5f164c234431) |
 | h3 | [h3](https://github.com/hirsel-lang/h3/tree/3e0d1f958a3ba1e9f7fc7418d20b60646938cf9b) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
