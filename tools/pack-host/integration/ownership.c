@@ -4,11 +4,14 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -357,6 +360,69 @@ static void bound_code(void) {
     backing(&old, false);
 }
 
+static int listeners[2];
+static uint16_t tcp_port;
+
+// NET-7: TCP halves become their socket again. A Unix stream's halves come back unchanged.
+static uint8_t rejoin(HirselCoreContext *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *result) {
+    assert(config->grants_len == 1 && !result->kind);
+    uint64_t net = config->grants[0];
+    HirselCoreBuffer label = {(uint8_t *)"peer", 4, 4}, path = {(uint8_t *)"peer.sock", 9, 9};
+    for (int tcp = 0; tcp < 2; tcp++) {
+        HirselCoreHostOutcome s = tcp
+            ? hirsel_core_host_connect(ctx, net, 0, 0, INADDR_LOOPBACK, tcp_port, 0, 0, 0, 0)
+            : hirsel_core_host_connect_unix(ctx, net, &label, &path, 0, 0, 0, 0);
+        assert(!s.error.tag && !s.status);
+        int peer = accept4(listeners[tcp], NULL, NULL, SOCK_CLOEXEC);
+        assert(peer >= 0);
+        HirselCoreHostOutcome halves = hirsel_core_net_split(ctx, s.value, 0);
+        assert(!halves.error.tag);
+        HirselCoreHostOutcome joined = hirsel_core_net_join(ctx, halves.value, halves.written, 0);
+        if (tcp) {
+            assert(!joined.error.tag && joined.value == s.value);
+            halves = hirsel_core_net_split(ctx, joined.value, 0);
+            assert(!halves.error.tag);
+        } else {
+            assert(joined.error.tag == 1);
+            assert(joined.value == halves.value && joined.written == halves.written);
+        }
+        uint8_t sent = '>', got = 0;
+        HirselCoreBuffer out = {&sent, 1, 1}, none = {0}, in = {&got, 0, 1};
+        assert(hirsel_core_host_send_pair(ctx, halves.written, &out, &none, 0, 0, 0, 0).written == 1);
+        assert(read(peer, &got, 1) == 1 && got == '>');
+        assert(write(peer, "<", 1) == 1);
+        assert(hirsel_core_host_recv_bounded(ctx, halves.value, &in, 1, 0, 0, 0, 0).written == 1 && got == '<');
+        hirsel_core_socket_drop(ctx, halves.value);
+        hirsel_core_socket_drop(ctx, halves.written);
+        assert(read(peer, &got, 1) == 0 && !close(peer));
+    }
+    return 0;
+}
+
+static void joins(void) {
+    struct sockaddr_un local = {.sun_family = AF_UNIX, .sun_path = "peer.sock"};
+    struct sockaddr_in loopback = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t size = sizeof loopback;
+    listeners[0] = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    listeners[1] = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    assert(!bind(listeners[0], (void *)&local, sizeof local) && !listen(listeners[0], 1));
+    assert(!bind(listeners[1], (void *)&loopback, size) && !listen(listeners[1], 1));
+    assert(!getsockname(listeners[1], (void *)&loopback, &size));
+    tcp_port = ntohs(loopback.sin_port);
+    const HirselCoreNetRule rules[] = {
+        {.dir = 0, .lo = INADDR_LOOPBACK, .bits = 32, .first = tcp_port, .last = tcp_port},
+        {.dir = 4, .hi = 4, .patterns = (const uint8_t *)"peerpeer.sock", .patterns_len = 13},
+        {.dir = 5, .hi = 4, .patterns = (const uint8_t *)"peer.", .patterns_len = 5},
+    };
+    const HirselCoreEntryRequirement net = {.kind = 1};
+    const HirselCoreOsConfig launch = {.root_limit = 8 << 20, .grant_mask = 1 << 1,
+        .parameters = &net, .parameters_len = 1,
+        .net_rules = rules, .net_rules_len = sizeof rules / sizeof *rules};
+    assert(!hirsel_core_os_run(&launch, NULL, rejoin));
+    assert(!close(listeners[0]) && !close(listeners[1]) && !unlink("peer.sock"));
+    puts("TCP halves rejoined, and a Unix stream's halves stayed apart and still carried bytes both ways");
+}
+
 int main(void) {
     start(&old, 1);
     uint64_t answer;
@@ -402,5 +468,6 @@ int main(void) {
     puts("post-fork Held across two pools, child cleanup and reap on explicit drop and shutdown");
     bound_code();
     puts("code.bind and code.share retain a retired Place descriptor through final code.drop");
+    joins();
     puts("automatic cross-Place literal, cause and Held, 41 to 42, checkout drop and shutdown reclaimed both bands and fds");
 }
