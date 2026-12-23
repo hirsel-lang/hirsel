@@ -693,9 +693,6 @@ pub fn remarks_sidecar(
 
 fn sort_functions(mut fs: List[DebugFunction]) {
     for i in 1u64 .. list.len(fs) {
-        if fs[i - 1].start <= fs[i].start {
-            continue
-        }
         let cur = ir.dup(fs[i])
         let mut j = i
         while j > 0 && fs[j - 1].start > cur.start {
@@ -1123,28 +1120,32 @@ fn debug_string(mut strs: Bytes, mut at: Map[String, u32], text: String) -> u32 
     v
 }
 
+// An embedded call's stretch of code: how many entries it is inside, and whether any are inside it.
+type DebugSpan {
+    call: u64,
+    start: u64,
+    end: u64,
+    depth: u64,
+    holds: bool
+}
+
 // Ends the open embedded calls past the first `keep` at text offset `pc`.
-fn close_calls(mut info: Bytes, mut open: List[(u64, u64, u64)], keep: u64, pc: u64) {
+fn close_calls(mut spans: List[DebugSpan], mut open: List[u64], keep: u64, pc: u64) {
     while list.len(open) > keep {
-        let Some((_, from, field)) = ir.pop(mut open) else {
+        let Some(at) = ir.pop(mut open) else {
             return
         }
-        ir.put_byte(mut info, 0u8)
-        set_u32_le(mut info, field, int.truncate(pc - from))
+        spans[at].end = pc
     }
 }
 
-// One entry for each stretch of `f` inside an embedded call, nested as the calls are.
-fn put_calls(
-    mut info: Bytes,
-    f: DebugFunction,
-    bodies: List[u32],
-    text: u64,
-    mut places: List[(u64, u64)],
-) {
-    let mut open: List[(u64, u64, u64)] = ir.empty_list()
+// Each stretch of `f` inside an embedded call, an outer one before those in it.
+fn call_spans(f: DebugFunction) -> List[DebugSpan] {
+    let mut spans: List[DebugSpan] = ir.empty_list()
+    let mut open: List[u64] = ir.empty_list()
+    let mut chain: List[u64] = ir.empty_list()
     for r in f.rows {
-        let mut chain: List[u64] = ir.empty_list()
+        list.clear(mut chain)
         let mut at = r.within
         while at != 0 {
             ir.push(mut chain, at)
@@ -1153,34 +1154,72 @@ fn put_calls(
         // The chain runs from the innermost call out.
         let deep = list.len(chain)
         let mut keep = 0u64
-        while keep < list.len(open) && keep < deep && open[keep].0 == chain[deep - 1 - keep] {
+        while keep < list.len(open)
+            && keep < deep
+            && spans[open[keep]].call == chain[deep - 1 - keep] {
             keep += 1
         }
-        close_calls(mut info, mut open, keep, r.start)
+        close_calls(mut spans, mut open, keep, r.start)
         for k in keep .. deep {
-            let id = chain[deep - 1 - k]
-            let call = view f.calls[id - 1]
-            ir.put_byte(
-                mut info,
-                if call.place.file == 0 {
-                    9u8
-                } else {
-                    8u8
-                },
-            )
-            ir.put_word_le(mut info, bodies[call.body])
-            ir.push(mut places, (DEBUG_INFO, list.len(info)))
-            ir.put_word_le(mut info, text + r.start)
-            ir.push(mut open, (id, r.start, list.len(info)))
-            ir.put_word_le(mut info, 0u32)
-            if call.place.file != 0 {
-                put_uleb(mut info, call.place.file)
-                put_uleb(mut info, call.place.line)
-                put_uleb(mut info, call.place.column)
+            if k != 0 {
+                spans[open[k - 1]].holds = true
             }
+            ir.push(mut open, list.len(spans))
+            ir.push(
+                mut spans,
+                DebugSpan(
+                    call: chain[deep - 1 - k],
+                    start: r.start,
+                    end: r.start,
+                    depth: k,
+                    holds: false,
+                ),
+            )
         }
     }
-    close_calls(mut info, mut open, 0, f.start + f.len)
+    close_calls(mut spans, mut open, 0, f.start + f.len)
+    take spans
+}
+
+// One entry for each stretch of `f` inside an embedded call, nested as the calls are.
+fn put_calls(
+    mut info: Bytes,
+    f: DebugFunction,
+    bodies: List[u64],
+    text: u64,
+    mut places: List[(u64, u64)],
+) {
+    let mut depth = 0u64
+    for s in call_spans(f) {
+        while depth > s.depth {
+            ir.put_byte(mut info, 0u8)
+            depth -= 1
+        }
+        let call = view f.calls[s.call - 1]
+        let mut code = if call.place.file == 0 {
+            9u8
+        } else {
+            8u8
+        }
+        if s.holds {
+            code += 2
+            depth += 1
+        }
+        ir.put_byte(mut info, code)
+        put_uleb(mut info, bodies[call.body])
+        ir.push(mut places, (DEBUG_INFO, list.len(info)))
+        ir.put_word_le(mut info, text + s.start)
+        put_uleb(mut info, s.end - s.start)
+        if call.place.file != 0 {
+            put_uleb(mut info, call.place.file)
+            put_uleb(mut info, call.place.line)
+            put_uleb(mut info, call.place.column)
+        }
+    }
+    while depth > 0 {
+        ir.put_byte(mut info, 0u8)
+        depth -= 1
+    }
 }
 
 // The places of `.debug_info` and `.debug_line` among the sections `dwarf_sections` returns.
@@ -1199,13 +1238,14 @@ fn dwarf_sections(
 ) -> List[(String, Bytes)] {
     // 1: compile_unit with children, producer, name and comp_dir strings,
     // stmt_list, low_pc and a data8 length. 2: subprogram with a strp name,
-    // low_pc, a data4 length and udata declaration file and line. Generated
+    // low_pc, a udata length and udata declaration file and line. Generated
     // subprograms use 3 without a declaration: DWARF 4 file ids start at one. 4 and 5 are
     // 2 and 3 with children. 6: an embedded definition's name, inline mark and udata
-    // declaration file and line, or 7 without a declaration. 8: an embedded call's ref4
-    // definition, low_pc, data4 length and udata file, line and column, or 9 without them.
+    // declaration file and line, or 7 without a declaration. 8: an embedded call's
+    // ref_udata definition, low_pc, udata length, file, line and column, or 9 without the
+    // place. 10 and 11 are 8 and 9 with children.
     let unit = b"\x01\x11\x01\x25\x08\x03\x08\x1b\x08\x10\x17\x11\x01\x12\x07\0\0"
-    let named = b"\x03\x0e\x11\x01\x12\x06"
+    let named = b"\x03\x0e\x11\x01\x12\x0f"
     let declared = b"\x3a\x0f\x3b\x0f"
     let mut abbrev: Bytes = ir.empty_list()
     ir.put_bytes(mut abbrev, unit)
@@ -1234,10 +1274,19 @@ fn dwarf_sections(
         }
         ir.put_bytes(mut abbrev, b"\0\0")
     }
-    for code in 8u8 .. 10 {
-        ir.put_bytes3(mut abbrev, code, 0x1D, 1)
-        ir.put_bytes(mut abbrev, b"\x31\x13\x11\x01\x12\x06")
-        if code == 8 {
+    for code in 8u8 .. 12 {
+        ir.put_bytes3(
+            mut abbrev,
+            code,
+            0x1D,
+            if code >= 10 {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        ir.put_bytes(mut abbrev, b"\x31\x15\x11\x01\x12\x0f")
+        if code & 1 == 0 {
             ir.put_bytes(mut abbrev, b"\x58\x0f\x59\x0f\x57\x0f")
         }
         ir.put_bytes(mut abbrev, b"\0\0")
@@ -1258,9 +1307,9 @@ fn dwarf_sections(
     ir.push(mut places, (DEBUG_INFO, list.len(info)))
     ir.put_word_le(mut info, text)
     ir.put_word_le(mut info, text_len)
-    let mut bodies: List[u32] = ir.empty_list()
+    let mut bodies: List[u64] = ir.empty_list()
     for b in d.bodies {
-        ir.push(mut bodies, int.truncate(list.len(info)))
+        ir.push(mut bodies, list.len(info))
         let name = debug_string(mut strs, mut str_at, b.name)
         ir.put_byte(
             mut info,
@@ -1279,7 +1328,6 @@ fn dwarf_sections(
     }
     for f in d.functions {
         let name = debug_string(mut strs, mut str_at, f.name)
-        let len: u32 = int.truncate(f.len)
         let mut holds = false
         for r in f.rows {
             holds = holds || r.within != 0
@@ -1296,7 +1344,7 @@ fn dwarf_sections(
         ir.put_word_le(mut info, name)
         ir.push(mut places, (DEBUG_INFO, list.len(info)))
         ir.put_word_le(mut info, text + f.start)
-        ir.put_word_le(mut info, len)
+        put_uleb(mut info, f.len)
         if f.file != 0 {
             put_uleb(mut info, f.file)
             put_uleb(mut info, f.line)
