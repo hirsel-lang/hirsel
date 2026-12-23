@@ -24,6 +24,11 @@ type TestSim {
     skews: u64,
     trace: u64,
     tasks: u64,
+    due: u64,
+    round: u64,
+    epoch: u64,
+    timers: u64,
+    watching: u64,
 }
 
 // HIRSEL_TEST_SIM_UNTIL_NS
@@ -326,8 +331,9 @@ fn test_spawn(ctx: u64, t: u64, unit: bool) noalloc {
     let p = test_sim(ctx)
     if p != 0 {
         let sim = rt.borrow_mut(TestSim, p)
-        // Test-only tail beyond the 192-byte task record. The ordinary
-        // record belongs to the live wait protocol and tape scheduler.
+        // Test-only tail beyond the 192-byte task record: +192 the serial,
+        // +200 the PCT priority, +208 the virtual deadline of a parked word
+        // and +216 the last idle round polled, shifted over a pick's mark.
         sim.serial = sim.serial + 1
         rt.store64(t + 192, sim.serial)
         if sim.capture != 0 {
@@ -403,51 +409,50 @@ fn test_pct(p: u64, head: u64) -> u64 noalloc {
     let mut index = 0
     let mut i = 0
     while t != 0 {
-        if rt.load64(t + 200) == 0 {
-            rt.store64(t + 200, test_priority(rng) | 0x8000000000000000)
-        }
-        if rt.load64(t + 192) == sim.last {
-            let mut j = 0
-            while j + 1 < sim.strategy {
-                let at = changes + j * 8
-                if rt.load64(at) != 0 && rt.load64(at) <= sim.step + 1 {
-                    rt.store64(t + 200, 0x7fffffffffffffff - sim.step)
-                    rt.store64(at, 0)
-                }
-                j = j + 1
+        if test_marked(t) {
+            if rt.load64(t + 200) == 0 {
+                rt.store64(t + 200, test_priority(rng) | 0x8000000000000000)
             }
+            if rt.load64(t + 192) == sim.last {
+                let mut j = 0
+                while j + 1 < sim.strategy {
+                    let at = changes + j * 8
+                    if rt.load64(at) != 0 && rt.load64(at) <= sim.step + 1 {
+                        rt.store64(t + 200, 0x7fffffffffffffff - sim.step)
+                        rt.store64(at, 0)
+                    }
+                    j = j + 1
+                }
+            }
+            if rt.load64(t + 200) > best {
+                best = rt.load64(t + 200)
+                index = i
+            }
+            i = i + 1
         }
-        if rt.load64(t + 200) > best {
-            best = rt.load64(t + 200)
-            index = i
-        }
-        i = i + 1
         t = rt.load64(t + 8)
     }
     index
 }
 
-// Every 32nd seeded turn gives the oldest waiter a chance to resume even
-// if a high-priority task keeps yielding while it waits for that peer.
+// Every 32nd seeded turn gives the oldest runnable task a chance to resume
+// even if a high-priority task keeps yielding while it waits for that peer.
 // Requeueing a yielded continuation puts it behind its peers. FIFO is the
 // progress-preserving default for a sparse script. Record all deviations.
+// Zero means that every queued task is blocked. Each kernel supplies
+// test_ready and test_marked, which decide the choices.
 @private_kernel
-fn test_pick(q: u64) -> u64 noalloc {
+fn test_choose(p: u64, q: u64) -> u64 noalloc {
     let head = rt.load64(q)
-    let mut chosen = head
-    let p = if head == 0 {
-        0
-    } else {
-        test_sim(rt.load64(head + 16))
-    }
-    if p != 0 {
-        let sim = rt.borrow_mut(TestSim, p)
-        let script = p + rt.offset_of(TestSim, script)
-        let s = rt.borrow_mut(TestScript, script)
-        let rng = p + rt.offset_of(TestSim, rng)
-        let mut n = 0
+    let ctx = rt.load64(head + 16)
+    let sim = rt.borrow_mut(TestSim, p)
+    let script = p + rt.offset_of(TestSim, script)
+    let s = rt.borrow_mut(TestScript, script)
+    let rng = p + rt.offset_of(TestSim, rng)
+    let n = test_ready(p, q)
+    let mut chosen = 0
+    if n != 0 {
         let mut last = 0xffffffffffffffff
-        let mut t = head
         let choices = sim.eligible
         let guarded = (sim.step & 31) == 31
         let start = if choices != 0 {
@@ -461,17 +466,21 @@ fn test_pick(q: u64) -> u64 noalloc {
             }
             literal(choices, 91, 1)
         }
+        let mut t = head
+        let mut i = 0
         while t != 0 {
-            if choices != 0 && (n == 0 || !guarded) {
-                if n != 0 {
-                    literal(choices, 44, 1)
+            if test_marked(t) {
+                if choices != 0 && (i == 0 || !guarded) {
+                    if i != 0 {
+                        literal(choices, 44, 1)
+                    }
+                    digits(choices, rt.load64(t + 192), 10)
                 }
-                digits(choices, rt.load64(t + 192), 10)
+                if rt.load64(t + 192) == sim.last {
+                    last = i
+                }
+                i = i + 1
             }
-            if rt.load64(t + 192) == sim.last {
-                last = n
-            }
-            n = n + 1
             t = rt.load64(t + 8)
         }
         if choices != 0 {
@@ -505,20 +514,18 @@ fn test_pick(q: u64) -> u64 noalloc {
                 index = test_pct(p, head)
             }
         }
-        if index != 0 {
-            let mut prev = head
-            let mut i = 1
-            while i < index {
-                prev = rt.load64(prev + 8)
+        chosen = head
+        i = 0
+        while i < index || !test_marked(chosen) {
+            if test_marked(chosen) {
                 i = i + 1
             }
-            chosen = rt.load64(prev + 8)
-            rt.store64(prev + 8, rt.load64(chosen + 8))
-            if rt.load64(q + 8) == chosen {
-                rt.store64(q + 8, prev)
-            }
-            rt.store64(chosen + 8, head)
-            rt.store64(q, chosen)
+            chosen = rt.load64(chosen + 8)
+        }
+        if sim.watching != 0 {
+            rt.store64(chosen + 216, sim.round << 1)
+        } else {
+            sim.round = sim.round + 1
         }
         let id = rt.load64(chosen + 192)
         if last < n && last != index {

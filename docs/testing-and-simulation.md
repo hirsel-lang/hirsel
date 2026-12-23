@@ -98,9 +98,11 @@ Keep the scenario, provider inputs, fault plan and skew policy fixed. Use
 script replay and minimization cannot be combined with exploration.
 
 Each test starts in a fresh child for each path. The runner follows the
-ready queue by default. It records the eligible task identities in queue
-order at each choice, including the forced oldest waiter every 32nd turn.
-A replayed prefix must see exactly those identities again. The
+ready queue by default. A task blocked on a wait is not a choice until its
+word is set, its deadline passes or it is cancelled. The runner records the
+eligible task identities in queue order at each choice, including the
+oldest runnable task forced every 32nd turn. A replayed prefix must see
+exactly those identities again. The
 [in-process simulator](../runtime/hirsel-rt-sim/README.md) also offers
 typed Unit, lane and event choices. Both use the same search. It finishes
 all schedules at a lower deviation count before visiting the next count.

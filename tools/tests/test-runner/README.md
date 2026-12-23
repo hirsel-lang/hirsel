@@ -15,7 +15,7 @@ printf 'exec_v1.Policy(profiles: [("hirsel", Profile(image: "%s", argv0: "hirsel
   "$h" "$HOME" "${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel}" "$PWD/$work/files" > "$work/exec.hdata"
 "$h" run tools/tests/test-runner --frozen --grant Tasks --grant Stderr \
   --grant "Exec=$work/exec.hdata hirsel" --dir . --dir "$work/files" -- "$PWD/$work/files" \
-  evidence race shell repro reduction starvation laws \
+  evidence race explore shell repro reduction starvation laws \
   coverage_seeds coverage_laws coverage_runs coverage_targets corpus rebind entry timeouts
 ```
 
@@ -27,6 +27,7 @@ Nightly runs these:
 |---|---|
 | `evidence` | A test keeps its verdict and simulation record alone, grouped and at one seed. A missing record never passes. A missing grant is refused before execution. |
 | `race` | Sixteen uniform seeds find both orders of a race, and the printed command repeats the failure and its record. |
+| `explore` | Exploration visits the known schedules of three senders, stops at its bounds and replays the failure it finds. Schedules around a blocked task close, time stops at the earliest deadline and cancellation wakes a waiter. |
 | `shell` | A simulated selection publishes a record when no test takes `Tasks`. |
 | `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
 | `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. One too long for a token keeps its failure and the other runs. |
@@ -43,7 +44,7 @@ Nightly runs these:
 
 `corpus` and `rebind` need a `hirsel` built from `eb103fb190` or later. An older one exits 70 with
 "test is not served by the Hirsel command line yet". `entry` and `timeouts` need one whose
-`hirsel check --help` lists `--compile-timeout`. At `21809613c1` all fifteen checks pass.
+`hirsel check --help` lists `--compile-timeout`. At `21809613c1` the other fifteen checks pass.
 
 `starvation` cuts a run at its start to leave two ready Units unrun. That run already fails. A run
 that exits 0 cannot starve: a parent waits for every child it drops or cancels

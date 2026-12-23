@@ -50,6 +50,26 @@ observations, legal choices, provider evidence, trace and complete script.
 `Drift` withholds the token. Raw sparse replay follows explicit overrides,
 so it alone cannot establish that a path obeys the profile.
 
+## Blocked tasks and virtual time
+
+A simulated child schedules only tasks that can use a turn. The
+[scheduler](bare/test_schedule.hirsel) shares the native rule in
+[`sleeping`](../hirsel-direct-shells/kernel/wait.hirsel): a parked task is
+eligible once its word is set, its deadline passes or it is cancelled.
+Draws, PCT priorities, change points, the oldest-task guard every 32nd turn
+and the recorded `eligible` rows all index that filtered set in queue
+order. A blocked task keeps its place in the queue.
+
+A task watching for a quiet run is eligible when activity changes. If only
+such watchers remain, each gets one turn a round. When every task and the
+dispatcher are blocked, virtual time moves to the earliest parked deadline.
+With no deadline the run ends as `SimDeadlock`. Time does not pass a parked
+deadline while outside work is pending. A sleep on the entry clock moves
+time at once and takes no turn.
+
+The launcher's kernel has no wait words. Its waits poll, so
+[every queued task](bare/polling.hirsel) is a choice there.
+
 ## Child controls
 
 The [child contract](../hirsel-rt-kernel/bare/test_hooks.hirsel) reserves
@@ -58,6 +78,8 @@ child. Compare the hit flag and the exact prefix against the baseline. A
 miss publishes the observed events with hit zero and exits 103.
 
 Check the replay token against the test image digest before launching.
+The image links the scheduler, so a token from another scheduler has
+another digest and is refused.
 The token supplies its own seed. An unreachable turn or skew, or a choice
 outside the ready set, exits 103 even with capture enabled. Compare the
 resulting trace digest with the recording to verify the whole schedule.

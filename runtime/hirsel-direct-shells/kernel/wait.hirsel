@@ -51,13 +51,23 @@ fn sleeping(t: u64, clock: u64) -> bool noalloc {
     let word = rt.load64(t + 184)
     let ctx = rt.load64(t + 16)
     let target = rt.load64(t + 176)
+    let due = rt.load64(t + 168)
     (
         (word != 0 && !predicate_ready(word))
-            || (target != 0 && test_sim(ctx) == 0 && rt.atomic_load64(target + 40, Acquire) == 0)
+            || (target != 0 && rt.atomic_load64(target + 40, Acquire) == 0)
     )
         && !shared_pending(ctx)
         && hirsel_core_cancel_visible(ctx) == 0u8
-        && (rt.load64(t + 168) == 0xffffffffffffffff || pass_nanos(clock) < rt.load64(t + 168))
+        && (
+            due == 0xffffffffffffffff
+                || (
+                    if due == 0 {
+                        test_pending(t)
+                    } else {
+                        pass_nanos(clock) < due
+                    }
+                )
+        )
 }
 
 @private_kernel
@@ -107,16 +117,14 @@ fn park_wait_kind(ctx: u64, word: u64, clock: u64, deadline: u64, kind: u64) noa
     wait_on(ctx, 0, 0)
 }
 
-// Park until the word is set or host time reaches the deadline. The caller
-// decides whether the run counts as quiet meanwhile.
+// Park until the word is set or host time reaches the deadline. In a
+// simulation the deadline is virtual time. The caller decides whether the
+// run counts as quiet meanwhile.
 @private_kernel
 fn park_word(ctx: u64, word: u64, at: u64) noalloc {
     let t = rt.load64(ctx + 232)
     if test_sim(ctx) != 0 {
-        if at == 0xffffffffffffffff {
-            check_deadlock(ctx)
-        }
-        turn(ctx)
+        test_park(ctx, word, at)
     } else if t != 0 {
         rt.store64(t + 184, word)
         rt.store64(t + 168, at)
@@ -148,4 +156,145 @@ fn signal_predicate(ctx: u64, word: u64) noalloc {
     rt.atomic_store64(word, 1, Release)
     notify_unit(ctx)
     promote_task(ctx)
+}
+
+@private_kernel
+fn test_pending(t: u64) -> bool noalloc {
+    let p = test_sim(rt.load64(t + 16))
+    p != 0 && rt.borrow(TestSim, p).time < rt.load64(t + 208)
+}
+
+// Virtual time cannot order itself against work outside the run. While such
+// work is pending, time stands still and a new timed wait polls.
+@private_kernel
+fn test_outside(ctx: u64) -> bool noalloc {
+    waits_outside(ctx) || active_io(ctx)
+}
+
+@private_kernel
+fn test_park(ctx: u64, word: u64, at: u64) noalloc {
+    let due = if at != 0xffffffffffffffff && test_outside(ctx) {
+        0
+    } else {
+        at
+    }
+    let t = rt.load64(ctx + 232)
+    if t != 0 {
+        rt.store64(t + 208, due)
+        rt.store64(t + 184, word)
+        turn(ctx)
+        rt.store64(t + 184, 0)
+        rt.store64(t + 208, 0)
+    } else {
+        let sim = rt.borrow_mut(TestSim, test_sim(ctx))
+        sim.due = due
+        turn(ctx)
+        sim.due = 0
+    }
+}
+
+// A quiet round or internal wait has nothing to do until activity changes.
+@private_kernel
+fn test_watching(t: u64) -> bool noalloc {
+    let ctx = rt.load64(t + 16)
+    let node = rt.borrow(IdleTask, idle_task(ctx))
+    node.word == activity(ctx)
+        && rt.atomic_load64(node.word, Acquire) == node.expected
+        && !shared_pending(ctx)
+        && hirsel_core_cancel_visible(ctx) == 0u8
+}
+
+@private_kernel
+fn test_marked(t: u64) -> bool noalloc {
+    rt.load64(t + 216) & 1 != 0
+}
+
+// Mark the tasks that can use a turn, by the native scheduler's rule. If only
+// watchers remain, each gets one turn a round to look for quiescence.
+@private_kernel
+fn test_mark(q: u64, round: u64) -> u64 noalloc {
+    let clock = rt.stack_alloc(8, 8)
+    rt.store64(clock, 0)
+    let mut n = 0
+    let mut t = rt.load64(q)
+    while t != 0 {
+        let polled = rt.load64(t + 216) >> 1
+        let ready = !sleeping(t, clock) && (!test_watching(t) || (round != 0 && polled != round))
+        rt.store64(t + 216, polled << 1)
+        if ready {
+            rt.store64(t + 216, (polled << 1) | 1)
+            n = n + 1
+        }
+        t = rt.load64(t + 8)
+    }
+    n
+}
+
+// Mark the choices for the next pick and count them.
+@private_kernel
+fn test_ready(p: u64, q: u64) -> u64 noalloc {
+    let ctx = rt.load64(rt.load64(q) + 16)
+    let sim = rt.borrow_mut(TestSim, p)
+    let epoch = rt.atomic_load64(activity(ctx), Acquire)
+    let timers = rt.atomic_load64(active_timers(rt.load64(ctx + 344)), Acquire)
+    if sim.round == 0 || sim.epoch != epoch || sim.timers != timers {
+        sim.round = sim.round + 1
+        sim.epoch = epoch
+        sim.timers = timers
+    }
+    sim.watching = 0
+    let mut n = test_mark(q, 0)
+    if n == 0 {
+        sim.watching = 1
+        n = test_mark(q, sim.round)
+    }
+    n
+}
+
+// The dispatcher found no task to run. If it is blocked too, move time to the
+// earliest deadline. False means there was nothing to move.
+@private_kernel
+fn test_idle(ctx: u64, q: u64) -> bool noalloc {
+    let p = test_sim(ctx)
+    let mut moved = false
+    if p != 0 {
+        let sim = rt.borrow_mut(TestSim, p)
+        let node = rt.borrow(IdleTask, idle_task(ctx))
+        let blocked = (node.word != 0 || sim.due != 0)
+            && !shared_pending(ctx)
+            && hirsel_core_cancel_visible(ctx) == 0u8
+            && (
+                node.word == 0
+                    || (
+                        rt.atomic_load64(node.word, Acquire) == node.expected
+                            && (
+                                (node.predicate != 1 && node.predicate != 3)
+                                    || !predicate_ready(node.word)
+                            )
+                    )
+            )
+        moved = blocked && node.predicate == 4 && run_quiet(ctx, false)
+        if blocked && !moved {
+            let mut at = if sim.due == 0 {
+                0xffffffffffffffff
+            } else {
+                sim.due
+            }
+            let mut t = rt.load64(q)
+            while t != 0 {
+                if rt.load64(t + 184) != 0 && rt.load64(t + 208) < at {
+                    at = rt.load64(t + 208)
+                }
+                t = rt.load64(t + 8)
+            }
+            sim.round = sim.round + 1
+            if at == 0xffffffffffffffff {
+                check_deadlock(ctx)
+            } else if !test_outside(ctx) {
+                test_advance(p, at, true)
+                moved = true
+            }
+        }
+    }
+    moved
 }
