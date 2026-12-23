@@ -109,6 +109,7 @@ static byte transform(word *ctx, word *code, word *state, word key, word *in, wo
 
 static void stage(void *ctx) {
     word out[4], code = 200, state = 10, result = 0;
+    transformed = 0;
     assert(!hirsel_core_flow(ctx, NULL, 0, NULL, out, 1));
     void *g = (void *)out[1];
     assert(!hirsel_core_flow(ctx,g,1,NULL,out,1));
@@ -131,6 +132,23 @@ static void stage(void *ctx) {
     assert(!hirsel_core_flow(ctx,g,7,pull,out,1) && out[0] == 1 && out[1] == 4);
     assert(!hirsel_core_flow(ctx,g,8,NULL,out,1) && out[0] == 1 && out[1] == 0 && out[2] == 4 && out[3] == 1);
     assert(state == 10 && transformed == 4);
+}
+
+static long mapped_pages(void) {
+    long pages = 0;
+    FILE *f = fopen("/proc/self/statm", "r");
+    assert(f && fscanf(f, "%ld", &pages) == 1 && !fclose(f));
+    return pages;
+}
+
+// A stage has a context of its own. Closing it unmaps the 64 KiB slab that
+// context allocates from, however many stages a run closes.
+static void repeated_stages(void *ctx) {
+    enum { Laps = 256 };
+    for (int i = 0; i < Laps; i++) stage(ctx);
+    long before = mapped_pages();
+    for (int i = 0; i < Laps; i++) stage(ctx);
+    assert((mapped_pages() - before) * sysconf(_SC_PAGESIZE) < Laps / 2 * 65536);
 }
 
 static void failed(void *ctx, Outcome r, word site, word requested, word available) {
@@ -200,6 +218,7 @@ static byte exercise(void *ctx, word *cfg, byte *result) {
     assert(!hirsel_core_flow(ctx,scoped,8,NULL,nested,1) && nested[0] == 0);
     flow(ctx);
     stage(ctx);
+    repeated_stages(ctx);
     decode(ctx);
     result[0] = 2;
     result[1] = 42;
