@@ -43,6 +43,10 @@ pub opaque type LoweringIndex {
     base_body_val: List[Digest],
     acyclic_types: List[Option[Digest]],
     root_types: List[Option[Digest]],
+    // Functions are being named, so a type's digest can't name closures yet.
+    naming: bool,
+    // Such a digest was asked for a type that holds closures.
+    unnamed: bool,
     type_by_digest: Map[Digest, u32],
     types_indexed: bool,
     fn_sigs: List[Option[Digest]],
@@ -411,7 +415,9 @@ fn type_node_digest(
             let ca = put_child_type_key(mut buf, m, c, mut idx, a, depth + 1)
             let cb = put_child_type_key(mut buf, m, c, mut idx, b, depth + 1)
             cyc = cyc || ca || cb
-            if types.owning_scope(sc) {
+            if types.owning_scope(sc) && idx.naming {
+                idx.unnamed = true
+            } else if types.owning_scope(sc) {
                 let nf = list.len(m.functions)
                 for k in 0u64 .. list.len(c.lifted) {
                     let lit = view c.lifted[k]
@@ -420,7 +426,7 @@ fn type_node_digest(
                         || !types.fits_callable(c.tys, lit.ty, t) {
                         continue
                     }
-                    put_u64(mut buf, nf + k)
+                    put_digest(mut buf, idx.fn_ids[nf + k])
                     put_u64(mut buf, list.len(lit.captures))
                     for local in lit.captures {
                         let cc = put_child_type_key(
@@ -533,6 +539,8 @@ pub fn lowering_index(
             base_body_val: ir.empty_list(),
             acyclic_types: ir.empty_list(),
             root_types: ir.empty_list(),
+            naming: false,
+            unnamed: false,
             type_by_digest: map.new(),
             types_indexed: false,
             fn_sigs: ir.empty_list(),
@@ -607,6 +615,8 @@ pub fn lowering_index(
         base_body_val: ir.empty_list(),
         acyclic_types: take acyclic_types,
         root_types: take root_types,
+        naming: true,
+        unnamed: false,
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: take fn_sigs,
@@ -682,6 +692,13 @@ pub fn lowering_index(
             ir.map_insert(mut idx.fn_by_id, id_digest, ir.narrow(nf + k))
         }
     }
+    idx.naming = false
+    if idx.unnamed {
+        for t in 0u64 .. nt {
+            idx.acyclic_types[t] = None
+            idx.root_types[t] = None
+        }
+    }
     take idx
 }
 
@@ -719,6 +736,8 @@ pub fn worker_lowering_index(idx: LoweringIndex, c: Checked, shared: bool) -> Lo
         base_body_val: share_list(idx.body_val, shared),
         acyclic_types: take acyclic_types,
         root_types: take root_types,
+        naming: false,
+        unnamed: false,
         type_by_digest: map.new(),
         types_indexed: false,
         fn_sigs: take fn_sigs,
@@ -1098,6 +1117,53 @@ fn put_fn_ref(
     }
 }
 
+/// The functions a call through a value of type `ft` may reach, by number. A closure qualifies
+/// where the value carries an environment. `whole` keeps those no value names.
+pub fn callable_ids(
+    m: source.syntax.Module,
+    c: Checked,
+    ft: u32,
+    literals: bool,
+    whole: bool,
+) -> List[u64] {
+    let nf = list.len(m.functions)
+    let mut out: List[u64] = ir.empty_list()
+    if literals {
+        for k in 0u64 .. list.len(c.lifted) {
+            if (whole || value_made(c, nf + k)) && types.fits_callable(c.tys, c.lifted[k].ty, ft) {
+                ir.push(mut out, nf + k)
+            }
+        }
+    }
+    for (f, ty) in c.called {
+        let id: u64 = int.widen(f)
+        if !(whole || value_made(c, id)) || !types.fits_callable(c.tys, ty, ft) {
+            continue
+        }
+        // `called` is nearly in order.
+        let mut at = list.len(out)
+        while at > 0 && out[at - 1] > id {
+            at -= 1
+        }
+        if at > 0 && out[at - 1] == id {
+            continue
+        }
+        ir.push(mut out, id)
+        let mut k = list.len(out) - 1
+        while k > at {
+            out[k] = out[k - 1]
+            k -= 1
+        }
+        out[at] = id
+    }
+    take out
+}
+
+/// Whether sorted `ids` leave no number out, which lets one range check admit them all.
+pub fn adjacent(ids: List[u64]) -> bool {
+    !list.is_empty(ids) && ids[list.len(ids) - 1] - ids[0] == list.len(ids) - 1
+}
+
 fn put_callable_targets(
     mut buf: Bytes,
     m: source.syntax.Module,
@@ -1107,31 +1173,12 @@ fn put_callable_targets(
     ft: u32,
     literals: bool,
 ) {
-    let nf = list.len(m.functions)
-    if literals {
-        for k in 0u64 .. list.len(c.lifted) {
-            let tid = nf + k
-            if !value_made(c, tid) {
-                continue
-            }
-            if types.fits_callable(c.tys, c.lifted[k].ty, ft) {
-                put_u64(mut buf, tid)
-                put_fn_ref(mut buf, m, c, mut idx, header_counts, ir.empty_list(), ir.narrow(tid))
-            }
-        }
+    // Code searches its targets in the order of their numbers, which it doesn't hold.
+    let ids = callable_ids(m, c, ft, literals, false)
+    put_u64(mut buf, list.len(ids))
+    for id in ids {
+        put_fn_ref(mut buf, m, c, mut idx, header_counts, ir.empty_list(), ir.narrow(id))
     }
-    for k in 0u64 .. list.len(c.called) {
-        let id = c.called[k].0
-        let tid: u64 = int.widen(id)
-        if !value_made(c, tid) {
-            continue
-        }
-        if types.fits_callable(c.tys, c.called[k].1, ft) {
-            put_u32(mut buf, id)
-            put_fn_ref(mut buf, m, c, mut idx, header_counts, ir.empty_list(), id)
-        }
-    }
-    put_u32(mut buf, NONE)
 }
 
 fn put_dispatch_inputs_canonical(
@@ -1145,28 +1192,29 @@ fn put_dispatch_inputs_canonical(
     if !types.is_integer(ty) || types.is_signed(ty) {
         return
     }
-    for (id, t) in c.called {
-        if types.fits_callable(c.tys, t, ft) {
-            if let Some(steps) = dispatch_leaf(m, c, int.widen(id), ty) {
-                put_u32(mut buf, id)
-                if int.widen(id) < list.len(idx.fn_ids) {
-                    put_digest(mut buf, idx.fn_ids[int.widen(id)])
-                }
-                put_u64(mut buf, list.len(steps))
-                for step in steps {
-                    match step {
-                        DispatchArg(i) => {
-                            put_u8(mut buf, 0)
-                            put_u64(mut buf, i)
-                        }
-                        DispatchBits(bits) => {
-                            put_u8(mut buf, 1)
-                            put_u64(mut buf, bits)
-                        }
-                        DispatchOp(op) => {
-                            put_u8(mut buf, 2)
-                            put_u8(mut buf, op)
-                        }
+    for literals in [false, true] {
+        put_bool(mut buf, adjacent(callable_ids(m, c, ft, literals, false)))
+    }
+    for id in callable_ids(m, c, ft, false, true) {
+        if let Some(steps) = dispatch_leaf(m, c, id, ty) {
+            put_u32(mut buf, 0)
+            if id < list.len(idx.fn_ids) {
+                put_digest(mut buf, idx.fn_ids[id])
+            }
+            put_u64(mut buf, list.len(steps))
+            for step in steps {
+                match step {
+                    DispatchArg(i) => {
+                        put_u8(mut buf, 0)
+                        put_u64(mut buf, i)
+                    }
+                    DispatchBits(bits) => {
+                        put_u8(mut buf, 1)
+                        put_u64(mut buf, bits)
+                    }
+                    DispatchOp(op) => {
+                        put_u8(mut buf, 2)
+                        put_u8(mut buf, op)
                     }
                 }
             }
@@ -1185,6 +1233,8 @@ fn key_callees(
 ) {
     let mut named: List[u64] = ir.empty_list()
     named_callees(m, c, e, mut named)
+    // `called` follows the order bodies were checked in, which differs between builds.
+    list.sort_ordered(mut named)
     for id in named {
         if idx.embeds[id] == 0 {
             idx.embeds[id] = if inlined(m, c, id) == None {
@@ -1375,7 +1425,6 @@ fn lowering_body_key_nodes(
                 return None
             }
             let lifted_fn = list.len(m.functions) + lifted_id
-            put_u64(mut buf, lifted_fn)
             put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, ir.narrow(lifted_fn))
             put_u32(mut buf, ir.narrow(first - base))
             put_type_key(mut buf, m, c, mut idx, row.ty)
@@ -1390,7 +1439,6 @@ fn lowering_body_key_nodes(
         } else if k == FUNCTION {
             put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, raw_t)
         } else if k == FUNCTION_VALUE {
-            put_u32(mut buf, raw_t)
             put_fn_ref(mut buf, m, c, mut idx, header_counts, view_ptrs, raw_t)
         } else if k == RECORD {
             if int.widen(raw_t) < list.len(m.records) {
@@ -1644,7 +1692,7 @@ fn holds_id(ids: List[u32], id: u32) -> bool {
     false
 }
 
-/// The key of the function literal numbered `i`, whose owner's body has key `owner`.
+/// The key of function literal `i`, whose owner's body has key `owner`.
 pub fn lowering_literal_key(
     m: source.syntax.Module,
     c: Checked,
@@ -1660,7 +1708,6 @@ pub fn lowering_literal_key(
     put_digest(mut buf, owner)
     put_digest(mut buf, idx.fn_ids[i])
     put_digest(mut buf, fn_sig_digest(m, c, mut idx, i))
-    put_u64(mut buf, i)
     if idx.numbered {
         put_u64(mut buf, task_number(m, c, i))
     }

@@ -62,9 +62,9 @@ fn emit(mut l: Lower, take inst: ir.Inst) {
         ir.Call(call: id) => {
             let row = l.calls[int.widen(id.id)]
             match row.callee {
-                ir.Direct(f) => row.fail != None
-                    && row.fail != l.loose
-                    && int.widen(f) >= l.first_helper,
+                ir.Direct(
+                    f,
+                ) => row.fail != None && row.fail != l.loose && int.widen(f) >= l.first_helper,
                 _ => row.fail != None,
             }
         }
@@ -141,15 +141,26 @@ fn may_reach(c: check.Checked, p: Program, id: u64) -> bool {
     p.bodies == Whole || check.value_made(c, id)
 }
 
-// A callable value holds its function's number, which moves when functions are added.
+// Marks the literal that is a function's number. The rest is the function.
+pub const FUNCTION_NUMBER: u32 = 2147483648
+
+// A callable value holds its function's number, which moves when functions are added. Code
+// names the function, and the build that links the code fills in the number.
 // A call through a value tries only the functions `may_reach` names, so a linked body that made
 // a value of any other would reach no target.
 fn function_word(c: check.Checked, mut l: Lower, id: u64) -> ir.ValueId {
     if l.program.bodies == Reached && !check.value_made(c, id) {
         fail("a body makes a function value that no call can reach")
     }
-    l.program.indexed = true
-    constant(mut l, id)
+    // A Compute module has no patched fields, and a host's callback is no checked function.
+    if l.program.static_shift == COMPUTE || id >= list.len(c.signatures) {
+        l.program.indexed = true
+        return constant(mut l, id)
+    }
+    let number: u32 = ir.narrow(id)
+    let r = value(mut l)
+    emit(mut l, ir.Literal(result: r, literal: FUNCTION_NUMBER | number, placed: number))
+    r
 }
 
 // The constant or literal `inst` makes, as `result`.
@@ -858,31 +869,20 @@ fn dispatch_word(
     }
     let mut leaves: List[List[check.DispatchStep]] = ir.empty_list()
     let mut cost = 0u64
-    let mut low = targets[0]
+    // A single range guard must reject exactly the old default arm.
+    if !check.adjacent(targets) {
+        return None
+    }
     for id in targets {
         let steps = check.dispatch_leaf(m, c, id, ty)?
         cost += list.len(steps) / 2
         if cost > 14 {
             return None
         }
-        if id < low {
-            low = id
-        }
         ir.push(mut leaves, take steps)
     }
-    // A single range guard must reject exactly the old default arm.
-    let mut seen = 0u64
-    for id in targets {
-        if id - low >= n {
-            return None
-        }
-        seen = seen | (1u64 << (id - low))
-    }
-    if seen != (1u64 << n) - 1 {
-        return None
-    }
     let id = callee[0]
-    let first = constant(mut l, low)
+    let first = function_word(c, mut l, targets[0])
     let offset = wrap(mut l, ir.Sub, id, first)
     let count = constant(mut l, n)
     let valid = compare(mut l, ir.Lt, types.U64, offset, count)
@@ -895,7 +895,7 @@ fn dispatch_word(
     let mut result = ir.ValueId(id: 0)
     for k in 0u64 .. n {
         let candidate = dispatch_result(mut l, ty, values, leaves[k])
-        let key = constant(mut l, targets[k])
+        let key = function_word(c, mut l, targets[k])
         let selected = compare(mut l, ir.Eq, types.U64, id, key)
         let part = wrap(mut l, ir.Mul, selected, candidate)
         result = if k == 0 {
@@ -943,22 +943,64 @@ fn dispatch_result(
     one(stack)
 }
 
-fn callable_entries(mut l: Lower, id: ir.ValueId, targets: List[u64]) -> List[u32] {
-    l.program.indexed = true
+// Above this many targets a search halves them first.
+const COMPARED_TARGETS: u64 = 15
+
+// A block for each of `targets`, which are in order, entered when `id` names it. Any other
+// value ends in `Unreachable`.
+fn callable_entries(
+    c: check.Checked,
+    mut l: Lower,
+    id: ir.ValueId,
+    targets: List[u64],
+) -> List[u32] {
     let mut entries: List[u32] = ir.empty_list()
     for _ in 0u64 .. list.len(targets) {
         ir.push(mut entries, block(mut l, 0))
     }
-    let start: u32 = ir.narrow(list.len(l.arms))
-    for q in 0u64 .. list.len(targets) {
-        let edge = edge(mut l, entries[q], ir.empty_list())
-        ir.push(mut l.arms, ir.Arm(key: targets[q], edge: edge))
-    }
     let none = block(mut l, 0)
-    let otherwise = edge(mut l, none, ir.empty_list())
-    let arms = ir.Range(start: start, len: ir.narrow(list.len(targets)))
-    close(mut l, ir.Switch(value: id, arms: arms, otherwise: otherwise))
+    seek_target(c, mut l, id, targets, entries, none, 0, list.len(targets))
     take entries
+}
+
+fn seek_target(
+    c: check.Checked,
+    mut l: Lower,
+    id: ir.ValueId,
+    targets: List[u64],
+    entries: List[u32],
+    none: u32,
+    from: u64,
+    to: u64,
+) {
+    if to - from > COMPARED_TARGETS {
+        let mid = from + (to - from) / 2
+        let first = function_word(c, mut l, targets[mid])
+        let below = compare(mut l, ir.Lt, types.U64, id, first)
+        let low = block(mut l, 0)
+        let high = block(mut l, 0)
+        branch(mut l, below, low, high)
+        l.cur = Some(low)
+        seek_target(c, mut l, id, targets, entries, none, from, mid)
+        l.cur = Some(high)
+        seek_target(c, mut l, id, targets, entries, none, mid, to)
+        return
+    }
+    for q in from .. to {
+        let key = function_word(c, mut l, targets[q])
+        let is = compare(mut l, ir.Eq, types.U64, id, key)
+        let next = if q + 1 == to {
+            none
+        } else {
+            block(mut l, 0)
+        }
+        branch(mut l, is, entries[q], next)
+        l.cur = Some(next)
+    }
+    if from == to {
+        jump0(mut l, none)
+    }
+    l.cur = None
 }
 
 const DISPATCH: u8 = 26
@@ -1032,7 +1074,7 @@ fn dispatch_body(
         ir.push(mut passed, ir.ByValue(args[i]))
     }
     let targets = dispatch_targets(m, c, mut l, ft, false)
-    let entries = callable_entries(mut l, args[count - 1], targets)
+    let entries = callable_entries(c, mut l, args[count - 1], targets)
     let join = block(mut l, results)
     for i in 0u64 .. list.len(entries) {
         l.cur = Some(entries[i])
