@@ -3,9 +3,7 @@
 //   netload/serve MODE            udp | tcp | h1; prints `listening PORT`. h1 is std.http
 //                                 serving GET /plaintext as the 12-byte `Hello, world`.
 //   netload/load MODE PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]
-//                                 udp | h3. The TCP control's client is the HTTP scheduled
-//                                 generator (hirsel-benchmarks bench/http/go/load -route raw/N),
-//                                 which drives the HTTP/1 rows too.
+//                                 udp | h3 | tcp | h1. h1 asks for /plaintext, whose body is 12 bytes.
 //
 // The H3 server is the Runner edge path itself, `qns_h3/serve server-local 1`, serving a
 // `www` file named `r<N>` that holds body(N). Request i is due at t0 + i s / RATE and is
@@ -13,6 +11,10 @@
 // a stalled sender cannot hide queueing (coordinated omission). A request unanswered one
 // second after its intended time is dropped. Every scheduled request ends exactly once as
 // matched, mismatched or dropped, so `sent == matched + mismatched + dropped`.
+//
+// TCP and HTTP/1 requests take turns over LANES persistent connections, one in flight on each.
+// A request whose connection still waits for the previous reply goes out once that arrives: its
+// latency keeps the wait, and only the time after it counts against the client as a late send.
 //
 // UDP request: [seq u64 LE][reply_len u32 LE]. Each reply datagram is
 // [seq u64 LE][offset u32 LE] followed by at most 1200 bytes of body(reply_len) from offset.
@@ -31,6 +33,13 @@ const TX_BATCH: u64 = 64
 const RX_BATCH: u64 = 256
 
 const WORKER_BYTES: u64 = 4194304
+
+// What a TCP connection needs besides its body: all LANES of them fit the root limit.
+const CONNECTION_BYTES: u64 = 1048576
+
+const LANES: u64 = 64
+
+const PLAINTEXT: String = "Hello, world"
 
 fn body_into(mut out: Bytes, n: u64) {
     list.reserve(mut out, n)
@@ -303,7 +312,7 @@ fn serve_tcp(n: Net, tasks: Tasks, out: Stdout) -> Result[(), ()] waits {
         // client counts its outstanding request as a drop and reconnects.
         if let Ok(
             take h,
-        ) = task.try_spawn(tasks, bytes WORKER_BYTES + TCP_BODY_MAX, take s, tcp_connection) {
+        ) = task.try_spawn(tasks, bytes CONNECTION_BYTES + TCP_BODY_MAX, take s, tcp_connection) {
             list.push(mut kept, take h)
         }
         live = take kept
@@ -319,11 +328,12 @@ pub fn load(
     n: Net,
     clock: Clock,
     r: Random,
+    tasks: Tasks,
     out: Stdout,
     err: Stderr,
 ) -> Result[(), ()] waits {
     let usage =
-        "usage: load udp|h3 PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]"
+        "usage: load udp|h3|tcp|h1 PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]"
     let Some(mode) = argument(a, 0u64) else {
         complain(err, usage)
         return Error(())
@@ -366,35 +376,29 @@ pub fn load(
             return Error(())
         }
     }
-    if mode == "h3" && string.byte_len(pin) != 64u64 {
+    if mode == "h3" && string.byte_len(pin) != 64u64
+        || mode == "h1" && reply != string.byte_len(PLAINTEXT) {
         complain(err, usage)
         return Error(())
     }
     let to: u16 = int.truncate(port)
     let spec = load_stats.Spec(mode: clone(mode), rate, duration_s, warmup_s, reply, wrong)
-    let mut expect = body(reply)
+    let mut expect = if mode == "h1" {
+        string.into_bytes(string.from(PLAINTEXT))
+    } else {
+        body(reply)
+    }
     if wrong && reply > 0u64 {
         expect[0u64] = expect[0u64] ^ 255u8
     }
-    let mut st = load_stats.Stats(
-        sent: 0u64,
-        replied: 0u64,
-        matched: 0u64,
-        mismatched: 0u64,
-        dropped: 0u64,
-        unsent: 0u64,
-        late_replied: 0u64,
-        delivered: 0u64,
-        late: 0u64,
-        max_lag: 0u64,
-        total_sent: 0u64,
-        total_replied: 0u64,
-        latencies: list.with_capacity(load_stats.total(spec)),
-    )
+    let mut st = load_stats.empty(load_stats.total(spec))
+    let mut server = string.new()
     let ran = if mode == "udp" {
         load_udp(spec, to, n, clock, expect, mut st)
     } else if mode == "h3" {
         load_h3(spec, to, pin, n, clock, r, expect, mut st)
+    } else if mode == "tcp" || mode == "h1" {
+        load_lanes(spec, to, n, clock, tasks, expect, mut st, mut server)
     } else {
         Error(string.from(usage))
     }
@@ -402,7 +406,196 @@ pub fn load(
         complain(err, m)
         return Error(())
     }
-    load_stats.report(out, spec, st)
+    load_stats.report(out, spec, st, server)
+}
+
+type Lane: send {
+    index: u64,
+    spec: load_stats.Spec,
+    port: u16,
+    net: Net,
+    clock: Clock,
+    t0: u64,
+    expect: Bytes,
+}
+
+type Link {
+    input: ReadHalf,
+    output: WriteHalf,
+    buf: Bytes,
+}
+
+/// How one exchange ended: a whole reply, right or wrong, or none on this connection.
+type Ending: key = Whole(bool) | Lost
+
+fn dial(l: Lane, until: u64) -> Option[Link] waits {
+    let Ok(take s) = host.connect(l.net, std.net.localhost(l.port), At(l.clock, until)) else {
+        return None
+    }
+    let (take input, take output) = net.split(take s)
+    Some(Link(input: take input, output: take output, buf: list.with_capacity(4096u64)))
+}
+
+fn ask_tcp(l: Lane, mut k: Link, i: u64, until: u64) -> Ending waits {
+    let mut request: Bytes = list.with_capacity(HEAD)
+    put_le(mut request, i, 8u64)
+    put_le(mut request, l.spec.reply, 4u64)
+    if let Error(_) = std.net.send_all(mut k.output, request, b"", At(l.clock, until)) {
+        return Lost
+    }
+    list.clear(mut k.buf)
+    let size = 8u64 + l.spec.reply
+    match std.net.read_exact(mut k.input, mut k.buf, size, At(l.clock, until)) {
+        Ok(
+            true,
+        ) => Whole(get_le(k.buf, 0u64, 8u64) == i && list.slice(k.buf, 8u64, size) == l.expect),
+        _ => Lost,
+    }
+}
+
+fn field(b: Bytes, h: std.http1.Head, name: Bytes) -> Option[Bytes] {
+    for i in 0u64 .. h.count {
+        let f = h.fields[i]
+        if std.http1.equal_ascii(list.slice(b, f.name.start, f.name.end), name) {
+            return Some(clone(list.slice(b, f.value.start, f.value.end)))
+        }
+    }
+    None
+}
+
+fn field_text(b: Bytes, h: std.http1.Head, name: Bytes) -> Option[String] {
+    match string.from_utf8(field(b, h, name)?) {
+        Ok(take t) => Some(take t),
+        Error(_) => None,
+    }
+}
+
+/// The reply in `b` as its status and body once all of it is there. A head without a length is
+/// answered as status 0, which no request accepts.
+fn h1_reply(b: Bytes, mut h: std.http1.Head) -> Option[(u16, u64, u64)] {
+    match std.http1.response(b, mut h) {
+        Partial => None,
+        Complete => {
+            let Some(
+                size,
+            ) = number(option.unwrap_or(field_text(b, h, b"content-length"), "")) else {
+                return Some((0u16, h.end, h.end))
+            }
+            if list.len(b) - h.end < size {
+                return None
+            }
+            Some((h.status, h.end, h.end + size))
+        },
+        _ => Some((0u16, 0u64, 0u64)),
+    }
+}
+
+fn ask_h1(l: Lane, mut k: Link, until: u64, mut server: String) -> Ending waits {
+    let request = b"GET /plaintext HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    if let Error(_) = std.net.send_all(mut k.output, request, b"", At(l.clock, until)) {
+        return Lost
+    }
+    list.clear(mut k.buf)
+    let mut h = std.http1.head()
+    loop {
+        match host.recv_bounded(mut k.input, mut k.buf, 4096u64, At(l.clock, until)) {
+            Ok(0) => return Lost,
+            Ok(_) => {},
+            Error(_) => return Lost,
+        }
+        if let Some((status, from, to)) = h1_reply(k.buf, mut h) {
+            if string.byte_len(server) == 0u64 {
+                server = option.unwrap_or(field_text(k.buf, h, b"server"), "")
+            }
+            return Whole(
+                status == 200u16
+                    && to == list.len(k.buf)
+                    && list.slice(k.buf, from, to) == l.expect,
+            )
+        }
+    }
+}
+
+/// Sends every LANES-th request over one connection, redialled after a lost exchange.
+fn run_lane(take l: Lane) -> (load_stats.Stats, String) waits {
+    let count = load_stats.total(l.spec)
+    let mut st = load_stats.empty(count / LANES + 1u64)
+    let mut server = string.new()
+    let mut link = dial(l, l.t0)
+    let mut free = 0u64
+    let mut i = l.index
+    while i < count {
+        let due = l.t0 + load_stats.offset_ns(l.spec, i)
+        let deadline = due + load_stats.DROP_NS
+        host.sleep_until(l.clock, due)
+        if option.is_none(link) {
+            link = dial(l, deadline)
+        }
+        let now = host.mono_ns(l.clock)
+        load_stats.note_send(mut st, l.spec, i, load_stats.since(now, order.max(due, free)))
+        let mut ending: Option[Ending] = None
+        if now < deadline {
+            if let Some(mut k) = link {
+                let until = deadline + load_stats.DROP_NS
+                ending = Some(
+                    if l.spec.mode == "h1" {
+                        ask_h1(l, mut k, until, mut server)
+                    } else {
+                        ask_tcp(l, mut k, i, until)
+                    },
+                )
+            }
+        }
+        free = host.mono_ns(l.clock)
+        match ending {
+            None => {
+                load_stats.note_unsent(mut st, l.spec, i)
+                load_stats.note_drop(mut st, l.spec, i)
+            },
+            Some(Lost) => {
+                load_stats.note_drop(mut st, l.spec, i)
+                link = None
+            },
+            Some(Whole(ok)) => if free < deadline {
+                load_stats.note_reply(mut st, l.spec, i, ok, load_stats.since(free, due))
+            } else {
+                load_stats.note_drop(mut st, l.spec, i)
+                if ok {
+                    load_stats.note_late_reply(mut st, l.spec, i)
+                }
+            },
+        }
+        i += LANES
+    }
+    (take st, take server)
+}
+
+fn load_lanes(
+    s: load_stats.Spec,
+    port: u16,
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    expect: Bytes,
+    mut st: load_stats.Stats,
+    mut server: String,
+) -> Result[(), String] waits {
+    let t0 = host.mono_ns(clock) + 200000000u64
+    let mut lanes: List[Task[(load_stats.Stats, String)]] = list.with_capacity(LANES)
+    for index in 0u64 .. LANES {
+        let lane = Lane(index, spec: clone(s), port, net: n, clock, t0, expect: clone(expect))
+        list.push(mut lanes, task.spawn(tasks, bytes WORKER_BYTES, take lane, run_lane))
+    }
+    for take h in lanes {
+        let Ok((take part, take named)) = task.join(take h) else {
+            return Error("a connection's task failed")
+        }
+        load_stats.merge(mut st, part)
+        if string.byte_len(named) > 0u64 {
+            server = take named
+        }
+    }
+    Ok(())
 }
 
 // UDP: one socket and one loop. Sends fall due on the schedule; the receive waits at most
