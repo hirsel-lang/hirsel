@@ -252,18 +252,41 @@ fn apple_foreign_object(img: ForeignImage, units: List[u64]) -> Result[Bytes, Fa
         }
         ir.push(mut refs, archive_object.Fixup(at: site, kind: archive_object.Call26, symbol: name))
     }
+    let contained_calls = has_calls(img, 1)
+    let mut contained_name = 0u64
+    if contained_calls {
+        contained_name = list.len(names)
+        ir.push(
+            mut names,
+            archive_object.Name(
+                name: "slot_hirsel_core_contained_call_v4",
+                location: archive_object.Import,
+            ),
+        )
+    }
     pad_zero(mut code, 16)
     let stub = list.len(code)
-    // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]; b foreign_call
-    put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01, 0x14000000])
+    // adrp x16, table; add x16, x16, table; ldr x1, [x16, x1]
+    put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01])
     let table_name = list.len(names)
-    let stub_refs: List[
+    let mut stub_refs: List[
         (u64, archive_object.Branch, u64),
-    ] = [
-        (0, archive_object.Page21, table_name),
-        (4, archive_object.PageOff12, table_name),
-        (12, archive_object.Jump26, 0),
-    ]
+    ] = [(0, archive_object.Page21, table_name), (4, archive_object.PageOff12, table_name)]
+    // A contained call clears its tag and routes to contained_call_v4; a native one falls
+    // through to the foreign_call tail branch. Without any contained call the stub is just
+    // the table load and that tail branch.
+    if contained_calls {
+        // tbz w1, 0, native: 16 words from here to the native branch below.
+        put_words(mut code, [0x36000201])
+        put_words(mut code, contained_setup())
+        // bl contained_call
+        ir.push(mut stub_refs, (list.len(code) - stub, archive_object.Call26, contained_name))
+        put_words(mut code, [0x94000000])
+        put_words(mut code, contained_finish())
+    }
+    // b foreign_call (native tail call)
+    ir.push(mut stub_refs, (list.len(code) - stub, archive_object.Jump26, 0))
+    put_words(mut code, [0x14000000])
     for (at, kind, to) in stub_refs {
         ir.push(mut refs, archive_object.Fixup(at: stub + at, kind: kind, symbol: to))
     }
@@ -394,6 +417,42 @@ fn has_calls(img: ForeignImage, contained: u64) -> bool {
         }
     }
     false
+}
+
+// A contained call enters the stub as a native one with (ctx, call, args, out, site) and
+// `call`'s low bit set. These words, shared by the Mach-O and ELF arm64 stubs so they can
+// not drift, clear the tag and reshape the registers into contained_call_v4's
+// (ctx, call, 0, 0, args, out, site), then save `out` and the link register across the
+// call. The caller emits its own call to contained_call_v4 between the two.
+fn contained_setup() -> List[u32] {
+    [
+        // sub x1, x1, 1
+        0xd1000421,
+        // mov x6, x4; mov x5, x3; mov x4, x2; mov x2, 0; mov x3, 0
+        0xaa0403e6,
+        0xaa0303e5,
+        0xaa0203e4,
+        0xd2800002,
+        0xd2800003,
+        // stp x3, x30, [sp, -32]!; str x5, [sp, 16]
+        0xa9be7be3,
+        0xf9000be5,
+    ]
+}
+
+// After the contained call: restore `out` and the link register, write the packed stop
+// word to `out[1]`, and return the boolean trap flag in w0.
+fn contained_finish() -> List[u32] {
+    [
+        // ldr x5, [sp, 16]; ldp x3, x30, [sp], 32
+        0xf9400be5,
+        0xa8c27be3,
+        // ubfx x9, x0, 1, 7; str x9, [x5, 8]; and w0, w0, 1; ret
+        0xd3411c09,
+        0xf90004a9,
+        0x12000000,
+        0xd65f03c0,
+    ]
 }
 
 fn rel_forward(mut code: Bytes, site: u64, target: u64) {
@@ -589,34 +648,13 @@ fn arm_foreign_prefix(
     put_words(mut code, [0x90000010, 0x91000210, 0xf8616a01])
     let mut contained: Option[u64] = None
     if has_calls(img, 1) {
-        contained = Some(list.len(code) + 36)
-        let words: List[u32] = [
-            // tbz w1, 0, native; sub x1, x1, 1
-            0x36000241,
-            0xd1000421,
-            // mov x6, x4; mov x5, x3; mov x4, x2; mov x2, 0; mov x3, 0
-            0xaa0403e6,
-            0xaa0303e5,
-            0xaa0203e4,
-            0xd2800002,
-            0xd2800003,
-            // stp x3, x30, [sp, -32]!; str x5, [sp, 16]
-            0xa9be7be3,
-            0xf9000be5,
-            // adrp x16, contained_call; ldr x16, [x16, contained_call]; blr x16
-            0x90000010,
-            0xf9400210,
-            0xd63f0200,
-            // ldr x5, [sp, 16]; ldp x3, x30, [sp], 32
-            0xf9400be5,
-            0xa8c27be3,
-            // ubfx x9, x0, 1, 7; str x9, [x5, 8]; and w0, w0, 1; ret; native:
-            0xd3411c09,
-            0xf90004a9,
-            0x12000000,
-            0xd65f03c0,
-        ]
-        put_words(mut code, words)
+        // tbz w1, 0, native: 18 words from here to the native branch below.
+        put_words(mut code, [0x36000241])
+        put_words(mut code, contained_setup())
+        contained = Some(list.len(code))
+        // adrp x16, contained_call; ldr x16, [x16, contained_call]; blr x16
+        put_words(mut code, [0x90000010, 0xf9400210, 0xd63f0200])
+        put_words(mut code, contained_finish())
     }
     // adrp x16, foreign_call; ldr x16, [x16, foreign_call]; br x16
     let call = list.len(code)
