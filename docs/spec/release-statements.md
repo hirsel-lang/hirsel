@@ -254,9 +254,10 @@ producer invokes `hirsel-release inspect-record ROOT_PUB KEYS TAG RECORD` to obt
 verified record and its original payload digest. Use `verify-record` with an expected digest
 for a pinned lookup. Use `inspect-pointer` with the caller's pointer checkpoint to discover the
 exact record address, then `verify-pointer` to verify the pointer's binding to the downloaded
-record. Callers applying downloaded key updates use `Trust::update` and
+record. Callers applying downloaded key updates use `trust_update` and
 persist the verified checkpoint. This keeps the bootstrap and release tooling independent of
-the compiler and uses the same ring Ed25519 verifier as `hirsel-core-net`.
+the compiler. Signatures are verified by `ed25519.verify` in
+[core](../../core/core/ed25519.hirsel).
 
 ## Qualification
 
