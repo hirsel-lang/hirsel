@@ -834,8 +834,11 @@ copy is `required` and is not a warning.
 | `direct_release` | releases a value, at the end of its use or while cleaning up a failure |
 | `direct_inlining` | calls a function that could not be written into the caller |
 | `direct_specialization` | calls through a function value with more than one possible target |
+| `direct_check` | tests an index, a divisor, a shift or an overflow on each pass of a loop |
+| `direct_store` | writes a list's pointer, length or capacity back to memory on each pass of a loop |
 
-A shorter copy travels in registers or a few moves by design and has no row.
+A shorter copy travels in registers or a few moves by design and has no row. A check or an
+update outside every loop has none either.
 
 | `outcome` | Meaning |
 |---|---|
@@ -867,6 +870,27 @@ function that returns `look(n)` writes the bytes for its own caller, so its row 
 `callee` is the function called, or for a copy or a value the one function that reads it.
 `callee_package` is that function's package when the expression is written in another.
 
+The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`
+or `shift` for a check, and `word_update` for an update. `opportunity` is the change that would
+take the cost out of the loop: `check_before_loop`, `store_after_loop` or `reserve_before_loop`.
+
+| `kind` | `outcome` | `reason` | What keeps it |
+|---|---|---|---|
+| `direct_check` | `missed` | `limit_apart_from_length` | The loop counts to a limit that is not the list's length, and one test before it would do. |
+| `direct_check` | `missed` | `same_index_each_pass` | Neither the index nor the length changes in the loop. |
+| `direct_check` | `required` | `length_changes_in_loop` | The loop changes the length it tests against. |
+| `direct_check` | `unknown` | `passed_in`, `carried_around_loop`, `read_from_memory`, `returned_by_call`, `one_of_several_values`, `computed`, `constant` | Nothing bounds the tested value, which comes from there. |
+| `direct_store` | `missed` | `stored_each_pass` | Only this update changes the word, so the last one would do. |
+| `direct_store` | `missed` | `growth_rewrites_it` | Only growing the list also changes the word. |
+| `direct_store` | `required` | `changed_elsewhere_in_loop` | Something else in the loop changes the word. |
+| `direct_allocation` | `missed` | `grows_in_counted_loop` | The number of passes is known before the loop, and the list grows in it. |
+| `direct_allocation` | `missed` | `room_already_asked_for` | The program asked for the room, and each pass tests for it again. |
+
+A check or an update is also `unknown` where a write or a call in the loop may reach the
+memory it reads. The reason then names that, as in `source_may_alias_a_write`, and
+`known_until` is the expression that does it. An append is an update of the length and may
+be a growth, so one expression can have a row of each.
+
 `reason` gives the decision in one word. For a refused call, `refused_at` is the expression
 in the callee that stopped it. `inlined_at` is the chain of calls that a function was
 written into, outermost first.
@@ -880,8 +904,10 @@ when the file cannot place the instructions. A size that the kind does not have 
 Two rows at one expression share its instructions, so `own` and `with_callees` do not add up
 over rows. `exclusive` does. It gives each sample to one row at most, the first that the
 stack meets from its leaf. Where rows overlap, the one with the fewest instructions gets the
-sample, then the one the program could avoid. A call that was not inlined or resolved gets
-only samples in its own instructions, because its callee would run either way.
+sample, then one that is all of the expression's work, then the one the program could avoid.
+A check or an update is a few of its expression's instructions, so it gets a sample only where
+no other row has the same ones. Those rows and a call that was not inlined or resolved get
+only samples in their own instructions, because the callees would run either way.
 Samples multiplied by a static size are not traffic.
 
 `hirsel prof run --count FILE:LINE[:COL]` counts how often an expression ran. It takes up to

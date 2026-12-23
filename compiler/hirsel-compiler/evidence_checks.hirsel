@@ -1,0 +1,466 @@
+// The tests a compiled body still makes before it indexes or computes, the words it writes
+// back to memory on every pass of a loop, and the room it looks for on every append, each
+// with what kept it there. A reason is what the finished body shows, not a record of what a
+// rewrite tried.
+
+const JUMPS: u64 = 4
+
+const OPERANDS: u64 = 6
+
+type Loops {
+    // The first blocks of the loops around each block, outermost first.
+    around: List[List[u64]],
+    // The block that defines each value, or `NO_DEF`.
+    home: List[u64]
+}
+
+fn loops_of(f: Facts) -> Loops {
+    let mut home: List[u64] = ir.empty_list()
+    ir.fill(mut home, int.widen(f.b.values), NO_DEF)
+    for t in 0u64 .. list.len(f.b.blocks) {
+        for i in 0u64 .. int.widen(f.b.blocks[t].params.len) {
+            home[ir.value_name(ir.param(f.b, t, i))] = t
+        }
+    }
+    for v in 0u64 .. list.len(f.def) {
+        if f.def[v] != NO_DEF {
+            home[v] = f.block[f.def[v]]
+        }
+    }
+    Loops(around: direct.loop_headers(f.b), home: take home)
+}
+
+fn innermost(w: Loops, t: u64) -> Option[u64] {
+    let n = list.len(w.around[t])
+    if n == 0 {
+        return None
+    }
+    Some(w.around[t][n - 1])
+}
+
+fn in_loop(w: Loops, t: u64, head: u64) -> bool {
+    list.contains(w.around[t], head)
+}
+
+// Whether `v` can differ between two passes of the loop at `head`.
+fn varies(w: Loops, v: ir.ValueId, head: u64) -> bool {
+    let t = w.home[ir.value_name(v)]
+    t != NO_DEF && in_loop(w, t, head)
+}
+
+// Whether every pass of the loop at `head` runs block `t`.
+fn each_pass(f: Facts, w: Loops, head: u64, t: u64) -> bool {
+    if t == head {
+        return true
+    }
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(f.b.blocks), false)
+    let mut pending: List[u64] = [head]
+    while let Some(i) = ir.pop(mut pending) {
+        for next in f.targets[i] {
+            if next == head {
+                return false
+            }
+            if next != t && !seen[next] && in_loop(w, next, head) {
+                seen[next] = true
+                ir.push(mut pending, next)
+            }
+        }
+    }
+    true
+}
+
+// Whether `v` moves by a constant on each pass of the loop at `head`.
+fn counter(f: Facts, w: Loops, v: ir.ValueId, head: u64) -> bool {
+    let row = f.b.blocks[head].params
+    let mut slot = 0u64
+    while slot < int.widen(row.len) && ir.param(f.b, head, slot) != v {
+        slot += 1
+    }
+    if slot == int.widen(row.len) {
+        return false
+    }
+    for t in 0u64 .. list.len(f.b.blocks) {
+        if !in_loop(w, t, head) {
+            continue
+        }
+        for e in left_by(f.b, t) {
+            let edge = f.b.edges[int.widen(e.id)]
+            if int.widen(edge.target.id) != head {
+                continue
+            }
+            let k = f.def[ir.value_name(f.b.pool[int.widen(edge.args.start) + slot])]
+            if k == NO_DEF {
+                return false
+            }
+            let ir.Binary(op: op, left: x, right: y, ..) = f.b.insts[k] else {
+                return false
+            }
+            if x != v || constant_of(f, y) == None || op != ir.Add && op != ir.Sub {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn left_by(b: ir.Body, t: u64) -> List[ir.EdgeId] {
+    match b.blocks[t].term {
+        ir.Jump(e) => [e],
+        ir.Branch(yes: y, no: n, ..) => [y, n],
+        ir.Switch(arms: arms, otherwise: o, ..) => {
+            let mut out: List[ir.EdgeId] = [o]
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                ir.push(mut out, b.arms[i].edge)
+            }
+            out
+        }
+        _ => ir.empty_list(),
+    }
+}
+
+// Whether the loop at `head` stops a counter at a limit known before it starts.
+fn counted(f: Facts, w: Loops, head: u64) -> bool {
+    let ir.Branch(condition: on, yes: yes, no: no) = f.b.blocks[head].term else {
+        return false
+    }
+    let mut leaves = false
+    for e in [yes, no] {
+        leaves = leaves || !in_loop(w, int.widen(f.b.edges[int.widen(e.id)].target.id), head)
+    }
+    let k = f.def[ir.value_name(on)]
+    if !leaves || k == NO_DEF {
+        return false
+    }
+    let ir.Compare(left: x, right: y, ..) = f.b.insts[k] else {
+        return false
+    }
+    counter(f, w, x, head) && !varies(w, y, head) || counter(f, w, y, head) && !varies(w, x, head)
+}
+
+// What stops the program when control reaches block `t`, if nothing else can follow.
+fn stopped_by(b: ir.Body, t: u64) -> Option[ir.Cause] {
+    let mut at = t
+    for _ in 0u64 .. JUMPS {
+        match b.blocks[at].term {
+            ir.Raise(cause: cause, ..) => return Some(cause),
+            ir.Jump(e) => {
+                at = int.widen(b.edges[int.widen(e.id)].target.id)
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+// The strongest thing any pass of the loop at `head` does to the word at `at`, or to a word
+// it is reached through, other than instruction `except`.
+fn changed_within(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: Loops,
+    head: u64,
+    at: Spot,
+    except: u64,
+) -> Change {
+    let mut worst = no_change()
+    let mut cell = at
+    loop {
+        for t in 0u64 .. list.len(f.b.blocks) {
+            if !in_loop(w, t, head) {
+                continue
+            }
+            for k in int.widen(f.b.blocks[t].insts.start) .. ir.end(f.b.blocks[t].insts) {
+                if k != except && f.live[k] {
+                    let code = change_at(mut a, s, f, k, cell, 8)
+                    let _ = strengthen(mut worst, change_of(f, k, code))
+                }
+            }
+        }
+        let o = f.objects[cell.root]
+        if cell.root == NO_ROOT || o.kind != LOADED_OBJECT {
+            return worst
+        }
+        cell = Spot(root: o.id, at: o.at, part: o.part, lo: 0, hi: 0)
+    }
+}
+
+// Where the part of `v` that nothing bounds comes from, how much it hides, and the operation
+// that brought it in.
+fn origin_of(f: Facts, w: Loops, v: ir.ValueId, depth: u64) -> (u64, String, u32) {
+    let name = ir.value_name(v)
+    let k = f.def[name]
+    if k == NO_DEF {
+        let t = w.home[name]
+        if t == NO_DEF || t == 0 {
+            return (2, "passed_in", 0)
+        }
+        for head in w.around[t] {
+            if head == t {
+                return (5, "carried_around_loop", 0)
+            }
+        }
+        return (1, "one_of_several_values", 0)
+    }
+    let place = ir.written_at(f.b.origins[k])
+    match f.b.insts[k] {
+        ir.Const(..) => (0, "constant", 0),
+        ir.Read(..) => (3, "read_from_memory", place),
+        ir.Call(..) => (4, "returned_by_call", place),
+        ir.Binary(left: x, right: y, ..) if depth != 0 => {
+            let (take p, take q) = (origin_of(f, w, x, depth - 1), origin_of(f, w, y, depth - 1))
+            if hidden(q) > hidden(p) {
+                q
+            } else {
+                p
+            }
+        }
+        _ => (1, "computed", place),
+    }
+}
+
+fn hidden(o: (u64, String, u32)) -> u64 {
+    let (rank, _, _) = o
+    rank
+}
+
+fn unbounded(f: Facts, w: Loops, mut site: CostSite, v: ir.ValueId) {
+    let (_, take reason, place) = origin_of(f, w, v, OPERANDS)
+    site.outcome = "unknown"
+    site.reason = take reason
+    site.known_until = place
+}
+
+// A test of `index` against `length` whose failure stops the program.
+fn bounds_site(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: Loops,
+    k: u64,
+    index: ir.ValueId,
+    length: ir.ValueId,
+) -> CostSite {
+    let mut site = cost_site(f.b, k, CheckCost, "bounds")
+    let Some(head) = innermost(w, f.block[k]) else {
+        unbounded(f, w, mut site, index)
+        return site
+    }
+    if varies(w, length, head) {
+        let from = f.def[ir.value_name(length)]
+        let mut worst = Change(code: CERTAIN, place: 0)
+        if from != NO_DEF {
+            if let ir.Read(address: x, ..) = f.b.insts[from] {
+                worst = changed_within(mut a, s, f, w, head, spot_of(f, x), NO_DEF)
+            }
+        }
+        if worst.code >= CERTAIN {
+            site.reason = "length_changes_in_loop"
+            site.known_until = worst.place
+            return site
+        }
+        if worst.code != NO_REASON {
+            site.outcome = "unknown"
+            site.reason = change_reason(worst.code)
+            site.known_until = worst.place
+            return site
+        }
+    }
+    if !varies(w, index, head) {
+        site.outcome = "missed"
+        site.reason = "same_index_each_pass"
+        site.opportunity = "check_before_loop"
+    } else if counter(f, w, index, head) && counted(f, w, head) {
+        site.outcome = "missed"
+        site.reason = "limit_apart_from_length"
+        site.opportunity = "check_before_loop"
+    } else {
+        unbounded(f, w, mut site, index)
+    }
+    site
+}
+
+// Whether `v` is the word at `at` moved by something: an update in place.
+fn updates(f: Facts, v: ir.ValueId, at: Spot) -> bool {
+    let k = f.def[ir.value_name(v)]
+    if k == NO_DEF {
+        return false
+    }
+    let ir.Binary(op: op, left: x, ..) = f.b.insts[k] else {
+        return false
+    }
+    let from = f.def[ir.value_name(x)]
+    if from == NO_DEF || op != ir.Add && op != ir.Sub {
+        return false
+    }
+    let ir.Read(address: r, ..) = f.b.insts[from] else {
+        return false
+    }
+    let was = spot_of(f, r)
+    was.root == at.root && was.at == at.at && was.part == at.part
+}
+
+fn update_site(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: Loops,
+    k: u64,
+    at: Spot,
+) -> Option[CostSite] {
+    let head = innermost(w, f.block[k])?
+    let o = f.objects[outermost(f, at.root)]
+    if o.kind == VALUE_OBJECT && varies(w, ir.ValueId(id: ir.narrow(o.id)), head) {
+        // Each pass has a word of its own.
+        return None
+    }
+    let mut site = cost_site(f.b, k, StoreCost, "word_update")
+    let worst = changed_within(mut a, s, f, w, head, at, k)
+    site.known_until = worst.place
+    if worst.code == NO_REASON {
+        site.outcome = "missed"
+        site.reason = "stored_each_pass"
+        site.opportunity = "store_after_loop"
+    } else if worst.code < CERTAIN {
+        site.outcome = "unknown"
+        site.reason = change_reason(worst.code)
+    } else if worst.place == site.place {
+        // Only an append that finds no room writes the header again.
+        site.outcome = "missed"
+        site.reason = "growth_rewrites_it"
+        site.opportunity = "store_after_loop"
+    } else {
+        site.reason = "changed_elsewhere_in_loop"
+    }
+    Some(site)
+}
+
+/// Adds the tests that stop the program and the loop's updates in memory to `out`.
+fn check_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out: List[CostSite]) {
+    let reach = direct.reached_blocks(f.b)
+    for t in 0u64 .. list.len(f.b.blocks) {
+        if !reach[t] {
+            continue
+        }
+        for k in int.widen(f.b.blocks[t].insts.start) .. ir.end(f.b.blocks[t].insts) {
+            match f.b.insts[k] {
+                ir.Binary(op: op, left: x, right: y, fail: Some(_), ..) => {
+                    let word = match op {
+                        ir.Div | ir.Rem => "divisor",
+                        ir.Shl | ir.Shr => "shift",
+                        _ => "overflow",
+                    }
+                    let mut site = cost_site(f.b, k, CheckCost, word)
+                    let mut worst = y
+                    if word == "overflow"
+                        && hidden(origin_of(f, w, x, OPERANDS))
+                            >= hidden(origin_of(f, w, y, OPERANDS)) {
+                        worst = x
+                    }
+                    unbounded(f, w, mut site, worst)
+                    ir.push(mut out, take site)
+                }
+                ir.Store(address: x, value: v) if f.live[k] && !ir.step_counter(f.b, x) => {
+                    let at = spot_of(f, x)
+                    if at.root != NO_ROOT && at.part == 0 && updates(f, v, at) {
+                        if let Some(take site) = update_site(mut a, s, f, w, k, at) {
+                            ir.push(mut out, take site)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let ir.Branch(condition: on, yes: yes, no: no) = f.b.blocks[t].term else {
+            continue
+        }
+        let k = f.def[ir.value_name(on)]
+        if k == NO_DEF {
+            continue
+        }
+        let ir.Compare(op: op, left: x, right: y, ..) = f.b.insts[k] else {
+            continue
+        }
+        for e in [yes, no] {
+            if stopped_by(f.b, int.widen(f.b.edges[int.widen(e.id)].target.id)) == Some(ir.Bounds) {
+                let (index, length) = if op == ir.Gt || op == ir.Ge {
+                    (y, x)
+                } else {
+                    (x, y)
+                }
+                ir.push(mut out, bounds_site(mut a, s, f, w, k, index, length))
+            }
+        }
+    }
+}
+
+// Whether the storage at `root` was given room before the loop at `head`.
+fn asked_before(f: Facts, w: Loops, head: u64, root: u64) -> bool {
+    for k in 0u64 .. list.len(f.b.insts) {
+        if in_loop(w, f.block[k], head) {
+            continue
+        }
+        let Some(row) = call_at(f.b, k) else {
+            continue
+        }
+        if runtime_call(f.b, row) != Some("list_reserve") {
+            continue
+        }
+        let had = argument_spot(f, f.b.args[int.widen(row.args.start)]).root
+        if had == root {
+            return true
+        }
+        let o = f.objects[root]
+        if had == NO_ROOT || o.kind != LOADED_OBJECT {
+            continue
+        }
+        for i in 0u64 .. list.len(f.b.insts) {
+            if let ir.Store(address: x, value: v) = f.b.insts[i] {
+                let to = spot_of(f, x)
+                if to.root == o.id
+                    && to.at == o.at
+                    && to.part == o.part
+                    && value_at(f, v).root == had {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+// Why the request for room at `k` stands where it does, for storage at `root` that lives
+// longer than one pass of a loop.
+fn grown_in_loop(f: Facts, w: Loops, k: u64, root: u64, mut site: CostSite) {
+    site.reason = "grows_storage"
+    let t = f.block[k]
+    let Some(head) = innermost(w, t) else {
+        return
+    }
+    if root == NO_ROOT || !counted(f, w, head) {
+        return
+    }
+    let o = f.objects[outermost(f, root)]
+    if o.kind == VALUE_OBJECT && varies(w, ir.ValueId(id: ir.narrow(o.id)), head) {
+        return
+    }
+    let mut tested = t
+    for p in 0u64 .. list.len(f.b.blocks) {
+        if let ir.Branch(..) = f.b.blocks[p].term {
+            if in_loop(w, p, head) && list.contains(f.targets[p], t) {
+                tested = p
+            }
+        }
+    }
+    if !each_pass(f, w, head, t) && !each_pass(f, w, head, tested) {
+        return
+    }
+    site.outcome = "missed"
+    if asked_before(f, w, head, root) {
+        site.reason = "room_already_asked_for"
+    } else {
+        site.reason = "grows_in_counted_loop"
+        site.opportunity = "reserve_before_loop"
+    }
+}
