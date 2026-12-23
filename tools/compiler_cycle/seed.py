@@ -43,24 +43,33 @@ def hdata_list(text: str, key: str) -> str | None:
     raise Refused(f"unterminated `{key}` list")
 
 
+def _path_dependencies(config: Path, text: str) -> list[tuple[str, str]]:
+    """`(alias, path)` for each path dependency in manifest order. Toolchain dependencies add no units."""
+    found = []
+    for alias, kind, body in re.findall(r'\(\s*"([^"]+)",\s*(\w+)\((.*?)\)\s*,?\s*\)',
+                                        hdata_list(text, "dependencies") or "", re.S):
+        path = re.search(r'path:\s*"([^"]+)"', body)
+        if kind == "Path" and path:
+            found.append((alias, path.group(1)))
+        elif kind != "Toolchain":
+            raise Refused(f"{config}: dependency `{alias}` is neither a path nor a toolchain dependency")
+    return found
+
+
 def _package_inventory(package: Path, *, select=None) -> tuple[str, list[tuple[Path, str]]]:
     config = package / "hirsel.hdata"
     if not config.is_file():
         raise Refused(f"missing input: {config}")
     text = config.read_text().split("\n    tests:", 1)[0]
     units: list[tuple[Path, str]] = []
-    deps = hdata_list(text, "dependencies") or ""
-    for alias, kind, body in re.findall(r'\(\s*"([^"]+)",\s*(\w+)\((.*?)\)\s*,?\s*\)', deps, re.S):
-        path = re.search(r'path:\s*"([^"]+)"', body)
-        if kind != "Path" or not path:
-            raise Refused(f"{config}: dependency `{alias}` is not a path dependency")
-        dep = (package / path.group(1)).resolve()
+    for alias, relative in _path_dependencies(config, text):
+        dep = (package / relative).resolve()
         dep_config = dep / "hirsel.hdata"
         if not dep_config.is_file():
             raise Refused(f"missing input: {dep_config}")
         dep_text = dep_config.read_text().split("\n    tests:", 1)[0]
-        if (hdata_list(dep_text, "dependencies") or "").strip():
-            raise Refused(f"{dep_config}: a path dependency with dependencies of its own")
+        if _path_dependencies(dep_config, dep_text):
+            raise Refused(f"{dep_config}: a path dependency with path dependencies of its own")
         units += [
             (dep / f, f"{alias}.{u}")
             for f, u in re.findall(r'\("([^"]+)",\s*"([^"]+)"\)', hdata_list(dep_text, "sources") or "")
@@ -331,7 +340,7 @@ def stage_seed_cli(archive: Path, pin: dict, variable: str, *, scratch: Path, ro
 
 
 def fetch_seed_cli(root: Path = ROOT) -> Path:
-    """Download the pinned seed and stage this checkout's native CLI with it; no Buck2 or Cargo state."""
+    """Download the pinned seed and stage this checkout's native CLI with it."""
     variable, pin = native_seed_pin()
     scratch = root / "target"
     scratch.mkdir(exist_ok=True)
