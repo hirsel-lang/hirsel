@@ -46,6 +46,13 @@ test ends as `attempt custody is undecided`, exit 75. A drained cgroup failure w
 memory or task peak becomes a declaration-bound resource failure. An unknown drain
 retains occupancy and cannot authorize another execution.
 
+A job placed before a rollout can reach the worker after it. When the source arrives, the
+worker reads `rollout/` again while the job holds its lease. It refuses the job if
+`active.json` fences this generation or selects another, unless the journal names this
+generation as the candidate. It also refuses if `active.json` exists but cannot be read.
+Without an `active.json` every job runs. The client reports `worker cannot start the job under
+its rollout selection`, exit 75, and nothing has run, so the caller can declare the job again.
+
 A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
 Scratch, the output limit and 448 MiB for the compiler that runs the tests come off first.
 Each directory then takes 128 MiB and 16 MiB for its test's processes, up to 256 directories.

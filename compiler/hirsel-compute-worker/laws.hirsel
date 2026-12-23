@@ -559,3 +559,182 @@ fn a_group_without_a_cpuset_runs_on_its_ancestors(parent: Dir) -> Result[(), ()]
     result.unwrap(std.dir.remove_all(parent, name))
     Ok(())
 }
+
+fn idle() {}
+
+fn approved_test(attempt: String) -> remote.client.Descriptor {
+    let mut d = sized(Test, 1073741824, 268435456)
+    let digest = std.sha256.hex(b"approved")
+    d.action = clone(digest)
+    d.kit = clone(digest)
+    d.source = clone(digest)
+    d.attempt = clone(attempt)
+    d.caller = "ci"
+    d.principal = "ci"
+    d.identity = "approved"
+    d.compiler = "approved"
+    d.profile = "approved"
+    d.audience = "approved"
+    d.target = "approved"
+    d.trust = "approved"
+    d.isolation = "approved"
+    take d
+}
+
+// One attempt for all the room there is, as `seek` and `reserve` leave it.
+fn placed_job(
+    mut o: Owner,
+    ready: remote.link.Ready,
+    room: fleet_resources.vector.Vector,
+    d: remote.client.Descriptor,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[Receiver[Step], compute.protocol.Refusal] {
+    let none = fleet_resources.vector.zero()
+    o.seq += 1
+    o.observed += 1
+    let now = host.mono_ns(clock)
+    let sample = compute.service.Observation(
+        host: ready.host,
+        run: ready.run,
+        revision: 1,
+        sequence: o.observed,
+        free: room,
+        safety: none,
+        promised: none,
+        cordoned: false,
+        hard_pressure: false,
+    )
+    let mut state = state_of(mut o)
+    let _ = compute.service.observe(mut o.budget, state, sample, now)
+    let review = compute.service.Review(
+        expected: clone(d),
+        reservation: room,
+        caller: "ci",
+        principal: "ci",
+        attempt: compute.protocol.Attempt(
+            caller: 1,
+            principal: 1,
+            session: 1,
+            seq: o.seq,
+            digest: (o.seq, 0),
+        ),
+        policy: compute.dispatcher.ReleasePolicy(
+            no_grants: true,
+            deterministic: true,
+            tolerates_duplicates: true,
+            sinks_deduplicate: false,
+            single_handle: false,
+            has_net: false,
+        ),
+        class_id: 1,
+        deadline: now + 60000000000,
+        pin: clone(ready.pin),
+        host: ready.host,
+        run: ready.run,
+        desk: 1,
+    )
+    let minted = compute.service.reserve(mut o.budget, mut state, review, d, now, 30000000000)
+    let lease = match take minted {
+        Ok(take lease) => take lease,
+        Error(why) => {
+            o.state = Some(take state)
+            return Error(why)
+        },
+    }
+    let credit = compute.service.offered(lease).credit
+    let (next, actions) = compute.service.redeem(take state, lease, d, credit, now)
+    o.state = Some(take next)
+    let mut checkout: Option[compute.service.Checkout] = None
+    for take action in actions {
+        if let Launch(held, _) = take action {
+            checkout = Some(held)
+        }
+    }
+    assert(option.is_some(checkout))
+    let (take inbox, take steps): (Sender[Step], Receiver[Step]) = channel.new(2)
+    map.insert(
+        mut o.held,
+        clone(d.attempt),
+        Held(
+            lease: take lease,
+            d: clone(d),
+            principal: 1,
+            seq: o.seq,
+            checkout,
+            waiting: None,
+            inbox: Some(take inbox),
+            under: None,
+            handle: task.spawn(tasks, bytes 65536, idle),
+        ),
+    )
+    Ok(take steps)
+}
+
+// Whether a job placed before `start` is handed its source. A refused one must
+// leave its launcher nothing to wait for, and its room to the next job.
+fn starts(d: Dir, clock: Clock, tasks: Tasks, generation: String) -> bool waits {
+    let ready = remote.link.Ready(
+        host: 3,
+        run: 7,
+        pin: compute.session.Pin(worker: "alpha", run: "7", generation: clone(generation)),
+    )
+    let (late, next) = (approved_test("late"), approved_test("next"))
+    let room = result.unwrap(compute.session.price(late)).reservation
+    let mut o = option.unwrap(open(ready, room, 1048576))
+    let steps = result.unwrap(placed_job(mut o, ready, room, late, clock, tasks))
+    assert(result.is_err(placed_job(mut o, ready, room, next, clock, tasks)))
+    let up = remote.link.Upload(action: clone(late.action), attempt: "late", pin: clone(ready.pin))
+    let (
+        reply,
+        rx,
+    ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+    start(mut o, d, ready, up, b"source", take reply)
+    let began = match result.unwrap(channel.receive(rx)) {
+        Queued => true,
+        Rejected(Capacity) => false,
+        _ => {
+            assert(false)
+            false
+        },
+    }
+    assert(map.contains(o.receipts, "late") == began)
+    match channel.try_receive(steps) {
+        Ok(Source(source, _)) => assert(began && source == b"source"),
+        Error(Closed) => assert(!began),
+        _ => assert(false),
+    }
+    if !began {
+        ended(mut o, d, ready, "late", nothing())
+        assert(map.is_empty(o.held))
+        assert(result.is_ok(placed_job(mut o, ready, room, next, clock, tasks)))
+    }
+    began
+}
+
+@test
+fn a_placed_job_starts_only_under_a_live_selection(
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let (old, new) = (std.sha256.hex(b"old"), std.sha256.hex(b"new"))
+    assert(starts(d, clock, tasks, old))
+    let state = result.unwrap(std.dir.create_dir_all(d, "rollout"))
+    put_json(state, "journal.json", option.unwrap(staged("prepared", 1, new, "")))
+    assert(starts(d, clock, tasks, new) && starts(d, clock, tasks, old))
+
+    put_json(state, "active.json", selected(4, old, "", false))
+    put_json(state, "journal.json", option.unwrap(staged("prepared", 5, new, old)))
+    assert(starts(d, clock, tasks, old) && starts(d, clock, tasks, new))
+    put_json(state, "active.json", selected(4, old, "", true))
+    assert(!starts(d, clock, tasks, old) && starts(d, clock, tasks, new))
+    put_json(state, "active.json", selected(5, new, old, false))
+    assert(!starts(d, clock, tasks, old) && starts(d, clock, tasks, new))
+    result.unwrap(std.file.replace(state, "active.json", b"{"))
+    assert(!starts(d, clock, tasks, old) && !starts(d, clock, tasks, new))
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}

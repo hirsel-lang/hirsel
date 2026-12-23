@@ -135,25 +135,29 @@ fn room(r: compute.session.Resources, held: u64) -> fleet_resources.vector.Vecto
     v
 }
 
-fn open(s: Setup) -> Option[Owner] {
-    let (host, run) = (s.ready.host, s.ready.run)
+fn open(
+    ready: remote.link.Ready,
+    pool: fleet_resources.vector.Vector,
+    history_bytes: u64,
+) -> Option[Owner] {
+    let (host, run) = (ready.host, ready.run)
     let class = compute.worker.Class(shard: 0, warm_cost: fleet_resources.vector.zero())
     let config: compute.worker.Config[
         u64,
     ] = compute.worker.Config(
         host,
-        pool: s.pool,
+        pool,
         classes: [class, class],
         owners: [compute.worker.DeskOwner(member: 1, session: 1)],
         escrows: [
             compute.worker.Escrow(
                 principal: 1,
-                rights: s.pool.metadata_bytes,
+                rights: pool.metadata_bytes,
                 epoch: 1,
                 installed_transfer: None,
             ),
         ],
-        history_bytes: s.capacity.history_bytes / 2,
+        history_bytes: history_bytes / 2,
     )
     let mut state: compute.service.Worker = compute.worker.init(take config, run)
     let events: List[
@@ -173,12 +177,12 @@ fn open(s: Setup) -> Option[Owner] {
     let none = fleet_resources.vector.zero()
     let budget = compute.service.budget(
         state,
-        s.pool,
+        pool,
         fleet_resources.vector.Pools(
             infrastructure: none,
             recovery: none,
             place: none,
-            compute: s.pool,
+            compute: pool,
         ),
         1,
         VALID_NS,
@@ -495,7 +499,8 @@ fn abandon(mut o: Owner, credit: compute.service.Credit) {
 
 fn start(
     mut o: Owner,
-    s: Setup,
+    feed: Dir,
+    ready: remote.link.Ready,
     up: remote.link.Upload,
     take source: Bytes,
     take reply: Sender[compute.session.Event],
@@ -505,44 +510,42 @@ fn start(
         return
     }
     let mut held = take row
-    let mut accepted = false
-    if up.action == held.d.action && remote.link.same_pin(up.pin, s.ready.pin) {
+    let mut answered: compute.session.Event = Rejected(Denied)
+    if up.action == held.d.action && remote.link.same_pin(up.pin, ready.pin) {
+        // Without its inbox the attempt ends, which frees its lease and its room.
         if let (Some(checkout), Some(take inbox)) = (held.checkout, replace(mut held.inbox, None)) {
-            advance(mut o, Started(checkout))
-            advance(mut o, Activate(checkout, held.principal, true))
-            let (
-                answer,
-                rx,
-            ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
-            held.under = due(s.feed, s.ready.pin.generation)
-            accepted = result.is_ok(channel.send(inbox, Source(take source, take answer)))
-            if accepted {
-                map.insert(
-                    mut o.receipts,
-                    clone(up.attempt),
-                    Receipt(
-                        action: clone(up.action),
-                        seq: held.seq,
-                        bytes: receipt_bytes(held.d),
-                        rx: take rx,
-                        event: None,
-                    ),
-                )
+            if let Some(take under) = startable(feed, ready.pin.generation) {
+                advance(mut o, Started(checkout))
+                advance(mut o, Activate(checkout, held.principal, true))
+                let (
+                    answer,
+                    rx,
+                ): (Sender[compute.session.Event], Receiver[compute.session.Event]) = channel.new(1)
+                held.under = take under
+                if result.is_ok(channel.send(inbox, Source(take source, take answer))) {
+                    map.insert(
+                        mut o.receipts,
+                        clone(up.attempt),
+                        Receipt(
+                            action: clone(up.action),
+                            seq: held.seq,
+                            bytes: receipt_bytes(held.d),
+                            rx: take rx,
+                            event: None,
+                        ),
+                    )
+                    answered = Queued
+                }
+            } else {
+                answered = Rejected(Capacity)
             }
         }
     }
     map.insert(mut o.held, clone(up.attempt), take held)
-    let _ = channel.send(
-        reply,
-        if accepted {
-            Queued
-        } else {
-            Rejected(Denied)
-        },
-    )
+    let _ = channel.send(reply, take answered)
 }
 
-fn advance_floor(mut o: Owner, s: Setup, principal: u64) {
+fn advance_floor(mut o: Owner, ready: remote.link.Ready, principal: u64) {
     let mut floor = o.seq + 1
     for (_, other) in o.held {
         if other.principal == principal {
@@ -554,7 +557,7 @@ fn advance_floor(mut o: Owner, s: Setup, principal: u64) {
     }
     advance(
         mut o,
-        RetireAttempts(s.ready.run, compute.worker.Session(caller: 1, principal, id: 1), floor),
+        RetireAttempts(ready.run, compute.worker.Session(caller: 1, principal, id: 1), floor),
     )
 }
 
@@ -580,14 +583,20 @@ fn result_of(mut o: Owner, s: Setup, up: remote.link.Upload, ack: bool) -> compu
         None => Queued,
     }
     if ack && option.is_some(receipt.event) {
-        advance_floor(mut o, s, 1)
+        advance_floor(mut o, s.ready, 1)
     } else {
         map.insert(mut o.receipts, clone(up.attempt), take receipt)
     }
     take event
 }
 
-fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
+fn ended(
+    mut o: Owner,
+    feed: Dir,
+    ready: remote.link.Ready,
+    id: String,
+    take proof: Evidence,
+) waits {
     if !proof.drained {
         return
     }
@@ -608,11 +617,11 @@ fn ended(mut o: Owner, s: Setup, id: String, take proof: Evidence) waits {
         Some(spent) => advance(mut o, Retire(spent)),
         None => advance(mut o, Withdraw(compute.service.offered(lease).credit)),
     }
-    advance_floor(mut o, s, principal)
+    advance_floor(mut o, ready, principal)
     if !proof.ok {
         return
     }
-    let Some(take now) = settled(began, due(s.feed, s.ready.pin.generation)) else {
+    let Some(take now) = settled(began, due(feed, ready.pin.generation)) else {
         return
     }
     if !proves(o.known, now) {
@@ -657,7 +666,7 @@ fn proves(k: Known, t: Selection) -> bool {
 }
 
 fn own(take s: Setup) -> Result[(), String] waits {
-    let Some(take opened) = open(s) else {
+    let Some(take opened) = open(s.ready, s.pool, s.capacity.history_bytes) else {
         return Error("invalid worker capacity")
     }
     let mut o = take opened
@@ -674,8 +683,12 @@ fn own(take s: Setup) -> Result[(), String] waits {
                 let _ = channel.send(reply, take answer)
             },
             Return(credit) => abandon(mut o, credit),
-            Run(up, take source, take reply) => start(mut o, s, up, take source, take reply),
-            Ended(id, take proof) => ended(mut o, s, id, take proof),
+            Run(
+                up,
+                take source,
+                take reply,
+            ) => start(mut o, s.feed, s.ready, up, take source, take reply),
+            Ended(id, take proof) => ended(mut o, s.feed, s.ready, id, take proof),
             Advertise(reply) => {
                 let _ = channel.send(reply, refresh(mut o, s))
             },
