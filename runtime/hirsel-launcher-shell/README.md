@@ -577,6 +577,17 @@ session. Reports 2, 3 and 4 and signal request 3 use the session operation.
 The launcher forwards events for open attempts only. Worker exit fails each
 open attempt once. The next admission opens a fresh session.
 
+For an attested upload the worker checks the recipe before returning `Need`.
+The worker owns the object directory for the session and serializes reservation
+and lookup. It sends at most 65,536 keys per part, including a final empty
+part when the store already has everything. `AdmitData` carries the object
+stream described in [Admission](../../docs/spec/launch.md). A zero tag and
+`AdmitEnd` are both required. The worker verifies the closure before moving
+staged files into place and syncing the recipe last. It refuses attested
+Place recipes and bucket uploads. Cancellation, expiry and disconnect release
+staging. Before accepting requests a new worker removes abandoned scratch and
+rolls back any interrupted install using its list of previously absent keys.
+
 On Linux x86-64 host-run checks both worker pins before launch. The worker
 gets the private stream on stdin and stdout, a null stderr, read access to
 the toolchain and write access under `STATE/objects`. It has no network,

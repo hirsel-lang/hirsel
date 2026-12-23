@@ -1,0 +1,413 @@
+type Peer {
+    input: Stdin,
+    output: Stdout,
+    log: Stderr,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+}
+
+type Attempt = platform.launcher.Attempt
+
+type Wanted = platform.launcher.Wanted
+
+type Object = hcompiler.release.Object
+
+fn pin(obj: Object) -> Bytes {
+    clone(bytebuf.view_inline(obj.digest, 0, 32))
+}
+
+fn fixture() -> List[Object] {
+    let mut capture: Bytes = []
+    for item in [
+        b"hirsel.hdata",
+        b"pkg_v1.Package(name: \"local/upload\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([]))))\n",
+        b"main.hirsel",
+        b"pub fn main() -> Result[(), Exit] { Ok(()) }\n",
+    ] {
+        list.put_word_le(mut capture, int.narrow::[u64, u32](list.len(item)))
+        list.append(mut capture, item)
+    }
+    let opts = hcompiler.release.Options(
+        target: "x86_64-unknown-linux-gnu",
+        entry: None,
+        grants: [],
+        root_limit: None,
+        n_place: None,
+    )
+    let plan = result.unwrap(hcompiler.release.prepare(capture, ".", b"", opts))
+    let groups = result.unwrap(hcompiler.closed.normalized_program(plan.m, plan.c, plan.entry))
+    let hcompiler.release.Publication(
+        objects: take items,
+        ..,
+    ) = result.unwrap(hcompiler.release.emit_recipe_from_normalized(plan, take groups, b""))
+    let mut rows = take items
+    list.sort_stable(
+        mut rows,
+        fn(a: Object, b: Object) -> Order {
+            order.compare(a.kind, b.kind)
+        },
+    )
+    assert(list.len(rows) == 3 && rows[0].kind == 0 && rows[1].kind == 1 && rows[2].kind == 3)
+    take rows
+}
+
+fn packet[T: codec](value: T) -> Bytes {
+    let mut wire: Bytes = []
+    std.codec.put_u32(mut wire, 0)
+    result.unwrap(std.codec.encode(std.codec.of(), mut wire, value))
+    list.set_word_le(mut wire, 0, (int.narrow(list.len(wire) - 4) : u32))
+    take wire
+}
+
+fn send(p: Peer, take request: platform.launcher.Request) waits {
+    result.unwrap(stdout.write_bytes(p.output, packet(request)))
+}
+
+fn read(p: Peer, size: u64) -> Bytes waits {
+    let mut out: Bytes = []
+    while list.len(out) < size {
+        let mut more: Bytes = list.with_capacity(size - list.len(out))
+        assert(result.unwrap(stdin.read(p.input, mut more, Never)) > 0)
+        list.append(mut out, more)
+    }
+    take out
+}
+
+fn event(p: Peer) -> platform.launcher.Event waits {
+    let mut at = 0u64
+    let size: u64 = int.widen(result.unwrap(std.codec.take_u32(read(p, 4), mut at)))
+    result.unwrap(std.codec.decode(std.codec.of(), read(p, size)))
+}
+
+fn begin(p: Peer, id: Attempt, take input: platform.launcher.Input, until: u64) waits {
+    let g = platform.launcher.Group(name: "demo", incarnation: 1)
+    let approve = platform.launcher.Approvals(
+        recording: false,
+        foreign: [],
+        exec: [],
+        old: None,
+        packages: [],
+        publish: None,
+        room: None,
+    )
+    send(p, Admit(take g, id, take input, take approve, until))
+}
+
+fn check(p: Peer, condition: bool, why: String) waits {
+    if !condition {
+        let _ = stderr.write(p.log, "\(why)\n")
+        fail("upload")
+    }
+}
+
+fn request(
+    p: Peer,
+    id: Attempt,
+    recipe: Object,
+    expected: List[Wanted],
+    until: u64,
+) -> List[Wanted] waits {
+    begin(p, id, Attested(pin(recipe), clone(recipe.data)), until)
+    let reply = event(p)
+    if let AdmissionFailed(_, Invalid(why)) = view reply {
+        check(p, false, why)
+    }
+    let Need(a, take keys, true) = take reply else {
+        fail("missing final Need")
+    }
+    check(p, a == id && packet(keys) == packet(expected), "wrong missing set")
+    take keys
+}
+
+fn plan_for(id: Bytes, root: Bytes) -> platform.operator.DeploymentPlan {
+    let target = platform.operator.Precondition(
+        name: "demo",
+        generation: 1,
+        predecessor: None,
+        assembly: [],
+        store_id: None,
+        policy_digest: [],
+    )
+    let spec = platform.operator.Registration(
+        name: "demo",
+        tenant: "t",
+        trusted: false,
+        listen: "",
+        stream_listen: "",
+        memory: None,
+        args: [],
+        record: None,
+        fronts: [],
+        packages: [],
+        classes: [],
+        desired: b"row",
+        assets: None,
+        pitr_days: None,
+        affinity: None,
+        net_allowances: None,
+        core_allowances: None,
+    )
+    let begin = platform
+        .operator
+        .ask_bytes(BeginAsk(
+        clone(id),
+        take target,
+        AttestedBegin(clone(root)),
+        [],
+        [],
+        take spec,
+        false,
+    ))
+    let digest = std.sha256.hash(begin)
+    let member = platform.operator.DeploymentMember(
+        begin: take begin,
+        intent_digest: clone(bytebuf.view_inline(digest, 0, 32)),
+        dependencies: [],
+        job: false,
+    )
+    platform.operator.DeploymentPlan(
+        name: "demo",
+        previous: None,
+        parallel: 1,
+        roots: [take member],
+        installation: None,
+    )
+}
+
+fn relay(take incoming: Served[NetOp], take responses: Bytes, take writes: Sender[Bytes]) waits {
+    let mut port = take incoming
+    let mut at = 0u64
+    while let Some(take next) = provide.next(mut port) {
+        let mut call = take next
+        let reply: NetReply = match provide.net_op(call) {
+            ConnectUnix(..) => UnixSocket(1),
+            Send(socket: 1, prefix, tail) => {
+                let mut part: Bytes = list.with_capacity(prefix + tail)
+                provide.payload(call, 1, mut part)
+                provide.payload(call, 2, mut part)
+                result.unwrap(channel.send(writes, take part))
+                Count(prefix + tail)
+            },
+            Recv(socket: 1, room, max) => {
+                let n = order.min(order.min(room, max), list.len(responses) - at)
+                let _ = provide.fill(mut port, mut call, list.slice(responses, at, at + n))
+                at += n
+                Count(n)
+            },
+            Released(..) => continue,
+            _ => fail("unexpected client operation"),
+        }
+        result.unwrap(provide.reply(mut port, take call, provide.net_reply(reply)))
+    }
+}
+
+fn client_upload(p: Peer, a: Attempt, keys: List[Wanted], rows: List[Object]) -> Bytes waits {
+    let catalog = platform.operator.CatalogStore(hi: 15, lo: 22)
+    let id = b"aaaaaaaaaaaaaaaa"
+    let plan = plan_for(id, pin(rows[2]))
+    let answers: List[
+        platform.operator.Answer,
+    ] = [
+        DeploymentSavedAnswer(platform.operator.revision_digest(catalog, plan)),
+        NeedAnswer(clone(id), a, clone(keys), true),
+        ErrorAnswer(InvalidClass, "stop after upload"),
+    ]
+    let mut input: Bytes = []
+    for answer in answers {
+        list.append(mut input, packet(answer))
+    }
+    let (network, take port) = provide.net(bytes 65536)
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
+    let server = task.spawn(p.tasks, bytes 262144, take port, take input, take tx, relay)
+    let client = platform.operator.unix_client(network, "state", catalog, 65536)
+    let _ = result
+        .unwrap(platform.operator.publish_revision(
+        client,
+        plan,
+        scoped fn(_: platform.operator.Operation) -> bool waits {
+            true
+        },
+        scoped fn(key: Wanted) -> Option[Bytes] waits {
+            match key {
+                BodyKey(h) if h == pin(rows[0]) => Some(clone(rows[0].data)),
+                AnnexKey(h) if h == pin(rows[1]) => Some(clone(rows[1].data)),
+                _ => None,
+            }
+        },
+        scoped fn(_: platform.operator.Shown) -> bool waits {
+            false
+        },
+        Never,
+    ))
+    let _ = task.cancel_join(take server)
+    let mut wire: Bytes = []
+    while let Ok(take part) = channel.try_receive(rx) {
+        list.append(mut wire, part)
+    }
+    let mut at = 0u64
+    let mut frames: Bytes = []
+    let mut ended = false
+    while at < list.len(wire) {
+        let n: u64 = int.widen(result.unwrap(std.codec.take_u32(wire, mut at)))
+        let ask = option.unwrap(platform.operator.decode_ask(list.slice(wire, at, at + n)))
+        at += n
+        match ask {
+            PinnedAsk(..) => (),
+            DataAsk(d, attempt, chunk) => {
+                assert(!ended && d == id && attempt == a)
+                list.append(mut frames, chunk)
+            },
+            EndAsk(d, attempt) => {
+                assert(!ended && d == id && attempt == a)
+                ended = true
+            },
+            _ => fail("unexpected client frame"),
+        }
+    }
+    check(p, ended, "client did not send End")
+    take frames
+}
+
+fn object(tag: u8, row: Object) -> Bytes {
+    let mut frame: Bytes = [tag]
+    list.append(mut frame, pin(row))
+    list.put_word_le(mut frame, list.len(row.data))
+    list.append(mut frame, row.data)
+    take frame
+}
+
+fn finish(p: Peer, id: Attempt, data: Bytes, recipe: Object) waits {
+    for b in data {
+        send(p, AdmitData(id, [b]))
+    }
+    send(p, AdmitEnd(id))
+    let result = event(p)
+    if let AdmissionFailed(_, Invalid(why) | Unassembled(why)) = view result {
+        check(p, false, why)
+    }
+    let Admitted(a, h, _, _) = view result else {
+        fail("missing Admitted")
+    }
+    check(p, a == id && h == pin(recipe), "wrong admitted root")
+    send(p, Release(id))
+}
+
+fn refused(p: Peer, id: Attempt, expected: String) waits {
+    let AdmissionFailed(a, Invalid(why)) = event(p) else {
+        fail("missing refusal")
+    }
+    check(p, a == id && why == expected, "expected \(expected), got \(why)")
+    let mut files: List[std.dir.Entry] = []
+    result.unwrap(std.dir.list(p.root, mut files, Some("store")))
+    check(p, list.is_empty(files), "refused upload changed the store")
+}
+
+fn run(p: Peer, partial: bool) waits {
+    let rows = fixture()
+    let recipe = view rows[2]
+    let id = platform.launcher.Attempt(hi: 1, lo: 1)
+    let other = platform.launcher.Attempt(hi: 1, lo: 2)
+    let all: List[Wanted] = [BodyKey(pin(rows[0])), AnnexKey(pin(rows[1]))]
+    let until = host.wall_ms(p.clock) + 60000
+    let body = object(2, rows[0])
+    let annex = object(3, rows[1])
+    let digest = std.digest.to_hex(rows[0].digest)
+    let short = clone(list.slice(body, 0, 42))
+    begin(p, id, Publication(pin(recipe)), until)
+    let AdmissionFailed(_, MissingRecipe(h)) = event(p) else {
+        fail("local lookup")
+    }
+    assert(h == pin(recipe))
+    if partial {
+        let _ = request(p, id, recipe, all, until)
+        send(p, AdmitData(id, clone(short)))
+        let _ = request(p, other, recipe, all, until)
+        return
+    }
+    begin(p, id, Attested(pin(recipe), b"bad"), until)
+    refused(p, id, "Hash(\(std.digest.to_hex(recipe.digest)))")
+    let mut wrong = clone(body)
+    wrong[41] ^= 1u8
+    let mut length = clone(body)
+    list.set_word_le(mut length, 33, 1u64)
+    let mut large = clone(body)
+    list.set_word_le(mut large, 33, 0xffffffffffffffffu64)
+    let mut unasked = clone(body)
+    unasked[0] = 1
+    let mut twice = clone(body)
+    list.append(mut twice, body)
+    let mut complete = clone(body)
+    list.append(mut complete, annex)
+    let cases: List[
+        (Bytes, bool, String),
+    ] = [
+        (take unasked, false, "Unsolicited(\(digest))"),
+        (take twice, false, "Unsolicited(\(digest))"),
+        (take wrong, false, "Hash(\(digest))"),
+        (take length, false, "Malformed(object length)"),
+        (take large, false, "Limit(ObjectBytes)"),
+        (clone(short), true, "Malformed(truncated object)"),
+        (b"\x02", true, "Malformed(truncated object)"),
+        (clone(complete), true, "Malformed(missing end tag)"),
+        (b"\x00\x01", false, "Malformed(input after end tag)"),
+    ]
+    for (data, end, why) in cases {
+        let _ = request(p, id, recipe, all, until)
+        send(p, AdmitData(id, clone(data)))
+        if end {
+            send(p, AdmitEnd(id))
+        }
+        refused(p, id, why)
+    }
+    let _ = request(p, id, recipe, all, until)
+    send(p, AdmitData(id, b"\x00"))
+    send(p, AdmitData(id, b"\x02"))
+    refused(p, id, "Malformed(input after end tag)")
+    let _ = request(p, id, recipe, all, host.wall_ms(p.clock) + 500)
+    send(p, AdmitData(id, clone(short)))
+    refused(p, id, "Limit(Deadline)")
+    let _ = request(p, id, recipe, all, until)
+    send(p, AdmitData(id, take short))
+    send(p, Release(id))
+    begin(p, id, Attested(pin(recipe), b"bad"), until)
+    refused(p, id, "Hash(\(std.digest.to_hex(recipe.digest)))")
+    list.push(mut complete, 0)
+    let first = request(p, id, recipe, all, until)
+    let _ = request(p, other, recipe, all, until)
+    let sent = client_upload(p, id, first, rows)
+    check(p, sent == complete, "all objects")
+    finish(p, id, sent, recipe)
+    finish(p, other, sent, recipe)
+    let empty = request(p, id, recipe, [], until)
+    let zero = client_upload(p, id, empty, rows)
+    check(p, zero == b"\x00", "empty upload")
+    finish(p, id, zero, recipe)
+    result.unwrap(host.remove(p.root, "store/bodies/\(digest)"))
+    let some = request(p, id, recipe, [BodyKey(pin(rows[0]))], until)
+    let one = client_upload(p, id, some, rows)
+    let mut expected = clone(body)
+    list.push(mut expected, 0)
+    check(p, one == expected, "one missing body")
+    finish(p, id, one, recipe)
+    begin(p, id, Publication(pin(recipe)), until)
+    let Admitted(_, admitted, _, _) = event(p) else {
+        fail("reopen")
+    }
+    assert(admitted == pin(recipe))
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    output: Stdout,
+    log: Stderr,
+    root: Dir,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), Exit] waits {
+    let p = Peer(input, output, log, root, clock, tasks)
+    run(p, args.get(argv, 0) == Some("partial"))
+    result.unwrap(stderr.write(log, "upload checks passed\n"))
+    Ok(())
+}

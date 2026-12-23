@@ -51,7 +51,14 @@ fn bundle(c: admission.publication.Candidate, root: Hash) -> Bytes {
 }
 
 fn checked(d: Dir, root: Hash) -> Result[packed.admit_serving.Release, String] waits {
-    let frame = bundle(candidate(d, root)?, root)
+    verify_candidate(candidate(d, root)?, root)
+}
+
+fn verify_candidate(
+    c: admission.publication.Candidate,
+    root: Hash,
+) -> Result[packed.admit_serving.Release, String] waits {
+    let frame = bundle(c, root)
     let installed = scoped fn(
         _: String,
         _: String,
@@ -153,7 +160,11 @@ fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
     Ok(())
 }
 
-fn install(d: Dir, c: admission.publication.Candidate) -> Result[u64, String] waits {
+fn install(
+    d: Dir,
+    c: admission.publication.Candidate,
+    scratch: Option[String],
+) -> Result[u64, String] waits {
     let mut size = 0u64
     for recipe in [false, true] {
         for row in c.rows {
@@ -161,7 +172,21 @@ fn install(d: Dir, c: admission.publication.Candidate) -> Result[u64, String] wa
                 continue
             }
             let payload = list.slice(c.frame, row.start, row.end)
-            put(d, object_path(row.key.kind, row.key.digest), payload)?
+            let path = object_path(row.key.kind, row.key.digest)
+            if let Some(dir) = view scratch {
+                if let Error(NotFound) = host.stat(d, path) {
+                    let parent = option.unwrap(std.path.parent(path))
+                    let _ = std.dir.create_dir_all(d, parent)
+                        ?=> |_| "cannot create object directory"
+                    host.sync_dir(d) ?=> |_| "cannot sync code store"
+                    durable.publish(d, "\(dir)/\(staged(row.key))", path, Replace)
+                        ?=> |_| "cannot publish object"
+                } else {
+                    put(d, path, payload)?
+                }
+            } else {
+                put(d, path, payload)?
+            }
             if recipe {
                 size = list.len(payload)
             }
@@ -211,15 +236,35 @@ fn admit_job(
             let pin = publish_source(ctx, scratch, s.tree, until)?
             (pin, host.open_dir(ctx.root, "\(scratch)/code") ?=> |_| Invalid("missing publication"))
         },
-        Local(key) | Recheck(key) => (key, ctx.root),
+        Local(key) => {
+            if let Error(NotFound) = host.stat(ctx.root, object_path(3, key)) {
+                return Error(MissingRecipe(raw_hash(key)))
+            }
+            (key, ctx.root)
+        },
+        Recheck(key) => (key, ctx.root),
         _ => return Error(Invalid("unsupported publication input")),
     }
     check_time(ctx, until, "verification")?
     let release = checked(d, root) ?=> |why| Invalid(take why)
-    let f = facts_of(release)
     if let Compile(s) = view input {
-        check_requested(s.tree, f.grants)?
+        check_requested(s.tree, facts_of(release).grants)?
     }
+    accept(ctx, mut a, mut ready, id, release, approval, until, None)
+}
+
+fn accept(
+    ctx: Context,
+    mut a: Admissions,
+    mut ready: Map[u64, Ready],
+    id: WorkerId,
+    release: packed.admit_serving.Release,
+    approval: Approvals,
+    until: u64,
+    scratch: Option[String],
+) -> Result[Option[Event], Failure] waits {
+    let root = release.root
+    let f = facts_of(release)
     let old = previous(ctx, approval.old) ?=> |why| Invalid(take why)
     let report = summary(
         f,
@@ -236,10 +281,21 @@ fn admit_job(
     )?
     let packed = option.is_none(report.dedicated)
     check_time(ctx, until, "publication")?
-    let size = install(ctx.root, release.candidate) ?=> |why| Unassembled(take why)
-    check_time(ctx, until, "verification")?
+    if let Some(dir) = view scratch {
+        prepare_install(ctx.root, dir, release.candidate) ?=> |why| Unassembled(take why)
+    }
+    let size = install(ctx.root, release.candidate, scratch) ?=> |why| Unassembled(take why)
+    let now = host.mono_ns(ctx.clock)
+    if now >= until {
+        return Error(Invalid("admission deadline passed"))
+    }
+    if let Some(dir) = view scratch {
+        host.remove(ctx.root, "\(dir)/pending") ?=> |_| Unassembled("cannot commit publication")
+        host.sync_dir(host.open_dir(ctx.root, dir) ?=> |_| Unassembled("cannot open staging"))
+            ?=> |_| Unassembled("cannot sync publication")
+    }
     map.insert(mut ready, id.serial, Ready(root, size, width: f.n_place, packed, deadline: until))
-    Ok(verified(mut a, id, host.mono_ns(ctx.clock), root, take report, "", None))
+    Ok(verified(mut a, id, now, root, take report, "", None))
 }
 
 fn evidence_hash(doc: std.json.Json, field: String) -> Option[Hash] {
@@ -380,15 +436,64 @@ fn assemble(
     ))
 }
 
+fn work_dir(root: Dir) -> Result[String, Failure] waits {
+    let mut scratch = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 8)
+    string.push(mut scratch, ".work-")
+    let _ = std.dir.create_temp(root, mut scratch) ?=> |_| Unassembled("cannot create scratch")
+    Ok(take scratch)
+}
+
 fn run_job(
+    ctx: Context,
+    mut a: Admissions,
+    mut ready: Map[u64, Ready],
+    mut uploads: Transfers,
+    mut events: List[Event],
+    take job: Job,
+) -> Result[Option[Event], Failure] waits {
+    let Job(id: id, order: take work) = take job
+    match take work {
+        VerifyRelease(Verify(root, take recipe), _, take approval, until) => {
+            events = start_transfer(ctx, mut uploads, id, root, take recipe, take approval, until)?
+            return Ok(None)
+        },
+        Append(take data) => {
+            let Some(take transfer) = map.remove(mut uploads.rows, id.serial) else {
+                return Error(Invalid("missing upload"))
+            }
+            let mut t = take transfer
+            let result = append_objects(ctx, mut t, data)
+            map.insert(mut uploads.rows, id.serial, take t)
+            result?
+            return Ok(None)
+        },
+        FinishInput => {
+            let Some(t) = map.get(uploads.rows, id.serial) else {
+                return Error(Invalid("missing upload"))
+            }
+            let release = uploaded(ctx, uploads.pins, t)?
+            return accept(
+                ctx,
+                mut a,
+                mut ready,
+                id,
+                release,
+                t.approval,
+                t.deadline,
+                Some(clone(t.scratch)),
+            )
+        },
+        take other => run_local(ctx, mut a, mut ready, Job(id, order: take other)),
+    }
+}
+
+fn run_local(
     ctx: Context,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
     take job: Job,
 ) -> Result[Option[Event], Failure] waits {
-    let mut scratch = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 8)
-    string.push(mut scratch, ".work-")
-    let _ = std.dir.create_temp(ctx.root, mut scratch) ?=> |_| Unassembled("cannot create scratch")
+    let scratch = work_dir(ctx.root)?
     let response = match view job.order {
         VerifyRelease(
             input,

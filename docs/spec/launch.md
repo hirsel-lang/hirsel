@@ -855,11 +855,11 @@ objects it lacks.
    objects, on members, slots and nesting, on outstanding objects and on elapsed time.
    A request over a limit, or one the host cannot reserve now, is
    `Limit(which)`.
-4. The host answers with the hashes it lacks, in one round. Each received object is charged
-   against its listed length and the attempt's limits while its bytes stream in, partial frames
-   included. An object the host did not ask for, or one already received, is
-   `Unsolicited(h)` and is not kept. An object whose bytes do not hash to its listed hash is
-   `Hash(h)`. A closure bundle arrives whole and answers no request for single objects, so an
+4. The host sends one ordered list of missing typed hashes in parts of at most 65,536 keys.
+   It sends a final part even for an empty list. It charges every chunk, including partial
+   frames, and bounds each object by its listed length. An unrequested or repeated object
+   is `Unsolicited(h)`. Bytes that do not hash to the requested hash are `Hash(h)`.
+   A closure bundle arrives whole and answers no request for single objects, so an
    object in it that the recipe does not list is `Extra(h)`.
 5. Every group, body, annex and value of the closure decodes within the limits under PROG-10's
    encoding rules, each annex against its own body, before any of it is put into a map.
@@ -4591,17 +4591,23 @@ read it from the same serving record. Fleet's claim protocol is specified in
      red gate is `AdmissionFailed(Red(rows))` and records no recipe, and a lost compiler
      session is `AdmissionFailed(GateLost(detail))`.
   2. For an attested input the launcher opens the verifier exchange with the root and
-     recipe from Begin or Register. The verifier computes the distinct object keys the
-     recipe lists that are missing locally and returns them in ordered
+     recipe from Begin or Register. The launcher tries the local root first. Only
+     `MissingRecipe` on an attested request asks the operator for the recipe bytes.
+     The verifier checks the recipe, reserves the objects already held and the space
+     for the missing objects, then returns the distinct missing keys in ordered
      `Need(attempt, keys, last)` events of at most 65536 keys. The final part is sent even for an empty set.
-     The client sends the requested object frames and final tag in bounded Data chunks,
-     followed by EndInput. The verifier checks each object's kind, length and content hash,
-     including its staged bytes, and verifies the closure against the recipe's entry roots
-     before reporting Admitted. Missing, mismatched or unsolicited objects fail the attempt
-     as Invalid. The host can issue Display or accept Confirm only after admission. The
+     The client sends bounded Data chunks followed by EndInput. Each object starts
+     with a one-byte tag (1 group, 2 body, 3 annex, 4 archive, 5 value), a 32-byte
+     hash and a little-endian u64 length followed by that many bytes. Any field may
+     cross chunks. A zero tag ends the stream, even when no objects were requested.
+     A longer length is `Limit(ObjectBytes)`, a shorter one, a bad tag, a truncated
+     frame, a missing zero tag or bytes after it are `Malformed`. An outstanding key
+     after the zero tag and EndInput is `Missing(h)`. The launcher reports these
+     refusals as `Invalid`. The verifier checks the staged bytes and the complete
+     closure against the recipe's entry roots before installing objects durably,
+     recipe last, and reporting Admitted. The host can issue Display or accept Confirm only after admission. The
      prior installation stays committed on refusal. A
-     recipe whose hash is not the attested root is refused before any Need, and so is any
-     input after the verifier's final tag. The launcher reads the session no further
+     recipe whose hash is not the attested root is refused before any object Need. The launcher reads the session no further
      while a verifier has a frame of input it has not taken, so a slow upload bounds the
      launcher's buffer; children's ends are still reported while it waits, and later
      requests wait only until the verifier takes that frame.

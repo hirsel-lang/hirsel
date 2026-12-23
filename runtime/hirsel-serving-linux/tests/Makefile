@@ -272,3 +272,45 @@ catalog-run:
 	test "$$(sha256sum objects/images/* | cut -d' ' -f1)" = "$$(basename objects/images/*)"
 	test -z "$$(compgen -G 'objects/.work-*')"
 	echo "Catalog installed $$(basename objects/assemblies/*) after a worker exit"
+
+.PHONY: upload
+upload:
+	@test -n "$(OUT)"
+	trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf tools/pack-host/Makefile assembly-sources OUT="$(OUT)"
+	ws="$(OUT)/assembly"
+	"$(HIRSEL)" build "$$ws/program" --frozen --grant Exec=host -o "$(OUT)/assembly-worker"
+	mv "$$ws/program" "$(OUT)/worker"
+	mkdir "$$ws/program"
+	cp $(HERE)/assembly/upload.hdata.in "$$ws/program/hirsel.hdata"
+	cp $(HERE)/assembly/upload.hirsel "$$ws/program/"
+	"$(HIRSEL)" lock "$$ws" --offline
+	"$(HIRSEL)" build "$$ws/program" --frozen -o "$(OUT)/probe"
+	cd "$(OUT)"
+	pin=$$(printf '%064d' 0)
+	mkdir store
+	for mode in disconnect crash retry; do
+	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin"; }
+	    pid=$$WORKER_PID
+	    input=$${WORKER[0]}
+	    output=$${WORKER[1]}
+	    case "$$mode" in
+	        retry) ./probe <&$$input >&$$output ;;
+	        *) ./probe partial <&$$input >&$$output ;;
+	    esac
+	    if [[ $$mode == crash ]]; then
+	        test "$$(ps -o comm= -p "$$pid")" = assembly-worker
+	        kill -KILL "$$pid"
+	    fi
+	    exec {output}>&-
+	    rc=0
+	    wait "$$pid" || rc=$$?
+	    if [[ $$mode == crash ]]; then
+	        test "$$rc" = 137
+	        test -n "$$(find store -type f -print -quit)"
+	    else
+	        test "$$rc" = 65
+	        test -z "$$(find store -name '.work-*' -print -quit)"
+	        if [[ $$mode == disconnect ]]; then test -z "$$(ls -A store)"; fi
+	    fi
+	done

@@ -1,0 +1,294 @@
+type ObjectKey = admission.publication.Key
+
+type Transfer {
+    id: WorkerId,
+    root: Hash,
+    recipe: Bytes,
+    approval: Approvals,
+    deadline: u64,
+    scratch: String,
+    missing: Map[ObjectKey, u64],
+    reserved: u64,
+    header: Bytes,
+    current: Option[(ObjectKey, u64, u64)],
+    ended: bool,
+}
+
+type Transfers {
+    rows: Map[u64, Transfer],
+    pins: Reservations,
+}
+
+fn release_transfer(root: Dir, mut uploads: Transfers, serial: u64) -> Result[(), Exit] waits {
+    let t = option.unwrap(map.remove(mut uploads.rows, serial))
+    let _ = map.remove(mut uploads.pins, t.id.attempt)
+    discard(root, t.scratch)
+}
+
+fn want(k: ObjectKey) -> platform.launcher.Wanted {
+    let h = raw_hash(k.digest)
+    match k.kind {
+        0 => BodyKey(take h),
+        1 => AnnexKey(take h),
+        2 => GroupKey(take h),
+        4 => ArchiveKey(take h),
+        5 => ValueKey(take h),
+        _ => fail("invalid listing"),
+    }
+}
+
+fn needs(id: Attempt, keys: List[ObjectKey], width: u64) -> List[Event] {
+    let mut parts: List[Event] = []
+    let mut part: List[platform.launcher.Wanted] = []
+    for key in keys {
+        if list.len(part) == width {
+            list.push(mut parts, Need(id, replace(mut part, []), false))
+        }
+        list.push(mut part, want(key))
+    }
+    list.push(mut parts, Need(id, take part, true))
+    take parts
+}
+
+fn start_transfer(
+    ctx: Context,
+    mut uploads: Transfers,
+    id: WorkerId,
+    root: Hash,
+    take recipe: Bytes,
+    take approval: Approvals,
+    deadline: u64,
+) -> Result[List[Event], Failure] waits {
+    let mut debit = admission.publication.debit(publication_limits(), root)
+    let listed = admission.publication.attested_listing(recipe, mut debit)
+        ?=> |e| Invalid(admission.publication.publication_error(e))
+    if approval.recording {
+        return Error(Denied("assembly requires a recording shell"))
+    }
+    let mut room = publication_limits().object_bytes
+    for (_, active) in uploads.rows {
+        room -= active.reserved
+    }
+    let id_key = id.attempt
+    let mut pins: Reservations = map.new()
+    let mut missing: Map[ObjectKey, u64] = map.new()
+    let mut keys: List[ObjectKey] = []
+    let mut charge = 0u64
+    for k in listed.keys {
+        check_time(ctx, deadline, "reservation")?
+        let length = option.unwrap(option.copied(map.get(listed.lengths, k)))
+        match host.stat(ctx.root, object_path(k.kind, k.digest)) {
+            Ok(info) => {
+                let File = info.kind else {
+                    return Error(Invalid("invalid object file"))
+                }
+                if info.size != length {
+                    return Error(Invalid("Hash(\(std.digest.to_hex(k.digest)))"))
+                }
+                reserve_object(mut pins, id_key, Some(k.kind), k.digest)
+            },
+            Error(NotFound) => (),
+            Error(_) => return Error(Invalid("cannot inspect code store")),
+        }
+    }
+    for k in listed.keys {
+        if !reserved(pins, id_key, k.kind, k.digest) {
+            let length = option.unwrap(option.copied(map.get(listed.lengths, k)))
+            list.push(mut keys, clone(k))
+            map.insert(mut missing, clone(k), length)
+            charge += length
+        }
+    }
+    if charge > room {
+        return Error(Invalid("Limit(StagingBytes)"))
+    }
+    let scratch = work_dir(ctx.root)?
+    let upload = Transfer(
+        id,
+        root,
+        recipe: take recipe,
+        approval: take approval,
+        deadline,
+        scratch: take scratch,
+        missing: take missing,
+        reserved: charge,
+        header: [],
+        current: None,
+        ended: false,
+    )
+    if let Some(take held) = map.remove(mut pins, id_key) {
+        map.insert(mut uploads.pins, id_key, take held)
+    }
+    map.insert(mut uploads.rows, id.serial, take upload)
+    Ok(needs(id.attempt, keys, 65536))
+}
+
+fn frame_key(header: Bytes) -> Result[ObjectKey, Failure] {
+    let kind: u8 = match header[0] {
+        1 => 2,
+        2 => 0,
+        3 => 1,
+        4 => 4,
+        5 => 5,
+        _ => return Error(Invalid("Malformed(object tag)")),
+    }
+    let digest = hash_of(list.slice(header, 1, 33)) ?=> |why| Invalid(take why)
+    Ok(admission.publication.Key(kind, digest))
+}
+
+fn staged(k: ObjectKey) -> String {
+    "\(k.kind)-\(std.digest.to_hex(k.digest))"
+}
+
+fn append_objects(ctx: Context, mut t: Transfer, chunk: Bytes) -> Result[(), Failure] waits {
+    let dir = host.open_dir(ctx.root, t.scratch) ?=> |_| Invalid("cannot open staging")
+    let mut at = 0u64
+    while at < list.len(chunk) {
+        check_time(ctx, t.deadline, "upload")?
+        if t.ended {
+            return Error(Invalid("Malformed(input after end tag)"))
+        }
+        if option.is_none(t.current) {
+            if list.is_empty(t.header) && chunk[at] == 0 {
+                t.ended = true
+                at += 1
+                continue
+            }
+            let end = order.min(list.len(chunk), at + 41 - list.len(t.header))
+            list.append(mut t.header, list.slice(chunk, at, end))
+            at = end
+            if list.len(t.header) < 41 {
+                break
+            }
+            let k = frame_key(t.header)?
+            let Some(size) = map.remove(mut t.missing, k) else {
+                return Error(Invalid("Unsolicited(\(std.digest.to_hex(k.digest)))"))
+            }
+            let mut offset = 33u64
+            let length = std.codec.take_u64(t.header, mut offset)
+                ?=> |_| Invalid("Malformed(object length)")
+            if length > size {
+                return Error(Invalid("Limit(ObjectBytes)"))
+            }
+            if length != size {
+                return Error(Invalid("Malformed(object length)"))
+            }
+            list.clear(mut t.header)
+            t.current = Some((take k, size, 0))
+            if at == list.len(chunk) && size > 0 {
+                break
+            }
+        }
+        let (take key, size, written) = option.unwrap(replace(mut t.current, None))
+        let end = order.min(list.len(chunk), at + size - written)
+        let path = staged(key)
+        let mode: OpenMode = if written == 0 {
+            CreateNew
+        } else {
+            Append
+        }
+        let mut file = host.open(dir, path, mode) ?=> |_| Invalid("cannot stage object")
+        std.file.write_all(mut file, list.slice(chunk, at, end))
+            ?=> |_| Invalid("cannot write object")
+        host.close(take file) ?=> |_| Invalid("cannot close object")
+        let total = written + end - at
+        at = end
+        if total < size {
+            t.current = Some((take key, size, total))
+        } else {
+            let raw = get(dir, path, size) ?=> |why| Invalid(take why)
+            let digest = admission.publication.object_hash(key.kind, raw)
+                ?=> |e| Invalid(admission.publication.publication_error(e))
+            if list.len(raw) != size || digest != key.digest {
+                return Error(Invalid("Hash(\(std.digest.to_hex(key.digest)))"))
+            }
+        }
+    }
+    Ok(())
+}
+
+fn uploaded(
+    ctx: Context,
+    pins: Reservations,
+    t: Transfer,
+) -> Result[packed.admit_serving.Release, Failure] waits {
+    if !list.is_empty(t.header) || option.is_some(t.current) {
+        return Error(Invalid("Malformed(truncated object)"))
+    }
+    if !t.ended {
+        return Error(Invalid("Malformed(missing end tag)"))
+    }
+    for (k, _) in t.missing {
+        return Error(Invalid("Missing(\(std.digest.to_hex(k.digest)))"))
+    }
+    let dir = host.open_dir(ctx.root, t.scratch) ?=> |_| Invalid("cannot open staging")
+    let read = scoped fn(kind: u8, digest: Hash, size: u64) -> Result[Bytes, String] waits {
+        let k = admission.publication.Key(kind, digest)
+        if reserved(pins, t.id.attempt, kind, digest) {
+            get(ctx.root, object_path(kind, digest), size)
+        } else {
+            get(dir, staged(k), size)
+        }
+    }
+    let mut d = admission.publication.debit(publication_limits(), t.root)
+    let c = admission.publication.read_loose_recipe(clone(t.recipe), read, mut d)
+        ?=> |e| Invalid(admission.publication.publication_error(e))
+    let release = verify_candidate(c, t.root) ?=> |why| Invalid(take why)
+    if option.is_some(release.projection.place) {
+        return Error(Invalid("Unsupported(Place recipe)"))
+    }
+    Ok(take release)
+}
+
+fn prepare_install(
+    root: Dir,
+    scratch: String,
+    c: admission.publication.Candidate,
+) -> Result[(), String] waits {
+    let dir = host.open_dir(root, scratch) ?=> |_| "cannot open staging"
+    let mut pending: List[(u8, Hash)] = []
+    for row in c.rows {
+        let path = object_path(row.key.kind, row.key.digest)
+        match host.stat(root, path) {
+            Error(NotFound) => {
+                if row.key.kind == 3 {
+                    std.file.write(dir, staged(row.key), list.slice(c.frame, row.start, row.end))
+                        ?=> |_| "cannot stage recipe"
+                }
+                list.push(mut pending, (row.key.kind, row.key.digest))
+            },
+            Ok(_) => (),
+            Error(_) => return Error("cannot inspect code store"),
+        }
+    }
+    std.file.replace(dir, "pending", frame(pending)?) ?=> |_| "cannot journal publication"
+    host.sync_dir(root) ?=> |_| "cannot sync code store"
+    Ok(())
+}
+
+fn discard(root: Dir, scratch: String) -> Result[(), Exit] waits {
+    let dir = host.open_dir(root, scratch) ?=> |_| Exit(status: 74)
+    match host.stat(dir, "pending") {
+        Ok(_) => {
+            let raw = get(dir, "pending", platform.launcher.MAX_FRAME) ?=> |_| Exit(status: 74)
+            let pending: List[(u8, Hash)] = read(raw) ?=> |_| Exit(status: 74)
+            for (kind, digest) in pending {
+                let path = object_path(kind, digest)
+                match host.remove(root, path) {
+                    Ok(()) => {
+                        let parent = host.open_dir(root, option.unwrap(std.path.parent(path)))
+                            ?=> |_| Exit(status: 74)
+                        host.sync_dir(parent) ?=> |_| Exit(status: 74)
+                    },
+                    Error(NotFound) => (),
+                    Error(_) => return Error(Exit(status: 74)),
+                }
+            }
+        },
+        Error(NotFound) => (),
+        Error(_) => return Error(Exit(status: 74)),
+    }
+    std.dir.remove_all(root, scratch) ?=> |_| Exit(status: 74)
+    host.sync_dir(root) ?=> |_| Exit(status: 74)
+    Ok(())
+}

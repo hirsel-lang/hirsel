@@ -30,34 +30,74 @@ fn allowed(request: platform.launcher.Request) -> bool {
     }
 }
 
-fn receive(input: Stdin, count: u64) -> Option[Bytes] waits {
+fn expire(
+    ctx: Context,
+    mut a: Admissions,
+    mut uploads: Transfers,
+    output: Stdout,
+) -> Result[Until, Exit] waits {
+    let now = host.mono_ns(ctx.clock)
+    let mut next = 0xffffffffffffffffu64
+    let mut expired: List[WorkerId] = []
+    for (_, t) in uploads.rows {
+        if t.deadline <= now {
+            list.push(mut expired, t.id)
+        } else {
+            next = order.min(next, t.deadline)
+        }
+    }
+    for id in expired {
+        release_transfer(ctx.root, mut uploads, id.serial)?
+        if let Some(take e) = worker_failed(mut a, id, Invalid("Limit(Deadline)")) {
+            send(output, e)?
+        }
+    }
+    if map.len(uploads.rows) == 0 {
+        return Ok(Never)
+    }
+    Ok(At(ctx.clock, next))
+}
+
+fn receive(
+    ctx: Context,
+    mut a: Admissions,
+    mut uploads: Transfers,
+    input: Stdin,
+    output: Stdout,
+    count: u64,
+) -> Result[Bytes, Exit] waits {
     let mut raw: Bytes = list.with_capacity(count)
     while list.len(raw) < count {
         let mut part: Bytes = list.with_capacity(order.min(65536u64, count - list.len(raw)))
-        let Ok(n) = stdin.read(input, mut part, Never) else {
-            return None
+        let until = expire(ctx, mut a, mut uploads, output)?
+        match stdin.read(input, mut part, until) {
+            Error(TimedOut) => continue,
+            Error(_) | Ok(0) => return Error(Exit(status: 65)),
+            Ok(_) => list.append(mut raw, part),
         }
-        if n == 0 {
-            return None
-        }
-        list.append(mut raw, part)
     }
-    Some(take raw)
+    Ok(take raw)
 }
 
-fn next_request(input: Stdin) -> Option[platform.launcher.Request] waits {
-    let head = receive(input, 4)?
+fn next_request(
+    ctx: Context,
+    mut a: Admissions,
+    mut uploads: Transfers,
+    input: Stdin,
+    output: Stdout,
+) -> Result[platform.launcher.Request, Exit] waits {
+    let head = receive(ctx, mut a, mut uploads, input, output, 4)?
     let mut at = 0u64
-    let size: u64 = int.widen(result.ok(std.codec.take_u32(head, mut at))?)
+    let size: u64 = int.widen(std.codec.take_u32(head, mut at) ?=> |_| Exit(status: 65))
     if size > platform.launcher.MAX_FRAME {
-        return None
+        return Error(Exit(status: 65))
     }
-    let body = receive(input, size)?
-    let request = result.ok(platform.launcher.decode_request(body))?
+    let body = receive(ctx, mut a, mut uploads, input, output, size)?
+    let request = platform.launcher.decode_request(body) ?=> |_| Exit(status: 65)
     if !allowed(request) {
-        return None
+        return Error(Exit(status: 65))
     }
-    Some(take request)
+    Ok(take request)
 }
 
 fn send(output: Stdout, event: Event) -> Result[(), Exit] waits {
@@ -118,8 +158,9 @@ fn dispatch(
     mut a: Admissions,
     mut packages: Packages,
     mut ready: Map[u64, Ready],
+    mut uploads: Transfers,
     take request: platform.launcher.Request,
-) -> List[Event] waits {
+) -> Result[List[Event], Exit] waits {
     let order: platform.launcher.Request = match take request {
         Admit(
             take g,
@@ -136,7 +177,7 @@ fn dispatch(
     match take answer {
         Work(take work) => {
             let id = work.id
-            let event = match run_job(ctx, mut a, mut ready, take work) {
+            let event = match run_job(ctx, mut a, mut ready, mut uploads, mut events, take work) {
                 Ok(take response) => take response,
                 Error(take why) => worker_failed(mut a, id, take why),
             }
@@ -164,7 +205,19 @@ fn dispatch(
     for serial in stale {
         let _ = map.remove(mut ready, serial)
     }
-    take events
+    list.clear(mut stale)
+    for (serial, t) in uploads.rows {
+        if let Some(w) = map.get(a.workers, t.id.attempt) {
+            if w.serial == serial && w.phase == Checking {
+                continue
+            }
+        }
+        list.push(mut stale, serial)
+    }
+    for serial in stale {
+        release_transfer(ctx.root, mut uploads, serial)?
+    }
+    Ok(take events)
 }
 
 pub fn main(
@@ -194,7 +247,7 @@ pub fn main(
     std.dir.list(root, mut existing, None) ?=> |_| Exit(status: 74)
     for entry in existing {
         if string.starts_with(entry.name, ".work-") {
-            std.dir.remove_all(root, entry.name) ?=> |_| Exit(status: 74)
+            discard(root, entry.name)?
         }
     }
     let ctx = Context(
@@ -210,10 +263,14 @@ pub fn main(
     let mut a = admissions(limits())
     let mut packages = packages()
     let mut ready: Map[u64, Ready] = map.new()
-    while let Some(take request) = next_request(input) {
-        for event in dispatch(ctx, mut a, mut packages, mut ready, take request) {
+    let mut uploads = Transfers(rows: map.new(), pins: map.new())
+    while let Ok(take request) = next_request(ctx, mut a, mut uploads, input, output) {
+        for event in dispatch(ctx, mut a, mut packages, mut ready, mut uploads, take request)? {
             send(output, event)?
         }
+    }
+    for (_, t) in uploads.rows {
+        discard(root, t.scratch)?
     }
     Error(Exit(status: 65))
 }
