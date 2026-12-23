@@ -1,0 +1,346 @@
+// A pass covers the journal prefix at its first pin and the packs already
+// allocated then. New writes cannot keep extending that set. Losing a pass
+// on restart is harmless: every completed cut is an ordinary installed cut.
+pub type PurgeScope: send {
+    generation: u64,
+    before_pack: u64
+}
+
+pub type DirectoryPurge: send =
+    PurgeVerified(PurgeScope)
+    | PurgeMore(PurgeScope)
+    | PurgeBlocked(List[String])
+    | PurgeIndeterminate(String)
+
+type PurgePass {
+    scope: PurgeScope,
+    head: u64,
+    generation: u64,
+    selected: Option[u64],
+    separator: Option[u64],
+    remaining: Option[u64]
+}
+
+fn purge_active(db: Db) -> bool {
+    if let Some(pass) = db.tend.purge {
+        return db.accounting.checkpointed < pass.generation
+    }
+    false
+}
+
+fn purge_selection(db: Db) -> Option[u64] {
+    if let Some(pass) = db.tend.purge {
+        if db.accounting.checkpointed < pass.generation {
+            return pass.selected
+        }
+    }
+    None
+}
+
+fn purge_holds(db: Db) -> Result[List[String], Error] waits {
+    let mut holds: List[String] = list.new()
+    for held in pages.holder_pins(db.holders) {
+        let owner = horizon_pin_owner_text(manifest.pin_owner_tag(held.owner))
+        list.push(
+            mut holds, "\(owner) pin \(held.name) branch \(held.branch) version \(held.version)",
+        )
+    }
+    for tip in pages.holder_heads(db.holders) {
+        if tip.id != 0 {
+            list.push(mut holds, "fork \(tip.name) branch \(tip.id) version \(tip.head)")
+        }
+        if has_claim_rows(tip.roots) {
+            list.push(mut holds, "branch \(tip.id) keyed claim arguments and saved replies")
+        }
+        let (rows, _) = page_layout.totals(tip.roots.streams.root)
+        if rows != 0 {
+            list.push(mut holds, "branch \(tip.id) stream replay and saved replies")
+        }
+    }
+    if export_leased(db) {
+        list.push(mut holds, "export lease on packs and journal segments")
+    }
+    if list.len(manifest.pack_scrubs(disk_state(db).packs)) != 0 {
+        list.push(mut holds, "scrub lease on packs and journal segments")
+    }
+    if has_table(snapshot(db), PUBLICATION_TABLE)? {
+        let r = reader(db)?
+        let mut rows = scan(
+            r,
+            snapshot(db),
+            publication_table(db)?,
+            Included(b"h"),
+            Excluded(b"i"),
+        )?
+        while let Some((key, row)) = next(r, mut rows)? forever {
+            if let Hold(root, _, _) = row {
+                let version = format.read_le(key, 1, 8)
+                list.push(mut holds, "publication hold version \(version) kind \(root.kind)")
+            }
+        }
+    }
+    Ok(take holds)
+}
+
+fn purge_candidate(db: Db) -> Option[u64] {
+    let known = manifest.pack_locations(disk_state(db).packs)
+    let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
+    while let Some((seq, pack)) = std.omap.next(mut inventory) forever {
+        if pages.below_live_fraction(pack, 1000) {
+            return Some(seq)
+        }
+    }
+    None
+}
+
+// Even a probe that can advance just one index row per cut must finish.
+// Limit repeated optional allocation refusals instead of reporting progress
+// forever. Verification, never this allowance, determines success.
+fn purge_allowance(db: Db) -> u64 {
+    let installed = disk_state(db).packs
+    let known = manifest.pack_locations(installed)
+    let mut inventory = std.omap.range(known.packs.values, Unbounded, Unbounded)
+    let mut remaining = 1u64
+    while let Some((_, pack)) = std.omap.next(mut inventory) forever {
+        remaining = int.saturating_add(remaining, 1 + int.widen(pack.frames))
+    }
+    remaining
+}
+
+fn purge_step(mut db: Db, intent: PurgeIntent) -> Result[DirectoryPurge, Error] waits {
+    let units = disk_state(db).options.probe_budget
+    if let Some(pass) = db.tend.purge {
+        if version(snapshot(db)) != pass.head {
+            return Ok(PurgeIndeterminate("writer advanced during reclamation, start a new pass"))
+        }
+    }
+    if units == 0 {
+        let holds = purge_holds(db)?
+        if list.len(holds) != 0 {
+            return Ok(PurgeBlocked(take holds))
+        }
+        return Ok(PurgeIndeterminate("purge requires a positive probe budget"))
+    }
+    if option.is_some(db.tend.flight) {
+        let _ = tend_cut(mut db, units)?
+        return Ok(PurgeMore(purge_scope(db)))
+    }
+    if removals_owed(db) != 0 {
+        let _ = remove_quantum(mut db, units)?
+        return Ok(PurgeMore(purge_scope(db)))
+    }
+    edit_disk(
+        mut db.disk,
+        scoped fn(mut disk: DiskState) {
+            manifest.prune_pack_scrubs(mut disk.packs)
+            pager.prune_leases(mut disk.tiered)
+        },
+    )
+    let holds = purge_holds(db)?
+    if intent != CleanCopy && list.len(holds) != 0 {
+        return Ok(PurgeBlocked(take holds))
+    }
+    let scope = purge_scope(db)
+    let mut remaining = 0u64
+    let mut selected: Option[u64] = None
+    let mut separator: Option[u64] = None
+    let mut refresh: Option[u64] = None
+    if let Some(previous) = db.tend.purge {
+        // The first cut also loads the inventory of a lazy writer.
+        remaining = match previous.remaining {
+            Some(left) => left,
+            None => purge_allowance(db),
+        }
+        selected = purge_candidate(db)
+        if option.is_none(selected) {
+            for name in db.tend.held {
+                if removal_leased(db, name) {
+                    return Ok(PurgeBlocked([
+                        match name {
+                            RemovePack(seq) => "reader lease on p-\(seq)",
+                            RemoveSegment(seq) => "reader lease on j-\(seq)",
+                        },
+                    ]))
+                }
+            }
+            let installed = disk_state(db).packs
+            let mut retained = false
+            for seq in manifest.pack_carried(installed) {
+                if let Some(index) = manifest.pack_locations(installed).checkpoint {
+                    if seq == index.pack {
+                        continue
+                    }
+                }
+                if removal_leased(db, RemovePack(seq: seq)) {
+                    return Ok(PurgeBlocked(["reader lease on p-\(seq)"]))
+                }
+                retained = true
+            }
+            if !retained && list.len(db.tend.held) == 0 {
+                manifest.disk_io(host.sync_dir(log_directory(db)?))?
+                let report = purge_inventory(db)?
+                if report.deferred {
+                    // Let the usual Tiered queue drain before certifying
+                    // the physical graph or refreshing its separators.
+                } else if let Some((pack, stamp, class)) = report.separator {
+                    if class == 3 {
+                        selected = Some(pack)
+                        separator = Some(stamp)
+                    } else {
+                        refresh = Some(stamp)
+                    }
+                } else {
+                    return Ok(verify_purge(report, scope))
+                }
+            }
+        }
+    } else {
+        remaining = 1
+    }
+    if remaining == 0 {
+        return Ok(PurgeIndeterminate("compaction could not retire the selected packs"))
+    }
+    let Some(generation) = int.checked_add(db.accounting.checkpointed, 1) else {
+        return Error(Limit(Ids))
+    }
+    let left = if option.is_some(db.tend.purge) {
+        Some(remaining - 1)
+    } else {
+        None
+    }
+    db
+        .tend
+        .purge = Some(PurgePass(
+        scope,
+        head: version(snapshot(db)),
+        generation,
+        selected,
+        separator,
+        remaining: left,
+    ))
+    // As in tend_cut_quantum, a Tiered cut must install before the head
+    // serves another write. Memory cuts yield at each existing stage.
+    if let Some(stamp) = refresh {
+        if intent == CleanCopy && list.len(holds) != 0 {
+            return Ok(PurgeBlocked(take holds))
+        }
+        refresh_main_path(mut db, stamp)?
+    } else if db.accounting.tiered != 0 {
+        let _ = checkpoint(mut db)?
+    } else {
+        let cap = disk_state(db).options.pack_bytes
+        let limit = cut_output_bytes(cap, db.limits)
+        let flight = pin_cut(mut db, NoHolderChange, None, cap, limit)?
+        db.tend.flight = Some(take flight)
+    }
+    Ok(PurgeMore(scope))
+}
+
+fn purge_scope(db: Db) -> PurgeScope {
+    if let Some(pass) = db.tend.purge {
+        return pass.scope
+    }
+    PurgeScope(
+        generation: db.accounting.checkpointed,
+        before_pack: manifest.pack_allocation_next(disk_state(db).packs),
+    )
+}
+
+/// Advance Directory reclamation. Call again on PurgeMore. A blocker or
+/// indeterminate result ends this pass and makes no erasure guarantee.
+pub fn purge(mut db: Db) -> Result[DirectoryPurge, Error] waits {
+    refuse_overlay(db)?
+    healthy(db)?
+    if !directory_journal(db) {
+        return Ok(PurgeIndeterminate("purge requires a Directory writer"))
+    }
+    let outcome = purge_step(mut db, Reclaim)
+    if let Ok(PurgeMore(_)) = outcome {} else {
+        db.tend.purge = None
+    }
+    take outcome
+}
+
+fn physical_capture(mut p: PreparedCapture) -> Result[PhysicalBytes, Error] waits {
+    let Some((last, _)) = capture.prepared_terminal(p.state) else {
+        return Error(Missing("journal"))
+    }
+    let result = physical_pages(p, last)?
+    let mut spent = 0u64
+    let _ = check_journal(mut p, None, mut spent)?
+    Ok(take result)
+}
+
+fn purge_inventory(db: Db) -> Result[PhysicalBytes, Error] waits {
+    let state = capture.prepare_live(
+        log_directory(db)?,
+        db.clock,
+        DEFAULT_LOCK_POLL_NS,
+        WithinCaller,
+    )?
+    let mut p = PreparedCapture(purpose: Check, state: take state)
+    physical_capture(mut p)
+}
+
+fn verify_purge(report: PhysicalBytes, scope: PurgeScope) -> DirectoryPurge {
+    if let Some(reason) = report.unknown {
+        return PurgeIndeterminate(clone(reason))
+    }
+    if report.obsolete_packs != 0 || report.obsolete_journals != 0 {
+        return PurgeIndeterminate(
+            "obsolete pack bytes \(report.obsolete_packs), journal bytes \(report.obsolete_journals)",
+        )
+    }
+    if report.replay != 0 {
+        return PurgeIndeterminate("journal replay after the purge boundary")
+    }
+    PurgeVerified(scope)
+}
+
+fn refresh_main_path(mut db: Db, target: u64) -> Result[(), Error] waits {
+    let known = manifest.pack_locations(disk_state(db).packs)
+    if option.is_none(manifest.disk_index_get(known.frames, target)) {
+        return Error(format.disk_fault("MANIFEST", 72, Dangling(target)))
+    }
+    let path = manifest.relocation_ancestors(known, [target])
+    let main = pages.holder_heads(db.holders)[0u64]
+    let mut roots = pages.share_roots(main.roots)
+    let mut draw = catalog.stamp_after(pages.holder_next_node(db.holders))?
+    let mut found = pages
+        .page_result(page_layout.refresh_path(mut roots.collections.root, path, target, mut draw))?
+    if !found {
+        found = pages
+            .page_result(page_layout.refresh_path(mut roots.catalog.root, path, target, mut draw))?
+    }
+    if !found {
+        found = pages
+            .page_result(page_layout.refresh_path(mut roots.streams.root, path, target, mut draw))?
+    }
+    for i in 0 .. list.len(roots.keyed) {
+        if found {
+            break
+        }
+        found = pages
+            .page_result(page_layout.refresh_path(mut roots.keyed[i].root, path, target, mut draw))?
+    }
+    if !found {
+        return Error(format.disk_fault("MANIFEST", 72, Dangling(target)))
+    }
+    let replacement = ProposedMain(
+        residency: Stay,
+        roots: take roots,
+        head: main.head,
+        at: main.at,
+        tables: catalog.next_table_id(db.schema),
+        activation: None,
+        activation_horizon: None,
+        drop_pin: None,
+        superseded: list.new(),
+        chunk_freed: None,
+        step_rows: list.new(),
+        step_drift: false,
+    )
+    pages.set_next_node(mut db.holders, draw - 1)
+    let _ = cut_install(mut db, ReplaceMain(take replacement, None))?
+    Ok(())
+}

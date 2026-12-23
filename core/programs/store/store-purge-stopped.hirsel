@@ -1,0 +1,590 @@
+// The stopped cut runs under the Directory LOCK. Only the location index,
+// list trees and frame coordinates survive between packs. The checkpoint
+// reader verifies and deduplicates all references before the first write.
+type PurgeMove: shareable {
+    stamp: u64,
+    domain: page_layout.Domain,
+    rank: u64,
+    refresh: bool
+}
+
+fn stopped_moves(
+    d: Dir,
+    id: StoreId,
+    record: manifest.PageManifest,
+    known: manifest.PageLocations,
+) -> Result[List[PurgeMove], Error] waits {
+    let moves = manifest.relocation_ancestors(
+        known,
+        manifest.moved_frames(known, false, 1000, map.new()),
+    )
+    let prepared = PreparedCapture(
+        purpose: Check,
+        state: capture.prepare_checkpoint(d, id, record)?,
+    )
+    let found = cell.new(0u64)
+    let shared = list.len(record.pins) != 0 || list.len(record.branches) > 1
+    let stale_pages: core.Log[u64] = log.new()
+    let selected: core.Log[PurgeMove] = log.new()
+    match check_prepared_pages(
+        scoped fn(
+            class: u8,
+            frame: page_layout.LocatedFrame,
+            domain: page_layout.Domain,
+            height: u8,
+            stale: bool,
+        ) -> Result[(), Error] {
+            if class > 1 {
+                return Ok(())
+            }
+            let Some(row) = manifest.disk_index_get(known.frames, frame.stamp) else {
+                return Error(format.disk_fault("MANIFEST", 72, Dangling(frame.stamp)))
+            }
+            if row.class != class || row.place != frame {
+                return Error(format.disk_fault("MANIFEST", 72, Malformed))
+            }
+            let marked = map.contains(moves, frame.stamp)
+            if marked {
+                cell.set(found, cell.get(found) + 1)
+            }
+            if shared && stale {
+                log.append(stale_pages, frame.stamp)
+            }
+            if marked || stale || shared {
+                // A blob precedes every leaf. A collection map precedes
+                // no collection root, even if the two heights coincide.
+                let rank = if class == 1 {
+                    0u64
+                } else {
+                    let start = match domain {
+                        Collection => 1u64,
+                        Unprefixed => 66u64,
+                        CollectionMap => 131u64
+                    }
+                    start + int.widen(height)
+                }
+                log.append(
+                    selected,
+                    PurgeMove(stamp: frame.stamp, domain, rank, refresh: stale && height != 0),
+                )
+            }
+            Ok(())
+        },
+        prepared,
+        None,
+        fn(found: Fault) -> Result[(), Error] {
+            Error(Corrupt(clone(found)))
+        },
+    ) {
+        Ok(_) => (),
+        Error(CheckStore(take problem)) => return Error(take problem),
+        Error(CheckBudget(cause))
+            | Error(CheckRepeats(cause)) => return Error(Full(Allocation(cause))),
+    }
+    let mut ordered = log.finish(take selected)
+    if cell.get(found) != map.len(moves) {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    if shared {
+        // A shared subtree may have several parents. The verified visit
+        // reports each frame once. Move all incoming paths even when a
+        // second holder encountered a page already visited by the first.
+        let stale = manifest.relocation_ancestors(known, log.finish(take stale_pages))
+        let mut keep: List[PurgeMove] = list.new()
+        for item in ordered {
+            if map.contains(moves, item.stamp) || map.contains(stale, item.stamp) {
+                list.push(mut keep, clone(item))
+            }
+        }
+        ordered = take keep
+    }
+    list.sort(
+        mut ordered,
+        fn(a: PurgeMove, b: PurgeMove) -> Order {
+            order.compare((a.rank, a.stamp), (b.rank, b.stamp))
+        },
+    )
+    Ok(take ordered)
+}
+
+// A separator is a lower bound. If it is no longer a prefix of
+// the right minimum, their first differing byte advances that bound.
+// This prefix fits in the former key length and remains above the left
+// subtree. Re-encode the entire branch to recompute its shared prefix.
+fn refreshed_branch(
+    mut packs: capture.CapturePacks,
+    image: page_layout.Image,
+) -> Result[page_layout.Image, Error] waits {
+    let domain = page_layout.key_domain(image)
+    let height = page_layout.level(image)
+    let mut entries: List[page_layout.Entry] = list.with_capacity(page_layout.count(image))
+    for slot in 0 .. page_layout.count(image) {
+        let mut row = option.unwrap(page_layout.entry(image, slot))
+        if slot != 0 {
+            let Some(PageEdge(child)) = page_layout.owning_edge(image, slot) else {
+                return Error(format.disk_fault("MANIFEST", 72, Malformed))
+            }
+            let mut ptr = child
+            let mut level = height
+            while level != 0 limit 65 {
+                level -= 1
+                let page = capture.capture_page(mut packs, ptr, domain, 0, Some(level))?
+                if level == 0 {
+                    let mut minimum: Bytes = list.new()
+                    let _ = page_layout.key_at(mut minimum, page, 0)
+                    pages.page_result(page_layout.advance_separator(mut row.key, take minimum))?
+                } else {
+                    let Some(PageEdge(first)) = page_layout.owning_edge(page, 0) else {
+                        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+                    }
+                    ptr = first
+                }
+            }
+        }
+        list.push(mut entries, take row)
+    }
+    pages.page_result(page_layout.encode(entries, height, page_layout.stamp(image), domain))
+}
+
+fn stopped_frame(
+    d: Dir,
+    mut packs: capture.CapturePacks,
+    known: manifest.PageLocations,
+    item: PurgeMove,
+) -> Result[manifest.PackFrame, Error] waits {
+    let row = option.unwrap(manifest.disk_index_get(known.frames, item.stamp))
+    let place = row.place
+    let Some(digest) = row.wire_digest else {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    let indexed = manifest.CheckpointFrame(place, class: row.class, digest)
+    let mut raw = manifest.read_checkpoint_frame(d, indexed, place, row.class)?
+    if row.class == 1 {
+        if place.logical != place.wire || place.logical <= 8 {
+            return Error(format.disk_fault(
+                manifest.paged_pack_path(place.pack)?,
+                place.offset,
+                Malformed,
+            ))
+        }
+        let size: u64 = int.widen(place.logical)
+        list.copy_within(mut raw, 24, 0, size - 8)
+        list.truncate(mut raw, size - 8)
+        return Ok(manifest.PackFrame(stamp: item.stamp, size, body: BlobBody(arc.new(take raw))))
+    }
+    let mut zstd = manifest.zstd_slot()
+    let original = capture.capture_page_image(
+        manifest.paged_pack_path(place.pack)?,
+        page_layout.page_place(place),
+        take raw,
+        mut zstd,
+        item.domain,
+        None,
+        item.domain == CollectionMap,
+    )?
+    let image = if item.refresh {
+        refreshed_branch(mut packs, original)?
+    } else {
+        take original
+    }
+    let size = page_layout.sealed_size(image)
+    let body = pages
+        .page_result(page_layout.attach_located_page(
+        take image,
+        scoped fn(old: page_layout.LocatedFrame) -> page_layout.LocatedFrame {
+            if let Some(child) = manifest.disk_index_get(known.frames, old.stamp) {
+                return child.place
+            }
+            old
+        },
+    ))?
+    Ok(manifest.PackFrame(stamp: item.stamp, size, body: PageBody(take body)))
+}
+
+fn stopped_emit(
+    d: Dir,
+    id: StoreId,
+    mut known: manifest.PageLocations,
+    run: manifest.PackRun,
+) -> Result[(), Error] waits {
+    let mut buffers = manifest.PackBuffers(
+        out: list.new(),
+        destination: string.with_capacity(22),
+        temporary: string.with_capacity(26),
+    )
+    let mut at = manifest.cut_emission()
+    for pack in run.packs {
+        list.clear(mut buffers.out)
+        types.capacity(list.try_reserve(mut buffers.out, pack.size))?
+        manifest.pack_units(d, id, run, mut known, mut buffers, mut at, 18446744073709551615u64)?
+    }
+    Ok(())
+}
+
+fn stopped_copy_forward(
+    d: Dir,
+    id: StoreId,
+    mut known: manifest.PageLocations,
+    moves: List[PurgeMove],
+    record: manifest.PageManifest,
+    cap: u64,
+) -> Result[u64, Error] waits {
+    let mut cursor = 0u64
+    let mut packs = capture.capture_packs(d, id, record, false, 0)
+    let mut seq = record.next_pack
+    while cursor < list.len(moves) limit list.len(moves) {
+        let rank = moves[cursor].rank
+        let class = if rank == 0 {
+            1u8
+        } else {
+            0u8
+        }
+        let mut frames: List[manifest.PackFrame] = list.new()
+        let mut width = 72u64
+        while cursor < list.len(moves) && moves[cursor].rank == rank limit list.len(moves) {
+            let item = moves[cursor]
+            let row = option.unwrap(manifest.disk_index_get(known.frames, item.stamp))
+            let size: u64 = int.widen(row.place.logical)
+            if list.len(frames) != 0 && width + 16 + size > cap {
+                break
+            }
+            list.push(mut frames, stopped_frame(d, mut packs, known, item)?)
+            width += 16 + size
+            cursor += 1
+        }
+        let run = manifest.layout_packs(take frames, class, seq, cap)?
+        manifest.apply_pack_layout(mut known, run)?
+        stopped_emit(d, id, mut known, run)?
+        seq = run.next_pack
+    }
+    Ok(seq)
+}
+
+// No journal replay is allowed here. A cut with a suffix must first fold
+// it into the checkpoint under this same lock, preserving direct packs.
+fn stopped_relocate(
+    d: Dir,
+    id: StoreId,
+    take validated: manifest.ValidatedPageManifest,
+    cap: u64,
+) -> Result[(), Error] waits {
+    let loaded = manifest.fold_locations(d, id, validated)?
+    let manifest.LoadedPageStore(
+        manifest: take before,
+        holders: take holders,
+        lists: take installed,
+        locations: take locations,
+    ) = history.attach_lazy_page_store(id, take validated, take loaded)?
+    let moves = stopped_moves(d, id, before, locations)?
+    let mut known = take locations
+    let next = stopped_copy_forward(d, id, mut known, moves, before, cap)?
+    let issued = cell.new(before.next_stamp)
+    let observed: core.Log[bool] = log.new()
+    let carried: List[u64] = list.new()
+    let lists = plan_paged_lists(
+        mut known,
+        installed,
+        manifest.no_cut_queue(),
+        installed.rows,
+        Some(view carried),
+        next,
+        cap,
+        issued,
+        Some((view observed, 1000)),
+        map.new(),
+    )?
+    stopped_emit(d, id, mut known, lists.run_packs)?
+    let index = manifest.write_checkpoint_index(
+        d,
+        id,
+        lists.run_packs.next_pack,
+        known,
+        lists.removals,
+    )?
+    let mut record = take before
+    record.generation = catalog.stamp_after(record.generation)?
+    record.prev_first = record.first_live
+    record.next_pack = catalog.stamp_after(index.pack)?
+    record.next_stamp = cell.get(issued)
+    record.checkpoint = Some(index)
+    record.pack_root = manifest.published_tree_pointer(known, lists.roots.packs)
+    record.deferred_frees = manifest.published_tree_pointer(known, lists.roots.deferred)
+    record.lineage = manifest.published_tree_pointer(known, lists.roots.lineage)
+    for i in 0 .. list.len(record.branches) {
+        record.branches[i].roots = manifest.published_page_roots(known, holders[i])
+    }
+    for i in 0 .. list.len(record.pins) {
+        record.pins[i]
+            .roots = manifest.published_page_roots(known, holders[list.len(record.branches) + i])
+    }
+    let raw = manifest.disk_page_manifest_bytes(id, record)?
+    let (observed_id, take checked) = disk_read_page_manifest("MANIFEST.tmp", raw)?
+    if observed_id != id {
+        return Error(Foreign)
+    }
+    let _ = checked_checkpoint(d, id, checked, None, None)?
+    manifest.publish_page_manifest_bytes(d, raw)
+}
+
+fn stopped_holds(report: HorizonReport) -> List[String] {
+    let mut holds: List[String] = list.new()
+    for held in report.pins {
+        let owner = horizon_pin_owner_text(held.owner)
+        list.push(
+            mut holds, "\(owner) pin \(held.name) branch \(held.branch) version \(held.version)",
+        )
+    }
+    for tip in report.forks {
+        list.push(mut holds, "fork \(tip.name) branch \(tip.id) version \(tip.version)")
+    }
+    for held in report.holds {
+        list.push(mut holds, "publication hold version \(held.version) kind \(held.kind)")
+    }
+    if let Some(physical) = view report.physical {
+        if physical.keyed_claims {
+            list.push(mut holds, "keyed claim arguments and saved replies")
+        }
+        if physical.saved_replies {
+            list.push(mut holds, "stream replay and saved replies")
+        }
+    }
+    take holds
+}
+
+type PurgeIntent: key = Reclaim | CleanCopy
+
+// The checkpoint graph and relocation tables are bounded separately from
+// pack bodies. Admit ten bytes of location, edge and move state per byte of
+// the authenticated index, plus two pack buffers, before any file change.
+fn stopped_admission(record: manifest.PageManifest, share: u64) -> Option[String] {
+    if let Some(root) = record.checkpoint {
+        let index = capture.capture_add(root.node.offset, int.widen(root.node.width))
+        let cap = order.min(default_pack_bytes(share), 1048576u64)
+        let need = capture.capture_add(capture.capture_mul(10, index), 2 * cap)
+        if need > share {
+            return Some("checkpoint relocation needs \(need) bytes, tool limit \(share) bytes")
+        }
+    }
+    None
+}
+
+fn dry_horizon(d: Dir, c: Clock) -> Result[HorizonReport, Error] waits {
+    let (take raw, id, take record) = capture.inspect_manifest(d)?
+    let Some(take report) = directory_horizon_attempt(d, c, id, raw, record, true, true)? else {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    Ok(take report)
+}
+
+fn stopped_plan(
+    report: HorizonReport,
+    record: manifest.PageManifest,
+    share: u64,
+    intent: PurgeIntent,
+) -> DirectoryPurge {
+    if intent != CleanCopy {
+        let holds = stopped_holds(report)
+        if list.len(holds) != 0 {
+            return PurgeBlocked(take holds)
+        }
+    }
+    let Some(physical) = view report.physical else {
+        return PurgeIndeterminate("Directory inventory unavailable")
+    }
+    let scope = PurgeScope(generation: record.generation, before_pack: record.next_pack)
+    if physical.replay == 0
+        && !physical.deferred
+        && option.is_none(physical.separator)
+        && physical.obsolete_packs == 0
+        && physical.obsolete_journals == 0
+        && option.is_none(physical.unknown) {
+        return PurgeVerified(scope)
+    }
+    if let Some(take reason) = stopped_admission(record, share) {
+        return PurgeIndeterminate(take reason)
+    }
+    PurgeMore(scope)
+}
+
+/// Inspect a stopped Directory under the same LOCK for the report and the
+/// decision. No file creation, replacement, deletion or sync is permitted.
+pub fn inspect_purge(
+    d: Dir,
+    c: Clock,
+    share: u64,
+) -> Result[(HorizonReport, DirectoryPurge), Error] waits {
+    let lock = journal.disk_lock_existing(d, c, 0, DEFAULT_LOCK_POLL_NS)?
+    if journal.disk_exists(d, "EXPORT")? {
+        return Error(ExportDirectory)
+    }
+    let report = dry_horizon(d, c)?
+    let (_, take record) = read_page_manifest_file(d)?
+    let plan = stopped_plan(report, record, share, Reclaim)
+    manifest.disk_io(host.close(take lock))?
+    if let PurgeMore(_) = plan {
+        if let Some(physical) = view report.physical {
+            if let Some(reason) = view physical.unknown {
+                let text = clone(reason)
+                return Ok((take report, PurgeIndeterminate(take text)))
+            }
+        }
+    }
+    Ok((take report, take plan))
+}
+
+fn stopped_purge_locked(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    share: u64,
+    intent: PurgeIntent,
+) -> Result[DirectoryPurge, Error] waits {
+    let cap = order.min(default_pack_bytes(share), 1048576u64)
+    // A round can make a previously dense ancestor pack sparse. Ranks
+    // are strictly increasing across the three page domains (65 levels
+    // each). Allow a blob round and two list and cleanup rounds as well.
+    for _ in 0u64 .. 198 {
+        let report = inspect_directory_horizon(d, c)?
+        let (id, take record, take mirror) = manifest.select_page_manifest_file(d)?
+        match stopped_plan(report, record, share, intent) {
+            PurgeMore(_) => (),
+            take outcome => return Ok(take outcome),
+        }
+        let physical = option.unwrap(clone(report.physical))
+        let excluded_tail = physical.obsolete_journals != 0
+            && (
+                physical.terminal != record.first_live
+                    || manifest
+                        .disk_io(host.stat(d, manifest.journal_path(physical.terminal, "")?))?
+                        .size
+                        > 72
+            )
+        // A crash during successor creation can leave a short HEADER
+        // or an orphan END beyond the last recovered segment. Only the
+        // normal recovery path may replace this immediate successor.
+        let interrupted = if let Some(next) = int.checked_add(physical.terminal, 1) {
+            option.is_some(physical.unknown)
+                && (
+                    journal.disk_exists(d, manifest.journal_path(next, "")?)?
+                        || journal.disk_exists(d, manifest.journal_path(next, ".end")?)?
+                )
+        } else {
+            false
+        }
+        if physical.replay != 0 || excluded_tail || interrupted {
+            let mut settings = default_settings()
+            settings.create = Some(false)
+            settings.compact_permille = Some(0)
+            settings.pack_bytes = Some(cap)
+            let options = bind_selected_directory_writer(
+                writer_opening(Directory, share, settings),
+                record.limits,
+            )?
+            fold_stopped_directory(d, c, r, options)?
+            continue
+        }
+        let valid = fold_checkpoint(d, id, clone(record))?
+        let cleanup = manifest.directory_cleanup_plan(d, id, valid, list.new())?
+        manifest.disk_io(host.sync_dir(d))?
+        let (
+            _,
+            changed,
+        ) = manifest.cleanup_page_manifest_status(d, record, take cleanup, take mirror)?
+        manifest.disk_io(host.sync_dir(d))?
+        if !changed {
+            if let Some(reason) = physical.unknown {
+                return Ok(PurgeIndeterminate(clone(reason)))
+            }
+            if physical.obsolete_journals != 0 {
+                return Ok(PurgeIndeterminate("excluded data in the current journal"))
+            }
+        }
+        if option.is_some(physical.separator) || physical.obsolete_packs != 0 {
+            stopped_relocate(d, id, take valid, cap)?
+        }
+    }
+    Ok(PurgeIndeterminate("obsolete frames remain after moving their ancestors"))
+}
+
+fn purge_open_to_completion(
+    mut db: Db,
+    intent: PurgeIntent,
+) -> Result[DirectoryPurge, Error] waits {
+    loop forever {
+        match purge_step(mut db, intent)? {
+            PurgeMore(_) => continue,
+            take result => return Ok(take result),
+        }
+    }
+}
+
+// Transfer the same lock to the Tiered pager. In particular there is no
+// interval between inspecting the inventory and starting its probe cohort
+// during which a second writer can acquire the Directory.
+fn purge_exclusive(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    share: u64,
+    take lock: HostFile,
+    intent: PurgeIntent,
+) -> Result[DirectoryPurge, Error] waits {
+    let (id, take record, take mirror) = manifest.select_page_manifest_file(d)?
+    if record.account_tiered == 0 && record.deferred_frees.stamp == 0 {
+        let outcome = stopped_purge_locked(d, c, r, share, intent)
+        manifest.disk_io(host.close(take lock))?
+        return take outcome
+    }
+    let report = inspect_directory_horizon(d, c)?
+    match stopped_plan(report, record, share, intent) {
+        PurgeMore(_) => (),
+        take outcome => return Ok(take outcome),
+    }
+    let mut settings = default_settings()
+    settings.create = Some(false)
+    settings.compact_permille = Some(0)
+    let input = writer_opening(Directory, share, settings)
+    let mut db = open_directory_selected(
+        tasks,
+        d,
+        c,
+        r,
+        input,
+        settings,
+        Some(id),
+        take lock,
+        Ok((id, take record, take mirror)),
+        list.new(),
+        None,
+        None,
+        true,
+    )?
+    let outcome = purge_open_to_completion(mut db, intent)
+    // The probe pass has already installed and verified its last cut.
+    // Close may only drain the journal and release the lock.
+    close_without_cut(take db)?
+    take outcome
+}
+
+/// Reclaim a stopped Directory Store. Dry inspection never creates a lock
+/// or journal, even if a required file is missing.
+pub fn purge_directory(
+    tasks: Tasks,
+    d: Dir,
+    c: Clock,
+    r: Random,
+    share: u64,
+    dry: bool,
+) -> Result[DirectoryPurge, Error] waits {
+    if dry {
+        let (_, take plan) = inspect_purge(d, c, share)?
+        return Ok(take plan)
+    }
+    let lock = journal.disk_lock_existing(d, c, 0, DEFAULT_LOCK_POLL_NS)?
+    if journal.disk_exists(d, "EXPORT")? {
+        return Error(ExportDirectory)
+    }
+    require_writable_directory(d, "Store purge")?
+    purge_exclusive(tasks, d, c, r, share, take lock, Reclaim)
+}

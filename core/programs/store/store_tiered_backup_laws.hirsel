@@ -367,6 +367,10 @@ fn test_l96_b_leased_tiered_pack_survives_retiring_cut(
     let mut db2 = open_funded(tasks, s1, c, r, clone(run_opts))?
     let attempt = b"l96b-lease-00001"
     let job = result.unwrap(begin_backup(mut db2, b1, clone(attempt)))
+    let PurgeBlocked(holds) = purge(mut db2)? else {
+        fail("reclamation must respect an active export")
+    }
+    assert(list.contains(holds, "export lease on packs and journal segments"))
     // First cut after reopen is Tiered-idle: retires every listed class-3/4 pack
     // from MANIFEST while the export lease keeps their files on disk.
     let _ = checkpoint(mut db2)?
@@ -1504,4 +1508,536 @@ fn csim_tiered_copy_sweep(
         }
         k += 1
     }
+}
+
+// A secondary entry with text that is absent from both key and value.
+fn purge_index_keys(key: Bytes, _value: Bytes) -> Result[List[Bytes], Capacity] {
+    if key == b"erase-key-31Q" {
+        return Ok([b"erase-index-V9j"])
+    }
+    Ok([clone(key)])
+}
+
+fn purge_law_scan(d: Dir, present: bool) -> Result[(), Error] waits {
+    let mut files: List[std.dir.Entry] = list.new()
+    std.dir.list(d, mut files, None) ?=> |_| Missing("purge fixture directory")
+    for needle in [b"erase-key-31Q", b"erase-index-V9j", b"erase-value-e7L", b"erase-blob-d4N"] {
+        let mut found = false
+        for file in files {
+            let raw = manifest.disk_read_paged_file(d, file.name, 33554432)?
+            if option.is_some(list.find_bytes(raw, 0, needle)) {
+                if !present {
+                    fail("deleted sentinel remains in \(file.name)")
+                }
+                found = true
+            }
+        }
+        if present && !found {
+            fail("the positive control did not expose a sentinel on disk")
+        }
+    }
+    Ok(())
+}
+
+fn purge_law_store(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    tiered: bool,
+    stopped: bool,
+) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let options = l96_tiered_options(200135528, 65536, 0)?
+    let mut db = open_funded(tasks, source, c, r, l70_source_plan(options, 131072))?
+    let mut schema = declare(db, Migrate)?
+    let mut decl = declare_table_with(
+        mut schema,
+        "rows",
+        std.codec.key_bytes(),
+        std.codec.of_bytes(),
+    )?
+    let ix = index(mut schema, mut decl, "lookup", Many, purge_index_keys, std.codec.key_bytes())?
+    let rows = finish(mut schema, take decl)?
+    let _ = seal(mut db, take schema)?
+    let Committed(_) = run(
+        mut db,
+        Some(10000000),
+        rows,
+        fn(mut tx, t) -> Result[(), Error] {
+            put(mut tx, t, b"erase-key-31Q", b"erase-value-e7L")?
+            let mut blob = b"erase-blob-d4N"
+            list.fill(mut blob, 1500, 71u8)
+            put(mut tx, t, b"second", blob)?
+            for i in 0u64 .. 128 {
+                let mut key = b"keep"
+                list.put_word_be(mut key, i)
+                put(
+                    mut tx,
+                    t,
+                    key,
+                    l96_blob_value(
+                        int.truncate(i),
+                        if i < 3 {
+                            1500
+                        } else {
+                            96
+                        },
+                    ),
+                )?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("insert did not commit")
+    }
+    if tiered {
+        set_residency(mut db, rows.id, Tiered(compress: false))?
+        set_residency(mut db, ix.id, Tiered(compress: false))?
+    }
+    let _ = checkpoint(mut db)?
+    let captured = snapshot(db)
+    let saved = version(captured)
+    let _ = pin(mut db, "before-delete", captured)?
+    let _ = take captured
+    let Committed(_) = run(
+        mut db,
+        Some(10000000),
+        rows,
+        fn(mut tx, t) -> Result[(), Error] {
+            let _ = delete(mut tx, t, b"erase-key-31Q")?
+            let _ = delete(mut tx, t, b"second")?
+            Ok(())
+        },
+    )? else {
+        fail("delete did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    purge_law_scan(source, true)?
+    let PurgeBlocked(reasons) = purge(mut db)? else {
+        fail("the pin was ignored")
+    }
+    if !list.contains(reasons, "application pin before-delete branch 0 version \(saved)") {
+        fail("missing pin name")
+    }
+    let _ = unpin(mut db, "before-delete")?
+    let _ = checkpoint(mut db)?
+    let before = inspect_directory_horizon(host.read_only(source), c)?
+    if option.unwrap(clone(before.physical)).obsolete_blobs == 0 {
+        fail("missing obsolete blob before purge")
+    }
+    if stopped {
+        close(take db)?
+        let target = disk_test_directory(d)
+        let (take prepared, _) = result.unwrap(prepare_backup(source, target, c))
+        let Some(
+            _,
+        ) = result
+            .unwrap(clean_backup_offline(
+            tasks,
+            c,
+            r,
+            536870912,
+            take prepared,
+            b"backup-law-3079!",
+        )) else {
+            fail("clean backup fell back to a writer")
+        }
+        purge_law_scan(target, false)?
+        let ck = b6_rfc8032_test1()
+        let (opener, recipient) = l89s_make_opener(7)
+        let sealed = disk_test_directory(d)
+        let signed = result
+            .unwrap(seal_backup(target, sealed, l89s_make_seal(ck, [recipient], 1), None, r))
+        purge_law_scan(sealed, false)?
+        let grant = l89s_make_open(
+            ck,
+            opener,
+            backup.backup_pointer(signed.manifest),
+            disk_test_directory(d),
+            r,
+        )
+        let plaintext = disk_test_directory(d)
+        let _ = result.unwrap(backup_stage_verified_capture(sealed, grant, plaintext))
+        purge_law_scan(plaintext, false)?
+        let mut input: RestoreSource = Backup(sealed, take grant, disk_test_directory(d))
+        let restored = disk_test_directory(d)
+        let _ = result
+            .unwrap(restore_from_source_funded(
+            tasks,
+            mut input,
+            restored,
+            c,
+            r,
+            options,
+            Latest,
+            restore_attempt(r),
+        ))
+        purge_law_scan(restored, false)?
+        purge_law_survivors(tasks, restored, c, r, options)?
+        purge_law_scan(source, true)?
+        let (_, record) = read_page_manifest_file(source)?
+        assert(record.first_live > 1)
+        let retired = manifest.journal_path(record.first_live - 1, "")?
+        manifest.disk_write_synced(source, retired, b"erase-value-e7L")?
+        let orphan = manifest.paged_pack_path(record.next_pack + 100)?
+        manifest.disk_write_synced(source, orphan, b"erase-key-31Q")?
+        manifest.disk_write_synced(source, "p-991234.tmp", b"erase-index-V9j")?
+        let PurgeIndeterminate(_) = purge_directory(tasks, source, c, r, 4096, false)? else {
+            fail("unfunded relocation wrote a cut")
+        }
+        assert(manifest.disk_read_paged_file(source, retired, 64)? == b"erase-value-e7L")
+        // A torn final frame past a valid END has no logical edits.
+        // A zero-length recovered suffix still needs physical retirement.
+        let path = manifest.journal_path(record.first_live, "")?
+        let mut tail = manifest.disk_io(host.open(source, path, Append))?
+        result.unwrap(host.write(mut tail, b"erase-value-e7L"))
+        manifest.disk_io(host.sync(mut tail))?
+        manifest.disk_io(host.close(take tail))?
+        match purge_directory(tasks, source, c, r, 536870912, false)? {
+            PurgeVerified(_) => (),
+            PurgeIndeterminate(reason) => fail("stopped: \(reason)"),
+            _ => fail("stopped purge incomplete"),
+        }
+    } else {
+        for step in 0u64 .. 256 {
+            if step == 255 {
+                fail("purge did not finish")
+            }
+            match purge(mut db)? {
+                PurgeMore(_) => continue,
+                PurgeBlocked(reasons) => fail("unexpected hold: \(reasons[0u64])"),
+                PurgeIndeterminate(reason) => fail("tiered=\(tiered) unverified: \(reason)"),
+                PurgeVerified(_) => break,
+            }
+        }
+        close(take db)?
+    }
+    purge_law_scan(source, false)?
+    let after = inspect_directory_horizon(host.read_only(source), c)?
+    let physical = option.unwrap(clone(after.physical))
+    assert(
+        physical.obsolete_packs == 0
+            && physical.obsolete_journals == 0
+            && option.is_none(physical.unknown),
+    )
+    if stopped {
+        manifest.disk_write_synced(source, "quarantine", b"outside-inventory")?
+        let PurgeIndeterminate(_) = purge_directory(tasks, source, c, r, 536870912, false)? else {
+            fail("unclassified copy reported as clean")
+        }
+        assert(manifest.disk_read_paged_file(source, "quarantine", 64)? == b"outside-inventory")
+    }
+    purge_law_survivors(tasks, source, c, r, options)
+}
+
+fn purge_law_survivors(
+    tasks: Tasks,
+    source: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+) -> Result[(), Error] waits {
+    let mut checked = open_funded(tasks, source, c, r, options)?
+    let rows = table(mut checked, "rows", std.codec.key_bytes(), std.codec.of_bytes())?
+    let read = reader(checked)?
+    let held = snapshot(checked)
+    let mut cur = scan(read, held, rows, Unbounded, Unbounded)?
+    for i in 0u64 .. 128 {
+        let mut key = b"keep"
+        list.put_word_be(mut key, i)
+        let expected = l96_blob_value(
+            int.truncate(i),
+            if i < 3 {
+                1500
+            } else {
+                96
+            },
+        )
+        if next(read, mut cur)? != Some((key, expected)) {
+            fail("wrong surviving row at \(i)")
+        }
+    }
+    if next(read, mut cur)? != None {
+        fail("unexpected row after purge")
+    }
+    close(take checked)
+}
+
+// Removing the first key in a full right child leaves its old lower
+// bound in the parent. A dense pack containing that parent also needs a
+// rewrite. Check every key on both sides after reopening the new tree.
+fn purge_separator_law(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    stopped: bool,
+    tiered: bool,
+) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let options = l96_tiered_options(200135528, 65536, 0)?
+    let mut db = open_funded(tasks, source, c, r, options)?
+    let rows = law_rows_table(mut db)?
+    let Committed(_) = run(
+        mut db,
+        Some(10000000),
+        rows,
+        fn(mut tx, t) -> Result[(), Error] {
+            for i in 0u64 .. 128 {
+                put(mut tx, t, i, l96_blob_value(int.truncate(i), 96))?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("insert did not commit")
+    }
+    let _ = checkpoint(mut db)?
+    let removed = {
+        let captured = snapshot(db)
+        let root = option
+            .unwrap(page_layout.collection_child(
+            captured.roots.collections.root,
+            catalog.prefix(rows.id)?,
+        ))
+        let right = option.unwrap(page_layout.child(root, 1))
+        let mut first: Bytes = list.new()
+        assert(page_layout.key_at(mut first, page_layout.image_of(right), 0))
+        decode_word(first)
+    }
+    if tiered {
+        set_residency(mut db, rows.id, Tiered(compress: false))?
+        let _ = checkpoint(mut db)?
+    }
+    l96_delete_bytes(mut db, rows, removed)?
+    let _ = checkpoint(mut db)?
+    let before = inspect_directory_horizon(source, c)?
+    assert(option.is_some(option.unwrap(clone(before.physical)).separator))
+    let outcome = if stopped {
+        close(take db)?
+        purge_directory(tasks, source, c, r, 536870912, false)?
+    } else {
+        // An intervening commit must invalidate the old certificate.
+        // The next pass must include that journal edit and preserve it.
+        while option.is_none(db.tend.purge) forever {
+            let PurgeMore(_) = purge(mut db)? else {
+                fail("the stale separator did not start a purge pass")
+            }
+        }
+        l96_put_bytes(mut db, rows, 128, l96_blob_value(201, 96))?
+        let PurgeIndeterminate(_) = purge(mut db)? else {
+            fail("the old pass survived a head change")
+        }
+        let done = purge_open_to_completion(mut db, Reclaim)?
+        close(take db)?
+        take done
+    }
+    match take outcome {
+        PurgeVerified(_) => (),
+        PurgeIndeterminate(reason) => fail("separator: \(reason)"),
+        _ => fail("separator cleanup did not finish"),
+    }
+    let after = inspect_directory_horizon(source, c)?
+    assert(option.is_none(option.unwrap(clone(after.physical)).separator))
+    let checked = open_funded(tasks, source, c, r, options)?
+    let read = reader(checked)?
+    let held = snapshot(checked)
+    let mut cur = scan(read, held, rows, Unbounded, Unbounded)?
+    for i in 0u64 .. 128 {
+        if i != removed {
+            assert(next(read, mut cur)? == Some((i, l96_blob_value(int.truncate(i), 96))))
+        }
+    }
+    if !stopped {
+        assert(next(read, mut cur)? == Some((128u64, l96_blob_value(201, 96))))
+    }
+    assert(next(read, mut cur)? == None)
+    close(take checked)
+}
+
+@test
+fn purge_removes_unheld_sentinels_from_store_and_clean_backup(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    purge_separator_law(d, c, r, tasks, true, false)?
+    purge_separator_law(d, c, r, tasks, false, false)?
+    purge_separator_law(d, c, r, tasks, true, true)?
+    purge_law_store(d, c, r, tasks, false, true)?
+    purge_law_store(d, c, r, tasks, false, false)?
+    purge_law_store(d, c, r, tasks, true, true)?
+    purge_law_store(d, c, r, tasks, true, false)
+}
+
+// A clean copy can retain an earlier view while dropping an unrelated
+// tombstoned blob. Check each view against the input, including EOF.
+fn purge_crash_read(
+    db: Db,
+    rows: Table[u64, Bytes],
+    at: Snapshot,
+    old: bool,
+) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    let mut cursor = scan(rd, at, rows, Unbounded, Unbounded)?
+    let expected = if old {
+        17u8
+    } else {
+        23u8
+    }
+    assert(next(rd, mut cursor)? == Some((1u64, l96_blob_value(expected, 1500))))
+    if !old {
+        assert(next(rd, mut cursor)? == Some((3u64, l96_blob_value(37, 1500))))
+    }
+    assert(next(rd, mut cursor)? == None)
+    Ok(())
+}
+
+fn purge_crash_cut(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    held: bool,
+    writer: bool,
+) -> Result[DirectoryPurge, Error] waits {
+    if writer {
+        let mut options = csim_index_options()
+        options.compact_permille = 0
+        let mut db = open_funded(tasks, d, c, r, options)?
+        let result = purge_open_to_completion(mut db, Reclaim)
+        close_without_cut(take db)?
+        return take result
+    }
+    if held {
+        let lock = journal.disk_lock_existing(d, c, 0, DEFAULT_LOCK_POLL_NS)?
+        return purge_exclusive(tasks, d, c, r, 536870912, take lock, CleanCopy)
+    }
+    purge_directory(tasks, d, c, r, 536870912, false)
+}
+
+@test
+fn purge_recovers_at_every_barrier(tasks: Tasks) -> Result[(), Error] waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let r = provide.random(4821)
+    let mut options = csim_index_options()
+    options.compact_permille = 0
+    for (
+        held,
+        tiered,
+        suffix,
+        writer,
+    ) in [
+        (false, false, false, false),
+        (true, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, false, true),
+    ] {
+        let (
+            source,
+            setup,
+        ) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(5), 8388608)
+        let mut db = open_funded(tasks, source, c, r, l70_source_plan(options, 32768))?
+        let rows = law_rows_table(mut db)?
+        if held {
+            l96_put_bytes(mut db, rows, 1, l96_blob_value(17, 1500))?
+            let earlier = snapshot(db)
+            let _ = pin(mut db, "saved", earlier)?
+            let _ = fork(mut db, "audit", earlier)?
+        }
+        for (key, byte) in [(1u64, 23u8), (2u64, 29u8), (3u64, 37u8)] {
+            l96_put_bytes(mut db, rows, key, l96_blob_value(byte, 1500))?
+        }
+        if tiered {
+            set_residency(mut db, rows.id, Tiered(compress: false))?
+        }
+        let _ = checkpoint(mut db)?
+        l96_delete_bytes(mut db, rows, 2)?
+        let head = version(snapshot(db))
+        let id = db.store
+        if suffix {
+            close_without_cut(take db)?
+        } else {
+            let _ = checkpoint(mut db)?
+            close(take db)?
+        }
+        let report = inspect_directory_horizon(source, c)?
+        if suffix {
+            assert(option.unwrap(clone(report.physical)).replay != 0)
+        } else {
+            assert(option.unwrap(clone(report.physical)).obsolete_blobs != 0)
+        }
+        if held {
+            let PurgeBlocked(
+                reasons,
+            ) = purge_directory(tasks, source, c, r, 536870912, false)? else {
+                fail("held store was not blocked")
+            }
+            assert(list.contains(reasons, "application pin saved branch 0 version 2"))
+            assert(list.contains(reasons, "fork audit branch 1 version 2"))
+        }
+        let base = sim_disk_unmount(take source, take setup)
+        // The dry command must not even perform a sync or open a successor.
+        let (dry, dry_server, dry_gates) = csim_gate_mount(tasks, c, clone(base))
+        let armed = csim_arm(dry_gates, 0)
+        let decision = purge_directory(tasks, dry, c, r, 536870912, true)
+        let inspected = csim_gate_unmount(take dry, take dry_server, dry_gates)
+        if let Some(stop) = csim_stopped(inspected, armed, 0) {
+            fail("dry inspection issued \(stop.op) on \(stop.path)")
+        }
+        match (held, (take decision)?) {
+            (false, PurgeMore(_)) | (true, PurgeBlocked(_)) => (),
+            _ => fail("dry inspection disagreed with the inventory"),
+        }
+        let mut k = 0u64
+        loop forever {
+            let (d, server, gates) = csim_gate_mount(tasks, c, clone(base))
+            let hit = csim_arm(gates, k)
+            let completed = match purge_crash_cut(d, c, r, tasks, held, writer) {
+                Ok(PurgeVerified(_)) => true,
+                Error(Io(Closed)) | Error(Poisoned(Closed)) => false,
+                Error(e) => fail("purge at \(k): \(refusal_text(e))"),
+                _ => fail("unexpected purge result at \(k)"),
+            }
+            let image = csim_gate_unmount(take d, take server, gates)
+            let stopped = csim_stopped(image, hit, k)
+            assert(completed == option.is_none(stopped))
+            for keep in [false, true] {
+                let (root, reboot, commands) = csim_gate_mount(tasks, c, csim_persist(image, keep))
+                match purge_crash_cut(root, c, r, tasks, held, false)? {
+                    PurgeVerified(_) => (),
+                    PurgeBlocked(holds) => fail("restart at \(k) blocked by \(holds[0u64])"),
+                    PurgeIndeterminate(
+                        why,
+                    ) => fail(
+                        "restart at \(k) keep=\(keep) writer=\(writer) tiered=\(tiered) held=\(held): \(why)",
+                    ),
+                    PurgeMore(_) => fail("restart did not complete at \(k)"),
+                }
+                let recovered = open_funded(tasks, root, c, r, options)?
+                assert(recovered.store == id && version(snapshot(recovered)) == head)
+                purge_crash_read(recovered, rows, snapshot(recovered), false)?
+                if held {
+                    purge_crash_read(
+                        recovered,
+                        rows,
+                        option.unwrap(pinned(recovered, "saved")),
+                        true,
+                    )?
+                    let audit = option.unwrap(branch(recovered, "audit"))
+                    purge_crash_read(recovered, rows, snapshot_of(recovered, audit)?, true)?
+                }
+                close(take recovered)?
+                let _ = csim_gate_unmount(take root, take reboot, commands)
+            }
+            if completed {
+                break
+            }
+            k += 1
+        }
+    }
+    Ok(())
 }

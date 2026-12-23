@@ -303,6 +303,8 @@ Directory Store commands grant the installed `store_tool` the source and destina
 |---|---|
 | `hirsel store custody-init (--custody DIR \| --state DIR) --deployment ID --tenant ID [--recipient HEX]... [--json]` | creates the host-sealed checkpoint key and epoch 1 ML-KEM-1024 opener key inside `DIR/sealed/` and writes `DIR/backup/custody.json` with the public signer and recipients; never prints private bytes |
 | `hirsel store custody-recipient (--custody DIR \| --state DIR) [--epoch N] [--recipient HEX]... [--json]` | creates a new epoch ML-KEM-1024 opener key inside `DIR/sealed/` and advances `DIR/backup/custody.json` to that epoch and recipient list; never prints private bytes |
+| `hirsel store purge DIR [--dry-run]` | Checks a stopped Directory under the existing lock. Dry inspection writes nothing. A full pass reclaims obsolete packs and journal bytes, then checks the result. |
+| `hirsel store backup DIR TARGET --custody C --clean` | Reclaims a private copy before sealing it for restore. Requires a new or empty target and a stopped Directory. |
 | `hirsel store backup DIR TARGET --custody C` | locks the offline store at `DIR`, captures and checks its recovered head into private scratch, seals it into the empty directory `TARGET` under `C`'s checkpoint key and recipients, advances `C`'s anchor, deletes the scratch capture, and prints `backup <store id> head <H> pointer <sequence>:<digest>` (or repeats only the anchor step when `TARGET` already holds a backup that verifies under `C`) |
 | `hirsel store backup --state DIR --group NAME[@INCARNATION] TARGET [--custody C]` | backs up a served group through its running host without stopping the serving place (or offline when the group is cold), seals the capture into `TARGET` using `C` (defaulting to `DIR`), advances the anchor, deletes the capture, and prints `backup <store id> head <H> pointer <sequence>:<digest>` |
 | `hirsel store restore --from SOURCE --target SELECTOR --to DEST [--custody C] [--pointer POINTER] [--plan] [--context NAME\|/FILE] [--json]` | verifies a sealed backup under `C`'s restore grant (requiring `C`'s anchor for its Store unless `--pointer SEQUENCE:DIGEST` names that exact backup) or a Bucket Place profile (`@place.json`), and resolves the selector. With `--plan` it verifies the selected boundary in private scratch, prints the plan and exits 0 without creating or writing `DEST`. Without `--plan`, a local sealed backup restore needs the same custody grant and publishes the planned boundary as a fresh child into `DEST`, which must be absent or empty; an occupied `DEST` is refused unchanged ([STORE-SPEC §15.4](../../core/programs/store/STORE-SPEC.md#154-hirsel-store-backup-and-hirsel-store-restore)). A Bucket Place profile or `--context` restore goes through the operator instead: submit the plan's exact digest with `op decide` to publish the fresh child at the reviewed destination. |
@@ -369,13 +371,25 @@ an RFC 3339 instant no finer than a millisecond. On a Bucket Place source (`@pla
 helper's [build-time root allowance](../operator-settings.md#build-store-tool-root-bytes); a
 refusal prints `hirsel store: refused: NAME`.
 
+Run `hirsel store purge DIR --dry-run` with the writer stopped. Read the logical holds and the separate counts for obsolete frames, blobs, retired journal data and replay. The blob count is included in the pack count. Release only holds you intend to give up. Run `hirsel store purge DIR` to completion. If interrupted, repeat the command against the same directory. It continues from the installed checkpoint.
+
+| Purge exit | Meaning |
+|---|---|
+| 0 | Verified Directory, or successful inspection only with `--dry-run`. A dry run can report pending work. |
+| 1 | Operational error or corrupt Store. |
+| 2 | Invalid command or arguments. |
+| 3 | Physical state indeterminate. Inspect the reported file, boundary or memory limit before retrying. |
+| 4 | Blocked by the named writer, pin, lease, fork, publication or replay state. Retrying while the hold remains cannot clear it. |
+
+The default backup is exact for offset-based repair and may contain deleted bytes. The stopped tool reports the kind and obsolete byte counts for an exact copy when known. With `--clean`, it preserves required state including pinned views, forks, projector results and saved replies. Pack offsets and the journal boundary can change. The kind is not stored. `horizon` inspects a verified plaintext capture by content. A sealed backup requires custody to open it. For an already completed backup, omit `--clean` to retry only the anchor step.
+
+Purge covers the Directory's managed files. A separate Store sharing a pack can still read its own copy. No command here clears external caches, earlier backups, filesystem slack, snapshots or physical media. Bucket Stores use their own retention and object lifecycle policies.
+
 `hirsel store horizon SOURCE [--state DIR]` inspects one Store lineage read-only and prints observed logical holders and their release horizon ([STORE-SPEC §15.6](../../core/programs/store/STORE-SPEC.md#156-hirsel-store-inspect-stats-verify-and-repair-store-14-v2127)). For a Bucket Place (`@PROFILE.json`, using `HIRSEL_BUCKET_*` or `HIRSEL_RESTORE_BUCKET_*` credentials), it checks bucket versioning and noncurrent-version lifecycle rules and reads `head`, the CHECKPOINT entry, the MANIFEST, and any retirement receipt strictly by name with zero `LIST` calls. Pass `--state DIR` to include host recording pins (`STATE/catalog`'s `platform.pins`) and on-disk `STATE/tapes/*.tape` files; recording pins, Fleet's `retired_at_ms` / uninstalled policy revisions, and in-memory process-local leases cannot be read from `SOURCE` alone. On a versioned bucket without a covering noncurrent-version expiry rule (or an uninspectable bucket), it prints the refusal and no instant, exiting 1 (or 75 if the bucket inspection did not answer).
 
 For a Directory Store, read the physical byte counts separately from the logical release time. Obsolete pack bytes include unreachable data frames and their envelopes. Obsolete journal bytes include retired segments and tails beyond the replay boundary. Replay can still contain superseded values. Unlisted packs, temporary files, quarantined files and changes during the scan can make the physical state unknown. The report does not inspect individual values in reachable pages, other Stores, external caches, earlier backups, filesystem slack or device storage. Bucket inspection lists logical holds and leaves physical state unknown.
 
-A backup opens an offline store as its writer, so a store another process holds exits 75 and is
-not changed; a store a place serves is backed up through its host via `--state DIR --group NAME[@INCARNATION]`,
-and the CLI seals the place's capture into `TARGET` under the custody's checkpoint key. A
+Offline backup takes an exclusive lock. If another process holds it, the command exits 75 and leaves the source unchanged. Back up a served Store through its host with `--state DIR --group NAME[@INCARNATION]`. The CLI seals the capture into `TARGET` under the custody's checkpoint key. A
 restore publishes a child with a fresh StoreId, even at `latest`, and records its parent and
 boundary as provenance; the parent's handles and Positions are foreign to it ([STORE-SPEC §15.3](../../core/programs/store/STORE-SPEC.md#153-backup-api-and-writable-restore)).
 An interrupted restore leaves a directory that no `open` accepts; remove it and run the restore

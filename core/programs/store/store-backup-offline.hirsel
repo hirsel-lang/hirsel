@@ -1,4 +1,7 @@
-pub type BackupError: send = BackupDeploy(DeployError) | BackupCheck(CheckError)
+pub type BackupError: send =
+    BackupDeploy(DeployError)
+    | BackupCheck(CheckError)
+    | BackupPurge(DirectoryPurge)
 
 pub opaque type PreparedBackup: send {
     capture: PreparedCapture,
@@ -32,6 +35,84 @@ fn prepare_backup_with_funding(
 
 // None hands the operation back to the writer path after dropping LOCK.
 pub fn backup_offline(
+    take p: PreparedBackup,
+    take attempt: Bytes,
+) -> Result[Option[(ExportStamp, u64)], BackupError] waits {
+    let target = p.target
+    let Some((take stamp, repeats)) = copy_backup_offline(take p, take attempt)? else {
+        return Ok(None)
+    }
+    publish_backup_capture(target, stamp)?
+    Ok(Some((take stamp, repeats)))
+}
+
+fn publish_backup_capture(target: Dir, stamp: ExportStamp) -> Result[(), BackupError] waits {
+    let raw = transfer.scratch_result(export_bytes(stamp)) ?=> BackupDeploy
+    transfer.scratch_result(manifest.disk_write_synced(target, "EXPORT", raw)) ?=> BackupDeploy
+    transfer.scratch_result(manifest.disk_io(host.sync_dir(target))) ?=> BackupDeploy
+    Ok(())
+}
+
+// The copy stays private and unstamped until both the recheck and
+// reclamation succeed. Only the copy acquires a new physical layout.
+pub fn clean_backup_offline(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    share: u64,
+    take p: PreparedBackup,
+    take attempt: Bytes,
+) -> Result[Option[(ExportStamp, u64)], BackupError] waits {
+    let target = p.target
+    let current = capture.prepared_manifest(p.capture.state)
+    if let Some(take reason) = stopped_admission(current, share) {
+        return Error(BackupPurge(PurgeIndeterminate(take reason)))
+    }
+    for pin in current.pins {
+        if pin.owner == ImportPin {
+            return Error(BackupPurge(PurgeBlocked(["unfinished import or build pin \(pin.name)"])))
+        }
+    }
+    let Some((take previous, repeats)) = copy_backup_offline(take p, take attempt)? else {
+        return Error(BackupPurge(PurgeIndeterminate("no complete offline journal boundary")))
+    }
+    let lock = transfer.scratch_result(journal.disk_lock(target, c, 0, DEFAULT_LOCK_POLL_NS))
+        ?=> BackupDeploy
+    let outcome = transfer
+        .scratch_result(purge_exclusive(tasks, target, c, r, share, take lock, CleanCopy))
+        ?=> BackupDeploy
+    match take outcome {
+        PurgeVerified(_) => (),
+        take other => return Error(BackupPurge(take other)),
+    }
+    let _ = transfer.scratch_result(manifest.disk_remove_optional(target, "LOCK")) ?=> BackupDeploy
+    let (
+        id,
+        take record,
+    ) = transfer.scratch_result(read_page_manifest_file(target)) ?=> BackupDeploy
+    let report = transfer.scratch_result(inspect_directory_horizon(target, c)) ?=> BackupDeploy
+    if report.head != previous.head || id.hi != previous.store_hi || id.lo != previous.store_lo {
+        return Error(BackupDeploy(ExportMismatch))
+    }
+    let mut stamp = take previous
+    let Some(physical) = report.physical else {
+        return Error(BackupDeploy(ExportMismatch))
+    }
+    let path = transfer.scratch_result(manifest.journal_path(physical.terminal, ""))
+        ?=> BackupDeploy
+    let end = transfer.scratch_result(manifest.disk_io(host.stat(target, path))) ?=> BackupDeploy
+    if end.size != 72 || physical.replay != 0 || option.is_some(physical.unknown) {
+        return Error(BackupDeploy(ExportMismatch))
+    }
+    stamp.opened = physical.terminal
+    stamp.terminal = physical.terminal
+    stamp.end = end.size
+    stamp.next_table = record.next_table
+    publish_backup_capture(target, stamp)?
+    Ok(Some((take stamp, repeats)))
+}
+
+fn copy_backup_offline(
     take p: PreparedBackup,
     take attempt: Bytes,
 ) -> Result[Option[(ExportStamp, u64)], BackupError] waits {
@@ -79,9 +160,6 @@ pub fn backup_offline(
         terminal: terminal,
         end: end,
     )
-    let raw = transfer.scratch_result(export_bytes(stamp)) ?=> BackupDeploy
-    transfer.scratch_result(manifest.disk_write_synced(target, "EXPORT", raw)) ?=> BackupDeploy
-    transfer.scratch_result(manifest.disk_io(host.sync_dir(target))) ?=> BackupDeploy
     Ok(Some((take stamp, checked.repeats)))
 }
 

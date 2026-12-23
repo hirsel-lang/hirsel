@@ -50,12 +50,66 @@ fn held_writer(err: Stderr) -> Result[(), Exit] waits {
     Error(Exit(status: 75u8))
 }
 
+fn purge_status(
+    result: store.DirectoryPurge,
+    dry: bool,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    match result {
+        PurgeVerified(
+            _,
+        ) => say(
+            out,
+            "No obsolete Directory frames or journal bytes found. Other Stores, external caches, earlier backups, filesystem slack and device storage are outside scope.\n",
+        ),
+        PurgeMore(
+            _,
+        ) if dry => say(out, "Dry run completed. Reclamation is pending. No files changed.\n"),
+        PurgeMore(_) => {
+            let _ = stderr.write_line(err, "Reclamation unfinished.")
+            Error(Exit(status: 4u8))
+        },
+        PurgeBlocked(holds) => {
+            for reason in holds {
+                let _ = stderr.write_line(err, "Reclamation blocked by \(reason)")
+            }
+            Error(Exit(status: 4u8))
+        },
+        PurgeIndeterminate(reason) => {
+            let _ = stderr.write_line(err, "Physical state unknown. \(reason)")
+            Error(Exit(status: 3u8))
+        },
+    }
+}
+
+fn describe_copy(to: Dir, c: Clock, clean: bool, err: Stderr) waits {
+    if clean {
+        let _ = stderr.write_line(err, "Clean backup for restore. Pack offsets can change.")
+    } else {
+        match store.inspect_directory_horizon(to, c) {
+            Ok(store.HorizonReport(physical: Some(p), ..)) => {
+                let _ = stderr.write_line(
+                    err, "Exact repair backup copied \(p.obsolete_packs) obsolete pack bytes and \(p.obsolete_journals) obsolete journal bytes. Replay can retain deleted data. Use --clean for a restore copy.",
+                )
+            },
+            _ => {
+                let _ = stderr.write_line(
+                    err,
+                    "Exact repair backup. Obsolete byte count unknown. Use --clean for a restore copy.",
+                )
+            },
+        }
+    }
+}
+
 fn backup(
     from: Dir,
     to: Dir,
     c: Clock,
     r: Random,
     tasks: Tasks,
+    clean: bool,
     out: Stdout,
     err: Stderr,
 ) -> Result[(), Exit] waits {
@@ -70,15 +124,30 @@ fn backup(
     }
     let mut attempt: Bytes = list.with_capacity(16)
     host.random(r, mut attempt)
-    match store.backup_offline(take selected, clone(attempt)) {
+    let copied = if clean {
+        store.clean_backup_offline(tasks, c, r, runtime.root_limit(), take selected, clone(attempt))
+    } else {
+        store.backup_offline(take selected, clone(attempt))
+    }
+    match take copied {
+        Error(BackupPurge(result)) => purge_status(result, false, out, err),
         Ok(Some((take stamp, repeats))) => {
             let mut text = string.from("hirsel store backup needs ")
             string.push(
                 mut text, "\(budget.total) bytes\nhirsel store backup repeats need \(repeats) bytes\n",
             )
             let _ = stderr.write(err, text)
+            describe_copy(to, c, clean, err)
             finished(out, stamp)
         },
+        Ok(
+            None,
+        ) if clean => purge_status(
+            PurgeIndeterminate("no verified offline capture"),
+            false,
+            out,
+            err,
+        ),
         Ok(None) => backup_writer(from, to, c, r, tasks, take attempt, out, err),
         Error(
             BackupCheck(CheckBudget(cause)),
@@ -105,7 +174,10 @@ fn backup_writer(
 ) -> Result[(), Exit] waits {
     let options = store.writer_opening(Directory, runtime.root_limit(), store.default_settings())
     match store.backup_with_writer(tasks, from, to, c, r, take options, take attempt) {
-        Ok(take stamp) => finished(out, stamp),
+        Ok(take stamp) => {
+            describe_copy(to, c, false, err)
+            finished(out, stamp)
+        },
         Error(Store(Held)) => held_writer(err),
         Error(e) => refused(err, deploy_refusal(e)),
     }
@@ -298,8 +370,42 @@ pub fn main(
     if verb == "verify" {
         return verify_image(from, c, out, err)
     }
-    if verb == "backup" {
-        return backup(from, to, c, r, tasks, out, err)
+    if verb == "purge" || verb == "purge-dry" {
+        let dry = verb == "purge-dry"
+        let inspected = if dry {
+            match store.inspect_purge(from, c, runtime.root_limit()) {
+                Ok((report, take plan)) => {
+                    say(out, store.horizon_format(report))?
+                    Ok(take plan)
+                },
+                Error(take problem) => Error(take problem),
+            }
+        } else {
+            store.purge_directory(tasks, from, c, r, runtime.root_limit(), false)
+        }
+        return match take inspected {
+            Ok(result) => purge_status(result, dry, out, err),
+            Error(
+                Held,
+            ) => purge_status(
+                PurgeBlocked(["active Directory writer or exclusive lock"]),
+                dry,
+                out,
+                err,
+            ),
+            Error(
+                Full(Allocation(cause)),
+            ) => purge_status(
+                PurgeIndeterminate("Need \(cause.requested) bytes, \(cause.available) available."),
+                dry,
+                out,
+                err,
+            ),
+            Error(problem) => refused(err, store.refusal_text(problem)),
+        }
+    }
+    if verb == "backup" || verb == "clean-backup" {
+        return backup(from, to, c, r, tasks, verb == "clean-backup", out, err)
     }
     if verb == "repeat-backup" {
         return repeat_backup(from, to, c, out, err, argv)

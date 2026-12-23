@@ -422,6 +422,8 @@ Store binds this `u64` at open. Disk writers. Defaults to 65536 index rows per c
 
 Store binds this `u64` at open. Disk writers. Defaults to 500 per thousand. Accepts 0 through 1000. Memory and Tiered packs qualify for ordinary compaction when the live share of their original frame payload is strictly below this threshold. Zero disables ratio-based selection. At 1000, fully live packs still stay put. Repair and Tiered recounts are independent.
 
+This setting trades ordinary checkpoint work against space. Even 1000 gives no deadline for reclaiming a deleted value. To reclaim obsolete frames and retired journals in a stopped Directory Store, run `hirsel store purge DIR --dry-run` and review the reported holds, then run `hirsel store purge DIR`. Explicit purge ignores the ratio. Use `hirsel store backup DIR TARGET --custody C --clean` for a restore copy without obsolete frames. Keep the default exact copy for offset-based repair. Neither operation cleans earlier copies or the device.
+
 <a id="store-claim-ms"></a>
 
 ## `store.claim_ms`
