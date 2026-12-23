@@ -81,6 +81,11 @@ advances and syncs `attempt-epoch` there. An authenticated client obtains
 an attempt ID for its role with `POST /v1/compute/attempt` and a 16-byte nonce.
 The issue expires if unused. The caller cannot declare a retired ID again.
 
+A declaration carries the epoch of the rollout selection the client read. The coordinator
+passes it on and does not judge it: the worker compares it when the job starts. A client
+and coordinator from different declaration versions refuse each other, so replace them
+together.
+
 A declaration can return `Queued`. The client resumes the same attempt with
 authenticated `Status` and can cancel a waiting request with `Cancel`. Placement
 scans waiting requests in order, allowing a later fit past a temporary miss.

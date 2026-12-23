@@ -2245,14 +2245,16 @@ and never follows a redirect. See the [builder guide](../remote-build-runner.md)
 for credentials, size limits and installation.
 
 - `POST /v1/compute/session` with
-  `Content-Type: application/vnd.hirsel.compute-session.v1` sends one
+  `Content-Type: application/vnd.hirsel.compute-session.v2` sends one
   length-prefixed `Declare` frame (u32 little-endian, at most 64 KiB) under a
   fresh random 128-bit attempt ID in lowercase hex. The declaration binds the
-  64-hex action, kit, source manifest and compiler identities, the caller,
+  64-hex action, kit, source manifest and compiler identities, the epoch of
+  the rollout selection the client read, the caller,
   principal, role, target, builder or tester identity, profile, canonical
   grants and options, trust policy, audience, isolation approval, input and
   output bounds, and the retry class. A `Net` grant or a single handle always
-  declares `Effectful`. It sends no program data. The coordinator answers
+  declares `Effectful`. It sends no program data. The coordinator answers 415 to
+  any other version of the declaration. Otherwise it answers
   with zero or more `Queued` frames, then one decision: `Placed` with the
   worker, run and generation, `Terminal`, `Rejected` or `Undecided`.
 - `PUT /v1/compute/run` sends the source (the batch for a build, at most
@@ -2265,6 +2267,10 @@ for credentials, size limits and installation.
   another policy, exits 2.
   The client accepts a placement only on its configured generation. A
   placement on another generation sends no source and exits 75.
+  When the source arrives, the worker compares the declared generation and epoch
+  with its own copy of the selection. If that selection is fenced, or differs in
+  either, the worker runs nothing and the client exits 75. The caller runs the
+  command again, which reads the selection again and declares a new attempt.
   A `Terminal` result is accepted only when it is bound to the exact
   declaration and within its output bound. A build publishes its results
   to the Depot and returns an empty result.

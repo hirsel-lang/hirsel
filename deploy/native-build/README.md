@@ -94,7 +94,9 @@ Use lowercase hex throughout.
   exit 2 when it is missing, malformed or under another policy, and 75
   when it is fenced or names another generation. They read the selection and
   the approved files again just before declaring the attempt, and exit 75 if
-  anything changed. After the declaration the attempt stays on its own generation.
+  anything changed. The declaration carries the selection's epoch. The attempt stays on
+  its own generation and epoch, and the worker refuses to start it, exit 75, once either
+  is fenced or replaced. Run the command again to declare under the new selection.
   `lookup` reads only the Depot and ignores the selection.
 * `observe [DEPOT_OBJECT_SHA256]` reports what the client's own credentials see
   under the serving selection. It runs no build. Standard input is empty, or a

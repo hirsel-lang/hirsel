@@ -47,11 +47,18 @@ memory or task peak becomes a declaration-bound resource failure. An unknown dra
 retains occupancy and cannot authorize another execution.
 
 A job placed before a rollout can reach the worker after it. When the source arrives, the
-worker reads `rollout/` again while the job holds its lease. It refuses the job if
-`active.json` fences this generation or selects another, unless the journal names this
-generation as the candidate. It also refuses if `active.json` exists but cannot be read.
-Without an `active.json` every job runs. The client reports `worker cannot start the job under
-its rollout selection`, exit 75, and nothing has run, so the caller can declare the job again.
+worker reads `rollout/` again while the job holds its lease. It runs the job only if the
+generation and epoch in the declaration match one of these:
+
+* `active.json`, while it is unfenced
+* the candidate in the journal, at the epoch after the active one. The candidate keeps that
+  epoch once it is activated.
+
+So a job declared before a generation succeeded itself is refused too. The worker also refuses
+if `active.json` exists but cannot be read. Without an `active.json`, nothing has been rolled
+out and a job runs under any epoch. The client reports `worker cannot start the job under
+its rollout selection`, exit 75. Nothing has run. The caller runs the command again, which
+declares a new attempt under the current selection.
 
 A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
 Scratch, the output limit and 448 MiB for the compiler that runs the tests come off first.
