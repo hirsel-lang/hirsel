@@ -123,6 +123,13 @@ The report says why and what to retry:
 | data missing | 75 | no build record or kit, or a lost run, count or end record |
 | host refused | 75 | the host lacks a tool or gave no answer |
 
+Each arm's own runs come first: how many there were, and for instructions, cycles, wall time and
+peak memory the median (`p50`) and the distance between the quartiles as a share of it (`spread`).
+A 95th percentile (`p95`) needs 59 runs, the fewest whose largest lies above it with 95%
+confidence. The parent runs `V + 1` times a round and a variant once. These levels describe the
+host and the window; only the paired changes compare arms. Compile cost is a case with `report`.
+`report.json` has the levels in `arms`, and each executable's source root and build settings.
+
 Each variant's change comes with its instructions, peak memory and code size. With more than one
 variant the report also compares them with each other, by their changes from the parent runs of
 their own block, and holds that to the same standard. A variant that is ahead of the parent and

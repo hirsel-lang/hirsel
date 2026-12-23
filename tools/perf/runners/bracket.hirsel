@@ -808,8 +808,24 @@ pub type Reading {
     control: f64
 }
 
-/// One case's variants against the parent, in plan order, and against each other.
+/// The nearest-rank median of one arm's runs, the distance between their quartiles as a share
+/// of it, and their 95th percentile when there are enough of them to bound it.
+pub type Level: key {
+    p50: u64,
+    p95: Option[u64],
+    spread_ppm: u64
+}
+
+/// What one arm's runs of a case measured themselves, compared with nothing.
+pub type Levels {
+    runs: u64,
+    rows: List[(String, Level)]
+}
+
+/// One case's arms by themselves, its variants against the parent, all in plan order, and its
+/// variants against each other.
 pub type Scored {
+    levels: List[Levels],
     effects: List[Effect],
     contrasts: List[Contrast]
 }
@@ -975,6 +991,66 @@ fn median_peak(w: Window, ci: u64, arm: u64) -> u64 {
     }
 }
 
+/// The largest of 59 runs lies above the 95th percentile with 95% confidence. The largest of
+/// fewer does not, so their 95th percentile could be any size.
+const P95_RUNS: u64 = 59
+
+pub fn level(xs: List[u64]) -> Option[Level] {
+    let n = list.len(xs)
+    if n == 0u64 {
+        return None
+    }
+    let mut s = clone(xs)
+    list.sort_ordered(mut s)
+    let p50 = s[(n * 50u64 + 99u64) / 100u64 - 1u64]
+    let between = s[(n * 75u64 + 99u64) / 100u64 - 1u64] - s[(n * 25u64 + 99u64) / 100u64 - 1u64]
+    Some(Level(
+        p50: p50,
+        p95: if n < P95_RUNS {
+            None
+        } else {
+            Some(s[(n * 95u64 + 99u64) / 100u64 - 1u64])
+        },
+        spread_ppm: between * 1000000u64 / order.max(p50, 1u64),
+    ))
+}
+
+fn levels(w: Window, ci: u64, arm: u64) -> Levels {
+    let mut instructions: List[u64] = list.new()
+    let mut cycles: List[u64] = list.new()
+    let mut wall: List[u64] = list.new()
+    let mut peak: List[u64] = list.new()
+    for b in w.blocks {
+        if b.case != ci {
+            continue
+        }
+        for r in b.runs {
+            if r.arm == arm {
+                list.push(mut instructions, r.instructions)
+                list.push(mut cycles, r.cycles)
+                list.push(mut wall, r.wall_ns)
+                list.push(mut peak, r.peak_bytes)
+            }
+        }
+    }
+    let runs = list.len(cycles)
+    let mut rows: List[(String, Level)] = list.new()
+    for (
+        name,
+        xs,
+    ) in [
+        ("instructions", instructions),
+        ("cycles", cycles),
+        ("wall_ns", wall),
+        ("peak_memory_bytes", peak),
+    ] {
+        if let Some(l) = level(xs) {
+            list.push(mut rows, (string.from(name), l))
+        }
+    }
+    Levels(runs: runs, rows: rows)
+}
+
 /// What the parent did to itself in one case: the change within each block, and its median
 /// in the second half of the window over the first.
 fn parent_moves(w: Window, ci: u64, read: fn(Run) -> f64) -> (List[f64], f64) {
@@ -1124,6 +1200,7 @@ pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[Scored], Refusa
     let mut out: List[Scored] = list.new()
     for ci in 0u64 .. list.len(p.cases) {
         let c = p.cases[ci]
+        let mut own: List[Levels] = list.new()
         let mut row: List[Effect] = list.new()
         for a in 0u64 .. list.len(p.arms) {
             let (digest, _) = exe_of(p, w, c, a)?
@@ -1136,11 +1213,15 @@ pub fn score(p: Plan, w: Window, bs: List[Built]) -> Result[List[Scored], Refusa
                     "arms/\(p.arms[a].name)/\(c.exe) is not the executable its build recorded",
                 ))
             }
+            list.push(mut own, levels(w, ci, a))
             if a > 0u64 {
                 list.push(mut row, effect(p, w, bs, ci, a)?)
             }
         }
-        list.push(mut out, Scored(effects: take row, contrasts: contrasts(p, w, ci)?))
+        list.push(
+            mut out,
+            Scored(levels: take own, effects: take row, contrasts: contrasts(p, w, ci)?),
+        )
     }
     Ok(out)
 }
@@ -1232,7 +1313,11 @@ fn identity(p: Plan, bs: List[Built], dir: String) -> String {
         string.push(mut out, "\(a.name): \(a.commit), \(landed)\n")
         for b in bs {
             if b.arm == i {
-                string.push(mut out, "  \(b.exe) \(b.identity)\n")
+                string.push(mut out, "  \(b.exe) \(b.identity)")
+                if b.root != "" {
+                    string.push(mut out, " from \(b.root), \(string.trim(b.plan))")
+                }
+                string.push(mut out, "\n")
             }
         }
     }
@@ -1318,6 +1403,12 @@ fn interval(r: Reading) -> String {
     }
 }
 
+fn spread_text(l: Level) -> String {
+    let hundredths = l.spread_ppm / 100u64
+    let low = hundredths % 100u64
+    "\(hundredths / 100u64).\(low / 10u64)\(low % 10u64)%"
+}
+
 pub fn render(p: Plan, w: Window, bs: List[Built], dir: String, scored: List[Scored]) -> String {
     let mut out = "\(identity(p, bs, dir))\(w.host), \(w.cpu), Linux \(w.kernel), CPUs \(p.cpus), load1 \(w.load1), order seed \(p.seed)\ntested \(model.amsterdam.text(w.started_at)) to \(model.amsterdam.text(w.ended_at))\n"
     if w.stopped {
@@ -1330,6 +1421,18 @@ pub fn render(p: Plan, w: Window, bs: List[Built], dir: String, scored: List[Sco
             Wall => "wall time",
         }
         string.push(mut out, "\n\(c.name), by \(by) against \(p.arms[0].name)\n")
+        for i in 0u64 .. list.len(scored[ci].levels) {
+            let l = view scored[ci].levels[i]
+            string.push(mut out, "  \(p.arms[i].name): \(l.runs) runs")
+            for (name, x) in l.rows {
+                string.push(mut out, ", \(name) p50 \(x.p50)")
+                if let Some(high) = x.p95 {
+                    string.push(mut out, " p95 \(high)")
+                }
+                string.push(mut out, " spread \(spread_text(x))")
+            }
+            string.push(mut out, "\n")
+        }
         for e in scored[ci].effects {
             let (verdict, retry) = verdict_text(p, e.reading)
             string.push(mut out, "  \(p.arms[e.variant].name): \(verdict)\(interval(e.reading))")
@@ -1440,6 +1543,10 @@ fn write_identity(mut b: std.json.Builder, p: Plan, bs: List[Built], dir: String
                 std.json.begin_object(mut b)
                 std.json.builder_field_str(mut b, "exe", x.exe)
                 std.json.builder_field_str(mut b, "identity", x.identity)
+                if x.root != "" {
+                    std.json.builder_field_str(mut b, "source_root", x.root)
+                    std.json.builder_field_str(mut b, "settings", string.trim(x.plan))
+                }
                 std.json.end_object(mut b)
             }
         }
@@ -1476,6 +1583,7 @@ pub fn render_json(
     std.json.builder_field_str(mut b, "outcome", "scored")
     std.json.builder_field_str(mut b, "host", w.host)
     std.json.builder_field_str(mut b, "cpu", w.cpu)
+    std.json.builder_field_str(mut b, "kernel", w.kernel)
     std.json.builder_field_str(mut b, "cpus", p.cpus)
     std.json.builder_field_u64(mut b, "seed", p.seed)
     std.json.builder_field_str(mut b, "load1", w.load1)
@@ -1502,6 +1610,25 @@ pub fn render_json(
                 Wall => "wall",
             },
         )
+        std.json.builder_field_array(mut b, "arms")
+        for i in 0u64 .. list.len(scored[ci].levels) {
+            let l = view scored[ci].levels[i]
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "name", p.arms[i].name)
+            std.json.builder_field_u64(mut b, "runs", l.runs)
+            for (name, x) in l.rows {
+                std.json.builder_key(mut b, name)
+                std.json.begin_object(mut b)
+                std.json.builder_field_u64(mut b, "p50", x.p50)
+                if let Some(high) = x.p95 {
+                    std.json.builder_field_u64(mut b, "p95", high)
+                }
+                std.json.builder_field_u64(mut b, "spread_ppm", x.spread_ppm)
+                std.json.end_object(mut b)
+            }
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
         std.json.builder_field_array(mut b, "variants")
         for e in scored[ci].effects {
             std.json.begin_object(mut b)
