@@ -1414,7 +1414,8 @@ follows, in total and per reachable body. When two
 builds that reused no compiled body differ in reachable bodies, a last line gives each
 phase's growth from the smallest to the largest, relative to the growth in reachable
 bodies: 1.00 is linear, more is worse. Builds are numbered in
-argument order. `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
+argument order. Each program in the report of an [App](app.md) build is one of them, named by
+its key, and so is each program it bundles, named `KEY helper NAME`. `hirsel prof symbolize PANIC-LOG IMAGE` symbolizes a runtime panic log
 against its exact executable (and detached debug data), and
 `hirsel prof residue MODULE --inputs MANIFEST -o FILE -- FUNCTION...`
 writes a tab-separated report of the runtime checks in the named functions and all they

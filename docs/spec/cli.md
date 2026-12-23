@@ -1596,6 +1596,22 @@ was read), `serialization_ns` (packing and signing), `upload_ns` (requests that 
 `codegen`, `link`, `prepare` and `run`, once per package it builds, and one row per name in
 `result.stages`. Counters cover the compiler and not the processes that run tests.
 
+`--metrics FILE` on `hirsel check` or `hirsel test` writes the same measurements to FILE as one
+JSON object, whose members are `phases`, `cache`, `stages` and `invalidation`, and does not
+change what the command prints. With `--self-profile` the object of a test run also has `profile`
+and the instructions and heap bytes of each stage. A test run writes FILE when its tests have
+run, whether they passed or not. One that selects no test, or stops before running any, writes
+nothing. `hirsel test` refuses `--metrics` with `--workspace`, `--list`, `--explain`,
+`--link-only` or `--remote`.
+
+An [App](app.md) build with `--report-phases` or `--self-profile` compiles each selected member
+separately and reports each one. With `--json` the member's entry in `result` has `phases`,
+`cache`, `stages`, `counters` and the other members above, with the `checked_definitions`,
+`native`, `reachable` and `rechecked` of an ordinary build, and `helpers` lists the same for each
+program it bundles, by `name`. `hirsel prof builds` reads each of them as one build. As text the lines follow the member's own line, and a `helper NAME`
+line leads those of a bundled program. An executable whose phases were not measured has `phases`
+null, or the line `phases not measured`. `bundle.json` holds no measurement.
+
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
 (see [profiling](profiling.md)). It changes the build identity and is not built remotely.
