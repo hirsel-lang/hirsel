@@ -167,7 +167,7 @@ fn reference(mut l: Linked, name: String) -> Result[u64, String] {
 
 // The kernel's entry stack becomes __libc_start_main's arguments. ARM Tasks
 // shells pass the ISA check as init, which runs before the patchable main.
-fn add_startup(mut l: Linked, host: u64, tasks: bool) -> Result[u64, String] {
+fn add_startup(mut l: Linked, host: u64, tasks: bool) -> Result[(), String] {
     let start = align_code(mut l)
     let libc = reference(mut l, "__libc_start_main")?
     if l.arm {
@@ -236,7 +236,7 @@ fn add_startup(mut l: Linked, host: u64, tasks: bool) -> Result[u64, String] {
         },
     )
     list.push(mut l.frame_rows, LinkRow(at: frame + 32, kind: kind, symbol: entry, addend: 0))
-    Ok(start)
+    Ok(())
 }
 
 // Offsets of the FDEs in the merged frames, with their pointer width.
@@ -458,59 +458,243 @@ fn extents(l: Linked, place: Place) -> List[(u64, u64)] {
     take out
 }
 
-// Adds to `users`, for each symbol, the symbols in `place` whose `rows` refer to it. Rows outside
-// every symbol belong to a weak definition that another object replaced.
-fn add_users(
+// The symbol whose bytes hold offset `at`. Bytes outside every symbol belong to a weak definition
+// that another object replaced.
+fn owner_of(l: Linked, owners: List[(u64, u64)], at: u64) -> Option[u64] {
+    let next = match list.binary_search(owners, (at, NONE)) {
+        Ok(i) | Error(i) => i,
+    }
+    if next == 0 {
+        return None
+    }
+    let (start, owner) = owners[next - 1]
+    if at - start < l.symbols[owner].size {
+        Some(owner)
+    } else {
+        None
+    }
+}
+
+// Adds the references in `rows`, each as the symbol in `place` that makes it and the one it names.
+fn add_references(
     l: Linked,
     rows: List[LinkRow],
     place: Place,
-    mut users: List[List[u64]],
+    mut edges: List[(u64, u64)],
 ) -> Result[(), String] {
     let owners = extents(l, place)
     for row in rows {
         if l.symbols[row.symbol].kind == 3 {
             return Error("a relocation names a section")
         }
-        let next = match list.binary_search(owners, (row.at, NONE)) {
-            Ok(i) | Error(i) => i,
-        }
-        if next == 0 {
-            continue
-        }
-        let (start, owner) = owners[next - 1]
-        if row.at - start < l.symbols[owner].size {
-            list.push(mut users[row.symbol], owner)
+        if let Some(owner) = owner_of(l, owners, row.at) {
+            list.push(mut edges, (owner, row.symbol))
         }
     }
     Ok(())
 }
 
+fn references(l: Linked) -> Result[List[(u64, u64)], String] {
+    let mut edges: List[(u64, u64)] = []
+    add_references(l, l.code_rows, Code, mut edges)?
+    add_references(l, l.data_rows, Data, mut edges)?
+    Ok(take edges)
+}
+
+// Marks what `open` reaches over `edges`, itself included.
+fn closure(count: u64, edges: List[(u64, u64)], take open: List[u64]) -> List[bool] {
+    let mut next: List[List[u64]] = []
+    for _ in 0u64 .. count {
+        list.push(mut next, [])
+    }
+    for (from, to) in edges {
+        list.push(mut next[from], to)
+    }
+    let mut reached = list.filled(count, false)
+    while let Some(id) = list.pop(mut open) {
+        if !reached[id] {
+            reached[id] = true
+            list.append(mut open, next[id])
+        }
+    }
+    take reached
+}
+
 // Which symbols call one of `library`'s functions, directly or through what they refer to.
 fn library_users(l: Linked, library: u64) -> Result[List[bool], String] {
-    let count = list.len(l.symbols)
-    let mut users: List[List[u64]] = []
-    for _ in 0u64 .. count {
-        list.push(mut users, [])
+    let mut users: List[(u64, u64)] = []
+    for (user, used) in references(l)? {
+        list.push(mut users, (used, user))
     }
-    add_users(l, l.code_rows, Code, mut users)?
-    add_users(l, l.data_rows, Data, mut users)?
-    let mut reached = list.filled(count, false)
     let mut open: List[u64] = []
-    for i in 0u64 .. count {
+    for i in 0u64 .. list.len(l.symbols) {
         if l.symbols[i].place == Absent && library_of(l.symbols[i].name) == library {
-            reached[i] = true
             list.push(mut open, i)
         }
     }
-    while let Some(id) = list.pop(mut open) {
-        for user in users[id] {
-            if !reached[user] {
-                reached[user] = true
-                list.push(mut open, user)
+    Ok(closure(list.len(l.symbols), users, take open))
+}
+
+// Moves the kept bytes of `place` together, each at its old offset modulo `align`, with their
+// rows. Data stays on its side of `split`, whose new place is returned. A dropped symbol has no id.
+fn keep_bytes(
+    mut l: Linked,
+    ids: List[u64],
+    place: Place,
+    align: u64,
+    split: u64,
+) -> Result[u64, String] {
+    let owners = extents(l, place)
+    let old = if place == Code {
+        clone(l.code)
+    } else {
+        clone(l.data)
+    }
+    let filler = if place == Code && !l.arm {
+        0xccu8
+    } else {
+        0u8
+    }
+    let mut out: Bytes = list.with_capacity(list.len(old))
+    let mut homes = list.filled(list.len(l.symbols), 0u64)
+    let mut end = 0u64
+    let mut kept = 0u64
+    let mut divided = split == 0
+    for (start, id) in owners {
+        if start < end {
+            return Error("definitions overlap at \(l.symbols[id].name)")
+        }
+        end = start + l.symbols[id].size
+        if ids[id] == NONE {
+            continue
+        }
+        if !divided && start >= split {
+            kept = up(list.len(out), 8)
+            list.fill(mut out, kept - list.len(out), filler)
+            divided = true
+        }
+        let size = list.len(out)
+        list.fill(mut out, (align + start % align - size % align) % align, filler)
+        homes[id] = list.len(out)
+        list.append(mut out, list.slice(old, start, end))
+    }
+    if !divided {
+        kept = up(list.len(out), 8)
+        list.fill(mut out, kept - list.len(out), filler)
+    }
+    let rows = if place == Code {
+        clone(l.code_rows)
+    } else {
+        clone(l.data_rows)
+    }
+    let mut moved: List[LinkRow] = []
+    for row in rows {
+        let Some(owner) = owner_of(l, owners, row.at) else {
+            continue
+        }
+        if ids[owner] == NONE {
+            continue
+        }
+        let mut next = row
+        next.at = row.at - l.symbols[owner].value + homes[owner]
+        next.symbol = ids[row.symbol]
+        list.push(mut moved, next)
+    }
+    for (_, id) in owners {
+        l.symbols[id].value = homes[id]
+    }
+    if place == Code {
+        l.code = take out
+        l.code_rows = take moved
+    } else {
+        l.data = take out
+        l.data_rows = take moved
+    }
+    Ok(kept)
+}
+
+// Keeps the unwind records of the kept code. A weak definition's record names its section.
+fn keep_frames(mut l: Linked, ids: List[u64]) -> Result[(), String] {
+    let owners = extents(l, Code)
+    let mut code: Map[u64, (LinkRow, u64)] = map.new()
+    for row in l.frame_rows {
+        let at = int.wrapping_add(l.symbols[row.symbol].value, row.addend)
+        if let Some(owner) = owner_of(l, owners, at) {
+            if l.symbols[owner].value != at {
+                return Error("unwind record starts inside \(l.symbols[owner].name)")
             }
+            map.insert(mut code, row.at, (row, owner))
         }
     }
-    Ok(take reached)
+    let old = clone(l.frames)
+    let mut out: Bytes = list.with_capacity(list.len(old))
+    let mut rows: List[LinkRow] = []
+    let mut heads: Map[u64, u64] = map.new()
+    let _ = frame_entries(old)?
+    let mut at = 0u64
+    while at < list.len(old) {
+        let next = at + 4 + int.widen::[u32, u64](list.word_le(old, at))
+        let back: u64 = int.widen(list.word_le::[u32](old, at + 4))
+        if back != 0 {
+            if let Some((row, owner)) = map.get(code, at + 8) {
+                if ids[owner] != NONE {
+                    let from = at + 4 - back
+                    let head = map.get_or(heads, from, list.len(out))
+                    if head == list.len(out) {
+                        let length: u64 = int.widen(list.word_le::[u32](old, from))
+                        list.append(mut out, list.slice(old, from, from + 4 + length))
+                        map.insert(mut heads, from, head)
+                    }
+                    let start = list.len(out)
+                    list.append(mut out, list.slice(old, at, next))
+                    list.set_word_le(mut out, start + 4, int.narrow::[u64, u32](start + 4 - head))
+                    list.push(
+                        mut rows,
+                        LinkRow(at: start + 8, kind: row.kind, symbol: ids[owner], addend: 0),
+                    )
+                }
+            }
+        }
+        at = next
+    }
+    l.frames = take out
+    l.frame_rows = take rows
+    Ok(())
+}
+
+// Drops every definition and import that `roots` do not reach. Returns the new id of each symbol
+// and the new place of `split` in the data.
+fn keep_reached(mut l: Linked, roots: List[u64], split: u64) -> Result[(List[u64], u64), String] {
+    let reached = closure(list.len(l.symbols), references(l)?, clone(roots))
+    let mut ids: List[u64] = list.filled(list.len(l.symbols), NONE)
+    let mut count = 0u64
+    for i in 0u64 .. list.len(l.symbols) {
+        if reached[i] {
+            ids[i] = count
+            count += 1
+        }
+    }
+    keep_frames(mut l, ids)?
+    let unit = if l.arm {
+        4u64
+    } else {
+        1u64
+    }
+    let _ = keep_bytes(mut l, ids, Code, unit, 0)?
+    let divided = keep_bytes(mut l, ids, Data, 8, split)?
+    let mut symbols: List[LinkSymbol] = []
+    let mut globals: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(l.symbols) {
+        if ids[i] != NONE {
+            if l.symbols[i].bind != 0 {
+                map.insert(mut globals, clone(l.symbols[i].name), ids[i])
+            }
+            list.push(mut symbols, clone(l.symbols[i]))
+        }
+    }
+    l.symbols = take symbols
+    l.globals = take globals
+    Ok((take ids, divided))
 }
 
 fn link_image(
@@ -527,7 +711,7 @@ fn link_image(
     } else {
         4096u64
     }
-    let entry = add_startup(mut l, main, !list.is_empty(names))?
+    add_startup(mut l, main, !list.is_empty(names))?
     let mut host_rows: List[u64] = []
     for i in 0u64 .. list.len(names) {
         if i > 0
@@ -546,6 +730,14 @@ fn link_image(
     if exec {
         list.push(mut host_rows, reference(mut l, EXEC_OPS)?)
     }
+    let mut roots = clone(host_rows)
+    list.push(mut roots, reference(mut l, "_start")?)
+    let (ids, relro_from) = keep_reached(mut l, roots, relro_from)?
+    for i in 0u64 .. list.len(host_rows) {
+        host_rows[i] = ids[host_rows[i]]
+    }
+    let start = reference(mut l, "_start")?
+    let entry = l.symbols[start].value
 
     let mut wanted: List[(u64, String, u64)] = []
     for i in 0u64 .. list.len(l.symbols) {
