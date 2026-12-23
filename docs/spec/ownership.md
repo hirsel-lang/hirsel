@@ -999,7 +999,31 @@ fn keep(xs: List[String]) -> List[View[String]] { list.new() }  // refused: OWN-
 
 ### OWN-20: Scoped results name their anchor
 
-A function that returns a scoped value writes its anchors in the result type: `View[T] in
+A result written `in source(p)` borrows only storage already borrowed by the
+scoped parameter `p` on entry, or static data. The declaration, including an
+uninstantiated generic, must establish this for every borrowed part on every
+return path. Projection, binding, assignment, a call or wrapping a payload
+preserves its origins. A view of an owned field still borrows its owner.
+Neither that field, a local owner nor an unknown origin satisfies this promise.
+Use `in p` when the result may also borrow the reader or its owned scratch.
+
+The caller supplies a borrowed scoped argument. A `mut` loan remains exclusive
+during the call (OWN-9). The result keeps all the argument's incoming borrowed
+roots, including every root of a multi-input reader, without adding the
+reader itself. Each root stays frozen through the result's last use (OWN-10).
+A separate loan of the reader still applies. Advancing, replacing or ending
+the reader cannot change an earlier result's roots. The rules for storing
+borrows, region escape and lexical destruction are unchanged. The selector
+appears only on a function result. In `in source`, `source` is an ordinary name.
+
+```hirsel
+fn first(input: Bytes) -> Result[View[Bytes], std.cursor.Error] in input noalloc {
+    let mut c = std.cursor.new(input)
+    std.cursor.take_bytes(mut c, 1)
+}
+```
+
+A result that can borrow a place directly writes its anchors in the result type, `View[T] in
 p` for one, `R[in a, in b]` for a scoped type with several. Each names a view parameter, a
 `mut` parameter, or a region whose region values the result reads; a projected formal such
 as `p.f` is not an anchor. A direct view result needs a borrowed parameter as its

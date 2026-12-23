@@ -35,19 +35,18 @@ exceeded the caller's `max`.
 same encodings, so `std.wire.put_frame` and `take_frame` round-trip under one
 `Prefix` and `max`.
 
-A slice or child cursor borrows the parent. Finish using that result before
-advancing the parent again.
+The results of `take_bytes`, `take_frame`, `take_text`, `take_cstring` and `sub`
+borrow the input through `in source(c)`. You can advance or replace the cursor
+while earlier fields are live. The input stays frozen through their last use.
+A helper returning one of these views can name the same source.
 
 ```hirsel
 fn read_sequence(input: Bytes) -> Result[u64, std.cursor.Error] noalloc {
     let mut packet = std.cursor.new(input)
-    let value = {
-        let mut frame = std.cursor.sub(mut packet, 2)?
-        let value = std.cursor.uleb(mut frame)?
-        std.cursor.end(frame)?
-        value
-    }
+    let mut frame = std.cursor.sub(mut packet, 2)?
     std.cursor.end(packet)?
+    let value = std.cursor.uleb(mut frame)?
+    std.cursor.end(frame)?
     Ok(value)
 }
 ```
