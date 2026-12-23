@@ -1,13 +1,8 @@
 """Launch fault-injected Hirsel fixture executables over a plan socketpair."""
 import os
-from pathlib import Path
-import re
-import shlex
 import socket
 import struct
 import subprocess
-
-from case_progress import run_case
 
 
 def run_fixture(command, *, launch=subprocess.run, test=None, **options):
@@ -36,46 +31,3 @@ def run_fixture(command, *, launch=subprocess.run, test=None, **options):
                 raise RuntimeError(f'{command!r}: fault fixture did not acknowledge its launch plan'
                                    f' (exit {result.returncode}): {result.stdout!r} {result.stderr!r}')
         return result
-
-
-def fixture_compiler(install, runtime, *, target=None):
-    compiler = install / 'hirsel'
-    if not compiler.is_file():
-        source = Path(os.environ['HIRSEL_FAULT_TEST_COMPILER']).resolve()
-        kit = Path(os.environ['HIRSEL_FAULT_LINK_KIT']).resolve()
-        command = [source, 'core-product', '--install', install, '--runtime', Path(runtime).resolve(),
-                   '--link-kit', kit]
-        if target:
-            command.extend(['--target', target])
-        run_case('install private test compiler', 'native', command, check=True, stdout=subprocess.DEVNULL)
-    return compiler
-
-
-def qualify_fixture_image(output, *, count=1):
-    images = [path for path in output.iterdir() if path.is_file() and os.access(path, os.X_OK)]
-    if len(images) != count:
-        raise RuntimeError(f'{output}: expected {count} law executable(s), found {images}')
-    for image in images:
-        with image.open('rb') as binary:
-            header = binary.read(20)
-        if header.startswith(b'\xcf\xfa\xed\xfe'):
-            continue
-        if not header.startswith(b'\x7fELF\x02\x01') or header[16:18] != b'\x03\0':
-            raise RuntimeError(f'{image}: expected an ELF64 position-independent executable')
-        facts = subprocess.check_output(['readelf', '--wide', '--program-headers', '--dynamic', image],
-                                        text=True, env=os.environ | {'LC_ALL': 'C'})
-        if re.search(r'\bINTERP\b|\((NEEDED|TEXTREL)\)', facts):
-            raise RuntimeError(f'{image}: law executable is not a self-contained static PIE')
-
-
-def checked(command, env=None, *, engine, case=None, fixture=False):
-    label = case or ' '.join(command[1:])
-
-    def launch(argv, **options):
-        return run_case(label, engine, argv, **options)
-
-    options = dict(capture_output=True, text=True, env=env)
-    result = run_fixture(command, launch=launch, **options) if fixture else launch(command, **options)
-    if result.returncode:
-        raise RuntimeError(f'{shlex.join(map(str, command))} exited {result.returncode}\n{result.stdout}\n{result.stderr}')
-    return result

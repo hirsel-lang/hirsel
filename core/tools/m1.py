@@ -255,7 +255,7 @@ def compare_case(binary, directory, case, scratch, timeout=None, runner=(), engi
     return None
 
 
-def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=None, case_timeouts=None, include_libraries=True, target=None, emulator=None, sysroot=None, debug_lines=None, release=True):
+def run(compiler, engines, manifest_path, root, only=None, case_timeouts=None, include_libraries=True, target=None, emulator=None, sysroot=None, release=True):
     runner = [str(emulator), "-L", str(sysroot)] if emulator else []
     manifest = load_manifest(manifest_path, root, bundled=True)
     entries = [e for e in manifest['entries'] if not only or e['workload'] in only]
@@ -296,12 +296,8 @@ def run(compiler, runtime, engines, manifest_path, root, store, cc=None, only=No
                 command.extend(['--set', 'build.root_limit=67108864'])
                 if release:
                     command.append('--release')
-                if debug_lines is not None:
-                    command.extend(['--debug-lines', debug_lines])
                 if target:
                     command.extend(['--target', target])
-                if cc and target:
-                    command.extend(['--cc', str(cc)])
                 row = dict(program=entry['workload'], variant=entry['variant'], engine=engine,
                            checked=False, artifact_linked=False, built=False, passed=0, cases=len(cases), first_failure=None,
                            stopped=None, case_outcomes=[])
@@ -450,18 +446,13 @@ def table(rows):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--compiler', type=Path, required=True)
-    parser.add_argument('--runtime', type=Path, default=os.environ.get('HIRSEL_CORE_RT_ARCHIVE'))
     parser.add_argument('--manifest', type=Path, default=ROOT / 'core/programs/m1/manifest.json')
     parser.add_argument('--root', type=Path, default=ROOT)
-    parser.add_argument('--store', type=Path)
-    parser.add_argument('--cc', type=Path)
     parser.add_argument('--target')
     parser.add_argument('--emulator', type=Path)
     parser.add_argument('--sysroot', type=Path)
-    parser.add_argument('--test-threads', type=int, choices=[1], default=1)
     parser.add_argument('--only', nargs='+')
     parser.add_argument('--programs-only', action='store_true')
-    parser.add_argument('--debug-lines', choices=['on', 'off'], help='Override native line tables for every build.')
     parser.add_argument('--report', type=Path)
     parser.add_argument('--timeout-case', action='append', default=[], metavar='PROGRAM/CASE=SECONDS')
     args = parser.parse_args()
@@ -474,13 +465,10 @@ def main():
         if case_timeouts[name] <= 0:
             parser.error('--timeout-case needs a positive duration')
     engines = ['direct']
-    with tempfile.TemporaryDirectory(prefix='hirsel-m1-store-') as store:
-        store = args.store.resolve() if args.store else Path(store)
-        cc = args.cc.resolve() if args.cc else None
-        rows = run(args.compiler.resolve(), args.runtime, engines, args.manifest.resolve(),
-                   args.root.resolve(), store, cc, args.only, case_timeouts, not args.programs_only,
-                   args.target, args.emulator.resolve() if args.emulator else None,
-                   args.sysroot.resolve() if args.sysroot else None, args.debug_lines)
+    rows = run(args.compiler.resolve(), engines, args.manifest.resolve(),
+               args.root.resolve(), args.only, case_timeouts, not args.programs_only,
+               args.target, args.emulator.resolve() if args.emulator else None,
+               args.sysroot.resolve() if args.sysroot else None)
     rendered = report(rows)
     print(rendered)
     if args.report:

@@ -6,9 +6,7 @@ Run every manifest entry and its corpus cases as native code:
 python3 core/tools/m1.py --compiler /path/to/hirsel --report /tmp/m1.json
 ```
 
-`--only bfs json` selects workloads for iteration. `--store` retains checked,
-object and executable products between invocations. Without it the runner owns
-and removes a private store.
+`--only bfs json` selects workloads for iteration.
 
 The runner supplies every source in the entry package and its package dependency
 closure. Each manifest entry records the entry declaration's capability parameters
