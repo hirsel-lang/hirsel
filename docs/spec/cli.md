@@ -1202,6 +1202,11 @@ parse, resolution and materialized instances of a package that several
 members supply are made once, and their check, instance walk, code generation
 and link run on the `HIRSEL_JOBS` threads at once.
 
+`--generate-trace FILE` and `--metrics FILE` hold one compile, so a check or build of a workspace,
+with `--workspace` or from its root, takes them only when it has one member. With any other number
+it exits 2 before it compiles; select a member by its directory instead. A `hirsel test --workspace`
+trace covers the whole run.
+
 `hirsel test --all --exact TEST --expect-try-sends DEFINITION=N` runs one local
 Linux native test without reading or writing cached verdicts. Both paths are
 fully qualified. The test must pass and make exactly `N` explicit
