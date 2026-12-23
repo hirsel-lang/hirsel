@@ -132,7 +132,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 
 | Name | Measures |
 |---|---|
-| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds and ordered fan-out |
+| `runtime` | Moving buffers, starting up to 16,384 outstanding tasks, replies alone and under contention, step bounds, ordered fan-out, and one child's output read by `exchange` and by `output` |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
 | `app` | Place requests to a running server |
