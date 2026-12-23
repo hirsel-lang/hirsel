@@ -1,0 +1,963 @@
+fn b6_code_point(point: RestorePoint, activation: u64, fill: u8, fx: B6CodeFixture) {
+    assert(
+        point.version == activation + 1
+            && point.activation == activation
+            && point.binding == [fill; 32]
+            && point.generation == [fill; 32]
+            && point.recipe == fx.recipe_hash,
+    )
+}
+
+fn b6_code_reads(
+    mut source: PlaceSource,
+    observed: ForkObservation,
+    activation: u64,
+    fill: u8,
+    fx: B6CodeFixture,
+) -> Result[RestorePoint, DeployError] waits {
+    let target = Version(0, activation + 1)
+    let RestorePresent(point) = plan_place_restore(mut source, target)? else {
+        fail("retained version missing from restore")
+    }
+    b6_code_point(point, activation, fill, fx)
+    let RestorePresent(forked) = plan_settled_fork(mut source, observed, target, 268435456)? else {
+        fail("retained version missing from settled fork")
+    }
+    assert(forked == point)
+    Ok(point)
+}
+
+@test
+fn retained_code_after_rollback(
+    c: Clock,
+    tasks: Tasks,
+    seed_grant: Env,
+) -> Result[(), DeployError] waits {
+    let seed = bucket_law_seed(seed_grant, 7)
+    let r = provide.random(seed)
+    let ck = b6_rfc8032_test1()
+    let fleet = b6_rfc8032_test2()
+    let a = b6_build_code_fixture()
+    let b = b6_code_with_value(19, "hirsel.code-body.v13", 0, b6_bytes("replacement-\(seed)"))
+    let a_key = "code/objects/value/\(std.digest.to_hex(a.value_hash))"
+    let b_key = "code/objects/value/\(std.digest.to_hex(b.value_hash))"
+    let mut spec = s3.bucket.spec(seed)
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(a_key),
+            from: 1,
+            count: 1,
+            until: Requested("GET", "rollback-done", 1),
+            then: Apply,
+        ),
+    )
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(method: "GET", key: b_key, from: 1, count: 5, until: At(0), then: Drop),
+    )
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut source = transfer
+        .deploy_result(b6_place_source(sim, tasks, 24, "pA/", "code/", b6_checkpoint_verify(ck)))?
+    transfer.deploy_result(b6_upload_code_fixture(mut source.code, a))?
+    transfer
+        .deploy_result(b6_put_code_object(mut source.code, "value", b.value_hash, b.value_bytes))?
+    transfer
+        .deploy_result(b6_put_code_object(
+        mut source.code,
+        "recipe",
+        b.recipe_hash,
+        b.recipe_bytes,
+    ))?
+    let mut policies: List[horizon.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0))
+    let mut db = transfer
+        .deploy_result(b6_open_place(
+        sim,
+        tasks,
+        r,
+        10,
+        "pA/",
+        true,
+        1,
+        Some(b6_checkpoint_sign(ck)),
+        Some(HorizonOpen(policies: take policies, code: None)),
+        None,
+        None,
+    ))?
+    let rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+    b6_publish_code(mut db, fleet, 2, 0x42, a.recipe_hash)?
+    transfer.deploy_result(l96_put_bytes(mut db, rows, 7, b"first"))?
+    transfer.deploy_result(bucket_law_checkpoint(mut db))?
+    let (_, first, _, _) = transfer.deploy_result(b6_read_head_and_record(mut source.place))?
+    b6_publish_code(mut db, fleet, 4, 0x43, b.recipe_hash)?
+    transfer.deploy_result(l96_put_bytes(mut db, rows, 7, b"second"))?
+    transfer.deploy_result(bucket_law_checkpoint(mut db))?
+    let (_, second, _, _) = transfer.deploy_result(b6_read_head_and_record(mut source.place))?
+    let mut replay = Place(
+        transfer
+            .deploy_result(b6_place_source(
+            sim,
+            tasks,
+            32,
+            "pA/",
+            "code/",
+            b6_checkpoint_verify(ck),
+        ))?,
+    )
+    match open_place_mount(mut replay, Version(0, 5)) {
+        Error(Store(Remote(Retriable(Http(Receive(Reset)))))) => (),
+        Error(Store(problem)) => fail(refusal_text(problem)),
+        _ => fail("interrupted code read did not refuse replay"),
+    }
+    let Mounted(take mount) = open_place_mount(mut replay, Version(0, 5))? else {
+        fail("recovered code did not mount")
+    }
+    b6_code_point(place_mount_point(mount), 4, 0x43, b)
+    let id = identity(db)
+    let observed = settle_for_fork(mut db, id)?
+    let planner = task.spawn(
+        tasks,
+        bytes 134217728,
+        B6MovePlanJob(
+            endpoint: sim.endpoint,
+            clock: sim.time,
+            tasks,
+            prefix: "pA/",
+            code_prefix: "code/",
+            verify: b6_checkpoint_verify(ck),
+            target: Version(0, 3),
+            observed,
+            fleet: clone(fleet.pubkey),
+        ),
+        b6_run_move_plan,
+    )
+    result.unwrap(s3.sim.requested(sim.endpoint, "GET", a_key, 1))
+    b6_publish_code(mut db, fleet, 6, 0x42, a.recipe_hash)?
+    transfer.deploy_result(l96_put_bytes(mut db, rows, 7, b"rollback"))?
+    transfer.deploy_result(bucket_law_checkpoint(mut db))?
+    transfer.deploy_result(reclaim_barrier(db))?
+    transfer.deploy_result(stream_service_marker(sim, tasks, "rollback-done"))?
+    let Ok(Error(Store(Undecided))) = task.join(take planner) else {
+        fail("settled fork accepted a head changed during member verification")
+    }
+    let rd = transfer.deploy_result(place_mount_reader(mount, READER_PIN_MIN))?
+    let mounted_rows = transfer
+        .deploy_result(place_mount_table(mount, "rows", std.codec.key_u64(), std.codec.of_bytes()))?
+    assert(
+        transfer.deploy_result(get(rd, place_mount_snapshot(mount), mounted_rows, 7))?
+            == Some(b"second"),
+    )
+    drop(take rd)
+    drop(take mount)
+    let aborted = transfer
+        .deploy_result(run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 7, b"uncommitted")?
+            Error(Foreign)
+        },
+    ))?
+    let Aborted(Undone(value: Foreign, ticket: None)) = aborted else {
+        fail("refused transaction published a ticket")
+    }
+    allow_unverified_teardown(mut db)
+    drop(take db)
+    let mut binding: Bytes = list.with_capacity(32)
+    list.fill(mut binding, 32, 0x42u8)
+    let mut reopened = transfer
+        .deploy_result(b6_open_place(
+        sim,
+        tasks,
+        r,
+        12,
+        "pA/",
+        false,
+        1,
+        Some(b6_checkpoint_sign(ck)),
+        None,
+        Some(6),
+        Some(binding),
+    ))?
+    let live = transfer.deploy_result(bucket_law_rows_table(mut reopened))?
+    assert(version(snapshot(reopened)) == 7)
+    assert(
+        transfer
+            .deploy_result(get(
+            transfer.deploy_result(reader(reopened))?,
+            snapshot(reopened),
+            live,
+            7,
+        ))?
+            == Some(b"rollback"),
+    )
+    let stable = settle_for_fork(mut reopened, id)?
+    let _ = b6_code_reads(mut source, stable, 2, 0x42, a)?
+    let middle = b6_code_reads(mut source, stable, 4, 0x43, b)?
+    let current = b6_code_reads(mut source, stable, 6, 0x42, a)?
+    let (kind, hash, body) = match seed % 5 {
+        0 => ("group", b.group_hash, clone(b.group_bytes)),
+        1 => ("body", b.body_hash, clone(b.body_bytes)),
+        2 => ("annex", b.annex_hash, clone(b.annex_bytes)),
+        3 => ("value", b.value_hash, clone(b.value_bytes)),
+        _ => ("recipe", b.recipe_hash, clone(b.recipe_bytes)),
+    }
+    let key = "objects/\(kind)/\(std.digest.to_hex(hash))"
+    let due = s3.deadline_after_ms(source.code, DF_OP_MS)
+    transfer.deploy_result(b6_s3_ok(s3.erase(mut source.code, key, due)))?
+    let Error(
+        Store(Corrupt(Fault(file: missing, offset: 0, why: Absent))),
+    ) = plan_settled_fork(mut source, stable, Version(0, 5), 268435456) else {
+        fail("missing object did not refuse the historical fork")
+    }
+    assert(missing == key)
+    if kind == "value" || kind == "recipe" {
+        assert(b6_code_reads(mut source, stable, 6, 0x42, a)? == current)
+    } else {
+        let Error(
+            Store(Corrupt(Fault(file: shared, offset: 0, why: Absent))),
+        ) = plan_place_restore(mut source, Latest) else {
+            fail("missing shared object did not refuse the rollback")
+        }
+        assert(shared == key)
+    }
+    transfer.deploy_result(b6_put_code_object(mut source.code, kind, hash, body))?
+    assert(b6_code_reads(mut source, stable, 4, 0x43, b)? == middle)
+    let mut damaged = clone(body)
+    damaged[seed % list.len(body)] ^= 1u8
+    transfer.deploy_result(b6_put_code_object(mut source.code, kind, hash, damaged))?
+    let Error(
+        Store(Corrupt(Fault(file: corrupt, offset: 0, why: Checksum))),
+    ) = open_place_mount(mut replay, Version(0, 5)) else {
+        fail("damaged object did not refuse replay")
+    }
+    assert(corrupt == key)
+    transfer.deploy_result(b6_put_code_object(mut source.code, kind, hash, body))?
+    transfer.deploy_result(stream_service_marker(sim, tasks, "before-replay"))?
+    let Mounted(recovered) = open_place_mount(mut replay, Version(0, 5))? else {
+        fail("repaired historical version did not mount")
+    }
+    assert(place_mount_point(recovered) == middle)
+    drop(take recovered)
+    transfer.deploy_result(stream_service_marker(sim, tasks, "after-replay"))?
+    for day in 1u64 .. 7 {
+        transfer.deploy_result(b6_offer_time(reopened, fleet, r, B6_T0 + day * B6_DAY_MS))?
+        transfer.deploy_result(l96_put_bytes(mut reopened, live, 7, b"continued"))?
+        transfer.deploy_result(bucket_law_checkpoint(mut reopened))?
+        transfer.deploy_result(reclaim_barrier(reopened))?
+    }
+    assert(!horizon_reclaim_present(mut source.place, "m-", first.manifest))
+    assert(!horizon_reclaim_present(mut source.place, "m-", second.manifest))
+    let RestorePresent(latest) = plan_place_restore(mut source, Latest)? else {
+        fail("reclaim lost current code")
+    }
+    assert(latest.version == 13 && latest.activation == 6 && latest.recipe == a.recipe_hash)
+    transfer.deploy_result(close(take reopened))?
+    drop(take source)
+    drop(take replay)
+    let report = bucket_law_finish(take sim)
+    let mut wanted: Map[String, ()] = map.new()
+    for (
+        name,
+        digest,
+    ) in [
+        ("group", b.group_hash),
+        ("body", b.body_hash),
+        ("annex", b.annex_hash),
+        ("value", b.value_hash),
+        ("recipe", b.recipe_hash),
+    ] {
+        map.insert(mut wanted, "code/objects/\(name)/\(std.digest.to_hex(digest))", ())
+    }
+    let mut read: Map[String, ()] = map.new()
+    let start = pk_marker_at(report, "before-replay")
+    let end = pk_marker_at(report, "after-replay")
+    assert(start < end && end < list.len(report.requests))
+    for i in start + 1 .. end {
+        let request = view report.requests[i]
+        assert(request.method == "GET" || request.method == "HEAD")
+        if string.starts_with(request.key, "code/") {
+            assert(request.method == "GET" && map.contains(wanted, request.key))
+            map.insert(mut read, clone(request.key), ())
+        }
+    }
+    assert(map.len(read) == map.len(wanted))
+    Ok(())
+}
+
+const CODE_FIRST_VERSION: u64 = 2
+
+const CODE_WINDOW_DAYS: u64 = 2
+
+const CODE_STEPS: u64 = 16
+
+type CodeRelease {
+    version: u64,
+    code: u64
+}
+
+// `version` was current when Fleet's clock read `at`.
+type CodeWitness {
+    version: u64,
+    at: u64
+}
+
+// The visible history a correct Place would have. Nothing here is read back
+// from the Store except which side of an interrupted commit survived.
+type CodeModel {
+    releases: List[CodeRelease],
+    // Row 7 at each version; zero is an absent row.
+    values: List[u64],
+    witnesses: List[CodeWitness],
+    acknowledged: u64,
+    now: u64,
+    written: u64
+}
+
+type CodeChange: plain = PublishCode(u64) | AdvanceDays(u64) | WriteRow
+
+type CodeReadJob: send {
+    endpoint: s3.sim.Endpoint,
+    clock: Clock,
+    tasks: Tasks,
+    seat: u64,
+    version: Option[u64]
+}
+
+fn code_latest(m: CodeModel) -> u64 {
+    list.len(m.values) - 1
+}
+
+fn code_floor(m: CodeModel) -> u64 {
+    let mut floor = CODE_FIRST_VERSION
+    for w in m.witnesses {
+        if w.at + CODE_WINDOW_DAYS * B6_DAY_MS <= m.now {
+            floor = w.version
+        }
+    }
+    floor
+}
+
+fn code_release_at(m: CodeModel, version: u64) -> CodeRelease {
+    let mut found = m.releases[0]
+    for release in m.releases {
+        if release.version <= version {
+            found = release
+        }
+    }
+    found
+}
+
+fn code_fill(activation: u64) -> u8 {
+    int.truncate(activation)
+}
+
+fn code_binding(activation: u64) -> Bytes {
+    let mut binding: Bytes = list.with_capacity(32)
+    list.fill(mut binding, 32, code_fill(activation))
+    binding
+}
+
+fn code_value(token: u64) -> Bytes {
+    b6_bytes("row-\(token)")
+}
+
+fn code_row(token: u64) -> Option[Bytes] {
+    if token == 0 {
+        None
+    } else {
+        Some(code_value(token))
+    }
+}
+
+fn code_source(
+    endpoint: s3.sim.Endpoint,
+    clock: Clock,
+    tasks: Tasks,
+    seat: u64,
+) -> Result[PlaceSource, Error] waits {
+    let place = stream_host_client(endpoint, clock, tasks, "spare.test", seat, "pA/", "us-east-1")?
+    let code = stream_host_client(
+        endpoint,
+        clock,
+        tasks,
+        "spare.test",
+        seat + 1,
+        "code/",
+        "us-east-1",
+    )?
+    Ok(PlaceSource(
+        place: take place,
+        code: take code,
+        pool: None,
+        checkpoint: b6_checkpoint_verify(b6_rfc8032_test1()),
+        identity: b6_identity(),
+        op_ms: DF_OP_MS,
+    ))
+}
+
+fn code_read_job(take job: CodeReadJob) -> Result[RestoreResolution, DeployError] waits {
+    let CodeReadJob(endpoint, clock, tasks, seat, version) = take job
+    let mut source = transfer.deploy_result(code_source(endpoint, clock, tasks, seat))?
+    match version {
+        Some(v) => plan_place_restore(mut source, Version(0, v)),
+        None => plan_place_restore(mut source, Latest),
+    }
+}
+
+fn code_check_present(m: CodeModel, codes: List[B6CodeFixture], point: RestorePoint) {
+    let release = code_release_at(m, point.version)
+    let fill = code_fill(release.version)
+    if point.version > code_latest(m)
+        || point.activation != release.version
+        || point.binding != [fill; 32]
+        || point.generation != [fill; 32]
+        || point.recipe != codes[release.code].recipe_hash {
+        fail(
+            "version \(point.version) answered activation \(point.activation), expected \(release.version)",
+        )
+    }
+}
+
+fn code_check_answer(
+    m: CodeModel,
+    codes: List[B6CodeFixture],
+    version: u64,
+    answer: RestoreResolution,
+) {
+    let floor = code_floor(m)
+    let latest = code_latest(m)
+    match answer {
+        RestorePresent(point) if point.version == version && version >= floor => {
+            code_check_present(m, codes, point)
+        },
+        BelowFloor(_) if version < floor => (),
+        Future(point) if version > latest && point.version == latest => (),
+        RestorePresent(point) => {
+            fail("version \(version) answered present at \(point.version), floor \(floor)")
+        },
+        BelowFloor(_) => fail("version \(version) was reclaimed above floor \(floor)"),
+        _ => fail("version \(version) refused inside \(floor)..=\(latest)"),
+    }
+}
+
+fn code_read_row(mount: PlaceMount) -> Result[Option[Bytes], Error] waits {
+    let rd = place_mount_reader(mount, READER_PIN_MIN)?
+    let rows = place_mount_table(mount, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    get(rd, place_mount_snapshot(mount), rows, 7)
+}
+
+fn code_open(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    host_name: String,
+    seat: u64,
+    activation: u64,
+) -> Result[Db, Error] waits {
+    let client = stream_host_client(
+        sim.endpoint,
+        sim.time,
+        tasks,
+        host_name,
+        seat,
+        "pA/",
+        "us-east-1",
+    )?
+    b6_open_client(
+        take client,
+        sim.time,
+        tasks,
+        r,
+        false,
+        1,
+        Some(b6_checkpoint_sign(b6_rfc8032_test1())),
+        None,
+        Some(activation),
+        Some(code_binding(activation)),
+    )
+}
+
+fn code_change(
+    mut db: Db,
+    r: Random,
+    rows: Table[u64, Bytes],
+    mut m: CodeModel,
+    codes: List[B6CodeFixture],
+    change: CodeChange,
+) -> Result[(), Error] waits {
+    let fleet = b6_rfc8032_test2()
+    match change {
+        PublishCode(code) => {
+            let activation = code_latest(m) + 1
+            list.push(mut m.values, m.values[activation - 1])
+            list.push(mut m.releases, CodeRelease(version: activation, code))
+            match b6_publish_code(
+                mut db,
+                fleet,
+                activation,
+                code_fill(activation),
+                codes[code].recipe_hash,
+            ) {
+                Ok(()) => (),
+                Error(Store(problem)) => return Error(problem),
+                Error(_) => fail("publish refused outside the Store"),
+            }
+        },
+        AdvanceDays(days) => {
+            m.now += days * B6_DAY_MS
+            b6_offer_time(db, fleet, r, m.now)?
+        },
+        WriteRow => (),
+    }
+    m.written += 1
+    list.push(mut m.values, m.written)
+    l96_put_bytes(mut db, rows, 7, code_value(m.written))?
+    bucket_law_checkpoint(mut db)?
+    if let AdvanceDays(_) = change {
+        list.push(mut m.witnesses, CodeWitness(version: m.acknowledged, at: m.now))
+    }
+    m.acknowledged = code_latest(m)
+    Ok(())
+}
+
+// Drops the writer, then adopts the Place from its bucket alone. A commit in
+// flight either happened whole or not at all.
+fn code_reopen(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    r: Random,
+    take old: Db,
+    mut source: PlaceSource,
+    mut m: CodeModel,
+    codes: List[B6CodeFixture],
+    before: u64,
+    seat: u64,
+    mut host_name: String,
+) -> Result[Db, Error] waits {
+    let mut dying = take old
+    allow_unverified_teardown(mut dying)
+    drop(take dying)
+    let (head, _, _, record) = b6_read_head_and_record(mut source.place)?
+    let release = code_release_at(m, head.activation)
+    assert(
+        release.version == head.activation
+            && head.activation >= code_release_at(m, m.acknowledged).version
+            && record.current.activation == head.activation
+            && record.current.recipe == codes[release.code].recipe_hash,
+    )
+    let mut db = match code_open(sim, tasks, r, host_name, seat, head.activation) {
+        Ok(take opened) => take opened,
+        Error(problem) => {
+            code_interrupted(problem)
+            host_name = "spare.test"
+            code_open(sim, tasks, r, host_name, seat + 1, head.activation)?
+        },
+    }
+    let got = version(snapshot(db))
+    if got < m.acknowledged || got > code_latest(m) {
+        fail("reopened at \(got), acknowledged \(m.acknowledged), attempted \(code_latest(m))")
+    }
+    assert(code_release_at(m, got).version == head.activation)
+    list.truncate(mut m.values, got + 1)
+    let mut kept: List[CodeRelease] = list.new()
+    for item in m.releases {
+        if item.version <= got {
+            list.push(mut kept, item)
+        }
+    }
+    m.releases = take kept
+    if m.now != before {
+        if record.time_ms == m.now {
+            list.push(mut m.witnesses, CodeWitness(version: m.acknowledged, at: m.now))
+        } else {
+            let recorded = if before == B6_T0 {
+                0
+            } else {
+                before
+            }
+            assert(record.time_ms == recorded)
+            m.now = before
+        }
+    }
+    m.acknowledged = got
+    let rows = bucket_law_rows_table(mut db)?
+    let rd = reader(db)?
+    assert(get(rd, snapshot(db), rows, 7)? == code_row(m.values[got]))
+    drop(take rd)
+    Ok(take db)
+}
+
+fn code_interrupted(problem: Error) {
+    match problem {
+        Remote(_) | Poisoned(_) | Lost | Undecided => (),
+        _ => fail("interrupted writer: \(refusal_text(problem))"),
+    }
+}
+
+fn code_damage(
+    mut source: PlaceSource,
+    m: CodeModel,
+    codes: List[B6CodeFixture],
+    code: u64,
+    member: u64,
+    erase: bool,
+) -> Result[(), DeployError] waits {
+    let fx = view codes[code]
+    let (kind, hash, body) = match member {
+        0 => ("group", fx.group_hash, clone(fx.group_bytes)),
+        1 => ("body", fx.body_hash, clone(fx.body_bytes)),
+        2 => ("annex", fx.annex_hash, clone(fx.annex_bytes)),
+        3 => ("value", fx.value_hash, clone(fx.value_bytes)),
+        _ => ("recipe", fx.recipe_hash, clone(fx.recipe_bytes)),
+    }
+    let key = "objects/\(kind)/\(std.digest.to_hex(hash))"
+    if erase {
+        let due = s3.deadline_after_ms(source.code, DF_OP_MS)
+        transfer.deploy_result(b6_s3_ok(s3.erase(mut source.code, key, due)))?
+    } else {
+        let mut damaged = clone(body)
+        damaged[m.written % list.len(body)] ^= 1u8
+        transfer.deploy_result(b6_put_code_object(mut source.code, kind, hash, damaged))?
+    }
+    for release in m.releases {
+        let at = order.max(release.version, code_floor(m))
+        if code_release_at(m, at).version != release.version {
+            continue
+        }
+        let needed = member < 3 || release.code == code
+        match plan_place_restore(mut source, Version(0, at)) {
+            Error(Store(Corrupt(Fault(file: file, offset: 0, why: Absent)))) if needed && erase => {
+                assert(file == key)
+            },
+            Error(
+                Store(Corrupt(Fault(file: file, offset: 0, why: Checksum))),
+            ) if needed && !erase => assert(file == key),
+            Ok(answer) if !needed => code_check_answer(m, codes, at, answer),
+            Ok(_) => fail("version \(at) restored without its \(kind)"),
+            Error(Store(problem)) => {
+                fail("version \(at), damaged \(kind): \(refusal_text(problem))")
+            },
+            Error(_) => fail("damaged \(kind) refused outside the Store"),
+        }
+    }
+    transfer.deploy_result(b6_put_code_object(mut source.code, kind, hash, body))
+}
+
+fn code_walk(
+    sim: s3.bucket.Bucket,
+    tasks: Tasks,
+    seed: u64,
+    take script: std.sim.world.Plan,
+) -> Result[u64, DeployError] waits {
+    let mut plan = take script
+    let r = provide.random(seed)
+    let fleet = b6_rfc8032_test2()
+    let mut codes: List[B6CodeFixture] = list.new()
+    for name in ["value-a", "value-b", "value-c"] {
+        list.push(mut codes, b6_code_with_value(19, "hirsel.code-body.v13", 0, b6_bytes(name)))
+    }
+    let mut source = transfer.deploy_result(code_source(sim.endpoint, sim.time, tasks, 100))?
+    for i in 0 .. list.len(codes) {
+        let fx = view codes[i]
+        if i == 0 {
+            transfer.deploy_result(b6_upload_code_fixture(mut source.code, fx))?
+        } else {
+            transfer
+                .deploy_result(b6_put_code_object(
+                mut source.code,
+                "value",
+                fx.value_hash,
+                fx.value_bytes,
+            ))?
+            transfer
+                .deploy_result(b6_put_code_object(
+                mut source.code,
+                "recipe",
+                fx.recipe_hash,
+                fx.recipe_bytes,
+            ))?
+        }
+    }
+    let mut m = CodeModel(
+        releases: list.new(),
+        values: list.new(),
+        witnesses: list.new(),
+        acknowledged: 1,
+        now: B6_T0,
+        written: 0,
+    )
+    list.fill(mut m.values, 2, 0)
+    let mut policies: List[horizon.SignedHorizonPolicy] = list.new()
+    list.push(mut policies, b6_sign_policy(fleet, r, B6_SCOPE, 1, 2, B6_T0))
+    let founder = transfer
+        .deploy_result(stream_host_client(
+        sim.endpoint,
+        sim.time,
+        tasks,
+        "spare.test",
+        102,
+        "pA/",
+        "us-east-1",
+    ))?
+    let mut db = transfer
+        .deploy_result(b6_open_client(
+        take founder,
+        sim.time,
+        tasks,
+        r,
+        true,
+        1,
+        Some(b6_checkpoint_sign(b6_rfc8032_test1())),
+        Some(HorizonOpen(policies: take policies, code: None)),
+        None,
+        None,
+    ))?
+    let mut rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+    transfer.deploy_result(code_change(mut db, r, rows, mut m, codes, PublishCode(0)))?
+    let mut host_name = "s3.test"
+    let mut seat = 110u64
+    db = transfer
+        .deploy_result(code_reopen(
+        sim,
+        tasks,
+        r,
+        take db,
+        mut source,
+        mut m,
+        codes,
+        m.now,
+        seat,
+        mut host_name,
+    ))?
+    rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+    let mut replay = Place(transfer.deploy_result(code_source(sim.endpoint, sim.time, tasks, 104))?)
+    let mut held: Option[(u64, PlaceMount)] = None
+    let mut manifests: List[(u64, pages.HistoryRef)] = list.new()
+    let mut erased = 0u64
+    for _ in 0u64 .. CODE_STEPS {
+        seat += 2
+        let before = m.now
+        let floor = code_floor(m)
+        let mut answer: Result[(), Error] = Ok(())
+        let mut reopen = false
+        let op = std.sim.world.pick(mut plan, 10)
+        let change = match std.sim.world.pick(mut plan, 3) {
+            0 => PublishCode(std.sim.world.pick(mut plan, 3)),
+            1 => AdvanceDays(1 + std.sim.world.pick(mut plan, 2)),
+            _ => WriteRow,
+        }
+        match op {
+            0 | 1 | 2 | 3 => {
+                answer = code_change(mut db, r, rows, mut m, codes, change)
+            },
+            4 | 5 => {
+                let acknowledged = m.acknowledged
+                let version = if std.sim.world.pick(mut plan, 2) == 0 {
+                    None
+                } else {
+                    Some(floor + std.sim.world.pick(mut plan, acknowledged + 1 - floor))
+                }
+                let reading = task.spawn(
+                    tasks,
+                    bytes 134217728,
+                    CodeReadJob(endpoint: sim.endpoint, clock: sim.time, tasks, seat: 106, version),
+                    code_read_job,
+                )
+                answer = code_change(mut db, r, rows, mut m, codes, change)
+                if let Error(problem) = view answer {
+                    code_interrupted(clone(problem))
+                    db = transfer
+                        .deploy_result(code_reopen(
+                        sim,
+                        tasks,
+                        r,
+                        take db,
+                        mut source,
+                        mut m,
+                        codes,
+                        before,
+                        seat,
+                        mut host_name,
+                    ))?
+                    rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+                    answer = Ok(())
+                }
+                match result.unwrap(task.join(take reading)) {
+                    Ok(RestorePresent(point)) => {
+                        assert(
+                            match version {
+                                Some(v) => point.version == v,
+                                None => point.version >= acknowledged,
+                            },
+                        )
+                        code_check_present(m, codes, point)
+                    },
+                    Ok(
+                        BelowFloor(_),
+                    ) if option.unwrap_or(version, acknowledged) < code_floor(m) => (),
+                    Error(Store(Undecided)) => (),
+                    Error(Store(problem)) => fail("racing reader: \(refusal_text(problem))"),
+                    _ => fail("racing reader refused a retained version"),
+                }
+            },
+            6 => {
+                // Not acknowledged: the crash below may keep or lose it.
+                m.written += 1
+                list.push(mut m.values, m.written)
+                answer = l96_put_bytes(mut db, rows, 7, code_value(m.written))
+                reopen = true
+            },
+            7 => {
+                match run(
+                    mut db,
+                    None,
+                    copy_env(rows),
+                    fn(mut tx, table) -> Result[(), Error] {
+                        put(mut tx, table, 7, b"uncommitted")?
+                        Error(Foreign)
+                    },
+                ) {
+                    Ok(Aborted(Undone(value: Foreign, ticket: None))) => (),
+                    Ok(_) => fail("refused transaction published a ticket"),
+                    Error(problem) => {
+                        answer = Error(problem)
+                    },
+                }
+            },
+            8 => {
+                let code = std.sim.world.pick(mut plan, 3)
+                let member = std.sim.world.pick(mut plan, 5)
+                let erase = std.sim.world.pick(mut plan, 2) == 0
+                if erase {
+                    erased += 1
+                }
+                code_damage(mut source, m, codes, code, member, erase)?
+            },
+            _ => {
+                let v = floor + std.sim.world.pick(mut plan, m.acknowledged + 1 - floor)
+                match open_place_mount(mut replay, Version(0, v))? {
+                    Mounted(take mount) => {
+                        code_check_present(m, codes, place_mount_point(mount))
+                        assert(
+                            transfer.deploy_result(code_read_row(mount))? == code_row(m.values[v]),
+                        )
+                        held = Some((v, take mount))
+                    },
+                    MountRefused(_) => fail("version \(v) did not mount above floor \(floor)"),
+                }
+            },
+        }
+        if let Error(problem) = view answer {
+            code_interrupted(clone(problem))
+            reopen = true
+        }
+        if reopen {
+            db = transfer
+                .deploy_result(code_reopen(
+                sim,
+                tasks,
+                r,
+                take db,
+                mut source,
+                mut m,
+                codes,
+                before,
+                seat,
+                mut host_name,
+            ))?
+            rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+        }
+        if let Some((v, mount)) = view held {
+            match code_read_row(mount) {
+                Ok(row) => assert(row == code_row(m.values[v])),
+                Error(_) if v < code_floor(m) => (),
+                Error(problem) => fail("held version \(v): \(refusal_text(problem))"),
+            }
+        }
+        let v = CODE_FIRST_VERSION + std.sim.world.pick(mut plan, code_latest(m))
+        code_check_answer(m, codes, v, plan_place_restore(mut source, Version(0, v))?)
+        let (_, mark, _, _) = transfer.deploy_result(b6_read_head_and_record(mut source.place))?
+        list.push(mut manifests, (m.acknowledged, mark.manifest))
+    }
+    drop(take held)
+    host_name = "spare.test"
+    db = transfer
+        .deploy_result(code_reopen(
+        sim,
+        tasks,
+        r,
+        take db,
+        mut source,
+        mut m,
+        codes,
+        m.now,
+        seat + 2,
+        mut host_name,
+    ))?
+    rows = transfer.deploy_result(bucket_law_rows_table(mut db))?
+    for change in [AdvanceDays(2), AdvanceDays(2), WriteRow, WriteRow] {
+        transfer.deploy_result(code_change(mut db, r, rows, mut m, codes, change))?
+        transfer.deploy_result(reclaim_barrier(db))?
+    }
+    let floor = code_floor(m)
+    for (v, item) in manifests {
+        if v < floor && horizon_reclaim_present(mut source.place, "m-", item) {
+            fail("version \(v) kept its base below floor \(floor)")
+        }
+    }
+    let id = identity(db)
+    let observed = settle_for_fork(mut db, id)?
+    for v in CODE_FIRST_VERSION .. code_latest(m) + 2 {
+        let target = Version(0, v)
+        code_check_answer(m, codes, v, plan_place_restore(mut source, target)?)
+        code_check_answer(m, codes, v, plan_settled_fork(mut source, observed, target, 268435456)?)
+    }
+    transfer.deploy_result(close(take db))?
+    Ok(erased)
+}
+
+fn code_retention_case(
+    take case: std.prop.Case[std.sim.world.Script, Clock],
+) -> Result[(), String] waits {
+    let std.prop.Case(value: take script, world_seed, tasks, context: c, ..) = take case
+    let mut plan = std.sim.world.plan_from(script, 0)
+    let mut spec = s3.bucket.spec(world_seed)
+    let after = std.sim.world.pick(mut plan, 400)
+    spec.cut = Some(bucket_law_wire_cut(after, std.sim.world.pick(mut plan, 2) == 1))
+    list.fill(mut spec.faults, 9, Clean)
+    list.push(mut spec.faults, ResetBeforeBody)
+    list.push(mut spec.faults, ResetAfterBody)
+    list.push(mut spec.faults, InternalError)
+    spec.plan = std.sim.world.plan_from(script, 1)
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let walked = code_walk(sim, tasks, world_seed, take plan)
+    let report = bucket_law_finish(take sim)
+    match walked {
+        Ok(erased) => {
+            let mut deleted = 0u64
+            for request in report.requests {
+                if request.method == "DELETE" && string.starts_with(request.key, "code/") {
+                    deleted += 1
+                }
+            }
+            if deleted == erased {
+                Ok(())
+            } else {
+                Error("the Store deleted a code object")
+            }
+        },
+        Error(Store(problem)) => Error(refusal_text(problem)),
+        Error(_) => Error("retained code walk refused"),
+    }
+}
+
+@test
+fn retained_code_across_releases(c: Clock, tasks: Tasks, seed_grant: Env) -> Result[(), ()] waits {
+    let seed = bucket_law_seed(seed_grant, 23)
+    let cfg = store_script_config(seed_grant, seed, 2, 96, 64, 805306368, 1u64 << 48)
+    std.prop.check_tasks(tasks, c, cfg, std.sim.world.script_gen(2, 96), code_retention_case)
+}
