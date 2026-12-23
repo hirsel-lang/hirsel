@@ -304,12 +304,19 @@
 
 // Wire PC is relative to the native text entry, tagged in bit 63.
 // The allocation class describes aligned payload traffic, not RSS.
-.macro observe retire
+// x11 survives, because free_list keeps its header there across a release.
+.macro observe retire, kept=0
     mov x15, #STATE
     ldr x15, [x15, #2304]
     cbz x15, .Lskip\@
     sub sp, sp, #64
+    // The body of a member under keep returns into the member, so its caller is in the frame.
+    .if \kept
+    ldr x14, [x29, #8]
+    sub x14, x14, x15
+    .else
     sub x14, x30, x15
+    .endif
     orr x14, x14, #0x8000000000000000
 .if \retire
     mov x6, #0
@@ -328,9 +335,9 @@
     svc #0
     cbnz w0, .Lbad\@
     ldp x9, x10, [sp]
-    mov x11, #0xca00
-    movk x11, #0x3b9a, lsl #16
-    madd x9, x9, x11, x10
+    mov x14, #0xca00
+    movk x14, #0x3b9a, lsl #16
+    madd x9, x9, x14, x10
     str x9, [sp, #8]
 .Lwrite\@:
     mov x0, #198
@@ -357,7 +364,7 @@
 // Rounded payloads through 2048 use 16-byte classes, larger ones powers of two.
 // A reused block keeps its old bytes under zero=0, for a caller that writes every byte a
 // reader can reach.
-.macro allocate denied, charge=x6, zero=1
+.macro allocate denied, charge=x6, zero=1, kept=0
     adds x6, x0, #15
     b.cs \denied
     and x6, x6, #-16
@@ -510,7 +517,7 @@
     orr x12, x12, x13
     stp x12, x7, [x0], #16
     str x10, [x9, #24]
-    observe 0
+    observe 0, \kept
 .endm
 
 // Refund to the nearest still-open payer at or before the block's epoch.
@@ -676,7 +683,7 @@
     adds x5, x5, #7
     b.cs 9f
     and x5, x5, #-8
-    allocate 9f, x5, zero=0
+    allocate 9f, x5, zero=0, kept=1
     mov x23, x0
     ldr x0, [x19]
     // Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
@@ -1821,7 +1828,7 @@
     and x21, x21, #-64
     adds x0, x21, #32
     b.cs 9f
-    allocate 9f
+    allocate 9f, kept=1
     str x0, [sp, #64]
     mov x1, #0
     cbz x20, 2f
@@ -1849,7 +1856,7 @@
     .inst 0x94000000
     ldr x30, [sp, #72]
     mov x0, #32
-    allocate 8f, zero=0
+    allocate 8f, zero=0, kept=1
     mov x19, x0
     mov x4, #0
 4:  ldr x5, [sp, x4, lsl #3]
