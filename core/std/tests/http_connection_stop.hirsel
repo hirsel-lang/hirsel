@@ -1,4 +1,21 @@
-fn stop_server(take listener: Listener, c: Clock, tasks: Tasks, take stop: Receiver[u64]) waits {
+fn stop_config() -> std.http.Config {
+    let mut cfg = test_config()
+    cfg.out_cap = 256
+    cfg.streams_max = 1
+    cfg.upgrades_max = 1
+    cfg.state_max = 64
+    cfg.heartbeat_ms = 80
+    cfg.lease = result.unwrap(std.stream.lease(200))
+    cfg
+}
+
+fn stop_server(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: std.http.Config,
+    take stop: Receiver[u64],
+) waits {
     let mut listeners: List[Listener] = list.with_capacity(1)
     list.push(mut listeners, take listener)
     let mut routes: std.router.Builder[EchoState] = std.router.builder()
@@ -30,13 +47,6 @@ fn stop_server(take listener: Listener, c: Clock, tasks: Tasks, take stop: Recei
         ),
     ))
     let routing = result.unwrap(std.router.build(take routes))
-    let mut cfg = test_config()
-    cfg.out_cap = 256
-    cfg.streams_max = 1
-    cfg.upgrades_max = 1
-    cfg.state_max = 64
-    cfg.heartbeat_ms = 80
-    cfg.lease = result.unwrap(std.stream.lease(200))
     result
         .unwrap(std.http.serve_with_stop(
         Listeners(take listeners, None),
@@ -51,6 +61,15 @@ fn stop_server(take listener: Listener, c: Clock, tasks: Tasks, take stop: Recei
 }
 
 fn stop_fixture(n: Net, c: Clock, tasks: Tasks) -> (Task[()], Addr, Sender[u64]) waits {
+    stop_fixture_with(n, c, tasks, stop_config())
+}
+
+fn stop_fixture_with(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: std.http.Config,
+) -> (Task[()], Addr, Sender[u64]) waits {
     let (listener, addr) = result.unwrap(host.listen(n, net.localhost(0), 8))
     let (stop, receive_stop): (Sender[u64], Receiver[u64]) = channel.new(1)
     let server = task.spawn(
@@ -59,6 +78,7 @@ fn stop_fixture(n: Net, c: Clock, tasks: Tasks) -> (Task[()], Addr, Sender[u64])
         take listener,
         c,
         tasks,
+        take cfg,
         take receive_stop,
         stop_server,
     )
@@ -177,10 +197,16 @@ fn http_stop_deadline_law(tasks: Tasks) waits {
 
 // HTTP-1 and §2. A committed stream whose producer and timer are both
 // parked receives Stop immediately and sends its terminal unit before D.
-@test
-fn http_stop_stream(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
-    let (server, addr, stop) = stop_fixture(n, c, tasks)
-    let end = after_ms(host.mono_ns(c), 90)
+fn stop_stream(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    take cfg: std.http.Config,
+    limit_ms: u64,
+    stop_ms: u64,
+) -> bool waits {
+    let (server, addr, stop) = stop_fixture_with(n, c, tasks, take cfg)
+    let end = after_ms(host.mono_ns(c), limit_ms)
     let until = At(c, end)
     let (r, w) = net.split(result.unwrap(host.connect(n, addr, until)))
     let mut input = take r
@@ -188,19 +214,19 @@ fn http_stop_stream(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     let mut reply: Bytes = list.with_capacity(512)
     if !client_send(mut output, string.as_bytes("GET /live HTTP/1.1\r\nHost: a\r\n\r\n"), until)
         || client_head(mut input, mut reply, c, end) != 200 {
-        return Error(())
+        return false
     }
-    let d = after_ms(host.mono_ns(c), 40)
+    let d = after_ms(host.mono_ns(c), stop_ms)
     if let Error(_) = channel.send(stop, d) {
-        return Error(())
+        return false
     }
     if !client_end(mut input, mut reply, until) {
-        return Error(())
+        return false
     }
     let mut h = std.http1.head()
     if std.http1.response(reply, mut h) != Complete
         || list.slice(reply, h.end, list.len(reply)) != string.as_bytes("0\r\n\r\n") {
-        return Error(())
+        return false
     }
     assert(
         if let Ok(()) = task.join(take server) {
@@ -209,7 +235,31 @@ fn http_stop_stream(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
             false
         },
     )
-    Ok(())
+    true
+}
+
+fn stop_stream_virtual(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    stop_stream(n, c, tasks, stop_config(), 90, 40)
+}
+
+@test
+fn http_stop_stream(tasks: Tasks) waits {
+    network.simulated_whole(tasks, stop_stream_virtual)
+}
+
+// Stop also cancels a read parked on a real socket and an alarm parked on a real timer. Every
+// other timer is past the deadline, so none of them can stand in for a lost wake.
+@test
+fn http_stop_stream_sockets(n: Net, c: Clock, tasks: Tasks) waits {
+    let mut cfg = stop_config()
+    cfg.first_head_ms = 60000
+    cfg.head_ms = 60000
+    cfg.idle_ms = 60000
+    cfg.handler_ms = 60000
+    cfg.write_ms = 60000
+    cfg.heartbeat_ms = 60000
+    cfg.lease = std.stream.DEFAULT_LEASE
+    assert(stop_stream(n, c, tasks, take cfg, 40000, 20000))
 }
 
 fn controlled_upgrade(take handover: std.upgrade.Taken) waits {
@@ -1078,12 +1128,7 @@ fn echo_supervisor_bytes(cfg: std.http.Config) -> u64 {
 // HTTP-1/HTTP-15/MEM-24. Budgets come from the HTTP-15 reservation, not a pinned count.
 // The reservation for one connection admits one active bodyless socket and sends 503 for
 // the next. The reservation for two admits both, including their completion slots.
-@test
-fn http_bodyless_connection_admission_budget(
-    n: Net,
-    c: Clock,
-    tasks: Tasks,
-) -> Result[(), ()] waits {
+fn bodyless_connection_admission_budget(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let mut single = test_config()
     single.http_max = 1
     let tight = echo_supervisor_bytes(single)
@@ -1095,38 +1140,42 @@ fn http_bodyless_connection_admission_budget(
     let mut in1 = take r1
     let mut out1 = take w1
     if empty_get(mut out1, mut in1, req, c, until) != 200 {
-        return Error(())
+        return false
     }
     let (r2, w2) = net.split(result.unwrap(host.connect(n, tight_addr, Never)))
     let mut in2 = take r2
     let mut received: Bytes = list.with_capacity(512)
     if !client_end(mut in2, mut received, At(c, until)) {
-        return Error(())
+        return false
     }
     let mut h = std.http1.head()
     if std.http1.response(received, mut h) != Complete || h.status != 503 {
-        return Error(())
+        return false
     }
     let (room_server, room_addr) = listen_with_budget(n, c, tasks, test_config(), room, None)
     let (r3, w3) = net.split(result.unwrap(host.connect(n, room_addr, Never)))
     let mut in3 = take r3
     let mut out3 = take w3
     if empty_get(mut out3, mut in3, req, c, until) != 200 {
-        return Error(())
+        return false
     }
     let (r4, w4) = net.split(result.unwrap(host.connect(n, room_addr, Never)))
     let mut in4 = take r4
     let mut out4 = take w4
     assert(empty_get(mut out4, mut in4, req, c, until) == 200)
-    Ok(())
+    true
+}
+
+@test
+fn http_bodyless_connection_admission_budget(tasks: Tasks) waits {
+    network.simulated_whole(tasks, bodyless_connection_admission_budget)
 }
 
 // HTTP-1/HTTP-12/HTTP-15. A connection task the supervisor cannot fund gets the static
 // refusal and one diagnostic with the refused reservation and the bytes left; the admitted
 // connection keeps serving. Funding exactly the reported shortfall admits both, and one
 // byte less refuses the second again.
-@test
-fn http_connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+fn connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> bool waits {
     let mut single = test_config()
     single.http_max = 1
     let tight = echo_supervisor_bytes(single)
@@ -1142,13 +1191,13 @@ fn http_connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> Result[()
     let mut in1 = take r1
     let mut out1 = take w1
     if empty_get(mut out1, mut in1, req, c, until) != 200 {
-        return Error(())
+        return false
     }
     let (r2, w2) = net.split(result.unwrap(host.connect(n, tight_addr, Never)))
     let mut in2 = take r2
     let mut received: Bytes = list.with_capacity(512)
     if !client_end(mut in2, mut received, At(c, until)) {
-        return Error(())
+        return false
     }
     assert(
         received
@@ -1176,13 +1225,13 @@ fn http_connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> Result[()
     let mut in5 = take r5
     let mut out5 = take w5
     if empty_get(mut out5, mut in5, req, c, later) != 200 {
-        return Error(())
+        return false
     }
     let (r6, w6) = net.split(result.unwrap(host.connect(n, short_addr, Never)))
     let mut in6 = take r6
     let mut refused: Bytes = list.with_capacity(512)
     if !client_end(mut in6, mut refused, At(c, later)) || refused != received {
-        return Error(())
+        return false
     }
     let _ = task.cancel_join(take short_server)
     let _ = take in5
@@ -1197,13 +1246,18 @@ fn http_connection_admission_report(n: Net, c: Clock, tasks: Tasks) -> Result[()
     let mut in3 = take r3
     let mut out3 = take w3
     if empty_get(mut out3, mut in3, req, c, later) != 200 {
-        return Error(())
+        return false
     }
     let (r4, w4) = net.split(result.unwrap(host.connect(n, funded_addr, Never)))
     let mut in4 = take r4
     let mut out4 = take w4
     assert(empty_get(mut out4, mut in4, req, c, later) == 200)
-    Ok(())
+    true
+}
+
+@test
+fn http_connection_admission_report(tasks: Tasks) waits {
+    network.simulated_whole(tasks, connection_admission_report)
 }
 
 fn next_write(mut port: Served[StreamOp]) -> Bytes waits {
