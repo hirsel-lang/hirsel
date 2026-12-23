@@ -96,8 +96,11 @@ its row.
   `check_tasks_corpus`, and `check_coverage`;
 - `std.prop.sometimes`;
 - `std.model.explore`, `check`, `conforms` and `conforms_check`
-  ([model](../core/std/api/model.md));
-- [`std.sim.world.campaign`](../core/std/api/sim/world.md).
+  ([model](../core/std/api/model.md)).
+
+A [script campaign](../core/std/api/sim/world.md#script-campaigns) is not observed: a test that
+calls `std.sim.world.campaign` passes or fails under `--laws` as it does without the flag, gets no
+strength row for the call, and must itself fail on a `Falsified` outcome.
 
 Resampled-causality analysis helpers (`std.prop.causality_tasks`,
 `std.prop.shrink_causal_tasks`) are not law-observed engine entry points.
@@ -110,8 +113,7 @@ return or, for a failing check, immediately before the engine raises its own fai
 
 - the outcome the function computed, with its counts;
 - the configuration fields the outcome depends on: `Config.cases`, `max_choices`,
-  `max_rejects` and `gen_steps` for properties, `Bounds.depth` and `states` for models,
-  and `CampaignConfig.cases`, `max_features` and `max_draws` for campaigns;
+  `max_rejects` and `gen_steps` for properties, and `Bounds.depth` and `states` for models;
 - the `FailureClass` of a `Found` (`Returned`, a cause kind, `OutOfTime` or `Capacity`);
 - for `sometimes`, the label and whether `cond` was true;
 - for a tripwire, that it was evaluated and whether it held ("Tripwire reach").
@@ -256,11 +258,6 @@ Classes, weakest first, for each family:
 | exhaustive (`all`) | `falsified` < `unbounded (at)` < `vacuous` (`Held(0, d)`) < `truncated (run, discarded; bound)` < `held (run, discarded)` |
 | model (`explore`, `check`) | `failed (kind, depth)` < `to depth (k; limit)` < `closed (states, edges, depth)` |
 | conformance (`conforms`, `conforms_check`) | `diverged (entry)` < `incomplete (entry; limit)` < `conforms (entries)` |
-| script campaign (`sim.world.campaign`) | `falsified` < `vacuous` < `saturated` < `sampled` |
-
-A campaign row carries `[cases, features, dropped_draws]` in `numbers`.
-A falsified case takes precedence over saturation. A saturated row names each limit that
-dropped draws or excluded a new feature.
 
 **Vacuous runs.**
 

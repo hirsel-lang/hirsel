@@ -47,7 +47,6 @@ A property test that rejects every input or a model check whose `Bounds` truncat
 | `conforms` | Recorded implementation trace matched the `std.model` reducer |
 | `truncated` | Search stopped early due to budget or case cap |
 | `vacuous` | A property search checked no cases |
-| `saturated` | Script campaign hit a draw or feature limit before finishing |
 | `gave up` | Property search rejected too many generated inputs |
 | `unbounded` | Exhaustive search hit an unbounded generator path |
 | `falsified` / `failed` / `diverged` / `incomplete` | Property counterexample, model violation, trace divergence, or incomplete conformance |
