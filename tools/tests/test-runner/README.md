@@ -29,7 +29,7 @@ Nightly runs these:
 | `race` | Sixteen uniform seeds find both orders of a race, and the printed command repeats the failure and its record. |
 | `shell` | A simulated selection publishes a record when no test takes `Tasks`. |
 | `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
-| `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. |
+| `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. One too long for a token keeps its failure and the other runs. |
 | `starvation` | `--sim-fail-on-starvation` keeps the verdict of a run that ran everything, also when it drops or cancels its children. |
 | `laws` | `--laws` reports the bounds of a property that changes its configuration. |
 | `coverage_seeds` | `--coverage` folds a seeded sweep and counts passed and failed runs at each site. |
