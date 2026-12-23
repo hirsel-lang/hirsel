@@ -694,34 +694,226 @@ fn decode_body_key(data: Bytes) -> Option[ir.Body] {
     Some(take body)
 }
 
-// Where a check keeps its proofs. A build's proofs are made for another entry.
-fn check_identity(
-    pin: Bytes,
-    store: self_host.BuildCache,
-    member: String,
-    input: check.MemberInput,
-    part: CheckPart,
-) -> Option[Bytes] waits {
+// Where a member's checks keep their proofs: the one without its tests and the one with them
+// share a revision. A build's proofs stay with the build.
+fn check_identity(pin: Bytes, store: self_host.BuildCache, member: String) -> Option[Bytes] waits {
     let (dev, ino) = owned_workspace(store)?
-    let mut key = clone(b"hirsel.check.revision.v1")
+    let mut key = clone(b"hirsel.check.revision.v2")
     list.append(mut key, pin)
     list.append(mut key, standard_pin())
     list.put_word_le(mut key, dev)
     list.put_word_le(mut key, ino)
-    list.push(
-        mut key,
-        match part {
-            StandaloneCheck => 0u8,
-            ParentCheck => 1u8,
-            TestCheck => 2u8,
-        },
-    )
-    let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
-    let named = (clone(member), clone(input.module), clone(input.function))
-    if result.is_err(std.codec.encode(codec, mut key, named)) {
-        return None
-    }
+    list.append(mut key, string.as_bytes(member))
     Some(standalone.sha256_bytes(key))
+}
+
+// The standard library's sources when one of `refusals` needs them to correct a name.
+fn standard_names(
+    m: source.syntax.Module,
+    refusals: List[check.Refusal],
+) -> Option[source.syntax.Module] {
+    for r in refusals {
+        if check.unresolved_path(m, r) {
+            return check.standard_library(prepared_run.embedded_standard())
+        }
+    }
+    None
+}
+
+fn refusal_diag(
+    m: source.syntax.Module,
+    capture: Bytes,
+    r: check.Refusal,
+) -> diagnostic.Diagnostic {
+    named_refusal(m, capture, r, standard_names(m, [clone(r)]))
+}
+
+fn store_source(cache: WatchCheckCache, source: self_host.Content) -> Result[(), String] waits {
+    if let PublicationStore(store, _) = view cache {
+        let _ = self_host.store_content(store, "source", source) ?=> |why| "hirsel: --store: \(why)"
+    }
+    Ok(())
+}
+
+fn save_parses(
+    storage: Option[self_host.BuildCache],
+    pin: Bytes,
+    take parses: Option[check.UnitParseCache],
+) waits {
+    if let Some(store) = view storage {
+        if let Some(cache) = take parses {
+            prepared_run.save_parse_cache(store, pin, cache)
+        }
+    }
+}
+
+// What a member's checks proved: `alone` the one without its tests, `tests` the one with them. The
+// rows of both are places in `bytes`. A check starts from its own rows, because only the same
+// program finds every name as it was.
+type SharedProofs {
+    loaded: bool,
+    unsaved: bool,
+    lent_alone: bool,
+    // How many bodies the check without the tests had to check.
+    rechecked: u64,
+    bytes: Bytes,
+    alone: check.Checkpoint,
+    tests: check.Checkpoint,
+    // The rows of `alone`, to save.
+    packed: Bytes,
+    // The rows that the check with the tests starts from, until it has read them.
+    next: Bytes
+}
+
+fn no_shared_proofs() -> SharedProofs {
+    SharedProofs(
+        loaded: false,
+        unsaved: false,
+        lent_alone: false,
+        rechecked: 0,
+        bytes: [],
+        alone: check.no_checkpoint(),
+        tests: check.no_checkpoint(),
+        packed: [],
+        next: [],
+    )
+}
+
+// The rows of a checkpoint whose proofs are among those of another.
+fn pack_rows(mut rows: check.Checkpoint) -> Bytes {
+    let codec: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    let mut data: Bytes = []
+    if list.is_empty(rows.proofs) {
+        return take data
+    }
+    let blob = replace(mut rows.blob, [])
+    let encoded = std.codec.encode(codec, mut data, rows)
+    rows.blob = take blob
+    if result.is_err(encoded) {
+        return []
+    }
+    take data
+}
+
+fn unpack_rows(data: Bytes) -> check.Checkpoint {
+    let codec: std.codec.Codec[check.Checkpoint] = std.codec.of()
+    if list.is_empty(data) {
+        return check.no_checkpoint()
+    }
+    match std.codec.decode(codec, data) {
+        Ok(take rows) => take rows,
+        Error(_) => check.no_checkpoint(),
+    }
+}
+
+// The proofs the check of `part` starts from. For the tests, those of the check without them serve
+// better only when that check made more anew than there are proofs of tests.
+fn lend_proofs(mut shared: SharedProofs, part: CheckPart) -> check.Checkpoint {
+    if !list.is_empty(shared.next) {
+        let mut ready = unpack_rows(replace(mut shared.next, []))
+        ready.blob = replace(mut shared.bytes, [])
+        return take ready
+    }
+    let alone = list.len(shared.alone.proofs)
+    shared.lent_alone = alone > 0
+        && match part {
+            ParentCheck => true,
+            TestCheck => list.len(shared.tests.proofs) < alone + shared.rechecked,
+            StandaloneCheck => false,
+        }
+    let mut other = replace(mut shared.tests, check.no_checkpoint())
+    let mut prior = replace(mut shared.alone, check.no_checkpoint())
+    if !shared.lent_alone {
+        prior = replace(mut other, take prior)
+    }
+    prior.blob = replace(mut shared.bytes, [])
+    if part == ParentCheck {
+        shared.tests = take other
+        return take prior
+    }
+    if shared.lent_alone {
+        other = check.no_checkpoint()
+    }
+    check.trim_proofs(mut prior, mut other)
+    shared.packed = if shared.lent_alone {
+        pack_rows(mut prior)
+    } else {
+        pack_rows(mut other)
+    }
+    take prior
+}
+
+// Takes back what `lend_proofs` gave, and the proofs that the check made unless it refused.
+fn settle_proofs(
+    mut shared: SharedProofs,
+    part: CheckPart,
+    mut prior: check.Checkpoint,
+    mut made: check.Checkpoint,
+    rechecked: u64,
+) {
+    if list.is_empty(made.proofs) {
+        shared.bytes = replace(mut prior.blob, [])
+        if shared.lent_alone {
+            shared.alone = replace(mut prior, check.no_checkpoint())
+        } else {
+            shared.tests = replace(mut prior, check.no_checkpoint())
+        }
+        return
+    }
+    shared.unsaved = true
+    // Proofs that got bytes of their own leave every other row without its place.
+    let apart = !list.is_empty(prior.blob)
+    shared.bytes = replace(mut made.blob, [])
+    if apart {
+        shared.tests = check.no_checkpoint()
+        shared.packed = []
+    } else if part == ParentCheck && !shared.lent_alone {
+        shared.tests = replace(mut prior, check.no_checkpoint())
+    }
+    prior = check.no_checkpoint()
+    if part == ParentCheck {
+        shared.alone = replace(mut made, check.no_checkpoint())
+        shared.rechecked = rechecked
+        // Reading the tests needs room, and rows take several times that of their encoding.
+        let mut next = lend_proofs(mut shared, TestCheck)
+        shared.bytes = replace(mut next.blob, [])
+        shared.next = pack_rows(mut next)
+    } else {
+        shared.tests = replace(mut made, check.no_checkpoint())
+    }
+}
+
+fn keep_proofs(
+    cache: WatchCheckCache,
+    member: String,
+    root: String,
+    take shared: SharedProofs,
+) waits {
+    let mut shared = take shared
+    let mut proofs = if list.is_empty(shared.next) {
+        replace(mut shared.tests, check.no_checkpoint())
+    } else {
+        unpack_rows(replace(mut shared.next, []))
+    }
+    if list.is_empty(proofs.proofs) {
+        proofs = replace(mut shared.alone, check.no_checkpoint())
+    }
+    if !shared.unsaved || list.is_empty(proofs.bodies) {
+        return
+    }
+    proofs.blob = replace(mut shared.bytes, [])
+    let Some(store) = member_store(cache, None) else {
+        return
+    }
+    let Some(identity) = check_identity(cache_pin(cache), store, member) else {
+        return
+    }
+    let facts = prepared_run.CheckpointRevision(
+        take proofs,
+        native.no_lowering(),
+        replace(mut shared.packed, []),
+    )
+    let _ = prepared_run.save_revision(store, identity, root, None, ([], take facts), None)
 }
 
 fn revision_key(
@@ -1047,4 +1239,15 @@ fn quoted(value: String) -> String {
     let mut out = string.new()
     schema.quote(mut out, value)
     take out
+}
+
+fn input_refusal(root: String, why: String) -> PackageOutcome {
+    let empty = unit_counts([], root)
+    Refused(take empty, [plain_diag("refusal", clone(why))])
+}
+
+fn module_counts(m: source.syntax.Module, units: List[source.syntax.Unit], root: String) -> Counts {
+    let mut c = unit_counts(units, root)
+    c.checked_definitions = check.definition_count(m, c.files)
+    take c
 }

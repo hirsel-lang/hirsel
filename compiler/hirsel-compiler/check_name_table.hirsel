@@ -1,0 +1,538 @@
+// What every name stood for in a checked program. Comparing two of these finds the names
+// that changed, so a proof of a body does not list the names the body reads.
+pub type NameRow: codec + key {
+    // A row of `scopes`.
+    scope: u32,
+    kind: u8,
+    name: String,
+    digest: Digest
+}
+
+pub type NameTable: codec + key {
+    // The modules of the program, then its packages.
+    scopes: List[String],
+    // The package of each scope, and each package beside every one it binds.
+    homes: List[u32],
+    binds: List[(u32, u32)],
+    rows: List[NameRow]
+}
+
+// Rows of these kinds follow the kinds of `source.syntax.Symbol`.
+const MODULE_PART: u8 = 6
+
+const PACKAGE_NAME: u8 = 7
+
+// A variant of a scoped sum has this row beside its ordinary one.
+const SCOPED_VARIANT: u8 = 8
+
+const NAME_KINDS: u32 = 16
+
+fn declared_kind(kind: u8) -> bool {
+    kind < MODULE_PART
+}
+
+/// A name that stands for something else than it did.
+type NameChange {
+    kind: u8,
+    // The scope that has the name and a unit of it, or `NONE` when the program no longer has it.
+    scope: u32,
+    unit: u32,
+    // The scope of the package that declares it.
+    home: u32,
+    // The one package it changed for, when it only came into or went out of its reach.
+    reader: u32,
+    // The name was there before and is there now.
+    kept: bool,
+    label: Option[String]
+}
+
+type NameChanges {
+    by_name: Map[String, List[NameChange]],
+    // The scope of each unit.
+    units: List[u32],
+    packages: List[u32],
+    // Each package beside every one it binds now or bound before.
+    binds: Map[(u32, u32), bool]
+}
+
+fn no_names() -> NameTable {
+    NameTable(
+        scopes: ir.empty_list(),
+        homes: ir.empty_list(),
+        binds: ir.empty_list(),
+        rows: ir.empty_list(),
+    )
+}
+
+fn no_changes() -> NameChanges {
+    NameChanges(
+        by_name: map.new(),
+        units: ir.empty_list(),
+        packages: ir.empty_list(),
+        binds: map.new(),
+    )
+}
+
+fn scope_row(mut scopes: List[String], mut rows: Map[String, u32], take name: String) -> u32 {
+    if let Some(row) = name_index(rows, name) {
+        return row
+    }
+    let row: u32 = ir.narrow(list.len(scopes))
+    index_name(mut rows, ir.dup(name), row)
+    ir.push(mut scopes, take name)
+    row
+}
+
+fn unit_scope(m: source.syntax.Module, idx: RevIndex, u: u64) -> String {
+    ir.cat2(
+        if staged_core_unit(m, u) {
+            "s"
+        } else {
+            ""
+        },
+        idx.owners[u],
+    )
+}
+
+fn put_name_row(
+    mut table: NameTable,
+    m: source.syntax.Module,
+    scope: u32,
+    kind: u8,
+    t: u32,
+    digest: Digest,
+) {
+    ir.push(
+        mut table.rows,
+        NameRow(scope: scope, kind: kind, name: token_text(m, t), digest: digest),
+    )
+}
+
+// The digests of the declarations stay in `idx` for the workers of the round.
+fn name_table(m: source.syntax.Module, c: Ctx, mut idx: RevIndex) -> (NameTable, NameChanges) {
+    let mut table = no_names()
+    let mut found: Map[String, u32] = map.new()
+    let mut units: List[u32] = ir.empty_list()
+    let mut packages: List[u32] = ir.empty_list()
+    for u in 0u64 .. list.len(m.units) {
+        let known = list.len(table.scopes)
+        let scope = scope_row(mut table.scopes, mut found, unit_scope(m, idx, u))
+        ir.push(mut units, scope)
+        if int.widen(scope) < known {
+            continue
+        }
+        for part in m.units[u].module {
+            ir.push(
+                mut table.rows,
+                NameRow(scope: scope, kind: MODULE_PART, name: ir.dup(part), digest: [0; 8]),
+            )
+        }
+    }
+    for p in m.packages {
+        ir.push(mut packages, scope_row(mut table.scopes, mut found, ir.cat2("p", p.id)))
+    }
+    for i in 0u64 .. list.len(table.scopes) {
+        ir.push(mut table.homes, ir.narrow(i))
+    }
+    for u in 0u64 .. list.len(m.units) {
+        table.homes[int.widen(units[u])] = packages[int.widen(m.units[u].package)]
+    }
+    let core_root = root_unit(m, CORE_PACKAGE)
+    for i in 0u64 .. list.len(m.packages) {
+        let p = view m.packages[i]
+        let scope = packages[i]
+        let mut buf: Bytes = ir.empty_list()
+        put_str(mut buf, p.root)
+        ir.push(
+            mut table.rows,
+            NameRow(
+                scope: scope,
+                kind: PACKAGE_NAME,
+                name: ir.dup(p.root),
+                digest: digest_bytes(buf),
+            ),
+        )
+        if let Some(u) = core_root {
+            ir.push(
+                mut table.rows,
+                NameRow(
+                    scope: scope,
+                    kind: PACKAGE_NAME,
+                    name: "core",
+                    digest: digest_bytes(string.as_bytes(unit_scope(m, idx, int.widen(u)))),
+                ),
+            )
+        }
+        for a in p.aliases {
+            let target = view m.packages[int.widen(a.package)]
+            ir.push(mut table.binds, (scope, packages[int.widen(a.package)]))
+            ir.clear(mut buf)
+            put_str(mut buf, target.id)
+            put_str(mut buf, target.root)
+            if let Some(u) = root_unit(m, a.package) {
+                put_str(mut buf, unit_scope(m, idx, int.widen(u)))
+            }
+            ir.push(
+                mut table.rows,
+                NameRow(
+                    scope: scope,
+                    kind: PACKAGE_NAME,
+                    name: ir.dup(a.alias),
+                    digest: digest_bytes(buf),
+                ),
+            )
+        }
+    }
+    for i in 0u64 .. c.generic.functions {
+        let f = m.functions[i]
+        let d = ext_fn_sig_hash(m, c, mut idx, ir.narrow(i))
+        put_name_row(mut table, m, units[int.widen(f.unit)], source.syntax.FUNCTION_NAME, f.name, d)
+    }
+    for i in 0u64 .. list.len(m.constants) {
+        let k = m.constants[i]
+        let d = const_dep_hash(m, c, mut idx, ir.narrow(i))
+        put_name_row(mut table, m, units[int.widen(k.unit)], source.syntax.CONSTANT_NAME, k.name, d)
+    }
+    for i in 0u64 .. c.generic.records {
+        let r = m.records[i]
+        let d = record_decl_hash(m, c, mut idx, ir.narrow(i))
+        put_name_row(mut table, m, units[int.widen(r.unit)], source.syntax.RECORD_NAME, r.name, d)
+    }
+    for i in 0u64 .. c.generic.sums {
+        let x = m.sums[i]
+        let d = sum_decl_hash(m, c, mut idx, ir.narrow(i))
+        let scope = units[int.widen(x.unit)]
+        put_name_row(mut table, m, scope, source.syntax.SUM_NAME, x.name, d)
+        for v in low(x.variants) .. high(x.variants) {
+            put_name_row(mut table, m, scope, source.syntax.VARIANT_NAME, m.variants[v].name, d)
+            if x.is_scoped {
+                put_name_row(mut table, m, scope, SCOPED_VARIANT, m.variants[v].name, d)
+            }
+        }
+    }
+    for i in 0u64 .. list.len(m.aliases) {
+        let a = m.aliases[i]
+        let d = alias_decl_hash(m, c, mut idx, ir.narrow(i))
+        put_name_row(mut table, m, units[int.widen(a.unit)], source.syntax.ALIAS_NAME, a.name, d)
+    }
+    (
+        take table,
+        NameChanges(
+            by_name: map.new(),
+            units: take units,
+            packages: take packages,
+            binds: map.new(),
+        ),
+    )
+}
+
+fn name_key(scope: u32, kind: u8) -> u32 {
+    scope * NAME_KINDS + int.widen(kind)
+}
+
+// The rows of one name and kind in one module, as one digest.
+fn folded(rows: List[NameRow], scopes: List[u32]) -> Map[(u32, String), Digest] {
+    let mut out: Map[(u32, String), Digest] = map.new()
+    for row in view rows {
+        let key = (name_key(scopes[int.widen(row.scope)], row.kind), ir.dup(row.name))
+        let next = if let Some(d) = ir.map_get(out, key) {
+            let mut buf: Bytes = ir.empty_list()
+            put_digest(mut buf, d)
+            put_digest(mut buf, row.digest)
+            digest_bytes(buf)
+        } else {
+            row.digest
+        }
+        ir.map_insert(mut out, take key, next)
+    }
+    take out
+}
+
+fn note_change(
+    m: source.syntax.Module,
+    mut out: NameChanges,
+    row: NameRow,
+    scope: u32,
+    home: u32,
+    fresh: bool,
+    kept: bool,
+) {
+    // Nothing in a module that came or went can be read without naming the module. A
+    // variant is the exception, because it stops a binding of its name anywhere.
+    if fresh && declared_kind(row.kind) && row.kind != source.syntax.VARIANT_NAME {
+        return
+    }
+    let mut unit = NONE
+    for u in 0u64 .. list.len(out.units) {
+        if out.units[u] == scope {
+            unit = ir.narrow(u)
+            break
+        }
+    }
+    let known = unit != NONE || row.kind == PACKAGE_NAME
+    let change = NameChange(
+        kind: row.kind,
+        scope: if known {
+            scope
+        } else {
+            NONE
+        },
+        unit: unit,
+        home: home,
+        reader: NONE,
+        kept: kept,
+        label: if unit != NONE && declared_kind(row.kind) {
+            Some(named_path(m, unit, row.name))
+        } else {
+            None
+        },
+    )
+    add_change(mut out, row.name, take change)
+}
+
+fn add_change(mut out: NameChanges, name: String, take change: NameChange) {
+    let mut rows = if let Some(take rows) = ir.map_remove(mut out.by_name, name) {
+        take rows
+    } else {
+        ir.empty_list()
+    }
+    ir.push(mut rows, take change)
+    ir.map_insert(mut out.by_name, ir.dup(name), take rows)
+}
+
+// A package that starts or stops binding another also starts or stops meeting its variants,
+// though their own rows stay the same.
+fn note_reach(
+    mut out: NameChanges,
+    table: NameTable,
+    homes: List[u32],
+    binds: Map[(u32, u32), bool],
+    others: Map[(u32, u32), bool],
+) {
+    for (pair, _) in view binds {
+        if ir.map_get(others, pair) != None {
+            continue
+        }
+        for row in view table.rows {
+            if row.kind != source.syntax.VARIANT_NAME && row.kind != SCOPED_VARIANT
+                || homes[int.widen(row.scope)] != pair.1 {
+                continue
+            }
+            let change = NameChange(
+                kind: row.kind,
+                scope: NONE,
+                unit: NONE,
+                home: pair.1,
+                reader: pair.0,
+                kept: false,
+                label: None,
+            )
+            add_change(mut out, row.name, take change)
+        }
+    }
+}
+
+// The names that stand for something else in `now` than in `old`.
+fn changed_names(
+    m: source.syntax.Module,
+    old: NameTable,
+    now: NameTable,
+    take none: NameChanges,
+) -> NameChanges {
+    let mut out = take none
+    if old == now {
+        return take out
+    }
+    let mut found: Map[String, u32] = map.new()
+    let mut own: List[u32] = ir.empty_list()
+    for i in 0u64 .. list.len(now.scopes) {
+        index_name(mut found, ir.dup(now.scopes[i]), ir.narrow(i))
+        ir.push(mut own, ir.narrow(i))
+    }
+    let mut fresh: List[bool] = ir.empty_list()
+    ir.fill(mut fresh, list.len(now.scopes), true)
+    let mut scopes: List[u32] = ir.empty_list()
+    for i in 0u64 .. list.len(old.scopes) {
+        if let Some(row) = name_index(found, old.scopes[i]) {
+            ir.push(mut scopes, row)
+            fresh[int.widen(row)] = false
+        } else {
+            ir.push(mut scopes, ir.narrow(list.len(fresh)))
+            ir.push(mut fresh, true)
+        }
+    }
+    let mut homes: List[u32] = ir.empty_list()
+    for home in old.homes {
+        ir.push(mut homes, scopes[int.widen(home)])
+    }
+    let mut bound: Map[(u32, u32), bool] = map.new()
+    for (package, other) in old.binds {
+        ir.map_insert(mut bound, (scopes[int.widen(package)], scopes[int.widen(other)]), true)
+    }
+    let mut binds: Map[(u32, u32), bool] = map.new()
+    for pair in now.binds {
+        ir.map_insert(mut binds, pair, true)
+    }
+    note_reach(mut out, old, homes, bound, binds)
+    note_reach(mut out, now, now.homes, binds, bound)
+    for (pair, _) in view binds {
+        ir.map_insert(mut bound, pair, true)
+    }
+    out.binds = take bound
+    let before = folded(old.rows, scopes)
+    let after = folded(now.rows, own)
+    for row in view now.rows {
+        let key = (name_key(row.scope, row.kind), ir.dup(row.name))
+        let was = ir.map_get(before, key)
+        if was != ir.map_get(after, key) {
+            let home = now.homes[int.widen(row.scope)]
+            note_change(m, mut out, row, row.scope, home, fresh[int.widen(row.scope)], was != None)
+        }
+    }
+    for row in view old.rows {
+        let scope = scopes[int.widen(row.scope)]
+        let key = (name_key(scope, row.kind), ir.dup(row.name))
+        if ir.map_get(after, key) == None {
+            let home = homes[int.widen(row.scope)]
+            note_change(m, mut out, row, scope, home, fresh[int.widen(scope)], false)
+        }
+    }
+    take out
+}
+
+fn changes_of(
+    changes: NameChanges,
+    m: source.syntax.Module,
+    t: u32,
+) -> Option[View[List[NameChange]]] in changes {
+    let name = string.view_utf8(source.syntax.spelling(m, t))?
+    map.get(changes.by_name, name)
+}
+
+fn miss_of(change: NameChange) -> Miss {
+    Miss(
+        reason: if change.kept {
+            compile_stats.DEPENDENCY
+        } else {
+            compile_stats.LOOKUP
+        },
+        via: ir.dup(change.label),
+    )
+}
+
+// Whether a module of `change` can lend unit `from` a name without being named itself.
+fn lends(m: source.syntax.Module, changes: NameChanges, change: NameChange, from: u32) -> bool {
+    let own = changes.packages[int.widen(m.units[int.widen(from)].package)]
+    if change.reader != NONE {
+        return change.reader == own
+    }
+    in_package(changes, change, own) || ir.map_get(changes.binds, (own, change.home)) != None
+}
+
+fn in_package(changes: NameChanges, change: NameChange, own: u32) -> bool {
+    change.home == own || change.home == changes.packages[int.widen(CORE_PACKAGE)]
+}
+
+// Whether `change` moves what the first part of a path, or a name on its own, finds as a module.
+fn changes_module(
+    m: source.syntax.Module,
+    changes: NameChanges,
+    change: NameChange,
+    from: u32,
+) -> bool {
+    let own = changes.packages[int.widen(m.units[int.widen(from)].package)]
+    if change.kind == PACKAGE_NAME {
+        return change.scope == own
+    }
+    change.kind == MODULE_PART && in_package(changes, change, own)
+}
+
+fn changes_bare(
+    m: source.syntax.Module,
+    changes: NameChanges,
+    change: NameChange,
+    from: u32,
+    site: NameSite,
+) -> bool {
+    if site.how == Read && changes_module(m, changes, change, from) {
+        return true
+    }
+    if declared_kind(change.kind)
+        && change.scope == changes.units[int.widen(from)]
+        && (site.how != Binds || change.kind == source.syntax.VARIANT_NAME) {
+        return true
+    }
+    if change.kind == SCOPED_VARIANT {
+        return site.how != Read && lends(m, changes, change, from)
+    }
+    if change.kind == source.syntax.VARIANT_NAME
+        && site.how == Binds
+        && !patterns.builtin_variant(m, site.name) {
+        return lends(m, changes, change, from)
+    }
+    let unit = Some(change.unit)
+    declared_kind(change.kind)
+        && site.how != Binds
+        && (unit == prelude(m) || unit == staged_prelude(m))
+}
+
+fn changes_member(
+    m: source.syntax.Module,
+    changes: NameChanges,
+    change: NameChange,
+    from: u32,
+    site: NameSite,
+) -> bool {
+    if !declared_kind(change.kind) || change.unit == NONE {
+        return false
+    }
+    if let Some(u) = unit_named(m, from, (site.first, site.last)) {
+        if changes.units[int.widen(u)] == change.scope {
+            return true
+        }
+    }
+    let unit = Some(change.unit)
+    site.first == site.last
+        && core_module(m, site.first)
+        && (
+            module_is(m, int.widen(change.unit), site.first)
+                || unit == host_unit(m)
+                || unit == decimal_unit(m)
+        )
+}
+
+// Why the name at `site` in unit `from` may stand for something else now. A name can match
+// a change it does not read, and then its body is checked again for nothing.
+fn changed_site(
+    m: source.syntax.Module,
+    changes: NameChanges,
+    from: u32,
+    site: NameSite,
+) -> Option[Miss] {
+    let bare = site.first == source.syntax.NO_TOKEN
+    if !bare {
+        let mut at = site.first
+        while at <= site.last {
+            if let Some(rows) = changes_of(changes, m, at) {
+                for change in rows {
+                    if at > site.first && change.kind == MODULE_PART
+                        || changes_module(m, changes, change, from) {
+                        return Some(miss_of(change))
+                    }
+                }
+            }
+            at += 2
+        }
+    }
+    for change in changes_of(changes, m, site.name)? {
+        let read = if bare {
+            changes_bare(m, changes, change, from, site)
+        } else {
+            changes_member(m, changes, change, from, site)
+        }
+        if read {
+            return Some(miss_of(change))
+        }
+    }
+    None
+}

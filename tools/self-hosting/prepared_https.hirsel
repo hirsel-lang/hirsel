@@ -1342,6 +1342,9 @@ type CheckpointPages: codec {
     guard: Inline[u32, 8],
     bodies: Blob,
     checked: List[Blob],
+    // The rows of a member's check without its tests, and the proofs of both checks.
+    alone: List[Blob],
+    proofs: List[Blob],
     lowered: List[Blob]
 }
 
@@ -1526,9 +1529,6 @@ fn nearest(
         let CheckpointProofs(pages) = view row.pages else {
             continue
         }
-        if pages.guard != next.guard {
-            continue
-        }
         if row.root == root {
             return i
         }
@@ -1567,13 +1567,24 @@ fn read_checkpoint(
     }
     let mut cp = take original
     cp.bodies = take bodies
+    // The next check adds its own proofs behind these.
+    let mut size = 1048576u64
+    for page in row.proofs {
+        size += page.1
+    }
+    cp.blob = list.with_capacity(size)
+    for page in row.proofs {
+        let part = read_object(store, page)?
+        list.append(mut cp.blob, part)
+    }
     Some(take cp)
 }
 
 pub type RevisionFacts =
     UncheckedRevision
     | SessionRevision(List[check.CachedBody])
-    | CheckpointRevision(check.Checkpoint, native.Lowering)
+    // The last has rows of another checkpoint, which are places in the proofs of this one.
+    | CheckpointRevision(check.Checkpoint, native.Lowering, Bytes)
 
 pub fn prior_check_revision(
     store: self_host.BuildCache,
@@ -1595,18 +1606,23 @@ pub fn prior_check_revision(
             }
         }
     }
-    if let CheckpointProofs(
-        pages,
-    ) = view row.pages && record && !list.is_empty(next.bodies) && pages.guard == next.guard {
+    if let CheckpointProofs(pages) = view row.pages && record && !list.is_empty(next.bodies) {
         if let Some(take saved) = read_checkpoint(store, pages) {
             let mut facts = native.no_lowering()
-            if let Some(take data) = read_pages(store, pages.lowered) {
+            // Lowered code, unlike a proof, is only valid for the same entry and packages.
+            let lowered = if pages.guard == next.guard {
+                read_pages(store, pages.lowered)
+            } else {
+                None
+            }
+            if let Some(take data) = take lowered {
                 let codec: std.codec.Codec[native.Lowering] = std.codec.of()
                 if let Ok(take parsed) = std.codec.decode(codec, data) {
                     facts = take parsed
                 }
             }
-            return (Some(chosen), CheckpointRevision(take saved, take facts))
+            let rows = option.unwrap_or(read_pages(store, pages.alone), [])
+            return (Some(chosen), CheckpointRevision(take saved, take facts, take rows))
         }
     }
     (Some(chosen), UncheckedRevision)
@@ -1750,12 +1766,14 @@ fn add_proofs(
     mut objects: Objects,
     take checkpoint: check.Checkpoint,
     facts: native.Lowering,
+    alone: Bytes,
 ) -> RevisionPages {
     if list.is_empty(checkpoint.proofs) {
         return NoPages
     }
     let mut cp = take checkpoint
     let bodies = replace(mut cp.bodies, [])
+    let proofs = replace(mut cp.blob, [])
     let hashes: std.codec.Codec[BodyHashes] = std.codec.of()
     let checker: std.codec.Codec[check.Checkpoint] = std.codec.of()
     let lowering: std.codec.Codec[native.Lowering] = std.codec.of()
@@ -1769,13 +1787,16 @@ fn add_proofs(
     }
     cp = check.no_checkpoint()
     if result.is_err(std.codec.encode(lowering, mut second, facts))
-        || list.len(keys) + list.len(first) + list.len(second) > MAX_PROOF_BYTES {
+        || list.len(keys) + list.len(first) + list.len(second) + list.len(alone) + list.len(proofs)
+            > MAX_PROOF_BYTES {
         return NoPages
     }
     CheckpointProofs(CheckpointPages(
         guard: guard,
         bodies: add_object(mut objects, take keys),
         checked: add_pages(mut objects, first),
+        alone: add_pages(mut objects, alone),
+        proofs: add_pages(mut objects, proofs),
         lowered: add_pages(mut objects, second),
     ))
 }
@@ -1810,6 +1831,12 @@ fn charge_revision(mut live: Map[String, bool], row: Revision) -> u64 {
         CheckpointProofs(pages) => {
             size = int.saturating_add(size, charge_blob(mut live, pages.bodies))
             for blob in pages.checked {
+                size = int.saturating_add(size, charge_blob(mut live, blob))
+            }
+            for blob in pages.alone {
+                size = int.saturating_add(size, charge_blob(mut live, blob))
+            }
+            for blob in pages.proofs {
                 size = int.saturating_add(size, charge_blob(mut live, blob))
             }
             for blob in pages.lowered {

@@ -53,27 +53,6 @@ fn plain_diag(kind: String, message: String) -> diagnostic.Diagnostic {
     diagnostic.plain(kind, message, None)
 }
 
-// The standard library's sources when one of `refusals` needs them to correct a name.
-fn standard_names(
-    m: source.syntax.Module,
-    refusals: List[check.Refusal],
-) -> Option[source.syntax.Module] {
-    for r in refusals {
-        if check.unresolved_path(m, r) {
-            return check.standard_library(prepared_run.embedded_standard())
-        }
-    }
-    None
-}
-
-fn refusal_diag(
-    m: source.syntax.Module,
-    capture: Bytes,
-    r: check.Refusal,
-) -> diagnostic.Diagnostic {
-    named_refusal(m, capture, r, standard_names(m, [clone(r)]))
-}
-
 fn named_refusal(
     m: source.syntax.Module,
     capture: Bytes,
@@ -660,6 +639,7 @@ pub fn compile_request(
     let root_hex = self_host.content_hex(source_content)
     let checking = option.is_none(view build)
     let mut tests = false
+    let mut shared = no_shared_proofs()
     if checking {
         match check.analysis_parent(capture, member, std_bytes) {
             Error(why) => return input_refusal(root_hex, why),
@@ -681,6 +661,7 @@ pub fn compile_request(
                     [],
                     None,
                     ParentCheck,
+                    mut shared,
                     false,
                     0,
                     false,
@@ -764,27 +745,18 @@ pub fn compile_request(
         } else {
             StandaloneCheck
         },
+        mut shared,
         report_reach,
         started,
         census,
         observe,
     )
+    keep_proofs(cache, member, root_hex, take shared)
     if checking {
         begun(compute_checked(take outcome, capture, member, std_bytes), started)
     } else {
         begun(take outcome, started)
     }
-}
-
-fn input_refusal(root: String, why: String) -> PackageOutcome {
-    let empty = unit_counts([], root)
-    Refused(take empty, [plain_diag("refusal", clone(why))])
-}
-
-fn module_counts(m: source.syntax.Module, units: List[source.syntax.Unit], root: String) -> Counts {
-    let mut c = unit_counts(units, root)
-    c.checked_definitions = check.definition_count(m, c.files)
-    take c
 }
 
 fn compile_input(
@@ -804,6 +776,7 @@ fn compile_input(
     take grants: List[native.Grant],
     take exec: Option[native.Grant],
     part: CheckPart,
+    mut shared: SharedProofs,
     report_reach: bool,
     started: u64,
     census: bool,
@@ -866,13 +839,13 @@ fn compile_input(
     }
     let proofs = if checking && instance_limit == None {
         match view storage {
-            Some(store) => check_identity(pin, store, member, input, part),
+            Some(store) => check_identity(pin, store, member),
             None => None,
         }
     } else {
         None
     }
-    if let (Some(store), Some(identity)) = (view storage, view proofs) {
+    if let (Some(store), Some(identity)) = (view storage, view proofs) && !shared.loaded {
         history = prepared_run.revisions(store, identity)
     }
     let record = option.is_some(view proofs)
@@ -1106,13 +1079,14 @@ fn compile_input(
     } else {
         None
     }
-    // Only a diagnostic request may read beyond a syntax fault. Use a
-    // fresh parser and a one-shot checker. Never publish recovered rows.
-    let parsed = if checking && !result.is_ok(parsed) {
-        let mut next = check.diagnostic_reads()
-        check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next)
-    } else {
-        take parsed
+    // Only a diagnostic request may read beyond a syntax fault. Use a fresh parser and a one-shot
+    // checker. Never publish recovered rows.
+    let parsed = match take parsed {
+        Error(_) if checking => {
+            let mut next = check.diagnostic_reads()
+            check.read_member(input, MAX_REQUEST_BYTES, check.source_reads(false), mut next)
+        },
+        take other => take other,
     }
     let mut m = match take parsed {
         Ok(take parsed_m) => take parsed_m,
@@ -1191,6 +1165,7 @@ fn compile_input(
         list.push(mut tiers, build_report.disk("checks", resumed, 1 - resumed, reason))
     }
     let mut checkpoint = check.no_checkpoint()
+    let mut made = check.no_checkpoint()
     let mut lowering = native.no_lowering()
     let mut rows: List[check.CachedBody] = []
     match take facts {
@@ -1198,10 +1173,20 @@ fn compile_input(
         prepared_run.SessionRevision(take saved) => {
             rows = take saved
         },
-        prepared_run.CheckpointRevision(take cp, take proofs) => {
+        prepared_run.CheckpointRevision(take cp, take proofs, take alone) => {
             checkpoint = take cp
+            shared.alone = unpack_rows(alone)
+            check.trim_proofs(mut checkpoint, mut shared.alone)
             lowering = take proofs
         },
+    }
+    if checking {
+        if !shared.loaded {
+            shared.loaded = true
+            shared.bytes = replace(mut checkpoint.blob, [])
+            shared.tests = take checkpoint
+        }
+        checkpoint = lend_proofs(mut shared, part)
     }
     let mut development: List[check.CachedBody] = []
     let outcome: Result[check.Checked, List[check.Refusal]] = if release && instance_limit != None {
@@ -1222,6 +1207,7 @@ fn compile_input(
     } else if record && list.is_empty(m.faults) {
         check.check_checkpoint_observed(
             mut checkpoint,
+            mut made,
             take next,
             mut m,
             Some(entry),
@@ -1273,6 +1259,7 @@ fn compile_input(
             // Repeated renderings of one declaration finding show once.
             let mut diags: List[diagnostic.Diagnostic] = list.new()
             let mut shown: List[String] = list.new()
+            settle_proofs(mut shared, part, mut checkpoint, mut made, 0)
             let library = standard_names(m, refusals)
             for r in refusals {
                 let d = named_refusal(m, capture, r, library)
@@ -1286,37 +1273,8 @@ fn compile_input(
             return Refused(take counts, take diags)
         },
     }
-    if let PublicationStore(store, _) = view cache {
-        if let Error(why) = self_host.store_content(store, "source", source_content) {
-            return Failed(65, "hirsel: --store: \(why)")
-        }
-    }
-    let mut save_at = native.clock_ns()
-    if let Some(take pc) = take saved_parse_cache {
-        if let Some(store) = view storage {
-            prepared_run.save_parse_cache(store, pin, take pc)
-        }
-    }
-    native.lap(mut save_at, mut facts_ns)
-    compile_stats.lap(mut checked.stats, compile_stats.PARSE_WRITE, 0)
     if checking {
-        if let (Some(store), Some(identity)) = (view storage, view proofs) {
-            let facts = prepared_run.CheckpointRevision(take checkpoint, native.no_lowering())
-            let _ = prepared_run.save_revision(
-                store,
-                identity,
-                root_hex,
-                None,
-                ([], take facts),
-                None,
-            )
-        }
-        if started != 0 {
-            counts
-                .phases = [("parse", parsed_at - started), ("check", native.boundary() - parsed_at)]
-        }
-        counts.started = started
-        finish_check_telemetry(mut counts, checked.stats)
+        settle_proofs(mut shared, part, mut checkpoint, mut made, counts.rechecked)
         // A dependency's own check gives its advice.
         for d in check.discarded_cleanups(m, checked, Some(input.selected)) {
             list.push(
@@ -1328,8 +1286,31 @@ fn compile_input(
                 ),
             )
         }
+        // The program is most of what a check holds, and what follows needs room.
+        let mut stats = replace(mut checked.stats, compile_stats.no_check_stats())
+        drop(take checked)
+        drop(take m)
+        if let Error(why) = store_source(cache, source_content) {
+            return Failed(65, take why)
+        }
+        save_parses(storage, pin, take saved_parse_cache)
+        compile_stats.lap(mut stats, compile_stats.PARSE_WRITE, 0)
+        if started != 0 {
+            counts
+                .phases = [("parse", parsed_at - started), ("check", native.boundary() - parsed_at)]
+        }
+        counts.started = started
+        finish_check_telemetry(mut counts, stats)
         return Accepted(take counts, b"")
     }
+    if let Error(why) = store_source(cache, source_content) {
+        return Failed(65, take why)
+    }
+    let mut save_at = native.clock_ns()
+    save_parses(storage, pin, take saved_parse_cache)
+    native.lap(mut save_at, mut facts_ns)
+    compile_stats.lap(mut checked.stats, compile_stats.PARSE_WRITE, 0)
+    checkpoint = take made
     if let Some(root) = checked.entry {
         if let Error(why) = driver.admit_entry_instances(m, checked, root, instance_limit) {
             return Refused(take counts, [plain_diag("resource", why)])
@@ -1658,6 +1639,7 @@ fn compile_input(
                         prepared_run.CheckpointRevision(
                             take checkpoint,
                             native.take_lowering(mut code),
+                            [],
                         )
                     } else {
                         prepared_run.SessionRevision(take development)

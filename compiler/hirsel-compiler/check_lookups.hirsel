@@ -1,0 +1,784 @@
+// Finds what the names in a body stand for. A resident session keeps every answer. A
+// one-shot check only lists the names, and asks what changed under them.
+
+type DepCollector {
+    resolve: bool,
+    // List the names in `sites` instead of resolving them.
+    listed: bool,
+    sites: List[NameSite],
+    unit: u32,
+    walk: u64,
+    locals: List[u32],
+    lookups: List[(String, Digest)],
+    dep_seen: Map[String, u64],
+    deps: List[(String, Digest)]
+}
+
+// How a body uses a name. A binding and a constructor pattern also meet the variants that
+// other modules declare.
+type NameUse: key = Read | Binds | Matches
+
+// `name` read through the module at `first ..= last`, or on its own when `first` is no token.
+type NameSite {
+    first: u32,
+    last: u32,
+    name: u32,
+    how: NameUse
+}
+
+fn bare_site(name: u32, take how: NameUse) -> NameSite {
+    NameSite(first: source.syntax.NO_TOKEN, last: source.syntax.NO_TOKEN, name: name, how: take how)
+}
+
+fn record_dep(mut dc: DepCollector, name: String, d: Digest) {
+    if name_index(dc.dep_seen, name) != None {
+        return
+    }
+    index_name(mut dc.dep_seen, ir.dup(name), list.len(dc.deps))
+    ir.push(mut dc.deps, (ir.dup(name), d))
+}
+
+fn local_read(m: source.syntax.Module, dc: DepCollector, t: u32) -> bool {
+    let count = list.len(dc.locals)
+    for k in 0u64 .. count {
+        if same_name(m, dc.locals[count - k - 1], t) {
+            return true
+        }
+    }
+    false
+}
+
+// A binding reads constructor visibility even when no expression uses it.
+// This lookup has a different result from looking up a value of the same name.
+fn bind_dependency(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    n: u32,
+) {
+    if !dc.resolve {
+        return
+    }
+    ir.push(mut dc.locals, n)
+    if n > 0 && spelled(m, n - 1, "take") {
+        return
+    }
+    if dc.listed {
+        ir.push(mut dc.sites, bare_site(n, Binds))
+        return
+    }
+    let label = ir.cat2("let ", token_text(m, n))
+    if reuse_lookup(mut idx, mut dc, label) {
+        return
+    }
+    let result = match patterns.binding_name(m, c, n) {
+        Ok(()) => digest_bytes(b"\x42\x00"),
+        Error(_) => digest_bytes(b"\x42\x01"),
+    }
+    save_lookup(mut idx, mut dc, take label, result, ir.empty_list())
+}
+
+// Every name body `i` reads that is not one of its own locals, in the order it reads them.
+fn body_sites(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, i: u64) -> List[NameSite] {
+    let f = m.functions[i]
+    let mut dc = DepCollector(
+        resolve: true,
+        listed: true,
+        sites: ir.empty_list(),
+        unit: f.unit,
+        walk: 0,
+        locals: ir.empty_list(),
+        lookups: ir.empty_list(),
+        dep_seen: map.new(),
+        deps: ir.empty_list(),
+    )
+    for k in low(f.params) .. high(f.params) {
+        ir.push(mut dc.locals, m.params[k].name)
+    }
+    let mut nodes = bare_nodes(0)
+    walk_expr(m, c, mut idx, mut dc, mut nodes, f.body)
+    let DepCollector(sites: take sites, ..) = take dc
+    take sites
+}
+
+fn body_nodes(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    i: u64,
+    mut key: BodyKey,
+    resolve: bool,
+    take prior: Option[BodyNodes],
+) -> BodyNodes {
+    if !resolve {
+        if let Some(take nodes) = take prior {
+            return take nodes
+        }
+    }
+    let f = m.functions[i]
+    if !resolve {
+        let mut nodes = empty_body_nodes(m, c, idx, i, f, key.body_hash)
+        walk_expr_nodes(m, mut nodes, f.body)
+        return nodes
+    }
+    // Visibility and shadowing depend on the caller's unit. Keep only the
+    // current unit's resolutions, never carrying them to another header round.
+    if idx.lookup_unit != f.unit {
+        idx.lookup_unit = f.unit
+        idx.lookup_slots = map.new()
+        ir.clear(mut idx.lookups)
+    }
+    // A body that failed to replay is walked again, and reads every name again.
+    idx.walks += 1
+    let mut dc = DepCollector(
+        resolve: resolve,
+        listed: false,
+        sites: ir.empty_list(),
+        unit: f.unit,
+        walk: idx.walks,
+        locals: ir.empty_list(),
+        lookups: ir.empty_list(),
+        dep_seen: map.new(),
+        deps: ir.empty_list(),
+    )
+    if resolve {
+        for k in low(f.params) .. high(f.params) {
+            ir.push(mut dc.locals, m.params[k].name)
+        }
+        let sig = view c.signatures[i]
+        for k in 0u64 .. list.len(sig.params) {
+            collect_type_deps(m, c, mut idx, mut dc, sig.params[k])
+        }
+        collect_type_deps(m, c, mut idx, mut dc, sig.result)
+    }
+    let mut nodes = empty_body_nodes(m, c, idx, i, f, key.body_hash)
+    walk_expr(m, c, mut idx, mut dc, mut nodes, f.body)
+    let DepCollector(lookups: take lookups, deps: take deps, ..) = take dc
+    key.lookups = take lookups
+    key.deps = take deps
+    nodes
+}
+
+// A signature or earlier lookup can already have contributed a dependency
+// in one body but not another. Deduplicate only when adding to that body.
+fn apply_lookup(mut dc: DepCollector, name: String, row: Lookup) {
+    for i in 0u64 .. list.len(row.deps) {
+        record_dep(mut dc, row.deps[i].0, row.deps[i].1)
+    }
+    ir.push(mut dc.lookups, (ir.dup(name), row.digest))
+}
+
+fn reuse_lookup(mut idx: RevIndex, mut dc: DepCollector, name: String) -> bool {
+    let Some(slot) = name_index(idx.lookup_slots, name) else {
+        return false
+    }
+    if idx.lookups[slot].last_walk != dc.walk {
+        idx.lookups[slot].last_walk = dc.walk
+        apply_lookup(mut dc, name, idx.lookups[slot])
+    }
+    true
+}
+
+fn save_lookup(
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    take name: String,
+    digest: Digest,
+    take deps: List[(String, Digest)],
+) {
+    let row = Lookup(digest: digest, deps: take deps, last_walk: dc.walk)
+    apply_lookup(mut dc, name, row)
+    index_name(mut idx.lookup_slots, take name, list.len(idx.lookups))
+    ir.push(mut idx.lookups, take row)
+}
+
+fn collect_type_deps(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    t: u32,
+) {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return
+    }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => {
+            let d = record_decl_hash(m, c, mut idx, r)
+            record_dep(mut dc, ir.dup(idx.rec_names[int.widen(r)]), d)
+        }
+        types.SumOf(x) => {
+            let d = sum_decl_hash(m, c, mut idx, x)
+            record_dep(mut dc, ir.dup(idx.sum_names[int.widen(x)]), d)
+        }
+        types.ListOf(e)
+            | types.DequeOf(e)
+            | types.ColumnsOf(e)
+            | types.OptionOf(e)
+            | types.OptionViewOf(payload: e, ..)
+            | types.SecretOf(e)
+            | types.ServedOf(e)
+            | types.CallOf(e)
+            | types.StaticFnOf(e)
+            | types.CodeOf(e)
+            | types.ViewParamOf(e)
+            | types.SenderOf(e)
+            | types.ReceiverOf(e)
+            | types.SharedOf(e)
+            | types.CellOf(e)
+            | types.BoxOf(e)
+            | types.ArcOf(e)
+            | types.RcOf(e)
+            | types.ClientOf(e)
+            | types.InboxOf(e)
+            | types.TaskOf(e)
+            | types.TaskSetOf(e)
+            | types.LatestOf(e)
+            | types.PublisherOf(e)
+            | types.ReaderOf(e)
+            | types.SimdOf(lane: e, ..)
+            | types.InlineOf(element: e, ..) => {
+            collect_type_deps(m, c, mut idx, mut dc, e)
+        }
+        types.MapOf(k: a, v: b)
+            | types.ResultOf(ok: a, err: b)
+            | types.TupleOf(head: a, rest: b) => {
+            collect_type_deps(m, c, mut idx, mut dc, a)
+            collect_type_deps(m, c, mut idx, mut dc, b)
+        }
+        types.CallableOf(params: ps, result: res, ..) => {
+            collect_type_deps(m, c, mut idx, mut dc, ps)
+            collect_type_deps(m, c, mut idx, mut dc, res)
+        }
+        _ => {}
+    }
+}
+
+fn note_unqualified(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    t: u32,
+) {
+    if !dc.resolve {
+        return
+    }
+    if dc.listed {
+        ir.push(mut dc.sites, bare_site(t, Read))
+        return
+    }
+    let spelling = token_text(m, t)
+    if reuse_lookup(mut idx, mut dc, spelling) {
+        return
+    }
+    let u = dc.unit
+    let mut deps: List[(String, Digest)] = ir.empty_list()
+    let mut buf: Bytes = ir.empty_list()
+    put_u8(mut buf, 0x40)
+    match function_in(m, u, t) {
+        Some(g) => {
+            put_u8(mut buf, 1)
+            let name = ir.dup(idx.fn_names[int.widen(g)])
+            put_str(mut buf, name)
+            let d = ext_fn_sig_hash(m, c, mut idx, g)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match constant_in(m, u, t) {
+        Some(k) => {
+            put_u8(mut buf, 1)
+            let name = ir.dup(idx.const_names[int.widen(k)])
+            put_str(mut buf, name)
+            let d = const_dep_hash(m, c, mut idx, k)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match record_in(m, u, t) {
+        Some(r) => {
+            put_u8(mut buf, 1)
+            let name = ir.dup(idx.rec_names[int.widen(r)])
+            put_str(mut buf, name)
+            let d = record_decl_hash(m, c, mut idx, r)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match sum_in(m, u, t) {
+        Some(x) => {
+            put_u8(mut buf, 1)
+            let name = ir.dup(idx.sum_names[int.widen(x)])
+            put_str(mut buf, name)
+            let d = sum_decl_hash(m, c, mut idx, x)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match alias_in(m, u, t) {
+        Some(a) => {
+            put_u8(mut buf, 1)
+            let name = qualified_name(m, idx.owners, u, m.aliases[int.widen(a)].name)
+            put_str(mut buf, name)
+            let d = alias_decl_hash(m, c, mut idx, a)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match variant_sum(m, u, t) {
+        Some(x) => {
+            put_u8(mut buf, 1)
+            let name = ir.dup(idx.sum_names[int.widen(x)])
+            put_str(mut buf, name)
+            let d = sum_decl_hash(m, c, mut idx, x)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match prelude(m) {
+        Some(pu) => {
+            if let Some(r) = record_in(m, pu, t) {
+                put_u8(mut buf, 1)
+                put_str(mut buf, idx.rec_names[int.widen(r)])
+            } else if let Some(x) = sum_in(m, pu, t) {
+                put_u8(mut buf, 2)
+                put_str(mut buf, idx.sum_names[int.widen(x)])
+            } else if let Some(x) = variant_sum(m, pu, t) {
+                put_u8(mut buf, 3)
+                put_str(mut buf, idx.sum_names[int.widen(x)])
+            } else {
+                put_u8(mut buf, 0)
+            }
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match own_module(m, u, t) {
+        Some(tu) => {
+            put_u8(mut buf, 1)
+            put_str(mut buf, idx.owners[int.widen(tu)])
+        }
+        None => match dependency_root(m, u, t) {
+            Some(tu) => {
+                put_u8(mut buf, 2)
+                put_str(mut buf, idx.owners[int.widen(tu)])
+            }
+            None => put_u8(mut buf, 0),
+        },
+    }
+    save_lookup(mut idx, mut dc, take spelling, digest_bytes(buf), take deps)
+}
+
+fn note_qualified_in_unit(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    from: u32,
+    mut deps: List[(String, Digest)],
+    u: u32,
+    n: u32,
+) {
+    put_u8(mut buf, 1)
+    put_str(mut buf, idx.owners[int.widen(u)])
+    match function_in(m, u, n) {
+        Some(g) => {
+            let vis = visible(m, m.functions[int.widen(g)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = ir.dup(idx.fn_names[int.widen(g)])
+            put_str(mut buf, name)
+            let d = ext_fn_sig_hash(m, c, mut idx, g)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match constant_in(m, u, n) {
+        Some(k) => {
+            let vis = visible(m, m.constants[int.widen(k)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = ir.dup(idx.const_names[int.widen(k)])
+            put_str(mut buf, name)
+            let d = const_dep_hash(m, c, mut idx, k)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match record_in(m, u, n) {
+        Some(r) => {
+            let vis = visible(m, m.records[int.widen(r)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = ir.dup(idx.rec_names[int.widen(r)])
+            put_str(mut buf, name)
+            let d = record_decl_hash(m, c, mut idx, r)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match sum_in(m, u, n) {
+        Some(x) => {
+            let vis = visible(m, m.sums[int.widen(x)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = ir.dup(idx.sum_names[int.widen(x)])
+            put_str(mut buf, name)
+            let d = sum_decl_hash(m, c, mut idx, x)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match alias_in(m, u, n) {
+        Some(a) => {
+            let vis = visible(m, m.aliases[int.widen(a)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = qualified_name(m, idx.owners, u, m.aliases[int.widen(a)].name)
+            put_str(mut buf, name)
+            let d = alias_decl_hash(m, c, mut idx, a)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+    match variant_sum(m, u, n) {
+        Some(x) => {
+            let vis = visible(m, m.sums[int.widen(x)].visibility, u, from)
+            put_u8(mut buf, 1)
+            put_bool(mut buf, vis)
+            let name = ir.dup(idx.sum_names[int.widen(x)])
+            put_str(mut buf, name)
+            let d = sum_decl_hash(m, c, mut idx, x)
+            ir.push(mut deps, (take name, d))
+        }
+        None => put_u8(mut buf, 0),
+    }
+}
+
+fn note_qualified(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    first: u32,
+    last: u32,
+    n: u32,
+) {
+    if !dc.resolve {
+        return
+    }
+    if dc.listed {
+        ir.push(mut dc.sites, NameSite(first: first, last: last, name: n, how: Read))
+        return
+    }
+    let mut label = token_text(m, first)
+    let mut at = first + 2
+    while at <= last {
+        ir.put_text(mut label, ".")
+        ir.put_text(mut label, token_text(m, at))
+        at += 2
+    }
+    ir.put_text(mut label, ".")
+    ir.put_text(mut label, token_text(m, n))
+    if reuse_lookup(mut idx, mut dc, label) {
+        return
+    }
+    let mut deps: List[(String, Digest)] = ir.empty_list()
+    let mut buf: Bytes = ir.empty_list()
+    put_u8(mut buf, 0x41)
+    match unit_named(m, dc.unit, (first, last)) {
+        Some(u) => note_qualified_in_unit(mut buf, m, c, mut idx, dc.unit, mut deps, u, n),
+        None => put_u8(mut buf, 0),
+    }
+    if first == last && core_module(m, first) {
+        for what in 0u8 .. 4u8 {
+            match extension_unit(m, dc.unit, first, n, what) {
+                Ok(Some(u)) => {
+                    put_u8(mut buf, 2)
+                    note_qualified_in_unit(mut buf, m, c, mut idx, dc.unit, mut deps, u, n)
+                }
+                Ok(None) => put_u8(mut buf, 0),
+                Error(_) => put_u8(mut buf, 3),
+            }
+        }
+    }
+    save_lookup(mut idx, mut dc, take label, digest_bytes(buf), take deps)
+}
+
+fn expr_module_chain(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[(u32, u32)] {
+    if source.syntax.ascription(m, e) != None {
+        return None
+    }
+    match source.syntax.expr(m, e) {
+        Name(token: t) => Some((t, t)),
+        Field(base: b, name: n) => {
+            let (first, last) = expr_module_chain(m, b)?
+            if last + 2 != n {
+                return None
+            }
+            Some((first, n))
+        }
+        _ => None,
+    }
+}
+
+fn walk_type_expr_deps(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    id: source.syntax.TypeId,
+) {
+    if !dc.resolve {
+        return
+    }
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => {
+            note_unqualified(m, c, mut idx, mut dc, n)
+            for i in low(a) .. high(a) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.type_args[i])
+            }
+        }
+        Qualified(module: q, name: n, args: a) => {
+            note_qualified(m, c, mut idx, mut dc, q, n - 2, n)
+            for i in low(a) .. high(a) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.type_args[i])
+            }
+        }
+        TupleType(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.type_args[i])
+            }
+        }
+        FnType(params: ps, result: res, ..) => {
+            for i in low(ps) .. high(ps) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.params[i].ty)
+            }
+            if let Some(rt) = res {
+                walk_type_expr_deps(m, c, mut idx, mut dc, rt)
+            }
+        }
+        UnitType(..) | Inferred(..) | BoundTerms(..) => {}
+    }
+}
+
+fn walk_pat(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    mut nodes: BodyNodes,
+    p: source.syntax.PatId,
+) {
+    ir.push(mut nodes.pats, p.index)
+    match source.syntax.pattern_of(m, p) {
+        Wild(..) | Scalar(..) | ScalarRange(..) => {}
+        Bind(name: n, ..) => {
+            if dc.listed {
+                ir.push(mut dc.sites, bare_site(n, Binds))
+            }
+            note_unqualified(m, c, mut idx, mut dc, n)
+        }
+        Ctor(module: q, name: n, fields: r, ..) => {
+            if dc.listed {
+                ir.push(mut dc.sites, bare_site(n, Matches))
+            }
+            if q == source.syntax.NO_TOKEN {
+                note_unqualified(m, c, mut idx, mut dc, n)
+            } else {
+                note_qualified(m, c, mut idx, mut dc, q, n - 2, n)
+            }
+            for i in low(r) .. high(r) {
+                ir.push(mut nodes.pat_fields, ir.narrow(i))
+                walk_pat(m, c, mut idx, mut dc, mut nodes, m.pat_fields[i].pattern)
+            }
+        }
+        Alt(items: r) | TuplePattern(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                ir.push(mut nodes.pat_fields, ir.narrow(i))
+                walk_pat(m, c, mut idx, mut dc, mut nodes, m.pat_fields[i].pattern)
+            }
+        }
+    }
+}
+
+fn walk_expr(
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    mut dc: DepCollector,
+    mut nodes: BodyNodes,
+    e: source.syntax.ExprId,
+) {
+    let row = source.syntax.expr(m, e)
+    if let Ascribe(value: v, ..) = row && source.syntax.ascription(m, v) == Some(e) {
+        return walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+    }
+    let mut next = source.syntax.ascription(m, e)
+    while let Some(a) = next {
+        ir.push(mut nodes.exprs, a.index)
+        if let Ascribe(ty: ty, ..) = source.syntax.expr(m, a) {
+            walk_type_expr_deps(m, c, mut idx, mut dc, ty)
+        }
+        next = source.syntax.ascription(m, a)
+    }
+    ir.push(mut nodes.exprs, e.index)
+    if let Format(fields: fields, token: token) = row {
+        ir.push(mut nodes.formats, (e.index, fields, token))
+    }
+    match row {
+        Literal(..) | Unit(..) | Continue(..) => {}
+        Name(token: t) => if dc.resolve && !local_read(m, dc, t) {
+            note_unqualified(m, c, mut idx, mut dc, t)
+        },
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+        }
+        Binary(left: l, right: r, ..)
+            | Index(base: l, index: r, ..)
+            | Interval(low: l, high: r, ..)
+            | Bound(size: l, body: r, ..)
+            | StepBound(size: l, body: r, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, l)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, r)
+        }
+        Call(callee: f, args: r, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, f)
+            for i in low(r) .. high(r) {
+                ir.push(mut nodes.args, ir.narrow(i))
+                walk_expr(m, c, mut idx, mut dc, mut nodes, m.args[i].value)
+            }
+        }
+        Field(base: b, name: n) => {
+            if dc.resolve {
+                if let Some((first, last)) = expr_module_chain(m, b) {
+                    if !local_read(m, dc, first) {
+                        note_qualified(m, c, mut idx, mut dc, first, last, n)
+                    }
+                }
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, y)
+            if let Some(o) = n {
+                walk_expr(m, c, mut idx, mut dc, mut nodes, o)
+            }
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            let mark = list.len(dc.locals)
+            for i in low(r) .. high(r) {
+                ir.push(mut nodes.stmts, ir.narrow(i))
+                match m.stmts[i] {
+                    Let(name: n, ty: ty, value: v, ..) => {
+                        if let Some(tt) = ty {
+                            walk_type_expr_deps(m, c, mut idx, mut dc, tt)
+                        }
+                        walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+                        bind_dependency(m, c, mut idx, mut dc, n)
+                    }
+                    Eval(x) => walk_expr(m, c, mut idx, mut dc, mut nodes, x),
+                    Assign(target: tg, value: v, ..) => {
+                        walk_expr(m, c, mut idx, mut dc, mut nodes, tg)
+                        walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+                    }
+                }
+            }
+            if let Some(x) = tl {
+                walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+            }
+            ir.truncate(mut dc.locals, mark)
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v {
+                walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+            }
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l {
+                walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l {
+                walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, x)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+        }
+        For(pattern: pt, iter: it, body: b, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, it)
+            walk_pat(m, c, mut idx, mut dc, mut nodes, pt)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+        }
+        TryMap(value: v, param: p, mapper: f, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+            let mark = list.len(dc.locals)
+            if dc.resolve && p != source.syntax.NO_TOKEN && !spelled(m, p, "_") {
+                ir.push(mut dc.locals, p)
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, f)
+            ir.truncate(mut dc.locals, mark)
+        }
+        Match(subject: s, arms: r, ..) => {
+            walk_expr(m, c, mut idx, mut dc, mut nodes, s)
+            for i in low(r) .. high(r) {
+                let arm = m.arms[i]
+                walk_pat(m, c, mut idx, mut dc, mut nodes, arm.pattern)
+                if let Some(g) = arm.guard {
+                    walk_expr(m, c, mut idx, mut dc, mut nodes, g)
+                }
+                walk_expr(m, c, mut idx, mut dc, mut nodes, arm.body)
+            }
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in low(r) .. high(r) {
+                ir.push(mut nodes.args, ir.narrow(i))
+                walk_expr(m, c, mut idx, mut dc, mut nodes, m.args[i].value)
+            }
+        }
+        Repeat(value: x, ..) => walk_expr(m, c, mut idx, mut dc, mut nodes, x),
+        Ascribe(value: v, ty: ty, ..) => {
+            walk_type_expr_deps(m, c, mut idx, mut dc, ty)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, v)
+        }
+        Explicit(callee: f, types: r, ..) => {
+            // Explicit calls test generic membership before dispatching to a local.
+            if let Name(token: n) = source.syntax.expr(m, f) {
+                note_unqualified(m, c, mut idx, mut dc, n)
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, f)
+            for i in low(r) .. high(r) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.type_args[i])
+            }
+        }
+        Closure(params: ps, result: res, body: b, ..) => {
+            let mark = list.len(dc.locals)
+            for i in low(ps) .. high(ps) {
+                walk_type_expr_deps(m, c, mut idx, mut dc, m.params[i].ty)
+                if dc.resolve {
+                    ir.push(mut dc.locals, m.params[i].name)
+                }
+            }
+            if let Some(rt) = res {
+                walk_type_expr_deps(m, c, mut idx, mut dc, rt)
+            }
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+            ir.truncate(mut dc.locals, mark)
+        }
+        RegionBlock(name: n, body: b, ..) => {
+            let mark = list.len(dc.locals)
+            bind_dependency(m, c, mut idx, mut dc, n)
+            walk_expr(m, c, mut idx, mut dc, mut nodes, b)
+            ir.truncate(mut dc.locals, mark)
+        }
+        SizeOf(ty: ty, ..) => walk_type_expr_deps(m, c, mut idx, mut dc, ty),
+        Update(source: v, fields: r, ..) => walk_update(m, c, mut idx, mut dc, mut nodes, v, r),
+    }
+}
