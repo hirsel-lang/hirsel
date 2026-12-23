@@ -11,6 +11,10 @@ The Linux build produces `exec.shell` and `exec-runtime.a` alongside the ordinar
 shells. The extra pointer and three-word object live in RELRO. Use the ordinary Sim
 shell for programs without an Exec grant.
 
+The [shell builder](../hirsel-native-tests/direct_build.hirsel) also names files in
+`hirsel-rt-kernel`, `hirsel-rt-reactor`, `hirsel-rt-tls` and `hirsel-rt-host-darwin`.
+They serve both runtimes, so check both after editing one.
+
 ## Unit transfer counters
 
 The Linux diagnostic shell records one set of totals for each active

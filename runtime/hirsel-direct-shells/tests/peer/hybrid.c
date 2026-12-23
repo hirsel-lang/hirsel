@@ -1,6 +1,6 @@
 // OpenSSL 3 provider glue. Keep this provider private to BridgeHybrid1
 // contexts. libssl owns the transcript, HKDF, Finished and record layer.
-#include "pq.h"
+#include "../../../hirsel-rt-tls/native/pq.h"
 #include <openssl/core_dispatch.h>
 #include <openssl/core_names.h>
 #include <openssl/params.h>
