@@ -767,10 +767,14 @@ A run granted `Exec` probes them once before `main`. Where one is unavailable th
 start, and its one line names the cause, `Exec requires clone with CLONE_PIDFD and
 close_range (Linux 5.9 or later)`.
 
+`Exec` also needs a kernel whose `execveat` accepts a bare descriptor (`AT_EMPTY_PATH`), which
+Debian's 5.10.0-32 does not.
+
 Linux 5.9 is also the oldest kernel on which the `hirsel` command, its installer and a built
-server start. The host that serves a Place needs Linux 5.11 for `CLOSE_RANGE_CLOEXEC`. Before
-Linux 6.3 the memory file a program starts from carries every seal except `F_SEAL_EXEC`, which
-those kernels do not have.
+server start. `hirsel dev`, the host that serves a Place, the job launcher and the workers
+behind a `Compiler` grant need Linux 5.11 for `CLOSE_RANGE_CLOEXEC`. Before Linux 6.3 the
+memory file a program starts from carries every seal except `F_SEAL_EXEC`, which those kernels
+do not have.
 
 Laws:
 

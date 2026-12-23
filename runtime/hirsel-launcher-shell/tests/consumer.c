@@ -15,6 +15,7 @@
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -87,6 +88,32 @@ static void reap(int capture, const char *expected) {
         close((int)child.b);
         close((int)child.c);
     }
+}
+
+// Answer as Linux before 5.11 does: no CLOSE_RANGE_CLOEXEC, and none of the
+// executable memory-file flags and seal that 6.3 added.
+static void old_kernel(void) {
+#define ARGUMENT(i) BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data,args[i]))
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_memfd_create, 0, 2),
+        ARGUMENT(1),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, 0x18, 8, 9),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_fcntl, 0, 4),
+        ARGUMENT(1),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, F_ADD_SEALS, 0, 6),
+        ARGUMENT(2),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, 32, 3, 4),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_close_range, 0, 3),
+        ARGUMENT(2),
+        BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, 4, 0, 1),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO|EINVAL),
+        BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),
+    };
+#undef ARGUMENT
+    struct sock_fprog filter = {sizeof code / sizeof *code, code};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&filter));
 }
 
 #ifdef __x86_64__
@@ -457,6 +484,7 @@ int main(int argc, char **argv, char **envp) {
         hirsel_core_boot(envp,stamp,digest);
         return space_case();
     }
+    if (argc == 2 && !strcmp(argv[1],"--old-kernel")) old_kernel();
     report_cases(stamp,digest);
     hirsel_core_boot(envp,stamp,digest);
     if (argc == 2 && !strcmp(argv[1],"--report-only")) return 0;

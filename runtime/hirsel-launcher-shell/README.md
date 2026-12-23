@@ -52,7 +52,7 @@ argument lists. `OUT` holds the target shells under `host/`.
 | `--smoke CLI OUT` | Run five uncached binding laws, build and run the greeting with a bound CLI, check the default `hirsel test` width against `HIRSEL_JOBS`, `HIRSEL_MAX_JOBS` and `-j`, check refused and enforced `HIRSEL_JOBS` and `HIRSEL_MEMORY_LIMIT` values, and run a sealed `Cred` law only under its matching grant. |
 | `--worker CLI OUT` | Use a staged Linux x86-64 CLI and its pinned launcher shell to bind and run a worker. Check discovery, denial of other slot requests, the one-job limit and the launch directory label. |
 | `--build-slots OUT TARGET [LINK_ARGS...]` | Compile the bare Hirsel laws and link the Linux consumer. |
-| `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. |
+| `--slots OUT TARGET [--vm ARM64_VM] [LINK_ARGS...]` | Build and run the consumer in a fresh fixture, including the report and unit checks. On x86-64, run it again as `--old-kernel`, under a seccomp filter that refuses what Linux 5.11 and 6.3 added. |
 
 The slots use the Direct ABI from `compiler/hirsel-compiler/native_launcher.hirsel`.
 Each function returns two machine words for the scalar value and fault.
