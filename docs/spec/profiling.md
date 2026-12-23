@@ -201,8 +201,9 @@ tenth of the ceiling, 99 Hz for a ceiling of 1000.
 
 Beside the sampled primary event, the profiler opens the same event as a plain
 counter, which throttling does not stop. On a machine with two types of core it
-opens one counter for each type. `cpu_period_sampled` is the sum of
-the sampled periods, `cpu_period_counted` is the counter's total, and
+opens one counter for each type. A hardware event that follows a thread counts on one
+type only, so an attach also opens a second sampling ring per thread and hardware event.
+`cpu_period_sampled` is the sum of the sampled periods, `cpu_period_counted` is the counter's total, and
 `cpu_throttled` is how often the kernel throttled the sampler. For `cpu-clock`
 without `--kernel`, the count is at most the user time of the exited program,
 because that counter includes kernel time. [Coverage](#coverage) compares the totals.
