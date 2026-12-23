@@ -769,12 +769,16 @@ to read the JSON envelope on stdout as usual.
   `compile_check`, `case_check` (preparing refusal cases), `lower`, `codegen` and
   `link`. A phase that did not run has no record.
 - **Cache lookups.** A lookup record has `lookup`, `outcome` and `pid`. `lookup` is
-  `test_binary`, the linked tests, or `member_check`, the check of the package's own
-  bodies. `outcome` is `hit` or `miss`. A `test_binary` miss also has `reason`: the
-  first input that changed since this selection was last built (`compiler`, `target`,
-  `grants`, `options` or `sources`), `first_run` when it never was, `evicted` when
-  nothing changed but the binary is gone, `uncacheable` when the build may not be
-  reused, or `unavailable` when the cache cannot be opened. Records name kinds of input only, never a path, value or source text.
+  `test_binary`, the linked tests, `member_check`, the check of the package's own
+  bodies, or `selected_check`, the smaller check of only what the selected tests reach,
+  which replaces the full check after a `member_check` hit. `outcome` is `hit` or
+  `miss`. A `test_binary` miss also has `reason`: the first input that changed since
+  this selection was last built (`compiler`, `target`, `grants`, `options` or
+  `sources`), `first_run` when it never was, `evicted` when nothing changed but the
+  binary is gone, `uncacheable` when the build may not be reused, or `unavailable` when
+  the cache cannot be opened. A `selected_check` miss has the reason `refused`: the
+  smaller check was refused, so the full check ran. Records name kinds of input only,
+  never a path, value or source text.
 - **Envelope.** With `--json`, the `test` result envelope (an executed run or
   `--list`) is appended to the file in place of stdout. It is the one record with
   `v: 2` and `command: "test"`. For one local package, its `result.mode` is
