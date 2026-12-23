@@ -36,6 +36,7 @@ implementation lane starts.
 | `StoreRetention.tla` | Tiered pack retention: commits, cuts and their publication, pins and forks, Snapshots and their leases, the candidate queue, Tiered-idle cuts, the compaction probe, promotion of a historical Snapshot, demotion Tiered → Memory, AP16 Remove, the export lease and its copy, a projector image carried as a Snapshot's tail base (`WithTail`), crash and reopen between any two steps. |
 | `StoreCatchUp.tla` | Export catch-up and install over a Tiered index across a demotion and a rebuild (§3.5a, §13.10a, §13.7 D-D7-5), the holder's own replay and fold, and recovery of a commit prefix at or past the last acknowledged ticket. |
 | `StoreJanitor.tla` | Host-stream retirement: the §12.11.8 release rule that lets `low` pass a batch. |
+| `StoreHold.tla` | Publication holds and their export (`docs/spec/launch.md` CAC-4): retain and release cuts, member counts across two holds that share a member, an export reading its Snapshot member by member, collection, and a crash that loses an unsynced commit or an answer. The export's own writes and part order are not modelled; the Store's cut sweep covers them. |
 | `StoreStreamPark.tla` | One attached Place on one host stream: the ack rule, a claim's hold, scan and H, unhold and the removal rules (a) to (f), election, the terminal fence and the no-hold claim (§12.11.4 to §12.11.7), with the idle park and park wake (§12.11.16). See "Idle park" below. |
 | `StoreInPlace.tla` | The writer's in-place page edit (AP6, AP10) beside held Snapshots, non-owning head directory bindings, the tended cut (AP16, TEND-5: a pin, plan quanta between commits, one publish), backpressure (TEND-6), journal retirement, crash and recovery. See "In-place edit" and "The tended cut" below. |
 | `StoreFollowerCapture.tla` | Directory (log@1) follower capture retention (§13.5 "Followers"): a follower process's capture of a MANIFEST identity, its Cold reads through a cache or a pack open, the witness at the waiting boundary, O1 on a changed generation, against a writer whose rename and directory sync are separate steps, AP16 Remove and out-of-band damage. |
@@ -93,6 +94,10 @@ Each TLA+ module takes a `Rules` constant naming the reading of the spec it chec
 | `NoFalseAbsent` | §13.5 "Followers", Decide a Cold read | `Corrupt(Absent)` only for a pack that was damaged, never for one AP16 removed after a newer durable generation: the witness is taken after the pack open. |
 | `CaptureDurable` | §13.5 "Followers", Capture; §3.3b O1 | A follower captures only a durable MANIFEST. |
 | `FloorDurable` | §13.5 "Followers", Ordering | The follower's floor is never above the durable generation. |
+| `AcquiredWhole` | CAC-4 | An open export's Snapshot has its hold and every member, because the hold row and the Snapshot are one read. |
+| `ExportReads` | CAC-4 | An acquired export never misses a member, whatever is released or collected meanwhile. |
+| `ReleasedStaysGone` | CAC-4 | No later version resolves a released reference, after recovery and after a new hold on the same root included. |
+| `HeldKept` | CAC-4 | Every live hold's members are stored, in the owner's version and in the one recovery opens, and each member counts its holds. |
 | `HeadBatchesKept` | §12.11.8 Invariants and the release rule | No batch a Place's head contains (`live` or `sealed`) is below `low`. |
 | `AckedDurable` (`StoreStreamPark`) | §12.11.4 Lemma 1; §12.11.5 Lemma 2; §12.11.16 Lemma 3 | Every frame acked `Ok` is in the history the Place's head names: its settled part, its sealed tails through their cutoffs, and its live tail. |
 | `ClaimVisible` | §12.11.4 ack rule; §12.11.16 "The check is the head" | While the service serves an open Place at an epoch below its head's, the register holds a row for that epoch. It fails for a wake admitted on the register body. |
@@ -129,6 +134,7 @@ witnesses still hold, but their state counts predate it.
 | `StoreCatchUp` v2161 | no error; 577,192 distinct states, depth 15, about 7 s |
 | `StoreCatchUp` v2157 | `SupersedePremise`, `NoFalseCorrupt` and `BackfillNoneEmpty` violated: 3150 F1 (`traces/catchup-f1-*.txt`) |
 | `StoreJanitor` | no error; 229,799 distinct states, depth 19, 2 s |
+| `StoreHold` (`hold`: two closures sharing a member, two live holds, six versions, one export, one crash) | no error; 402,508 distinct states, depth 23, 7 s on 2 workers. Its 4 mutants are caught and its 2 witnesses reached, each in under 3 s |
 | `StoreStreamPark` lease_head, no park (`stream`) | no error; 38,580 distinct states, depth 24, 2 s on 2 workers |
 | `StoreStreamPark` lease_head (`park`: three frames, two claimants, one election, one park) | no error; 6,509,488 distinct states, depth 35, about 2 min on 2 workers |
 | `StoreStreamPark` lease_head, two parks and two unhold settles (`--deep`, `park_twice`) | no error; 26,340,042 distinct states, depth 40, about 8 min on 2 workers |
