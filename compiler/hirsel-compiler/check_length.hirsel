@@ -167,7 +167,8 @@ fn named_length(
     if !types.is_integer(ty) {
         return Error(refuse(m, at, "SEM-9", ir.cat3("constant `", named, "` cannot be an Inline length: its type is not an integer type")))
     }
-    if let Some(why) = length_shape(m, def.unit, def.value, 0) {
+    let mut seen: List[u32] = [k]
+    if let Some(why) = length_shape(m, mut seen, def.unit, def.value) {
         return Error(refuse(m, at, "SEM-9", ir.cat4("constant `", named, "` cannot be an Inline length: ", why)))
     }
     constant_item(m, mut c, k)?
@@ -192,10 +193,7 @@ const CALLS_FUNCTION: String = "its initialiser calls a function, so it is compu
 // Why initialiser `e` of a constant in `unit` is not a length constant's, or None when it
 // holds only integer literals, operators and other length constants. A cycle is left to the
 // constant's own check.
-fn length_shape(m: source.syntax.Module, unit: u32, e: source.syntax.ExprId, depth: u64) -> Option[String] {
-    if depth > 64 {
-        return None
-    }
+fn length_shape(m: source.syntax.Module, mut seen: List[u32], unit: u32, e: source.syntax.ExprId) -> Option[String] {
     let more = "its initialiser holds more than integer literals, operators and other length constants"
     if e.index == source.syntax.NO_BODY { return Some(more) }
     match source.syntax.expr(m, e) {
@@ -204,18 +202,15 @@ fn length_shape(m: source.syntax.Module, unit: u32, e: source.syntax.ExprId, dep
         } else {
             Some(more)
         },
-        Unary(operand: x, ..) => length_shape(m, unit, x, depth),
+        Unary(operand: x, ..) => length_shape(m, mut seen, unit, x),
         Binary(..) => {
             for x in source.syntax.chained(m, e) {
-                if let Some(why) = length_shape(m, unit, x, depth) { return Some(why) }
+                if let Some(why) = length_shape(m, mut seen, unit, x) { return Some(why) }
             }
             None
         }
         Name(token: t) => match constant_in(m, unit, t) {
-            Some(k) => {
-                let def = m.constants[int.widen(k)]
-                length_shape(m, def.unit, def.value, depth + 1)
-            }
+            Some(k) => named_shape(m, mut seen, k),
             None => Some(more),
         },
         Field(base: b, name: t) => {
@@ -228,12 +223,80 @@ fn length_shape(m: source.syntax.Module, unit: u32, e: source.syntax.ExprId, dep
             let Some(k) = constant_in(m, u, t) else {
                 return Some(more)
             }
-            let def = m.constants[int.widen(k)]
-            length_shape(m, def.unit, def.value, depth + 1)
+            named_shape(m, mut seen, k)
         }
         Call(..) => Some(CALLS_FUNCTION),
         _ => Some(more),
     }
+}
+
+// The most constants that a length's shape reads, and expressions that its early value does.
+const LENGTH_STEPS: u64 = 4096
+
+// `length_shape` of constant `k`, read once however often the length names it.
+fn named_shape(m: source.syntax.Module, mut seen: List[u32], k: u32) -> Option[String] {
+    if list.len(seen) >= LENGTH_STEPS || list.contains(seen, k) {
+        return None
+    }
+    list.push(mut seen, k)
+    let def = m.constants[int.widen(k)]
+    length_shape(m, mut seen, def.unit, def.value)
+}
+
+// The value of `Inline` length `a` before anything is checked, or None where it has none.
+// A length no check accepts can still have one: that check refuses the type.
+fn written_length(m: source.syntax.Module, a: source.syntax.TypeId) -> Option[u64] {
+    let (unit, t) = match source.syntax.type_expr_of(m, a) {
+        Named(name: t, args: r) if r.len == 0 => {
+            if source.lex.kind_of(source.syntax.token(m, t)) == source.lex.INTEGER { return written_integer(m, t) }
+            (token_unit(m, t)?, t)
+        }
+        Qualified(module: q, name: t, args: r) if r.len == 0 => (unit_named(m, token_unit(m, q)?, (q, t - 2))?, t),
+        _ => return None,
+    }
+    let def = m.constants[int.widen(constant_in(m, unit, t)?)]
+    let mut steps = LENGTH_STEPS
+    written_value(m, mut steps, def.unit, def.value)
+}
+
+// The value of the integer literal at token `t`, at the type its suffix names or else `u64`.
+fn written_integer(m: source.syntax.Module, t: u32) -> Option[u64] {
+    let k = source.syntax.token(m, t)
+    if source.lex.kind_of(k) != source.lex.INTEGER { return None }
+    let suffix = source.number.suffix_type(m.source, source.lex.span_of(k))
+    match source.number.integer(m.source, k, if suffix == 0 { source.number.U64 } else { suffix }, false) {
+        Ok(v) => Some(source.number.word(v)),
+        Error(_) => None,
+    }
+}
+
+// Every expression visited takes one of `steps`, so constants that name themselves have no value.
+fn written_value(m: source.syntax.Module, mut steps: u64, unit: u32, e: source.syntax.ExprId) -> Option[u64] {
+    if steps == 0 || e.index == source.syntax.NO_BODY { return None }
+    steps -= 1
+    let (u, t) = match source.syntax.expr(m, e) {
+        Literal(token: t) => return written_integer(m, t),
+        Binary(..) => {
+            let operators = source.syntax.chain(m, e)
+            let mut x = written_value(m, mut steps, unit, source.syntax.chain_start(m, e))?
+            let mut k = list.len(operators)
+            while k > 0 {
+                k -= 1
+                let Binary(op: op, right: r, ..) = source.syntax.expr(m, operators[k]) else { return None }
+                let y = written_value(m, mut steps, unit, r)?
+                x = evaluate(op, types.U64, x, y)?
+            }
+            return Some(x)
+        }
+        Name(token: t) => (unit, t),
+        Field(base: b, name: t) => {
+            let Name(token: q) = source.syntax.expr(m, b) else { return None }
+            (unit_named(m, unit, (q, q))?, t)
+        }
+        _ => return None,
+    }
+    let def = m.constants[int.widen(constant_in(m, u, t)?)]
+    written_value(m, mut steps, def.unit, def.value)
 }
 
 // The source spelling of type `a`'s name.
