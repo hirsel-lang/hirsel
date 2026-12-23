@@ -218,6 +218,22 @@ one that refuses the grant leaves the package `uncovered`, with no test credited
 Exec tests always execute. `untracked=N` counts the packages with Exec tests that the plan did not
 select. They are neither covered nor part of `uncovered`.
 
+### Secret tests
+
+A test that takes a `Secret` runs only when its package's binding is approved by name, as the
+manifest declares it:
+
+```bash
+hirsel_ci dev run origin/main --grant Net --grant Telemetry \
+  --secret 'core/programs/platform kek=file:fixtures/edge-ticket-kek.bin wrap'
+```
+
+The binding must be a `File` that names a tracked regular file inside the package. A binding from the
+environment or a sealed credential cannot be approved here. The run passes the approval on as
+Hirsel's own `--grant Secret:…` for that package alone, and the manifest still decides which tests
+receive it. The runner never reads or prints the file's contents. Without a matching approval for
+every Secret its tests declare, the package is `uncovered`. Secret tests always execute.
+
 ### Compiler and library changes
 
 A change to `core/core`, a toolchain library, `compiler/`, `runtime/`, `config/schema/` or
@@ -247,7 +263,7 @@ Members of the `compiler/` workspace run in place. Those that use a generated un
 ### Uncovered parts
 
 A run also exits unsuccessfully when part of its plan is `uncovered`: a command that ran out of
-time, a grant that is not approved, Exec tests without a matching approval, tests that need a generated fixture or a missing
+time, a grant that is not approved, Exec or Secret tests without a matching approval, tests that need a generated fixture or a missing
 input (the plan names it), a missing lock (the plan prints the command that writes it), or a changed
 kit input that the kit does not hold. Check those parts with the commands above.
 
