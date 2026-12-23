@@ -985,6 +985,7 @@ fn measured(
         attempts,
     )
         ?=> |why| Invalid("\(label): \(why)")
+    keep_images(env, base, runs)?
     record_all(env, records)
 }
 
@@ -1487,8 +1488,62 @@ fn input(
         if i.families[k].id == suites.systems.ROUTE {
             i.families[k].notes = [string.from(suites.pair.RSA_CAVEAT)]
         }
+        for r in 0u64 .. list.len(i.families[k].rows) {
+            if i.families[k].rows[r].metric == "size_total" {
+                i.families[k].rows[r].eligible = grown(env, i.families[k].rows[r].eligible)
+            }
+        }
     }
     Ok(i)
+}
+
+/// Where the contents of measured images are kept, each under its evidence digest.
+const IMAGES: String = "images"
+
+const CONTENTS_MAX: u64 = 16777216u64
+
+fn image_of(env: Env, evidence: Option[String]) -> Option[host.image.Contents] waits {
+    let Some(name) = evidence else {
+        return None
+    }
+    let Ok(d) = std.dir.narrow(env.data, IMAGES) else {
+        return None
+    }
+    let Ok(text) = need_text(d, name, CONTENTS_MAX) else {
+        return None
+    }
+    result.ok(host.image.parse_contents(text))
+}
+
+/// The size `e` with what grew since the value it is judged against, when both images' contents
+/// were kept.
+fn grown(env: Env, e: Option[board.board.Eligible]) -> Option[board.board.Eligible] waits {
+    let Some(e) = e else {
+        return None
+    }
+    let mut out = clone(e)
+    if let (
+        Some(before),
+        Some(after),
+    ) = (image_of(env, e.baseline_evidence), image_of(env, e.evidence)) {
+        out.grew = host.artifact.grew(before, after, 3u64)
+    }
+    Some(take out)
+}
+
+/// Keeps what the image behind a recorded value holds, so a later one can say what grew.
+fn keep_image(env: Env, dir: Dir, name: String, evidence: String) -> Result[(), Fail] waits {
+    if result.is_err(std.dir.stat(dir, name)) {
+        return Ok(())
+    }
+    put(subdir(env.data, IMAGES)?, evidence, need_text(dir, name, CONTENTS_MAX)?)
+}
+
+fn keep_images(env: Env, base: Dir, runs: List[Verified]) -> Result[(), Fail] waits {
+    for v in runs {
+        keep_image(env, base, "\(v.row)/contents", v.evidence)?
+    }
+    Ok(())
 }
 
 /// Status: publish the next generation to the site and PERF.md, then acknowledge it. An
@@ -3100,7 +3155,14 @@ fn verify_compile_local(
     let response = need_text(dir, "response.json", 16777216u64)?
     let counts = need_text(dir, "counts", 65536u64)?
     let rss = need_text(dir, "rss", 4096u64)?
-    let b = runners.compile.read(mode, response, counts, rss) ?=> |why| Invalid("\(id): \(why)")
+    let artifact = need_text(dir, "artifact", 65536u64)?
+    let b = runners.compile.read(mode, response, counts, rss, artifact)
+        ?=> |why| Invalid("\(id): \(why)")
+    let held = host.image.parse_contents(need_text(dir, "contents", CONTENTS_MAX)?)
+        ?=> |why| Invalid("\(id): \(why)")
+    if b.artifact.image != Some(clone(held.image)) {
+        return Error(Invalid("\(id): the image's contents and its record name different files"))
+    }
     let metrics = runners.compile.metrics(b) ?=> |why| Invalid("\(id): \(why)")
     let m = model.identity.Method(
         workload: clone(id),
@@ -3115,6 +3177,10 @@ fn verify_compile_local(
             model.wire.Pin(name: "cpus", value: runners.compile.cpus(jobs)),
             model.wire.Pin(name: "profile", value: "release"),
             model.wire.Pin(name: "workload", value: runners.compile.workload(mode, jobs)),
+            model.wire.Pin(
+                name: "artifact_policy",
+                value: host.artifact.policy_text(Some(clone(b.artifact))),
+            ),
         ],
     )
     Ok(Verified(
@@ -3124,7 +3190,9 @@ fn verify_compile_local(
         metrics: metrics,
         evidence: std
             .sha256
-            .hex(string.as_bytes("\(response)\u{1f}\(counts)\u{1f}\(rss)\u{1f}\(cpuinfo)")),
+            .hex(string.as_bytes(
+            "\(response)\u{1f}\(counts)\u{1f}\(rss)\u{1f}\(cpuinfo)\u{1f}\(artifact)",
+        )),
     ))
 }
 
@@ -3561,6 +3629,7 @@ fn run_portable(
         ?=> |why| Invalid("\(label): \(why)")
     let mut ran: List[String] = list.new()
     let mut attempts: List[Attempted] = list.new()
+    let mut images: List[(String, String)] = list.new()
     for x in readings {
         let Some(r) = declared_row(registry.rows(), x.row) else {
             return Error(Invalid("\(label): \(x.row) is not a declared row"))
@@ -3574,8 +3643,11 @@ fn run_portable(
             method: method_of(x.row, suites.portable.method(r, x), ev.commit)
                 ?=> |why| Invalid("\(label): \(why)"),
             metrics: clone(x.metrics),
-            evidence: clone(digest),
+            evidence: std.sha256.hex(string.as_bytes("\(digest)\u{1f}\(x.row)\u{1f}\(x.engine)")),
         )
+        if let Some(a) = x.artifact {
+            list.push(mut images, ("contents/\(a.sha256)", clone(v.evidence)))
+        }
         list.push(mut attempts, dated(env, label, v, x.measured_at)?)
     }
     let selected = if whole {
@@ -3584,6 +3656,9 @@ fn run_portable(
         clone(ran)
     }
     admissible(registry.rows(), selected, d, ev.host, ran) ?=> |why| Invalid("\(label): \(why)")
+    for (name, evidence) in images {
+        keep_image(env, base, name, evidence)?
+    }
     let generation = record_runs(env, p, ev, label, attempts)?
     Ok(said(
         "recorded \(list.len(attempts)) engine rows of \(list.len(ran)) portable rows at \(ev.commit) on \(ev.host), generation \(generation)\n",
@@ -3948,6 +4023,7 @@ pub fn run(
             attempts,
         )
             ?=> |why| Invalid("run \(suite): \(why)")
+        keep_images(env, base, runs)?
         let generation = record_all(env, records)?
         return Ok(said(
             "recorded \(list.len(picked)) \(suite) rows at \(ev.commit) on \(ev.host), generation \(generation)\n",

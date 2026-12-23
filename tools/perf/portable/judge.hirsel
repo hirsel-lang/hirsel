@@ -1,13 +1,13 @@
 // What a run's samples say: each metric's number, whether the sample was valid, how it
 // compares with a baseline, and the two documents the runner writes.
 
-pub const RESULT_SCHEMA: String = "hirsel.perf.result/2"
+pub const RESULT_SCHEMA: String = "hirsel.perf.result/3"
 
-/// One finished launch of one engine: what the runner measured around it, the SHA-256 of the
-/// row's artifact, and what it printed.
+/// One finished launch of one engine: what the runner measured around it, the row's artifact as
+/// the launch left it, and what it printed.
 pub type Sample {
     around: List[(workload.Source, f64)],
-    artifact: Option[String],
+    artifact: Option[host.artifact.Artifact],
     stdout: String
 }
 
@@ -43,6 +43,16 @@ pub type Value {
     verdict: Verdict
 }
 
+/// An engine's artifact beside the newest one its row left under the same workload files and
+/// tools. `unlike` says why their sizes do not compare.
+pub type Sized {
+    now: host.artifact.Artifact,
+    before: Option[(String, host.artifact.Artifact)],
+    unlike: Option[String],
+    /// The sections and functions that made it larger, where both files' contents were kept.
+    grew: List[String]
+}
+
 pub type Outcome {
     workload: String,
     row: String,
@@ -62,6 +72,7 @@ pub type Outcome {
     status: Status,
     why: String,
     values: List[Value],
+    artifact: Option[Sized],
     /// What a row without numbers last measured.
     last_ok: List[Past]
 }
@@ -109,13 +120,50 @@ pub type Past {
     measured_at: Option[u64],
     metric: String,
     unit: String,
-    value: f64
+    value: f64,
+    /// `policy_text` of the row's artifact, empty without one.
+    policy: String
+}
+
+pub type PastArtifact {
+    row: String,
+    engine: String,
+    digest: String,
+    tools: String,
+    commit: String,
+    artifact: host.artifact.Artifact
 }
 
 /// The ok measurements of earlier results, in time order.
 pub type Baseline {
     setting: Option[String],
-    values: List[Past]
+    values: List[Past],
+    artifacts: List[PastArtifact]
+}
+
+/// `now` against the newest artifact of its row and engine that the same workload files and
+/// tools left.
+pub fn sized(
+    row: String,
+    engine: String,
+    digest: String,
+    tools: String,
+    past: Option[Baseline],
+    now: host.artifact.Artifact,
+) -> Sized {
+    let mut before: Option[(String, host.artifact.Artifact)] = None
+    if let Some(b) = past {
+        for p in b.artifacts {
+            if p.row == row && p.engine == engine && p.digest == digest && p.tools == tools {
+                before = Some((clone(p.commit), clone(p.artifact)))
+            }
+        }
+    }
+    let unlike = match before {
+        Some((_, b)) => host.artifact.unlike(now, b),
+        None => None,
+    }
+    Sized(now: clone(now), before: take before, unlike: take unlike, grew: list.new())
 }
 
 pub fn status_text(s: Status) -> String {
@@ -620,10 +668,10 @@ fn read_in[in r](
             continue
         }
         if path == workload.ARTIFACT {
-            let Some(digest) = s.artifact else {
+            let Some(a) = s.artifact else {
                 return Error(string.from("no artifact was recorded"))
             }
-            list.push(mut same, clone(digest))
+            list.push(mut same, clone(a.sha256))
             continue
         }
         let Some(x) = at_path(doc, path) else {
@@ -882,7 +930,7 @@ fn weigh(worse: f64, sigma: Option[f64]) -> (Verdict, u64) {
 }
 
 /// The values of one engine's row against the baseline. Only the same workload files and tools
-/// in the same setting compare. A counted `workload.DECIDING` decides: it regresses on a
+/// in the same setting compare, and a size only with one of the same `policy`. A counted `workload.DECIDING` decides: it regresses on a
 /// significant loss that matters. Time and cycles beyond their limit then regress only with it,
 /// and are inconclusive without it.
 pub fn judge(
@@ -894,6 +942,7 @@ pub fn judge(
     past: Option[Baseline],
     metrics: List[workload.Metric],
     samples: List[List[f64]],
+    policy: String,
 ) -> (Status, String, List[Value]) {
     let mut values: List[Value] = list.new()
     let mut lost = string.new()
@@ -907,6 +956,10 @@ pub fn judge(
             list.push(mut xs, s[i])
         }
         let value = median(xs)
+        let size = match m.source {
+            Section(_) => true,
+            _ => false,
+        }
         let mut earlier: List[f64] = list.new()
         if let Some(b) = past {
             for p in b.values {
@@ -915,7 +968,8 @@ pub fn judge(
                     && p.engine == engine
                     && p.metric == m.name
                     && p.digest == digest
-                    && p.tools == tools {
+                    && p.tools == tools
+                    && (!size || p.policy == policy) {
                     list.push(mut earlier, p.value)
                 }
             }
@@ -1304,6 +1358,18 @@ pub fn result_json(r: Report) -> String {
             std.json.end_object(mut b)
         }
         std.json.end_array(mut b)
+        if let Some(a) = o.artifact {
+            std.json.builder_key(mut b, "artifact")
+            host.artifact.write(mut b, a.now)
+            if let Some((commit, before)) = a.before {
+                std.json.builder_field_str(mut b, "artifact_before_commit", commit)
+                std.json.builder_key(mut b, "artifact_before")
+                host.artifact.write(mut b, before)
+            }
+            if let Some(why) = a.unlike {
+                std.json.builder_field_str(mut b, "artifact_incomparable", why)
+            }
+        }
         if !list.is_empty(o.last_ok) {
             std.json.builder_key(mut b, "last_ok")
             std.json.begin_array(mut b)
@@ -1358,45 +1424,76 @@ pub fn result_json(r: Report) -> String {
     std.json.finish_builder(take b)
 }
 
-fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, std.json.FieldError] {
+const BAD_FIELD: String = "a field is missing or has another type"
+
+fn text(x: std.json.Json, key: String) -> Result[String, String] {
+    let text = std.json.text_field(x, key) ?=> |_| string.from(BAD_FIELD)
+    Ok(text)
+}
+
+fn past_values[in r](doc: std.json.Json in r) -> Result[Baseline, String] {
     let mut values: List[Past] = list.new()
-    let rows = std.json.array_field(doc, "rows")?
+    let mut artifacts: List[PastArtifact] = list.new()
+    let rows = std.json.array_field(doc, "rows") ?=> |_| string.from(BAD_FIELD)
     for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
         let Some(x) = std.json.array_get(rows, i) else {
             break
         }
-        if std.json.text_field(x, "status")? != "ok" {
+        if text(x, "status")? != "ok" {
             continue
         }
         let measured_at = match std.json.field(x, "measured_at") {
-            Some(_) => Some(std.json.u64_field(x, "measured_at")?),
+            Some(_) => {
+                let at = std.json.u64_field(x, "measured_at") ?=> |_| string.from(BAD_FIELD)
+                Some(at)
+            },
             None => None,
         }
-        let ms = std.json.array_field(x, "metrics")?
+        let left = match std.json.field(x, "artifact") {
+            Some(a) => Some(host.artifact.parse(a)?),
+            None => None,
+        }
+        let policy = host.artifact.policy_text(left)
+        if let Some(a) = left {
+            list.push(
+                mut artifacts,
+                PastArtifact(
+                    row: text(x, "row")?,
+                    engine: text(x, "engine")?,
+                    digest: text(x, "workload_sha256")?,
+                    tools: text(x, "tools")?,
+                    commit: text(x, "commit")?,
+                    artifact: clone(a),
+                ),
+            )
+        }
+        let ms = std.json.array_field(x, "metrics") ?=> |_| string.from(BAD_FIELD)
         for j in 0u64 .. option.unwrap_or(std.json.array_len(ms), 0u64) {
             if let Some(m) = std.json.array_get(ms, j) {
+                let value = std.json.f64_field(m, "value") ?=> |_| string.from(BAD_FIELD)
                 list.push(
                     mut values,
                     Past(
-                        row: std.json.text_field(x, "row")?,
-                        engine: std.json.text_field(x, "engine")?,
-                        digest: std.json.text_field(x, "workload_sha256")?,
-                        tools: std.json.text_field(x, "tools")?,
-                        commit: std.json.text_field(x, "commit")?,
+                        row: text(x, "row")?,
+                        engine: text(x, "engine")?,
+                        digest: text(x, "workload_sha256")?,
+                        tools: text(x, "tools")?,
+                        commit: text(x, "commit")?,
                         measured_at: measured_at,
-                        metric: std.json.text_field(m, "name")?,
-                        unit: std.json.text_field(m, "unit")?,
-                        value: std.json.f64_field(m, "value")?,
+                        metric: text(m, "name")?,
+                        unit: text(m, "unit")?,
+                        value: value,
+                        policy: clone(policy),
                     ),
                 )
             }
         }
     }
     let setting = match std.json.field(doc, "setting") {
-        Some(_) => Some(std.json.text_field(doc, "setting")?),
+        Some(_) => Some(text(doc, "setting")?),
         None => None,
     }
-    Ok(Baseline(setting: setting, values: values))
+    Ok(Baseline(setting: setting, values: values, artifacts: artifacts))
 }
 
 /// The ok measurements of an earlier result.json.
@@ -1408,10 +1505,7 @@ pub fn baseline(raw: String) -> Result[Baseline, String] {
         if std.json.text_field(doc, "schema") != Ok(string.from(RESULT_SCHEMA)) {
             return Error("not a \(RESULT_SCHEMA) document")
         }
-        match past_values(doc) {
-            Ok(b) => Ok(b),
-            Error(_) => Error("a field is missing or has another type"),
-        }
+        past_values(doc)
     }
 }
 
@@ -1419,14 +1513,18 @@ pub fn baseline(raw: String) -> Result[Baseline, String] {
 /// later value of the same row, engine and metric follows an earlier one.
 pub fn newest(results: List[Baseline], here: Option[String]) -> Baseline {
     let mut values: List[Past] = list.new()
+    let mut artifacts: List[PastArtifact] = list.new()
     for b in results {
         if comparable(b, here) {
             for p in b.values {
                 list.push(mut values, clone(p))
             }
+            for a in b.artifacts {
+                list.push(mut artifacts, clone(a))
+            }
         }
     }
-    Baseline(setting: clone(here), values: values)
+    Baseline(setting: clone(here), values: values, artifacts: artifacts)
 }
 
 fn fixed(x: f64, digits: u64) -> String {
@@ -1551,6 +1649,135 @@ fn shared(r: Report) -> Option[(String, Option[u64])] {
     one
 }
 
+/// Every size of each artifact beside the one before it. A size the file's format cannot tell is
+/// a dash. Rows that left or ran the same bytes name each other, so their times, memory and
+/// sizes read as one candidate's.
+fn artifacts_text(mut out: String, r: Report) {
+    let names = host.artifact.size_names()
+    let mut table = string.new()
+    let mut notes = string.new()
+    for o in r.outcomes {
+        let Some(a) = o.artifact else {
+            continue
+        }
+        let id = "\(o.workload)/\(o.row) \(o.engine)"
+        let mut same: List[String] = list.new()
+        for p in r.outcomes {
+            let other = "\(p.workload)/\(p.row) \(p.engine)"
+            if let Some(x) = p.artifact {
+                if x.now.sha256 == a.now.sha256 && other != id {
+                    list.push(mut same, take other)
+                }
+            }
+        }
+        let against = match a.before {
+            None => string.from("—"),
+            Some((commit, b)) => match a.unlike {
+                Some(why) => "incomparable with \(short(commit)): \(why)",
+                None => "\(signed(b.total, a.now.total)) from \(short(commit))",
+            },
+        }
+        string.push(
+            mut table, "| \(id) | \(string.slice(a.now.sha256, 0, 12)) | \(a.now.total) | \(cell(against)) |",
+        )
+        let sizes = host.artifact.sizes(a.now)
+        for name in names {
+            if name != "total" {
+                string.push(mut table, " \(shown_size(value_of(sizes, name))) |")
+            }
+        }
+        let shared = if list.is_empty(same) {
+            string.from("—")
+        } else {
+            joined(same)
+        }
+        string.push(mut table, " \(cell(shared)) |\n")
+        if let (Some((_, b)), None) = (a.before, a.unlike) {
+            if a.now.total > b.total {
+                let parts = if list.is_empty(a.grew) {
+                    grown(b, a.now)
+                } else {
+                    clone(a.grew)
+                }
+                string.push(
+                    mut notes, "- \(id) grew \(signed(b.total, a.now.total)): \(joined(parts))\n",
+                )
+            }
+        }
+    }
+    if string.is_empty(table) {
+        return
+    }
+    string.push(
+        mut out,
+        "\nSizes in bytes, read from each finished file after its timer stopped. `without_debug` is a diagnostic: the length without embedded debug information, which the file keeps. `companions` are the files shipped beside it.\n\n| Artifact of | SHA-256 | total | vs baseline |",
+    )
+    let mut rule = string.from("|---|---|---:|---|")
+    for name in names {
+        if name != "total" {
+            string.push(mut out, " \(name) |")
+            string.push(mut rule, "---:|")
+        }
+    }
+    string.push(mut out, " Same file as |\n\(rule)---|\n\(table)")
+    if !string.is_empty(notes) {
+        string.push(mut out, "\n\(notes)")
+    }
+}
+
+fn joined(words: List[String]) -> String {
+    let mut out = string.new()
+    std.string.join(mut out, words, ", ")
+    out
+}
+
+fn value_of(sizes: List[(String, u64)], name: String) -> Option[u64] {
+    for (known, n) in sizes {
+        if known == name {
+            return Some(n)
+        }
+    }
+    None
+}
+
+fn shown_size(n: Option[u64]) -> String {
+    match n {
+        Some(n) => "\(n)",
+        None => string.from("—"),
+    }
+}
+
+fn signed(before: u64, after: u64) -> String {
+    if after < before {
+        "-\(before - after)"
+    } else {
+        "+\(after - before)"
+    }
+}
+
+/// The parts of the file that grew, largest growth first.
+fn grown(before: host.artifact.Artifact, after: host.artifact.Artifact) -> List[String] {
+    let old = host.artifact.sizes(before)
+    let mut parts: List[(String, u64)] = list.new()
+    for (name, n) in host.artifact.sizes(after) {
+        let was = option.unwrap_or(value_of(old, name), 0u64)
+        if n > was && !list.contains(["total", "without_debug", "zero_fill", "companions"], name) {
+            list.push(mut parts, (clone(name), n - was))
+        }
+    }
+    list.sort(
+        mut parts,
+        fn(x: (String, u64), y: (String, u64)) -> Order {
+            order.compare(y.1, x.1)
+        },
+    )
+    let mut out: List[String] = list.new()
+    for (name, n) in parts {
+        list.push(mut out, "\(name) +\(n)")
+    }
+    out
+}
+
 /// What every row shares stands above the table; the rows carry their commit and times only
 /// when they differ.
 pub fn report_text(r: Report) -> String {
@@ -1652,6 +1879,7 @@ pub fn report_text(r: Report) -> String {
         std.string.join(mut names, unselected, ", ")
         string.push(mut out, "\nNot run, because they were not selected: \(names).\n")
     }
+    artifacts_text(mut out, r)
     let tiers = means(r.outcomes)
     if !list.is_empty(tiers) {
         string.push(

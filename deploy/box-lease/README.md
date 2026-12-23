@@ -43,7 +43,8 @@ handles one request per run:
 - A compile row runs several such units in one run folder: `tar` for the commit's
   toolchain, `tar` for its compiler sources, then one release build of
   `hirsel-compiler`, which alone is counted (`response.json`, `counts`, `rss`,
-  `cpuinfo`). One job runs on CPU 4 and four jobs on CPUs 4, 6, 8 and 10. An edit row
+  `cpuinfo`). Once it has ended, the lease reads the compiler it left for its sizes
+  (`artifact`) and for what each section and function holds (`contents`). One job runs on CPU 4 and four jobs on CPUs 4, 6, 8 and 10. An edit row
   first builds once, uncounted, changes one message in the sources, and must reuse units.
 - A Wire or Place load row runs a server (CPUs 4 and 6) and its client (CPUs 12
   and 14) as two such units: once under GNU time for latency and CPU, then for one

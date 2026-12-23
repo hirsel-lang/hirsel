@@ -10,7 +10,7 @@ const WRITE: u8 = 74u8
 
 const CAPTURE_MAX: u64 = 134217728
 
-const IMAGE_MAX: u64 = 536870912
+const ARTIFACT_MAX: u64 = 536870912
 
 const RESULT_BYTES_MAX: u64 = 67108864
 
@@ -573,7 +573,33 @@ fn watch_of(env: Env, row: workload.Row) -> Watch waits {
     w
 }
 
-/// What the script and the linked image left of one launch, and the image's SHA-256.
+/// The artifact at `path` and the files shipped beside it, whose names start with its own. What
+/// it holds is kept in the folder `kept` under its digest.
+fn finished(env: Env, path: String, kept: String) -> Result[host.artifact.Artifact, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(env.root, mut raw, below(path), ARTIFACT_MAX)
+        ?=> |_| "cannot read the artifact \(path)"
+    let Some((dir, name)) = string.rsplit_once(path, "/") else {
+        return Error("the artifact \(path) is not in a folder")
+    }
+    let mut beside: List[(String, u64)] = list.new()
+    for other in names(env, string.from(dir))? {
+        if string.starts_with(other, "\(name).") {
+            let at = "\(dir)/\(other)"
+            let info = std.dir.stat(env.root, below(at)) ?=> |_| "cannot read \(at)"
+            list.push(mut beside, (clone(other), info.size))
+        }
+    }
+    let (a, held) = host.artifact.read(raw, take beside) ?=> |why| "\(path): \(why)"
+    if let Some(c) = held {
+        directory(env, kept)?
+        save(env, kept, a.sha256, host.image.contents_text(c))?
+    }
+    Ok(a)
+}
+
+/// What the script left of one launch, and the artifact it left. The launch has ended, so
+/// nothing here is in its time, counts or memory.
 fn recorded(
     env: Env,
     row: workload.Row,
@@ -581,7 +607,7 @@ fn recorded(
     side: String,
     wall_ns: f64,
     vars: List[(String, String)],
-) -> Result[(List[(workload.Source, f64)], Option[String]), String] waits {
+) -> Result[(List[(workload.Source, f64)], Option[host.artifact.Artifact]), String] waits {
     let mut out: List[(workload.Source, f64)] = [(Wall, wall_ns)]
     if watch.rss {
         list.push(mut out, (PeakRss, side_number(env, side, "rss")? * 1024.0))
@@ -600,22 +626,15 @@ fn recorded(
     let Some(artifact) = row.artifact else {
         return Ok((out, None))
     }
-    let path = workload.fill([clone(artifact)], vars)[0]
-    let mut raw: Bytes = list.new()
-    std.file.read_bounded(env.root, mut raw, below(path), IMAGE_MAX)
-        ?=> |_| "cannot read the artifact \(path)"
-    let total: f64 = float.from_int(list.len(raw))
-    list.push(mut out, (Section("total"), total))
-    if host.elf.is_elf(raw) {
-        let s = host.elf.sizes(raw)?
-        for (
-            name,
-            n,
-        ) in [("text", s.text), ("rodata", s.rodata), ("data", s.data), ("debug", s.debug)] {
-            list.push(mut out, (Section(clone(name)), float.from_int(n)))
-        }
+    let found = finished(
+        env,
+        workload.fill([clone(artifact)], vars)[0],
+        workload.fill(["{bundle}/\(PART)/contents"], vars)[0],
+    )?
+    for (name, n) in host.artifact.sizes(found) {
+        list.push(mut out, (Section(clone(name)), float.from_int(n)))
     }
-    Ok((out, Some(std.sha256.hex(raw))))
+    Ok((out, Some(take found)))
 }
 
 fn sample(
@@ -625,6 +644,7 @@ fn sample(
     dir: String,
     vars: List[(String, String)],
     mut reports: List[String],
+    mut left: Option[host.artifact.Artifact],
 ) -> Result[judge.Reading, String] waits {
     let side = "\(dir)/.runner"
     directory(env, side)?
@@ -680,6 +700,7 @@ fn sample(
             list.push(mut reading.same, clone(observation))
         }
     }
+    left = clone(got.artifact)
     Ok(reading)
 }
 
@@ -691,6 +712,7 @@ fn measure(
     work: String,
     vars: List[(String, String)],
     mut reports: List[List[String]],
+    mut left: List[Option[host.artifact.Artifact]],
 ) -> List[Result[List[List[f64]], (judge.Status, String)]] waits {
     let mut taken: List[List[List[f64]]] = list.new()
     let mut refused: List[Option[(judge.Status, String)]] = list.new()
@@ -698,6 +720,7 @@ fn measure(
         list.push(mut taken, list.new())
         list.push(mut refused, None)
         list.push(mut reports, list.new())
+        list.push(mut left, None)
     }
     let mut same: Option[List[String]] = None
     for k in 0u64 .. row.warmup + row.samples {
@@ -729,7 +752,7 @@ fn measure(
                     }
                 }
             }
-            let got = sample(env, row, row.arms[i], dir, here, mut reports[i])
+            let got = sample(env, row, row.arms[i], dir, here, mut reports[i], mut left[i])
             cleared(env, dir)
             let r = match take got {
                 Ok(take r) => take r,
@@ -945,7 +968,8 @@ fn dry_run(
             once.warmup = 0u64
             once.samples = 1u64
             let mut reports: List[List[String]] = list.new()
-            let taken = measure(env, once, work, vars, mut reports)
+            let mut left: List[Option[host.artifact.Artifact]] = list.new()
+            let taken = measure(env, once, work, vars, mut reports, mut left)
             let mut ok = true
             for i in 0u64 .. list.len(taken) {
                 if let Error((status, why)) = taken[i] {
@@ -1116,12 +1140,13 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
             }
             let mut measured: List[Result[List[List[f64]], (judge.Status, String)]] = list.new()
             let mut reports: List[List[String]] = list.new()
+            let mut left: List[Option[host.artifact.Artifact]] = list.new()
             let mut measured_at: Option[u64] = None
             let mut load: Option[f64] = None
             if option.is_none(blocked) {
                 note(env, "\(id): \(r.samples) samples of \(list.len(r.arms)) engines")
                 load = load1(env)
-                measured = measure(env, r, work, vars, mut reports)
+                measured = measure(env, r, work, vars, mut reports, mut left)
                 measured_at = Some(now_s(env))
             }
             for i in 0u64 .. list.len(r.arms) {
@@ -1159,9 +1184,30 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                             base,
                             r.metrics,
                             xs,
+                            host.artifact.policy_text(left[i]),
                         ),
                         Error((s, why)) => (s, clone(why), list.new()),
                     },
+                }
+                let artifact: Option[judge.Sized] = if list.is_empty(values) {
+                    None
+                } else {
+                    match left[i] {
+                        Some(a) => {
+                            let mut x = judge.sized(id, arm.engine, f.digest, setting, base, a)
+                            if option.is_none(x.unlike) {
+                                let was = match x.before {
+                                    Some((_, b)) => contents(env, o, b.sha256),
+                                    None => None,
+                                }
+                                if let (Some(old), Some(new)) = (was, contents(env, o, a.sha256)) {
+                                    x.grew = host.artifact.grew(old, new, GROWTH_ROWS)
+                                }
+                            }
+                            Some(take x)
+                        },
+                        None => None,
+                    }
                 }
                 list.push(
                     mut outcomes,
@@ -1197,6 +1243,7 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
                             list.new()
                         },
                         values: values,
+                        artifact: take artifact,
                     ),
                 )
             }
@@ -1214,9 +1261,39 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
     )))
 }
 
+/// The sections, and the functions, named for a file that grew.
+const GROWTH_ROWS: u64 = 5u64
+
+/// Where a run's result is put together.
+const PART: String = "work/runs/result"
+
+/// What the image with this digest holds, from this run or an earlier result.
+fn contents(env: Env, o: Options, sha256: String) -> Option[host.image.Contents] waits {
+    let mut folders: List[String] = ["\(o.bundle)/\(PART)"]
+    if let Some(p) = o.baseline {
+        if let Some((dir, _)) = string.rsplit_once(p, "/") {
+            list.push(mut folders, string.from(dir))
+        }
+    }
+    let results = "\(o.bundle)/results"
+    if let Ok(known) = names(env, results) {
+        for n in known {
+            list.push(mut folders, "\(results)/\(n)")
+        }
+    }
+    for f in folders {
+        if let Ok(text) = read(env, "\(f)/contents/\(sha256)", RESULT_BYTES_MAX) {
+            if let Ok(take c) = host.image.parse_contents(text) {
+                return Some(take c)
+            }
+        }
+    }
+    None
+}
+
 /// Writes the finished run whole: an interrupted one leaves no result.
 fn publish(env: Env, at: String, r: judge.Report, text: String) -> Result[String, String] waits {
-    let part = "\(at)/work/runs/result"
+    let part = "\(at)/\(PART)"
     directory(env, part)?
     save(env, part, "result.json", judge.result_json(r))?
     save(env, part, "report.md", text)?

@@ -59,6 +59,19 @@ when all of these are equal:
 
 The report says how many earlier results it left out.
 
+### Sizes
+
+A row that names an `artifact` has the finished file read after its timer stopped, on a fresh
+build, a cache hit and a rebuild of a missing output alike. The report lists its digest, its
+length and the length of each class of bytes, and names the other rows with the same digest, so
+that a program's compile time, memory, run time and size read as one candidate's. A size the
+file's format cannot tell is a dash, not a zero. `without_debug` is a diagnostic; the file
+itself is never stripped.
+
+Sizes compare only between files with one format, target, `basis`, symbol policy, debug
+information policy and link mode. When a file grew, the report names the sections and functions
+that grew most. `results/UNIX_TIME/contents/` keeps what each image holds for later runs.
+
 ### Noise
 
 A run never repeats, trims or drops a sample to look steady. It reports what it
@@ -231,7 +244,7 @@ workloads packed in it, so share it only with people who may see them.
   | `peak_memory` | The peak of the whole process tree, by its cgroup's `memory.peak`; not with `server` |
   | `lower_codegen` | Elapsed nanoseconds for the compiler walk, from the combined phase or the sum of its separate lower and codegen phases |
   | `counter` | `path` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
-  | `section` | `path` is `total`, `text`, `rodata`, `data` or `debug` of the ELF file the row's `artifact` names |
+  | `section` | `path` names one size of the row's `artifact`: `total`, `text`, `rodata`, `data`, `unwind`, `symbols`, `debug`, `headers`, `padding`, `other`, `zero_fill`, `without_debug` or `companions` |
   | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
 
   `percentile` takes that rank of an output array, and `per` divides by another
