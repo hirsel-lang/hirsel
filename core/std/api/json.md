@@ -134,7 +134,8 @@ without copying the schema and shapes.
 `decode_typed(format, take input, byte_limit)` reads one UTF-8 JSON value.
 The byte bound covers decoding scratch and allocations made by T's decoder.
 Record members may arrive in any order. Absent fields use their declared
-defaults, or None for optional fields. The decoder refuses duplicate and
+defaults, None for optional fields, or Absent for fields of type
+[`std.presence.Presence`](presence.md). The decoder refuses duplicate and
 unknown members. The codec's decoder still enforces `via` validation and
 duplicate map keys. An input refusal gives a byte offset and an RFC 6901
 JSON Pointer. The empty path denotes the root. A missing member's pointer names
@@ -183,6 +184,30 @@ single codec value and advances the offset past it. Use it for a value embedded
 in a larger encoding.
 Use [`http.response_typed`](http.md) to send a typed JSON response.
 
+A field of type `std.presence.Presence[T]` tells a missing key from an explicit
+`null`, as a patch needs. In every format a missing key decodes to `Absent`,
+`null` to `Null` and any other value to `Value`. The writers leave out an
+`Absent` member, write `null` for `Null` and the value for `Value`. Code that
+builds the record names every field, so it writes `Absent` out:
+
+```hirsel
+type ProfilePatch: codec {
+    name: std.presence.Presence[String],
+    email: std.presence.Presence[String],
+}
+
+// {"email":null} leaves the name as it is and clears the address.
+fn clear_email() -> Result[String, std.json.TextError] {
+    std.json.text(ProfilePatch(name: Absent, email: Null))
+}
+```
+
+Preparation refuses a `Presence[T]` whose T can itself be `null` in that format,
+through `via` or an untagged case, with `AmbiguousUntagged`. The checker
+refuses `Presence[Option[T]]` and a Presence that is not a record field.
+An `Option[T]` field keeps one meaning for both inputs: a missing key and `null`
+decode to None.
+
 `write_walked(s, binary, mut out)` appends the `typed()` JSON of one value of
 `s`'s root type, read by [`codec_walk.walk`](codec_walk.md) from the description alone.
 It renders a value written under any schema a store keeps, from
@@ -206,7 +231,7 @@ byte offset and JSON Pointer. `IgnoreUnknown` consumes and discards the value,
 still checking syntax, the same 64-container bound, and duplicate names,
 including escape-equivalent spellings. Result and sum tags remain closed.
 Both external plans read optional and defaulted fields the same way and omit
-fields whose value is None on write.
+fields whose value is None on write. The strict format writes `null` for None.
 
 `i64` and `u64` use bare exact decimals. `Map[String, V]` uses a JSON object,
 preserves insertion order on write and wire order on read, and rejects
@@ -230,7 +255,7 @@ with repeated map keys can pass the writer's framing check and lies outside
 this contract. Every reader must enforce its own byte limit on untrusted input.
 
 All three plans support structural scalars, Bytes, lists, maps, tuples, records,
-sums, options and results. Format preparation saves the logical size of each
+sums, options, results and Presence fields. Format preparation saves the logical size of each
 reachable shape. An active cycle, a codec `via` shape, or a layout walk that
 needs more than 128 active shapes yields `UnsupportedFormat` when quoted.
 Recursive decoders can allocate continuation lists, and a user-defined
@@ -410,5 +435,7 @@ return and can be reused after errors.
   and `write_typed_with` perform iterative deep codec-wire conversions with
   preflight validation before streaming callbacks and `wire_bytes_budget_with`
   to quote deep canonical read workspace. Transparent `via` layers and
-  `Option.Some` do not count as open JSON containers.
+  `Option.Some` do not count as open JSON containers. Input nested past the
+  purchased depth is refused with `Typed(Input(offset, pointer, DepthLimit))`,
+  at the bracket that opens the container.
 

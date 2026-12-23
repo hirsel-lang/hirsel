@@ -143,6 +143,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `vector` | Vectorized kernels |
 | `memory` | Allocation, reuse and pointer chasing |
 | `collections` | Original `List` and `Bytes` indexed writes, growing `push`, `push`/`pop`, `Bytes` append (fixed, dynamic, growth/shrink edges), and a held-out framed-log consumer |
+| `json.tools` | Reading and writing typed JSON: 4,096 records with `Option` fields, and with `Presence` fields that tell a missing key from `null` |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |
 
@@ -160,6 +161,12 @@ count `instructions:u` on one CPU, and the same names with `-time` measure wall 
 fan-outs of `fanout-time` and `fanout-stop-time` have four CPUs. The separate rows
 `steps-check`, `fanout-check` and `fanout-stop-check` measure nothing: they find where a refused
 loop stopped and how each item ended.
+
+The two programs of `json.tools` differ only in the type of two fields, so `typed` shows what a
+change costs programs that use typed JSON without `Presence`, and `patch` what a patch costs. Each
+engine is one direction, and `setup` is the part both pay before the first round. A round checks
+the records' sums or the text byte for byte. The document is spelled out by the program, not by the
+writer under test.
 
 `pinned` builds the same source with each bundle's compiler. Its `frozen-SHA`
 engines are the standard library's DEFLATE and Zstd as they were at that commit,

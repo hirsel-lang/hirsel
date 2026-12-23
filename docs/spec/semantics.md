@@ -439,9 +439,22 @@ tag, and the bytes that carry it, unchanged.
 **Defaults.** A field of a record whose definition declares `codec` may give a **default**
 after its type, such as `pinned: bool = false`. It can be `None` for an `Option[T]`, a literal, or `-` and an integer literal
 ([LANG-3](syntax.md#lang-3-literals)), typed by the field's type as the initializer of a
-`let` with that type is, so `n: u8 = 300` is refused at the literal. A default on a field
+`let` with that type is, so `n: u8 = 300` is refused at the literal. A field of type
+`std.presence.Presence[T]` (**Presence** below) has the default `Absent` and can declare no
+other. A default on a field
 of a definition that does not declare `codec` is refused, at the default. Construction
 never reads a default ([LANG-9](language.md#lang-9-nominal-types)); only decoding does.
+
+**Presence.** `std.presence.Presence[T]`, whose variants are `Absent`, `Null` and
+`Value(T)`, says of a record field whether its key was left out, `null` or a value. It is
+known by its definition path, so another type of the same shape has none of these rules. It
+is `codec` only as the type of a field of a record that declares `codec`, and only when `T`
+is `codec` and is not `()`, an `Option` or a Presence, since the `null` of each would have
+two readings. Every other use where a `codec` type is required is refused at that use, and
+an instance of a generic record whose type arguments break the rule is refused where it is
+named. Its bytes, schema and fingerprint are those of the sum it is. A JSON format reads and
+writes the three as a missing key, `null` and the form of `T`, and refuses, when it is
+prepared, a `T` that it writes as `null`.
 
 **Override.** The one way to replace a generated codec is `via`, written in the declaration
 after its bounds: `pub opaque type Email: codec via String (to: text, from: parse) { text:
@@ -691,10 +704,9 @@ names `was`, a type argument that is not the reader's (below), and a matched typ
 not resolve. So retyping a field, renaming one
 without `was`, removing one without a tombstone, and reordering variants or inserting one
 before the last need an explicit migration program that decodes with the old declaration
-and builds values of the new one. An `Option` field has no implicit default, and `None` is
-not a literal, so it cannot be given one: an `Option[T]` field the writer lacks is `Schema`,
-as is a writer's `T` read as `Option[T]`. A reader that wants absent fields as `None` walks
-the writer's value with `std.codec_walk.walk` and builds the new value itself.
+and builds values of the new one. An `Option[T]` field has no implicit default: one that the
+writer lacks takes `None` where its declaration says `= None` and is `Schema` elsewhere. A
+writer's `T` read as `Option[T]`, and an `Option[T]` read as `Presence[T]`, are `Schema`.
 
 **Earlier names.** `was` after a field's type or after a variant gives it a name it had
 before, `name: String was title` or `Round(u64) was Circle`, once for each earlier name, and

@@ -1,7 +1,28 @@
 pub type SchemaWriteError = UnknownAnnotation(String) | DuplicateAnnotation(String)
 
-pkg fn external_shape(profile: json.Profile) -> bool noalloc {
-    profile != Strict
+// Whether `def` is `std.presence.Presence`, whose first case is a record member the object does
+// not have. Every program that uses this module carries its literals and this code, so the length
+// prefix and the path, 25 bytes in all, are compared as numbers.
+pkg fn is_presence(s: codec.Schema, def: u64) -> bool noalloc {
+    let d = codec.schema_nominal(s, def)
+    let mut first = 0u64
+    let mut middle = 0u64
+    let mut last = 0u64
+    let mut left = 25u64
+    for x in d {
+        if left == 0 {
+            break
+        }
+        left -= 1
+        first = first << 8 | middle >> 56
+        middle = middle << 8 | last >> 56
+        last = last << 8 | int.widen(x)
+    }
+    // The first byte of the length 21, its others and `std.p`, `resence.`, `Presence`.
+    d[0] == 21
+        && first == 0x7374642e70
+        && middle == 0x726573656e63652e
+        && last == 0x50726573656e6365
 }
 
 pkg fn rejects_unknown(profile: json.Profile) -> bool noalloc {
@@ -620,10 +641,8 @@ pkg fn prepare_with(
         )?
         let _ = list.set(mut shapes, node, take shape)
     }
-    let facts = shape_facts(shapes)?
-    if external_shape(profile) {
-        prepare_untagged(facts, mut shapes)?
-    }
+    let facts = shape_facts(shapes, profile != Strict)?
+    prepare_untagged(facts, mut shapes)?
     Ok(json.JsonPlan(
         description: take description,
         root,
@@ -737,11 +756,21 @@ fn compile_definition(
         }
         return Ok(Record(take fields))
     }
-    let untagged = external_shape(profile) && codec.schema_json_untagged(description, def)
+    let presence = is_presence(description, def)
+    let untagged = presence || profile != Strict && codec.schema_json_untagged(description, def)
     let mut children: List[Option[u64]] = list.new()
     if untagged {
         list.reserve(mut children, n + 6)
-        list.fill(mut children, 6, None)
+        // Every kind of a Presence but null is read as Value, so its own shape explains a refusal.
+        list.fill(
+            mut children,
+            6,
+            if presence {
+                Some(2)
+            } else {
+                None
+            },
+        )
     }
     let mut variants: List[json.Variant] = list.new()
     for _ in 0 .. n {
@@ -760,7 +789,7 @@ fn compile_definition(
             }
         }
         if untagged {
-            let child = if !live {
+            let child = if !live || presence && list.len(children) == 6 {
                 None
             } else if width == 1 {
                 Some(fields[0])
@@ -789,6 +818,9 @@ fn compile_definition(
         }
     }
     if untagged {
+        if presence {
+            children[0] = Some(1)
+        }
         Ok(Untagged(take children))
     } else {
         if renamed {
@@ -834,7 +866,7 @@ fn external_name(
     naming: json.Naming,
     name: String,
 ) -> Option[String] {
-    if !external_shape(profile) {
+    if profile == Strict {
         return None
     }
     if let Some(wire) = codec.schema_wire_name(description, def, name) {
@@ -902,6 +934,9 @@ fn prepared_dispatch(
 ) -> Result[Option[json.Shape], json.TypedError] {
     if let Untagged(table) = shapes[id] {
         let tags = dispatch(shapes, facts, json.untagged_children(table), mut masks)?
+        if facts[id].omits {
+            return Ok(None)
+        }
         let mut prepared = clone(table)
         for k in 0u64 .. 6 {
             if tags[k] != 0 {
@@ -1015,6 +1050,7 @@ fn kinds(
 // codec bytes. A DFS over those edges checks cycles and finds LEAST == 0.
 fn shape_fact(
     shapes: List[json.Shape],
+    external: bool,
     mut facts: List[json.ShapeFact],
     node: u64,
 ) -> Result[(), json.TypedError] noalloc {
@@ -1026,42 +1062,54 @@ fn shape_fact(
     facts[node].state = 1
     let mut empty = false
     let mut form = node
+    let mut omits = false
     match shapes[node] {
         Atom(op) => {
             empty = op == 0
         },
         Via(child) => {
-            shape_fact(shapes, mut facts, child)?
+            shape_fact(shapes, external, mut facts, child)?
             empty = facts[child].empty
             form = facts[child].form
+            omits = facts[child].omits
+        },
+        Optional(_) => {
+            omits = external
+        },
+        Untagged(table) => {
+            // Only a Presence has its kinds before `prepare_untagged`.
+            omits = option.is_some(table[0])
         },
         Tuple(fields) => {
             empty = true
             for field in fields {
-                shape_fact(shapes, mut facts, field)?
+                shape_fact(shapes, external, mut facts, field)?
                 empty = empty && facts[field].empty
             }
         },
         Record(fields) => {
             empty = true
             for field in fields {
-                shape_fact(shapes, mut facts, field.shape)?
+                shape_fact(shapes, external, mut facts, field.shape)?
                 empty = empty && facts[field.shape].empty
             }
         },
         _ => {},
     }
-    facts[node] = json.ShapeFact(form, empty, state: 2)
+    facts[node] = json.ShapeFact(form, empty, omits, state: 2)
     Ok(())
 }
 
-fn shape_facts(shapes: List[json.Shape]) -> Result[List[json.ShapeFact], json.TypedError] {
+fn shape_facts(
+    shapes: List[json.Shape],
+    external: bool,
+) -> Result[List[json.ShapeFact], json.TypedError] {
     let mut facts: List[json.ShapeFact] = list.with_capacity(list.len(shapes))
     for i in 0 .. list.len(shapes) {
-        list.push(mut facts, json.ShapeFact(form: i, empty: false, state: 0))
+        list.push(mut facts, json.ShapeFact(form: i, empty: false, omits: false, state: 0))
     }
     for i in 0 .. list.len(shapes) {
-        shape_fact(shapes, mut facts, i)?
+        shape_fact(shapes, external, mut facts, i)?
     }
     for s in shapes {
         match s {
