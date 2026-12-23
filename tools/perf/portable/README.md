@@ -46,7 +46,8 @@ Each finished run writes `hirsel-perf/results/UNIX_TIME/result.json` and
 with its newest ok result, or with the file given to `--baseline`. After three ok
 results it also compares with the best level the row sustained, the best median of
 three runs in a row, so losses too small for one run's limit still add up to a
-regression. Each value is the median of its samples. A row that failed or whose need
+regression. Each value is the median of its samples, and 20 samples or more also show
+their 95th percentile, which decides nothing. A row that failed or whose need
 is unmet shows no value of its own, only its last ok value with that value's commit
 and time. Results stay when the archive is unpacked again over the directory. Two values compare only
 when all of these are equal:
