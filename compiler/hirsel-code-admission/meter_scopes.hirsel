@@ -1,10 +1,17 @@
-fn scope_error() -> AdmissionError {
-    InvalidCoreIr("unbalanced local step scope")
+// Step scopes and isolates close in either order, so a level counts each:
+// step scopes in its low half, isolates in its high half.
+const ISOLATED: u64 = 0x100000000
+
+// The error for the scopes a level holds, or two levels differ in.
+fn scope_error(levels: u64) -> AdmissionError {
+    InvalidCoreIr(
+        if levels >= ISOLATED { "unbalanced isolate" } else { "unbalanced local step scope" },
+    )
 }
 
 fn send_depth(mut depths: List[Option[u64]], mut pending: List[u64], target: u64, level: u64) -> Result[(), AdmissionError] {
     if let Some(old) = depths[target] {
-        if old != level { return Error(scope_error()) }
+        if old != level { return Error(scope_error(old ^ level)) }
     } else {
         depths[target] = Some(level)
         list.push(mut pending, target)
@@ -127,7 +134,7 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
     let mut active = false
     for call in b.calls {
         let t = runtime_tag(raw, call)
-        if t == 30 || t == 31 || t == 32 || t == 145 { active = true }
+        if (t >= 27 && t <= 32) || t == 145 { active = true }
     }
     if !active { return Ok(()) }
     let n = list.len(b.blocks)
@@ -139,42 +146,55 @@ fn check_scopes(raw: Bytes, m: Module, b: LocalBody, mut d: Debit) -> Result[(),
     let mut pending: List[u64] = list.with_capacity(n)
     send_depth(mut depths, mut pending, 0, 0)?
     while let Some(bi) = list.pop(mut pending) {
-        let Some(initial) = depths[bi] else { return Error(scope_error()) }
+        let Some(initial) = depths[bi] else { return Error(scope_error(0)) }
         let mut level = initial
-        let mut entering: Option[u32] = None
+        let mut entering: Option[(u32, u64)] = None
         let block = view b.blocks[bi]
         for i in block.insts.start .. block.insts.end {
             let inst = view b.instructions[i]
+            let mut t = 255u8
+            if inst.opcode == 17 {
+                let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+                t = runtime_tag(raw, c)
+                if t == 27 || t == 30 {
+                    let scope = if t == 27 { ISOLATED } else { 1u64 }
+                    if i+1 != block.insts.end || c.results.start == c.results.end {
+                        return Error(scope_error(scope))
+                    }
+                    entering = Some((c.row.refs[c.results.start].id, scope))
+                } else if t == 28 || t == 29 {
+                    // A catch closes its isolate even when it fails.
+                    if level < ISOLATED { return Error(scope_error(ISOLATED)) }
+                    level -= ISOLATED
+                }
+            }
             if let Some(target) = fail_target(b, inst) {
                 send_depth(mut depths, mut pending, target, level)?
             } else if level != 0 && can_fail(raw, m, b, inst, mut cache, mut d)? {
-                return Error(scope_error())
+                return Error(scope_error(level))
             }
-            if inst.opcode != 17 { continue }
-            let c = view b.calls[int.widen(inst.operands.refs[0].id)]
-            let t = runtime_tag(raw, c)
-            if t == 30 {
-                if i+1 != block.insts.end || c.results.start == c.results.end { return Error(scope_error()) }
-                entering = Some(c.row.refs[c.results.start].id)
-            } else if t == 145 {
+            if t == 145 {
                 level += 1
             } else if t == 31 || t == 32 {
-                if level == 0 { return Error(scope_error()) }
+                if level % ISOLATED == 0 { return Error(scope_error(0)) }
                 level -= 1
             }
         }
         let term = view block.term
-        if let Some(v) = entering {
-            if term.opcode != 1 || term.row.refs[0].id != v { return Error(scope_error()) }
+        if let Some((v, scope)) = entering {
+            if term.opcode != 1 || term.row.refs[0].id != v { return Error(scope_error(scope)) }
         }
         let mut sent = false
         for r in term.row.refs {
             if r.kind != EdgeRef && r.kind != BlockRef { continue }
-            let next = if !sent && option.is_some(entering) { level+1 } else { level }
+            let next = match entering {
+                Some((_, scope)) if !sent => level + scope,
+                _ => level,
+            }
             send_depth(mut depths, mut pending, successor(b, r), next)?
             sent = true
         }
-        if !sent && term.opcode != 4 && level != 0 { return Error(scope_error()) }
+        if !sent && term.opcode != 4 && level != 0 { return Error(scope_error(level)) }
     }
     d.decoded = held
     Ok(())
