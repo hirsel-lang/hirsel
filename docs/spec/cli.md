@@ -452,7 +452,8 @@ receipt. Malformed or mismatched ownership records yield `unknown`.
 checks the local owner before accessing release metadata. Each option may
 appear once. The mode options are mutually exclusive, as are the release
 options. A pin accepts an exact SemVer 2.0 version with an optional leading
-`v`. Check and dry-run resolve the selected host asset and verify its checksum
+`v`. Its three numbers are at most 4294967295, and a prerelease part of digits
+alone has no leading zero, so `1.2.3-01` is refused. Check and dry-run resolve the selected host asset and verify its checksum
 row. They download no release assets and make no changes to the prefix.
 
 By default Hirsel reads the published stable channel, falling back to the

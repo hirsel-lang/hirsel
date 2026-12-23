@@ -41,7 +41,7 @@ Verify the signature before interpreting payload fields.
 
 | Field | Value |
 | --- | --- |
-| `schema`, `tag`, `commit` | Schema version, canonical `v` plus exact SemVer, and the full 40-digit lowercase Git commit ID. |
+| `schema`, `tag`, `commit` | Schema version, canonical `v` plus exact SemVer with each core number at most 4294967295, and the full 40-digit lowercase Git commit ID. |
 | `class`, `published_at` | The class the tag determines, and a positive publication instant. |
 | `sums_sha256` | SHA-256 of the complete published `SHA256SUMS` bytes. |
 | `hosts` | Nonempty array of host objects. Each host triple occurs once. |
