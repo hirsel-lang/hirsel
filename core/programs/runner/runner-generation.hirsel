@@ -216,7 +216,7 @@ fn generation_ready[G: send, H: shareable + inert + send](
     deadline: u64,
 ) -> Result[(), GenerationRefusal] waits {
     if let Some(ResidentAuthority(id, flag)) = view head.r.place_authority {
-        let mode: DevIssuerState = latest.read(flag)
+        let mode: IssuerState = latest.read(flag)
         if let IssuerRevoked = mode {
             return Error(GenerationDenied)
         }
@@ -224,12 +224,6 @@ fn generation_ready[G: send, H: shareable + inert + send](
             return Error(GenerationBusy)
         }
         let Some(ResidentAuthority(_, _)) = view next.place_authority else {
-            return Error(GenerationDenied)
-        }
-        if option.is_some(head.r.dev_current) != option.is_some(next.dev_bind) {
-            return Error(GenerationDenied)
-        }
-        if !dev_trigger_continuity(head.r.dev_triggers, next.dev_triggers) {
             return Error(GenerationDenied)
         }
         if id == handle {
@@ -434,10 +428,6 @@ fn switch_generation[G: send, H: shareable + inert + send, A: send](
             if let Error(_) = generation_grants(next, handle) {
                 return Error(Lost)
             }
-            if let Some(take current) = replace(mut head.r.dev_current, None) {
-                latest.publish(current, arc.new(handle))
-                next.dev_current = Some(take current)
-            }
             head.r = take next
             head.r.activation = handle
             if let Some(mut history) = head.desk.history {
@@ -523,7 +513,6 @@ type StagePorts[G: send, H: shareable + inert + send]: send {
 }
 
 type StageJob[G: send, H: shareable + inert + send]: send {
-    dev: Option[Sender[DevEvent[G, H]]],
     request: Box[StageRequest],
     ports: StagePorts[G, H],
     publication: Option[Receiver[UnitPublication]],
@@ -601,7 +590,6 @@ fn submit_candidate[G: send, H: shareable + inert + send](
     generation: Inline[u8, 32],
 ) -> Result[(Receiver[Result[u64, GenerationRefusal]], Bytes), HostReply] waits {
     let ServingActivation(
-        dev_fallback: take dev_fallback,
         place,
         n_place: registered_under,
         handle: handle,
@@ -626,13 +614,6 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         sessions: take serving,
         ..,
     ) = take registries
-    // Include all private dev preparation in the original pause window.
-    // Production starts its window at submission as before.
-    let cutoff = if option.is_some(next.place_authority) {
-        Some(std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms))
-    } else {
-        None
-    }
     let Ok(take tables) = store.describe_declarations(schema) else {
         return Error(PlaceInstallRefused(InstallMigration))
     }
@@ -651,7 +632,7 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         return Error(PlaceInstallRefused(InstallIdentity))
     }
     let next_generation = version + 1u64
-    let seed = http_seed(serving, launch.release, take dev_fallback)
+    let seed = http_seed(serving, launch.release)
     let (
         take sessions,
         take grants,
@@ -689,11 +670,7 @@ fn submit_candidate[G: send, H: shareable + inert + send](
         Sender[Result[u64, GenerationRefusal]],
         Receiver[Result[u64, GenerationRefusal]],
     ) = channel.new(1u64)
-    let deadline = match cutoff {
-        Some(end) if host.mono_ns(clock) >= end => return Error(PlaceStageDeclined(StageBusy)),
-        Some(end) => end,
-        None => std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms),
-    }
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms)
     let candidate = StagedGeneration(
         head: take next,
         publisher: take reads,
@@ -722,7 +699,6 @@ fn submit_candidate[G: send, H: shareable + inert + send](
     Ok((take verdict, take description))
 }
 
-// Production takes in the staging task. Dev takes on the resident issuer stack.
 fn staged_bindings[G: send, H: shareable + inert + send](
     _transfer: u64,
 ) -> ServingActivation[G, H] {
@@ -730,12 +706,7 @@ fn staged_bindings[G: send, H: shareable + inert + send](
 }
 
 fn stage_installed[G: send, H: shareable + inert + send](take job: StageJob[G, H]) -> () waits {
-    let StageJob(
-        dev: take dev,
-        request: take asked,
-        ports: take ports,
-        publication: take publication,
-    ) = take job
+    let StageJob(request: take asked, ports: take ports, publication: take publication) = take job
     let StageRequest(
         image: take image,
         store: expected,
@@ -746,49 +717,21 @@ fn stage_installed[G: send, H: shareable + inert + send](take job: StageJob[G, H
         published: take published,
         answer: take answer,
     ) = box.unbox(take asked)
-    let clock = ports.clock
-    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), pause_ms)
-    let resident = option.is_some(dev)
-    let activation: ServingActivation[G, H] = match take dev {
-        Some(take supervisor) => {
-            let (
-                to,
-                delivered,
-            ): (
-                DevDelivery[G, H],
-                Receiver[Result[ServingActivation[G, H], HostReply]],
-            ) = channel.new(1)
-            if let Error(_) = channel.try_send(supervisor, DevStage(take to)) {
-                let _ = channel.send(answer, PlaceStageDeclined(StageBusy))
-                return
-            }
-            match channel.receive_until(delivered, At(clock, deadline)) {
-                Ok(Ok(take staged)) => take staged,
-                Ok(Error(take why)) => {
-                    let _ = channel.send(answer, take why);
-                    return
-                },
-                Error(_) => {
-                    let _ = channel.send(answer, PlaceStageDeclined(StageBusy));
-                    return
-                },
-            }
-        },
-        None => {
-            let transfer: BoundAdapter[
-                fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
-            ] = handoff_adapter()
+    let transfer: BoundAdapter[
+        fn(mut BoundTable[G, H], u64) -> ServingActivation[G, H],
+    ] = handoff_adapter()
+    let taken = isolate(
+        scoped fn() -> ServingActivation[G, H] {
             staged_bindings(descriptor_word(transfer))
         },
-    }
-    if option.is_some(activation.bootstrap) {
+    )
+    let Ok(Ok(take activation)) = take taken else {
         let _ = channel.send(answer, PlaceStageDeclined(StageDenied))
         return
     }
-    let remaining = if resident {
-        int.saturating_sub(deadline, host.mono_ns(clock)) / 1000000u64
-    } else {
-        pause_ms
+    if activation.handle == 0 || activation.handle != activation.registries.handle {
+        let _ = channel.send(answer, PlaceStageDeclined(StageStale))
+        return
     }
     let reply = stage_candidate(
         take activation,
@@ -796,7 +739,7 @@ fn stage_installed[G: send, H: shareable + inert + send](take job: StageJob[G, H
         expected,
         version,
         take predecessor,
-        remaining,
+        pause_ms,
         take published,
         take ports,
         generation,

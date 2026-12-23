@@ -26,10 +26,6 @@ fn lifecycle_session(_entry: places.ServingEntry) -> Option[Socket] {
     None
 }
 
-fn dev_provider_session(_entry: places.ServingEntry) -> Option[Socket] noalloc {
-    None
-}
-
 // Whether the launcher gave this launch a `places` stream. Launch paths only: a hosted
 // root reads `ServingFields.has_places`, since its imports admit no launch word.
 fn launch_has_places() -> bool {
@@ -284,8 +280,6 @@ type ServingActivation[G: send, H: shareable + inert + send]: send {
     template: Arc[Template[G]],
     rooms: RoomPlan,
     registries: ServingRegistries[G, H],
-    bootstrap: Option[DevBootstrap[G, H]],
-    dev_fallback: Option[(HttpFallback, Stderr)],
 }
 
 fn serving_shape[G: send, H: shareable + inert + send](a: ServingActivation[G, H]) -> Shape[G] {
@@ -315,27 +309,6 @@ fn installed_activation[G: send, H: shareable + inert + send](
     installed_bindings(designation, descriptor_word(transfer))
 }
 
-fn serving_plan(
-    designation: places.ServingEntry,
-    a: Args,
-    configure: StaticFn[fn() -> FrozenBytes],
-) -> Result[(Closed, Option[Socket]), StartError] {
-    let frozen = decode_startup((code.callable(configure))())
-        ?=> |_| Missing("startup configuration")
-    let fixed = match view frozen {
-        Fixed(_) => true,
-        _ => false,
-    }
-    let stream = dev_provider_session(designation)
-    let unit_wire = option.is_some(stream) && dev_wire_choice(frozen)
-    let arm = startup_arm(frozen, a)
-    let plan = checked_arm(take frozen, arm) ?=> |_| Missing("startup configuration")
-    if option.is_some(stream) && !hub_only(plan) && !unit_wire && !(fixed && dev_bind_plan(plan)) {
-        return Error(InapplicableSetting("unproved dev provider"))
-    }
-    Ok((take plan, take stream))
-}
-
 pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P: send](
     designation: places.ServingEntry,
     a: Args,
@@ -347,14 +320,13 @@ pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let (take plan, take dev) = serving_plan(designation, a, configure)?
+    let plan = selected_startup(a, configure) ?=> |_| Missing("startup configuration")
     if !checked_member_limits(plan, base.session) {
         return Error(Missing("member limits"))
     }
     let parts = startup_parts(plan, construct, take inputs) ?=> |_| Missing("startup provider")
     let cfg = checked_installed_place(take base, plan, take parts)
     serve_registration(
-        take dev,
         serving_entry(designation, a, read_control)?,
         take cfg,
         Some(InUnit(take stop)),
@@ -380,14 +352,13 @@ pub fn serve_installed_reattaching_front[
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
-    let (take plan, take dev) = serving_plan(designation, a, configure)?
+    let plan = selected_startup(a, configure) ?=> |_| Missing("startup configuration")
     if !checked_member_limits(plan, base.session) {
         return Error(Missing("member limits"))
     }
     let parts = startup_parts(plan, construct, take inputs) ?=> |_| Missing("startup provider")
     let cfg = checked_installed_place(take base, plan, take parts)
     serve_registration(
-        take dev,
         serving_entry(designation, a, read_reattach_control)?,
         take cfg,
         Some(InUnit(take stop)),
@@ -405,7 +376,7 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
     take inputs: P,
     telemetry: Option[Telemetry],
 ) -> Result[(), Exit] waits {
-    let (take plan, take dev) = serving_plan(designation, a, configure) ?=> |_| Exit(status: 1u8)
+    let plan = selected_startup(a, configure)?
     if !checked_member_limits(plan, base.session) {
         return Error(Exit(status: 1u8))
     }
@@ -428,7 +399,7 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
         Ok(take status) => take status,
         Error(cap) => return hosted_exit(Error(Start(hosting_shortage(cap))), errors),
     }
-    let ended = serve_registration(take dev, take entry, take cfg, None, status, errors)
+    let ended = serve_registration(take entry, take cfg, None, status, errors)
     match take ended {
         Ok(take end) => hosted_exit(Ok(take end), errors),
         Error(take why) => hosted_exit(Error(Start(take why)), errors),
@@ -661,7 +632,6 @@ fn hosted_open_refusal(problem: StartError, explicit: bool) -> HostReply {
 }
 
 fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
-    take dev: Option[Socket],
     take entry: ServingInputs[G, H],
     take cfg: PlaceRun[G, H, S, A],
     take stop: Option[StopInput],
@@ -674,7 +644,7 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     let ServingActivation(
         place: place,
         n_place: registered_under,
-        registries: take owners,
+        registries: take registries,
         ..,
     ) = take activation
     if let Some(take problem) = serving_grant_refusal(made, cfg) {
@@ -688,61 +658,9 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     if place != cfg.place || registered_under != n_place {
         return Error(Missing("installed registration"))
     }
-    let mut registries = take owners
     let explicit_share = option.is_some(cfg.backing.share)
     let supplied: ServingFields = clone(startup.fields)
     let mut config = take cfg
-    let mut held = 0u64
-    let supervisor = match take dev {
-        Some(take stream) => {
-            if registries.handle == 0 {
-                return Error(Missing("dev registration"))
-            }
-            if option.is_some(config.wire) {
-                if list.len(registries.head.t.host_entries) != 0
-                    || option.is_some(config.http)
-                        != option.is_some(registries.sessions.fallback_http)
-                    || (option.is_some(config.http) && !dev_bind_fallback(config.http)) {
-                    return Error(InapplicableSetting("unproved dev binding"))
-                }
-                let ServeTriggers(configured) = view config.triggers else {
-                    return Error(InapplicableSetting("dev triggers"))
-                }
-                if !dev_trigger_entries(registries.head, configured) {
-                    return Error(InapplicableSetting("dev trigger entries"))
-                }
-                registries.head.dev_triggers = clone(configured)
-            }
-            let allowance = dev_supervisor_bytes(config.grants, config.wire, n_place)
-                ?=> hosting_shortage
-            let Some(total) = charge.task(bytes[()], allowance) else {
-                return Error(hosting_shortage(Capacity(requested: allowance, available: 0)))
-            }
-            let ops = head_base_operation_bytes(
-                fold_rooms(registries.head),
-                option.is_some(registries.head.dev_triggers),
-            )
-                ?=> hosting_shortage
-            held = add_place_bytes(total, ops) ?=> hosting_shortage
-            Some(
-                start_dev_supervisor(
-                    config.tasks,
-                    config.clock,
-                    take stream,
-                    n_place,
-                    config.schema,
-                    registries.handle,
-                    replace(mut config.grants, None),
-                    match config.wire {
-                        Some(w) => Some(copy_wire(w)),
-                        None => None,
-                    },
-                    mut registries.head,
-                )?,
-            )
-        },
-        None => None,
-    }
     config.startup = InstalledStartup(take startup)
     let stream = match select_place_stream(mut config, supplied) {
         Ok(take lifetime) => take lifetime,
@@ -772,7 +690,7 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
         settings,
         config,
         n_place,
-        held,
+        0u64,
         true,
         scoped fn(short: store.Shortage, cap: Capacity) -> () waits {
             report_store_shortage(report, short, cap)
@@ -800,12 +718,6 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
             return Error(take problem)
         },
     }
-    // The head can discard its registration before the lifecycle writer sends
-    // a Store refusal. Closing handles then would disconnect the issuer first.
-    let shutdown = match view registries.head.dev_open {
-        Some(bridge) => Some((channel.sender(bridge.handles), channel.sender(bridge.events))),
-        None => None,
-    }
     let result = serve_managed_place(
         take registries,
         settings,
@@ -826,13 +738,6 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
         scoped fn(_frame_limit: u64) {},
     )
     drop(take stream)
-    if let Some(take resident) = take supervisor {
-        if let Some((take handles, take events)) = take shutdown {
-            drop(take handles)
-            let _ = channel.send(events, DevDisconnected)
-        }
-        let _ = task.join(take resident)
-    }
     match take result {
         Error(
             Open(Store(Full(OpeningShare(cap)))),
@@ -1007,8 +912,6 @@ fn bound_handoff[G: send, H: shareable + inert + send](
     }
     table.registered = Transferred(take owners)
     ServingActivation(
-        bootstrap: None,
-        dev_fallback: None,
         place: table.place,
         n_place: table.n_place,
         handle,
