@@ -1,17 +1,18 @@
 # Native runtime calibration
 
-These Linux rows are opt-in (`ReceiptOnly`). Use the registered
-`hirsel-perf kit` recipes `runtime`, `runtime-burst`, `runtime-lazy`
-and `runtime-width`.
+The nightly run measures these Linux rows in a box window
+(`deploy/box-lease/`). The registered `hirsel-perf kit` recipe `runtime`
+builds the four images: `runtime`, `runtime-burst`, `runtime-lazy` and
+`runtime-width`.
 The package and the compiler's core and std come from the `--source`
 checkout. Keep the
 same release compiler, runtime, root limit and grants within each pair.
 Except for the burst pair, use two reserved CPUs A and B on distinct physical cores, with 4 KiB
 pages. Record the CPU IDs and whether the host was shared.
 
-`hirsel-perf run runtime --rows ROW` measures a handoff, timer or alloc
-row in a box window (`deploy/box-lease/`). The other rows need the manual
-procedures below. `hirsel-perf run runtime --rows ROW --evidence DIR`
+`hirsel-perf run runtime --rows ROW` measures one row the same way, on
+any enabled box. The procedures below are what the box runs, for a host
+without a lease. `hirsel-perf run runtime --rows ROW --evidence DIR`
 records a results directory laid out as they describe.
 
 Use fresh processes, `LC_ALL=C`, and the same external counts on every
@@ -49,9 +50,9 @@ control for first-touch faults. Counts include the image's own faults.
 
 For wake, start `runtime` with the full row ID on A with piped stdin and
 stdout. Consume the `READY` line. The one pool worker waits for the
-dedicated worker, which is blocked reading stdin. Check the process has
-three threads and identify the reader by `anon_pipe_read` in
-`/proc/PID/task/TID/wchan`. Set just that thread with
+dedicated worker, which reads stdin. Identify that worker by its write of
+`READY`: it is the one thread with `wchar: 6` in
+`/proc/PID/task/TID/io`. Set just that thread with
 `taskset -pc A TID` or `taskset -pc B TID`, saving stdout as `N.pin`.
 Write the byte `1` to stdin and save the rest of stdout as `N.report`.
 The worker sleeps one millisecond before computing its result. The
@@ -69,9 +70,12 @@ hirsel build tools/perf/suites/runtime --release --entry local/perf_runtime@1/re
 
 Use `runtime-burst` on four distinct physical cores. Alternate arm order
 in fresh result directories. Each of 256 rounds occupies the four pool
-workers with non-yielding publishers, then queues 32 identical-cost jobs
-before a common release. The root participates as one publisher. Each
-barrier checks cancellation and has a two-second deadline. The runtime puts
+workers with publishers that do not park, then queues 32 identical-cost
+jobs before a common release. The root participates as one publisher, after
+an untimed first unit has started the pool and moved the root onto it. Each
+barrier checks cancellation and has a two-second deadline. A publisher
+that spins through eight turns of 65,536 steps loses its worker, and the
+run then fails with `job preceded release`. The runtime puts
 new units on the spawning worker's queue. In
 `runtime/hirsel-direct-shells/kernel/base/units.hirsel`, `donor` picks the
 first ready bit with `first_set` and an idle worker calls `next_unit`
@@ -85,8 +89,9 @@ spread of the last completion stamps across nonempty source queues per
 round (four vs two). Process totals include setup and barrier work.
 
 Measure idle CPU in a separate launch after one warm-up burst. Read Linux
-`schedstat` CPU deltas for the dispatcher and four pool threads around a
-100 ms sleep. This includes the handshake and timer wake. For each arm
+`schedstat` CPU deltas for the initial thread, the four pool threads and the
+poller that reading the gate starts, around a 100 ms sleep. This includes
+the handshake and timer wake. For each arm
 in Bash, with `events` as above and `kit` absolute, run
 
 ```bash
@@ -102,7 +107,7 @@ taskset -c "$cpus" perf stat --no-big-num -x ';' -e "$events" -o "$row/counts" -
     read -r tag name <&"${REST[0]}"
     test "$tag $name" = "READY $row"
     files=(/proc/"$pid"/task/*/schedstat)
-    test "${#files[@]}" = 5
+    test "${#files[@]}" = 6
     before=()
     for f in "${files[@]}"; do read -r n _ <"$f"; before+=("$n"); done
     printf 1 >&"${REST[1]}"

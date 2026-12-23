@@ -682,8 +682,219 @@ fn run_compile(
     ])
 }
 
-/// One runtime row's launch. Its report is the payload's own output, without the peak RSS line
-/// the unit's GNU time appends.
+/// Where a step run through `under_perf` leaves the image's own counts.
+const IMAGE_COUNTS: String = "image.counts"
+
+/// A command that counts `image` with a perf of its own, so the tools that place it stay out of
+/// its counts. The step's unit perf then counts nothing a row reads.
+fn under_perf(image: String, events: String, argv: List[String]) -> List[String] {
+    let mut out: List[
+        String,
+    ] = [
+        "/usr/bin/perf",
+        "stat",
+        "--no-big-num",
+        "--field-separator=;",
+        "-e",
+        clone(events),
+        "-o",
+        IMAGE_COUNTS,
+        "--",
+        clone(image),
+    ]
+    for a in argv {
+        list.push(mut out, clone(a))
+    }
+    out
+}
+
+fn on_cpus(cpus: String, argv: List[String]) -> List[String] {
+    let mut out: List[String] = ["-c", clone(cpus)]
+    for a in argv {
+        list.push(mut out, clone(a))
+    }
+    out
+}
+
+/// A run folder's FIFO, which its unit makes before it starts the image.
+const GATE: String = "r5.ctl"
+
+/// Runs its arguments with the folder's FIFO as stdin, held open both ways so that neither side
+/// waits for the other to open it, and leaves their process ID in `pid`.
+const GATED: String = "echo $$ >pid; exec $@ <>r5.ctl"
+
+/// How often a gated launch's report is read again.
+const GATE_POLL_NS: u64 = 2000000u64
+
+/// The rest of the report line that starts with `word`, once the file holds the whole line.
+fn awaited(b: Box, dir: String, word: String, deadline: u64) -> Result[String, String] waits {
+    let end = order.min(deadline, seconds(b) + SERVER_WAIT_S)
+    while seconds(b) < end {
+        if let Some((_, rest)) = string.split_once(text(b.state, "\(dir)/report")?, word) {
+            if let Some((line, _)) = string.split_once(rest, "\n") {
+                return Ok(string.from(line))
+            }
+        }
+        std.clock.sleep_ns(b.c, GATE_POLL_NS)
+    }
+    Error("the image never printed \(word)")
+}
+
+fn release(b: Box, dir: String) -> Result[(), String] waits {
+    std.file.write(b.state, "\(dir)/\(GATE)", b"1") ?=> |e| io("release the image", e)
+    Ok(())
+}
+
+fn threads(b: Box, pid: String) -> Result[List[String], String] waits {
+    let mut xs: List[std.dir.Entry] = list.new()
+    std.dir.list(b.proc, mut xs, Some("\(pid)/task")) ?=> |_| "cannot list the threads of \(pid)"
+    let mut out: List[String] = list.new()
+    for x in xs {
+        list.push(mut out, clone(x.name))
+    }
+    list.sort_ordered(mut out)
+    Ok(out)
+}
+
+/// The nanoseconds each thread has run.
+fn ran_ns(b: Box, pid: String, tids: List[String]) -> Result[List[u64], String] waits {
+    let mut out: List[u64] = list.new()
+    for t in tids {
+        let s = text(b.proc, "\(pid)/task/\(t)/schedstat")?
+        let n = match string.split_once(s, " ") {
+            Some((first, _)) => result.ok(int.parse_uint(first, 10)),
+            None => None,
+        }
+        let Some(ns) = n else {
+            return Error("thread \(t) has no run time")
+        }
+        list.push(mut out, ns)
+    }
+    Ok(out)
+}
+
+/// Moves the thread that wrote the six bytes of READY to `cpu` and returns what taskset said.
+/// Only a step may read another thread's I/O counts: the image holds the unit's CAP_PERFMON.
+fn place_worker(
+    b: Box,
+    dir: String,
+    instance: String,
+    cpu: String,
+    deadline: u64,
+) -> Result[String, String] waits {
+    let perf = string.trim(text(b.state, "\(dir)/pid")?)
+    let image = string.from(string.trim(text(b.proc, "\(perf)/task/\(perf)/children")?))
+    let tids = threads(b, clone(image))?
+    let mut find: List[String] = ["-l", "^wchar: 6$"]
+    for t in tids {
+        list.push(mut find, "/proc/\(image)/task/\(t)/io")
+    }
+    let (found, none) = kit_step(b, "\(instance)-find", "/usr/bin/grep", UNCOUNTED, find, deadline)?
+    if let Some(why) = none {
+        return Error("no thread wrote READY: \(why)")
+    }
+    let at = string.from_utf8(printed(b, found)?) ?=> |_| string.from("grep is not UTF-8")
+    let mut worker: Option[String] = None
+    for t in tids {
+        if at == "/proc/\(image)/task/\(t)/io\n" {
+            worker = Some(clone(t))
+        }
+    }
+    let Some(tid) = worker else {
+        return Error("more than one thread wrote READY: \(at)")
+    }
+    let (
+        pin,
+        failed,
+    ) = kit_step(
+        b, "\(instance)-pin",
+        "/usr/bin/taskset",
+        UNCOUNTED,
+        ["-pc", clone(cpu), tid],
+        deadline,
+    )?
+    if let Some(why) = failed {
+        return Error(clone(why))
+    }
+    let said = string.from_utf8(printed(b, pin)?) ?=> |_| string.from("taskset is not UTF-8")
+    Ok(said)
+}
+
+/// The interval of a burst image's idle park and the run time over it of each of its threads: the
+/// initial one, four pool workers and the poller that reading the gate starts.
+fn idle_threads(b: Box, dir: String, deadline: u64) -> Result[String, String] waits {
+    let pid = string.from(string.trim(text(b.state, "\(dir)/pid")?))
+    let end = order.min(deadline, seconds(b) + SERVER_WAIT_S)
+    let mut tids = threads(b, clone(pid))?
+    while list.len(tids) < 6 && seconds(b) < end {
+        std.clock.sleep_ns(b.c, GATE_POLL_NS)
+        tids = threads(b, clone(pid))?
+    }
+    if list.len(tids) != 6 {
+        return Error("the image runs \(list.len(tids)) threads, not six")
+    }
+    let before = ran_ns(b, clone(pid), tids)?
+    release(b, clone(dir))?
+    let mut line = "IDLE \(awaited(b, clone(dir), "IDLE ", deadline)?)"
+    let after = ran_ns(b, pid, tids)?
+    release(b, dir)?
+    for i in 0u64 .. list.len(tids) {
+        string.push(mut line, " \(after[i] - before[i])")
+    }
+    Ok("\(line)\n")
+}
+
+/// What the lease does while an image waits at its gate.
+type Held = Idle | Move(String)
+
+/// One launch that waits at its gate: its folder and what the lease recorded while it waited.
+fn gated_step(
+    b: Box,
+    instance: String,
+    command: List[String],
+    held: Held,
+    deadline: u64,
+) -> Result[(String, String), String] waits {
+    let mut argv: List[String] = list.new()
+    for a in ["-c", GATED, "sh"] {
+        list.push(mut argv, clone(a))
+    }
+    for a in command {
+        list.push(mut argv, clone(a))
+    }
+    let dir = prepare_step(b, clone(instance), "/usr/bin/sh", UNCOUNTED, argv)?
+    let unit = measure_unit(clone(instance))
+    let (code, out) = ctl(b, ["start", "--no-block", clone(unit)], 30u64)?
+    if code != 0u8 {
+        return Error("systemctl start \(unit) exited \(code): \(out)")
+    }
+    let saw = match awaited(b, clone(dir), "READY", deadline) {
+        Ok(_) => match held {
+            Idle => idle_threads(b, clone(dir), deadline),
+            Move(cpu) => match place_worker(b, clone(dir), instance, cpu, deadline) {
+                Ok(pin) => match release(b, clone(dir)) {
+                    Ok(()) => Ok(pin),
+                    Error(why) => Error(why),
+                },
+                Error(why) => Error(why),
+            },
+        },
+        Error(why) => Error(why),
+    }
+    // GNU time writes the peak RSS last, once the image has left.
+    let left = match saw {
+        Ok(_) => awaited(b, clone(dir), "PEAK_KB ", deadline),
+        Error(why) => Error(clone(why)),
+    }
+    if let Error(why) = left {
+        let _ = ctl(b, ["stop", unit], 60u64)?
+        let said = text(b.state, "\(dir)/stderr")?
+        return Error("\(why) \(string.trim(said))")
+    }
+    Ok((dir, saw?))
+}
+
+/// One runtime row's launches, laid out as tools/perf/suites/runtime/README.md describes.
 fn run_runtime(
     b: Box,
     kit: String,
@@ -692,27 +903,66 @@ fn run_runtime(
     hybrid: bool,
     deadline: u64,
 ) -> Result[List[(String, String)], String] waits {
-    let Some(k) = registry.kit("runtime") else {
-        return Error(string.from("missing runtime recipe"))
+    let plan = suites.calibration.box_run(row)?
+    let image = "\(STATE_ROOT)/\(kit)/\(plan.image)"
+    let events = row_events(row, hybrid)?
+    let n = suites.calibration.launches(row)
+    let mut files: List[(String, String)] = list.new()
+    for i in 0u64 .. n {
+        let (step, at) = if n == 1u64 {
+            (clone(instance), string.new())
+        } else {
+            ("\(instance)-\(i)", "\(i).")
+        }
+        let (dir, counts) = match plan.place {
+            Worker(cpu) => {
+                let argv = under_perf(clone(image), clone(events), plan.argv)
+                let (dir, pin) = gated_step(b, step, argv, Move(clone(cpu)), deadline)?
+                list.push(mut files, ("\(at)pin", pin))
+                (dir, IMAGE_COUNTS)
+            },
+            Spread(cpus) => {
+                let argv = on_cpus(clone(cpus), under_perf(clone(image), clone(events), plan.argv))
+                let (
+                    dir,
+                    failed,
+                ) = kit_step(b, step, "/usr/bin/taskset", UNCOUNTED, argv, deadline)?
+                if let Some(why) = failed {
+                    return Error(clone(why))
+                }
+                (dir, IMAGE_COUNTS)
+            },
+            Unit => {
+                let (
+                    dir,
+                    failed,
+                ) = kit_step(b, step, clone(image), clone(events), plan.argv, deadline)?
+                if let Some(why) = failed {
+                    return Error(clone(why))
+                }
+                (dir, "counts")
+            },
+        }
+        let said = string.from_utf8(printed(b, clone(dir))?)
+            ?=> |_| string.from("the report is not UTF-8")
+        let report = match string.strip_prefix(said, "READY\n") {
+            Some(rest) => string.from(rest),
+            None => clone(said),
+        }
+        list.push(mut files, ("\(at)report", report))
+        list.push(mut files, ("\(at)counts", text(b.state, "\(dir)/\(counts)")?))
     }
-    let argv = suites.calibration.box_run(row)?
-    let (
-        dir,
-        failed,
-    ) = kit_step(
-        b,
-        instance, "\(STATE_ROOT)/\(kit)/\(k.image)",
-        row_events(row, hybrid)?,
-        argv,
-        deadline,
-    )?
-    if let Some(why) = failed {
-        return Error(clone(why))
+    if suites.calibration.is_burst(row) {
+        let Spread(cpus) = plan.place else {
+            return Error("\(row) has no worker CPUs")
+        }
+        let mut argv: List[
+            String,
+        ] = ["/usr/bin/taskset", "-c", clone(cpus), image, clone(row), "idle"]
+        let (_, idle) = gated_step(b, "\(instance)-idle", argv, Idle, deadline)?
+        list.push(mut files, ("idle", idle))
     }
-    let Some((report, _)) = string.split_once(text(b.state, "\(dir)/report")?, "PEAK_KB ") else {
-        return Error(string.from("the run reported no peak RSS"))
-    }
-    Ok([("report", string.from(report)), ("counts", text(b.state, "\(dir)/counts")?)])
+    Ok(files)
 }
 
 /// A finished step's report without the peak RSS line GNU time appends. The bytes before it are
