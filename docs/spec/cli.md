@@ -2097,6 +2097,13 @@ The client checks the package locally and sends a batch containing the
 compiler identity and normalized recipe closure to the trusted builder.
 Treat that closure as source code because it contains names and literals.
 
+With `--json`, a remote build has the result of a [local build](#building-packages) of the same sources,
+with the same values, without the fields that count work on this machine: `rechecked`, and
+`compiled`, `reused`, `lowering_hits`, `probe_hits` and `probe_misses` in `native`. When the
+executable comes whole from the cache or the builder, `checked_definitions`, `reachable` and
+`native.runtime_sha256` are null, because this machine did not work them out. `native.plan`
+describes the request, so its `runtime` and `key` are those of a remote build.
+
 `hirsel test --remote` sends the captured member with the package store entries
 and Git commit records its lock selects, so `--package-store` and published
 dependencies work as they do locally.
