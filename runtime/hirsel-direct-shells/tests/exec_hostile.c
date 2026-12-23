@@ -149,6 +149,7 @@ static void *decode_part(void *arg) {
 static int decode(void) {
     int fd = open("open/font", O_RDONLY);
     NEED(fd);
+    if (getpgrp() < 0) return 93;
     for (int i = 3; i < 64; ++i) if (i != fd && fcntl(i, F_GETFD) != -1) return 94;
     if (read(fd, table, sizeof table) != sizeof table) return 98;
     for (ssize_t n; (n = read(0, input + length, sizeof input - length)) > 0;) length += n;
