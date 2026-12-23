@@ -90,11 +90,13 @@ static uint8_t compare(const View *v) {
     return 0;
 }
 
-#define TAKE_ACCESS "add77a7c75935110cf2197c0c23a5b08cc1500d963ccaf25cdfa468705286013"
-#define TAKE_REFRESH "25f2bb099497e97beebade28bc40f4ac70fd84c8c4f077744ae7e420916f9819"
+#define TAKE_ACCESS "f2baa7d8935a98ef64ec3e985c677eb6d785ea1dc4ab862fcc3bb2db2bf29820"
+#define TAKE_REFRESH "365a6437521263ad133839e84494c00fc006ebfa7c97bc1989508a29fdcfb474"
 #define LAB "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
 #define OTHER "00112233445566778899aabbccddeeff00112233445566778899aabbccddeefe"
-#define PAIR "996e23b1ade8ef1ded7dcec8271150831837bcef7488fd99b71fa56d0b6d9f19"
+#define PAIR "ead35a94efdaca29bbc2079d6d27131bd2ac53a288a0874fa3bbf186a4f75db8"
+// The same two credentials when the record held them as Bytes.
+#define BYTES_PAIR "996e23b1ade8ef1ded7dcec8271150831837bcef7488fd99b71fa56d0b6d9f19"
 
 enum { VALIDATE, TAKE_A, TAKE_R, SAME_A, SAME_R, DERIVE, SEE, SPLIT, SEE_LAB, ORPHAN, CANCELLING, SEE_32, SEE_PAIR,
        SEE_OTHER, UNLINKED, OPERATOR, UPDATE, TAPED, ROWS };
@@ -382,6 +384,14 @@ static void children(Word ctx, Word source, Buffer *expected, Word *keys) {
     Operands o = {.a = expected->data, .a_len = expected->len};
     ok(invoke(ctx, VALIDATE, &source, o, &both));
     assert(both.id && both.facts[0] == 1);
+    // The same bytes and rights under another layout are no pair.
+    struct { Word id; uint8_t facts[41]; } stale;
+    hex(pair.layout, BYTES_PAIR);
+    ok(invoke(ctx, VALIDATE, &source, o, &stale));
+    hex(pair.layout, PAIR);
+    refuse(ctx, TAKE_A, stale.id, (Operands){.n = 32}, 1);
+    refuse(ctx, TAKE_R, stale.id, (Operands){.n = 32}, 1);
+    hirsel_core_secret_drop(ctx, stale.id);
     ok(invoke(ctx, TAKE_A, &both.id, (Operands){.n = 32}, &keys[0]));
     ok(invoke(ctx, TAKE_R, &both.id, (Operands){.n = 32}, &keys[1]));
     hirsel_core_secret_drop(ctx, both.id);

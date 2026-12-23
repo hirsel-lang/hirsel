@@ -27,32 +27,52 @@ charge once, after its final owner releases it.
 
 ### SECRET-1: Payload layouts
 
-The admitted layouts are byte strings and closed nominal records with exactly
-two owned `Bytes` fields. For example, a record with fields `left` and `right`
-owns both spans, even when their lengths differ. The layout identity binds the
-qualified declaration and ordered field names and types. Hash the domain
-`hirsel.secret-layout.v1\0` with SHA-256 followed by five UTF-8 strings, each
-prefixed with its byte length as a little-endian u64. In order these are the
-full canonical DefPath, first field name, `core@1/core/List[u8]`, second field
-name and `core@1/core/List[u8]`. Each record role fixes
-the two positive public lengths. Its private storage is the concatenation in
-declaration order. The split and layout identity are trusted metadata outside
-the bytes. There are no embedded pointers, padding, borrowed headers or shared
-fields. A kernel borrows the entire contiguous region for the duration of one
-call. Equal total length does not establish type or field bounds. Reject
-unresolved layouts, borrowed fields, nested resources or designations,
-recursive records, custom finalizers, and any shape whose size, lifetime or
-cleanup cannot be established before access.
+A payload is `Bytes` of any length or a fixed-width value. The fixed-width
+types are `bool`, the integers, `Inline[T, N]` of a fixed-width `T` with `N` of
+at least 1, and a record whose fields all have fixed-width types. Such a record
+has at least one field. It is not generic, scoped, `@compact`, a resource or
+validated, and it does not contain itself. A value takes at most 65,536 bytes.
+Every other type is refused where `Secret` names it. Floats, `char`, strings,
+lists, sums and a `Bytes` field are such types.
+
+`bool`, `u8` and `i8` take one byte. The other integers take 2, 4 or 8. An
+`Inline[T, N]` takes `N` times the width of `T`. A record takes the sum of its
+fields. The private storage is the values in declaration order, each integer in
+little-endian order, without padding, pointers or lengths. The length is
+therefore a fact of the type and is public. A kernel borrows the whole region
+for the duration of one call.
+
+A fixed-width payload has a layout identity. It is the SHA-256 of these parts in
+order, where every number is a little-endian u64 and every text is its UTF-8
+bytes after their number:
+
+1. the domain `hirsel.secret-layout.v2\0`
+2. the text of the canonical DefPath of the record, such as `core@1/cred_intake/Pair`
+3. the total length in bytes
+4. the number of fields
+5. for each field in declaration order, the text of its name, the text of its
+   type and its length in bytes
+
+The text of a scalar type is its name. The text of an `Inline` is
+`Inline[T, N]` with the text of `T` and a decimal `N`. The text of a record is
+its own layout identity in lowercase hexadecimal. A payload that is not a record
+has the text of its type in part 2 and no fields. `Bytes` has the identity of 32
+zero bytes.
+
+The checker derives the identity from the type. It refuses a protected contract
+that states another identity or length for a Secret its invocation borrows. The
+layout is trusted metadata outside the bytes. An invocation compares it before
+it reads a payload, so equal bytes of equal length under another record, field
+name or field type are refused.
 
 ## Invocation
 
 ### SECRET-2: Protected invocation
 
-A `secret fn` wrapper has one checked invocation. For two inputs its body
-uses `protected.combine2(kernel, CONTRACT, left, right, a, b, mut out)` or
-`protected.update2(kernel, CONTRACT, mut left, right, a, b, mut out)`.
-Of the forms that seal, combine or update, the suffix names the arity from two
-through four. `protected.matches(kernel, CONTRACT, value, reference)` compares two
+A `secret fn` wrapper has one checked invocation. A kernel of `protected.seal`,
+`protected.disclose`, `protected.combine` or `protected.update` reads one Secret.
+Several values that a kernel reads together are the fields of one record.
+`protected.matches(kernel, CONTRACT, value, reference)` compares two
 inputs and returns the verdict as a `bool`. Its contract states the disclosure
 `matches` with a one-byte result. The kernel and contract are statically bound.
 The token `mut` requires exclusive access at the call.
@@ -76,9 +96,8 @@ A call must name a descriptor in that table. A row for a kernel that the image
 does not contain has version 0 and denies access. So does an image without a table.
 
 For Eval and native admission the shared `InputGrant` supplies policy,
-source length and the actual `Payload`. A `Payload` is `Bytes` or
-`Pair { layout: [u8; 32], first: u64, second: u64 }`. Validation takes the
-total requested result length. `ValidatedOutput` includes the result
+source length and the actual layout identity. Validation takes the total
+requested result length. `ValidatedOutput` includes the result
 `payload` and `public_len` in bytes.
 
 The contract digest covers the reviewed meaning, form, witness, result,
@@ -87,9 +106,8 @@ length, capability and issuer class. Use SHA-256 over
 `hirsel.protected-contract.v2\0` followed by the canonical ASCII fields.
 Each ordinary role has four tokens `role capability class length`. The
 `operator-provisioned` and `child-only` classes designate byte strings.
-A record role uses `child-only@layout.first.second` with a lowercase hexadecimal
-32-byte layout identity and canonical decimal lengths whose checked sum equals
-the role length. Only a reviewed result transition can confer child-only rights.
+A role of a fixed-width payload uses `child-only@layout` with the layout
+identity in lowercase hexadecimal, and the length of the payload. Only a reviewed result transition can confer child-only rights.
 All rights on one slot must agree on its layout. The existing `ikm kdf` role
 requires the independent review of its meaning and retains its exact derivation
 and replay rules.

@@ -296,8 +296,8 @@ The modifier `secret` is contextual immediately before `fn`. It remains an ordin
 identifier elsewhere, including in `secret.share(s)`. A `secret fn` declares a
 single [protected invocation](secret.md#invocation) with a named private kernel
 and a literal contract. Its declaration grants no rights. A byte designation
-has type `Secret[Bytes]`. A designation for a closed record `Pair` of two owned
-byte fields has type `Secret[Pair]`. Both types are opaque. Passing, moving,
+has type `Secret[Bytes]`. A designation for a closed record `Pair` of
+fixed-width fields has type `Secret[Pair]`. Both types are opaque. Passing, moving,
 borrowing or sharing a designation preserves its payload type. A bare
 `Secret` in type position is an arity error. The grant kind remains `Secret`.
 
