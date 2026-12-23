@@ -7,15 +7,44 @@ fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
     Ok(())
 }
 
-fn candidate(d: Dir, random: Random, name: String) -> Result[String, String] waits {
+fn candidate(
+    d: Dir,
+    random: Random,
+    name: String,
+    previous: Option[String],
+) -> Result[String, String] waits {
     let tag = canonical(name)?
     let mut payload: Bytes = []
     std.file.read_bounded(d, mut payload, "candidate.json", ENVELOPE_LIMIT)
         ?=> |_| "cannot read candidate.json"
-    let (anchor, signer, wire) = disposable_keys(random, "*")?
+    let (anchor, signer, wire) = disposable_authority(random, "*", option.is_some(previous))?
     let trust = authorization(anchor, string.as_bytes(wire))?
     let record = sign_record(trust, signer, tag, payload)?
     let digest = hex32(std.sha256.hash(payload))
+    let upgrade = if let Some(old) = previous {
+        let prior = canonical(old)?
+        if class_name(class_of_tag(tag)) != "canary" || prior.canonical == tag.canonical {
+            return Error("expected a distinct canary candidate")
+        }
+        let Some((at, _)) = rolling_identity(tag) else {
+            return Error("expected a rolling candidate")
+        }
+        let mut body: Bytes = []
+        std.file.read_bounded(d, mut body, "previous.json", ENVELOPE_LIMIT)
+            ?=> |_| "cannot read previous.json"
+        let signed = sign_record(trust, signer, prior, body)?
+        let statement = "{\"schema\":2,\"sequence\":\(at),\"valid_from\":\(at),\"expires\":\(at + 604800),\"selector\":\"canary\",\"tag\":\"\(tag.canonical)\",\"record_sha256\":\"\(digest)\"}"
+        let pointer = sign_envelope(
+            signer,
+            b"hirsel.release.pointer.v2\0",
+            string.as_bytes(statement),
+        )?
+        let _ = open_pointer(trust, string.as_bytes(pointer), "canary", at, 0)
+            ?=> |_| "invalid candidate pointer"
+        Some((clone(prior.canonical), hex32(std.sha256.hash(body)), take signed, take pointer))
+    } else {
+        None
+    }
     host.mkdir(d, "catalog") ?=> |_| "cannot create candidate catalog"
     host.mkdir(d, "catalog/tags") ?=> |_| "cannot create candidate tags"
     host.mkdir(d, "catalog/records") ?=> |_| "cannot create candidate records"
@@ -24,14 +53,24 @@ fn candidate(d: Dir, random: Random, name: String) -> Result[String, String] wai
     put(d, "catalog/keys.json", string.as_bytes(wire))?
     put(d, "catalog/tags/\(tag.canonical).json", string.as_bytes(record))?
     put(d, "catalog/records/\(digest).json", string.as_bytes(record))?
+    if let Some((prior, id, signed, pointer)) = upgrade {
+        put(d, "catalog/tags/\(prior).json", string.as_bytes(signed))?
+        put(d, "catalog/records/\(id).json", string.as_bytes(signed))?
+        host.mkdir(d, "catalog/rolling") ?=> |_| "cannot create candidate channel"
+        put(d, "catalog/rolling/canary.json", string.as_bytes(pointer))?
+    }
     Ok(take digest)
 }
 
 pub fn main(a: Args, d: Dir, random: Random, out: Stdout, err: Stderr) -> Result[(), Exit] waits {
-    if args.len(a) != 1 {
+    if args.len(a) != 1 && args.len(a) != 2 {
         return Error(Exit(status: 2))
     }
-    match candidate(d, random, clone(option.unwrap(args.get(a, 0)))) {
+    let previous = match args.get(a, 1) {
+        Some(old) => Some(clone(old)),
+        None => None,
+    }
+    match candidate(d, random, clone(option.unwrap(args.get(a, 0))), take previous) {
         Ok(digest) => stdout.write(out, "\(digest)\n") ?=> |_| Exit(status: 74),
         Error(why) => {
             let _ = stderr.write(err, "\(why)\n")

@@ -14,6 +14,22 @@ exercise the same install and launch paths under that root. The [release product
 the checkout's config, resolve roles and check inventory. Set `HIRSEL_BIN` to
 the host compiler and run `python3 tools/toolchain-dist/hdata.py test` for its laws.
 
+For an unpublished upgrade rehearsal, give the previous **signed** record
+and the sealed candidate to the disposable signer in a fresh directory.
+
+```sh
+tools/toolchain-dist/candidate pair "$candidate/candidate.json" "$previous_record" \
+    "$verifier" "$candidate_signer" "$mirror"
+```
+
+The verifier checks the previous release against the production root first.
+The mirror contains the two unchanged payloads signed under one temporary
+root, with a canary pointer dated from the candidate tag. Give the
+qualification workers the mirror's `root.pub`, `grants.json` and `catalog`.
+Use the previous release's assets for the initial install and the candidate's
+assets for the upgrade. Keep those directories separate because both releases
+use the same launcher filename. The public installer cannot consume this mirror.
+
 ### Compute kit checks
 
 The Hirsel package in [programs](programs) checks an installation with the separate
