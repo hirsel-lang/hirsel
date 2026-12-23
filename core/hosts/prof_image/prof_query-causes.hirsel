@@ -42,6 +42,9 @@ type Handoff {
 
 type PathWalk {
     segments: List[Segment],
+    // What the segments' running time holds that was off the CPU.
+    off: List[OffTime],
+    unsplit_ns: u64,
     handoffs: List[Handoff],
     windows: u64,
     elapsed_ns: u64,
@@ -50,14 +53,28 @@ type PathWalk {
 type TaskIndex {
     slices: List[List[u64]],
     wakes: List[List[u64]],
+    off: List[List[OffGap]],
 }
 
+fn new_walk() -> PathWalk {
+    PathWalk(segments: [], off: [], unsplit_ns: 0, handoffs: [], windows: 0, elapsed_ns: 0)
+}
+
+// Disjoint, and together the elapsed time.
 pub type PathTimes {
     on_cpu_ns: u64,
+    // In the kernel, waiting for a system call or a page.
+    blocked_ns: u64,
+    // Stopped so that something else could run.
+    preempted_ns: u64,
+    // One of the two, and the capture does not say which.
+    off_cpu_unknown_ns: u64,
     ready_ns: u64,
     waiting_ns: u64,
     io_ns: u64,
     unobserved_ns: u64,
+    // The part of `on_cpu_ns` that may have been off the CPU, since no counter covers it.
+    unsplit_ns: u64,
 }
 
 // Estimates that split `PathTimes.on_cpu_ns`.
@@ -70,7 +87,14 @@ pub type CpuTimes {
     unsampled_ns: u64,
 }
 
-pub type CauseKind: key = CpuCause | ReadyCause | WaitCause | IoCause
+pub type CauseKind: key =
+    CpuCause
+    | BlockedCause
+    | PreemptedCause
+    | OffCpuCause
+    | ReadyCause
+    | WaitCause
+    | IoCause
 
 pub type Payer: key {
     definition: String,
@@ -102,6 +126,15 @@ pub type CauseMemory {
     live_at_peak_bytes: u64,
 }
 
+// Time a line was blocked in the kernel during one stage.
+pub type BlockedPart {
+    stage: Option[String],
+    ns: u64,
+    count: u64,
+    // The kernel samples that show it was this line.
+    samples: u64,
+}
+
 pub type CauseRow {
     kind: CauseKind,
     // The line that pays, or for work of the runtime alone the routine.
@@ -109,9 +142,12 @@ pub type CauseRow {
     // What the task that waited runs, when a sample shows it.
     task: Option[String],
     ns: u64,
-    // Half the width of the 95% interval. None when `ns` was observed.
+    // Half the width of the 95% interval of the part on the CPU. None when `ns` was observed.
     error_ns: Option[u64],
     count: u64,
+    // The part of `ns` in which the line was blocked.
+    blocked_ns: u64,
+    blocked: List[BlockedPart],
     // Time in library and runtime routines the line called. The rest is the line's own.
     routines: List[RoutineTime],
     stack: List[String],
@@ -173,7 +209,8 @@ pub type CausesResult {
     operations: prof_export.Table[OperationRow],
     // The headline first when it is a function, then by time.
     functions: prof_export.Table[FunctionCost],
-    // Waits on a timer, the network or an unknown waker. No line here can be said to save them.
+    // Waits on a timer, the network or an unknown waker, and time off the CPU that was not
+    // blocked. No line here can be said to save them.
     outside: List[CauseRow],
     handoffs: prof_export.Table[HandoffRow],
     // One request near the median and one near the 99th percentile.
@@ -216,7 +253,7 @@ fn index_tasks(p: hprof_format.Hprof) -> TaskIndex {
             },
         )
     }
-    TaskIndex(slices: take slices, wakes: take wakes)
+    TaskIndex(slices: take slices, wakes: take wakes, off: off_gaps(p))
 }
 
 fn slice_before(p: hprof_format.Hprof, rows: List[u64], ts: u64) -> Option[u64] {
@@ -479,7 +516,9 @@ fn request_windows(p: hprof_format.Hprof) -> List[RequestWindow] {
 
 fn walk_request(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, r: RequestWindow) {
     if r.task != 0 {
+        let first = list.len(w.segments)
         walk_window(p, ix, mut w, r.start_ns, r.end_ns, r.task)
+        split_off_cpu(ix, mut w, first)
         return
     }
     w.windows += 1
@@ -509,6 +548,7 @@ fn walk_run(p: hprof_format.Hprof, ix: TaskIndex, mut w: PathWalk, lo: u64) {
     }
     if last != 0 {
         walk_window(p, ix, mut w, lo, hi, last)
+        split_off_cpu(ix, mut w, 0)
     }
 }
 
@@ -1165,25 +1205,44 @@ fn task_names(p: hprof_format.Hprof) -> Map[u64, String] {
     take out
 }
 
+// The stages one task opened or closed, by start. `reach[i]` is the latest end up to the i-th.
+type TaskStages {
+    rows: List[u64],
+    reach: List[u64],
+}
+
 // The shortest stage the task itself opened or closed around a stretch of its time.
-fn stage_around(p: hprof_format.Hprof, stages: Map[u64, List[u64]], s: Segment) -> Option[String] {
-    let rows = map.get(stages, s.task)?
+fn stage_around(
+    p: hprof_format.Hprof,
+    stages: Map[u64, TaskStages],
+    task: u64,
+    from: u64,
+    to: u64,
+) -> Option[String] {
+    let t = map.get(stages, task)?
     let mut best: Option[(u64, u64)] = None
-    for i in rows {
-        let r = view p.stage_intervals[i]
+    let mut i = sorted_before(
+        list.len(t.rows),
+        scoped fn(k: u64) -> bool {
+            option.unwrap_or(p.stage_intervals[t.rows[k]].start_ns, 0) <= from
+        },
+    )
+    while i > 0 && t.reach[i - 1] >= to {
+        i -= 1
+        let r = view p.stage_intervals[t.rows[i]]
         let (Some(start), Some(end)) = (r.start_ns, r.end_ns) else {
             continue
         }
-        if start > s.start_ns || end < s.end_ns {
-            continue
-        }
         best = match best {
-            Some((_, ns)) if ns <= end - start => best,
-            _ => Some((i, end - start)),
+            // What starts this early and reaches `to` is no shorter.
+            Some((_, ns)) if ns <= to - start => break,
+            Some((_, ns)) if end < to || ns <= end - start => best,
+            None if end < to => best,
+            _ => Some((t.rows[i], end - start)),
         }
     }
-    let (i, _) = best?
-    Some(clone(p.stage_intervals[i].stage))
+    let (row, _) = best?
+    Some(clone(p.stage_intervals[row].stage))
 }
 
 fn sampled_task(s: Option[hprof_format.TaskSample]) -> u64 {
@@ -1193,22 +1252,39 @@ fn sampled_task(s: Option[hprof_format.TaskSample]) -> u64 {
     }
 }
 
-fn stages_by_task(p: hprof_format.Hprof) -> Map[u64, List[u64]] {
-    let mut out: Map[u64, List[u64]] = map.new()
+fn stages_by_task(p: hprof_format.Hprof) -> Map[u64, TaskStages] {
+    let mut rows: List[u64] = []
     for i in 0u64 .. list.len(p.stage_intervals) {
         let r = view p.stage_intervals[i]
-        if r.stage == "request" {
-            continue
+        if r.stage != "request" && option.is_some(r.start_ns) && option.is_some(r.end_ns) {
+            list.push(mut rows, i)
         }
+    }
+    std.list.sort_stable(
+        mut rows,
+        scoped fn(a: u64, b: u64) -> Order {
+            order.compare(p.stage_intervals[a].start_ns, p.stage_intervals[b].start_ns)
+        },
+    )
+    let mut out: Map[u64, TaskStages] = map.new()
+    for i in rows {
+        let r = view p.stage_intervals[i]
         let mut last = 0u64
         for found in [sampled_task(r.begin_sample), sampled_task(r.end_sample)] {
             if found == last || found == 0 {
                 continue
             }
             last = found
-            let mut rows = option.unwrap_or(map.remove(mut out, last), [])
-            list.push(mut rows, i)
-            map.insert(mut out, last, take rows)
+            let mut t = option.unwrap_or(map.remove(mut out, last), TaskStages(rows: [], reach: []))
+            let n = list.len(t.reach)
+            let had = if n == 0 {
+                0
+            } else {
+                t.reach[n - 1]
+            }
+            list.push(mut t.rows, i)
+            list.push(mut t.reach, std.order.max(had, option.unwrap_or(r.end_ns, 0)))
+            map.insert(mut out, last, take t)
         }
     }
     take out
@@ -1255,6 +1331,30 @@ fn wait_label(s: Segment) -> String {
     }
 }
 
+fn observed_row(key: WaitKey, count: u64, ns: u64) -> CauseRow {
+    CauseRow(
+        kind: key.kind,
+        payer: Payer(definition: clone(key.what), file: None, line: None),
+        task: if key.task == "" {
+            None
+        } else {
+            Some(clone(key.task))
+        },
+        ns: ns,
+        error_ns: None,
+        count: count,
+        blocked_ns: 0,
+        blocked: [],
+        routines: [],
+        stack: [],
+        instruction: None,
+        memory: None,
+        remarks: [],
+        stage: clone(key.stage),
+        ended: clone(key.ended),
+    )
+}
+
 fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
     let stages = stages_by_task(p)
     let names = task_names(p)
@@ -1273,7 +1373,7 @@ fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
                 Some(name) => clone(name),
                 None => "",
             },
-            stage: stage_around(p, stages, s),
+            stage: stage_around(p, stages, s.task, s.start_ns, s.end_ns),
             ended: if s.kind == Ready {
                 None
             } else {
@@ -1285,28 +1385,7 @@ fn wait_rows(p: hprof_format.Hprof, segments: List[Segment]) -> List[CauseRow] {
     }
     let mut out: List[CauseRow] = []
     for (key, (n, ns)) in sums {
-        list.push(
-            mut out,
-            CauseRow(
-                kind: key.kind,
-                payer: Payer(definition: clone(key.what), file: None, line: None),
-                task: if key.task == "" {
-                    None
-                } else {
-                    Some(clone(key.task))
-                },
-                ns: ns,
-                error_ns: None,
-                count: n,
-                routines: [],
-                stack: [],
-                instruction: None,
-                memory: None,
-                remarks: [],
-                stage: clone(key.stage),
-                ended: clone(key.ended),
-            ),
-        )
+        list.push(mut out, observed_row(key, n, ns))
     }
     take out
 }
@@ -1360,6 +1439,8 @@ fn cpu_rows(p: hprof_format.Hprof, t: CpuTable, on_cpu: u64, distinct: u64) -> L
                 ns: ns,
                 error_ns: Some(half_interval(ns, list.len(r.samples), distinct)),
                 count: list.len(r.samples),
+                blocked_ns: 0,
+                blocked: [],
                 routines: take routines,
                 stack: match heaviest(r.stacks) {
                     Some(site) => stack_text(p, site),
@@ -1520,12 +1601,13 @@ fn operation_contender(r: OperationRow) -> Contender {
     Contender(ns: r.ns, error_ns: r.error_ns, samples: Some(r.samples))
 }
 
-// How far the first can be trusted to be the first. `nested` and `doubt` are functions that may
-// be the better answer.
+// How far the first can be trusted to be the first. `nested` is a function that may be the better
+// answer, and `doubt` says what may be larger.
 fn judge(
     rows: List[Contender],
     nested: Option[String],
     doubt: Option[String],
+    inferred: bool,
     coverage: f64,
     lost: bool,
 ) -> (String, String) {
@@ -1544,11 +1626,14 @@ fn judge(
             return ("low", "the next largest is within the error of both")
         }
     }
-    if let Some(name) = doubt {
-        return ("low", "\(name) holds more, and too few samples show whether it does work itself")
+    if let Some(why) = doubt {
+        return ("low", clone(why))
     }
     if let Some(name) = nested {
         return ("medium", "\(name) costs about as much, and most of that is in this one")
+    }
+    if inferred {
+        return ("medium", "it leads, but samples and not a record show which line was blocked")
     }
     if lost {
         return ("medium", "some records were lost")
@@ -1573,7 +1658,9 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let tasks_recorded = !list.is_empty(p.task_slices)
     let by_thread = samples_by_thread(p, q.primary_event)
     let mut charges = Charges(known: map.new(), all: [])
-    let mut w = PathWalk(segments: [], handoffs: [], windows: 0, elapsed_ns: 0)
+    let mut w = new_walk()
+    let mut off: List[CauseRow] = []
+    let mut blocked: List[BlockedLine] = []
     let mut window = "request"
     let mut requests: List[RequestPath] = []
     if tasks_recorded {
@@ -1587,12 +1674,15 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
             window = "run"
             walk_run(p, ix, mut w, start)
         }
+        let found = off_rows(p, ix, by_thread, w.off, mut charges)
+        off = clone(found.0)
+        blocked = clone(found.1)
     } else {
         window = "run"
         w.windows = 1
         w.elapsed_ns = option.unwrap_or(hprof_format.meta_u64(p, "duration_ns")?, 0)
     }
-    let mut path = path_times(w.segments)
+    let mut path = path_times(w)
     let mut sampled_ns = 0u64
     let table = if tasks_recorded {
         let table = sample_segments(p, by_thread, w.segments, mut charges)
@@ -1617,6 +1707,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     for r in rows {
         charged += r.ns
     }
+    charge_blocked(p, mut rows, blocked)
     let profiler = scaled(table.profiler, table.total, sampled_ns)
     let mut unnamed = 0u64
     let mut unnamed_places: List[(String, u64)] = []
@@ -1655,7 +1746,20 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
             list.push(mut rows, clone(r))
         }
     }
-    let known = charged + profiler + path.ready_ns + path.io_ns + (path.waiting_ns - unexplained)
+    for r in off {
+        if r.kind == BlockedCause {
+            list.push(mut rows, clone(r))
+        } else {
+            list.push(mut outside, clone(r))
+        }
+    }
+    let known = charged
+        + profiler
+        + path.blocked_ns
+        + path.preempted_ns
+        + path.ready_ns
+        + path.io_ns
+        + (path.waiting_ns - unexplained)
     let coverage = option.unwrap_or(prof_export.ratio(known, w.elapsed_ns, 1.0), 0.0)
     let withheld = withheld_reason(
         q,
@@ -1669,8 +1773,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     )
     let mut functions = rank_functions(
         table,
-        function_table(p, table, mut charges),
-        sampled_ns,
+        function_table(p, table, sampled_ns, blocked, mut charges),
         distinct,
     )
     if option.is_some(withheld) {
@@ -1702,10 +1805,7 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
             if first.ns > contenders[0].ns {
                 largest = FunctionCause
                 contenders = [first]
-                list.append(
-                    mut contenders,
-                    beside(table, functions, rows, by_operation, sampled_ns),
-                )
+                list.append(mut contenders, beside(table, functions, rows, by_operation))
             } else if list.len(contenders) == 1 || first.ns > contenders[1].ns {
                 list.truncate(mut contenders, 1)
                 list.push(mut contenders, first)
@@ -1717,11 +1817,24 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     } else {
         None
     }
-    let doubt = match functions.unsettled {
+    let mut doubt = match functions.unsettled {
         Some(
             (name, ns),
-        ) if !list.is_empty(contenders) && ns > contenders[0].ns => Some(clone(name)),
+        ) if !list.is_empty(contenders)
+            && ns
+                > contenders[0]
+                    .ns => Some(
+            "\(name) holds more, and too few samples show whether it does work itself",
+        ),
         _ => None,
+    }
+    if !list.is_empty(contenders) && path.off_cpu_unknown_ns > contenders[0].ns {
+        doubt = Some("more time was off the CPU for a reason the capture does not give")
+    }
+    let inferred = match largest {
+        RowCause => rows[0].blocked_ns,
+        FunctionCause => functions.rows[0].blocked_ns,
+        _ => 0,
     }
     let mut counters_lost = 0u64
     for g in p.runtime_gaps {
@@ -1733,7 +1846,14 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
     let (
         confidence,
         reason,
-    ) = judge(contenders, nested, doubt, coverage, lost != 0 || events_lost > counters_lost)
+    ) = judge(
+        contenders,
+        nested,
+        doubt,
+        inferred != 0,
+        coverage,
+        lost != 0 || events_lost > counters_lost,
+    )
     let operations = prof_export.capped(take by_operation, limit)
     let mut shown = prof_export.capped(take rows, limit)
     let memory = if memory_recorded {
@@ -1791,6 +1911,9 @@ pub fn query_causes(p: hprof_format.Hprof, limit: u64) -> Result[CausesResult, S
 fn cause_kind(k: CauseKind) -> String {
     match k {
         CpuCause => "on_cpu",
+        BlockedCause => "blocked",
+        PreemptedCause => "preempted",
+        OffCpuCause => "off_cpu_unknown",
         ReadyCause => "ready",
         WaitCause => "waiting",
         IoCause => "io",
@@ -1835,6 +1958,17 @@ fn write_cause(mut b: std.json.Builder, r: CauseRow, windows: u64) {
     std.json.builder_key(mut b, "error_ns")
     prof_export.write_optional_count(mut b, r.error_ns)
     write_count_field(mut b, "count", r.count)
+    write_count_field(mut b, "blocked_ns", r.blocked_ns)
+    std.json.builder_field_array(mut b, "blocked")
+    for x in r.blocked {
+        std.json.begin_object(mut b)
+        std.json.builder_field_opt_str(mut b, "stage", x.stage)
+        write_count_field(mut b, "ns", x.ns)
+        write_count_field(mut b, "count", x.count)
+        write_count_field(mut b, "samples", x.samples)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
     std.json.builder_key(mut b, "saving_at_most_ns_per_window")
     prof_export.write_count(mut b, r.ns / std.order.max(windows, 1))
     std.json.builder_key(mut b, "routines")
@@ -2078,11 +2212,20 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
         Some(
             error,
         ) => string.push(
-            mut out, "   estimated: \(duration_text(x.ns / n)) +/- \(duration_text(error / n))\(each) on the CPU (\(share_text(x.ns, r.elapsed_ns))), from \(plural(x.count, "sample"))\n",
+            mut out, "   estimated: \(duration_text((x.ns - x.blocked_ns) / n)) +/- \(duration_text(error / n))\(each) on the CPU (\(share_text(x.ns - x.blocked_ns, r.elapsed_ns))), from \(plural(x.count, "sample"))\n",
         ),
         None => string.push(
             mut out, "   observed: \(duration_text(x.ns / n))\(each) (\(share_text(x.ns, r.elapsed_ns))), \(plural(x.count, "time"))\n",
         ),
+    }
+    for y in x.blocked {
+        let stage = match y.stage {
+            Some(stage) => " during stage \(stage)",
+            None => "",
+        }
+        string.push(
+            mut out, "   observed: \(duration_text(y.ns / n))\(each) blocked in the kernel\(stage) (\(share_text(y.ns, r.elapsed_ns))), \(plural(y.count, "time")). This line made the kernel calls that \(plural(y.samples, "sample")) saw there.\n",
+        )
     }
     if let Some(task) = x.task {
         string.push(mut out, "   the task that waited runs \(task)\n")
@@ -2099,7 +2242,7 @@ fn cause_text(mut out: String, rank: u64, x: CauseRow, r: CausesResult) {
     }
     if !list.is_empty(x.routines) {
         string.push(
-            mut out, "   its own instructions: \(duration_text((x.ns - std.order.min(x.ns, inside)) / n)); in what it called:\n",
+            mut out, "   its own instructions: \(duration_text(int.saturating_sub(x.ns - x.blocked_ns, inside) / n)); in what it called:\n",
         )
         for i in 0u64 .. std.order.min(list.len(x.routines), 4) {
             string.push(
@@ -2173,6 +2316,25 @@ pub fn causes_text(r: CausesResult) -> String {
     if r.tasks_recorded {
         string.push(mut out, "\nObserved, following each wait to the task that ended it:\n")
         time_line(mut out, "on the CPU", r.path.on_cpu_ns, r)
+        time_line(
+            mut out,
+            "  of that, not checked by a counter, so it may include blocked time",
+            r.path.unsplit_ns,
+            r,
+        )
+        time_line(
+            mut out,
+            "blocked in the kernel, in a system call or on a page",
+            r.path.blocked_ns,
+            r,
+        )
+        time_line(mut out, "preempted by the system", r.path.preempted_ns, r)
+        time_line(
+            mut out,
+            "off the CPU, whether blocked or preempted is not known",
+            r.path.off_cpu_unknown_ns,
+            r,
+        )
         time_line(mut out, "ready, waiting for a worker", r.path.ready_ns, r)
         time_line(mut out, "waiting on something outside the program's tasks", r.path.waiting_ns, r)
         time_line(mut out, "waiting for I/O", r.path.io_ns, r)
@@ -2263,15 +2425,18 @@ pub fn causes_text(r: CausesResult) -> String {
         }
     }
     if !list.is_empty(r.outside) {
-        string.push(mut out, "\nWaits on the outside, which no line here is charged for\n")
+        string.push(mut out, "\nTime that no line here is charged for\n")
         for x in r.outside {
-            let ended = end_text(option.unwrap_or(clone(x.ended), Unrecorded))
+            let ended = match x.ended {
+                Some(ended) => ", \(end_text(ended))",
+                None => "",
+            }
             let stage = match x.stage {
                 Some(stage) => ", during stage \(stage)",
                 None => "",
             }
             string.push(
-                mut out, "  \(x.payer.definition), \(ended)\(stage): \(duration_text(x.ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(plural(x.count, "time"))\n",
+                mut out, "  \(x.payer.definition)\(ended)\(stage): \(duration_text(x.ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(plural(x.count, "time"))\n",
             )
         }
     }

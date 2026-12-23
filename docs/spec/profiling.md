@@ -885,19 +885,45 @@ nanosecond of the request has one owner, waits that overlap are counted once, an
 beside the path has no share, because ending it sooner would save nothing. The parts always add
 up to the elapsed time.
 
+**Off the CPU.** A task that holds its worker is not always on the CPU. It can be blocked in a
+system call or a page fault, or the system can run something else in its place. The task's
+[running totals](#joins-stage-intervals-and-unit-states) at each stage mark say how long it ran, how long it was off the CPU and
+how often it was switched out, so the time between two marks of a task is split, its start
+counting as a mark:
+
+- `blocked_ns` when every switch in between was the task's own. It includes the delay until the
+  task ran again.
+- `preempted_ns` when the system made every switch.
+- `off_cpu_unknown_ns` when there were both kinds, when none was counted, or when the counts are
+  missing.
+
+The totals do not say when in between the task was off the CPU. When the path has only part of
+that time, a part counts as off the CPU only if the rest could not have held it. What may have been
+off the CPU stays in `on_cpu_ns` and is reported as `unsplit_ns`, as is the time that is not
+between two marks. A capture without marks therefore says nothing about blocking. Requests that
+wait for the same blocked task each have that time, so the average can exceed the time that task
+was blocked.
+
+A blocked operation is charged to a line only when the capture shows which one it was. The samples
+taken in the kernel between the same marks must number at least 5, with nine tenths of them at one
+line. That line's row then has the blocked time in `blocked_ns` and says in `blocked` which stage it
+was in. Otherwise the row names only the task and the stage. Preempted and unknown time is listed in
+`outside` and never ranked, since no line of the program caused the one and the cause of the other
+is unknown.
+
 **One slow request beside an ordinary one.** With two or more closed requests and task records,
 `requests` walks two of them alone: the one at the nearest-rank median duration and the one at
-the 99th percentile. Each has the same five parts, which add up to its elapsed time, and its
-longest `waits` in the order they began: the task that waited, the reason, how long, and what
-ended it. A wait that another task ended names that task as `waker` and overlaps what the waker
-did until then, including the waker's own waits, so the waits do not add up. Requests with only
-one end recorded are counted in `requests_without_ends` and are in no figure, and lost records
-are stated beside the two.
+the 99th percentile. Each has the same parts, which add up to its elapsed time, and its longest
+`waits` in the order they began: the task that waited, the reason, how long, and what ended it.
+Time off the CPU is listed with them, at the mark before it. A wait that another task ended
+names that task as `waker` and overlaps what the waker did until then, including the waker's own
+waits, so the waits do not add up. Requests with only one end recorded are counted in
+`requests_without_ends` and are in no figure, and lost records are stated beside the two.
 
-**Observed and estimated.** Running, ready, waiting and I/O times come from task records and are
-`observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
-taken in it, and each row has the half-width of its 95% interval. A ready or waiting row has no
-error. The time a task ran without a sample is reported apart and charged to nobody. So are samples
+**Observed and estimated.** Running, off-CPU, ready, waiting and I/O times come from task records
+and are `observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
+taken in it, and each row has the half-width of its 95% interval. A ready, waiting or blocked row has no
+error, and the error of a line that also blocked is that of its CPU time. The time a task ran without a sample is reported apart and charged to nobody. So are samples
 with no name in their stack, listed in `unnamed` by the image the code was in. A `contradictory`
 sample is listed there as `entering or leaving the kernel`. Allocation counts and bytes are observed
 in an exact capture and estimated in a sampled one.
@@ -912,13 +938,13 @@ the line that asked for it. The compiler carries the `core` library as text and 
 line for it. A `core` frame with a source line is therefore the profiled program's own code and
 pays, as in a profile of the compiler, whose modules are in package `core`. Any other library, `std` included, pays at its own line. The time a
 line spent in what it called is listed apart from its own instructions, under the operation it
-called directly. All releases count as one operation, `{release}`. A frame without a name
+called directly. Operations have CPU time only. All releases count as one operation, `{release}`. A frame without a name
 ends the search and the sample is charged to nobody, since the owner of that frame is unknown.
 Allocations and the compiler's remarks join by the same line. The profiler's own routines have a
 total of their own and are never ranked.
 
-**Costs spread over helpers.** `functions` ranks functions by the samples with the function
-anywhere on the stack, so it includes what its helpers did for it. A sample counts once for a
+**Costs spread over helpers.** `functions` ranks functions by the time of the samples with the
+function anywhere on the stack and of the lines that blocked under it, so it includes what its helpers did for it. A sample counts once for a
 function however often the function is on its stack. A function is listed only when not calling it
 could save that time as one piece:
 
@@ -952,8 +978,8 @@ recorded, when more samples were lost than kept, or when the event itself
 | `confidence` | Meaning |
 |---|---|
 | `high` | The first leads the second by more than the error of both, and nothing was lost. |
-| `medium` | It leads, but records were lost, less than 80% of the time has a known cause, or a helper inside it costs about as much in all. |
-| `low` | The two are within the error of both, fewer than 10 samples hit the first, or a function holds more and too few samples show whether a fifth of that is its own. |
+| `medium` | It leads, but records were lost, less than 80% of the time has a known cause, a helper inside it costs about as much in all, or samples and not a record show which line was blocked. |
+| `low` | The two are within the error of both, fewer than 10 samples hit the first, or a function holds more and too few samples show whether a fifth of that is its own. Also when more time than the first has was off the CPU for an unknown reason. |
 | `none` | Nothing is ranked. |
 
 The second is the largest row, operation or function that is not mostly part of the first.

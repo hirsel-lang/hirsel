@@ -1,7 +1,7 @@
 // --- Request paths: what one slow request waited for, beside an ordinary one ---
 
 pub type PathStep {
-    // From the start of the request.
+    // From the start of the request. Time off the CPU has the mark before it.
     at_ns: u64,
     ns: u64,
     kind: CauseKind,
@@ -19,13 +19,23 @@ pub type RequestPath {
     request_id: u64,
     elapsed_ns: u64,
     path: PathTimes,
-    // The longest waits, in the order they began. They can overlap.
+    // The longest waits and times off the CPU, in the order they began. They can overlap.
     steps: prof_export.Table[PathStep],
 }
 
-fn path_times(segments: List[Segment]) -> PathTimes {
-    let mut path = PathTimes(on_cpu_ns: 0, ready_ns: 0, waiting_ns: 0, io_ns: 0, unobserved_ns: 0)
-    for s in segments {
+fn path_times(w: PathWalk) -> PathTimes {
+    let mut path = PathTimes(
+        on_cpu_ns: 0,
+        blocked_ns: 0,
+        preempted_ns: 0,
+        off_cpu_unknown_ns: 0,
+        ready_ns: 0,
+        waiting_ns: 0,
+        io_ns: 0,
+        unobserved_ns: 0,
+        unsplit_ns: w.unsplit_ns,
+    )
+    for s in w.segments {
         let ns = s.end_ns - s.start_ns
         match s.kind {
             OnCpu => {
@@ -45,6 +55,20 @@ fn path_times(segments: List[Segment]) -> PathTimes {
             },
         }
     }
+    for o in w.off {
+        path.on_cpu_ns -= o.ns
+        match o.reason {
+            Blocked => {
+                path.blocked_ns += o.ns
+            },
+            Preempted => {
+                path.preempted_ns += o.ns
+            },
+            OffUnknown => {
+                path.off_cpu_unknown_ns += o.ns
+            },
+        }
+    }
     path
 }
 
@@ -56,6 +80,7 @@ fn name_of(names: Map[u64, String], task: u64) -> Option[String] {
 }
 
 fn path_steps(
+    p: hprof_format.Hprof,
     names: Map[u64, String],
     w: PathWalk,
     start: u64,
@@ -79,6 +104,24 @@ fn path_steps(
                 task: name_of(names, s.task),
                 reason: clone(s.cause),
                 ended: clone(s.ended),
+                waker_id: None,
+                waker: None,
+            ),
+        )
+    }
+    let stages = stages_by_task(p)
+    for o in w.off {
+        let kind = off_kind(o.reason)
+        list.push(
+            mut steps,
+            PathStep(
+                at_ns: int.saturating_sub(o.start_ns, start),
+                ns: o.ns,
+                kind: kind,
+                task_id: o.task,
+                task: name_of(names, o.task),
+                reason: option.unwrap_or(stage_around(p, stages, o.task, o.start_ns, o.end_ns), ""),
+                ended: Unrecorded,
                 waker_id: None,
                 waker: None,
             ),
@@ -137,7 +180,7 @@ fn request_paths(
     let mut out: List[RequestPath] = []
     for percentile in [50u64, 99u64] {
         let r = view ranked[(percentile * n + 99) / 100 - 1]
-        let mut w = PathWalk(segments: [], handoffs: [], windows: 0, elapsed_ns: 0)
+        let mut w = new_walk()
         walk_request(p, ix, mut w, r)
         list.push(
             mut out,
@@ -145,8 +188,8 @@ fn request_paths(
                 percentile: percentile,
                 request_id: r.id,
                 elapsed_ns: w.elapsed_ns,
-                path: path_times(w.segments),
-                steps: path_steps(names, w, r.start_ns, limit),
+                path: path_times(w),
+                steps: path_steps(p, names, w, r.start_ns, limit),
             ),
         )
     }
@@ -155,10 +198,14 @@ fn request_paths(
 
 fn write_path_times(mut b: std.json.Builder, x: PathTimes) {
     write_count_field(mut b, "on_cpu_ns", x.on_cpu_ns)
+    write_count_field(mut b, "blocked_ns", x.blocked_ns)
+    write_count_field(mut b, "preempted_ns", x.preempted_ns)
+    write_count_field(mut b, "off_cpu_unknown_ns", x.off_cpu_unknown_ns)
     write_count_field(mut b, "ready_ns", x.ready_ns)
     write_count_field(mut b, "waiting_ns", x.waiting_ns)
     write_count_field(mut b, "io_ns", x.io_ns)
     write_count_field(mut b, "unobserved_ns", x.unobserved_ns)
+    write_count_field(mut b, "unsplit_ns", x.unsplit_ns)
 }
 
 fn write_request_paths(mut b: std.json.Builder, r: CausesResult) {
@@ -183,10 +230,9 @@ fn write_request_paths(mut b: std.json.Builder, r: CausesResult) {
             write_count_field(mut b, "task_id", y.task_id)
             std.json.builder_field_opt_str(mut b, "task", y.task)
             std.json.builder_field_str(mut b, "reason", y.reason)
-            let ended = if y.kind == ReadyCause {
-                None
-            } else {
-                Some(clone(y.ended))
+            let ended = match y.kind {
+                WaitCause | IoCause => Some(clone(y.ended)),
+                _ => None,
             }
             write_wait_end(mut b, ended)
             std.json.builder_key(mut b, "waker_id")
@@ -212,6 +258,11 @@ fn step_text(s: PathStep) -> String {
     let what = match s.kind {
         ReadyCause => return "ready to run, waiting for a worker",
         IoCause => "waited for I/O",
+        BlockedCause | PreemptedCause | OffCpuCause => return if s.reason == "" {
+            off_label(s.kind)
+        } else {
+            "\(off_label(s.kind)), during stage \(s.reason)"
+        },
         _ => "waited on \(spoken(s.reason))",
     }
     match s.waker_id {
@@ -237,7 +288,7 @@ fn request_paths_text(mut out: String, r: CausesResult) {
     }
     for x in r.requests {
         string.push(
-            mut out, "  p\(x.percentile): request \(x.request_id), \(duration_text(x.elapsed_ns)): \(duration_text(x.path.on_cpu_ns)) running, \(duration_text(x.path.ready_ns)) ready, \(duration_text(x.path.waiting_ns)) waiting, \(duration_text(x.path.io_ns)) in I/O, \(duration_text(x.path.unobserved_ns)) not observed\n",
+            mut out, "  p\(x.percentile): request \(x.request_id), \(duration_text(x.elapsed_ns)): \(duration_text(x.path.on_cpu_ns)) running, \(duration_text(x.path.blocked_ns)) blocked in the kernel, \(duration_text(x.path.preempted_ns + x.path.off_cpu_unknown_ns)) preempted or off the CPU for no known reason, \(duration_text(x.path.ready_ns)) ready, \(duration_text(x.path.waiting_ns)) waiting, \(duration_text(x.path.io_ns)) in I/O, \(duration_text(x.path.unobserved_ns)) not observed\n",
         )
         if list.is_empty(x.steps.rows) {
             string.push(mut out, "    no wait recorded\n")

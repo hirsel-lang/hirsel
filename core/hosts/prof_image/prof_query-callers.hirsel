@@ -11,6 +11,8 @@ pub type FunctionCost {
     name: String,
     // With everything it calls. A sample counts once however often the function is on its stack.
     ns: u64,
+    // The part of `ns` in which one of its lines was blocked.
+    blocked_ns: u64,
     error_ns: u64,
     samples: u64,
     // The part in its own lines, with the runtime and `core` operations they called.
@@ -21,12 +23,14 @@ pub type FunctionCost {
     callers: List[RoutineTime],
 }
 
+// Times are in nanoseconds.
 type FunctionTally {
-    weight: u64,
+    ns: u64,
+    blocked_ns: u64,
     samples: u64,
-    own_weight: u64,
+    own_ns: u64,
     own_samples: u64,
-    // The weight of each line that pays under it, by its row in the CPU table.
+    // The time of each line that pays under it, by its row in the CPU table.
     lines: Map[u64, u64],
     callers: Map[u64, u64],
     // Neighbouring samples of one thread, and those of them that went between the function's
@@ -44,7 +48,7 @@ type StackPath {
     // The line that called each function, or None for the outermost.
     callers: List[Option[u64]],
     routine: Option[String],
-    weight: u64,
+    ns: u64,
 }
 
 type FunctionTable {
@@ -93,9 +97,10 @@ fn stack_path(
                 list.push(
                     mut t.tallies,
                     FunctionTally(
-                        weight: 0,
+                        ns: 0,
+                        blocked_ns: 0,
                         samples: 0,
-                        own_weight: 0,
+                        own_ns: 0,
                         own_samples: 0,
                         lines: map.new(),
                         callers: map.new(),
@@ -137,15 +142,66 @@ fn stack_path(
         functions: take functions,
         callers: take callers,
         routine: clone(c.routine),
-        weight: 0,
+        ns: 0,
     )
 }
 
-fn function_table(p: hprof_format.Hprof, t: CpuTable, mut c: Charges) -> FunctionTable {
+type PathIndex {
+    functions: Map[String, u64],
+    sites: Map[Payer, u64],
+    // The path of each callsite.
+    paths: Map[u64, u64],
+}
+
+// The path of a callsite that a line pays for.
+fn path_of(
+    p: hprof_format.Hprof,
+    t: CpuTable,
+    mut out: FunctionTable,
+    mut index: PathIndex,
+    mut c: Charges,
+    callsite: u64,
+) -> Option[u64] {
+    if let Some(at) = option.copied(map.get(index.paths, callsite)) {
+        return Some(at)
+    }
+    let ci = charge_of(p, mut c, callsite)
+    let charge = clone(c.all[ci])
+    let payer = clone(charge.payer)?
+    let line = option.copied(map.get(t.index, payer))?
+    let path = stack_path(p, mut out, mut index.functions, mut index.sites, charge, line)
+    let at = list.len(out.paths)
+    list.push(mut out.paths, take path)
+    map.insert(mut index.paths, callsite, at)
+    Some(at)
+}
+
+fn add_time(mut out: FunctionTable, at: u64, ns: u64) {
+    out.paths[at].ns += ns
+    let own = out.paths[at].own
+    let line = out.paths[at].line
+    for i in 0u64 .. list.len(out.paths[at].functions) {
+        let f = out.paths[at].functions[i]
+        out.tallies[f].ns += ns
+        if f == own {
+            out.tallies[f].own_ns += ns
+        }
+        count_in(mut out.tallies[f].lines, line, ns)
+        if let Some(site) = out.paths[at].callers[i] {
+            count_in(mut out.tallies[f].callers, site, ns)
+        }
+    }
+}
+
+fn function_table(
+    p: hprof_format.Hprof,
+    t: CpuTable,
+    on_cpu: u64,
+    blocked: List[BlockedLine],
+    mut c: Charges,
+) -> FunctionTable {
     let mut out = FunctionTable(names: [], sites: [], tallies: [], paths: [])
-    let mut index: Map[String, u64] = map.new()
-    let mut sites: Map[Payer, u64] = map.new()
-    let mut known: Map[u64, u64] = map.new()
+    let mut index = PathIndex(functions: map.new(), sites: map.new(), paths: map.new())
     let mut samples = clone(t.charged)
     std.list.sort_stable(
         mut samples,
@@ -156,42 +212,18 @@ fn function_table(p: hprof_format.Hprof, t: CpuTable, mut c: Charges) -> Functio
         },
     )
     for (sample, weight) in samples {
-        let callsite = p.cpu_samples[sample].callsite_id
         let thread = p.cpu_samples[sample].thread_id
-        let at = match option.copied(map.get(known, callsite)) {
-            Some(at) => at,
-            None => {
-                let ci = charge_of(p, mut c, callsite)
-                let charge = clone(c.all[ci])
-                let Some(payer) = clone(charge.payer) else {
-                    continue
-                }
-                let Some(line) = option.copied(map.get(t.index, payer)) else {
-                    continue
-                }
-                let path = stack_path(p, mut out, mut index, mut sites, charge, line)
-                let at = list.len(out.paths)
-                list.push(mut out.paths, take path)
-                map.insert(mut known, callsite, at)
-                at
-            },
+        let Some(
+            at,
+        ) = path_of(p, t, mut out, mut index, mut c, p.cpu_samples[sample].callsite_id) else {
+            continue
         }
-        out.paths[at].weight += weight
-        let own = out.paths[at].own
-        let line = out.paths[at].line
-        for i in 0u64 .. list.len(out.paths[at].functions) {
-            let f = out.paths[at].functions[i]
-            let caller = out.paths[at].callers[i]
-            let mine = f == own
-            out.tallies[f].weight += weight
+        add_time(mut out, at, scaled(weight, t.total, on_cpu))
+        for f in clone(out.paths[at].functions) {
+            let mine = f == out.paths[at].own
             out.tallies[f].samples += 1
             if mine {
-                out.tallies[f].own_weight += weight
                 out.tallies[f].own_samples += 1
-            }
-            count_in(mut out.tallies[f].lines, line, weight)
-            if let Some(site) = caller {
-                count_in(mut out.tallies[f].callers, site, weight)
             }
             if let Some((before, was)) = out.tallies[f].last {
                 if before == thread {
@@ -202,6 +234,14 @@ fn function_table(p: hprof_format.Hprof, t: CpuTable, mut c: Charges) -> Functio
                 }
             }
             out.tallies[f].last = Some((thread, mine))
+        }
+    }
+    for x in blocked {
+        if let Some(at) = path_of(p, t, mut out, mut index, mut c, x.site) {
+            add_time(mut out, at, x.ns)
+            for f in clone(out.paths[at].functions) {
+                out.tallies[f].blocked_ns += x.ns
+            }
         }
     }
     take out
@@ -215,8 +255,8 @@ fn standing(t: FunctionTally) -> Standing {
     if map.is_empty(t.callers) || t.samples == 0 {
         return Container
     }
-    for (_, weight) in t.lines {
-        if float.ge(real(weight), ONE_LINE_SHARE * real(t.weight)) {
+    for (_, ns) in t.lines {
+        if float.ge(real(ns), ONE_LINE_SHARE * real(t.ns)) {
             return Container
         }
     }
@@ -227,7 +267,7 @@ fn standing(t: FunctionTally) -> Standing {
     if float.lt(real(t.turns), real(t.pairs) * share * (1.0 - share)) {
         return Container
     }
-    if float.ge(real(t.own_weight), OWN_SHARE * real(t.weight)) {
+    if float.ge(real(t.own_ns), OWN_SHARE * real(t.ns)) {
         return Removable
     }
     let error = CONFIDENCE_Z * float.sqrt(OWN_SHARE * (1.0 - OWN_SHARE) / n)
@@ -248,32 +288,24 @@ fn held_by(t: FunctionTable, f: u64) -> Held {
         let mut under = false
         for g in path.functions {
             if under {
-                out.functions[g] += path.weight
+                out.functions[g] += path.ns
             }
             under = under || g == f
         }
         if under {
-            count_in(mut out.lines, path.line, path.weight)
+            count_in(mut out.lines, path.line, path.ns)
             if let Some(routine) = path.routine {
-                count_in(mut out.operations, clone(routine), path.weight)
+                count_in(mut out.operations, clone(routine), path.ns)
             }
         }
     }
     take out
 }
 
-fn top_lines(
-    weights: Map[u64, u64],
-    names: scoped fn(u64) -> String,
-    total: u64,
-    on_cpu: u64,
-) -> List[RoutineTime] {
+fn top_lines(times: Map[u64, u64], names: scoped fn(u64) -> String) -> List[RoutineTime] {
     let mut out: List[RoutineTime] = []
-    for (at, weight) in weights {
-        list.push(
-            mut out,
-            RoutineTime(name: names(at), samples: 0, ns: scaled(weight, total, on_cpu)),
-        )
+    for (at, ns) in times {
+        list.push(mut out, RoutineTime(name: names(at), samples: 0, ns: ns))
     }
     sort_routines(mut out)
     list.truncate(mut out, 3)
@@ -292,7 +324,7 @@ type FunctionRanking {
     unsettled: Option[(String, u64)],
 }
 
-fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> FunctionRanking {
+fn rank_functions(t: CpuTable, f: FunctionTable, distinct: u64) -> FunctionRanking {
     let mut out = FunctionRanking(
         rows: [],
         ids: [],
@@ -309,21 +341,21 @@ fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> 
             Container => {},
         }
     }
-    let by_weight = scoped fn(a: u64, b: u64) -> Order {
+    let by_time = scoped fn(a: u64, b: u64) -> Order {
         std.order.then(
-            order.compare(f.tallies[b].weight, f.tallies[a].weight),
+            order.compare(f.tallies[b].ns, f.tallies[a].ns),
             order.compare(f.names[a], f.names[b]),
         )
     }
-    std.list.sort_stable(mut ranked, by_weight)
-    std.list.sort_stable(mut unsettled, by_weight)
+    std.list.sort_stable(mut ranked, by_time)
+    std.list.sort_stable(mut unsettled, by_time)
     if !list.is_empty(unsettled) {
         let i = unsettled[0]
-        out.unsettled = Some((clone(f.names[i]), scaled(f.tallies[i].weight, t.total, on_cpu)))
+        out.unsettled = Some((clone(f.names[i]), f.tallies[i].ns))
     }
     let cost = scoped fn(i: u64) -> (u64, u64) {
-        let ns = scaled(f.tallies[i].weight, t.total, on_cpu)
-        (ns, half_interval(ns, f.tallies[i].samples, distinct))
+        let x = view f.tallies[i]
+        (x.ns, half_interval(x.ns - x.blocked_ns, x.samples, distinct))
     }
     // Where a helper costs as much as a caller that holds most of it, the caller is the choice.
     let mut first = 0u64
@@ -340,7 +372,7 @@ fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> 
                 continue
             }
             let held = held_by(f, ranked[i])
-            if held.functions[ranked[first]] * 2 > f.tallies[ranked[first]].weight {
+            if held.functions[ranked[first]] * 2 > f.tallies[ranked[first]].ns {
                 first = i
                 break
             }
@@ -354,7 +386,7 @@ fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> 
         for i in ranked {
             let (inner, inner_error) = cost(i)
             if i != chosen
-                && out.held.functions[i] * 2 > f.tallies[i].weight
+                && out.held.functions[i] * 2 > f.tallies[i].ns
                 && inner + inner_error > ns - std.order.min(ns, error) {
                 out.nested = Some(clone(f.names[i]))
                 break
@@ -368,24 +400,21 @@ fn rank_functions(t: CpuTable, f: FunctionTable, on_cpu: u64, distinct: u64) -> 
             FunctionCost(
                 name: clone(f.names[i]),
                 ns: ns,
+                blocked_ns: f.tallies[i].blocked_ns,
                 error_ns: error,
                 samples: f.tallies[i].samples,
-                own_ns: scaled(f.tallies[i].own_weight, t.total, on_cpu),
+                own_ns: f.tallies[i].own_ns,
                 lines: top_lines(
                     f.tallies[i].lines,
                     scoped fn(at: u64) -> String {
                         payer_text(t.rows[at].payer)
                     },
-                    t.total,
-                    on_cpu,
                 ),
                 callers: top_lines(
                     f.tallies[i].callers,
                     scoped fn(at: u64) -> String {
                         payer_text(f.sites[at])
                     },
-                    t.total,
-                    on_cpu,
                 ),
             ),
         )
@@ -404,7 +433,6 @@ fn beside(
     f: FunctionRanking,
     rows: List[CauseRow],
     operations: List[OperationRow],
-    on_cpu: u64,
 ) -> List[Contender] {
     let mut out: List[Contender] = []
     for r in rows {
@@ -415,20 +443,20 @@ fn beside(
                 == CpuCause => option.unwrap_or(option.copied(map.get(f.held.lines, at)), 0u64),
             _ => 0u64,
         }
-        if scaled(held, t.total, on_cpu) * 2 <= r.ns {
+        if held * 2 <= r.ns {
             list.push(mut out, row_contender(r))
             break
         }
     }
     for r in operations {
         let held = option.unwrap_or(option.copied(map.get(f.held.operations, r.name)), 0u64)
-        if r.lines > 1 && scaled(held, t.total, on_cpu) * 2 <= r.ns {
+        if r.lines > 1 && held * 2 <= r.ns {
             list.push(mut out, operation_contender(r))
             break
         }
     }
     for i in 1u64 .. list.len(f.rows) {
-        if scaled(f.held.functions[f.ids[i]], t.total, on_cpu) * 2 <= f.rows[i].ns {
+        if f.held.functions[f.ids[i]] * 2 <= f.rows[i].ns {
             list.push(mut out, function_contender(f.rows[i]))
             break
         }
@@ -457,6 +485,7 @@ fn write_function(mut b: std.json.Builder, x: FunctionCost, windows: u64) {
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "name", x.name)
     write_count_field(mut b, "ns", x.ns)
+    write_count_field(mut b, "blocked_ns", x.blocked_ns)
     write_count_field(mut b, "error_ns", x.error_ns)
     write_count_field(mut b, "samples", x.samples)
     write_count_field(mut b, "own_ns", x.own_ns)
@@ -473,12 +502,17 @@ fn functions_text(mut out: String, r: CausesResult) {
     let n = std.order.max(r.windows, 1)
     string.push(
         mut out,
-        "\nThe same CPU time by function, each with everything it calls, so these overlap\n",
+        "\nThe same time by function, each with everything it calls, so these overlap\n",
     )
     for x in r.functions.rows {
         string.push(
             mut out, "  \(x.name): \(duration_text(x.ns / n)) +/- \(duration_text(x.error_ns / n)) (\(share_text(x.ns, r.elapsed_ns))), \(duration_text(x.own_ns / n)) of it in its own lines\n",
         )
+        if x.blocked_ns != 0 {
+            string.push(
+                mut out, "    \(duration_text(x.blocked_ns / n)) of it blocked in the kernel\n",
+            )
+        }
         for y in x.callers {
             string.push(mut out, "    called for \(duration_text(y.ns / n)) by \(y.name)\n")
         }

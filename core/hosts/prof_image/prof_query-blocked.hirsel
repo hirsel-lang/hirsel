@@ -1,0 +1,403 @@
+// --- Off the CPU: the time a dispatched task did not run ---
+//
+// A stage mark holds the running totals of the task that made it. Between two marks of one task
+// they say how long it was off the CPU and what switched it out, but not at which instant.
+
+const TOTAL_RUNNING: u64 = 3
+
+const TOTAL_OFF_CPU: u64 = 4
+
+const TOTAL_VOLUNTARY: u64 = 19
+
+const TOTAL_INVOLUNTARY: u64 = 20
+
+// The least kernel samples, and the least share of them in one line, that show which line blocked.
+const BLOCKED_SAMPLES: u64 = 5
+
+const BLOCKED_SHARE: f64 = 0.9
+
+type OffReason: key = Blocked | Preempted | OffUnknown
+
+type TotalsAt {
+    ts: u64,
+    running: u64,
+    off_cpu: u64,
+    voluntary: Option[u64],
+    involuntary: Option[u64],
+}
+
+// The time between two marks of one task.
+type OffGap {
+    start_ns: u64,
+    end_ns: u64,
+    running_ns: u64,
+    off_ns: u64,
+    reason: OffReason,
+}
+
+// The part of one gap that is on a window's path and certainly off the CPU.
+type OffTime {
+    reason: OffReason,
+    task: u64,
+    start_ns: u64,
+    end_ns: u64,
+    ns: u64,
+}
+
+// Blocked time whose kernel samples are all but in one line.
+type BlockedLine {
+    payer: Payer,
+    stage: Option[String],
+    ns: u64,
+    count: u64,
+    samples: u64,
+    // The most frequent callsite of those samples.
+    site: u64,
+}
+
+// How many of `n` sorted entries come before the first for which `early` no longer holds.
+fn sorted_before(n: u64, early: scoped fn(u64) -> bool) -> u64 {
+    let mut lo = 0u64
+    let mut hi = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if early(mid) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn grown(before: Option[u64], after: Option[u64]) -> Option[u64] {
+    match (before, after) {
+        (Some(a), Some(b)) => int.checked_sub(b, a),
+        _ => None,
+    }
+}
+
+fn off_reason(voluntary: Option[u64], involuntary: Option[u64]) -> OffReason {
+    match (voluntary, involuntary) {
+        (Some(v), Some(0)) if v != 0 => Blocked,
+        (Some(0), Some(i)) if i != 0 => Preempted,
+        _ => OffUnknown,
+    }
+}
+
+// The gaps of each task, in time order.
+fn off_gaps(p: hprof_format.Hprof) -> List[List[OffGap]] {
+    let n = list.len(p.tasks) + 1
+    let mut points: List[List[TotalsAt]] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut points, [])
+    }
+    // A mark names its task by the recorder's ID.
+    let mut rows: Map[u64, u64] = map.new()
+    for t in p.tasks {
+        map.insert(mut rows, t.runtime_id, t.id)
+        if let Some(ts) = t.start_ns {
+            if t.id < n {
+                list.push(
+                    mut points[t.id],
+                    TotalsAt(ts, running: 0, off_cpu: 0, voluntary: Some(0), involuntary: Some(0)),
+                )
+            }
+        }
+    }
+    for r in p.stage_intervals {
+        for (at, sample) in [(r.start_ns, clone(r.begin_sample)), (r.end_ns, clone(r.end_sample))] {
+            let (Some(ts), Some(s)) = (at, sample) else {
+                continue
+            }
+            let Some(row) = option.copied(map.get(rows, s.task_id)) else {
+                continue
+            }
+            if row >= n || list.len(s.totals) < hprof_format.TASK_TOTALS {
+                continue
+            }
+            let (
+                Some(running),
+                Some(off_cpu),
+            ) = (s.totals[TOTAL_RUNNING], s.totals[TOTAL_OFF_CPU]) else {
+                continue
+            }
+            list.push(
+                mut points[row],
+                TotalsAt(
+                    ts,
+                    running,
+                    off_cpu,
+                    voluntary: s.totals[TOTAL_VOLUNTARY],
+                    involuntary: s.totals[TOTAL_INVOLUNTARY],
+                ),
+            )
+        }
+    }
+    let mut out: List[List[OffGap]] = list.with_capacity(n)
+    for t in 0u64 .. n {
+        std.list.sort_stable(
+            mut points[t],
+            scoped fn(a: TotalsAt, b: TotalsAt) -> Order {
+                std.order.then(
+                    order.compare(a.ts, b.ts),
+                    order.compare(a.running + a.off_cpu, b.running + b.off_cpu),
+                )
+            },
+        )
+        let mut gaps: List[OffGap] = []
+        for i in 1u64 .. list.len(points[t]) {
+            let a = view points[t][i - 1]
+            let b = view points[t][i]
+            let (
+                Some(running),
+                Some(off),
+            ) = (
+                int.checked_sub(b.running, a.running),
+                int.checked_sub(b.off_cpu, a.off_cpu),
+            ) else {
+                continue
+            }
+            if a.ts < b.ts {
+                list.push(
+                    mut gaps,
+                    OffGap(
+                        start_ns: a.ts,
+                        end_ns: b.ts,
+                        running_ns: running,
+                        off_ns: off,
+                        reason: off_reason(
+                            grown(a.voluntary, b.voluntary),
+                            grown(a.involuntary, b.involuntary),
+                        ),
+                    ),
+                )
+            }
+        }
+        list.push(mut out, take gaps)
+    }
+    take out
+}
+
+// Split the dispatched time of one window, whose segments start at `first`. Where only part of a
+// gap's dispatched time is on the path, the rest may hold the time off the CPU, so only what
+// cannot fit there is certain.
+fn split_off_cpu(ix: TaskIndex, mut w: PathWalk, first: u64) {
+    let mut held: Map[(u64, u64), u64] = map.new()
+    for i in first .. list.len(w.segments) {
+        let s = view w.segments[i]
+        if s.kind != OnCpu {
+            continue
+        }
+        let gaps = view ix.off[s.task]
+        let mut at = sorted_before(
+            list.len(gaps),
+            scoped fn(k: u64) -> bool {
+                gaps[k].end_ns <= s.start_ns
+            },
+        )
+        let mut covered = 0u64
+        while at < list.len(gaps) && gaps[at].start_ns < s.end_ns {
+            let from = std.order.max(gaps[at].start_ns, s.start_ns)
+            let here = std.order.min(gaps[at].end_ns, s.end_ns) - from
+            count_in(mut held, (s.task, at), here)
+            covered += here
+            at += 1
+        }
+        w.unsplit_ns += s.end_ns - s.start_ns - covered
+    }
+    for ((task, i), here) in held {
+        let g = view ix.off[task][i]
+        let elsewhere = int.saturating_sub(int.saturating_add(g.running_ns, g.off_ns), here)
+        let most = std.order.min(g.off_ns, here)
+        let sure = std.order.min(most, int.saturating_sub(g.off_ns, elsewhere))
+        w.unsplit_ns += most - sure
+        if sure != 0 {
+            list.push(
+                mut w.off,
+                OffTime(reason: g.reason, task, start_ns: g.start_ns, end_ns: g.end_ns, ns: sure),
+            )
+        }
+    }
+}
+
+fn off_kind(reason: OffReason) -> CauseKind {
+    match reason {
+        Blocked => BlockedCause,
+        Preempted => PreemptedCause,
+        OffUnknown => OffCpuCause,
+    }
+}
+
+fn off_label(kind: CauseKind) -> String {
+    match kind {
+        BlockedCause => "blocked in the kernel",
+        PreemptedCause => "preempted by the system",
+        _ => "off the CPU, and the capture does not say whether blocked or preempted",
+    }
+}
+
+// The kernel samples of a task between two marks, by the line that entered the kernel.
+fn kernel_samples(
+    p: hprof_format.Hprof,
+    ix: TaskIndex,
+    by_thread: Map[u32, List[u64]],
+    o: OffTime,
+    mut c: Charges,
+    mut found: Map[Payer, Map[u64, u64]],
+) {
+    let slices = view ix.slices[o.task]
+    let from = sorted_before(
+        list.len(slices),
+        scoped fn(k: u64) -> bool {
+            p.task_slices[slices[k]].start_ns <= o.start_ns
+        },
+    )
+    for k in int.saturating_sub(from, 1) .. list.len(slices) {
+        let s = view p.task_slices[slices[k]]
+        let end = std.order.min(o.end_ns, option.unwrap_or(s.end_ns, o.end_ns))
+        if s.start_ns >= o.end_ns {
+            break
+        }
+        if s.state != "running" || end <= o.start_ns {
+            continue
+        }
+        let Some(rows) = map.get(by_thread, s.tid) else {
+            continue
+        }
+        let mut i = first_sample(p, rows, std.order.max(o.start_ns, s.start_ns))
+        while i < list.len(rows) && p.cpu_samples[rows[i]].ts_ns < end {
+            let x = view p.cpu_samples[rows[i]]
+            i += 1
+            if x.class != hprof_format.KernelClass {
+                continue
+            }
+            let ci = charge_of(p, mut c, x.callsite_id)
+            let Some(payer) = clone(c.all[ci].payer) else {
+                continue
+            }
+            if !c.all[ci].profiler {
+                let mut sites = option.unwrap_or(map.remove(mut found, payer), map.new())
+                count_in(mut sites, x.callsite_id, 1)
+                map.insert(mut found, take payer, take sites)
+            }
+        }
+    }
+}
+
+type OffGroup {
+    ns: u64,
+    count: u64,
+    lines: Map[Payer, Map[u64, u64]],
+}
+
+// The line that holds nearly all of a group's kernel samples, with their number and the most
+// frequent callsite.
+fn blocking_line(lines: Map[Payer, Map[u64, u64]]) -> Option[(Payer, u64, u64)] {
+    let mut all = 0u64
+    let mut best: Option[(Payer, u64, u64)] = None
+    for (payer, sites) in lines {
+        let mut n = 0u64
+        for (_, k) in sites {
+            n += k
+        }
+        all += n
+        let most = match best {
+            Some((_, had, _)) => had,
+            None => 0,
+        }
+        if n > most {
+            best = Some((clone(payer), n, option.unwrap_or(heaviest(sites), 0)))
+        }
+    }
+    let (payer, n, site) = best?
+    if n < BLOCKED_SAMPLES || float.lt(real(n), BLOCKED_SHARE * real(all)) {
+        return None
+    }
+    Some((payer, n, site))
+}
+
+// The time off the CPU by task and stage. Blocked time goes to a line where the samples show one.
+fn off_rows(
+    p: hprof_format.Hprof,
+    ix: TaskIndex,
+    by_thread: Map[u32, List[u64]],
+    off: List[OffTime],
+    mut c: Charges,
+) -> (List[CauseRow], List[BlockedLine]) {
+    let stages = stages_by_task(p)
+    let names = task_names(p)
+    let mut groups: Map[WaitKey, OffGroup] = map.new()
+    // Windows that overlap hold the same gap, whose samples count once.
+    let mut seen: Map[(u64, u64), ()] = map.new()
+    for o in off {
+        let kind = off_kind(o.reason)
+        let key = WaitKey(
+            kind,
+            what: off_label(kind),
+            task: option.unwrap_or(name_of(names, o.task), ""),
+            stage: stage_around(p, stages, o.task, o.start_ns, o.end_ns),
+            ended: None,
+        )
+        let mut g = option.unwrap_or(
+            map.remove(mut groups, key),
+            OffGroup(ns: 0, count: 0, lines: map.new()),
+        )
+        g.ns += o.ns
+        g.count += 1
+        if o.reason == Blocked && !map.contains(seen, (o.task, o.start_ns)) {
+            map.insert(mut seen, (o.task, o.start_ns), ())
+            kernel_samples(p, ix, by_thread, o, mut c, mut g.lines)
+        }
+        map.insert(mut groups, take key, take g)
+    }
+    let mut rows: List[CauseRow] = []
+    let mut blocked: List[BlockedLine] = []
+    for (key, g) in groups {
+        if let Some((payer, samples, site)) = blocking_line(g.lines) {
+            list.push(
+                mut blocked,
+                BlockedLine(
+                    payer: take payer,
+                    stage: clone(key.stage),
+                    ns: g.ns,
+                    count: g.count,
+                    samples,
+                    site,
+                ),
+            )
+        } else {
+            list.push(mut rows, observed_row(key, g.count, g.ns))
+        }
+    }
+    (take rows, take blocked)
+}
+
+// Add blocked time to the rows of the lines that blocked.
+fn charge_blocked(p: hprof_format.Hprof, mut rows: List[CauseRow], blocked: List[BlockedLine]) {
+    for x in blocked {
+        let mut at = list.len(rows)
+        for i in 0u64 .. list.len(rows) {
+            if rows[i].kind == CpuCause && rows[i].payer == x.payer {
+                at = i
+            }
+        }
+        if at == list.len(rows) {
+            let mut row = observed_row(
+                WaitKey(kind: CpuCause, what: "", task: "", stage: None, ended: None),
+                0,
+                0,
+            )
+            row.payer = clone(x.payer)
+            row.error_ns = Some(0)
+            row.stack = stack_text(p, x.site)
+            list.push(mut rows, take row)
+        }
+        rows[at].ns += x.ns
+        rows[at].blocked_ns += x.ns
+        list.push(
+            mut rows[at].blocked,
+            BlockedPart(stage: clone(x.stage), ns: x.ns, count: x.count, samples: x.samples),
+        )
+    }
+}

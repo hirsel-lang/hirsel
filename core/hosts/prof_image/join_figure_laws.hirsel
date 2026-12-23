@@ -498,7 +498,15 @@ fn doing_before(j: SynJoins, task: u64, ts: u64) -> Option[SynSpan] {
 
 // Back from `hi`: what the task was doing, or while it waited for another task, what that one
 // was. Before a task began its parent is followed.
-fn walk_back(j: SynJoins, mut m: Map[String, u64], last: u64, lo: u64, hi: u64) {
+// `ran` gets the task and the time of each stretch it ran.
+fn walk_back(
+    j: SynJoins,
+    mut m: Map[String, u64],
+    mut ran: List[(u64, u64, u64)],
+    last: u64,
+    lo: u64,
+    hi: u64,
+) {
     let mut task = last
     let mut at = hi
     while at > lo {
@@ -541,6 +549,7 @@ fn walk_back(j: SynJoins, mut m: Map[String, u64], last: u64, lo: u64, hi: u64) 
             }
         } else if s.label == "running" {
             add_to(mut m, "path running", at - from)
+            list.push(mut ran, (task, from, at))
         } else {
             add_to(mut m, "path ready", at - from)
         }
@@ -550,7 +559,7 @@ fn walk_back(j: SynJoins, mut m: Map[String, u64], last: u64, lo: u64, hi: u64) 
 
 // The path of every closed request from the task that ended it, or without any the path of the
 // run from the last task to end.
-fn path_truth(j: SynJoins) -> List[String] {
+fn path_truth(j: SynJoins, mut ran: List[(u64, u64, u64)]) -> List[String] {
     let mut m: Map[String, u64] = map.new()
     for part in ["running", "ready", "waiting", "io", "unobserved"] {
         map.insert(mut m, "path \(part)", 0)
@@ -572,7 +581,7 @@ fn path_truth(j: SynJoins) -> List[String] {
             }
         }
         match by {
-            Some(task) => walk_back(j, mut m, task, from, to),
+            Some(task) => walk_back(j, mut m, mut ran, task, from, to),
             None => add_to(mut m, "path unobserved", to - from),
         }
     }
@@ -583,7 +592,7 @@ fn path_truth(j: SynJoins) -> List[String] {
     if windows == 0 && last.0 > 0 {
         windows = 1
         add_to(mut m, "path of run", last.0 - SYN_START)
-        walk_back(j, mut m, last.1, SYN_START, last.0)
+        walk_back(j, mut m, mut ran, last.1, SYN_START, last.0)
     }
     add_to(mut m, "path windows", windows)
     lines_of(m)
@@ -700,7 +709,8 @@ fn join_truth(j: SynJoins, last: u64) -> List[String] {
     }
     put_section(mut out, "counter", ranked(counters))
     put_rows(mut out, unit_truth(j))
-    put_rows(mut out, path_truth(j))
+    let mut ran: List[(u64, u64, u64)] = []
+    put_rows(mut out, path_truth(j, mut ran))
     out
 }
 
@@ -931,7 +941,9 @@ fn task_lines(p: hprof_format.Hprof) -> List[String] {
 fn path_reported(p: hprof_format.Hprof) -> List[String] {
     let c = result.unwrap(prof_query.query_causes(p, 1000))
     let mut m: Map[String, u64] = map.new()
-    map.insert(mut m, "path running", c.path.on_cpu_ns)
+    let x = view c.path
+    let off = x.blocked_ns + x.preempted_ns + x.off_cpu_unknown_ns
+    map.insert(mut m, "path running", x.on_cpu_ns + off)
     map.insert(mut m, "path ready", c.path.ready_ns)
     map.insert(mut m, "path waiting", c.path.waiting_ns)
     map.insert(mut m, "path io", c.path.io_ns)
@@ -945,6 +957,9 @@ fn path_reported(p: hprof_format.Hprof) -> List[String] {
         add_to(mut m, "handed over after \(h.reason) ns", h.waited_ns)
     }
     for w in c.outside {
+        if w.kind == prof_query.PreemptedCause || w.kind == prof_query.OffCpuCause {
+            continue
+        }
         let how = match w.ended {
             Some(prof_query.StillOpen) => clone("still open"),
             Some(prof_query.Ambiguous) => clone("ambiguous"),
@@ -1533,6 +1548,121 @@ fn join_shapes() -> List[Shape] {
         Shape(form: "run", segments: 1, grouped: false, padding: 0),
         Shape(form: "runtime", segments: 3, grouped: true, padding: 0),
     ]
+}
+
+// A stretch in which a running task was off the CPU, and whether it gave the CPU up itself.
+type SynOff {
+    task: u64,
+    start: u64,
+    end: u64,
+    blocked: bool,
+}
+
+// Stretches off the CPU in the turns that ended, and marks between them with the task's totals.
+fn random_off(mut r: Rng, mut t: Syn, j: SynJoins) -> List[SynOff] {
+    let mut out: List[SynOff] = []
+    let mut entity = 9000u64
+    for task in 0u64 .. list.len(j.lives) {
+        let (mut running, mut off, mut gave_up, mut lost) = (0u64, 0u64, 0u64, 0u64)
+        for turn in j.turns {
+            let Some(end) = turn.end else {
+                continue
+            }
+            if turn.task != Some(task) {
+                continue
+            }
+            let mut at = turn.start
+            loop {
+                let to = tick(mut t, at + 1 + draw(mut r, 4000))
+                if to + 10 >= end {
+                    break
+                }
+                running += to - at
+                at = to
+                if draw(mut r, 3) != 0 {
+                    let mut words: List[u64] = [29, 2, 5, entity, 1, 0, 0, runtime_of(task)]
+                    entity += 1
+                    for i in 0u64 .. hprof_format.TASK_TOTALS {
+                        list.push(
+                            mut words,
+                            match i {
+                                3 => running,
+                                4 => off,
+                                19 => gave_up,
+                                20 => lost,
+                                _ => 0,
+                            },
+                        )
+                    }
+                    note(mut t, to, turn.worker, to, 24, take words)
+                }
+                let back = std.order.min(end, to + 1 + draw(mut r, 6000))
+                let blocked = draw(mut r, 2) == 0
+                if blocked {
+                    gave_up += 1
+                } else {
+                    lost += 1
+                }
+                off += back - to
+                at = back
+                list.push(mut out, SynOff(task, start: to, end: back, blocked))
+            }
+            running += end - at
+        }
+    }
+    take out
+}
+
+@test
+fn time_off_the_cpu_is_within_what_generated_marks_allow(tasks: Tasks) waits {
+    let mut found = (0u64, 0u64)
+    for seed in 1u64 .. 31 {
+        let mut r = Rng(state: 8000 + seed)
+        let mut t = empty_syn(seed, 1 + draw(mut r, 4), ["cpu-clock"])
+        let mut j = empty_joins()
+        random_turns(mut r, mut t, mut j, 6 + 2 * seed)
+        if seed % 2 == 0 {
+            random_requests(mut r, mut t, mut j, 1 + seed / 2)
+        }
+        let offs = random_off(mut r, mut t, j)
+        t.end += 500
+        let mut ran: List[(u64, u64, u64)] = []
+        let want = path_truth(j, mut ran)
+        let (mut blocked, mut preempted, mut running) = (0u64, 0u64, 0u64)
+        for (task, from, to) in ran {
+            running += to - from
+            for o in offs {
+                let start = std.order.max(from, o.start)
+                let part = int.saturating_sub(std.order.min(to, o.end), start)
+                if o.task != task {
+                    continue
+                }
+                if o.blocked {
+                    blocked += part
+                } else {
+                    preempted += part
+                }
+            }
+        }
+        for shape in join_shapes() {
+            let p = result.unwrap(captured(tasks, t, shape))
+            let label = "seed \(seed) \(shape.form)"
+            assert_same_lines(label, want, path_reported(p))
+            let x = result.unwrap(prof_query.query_causes(p, 1000)).path
+            // Never more than there was, and what is missing is said to be possible.
+            assert(x.blocked_ns <= blocked, "\(label): \(x.blocked_ns) of \(blocked) blocked")
+            assert(x.preempted_ns <= preempted, "\(label): \(x.preempted_ns) of \(preempted)")
+            let known = x.blocked_ns + x.preempted_ns + x.off_cpu_unknown_ns
+            let open = x.off_cpu_unknown_ns + x.unsplit_ns
+            assert(known <= blocked + preempted, "\(label): \(known)")
+            assert(blocked <= x.blocked_ns + open, "\(label): \(blocked) blocked")
+            assert(preempted <= x.preempted_ns + open, "\(label): \(preempted) preempted")
+            assert(blocked + preempted <= known + x.unsplit_ns, label)
+            assert(x.unsplit_ns <= x.on_cpu_ns && x.on_cpu_ns <= running, label)
+            found = (found.0 + x.blocked_ns, found.1 + x.preempted_ns)
+        }
+    }
+    assert(found.0 != 0 && found.1 != 0)
 }
 
 @test

@@ -737,7 +737,14 @@ fn cause_capture() -> hprof_format.Hprof {
 
 fn path_total(r: prof_query.CausesResult) -> u64 {
     let t = view r.path
-    t.on_cpu_ns + t.ready_ns + t.waiting_ns + t.io_ns + t.unobserved_ns
+    t.on_cpu_ns
+        + t.blocked_ns
+        + t.preempted_ns
+        + t.off_cpu_unknown_ns
+        + t.ready_ns
+        + t.waiting_ns
+        + t.io_ns
+        + t.unobserved_ns
 }
 
 @test
@@ -1006,34 +1013,40 @@ fn library_costs_are_charged_to_the_line_that_called_them() {
     }
 }
 
-// One thread sampled every 10 ms. Each stack is written outermost first as `function:line`.
+// A stack written outermost first as `function:line`.
+fn stack_site(mut b: prof_import.ProfileBuilder, code: u64, stack: String) -> u64 {
+    let mut parent: Option[u64] = None
+    let mut at = 0u64
+    while let Some((place, next)) = string.next_split(stack, at, " ") {
+        at = next
+        let (name, after) = option.unwrap(string.next_split(place, 0, ":"))
+        let digits = string.slice(place, after, string.byte_len(place))
+        let line: u32 = int.truncate(result.unwrap(int.parse_uint(digits, 10)))
+        let f = prof_import.intern_function(mut b, Some("app/\(name)"), name, name, "hirsel")
+        let frame = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(int.widen(line)),
+            Some(f),
+            Some("app.hirsel"),
+            Some(line),
+            None,
+            false,
+        )
+        parent = Some(prof_import.intern_callsite(mut b, parent, frame))
+    }
+    option.unwrap(parent)
+}
+
+// One thread sampled every 10 ms.
 fn stack_capture(stacks: List[String]) -> hprof_format.Hprof {
     let mut b = prof_import.new_builder(100)
     let _ = prof_import.intern_thread(mut b, 100, "main", 0)
     let code = result
         .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
     for i in 0u64 .. list.len(stacks) {
-        let mut parent: Option[u64] = None
-        let mut at = 0u64
-        while let Some((place, next)) = string.next_split(stacks[i], at, " ") {
-            at = next
-            let (name, after) = option.unwrap(string.next_split(place, 0, ":"))
-            let digits = string.slice(place, after, string.byte_len(place))
-            let line: u32 = int.truncate(result.unwrap(int.parse_uint(digits, 10)))
-            let f = prof_import.intern_function(mut b, Some("app/\(name)"), name, name, "hirsel")
-            let frame = prof_import.intern_frame(
-                mut b,
-                Some(code),
-                Some(int.widen(line)),
-                Some(f),
-                Some("app.hirsel"),
-                Some(line),
-                None,
-                false,
-            )
-            parent = Some(prof_import.intern_callsite(mut b, parent, frame))
-        }
-        cause_sample(mut b, 100, 5 + 10 * i, option.unwrap(parent))
+        let site = stack_site(mut b, code, stacks[i])
+        cause_sample(mut b, 100, 5 + 10 * i, site)
     }
     let mut meta = run_meta(list.len(stacks) * 10 * CAUSE_MS)
     meta.freq_hz = 100
@@ -1141,6 +1154,177 @@ fn a_function_near_the_largest_line_lowers_the_confidence() {
         let r = result.unwrap(prof_query.query_causes(p, 20))
         assert(r.largest == prof_query.RowCause && r.rows.rows[0].payer.line == Some(40))
         assert((r.confidence == "high") == sure, r.confidence_reason)
+    }
+}
+
+// What a task had run, been off the CPU, and been switched out for by a mark, times in ms.
+fn totals_of(run: u64, off: u64, switches: Option[(u64, u64)]) -> Option[hprof_format.TaskSample] {
+    let mut totals: List[Option[u64]] = std.list.filled(hprof_format.TASK_TOTALS, Some(0u64))
+    totals[3] = Some(run * CAUSE_MS)
+    totals[4] = Some(off * CAUSE_MS)
+    totals[19] = match switches {
+        Some((voluntary, _)) => Some(voluntary),
+        None => None,
+    }
+    totals[20] = match switches {
+        Some((_, involuntary)) => Some(involuntary),
+        None => None,
+    }
+    Some(hprof_format.TaskSample(task_id: 1, totals: take totals))
+}
+
+fn marked_stage(
+    mut p: hprof_format.Hprof,
+    stage: String,
+    tid: u32,
+    span: (u64, u64),
+    begin: Option[hprof_format.TaskSample],
+    end: Option[hprof_format.TaskSample],
+) {
+    let id = list.len(p.stage_intervals) + 1
+    list.push(
+        mut p.stage_intervals,
+        hprof_format.StageIntervalRow(
+            id: id,
+            stage: clone(stage),
+            entity_kind: if stage == "request" {
+                "request"
+            } else {
+                "sync"
+            },
+            entity_id: id,
+            begin_tid: Some(tid),
+            end_tid: Some(tid),
+            start_ns: Some(span.0 * CAUSE_MS),
+            end_ns: Some(span.1 * CAUSE_MS),
+            duration_ns: Some((span.1 - span.0) * CAUSE_MS),
+            width: 1,
+            byte_count: 0,
+            reason: None,
+            boundary: None,
+            begin_sample: clone(begin),
+            end_sample: clone(end),
+        ),
+    )
+}
+
+// Task 1 holds its worker for 1000 ms, and its marks give the time in ms between them as
+//   0..100     ran 30, off 70, switched itself out
+//   100..300   ran 60, off 140, switched itself out, and `taken` times was switched out
+//   300..500   ran 120, off 80, was switched out
+//   500..600   ran 70, off 30, both
+//   600..700   ran 90, off 10, with no switches recorded
+//   700..1000  no mark ends it
+// Tasks 2 and 3 wait side by side from 100 until task 1 wakes both at 600, then run.
+// One request is on task 1 from 50 to 1000, another on task 2 from 100 to 1000.
+fn blocked_capture(kernel: List[String], late: String, taken: u64) -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    let code = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    for i in 0u64 .. 6 {
+        let site = stack_site(mut b, code, kernel[i % list.len(kernel)])
+        cause_sample(mut b, 101, 105 + 10 * i, site)
+        b.hprof.cpu_samples[i].class = hprof_format.KernelClass
+    }
+    for (from, count) in [(50u64, 3u64), (300u64, 12u64), (500u64, 7u64), (600u64, 9u64)] {
+        for i in 0u64 .. count {
+            let line = 1000 + from + i
+            let site = stack_site(mut b, code, "main:\(line)")
+            cause_sample(mut b, 101, from + 5 + 10 * i, site)
+        }
+    }
+    for i in 0u64 .. 30 {
+        let site = if late == "" {
+            stack_site(mut b, code, "main:\(2000 + i)")
+        } else {
+            stack_site(mut b, code, late)
+        }
+        cause_sample(mut b, 101, 705 + 10 * i, site)
+    }
+    let mut meta = run_meta(1000 * CAUSE_MS)
+    meta.freq_hz = 100
+    let mut p = result.unwrap(prof_import.finalize(take b, meta))
+    for id in 1u64 .. 4 {
+        list.push(
+            mut p.tasks,
+            hprof_format.TaskRow(
+                id: id,
+                parent_id: None,
+                unit_id: 1,
+                runtime_id: id,
+                start_ns: Some(0),
+                end_ns: None,
+            ),
+        )
+    }
+    cause_slice(mut p, 1, "running", None, (0, 1000))
+    for task in 2u64 .. 4 {
+        cause_slice(mut p, task, "running", None, (0, 100))
+        cause_slice(mut p, task, "waiting", Some("channel_recv"), (100, 600))
+        cause_slice(mut p, task, "running", None, (600, 1000))
+        list.push(
+            mut p.causal_edges,
+            hprof_format.CausalEdgeRow(
+                id: task - 1,
+                src_kind: "task",
+                src_id: Some(1),
+                dst_task_id: task,
+                object_id: None,
+                ts_ns: 600 * CAUSE_MS,
+            ),
+        )
+    }
+    let first = totals_of(30, 70, Some((2, 0)))
+    marked_stage(mut p, "log_dsync", 101, (100, 300), first, totals_of(90, 210, Some((3, taken))))
+    let third = totals_of(210, 290, Some((3, 3 + taken)))
+    marked_stage(mut p, "drain", 101, (500, 500), third, third)
+    let fourth = totals_of(280, 320, Some((4, 4 + taken)))
+    marked_stage(mut p, "drain", 101, (600, 600), fourth, fourth)
+    marked_stage(mut p, "drain", 101, (700, 700), None, totals_of(370, 330, None))
+    marked_stage(mut p, "request", 101, (50, 1000), None, None)
+    marked_stage(mut p, "request", 102, (100, 1000), None, None)
+    take p
+}
+
+@test
+fn time_off_the_cpu_goes_to_what_blocked_or_is_said_to_be_unknown() {
+    // The two requests last 950 and 900 ms. Their paths share task 1 from 100 to 600.
+    // Only 50 ms of the first stretch are in a request. 50 ran or blocked before it, so of the 70
+    // off the CPU at least 20 were inside and 30 more may have been.
+    let elapsed = 1850u64
+    let flush = "main:1 flush:20"
+    let cases: List[
+        (String, List[String], String, u64, u64, u64, Option[u32]),
+    ] = [
+        ("one line entered the kernel", [clone(flush)], "", 0, 20 + 2 * 140, 10 + 2 * 30, Some(20)),
+        ("two did", [clone(flush), "main:1 flush:21"], "", 0, 20 + 2 * 140, 10 + 2 * 30, None),
+        ("also preempted", [clone(flush)], "main:40", 1, 20, 10 + 2 * 30 + 2 * 140, Some(40)),
+    ]
+    for (label, kernel, late, taken, blocked, unknown, line) in cases {
+        let r = result.unwrap(prof_query.query_causes(blocked_capture(kernel, late, taken), 100))
+        let x = view r.path
+        assert(r.elapsed_ns == elapsed * CAUSE_MS && path_total(r) == r.elapsed_ns, label)
+        assert(x.blocked_ns == blocked * CAUSE_MS, "\(label): blocked \(x.blocked_ns)")
+        assert(x.preempted_ns == 2 * 80 * CAUSE_MS, "\(label): preempted \(x.preempted_ns)")
+        assert(x.off_cpu_unknown_ns == unknown * CAUSE_MS, "\(label): \(x.off_cpu_unknown_ns)")
+        // Task 1 from 700, task 2 from 600, and the 30 ms above.
+        assert(x.unsplit_ns == (300 + 400 + 30) * CAUSE_MS, "\(label): \(x.unsplit_ns)")
+        assert(x.ready_ns == 0 && x.waiting_ns == 0 && x.unobserved_ns == 0)
+        let top = view r.rows.rows[0]
+        assert(r.largest == prof_query.RowCause && top.payer.line == line, label)
+        if taken != 0 {
+            // 300 ms in line 40, but 350 are unknown.
+            assert(top.ns == 300 * CAUSE_MS && top.blocked_ns == 0)
+            assert(r.confidence == "low", r.confidence_reason)
+        } else if line == None {
+            assert(top.kind == prof_query.BlockedCause && top.stage == Some("log_dsync"), label)
+            assert(top.ns == 2 * 140 * CAUSE_MS && option.is_none(top.error_ns))
+        } else {
+            // Each request also has its 60 ms on the CPU.
+            assert(top.ns == 2 * (140 + 60) * CAUSE_MS && top.blocked_ns == 2 * 140 * CAUSE_MS)
+            assert(r.confidence != "high", r.confidence_reason)
+        }
     }
 }
 
