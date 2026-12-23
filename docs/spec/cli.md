@@ -1582,7 +1582,10 @@ The rows whose `within` is null add up to the command. They are `source_read_par
 `save` and the other names in `result.phases`. The stages of a check are within the phase
 they ran during, by the clock and not by the phase's name. A phase that starts a check
 therefore shows the check's stages, and its `self_ns` leaves them out. A stage that ran
-outside every phase has a null `within` and adds to the command. A stage that ran in more than
+outside every phase has a null `within` and adds to the command. `hirsel check` checks a
+package that has tests first without them and then with them. Each of the two is a parse and a
+check, `result.phases`, `result.profile` and `result.stages` add them up by name, and
+`result.invalidation` and `rechecked` count the bodies of both. A stage that ran in more than
 one phase has a row in each, with a null `count` and `worker_work_ns`. The stages of a check
 are:
 
