@@ -1,0 +1,274 @@
+type BucketRun {
+    report: Result[Report, Trouble],
+    seen: s3.sim.Report
+}
+
+fn bucket_run(
+    tasks: Tasks,
+    name: String,
+    tiered: bool,
+    streamed: bool,
+    hazard: Hazard,
+    usurp: Option[u64],
+    take holds: List[s3.sim.Hold],
+) -> BucketRun waits {
+    let (clock, _hand) = provide.clock(0, 1000)
+    let mut spec = s3.bucket.spec(17)
+    spec.latency_ns = 1000000
+    spec.holds = take holds
+    // A partition leaves a second address, for the writer that comes after it.
+    spec
+        .cut = Some(s3.sim.Cut(
+        after: 0xffffffffffffffff,
+        apply: false,
+        spare: Addr(ip: V4(127, 0, 0, 2), port: 8080),
+    ))
+    let sim = s3.bucket.start(tasks, clock, take spec)
+    let mut p = Place(
+        tasks,
+        clock: sim.time,
+        random: provide.random(5),
+        tiered,
+        streamed,
+        opens: 0,
+        hazard,
+        usurp,
+        cache: None,
+        readers: 0,
+        backup: None,
+        site: Cloud(SimLink(sim.endpoint, "s3.test"), None),
+    )
+    let start = Start(fresh: true, floor: 0, ceiling: 0, crashes: 0)
+    let report = run_workload(mut p, option.unwrap(workload(name)), start, Quiet)
+    drop(take p)
+    BucketRun(report: take report, seen: s3.bucket.finish(take sim))
+}
+
+// One write request of a run: the `nth` for its key.
+type Write {
+    key: String,
+    nth: u64,
+    replaces: String
+}
+
+fn began(report: Report, line: u64) -> u64 {
+    for (at, ns) in report.begun {
+        if at == line {
+            return ns
+        }
+    }
+    fail("the run has no line \(line)")
+}
+
+// The writes to keys with `prefix` that the bucket decided while the run was
+// on `line`. A reply frees the run at once, so the line's last write may carry
+// the time at which the next line began.
+fn writes_on(seen: s3.sim.Report, report: Report, line: u64, prefix: String) -> List[Write] {
+    let from = began(report, line)
+    let mut to = 0xffffffffffffffffu64
+    for (at, ns) in report.begun {
+        if at > line && ns < to {
+            to = ns
+        }
+    }
+    let mut nth: Map[String, u64] = map.new()
+    let mut out: List[Write] = list.new()
+    for req in seen.requests {
+        if req.method != "PUT" {
+            continue
+        }
+        let n = map.get_or(nth, req.key, 0) + 1
+        map.put(mut nth, clone(req.key), n)
+        if req.at_ns > from && req.at_ns <= to && string.starts_with(req.key, prefix) {
+            list.push(mut out, Write(key: clone(req.key), nth: n, replaces: clone(req.if_match)))
+        }
+    }
+    take out
+}
+
+// How often `w` arrived. A write sent again replaces the same version.
+fn arrivals(seen: s3.sim.Report, w: Write) -> u64 {
+    let mut n = 0u64
+    for req in seen.requests {
+        if req.method == "PUT" && req.key == w.key && req.if_match == w.replaces {
+            n += 1
+        }
+    }
+    n
+}
+
+fn hold(w: Write, take until: s3.sim.Until, then: s3.sim.Then) -> List[s3.sim.Hold] {
+    [s3.sim.Hold(method: "PUT", key: clone(w.key), from: w.nth, count: 1, until: take until, then)]
+}
+
+const HEAD_KEY: String = "p1/head"
+
+const REGISTER_KEY: String = "streams/s-000000000000000b0000000000000007/reg"
+
+// The next writer's claim is its first write to the object that names the owner.
+// The run may have decided `w` itself there.
+fn claimed(seen: s3.sim.Report, w: Write, streamed: bool) -> s3.sim.Until {
+    let owner = if streamed {
+        REGISTER_KEY
+    } else {
+        HEAD_KEY
+    }
+    let mut n = 1u64
+    let mut left = w.nth
+    for req in seen.requests {
+        if req.method == "PUT" && left > 0 {
+            if req.key == owner {
+                n += 1
+            }
+            if req.key == w.key {
+                left -= 1
+            }
+        }
+    }
+    Applied("PUT", owner, n)
+}
+
+type Upset {
+    what: String,
+    hazard: Hazard,
+    usurp: bool,
+    arrivals: u64,
+    holds: List[s3.sim.Hold]
+}
+
+// The commit on line 47 and the checkpoint on line 37 of `mixed_2`. Every commit
+// before them is synced alone, so each run sends the same writes up to there.
+fn bucket_trouble(tasks: Tasks, tiered: bool, streamed: bool) waits {
+    let name = "mixed_2"
+    let BucketRun(
+        report: take ran,
+        seen: take seen,
+    ) = bucket_run(tasks, name, tiered, streamed, Calm, None, list.new())
+    let clean = match take ran {
+        Ok(take report) => take report,
+        Error(take why) => fail(trouble_text(why)),
+    }
+    let journal = if streamed {
+        "streams/s-000000000000000b0000000000000007/b-"
+    } else {
+        HEAD_KEY
+    }
+    let targets: List[
+        (String, u64, String),
+    ] = [("commit", 47, journal), ("checkpoint", 37, HEAD_KEY), ("pack", 37, "p1/p-")]
+    for (what, line, prefix) in targets {
+        let found = writes_on(seen, clean, line, prefix)
+        if list.len(found) == 0 {
+            fail("\(name) line \(line) writes nothing to \(prefix)")
+        }
+        let w = view found[list.len(found) - 1]
+        let upsets: List[
+            Upset,
+        ] = [
+            Upset(
+                what: "reply lost",
+                hazard: Calm,
+                usurp: false,
+                arrivals: 2,
+                holds: hold(w, At(0), ApplyLoseReply),
+            ),
+            Upset(
+                what: "request lost",
+                hazard: Calm,
+                usurp: false,
+                arrivals: 1,
+                holds: hold(w, At(0), Drop),
+            ),
+            Upset(
+                what: "partition before it",
+                hazard: Failing,
+                usurp: false,
+                arrivals: 1,
+                holds: hold(w, At(0), CutWire(false)),
+            ),
+            Upset(
+                what: "partition after it",
+                hazard: Failing,
+                usurp: false,
+                arrivals: 1,
+                holds: hold(w, At(0), CutWire(true)),
+            ),
+            Upset(
+                what: "it arrives after the next writer's claim",
+                hazard: Calm,
+                usurp: true,
+                arrivals: 1,
+                holds: hold(w, claimed(seen, w, streamed), Apply),
+            ),
+            Upset(
+                what: "reply lost and a next writer",
+                hazard: Calm,
+                usurp: true,
+                arrivals: 1,
+                holds: hold(w, At(0), ApplyLoseReply),
+            ),
+        ]
+        for take u in upsets {
+            let Upset(what: upset, hazard, usurp, arrivals: wanted, holds: take holds) = take u
+            let case = "\(name) tiered=\(tiered) streamed=\(streamed) \(what) line \(line), \(upset)"
+            let next = if usurp {
+                Some(line)
+            } else {
+                None
+            }
+            let r = bucket_run(tasks, name, tiered, streamed, hazard, next, take holds)
+            let got = match r.report {
+                Ok(got) => got,
+                Error(why) => fail("\(case): \(trouble_text(why))"),
+            }
+            let refusals = if hazard == Failing {
+                1u64
+            } else {
+                0
+            }
+            if got.troubles != refusals {
+                fail("\(case): \(got.troubles) calls refused, not \(refusals)")
+            }
+            if usurp && got.fenced != clean.fenced + 1 {
+                fail("\(case): the next writer did not take over")
+            }
+            if !usurp && hazard == Calm {
+                let seen_again = arrivals(r.seen, w)
+                if seen_again != wanted || took(got, line) <= took(clean, line) {
+                    fail("\(case): the fault was not reached (\(seen_again) arrivals)")
+                }
+            }
+        }
+    }
+}
+
+// How long the run stayed on `line`.
+fn took(report: Report, line: u64) -> u64 {
+    let from = began(report, line)
+    for (at, ns) in report.begun {
+        if at > line && ns >= from {
+            return ns - from
+        }
+    }
+    0
+}
+
+@test
+fn test_modes_bucket_trouble(tasks: Tasks) waits {
+    bucket_trouble(tasks, false, false)
+}
+
+@test
+fn test_modes_bucket_trouble_tiered(tasks: Tasks) waits {
+    bucket_trouble(tasks, true, false)
+}
+
+@test
+fn test_modes_stream_trouble(tasks: Tasks) waits {
+    bucket_trouble(tasks, false, true)
+}
+
+@test
+fn test_modes_stream_trouble_tiered(tasks: Tasks) waits {
+    bucket_trouble(tasks, true, true)
+}
