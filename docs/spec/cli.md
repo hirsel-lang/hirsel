@@ -1429,8 +1429,8 @@ foreign reasons are `a foreign library cannot be read`, `no foreign library for 
 linked function's static frame, the bytes its prologue reserves below the saved
 frame pointer, largest first and then by name. Plain output prints `phase NAME NS ns`,
 `work NAME NS ns` and `frame BYTES FUNCTION` lines after the build. `--report-phases` also
-prints `count NAME N` lines: the `reachable` bodies linked, the checked `definitions` and
-how many were `rechecked`, and the bodies `compiled` and `reused`. A build that restored its
+prints `count NAME N` lines: the `reachable` bodies linked, the `definitions` outside the standard library,
+the function bodies `rechecked`, and the bodies `compiled` and `reused`. A build that restored its
 executable checked nothing, so it prints no `definitions` and its JSON value is null. JSON
 always carries these counts, as `result.reachable.bodies`, `result.checked_definitions`,
 `result.rechecked`, `result.native.compiled` and `result.native.reused`. With
@@ -1439,8 +1439,8 @@ always carries these counts, as `result.reachable.bodies`, `result.checked_defin
 | Counter | Meaning |
 | --- | --- |
 | `reachable` | Source bodies linked. |
-| `definitions` | Checked definitions, or null for a restored executable. |
-| `rechecked` | Definitions this build checked rather than resumed. |
+| `definitions` | Declarations outside the standard library, or null for a restored executable. |
+| `rechecked` | Function bodies this build checked rather than resumed, those of the standard library and generic copies included. It is not a part of `definitions`. |
 | `compiled` | Functions this build compiled. |
 | `reused` | Functions whose code a cache supplied. |
 | `relinked` | Functions the link placed anew. A restored executable placed none. |

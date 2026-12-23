@@ -1,30 +1,44 @@
 // Compile cost against reachable code, read from saved `hirsel build --json --report-phases`
 // responses. Rows name a response by its position, never by path or package.
 
-pub type Build {
-    reachable: u64,
-    definitions: u64,
-    rechecked: u64,
-    compiled: u64,
+/// What the check decided. Each body it needed was either reused or rechecked, whichever package
+/// it came from, so the two add up to those bodies.
+pub type Decisions {
     reused: u64,
-    discoveries: u64,
-    probes: u64,
+    rechecked: u64,
+    reasons: List[(String, u64)],
+    // How many times a body was checked, over every round.
+    visits: Option[u64],
+}
+
+/// `None` is a number the build did not report, never 0.
+pub type Build {
+    // The build took a finished executable, so its zeros measured no work.
+    restored: bool,
+    reachable: Option[u64],
+    // Declarations outside the standard library: not the bodies `rechecked` counts.
+    definitions: Option[u64],
+    rechecked: Option[u64],
+    check: Option[Decisions],
+    discoveries: Option[u64],
+    probes: Option[u64],
+    compiled: Option[u64],
+    reused: Option[u64],
+    // Each compiler pass with the bodies it visited and changed.
+    passes: List[(String, Option[u64], Option[u64])],
     // Phases, then the work summed over workers inside them as `work NAME`.
     phases: List[(String, u64)],
 }
 
-fn count(doc: std.json.Json, path: List[String]) -> Result[u64, String] {
-    let name = path[0]
-    let Some(next) = std.json.field(doc, name) else {
-        return Error("no \(name)")
-    }
-    if list.len(path) > 1 {
-        return count(next, list.slice(path, 1, list.len(path)))
+fn count(doc: std.json.Json, path: String) -> Result[Option[u64], String] {
+    let next = match std.json.pointer(doc, path) {
+        None | Some(Null) => return Ok(None),
+        Some(found) => found,
     }
     let Some(n) = std.json.as_u64(next) else {
-        return Error("\(name) is not a count")
+        return Error("\(path) is not a count")
     }
-    Ok(n)
+    Ok(Some(n))
 }
 
 fn push_timed(
@@ -42,9 +56,74 @@ fn push_timed(
         let Some(name) = std.json.as_text(label) else {
             return Error("a phase has no name")
         }
-        list.push(mut out, ("\(prefix)\(name)", count(item, ["ns"])?))
+        let Some(ns) = count(item, "/ns")? else {
+            return Error("\(name) has no time")
+        }
+        list.push(mut out, ("\(prefix)\(name)", ns))
     }
     Ok(())
+}
+
+fn decisions(doc: std.json.Json) -> Result[Option[Decisions], String] {
+    let Some(found) = std.json.pointer(doc, "/result/invalidation") else {
+        return Ok(None)
+    }
+    let (
+        Some(reused),
+        Some(rechecked),
+        Some(Obj(members)),
+    ) = (
+        count(found, "/reused")?,
+        count(found, "/rechecked")?,
+        std.json.field(found, "reasons"),
+    ) else {
+        return Error("the invalidation is not whole")
+    }
+    let reasons = std.json.index(members)
+    let mut rows: List[(String, u64)] = []
+    let mut sum = 0u64
+    let mut i = 0u64
+    while let Some((name, value)) = std.json.shown(reasons, i) {
+        let Some(n) = std.json.as_u64(value) else {
+            return Error("reason \(name) is not a count")
+        }
+        sum = int.saturating_add(sum, n)
+        list.push(mut rows, (clone(name), n))
+        i += 1
+    }
+    if sum != rechecked {
+        return Error("its reasons explain \(sum) rechecked bodies, not \(rechecked)")
+    }
+    let mut visits: Option[u64] = None
+    if let Some(stages) = std.json.pointer(doc, "/result/stages") {
+        for k in 0u64 .. option.unwrap_or(std.json.array_len(stages), 0) {
+            let Some(row) = std.json.array_get(stages, k) else {
+                break
+            }
+            if std.json.text_field(row, "name") == Ok("recheck")
+                && std.json.text_field(row, "within") == Ok("bodies") {
+                visits = count(row, "/count")?
+            }
+        }
+    }
+    Ok(Some(Decisions(reused: reused, rechecked: rechecked, reasons: take rows, visits: visits)))
+}
+
+fn passes(doc: std.json.Json) -> Result[List[(String, Option[u64], Option[u64])], String] {
+    let mut out: List[(String, Option[u64], Option[u64])] = []
+    let Some(rows) = std.json.pointer(doc, "/result/passes") else {
+        return Ok(take out)
+    }
+    for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0) {
+        let Some(row) = std.json.array_get(rows, i) else {
+            break
+        }
+        let Ok(name) = std.json.text_field(row, "name") else {
+            return Error("a pass has no name")
+        }
+        list.push(mut out, (take name, count(row, "/bodies")?, count(row, "/changed")?))
+    }
+    Ok(take out)
 }
 
 /// One build's counts, its phases and the work inside them.
@@ -61,20 +140,27 @@ pub fn read(response: String) -> Result[Build, String] {
         }
         let mut phases: List[(String, u64)] = []
         push_timed(mut phases, items, "")?
-        if list.is_empty(phases) || phases[0].0 == "artifact_hit" {
-            return Error("the build measured no phase; it reused a finished executable")
+        if list.is_empty(phases) {
+            return Error("the build measured no phase")
         }
         if let Some(rows) = std.json.field(result, "work") {
             push_timed(mut phases, rows, "work ")?
         }
+        let restored = match std.json.pointer(result, "/native/artifact_hit") {
+            Some(True) => true,
+            _ => false,
+        }
         Ok(Build(
-            reachable: count(doc, ["result", "reachable", "bodies"])?,
-            definitions: count(doc, ["result", "checked_definitions"])?,
-            rechecked: count(doc, ["result", "rechecked"])?,
-            compiled: count(doc, ["result", "native", "compiled"])?,
-            reused: count(doc, ["result", "native", "reused"])?,
-            discoveries: count(doc, ["result", "native", "lowering_hits"])?,
-            probes: count(doc, ["result", "native", "probe_hits"])?,
+            restored: restored,
+            reachable: count(doc, "/result/reachable/bodies")?,
+            definitions: count(doc, "/result/checked_definitions")?,
+            rechecked: count(doc, "/result/rechecked")?,
+            check: decisions(doc)?,
+            discoveries: count(doc, "/result/native/lowering_hits")?,
+            probes: count(doc, "/result/native/probe_hits")?,
+            compiled: count(doc, "/result/native/compiled")?,
+            reused: count(doc, "/result/native/reused")?,
+            passes: passes(doc)?,
             phases: take phases,
         ))
     }
@@ -110,55 +196,133 @@ fn percent(part: u64, whole: u64) -> String {
 fn growth(low: Build, high: Build, name: String) -> Option[String] {
     let from = phase_ns(low, name)? / 1000
     let to = phase_ns(high, name)? / 1000
-    let top = int.checked_mul(int.checked_mul(to, low.reachable)?, 100)?
-    let bottom = int.checked_mul(from, high.reachable)?
+    let top = int.checked_mul(int.checked_mul(to, low.reachable?)?, 100)?
+    let bottom = int.checked_mul(from, high.reachable?)?
     if bottom == 0 {
         return None
     }
     Some(hundredths(top / bottom))
 }
 
-/// Each build's phase times and invalidation, then each phase's growth between the smallest and
+fn shown(n: Option[u64]) -> String {
+    match n {
+        Some(k) => "\(k)",
+        None => "unreported",
+    }
+}
+
+// `part` of the `part + rest` things that each had one of the two outcomes.
+fn share(part: u64, rest: u64) -> String {
+    let whole = int.saturating_add(part, rest)
+    "\(part)/\(whole) (\(percent(part, whole)))"
+}
+
+// One line for each layer that reuses work. No two layers count the same things.
+fn layers(mut out: String, b: Build) {
+    match view b.check {
+        Some(c) => {
+            string.push(
+                mut out, "  check: rechecked \(share(c.rechecked, c.reused)) bodies, reused \(c.reused)",
+            )
+            for (reason, n) in c.reasons {
+                string.push(mut out, ", \(reason) \(n)")
+            }
+            string.push(mut out, "; body checks run \(shown(c.visits))\n")
+        },
+        None => string.push(mut out, "  check: reused bodies and reasons unreported\n"),
+    }
+    string.push(
+        mut out, "  lowering: replayed \(shown(b.discoveries)) discoveries and \(shown(b.probes)) probes\n",
+    )
+    match (b.compiled, b.reused) {
+        (
+            Some(compiled),
+            Some(reused),
+        ) => string.push(
+            mut out, "  codegen: compiled \(share(compiled, reused)) functions, reused \(reused)\n",
+        ),
+        _ => string.push(
+            mut out, "  codegen: compiled \(shown(b.compiled)) functions, reused \(shown(b.reused))\n",
+        ),
+    }
+    if list.is_empty(b.passes) {
+        string.push(mut out, "  passes: unreported\n")
+        return
+    }
+    string.push(mut out, "  passes, by bodies visited:")
+    for i in 0u64 .. list.len(b.passes) {
+        let (name, visited, changed) = view b.passes[i]
+        let sep = if i == 0 {
+            " "
+        } else {
+            ", "
+        }
+        string.push(mut out, "\(sep)\(name) \(shown(visited))")
+        if let Some(n) = changed {
+            string.push(mut out, " (\(n) changed)")
+        }
+    }
+    string.push(mut out, "\n")
+}
+
+/// What each build reused and its phase times, then each phase's growth between the smallest and
 /// largest builds that reused no compiled code.
 pub fn table(builds: List[Build]) -> String {
     let mut names: List[String] = []
-    let mut low: Option[u64] = None
-    let mut high: Option[u64] = None
+    let mut ends: Option[(u64, u64)] = None
     for i in 0u64 .. list.len(builds) {
         let b = view builds[i]
+        if b.restored {
+            continue
+        }
         for row in b.phases {
             if !list.contains(names, row.0) {
                 list.push(mut names, clone(row.0))
             }
         }
-        if b.reused != 0 {
+        if b.reused != Some(0) || option.is_none(b.reachable) {
             continue
         }
-        if option.is_none(low) || b.reachable < builds[option.unwrap(low)].reachable {
-            low = Some(i)
-        }
-        if option.is_none(high) || b.reachable > builds[option.unwrap(high)].reachable {
-            high = Some(i)
-        }
+        let (low, high) = option.unwrap_or(ends, (i, i))
+        ends = Some((
+            if b.reachable < builds[low].reachable {
+                i
+            } else {
+                low
+            },
+            if b.reachable > builds[high].reachable {
+                i
+            } else {
+                high
+            },
+        ))
     }
     let mut out = ""
     for i in 0u64 .. list.len(builds) {
         let b = view builds[i]
-        string.push(
-            mut out, "build \(i + 1): reachable \(b.reachable), rechecked \(b.rechecked)/\(b.definitions) (\(percent(b.rechecked, b.definitions))), compiled \(b.compiled)/\(b.compiled + b.reused) (\(percent(b.compiled, b.compiled + b.reused))), replayed \(b.discoveries) discoveries and \(b.probes) probes\n",
-        )
+        string.push(mut out, "build \(i + 1): reachable \(shown(b.reachable))")
+        if b.restored {
+            string.push(
+                mut out,
+                ", restored a finished executable: nothing to check, lower or compile\n",
+            )
+        } else {
+            string.push(
+                mut out, ", source definitions \(shown(b.definitions)), rechecked bodies \(shown(b.rechecked))\n",
+            )
+            layers(mut out, b)
+        }
         for row in b.phases {
-            let each = if b.reachable == 0 {
-                "-"
-            } else {
-                "\(row.1 / b.reachable)"
+            let each = match b.reachable {
+                Some(n) if n > 0 => "\(row.1 / n)",
+                _ => "-",
             }
             string.push(
                 mut out, "  \(row.0) \(hundredths(row.1 / 10000)) ms, \(each) ns per reachable body\n",
             )
         }
     }
-    if let (Some(a), Some(z)) = (low, high) && builds[a].reachable < builds[z].reachable {
+    if let Some((a, z)) = ends && builds[a].reachable < builds[z].reachable {
         string.push(mut out, "growth from build \(a + 1) to build \(z + 1) (1.00 is linear):")
         for name in names {
             let rate = option.unwrap_or(growth(builds[a], builds[z], name), "-")

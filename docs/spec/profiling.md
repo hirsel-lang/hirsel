@@ -1346,10 +1346,15 @@ and SQLite v9 storage are retired.
 
 Three `hirsel prof` subcommands work offline without reading a `.hprof`
 file. `hirsel prof builds REPORT.json...` reads saved `hirsel build
---json --report-phases` responses. For each it prints the reachable bodies, how many
-checked definitions were rechecked, how many reachable bodies were compiled again, how
-many saved call discoveries and lowering probes were replayed, and the time of each
-phase and each kind of work inside the phases, in total and per reachable body. When two
+--json --report-phases` responses. For each it prints the reachable bodies, the
+declarations outside the standard library and the bodies it rechecked, in every package. Then each layer that reuses work has a line of its own, because no two count
+the same things: the bodies the check rechecked out of all it rechecked or reused, with the
+reasons and how many times it ran over a body; the call discoveries and probes lowering
+replayed; the functions compiled out of all compiled or reused; and the bodies each compiler
+pass visited and changed. A percentage is always a share of one such whole. A number the
+report lacks prints as `unreported`, never as 0, and a build that restored its executable says
+so and has no such lines. The time of each phase and each kind of work inside the phases
+follows, in total and per reachable body. When two
 builds that reused no compiled body differ in reachable bodies, a last line gives each
 phase's growth from the smallest to the largest, relative to the growth in reachable
 bodies: 1.00 is linear, more is worse. Builds are numbered in
