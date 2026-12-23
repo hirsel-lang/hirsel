@@ -71,7 +71,7 @@ Use lowercase hex throughout.
   the Net TLS rule and allow only the Depot socket. The test publisher
   validates the request-bound result without writing a build record.
 * The remote client talks to one Compute coordinator and the Depot. It needs
-  `compiler`, `kit`, `generation`, `caller`, `principal`, `profile`,
+  `policy`, `compiler`, `kit`, `generation`, `caller`, `principal`, `profile`,
   `isolation`, `roots.pem`, numeric `.addr` files including ports and DNS `.name` files
   for `compute` and `depot`, plus `build.key` and `test.key` containing the
   builder and tester public keys. Grant separate `builder`, `tester` and
@@ -82,10 +82,20 @@ Use lowercase hex throughout.
   An optional `resources.json` in its configuration sets the guest envelope.
   It resumes `Queued` with authenticated `Status`, sends source only after
   checkout and makes at most one recovery lookup when custody is lost.
-  `generation` is the approved generation the rollout writes with the
-  coordinator's pointer. A placement on any other generation exits as
+  A placement on a generation other than the approved one exits as
   unavailable before any source byte is sent.
   An undecided custody exits as unavailable and is never retried.
+* Mount the rollout directory read-only at `rollout` inside the client's
+  configuration directory. Mount the directory itself, so that the client sees
+  each atomic replacement of `active.json`. Never copy the file, bind it alone
+  or use a symlink. The configuration grant already covers it.
+  `policy` and `generation` are the approved SHA-256 values for that selection.
+  `build`, `test` and `release` read the selection before any request. They
+  exit 2 when it is missing, malformed or under another policy, and 75
+  when it is fenced or names another generation. They read the selection and
+  the approved files again just before declaring the attempt, and exit 75 if
+  anything changed. After the declaration the attempt stays on its own generation.
+  `lookup` reads only the Depot and ignores the selection.
 
 Before enabling traffic, submit a fresh grant-free build, link and run its
 signed result, then repeat with the coordinator stopped to check the Depot

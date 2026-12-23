@@ -35,31 +35,65 @@ pub fn release_route(
     Ok(WithBuilder(split))
 }
 
-fn coordinator(
-    d: Dir,
-    n: Net,
-    c: Clock,
-    token: Secret[Bytes],
-    origin: String,
-    identity: String,
-) -> Result[(remote.client.Session, remote.client.Binding), remote.client.Refusal] waits {
-    let session = remote.fleet.session(d, n, c, token, "compute") ?=> |why| Invalid(clone(why))
-    let audience = "https://\(session.peer.authority)"
-    if !string.is_empty(origin) && origin != audience {
-        return Error(Invalid("origin does not match the authorized endpoint"))
+// The rollout's own record. It is read from the mounted rollout directory and
+// never copied, so a pointer the client cannot verify stops the request.
+type Selection: codec + key {
+    epoch: u64,
+    generation: String,
+    previous: String,
+    policy: String,
+    fenced: bool,
+}
+
+type Approved: key {
+    selection: Selection,
+    binding: remote.client.Binding,
+}
+
+fn selected(d: Dir) -> Result[Selection, remote.client.Refusal] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(d, mut raw, "rollout/active.json", 65536)
+        ?=> |_| Invalid("cannot read rollout/active.json")
+    let format: std.json.Format[
+        Selection,
+    ] = std.json.typed() ?=> |_| Invalid("invalid rollout schema")
+    let now = std.json.from_string_in_scope(format, raw)
+        ?=> |_| Invalid("invalid rollout/active.json")
+    if now.epoch == 0
+        || !remote.wire.hex(now.generation, 64)
+        || !string.is_empty(now.previous) && !remote.wire.hex(now.previous, 64)
+        || !remote.wire.hex(now.policy, 64) {
+        return Error(Invalid("invalid rollout/active.json"))
     }
+    Ok(take now)
+}
+
+fn approved(d: Dir, key: String) -> Result[Approved, remote.client.Refusal] waits {
     let setting = scoped fn(name: String) -> Result[String, remote.client.Refusal] waits {
         Ok(remote.fleet.setting(d, name) ?=> |why| Invalid(clone(why)))
     }
+    let selection = selected(d)?
+    let policy = setting("policy")?
+    let generation = setting("generation")?
     let compiler = setting("compiler")?
     let kit = setting("kit")?
-    let generation = setting("generation")?
-    if !remote.wire.hex(identity, 64)
-        || !remote.wire.hex(compiler, 64)
-        || !remote.wire.hex(kit, 64)
-        || !remote.wire.hex(generation, 64) {
-        return Error(Invalid("invalid identity"))
+    let identity = setting(key)?
+    for pin in [clone(policy), clone(generation), clone(compiler), clone(kit), clone(identity)] {
+        if !remote.wire.hex(pin, 64) {
+            return Error(Invalid("invalid identity"))
+        }
     }
+    if selection.fenced {
+        return Error(Unavailable("the selected generation is fenced"))
+    }
+    if selection.policy != policy {
+        return Error(Invalid("the selected generation has another policy"))
+    }
+    if selection.generation != generation {
+        return Error(Unavailable("the approved generation is not the selected one"))
+    }
+    let address = std.net.parse_addr(setting("compute.addr")?)
+        ?=> |_| Invalid("invalid compute address")
     let mut roots: Bytes = []
     std.file.read_bounded(d, mut roots, "roots.pem", 1048576)
         ?=> |_| Invalid("cannot read roots.pem")
@@ -71,13 +105,50 @@ fn coordinator(
         kit: take kit,
         generation: take generation,
         target: "x86_64-unknown-linux-gnu",
-        identity: clone(identity),
+        identity: take identity,
         profile: setting("profile")?,
         trust: std.sha256.hex(roots),
-        audience: take audience,
+        audience: "https://\(setting("compute.name")?):\(address.port)",
         isolation: setting("isolation")?,
     )
-    Ok((take session, take binding))
+    Ok(Approved(selection: take selection, binding: take binding))
+}
+
+fn coordinator(
+    d: Dir,
+    n: Net,
+    c: Clock,
+    token: Secret[Bytes],
+    origin: String,
+    key: String,
+) -> Result[(remote.client.Session, Approved), remote.client.Refusal] waits {
+    let held = approved(d, key)?
+    let session = remote.fleet.session(d, n, c, token, "compute") ?=> |why| Invalid(clone(why))
+    if held.binding.audience != "https://\(session.peer.authority)" {
+        return Error(Unavailable("the approved endpoint changed"))
+    }
+    if !string.is_empty(origin) && origin != held.binding.audience {
+        return Error(Invalid("origin does not match the authorized endpoint"))
+    }
+    Ok((take session, take held))
+}
+
+// Equal readings before preparation and here mean every pin in the declaration
+// belongs to one selection. A declared attempt keeps that generation, so a later
+// selection neither redirects nor repeats it.
+fn submit(
+    d: Dir,
+    key: String,
+    session: remote.client.Session,
+    held: Approved,
+    declared: remote.client.Descriptor,
+    rules: remote.client.Policy,
+    source: Bytes,
+) -> Result[Bytes, remote.client.Refusal] waits {
+    if approved(d, key)? != held {
+        return Error(Unavailable("the selected generation changed before submission"))
+    }
+    remote.client.submit(session, held.binding.generation, declared, rules, source)
 }
 
 fn effects(deterministic: bool, publishes: bool) -> remote.client.Effects {
@@ -87,7 +158,7 @@ fn effects(deterministic: bool, publishes: bool) -> remote.client.Effects {
 fn release(
     role: String,
     origin: String,
-    i: Stdin,
+    raw: Bytes,
     d: Dir,
     n: Net,
     c: Clock,
@@ -95,15 +166,7 @@ fn release(
     builder: Secret[Bytes],
     cache: Secret[Bytes],
 ) -> Result[Bytes, remote.client.Refusal] waits {
-    let max = if role == "lookup" {
-        112u64
-    } else {
-        1048696 + remote.fleet.SNAPSHOT_LIMIT
-    }
-    let raw = remote.fleet.input(i, max) ?=> |why| Invalid(clone(why))
     let route = release_route(role, origin, raw)?
-    let compiler = remote.fleet.setting(d, "compiler") ?=> |why| Invalid(clone(why))
-    let identity = remote.fleet.setting(d, "build.key") ?=> |why| Invalid(clone(why))
     let (
         Ok(policy),
         Ok(audience),
@@ -117,7 +180,14 @@ fn release(
     let audience = std.hex.decode_string(audience) ?=> |_| Invalid("invalid release.audience")
     let submission = match route {
         DepotOnly => None,
-        WithBuilder(split) => Some((coordinator(d, n, c, builder, origin, identity)?, split)),
+        WithBuilder(split) => Some((coordinator(d, n, c, builder, origin, "build.key")?, split)),
+    }
+    let (compiler, identity) = match view submission {
+        Some(((_, held), _)) => (clone(held.binding.compiler), clone(held.binding.identity)),
+        None => (
+            remote.fleet.setting(d, "compiler") ?=> |why| Invalid(clone(why)),
+            remote.fleet.setting(d, "build.key") ?=> |why| Invalid(clone(why)),
+        ),
     }
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
     let trust = remote.fleet.ReleaseTrust(
@@ -139,7 +209,7 @@ fn release(
     )
     let action = remote.fleet.release_action(trust, query) ?=> |why| Invalid(clone(why))
     let mut found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
-    if let Some(((session, binding), split)) = view submission && option.is_none(found) {
+    if let Some(((session, held), split)) = view submission && option.is_none(found) {
         let size = list.len(raw)
         let options = list.slice(raw, order.min(size, 120), split)
         let capture = list.slice(raw, split, size)
@@ -158,7 +228,7 @@ fn release(
                 declared,
                 rules,
             ) = remote.client.declaration(
-                binding,
+                held.binding,
                 remote.client.issue(session, r)?,
                 Build,
                 effects(true, true),
@@ -167,7 +237,7 @@ fn release(
                 limit,
             )
                 ?=> |why| Invalid(clone(why))
-            let _ = remote.client.submit(session, binding.generation, declared, rules, source)?
+            let _ = submit(d, "build.key", session, held, declared, rules, source)?
             found = remote.fleet.lookup_release(depot, action) ?=> |why| Unavailable(clone(why))
             if option.is_none(found) {
                 return Error(Invalid("builder completed without publishing the release"))
@@ -206,8 +276,31 @@ fn run(
 ) -> Result[Bytes, remote.client.Refusal] waits {
     let role = remote.service.argument(argv, 0) ?=> |why| Invalid(clone(why))
     let origin = remote.service.argument(argv, 1) ?=> |why| Invalid(clone(why))
+    let limit = match role {
+        "lookup" => 112u64,
+        "release" => 1048696 + remote.fleet.SNAPSHOT_LIMIT,
+        "build" => remote.attempts.input_limit(Build),
+        "test" => remote.attempts.input_limit(Test),
+        _ => return Error(Invalid("invalid remote role"))
+    }
+    let raw = remote.fleet.input(i, limit) ?=> |why| Invalid(clone(why))
+    answer(role, origin, raw, d, n, c, r, builder, tester, cache)
+}
+
+fn answer(
+    role: String,
+    origin: String,
+    raw: Bytes,
+    d: Dir,
+    n: Net,
+    c: Clock,
+    r: Random,
+    builder: Secret[Bytes],
+    tester: Secret[Bytes],
+    cache: Secret[Bytes],
+) -> Result[Bytes, remote.client.Refusal] waits {
     if role == "release" || role == "lookup" {
-        return release(role, origin, i, d, n, c, r, secret.share(builder), secret.share(cache))
+        return release(role, origin, raw, d, n, c, r, secret.share(builder), secret.share(cache))
     }
     let kind = match role {
         "build" => remote.attempts.Build,
@@ -219,9 +312,9 @@ fn run(
     } else {
         secret.share(builder)
     }
-    let identity = remote.fleet.setting(d, "\(role).key") ?=> |why| Invalid(clone(why))
-    let (session, binding) = coordinator(d, n, c, token, origin, identity)?
-    let raw = remote.fleet.input(i, remote.attempts.input_limit(kind)) ?=> |why| Invalid(clone(why))
+    let key = "\(role).key"
+    let (session, held) = coordinator(d, n, c, token, origin, key)?
+    let binding = view held.binding
     if !remote.fleet.request_matches(raw, binding.compiler, kind) {
         return Error(Invalid("wrong request identity"))
     }
@@ -231,9 +324,9 @@ fn run(
             rules,
         ) = remote.client.test_declaration(binding, remote.client.issue(session, r)?, raw)
             ?=> |why| Invalid(clone(why))
-        return remote.client.submit(session, binding.generation, declared, rules, raw)
+        return submit(d, key, session, held, declared, rules, raw)
     }
-    let signer = std.hex.decode_string(identity) ?=> |_| Invalid("invalid builder")
+    let signer = std.hex.decode_string(binding.identity) ?=> |_| Invalid("invalid builder")
     let (scope, name) = remote.fleet.batch(raw, binding.compiler) ?=> |why| Invalid(clone(why))
     let depot = remote.fleet.session(d, n, c, cache, "depot") ?=> |why| Invalid(clone(why))
     if let Some(
@@ -254,7 +347,7 @@ fn run(
         remote.fleet.MAX_RECORD,
     )
         ?=> |why| Invalid(clone(why))
-    let _ = remote.client.submit(session, binding.generation, declared, rules, raw)?
+    let _ = submit(d, key, session, held, declared, rules, raw)?
     let Some(
         take result,
     ) = remote.client.lookup(depot, signer, scope, name) ?=> |why| Unavailable(clone(why)) else {

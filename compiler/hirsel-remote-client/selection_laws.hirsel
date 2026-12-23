@@ -1,0 +1,435 @@
+type Site {
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+}
+
+fn hash(text: String) -> String {
+    std.sha256.hex(string.as_bytes(text))
+}
+
+fn put(d: Dir, name: String, text: String) waits {
+    result.unwrap(std.file.replace(d, name, string.as_bytes(text)))
+}
+
+fn pointer(epoch: u64, generation: String, policy: String, fenced: bool) -> String {
+    "{\"epoch\":\"\(epoch)\",\"generation\":\"\(generation)\",\"previous\":\"\",\"policy\":\"\(policy)\",\"fenced\":\(fenced)}"
+}
+
+fn select(d: Dir, text: String) waits {
+    let rollout = result.unwrap(std.dir.create_dir_all(d, "rollout"))
+    put(rollout, "active.json", text)
+}
+
+fn approve(d: Dir, name: String) waits {
+    put(d, "generation", hash(name))
+    put(d, "compiler", hash("\(name) compiler"))
+    put(d, "kit", hash("\(name) kit"))
+}
+
+fn commit(d: Dir) waits {
+    approve(d, "one")
+    select(d, pointer(1, hash("one"), hash("policy"), false))
+}
+
+fn payload(role: String) -> Bytes {
+    let compiler = result.unwrap(std.hex.decode_string(hash("one compiler")))
+    if role == "test" {
+        let snapshot = evaluator.remote_test_client_plan.Snapshot(
+            member: ".",
+            options: ["--all"],
+            files: [("hirsel.hdata", b"fixture")],
+        )
+        return result.unwrap(evaluator.remote_test_client_plan.upload(snapshot, compiler))
+    }
+    if role == "build" {
+        let mut raw = b"HIRBUILD\x01"
+        list.append(mut raw, compiler)
+        list.append(mut raw, b"HIRSCLOS\x01\x03")
+        list.fill(mut raw, 96, 7)
+        return take raw
+    }
+    let plan = result.unwrap(std.hex.decode_string(hash("plan")))
+    let inputs = result.unwrap(std.hex.decode_string(hash("inputs")))
+    let key = (take compiler, take plan, take inputs, 4096u64)
+    if role == "lookup" {
+        return cli.compiler_flags_core.release_request(key, [], [])
+    }
+    let words: List[String] = ["build", ".", "--release", "--locked"]
+    let (
+        options,
+        _,
+    ) = result
+        .unwrap(release_laws.snapshot_for(
+        cli.table.table(),
+        take words,
+        b"sources",
+        b"standard library",
+    ))
+    cli.compiler_flags_core.release_request(key, options, b"sources")
+}
+
+fn ask(
+    take role: String,
+    take raw: Bytes,
+    d: Dir,
+    n: Net,
+    c: Clock,
+) -> Result[Bytes, String] waits {
+    let token = result.unwrap(secret.seal(b"test-bearer", "tls_send(edge.test)"))
+    let r = provide.random(17)
+    match answer(role, "", raw, host.read_only(d), n, c, r, token, token, token) {
+        Ok(data) => Ok(clone(data)),
+        Error(Unavailable(why)) => Error("unavailable: \(why)"),
+        Error(Invalid(why)) => Error("invalid: \(why)"),
+        Error(ResourceExceeded(field, _, _)) => Error("exceeded: \(field)"),
+    }
+}
+
+const ATTEMPT: String = "0123456789abcdef0123456789abcdef"
+
+fn events(event: compute.session.Event) -> Bytes {
+    result.unwrap(compute.session.frame(std.codec.of(), event))
+}
+
+// Serves exactly `script`, running `change` while the request at `at` is pending.
+fn exchange(
+    site: Site,
+    role: String,
+    script: List[String],
+    at: u64,
+    change: scoped fn() waits,
+) -> Result[Result[Bytes, String], String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    for name in ["compute.addr", "depot.addr"] {
+        put(site.d, name, "127.0.0.1:\(address.port)")
+    }
+    let client = task.spawn(
+        site.tasks,
+        bytes 134217728,
+        clone(role),
+        payload(role),
+        site.d,
+        site.n,
+        site.c,
+        ask,
+    )
+    let mut held: Option[remote.client.Descriptor] = None
+    for i in 0u64 .. list.len(script) {
+        let until = At(site.c, std.clock.deadline_after_ms(host.mono_ns(site.c), 5000))
+        let Ok((take socket, _)) = host.accept(mut listener, until) else {
+            let ended = task.join(take client) ?=> |_| "client stopped"
+            let why = match ended {
+                Ok(_) => "completed",
+                Error(why) => clone(why),
+            }
+            return Error("\(role) ended before \(script[i]): \(why)")
+        }
+        remote.wire.serve_one(
+            take socket,
+            site.tls,
+            site.access,
+            1048576,
+            site.c,
+            scoped fn(_q: remote.wire.Request, _n: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(q: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                let depot = q.method == "GET" && string.starts_with(q.path, "/m/c/")
+                if q.path != script[i] && !(depot && script[i] == "depot") {
+                    return Error(409)
+                }
+                if i == at {
+                    change()
+                }
+                if depot {
+                    return Ok(remote.wire.reply(404))
+                }
+                let body = if q.path == remote.client.ISSUE_ROUTE {
+                    result.unwrap(std.hex.decode_string(ATTEMPT))
+                } else if q.path == remote.client.SESSION_ROUTE {
+                    let requests: std.codec.Codec[compute.session.Request] = std.codec.of()
+                    let Ok(Some((Declare(d), _))) = compute.session.read(requests, q.body) else {
+                        return Error(409)
+                    }
+                    if d.kit != hash("one kit") || d.compiler != hash("one compiler") {
+                        return Error(409)
+                    }
+                    held = Some(clone(d))
+                    events(Placed(compute.session.Pin(
+                        worker: "w-1",
+                        run: "r-7",
+                        generation: hash("one"),
+                    )))
+                } else if q.path == remote.client.RUN_ROUTE {
+                    if map.get(q.fields, "hirsel-generation") != Some(view hash("one"))
+                        || q.body == [] {
+                        return Error(409)
+                    }
+                    let Some(d) = view held else {
+                        return Error(409)
+                    }
+                    let Ok(proof) = remote.client.receipt(
+                        d,
+                        if role == "test" {
+                            b"passed"
+                        } else {
+                            b""
+                        },
+                    ) else {
+                        return Error(409)
+                    }
+                    events(Terminal(clone(proof)))
+                } else {
+                    b""
+                }
+                Ok(remote.wire.Reply(status: 200, headers: [], body: take body))
+            },
+        )
+            ?=> |why| "\(role) step \(i) \(script[i]): \(why)"
+    }
+    let outcome = task.join(take client) ?=> |_| "client stopped"
+    unheard(site, mut listener)?
+    Ok(outcome)
+}
+
+fn unheard(site: Site, mut listener: Listener) -> Result[(), String] waits {
+    let quiet = At(site.c, std.clock.deadline_after_ms(host.mono_ns(site.c), 200))
+    if let Ok(_) = host.accept(mut listener, quiet) {
+        return Error("client opened an unexpected connection")
+    }
+    Ok(())
+}
+
+fn refusals(site: Site) -> Result[(), String] waits {
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    for name in ["compute.addr", "depot.addr"] {
+        put(site.d, name, "127.0.0.1:\(address.port)")
+    }
+    let one = hash("one")
+    let policy = hash("policy")
+    let good = pointer(1, one, policy, false)
+    let malformed = "invalid: invalid rollout/active.json"
+    let cases: List[
+        (String, String),
+    ] = [
+        ("", clone(malformed)),
+        (clone(string.slice(good, 0, string.byte_len(good) - 1)), clone(malformed)),
+        (
+            "\(string.slice(good, 0, string.byte_len(good) - 1)),\"compiler\":\"\(one)\"}",
+            clone(malformed),
+        ),
+        (
+            "{\"epoch\":\"1\",\"generation\":\"\(one)\",\"policy\":\"\(policy)\",\"fenced\":false}",
+            clone(malformed),
+        ),
+        (pointer(0, one, policy, false), clone(malformed)),
+        (pointer(1, "one", policy, false), clone(malformed)),
+        (pointer(1, one, "", false), clone(malformed)),
+        (pointer(1, one, policy, true), "unavailable: the selected generation is fenced"),
+        (
+            pointer(2, one, hash("other"), false),
+            "invalid: the selected generation has another policy",
+        ),
+        (
+            pointer(2, hash("two"), policy, false),
+            "unavailable: the approved generation is not the selected one",
+        ),
+    ]
+    for role in ["build", "test", "release"] {
+        for (text, want) in cases {
+            select(site.d, text)
+            assert(ask(clone(role), payload(role), site.d, site.n, site.c) == Error(clone(want)))
+        }
+        // The journal still names the last committed generation. It is not a substitute.
+        result.unwrap(host.remove(site.d, "rollout/active.json"))
+        let rollout = result.unwrap(std.dir.create_dir_all(site.d, "rollout"))
+        put(rollout, "journal.json", good)
+        assert(
+            ask(clone(role), payload(role), site.d, site.n, site.c)
+                == Error("invalid: cannot read rollout/active.json"),
+        )
+        select(site.d, good)
+        result.unwrap(std.file.remove(site.d, "policy"))
+        assert(
+            ask(clone(role), payload(role), site.d, site.n, site.c)
+                == Error("invalid: cannot read policy"),
+        )
+        put(site.d, "policy", policy)
+    }
+    unheard(site, mut listener)
+}
+
+fn site(n: Net, c: Clock, tasks: Tasks, d: Dir, r: Random) -> Result[Site, String] waits {
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let site = Site(
+        n,
+        c,
+        tasks,
+        d,
+        tls: option.unwrap(std.https.server([take cert])),
+        access: remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?,
+    )
+    let mut signer: Bytes = list.with_capacity(32)
+    let _ = result.unwrap(secret.sign_key(Ed25519, r, "sign(ed25519)", mut signer))
+    result.unwrap(std.file.replace(d, "roots.pem", roots))
+    for (
+        name,
+        text,
+    ) in [
+        ("policy", hash("policy")),
+        ("build.key", std.hex.encode(signer)),
+        ("test.key", hash("tester")),
+        ("caller", "ci"),
+        ("principal", hash("principal")),
+        ("profile", "release"),
+        ("isolation", "approved"),
+        ("compute.name", "edge.test"),
+        ("depot.name", "edge.test"),
+        ("release.policy", hash("release policy")),
+        ("release.audience", hash("release audience")),
+    ] {
+        put(d, name, text)
+    }
+    commit(d)
+    Ok(take site)
+}
+
+// A selection made after the declaration leaves the attempt on its own generation.
+fn dispatches(
+    site: Site,
+    role: String,
+    before: List[String],
+    after: List[String],
+    done: Result[Bytes, String],
+) -> Result[(), String] waits {
+    let d = site.d
+    let issue = remote.client.ISSUE_ROUTE
+    let declare = remote.client.SESSION_ROUTE
+    let run = remote.client.RUN_ROUTE
+    let received = remote.client.RECEIVED_ROUTE
+
+    let mut prepared: List[String] = clone(before)
+    list.push(mut prepared, clone(issue))
+    let mut complete = clone(prepared)
+    for path in [declare, run, received] {
+        list.push(mut complete, clone(path))
+    }
+    for path in after {
+        list.push(mut complete, clone(path))
+    }
+    let changed = "unavailable: the selected generation changed before submission"
+    commit(d)
+    let placed = list.len(prepared)
+    let kept = exchange(
+        site,
+        role,
+        complete,
+        placed,
+        scoped fn() waits {
+            approve(d, "two")
+            select(d, pointer(2, hash("two"), hash("policy"), false))
+        },
+    )?
+    assert(kept == done)
+    for (
+        step,
+        want,
+    ) in [
+        (0u64, clone(changed)),
+        (1u64, clone(changed)),
+        (2u64, clone(changed)),
+        (3u64, "unavailable: the selected generation is fenced"),
+        (4u64, "unavailable: the approved generation is not the selected one"),
+        (5u64, "invalid: cannot read rollout/active.json"),
+    ] {
+        commit(d)
+        let refused = exchange(
+            site,
+            role,
+            prepared,
+            0,
+            scoped fn() waits {
+                match step {
+                    0 => {
+                        approve(d, "two")
+                        select(d, pointer(2, hash("two"), hash("policy"), false))
+                    },
+                    // Selecting the same generation again is a new decision.
+                    1 => select(d, pointer(3, hash("one"), hash("policy"), false)),
+                    2 => put(d, "kit", hash("two kit")),
+                    3 => select(d, pointer(1, hash("one"), hash("policy"), true)),
+                    4 => select(d, pointer(2, hash("two"), hash("policy"), false)),
+                    _ => result.unwrap(host.remove(d, "rollout/active.json")),
+                }
+            },
+        )?
+        assert(refused == Error(clone(want)))
+    }
+    Ok(())
+}
+
+@test
+fn a_test_keeps_the_generation_it_was_declared_on(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    dispatches(site(n, c, tasks, d, r)?, "test", [], [], Ok(b"passed"))
+}
+
+@test
+fn a_build_keeps_the_generation_it_was_declared_on(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let done = "invalid: builder completed without publishing the requested partition"
+    dispatches(site(n, c, tasks, d, r)?, "build", ["depot"], ["depot"], Error(done))
+}
+
+@test
+fn a_release_keeps_the_generation_it_was_declared_on(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let done = "invalid: builder completed without publishing the release"
+    dispatches(site(n, c, tasks, d, r)?, "release", ["depot"], ["depot"], Error(done))
+}
+
+@test
+fn an_unusable_selection_reaches_only_the_depot_lookup(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    d: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let s = site(n, c, tasks, d, r)?
+    refusals(s)?
+    host.remove(d, "rollout/active.json") ?=> |_| "cannot remove the selection"
+    let looked = exchange(s, "lookup", ["depot"], 1, scoped fn() waits {})?
+    assert(looked == Ok([]))
+    Ok(())
+}

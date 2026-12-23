@@ -2167,6 +2167,10 @@ for credentials, size limits and installation.
   32 MiB) with `Content-Type: application/octet-stream` and the
   `Hirsel-Action`, `Hirsel-Attempt`, `Hirsel-Worker`, `Hirsel-Run` and
   `Hirsel-Generation` of the pinned run, and answers with one decision frame.
+  The client declares an attempt only while the rollout's selection is
+  unfenced and matches its configured policy and generation. A fenced, different
+  or changed selection exits 75. An unreadable or invalid one, or one under
+  another policy, exits 2.
   The client accepts a placement only on its configured generation. A
   placement on another generation sends no source and exits 75.
   A `Terminal` result is accepted only when it is bound to the exact
