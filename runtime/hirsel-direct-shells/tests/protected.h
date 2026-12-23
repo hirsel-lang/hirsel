@@ -36,7 +36,7 @@ static void hex(uint8_t *out, const char *text) {
 
 // The kernel that a compiled program carries for a contract, mapped from the program's file.
 // A kernel is position independent and reaches only the segment that holds it.
-static Kernel shipped(const char *program, const char *contract) {
+__attribute__((unused)) static Kernel shipped(const char *program, const char *contract) {
     uint8_t want[32];
     struct stat file;
     int fd = open(program, O_RDONLY);
