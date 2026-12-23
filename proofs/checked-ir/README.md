@@ -21,6 +21,9 @@ Ordinary Hirsel builds, tests, and self-hosting checks have no Lean dependency.
 - `CheckedIR/SequenceRule.lean` — the independent Store sequence-rewrite model (`publish`, `publish_one`, `custody`, `refused`).
 - `CheckedIR/StoreSequence.lean`, `CheckedIR/StoreSequenceContract.lean` — all-input proof that Store's compiled `transfer.sequence_successor` (`7 x u32, bool -> bool`, three frame arguments) returns `SequenceRule.publish`'s verdict, and `storeSequenceProof`.
 - `CheckedIR/AxiomAudit.lean` — `audit_axioms`, shared by the contract modules.
+- `CheckedIR/Reuse.lean` — when a saved compiler result, a published view and a saved fragment may stand in for fresh ones, with a counterexample for each rule left out. It holds for any program and any number of inputs; [the reuse models](../compiler-reuse/README.md) check the interleavings.
+- `CheckedIR/ReuseClaim.lean` — what a proof about one bundle says of the evidence and image in hand: evidence and image from different builds are refused, and so is another build of the same image.
+- `CheckedIR/ReuseClaimTests.lean` — the exporter's v2 build record read by `Decode.lean` and checked against a claim, plus the axiom audit of the two modules above.
 - `CheckedIR/Witness.lean` — typed witness records and their JSON.
 - `CheckedIR/WitnessCheck.lean`, `CheckedIR/PowerOfTwoWitness.lean`, `CheckedIR/StoreSequenceWitness.lean` — counterexample witness checkers for disproved candidates.
 - `CheckedIR/GuardTests.lean` — five kernel-checked tests of the compiled power-of-two guard. The [compiled evidence tests](../gate/check/README.md#compiled-evidence-tests) generate the evidence module and build these tests. They check returned values and checked overflow for the original, omitted, reversed, off-by-one and equivalent guards.
