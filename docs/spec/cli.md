@@ -2067,11 +2067,18 @@ that no index names and that are over an hour older than the last save. It holds
 lock for a few thousand files at a time, and leaves a history alone when one of its indexes
 cannot be read. It then evicts sealed build packs from `native-build-cache` until the whole
 directory fits its capacity, then files from `guest-archives` until that directory fits
-10 GiB. Each goes oldest written first, since a read records no use. It prints, for each
+10 GiB. Each goes longest unused first. A read of a pack counts as use, and a read of an archive
+does not. It prints, for each
 directory, the bytes and files freed and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
 archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
 files. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.
+Commands keep the shared store to it by themselves. Its saved history takes at most half.
+A command that stores a pack then removes others from that pack's directory, at most 16 at a
+time, while the directory holds over 1/256 of the other half: packs over 1 MiB first, and
+among those the longest unused. It keeps any pack stored or read within the hour before, so a
+store can be over its limit meanwhile. A removed compiler or linked program is made again when
+next needed. A `--store` directory and the test pass cache are never trimmed this way.
 `--capacity N` records `N` there and then collects to it. `--max-bytes N` applies `N` to
 each of the two directories for this invocation only. Builds may run meanwhile: a
 missing pack is a miss, and the build that needs it stores it again. `gc` evicts nothing

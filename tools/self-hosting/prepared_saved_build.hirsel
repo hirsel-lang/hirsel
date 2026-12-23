@@ -198,7 +198,7 @@ const PARSE_INDEX: String = "parse-index.hpack"
 // None when there is an index that this process cannot read.
 fn read_parse_index(store: self_host.BuildCache) -> Option[List[check.ParseRow]] waits {
     let Some(take raw) = open_record_in(store, parse_scope(), PARSE_INDEX, parse_scope()) else {
-        let path = "\(self_host.history_rel(store))/\(PARSE_INDEX)"
+        let path = "\(history_rel(store))/\(PARSE_INDEX)"
         return if let Error(NotFound) = host.stat(store.workspace, path) {
             Some([])
         } else {
@@ -327,7 +327,7 @@ pub fn save_parse_cache(
         }
         list.push(mut made, (file, take page))
     }
-    let Ok(dir) = host.open_dir(store.workspace, self_host.history_rel(store)) else {
+    let Ok(dir) = host.open_dir(store.workspace, history_rel(store)) else {
         return
     }
     let Ok(lock) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
@@ -359,9 +359,9 @@ type Found {
 }
 
 // Up to `limit` entries below `at`, in the host's order and without reading the rest.
-fn some_entries(dir: Dir, at: String, limit: u64) -> List[Found] waits {
+fn some_entries(dir: Dir, at: Option[String], limit: u64) -> List[Found] waits {
     let mut found: List[Found] = []
-    let Ok(take handle) = host.entries(dir, Some(clone(at))) else {
+    let Ok(take handle) = host.entries(dir, clone(at)) else {
         return take found
     }
     let mut handle = take handle
@@ -412,6 +412,75 @@ fn modified(dir: Dir, path: String) -> Option[i64] waits {
     }
 }
 
+/// The saved history's folder, and part of its seal. A new format takes a new name, since a kit
+/// replaces an index it cannot open.
+pub const HISTORY: String = "history.v8"
+
+// Two indexes, rewritten only under the cache lock, and 256 shards of files.
+pub fn history_rel(cache: self_host.BuildCache) -> String {
+    "\(cache.cache_rel)/packs/\(HISTORY)"
+}
+
+// In the shared store the history may fill one half of the capacity and the other packs the rest,
+// an equal part for each of their shards. A pack this recent may belong to a running build.
+const STORE_SHARE: u64 = 2
+
+const TRIMMED_PACKS: u64 = 16
+
+const LARGE_PACK: u64 = 1048576
+
+const RECENT_NS: i64 = 3600000000000
+
+/// Dates a pack of the shared store by its last use: writes its first byte again, which leaves
+/// the contents alone.
+pub fn mark_used(store: self_host.BuildCache, path: String) waits {
+    if !store.shared {
+        return
+    }
+    if let Ok(take f) = host.open(store.workspace, path, ReadWrite) {
+        let mut f = take f
+        let mut first: Bytes = list.with_capacity(1)
+        if let Ok(1) = std.file.read_at(mut f, 0, mut first) {
+            let _ = std.file.write_at(mut f, 0, first)
+        }
+        let _ = host.close(take f)
+    }
+}
+
+/// Removes packs from `shard`, which just gained one, while it holds more than its part of the
+/// shared store: large ones first, and among those the longest unused. Every reader takes an
+/// absent pack as a miss, so this needs no lock.
+pub fn trim_packs(store: self_host.BuildCache, shard: Dir) waits {
+    if !store.shared {
+        return
+    }
+    let part = store.capacity / STORE_SHARE / SHARDS
+    let mut packs: List[(bool, i64, String, u64)] = list.new()
+    let mut held = 0u64
+    let mut newest = 0i64
+    for entry in some_entries(shard, None, int.U64_MAX) {
+        if let Ok(Stat(kind: File, size, modified_ns, ..)) = host.stat(shard, clone(entry.name)) {
+            held = int.saturating_add(held, size)
+            newest = order.max(newest, modified_ns)
+            list.push(mut packs, (size <= LARGE_PACK, modified_ns, clone(entry.name), size))
+        }
+    }
+    if held <= part {
+        return
+    }
+    list.sort_ordered(mut packs)
+    let mut room = TRIMMED_PACKS
+    for (_, used, name, size) in packs {
+        if held <= part || room == 0 {
+            return
+        }
+        if used < newest - RECENT_NS && result.is_ok(std.file.remove(shard, clone(name))) {
+            held -= size
+            room -= 1
+        }
+    }
+}
+
 // Saves that were stopped and rows past `DROPPED_FILES` leave files behind. Each save looks at
 // the next shard, so that none lists the whole history.
 fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
@@ -421,7 +490,7 @@ fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
     let digits = "0123456789abcdef"
     let at = "\(string.slice(digits, shard / 16, shard / 16 + 1))\(string.slice(digits, shard % 16, shard % 16 + 1))"
     let mut room = STRAY_FILES
-    for file in some_entries(dir, clone(at), int.U64_MAX) {
+    for file in some_entries(dir, Some(clone(at)), int.U64_MAX) {
         let name = "\(at)/\(file.name)"
         if room == 0 || !file.file || map.contains(live, name) {
             continue
@@ -440,9 +509,9 @@ fn clean_other_versions(store: self_host.BuildCache, dir: Dir) waits {
         return
     }
     let packs = "\(store.cache_rel)/packs"
-    for entry in some_entries(store.workspace, clone(packs), 64) {
+    for entry in some_entries(store.workspace, Some(clone(packs)), 64) {
         if !entry.folder
-            || entry.name == self_host.HISTORY
+            || entry.name == HISTORY
             || entry.name != "history" && !string.starts_with(entry.name, "history.v") {
             continue
         }
@@ -469,7 +538,7 @@ fn clean_other_versions(store: self_host.BuildCache, dir: Dir) waits {
 // Removes up to `room` files below `at`, and `at` once it is empty. Returns the room left.
 fn empty_folder(root: Dir, at: String, room: u64) -> u64 waits {
     let mut left = room
-    let found = some_entries(root, clone(at), room)
+    let found = some_entries(root, Some(clone(at)), room)
     for entry in found {
         if left == 0 {
             return 0
@@ -561,11 +630,11 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) waits {
         parses,
         sharded,
     ) in [
-        (self_host.history_rel(store), history_scope(), parse_scope(), true),
+        (history_rel(store), history_scope(), parse_scope(), true),
         ("\(store.cache_rel)/packs/history", take v7, take units, false),
     ] {
         let mut names: List[String] = []
-        for entry in some_entries(store.workspace, clone(at), int.U64_MAX) {
+        for entry in some_entries(store.workspace, Some(clone(at)), int.U64_MAX) {
             if !sharded {
                 let parts = string.split_once(entry.name, "-")
                 if let Some(
@@ -576,7 +645,11 @@ pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) waits {
                     list.push(mut names, "\(string.slice(hash, 0, 2))/\(entry.name)")
                 }
             } else if entry.folder {
-                for file in some_entries(store.workspace, "\(at)/\(entry.name)", int.U64_MAX) {
+                for file in some_entries(
+                    store.workspace,
+                    Some("\(at)/\(entry.name)"),
+                    int.U64_MAX,
+                ) {
                     list.push(mut names, "\(entry.name)/\(file.name)")
                 }
             }
@@ -671,8 +744,7 @@ fn commit_revision(
     mut timed: compile_stats.Sections,
 ) -> Result[(), String] waits {
     compile_stats.enter(mut timed)
-    let dir = host.open_dir(store.workspace, self_host.history_rel(store))
-        ?=> |_| "cannot open native packs"
+    let dir = host.open_dir(store.workspace, history_rel(store)) ?=> |_| "cannot open native packs"
     let mut rows: List[Revision] = []
     let mut live: Map[String, bool] = map.new()
     let saved_parses = read_parse_index(store)
@@ -686,6 +758,11 @@ fn commit_revision(
     let mut candidates = take candidates
     let index_codec: std.codec.Codec[HistoryIndex] = std.codec.of()
     index_len += 16
+    let capacity = if store.shared {
+        store.capacity / STORE_SHARE
+    } else {
+        store.capacity
+    }
     let mut total = 0u64
     list.insert(mut candidates, 0, take row)
     let mut dropped = old_checks(mut candidates)
@@ -699,13 +776,13 @@ fn commit_revision(
         let space = pack.record_pack_bytes((index_len + n + 7) / 8 * 8, 1, 8388608)
         let cost = charge_revision(mut live, entry)
         let held = int.saturating_add(used, cost)
-        if let Some(size) = space && int.saturating_add(held, size) <= store.capacity {
+        if let Some(size) = space && int.saturating_add(held, size) <= capacity {
             index_len += n
             used += cost
             total = used + size
             list.push(mut rows, take entry)
         } else if list.is_empty(rows) {
-            string.push(mut notes, build_report.unsaved("this build", held, store.capacity))
+            string.push(mut notes, build_report.unsaved("this build", held, capacity))
             live = map.new()
             used = charge_parses(mut live, parses)
         } else {
