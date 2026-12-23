@@ -40,6 +40,20 @@ HDATA
         launcher=target/launcher/linux-x86_64
         shell=(--launcher-shell "$launcher" "$(sha256sum "$scratch/$launcher" | cut -d' ' -f1)")
     fi
+    # The launcher reads these runtime modules, which an older seed's inventory
+    # lacks. Moving them into the CLI manifest gives them to any seed just once.
+    cli=$scratch/compiler/hirsel-cli-args
+    while read -r package module name; do
+        manifest=$scratch/runtime/$package/hirsel.hdata
+        row="^ *(\"\([a-z_]*\)\.hirsel\", \"$module\"),\$"
+        files=$(sed -n "s/$row/\1/p" "$manifest")
+        [[ -n $files ]] || { echo "$package has no $module module" >&2; exit 1; }
+        sed -i "/$row/d" "$manifest"
+        for file in $files; do
+            cp "$scratch/runtime/$package/$file.hirsel" "$cli/runtime_$file.hirsel"
+            sed -i "/(\"test_controls.hirsel\", \"test_controls\"),/i\        (\"runtime_$file.hirsel\", \"$name\")," "$cli/hirsel.hdata"
+        done
+    done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
