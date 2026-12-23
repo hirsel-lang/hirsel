@@ -23,7 +23,7 @@ f=runtime/private-faults
 target/rt-build --runtime-build --emit=obj "$f/rst" "$f/rst/linux.hirsel" >target/rst.o
 cc -Wl,-z,noexecstack,--defsym,main=hirsel_core_fault_rst target/rst.o -o target/rst-proxy
 chmod 500 target/store-chaos target/rst-proxy
-"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant Stderr -o target/store-policy
+"$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant ReadOnlyDir=/usr/bin --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL" minio
 grant=$(<target/minio.grant)
 "$HIRSEL" build tools/ci/store_host --frozen --entry local/store_host@1/main/minio --grant Tasks --grant Stderr --grant Stdout --grant Random --grant Clock --grant 'Net=Listen 127.0.0.1/32 0-65535;Connect 127.0.0.1/32 1-65535' --grant "Exec=$grant" --dir . -o target/minio
@@ -73,7 +73,7 @@ set -e
 HIRSEL_BIN=$(realpath "$HIRSEL")
 mkdir -p target
 make -sf runtime/tests/Makefile HIRSEL="$HIRSEL_BIN"
-"$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant Stderr -o target/store-policy
+"$HIRSEL_BIN" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant ReadOnlyDir=/usr/bin --grant Stderr -o target/store-policy
 target/store-policy "$PWD" "$HOME" "$HIRSEL_BIN"
 grant=$(<target/store-host.grant)
 "$HIRSEL_BIN" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant "Exec=$grant" --dir . -o target/store-host

@@ -96,7 +96,7 @@ build() {
       trap 'rm -rf -- "$faults"' EXIT
       mkdir -p target
       make -sf runtime/tests/Makefile HIRSEL="$compiler"
-      "$compiler" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant Stderr -o target/store-policy
+      "$compiler" build tools/ci/store_host --frozen --entry local/store_host@1/main/policy --dir . --grant ReadOnlyDir=/usr/bin --grant Stderr -o target/store-policy
       target/store-policy "$PWD" "$HOME" "$compiler"
       grant=$(<target/store-host.grant)
       "$compiler" build tools/ci/store_host --frozen --grant Tasks --grant Stderr --grant "Exec=$grant" --dir . -o target/store-host
