@@ -145,7 +145,7 @@ Three failures stay distinct: a validation error (`Corrupt`, `Dangling` or `Unsu
 | `MANIFEST.a`, `MANIFEST.b` | 1 | Redundant dual-slot manifest: HEADER, then exactly one MANIFEST frame; unknown kinds per §2.7 may come before or after it, within `UNKNOWN_ROOM` (V1). Open reads both slots and selects the highest valid `generation`, falling back to the intact sibling on single-slot corruption. | Each cut writes the alternating primary slot (`generation % 2 == 0` → `MANIFEST.a`, odd → `MANIFEST.b`) via `MANIFEST.tmp`, sync, rename, `sync_dir`, then mirrors the same generation to the sibling slot via `MANIFEST.tmp`, sync, rename, `sync_dir` before retiring old packs or segments; a writable recovery that finds the slots differing mirrors the selected bytes the same way before its first removal (log@1); on objects@1 the bytes are `m-<generation>-<epoch>-<digest>`, created once and named by a CHECKPOINT entry's MARK (§12.2) |
 | `j-<seq>` | 2 | HEADER, then COMMIT frames | created at open and at each cut; appended by the journal task |
 | `p-<seq>` | 3 | HEADER, then NODE frames, children first | `.tmp`, sync, rename, sync_dir |
-| `j-<seq>.end` | 4 | HEADER, END | created with its segment; rewritten whole (open `Write` truncates) and synced by the journal task |
+| `j-<seq>.end` | 4 | HEADER, END | created with its segment; rewritten in place, whole, before each ack and synced at the cadence in §3.3 by the journal task |
 
 A program that can open a Store runs with umask 077, so only its owner can use the files
 and directories it creates.

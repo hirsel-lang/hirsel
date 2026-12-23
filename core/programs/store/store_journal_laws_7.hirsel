@@ -639,7 +639,29 @@ fn journal_coalesce_and_end_cadence(tasks: Tasks) -> Result[(), Error] waits {
             host.sleep_until(arg1, arg2)
         },
     )
-    let (d, mount) = sim_disk_mount(tasks, c, std.sim.fs.new(), std.sim.world.plan(1), 1048576)
+    let counts = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let (
+        tap,
+        _hits,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let (
+        _gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (
+        d,
+        mount,
+    ) = sim_disk_mount_tapped_gated(
+        tasks,
+        c,
+        std.sim.fs.new(),
+        std.sim.world.plan(1),
+        1048576,
+        take tap,
+        take gates,
+        latest.handle(counts),
+    )
     let id = StoreId(hi: 1, lo: 2)
     let ctx = format.DiskContext(store: id, role: 2, seq: 7)
     let journal.DirJournalChannels(
@@ -686,6 +708,7 @@ fn journal_coalesce_and_end_cadence(tasks: Tasks) -> Result[(), Error] waits {
         journal.log_unit_worker,
     ))
     let send = result.unwrap(conn.receive(waiting))?
+    let created = latest.read(counts).barriers
     cadence_frame(group, send, ctx, 1)
     cadence_frame(group, send, ctx, 2)
     result.unwrap(journal.seal_group(group, send, true))
@@ -698,13 +721,16 @@ fn journal_coalesce_and_end_cadence(tasks: Tasks) -> Result[(), Error] waits {
     if let Ok(_) = conn.try_receive(written) {
         fail("L94: a group answered a Barrier")
     }
-    if journal.disk_end(d, id, 7)? != Some(72u64) {
-        fail("L94: END advanced before the time or count threshold")
+    if journal.disk_end(d, id, 7)? != Some(198u64) {
+        fail("L94: END does not name the acknowledged groups")
+    }
+    if latest.read(counts).barriers != created {
+        fail("L94: END was synced before the time or count threshold")
     }
     clock.advance_to(mut hand, 10000000)
     cadence_wait(mut hand, Some(sentinel_at))
-    if journal.disk_end(d, id, 7)? != Some(198u64) {
-        fail("L94: END did not use the first group's deadline")
+    if latest.read(counts).barriers != created + 1 {
+        fail("L94: the END sync did not use the first group's deadline")
     }
     for number in 4u64 .. 7 {
         cadence_frame(group, send, ctx, number)
@@ -712,8 +738,8 @@ fn journal_coalesce_and_end_cadence(tasks: Tasks) -> Result[(), Error] waits {
         cadence_ack(received, synced, number)
     }
     cadence_wait(mut hand, Some(sentinel_at))
-    if journal.disk_end(d, id, 7)? != Some(324u64) {
-        fail("L94: END did not advance on the group count")
+    if latest.read(counts).barriers != created + 2 {
+        fail("L94: END was not synced on the group count")
     }
     cadence_frame(group, send, ctx, 7)
     result.unwrap(journal.seal_group(group, send, true))
@@ -722,7 +748,10 @@ fn journal_coalesce_and_end_cadence(tasks: Tasks) -> Result[(), Error] waits {
     result.unwrap(task.join(take worker))?
     cadence_wait(mut hand, Some(sentinel_at))
     if journal.disk_end(d, id, 7)? != Some(366u64) {
-        fail("L94: close did not write the final END with the clock held")
+        fail("L94: close did not keep the final END with the clock held")
+    }
+    if latest.read(counts).barriers != created + 3 {
+        fail("L94: close did not sync the final END")
     }
     let reopened = journal_recover(d, id, 7, c, journal_initial())?
     if reopened.end != 366 || reopened.replay.state.tips[0].head != 7 {
@@ -744,7 +773,7 @@ fn journal_count_appends(take port: core.Served[DirOp]) -> (u64, u64, bool) wait
     while let Some(take call) = provide.next(mut served) forever {
         let reply: DirReply = match provide.dir_op(call) {
             Open(path: 3, mode: Durable | Direct, ..) => File(1),
-            Open(path: 7, mode: Durable, ..) => File(2),
+            Open(path: 7, mode: Write, ..) => File(2),
             TryLock(file: 1) => Locked(true),
             WriteAt(file: 1, at: at, len: n) => {
                 let expected = if writes == 0 {
@@ -762,7 +791,7 @@ fn journal_count_appends(take port: core.Served[DirOp]) -> (u64, u64, bool) wait
                 bytes_out += n
                 Done
             },
-            WriteAt(file: 2, at: 0, len: 96) | SyncDir(..) | Close(..) => Done,
+            WriteAt(file: 2, at: 0, len: 96) | Sync(file: 2) | SyncDir(..) | Close(..) => Done,
             Released(..) => continue,
             _ => fail("unexpected journal operation"),
         }
@@ -843,11 +872,12 @@ type CadenceFailure: key = FirstGroupWrite | FirstEndWrite | TornSecondGroup
 
 fn cadence_failed_write(tasks: Tasks, c: Clock, fault: CadenceFailure) -> Result[(), Error] waits {
     let mut plan = std.sim.world.plan(1)
-    // Segment creation consumes six calls before the first COMMIT and END.
+    // Segment creation consumes seven calls before the first COMMIT and END.
+    // An END sync follows the first group's ack.
     let fail_site = match fault {
-        FirstGroupWrite => 6u64,
-        FirstEndWrite => 7u64,
-        TornSecondGroup => 8u64,
+        FirstGroupWrite => 7u64,
+        FirstEndWrite => 8u64,
+        TornSecondGroup => 10u64,
     }
     std.sim.world.script(mut plan, fail_site, Eio)
     let (d, mount) = sim_disk_mount(tasks, c, std.sim.fs.new(), take plan, 1048576)
@@ -912,12 +942,8 @@ fn cadence_failed_write(tasks: Tasks, c: Clock, fault: CadenceFailure) -> Result
             cadence_frame(group, send, ctx, number)
         }
         result.unwrap(journal.seal_group(group, send, true))
-    } else if fault == FirstEndWrite {
-        match result.unwrap(conn.receive(received)) {
-            DirJournaled(1, 42) => (),
-            _ => fail("L94: END failure lost the durable COMMIT ack"),
-        }
     }
+    // A failed END write leaves its durable COMMIT without an ack.
     match result.unwrap(conn.receive(received)) {
         DirBroken(Other(5)) => (),
         _ => fail("L94: the failed write did not report Broken"),
@@ -937,16 +963,15 @@ fn cadence_failed_write(tasks: Tasks, c: Clock, fault: CadenceFailure) -> Result
         fail("L94: a failed write kept the segment fence")
     }
     manifest.disk_io(host.close(take segment_check))?
-    // The sim fs leaves every sector of a refused Durable or Direct write
-    // readable (STORE-SPEC §3.3b: a failed complete leaves the readable
-    // subset visible). With no power cut, a refused END write therefore
-    // reads back, naming the COMMIT that was acknowledged before it, and
-    // recovery reads the COMMIT whole even when its own write failed. A
-    // refused COMMIT write is never followed by an END write.
-    let end = if fault == FirstGroupWrite {
-        72u64
-    } else {
+    // The sim fs leaves every sector of a refused Direct write readable
+    // (STORE-SPEC §3.3b: a failed complete leaves the readable subset
+    // visible), so with no power cut recovery reads the COMMIT whole even when
+    // its own write failed. A refused buffered END write changes nothing, and
+    // a refused COMMIT write is never followed by an END write.
+    let end = if fault == TornSecondGroup {
         72 + first_group * 42
+    } else {
+        72u64
     }
     if journal.disk_end(d, id, 7)? != Some(end) {
         fail("L94: END after a failed write is not the one the failure left readable")
@@ -1272,11 +1297,12 @@ fn terminal_io_case(tasks: Tasks, c: Clock, end_groups: u32, site: u64) -> Resul
 fn journal_terminal_rotation(tasks: Tasks) -> Result[(), Error] waits {
     let (c, hand) = provide.clock(0, 0)
     terminal_allocation_case(tasks, c)?
-    // Segment creation is calls 0-5, the group write 6 and its END 7, so
-    // the successor's open is call 8.
-    terminal_io_case(tasks, c, 1, 8)?
-    // With END unnamed at dequeue, the rotation's predecessor END is call 7.
-    terminal_io_case(tasks, c, 2, 7)?
+    // Segment creation is calls 0-6, the group write 7, its END write 8 and
+    // the END sync 9, so the successor's open is call 10.
+    terminal_io_case(tasks, c, 1, 10)?
+    // With END unsynced at dequeue, the rotation's predecessor END sync is
+    // call 9.
+    terminal_io_case(tasks, c, 2, 9)?
     drop(take hand)
     Ok(())
 }
@@ -1496,7 +1522,7 @@ fn journal_gate_server(take input: JournalGate) -> std.sim.fs.Fs waits {
     let mut image = std.sim.fs.new()
     let mut plan = std.sim.world.plan(1)
     if refuse {
-        std.sim.world.script(mut plan, 6, Eio)
+        std.sim.world.script(mut plan, 7, Eio)
     }
     let schedule = std.sim.fs.Schedule(tasks, wake, holds: Some(take gates), limit: 16)
     std.sim.fs.serve_scheduled(mut image, mut plan, c, take port, take schedule, None, None, None)

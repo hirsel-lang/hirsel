@@ -615,11 +615,15 @@ fn st_group() -> List[List[(u64, Option[u8])]] {
     take group
 }
 
-type StGroupTrial = Before | After | Refused(std.sim.world.Receipt, List[u64], std.sim.fs.Fs)
+type StGroupTrial =
+    Before
+    | After
+    | Refused(std.sim.world.Receipt, List[u64], std.sim.fs.Fs)
+    | EndRefused(String, List[u64], std.sim.fs.Fs)
 
 // One mount of `image` with EIO scripted at `site`: the group's commits, none
-// awaited before the last. Returns the refused journal write and the offset
-// at which each commit's frame ends.
+// awaited before the last. Returns the refused journal or END write and the
+// offset at which each commit's frame ends.
 fn st_group_trial(
     tasks: Tasks,
     c: Clock,
@@ -668,17 +672,98 @@ fn st_group_trial(
     if list.len(ends) != list.len(st_group()) {
         return Before
     }
-    if let Ok(()) = settled {
-        return After
-    }
     while let Ok(take receipt) = channel.try_receive(rx) forever {
         if let Refused = receipt.outcome {
-            if csim_journal_segment(receipt.path) && receipt.len != 0 {
+            if receipt.len != 0 && csim_journal_end(receipt.path) {
+                if let Ok(()) = settled {
+                    fail("sector tear: a commit was acknowledged without its END")
+                }
+                return EndRefused(csim_leaf(receipt.path), take ends, take after)
+            }
+            if receipt.len != 0 && csim_journal_segment(receipt.path) {
                 return Refused(take receipt, take ends, take after)
             }
         }
     }
+    if let Ok(()) = settled {
+        return After
+    }
     Before
+}
+
+// The bytes of a store file on `image`, and the image as a process death
+// leaves it, with every write kept.
+fn st_file(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    path: String,
+) -> Result[(std.sim.fs.Fs, Bytes), String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(4), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "sector tear: the store directory is gone"
+    let raw = manifest.disk_read_file(dir, path, 1048576) ?=> |e| st_text("reading a file", e)
+    Ok((sim_disk_unmount(take d, take server), take raw))
+}
+
+// `image` with the bytes of a store file from `at` on replaced.
+fn st_patch(
+    tasks: Tasks,
+    c: Clock,
+    take image: std.sim.fs.Fs,
+    path: String,
+    at: u64,
+    raw: Bytes,
+) -> Result[std.sim.fs.Fs, String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(4), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "sector tear: the store directory is gone"
+    let mut file = host.open(dir, path, ReadWrite) ?=> |_| "sector tear: a file to patch is gone"
+    host.write_at(mut file, at, raw) ?=> |_| "sector tear: a patch failed"
+    host.close(take file) ?=> |_| "sector tear: closing a patched file failed"
+    Ok(sim_disk_unmount(take d, take server))
+}
+
+// The power cut that loses every write no barrier covers.
+fn st_lose_unsynced(mut image: std.sim.fs.Fs) {
+    let mut words: List[u64] = list.new()
+    list.push(mut words, 0u64)
+    let mut streams: List[List[u64]] = list.new()
+    list.push(mut streams, take words)
+    let mut cut = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(0), streams: take streams),
+        0,
+    )
+    std.sim.fs.crash(mut image, mut cut)
+}
+
+// The END write of a group failed after the group's journal bytes were
+// synced, so nothing acknowledged it. The store opens with every frame the
+// segment holds, after a process death and after a power cut.
+fn st_end_refused(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take stopped: std.sim.fs.Fs,
+    rows: Table[u64, Bytes],
+    closed: CsimWorld,
+    end_name: String,
+    ends: List[u64],
+    mode: u64,
+) -> Result[(), String] waits {
+    let segment = string.from(string.slice(end_name, 0, string.byte_len(end_name) - 4))
+    let (take image, raw) = st_file(tasks, c, take stopped, segment)?
+    let mut left = take image
+    if mode != 0 {
+        st_lose_unsynced(mut left)
+    }
+    let mut want: CsimWorld = clone(closed)
+    let group = st_group()
+    for i in 0 .. list.len(group) {
+        if ends[i] <= list.len(raw) {
+            st_apply(mut want, "", group[i])
+        }
+    }
+    st_recover(tasks, c, r, options, take left, rows, take want, "")
 }
 
 // One sweep over the group's journal writes. Returns how many whole frames
@@ -703,6 +788,10 @@ fn st_group_sweep(
             ) = match st_group_trial(tasks, c, r, options, clone(image), rows, site) {
                 Before => break,
                 After => return Ok(stranded),
+                EndRefused(take name, take at, take fs) => {
+                    st_end_refused(tasks, c, r, options, take fs, rows, closed, name, at, mode)?
+                    continue
+                },
                 Refused(take receipt, take at, take fs) => (take receipt, take at, take fs),
             }
             let mut crashed = take stopped
@@ -764,6 +853,136 @@ fn test_store_sector_tear_group(tasks: Tasks) -> Result[(), String] waits {
         }
     }
     Error("sector tear: no cut kept a whole frame past a torn one")
+}
+
+// A store whose process died right after the last of `count` commits was
+// acknowledged: each acknowledged alone, or all by one wait.
+type StAcked {
+    image: std.sim.fs.Fs,
+    segment: String,
+    ends: List[u64],
+    want: CsimWorld
+}
+
+fn st_acked(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    rows: Table[u64, Bytes],
+    closed: CsimWorld,
+    count: u64,
+    alone: bool,
+) -> Result[StAcked, String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(2), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "sector tear: the store directory is gone"
+    let mut db = open_funded(tasks, dir, c, r, clone(options))
+        ?=> |e| st_text("the open before the commits", e)
+    let mut want: CsimWorld = clone(closed)
+    let group = st_group()
+    let mut ends: List[u64] = list.new()
+    for i in 0 .. count {
+        let ticket = st_append(mut db, "", rows, group[i]) ?=> |e| st_text("a commit", e)
+        list.push(mut ends, file_end(db))
+        if alone || i + 1 == count {
+            durable(mut db, ticket) ?=> |e| st_text("an acknowledgement", e)
+        }
+        st_apply(mut want, "", group[i])
+    }
+    let segment = result.unwrap(manifest.disk_path("j-", file_seq(db), ""))
+    trust_opt_out("crash-sim/fault", mut db)
+    drop(take db)
+    Ok(StAcked(
+        image: sim_disk_unmount(take d, take server),
+        segment: take segment,
+        ends: take ends,
+        want: take want,
+    ))
+}
+
+// END names every acknowledged frame before the acknowledgement (§3.3), so
+// after a process death no damaged byte in one can pass for a torn tail:
+// open refuses the store. The undamaged store opens with every acknowledged
+// commit, also when a power cut lost the END writes no barrier covered or
+// left an END of old and new bytes.
+@test
+fn test_store_acked_frame_damage(tasks: Tasks) -> Result[(), String] waits {
+    let r = provide.random(1)
+    let (c, _) = provide.clock(0, ST_CUT_WALL)
+    let options = st_group_options(16, None)
+    let (image, rows, closed, _) = st_prefix(tasks, c, r, options, ST_PLAIN)?
+    let mut cases: List[(u64, bool)] = list.new()
+    for count in 1u64 .. 5 {
+        list.push(mut cases, (count, true))
+    }
+    list.push(mut cases, (16u64, false))
+    let mut old_end: Bytes = list.new()
+    for (count, alone) in cases {
+        let StAcked(
+            image: take dead,
+            segment,
+            ends,
+            want,
+        ) = st_acked(tasks, c, r, options, clone(image), rows, closed, count, alone)?
+        let (_, raw) = st_file(tasks, c, clone(dead), segment)?
+        let mut from = 72u64
+        for end in ends {
+            for at in [from, from + (end - from) / 2, end - 1] {
+                let hurt = st_patch(tasks, c, clone(dead), segment, at, [raw[at] ^ 1])?
+                st_refused_open(tasks, c, r, options, take hurt, at)?
+            }
+            from = end
+        }
+        let mut lost = clone(dead)
+        st_lose_unsynced(mut lost)
+        st_recover(tasks, c, r, options, take lost, rows, clone(want), "")?
+        let end_name = "\(segment).end"
+        let (_, new_end) = st_file(tasks, c, clone(dead), end_name)?
+        if list.len(old_end) == list.len(new_end) {
+            for keep in 0u64 .. 12 {
+                let torn = st_patch(
+                    tasks,
+                    c,
+                    clone(dead),
+                    end_name,
+                    keep * 8,
+                    list.slice(old_end, keep * 8, 96),
+                )?
+                st_recover(tasks, c, r, options, take torn, rows, clone(want), "")?
+            }
+        }
+        old_end = take new_end
+        st_recover(tasks, c, r, options, take dead, rows, take want, "")?
+    }
+    Ok(())
+}
+
+fn st_refused_open(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    at: u64,
+) -> Result[(), String] waits {
+    let (d, server) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(3), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> |_| "sector tear: the store directory is gone"
+    let opened = open_funded(tasks, dir, c, r, clone(options))
+    let verdict = match take opened {
+        Error(Corrupt(_)) => Ok(()),
+        Error(e) => Error(st_text("open over a damaged acknowledged frame", e)),
+        Ok(take open) => {
+            let mut db = take open
+            trust_opt_out("crash-sim/fault", mut db)
+            drop(take db)
+            Error(string.from(
+                "sector tear: open dropped an acknowledged frame damaged at byte \(at)",
+            ))
+        },
+    }
+    let _ = sim_disk_unmount(take d, take server)
+    take verdict
 }
 
 // An oversized frame: with group_bytes 16384 the group buffer holds 8192

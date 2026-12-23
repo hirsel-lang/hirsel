@@ -10,7 +10,8 @@
 // Trace equivalence. The journal writer batches commits on its own task, so
 // how many raw writes carry one journal append varies from run to run. Each
 // trace is folded: a run of consecutive writes to one journal file `j-N`
-// becomes one step holding its total bytes and its byte range. Every run's
+// becomes one step holding its total bytes and its byte range, together with
+// the END writes that follow them, since each batch writes END. Every run's
 // folded trace must equal the uncut folded trace step for step up to its
 // cut, every other op exact with its path and byte range, and the cut op
 // must be the next step or the next write of a journal step the run has only
@@ -42,6 +43,8 @@ type W2Step: send {
     op: String,
     path: String,
     journal: bool,
+    // The step ends with a write of END, so END names all of its bytes.
+    named: bool,
     from: u64,
     to: u64,
     size: u64,
@@ -550,7 +553,15 @@ fn w2_is_barrier(op: String) -> bool {
     op == "sync" || op == "sync_dir" || op == "rename"
 }
 
-// Folds each run of consecutive writes to one journal file into one step.
+fn w2_is_end(op: String, path: String, segment: String) -> bool {
+    match string.strip_suffix(path, ".end") {
+        Some(name) => op == "write" && name == segment,
+        None => false,
+    }
+}
+
+// Folds each run of consecutive writes to one journal file, and to its END
+// after the first of them, into one step.
 fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
     let mut steps: List[W2Step] = list.new()
     let n = list.len(ops)
@@ -564,8 +575,14 @@ fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
         let mut to = ops[i].at + ops[i].len
         let mut size = ops[i].len
         let mut j = i + 1
+        let mut named = false
         if journal {
             loop forever {
+                if j < n && w2_is_end(ops[j].stop.op, ops[j].stop.path, ops[i].stop.path) {
+                    named = true
+                    j += 1
+                    continue
+                }
                 if j >= n
                     || ops[j].stop.path != ops[i].stop.path
                     || !w2_is_journal(ops[j].stop.op, ops[j].stop.path) {
@@ -574,6 +591,7 @@ fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
                 from = order.min(from, ops[j].at)
                 to = order.max(to, ops[j].at + ops[j].len)
                 size += ops[j].len
+                named = false
                 j += 1
             }
         }
@@ -583,6 +601,7 @@ fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
                 op: clone(ops[i].stop.op),
                 path: clone(ops[i].stop.path),
                 journal,
+                named,
                 from,
                 to,
                 size,
@@ -596,6 +615,7 @@ fn w2_fold(ops: List[std.sim.fs.ServedOp]) -> List[W2Step] {
 
 fn w2_same(a: W2Step, b: W2Step) -> bool {
     a.journal == b.journal
+        && a.named == b.named
         && a.op == b.op
         && a.path == b.path
         && a.from == b.from
@@ -604,7 +624,12 @@ fn w2_same(a: W2Step, b: W2Step) -> bool {
 }
 
 fn w2_show(s: W2Step) -> String {
-    "\(s.op) \(s.path) [\(s.from), \(s.to)) \(s.size) bytes"
+    let end = if s.named {
+        " and END"
+    } else {
+        ""
+    }
+    "\(s.op) \(s.path) [\(s.from), \(s.to)) \(s.size) bytes\(end)"
 }
 
 // The index of the first of the removes that end the trace.
@@ -694,14 +719,17 @@ fn w2_place(
     for _ in tail .. list.len(reference) {
         list.push(mut used, false)
     }
-    // A cut at a journal write that continues the run's last journal step.
+    // A cut at a write of the journal or its END that continues the run's
+    // last journal step.
     let continues = match run.at {
         Some(
             stop,
         ) => n > 0
-            && w2_is_journal(stop.op, stop.path)
             && steps[n - 1].journal
-            && steps[n - 1].path == stop.path,
+            && (
+                (w2_is_journal(stop.op, stop.path) && steps[n - 1].path == stop.path)
+                    || w2_is_end(stop.op, stop.path, steps[n - 1].path)
+            ),
         None => false,
     }
     for i in 0u64 .. n {
@@ -717,7 +745,10 @@ fn w2_place(
                 && r.path == steps[i].path
                 && r.from == steps[i].from
                 && steps[i].to <= r.to
-                && steps[i].size < r.size
+                && (
+                    steps[i].size < r.size
+                        || (steps[i].size == r.size && r.named && !steps[i].named)
+                )
             if !short {
                 return Error(
                     "\(label): partial step \(i) \(w2_show(steps[i])), uncut \(w2_show(r))",

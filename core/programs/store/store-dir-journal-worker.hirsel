@@ -52,16 +52,8 @@ pkg fn journal_buffers() -> Result[JournalBuffers, Capacity] {
     Ok(JournalBuffers(end_bytes: take end_bytes, binding: take schema_binding))
 }
 
-// Fixed 96-byte END file rewritten in place; a torn rewrite fails its checksum
-// and only loses truncation detection.
-pkg fn journal_write_end(
-    id: store.StoreId,
-    seq: u64,
-    end: u64,
-    mut end_file: HostFile,
-    mut raw: Bytes,
-    mut schema_binding: Bytes,
-) -> Result[(), store.Error] waits {
+// The part of a segment's END file that no later write changes.
+pkg fn journal_end_header(id: store.StoreId, seq: u64, mut raw: Bytes, mut schema_binding: Bytes) {
     list.set_word_le(mut schema_binding, 0, id.hi)
     list.set_word_le(mut schema_binding, 8, id.lo)
     schema_binding[16] = 4u8
@@ -83,7 +75,24 @@ pkg fn journal_write_end(
     list.set_word_le(mut raw, 72, 0x0012u16)
     list.set_word_le(mut raw, 74, 1u16)
     list.set_word_le(mut raw, 76, 8u32)
+}
+
+// Fixed 96-byte END file rewritten in place, unsynced; a torn rewrite fails its
+// checksum and only loses truncation detection. `raw` holds the segment's END
+// header.
+pkg fn journal_write_end(
+    id: store.StoreId,
+    seq: u64,
+    end: u64,
+    mut end_file: HostFile,
+    mut raw: Bytes,
+    mut schema_binding: Bytes,
+) -> Result[(), store.Error] waits {
     list.set_word_le(mut raw, 88, end)
+    list.set_word_le(mut schema_binding, 0, id.hi)
+    list.set_word_le(mut schema_binding, 8, id.lo)
+    schema_binding[16] = 4u8
+    list.set_word_le(mut schema_binding, 17, seq)
     list.set_word_le(mut schema_binding, 25, 72u64)
     let end_check = journal_fixed_check(schema_binding, raw, 72, 8)
     list.set_word_le(mut raw, 80, end_check)
@@ -92,6 +101,38 @@ pkg fn journal_write_end(
         Error(e) => return Error(Io(e.error))
     }
     Ok(())
+}
+
+fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
+    if prof.enabled() {
+        prof.mark(
+            prof.STAGE_LOG_SYNC,
+            prof.EDGE_BEGIN,
+            prof.ENTITY_SYNC,
+            seq,
+            1u64,
+            0u64,
+            prof.REASON_NONE,
+        )
+    }
+    let synced = manifest.disk_io(host.sync(mut end_file))
+    if prof.enabled() {
+        prof.mark(
+            prof.STAGE_LOG_SYNC,
+            prof.EDGE_END,
+            prof.ENTITY_SYNC,
+            seq,
+            1u64,
+            0u64,
+            if result.is_ok(synced) {
+                prof.REASON_COMMIT
+            } else {
+                prof.REASON_ABANDONED
+            },
+        )
+        prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq, 1u64)
+    }
+    synced
 }
 
 pkg fn journal_group_room(limit: u64) -> u64 {
@@ -347,11 +388,9 @@ fn log_unit_run(
     let mut active: Bytes = list.new()
     let mut seq = initial_seq
     let mut end = 72u64
-    let mut end_named = 72u64
     let mut written = 0u64
-    // A timed singleton may be visible to followers before its END is
-    // synced. Count those groups too against the durable detection bound.
-    let mut buffered_end = false
+    // END names every acknowledged group, but its own sync lags: `groups` ran
+    // since the last deadline, `buffered_groups` passed a deadline unsynced.
     let mut buffered_groups = 0u64
     let mut groups = 0u64
     let interval_ns = int.saturating_mul(cadence_spec.end_interval_ms, 1000000u64)
@@ -359,6 +398,7 @@ fn log_unit_run(
     let JournalBuffers(end_bytes: take initial_end, binding: take initial_binding) = take scratch
     let mut end_bytes = take initial_end
     let mut schema_binding = take initial_binding
+    journal_end_header(id, seq, mut end_bytes, mut schema_binding)
     let mut oversized_bytes = 0u64
     let mut timing: Option[WaitBatch] = None
     let mut pending_command: Option[DirJournalMsg] = None
@@ -383,65 +423,14 @@ fn log_unit_run(
                     next_message = Some(take msg)
                 },
                 Error(Empty) => {
-                    // The segment already covers the ack. Publish a sparse END
-                    // for live captures without another durability barrier.
-                    // Switch once per segment, retaining the segment fence and
-                    // the creation-time END until the non-truncating reopen.
-                    let sparse = interval_ns != 0 && groups == 1
-                    if sparse && !buffered_end {
-                        let path = manifest.journal_path(seq, ".end")?
-                        manifest.disk_io(host.close(take end_handle))?
-                        end_handle = manifest.disk_io(host.open(d, path, ReadWrite))?
-                        buffered_end = true
-                    }
-                    journal_write_end(
-                        id,
-                        seq,
-                        end,
-                        mut end_handle,
-                        mut end_bytes,
-                        mut schema_binding,
-                    )?
-                    if sparse {
+                    // An isolated group at a nonzero deadline costs no second
+                    // durability barrier; it still counts toward end_groups.
+                    if interval_ns != 0 && groups == 1 {
                         buffered_groups += 1
-                    } else if buffered_end {
-                        if prof.enabled() {
-                            prof.mark(
-                                prof.STAGE_LOG_SYNC,
-                                prof.EDGE_BEGIN,
-                                prof.ENTITY_SYNC,
-                                seq,
-                                1u64,
-                                0u64,
-                                prof.REASON_NONE,
-                            )
-                        }
-                        let end_synced = manifest.disk_io(host.sync(mut end_handle))
-                        if prof.enabled() {
-                            prof.mark(
-                                prof.STAGE_LOG_SYNC,
-                                prof.EDGE_END,
-                                prof.ENTITY_SYNC,
-                                seq,
-                                1u64,
-                                0u64,
-                                if result.is_ok(end_synced) {
-                                    prof.REASON_COMMIT
-                                } else {
-                                    prof.REASON_ABANDONED
-                                },
-                            )
-                            prof.count(
-                                types.PROF_COUNTER_EXPLICIT_SYNCS,
-                                prof.ENTITY_SYNC,
-                                seq,
-                                1u64,
-                            )
-                        }
-                        end_synced?
+                    } else {
+                        sync_end(seq, mut end_handle)?
                         buffered_groups = 0
                     }
-                    end_named = end
                     groups = 0
                     end_due = None
                 },
@@ -682,6 +671,9 @@ fn log_unit_run(
                 prof.count(prof.COUNTER_SYNCS, prof.ENTITY_SYNC, last_frame, 1u64)
                 prof.count(prof.COUNTER_BYTES, prof.ENTITY_SYNC, last_frame, group_bytes)
             }
+            // The group is durable. Name it before any ack, so that recovery after
+            // a process death refuses damage in every acknowledged frame.
+            journal_write_end(id, seq, end, mut end_handle, mut end_bytes, mut schema_binding)?
             let ack = if let Some((number, prefix)) = first_ack {
                 if !send_ack(send, DirCoalesced(number, prefix)) {
                     let _ = host.close(take segment_file)
@@ -716,40 +708,8 @@ fn log_unit_run(
             None => false,
         }
         if time_end || closing || rotate_now || load_end {
-            if end != end_named {
-                journal_write_end(id, seq, end, mut end_handle, mut end_bytes, mut schema_binding)?
-                end_named = end
-            }
-            if buffered_end && (buffered_groups != 0 || groups != 0) {
-                if prof.enabled() {
-                    prof.mark(
-                        prof.STAGE_LOG_SYNC,
-                        prof.EDGE_BEGIN,
-                        prof.ENTITY_SYNC,
-                        seq,
-                        1u64,
-                        0u64,
-                        prof.REASON_NONE,
-                    )
-                }
-                let end_synced = manifest.disk_io(host.sync(mut end_handle))
-                if prof.enabled() {
-                    prof.mark(
-                        prof.STAGE_LOG_SYNC,
-                        prof.EDGE_END,
-                        prof.ENTITY_SYNC,
-                        seq,
-                        1u64,
-                        0u64,
-                        if result.is_ok(end_synced) {
-                            prof.REASON_COMMIT
-                        } else {
-                            prof.REASON_ABANDONED
-                        },
-                    )
-                    prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq, 1u64)
-                }
-                end_synced?
+            if buffered_groups != 0 || groups != 0 {
+                sync_end(seq, mut end_handle)?
             }
             buffered_groups = 0
             groups = 0
@@ -762,11 +722,10 @@ fn log_unit_run(
             ) = disk_new_segment(d, clock, id, new_seq, previous_end, poll_ns)?
             manifest.disk_io(host.close(take segment_file))?
             manifest.disk_io(host.close(replace(mut end_handle, take new_end)))?
-            buffered_end = false
             segment_file = take new_file
             seq = new_seq
+            journal_end_header(id, seq, mut end_bytes, mut schema_binding)
             end = 72
-            end_named = 72
             // try_send-drop-ok: cap 2 is one Written per Barrier or Rotate the head reads before its next command, plus the terminal WriteFailed
             let _ = conn.try_send(notices, Written)
         }
@@ -819,11 +778,12 @@ pkg fn disk_new_segment(
         Ok(()) => (),
         Error(e) => return Error(Io(e.error)),
     }
-    let mut end_file = manifest.disk_io(host.open(d, end_path, Durable))?
+    let mut end_file = manifest.disk_io(host.open(d, end_path, Write))?
     match host.write_at(mut end_file, 0, end_bytes) {
         Ok(()) => (),
         Error(e) => return Error(Io(e.error)),
     }
+    sync_end(seq, mut end_file)?
     if prof.enabled() {
         prof.mark(
             prof.STAGE_LOG_SYNC,

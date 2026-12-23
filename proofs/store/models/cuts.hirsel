@@ -61,23 +61,25 @@ pub fn scenario(family: Family, mutant: Mutant, compact_checkpoint: bool) -> Sce
                     Append(Seg(1), clone(list.slice(fr, half, list.len(fr)))),
                 ),
             )
-            list.push(mut steps, step("after sync before ack", Sync(Seg(1))))
+            list.push(mut steps, step("after sync before end write", Sync(Seg(1))))
+            list.push(mut steps, step("after end write before ack", EndWrite))
             list.push(mut steps, step("after ack", AckAt(sealed)))
-            // The run-ahead commit seals at the ack, then END.
+            // The run-ahead commit seals at the ack.
             extend(mut steps, group_steps(mutant, true))
         },
         FGroup => {
             commit(mut s, "a", 2)
             commit(mut s, "b", 3)
-            // Busy: no END between the two groups.
+            // Busy: no END sync between the two groups.
             let first = group_steps(mutant, false)
             list.push(mut steps, step("first handoff", Nop))
             list.push(mut steps, clone(first[0]))
             let mut ahead = step("run ahead during write", Commit(string.from("c"), 4))
             list.push(mut ahead.ops, Commit(string.from("d"), 5))
             list.push(mut steps, take ahead)
-            list.push(mut steps, clone(first[1]))
-            list.push(mut steps, clone(first[2]))
+            for i in 1u64 .. list.len(first) {
+                list.push(mut steps, clone(first[i]))
+            }
             list.push(mut steps, step("seal at write completion", Nop))
             extend(mut steps, group_steps(mutant, true))
         },
@@ -138,9 +140,11 @@ pub fn scenario(family: Family, mutant: Mutant, compact_checkpoint: bool) -> Sce
             // X is version 2: the torn version 2 is dropped.
             commit(mut s, "X", 5)
             let fr = clone(s.buf)
+            let end = list.len(header(2u32, 2, valid)) + list.len(fr)
             list.clear(mut s.buf)
             list.push(mut steps, step("commit X write", Append(Seg(2), fr)))
             list.push(mut steps, step("commit X sync", Sync(Seg(2))))
+            list.push(mut steps, step("commit X end write", Write(SegEnd(2), end_file(2, end))))
             list.push(mut steps, step("commit X ack", AckLatest))
         },
         FRetire => {
@@ -179,10 +183,26 @@ pub fn family_name(f: Family) -> String {
     }
 }
 
+// What a power cut leaves of an END write no sync covered: nothing, all of it, or a torn file.
+type EndKept: key = EndLost | EndWhole | EndTorn
+
+fn keep_end(mut s: Store, kept: EndKept) {
+    let end = SegEnd(s.seg)
+    let Some(raw) = read(s.fs, end) else {
+        return
+    }
+    match kept {
+        EndLost => return,
+        EndWhole => (),
+        EndTorn => write(mut s.fs, end, clone(list.slice(raw, 0, list.len(raw) - 3))),
+    }
+    sync(mut s.fs, end)
+}
+
 // Cut i: run the family's steps through i, cut power, reopen. The reopened state must be one the
 // spec allows there: an acknowledged state or a later commit boundary. Before the manifest is
 // durable there is no store.
-fn check_cut(family: Family, mutant: Mutant, i: u64) -> Option[String] {
+fn check_cut(family: Family, mutant: Mutant, i: u64, kept: EndKept) -> Option[String] {
     let mut sc = scenario(family, mutant, false)
     let mut published = false
     for j in 0u64 .. i + 1 {
@@ -191,6 +211,7 @@ fn check_cut(family: Family, mutant: Mutant, i: u64) -> Option[String] {
         }
         published = published || sc.steps[j].name == "manifest dir sync"
     }
+    keep_end(mut sc.store, kept)
     crash(mut sc.store.fs, list.new())
     let got = recover(sc.store.fs, Some(1u32), mutant)
     if family == FGenesis && got == NotFound && !published {
@@ -217,12 +238,63 @@ pub fn cut_failures(mutant: Mutant) -> List[String] {
     for family in families() {
         let count = list.len(scenario(family, mutant, false).steps)
         for i in 0u64 .. count {
-            match check_cut(family, mutant, i) {
-                Some(why) => list.push(mut out, take why),
-                None => (),
+            for kept in [EndLost, EndWhole, EndTorn] {
+                match check_cut(family, mutant, i, kept) {
+                    Some(why) => list.push(mut out, take why),
+                    None => (),
+                }
             }
         }
     }
+    out
+}
+
+// Two groups with no END sync between them. The process dies after any step, power stays on, and
+// every written byte stays readable. The healthy Store reopens to an allowed state; one flipped byte
+// in any acknowledged frame is refused.
+pub fn death_failures(mutant: Mutant) -> List[String] {
+    let mut out: List[String] = list.new()
+    let hdr = list.len(header(2u32, 1, 0))
+    let mut s = based(mutant, false)
+    let mut acked = 0u64
+    commit(mut s, "y", 2)
+    commit(mut s, "z", 3)
+    let mut steps = group_steps(mutant, false)
+    list.push(mut steps, step("next commit", Commit(string.from("w"), 4)))
+    extend(mut steps, group_steps(mutant, false))
+    for st in steps {
+        for op in st.ops {
+            exec(mut s, op)
+        }
+        let Some(raw) = read(s.fs, Seg(1)) else {
+            fail(string.from("no j-1"))
+        }
+        if st.name == "group ack" {
+            acked = list.len(raw)
+        }
+        let healthy = recover(s.fs, Some(1u32), mutant)
+        let mut allowed = false
+        for k in s.durable_index .. list.len(s.history) {
+            allowed = allowed || healthy == Opened(clone(s.history[k]))
+        }
+        if !allowed {
+            list.push(
+                mut out,
+                string.from("death after '\(st.name)' recovered \(describe(healthy))"),
+            )
+        }
+        for at in hdr .. acked {
+            let mut damaged = clone(s.fs)
+            flip(mut damaged, Seg(1), at)
+            judge(
+                "death after '\(st.name)' with byte \(at) flipped",
+                recover(damaged, Some(1u32), mutant),
+                IsCorrupt,
+                mut out,
+            )
+        }
+    }
+    assert(acked != 0)
     out
 }
 
@@ -505,7 +577,7 @@ pub fn damage_failures(mutant: Mutant) -> List[String] {
     flip(mut s.fs, SegEnd(1), list.len(e) - 2)
     crash(mut s.fs, list.new())
     judge("D5 flip in the END file", recover(s.fs, Some(1u32), mutant), AtVersion(1), mut out)
-    // D6: a flip in a synced frame END does not cover yet (busy window; the stated residual).
+    // D6: a flip in a synced frame whose END write a power cut lost (the stated residual).
     s = based(mutant, false)
     let Some(j) = read(s.fs, Seg(1)) else {
         fail(string.from("no j-1"))
@@ -513,7 +585,7 @@ pub fn damage_failures(mutant: Mutant) -> List[String] {
     flip(mut s.fs, Seg(1), list.len(j) - 1)
     crash(mut s.fs, list.new())
     judge(
-        "D6 flip not yet covered by END",
+        "D6 flip under an END the power cut lost",
         recover(s.fs, Some(1u32), mutant),
         AtVersion(0),
         mut out,

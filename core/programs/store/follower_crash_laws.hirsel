@@ -63,13 +63,13 @@ fn disk_crash_follower_polls(
 
 // BL5 part 2 and BL6: a poisoned owner. With one commit per group
 // and each Direct write parked across a scheduler turn, the writer keeps the
-// journal queue non-empty, so no END is written before the 64th group
-// (§3.2: END at the 64th group or at the next empty queue). The bridge fails
-// that 64th group write with ENOSPC: 63 groups are acked past END(72), and
-// the Db stays open, poisoned, holding LOCK. The journal task closed its
-// segment handle as it ended, so the terminal fence is free and a follower
-// reads to the torn tail: catch_up and at_least reach the 63rd ack. If the
-// failed task kept its handle, the capture would be END-bounded at 72.
+// journal queue non-empty. The bridge fails the 64th group write with ENOSPC:
+// 63 groups are acked, each with END written before its ack (§3.3), and the
+// Db stays open, poisoned, holding LOCK. END is then damaged, which bounds an
+// END-bounded capture at 72. The journal task closed its segment handle as it
+// ended, so the terminal fence is free and a follower reads to the torn tail:
+// catch_up and at_least reach the 63rd ack. If the failed task kept its
+// handle, the capture would stop at 72.
 // Oracle: the acked tickets; the read phase's reopen keeps the 63rd.
 fn disk_crash_follower_poison(
     d: Dir,
@@ -143,9 +143,12 @@ fn disk_crash_follower_poison(
     }
     let creation_end = journal_end_bytes(writer.store, file_seq(writer), 72)
     let ending = (types.capacity(manifest.disk_path("j-", file_seq(writer), ".end")))?
-    if manifest.disk_read_file(d, ending, list.len(creation_end))? != creation_end {
-        fail("BL5: an END covered the acked groups; the poison case is vacuous")
+    let mut hurt = manifest.disk_read_file(d, ending, list.len(creation_end))?
+    if hurt == creation_end {
+        fail("BL5: groups were acked without an END that names them")
     }
+    hurt[88] ^= 1
+    manifest.disk_write_synced(d, ending, hurt)?
     let forever = 18446744073709551615u64
     if catch_up(mut replica, forever)?.version != top {
         fail("BL5: a capture beside the poisoned owner was END-bounded")
@@ -166,11 +169,12 @@ fn disk_crash_follower_poison(
 // BL9 (iii): the restart trace. The write phase forks
 // "side" from main's head; the fork waits for its own ticket, so the journal
 // writes END at the fork's end before the next frame. After ARM it alternates
-// 64 pipelined commits between main and side, BL5's setup: 63 are acked past
-// that END before the 64th group fails and the writer exits. The tips of
-// both branches come from the acked tickets and go to a synced file for the
-// read phase. The fork's END is a sparse publication, and its buffered group
-// counts toward end_groups (§3.3), so 65 keeps the 63 acks below the bound.
+// 64 pipelined commits between main and side, BL5's setup: 63 are acked
+// before the 64th group fails and the writer exits. The fork's END is then
+// put back, as a power cut that lost the unsynced END writes leaves it: the
+// fork's group and the 63 stay below end_groups = 65, so no sync covered
+// them. The tips of both branches come from the acked tickets and go to a
+// synced file for the read phase.
 fn disk_crash_restart_write(
     d: Dir,
     c: Clock,
@@ -246,9 +250,6 @@ fn disk_crash_restart_write(
     }
     let fork_ending = journal_end_bytes(writer.store, file_seq(writer), fork_end)
     let ending = (types.capacity(manifest.disk_path("j-", file_seq(writer), ".end")))?
-    if manifest.disk_read_file(d, ending, list.len(fork_ending))? != fork_ending {
-        fail("BL9: the END is not the fork's; the acks are not past d")
-    }
     let mut tips: Bytes = list.new()
     types.capacity(format.le(mut tips, main_top, 8))?
     types.capacity(format.le(mut tips, side_top, 8))?
@@ -259,6 +260,7 @@ fn disk_crash_restart_write(
         Error(Poisoned(Other(28))) => (),
         _ => fail("BL9: the poisoned writer closed cleanly"),
     }
+    manifest.disk_write_synced(d, ending, fork_ending)?
     Ok(main_top)
 }
 
