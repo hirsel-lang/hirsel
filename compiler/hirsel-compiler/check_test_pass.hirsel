@@ -8,6 +8,9 @@
 // either, so tests of one run share them.
 type PassFn {
     digest: Digest,
+    // Where its failures are, and whether it can read such a place as a value.
+    site: String,
+    sited: bool,
     refs: List[u32]
 }
 
@@ -22,11 +25,98 @@ type PassHashState {
     seen_sum: Map[u32, bool],
     seen_const: Map[u32, bool],
     seen_ty: Map[u32, u32],
+    // The launch runs a scheduler or scope, so a test may only compute.
+    live: bool,
+    members: Map[String, String],
+    decoder: Option[u64],
+    site: String,
+    sited: bool,
     ok: bool
 }
 
 fn pass_fail(mut s: PassHashState) {
     s.ok = false
+}
+
+// The core modules whose operations depend only on the values they are handed.
+const PASS_MODULES: String =
+    " arc rc box cell bytebuf char check columns core crc32 crc32c crc64nvme ct deque dest float indexed inline int list map option order result seq sha1 sha256 sha512 simd span string text "
+
+fn pass_member(m: source.syntax.Module, e: u32, s: PassHashState) -> bool {
+    if card_clone(m, e) {
+        return true
+    }
+    let Some(key) = card_member(m, e) else {
+        return false
+    }
+    // Only a run that ends unrecorded can cancel a test that starts no task and bounds no steps.
+    if key == "task.check_cancel" {
+        return true
+    }
+    let Some(dot) = string.find(key, 0, ".") else {
+        return false
+    }
+    listed(PASS_MODULES, ir.slice_text(key, 0, dot))
+        && map.get(s.members, key) == Some(":0")
+        && library_requirements(m, e, false) == (false, false, false)
+}
+
+// Refuse an operation a scheduled launch could answer differently another time: anything but
+// computing on the values at hand. A kind nothing lists is refused.
+fn pass_operation(m: source.syntax.Module, c: Checked, e: u32, mut s: PassHashState) {
+    let at: u64 = int.widen(e)
+    let k = c.kind[at]
+    if k == ISOLATE || k == STEP_BOUND {
+        s.sited = true
+    }
+    if !s.live || k == 0 || k == CLOSURE || k == FUNCTION_VALUE {
+        return
+    }
+    let member = k == LIBRARY_CALL
+        || k == HANDLE_CALL
+        || k == HANDLE_TAKE
+        || k == HOST_CALL
+        || k == ENV_CALL
+        || k == INTRINSIC_VALUE
+        || k == CT_CALL
+    // A program can only compare a `Unique`, so no launch answers differently for its value.
+    if k == UNIQUE_NEW {
+        return
+    }
+    if k == ISOLATE
+        || !(only_computes(k) || member && pass_member(m, e, s))
+        || scheduler_handle_call(m, k, c.target[at], e)
+        || clock_deadline(m, c.tys, k, c.target[at], c.types[at])
+        || random_constructor(k, c.target[at], c.types[at])
+        || k == RECORD && option.is_some(map.get(c.resource_grants, c.target[at])) {
+        pass_fail(mut s)
+    }
+}
+
+// The types a scheduled launch hands out or a task shares.
+fn pass_live_type(c: Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return t > types.FLOAT_ERROR && t != types.UNIQUE
+            || types.is_stream(t)
+            || t == types.STOP_TRIGGER
+            || t == types.ARGS
+    }
+    match c.tys[int.widen(t)] {
+        types.SenderOf(_)
+            | types.ReceiverOf(_)
+            | types.SharedOf(_)
+            | types.ClientOf(_)
+            | types.InboxOf(_)
+            | types.TaskOf(_)
+            | types.TaskSetOf(_)
+            | types.LatestOf(_)
+            | types.PublisherOf(_)
+            | types.ReaderOf(_)
+            | types.ServedOf(_)
+            | types.CallOf(_)
+            | types.Stream(..) => true,
+        _ => false,
+    }
 }
 
 fn pass_fn_order(mut seen: Map[u32, u32], mut order: List[u32], id: u32) -> u32 {
@@ -160,6 +250,13 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
         return
     }
     let i: u64 = int.widen(t)
+    if t == types.CAUSES {
+        s.sited = true
+    }
+    if s.live && i < list.len(c.tys) && pass_live_type(c, t) {
+        pass_fail(mut s)
+        return
+    }
     if i < types.FIRST_COMPOSITE {
         put_u8(mut s.buf, 0x00)
         put_u32(mut s.buf, t)
@@ -440,8 +537,9 @@ fn hash_pass_initializer(
         let j: u64 = int.widen(e)
         let k = c.kind[j]
         put_u8(mut s.buf, k)
+        pass_operation(m, c, e, mut s)
         if k == FUNCTION || k == FUNCTION_VALUE {
-            hash_pass_fn_ref(c, c.target[j], mut s)
+            hash_pass_callee(m, c, c.target[j], mut s)
         } else if k == CONSTANT {
             hash_pass_constant(m, c, c.target[j], mut s)
         } else if k == RECORD {
@@ -501,6 +599,17 @@ fn hash_pass_fn_ref(c: Checked, id: u32, mut s: PassHashState) {
     put_u32(mut s.buf, order)
 }
 
+// No source expression names the glue a decode calls.
+fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
+    hash_pass_fn_ref(c, id, mut s)
+    if data_operation(m, int.widen(id), "decode") {
+        match s.decoder {
+            Some(glue) => hash_pass_fn_ref(c, ir.narrow(glue), mut s),
+            None => pass_fail(mut s),
+        }
+    }
+}
+
 fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
     let i: u64 = int.widen(id)
     if i >= list.len(m.functions) || i >= list.len(c.signatures) || i >= list.len(c.local_base) {
@@ -541,8 +650,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         return
     }
     let own_site = source_site(m, mut s.lines, first.span.start)
-    let site = inline_sites(m, c, i, mut s.lines, take own_site)
-    put_str(mut s.buf, site)
+    s.site = inline_sites(m, c, i, mut s.lines, take own_site)
 
     let base: u64 = int.widen(c.local_base[i])
     let end = function_local_end(c, i)
@@ -569,6 +677,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             pass_fail(mut s)
             return
         }
+        pass_operation(m, c, e, mut s)
         let raw_t = c.target[j]
         hash_pass_type(m, c, c.types[j], mut s)
         put_u8(mut s.buf, k)
@@ -607,7 +716,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         }
         inline_callees(m, c, e, mut embedded)
         if k == FUNCTION || k == FUNCTION_VALUE {
-            hash_pass_fn_ref(c, raw_t, mut s)
+            hash_pass_callee(m, c, raw_t, mut s)
         } else if k == CONSTANT {
             hash_pass_constant(m, c, raw_t, mut s)
         } else if k == RECORD {
@@ -766,12 +875,19 @@ fn pass_function(
     s.seen_sum = map.new()
     s.seen_const = map.new()
     s.seen_ty = map.new()
+    s.site = ir.empty_text()
+    s.sited = false
     s.ok = true
     hash_pass_function(m, c, id, mut s)
     if !s.ok {
         return None
     }
-    Some(PassFn(digest: digest_bytes(s.buf), refs: replace(mut s.refs, ir.empty_list())))
+    Some(PassFn(
+        digest: digest_bytes(s.buf),
+        site: replace(mut s.site, ir.empty_text()),
+        sited: s.sited,
+        refs: replace(mut s.refs, ir.empty_list()),
+    ))
 }
 
 fn single_test_pass_digest(
@@ -790,13 +906,14 @@ fn single_test_pass_digest(
         return None
     }
     let mut buf: Bytes = ir.empty_list()
-    put_str(mut buf, "hirsel.test.semantic.v2")
+    put_str(mut buf, "hirsel.test.semantic.v3")
     put_str(mut buf, name)
     put_u64(mut buf, option.unwrap_or(c.root_limit, 67108864u64))
     put_bool(mut buf, c.observe_laws)
     put_bool(mut buf, c.prof_markers)
     put_bool(mut buf, c.describe)
     put_bool(mut buf, c.program_box)
+    put_bool(mut buf, s.live)
     put_u64(mut buf, c.task_offset)
     put_u64(mut buf, option.unwrap_or(c.worker_count, 0u64))
     put_u64(mut buf, option.unwrap_or(c.n_place, 0u64))
@@ -805,6 +922,13 @@ fn single_test_pass_digest(
     let mut reached: List[u32] = ir.empty_list()
     let mut seen: Map[u32, u32] = map.new()
     let _ = pass_fn_order(mut seen, mut reached, root_row)
+    // A run that passes prints no failure, so only a test that reads a failure's place as a
+    // value, or a launch that reports places, depends on where its functions are.
+    let mut sited = c.observe_laws
+        || c.prof_markers
+        || c.memory_profile
+        || c.describe
+        || map.len(c.coverage) != 0
     let mut head = 0u64
     while head < list.len(reached) {
         let id = reached[head]
@@ -816,9 +940,19 @@ fn single_test_pass_digest(
             return None
         }
         put_digest(mut buf, row.digest)
+        sited = sited || row.sited
         put_u64(mut buf, list.len(row.refs))
         for f in row.refs {
             put_u32(mut buf, pass_fn_order(mut seen, mut reached, f))
+        }
+    }
+    put_bool(mut buf, sited)
+    if sited {
+        for id in reached {
+            let Some(Some(row)) = map.get(known, id) else {
+                return None
+            }
+            put_str(mut buf, row.site)
         }
     }
     let raw = std.sha256.hash(buf)
@@ -849,6 +983,10 @@ pub fn test_pass_digests(
         || c.fault_runtime {
         return take out
     }
+    let live = task_root(c) || scoped_root(c)
+    if live && !judged_by_reach(c) {
+        return take out
+    }
     let mut s = PassHashState(
         buf: ir.empty_list(),
         owners: owner_prefixes(m),
@@ -859,6 +997,15 @@ pub fn test_pass_digests(
         seen_sum: map.new(),
         seen_const: map.new(),
         seen_ty: map.new(),
+        live: live,
+        members: if live {
+            card_table()
+        } else {
+            map.new()
+        },
+        decoder: data_decoder(m),
+        site: ir.empty_text(),
+        sited: false,
         ok: true,
     )
     let mut known: Map[u32, Option[PassFn]] = map.new()

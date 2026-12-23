@@ -239,7 +239,7 @@ hirsel-perf bracket DIR --host HOST
 
 `selected` and `control` are exact test names. An edit says whether each is `executed` or `cached`
 after it, and leaves one out when either is right. `unchanged` says it for a source already
-tested. Leave these out for a package whose tests the compiler never reuses, such as the Git one:
+tested. Leave these out for a package whose tests the compiler never reuses:
 their source is then reported and not judged. `prints` is the program's whole output.
 `workflow.txt` and `workflow.report.json` give one row per command. `unknown` is a count the compiler
 did not report, which is not 0. Elapsed time is one run and decides nothing. The command fails when
