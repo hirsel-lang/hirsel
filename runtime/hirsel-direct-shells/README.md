@@ -441,7 +441,7 @@ A program without a scoped launch follows the same rules. Its entry calls the
 A run returns every mapping it made, so one process can run many roots without
 leaks. A standalone program instead calls exit straight after its only run. The
 compiler sets bit 58 of its `OsConfig` grant mask to say so. The root then leaves
-its slabs, cached pages and context to process exit. It still wipes its random
+its stack, slabs, cached pages and context to process exit. It still wipes its random
 generator state. Everything else happens as usual: secret blocks are wiped when
 freed, children and threads are joined, and output and reports are written. A host
 that keeps running after the call must leave bit 58 clear.
