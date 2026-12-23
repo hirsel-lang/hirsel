@@ -109,18 +109,35 @@ all schedules at a lower deviation count before visiting the next count.
 A different legal selection costs one, regardless of its position. A
 forced decision costs zero even if a replay must encode it.
 
-The JSON row's `sim.exploration` reports the seed, skew, bounds,
-schedules executed, last deviation count and number of pending branches.
-Each pending branch can contain many schedules. The trace and provider
-digests describe the last run. Exploration bypasses pass caching.
+The JSON row's `sim.exploration` reports the seed, skew, bounds and these
+counts. The text report shows the same ones.
+
+| Field | Counts |
+| --- | --- |
+| `selected` | Paths chosen, including the default first one. One more than `schedules` when the last choice never launched |
+| `schedules` | Search runs started. Witness replays are not included |
+| `completed` | Search runs whose whole path was read back and matched the chosen prefix |
+| `replays` | Witness replays run |
+| `replays_verified` | Witness replays that repeated the failure exactly |
+| `deviations` | Deviations in the last search run started |
+| `pending` | Branches no run has taken. Each can contain many schedules, so this is not a schedule count |
+
+The trace and provider digests describe the last run. Exploration bypasses
+pass caching.
 
 | Outcome | Meaning |
 | --- | --- |
 | `closed` | Every path in the finite choice tree for this scenario finished successfully |
 | `bound_completed` | All paths within the requested deviation bound passed. Further alternatives remain |
-| `incomplete` | A resource or trial limit stopped the search. No pass or witness is issued |
+| `incomplete` | The search stopped early. No pass or witness is issued |
 | `reproducible_failure` | The first failing deviation level has a verified `hsim1` witness. Run the printed `sim_replay` command |
 | `replay_drift` | Choice identities, script consumption, observations, digests or failure cause disagreed. No witness is issued |
+
+An `incomplete` search leaves its test incomplete when a limit, a cancellation
+or an outside wait stopped it. If the last run failed, the test counts as
+failed with that run's own cause, and `sim.withheld_reason` says why it has no
+witness. Partial observations, such as clipped output or a missing record, are
+a failure too.
 
 ### Fail-closed `--sim` boundaries
 

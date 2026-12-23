@@ -6,6 +6,8 @@ pub type Turn[T]: key {
 
 pub type Stop: key = Closed | Bound | Cutoff
 
+pub type Advance[T, R, E] = Ran(List[Turn[T]], R) | Unlaunched(E) | Stopped(Stop)
+
 type Branch[T] {
     path: List[Turn[T]],
     cost: u64,
@@ -13,29 +15,53 @@ type Branch[T] {
     index: u64,
 }
 
+// The work a search did. `selected` counts every path chosen, including the first, and
+// `started` those that ran. `completed` counts runs whose path was read back whole. Runs that
+// check a witness are only in `replays` and `verified`. `pending` counts branches no run took,
+// each of which can hold many schedules, and `deviations` is the cost of the last path run.
+pub type Counts: key {
+    selected: u64,
+    started: u64,
+    completed: u64,
+    replays: u64,
+    verified: u64,
+    pending: u64,
+    deviations: u64,
+}
+
 pub opaque type Search[T] {
     queue: Deque[Branch[T]],
     delays: u64,
     trials: u64,
-    pending: u64,
-    count: u64,
-    cost: u64,
+    counts: Counts,
 }
 
 pub fn new[T](delays: u64, trials: u64) -> Search[T] {
-    Search(queue: deque.new(), delays, trials, pending: 1, count: 0, cost: 0)
+    Search(
+        queue: deque.new(),
+        delays,
+        trials,
+        counts: Counts(
+            selected: 0,
+            started: 0,
+            completed: 0,
+            replays: 0,
+            verified: 0,
+            pending: 1,
+            deviations: 0,
+        ),
+    )
 }
 
-pub fn pending[T](s: Search[T]) -> u64 {
-    s.pending
+pub fn counts[T](s: Search[T]) -> Counts {
+    clone(s.counts)
 }
 
-pub fn cost[T](s: Search[T]) -> u64 {
-    s.cost
-}
-
-pub fn count[T](s: Search[T]) -> u64 {
-    s.count
+pub fn replayed[T](mut s: Search[T], verified: bool) {
+    s.counts.replays += 1
+    if verified {
+        s.counts.verified += 1
+    }
 }
 
 // A path belongs to the branch at its last deviation. Only its default
@@ -53,24 +79,54 @@ pub fn record[T: key](mut s: Search[T], prefix: List[Turn[T]], take path: List[T
         }
         more += list.len(turn.legal) - 1
     }
-    s.pending += more
-    if more != 0 && s.cost < s.delays {
+    s.counts.completed += 1
+    s.counts.pending += more
+    if more != 0 && s.counts.deviations < s.delays {
         deque.push_back(
             mut s.queue,
-            Branch(path: take path, cost: s.cost + 1, step: start, index: 0),
+            Branch(path: take path, cost: s.counts.deviations + 1, step: start, index: 0),
         )
     }
     true
 }
 
+fn launched[T](mut s: Search[T], cost: u64) {
+    s.counts.deviations = cost
+    s.counts.started += 1
+    s.counts.pending -= 1
+}
+
 pub fn next[T: key](mut s: Search[T]) -> Result[List[Turn[T]], Stop] {
-    if s.pending == 0 {
+    let (take prefix, cost) = select(mut s)?
+    launched(mut s, cost)
+    Ok(take prefix)
+}
+
+// Run the next path. One that `launch` could not start stays pending and ends the search.
+pub fn advance[T: key, R, E](
+    mut s: Search[T],
+    launch: scoped fn(List[Turn[T]]) -> Result[R, E] waits,
+) -> Advance[T, R, E] waits {
+    let (take prefix, cost) = match select(mut s) {
+        Ok(take chosen) => take chosen,
+        Error(stop) => return Stopped(stop),
+    }
+    match launch(prefix) {
+        Ok(take ran) => {
+            launched(mut s, cost)
+            Ran(take prefix, take ran)
+        },
+        Error(take why) => Unlaunched(take why),
+    }
+}
+
+fn select[T: key](mut s: Search[T]) -> Result[(List[Turn[T]], u64), Stop] {
+    if s.counts.pending == 0 {
         return Error(Closed)
     }
-    if s.count == 0 && s.trials > 0 {
-        s.count = 1
-        s.pending = 0
-        return Ok([])
+    if s.counts.started == 0 && s.trials > 0 {
+        s.counts.selected += 1
+        return Ok(([], 0))
     }
     while let Some(take branch) = deque.pop_front(mut s.queue) {
         let mut b = take branch
@@ -85,19 +141,18 @@ pub fn next[T: key](mut s: Search[T]) -> Result[List[Turn[T]], Stop] {
             if chosen == b.path[b.step].preferred {
                 continue
             }
-            if s.count >= s.trials {
+            if s.counts.started >= s.trials {
                 return Error(Cutoff)
             }
             let mut prefix = clone(list.slice(b.path, 0, b.step + 1))
             prefix[b.step].selected = chosen
-            s.cost = b.cost
-            s.count += 1
-            s.pending -= 1
+            let cost = b.cost
+            s.counts.selected += 1
             deque.push_front(mut s.queue, take b)
-            return Ok(take prefix)
+            return Ok((take prefix, cost))
         }
     }
-    if s.count == 0 {
+    if s.counts.started == 0 {
         Error(Cutoff)
     } else {
         Error(Bound)

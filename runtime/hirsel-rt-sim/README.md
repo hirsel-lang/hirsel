@@ -50,6 +50,10 @@ observations, legal choices, provider evidence, trace and complete script.
 `Drift` withholds the token. Raw sparse replay follows explicit overrides,
 so it alone cannot establish that a path obeys the profile.
 
+`Campaign.counts` separates paths selected, worlds started, observations
+completed, witness replays and their successes, and pending branches.
+`search` keeps these for both this explorer and `hirsel test --explore`.
+
 ## Blocked tasks and virtual time
 
 A simulated child schedules only tasks that can use a turn. The
