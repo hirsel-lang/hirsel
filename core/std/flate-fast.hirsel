@@ -411,8 +411,8 @@ fn fixed_entries() -> Inline[u64, 1536] noalloc {
 
 const FIXED_ENTRIES: Inline[u64, 1536] = fixed_entries()
 
-// The most one step writes: a match and a vector's slack.
-const MARGIN: u64 = 290
+// The most one step writes: a literal, a match and a vector's slack.
+const MARGIN: u64 = 291
 
 type Reading {
     bits: u64,
@@ -435,8 +435,8 @@ fn subentry(entries: View[Inline[u64, 1536]], e: u64, w: u64) -> u64 noalloc {
 }
 
 // Decode symbols while whole words hold their bits and the output has room, and stop before any
-// that is neither a literal nor a match. A match that is close, reaches before `origin` or
-// reaches too far is read but not copied: `st` has its length and distance, and the result is
+// that is neither a literal nor a match. A match that is close, has over 39 bits, reaches before
+// `origin` or reaches too far is read but not copied: `st` has its length and distance, and the result is
 // where its bits start.
 fn decode_symbols(
     input: Bytes,
@@ -457,58 +457,61 @@ fn decode_symbols(
     }
     let first: u64 = list.word_le(input, p >> 3)
     let mut e = entries[(first >> (p & 7)) & LIT_MASK]
-    // Each turn takes a run of literals or a match. A word holds 57 bits: a match's 48 or five
-    // literals' 45, and the next index, so no turn waits for its own word to look up its entry.
+    // Each turn takes a literal and a match, either alone, or a run of literals. A word holds
+    // 57 bits: a literal's 9, a match's 39 and the next index, or five literals' 45 and the
+    // index, so no turn waits for its own word to look up its entry. The caller copies a
+    // longer match.
+    let last = list.len(out) - MARGIN
+    let last8 = size - 8
     while true {
-        let room = list.len(out)
-        if pos > room || room - pos < MARGIN {
+        if pos > last {
             break
         }
         let at = p >> 3
-        if at > size || size - at < 8 {
+        if at > last8 {
             break
         }
         let word: u64 = list.word_le(input, at)
         let mut w = word >> (p & 7)
         if e < AN_OTHER {
-            // Literals gather in a word, stored with one check.
-            let mut run = e >> 8
-            let mut used = e
-            let mut n: u64 = 1
+            list.set_word_le(mut out, pos, e >> 8)
+            pos = int.wrapping_add(pos, 1)
+            p = int.wrapping_add(p, e & 255)
             w = spent(w, e)
             e = entries[w & LIT_MASK]
             if e < AN_OTHER {
-                n = 2
-                run = run | (e & 0xff00)
-                used = int.wrapping_add(used, e)
+                // Further literals gather in a word, stored with one check.
+                let mut run = e >> 8
+                let mut used = e
+                let mut n: u64 = 1
                 w = spent(w, e)
                 e = entries[w & LIT_MASK]
                 if e < AN_OTHER {
-                    n = 3
-                    run = run | ((e & 0xff00) << 8)
+                    n = 2
+                    run = run | (e & 0xff00)
                     used = int.wrapping_add(used, e)
                     w = spent(w, e)
                     e = entries[w & LIT_MASK]
                     if e < AN_OTHER {
-                        n = 4
-                        run = run | ((e & 0xff00) << 16)
+                        n = 3
+                        run = run | ((e & 0xff00) << 8)
                         used = int.wrapping_add(used, e)
                         w = spent(w, e)
                         e = entries[w & LIT_MASK]
                         if e < AN_OTHER {
-                            n = 5
-                            run = run | ((e & 0xff00) << 24)
+                            n = 4
+                            run = run | ((e & 0xff00) << 16)
                             used = int.wrapping_add(used, e)
                             w = spent(w, e)
                             e = entries[w & LIT_MASK]
                         }
                     }
                 }
+                list.set_word_le(mut out, pos, run)
+                pos = int.wrapping_add(pos, n)
+                p = int.wrapping_add(p, used & 255)
+                continue
             }
-            list.set_word_le(mut out, pos, run)
-            pos = int.wrapping_add(pos, n)
-            p = int.wrapping_add(p, used & 255)
-            continue
         }
         let mut base = e >> 48
         if base == 0 {
@@ -544,38 +547,29 @@ fn decode_symbols(
         }
         let distance = extended(base, d, w)
         let src = int.wrapping_sub(pos, distance)
-        // Past the start of `out`, `src` wraps to above `room`.
-        if int.wrapping_sub(distance, 16) <= reach {
-            if src >= origin && src <= room {
-                p = int.wrapping_add(p, int.wrapping_add(e, d) & 255)
-                if distance >= 32 {
-                    let a: Simd[u8, 32] = list.lanes(out, src)
-                    list.set_lanes(mut out, pos, a)
-                    if length <= 32 {
-                        e = entries[spent(w, d) & LIT_MASK]
-                        pos = int.wrapping_add(pos, length)
-                        continue
-                    }
-                    let mut i: u64 = 32
-                    while i < length {
-                        let c: Simd[u8, 32] = list.lanes(out, int.wrapping_add(src, i))
-                        list.set_lanes(mut out, int.wrapping_add(pos, i), c)
-                        i = int.wrapping_add(i, 32)
-                    }
-                } else {
-                    let a: Simd[u8, 16] = list.lanes(out, src)
-                    list.set_lanes(mut out, pos, a)
-                    if length <= 16 {
-                        e = entries[spent(w, d) & LIT_MASK]
-                        pos = int.wrapping_add(pos, length)
-                        continue
-                    }
-                    let mut i: u64 = 16
-                    while i < length {
-                        let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
-                        list.set_lanes(mut out, int.wrapping_add(pos, i), c)
-                        i = int.wrapping_add(i, 16)
-                    }
+        // Past the start of `out`, `src` wraps to above `last`.
+        let used = int.wrapping_add(e, d) & 255
+        if used <= 39 && int.wrapping_sub(distance, 16) <= reach {
+            if src >= origin && src <= last {
+                p = int.wrapping_add(p, used)
+                let a: Simd[u8, 16] = list.lanes(out, src)
+                list.set_lanes(mut out, pos, a)
+                let b: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, 16))
+                list.set_lanes(mut out, int.wrapping_add(pos, 16), b)
+                if length <= 32 {
+                    e = entries[spent(w, d) & LIT_MASK]
+                    pos = int.wrapping_add(pos, length)
+                    continue
+                }
+                // Never so: it bounds the copies for the compiler.
+                if length > 258 {
+                    break
+                }
+                let mut i: u64 = 32
+                while i < length {
+                    let c: Simd[u8, 16] = list.lanes(out, int.wrapping_add(src, i))
+                    list.set_lanes(mut out, int.wrapping_add(pos, i), c)
+                    i = int.wrapping_add(i, 16)
                 }
                 e = entries[spent(w, d) & LIT_MASK]
                 pos = int.wrapping_add(pos, length)
@@ -837,13 +831,7 @@ fn burst_loop(
 }
 
 fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
-    let base_out = list.len(out)
     let base_size = d.size
-    let contig_start = if d.one_shot {
-        d.out_origin
-    } else {
-        base_out
-    }
     let fixed = if let Fixed = d.phase {
         true
     } else {
@@ -857,7 +845,7 @@ fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
             limit,
             base_size,
             d.max_distance,
-            contig_start,
+            d.out_origin,
             mut out,
             mut d.bits,
         )
@@ -869,13 +857,10 @@ fn burst(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) {
             limit,
             base_size,
             d.max_distance,
-            contig_start,
+            d.out_origin,
             mut out,
             mut d.bits,
         )
-    }
-    if !d.one_shot {
-        sync_window(mut d.window, base_size, out, base_out, produced)
     }
     d.size = base_size + produced
     if eob {
