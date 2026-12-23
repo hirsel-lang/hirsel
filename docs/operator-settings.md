@@ -420,7 +420,7 @@ Store binds this `u64` at open. Disk writers. Defaults to 65536 index rows per c
 
 ## `store.compact_permille`
 
-Store binds this `u64` at open. Disk writers. Defaults to 500 per thousand. Accepts 0 through 1000. The live fraction determines compaction eligibility.
+Store binds this `u64` at open. Disk writers. Defaults to 500 per thousand. Accepts 0 through 1000. Memory and Tiered packs qualify for ordinary compaction when the live share of their original frame payload is strictly below this threshold. Zero disables ratio-based selection. At 1000, fully live packs still stay put. Repair and Tiered recounts are independent.
 
 <a id="store-claim-ms"></a>
 
