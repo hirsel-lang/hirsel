@@ -1277,6 +1277,49 @@ fn run_regress(
     ])
 }
 
+/// One live pair row: the runner's timing pass, then its allocation pass, in a run folder that
+/// holds the kit. A trial's figures are not kept.
+fn run_pair(
+    b: Box,
+    kit: String,
+    instance: String,
+    row: String,
+    trial: bool,
+    deadline: u64,
+) -> Result[List[(String, String)], String] waits {
+    let Some(passes) = suites.pair.passes(row, trial) else {
+        return Error("\(row) is not a live pair row")
+    }
+    let mut words: List[String] = ["-t", "."]
+    for name in suites.pair.files() {
+        list.push(mut words, "\(STATE_ROOT)/\(kit)/\(name)")
+    }
+    let (dir, failed) = kit_step(b, instance, "/usr/bin/cp", UNCOUNTED, words, deadline)?
+    if let Some(why) = failed {
+        return Error(clone(why))
+    }
+    let mut out: List[(String, String)] = []
+    for (name, argv) in passes {
+        next_step(b, dir, instance, "/usr/bin/env", UNCOUNTED, argv, deadline)
+            ?=> |why| "\(name): \(why)"
+        let said = string.from_utf8(printed(b, dir)?) ?=> |_| "\(name) is not UTF-8"
+        if list.is_empty(out) {
+            let banner = long_text(b.state, "\(dir)/stderr")?
+            let Some((first, _)) = string.next_line(banner, 0u64) else {
+                return Error(string.from("the runner printed no banner"))
+            }
+            list.push(mut out, ("banner", "\(first)\n"))
+        }
+        list.push(mut out, (clone(name), said))
+    }
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    if trial {
+        let _ = suites.pair.method(row, out[0].1)?
+        let _ = suites.pair.verify(row, out[1].1, out[2].1)?
+    }
+    Ok(out)
+}
+
 /// A load row's server and client run on separate physical cores.
 const SERVER_CPUS: String = "4,6"
 
@@ -1598,6 +1641,7 @@ fn run_row(
     n: u64,
     row: String,
     hybrid: bool,
+    trial: bool,
     deadline: u64,
 ) -> Result[control.measure.RowFiles, String] waits {
     let instance = "\(lease)-\(n)"
@@ -1628,6 +1672,10 @@ fn run_row(
     }
     if string.starts_with(row, "regress/") {
         let files = run_regress(b, kit, instance, row, deadline) ?=> |why| "\(row): \(why)"
+        return Ok(control.measure.RowFiles(row: clone(row), files: files))
+    }
+    if let Some(_) = suites.pair.case(row) {
+        let files = run_pair(b, kit, instance, row, trial, deadline) ?=> |why| "\(row): \(why)"
         return Ok(control.measure.RowFiles(row: clone(row), files: files))
     }
     if string.starts_with(row, "systems/")
@@ -1698,6 +1746,58 @@ fn dry_run_covers(b: Box, kit: String, r: control.measure.Request) -> bool waits
     }
 }
 
+/// Every portable row of a request in one run of the runner, whose result each row returns. A
+/// trial takes one checked sample of each row and has no result. The runner gives up the unit's
+/// CAP_PERFMON, with which `Exec` cannot start a child.
+fn run_portable(
+    b: Box,
+    kit: String,
+    instance: String,
+    rows: List[String],
+    trial: bool,
+    deadline: u64,
+) -> Result[List[control.measure.RowFiles], String] waits {
+    let from = "\(STATE_ROOT)/\(kit)/\(registry.PORTABLE_BUNDLE)"
+    let (dir, failed) = kit_step(b, instance, "/usr/bin/tar", UNCOUNTED, ["-xzf", from], deadline)?
+    if let Some(why) = failed {
+        return Error(clone(why))
+    }
+    let run = "\(STATE_ROOT)/\(dir)"
+    let cpuinfo = long_text(b.proc, "cpuinfo")?
+    let mut cpus = 0u64
+    let mut at = 0u64
+    while let Some((l, next)) = string.next_line(cpuinfo, at) {
+        at = next
+        if string.starts_with(l, "processor") {
+            cpus += 1
+        }
+    }
+    let mut argv: List[
+        String,
+    ] = ["-C", "\(run)/\(commands.BUNDLE_ROOT)", "HOME=\(run)", "setpriv", "--ambient-caps=-all"]
+    for w in suites.portable.command(rows, trial, cpus) {
+        list.push(mut argv, clone(w))
+    }
+    next_step(b, dir, instance, "/usr/bin/env", UNCOUNTED, argv, deadline)?
+    let mut files: List[(String, String)] = []
+    if !trial {
+        let results = "\(dir)/\(commands.BUNDLE_ROOT)/results"
+        let mut entries: List[std.dir.Entry] = list.new()
+        std.dir.list(b.state, mut entries, Some(clone(results))) ?=> |_| "cannot list \(results)"
+        if list.len(entries) != 1 {
+            return Error("the runner left \(list.len(entries)) results")
+        }
+        let result = long_text(b.state, "\(results)/\(entries[0].name)/result.json")?
+        files = [("cpuinfo", cpuinfo), ("result.json", result)]
+    }
+    gone(std.dir.remove_all(b.state, dir), "remove \(dir)")?
+    let mut out: List[control.measure.RowFiles] = []
+    for row in rows {
+        list.push(mut out, control.measure.RowFiles(row: clone(row), files: clone(files)))
+    }
+    Ok(out)
+}
+
 /// Runs every requested row in order until one fails, the client leaves or the request's
 /// time runs out; the folders only when every row ran.
 fn run_rows(
@@ -1708,13 +1808,20 @@ fn run_rows(
     hybrid: bool,
 ) -> Result[List[control.measure.RowFiles], String] waits {
     let deadline = seconds(b) + control.measure.ROWS_S
+    let trial = control.measure.builds(r.class)
+    if r.family == registry.PORTABLE {
+        return run_portable(b, kit, "\(id)-0", r.rows, trial, deadline)
+    }
     let mut out: List[control.measure.RowFiles] = list.new()
     let mut n = 0u64
     for row in r.rows {
         if !alive(b, id) {
             return Error(string.from("client disconnected"))
         }
-        list.push(mut out, run_row(b, clone(kit), clone(id), n, clone(row), hybrid, deadline)?)
+        list.push(
+            mut out,
+            run_row(b, clone(kit), clone(id), n, clone(row), hybrid, trial, deadline)?,
+        )
         n += 1u64
     }
     Ok(take out)

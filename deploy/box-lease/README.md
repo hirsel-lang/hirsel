@@ -15,7 +15,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, network, flows, synth or regress) and the uploaded kit's manifest digest and commit. The service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, network, flows, synth, regress, pair or portable) and the uploaded kit's manifest digest and commit. The service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused before any row runs.
@@ -56,6 +56,13 @@ handles one request per run:
   timed operations (`window`, `cpuinfo`).
 - A traced regression row runs its probe once for time and once under `strace`
   (`probe`, `trace`, `cpuinfo`). A call the traced window must not make fails the row.
+- A TLS, crypto or zstd pair row runs the kit's `pair` twice in one run folder: timed
+  samples, then the allocation pass (`banner`, `time.csv`, `alloc.csv`).
+- The portable rows of one workload are one request: `tar` unpacks the kit's bundle, then
+  one unit runs its `run` for all of them (`cpuinfo`, `result.json`). The programs it starts
+  have no capability, so a row with counters needs a box whose
+  `kernel.perf_event_paranoid` lets a plain user count. The box also needs `gcc`, `git`
+  and `libz.so.1`.
 - A request ends when its rows are measured, when the entry process ends or on the
   1,100 s `RuntimeMaxSec`.
 
@@ -117,7 +124,7 @@ that host as on a controller, with its own data directory and no
 #!/bin/sh
 set -eu
 cd "$HOME/.local/share/hirsel-perf-native"
-why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc" \
+why=$(bin/hirsel-perf "--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make" \
   kit "$1" --commit "$2" 2>&1) || { printf '%s\n' "$why" | grep -v '^exec: '; exit 1; }
 exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
 ```
