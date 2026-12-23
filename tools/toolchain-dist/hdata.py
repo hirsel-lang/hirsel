@@ -336,7 +336,8 @@ def main():
     if op == 'test':
         for package in ('verification', 'product'):
             subprocess.run([compiler(), 'test', f'toolchain-dist/{package}', '--all', '--frozen', '-j', '2',
-                            '--rerun', '--filter', f'local/release_{package}@1/main/'], cwd=workspace().name, check=True)
+                            '--rerun', '--grant', 'Fs', '--filter', f'local/release_{package}@1/main/'],
+                           cwd=workspace().name, check=True)
         return
     data = release_product()
     hosts = data['hosts']
