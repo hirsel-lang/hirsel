@@ -59,9 +59,9 @@ The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained, plain single-file binary archive framed in typed
 little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), format
-version `3`, reserved flags (`0`), section count, framed sections (`u16` tag,
+version `4`, reserved flags (`0`), section count, framed sections (`u16` tag,
 `u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
-covering the header and all sections. Readers accept only version `3` and refuse
+covering the header and all sections. Readers accept only version `4` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
 ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The
 refusal of another version names both versions and asks for a new capture or
@@ -512,6 +512,8 @@ The [Linux profiler gate](../../tools/tests/prof-gate/README.md) checks
 timeline output and HTML generation. To inspect an incident in a browser,
 open the HTML and compare it with the JSON from the same selection.
 
+Each task's `start_line` is the program line that started it, or null when it is not known.
+
 Both `prof timeline` and `prof view` accept the same half-open range and
 optional incident ID. The incident ID is
 `session:source:window:sequence`. A stale ID refuses selection after
@@ -874,8 +876,11 @@ the task waited and another task woke it, the wait is replaced by what the wakin
 A wait that something outside the program ended, such as a timer, stays a wait. So does one
 whose waker is `ambiguous` because several wakes were recorded at the instant it ended, one
 still open when the capture ended, and one whose end has no recorded cause. Each says which it is.
-The runtime records no wake for a timer, so the end of a timer wait has no recorded cause: a
-cancellation looks the same. So every nanosecond of the request has one owner, waits that overlap
+A wait that reached its deadline says "the timer ended this wait", and one that a cancellation
+ended says "cancelled". When a wake arrives as the deadline passes, the one that made the task
+ready is the only end recorded. In a
+simulated or replayed run, and for a deadline on a receive outside any task, the timer is not
+recorded. So every nanosecond of the request has one owner, waits that overlap
 are counted once, and work that ran beside the path has no share, because ending it sooner would
 save nothing. The parts always add up to the elapsed time.
 
@@ -963,7 +968,8 @@ at the peak, and the compiler's remarks. A ready row names the task that waited 
 Handoffs list who woke whom. Their time is already in the waker's rows.
 
 A task is named by the outermost program function in its samples. A task without samples is
-named by its number and by the task that started it. The line that started it is not recorded. In
+named by its number and by the task that started it. The report adds the program line that started
+a task when the image has line information and the capture recorded where the image was mapped. In
 `handoffs`, tasks without samples that one task started are one row, and `waker_id` is null when a
 row holds several tasks.
 
@@ -1518,7 +1524,7 @@ With all writers observed, `runtime_events_attempted` equals retained plus
 evicted plus dropped plus omitted. A missing footer leaves attempts unknown. `runtime_events_lost` sums dropped and omitted. Unit totals remain
 cumulative since capture start. No window delta is inferred without a baseline.
 
-The runtime stream starts with the magic `HIRSOBS5`. Each little-endian
+The runtime stream starts with the magic `HIRSOBS6`. Each little-endian
 header contains timestamp (u64), thread ID (u32), kind and word count
 (u16 each), byte count (u32) and writer sequence (u64). The all-ones
 sequence denotes stream metadata or pooled evidence. Import refuses any
@@ -1526,7 +1532,7 @@ record kind outside this table:
 
 | Kinds | Records |
 | --- | --- |
-| 1–5 | Task, State, DispatchBegin, DispatchEnd, Wake |
+| 1–5 | Task (unit, task, parent unit, parent task, return address of the call that started it), State, DispatchBegin, DispatchEnd, Wake |
 | 6–7 | HostBegin, HostEnd |
 | 8–11 | IoBegin, IoCallback, IoPending, IoEnd |
 | 12 | Mapping |
@@ -1744,7 +1750,7 @@ zero. The text output says the same in words.
   | `off_cpu_ns` | Dispatched without CPU: preemption, a blocking system call, a page fault or the profiler's own lock |
   | `ready_ns` | Runnable, from creation, yield or wake until dispatch |
   | `receive_wait_ns`, `send_wait_ns`, `join_wait_ns`, `io_wait_ns`, `predicate_wait_ns` | Suspended for that reason until the wake. A joiner may be dispatched to look again before the joined task finishes, and `join_wait_ns` covers each of those spans |
-  | `timer_wait_ns` | Suspended on a deadline until dispatch. No wake is recorded for a timer, so this includes any delay after the deadline |
+  | `timer_wait_ns` | Suspended on a deadline until dispatch. Its end is recorded when the task runs again, so this includes any delay after the deadline |
   | `unsplit_wait_ns` | Suspended for another reason without an observed wake |
 
   The times are disjoint. `unaccounted_ns` is what they leave of

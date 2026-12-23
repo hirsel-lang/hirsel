@@ -1,6 +1,6 @@
 # Linux capture and runtime archive
 
-The [Darwin implementation](../README.md#darwin-arm64) writes HPROF version 3
+The [Darwin implementation](../README.md#darwin-arm64) writes HPROF version 4
 snapshots directly. The following capture and stage APIs cover Linux.
 
 From this directory, with an absolute path to the bare compiler, run
@@ -22,7 +22,7 @@ The static ELF workload uses three bare definitions and an explicit
 process entry. Check the three FDEs and undefined root return column,
 then require a folded target → middle → leaf stack, positive sample count
 and zero loss, unknown mappings, truncation, unresolved samples or unwind
-failures in HPROF version 3. The ring laws also exercise wrapping counters, split headers,
+failures in HPROF version 4. The ring laws also exercise wrapping counters, split headers,
 malformed samples, overflow, write failure, loss, mappings and thread events.
 
 [tools/prof](../../tools/prof/README.md) also links `pages`, `perf`, `records`
@@ -43,7 +43,7 @@ Discard the stage after any error.
 * `build(builder,scratch,output,buf)` runs the trusted prof-image ELF by
   fd in that private stage directory. Supply a fresh read/write scratch
   file, a separate empty profile output and 65536 scratch bytes.
-  The checked builder owns HPROF version 3 encoding. The bare writer checks
+  The checked builder owns HPROF version 4 encoding. The bare writer checks
   HCAPOUT1 framing and profile magic, copies the exact u64-sized profile
   and retains the source request trailer in scratch.
 * `open(ring,tid,cpu,pages,event,kind,config,precise,freq,stack,options)`
@@ -58,7 +58,7 @@ Discard the stage after any error.
   Release of tail follows successful output of each consumed batch.
   A refused `perf_event_open` returns EPERM or EACCES less 512, since later
   calls can return the same errors. `run` returns the plain error.
-* `observation_header(fd,buf)` writes HIRSOBS5. The separate runtime
+* `observation_header(fd,buf)` writes HIRSOBS6. The separate runtime
   `observation(out,time,tid,kind,seq,words,count,data,len)` codec returns
   the byte length in a 64 KiB output buffer or zero on a size error.
   The caller supplies a valid observation kind and matching payload.

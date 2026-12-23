@@ -16,6 +16,10 @@ type TraceTask {
     io: u64,
     stage: u64,
     pending: u64,
+    // When the open wait's timer ends it, or zero when it has none, and whether
+    // the task was already cancelled when the wait began.
+    due: u64,
+    cancelled: u64,
     // Suspension until an observed wake, by wait reason. A timer has no wake
     // record, so its entry runs until dispatch. A join adds each span that
     // ended in a dispatch before the joined task had finished.
@@ -112,10 +116,61 @@ fn trace_task(ctx: u64) -> u64 noalloc {
     }
 }
 
+// The code address the spawn returns to in the program, or zero. The compiler's
+// spawn adapters keep no frame pointer, so a frame walk alone misses it. The
+// instructions an adapter leaves with say where it keeps that address.
+@private_kernel
+fn trace_caller(ctx: u64) -> u64 noalloc {
+    let t = rt.load64(ctx + 232)
+    let top = if t == 0 || rt.load64(t + 32) == 0 {
+        rt.load64(ctx + 24) + 7864320
+    } else {
+        stack_top(t)
+    }
+    let mut prev = 0
+    let mut fp = rt.frame_pointer()
+    let mut link = 0
+    while link == 0 && fp > prev && fp + 128 <= top {
+        let mut at = rt.load64(fp + 8)
+        let end = at + 16
+        while at < end {
+            if rt.arm64() == 1 {
+                // ldr x30, [sp], #32; ldp x30, x9, [sp], #16; ldp x30, x19, [sp, #32]
+                let w = rt.load32(at)
+                if w == 0xf84207fe || w == 0xa8c127fe {
+                    link = fp + 16
+                }
+                if w == 0xa9424ffe {
+                    link = fp + 48
+                }
+                at = at + 4
+            } else {
+                // add rsp, n; test edx, edx
+                if (rt.load64(at) & 0xffff00ffffff) == 0xd28500c48348 {
+                    link = fp + 16 + rt.load8(at + 3)
+                }
+                at = at + 1
+            }
+        }
+        prev = fp
+        fp = rt.load64(fp)
+    }
+    if link == 0 {
+        0
+    } else {
+        rt.load64(link)
+    }
+}
+
 @private_kernel
 fn trace_create(parent: u64, ctx: u64) noalloc {
     let p = trace_current()
     if p != 0 {
+        let start = rt.stack_alloc(40, 8)
+        rt.zero(start, 40)
+        if parent != 0 {
+            rt.store64(start + 32, trace_caller(parent))
+        }
         let tid = rt.syscall(186)
         lock(p)
         let state = rt.borrow_mut(Trace, p)
@@ -137,21 +192,13 @@ fn trace_create(parent: u64, ctx: u64) noalloc {
             t.id = state.tasks
             t.since = ts
             rt.store64(idle_task(ctx) + rt.offset_of(IdleTask, trace), item)
-            let start = [
-                t.unit,
-                t.id,
-                if from == 0 {
-                    0u64
-                } else {
-                    rt.load64(from)
-                },
-                if from == 0 {
-                    0u64
-                } else {
-                    rt.load64(from + 8)
-                },
-            ]
-            trace_emit_tid(p, ts, tid, 1, rt.ptr(start), 4)
+            rt.store64(start, t.unit)
+            rt.store64(start + 8, t.id)
+            if from != 0 {
+                rt.store64(start + 16, rt.load64(from))
+                rt.store64(start + 24, rt.load64(from + 8))
+            }
+            trace_emit_tid(p, ts, tid, 1, start, 5)
             let ready = [t.unit, t.id, 0u64, 0u64, 0u64]
             trace_emit_tid(p, ts, tid, 2, rt.ptr(ready), 5)
         }
@@ -163,6 +210,41 @@ fn trace_create(parent: u64, ctx: u64) noalloc {
 fn trace_counter(p: u64, ts: u64, tid: u64, id: u64, code: u64, value: u64) noalloc {
     let words = [code, 3u64, id, value]
     trace_emit_tid(p, ts, tid, 27, rt.ptr(words), 4)
+}
+
+// The waiting task calls this when it runs again, before it looks at why it woke.
+@private_kernel
+fn trace_due(ctx: u64, at: u64) noalloc {
+    let item = trace_task(ctx)
+    if item != 0 {
+        let t = rt.borrow_mut(TraceTask, item)
+        t.due = at
+        trace_run(ctx)
+    }
+}
+
+// A wait that no wake ended was ended by a cancellation or by its own timer. A
+// wake changes the state first, so a wait has one end. The task sees a
+// cancellation before it looks at the clock. A replay and a simulation wait on
+// recorded or virtual time, which this clock says nothing about.
+@private_kernel
+fn trace_ended(p: u64, ts: u64, tid: u64, ctx: u64, item: u64) noalloc {
+    let t = rt.borrow(TraceTask, item)
+    // @record let timed = false
+    // @live-begin
+    let timed = t.due != 0 && ts >= t.due && test_sim(ctx) == 0
+    // @live-end
+    let source = if t.cancelled == 0 && hirsel_core_cancel_visible(ctx) != 0u8 {
+        4u64
+    } else if timed {
+        2u64
+    } else {
+        0u64
+    }
+    if source != 0 {
+        let wake = [t.unit, t.id, source, 0u64, 0u64, 0u64]
+        trace_emit_tid(p, ts, tid, 5, rt.ptr(wake), 6)
+    }
 }
 
 @private_kernel
@@ -187,6 +269,7 @@ fn trace_run(ctx: u64) noalloc {
             } else {
                 t.unsplit = t.unsplit + ts - t.since
             }
+            trace_ended(p, ts, tid, ctx, item)
         }
         if starts {
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
@@ -235,6 +318,10 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
             }
             t.state = state
             t.reason = reason
+            if state == 2 {
+                t.due = 0
+                t.cancelled = rt.u64(hirsel_core_cancel_visible(ctx))
+            }
             let run = [t.unit, t.id, rt.load64(rt.load64(ctx + 520) + 264)]
             trace_emit_tid(p, ts, tid, 4, rt.ptr(run), 3)
             let stop_words = [t.unit, t.id, state, reason, 0u64]
@@ -262,6 +349,10 @@ fn trace_stop(ctx: u64, next: u64, cause: u64) -> bool noalloc {
                 trace_counter(p, ts, tid, t.id, 20, t.off_cpu + t.unsplit + timed)
             }
             changed = true
+        }
+        // A parked task keeps its deadline until it is woken.
+        if t.state == 2 && cause == 6 && rt.load64(ctx + 232) != 0 {
+            t.due = rt.load64(rt.load64(ctx + 232) + 168)
         }
         unlock(p)
     }

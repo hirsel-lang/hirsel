@@ -89,7 +89,7 @@ on descriptor 198. The heap traffic class covers payloads over 256 KiB.
 ARM64 records offsets relative to the program entry so PIE relocation does
 not require guest perf data. Sampling affects traffic estimates. Live and peak bytes
 come from replaying every address lifetime. These are payload bytes, excluding
-RSS, allocator slack and budget charges. HIRSOBS5 jobs use the runtime importer.
+RSS, allocator slack and budget charges. HIRSOBS6 jobs use the runtime importer.
 
 For folded allocation stacks weighted by observed bytes use
 `prof export run.hprof --format folded --mem --out stacks`. For Linux
@@ -111,7 +111,7 @@ period is a minimum scheduling interval. Keep space for each numbered file.
 Rolling jobs publish their retained CPU window and producer events every
 second. In-flight windows have `rolling_window=1` and
 `runtime_trace_complete=0`. The final rolling file includes the checked
-HIRSOBS5 exit cut and requires complete runtime coverage.
+HIRSOBS6 exit cut and requires complete runtime coverage.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
 Darwin `exec APP --mem --out FILE` records native allocations only, with the
@@ -297,7 +297,7 @@ have no dedicated hooks. Kind 24 brackets each logical socket operation
 as a task stage without inferring any request identity.
 
 Use the existing `hirsel_core_prof_observation_header` and
-`hirsel_core_prof_observation` framing. After the eight bytes `HIRSOBS5`
+`hirsel_core_prof_observation` framing. After the eight bytes `HIRSOBS6`
 each record has a little-endian 28-byte header
 `monotonic_ns:u64 tid:u32 kind:u16 word_count:u16 payload_len:u32 writer_sequence:u64`,
 then the following little-endian u64 words and no payload.
