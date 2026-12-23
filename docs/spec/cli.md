@@ -2115,6 +2115,10 @@ origin. The client declares each action once in a single authenticated
 coordinator session, and uploads source only to the worker run the
 coordinator pins for that attempt.
 
+The trusted client reads its coordinator and credentials from one directory, whose path is fixed in
+its own image and which no environment variable moves. When this machine has no such directory,
+`--remote` sends nothing, names the path it looked for and exits 75.
+
 `hirsel build --release --remote [HTTPS_URL] [package-dir]` requires one
 x86-64 Linux executable. It may hold `Clock`, `Random`, `Stdin`, `Stdout`,
 `Stderr`, `Args`, `Tasks`, `Dir` and `Net` grants. The client refuses foreign
