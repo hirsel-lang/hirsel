@@ -126,6 +126,9 @@ pin=$(sha256sum "$shell" | cut -d' ' -f1)
     "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
 ```
 
+The kit of an Apple Silicon Mac is always cross-built this way: `hirsel self-host stage`
+refuses to run on a Mac.
+
 Set `ARCHIVES` to the [runtime archive directory](../../runtime/README.md) and
 `LIBSYSTEM_TBD` to the macOS 26 SDK stub. The runtime builder links the Darwin CLI,
 and the stage links the Mac helpers that this CLI pins.

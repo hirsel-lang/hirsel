@@ -408,8 +408,9 @@ python3 tools/toolchain-dist/hdata.py export-runtimes aarch64-apple-darwin \
   /tmp/hirsel-linux /tmp/darwin-runtime-archives
 ```
 
-Copy that directory to an Apple Silicon Mac. Set `HIRSEL_BIN` to the staged native
-compiler with its signed helpers. Run the build from a checkout of the same commit.
+Copy that directory to an Apple Silicon Mac, with the Mac kit that
+[Linux cross-builds](../self-hosting/bootstrap.md) at the same commit. Set `HIRSEL_BIN` to
+that kit's `hirsel`. Run the build from a checkout of the same commit.
 
 ```sh
 RELEASE_TAG=v0.0.0-local tools/toolchain-dist/build --host aarch64-apple-darwin \
