@@ -4382,3 +4382,302 @@
     mov x0, #-36
 .Lcreate_done:
     leave_frame
+
+// Memory points of a run started with HIRSEL_MEMORY_REPORT=FILE. POINTS holds the page
+// mapped for them, or zero. The page starts with the record in the layout that
+// core/hosts/prof_image/memory_points.hirsel reads as version 2.
+.equ POINTS, 2272
+.equ POINT_SEQUENCE, 32
+.equ POINT_COUNT, 48
+.equ POINT_COUNTER, 56
+.equ POINT_LIMIT, 64
+.equ POINT_FREE, 72
+.equ POINT_REST, 88
+.equ POINT_KEPT, 96
+.equ POINT_KEPT_LIMIT, 104
+.equ POINT_REFUSED, 120
+.equ POINT_CACHES, 128
+.equ POINT_NAME, 136
+.equ POINT_RESIDENT, 208
+.equ POINT_ROWS, 280
+.equ POINT_FD, 2048
+
+// The start code calls this in place of the entry, which it then calls. x0 and x28 reach
+// the entry unchanged.
+.section .text.points_open,"ax"
+    stp x29, x30, [sp, #-32]!
+    mov x29, sp
+    str x0, [sp, #16]
+    ldr x9, [x0]
+    add x9, x0, x9, lsl #3
+    add x9, x9, #16
+    mov x10, x9
+    mov x11, #0
+.Lpoints_env:
+    ldr x12, [x9], #8
+    cbz x12, .Lpoints_rest
+    adr x13, .Lpoints_variable
+    mov x14, x12
+1:  ldrb w15, [x13], #1
+    cmp w15, #34
+    b.eq 2f
+    ldrb w16, [x14], #1
+    cmp w15, w16
+    b.eq 1b
+    str x12, [x10], #8
+    b .Lpoints_env
+2:  cbnz x11, .Lpoints_env
+    mov x11, x14
+    b .Lpoints_env
+.Lpoints_rest:
+    cbz x11, .Lpoints_enter
+    // The auxiliary vector follows the null, so it moves down with the environment.
+    str xzr, [x10], #8
+    mov x17, #0
+    mov x7, #4096
+.Lpoints_aux:
+    ldp x12, x13, [x9], #16
+    stp x12, x13, [x10], #16
+    cmp x12, #23                    // AT_SECURE
+    csel x17, x13, x17, eq
+    cmp x12, #6                     // AT_PAGESZ
+    csel x7, x13, x7, eq
+    cbnz x12, .Lpoints_aux
+    cbnz x17, .Lpoints_enter
+    mov x0, #-100
+    mov x1, x11
+    mov x2, #0x8441
+    movk x2, #8, lsl #16            // O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC
+    mov x3, #384
+    mov x8, #56
+    svc #0
+    adr x12, .Lpoints_open
+    cmp x0, #3
+    b.lt .Lpoints_refuse
+    mov x13, x0
+    mov x0, #0
+    mov x1, #4096
+    mov x2, #3
+    mov x3, #34
+    mov x4, #-1
+    mov x5, #0
+    mov x8, #222
+    svc #0
+    adr x12, .Lpoints_map
+    tbnz x0, #63, .Lpoints_refuse
+    adr x1, .Lpoints_record
+    ldp x2, x3, [x1]
+    str x2, [x0]
+    stp x3, x7, [x0, #16]
+    str x13, [x0, #POINT_FD]
+    mov x1, #CACHE_LIMIT
+    str x1, [x0, #POINT_KEPT_LIMIT]
+    mov x1, #STATE
+    str x0, [x1, #POINTS]
+.Lpoints_enter:
+    ldr x0, [sp, #16]
+    .inst 0x94000000
+    ldp x29, x30, [sp], #32
+    ret
+    // A path byte outside printable ASCII shows as a question mark.
+.Lpoints_refuse:
+    mov x9, x11
+    mov w10, #63
+1:  ldrb w13, [x9]
+    cbz w13, 2f
+    sub w13, w13, #32
+    cmp w13, #95
+    b.lo 3f
+    strb w10, [x9]
+3:  add x9, x9, #1
+    b 1b
+2:  sub x9, x9, x11
+    sub sp, sp, #48
+    adr x13, .Lpoints_before
+    mov x14, #35
+    stp x13, x14, [sp]
+    stp x11, x9, [sp, #16]
+    mov x14, #19
+    stp x12, x14, [sp, #32]
+    mov x0, #2
+    mov x1, sp
+    mov x2, #3
+    mov x8, #66
+    svc #0
+    mov x0, #103
+    mov x8, #94
+    svc #0
+    .balign 8, 0
+.Lpoints_record:
+    .quad 0x504d4c4553524948, 0x200000002
+.Lpoints_before:
+    .ascii "not started: "
+.Lpoints_variable:
+    .ascii "HIRSEL_MEMORY_REPORT=\""
+.Lpoints_open:
+    .ascii "\" cannot be opened\n"
+.Lpoints_map:
+    .ascii "\" cannot be mapped\n"
+    .balign 4, 0
+
+// memory_point(words): the name's bytes and length, then the count.
+.section .text.memory_point,"ax"
+    mov x9, #STATE
+    ldr x10, [x9, #POINTS]
+    cbz x10, .Lpoint_done
+    ldp x1, x2, [x0]
+    ldr x3, [x0, #16]
+    str x3, [x10, #POINT_COUNT]
+    add x3, x10, #(POINT_NAME + 8)
+    stp xzr, xzr, [x3]
+    stp xzr, xzr, [x3, #16]
+    stp xzr, xzr, [x3, #32]
+    stp xzr, xzr, [x3, #48]
+    mov x4, #64
+    cmp x2, x4
+    csel x2, x2, x4, lo
+    str x2, [x10, #POINT_NAME]
+1:  cbz x2, 2f
+    sub x2, x2, #1
+    ldrb w4, [x1, x2]
+    strb w4, [x3, x2]
+    b 1b
+    // The outermost open bound holds the root's own counter.
+2:  ldp x1, x2, [x9, #24]
+3:  cbz x2, 4f
+    ldp x1, x2, [x2]
+    b 3b
+4:  ldr x2, [x9, #2248]
+    stp x1, x2, [x10, #POINT_COUNTER]
+    ldp x1, x2, [x9]
+    sub x1, x2, x1
+    ldr x2, [x9, #(CACHE + 8)]
+    stp x1, x2, [x10, #POINT_REST]
+    mov x1, #0
+    mov x2, #0
+    mov x3, #1
+.Lpoint_class:
+    lsl x4, x3, #4
+    cmp x3, #128
+    b.ls 5f
+    sub x5, x3, #65
+    and x4, x5, #7
+    add x4, x4, #9
+    lsr x5, x5, #3
+    lsl x4, x4, x5
+5:  add x4, x4, #16
+    add x5, x9, x3, lsl #3
+    ldr x5, [x5, #64]
+6:  cbz x5, 7f
+    add x1, x1, #1
+    add x2, x2, x4
+    ldr x5, [x5, #8]
+    b 6b
+7:  add x3, x3, #1
+    cmp x3, #LAST_CLASS
+    b.ls .Lpoint_class
+    ldr x3, [x9, #AWAY]
+    sub x2, x2, x3
+    stp x1, x2, [x10, #POINT_FREE]
+    // The first 64 bytes of the kernel's totals, whose second word counts resident pages.
+    mov x0, #-100
+    adr x1, .Lpoint_totals
+    mov x2, #0x80000
+    mov x3, #0
+    mov x8, #56
+    svc #0
+    mov x11, x0
+    add x1, x10, #(POINT_RESIDENT + 8)
+    mov x2, #64
+    mov x8, #63
+    svc #0
+    str x0, [x10, #POINT_RESIDENT]
+    mov x0, x11
+    mov x8, #57
+    svc #0
+    ldr x3, [x10, #POINT_CACHES]
+    lsl x3, x3, #6
+    add x2, x3, #(POINT_ROWS + 8)
+    str x2, [x10, #8]
+    ldr x4, [x10]
+    add x3, x10, x3
+    str x4, [x3, #POINT_ROWS]
+    // A failed write leaves a gap in the sequence, which the reader names.
+    mov x1, x10
+8:  ldr x0, [x10, #POINT_FD]
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq 8b
+    cmp x0, #0
+    b.le 9f
+    add x1, x1, x0
+    subs x2, x2, x0
+    b.ne 8b
+9:  ldr x1, [x10, #POINT_SEQUENCE]
+    add x1, x1, #1
+    str x1, [x10, #POINT_SEQUENCE]
+.Lpoint_done:
+    mov x0, #0
+    mov x2, #0
+    finish
+    .balign 4, 0
+.Lpoint_totals:
+    .asciz "/proc/self/statm"
+    .balign 4, 0
+
+// memory_cache(words): the name's bytes and length, the bytes held, whether there is a cap
+// and the cap. A row is the first 32 bytes of the name, their length and those three words.
+.section .text.memory_cache,"ax"
+    mov x9, #STATE
+    ldr x10, [x9, #POINTS]
+    cbz x10, .Lcache_done
+    stp xzr, xzr, [sp, #-32]!
+    stp xzr, xzr, [sp, #16]
+    ldp x1, x2, [x0]
+    mov x3, #32
+    cmp x2, x3
+    csel x2, x2, x3, lo
+    mov x3, x2
+1:  cbz x3, 2f
+    sub x3, x3, #1
+    ldrb w4, [x1, x3]
+    strb w4, [sp, x3]
+    b 1b
+2:  ldp x4, x5, [sp]
+    ldp x6, x7, [sp, #16]
+    add sp, sp, #32
+    ldr x3, [x10, #POINT_CACHES]
+    add x1, x10, #POINT_ROWS
+    add x11, x1, x3, lsl #6
+3:  cmp x1, x11
+    b.eq 5f
+    ldp x12, x13, [x1]
+    ldp x14, x15, [x1, #16]
+    ldr x16, [x1, #32]
+    cmp x12, x4
+    ccmp x13, x5, #0, eq
+    ccmp x14, x6, #0, eq
+    ccmp x15, x7, #0, eq
+    ccmp x16, x2, #0, eq
+    b.eq 6f
+    add x1, x1, #64
+    b 3b
+5:  cmp x3, #16
+    b.eq 7f
+    add x3, x3, #1
+    str x3, [x10, #POINT_CACHES]
+    stp x4, x5, [x1]
+    stp x6, x7, [x1, #16]
+    str x2, [x1, #32]
+6:  ldp x4, x5, [x0, #16]
+    ldr x6, [x0, #32]
+    stp x4, x5, [x1, #40]
+    str x6, [x1, #56]
+    b .Lcache_done
+7:  mov x3, #1
+    str x3, [x10, #POINT_REFUSED]
+.Lcache_done:
+    mov x0, #0
+    mov x2, #0
+    finish

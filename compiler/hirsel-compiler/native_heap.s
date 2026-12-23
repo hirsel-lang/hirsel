@@ -982,3 +982,397 @@
     leave
     ret
     host_memory
+
+# Memory points of a run started with HIRSEL_MEMORY_REPORT=FILE. POINTS holds the page
+# mapped for them, or zero. The page starts with the record in the layout that
+# core/hosts/prof_image/memory_points.hirsel reads as version 2.
+.equ POINTS, 2272
+.equ POINT_SEQUENCE, 32
+.equ POINT_SKIPPED, 40
+.equ POINT_COUNT, 48
+.equ POINT_COUNTER, 56
+.equ POINT_LIMIT, 64
+.equ POINT_FREE_BLOCKS, 72
+.equ POINT_FREE_BYTES, 80
+.equ POINT_REST, 88
+.equ POINT_KEPT, 96
+.equ POINT_KEPT_LIMIT, 104
+.equ POINT_OTHERS, 112
+.equ POINT_REFUSED, 120
+.equ POINT_CACHES, 128
+.equ POINT_NAME, 136
+.equ POINT_RESIDENT, 208
+.equ POINT_ROWS, 280
+.equ POINT_FD, 2048
+
+# The start code calls this in place of the entry, which it then calls. rdi, rbx, r12 and
+# r14 reach the entry unchanged.
+.section .text.points_open,"ax"
+    push rdi
+    mov eax, STATE
+    mov rsi, [rax + 3088]
+.Lpoints_args:
+    mov rax, [rsi]
+    add rsi, 8
+    test rax, rax
+    jne .Lpoints_args
+    mov rdx, rsi
+    xor r13d, r13d
+.Lpoints_env:
+    mov rdi, [rsi]
+    test rdi, rdi
+    je .Lpoints_rest
+    movabs rax, 0x4d5f4c4553524948
+    cmp [rdi], rax
+    jne .Lpoints_keep
+    movabs rax, 0x45525f59524f4d45
+    cmp [rdi + 8], rax
+    jne .Lpoints_keep
+    movabs rax, 0x3d54524f5045525f
+    cmp [rdi + 13], rax
+    jne .Lpoints_keep
+    test r13, r13
+    jne .Lpoints_next
+    lea r13, [rdi + 21]
+    jmp .Lpoints_next
+.Lpoints_keep:
+    mov [rdx], rdi
+    add rdx, 8
+.Lpoints_next:
+    add rsi, 8
+    jmp .Lpoints_env
+.Lpoints_rest:
+    test r13, r13
+    je .Lpoints_enter
+    # The auxiliary vector follows the null, so it moves down with the environment.
+    mov [rdx], rdi
+    xor r8d, r8d
+.Lpoints_aux:
+    mov rax, [rsi + 8]
+    mov rcx, [rsi + 16]
+    mov [rdx + 8], rax
+    mov [rdx + 16], rcx
+    add rsi, 16
+    add rdx, 16
+    cmp rax, 23                       # AT_SECURE
+    jne .Lpoints_more
+    mov r8, rcx
+.Lpoints_more:
+    test rax, rax
+    jne .Lpoints_aux
+    test r8, r8
+    jne .Lpoints_enter
+    mov rdi, -100
+    mov rsi, r13
+    mov edx, 0xa0441                  # O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC
+    mov r10d, 384
+    mov eax, 257
+    syscall
+    cmp rax, 3
+    jl .Lpoints_refuse
+    mov r15, rax
+    xor edi, edi
+    mov esi, 4096
+    mov edx, 3
+    mov r10d, 34
+    mov r8, -1
+    xor r9d, r9d
+    mov eax, 9
+    syscall
+    test rax, rax
+    js .Lpoints_unmapped
+    movabs rcx, 0x504d4c4553524948
+    mov [rax], rcx
+    movabs rcx, 0x100000002
+    mov [rax + 16], rcx
+    mov ecx, 4096
+    mov [rax + 24], rcx
+    mov [rax + POINT_FD], r15
+    mov ecx, CACHE_LIMIT
+    mov [rax + POINT_KEPT_LIMIT], rcx
+    mov ecx, STATE
+    mov [rcx + POINTS], rax
+.Lpoints_enter:
+    mov rdi, [rsp]
+    call .Lpoints_enter
+    add rsp, 8
+    ret
+.Lpoints_unmapped:
+    movabs rbx, 0x7070616d20656220
+    jmp .Lpoints_named
+.Lpoints_refuse:
+    movabs rbx, 0x6e65706f20656220
+    # A path byte outside printable ASCII shows as a question mark.
+.Lpoints_named:
+    mov rsi, r13
+    mov ecx, 63
+.Lpoints_show:
+    movzx eax, byte ptr [rsi]
+    test eax, eax
+    je .Lpoints_shown
+    sub eax, 32
+    cmp eax, 95
+    jb .Lpoints_plain
+    mov [rsi], cl
+.Lpoints_plain:
+    add rsi, 1
+    jmp .Lpoints_show
+.Lpoints_shown:
+    sub rsi, r13
+    sub rsp, 120
+    movabs rax, 0x7261747320746f6e
+    mov [rsp], rax
+    movabs rax, 0x524948203a646574
+    mov [rsp + 8], rax
+    movabs rax, 0x4f4d454d5f4c4553
+    mov [rsp + 16], rax
+    movabs rax, 0x524f5045525f5952
+    mov [rsp + 24], rax
+    mov eax, 0x223d54
+    mov [rsp + 32], rax
+    movabs rax, 0x746f6e6e61632022
+    mov [rsp + 40], rax
+    mov [rsp + 48], rbx
+    mov eax, 0xa6465
+    mov [rsp + 56], rax
+    mov [rsp + 64], rsp
+    mov ecx, 35
+    mov [rsp + 72], rcx
+    mov [rsp + 80], r13
+    mov [rsp + 88], rsi
+    lea rax, [rsp + 40]
+    mov [rsp + 96], rax
+    mov ecx, 19
+    mov [rsp + 104], rcx
+    mov edi, 2
+    lea rsi, [rsp + 64]
+    mov edx, 3
+    mov eax, 20
+    syscall
+    mov edi, 103
+    mov eax, 231
+    syscall
+
+# rcx is the page, or the routine is over. Only the boot thread writes records. A call on
+# another leaves the skipped word set, which every later record shows.
+.macro points_page
+    mov esi, STATE
+    mov rcx, [rsi + POINTS]
+    test rcx, rcx
+    je .Lpoints_off\@
+    mov rax, [rsi + 2312]
+    test rax, rax
+    je .Lpoints_boot\@
+    xor eax, eax
+    mov rax, qword ptr fs:[rax]
+    cmp [rsi + 2320], rax
+    je .Lpoints_boot\@
+    mov eax, 1
+    mov [rcx + POINT_SKIPPED], rax
+.Lpoints_off\@:
+    xor eax, eax
+    xor edx, edx
+    ret
+.Lpoints_boot\@:
+.endm
+
+# memory_point(words): the name's bytes and length, then the count.
+.section .text.memory_point,"ax"
+    points_page
+    push rbx
+    push r12
+    mov rax, [rdi + 16]
+    mov [rcx + POINT_COUNT], rax
+    pxor xmm0, xmm0
+    movups [rcx + POINT_NAME + 8], xmm0
+    movups [rcx + POINT_NAME + 24], xmm0
+    movups [rcx + POINT_NAME + 40], xmm0
+    movups [rcx + POINT_NAME + 56], xmm0
+    mov rdx, [rdi + 8]
+    mov rdi, [rdi]
+    cmp rdx, 64
+    jbe .Lpoint_named
+    mov edx, 64
+.Lpoint_named:
+    mov [rcx + POINT_NAME], rdx
+.Lpoint_name:
+    test rdx, rdx
+    je .Lpoint_charge
+    sub rdx, 1
+    movzx eax, byte ptr [rdi + rdx]
+    mov [rcx + rdx + POINT_NAME + 8], al
+    jmp .Lpoint_name
+    # The outermost open bound holds the root's own counter.
+.Lpoint_charge:
+    mov rax, [rsi + 24]
+    mov rdx, [rsi + 32]
+.Lpoint_bound:
+    test rdx, rdx
+    je .Lpoint_root
+    mov rax, [rdx]
+    mov rdx, [rdx + 8]
+    jmp .Lpoint_bound
+.Lpoint_root:
+    mov [rcx + POINT_COUNTER], rax
+    mov rax, [rsi + 2248]
+    mov [rcx + POINT_LIMIT], rax
+    mov rax, [rsi + 8]
+    sub rax, [rsi]
+    mov [rcx + POINT_REST], rax
+    mov rax, [rsi + CACHE + 8]
+    mov [rcx + POINT_KEPT], rax
+    mov rax, [rsi + 2312]
+    test rax, rax
+    je .Lpoint_alone
+    mov rax, [rsi + 2344]
+.Lpoint_alone:
+    mov [rcx + POINT_OTHERS], rax
+    xor r8d, r8d
+    xor r9d, r9d
+    mov edi, 1
+.Lpoint_class:
+    mov eax, edi
+    shl rax, 4
+    cmp edi, 128
+    jbe .Lpoint_size
+    block_size rax, rdi
+.Lpoint_size:
+    add rax, 16
+    mov rdx, [rsi + 8*rdi + FREE - STATE]
+.Lpoint_block:
+    test rdx, rdx
+    je .Lpoint_listed
+    add r8, 1
+    add r9, rax
+    mov rdx, [rdx + 8]
+    jmp .Lpoint_block
+.Lpoint_listed:
+    add edi, 1
+    cmp edi, LAST_CLASS
+    jbe .Lpoint_class
+    mov rax, [rsi + AWAY]
+    sub r9, rax
+    mov rbx, [rsi + POINTS]
+    mov [rbx + POINT_FREE_BLOCKS], r8
+    mov [rbx + POINT_FREE_BYTES], r9
+    # The first 64 bytes of the kernel's totals, whose second word counts resident pages.
+    sub rsp, 24
+    movabs rax, 0x65732f636f72702f
+    mov [rsp], rax
+    movabs rax, 0x6d746174732f666c
+    mov [rsp + 8], rax
+    xor eax, eax
+    mov [rsp + 16], rax
+    mov rdi, -100
+    mov rsi, rsp
+    mov edx, 0x80000
+    xor r10d, r10d
+    mov eax, 257
+    syscall
+    add rsp, 24
+    mov r12, rax
+    mov rdi, rax
+    lea rsi, [rbx + POINT_RESIDENT + 8]
+    mov edx, 64
+    xor eax, eax
+    syscall
+    mov [rbx + POINT_RESIDENT], rax
+    mov rdi, r12
+    mov eax, 3
+    syscall
+    mov rcx, [rbx + POINT_CACHES]
+    shl rcx, 6
+    lea r12, [rcx + POINT_ROWS + 8]
+    mov [rbx + 8], r12
+    mov rax, [rbx]
+    mov [rbx + rcx + POINT_ROWS], rax
+    # A failed write leaves a gap in the sequence, which the reader names.
+    mov rsi, rbx
+.Lpoint_write:
+    mov rdi, [rbx + POINT_FD]
+    mov rdx, r12
+    mov eax, 1
+    syscall
+    cmp rax, -4
+    je .Lpoint_write
+    test rax, rax
+    jle .Lpoint_written
+    add rsi, rax
+    sub r12, rax
+    jne .Lpoint_write
+.Lpoint_written:
+    mov rax, [rbx + POINT_SEQUENCE]
+    add rax, 1
+    mov [rbx + POINT_SEQUENCE], rax
+    restore r12, rbx
+    xor eax, eax
+    xor edx, edx
+    ret
+
+# memory_cache(words): the name's bytes and length, the bytes held, whether there is a cap
+# and the cap. A row is the first 32 bytes of the name, their length and those three words.
+.section .text.memory_cache,"ax"
+    points_page
+    sub rsp, 72
+    pxor xmm0, xmm0
+    movups [rsp], xmm0
+    movups [rsp + 16], xmm0
+    mov rdx, [rdi + 8]
+    mov rsi, [rdi]
+    cmp rdx, 32
+    jbe .Lcache_named
+    mov edx, 32
+.Lcache_named:
+    mov [rsp + 32], rdx
+.Lcache_name:
+    test rdx, rdx
+    je .Lcache_find
+    sub rdx, 1
+    movzx eax, byte ptr [rsi + rdx]
+    mov [rsp + rdx], al
+    jmp .Lcache_name
+.Lcache_find:
+    mov rdx, [rcx + POINT_CACHES]
+    lea rsi, [rcx + POINT_ROWS]
+.Lcache_row:
+    test rdx, rdx
+    je .Lcache_new
+    xor r8d, r8d
+.Lcache_same:
+    mov rax, [rsp + r8]
+    cmp [rsi + r8], rax
+    jne .Lcache_other
+    add r8, 8
+    cmp r8, 40
+    jne .Lcache_same
+    jmp .Lcache_set
+.Lcache_other:
+    add rsi, 64
+    sub rdx, 1
+    jmp .Lcache_row
+.Lcache_new:
+    mov rdx, [rcx + POINT_CACHES]
+    cmp rdx, 16
+    je .Lcache_refuse
+    add rdx, 1
+    mov [rcx + POINT_CACHES], rdx
+    movups xmm0, [rsp]
+    movups [rsi], xmm0
+    movups xmm0, [rsp + 16]
+    movups [rsi + 16], xmm0
+    mov rax, [rsp + 32]
+    mov [rsi + 32], rax
+.Lcache_set:
+    movups xmm0, [rdi + 16]
+    movups [rsi + 40], xmm0
+    mov rax, [rdi + 32]
+    mov [rsi + 56], rax
+    jmp .Lcache_done
+.Lcache_refuse:
+    mov eax, 1
+    mov [rcx + POINT_REFUSED], rax
+.Lcache_done:
+    add rsp, 72
+    xor eax, eax
+    xor edx, edx
+    ret

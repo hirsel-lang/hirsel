@@ -635,10 +635,10 @@ would miss everything the process allocated before it.
 
 ### Memory points
 
-An ordinary build of a program that holds `Tasks` can report its own memory
-while it runs. Start it with `HIRSEL_MEMORY_REPORT=FILE` and it appends one
-record to `FILE` at each memory point. The program needs no profiling build,
-and its own output is unchanged.
+An ordinary native build can report its own memory while it runs. Start it
+with `HIRSEL_MEMORY_REPORT=FILE` and it appends one record to `FILE` at each
+memory point. The program needs no profiling build, and its own output is
+unchanged.
 
 ```sh
 HIRSEL_MEMORY_REPORT=/tmp/app.points ./app
@@ -649,8 +649,9 @@ A record holds raw figures, and `hirsel prof memory` prints each as one JSON
 object per line. It can read the file while the program runs, and also on another
 machine.
 
-The runtime writes the points `run_start`, `startup`, `main` and `exit`. The
-program adds its own with two calls from `core.prof`:
+In a program that holds `Tasks` the runtime writes the points `run_start`,
+`startup`, `main` and `exit`. A program adds its own with two calls from
+`core.prof`:
 
 - `prof.memory_point(name, count)` writes a record. `count` is any number the
   program wants beside the figures, such as a cycle count.
@@ -658,14 +659,16 @@ program adds its own with two calls from `core.prof`:
   caches holds now, and its cap or `None`. Later records repeat it until the
   next call with that name.
 
-Both calls are `noalloc`, take no step and never fail. Without the variable,
-or in a program without `Tasks`, they only evaluate their arguments. A program
-built from a recipe also leaves its own points out. Give names as literals,
-since they are written to the file. A record keeps 64 bytes of a point's name.
-A run keeps 16 cache names of up to 32 bytes.
+Both calls are `noalloc`, take no step and never fail. Without the variable
+they only evaluate their arguments, as they always do in a Compute module. A
+program built from a recipe also leaves its own points out. Give names as
+literals, since they are written to the file. A record keeps 64 bytes of a
+point's name. A run keeps 16 cache names of up to 32 bytes.
 
 The file is created with mode 0600 or appended to, and a symbolic link is not
 followed. If it cannot be opened, the program does not start and exits 103.
+A program that holds no `Tasks` and makes neither call ignores the variable.
+So does a [recording build](../recording.md#recording-builds).
 The runtime removes the variable before the program runs, so a child process
 does not inherit it. A process with raised privileges ignores it. Start the built
 executable itself: `hirsel run` and `hirsel dev` keep every `HIRSEL_` name from
@@ -679,7 +682,7 @@ it, says that the report is incomplete, and exits 2. It also refuses a file
 whose record version it does not know, and a file of JSON lines, which an older
 toolchain wrote and which needs no reader. A report whose last point is not
 `exit` is of a program that is still running, was stopped, or could not write
-its end.
+its end. A program without `Tasks` writes no `exit`.
 
 Every line has `kind` `"memory_point"`, `metric_version` 3, a `sequence` from
 0, the `point`'s name and its `count`. The figures are unsigned integers, in
@@ -717,6 +720,15 @@ These figures add up:
 bound that includes logical costs, and a held page may never have been touched.
 The mapped totals are read just after the others, so with several workers a line
 can miss a mapping made in between.
+
+A program without `Tasks` counts less, and its report leaves out what it does not
+count. It has `charged_bytes`, `region_slack_bytes`, `resident_bytes`, the
+program's caches and two caches of the runtime: `free_blocks`, the freed blocks
+that wait for reuse with their headers and their number in `blocks`, without the
+pages already given back to the system, and `kept_mappings`, the freed mappings of
+large blocks. Only the first thread writes points. If another thread called `prof.memory_point`, `unavailable` has
+`other_threads_points`. Each thread has a heap of its own, so while others have
+one, the heap's figures are unavailable and the reason tells how many there are.
 
 A cache grew by the difference of its `bytes` between two lines. Memory points
 do not name allocation sites. Use `hirsel prof run --mem=exact` for those.
