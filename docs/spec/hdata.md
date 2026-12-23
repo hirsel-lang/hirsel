@@ -595,7 +595,7 @@ defines the meaning and validity of each rule.
 
 The [`ForeignModule` and `ArchiveFile` schemas][pkg-schema] define
 `Native(symbols: String, thread: Option[Thread], archives: List[ArchiveFile])` and
-`Contained(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]], export: Option[Map[String, String]], byte_results: Option[Map[String, ByteResult]], imported_memory: Option[PrivateMemory], allocator: Option[Allocator], loans: Option[String], memory: Option[String], initialize: Option[String], instances: Option[Instances])`.
+`Wasm(symbols: String, file: String, sha256: String, imports: Option[Map[String, String]], export: Option[Map[String, String]], byte_results: Option[Map[String, ByteResult]], imported_memory: Option[PrivateMemory], allocator: Option[Allocator], loans: Option[String], memory: Option[String], initialize: Option[String], instances: Option[Instances])`.
 A contained row's `imports` maps each Wasm import namespace to an ordinary source module
 of the same package, empty when omitted, and the optional `export`, `byte_results`,
 `imported_memory`, `allocator`, `loans`, `memory`, `initialize`, and `instances` fields

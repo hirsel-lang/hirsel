@@ -997,11 +997,11 @@ Apple Silicon macOS. iOS devices and simulators refuse contained modules.
 
 ### FFI-10: Contained modules and their build
 
-A `Package.foreign` row selects the `Contained` variant to bind a Wasm module.
+A `Package.foreign` row selects the `Wasm` variant to bind a Wasm module.
 
 ```hdata
 foreign: Some([
-    ("native", Contained(symbols: "hpng_", file: "native/png.wasm", sha256: "<64 lower-case hex digits>")),
+    ("native", Wasm(symbols: "hpng_", file: "native/png.wasm", sha256: "<64 lower-case hex digits>")),
 ]),
 ```
 
@@ -1034,8 +1034,8 @@ foreign: Some([
 The current compiler reads rows with `symbols`, `file`, `sha256` and
 `instances: Some(Task)`. Checking or packing the package, or a package that depends
 on it, refuses every other field at the row before any header is checked:
-`foreign.M: Contained field F is not supported yet`, or
-`foreign.M: Contained instances other than Task are not supported yet`. Other
+`foreign.M: Wasm field F is not supported yet`, or
+`foreign.M: Wasm instances other than Task are not supported yet`. Other
 members of its workspace are unaffected.
 
 The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
@@ -1074,7 +1074,7 @@ build. Sites and `P`, `F` and `S` are as in FFI-3.
 | the chosen initializer exists if declared and has type `[] -> []` | `… does not export N, declared at FFI-10` or `… exports N with a type other than [] -> []` |
 | each reached guest export exists with the core type derived from its header, and the allocator for any reached loan has type `[i32] -> [i32]` | `… does not export S, declared at SITE`, `… exports S as T, but its header gives U` or `… has loan parameters but no declared allocator` |
 
-**Static binding.** In `hirsel.hdata`, the `Contained` row's optional field
+**Static binding.** In `hirsel.hdata`, the `Wasm` row's optional field
 `imports: Some([("env", "host")])` maps the Wasm namespace `env` to the ordinary
 Hirsel module `host` of the same package. Each pair binds the namespace's fields
 by name to public functions of that module. The mapping belongs to canonical

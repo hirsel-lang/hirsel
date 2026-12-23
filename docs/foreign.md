@@ -10,7 +10,7 @@ To keep those guarantees intact while still letting you call existing C, C++, an
 | --- | --- | --- | --- | --- |
 | 1. Pure Hirsel packages | Standard `.hpkg` (`authority: [...]`) | Full (`bound bytes` / `bound steps`) | Yes | Verified by compiler & `hirsel audit`; shipped |
 | 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret[T]`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
-| 3. Wasm-contained `Foreign` | `Contained` sandboxed `.wasm` module, AOT-compiled to native code (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on x86-64 and AArch64 Linux and Apple Silicon macOS; iOS refused |
+| 3. Wasm-contained `Foreign` | `Wasm` sandboxed `.wasm` module, AOT-compiled to native code (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on x86-64 and AArch64 Linux and Apple Silicon macOS; iOS refused |
 | 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
 
 A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in the [Foreign specification](/docs/spec/foreign/) as deferred future work. It is not built yet.
@@ -23,11 +23,11 @@ Writing a library in pure Hirsel gives every consumer deterministic simulation (
 
 ## Sandboxed WebAssembly `Foreign` (`FFI-10` to `FFI-16`)
 
-For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module — sandboxed WebAssembly (Wasm) — and bind it with `Contained` in `hirsel.hdata`. At `hirsel build` the compiler ahead-of-time compiles that Wasm module to native machine code and embeds the compiled artifact in your binary's native code section; there is no runtime JIT and no Wasm interpreter:
+For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module — sandboxed WebAssembly (Wasm) — and bind it with `Wasm` in `hirsel.hdata`. At `hirsel build` the compiler ahead-of-time compiles that Wasm module to native machine code and embeds the compiled artifact in your binary's native code section; there is no runtime JIT and no Wasm interpreter:
 
 ```hdata
 foreign: Some([
-    ("native", Contained(
+    ("native", Wasm(
         symbols: "hpng_",
         file: "native/png.wasm",
         sha256: "<64 lower-case hex digits>",
