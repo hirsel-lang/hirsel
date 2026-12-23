@@ -386,7 +386,12 @@ lends it where `mut T` is expected; a payload reached through an `Rc`, `Arc` or 
 way is not one. Reading through a holder never fixes a bare type parameter `T` (so `Arc[X]` meets `T` as `Arc[X]`, not `X`); when the expected parameter type is a structured non-holder type such as `List[I]` or `Readers[V]`, reading through the holder unwraps to match that structure and fixes its type arguments. A core operation may return a view of part
 of an argument's storage that its signature names (a sub-range, `string.slice`; the same
 bytes at another type, `string.as_bytes`): such a **sub-view** is a view with the anchors
-and freezes of a view of the whole argument (OWN-20). There is no mutable view. While a view lives, no permitted operation, through the view or through any
+and freezes of a view of the whole argument (OWN-20). There is no mutable view: a
+parameter or local written `View[T]` without an anchor is never writable, whatever `T` is,
+so a `mut` one is refused where it is declared and an assignment to a `take` parameter
+written that way is refused. A `mut` parameter that replaces its view is written
+`mut v: Option[View[T]]`; [OWN-19](#own-19-scoped-values) covers a slot whose type names
+its anchor. While a view lives, no permitted operation, through the view or through any
 other alias, writes, moves or frees storage the view exposes, a view in a result anchored
 to a `mut` parameter (OWN-20) included; an operation given a view may still change hidden
 bookkeeping that no view exposes: a counted holder's count, a channel's queue, a region's
