@@ -66,6 +66,7 @@ none). Keep these and the admitted code immutable during the call.
   borrows those descriptors and disjoint 72-byte input and 48-byte output
   buffers. It checks group identity, limits and occupancy, snapshots the
   local OOM kill count and uses clone3 with CLONE_PIDFD and CLONE_INTO_CGROUP.
+  Where a container filter answers ENOSYS, a plain clone joins the group first.
   The child sets core, data, address space and stack limits before execveat.
   Only the argument reaches fd 3. Read one word and write one word there.
   Exit 0 for success or 12 for an allocation refusal. The supervisor requires

@@ -106,7 +106,7 @@ to the runtime. No application-callable generic syscall operation.
 * Linux uses `rt.syscall(nr, args...)` with zero through six arguments.
   Sign-extend signed operands, zero unused words, preserve all 64 result bits.
   Only results in [-4095,-1] denote negated errno. Use the architecture's
-  syscall numbers and UAPI structs. The child of clone3 must enter a
+  syscall numbers and UAPI structs. The child of a clone must enter a
   precomputed, allocation-free exec sequence without re-entering the scheduler.
 * Darwin arm64 uses typed SDK imports from libSystem. Both systems need
   typed libc imports where the interface is a library function. Use the exact
@@ -154,13 +154,16 @@ to the runtime. No application-callable generic syscall operation.
    data, open-file and core limits before running untrusted work. Report
    setup errno through the pipe, then _exit. An incomplete
    error record fails the launch.
-   * Linux adds capget, clone3(CLONE_PIDFD plus CLONE_INTO_CGROUP for a
-     managed child), prctl(PR_SET_PDEATHSIG with SIGKILL, PR_SET_DUMPABLE,
+   * Linux adds capget, clone(CLONE_PIDFD), or clone3 with CLONE_INTO_CGROUP
+     for a managed child. Container filters answer ENOSYS to clone3. Only
+     then, use clone and have the child write itself to the group's
+     cgroup.procs before anything else, reporting a failure without exec.
+     Linux also adds prctl(PR_SET_PDEATHSIG with SIGKILL, PR_SET_DUMPABLE,
      PR_SET_NO_NEW_PRIVS, PR_SET_CHILD_SUBREAPER), rt_sigprocmask, close_range,
      execveat(AT_EMPTY_PATH), pidfd_open, pidfd_send_signal and
      waitid(P_PIDFD). Recheck the parent after setting the death signal.
      Reapply no-dump at image entry because exec can reset it. Never migrate
-     a running child into a group as a substitute for atomic placement.
+     a child from outside, or once it runs anything else.
      Read /proc membership and mountinfo, enable +memory through
      cgroup.subtree_control when requested, pin the group directory, sample
      memory.events before spawn, and recheck identity. Write 1 to cgroup.kill,

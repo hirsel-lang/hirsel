@@ -223,7 +223,7 @@ The [static consumer](tests/unified.c) and [parity suite](tests/driver/linux.hir
 link the runtime, pthreads and libc. Both stage the checked workspace
 and build the reader. Set `HIRSEL_LIBRARIES` to a prepared core directory and `HIRSEL` to
 select another compatible installed CLI. The live test
-requires IPv4 loopback, both reactor backends, clone3, pidfds, memfd exec,
+requires IPv4 loopback, both reactor backends, clone, pidfds, memfd exec,
 a user systemd manager delegating memory and pids, and self-sampling perf
 permission. There is no backend fallback. The main process exercises Exec
 clone/wait and supervises the separate [contained guest](hirsel-rt-contained/tests/guest.hirsel).

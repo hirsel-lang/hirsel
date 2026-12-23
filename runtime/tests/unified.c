@@ -180,7 +180,7 @@ static void containment(void) {
         assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     }
     assert(!hirsel_core_host_close(image));
-    puts("Exec clone3, delegated cgroup v2, RLIMIT_AS and pidfd reaping passed");
+    puts("Exec clone, delegated cgroup v2, RLIMIT_AS and pidfd reaping passed");
 }
 
 __attribute__((noinline)) uint32_t sample_crc(const uint8_t *bytes, size_t n) {

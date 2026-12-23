@@ -10,10 +10,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
-#include <sys/sendfile.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -58,7 +56,6 @@ extern Outcome hirsel_core_host_recv_bounded(Word, Word, Buffer *, Word, uint8_t
 extern Outcome hirsel_core_net_join(Word, Word, Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
 extern void hirsel_core_media_drop(Word, Word);
-extern Word hirsel_core_host_spawn(Word, Word, Word, Word, Word, Word, Word, Word, Word, Word, Word);
 
 static Word ok(Outcome r) {
     assert(!r.error && !r.status);
@@ -584,100 +581,6 @@ static void refuse_call(Word *input, unsigned call, unsigned code, Entry entry) 
     int status;
     assert(waitpid(child,&status,0) == child && !status);
 }
-
-static Word high(int fd) {
-    int copy = fcntl(fd,F_DUPFD_CLOEXEC,8);
-    assert(copy >= 8);
-    return copy;
-}
-
-// Runs cat on /proc/self/cgroup in `group`. Returns the error the child reported.
-static int host_spawn(int group, char *shown, size_t size) {
-    int file = memfd_create("cat",MFD_CLOEXEC|MFD_ALLOW_SEALING);
-    int from = open("/bin/cat",O_RDONLY|O_CLOEXEC);
-    struct stat st;
-    assert(file >= 0 && from >= 0 && !fstat(from,&st));
-    assert(sendfile(file,from,NULL,st.st_size) == st.st_size && !fchmod(file,0500));
-    assert(!fcntl(file,F_ADD_SEALS,F_SEAL_SEAL|F_SEAL_SHRINK|F_SEAL_GROW|F_SEAL_WRITE));
-    int out[2], report[2], null = open("/dev/null",O_RDWR|O_CLOEXEC);
-    assert(null >= 0 && !pipe2(out,O_CLOEXEC) && !pipe2(report,O_CLOEXEC));
-    Word sources[] = {high(null),high(out[1]),high(null),high(null),~0UL};
-    Word limits[] = {60,60,1 << 28,1 << 28,64,64};
-    char *argv[] = {"cat","/proc/self/cgroup",NULL}, *envp[] = {NULL};
-    int root = open("/",O_PATH|O_DIRECTORY|O_CLOEXEC), pidfd = -1;
-    Word image = high(file), cwd = high(root), sink = high(report[1]), buf[16];
-    Word pid = hirsel_core_host_spawn(image,cwd,sink,(Word)sources,(Word)limits,
-                                     group < 0 ? ~0UL : (Word)group,getpid(),
-                                     (Word)argv,(Word)envp,(Word)&pidfd,(Word)buf);
-    for (int i = 0; i < 4; ++i) close(sources[i]);
-    close(image); close(cwd); close(sink); close(out[1]); close(report[1]);
-    close(null); close(root); close(from); close(file);
-    if ((intptr_t)pid < 0) fprintf(stderr,"host spawn returned %ld\n",(long)pid);
-    assert((intptr_t)pid > 0 && pidfd >= 0);
-    int error = 0;
-    ssize_t n = read(report[0],&error,sizeof error);
-    assert(n == 0 || n == sizeof error);
-    size_t used = 0;
-    while ((n = read(out[0],shown+used,size-1-used)) > 0) used += n;
-    shown[used] = 0;
-    siginfo_t info = {0};
-    assert(!waitid(P_PIDFD,pidfd,&info,WEXITED));
-    assert(info.si_pid == (pid_t)pid && info.si_code == CLD_EXITED);
-    assert(info.si_status == (error ? 127 : 0));
-    close(pidfd); close(out[0]); close(report[0]);
-    return error;
-}
-
-static void group_path(char *path, size_t size) {
-    char row[4096];
-    FILE *file = fopen("/proc/self/cgroup","re");
-    assert(file);
-    *path = 0;
-    while (fgets(row,sizeof row,file))
-        if (!strncmp(row,"0::/",4)) {
-            row[strcspn(row,"\n")] = 0;
-            assert((size_t)snprintf(path,size,"%s",row+3) < size);
-        }
-    fclose(file);
-}
-
-static void host_spawns(bool filtered) {
-    pid_t child = fork();
-    assert(child >= 0);
-    if (!child) {
-        char own[4096], shown[8192], path[8192], want[8192];
-        if (filtered) refuse(SYS_clone3,ENOSYS);
-        group_path(own,sizeof own);
-        assert(!host_spawn(-1,shown,sizeof shown));
-        snprintf(want,sizeof want,"0::%s\n",own);
-        assert(strstr(shown,want));
-        snprintf(path,sizeof path,"/sys/fs/cgroup%s/hirsel-exec-%d",own,getpid());
-        if (mkdir(path,0700)) {
-            printf("SKIP host spawn into a cgroup: %s\n",strerror(errno));
-        } else {
-            int group = open(path,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-            assert(group >= 0 && !host_spawn(group,shown,sizeof shown));
-            snprintf(want,sizeof want,"0::%s%shirsel-exec-%d\n",own,own[1] ? "/" : "",getpid());
-            assert(strstr(shown,want));
-            assert(!close(group) && !rmdir(path));
-            puts(filtered ? "Host spawn entered its cgroup without clone3"
-                          : "Host spawn entered its cgroup");
-        }
-        if (filtered) {
-            char dir[] = "/tmp/hirsel-exec-test.XXXXXX";
-            assert(mkdtemp(dir));
-            int group = open(dir,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
-            assert(group >= 0 && host_spawn(group,shown,sizeof shown) == ENOENT && !*shown);
-            assert(!symlinkat("/dev/full",group,"cgroup.procs"));
-            assert(host_spawn(group,shown,sizeof shown) == ENOSPC && !*shown);
-            assert(!unlinkat(group,"cgroup.procs",0) && !close(group) && !rmdir(dir));
-        }
-        fflush(stdout);
-        _exit(0);
-    }
-    int status;
-    assert(waitpid(child,&status,0) == child && !status);
-}
 #endif
 
 static unsigned fd_count(void) {
@@ -721,8 +624,6 @@ int main(void) {
     no_children();
 #ifdef __x86_64__
     refuse_call(input,SYS_clone3,ENOSYS,launched);
-    host_spawns(false);
-    host_spawns(true);
 #endif
     assert(kill(descendant,0) == -1 && errno == ESRCH);
     load_binding("installed.binding","installed.hdata worker");

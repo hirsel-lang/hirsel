@@ -28,9 +28,11 @@ packed:
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	$(R) --runtime-build --target=linux-x86_64 --emit=obj $(HERE)/serve.hirsel > $(OUT)/state/serve.o
 	for suite in packed laws; do
-	    main=hirsel_core_test_platform
-	    if [[ $$suite == laws ]]; then main=hirsel_core_serving_tests; fi
-	    $(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $(HERE)/$$suite.hirsel > $(OUT)/$$suite.o
+	    main=hirsel_core_test_platform filter=
+	    if [[ $$suite == laws ]]; then
+	        main=hirsel_core_serving_tests filter=runtime/hirsel-rt-host/tests/filter.hirsel
+	    fi
+	    $(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $$filter $(HERE)/$$suite.hirsel > $(OUT)/$$suite.o
 	    $(R) --runtime-link --target=linux-x86_64 --emit=program $$main $(OUT)/$$suite.o > $(OUT)/$$suite
 	    chmod 500 $(OUT)/$$suite
 	done
