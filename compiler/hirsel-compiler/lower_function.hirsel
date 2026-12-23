@@ -22,11 +22,14 @@ pub type Connections: plain + key = NoConnections | LocalConnections | HostedCon
 /// release and copy bodies the bodies so far name. `known[f]` lists the result words, by
 /// index and bits, that every return of function `f` gives as the same constant or that no
 /// caller reads; `f` returns only its other words, and its callers rebuild the listed ones.
+/// An index marked `FUNCTION_NUMBER` lists a function's number, and `function_ids` says which
+/// function that is in any build.
 /// `read[f]` masks the words of its result that callers read.
 pub type Program {
     helpers: List[(u8, u32)],
     lines: List[check.FileLines],
     known: List[List[(u32, u64)]],
+    function_ids: Map[u32, Inline[u32, 8]],
     read: List[u64],
     header_counts: List[u64],
     // Functions whose direct `View[T]` return (>2 words) is lowered as an 8-byte pointer.
@@ -83,6 +86,7 @@ fn blank() -> Program {
         helpers: ir.empty_list(),
         lines: ir.empty_list(),
         known: ir.empty_list(),
+        function_ids: map.new(),
         read: ir.empty_list(),
         header_counts: ir.empty_list(),
         view_ptrs: ir.empty_list(),
@@ -1045,6 +1049,8 @@ type Probe: codec {
     body: Option[Inline[u32, 8]],
     // The words every return gives as one constant, whoever reads them.
     same: List[(u32, u64)],
+    // The functions whose numbers `same` lists, each by its place here.
+    functions: List[Inline[u32, 8]],
     callees: List[Inline[u32, 8]],
     // What `native.planned` gave for the callees when this probe lowered.
     seen: Option[Inline[u32, 8]],
@@ -1612,11 +1618,14 @@ pub fn plan_bodies(
                         if let Some(
                             take resolved_callees,
                         ) = resolve_probe_callees(lidx, saved.callees) {
-                            if native.planned(p, check.NONE, resolved_callees) == saved.seen {
-                                let words = left_out(saved.same, p.read[i], width[i])
+                            let same_words = numbered_words(lidx, saved)
+                            if same_words != None
+                                && native.planned(p, check.NONE, resolved_callees) == saved.seen {
+                                let same_words = option.unwrap_or(take same_words, ir.empty_list())
+                                let words = left_out(same_words, p.read[i], width[i])
                                 replayed_row = Some(ObservedProbe(
                                     body: saved.body,
-                                    same: ir.dup(saved.same),
+                                    same: take same_words,
                                     words: take words,
                                     callees: take resolved_callees,
                                     seen: saved.seen,
@@ -1656,13 +1665,17 @@ pub fn plan_bodies(
         unread[i] = ir.dup(row.words)
         if next < limit {
             if let Some(fn_key) = cid {
-                if let Some(take callee_keys) = save_probe_callees(lidx, row.callees) {
+                if let (
+                    Some(take callee_keys),
+                    Some((take same_words, take functions)),
+                ) = (save_probe_callees(lidx, row.callees), named_words(lidx, row.same)) {
                     ir.map_insert(
                         mut current.rows,
                         fn_key,
                         Probe(
                             body: row.body,
-                            same: ir.dup(row.same),
+                            same: take same_words,
+                            functions: take functions,
                             callees: take callee_keys,
                             seen: row.seen,
                             indexed: row.indexed,
@@ -1676,7 +1689,7 @@ pub fn plan_bodies(
         if !settled {
             continue
         }
-        p.known[i] = replace(mut unread[i], ir.empty_list())
+        settle_words(lidx, mut p, i, replace(mut unread[i], ir.empty_list()))
         open[i] = false
         if !constant {
             continue
@@ -1693,7 +1706,7 @@ pub fn plan_bodies(
     // These waited for constants of a callee that has none.
     for i in 0u64 .. n {
         if open[i] {
-            p.known[i] = replace(mut unread[i], ir.empty_list())
+            settle_words(lidx, mut p, i, replace(mut unread[i], ir.empty_list()))
         }
     }
     p.bodies = Reached
@@ -1706,7 +1719,53 @@ const SAME: u8 = 1
 
 const VARIES: u8 = 2
 
-// The result words, of `n`, that every return of `b` gives as one constant. A block
+// Which result word a row of `Program.known` lists.
+fn known_at(row: (u32, u64)) -> u64 {
+    int.widen(row.0 & ~FUNCTION_NUMBER)
+}
+
+// Function `i` leaves out `words`.
+fn settle_words(lidx: check.LoweringIndex, mut p: Program, i: u64, take words: List[(u32, u64)]) {
+    for (at, bits) in words {
+        if at >= FUNCTION_NUMBER {
+            if let Some(id) = check.fn_canonical_id(lidx, bits) {
+                ir.map_insert(mut p.function_ids, ir.narrow(bits), id)
+            }
+        }
+    }
+    p.known[i] = words
+}
+
+// `same` with each function's number replaced by its place in the second list.
+fn named_words(
+    lidx: check.LoweringIndex,
+    same: List[(u32, u64)],
+) -> Option[(List[(u32, u64)], List[Inline[u32, 8]])] {
+    let mut out = ir.dup(same)
+    let mut functions: List[Inline[u32, 8]] = ir.empty_list()
+    for k in 0u64 .. list.len(out) {
+        if out[k].0 >= FUNCTION_NUMBER {
+            let id = check.fn_canonical_id(lidx, out[k].1)?
+            out[k] = (out[k].0, list.len(functions))
+            ir.push(mut functions, id)
+        }
+    }
+    Some((take out, take functions))
+}
+
+fn numbered_words(lidx: check.LoweringIndex, saved: Probe) -> Option[List[(u32, u64)]] {
+    let mut out = ir.dup(saved.same)
+    for k in 0u64 .. list.len(out) {
+        if out[k].0 >= FUNCTION_NUMBER {
+            let id = list.get(saved.functions, out[k].1)?
+            out[k] = (out[k].0, int.widen(check.resolve_fn_id(lidx, id)?))
+        }
+    }
+    Some(take out)
+}
+
+// The result words, of `n`, that every return of `b` gives as one constant, or as the number
+// of one function. A block
 // parameter is constant when every edge into it passes that constant. The entry's
 // parameters and those of blocks a failure or a raise continues in vary. A value nothing
 // defines on a path to a return varies there.
@@ -1716,12 +1775,22 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
     let mut bits: List[u64] = ir.empty_list()
     ir.fill(mut state, count, UNSEEN)
     ir.fill(mut bits, count, 0u64)
+    let mut mark: List[u32] = ir.empty_list()
+    ir.fill(mut mark, count, 0u32)
     vary_params(b, 0, mut state)
     for k in 0u64 .. list.len(b.insts) {
         let inst = b.insts[k]
         if let ir.Const(result: r, bits: x) = inst {
             state[ir.value_name(r)] = SAME
             bits[ir.value_name(r)] = x
+        } else if let ir.Literal(
+            result: r,
+            literal: literal,
+            ..,
+        ) = inst && literal >= FUNCTION_NUMBER {
+            state[ir.value_name(r)] = SAME
+            bits[ir.value_name(r)] = int.widen(literal ^ FUNCTION_NUMBER)
+            mark[ir.value_name(r)] = FUNCTION_NUMBER
         } else {
             let mut uses: List[u64] = ir.empty_list()
             let mut defs: List[u64] = ir.empty_list()
@@ -1753,11 +1822,13 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
                 if state[a] == UNSEEN || state[q] == VARIES {
                     continue
                 }
-                if state[a] == VARIES || state[q] == SAME && bits[q] != bits[a] {
+                if state[a] == VARIES
+                    || state[q] == SAME && (bits[q] != bits[a] || mark[q] != mark[a]) {
                     state[q] = VARIES
                 } else if state[q] == UNSEEN {
                     state[q] = SAME
                     bits[q] = bits[a]
+                    mark[q] = mark[a]
                 } else {
                     continue
                 }
@@ -1769,6 +1840,8 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
     let mut word_bits: List[u64] = ir.empty_list()
     ir.fill(mut word, n, UNSEEN)
     ir.fill(mut word_bits, n, 0u64)
+    let mut word_mark: List[u32] = ir.empty_list()
+    ir.fill(mut word_mark, n, 0u32)
     let mut returns = 0u64
     for t in 0u64 .. list.len(b.blocks) {
         let ir.Return(r) = b.blocks[t].term else {
@@ -1780,18 +1853,20 @@ fn agreed(b: ir.Body, n: u64) -> List[(u32, u64)] {
         returns += 1
         for j in 0u64 .. n {
             let v = ir.value_name(b.pool[int.widen(r.start) + j])
-            if state[v] != SAME || word[j] == SAME && word_bits[j] != bits[v] {
+            if state[v] != SAME
+                || word[j] == SAME && (word_bits[j] != bits[v] || word_mark[j] != mark[v]) {
                 word[j] = VARIES
             } else if word[j] == UNSEEN {
                 word[j] = SAME
                 word_bits[j] = bits[v]
+                word_mark[j] = mark[v]
             }
         }
     }
     let mut out: List[(u32, u64)] = ir.empty_list()
     for j in 0u64 .. n {
         if word[j] == SAME {
-            ir.push(mut out, (ir.narrow(j), word_bits[j]))
+            ir.push(mut out, (ir.narrow(j) | word_mark[j], word_bits[j]))
         }
     }
     if returns == 0 {
@@ -2035,7 +2110,7 @@ fn ret(m: source.syntax.Module, c: check.Checked, mut l: Lower, r: List[ir.Value
         let mut rest: List[ir.ValueId] = ir.empty_list()
         let mut k = 0u64
         for j in 0u64 .. list.len(values) {
-            if k < list.len(l.own) && int.widen(l.own[k].0) == j {
+            if k < list.len(l.own) && known_at(l.own[k]) == j {
                 k += 1
             } else {
                 ir.push(mut rest, values[j])

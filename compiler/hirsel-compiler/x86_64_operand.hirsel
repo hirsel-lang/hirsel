@@ -54,6 +54,7 @@ fn words_held(p: machine.Plan, ops: List[machine.Op], j: u64, mut held: List[u64
             | machine.Wide(..)
             | machine.Cmp(..)
             | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
             | machine.TestBit(..)
             | machine.Test(..)
             | machine.Select(..)
@@ -282,10 +283,14 @@ fn forked(ops: List[machine.Op]) -> bool {
     false
 }
 
-// The words registers are known to hold, one bit of `known` per register.
+// The words registers are known to hold, one bit of `known` per register, and one of
+// `functions` per register that holds the number of a function, which is `named` with its
+// place in this build.
 type Words {
     known: u64,
-    bits: List[u64]
+    bits: List[u64],
+    functions: u64,
+    named: List[(u32, u32)]
 }
 
 fn word_in(w: Words, r: u8) -> Option[u64] {
@@ -299,6 +304,15 @@ fn word_in(w: Words, r: u8) -> Option[u64] {
 fn immediate_in(w: Words, r: u8) -> Option[i32] {
     let signed: i64 = int.truncate(word_in(w, r)?)
     int.try_narrow(signed)
+}
+
+// A comparison of `left` with the function's number register `r` holds, if it holds one.
+fn compared_function(w: Words, left: u8, r: u8) -> Option[machine.Op] {
+    if w.functions & reg_bit(r) == 0 {
+        return None
+    }
+    let (literal, placed) = w.named[int.widen(r)]
+    Some(machine.CmpLiteral(left: left, literal: literal, placed: placed))
 }
 
 // The register op `o` writes and the word it leaves there, when all it reads is known.
@@ -436,10 +450,12 @@ fn push_extend(mut out: List[machine.Op], d: u8, width: u8, signed: bool) {
 fn low_immediate(mut out: List[machine.Op], w: Words, d: u8) {
     let mut at = list.len(out)
     while at > 0
-        && (match out[at - 1] {
-            machine.Imm(dst: r, ..) => r != d,
-            _ => silent(out[at - 1]),
-        }) {
+        && (
+            match out[at - 1] {
+                machine.Imm(dst: r, ..) => r != d,
+                _ => silent(out[at - 1]),
+            }
+        ) {
         at -= 1
     }
     if at == 0 {
@@ -475,11 +491,13 @@ fn push_shift(mut out: List[machine.Op], op: machine.ShiftOp, d: u8, count: u8) 
     }
     let mut at = list.len(out)
     while at > 0
-        && (match out[at - 1] {
-            machine.Imm(dst: r, ..) => r != d,
-            machine.Move(dst: to, src: from) => to != machine.Reg(d) && from != machine.Reg(d),
-            _ => silent(out[at - 1]),
-        }) {
+        && (
+            match out[at - 1] {
+                machine.Imm(dst: r, ..) => r != d,
+                machine.Move(dst: to, src: from) => to != machine.Reg(d) && from != machine.Reg(d),
+                _ => silent(out[at - 1]),
+            }
+        ) {
         at -= 1
     }
     if at > 0 {
@@ -545,8 +563,9 @@ fn push_compared(mut out: List[machine.Op], left: u8, n: i32) {
 
 fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
     let mut out: List[machine.Op] = list.with_capacity(list.len(ops))
-    let mut w = Words(known: 0, bits: ir.empty_list())
+    let mut w = Words(known: 0, bits: ir.empty_list(), functions: 0, named: ir.empty_list())
     ir.fill(mut w.bits, 16, 0)
+    ir.fill(mut w.named, 16, (0, 0))
     // The last comparison was turned round, so what reads its flags is too.
     let mut turned = false
     let mut settled: Option[u64] = None
@@ -558,6 +577,10 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
             ir.push(mut out, ops[j])
             continue
         }
+        if w.functions != 0 {
+            let (_, written) = reg_effect(p, ops, j)
+            w.functions = w.functions & ~written
+        }
         if let Some((d, bits)) = settled_word(w, ops[j]) && flags_dead(ops, j) {
             push_word(mut out, mut w, d, bits)
             continue
@@ -568,6 +591,17 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
         match ops[j] {
             machine.Imm(dst: d, bits: bits) if d < 16 => {
                 push_word(mut out, mut w, d, bits)
+                continue
+            }
+            machine.Literal(
+                dst: d,
+                literal: literal,
+                placed: placed,
+            ) if d < 16 && literal >= lower.FUNCTION_NUMBER => {
+                ir.push(mut out, ops[j])
+                w.known = w.known & ~reg_bit(d)
+                w.functions = w.functions | reg_bit(d)
+                w.named[int.widen(d)] = (literal, placed)
                 continue
             }
             machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if d < 16 && s < 16 => {
@@ -598,6 +632,13 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
                 } else if let Some(n) = immediate_in(w, l) {
                     turned = true
                     push_compared(mut out, r, n)
+                    folded = true
+                } else if let Some(compared) = compared_function(w, l, r) {
+                    ir.push(mut out, compared)
+                    folded = true
+                } else if let Some(compared) = compared_function(w, r, l) {
+                    turned = true
+                    ir.push(mut out, compared)
                     folded = true
                 }
             }
@@ -693,9 +734,11 @@ fn fold_block(p: machine.Plan, ops: List[machine.Op]) -> List[machine.Op] {
         match ops[j] {
             machine.Lea(dst: d, ..) => {
                 w.known = w.known & ~reg_bit(d)
+                w.functions = w.functions & ~reg_bit(d)
             }
             machine.Field(..) => {
                 w.known = w.known & ~reg_bit(machine.R10)
+                w.functions = w.functions & ~reg_bit(machine.R10)
             }
             _ => {}
         }
@@ -707,7 +750,7 @@ fn fold_immediates(mut p: machine.Plan) {
     for i in 0u64 .. list.len(p.blocks) {
         let mut constant = false
         for o in view p.blocks[i].ops {
-            if let machine.Imm(..) = o {
+            if let machine.Imm(..) | machine.Literal(..) = o {
                 constant = true
                 break
             }
