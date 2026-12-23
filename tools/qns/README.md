@@ -17,9 +17,9 @@ The gate has six modes.
 - `h3spec` builds the HTTP/3 endpoint and runs h3spec 0.1.15 against it.
 - `h2spec` runs h2spec 2.6.0 in strict mode against the HTTP/2 endpoint built
   and pinned by Linux CI. Its two Exec profiles bind the server and client
-  binaries. All 147 cases must run. Only `generic/5/15` and `http2/6.10/1`
-  must fail because the client assumes a 4096-byte dynamic table after
-  negotiating a 128-byte limit.
+  binaries. All 147 cases must pass without skips. The stream concurrency
+  case runs on a fresh endpoint so other connections cannot consume its
+  advertised capacity.
 
 ## How an interop cell passes
 

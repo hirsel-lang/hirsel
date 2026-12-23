@@ -36,12 +36,18 @@ fn h2_section(s: String) -> bool {
     s != ""
 }
 
-fn h2_strict(text: String) -> Result[(), String] {
+const H2_CONCURRENCY: String = "http2/5.1.2/1"
+
+fn h2_strict(text: String, concurrency: bool) -> Result[(), String] {
+    let count = if concurrency {
+        1u64
+    } else {
+        146u64
+    }
     let mut root = ""
     let mut section = ""
     let mut indent = 0u64
     let mut ids: List[String] = []
-    let mut failures: List[String] = []
     let mut ended = false
     let mut summary = false
     for raw in lines(text) {
@@ -52,7 +58,7 @@ fn h2_strict(text: String) -> Result[(), String] {
         }
         if ended {
             if string.ends_with(part, " failed") && string.contains(part, " tests, ") {
-                if summary || part != "147 tests, 145 passed, 0 skipped, 2 failed" {
+                if summary || part != "\(count) tests, \(count) passed, 0 skipped, 0 failed" {
                     return Error("unexpected h2spec summary: \(part)")
                 }
                 summary = true
@@ -99,29 +105,38 @@ fn h2_strict(text: String) -> Result[(), String] {
             continue
         }
         let id = "\(root)/\(section)/\(n)"
+        if (id == H2_CONCURRENCY) != concurrency {
+            return Error("unexpected h2spec case \(id)")
+        }
         if list.contains(ids, id) {
             return Error("duplicate h2spec case \(id)")
         }
         if mark == "×" {
-            list.push(mut failures, clone(id))
+            return Error("failed h2spec case \(id)")
         } else if mark != "✔" {
             return Error("skipped or unknown h2spec case \(id)")
         }
         list.push(mut ids, take id)
     }
-    if !summary || list.len(ids) != 147 {
-        return Error("incomplete h2spec results (\(list.len(ids))/147)")
-    }
-    // Both upstream cases assume a 4096-byte dynamic table despite the negotiated 128:
-    // generic sends an oversized table update, CONTINUATION references an evicted entry.
-    list.sort_ordered(mut failures)
-    if failures != ["generic/5/15", "http2/6.10/1"] {
-        return Error("unexpected h2spec failure set: \(joined(failures, ", "))")
+    if !summary || list.len(ids) != count {
+        return Error("incomplete h2spec results (\(list.len(ids))/\(count))")
     }
     Ok(())
 }
 
 fn h2spec_gate(g: Gate) -> u8 waits {
+    // The concurrency case needs every advertised stream at once. A closing
+    // connection from another case can still occupy the shared Front mailbox.
+    let limit = h2spec_part(g, true)
+    let rest = h2spec_part(g, false)
+    if limit != 0 || rest != 0 {
+        return 1
+    }
+    say(g, "h2spec 2.6.0: 147/147 strict passed, zero skips")
+    0
+}
+
+fn h2spec_part(g: Gate, concurrency: bool) -> u8 waits {
     let mut s = match serve(g, [], 8) {
         Ok(take server) => take server,
         Error(m) => return h2_fail(g, m, "HTTP/2 endpoint did not start"),
@@ -129,18 +144,42 @@ fn h2spec_gate(g: Gate) -> u8 waits {
     let port = int.parse_uint(s.port, 10)
     if let Ok(p) = port {
         if p > 0 && p <= 65535 {
-            let argv: List[
+            let mut argv: List[
                 String,
             ] = ["--strict", "-t", "-k", "-h", "localhost", "-p", clone(s.port), "-o", "5"]
+            if concurrency {
+                list.push(mut argv, H2_CONCURRENCY)
+            } else {
+                for section in [
+                    "generic",
+                    "http2/3",
+                    "http2/4",
+                    "http2/5.1.1",
+                    "http2/5.3",
+                    "http2/5.4",
+                    "http2/5.5",
+                    "http2/6",
+                    "http2/7",
+                    "http2/8",
+                    "hpack",
+                ] {
+                    list.push(mut argv, clone(section))
+                }
+                for n in 1u64 .. 14u64 {
+                    list.push(mut argv, "http2/5.1/\(n)")
+                }
+            }
             let r = run_beside(g, "h2spec", argv, "work", "", 900, mut s.child)
             let (_, log) = stop(g, take s)
-            if r.code == None {
-                return h2_fail(g, r.err, "h2spec did not finish")
+            if r.code != Some(0) {
+                return h2_fail(
+                    g, "\(tail(r.out, 4000))\n\(r.err)\n\(tail(log, 4000))",
+                    "h2spec did not exit successfully",
+                )
             }
-            if let Error(m) = h2_strict(r.out) {
+            if let Error(m) = h2_strict(r.out, concurrency) {
                 return h2_fail(g, "\(tail(r.out, 4000))\n\(r.err)\n\(tail(log, 4000))", m)
             }
-            say(g, "h2spec 2.6.0: 145/147 strict passed, two known HPACK failures, zero skips")
             return 0
         }
     }
