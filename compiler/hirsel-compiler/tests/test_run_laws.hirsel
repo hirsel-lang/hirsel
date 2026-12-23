@@ -883,7 +883,8 @@ fn capture_cone_digests(raw: Bytes, selected: List[String]) -> Map[String, Bytes
     let Ok(take c) = check.check_entry(mut m, Some(entry)) else {
         fail("check")
     }
-    check.test_pass_digests(m, c, selected)
+    let mut refused: Map[String, String] = map.new()
+    check.test_pass_digests(m, c, selected, mut refused)
 }
 
 @test
@@ -944,18 +945,22 @@ fn test_pass_digests_track_reaching_cone_and_match_full_and_exact() {
     let Ok(take cc) = check.check_entry(mut cm, Some(ce)) else {
         fail("check cap")
     }
-    assert(map.is_empty(check.test_pass_digests(cm, cc, ["local/demo@1/laws/takes_out"])))
+    let mut refused: Map[String, String] = map.new()
+    let none = check.test_pass_digests(cm, cc, ["local/demo@1/laws/takes_out"], mut refused)
+    assert(map.is_empty(none))
 }
 
 // The digests of `laws`, whether its launch runs a scheduler or not.
 fn live_cone_digests(laws: String, selected: List[String]) -> (bool, Map[String, Bytes]) {
-    granted_cone_digests("", laws, selected)
+    let mut refused: Map[String, String] = map.new()
+    granted_cone_digests("", laws, selected, mut refused)
 }
 
 fn granted_cone_digests(
     grants: String,
     laws: String,
     selected: List[String],
+    mut refused: Map[String, String],
 ) -> (bool, Map[String, Bytes]) {
     let input = result.unwrap(check.member_test_input(run_capture(grants, "", laws), ".", b""))
     let mut next = check.source_reads(false)
@@ -971,7 +976,7 @@ fn granted_cone_digests(
     let Ok(take c) = check.check_entry(mut m, Some(entry)) else {
         fail("check \(laws)")
     }
-    (check.task_root(c), check.test_pass_digests(m, c, selected))
+    (check.task_root(c), check.test_pass_digests(m, c, selected, mut refused))
 }
 
 // A caught failure hands a program the line it came from.
@@ -1031,6 +1036,20 @@ fn test_pass_digests_judge_a_scheduled_launch_by_what_each_test_reaches() {
             fail("a digest for \(body)")
         }
     }
+    // Each test that reaches a refused operation is told the function that has it.
+    let shared = "\(pure)fn deep() { let rng = provide.random(7) }\nfn mid() { deep() }\n@test\nfn t1() { mid() }\n@test\nfn t2() { deep() }\n"
+    let mut blamed: Map[String, String] = map.new()
+    let n2 = "local/demo@1/laws/t2"
+    let _ = granted_cone_digests("", shared, [clone(n0), clone(n1), clone(n2)], mut blamed)
+    assert(map.len(blamed) == 2)
+    for name in [clone(n1), n2] {
+        let Some(why) = map.get(blamed, name) else {
+            fail("no reason for \(name)")
+        }
+        if !string.ends_with(why, " in local/demo@1/laws/deep") {
+            fail(why)
+        }
+    }
     // A test that takes `Tasks` has no digest itself. One handed a grant or a stream leaves the
     // whole launch without any.
     for (
@@ -1045,7 +1064,8 @@ fn test_pass_digests_judge_a_scheduled_launch_by_what_each_test_reaches() {
         ("Dir(\".\")", "root: Dir", false),
     ] {
         let laws = "\(pure)@test\nfn t1(\(param)) { assert(hot() == 10) }\n"
-        let (_, both) = granted_cone_digests(grants, laws, [clone(n0), clone(n1)])
+        let mut refused: Map[String, String] = map.new()
+        let (_, both) = granted_cone_digests(grants, laws, [clone(n0), clone(n1)], mut refused)
         if option.is_some(map.get(both, n0)) != kept || option.is_some(map.get(both, n1)) {
             fail("wrong digests beside \(param)")
         }
@@ -1059,6 +1079,42 @@ fn test_pass_digests_judge_a_scheduled_launch_by_what_each_test_reaches() {
         let (_, both) = live_cone_digests(laws, [clone(n0), clone(n1)])
         if option.is_none(map.get(both, n1)) {
             fail("no digest for \(body)")
+        }
+    }
+    // A function reached only through a `StaticFn` is an input like any other, and so is one that
+    // writes a region value in place.
+    let written =
+        #|@compact(u32) type J = Null | Arr(IndexedSpan[J])
+        #|fn far[in r](take w: Writer[J, in r]) -> Result[Child[J], BuildError] {
+        #|    emit(take w, Arr(emit(fn(take xs: Writer[IndexedSpan[J], in r]) -> Result[Child[IndexedSpan[J]], BuildError] {
+        #|        for _ in 0u64 .. 1 {
+        #|            writer.append(mut xs, fn(take x: Writer[J, in r]) -> Result[Child[J], BuildError] { emit(take x, Null) })?
+        #|        }
+        #|        writer.close(take xs)
+        #|    })))
+        #|}
+        #|@test
+        #|fn t1() {
+        #|    region r {
+        #|        let made = build_stream_in(r, bytes 256, fn(take w: Writer[J, in r]) -> Result[Child[J], BuildError] { far(take w) })
+        #|        let Ok(take built) = take made else { fail("build") }
+        #|        match finish(take built) { Arr(xs) => assert(seq.len(xs) == 1), Null => fail("no array") }
+        #|    }
+        #|}
+        #|
+    let far =
+        "fn far(n: u64) -> u64 { n + 1 }\nfn via(f: StaticFn[fn(u64) -> u64]) -> u64 { (code.callable(f))(1) }\n@test\nfn t1() { assert(via(code.describe(far)) > 0) }\n"
+    for (laws, from, to) in [(far, "n + 1", "n + 2"), (written, "0u64 .. 1", "0u64 .. 2")] {
+        let held = "\(pure)\(laws)"
+        let mut blamed: Map[String, String] = map.new()
+        let (_, first) = granted_cone_digests("", held, [clone(n0), clone(n1)], mut blamed)
+        let (_, second) = live_cone_digests(swap(held, from, to), [clone(n0), clone(n1)])
+        assert(map.get(second, n0) == Some(d0))
+        if let Some(why) = map.get(blamed, n1) {
+            fail(why)
+        }
+        if map.get(first, n1) == map.get(second, n1) {
+            fail("an edit left the digest of \(laws)")
         }
     }
     let edited = "\(spare)fn hot() -> u64 { 11u64 }\n\(test)"
@@ -1115,6 +1171,57 @@ fn test_pass_digests_track_constants_and_layouts() {
     assert(map.get(bound, names[0]) != Some(d0))
     let moved = check_cone_digests(table_laws("abc", "one", "", "a much longer literal"), names)
     assert(map.get(moved, names[0]) == Some(d0))
+}
+
+// A digest covers the whole layout of a compact value, as an unread field moves those after it.
+@test
+fn test_pass_digests_track_compact_layouts() {
+    let name = "local/demo@1/laws/t0"
+    let hop =
+        #|@compact(u16) type Leaf { n: u8, k: u16 }
+        #|@compact(u16) type C = Stop(u8) | Name(Text) | Hop(Link[Leaf]) | All(IndexedSpan[C])
+        #|fn last(x: C) -> u64 {
+        #|    match x {
+        #|        Stop(n) => int.widen(n),
+        #|        Name(t) => text.len(t),
+        #|        Hop(next) => int.widen(next.k),
+        #|        All(xs) => seq.len(xs),
+        #|    }
+        #|}
+        #|@test
+        #|fn t0() {
+        #|    region r {
+        #|        let b = build_in(r, bytes 64, fn(mut d: Dest[C]) -> Result[Child[C], BuildError] {
+        #|            dest.put(mut d, Stop(1))
+        #|        })
+        #|        let Ok(take built) = take b else { fail("build") }
+        #|        assert(last(finish(take built)) == 1)
+        #|    }
+        #|}
+        #|
+    for (
+        laws,
+        from,
+        to,
+    ) in [
+        (clone(hop), "", ""),
+        (clone(hop), "n: u8, k", "n: u32, k"),
+        (clone(hop), "(u16) type Leaf", "(u32) type Leaf"),
+        (hop, "Stop(u8) | Name(Text)", "Name(Text) | Stop(u8)"),
+    ] {
+        let mut before = check_cone_digests(laws, [clone(name)])
+        let Some(first) = map.remove(mut before, name) else {
+            fail("no digest: \(laws)")
+        }
+        let mut edited = "fn outside() -> u64 { 1 }\n\(laws)"
+        if !string.is_empty(from) {
+            edited = swap(laws, from, to)
+            assert(edited != laws)
+        }
+        let after = check_cone_digests(edited, [clone(name)])
+        assert(option.is_some(map.get(after, name)))
+        assert((map.get(after, name) == Some(view first)) == string.is_empty(from))
+    }
 }
 
 // The recipe of the one selected test, function by function.

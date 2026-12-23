@@ -881,6 +881,8 @@ type TestStore {
     passes: Map[String, Bytes],
     // What builds of this capture settled, by test name hash: its key, or empty for none.
     index: Map[Bytes, Bytes],
+    // Why a test has no recorded pass, by name, once this build knows.
+    missed: Map[String, String],
     // Whether `index` covers every selected test.
     indexed: bool,
     // Each selected test's restored pass, in selection order. A None row still has to run.
@@ -948,6 +950,7 @@ fn test_store(
         member: "",
         passes: map.new(),
         index: map.new(),
+        missed: map.new(),
         indexed: false,
         restored: [],
         covering: clone(opts.covering),
@@ -1184,7 +1187,94 @@ fn keys_settled(store: Option[TestStore]) -> bool {
     }
 }
 
+// The inputs of every pass of a launch, as a miss names the first that changed.
+fn pass_inputs(
+    launcher: Launcher,
+    request: Request,
+    opts: driver.TestOptions,
+) -> List[Bytes] waits {
+    let mut tools = writer_identity()
+    for pin in [
+        standard_pin(),
+        shell_pin(),
+        tasks_shell_pin(),
+        launcher_shell_pin(),
+        recording_shell_pin(),
+        descriptor_pin(),
+    ] {
+        list.append(mut tools, standalone.sha256_bytes(pin))
+    }
+    let cpu = option.unwrap_or(selectable_features(opts.native.triple), "")
+    let target = "\(compiler_flags_core.native_identity(opts.native))/\(cpu)"
+    let whole = option.unwrap_or(pass_base_identity(launcher, request, opts), "")
+    [
+        standalone.sha256_bytes(tools),
+        standalone.sha256_bytes(string.as_bytes(target)),
+        standalone.sha256_bytes(sorted_text(opts.grants)),
+        standalone.sha256_bytes(string.as_bytes(whole)),
+    ]
+}
+
+// Names what changed since each test of this package was last judged, never its value. One record
+// per package holds a row per test: the starts of its name's hash, of each input and of its digest.
+fn note_moved(mut store: TestStore, inputs: List[Bytes], digests: Map[String, Bytes]) waits {
+    let short = 8u64
+    let row_size = short * (list.len(inputs) + 2)
+    let parts = ["compiler", "target", "grants", "options", "sources"]
+    let key = standalone.sha256_bytes(string.as_bytes("\(hex_lower(store.scope))/\(store.member)"))
+    let scope = standalone.sha256_bytes(b"hirsel.test.pass.inputs.v1")
+    let mut rows: Map[Bytes, Bytes] = map.new()
+    if let Ok(Some((body, _))) = self_host.cache_lookup_quiet(store.cache, scope, key) {
+        if list.len(body) % row_size == 0 {
+            let mut at = 0u64
+            while at < list.len(body) {
+                map.insert(
+                    mut rows,
+                    clone(list.slice(body, at, at + short)),
+                    clone(list.slice(body, at + short, at + row_size)),
+                )
+                at += row_size
+            }
+        }
+    }
+    let mut moved = false
+    for (name, digest) in digests {
+        let mut row: Bytes = []
+        for input in inputs {
+            list.append(mut row, list.slice(input, 0, short))
+        }
+        list.append(mut row, list.slice(digest, 0, short))
+        let id = clone(list.slice(pass_index_row(name), 0, short))
+        let mut why: String = "first_run"
+        if let Some(last) = map.get(rows, id) {
+            why = "not_recorded"
+            for i in 0u64 .. list.len(inputs) + 1 {
+                if list.slice(last, i * short, (i + 1) * short)
+                    != list.slice(row, i * short, (i + 1) * short) {
+                    why = clone(parts[i])
+                    break
+                }
+            }
+        }
+        map.insert(mut store.missed, clone(name), clone(why))
+        if why != "not_recorded" {
+            moved = true
+            map.insert(mut rows, take id, take row)
+        }
+    }
+    if !moved || !store.write {
+        return
+    }
+    let mut body: Bytes = list.with_capacity(map.len(rows) * row_size)
+    for (id, row) in rows {
+        list.append(mut body, id)
+        list.append(mut body, row)
+    }
+    let _ = self_host.cache_store(store.cache, scope, key, body)
+}
+
 fn bind_test_pass_keys(
+    launcher: Launcher,
     request: Request,
     m: source.syntax.Module,
     checked: check.Checked,
@@ -1225,7 +1315,12 @@ fn bind_test_pass_keys(
         store = Some(take found)
         return false
     }
-    let digests = check.test_pass_digests(m, checked, names)
+    let mut refused: Map[String, String] = map.new()
+    let digests = check.test_pass_digests(m, checked, names, mut refused)
+    for (name, why) in refused {
+        map.insert(mut found.missed, clone(name), "refused: \(why)")
+    }
+    note_moved(mut found, pass_inputs(launcher, request, opts), digests)
     for name in names {
         if let Some(digest) = map.get(digests, name) {
             let key = semantic_pass_key(found, name, digest)

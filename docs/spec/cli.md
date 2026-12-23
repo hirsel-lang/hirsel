@@ -1757,7 +1757,7 @@ The caches of a test run in `result.cache` are all on `disk`:
 
 | Cache | A hit is | Reasons for a miss |
 | --- | --- | --- |
-| `test_passes` | A test answered by its recorded pass. | `not_recorded`, no pass of this test with this code is recorded. `coverage`, a recorded pass cannot give the coverage the run reports. |
+| `test_passes` | A test answered by its recorded pass. | The first input that changed since this test was last looked up: `compiler`, `target`, `grants`, `options` or `sources`. `first_run`, it never was. `not_recorded`, nothing changed but no pass is recorded, as after a failure. `refused: `, what the test reaches that keeps its passes from being recorded, and the function that has it. `uncacheable`, the tests take something that may not be reused, or an earlier run of the same sources refused them. `coverage`, a recorded pass cannot give the coverage the run reports. |
 | `test_binary` | A program that was already linked. | The first input that changed since these tests were last built: `compiler`, `target`, `grants`, `options` or `sources`. `first_run`, they never were. `evicted`, nothing changed but the program is gone. `pass_keys`, the program is kept, but this run must build once to record passes. `uncacheable`, the build may not be reused. `unavailable`, the cache cannot be opened. |
 | `member_check` | A package whose own bodies an earlier run checked. | `not_recorded` |
 | `selected_check` | A smaller check, of only what the chosen tests reach. | `refused: ` and the diagnostic. The full check ran instead. |

@@ -31,16 +31,35 @@ type PassHashState {
     decoder: Option[u64],
     site: String,
     sited: bool,
-    ok: bool
+    ok: bool,
+    // What the first refused construct of a function is.
+    why: String
 }
 
-fn pass_fail(mut s: PassHashState) {
+fn pass_fail(mut s: PassHashState, why: String) {
+    if s.ok {
+        s.why = ir.dup(why)
+    }
     s.ok = false
+}
+
+// How a refusal names the operation at `e`.
+fn operation_name(m: source.syntax.Module, e: u32, kind: u8) -> String {
+    if let Some(key) = card_member(m, e) {
+        return key
+    }
+    if kind == ISOLATE {
+        return ir.dup("isolate")
+    }
+    if kind == STEP_BOUND {
+        return ir.dup("bound steps")
+    }
+    "operation \(kind)"
 }
 
 // The core modules whose operations depend only on the values they are handed.
 const PASS_MODULES: String =
-    " arc rc box cell bytebuf char check columns core crc32 crc32c crc64nvme ct deque dest float indexed inline int list map option order result seq sha1 sha256 sha512 simd span string text "
+    " arc rc box cell bytebuf char check columns core crc32 crc32c crc64nvme ct deque dest float indexed inline int list map option order result seq sha1 sha256 sha512 simd span string text writer "
 
 fn pass_member(m: source.syntax.Module, e: u32, s: PassHashState) -> bool {
     if card_clone(m, e) {
@@ -51,6 +70,10 @@ fn pass_member(m: source.syntax.Module, e: u32, s: PassHashState) -> bool {
     }
     // Only a run that ends unrecorded can cancel a test that starts no task and bounds no steps.
     if key == "task.check_cancel" {
+        return true
+    }
+    // The function a `StaticFn` is made of is hashed where it is named.
+    if key == "code.describe" {
         return true
     }
     let Some(dot) = string.find(key, 0, ".") else {
@@ -69,7 +92,12 @@ fn pass_operation(m: source.syntax.Module, c: Checked, e: u32, mut s: PassHashSt
     if k == ISOLATE || k == STEP_BOUND {
         s.sited = true
     }
-    if !s.live || k == 0 || k == CLOSURE || k == FUNCTION_VALUE {
+    if !s.live
+        || k == 0
+        || k == CLOSURE
+        || k == FUNCTION_VALUE
+        || k == CODE_CALLABLE
+        || k == CODE_TYPE_TEXT {
         return
     }
     let member = k == LIBRARY_CALL
@@ -89,11 +117,12 @@ fn pass_operation(m: source.syntax.Module, c: Checked, e: u32, mut s: PassHashSt
         || clock_deadline(m, c.tys, k, c.target[at], c.types[at])
         || random_constructor(k, c.target[at], c.types[at])
         || k == RECORD && option.is_some(map.get(c.resource_grants, c.target[at])) {
-        pass_fail(mut s)
+        pass_fail(mut s, operation_name(m, e, k))
     }
 }
 
-// The types a scheduled launch hands out or a task shares.
+// The types a scheduled launch hands out or a task shares. A `Stream` row is a right to write one
+// region value, which only the code that opened the region gives.
 fn pass_live_type(c: Checked, t: u32) -> bool {
     if int.widen(t) < types.FIRST_COMPOSITE {
         return t > types.FLOAT_ERROR && t != types.UNIQUE
@@ -113,8 +142,7 @@ fn pass_live_type(c: Checked, t: u32) -> bool {
             | types.PublisherOf(_)
             | types.ReaderOf(_)
             | types.ServedOf(_)
-            | types.CallOf(_)
-            | types.Stream(..) => true,
+            | types.CallOf(_) => true,
         _ => false,
     }
 }
@@ -132,13 +160,13 @@ fn pass_fn_order(mut seen: Map[u32, u32], mut order: List[u32], id: u32) -> u32 
 fn hash_static_slice(c: Checked, mut s: PassHashState, cursor: u64) {
     let at = static_offset(cursor)
     if at + 8 > list.len(c.statics) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let n: u64 = int.widen(ir.word_le::[u32](c.statics, at))
     let end = at + 8 + ((n + 7) / 8) * 8
     if end > list.len(c.statics) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     put_u64(mut s.buf, end - at)
@@ -173,10 +201,41 @@ fn hash_pass_field(m: source.syntax.Module, f: source.syntax.FieldDef, mut s: Pa
     put_str(mut s.buf, default_text(m, f.default_value))
 }
 
+// No field of a compact declaration has a checked type. Its layout is what its type is spelled
+// with, and the layouts of the declarations that names.
+fn hash_pass_compact(
+    m: source.syntax.Module,
+    c: Checked,
+    unit: u32,
+    id: source.syntax.TypeId,
+    mut s: PassHashState,
+) {
+    let Some((u, n, args)) = named_in(m, unit, id) else {
+        pass_fail(mut s, "a compact field of an unnamed type")
+        return
+    }
+    if let Some(r) = record_in(m, u, n) {
+        put_u8(mut s.buf, 1)
+        hash_pass_record(m, c, r, mut s)
+    } else if let Some(x) = sum_in(m, u, n) {
+        put_u8(mut s.buf, 2)
+        hash_pass_sum(m, c, x, mut s)
+    } else if option.is_some(alias_in(m, u, n)) {
+        pass_fail(mut s, "a compact field of an unnamed type")
+    } else {
+        put_u8(mut s.buf, 0)
+        put_tok(mut s.buf, m, n)
+        put_u32(mut s.buf, args.len)
+        for k in low(args) .. high(args) {
+            hash_pass_compact(m, c, unit, m.type_args[k], mut s)
+        }
+    }
+}
+
 fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHashState) {
     let idx: u64 = int.widen(r)
     if idx >= list.len(m.records) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let rec = m.records[idx]
@@ -202,18 +261,22 @@ fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHash
     put_u32(mut s.buf, rec.fields.len)
     for k in low(rec.fields) .. high(rec.fields) {
         if k >= list.len(m.fields) || k >= list.len(c.field_ty) {
-            pass_fail(mut s)
+            pass_fail(mut s, "its checked form is incomplete")
             return
         }
         hash_optional_tok(mut s.buf, m, m.fields[k].name)
         put_bool(mut s.buf, m.fields[k].ty.anchor != source.syntax.NO_TOKEN)
         hash_pass_field(m, m.fields[k], mut s)
-        hash_pass_type(m, c, c.field_ty[k], mut s)
+        if rec.compact != source.syntax.NO_TOKEN {
+            hash_pass_compact(m, c, rec.unit, m.fields[k].ty, mut s)
+        } else {
+            hash_pass_type(m, c, c.field_ty[k], mut s)
+        }
     }
     if rec.validate != source.syntax.NO_TOKEN {
         match function_in(m, rec.unit, rec.validate) {
             Some(hook) => hash_pass_fn_ref(c, hook, mut s),
-            None => pass_fail(mut s),
+            None => pass_fail(mut s, "its checked form is incomplete"),
         }
     }
     if let Some(check) = c.chosen.store_check && r == check.db {
@@ -222,14 +285,14 @@ fn hash_pass_record(m: source.syntax.Module, c: Checked, r: u32, mut s: PassHash
     }
     if option.is_some(rec.finalizer) {
         // Custom resource finalizers are conservatively failed closed.
-        pass_fail(mut s)
+        pass_fail(mut s, "a type with a finalizer")
     }
 }
 
 fn hash_pass_sum(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
     let idx: u64 = int.widen(id)
     if idx >= list.len(m.sums) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let sum = m.sums[idx]
@@ -248,24 +311,30 @@ fn hash_pass_sum(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashSt
     put_u32(mut s.buf, sum.variants.len)
     for v in low(sum.variants) .. high(sum.variants) {
         if v >= list.len(m.variants) {
-            pass_fail(mut s)
+            pass_fail(mut s, "its checked form is incomplete")
             return
         }
         let vrow = m.variants[v]
         put_tok(mut s.buf, m, vrow.name)
         put_tok(mut s.buf, m, vrow.wire)
         put_u32(mut s.buf, vrow.previous.len)
-        for t in low(vrow.previous) .. high(vrow.previous) { put_tok(mut s.buf, m, ir.narrow(t)) }
+        for t in low(vrow.previous) .. high(vrow.previous) {
+            put_tok(mut s.buf, m, ir.narrow(t))
+        }
         put_bool(mut s.buf, vrow.removed != source.syntax.NO_TOKEN)
         put_u32(mut s.buf, vrow.fields.len)
         for k in low(vrow.fields) .. high(vrow.fields) {
             if k >= list.len(m.fields) || k >= list.len(c.field_ty) {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_tok(mut s.buf, m, m.fields[k].name)
             hash_pass_field(m, m.fields[k], mut s)
-            hash_pass_type(m, c, c.field_ty[k], mut s)
+            if sum.compact != source.syntax.NO_TOKEN {
+                hash_pass_compact(m, c, sum.unit, m.fields[k].ty, mut s)
+            } else {
+                hash_pass_type(m, c, c.field_ty[k], mut s)
+            }
         }
     }
 }
@@ -279,7 +348,7 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
         s.sited = true
     }
     if s.live && i < list.len(c.tys) && pass_live_type(c, t) {
-        pass_fail(mut s)
+        pass_fail(mut s, types.type_text(m, c.tys, t))
         return
     }
     if i < types.FIRST_COMPOSITE {
@@ -288,7 +357,7 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
         return
     }
     if i >= list.len(c.tys) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     if let Some(ord) = map.get(s.seen_ty, t) {
@@ -319,7 +388,7 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
             put_u8(mut s.buf, 0x14)
             hash_pass_sum(m, c, x, mut s)
         }
-        types.SecretOf(_) | types.CodeOf(_) => pass_fail(mut s),
+        types.SecretOf(_) | types.CodeOf(_) => pass_fail(mut s, "a secret or code value"),
         types.ServedOf(e) => {
             put_u8(mut s.buf, 0x15)
             hash_pass_type(m, c, e, mut s)
@@ -359,18 +428,27 @@ fn hash_pass_type(m: source.syntax.Module, c: Checked, t: u32, mut s: PassHashSt
             put_u8(mut s.buf, 0x1e)
             put_bool(mut s.buf, indexed)
             hash_optional_tok(mut s.buf, m, reg)
-            // The row names its record by token, so its layout has to be found by name.
-            let mut found = false
+            // The row names its declaration by token, so its layout has to be found by name. The
+            // built-in `Text` has none.
+            if name == source.syntax.NO_TOKEN {
+                put_u8(mut s.buf, 0)
+                return
+            }
             for r in 0u64 .. list.len(m.records) {
-                if name != source.syntax.NO_TOKEN && m.records[r].name == name {
+                if m.records[r].name == name {
+                    put_u8(mut s.buf, 1)
                     hash_pass_record(m, c, ir.narrow(r), mut s)
-                    found = true
-                    break
+                    return
                 }
             }
-            if !found {
-                pass_fail(mut s)
+            for x in 0u64 .. list.len(m.sums) {
+                if m.sums[x].name == name {
+                    put_u8(mut s.buf, 2)
+                    hash_pass_sum(m, c, ir.narrow(x), mut s)
+                    return
+                }
             }
+            pass_fail(mut s, "its checked form is incomplete")
         }
         types.CellOf(e) => {
             put_u8(mut s.buf, 0x1f)
@@ -496,7 +574,7 @@ fn hash_pass_signature(m: source.syntax.Module, c: Checked, sig: Signature, mut 
 fn hash_pass_constant(m: source.syntax.Module, c: Checked, cid: u32, mut s: PassHashState) {
     let idx: u64 = int.widen(cid)
     if idx >= list.len(m.constants) || idx >= list.len(c.const_words) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let d = m.constants[idx]
@@ -506,12 +584,12 @@ fn hash_pass_constant(m: source.syntax.Module, c: Checked, cid: u32, mut s: Pass
     }
     ir.map_insert(mut s.seen_const, cid, true)
     if d.value.index == source.syntax.NO_BODY {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let at: u64 = int.widen(d.value.index)
     if at >= list.len(c.types) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let ty = c.types[at]
@@ -575,7 +653,7 @@ fn hash_pass_initializer(
             || k == CODE_IDENTITY
             || k == CODE_TYPE_TEXT
             || k == CODE_CALLABLE {
-            pass_fail(mut s)
+            pass_fail(mut s, "a call or code value in a constant")
             return
         }
         // A resolved call or path has its own target, so the names spelling it need none.
@@ -583,14 +661,14 @@ fn hash_pass_initializer(
         match source.syntax.expr(m, source.syntax.ExprId(index: e)) {
             Call(callee: b, ..) => {
                 if k == 0 {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
                 ir.map_insert(mut qualifiers, b.index, true)
             }
             Field(base: b, ..) => {
                 if k == 0 && !named {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
                 if k != FIELD {
@@ -599,14 +677,14 @@ fn hash_pass_initializer(
             }
             Explicit(callee: b, ..) => {
                 if k == 0 && !named {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
                 ir.map_insert(mut qualifiers, b.index, true)
             }
             Name(..) => {
                 if k == 0 && !named {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
             }
@@ -617,7 +695,7 @@ fn hash_pass_initializer(
 
 fn hash_pass_fn_ref(c: Checked, id: u32, mut s: PassHashState) {
     if int.widen(id) >= list.len(c.signatures) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let order = pass_fn_order(mut s.seen_fn, mut s.refs, id)
@@ -634,7 +712,7 @@ fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHas
     if data_operation(m, int.widen(id), "decode") {
         match s.decoder {
             Some(glue) => hash_pass_fn_ref(c, ir.narrow(glue), mut s),
-            None => pass_fail(mut s),
+            None => pass_fail(mut s, "its checked form is incomplete"),
         }
     }
 }
@@ -642,13 +720,13 @@ fn hash_pass_callee(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHas
 fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassHashState) {
     let i: u64 = int.widen(id)
     if i >= list.len(m.functions) || i >= list.len(c.signatures) || i >= list.len(c.local_base) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let f = m.functions[i]
     if signature_only(f) {
         // Foreign / extern / bodyless declarations fail closed (FFI-8).
-        pass_fail(mut s)
+        pass_fail(mut s, "a function without a body here")
         return
     }
     put_str(mut s.buf, qualified_name(m, s.owners, f.unit, f.name))
@@ -675,7 +753,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
     }
     let first = source.syntax.token(m, nodes.first_token)
     if first.kind != source.lex.LBRACE {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     let own_site = source_site(m, mut s.lines, first.span.start)
@@ -684,7 +762,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
     let base: u64 = int.widen(c.local_base[i])
     let end = function_local_end(c, i)
     if base > end || end > list.len(c.local_ty) || end > list.len(c.local_mut) {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
         return
     }
     put_digest(mut s.buf, nodes.structure)
@@ -702,8 +780,10 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         }
         let j: u64 = int.widen(e)
         let k = c.kind[j]
-        if k == CODE_REVISION || k == CODE_IDENTITY || k == CODE_TYPE_TEXT || k == CODE_CALLABLE {
-            pass_fail(mut s)
+        // `code.callable` hands on the function it is given, whose own name is an input. A type's
+        // text is hashed as the bytes the check laid out for it.
+        if k == CODE_REVISION || k == CODE_IDENTITY || k == CODE_TYPE_TEXT && c.bits[j] == 0 {
+            pass_fail(mut s, "a code value")
             return
         }
         pass_operation(m, c, e, mut s)
@@ -753,20 +833,20 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         } else if k == VARIANT {
             let vi: u64 = int.widen(raw_t)
             if vi >= list.len(m.variants) {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_tok(mut s.buf, m, m.variants[vi].name)
         } else if k == CLOSURE {
             let lifted_id: u64 = int.widen(raw_t)
             if lifted_id >= list.len(c.lifted) {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             let row = view c.lifted[lifted_id]
             let first_local: u64 = int.widen(row.first)
             if first_local < base || first_local > end {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_u32(mut s.buf, ir.narrow(first_local - base))
@@ -774,7 +854,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             put_u64(mut s.buf, list.len(row.captures))
             for cap in row.captures {
                 let Some(off) = local_offset(cap, base, end) else {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
                 put_u32(mut s.buf, off)
@@ -782,7 +862,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             put_u64(mut s.buf, list.len(row.writes))
             for w in row.writes {
                 let Some(off) = local_offset(w, base, end) else {
-                    pass_fail(mut s)
+                    pass_fail(mut s, "its checked form is incomplete")
                     return
                 }
                 put_u32(mut s.buf, off)
@@ -796,7 +876,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             }
         } else if is_local_expr(m, e, k, raw_t) {
             let Some(off) = local_offset(raw_t, base, end) else {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_u32(mut s.buf, off)
@@ -816,7 +896,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
             put_u8(mut s.buf, 0)
         } else {
             let Some(off) = local_offset(b, base, end) else {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_u8(mut s.buf, 1)
@@ -836,7 +916,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         put_u8(mut s.buf, pk)
         if pk == patterns.P_BIND {
             let Some(off) = local_offset(pt, base, end) else {
-                pass_fail(mut s)
+                pass_fail(mut s, "its checked form is incomplete")
                 return
             }
             put_u32(mut s.buf, off)
@@ -887,7 +967,7 @@ fn hash_pass_function(m: source.syntax.Module, c: Checked, id: u32, mut s: PassH
         }
     }
     if !found_end {
-        pass_fail(mut s)
+        pass_fail(mut s, "its checked form is incomplete")
     }
 }
 
@@ -896,7 +976,7 @@ fn pass_function(
     c: Checked,
     id: u32,
     mut s: PassHashState,
-) -> Option[PassFn] {
+) -> Result[PassFn, String] {
     s.buf = ir.empty_list()
     s.refs = ir.empty_list()
     s.seen_fn = map.new()
@@ -909,9 +989,14 @@ fn pass_function(
     s.ok = true
     hash_pass_function(m, c, id, mut s)
     if !s.ok {
-        return None
+        let name = if int.widen(id) < list.len(m.functions) {
+            def_path(m, int.widen(id))
+        } else {
+            ir.empty_text()
+        }
+        return Error(ir.cat3(s.why, " in ", name))
     }
-    Some(PassFn(
+    Ok(PassFn(
         digest: digest_bytes(s.buf),
         site: replace(mut s.site, ir.empty_text()),
         sited: s.sited,
@@ -923,16 +1008,16 @@ fn single_test_pass_digest(
     m: source.syntax.Module,
     c: Checked,
     mut s: PassHashState,
-    mut known: Map[u32, Option[PassFn]],
+    mut known: Map[u32, Result[PassFn, String]],
     name: String,
     root_row: u32,
-) -> Option[Bytes] {
+) -> Result[Bytes, String] {
     let r: u64 = int.widen(root_row)
     if r >= list.len(m.functions) || r >= list.len(c.signatures) {
-        return None
+        return Error("its checked form is incomplete")
     }
     if !m.functions[r].test || !list.is_empty(c.signatures[r].params) {
-        return None
+        return Error("it takes a parameter")
     }
     let mut buf: Bytes = ir.empty_list()
     put_str(mut buf, "hirsel.test.semantic.v5")
@@ -965,8 +1050,10 @@ fn single_test_pass_digest(
         if !ir.map_contains(known, id) {
             ir.map_insert(mut known, id, pass_function(m, c, id, mut s))
         }
-        let Some(Some(row)) = map.get(known, id) else {
-            return None
+        let row = match map.get(known, id) {
+            Some(Ok(found)) => found,
+            Some(Error(why)) => return Error(ir.dup(why)),
+            None => return Error("its checked form is incomplete"),
         }
         put_digest(mut buf, row.digest)
         sited = sited || row.sited
@@ -978,8 +1065,8 @@ fn single_test_pass_digest(
     put_bool(mut buf, sited)
     if sited {
         for id in reached {
-            let Some(Some(row)) = map.get(known, id) else {
-                return None
+            let Some(Ok(row)) = map.get(known, id) else {
+                return Error("its checked form is incomplete")
             }
             put_str(mut buf, row.site)
         }
@@ -989,7 +1076,7 @@ fn single_test_pass_digest(
     for b in raw {
         ir.push(mut digest, b)
     }
-    Some(take digest)
+    Ok(take digest)
 }
 
 /// Computes per-test retained semantic input digests for the selected tests.
@@ -999,6 +1086,7 @@ pub fn test_pass_digests(
     m: source.syntax.Module,
     c: Checked,
     names: List[String],
+    mut refused: Map[String, String],
 ) -> Map[String, Bytes] {
     let mut out: Map[String, Bytes] = map.new()
     if list.is_empty(names)
@@ -1036,8 +1124,9 @@ pub fn test_pass_digests(
         site: ir.empty_text(),
         sited: false,
         ok: true,
+        why: ir.empty_text(),
     )
-    let mut known: Map[u32, Option[PassFn]] = map.new()
+    let mut known: Map[u32, Result[PassFn, String]] = map.new()
     if list.len(names) == 1 {
         let Some(row) = c.entry else {
             return take out
@@ -1045,8 +1134,9 @@ pub fn test_pass_digests(
         if !list.is_empty(c.test_dispatch) {
             return take out
         }
-        if let Some(take digest) = single_test_pass_digest(m, c, mut s, mut known, names[0], row) {
-            ir.map_insert(mut out, ir.dup(names[0]), take digest)
+        match single_test_pass_digest(m, c, mut s, mut known, names[0], row) {
+            Ok(take digest) => ir.map_insert(mut out, ir.dup(names[0]), take digest),
+            Error(take why) => ir.map_insert(mut refused, ir.dup(names[0]), take why),
         }
         return take out
     }
@@ -1055,8 +1145,9 @@ pub fn test_pass_digests(
     }
     for i in 0u64 .. list.len(names) {
         let (row, _) = c.test_dispatch[i]
-        if let Some(take digest) = single_test_pass_digest(m, c, mut s, mut known, names[i], row) {
-            ir.map_insert(mut out, ir.dup(names[i]), take digest)
+        match single_test_pass_digest(m, c, mut s, mut known, names[i], row) {
+            Ok(take digest) => ir.map_insert(mut out, ir.dup(names[i]), take digest),
+            Error(take why) => ir.map_insert(mut refused, ir.dup(names[i]), take why),
         }
     }
     take out
