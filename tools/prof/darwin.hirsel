@@ -180,18 +180,60 @@ extern fn dup2(fd: i32, dest: i32) -> i32 noalloc
 extern fn waitpid(child: i32, status: u64, options: i32) -> i32 noalloc
 extern fn _exit(status: i32) noalloc
 
+extern fn realpath(path: u64, out: u64) -> u64 noalloc
+extern fn chdir(path: u64) -> i32 noalloc
+
+// Where the reader runs for `exec`, in one 4168-byte block at `at`:
+//      0  the deepest directory above both the working directory and the
+//         program, since the reader opens only paths under its own directory
+//   1032  a pointer to the program's path under that directory
+//   1040  a pointer to the allocation file's name, at the end of the tag
+//   1048  the reader's tag, which holds that file's path under the directory
+//   2112  the resolved working directory
+//   3144  the resolved program
+@private_kernel
+fn reader_paths(at: u64, app: u64) -> u64 noalloc {
+    let cwd = at + 2112
+    let exe = at + 3144
+    rt.store64(at, 0x2e)
+    // A path that does not resolve stays as given, and the reader refuses it.
+    rt.store64(at + 1032, app)
+    let mut root = 0
+    let mut n = 0
+    if c.realpath(at, cwd) != 0 && c.realpath(app, exe) != 0 {
+        n = c.strlen(cwd)
+        if rt.load8(cwd + n - 1) != 47 {
+            rt.store16(cwd + n, 47)
+            n = n + 1
+        }
+        let mut i = 0
+        while i < n && rt.load8(cwd + i) == rt.load8(exe + i) {
+            i = i + 1
+            if rt.load8(cwd + i - 1) == 47 { root = i }
+        }
+        rt.copy(at, cwd, root)
+        rt.store8(at + root, 0)
+        rt.store64(at + 1032, exe + root)
+    }
+    // "heap=", the working directory under the reader's, then the file name.
+    let tag = at + 1048
+    rt.copy(tag + 5, cwd + root, n - root)
+    rt.store64(at + 1040, tag + 5 + n - root)
+    0
+}
+
 // Native programs read argc immediately before argv. Use a fresh argument
 // block so dyld's process vectors need no mutation.
 @private_kernel
 fn offline(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
-    let v = c.calloc(argc + 4, 8)
+    let v = c.calloc(argc + 5, 8)
     let tmp = rt.stack_alloc(1024, 8)
     let mut rc = 2
     if v != 0 {
         rt.store64(v, argc + 1)
         rt.store64(v + 8, rt.load64(argv))
-        rt.store64(v + 16, v + (argc + 3) * 8)
-        rt.store64(v + (argc + 3) * 8, 0x00656e696c66666f)
+        rt.store64(v + 16, v + (argc + 4) * 8)
+        rt.store64(v + (argc + 4) * 8, 0x00656e696c66666f)
         rt.copy(v + 24, argv + 8, (argc - 1) * 8)
         let mut i = 3
         let mut dest = 0
@@ -208,13 +250,19 @@ fn offline(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
             }
             i = i + 1
         }
-        let tag = rt.stack_alloc(48, 8)
         let op = rt.load64(argv + 8)
         let launch = argc > 2 && c.strlen(op) == 4 && rt.load32(op) == 0x63657865
         let mut status = 0
+        let at = rt.stack_alloc(4168, 8)
         if launch && dest != 0 {
-            rt.store64(v + 16, tag)
-            status = hirsel_core_prof_mach_alloc(argc, argv, envp, tail, v, tag)
+            let paths = reader_paths(at, rt.load64(argv + 16))
+            // The reader's own arguments are a tag and the program's path under
+            // the directory it runs in, then the command.
+            rt.copy(v + 32, argv + 8, (argc - 1) * 8)
+            rt.store64(v, argc + 2)
+            rt.store64(v + 16, at + 1048)
+            rt.store64(v + 24, rt.load64(at + 1032))
+            status = hirsel_core_prof_mach_alloc(argc, argv, envp, tail, v, at)
         }
         if launch && (status == 0 - 1 || dest == 0) {
             rc = 2
@@ -228,8 +276,8 @@ fn offline(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
             if fd != -1i32 {
                 let child = c.fork() & 0xffffffff
                 if child == 0 {
-                    if c.dup2(fd, 1i32) == 1i32 {
-                        c_void._exit(rt.i32(c.hirsel_core_prof_entry(argc + 1, v + 8)))
+                    if c.dup2(fd, 1i32) == 1i32 && (!launch || c.chdir(at) == 0i32) {
+                        c_void._exit(rt.i32(c.hirsel_core_prof_entry(rt.load64(v), v + 8)))
                     }
                     c_void._exit(2i32)
                 } else if child != 0xffffffff {
@@ -243,7 +291,7 @@ fn offline(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
             }
         }
         if launch && status != 0 - 1 && dest != 0 {
-            let removed = c.unlink(tag + 5)
+            let removed = c.unlink(rt.load64(at + 1040))
             if rc == 0 { rc = status }
         }
     }
@@ -268,13 +316,18 @@ fn mach_wait(pid: u64, buf: u64) -> u64 noalloc {
 }
 
 @private_kernel
-pub fn hirsel_core_prof_mach_alloc(argc: u64, argv: u64, envp: u64, tail: u64, v: u64, tag: u64) -> u64 noalloc {
+pub fn hirsel_core_prof_mach_alloc(argc: u64, argv: u64, envp: u64, tail: u64, v: u64, at: u64) -> u64 noalloc {
     let b = rt.stack_alloc(64, 8)
-    rt.store64(tag, 0x616c702d6863616d)
-    rt.store64(tag + 8, 0x6e)
+    let tag = at + 1048
+    let heap = rt.load64(at + 1040)
     let check = c.fork() & 0xffffffff
     if check == 0 {
-        c_void._exit(rt.i32(c.hirsel_core_prof_entry(argc + 1, v + 8)))
+        rt.store64(tag, 0x616c702d6863616d)
+        rt.store64(tag + 8, 0x6e)
+        if c.chdir(at) == 0i32 {
+            c_void._exit(rt.i32(c.hirsel_core_prof_entry(rt.load64(v), v + 8)))
+        }
+        c_void._exit(2i32)
     }
     let mut rc = 0 - 1
     let mut n = 0
@@ -283,10 +336,11 @@ pub fn hirsel_core_prof_mach_alloc(argc: u64, argv: u64, envp: u64, tail: u64, v
     if mach_wait(check, b) == 0 && env != 0 && c.getentropy(b, 8) == 0i32 {
         rt.store64(env, rt.global(alloc_env))
         rt.copy(env + 8, envp, n * 8)
-        rt.store64(tag, 0x3d70616568)
-        rt.store64(tag + 5, 0x582d706165682e)
-        rt.store64(tag + 12, 0x5858585858)
-        let fd = c.mkstemp(tag + 5)
+        rt.store32(tag, 0x70616568)
+        rt.store8(tag + 4, 0x3d)
+        rt.store64(heap, 0x582d706165682e)
+        rt.store64(heap + 7, 0x5858585858)
+        let fd = c.mkstemp(heap)
         if fd != -1i32 {
             if c.write(fd, b, 8) == 8i64 && c.clock_gettime(6i32, b + 32) == 0i32 {
                 rt.store64(b, rt.load64(b + 32) * 1000000000 + rt.load64(b + 40))
@@ -308,7 +362,7 @@ pub fn hirsel_core_prof_mach_alloc(argc: u64, argv: u64, envp: u64, tail: u64, v
                 }
             }
             let closed = c.close(fd)
-            if rc == 0 - 1 { let removed = c.unlink(tag + 5) }
+            if rc == 0 - 1 { let removed = c.unlink(heap) }
         }
     }
     rc

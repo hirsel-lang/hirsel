@@ -350,8 +350,116 @@ fn snapshot_ipc_requires_a_matching_session_and_unique_sequence() {
     }
 }
 
+type Disk: send {
+    port: Served[DirOp],
+    clock: Clock
+}
+
+fn serve_disk(take disk: Disk) waits {
+    let Disk(port: take port, clock) = take disk
+    let mut fs = std.sim.fs.new()
+    let mut plan = std.sim.world.plan(0)
+    std.sim.fs.serve(mut fs, mut plan, clock, take port)
+}
+
+// The debug file of synthetic_macho_arm64: its UUID, and DWARF that names the
+// function at 0x100001000 differently from the program's symbol table.
+fn synthetic_dsym() -> Bytes {
+    let abbrev = abbrev_v4()
+    let mut info: Bytes = []
+    push_cu_v4(mut info, 0x100001000, 0x200, "described", 0x100001000, 0x200, None, 0, 0)
+    let mut out: Bytes = []
+    // MH_MAGIC_64, arm64, MH_DSYM, two load commands of 336 bytes.
+    for word in [
+        0xfeedfacfu32,
+        0x0100000cu32,
+        0u32,
+        10u32,
+        2u32,
+        336u32,
+        0u32,
+        0u32,
+        0x1bu32,
+        24u32,
+    ] {
+        list.put_word_le(mut out, word)
+    }
+    for b in 1u8 .. 17 {
+        list.push(mut out, b)
+    }
+    list.put_word_le(mut out, 0x19u32)
+    list.put_word_le(mut out, 312u32)
+    push_fixed16(mut out, "__DWARF")
+    // The compilation unit names no line program, so any bytes serve as one.
+    let line: Bytes = [0u8]
+    let size = list.len(info) + list.len(abbrev) + list.len(line)
+    for word in [0x100004000u64, 0x4000u64, 368u64, size, 1u64, 3u64] {
+        list.put_word_le(mut out, word)
+    }
+    let mut at = 368u64
+    for (
+        name,
+        len,
+    ) in [
+        ("__debug_info", list.len(info)),
+        ("__debug_abbrev", list.len(abbrev)),
+        ("__debug_line", list.len(line)),
+    ] {
+        push_fixed16(mut out, name)
+        push_fixed16(mut out, "__DWARF")
+        list.put_word_le(mut out, 0x100004000 - 368 + at)
+        list.put_word_le(mut out, len)
+        list.put_word_le(mut out, (int.truncate(at) : u32))
+        for word in [0u32, 0u32, 0u32, 0x02000000u32, 0u32, 0u32, 0u32] {
+            list.put_word_le(mut out, word)
+        }
+        at += len
+    }
+    assert(list.len(out) == 368)
+    list.append(mut out, info)
+    list.append(mut out, abbrev)
+    list.append(mut out, line)
+    out
+}
+
+fn exec_words(step: String, program: String) -> List[String] {
+    let rest = ["exec", "../bin/app", "--mem", "--out", "o", "--set", "host.prof.mem_rate=1"]
+    let mut words: List[String] = [clone(step), clone(program)]
+    for word in rest {
+        list.push(mut words, clone(word))
+    }
+    take words
+}
+
+// The reader's directory is above both the program and the working directory,
+// where the launcher leaves the allocation file.
+fn exec_from_another_directory(d: Dir, trace: Bytes) -> String waits {
+    let debug = "bin/app.dSYM/Contents/Resources/DWARF"
+    let _ = result.unwrap(std.dir.create_dir_all(d, debug))
+    let _ = result.unwrap(std.dir.create_dir_all(d, "work"))
+    result.unwrap(std.file.write(d, "bin/app", synthetic_macho_arm64()))
+    result.unwrap(std.file.write(d, "\(debug)/app", synthetic_dsym()))
+    let mut heap = clone(trace)
+    for value in [1u64, 14u64, 7u64] {
+        list.put_word_le(mut heap, value)
+    }
+    result.unwrap(std.file.write(d, "work/.heap", heap))
+    let plan = exec_words("mach-plan", "bin/app")
+    let missing = exec_words("mach-plan", "bin/absent")
+    let read = exec_words("heap=work/.heap", "bin/app")
+    if let Error(why) = main.mach_command(d, plan) {
+        fail(why)
+    }
+    assert(main.mach_command(d, missing) == Error("could not read file: bin/absent"))
+    let p = result.unwrap(hprof_format.decode(result.unwrap(main.mach_command(d, read))))
+    assert(hprof_format.meta_get(p, "cmdline") == Some("[\"../bin/app\"]"))
+    clone(p.functions[0].name)
+}
+
 @test
-fn darwin_allocation_sites_resolve_arm64_symbols_and_reuse_only_retired_addresses() {
+fn darwin_allocation_sites_resolve_arm64_symbols_and_reuse_only_retired_addresses(
+    tasks: Tasks,
+) waits {
     let img = result
         .unwrap(image.parse(synthetic_macho_arm64(), image.SymtabOnly, true, Some(object.Aarch64)))
     let mut trace: Bytes = []
@@ -387,6 +495,12 @@ fn darwin_allocation_sites_resolve_arm64_symbols_and_reuse_only_retired_addresse
     assert(p.mem_alloc_agg[0].observed_bytes * 1000 == p.mem_alloc_agg[0].estimated_bytes_x1000)
     let before = result.unwrap(prof_rolling.allocation_profile(img, trace, 10))
     assert(before.peak_snapshots[0].total_bytes == 32)
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(tasks, bytes 65536, Disk(port: take port, clock: c), serve_disk)
+    let site = exec_from_another_directory(d, trace)
+    result.unwrap(task.join(take server))
+    assert(site == "described")
     for value in [14u64, 64u64, 16u64, 1u64, 0x100001011u64] {
         list.put_word_le(mut trace, value)
     }
@@ -601,20 +715,20 @@ fn run_preserves_debug_path_independently_of_sources_and_target_arguments() {
 fn attach_preserves_debug_directory_and_source_root_independently() {
     // 15D-F9 & 15D-F11: attach accepts --debug (file or directory) and --source-root
     // independently, keeping --source-root in second and --debug in the post-argv slot.
-    let r = result.unwrap(
-        supervisor.parse([
-            "attach",
-            "73",
-            "--duration",
-            "1",
-            "--debug",
-            "dbg",
-            "--source-root",
-            "src",
-            "--out",
-            "out.hprof",
-        ]),
-    )
+    let r = result
+        .unwrap(supervisor
+        .parse([
+        "attach",
+        "73",
+        "--duration",
+        "1",
+        "--debug",
+        "dbg",
+        "--source-root",
+        "src",
+        "--out",
+        "out.hprof",
+    ]))
     assert(r.run_debug == b"dbg")
     assert(r.second == b"src")
     let p = result.unwrap(supervisor.plan(r))
@@ -666,8 +780,7 @@ fn attach_source_root_accepts_package_paths_and_rejects_escapes() {
     // 15D-F11: positive --source-root control for attach and workspace path validation.
     assert(prof_rolling.workspace_path("main.hirsel") == Some("main.hirsel"))
     assert(
-        prof_rolling.workspace_path("local/spin@0/main.hirsel")
-            == Some("local/spin@0/main.hirsel"),
+        prof_rolling.workspace_path("local/spin@0/main.hirsel") == Some("local/spin@0/main.hirsel"),
     )
     assert(option.is_none(prof_rolling.workspace_path("/etc/passwd.hirsel")))
     assert(option.is_none(prof_rolling.workspace_path("../escape.hirsel")))

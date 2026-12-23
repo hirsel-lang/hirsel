@@ -38,7 +38,7 @@ the parent hosts workspace, copy the package to an empty directory.
 mkdir -p target/prof-laws
 cp core/hosts/prof_image/*.{hirsel,lock,hdata} target/prof-laws/
 target/release-prof/hirsel check target/prof-laws --frozen
-target/release-prof/hirsel test target/prof-laws --all --rerun -j 2 --test-timeout 300
+target/release-prof/hirsel test target/prof-laws --all --grant Tasks --rerun -j 2 --test-timeout 300
 ```
 
 Use `target/release-prof/hirsel prof run . --out run.hprof` for packages or
@@ -112,10 +112,12 @@ second. In-flight windows have `rolling_window=1` and
 HIRSOBS5 exit cut and requires complete runtime coverage.
 
 Linux `self-check` measures live process clocks and max RSS without perf.
-Darwin `exec APP --mem --out FILE` records native allocations only. Use
-a relative executable path and the same memory rate setting as on Linux.
+Darwin `exec APP --mem --out FILE` records native allocations only, with the
+same memory rate setting as on Linux. It names sites from the `APP.dSYM` beside
+the executable, and refuses a program it cannot read before starting it.
 Darwin `self-check --out FILE` samples the calling thread. Darwin
-`attach PID --duration SECONDS --out FILE` requires Mach task access and
+`attach PID --duration SECONDS --out FILE` requires Mach task access, which
+macOS refuses unless the profiler or the target has the entitlement for it, and
 samples the first enumerated thread. The walk follows up to 14 frame records
 and stores raw addresses. Darwin offline input paths are relative to the
 working directory. Use a fresh output name on every platform.

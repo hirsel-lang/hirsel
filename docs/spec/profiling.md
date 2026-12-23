@@ -313,7 +313,9 @@ directory in `/usr/lib/debug`. The build ID or debuglink CRC must match.
 ### Attach
 
 `hirsel prof attach` samples a running process without stopping it.
-Sampling ends after `--duration`, at process exit or on Ctrl+C. For an
+Sampling ends after `--duration`, at process exit or on Ctrl+C. macOS refuses
+`prof attach` unless the profiler has the `com.apple.security.cs.debugger`
+entitlement or the target has `com.apple.security.get-task-allow`. For an
 executable without embedded DWARF, `--debug` selects a detached native debug
 file, a [debug bundle](../debug-bundle.md) with a `native-dwarf` section, or a
 directory containing native debug
