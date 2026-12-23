@@ -30,7 +30,9 @@ static void refuse_clone3(int error) {
 }
 
 static int sealed_cat(void) {
-    int from = open("/bin/cat", O_RDONLY|O_CLOEXEC);
+    // Ubuntu 26.04's cat is one binary for every name and cannot run from a descriptor.
+    int from = open("/usr/bin/gnucat", O_RDONLY|O_CLOEXEC);
+    if (from < 0) from = open("/bin/cat", O_RDONLY|O_CLOEXEC);
     int to = memfd_create("cat", MFD_CLOEXEC|MFD_ALLOW_SEALING);
     struct stat st;
     assert(from >= 0 && to >= 0 && !fstat(from, &st));

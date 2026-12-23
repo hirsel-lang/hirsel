@@ -17,7 +17,8 @@ make -sf runtime/tests/Makefile HIRSEL="$native" RT_BUILD="$RT_BUILD"
 work=tools/pack-host/.build
 mkdir -p "$work"
 "$native" build tools/ci/pack_policy --offline --dir . --grant Stderr -o "$work/policy"
-"$work/policy" "$PWD" "$HOME"
+tools=/usr/bin/; [[ ! -x /usr/bin/gnuenv ]] || tools=/usr/bin/gnu
+"$work/policy" "$PWD" "$HOME" "$tools"
 grant=$(<"$work/launch.grant")
 "$native" build tools/ci/pack_host --offline --dir . \
   --grant Env=HIRSEL,QEMU_AARCH64,DELEGATED_PARENT \
