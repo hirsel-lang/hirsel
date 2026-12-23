@@ -74,90 +74,58 @@ fn encode_stored_signal(take signal: StoredSignal) -> Result[Bytes, ()] {
     Ok(take out)
 }
 
-fn take_trigger_key_varints(raw: Bytes, mut at: u64) -> Option[triggers.TriggerKey] noalloc {
-    let Ok(origin) = triggers.take_varint(raw, mut at) else {
-        return None
+fn take_signal_u32(raw: Bytes, mut at: u64) -> Result[u32, std.codec.DecodeError] noalloc {
+    let start = at
+    let value = triggers.take_varint(raw, mut at)?
+    if value > 4294967295u64 {
+        return Error(Invalid(start))
     }
-    if origin > 4294967295u64 {
-        return None
-    }
-    let Ok(version) = triggers.take_varint(raw, mut at) else {
-        return None
-    }
-    let Ok(index) = triggers.take_varint(raw, mut at) else {
-        return None
-    }
-    if index > 4294967295u64 {
-        return None
-    }
-    Some(triggers.TriggerKey(
-        origin: int.truncate(origin),
-        version: version,
-        index: int.truncate(index),
-    ))
+    Ok(int.truncate(value))
 }
 
-fn decode_stored_signal(raw: Bytes) -> Option[StoredSignal] {
+fn take_trigger_key_varints(
+    raw: Bytes,
+    mut at: u64,
+) -> Result[triggers.TriggerKey, std.codec.DecodeError] noalloc {
+    let origin = take_signal_u32(raw, mut at)?
+    let version = triggers.take_varint(raw, mut at)?
+    Ok(triggers.TriggerKey(origin, version, index: take_signal_u32(raw, mut at)?))
+}
+
+fn read_stored_signal(raw: Bytes) -> Result[StoredSignal, std.codec.DecodeError] {
     let mut at = 0u64
-    let Ok(tag) = std.codec.take_u8(raw, mut at) else {
-        return None
-    }
-    match tag {
+    let tag = std.codec.take_u8(raw, mut at)?
+    let signal = match tag {
         0u8 => {
-            let Ok(due) = triggers.take_varint(raw, mut at) else {
-                return None
-            }
-            let Some(key) = take_trigger_key_varints(raw, mut at) else {
-                return None
-            }
-            if at != list.len(raw) {
-                return None
-            }
-            Some(CompactTimed(CompactAlarm(at: due, key: key)))
+            let due = triggers.take_varint(raw, mut at)?
+            CompactTimed(CompactAlarm(at: due, key: take_trigger_key_varints(raw, mut at)?))
         },
-        1u8 => {
-            let Ok(def_id) = triggers.take_varint(raw, mut at) else {
-                return None
-            }
-            if def_id > 4294967295u64 || at != list.len(raw) {
-                return None
-            }
-            Some(CompactAwaiting(int.truncate(def_id), None))
-        },
+        1u8 => CompactAwaiting(take_signal_u32(raw, mut at)?, None),
         2u8 => {
-            let Ok(def_id) = triggers.take_varint(raw, mut at) else {
-                return None
-            }
-            if def_id > 4294967295u64 {
-                return None
-            }
-            let Ok(due) = triggers.take_varint(raw, mut at) else {
-                return None
-            }
-            let Some(key) = take_trigger_key_varints(raw, mut at) else {
-                return None
-            }
-            if at != list.len(raw) {
-                return None
-            }
-            Some(CompactAwaiting(int.truncate(def_id), Some(CompactAlarm(at: due, key: key))))
+            let def_id = take_signal_u32(raw, mut at)?
+            let due = triggers.take_varint(raw, mut at)?
+            let key = take_trigger_key_varints(raw, mut at)?
+            CompactAwaiting(def_id, Some(CompactAlarm(at: due, key)))
         },
         3u8 => {
             let codec: std.codec.Codec[WakeSignal] = std.codec.of()
-            match std.codec.decode_at(codec, raw, at) {
-                Ok(take wake) => Some(LegacySignal(take wake)),
-                Error(_) => None,
-            }
+            return Ok(LegacySignal(std.codec.decode_at(codec, raw, at)?))
         },
         4u8 => {
-            let Some(key) = take_trigger_key_varints(raw, mut at) else {
-                return None
-            }
+            let key = take_trigger_key_varints(raw, mut at)?
             let payload: Bytes = clone(list.slice(raw, at, list.len(raw)))
-            Some(CompactCompleted(key, take payload))
+            return Ok(CompactCompleted(key, take payload))
         },
-        _ => None,
+        _ => return Error(Invalid(0u64)),
     }
+    if at != list.len(raw) {
+        return Error(Trailing(at))
+    }
+    Ok(take signal)
+}
+
+fn decode_stored_signal(raw: Bytes) -> Result[StoredSignal, store.Error] {
+    Ok(read_stored_signal(raw) ?=> Decode)
 }
 
 fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[Bytes, ()] {
@@ -218,7 +186,7 @@ fn seed_signal(
     id: ParkId,
     take raw: Bytes,
 ) -> Result[(), store.Error] {
-    let Some(signal) = decode_stored_signal(raw) else {
+    let Ok(signal) = decode_stored_signal(raw) else {
         return Error(MigrationFault)
     }
     if let LegacySignal(wake) = signal {
@@ -483,9 +451,7 @@ pub fn take_wake[S: send](
         let _ = store.delete(mut tx, tables.states, id)?
         return Ok(Some(Due(take state)))
     }
-    let Some(take signal) = decode_stored_signal(raw) else {
-        return Ok(None)
-    }
+    let signal = decode_stored_signal(raw)?
     let (due, take payload): (Option[u64], Option[Bytes]) = match take signal {
         CompactTimed(alarm) => (Some(alarm.at), None),
         CompactAwaiting(_, Some(alarm)) => (Some(alarm.at), None),
@@ -530,16 +496,15 @@ pub fn cancel[S](mut tx: store.Tx, tables: Tables[S], id: ParkId) -> Result[bool
         let _ = store.delete(mut tx, tables.states, id) ?=> Store
         return Ok(true)
     }
-    if let Some(signal) = decode_stored_signal(raw) {
-        match signal {
-            CompactTimed(CompactAlarm(at: _, key: key)) => stop_key(mut tx, tables.triggers, key)?,
-            CompactAwaiting(_, Some(CompactAlarm(at: _, key: key))) => {
-                stop_key(mut tx, tables.triggers, key)?
-            },
-            CompactAwaiting(_, None) => (),
-            CompactCompleted(key, _) => stop_key(mut tx, tables.triggers, key)?,
-            LegacySignal(wake) => stop(mut tx, tables.triggers, signal_trigger(wake))?,
-        }
+    let signal = decode_stored_signal(raw) ?=> Store
+    match signal {
+        CompactTimed(CompactAlarm(at: _, key: key)) => stop_key(mut tx, tables.triggers, key)?,
+        CompactAwaiting(_, Some(CompactAlarm(at: _, key: key))) => {
+            stop_key(mut tx, tables.triggers, key)?
+        },
+        CompactAwaiting(_, None) => (),
+        CompactCompleted(key, _) => stop_key(mut tx, tables.triggers, key)?,
+        LegacySignal(wake) => stop(mut tx, tables.triggers, signal_trigger(wake))?,
     }
     drop_signal(mut tx, tables, id) ?=> Store
     Ok(true)
@@ -595,9 +560,7 @@ pub fn pending_trigger[S](
             index: index,
         )))
     }
-    let Some(signal) = decode_stored_signal(raw) else {
-        return Ok(None)
-    }
+    let signal = decode_stored_signal(raw)?
     match signal {
         CompactTimed(CompactAlarm(at: _, key: key)) => {
             triggers.resolve_key(reader, snapshot, tables.triggers, key)
