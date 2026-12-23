@@ -988,6 +988,141 @@ fn local_part(m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId)
     None
 }
 
+// The type of an anchored result, or of a part of one. The anchor covers each scoped value that
+// tuples and the built-in `Option` and `Result` carry in it, at any depth (OWN-19).
+fn anchored_part(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    if scoped_record(m, unit, id) != None || scoped_sum(m, unit, id) != None {
+        return signature_type(m, mut c, unit, id, false)
+    }
+    if !scoped_result(m, unit, id) { return resolve_type(m, mut c, unit, id) }
+    let r = match source.syntax.type_expr_of(m, id) {
+        TupleType(items: r, ..) => r,
+        Named(name: n, args: r) if record_in(m, unit, n) == None
+            && (spelled(m, n, "Option") && r.len == 1 || spelled(m, n, "Result") && r.len == 2) => r,
+        _ => return resolve_type(m, mut c, unit, id),
+    }
+    let mut parts: List[u32] = ir.empty_list()
+    for i in low(r) .. high(r) {
+        let part = m.type_args[i]
+        if part.anchor != source.syntax.NO_TOKEN { return Error(missing_borrow(m, part)) }
+        ir.push(mut parts, anchored_part(m, mut c, unit, part)?)
+    }
+    let Named(name: n, ..) = source.syntax.type_expr_of(m, id) else {
+        let t = tuple_of(mut c, parts)
+        if tuple_views(m, id) && !separate_views(m, c, id, t) { return Error(mixed_views(m, type_token(m, id))) }
+        return Ok(t)
+    }
+    if spelled(m, n, "Result") { return Ok(res_of(mut c, parts[0], parts[1])) }
+    if !tuple_views(m, m.type_args[low(r)]) { return Ok(opt_of(mut c, parts[0])) }
+    Ok(intern(mut c, types.OptionViewOf(payload: parts[0], tuple_views: true)))
+}
+
+// Whether the items of the tuple `t`, resolved to `e`, that hold no view need no cleanup.
+fn separate_views(m: source.syntax.Module, c: Ctx, t: source.syntax.TypeId, e: u32) -> bool {
+    let TupleType(items: r, ..) = source.syntax.type_expr_of(m, t) else {
+        return false
+    }
+    let resolved = types.items(c.tys, e)
+    for i in low(r) .. high(r) {
+        let item = m.type_args[i]
+        let k = i - low(r)
+        if tuple_views(m, item) && !separate_views(m, c, item, resolved[k]) {
+            return false
+        }
+        if !mentions_view(m, item) && !types.plain(m, c.tys, c.field_ty, resolved[k])
+            && !(scoped_reader(m, c, resolved[k]) && !types.owns(m, c.tys, c.field_ty, resolved[k], 0)) {
+            return false
+        }
+    }
+    true
+}
+
+// Whether `e` names a scoped parameter whose every component copies, so its value may be
+// given away while the caller keeps its own (OWN-3).
+fn copied_parameter(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    let Name(..) = source.syntax.expr(m, e) else { return false }
+    if c.kind[at] != LOCAL { return false }
+    let k = int.widen(c.target[at]) - w.base
+    k >= w.first && borrowed_parameter(m, w, k) && w.source_param == None
+        && scoped_nominal(m, c, c.types[at]) && copies(m, c, c.types[at])
+}
+
+fn borrowed_parameter(m: source.syntax.Module, w: Flow, k: u64) -> bool {
+    k < w.first || k - w.first < int.widen(w.params.len)
+        && (w.codec || passing_mode(m, m.params[low(w.params) + k - w.first]) != source.syntax.TAKE)
+}
+
+// `take` marks a place that moves, so no place that copies is written with it (OWN-6).
+fn copy_bare(
+    m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId, take rule: String,
+) -> Result[(), Refusal] {
+    if copied_parameter(m, c, w, x) {
+        return Error(refuse(m, token_of(m, x), "OWN-8", "cannot move out of a scoped reader"))
+    }
+    optional_view_bare(m, c, x, take rule)
+}
+
+fn scoped_nominal(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE { return false }
+    match c.tys[int.widen(t)] {
+        types.RecordOf(r) => m.records[int.widen(r)].is_scoped,
+        types.SumOf(s) => m.sums[int.widen(s)].is_scoped,
+        _ => false,
+    }
+}
+
+fn copies(m: source.syntax.Module, c: Ctx, t: u32) -> bool {
+    if types.plain(m, c.tys, c.field_ty, t) { return true }
+    if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return false }
+    match c.tys[int.widen(t)] {
+        types.OptionViewOf(..) => true,
+        types.OptionOf(x) => copies(m, c, x),
+        types.ResultOf(ok: x, err: y) => copies(m, c, x) && copies(m, c, y),
+        types.TupleOf(head: x, rest: r) => copies(m, c, x) && (r == types.NO_TYPE || copies(m, c, r)),
+        types.RecordOf(r) if m.records[int.widen(r)].is_scoped => fields_copy(m, c, m.records[int.widen(r)].fields),
+        types.SumOf(s) if m.sums[int.widen(s)].is_scoped => {
+            let vs = m.sums[int.widen(s)].variants
+            for v in low(vs) .. high(vs) { if !fields_copy(m, c, m.variants[v].fields) { return false } }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn fields_copy(m: source.syntax.Module, c: Ctx, fs: source.syntax.Range) -> bool {
+    for i in low(fs) .. high(fs) {
+        if !direct_view(m, m.fields[i].ty) && !copies(m, c, c.field_ty[i]) { return false }
+    }
+    true
+}
+
+// Whether the `Error` payload `x` of the scoped result type `t` holds its own storage.
+fn unlent_error(m: source.syntax.Module, c: Ctx, w: Flow, t: u32, x: source.syntax.ExprId) -> bool {
+    let types.ResultOf(ok: ok, err: err) = c.tys[int.widen(t)] else { return false }
+    scoped_reader(m, c, ok) && !scoped_reader(m, c, err) && !keeps_view(c, err) && !view_value(m, c, w, x)
+}
+
+// Whether every item of the payload `e` of an option of views is lent, plain or a scoped value.
+fn view_items(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let Tuple(items: r, ..) = source.syntax.expr(m, e) else { return view_value(m, c, w, e) }
+    for i in low(r) .. high(r) {
+        let x = m.args[i].value
+        let t = c.types[int.widen(x.index)]
+        if !is_view_option(c, t) && !types.plain(m, c.tys, c.field_ty, t) && !scoped_reader(m, c, t)
+            && !view_items(m, c, w, x) {
+            return false
+        }
+    }
+    true
+}
+
+fn mixed_views(m: source.syntax.Module, n: u32) -> Refusal {
+    refuse(m, n, "LANG-11", "a tuple of views holds only views and plain values")
+}
+
 fn missing_borrow(m: source.syntax.Module, id: source.syntax.TypeId) -> Refusal {
     refuse(m, type_token(m, id), "OWN-20", "a scoped reader requires a borrow")
 }

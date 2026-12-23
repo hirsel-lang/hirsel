@@ -746,7 +746,7 @@ fn a_fresh_scoped_reader_moves_through_branches_patterns_and_bound() -> Result[(
     let field = "\(decl)fn f(xs: List[u64], p: Rows) -> Result[String, u8] {\n    let Rows(name: take n, ..) = rows(xs) ?=> |_| 9\n    Ok(take n)\n}\n"
     assert(twins(swap(field, "rows(xs) ?=> |_| 9", "p"), field, "a pattern cannot take through a view"))
     let maybe = "\(decl)fn maybe(x: List[u64]) -> Result[Option[Rows], u8] in x { Ok(None) }\n"
-    assert(twins(swap(maybe, "Option[Rows]", "Option[Option[Rows]]"), maybe, "a scoped reader is only a parameter or anchored result"))
+    assert(twins(swap(maybe, "Option[Rows]", "Option[List[Rows]]"), maybe, "expected a view result"))
     let bounded =
         #|fn f(xs: List[u64], p: Rows) -> u64 {
         #|    let work = Rows(data: view xs, name: string.from("w"), at: list.len(xs))
@@ -762,6 +762,88 @@ fn a_fresh_scoped_reader_moves_through_branches_patterns_and_bound() -> Result[(
         #|
     let run = "\(decl)\(bounded)"
     assert(twins(swap(run, "(take d, n)\n", "(take p, n)\n"), run, "cannot move out of a scoped reader"))
+    Ok(())
+}
+
+// OWN-19 and OWN-20: the anchor covers every scoped value the result carries, so each is built
+// from the anchor, never from a local. OWN-3: a scoped value whose parts all copy is copied out.
+@test
+fn an_anchored_result_carries_scoped_values_at_any_depth() -> Result[(), ()] {
+    let decl =
+        #|scoped type Doc { bytes: View[Bytes] }
+        #|scoped type Named { bytes: View[Bytes], name: String }
+        #|type Box[T] { item: T }
+        #|fn sub(b: Bytes) -> Doc in b { Doc(bytes: view b) }
+        #|fn sum(b: Bytes) -> u64 { let mut n = 0u64; for x in b { n += int.widen(x) }; n }
+        #|
+    let mut wrong: List[String] = []
+    for (ty, value) in [
+        ("(u64, Doc)", "(1, sub(PLACE))"),
+        ("(View[Bytes], Doc)", "(view v.bytes, Doc(bytes: view PLACE))"),
+        ("(View[Bytes], Doc)", "(view PLACE, Doc(bytes: view v.bytes))"),
+        ("Option[(View[Bytes], Doc)]", "Some((view PLACE, v))"),
+        ("Option[(View[Bytes], Doc)]", "Some((v.bytes, sub(PLACE)))"),
+        ("Option[(u64, Named)]", "Some((1, Named(bytes: view PLACE, name: clone(\"n\"))))"),
+        ("Option[Option[Doc]]", "Some(Some(sub(PLACE)))"),
+        ("Option[(View[Bytes], Option[Doc])]", "Some((v.bytes, Some(sub(PLACE))))"),
+        ("Result[(u64, Doc), u64]", "Ok((1, sub(PLACE)))"),
+        ("Result[u64, Doc]", "Error(sub(PLACE))"),
+        ("Result[Option[(u64, Doc)], u64]", "Ok(Some((1, sub(PLACE))))"),
+        ("Option[(u64, Doc)]", "let d = sub(PLACE)\nSome((1, take d))"),
+    ] {
+        let code = "\(decl)fn f(v: Doc) -> \(ty) in v { let h: Bytes = [1, 2]\n\(value)\n}\n"
+        if let Error(why) = checked(swap(code, "PLACE", "v.bytes")) { list.push(mut wrong, "refused \(ty) = \(value): \(why)") }
+        if checked(swap(code, "PLACE", "h")) == Ok(()) { list.push(mut wrong, "accepted \(ty) = \(value) from a local") }
+    }
+    for (ty, value, message) in [
+        ("Option[List[Doc]] in v", "None", "expected a view result"),
+        ("Option[Box[Doc]] in v", "None", "expected a view result"),
+        ("Result[(u64, List[Doc]), u64] in v", "Error(1)", "expected a view result"),
+        ("Option[(u64, Doc)]", "None", "a scoped reader is only a parameter or anchored result"),
+        ("(u64, Named) in v", "(1, n)", "cannot move out of a scoped reader"),
+        ("Option[Named] in v", "Some(n)", "cannot move out of a scoped reader"),
+        ("Option[Doc] in v", "Some(take v)", "cannot move out of a scoped reader"),
+    ] {
+        match checked("\(decl)fn f(v: Doc, n: Named) -> \(ty) { \(value) }\n") {
+            Ok(()) => list.push(mut wrong, "accepted \(ty) = \(value)"),
+            Error(why) => if why != message { list.push(mut wrong, "\(ty) = \(value): \(why)") },
+        }
+    }
+    let calls =
+        #|fn split(v: Doc, i: u64) -> Option[(View[Bytes], Doc)] in v {
+        #|    if i >= list.len(v.bytes) { return None }
+        #|    Some((list.slice(v.bytes, 0, i), Doc(bytes: list.slice(v.bytes, i, list.len(v.bytes)))))
+        #|}
+        #|fn whole(v: Doc) -> Option[(View[Bytes], Doc)] in v { Some((v.bytes, v)) }
+        #|fn named(v: Doc, i: u64) -> Option[(u64, Named)] in v {
+        #|    if i == 0 { return None }
+        #|    Some((i, Named(bytes: view v.bytes, name: string.from("abc"))))
+        #|}
+        #|fn ok(v: Doc, i: u64) -> Result[(u64, Named), String] in v {
+        #|    if i == 0 { Error(string.from("no")) } else { Ok((i, Named(bytes: view v.bytes, name: string.from("abc")))) }
+        #|}
+        #|fn err(v: Doc) -> Result[String, Named] in v { Error(Named(bytes: view v.bytes, name: string.from("abc"))) }
+        #|fn deep(v: Doc) -> Option[Option[Named]] in v { Some(Some(Named(bytes: view v.bytes, name: string.from("abc")))) }
+        #|
+    for (body, want) in [
+        ("let Some((a, d)) = split(v, 1) else { return 0 }\nsum(a) * 100 + sum(d.bytes)", 109u64),
+        ("if let Some((_, _)) = split(v, 9) { 1 } else { 2 }", 2u64),
+        ("let Some((a, d)) = whole(v) else { return 0 }\nsum(a) * 100 + sum(d.bytes)", 1010u64),
+        ("match named(v, 2) { Some((n, d)) => n + string.byte_len(d.name) + sum(d.bytes), None => 0 }", 15u64),
+        ("match ok(v, 2) { Ok((n, d)) => n + string.byte_len(d.name), Error(s) => string.byte_len(s) }", 5u64),
+        ("match ok(v, 0) { Ok((n, _)) => n, Error(s) => string.byte_len(s) }", 2u64),
+        ("match err(v) { Ok(_) => 0, Error(d) => sum(d.bytes) + string.byte_len(d.name) }", 13u64),
+        ("match deep(v) { Some(Some(d)) => sum(d.bytes) + string.byte_len(d.name), _ => 0 }", 13u64),
+    ] {
+        let code = "\(decl)\(calls)fn go(v: Doc) -> u64 {\n\(body)\n}\nfn main() -> u64 { let b: Bytes = [1, 2, 3, 4]\n go(Doc(bytes: view b)) }\n"
+        if let Error(why) = checked(code) { list.push(mut wrong, "refused \(body): \(why)") }
+        else if !rn_gave(code, want, "") { list.push(mut wrong, "wrong value or a leak: \(body)") }
+    }
+    if !list.is_empty(wrong) {
+        let mut all = string.new()
+        string.join(mut all, wrong, "\n")
+        fail(all)
+    }
     Ok(())
 }
 
