@@ -22,11 +22,13 @@ pub type CpuTotals {
     counted: Option[u64],
     uncounted: String,
     throttled: u64,
+    kept: u64,
     lost: u64,
 }
 
 // None for a capture that keeps no totals.
 fn cpu_totals(p: hprof_format.Hprof) -> Result[Option[CpuTotals], String] {
+    let lost = require_counter(p, "samples_lost")?
     let Some(sampled) = hprof_format.meta_u64(p, "cpu_period_sampled")? else {
         return Ok(None)
     }
@@ -36,16 +38,51 @@ fn cpu_totals(p: hprof_format.Hprof) -> Result[Option[CpuTotals], String] {
         counted: hprof_format.meta_u64(p, "cpu_period_counted")?,
         uncounted: option.unwrap_or(hprof_format.meta_get(p, "cpu_period_uncounted"), ""),
         throttled: require_counter(p, "cpu_throttled")?,
-        lost: require_counter(p, "samples_lost")?,
+        kept: list.len(p.cpu_samples),
+        lost: lost,
     )))
 }
 
+// Without a count, a known loss still bounds the share.
 fn sampled_share(t: CpuTotals) -> Option[f64] {
-    prof_export.ratio(t.sampled, t.counted?, 1.0)
+    match t.counted {
+        Some(counted) => prof_export.ratio(t.sampled, counted, 1.0),
+        None => {
+            if t.lost == 0 {
+                None
+            } else {
+                prof_export.ratio(t.kept, int.saturating_add(t.kept, t.lost), 1.0)
+            }
+        },
+    }
+}
+
+// The figures an event's samples are held against. Every event is sampled at one rate
+// into the same buffers, but only the primary one is also counted.
+fn held_against(c: EventClasses) -> Option[CpuTotals] {
+    if option.is_some(c.totals) {
+        clone(c.totals)
+    } else {
+        clone(c.primary)
+    }
+}
+
+// Whether a count shows that the program ran for at least one sampling interval. No
+// processor reaches 10 GHz.
+fn ran_an_interval(t: CpuTotals, hz: u64) -> bool {
+    let ns_scale = match t.unit {
+        "cycles" => 10000000000u64,
+        "ns" => 1000000000u64,
+        _ => return false,
+    }
+    match t.counted {
+        Some(counted) => hz != 0 && counted >= ns_scale / hz,
+        None => false,
+    }
 }
 
 fn sampled_below(c: EventClasses, least: f64) -> bool {
-    if let Some(t) = c.totals {
+    if let Some(t) = held_against(c) {
         if let Some(share) = sampled_share(t) {
             return float.lt(share, least)
         }
@@ -57,8 +94,33 @@ fn few_samples(c: EventClasses) -> bool {
     float.lt(c.evidence, RANKING_SAMPLES)
 }
 
+// What the samples stand for, and what took the rest.
+fn shortfall(c: EventClasses, t: CpuTotals) -> String {
+    let mut share = ""
+    std.float.push_fixed64(mut share, option.unwrap_or(sampled_share(t), 0.0) * 100.0, 1)
+    let whole = if option.is_some(t.counted) {
+        "\(t.unit) counted for this program"
+    } else {
+        "samples the kernel took"
+    }
+    let cause = if t.throttled != 0 {
+        ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz"
+    } else if t.lost != 0 {
+        ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz"
+    } else {
+        ""
+    }
+    let which = if option.is_some(c.totals) {
+        ""
+    } else {
+        " of the primary event, taken beside these,"
+    }
+    "The CPU samples\(which) stand for \(share)% of the \(whole), and the rest could change the order\(cause)"
+}
+
 // Why an event's functions are not ranked, without a final period.
 fn unranked(c: EventClasses) -> Option[String] {
+    let short = sampled_below(c, SAMPLED_COVERAGE)
     if few_samples(c) {
         let (taken, cause) = if c.total.samples == 0 {
             (clone("No CPU sample was taken"), "the program used almost no CPU time")
@@ -68,27 +130,21 @@ fn unranked(c: EventClasses) -> Option[String] {
                 "the program used too little CPU time for this sampling rate",
             )
         }
-        if let Some(t) = c.totals {
+        if let Some(t) = held_against(c) {
             if t.lost > c.total.samples {
                 return Some("\(taken): \(t.lost) more were lost")
+            }
+            if let (true, Some(counted)) = (short, t.counted) {
+                return Some(
+                    "\(taken), and the program used \(counted) \(t.unit). \(shortfall(c, t))",
+                )
             }
         }
         return Some("\(taken): \(cause)")
     }
-    if sampled_below(c, SAMPLED_COVERAGE) {
-        if let Some(t) = c.totals {
-            let mut share = ""
-            std.float.push_fixed64(mut share, option.unwrap_or(sampled_share(t), 0.0) * 100.0, 1)
-            let cause = if t.throttled != 0 {
-                ". The kernel throttled sampling \(plural(t.throttled, "time")): lower host.prof.cpu_hz"
-            } else if t.lost != 0 {
-                ". \(plural(t.lost, "record")) did not fit the sample buffers: lower host.prof.cpu_hz"
-            } else {
-                ""
-            }
-            return Some(
-                "The CPU samples stand for \(share)% of the \(t.unit) counted for this program, and the rest could change the order\(cause)",
-            )
+    if short {
+        if let Some(t) = held_against(c) {
+            return Some(shortfall(c, t))
         }
     }
     if c.attributable.period < c.total.period - c.attributable.period {

@@ -827,8 +827,11 @@ is `shown`, `withheld`, or `empty` because the event has no sample.
 A ranking needs the evidence of at least 20 samples of equal period. With unequal periods, that
 is the square of their sum divided by the sum of their squares, so the tiny samples at the
 start of a capture add almost nothing. With fewer, chance often puts the wrong function first.
-`reason` says how many samples there were, and the summary warns with `few_cpu_samples`. An
-event with no sample is `empty` and has no warning. A program that sleeps or ends at once is such
+`reason` says how many samples there were, and the summary warns with `few_cpu_samples`. If a
+count shows that the program did more work than the samples stand for, `reason` gives both. An
+event with no sample is `empty`. It has no warning unless the count shows that the program ran for
+at least one sampling interval, which gives `cpu_sampling_shortfall`. A program that sleeps or
+ends at once is such
 a program, not a faulty capture. `prof top` and `prof summary` use the same rules. Task records
 let the summary rank waits with fewer samples.
 
@@ -846,8 +849,10 @@ the counted period. Below that it is withheld, because the missing time does not
 fall evenly on every function. `reason` states the share and, if the
 kernel throttled the sampler, says to lower `host.prof.cpu_hz`. Below 90% the
 ranking is shown and the summary warns with `cpu_sampling_shortfall`. Without a
-counted total the ranking is shown, `uncounted` says why there is none, and the
-summary warns with `uncounted_cpu_total`.
+counted total, `uncounted` says why there is none and the summary warns with
+`uncounted_cpu_total`. The share is then the samples kept out of those kept and lost, and
+null when none was lost. Every other event is sampled at the same rate into the same buffers but not
+counted, so it is held to the primary event's share.
 
 The folded, pprof and timeline exports keep every sample at any coverage.
 
