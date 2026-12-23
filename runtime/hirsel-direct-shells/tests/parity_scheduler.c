@@ -10,7 +10,6 @@
 //   poller.
 #define _GNU_SOURCE
 #include <assert.h>
-#include <dlfcn.h>
 #include <pthread.h>
 #include <semaphore.h>
 #include <stdatomic.h>
@@ -363,12 +362,12 @@ static void expect_ok(const char *name, Entry fn) {
 
 // --- Teardown with a worker that has yet to go idle ---
 
-// These definitions take the runtime's calls. While `staged` is set, the second
-// worker starts late: it first goes idle once the poll thread has been joined,
-// or when teardown joins the workers.
+// The linker sends the runtime's calls here with --wrap. While `staged` is set,
+// the second worker starts late: it first goes idle once the poll thread has
+// been joined, or when teardown joins the workers.
 typedef void *(*Start)(void *);
-typedef int (*Create)(pthread_t *, const pthread_attr_t *, Start, void *);
-typedef int (*Finish)(pthread_t, void **);
+extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, Start, void *);
+extern int __real_pthread_join(pthread_t, void **);
 
 static unsigned created;
 static pthread_t poll_thread;
@@ -384,14 +383,13 @@ static void *late_worker(void *arg) {
     return result;
 }
 
-int pthread_create(pthread_t *id, const pthread_attr_t *attr, Start start, void *arg) {
-    Create real = (Create)dlsym(RTLD_NEXT, "pthread_create");
+int __wrap_pthread_create(pthread_t *id, const pthread_attr_t *attr, Start start, void *arg) {
     unsigned index = staged ? created++ : 0;
     if (index == 1) {
         late_start = start;
         start = late_worker;
     }
-    int rc = real(id, attr, start, arg);
+    int rc = __real_pthread_create(id, attr, start, arg);
     assert(!staged || !rc);
     if (index == 2) {
         poll_thread = *id;
@@ -400,14 +398,13 @@ int pthread_create(pthread_t *id, const pthread_attr_t *attr, Start start, void 
     return rc;
 }
 
-int pthread_join(pthread_t id, void **out) {
-    Finish real = (Finish)dlsym(RTLD_NEXT, "pthread_join");
-    if (!staged || created != 3) return real(id, out);
+int __wrap_pthread_join(pthread_t id, void **out) {
+    if (!staged || created != 3) return __real_pthread_join(id, out);
     if (!pthread_equal(id, poll_thread)) {
         assert(!sem_post(&late_gate));
-        return real(id, out);
+        return __real_pthread_join(id, out);
     }
-    int rc = real(id, out);
+    int rc = __real_pthread_join(id, out);
     if (!atomic_load(&late_done)) {
         // The poller is about to be unmapped, so a read of it now faults.
         assert(!mprotect(poller, 4096, PROT_NONE));
