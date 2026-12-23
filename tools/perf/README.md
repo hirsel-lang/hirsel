@@ -297,6 +297,9 @@ An arm with a `kit` runs that compiler as `kit/hirsel`. A case names the program
  "args": ["build", "app", "--release", "--json", "-o", "out2"], "metric": "wall", "limit_s": 120}
 ```
 
+`cpus` is a CPU list without repeats. Each run first records the CPUs it is allowed, and the window is
+refused when any of the list is missing, as in a session that may use only some of them.
+
 `edit` replaces every occurrence of `from`. When a case fails, the cases after it have no result
 and the others keep theirs.
 
