@@ -33,6 +33,9 @@ grants are refused before opening their sources or touching a recording.
   `host.sleep_until`, spawn, cancellation, join and try-join, channels,
   `Arc` and `Latest`. Each turn identifies the scheduled task and whether
   the previous slice ended. A replayed sleep waits for its recorded delivery.
+- A program without helper units can also use `isolate`. Replay runs the same
+  isolated bodies again and must reach the recorded status, so a failure that
+  the program caught is caught again. With helper units, `isolate` is refused.
 - A program with helper units can spawn shared and dedicated helpers, split
   cores, cancel, drop and join helpers, and collect completions with
   `task.try_next`. A helper must be a named function with at most two `u64`
