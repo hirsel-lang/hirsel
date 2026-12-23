@@ -162,7 +162,7 @@ with key `0x04 || Qx || Qy` and signature `R || S`.
 The laws are in `core/core/tests/ed25519.hirsel`,
 `core/core/tests/p256.hirsel`, `core/core/tests/p384.hirsel` and `core/core/tests/rsa.hirsel`.
 SV6, SV11, SV14 and SV15 walk whole Wycheproof files, which are checked in under
-`core/core/tests/vectors/` byte for byte from their sources.
+`core/vector-tests/core_cases/vectors/` byte for byte from their sources.
 [The README](../../core/std/tests/README.md) says how to run them.
 
 ## ML-DSA-65
@@ -245,7 +245,7 @@ files are `prompt.json` and `expectedResults.json` of `ML-DSA-keyGen-FIPS204`,
 [usnistgov/ACVP-Server](https://github.com/usnistgov/ACVP-Server), cited by `tgId` and
 `tcId`. Their ML-DSA-65 groups are keyGen tgId 2, sigGen tgIds 3, 10, 15 and 22, and sigVer
 tgIds 3 and 10; the other ML-DSA-65 groups are HashML-DSA and external-`μ` groups, which
-nothing here offers. The Wycheproof files are checked in under `core/core/tests/vectors/mldsa65/`
+nothing here offers. The Wycheproof files are checked in under `core/vector-tests/core_cases/vectors/mldsa65/`
 byte for byte. The ACVP files, about 11 MB whole, are checked in under its `acvp/` as
 extractions: each is its source with every group but those above removed, and
 nothing else changed.

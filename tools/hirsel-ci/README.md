@@ -235,7 +235,7 @@ workflow's generated YAML, in registry order, and by no other workflow;
 `file-size` has no workflow home because the tree does not pass it: compiler,
 Runner, Store, std and platform sources exceed the line limit without a cap in
 [file_length_ratchet.json](data/file_length_ratchet.json), and the HMAC and
-KDA-HKDF vector files under `core/core/tests/vectors/` exceed 512 KiB. It can
+KDA-HKDF vector files under `core/vector-tests/core_cases/vectors/` exceed 512 KiB. It can
 move to `linux-ci` once those sources are split and the vectors are trimmed or
 named in [sizes.hirsel](sizes.hirsel).
 

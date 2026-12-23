@@ -48,7 +48,7 @@ These suites read their pinned inputs at run time through read-only directory gr
 `--rerun` so that edits to the fixtures reach the tests.
 
     hirsel test core/vector-tests/std_cases --frozen --all --rerun --grant Fs --fixture root=core/std/tests/vectors -j 2
-    hirsel test core/vector-tests/core_cases --frozen --all --rerun --grant Fs --fixture root=core/core/tests/vectors -j 2
+    hirsel test core/vector-tests/core_cases --frozen --all --rerun --grant Fs --fixture root=core/vector-tests/core_cases/vectors -j 2
     hirsel test config/schema --frozen --all --rerun --grant Fs -j 2
 
 The schema package compiles the source declarations that the fixture documents use.
