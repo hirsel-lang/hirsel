@@ -1,0 +1,228 @@
+// A walk that expands a type in place never ends on a type that holds itself.
+// Each such record or sum gets one generated member per walk, and the walk
+// calls it wherever it meets the type.
+const COPY_WALK: u32 = 0
+
+const EQUAL_WALK: u32 = 1
+
+const ORDER_WALK: u32 = 2
+
+pkg fn recursive_walks(m: source.syntax.Module, c: check.Checked) -> List[(u32, u32)] {
+    let mut out: List[(u32, u32)] = ir.empty_list()
+    let endless = types.endless(m, c.tys, c.field_ty)
+    for i in types.FIRST_COMPOSITE .. list.len(c.tys) {
+        if !endless[i] {
+            continue
+        }
+        let t: u32 = ir.narrow(i)
+        if types.recursive(m, c.tys, c.field_ty, t, true) {
+            ir.push(mut out, (COPY_WALK, t))
+        }
+        if types.recursive(m, c.tys, c.field_ty, t, false) {
+            ir.push(mut out, (EQUAL_WALK, t))
+            ir.push(mut out, (ORDER_WALK, t))
+        }
+    }
+    take out
+}
+
+fn number_walks(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: ProgramFacts,
+    mut ids: Indices,
+    mut names: List[String],
+) -> Result[(), String] {
+    ids.first_walk = ir.narrow(list.len(names))
+    for row in facts.walks {
+        let Some((unit, name)) = check.nominal_name(m, c, row.1) else {
+            continue
+        }
+        if option.is_none(declared(c, ids, row.1)) {
+            continue
+        }
+        let suffix = match row.0 {
+            _ if row.0 == COPY_WALK => "$clone",
+            _ if row.0 == EQUAL_WALK => "$equal",
+            _ => "$order",
+        }
+        let base = check.nominal_path(m, unit, name)?
+        ir.map_insert(mut ids.walks, row, ir.narrow(list.len(names)))
+        ir.push(mut ids.walked, row)
+        ir.push(mut names, ir.cat2(base, check.normal_suffix(suffix)?))
+    }
+    Ok(())
+}
+
+fn walk_member(ids: Indices, n: u32) -> Option[(u32, u32)] {
+    if n < ids.first_walk || int.widen(n - ids.first_walk) >= list.len(ids.walked) {
+        return None
+    }
+    Some(ids.walked[int.widen(n - ids.first_walk)])
+}
+
+fn walk_signature(walk: u32, t: u32) -> check.Signature {
+    if walk == COPY_WALK {
+        return check.Signature(params: [t], modes: [source.syntax.PLAIN], result: t)
+    }
+    check.Signature(
+        params: [t, t],
+        modes: [source.syntax.PLAIN, source.syntax.PLAIN],
+        result: if walk == EQUAL_WALK {
+            types.BOOL
+        } else {
+            types.U8
+        },
+    )
+}
+
+// The signature of a member that no source function declares.
+fn generated_signature(c: check.Checked, ids: Indices, n: u32) -> Option[check.Signature] {
+    if let Some((walk, t)) = walk_member(ids, n) {
+        return Some(walk_signature(walk, t))
+    }
+    place_signature(c, ids, n)
+}
+
+// None expands the type here: it is not recursive, or this is its own member.
+fn walk_call(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    walk: u32,
+    t: u32,
+    values: List[u32],
+    output: u32,
+) -> Result[Option[u32], Issue] {
+    let Some(n) = ir.map_get(ids.walks, (walk, t)) else {
+        return Ok(None)
+    }
+    if w.unfolding {
+        w.unfolding = false
+        return Ok(None)
+    }
+    let member = ir.dup(n)
+    let sig = walk_signature(walk, t)
+    let result = emit_call(c, ids, mut w, 0, member, member, sig, values, check.NONE, output)?
+    Ok(Some(result))
+}
+
+fn walk_places(
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    walk: u32,
+    t: u32,
+    a: u32,
+    b: u32,
+) -> Result[Option[u32], Issue] {
+    if w.unfolding || option.is_none(ir.map_get(ids.walks, (walk, t))) {
+        return walk_call(c, ids, mut w, walk, t, [], check.NONE)
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let x = address_of(mut w, a, layout.row)
+    let y = address_of(mut w, b, layout.row)
+    walk_call(c, ids, mut w, walk, t, [x, y], check.NONE)
+}
+
+fn walk_writer(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    n: u32,
+    walk: u32,
+    t: u32,
+) -> Result[Writer, Issue] {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let sig = walk_signature(walk, t)
+    let mut w = relay_writer(ids, sig, true)
+    w.function = n
+    let (dest, _) = enter(c, ids, mut w, sig, check.NONE)?
+    w.borrowed = w.registers
+    w.text_row = ids.text
+    w.document_row = ids.document
+    // Depth follows the value, so every level checks the stack.
+    w.source_steps = true
+    op(mut w, 49)
+    byte(mut w, 0)
+    // A copy takes its steps for the storage it copies.
+    if walk != COPY_WALK {
+        step(mut w)
+    }
+    w.unfolding = true
+    let a = w.locals[0]
+    let result = if walk == COPY_WALK {
+        let to = declared_place(mut w, 1, dest, layout.row)
+        let at = source.syntax.ExprId(index: check.NONE)
+        let _ = clone_value(m, c, ids, mut w, t, a, to, at)?
+        check.NONE
+    } else {
+        let b = w.locals[1]
+        if walk == EQUAL_WALK {
+            key_equality(m, c, ids, mut w, source.syntax.EQ, t, a, b)?
+        } else {
+            order_value(m, c, ids, mut w, t, a, b)?
+        }
+    }
+    if !w.terminated {
+        returned(ids, mut w, result, None)?
+    }
+    finish_cleanup(mut w)
+    Ok(take w)
+}
+
+fn key_ordering(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    operator: u8,
+    t: u32,
+    a: u32,
+    b: u32,
+) -> Result[u32, Issue] {
+    let order = order_value(m, c, ids, mut w, t, a, b)?
+    let one = literal(mut w, types.U8, 1)?
+    binary(mut w, operator, types.U8, order, one)
+}
+
+// Zero, one or two when `a` is less than, equal to or greater than `b`.
+fn order_value(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    t: u32,
+    a: u32,
+    b: u32,
+) -> Result[u32, Issue] {
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(Layout(t))
+    }
+    let less_b = block(mut w)
+    let greater_b = block(mut w)
+    let mut j = Join(
+        block: block(mut w),
+        result: register(mut w, types.U8)?,
+        scalar: true,
+        site: check.NONE,
+        bytes: false,
+        row: check.NONE,
+    )
+    let x = declared_place(mut w, 1, a, layout.row)
+    let y = declared_place(mut w, 1, b, layout.row)
+    walk_order(m, c, ids, mut w, t, x, y, less_b, greater_b)?
+    let eq = literal(mut w, types.U8, 1)?
+    leg(mut w, mut j, eq)?
+    start(mut w, less_b, 0)
+    let lt = literal(mut w, types.U8, 0)?
+    leg(mut w, mut j, lt)?
+    start(mut w, greater_b, 0)
+    let gt = literal(mut w, types.U8, 2)?
+    leg(mut w, mut j, gt)?
+    Ok(resume(mut w, j))
+}
