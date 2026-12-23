@@ -126,6 +126,13 @@ static uint8_t unbound(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Each operation of docs/spec/launch.md with the status README.md gives it once its answer
+// is lost: 24 or 25 for a change that may have happened, 5 for a read.
+static const struct { unsigned char op, lost; } losses[] = {
+    {1,24}, {2,24}, {3,5}, {5,25}, {6,25}, {7,25}, {8,25}, {14,24}, {15,5},
+    {16,24}, {17,24}, {18,24}, {19,24}, {20,24}
+};
+
 static void management(Word ctx, Places *root, Places *a, Places *empty) {
     unsigned char stage[20] = {14, 7}, response[96] = {0}, frame[256] = {0};
     field(stage + 9, "abc", 3);
@@ -152,6 +159,15 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     // Each operation needs its own right. The holder of only that right is
     // served and the holder of every other right is refused unsent.
     static const char place[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for (unsigned op = 0; op < 256; ++op) {
+        bool known = false;
+        for (unsigned i = 0; i < sizeof losses / sizeof *losses; ++i) known |= losses[i].op == op;
+        if (known) continue;
+        unsigned char req[20] = {op, 7};
+        field(req + 9, "abc", 3);
+        assert(manage(ctx, root, req, sizeof req, &output) == 4);
+    }
+    silent();
     static const struct { int op; Word right; } rows[] = {{1,1},{1,1},{3,2},{15,2},{2,4},{6,16},{17,128}};
     for (unsigned i = 0; i < sizeof rows / sizeof *rows; ++i) {
         unsigned char req[160] = {rows[i].op, 7};
@@ -214,14 +230,64 @@ static void management(Word ctx, Places *root, Places *a, Places *empty) {
     assert(manage(ctx, root, stage, sizeof stage, &output) == 5);
 }
 
+static struct { unsigned row; enum { UNSENT, SENT, PARTIAL, ANSWERED, REFUSED } point; } loss;
+
+static Word question(unsigned char *q, unsigned char op) {
+    static const char place[] = "caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    Word n = 9;
+    q[0] = op;
+    q[1] = 7;
+    if (op == 3) return n + 9;
+    n += field(q + n, "k", 1);
+    if (op == 1) return ++n, n += field(q + n, "", 0) + 16, n + template(q + n, false);
+    if (op == 2 || op == 6) {
+        memcpy(q + n, place, 41);
+        n += 57;
+        return op == 2 ? n : n + field(q + n, "", 0);
+    }
+    if (op != 7 && op != 8) return n;
+    if (op == 8) n += field(q + n, "", 0) + field(q + n + 8, "k", 1);
+    n += field(q + n, place, 41) + 1 + (op == 7);
+    return n + field(q + n, "0123456789abcdef", 16);
+}
+
+static Word success(unsigned char *a, unsigned char op) {
+    Word n = 1;
+    if (op == 3) return n + 8;
+    if (op == 5) return n += field(a + n, "0123456789abcdef0123456789abcdef", 32), n + 16;
+    if (op == 7) return n + 101;
+    if (op == 8) return ++n, n += field(a + n, "p", 1), n + 8 + 101;
+    if (op == 15) return n += field(a + n, "p", 1), n + 8 + template(a + n + 8, false);
+    return n;
+}
+
 static uint8_t lost(Word ctx, Word cfg, Word out) {
     (void)out;
-    unsigned char ensure[46] = {1, 7}, response[8], frame[80];
-    field(ensure + 9, "a\0b", 3);
+    unsigned char ask[128] = {0}, body[128] = {0}, response[128], frame[160], op = losses[loss.row].op;
     Bytes output = {response, 0, sizeof response};
-    assert(!shutdown(channel[1], SHUT_WR));
-    assert(manage(ctx, (void *)hirsel_core_entry_grant(cfg, 17, 0), ensure, sizeof ensure, &output) == 24);
-    request(frame, 71);
+    Word n = question(ask, op), replied = success(body, op), size = 9;
+    Places *root = (Places *)hirsel_core_entry_grant(cfg, 17, 0);
+    if (loss.point == UNSENT) assert(!shutdown(channel[1], SHUT_RDWR));
+    if (loss.point == PARTIAL) {
+        assert(write(channel[1], &size, 8) == 8);
+        assert(write(channel[1], "\0\0\0", 3) == 3);
+    }
+    if (loss.point == SENT || loss.point == PARTIAL) assert(!shutdown(channel[1], SHUT_WR));
+    if (loss.point == ANSWERED) answer(body, replied);
+    if (loss.point == REFUSED) answer("\004", 1);
+    Word tag = manage(ctx, root, ask, n, &output);
+    Word want = loss.point == UNSENT ? 5 : loss.point == ANSWERED ? 0 : loss.point == REFUSED ? 4 : losses[loss.row].lost;
+    if (tag != want) {
+        fprintf(stderr, "operation %u, point %u: %lu, not %lu\n", op, loss.point, (unsigned long)tag, (unsigned long)want);
+        abort();
+    }
+    assert(output.len == (loss.point == ANSWERED ? replied - 1 : 0));
+    if (loss.point != UNSENT) {
+        request(frame, n + 25);
+        assert(!memcmp(frame, ask, n));
+    }
+    if (loss.point < ANSWERED) assert(manage(ctx, root, ask, n, &output) == 5);
+    assert(recv(channel[1], frame, 1, MSG_DONTWAIT) <= 0);
     return 0;
 }
 
@@ -342,9 +408,13 @@ int main(void) {
     assert(fcntl(channel[0], F_GETFD) == -1 && errno == EBADF);
     assert(read(channel[1], fd, 1) == 0);
     assert(!close(channel[1]));
-    for (int retired = 0; retired < 2; ++retired) {
+    // A parameter marked retired refuses the run.
+    for (unsigned i = 0; i <= 5 * (sizeof losses / sizeof *losses); ++i) {
+        bool retired = i == 5 * (sizeof losses / sizeof *losses);
         params[1] = (Word)retired << 63;
         input[8] = 1;
+        loss.row = retired ? 0 : i / 5;
+        loss.point = i % 5;
         assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, channel));
         snprintf(fd, sizeof fd, "%d:7", channel[0]);
         assert(!setenv("HIRSEL_PLACES", fd, 1));
