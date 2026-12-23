@@ -188,6 +188,8 @@ type RevIndex {
     owners: List[String],
     alias_by_name: Map[String, u32],
     aliases_named: u64,
+    // For each `name_mark`, whether an alias has it.
+    alias_marks: List[bool],
     lookup_unit: u32,
     lookup_slots: Map[String, u64],
     lookups: List[Lookup],
@@ -468,6 +470,7 @@ fn empty_rev_index() -> RevIndex {
         owners: ir.empty_list(),
         alias_by_name: map.new(),
         aliases_named: 0,
+        alias_marks: ir.empty_list(),
         lookup_unit: NONE,
         lookup_slots: map.new(),
         lookups: ir.empty_list(),
@@ -503,8 +506,12 @@ fn extend_rev_index(m: source.syntax.Module, c: Ctx, mut idx: RevIndex) {
     for u in list.len(idx.owners) .. list.len(m.units) {
         ir.push(mut idx.owners, owner_prefix(m, m.units[u]))
     }
+    while list.len(idx.alias_marks) < ALIAS_MARKS {
+        ir.push(mut idx.alias_marks, false)
+    }
     for i in idx.aliases_named .. list.len(m.aliases) {
         let a = m.aliases[i]
+        idx.alias_marks[name_mark(m, a.name)] = true
         let key = qualified_name(m, idx.owners, a.unit, a.name)
         index_name(mut idx.alias_by_name, take key, ir.narrow(i))
     }
@@ -999,8 +1006,10 @@ fn record_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, r: u32) -
         put_str(mut buf, default_text(m, f.default_value))
         if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
             hash_resolved_type(mut buf, m, c, mut idx, c.field_ty[k])
+            hash_written_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
+        } else {
+            hash_template_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
         }
-        hash_template_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
     }
     digest_bytes(buf)
 }
@@ -1044,15 +1053,17 @@ fn sum_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, x: u32) -> D
             put_tok(mut buf, m, f.name)
             if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
                 hash_resolved_type(mut buf, m, c, mut idx, c.field_ty[k])
+                hash_written_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
+            } else {
+                hash_template_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
             }
-            hash_template_type(mut buf, m, c, mut idx, row.unit, row.generics, f.ty)
         }
     }
     digest_bytes(buf)
 }
 
 // Goes up whenever a saved key starts to bind something that it left out before.
-const KEY_REVISION: u8 = 2
+const KEY_REVISION: u8 = 3
 
 // The caller binds an anchor by the parameter's place, which a new name does not move.
 fn without_anchor(id: source.syntax.TypeId) -> source.syntax.TypeId {
@@ -1063,7 +1074,6 @@ fn without_anchor(id: source.syntax.TypeId) -> source.syntax.TypeId {
 
 // Templates have no concrete signature or field rows yet. Bind the written
 // types and the declarations they resolve to in the template's own scope.
-// A concrete row binds them too: its resolved type does not say where a `View` was written.
 fn hash_template_type(
     mut buf: Bytes,
     m: source.syntax.Module,
@@ -1133,6 +1143,167 @@ fn hash_type_deps(
     }
 }
 
+const ALIAS_MARKS: u64 = 4096
+
+fn name_mark(m: source.syntax.Module, t: u32) -> u64 {
+    let span = m.tokens[int.widen(t)].span
+    let at: u64 = int.widen(span.start)
+    let len: u64 = int.widen(span.len)
+    if len == 0 {
+        return 0
+    }
+    let first: u64 = int.widen(m.source[at])
+    let mid: u64 = int.widen(m.source[at + len / 2])
+    let last: u64 = int.widen(m.source[at + len - 1])
+    (((len * 31 + first) * 31 + mid) * 31 + last) % ALIAS_MARKS
+}
+
+// Whether the resolved type of `id` binds all that was written. A plain name does unless it names
+// an alias, whose target can hide a `View`. So does a container that keeps each argument, when
+// each argument does. Any other form loses something or may, such as `View[T]`, which resolves
+// to `T`.
+fn resolved_binds(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    unit: u32,
+    id: source.syntax.TypeId,
+) -> bool {
+    if id.anchor != source.syntax.NO_TOKEN {
+        return false
+    }
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => {
+            if may_name_alias(m, idx, unit, id, n) {
+                return false
+            }
+            if a.len == 0 {
+                return true
+            }
+            if !(a.len == 1 && (spelled(m, n, "Option") || spelled(m, n, "List"))
+                || a.len == 2 && (spelled(m, n, "Result") || spelled(m, n, "Map"))) {
+                return false
+            }
+            for i in low(a) .. high(a) {
+                if !resolved_binds(m, idx, unit, m.type_args[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        Qualified(name: n, args: a, ..) => a.len == 0 && !may_name_alias(m, idx, unit, id, n),
+        UnitType(..) => true,
+        _ => false,
+    }
+}
+
+fn may_name_alias(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    unit: u32,
+    id: source.syntax.TypeId,
+    n: u32,
+) -> bool {
+    if idx.aliases_named != list.len(m.aliases) {
+        return true
+    }
+    if !idx.alias_marks[name_mark(m, n)] {
+        return false
+    }
+    // A name that is found nowhere is treated as an alias.
+    match named_in(m, unit, id) {
+        Some((u, _, _)) => record_in(m, u, n) == None && sum_in(m, u, n) == None,
+        None => true,
+    }
+}
+
+// Whether the resolved type of `id` binds each declaration that `id` names, so that only the
+// text is left to add. It does not for an alias, nor for an argument of a declared generic type,
+// which may be in no field.
+fn names_bound(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    unit: u32,
+    id: source.syntax.TypeId,
+) -> bool {
+    match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) | Qualified(name: n, args: a, ..) => {
+            if may_name_alias(m, idx, unit, id, n) {
+                return false
+            }
+            if a.len == 0 {
+                return true
+            }
+            if let Some((u, _, _)) = named_in(m, unit, id) {
+                if record_in(m, u, n) != None || sum_in(m, u, n) != None {
+                    return false
+                }
+            }
+            all_names_bound(m, idx, unit, a)
+        }
+        TupleType(items: r, ..) => all_names_bound(m, idx, unit, r),
+        FnType(params: ps, result: res, ..) => {
+            for i in low(ps) .. high(ps) {
+                if !names_bound(m, idx, unit, m.params[i].ty) {
+                    return false
+                }
+            }
+            match res {
+                Some(rt) => names_bound(m, idx, unit, rt),
+                None => true,
+            }
+        }
+        UnitType(..) => true,
+        Inferred(..) | BoundTerms(..) => false,
+    }
+}
+
+fn all_names_bound(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    unit: u32,
+    r: source.syntax.Range,
+) -> bool {
+    for i in low(r) .. high(r) {
+        if !names_bound(m, idx, unit, m.type_args[i]) {
+            return false
+        }
+    }
+    true
+}
+
+// Follows a hash of the resolved type, and adds what that leaves out.
+fn hash_written_type(
+    mut buf: Bytes,
+    m: source.syntax.Module,
+    c: Ctx,
+    mut idx: RevIndex,
+    unit: u32,
+    formals: source.syntax.Range,
+    id: source.syntax.TypeId,
+) {
+    if formals.len == 0 && resolved_binds(m, idx, unit, id) {
+        put_written_shape(mut buf, m, id)
+    } else if formals.len == 0 && names_bound(m, idx, unit, id) {
+        put_u8(mut buf, 0xfe)
+        hash_type_expr(mut buf, m, id)
+    } else {
+        put_u8(mut buf, 0xff)
+        hash_template_type(mut buf, m, c, mut idx, unit, formals, id)
+    }
+}
+
+// Tells `Bytes` from `List[u8]`, which resolve alike.
+fn put_written_shape(mut buf: Bytes, m: source.syntax.Module, id: source.syntax.TypeId) {
+    if let Named(args: a, ..) = source.syntax.type_expr_of(m, id) {
+        put_u8(mut buf, ir.narrow(a.len))
+        for i in low(a) .. high(a) {
+            put_written_shape(mut buf, m, m.type_args[i])
+        }
+    } else {
+        put_u8(mut buf, 0)
+    }
+}
+
 fn alias_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, a: u32) -> Digest {
     let def = m.aliases[int.widen(a)]
     let mut buf: Bytes = ir.empty_list()
@@ -1199,12 +1370,12 @@ fn signature_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, g: u32) ->
             let p = m.params[low(f.params) + k]
             put_u32(mut buf, anchor_param_index(m, f, p.ty.anchor))
             hash_resolved_type(mut buf, m, c, mut idx, sig.params[k])
-            hash_template_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(p.ty))
+            hash_written_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(p.ty))
         }
         match f.result {
             Some(rt) => {
                 put_u32(mut buf, anchor_param_index(m, f, rt.anchor))
-                hash_template_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(rt))
+                hash_written_type(mut buf, m, c, mut idx, f.unit, f.generics, without_anchor(rt))
             }
             None => put_u32(mut buf, NONE),
         }
