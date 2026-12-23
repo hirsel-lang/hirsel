@@ -217,9 +217,7 @@ fn outage_count(rig: OutageRig, place: OutagePlace) -> u64 waits {
 fn outage_bump(rig: OutageRig, place: OutagePlace) waits {
     let cn = outage_connect(rig, place)
     let stream = runner.wire_client.mint_stream(rig.random, host.wall_ms(rig.clock))
-    let Some((true, _)) = bump_once(cn, stream, 0u64, None) else {
-        fail("bucket outage: a serving Place did not acknowledge a call")
-    }
+    want(bump_once(cn, stream, 0u64), "bucket outage: a serving Place did not acknowledge a call")
     let _ = runner.wire_client.close(take cn)
 }
 
@@ -231,7 +229,8 @@ fn outage_head(mut observer: s3.Client) -> store.HeadView waits {
 /// A Place killed during a Bucket outage stays down for the whole outage and
 /// leaves the Bucket's head alone. Once the Bucket is back the next start
 /// serves the same Store with every acknowledged call applied once. A second
-/// outage of the same Store ends the same way.
+/// outage of the same Store ends the same way. An idle Place outlives failed head
+/// polls, then ends once a poll shows that another writer took the Store.
 @test
 fn bucket_outage_recovers_every_acknowledged_call(
     clock: Clock,
@@ -308,6 +307,15 @@ fn bucket_outage_recovers_every_acknowledged_call(
             "the observer did not start: \(runner.start_text(Open(Store(Remote(take problem)))))",
         ),
     }
+    let direct = OutageRig(
+        clock,
+        random,
+        tasks,
+        net,
+        trace_sink,
+        key: secret.share(key),
+        link: bucket_at.port,
+    )
     let rig = OutageRig(clock, random, tasks, net, trace_sink, key, link: link_at.port)
     let first = outage_serve(rig, "first start")
     let activation = first.status.activation
@@ -360,7 +368,19 @@ fn bucket_outage_recovers_every_acknowledged_call(
             "bucket outage: recovery did not take over the same Store",
         )
     }
-    let OutagePlace(running: take served, stop: take stop, ..) = take live
+    let _ = channel.try_receive(drops)
+    latest.publish(offline, arc.new(true))
+    result.unwrap(channel.receive(drops))
+    let rival = outage_serve(direct, "rival start")
+    latest.publish(offline, arc.new(false))
+    let OutagePlace(running: take idle, ..) = take live
+    match task.join(take idle) {
+        Ok(Error(Open(Store(Fenced(_))))) => (),
+        Ok(Error(take problem)) => fail("the idle Place ended: \(runner.start_text(problem))"),
+        _ => fail("the idle Place ended without a fence after a rival took over"),
+    }
+    want(outage_count(direct, rival) == acked, "bucket outage: the rival miscounted")
+    let OutagePlace(running: take served, stop: take stop, ..) = take rival
     outage_step("stopping the Place", channel.send(stop, ()))
     let Ok(Ok(Stopped(_))) = task.join(take served) else {
         fail("the recovered Place did not stop cleanly")
