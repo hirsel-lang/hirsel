@@ -51,7 +51,11 @@
   "return"
 ] @keyword.return
 
-[(attribute) (wire_name) (json_untagged)] @attribute
+[
+  (attribute)
+  (wire_name)
+  (json_untagged)
+] @attribute
 
 ((identifier) @type.builtin
   (#any-of? @type.builtin "u8" "u16" "u32" "u64" "i8" "i16" "i32" "i64" "f32" "f64" "bool"))
@@ -131,7 +135,8 @@
 (named_argument
   name: (identifier) @property)
 
-(record_move_update "with" @keyword)
+(record_move_update
+  "with" @keyword)
 
 (line_comment) @comment
 
