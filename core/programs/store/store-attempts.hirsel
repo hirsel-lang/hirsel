@@ -146,7 +146,7 @@ fn drive_inline_in_session[R, A](
         }
         if has_lazy_checkpoint(db) {
             if let Some(load) = view disk_state(db).lazy_load {
-                pages.note_lazy_touch(load, state.touched_bytes)
+                pages.note_lazy_touch(load, checkpoint_demand_bytes(state))
             }
         }
         match state.stopped {
@@ -1190,18 +1190,21 @@ fn look_with[R](
     Ok(take out)
 }
 
-// Loads the whole tree once reads of it have cost as much as the load. Damage
-// or a refusal leaves the tree lazy: a read that needs the damaged frame
-// reports it, and one that does not still answers.
-fn load_due_tree(r: Reader, mut snap: Snapshot) waits {
-    let Some(load) = view r.lazy_load else {
-        return ()
+// A checkpoint seek bypasses Tiered pin accounting. Its batch counts the
+// extra frames, but the frame that latched the miss is outside that batch.
+fn checkpoint_demand_bytes(state: pager.TieredTouchSet) -> u64 {
+    match (view state.stopped, view state.seek) {
+        (
+            Some(AttemptMiss(target)),
+            SeekCheckpoint(_, _),
+        ) => int.saturating_add(state.touched_bytes, 16 + format.tiered_frame_id(target).logical),
+        _ => state.touched_bytes,
     }
-    if option.is_none(snap.roots.collections.checkpoint)
-        || !pages.lazy_load_due(load)
-        || captured_real_tiered(snap.roots.collections, snap.bases, snap.branch) {
-        return ()
-    }
+}
+
+// Damage or a refusal leaves the tree lazy: only a read that needs the
+// damaged frame reports it.
+fn load_due_tree(r: Reader, load: pages.LazyLoad, mut snap: Snapshot) waits {
     pages.restart_lazy_load(load)
     // The load runs outside this scope, which would fail the task on overrun.
     let admitted = bound bytes int.saturating_mul(load.due, pages.LAZY_LOAD_ROOM) {
@@ -1256,12 +1259,12 @@ fn look_with_session[R](
     read_access(r, s)?
     let mut snap = clone(s)
     resolve_reader_snapshot(r, mut snap)
-    if let None = steps {
-        if captured_real_tiered(snap.roots.collections, snap.bases, snap.branch) {
-            return Error(Missing("steps"))
-        }
+    let real_tiered = captured_real_tiered(snap.roots.collections, snap.bases, snap.branch)
+    if real_tiered && option.is_none(steps) {
+        return Error(Missing("steps"))
     }
-    load_due_tree(r, mut snap)
+    let mut may_load = !real_tiered
+        && (option.is_some(snap.roots.collections.checkpoint) || lazy_tail_base(snap))
     let partition = match read.reader_grant(r.inner) {
         Some(grant) => grant.pin_bytes,
         None => read.checkpoint_pin_bytes(r.inner),
@@ -1272,9 +1275,18 @@ fn look_with_session[R](
     let mut pending: Option[(format.TieredTarget, Error)] = None
     let witness = look_witness(r, snap)
     loop forever {
+        let window = pager.tiered_window(pins)
+        if let (true, Some(load)) = (may_load, view r.lazy_load) {
+            // Even unbatched seeks double their window. Once the frame heads
+            // alone cover the tree, try the load at most once for this look.
+            if int.saturating_mul(window, 16) >= load.due || pages.lazy_load_due(load) {
+                may_load = false
+                load_due_tree(r, load, mut snap)
+            }
+        }
         let tiered = captured_tiered(snap.roots.collections, snap.bases, snap.branch)
         let attempt = if tiered {
-            Some(pager.reader_attempt(partition, pager.tiered_window(pins)))
+            Some(pager.reader_attempt(partition, window))
         } else {
             None
         }
@@ -1295,10 +1307,10 @@ fn look_with_session[R](
             app,
         )
         let Some(state) = pager.call_attempt_finish(take attempt) else {
-            return Ok(take looked)
+            return Ok(finish_look(take looked, steps))
         }
         if let (Some(load), Some(_)) = (view r.lazy_load, view snap.roots.collections.checkpoint) {
-            pages.note_lazy_touch(load, state.touched_bytes)
+            pages.note_lazy_touch(load, checkpoint_demand_bytes(state))
         }
         if let Some(AttemptMiss(_) | AttemptHydrate) = state.stopped {
             if let Some(total) = steps {
@@ -1321,13 +1333,7 @@ fn look_with_session[R](
                         read.decide_cold(w, packs, None, Ok(()))?
                     }
                 }
-                if let Stopped(limit, take reads) = looked {
-                    return Ok(Stopped(
-                        OutOfTime(steps: option.unwrap(steps), site: limit.site),
-                        take reads,
-                    ))
-                }
-                return Ok(take looked)
+                return Ok(finish_look(take looked, steps))
             },
             Some(AttemptPinLimit(problem)) => return Ok(Refused(Cache(problem), list.new())),
             Some(AttemptAllocation(problem)) => return Ok(Refused(Allocation(problem), list.new())),
@@ -1398,6 +1404,13 @@ fn look_with_session[R](
             },
         }
     }
+}
+
+fn finish_look[R](take looked: Looked[R], steps: Option[u64]) -> Looked[R] {
+    if let Stopped(limit, take reads) = looked {
+        return Stopped(OutOfTime(steps: option.unwrap(steps), site: limit.site), take reads)
+    }
+    take looked
 }
 
 // The identity a follower capture's Cold roots came from, its primary's or a
