@@ -65,6 +65,27 @@ layout is trusted metadata outside the bytes. An invocation compares it before
 it reads a payload, so equal bytes of equal length under another record, field
 name or field type are refused.
 
+#### Bounded text and lists
+
+Text or a list of varying length is a record that holds its capacity and the
+length in use, such as `type Text { len: u32, bytes: Inline[u8, 1024] }`. The
+capacity is public. It is part of the type, the layout identity and the charge,
+which covers the whole capacity however little is in use. Only the length in use
+is protected.
+
+- A kernel must not branch on the length or use it as a loop bound or an index
+  ([CT-1](core-crypto.md#ct-1-private-kernel-admission)). It visits the whole
+  capacity and applies the length with masks.
+- A kernel must not assume that the length is at most the capacity. The layout
+  does not relate the two fields, and no check does.
+- Elements past the length must be zero. The kernel that seals or updates the
+  record is responsible for this. Nothing enforces it, so a kernel that reads the
+  record must not rely on it.
+- A result that says that a value is empty or too long is a disclosure. The
+  contract states it, and it is reviewed as one.
+- The terminal and stream readers seal `Bytes`, whose length is public. Copying
+  such a value into a bounded record later does not make its length private.
+
 ## Invocation
 
 ### SECRET-2: Protected invocation
