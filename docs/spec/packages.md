@@ -380,8 +380,8 @@ expanded, is what the lock and `C` see.
 
 **Edges.** Membership adds no edge. One member uses another only through a `path` binding in
 its own `dependencies`, written there or inherited. A binding whose path leaves the workspace
-root is refused before any lock is written. A module that names a package its own
-package does not bind is refused by name resolution
+root, or names a directory that is not a member, is refused before any lock is written. A
+module that names a package its own package does not bind is refused by name resolution
 ([LANG-7](language.md#lang-7-names)), whatever the workspace holds.
 
 **Cycles.** Path bindings among members form no cycle. A published library cannot bind a
@@ -1304,7 +1304,7 @@ Roots are always written in full.
 | no sources | `hirsel: <manifest>: sources: a package lists at least one source` |
 | member outside | `hirsel: <root manifest>: workspace.members: "<dir>" resolves outside the workspace` |
 | member missing | `hirsel: <root manifest>: workspace.members: "<dir>" has no hirsel.hdata` |
-| path dependency | `hirsel: <manifest>: dependencies.<alias>: "<path>" resolves outside the workspace; put both packages in one workspace`, or `has no hirsel.hdata` |
+| path dependency | `hirsel: <manifest>: dependencies.<alias>: "<path>" resolves outside the workspace; put both packages in one workspace`, or `has no hirsel.hdata`; `path not a member` below for one that names no listed member |
 | member claimed | `hirsel: <root manifest>: workspace.members: "<dir>" belongs to the workspace at <other root manifest>` |
 | output alias | `hirsel: --output <path> is an input of this command` (a manifest, a captured file, the lock or a store entry, compared by file identity) |
 | no lock in this mode | `hirsel: --locked needs a workspace lock; <what was given> has none` (or `--frozen`) |
@@ -1322,7 +1322,7 @@ Roots are always written in full.
 | git protocol | `hirsel: <id>: fetching <source> failed: <cause>`, with the causes of GIT-7 and GIT-8 in their words: `the server does not speak Git protocol version 2`, `the server's object format is <f>, not <g>`, `the server would not send commit <rev>`, `redirected to <url>, which is not https`, `redirected to <url>, which is not a Git endpoint`, `too many redirects`, `the server answered <status>` (any status other than 200 on a request, 401 and 403 aside), `the repository does not exist or requires authentication; no Git credential was sent`, `the server answered with Content-Encoding <coding>`, `the server sent an unexpected <name> section`, `the server sent nothing for <read idle timeout>`, `the response is over the limit of <limit>` with `<limit>` `<advertisement limit>`, `<reference listing limit>`, or `<archive byte limit>; hirsel fetches the whole commit, so a repository whose commit is larger cannot be a git source` (GIT-7 step 2), `over the limit of <received byte limit> received` (GIT-6), `the server said: <text>` |
 | toolchain major | `hirsel: <manifest>: dependencies.std: the toolchain has std@1, not std@<n>` |
 | declared core | `hirsel: <manifest>: dependencies.core: core@1 is bound in every package and is not declared` |
-| path not a member | `hirsel: <manifest>: dependencies.<alias>: <path> is not a member of the workspace at <root manifest>` |
+| path not a member | `hirsel: <manifest>: dependencies.<alias>: "<path>" is not a member of the workspace at <root manifest>; list "<dir>" in its members` |
 | member identity | `hirsel: <manifest>: dependencies.<alias>: <path> is <other>@<m>, not <package>@<major>` |
 | not listed | `hirsel: <manifest> is inside the workspace at <root manifest> but is not one of its members` |
 | root is no package | `hirsel: <root manifest> is a workspace root, not a package; name a member directory` |
