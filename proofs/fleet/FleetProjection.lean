@@ -5,7 +5,7 @@ set_option warningAsError true
 /- Abstract ownership projection only. The register supplies lawful durable
 Permit and Continue claims, fresh holders and a linearizable conditional head.
 A Store commit includes its durability barrier. Topology can change arbitrarily
-between these events. This leaves reg_step_refines open. -/
+between these events. FleetRefinement proves the separate register-to-Veil step. -/
 namespace FleetProjection
 
 variable {ι α : Type}

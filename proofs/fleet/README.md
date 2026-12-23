@@ -68,12 +68,30 @@ the election model and Veil proof with `proofs/gate/check` (`fleet`).
 The Hirsel move models cap the open permit set at two. Veil checks fencing
 with an unbounded open permit set.
 
-`tools/lean/check.py` requires `reg_step` to probe with zero refusals
-and compiles the extracted reducer. No workflow runs it (`tools/lean/README.md` says why). The world model mechanically links
-`step_with` to `reg_step` at its stated bounds. The link from `reg_step` to Veil
-still relies on review. The proposed `reg_step_refines` theorem would map each
-successful, enabled register step from a reachable state to a `next` step of
-`FleetMoveVeil.relationalTransitionSystem` under a state projection.
+[`FleetRefinement.lean`](FleetRefinement.lean) proves `reg_step_refines` for the
+extracted register. From the extracted initial state at any pair of UInt64
+bounds, each enabled step returning `.ok` maps to one `next` transition of
+`FleetMoveVeil.relationalTransitionSystem`. There are no stutters. A refused
+CAS removes an in-flight claim even though the head stays put. An operation
+at the epoch cap cannot still expect the current head, since every pending
+expectation was below the cap at issue. Counter overflow is a failed step.
+
+`Project` relates the head, incumbent and list contents to Veil fields. Epochs
+start at zero in Veil, so the register's epoch one and its unset permit epoch
+both map to zero. Attempts carry a Permit or Continue tag because the two
+numeric counters can overlap. Veil retains authorized targets after the
+register forgets them. The proof relates the remaining authorization triples
+by hiding the target, and derives the writer from the extracted `writer_node`.
+[`FleetFencing.lean`](FleetFencing.lean) combines Veil's generated action proofs.
+`register_fenced` gives every reachable register state a reachable projection
+satisfying all ten Veil safety clauses and proves holder uniqueness directly
+over the register's winner list.
+
+Run [the extraction check](../../tools/lean/README.md#fleet-register) separately.
+The correspondence of the explicit action guards to `reg_actions` is reviewed
+and pinned against source changes. The production `step_with` link remains
+the bounded graph check above. There is no unbounded proof of the production
+implementation, compiler, persistence or credential assumptions.
 
 Within Veil, `WriterIsAuthorizedTarget` ties the writer to the target of the
 last winning permit attempt, even when competitors share its predecessor.
@@ -150,8 +168,8 @@ release must break `Conserved`.
 
 These are abstract proofs over arbitrary identities and finite histories of
 unbounded length. Logical epochs use natural numbers or fresh uninterpreted
-identities. They establish no production correspondence. In particular,
-the writer projection leaves the `reg_step_refines` gap above open.
+identities. The topology projection below is independent of the extracted
+register proof and assumes the durable claim interface it models.
 
 | Cell | Result and boundary | Negative controls |
 | --- | --- | --- |

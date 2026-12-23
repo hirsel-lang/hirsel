@@ -77,6 +77,45 @@ extractor and its prelude against Hirsel:
   against the `CheckedIR.Sequence` model in `proofs/checked-ir` (claim
   `hirsel.claim.store.sequence_successor.v1`).
 
+## Fleet register
+
+From the repository root, use a built Hirsel kit, the pinned Lean and Lake,
+and a clean Veil checkout at `VEIL_REV` from `proofs/gate/check/host.hirsel`.
+Lake fetches missing pinned dependencies. The checkout defaults to `VEIL_DIR`
+or `.formal/veil`. No runtime archive is needed.
+
+```sh
+python3 -I -B tools/lean/check.py --hirsel "$HIRSEL" --probe-fleet
+python3 -I -B tools/lean/check.py --hirsel "$HIRSEL" --check-fleet --veil "$VEIL_DIR"
+```
+
+The probe requires zero refusals for `reg_step` and its callees. Both Fleet
+modes use the kit's embedded standard library with the checkout's Fleet
+sources. The check extracts `initial_state`, `cas_matches`, `settle_winner`,
+`writer_node` and `reg_step`. It compiles the reducer, rebuilds the Veil
+model, checks [the refinement](../../proofs/fleet/FleetRefinement.lean) and
+checks the theorem types and transitive axiom allowlist in `FleetStatements.lean`.
+Run this mode explicitly. The general extraction suite compiles the reducer
+without the Veil dependency.
+
+`reg_actions` mutates its output list without returning `Result`, which the
+extractor refuses. `Enabled` in `FleetRegisterProofs.lean` describes the actions
+appended to an empty list. `REGISTER_ACTIONS` pins the source constants,
+`has_current_continue`, `reg_actions` and the Lean guards and reachability
+definition together. Review this correspondence before updating the digest.
+
+- Permit and Continue require room below the epoch cap and fewer than three
+  pending claims. Permit uses the one-based node range with a representable
+  exclusive endpoint, excluding the incumbent. With one open permit it also
+  excludes that permit's target. With two it is disabled.
+- Continue requires no Continue expecting the current epoch and uses
+  `writer_node`. CAS ranges over every valid index with the `cas_matches` bit.
+  Settlement requires a nonempty open list and a head past the first
+  expectation. Its bit records whether `settle_winner` found a target.
+- `Init` is never emitted. `Reach` starts at `initial_state` and closes only
+  over enabled steps returning `.ok`. The [production graph checks](../../proofs/fleet/README.md#artifacts)
+  still have their stated bounds.
+
 ## Same-key evolution
 
 `EvolutionProofs.recheck_iff` proves when checking only replayed keys gives the

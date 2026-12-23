@@ -3,6 +3,7 @@
 
 import argparse
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -59,12 +60,16 @@ TARGETS = {
 }
 REGISTER_MODULE = 'fleet_kernel@1/register_model'
 REGISTER_PROBE = f'{REGISTER_MODULE}/reg_step'
-REGISTER_FUNCTIONS = ('cas_matches', 'settle_winner', 'reg_step')
+REGISTER_FUNCTIONS = ('initial_state', 'cas_matches', 'settle_winner', 'writer_node', 'reg_step')
+REGISTER_ACTIONS = 'bc5dc75c729bd4c481b29b7b9c061d7a3cb987c6c85ba0ac33ad6d657b311cf5'
 
 
-def run(*args, directory, timeout=300, stdin=None, check=True):
+def run(*args, directory, timeout=300, stdin=None, check=True, lean_path=None):
     env = {name: value for name, value in os.environ.items()
            if not name.startswith(('LEAN_', 'LAKE_')) and name != 'ELAN_TOOLCHAIN'}
+    if lean_path:
+        env['LEAN_PATH'] = os.pathsep.join(map(str, lean_path))
+        env['LEAN_NUM_THREADS'] = '4'
     result = subprocess.run(args, cwd=directory, env=dict(env, TMPDIR=str(directory)),
                             input=stdin, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, timeout=timeout)
@@ -179,6 +184,14 @@ def verify_extractions(hirsel, inputs, fleet, work, project, lake):
 
 
 def verify_fleet_probes(hirsel, work, inputs):
+    source = (ROOT / 'core/programs/fleet_kernel/register_model.hirsel').read_text()
+    proof = (HERE / 'FleetRegisterProofs.lean').read_text()
+    guards = (source[:source.index('pub type RegHead')] +
+              source[source.index('const MAX_IN_FLIGHT'):source.index('fn cas_matches')] +
+              source[source.index('pub fn reg_actions'):source.index('pub fn reg_step')] +
+              proof[proof.index('inductive Enabled'):proof.index('def Won')])
+    if hashlib.sha256(guards.encode()).hexdigest() != REGISTER_ACTIONS:
+        raise RuntimeError('action guards changed: reconcile reg_actions and Enabled before updating REGISTER_ACTIONS')
     fleet = manifest(work / 'fleet.json', inputs)
     result = run(hirsel, 'lean', 'probe', '--inputs', fleet, '--', REGISTER_PROBE, directory=work)
     if result.stdout != f'{REGISTER_PROBE}: 0 refusals\n':
@@ -196,6 +209,41 @@ def check_fleet_register(hirsel, inputs, work, project, lake):
     run(lake, 'build', 'Generated.FleetRegister', directory=project, timeout=600)
     print('FleetRegister Lean compilation passed', flush=True)
     return register
+
+
+def check_refinement(lake, project, veil):
+    host = (ROOT / 'proofs/gate/check/host.hirsel').read_text()
+    pin = re.search(r'^pub const VEIL_REV: String = "([0-9a-f]{40})"$', host, re.M)
+    if not pin or not veil.is_dir():
+        raise RuntimeError('set --veil or VEIL_DIR to the Veil checkout pinned in proofs/gate/check/host.hirsel')
+
+    def check_pin(directory, rev):
+        if (run('git', 'rev-parse', 'HEAD', directory=directory).stdout.strip() != rev or
+                run('git', 'status', '--porcelain', directory=directory).stdout):
+            raise RuntimeError(f'expected a clean checkout of {directory} at {rev}')
+
+    check_pin(veil, pin[1])
+    if (veil / 'lean-toolchain').read_text().strip() != (project / 'lean-toolchain').read_text().strip():
+        raise RuntimeError('Veil and tools/lean must use the same Lean toolchain')
+    run(lake, 'build', 'FleetRegisterProofs', directory=project, timeout=600)
+    for name in ('FleetMoveVeil', 'FleetFencing', 'FleetRefinement'):
+        shutil.copyfile(ROOT / 'proofs/fleet' / f'{name}.lean', project / f'{name}.lean')
+    paths = [project / '.lake/build/lib/lean', project]
+    run(lake, '--no-cache', '--wfail', 'lean', project / 'FleetMoveVeil.lean', '--',
+        '-R', project, '-o', project / 'FleetMoveVeil.olean', directory=veil, timeout=None, lean_path=paths)
+    manifest = json.loads((veil / 'lake-manifest.json').read_text())
+    for package in manifest['packages']:
+        if package['type'] != 'git':
+            raise RuntimeError('Veil dependencies must be pinned git checkouts')
+        check_pin(veil / manifest['packagesDir'] / package['name'], package['rev'])
+    for name in ('FleetFencing', 'FleetRefinement', 'FleetStatements'):
+        result = run(lake, 'env', 'lean', '-R', project, '-o', project / f'{name}.olean',
+                     project / f'{name}.lean', directory=veil, timeout=None, lean_path=paths)
+    if ('Fleet register statements and axioms checked' not in result.stdout or
+            any(f"'FleetRegister.{name}' depends on axioms:" not in result.stdout
+                for name in ('reg_step_refines', 'register_fenced'))):
+        raise RuntimeError('missing Fleet register statement audit')
+    print(result.stdout.strip(), flush=True)
 
 
 def lean_project(work, sources):
@@ -341,7 +389,8 @@ def main():
     mode.add_argument('--probe-fleet', action='store_true',
                       help='Require the Fleet register reducer to probe with zero refusals without running Lean.')
     mode.add_argument('--check-fleet', action='store_true',
-                      help='Probe the Fleet register reducer, extract it, and compile it in Lean.')
+                      help='Extract the register reducer and prove Fleet fencing through Veil.')
+    parser.add_argument('--veil', type=Path, default=Path(os.environ.get('VEIL_DIR', ROOT / '.formal/veil')))
     parser.add_argument('--scratch', type=Path, default=Path.home() / '.cache/hirsel/lean')
     args = parser.parse_args()
     if not (args.probe_fleet or args.check_fleet) and args.runtime is None:
@@ -356,6 +405,10 @@ def main():
 
 def verify(parser, args, scratch):
     fleet = program_inputs(ROOT, args.hirsel, 'fleet_kernel', scratch)
+    if args.probe_fleet or args.check_fleet:
+        # The reducer uses the kit's embedded std. No std definitions are extraction targets here.
+        std = next(p for p in fleet['packages'] if p['package']['name'] == 'std')
+        std['sources'] = []
     verify_fleet_probes(args.hirsel, scratch, fleet)
     if args.probe_fleet:
         return
@@ -368,7 +421,9 @@ def verify(parser, args, scratch):
     if args.check_fleet:
         with tempfile.TemporaryDirectory(dir=scratch) as directory:
             work = Path(directory)
-            check_fleet_register(args.hirsel, fleet, work, lean_project(work, sources), lake)
+            project = lean_project(work, sources)
+            check_fleet_register(args.hirsel, fleet, work, project, lake)
+            check_refinement(lake, project, args.veil.resolve())
         return
     versions = [run(tool, '--version', directory=HERE).stdout for tool in (lean, lake, shutil.which('elan')) if tool]
     inputs = program_inputs(ROOT, args.hirsel, 'runner', scratch)
