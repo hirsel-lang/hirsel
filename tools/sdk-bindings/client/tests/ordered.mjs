@@ -149,6 +149,19 @@ async function openOrdered(t, wants, credit, settings, clock, storage = new sdk.
   return {client, storage, calls, windows, emit};
 }
 
+test('a saved request whose form media lost its type or its body is refused as corrupt', async () => {
+  const state = sdk.fresh(1n), id = {t: 1n, n: 2n}, lane = sdk.streamHex(id);
+  const http = {path: '/.hirsel/op/form', body: 'name=a%2Bb', contentType: 'application/x-www-form-urlencoded'};
+  state.directory.push(lane);
+  state.streams[lane] = {id, caller: {issuer: 7, subject: Uint8Array.of(65)}, next: 0n, retired: false, minter: 1n, sent: true,
+    pending: {p: 0n, intent: 1n, order: 0n, want, args: new Uint8Array(), slot: 0, http, inflight: true, untouched: false, remintsLeft: 1}};
+  assert.deepEqual(sdk.decodeState(sdk.encodeState(state)).streams[lane].pending.http, http);
+  for (const bad of [{...http, contentType: 'text/plain'}, {path: http.path, contentType: http.contentType}]) {
+    state.streams[lane].pending.http = bad;
+    assert.throws(() => sdk.decodeState(sdk.encodeState(state)), sdk.CorruptState);
+  }
+});
+
 test('a saved scalar quota stays intact until acknowledged while another intent sends', async t => {
   const storage = new sdk.MemoryStorage(), state = sdk.fresh(1n);
   const old = {queue: 5n, key: 'payments', order: 0n, intent: 7n, caller: null, want, args: bytes(13), at: Date.now(),
