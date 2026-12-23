@@ -1,0 +1,678 @@
+pub type Check: plain + key =
+    ParentCycle
+    | OrphanStream
+    | CorruptStream
+    | MissingBlob
+    | BlobDigestMismatch
+    | BlobCycle
+    | MissingChildStream
+    | SpawnEntryMismatch
+    | HelperEndMismatch
+    | DuplicateSend
+    | FifoOrderViolation
+    | UnmatchedTake
+    | SendTakePayloadMismatch
+    | DuplicateRelease
+    | UnadoptedSurvivorRelease
+    | CausalCycle
+    | DuplicatePublishVersion
+    | InvalidRepeatCount
+    | ReadRegression
+    | WrongPublication
+    | MissingPublication
+    | StaleRead
+
+pub type Witness: key {
+    kind: Check,
+    at: Position,
+    related: u32,
+    digest: Bytes,
+}
+
+pub type GapKind: plain + key = Truncated | Unreadable | Pruned | Opaque
+
+pub type Gap: plain + key {
+    kind: GapKind,
+    stream: u32,
+    block: u64,
+}
+
+pub type Verdict: plain + key = Consistent | Violated | Inconclusive
+
+pub type Report {
+    violations: List[Witness],
+    unproven: List[Witness],
+    gaps: List[Gap],
+    cycle: List[Position],
+    sealed: u64,
+    blobs: u64,
+}
+
+pub fn verdict(report: Report) -> Verdict {
+    if !list.is_empty(report.violations) {
+        Violated
+    } else if !list.is_empty(report.gaps) || !list.is_empty(report.unproven) {
+        Inconclusive
+    } else {
+        Consistent
+    }
+}
+
+fn witness(mut report: Report, take w: Witness, gap: bool) {
+    if gap {
+        list.push(mut report.unproven, take w)
+    } else {
+        list.push(mut report.violations, take w)
+    }
+}
+
+fn problem(mut report: Report, kind: Check, at: Position, related: u32, gap: bool) {
+    witness(mut report, Witness(kind, at, related, digest: []), gap)
+}
+
+type Evidence {
+    node: u64,
+    data: Bytes,
+}
+
+type Spawn {
+    ordinal: u64,
+    child: u32,
+    node: u64,
+    args: Bytes,
+}
+
+type Delivery {
+    ordinal: u64,
+    end: Evidence,
+}
+
+type Lane = (u32, u32, u64)
+
+type Send {
+    lane: Lane,
+    source: Evidence,
+}
+
+type Survivor = (u8, u32, u64)
+
+type UnitHistory {
+    spawns: List[Spawn],
+    deliveries: List[Delivery],
+    pending: Map[u64, Send],
+    adopted: Map[Survivor, bool],
+}
+
+type History {
+    graph: Graph,
+    opaque: Map[u32, Bytes],
+    entries: Map[u32, Evidence],
+    endings: Map[u32, Evidence],
+    spawned: Map[(u32, u64), u32],
+    starts: List[Spawn],
+    joins: List[(u32, Evidence)],
+    sends: Map[(Lane, u64), Evidence],
+    items: List[(Lane, u64, Evidence)],
+    released: Map[Survivor, bool],
+    registers: Registers,
+    cut: Map[u32, bool],
+}
+
+fn history() -> History {
+    History(
+        graph: [],
+        opaque: map.new(),
+        entries: map.new(),
+        endings: map.new(),
+        spawned: map.new(),
+        starts: [],
+        joins: [],
+        sends: map.new(),
+        items: [],
+        released: map.new(),
+        registers: registers(),
+        cut: map.new(),
+    )
+}
+
+fn args_of(b: Bytes) -> Bytes {
+    let mut args: Bytes = []
+    if list.len(b) <= 16 {
+        field(mut args, b)
+    } else {
+        list.push(mut args, 17)
+        list.put_word_le(mut args, std.check.xxh3(b, 0, list.len(b)))
+    }
+    take args
+}
+
+fn read_origin(b: Bytes, mut at: u64) -> Result[Register, Fault] {
+    let start = at
+    let ordinal = origin(b, mut at)?
+    Ok((list.word_le(b, start), ordinal))
+}
+
+fn accepted(mut h: History, mut report: Report, take send: Send, seq: u64) {
+    let key = (send.lane, seq)
+    if option.is_some(map.get(h.sends, key)) {
+        problem(mut report, DuplicateSend, h.graph[send.source.node].at, send.lane.1, false)
+    } else {
+        map.insert(mut h.sends, key, clone(send.source))
+    }
+}
+
+fn record_op(
+    f: Frame,
+    node: u64,
+    mut h: History,
+    mut unit: UnitHistory,
+    mut report: Report,
+) -> Result[(), Fault] {
+    let here = h.graph[node].at
+    let op = f.request[0]
+    let mut at = 1u64
+    let _ = varint(f.request, mut at)?
+    let start = at
+    operands(f.request, mut at)?
+    let args = clone(list.slice(f.request, start, at))
+    if f.tag == 1 {
+        let (receiver, conn) = read_origin(f.request, mut at)?
+        map.insert(
+            mut unit.pending,
+            here.frame,
+            Send(lane: (here.stream, receiver, conn), source: Evidence(node, data: take args)),
+        )
+        return Ok(())
+    }
+    at = 1
+    let value = varint(f.answer, mut at)?
+    if op == 164 {
+        let child: u32 = int.narrow(value)
+        map.insert(mut h.spawned, (here.stream, list.len(unit.spawns)), child)
+        let ordinal = list.len(unit.spawns)
+        list.push(mut unit.spawns, Spawn(ordinal, child, node, args: take args))
+    } else if op == 245 {
+        let home = read_origin(f.answer, mut at)?
+        let digest = fixed(f.answer, mut at, 32)?
+        let key = (home, value)
+        if option.is_some(map.get(h.registers.publications, key)) {
+            problem(mut report, DuplicatePublishVersion, here, home.0, false)
+        } else {
+            map.insert(mut h.registers.publications, key, Publication(node, digest: take digest))
+        }
+        map.insert(mut h.registers.versions, node, key)
+    } else if value == 0 {
+        let (receiver, conn) = read_origin(f.answer, mut at)?
+        let send = Send(
+            lane: (here.stream, receiver, conn),
+            source: Evidence(node, data: take args),
+        )
+        accepted(mut h, mut report, take send, varint(f.answer, mut at)?)
+    }
+    Ok(())
+}
+
+fn record_delivery(body: Bytes, node: u64, mut unit: UnitHistory) -> Result[(), Fault] {
+    let mut at = 1u64
+    let ordinal = varint(body, mut at)?
+    let how = octet(body, mut at)?
+    let mut refs: List[Bytes] = []
+    let mut data: Bytes = [how]
+    if how == 0 {
+        read_value(body, mut at, true, mut refs, true, mut data)?
+        let start = at
+        words(body, mut at, 2)?
+        list.append(mut data, list.slice(body, start, at))
+    } else {
+        let start = at
+        outcome_body(body, mut at, how, true, mut refs)?
+        list.append(mut data, list.slice(body, start, at))
+    }
+    list.push(mut unit.deliveries, Delivery(ordinal, end: Evidence(node, data: take data)))
+    let n = varint(body, mut at)?
+    for _ in 0u64 .. n {
+        let tag = octet(body, mut at)?
+        if tag == 2 || tag == 7 {
+            let _ = octet(body, mut at)?
+        }
+        let (home, ord) = read_origin(body, mut at)?
+        let _ = fixed(body, mut at, 8)?
+        map.insert(mut unit.adopted, (tag, home, ord), true)
+    }
+    Ok(())
+}
+
+fn record_take(
+    body: Bytes,
+    node: u64,
+    mut h: History,
+    mut unit: UnitHistory,
+    mut report: Report,
+) -> Result[(), Fault] {
+    let here = h.graph[node].at
+    let mut at = 1u64
+    let kind = body[0]
+    if kind == 0 {
+        let conn = varint(body, mut at)?
+        let (sender, seq) = read_origin(body, mut at)?
+        let mut data: Bytes = []
+        let mut refs: List[Bytes] = []
+        read_value(body, mut at, true, mut refs, true, mut data)?
+        list.push(
+            mut h.items,
+            ((sender, here.stream, conn), seq, Evidence(node, data: args_of(data))),
+        )
+    } else if kind == 3 {
+        let issue = varint(body, mut at)?
+        let Some(take send) = map.remove(mut unit.pending, issue) else {
+            return Error(Corrupt)
+        }
+        if octet(body, mut at)? == 0 {
+            accepted(mut h, mut report, take send, varint(body, mut at)?)
+        }
+    } else if kind == 4 {
+        record_delivery(body, node, mut unit)?
+    } else if kind == 6 || kind == 7 || kind == 13 {
+        let (home, ord) = read_origin(body, mut at)?
+        let tag = if kind == 6 {
+            0u8
+        } else if kind == 7 {
+            1u8
+        } else {
+            8u8
+        }
+        let key = (tag, home, ord)
+        if option.is_some(map.get(h.released, key)) {
+            problem(mut report, DuplicateRelease, here, home, false)
+        }
+        if home != here.stream && option.is_none(map.get(unit.adopted, key)) {
+            problem(mut report, UnadoptedSurvivorRelease, here, home, false)
+        }
+        map.insert(mut h.released, key, true)
+    } else if kind == 12 {
+        let reader = varint(body, mut at)?
+        let home = read_origin(body, mut at)?
+        let mode = octet(body, mut at)?
+        let version = varint(body, mut at)?
+        let digest = if mode == 2 {
+            []
+        } else {
+            fixed(body, mut at, 32)?
+        }
+        let key = (here.stream, reader, home)
+        if let Some(prev) = option.copied(map.get(h.registers.readers, key)) {
+            if version < prev {
+                problem(mut report, ReadRegression, here, home.0, false)
+            }
+        }
+        map.insert(mut h.registers.readers, key, version)
+        list.push(mut h.registers.reads, Read(node, home, version, digest: take digest))
+    }
+    Ok(())
+}
+
+fn by_ordinal(a: Delivery, b: Delivery) -> Order {
+    order.compare(a.ordinal, b.ordinal)
+}
+
+fn record_unit(
+    stream: u32,
+    frames: List[Frame],
+    mut h: History,
+    mut report: Report,
+) -> Result[(), Fault] {
+    let mut unit = UnitHistory(spawns: [], deliveries: [], pending: map.new(), adopted: map.new())
+    let first = list.len(h.graph)
+    for i in 0u64 .. list.len(frames) {
+        let f = frames[i]
+        let op = f.tag == 1 || f.tag == 3
+        if op {
+            let code = f.request[0]
+            if !(code == 164 || code == 165 || code == 166 || code == 245) {
+                continue
+            }
+        } else if f.tag != 0 && (f.tag & 15) != 14 && !(stream != 0 && f.tag == 10) {
+            continue
+        }
+        let here = Position(
+            stream,
+            frame: if stream == 0 {
+                i + 1
+            } else {
+                i
+            },
+        )
+        let node = vertex(mut h.graph, here)
+        if node > first {
+            edge(mut h.graph, node - 1, node)
+        }
+        if op {
+            record_op(f, node, mut h, mut unit, mut report)?
+        } else if f.tag == 0 {
+            let body = join_body(f.request, 12)?
+            let mut at = 0u64
+            descriptor(body, mut at)?
+            let _ = fixed(body, mut at, 8)?
+            let mut data = clone(list.slice(body, 0, at))
+            if octet(body, mut at)? == 1 {
+                let _ = fixed(body, mut at, 8)?
+            }
+            let mut refs: List[Bytes] = []
+            read_value(body, mut at, true, mut refs, true, mut data)?
+            map.insert(mut h.entries, stream, Evidence(node, data: args_of(data)))
+        } else if f.tag == 10 {
+            let mut data: Bytes = [f.request[1]]
+            let body = join_body(f.request, 2)?
+            list.append(mut data, body)
+            map.insert(mut h.endings, stream, Evidence(node, data: take data))
+        } else {
+            let body = join_body(f.answer, 0)?
+            record_take(body, node, mut h, mut unit, mut report)?
+        }
+    }
+    list.sort_stable(mut unit.deliveries, by_ordinal)
+    for i in 0u64 .. list.len(unit.deliveries) {
+        let row = unit.deliveries[i]
+        let here = h.graph[row.end.node].at
+        if i >= list.len(unit.spawns) || i > 0 && row.ordinal == unit.deliveries[i - 1].ordinal {
+            problem(mut report, HelperEndMismatch, here, stream, false)
+        } else if list.len(unit.deliveries) == list.len(unit.spawns) {
+            let child = unit.spawns[i].child
+            list.push(mut h.joins, (child, clone(row.end)))
+        }
+    }
+    for spawn in unit.spawns {
+        list.push(mut h.starts, clone(spawn))
+    }
+    Ok(())
+}
+
+fn link_units(index: Index, mut h: History, mut report: Report) {
+    for block in index.blocks {
+        let id = block.stream
+        if block.sequence != 0 || id == 0 || id == BLOB {
+            continue
+        }
+        let here = Position(stream: id, frame: 0)
+        let row = option.unwrap(option.copied(map.get(index.streams, id)))
+        let Some(parent) = option.copied(map.get(index.streams, row.parent)) else {
+            problem(mut report, OrphanStream, here, row.parent, false)
+            continue
+        }
+        if parent.flags != 8
+            && parent.flags != 16
+            && option.copied(map.get(h.spawned, (row.parent, row.spawn))) != Some(id) {
+            problem(
+                mut report,
+                SpawnEntryMismatch,
+                here,
+                row.parent,
+                option.is_some(map.get(h.cut, row.parent)),
+            )
+        }
+    }
+    for spawn in h.starts {
+        let here = h.graph[spawn.node].at
+        let child = spawn.child
+        let Some(row) = option.copied(map.get(index.streams, child)) else {
+            problem(mut report, MissingChildStream, here, child, false)
+            continue
+        }
+        if row.parent != here.stream || row.spawn != spawn.ordinal {
+            problem(mut report, SpawnEntryMismatch, here, child, false)
+        } else if let Some(desc) = map.get(h.opaque, child) {
+            if spawn.args[0] <= 16
+                && (
+                    list.len(spawn.args) < 1 + list.len(desc)
+                        || list.slice(spawn.args, 1, 1 + list.len(desc)) != desc
+                ) {
+                problem(mut report, SpawnEntryMismatch, here, child, false)
+            }
+        } else if let Some(entry) = map.get(h.entries, child) {
+            if entry.data != spawn.args {
+                problem(mut report, SpawnEntryMismatch, here, child, false)
+            }
+            edge(mut h.graph, spawn.node, entry.node)
+        }
+    }
+    for (child, delivered) in h.joins {
+        let here = h.graph[delivered.node].at
+        if let Some(end) = map.get(h.endings, child) {
+            if end.data != delivered.data {
+                problem(mut report, HelperEndMismatch, here, child, false)
+            }
+            edge(mut h.graph, end.node, delivered.node)
+        } else if option.is_some(map.get(h.cut, child)) {
+            problem(mut report, HelperEndMismatch, here, child, true)
+        }
+    }
+}
+
+fn link_items(index: Index, mut h: History, mut report: Report) {
+    let mut fifo: Map[Lane, u64] = map.new()
+    for (lane, seq, item) in h.items {
+        let sender = lane.0
+        let here = h.graph[item.node].at
+        let Some(row) = option.copied(map.get(index.streams, sender)) else {
+            problem(mut report, UnmatchedTake, here, sender, false)
+            continue
+        }
+        if row.flags == 8 || row.flags == 16 {
+            continue
+        }
+        let expected = option.unwrap_or(option.copied(map.get(fifo, lane)), 0u64)
+        if seq != expected {
+            problem(mut report, FifoOrderViolation, here, sender, false)
+        }
+        map.insert(mut fifo, lane, expected + 1)
+        if let Some(send) = map.get(h.sends, (lane, seq)) {
+            if send.data != item.data {
+                problem(mut report, SendTakePayloadMismatch, here, sender, false)
+            }
+            edge(mut h.graph, send.node, item.node)
+        } else {
+            problem(mut report, UnmatchedTake, here, sender, option.is_some(map.get(h.cut, sender)))
+        }
+    }
+}
+
+fn check_refs(index: Index, at: Position, refs: List[Bytes], mut report: Report) {
+    for digest in refs {
+        if option.is_none(map.get(index.blobs, digest)) {
+            witness(
+                mut report,
+                Witness(kind: MissingBlob, at, related: BLOB, digest: clone(digest)),
+                index.cut_blobs,
+            )
+        }
+    }
+}
+
+fn blob_refs(data: Bytes) -> Result[List[Bytes], Fault] {
+    let mut at = 1u64
+    let mut refs: List[Bytes] = []
+    let _ = varint(data, mut at)?
+    owners(data, mut at)?
+    value_body(data, mut at, false, mut refs)?
+    if at != list.len(data) {
+        return Error(Corrupt)
+    }
+    Ok(take refs)
+}
+
+fn check_blobs(index: Index, mut report: Report) {
+    let mut graph: Graph = []
+    let mut ids: Map[Bytes, u64] = map.new()
+    for digest in index.bad_hashes {
+        witness(
+            mut report,
+            Witness(
+                kind: BlobDigestMismatch,
+                at: Position(stream: BLOB, frame: 0),
+                related: BLOB,
+                digest: clone(digest),
+            ),
+            false,
+        )
+    }
+    for i in 0u64 .. list.len(index.hashes) {
+        let v = vertex(mut graph, Position(stream: BLOB, frame: i + 1))
+        map.insert(mut ids, clone(index.hashes[i]), v)
+    }
+    for i in 0u64 .. list.len(index.hashes) {
+        let Some(data) = map.get(index.blobs, index.hashes[i]) else {
+            continue
+        }
+        if data[0] != 1 {
+            continue
+        }
+        let Ok(refs) = blob_refs(data) else {
+            problem(mut report, CorruptStream, graph[i].at, BLOB, false)
+            continue
+        }
+        check_refs(index, graph[i].at, refs, mut report)
+        for digest in refs {
+            if let Some(v) = option.copied(map.get(ids, digest)) {
+                edge(mut graph, i, v)
+            }
+        }
+    }
+    let order = order_graph(mut graph)
+    if list.len(order) < list.len(graph) {
+        problem(mut report, BlobCycle, Position(stream: BLOB, frame: 0), BLOB, false)
+    }
+}
+
+fn collect_streams(
+    b: Bytes,
+    index: Index,
+    mut h: History,
+    mut report: Report,
+) -> Result[(), Fault] {
+    let mut groups: Map[u32, List[Block]] = map.new()
+    let mut numbers: Map[(u32, u64), u64] = map.new()
+    for i in 0u64 .. list.len(index.blocks) {
+        let loc = index.blocks[i]
+        if loc.stream == BLOB {
+            if loc.flags == 4 {
+                list.push(mut report.gaps, Gap(kind: Truncated, stream: BLOB, block: i))
+            }
+            continue
+        }
+        let mut group = option.unwrap_or(map.remove(mut groups, loc.stream), [])
+        list.push(mut group, loc)
+        map.insert(mut groups, loc.stream, take group)
+        map.insert(mut numbers, (loc.stream, loc.sequence), i)
+    }
+    for loc in index.blocks {
+        let stream = loc.stream
+        if loc.sequence != 0 || stream == BLOB {
+            continue
+        }
+        let Some(take group) = map.remove(mut groups, stream) else {
+            return Error(Corrupt)
+        }
+        let block = option.unwrap(option.copied(map.get(numbers, (stream, list.len(group) - 1))))
+        if loc.flags == 8 || loc.flags == 16 {
+            let kind = if loc.flags == 8 {
+                Opaque
+            } else {
+                Pruned
+            }
+            list.push(mut report.gaps, Gap(kind, stream, block))
+            if loc.flags == 8 {
+                let from = loc.offset + 32
+                map.insert(
+                    mut h.opaque,
+                    stream,
+                    clone(list.slice(b, from, loc.offset + 20 + loc.size)),
+                )
+            }
+            continue
+        }
+        let mut refs: List[Bytes] = []
+        let mut frames: List[Frame] = []
+        let mut cut = index.blocks[block].flags != 2
+        let mut sequence = 0u64
+        if let Error(why) = read_frames(b, group, stream, mut refs, mut frames, mut sequence) {
+            let failed = option.unwrap(option.copied(map.get(numbers, (stream, sequence))))
+            if why == ZeroRepeat {
+                let frame = list.len(frames) -
+                    (
+                        if stream == 0 {
+                            0u64
+                        } else {
+                            1u64
+                        }
+                    )
+                problem(mut report, InvalidRepeatCount, Position(stream, frame), stream, false)
+                let _ = list.pop(mut frames)
+            }
+            if let UnsupportedFrame(tag) = why {
+                return Error(UnsupportedFrame(tag))
+            }
+            cut = true
+            list.push(mut report.gaps, Gap(kind: Unreadable, stream, block: failed))
+        } else if cut {
+            list.push(mut report.gaps, Gap(kind: Truncated, stream, block))
+        }
+        if cut {
+            map.insert(mut h.cut, stream, true)
+        } else {
+            report.sealed += 1
+        }
+        check_refs(index, Position(stream, frame: 0), refs, mut report)
+        if let Error(_) = record_unit(stream, frames, mut h, mut report) {
+            if !cut {
+                problem(mut report, CorruptStream, Position(stream, frame: 0), stream, false)
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn verify(b: Bytes) -> Result[Report, Fault] {
+    let index = read_index(b)?
+    let mut report = Report(
+        violations: [],
+        unproven: [],
+        gaps: [],
+        cycle: [],
+        sealed: 0,
+        blobs: map.len(index.blobs),
+    )
+    if let Some(stream) = index.cycle {
+        problem(mut report, ParentCycle, Position(stream, frame: 0), stream, false)
+    }
+    if let Some(reason) = index.stopped {
+        let kind = if reason == Short {
+            Truncated
+        } else {
+            Unreadable
+        }
+        let block = list.len(index.blocks)
+        let end = index.blocks[block - 1]
+        let off = end.offset + end.size + 28
+        let stream = if list.len(b) - off >= 8 {
+            list.word_le::[u32](b, off + 4)
+        } else {
+            0u32
+        }
+        list.push(mut report.gaps, Gap(kind, stream, block))
+    }
+    let mut h = history()
+    check_blobs(index, mut report)
+    collect_streams(b, index, mut h, mut report)?
+    link_units(index, mut h, mut report)
+    link_items(index, mut h, mut report)
+    link_reads(mut h.graph, h.registers, mut report)
+    let order = order_graph(mut h.graph)
+    if list.len(order) != list.len(h.graph) {
+        let cycle = shortest_cycle(h.graph)
+        problem(mut report, CausalCycle, cycle[0], cycle[0].stream, false)
+        report.cycle = take cycle
+    } else {
+        check_versions(h.graph, order, h.registers, mut report)
+    }
+    Ok(take report)
+}

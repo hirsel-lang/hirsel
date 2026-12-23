@@ -24,6 +24,14 @@ opaque and pruned streams, and SHA-256 verified raw and shared blobs.
 Both rebuild the blob stream from references in retained frames, including
 nested shared values.
 
+The [offline verifier](verify.hirsel) reads that index and the same frame
+decoder without running a program. It checks nested blob references,
+helper entries and outcomes, per-sender FIFO delivery, survivor releases,
+and posted versions. The [causal graph](causality.hirsel) combines stream
+order with spawn, join, message and register edges. A gap leaves dependent
+checks unproven. Contradictions in intact evidence still take priority.
+Witnesses contain structural positions and blob identifiers only.
+
 [Frames](frames.hirsel), [units](units.hirsel) and [snapshots](snapshots.hirsel)
 decode task changes, repeated choices, issues, deliveries, observations,
 grants, continuations, take settlements, helper entries and ends.

@@ -7,6 +7,7 @@ pub type Fault: plain + key =
     | CannotPrune(u32)
     | Mismatch(u64)
     | UnsupportedFrame(u8)
+    | ZeroRepeat
 
 pub type Header: key {
     kind: u8,
@@ -41,6 +42,11 @@ pub opaque type Index {
     blocks: List[Block],
     streams: Map[u32, Stream],
     blobs: Map[Bytes, Bytes],
+    hashes: List[Bytes],
+    bad_hashes: List[Bytes],
+    cut_blobs: bool,
+    cycle: Option[u32],
+    stopped: Option[Fault],
     complete: bool,
 }
 
@@ -249,7 +255,13 @@ type OpenBlob {
     body: Bytes
 }
 
-fn chunks(b: Bytes, mut pending: OpenBlob, mut blobs: Map[Bytes, Bytes]) -> Result[(), Fault] {
+fn chunks(
+    b: Bytes,
+    mut pending: OpenBlob,
+    mut blobs: Map[Bytes, Bytes],
+    mut hashes: List[Bytes],
+    mut bad: List[Bytes],
+) -> Result[(), Fault] {
     let mut at = 0u64
     while at < list.len(b) {
         let tag = octet(b, mut at)?
@@ -275,9 +287,11 @@ fn chunks(b: Bytes, mut pending: OpenBlob, mut blobs: Map[Bytes, Bytes]) -> Resu
             let hash = std.sha256.hash(pending.body)
             for i in 0u64 .. 32 {
                 if hash[i] != pending.digest[i] {
-                    return Error(Corrupt)
+                    list.push(mut bad, clone(pending.digest))
+                    break
                 }
             }
+            list.push(mut hashes, clone(pending.digest))
             map.insert(mut blobs, clone(pending.digest), clone(pending.body))
         }
     }
@@ -285,6 +299,17 @@ fn chunks(b: Bytes, mut pending: OpenBlob, mut blobs: Map[Bytes, Bytes]) -> Resu
 }
 
 pub fn scan(b: Bytes) -> Result[Index, Fault] {
+    let index = read_index(b)?
+    if let Some(reason) = index.stopped {
+        return Error(reason)
+    }
+    if !list.is_empty(index.bad_hashes) || option.is_some(index.cycle) {
+        return Error(Corrupt)
+    }
+    Ok(take index)
+}
+
+fn read_index(b: Bytes) -> Result[Index, Fault] {
     if list.len(b) < 39 {
         return Error(Short)
     }
@@ -294,6 +319,9 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
     let mut locations: List[Block] = []
     let mut blobs: Map[Bytes, Bytes] = map.new()
     let mut pending = OpenBlob(digest: [], remaining: 0, body: [])
+    let mut hashes: List[Bytes] = []
+    let mut bad_hashes: List[Bytes] = []
+    let mut stopped: Option[Fault] = None
     let mut blob_seq = 0u64
     let mut truncated = false
     let mut ended = false
@@ -301,24 +329,29 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
     while at < list.len(b) {
         let number = list.len(locations)
         if ended {
-            return Error(Damaged(number))
+            stopped = Some(Damaged(number))
+            break
         }
         if list.len(b) - at < 28 {
-            return Error(Short)
+            stopped = Some(Short)
+            break
         }
         let flags = b[at]
         let stream: u32 = list.word_le(b, at + 4)
         let sequence: u64 = list.word_le(b, at + 8)
         let size: u64 = int.widen::[u32, u64](list.word_le(b, at + 16))
         if !legal(flags, size) || list.slice(b, at + 1, at + 4) != b"HTB" {
-            return Error(Damaged(number))
+            stopped = Some(Damaged(number))
+            break
         }
         if size > list.len(b) - at - 28 {
-            return Error(Short)
+            stopped = Some(Short)
+            break
         }
         let end = at + 20 + size
         if checksum(id, b, at, end) != list.word_le::[u64](b, end) {
-            return Error(Damaged(number))
+            stopped = Some(Damaged(number))
+            break
         }
         let payload = list.slice(b, at + 20, end)
         if number == 0 {
@@ -328,16 +361,23 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
             map.insert(mut streams, 0, Stream(parent: 0, spawn: 0, sequence, flags))
         } else if stream == BLOB {
             if sequence != blob_seq || truncated || (flags != 0 && flags != 4) {
-                return Error(Damaged(number))
+                stopped = Some(Damaged(number))
+                break
             }
             truncated = flags == 4
             blob_seq += 1
-            chunks(payload, mut pending, mut blobs)?
+            if let Error(
+                reason,
+            ) = chunks(payload, mut pending, mut blobs, mut hashes, mut bad_hashes) {
+                stopped = Some(reason)
+                break
+            }
         } else if let Some(row) = option.copied(map.get(streams, stream)) {
             if row.flags != 0
                 || sequence != row.sequence + 1
                 || (flags != 0 && flags != 2 && flags != 4) {
-                return Error(Damaged(number))
+                stopped = Some(Damaged(number))
+                break
             }
             map.insert(
                 mut streams,
@@ -347,21 +387,28 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
             ended = stream == 0 && flags == 2
         } else {
             if sequence != 0 || size < 12 || (flags != 0 && flags != 8 && flags != 16) {
-                return Error(Damaged(number))
+                stopped = Some(Damaged(number))
+                break
             }
             let parent: u32 = list.word_le(payload, 0)
             let spawn: u64 = list.word_le(payload, 4)
-            if parent == stream || option.is_some(map.get(children, (parent, spawn))) {
-                return Error(Damaged(number))
+            if option.is_some(map.get(children, (parent, spawn))) {
+                stopped = Some(Damaged(number))
+                break
             }
             if flags == 8 {
                 let mut pos = 12u64
-                let descriptor = read_field(payload, mut pos)?
+                let Ok(descriptor) = read_field(payload, mut pos) else {
+                    stopped = Some(Damaged(number))
+                    break
+                }
                 if list.is_empty(descriptor) || descriptor[0] != 3 || pos != size {
-                    return Error(Damaged(number))
+                    stopped = Some(Damaged(number))
+                    break
                 }
             } else if flags == 16 && size != 12 {
-                return Error(Damaged(number))
+                stopped = Some(Damaged(number))
+                break
             }
             map.insert(mut children, (parent, spawn), true)
             map.insert(mut streams, stream, Stream(parent, spawn, sequence, flags))
@@ -369,10 +416,14 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
         list.push(mut locations, Block(offset: at, size, stream, sequence, flags))
         at = end + 8
     }
-    if ended && pending.remaining != 0 && !truncated {
-        return Error(Corrupt)
+    if list.is_empty(locations) {
+        return Error(option.unwrap(stopped))
     }
-    let mut complete = ended && !truncated
+    if ended && pending.remaining != 0 && !truncated {
+        stopped = Some(Corrupt)
+    }
+    let mut complete = ended && !truncated && option.is_none(stopped)
+    let mut cycle: Option[u32] = None
     let mut checked: Map[u32, bool] = map.new()
     for block in locations {
         if block.sequence != 0 || block.stream == BLOB {
@@ -380,7 +431,14 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
         }
         let mut next = block.stream
         let mut chain: List[u32] = []
-        while next != 0 && !option.is_some(map.get(checked, next)) {
+        while next != 0 {
+            if let Some(done) = option.copied(map.get(checked, next)) {
+                if !done {
+                    cycle = Some(next)
+                    complete = false
+                }
+                break
+            }
             let Some(row) = option.copied(map.get(streams, next)) else {
                 complete = false
                 break
@@ -388,10 +446,8 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
             if row.flags == 0 || row.flags == 4 {
                 complete = false
             }
+            map.insert(mut checked, next, false)
             list.push(mut chain, next)
-            if list.len(chain) > map.len(streams) {
-                return Error(Corrupt)
-            }
             next = row.parent
         }
         for item in chain {
@@ -404,6 +460,11 @@ pub fn scan(b: Bytes) -> Result[Index, Fault] {
         blocks: take locations,
         streams: take streams,
         blobs: take blobs,
+        hashes: take hashes,
+        bad_hashes: take bad_hashes,
+        cut_blobs: truncated || pending.remaining != 0 || !ended,
+        stopped,
+        cycle,
         complete,
     ))
 }
@@ -429,12 +490,9 @@ fn reachable(index: Index, take queue: List[Bytes]) -> Result[List[Bytes], Fault
         map.insert(mut visited, clone(hash), true)
         list.push(mut hashes, take hash)
         if data[0] == 1 {
-            let mut at = 1u64
-            let _ = varint(data, mut at)?
-            owners(data, mut at)?
-            value_body(data, mut at, false, mut work)?
-            if at != list.len(data) {
-                return Error(Corrupt)
+            let nested = blob_refs(data)?
+            for child in nested {
+                list.push(mut work, clone(child))
             }
         }
     }
