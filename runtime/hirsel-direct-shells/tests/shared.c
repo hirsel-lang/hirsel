@@ -277,6 +277,25 @@ static void live(Word ctx, Word set) {
     close(right);
 }
 
+// A caller that drops the answer to a failed credit must still learn that no event
+// will come. No watch can cover a regular file, so one stands in for the socket here.
+static void unwatchable(Word ctx, Word set) {
+    Outcome a;
+    int fd, other = peer(ctx, &a, &fd), kept = dup(fd);
+    FILE *file = tmpfile();
+    assert(kept >= 0 && file);
+    GOOD(2, a.value, 1, 0);
+    assert(dup2(fileno(file), fd) == fd);
+    assert(IO(3, 1, 1).error == 1);
+    char data[8];
+    Buffer buf = {data, 0, sizeof data};
+    pair(IO(6, (Word)&buf), 1, 0);
+    assert(dup2(kept, fd) == fd && !close(kept) && !fclose(file));
+    assert(IO(4, 1).error == 1);
+    hirsel_core_socket_drop(ctx, a.written);
+    close(other);
+}
+
 static void stamped(Word ctx, Word set) {
     Outcome halves;
     int fd;
@@ -449,6 +468,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     blocked_writer(ctx, set, ch);
     connections(ctx, set, ch);
     live(ctx, set);
+    unwatchable(ctx, set);
     stamped(ctx, set);
     served(ctx, set);
     served_closed(ctx, set);

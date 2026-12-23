@@ -29,7 +29,7 @@ type DirectPoll {
     watching: u64,
     closing: u64,
     spent: u64,
-    rows: u64,
+    rows: Inline[u64, 128],
     ready: u64
 }
 
@@ -269,7 +269,7 @@ fn poll_backend(p: u64, ns: u64) -> bool noalloc {
     let state = rt.borrow_mut(DirectPoll, p)
     let mut woken = state.ready != 0
     if !woken {
-        let n = wait_backend(p + bytes[DirectPoll], state.rows, ns)
+        let n = wait_backend(p + bytes[DirectPoll], p + rt.offset_of(DirectPoll, rows), ns)
         if n <= 64 {
             state.ready = n
         } else if n != (0 - 4) {
@@ -330,7 +330,7 @@ fn park_on_backend(ctx: u64, signal: u64, ticket: u64, at: u64) -> bool noalloc 
         if n != 0 {
             state.ready = 0
             state.spent = 0
-            take_rows(p, state.rows, n)
+            take_rows(p, p + rt.offset_of(DirectPoll, rows), n)
         }
     }
     direct
@@ -422,19 +422,90 @@ fn poll_destroy(p: u64) noalloc {
         rt.store64(state.report + 48, state.delivered)
         unmap(state.watches, 98304)
     }
-    unmap(p, state.size)
+    poll_unmap(p, state.size, rt.load64(r + 184))
+}
+
+// The part of the reservation that `watches` slots use.
+@private_kernel
+fn poll_extent(watches: u64) -> u64 noalloc {
+    aligned(bytes[DirectPoll] + c.hirsel_core_reactor_bytes(watches), guard_size())
+}
+
+@private_kernel
+fn poll_unmap(p: u64, size: u64, watches: u64) noalloc {
+    let held = hold(0, size - poll_extent(watches))
+    unmap(p, size)
+}
+
+// Doubles the watch table in place. A refusal leaves it as it was.
+@private_kernel
+fn poll_grow(p: u64) -> bool noalloc {
+    let r = p + bytes[DirectPoll]
+    let watches = 2 * rt.load64(r + 184)
+    let from = poll_extent(rt.load64(r + 184))
+    let to = poll_extent(watches)
+    let grown = c.hirsel_core_reactor_bytes(watches) != 0
+        && to <= rt.borrow(DirectPoll, p).size
+        && (to == from || open_pages(p + from, to - from))
+    if grown {
+        let held = hold(0, to - from)
+        c_void.hirsel_core_reactor_grow(r, watches)
+    }
+    grown
+}
+
+// A full table that cannot grow answers ENOMEM, since a caller may retry EAGAIN.
+@private_kernel
+fn poll_watch(p: u64, action: u64, fd: u64, ticket: u64) -> u64 noalloc {
+    let state = rt.borrow_mut(DirectPoll, p)
+    state.token = state.token + 1
+    let mut rc = 0
+    let mut full = true
+    while full {
+        rc = c.hirsel_core_reactor_submit(
+            p + bytes[DirectPoll],
+            state.token,
+            action,
+            fd,
+            ticket,
+            0,
+            0,
+        )
+        full = rc == (0 - 11) || rc == (0 - 35)
+        if full && !poll_grow(p) {
+            rc = 0 - 12
+            full = false
+        }
+    }
+    rc
 }
 
 @private_kernel
 fn poll_open(root: u64, location: u64, mode: u64) -> u64 noalloc {
-    let capacity = 4095
-    let size = bytes[DirectPoll] + c.hirsel_core_reactor_bytes(capacity)
-    let p = pages(size)
+    // Reserve addresses for the most watches an identity can name. Under an
+    // address-space limit, take a quarter of what fits and leave the rest to the
+    // program. The table takes memory only as it fills.
+    let capacity = 256
+    let least = poll_extent(capacity)
+    let mut size = poll_extent(2097152)
+    let mut p = find_pages(size)
+    while p == 0 && size > least {
+        size = aligned(size >> 1, guard_size())
+        p = find_pages(size)
+    }
+    if p != 0 && size < poll_extent(2097152) && size >> 2 > least {
+        let kept = aligned(size >> 2, guard_size())
+        let held = hold(0, size - kept)
+        unmap(p + kept, size - kept)
+        size = kept
+    }
+    if p == 0 || size < least || !open_pages(p, least) {
+        stop_memory()
+    }
+    let held = hold(0, least)
     let state = rt.borrow_mut(DirectPoll, p)
     let r = p + bytes[DirectPoll]
     state.size = size
-    // The selector reserves a row for each slot, but a turn takes at most 64.
-    state.rows = r + 1024 + capacity * 160 + 1024
     // Readiness alone needs no completion ring. A socket poll submitted directly
     // to io_uring can retain the file until its submitting thread runs again.
     let selector = if mode == 0 {
@@ -444,7 +515,7 @@ fn poll_open(root: u64, location: u64, mode: u64) -> u64 noalloc {
     }
     let mut rc = c.hirsel_core_reactor_init(r, capacity, selector, 65536)
     if rc != 0 {
-        unmap(p, size)
+        poll_unmap(p, size, capacity)
     } else {
         state.backend = c.hirsel_core_reactor_backend(r)
         let fd = c.hirsel_core_reactor_interrupt(r, false)
@@ -521,17 +592,17 @@ fn poll_reuse(report: u64, watches: u64, identity: u64, fd: u64) noalloc {
     if c.hirsel_core_host_fstat(fd, st) == 0
         && (rt.load32(st + 24 - 8 * rt.linux_arm64()) & 0xf000) == 0xc000 {
         let inode = rt.load64(st + 8)
-        let slot = identity & 16383
-        let generation = identity >> 14
+        let slot = identity & 0x1fffff
+        let generation = identity >> 21
         let record = watches + ((fd ^ (slot * 2654435761)) & 4095) * 24
         let prior = rt.load64(record + 16)
         if rt.load64(record) == fd
             && rt.load64(record + 8) != inode
-            && (prior & 16383) == slot
-            && (prior >> 14) != 0
-            && (prior >> 14) < generation {
+            && (prior & 0x1fffff) == slot
+            && (prior >> 21) != 0
+            && (prior >> 21) < generation {
             rt.store64(report + 8, slot)
-            rt.store64(report + 16, prior >> 14)
+            rt.store64(report + 16, prior >> 21)
             rt.store64(report + 24, generation)
             rt.store64(report + 32, rt.load64(report + 32) + 1)
         }
@@ -562,8 +633,7 @@ fn poll_register(
         let w = rt.borrow_mut(IoTicket, ticket)
         lock(p)
         if w.token == 0 && w.previous == 0 {
-            state.token = state.token + 1
-            rc = c.hirsel_core_reactor_submit(r, state.token, action, fd, ticket, 0, 0)
+            rc = poll_watch(p, action, fd, ticket)
             if rc == 0 {
                 w.token = state.token
                 w.owner = if queue_ptr == 0 {
@@ -765,16 +835,7 @@ fn group_arm(p: u64, group: u64) noalloc {
         let state = rt.borrow_mut(DirectPoll, p)
         let ticket = group + rt.offset_of(IoGroup, ticket)
         let fd = rt.load64(group + rt.offset_of(IoGroup, fd))
-        state.token = state.token + 1
-        let rc = c.hirsel_core_reactor_submit(
-            p + bytes[DirectPoll],
-            state.token,
-            1,
-            fd,
-            ticket,
-            0,
-            0,
-        )
+        let rc = poll_watch(p, 1, fd, ticket)
         if rc == 0 {
             rt.store64(ticket + rt.offset_of(IoTicket, token), state.token)
             rt.store64(ticket + rt.offset_of(IoTicket, member), group)

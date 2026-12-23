@@ -191,7 +191,7 @@ is zero on success or a negated error number.
 
 Pass null or space for six 64-bit words. On success they hold the selected
 backend (1 io_uring, 2 epoll, 3 kqueue), backend fd, last registered socket fd,
-last watch identity `(generation << 14) | slot`, registrations and deliveries.
+last watch identity `(generation << 21) | slot`, registrations and deliveries.
 The descriptors are borrowed. A recorded socket may already have retired.
 
 ## Standalone Runner bindings
