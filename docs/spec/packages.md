@@ -379,7 +379,8 @@ and overrides nothing in it. The effective manifest of a member, with every inhe
 expanded, is what the lock and `C` see.
 
 **Edges.** Membership adds no edge. One member uses another only through a `path` binding in
-its own `dependencies`, written there or inherited. A module that names a package its own
+its own `dependencies`, written there or inherited. A binding whose path leaves the workspace
+root is refused before any lock is written. A module that names a package its own
 package does not bind is refused by name resolution
 ([LANG-7](language.md#lang-7-names)), whatever the workspace holds.
 
@@ -1303,7 +1304,7 @@ Roots are always written in full.
 | no sources | `hirsel: <manifest>: sources: a package lists at least one source` |
 | member outside | `hirsel: <root manifest>: workspace.members: "<dir>" resolves outside the workspace` |
 | member missing | `hirsel: <root manifest>: workspace.members: "<dir>" has no hirsel.hdata` |
-| path dependency | `hirsel: <manifest>: dependencies.<alias>: "<path>" resolves outside the workspace`, or `has no hirsel.hdata` |
+| path dependency | `hirsel: <manifest>: dependencies.<alias>: "<path>" resolves outside the workspace; put both packages in one workspace`, or `has no hirsel.hdata` |
 | member claimed | `hirsel: <root manifest>: workspace.members: "<dir>" belongs to the workspace at <other root manifest>` |
 | output alias | `hirsel: --output <path> is an input of this command` (a manifest, a captured file, the lock or a store entry, compared by file identity) |
 | no lock in this mode | `hirsel: --locked needs a workspace lock; <what was given> has none` (or `--frozen`) |
