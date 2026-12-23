@@ -68,6 +68,8 @@ native aligned storage, single initialization and destruction after last use.
 ## Images and processes
 
 Beneath requires O_RESOLVE_BENEATH and adds O_NOFOLLOW_ANY for links=0.
+It repeats an EINVAL up to 64 times, because macOS 26 returns it while a
+rename replaces a link on the path.
 Use validated NUL-terminated leaf names with a pinned directory for
 fclonefileat, mkdirat, readlinkat, symlinkat, unlinkat and exclusive
 renameatx_np publication. Use a private 0700 directory, verify the clone

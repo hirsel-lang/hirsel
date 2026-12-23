@@ -91,6 +91,19 @@
     csel w0, w9, w0, eq
 .endm
 
+// After a failed call that follows links beneath a directory, leaves errno in w0 or goes back
+// to repeat the call. macOS 26 fails a lookup with EINVAL while a rename replaces a link on
+// the path, so try again a bounded number of times.
+.macro retry_replaced_link again, left
+    bl __error
+    ldr w0, [x0]
+    cmp w0, #22                     // EINVAL
+    b.ne .Lreplaced_done\@
+    subs \left, \left, #1
+    b.hs \again
+.Lreplaced_done\@:
+.endm
+
 // Keep x19..x\last for the caller, as every native member does. Each return in the body
 // comes back here to restore them.
 .macro keep last
@@ -1190,10 +1203,11 @@
 // dir_stat(dir, path, stat) describes a final link itself. The kernel follows an earlier
 // link only while it stays beneath dir.
 .section .text.dir_stat,"ax"
-    keep 19
+    keep 22
     stp x29, x30, [sp, #-16]!
-    mov w0, w0
+    mov w20, w0
     mov x19, x2
+    mov w21, #64
     ldp x4, x5, [x1]
     cmp x5, #4096
     b.hs .Lds_long
@@ -1222,17 +1236,20 @@
 4:  cmp x7, #3
     b.lo 5f
     strb wzr, [x1, x6]
+.Lds_again:
+    mov w0, w20
+    mov x1, sp
     mov x2, x19
     mov w3, #0x2020                 // AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW
     bl fstatat
-    add sp, sp, #4096
     cbnz w0, .Lds_errno
+    add sp, sp, #4096
     stat_words
     mov x0, #0
     b .Lds_done
 .Lds_errno:
-    bl __error
-    ldr w0, [x0]
+    retry_replaced_link .Lds_again, w21
+    add sp, sp, #4096
     normalize_errno
     neg x0, x0
     b .Lds_done
@@ -1417,6 +1434,8 @@
 4:  cmp x7, #3
     b.lo 5f
     strb wzr, [x1, x6]
+    mov w24, #64
+.Ldo_again:
     sub sp, sp, #16
     str x23, [sp]
     mov w0, w19
@@ -1424,8 +1443,8 @@
     mov w2, w22
     bl openat
     add sp, sp, #16
-    add sp, sp, #4096
     tbnz w0, #31, .Ldo_errno
+    add sp, sp, #4096
     mov w0, w0
     cmp x20, #8
     b.eq .Ldo_rights
@@ -1475,8 +1494,8 @@
     ldp x29, x30, [sp], #16
     finish
 .Ldo_errno:
-    bl __error
-    ldr w0, [x0]
+    retry_replaced_link .Ldo_again, w24
+    add sp, sp, #4096
     normalize_errno
     neg x0, x0
     b .Ldo_done
@@ -2618,6 +2637,8 @@
     b.lo .Lde_denied
     strb wzr, [sp, x6]
 .Lde_open:
+    mov w22, #64
+.Lde_again:
     // O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_RESOLVE_BENEATH = 0x01101100
     sub sp, sp, #16
     str xzr, [sp]
@@ -2663,8 +2684,7 @@
     neg x0, x0
     b .Lde_done
 .Lde_open_errno:
-    bl __error
-    ldr w0, [x0]
+    retry_replaced_link .Lde_again, w22
     cmp w0, #20                      // ENOTDIR -> -EACCES
     b.eq .Lde_denied
     normalize_errno
@@ -3293,6 +3313,7 @@
 // write-only handle beneath a writable Dir. The one openat sets the final mode, subject to
 // umask, and O_EXCL refuses any existing name, a link included.
 .macro create_beneath mode
+    keep 20
     tbnz x0, #32, .Lcb_denied\@
     ldp x4, x5, [x1]
     cmp x5, #4096
@@ -3324,11 +3345,15 @@
 4:  cmp x7, #3
     b.lo 5f
     strb wzr, [x1, x6]
-    mov w0, w0
-    movz w2, #0x1b01                // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_RESOLVE_BENEATH
-    movk w2, #0x0100, lsl #16       // O_CLOEXEC
+    mov w19, w0
+    mov w20, #64
     mov x9, #\mode
     str x9, [sp, #-16]!
+.Lcb_again\@:
+    mov w0, w19
+    add x1, sp, #16
+    movz w2, #0x1b01                // O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_RESOLVE_BENEATH
+    movk w2, #0x0100, lsl #16       // O_CLOEXEC
     bl openat
     tbnz w0, #31, .Lcb_errno\@
     mov w0, w0
@@ -3338,8 +3363,7 @@
     ldp x29, x30, [sp], #16
     finish
 .Lcb_errno\@:
-    bl __error
-    ldr w0, [x0]
+    retry_replaced_link .Lcb_again\@, w20
     normalize_errno
     neg x0, x0
     b .Lcb_done\@
