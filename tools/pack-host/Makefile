@@ -39,7 +39,7 @@ helpers: assembly
 assembly-sources:
 	mkdir -p $(ASSEMBLY)
 	cp -R $(PACK)/assembly/. compiler/{hirsel-compiler,hirsel-guest-eval,hirsel-unicode-text,hirsel-packed-place,hirsel-code-admission,hirsel-read-source,hirsel-native-archive,hirsel-source} $(ASSEMBLY)/
-	cp $(PACK)/host/{admission_wire,admission,commands,publication,durable}.hirsel $(ASSEMBLY)/program/
+	cp $(PACK)/host/{admission_wire,admission,commands,session,publication,durable}.hirsel $(ASSEMBLY)/program/
 	cp $(PACK)/host/tests/admission.hirsel $(ASSEMBLY)/program/admission_laws.hirsel
 assembly: assembly-sources
 	$(KIT_HIRSEL) build $(ASSEMBLY)/program --frozen --target $(TRIPLE) --grant Exec=host -o $(OUT)/assembly-worker

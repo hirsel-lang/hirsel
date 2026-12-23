@@ -104,7 +104,7 @@ fn worked(
     stop: Option[u64],
     work: scoped fn(Dir) -> Result[(), String] waits,
 ) -> (std.sim.fs.Fs, bool) waits {
-    let (c, _) = provide.clock(1, wall)
+    let (c, _) = provide.clock(wall * 1000000, wall)
     let (d, port) = provide.dir(bytes 65536)
     let (
         arm,
@@ -247,7 +247,7 @@ fn stage_objects(d: Dir, s: Shelf) -> Result[(), String] waits {
         }
     }
     prepare_install(d, STAGING, s.c)?
-    let _ = install(d, s.c, Some(STAGING))?
+    let _ = install(d, s.c, STAGING, scoped fn(_: ObjectKey) waits {})?
     Ok(())
 }
 
@@ -486,4 +486,365 @@ fn a_barrier_out_of_order_is_caught(tasks: Tasks) waits {
         )
         assert(result.is_err(found) == caught)
     }
+}
+
+type Node {
+    path: String,
+    data: Bytes,
+    needs: List[u64],
+}
+
+const SHARED: u64 = 0
+
+const LEFT: u64 = 1
+
+const RIGHT: u64 = 2
+
+const LEFT_RECIPE: u64 = 3
+
+const RIGHT_RECIPE: u64 = 4
+
+const LEFT_IMAGE: u64 = 5
+
+const RIGHT_IMAGE: u64 = 6
+
+const LEFT_RECORD: u64 = 7
+
+const RIGHT_RECORD: u64 = 8
+
+// Two assembled releases that share one body, and one body that nothing names. The edges are
+// written here, never read back from a record or a recipe.
+fn releases() -> List[Node] {
+    let left = fixture(false)
+    let right = fixture(true)
+    assert(left[0].digest == right[0].digest && left[1].digest != right[1].digest)
+    let mut nodes: List[Node] = []
+    let object = fn(item: hcompiler.release.Object, take needs: List[u64]) -> Node {
+        Node(path: object_path(item.kind, item.digest), data: clone(item.data), needs: take needs)
+    }
+    list.push(mut nodes, object(left[0], []))
+    list.push(mut nodes, object(left[1], []))
+    list.push(mut nodes, object(right[1], []))
+    list.push(mut nodes, object(left[2], [SHARED, LEFT]))
+    list.push(mut nodes, object(right[2], [SHARED, RIGHT]))
+    for image in [b"left image", b"right image"] {
+        let digest = std.sha256.hash(image)
+        list.push(
+            mut nodes,
+            Node(path: "images/\(std.digest.to_hex(digest))", data: clone(image), needs: []),
+        )
+    }
+    for (
+        recipe,
+        image,
+        at,
+    ) in [
+        (left[2].digest, b"left image", LEFT_RECIPE),
+        (right[2].digest, b"right image", RIGHT_RECIPE),
+    ] {
+        let mut record = raw_hash(recipe)
+        list.append(mut record, raw_hash([0; 32]))
+        list.append(mut record, raw_hash(std.sha256.hash(image)))
+        while list.len(record) < 153 {
+            list.push(mut record, 0)
+        }
+        let key = std.digest.domain_hash(b"hirsel.assembly-record.v7", record)
+        list.push(
+            mut nodes,
+            Node(
+                path: "assemblies/\(std.digest.to_hex(key))",
+                data: take record,
+                needs: [at, at + 2],
+            ),
+        )
+    }
+    list.push(
+        mut nodes,
+        Node(path: object_path(0, std.sha256.hash(b"stray")), data: b"stray", needs: []),
+    )
+    take nodes
+}
+
+fn key_at(nodes: List[Node], at: u64) -> Hash {
+    result.unwrap(std.digest.from_hex(std.path.name(nodes[at].path)))
+}
+
+fn reached(nodes: List[Node], from: List[u64]) -> Map[String, Bytes] {
+    let mut out: Map[String, Bytes] = map.new()
+    let mut next = clone(from)
+    while let Some(at) = list.pop(mut next) {
+        map.insert(mut out, clone(nodes[at].path), clone(nodes[at].data))
+        list.append(mut next, nodes[at].needs)
+    }
+    take out
+}
+
+fn on_disk(d: Dir) -> Result[Map[String, Bytes], String] waits {
+    let mut out: Map[String, Bytes] = map.new()
+    for parent in ["bodies", "annexes", "recipes", "images", "assemblies"] {
+        let mut entries: List[std.dir.Entry] = []
+        std.dir.list(d, mut entries, Some(clone(parent))) ?=> |_| "cannot list \(parent)"
+        for entry in entries {
+            let path = "\(parent)/\(entry.name)"
+            let info = host.stat(d, path) ?=> |_| "cannot inspect \(path)"
+            let data = match info.kind {
+                File => get(d, path, 65536)?,
+                _ => b"not a file",
+            }
+            map.insert(mut out, take path, take data)
+        }
+    }
+    Ok(take out)
+}
+
+fn same_files(got: Map[String, Bytes], want: Map[String, Bytes]) -> Result[(), String] {
+    for (path, data) in want {
+        match map.get(got, path) {
+            Some(found) if found == data => (),
+            _ => return Error("lost \(path)"),
+        }
+    }
+    for (path, _) in got {
+        if !map.contains(want, path) {
+            return Error("kept \(path)")
+        }
+    }
+    Ok(())
+}
+
+fn stocked_with(tasks: Tasks, nodes: List[Node], fresh: List[u64]) -> std.sim.fs.Fs waits {
+    let mut disk = std.sim.fs.new()
+    for (wall, late) in [(1000u64, false), (4000u64, true)] {
+        let (
+            next,
+            _,
+        ) = worked(
+            tasks,
+            wall,
+            take disk,
+            None,
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                for i in 0u64 .. list.len(nodes) {
+                    if list.contains(fresh, i) == late {
+                        put(d, nodes[i].path, nodes[i].data)?
+                    }
+                }
+                Ok(())
+            },
+        )
+        disk = power_cut(take next, 0, 0, 0)
+    }
+    take disk
+}
+
+// A collection at 5 s with a grace of 2 s: what was written at 4 s is fresh.
+fn collected(d: Dir, mut s: Session, roots: List[Bytes]) -> Event waits {
+    let (now, _) = provide.clock(1, 5000)
+    collect_code(d, now, scoped fn(_: String) waits {}, mut s, roots, 2)
+}
+
+fn swept(d: Dir, roots: List[Bytes]) -> Result[(), String] waits {
+    let mut s = session()
+    let _ = fence(mut s, CollectBegin)
+    let Collected(_) = collected(d, mut s, roots) else {
+        return Error("the sweep failed")
+    }
+    Ok(())
+}
+
+@test
+fn a_sweep_keeps_exactly_what_roots_and_fresh_objects_reach(tasks: Tasks) waits {
+    let nodes = releases()
+    let cases: List[
+        (List[u64], List[u64]),
+    ] = [
+        ([], []),
+        ([LEFT_RECORD], []),
+        ([LEFT_RECORD, RIGHT_RECORD], []),
+        ([LEFT_RECORD], [RIGHT_RECIPE]),
+        ([], [RIGHT_RECORD]),
+        ([RIGHT_RECORD], [LEFT_IMAGE, LEFT]),
+    ]
+    for (roots, fresh) in cases {
+        let mut named: List[Bytes] = []
+        for at in roots {
+            list.push(mut named, raw_hash(key_at(nodes, at)))
+        }
+        let mut from = clone(roots)
+        list.append(mut from, fresh)
+        let want = reached(nodes, from)
+        let work = scoped fn(d: Dir) -> Result[(), String] waits {
+            swept(d, named)
+        }
+        result
+            .unwrap(cuts(
+            tasks,
+            stocked_with(tasks, nodes, fresh),
+            work,
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                let left = on_disk(d)?
+                for i in 0u64 .. list.len(nodes) {
+                    let node = view nodes[i]
+                    if (
+                        i == LEFT_RECORD
+                            || i == RIGHT_RECORD
+                            || i == LEFT_RECIPE
+                            || i == RIGHT_RECIPE
+                    )
+                        && map.contains(left, node.path) {
+                        for (path, _) in reached(nodes, [i]) {
+                            if !map.contains(left, path) {
+                                return Error("\(node.path) is there without \(path)")
+                            }
+                        }
+                    }
+                }
+                swept(d, named)?
+                same_files(on_disk(d)?, want)
+            },
+        ))
+    }
+}
+
+@test
+fn an_attempt_keeps_its_objects_until_its_release_outlives_the_fence(tasks: Tasks) waits {
+    let nodes = releases()
+    let a = platform.launcher.Attempt(hi: 1, lo: 1)
+    let _ = worked(
+        tasks,
+        5000,
+        stocked_with(tasks, nodes, []),
+        None,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            let mut s = session()
+            let roots: List[Bytes] = [raw_hash(key_at(nodes, LEFT_RECORD))]
+            let both = reached(nodes, [LEFT_RECORD, RIGHT_RECORD])
+            // Admission of the right release ends inside the fence, and its row is not committed.
+            let _ = fence(mut s, CollectBegin)
+            reserve_objects(mut s, a, [key_at(nodes, RIGHT_RECORD), key_at(nodes, RIGHT_IMAGE)])
+            let _ = fence(mut s, HoldAdmission(a))
+            let _ = collected(d, mut s, roots)
+            same_files(on_disk(d)?, both)?
+            // The Catalog read its roots before the row that this release follows.
+            let _ = fence(mut s, CollectBegin)
+            let _ = fence(mut s, Release(a))
+            let _ = collected(d, mut s, roots)
+            same_files(on_disk(d)?, both)?
+            let _ = fence(mut s, CollectBegin)
+            let _ = collected(d, mut s, roots)
+            same_files(on_disk(d)?, reached(nodes, [LEFT_RECORD]))
+        },
+    )
+}
+
+type Damage = Garbled(u64) | Missing(u64) | Linked(u64) | Folder(u64) | LinkedStore | UnknownRoot
+
+// The damage that a worker's own directory handle can do, on a disk stocked at 1 s.
+fn damaged(tasks: Tasks, nodes: List[Node], what: Damage) -> std.sim.fs.Fs waits {
+    let at = match what {
+        Garbled(at) | Missing(at) | Linked(at) | Folder(at) => at,
+        LinkedStore | UnknownRoot => 0,
+    }
+    let path = view nodes[at].path
+    let (
+        take left,
+        _,
+    ) = worked(
+        tasks,
+        1000,
+        stocked_with(tasks, nodes, []),
+        None,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            let done = match what {
+                Garbled(_) => result.is_ok(std.file.write(d, path, b"damaged")),
+                Missing(_) => result.is_ok(host.remove(d, path)),
+                Linked(
+                    _,
+                ) => result.is_ok(std.file.write(d, "outside", nodes[at].data))
+                    && result.is_ok(host.remove(d, path)),
+                Folder(
+                    _,
+                ) => result.is_ok(host.remove(d, path)) && result.is_ok(host.mkdir(d, path)),
+                LinkedStore => result.is_ok(host.mkdir(d, "outside")),
+                UnknownRoot => true,
+            }
+            if done {
+                Ok(())
+            } else {
+                Error("cannot damage \(path)")
+            }
+        },
+    )
+    let mut disk = take left
+    match what {
+        Linked(_) => result.unwrap(std.sim.fs.plant_link(mut disk, path, b"../outside")),
+        LinkedStore => result.unwrap(std.sim.fs.plant_link(mut disk, "values", b"outside")),
+        _ => (),
+    }
+    take disk
+}
+
+@test
+fn a_sweep_that_cannot_read_what_it_keeps_removes_nothing(tasks: Tasks) waits {
+    let nodes = releases()
+    let cases: List[
+        Damage,
+    ] = [
+        Garbled(LEFT_RECORD),
+        Garbled(RIGHT_RECORD),
+        Garbled(LEFT_RECIPE),
+        Missing(LEFT_RECIPE),
+        Missing(LEFT_RECORD),
+        Linked(LEFT_RECORD),
+        Linked(LEFT_RECIPE),
+        Folder(RIGHT),
+        LinkedStore,
+        UnknownRoot,
+    ]
+    for what in cases {
+        let _ = worked(
+            tasks,
+            5000,
+            damaged(tasks, nodes, what),
+            None,
+            scoped fn(d: Dir) -> Result[(), String] waits {
+                let before = on_disk(d)?
+                let mut roots: List[Bytes] = [raw_hash(key_at(nodes, LEFT_RECORD))]
+                if let UnknownRoot = what {
+                    list.push(mut roots, raw_hash([7; 32]))
+                }
+                let mut s = session()
+                let _ = fence(mut s, CollectBegin)
+                let CollectFailed = collected(d, mut s, roots) else {
+                    return Error("a sweep over damage did not fail")
+                }
+                same_files(on_disk(d)?, before)
+            },
+        )
+    }
+}
+
+@test
+fn a_sweep_unlinks_a_link_and_leaves_its_target(tasks: Tasks) waits {
+    let nodes = releases()
+    let _ = worked(
+        tasks,
+        5000,
+        damaged(tasks, nodes, Linked(RIGHT_IMAGE)),
+        None,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            let mut s = session()
+            let _ = fence(mut s, CollectBegin)
+            let roots: List[Bytes] = [raw_hash(key_at(nodes, LEFT_RECORD))]
+            let done = collected(d, mut s, roots)
+            let Collected(5) = done else {
+                return Error("the sweep did not remove the five unreachable names")
+            }
+            same_files(on_disk(d)?, reached(nodes, [LEFT_RECORD]))?
+            if get(d, "outside", 64)? != nodes[RIGHT_IMAGE].data {
+                return Error("the sweep followed a link")
+            }
+            Ok(())
+        },
+    )
 }

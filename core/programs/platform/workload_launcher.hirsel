@@ -36,6 +36,9 @@ pub type Action: send =
     | CloseListener(u64)
     | AnswerPlaces(u64, Bytes)
     | ClosePlaces(u64)
+    // Sweep the release files. These generations are held as well as the Catalog's roots.
+    | SweepAssets(List[Bytes])
+    | Complain(String)
 
 pub type Report: send =
     ImageResolved(u64, Bytes, u64)
@@ -97,11 +100,21 @@ type Transfer {
     withdrawn: bool
 }
 
+// One collection. Each phase names the assembly worker that the fence began with, because a
+// worker that started later never held the reservations of the first one.
+type Sweep = Fencing(u64) | Fenced(u64) | SweepingCode(u64) | SweepingAssets(u64)
+
 pub opaque type State {
     supervisor: supervision.State,
     next_op: u64,
     assembly: Option[u64],
     attempts: Map[launcher.Attempt, launcher.Group],
+    // The record of each assembled attempt until its release. The worker reserves it too,
+    // but the worker can die first.
+    assembled: Map[launcher.Attempt, Bytes],
+    sweep: Option[Sweep],
+    // What a child whose exit nobody confirmed may still read.
+    unconfirmed: List[(Bytes, Inline[u8, 32])],
     routes_serial: u64,
     // Registered groups; true while one retires.
     groups: Map[launcher.Group, bool],
@@ -133,6 +146,9 @@ pub fn initial() -> State {
         next_op: 1,
         assembly: None,
         attempts: map.new(),
+        assembled: map.new(),
+        sweep: None,
+        unconfirmed: list.new(),
         routes_serial: 0,
         groups: map.new(),
         listeners: list.new(),
@@ -675,6 +691,9 @@ fn settle(mut l: State, op: u64, mut out: List[Action]) {
         put_run(mut l, op, take run)
         return
     }
+    if let Unconfirmed = observed {
+        list.push(mut l.unconfirmed, (clone(run.launch.assembly), run.launch.generation))
+    }
     let status = match run.step {
         Running => observed,
         _ => {
@@ -911,6 +930,14 @@ fn assembly_lost(mut l: State, op: u64, why: String, mut out: List[Action]) {
         tell(mut out, AdmissionFailed(id, Unassembled(clone(why))))
     }
     l.attempts = map.new()
+    match l.sweep {
+        Some(Fencing(_)) => {
+            l.sweep = Some(Fenced(op))
+            tell(mut out, Fenced)
+        },
+        Some(SweepingCode(_)) => fail_collection(mut l, why, mut out),
+        _ => (),
+    }
 }
 
 fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: List[Action]) {
@@ -924,7 +951,18 @@ fn assembly_event(mut l: State, op: u64, take event: launcher.Event, mut out: Li
             | DescribedAssembly(a, ..)
             | RecoveredAssembly(a, ..)
             | PublishAssembled(a, ..) => option.is_some(map.remove(mut l.attempts, a)),
+        Fenced | Collected(_) | CollectFailed => {
+            code_swept(mut l, op, event, mut out)
+            return
+        },
         _ => return,
+    }
+    match view event {
+        Assembled(a, key, ..)
+            | DescribedAssembly(a, key, ..)
+            | RecoveredAssembly(a, key, ..)
+            | PublishAssembled(a, key, ..) if deliver => map.insert(mut l.assembled, a, clone(key)),
+        _ => (),
     }
     if deliver {
         tell(mut out, take event)
@@ -1291,7 +1329,8 @@ fn front_gone(mut l: State, number: u64, capacity: Option[(u64, u64)], mut out: 
 }
 
 fn hello(mut l: State, mut out: List[Action]) {
-    let _ = supervision.collection(mut l.supervisor, Reset)
+    collection(mut l, Reset)
+    l.sweep = None
     let mut cuts: List[launcher.CutoverKey] = list.new()
     if let HeldKeys(take keys) = supervision.cutover(mut l.supervisor, Keys) {
         cuts = take keys
@@ -1308,8 +1347,127 @@ fn hello(mut l: State, mut out: List[Action]) {
     }
 }
 
-fn finish_collection(mut l: State) {
-    while let Drop(_, true) = supervision.collection(mut l.supervisor, End) {}
+fn collection(mut l: State, action: supervision.CollectionInput) {
+    let mut step = clone(action)
+    loop {
+        match supervision.collection(mut l.supervisor, step) {
+            Fenced(_) => return,
+            DropAll => {
+                l.assembled = map.new()
+                return
+            },
+            Drop(take attempts, more) => {
+                for a in attempts {
+                    let _ = map.remove(mut l.assembled, a)
+                }
+                if !more {
+                    return
+                }
+                step = End
+            },
+        }
+    }
+}
+
+fn assembly_worker(mut l: State, mut out: List[Action]) -> u64 {
+    if let Some(op) = l.assembly {
+        return op
+    }
+    let op = fresh_op(mut l)
+    l.assembly = Some(op)
+    list.push(mut out, OpenAssembly(op))
+    op
+}
+
+fn fail_collection(mut l: State, why: String, mut out: List[Action]) {
+    collection(mut l, End)
+    l.sweep = None
+    list.push(mut out, Complain("collection failed: \(why)"))
+    tell(mut out, CollectFailed)
+}
+
+// What children, their queued starts and assembled attempts hold beside the Catalog's roots.
+fn held_launches(l: State) -> (List[Bytes], List[Bytes]) {
+    let mut assemblies: List[Bytes] = []
+    let mut generations: List[Bytes] = []
+    let hold = scoped fn(assembly: Bytes, generation: Inline[u8, 32]) {
+        list.push(mut assemblies, clone(assembly))
+        list.push(mut generations, clone(bytebuf.view_inline(generation, 0, 32)))
+    }
+    for (_, run) in l.runs {
+        hold(run.launch.assembly, run.launch.generation)
+    }
+    for (_, launch) in l.waiting {
+        hold(launch.assembly, launch.generation)
+    }
+    for (assembly, generation) in l.unconfirmed {
+        hold(assembly, generation)
+    }
+    for (_, key) in l.assembled {
+        list.push(mut assemblies, clone(key))
+    }
+    (take assemblies, take generations)
+}
+
+fn sweep_code(mut l: State, take roots: List[Bytes], grace_s: u64, mut out: List[Action]) {
+    let op = match l.sweep {
+        None => {
+            tell(mut out, Collected(0))
+            return
+        },
+        Some(Fenced(op)) if l.assembly == Some(op) => op,
+        _ => {
+            fail_collection(mut l, "the assembly worker ended while the fence was held", mut out)
+            return
+        },
+    }
+    let mut named = take roots
+    let (assemblies, _) = held_launches(l)
+    for key in assemblies {
+        list.push(mut named, clone(key))
+    }
+    l.sweep = Some(SweepingCode(op))
+    list.push(mut out, SendAssembly(op, Collect(take named, grace_s)))
+}
+
+fn code_swept(mut l: State, op: u64, event: launcher.Event, mut out: List[Action]) {
+    match (l.sweep, view event) {
+        (Some(Fencing(asked)), Fenced) if asked == op => {
+            l.sweep = Some(Fenced(op))
+            tell(mut out, Fenced)
+        },
+        (Some(SweepingCode(asked)), Collected(removed)) if asked == op => {
+            let (_, generations) = held_launches(l)
+            l.sweep = Some(SweepingAssets(removed))
+            list.push(mut out, SweepAssets(clone(generations)))
+        },
+        (
+            Some(SweepingCode(asked)),
+            CollectFailed
+        ) if asked
+            == op => fail_collection(
+            mut l,
+            "the assembly worker could not sweep its store",
+            mut out,
+        ),
+        _ => (),
+    }
+}
+
+pub fn assets_swept(mut l: State, result: Result[u64, String]) -> List[Action] {
+    let mut out: List[Action] = list.new()
+    let Some(SweepingAssets(code)) = l.sweep else {
+        return take out
+    }
+    match view result {
+        Ok(files) => {
+            collection(mut l, End)
+            l.sweep = None
+            tell(mut out, Collected(code + files))
+        },
+        Error(why) => fail_collection(mut l, why, mut out),
+    }
+    take out
 }
 
 fn forward_admission(
@@ -1410,19 +1568,25 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
             let _ = supervision.cutover(mut l.supervisor, Ack(take c, a))
         },
         Release(a) => {
-            let _ = supervision.collection(mut l.supervisor, Release(a))
+            collection(mut l, Release(a))
             let _ = map.remove(mut l.attempts, a)
             if let Some(op) = l.assembly {
                 list.push(mut out, SendAssembly(op, Release(a)))
             }
         },
         CollectBegin => {
-            let _ = supervision.collection(mut l.supervisor, Begin)
-            tell(mut out, Fenced)
+            collection(mut l, Begin)
+            let op = assembly_worker(mut l, mut out)
+            l.sweep = Some(Fencing(op))
+            list.push(mut out, SendAssembly(op, CollectBegin))
         },
-        // Objects stay: this host has no artifact collector, so nothing was freed.
-        Collect(_) | CollectAbort => {
-            finish_collection(mut l)
+        Collect(take roots, grace_s) => sweep_code(mut l, take roots, grace_s, mut out),
+        CollectAbort => {
+            if let Some(op) = l.assembly {
+                list.push(mut out, SendAssembly(op, CollectAbort))
+            }
+            collection(mut l, End)
+            l.sweep = None
             tell(mut out, Collected(0))
         },
         CheckCustody(sequence, _) => tell(mut out, CustodyChecked(sequence, None)),
@@ -1439,11 +1603,7 @@ pub fn asked(mut l: State, take request: launcher.Request) -> List[Action] {
                 }
                 tell(mut out, AdmissionFailed(id, Invalid(why)))
             } else {
-                if option.is_none(l.assembly) {
-                    let op = fresh_op(mut l)
-                    l.assembly = Some(op)
-                    list.push(mut out, OpenAssembly(op))
-                }
+                let _ = assembly_worker(mut l, mut out)
                 map.insert(mut l.attempts, id, clone(g))
                 forward_admission(
                     mut l,
@@ -1601,6 +1761,9 @@ fn ingress_noticed(mut l: State, notice: Bytes, mut out: List[Action]) {
 
 type Feed: send =
     Requested(launcher.Request, Option[Sender[()]])
+    // The sender takes the generations children hold once the code store is swept.
+    | Collecting(List[Bytes], u64, Sender[List[Bytes]])
+    | AssetsSwept(Result[u64, String])
     | Observed(Report)
     | Staged(launcher.Event)
     | AssetsLost(String)
@@ -1787,12 +1950,52 @@ fn read_stdin(input: Stdin, mut raw: Bytes, count: u64) -> bool waits {
     true
 }
 
+// Holds back the Catalog's later requests until the sweep has ended.
+fn collect_all(
+    to: Sender[Feed],
+    assets: Sender[AssetOrder],
+    roots: List[Bytes],
+    grace_s: u64,
+) -> bool waits {
+    let (
+        sorted,
+        take rest,
+    ): (Sender[Result[List[Bytes], String]], Receiver[Result[List[Bytes], String]]) = channel.new(1)
+    let _ = channel.send(assets, SortRoots(clone(roots), take sorted))
+    let assemblies = match channel.receive(rest) {
+        Ok(Ok(take keys)) => take keys,
+        Ok(Error(take why)) => return result.is_ok(channel.send(to, AssetsSwept(Error(take why)))),
+        Error(_) => return false,
+    }
+    let (reply, take held): (Sender[List[Bytes]], Receiver[List[Bytes]]) = channel.new(1)
+    if result.is_err(channel.send(to, Collecting(take assemblies, grace_s, take reply))) {
+        return false
+    }
+    // Closed when the code store was not swept. The supervisor has answered.
+    let mut generations = match channel.receive(held) {
+        Ok(take generations) => take generations,
+        Error(_) => return true,
+    }
+    for root in roots {
+        list.push(mut generations, clone(root))
+    }
+    let (
+        done,
+        take swept,
+    ): (Sender[Result[u64, String]], Receiver[Result[u64, String]]) = channel.new(1)
+    let _ = channel.send(assets, SweepFiles(take generations, take done))
+    let Ok(take outcome) = channel.receive(swept) else {
+        return false
+    }
+    result.is_ok(channel.send(to, AssetsSwept(take outcome)))
+}
+
 // Uploads bypass the supervisor, so a full disk queue holds back the Catalog's
 // stream and never the processes this launcher watches.
 fn read_catalog(
     take input: Stdin,
     take to: Sender[Feed],
-    take assets: Sender[launcher.Request],
+    take assets: Sender[AssetOrder],
 ) -> () waits {
     let mut raw: Bytes = list.new()
     while read_stdin(input, mut raw, 4) {
@@ -1807,10 +2010,22 @@ fn read_catalog(
             break
         }
         if let Release(a) = request {
-            let _ = channel.send(assets, Release(a))
+            let _ = channel.send(assets, Ask(Release(a)))
         }
         if is_asset_request(request) {
-            let _ = channel.send(assets, take request)
+            let _ = channel.send(assets, Ask(take request))
+            continue
+        }
+        if let CollectBegin = request {
+            // Generations staged before this are already in the Catalog's snapshot order.
+            let (done, take fenced): (Sender[()], Receiver[()]) = channel.new(1)
+            let _ = channel.send(assets, FenceAssets(take done))
+            let _ = channel.receive(fenced)
+        }
+        if let Collect(roots, grace_s) = view request {
+            if !collect_all(to, assets, roots, grace_s) {
+                return
+            }
             continue
         }
         // Backpressure belongs on the Catalog stream. Custody exits must still drain.
@@ -1821,7 +2036,9 @@ fn read_catalog(
                 | Assemble(..)
                 | AssembleDescribe(..)
                 | HoldAdmission(_)
-                | Release(_) => {
+                | Release(_)
+                | CollectBegin
+                | CollectAbort => {
                 let (done, take wait): (Sender[()], Receiver[()]) = channel.new(1)
                 if result.is_err(channel.send(to, Requested(take request, Some(take done)))) {
                     return
@@ -2331,10 +2548,7 @@ pub fn serve(
     let (take custody_input, take custody_half) = net.split(take socket)
     let mut custody = take custody_half
     let (to, from): (Sender[Feed], Receiver[Feed]) = channel.new(64)
-    let (
-        stage,
-        take staged,
-    ): (Sender[launcher.Request], Receiver[launcher.Request]) = channel.new(4)
+    let (stage, take staged): (Sender[AssetOrder], Receiver[AssetOrder]) = channel.new(4)
     let keeping = task.spawn(
         tasks,
         bytes 67108864,
@@ -2363,6 +2577,7 @@ pub fn serve(
     let mut sides: Map[u64, ChildSide] = map.new()
     let mut assembly: Option[AssemblySide] = None
     let mut pending: Option[PendingAdmission] = None
+    let mut sweeping: Option[Sender[List[Bytes]]] = None
     let mut running = true
     while running {
         let until: Until = match next_due(l) {
@@ -2391,6 +2606,11 @@ pub fn serve(
                     relay_report(mut l, mut pending, take report, mut consumed)
                 },
                 Staged(take event) => [Tell(take event)],
+                Collecting(take roots, grace_s, take reply) => {
+                    sweeping = Some(take reply)
+                    asked(mut l, Collect(take roots, grace_s))
+                },
+                AssetsSwept(take outcome) => assets_swept(mut l, outcome),
                 AssetsLost(why) => {
                     let _ = stderr.write(err, "hirsel launcher: \(why)\n")
                     break
@@ -2437,7 +2657,17 @@ pub fn serve(
                         close_assembly(take side)
                     },
                     Tell(event) => {
+                        if let Collected(_) | CollectFailed = event {
+                            sweeping = None
+                        }
                         running = running && send_event(output, event)
+                    },
+                    SweepAssets(take held) => if let Some(reply) = replace(mut sweeping, None) {
+                        // wake-only: the reader waits on this one slot.
+                        let _ = channel.try_send(reply, take held)
+                    },
+                    Complain(why) => {
+                        let _ = stderr.write(err, "hirsel launcher: \(why)\n")
                     },
                     Resolve(op, assembly) => {
                         let mut body: Bytes = list.new()

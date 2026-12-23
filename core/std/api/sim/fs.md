@@ -106,6 +106,9 @@ refused write left readable. Receipts are for test
 oracles; the server never reads them back. `receipts_dropped` counts
 receipts the server could not send because the tap was full or closed.
 
+A served `Dir` cannot make a symbolic link. `plant_link(mut fs, path, target)`
+adds a durable one, dated 0, to an image between two servers.
+
 Use `serve_observed(mut fs, mut out, mut plan, c, take port)` to append
 completed file reads, file changes, whole-file persistence, renames and directory
 syncs to `out` in serving order. `FileRead(inode, offset, count)` records

@@ -283,7 +283,7 @@ upload:
 	mv "$$ws/program" "$(OUT)/worker"
 	mkdir "$$ws/program"
 	cp $(HERE)/assembly/upload.hdata.in "$$ws/program/hirsel.hdata"
-	cp $(HERE)/assembly/{upload,fixture}.hirsel "$$ws/program/"
+	cp $(HERE)/assembly/upload.hirsel tools/pack-host/assembly/program/fixture.hirsel "$$ws/program/"
 	"$(HIRSEL)" lock "$$ws" --offline
 	"$(HIRSEL)" build "$$ws/program" --frozen -o "$(OUT)/probe"
 	cd "$(OUT)"
@@ -314,13 +314,36 @@ upload:
 	        if [[ $$mode == disconnect ]]; then test -z "$$(ls -A store)"; fi
 	    fi
 	done
+	mkdir outside
+	echo keep > "outside/$$pin"
+	for mode in sweep refused-sweep; do
+	    ln -s "../../outside/$$pin" "store/bodies/$$pin"
+	    if [[ $$mode == refused-sweep ]]; then ln -s ../outside store/images; fi
+	    before=$$(find store | sort)
+	    coproc WORKER { cd store; exec ../assembly-worker unused "$$pin" unused "$$pin"; }
+	    pid=$$WORKER_PID
+	    input=$${WORKER[0]}
+	    output=$${WORKER[1]}
+	    ./probe "$$mode" <&$$input >&$$output
+	    exec {output}>&-
+	    rc=0
+	    wait "$$pid" || rc=$$?
+	    test "$$rc" = 65
+	    test "$$(cat "outside/$$pin")" = keep
+	    if [[ $$mode == refused-sweep ]]; then
+	        test "$$(find store | sort)" = "$$before"
+	    else
+	        test -z "$$(find store ! -type d -print -quit)"
+	    fi
+	done
 
 .PHONY: upload-traces
 upload-traces:
 	@test -n "$(OUT)" -a -n "$(TRACES)"
 	trap 'rm -rf -- "$(OUT)"' EXIT
 	$(MAKE) -sf tools/pack-host/Makefile assembly-sources OUT="$(OUT)"
-	cat $(HERE)/assembly/{fixture,record}.hirsel > "$(OUT)/assembly/program/entry.hirsel"
+	cat tools/pack-host/assembly/program/fixture.hirsel $(HERE)/assembly/record.hirsel \
+	    > "$(OUT)/assembly/program/entry.hirsel"
 	"$(HIRSEL)" build "$(OUT)/assembly/program" --frozen --grant Exec=host -o "$(OUT)/capture"
 	mkdir -p "$(TRACES)"
 	dest=$$(realpath "$(TRACES)")

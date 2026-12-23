@@ -1,0 +1,172 @@
+type Stored {
+    name: String,
+    hash: Hash,
+    fresh: bool,
+    kind: Kind,
+}
+
+type Shelved {
+    dir: Dir,
+    path: String,
+    entries: List[Stored],
+}
+
+// Names that no publisher writes are left alone.
+fn stored_name(name: String) -> Option[Hash] {
+    let hash = result.ok(std.digest.from_hex(name))?
+    if std.digest.to_hex(hash) == name {
+        Some(hash)
+    } else {
+        None
+    }
+}
+
+fn shelved(root: Dir, path: String, cutoff: i64) -> Result[Option[Shelved], String] waits {
+    let dir = match host.open_dir(root, path) {
+        Ok(dir) => dir,
+        Error(NotFound) => return Ok(None),
+        Error(_) => return Error("cannot open \(path)"),
+    }
+    let mut names: List[std.dir.Entry] = []
+    std.dir.list(dir, mut names, None) ?=> |_| "cannot list \(path)"
+    let mut entries: List[Stored] = []
+    for entry in names {
+        let Some(hash) = stored_name(entry.name) else {
+            continue
+        }
+        let info = host.stat(dir, entry.name) ?=> |_| "cannot inspect \(path)/\(entry.name)"
+        if let Directory = info.kind {
+            return Error("\(path)/\(entry.name) is a directory")
+        }
+        list.push(
+            mut entries,
+            Stored(
+                name: clone(entry.name),
+                hash,
+                fresh: info.modified_ns >= cutoff,
+                kind: info.kind,
+            ),
+        )
+    }
+    Ok(Some(Shelved(dir, path: clone(path), entries: take entries)))
+}
+
+fn regular(shelf: Shelved, e: Stored) -> Result[(), String] {
+    match e.kind {
+        File => Ok(()),
+        _ => Error("\(shelf.path)/\(e.name) is not a regular file"),
+    }
+}
+
+// Decides everything before the first unlink. Records go first and what they name goes last, so
+// a sweep that dies part way leaves no record or recipe that names a removed object.
+fn sweep(
+    root: Dir,
+    roots: List[Bytes],
+    held: Map[Hash, ()],
+    now_ms: u64,
+    grace_s: u64,
+) -> Result[u64, String] waits {
+    let age = int.saturating_mul(grace_s, 1000)
+    let cutoff: i64 = if age >= now_ms {
+        0
+    } else {
+        int.narrow((now_ms - age) * 1000000)
+    }
+    let mut shelves: List[Shelved] = []
+    for path in [
+        "assemblies",
+        "images",
+        "recipes",
+        "groups",
+        "bodies",
+        "annexes",
+        "archives",
+        "values",
+    ] {
+        if let Some(take shelf) = shelved(root, path, cutoff)? {
+            list.push(mut shelves, take shelf)
+        }
+    }
+    let mut live = clone(held)
+    let mut records: Map[Hash, ()] = map.new()
+    let mut recipes: Map[Hash, ()] = map.new()
+    for shelf in shelves {
+        if shelf.path != "assemblies" {
+            continue
+        }
+        for e in shelf.entries {
+            regular(shelf, e)?
+            let record = read_record(root, e.hash)?
+            map.insert(mut records, e.hash, ())
+            if e.fresh || map.contains(held, e.hash) {
+                map.insert(mut live, record.image, ())
+                map.insert(mut live, record.recipe, ())
+                map.insert(mut recipes, record.recipe, ())
+            }
+        }
+    }
+    for raw in roots {
+        let key = hash_of(raw)?
+        if !map.contains(records, key) {
+            return Error("no assembly record \(std.digest.to_hex(key))")
+        }
+    }
+    for shelf in shelves {
+        if shelf.path != "recipes" {
+            continue
+        }
+        for e in shelf.entries {
+            let _ = map.remove(mut recipes, e.hash)
+            if !e.fresh && !map.contains(live, e.hash) {
+                continue
+            }
+            regular(shelf, e)?
+            let raw = get(shelf.dir, e.name, platform.launcher.MAX_FRAME)?
+            let mut debit = admission.publication.debit(publication_limits(), e.hash)
+            let listing = admission.publication.attested_listing(raw, mut debit)
+                ?=> |why| "recipe \(e.name): \(admission.publication.publication_error(why))"
+            for key in listing.keys {
+                map.insert(mut live, key.digest, ())
+            }
+        }
+    }
+    for (missing, _) in recipes {
+        return Error("a retained assembly names the missing recipe \(std.digest.to_hex(missing))")
+    }
+    let mut removed = 0u64
+    for shelf in shelves {
+        for e in shelf.entries {
+            if e.fresh || map.contains(live, e.hash) {
+                continue
+            }
+            host.remove(shelf.dir, e.name) ?=> |_| "cannot remove \(shelf.path)/\(e.name)"
+            removed += 1
+        }
+        host.sync_dir(shelf.dir) ?=> |_| "cannot sync \(shelf.path)"
+    }
+    Ok(removed)
+}
+
+fn collect_code(
+    root: Dir,
+    clock: Clock,
+    log: scoped fn(String) waits,
+    mut s: Session,
+    roots: List[Bytes],
+    grace_s: u64,
+) -> Event waits {
+    collect(
+        mut s,
+        roots,
+        [],
+        [],
+        scoped fn(kept: Keep) -> Result[u64, String] waits {
+            let swept = sweep(root, roots, kept.objects, host.wall_ms(clock), grace_s)
+            if let Error(why) = view swept {
+                log("code collection failed: \(why)")
+            }
+            take swept
+        },
+    )
+}

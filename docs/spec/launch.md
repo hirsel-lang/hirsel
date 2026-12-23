@@ -977,7 +977,7 @@ build cache, where a power cut may turn a write into a miss, is never used for t
 1. Received objects go into the attempt's private staging directory, which no reader and no
    collection sees.
 2. After admission, each new object is synced, renamed into the code store and the code store's
-   directories are synced. An object already present is kept, never rewritten.
+   directories are synced. An object already present is kept; only the recipe is written again.
 3. Assembly writes the executable in staging. The host syncs it, renames it into the image store
    by digest and syncs that directory, then writes, syncs and renames the assembly record and
    syncs its directory.
@@ -4673,7 +4673,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
      held, the launcher still makes reservations, but it ends none: a release the host
      sends is deferred until the fence ends.
   2. The host reads the roots from one catalog snapshot taken after that answer, and
-     sends them in `Collect(roots)`: each group's current and retained assemblies, the
+     sends them in `Collect(roots, grace)`, with the publication grace of step 3: each group's current and retained assemblies, the
      assemblies that the rollback window's revisions can restore ("Durable publication"), NEW's
      assembly of each Preparing, Pending or Undecided deploy (OLD's is the group's current
      one, so an unresolved deploy keeps both choices), and each unexpired recording pin's.
@@ -4689,12 +4689,15 @@ read it from the same serving record. Fleet's claim protocol is specified in
      annexes, foreign archives). The code store is collected under the admission lock: the
      launcher first applies the running admissions' notes, keeps every object an admission
      still holds, and an admission gives up its hold only after its assembly record is put.
-     Nor is any code object removed within [`host.gc.publication_grace`](../launch-settings.md#host-gc-publication-grace) seconds of its publication: a publish that
-     finds an object already stored refreshes its modification time, so every object of a
-     publication's closure, shared ones included, outlives a collection that runs between
-     the publish and the `Admit` that names it (git's `gc.pruneExpire`, for the same
-     reason). Only a publication left unadmitted beyond that grace may be removed, and its admission
+     Nor is any code object removed within [`host.gc.publication_grace`](../launch-settings.md#host-gc-publication-grace) seconds of its publication: a publish
+     writes its recipe again even when the store has it, and a recipe or assembly record
+     modified within the grace keeps all that it names. So every object of a publication's
+     closure, shared ones included, outlives a collection that runs between the publish and
+     the `Admit` that names it (git's `gc.pruneExpire`, for the same reason). Only a publication left unadmitted beyond that grace may be removed, and its admission
      then fails (`AdmissionFailed`) until it is published again.
+     The launcher decides the whole sweep before it unlinks anything. A root that names no
+     assembly record here, or a stored record or kept recipe that it cannot read, removes
+     no object and answers `CollectFailed`. Records go first and the objects they name last.
   4. A `Bind` immediately after an active `Collect` may answer with its group-keyed
      `Bound` or `BindFailed` during the sweep. An intervening request keeps `Bind` in
      order. Start, Stage and other object-dependent requests still wait for the sweep.

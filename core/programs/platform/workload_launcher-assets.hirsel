@@ -23,8 +23,17 @@ type Upload {
 
 type Assets {
     root: Dir,
-    uploads: Map[launcher.Attempt, Upload]
+    uploads: Map[launcher.Attempt, Upload],
+    // Staged since the fence, so the Catalog's roots may not name them yet.
+    recent: std.set.Set[Inline[u8, 32]]
 }
+
+type AssetOrder: send =
+    Ask(launcher.Request)
+    | FenceAssets(Sender[()])
+    // Answers with the roots that name no generation here.
+    | SortRoots(List[Bytes], Sender[Result[List[Bytes], String]])
+    | SweepFiles(List[Bytes], Sender[Result[u64, String]])
 
 const ASSET_BYTES: u64 = 536870912
 
@@ -338,6 +347,7 @@ fn begin_upload(
     let count = list.len(missing)
     if count == 0 {
         let digest = publish_generation(s.root, a, m)?
+        let _ = std.set.insert(mut s.recent, digest)
         list.push(mut out, AssetsStaged(a, clone(bytebuf.view_inline(digest, 0, 32))))
         return Ok(())
     }
@@ -440,6 +450,7 @@ fn end_upload(
         return Error(take why)
     }
     let digest = publish_generation(s.root, a, u.manifest)?
+    let _ = std.set.insert(mut s.recent, digest)
     list.push(mut out, AssetsStaged(a, clone(bytebuf.view_inline(digest, 0, 32))))
     Ok(())
 }
@@ -501,7 +512,8 @@ fn sweep_assets(root: Dir, at: String, prefix: String) -> Result[(), String] wai
 fn open_assets(root: Dir) -> Result[Assets, String] waits {
     sweep_assets(root, "blobs", ".part-")?
     sweep_assets(root, "generations", ".stage-")?
-    Ok(Assets(root, uploads: map.new()))
+    host.sync_dir(root) ?=> |e| disk_error("sync the asset store", e)
+    Ok(Assets(root, uploads: map.new(), recent: std.set.new()))
 }
 
 fn asset_request(mut s: Assets, take request: launcher.Request) -> List[launcher.Event] waits {
@@ -544,11 +556,142 @@ fn is_asset_request(request: launcher.Request) -> bool noalloc {
     }
 }
 
-fn keep_assets(
-    root: Dir,
-    take from: Receiver[launcher.Request],
-    take to: Sender[Feed],
-) -> () waits {
+fn digest_of(raw: Bytes) -> Option[Inline[u8, 32]] noalloc {
+    if list.len(raw) != 32 {
+        return None
+    }
+    let mut digest = [0u8; 32]
+    for i in 0 .. 32u64 {
+        digest[i] = raw[i]
+    }
+    Some(digest)
+}
+
+fn stored_digest(name: String) -> Option[Inline[u8, 32]] {
+    let digest = result.ok(std.digest.from_hex(name))?
+    if sha256.hex_of(digest) == name {
+        Some(digest)
+    } else {
+        None
+    }
+}
+
+fn sort_roots(root: Dir, roots: List[Bytes]) -> Result[List[Bytes], String] waits {
+    let mut rest: List[Bytes] = []
+    for raw in roots {
+        let Some(digest) = digest_of(raw) else {
+            return Error("a collection root is not a digest")
+        }
+        match host.stat(root, generation_path(digest)) {
+            Ok(_) => if option.is_none(read_manifest(root, digest)) {
+                return Error("cannot read the manifest of `\(generation_path(digest))`")
+            },
+            Error(NotFound) => list.push(mut rest, clone(raw)),
+            Error(e) => return Error(disk_error("inspect `\(generation_path(digest))`", e)),
+        }
+    }
+    Ok(take rest)
+}
+
+fn entries_of(dir: Dir, what: String) -> Result[List[std.dir.Entry], String] waits {
+    let mut found: List[std.dir.Entry] = []
+    std.dir.list(dir, mut found, None) ?=> |_| "cannot list `\(what)`"
+    Ok(take found)
+}
+
+// Runs between requests, so nothing is half staged. Decides everything before the first
+// removal. A generation loses its name before its tree goes.
+fn sweep_files(s: Assets, kept: List[Bytes]) -> Result[u64, String] waits {
+    let mut keep = clone(s.recent)
+    for raw in kept {
+        if let Some(digest) = digest_of(raw) {
+            let _ = std.set.insert(mut keep, digest)
+        }
+    }
+    let generations = host.open_dir(s.root, "generations")
+        ?=> |e| disk_error("open `generations`", e)
+    let blobs = host.open_dir(s.root, "blobs") ?=> |e| disk_error("open `blobs`", e)
+    let mut needed: std.set.Set[Bytes] = std.set.new()
+    let mut writing: std.set.Set[String] = std.set.new()
+    for (_, u) in s.uploads {
+        for f in u.manifest.files {
+            let _ = std.set.insert(mut needed, clone(f.digest))
+        }
+        if let Some(part) = view u.part {
+            let _ = std.set.insert(mut writing, clone(part.name))
+        }
+    }
+    let mut trees: List[String] = []
+    let mut gone: List[String] = []
+    for entry in entries_of(generations, "generations")? {
+        if string.starts_with(entry.name, ".stage-") {
+            list.push(mut gone, clone(entry.name))
+            continue
+        }
+        let Some(digest) = stored_digest(entry.name) else {
+            continue
+        }
+        if !std.set.contains(keep, digest) {
+            list.push(mut trees, clone(entry.name))
+            continue
+        }
+        let Some(m) = read_manifest(s.root, digest) else {
+            return Error("cannot read the manifest of `generations/\(entry.name)`")
+        }
+        for f in m.files {
+            let _ = std.set.insert(mut needed, clone(f.digest))
+        }
+    }
+    let mut spare: List[String] = []
+    for entry in entries_of(blobs, "blobs")? {
+        let stale = if string.starts_with(entry.name, ".part-") {
+            !std.set.contains(writing, "blobs/\(entry.name)")
+        } else if let Some(digest) = stored_digest(entry.name) {
+            !std.set.contains(needed, clone(bytebuf.view_inline(digest, 0, 32)))
+        } else {
+            false
+        }
+        if stale {
+            list.push(mut spare, clone(entry.name))
+        }
+    }
+    let removed = list.len(trees) + list.len(spare)
+    for name in gone {
+        remove_entry(generations, name)?
+    }
+    list.clear(mut gone)
+    for name in trees {
+        let info = host.stat(generations, name) ?=> |e| disk_error("inspect `\(name)`", e)
+        if let Directory = info.kind {
+            let stage = ".stage-gone-\(name)"
+            host.rename_dir(generations, name, stage) ?=> |e| disk_error("remove `\(name)`", e)
+            list.push(mut gone, take stage)
+        } else {
+            remove_entry(generations, name)?
+        }
+    }
+    host.sync_dir(generations) ?=> |e| disk_error("sync `generations`", e)
+    for name in gone {
+        remove_entry(generations, name)?
+    }
+    for name in spare {
+        remove_entry(blobs, name)?
+    }
+    host.sync_dir(blobs) ?=> |e| disk_error("sync `blobs`", e)
+    Ok(removed)
+}
+
+fn remove_entry(dir: Dir, name: String) -> Result[(), String] waits {
+    let info = host.stat(dir, name) ?=> |e| disk_error("inspect `\(name)`", e)
+    let removed = match info.kind {
+        Directory => host.remove_tree(dir, name),
+        _ => host.remove(dir, name),
+    }
+    removed ?=> |e| disk_error("remove `\(name)`", e)
+    Ok(())
+}
+
+fn keep_assets(root: Dir, take from: Receiver[AssetOrder], take to: Sender[Feed]) -> () waits {
     let mut store = match open_assets(root) {
         Ok(take s) => take s,
         Error(take why) => {
@@ -556,11 +699,23 @@ fn keep_assets(
             return
         },
     }
-    while let Ok(take request) = channel.receive(from) {
-        for take event in asset_request(mut store, take request) {
-            if let Error(_) = channel.send(to, Staged(take event)) {
-                return
-            }
+    while let Ok(take order) = channel.receive(from) {
+        match take order {
+            Ask(take request) => for take event in asset_request(mut store, take request) {
+                if let Error(_) = channel.send(to, Staged(take event)) {
+                    return
+                }
+            },
+            FenceAssets(done) => {
+                store.recent = std.set.new()
+                let _ = channel.send(done, ())
+            },
+            SortRoots(roots, reply) => {
+                let _ = channel.send(reply, sort_roots(root, roots))
+            },
+            SweepFiles(kept, reply) => {
+                let _ = channel.send(reply, sweep_files(store, kept))
+            },
         }
     }
 }

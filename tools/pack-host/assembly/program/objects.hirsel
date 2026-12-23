@@ -160,10 +160,21 @@ fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
     Ok(())
 }
 
+fn publish_staged(d: Dir, from: String, path: String) -> Result[(), String] waits {
+    let parent = option.unwrap(std.path.parent(path))
+    let _ = std.dir.create_dir_all(d, parent) ?=> |_| "cannot create object directory"
+    host.sync_dir(d) ?=> |_| "cannot sync code store"
+    durable.publish(d, from, path, Replace) ?=> |_| "cannot publish object"
+    Ok(())
+}
+
+// The recipe is renamed into place even when it is already there. Its new modification time
+// starts another publication grace, and a recipe within its grace keeps its whole closure.
 fn install(
     d: Dir,
     c: admission.publication.Candidate,
-    scratch: Option[String],
+    scratch: String,
+    hold: scoped fn(ObjectKey) waits,
 ) -> Result[u64, String] waits {
     let mut size = 0u64
     for recipe in [false, true] {
@@ -173,34 +184,31 @@ fn install(
             }
             let payload = list.slice(c.frame, row.start, row.end)
             let path = object_path(row.key.kind, row.key.digest)
-            if let Some(dir) = view scratch {
-                if let Error(NotFound) = host.stat(d, path) {
-                    let parent = option.unwrap(std.path.parent(path))
-                    let _ = std.dir.create_dir_all(d, parent)
-                        ?=> |_| "cannot create object directory"
-                    host.sync_dir(d) ?=> |_| "cannot sync code store"
-                    durable.publish(d, "\(dir)/\(staged(row.key))", path, Replace)
-                        ?=> |_| "cannot publish object"
-                } else {
-                    put(d, path, payload)?
-                }
-            } else {
-                put(d, path, payload)?
-            }
+            let from = "\(scratch)/\(staged(row.key))"
             if recipe {
+                std.file.write(d, from, payload) ?=> |_| "cannot stage recipe"
+                publish_staged(d, from, path)?
+                hold(row.key)
                 size = list.len(payload)
+                continue
             }
+            match (host.stat(d, path), host.stat(d, from)) {
+                (Error(NotFound), Ok(_)) => publish_staged(d, from, path)?,
+                _ => put(d, path, payload)?,
+            }
+            hold(row.key)
         }
     }
     Ok(size)
 }
 
-fn previous(ctx: Context, old: Option[Bytes]) -> Result[Option[Previous], String] waits {
-    let Some(raw) = view old else {
-        return Ok(None)
-    }
-    let key = hash_of(raw)?
-    let record = get(ctx.root, "assemblies/\(std.digest.to_hex(key))", 153)?
+type Record {
+    recipe: Hash,
+    image: Hash,
+}
+
+fn read_record(d: Dir, key: Hash) -> Result[Record, String] waits {
+    let record = get(d, "assemblies/\(std.digest.to_hex(key))", 153)?
     let domain = if list.len(record) == 153 {
         b"hirsel.assembly-record.v7"
     } else {
@@ -208,17 +216,30 @@ fn previous(ctx: Context, old: Option[Bytes]) -> Result[Option[Previous], String
     }
     if (list.len(record) != 153 && list.len(record) != 145)
         || std.digest.domain_hash(domain, record) != key {
-        return Error("invalid old assembly")
+        return Error("invalid assembly record \(std.digest.to_hex(key))")
     }
-    let release = checked(ctx.root, hash_of(list.slice(record, 0, 32))?)?
+    Ok(Record(
+        recipe: hash_of(list.slice(record, 0, 32))?,
+        image: hash_of(list.slice(record, 64, 96))?,
+    ))
+}
+
+fn previous(ctx: Context, old: Option[Bytes]) -> Result[Option[Previous], String] waits {
+    let Some(raw) = view old else {
+        return Ok(None)
+    }
+    let key = hash_of(raw)?
+    let release = checked(ctx.root, read_record(ctx.root, key)?.recipe)?
     let f = facts_of(release)
     Ok(Some(Previous(identity: key, root_limit: f.root_limit, grants: clone(f.grants))))
 }
 
 fn admit_job(
     ctx: Context,
+    mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
+    uploads: Transfers,
     id: WorkerId,
     input: WorkInput,
     approval: Approvals,
@@ -229,11 +250,11 @@ fn admit_job(
         return Error(Denied("assembly requires a recording shell"))
     }
     let (root, d) = match view input {
-        Compile(s) => {
-            if option.is_some(s.gate) {
+        Compile(tree) => {
+            if option.is_some(tree.gate) {
                 return Error(GateLost("law gate unavailable"))
             }
-            let pin = publish_source(ctx, scratch, s.tree, until)?
+            let pin = publish_source(ctx, scratch, tree.tree, until)?
             (pin, host.open_dir(ctx.root, "\(scratch)/code") ?=> |_| Invalid("missing publication"))
         },
         Local(key) => {
@@ -247,21 +268,23 @@ fn admit_job(
     }
     check_time(ctx, until, "verification")?
     let release = checked(d, root) ?=> |why| Invalid(take why)
-    if let Compile(s) = view input {
-        check_requested(s.tree, facts_of(release).grants)?
+    if let Compile(tree) = view input {
+        check_requested(tree.tree, facts_of(release).grants)?
     }
-    accept(ctx, mut a, mut ready, id, release, approval, until, None)
+    accept(ctx, mut s, mut a, mut ready, uploads, id, release, approval, until, scratch)
 }
 
 fn accept(
     ctx: Context,
+    mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
+    uploads: Transfers,
     id: WorkerId,
     release: packed.admit_serving.Release,
     approval: Approvals,
     until: u64,
-    scratch: Option[String],
+    scratch: String,
 ) -> Result[Option[Event], Failure] waits {
     let root = release.root
     let f = facts_of(release)
@@ -281,10 +304,19 @@ fn accept(
     )?
     let packed = option.is_none(report.dedicated)
     check_time(ctx, until, "publication")?
-    if let Some(dir) = view scratch {
-        prepare_install(ctx.root, dir, release.candidate) ?=> |why| Unassembled(take why)
+    if map.contains(uploads.rows, id.serial) {
+        prepare_install(ctx.root, scratch, release.candidate) ?=> |why| Unassembled(take why)
     }
-    let size = install(ctx.root, release.candidate, scratch) ?=> |why| Unassembled(take why)
+    let hold = scoped fn(k: ObjectKey) waits {
+        if let Some(held) = map.get(s.reservations, id.attempt) {
+            if map.contains(held, (Some(k.kind), k.digest)) {
+                return
+            }
+        }
+        reserve_object(mut s.reservations, id.attempt, Some(k.kind), k.digest)
+        ctx.observe(Installed, id.attempt, s.reservations, uploads, [clone(k)])
+    }
+    let size = install(ctx.root, release.candidate, scratch, hold) ?=> |why| Unassembled(take why)
     let now = host.mono_ns(ctx.clock)
     if now >= until {
         return Error(Invalid("admission deadline passed"))
@@ -357,6 +389,7 @@ fn publish_assembly(
 
 fn assemble(
     ctx: Context,
+    mut s: Session,
     id: WorkerId,
     r: Ready,
     scratch: String,
@@ -370,6 +403,7 @@ fn assemble(
         } else {
             None
         }
+        reserve_objects(mut s, id.attempt, [key, digest])
         publish_assembly(
             ctx.root,
             None,
@@ -441,6 +475,7 @@ fn assemble(
     list.push(mut record, 0u8)
     list.put_word_le(mut record, r.width)
     let key = std.digest.domain_hash(b"hirsel.assembly-record.v7", record)
+    reserve_objects(mut s, id.attempt, [key, digest])
     publish_assembly(
         ctx.root,
         Some(path),
@@ -476,6 +511,7 @@ fn work_dir(root: Dir) -> Result[String, Failure] waits {
 
 fn run_job(
     ctx: Context,
+    mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
     mut uploads: Transfers,
@@ -485,7 +521,16 @@ fn run_job(
     let Job(id: id, order: take work) = take job
     match take work {
         VerifyRelease(Verify(root, take recipe), _, take approval, until) => {
-            events = start_transfer(ctx, mut uploads, id, root, take recipe, take approval, until)?
+            events = start_transfer(
+                ctx,
+                mut s,
+                mut uploads,
+                id,
+                root,
+                take recipe,
+                take approval,
+                until,
+            )?
             return Ok(None)
         },
         Append(take data) => {
@@ -502,27 +547,31 @@ fn run_job(
             let Some(t) = map.get(uploads.rows, id.serial) else {
                 return Error(Invalid("missing upload"))
             }
-            let release = uploaded(ctx, uploads.pins, t)?
-            ctx.observe(CheckedClosure, id.attempt, uploads.pins, uploads, [])
+            let release = uploaded(ctx, t)?
+            ctx.observe(CheckedClosure, id.attempt, s.reservations, uploads, [])
             return accept(
                 ctx,
+                mut s,
                 mut a,
                 mut ready,
+                uploads,
                 id,
                 release,
                 t.approval,
                 t.deadline,
-                Some(clone(t.scratch)),
+                t.scratch,
             )
         },
-        take other => run_local(ctx, mut a, mut ready, Job(id, order: take other)),
+        take other => run_local(ctx, mut s, mut a, mut ready, uploads, Job(id, order: take other)),
     }
 }
 
 fn run_local(
     ctx: Context,
+    mut s: Session,
     mut a: Admissions,
     mut ready: Map[u64, Ready],
+    uploads: Transfers,
     take job: Job,
 ) -> Result[Option[Event], Failure] waits {
     let scratch = work_dir(ctx.root)?
@@ -532,7 +581,18 @@ fn run_local(
             _,
             approval,
             until,
-        ) => admit_job(ctx, mut a, mut ready, job.id, input, approval, until, scratch),
+        ) => admit_job(
+            ctx,
+            mut s,
+            mut a,
+            mut ready,
+            uploads,
+            job.id,
+            input,
+            approval,
+            until,
+            scratch,
+        ),
         Assemble(prefix, describe) => {
             if let Some(r) = map.get(ready, job.id.serial) {
                 if option.is_some(prefix) {
@@ -543,7 +603,7 @@ fn run_local(
                 } else if describe && !r.packed {
                     Error(Unassembled("AssembleDescribe requires a packed release"))
                 } else {
-                    match assemble(ctx, job.id, r, scratch, describe) {
+                    match assemble(ctx, mut s, job.id, r, scratch, describe) {
                         Ok(take event) => Ok(Some(take event)),
                         Error(take why) => Error(take why),
                     }

@@ -294,8 +294,13 @@ The [refusal](traces/recipe-upload-refused.ndjson),
 worker's admission dispatcher. Two recipes share a body and have different
 annexes. The refusal run opens both attempts. The restart run kills the
 worker after the first payload byte reaches staging. Each retry must return
-`Admitted` before the test writes its trace. Replay ends at `Admit`, before
-installation or deployment.
+`Admitted` before the test writes its trace. The worker then installs each
+closure object, a `Sync` row, and keeps the attempt's pins. The disconnect run
+goes on: the host releases the admitted attempt, the second attempt reserves the
+shared body inside the collection fence, and a sweep removes only the abandoned
+annex. `Refuse` is sampled after the host's `Release`, which is what ends the
+refused attempt's pins. The recipe object itself is outside the model, and no
+trace reaches `Publish`, because the Catalog writes the pending row.
 
 Regenerate them from the repository root with a matching native kit.
 

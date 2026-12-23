@@ -59,6 +59,15 @@ fn hosted() -> State {
     take l
 }
 
+// The digests of these laws repeat one byte, so that byte names each.
+fn fills(keys: List[Bytes]) -> String {
+    let mut out = ""
+    for key in keys {
+        string.push(mut out, "\(key[0]).")
+    }
+    take out
+}
+
 // One word per action, in order: what the Catalog and host-run would observe.
 fn seen(actions: List[Action]) -> String {
     let mut out = ""
@@ -99,6 +108,9 @@ fn seen(actions: List[Action]) -> String {
                 PlaceSought(key) => "sought-\(key)",
                 Inventory(rows, ..) => "inventory-\(list.len(rows))",
                 PlacesAsked(_, n, _, _) => "asked-\(n)",
+                Fenced => "fenced",
+                Collected(n) => "collected-\(n)",
+                CollectFailed => "collect-failed",
                 PlacesCancelled(_, n) => "cancelled-\(n)",
                 PlacesDrained(sequence) => "drained-\(sequence)",
                 PlacesWake(g) => "wake-\(g.name)-\(g.incarnation)",
@@ -136,7 +148,12 @@ fn seen(actions: List[Action]) -> String {
                 _ => "event",
             },
             OpenAssembly(op) => "open-\(op)",
+            SendAssembly(op, Collect(roots, grace_s)) => {
+                "collect-\(op)-\(fills(roots))-\(grace_s)"
+            },
             SendAssembly(op, _) => "send-\(op)",
+            SweepAssets(held) => "sweep-\(fills(held))",
+            Complain(why) => "complain (\(why))",
             CloseAssembly(op) => "close-\(op)",
             Resolve(op, _) => "resolve-\(op)",
             Run(op, _) => "run-\(op)",
@@ -1498,4 +1515,344 @@ fn assembly_custody_is_shared_until_reaped() -> Result[(), String] {
     expect(reported(mut l, ProcessExited(third, Code(0), None)), "close-\(third)")?
     let _ = asked(mut l, Retire(group()))
     expect(asked(mut l, publishing(group(), a)), "retiring group")
+}
+
+fn opened_worker(actions: List[Action]) -> Result[u64, String] {
+    for action in actions {
+        if let OpenAssembly(op) = action {
+            return Ok(op)
+        }
+    }
+    Error("no assembly worker was opened")
+}
+
+fn assembled(a: launcher.Attempt, fill: u8) -> launcher.Event {
+    PublishAssembled(a, digest(fill), 0, 0, list.new())
+}
+
+@test
+fn a_sweep_keeps_what_children_and_unreleased_attempts_hold() -> Result[(), String] {
+    let mut l = hosted()
+    let a = launcher.Attempt(hi: 0, lo: 1)
+    let op = first_publication(mut l, a)?
+    let _ = reported(mut l, AssemblyEvent(op, assembled(a, 5)))
+    let child_op = running(mut l, serving(1, 0, None))?
+    expect(asked(mut l, CollectBegin), "send-\(op)")?
+    expect(reported(mut l, AssemblyEvent(op, Fenced)), "fenced")?
+    // Deferred: the row this release follows may be newer than the Catalog's snapshot.
+    expect(asked(mut l, Release(a)), "send-\(op)")?
+    expect(asked(mut l, Collect([digest(8)], 60)), "collect-\(op)-8.3.5.-60")?
+    expect(reported(mut l, AssemblyEvent(op, Collected(2))), "sweep-9.")?
+    expect(assets_swept(mut l, Ok(3)), "collected-5")?
+
+    expect(asked(mut l, CollectBegin), "send-\(op)")?
+    expect(reported(mut l, AssemblyEvent(op, Fenced)), "fenced")?
+    // Nobody saw this child leave, so it may still map its image.
+    let _ = reported(mut l, StreamClosed(child_op, true))
+    let _ = reported(mut l, ProcessExited(child_op, Unconfirmed, None))
+    expect(asked(mut l, Collect([], 60)), "collect-\(op)-3.-60")?
+    expect(reported(mut l, AssemblyEvent(op, Collected(0))), "sweep-9.")?
+    expect(assets_swept(mut l, Error("full")), "complain (collection failed: full) collect-failed")?
+    expect(asked(mut l, Collect([], 60)), "collected-0")
+}
+
+@test
+fn a_sweep_needs_the_worker_that_began_it() -> Result[(), String] {
+    let mut l = hosted()
+    let first = opened_worker(asked(mut l, CollectBegin))?
+    expect(reported(mut l, AssemblyEvent(first, Fenced)), "fenced")?
+    let _ = reported(mut l, ProcessExited(first, Code(1), None))
+    let _ = reported(mut l, AssemblyClosed(first))
+    // The second worker holds none of the reservations of the first.
+    let second = first_publication(mut l, launcher.Attempt(hi: 0, lo: 1))?
+    let lost =
+        "complain (collection failed: the assembly worker ended while the fence was held) collect-failed"
+    expect(asked(mut l, Collect([digest(8)], 60)), lost)?
+
+    expect(asked(mut l, CollectBegin), "send-\(second)")?
+    expect(reported(mut l, AssemblyEvent(second, Fenced)), "fenced")?
+    expect(asked(mut l, CollectAbort), "send-\(second) collected-0")?
+    expect(asked(mut l, Collect([digest(8)], 60)), "collected-0")?
+
+    expect(asked(mut l, CollectBegin), "send-\(second)")?
+    expect(reported(mut l, AssemblyEvent(second, Fenced)), "fenced")?
+    expect(asked(mut l, Collect([], 60)), "collect-\(second)--60")?
+    expect(
+        reported(mut l, AssemblyEvent(second, CollectFailed)),
+        "complain (collection failed: the assembly worker could not sweep its store) collect-failed",
+    )
+}
+
+fn stage_one(
+    mut s: Assets,
+    id: u64,
+    files: List[(String, Bytes)],
+) -> Result[Inline[u8, 32], String] waits {
+    let a = launcher.Attempt(hi: 0, lo: id)
+    let mut wanted: List[launcher.ManifestFile] = []
+    for (path, content) in files {
+        list.push(mut wanted, asset(path, content))
+    }
+    let mut last = asset_request(mut s, StageAssets(group(), a, ["web"], take wanted, 0, None))
+    if let AssetsNeed(_, missing, _) = last[0] {
+        let needed = clone(missing)
+        for (path, content) in files {
+            if list.contains(needed, asset(path, content).digest) {
+                last = asset_request(mut s, StageAssetsData(a, clone(content)))
+            }
+        }
+    }
+    if list.is_empty(last) {
+        last = asset_request(mut s, StageAssetsEnd(a))
+    }
+    let AssetsStaged(_, digest) = last[0] else {
+        return Error("staging failed: \(staged(last))")
+    }
+    let Some(named) = digest_of(digest) else {
+        return Error("a staged generation is not a digest")
+    }
+    Ok(named)
+}
+
+fn names(root: Dir, path: String) -> Result[String, String] waits {
+    let mut found: List[std.dir.Entry] = []
+    std.dir.list(root, mut found, Some(clone(path))) ?=> |_| "cannot list `\(path)`"
+    let mut out: List[String] = []
+    for entry in found {
+        list.push(mut out, clone(entry.name))
+    }
+    list.sort(
+        mut out,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut joined = ""
+    string.join(mut joined, out, " ")
+    Ok(take joined)
+}
+
+fn sorted(take want: List[String]) -> String {
+    list.sort(
+        mut want,
+        fn(a: String, b: String) -> Order {
+            order.compare(a, b)
+        },
+    )
+    let mut joined = ""
+    string.join(mut joined, want, " ")
+    take joined
+}
+
+fn gated(
+    take port: Served[DirOp],
+    take image: std.sim.fs.Fs,
+    c: Clock,
+    take gates: Receiver[std.sim.fs.ServeGate],
+) -> std.sim.fs.Fs waits {
+    let mut fs = take image
+    let mut plan = std.sim.world.plan(0)
+    let (tap, _): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(mut fs, mut plan, c, take port, take tap, take gates, take ops)
+    take fs
+}
+
+// Runs `work` over a simulated disk. With `stop`, the launcher dies before that write, sync,
+// rename or removal. Returns whether `work` finished.
+fn on_disk(
+    tasks: Tasks,
+    take image: std.sim.fs.Fs,
+    stop: Option[u64],
+    work: scoped fn(Dir) -> Result[(), String] waits,
+) -> (std.sim.fs.Fs, bool) waits {
+    let (c, _) = provide.clock(1, 1000)
+    let (d, port) = provide.dir(bytes 65536)
+    let (
+        arm,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+    let (fired, _): (Sender[bool], Receiver[bool]) = channel.new(1)
+    if let Some(after) = stop {
+        let armed = channel.try_send(arm, ArmStop(after, scope: WriteOrBarrier, fired: take fired))
+        assert(result.is_ok(armed))
+    }
+    let server = task.spawn(tasks, bytes 4194304, take port, take image, c, take gates, gated)
+    let done = work(d)
+    drop(d)
+    let left = result.unwrap(task.join(take server))
+    let finished = option.is_none(stop) || option.is_none(std.sim.fs.stopped_at(left))
+    if finished {
+        result.unwrap(done)
+    }
+    (take left, finished)
+}
+
+// Every write reached the disk. `names` 0, 1 and 2 keep no, every and some unsynced names.
+fn power_cut(take image: std.sim.fs.Fs, names: u64) -> std.sim.fs.Fs {
+    let mut fs = take image
+    let third = 0xffffffffffffffffu64 / 3
+    let words: List[u64] = [0xffffffffffffffff, names * third + third / 2]
+    let mut plan = std.sim.world.plan_from(
+        std.sim.world.Script(tail: Some(names), streams: [take words]),
+        0,
+    )
+    std.sim.fs.crash(mut fs, mut plan)
+    take fs
+}
+
+@test
+fn a_file_sweep_cut_short_leaves_whole_generations(tasks: Tasks) waits {
+    let mut roots: List[Bytes] = []
+    let mut gone = ""
+    let mut live = ""
+    let (
+        made,
+        _,
+    ) = on_disk(
+        tasks,
+        std.sim.fs.new(),
+        None,
+        scoped fn(root: Dir) -> Result[(), String] waits {
+            let mut s = open_assets(root)?
+            let shared = ("web/s", b"shared")
+            let kept = stage_one(mut s, 1, [clone(shared), ("web/f", b"live")])?
+            let dead = stage_one(mut s, 2, [clone(shared), ("web/f", b"dead")])?
+            list.push(mut roots, clone(bytebuf.view_inline(kept, 0, 32)))
+            live = generation_path(kept)
+            gone = generation_path(dead)
+            Ok(())
+        },
+    )
+    // The blob store is a cache: only a generation has to outlive a cut.
+    let base = power_cut(take made, 1)
+    let holds = scoped fn(root: Dir, path: String, want: Bytes) -> bool waits {
+        let mut body: Bytes = []
+        result.is_ok(std.file.read(root, mut body, path)) && body == want
+    }
+    let mut stop = 0u64
+    loop {
+        let (
+            image,
+            finished,
+        ) = on_disk(
+            tasks,
+            clone(base),
+            Some(stop),
+            scoped fn(root: Dir) -> Result[(), String] waits {
+                let s = open_assets(root)?
+                let _ = sweep_files(s, roots)?
+                Ok(())
+            },
+        )
+        for names_kept in [0u64, 1u64, 2u64] {
+            let _ = on_disk(
+                tasks,
+                power_cut(clone(image), names_kept),
+                None,
+                scoped fn(root: Dir) -> Result[(), String] waits {
+                    let at = "stop \(stop), names \(names_kept)"
+                    if !holds(root, "\(live)/tree/web/s", b"shared")
+                        || !holds(root, "\(live)/tree/web/f", b"live") {
+                        return Error("\(at): lost a file of the live generation")
+                    }
+                    if result.is_ok(host.stat(root, gone))
+                        && (
+                            !holds(root, "\(gone)/tree/web/s", b"shared")
+                                || !holds(root, "\(gone)/tree/web/f", b"dead")
+                        ) {
+                        return Error("\(at): the dead generation kept its name without its files")
+                    }
+                    let s = open_assets(root)?
+                    let _ = sweep_files(s, roots) ?=> |why| "\(at): retry: \(why)"
+                    same("generations/\(names(root, "generations")?)", live)?
+                    same(
+                        names(root, "blobs")?,
+                        sorted([
+                            sha256.hex_of(sha256.hash(b"shared")),
+                            sha256.hex_of(sha256.hash(b"live")),
+                        ]),
+                    )
+                },
+            )
+        }
+        if finished {
+            assert(stop > 4)
+            return
+        }
+        stop += 1
+    }
+}
+
+@test
+fn a_file_sweep_keeps_named_recent_and_pending_files(tasks: Tasks) waits {
+    let opened = scoped fn(root: Dir) -> Result[(), String] waits {
+        let _ = open_assets(root)?
+        Ok(())
+    }
+    let (take left, _) = on_disk(tasks, std.sim.fs.new(), None, opened)
+    let mut disk = take left
+    let link = sha256.hex_of(sha256.hash(b"link"))
+    result.unwrap(std.sim.fs.plant_link(mut disk, "blobs/\(link)", b"../outside"))
+    result.unwrap(std.sim.fs.plant_link(mut disk, "generations/\(link)", b"../blobs"))
+    let _ = on_disk(tasks, take disk, None, file_sweep)
+}
+
+fn file_sweep(root: Dir) -> Result[(), String] waits {
+    let mut s = open_assets(root)?
+    let shared = ("web/s", b"shared")
+    let live = stage_one(mut s, 1, [clone(shared), ("web/l", b"live")])?
+    let dead = stage_one(mut s, 2, [clone(shared), ("web/d", b"dead")])?
+    s.recent = std.set.new()
+    let recent = stage_one(mut s, 3, [("web/r", b"recent")])?
+    let open = launcher.Attempt(hi: 0, lo: 4)
+    let files: List[launcher.ManifestFile] = [asset("web/p", b"pending"), asset("web/q", b"later")]
+    let _ = asset_request(mut s, StageAssets(group(), open, ["web"], take files, 0, None))
+    let _ = asset_request(mut s, StageAssetsData(open, b"pendingla"))
+
+    let Some(part) = view option.unwrap(map.get(s.uploads, open)).part else {
+        return Error("no upload is being written")
+    }
+    let part_name = string.from(option.unwrap(string.strip_prefix(part.name, "blobs/")))
+    result.unwrap(std.file.write(root, "outside", b"outside"))
+    result.unwrap(std.file.write(root, "blobs/.part-left", b"x"))
+    result.unwrap(std.file.write(root, "blobs/README", b"x"))
+    result.unwrap(std.dir.create_dir_all(root, "generations/.stage-left/tree"))
+    let roots: List[Bytes] = [clone(bytebuf.view_inline(live, 0, 32)), digest(4)]
+    same("\(fills(sort_roots(root, roots)?))", "4.")?
+
+    let before = (names(root, "blobs")?, names(root, "generations")?)
+    let manifest = "\(generation_path(live))/manifest"
+    let mut kept: Bytes = []
+    result.unwrap(std.file.read(root, mut kept, manifest))
+    result.unwrap(std.file.write(root, manifest, b"damaged"))
+    assert(result.is_err(sort_roots(root, roots)))
+    assert(result.is_err(sweep_files(s, roots)))
+    same(names(root, "blobs")?, before.0)?
+    same(names(root, "generations")?, before.1)?
+    result.unwrap(std.file.write(root, manifest, kept))
+
+    let removed = sweep_files(s, roots)?
+    let hex = fn(content: Bytes) -> String {
+        sha256.hex_of(sha256.hash(content))
+    }
+    same(
+        names(root, "blobs")?,
+        sorted([
+            hex(b"shared"),
+            hex(b"live"),
+            hex(b"recent"),
+            hex(b"pending"),
+            take part_name,
+            "README",
+        ]),
+    )?
+    same(names(root, "generations")?, sorted([sha256.hex_of(live), sha256.hex_of(recent)]))?
+    let mut body: Bytes = []
+    result.unwrap(std.file.read(root, mut body, "outside"))
+    result.unwrap(std.file.read(root, mut body, "\(generation_path(live))/tree/web/s"))
+    same("\(body:x)", "\(b"outsideshared":x)")?
+    assert(removed == 5 && dead != live)
+    same("\(sweep_files(s, roots)?)", "0")
 }

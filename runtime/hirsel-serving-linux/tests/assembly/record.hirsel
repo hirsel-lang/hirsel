@@ -14,6 +14,7 @@ type Lab {
     clock: Clock,
     tasks: Tasks,
     run: HostExec,
+    session: Session,
     admissions: Admissions,
     packages: Packages,
     ready: Map[u64, Ready],
@@ -25,7 +26,7 @@ type Item = hcompiler.release.Object
 
 fn durable_keys(d: Dir) -> List[Hash] waits {
     let mut keys: List[Hash] = []
-    for path in ["bodies", "annexes", "groups", "archives", "values", "recipes"] {
+    for path in ["bodies", "annexes", "groups", "archives", "values"] {
         if let Error(NotFound) = host.stat(d, path) {
             continue
         }
@@ -49,7 +50,10 @@ fn snapshot(
     let mut held: List[Hash] = []
     let mut charges: List[(u64, u64)] = []
     for (a, row) in pins {
-        for ((_, h), _) in row {
+        for ((kind, h), _) in row {
+            if kind == Some(3) {
+                continue
+            }
             if a == id {
                 list.push(mut held, h)
             }
@@ -75,7 +79,7 @@ fn snapshot(
 
 fn issue(mut l: Lab, take request: platform.launcher.Request) -> List[Event] waits {
     let mut log: List[Sample] = []
-    let durable = durable_keys(l.dir)
+    let root = l.dir
     let ctx = Context(
         root: l.dir,
         clock: l.clock,
@@ -85,29 +89,29 @@ fn issue(mut l: Lab, take request: platform.launcher.Request) -> List[Event] wai
         cache: "",
         toolchain: [0; 32],
         packed_compiler: [0; 32],
+        log: scoped fn(why: String) waits {
+            fail(why)
+        },
         observe: scoped fn(
             point: AdmissionPoint,
             id: Attempt,
             pins: Reservations,
             active: Transfers,
             keys: List[ObjectKey],
-        ) {
+        ) waits {
+            if let Installed = point {
+                // The model names the closure of a recipe, never the recipe.
+                if keys[0].kind == 3 {
+                    return
+                }
+            }
             let op = match point {
                 Reserved => "Reserve",
                 MissingSet => "Lack",
-                CheckedClosure => "Admit"
+                CheckedClosure => "Admit",
+                Installed => "Sync",
             }
-            let mut s = snapshot(op, id, active.pins, active, durable)
-            if let Some(row) = map.get(pins, id) {
-                for ((_, hash), _) in row {
-                    if !list.contains(s.pins, hash) {
-                        list.push(mut s.pins, hash)
-                    }
-                    if !list.contains(s.held, hash) {
-                        list.push(mut s.held, hash)
-                    }
-                }
-            }
+            let mut s = snapshot(op, id, pins, active, durable_keys(root))
             for k in keys {
                 list.push(mut s.want, k.digest)
             }
@@ -115,8 +119,9 @@ fn issue(mut l: Lab, take request: platform.launcher.Request) -> List[Event] wai
         },
     )
     let events = result
-        .unwrap(dispatch(
+        .unwrap(perform(
         ctx,
+        mut l.session,
         mut l.admissions,
         mut l.packages,
         mut l.ready,
@@ -130,7 +135,7 @@ fn issue(mut l: Lab, take request: platform.launcher.Request) -> List[Event] wai
 }
 
 fn observe(l: Lab, op: String, id: Attempt) -> Sample waits {
-    snapshot(op, id, l.uploads.pins, l.uploads, durable_keys(l.dir))
+    snapshot(op, id, l.session.reservations, l.uploads, durable_keys(l.dir))
 }
 
 fn open_attempt(mut l: Lab, id: Attempt, recipe: Item) waits {
@@ -181,7 +186,7 @@ fn chunk(mut l: Lab, id: Attempt, annex: Item, start: u64, end: u64) waits {
 }
 
 fn released(l: Lab) waits {
-    assert(map.len(l.uploads.pins) == 0 && map.len(l.uploads.rows) == 0)
+    assert(map.len(l.uploads.rows) == 0)
     let mut entries: List[std.dir.Entry] = []
     result.unwrap(std.dir.list(l.dir, mut entries, None))
     for entry in entries {
@@ -189,19 +194,19 @@ fn released(l: Lab) waits {
     }
 }
 
+fn name_of(items: List[Item], hash: Hash) -> String {
+    for i in 0u64 .. 3 {
+        if items[i].digest == hash {
+            return clone(["shared", "left", "right"][i])
+        }
+    }
+    fail("unmodelled key")
+}
+
 fn names(items: List[Item], hashes: List[Hash]) -> String {
     let mut keys: List[String] = []
     for h in hashes {
-        let name = if h == items[0].digest {
-            "shared"
-        } else if h == items[1].digest {
-            "left"
-        } else if h == items[2].digest {
-            "right"
-        } else {
-            fail("unmodelled key")
-        }
-        list.push(mut keys, "\"\(name)\"")
+        list.push(mut keys, "\"\(name_of(items, h))\"")
     }
     let mut joined = ""
     string.join(mut joined, keys, ",")
@@ -234,7 +239,7 @@ fn project(items: List[Item], log: List[Sample]) -> String {
             charged += amount
         }
         string.push(mut out, "{\"index\":\(i),\"op\":\"\(s.op)\"")
-        if s.op != "Crash" && s.op != "Restart" {
+        if s.op != "Crash" && s.op != "Restart" && s.op != "Collect" {
             string.push(mut out, ",\"client\":\(client)")
         }
         match s.op {
@@ -261,6 +266,10 @@ fn project(items: List[Item], log: List[Sample]) -> String {
                 )
             },
             "Admit" => assert(parts[client] == client + 1),
+            "Sync" | "Collect" => {
+                assert(list.len(s.want) == 1)
+                string.push(mut out, ",\"key\":\"\(name_of(items, s.want[0]))\"")
+            },
             "Retry" => {
                 parts[client] = 0;
                 offsets[client] = 0
@@ -312,6 +321,7 @@ fn trace(mut l: Lab, mode: String, input: Stdin, output: Stdout) waits {
                 fail("expected truncation")
             }
             assert(a == id)
+            assert(list.is_empty(issue(mut l, Release(id))))
             let refusal = observe(l, "Refuse", a)
             list.push(mut l.log, take refusal)
             assert(list.is_empty(issue(mut l, Release(other))))
@@ -320,6 +330,7 @@ fn trace(mut l: Lab, mode: String, input: Stdin, output: Stdout) waits {
         } else {
             assert(mode == "aborted")
             result.unwrap(disconnect(l.dir, mut l.uploads))
+            l.session = session()
             let aborted = observe(l, "Disconnect", id)
             list.push(mut l.log, take aborted)
             l.admissions = admissions(limits())
@@ -342,7 +353,39 @@ fn trace(mut l: Lab, mode: String, input: Stdin, output: Stdout) waits {
     }
     assert(a == id && h == raw_hash(left[2].digest))
     released(l)
+    if mode == "aborted" {
+        collect_abandoned(mut l, id, other, right[2])
+    }
     result.unwrap(stdout.write(output, project(items, l.log)))
+}
+
+// The host abandons the admitted attempt, and another attempt reserves the shared object
+// between the fence and the sweep.
+fn collect_abandoned(mut l: Lab, id: Attempt, other: Attempt, recipe: Item) waits {
+    assert(list.is_empty(issue(mut l, Release(id))))
+    let abandoned = observe(l, "Disconnect", id)
+    list.push(mut l.log, take abandoned)
+    let Fenced = issue(mut l, CollectBegin)[0] else {
+        fail("missing Fenced")
+    }
+    open_attempt(mut l, other, recipe)
+    let before = durable_keys(l.dir)
+    host.sleep_until_wall(l.clock, host.wall_ms(l.clock) + 20)
+    // The abandoned recipe goes with the one object that only it names.
+    let Collected(2) = issue(mut l, Collect([], 0))[0] else {
+        fail("the sweep did not remove two objects")
+    }
+    let mut sweep = observe(l, "Collect", id)
+    for key in before {
+        if !list.contains(sweep.durable, key) {
+            list.push(mut sweep.want, key)
+        }
+    }
+    list.push(mut l.log, take sweep)
+    assert(list.is_empty(issue(mut l, Release(other))))
+    let closed = observe(l, "Disconnect", other)
+    list.push(mut l.log, take closed)
+    released(l)
 }
 
 fn recover_and_check(mut l: Lab) waits {
@@ -358,16 +401,18 @@ pub fn main(
     run: HostExec,
     input: Stdin,
     output: Stdout,
+    _: Stderr,
 ) -> Result[(), Exit] waits {
     let mut l = Lab(
         dir: root,
         clock,
         tasks,
         run,
+        session: session(),
         admissions: admissions(limits()),
         packages: packages(),
         ready: map.new(),
-        uploads: Transfers(rows: map.new(), pins: map.new()),
+        uploads: Transfers(rows: map.new()),
         log: [],
     )
     trace(mut l, option.unwrap(args.get(argv, 0)), input, output)
