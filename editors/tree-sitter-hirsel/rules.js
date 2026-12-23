@@ -124,9 +124,13 @@ module.exports = (name, entry, data = false) => grammar({
     ),
     _function_header: $ => seq(
       optional($.generic_parameters), field('parameters', $.parameters),
-      optional($._return_type), optional('waits'), optional('noalloc'), optional($.where_clause),
+      optional(choice($._return_type, $._origin_return_type)), optional('waits'), optional('noalloc'), optional($.where_clause),
     ),
     _return_type: $ => seq('->', field('return_type', $.type)),
+    _origin_return_type: $ => seq('->', field('return_type', alias($._origin_type, $.type))),
+    _origin_type: $ => seq($._type_atom, $.origin_anchor),
+    // The one selector is `source`, which stays an ordinary name everywhere else.
+    origin_anchor: $ => seq('in', field('selector', $.identifier), '(', field('parameter', $.identifier), ')'),
     parameters: $ => seq('(', commaList($.parameter), ')'),
     parameter: $ => seq(optional($._mode), field('name', choice($.identifier, '_')), ':', field('type', $.type)),
     _mode: $ => choice('take', 'mut', 'bytes', $.steps_mode),
