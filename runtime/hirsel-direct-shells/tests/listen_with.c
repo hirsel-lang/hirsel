@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "tls_api.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -5,11 +6,18 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <sched.h>
+#include <semaphore.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <unistd.h>
 
 typedef struct { Word value, error, written; uint8_t status, family; Word hi, lo; uint16_t port; } Address;
 extern Address hirsel_core_host_listen(Word, Word, uint8_t, Word, Word, uint16_t, uint16_t, Word);
 extern Address hirsel_core_host_accept(Word, Word, uint8_t, Word, Word, Word);
+extern Word hirsel_core_direct_reactor(Word, Word, Word *);
+extern Word hirsel_core_io_watch(Word, Word *, Word, Word, Word, Word);
+extern void hirsel_core_io_unwatch(Word, Word *);
 extern Word __real_hirsel_core_host_setsockopt(Word, Word, Word, Word, Word);
 extern Outcome __real_hirsel_core_poll_port(Word, Word, Word);
 extern Word __real_hirsel_core_host_accept4(Word, Word, Word, Word);
@@ -322,6 +330,59 @@ static uint8_t provider(Word ctx, Word *out, Word *input) {
     return 0;
 }
 
+typedef struct {
+    Word ctx, fd, ticket[10];
+    sem_t armed;
+    atomic_bool done;
+} Watch;
+
+static void *arm(void *arg) {
+    Watch *w = arg;
+    assert(!sched_setscheduler(0, SCHED_IDLE, &(struct sched_param){0}));
+    assert(!hirsel_core_io_watch(w->ctx, w->ticket, w->fd, 1, 0, 0));
+    assert(!sem_post(&w->armed));
+    while (!atomic_load(&w->done)) {}
+    return NULL;
+}
+
+static void rebind(Word ctx) {
+    Word snapshot[6];
+    assert(!hirsel_core_direct_reactor(ctx, 0, snapshot));
+    Address a = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, 0, 4, 0);
+    assert(!a.status && !a.error && a.port);
+    Watch w = {.ctx = ctx, .fd = observed};
+    assert(!sem_init(&w.armed, 0, 0));
+    cpu_set_t saved, one;
+    assert(!sched_getaffinity(0, sizeof saved, &saved));
+    CPU_ZERO(&one);
+    CPU_SET(sched_getcpu(), &one);
+    assert(!sched_setaffinity(0, sizeof one, &one));
+    pthread_t thread;
+    assert(!pthread_create(&thread, NULL, arm, &w));
+    // The idle armer loses its only CPU when it wakes the closer.
+    assert(!sem_wait(&w.armed));
+    assert(w.ticket[4]);
+    hirsel_core_io_unwatch(ctx, w.ticket);
+    hirsel_core_socket_drop(ctx, a.value);
+    Address b = hirsel_core_host_listen(ctx, 2, 0, 0, loopback, a.port, 4, 0);
+    atomic_store(&w.done, true);
+    assert(!sched_setaffinity(0, sizeof saved, &saved));
+    assert(!pthread_join(thread, NULL) && !sem_destroy(&w.armed));
+    assert(!b.status && !b.error && b.port == a.port);
+    hirsel_core_socket_drop(ctx, b.value);
+    printf("Immediate listener rebind on backend %lu passed\n", snapshot[0]);
+}
+
+static uint8_t ring_rebind(Word ctx, Word cfg, Word out) {
+    (void)cfg;
+    (void)out;
+    Word rc = hirsel_core_direct_reactor(ctx, 1, NULL);
+    if (rc == (Word)-ENOSYS || rc == (Word)-EPERM || rc == (Word)-EOPNOTSUPP) return 0;
+    assert(!rc);
+    rebind(ctx);
+    return 0;
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)cfg;
     (void)out;
@@ -356,6 +417,7 @@ static uint8_t exercise(Word ctx, Word cfg, Word out) {
     Outcome idle = hirsel_core_port_next(ctx, port, 0);
     assert(!ok(idle) && !idle.written);
     hirsel_core_socket_drop(ctx, live_listener.value);
+    rebind(ctx);
     return 0;
 }
 
@@ -365,5 +427,6 @@ int main(void) {
     rule[11] = 0;
     Word input[40] = {4194304, [5]=2, [7]=(Word)grant, [8]=1, [9]=(Word)rule, [10]=2};
     assert(!hirsel_core_os_run(input, 0, exercise));
+    assert(!hirsel_core_os_run(input, 0, ring_rebind));
     puts("Direct listen_with live and served options passed");
 }

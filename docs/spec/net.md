@@ -2015,12 +2015,9 @@ window's first message, and treats it this way:
 
 **Teardown.** Retirement (NET-16) works the same way on both backends. The host removes the
 socket's readiness watch, closes its descriptor and frees its pool, and then emits the
-retirement event. These steps run without waiting for a completion. On io_uring the removal is a
-poll-remove submission, and a cancelled poll gives up its reference to the file through task
-work (`io_uring/poll.c:380-385`). So the kernel socket and its bound endpoint can outlive the
-close briefly. The pool does not depend on them. Retirement therefore does not promise that
-the endpoint is free. A bind of the same fixed port just after a drop can get the kernel's
-refusal, `InUse`, which is delivered as any bind error is.
+retirement event. These steps run without waiting for a completion. On Linux, a readiness
+watch holds no socket reference past close, so the last close releases the endpoint subject
+to the kernel's ordinary bind rules.
 
 A move of a standalone socket removes its watch on the old poller and adds it on the new one.
 It carries every filled slot not yet delivered, and the cursor of a partly delivered record. A
