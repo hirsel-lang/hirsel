@@ -62,7 +62,7 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0084, 0x0085 | Prepared rows, activation rewrites | PREPARED | 1 | 16,715,784 |
 | 0x0086, 0x0087 | Metadata, entry op | ROUND | 1 | 1,048,832 and 16,715,784 respectively |
 | 0x0088, 0x0089 | Metadata, step | STEPS | 1 | 1,048,832 and 16,715,784 respectively |
-| 0x008C | Round history (v2, with read provenance) | SCRUB | 1 | §11.17 |
+| 0x008C | Round history and coverage (v3) | SCRUB | 1 | §11.17 |
 | 0x008B | Migrate source map | PREPARED | 1 | 1,048,832 (§13.10a) |
 | 0x0090 | MARK | CHECKPOINT entry after LINK | 1 | 8,213 |
 | 0x00A0 | HEAD | Head object after HEADER | 1 | 136 |
@@ -73,6 +73,8 @@ All integers are little-endian unless marked BE. "str" means a u16 length follow
 | 0x0100–0x0105 | ATTACH, INDEX, TERM, REG, XINDEX, FOOTER | Head and host stream objects (§12.11.2) | 1 | 528, 727,480, 32, 1,048,576, 16,777,216 and 32 respectively |
 | 0x0020, 0x0030, 0x0050, 0x0060 | Reserved | Never assigned to new frames | — | Extension rules below |
 | 0x0110, 0x0111 | Retired (format 21's archive head and index) | Never assigned to new frames | — | An unknown kind |
+
+`SCRUB` is advisory. Role 11 binds the StoreId and next round number. A single sealed frame at offset 72 contains a little-endian u16 version 3 followed by the codec encoding of `ScrubRecord`. It holds the round history, pread totals, target interval and optional latest proof. The proof holds the directory witness, captured journal upper bound, round, up to 1,024 ordered range digests and one open frame cursor. Each range covers up to `1 + floor(file_count / 1022)` adjacent entries. Packs and segments form separate ranges. A fragmented partial save drops any excess ranges and rechecks them. A complete inventory fits at any file count. The file limit is 64 KiB. No older record supplies credit. See STORE-SPEC §11.17.
 
 <a id="directory-recovery"></a>
 

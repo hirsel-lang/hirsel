@@ -7,11 +7,7 @@ type Upkeep {
     swept: u64,
     retaining: bool,
     scrubbing: bool,
-    tour: Option[store.Scrub],
-    tour_from: u64,
-    tour_start_version: u64,
-    tour_started_ms: u64,
-    tour_faults: u64,
+    pacer: Option[store.ScrubPacer],
     tours: u64,
     scrub_faults: u64,
     walking: bool,
@@ -39,11 +35,7 @@ fn upkeep(take policy: operator.UpkeepPolicy) -> Upkeep {
         swept: 0u64,
         retaining: true,
         scrubbing: true,
-        tour: None,
-        tour_from: 0u64,
-        tour_start_version: 0u64,
-        tour_started_ms: 0u64,
-        tour_faults: 0u64,
+        pacer: None,
         tours: 0u64,
         scrub_faults: 0u64,
         walking: true,
@@ -330,77 +322,52 @@ fn upkeep_scrub[G: send, H: shareable + inert + send](
     if !hd.upkeep.scrubbing {
         return Ok(false)
     }
-    let running = match replace(mut hd.upkeep.tour, None) {
-        Some(take tour) => take tour,
-        None => {
-            let started_ms = store.keyed_time(hd.db)
-            if started_ms < hd.upkeep.tour_from {
+    let now = host.wall_ms(store.claim_clock(hd.db))
+    if let None = hd.upkeep.pacer {
+        match store.begin_upkeep_scrub(
+            hd.db,
+            now,
+            hd.upkeep.policy.rest_ms,
+            hd.upkeep.policy.scrub_bytes,
+        ) {
+            Ok(take pacer) => {
+                hd.upkeep.pacer = Some(take pacer)
+            },
+            Error(Poisoned(e)) => return Error(Poisoned(e)),
+            Error(_) => {
+                hd.upkeep.scrubbing = false
                 return Ok(false)
-            }
-            // Read through the device (O_DIRECT, falling back only if unsupported) to verify on-disk bytes rather than page cache.
-            match store.begin_maintenance_scrub(mut hd.db, started_ms) {
-                Ok(take tour) => {
-                    hd.upkeep.tour_start_version = store.main_commit_version(hd.db)
-                    hd.upkeep.tour_started_ms = started_ms
-                    hd.upkeep.tour_faults = 0u64
-                    take tour
-                },
-                Error(Poisoned(e)) => return Error(Poisoned(e)),
-                Error(_) => {
-                    hd.upkeep.scrubbing = false
-                    return Ok(false)
-                },
-            }
-        },
+            },
+        }
     }
-    let mut tour = take running
-    match store.scrub_step(mut tour, hd.upkeep.policy.scrub_bytes) {
+    let stepped = match hd.upkeep.pacer {
+        Some(mut pacer) => store.scrub_pacer_step(mut pacer, mut hd.db, now),
+        None => return Ok(false),
+    }
+    match take stepped {
         Ok(report) => {
-            let found = list.len(report.faults)
-            hd.upkeep.tour_faults = int.saturating_add(hd.upkeep.tour_faults, found)
-            hd.upkeep.scrub_faults = int.saturating_add(hd.upkeep.scrub_faults, found)
-            if let Some(_) = report.next {
-                hd.upkeep.tour = Some(take tour)
-            } else {
-                let _ = take tour
-                hd.upkeep.tours += 1u64
-                let now_ms = store.keyed_time(hd.db)
-                let _ = store.record_scrub_round(
-                    hd.db,
-                    report.generation,
-                    hd.upkeep.tour_start_version,
-                    store.main_commit_version(hd.db),
-                    hd.upkeep.tour_started_ms,
-                    now_ms,
-                    report.checked,
-                    hd.upkeep.tour_faults,
-                    true,
-                    report.provenance,
-                )
-                if let Some(next) = int.checked_add(now_ms, hd.upkeep.policy.rest_ms) {
-                    hd.upkeep.tour_from = next
-                } else {
-                    hd.upkeep.scrubbing = false
-                }
+            hd.upkeep.scrub_faults = report.status.total_faults
+            hd.upkeep.tours = report.status.tours_completed
+            if let Some(ticket) = report.repair {
+                hd.last = Some(ticket)
+                close_group(mut hd)?
             }
-            if found != 0 {
-                match store.scrub_repair(mut hd.db) {
-                    Ok(Some(ticket)) => {
-                        hd.last = Some(ticket)
-                        close_group(mut hd)?
-                    },
-                    Ok(None) => (),
-                    Error(Poisoned(e)) => return Error(Poisoned(e)),
-                    Error(_) => (),
-                }
-            }
-            Ok(true)
+            Ok(report.stepped)
         },
         Error(Poisoned(e)) => Error(Poisoned(e)),
         Error(_) => {
+            hd.upkeep.pacer = None
             hd.upkeep.scrubbing = false
             Ok(false)
         },
+    }
+}
+
+fn stop_upkeep_scrub[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits {
+    if let Some(take running) = replace(mut hd.upkeep.pacer, None) {
+        let mut pacer = take running
+        let now = host.wall_ms(store.claim_clock(hd.db))
+        let _ = store.scrub_pacer_stop(mut pacer, hd.db, now)
     }
 }
 

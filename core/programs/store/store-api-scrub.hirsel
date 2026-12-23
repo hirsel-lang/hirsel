@@ -9,6 +9,7 @@ pub opaque type Scrub {
     remaining: u64,
     // Live journal segments captured at tour begin: (seq, min_acked_end).
     segments: List[(u64, u64)],
+    successor: bool,
     seg_position: u64,
     seg_at: u64,
     seg_open: Option[manifest.ScrubSegmentInput],
@@ -17,6 +18,11 @@ pub opaque type Scrub {
     at: u64,
     open: Option[manifest.ScrubInput],
     checked: u64,
+    reads: u64,
+    read_bytes: u64,
+    covered: List[Option[ScrubMark]],
+    resumed_bytes: u64,
+    cursor: Option[ScrubCursor],
     // The generation's frame records: the pointer each reachable frame must
     // match. A persistent share, so taking it copies nothing.
     known: manifest.PageLocations,
@@ -45,18 +51,9 @@ pub type ScrubReport: send {
     faults: List[Fault]
 }
 
-pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error] {
-    begin_scrub_with_mode(mut db, Device)
-}
-
-pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error] {
-    // A tour reads the installed packs. A cut in flight or a queued removal
-    // of a name it leases holds that name (STORE-SPEC TEND-7).
-    healthy(db)?
-    if !is_disk(db) {
-        return Error(NotFound)
-    }
-    let next_stamp = (catalog.stamp_after(pages.holder_next_node(db.holders)))?
+fn scrub_inventory(
+    db: Db,
+) -> Result[(List[manifest.ScrubPack], List[u64], List[(u64, u64)], Option[(u64, u64)]), Error] {
     let (
         take packs,
         take seqs,
@@ -103,27 +100,6 @@ pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error
             Ok((take packs, take seqs))
         },
     )?
-    let mut ids = 0u64
-    let mut objects: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
-    for row in packs {
-        if let Some(ref) = row.object {
-            let pack = option
-                .unwrap(manifest.disk_index_get(
-                manifest.pack_locations(disk_state(db).packs).packs,
-                row.seq,
-            ))
-            let (
-                take revised,
-                _,
-            ) = std.omap.insert_owned(
-                mut ids,
-                take objects,
-                row.seq,
-                pages.TieredPagerPack(inventory: clone(pack), object: Some(ref)),
-            )
-            objects = take revised
-        }
-    }
     let (take segments, segment_lease) = if let Some(_) = disk_directory(disk_state(db)) {
         let first_live = journal.first_live(disk_state(db).retention)
         let last_live = file_seq(db)
@@ -157,6 +133,43 @@ pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error
         (take captured_segments, span)
     } else {
         (list.new(), None)
+    }
+    Ok((take packs, take seqs, take segments, segment_lease))
+}
+
+pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error] {
+    begin_scrub_with_mode(mut db, Device)
+}
+
+pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error] {
+    // A tour reads the installed packs. A cut in flight or a queued removal
+    // of a name it leases holds that name (STORE-SPEC TEND-7).
+    healthy(db)?
+    if !is_disk(db) {
+        return Error(NotFound)
+    }
+    let next_stamp = (catalog.stamp_after(pages.holder_next_node(db.holders)))?
+    let (take packs, take seqs, take segments, segment_lease) = scrub_inventory(db)?
+    let mut ids = 0u64
+    let mut objects: std.omap.OMap[u64, pages.TieredPagerPack] = std.omap.new()
+    for row in packs {
+        if let Some(ref) = row.object {
+            let pack = option
+                .unwrap(manifest.disk_index_get(
+                manifest.pack_locations(disk_state(db).packs).packs,
+                row.seq,
+            ))
+            let (
+                take revised,
+                _,
+            ) = std.omap.insert_owned(
+                mut ids,
+                take objects,
+                row.seq,
+                pages.TieredPagerPack(inventory: clone(pack), object: Some(ref)),
+            )
+            objects = take revised
+        }
     }
     let lease = arc
         .new(manifest.ScrubLease(objects: take objects, packs: take seqs, segments: segment_lease))
@@ -215,6 +228,7 @@ pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error
         position: 0,
         remaining: remaining,
         segments: take segments,
+        successor: false,
         seg_position: 0,
         seg_at: 0,
         seg_open: None,
@@ -223,6 +237,11 @@ pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error
         at: 0,
         open: None,
         checked: 0,
+        reads: 0,
+        read_bytes: 0,
+        covered: list.new(),
+        resumed_bytes: 0,
+        cursor: None,
         known: manifest.share_page_locations(manifest.pack_locations(disk_state(db).packs)),
         lease: take lease,
         damage: take damage,
@@ -367,6 +386,10 @@ fn scrub_attempt(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] wai
     while (tour.remaining > 0 || tour.seg_position < list.len(tour.segments))
         && (spent == 0 || spent < budget) forever {
         if tour.remaining > 0 {
+            if scrub_covered(tour, tour.position) {
+                scrub_finish_pack(mut tour)?
+                continue
+            }
             match scrub_next(mut tour, mut spent) {
                 Ok(()) => (),
                 Error(Corrupt(take fault)) => {
@@ -392,6 +415,10 @@ fn scrub_attempt(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] wai
                 Error(take problem) => return Error(take problem),
             }
         } else {
+            if scrub_covered(tour, list.len(tour.packs) + tour.seg_position) {
+                scrub_finish_segment(mut tour)?
+                continue
+            }
             match scrub_next_segment(mut tour, mut spent) {
                 Ok(()) => (),
                 Error(Corrupt(take fault)) => {
@@ -448,6 +475,7 @@ fn scrub_mark_segment_damaged(tour: Scrub) {
 fn scrub_finish_pack(mut tour: Scrub) -> Result[(), Error] waits {
     if let Some(take reading) = replace(mut tour.open, None) {
         let manifest.ScrubInput(input: take input, ..) = take reading
+        scrub_close_io(mut tour, input)
         format.close_scrub_input(take input)?
     }
     tour.remaining -= 1
@@ -462,6 +490,7 @@ fn scrub_finish_pack(mut tour: Scrub) -> Result[(), Error] waits {
 fn scrub_finish_segment(mut tour: Scrub) -> Result[(), Error] waits {
     if let Some(take reading) = replace(mut tour.seg_open, None) {
         let manifest.ScrubSegmentInput(input: take input, ..) = take reading
+        scrub_close_io(mut tour, input)
         format.close_scrub_input(take input)?
     }
     tour.seg_position += 1u64
@@ -518,6 +547,7 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
         let header_raw = match manifest.scrub_prefix(mut input, path, 0u64, 72u64, mut spent) {
             Ok(take raw) => take raw,
             Error(take problem) => {
+                scrub_close_io(mut tour, input)
                 let _ = format.close_scrub_input(take input)
                 return Error(take problem)
             },
@@ -531,14 +561,16 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
         ) {
             Ok(h) => h,
             Error(take problem) => {
+                scrub_close_io(mut tour, input)
                 let _ = format.close_scrub_input(take input)
                 return Error(take problem)
             },
         }
-        let has_successor = tour.seg_position + 1u64 < list.len(tour.segments)
+        let has_successor = tour.successor || tour.seg_position + 1u64 < list.len(tour.segments)
         let end = match scrub_segment_end(dir, tour.store, seq, min_end, has_successor) {
             Ok(value) => value,
             Error(take problem) => {
+                scrub_close_io(mut tour, input)
                 let _ = format.close_scrub_input(take input)
                 return Error(take problem)
             },
@@ -554,6 +586,18 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
             end,
         ))
         tour.seg_at = 72u64
+        if let Some(cursor) = view tour.cursor {
+            if let Some(mut reading) = tour.seg_open {
+                let mark = scrub_segment_mark(seq, min_end, end, format.scrub_file(reading.input))
+                if cursor.file == mark && cursor.at <= end {
+                    tour.seg_at = cursor.at
+                    reading.unknown_room = cursor.unknown_room
+                    tour.checked = int.saturating_add(tour.checked, cursor.at)
+                    tour.resumed_bytes = cursor.at
+                    spent -= 72
+                }
+            }
+        }
         return Ok(())
     }
     let at = tour.seg_at
@@ -565,6 +609,17 @@ fn scrub_next_segment(mut tour: Scrub, mut spent: u64) -> Result[(), Error] wait
         tour.seg_at = end
         Ok(())
     } else {
+        if list.len(tour.covered) > 0 {
+            if let Some(reading) = view tour.seg_open {
+                let mark = scrub_segment_mark(
+                    seq,
+                    min_end,
+                    reading.end,
+                    format.scrub_file(reading.input),
+                )
+                tour.covered[list.len(tour.packs) + tour.seg_position] = Some(mark)
+            }
+        }
         scrub_finish_segment(mut tour)
     }
 }
@@ -580,12 +635,17 @@ fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
             let Some(d) = tour.d else {
                 return Error(Lost)
             }
-            manifest.checkpoint_pack_pointers(
+            let mut io = (tour.reads, tour.read_bytes)
+            let pointers = manifest.checkpoint_pack_pointers(
+                mut io,
                 d,
                 tour.store,
                 option.unwrap(tour.known.checkpoint),
                 seq,
-            )?
+            )
+            tour.reads = io.0
+            tour.read_bytes = io.1
+            (take pointers)?
         } else {
             manifest.scrub_pack_pointers(tour.known, seq)?
         }
@@ -619,15 +679,28 @@ fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
             } else {
                 journal.journal_input(take opened, false)?
             }
-            let header = manifest.disk_read_header(
+            let raw = match manifest.scrub_prefix(mut input, path, 0, 72, mut spent) {
+                Ok(take raw) => take raw,
+                Error(take problem) => {
+                    scrub_close_io(mut tour, input)
+                    return Error(take problem)
+                },
+            }
+            let header = match manifest.disk_read_header(
                 path,
-                manifest.scrub_prefix(mut input, path, 0, 72, mut spent)?,
+                raw,
                 3,
                 Some(seq),
                 Some(tour.store),
-            )?
-            // The HEADER's class is the MANIFEST row's, as on open.
+            ) {
+                Ok(header) => header,
+                Error(take problem) => {
+                    scrub_close_io(mut tour, input)
+                    return Error(take problem)
+                },
+            }
             if header.class != class {
+                scrub_close_io(mut tour, input)
                 return Error(format.disk_fault(path, 0, Header))
             }
             (take path, take input, header.context, source)
@@ -647,6 +720,23 @@ fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
             )?,
         )
         tour.at = 72
+        if let Some(cursor) = view tour.cursor {
+            if let Some(prefix) = view cursor.prefix {
+                if let Some(mut reading) = tour.open {
+                    let mark = scrub_pack_mark(
+                        tour.packs[tour.position],
+                        format.scrub_file(reading.input),
+                    )
+                    if cursor.file == mark
+                        && manifest.scrub_resume_prefix(mut reading, prefix, cursor.at) {
+                        tour.at = cursor.at
+                        tour.checked = int.saturating_add(tour.checked, cursor.at)
+                        tour.resumed_bytes = cursor.at
+                        spent -= 72
+                    }
+                }
+            }
+        }
         return Ok(())
     }
     let at = tour.at
@@ -662,6 +752,15 @@ fn scrub_next(mut tour: Scrub, mut spent: u64) -> Result[(), Error] waits {
         tour.at = end
         Ok(())
     } else {
+        if list.len(tour.covered) > 0 {
+            if let Some(reading) = view tour.open {
+                let mark = scrub_pack_mark(
+                    tour.packs[tour.position],
+                    format.scrub_file(reading.input),
+                )
+                tour.covered[tour.position] = Some(mark)
+            }
+        }
         scrub_finish_pack(mut tour)
     }
 }

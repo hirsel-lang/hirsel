@@ -132,7 +132,7 @@ Sets the byte budget of an idle scrub step. The last indivisible unit may exceed
 
 Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in milliseconds. The default is 3600000 and the range is 1 through 18446744073709551615.
 
-Sets the rest after a completed scrub or index walk. A next start outside the Store clock range ends that job for this open. Refuses zero and values outside the input type.
+Sets the interval between clean scrub tours and the rest after an index walk. Directory scrub honors the interval across restart, measured from the oldest bytes checked in the clean tour. An interruption younger than the interval can resume from saved coverage. A Place that sleeps past the deadline takes one slice when next idle. Scrub never wakes it. A next start outside the clock range ends that job for this open. Refuses zero and values outside the input type.
 
 <a id="place-upkeep-project-commits"></a>
 
@@ -270,7 +270,7 @@ Store binds this `u64` at open. Directory paced tours. Required from the Store o
 
 ## `store.scrub.round_history`
 
-Store binds this `u64` at open. Directory. Defaults to 64 recent rounds. Accepts zero through 64. The next recorded round trims the history and retains the last clean round separately.
+Store binds this `u64` at open. Directory. Defaults to 64 recent rounds. Accepts zero through 64. The next recorded round trims the history and retains the last clean round separately. Zero still retains restart evidence. Use `hirsel store stats DIR` to see checked bytes, preads, bytes returned, last save and whether work is overdue. Missing or invalid history makes a scan due. For a block-level clone that preserves inode numbers and modification times, discard the advisory `SCRUB` file on the stopped copy before opening it. See [Store scrub](../core/programs/store/STORE-SPEC.md#1117-scrub).
 
 <a id="store-scrub-repair-round-bytes"></a>
 
