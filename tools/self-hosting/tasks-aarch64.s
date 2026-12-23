@@ -729,6 +729,10 @@
     b.cs .Ltlr_chg_ovf
     and x25, x25, #-8
     b .Ltlr_chg_done
+.Ltlr_ovf:
+    // The allocator refuses an overflow with the room its budget has.
+    mov x2, #8
+    mov x3, x5
 .Ltlr_chg_ovf:
     mov x5, #1
     mov x25, #-1
@@ -780,14 +784,9 @@
     ldp x20, x21, [sp, #16]
     ldp x30, x19, [sp], #112
     RETURN
-.Ltlr_ovf:
-    mov x2, #-1
-    mov x3, xzr
-    b .Ltlr_raise
 .Ltlr_oom:
     ldr x2, [sp, #72]
     ldr x3, [sp, #80]
-.Ltlr_raise:
     mov x0, x28
     mov x1, xzr
     IMPORT

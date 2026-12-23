@@ -837,6 +837,9 @@
     jb .Ltlr_chg_ovf
     and rax, -8
     jmp .Ltlr_chg_done
+.Ltlr_ovf:
+    # The allocator refuses an overflow with the room its budget has.
+    mov r10d, 8
 .Ltlr_chg_ovf:
     mov QWORD PTR [rsp], 1
     mov rax, -1
@@ -904,9 +907,6 @@
     add rsp, 120
     xor edx, edx
     ret
-.Ltlr_ovf:
-    mov QWORD PTR [rsp+24], -1
-    mov QWORD PTR [rsp+32], 0
 .Ltlr_oom:
     mov rdi, r14
     xor esi, esi
