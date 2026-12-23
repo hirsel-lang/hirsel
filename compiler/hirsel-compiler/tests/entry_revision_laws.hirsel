@@ -218,3 +218,152 @@ fn a_program_entry_waits_undeclared_beside_its_tests() {
         }
     }
 }
+
+const STARTUP_RUNNER: String =
+    #|fn bound_startup() -> FrozenBytes { fail("unbound") }
+    #|pub fn store_place[G, H](_g: G, _h: H) -> FrozenBytes { bound_startup() }
+    #|pub fn launch_factory(_clock: u64, _p: StaticFn[fn() -> u64], _s: StaticFn[fn() -> u64], _startup: StaticFn[fn() -> FrozenBytes], _serve: StaticFn[fn() -> u64]) {}
+    #|
+
+fn startup_launch(descriptor: String) -> String {
+    "runner.launch_factory(0, code.describe(place), code.describe(place), \(descriptor), code.describe(place))\n"
+}
+
+fn startup_module(launch: String, data: String, call: String) -> source.syntax.Module {
+    let source = "fn place() -> u64 { 1 }\nfn alpha() -> FrozenBytes { b\"a\" }\nfn beta() -> FrozenBytes { b\"\(data)\" }\nfn shared() -> FrozenBytes { runner.store_place(0u64, 1u64) }\nfn main() -> u64 {\n    \(launch)\n    \(call)\n}\n"
+    result
+        .unwrap(scope_read(
+        [
+            scope_package("app@1", "app", [("runner", 3u32)]),
+            scope_package("runner@1", "runner", []),
+        ],
+        ["runner.runner", "main"],
+        [(3u32, ["runner"], clone(STARTUP_RUNNER)), (2u32, ["main"], take source)],
+    ))
+}
+
+fn startup_keys(
+    mut saved: check.Checkpoint,
+    mut rows: check.BodyRows,
+    name: String,
+    data: String,
+) -> (Inline[u32, 8], Bytes) {
+    let mut m = startup_module(
+        startup_launch("code.describe(\(name))"),
+        data,
+        "let raw = shared()\n    list.len(bytebuf.as_bytes(raw))",
+    )
+    let mut count = 0u64
+    let c = match check.check_checkpoint_counted(mut saved, mut m, None, mut count) {
+        Ok(take checked) => take checked,
+        Error(errors) => fail(clone(errors[0].message)),
+    }
+    let caller = wf_fn_index(m, "shared")
+    let mut instance = list.len(m.functions)
+    for (id, _) in c.function_args {
+        if check.spelled(m, m.functions[int.widen(id)].name, "store_place") {
+            instance = int.widen(id)
+        }
+    }
+    assert(instance < list.len(m.functions))
+    let p = lower.program(m, c)
+    let mut idx = check.lowering_index(m, c, p.held_takes, true, true)
+    rows = check.body_rows(
+        m,
+        c,
+        idx,
+        p.header_counts,
+        p.view_ptrs,
+        p.inline_loans,
+        p.verifier_units,
+        rows,
+    )
+    let (targets, _) = check.named_calls(rows, instance)
+    assert(targets == [wf_fn_index(m, name)])
+    let key = option
+        .unwrap(check.lowering_body_key(
+        m,
+        c,
+        mut idx,
+        instance,
+        p.header_counts,
+        p.view_ptrs,
+        p.inline_loans,
+        p.recursive,
+        p.verifier_units,
+    ))
+    let revision = match release.revision(m, c, ir.narrow(caller)) {
+        Ok(take raw) => take raw,
+        Error(take why) => fail(take why),
+    }
+    (key, take revision)
+}
+
+@test
+fn startup_follows_the_selected_place_across_warm_checks() {
+    let mut saved = check.no_checkpoint()
+    let mut rows = check.no_body_rows()
+    let a = startup_keys(mut saved, mut rows, "alpha", "bb")
+    let b = startup_keys(mut saved, mut rows, "beta", "bb")
+    assert(a.0 != b.0 && a.1 != b.1)
+    let edit = startup_keys(mut saved, mut rows, "beta", "ccc")
+    assert(edit.1 != b.1)
+    assert(startup_keys(mut saved, mut rows, "alpha", "ccc") == a)
+    let mut cold = check.no_checkpoint()
+    let mut clean = check.no_body_rows()
+    assert(startup_keys(mut cold, mut clean, "beta", "ccc") == edit)
+}
+
+@test
+fn startup_requires_one_direct_named_launch_only_when_reached() {
+    let launch = startup_launch("code.describe(alpha)")
+    for (
+        before,
+        why,
+    ) in [
+        ("", "missing runner.launch_factory"),
+        ("\(launch)\(launch)", "exactly once"),
+        ("let d = code.describe(alpha)\n\(startup_launch("d"))", "requires named"),
+    ] {
+        let mut m = startup_module(before, "bb", "let _ = shared()\n    0")
+        let Error(r) = check.check(mut m) else {
+            fail("accepted missing or ambiguous startup")
+        }
+        if !string.contains(r.message, why) {
+            fail(clone(r.message))
+        }
+    }
+    let mut skip = startup_module("\(launch)\(launch)", "bb", "0")
+    assert(result.is_ok(check.check(mut skip)))
+    let main =
+        "pub fn main(n: Net, tasks: Tasks) -> Result[(), Exit] waits { let f: fn() -> FrozenBytes = bound_startup\n    let _ = f()\n    Ok(()) }\n"
+    let Error(why) = cg_runner("runner", "startup.hirsel", STARTUP_RUNNER, main) else {
+        fail("accepted bound_startup as a value")
+    }
+    assert(string.contains(why, "called directly"))
+}
+
+@test
+fn one_test_image_cannot_select_two_startups() {
+    let main = "pub fn main(n: Net, tasks: Tasks) -> Result[(), Exit] waits { Ok(()) }\n"
+    let laws = "@test\nfn live() { runner.first()\n    runner.second() }\n"
+    let a =
+        "fn alpha() -> FrozenBytes { b\"a\" }\nfn beta() -> FrozenBytes { b\"b\" }\nfn place() -> u64 { 1 }\n"
+    for name in ["alpha", "beta"] {
+        let first =
+            "pub fn first() { launch_factory(0, code.describe(place), code.describe(place), code.describe(alpha), code.describe(place))\n    let _ = store_place(0u64, 1u64) }\n"
+        let second = "pub fn second() { launch_factory(0, code.describe(place), code.describe(place), code.describe(\(name)), code.describe(place))\n    let _ = store_place(0u64, 1u64) }\n"
+        let hooks = "\(STARTUP_RUNNER)\(a)\(first)\(second)"
+        match cg_runner_member("runner", "startup.hirsel", hooks, main, laws) {
+            Ok((m, c)) => {
+                assert(name == "alpha")
+                assert(c.startup_target == Some(ir.narrow(wf_fn_index(m, "alpha"))))
+            },
+            Error(
+                why,
+            ) => if name != "beta" || !string.contains(why, "conflicting startup functions") {
+                fail(clone(why))
+            },
+        }
+    }
+}
