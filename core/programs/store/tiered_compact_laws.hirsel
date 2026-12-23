@@ -698,14 +698,33 @@ fn test_l88_refused_probe_publishes_mandatory_steps(
     close(take reopened)
 }
 
-// The retiring cut of the §13.6 crash-table laws: with `probe_budget` 64 and
-// `compact_permille` 1001 one cut walks the whole Cold pack P and retires it.
-// Its MANIFEST seal is refused after every pack is written, and the bytes the
-// rename would have published are returned, sealed.
-fn compact_refused_retiring_cut(mut db: Db) -> Result[Bytes, Error] waits {
-    let (take sealed, attempts) = refused_cut_seals(mut db, NoHolderChange)?
+type ProbeCut = RetiresPack(u64) | ContinuesProbe(u64)
+
+fn compact_refused_retiring_cut(mut db: Db, expected: ProbeCut) -> Result[Bytes, Error] waits {
+    let first_output = manifest.pack_next(disk_state(db).packs)
+    let (take sealed, attempts) = refused_cut_seals(mut db, NoHolderChange, StopAtFirstSeal)?
     if attempts != 1 {
         fail("§13.6 crash: the retiring cut seals one MANIFEST")
+    }
+    let (id, take candidate) = disk_read_page_manifest("MANIFEST.tmp", sealed)?
+    let checked = validate_export_manifest(log_directory(db)?, id, take candidate, true, true)?
+    match expected {
+        RetiresPack(pack) => {
+            if map.contains(checked.inventory, pack) {
+                fail("the sealed cut still lists the pack it should retire")
+            }
+        },
+        ContinuesProbe(pack) => {
+            let mut moved = false
+            for (seq, output) in checked.inventory {
+                if seq >= first_output && output.class == 3 && output.live != 0 {
+                    moved = true
+                }
+            }
+            if !map.contains(checked.inventory, pack) || !moved {
+                fail("the mid-probe seal must keep the source and publish moved pages")
+            }
+        },
     }
     Ok(take sealed)
 }
@@ -714,12 +733,19 @@ fn compact_refused_retiring_cut(mut db: Db) -> Result[Bytes, Error] waits {
 // after every pack is written. The bytes the rename would have published
 // are returned, sealed: a crash after the seal of the cut's last attempt.
 fn refused_cut_bytes(mut db: Db, take delta: HolderDelta) -> Result[Bytes, Error] waits {
-    let (take sealed, _) = refused_cut_seals(mut db, take delta)?
+    let (take sealed, _) = refused_cut_seals(mut db, take delta, RefuseSealAllocation)?
     Ok(take sealed)
 }
 
-// The last attempt's sealed bytes, and how many attempts sealed.
-fn refused_cut_seals(mut db: Db, take delta: HolderDelta) -> Result[(Bytes, u64), Error] waits {
+// Allocation refusal can retry without relocation. A crash at the first
+// seal must stop before that retry can replace the candidate's packs.
+type SealRefusal: key = StopAtFirstSeal | RefuseSealAllocation
+
+fn refused_cut_seals(
+    mut db: Db,
+    take delta: HolderDelta,
+    refusal: SealRefusal,
+) -> Result[(Bytes, u64), Error] waits {
     let origin = manifest.pack_restore_origin(disk_state(db).packs)
     let sealed: core.Log[Bytes] = log.new()
     match disk_cut_state(
@@ -730,6 +756,9 @@ fn refused_cut_seals(mut db: Db, take delta: HolderDelta) -> Result[(Bytes, u64)
             seal_page_manifest_file(mut whole, context, fence)?
             manifest.append_restore_origin(mut whole, context, origin)?
             log.append(sealed, take whole)
+            if let StopAtFirstSeal = refusal {
+                return Error(Limit(Manifest))
+            }
             types.capacity(
                 bound bytes 0 {
                     seal_page_manifest_file(mut raw, context, fence)
@@ -737,7 +766,8 @@ fn refused_cut_seals(mut db: Db, take delta: HolderDelta) -> Result[(Bytes, u64)
             )?
         },
     ) {
-        Error(Full(Allocation(_))) => (),
+        Error(Limit(Manifest)) if refusal == StopAtFirstSeal => (),
+        Error(Full(Allocation(_))) if refusal == RefuseSealAllocation => (),
         _ => fail("§13.6 crash: the refused seal fails the retiring cut before its rename"),
     }
     let mut published = log.finish(take sealed)
@@ -775,7 +805,7 @@ fn test_l88_crash_before_publication_keeps_the_probed_pack(
     let mut db = open_funded(tasks, d, c, r, compact_crash_options(floor)?)?
     let probed = compact_branch_root(db, 0, rows.id)?.pack
     let first_output = manifest.pack_next(disk_state(db).packs)
-    let sealed = compact_refused_retiring_cut(mut db)?
+    let sealed = compact_refused_retiring_cut(mut db, RetiresPack(probed))?
     if !journal.disk_exists(d, manifest.paged_pack_path(first_output)?)? {
         fail("§13.6 crash: the retiring cut wrote its packs before the rename")
     }
@@ -820,7 +850,7 @@ fn test_l88_crash_after_publication_resumes_remove(
     let rows = compact_cold_table(d, c, r, tasks, floor, row_count)?
     let mut db = open_funded(tasks, d, c, r, compact_crash_options(floor)?)?
     let probed = compact_branch_root(db, 0, rows.id)?.pack
-    let sealed = compact_refused_retiring_cut(mut db)?
+    let sealed = compact_refused_retiring_cut(mut db, RetiresPack(probed))?
     close(take db)?
     manifest.write_manifest_slots_synced(d, sealed)?
     if !journal.disk_exists(d, manifest.paged_pack_path(probed)?)? {
@@ -958,7 +988,7 @@ fn l100_a_run(
     active.compact_permille = 500
     // Before-rename crash of the retiring cut recovers P listed and readable.
     let mut crashing = open_funded(tasks, d, c, r, clone(active))?
-    let sealed_before = compact_refused_retiring_cut(mut crashing)?
+    let sealed_before = compact_refused_retiring_cut(mut crashing, RetiresPack(pack_p))?
     manifest.disk_write_synced(d, "MANIFEST.tmp", sealed_before)?
     close(take crashing)?
     let mut reopened = open_funded(tasks, d, c, r, clone(active))?
@@ -967,7 +997,7 @@ fn l100_a_run(
     }
     l100_pin_check_reads(reopened, clone(rows), clone(v1), clone(v2))?
     // After-rename crash of the retiring cut retires P and moves A to A'.
-    let sealed_after = compact_refused_retiring_cut(mut reopened)?
+    let sealed_after = compact_refused_retiring_cut(mut reopened, RetiresPack(pack_p))?
     close(take reopened)?
     manifest.write_manifest_slots_synced(d, sealed_after)?
     let settled = open_funded(tasks, d, c, r, clone(active))?
@@ -1080,7 +1110,7 @@ fn test_l100_tiered_idle_retires_without_pager(
         fail("L100 (b): a reopened Tiered-idle store starts no pager")
     }
     // Before-rename crash leaves P listed and on disk.
-    let sealed_before = compact_refused_retiring_cut(mut db)?
+    let sealed_before = compact_refused_retiring_cut(mut db, RetiresPack(pack_p))?
     manifest.disk_write_synced(d, "MANIFEST.tmp", sealed_before)?
     close(take db)?
     let mut after_before = open_funded(tasks, d, c, r, clone(active))?
@@ -1124,7 +1154,7 @@ fn test_l100_tiered_idle_retires_without_pager_crash_after_rename(
     if let Some(_) = pager.pager_requests(db.pager) {
         fail("L100 (b): a reopened Tiered-idle store starts no pager")
     }
-    let sealed = compact_refused_retiring_cut(mut db)?
+    let sealed = compact_refused_retiring_cut(mut db, RetiresPack(pack_p))?
     close(take db)?
     manifest.write_manifest_slots_synced(d, sealed)?
     let reopened = open_funded(tasks, d, c, r, active)?
