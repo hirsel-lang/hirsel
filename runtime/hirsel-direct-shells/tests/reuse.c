@@ -5,6 +5,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,7 +40,7 @@ static Word join(Context *ctx, HirselCoreTask *task) {
     return result;
 }
 
-static void check_guard(void) {
+static Word check_guard(void) {
     FILE *maps = fopen("/proc/self/maps", "r");
     assert(maps);
     char line[512], mode[5];
@@ -49,7 +50,7 @@ static void check_guard(void) {
         if (start <= here && here < end) {
             assert(start == guard_end && !strcmp(mode, "rw-p") && end - start == 16UL << 20);
             assert(!fclose(maps));
-            return;
+            return end;
         }
         if (!strcmp(mode, "---p") && end - start >= 4096) guard_end = end;
     }
@@ -110,6 +111,38 @@ static void stack_isolation(Context *ctx) {
         assert(join(ctx, spawn(ctx, probe_stack, addr)) == 1);
     }
     assert(join(ctx, spawn(ctx, exhaust, 1)) == 2);
+}
+
+static uint8_t park_deep(Context *ctx, void *result, void *input) {
+    volatile unsigned char buf[65536];
+    (void)input;
+    for (size_t i = 0; i < sizeof buf; ++i) buf[i] = 0x5a;
+    assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = check_guard();
+    return 0;
+}
+
+static Word resident(Word end) {
+    unsigned char pages[32];
+    Word n = 0;
+    assert(!mincore((void *)(end - sizeof pages * 4096), sizeof pages * 4096, pages));
+    for (size_t i = 0; i < sizeof pages; ++i) n += pages[i] & 1;
+    return n;
+}
+
+// A stack parked in a deep call stays warm for the next one, until the
+// process has been idle for a second. It stays mapped after that.
+static void idle_stack(Context *ctx) {
+    Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    Word end = join(ctx, spawn(ctx, park_deep, 0));
+    assert(resident(end) >= 16);
+    Word until = nanos(CLOCK_MONOTONIC) + 1500000000;
+    assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
+    assert(resident(end) <= 4);
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
 }
 
 static void live_stacks(Context *ctx) {
@@ -624,6 +657,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     staggered_timers(ctx);
     budget_wait(ctx);
     port_limits(ctx);
+    idle_stack(ctx);
     stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
     live_stacks(ctx);
