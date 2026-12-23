@@ -1178,6 +1178,10 @@ checking source. Its `result` is `{ accepted, native }`.
 `hirsel build --emit recipe --json` publishes the recipe and does not build.
 Its outcome kind is `Published` with effect `committed`, and its `result` is
 `{ recipe }`, the recipe's hash.
+Both refuse the options that measure, order or instrument the compile of an executable:
+`--report-phases`, `--report-frames`, `--self-profile`, `--generate-trace`, `--metrics`,
+`--randomize`, `--prof-markers` and `--logical-charge-report`. `--recipe` also refuses every
+`--set` except `build.recording` and `host.remote.*`.
 
 ### Workspace commands
 
@@ -1615,21 +1619,30 @@ in `result.stages`. Within `run`, `test_startup` and `test_body` sum the time th
 took to start and to run, and `cleanup` is the time spent removing their directories. Counters
 cover the compiler and not those processes.
 
-`--metrics FILE` on `hirsel check` or `hirsel test` writes the same measurements to FILE as one
-JSON object, whose members are `phases`, `cache`, `stages` and `invalidation`, and does not
-change what the command prints. With `--self-profile` the object of a test run also has `profile`
-and the instructions and heap bytes of each stage. A test run writes FILE when its tests have
-run, whether they passed or not. One that selects no test, or stops before running any, writes
-nothing. `hirsel test` refuses `--metrics` with `--workspace`, `--list`, `--explain`,
-`--link-only` or `--remote`.
+`--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
+to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
+not change what the command prints. The object of a build or test also has `cache`, and that of
+a build also `passes` and `counters`. A build that restored its executable writes only `phases`,
+`cache` and `counters`. With `--self-profile` each object also has `profile` and the
+instructions and heap bytes of each stage. The object of a refused check or build has only an
+empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One
+that selects no test, or stops before running any, writes nothing. `hirsel test` refuses
+`--metrics` with `--workspace`, `--list`, `--explain`, `--link-only` or `--remote`.
 
-An [App](app.md) build with `--report-phases` or `--self-profile` compiles each selected member
-separately and reports each one. With `--json` the member's entry in `result` has `phases`,
-`cache`, `stages`, `counters` and the other members above, with the `checked_definitions`,
-`native`, `reachable` and `rechecked` of an ordinary build, and `helpers` lists the same for each
-program it bundles, by `name`. `hirsel prof builds` reads each of them as one build. As text the lines follow the member's own line, and a `helper NAME`
-line leads those of a bundled program. An executable whose phases were not measured has `phases`
-null, or the line `phases not measured`. `bundle.json` holds no measurement.
+An [App](app.md) build with `--report-phases`, `--report-frames` or `--self-profile` compiles
+each selected member separately and reports each one. With `--json` the member's entry in
+`result` has `phases`, `cache`, `stages`, `counters` and the other members above, with the
+`checked_definitions`, `native`, `reachable` and `rechecked` of an ordinary build, and `helpers`
+lists the same for each program it bundles, by `name`. `hirsel prof builds` reads each of them
+as one build. As text the lines follow the member's own line, and a `helper NAME` line leads
+those of a bundled program. An executable whose phases were not measured has `phases` null, or
+the line `phases not measured`. `bundle.json` holds no measurement, and an App build writes no
+debug file.
+
+`--generate-trace FILE` and `--metrics FILE` hold one compile, so an App build takes them only when
+it compiles one program, such as one `--member` that bundles none. An App build passes the package,
+profile, cache and worker options to every member's build. It refuses any other build option by
+name before it writes anything.
 
 `hirsel build --prof-markers` makes the diagnostic executable `hirsel prof run` uses: its
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
