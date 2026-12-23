@@ -18,6 +18,17 @@ type ManifestEntry {
 type CompilerSnapshot {
     manifest_digest: Bytes,
     units: List[(String, Bytes)],
+    // The units of the dependency modules that the compiler never reaches.
+    unreached: List[(String, Bytes)],
+}
+
+type DependencyUnit {
+    alias: String,
+    module: String,
+    unit: String,
+    data: Bytes,
+    reached: bool,
+    read: bool,
 }
 
 fn sh_err(status: u8, msg: String) -> render.Output {
@@ -363,6 +374,90 @@ fn compute_manifest_digest(entries: List[ManifestEntry]) -> Bytes {
     cache_auth.inline32_to_bytes(std.sha256.hash(string.as_bytes(json)))
 }
 
+fn reach_module(
+    mut units: List[DependencyUnit],
+    alias: String,
+    src: Bytes,
+    name: source.lex.Token,
+) {
+    for i in 0u64 .. list.len(units) {
+        if units[i].alias == alias && source.lex.spelled(src, name.span, units[i].module) {
+            units[i].reached = true
+        }
+    }
+}
+
+// Reaches the modules that `src` names: `alias.module.` in the package's own files, and `module.`
+// in the files of the dependency `within`. A field access that looks the same only adds a module.
+fn reach_named(mut units: List[DependencyUnit], within: Option[String], src: Bytes) {
+    let Ok(tokens) = source.lex.scan_source(src, SOURCE_FILE_LIMIT_BYTES) else {
+        // The stage reports the fault itself, with every module present.
+        for i in 0u64 .. list.len(units) {
+            units[i].reached = true
+        }
+        return
+    }
+    let mut aliases: List[String] = []
+    for unit in units {
+        if !std.list.contains(aliases, unit.alias) {
+            list.push(mut aliases, clone(unit.alias))
+        }
+    }
+    for i in 1u64 .. list.len(tokens) {
+        if tokens[i].kind != source.lex.DOT || (i > 1 && tokens[i - 2].kind == source.lex.DOT) {
+            continue
+        }
+        if let Some(alias) = within {
+            reach_module(mut units, alias, src, tokens[i - 1])
+            continue
+        }
+        if i + 1 == list.len(tokens) {
+            continue
+        }
+        for alias in aliases {
+            if source.lex.spelled(src, tokens[i - 1].span, alias) {
+                reach_module(mut units, alias, src, tokens[i + 1])
+            }
+        }
+    }
+}
+
+// Splits the dependency modules into those that a package's own files reach, directly or through
+// one another, and the rest. A stage without the whole standard library compiles only the first.
+fn split_reached(
+    take units: List[DependencyUnit],
+    own: List[(String, Bytes)],
+) -> (List[(String, Bytes)], List[(String, Bytes)]) {
+    let mut units = take units
+    for (_, data) in own {
+        reach_named(mut units, None, data)
+    }
+    let mut again = true
+    while again {
+        again = false
+        for i in 0u64 .. list.len(units) {
+            if units[i].reached && !units[i].read {
+                units[i].read = true
+                again = true
+                let alias = clone(units[i].alias)
+                let data = clone(units[i].data)
+                reach_named(mut units, Some(alias), data)
+            }
+        }
+    }
+    let mut reached: List[(String, Bytes)] = list.new()
+    let mut unreached: List[(String, Bytes)] = list.new()
+    for take held in units {
+        let DependencyUnit(unit: take name, data: take data, reached: found, ..) = take held
+        if found {
+            list.push(mut reached, (take name, take data))
+        } else {
+            list.push(mut unreached, (take name, take data))
+        }
+    }
+    (take reached, take unreached)
+}
+
 fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapshot, String] waits {
     let mut entries: List[ManifestEntry] = list.new()
     let mut manifest_seen: List[String] = list.new()
@@ -410,7 +505,7 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
     let deps = hdata_read_path_deps(pkg_doc, pkg_root)?
     let main_sources = hdata_read_sources(pkg_doc, pkg_root)?
 
-    let mut units: List[(String, Bytes)] = list.new()
+    let mut dependency_units: List[DependencyUnit] = list.new()
     let mut seen_logical: List[String] = list.new()
 
     for dep in deps {
@@ -476,10 +571,21 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
                     sha256: take d_hex,
                 ),
             )
-            list.push(mut units, (file_unit(alias, src.1, src.0), take data))
+            list.push(
+                mut dependency_units,
+                DependencyUnit(
+                    alias: clone(alias),
+                    module: clone(src.1),
+                    unit: file_unit(alias, src.1, src.0),
+                    data: take data,
+                    reached: false,
+                    read: false,
+                ),
+            )
         }
     }
 
+    let mut main_units: List[(String, Bytes)] = list.new()
     for src in main_sources {
         let logical = "hirsel-compiler/\(src.0)"
         for prev in seen_logical {
@@ -500,7 +606,13 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
                 sha256: take d_hex,
             ),
         )
-        list.push(mut units, (file_unit("", src.1, src.0), take data))
+        list.push(mut main_units, (file_unit("", src.1, src.0), take data))
+    }
+
+    let (take units, take unreached) = split_reached(take dependency_units, main_units)
+    let mut units = take units
+    for take unit in main_units {
+        list.push(mut units, take unit)
     }
 
     if list.is_empty(units) {
@@ -508,7 +620,11 @@ fn load_compiler_snapshot(d: Dir, compiler_rel: String) -> Result[CompilerSnapsh
     }
     sort_manifest_entries(mut entries)
     let manifest_digest = compute_manifest_digest(entries)
-    Ok(CompilerSnapshot(manifest_digest: take manifest_digest, units: take units))
+    Ok(CompilerSnapshot(
+        manifest_digest: take manifest_digest,
+        units: take units,
+        unreached: take unreached,
+    ))
 }
 
 fn snapshots_equal(a: CompilerSnapshot, b: CompilerSnapshot) -> bool {
