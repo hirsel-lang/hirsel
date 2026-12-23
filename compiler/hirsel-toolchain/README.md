@@ -55,7 +55,7 @@ on top of its existing compilation.
 
 | Operation | Shared decisions | Native boundary |
 | --- | --- | --- |
-| Check, build, watch | `check.capture_located` returns the required inputs. `check.member_metadata` resolves effective dependencies. `remote_build_plan.admit_target` checks executable targets. | `driver.plan` reads requested paths. `driver_call.compile_package` checks or emits. Watch retains its compiler cache. |
+| Check, build, watch | `check.capture_located` returns the required inputs. `check.member_metadata` resolves effective dependencies. `remote_build_plan.admit_target` checks executable targets. | `driver.plan` reads requested paths. `driver_call.compile_request` checks or emits. Watch retains its compiler cache. |
 | Lock, package, audit, vendor | `check.package_header` and `source.hdata` check versions. The commands share `dep_edit_cli.ops_discover_at` and lock operations in `prepared_pkg_ops`. | Directory and store access, archive verification and writes stay with the command. Frozen in-memory checks require the supplied locks. |
 | Test and seeded simulation | `test_selection` validates selectors. `remote_test_client_plan.compare` computes impact and the frozen names per member. | `driver.freeze_tests` checks for source drift. `prepared_run.prepare` links those names. The existing runner supplies typed rows to `test_report.native`. |
 | SDK | Pass `remote_build_plan.SdkKind` to `Sdk`. `remote_build_plan.sdk` validates the target and distinguishes protocol generation from a program description. | `prepared_sdk.serve` emits Rust, TypeScript or browser-only protocol files. Commands requiring a Place description report the unavailable child operation. |

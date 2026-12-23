@@ -383,8 +383,9 @@ and platform hosting (`up`, `launcher`, `deploy`, `op decide`, `manifest show`;
 
 When a program exceeds an implementation ceiling — parser or resolver nesting depth,
 64-bit native layout range, or the per-build monomorphized instance limit (65,536 by
-default) — `hirsel check` and `hirsel build` report a resource refusal ([program limits](spec/programs.md))
-and exit **2** (rule refusals exit **1**). In `--json` mode the document lists them in
+default) — `hirsel check`, `build`, `run` and `test` report a resource refusal ([program limits](spec/programs.md))
+and exit **2**. A rule refusal exits **1**, also when `check` finds a limit too. In `--json`
+mode `error.code` is `compiler_resource_refused`, and `check` and `build` list the refusals in
 `diagnostics` with kind `resource`. Set `--set build.native.instance_limit=N` to
 choose the count for a source-native entry walk in build, run or test.
 Recursive type growth keeps its separate bound. See
