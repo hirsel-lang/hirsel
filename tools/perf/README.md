@@ -45,6 +45,64 @@ own missing private carrier or fixture before reserving any machines.
 No topology inherits another's result. A transport check gives no verdict
 on enrollment, recovery, co-located placement or installer qualification.
 
+# Page-cold starts on Boat
+
+Use the shared operator data directory and its pinned `boat` profile as
+above. Build the opt-in entry in a clean checkout. Only this entry takes
+the Process grant so that it can handle a stop while it owns a VM.
+
+```sh
+mkdir -p target
+stage=$(mktemp -d "$PWD/target/page-cold.XXXXXXXX")
+perf=$stage/hirsel-perf
+cp -a --parents tools/perf core/vendor "$stage"
+install -m 600 "$data/exec.policy" "$stage/exec.policy"
+(cd "$stage" && hirsel build tools/perf/cli --package-store core/vendor \
+  --frozen --release --entry local/perf_cli@1/main/interruptible \
+  --dir "$data" --grant Args --grant Stdout --grant Stderr --grant Clock \
+  --grant Tasks --grant Process --grant "Exec=exec.policy boat" -o "$perf")
+(cd "$data" && "$perf" "--hirsel-exec=exec.policy boat" \
+  --executor boat page-cold "$parent" "$change")
+```
+
+Each argument is a full source commit. Omit the second for one installation
+or repeat the first to measure variation between identical builds. In
+`$data/page-cold/COMMIT/` stage the release-built Linux x86-64 `hirsel`
+and its `revision` file. Use only public kit inputs. For `docs search`
+include the matching `hirsel-core-toolchain.json`, `hirsel-build.json`
+and signed docs files `share/hirsel/docs/{manifest.v1,index.zst}`.
+A missing set leaves the other results visible and exits 75. If every
+kit has `toolchain/tasks-shell`, each also builds a tiny TLS program
+before timing its start. It prints `ok` without opening a connection.
+
+One new included VM uses the live perf ledger and Boat-only ingress.
+The operator checks its inventory ID and boot ID, verifies file digests
+and requires a disk filesystem under `/var/tmp` with 4 KiB pages.
+It uses Perl with Time::HiRes and syscall.ph, taskset and binutils.
+The runner pins CPU 0 and alternates arm and page order for 20 rounds.
+Each start has a fresh compiler cache, working directory and output file.
+
+| Case | Page counts in order |
+| --- | --- |
+| `version` | CLI, revision and any installation records |
+| `compile-run` | Same, then package manifest and source for a program that prints 42 |
+| `docs` | Same as version, then signed manifest and index for the query `spec/cli` |
+| `tasks-start` | Linked program only, with system libraries inventoried separately |
+
+Warm starts read every listed file. Cold starts sync those private files
+and request eviction with `POSIX_FADV_DONTNEED`. Before starting the child,
+`mincore` must show all pages resident for warm or none for page-cold.
+A warmed image deliberately marked cold must fail before producing output.
+The guest never clears the system page cache.
+
+Keep stdout for the raw pairs, executable and dependency sizes, ELF layout,
+major and minor faults, wall time and summaries. Disk bytes count Linux
+child input blocks in 512-byte units. Unavailable accounting or a cold
+zero is reported as `missing`. Treat noisy differences as inconclusive.
+On completion, failure or a handled stop, check for the deletion receipt
+and confirmed absence. An unverified deletion fails the command. The VM
+has a 900-second TTL in case the operator itself is lost.
+
 # Comparing two commits
 
 `hirsel-perf change PARENT CHANGE --host HOST` compares the compilers of two landed commits on real

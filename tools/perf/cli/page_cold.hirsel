@@ -1,0 +1,732 @@
+const START_ROUNDS: u64 = 20
+
+const START_PACKAGE: String =
+    "pkg_v1.Package(name: \"local/start\", version: \"0.1.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [])\n"
+
+const START_MAIN: String =
+    "pub fn main(out: Stdout) -> Result[(), Exit] { stdout.write(out, \"42\\n\") ?=> |_| Exit(status: 1); Ok(()) }\n"
+
+/// The order is the image first, then each dependency in the order reported.
+pub fn page_proof(sizes: List[u64], proof: String, cold: bool) -> Result[(), String] {
+    let mut expected = string.new()
+    for size in sizes {
+        if size == 0 {
+            return Error("empty start input")
+        }
+        let pages = 1u64 + (size - 1) / 4096
+        let resident = if cold {
+            0u64
+        } else {
+            pages
+        }
+        if !string.is_empty(expected) {
+            string.push(mut expected, " ")
+        }
+        string.push(mut expected, "\(resident)/\(pages)")
+    }
+    if list.is_empty(sizes) || proof != expected {
+        return Error("resident pages \(proof), expected \(expected)")
+    }
+    Ok(())
+}
+
+pub type StartFile: send {
+    name: String,
+    size: u64,
+    digest: String,
+    gzip: Bytes,
+}
+
+fn start_files(env: Env, rev: String) -> Result[List[StartFile], Fail] waits {
+    let at = "page-cold/\(rev)"
+    let dir = core.host.open_dir(env.data, at) ?=> |_| Invalid("missing \(at)")
+    if string.trim(need_text(dir, "revision", 128)?) != rev {
+        return Error(Invalid("\(at) has another revision"))
+    }
+    let mut out: List[StartFile] = []
+    for name in [
+        "hirsel",
+        "revision",
+        "toolchain/tasks-shell",
+        "hirsel-core-toolchain.json",
+        "hirsel-build.json",
+        "share/hirsel/docs/manifest.v1",
+        "share/hirsel/docs/index.zst",
+    ] {
+        match std.dir.stat(dir, name) {
+            Error(NotFound) if name != "hirsel" && name != "revision" => continue,
+            Ok(Stat(kind: File, ..)) => (),
+            _ => return Error(Invalid("\(at)/\(name) must be a regular file")),
+        }
+        let raw = read_bytes(dir, name, host.bundle.KIT_FILE_BYTES_MAX)?
+        if list.is_empty(raw) || name == "hirsel" && !host.elf.is_elf(raw) {
+            return Error(Invalid("invalid startup input \(at)/\(name)"))
+        }
+        let mut gzip: Bytes = []
+        std.flate.encode(mut gzip, Gzip, raw, option.unwrap(std.flate.checked_level(6u8)))
+        list.push(
+            mut out,
+            StartFile(
+                name: clone(name),
+                size: list.len(raw),
+                digest: std.sha256.hex(raw),
+                gzip: take gzip,
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+const START_LAYOUT: String =
+    #|set -euo pipefail
+    #|export LC_ALL=C
+    #|readelf -lW "$1" >segments
+    #|readelf -SW "$1" >sections
+    #|readelf -rW "$1" >relocations
+    #|echo "image $1"
+    #|awk '$1=="LOAD"{print "load", $2, $3, $5, $6, $7, $8, $9}' segments
+    #|awk '/^ *\[ *[0-9]+\]/{print "section", $0; n++} END{print "sections", n+0}' sections
+    #|awk '$3 ~ /^R_X86_64_/ {n++} END{print "relocations", n+0}' relocations
+    #|if grep -Eq '^[[:space:]]+(DYNAMIC|INTERP)[[:space:]]' segments; then
+    #|  [[ "$1" != hirsel ]] || exit 65
+    #|  ldd "./$1" >libraries
+    #|  ! grep -q 'not found' libraries || exit 65
+    #|  awk '$2=="=>"{print $3} $1~/^\//{print $1}' libraries |
+    #|    while read -r lib; do stat -Lc 'system_dependency %n bytes %s' "$lib"; done
+    #|else
+    #|  echo dynamic_dependencies 0
+    #|fi
+
+const TASKS_PACKAGE: String =
+    #|pkg_v1.Package(
+    #|    name: "local/tls", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    #|    sources: [("tls.hirsel", "tls")], dependencies: [],
+    #|    program: Some(Program(module: Some("tls"), grants: Some([Stdout, Net(Tls("edge.test 1-1 System"))]))),
+    #|)
+
+const TASKS_MAIN: String =
+    #|pub fn main(out: Stdout, n: Net) -> Result[(), WriteError] { stdout.write(out, "ok\n") }
+
+fn start_layout(
+    env: Env,
+    g: Guest,
+    root: String,
+    image: String,
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let details = supervise(
+        env,
+        g, "cd \(root) && exec bash -c \(control.boat.quote(START_LAYOUT)) bash \(image)",
+    )?
+    string.push(mut log, "\(details)\n")
+    Ok(())
+}
+
+fn tasks_program(
+    env: Env,
+    g: Guest,
+    root: String,
+    mut log: String,
+) -> Result[StartFile, Fail] waits {
+    let script = "set -eu; cd \(root); mkdir fixture; cd fixture; printf %s \(control.boat.quote(TASKS_PACKAGE)) > hirsel.hdata; printf %s \(control.boat.quote(TASKS_MAIN)) > tls.hirsel; export HOME=$PWD HIRSEL_CACHE_DIR=$PWD/cache HIRSEL_NO_RESIDENT=1 HIRSEL_MAX_JOBS=1; ulimit -v 2097152; ../hirsel build . --offline --release -o app >&2; mv app ..; cd ..; stat -c %s app; sha256sum app | cut -d' ' -f1"
+    let text = supervise(
+        env,
+        g, "exec env -i PATH=/usr/bin:/bin LC_ALL=C bash -c \(control.boat.quote(script))",
+    )?
+    let Some((length, digest)) = string.split_once(text, "\n") else {
+        return Error(Producer("missing program identity"))
+    }
+    let Some(size) = ledger.segment.parse_u64(length) else {
+        return Error(Producer("missing program size"))
+    }
+    if size == 0 || !model.wire.is_hex(digest, 64) {
+        return Error(Producer("invalid program identity"))
+    }
+    string.push(mut log, "executable app bytes \(size) sha256 \(digest)\n")
+    start_layout(env, g, root, "app", mut log)?
+    Ok(StartFile(name: "app", size: size, digest: clone(digest), gzip: []))
+}
+
+fn install_start(
+    env: Env,
+    g: Guest,
+    root: String,
+    files: List[StartFile],
+) -> Result[(), Fail] waits {
+    let _ = supervise(
+        env,
+        g, "mkdir -m 700 \(root) && cd \(root) && mkdir -p toolchain share/hirsel/docs",
+    )?
+    for f in files {
+        send_private(env, g, f.gzip, "\(root)/transfer.gz")?
+        let pin = supervise(
+            env,
+            g, "cd \(root) && gzip -dc transfer.gz > \(f.name) && chmod 500 \(f.name) && sha256sum \(f.name)",
+        )?
+        if pin != "\(f.digest)  \(f.name)" {
+            return Error(Producer("guest digest mismatch for \(f.name)"))
+        }
+    }
+    Ok(())
+}
+
+// Linux x86-64, 4 KiB pages. Discard only the private, synced inodes in
+// this start. mincore reads the page map without faulting the image in.
+const START_PROBE: String =
+    #|use strict;
+    #|use warnings;
+    #|use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+    #|require "syscall.ph";
+    #|my ($prepare, $expect, $count) = splice @ARGV, 0, 3;
+    #|my $usage;
+    #|my $io = open($usage, "<", "/proc/self/io") && grep { /^read_bytes:/ } <$usage>;
+    #|my @proof;
+    #|my $matched = 1;
+    #|for my $path (splice @ARGV, 0, $count) {
+    #|    open my $f, "<", $path or die "$path: $!";
+    #|    my $size = -s $f;
+    #|    die "not a private file" unless -f $f && -o $f && $size > 0;
+    #|    my $fd = fileno $f;
+    #|    if ($prepare eq "page-cold") {
+    #|        syscall(SYS_fsync(), $fd) == 0 or die "fsync: $!";
+    #|        syscall(SYS_fadvise64(), $fd, 0, 0, 4) == 0 or die "DONTNEED: $!";
+    #|    } else {
+    #|        my $buf;
+    #|        while (1) {
+    #|            my $got = sysread($f, $buf, 1048576);
+    #|            defined $got or die "$path: $!";
+    #|            last unless $got;
+    #|        }
+    #|    }
+    #|    my $addr = syscall(SYS_mmap(), 0, $size, 0, 2, $fd, 0);
+    #|    $addr != -1 or die "mmap: $!";
+    #|    my $pages = int(($size+4095)/4096);
+    #|    my $map = "\0" x $pages;
+    #|    syscall(SYS_mincore(), $addr, $size, $map) == 0 or die "mincore: $!";
+    #|    syscall(SYS_munmap(), $addr, $size) == 0 or die "munmap: $!";
+    #|    my $n = 0;
+    #|    $n += $_ & 1 for unpack("C*", $map);
+    #|    push @proof, "$n/$pages";
+    #|    $matched = 0 if $n != ($expect eq "page-cold" ? 0 : $pages);
+    #|}
+    #|open my $report, ">&", \*STDOUT or die;
+    #|print $report "@proof\t";
+    #|if (!$matched) { print $report "refused\n"; exit 0 }
+    #|open STDOUT, ">", "out" or die;
+    #|my $start = clock_gettime(CLOCK_MONOTONIC);
+    #|my $rc = system { $ARGV[0] } @ARGV;
+    #|my $wall = int(1e9*(clock_gettime(CLOCK_MONOTONIC)-$start));
+    #|die "start failed: $rc" if $rc;
+    #|my $ru = "\0" x 144;
+    #|syscall(SYS_getrusage(), -1, $ru) == 0 or die "getrusage: $!";
+    #|my ($rss, $minor, $major, $blocks) = (unpack("q18", $ru))[4,8,9,11];
+    #|my $bytes = $io && ($blocks || $expect eq "warm") ? $blocks*512 : "missing";
+    #|print $report "$wall\t$major\t$minor\t$bytes\t", $rss*1024, "\t";
+
+pub fn start_command(
+    root: String,
+    boot: String,
+    name: String,
+    cold: bool,
+    mislabeled: bool,
+    files: List[StartFile],
+    mut sizes: List[u64],
+) -> String {
+    let state = if cold {
+        "page-cold"
+    } else {
+        "warm"
+    }
+    let prepare = if mislabeled {
+        "warm"
+    } else {
+        clone(state)
+    }
+    let mut inputs = string.new()
+    for f in files {
+        if f.name == "toolchain/tasks-shell"
+            || name != "docs" && string.starts_with(f.name, "share/") {
+            continue
+        }
+        string.push(mut inputs, " \(root)/\(f.name)")
+        list.push(mut sizes, f.size)
+    }
+    let mut setup = string.new()
+    let image = if name == "tasks-start" {
+        "app"
+    } else {
+        "hirsel"
+    }
+    let (argv, check) = match name {
+        "tasks-start" => ("", "printf 'ok\\n' | cmp - out"),
+        "version" => ("--version", "grep -Eq '^hirsel [0-9]+\\.[0-9]+\\.[0-9]+' out"),
+        "docs" => ("docs search spec/cli --json", "grep -Fq '\"id\":\"spec/cli\"' out"),
+        _ => {
+            setup = "printf %s \(control.boat.quote(START_PACKAGE)) > hirsel.hdata; printf %s \(control.boat.quote(START_MAIN)) > main.hirsel"
+            string.push(mut inputs, " hirsel.hdata main.hirsel")
+            list.push(mut sizes, string.byte_len(START_PACKAGE))
+            list.push(mut sizes, string.byte_len(START_MAIN))
+            ("run . --offline --release --grant Stdout", "printf '42\\n' | cmp - out")
+        },
+    }
+    let verify = if mislabeled {
+        "test ! -e out"
+    } else {
+        "test -s out; \(check); sha256sum out | cut -d' ' -f1"
+    }
+    let mut script = string.new()
+    for cmd in [
+        "set -euo pipefail", "test \"$(cat /proc/sys/kernel/random/boot_id)\" = \(boot)", "cd \(root)",
+        "work=$(mktemp -d ./work.XXXXXXXX)",
+        "cd \"$work\"",
+        "export HOME=$PWD HIRSEL_CACHE_DIR=$PWD/cache HIRSEL_NO_RESIDENT=1 HIRSEL_MAX_JOBS=1",
+        "ulimit -v 2097152", "\(setup)", "perl -e \(control.boat.quote(START_PROBE)) -- \(prepare) \(state) \(list.len(sizes))\(inputs) \(root)/\(image) \(argv)", "\(verify)",
+    ] {
+        string.push(mut script, cmd)
+        string.push(mut script, "\n")
+    }
+    "exec env -i PATH=/usr/bin:/bin LC_ALL=C taskset -c 0 bash -c \(control.boat.quote(script))"
+}
+
+pub type StartSample {
+    arm: u64,
+    cold: bool,
+    raw: String,
+    ns: u64,
+    major: u64,
+    minor: u64,
+    disk: Option[u64],
+    digest: String,
+}
+
+pub fn start_sample(
+    fields: String,
+    sizes: List[u64],
+    arm: u64,
+    cold: bool,
+) -> Result[StartSample, Fail] {
+    let mut parts: List[String] = []
+    let mut at = 0u64
+    while let Some((w, next)) = string.next_split(fields, at, "\t") {
+        list.push(mut parts, string.from(w))
+        at = next
+    }
+    if list.is_empty(parts) {
+        return Error(Producer("missing start"))
+    }
+    page_proof(sizes, parts[0], cold) ?=> |why| Producer(clone(why))
+    if list.len(parts) != 7 || !model.wire.is_hex(parts[6], 64) {
+        return Error(Producer("incomplete start counters"))
+    }
+    let mut counters: List[u64] = []
+    for i in 1u64 .. 6u64 {
+        if i == 4 && parts[i] == "missing" {
+            list.push(mut counters, 0)
+            continue
+        }
+        let Some(n) = ledger.segment.parse_u64(parts[i]) else {
+            return Error(Producer("invalid start counter \(i)"))
+        }
+        if n == 0 && (i == 1 || i == 5 || i == 4 && cold) {
+            return Error(Producer("empty start counter \(i)"))
+        }
+        list.push(mut counters, n)
+    }
+    Ok(StartSample(
+        arm: arm,
+        cold: cold,
+        raw: clone(fields),
+        ns: counters[0],
+        major: counters[1],
+        minor: counters[2],
+        disk: if parts[4] == "missing" {
+            None
+        } else {
+            Some(counters[3])
+        },
+        digest: clone(parts[6]),
+    ))
+}
+
+fn start_root(g: Guest, arm: u64) -> String {
+    "/var/tmp/\(g.token)-\(arm)"
+}
+
+pub fn start_pair(
+    reply: String,
+    sizes: List[u64],
+    arm: u64,
+    cold_first: bool,
+) -> Result[(StartSample, StartSample), Fail] {
+    let Some((left, right)) = string.split_once(reply, "\n") else {
+        return Error(Producer("incomplete start pair"))
+    }
+    let a = start_sample(left, sizes, arm, cold_first)?
+    let b = start_sample(right, sizes, arm, !cold_first)?
+    if a.digest != b.digest {
+        return Error(Producer("warm and page-cold output differ"))
+    }
+    Ok((take a, take b))
+}
+
+fn start_control(
+    env: Env,
+    g: Guest,
+    boot: String,
+    files: List[StartFile],
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let mut sizes: List[u64] = []
+    let cmd = start_command(start_root(g, 0), boot, "version", true, true, files, mut sizes)
+    let reply = supervise(env, g, cmd)?
+    let Some(proof) = string.strip_suffix(reply, "\trefused") else {
+        return Error(Producer("warm control accepted as page-cold"))
+    }
+    page_proof(sizes, proof, false) ?=> |why| Producer(clone(why))
+    string.push(mut log, "control warm labelled page-cold \(reply)\n")
+    Ok(())
+}
+
+fn start_series(
+    env: Env,
+    g: Guest,
+    boot: String,
+    name: String,
+    kits: List[List[StartFile]],
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let mut runs: List[StartSample] = []
+    let count = list.len(kits)
+    for round in 0u64 .. START_ROUNDS {
+        for slot in 0u64 .. count {
+            let arm = (slot + round) % count
+            let root = start_root(g, arm)
+            let first = round % 2 == 0
+            let mut sizes: List[u64] = []
+            let mut second: List[u64] = []
+            let a = start_command(root, boot, name, first, false, kits[arm], mut sizes)
+            let b = start_command(root, boot, name, !first, false, kits[arm], mut second)
+            let reply = supervise(env, g, "(\(a)) && (\(b))")
+                ?=> |f| Producer("\(name) arm \(arm): \(fail_text(f))")
+            let (left, right) = start_pair(reply, sizes, arm, first)?
+            for prior in runs {
+                if prior.arm == arm && prior.digest != left.digest {
+                    return Error(Producer("\(name) arm \(arm) changed output"))
+                }
+            }
+            for observed in [take left, take right] {
+                let state = if observed.cold {
+                    "page-cold"
+                } else {
+                    "warm"
+                }
+                string.push(
+                    mut log, "start\t\(name)\t\(round)\t\(arm)\t\(state)\t\(observed.raw)\n",
+                )
+                list.push(mut runs, clone(observed))
+            }
+        }
+    }
+    for arm in 0u64 .. count {
+        for cold in [false, true] {
+            let mut wall: List[u64] = []
+            let mut major: List[u64] = []
+            let mut minor: List[u64] = []
+            let mut disk: List[u64] = []
+            for run in runs {
+                if run.arm == arm && run.cold == cold {
+                    list.push(mut wall, run.ns)
+                    list.push(mut major, run.major)
+                    list.push(mut minor, run.minor)
+                    if let Some(n) = run.disk {
+                        list.push(mut disk, n)
+                    }
+                }
+            }
+            let state = if cold {
+                "page-cold"
+            } else {
+                "warm"
+            }
+            let p50 = suites.clients.percentile(wall, 50)
+            let p95 = suites.clients.percentile(wall, 95)
+            let read = if list.len(disk) == list.len(wall) {
+                "\(suites.clients.percentile(disk, 50))"
+            } else {
+                "missing"
+            }
+            string.push(
+                mut log, "summary \(name) arm \(arm) \(state) n \(list.len(wall)) p50_ns \(p50) p95_ns \(p95) p50_major \(suites.clients.percentile(major, 50)) p50_minor \(suites.clients.percentile(minor, 50)) p50_read_bytes \(read)\n",
+            )
+        }
+    }
+    Ok(())
+}
+
+pub fn start_identity(id: String, active: Option[String], boot: String) -> bool {
+    active == Some(clone(id))
+        && boot != "00000000-0000-0000-0000-000000000000"
+        && option.is_some(host.machine.parse_boot_id("\(boot)\n"))
+}
+
+fn start_window(
+    env: Env,
+    g: Guest,
+    revs: List[String],
+    kits: List[List[StartFile]],
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let active = inventory(env, g.label)?
+    if active != Some(clone(g.id)) {
+        return Error(Unavailable("cannot confirm the newly allocated Boat guest"))
+    }
+    let boot = supervise(
+        env,
+        g,
+        "test \"$(uname -sm)\" = 'Linux x86_64' && test \"$(getconf PAGESIZE)\" = 4096 && findmnt -no FSTYPE -T /var/tmp | grep -Eq '^(ext4|xfs|btrfs)$' && cat /proc/sys/kernel/random/boot_id",
+    )?
+    if !start_identity(g.id, active, boot) {
+        return Error(Unavailable("missing guest boot ID"))
+    }
+    string.push(
+        mut log, "guest \(g.id) boot \(boot) cpu 0 stdout_sink fresh-file compiler_cache fresh\n",
+    )
+    let mut docs = true
+    let mut tasks: List[List[StartFile]] = []
+    let mut have_tasks = true
+    for arm in 0u64 .. list.len(kits) {
+        let root = start_root(g, arm)
+        let files = view kits[arm]
+        let rev = view revs[arm]
+        string.push(mut log, "arm \(arm) revision \(rev)\n")
+        let mut have_shell = false
+        let mut doc_files = 0u64
+        for f in files {
+            let kind = match f.name {
+                "hirsel" => "executable",
+                "toolchain/tasks-shell" => {
+                    have_shell = true
+                    "build_input"
+                },
+                "revision" => "dependency",
+                _ => {
+                    doc_files += 1
+                    "dependency"
+                },
+            }
+            string.push(mut log, "\(kind) \(f.name) bytes \(f.size) sha256 \(f.digest)\n")
+        }
+        have_tasks = have_tasks && have_shell
+        if doc_files != 4 {
+            docs = false
+        }
+        if arm == 1 && rev == revs[0] {
+            let _ = supervise(env, g, "cp -a \(start_root(g, 0)) \(root)")?
+        } else {
+            install_start(env, g, root, files)?
+        }
+        start_layout(env, g, root, "hirsel", mut log)?
+    }
+    start_control(env, g, boot, kits[0], mut log)?
+    string.push(
+        mut log, "compile-run dependency hirsel.hdata bytes \(string.byte_len(START_PACKAGE)) main.hirsel bytes \(string.byte_len(START_MAIN))\n",
+    )
+    string.push(
+        mut log,
+        "start\tcase\tround\tarm\tpages\tresident/total\twall_ns\tmajor\tminor\tread_bytes\tpeak_rss_bytes\tstdout_sha256\n",
+    )
+    let mut setup: Result[(), Fail] = Ok(())
+    if have_tasks {
+        for arm in 0u64 .. list.len(kits) {
+            string.push(mut log, "tasks-start arm \(arm)\n")
+            match tasks_program(env, g, start_root(g, arm), mut log) {
+                Ok(take app) => list.push(mut tasks, [take app]),
+                Error(f) => {
+                    string.push(mut log, "tasks-start build failed: \(fail_text(f))\n")
+                    setup = Error(clone(f))
+                    break
+                },
+            }
+        }
+        if result.is_ok(setup) {
+            start_series(env, g, boot, "tasks-start", tasks, mut log)?
+        }
+    } else {
+        string.push(mut log, "tasks-start unavailable: missing toolchain/tasks-shell\n")
+    }
+    for name in ["version", "compile-run"] {
+        start_series(env, g, boot, name, kits, mut log)?
+    }
+    if !docs {
+        string.push(mut log, "docs search unavailable: incomplete installation\n")
+        setup?
+        return Error(Unavailable(
+            "docs search needs installation records and a signed manifest and index for every arm",
+        ))
+    }
+    start_series(env, g, boot, "docs", kits, mut log)?
+    take setup
+}
+
+type WindowExit: send = Interrupted | Finished(String, Result[(), Fail])
+
+fn watch_stop(take p: Process) -> WindowExit waits {
+    core.host.stopped(p)
+    Interrupted
+}
+
+fn measure_starts(
+    take env: Env,
+    take g: Guest,
+    take revs: List[String],
+    take kits: List[List[StartFile]],
+) -> WindowExit waits {
+    let mut log = string.new()
+    let ran = start_window(env, g, revs, kits, mut log)
+    Finished(take log, take ran)
+}
+
+/// The caller retains the lease while either the probe or the signal watcher
+/// can fail. The losing task and its open Exec call are gone before deletion.
+fn await_starts(
+    take jobs: TaskSet[WindowExit],
+    take work: Result[Task[WindowExit], Fail],
+    mut log: String,
+) -> Result[(), Fail] waits {
+    let mut pending = take jobs
+    let run = work?
+    let Ok(_) = task.add(mut pending, take run) else {
+        return Error(Unavailable("cannot supervise page-cold window"))
+    }
+    let outcome = task.next(mut pending, Never)
+    task.cancel_all(mut pending)
+    let _ = task.next(mut pending, Never)
+    match outcome {
+        Done(_, Ok(Finished(take text, take result))) => {
+            log = take text
+            take result
+        },
+        Done(_, Ok(Interrupted)) => Error(Unavailable("page-cold interrupted")),
+        Done(_, Error(Failed(causes))) => Error(Producer(std.task.causes_text(causes))),
+        _ => Error(Producer("lost page-cold task")),
+    }
+}
+
+fn close_start_window(
+    take pending: TaskSet[WindowExit],
+    take work: Result[Task[WindowExit], Fail],
+    id: String,
+    remove: scoped fn() -> Result[String, Fail] waits,
+) -> Report waits {
+    let mut log = string.new()
+    let ran = await_starts(take pending, take work, mut log)
+    let cleanup = match remove() {
+        Ok(op) => {
+            string.push(mut log, "deleted \(id) verified absent, erased \(op)\n")
+            Ok(())
+        },
+        Error(f) => Error(Producer("cleanup \(id): \(fail_text(f))")),
+    }
+    let refused = match settle(take ran, cleanup) {
+        Error(f) => Some(clone(f)),
+        Ok(()) => None,
+    }
+    Report(text: take log, json: None, refused: take refused, note: "")
+}
+
+fn blocked_start(take rx: Receiver[bool]) -> WindowExit waits {
+    let _ = channel.receive(rx)
+    Finished("", Ok(()))
+}
+
+/// Exercise the stop and launch-failure paths before any reservation.
+fn shutdown_control(tasks: Tasks, interrupt: bool) -> Result[(), Fail] waits {
+    let mut pending: TaskSet[WindowExit] = result.unwrap(task.set(2))
+    let (tx, rx): (Sender[bool], Receiver[bool]) = channel.new(1)
+    let blocked = task.spawn(tasks, bytes 65536, take rx, blocked_start)
+    let work = if interrupt {
+        let (p, trigger) = provide.process()
+        let mut signal = take trigger
+        let _ = result.unwrap(task.add(mut pending, task.spawn(tasks, bytes 65536, p, watch_stop)))
+        process.trigger(mut signal)
+        Ok(take blocked)
+    } else {
+        let _ = result.unwrap(task.add(mut pending, take blocked))
+        Error(Unavailable("no capacity"))
+    }
+    let mut deletions = 0u64
+    let report = close_start_window(
+        take pending,
+        take work,
+        "control",
+        scoped fn() -> Result[String, Fail] waits {
+            deletions += 1
+            let Error(Closed(_)) = channel.try_send(tx, true) else {
+                return Error(Producer("work still running"))
+            }
+            if interrupt {
+                Ok("receipt")
+            } else {
+                Error(Producer("still present"))
+            }
+        },
+    )
+    let checked = match report.refused {
+        Some(
+            Unavailable(why),
+        ) => interrupt
+            && why == "page-cold interrupted"
+            && report.text == "deleted control verified absent, erased receipt\n",
+        Some(
+            Producer(why),
+        ) => !interrupt
+            && string.contains(why, "still present")
+            && string.contains(why, "no capacity"),
+        _ => false,
+    }
+    if deletions != 1 || !checked {
+        return Error(Producer("page-cold cleanup control failed"))
+    }
+    Ok(())
+}
+
+pub fn page_cold(env: Env, revs: List[String], p: Process) -> Result[Report, Fail] waits {
+    let mut pending: TaskSet[WindowExit] = result.unwrap(task.set(2))
+    shutdown_control(env.tasks, true)?
+    shutdown_control(env.tasks, false)?
+    let watcher = task.spawn(env.tasks, bytes 65536, p, watch_stop)
+    let _ = result.unwrap(task.add(mut pending, take watcher))
+    let mut kits: List[List[StartFile]] = []
+    for rev in revs {
+        let kit = if !list.is_empty(kits) && rev == revs[0] {
+            clone(kits[0])
+        } else {
+            start_files(env, rev)?
+        }
+        list.push(mut kits, take kit)
+    }
+    if let Some(_) = task.try_next(mut pending) {
+        return Error(Unavailable("page-cold interrupted before allocation"))
+    }
+    let g = allocate(env, "page-cold", "perf", "default", WINDOW_TTL_S, true)?
+    let work = match task.try_spawn(
+        env.tasks,
+        bytes 536870912,
+        clone(env),
+        clone(g),
+        clone(revs),
+        take kits,
+        measure_starts,
+    ) {
+        Ok(take run) => Ok(take run),
+        Error(_) => Error(Unavailable("cannot reserve page-cold window")),
+    }
+    Ok(close_start_window(
+        take pending,
+        take work,
+        g.id,
+        scoped fn() -> Result[String, Fail] waits {
+            verify_deletion(env, g, request_deletion(env, g))
+        },
+    ))
+}
