@@ -17,7 +17,7 @@ REALTIME = ROOT / 'core/programs/realtime_cohort'
 
 # Store content omits tests, vectors and runners. These commits supply them, subject to
 # reproducing the cohort's library roots with the same v7 bindings as core/vendor.
-REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', 'b77fc5fd668b9357e8e7326083a6a187469fde38')
+REALTIME_SOURCE = ('https://github.com/hirsel-lang/realtime', '3ca1476b4bbfb64cdad196e94ea7ef93731a4ca6')
 QUIC_SOURCE = ('https://github.com/hirsel-lang/quic', '2b974cb91c0f8b6b88727c1ef0844ff724365c26')
 
 
@@ -97,7 +97,7 @@ def store_manifests(pinset, stage, members, compiler):
         if roots.get(source['package']) != source['root']:
             raise ValueError(f'{pinset}: {source["package"]} does not match the locked root')
         path = stage / source['member'] / 'hirsel.hdata'
-        text = path.read_text().replace('min_hirsel: "0.5.0"', 'min_hirsel: "0.6.0"')
+        text = path.read_text()
         # The cohort takes a repository's root package without the workspace around it.
         text = re.sub(r'\Apkg_v1\.Workspace\(.*?root_package: Some\((Package\(.*\))\)\s*\)\s*\Z', r'pkg_v1.\1\n', text,
                       flags=re.S)
@@ -150,13 +150,6 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
         work = Path(scratch)
         source = work / 'source'
         checkout_revision(source, url, rev, env=env)
-        if (url, rev) == REALTIME_SOURCE:
-            # Distinguish RoomIn.PartEnd from std.http.MultipartEvent.PartEnd until the
-            # realtime source pin includes the qualified pattern used by the vendored SFU.
-            # The vendored moq and webrtc_sfu also pass these arguments without `take`.
-            # PUBLISH_DONE may wait for send room under the pinned QUIC, which moq's law must allow.
-            subprocess.run(['git', 'apply', REALTIME / 'room_part_end.patch', REALTIME / 'argument_modes.patch',
-                            REALTIME / 'send_room_law.patch'], cwd=source, check=True, env=env)
         store_manifests(pinset, source, members, compiler)
         check_members(source, members, compiler)
         if (url, rev) == REALTIME_SOURCE:
