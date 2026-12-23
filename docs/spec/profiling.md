@@ -1403,10 +1403,12 @@ length. A value that such a length could change is null.
 `request_stage_span` splits each closed `request` interval among the closed
 intervals of the request, its members and the transitive containers of
 both, clipped to the request. At each instant the covering interval that
-started last owns the time. Time no interval covers is `unattributed`;
+started last owns the time, then the one that ended first, then the stage
+whose name sorts first. Time no interval covers is `unattributed`;
 attribution never crosses a missing boundary. `request_latency` ranks the
 requests by duration, and `tail_stage` sums the spans of the requests at or
-above the nearest-rank p99 by stage. One sync appears in the latency of
+above the nearest-rank p99 by stage. A faster request with the same ID is not
+one of them. One sync appears in the latency of
 every request it released and once in `limits`.
 
 The `observation` that opens the result says whether the capture recorded

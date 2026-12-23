@@ -607,19 +607,25 @@ fn bounded_rank(closed: List[u64], least: List[u64], pct: u64) -> Option[u64] no
     Some(closed[rank - 1])
 }
 
-// Time covered by `spans`, each instant once, and their lengths added up.
-fn merged(take all: List[(u64, u64)]) -> (u64, u64) {
+fn add_total(mut sum: u64, more: u64, what: String) -> Result[(), String] {
+    let Some(next) = int.checked_add(sum, more) else {
+        return Error("\(what) are too large to add up")
+    }
+    sum = next
+    Ok(())
+}
+
+// Time covered by `spans`, each instant once.
+fn merged(take all: List[(u64, u64)]) -> u64 {
     let mut spans = take all
     std.list.sort_ordered(mut spans)
     let mut through = 0u64
     let mut covered = 0u64
-    let mut summed = 0u64
     for (start, end) in spans {
-        summed += int.saturating_sub(end, start)
         covered += int.saturating_sub(end, std.order.max(start, through))
         through = std.order.max(through, end)
     }
-    (covered, summed)
+    covered
 }
 
 type StageBusyRow {
@@ -651,6 +657,8 @@ type CoverInterval {
 
 type ReqStageSpan {
     request_id: u64,
+    // The interval of the request itself. A program can use an ID again.
+    request_interval: u64,
     stage: String,
     interval_id: Option[u64],
     start_ns: u64,
@@ -658,7 +666,7 @@ type ReqStageSpan {
     duration_ns: u64,
 }
 
-fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> List[StageBusyRow] {
+fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> Result[List[StageBusyRow], String] {
     let mut busy: List[StageBusyRow] = list.new()
     let mut at: Map[String, u64] = map.new()
     for s in p.stage_intervals {
@@ -693,8 +701,8 @@ fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> List[StageBusyRo
         if option.is_none(s.boundary) {
             list.push(mut busy[bi].seen, span)
             busy[bi].intervals += 1
-            busy[bi].items += s.width
-            busy[bi].byte_count += s.byte_count
+            add_total(mut busy[bi].items, s.width, "stage items")?
+            add_total(mut busy[bi].byte_count, s.byte_count, "stage bytes")?
         } else if s.boundary == Some("open") && open_since(ends, start) > 0 {
             list.push(mut busy[bi].seen, span)
             busy[bi].open += 1
@@ -703,10 +711,14 @@ fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> List[StageBusyRo
         }
     }
     for i in 0u64 .. list.len(busy) {
-        let (covered, summed) = merged(clone(busy[i].seen))
+        let mut summed = 0u64
+        for (start, end) in busy[i].seen {
+            add_total(mut summed, int.saturating_sub(end, start), "stage durations")?
+        }
+        let covered = merged(clone(busy[i].seen))
         let mut all = clone(busy[i].seen)
         list.append(mut all, clone(busy[i].unsure))
-        let (most, _) = merged(take all)
+        let most = merged(take all)
         busy[i].busy_ns = covered
         busy[i].summed_ns = summed
         busy[i].most_ns = most
@@ -717,7 +729,7 @@ fn derive_stage_busy(p: hprof_format.Hprof, ends: OpenSpans) -> List[StageBusyRo
             std.order.then(order.compare(b.busy_ns, a.busy_ns), order.compare(a.stage, b.stage))
         },
     )
-    take busy
+    Ok(take busy)
 }
 
 // A stage has a rank when no interval of unknown length could move it past another.
@@ -785,6 +797,9 @@ fn cover_better(a: CoverInterval, b: CoverInterval) -> bool noalloc {
     }
     if a.end_ns != b.end_ns {
         return a.end_ns < b.end_ns
+    }
+    if a.stage != b.stage {
+        return order.compare(a.stage, b.stage) == Less
     }
     a.id > b.id
 }
@@ -895,6 +910,7 @@ fn derive_request_stage_spans(p: hprof_format.Hprof) -> List[ReqStageSpan] {
                         mut out,
                         ReqStageSpan(
                             request_id: req.entity_id,
+                            request_interval: req.id,
                             stage: take stg,
                             interval_id: cur_id,
                             start_ns: cur_start,
@@ -922,6 +938,7 @@ fn derive_request_stage_spans(p: hprof_format.Hprof) -> List[ReqStageSpan] {
                 mut out,
                 ReqStageSpan(
                     request_id: req.entity_id,
+                    request_interval: req.id,
                     stage: take stg,
                     interval_id: cur_id,
                     start_ns: cur_start,
@@ -989,12 +1006,11 @@ fn add_res_total(
     basis: String,
     obs: u64,
     cost: u64,
-) {
+) -> Result[(), String] {
     for i in 0u64 .. list.len(rows) {
         if rows[i].res_name == res_name && rows[i].basis == basis {
             rows[i].observations += obs
-            rows[i].cost += cost
-            return
+            return add_total(mut rows[i].cost, cost, "\(res_name) of \(basis)")
         }
     }
     list.push(
@@ -1006,39 +1022,40 @@ fn add_res_total(
             cost: cost,
         ),
     )
+    Ok(())
 }
 
 fn build_resource_totals(
     p: hprof_format.Hprof,
     spans: List[ReqStageSpan],
     limit: u64,
-) -> prof_export.Table[ResourceTotalRow] {
+) -> Result[prof_export.Table[ResourceTotalRow], String] {
     let mut rows: List[ResourceTotalRow] = list.new()
     for i in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[i]
-        add_res_total(mut rows, "cpu", s.event, 1, s.period)
+        add_res_total(mut rows, "cpu", s.event, 1, s.period)?
     }
     for i in 0u64 .. list.len(p.mem_alloc_agg) {
         let a = p.mem_alloc_agg[i]
-        add_res_total(mut rows, "allocations", a.allocation_kind, 1, a.observed_count)
-        add_res_total(mut rows, "allocated_bytes", a.allocation_kind, 1, a.observed_bytes)
+        add_res_total(mut rows, "allocations", a.allocation_kind, 1, a.observed_count)?
+        add_res_total(mut rows, "allocated_bytes", a.allocation_kind, 1, a.observed_bytes)?
     }
     for i in 0u64 .. list.len(p.runtime_counters) {
         let c = p.runtime_counters[i]
-        add_res_total(mut rows, "counter", c.counter, 1, c.value)
+        add_res_total(mut rows, "counter", c.counter, 1, c.value)?
     }
     for i in 0u64 .. list.len(p.stage_intervals) {
         let s = p.stage_intervals[i]
         if s.stage != "request" && option.is_none(s.boundary) {
             if let Some(d) = s.duration_ns {
-                add_res_total(mut rows, "wall_ns", s.stage, 1, d)
+                add_res_total(mut rows, "wall_ns", s.stage, 1, d)?
             }
         }
     }
     for i in 0u64 .. list.len(spans) {
         let sp = spans[i]
         if is_wait_stage(sp.stage) {
-            add_res_total(mut rows, "attributed_wait_ns", sp.stage, 1, sp.duration_ns)
+            add_res_total(mut rows, "attributed_wait_ns", sp.stage, 1, sp.duration_ns)?
         }
     }
     std.list.sort_stable(
@@ -1047,7 +1064,7 @@ fn build_resource_totals(
             std.order.then(order.compare(a.res_name, b.res_name), order.compare(a.basis, b.basis))
         },
     )
-    prof_export.capped(take rows, limit)
+    Ok(prof_export.capped(take rows, limit))
 }
 
 fn write_resource_totals(mut b: std.json.Builder, t: prof_export.Table[ResourceTotalRow]) {
@@ -2127,10 +2144,10 @@ fn query_stages_core(
                 if option.is_none(s.boundary) {
                     if let Some(d) = s.duration_ns {
                         list.push(mut groups[gi].durs, d)
-                        groups[gi].total_ns += d
+                        add_total(mut groups[gi].total_ns, d, "stage durations")?
                     }
-                    groups[gi].items += s.width
-                    groups[gi].byte_count += s.byte_count
+                    add_total(mut groups[gi].items, s.width, "stage items")?
+                    add_total(mut groups[gi].byte_count, s.byte_count, "stage bytes")?
                 } else {
                     groups[gi].boundary_count += 1
                     list.push(mut groups[gi].least, least)
@@ -2182,7 +2199,7 @@ fn query_stages_core(
     let rp99 = bounded_rank(req_durs, req_least, 99)
 
     // Limits (stage_limit)
-    let busy = derive_stage_busy(p, ends)
+    let busy = derive_stage_busy(p, ends)?
     let mut lim_rows: List[StageLimit] = list.new()
     for i in 0u64 .. std.order.min(list.len(busy), limit) {
         let b = view busy[i]
@@ -2272,7 +2289,7 @@ fn query_stages_core(
             if s.stage == "request" && s.entity_kind == "request" && option.is_none(s.boundary) {
                 if let Some(d) = s.duration_ns {
                     if d >= thresh {
-                        list.push(mut tail_reqs, s.entity_id)
+                        list.push(mut tail_reqs, s.id)
                     }
                 }
             }
@@ -2284,7 +2301,7 @@ fn query_stages_core(
             let sp = spans[si]
             let mut in_tail = false
             for ti in 0u64 .. tail_req_n {
-                if tail_reqs[ti] == sp.request_id {
+                if tail_reqs[ti] == sp.request_interval {
                     in_tail = true
                     break
                 }
@@ -2336,7 +2353,7 @@ fn query_stages_core(
         for ci in 0u64 .. list.len(cgroups) {
             if cgroups[ci].counter == c.counter {
                 cgroups[ci].obs += 1
-                cgroups[ci].total += c.value
+                add_total(mut cgroups[ci].total, c.value, "\(c.counter) counters")?
                 found = true
                 break
             }
@@ -2399,7 +2416,7 @@ fn query_stages_core(
         let allocations = build_interval_allocations(p)
         Some(StagesDetail(
             linked_waits: linked_waits,
-            resource_totals: build_resource_totals(p, spans, limit),
+            resource_totals: build_resource_totals(p, spans, limit)?,
             interval_costs: build_interval_costs(p, spans, limit),
             stage_allocations: build_stage_allocations(allocations, limit),
             stage_usage: build_stage_usage(allocations, limit),
