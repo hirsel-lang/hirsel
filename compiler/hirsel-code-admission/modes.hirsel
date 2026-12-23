@@ -1,7 +1,10 @@
 // An owning pointer is affine. Null may enter either kind of block
 // argument, but an ordinary borrowed pointer cannot join an owner. A handle
 // word that a call answers is an owner too, until it is stored.
-type PointerMode: key = PlainWord | BorrowedPointer | NullPointer | Owner | Unresolved
+type PointerMode: key = PlainWord | BorrowedPointer | NullPointer | Owner | RegionOwned | Unresolved
+
+// A region block has one owner too, but its bytes go back with the region.
+fn owns(mode: PointerMode) -> bool { mode == Owner || mode == RegionOwned }
 
 fn affine_type(raw: Bytes, m: Module, ty: CoreType) -> bool {
     let Pointer(id) = ty else { return false }
@@ -39,6 +42,7 @@ fn owner_modes(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f:
             let v: u64 = int.widen(r[0].id)
             if modes[v] == PlainWord { continue }
             if t == 0 { modes[v] = NullPointer }
+            else if region_block(raw, inst) { modes[v] = RegionOwned }
             else if t != 12 { modes[v] = Owner }
             else if raw[r[1].end] == 1 {
                 let from = view p.addresses[int.widen(r[1].id)]
@@ -68,6 +72,8 @@ fn owner_modes(p: Places, raw: Bytes, m: Module, b: LocalBody, sig: TableRow, f:
                 if old == Unresolved || old == NullPointer {
                     modes[dest] = mode
                     changed = true
+                } else if mode != NullPointer && (old == RegionOwned || mode == RegionOwned) {
+                    return Error(invalid_block(f, bi, "v\(dest): joins a region block with another block"))
                 } else if mode != NullPointer {
                     return Error(invalid_block(f, bi, "v\(dest): joins an owned pointer with one that owns nothing"))
                 }
@@ -82,7 +88,8 @@ fn owner_use(p: Places, modes: List[PointerMode], mut now: Flow, v: u32, consume
     let mode = modes[k]
     if loan_expired(p, now, k) { return Error(invalid_block(f, bi, "v\(v): a borrow used where its place may have died")) }
     if mode == PlainWord || mode == NullPointer { return Ok(()) }
-    if mode != Owner {
+    if mode == RegionOwned && consume { return Error(invalid_block(f, bi, "v\(v): a region block is given up as a heap block")) }
+    if !owns(mode) {
         if consume { return Error(invalid_block(f, bi, "v\(v): owns nothing, but is given up as an owner")) }
         return Ok(())
     }
@@ -116,8 +123,16 @@ fn owner_step(p: Places, modes: List[PointerMode], raw: Bytes, m: Module, b: Loc
                 }
             }
         },
-        20 | 27 | 33 => owner_use(p, modes, mut now, r[0].id, true, f, bi)?,
-        54 => if modes[int.widen(r[2].id)] == Owner { owner_use(p, modes, mut now, r[2].id, true, f, bi)? },
+        20 => {
+            // A counted node is freed only where an unwrap found one holder.
+            let v = r[0].id
+            if counted_node(raw, m, b, v) && node_shared(p, now, int.widen(v)) {
+                return Error(invalid_block(f, bi, "v\(v): frees a counted node that may have another holder"))
+            }
+            owner_use(p, modes, mut now, v, true, f, bi)?
+        },
+        27 | 33 => owner_use(p, modes, mut now, r[0].id, true, f, bi)?,
+        54 => if owns(modes[int.widen(r[2].id)]) { owner_use(p, modes, mut now, r[2].id, true, f, bi)? },
         32 | 34 => owner_use(p, modes, mut now, r[1].id, false, f, bi)?,
         28 => {
             owner_use(p, modes, mut now, r[0].id, false, f, bi)?
@@ -129,13 +144,17 @@ fn owner_step(p: Places, modes: List[PointerMode], raw: Bytes, m: Module, b: Loc
             let slot = base.kind == SlotRef && raw[base.end] == 0
             let dest = view p.addresses[int.widen(r[0].id)]
             let word = source.recipe_operations.owned_lane(b.lanes[int.widen(r[1].id)])
-            let take_slot = (slot || dest.data_word || word) && modes[int.widen(r[1].id)] == Owner
+            let take_slot = (slot || dest.data_word || word) && owns(modes[int.widen(r[1].id)])
             owner_use(p, modes, mut now, r[1].id, dest.holder || take_slot, f, bi)?
         },
         55 => {
-            if raw[r[0].end] == 1 && modes[int.widen(r[1].id)] == Owner {
-                let takes = p.addresses[int.widen(r[0].id)].storage != ViewStorage
-                owner_use(p, modes, mut now, r[1].id, takes, f, bi)?
+            if raw[r[0].end] == 1 && owns(modes[int.widen(r[1].id)]) {
+                owner_use(p, modes, mut now, r[1].id, false, f, bi)?
+                if p.addresses[int.widen(r[0].id)].storage != ViewStorage {
+                    let v: u64 = int.widen(r[1].id)
+                    now.consumed[v] = 1
+                    end_loans(p, mut now, v, 3)
+                }
             }
         },
         _ => {},
@@ -147,18 +166,18 @@ fn owner_edge(modes: List[PointerMode], mut next: Flow, refs: List[Reference], p
     // All reads precede assignments, including a swap on a loop edge.
     for i in 0u64 .. list.len(params) {
         let src: u64 = int.widen(refs[i+1].id)
-        if modes[src] != Owner { continue }
+        if !owns(modes[src]) { continue }
         if next.consumed[src] == 2 { return Error(invalid_block(f, bi, "v\(src): an edge gives it up twice")) }
         if next.consumed[src] != 0 { return Error(invalid_block(f, bi, "v\(src): an edge gives it up where it may be consumed")) }
         next.consumed[src] = 2
     }
     for i in 0u64 .. list.len(params) {
         let src: u64 = int.widen(refs[i+1].id)
-        if modes[src] == Owner { next.consumed[src] = 1 }
+        if owns(modes[src]) { next.consumed[src] = 1 }
     }
     for p in params {
         let dst: u64 = int.widen(p.id)
-        if modes[dst] == Owner { next.consumed[dst] = 0 }
+        if owns(modes[dst]) { next.consumed[dst] = 0 }
     }
     Ok(())
 }
