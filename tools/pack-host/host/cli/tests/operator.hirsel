@@ -258,3 +258,329 @@ fn operator_mldsa_signatures_bind_the_message_and_full_public_key(random: Random
     signature[3308] = 56
     assert(!mldsa65.verify(public, b"live request", signature))
 }
+
+fn law_signer(seed: String, usage: String) -> Secret[Bytes] {
+    let mut key = result.unwrap(std.hex.decode_string("302e020100300506032b657004220420"))
+    list.append(mut key, result.unwrap(std.hex.decode_string(seed)))
+    result.unwrap(secret.seal(take key, usage))
+}
+
+const HOST_SEED: String = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+
+const USER_SEED: String = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb"
+
+fn host_key() -> Bytes {
+    result
+        .unwrap(std.hex.decode_string(
+        "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    ))
+}
+
+fn user_key() -> Bytes {
+    result
+        .unwrap(std.hex.decode_string(
+        "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+    ))
+}
+
+type PeerReply: send = After(u64) | Short | Silent
+
+fn wire_peer(
+    take sock: UdpSocket,
+    clock: Clock,
+    random: Random,
+    take alpn: String,
+    reply: PeerReply,
+    take seen: Sender[Bytes],
+) waits {
+    let mut socket = take sock
+    let config = quic.EndpointConfig(
+        member: 0,
+        members: 1,
+        cid: quic.cid_defaults(),
+        max_mtu: 1200,
+        retry: quic.retry_defaults(Never),
+        ack: quic.ack_defaults(),
+        path: quic.path_defaults(),
+        reset_key: result.unwrap(secret.seal(nonce(random), "mac")),
+        token_key: result.unwrap(secret.seal(nonce(random), "kdf")),
+        limits: quic.EndpointLimits(connections: 1, unvalidated: 1, datagram_bytes: 0),
+    )
+    let transport = quic.TransportConfig(
+        max_idle_ms: 30000,
+        initial_max_data: 262144,
+        initial_max_stream_data: 262144,
+        max_streams_bidi: 1,
+        max_streams_uni: 0,
+        max_datagram_frame: 0,
+        send_bytes: 262144,
+        flow: quic.flow_defaults(),
+        alpn: [clone(alpn)],
+        client_pins: None,
+    )
+    let profile = quic.ListenerProfile(identity: None, transport: take transport)
+    let mut ep = result.unwrap(quic.endpoint(random, take config, [take profile]))
+    result.unwrap(quic.listen_raw(mut ep, alpn, host_key(), law_signer(HOST_SEED, "tls_serve")))
+    let raw = option.unwrap(platform.operator.encode_answer(CatalogAnswer(3, 5), 1024))
+    let mut packet: Bytes = []
+    std.codec.put_u32(mut packet, int.narrow(list.len(raw)))
+    list.append(mut packet, raw)
+    let mut due: Option[(quic.ConnectionHandle, quic.StreamId, u64)] = None
+    loop {
+        let mut events: List[quic.Event] = []
+        let mut wake = host.mono_ns(clock) + 1000000000
+        if let Some((_, _, at)) = due {
+            wake = std.order.min(wake, at)
+        }
+        result.unwrap(quic.drive(mut ep, clock, mut socket, mut events, wake))
+        for event in events {
+            if let Readable(c: c, s: s, ..) = event {
+                let mut request: Bytes = list.with_capacity(4096)
+                let _ = result.unwrap(quic.read(mut ep, c, s, mut request))
+                if list.len(request) != 0 {
+                    result.unwrap(channel.send(seen, take request))
+                }
+                match reply {
+                    After(ns) => {
+                        due = Some((c, s, host.mono_ns(clock) + ns))
+                    },
+                    Short => {
+                        let short = list.slice(packet, 0, list.len(packet) - 1)
+                        assert(
+                            result.unwrap(quic.write(mut ep, c, s, short, true)) == list.len(short),
+                        )
+                    },
+                    Silent => (),
+                }
+            }
+        }
+        if let Some((c, s, at)) = due {
+            if host.mono_ns(clock) >= at {
+                assert(result.unwrap(quic.write(mut ep, c, s, packet, true)) == list.len(packet))
+                due = None
+            }
+        }
+    }
+}
+
+type WireCase {
+    alpn: String,
+    reply: PeerReply,
+    pin: Bytes,
+    public: Bytes,
+    seed: String,
+    wait_ns: u64,
+}
+
+fn good_case(reply: PeerReply) -> WireCase {
+    WireCase(
+        alpn: "hirsel-operator/1",
+        reply,
+        pin: host_key(),
+        public: user_key(),
+        seed: USER_SEED,
+        wait_ns: 5000000000,
+    )
+}
+
+fn received(rx: Receiver[Bytes]) -> Bytes {
+    let mut all: Bytes = []
+    while let Ok(part) = channel.try_receive(rx) {
+        list.append(mut all, part)
+    }
+    take all
+}
+
+fn wire_exchange(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+    case: WireCase,
+) -> (bool, Bytes) waits {
+    let (
+        take socket,
+        address,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0), net.udp_defaults()))
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(16)
+    let peer = task.spawn(
+        tasks,
+        bytes 16777216,
+        take socket,
+        clock,
+        random,
+        clone(case.alpn),
+        case.reply,
+        take tx,
+        wire_peer,
+    )
+    let answer = exchange(
+        Remote(
+            address,
+            clone(case.pin),
+            clone(case.public),
+            law_signer(case.seed, "sign(ed25519)"),
+        ),
+        network,
+        random,
+        platform.operator.CatalogStore(hi: 1, lo: 2),
+        IdentifyAsk,
+        1024,
+        At(clock, host.mono_ns(clock) + case.wait_ns),
+        fn(_) -> bool {
+            true
+        },
+    )
+    let _ = task.cancel_join(take peer)
+    let ok = match answer {
+        Some(CatalogAnswer(3, 5)) => true,
+        None => false,
+        _ => fail("another answer"),
+    }
+    (ok, received(rx))
+}
+
+const PINNED_IDENTIFY: FrozenBytes =
+    b"\x1c\x00\x00\x00\x0b\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x04\x00\x00\x00\x0a\x00\x00\x00"
+
+@test
+fn operator_wire_refusals(network: Net, clock: Clock, tasks: Tasks, random: Random) waits {
+    let request = clone(bytebuf.as_bytes(PINNED_IDENTIFY))
+    assert(
+        wire_exchange(network, clock, tasks, random, good_case(After(0))) == (true, clone(request)),
+    )
+    let weak = result
+        .unwrap(std.hex.decode_string(
+        "0100000000000000000000000000000000000000000000000000000000000000",
+    ))
+    let mut unsent: List[WireCase] = []
+    let mut case = good_case(After(0))
+    case.seed = HOST_SEED
+    list.push(mut unsent, take case)
+    case = good_case(After(0))
+    case.pin = clone(weak)
+    list.push(mut unsent, take case)
+    case = good_case(After(0))
+    case.public = clone(weak)
+    list.push(mut unsent, take case)
+    case = good_case(After(0))
+    case.pin = user_key()
+    list.push(mut unsent, take case)
+    case = good_case(After(0))
+    case.alpn = "hirsel-operator-pair/3"
+    list.push(mut unsent, take case)
+    case = good_case(After(0))
+    case.wait_ns = 0
+    list.push(mut unsent, take case)
+    for refused in unsent {
+        assert(wire_exchange(network, clock, tasks, random, refused) == (false, b""))
+    }
+    assert(
+        wire_exchange(network, clock, tasks, random, good_case(Short)) == (false, clone(request)),
+    )
+    case = good_case(Silent)
+    case.wait_ns = 2000000000
+    assert(wire_exchange(network, clock, tasks, random, case) == (false, clone(request)))
+}
+
+@test
+fn operator_reply_may_outlast_the_handshake_limit(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) waits {
+    let mut case = good_case(After(6000000000))
+    case.wait_ns = 30000000000
+    let (ok, _) = wire_exchange(network, clock, tasks, random, case)
+    assert(ok)
+}
+
+fn pair_elapsed(
+    network: Net,
+    clock: Clock,
+    random: Random,
+    address: Addr,
+    signer: Secret[Bytes],
+) -> u64 waits {
+    let (take client, take founder, _) = keys(random)
+    let identity = Identity(signing: secret.share(client.signing), transport: secret.share(signer))
+    let inv = Invitation(
+        slot: [4; 16],
+        expires: 200,
+        founder: take founder,
+        host: host_key(),
+        catalog: platform.operator.CatalogStore(hi: 19, lo: 23),
+        mac: result.unwrap(secret.seal(b"0123456789abcdef0123456789abcdef", "mac")),
+    )
+    let start = host.mono_ns(clock)
+    let paired = connect_pair(
+        network,
+        random,
+        address,
+        inv,
+        identity,
+        At(clock, start + 30000000000),
+        fn(_) -> bool {
+            true
+        },
+        fn() -> u64 {
+            199
+        },
+        false,
+    )
+    assert(!option.is_some(paired))
+    host.mono_ns(clock) - start
+}
+
+@test
+fn pair_handshake_timeout_is_five_seconds(network: Net, clock: Clock, random: Random) waits {
+    let (
+        take socket,
+        address,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0), net.udp_defaults()))
+    let elapsed = pair_elapsed(
+        network,
+        clock,
+        random,
+        address,
+        law_signer(USER_SEED, "sign(ed25519)"),
+    )
+    assert(elapsed >= 5000000000 && elapsed < 15000000000)
+    drop(take socket)
+}
+
+@test
+fn pair_timeout_covers_the_whole_exchange(
+    network: Net,
+    clock: Clock,
+    tasks: Tasks,
+    random: Random,
+) waits {
+    let (
+        take socket,
+        address,
+    ) = result.unwrap(host.udp_bind(network, std.net.localhost(0), net.udp_defaults()))
+    let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(16)
+    let peer = task.spawn(
+        tasks,
+        bytes 16777216,
+        take socket,
+        clock,
+        random,
+        "hirsel-operator-pair/3",
+        Silent,
+        take tx,
+        wire_peer,
+    )
+    let elapsed = pair_elapsed(
+        network,
+        clock,
+        random,
+        address,
+        law_signer(USER_SEED, "sign(ed25519)"),
+    )
+    let _ = task.cancel_join(take peer)
+    assert(list.len(received(rx)) == 2036)
+    assert(elapsed >= 5000000000 && elapsed < 15000000000)
+}
