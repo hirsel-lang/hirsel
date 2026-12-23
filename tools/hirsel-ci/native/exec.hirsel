@@ -1,5 +1,7 @@
 struct CiPipe { data: u64, limit: u64, used: u64 }
-struct CiChild { status: u64, out: CiPipe, err: CiPipe }
+// custody follows id as the PID and pidfd that the Exec helper's release reads. The caller sets phase
+// to 1 to start a command. 2 is live and 3 is finished.
+struct CiChild { id: u64, custody: u64, running: u64, phase: u64, status: u64, ends: u64, out: CiPipe, err: CiPipe }
 struct CiReply { value: u64, fault: u64 }
 
 @private_kernel
@@ -14,39 +16,54 @@ fn ci_drain(poll: u64, stream: u64, scratch: u64) -> bool noalloc {
     n <= size || n == 0 - 4 || n == 0 - blocked_errno()
 }
 
+// Release kills the child's process group before it reaps the child.
 @private_kernel
-fn ci_capture(s: u64, child: u64) -> bool noalloc {
-    let result = rt.borrow_mut(CiChild, child)
-    let info = rt.stack_alloc(128, 8)
-    let slot = rt.stack_alloc(16, 8)
-    let scratch = rt.stack_alloc(4096, 8)
-    let fds = rt.stack_alloc(16, 8)
-    rt.store64(slot, 0)
-    rt.store32(slot + 8, rt.load32(s + 108))
-    rt.store32(slot + 12, rt.load32(s + 104))
-    rt.store64(fds, rt.load32(s + 76) | 0x100000000)
-    rt.store64(fds + 8, rt.load32(s + 80) | 0x100000000)
-    let mut ok = rt.load32(s + 92) == 6 && rt.load32(s + 88) == 2
-    let mut running = true
-    while ok && (running || rt.load32(fds) != 0xffffffff || rt.load32(fds + 8) != 0xffffffff) {
-        let n = hirsel_core_host_poll(fds, 2, 20)
-        ok = n <= 2 || n == 0 - 4
-        if n > 0 && n <= 2 {
-            if rt.load16(fds + 6) != 0 { ok = ci_drain(fds, child + rt.offset_of(CiChild, out), scratch) }
-            if rt.load16(fds + 14) != 0 { ok = ok && ci_drain(fds + 8, child + rt.offset_of(CiChild, err), scratch) }
-        }
-        if running {
-            let code = ci_peek(slot, info)
-            if code != 512 {
-                ok = ok && code < 512
-                result.status = code
-                running = false
-                if code != 0 - 10 { hirsel_core_exec_release(slot, info) }
-            }
+fn ci_stop(child: u64, poll: u64, scratch: u64) noalloc {
+    let held = rt.borrow_mut(CiChild, child)
+    if held.running != 0 { hirsel_core_exec_release(scratch, child) }
+    held.running = 0
+    held.status = 512
+    rt.store32(poll, 0xffffffff)
+    rt.store32(poll + 8, 0xffffffff)
+}
+
+@private_kernel
+fn ci_step(child: u64, poll: u64, scratch: u64) noalloc {
+    let held = rt.borrow_mut(CiChild, child)
+    let mut ok = true
+    if rt.load16(poll + 6) != 0 { ok = ci_drain(poll, child + rt.offset_of(CiChild, out), scratch + 512) }
+    if rt.load16(poll + 14) != 0 { ok = ok && ci_drain(poll + 8, child + rt.offset_of(CiChild, err), scratch + 512) }
+    if ok && held.running != 0 {
+        let code = ci_peek(child, scratch)
+        if code < 512 {
+            held.status = code
+            hirsel_core_exec_release(scratch, child)
+            held.running = 0
+        } else if code != 512 {
+            // A PID that is no longer this process's child must not be signalled.
+            if code == 0 - 10 { held.running = 0 }
+            ok = false
         }
     }
-    if running { hirsel_core_exec_release(slot, info) }
-    ok
+    if !ok { ci_stop(child, poll, scratch) }
+    if held.running == 0 && rt.load32(poll) == 0xffffffff && rt.load32(poll + 8) == 0xffffffff {
+        hirsel_core_exec_close(child + rt.offset_of(CiChild, ends), 2)
+        held.phase = 3
+    }
+}
+
+@private_kernel
+fn ci_waiting(table: u64, n: u64) -> bool noalloc {
+    let mut i = 0
+    let mut live = false
+    let mut done = false
+    while i < n {
+        let phase = rt.borrow(CiChild, table + i * bytes[CiChild]).phase
+        live = live || phase == 2
+        done = done || phase == 3
+        i = i + 1
+    }
+    live && !done
 }
 
 @private_kernel
@@ -88,48 +105,97 @@ fn ci_pair(args: u64, a: u64, an: u64, b: u64, bn: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn ci_launch(s: u64, program: u64, args: u64, child: u64, cwd: u64) -> bool noalloc {
+fn ci_start(child: u64, poll: u64, cwd: u64, program: u64, args: u64) noalloc {
+    let s = core_pages(8388608)
     let argv = s + 8192
     let env = s + 4096
-    rt.store32(s, cwd)
-    rt.store64(s + 8, 1)
-    rt.store64(s + 16, 1)
-    rt.store64(s + 32, argv)
-    rt.store64(s + 40, env)
     let count = rt.load64(args + 8)
-    let mut ok = count > 0 && count <= 524288
-    if ok {
-        ok = ci_profile(s, program, args, argv, env)
-            && ci_words(args, argv + 8, argv + (count + 2) * 8, s + 8388608)
-    }
-    if ok {
-        ok = hirsel_core_exec_launch(s) == 0
-        if ok { ok = ci_capture(s, child) }
-        hirsel_core_exec_close(s + 76, rt.load32(s + 88))
-    }
-    ok
-}
-
-@private_kernel
-pub fn hirsel_core_ci_output(out: u64, err: u64, cwd: u64, program: u64, args: u64) -> CiReply noalloc {
-    let stdout = rt.load64(out)
-    let stderr = rt.load64(err)
-    let child = rt.stack_alloc(bytes[CiChild], 8)
-    rt.zero(child, bytes[CiChild])
-    let held = rt.borrow_mut(CiChild, child)
-    held.out.data = rt.load64(stdout)
-    held.err.data = rt.load64(stderr)
-    // Keep an extra byte on each pipe so truncation cannot look like success.
-    held.out.limit = 16777217
-    held.err.limit = 4194305
-    let s = core_pages(8388608)
-    let mut code = 512
-    if s != 0 && rt.load64(stdout + 16) >= held.out.limit && rt.load64(stderr + 16) >= held.err.limit &&
-        ci_launch(s, program, args, child, cwd) {
-        rt.store64(stdout + 8, held.out.used)
-        rt.store64(stderr + 8, held.err.used)
-        code = held.status
+    if s != 0 && count > 0 && count <= 524288 {
+        rt.store32(s, cwd)
+        rt.store64(s + 8, 1)
+        rt.store64(s + 16, 1)
+        rt.store64(s + 32, argv)
+        rt.store64(s + 40, env)
+        if ci_profile(s, program, args, argv, env)
+            && ci_words(args, argv + 8, argv + (count + 2) * 8, s + 8388608) {
+            if hirsel_core_exec_launch(s) == 0 {
+                let held = rt.borrow_mut(CiChild, child)
+                held.custody = rt.load32(s + 108) | (rt.load32(s + 104) << 32)
+                held.ends = rt.load32(s + 76) | (rt.load32(s + 80) << 32)
+                held.running = 1
+                rt.store64(poll, rt.load32(s + 76) | 0x100000000)
+                rt.store64(poll + 8, rt.load32(s + 80) | 0x100000000)
+            } else {
+                hirsel_core_exec_close(s + 76, rt.load32(s + 88))
+            }
+        }
     }
     release(s, 8388608)
-    CiReply(value: code, fault: 0)
+}
+
+// Starts each command in phase 1, then returns once a live command has finished. state holds a CiChild
+// per command and then their poll entries. pipes holds a stdout and a stderr buffer per command. A
+// command that cannot start or be read finishes with status 512 and leaves the others alone.
+@private_kernel
+pub fn hirsel_core_ci_output(state: u64, pipes: u64, cwd: u64, program: u64, commands: u64) -> CiReply noalloc {
+    let n = rt.load64(commands + 8)
+    let table = rt.load64(rt.load64(state))
+    let buffers = rt.load64(rt.load64(pipes))
+    let polls = table + n * bytes[CiChild]
+    let scratch = rt.stack_alloc(4608, 8)
+    let ok = rt.load64(rt.load64(state) + 8) * 8 == n * (bytes[CiChild] + 16)
+        && rt.load64(rt.load64(pipes) + 8) == n * 2
+    let mut i = 0
+    while ok && i < n {
+        let child = table + i * bytes[CiChild]
+        let poll = polls + i * 16
+        let held = rt.borrow_mut(CiChild, child)
+        let stdout = rt.load64(buffers + i * 16)
+        let stderr = rt.load64(buffers + i * 16 + 8)
+        held.out.data = rt.load64(stdout)
+        held.err.data = rt.load64(stderr)
+        if held.phase != 2 {
+            rt.store64(poll, 0xffffffff)
+            rt.store64(poll + 8, 0xffffffff)
+        }
+        if held.phase == 1 {
+            held.phase = 2
+            held.status = 512
+            // Keep an extra byte on each pipe so truncation cannot look like success.
+            held.out.limit = 16777217
+            held.err.limit = 4194305
+            if rt.load64(stdout + 16) >= held.out.limit && rt.load64(stderr + 16) >= held.err.limit {
+                ci_start(child, poll, cwd, program, rt.load64(rt.load64(commands) + i * 8))
+            }
+        }
+        i = i + 1
+    }
+    while ok && ci_waiting(table, n) {
+        let ready = hirsel_core_host_poll(polls, n * 2, 20)
+        i = 0
+        while i < n {
+            let child = table + i * bytes[CiChild]
+            let poll = polls + i * 16
+            if rt.borrow(CiChild, child).phase == 2 {
+                if ready > n * 2 {
+                    // A failed poll leaves the last revents in place.
+                    rt.store16(poll + 6, 0)
+                    rt.store16(poll + 14, 0)
+                    if ready != 0 - 4 { ci_stop(child, poll, scratch) }
+                }
+                ci_step(child, poll, scratch)
+            }
+            i = i + 1
+        }
+    }
+    i = 0
+    while ok && i < n {
+        let held = rt.borrow(CiChild, table + i * bytes[CiChild])
+        if held.phase >= 2 {
+            rt.store64(rt.load64(buffers + i * 16) + 8, held.out.used)
+            rt.store64(rt.load64(buffers + i * 16 + 8) + 8, held.err.used)
+        }
+        i = i + 1
+    }
+    CiReply(value: if ok { 0 } else { 512 }, fault: 0)
 }

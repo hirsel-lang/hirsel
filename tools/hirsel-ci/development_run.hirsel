@@ -132,6 +132,9 @@ const BINARY_COST: u64 = 40
 
 const PART_COST: u64 = 160
 
+// How many test commands run at once, and how many tests they run at once between them.
+const TEST_JOBS: u64 = 4
+
 // Commands that together run each law once. A grant on the command line forces every selected
 // test to execute, so grant-free laws run apart from live ones. The needed laws lead the grant-free
 // ones and have live parts of their own, so their verdicts come early. Live laws that can share a
@@ -190,7 +193,10 @@ fn test_parts(laws: List[Law], needs: List[String]) -> List[List[Law]] {
     parts
 }
 
-const METRICS: String = "target/hirsel-ci/dev-metrics.json"
+// Commands run at once, so each has a file of its own.
+fn metrics_path(n: u64) -> String {
+    "target/hirsel-ci/dev-metrics-\(n).json"
+}
 
 // Where one command spent its time, and whether it built its test binary or reused it. A reused
 // binary still executes its tests; only `reused` in the tally counts recorded passes.
@@ -227,21 +233,17 @@ fn work_done(metrics: String) -> Result[String, String] {
     }
 }
 
-fn measured(words: List[String]) -> List[String] {
+// Adds the file that command n writes. An earlier command's file must not describe this one.
+fn measured(h: Host, words: List[String], n: u64) -> List[String] waits {
+    let _ = std.file.remove(h.root, metrics_path(n))
     let mut out = clone(words)
     list.push(mut out, "--metrics")
-    list.push(mut out, clone(METRICS))
+    list.push(mut out, metrics_path(n))
     out
 }
 
-// Runs one command that writes METRICS. An earlier command's file must not describe this one.
-fn measured_report(h: Host, words: List[String]) -> Result[String, Stop] waits {
-    let _ = std.file.remove(h.root, METRICS)
-    native_report(h, words)
-}
-
-fn work_line(h: Host) -> Result[String, Stop] waits {
-    let raw = read_text(h.root, METRICS) ?=> |why| Failed(why)
+fn work_line(h: Host, n: u64) -> Result[String, Stop] waits {
+    let raw = read_text(h.root, metrics_path(n)) ?=> |why| Failed(why)
     Ok(work_done(raw) ?=> |why| Failed(why))
 }
 
@@ -287,6 +289,76 @@ fn conclusion(
     Ok(())
 }
 
+type Batch {
+    parts: List[List[Law]],
+    commands: List[List[String]],
+    width: u64,
+    refusals: u64
+}
+
+fn part_tally(
+    h: Host,
+    ran: Result[std.exec.Output, String],
+    part: List[Law],
+    refusals: u64,
+    n: u64,
+) -> Result[Tally, Stop] waits {
+    let tally = development_verdict(native_verdict(h, ran)?, part, refusals) ?=> |why| Failed(why)
+    let work = work_line(h, n)?
+    step(
+        h, "part \(n + 1) passed executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)\(work)",
+    )?
+    Ok(take tally)
+}
+
+// Every part runs and reports even after one failed, and the tally keeps those that passed. The first
+// part alone counts the refusals.
+fn run_batch(h: Host, batch: Batch) -> Result[(Tally, Option[Stop]), Stop] waits {
+    let mut total = Tally(executed: 0, reused: 0, refusals: 0)
+    let mut reasons: List[String] = []
+    let mut failed = false
+    let mut n = 0u64
+    each_output(
+        h,
+        batch.width,
+        "hirsel",
+        batch.commands,
+        fn(take ran: Result[std.exec.Output, String]) waits {
+            let refusals = if n == 0 {
+                batch.refusals
+            } else {
+                0
+            }
+            match part_tally(h, ran, batch.parts[n], refusals, n) {
+                Ok(tally) => {
+                    total.executed += tally.executed
+                    total.reused += tally.reused
+                    total.refusals += tally.refusals
+                },
+                Error(Failed(why)) => {
+                    let _ = show(h, "  part \(n + 1) failed: \(why)")
+                    list.push(mut reasons, "part \(n + 1): \(why)")
+                    failed = true
+                },
+                Error(Uncovered(why)) => {
+                    let _ = show(h, "  part \(n + 1) uncovered: \(why)")
+                    list.push(mut reasons, "part \(n + 1): \(why)")
+                },
+            }
+            n += 1
+        },
+    )
+    let mut why = string.new()
+    string.join(mut why, reasons, "; ")
+    if failed {
+        return Ok((take total, Some(Failed(take why))))
+    }
+    if !list.is_empty(reasons) {
+        return Ok((take total, Some(Uncovered(take why))))
+    }
+    Ok((take total, None))
+}
+
 fn run_laws(
     h: Host,
     g: Graph,
@@ -314,27 +386,25 @@ fn run_laws(
             list.push(mut secrets, clone(row.binding))
         }
     }
-    let mut pending = item.refusals
     let parts = test_parts(item.laws, options.needs)
-    let mut n = 0u64
+    let width = std.order.min(TEST_JOBS, list.len(parts))
+    step(h, "\(list.len(parts)) commands, \(width) at once, each for at most \(options.limit)")?
+    let mut commands: List[List[String]] = []
     for part in parts {
-        n += 1
         let live = part[0].live
+        let n = list.len(commands)
         let kind = if live {
             "tests that take a capability"
         } else {
             "grant-free tests"
         }
-        step(
-            h, "part \(n)/\(list.len(parts)): build and run \(list.len(part)) \(kind), for at most \(options.limit)",
-        )?
+        step(h, "part \(n + 1)/\(list.len(parts)): build and run \(list.len(part)) \(kind)")?
         let mut words: List[
             String,
         ] = [
             "--all",
             "--json",
-            "-j",
-            "4",
+            "-j", "\(TEST_JOBS / width)",
             "--test-timeout",
             "300",
             "--timeout",
@@ -361,25 +431,29 @@ fn run_laws(
                 list.push(mut words, "Secret:\(spec)")
             }
         }
-        if pending > 0 {
+        if n == 0 && item.refusals > 0 {
             list.push(mut words, "--refusals")
         }
-        let words = measured(test_words(g, p, root, words))
-        let report = if exec == "" {
-            measured_report(h, words)?
-        } else {
-            exec_checked(h, p, options.execs, words, exec_unchanged, measured_report)?
-        }
-        let tally = development_verdict(report, part, pending) ?=> |why| Failed(why)
-        pending = 0
-        step(
-            h, "passed executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)\(work_line(h)?)",
-        )?
-        total.executed += tally.executed
-        total.reused += tally.reused
-        total.refusals += tally.refusals
+        list.push(mut commands, measured(h, test_words(g, p, root, words), n))
     }
-    Ok(())
+    let batch = Batch(
+        parts: take parts,
+        commands: take commands,
+        width: width,
+        refusals: item.refusals,
+    )
+    let (tally, take stop) = if exec == "" {
+        run_batch(h, batch)?
+    } else {
+        exec_checked(h, p, options.execs, batch, exec_unchanged, run_batch)?
+    }
+    total.executed += tally.executed
+    total.reused += tally.reused
+    total.refusals += tally.refusals
+    match take stop {
+        Some(take why) => Error(take why),
+        None => Ok(()),
+    }
 }
 
 // Stage or lock a root once. Every package in it shares the outcome, which is "" for success.
@@ -444,8 +518,8 @@ fn check_package(
         list.push(mut words, "--timeout")
         list.push(mut words, clone(limit))
         step(h, "hirsel \(joined(words))")?
-        let _ = measured_report(h, measured(words))?
-        step(h, "checked\(work_line(h)?)")?
+        let _ = native_report(h, measured(h, words, 0))?
+        step(h, "checked\(work_line(h, 0)?)")?
     }
     Ok(())
 }
