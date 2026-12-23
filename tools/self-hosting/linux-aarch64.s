@@ -268,9 +268,8 @@
     b .Lcause
 3:  cmp x10, #6
     b.ne .Lcause
-    add x11, x12, #2144             // native.ASSERTION + 96
-    ldr x12, [x12, #2048]
-    sub x11, x11, x12
+    add x11, x12, #3168             // native.ASSERTION + 64
+    ldr x12, [x12, #3104]
 .Lcause:
     adr x1, .Lcauses
 1:  ldrb w2, [x1], #1

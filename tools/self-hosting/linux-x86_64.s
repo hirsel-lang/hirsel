@@ -3184,16 +3184,15 @@
 .Lnot_fail:
     cmp edx, 6
     jne .Lother_cause
-    # Fail("assert"). Only the uncaught continuation reads the suffix,
-    # ending at native.ASSERTION + 96 on the writable state page.
+    # Fail("assert"). Only the uncaught continuation reads the detail, whose length
+    # is at native.ASSERTION and text 64 bytes on.
     movabs rax, 0x736122286c696146
     mov [rsp], rax
     movabs rax, 0x292274726573
     mov [rsp+8], rax
     mov edx, 14
-    mov r9d, 0x3ff860
-    mov r10, [r9-96]
-    sub r9, r10
+    mov r9d, 0x3ffc60
+    mov r10, [r9-64]
     jmp .Lcause_name
 .Lother_cause:
     cause 7, 0x7974696361706143, 8    # Capacity
