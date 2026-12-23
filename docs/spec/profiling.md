@@ -531,7 +531,18 @@ optional incident ID. The incident ID is
 `session:source:window:sequence`. A stale ID refuses selection after
 replacement. The event ID omits the session prefix. Selection preserves
 the trigger even when the row cap or time range would exclude it.
-Intervals crossing the left edge retain their original bounds. All
+An interval is selected when any of it lies in the range: it starts before
+the range ends and ends after the range starts. One that ends exactly where
+the range starts, or starts exactly where the range ends, is left out. An
+interval of no length counts as an instant. An instant, such as a sample, is
+selected at the range's start and left out at its end. A gap covers the last
+instant it names, and a writer the instant it was last observed, so each is
+still selected when the range starts there. A row without an end is selected
+in every range that ends after its start. A producer event without one is
+selected only up to the last time its producer was observed. A callback, or a
+presentation still pending when the producer was last observed, extends a
+producer event to that time.
+Intervals crossing an edge retain their original bounds. All
 integers except the version are decimal strings, missing values are null
 and `clipped` lists out-of-range fields plus `producer` when reported.
 The default cap is 1024 rows per track, configurable from 1 to 4096.
@@ -553,8 +564,8 @@ to the producer. Unrelated producers can reuse them.
 The selection includes task lifetimes, slices, waits, I/O operations
 (`io`), host-stack intervals (`host_stacks`), located gaps, sample stacks
 and coverage counters. An I/O row carries its task, numeric site and
-operation, its outcome's `written` word as `bytes`, error tag, status, pending
-and callback time. It excludes command lines, source, paths, raw PCs, window
+operation, its outcome's `written` word as `bytes`, error tag and code, status,
+pending and callback time. It excludes command lines, source, paths, raw PCs, window
 titles, input payloads and thread names. Symbols
 outside the short identifier vocabulary become frame IDs. The full
 profile can contain sensitive source and command information. Share the
@@ -1371,6 +1382,8 @@ mappings has status `unknown_mapping`.
 in the wait, issue, resume, deliver and abort callbacks contributes to
 `callback_ns`. Time waiting for readiness or a deadline contributes to
 `pending_ns`. The total operation interval can also include scheduler delay.
+A begin whose token belongs to an operation still open starts a new one. The
+earlier operation stays open with the time recorded for it so far.
 
 ## Joins, stage intervals and Unit states
 
@@ -1689,7 +1702,8 @@ before issue and the sum of the outcomes' `written` words (bytes for writes,
 an operation-defined word otherwise; null once the sum exceeds u64). It sums
 `pending_ns`, `callback_ns` and the begin-to-end time of ended operations as
 `total_ns`, and names the
-longest ended operation's duration and task. `host_sites` groups
+longest ended operation's duration and task. An operation with a nonzero status
+was cancelled. Any other with a nonzero error tag or code failed. `host_sites` groups
 `host_stack_interval` rows by site with interval, open, incomplete and
 distinct task counts and the same total and longest-interval columns. Both
 tables sort by `total_ns` descending, then by site, and are capped by
