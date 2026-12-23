@@ -70,7 +70,7 @@ static uint8_t serve(Word ctx, Word *result, Word *input) {
 
 static uint8_t connect_peer(Word ctx, Word *result, Word *input) {
     Outcome r = hirsel_core_host_connect(ctx, *input, 0, 0, 0x7f000001, 443, 0, 0, 0, 0);
-    *result = r.value;
+    *result = r.error;
     return r.status;
 }
 
@@ -80,8 +80,8 @@ static void withdraw_caller(Word ctx, Word port, Value word) {
     Word call = ok(hirsel_core_port_next(ctx, port, 0)), result;
     hirsel_core_cancel(ctx, s.task);
     Join j = hirsel_core_join(ctx, s.task, &result, 0);
-    assert(!j.status && j.kind == 2 && j.causes);
-    hirsel_core_causes_drop(j.causes);
+    // CONC-7: a socket call cancelled after issue returns Aborted.
+    assert(!j.status && !j.kind && result == 7);
     // The withdrawn call now owns a copy. Its successor must be reachable
     // through that copy even after the caller's stack has been retired.
     assert(ok(hirsel_core_call_word(ctx, call, 4, 0)) == 443);
