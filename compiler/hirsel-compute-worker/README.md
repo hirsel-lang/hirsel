@@ -104,6 +104,9 @@ keeps the other generation's row, with its own time, while that row is wanted an
 * `drained` means the exclusive lease was free with nothing in flight. Only the candidate's
   own worker asks, and only while the selection it replaces is fenced. If the fence lifts
   before the row is written, the row is dropped.
+  Whoever writes `rollout/active.json` must lift a fence only by activating the next epoch, never
+  by clearing it under the same epoch, so a drained row can count for only one fence. Activation
+  relies on this row and does not check the lease itself.
 
 `at_ms` is the time of the row's oldest check, taken before the question was asked. The
 rollout, the reservation, the cordon, the drain and both records are read again for every row.
