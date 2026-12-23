@@ -13,6 +13,21 @@ type SizePlaceHttp {
     base: std.http.Config,
     demand: SizeHttpDemand,
     server: SizeHttpServerDemand,
+    quote: fn(
+        std.http.Config,
+        Sizing,
+        u64,
+        SizeHttpDemand,
+        SizeHttpServerDemand,
+        SizeHttpOverrides,
+        u64,
+        Option[operator.AdmissionSettings],
+    ) -> Result[SizeHttpServer, SizeError],
+    live: fn(
+        SizeHttpServerDemand,
+        SizeHttpServer,
+        PlaceAdmission,
+    ) -> Result[(u64, u64, u64), SizeError],
 }
 
 pub opaque type SizePlaceBinding {
@@ -135,7 +150,7 @@ pub fn place_sizing_settled[G: send, H: shareable + inert + send, S: send, A: se
             direct.subscription_read_bytes = app.subscription_read_bytes
             direct.frame_bytes = app.frame_bytes
             direct.stream_queue = app.stream_queue
-            Some(size_place_http(reg, app, workload, demand)?)
+            Some((app.services.link.size)(reg, app, workload, demand)?)
         },
         (None, None) => None,
         (
@@ -195,7 +210,7 @@ fn size_place_http[G: send, H: shareable + inert + send, A: send](
     }
     let layout = HttpTransportLayout(context: bytes[HttpContext[A]])
     let mut reply_bytes = template_reply_max(reg.t)
-    let configured = configured_relay_key_max(app.managed, app.services)
+    let configured = configured_relay_key_max(app.managed, app.services.app)
     let mut relay_key_bytes = http_reg_relay_key_max(registered, configured)
     if let Some((key, reply)) = demand.previous_http {
         relay_key_bytes = order.max(key, relay_key_bytes)
@@ -217,7 +232,44 @@ fn size_place_http[G: send, H: shareable + inert + send, A: send](
         reply_bytes,
         claims: map.len(reg.t.keyed) != 0u64,
     )
-    Ok(SizePlaceHttp(base: clone(app.http), demand: needs, server: take server))
+    Ok(SizePlaceHttp(
+        base: clone(app.http),
+        demand: needs,
+        server: take server,
+        quote: size_http_server,
+        live: live_http_charges,
+    ))
+}
+
+// The transport, session and relay charges of the app as it will run.
+fn live_http_charges(
+    server: SizeHttpServerDemand,
+    app: SizeHttpServer,
+    admission: PlaceAdmission,
+) -> Result[(u64, u64, u64), SizeError] {
+    let Some(
+        transport,
+    ) = quote_place_http_transport(
+        app.budget.config,
+        server.layout,
+        app.budget.state_bytes,
+        server.upgrade_bytes,
+        server.stream_bytes,
+    ) else {
+        return Error(SizeOverflow(path: "PlaceHttp.server_bytes", operation: "live transport"))
+    }
+    let sessions = quote_place_http_sessions(admission) ?=> size_place_capacity
+    let Some(
+        (_, _, relay),
+    ) = sized_relay(
+        app.relay_config,
+        server.relay_key_bytes,
+        server.reply_bytes,
+        server.claims,
+    ) else {
+        return Error(SizeOverflow(path: "PlaceHttp.server_bytes", operation: "live relay"))
+    }
+    Ok((transport, sessions, relay))
 }
 
 fn size_direct(
@@ -312,7 +364,7 @@ fn quote_size_place(
     let http = if let Some(app) = view binding.http {
         let mut app_pins = http_pins
         app_pins.publisher_bytes = None
-        let mut http = size_http_server(
+        let mut http = (app.quote)(
             app.base,
             request,
             ladder,
@@ -751,28 +803,7 @@ pub fn apply_place_settled[G: send, H: shareable + inert + send, S: send, A: sen
             before.direct.stream_queue,
             binding.direct.stream_queue,
         )?
-        let Some(
-            transport,
-        ) = quote_place_http_transport(
-            budget.config,
-            live.server.layout,
-            budget.state_bytes,
-            live.server.upgrade_bytes,
-            live.server.stream_bytes,
-        ) else {
-            return Error(SizeOverflow(path: "PlaceHttp.server_bytes", operation: "live transport"))
-        }
-        let sessions = quote_place_http_sessions(live_admission) ?=> size_place_capacity
-        let Some(
-            (_, _, relay),
-        ) = sized_relay(
-            app.relay_config,
-            live.server.relay_key_bytes,
-            live.server.reply_bytes,
-            live.server.claims,
-        ) else {
-            return Error(SizeOverflow(path: "PlaceHttp.server_bytes", operation: "live relay"))
-        }
+        let (transport, sessions, relay) = (live.live)(live.server, app, live_admission)?
         if transport > app.transport || sessions > app.sessions || relay > app.relay {
             return Error(InvalidField(
                 path: "PlaceHttp.server_bytes",
