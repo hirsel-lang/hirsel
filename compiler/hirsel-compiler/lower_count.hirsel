@@ -51,7 +51,9 @@ fn held_range(
         }
         data = match c.tys[int.widen(cur)] {
             types.BoxOf(_) => read_words(mut l, data[0], from, n),
-            types.ArcOf(_) | types.RcOf(_) | types.SharedOf(_) => read_words(mut l, data[0], 1 + from, n),
+            types.ArcOf(_)
+                | types.RcOf(_)
+                | types.SharedOf(_) => read_words(mut l, data[0], 1 + from, n),
             _ => return None,
         }
         cur = inner
@@ -1397,16 +1399,10 @@ fn copy_parts(
         return Some(ir.dup(v))
     }
     if let types.BoxOf(payload) = c.tys[int.widen(t)] {
-        // MEM-17 admits a block before its contents. Until the copy succeeds,
-        // failure owes only the backing, never a drop of uninitialized fields.
-        if metered(l) {
-            let unit = constant(mut l, 1)
-            task_work(mut l, unit, 2, 0)
-        }
+        // Until the copy succeeds, failure owes only the backing, never a drop of
+        // uninitialized fields.
         let width = words(m, c, payload)
-        let Ok(node) = allocate_node(m, c, mut l, payload, width, 0) else {
-            return None
-        }
+        let node = copied_node(m, c, mut l, payload)?
         // Copying plain words cannot fail, so they go straight into the new block.
         if width >= WIDE && types.plain(m, c.tys, c.field_ty, payload) {
             let to = address(mut l, ir.ValueBase(node), [ir.Field(0)])
@@ -1427,24 +1423,14 @@ fn copy_parts(
     }
     if types.is_product(c.tys, t) {
         let fields = types.payload(m, c.tys, c.field_ty, t, 0)
-        if let types.RecordOf(r) = c.tys[int.widen(t)] {
-            let record = m.records[int.widen(r)]
-            if record.is_scoped {
-                for i in check.low(record.fields) .. check.high(record.fields) {
-                    if check.mentions_view(m, m.fields[i].ty)
-                        || check.scoped_function(m, record.unit, m.fields[i].ty) {
-                        return None
-                    }
-                }
-            }
-            if m.units[int.widen(record.unit)].name == "core.deque"
-                && record.unit > check.program_units(m)
-                && check.spelled(m, record.name, "Deque") {
-                // MEM-17 packs only the occupied slots, starting at the logical front.
-                let ring = copy_elements(m, c, mut l, fields[0], v[0], v[2], Some(v[1]))?
-                let zero = constant(mut l, 0)
-                return Some([ring, zero, v[2]])
-            }
+        if holds_view(m, c, t) {
+            return None
+        }
+        if deque_element(m, c, t) != None {
+            // MEM-17 packs only the occupied slots, starting at the logical front.
+            let ring = copy_elements(m, c, mut l, fields[0], v[0], v[2], Some(v[1]))?
+            let zero = constant(mut l, 0)
+            return Some([ring, zero, v[2]])
         }
         return clone_fields(m, c, mut l, fields, v, 0)
     }
@@ -1481,6 +1467,71 @@ fn copy_parts(
     Some([copy_elements(m, c, mut l, t, v[0], count, None)?])
 }
 
+// The block for a copy of a box, which MEM-17 admits before its contents.
+fn copied_node(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    payload: u32,
+) -> Option[ir.ValueId] {
+    if metered(l) {
+        let unit = constant(mut l, 1)
+        task_work(mut l, unit, 2, 0)
+    }
+    match allocate_node(m, c, mut l, payload, words(m, c, payload), 0) {
+        Ok(node) => Some(node),
+        Error(_) => None,
+    }
+}
+
+// An empty list with room for a copy of `count` elements.
+fn copied_backing(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    el: u32,
+    count: ir.ValueId,
+) -> Option[ir.ValueId] {
+    let Ok(layout) = list_layout(m, c, el) else {
+        return None
+    }
+    if metered(l) {
+        element_work(mut l, count, layout.logical, 12, 0)
+        if !types.plain(m, c.tys, c.field_ty, el) {
+            task_work(mut l, count, 2, 0)
+        }
+    }
+    Some(with_capacity(mut l, layout, count))
+}
+
+// The slot of element `i` of a deque whose first is at `front` of the ring.
+fn ring_index(mut l: Lower, ring: ir.ValueId, front: ir.ValueId, i: ir.ValueId) -> ir.ValueId {
+    let cap = read_word(mut l, ring, 1)
+    let room = wrap(mut l, ir.Sub, cap, front)
+    let before = compare(mut l, ir.Lt, types.U64, i, room)
+    let direct = wrap(mut l, ir.Add, front, i)
+    let wrapped = wrap(mut l, ir.Sub, i, room)
+    select(mut l, before, direct, wrapped)
+}
+
+// Whether `t` is a scoped record that borrows, which nothing copies.
+fn holds_view(m: source.syntax.Module, c: check.Checked, t: u32) -> bool {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let record = m.records[int.widen(r)]
+    if !record.is_scoped {
+        return false
+    }
+    for i in check.low(record.fields) .. check.high(record.fields) {
+        if check.mentions_view(m, m.fields[i].ty)
+            || check.scoped_function(m, record.unit, m.fields[i].ty) {
+            return true
+        }
+    }
+    false
+}
+
 fn copy_elements(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1495,13 +1546,7 @@ fn copy_elements(
         return None
     }
     let plain = types.plain(m, c.tys, c.field_ty, el)
-    if metered(l) {
-        element_work(mut l, count, layout.logical, 12, 0)
-        if !plain {
-            task_work(mut l, count, 2, 0)
-        }
-    }
-    let ptr = with_capacity(mut l, layout, count)
+    let ptr = copied_backing(m, c, mut l, el, count)?
     if front == None && plain {
         append(mut l, ptr, source, layout)
         return Some(ptr)
@@ -1527,14 +1572,7 @@ fn copy_elements(
     let sz = constant(mut l, layout.stride)
     let index = match front {
         None => i,
-        Some(first) => {
-            let cap = read_word(mut l, source, 1)
-            let room = wrap(mut l, ir.Sub, cap, first)
-            let before = compare(mut l, ir.Lt, types.U64, i, room)
-            let direct = wrap(mut l, ir.Add, first, i)
-            let wrapped = wrap(mut l, ir.Sub, i, room)
-            select(mut l, before, direct, wrapped)
-        },
+        Some(first) => ring_index(mut l, source, first, i),
     }
     let src = one(runtime3(mut l, "list_at", source, index, sz, 1, true))
     let x = element(m, c, mut l, el, src)

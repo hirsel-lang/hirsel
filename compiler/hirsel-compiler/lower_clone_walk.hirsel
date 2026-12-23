@@ -1,0 +1,704 @@
+// FAIL-17. A copy of a type that owns itself keeps the parts still to copy in a worklist, so
+// the stack it uses does not depend on the value.
+const CLONE_WALK: u8 = 61
+
+const WALK_PUSH: u8 = 62
+
+// An entry is a site of the walk, the source and destination it goes on with, and a source row.
+const WALK_ENTRY: u64 = 4
+
+// Entries in the frame, before the list moves to a block of its own.
+const WALK_ENTRIES: u64 = 16
+
+// The words before those entries: the end of the list, the end of its room, its start, and
+// the block it is in, or zero.
+const WALK_HEAD: u64 = 4
+
+type ValueWalk {
+    // The types it visits, which are on a cycle.
+    group: List[u32],
+    // The block that visits a value of each type, given two addresses.
+    visits: List[u32],
+    // The block that goes on with the rows of each type that has them.
+    rows: List[u32],
+    work: ir.ValueId,
+    // Goes on with the entry it is given.
+    go: u32,
+    // Whether a visit may enter the next one without `go`. Wasm has no such loop.
+    direct: bool,
+    // Goes on with the last entry.
+    next: u32,
+    // Where a walk with no entry left ends.
+    done: u32
+}
+
+fn deque_element(m: source.syntax.Module, c: check.Checked, t: u32) -> Option[u32] {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return None
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return None
+    }
+    let record = m.records[int.widen(r)]
+    if m.units[int.widen(record.unit)].name != "core.deque"
+        || record.unit <= check.program_units(m)
+        || !check.spelled(m, record.name, "Deque") {
+        return None
+    }
+    list_element(c, types.payload(m, c.tys, c.field_ty, t, 0)[0])
+}
+
+// The types of the parts that a copy of a `t` copies in turn.
+fn copied_parts(m: source.syntax.Module, c: check.Checked, t: u32) -> List[u32] {
+    if types.plain(m, c.tys, c.field_ty, t)
+        || types.shown_type(c.tys, t) != t
+        || counted_payload(c, t) != None {
+        return []
+    }
+    if let types.SharedOf(_) = c.tys[int.widen(t)] {
+        return []
+    }
+    if let Some(el) = deque_element(m, c, t) {
+        return [el]
+    }
+    let mut out: List[u32] = list.new()
+    if let Some(shape) = owned_shape(c, t) {
+        for (part, _) in shape_parts(m, c, shape) {
+            list.push(mut out, part)
+        }
+        return out
+    }
+    if let Some((el, _)) = types.inline_parts(c.tys, t) {
+        return [el]
+    }
+    let n = if types.is_product(c.tys, t) {
+        1u32
+    } else {
+        types.tags(m, c.tys, t)
+    }
+    for k in 0u32 .. n {
+        ir.extend(mut out, types.payload(m, c.tys, c.field_ty, t, k))
+    }
+    out
+}
+
+// The types that both hold and are held by `root`, in type order. It is empty when `root`
+// cannot hold itself.
+fn clone_group(m: source.syntax.Module, c: check.Checked, root: u32) -> List[u32] {
+    let mut found: List[u32] = [root]
+    let mut seen: Map[u32, bool] = map.new()
+    let mut edges: List[(u32, u32)] = list.new()
+    let mut next = 0u64
+    while next < list.len(found) {
+        let t = found[next]
+        next += 1
+        for part in copied_parts(m, c, t) {
+            list.push(mut edges, (part, t))
+            if part != root && !ir.map_contains(seen, part) {
+                ir.map_insert(mut seen, part, true)
+                list.push(mut found, part)
+            }
+        }
+    }
+    holders_of(edges, root)
+}
+
+fn clear_words(mut l: Lower, ptr: ir.ValueId, n: u64) {
+    let zero = constant(mut l, 0)
+    if n >= LARGE_ARGUMENT {
+        let at = address(mut l, ir.ValueBase(ptr), [ir.Field(0)])
+        fill_words(mut l, at, n, zero)
+        return
+    }
+    for k in 0u64 .. n {
+        store_word(mut l, ptr, ir.narrow(k), zero)
+    }
+}
+
+// The whole body of a copy of a `t` that can hold itself. `given` is `t`'s words, or their
+// address when there are more than two.
+fn copy_recursive(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    given: List[ir.ValueId],
+) -> bool {
+    let group = clone_group(m, c, t)
+    let Some(place) = position(group, t) else {
+        return false
+    }
+    if copy_childless(m, c, mut l, t, group, given) == None {
+        return false
+    }
+    let n = words(m, c, t)
+    let mut from = given[0]
+    let mut to = ir.ValueId(id: l.out)
+    if n <= 2 {
+        from = scratch_words(mut l, n)
+        store_words(mut l, from, 0, given)
+        to = scratch_words(mut l, n)
+    }
+    clear_words(mut l, to, n)
+    l.unwind = true
+    ir.push(mut l.scope, FieldAt(ptr: to, offset: 0, ty: t))
+    let target = helper(mut l, CLONE_WALK, group[0])
+    let which = constant(mut l, place)
+    let _ = call(mut l, target, [ir.ByValue(which), ir.ByValue(from), ir.ByValue(to)], 0, true)
+    let _ = pop_hold(m, c, mut l)
+    let out = if n <= 2 {
+        read_words(mut l, to, 0, n)
+    } else {
+        ir.empty_list()
+    }
+    ret(m, c, mut l, out)
+    true
+}
+
+// Copy a `t` that holds no value of its own cycle without the walk, and go on for the others.
+fn copy_childless(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    t: u32,
+    group: List[u32],
+    given: List[ir.ValueId],
+) -> Option[()] {
+    let n = words(m, c, t)
+    let walk = block(mut l, 0)
+    if let Some(Rows(el)) = owned_shape(c, t) {
+        let count = read_word(mut l, given[0], 1)
+        let here = block(mut l, 0)
+        branch(mut l, count, walk, here)
+        l.cur = Some(here)
+        let ptr = copied_backing(m, c, mut l, el, count)?
+        ret(m, c, mut l, [ptr])
+        l.cur = Some(walk)
+        return Some(())
+    }
+    if deque_element(m, c, t) != None
+        || holds_view(m, c, t)
+        || core.option.is_some(owned_shape(c, t)) {
+        jump0(mut l, walk)
+        l.cur = Some(walk)
+        return Some(())
+    }
+    if types.is_product(c.tys, t) {
+        // One list of its cycle beside plain parts.
+        let mut rows: Option[(u32, u64)] = None
+        let mut fits = true
+        for (part, at) in placed_parts(m, c, types.payload(m, c.tys, c.field_ty, t, 0), 0) {
+            if types.plain(m, c.tys, c.field_ty, part) {
+                continue
+            }
+            let el = match owned_shape(c, part) {
+                Some(Rows(el)) if rows == None && position(group, part) != None => el,
+                _ => {
+                    fits = false
+                    break
+                },
+            }
+            rows = Some((el, at))
+        }
+        if let Some((el, at)) = rows && fits {
+            let source = if n <= 2 {
+                given[at]
+            } else {
+                read_word(mut l, given[0], ir.narrow(at))
+            }
+            let count = read_word(mut l, source, 1)
+            let here = block(mut l, 0)
+            branch(mut l, count, walk, here)
+            l.cur = Some(here)
+            let mut out = if n <= 2 {
+                ir.dup(given)
+            } else {
+                read_words(mut l, given[0], 0, n)
+            }
+            out[at] = copied_backing(m, c, mut l, el, count)?
+            ret(m, c, mut l, out)
+        } else {
+            jump0(mut l, walk)
+        }
+        l.cur = Some(walk)
+        return Some(())
+    }
+    let here = block(mut l, 0)
+    let tag = if n <= 2 {
+        given[0]
+    } else {
+        read_word(mut l, given[0], 0)
+    }
+    for k in 0u32 .. types.tags(m, c.tys, t) {
+        let mut plain = true
+        for f in types.payload(m, c.tys, c.field_ty, t, k) {
+            plain = plain && types.plain(m, c.tys, c.field_ty, f)
+        }
+        if plain {
+            let key = constant(mut l, int.widen(k))
+            let is = compare(mut l, ir.Eq, types.U64, tag, key)
+            let no = block(mut l, 0)
+            branch(mut l, is, here, no)
+            l.cur = Some(no)
+        }
+    }
+    jump0(mut l, walk)
+    l.cur = Some(here)
+    let out = if n <= 2 {
+        ir.dup(given)
+    } else {
+        read_words(mut l, given[0], 0, n)
+    }
+    ret(m, c, mut l, out)
+    l.cur = Some(walk)
+    Some(())
+}
+
+fn free_walk_list(mut l: Lower, work: ir.ValueId) {
+    let block = read_word(mut l, work, 3)
+    let _ = runtime1(mut l, "free", block, 0, false)
+}
+
+fn walk_push_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let entry = block(mut l, 1 + WALK_ENTRY)
+    let grow = block(mut l, 0)
+    let fits = block(mut l, 0)
+    let put = block(mut l, 1)
+    l.cur = Some(entry)
+    let given = params_of(l, entry)
+    let work = given[0]
+    let top = read_word(mut l, work, 0)
+    let limit = read_word(mut l, work, 1)
+    let full = compare(mut l, ir.Eq, types.U64, top, limit)
+    branch(mut l, full, grow, fits)
+    l.cur = Some(fits)
+    jump1(mut l, put, top)
+    l.cur = Some(grow)
+    let base = read_word(mut l, work, 2)
+    let used = wrap(mut l, ir.Sub, top, base)
+    let room = wrap(mut l, ir.Add, used, used)
+    // The nodes on the path are charged already, so the list is not (MEM-19).
+    let free = constant(mut l, 0)
+    let moved = one(runtime2(mut l, "map_alloc", room, free, 1, true))
+    let _ = runtime3(mut l, "move_bytes", moved, base, used, 0, false)
+    free_walk_list(mut l, work)
+    let end = wrap(mut l, ir.Add, moved, room)
+    store_words(mut l, work, 1, [end, moved, moved])
+    let onward = wrap(mut l, ir.Add, moved, used)
+    jump1(mut l, put, onward)
+    l.cur = Some(put)
+    let at = params_of(l, put)[0]
+    store_words(mut l, at, 0, slice(given, 1, WALK_ENTRY))
+    let size = constant(mut l, WALK_ENTRY * 8)
+    let after = wrap(mut l, ir.Add, at, size)
+    store_word(mut l, work, 0, after)
+    ret(m, c, mut l, ir.empty_list())
+    assemble(take l, mut p)
+}
+
+fn walk_push(
+    mut l: Lower,
+    work: ir.ValueId,
+    site: u64,
+    from: ir.ValueId,
+    to: ir.ValueId,
+    row: ir.ValueId,
+) {
+    let target = helper(mut l, WALK_PUSH, types.UNIT)
+    let key = constant(mut l, site)
+    let args: List[
+        ir.Arg,
+    ] = [ir.ByValue(work), ir.ByValue(key), ir.ByValue(from), ir.ByValue(to), ir.ByValue(row)]
+    let _ = call(mut l, target, take args, 0, true)
+}
+
+// Start a body that takes the place in `group` of the type to visit first and the two
+// addresses to visit it with. `many` marks the types with rows.
+fn open_walk(mut l: Lower, take group: List[u32], many: List[bool]) -> ValueWalk {
+    let entry = block(mut l, 3)
+    let go = block(mut l, WALK_ENTRY)
+    let next = block(mut l, 0)
+    let done = block(mut l, 0)
+    l.cur = Some(entry)
+    let given = params_of(l, entry)
+    let work = scratch_words(mut l, WALK_HEAD + WALK_ENTRIES * WALK_ENTRY)
+    let head = constant(mut l, WALK_HEAD * 8)
+    let base = wrap(mut l, ir.Add, work, head)
+    let room = constant(mut l, WALK_ENTRIES * WALK_ENTRY * 8)
+    let limit = wrap(mut l, ir.Add, base, room)
+    let zero = constant(mut l, 0)
+    store_words(mut l, work, 0, [base, limit, base, zero])
+    l.unwind = true
+    ir.push(mut l.scope, WalkList(work))
+    jump(mut l, go, [given[0], given[1], given[2], zero])
+
+    l.cur = Some(go)
+    let at = params_of(l, go)
+    let n = list.len(group)
+    let mut visits: List[u32] = list.new()
+    let mut rows: List[u32] = list.new()
+    let mut arms: List[ir.Arm] = list.new()
+    for g in 0u64 .. n {
+        let visit = block(mut l, 2)
+        list.push(mut visits, visit)
+        let e = edge(mut l, visit, [at[1], at[2]])
+        list.push(mut arms, ir.Arm(key: g, edge: e))
+        if !many[g] {
+            list.push(mut rows, check.NONE)
+            continue
+        }
+        let row = block(mut l, 3)
+        list.push(mut rows, row)
+        let e = edge(mut l, row, [at[1], at[2], at[3]])
+        list.push(mut arms, ir.Arm(key: n + g, edge: e))
+    }
+    let otherwise = option.unwrap(list.pop(mut arms)).edge
+    let range = ir.Range(start: ir.narrow(list.len(l.arms)), len: ir.narrow(list.len(arms)))
+    ir.extend(mut l.arms, arms)
+    close(mut l, ir.Switch(value: at[0], arms: range, otherwise: otherwise))
+
+    l.cur = Some(next)
+    let top = read_word(mut l, work, 0)
+    let start = read_word(mut l, work, 2)
+    let empty = compare(mut l, ir.Eq, types.U64, top, start)
+    let more = block(mut l, 0)
+    branch(mut l, empty, done, more)
+    l.cur = Some(more)
+    let size = constant(mut l, WALK_ENTRY * 8)
+    let last = wrap(mut l, ir.Sub, top, size)
+    store_word(mut l, work, 0, last)
+    let taken = read_words(mut l, last, 0, WALK_ENTRY)
+    jump(mut l, go, taken)
+    ValueWalk(
+        group: take group,
+        visits: take visits,
+        rows: take rows,
+        work: work,
+        go: go,
+        direct: l.program.addressing != NamedRoom,
+        next: next,
+        done: done,
+    )
+}
+
+// Visit a value of type `g`, given two addresses.
+fn walk_to(mut l: Lower, w: ValueWalk, g: u64, from: ir.ValueId, to: ir.ValueId) {
+    if w.direct {
+        jump2(mut l, w.visits[g], from, to)
+        return
+    }
+    let key = constant(mut l, g)
+    let zero = constant(mut l, 0)
+    jump(mut l, w.go, [key, from, to, zero])
+}
+
+// Go through the rows of type `g` from the first on.
+fn walk_rows(mut l: Lower, w: ValueWalk, g: u64, from: ir.ValueId, to: ir.ValueId) {
+    let zero = constant(mut l, 0)
+    if w.direct {
+        jump(mut l, w.rows[g], [from, to, zero])
+        return
+    }
+    let key = constant(mut l, list.len(w.group) + g)
+    jump(mut l, w.go, [key, from, to, zero])
+}
+
+fn close_walk(m: source.syntax.Module, c: check.Checked, mut l: Lower, w: ValueWalk) {
+    let _ = pop_hold(m, c, mut l)
+    let far = read_word(mut l, w.work, 3)
+    let moved = block(mut l, 0)
+    let out = block(mut l, 0)
+    branch(mut l, far, moved, out)
+    l.cur = Some(moved)
+    let _ = runtime1(mut l, "free", far, 0, false)
+    jump0(mut l, out)
+    l.cur = Some(out)
+}
+
+fn clone_walk_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    root: u32,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
+    let group = clone_group(m, c, root)
+    let mut many: List[bool] = list.new()
+    for t in group {
+        let rows = match owned_shape(c, t) {
+            Some(Rows(_)) | Some(Entries(..)) => true,
+            _ => deque_element(m, c, t) != None,
+        }
+        list.push(mut many, rows)
+    }
+    let w = open_walk(mut l, take group, many)
+    for g in 0u64 .. list.len(w.group) {
+        if clone_visit(m, c, mut l, w, g) == None {
+            return Error("a copy of a value outside the subset")
+        }
+    }
+    l.cur = Some(w.done)
+    close_walk(m, c, mut l, w)
+    ret(m, c, mut l, ir.empty_list())
+    assemble(take l, mut p)
+}
+
+// Copy the value at one address to another, and go on with its first part that can hold it.
+fn clone_visit(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+) -> Option[()] {
+    let t = w.group[g]
+    let rows = w.rows[g]
+    l.cur = Some(w.visits[g])
+    let at = params_of(l, w.visits[g])
+    let (from, to) = (at[0], at[1])
+    if let Some(el) = deque_element(m, c, t) {
+        // MEM-17 packs only the occupied slots, starting at the logical front.
+        let count = read_word(mut l, from, 2)
+        let ptr = copied_backing(m, c, mut l, el, count)?
+        store_word(mut l, to, 0, ptr)
+        store_word(mut l, to, 2, count)
+        clone_rows_from(mut l, w, g, count, from, ptr)
+        l.cur = Some(rows)
+        let row = params_of(l, rows)
+        let source = read_word(mut l, row[0], 0)
+        let front = read_word(mut l, row[0], 1)
+        let count = read_word(mut l, row[0], 2)
+        let index = ring_index(mut l, source, front, row[2])
+        return clone_row(m, c, mut l, w, g, el, row, source, index, count)
+    }
+    match owned_shape(c, t) {
+        Some(Node(payload)) => {
+            if let types.CellOf(_) = c.tys[int.widen(t)] {
+                return None
+            }
+            let node = copied_node(m, c, mut l, payload)?
+            store_word(mut l, to, 0, node)
+            let source = read_word(mut l, from, 0)
+            return clone_parts(m, c, mut l, w, [(payload, 0)], source, node)
+        }
+        Some(Counted(_)) => return None,
+        Some(Rows(el)) => {
+            let source = read_word(mut l, from, 0)
+            let count = read_word(mut l, source, 1)
+            let ptr = copied_backing(m, c, mut l, el, count)?
+            store_word(mut l, to, 0, ptr)
+            clone_rows_from(mut l, w, g, count, source, ptr)
+            l.cur = Some(rows)
+            let row = params_of(l, rows)
+            let count = read_word(mut l, row[0], 1)
+            return clone_row(m, c, mut l, w, g, el, row, row[0], row[2], count)
+        }
+        Some(Entries(k: k, v: v)) => {
+            let source = read_word(mut l, from, 0)
+            let none = block(mut l, 0)
+            let table = copied_table(m, c, mut l, k, v, source, none)?
+            store_word(mut l, to, 0, table)
+            walk_rows(mut l, w, g, source, table)
+            l.cur = Some(none)
+            let empty = static_addr(mut l, native.EMPTY_MAP - check.STATIC)
+            store_word(mut l, to, 0, empty)
+            jump0(mut l, w.next)
+            return clone_entry(m, c, mut l, w, g, k, v)
+        }
+        None => {},
+    }
+    if holds_view(m, c, t) {
+        return None
+    }
+    if types.is_product(c.tys, t) {
+        let parts = placed_parts(m, c, types.payload(m, c.tys, c.field_ty, t, 0), 0)
+        return clone_parts(m, c, mut l, w, parts, from, to)
+    }
+    if let Some((el, n)) = types.inline_parts(c.tys, t) {
+        let mut fs: List[u32] = list.new()
+        for _ in 0u64 .. n {
+            list.push(mut fs, el)
+        }
+        return clone_parts(m, c, mut l, w, placed_parts(m, c, fs, 0), from, to)
+    }
+    let tag = read_word(mut l, from, 0)
+    for k in 0u32 .. types.tags(m, c.tys, t) {
+        let fs = types.payload(m, c.tys, c.field_ty, t, k)
+        let mut plain = true
+        for f in fs {
+            plain = plain && types.plain(m, c.tys, c.field_ty, f)
+        }
+        if plain {
+            continue
+        }
+        let key = constant(mut l, int.widen(k))
+        let is = compare(mut l, ir.Eq, types.U64, tag, key)
+        let yes = block(mut l, 0)
+        let no = block(mut l, 0)
+        branch(mut l, is, yes, no)
+        l.cur = Some(yes)
+        store_word(mut l, to, 0, tag)
+        clone_parts(m, c, mut l, w, placed_parts(m, c, fs, 1), from, to)?
+        l.cur = Some(no)
+    }
+    let all = read_words(mut l, from, 0, words(m, c, t))
+    store_words(mut l, to, 0, all)
+    jump0(mut l, w.next)
+    Some(())
+}
+
+fn placed_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    fs: List[u32],
+    from: u64,
+) -> List[(u32, u64)] {
+    let mut at = from
+    let mut out: List[(u32, u64)] = list.new()
+    for f in fs {
+        list.push(mut out, (f, at))
+        at += words(m, c, f)
+    }
+    out
+}
+
+// Copy the parts at these words. The others come first, so that a value whose last part can
+// hold it needs no entry.
+fn clone_parts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    parts: List[(u32, u64)],
+    from: ir.ValueId,
+    to: ir.ValueId,
+) -> Option[()] {
+    let mut later: List[(u64, u64)] = list.new()
+    for (t, at) in parts {
+        if let Some(g) = position(w.group, t) {
+            list.push(mut later, (g, at))
+            continue
+        }
+        let part = read_words(mut l, from, at, words(m, c, t))
+        let copied = clone_value(m, c, mut l, t, part)?
+        store_words(mut l, to, at, copied)
+    }
+    let zero = constant(mut l, 0)
+    let mut k = list.len(later)
+    while k > 0 {
+        k -= 1
+        let (g, at) = later[k]
+        let skip = constant(mut l, at * 8)
+        let source = wrap(mut l, ir.Add, from, skip)
+        let target = wrap(mut l, ir.Add, to, skip)
+        if k == 0 {
+            walk_to(mut l, w, g, source, target)
+        } else {
+            walk_push(mut l, w.work, g, source, target, zero)
+        }
+    }
+    // Does nothing when the first part closed the block.
+    jump0(mut l, w.next)
+    Some(())
+}
+
+fn clone_rows_from(
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+    count: ir.ValueId,
+    from: ir.ValueId,
+    to: ir.ValueId,
+) {
+    let some = block(mut l, 0)
+    branch(mut l, count, some, w.next)
+    l.cur = Some(some)
+    walk_rows(mut l, w, g, from, to)
+}
+
+// Leave an entry for the rows of type `g` from `next` on, if there are any.
+fn clone_rest(
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+    row: List[ir.ValueId],
+    next: ir.ValueId,
+    count: ir.ValueId,
+) {
+    let more = compare(mut l, ir.Lt, types.U64, next, count)
+    let rest = block(mut l, 0)
+    let here = block(mut l, 0)
+    branch(mut l, more, rest, here)
+    l.cur = Some(rest)
+    walk_push(mut l, w.work, list.len(w.group) + g, row[0], row[1], next)
+    jump0(mut l, here)
+    l.cur = Some(here)
+}
+
+fn clone_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+    el: u32,
+    row: List[ir.ValueId],
+    source: ir.ValueId,
+    index: ir.ValueId,
+    count: ir.ValueId,
+) -> Option[()] {
+    let unit = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, row[2], unit)
+    clone_rest(mut l, w, g, row, next, count)
+    let stride = element_size(m, c, el)
+    let from = element_address(mut l, source, index, stride)
+    let to = element_address(mut l, row[1], row[2], stride)
+    // A refusal releases the rows that the list counts.
+    clear_words(mut l, to, words(m, c, el))
+    store_word(mut l, row[1], 1, next)
+    clone_parts(m, c, mut l, w, [(el, 0)], from, to)
+}
+
+fn clone_entry(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    w: ValueWalk,
+    g: u64,
+    k: u32,
+    v: u32,
+) -> Option[()] {
+    let hash_at = words(m, c, k) + words(m, c, v)
+    let size = (hash_at + 1) * 8
+    l.cur = Some(w.rows[g])
+    let row = params_of(l, w.rows[g])
+    let used = read_word(mut l, row[0], 5)
+    let unit = constant(mut l, 1)
+    let next = wrap(mut l, ir.Add, row[2], unit)
+    let source = map_block(mut l, row[0], size)
+    let from = map_row(mut l, source, row[2])
+    let saved = read_word(mut l, from, ir.narrow(hash_at))
+    let live = row_live(mut l, saved)
+    let present = block(mut l, 0)
+    let vacant = block(mut l, 0)
+    let onward = block(mut l, 0)
+    branch(mut l, live, present, vacant)
+    l.cur = Some(vacant)
+    let more = compare(mut l, ir.Lt, types.U64, next, used)
+    branch(mut l, more, onward, w.next)
+    l.cur = Some(onward)
+    jump(mut l, w.rows[g], [row[0], row[1], next])
+    l.cur = Some(present)
+    clone_rest(mut l, w, g, row, next, used)
+    let table = map_block(mut l, row[1], size)
+    let ordinal = read_word(mut l, row[1], 1)
+    let to = map_row(mut l, table, ordinal)
+    store_word(mut l, to, ir.narrow(hash_at), saved)
+    count_row(mut l, row[1], table, saved, ordinal)
+    clone_parts(m, c, mut l, w, [(k, 0), (v, words(m, c, k))], from, to)
+}

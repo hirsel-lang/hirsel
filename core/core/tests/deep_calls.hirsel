@@ -43,19 +43,182 @@ fn a_walk_too_deep_for_the_stack_fails_with_stack() {
     }
 }
 
-@test
-fn a_clone_too_deep_for_the_stack_fails_with_stack() {
-    let deep = tree(DEEP)
-    assert(depth(clone(tree(100))) == 100)
-    for _ in 0u64 .. 2 {
-        assert(
-            support.cause(isolate(
-                fn() -> Tree {
-                    clone(deep)
-                },
-            ))
-                == "Stack",
-        )
-        assert(depth(clone(tree(100))) == 100)
+// Every way a value can hold more of its own type.
+type Part =
+    End
+    | Row(List[Part])
+    | Pair(left: Box[Part], name: String, right: Box[Part])
+    | Named(Map[String, Part])
+    | Queue(Deque[Part])
+    | Tagged(Arc[String], Box[Part])
+
+fn wrapped(k: u64, take part: Part) -> Part {
+    match k % 5 {
+        0 => Row([End, take part, End]),
+        1 => Pair(left: box.new(take part), name: "l", right: box.new(End)),
+        2 => Pair(left: box.new(End), name: "r", right: box.new(take part)),
+        3 => {
+            let mut rows: Map[String, Part] = map.new()
+            map.insert(mut rows, "gone", End)
+            map.insert(mut rows, "kept", take part)
+            map.insert(mut rows, "last", End)
+            let _ = map.remove(mut rows, "gone")
+            Named(rows)
+        }
+        _ => {
+            // The first element is at the end of the ring.
+            let mut ring: Deque[Part] = deque.with_capacity(2)
+            deque.push_back(mut ring, End)
+            deque.push_back(mut ring, take part)
+            let _ = deque.pop_front(mut ring)
+            deque.push_back(mut ring, End)
+            Queue(ring)
+        }
     }
+}
+
+fn nested(n: u64) -> Part {
+    let mut out = End
+    for k in 0u64 .. n {
+        out = wrapped(k, take out)
+    }
+    out
+}
+
+fn is_end(part: Part) -> bool {
+    match part {
+        End => true,
+        _ => false,
+    }
+}
+
+// Take one `wrapped` off, or nothing when the value is not what it made.
+fn unwrapped(k: u64, take part: Part) -> Option[Part] {
+    match (k % 5, take part) {
+        (0, Row(take row)) => {
+            let mut parts = take row
+            if list.len(parts) != 3 || !is_end(parts[0]) || !is_end(parts[2]) {
+                return None
+            }
+            let _ = list.pop(mut parts)
+            list.pop(mut parts)
+        }
+        (1, Pair(left: take inner, name: name, right: take other)) => {
+            if name != "l" || !is_end(box.unbox(take other)) {
+                return None
+            }
+            Some(box.unbox(take inner))
+        }
+        (2, Pair(left: take other, name: name, right: take inner)) => {
+            if name != "r" || !is_end(box.unbox(take other)) {
+                return None
+            }
+            Some(box.unbox(take inner))
+        }
+        (3, Named(take named)) => {
+            let mut rows = take named
+            let inner = map.remove(mut rows, "kept")
+            let last = map.remove(mut rows, "last")?
+            if !is_end(last) || !map.is_empty(rows) {
+                return None
+            }
+            inner
+        }
+        (4, Queue(take queue)) => {
+            let mut ring = take queue
+            let inner = deque.pop_front(mut ring)
+            let last = deque.pop_front(mut ring)?
+            if !is_end(last) || !deque.is_empty(ring) {
+                return None
+            }
+            inner
+        }
+        _ => None,
+    }
+}
+
+fn is_nested(n: u64, take part: Part) -> bool {
+    let mut left = take part
+    let mut k = n
+    while k > 0 {
+        k -= 1
+        let Some(take inner) = unwrapped(k, take left) else {
+            return false
+        }
+        left = take inner
+    }
+    is_end(left)
+}
+
+@test
+fn a_clone_of_any_depth_is_whole() {
+    let deep = nested(DEEP)
+    let copied = clone(deep)
+    assert(is_nested(DEEP, take copied))
+    assert(is_nested(DEEP, take deep))
+}
+
+fn clones_within(room: u64, value: Part) -> bool {
+    let run = isolate(
+        fn() -> Result[(), Capacity] {
+            bound bytes room {
+                let _ = clone(value)
+            }
+        },
+    )
+    match take run {
+        Ok(Ok(Ok(_))) => true,
+        _ => false,
+    }
+}
+
+// Several parts are left to copy at once, below a handle that the copy shares.
+fn branching(tag: Arc[String]) -> Part {
+    let row = Row([nested(11), nested(12), nested(13)])
+    let pair = Pair(left: box.new(take row), name: "both", right: box.new(nested(14)))
+    Tagged(arc.share(tag), box.new(take pair))
+}
+
+fn is_branching(take part: Part) -> bool {
+    let Tagged(_, take held) = take part else {
+        return false
+    }
+    let Pair(left: take left, name: name, right: take right) = box.unbox(take held) else {
+        return false
+    }
+    let Row(take row) = box.unbox(take left) else {
+        return false
+    }
+    let mut whole = name == "both" && is_nested(14, box.unbox(take right)) && list.len(row) == 3
+    let mut n = 11u64
+    for take part in take row {
+        whole = is_nested(n, take part) && whole
+        n += 1
+    }
+    whole
+}
+
+// Refuses each allocation of a clone in turn. The last clone has only the room that the
+// refused ones gave back.
+@test
+fn a_refused_clone_gives_everything_back() {
+    let tag = arc.new("tag")
+    let value = branching(tag)
+    let mut need = 0u64
+    while !clones_within(need, value) {
+        need += 8
+    }
+    assert(need > 0)
+    let whole = bound bytes need {
+        let mut room = 0u64
+        while room < need {
+            assert(!clones_within(room, value))
+            room += 8
+        }
+        is_branching(clone(value))
+    }
+    assert(result.ok(take whole) == Some(true))
+    assert(is_branching(take value))
+    // Every copy gave its handle back too.
+    assert(result.is_ok(arc.try_unwrap(take tag)))
 }
