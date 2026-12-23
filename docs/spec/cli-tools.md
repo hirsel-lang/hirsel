@@ -538,9 +538,12 @@ reference transitively. Only the selected entries get run rows. Non-test
 declarations and dependency checks still apply. Use `hirsel check` to check
 every test body, including those outside the selection.
 
-A selector that matches no test is refused before any body is checked. So is a
-selected test whose signature needs a capability no manifest or `--grant` option
-approves: the command exits 1 with `missing --grant KIND`, naming the first one.
+A selector that matches no test is refused before any body is checked. So are
+selected tests that need a grant no `--grant` option gives. The command then exits
+1 and prints one `missing --grant KIND` line for each missing grant, with the first
+three tests that need it and a count of the others. A `Secret` or `Cred` line gives
+the parameter's name and never its source. A seeded run compares its grants later,
+because it first refuses the parameters it cannot simulate.
 
 - **`--list`** prints the selected test instances. It honors every selection, seed
   and round option, runs no test or refusal case, and reads and writes no pass.
