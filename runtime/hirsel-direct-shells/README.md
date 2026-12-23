@@ -452,10 +452,11 @@ argument of the stage. Without it the kit refuses only those programs.
 ```
 
 `--runtime FILE` selects a regular shell file. An installed target descriptor
-must match it. Without an installed descriptor, an unregistered Linux cross
+must match it. Without an installed descriptor, a Linux cross
 shell needs the compiler's hex digest in `FILE.descriptor`. Darwin
 checks the complete slot object against its built-in inventory and still
-uses the installed link inputs. Host execution and recipe pins are unchanged.
+uses the installed link inputs. A host build or a recipe takes only the
+shells its own toolchain pins.
 
 ## Creation modes
 
