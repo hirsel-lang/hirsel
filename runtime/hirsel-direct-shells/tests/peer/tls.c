@@ -161,7 +161,7 @@ ht_context *ht_create(const ht_config *cfg) {
         !SSL_CTX_set_ciphersuites(c->ctx, c->hybrid ? "TLS_AES_256_GCM_SHA384" :
             "TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256") ||
         !SSL_CTX_set_cipher_list(c->ctx, "ECDHE+AESGCM:ECDHE+CHACHA20")) goto fail;
-    if (c->hybrid && !SSL_CTX_set1_groups_list(c->ctx, "X25519MLKEM768")) goto fail;
+    if (!SSL_CTX_set1_groups_list(c->ctx, c->hybrid ? "X25519MLKEM768" : "X25519")) goto fail;
     SSL_CTX_set_options(c->ctx, SSL_OP_NO_RENEGOTIATION | SSL_OP_NO_COMPRESSION);
     SSL_CTX_set_session_cache_mode(c->ctx, c->server || c->hybrid ? SSL_SESS_CACHE_OFF :
                                    SSL_SESS_CACHE_CLIENT | SSL_SESS_CACHE_NO_INTERNAL_STORE);
