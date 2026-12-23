@@ -27,10 +27,57 @@ pub fn phases() -> List[String] {
     ]
 }
 
-/// The work a build may count beside its phases: the definitions it checked, those it could not
-/// take from an earlier build, the reachable bodies, and the native units it compiled and reused.
+/// The work a build may count beside its phases: the definitions outside std it checked, the
+/// function bodies of any package it checked again, the reachable bodies, and the native units it
+/// compiled and reused. `rechecked` is no part of `definitions`, so neither bounds the other.
 pub fn work() -> List[String] {
     ["definitions", "rechecked", "reachable", "compiled", "reused", "relinked"]
+}
+
+/// Why a build checked a body again. A reason a report leaves out had no body.
+pub fn reasons() -> List[String] {
+    [
+        "unrecorded",
+        "no_saved_revision",
+        "environment_changed",
+        "new_body",
+        "body_changed",
+        "signature_changed",
+        "dependency_changed",
+        "lookup_changed",
+        "instances_changed",
+        "proof_unreadable",
+        "replay_failed",
+    ]
+}
+
+/// The parts of the check phase a build times one after another.
+pub fn check_stages() -> List[String] {
+    [
+        "imports",
+        "headers_bindings",
+        "proof_read",
+        "keys_hashes",
+        "bodies",
+        "bodies_merge",
+        "generic_rounds",
+        "ownership",
+        "constants",
+        "proof_write",
+        "parse_write",
+    ]
+}
+
+/// What a build reports about reuse beside its counters.
+fn reuse() -> List[String] {
+    [
+        "bodies_reused",
+        "body_checks",
+        "lowering_hits",
+        "lowering_misses",
+        "probe_hits",
+        "probe_misses",
+    ]
 }
 
 /// What perf counts over a build, before any host's own spelling.
@@ -68,6 +115,19 @@ pub fn build(run: String, jobs: u64) -> List[String] {
     ]
 }
 
+/// The digest of what a row builds: its command and, for an edit, the change before it.
+pub fn workload(mode: Mode, jobs: u64) -> String {
+    let mut text = string.new()
+    for word in build("RUN", jobs) {
+        string.push(mut text, "\(word)\u{1f}")
+    }
+    if mode == Edit {
+        let (file, from, to) = EDITED
+        string.push(mut text, "\(file)\u{1f}\(from)\u{1f}\(to)")
+    }
+    std.sha256.hex(string.as_bytes(text))
+}
+
 /// The CPUs one job and four jobs get, each a core of its own.
 pub fn cpus(jobs: u64) -> String {
     if jobs == 1u64 {
@@ -97,6 +157,15 @@ fn work_metrics() -> List[model.wire.MetricDecl] {
     }
     for w in work() {
         list.push(mut ms, decl.optional(decl.tally(w)))
+    }
+    for name in reuse() {
+        list.push(mut ms, decl.tally(name))
+    }
+    for name in reasons() {
+        list.push(mut ms, decl.tally("rechecked_\(name)"))
+    }
+    for name in check_stages() {
+        list.push(mut ms, decl.optional(decl.wall_ns("check_\(name)_ns")))
     }
     ms
 }
@@ -137,7 +206,19 @@ pub type Build: key {
     wall_ns: u64,
     peak_rss_bytes: u64,
     phases: List[(String, u64)],
-    work: List[(String, u64)]
+    work: List[(String, u64)],
+    reuse: Reuse
+}
+
+/// What a build took from an earlier one, and why it checked the rest again.
+pub type Reuse: key {
+    bodies: u64,
+    reasons: List[(String, u64)],
+    body_checks: u64,
+    lowering_hits: u64,
+    probe_hits: u64,
+    probe_misses: u64,
+    stages: List[(String, u64)]
 }
 
 /// One build from its row's evidence: the compiler's response, perf's counts and GNU time's
@@ -174,7 +255,97 @@ pub fn read(mode: Mode, response: String, counts: String, rss: String) -> Result
         peak_rss_bytes: peak.bytes,
         phases: reported_phases(response)?,
         work: reported_work(response),
+        reuse: reported_reuse(response)?,
     ))
+}
+
+/// The reuse a `hirsel build --json --report-phases` response reports. A report that leaves any
+/// of it out is refused, because a missing count is not a zero.
+fn reported_reuse(response: String) -> Result[Reuse, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, response) else {
+            return Error("a build response is not JSON")
+        }
+        let Some(result) = std.json.field(doc, "result") else {
+            return Error("a build response has no result")
+        }
+        let (
+            Some(native),
+            Some(checks),
+            Some(rows),
+        ) = (
+            std.json.field(result, "native"),
+            std.json.field(result, "invalidation"),
+            std.json.field(result, "stages"),
+        ) else {
+            return Error("the build did not report its reuse")
+        }
+        let (
+            Ok(lowering_hits),
+            Ok(probe_hits),
+            Ok(probe_misses),
+            Ok(bodies),
+            Some(Obj(why)),
+            Some(n),
+        ) = (
+            std.json.u64_field(native, "lowering_hits"),
+            std.json.u64_field(native, "probe_hits"),
+            std.json.u64_field(native, "probe_misses"),
+            std.json.u64_field(checks, "reused"),
+            std.json.field(checks, "reasons"),
+            std.json.array_len(rows),
+        ) else {
+            return Error("the build did not count its reuse")
+        }
+        let mut by_reason: List[(String, u64)] = list.new()
+        let given = std.json.index(why)
+        let mut at = 0u64
+        while let Some((name, value)) = std.json.shown(given, at) {
+            let Some(count) = std.json.as_u64(value) else {
+                return Error("reason \(name) is not a count")
+            }
+            if !list.contains(reasons(), name) {
+                return Error("the build names the unknown reason \(name)")
+            }
+            list.push(mut by_reason, (clone(name), count))
+            at += 1u64
+        }
+        let mut stages: List[(String, u64)] = list.new()
+        let mut body_checks: Option[u64] = None
+        for i in 0u64 .. n {
+            let Some(row) = std.json.array_get(rows, i) else {
+                return Error("the stages are not an array")
+            }
+            let (
+                Ok(name),
+                Ok(within),
+            ) = (std.json.text_field(row, "name"), std.json.text_field(row, "within")) else {
+                continue
+            }
+            if within == "check" && list.contains(check_stages(), name) {
+                if let Ok(ns) = std.json.u64_field(row, "elapsed_ns") {
+                    list.push(mut stages, (clone(name), ns))
+                }
+            }
+            if within == "bodies" && name == "recheck" {
+                if let Ok(count) = std.json.u64_field(row, "count") {
+                    body_checks = Some(count)
+                }
+            }
+        }
+        let Some(ran) = body_checks else {
+            return Error("the build did not count its body checks")
+        }
+        Ok(Reuse(
+            bodies: bodies,
+            reasons: take by_reason,
+            body_checks: ran,
+            lowering_hits: lowering_hits,
+            probe_hits: probe_hits,
+            probe_misses: probe_misses,
+            stages: take stages,
+        ))
+    }
 }
 
 /// The phases a `hirsel build --json --report-phases` response measured, in its order, as
@@ -243,14 +414,15 @@ pub fn reported_work(response: String) -> List[(String, u64)] {
     out
 }
 
-/// The claim a build supports. A cold build compiled units and reused none; an edit rechecked
-/// and compiled some and reused others. Phases are only the declared ones, each at most once.
+/// The claim a build supports. A cold build checked every body, compiled units and reused none; an
+/// edit rechecked and compiled some and reused others. The reasons account for every rechecked
+/// body. Phases are only the declared ones, each at most once.
 pub fn verify(b: Build) -> Result[(), String] {
     let (
         Some(compiled),
         Some(reused),
         Some(rechecked),
-        Some(all),
+        Some(_),
     ) = (
         counted(b, "compiled"),
         counted(b, "reused"),
@@ -262,14 +434,25 @@ pub fn verify(b: Build) -> Result[(), String] {
     if compiled == 0u64 {
         return Error(string.from("the build compiled nothing"))
     }
-    if rechecked == 0u64 || rechecked > all {
-        return Error("rechecked \(rechecked) of \(all) definitions")
+    let mut explained = 0u64
+    for (_, n) in b.reuse.reasons {
+        explained += n
+    }
+    if rechecked == 0u64 || explained != rechecked {
+        return Error("rechecked \(rechecked) bodies and gave reasons for \(explained)")
+    }
+    if b.reuse.lowering_hits > compiled + reused {
+        return Error(
+            "replayed \(b.reuse.lowering_hits) lowerings for \(compiled + reused) native units",
+        )
     }
     match b.mode {
-        Cold => if reused > 0u64 {
-            return Error("cold claim over \(reused) reused units")
+        Cold => if reused > 0u64 || b.reuse.bodies > 0u64 || b.reuse.lowering_hits > 0u64 {
+            return Error(
+                "cold claim over \(b.reuse.bodies) reused bodies, \(b.reuse.lowering_hits) replayed lowerings and \(reused) reused units",
+            )
         },
-        Edit => if reused == 0u64 {
+        Edit => if reused == 0u64 || b.reuse.bodies == 0u64 {
             return Error(string.from("edit claim reused nothing"))
         },
     }
@@ -312,6 +495,34 @@ pub fn metrics(b: Build) -> Result[List[model.wire.Metric], String] {
     }
     for (name, n) in b.work {
         list.push(mut ms, decl.whole(name, n))
+    }
+    let native = option.unwrap_or(counted(b, "compiled"), 0u64)
+        + option.unwrap_or(counted(b, "reused"), 0u64)
+    for (
+        name,
+        n,
+    ) in [
+        ("bodies_reused", b.reuse.bodies),
+        ("body_checks", b.reuse.body_checks),
+        ("lowering_hits", b.reuse.lowering_hits),
+        // Every native unit is either lowered or replayed.
+        ("lowering_misses", native - b.reuse.lowering_hits),
+        ("probe_hits", b.reuse.probe_hits),
+        ("probe_misses", b.reuse.probe_misses),
+    ] {
+        list.push(mut ms, decl.whole(name, n))
+    }
+    for name in reasons() {
+        let mut n = 0u64
+        for (given, count) in b.reuse.reasons {
+            if given == name {
+                n = count
+            }
+        }
+        list.push(mut ms, decl.whole("rechecked_\(name)", n))
+    }
+    for (name, ns) in b.reuse.stages {
+        list.push(mut ms, decl.whole("check_\(name)_ns", ns))
     }
     Ok(ms)
 }

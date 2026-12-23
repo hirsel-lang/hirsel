@@ -265,8 +265,10 @@ workloads packed in it, so share it only with people who may see them.
 
 Unknown keys are refused.
 
-Compiler rows preserve available phase, work, pass, profile and cache records in
-`compiler_samples`, including reports from rejected attempts. A null phase
+Compiler rows preserve available phase, stage, work, pass, profile, native, invalidation
+and cache records in `compiler_samples`, with the source of each test, including reports
+from rejected attempts. A build whose reasons do not add up to the bodies it rechecked
+fails. A null phase
 instruction count makes an instruction benchmark unavailable. Smoke runs can
 still check the profile format. An active build with all counts
 zero fails. An executable cache hit need not run a phase. For compiler builds
