@@ -15,13 +15,13 @@ is pinned separately in the lock files.
 | explore | [explore](https://github.com/hirsel-lang/explore/tree/535a8875c9a2004abef2b79ca0601a6781f92649) |
 | snappy | [formats](https://github.com/hirsel-lang/formats/tree/12675ec782b6d20f4d26be916886586a8ca7a6ac) |
 | git | [git](https://github.com/hirsel-lang/git/tree/c0c44b2f06e923b7929ccaa5d9936e5453f06efd) |
-| h2 | [h2](https://github.com/hirsel-lang/h2/tree/fbcc57e20c73def3473c6fe2c4045e6c01b92ccf) |
-| h3 | [h3](https://github.com/hirsel-lang/h3/tree/6e0ff4a47f249fcdff867cc35481303fc7ca7c0e) |
+| h2 | [h2](https://github.com/hirsel-lang/h2/tree/bc9d8f5cea8b6fe47c185dc2197cafe31a75fab4) |
+| h3 | [h3](https://github.com/hirsel-lang/h3/tree/b23f8d943fbf44e29538ab658448cd81ec9e5eee) |
 | http_wire | [http_wire](https://github.com/hirsel-lang/http_wire/tree/8aa60c0520c47c342fe9fd0fdedc697faf441566) |
-| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/1ae7221b1c66f86a2803fabea880605ee024d108) |
+| multipath, path_keys | [iroh](https://github.com/hirsel-lang/iroh/tree/a07e9256e21a7ffc90fc8141861bbdf53acb2137) |
 | mime | [mime](https://github.com/hirsel-lang/mime/tree/275ca476b547d4a657f09f3e46d0e15fdf40dbd0) |
 | parquet | [parquet](https://github.com/hirsel-lang/parquet/tree/b184929b029bacf102e998bccd895ce0138558d9) |
-| quic | [quic](https://github.com/hirsel-lang/quic/tree/2b974cb91c0f8b6b88727c1ef0844ff724365c26) |
+| quic | [quic](https://github.com/hirsel-lang/quic/tree/b334bae240ae0a4ca371bd6f3f1549ce668072e4) |
 | dtls, media_bits, media_container, media_record, moq, rtp, rtp_jitter, sframe, srtp, stun_ice, turn, webrtc_sfu, webtransport | [realtime](https://github.com/hirsel-lang/realtime/tree/3ca1476b4bbfb64cdad196e94ea7ef93731a4ca6) |
 | s3 | [s3](https://github.com/hirsel-lang/s3/tree/326ffbd483cc7ca13106f6a93445f97442f00656) |
 
