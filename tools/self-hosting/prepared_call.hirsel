@@ -159,6 +159,10 @@ pub fn resolve_build(
         let triple = Some(clone(plan.triple))
         let shell = build_shell(cwd, tools, triple, plan.runtime_path, false, command == "build")?
         list.push(mut plan.tools, ("selected-shell", std.sha256.hex(shell.bytes)))
+        if plan.runtime_path == None {
+            let live = build_shell(cwd, tools, triple, None, true, command == "build")?
+            list.push(mut plan.tools, ("selected-tasks-shell", std.sha256.hex(live.bytes)))
+        }
     }
     compiler_flags_core.validate_workers(plan)?
     if plan.linker == "direct-darwin" {
@@ -190,7 +194,11 @@ pub fn build_target(
     let triple = Some(clone(plan.triple))
     let input = if plan.runtime == "recording" {
         let (take shell, take descriptor) = prepared_run.recording_runtime(tools)?
-        ShellInput(fault_runtime: false, bytes: take shell, descriptor: take descriptor)
+        ShellInput(
+            fault_runtime: false,
+            bytes: take shell,
+            descriptor: take descriptor,
+        )
     } else {
         build_shell(cwd, tools, triple, plan.runtime_path, live_shell, true)?
     }
@@ -217,25 +225,52 @@ pub fn build_target(
 }
 
 fn selected_shell(plan: compiler_flags_core.NativePlan, shell: Bytes) -> Result[(), String] {
+    let digest = std.sha256.hex(shell)
+    let mut named = false
     for (name, value) in plan.tools {
-        if name == "selected-shell" && value != std.sha256.hex(shell) {
-            return Error("target shell changed after native resolution")
+        if name == "selected-shell" || name == "selected-tasks-shell" {
+            if value == digest {
+                return Ok(())
+            }
+            named = true
         }
+    }
+    if named {
+        return Error("target shell changed after native resolution")
     }
     Ok(())
 }
 
-// The shell a cross-target test links, which must be the one its plan names.
+// A shell without the live Tasks runtime. A native build reads it from its pin.
+fn small_shell(shell: ShellInput) -> bool {
+    if shell.descriptor == descriptor_pin() {
+        return true
+    }
+    let target = standalone.shell_target(shell.bytes)
+    if standalone.shell_triple(shell.bytes) == prepared_run.host_triple() {
+        return false
+    }
+    match standalone.read_shell(target, shell.bytes) {
+        Ok(parsed) => !standalone.has_task_exports(parsed),
+        // Darwin's is the libSystem stub, which is text.
+        Error(_) => target == member.Aarch64Darwin,
+    }
+}
+
+// The staged shell of a cross target, which must be one its plan names: the live Tasks shell,
+// or the small one a program without live effects links.
 pub fn target_shell(
     tools: Dir,
     plan: compiler_flags_core.NativePlan,
-) -> Result[Bytes, String] waits {
+    live: bool,
+) -> Result[(Bytes, Bytes), String] waits {
     let ShellInput(
         bytes: take shell,
+        descriptor: take descriptor,
         ..,
-    ) = build_shell(tools, tools, Some(clone(plan.triple)), None, true, false)?
+    ) = build_shell(tools, tools, Some(clone(plan.triple)), None, live, false)?
     selected_shell(plan, shell)?
-    Ok(take shell)
+    Ok((take shell, take descriptor))
 }
 
 fn build_shell(
@@ -265,10 +300,22 @@ fn build_shell(
         prepared_run.memory_runtime(tools)?
     } else if let Some(path) = view runtime {
         compiler_flags_cli.read_build_runtime(cwd, path)?
+    } else if cross && !live && triple == "aarch64-apple-darwin" {
+        let (take stub, take digest) = prepared_run.darwin_stub(tools)?
+        return Ok(ShellInput(
+            fault_runtime: false,
+            bytes: take stub,
+            descriptor: take digest,
+        ))
     } else if cross {
+        let leaf = if live {
+            "tasks-shell"
+        } else {
+            "shell"
+        }
         let mut data: Bytes = []
-        std.file.read_bounded(tools, mut data, "\(dir)/tasks-shell", 33554432)
-            ?=> |_| "no staged target shell for \(triple); \(if supplied { "supply --runtime or " } else { "" })stage toolchain/\(dir)/tasks-shell"
+        std.file.read_bounded(tools, mut data, "\(dir)/\(leaf)", 33554432)
+            ?=> |_| "no staged target shell for \(triple); \(if supplied { "supply --runtime or " } else { "" })stage toolchain/\(dir)/\(leaf)"
         take data
     } else if live {
         let mut data: Bytes = []
@@ -276,7 +323,11 @@ fn build_shell(
             ?=> |_| "cannot read staged Tasks shell"
         take data
     } else {
-        return Ok(ShellInput(fault_runtime: false, bytes: take host_shell, descriptor: take pin))
+        return Ok(ShellInput(
+            fault_runtime: false,
+            bytes: take host_shell,
+            descriptor: take pin,
+        ))
     }
     let actual = standalone.shell_triple(raw)
     if actual != triple {
@@ -308,8 +359,13 @@ fn build_shell(
         None
     } else if staged {
         let mut data: Bytes = []
-        std.file.read_bounded(tools, mut data, "\(dir)/descriptor", 65)
-            ?=> |_| "missing staged descriptor for \(triple)"
+        let leaf = if runtime == None && !live {
+            "shell.descriptor"
+        } else {
+            "descriptor"
+        }
+        std.file.read_bounded(tools, mut data, "\(dir)/\(leaf)", 65)
+            ?=> |_| "missing staged descriptor for \(triple); stage toolchain/\(dir)/\(leaf)"
         Some(take data)
     } else if cross {
         let Some(path) = view runtime else {
@@ -1405,7 +1461,7 @@ fn compile_input(
     let use_runtime = if let Some(s) = view shell {
         !s.fault_runtime
             && !memory
-            && s.descriptor == descriptor_pin()
+            && small_shell(s)
             && (
                 check.constructs_granted_resource(checked)
                     || check.task_root(checked)
@@ -1454,14 +1510,33 @@ fn compile_input(
             }
             return Failed(65, "Exec requires the staged Exec shell")
         }
-        Some(ShellInput(fault_runtime: false, bytes: take live, descriptor: take descriptor))
+        Some(ShellInput(
+            fault_runtime: false,
+            bytes: take live,
+            descriptor: take descriptor,
+        ))
     } else if darwin_plain {
         // A non-Tasks object binds its imports directly against libSystem.
         let (take stub, take digest) = match prepared_run.darwin_stub(tools) {
             Ok(take pair) => take pair,
             Error(take why) => return Failed(65, take why),
         }
-        Some(ShellInput(fault_runtime: false, bytes: take stub, descriptor: take digest))
+        Some(ShellInput(
+            fault_runtime: false,
+            bytes: take stub,
+            descriptor: take digest,
+        ))
+    } else if let Some(
+        plan,
+    ) = view native_plan && use_runtime && plan.triple != prepared_run.host_triple() {
+        let (take live, take descriptor) = match target_shell(tools, plan, true) {
+            Ok(take pair) => take pair,
+            Error(take why) => return Failed(65, take why),
+        }
+        if list.len(live) > shell_limit {
+            return Failed(64, "package capture exceeds request limit")
+        }
+        Some(ShellInput(fault_runtime: false, bytes: take live, descriptor: take descriptor))
     } else if use_runtime {
         let pin = tasks_shell_pin()
         if list.is_empty(pin) {

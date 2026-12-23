@@ -62,7 +62,15 @@ for target in "${targets[@]}"; do
             mkdir -p "$arm"
             install -m400 "$work/arm/sim.shell" "$arm/tasks-shell"
             install -m400 "$work/arm/sim.shell.descriptor" "$arm/descriptor"
-            test "$(wc -c <"$arm/descriptor")" = 65
+            install -m400 "$work/arm/small.shell" "$arm/shell"
+            install -m400 "$work/arm/small.shell.descriptor" "$arm/shell.descriptor"
+            test "$(cat "$arm"/{,shell.}descriptor | wc -c)" = 130
+        elif [[ $target == linux-arm64 ]]; then
+            # A cross build must link the shells this kit links.
+            arm=$out/linux-x86_64/toolchain/targets/aarch64-unknown-linux-gnu
+            cmp "$arm/shell" "$t/shell"
+            cmp "$arm/tasks-shell" "$t/tasks-shell"
+            test "$(<"$arm/shell.descriptor")" = "$(<"$t/descriptor")"
         fi
     else
         bash tools/self-hosting/bootstrap_zero_rust.sh --cross "$work" "$sdk"

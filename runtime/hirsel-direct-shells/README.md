@@ -414,9 +414,10 @@ would link `libpthread.so.0` into every program that reaches it.
 
 Use a prepared host CLI with a current host Tasks shell. The Linux arm64
 builder runs the compiler's `shell-descriptor` command on the Sim shell.
-Its descriptor covers the ELF image, ABI and layout. Install the shell
-and descriptor from the same build into a private copy of the kit.
-The released Linux x86-64 kit already holds both.
+Its descriptor covers the ELF image, ABI and layout. The build also makes
+the small shell, which programs without live effects link. Install both shells
+and their descriptors from the same build into a private copy of the kit.
+The released Linux x86-64 kit already holds all four.
 
 ```sh
 cli=$kit/hirsel
@@ -426,6 +427,8 @@ arm=$kit/toolchain/targets/aarch64-unknown-linux-gnu
 mkdir -p "$arm"
 install -m400 "$linux_arm/sim.shell" "$arm/tasks-shell"
 install -m400 "$linux_arm/sim.shell.descriptor" "$arm/descriptor"
+install -m400 "$linux_arm/small.shell" "$arm/shell"
+install -m400 "$linux_arm/small.shell.descriptor" "$arm/shell.descriptor"
 ```
 
 For Darwin use the [Darwin ARM64 build](#darwin-arm64) below and the original Zig
