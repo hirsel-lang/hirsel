@@ -106,7 +106,9 @@ pub fn trigger(mut t: StopTrigger)
   resumes. A sealed `Net` port retires its dropped
   `UdpSocket` ids at the seal and later ones at their drop, since no server will take their
   `Released` ([NET-16](net.md#net-16-udp-sockets-and-batches)). `provide.next` returns `None` only at
-  quiescence ([FAIL-15](failure.md#fail-15-run-stops)).
+  quiescence ([FAIL-15](failure.md#fail-15-run-stops)), which belongs to the run and not to
+  one port: a task that joins a server waiting for it can end the run's other idle servers,
+  and their ports then seal. Dropping the capability does not end its server.
   A sealed port's room returns to the limit that paid for it, once, when the last waiting
   caller has left and the last `File`, `Entries`, socket, listener, process or pipe the port
   issued is dropped. Dropping the capability is not needed, since it is plain and a copy may

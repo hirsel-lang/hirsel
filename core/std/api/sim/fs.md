@@ -4,7 +4,9 @@
 with no injected faults. The port is charged to the caller; the server runs
 on its own explicit task budget. Finish using the directory and its file
 handles before joining the task. The server returns the image and closes its
-port at run quiescence; the old handles cannot reach a later mount.
+port at run quiescence; the old handles cannot reach a later mount. Joining any
+other task that ends only at quiescence, such as a stream collector, can end
+this server too.
 
 `power_cut` joins that task and applies `crash` with the supplied plan. Mount
 the returned image to inspect what survived. For I/O faults or a cut while an
