@@ -104,7 +104,11 @@ for target in "${targets[@]}"; do
     fi
     chmod 500 "$dest/hirsel"
     if [[ $target == linux-x86_64 ]]; then
+        # The assembly worker resolves frozen toolchain dependencies beside
+        # the builder. The release packs its own copies after installation.
+        cp -R "$work/core-packages" "$dest/"
         bash tools/self-hosting/build_helpers.sh "$dest" "$work" "$extra" "$work/helpers"
+        mv "$dest/core-packages" "$tests/"
         # `dev`, `host` and `store` start only the serving helpers their CLI pins, and the helpers are
         # built with that CLI's compiler. Stage it again with their digests.
         python3 -B tools/compiler-cycle pin-serving-helpers "$work" \
