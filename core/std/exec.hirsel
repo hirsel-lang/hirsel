@@ -61,26 +61,48 @@ pub type OutputError = Process(ExecError) | Stdout(NetError) | Stderr(NetError) 
 
 const SCRATCH: u64 = 4096
 
+// Reads to EOF, keeping the first keep bytes. Sets over once more arrive, then drains
+// the rest or stops. The caller owns data and over, so both survive a cancelled read.
+fn read_capped(
+    mut pipe: ReadHalf,
+    mut data: Bytes,
+    mut over: bool,
+    keep: u64,
+    drain: bool,
+    until: Until,
+) -> Result[(), NetError] waits {
+    list.reserve(mut data, keep)
+    while list.len(data) < keep {
+        let room = keep - list.len(data)
+        if host.recv_bounded(mut pipe, mut data, room, until)? == 0 {
+            return Ok(())
+        }
+    }
+    let mut scratch: Bytes = list.with_capacity(SCRATCH)
+    while host.recv_bounded(mut pipe, mut scratch, SCRATCH, until)? != 0 {
+        over = true
+        if !drain {
+            return Ok(())
+        }
+        list.clear(mut scratch)
+    }
+    Ok(())
+}
+
 fn collect_pipe(
     take half: ReadHalf,
     keep: u64,
     take until: Until,
 ) -> Result[Capture, NetError] waits {
     let mut pipe = take half
-    let mut data: Bytes = list.with_capacity(keep)
-    while list.len(data) < keep {
-        let room = keep - list.len(data)
-        if host.recv_bounded(mut pipe, mut data, room, until)? == 0 {
-            return Ok(Capture(data: take data, truncated: false))
-        }
-    }
-    let mut scratch: Bytes = list.with_capacity(SCRATCH)
+    let mut data: Bytes = list.new()
     let mut truncated = false
-    while host.recv_bounded(mut pipe, mut scratch, SCRATCH, until)? != 0 {
-        truncated = true
-        list.clear(mut scratch)
-    }
+    read_capped(mut pipe, mut data, mut truncated, keep, true, until)?
     Ok(Capture(data: take data, truncated: truncated))
+}
+
+fn reader_room(keep: u64) -> u64 noalloc {
+    int.saturating_add(int.saturating_add(keep, 7) / 8 * 8, SCRATCH)
 }
 
 fn reader(
@@ -92,8 +114,7 @@ fn reader(
     match take pipe {
         None => None,
         Some(take half) => {
-            let rounded = int.saturating_add(keep, 7) / 8 * 8
-            let room = int.saturating_add(rounded, SCRATCH)
+            let room = reader_room(keep)
             Some(task.spawn(tasks, bytes room, take half, keep, until, collect_pipe))
         }
     }
@@ -154,6 +175,728 @@ pub fn output(
     let stdout = collect(take out_job, true)?
     let stderr = collect(take err_job, false)?
     Ok(Output(termination: termination, stdout: take stdout, stderr: take stderr))
+}
+
+/// How one of the child's outputs ended. Eof: every writer closed it, or it was not piped.
+/// OverLimit: more bytes than its cap arrived, and data holds the first ones. Open: the call
+/// ended first, at its deadline or because the other output passed its cap.
+pub type StreamEnd = Eof | OverLimit | Open | Failed(NetError)
+
+/// How the input ended. Sent: the pipe took every byte, which does not show that the child
+/// read them. Refused: the child closed stdin or exited first, or its stdin was not piped.
+/// Stopped: the call ended first.
+pub type InputEnd = Sent | Refused | Stopped | Failed(NetError)
+
+/// What ended an exchange before the child had exited and both outputs had ended.
+pub type Stop = Deadline | StdoutLimit | StderrLimit
+
+/// The bytes read from one output, at most its cap, and how it ended.
+pub type Stream: send {
+    data: Bytes,
+    end: StreamEnd
+}
+
+/// One finished exchange. The child's answer is complete when stop is None and both
+/// outputs ended Eof; its termination then says whether it succeeded. termination is None
+/// only when the kill was requested and the child's exit was not seen in time. written
+/// counts the input bytes the pipe took.
+pub type Exchange: send {
+    termination: Option[Termination],
+    stop: Option[Stop],
+    written: u64,
+    input: InputEnd,
+    stdout: Stream,
+    stderr: Stream
+}
+
+pub type ExchangeError = Process(ExecError) | Worker(JoinError)
+
+// How long a killed child is waited for, from the moment of the kill.
+const EXIT_NS: u64 = 5000000000
+
+const NO_MEMORY: ExecError = Other(12)
+
+// Requests a group kill and waits for the direct child. Callers are finalizers, which hold
+// off cancellation, so this wait also completes in a cancelled task. The wait alone decides:
+// a host may refuse to signal a group whose only member is its exited leader.
+fn kill(mut p: Proc, c: Clock) -> Option[Termination] waits {
+    let _ = exec.signal(mut p, SigKill)
+    let limit = int.saturating_add(host.mono_ns(c), EXIT_NS)
+    result.ok(exec.wait(mut p, At(c, limit)))
+}
+
+// Ended's flag says that the exit was seen without a kill, Read's that it is stdout.
+type Event: send =
+    Ended(Option[Termination], bool)
+    | Read(bool, Bytes, StreamEnd)
+    | Fed(u64, InputEnd)
+
+// Each of these reports from its finalizer, so its event arrives however its task ends.
+resource type Custody: send {
+    proc: Proc,
+    clock: Clock,
+    seen: Option[Termination],
+    events: Sender[Event]
+} drop(c) {
+    let own = option.is_some(c.seen)
+    if !own {
+        c.seen = kill(mut c.proc, c.clock)
+    }
+    let _ = channel.try_send(c.events, Ended(c.seen, own))
+}
+
+resource type Intake: send {
+    pipe: ReadHalf,
+    stdout: bool,
+    data: Bytes,
+    over: bool,
+    end: StreamEnd,
+    events: Sender[Event]
+} drop(i) {
+    let data = replace(mut i.data, list.new())
+    let end = if i.over {
+        OverLimit
+    } else {
+        i.end
+    }
+    let _ = channel.try_send(i.events, Read(i.stdout, take data, end))
+}
+
+resource type Feed: send {
+    pipe: WriteHalf,
+    written: u64,
+    end: InputEnd,
+    events: Sender[Event]
+} drop(f) {
+    let _ = channel.try_send(f.events, Fed(f.written, f.end))
+}
+
+fn watch(take custody: Custody, deadline_ns: u64) -> Result[(), ExecError] waits {
+    let mut own = take custody
+    match exec.wait(mut own.proc, At(own.clock, deadline_ns)) {
+        Ok(status) => {
+            own.seen = Some(status)
+            Ok(())
+        },
+        Error(TimedOut) | Error(Aborted) => Ok(()),
+        Error(e) => Error(e),
+    }
+}
+
+fn take_in(take intake: Intake, keep: u64, take until: Until) -> Result[(), ExecError] waits {
+    let mut own = take intake
+    match read_capped(mut own.pipe, mut own.data, mut own.over, keep, false, until) {
+        Ok(()) => {
+            own.end = Eof
+        },
+        Error(TimedOut) | Error(Aborted) => (),
+        Error(e) => {
+            own.end = Failed(e)
+        },
+    }
+    Ok(())
+}
+
+// Returning drops the pipe, so the child reads EOF after the last byte.
+fn feed(take work: Feed, take input: Bytes, take until: Until) -> Result[(), ExecError] waits {
+    let mut own = take work
+    let size = list.len(input)
+    while own.written < size {
+        match host.send_pair(mut own.pipe, list.slice(input, own.written, size), b"", until) {
+            Ok(n) => {
+                own.written += n
+            },
+            Error(TimedOut) | Error(Aborted) => return Ok(()),
+            Error(Reset) => {
+                own.end = Refused
+                return Ok(())
+            },
+            Error(e) => {
+                own.end = Failed(e)
+                return Ok(())
+            },
+        }
+    }
+    own.end = Sent
+    Ok(())
+}
+
+fn intake(
+    take half: Option[ReadHalf],
+    stdout: bool,
+    events: Sender[Event],
+) -> Result[Option[Intake], ExchangeError] {
+    let Some(take pipe) = take half else {
+        return Ok(None)
+    }
+    match Intake(
+        pipe: take pipe,
+        stdout: stdout,
+        data: list.new(),
+        over: false,
+        end: Open,
+        events: channel.sender(events),
+    ) {
+        Ok(take own) => Ok(Some(take own)),
+        Error(_) => Error(Process(NO_MEMORY)),
+    }
+}
+
+/// Spawns the supplied launch, writes input to its stdin, which then closes, and reads both
+/// outputs, all at once. No order or size of traffic can block the two sides on each other.
+///
+/// The call ends when the child has exited and both outputs have ended. It ends early at
+/// deadline_ns, and as soon as either output passes its cap: a single answer with bytes
+/// missing is of no use, so there is nothing left to wait for. The child's process group
+/// then gets SIGKILL. Either way the result holds what was read and written until then.
+///
+/// The child has exited when the call returns; the runtime then reaps it. After a kill the
+/// call waits up to 5 seconds for that exit, also when its own task is cancelled, which
+/// gives no result. termination None says that the exit was not seen in that time. Only the
+/// direct child is waited for. The rest of its group gets SIGKILL after a natural exit too,
+/// but a process that has left the group can survive. While one holds an output open, the
+/// call lasts until its deadline and that stream ends Open.
+///
+/// An unpiped output is empty and ends Eof. Input for an unpiped stdin is Refused.
+/// An Exec grant alone does not confine the program that it starts.
+/// Alloc: a task for each piped stream and for the wait, both caps in full, and 4096 bytes
+/// of scratch for each output.
+pub fn exchange(
+    tasks: Tasks,
+    e: Exec,
+    l: Launch,
+    take input: Bytes,
+    bytes stdout_max: u64,
+    bytes stderr_max: u64,
+    c: Clock,
+    deadline_ns: u64,
+) -> Result[Exchange, ExchangeError] waits {
+    let spawned = match exec.spawn(e, l) {
+        Ok(take child) => take child,
+        Error(error) => return Error(Process(error)),
+    }
+    let Spawned(take child, take stdin, take out, take err) = take spawned
+    let until = At(c, deadline_ns)
+    let (tx, rx): (Sender[Event], Receiver[Event]) = channel.new(4)
+    let custody = match Custody(
+        proc: take child,
+        clock: c,
+        seen: None,
+        events: channel.sender(tx),
+    ) {
+        Ok(take own) => take own,
+        Error(_) => return Error(Process(NO_MEMORY)),
+    }
+    let out_half = intake(take out, true, tx)?
+    let err_half = intake(take err, false, tx)?
+    let mut done = Exchange(
+        termination: None,
+        stop: None,
+        written: 0,
+        input: if list.is_empty(input) {
+            Sent
+        } else {
+            Refused
+        },
+        stdout: Stream(data: list.new(), end: Eof),
+        stderr: Stream(data: list.new(), end: Eof),
+    )
+
+    let mut jobs: List[Task[Result[(), ExecError]]] = list.with_capacity(4)
+    list.push(mut jobs, task.spawn(tasks, bytes 4096, take custody, deadline_ns, watch))
+    if let Some(take half) = take out_half {
+        let room = reader_room(stdout_max)
+        list.push(mut jobs, task.spawn(tasks, bytes room, take half, stdout_max, until, take_in))
+    }
+    if let Some(take half) = take err_half {
+        let room = reader_room(stderr_max)
+        list.push(mut jobs, task.spawn(tasks, bytes room, take half, stderr_max, until, take_in))
+    }
+    let feeder = list.len(jobs)
+    if let Some(take pipe) = take stdin {
+        if !list.is_empty(input) {
+            match Feed(pipe: take pipe, written: 0, end: Stopped, events: channel.sender(tx)) {
+                Ok(
+                    take work,
+                ) => list.push(
+                    mut jobs,
+                    task.spawn(tasks, bytes 4096, take work, take input, until, feed),
+                ),
+                Error(_) => return Error(Process(NO_MEMORY)),
+            }
+        }
+    }
+    drop(take tx)
+
+    let mut left = list.len(jobs)
+    while left != 0 {
+        left -= 1
+        // Every task reports once, so a closed channel only follows a failed one.
+        let Ok(take event) = channel.receive(rx) else {
+            break
+        }
+        // The first job to give up. Jobs past it still have work that can end by itself.
+        let mut cut = list.len(jobs)
+        match take event {
+            Ended(status, own) => {
+                done.termination = status
+                if own {
+                    // The group ends with the child, so nobody is left to read the input.
+                    cut = feeder
+                } else if option.is_none(done.stop) {
+                    done.stop = Some(Deadline)
+                }
+            },
+            Read(stdout, take data, end) => {
+                if option.is_none(done.stop) {
+                    match end {
+                        OverLimit => {
+                            done.stop = Some(
+                                if stdout {
+                                    StdoutLimit
+                                } else {
+                                    StderrLimit
+                                },
+                            )
+                            cut = 0
+                        },
+                        Open => {
+                            done.stop = Some(Deadline)
+                        },
+                        _ => (),
+                    }
+                }
+                let stream = Stream(data: take data, end: end)
+                if stdout {
+                    done.stdout = take stream
+                } else {
+                    done.stderr = take stream
+                }
+            },
+            Fed(written, end) => {
+                done.written = written
+                done.input = end
+            },
+        }
+        while cut < list.len(jobs) {
+            task.cancel(mut jobs[cut])
+            cut += 1
+        }
+    }
+    // Without a stop only the child's exit can have cut the input short.
+    if let (Stopped, None) = (done.input, done.stop) {
+        done.input = Refused
+    }
+    while let Some(take job) = list.pop(mut jobs) {
+        match task.join(take job) {
+            Ok(Ok(())) | Error(Cancelled(_)) => (),
+            Ok(Error(error)) => return Error(Process(error)),
+            Error(take error) => return Error(Worker(take error)),
+        }
+    }
+    Ok(take done)
+}
+
+/// Why a session ended. Process: the launch was refused, or stdin or stdout is not piped.
+/// TimedOut: the request's or the session's deadline passed. ReplyTooLarge holds the length
+/// the worker announced; none of that reply was read. Truncated: stdout ended inside a
+/// frame, or the worker closed it without exiting. Unexpected: the worker wrote bytes that
+/// no request asked for. Ended: the worker exited between frames. Closed: an earlier error
+/// had already ended the session.
+pub type SessionError =
+    Process(ExecError)
+    | TimedOut
+    | RequestTooLarge
+    | ReplyTooLarge(u32)
+    | Truncated
+    | Unexpected
+    | Pipe(NetError)
+    | Ended(Termination)
+    | Closed
+
+/// What is left of a session. failure is the error that ended it, or None when the worker
+/// closed both outputs and exited by itself after its stdin closed. termination None says
+/// that a kill was requested and the worker's exit was not seen in time. stderr holds the
+/// first bytes the worker wrote there during the whole session.
+pub type Report: send {
+    termination: Option[Termination],
+    stderr: Capture,
+    failure: Option[SessionError]
+}
+
+type Remains: send {
+    termination: Option[Termination],
+    own: bool,
+    stderr: Capture
+}
+
+// Holds the worker for the whole session. Its finalizer kills a worker that is still
+// running and reports, so ending or cancelling the task that owns it does both.
+resource type Keeper: send {
+    proc: Proc,
+    clock: Clock,
+    pipe: Option[ReadHalf],
+    data: Bytes,
+    over: bool,
+    seen: Option[Termination],
+    remains: Sender[Remains]
+} drop(k) {
+    let own = option.is_some(k.seen)
+    if !own {
+        k.seen = kill(mut k.proc, k.clock)
+    }
+    let stderr = Capture(data: replace(mut k.data, list.new()), truncated: k.over)
+    let _ = channel.try_send(k.remains, Remains(termination: k.seen, own: own, stderr: take stderr))
+}
+
+// Runs from open to the worker's exit or the session's deadline, whether or not a request
+// is active, so the deadline also ends an idle session.
+fn tend(take keeper: Keeper, keep: u64, deadline_ns: u64) waits {
+    let mut own = take keeper
+    let until = At(own.clock, deadline_ns)
+    if let Some(take half) = replace(mut own.pipe, None) {
+        let mut pipe = take half
+        match read_capped(mut pipe, mut own.data, mut own.over, keep, true, until) {
+            Ok(()) => (),
+            Error(TimedOut) | Error(Aborted) => return (),
+            Error(_) => {
+                own.over = true
+            },
+        }
+    }
+    own.seen = result.ok(exec.wait(mut own.proc, until))
+}
+
+/// A running worker that answers one request at a time over its stdin and stdout.
+/// Dropping it kills the worker's process group and waits up to 5 seconds for the worker
+/// to exit, also when the owner is cancelled. Use finish to end it in an orderly way.
+/// A session stays in the task that opened it.
+pub opaque resource type Session {
+    tasks: Tasks,
+    clock: Clock,
+    deadline_ns: u64,
+    reply_max: u64,
+    input: Option[WriteHalf],
+    output: Option[ReadHalf],
+    keeper: Option[Task[()]],
+    remains: Receiver[Remains],
+    left: Option[Remains],
+    failure: Option[SessionError]
+}
+
+/// Starts a worker that stays alive between requests. Each frame, in both directions, is a
+/// u32 big-endian length and then that many bytes. The worker answers each request frame
+/// with one reply frame, in order, and exits when its stdin ends.
+///
+/// This only spawns the worker. It does not wait until the worker is ready, so a slow start
+/// counts against the first request's deadline. deadline_ns covers the whole session: when
+/// it passes, the worker's process group is killed even if no request is active. For a
+/// worker that stays open, pass the latest time it may live and give each request its own
+/// shorter deadline.
+///
+/// reply_max bounds the payload of one reply. It is not reserved up front. stderr is read
+/// all the time and its first stderr_max bytes are kept. Bytes past that are dropped and
+/// the worker goes on, unlike in exchange: its diagnostics add up over many requests and
+/// are not part of any reply, so their amount does not make a reply wrong.
+///
+/// The worker has exited when a session has ended; the runtime then reaps it. Only the
+/// worker itself is waited for. The rest of its process group gets SIGKILL, but a process
+/// that has left the group can survive.
+/// An Exec grant alone does not confine the program that it starts. A worker that is not
+/// trusted should have to repeat an id from the request in its reply: a reply that was
+/// written early can reach the pipe just as the next request is sent.
+/// Alloc: one task with stderr_max in full and 4096 bytes of scratch.
+pub fn open(
+    tasks: Tasks,
+    e: Exec,
+    l: Launch,
+    bytes reply_max: u64,
+    bytes stderr_max: u64,
+    c: Clock,
+    deadline_ns: u64,
+) -> Result[Session, SessionError] waits {
+    let spawned = match exec.spawn(e, l) {
+        Ok(take child) => take child,
+        Error(error) => return Error(Process(error)),
+    }
+    let Spawned(take child, take stdin, take out, take err) = take spawned
+    let (tx, rx): (Sender[Remains], Receiver[Remains]) = channel.new(1)
+    let keeper = match Keeper(
+        proc: take child,
+        clock: c,
+        pipe: take err,
+        data: list.new(),
+        over: false,
+        seen: None,
+        remains: take tx,
+    ) {
+        Ok(take own) => take own,
+        Error(_) => return Error(Process(NO_MEMORY)),
+    }
+    if option.is_none(stdin) || option.is_none(out) {
+        return Error(Process(Denied))
+    }
+    let room = reader_room(stderr_max)
+    let job = task.spawn(tasks, bytes room, take keeper, stderr_max, deadline_ns, tend)
+    match Session(
+        tasks: tasks,
+        clock: c,
+        deadline_ns: deadline_ns,
+        reply_max: reply_max,
+        input: take stdin,
+        output: take out,
+        keeper: Some(take job),
+        remains: take rx,
+        left: None,
+        failure: None,
+    ) {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(Process(NO_MEMORY)),
+    }
+}
+
+// Closes both pipes, lets the worker exit by itself until grace_ns, then kills it.
+fn settle(mut s: Session, grace_ns: u64) waits {
+    s.input = None
+    s.output = None
+    if let Some(take job) = replace(mut s.keeper, None) {
+        if let Error(take late) = task.join_until(take job, At(s.clock, grace_ns)) {
+            let _ = task.cancel_join(take late)
+        }
+        s.left = result.ok(channel.try_receive(s.remains))
+    }
+}
+
+// Every error ends the session: after one, nobody knows where the next frame starts.
+fn end[T](mut s: Session, failure: SessionError) -> Result[T, SessionError] waits {
+    settle(mut s, 0)
+    s.failure = Some(failure)
+    Error(failure)
+}
+
+fn pipe_error[T](mut s: Session, cause: NetError) -> Result[T, SessionError] waits {
+    end(
+        mut s,
+        match cause {
+            TimedOut => TimedOut,
+            _ => Pipe(cause),
+        },
+    )
+}
+
+// stdout ended between frames. The exit follows, but another task sees it, so give it time.
+fn ended[T](mut s: Session, by: u64) -> Result[T, SessionError] waits {
+    let now = host.mono_ns(s.clock)
+    if now >= by {
+        return end(mut s, TimedOut)
+    }
+    settle(mut s, order.min(by, int.saturating_add(now, EXIT_NS)))
+    let failure = match s.left {
+        // A worker that stayed was killed by settle, and only then is this its signal.
+        Some(Remains(termination: Some(Signalled(9)), own: false, ..)) => Truncated,
+        Some(Remains(termination: Some(status), ..)) => Ended(status),
+        _ => Truncated,
+    }
+    s.failure = Some(failure)
+    Error(failure)
+}
+
+fn put_frame(
+    take half: WriteHalf,
+    take body: Bytes,
+    take until: Until,
+) -> Result[WriteHalf, NetError] waits {
+    let mut pipe = take half
+    let mut head: Bytes = list.with_capacity(4)
+    let size = list.len(body)
+    let length: u32 = int.truncate(size)
+    list.put_word_be(mut head, length)
+    let mut sent: u64 = 0
+    while sent < 4 + size {
+        sent += if sent < 4 {
+            host.send_pair(mut pipe, list.slice(head, sent, 4), body, until)?
+        } else {
+            host.send_pair(mut pipe, list.slice(body, sent - 4, size), b"", until)?
+        }
+    }
+    Ok(take pipe)
+}
+
+// Reads the start of the next frame, or nothing at the end of stdout. The note does not
+// wait and this task shares its parent's thread, so when the parent gets the note this has
+// already tried the pipe once. No clock is involved: a read with a short deadline can
+// expire before it looks, and would then miss bytes that have been waiting.
+fn first_bytes(
+    take half: ReadHalf,
+    take tried: Sender[()],
+    take until: Until,
+) -> Result[(ReadHalf, Bytes), NetError] waits {
+    let mut pipe = take half
+    let mut head: Bytes = list.with_capacity(4)
+    let _ = channel.try_send(tried, ())
+    let _ = host.recv_bounded(mut pipe, mut head, 4, until)?
+    Ok((take pipe, take head))
+}
+
+// The first bytes of a frame, or the error that ends the session when there are none.
+fn opened(
+    mut s: Session,
+    take read: Result[Result[(ReadHalf, Bytes), NetError], JoinError],
+    by: u64,
+) -> Result[(ReadHalf, Bytes), SessionError] waits {
+    match take read {
+        Ok(Ok((take pipe, take head))) => {
+            if list.is_empty(head) {
+                return ended(mut s, by)
+            }
+            Ok((take pipe, take head))
+        },
+        Ok(Error(e)) => pipe_error(mut s, e),
+        Error(_) => end(mut s, Pipe(Exhausted)),
+    }
+}
+
+/// Sends one frame and reads the one reply frame, at the same time, so neither side can
+/// block the other. deadline_ns covers both; one later than the session's own is cut to it.
+///
+/// Every error ends the session: the worker's process group is killed, the worker's exit is
+/// awaited for up to 5 seconds, and later requests are Closed. finish still gives the
+/// report. A body longer than a u32 can count is RequestTooLarge.
+///
+/// Bytes already waiting when a request starts are Unexpected, before anything of it is
+/// sent, and so are bytes read past the end of a reply. Neither is returned as a reply.
+/// If the worker exits but another process still holds its stdout, no end is seen there and
+/// the request ends at its deadline, as it does when the worker closes stdin and stays
+/// alive without replying.
+///
+/// The body is written from the given buffer, without a copy. The reply's length is checked
+/// against reply_max before memory for it is reserved, and it is read straight into the
+/// returned buffer.
+/// Alloc: the reply and one byte, a task that owns the body until it is written, and a
+/// task that reads the start of the reply.
+pub fn request(
+    mut s: Session,
+    take body: Bytes,
+    deadline_ns: u64,
+) -> Result[Bytes, SessionError] waits {
+    if option.is_some(s.failure) {
+        return Error(Closed)
+    }
+    if list.len(body) > 4294967295 {
+        return end(mut s, RequestTooLarge)
+    }
+    let by = order.min(deadline_ns, s.deadline_ns)
+    if host.mono_ns(s.clock) >= by {
+        return end(mut s, TimedOut)
+    }
+    let (
+        Some(take input),
+        Some(take output),
+    ) = (replace(mut s.input, None), replace(mut s.output, None)) else {
+        return Error(Closed)
+    }
+    let until = At(s.clock, by)
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let reader = task.spawn(s.tasks, bytes 4096, take output, take tx, until, first_bytes)
+    let _ = channel.receive(rx)
+    let waiting = match task.try_join(take reader) {
+        Error(take still) => take still,
+        // Nothing has been sent yet, so bytes here answer no request.
+        Ok(take early) => {
+            let _ = opened(mut s, take early, by)?
+            return end(mut s, Unexpected)
+        },
+    }
+    let writer = task.spawn(s.tasks, bytes 4096, take input, take body, until, put_frame)
+    let (take from, take start) = opened(mut s, task.join(take waiting), by)?
+    let mut pipe = take from
+    let mut head = take start
+    while list.len(head) < 4 {
+        let room = 4 - list.len(head)
+        match host.recv_bounded(mut pipe, mut head, room, until) {
+            Ok(0) => return end(mut s, Truncated),
+            Ok(_) => (),
+            Error(e) => return pipe_error(mut s, e),
+        }
+    }
+    let length: u32 = list.word_be(head, 0)
+    let size: u64 = int.widen(length)
+    if size > s.reply_max {
+        return end(mut s, ReplyTooLarge(length))
+    }
+    // Room for one byte more shows a surplus that arrives with the reply.
+    let mut reply: Bytes = list.with_capacity(size + 1)
+    while list.len(reply) < size {
+        let room = size + 1 - list.len(reply)
+        match host.recv_bounded(mut pipe, mut reply, room, until) {
+            Ok(0) => return end(mut s, Truncated),
+            Ok(_) => (),
+            Error(e) => return pipe_error(mut s, e),
+        }
+    }
+    if list.len(reply) > size {
+        return end(mut s, Unexpected)
+    }
+    match task.join(take writer) {
+        Ok(Ok(take half)) => {
+            s.input = Some(take half)
+            s.output = Some(take pipe)
+            Ok(take reply)
+        },
+        Ok(Error(e)) => pipe_error(mut s, e),
+        Error(_) => end(mut s, Pipe(Exhausted)),
+    }
+}
+
+/// Closes the worker's stdin and waits until deadline_ns, or the session's own deadline if
+/// that is earlier, for it to close both outputs and exit. A worker that has not done so by
+/// then is killed and the failure is TimedOut. Bytes on stdout are Unexpected. After a
+/// failed request this returns at once with that request's error. It succeeds only when
+/// failure is None and termination is Exited(0).
+pub fn finish(take s: Session, deadline_ns: u64) -> Report waits {
+    let mut own = take s
+    let by = order.min(deadline_ns, own.deadline_ns)
+    if option.is_none(own.failure) {
+        let failure = wind_down(mut own, by)
+        own.failure = failure
+    }
+    match replace(mut own.left, None) {
+        Some(
+            Remains(termination, stderr: take stderr, ..),
+        ) => Report(termination: termination, stderr: take stderr, failure: own.failure),
+        None => Report(
+            termination: None,
+            stderr: Capture(data: list.new(), truncated: true),
+            failure: own.failure,
+        ),
+    }
+}
+
+fn wind_down(mut s: Session, by: u64) -> Option[SessionError] waits {
+    s.input = None
+    let mut failure: Option[SessionError] = None
+    if let Some(take half) = replace(mut s.output, None) {
+        let mut pipe = take half
+        let mut extra: Bytes = list.with_capacity(1)
+        failure = match host.recv_bounded(mut pipe, mut extra, 1, At(s.clock, by)) {
+            Ok(0) => None,
+            Ok(_) => Some(Unexpected),
+            Error(TimedOut) => Some(TimedOut),
+            Error(e) => Some(Pipe(e)),
+        }
+    }
+    settle(
+        mut s,
+        if option.is_none(failure) {
+            by
+        } else {
+            0
+        },
+    )
+    if let (None, Some(Remains(own: false, ..))) = (failure, s.left) {
+        failure = Some(TimedOut)
+    }
+    failure
 }
 
 /// The profile's compiler holds the sealed executable until this handle is consumed or dropped.

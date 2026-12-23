@@ -1,0 +1,291 @@
+// Laws for std.exec's sessions against real workers, run as laws.hirsel says.
+// `cat` answers every request frame with the same frame, and starts before it has read all
+// of a long one. The other workers read exactly one 5-byte frame, b"q", and then misbehave.
+type Rig {
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+}
+
+const CAP: u64 = 8388608
+
+fn soon(r: Rig, ms: u64) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(r.clock), ms)
+}
+
+fn start(r: Rig, script: String, ms: u64) -> std.exec.Session waits {
+    let until = soon(r, ms)
+    let l = fixture.piped(script)
+    match std.exec.open(r.tasks, r.programs, l, bytes CAP, bytes 100, r.clock, until) {
+        Ok(take s) => take s,
+        Error(_) => fail("the worker did not start"),
+    }
+}
+
+fn ask(r: Rig, mut s: std.exec.Session, take body: Bytes) -> Bytes waits {
+    match std.exec.request(mut s, take body, soon(r, 30000)) {
+        Ok(take reply) => take reply,
+        Error(_) => fail("no reply"),
+    }
+}
+
+fn refused(r: Rig, mut s: std.exec.Session, ms: u64) -> std.exec.SessionError waits {
+    match std.exec.request(mut s, b"q", soon(r, ms)) {
+        Ok(_) => fail("expected no reply"),
+        Error(e) => e,
+    }
+}
+
+fn clean(t: Option[Termination]) -> bool {
+    match t {
+        Some(Exited(0)) => true,
+        _ => false,
+    }
+}
+
+fn gone(r: Rig, marker: String) -> bool waits {
+    let reply = std.exec.exchange(
+        r.tasks,
+        r.programs,
+        fixture.piped(fixture.gone(marker)),
+        b"",
+        bytes 64,
+        bytes 64,
+        r.clock,
+        soon(r, 30000),
+    )
+    match reply {
+        Ok(done) => clean(done.termination),
+        Error(_) => false,
+    }
+}
+
+// The last two cannot fit in a pipe, so the worker is writing its reply while the request
+// is still going in. The worker first fills stderr past its pipe buffer and its cap.
+@test
+fn session_answers_each_request_with_its_own_frame(
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+) waits {
+    let r = Rig(tasks, clock, programs)
+    let mut s = start(r, "head -c 300000 /dev/zero >&2; exec cat", 60000)
+    let all = fixture.payload()
+    for size in [1u64, 0u64, 65533u64, fixture.SIZE, 3u64] {
+        let body = clone(list.slice(all, 0, size))
+        assert(ask(r, mut s, clone(body)) == body)
+    }
+    let report = std.exec.finish(take s, soon(r, 30000))
+    assert(option.is_none(report.failure) && clean(report.termination))
+    assert(list.len(report.stderr.data) == 100 && report.stderr.truncated)
+}
+
+// Each worker outlives its bad answer, so only the session can have ended it.
+@test
+fn session_ends_on_a_malformed_answer(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let r = Rig(tasks, clock, programs)
+    let mut huge = start(r, "head -c 5 >/dev/null; printf '\\0\\200\\0\\1'; sleep 45.11", 60000)
+    let ReplyTooLarge(8388609) = refused(r, mut huge, 30000) else {
+        fail("a reply one byte over the cap was accepted")
+    }
+    let Closed = refused(r, mut huge, 30000) else {
+        fail("the session outlived its error")
+    }
+    assert(gone(r, "45.11"))
+    let report = std.exec.finish(take huge, soon(r, 30000))
+    let Some(ReplyTooLarge(8388609)) = report.failure else {
+        fail("the report lost the first error")
+    }
+    let Some(Signalled(9)) = report.termination else {
+        fail("the worker was not killed")
+    }
+
+    let mut cut = start(r, "head -c 5 >/dev/null; printf '\\0\\0\\0\\5ab'", 60000)
+    let Truncated = refused(r, mut cut, 30000) else {
+        fail("a reply cut short was not reported")
+    }
+
+    let mut surplus = start(r, "head -c 5 >/dev/null; printf '\\0\\0\\0\\1xy'; sleep 45.11", 60000)
+    let Unexpected = refused(r, mut surplus, 30000) else {
+        fail("bytes past the reply were accepted")
+    }
+}
+
+// The second frame arrives while no request is active. Read as a reply, it would answer
+// the wrong request, and so would every later one.
+@test
+fn session_never_returns_a_late_frame_as_a_reply(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let r = Rig(tasks, clock, programs)
+    let worker =
+        "head -c 5 >/dev/null; printf '\\0\\0\\0\\1x'; sleep 0.1; printf '\\0\\0\\0\\1y'; exec cat"
+    let mut s = start(r, worker, 60000)
+    assert(ask(r, mut s, b"q") == b"x")
+    host.sleep_until(clock, soon(r, 2000))
+    let Unexpected = refused(r, mut s, 30000) else {
+        fail("the late frame was not reported")
+    }
+    let mut t = start(r, worker, 60000)
+    assert(ask(r, mut t, b"q") == b"x")
+    let report = std.exec.finish(take t, soon(r, 30000))
+    let Some(Unexpected) = report.failure else {
+        fail("finish took a late frame for a clean end")
+    }
+}
+
+// The status is the worker's own in both cases: seen before the next request is sent, and
+// seen in place of a reply.
+@test
+fn session_reports_how_a_worker_ended_by_itself(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let r = Rig(tasks, clock, programs)
+    let mut between = start(r, "head -c 5 >/dev/null; printf '\\0\\0\\0\\1x'; exit 7", 60000)
+    assert(ask(r, mut between, b"q") == b"x")
+    host.sleep_until(clock, soon(r, 2000))
+    let Ended(Exited(7)) = refused(r, mut between, 30000) else {
+        fail("the exit between requests was not reported")
+    }
+    let mut during = start(r, "head -c 5 >/dev/null; kill -SEGV $$", 60000)
+    let Ended(Signalled(11)) = refused(r, mut during, 30000) else {
+        fail("the worker's own signal was not reported")
+    }
+}
+
+// No worker here ends by itself. The first request's own deadline is the earlier one, the
+// second's is cut to the session's, and the third session has no request at all.
+@test
+fn session_ends_at_the_earlier_deadline(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let r = Rig(tasks, clock, programs)
+    let started = host.mono_ns(clock)
+    let mut short = start(r, "sleep 45.17", 60000)
+    let TimedOut = refused(r, mut short, 200) else {
+        fail("the request's deadline was ignored")
+    }
+    let mut long = start(r, "sleep 45.17", 300)
+    let TimedOut = refused(r, mut long, 60000) else {
+        fail("the session's deadline was ignored")
+    }
+    let mut idle = start(r, "sleep 45.17", 300)
+    host.sleep_until(clock, soon(r, 600))
+    assert(gone(r, "45.17"))
+    let TimedOut = refused(r, mut idle, 60000) else {
+        fail("a request ran after the session's deadline")
+    }
+    assert(host.mono_ns(clock) - started < 20000000000)
+}
+
+// The worker reads to EOF but then stays, so finish has to end it.
+@test
+fn session_that_is_finished_or_dropped_leaves_no_process(
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+) waits {
+    let r = Rig(tasks, clock, programs)
+    let worker = "trap '' TERM; cat; sleep 45.23 & sleep 45.23"
+    let mut s = start(r, worker, 60000)
+    assert(ask(r, mut s, b"one") == b"one")
+    let report = std.exec.finish(take s, soon(r, 300))
+    let (Some(TimedOut), Some(Signalled(9))) = (report.failure, report.termination) else {
+        fail("a worker that stayed was not stopped")
+    }
+    assert(gone(r, "45.23"))
+    let mut dropped = start(r, "sleep 45.29 & sleep 45.29 & cat", 60000)
+    assert(ask(r, mut dropped, b"two") == b"two")
+    drop(take dropped)
+    assert(gone(r, "45.29"))
+}
+
+fn stuck(r: Rig) waits {
+    let mut s = start(r, "trap '' TERM; sleep 45.37 & sleep 45.37", 60000)
+    let _ = ask(r, mut s, fixture.payload())
+}
+
+@test
+fn cancelled_request_leaves_no_process(tasks: Tasks, clock: Clock, programs: Exec) waits {
+    let mut job = task.spawn(tasks, bytes 16777216, Rig(tasks, clock, programs), stuck)
+    host.sleep_until(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 300))
+    task.cancel(mut job)
+    let Error(Cancelled(_)) = task.join(take job) else {
+        fail("the request outlived its cancellation")
+    }
+    assert(gone(Rig(tasks, clock, programs), "45.37"))
+}
+
+// What this process holds: its open descriptors, and the children that one of them sees,
+// itself included. A child may not look at its parent's descriptors, so fds is a grant.
+fn held(r: Rig, fds: Dir) -> (u64, Bytes) waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    let Ok(()) = std.dir.list(fds, mut entries, None) else {
+        fail("could not count descriptors")
+    }
+    let reply = std.exec.exchange(
+        r.tasks,
+        r.programs,
+        fixture.piped("pgrep -P $PPID | wc -l"),
+        b"",
+        bytes 64,
+        bytes 64,
+        r.clock,
+        soon(r, 30000),
+    )
+    match take reply {
+        Ok(take done) => (list.len(entries), clone(done.stdout.data)),
+        Error(_) => fail("could not count children"),
+    }
+}
+
+// Each round ends in another way: by itself, at a cap, by a drop. A task that is left
+// keeps its 262144 reserved bytes, so 1000 of them pass the test's 128 MiB root limit.
+@test
+fn a_thousand_rounds_leave_nothing_behind(
+    tasks: Tasks,
+    clock: Clock,
+    programs: Exec,
+    fds: Dir,
+) waits {
+    let r = Rig(tasks, clock, programs)
+    // The first round may open what the runtime keeps for all later ones.
+    let _ = held(r, fds)
+    let before = held(r, fds)
+    for i in 0u64 .. 1000 {
+        let script = ["cat", "printf 12345; sleep 45.41", "exec cat"][i % 3]
+        let l = fixture.piped(script)
+        if i % 3 == 2 {
+            let opened = std.exec.open(
+                tasks,
+                programs,
+                l,
+                bytes 64,
+                bytes 262144,
+                clock,
+                soon(r, 30000),
+            )
+            let Ok(take s) = take opened else {
+                fail("the worker did not start")
+            }
+            let mut own = take s
+            assert(ask(r, mut own, b"in") == b"in")
+        } else {
+            let done = std.exec.exchange(
+                tasks,
+                programs,
+                l,
+                b"in",
+                bytes 4,
+                bytes 262144,
+                clock,
+                soon(r, 30000),
+            )
+            let Ok(x) = done else {
+                fail("a round failed")
+            }
+            assert(option.is_some(x.stop) == (i % 3 == 1))
+        }
+    }
+    // The runtime reaps after the call has returned, so allow it a moment.
+    let mut tries: u64 = 0
+    while held(r, fds) != before {
+        tries += 1
+        assert(tries < 50)
+        host.sleep_until(clock, soon(r, 100))
+    }
+}
