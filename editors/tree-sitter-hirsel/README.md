@@ -19,7 +19,7 @@ npm ci
 
 The corpus check parses every `.hirsel` and `.hdata` file under `core/`, every Hirsel fence
 in the spec, `core/std/api/**/*.md`, and the gated guides (including the primer when present). It also reads the compiler's keyword
-table in `crates/hirsel-core-syntax/src/symbols.rs`: the grammar must reserve
+table in `compiler/hirsel-source/lex.hirsel`: the grammar must reserve
 exactly the compiler's keywords, and every other fixed word must parse as an
 identifier in each binding and identifier position. Existing syntax refusal markers
 require an error on the marked line. Semantic refusals must parse cleanly.
