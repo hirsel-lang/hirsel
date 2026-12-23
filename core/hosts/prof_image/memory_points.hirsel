@@ -1,0 +1,334 @@
+// Memory points of an ordinary build. A program started with HIRSEL_MEMORY_REPORT=FILE
+// appends one record of raw figures per point; `type PointRecord` in
+// runtime/hirsel-direct-shells/kernel/base/memory_points.hirsel is its layout. The file is
+// untrusted: it can be cut, damaged or still growing.
+
+const MARK: u64 = 0x504d4c4553524948
+
+const VERSION: u64 = 1
+
+// The record with no program cache, and one cache row.
+const FIXED: u64 = 568
+
+const ROW: u64 = 64
+
+const MOST_CACHES: u64 = 16
+
+const NAME: u64 = 88
+
+const RESIDENT: u64 = 160
+
+const KEPT: u64 = 224
+
+const SEEN: u64 = 464
+
+const CACHES: u64 = 560
+
+/// The points as JSON lines, and why the report stops before its end.
+pub type Points {
+    lines: String,
+    broken: Option[String],
+}
+
+/// Reads every complete point up to the first damage. Refuses a file with none.
+pub fn read(raw: Bytes) -> Result[Points, String] {
+    if list.is_empty(raw) {
+        return Error("the memory report has no points")
+    }
+    if raw[0] == b'{' {
+        return Error("this memory report is JSON from an older toolchain, so read it as it is")
+    }
+    let mut lines = string.new()
+    let mut at = 0u64
+    let mut points = 0u64
+    let mut next = 0u64
+    while at < list.len(raw) {
+        let rest = view list.slice(raw, at, list.len(raw))
+        let sequence = match size_of(rest) {
+            Ok(size) => write_line(mut lines, list.slice(rest, 0, size), next),
+            Error(why) => Error(take why),
+        }
+        match sequence {
+            Ok(seen) => {
+                next = seen + 1
+            },
+            Error(why) => {
+                if points == 0 {
+                    return Error("the memory report is unreadable: \(why)")
+                }
+                return Ok(Points(
+                    lines: take lines,
+                    broken: Some("the memory report is incomplete after \(points) points: \(why)"),
+                ))
+            },
+        }
+        at += list.word_le(rest, 8)
+        points += 1
+    }
+    Ok(Points(lines: take lines, broken: None))
+}
+
+fn size_of(rest: Bytes) -> Result[u64, String] {
+    if list.len(rest) < 24 {
+        return Error("the file ends inside a point")
+    }
+    if word(rest, 0) != MARK {
+        return Error("the next bytes are not a point")
+    }
+    let version = word(rest, 16) & 0xffffffff
+    if version != VERSION {
+        return Error("format \(version) is not the format \(VERSION) that this toolchain reads")
+    }
+    let size = word(rest, 8)
+    if size < FIXED || size > FIXED + MOST_CACHES * ROW || (size - FIXED) % ROW != 0 {
+        return Error("the next point is damaged")
+    }
+    if list.len(rest) < size {
+        return Error("the file ends inside a point")
+    }
+    if word(rest, size - 8) != MARK || word(rest, SEEN + 88) != (size - FIXED) / ROW {
+        return Error("the next point is damaged")
+    }
+    Ok(size)
+}
+
+fn word(raw: Bytes, at: u64) -> u64 noalloc {
+    list.word_le(raw, at)
+}
+
+type Cache {
+    name: String,
+    runtime: bool,
+    used: u64,
+    cap: Option[u64],
+}
+
+fn write_line(mut lines: String, r: Bytes, expected: u64) -> Result[u64, String] {
+    let damaged = "the next point is damaged"
+    let target = word(r, 16) >> 32
+    let page = word(r, 24)
+    let lacks = word(r, 32)
+    let shared = word(r, SEEN + 72)
+    let refused = word(r, SEEN + 80)
+    let live = word(r, SEEN + 8)
+    let extent = word(r, SEEN + 64)
+    let held = word(r, 72)
+    if target == 0
+        || target > 3
+        || page < 4096
+        || page > 65536
+        || page & (page - 1) != 0
+        || lacks > 3
+        || shared > 1
+        || refused > 1
+        || live > extent {
+        return Error(clone(damaged))
+    }
+    let Some(name) = name_at(r, NAME, word(r, 80), 64) else {
+        return Error(clone(damaged))
+    }
+    let mut caches: List[Cache] = list.new()
+    let Some(kept) = runtime_caches(r, mut caches) else {
+        return Error(clone(damaged))
+    }
+    for i in 0u64 .. word(r, SEEN + 88) {
+        let row = CACHES + i * ROW
+        let capped = word(r, row + 48)
+        let Some(label) = name_at(r, row, word(r, row + 32), 32) else {
+            return Error(clone(damaged))
+        }
+        if capped > 1 {
+            return Error(clone(damaged))
+        }
+        list.push(
+            mut caches,
+            Cache(
+                name: take label,
+                runtime: false,
+                used: word(r, row + 40),
+                cap: if capped == 1 {
+                    Some(word(r, row + 56))
+                } else {
+                    None
+                },
+            ),
+        )
+    }
+    // A program that runs again in one file starts again at 0.
+    let sequence = word(r, SEEN)
+    if sequence != 0 && sequence != expected {
+        return Error("point \(expected) is missing before point \(sequence)")
+    }
+    if sequence == int.U64_MAX {
+        return Error(clone(damaged))
+    }
+
+    let moving = lacks & 2 != 0
+    let changing = "a run was starting or stopping"
+    let mut gone: List[(String, String)] = list.new()
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "kind", "memory_point")
+    std.json.builder_field_u64(mut b, "metric_version", 3)
+    std.json.builder_field_u64(mut b, "sequence", sequence)
+    std.json.builder_field_str(mut b, "point", name)
+    std.json.builder_field_u64(mut b, "count", word(r, 40))
+    if moving {
+        list.push(mut gone, (clone("charged_bytes"), clone(changing)))
+    } else {
+        std.json.builder_field_u64(mut b, "charged_bytes", word(r, 48))
+    }
+    if lacks & 1 != 0 {
+        list.push(mut gone, (clone("peak_charged_bytes"), clone("each run has only its own limit")))
+    } else {
+        std.json.builder_field_u64(mut b, "peak_charged_bytes", word(r, 56))
+    }
+    std.json.builder_field_u64(mut b, "live_bytes", live)
+    std.json.builder_field_u64(mut b, "peak_live_bytes", word(r, SEEN + 16))
+    if shared == 0 {
+        std.json.builder_field_u64(mut b, "retained_bytes", word(r, 64))
+    } else {
+        list.push(
+            mut gone,
+            (clone("retained_bytes"), clone("64 earlier intervals still hold blocks")),
+        )
+    }
+    std.json.builder_field_u64(mut b, "allocations", word(r, SEEN + 32))
+    std.json.builder_field_u64(mut b, "allocated_bytes", word(r, SEEN + 40))
+    std.json.builder_field_u64(mut b, "frees", word(r, SEEN + 48))
+    std.json.builder_field_u64(mut b, "freed_bytes", word(r, SEEN + 56))
+    std.json.builder_field_u64(mut b, "region_slack_bytes", word(r, SEEN + 24))
+    std.json.builder_field_u64(mut b, "allocator_slack_bytes", extent - live)
+    if moving {
+        list.push(mut gone, (clone("caches"), clone(changing)))
+    } else if refused != 0 {
+        list.push(mut gone, (clone("caches"), clone("more than 16 program caches")))
+    } else {
+        write_caches(mut b, caches)
+    }
+    std.json.builder_field_u64(mut b, "held_bytes", held)
+    let accounted = int.checked_add(extent, kept)
+    match accounted {
+        _ if moving => list.push(mut gone, (clone("unattributed_bytes"), clone(changing))),
+        Some(n) if n <= held => std.json.builder_field_u64(mut b, "unattributed_bytes", held - n),
+        _ => list.push(
+            mut gone,
+            (clone("unattributed_bytes"), clone("other tasks changed memory during the reading")),
+        ),
+    }
+    match resident(r, target, page) {
+        Some(n) => std.json.builder_field_u64(mut b, "resident_bytes", n),
+        None => list.push(mut gone, (clone("resident_bytes"), clone("the system gave no figure"))),
+    }
+    std.json.builder_field_object(mut b, "unavailable")
+    for (key, why) in gone {
+        std.json.builder_field_str(mut b, key, why)
+    }
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    string.push(mut lines, std.json.finish_builder(take b))
+    string.push_char(mut lines, '\n')
+    Ok(sequence)
+}
+
+// The kinds of page the runtime keeps, by its own bins. The last row is the unused rest of
+// the slab batch.
+fn runtime_caches(r: Bytes, mut out: List[Cache]) -> Option[u64] {
+    let rows: List[
+        (String, List[u64]),
+    ] = [
+        (clone("free_pages"), [0, 1, 3, 4, 5, 6, 7, 8, 9]),
+        (clone("free_slabs"), [2]),
+        (clone("slab_batch"), [14]),
+        (clone("free_stacks"), [10]),
+        (clone("contained_stacks"), [11]),
+        (clone("contained_memories"), [12]),
+        (clone("call_stacks"), [13]),
+    ]
+    let mut kept = 0u64
+    for (name, bins) in rows {
+        let mut used = 0u64
+        let mut cap = 0u64
+        for bin in bins {
+            used = int.checked_add(used, word(r, KEPT + bin * 16))?
+            cap = int.checked_add(cap, word(r, KEPT + bin * 16 + 8))?
+        }
+        kept = int.checked_add(kept, used)?
+        list.push(mut out, Cache(name: clone(name), runtime: true, used: used, cap: Some(cap)))
+    }
+    Some(kept)
+}
+
+fn write_caches(mut b: std.json.Builder, caches: List[Cache]) {
+    std.json.builder_field_array(mut b, "caches")
+    for cache in caches {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "name", cache.name)
+        std.json.builder_field_str(
+            mut b,
+            "owner",
+            if cache.runtime {
+                "runtime"
+            } else {
+                "program"
+            },
+        )
+        std.json.builder_field_u64(mut b, "bytes", cache.used)
+        if let Some(cap) = cache.cap {
+            std.json.builder_field_u64(mut b, "cap_bytes", cap)
+        }
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+// The runtime cuts a longer name at `most` bytes, which can be inside a character.
+fn name_at(r: Bytes, at: u64, len: u64, most: u64) -> Option[String] {
+    if len > most {
+        return None
+    }
+    let mut n = len
+    if len == most {
+        let mut lead = len - 1
+        while lead > 0 && r[at + lead] & 0xc0 == 0x80 {
+            lead -= 1
+        }
+        let first = r[at + lead]
+        let width = if first >= 0xf0 {
+            4u64
+        } else if first >= 0xe0 {
+            3u64
+        } else if first >= 0xc0 {
+            2u64
+        } else {
+            1u64
+        }
+        if lead + width > len {
+            n = lead
+        }
+    }
+    Some(string.lossy_utf8(list.slice(r, at, at + n)))
+}
+
+// Linux answers /proc/self/statm, whose second number counts pages. macOS answers bytes.
+fn resident(r: Bytes, target: u64, page: u64) -> Option[u64] {
+    let len = word(r, RESIDENT - 8)
+    if target == 3 {
+        return if len == 8 {
+            Some(word(r, RESIDENT))
+        } else {
+            None
+        }
+    }
+    if len > 64 {
+        return None
+    }
+    let text = string.view_utf8(list.slice(r, RESIDENT, RESIDENT + len))?
+    let words = string.split(text, " ")
+    // The number is whole only if another follows it.
+    if string.piece_count(words) < 3 {
+        return None
+    }
+    let pages = result.ok(int.parse_uint(string.piece(words, 1)?, 10))?
+    int.checked_mul(pages, page)
+}

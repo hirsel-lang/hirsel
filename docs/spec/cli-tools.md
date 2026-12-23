@@ -1420,6 +1420,7 @@ hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
 hirsel prof annotate <FILE.hprof> <DEF_PATH|FILE:LINE> [--code [--debug PATH]] [--limit N] [--json]
 hirsel prof peak-mem <FILE.hprof> [--limit N] [--json]
+hirsel prof memory <FILE>
 hirsel prof stages <FILE.hprof> [--limit N] [--json]
 hirsel prof units <FILE.hprof> [--limit N] [--json]
 hirsel prof losses <FILE.hprof> [--limit N] [--json]

@@ -633,23 +633,31 @@ would miss everything the process allocated before it.
 
 An ordinary build of a program that holds `Tasks` can report its own memory
 while it runs. Start it with `HIRSEL_MEMORY_REPORT=FILE` and it appends one
-JSON object per line to `FILE` at each memory point. A long-lived process can
-be read at any time without stopping it. The program needs no profiling
-build, and its own output is unchanged.
+record to `FILE` at each memory point. The program needs no profiling build,
+and its own output is unchanged.
+
+```sh
+HIRSEL_MEMORY_REPORT=/tmp/app.points ./app
+hirsel prof memory /tmp/app.points
+```
+
+A record holds raw figures, and `hirsel prof memory` prints each as one JSON
+object per line. It can read the file while the program runs, and also on another
+machine.
 
 The runtime writes the points `run_start`, `startup`, `main` and `exit`. The
 program adds its own with two calls from `core.prof`:
 
-- `prof.memory_point(name, count)` writes a line. `count` is any number the
+- `prof.memory_point(name, count)` writes a record. `count` is any number the
   program wants beside the figures, such as a cycle count.
 - `prof.memory_cache(name, held, cap)` states what one of the program's
-  caches holds now, and its cap or `None`. Later lines repeat it until the
+  caches holds now, and its cap or `None`. Later records repeat it until the
   next call with that name.
 
 Both calls are `noalloc`, take no step and never fail. Without the variable,
 or in a program without `Tasks`, they only evaluate their arguments. A program
 built from a recipe also leaves its own points out. Give names as literals,
-since they are written to the file. A line keeps 64 bytes of a point's name.
+since they are written to the file. A record keeps 64 bytes of a point's name.
 A run keeps 16 cache names of up to 32 bytes.
 
 The file is created with mode 0600 or appended to, and a symbolic link is not
@@ -659,8 +667,15 @@ does not inherit it. A process with raised privileges ignores it. Start the buil
 executable itself: `hirsel run` and `hirsel dev` keep every `HIRSEL_` name from
 the program, and a launcher starts Places and other served programs with an
 [environment of its own](launch.md#child-environments). A failed
-write ends the report and not the program, so a report without an `exit` line
-is incomplete.
+write loses that record and does not stop the program.
+
+A file can hold the reports of several runs, one after another. If a record is
+missing, cut short or damaged, `hirsel prof memory` prints the points before
+it, says that the report is incomplete, and exits 2. It also refuses a file
+whose record version it does not know, and a file of JSON lines, which an older
+toolchain wrote and which needs no reader. A report whose last point is not
+`exit` is of a program that is still running, was stopped, or could not write
+its end.
 
 Every line has `kind` `"memory_point"`, `metric_version` 3, a `sequence` from
 0, the `point`'s name and its `count`. The figures are unsigned integers, in
@@ -682,7 +697,7 @@ bytes unless stated:
 | `unavailable` | An object that gives the reason for each figure that is unavailable |
 
 A measured zero is always written. An unavailable figure has no key of its own
-and is named in `unavailable`. `resident_bytes` is unavailable on macOS.
+and is named in `unavailable`.
 `retained_bytes` is unavailable while 64 earlier intervals still hold live
 blocks.
 

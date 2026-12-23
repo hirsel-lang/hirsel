@@ -513,20 +513,21 @@ anything other than one successful spawn.
 
 ## Memory points
 
-`HIRSEL_MEMORY_REPORT=FILE` makes a run with Tasks append one line per memory
-point to `FILE`. [Memory points](../../docs/spec/profiling.md#memory-points)
-defines the keys. The launcher takes the variable once every inherited
+`HIRSEL_MEMORY_REPORT=FILE` makes a run with Tasks append one record per
+memory point to `FILE`. [Memory points](../../docs/spec/profiling.md#memory-points)
+defines the figures, and `core/hosts/prof_image/memory_points.hirsel` reads the
+records. The launcher takes the variable once every inherited
 descriptor is accounted for, and the first run in the process gets the file.
 Such a run records no phases, so its logical charge report lists none.
 
 Two entries of the Sim and Exec tables serve `core.prof` in every build:
 
-- `hirsel_core_memory_point(name, len, count)` writes a line.
+- `hirsel_core_memory_point(name, len, count)` writes a record.
 - `hirsel_core_memory_cache(name, len, bytes, capped, cap)` sets the row of a
   named cache. `cap` is read only if `capped` is not 0.
 
-A checkpoint writes a line too, with a `count` of 0. Writing a line allocates
-nothing. Its buffers are mapped when the run starts and count as unattributed.
+A checkpoint writes a record too, with a `count` of 0. Writing one allocates
+nothing. Its buffer is mapped when the run starts and counts as unattributed.
 
 ## Linux ARM64
 

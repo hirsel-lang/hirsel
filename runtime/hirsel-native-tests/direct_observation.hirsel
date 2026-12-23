@@ -117,35 +117,20 @@ fn observe(
     }
 }
 
-// One row per memory point: count, live, peak live, retained, allocations,
-// allocated, frees and freed. No retained figure is written as `lost`.
-fn point_row(point: std.json.Json, lost: u64) -> List[u64] {
-    let mut row: List[u64] = []
-    for key in [
-        "count",
-        "live_bytes",
-        "peak_live_bytes",
-        "retained_bytes",
-        "allocations",
-        "allocated_bytes",
-        "frees",
-        "freed_bytes",
-    ] {
-        list.push(
-            mut row,
-            match std.json.u64_field(point, key) {
-                Ok(n) => n,
-                Error(_) => lost,
-            },
-        )
-    }
-    take row
+fn point_word(raw: Bytes, at: u64) -> u64 {
+    list.word_le(raw, at)
 }
 
-fn check_points(raw: String) {
+fn point_name(raw: Bytes, at: u64, len: u64) -> String {
+    clone(option.unwrap(string.view_utf8(list.slice(raw, at, at + len))))
+}
+
+// The offsets are those of `PointRecord` in runtime/hirsel-direct-shells/kernel/base.
+fn check_points(raw: Bytes) {
     let lost = 18446744073709551615u64
-    // The probe's own calls: a kept 32, ten of 1024, one of 3000000, then 24 each
-    // of 224, 256 and 512.
+    // Count, live, peak live, retained, allocations, allocated, frees and freed, from
+    // the probe's own calls: a kept 32, ten of 1024, one of 3000000, then 24 each of
+    // 224, 256 and 512. `lost` is a retained figure that two intervals share.
     let expected: List[
         (String, List[u64]),
     ] = [
@@ -159,57 +144,75 @@ fn check_points(raw: String) {
         ("released", [7, 0, 3360, lost, 154, 3037440, 154, 3037440]),
         ("last", [8, 48, 48, 48, 155, 3037488, 154, 3037440]),
     ]
+    let mark = 0x504d4c4553524948u64
     let mut names: List[String] = []
     let mut stacks = 0u64
     let mut at = 0u64
     let mut held = 0u64
-    let rows = lines(raw)
-    for i in 0u64 .. list.len(rows) {
-        region r {
-            let point = result.unwrap(std.json.parse(r, rows[i]))
-            assert(result.unwrap(std.json.u64_field(point, "sequence")) == i)
-            let name = result.unwrap(std.json.text_field(point, "point"))
-            let row = point_row(point, lost)
-            if name == "held" {
-                // Each interval holds one block of 48. The kernel numbers 64.
-                let n = row[0]
-                assert(n == held && row[1] == 48 * (n + 1))
-                assert(
-                    row[3]
-                        == if n < 64 {
-                            48
-                        } else {
-                            lost
-                        },
-                )
-                held = held + 1
-            } else if at < list.len(expected) && expected[at].0 == name {
-                assert(row == expected[at].1)
-                at = at + 1
-            }
-            // Every mapping the allocator makes or keeps has a name, so only the
-            // task stacks mapped before the first point stay unattributed.
-            if name == "empty" {
-                stacks = result.unwrap(std.json.u64_field(point, "unattributed_bytes"))
-            } else if at > 0 && name != "exit" {
-                assert(result.unwrap(std.json.u64_field(point, "unattributed_bytes")) == stacks)
-            }
-            if name == "churned" {
-                let Ok(caches) = std.json.array_field(point, "caches") else {
-                    fail("missing caches")
-                }
-                let n = option.unwrap(std.json.array_len(caches))
-                let quoted = option.unwrap(std.json.array_get(caches, n - 2))
-                assert(result.unwrap(std.json.text_field(quoted, "name")) == "rows \"new\"")
-                assert(result.unwrap(std.json.u64_field(quoted, "bytes")) == 7)
-                assert(result.is_err(std.json.u64_field(quoted, "cap_bytes")))
-                let blocks = option.unwrap(std.json.array_get(caches, n - 1))
-                assert(result.unwrap(std.json.text_field(blocks, "name")) == "blocks")
-                assert(result.unwrap(std.json.u64_field(blocks, "bytes")) == 48)
-                assert(result.unwrap(std.json.u64_field(blocks, "cap_bytes")) == 4096)
-            }
-            list.push(mut names, take name)
+    let mut start = 0u64
+    while start < list.len(raw) {
+        let size = point_word(raw, start + 8)
+        let point = view list.slice(raw, start, start + size)
+        assert(point_word(point, 0) == mark && point_word(point, size - 8) == mark)
+        assert(point_word(point, 16) & 0xffffffff == 1 && point_word(point, 32) == 0)
+        assert(point_word(point, 464) == list.len(names))
+        assert(size == 568 + 64 * point_word(point, 552))
+        let name = point_name(point, 88, point_word(point, 80))
+        let retained = if point_word(point, 536) == 0 {
+            point_word(point, 64)
+        } else {
+            lost
         }
+        let row: List[
+            u64,
+        ] = [
+            point_word(point, 40),
+            point_word(point, 472),
+            point_word(point, 480),
+            retained,
+            point_word(point, 496),
+            point_word(point, 504),
+            point_word(point, 512),
+            point_word(point, 520),
+        ]
+        if name == "held" {
+            // Each interval holds one block of 48. The kernel numbers 64.
+            let n = row[0]
+            assert(n == held && row[1] == 48 * (n + 1))
+            assert(
+                row[3]
+                    == if n < 64 {
+                        48
+                    } else {
+                        lost
+                    },
+            )
+            held = held + 1
+        } else if at < list.len(expected) && expected[at].0 == name {
+            assert(row == expected[at].1)
+            at = at + 1
+        }
+        // Every mapping the allocator makes or keeps has a name, so only the task
+        // stacks mapped before the first point are in the mapped total alone.
+        let mut unnamed = point_word(point, 72) - point_word(point, 528)
+        for i in 0u64 .. 15 {
+            unnamed = unnamed - point_word(point, 224 + i * 16)
+        }
+        if name == "empty" {
+            stacks = unnamed
+        } else if at > 0 && name != "exit" {
+            assert(unnamed == stacks)
+        }
+        if name == "churned" {
+            assert(point_word(point, 552) == 2)
+            assert(point_name(point, 560, point_word(point, 592)) == "rows \"new\"")
+            assert(point_word(point, 600) == 7 && point_word(point, 608) == 0)
+            assert(point_name(point, 624, point_word(point, 656)) == "blocks")
+            assert(point_word(point, 664) == 48 && point_word(point, 672) == 1)
+            assert(point_word(point, 680) == 4096)
+        }
+        list.push(mut names, take name)
+        start = start + size
     }
     assert(at == list.len(expected) && held == 70)
     assert(names[0] == "run_start" && names[list.len(names) - 1] == "exit")
@@ -223,12 +226,12 @@ fn point_run(h: Host, target: String, status: u64) waits {
 }
 
 fn memory_points(h: Host) waits {
-    let path = "\(h.tools)/points.jsonl"
+    let path = "\(h.tools)/points.bin"
     run(h, ["rm", "-f", clone(path)])
-    run(h, ["ln", "-sf", "points.jsonl", "\(h.tools)/link.jsonl"])
-    point_run(h, "link.jsonl", 103)
-    point_run(h, "points.jsonl", 0)
-    check_points(text(h, path))
+    run(h, ["ln", "-sf", "points.bin", "\(h.tools)/link.bin"])
+    point_run(h, "link.bin", 103)
+    point_run(h, "points.bin", 0)
+    check_points(load(h, path))
 }
 
 fn direct_observation(h: Host) waits {

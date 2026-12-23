@@ -255,7 +255,8 @@ picks the profile with its own arguments: `build`, `build --release`, `check` or
 phase times when a build passes `--report-phases`, are then compared too, and its diagnostics are the output
 checked. The compiler never uses a resident process, and every arm builds under one
 `HIRSEL_FORCE_BUILD_ID`, so arms that generate the same code do the same cache work.
-`"memory": true` records in the first round what the program says of its own memory.
+`"memory": true` records in the first round what the program says of its own memory. The arm needs
+a `kit` to read it with.
 
 `owner` is optional and names who follows an inconclusive result up. `seed` is optional and fixes
 the order of the runs, so the same plan always runs in the same order.
@@ -389,7 +390,8 @@ A long-lived row repeats a cycle in one process, for example 4,000 times, and
 says whether its memory is `bounded`, `growing` or `inconclusive`. The program
 closes everything a cycle opened, then calls `prof.memory_point("cycle", count)`
 at each count in its arguments. Set `HIRSEL_MEMORY_REPORT` to the file that gets
-the points.
+the points, and print them with `hirsel prof memory FILE`. A row does this with
+the toolchain of its kit.
 
 `suites/longlived.hirsel` holds every row with its bound. Write the bound from
 what the program is meant to keep, before reading a result:
