@@ -713,3 +713,109 @@ fn check_reuse(site: Site, path: String) -> Result[(), String] waits {
     assert(served == 2 && reads == 1)
     task.join(take job) ?=> |_| "reuse client failed"
 }
+
+type Scarce: send {
+    backing: Dir,
+    port: core.Served[DirOp],
+    limit: u64,
+}
+
+fn sent_text(call: core.Call[DirOp], n: u64) -> String {
+    let mut raw: Bytes = list.with_capacity(n)
+    provide.payload(call, 1, mut raw)
+    result.unwrap(string.from_utf8(take raw))
+}
+
+// A host with room for `limit` open handles. A file gives its handle back when it
+// closes; an opened directory keeps one until the run ends (std.dir).
+fn scarce_host(take job: Scarce) waits {
+    let Scarce(backing, port: take p, limit) = take job
+    let mut s = take p
+    let mut files: Map[u64, HostFile] = map.new()
+    let mut dirs: u64 = 0
+    let mut next: u64 = 1
+    while let Some(take call) = provide.next(mut s) forever {
+        let r: DirReply = match provide.dir_op(call) {
+            Mkdir(dir: 0, path: n) => match host.mkdir(backing, sent_text(call, n)) {
+                Ok(()) => Done,
+                Error(e) => Failed(e),
+            },
+            Open(..) | OpenDir(..) if map.len(files) + dirs == limit => Failed(Other(24)),
+            OpenDir(..) => {
+                dirs += 1
+                next += 1
+                Dir(next)
+            },
+            Open(dir: 0, path: n, mode) => match host.open(backing, sent_text(call, n), mode) {
+                Ok(take f) => {
+                    next += 1
+                    map.insert(mut files, next, take f)
+                    File(next)
+                },
+                Error(e) => Failed(e),
+            },
+            Write(file, len: n) => {
+                let Some(take f) = map.remove(mut files, file) else {
+                    fail("a write to a closed file")
+                }
+                let mut f = take f
+                let wrote = host.write(mut f, string.as_bytes(sent_text(call, n)))
+                map.insert(mut files, file, take f)
+                match wrote {
+                    Ok(()) => Done,
+                    Error(e) => WriteFailed(e),
+                }
+            },
+            Close(file) => {
+                let Some(take f) = map.remove(mut files, file) else {
+                    fail("a second close")
+                }
+                match host.close(take f) {
+                    Ok(()) => Done,
+                    Error(e) => Failed(e),
+                }
+            },
+            Released(..) => continue,
+            _ => Failed(Denied),
+        }
+        let _ = provide.reply(mut s, take call, provide.dir_reply(r))
+    }
+}
+
+@test
+fn remote_worker_unpacks_more_files_than_its_open_file_limit(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut files: List[(String, Bytes)] = [("hirsel.hdata", b"root")]
+    for i in 0 .. 40 {
+        list.push(
+            mut files,
+            ("demo/part\(i % 20)/src/f\(i).hirsel", clone(string.as_bytes("body \(i)"))),
+        )
+    }
+    list.push(mut files, ("@store/ab/entry", b"entry"))
+    let (clock, take hand) = provide.clock(0, 0)
+    let (
+        backing,
+        take disk,
+    ) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 4194304)
+    let (work, port) = provide.dir(bytes 65536)
+    let server = task.spawn(
+        tasks,
+        bytes 4194304,
+        Scarce(backing, port: take port, limit: 8),
+        scarce_host,
+    )
+    fleet.write_files(work, files)?
+    for (name, data) in files {
+        let mut raw: Bytes = []
+        std.file.read(backing, mut raw, name) ?=> |_| "missing \(name)"
+        assert(raw == data)
+    }
+    drop(take work)
+    let _ = task.join(take server)
+    drop(take backing)
+    let _ = task.join(take disk)
+    drop(take hand)
+    Ok(())
+}
