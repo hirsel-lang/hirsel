@@ -750,8 +750,9 @@ for the helper are outside this cleanup.
 
 A confined program (EXEC-1) has no descendants and cannot leave its group, so releasing its
 `Proc` ends all of it. It cannot clear its parent-death signal or change its user or group ID
-either. So when the host kills the run, the kernel ends the program too, whatever its threads
-are doing.
+either. So when the host kills the run or its supervisor, the kernel ends the program too,
+whatever its threads are doing. An ordinary profile has no such promise: a killed supervisor
+can leave its processes running, as described below for a killed run.
 
 **Linux orphans.** The Linux supervisor is a child subreaper. Its scans exclude direct
 launches, pending launches and runtime helpers. It opens a candidate pidfd and verifies
