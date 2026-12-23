@@ -1601,9 +1601,13 @@ Each row of `result.cache` also has the time its tier took, as `queue_ns` (waiti
 was read), `serialization_ns` (packing and signing), `upload_ns` (requests that write) and
 `blocking_ns`, the time the build waited on the tier for all of these.
 
-`hirsel test` reports the phases `plan`, `inputs`, `parse`, `check`, `case_check`, `lower`,
-`codegen`, `link`, `prepare` and `run`, once per package it builds, and one row per name in
-`result.stages`. Counters cover the compiler and not the processes that run tests.
+`hirsel test` reports the phases `plan`, `lookup` (reading recorded passes), `wait` (for another
+run of the same tests), `inputs`, `parse`, `check`, `case_check`, `setup` (choosing the image's
+runtime and grants), `keys` (working out what each test depends on and which passes still hold),
+`lower`, `codegen`, `link`, `prepare` and `run`, once per package it builds, and one row per name
+in `result.stages`. Within `run`, `test_startup` and `test_body` sum the time the test processes
+took to start and to run, and `cleanup` is the time spent removing their directories. Counters
+cover the compiler and not those processes.
 
 `--metrics FILE` on `hirsel check` or `hirsel test` writes the same measurements to FILE as one
 JSON object, whose members are `phases`, `cache`, `stages` and `invalidation`, and does not

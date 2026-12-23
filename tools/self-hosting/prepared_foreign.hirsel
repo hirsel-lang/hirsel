@@ -631,6 +631,12 @@ pub type Observed {
     started: u64,
     at: u64,
     phases: List[(String, u64)],
+    // Summed over the test processes that ended.
+    startup_ns: u64,
+    body_ns: u64,
+    ran: u64,
+    // Removing the tests' directories.
+    cleanup_ns: u64,
     check: compile_stats.CheckStats,
     cache: List[build_report.Tier],
 }
@@ -653,6 +659,10 @@ pub fn unobserved() -> Observed {
         started: 0,
         at: 0,
         phases: [],
+        startup_ns: 0,
+        body_ns: 0,
+        ran: 0,
+        cleanup_ns: 0,
         check: compile_stats.no_check_stats(),
         cache: [],
     )
@@ -693,7 +703,7 @@ pub fn observe_stage(mut progress: Progress, name: String) {
 }
 
 // What came before a member's first stage is the plan, or the tests of the member before it.
-fn stage_start(mut progress: Progress) -> u64 waits {
+fn observe_member(mut progress: Progress) {
     let first = list.is_empty(progress.observed.phases)
     observe_stage(
         mut progress,
@@ -703,6 +713,9 @@ fn stage_start(mut progress: Progress) -> u64 waits {
             "run"
         },
     )
+}
+
+fn stage_start(progress: Progress) -> u64 waits {
     if progress.pid == 0 {
         return 0
     }
@@ -779,6 +792,7 @@ pub fn finish_observed(
     observe_stage(mut progress, "run")
     let o = view progress.observed
     let mut stages = compile_stats.stage_rows(o.started, o.phases, o.check, [])
+    compile_stats.test_rows(mut stages, o.startup_ns, o.body_ns, o.cleanup_ns, o.ran)
     let mut profile: List[build_trace.Phase] = []
     if report.profile || trace != None {
         let Some((take data, dropped)) = generation_platform.read_trace() else {
@@ -1087,8 +1101,8 @@ type TestStore {
     index: Map[Bytes, Bytes],
     // Whether `index` covers every selected test.
     indexed: bool,
-    // Every selected test's restored pass, in selection order, once `answered` has found them all.
-    restored: List[evaluator.test_report.TestResult],
+    // Each selected test's restored pass, in selection order. A None row still has to run.
+    restored: List[Option[evaluator.test_report.TestResult]],
     write: bool,
     rerun: bool,
     eligible: bool,
@@ -1202,6 +1216,18 @@ fn pass_index_row(name: String) -> Bytes {
     standalone.sha256_bytes(string.as_bytes(name))
 }
 
+// The row a run without a selector adds once the whole package, or the package of its
+// documentation examples, has checked. No test has either name.
+fn whole_row(doc: bool) -> Bytes {
+    pass_index_row(
+        if doc {
+            "doc"
+        } else {
+            ""
+        },
+    )
+}
+
 fn semantic_pass_key(store: TestStore, name: String, digest: Bytes) -> Bytes {
     standalone.sha256_bytes(string.as_bytes("\(store.image)/\(name)/\(hex_lower(digest))"))
 }
@@ -1283,7 +1309,7 @@ fn prepare_test_store(
         return
     }
     let mut indexed = true
-    if !answerable(found, request) && !found.write {
+    if !replayable(found, request) && !found.write {
         return
     }
     found.index = read_pass_index(found)
@@ -1335,8 +1361,11 @@ fn bind_test_pass_keys(
         && list.is_empty(fixtures)
         && list.is_empty(rights)
         && option.is_none(foreign)
-    found.passes = map.new()
-    found.restored = []
+    if opts.run_coverage {
+        map.insert(mut found.index, whole_row(opts.doc), list.filled(32, 1u8))
+    }
+    let known = replace(mut found.passes, map.new())
+    let mut kept = replace(mut found.restored, [])
     found.eligible = eligible
     if !eligible {
         for name in names {
@@ -1357,12 +1386,20 @@ fn bind_test_pass_keys(
         }
     }
     write_pass_index(found)
+    // A row read under another key belongs to other code.
+    for i in 0u64 .. list.len(kept) {
+        if map.get(known, names[i]) != map.get(found.passes, names[i]) {
+            let _ = list.set(mut kept, i, None)
+        }
+    }
+    found.restored = take kept
     let all_cached = answered(mut found, request)
     store = Some(take found)
     all_cached
 }
 
-// Whether every selected test has a recorded pass. The run then reports the passes read here.
+// Whether every selected test has a recorded pass. The run reports the passes read here and
+// needs an image only for the others.
 fn answered(mut store: TestStore, request: Request) -> bool waits {
     let Tests(names, _, opts) = view request.invocation else {
         return false
@@ -1370,28 +1407,89 @@ fn answered(mut store: TestStore, request: Request) -> bool waits {
     if !answerable(store, request) {
         return false
     }
-    if !list.is_empty(store.restored) {
-        return true
-    }
-    let mut rows: List[evaluator.test_report.TestResult] = list.with_capacity(list.len(names))
-    for name in names {
-        let Some(key) = pass_key(store, name, None) else {
-            return false
+    let mut rows = replace(mut store.restored, [])
+    let mut all = true
+    for i in 0u64 .. list.len(names) {
+        if i == list.len(rows) {
+            list.push(mut rows, None)
         }
-        let Ok(
-            Some((body, _)),
-        ) = self_host.cache_lookup_quiet(store.cache, pass_scope(), key) else {
-            return false
+        if option.is_none(view rows[i]) {
+            let found = recorded_pass(store, names[i], opts.inputs.laws)
+            all = all && option.is_some(view found)
+            let _ = list.set(mut rows, i, take found)
         }
-        // A stored failure names no pass to report, so its test needs an image to run.
-        let Ok(
-            Some(take row),
-        ) = evaluator.test_report.restore_pass(name, body, opts.inputs.laws) else {
-            return false
-        }
-        list.push(mut rows, take row)
     }
     store.restored = take rows
+    all
+}
+
+// A stored failure names no pass to report, so its test needs an image to run.
+fn recorded_pass(
+    store: TestStore,
+    name: String,
+    laws: bool,
+) -> Option[evaluator.test_report.TestResult] waits {
+    let key = pass_key(store, name, None)?
+    let Ok(Some((body, _))) = self_host.cache_lookup_quiet(store.cache, pass_scope(), key) else {
+        return None
+    }
+    let Ok(take row) = evaluator.test_report.restore_pass(name, body, laws) else {
+        return None
+    }
+    take row
+}
+
+// The selected tests that still have to run, when only some do. The others' passes are held in
+// `restored`, so nothing asks the image for them.
+fn unanswered(store: Option[TestStore], request: Request) -> Option[List[String]] {
+    let Some(found) = view store else {
+        return None
+    }
+    let Tests(names, _, opts) = view request.invocation else {
+        return None
+    }
+    if !answerable(found, request)
+        || option.is_some(opts.controls.corpus)
+        || list.len(found.restored) != list.len(names) {
+        return None
+    }
+    let mut out: List[String] = []
+    for i in 0u64 .. list.len(names) {
+        if option.is_none(view found.restored[i]) {
+            list.push(mut out, clone(names[i]))
+        }
+    }
+    if list.is_empty(out) || list.len(out) == list.len(names) {
+        return None
+    }
+    Some(take out)
+}
+
+// Leaves the image only the tests named in `missed`. The whole member has been checked. A suite
+// whose smaller form would start differently keeps every test.
+fn narrow_suite(mut checked: check.Checked, names: List[String], missed: List[String]) -> bool {
+    if list.len(checked.test_dispatch) != list.len(names) {
+        return false
+    }
+    let mut dispatch: List[(u32, u64)] = []
+    let mut at = 0u64
+    for i in 0u64 .. list.len(names) {
+        if at < list.len(missed) && names[i] == missed[at] {
+            list.push(mut dispatch, checked.test_dispatch[i])
+            at += 1
+        }
+    }
+    if at != list.len(missed) {
+        return false
+    }
+    let first = dispatch[0].0
+    let entry = replace(mut checked.entry, Some(first))
+    let whole = replace(mut checked.test_dispatch, take dispatch)
+    if check.task_root(checked) || check.scoped_root(checked) {
+        checked.entry = entry
+        checked.test_dispatch = take whole
+        return false
+    }
     true
 }
 
@@ -1404,7 +1502,18 @@ fn answers(mut store: Option[TestStore], request: Request) -> bool waits {
     all
 }
 
+// Recorded passes show only that what those tests use has checked. A run without a selector also
+// promises the rest of the package, so it needs an earlier check of all of this capture.
 fn answerable(store: TestStore, request: Request) -> bool {
+    let Tests(_, _, opts) = view request.invocation else {
+        return false
+    }
+    replayable(store, request)
+        && (!opts.run_coverage || option.is_some(map.get(store.index, whole_row(opts.doc))))
+}
+
+// Whether recorded passes could stand for the whole request.
+fn replayable(store: TestStore, request: Request) -> bool {
     let Tests(names, fx_names, opts) = view request.invocation else {
         return false
     }
@@ -1415,7 +1524,6 @@ fn answerable(store: TestStore, request: Request) -> bool {
         || opts.runs != evaluator.remote_test_client_plan.Once
         || opts.try_sends != None
         || opts.link_only
-        || opts.run_coverage
         || option.is_some(opts.controls.sweep)
         || option.is_some(opts.controls.reactor)
         || option.is_some(opts.controls.sim) {
@@ -1434,9 +1542,11 @@ fn cached_pass(
     if !store.eligible || store.rerun {
         return Ok(None)
     }
-    if seed == None && idx < list.len(store.restored) && store.restored[idx].name == name {
-        tally(store.cache.workspace, clone(store.cache.cache_rel), b"h")
-        return Ok(Some(clone(store.restored[idx])))
+    if seed == None && idx < list.len(store.restored) {
+        if let Some(row) = view store.restored[idx] && row.name == name {
+            tally(store.cache.workspace, clone(store.cache.cache_rel), b"h")
+            return Ok(Some(clone(row)))
+        }
     }
     let Some(key) = pass_key(store, name, seed) else {
         return Ok(None)
