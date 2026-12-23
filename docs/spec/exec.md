@@ -732,12 +732,12 @@ nothing about it confidential. A run granted
 
 On Linux the provider needs, in addition to `Dir`'s floor:
 
-- `clone3` with `CLONE_PIDFD` (Linux 5.3);
+- `clone` with `CLONE_PIDFD` (Linux 5.2);
 - `close_range` (Linux 5.9);
 - no-new-privileges.
 
 A run granted `Exec` probes them once before `main`. Where one is unavailable the run does not
-start, and its one line names the cause, `Exec requires clone3 with CLONE_PIDFD and
+start, and its one line names the cause, `Exec requires clone with CLONE_PIDFD and
 close_range (Linux 5.9 or later)`.
 
 Laws:

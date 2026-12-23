@@ -32,8 +32,8 @@ has no limit fields. On Darwin one optional argument gives the soft open-file li
 that the helper sets for itself first, as 16 letters `a` to `p` for the hexadecimal
 digits, least significant first.
 
-Linux uses clone3 with CLONE_PIDFD. On ARM64 only, ENOSYS selects clone
-with the same pidfd and SIGCHLD. The helper probes confined opens,
+Linux uses clone with CLONE_PIDFD and SIGCHLD, which container filters
+that refuse clone3 still allow. The helper probes confined opens,
 credentials, close_range, no-new-privileges and pidfd waits before READY.
 It runs as a subreaper, checks procfs for adopted children and sets
 PDEATHSIG on the direct child before checking its parent again.
