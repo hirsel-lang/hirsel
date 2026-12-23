@@ -501,6 +501,12 @@ static uint8_t installed(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+static uint8_t retired(Word ctx, Word cfg, Word out) {
+    (void)cfg; (void)out;
+    assert(launch(ctx,14,"exit",0).outcome.error == 1);
+    return 0;
+}
+
 static void exits(Word ctx) {
     Process p = launch(ctx,14,"exit",0);
     Word proc = ok(p.outcome);
@@ -544,19 +550,6 @@ static uint8_t embedded(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-// Irreversible, so each refusal runs in its own child.
-static void refuse(unsigned call, unsigned code) {
-    struct sock_filter rules[] = {
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,call,0,1),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|code),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
-    };
-    struct sock_fprog program = {sizeof rules/sizeof *rules,rules};
-    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
-}
-
 #ifdef __x86_64__
 static uint8_t launched(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
@@ -598,6 +591,19 @@ static uint8_t unexecuted(Word ctx, Word cfg, Word out) {
     assert(!entries(dir) && !rmdir(dir));
     no_children();
     return 0;
+}
+
+// Irreversible, so each refusal runs in its own child.
+static void refuse(unsigned call, unsigned code) {
+    struct sock_filter rules[] = {
+        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
+        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,call,0,1),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|code),
+        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
+    };
+    struct sock_fprog program = {sizeof rules/sizeof *rules,rules};
+    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
+    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
 }
 
 static void refuse_call(Word *input, unsigned call, unsigned code, Entry entry) {
@@ -680,8 +686,6 @@ static unsigned fd_count(void) {
     return n;
 }
 
-#include "exec_confine.h"
-
 int main(void) {
     alarm(30);
     if (missing_openat2()) {
@@ -731,7 +735,12 @@ int main(void) {
     assert(!hirsel_core_os_run(input,0,installed));
     no_children();
     assert(!chdir(".."));
-    confined(input);
+    // The retired v4 record: first only its domain differs, then it carries limits.
+    for (unsigned i = 0; i < 2; ++i) {
+        load_binding(i ? "exec-limits.binding" : "exec-v4.binding","exec.hdata worker");
+        assert(!hirsel_core_os_run(input,0,retired));
+        no_children();
+    }
     assert(!rename("exec-helper","exec-helper.real"));
     struct { char *file, *request, *header; } forms[] = {
         {"exec-embed.binding","exec.hdata worker","embed:"},
@@ -752,5 +761,5 @@ int main(void) {
     }
     assert(!rename("exec-helper.real","exec-helper"));
     assert(n == fd_count());
-    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation, custody, confinement and embedded helpers passed");
+    puts("Exec served and helper pipes, transfer, EOF, reset, timed waits, cancellation, custody and embedded helpers passed");
 }

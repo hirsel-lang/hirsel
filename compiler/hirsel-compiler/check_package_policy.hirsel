@@ -909,14 +909,6 @@ pub type ExecProfile {
     env: List[(String, Option[String])],
     dirs: List[(String, String)],
     terminal: bool,
-    confine: Option[ExecConfine],
-}
-
-pub type ExecConfine {
-    read: List[String],
-    memory: u64,
-    cpu: u64,
-    files: u64,
 }
 
 fn exec_text(doc: source.hdata.Document, id: source.hdata.NodeId) -> Result[String, String] {
@@ -947,70 +939,6 @@ fn exec_pin(hash_text: String) -> Result[Bytes, String] {
     Ok(take pin)
 }
 
-fn confine_limit(
-    doc: source.hdata.Document,
-    id: source.hdata.NodeId,
-    name: String,
-    low: u64,
-    high: u64,
-) -> Result[u64, String] {
-    let given = cfg_get(doc, id, name) ?=> |why| ir.cat2("confine: ", why)
-    let Ok(n) = cfg_uint(doc, given, source.number.U64) else {
-        return Error("confine: \(name) must be from \(low) to \(high)")
-    }
-    if n < low || n > high {
-        return Error("confine: \(name) must be from \(low) to \(high)")
-    }
-    Ok(n)
-}
-
-fn exec_confine(
-    doc: source.hdata.Document,
-    id: source.hdata.NodeId,
-    installed: bool,
-) -> Result[ExecConfine, String] {
-    if !cfg_is(doc, id, source.hdata.CALL, "Confine") {
-        return Error("expected Confine")
-    }
-    cfg_fields(doc, id, ["read", "memory", "cpu", "files"])?
-    let paths = cfg_get(doc, id, "read") ?=> |why| ir.cat2("confine: ", why)
-    let n = source.hdata.node(doc, paths)
-    if n.kind != source.hdata.LIST {
-        return Error("confine: expected a list of read paths")
-    }
-    if n.count > 32 {
-        return Error("confine: read holds at most 32 paths")
-    }
-    let mut read: List[String] = []
-    for i in 0u32 .. n.count {
-        let path = exec_text(doc, source.hdata.child(doc, paths, i))?
-        let inner = if installed {
-            ir.dup(path)
-        } else if ir.starts_with(path, "/") {
-            ir.dup(ir.slice_text(path, 1, string.byte_len(path)))
-        } else {
-            return Error("confine: read path `\(path)` must be absolute")
-        }
-        if inner == "." || !valid_installed_dir(inner) {
-            return Error("confine: invalid read path `\(path)`")
-        }
-        if path == "/proc" || ir.starts_with(path, "/proc/") {
-            return Error("confine: read path `\(path)` is in /proc")
-        }
-        if list.contains(read, path) {
-            return Error("confine: duplicate read path `\(path)`")
-        }
-        ir.push(mut read, take path)
-    }
-    list.sort_ordered(mut read)
-    Ok(ExecConfine(
-        read: take read,
-        memory: confine_limit(doc, id, "memory", 16777216, 140737488355328)?,
-        cpu: confine_limit(doc, id, "cpu", 1, 86400)?,
-        files: confine_limit(doc, id, "files", 3, 65536)?,
-    ))
-}
-
 fn exec_profile(
     doc: source.hdata.Document,
     name: String,
@@ -1021,11 +949,7 @@ fn exec_profile(
     if !cfg_is(doc, id, source.hdata.CALL, "Profile") {
         return Error("expected Profile")
     }
-    cfg_fields(
-        doc,
-        id,
-        ["image", "argv0", "args", "env", "dirs", "installed", "terminal", "confine"],
-    )?
+    cfg_fields(doc, id, ["image", "argv0", "args", "env", "dirs", "installed", "terminal"])?
     let terminal = if let Some(v) = cfg_given(doc, id, "terminal")? {
         cfg_bool(doc, v)?
     } else {
@@ -1035,17 +959,6 @@ fn exec_profile(
         cfg_bool(doc, v)?
     } else {
         false
-    }
-    let confine = if let Some(v) = cfg_option(doc, id, "confine")? {
-        if launch {
-            return Error("LaunchExec cannot start the confined profile \(name)")
-        }
-        if terminal {
-            return Error("Exec profile \(name) sets both confine and terminal")
-        }
-        Some(exec_confine(doc, v, installed)?)
-    } else {
-        None
     }
     let image = exec_text(doc, cfg_get(doc, id, "image")?)?
     if launch {
@@ -1147,12 +1060,28 @@ fn exec_profile(
         env: take env,
         dirs: take dirs,
         terminal: terminal,
-        confine: take confine,
     ))
 }
 
+pub const CONFINE_RETIRED: String =
+    "confined Exec profiles were retired: remove `confine` and start the program through the `hirsel-confine` launcher"
+
+fn exec_policy(take data: Bytes, allowed: List[String]) -> Result[source.hdata.Document, String] {
+    let doc = policy_document(take data, "exec_v1", "Policy", [])?
+    for (_, entry) in cfg_pairs(doc, "profiles")? {
+        if !cfg_is(doc, entry, source.hdata.CALL, "Profile") {
+            continue
+        }
+        let Ok(None) = cfg_given(doc, entry, "confine") else {
+            return Error(CONFINE_RETIRED)
+        }
+    }
+    cfg_fields(doc, source.hdata.root(), allowed)?
+    Ok(take doc)
+}
+
 pub fn exec_profiles(take data: Bytes, names: String) -> Result[List[ExecProfile], String] {
-    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles", "install"])?
+    let doc = exec_policy(take data, ["profiles", "install"])?
     if cfg_option(doc, source.hdata.root(), "install")? != None {
         return Error("installed Exec policy unsupported")
     }
@@ -1160,7 +1089,7 @@ pub fn exec_profiles(take data: Bytes, names: String) -> Result[List[ExecProfile
 }
 
 pkg fn launch_profile(take data: Bytes, name: String) -> Result[List[ExecProfile], String] {
-    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles"])?
+    let doc = exec_policy(take data, ["profiles"])?
     let profiles = select_exec(doc, name, None, true)?
     if list.len(profiles) != 1 || list.len(profiles[0].dirs) != 1 {
         return Error("LaunchExec requires one profile and one cwd label")
@@ -1192,7 +1121,7 @@ pub fn run_exec_profiles(
     names: String,
     target: String,
 ) -> Result[(List[ExecProfile], Option[ExecInstall]), String] {
-    let doc = policy_document(take data, "exec_v1", "Policy", ["profiles", "install"])?
+    let doc = exec_policy(take data, ["profiles", "install"])?
     let Some(id) = cfg_option(doc, source.hdata.root(), "install")? else {
         return Ok((select_exec(doc, names, None, false)?, None))
     }
