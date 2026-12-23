@@ -22,9 +22,9 @@ STD_KIT_CORE = ('verify_hash', 'verify_field', 'verify_ecdsa', 'p256', 'p384',
                 'verify_ed', 'ed25519', 'verify_rsa', 'rsa')
 
 
-def std_kit(root):
-    """std@1 as the driver takes it: the std package in manifest order,
-    the core verifiers its bound driver checks and the std.data decoder."""
+def std_files(root):
+    """std@1 as the driver and every installed copy take it: the std package in manifest
+    order, the core verifiers its bound driver checks and the std.data decoder."""
     std = root / "core/std"
     manifest = (std / "hirsel.hdata").read_bytes()
     listed = re.search(rb"\n    sources: \[\n(.*?)\n    \],\n", manifest, re.S)
@@ -40,7 +40,11 @@ def std_kit(root):
     for line in re.findall(r"^// capture: (\S+)$", glue, re.M):
         package, _, file = line.split("/")
         files[f"data@1/{line}"] = (root / "compiler" / decoder[package] / file).read_bytes()
-    return capture(files)
+    return files
+
+
+def std_kit(root):
+    return capture(std_files(root))
 
 
 MAX_CAPTURE_BYTES = 128 << 20

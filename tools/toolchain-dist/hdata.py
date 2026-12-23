@@ -11,10 +11,11 @@ import tempfile
 from threading import Lock
 
 DIST = Path(__file__).resolve().parent
-sys.path.insert(0, str(DIST.parents[1]))
+sys.path[:0] = [str(DIST.parents[1]), str(DIST.parent / 'self-hosting')]
 from tools.lib.hdata import ROOT, host_target, package, product, read  # noqa: E402
 from tools.lib.hashutil import sha256_file  # noqa: E402
 from tools.compiler_cycle.cache import find_hirsel_seed  # noqa: E402
+from package_capture import std_files  # noqa: E402
 
 
 def compiler():
@@ -119,8 +120,7 @@ def emulator(target):
 
 
 def libraries(names):
-    return {name: [] if name == 'hdata_schemas@1' else
-            list(package(ROOT / 'core' / name.partition('@')[0], compiler())['sources']) for name in names}
+    return {name: [] if name == 'hdata_schemas@1' else list(std_files(ROOT)) for name in names}
 
 
 def inventory_inputs(product, target, files=None):
