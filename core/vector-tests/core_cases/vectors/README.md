@@ -125,6 +125,7 @@ All NIST CAVP archives are U.S. government works in the public domain.
 | `acvp/KDA-HKDF-Sp800-56Cr1/expectedResults-sha256.json` | Filtered to matching `tgId`s from upstream `expectedResults.json` (`9aaf0ba46f7a307d08075ce97a2b39598451824699155d097e7e123fdba0aad6`) | `22beca61d19e9fd3c118d448f61b1b2811aa2e03f0ba16ec3035cd08e8f48c4d` |
 | `acvp/RSA-SigVer-FIPS186-5/prompt.json` | Verbatim (`gen-val/json-files/RSA-SigVer-FIPS186-5/prompt.json`); 108 PKCS#1 v1.5 SHA2-256 cases executed (12 with `e < 2^33` + 96 with `e >= 2^33` refused) | `1b393f5d71dc0652f6c21c39c1d88b15a9917444eca76ffd8e6233c24ca744a1` |
 | `acvp/RSA-SigVer-FIPS186-5/expectedResults.json` | Verbatim | `42e0afc503304e8a7653328aa917baa77e16e89f469c79dc1ba56d58bb56f16e` |
+| `mlkem/acvp-1024.bin` | ML-KEM-1024 groups of upstream `ML-KEM-keyGen-FIPS203/internalProjection.json` (`1708c2d54d17a53577cd56694c002ef7a6687baaf05d567a077fee770a56d713`) and `ML-KEM-encapDecap-FIPS203/internalProjection.json` (`42d4cf0816c9998fd43259ffd28773944be096a94dff2140346fa3f6de75f055`), packed: 25 key generation, 25 encapsulation, 10 decapsulation, 10 private key and 10 public key checks | `b630d634d32d5485a32e90683453060cf7967013984733dc75c197fe00aabbea` |
 
 ## IETF RFC test vectors
 

@@ -14,6 +14,8 @@ shell for programs without an Exec grant.
 The [shell builder](../hirsel-native-tests/direct_build.hirsel) also names files in
 `hirsel-rt-kernel`, `hirsel-rt-reactor`, `hirsel-rt-tls` and `hirsel-rt-host-darwin`.
 They serve both runtimes, so check both after editing one.
+[mlkem1024.hirsel](platform/tls/mlkem1024.hirsel) adds the ML-KEM-1024 entry points
+to the shared ML-KEM code. The desktop companion archive exports ML-KEM-768 only.
 
 ## Unit transfer counters
 
