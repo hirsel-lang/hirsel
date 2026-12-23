@@ -212,6 +212,13 @@ catalog-run:
 	worker=$$(sha256sum "$$helpers/assembly-worker" | cut -d' ' -f1)
 	packed=$$(sha256sum "$$helpers/packed-place" | cut -d' ' -f1)
 	test ! -e objects
+	mkdir -p positional/{assets,catalog}
+	status=0
+	(cd positional && exec "$$helpers/platform_main" ctl launcher.sock 1073741824 60000 operator.sock \
+	    30000 30000 1048576 1048576 65536 1048576 1 60 60 60 60 100 1000 100 1024 65536 1 60 1073741824 60000 - 1 \
+	    1073741824 "$$compiler" "$$(id -u)" - 8388608 1024 8388608 8388608 64 64 "$$PWD" linux-x86_64 1000 4 0 dedicated) || status=$$?
+	test "$$status" = 64
+	test "$$(find positional | sort | xargs)" = "positional positional/assets positional/catalog"
 	HIRSEL_SERVING_PINS="$$pin$$compiler$$worker$$packed" "$$helpers/host-run" "$$PWD" dev-launcher "$$helpers/platform_main" "" 41784 >host.log 2>&1 &
 	parent=$$!
 	stop_test_host() {

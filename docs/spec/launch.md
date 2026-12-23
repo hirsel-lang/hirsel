@@ -1489,7 +1489,7 @@ configuration.
 
 | Form | Does |
 |---|---|
-| `hirsel dev [SERVER] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--platform-host PATH] [--driver-provider PATH] [--driver-approval DIGEST] [--json]` | Runs the loop. |
+| `hirsel dev [SERVER] [--member NAME] [--attach NAME=URL] [--disconnected] [--port PORT] [--link] [--no-reload] [--store DIR] [--fresh] [--recipe MEMBER=HASH] [--code-store DIR] [--approve-classes DIGEST] [--prepare \| --prepare-class HUB_KEY/CLASS_PARAMETER] [--settings FILE] [--set KEY=VALUE] [--driver-provider PATH] [--driver-approval DIGEST] [--json]` | Runs the loop. |
 | `hirsel dev wait [SERVER] [--json]` | Waits for the selected edit to settle. |
 | `hirsel status [SERVER] --context dev [--json]` | Reads the current session. |
 | `hirsel dev stop [SERVER]` | Stops the loop for the package. |
@@ -1911,7 +1911,7 @@ Rules:
    never resends a user call or repeats an install to resolve an uncertain outcome.
 10. **Listener.** Exactly one acceptor per phase. Dev's parent keeps the public listener open
     continuously. A Place child inherits no listener. Dev starts the platform host embedded in
-    its executable, or the one `--platform-host FILE` names, as an ingress Execution
+    its executable as an ingress Execution
     ("Ingress rights"). Once a serving child's Store is accepted, dev sends the ingress a
     duplicate of the listener with the Front end of that child's stream, under the generation
     the child was started with ("Runner startup"), and reports the child serving after
@@ -2519,8 +2519,9 @@ failed copy, seal, comparison or kernel exec policy refuses the start; there is 
 fallback. On macOS the launcher stages the image in a private temporary directory for its
 lifetime. Either way it
 starts it with working directory S and the program-visible argv
-`platform_main ctl launcher.sock N M operator.sock` followed by the resolved operator, restart and collection bounds. Direct launcher invocations can
-select an external host with `--platform-host FILE`. The host's grants are compiled into the image.
+`platform_main launcher|dev-launcher UID STATE TARGET COMPILER_SHA256 SETTINGS`, where SETTINGS holds the
+resolved host settings. An argv that matches no form the image serves exits 64 before it opens a Store
+or a socket. The host's grants are compiled into the image.
 Its `Dir` is `/proc/self/cwd/catalog` on Linux and `./catalog` on macOS. Its Net root `ctl`
 is `/proc/self/cwd` on Linux and `.` on macOS, with `UnixConnect ctl launcher.sock` and
 `UnixListen ctl operator.sock` and `UnixListen ctl fleet-link.sock`, beside Clock, Random
