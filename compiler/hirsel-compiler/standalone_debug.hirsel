@@ -987,7 +987,7 @@ fn line_step(mut out: Bytes, delta: u64, was: u64, want: u64) {
     ir.put_byte(mut out, int.truncate(step + 13))
 }
 
-fn debug_line(d: ImageDebug, text: u64, text_len: u64) -> Bytes {
+fn debug_line(d: ImageDebug, text: u64, text_len: u64, mut places: List[(u64, u64)]) -> Bytes {
     let mut out: Bytes = ir.empty_list()
     ir.put_word_le(mut out, 0u32)
     ir.put_word_le(mut out, 4u16)
@@ -1007,6 +1007,7 @@ fn debug_line(d: ImageDebug, text: u64, text_len: u64) -> Bytes {
     let header_len: u32 = int.truncate(list.len(out) - header)
     set_u32_le(mut out, header - 4, header_len)
     ir.put_bytes3(mut out, 0u8, 9, 2)
+    ir.push(mut places, (DEBUG_LINE, list.len(out)))
     ir.put_word_le(mut out, text)
     let mut pc = 0u64
     let mut file = 1u64
@@ -1100,7 +1101,13 @@ fn close_calls(mut info: Bytes, mut open: List[(u64, u64, u64)], keep: u64, pc: 
 }
 
 // One entry for each stretch of `f` inside an embedded call, nested as the calls are.
-fn put_calls(mut info: Bytes, f: DebugFunction, bodies: List[u32], text: u64) {
+fn put_calls(
+    mut info: Bytes,
+    f: DebugFunction,
+    bodies: List[u32],
+    text: u64,
+    mut places: List[(u64, u64)],
+) {
     let mut open: List[(u64, u64, u64)] = ir.empty_list()
     for r in f.rows {
         let mut chain: List[u64] = ir.empty_list()
@@ -1128,6 +1135,7 @@ fn put_calls(mut info: Bytes, f: DebugFunction, bodies: List[u32], text: u64) {
                 },
             )
             ir.put_word_le(mut info, bodies[call.body])
+            ir.push(mut places, (DEBUG_INFO, list.len(info)))
             ir.put_word_le(mut info, text + r.start)
             ir.push(mut open, (id, r.start, list.len(info)))
             ir.put_word_le(mut info, 0u32)
@@ -1141,10 +1149,20 @@ fn put_calls(mut info: Bytes, f: DebugFunction, bodies: List[u32], text: u64) {
     close_calls(mut info, mut open, 0, f.start + f.len)
 }
 
+// The places of `.debug_info` and `.debug_line` among the sections `dwarf_sections` returns.
+const DEBUG_INFO: u64 = 1
+
+const DEBUG_LINE: u64 = 2
+
 // DWARF 4 with 32-bit offsets: one compile unit over the whole text, an abstract
 // subprogram per embedded definition, then one subprogram per function holding the
-// calls embedded in it.
-fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Bytes)] {
+// calls embedded in it. `places` gets each eight-byte text address, as (section, offset).
+fn dwarf_sections(
+    d: ImageDebug,
+    text: u64,
+    text_len: u64,
+    mut places: List[(u64, u64)],
+) -> List[(String, Bytes)] {
     // 1: compile_unit with children, producer, name and comp_dir strings,
     // stmt_list, low_pc and a data8 length. 2: subprogram with a strp name,
     // low_pc, a data4 length and udata declaration file and line. Generated
@@ -1203,6 +1221,7 @@ fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Byte
     put_cstr(mut info, "Hirsel")
     put_cstr(mut info, DEBUG_COMP_DIR)
     ir.put_word_le(mut info, 0u32)
+    ir.push(mut places, (DEBUG_INFO, list.len(info)))
     ir.put_word_le(mut info, text)
     ir.put_word_le(mut info, text_len)
     let mut bodies: List[u32] = ir.empty_list()
@@ -1241,6 +1260,7 @@ fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Byte
         }
         ir.put_byte(mut info, code)
         ir.put_word_le(mut info, name)
+        ir.push(mut places, (DEBUG_INFO, list.len(info)))
         ir.put_word_le(mut info, text + f.start)
         ir.put_word_le(mut info, len)
         if f.file != 0 {
@@ -1248,7 +1268,7 @@ fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Byte
             put_uleb(mut info, f.line)
         }
         if holds {
-            put_calls(mut info, f, bodies, text)
+            put_calls(mut info, f, bodies, text, mut places)
             ir.put_byte(mut info, 0u8)
         }
     }
@@ -1257,10 +1277,27 @@ fn dwarf_sections(d: ImageDebug, text: u64, text_len: u64) -> List[(String, Byte
     [
         (".debug_abbrev", take abbrev),
         (".debug_info", take info),
-        (".debug_line", debug_line(d, text, text_len)),
+        (".debug_line", debug_line(d, text, text_len, mut places)),
         (".debug_str", take strs),
         (".debug_hirsel_source_digests", source_digests(d)),
     ]
+}
+
+// The DWARF of a Mach-O object whose code starts its text. A Mach-O section name has at most
+// 16 bytes, so a longer name is cut there.
+fn object_debug(d: ImageDebug, text_len: u64) -> archive_object.Debug {
+    let mut places: List[(u64, u64)] = ir.empty_list()
+    let mut sections: List[(String, Bytes)] = ir.empty_list()
+    for (name, data) in dwarf_sections(d, 0, text_len, mut places) {
+        let long = ir.cat2("__", string.slice(name, 1, string.byte_len(name)))
+        let end = if string.byte_len(long) > 16 {
+            16u64
+        } else {
+            string.byte_len(long)
+        }
+        ir.push(mut sections, (ir.dup(string.slice(long, 0, end)), ir.dup(data)))
+    }
+    archive_object.Debug(sections: take sections, places: take places)
 }
 
 // Name the build ID note and append the DWARF sections after the image.
@@ -1291,7 +1328,8 @@ fn append_debug(
             ),
         )
     }
-    for (name, data) in dwarf_sections(d, text, text_len) {
+    let mut places: List[(u64, u64)] = ir.empty_list()
+    for (name, data) in dwarf_sections(d, text, text_len, mut places) {
         let at = list.len(out)
         ir.put_bytes(mut out, data)
         let nm = add_string(mut shstr, name)?

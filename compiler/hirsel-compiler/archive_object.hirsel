@@ -18,6 +18,12 @@ pub type Pointer: key {
     text: bool,
     to: u64,
 }
+/// Mach-O debug sections by name, and the places in them that hold an eight-byte text offset, as
+/// (section, offset). The linker leaves the sections out of the program.
+pub type Debug {
+    sections: List[(String, Bytes)],
+    places: List[(u64, u64)],
+}
 pub type Fault: key = Target | Limit | Symbol | Relocation
 
 /// The call frame instructions of the code at `at`, after rules that put the CFA at sp.
@@ -80,7 +86,7 @@ pub fn object_darwin(
     target: String, code: Bytes, pool: Bytes, zerofill: u64,
     names: List[Name], refs: List[Fixup], text_align: u32,
 ) -> Result[Bytes, Fault] {
-    object_framed(target, code, pool, zerofill, names, refs, text_align, [], [])
+    object_framed(target, code, pool, zerofill, names, refs, text_align, [], [], Debug(sections: [], places: []))
 }
 
 // One CIE and a wide PC-relative FDE for each frame, padded to eight bytes. The PC field
@@ -108,8 +114,9 @@ fn frame_section(frames: List[Frame], mut fields: List[u32]) -> Bytes {
 pub fn object_framed(
     target: String, code: Bytes, pool: Bytes, zerofill: u64, names: List[Name],
     refs: List[Fixup], text_align: u32, frames: List[Frame], record: Bytes,
+    debug: Debug,
 ) -> Result[Bytes, Fault] {
-    object_linked(target, code, pool, zerofill, names, refs, text_align, frames, [], record)
+    object_linked(target, code, pool, zerofill, names, refs, text_align, frames, [], record, debug)
 }
 
 /// `object_framed` whose pool holds addresses. The loader writes them, so the pool is data
@@ -117,7 +124,7 @@ pub fn object_framed(
 pub fn object_linked(
     target: String, code: Bytes, pool: Bytes, zerofill: u64, names: List[Name],
     refs: List[Fixup], text_align: u32, frames: List[Frame], pointers: List[Pointer],
-    record: Bytes,
+    record: Bytes, debug: Debug,
 ) -> Result[Bytes, Fault] {
     let platform: u32 = match target {
         "aarch64-apple-darwin" => 1,
@@ -138,7 +145,8 @@ pub fn object_linked(
     for f in frames { if f.size == 0 || f.at > n || f.size > n - f.at { return Error(Limit) } }
     let recorded = !list.is_empty(record)
     if list.len(record) > 0x7fffffff { return Error(Limit) }
-    let sections = 1u32 + (if recorded { 1u32 } else { 0u32 }) + (if has_pool { 1u32 } else { 0u32 }) + (if has_bss { 1u32 } else { 0u32 })
+    let described: u32 = ir.narrow(list.len(debug.sections))
+    let sections = described + 1u32 + (if recorded { 1u32 } else { 0u32 }) + (if has_pool { 1u32 } else { 0u32 }) + (if has_bss { 1u32 } else { 0u32 })
         + (if framed { 1u32 } else { 0u32 })
     let bss_sect: u32 = if has_pool { 3u32 } else { 2u32 }
     let commands = FIXED + int.widen::[u32, u64](sections) * 80
@@ -149,7 +157,13 @@ pub fn object_linked(
     let unwind = frame_section(frames, mut fields)
     let placed = if framed { frame_at + list.len(unwind) } else { data + list.len(pool) }
     let record_at = (placed + 7) / 8 * 8
-    let size = if recorded { record_at + list.len(record) } else { placed }
+    let kept = if recorded { record_at + list.len(record) } else { placed }
+    let mut size = kept
+    for (name, body) in debug.sections {
+        if string.byte_len(name) > 16 { return Error(Symbol) }
+        size += list.len(body)
+    }
+    if size > 0xffffffff { return Error(Limit) }
     let bss_addr = if has_bss { (size + 16383) / 16384 * 16384 } else { size }
     let vmsize = if has_bss { bss_addr + zerofill } else { size }
     let rel = header + (size + 7) / 8 * 8
@@ -214,6 +228,18 @@ pub fn object_linked(
         ir.set_word_le(mut words_in_pool, p.at, if p.text { p.to } else { data + p.to })
         words(mut relocations, [ir.narrow(p.at), 0x06000000 | (if p.text { 1u32 } else { 2u32 })])
     }
+    let mut debug_relocs: List[(u64, u64)] = ir.empty_list()
+    for i in 0u64 .. list.len(debug.sections) {
+        let first = rel + list.len(relocations)
+        let mut held = 0u64
+        for (section, at) in debug.places {
+            if section != i { continue }
+            if list.len(debug.sections[i].1) < 8 || at > list.len(debug.sections[i].1) - 8 { return Error(Relocation) }
+            words(mut relocations, [ir.narrow(at), 0x06000001])
+            held += 1
+        }
+        ir.push(mut debug_relocs, (first, held))
+    }
     let sym = rel + list.len(relocations)
     let strings = sym + 16 * (count + int.widen::[u32, u64](local))
     if strings + strsize > 0xffffffff { return Error(Limit) }
@@ -241,12 +267,22 @@ pub fn object_linked(
             ir.narrow(frame_reloc), ir.narrow(2 * list.len(fields)), 0x6800000b,
         )
     }
-    // The section comes last, so the numbers of the others do not depend on it.
+    // The record and debug sections come last, so the numbers of the others do not depend on them.
     if recorded {
         apple_section(
             mut out, "__TEXT", "__hirsel_policy", record_at, list.len(record),
             ir.narrow(header + record_at), 3, 0, 0, 0x10000000,
         )
+    }
+    let mut debug_at = kept
+    for i in 0u64 .. list.len(debug.sections) {
+        let (name, body) = view debug.sections[i]
+        let (first, held) = debug_relocs[i]
+        apple_section(
+            mut out, "__DWARF", name, debug_at, list.len(body), ir.narrow(header + debug_at), 0,
+            if held == 0 { 0 } else { ir.narrow(first) }, ir.narrow(held), 0x02000000,
+        )
+        debug_at += list.len(body)
     }
     words(mut out, [50, 24, platform, 0x1a0000, 0x1a0000, 0])
     words(mut out, [2, 24, ir.narrow(sym), external, ir.narrow(strings), ir.narrow(strsize)])
@@ -263,11 +299,12 @@ pub fn object_linked(
         ir.fill(mut out, header + record_at - list.len(out), 0)
         ir.extend(mut out, record)
     }
+    for (_, body) in debug.sections { ir.extend(mut out, body) }
     ir.fill(mut out, rel - list.len(out), 0)
     ir.extend(mut out, relocations)
     let mut table = b"\x00"
     if framed {
-        let frame_sect = if recorded { sections - 1 } else { sections }
+        let frame_sect = sections - described - (if recorded { 1u32 } else { 0u32 })
         words(mut out, [1, (frame_sect << 8) | 0x0e])
         ir.put_word_le(mut out, frame_at)
         ir.extend(mut table, string.as_bytes(frame_symbol))

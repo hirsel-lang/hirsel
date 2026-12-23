@@ -1,0 +1,127 @@
+fn main_address(file: File) -> Option[u64] {
+    for s in file.symbols {
+        if s.name == b"_main" && defines(s) {
+            return Some(s.value)
+        }
+    }
+    None
+}
+
+// The address after the last segment, on a page boundary.
+fn segments_end(raw: Bytes, file: File) -> u64 {
+    let mut end = 0u64
+    for c in file.commands {
+        if c.kind == 25 {
+            let from: u64 = list.word_le(raw, c.offset + 24)
+            let size: u64 = list.word_le(raw, c.offset + 32)
+            end = order.max(end, round_up(from + size, PAGE))
+        }
+    }
+    end
+}
+
+fn put_section(mut out: Bytes, s: Section, address: u64, offset: u64) -> Result[(), String] {
+    set_name(mut out, s.name)?
+    set_name(mut out, s.segment)?
+    list.put_word_le(mut out, address)
+    list.put_word_le(mut out, s.size)
+    for n in [offset, s.align, 0u64, 0u64, s.flags, 0u64, 0u64, 0u64] {
+        ar_word(mut out, n)
+    }
+    Ok(())
+}
+
+/// The debug file of a linked program, for `NAME.dSYM/Contents/Resources/DWARF/NAME`: the
+/// `__DWARF` sections of the program's object, with its text offsets as addresses in `image`,
+/// and the `LC_UUID` of `image`. Nothing when the object has no debug sections.
+pub fn debug_file(object: Bytes, program: File, image: Bytes) -> Result[Option[Bytes], String] {
+    let mut kept: List[u64] = []
+    let mut stored = 0u64
+    for i in 0u64 .. list.len(program.sections) {
+        let s = view program.sections[i]
+        if s.segment == b"__DWARF" {
+            list.push(mut kept, i)
+            stored += s.size
+        }
+    }
+    if list.is_empty(kept) {
+        return Ok(None)
+    }
+    let linked = parse(image)?
+    let Some(placed) = main_address(linked) else {
+        return Error("the linked program has no _main")
+    }
+    let Some(offset) = main_address(program) else {
+        return Error("the program's object has no _main")
+    }
+    let mut uuid: Option[Bytes] = None
+    for c in linked.commands {
+        if c.kind == 27 && c.size == 24 {
+            uuid = Some(clone(list.slice(image, c.offset + 8, c.offset + 24)))
+        }
+    }
+    let Some(id) = uuid else {
+        return Error("the linked program has no LC_UUID")
+    }
+    let mut text: Option[Section] = None
+    for s in linked.sections {
+        if s.segment == b"__TEXT" && s.name == b"__text" {
+            text = Some(clone(s))
+        }
+    }
+    let Some(code) = text else {
+        return Error("the linked program has no __text")
+    }
+    let mut base = 0u64
+    let mut extent = 0u64
+    for c in linked.commands {
+        if c.kind == 25 && fixed(image, c.offset + 8) == b"__TEXT" {
+            base = list.word_le(image, c.offset + 24)
+            extent = list.word_le(image, c.offset + 32)
+        }
+    }
+    let commands = 24 + (72 + 80) + (72 + 80 * list.len(kept))
+    let start = 32 + commands
+    let mut out: Bytes = []
+    for n in [0xfeedfacfu64, 0x100000cu64, 0u64, 10u64, 3u64, commands, 0u64, 0u64, 27u64, 24u64] {
+        ar_word(mut out, n)
+    }
+    list.append(mut out, id)
+    // The text segment has its addresses and no bytes, as `dsymutil` leaves it.
+    put_segment(mut out, b"__TEXT", base, extent, 0, 0, 5, 1, 0)?
+    put_section(mut out, code, code.addr, 0)?
+    let first = segments_end(image, linked)
+    put_segment(
+        mut out,
+        b"__DWARF",
+        first,
+        round_up(stored, PAGE),
+        start,
+        stored,
+        3,
+        list.len(kept),
+        0,
+    )?
+    let mut at = 0u64
+    for i in kept {
+        let s = view program.sections[i]
+        put_section(mut out, s, first + at, start + at)?
+        at += s.size
+    }
+    for i in kept {
+        let s = view program.sections[i]
+        let from = list.len(out)
+        list.append(mut out, list.slice(object, s.offset, s.offset + s.size))
+        for j in 0u64 .. s.count {
+            let row = s.relocations + 8 * j
+            // An eight-byte address in the first section, which is the program's text.
+            if read32(object, row + 4) != 0x6000001 {
+                return Error("unsupported relocation in \(string.lossy_utf8(s.name))")
+            }
+            let field = from + read32(object, row)
+            let value: u64 = list.word_le(out, field)
+            list.set_word_le(mut out, field, placed - offset + value)
+        }
+    }
+    Ok(Some(take out))
+}
