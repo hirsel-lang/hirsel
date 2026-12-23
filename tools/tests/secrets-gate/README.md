@@ -63,7 +63,7 @@ Nightly runs these:
 | `digest`, `base64`, `argon2id` | A digest, Base64 text or stretched key derived from a secret stays sealed and has the known value. A secret for another use, or a use the derivation cannot give, is refused. |
 | `agreement` | One agreement key serves two exchanges, and both sides derive the same key each time. An unsupported use and an all-zero peer key are refused. |
 | `protocols` | Signing, wrapping, TLS server and ticket keys each refuse the other uses. A changed wrapped key does not open. |
-| `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. A dependency that derives a secret is refused unless its row allows `Secret`. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
+| `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. The library also covers a password in text it relays: a secret without `redact` gets `Denied`, adds no output and leaves nothing charged. A dependency that derives a secret is refused unless its row allows `Secret`. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
 | `render` | `secret.render` answers `[secret]` in a program that seals nothing for TLS. |
 | `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
 | `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
