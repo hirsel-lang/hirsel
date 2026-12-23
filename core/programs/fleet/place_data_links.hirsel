@@ -192,6 +192,12 @@ type PlaceDataTarget {
     authorized: Map[(u64, u64), PlaceDataGrant],
 }
 
+/// Session messages this host owes the peer and QUIC had no room for yet.
+type PlaceDataOwed {
+    message: Bytes,
+    fin: bool,
+}
+
 type PlaceDataLink {
     generation: u64,
     handle: quic.ConnectionHandle,
@@ -207,6 +213,7 @@ type PlaceDataLink {
     /// Session streams on which this host has sent its last message. What the peer still
     /// sends is read and dropped until it ends its half.
     ended: std.set.Set[quic.StreamId],
+    owed: Map[quic.StreamId, PlaceDataOwed],
     pending: bool,
     control_pending: bool,
 }
@@ -298,6 +305,27 @@ fn place_data_has_room(
         kept += int.widen(policy.frame_bytes)
     }
     quic.send_room(h.ep, link.handle) >= frame_len + kept
+}
+
+/// Queues a session message that must not be lost. What QUIC refuses goes out on Writable.
+fn place_data_send_owed(
+    mut h: HostLinks,
+    mut link: PlaceDataLink,
+    s: quic.StreamId,
+    take message: Bytes,
+    fin: bool,
+) {
+    link.pending = true
+    let mut owed = match map.remove(mut link.owed, s) {
+        Some(take earlier) => take earlier,
+        None => PlaceDataOwed(message: list.new(), fin: false),
+    }
+    list.append(mut owed.message, message)
+    owed.fin = owed.fin || fin
+    let data = quic.payload_whole(shared.new(clone(owed.message)))
+    if let Ok(false) = quic.write_shared(mut h.ep, link.handle, s, take data, owed.fin) {
+        map.insert(mut link.owed, s, take owed)
+    }
 }
 
 pub fn place_data_events(mut h: HostLinks, mut out: List[PlaceDataEvent]) {
@@ -832,7 +860,8 @@ pub fn place_data_send_frame(
         return Error(PlaceData(PlaceDataFrameLimit))
     }
     let frame_len = list.len(encoded)
-    if !place_data_has_room(h, link, place_key, frame_len) {
+    // A frame may not overtake the answer that admitted its session.
+    if map.contains(link.owed, s) || !place_data_has_room(h, link, place_key, frame_len) {
         map.insert(mut h.place_data.links, node, take link)
         return Error(Transport(Limit))
     }
@@ -880,9 +909,7 @@ pub fn place_data_close_session(
     if let Ok(
         take encoded,
     ) = encode_place_data_frame(codec, SessionClose(code), h.place_data.policy.frame_bytes, None) {
-        let data = quic.payload_whole(shared.new(take encoded))
-        let _ = quic.write_shared(mut h.ep, link.handle, s, take data, true)
-        link.pending = true
+        place_data_send_owed(mut h, mut link, s, take encoded, true)
     }
     map.insert(mut h.place_data.links, node, take link)
     Ok(())
@@ -907,6 +934,7 @@ pub fn place_data_reset_session(
     }
     let _ = map.remove(mut link.rx_buffers, s)
     let _ = map.remove(mut link.stream_kinds, s)
+    let _ = map.remove(mut link.owed, s)
     let r1 = quic.reset(mut h.ep, link.handle, s, code, 0)
     let r2 = quic.stop(mut h.ep, link.handle, s, code)
     map.insert(mut h.place_data.links, node, take link)
@@ -975,6 +1003,7 @@ fn place_data_maintain(mut h: HostLinks, now: u64) {
                     rx_buffers: map.new(),
                     pending_reads: map.new(),
                     ended: std.set.new(),
+                    owed: map.new(),
                     pending: false,
                     control_pending: false,
                 ),
@@ -1056,6 +1085,7 @@ fn accept_place_data(mut h: HostLinks, c: quic.ConnectionHandle) -> bool {
             rx_buffers: map.new(),
             pending_reads: map.new(),
             ended: std.set.new(),
+            owed: map.new(),
             pending: control_pending,
             control_pending,
         ),
@@ -1223,6 +1253,9 @@ fn place_data_event(mut h: HostLinks, event: quic.Event, at: u64) {
                     let is_ready = live.ready
                     if is_ready {
                         live.pending = true
+                        if map.contains(live.owed, s) {
+                            place_data_send_owed(mut h, mut live, s, list.new(), false)
+                        }
                     }
                     map.insert(mut h.place_data.links, node, take live)
                     if is_ready {
@@ -1284,6 +1317,7 @@ fn forget_session(mut h: HostLinks, mut link: PlaceDataLink, s: quic.StreamId, c
     let _ = map.remove(mut link.rx_buffers, s)
     let _ = map.remove(mut link.stream_kinds, s)
     let _ = std.set.remove(mut link.ended, s)
+    let _ = map.remove(mut link.owed, s)
 }
 
 /// Ends both halves. A stream counts against the opener's limit until each half has ended.
@@ -1524,15 +1558,13 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                             max_frame,
                                             None,
                                         ) {
-                                            let data = quic.payload_whole(shared.new(take ack))
-                                            let _ = quic.write_shared(
-                                                mut h.ep,
-                                                link.handle,
+                                            place_data_send_owed(
+                                                mut h,
+                                                mut link,
                                                 s,
-                                                take data,
+                                                take ack,
                                                 false,
                                             )
-                                            link.pending = true
                                         }
                                         list.push(
                                             mut h.place_data.events,
@@ -1555,15 +1587,7 @@ fn place_data_on_readable(mut h: HostLinks, c: quic.ConnectionHandle, s: quic.St
                                             max_frame,
                                             None,
                                         ) {
-                                            let data = quic.payload_whole(shared.new(take rej))
-                                            let _ = quic.write_shared(
-                                                mut h.ep,
-                                                link.handle,
-                                                s,
-                                                take data,
-                                                true,
-                                            )
-                                            link.pending = true
+                                            place_data_send_owed(mut h, mut link, s, take rej, true)
                                         }
                                         let _ = map.remove(mut link.stream_kinds, s)
                                         if !got_fin {
