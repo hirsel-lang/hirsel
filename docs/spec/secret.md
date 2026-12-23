@@ -170,6 +170,8 @@ gives the reason.
 - `every holder` names the operations that take a value of any type, or a designation of any
   payload. They may use only the routines of the `every receiver` and `every mover` lines, and
   they may take only handles.
+  Comparing two keys of a map does not count as using a routine, unless the key's type holds a
+  protected value.
 
 A protected value is a handle to a block of its own, so storage that grows moves the handle
 and never the bytes. The exception is a type that holds its protected bits in place, such as
