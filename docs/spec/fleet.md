@@ -2175,7 +2175,7 @@ before any offer, so no fork link exists under tape. A worker that receives
 
 A journal per child would lose cross-Place batching. Putting it under the Place prefix
 also violates Store's disjoint-root rule. A bucket claim fences a head write but
-cannot attest that a shared batch is safe to retire. Placing the service in the Rust
+cannot attest that a shared batch is safe to retire. Placing the service in the
 launcher would give the launcher Store's batching, recovery and collection duties.
 
 **Fleet law.** With room for one ordinary pin and the reserved janitor pin, start a
