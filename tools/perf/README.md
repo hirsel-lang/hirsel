@@ -114,11 +114,12 @@ commit names.
 On its own the command measures what needs no quiet host: the compiler's own work counts,
 instructions, program sizes and memory, for a cold build, a build after one edit and a run of the
 program. `hirsel-perf change PARENT CHANGE --host HOST --timed` instead holds the box lease and
-measures times, eight rounds for each program. With no host named, either form reads the windows
-that have already run again.
+measures times, eight rounds for each program. `--window WINDOW` runs one window alone, by the name
+the report gives it. With no host named, each form reads the windows that have already run again.
 
 Both compilers build the same sources with the same arguments on the same host: the parent's own
-tree, and the Git client as it stood when the parent landed. Every window is a comparison as
+tree, and the Git client as it stood when the parent landed. Each side starts from its own new, empty
+cache, and an edit goes on from the finished build of the same side. Every window is a comparison as
 described below and keeps its own directory, `changes/PARENT-CHANGE/WINDOW-TIME`. `report.txt`
 beside them joins the newest window of each kind.
 
@@ -130,9 +131,18 @@ Each row has one verdict:
 | noisy | the change lies within what the parent does by itself; run the window again |
 | no verdict | a value is missing or refused, and the row says why |
 
-The report opens with `CLEAN` only when every row is better or same. A compile that takes
-more time or instructions names the phase that slowed most, a worse size the packages that grew most, and
-memory that rose the interval and the cache that hold more.
+The report opens with `CLEAN` only when every row is better or same. It then ranks what changed by the
+least each figure can have moved, less all that a second copy of the parent moved. Time, memory and
+size come before instructions and work counts, which only stand in for time. Noisy, refused,
+incomparable and missing figures follow in lists of their own, each with its reason, and are never
+ranked. A compile that takes more time or instructions names the phase that slowed most, a worse
+size the packages that grew most, and memory that rose the interval and the cache that hold more.
+The rest of the page shows where the change's compiler spends its time, which programs answer for
+which use and what none of them covers, the commands that take the figures again, and each case with
+its arguments, runs, stages and the functions that grew or shrank.
+
+When the change refuses a program of its parent's, the window `own-PROGRAM` has it build and run that
+program as its own commit has it. That tells a language that moved from a compiler that broke.
 
 Every run of the command first runs its controls, five builds of one small program by the parent's
 compiler. An identical one must come out as the same, and a slower, a larger and a hungrier one
@@ -147,7 +157,7 @@ The controller's tick runs these comparisons by itself, a step at a time, from i
 ```text
 # COMMIT timed, or COMMIT counted WHY
 3feb8927775e202f71705945c2caf29f9d77a858 timed
-4ff7624ddba2752a93030695fd4d831fa29a6a17 counted its first build after an edit can fail
+4ff7624ddba2752a93030695fd4d831fa29a6a17 counted its times do not compare with later ones
 ```
 
 Whoever clears a revision's kit adds its line. One that is `counted` gives work counts, instructions,
