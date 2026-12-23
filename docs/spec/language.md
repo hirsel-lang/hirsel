@@ -236,6 +236,7 @@ at the operation:
   owned `Bytes` included (a `String` or `FrozenBytes` literal, and a read of a static
   computed constant, charges nothing and is allowed);
 - `clone` of a value that is not `plain`;
+- a `?` or `?=>` that copies what its operand keeps ([LANG-18](#lang-18-errors));
 - the drop of a value whose type is not `noalloc_drop`
   ([OWN-4](ownership.md#own-4-bounds)).
 
@@ -938,18 +939,41 @@ fn unpack(take o: Option[String]) { let Some(mut s) = o else { return } }  // re
 
 ### LANG-18: Errors
 
-Expected failures are `Result[T, E]` values. `e?` on `Result[T, E]` consumes `e` and
-evaluates to the `Ok` payload, or exits the function with `Error` of the same payload; the
+Expected failures are `Result[T, E]` values. `e?` on `Result[T, E]` evaluates to the `Ok`
+payload, or exits the function with `Error` of the same payload; the
 function's error type must be exactly `E`. `e?` on `Option[T]` in a function returning
 `Option` exits with `None`. `?` always exits the innermost enclosing function or closure
 body; no bound or region scope stops it.
 
+What `e?` does to its operand follows from where the operand lies:
+
+- A fresh value, or a whole slot that the function owns, whose type moves
+  ([OWN-3](ownership.md#own-3-kinds)) is consumed. Its payload moves out.
+- An operand of a copyable type is copied, and its place stays live.
+- A borrowed place of a type that moves keeps its value. A view parameter, a field, an
+  element and a name that a pattern binds by view are such places.
+- A call that returns a view, and an option of a view, lend their payload. It stays with the
+  owner it was lent from.
+
+Reading the payload of a borrowed place reads it where it lies while nothing can write or
+move that place. Keeping the payload, changing it, or reading it after its place may have
+changed takes a copy, and so does exiting with an error that owns storage. Such a copy can
+allocate, as `clone` does. `e?` never copies a lent payload: keeping it is refused
+([OWN-8](ownership.md#own-8-views)). A resource has no copy, so `e?` is refused where it
+would need one at any depth of the payload or the error. A `noalloc` body is refused any of
+these copies ([LANG-8](#lang-8-signatures)).
+
 A different error type is converted at the exit with a **mapping propagate**, `e ?=> m`,
-or with `match`. The enclosing function returns `Result[_, F]`. For a `Result[T, E]`
-operand, `e ?=> m` consumes `e` and transfers the `Ok` payload. For an `Option[T]`
-operand it consumes `e` and transfers the `Some` payload. Only on `Error(x)` or
-`None` does it evaluate the mapper and exit with `Error` of the mapped value. The
-input to the mapper is the error payload `x: E` or `(): ()`, respectively.
+or with `match`. The enclosing function returns `Result[_, F]`. `e ?=> m` evaluates to the
+`Ok` payload of a `Result[T, E]` operand and to the `Some` payload of an `Option[T]`
+operand. It treats a fresh value, an owned slot and a copyable operand as `e?` does, and is
+stricter for a borrowed place: one whose type moves is refused, even where `e?` would read
+it. A lent payload stays lent through a chain such as `(e ?=> m) ?=> n`. Keeping it is
+refused when a call lent it. When a name for an option of a view lent it, keeping or changing
+it takes a copy. An error that lies in a lent payload is copied for the mapper, unless the
+mapper discards it.
+Only on `Error(x)` or `None` does it evaluate the mapper and exit with `Error` of the mapped
+value. The input to the mapper is the error payload `x: E` or `(): ()`, respectively.
 The **mapper** `m` is one of:
 
 - a path naming a variant of `F` whose one payload has type `E`, as `?=> Io`;
@@ -983,6 +1007,18 @@ fn quarter(n: u64) -> Result[u64, ParseError] { let h = half(n)?; half(h) }
 ```hirsel
 fn half(n: u64) -> Result[u64, ParseError] { Ok(n / 2) }
 fn quarter(n: u64) -> Result[u64, ParseError] { half(n); Ok(0) }   // refused: LANG-18, unused Result
+```
+```hirsel
+type Row { cells: Option[List[u64]] }
+fn first(r: Row) -> Option[u64] noalloc { let cells = r.cells?; Some(cells[0]) }   // reads r.cells in place
+fn keep(r: Row) -> Option[List[u64]] { let cells = r.cells?; Some(cells) }         // copies the list
+```
+```hirsel
+type Row { cells: Option[List[u64]] }
+fn keep(r: Row) -> Option[List[u64]] noalloc { let cells = r.cells?; Some(cells) }   // refused: LANG-8, this copies the list
+```
+```hirsel
+fn size(w: Option[String]) -> Result[u64, u64] { let s = w ?=> 0; Ok(string.byte_len(s)) }   // refused: OWN-8, w is borrowed
 ```
 ```hirsel
 fn receipt[E]() -> Result[u64, E] { loop {} }

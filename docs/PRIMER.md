@@ -208,7 +208,8 @@ per line. Use the protocol's writer to escape JSON, HTML, or URL components.
 ## 6. Errors and failures
 
 Expected failures are `Result` values. `e?` returns the `Error` unchanged, so error types
-must match exactly. `e ?=> m` converts the error on the way out:
+must match exactly. On a field or a view parameter, `e?` reads the payload in place;
+keeping or changing the payload copies it. `e ?=> m` converts the error on the way out:
 
 ```hirsel
 type ReadError = Parse(ParseError) | Short(u64)

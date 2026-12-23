@@ -302,6 +302,8 @@ the place `p`, which must be a whole slot, at an argument, field or `replace` po
 `take` is written exactly where a place of a moving type is moved, and a fresh value (a
 call, a construction, a literal) is passed bare. `take` of an expression that is not a
 place is refused. `copy x` copies a value whose type is plain or has the `plain` bound.
+Whether `e?` consumes `e`, reads it in place or copies its payload is
+[LANG-18](language.md#lang-18-errors).
 Moving a place that is not a whole slot is [OWN-14](#own-14-no-partial-moves).
 
 ```hirsel
