@@ -2105,7 +2105,8 @@ object of the same form for the kinds that export reaches.
 dependencies, with themselves at the Git revision REV. It resolves and checks the working tree,
 extracts REV's tree to a temporary directory without touching the checkout, resolves and checks
 the same package directory there with the same package store and input mode. If the library
-root is in the repository, the comparison uses its copy at REV. The audit prints the
+root is in the repository, the comparison uses its copy at REV, and is refused when the workspace
+binds a toolchain package that copy holds. The audit prints the
 per-export diff (section 11) of every member package whose card differs: the kinds each export
 newly reaches, each with its witness path, the kinds it no longer reaches, the changes in
 carried authority, changes to public `noalloc` promises, and a changed verdict.
