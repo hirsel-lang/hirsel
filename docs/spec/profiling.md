@@ -250,6 +250,8 @@ value applies only to the interrupted frame.
 `stack_root` is `fiber`, `host`, `truncated`, `failed`, `kernel`,
 `contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
+A task's own stack ends at the runtime routine that entered the task, with
+the root `fiber` and the status `fiber_root`.
 `unwind_status` is `ok`, `fiber_root`, `truncated_stack`, `missing_cfi`,
 `unknown_mapping`, `eval_error` or `not_attempted`. An undefined return address ends the
 walk. On Mach-O, a step out of the main image's `LC_MAIN` entry function to

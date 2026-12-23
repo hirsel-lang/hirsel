@@ -1,5 +1,6 @@
-// The call frame programs of AArch64 code, from one walk over its branches that follows sp, the
-// frame pointer and the frame words holding the caller's registers.
+// The call frame programs of AArch64 code, and of x86-64 code without the standard frame, from
+// one walk over its branches that follows sp, the frame pointer and the frame words holding the
+// caller's registers.
 
 const ARM_LOST: u64 = 0xFFFFFFFF
 
@@ -387,6 +388,403 @@ fn arm_frame_program(code: Bytes, e: member.Exec) -> Option[Bytes] {
                 put_uleb(mut prog, w.words[r] / 8)
             } else if gone >> r & 1 != 0 {
                 ir.put_byte(mut prog, int.truncate(0xC0 | r))
+            }
+        }
+        now = s
+    }
+    Some(take prog)
+}
+
+const X86_RSP: u64 = 4
+
+const X86_RBP: u64 = 5
+
+const X86_LOST: u64 = 0xFFFFFFFF
+
+// The DWARF number of an x86-64 register.
+fn x86_dwarf(r: u64) -> u8 {
+    match r {
+        1 => 2,
+        2 => 1,
+        4 => 7,
+        5 => 6,
+        6 => 4,
+        7 => 5,
+        _ => int.truncate(r),
+    }
+}
+
+// Where an instruction finds the caller's frame. Distances are in bytes below the CFA, which
+// is rsp before the call that entered the routine.
+type X86Frame: key {
+    // Of rsp, or `X86_LOST` where the ways here disagree and rbp finds the frame.
+    sp: u64,
+    // Of rbp, or 0 while it is not the frame pointer.
+    fp: u64,
+    // The bit of each register whose caller's word is in the frame.
+    kept: u64,
+    // The bit of each register an instruction has named, which may no longer hold the caller's word.
+    named: u64
+}
+
+fn x86_is_kept(s: X86Frame, r: u64) -> bool {
+    s.kept >> r & 1 != 0
+}
+
+// The bytes `rsp` moves down by, or `None` for a move no fixed distance describes.
+fn x86_moved(s: X86Frame, down: bool, by: u64) -> Option[u64] {
+    if s.sp == X86_LOST {
+        return Some(X86_LOST)
+    }
+    if down {
+        return if by < 0x7FFFFFFF - s.sp {
+            Some(s.sp + by)
+        } else {
+            None
+        }
+    }
+    if by + 8 > s.sp {
+        None
+    } else {
+        Some(s.sp - by)
+    }
+}
+
+// The general registers an instruction at `pc`, past its prefixes, may write. A register it only
+// reads counts too.
+fn x86_names(code: Bytes, i: direct_check.Insn, pc: u64, rex: u8) -> u64 {
+    let op = code[pc]
+    // A called routine preserves only rbp and rsp.
+    if op == 0xE8 || op == 0xFF {
+        return 0xFFCF
+    }
+    let low = int.widen::[u8, u64](op & 7)
+        + if rex & 1 != 0 {
+            8
+        } else {
+            0
+        }
+    // `cpuid` writes rbx.
+    let mut bits = 1 << low
+        | if op == 0x0F && code[pc + 1] == 0xA2 {
+            8
+        } else {
+            0
+        }
+    let at = if op == 0x0F {
+        pc + 2
+    } else {
+        pc + 1
+    }
+    if at < i.at + i.len {
+        let m = code[at]
+        let reg = int.widen::[u8, u64](m >> 3 & 7)
+            + if rex & 4 != 0 {
+                8
+            } else {
+                0
+            }
+        let rm = int.widen::[u8, u64](m & 7)
+            + if rex & 1 != 0 {
+                8
+            } else {
+                0
+            }
+        bits = bits | 1 << reg | 1 << rm
+    }
+    bits
+}
+
+// Follow one instruction. `None` where it puts the caller's frame out of reach.
+fn x86_step(
+    code: Bytes,
+    i: direct_check.Insn,
+    mut s: X86Frame,
+    mut words: List[u64],
+) -> Option[()] {
+    let mut pc = i.at
+    let first = code[pc]
+    if first == 0x66 || first == 0xF2 || first == 0xF3 || first == 0x64 {
+        pc += 1
+    }
+    let mut rex = 0u8
+    if code[pc] & 0xF0 == 0x40 {
+        rex = code[pc]
+        pc += 1
+    }
+    let op = code[pc]
+    if op & 0xF0 == 0x50 {
+        let r = int.widen::[u8, u64](op & 7)
+            + if rex & 1 != 0 {
+                8
+            } else {
+                0
+            }
+        if op < 0x58 {
+            s.sp = x86_moved(s, true, 8)?
+            let saved = (r == 3 || r == X86_RBP || r >= 12) && s.named >> r & 1 == 0
+            if saved && s.sp != X86_LOST && !x86_is_kept(s, r) {
+                if words[r] != 0 && words[r] != s.sp {
+                    return None
+                }
+                s.kept = s.kept | 1 << r
+                words[r] = s.sp
+            }
+        } else {
+            if x86_is_kept(s, r) && s.sp == words[r] {
+                s.kept = s.kept ^ (1 << r)
+                s.named = s.named & ~(1 << r)
+                if r == X86_RBP {
+                    s.fp = 0
+                }
+            } else {
+                // A word pushed later brings back the routine's own value. The caller's stays put.
+                if x86_is_kept(s, r) && (r == X86_RBP || s.sp == X86_LOST || s.sp < words[r]) {
+                    return None
+                }
+                s.named = s.named | 1 << r
+            }
+            s.sp = x86_moved(s, false, 8)?
+        }
+        return Some(())
+    }
+    let before = s.named
+    s.named = before | x86_names(code, i, pc, rex)
+    if op == 0xC9 {
+        if s.fp == 0 || !x86_is_kept(s, X86_RBP) || words[X86_RBP] != s.fp {
+            return None
+        }
+        s.sp = s.fp - 8
+        s.fp = 0
+        s.kept = s.kept ^ (1 << X86_RBP)
+        s.named = s.named & ~(1 << X86_RBP)
+        return Some(())
+    }
+    let immediate = op == 0x81 || op == 0x83
+    let store = op == 0x89 || op < 0x40 && op & 7 < 2
+    let load = op == 0x8B || op == 0x8D || op == 0x63 || op < 0x40 && op & 6 == 2
+    if !immediate && !store && !load {
+        return Some(())
+    }
+    let m = code[pc + 1]
+    let reg = int.widen::[u8, u64](m >> 3 & 7)
+        + if rex & 4 != 0 {
+            8
+        } else {
+            0
+        }
+    let rm = int.widen::[u8, u64](m & 7)
+        + if rex & 1 != 0 {
+            8
+        } else {
+            0
+        }
+    let direct = m >> 6 == 3
+    if immediate && direct && rm == X86_RSP && (m >> 3 & 7 == 5 || m >> 3 & 7 == 0) {
+        let by = if op == 0x83 {
+            int.widen::[u8, u64](code[pc + 2])
+        } else {
+            int.widen::[u32, u64](u32_le(code, pc + 2))
+        }
+        if rex & 8 == 0 || by >= 0x80 && op == 0x83 || by >= 0x7FFFFFFF {
+            return None
+        }
+        s.sp = x86_moved(s, m >> 3 & 7 == 5, by)?
+        return Some(())
+    }
+    if op == 0x89
+        && direct
+        && rm == X86_RBP
+        && reg == X86_RSP
+        && s.sp != X86_LOST
+        && x86_is_kept(s, X86_RBP) {
+        s.fp = s.sp
+        return Some(())
+    }
+    // A task callback keeps r12 and r13 in words it has made room for, after the three it pushes.
+    if (op == 0x89 || op == 0x8B)
+        && !direct
+        && (reg == 12 || reg == 13)
+        && m & 7 == 4
+        && code[pc + 2] == 0x24
+        && m >> 6 < 2
+        && s.sp != X86_LOST
+        && s.kept & 0xC008 == 0xC008 {
+        let up = if m >> 6 == 0 {
+            0u64
+        } else {
+            int.widen::[u8, u64](code[pc + 3])
+        }
+        if up >= 0x80 || up + 8 > s.sp {
+            return Some(())
+        }
+        let at = s.sp - up
+        if op == 0x89 && !x86_is_kept(s, reg) && before >> reg & 1 == 0 {
+            if words[reg] != 0 && words[reg] != at {
+                return None
+            }
+            s.kept = s.kept | 1 << reg
+            words[reg] = at
+        } else if op == 0x8B && x86_is_kept(s, reg) && words[reg] == at {
+            s.kept = s.kept ^ (1 << reg)
+            s.named = s.named & ~(1 << reg)
+        }
+        return Some(())
+    }
+    let into = if load {
+        reg
+    } else if direct {
+        rm
+    } else {
+        0u64
+    }
+    if into == X86_RBP || into == X86_RSP && s.fp == 0 {
+        return None
+    }
+    if into == X86_RSP {
+        s.sp = X86_LOST
+    }
+    Some(())
+}
+
+// Where an instruction goes besides the next one, and whether it goes to the next one.
+fn x86_next(i: direct_check.Insn) -> (Option[i64], bool) {
+    let op = i.opcode
+    if op == 0xC3 || op == 0x0F0B {
+        return (None, false)
+    }
+    let always = op == 0xE9 || op == 0xEB
+    let maybe = op >= 0x70 && op <= 0x7F || op == 0xE3 || op >= 0x0F80 && op <= 0x0F8F
+    if !always && !maybe {
+        return (None, true)
+    }
+    let Some(rel) = i.rel else {
+        return (None, !always)
+    }
+    (Some(int.narrow::[u64, i64](i.at + i.len) + rel), !always)
+}
+
+fn x86_cfa(s: X86Frame) -> (u64, u64) {
+    if s.fp != 0 {
+        (X86_RBP, s.fp)
+    } else {
+        (X86_RSP, s.sp)
+    }
+}
+
+// The call frame program of a routine without the standard frame. A task's callback stands
+// inside the code that starts the task, entered only by the runtime. `root` marks the process
+// entry, which has no caller, so only the callbacks inside it are followed.
+pkg fn x86_walked_program(code: Bytes, e: member.Exec, root: bool) -> Option[Bytes] {
+    if e.entry != 0 || list.is_empty(e.returns) {
+        return None
+    }
+    let Ok(insns) = direct_check.decode(code) else {
+        return None
+    }
+    let n = list.len(insns)
+    // The register saves. The moves after them can be folded away.
+    let prologue = native.task_prologue()
+    let opening = ir.slice_list(prologue, 0, 18)
+    let enter = X86Frame(sp: 8, fp: 0, kept: 0, named: 0)
+    let mut frames: List[Option[X86Frame]] = ir.empty_list()
+    list.fill(mut frames, n, None)
+    let mut words: List[u64] = ir.empty_list()
+    list.fill(mut words, 16, 0)
+    let mut index: List[u64] = ir.empty_list()
+    list.fill(mut index, list.len(code), n)
+    let mut work: List[u64] = ir.empty_list()
+    for k in 0u64 .. n {
+        let at = insns[k].at
+        index[at] = k
+        if k == 0 && !root
+            || code[at] == opening[0] && bytes_eq_at(code, at, opening, 0, list.len(opening)) {
+            frames[k] = Some(enter)
+            ir.push(mut work, k)
+        }
+    }
+    if list.is_empty(work) {
+        return None
+    }
+    while let Some(k) = list.pop(mut work) {
+        let Some(from) = frames[k] else {
+            return None
+        }
+        let mut s = from
+        x86_step(code, insns[k], mut s, mut words)?
+        let (to, falls) = x86_next(insns[k])
+        let jump = match to {
+            Some(at) => if at >= 0 && int.narrow::[i64, u64](at) < list.len(code) {
+                index[int.narrow::[i64, u64](at)]
+            } else {
+                n
+            },
+            None => n,
+        }
+        let after = if falls {
+            k + 1
+        } else {
+            n
+        }
+        for next in [jump, after] {
+            if next >= n {
+                continue
+            }
+            let mut merged = s
+            if let Some(old) = frames[next] {
+                merged.named = s.named | old.named
+                if old.sp != s.sp {
+                    merged.sp = X86_LOST
+                }
+                if old == merged {
+                    continue
+                }
+                if old.fp != s.fp || old.kept != s.kept || merged.sp == X86_LOST && s.fp == 0 {
+                    return None
+                }
+            }
+            frames[next] = Some(merged)
+            ir.push(mut work, next)
+        }
+    }
+    let mut prog: Bytes = ir.empty_list()
+    if root {
+        ir.put_bytes(mut prog, b"\x07\x10")
+    }
+    let mut caller = !root
+    let mut now = enter
+    let mut loc = 0u64
+    for k in 0u64 .. n {
+        let Some(s) = frames[k] else {
+            continue
+        }
+        if caller && s.kept == now.kept && x86_cfa(s) == x86_cfa(now) {
+            continue
+        }
+        if insns[k].at != loc {
+            advance_loc(mut prog, insns[k].at - loc)
+            loc = insns[k].at
+        }
+        if !caller {
+            ir.put_bytes(mut prog, b"\x90\x01")
+            caller = true
+        }
+        if x86_cfa(s) != x86_cfa(now) {
+            let (reg, off) = x86_cfa(s)
+            if reg == x86_cfa(now).0 {
+                ir.put_byte(mut prog, 0x0Eu8)
+            } else {
+                ir.put_byte(mut prog, 0x0Cu8)
+                ir.put_byte(mut prog, x86_dwarf(reg))
+            }
+            put_uleb(mut prog, off)
+        }
+        for r in 0u64 .. 16 {
+            if x86_is_kept(s, r) && !x86_is_kept(now, r) {
+                ir.put_byte(mut prog, 0x80 | x86_dwarf(r))
+                put_uleb(mut prog, words[r] / 8)
+            } else if x86_is_kept(now, r) && !x86_is_kept(s, r) {
+                ir.put_byte(mut prog, 0xC0 | x86_dwarf(r))
             }
         }
         now = s

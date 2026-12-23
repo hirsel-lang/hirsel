@@ -503,6 +503,10 @@ fn sd_cfa_run(
             let (off, a) = sd_uleb(b, at)
             r.off = int.narrow(off)
             at = a
+        } else if op == 0x07 {
+            let (reg, a) = sd_uleb(b, at)
+            r.words[reg] = 0
+            at = a
         } else if op == 0x0A {
             list.push(mut saved, clone(r))
         } else if op == 0x0B {
@@ -646,6 +650,154 @@ fn sd_rules(
     for (pc, rule) in expect {
         assert(sd_cfa_run(image, fi, fe, unit, data_align, initial, pc) == rule)
     }
+}
+
+// A spawned task's callback stands inside the function that spawns it, and the first task's inside
+// the process entry. The runtime calls each on another stack, so its frame is its own: three
+// pushed registers and sixteen bytes for two more, found from rsp.
+@test
+fn task_callbacks_have_their_own_frames() -> Result[(), ()] {
+    let src =
+        #|fn work(n: u64) -> u64 waits { n + 1 }
+        #|pub fn main(t: Tasks) -> Result[(), Exit] waits {
+        #|    let h = task.spawn(t, bytes 65536, 41u64, work)
+        #|    assert(result.unwrap(task.join(take h)) == 42)
+        #|    Ok(())
+        #|}
+        #|
+    let (m, c) = st_check_source(src)?
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Tasks"))]
+    let mut s = native.session()
+    let _ = native.standalone_target(mut s, m, c, grants, member.X86_64Linux) ?=> |_| ()
+    let Some(link) = native.checked_link(s) else {
+        return Error(())
+    }
+    let mut entry = clone(sd_no_rule().words)
+    entry[16] = -8
+    let called = SdRule(reg: 7, off: 8, words: clone(entry))
+    let opening = b"\x53\x41\x56\x41\x57\x48\x83\xec\x10\x4c\x89\x24\x24\x4c\x89\x6c\x24\x08"
+    let closing = b"\x4c\x8b\x24\x24\x4c\x8b\x6c\x24\x08\x48\x83\xc4\x10\x41\x5f\x41\x5e\x5b\xc3"
+    let mut inside = clone(entry)
+    for (
+        r,
+        word,
+    ) in [(3u64, -16i64), (14u64, -24i64), (15u64, -32i64), (12u64, -48i64), (13u64, -40i64)] {
+        inside[r] = word
+    }
+    let mut guest = clone(entry)
+    guest[6] = -16
+    let framed = SdRule(reg: 6, off: 16, words: guest)
+    let mut seen = 0u64
+    for f in standalone.frame_fdes(link, 0, false) {
+        let mut code: Bytes = []
+        let mut process = false
+        for i in 0u64 .. list.len(link.members) {
+            let item = view link.members[i]
+            let Some(k) = member.code_section(item) else {
+                continue
+            }
+            let sec = item.sections[k]
+            if link.cells[i] != 0 && link.starts[i] + sec.start == f.pc_offset {
+                code = clone(list.slice(item.bytes, sec.start, sec.start + sec.len))
+                process = item.header.origin == member.Runtime(native.START)
+            }
+        }
+        let mut first = 0u64
+        while first + list.len(opening) <= list.len(code)
+            && list.slice(code, first, first + list.len(opening)) != opening {
+            first += 1
+        }
+        if first + list.len(opening) > list.len(code) {
+            continue
+        }
+        let mut last = first
+        while list.slice(code, last, last + list.len(closing)) != closing {
+            last += 1
+        }
+        seen += 1
+        let ret = last + list.len(closing) - 1
+        for (
+            pc,
+            want,
+        ) in [
+            (first, clone(called)),
+            (first + 18, SdRule(reg: 7, off: 48, words: clone(inside))),
+            (last, SdRule(reg: 7, off: 48, words: clone(inside))),
+            (ret, clone(called)),
+        ] {
+            assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, pc) == want)
+        }
+        if process {
+            assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, 0).words[16] == 0)
+        } else {
+            for pc in [first - 1, ret + 1] {
+                assert(sd_cfa_run(f.program, 0, list.len(f.program), 1, -8, called, pc) == framed)
+            }
+        }
+    }
+    assert(seen == 2)
+    Ok(())
+}
+
+// A push keeps the caller's register only while the register still holds the caller's word, and a
+// pop gives it back only from that push. One saved at two depths has no single rule.
+@test
+fn only_a_push_of_the_callers_word_saves_a_register() {
+    let program = fn(code: Bytes, ret: u64) -> Option[Bytes] {
+        standalone.x86_walked_program(
+            code,
+            member.Exec(
+                entry: 0,
+                frame: 0,
+                status: 0,
+                insns: [],
+                calls: [],
+                returns: [ret],
+                fails: [],
+                source: member.code_source([]),
+                literals: [],
+            ),
+            false,
+        )
+    }
+    let mut entry = clone(sd_no_rule().words)
+    entry[16] = -8
+    let called = SdRule(reg: 7, off: 8, words: clone(entry))
+    let mut kept = clone(entry)
+    kept[3] = -16
+    // mov rbx, rdx; push rbx; mov rbx, rax; pop rbx; ret
+    let late = b"\x48\x89\xd3\x53\x48\x89\xc3\x5b\xc3"
+    // push rbx; mov rbx, rdx; push rbx; mov rbx, rax; pop rbx; pop rbx; ret
+    let twice = b"\x53\x48\x89\xd3\x53\x48\x89\xc3\x5b\x5b\xc3"
+    // call +0; push rbx; pop rbx; ret
+    let after_call = b"\xe8\x00\x00\x00\x00\x53\x5b\xc3"
+    let cases: List[
+        (Bytes, u64, List[(u64, SdRule)]),
+    ] = [
+        (late, 8u64, [(4u64, SdRule(reg: 7, off: 16, words: clone(entry))), (8u64, clone(called))]),
+        (
+            twice,
+            10u64,
+            [
+                (5u64, SdRule(reg: 7, off: 24, words: clone(kept))),
+                (9u64, SdRule(reg: 7, off: 16, words: clone(kept))),
+                (10u64, clone(called)),
+            ],
+        ),
+        (
+            after_call,
+            7u64,
+            [(6u64, SdRule(reg: 7, off: 16, words: clone(entry))), (7u64, clone(called))],
+        ),
+    ]
+    for (code, ret, rules) in cases {
+        let run = option.unwrap(program(code, ret))
+        for (pc, want) in rules {
+            assert(sd_cfa_run(run, 0, list.len(run), 1, -8, called, pc) == want)
+        }
+    }
+    // test edi, edi; je over; push rbx; pop rbx; ret; over: push rax; push rbx; pop rbx; pop rax; ret
+    assert(program(b"\x85\xff\x74\x03\x53\x5b\xc3\x50\x53\x5b\x58\xc3", 11) == None)
 }
 
 fn sd_no_rule() -> SdRule {
