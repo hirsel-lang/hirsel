@@ -1,0 +1,269 @@
+// Tracked checkout projection for CI checks: Git index v2/v3/v4 path decoding and comment-aware
+// `hirsel.hdata` manifest source extraction.
+
+fn u16_be(b: Bytes, at: u64) -> u64 {
+    (int.widen(b[at]) << 8) | int.widen(b[at + 1])
+}
+
+fn u32_be(b: Bytes, at: u64) -> u64 {
+    (int.widen(b[at]) << 24)
+        | (int.widen(b[at + 1]) << 16)
+        | (int.widen(b[at + 2]) << 8)
+        | int.widen(b[at + 3])
+}
+
+/// All stage-0 tracked paths in a Git index (versions 2, 3 and 4).
+pub fn parse_git_index(raw: Bytes) -> Result[List[String], String] {
+    let n = list.len(raw)
+    if n < 12 {
+        return Error("truncated git index header")
+    }
+    if raw[0] != b'D' || raw[1] != b'I' || raw[2] != b'R' || raw[3] != b'C' {
+        return Error("invalid git index signature")
+    }
+    let version = u32_be(raw, 4)
+    if version < 2 || version > 4 {
+        return Error("unsupported git index version \(version)")
+    }
+    let count = u32_be(raw, 8)
+    let mut pos = 12u64
+    let mut paths: List[String] = list.new()
+    let mut prev: Bytes = list.new()
+    for _ in 0u64 .. count {
+        let entry_start = pos
+        if pos + 62 > n {
+            return Error("truncated git index entry")
+        }
+        let flags = u16_be(raw, pos + 60)
+        let stage = (flags >> 12) & 3
+        pos = pos + 62
+        if version >= 3 && (flags & 16384) != 0 {
+            if pos + 2 > n {
+                return Error("truncated git index extended flags")
+            }
+            pos = pos + 2
+        }
+        let mut path_bytes: Bytes = list.new()
+        if version == 4 {
+            if pos >= n {
+                return Error("truncated git index v4 prefix length")
+            }
+            let mut b = raw[pos]
+            pos = pos + 1
+            let mut strip: u64 = int.widen(b & 127u8)
+            while (b & 128u8) != 0 {
+                if pos >= n {
+                    return Error("truncated git index v4 varint")
+                }
+                b = raw[pos]
+                pos = pos + 1
+                strip = ((strip + 1) << 7) | int.widen(b & 127u8)
+            }
+            if strip > list.len(prev) {
+                return Error("invalid git index v4 prefix length")
+            }
+            let keep = list.len(prev) - strip
+            for i in 0u64 .. keep {
+                list.push(mut path_bytes, prev[i])
+            }
+            let mut end = pos
+            while end < n && raw[end] != 0 {
+                list.push(mut path_bytes, raw[end])
+                end = end + 1
+            }
+            if end >= n {
+                return Error("unterminated git index v4 path")
+            }
+            prev = clone(path_bytes)
+            pos = end + 1
+        } else {
+            let mut end = pos
+            while end < n && raw[end] != 0 {
+                list.push(mut path_bytes, raw[end])
+                end = end + 1
+            }
+            if end >= n {
+                return Error("unterminated git index path")
+            }
+            pos = entry_start + ((end - entry_start + 8) / 8) * 8
+        }
+        if stage == 0 {
+            let path = string.from_utf8(take path_bytes) ?=> |_| "non-UTF-8 git index path"
+            list.push(mut paths, take path)
+        }
+    }
+    Ok(take paths)
+}
+
+pub fn parent(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((dir, _)) => string.from(dir),
+        None => string.new(),
+    }
+}
+
+pub fn joined(dir: String, rel: String) -> String {
+    let mut at = clone(dir)
+    let mut rest = clone(rel)
+    loop {
+        rest = match string.strip_prefix(rest, "../") {
+            Some(next) => {
+                at = parent(at)
+                string.from(next)
+            },
+            None => break,
+        }
+    }
+    if at == "" {
+        rest
+    } else {
+        "\(at)/\(rest)"
+    }
+}
+
+fn strip_comments(text: String) -> String {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut i = 0u64
+    let mut in_str = false
+    while i < n {
+        let c = b[i]
+        if in_str {
+            list.push(mut out, c)
+            if c == b'\\' && i + 1 < n {
+                list.push(mut out, b[i + 1])
+                i = i + 2
+                continue
+            }
+            if c == b'"' {
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == b'"' {
+            in_str = true
+            list.push(mut out, c)
+            i = i + 1
+            continue
+        }
+        if c == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            i = i + 2
+            while i < n && b[i] != b'\n' {
+                i = i + 1
+            }
+            continue
+        }
+        list.push(mut out, c)
+        i = i + 1
+    }
+    string.lossy_utf8(take out)
+}
+
+fn quoted_hirsel_paths(dir: String, text: String) -> List[String] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut out: List[String] = list.new()
+    let mut i = 0u64
+    while i < n {
+        if b[i] != b'"' {
+            i = i + 1
+            continue
+        }
+        i = i + 1
+        let mut lit: Bytes = list.new()
+        while i < n && b[i] != b'"' {
+            if b[i] == b'\\' && i + 1 < n {
+                list.push(mut lit, b[i + 1])
+                i = i + 2
+            } else {
+                list.push(mut lit, b[i])
+                i = i + 1
+            }
+        }
+        if i < n {
+            i = i + 1
+        }
+        if let Ok(word) = string.from_utf8(take lit) {
+            if string.ends_with(word, ".hirsel") {
+                list.push(mut out, joined(dir, word))
+            }
+        }
+    }
+    out
+}
+
+fn bracket_slice(text: String) -> Option[String] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut i = 0u64
+    while i < n && b[i] != b'[' {
+        i = i + 1
+    }
+    if i >= n {
+        return None
+    }
+    let start = i + 1
+    let mut depth = 1u64
+    let mut in_str = false
+    i = start
+    while i < n {
+        let c = b[i]
+        if in_str {
+            if c == b'\\' && i + 1 < n {
+                i = i + 2
+                continue
+            }
+            if c == b'"' {
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == b'"' {
+            in_str = true
+        } else if c == b'[' {
+            depth = depth + 1
+        } else if c == b']' {
+            depth = depth - 1
+            if depth == 0 {
+                return Some(string.from(string.slice(text, start, i)))
+            }
+        }
+        i = i + 1
+    }
+    None
+}
+
+/// The sources declared by one `hirsel.hdata` manifest.
+pub type Manifest {
+    has_tests: bool,
+    sources: List[String],
+    test_sources: List[String],
+    test_dirs: List[String],
+}
+
+pub fn manifest_sources(dir: String, text: String) -> Manifest {
+    let clean = strip_comments(text)
+    let sources = quoted_hirsel_paths(dir, clean)
+    let mut test_sources: List[String] = list.new()
+    let mut test_dirs: List[String] = list.new()
+    let mut has_tests = false
+    if let Some((_, tests)) = string.split_once(clean, "tests: Some(") {
+        has_tests = true
+        if let Some((_, table)) = string.split_once(tests, "sources:") {
+            if let Some(body) = bracket_slice(string.from(table)) {
+                for path in quoted_hirsel_paths(dir, body) {
+                    list.push(mut test_sources, clone(path))
+                    let from = parent(path)
+                    let is_tests = from == "tests" || string.ends_with(from, "/tests")
+                    if is_tests && !list.contains(test_dirs, from) {
+                        list.push(mut test_dirs, take from)
+                    }
+                }
+            }
+        }
+    }
+    Manifest(has_tests, sources, test_sources, test_dirs)
+}
