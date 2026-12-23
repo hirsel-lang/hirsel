@@ -16,7 +16,7 @@ reference](../../docs/spec/core.md) and [std operation index](API-INDEX.md).
 | Cryptography and credentials | `argon2`, `crc32`, `crc32c`, `crc64nvme`, `cred`, `ct`, `ed25519`, `hashbank`, `hse1`, `mldsa65`, `mlkem`, `p256`, `p384`, `rsa`, `secret`, `sha1`, `sha256`, `sha3`, `sha512` | `argon2`, `crc32`, `std.crc64avro`, `cred`, `std.digest`, `std.hmac`, `std.jwt`, `std.key_prefix`, `std.key_sink`, `std.pem`, `std.rotate`, `sha1`, `sha256`, `std.sha384`, `sha512`, `std.x509_build`, `std.x509_key` |
 | Tasks, processes, and Places | `channel`, `clock`, `code`, `exec`, `flow`, `foreign`, `latest`, `launch_grant`, `log`, `places`, `posted`, `process`, `runtime`, `schedule`, `task`, `telemetry` | `clock`, `exec`, `std.guest`, `process`, `std.rand`, `std.retry`, `task`, `telemetry` |
 | Simulation and testing | `check`, `provide` | `check`, `std.model`, `std.prop`, `std.refuse`, `std.sim`, `std.sim.exec`, `std.sim.fs`, `std.sim.fs_disk`, `std.sim.handover`, `std.sim.history`, `std.sim.io`, `std.sim.lincheck`, `std.sim.message`, `std.sim.net`, `std.sim.node`, `std.sim.partition`, `std.sim.trace`, `std.sim.udp`, `std.sim.world`, `std.test` |
-| Other modules | `compiler`, `core`, `cores`, `handover`, `prof`, `protected`, `target` | `std.app`, `std.edge_claim`, `std.failure`, `std.turn` |
+| Other modules | `compiler`, `core`, `cores`, `delivery`, `handover`, `prof`, `protected`, `target`, `tty` | `std.app`, `std.edge_claim`, `std.failure`, `std.turn` |
 
 ## Toolchain packages
 
