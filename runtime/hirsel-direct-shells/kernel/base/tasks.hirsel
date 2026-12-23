@@ -124,17 +124,12 @@ fn promote_task(ctx: u64) noalloc {
 }
 
 @private_kernel
-fn task_stack(root: u64, reserve: u64) -> u64 noalloc {
-    let cached = take_mapping(root, 10)
-    if cached != 0 {
-        cached
-    } else {
-        let stack = stack_pages(reserve + guard_size())
-        if protect(stack) != 0 {
-            stop_memory()
-        }
-        stack
+fn map_stack(reserve: u64) -> u64 noalloc {
+    let stack = stack_pages(reserve + guard_size())
+    if protect(stack) != 0 {
+        stop_memory()
     }
+    stack
 }
 
 // A queued task owns no stack until its first claim, so a burst that runs to
@@ -143,21 +138,34 @@ fn task_stack(root: u64, reserve: u64) -> u64 noalloc {
 fn start_stack(t: u64) noalloc {
     let ctx = rt.load64(t + 16)
     let reserve = rt.load64(ctx + 368)
-    let stack = task_stack(rt.load64(ctx + 344), reserve)
+    let cached = take_mapping(rt.load64(ctx + 344), 10)
+    let stack = if cached != 0 {
+        cached
+    } else {
+        map_stack(reserve)
+    }
     let top = stack + guard_size() + reserve
     rt.store64(ctx + 24, top - 7864320)
     let mut start = rt.borrow_mut(Start, top - resume_offset())
     start.run = enter_task
     rt.store64(t, top - switch_size())
-    rt.store64(t + 32, stack)
+    rt.store64(
+        t + 32,
+        stack
+            + if cached != 0 {
+                0
+            } else {
+                32
+            },
+    )
 }
 
 // The low five bits of a task's stack address hold its deepest suspension in
-// whole pages.
+// whole pages. The next bit marks a mapping that no earlier task has used.
 @private_kernel
 fn stack_top(t: u64) -> u64 noalloc {
     let stack = rt.load64(t + 32)
-    stack - (stack & 31) + guard_size() + rt.load64(rt.load64(t + 16) + 368)
+    stack - (stack & 4095) + guard_size() + rt.load64(rt.load64(t + 16) + 368)
 }
 
 // Linux flushes every core's TLB when two threads discard pages at once, even
@@ -190,20 +198,27 @@ fn discard_cold(turn: u64, stack: u64, n: u64) -> bool noalloc {
 // no limit and may skip whole pages. The slice is 16 KiB, or as deep as the
 // task ever suspended up to 128 KiB while fewer than 128 stacks are cached: a
 // task that parks inside a deep call tends to be followed by another doing the
-// same. Avoid zeroing stacks that will not fit in the cache bin (bin lock is
-// taken only after scrubbing so no concurrent task_stack can observe an
+// same. A stack's first task leaves only the top page, which it has touched:
+// zeroing the rest of the slice would fault in pages most programs never use.
+// Avoid zeroing stacks that will not fit in the cache bin (bin lock is
+// taken only after scrubbing so no concurrent start_stack can observe an
 // unscrubbed mapping).
 @private_kernel
 fn retire_stack(ctx: u64, t: u64) noalloc {
-    let depth = rt.load64(t + 32) & 31
-    let stack = rt.load64(t + 32) - depth
+    let word = rt.load64(t + 32)
+    let depth = word & 31
+    let stack = word - (word & 4095)
     let reserve = rt.load64(ctx + 368)
     let guard = guard_size()
     let root = rt.load64(ctx + 344)
     let bin = page_bin(root, 10)
     let cached = rt.atomic_load64(bin + 8, Relaxed)
     let warm = if depth < 4 || cached >= 128 {
-        16384
+        if (word & 32) != 0 {
+            guard
+        } else {
+            16384
+        }
     } else {
         (depth + 1) << 12
     }
@@ -428,11 +443,27 @@ fn run_one(q: u64) -> bool noalloc {
         let current = rt.tls_get()
         rt.tls_set(ctx)
         hirsel_core_refunds_drain(ctx)
-        if rt.load64(t) == 0 {
-            start_stack(t)
-        }
         let window = rt.load64(ctx + 16) + rt.load64(ctx + 488)
-        rt.switch_stack(q + 16, rt.load64(t))
+        // Replay numbers each cancellation poll, so only a live run can read the
+        // flag here. The flag stays set, so the body's own poll sees it too.
+        // @record let borrowed = false
+        // @live-begin
+        let borrowed = rt.load64(t) == 0
+            && rt.load64(t + 32) != 0
+            && hirsel_core_cancel_visible(ctx) != 0u8
+        // @live-end
+        if borrowed {
+            rt.store64(t + 32, 0)
+            run_body(ctx)
+            // @observe let yielding = trace_stop(ctx, 0, 6)
+            check_shared(ctx)
+            flush_steps(ctx)
+        } else {
+            if rt.load64(t) == 0 {
+                start_stack(t)
+            }
+            rt.switch_stack(q + 16, rt.load64(t))
+        }
         rt.tls_set(current)
         let left = rt.load64(ctx + 488)
         let streak = rt.borrow_mut(IdleTask, idle_task(rt.load64(ctx + 520)))
@@ -481,6 +512,13 @@ fn turn(ctx: u64) noalloc {
 @private_kernel
 fn enter_task() noalloc {
     let ctx = rt.tls_get()
+    run_body(ctx)
+    turn(ctx)
+    stop(102)
+}
+
+@private_kernel
+fn run_body(ctx: u64) noalloc {
     // @observe trace_run(ctx)
     if rt.load64(ctx + 224) != 0 {
         draw_steps(ctx)
@@ -530,8 +568,6 @@ fn enter_task() noalloc {
     rt.store64(t + 72, rt.u64(status))
     // @record record_end(ctx, t)
     rt.store64(t + 24, 1)
-    turn(ctx)
-    stop(102)
 }
 
 @private_kernel
@@ -640,6 +676,9 @@ fn spawn(
         rt.store64(t + 64, arg)
         rt.store64(t + 80, layout.result.size)
         rt.store64(t + 88, layout.result.clean)
+        // Until its first run a task has no stack, and this word only says that
+        // it needs none if it is cancelled by then.
+        rt.store64(t + 32, layout.input.clean)
         // @observe trace_create(ctx, child)
         // @record tape_local_spawn(ctx, child, unit)
         // Bit 1 sends every poll of a taped task to the tape, which numbers them.

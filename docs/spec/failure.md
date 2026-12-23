@@ -546,9 +546,10 @@ the runtime and generated glue, so no frame of user code reaches the guard page.
 reservation is a whole number of target pages and at least the sum of those four terms,
 16,515,072 bytes; a build refuses a setting that is not. The limit is
 one word of the task's context, at byte 24 of its first cache line, committed before the
-task first runs. An `isolate` saves the word at entry and restores it when it returns or
-catches. The evaluator applies its build's allowance and margin to the bytes of its
-activations' frame slots.
+task first runs. A task takes its stack when it first runs; one cancelled before then may
+take none when releasing its inputs runs no user code. An `isolate` saves the word at entry
+and restores it when it returns or catches. The evaluator applies its build's allowance and
+margin to the bytes of its activations' frame slots.
 
 **The evaluator's task stacks.** Each evaluated task runs on its own stack of the default
 reservation above one guard page, switched by the evaluator on the thread that runs the
