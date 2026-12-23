@@ -513,7 +513,8 @@ def build(op, args):
         shutil.copyfile('builder', kits / 'hirsel')
         return kits / 'hirsel', kits
 
-    api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: 'a' * 40 if argv[1] == 'rev-parse' else ''),
+    api.update(subprocess=SimpleNamespace(run=run, check_output=lambda argv, **_: {
+                   'rev-parse': 'a' * 40, 'status': (root / 'edits').read_text()}.get(argv[1], '')),
                build=assemble,
                release_images=lambda _: images, inventory_at=lambda *_: {}, notices=collect,
                relocation_witness=lambda *a: probe('relocate', *a), baseline_cpu=lambda _: None)

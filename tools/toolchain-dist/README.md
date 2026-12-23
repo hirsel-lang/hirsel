@@ -89,9 +89,10 @@ app uses App Sandbox, copy the helper into the app as nested code, sign it with
 the App Sandbox inherit entitlement, and pass the path of that copy.
 
 Set `RELEASE_TAG` for bundle builds. Use an explicit unpublished tag, such as
-`v0.0.0-local`, for local builds. The final bundle writes the tag into
-the compiler's reserved version slot and records the same version in
-`hirsel-build.json` before hashing. The untagged compiler, release std,
+`v0.0.0-local`, for local builds. The final bundle writes the tag and
+the source commit into the compiler's reserved version slot and records the same
+version and commit in `hirsel-build.json` before hashing. A checkout with
+uncommitted changes gets no commit in either place. The unstamped compiler, release std,
 and other build actions remain reusable across versions. Apple Silicon
 bundles re-sign and verify the stamped compiler before sealing.
 

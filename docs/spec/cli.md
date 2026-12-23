@@ -412,10 +412,13 @@ with code `unsupported_host` and a detail that starts `host absent`.
 
 `hirsel --version` prints the compiler version, compiler identity, documentation
 URL and all registered runtime identities. It accepts no additional arguments.
+The first line is `hirsel <version> (<commit>)`, where `<commit>` is the first 10
+hex digits of the source commit. When the commit is unknown, the line is
+`hirsel <version>`.
 
 `hirsel version [--json]` inspects the running executable before project
 discovery. It makes no network requests and writes no files. The human output
-starts with `hirsel <version>`, then prints one row each for `commit`,
+starts with the same first line, then prints one row each for `commit`,
 `compiler`, `toolchain sha256`, `target`, `prefix`, `install` and `receipt`.
 Unknown facts print `unknown`. An absent receipt prints `none`. The
 release compiler contains its exact `MAJOR.MINOR.PATCH[-PRE][+BUILD]`
@@ -425,9 +428,15 @@ installation. Inside an installation, the embedded version must agree with
 when present and otherwise reports `0.0.0-dev`. A malformed version is
 refused. A version whose core is `0.0.0` is a local build.
 
-A compiler without an embedded commit reads the commit from a `revision` file
-beside its executable. The file holds 40 lowercase hex digits and at most one
-newline. A missing or malformed file leaves the commit unknown.
+The compiler also contains the source commit it was built from. Inside an
+installation, that commit must equal `commit` in `hirsel-build.json`. A malformed
+embedded commit is refused. A compiler built from a checkout with uncommitted
+changes contains no commit.
+
+A compiler without an embedded commit reports the one in `hirsel-build.json`.
+When there is none, it reads a `revision` file beside its executable. The file
+holds 40 lowercase hex digits and at most one newline. A missing or malformed
+file leaves the commit unknown.
 
 With `--json`, the v2 envelope has command `version`, contract `read`,
 no `target` or `operation`, and outcome `Observed` with effect `none`.

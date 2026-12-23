@@ -36,6 +36,7 @@ import time
 
 import hdata
 from hdata import emulator, host_target, inventory_at, notices, release_product, user_emulator
+from tools.compiler_cycle.cache import KIT_TREES, release_images, stamp
 
 HOST_INVENTORY = 'hirsel-host.json'
 ROOT = Path(__file__).resolve().parents[2]
@@ -580,7 +581,7 @@ def accept_fresh(passed, prefix, targets):
         raise ValueError('fresh root std interface omitted the public sim.fs.serve declaration')
     runtime_prefixes = tuple(f'{name} ' for name in labels.values())
     reported = {line for line in lines if line.startswith(runtime_prefixes)}
-    if (not re.fullmatch(r'hirsel \d+\.\d+\.\d+\S*', lines[0])
+    if (not re.fullmatch(r'hirsel \d+\.\d+\.\d+\S*( \([0-9a-f]{10}\))?', lines[0])
             or not re.fullmatch(r'compiler [0-9a-f]{64}', lines[1])
             or reported != runtimes):
         raise ValueError(f'fresh root reported unexpected version identities\n{passed.stdout}')
@@ -620,60 +621,30 @@ def register_reader(prefix, target):
     reader.with_suffix(f'.{target}.pin').write_bytes(digest.digest())
 
 
-def release_images(work):
-    compiler = os.environ.get('HIRSEL_BIN') or shutil.which('hirsel')
-    if not compiler:
-        raise SystemExit('Set HIRSEL_BIN to the host Hirsel compiler')
-    work.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=work) as raw:
-        scratch = Path(raw)
-        shutil.copytree(ROOT / 'tools/toolchain-dist/images', scratch / 'images')
-        subprocess.run([Path(compiler).resolve(), 'build', 'images', '--frozen',
-                        '--grant', 'Stdout', '--grant', 'Stderr', '--grant', 'ReadOnlyDir=.',
-                        '--no-debug-bundle', '-o', 'release-images'], cwd=scratch, check=True)
-        (scratch / 'release-images').replace(work / 'release-images')
-    return work / 'release-images'
-
-
-def stamp(images, image, tag, *, darwin):
-    if image.is_symlink() or not image.is_file():
-        raise ValueError(f'expected a regular image at {image}')
-    # Keep hard-linked inputs untouched, even if signing fails.
-    with tempfile.TemporaryDirectory(prefix='.release-version-', dir=image.parent) as raw:
-        # The stamping tool reads the image it is to stamp as ./hirsel.
-        shutil.copyfile(image, Path(raw) / 'hirsel')
-        copy = Path(raw) / 'stamped'
-        with copy.open('xb') as output:
-            subprocess.run([images, 'stamp', tag], cwd=raw, stdout=output, check=True)
-        shutil.copystat(image, copy)
-        if darwin:
-            subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--timestamp=none',
-                            '--identifier', image.name, copy], check=True)
-            subprocess.run(['/usr/bin/codesign', '--verify', '--strict', copy], check=True)
-        copy.replace(image)
-
-
 def manifest(output, release_tag, *, images, darwin=False, target=HOST_TARGET, builder=None,
              linux_only=False, docs_signing_key=None, docs_trust_root=None, docs_trust_keys=None):
     """Stamp the prefix and complete its record. The stamped compiler produces
-    its own docs, except in a foreign bundle, whose `builder` does."""
+    its own docs, except in a foreign bundle, whose `builder` does. An edited
+    checkout is no commit, so its compiler and record name none."""
     if (target != HOST_TARGET and not darwin) != (builder is not None):
         raise ValueError(f'a {target} bundle on {HOST_TARGET} needs the builder compiler exactly when it is foreign')
     def command(*args):
         return subprocess.check_output(args, cwd=ROOT, text=True).strip()
-    commit = command('git', 'rev-parse', 'HEAD')
+    head = command('git', 'rev-parse', 'HEAD')
+    patch = command('git', 'diff', 'HEAD')
+    commit = None if patch or command('git', 'status', '--porcelain', '--', *KIT_TREES) else head
     version = release_tag.removeprefix('v')
     build_record = output / 'hirsel-build.json'
     try:
-        stamp(images, output / "hirsel", release_tag, darwin=darwin)
+        stamp(images, output / 'hirsel', release_tag, commit, darwin=darwin)
         workers = (READER,) if darwin else (READER, CHECKER, EVALUATOR)
         for worker in workers:
             stamp(images, output / 'libexec/hirsel' / worker, release_tag, darwin=darwin)
-        # Package resolution checks the installed version against the compiler stamp.
+        # Package resolution checks the installed version and commit against the compiler stamp.
         # Complete the record after the compiler produces the packs and optional docs.
-        build_record.write_text(json.dumps({'version': version}, indent=2) + '\n')
+        build_record.write_text(json.dumps({'version': version, 'commit': commit}, indent=2) + '\n')
         docs_manifest = produce_docs_sidecar(
-            output, release_tag, commit,
+            output, release_tag, head,
             producer=builder or output / 'hirsel',
             signing_key=docs_signing_key,
             trust_root=docs_trust_root,
@@ -693,7 +664,7 @@ def manifest(output, release_tag, *, images, darwin=False, target=HOST_TARGET, b
     record = dict(version=version,
                   embedded_version=version,
                   commit=commit,
-                  patch_sha256=hashlib.sha256(command('git', 'diff', 'HEAD').encode()).hexdigest(),
+                  patch_sha256=hashlib.sha256(patch.encode()).hexdigest(),
                   generation_lease=1,
                   hirsel_sha256=files['hirsel'],
                   core_packages_sha256=hashlib.sha256(json.dumps(subtree('core-packages/'), sort_keys=True, separators=(',', ':')).encode()).hexdigest(),

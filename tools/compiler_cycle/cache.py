@@ -713,6 +713,52 @@ def _install_kit(kit: Path, out: Path) -> None:
         staged.rename(out)
 
 
+def release_images(work: Path, compiler: Path | None = None) -> Path:
+    """Build the release image tool in `work` with `compiler`, or with HIRSEL_BIN or `hirsel` on PATH."""
+    compiler = compiler or os.environ.get("HIRSEL_BIN") or shutil.which("hirsel")
+    if not compiler:
+        raise SystemExit("Set HIRSEL_BIN to the host Hirsel compiler")
+    work.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work) as raw:
+        scratch = Path(raw)
+        shutil.copytree(ROOT / "tools/toolchain-dist/images", scratch / "images")
+        subprocess.run([Path(compiler).resolve(), "build", "images", "--frozen",
+                        "--grant", "Stdout", "--grant", "Stderr", "--grant", "ReadOnlyDir=.",
+                        "--no-debug-bundle", "-o", "release-images"], cwd=scratch, stdout=sys.stderr, check=True)
+        (scratch / "release-images").replace(work / "release-images")
+    return work / "release-images"
+
+
+def stamp(images: Path, image: Path, tag: str | None, commit: str | None = None, *, darwin: bool) -> None:
+    """Write the release `tag`, the source `commit` or both into the version slot of `image`."""
+    if image.is_symlink() or not image.is_file():
+        raise ValueError(f"expected a regular image at {image}")
+    words = ["stamp-commit"] if tag is None else ["stamp", tag]
+    # Keep hard-linked inputs untouched, even if signing fails.
+    with tempfile.TemporaryDirectory(prefix=".release-version-", dir=image.parent) as raw:
+        # The stamping tool reads the image it is to stamp as ./hirsel.
+        shutil.copyfile(image, Path(raw) / "hirsel")
+        copy = Path(raw) / "stamped"
+        with copy.open("xb") as output:
+            subprocess.run([images, *words, *([commit] if commit else [])], cwd=raw, stdout=output, check=True)
+        shutil.copystat(image, copy)
+        if darwin:
+            subprocess.run(["/usr/bin/codesign", "--force", "--sign", "-", "--timestamp=none",
+                            "--identifier", image.name, copy], check=True)
+            subprocess.run(["/usr/bin/codesign", "--verify", "--strict", copy], check=True)
+        copy.replace(image)
+
+
+def _name_commit(kit: Path, commit: str, work: Path) -> None:
+    """Record the source commit of `kit` in its compiler, its `revision` file and the digest in record.json."""
+    image, record = kit / "hirsel", kit / "record.json"
+    before = sha256_bytes(image.read_bytes())
+    stamp(release_images(work, image), image, None, commit, darwin=sys.platform == "darwin")
+    named = _read_regular_nofollow(record).replace(before.encode(), sha256_bytes(image.read_bytes()).encode())
+    atomic_write_bytes(record, named, mode=0o400)
+    atomic_write_bytes(kit / "revision", f"{commit}\n".encode(), mode=0o400)
+
+
 def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT, seed: Path | None = None) -> Path:
     """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
 
@@ -725,6 +771,7 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
     compiler = _compiler_digest(seed)
     key = kit_key(compiler, root, remote)
     inputs = _kit_inputs(root)
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     out.parent.mkdir(parents=True, exist_ok=True)
     inside = out.resolve().is_relative_to(root.resolve())
     stage_parent = out.parent if inside else root / "target"
@@ -746,8 +793,10 @@ def stage_kit(out: Path, *, remote_client: Path | None = None, root: Path = ROOT
         elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
             raise Refused(f"the published kit {key} was not staged from this checkout's sources")
         if key is not None:
-            head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True)
-            atomic_write_bytes(kit / "revision", head.stdout.encode(), mode=0o400)
+            # A published kit serves every commit with its key, so only the copy here names this one.
+            _name_commit(kit, commit, work)
+            if (kit / KIT_INPUTS).exists():
+                atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
         if inside:
             if out.exists():
                 out.rename(work / "replaced")

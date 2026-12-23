@@ -57,9 +57,11 @@ tools/compiler-cycle kit OUT [--remote-client PATH]
 
 This puts the checkout's complete kit at `OUT` and prints its path. It first asks
 the remote cache of `config.hdata` for the kit published under this commit's kit key. On a miss it stages the kit and, for a user with a signing key,
-publishes it. A checkout that edits a kit source has no key and only stages. `OUT`
-holds the commit in `revision` and the compiler in `record.json` as `driver_digest`,
-with its size as `driver_bytes`.
+publishes it. A checkout that edits a kit source has no key and only stages; its
+kit names no commit. `OUT` holds the commit in `revision` and in the version slot of
+`hirsel`, and the compiler in `record.json` as `driver_digest`, with its size as
+`driver_bytes`. The published kit names no commit, because it serves every commit
+with its key.
 
 The seed is the kit executable `HIRSEL_BIN` names. A path that cannot be used is an
 error. Without `HIRSEL_BIN` it is the checkout's own native or staged CLI, the one in

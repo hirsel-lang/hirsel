@@ -84,8 +84,8 @@ them with a self-hosted compiler from the same checkout as described in
 and see the [CLI contract](spec/cli.md#toolchain-version-and-upgrade) for exits
 and release selection.
 
-`hirsel --version` prints the toolchain version, compiler identity and registered
-runtime archive identities by target.
+`hirsel --version` prints the toolchain version and short source commit, the
+compiler identity and registered runtime archive identities by target.
 `hirsel env` reports the compiler, installed root, package cache, target and runtime a
 request would use; `--json` prints the same as JSON and `--target` selects another
 target's runtime.
