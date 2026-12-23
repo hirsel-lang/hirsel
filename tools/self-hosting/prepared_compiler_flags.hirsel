@@ -1092,9 +1092,11 @@ type Partition {
     artifact: Option[prepared_run.RemoteArtifact],
 }
 
+// `turn` holds this request's turn at the pool until its caller has stored the executable.
 fn remote_build(
     d: Dir,
     t: Dir,
+    mut turn: Option[HostFile],
     launcher: prepared_run.Launcher,
     commands: List[table.Command],
     request: parse.Request,
@@ -1138,6 +1140,16 @@ fn remote_build(
             }
         }
         check.remote_program(capture, member, standard)?
+        match prepared_run.remote_artifact_turn(artifact)? {
+            compiler_flags_core.Shared(take image) => {
+                found = Some(take image)
+            },
+            compiler_flags_core.Ask(take held) => {
+                turn = take held
+            },
+        }
+    }
+    if option.is_none(found) {
         if let Some(
             query,
         ) = compiler_flags_core.release_query(
@@ -1312,19 +1324,29 @@ fn offload_test(
     let Ok(take payload) = remote_test(d, t, launcher, commands, request, plan) else {
         return None
     }
-    let scope = compiler_flags_core.remote_digest(b"hirsel.remote.test.v1")
-    let key = compiler_flags_core.remote_digest(payload)
-    let repeatable = !parse.has_option(commands, request, "--grant")
-        && !parse.has_option(commands, request, "--sim")
-    let store = if repeatable {
+    let (scope, key) = compiler_flags_core.remote_test_key("", payload)
+    let store = if compiler_flags_core.repeatable_test(commands, request) {
         result.unwrap_or(prepared_run.request_store(launcher, None), None)
     } else {
         None
     }
     let mut kept: Option[Bytes] = None
-    if let Some(cache) = view store && !parse.has_option(commands, request, "--rerun") {
-        if let Ok(Some((take data, _))) = self_host.cache_lookup(cache, scope, key) {
-            kept = Some(take data)
+    let mut turn: Option[HostFile] = None
+    if let Some(cache) = view store && compiler_flags_core.takes_recorded(commands, request) {
+        match self_host.cache_lookup(cache, scope, key) {
+            Ok(Some((take data, _))) => {
+                kept = Some(take data)
+            },
+            Ok(None) => match prepared_run.store_turn(cache, scope, key, false) {
+                Ok(compiler_flags_core.Shared((take data, _))) => {
+                    kept = Some(take data)
+                },
+                Ok(compiler_flags_core.Ask(take held)) => {
+                    turn = take held
+                },
+                Error(_) => {},
+            },
+            Error(_) => {},
         }
     }
     let ask = scoped fn() -> Option[Bytes] waits {
@@ -1341,6 +1363,54 @@ fn offload_test(
         let _ = self_host.cache_store(cache, scope, key, data)
     }
     result.ok(outcome_output(take passed))
+}
+
+// Where an explicit remote test publishes its pass for the identical requests now waiting, and
+// the pass it waited for. It runs even when an earlier pass is recorded, so only a request
+// that has none takes a turn.
+type TestTurn {
+    store: self_host.BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    held: Option[HostFile],
+    kept: Option[Bytes],
+}
+
+fn test_turn(
+    launcher: prepared_run.Launcher,
+    commands: List[table.Command],
+    request: parse.Request,
+    origin: String,
+    payload: Bytes,
+) -> Option[TestTurn] waits {
+    if !compiler_flags_core.takes_recorded(commands, request) {
+        return None
+    }
+    let Ok(Some(take store)) = prepared_run.request_store(launcher, None) else {
+        return None
+    }
+    let (scope, key) = compiler_flags_core.remote_test_key(origin, payload)
+    let Ok(None) = self_host.cache_lookup_quiet(store, scope, key) else {
+        return None
+    }
+    let mut held: Option[HostFile] = None
+    let mut kept: Option[Bytes] = None
+    match prepared_run.store_turn(store, scope, key, false) {
+        Ok(compiler_flags_core.Shared((take data, _))) => {
+            kept = Some(take data)
+        },
+        Ok(compiler_flags_core.Ask(take turn)) => {
+            held = take turn
+        },
+        Error(_) => {},
+    }
+    Some(TestTurn(
+        store: take store,
+        scope: clone(scope),
+        key: clone(key),
+        held: take held,
+        kept: take kept,
+    ))
 }
 
 fn serve_remote(
@@ -1414,6 +1484,7 @@ fn serve_remote(
         positional: clone(request.positional),
         arguments: clone(request.arguments),
     )
+    let mut turn: Option[HostFile] = None
     let prepared = if let Some(test) = view plan {
         match remote_test(d, t, launcher, commands, local, test) {
             Ok(
@@ -1428,6 +1499,7 @@ fn serve_remote(
         remote_build(
             d,
             t,
+            mut turn,
             launcher,
             commands,
             local,
@@ -1447,6 +1519,23 @@ fn serve_remote(
         Error(
             why,
         ) => return compiler_flags_core.invalid_output(role, "execute", json, Some("request"), why),
+    }
+    let shared = if option.is_some(plan) {
+        test_turn(launcher, commands, local, origin, payload)
+    } else {
+        None
+    }
+    let unasked = scoped fn() -> Option[Bytes] waits {
+        None
+    }
+    if let Some(TestTurn(kept: Some(kept), ..)) = view shared {
+        if let Some(
+            (take passed, _),
+        ) = evaluator.remote_test_client_plan.answer(payload, json, Some(clone(kept)), unasked) {
+            if let Ok(take out) = outcome_output(take passed) {
+                return take out
+            }
+        }
     }
     let Ok(
         (status, false, take data, err),
@@ -1506,6 +1595,20 @@ fn serve_remote(
         let native = option.unwrap(clone(request.native))
         let runtime = Some(std.sha256.hex(shell))
         return driver.save_remote_build(output, image, counts, native, runtime, json, save_exe)
+    }
+    if let Some(slot) = view shared {
+        if let Some(
+            (_, Some(pass)),
+        ) = evaluator.remote_test_client_plan.answer(
+            payload,
+            json,
+            None,
+            scoped fn() -> Option[Bytes] waits {
+                Some(clone(data))
+            },
+        ) {
+            let _ = self_host.cache_store(slot.store, slot.scope, slot.key, pass)
+        }
     }
     match test_output(data, payload) {
         Ok(take out) => take out,

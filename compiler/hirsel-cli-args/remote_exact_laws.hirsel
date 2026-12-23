@@ -232,6 +232,159 @@ fn remote_identity_binds_member_standard_origin_client_and_batch_ceiling() {
     assert(first != key("https://builder", b"pin", 4096, "store", b"new"))
 }
 
+// A caller of the pool. It signals when another caller has the turn, then waits to be resumed.
+// The result is whether it asked, and the answer it has.
+fn pool_caller(
+    d: Dir,
+    take key: Bytes,
+    queue: bool,
+    take waiting: Sender[()],
+    take resume: Receiver[()],
+) -> (bool, Bytes) waits {
+    let cache = result.unwrap(host.open_dir(d, "cache"))
+    let name = std.hex.encode(key)
+    let turn = result
+        .unwrap(compiler_flags_core.remote_turn(
+        d,
+        "cache",
+        b"scope",
+        key,
+        queue,
+        scoped fn(_delay: i64) waits {
+            result.unwrap(channel.send(waiting, ()))
+            result.unwrap(channel.receive(resume))
+        },
+        scoped fn() -> Result[Option[Bytes], String] waits {
+            let mut found: Bytes = []
+            if result.is_err(std.file.read(cache, mut found, name)) {
+                return Ok(None)
+            }
+            Ok(Some(take found))
+        },
+    ))
+    match take turn {
+        Shared(take image) => (false, take image),
+        Ask(take held) => {
+            assert(option.is_some(held) == queue)
+            (true, b"asked again")
+        },
+    }
+}
+
+fn uncontended_turn(d: Dir, key: Bytes) -> Option[HostFile] waits {
+    let turn = compiler_flags_core.remote_turn(
+        d,
+        "cache",
+        b"scope",
+        key,
+        true,
+        flight_uncontended,
+        scoped fn() -> Result[Option[Bytes], String] waits {
+            Ok(None)
+        },
+    )
+    let Ok(Ask(Some(take held))) = take turn else {
+        fail("no turn to ask")
+    }
+    Some(take held)
+}
+
+@test
+fn identical_remote_requests_ask_once_and_recover_an_abandoned_turn(
+    parent: Dir,
+    tasks: Tasks,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    result.unwrap(host.mkdir(d, "cache"))
+    result.unwrap(host.mkdir(d, "cache/tmp"))
+    let cache = result.unwrap(host.open_dir(d, "cache"))
+    for (
+        label,
+        publish,
+        queue,
+    ) in [
+        ("published build", true, true),
+        ("published test", true, false),
+        ("abandoned build", false, true),
+        ("failed test", false, false),
+    ] {
+        let key = clone(string.as_bytes(label))
+        // A build asks while it holds the flight slot of the same identity.
+        let build = option
+            .unwrap(compiler_flags_core.native_flight(
+            d,
+            "cache",
+            b"scope",
+            key,
+            flight_uncontended,
+        ))
+        let mut held = uncontended_turn(d, key)
+        // Another input asks without waiting for this one.
+        let _ = uncontended_turn(d, b"changed input")
+        let (ready, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+        let (go, resume): (Sender[()], Receiver[()]) = channel.new(1)
+        let waiter = task.spawn(
+            tasks,
+            bytes 1048576,
+            d,
+            clone(key),
+            queue,
+            take ready,
+            take resume,
+            pool_caller,
+        )
+        result.unwrap(channel.receive(waiting))
+        if publish {
+            result.unwrap(std.file.replace(cache, std.hex.encode(key), b"first answer"))
+        }
+        held = None
+        result.unwrap(channel.send(go, ()))
+        let (asked, image) = result.unwrap(task.join(take waiter))
+        assert(asked == !publish)
+        assert(
+            image
+                == if publish {
+                    b"first answer"
+                } else {
+                    b"asked again"
+                },
+        )
+        // Every turn ended, so the next request waits for nobody.
+        held = uncontended_turn(d, key)
+        result.unwrap(host.close(take build))
+    }
+    result.unwrap(std.dir.remove_all(parent, name))
+}
+
+@test
+fn only_a_request_that_accepts_a_recorded_pass_shares_one() {
+    let commands = table.table()
+    let takes = scoped fn(more: List[String]) -> (bool, bool) {
+        let mut args: List[String] = ["test", ".", "--all"]
+        for word in more {
+            list.push(mut args, clone(word))
+        }
+        let request = parse_compile(commands, take args)
+        (
+            compiler_flags_core.repeatable_test(commands, request),
+            compiler_flags_core.takes_recorded(commands, request),
+        )
+    }
+    assert(takes([]) == (true, true))
+    assert(takes(["--rerun"]) == (true, false))
+    let live: List[
+        List[String],
+    ] = [["--grant", "Clock"], ["--grant", "Foreign=local/a.b"], ["--sim"]]
+    for more in live {
+        assert(takes(more) == (false, false))
+    }
+    // Only the client that asks refuses a wrong origin, so its answer serves that name alone.
+    let bare = compiler_flags_core.remote_test_key("", b"request")
+    assert(bare != compiler_flags_core.remote_test_key("https://builder", b"request"))
+    assert(bare != compiler_flags_core.remote_test_key("", b"changed"))
+}
+
 @test
 fn remote_invalid_executables_never_materialize() {
     let mut arm = remote_elf()

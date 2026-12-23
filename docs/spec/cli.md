@@ -2070,6 +2070,13 @@ a failing test run, whose failure is reported from the local run. Default
 offload therefore never exits 75 and never adds a refusal. `hirsel cache info`
 counts the requests that fell back because the pool did not answer.
 
+Identical requests that start together on one build cache ask the pool once. This holds for
+`build --release` and for a `test` without `--rerun`, `--grant` or `--sim`, with or without
+`--remote`. The first request asks, and the others wait up to ten minutes, then check and use the
+result it recorded. If it fails, is refused or is stopped, it records nothing and the waiting
+requests ask for themselves. `test --remote` runs its tests even when an earlier run recorded a
+pass; it uses only a pass recorded while it waited, and reports it as `cached`.
+
 The pool must run this compiler: `client/compiler` records its digest, and a
 different digest turns offload off, leaving Depot lookups on. `HIRSEL_REMOTE=0`
 does the same. `HIRSEL_REMOTE=1` turns offload on without a configured
