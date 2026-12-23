@@ -110,6 +110,25 @@ fn read_vendored(e: driver_call.Backend, mut data: Bytes, entry: String) -> bool
     }
 }
 
+// A round's plan depends only on the bytes captured before it, so equal bytes keep it.
+fn planned_round(
+    earlier: Option[Planned],
+    index: u64,
+    capture: Bytes,
+) -> Option[check.CapturePlan] {
+    let Some(known) = view earlier else {
+        return None
+    }
+    if index >= list.len(known.rounds) {
+        return None
+    }
+    let (size, plan) = view known.rounds[index]
+    if size != list.len(capture) || list.slice(known.capture, 0, size) != capture {
+        return None
+    }
+    Some(clone(plan))
+}
+
 fn round(
     d: Dir,
     mut reference: Option[check_revision.Reference],
@@ -117,12 +136,18 @@ fn round(
     member: String,
     purpose: driver_call.CapturePurpose,
     packages: compiler_flags_core.PackageSource,
+    earlier: Option[Planned],
     mut capture: Bytes,
+    mut rounds: List[(u64, check.CapturePlan)],
     sources: bool,
     mut diagnostic: Option[diagnostic.Diagnostic],
     mut files: List[String],
 ) -> Result[bool, render.Output] waits {
-    let plan = driver_call.plan_paths(member, purpose, sources, capture, mut diagnostic)?
+    let size = list.len(capture)
+    let plan = match planned_round(earlier, list.len(rounds), capture) {
+        Some(take known) => take known,
+        None => driver_call.plan_paths(member, purpose, sources, capture, mut diagnostic)?,
+    }
     if plan.sources != sources {
         return Error(failed("unexpected capture phase"))
     }
@@ -261,7 +286,9 @@ fn round(
         }
         record(mut capture, path, data)
     }
-    Ok(plan.standard)
+    let standard = plan.standard
+    list.push(mut rounds, (size, take plan))
+    Ok(standard)
 }
 
 pub fn capture_member(
@@ -274,7 +301,7 @@ pub fn capture_member(
     mut files: List[String],
 ) -> Result[Planned, render.Output] waits {
     let mut reference: Option[check_revision.Reference] = None
-    capture_from(d, mut reference, e, member, purpose, packages, mut diagnostic, mut files)
+    capture_from(d, mut reference, e, member, purpose, packages, None, mut diagnostic, mut files)
 }
 
 fn capture_from(
@@ -284,6 +311,7 @@ fn capture_from(
     member: String,
     purpose: driver_call.CapturePurpose,
     packages: compiler_flags_core.PackageSource,
+    earlier: Option[Planned],
     mut diagnostic: Option[diagnostic.Diagnostic],
     mut files: List[String],
 ) -> Result[Planned, render.Output] waits {
@@ -313,6 +341,7 @@ fn capture_from(
     }
     let release = generation_platform.release()
     let mut capture: Bytes = []
+    let mut rounds: List[(u64, check.CapturePlan)] = []
     record(mut capture, "hirsel.hdata", root)
     admitted(capture, 0, release)?
     let mut from = list.len(capture)
@@ -327,7 +356,9 @@ fn capture_from(
             member,
             purpose,
             packages,
+            earlier,
             mut capture,
+            mut rounds,
             false,
             mut diagnostic,
             mut files,
@@ -342,13 +373,15 @@ fn capture_from(
         member,
         purpose,
         packages,
+        earlier,
         mut capture,
+        mut rounds,
         true,
         mut diagnostic,
         mut files,
     )?
     admitted(capture, from, release)?
-    Ok(Planned(capture: take capture, standard: standard))
+    Ok(Planned(capture: take capture, standard: standard, rounds: take rounds))
 }
 
 fn plan(
@@ -357,11 +390,12 @@ fn plan(
     member: String,
     purpose: driver_call.CapturePurpose,
     packages: compiler_flags_core.PackageSource,
+    earlier: Option[Planned],
     mut diagnostic: Option[diagnostic.Diagnostic],
 ) -> Result[Planned, render.Output] waits {
     let mut files: List[String] = []
     let mut reference: Option[check_revision.Reference] = None
-    capture_from(d, mut reference, e, member, purpose, packages, mut diagnostic, mut files)
+    capture_from(d, mut reference, e, member, purpose, packages, earlier, mut diagnostic, mut files)
 }
 
 pub fn standard(_t: Dir, wanted: bool) -> Result[Bytes, render.Output] waits {
@@ -718,7 +752,7 @@ fn compile_from(
         match driver_call.read_corpus(cwd, path, driver_call.Definition(entry)) {
             Ok((take input, take capture)) => {
                 corpus = Some(take input)
-                Planned(capture: take capture, standard: false)
+                Planned(capture: take capture, standard: false, rounds: [])
             },
             Error(
                 why,
@@ -738,6 +772,7 @@ fn compile_from(
             name,
             purpose,
             packages,
+            None,
             mut diagnostic,
             mut files,
         ) {
@@ -1257,6 +1292,7 @@ pub fn capture_package(
         member,
         driver_call.Production,
         compiler_flags_core.stored(None),
+        None,
         mut diagnostic,
     )
         ?=> |o| clone(string.trim(o.err))
@@ -1543,7 +1579,22 @@ fn serve_request(
         } else {
             clone(e)
         }
-        return match freeze_tests(d, e, path, filters, exact, fixture_names, opts, timeout_secs) {
+        let mut observed = prepared_run.observe_tests(
+            opts.report,
+            option.is_some(view opts.trace),
+            option.is_some(view opts.metrics),
+        )
+        return match freeze_tests(
+            d,
+            e,
+            path,
+            filters,
+            exact,
+            fixture_names,
+            opts,
+            timeout_secs,
+            mut observed,
+        ) {
             Error(
                 TestProblem(status, take why),
             ) => Shown(test_problem(status, why, json, opts.listed || opts.explain)),
@@ -1578,6 +1629,7 @@ fn serve_request(
                 }
                 Handed(Selected(TestSpec(
                     options: clone(opts),
+                    observed: take observed,
                     runs: take runs,
                     delta: take delta,
                     fixtures: take fixture_names,
@@ -1781,187 +1833,4 @@ fn serve_request(
         }
     }
     compile(d, t, e, selected, chosen, mut cache)
-}
-
-fn checked_graph(
-    d: Dir,
-    e: driver_call.Backend,
-    path: String,
-    opts: TestOptions,
-    fixtures: List[String],
-    launch: String,
-) -> Result[(evaluator.remote_test_client_plan.Graph, List[FrozenTests]), TestFault] waits {
-    let dir = if is_root(path) {
-        d
-    } else if compiler_flags_core.absolute_test_package(path) {
-        let (
-            opened,
-            _,
-            _,
-        ) = driver_call.open_readonly_dir(clone(path))
-            ?=> |_| TestProblem(1u8, "cannot open package directory \(path)")
-        opened
-    } else {
-        host.open_dir(d, clone(path))
-            ?=> |_| TestProblem(1u8, "cannot open package directory \(path)")
-    }
-    if let Some(libraries) = view opts.packages.libraries {
-        matching_libraries(libraries) ?=> |why| TestProblem(1u8, clone(why))
-    }
-    let (
-        take raw,
-        synthetic,
-    ) = dep_edit_cli.read_manifest_or_convention(
-        dir,
-        ".", "\(path)/hirsel.hdata",
-        source.hdata.limits().bytes,
-    )
-        ?=> |why| TestProblem(1u8, take why)
-    let shown = "\(path)/hirsel.hdata"
-    let declared = driver_call.test_workspace_members(raw)
-        ?=> |why| TestProblem(1u8, dep_edit_core.manifest_refusal(shown, why))
-    let mut root = dir
-    let mut named = if is_root(path) {
-        clone(e)
-    } else {
-        prepared_run.within(e, path, ".", path)
-    }
-    let mut nested = false
-    let mut dirs: List[String] = []
-    if let Some(take names) = take declared {
-        if opts.workspace {
-            dirs = take names
-        } else if list.contains(names, ".") {
-            list.push(mut dirs, ".")
-        } else {
-            return Error(TestProblem(
-                1,
-                "workspace root requires --workspace or a member directory",
-            ))
-        }
-    } else {
-        let prefix = if is_root(path) {
-            ""
-        } else {
-            clone(path)
-        }
-        let enclosing = if synthetic {
-            None
-        } else {
-            find_enclosing_workspace(d, dir, prefix) ?=> |o| TestProblem(o.status, clone(o.err))
-        }
-        nested = option.is_some(enclosing)
-        let (base, take selected, up) = option.unwrap_or(take enclosing, (dir, ".", clone(prefix)))
-        root = base
-        named = prepared_run.within(e, up, selected, prefix)
-        if opts.workspace {
-            if selected == "." {
-                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
-            }
-            let mut manifest: Bytes = []
-            std.file.read(root, mut manifest, "hirsel.hdata")
-                ?=> |_| TestProblem(1u8, "cannot read workspace manifest")
-            let Some(
-                take names,
-            ) = driver_call.test_workspace_members(manifest)
-                ?=> |why| TestProblem(1u8, clone(why)) else {
-                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
-            }
-            dirs = take names
-        } else {
-            list.push(mut dirs, take selected)
-        }
-    }
-    let mut runs: List[FrozenTests] = []
-    let mut rows: List[evaluator.remote_test_client_plan.Member] = []
-    let mut revisions: List[(String, String)] = [
-        (
-            if opts.workspace {
-                "workspace"
-            } else {
-                "package"
-            },
-            "",
-        ),
-    ]
-    for key in fixtures {
-        list.push(mut revisions, ("fixture", clone(key)))
-    }
-    for name in dirs {
-        let mut diagnostic: Option[diagnostic.Diagnostic] = None
-        let Planned(
-            capture: take data,
-            ..,
-        ) = plan(root, e, name, driver_call.Tests(true), opts.packages, mut diagnostic)
-            ?=> |o| TestProblem(o.status, site_paths.led(prepared_run.sites(named), o.err))
-        let revision = std.sha256.hex(data)
-        let (
-            take row,
-            cases,
-            take groups,
-            take covering,
-        ) = prepared_run.discover_tests(named, data, revision, name, fixtures, opts)?
-        let (
-            dev,
-            ino,
-        ) = driver_call.stat_dir(root, clone(name))
-            ?=> |_| TestProblem(1u8, "cannot identify \(name)")
-        list.push(mut revisions, (clone(name), take revision))
-        let directory = if nested || name == "." {
-            clone(path)
-        } else if is_root(path) {
-            clone(name)
-        } else {
-            "\(path)/\(name)"
-        }
-        list.push(
-            mut runs,
-            FrozenTests(
-                member: clone(name),
-                capture: take data,
-                names: clone(row.names),
-                location: "\(dev):\(ino)",
-                directory: take directory,
-                cases: cases,
-                groups: take groups,
-                covering: take covering,
-                rebound: None,
-                recorded: [],
-                sites: prepared_run.sites(named),
-            ),
-        )
-        list.push(mut rows, take row)
-    }
-    {
-        for run in runs {
-            let mut diagnostic: Option[diagnostic.Diagnostic] = None
-            let current = plan(
-                root,
-                e,
-                run.member,
-                driver_call.Tests(true),
-                opts.packages,
-                mut diagnostic,
-            )
-                ?=> |o| TestProblem(o.status, clone(o.err))
-            let (
-                dev,
-                ino,
-            ) = driver_call.stat_dir(root, clone(run.member))
-                ?=> |_| TestProblem(1, "member moved during planning")
-            if current.capture != run.capture || run.location != "\(dev):\(ino)" {
-                return Error(TestProblem(1, "workspace changed during test planning"))
-            }
-        }
-    }
-    let source = evaluator.remote_test_client_plan.digest(take revisions)
-    Ok((
-        evaluator.remote_test_client_plan.checked_graph(
-            source,
-            launch,
-            list.is_empty(fixtures),
-            take rows,
-        ),
-        take runs,
-    ))
 }

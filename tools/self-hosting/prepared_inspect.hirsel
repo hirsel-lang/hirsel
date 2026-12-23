@@ -690,6 +690,208 @@ fn reference_answer(
     Ok(render.Output(status: 0, out: take out, err: ""))
 }
 
+fn checked_graph(
+    d: Dir,
+    e: driver_call.Backend,
+    path: String,
+    opts: TestOptions,
+    fixtures: List[String],
+    launch: String,
+    mut observed: prepared_run.Observed,
+) -> Result[(evaluator.remote_test_client_plan.Graph, List[FrozenTests]), TestFault] waits {
+    let dir = if is_root(path) {
+        d
+    } else if compiler_flags_core.absolute_test_package(path) {
+        let (
+            opened,
+            _,
+            _,
+        ) = driver_call.open_readonly_dir(clone(path))
+            ?=> |_| TestProblem(1u8, "cannot open package directory \(path)")
+        opened
+    } else {
+        host.open_dir(d, clone(path))
+            ?=> |_| TestProblem(1u8, "cannot open package directory \(path)")
+    }
+    if let Some(libraries) = view opts.packages.libraries {
+        matching_libraries(libraries) ?=> |why| TestProblem(1u8, clone(why))
+    }
+    let (
+        take raw,
+        synthetic,
+    ) = dep_edit_cli.read_manifest_or_convention(
+        dir,
+        ".", "\(path)/hirsel.hdata",
+        source.hdata.limits().bytes,
+    )
+        ?=> |why| TestProblem(1u8, take why)
+    let shown = "\(path)/hirsel.hdata"
+    let declared = driver_call.test_workspace_members(raw)
+        ?=> |why| TestProblem(1u8, dep_edit_core.manifest_refusal(shown, why))
+    let mut root = dir
+    let mut named = if is_root(path) {
+        clone(e)
+    } else {
+        prepared_run.within(e, path, ".", path)
+    }
+    let mut nested = false
+    let mut dirs: List[String] = []
+    if let Some(take names) = take declared {
+        if opts.workspace {
+            dirs = take names
+        } else if list.contains(names, ".") {
+            list.push(mut dirs, ".")
+        } else {
+            return Error(TestProblem(
+                1,
+                "workspace root requires --workspace or a member directory",
+            ))
+        }
+    } else {
+        let prefix = if is_root(path) {
+            ""
+        } else {
+            clone(path)
+        }
+        let enclosing = if synthetic {
+            None
+        } else {
+            find_enclosing_workspace(d, dir, prefix) ?=> |o| TestProblem(o.status, clone(o.err))
+        }
+        nested = option.is_some(enclosing)
+        let (base, take selected, up) = option.unwrap_or(take enclosing, (dir, ".", clone(prefix)))
+        root = base
+        named = prepared_run.within(e, up, selected, prefix)
+        if opts.workspace {
+            if selected == "." {
+                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+            }
+            let mut manifest: Bytes = []
+            std.file.read(root, mut manifest, "hirsel.hdata")
+                ?=> |_| TestProblem(1u8, "cannot read workspace manifest")
+            let Some(
+                take names,
+            ) = driver_call.test_workspace_members(manifest)
+                ?=> |why| TestProblem(1u8, clone(why)) else {
+                return Error(TestProblem(1, "--workspace requires a workspace manifest"))
+            }
+            dirs = take names
+        } else {
+            list.push(mut dirs, take selected)
+        }
+    }
+    let mut runs: List[FrozenTests] = []
+    let mut captures: List[Planned] = []
+    let mut checked = 0u64
+    let mut rows: List[evaluator.remote_test_client_plan.Member] = []
+    let mut revisions: List[(String, String)] = [
+        (
+            if opts.workspace {
+                "workspace"
+            } else {
+                "package"
+            },
+            "",
+        ),
+    ]
+    for key in fixtures {
+        list.push(mut revisions, ("fixture", clone(key)))
+    }
+    for name in dirs {
+        let mut diagnostic: Option[diagnostic.Diagnostic] = None
+        let captured = plan(
+            root,
+            e,
+            name,
+            driver_call.Tests(true),
+            opts.packages,
+            None,
+            mut diagnostic,
+        )
+            ?=> |o| TestProblem(o.status, site_paths.led(prepared_run.sites(named), o.err))
+        let revision = std.sha256.hex(captured.capture)
+        let (
+            take row,
+            cases,
+            take groups,
+            take covering,
+        ) = prepared_run.discover_tests(
+            named,
+            captured.capture,
+            revision,
+            name,
+            fixtures,
+            opts,
+            mut observed,
+        )?
+        let (
+            dev,
+            ino,
+        ) = driver_call.stat_dir(root, clone(name))
+            ?=> |_| TestProblem(1u8, "cannot identify \(name)")
+        list.push(mut revisions, (clone(name), take revision))
+        let directory = if nested || name == "." {
+            clone(path)
+        } else if is_root(path) {
+            clone(name)
+        } else {
+            "\(path)/\(name)"
+        }
+        list.push(
+            mut runs,
+            FrozenTests(
+                member: clone(name),
+                capture: clone(captured.capture),
+                names: clone(row.names),
+                location: "\(dev):\(ino)",
+                directory: take directory,
+                cases: cases,
+                groups: take groups,
+                covering: take covering,
+                rebound: None,
+                recorded: [],
+                sites: prepared_run.sites(named),
+            ),
+        )
+        list.push(mut rows, take row)
+        list.push(mut captures, take captured)
+    }
+    for take first in take captures {
+        let run = view runs[checked]
+        checked += 1
+        let mut diagnostic: Option[diagnostic.Diagnostic] = None
+        let earlier = Some(take first)
+        let current = plan(
+            root,
+            e,
+            run.member,
+            driver_call.Tests(true),
+            opts.packages,
+            earlier,
+            mut diagnostic,
+        )
+            ?=> |o| TestProblem(o.status, clone(o.err))
+        let (
+            dev,
+            ino,
+        ) = driver_call.stat_dir(root, clone(run.member))
+            ?=> |_| TestProblem(1, "member moved during planning")
+        if current.capture != run.capture || run.location != "\(dev):\(ino)" {
+            return Error(TestProblem(1, "workspace changed during test planning"))
+        }
+    }
+    let source = evaluator.remote_test_client_plan.digest(take revisions)
+    Ok((
+        evaluator.remote_test_client_plan.checked_graph(
+            source,
+            launch,
+            list.is_empty(fixtures),
+            take rows,
+        ),
+        take runs,
+    ))
+}
+
 fn freeze_tests(
     d: Dir,
     e: driver_call.Backend,
@@ -699,9 +901,13 @@ fn freeze_tests(
     fixtures: List[String],
     opts: TestOptions,
     timeout: Option[u64],
+    mut observed: prepared_run.Observed,
 ) -> Result[(evaluator.remote_test_client_plan.Comparison, List[FrozenTests]), TestFault] waits {
     let launch = prepared_run.launch_identity(e, opts, timeout)
-    let (take head, take mut runs) = checked_graph(d, e, path, opts, fixtures, launch)?
+    let (
+        take head,
+        take mut runs,
+    ) = checked_graph(d, e, path, opts, fixtures, launch, mut observed)?
     let mut own: List[String] = []
     for row in head.members {
         for name in row.names {
@@ -780,7 +986,10 @@ fn freeze_tests(
                 }
             }
             if present {
-                let (take previous, _) = checked_graph(d, e, want, opts, fixtures, launch)?
+                let (
+                    take previous,
+                    _,
+                ) = checked_graph(d, e, want, opts, fixtures, launch, mut observed)?
                 if scope != evaluator.remote_test_client_plan.All {
                     scope = evaluator.remote_test_client_plan.Affected(clone(previous.revision))
                 }

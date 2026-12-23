@@ -525,44 +525,92 @@ fn explicit_request_store(
     Ok(Some(take cache))
 }
 
-fn discovered_tests(
+/// The options that decide a member's plan. Planning reads no others, and all of them
+/// are in the key of the plan it records.
+pub type PlanOptions {
+    root_limit: Option[u64],
+    tape: bool,
+    dirs: List[String],
+    grants: List[String],
+    doc: bool,
+    workspace: bool,
+    run_refusals: bool,
+    run_coverage: bool,
+}
+
+fn plan_options(opts: driver.TestOptions) -> PlanOptions {
+    PlanOptions(
+        root_limit: opts.inputs.root_limit,
+        tape: opts.tape != None,
+        dirs: clone(opts.dirs),
+        grants: clone(opts.grants),
+        doc: opts.doc,
+        workspace: opts.workspace,
+        run_refusals: opts.run_refusals,
+        run_coverage: opts.run_coverage,
+    )
+}
+
+// A member's row, whether it has cases to run, its groups and the tests that cover its runs.
+type MemberPlan = (evaluator.remote_test_client_plan.Member, bool, Map[String, u64], List[String])
+
+/// Plans a member's tests, or answers the plan recorded for exactly these inputs without
+/// reading the sources again.
+pub fn discover_tests(
     launcher: Launcher,
-    input: check.MemberInput,
-    shell: Bytes,
+    capture: Bytes,
     revision: String,
     member: String,
     fixtures: List[String],
     opts: driver.TestOptions,
-) -> Result[(List[String], Map[String, u64], List[String]), driver.TestFault] waits {
+    mut observed: Observed,
+) -> Result[MemberPlan, driver.TestFault] waits {
     let opened = if let Some(path) = view opts.inputs.store {
         discovery_store(launcher, path, opts.write)
     } else {
         default_discovery_store(launcher, opts.write)
     }
     let store = opened ?=> |why| driver.TestProblem(1u8, clone(why))
-    let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v3")
-    let mut fields: List[
-        (String, String),
-    ] = [
-        ("compiler", hex_lower(launcher.compiler)),
-        ("std", hex_lower(standard_pin())),
-        ("shell", hex_lower(shell_pin())),
-        ("native", compiler_flags_core.native_identity(opts.native)),
-        ("capture", clone(revision)),
-        ("member", clone(member)),
-    ]
-    if let Some(limit) = input.root_limit {
-        list.push(mut fields, ("root_limit", "\(limit)"))
-    }
-    if opts.doc {
-        list.push(mut fields, ("doc", "1"))
-    }
-    for name in fixtures {
-        list.push(mut fields, ("fixture", clone(name)))
-    }
-    let key = standalone
-        .sha256_bytes(string.as_bytes(evaluator.remote_test_client_plan.digest(take fields)))
-    let codec: std.codec.Codec[(List[String], Map[String, u64], List[String])] = std.codec.of()
+    let options = plan_options(opts)
+    let scope = standalone.sha256_bytes(b"hirsel.test.discovery.v4")
+    let inputs: std.codec.Codec[
+        (
+            (Bytes, Bytes, Bytes, String, String, List[String]),
+            (Option[u64], bool, List[String], List[String]),
+            (bool, bool, bool, bool),
+        ),
+    ] = std.codec.of()
+    // Naming every field makes an option missing from the key a compile error.
+    let PlanOptions(
+        root_limit: root_limit,
+        tape: tape,
+        dirs: dirs,
+        grants: grants,
+        doc: doc,
+        workspace: workspace,
+        run_refusals: run_refusals,
+        run_coverage: run_coverage,
+    ) = view options
+    let mut identity: Bytes = []
+    std.codec.encode(
+        inputs,
+        mut identity,
+        (
+            (
+                clone(launcher.compiler),
+                standard_pin(),
+                shell_pin(),
+                clone(revision),
+                clone(member),
+                clone(fixtures),
+            ),
+            (root_limit, tape, clone(dirs), clone(grants)),
+            (doc, workspace, run_refusals, run_coverage),
+        ),
+    )
+        ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
+    let key = standalone.sha256_bytes(identity)
+    let codec: std.codec.Codec[MemberPlan] = std.codec.of()
     if let Some((cache, _)) = view store {
         let hit = self_host.cache_lookup(cache, scope, key)
             ?=> |why| driver.TestProblem(1u8, clone(why))
@@ -573,34 +621,26 @@ fn discovered_tests(
             )
         }
     }
-    let m = read_target(launcher, input, shell) ?=> problem
-    let (
-        take names,
-        take groups,
-    ) = check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
-    let tests = (take names, take groups, covering_tests(input, m))
+    let row = plan_member(launcher, capture, revision, member, fixtures, options, mut observed)?
     if let Some((cache, true)) = view store {
         let mut data: Bytes = []
-        std.codec.encode(codec, mut data, tests)
+        std.codec.encode(codec, mut data, row)
             ?=> |_| driver.TestProblem(1u8, "cannot encode test discovery")
         let _ = self_host.cache_store(cache, scope, key, data)
             ?=> |why| driver.TestProblem(1u8, clone(why))
     }
-    Ok(take tests)
+    Ok(take row)
 }
 
-pub fn discover_tests(
+fn plan_member(
     launcher: Launcher,
     capture: Bytes,
     revision: String,
     member: String,
     fixtures: List[String],
-    opts: driver.TestOptions,
-) -> Result[
-    (evaluator.remote_test_client_plan.Member, bool, Map[String, u64], List[String]),
-    driver.TestFault,
-] waits {
-    let workspace = opts.workspace
+    opts: PlanOptions,
+    mut observed: Observed,
+) -> Result[MemberPlan, driver.TestFault] waits {
     let (
         mut input,
         _,
@@ -615,10 +655,17 @@ pub fn discover_tests(
     if opts.doc {
         doc_input(mut input, capture, member) ?=> problem
     }
+    observe_plan(mut observed, "plan")
     start_compile(launcher, member, capture) ?=> |why| driver.TestProblem(1, clone(why))
-    let found = discovered_tests(launcher, input, shell, revision, member, fixtures, opts)
+    let parsed = read_target(launcher, input, shell)
     generation_platform.end_compile("plan")
-    let (take names, take groups, take covering) = (take found)?
+    observe_plan(mut observed, "parse")
+    let m = (take parsed) ?=> problem
+    let (
+        take names,
+        take groups,
+    ) = check.discover_tests(input, m, fixtures) ?=> |why| driver.TestProblem(1, clone(why))
+    let covering = covering_tests(input, m)
     let prefix = if member == "." {
         ""
     } else {
@@ -655,49 +702,34 @@ pub fn discover_tests(
     }
     let mut edges: List[evaluator.remote_test_client_plan.Edge] = []
     for edge in meta.edges {
-        let binding = match view edge.binding {
+        let (local, base, path, root) = match view edge.binding {
             LocalBinding(
                 base: base,
                 path: path,
-            ) => evaluator.remote_test_client_plan.binding(
-                edge.alias,
-                edge.id,
-                edge.test_only,
-                workspace,
-                edge.authority,
-                base,
-                path,
-                if workspace {
+            ) => (
+                opts.workspace,
+                clone(base),
+                clone(path),
+                if opts.workspace {
                     ""
                 } else {
                     clone(revision)
                 },
             ),
-            PublishedBinding(
-                root: root,
-                archive: path,
-            ) => evaluator.remote_test_client_plan.binding(
-                edge.alias,
-                edge.id,
-                edge.test_only,
-                false,
-                edge.authority,
-                "",
-                path,
-                root,
-            ),
-            ToolchainBinding => evaluator.remote_test_client_plan.binding(
-                edge.alias,
-                edge.id,
-                edge.test_only,
-                false,
-                edge.authority,
-                "",
-                "",
-                "toolchain",
-            ),
+            PublishedBinding(root: root, archive: path) => (false, "", clone(path), clone(root)),
+            ToolchainBinding => (false, "", "", "toolchain"),
             OpenBinding => return Error(driver.TestProblem(1, "unresolved test dependency")),
         }
+        let binding = evaluator.remote_test_client_plan.binding(
+            edge.alias,
+            edge.id,
+            edge.test_only,
+            local,
+            edge.authority,
+            base,
+            path,
+            root,
+        )
         list.push(mut edges, take binding)
     }
     Ok((
