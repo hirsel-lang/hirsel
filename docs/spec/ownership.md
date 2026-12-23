@@ -935,7 +935,8 @@ observable except through cleanup.
 
 A **scoped** value (OWN-3) carries an **anchor set**: the places or regions it reads from.
 It may be bound, passed as an argument, matched, compared and `?`-propagated while its
-anchors are live and frozen. It may not be:
+anchors are live and frozen. `take` before a fresh scoped value leaves its anchor set as it
+is without the `take`. It may not be:
 
 - a type argument of a user-declared generic (built-in `Option`, `Result` and tuples
   accept it);
