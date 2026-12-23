@@ -7,7 +7,11 @@ candidate already carries the instant its tag binds, so it equals the record.
 from functools import lru_cache
 import hashlib
 import json
-from hdata import inventory_inputs, release_product, query
+import re
+import subprocess
+import tarfile
+from pathlib import Path
+from hdata import ROOT, inventory_inputs, release_product, query
 
 HOST_INVENTORY = 'hirsel-host.json'
 
@@ -48,14 +52,71 @@ def checksums(body):
     return query("checksums", body=body.decode("ascii"))
 
 
+def archive_notices(commit):
+    """Read the actual blobs, including when the controller is on a different commit."""
+    check(re.fullmatch('[0-9a-f]{40}', commit), "expected a full source commit")
+    required = {'LICENSE', 'NOTICES.md', 'NOTICES-aarch64.md', 'licenses/NOTICES.md',
+                'licenses/LICENSE.byte-search', 'licenses/LICENSE.crc32c', 'licenses/vendor/README.md',
+                'licenses/vendor/git/NOTICE', 'licenses/vendor/iroh/licenses/iroh-MIT',
+                'licenses/vendor/iroh/licenses/noq-MIT'}
+    native = 'tools/toolchain-dist/licenses/'
+    listing = subprocess.check_output(['git', 'ls-tree', '-rz', commit, '--', 'LICENSE',
+                                       'NOTICES.md', 'NOTICES-aarch64.md', 'licenses', native], cwd=ROOT)
+    paths = {}
+    for row in listing.rstrip(b'\0').split(b'\0'):
+        info, path = row.decode().split('\t', 1)
+        mode, kind, oid = info.split()
+        check(mode == '100644' and kind == 'blob', f"invalid notice source {path}")
+        name = path.replace(native, 'licenses/native/', 1) if path.startswith(native) else path
+        check(name not in paths, f"duplicate notice source {name}")
+        paths[name] = oid
+    check(required <= paths.keys(), f"missing notice sources: {sorted(required - paths.keys())}")
+    check(any(name.startswith('licenses/native/') for name in paths), "missing native licences")
+    blobs = subprocess.check_output(['git', 'cat-file', '--batch'], cwd=ROOT,
+                                    input=''.join(oid + '\n' for oid in paths.values()).encode())
+    result = {}
+    offset = 0
+    for name, oid in paths.items():
+        end = blobs.index(b'\n', offset)
+        actual, kind, size = blobs[offset:end].decode().split()
+        check(actual == oid and kind == 'blob' and int(size) > 0, f"invalid notice blob {name}")
+        result[name] = blobs[end + 1:end + 1 + int(size)]
+        offset = end + 2 + int(size)
+    return result
+
+
+def check_notices(path, notices, *, seed=False):
+    seen = set()
+    with tarfile.open(path, 'r|gz') as archive:
+        for member in archive:
+            name = member.name.removeprefix('./')
+            check(member.offset_data + member.size <= MAX_HOST_EXPANDED_BYTES, "oversized archive")
+            check(not seed or member.isdir() or member.isreg(), f"unexpected native seed member: {name}")
+            if name in notices:
+                check(name not in seen and member.isreg() and member.size == len(notices[name])
+                      and archive.extractfile(member).read() == notices[name], f"invalid notice {name}")
+                seen.add(name)
+            elif name.startswith('licenses/') or name == 'licenses':
+                check(member.isdir(), f"unexpected notice {name}")
+            else:
+                check('..' not in Path(name).parts and not name.startswith('/'), f"unsafe member {name}")
+    check(seen == notices.keys(), f"missing notices: {sorted(notices.keys() - seen)}")
+
+
 def hosts(tag, commit, directory, sums, qualified):
     """Host entries for `qualified` ({host: archive digest}) and the asset names they use."""
     plan = query("qualified-hosts", tag=tag, sums=sums, qualified=qualified)
     product = release_product()
+    notices = archive_notices(commit)
+    expected = {name: hashlib.sha256(body).hexdigest() for name, body in notices.items()}
     for entry in plan["hosts"]:
         entry.update(query("archive-targets", directory=directory, tag=tag, commit=commit,
-                           path=entry["name"], digest=entry["sha256"],
+                           path=entry["name"], digest=entry["sha256"], notices=expected,
                            **inventory_inputs(product, entry["host"])))
+        companion = f"hirsel-fixtures-{tag}-{entry['host']}.tar.gz"
+        if companion in sums:
+            check(sha(directory / companion) == sums[companion], f"changed fixture {companion}")
+            check_notices(directory / companion, notices)
     return plan["hosts"], set(plan["used"])
 
 

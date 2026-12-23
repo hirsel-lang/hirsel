@@ -300,6 +300,21 @@ files and vendored texts offline. Packaging refuses a stale record or an
 unclassified file. Distribute the whole prefix
 including the `notices/` directory.
 
+The host, fixture, kit and bootstrap archives also carry `LICENSE`, both
+notice records and `licenses/` at the archive root. The packer reads the
+texts from the named commit, including the native texts under
+`licenses/native/`. Qualification checks their bytes in the archives.
+
+On Linux, pack each staged seed generation with the same full source commit.
+Use `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` or
+`aarch64-apple-darwin` as the target. The stage must already contain
+`revision` with that commit and a newline. Compare the archives byte for byte.
+
+```sh
+tools/toolchain-dist/pack-release seed "$target" "$commit" "$stage" "$archive"
+tools/toolchain-dist/pack-release check-notices "$commit" "$archive"
+```
+
 The manifest records license text paths and hashes, source and build-input
 hashes, and every bundled file's hash. It has no timestamps, checkout paths or host identifiers. Notice
 collection checks that existing file bytes did not change; compiler identity,

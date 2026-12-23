@@ -262,8 +262,11 @@ def canary(op, args):
 
 def catalog(op, args):
     import io
+    import release_record
     from types import SimpleNamespace
 
+    release_record.archive_notices = lambda _: {'LICENSE': Path('source-license').read_bytes(),
+                                                'licenses/NOTICES.md': b'Attribution'}
     product = hdata.release_product()
     root = Path.cwd()
     tool = Path(os.environ['HIRSEL_RELEASE_TOOL'])

@@ -11,12 +11,14 @@ import shutil
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import zlib
 
 from hdata import ROOT, emulator, host_target, inventory_at, query, release_product
 from release_queue import sync_directory, write_json
-from release_record import MAX_HOST_ARCHIVE_BYTES, MAX_HOST_EXPANDED_BYTES, HOST_INVENTORY, check, sha
+from release_record import (MAX_HOST_ARCHIVE_BYTES, MAX_HOST_EXPANDED_BYTES, HOST_INVENTORY,
+                            archive_notices, check, check_notices, sha)
 
 ASSET = 'hirsel-{tag}-{target}.tar.gz'
 FIXTURE_ASSET = 'hirsel-fixtures-{tag}-{target}.tar.gz'
@@ -176,7 +178,73 @@ def stage_companion(prefix, companion, release, target, revision, digest):
     shutil.copyfile(companion / pair, prefix / pair)
 
 
+def stage_notices(directory, notices):
+    for name, data in notices.items():
+        path = directory / name
+        check(path.resolve() == path, f"linked notice path {name}")
+        if path.exists():
+            check(path.is_file() and path.read_bytes() == data, f"changed notice {name}")
+            continue
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('xb') as stream:
+            stream.write(data)
+        path.chmod(0o400)
+
+
+def pack_bootstrap(kind, target, commit, stage, output):
+    stage = stage.resolve()
+    check(not output.resolve().is_relative_to(stage), 'output must be outside the stage')
+    notices = archive_notices(commit)
+    if kind == 'seed':
+        members = ['hirsel', 'revision', 'lib', 'runtime', 'toolchain'] if target == 'aarch64-apple-darwin' else [
+            'hirsel', 'revision', 'core-packages', 'toolchain']
+        check((stage / 'revision').read_bytes() == (commit + '\n').encode(), 'wrong seed revision')
+        check((stage / 'hirsel').is_file() and os.access(stage / 'hirsel', os.X_OK), 'missing seed executable')
+        for name in members[2:]:
+            check((stage / name).is_dir(), f"missing seed directory {name}")
+    else:
+        members = ['.']
+    env = dict(os.environ, LC_ALL='C')
+    env.pop('TAR_OPTIONS', None)
+    env.pop('GZIP', None)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        work = Path(tmp).resolve()
+        overlay = work / 'overlay'
+        overlay.mkdir()
+        stage_notices(overlay, notices)
+        for directory in overlay.rglob('*'):
+            if directory.is_dir():
+                directory.chmod(0o700)
+        path = work / 'archive.tar.gz'
+        command = ['tar', '--format=gnu', '--sort=name', '--owner=0', '--group=0', '--numeric-owner',
+                   '--mtime=@0', '-cf', '-', '-C', stage, *members, '-C', overlay,
+                   *sorted(p.name for p in overlay.iterdir())]
+        with path.open('xb') as out, subprocess.Popen(command, stdout=subprocess.PIPE, env=env) as tar:
+            with tar.stdout:
+                subprocess.run(['gzip', '-n', '-9'], stdin=tar.stdout, stdout=out, env=env, check=True)
+            if tar.wait():
+                raise subprocess.CalledProcessError(tar.returncode, command)
+        verify_archive_size(path, target)
+        check_notices(path, notices, seed=kind == 'seed')
+        path.replace(output)
+
+
 def main():
+    if sys.argv[1:2] in (['seed'], ['kit'], ['check-notices']):
+        parser = argparse.ArgumentParser(prog=f'pack-release {sys.argv[1]}')
+        if sys.argv[1] == 'check-notices':
+            parser.add_argument('commit')
+            parser.add_argument('archive', type=Path)
+            args = parser.parse_args(sys.argv[2:])
+            return check_notices(args.archive, archive_notices(args.commit))
+        parser.add_argument('target', choices=['x86_64-unknown-linux-gnu', 'aarch64-unknown-linux-gnu',
+                                              'aarch64-apple-darwin'] if sys.argv[1] == 'seed' else
+                            ['linux-x86_64', 'linux-arm64', 'darwin-arm64'])
+        parser.add_argument('commit')
+        parser.add_argument('stage', type=Path)
+        parser.add_argument('output', type=Path)
+        args = parser.parse_args(sys.argv[2:])
+        return pack_bootstrap(sys.argv[1], args.target, args.commit, args.stage, args.output)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prefix', type=Path, required=True)
     parser.add_argument('--linux-target', help='Linux archive host triple, when packaging a cross-built prefix')
@@ -234,9 +302,13 @@ def main():
             companion = work / 'fixtures'
             stage_companion(prefix, companion, args.release, target, revision, build['hirsel_sha256'])
             assets.append((companion, FIXTURE_ASSET))
+        notices = archive_notices(revision)
         for directory, pattern in assets:
+            stage_notices(directory, notices)
             path = work / pattern.format(tag=args.release, target=target)
             pack_asset(directory, path, pattern, target, archive_cache=args.archive_cache)
+            if pattern == FIXTURE_ASSET:
+                check_notices(path, notices)
         for _, pattern in assets:
             name = pattern.format(tag=args.release, target=target)
             (work / name).replace(output / name)
@@ -245,5 +317,5 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, tarfile.TarError, subprocess.CalledProcessError) as error:
         sys.exit(f'pack-release: {error}')

@@ -44,7 +44,7 @@ if [[ ${1:-} == --kit ]]; then
             test -x "${1:?expected kit for $host}/$program"
             install -Dm500 "$1/$program" "$work/$host/$program"
         done
-        tar -C "$work/$host" -czf "$work/$host.tar.gz" hirsel-sdk-dist hirsel-release
+        python3 -B tools/toolchain-dist/pack-release kit "$host" "$commit" "$work/$host" "$work/$host.tar.gz"
     done
     cd "$work"
     echo 'pkg_v1.Workspace(members: ["ci/projection","ci/tooling","ci/check","distribution/kit"])' >hirsel.hdata

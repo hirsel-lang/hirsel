@@ -1,5 +1,7 @@
 # Third-party notices
 
+See [vendored libraries](vendor/README.md) for their licences and notices.
+
 Hirsel adapts code and test vectors from the sources below. Each is used under
 the license named in its row; the license texts follow once each.
 
