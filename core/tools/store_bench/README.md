@@ -85,4 +85,5 @@ store_bench read --profile release --host /tmp/store-bench-host
 store_bench omap --profile dev --host "$PWD/target/store-bench/host" --benchmarks ../hirsel-benchmarks
 ```
 
-Run `hirsel test . --all --grant Fs` from `core/tools/store_bench` so the fixture grant resolves.
+Run `hirsel test core/tools/store_bench --all --grant Fs` from the repository root so the fixture grant
+resolves.
