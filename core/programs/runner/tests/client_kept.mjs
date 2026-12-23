@@ -56,7 +56,7 @@ export function keptLaws({runtime, setup, ready, settle, wire}) {
     try { await d.storage.write(state); } finally { await lease.release(); }
   };
   const tests = {};
-  const cleanup = async () => { for (const dir of roots.splice(0)) await rm(dir, {recursive: true, force: true}); };
+  const cleanup = async () => { for (const dir of roots.splice(0)) await rm(dir, {recursive: true, force: true}); delete crypto.subtle.digest; };
 
   tests.kept_pin_refresh_and_strict_tokens = async () => {
     try {
@@ -421,12 +421,18 @@ export function keptLaws({runtime, setup, ready, settle, wire}) {
   const pinnable = {tag: 'Pinnable', maxBytes: 4096n};
   const spec = (retention = pinnable) => ({query: {want: query, slots: [{name: 0}], retention}, args: undefined, codec: {}});
   const read = handle => [handle.value(), handle.get(0, bytes(1)), handle.get(0, bytes(2))];
+  // The kept-store operations and digests the client has started and that have not ended.
+  const busy = new Set();
+  const track = work => { const done = () => busy.delete(work); busy.add(work); work.then(done, done); return work; };
+  const tracked = driver => new Proxy(driver, {get: (target, name) =>
+    typeof target[name] === 'function' ? (...args) => track(target[name](...args)) : target[name]});
   async function host({kept = true, release = releaseOne, storage, offline = true, prepare} = {}) {
     const dir = await mkdtemp(join(tmpdir(), 'hirsel-kept-'));
     roots.push(dir);
+    crypto.subtle.digest = (...args) => track(SubtleCrypto.prototype.digest.apply(crypto.subtle, args));
     const h = await setup(storage, {wants: [want, query], kinds: ['transact', 'query'], ...(release && {offline: {release}}),
       prepare: server => { server.revision = new Uint8Array(32).fill(5); prepare?.(server); }});
-    if (kept && !storage) { h.storage.durability = 'crash'; h.storage.kept = new runtime.NodeKept(dir, join(dir, 'images'), 1 << 12); }
+    if (kept && !storage) { h.storage.durability = 'crash'; h.storage.kept = tracked(new runtime.NodeKept(dir, join(dir, 'images'), 1 << 12)); }
     if (offline) await ready(h);
     h.dir = dir;
     return h;
@@ -450,8 +456,11 @@ export function keptLaws({runtime, setup, ready, settle, wire}) {
     await h.client.kept.setOffline(h.caller, 'allow');
     return {h, ...v, pin};
   }
-  // Kept reads touch the disk, so a reopen lands after real time rather than after a few turns.
-  const disk = async () => { for (let i = 0; i < 10; i++) { await new Promise(resolve => setTimeout(resolve, 5)); await settle(); } };
+  // Kept reads touch the disk, so a reopen lands once every operation it started has ended.
+  const disk = async () => {
+    await settle();
+    while (busy.size) { await Promise.allSettled(busy); await settle(); }
+  };
   const lose = async h => { h.server.close(h.server.sockets.at(-1), 1006, ''); await disk(); };
   const headers = async h => (await new runtime.NodeKept(h.dir, join(h.dir, 'images'), 1 << 12).headers()).map(([k]) => k);
 
