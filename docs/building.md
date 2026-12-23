@@ -199,7 +199,9 @@ version. [Workspace resolution](spec/packages.md#5-resolution)
 ## Build and run
 
 `hirsel build DIR -o OUT` builds a native executable from the definitions that
-`main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it.
+`main` reaches. `hirsel run DIR [-- arguments...]` builds and runs it. What follows
+`--` reaches the program byte for byte, so it need not be UTF-8 when `main` takes `RawArgs`
+([PROG-3](spec/programs.md#prog-3-entry)).
 Use `--release` to omit the stack frame of a leaf function that cannot fail, calls
 nothing and uses no stack. Profilers and debuggers unwind through such a leaf with its
 call frame information. Release and development builds share the saved code of every other
