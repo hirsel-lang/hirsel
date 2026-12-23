@@ -665,6 +665,8 @@ a parameter by position, the result, the marks, or the kind.
 A result's written anchors ([OWN-20](ownership.md#own-20-scoped-results-name-their-anchor))
 are part of it. A callable type may name a parameter so that a later type can refer to it.
 Such a name belongs to that callable's header, even if an enclosing formal has the same name.
+A callable type with no anchor on its result promises a result of the caller's own, so a function
+that lends its result (`-> View[T] in p`) does not fit it: pass one that returns a `clone`.
 A callable's scoped result must name a region anchor; an unanchored scoped result is refused
 at the written result type (OWN-20).
 A parameter's mode is unmarked, `mut`, `take`, `bytes` or `steps`, so a function with a `bytes`
@@ -700,6 +702,12 @@ fn apply(f: fn(u64) -> scoped fn(u64) -> u64, a: u64) -> u64 { let g = f(a); g(1
 ```hirsel
 fn keep(take s: String) -> fn() -> u64 { fn() -> u64 { string.byte_len(s) } }
                                                           // refused: LANG-13, captures s
+```
+```hirsel
+type T { name: String }
+fn name(t: T) -> View[String] in t { view t.name }
+fn size(t: T, f: fn(T) -> String) -> u64 { string.byte_len(f(t)) }
+fn f(t: T) -> u64 { size(t, name) }                       // refused: LANG-13, name lends its result
 ```
 
 ### LANG-14: Captures
