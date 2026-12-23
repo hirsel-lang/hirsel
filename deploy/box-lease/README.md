@@ -130,9 +130,11 @@ exec tar -czf - -C "kits/$2" "$1" "$1.inputs"
 ```
 
 The controller checks every file of the kit it receives, and refuses one built
-from other inputs than its own `hirsel-perf` names. After an update that changes
-a kit recipe, install it on both hosts. `hirsel-perf bundle` runs on the build
-host too.
+from other inputs than its own `hirsel-perf` names. The compiler in
+`install-kit` is one of them, so a kit is used again only while the compiler it
+came from is installed. After an update that changes a kit recipe or that
+compiler, install the same version and compiler on both hosts. `hirsel-perf
+bundle` runs on the build host too.
 
 Ten failed starts in five minutes trip the unit's start limit, which also
 stops the path unit. After fixing the cause, run

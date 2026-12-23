@@ -1,6 +1,7 @@
 // Staged kits. Every consumer (the nightly flight, a queued build, `run` and `kit`) takes
 // kits/SHA/FAMILY from ensure_kit, which hands out only a tree that still matches its manifest
-// and the inputs it was built from, and builds any other tree again.
+// and the inputs it was built from, and builds any other tree again. The compiler is one of those
+// inputs: a commit staged from another seed is another toolchain, and its kits are other kits.
 
 /// How long a run waits for the kit or box lock another one holds: longer than one cold
 /// compiler cycle and kit build.
@@ -176,16 +177,83 @@ fn recipe(k: registry.Kit) -> String {
     std.sha256.hex(string.as_bytes(text))
 }
 
-/// What a staged kit was built from, kept beside it as kits/SHA/FAMILY.inputs and written
-/// after the kit itself: a kit without its exact receipt is not one to measure.
-pub fn kit_receipt(k: registry.Kit, sha: String, manifest: String) -> String {
-    let benchmarks = pick(needs_benchmarks(k), registry.BENCHMARKS_PIN, "none")
-    "hirsel.perf.kit-inputs 1\nkit \(k.family)\nsource \(sha)\nbenchmarks \(benchmarks)\nrecipe \(recipe(k))\nmanifest \(manifest)\n"
+/// The compiler that stages every commit's toolchain: the kit this program was installed with.
+pub const SEED: String = "install-kit/hirsel"
+
+const COMPILER_MAX: u64 = 268435456u64
+
+/// A commit's staged compiler: the digest of the seed that staged it and its own.
+type Compiler: key {
+    seed: String,
+    toolchain: String
 }
 
-/// Why the tree at `at` cannot be measured, or None when it is the kit its receipt describes.
-/// Every file is hashed.
-fn unusable(env: Env, k: registry.Kit, sha: String, at: String) -> Option[String] waits {
+fn seed_digest(env: Env) -> Result[String, Fail] waits {
+    Ok(std.sha256.hex(read_bytes(env.data, SEED, COMPILER_MAX)?))
+}
+
+/// What a toolchain was staged from and the compiler that came out. DATA/toolchain.inputs
+/// describes DATA/toolchain. kits/SHA/toolchain.inputs names the compiler a commit's kits need
+/// once DATA/toolchain holds another commit, and goes when they go.
+fn toolchain_receipt(sha: String, c: Compiler) -> String {
+    "hirsel.perf.toolchain-inputs 1\nsource \(sha)\nseed \(c.seed)\ntoolchain \(c.toolchain)\n"
+}
+
+/// The compiler a receipt names.
+fn receipt_compiler(text: String, seed: String) -> Compiler {
+    let mut toolchain = string.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        if let Some(digest) = string.strip_prefix(line, "toolchain ") {
+            toolchain = string.from(digest)
+        }
+        at = next
+    }
+    Compiler(seed: clone(seed), toolchain: take toolchain)
+}
+
+/// The compiler `seed` staged `sha` as, by the receipt at `name`, or None when that receipt is
+/// missing or of another commit or seed.
+fn recorded(
+    env: Env,
+    name: String,
+    sha: String,
+    seed: String,
+) -> Result[Option[Compiler], Fail] waits {
+    let Some(text) = read_text(env.data, name, 4096u64)? else {
+        return Ok(None)
+    }
+    let c = receipt_compiler(text, seed)
+    if text != toolchain_receipt(sha, c) {
+        return Ok(None)
+    }
+    Ok(Some(c))
+}
+
+/// Names the compiler that kits of `sha` are built with. Kits of another one are stale from here.
+fn record_compiler(env: Env, sha: String, c: Compiler) -> Result[(), Fail] waits {
+    if recorded(env, "kits/\(sha)/toolchain.inputs", sha, c.seed)? == Some(clone(c)) {
+        return Ok(())
+    }
+    put(subdir(env.data, "kits/\(sha)")?, "toolchain.inputs", toolchain_receipt(sha, c))
+}
+
+/// What a staged kit was built from, kept beside it as kits/SHA/FAMILY.inputs and written
+/// after the kit itself: a kit without its exact receipt is not one to measure.
+fn kit_receipt(k: registry.Kit, sha: String, c: Compiler, manifest: String) -> String {
+    let benchmarks = pick(needs_benchmarks(k), registry.BENCHMARKS_PIN, "none")
+    "hirsel.perf.kit-inputs 2\nkit \(k.family)\nsource \(sha)\nseed \(c.seed)\ntoolchain \(c.toolchain)\nbenchmarks \(benchmarks)\nrecipe \(recipe(k))\nmanifest \(manifest)\n"
+}
+
+/// Why the tree at `at` cannot be measured, or None when it is the kit its receipt describes,
+/// built with the compiler that `seed` stages at `sha`. Every file is hashed.
+fn unusable(
+    env: Env,
+    k: registry.Kit,
+    sha: String,
+    seed: String,
+    at: String,
+) -> Option[String] waits {
     let dir = match std.dir.narrow(env.data, at) {
         Ok(d) => d,
         Error(NotFound) => return Some(string.from("missing")),
@@ -201,10 +269,10 @@ fn unusable(env: Env, k: registry.Kit, sha: String, at: String) -> Option[String
         return Some("corrupt: \(host.bundle.bundle_error_text(e))")
     }
     match read_text(env.data, "\(at).inputs", 4096u64) {
-        Ok(Some(r)) => if r == kit_receipt(k, sha, digest) {
-            None
-        } else {
-            Some(string.from("stale: built from other inputs"))
+        Ok(Some(r)) => match recorded(env, "kits/\(sha)/toolchain.inputs", sha, seed) {
+            Ok(Some(c)) if r == kit_receipt(k, sha, c, digest) => None,
+            Ok(_) => Some(string.from("stale: built from other inputs")),
+            Error(f) => Some("corrupt: \(fail_text(f))"),
         },
         Ok(None) => Some(string.from("partial: no input receipt")),
         Error(f) => Some("corrupt: \(fail_text(f))"),
@@ -215,17 +283,28 @@ fn unusable(env: Env, k: registry.Kit, sha: String, at: String) -> Option[String
 /// now from the commit, the pinned benchmarks and the commit's own toolchain, and renamed into
 /// place whole. A deployment that names a kit builder has it built there.
 fn ensure_kit(env: Env, family: String, sha: String) -> Result[Staged, Fail] waits {
-    let Some(k) = registry.kit(family) else {
-        return Error(Invalid(
-            "no native kit recipe for \(family); kits: \(registry.kit_families())",
-        ))
-    }
+    let k = known_kit(family)?
     if !model.wire.is_commit(sha) {
         return Error(Invalid("\(sha) is not a commit"))
     }
     let held = hold_kits(env)?
-    let at = "kits/\(sha)/\(family)"
-    let Some(why) = unusable(env, k, sha, at) else {
+    held_kit(env, k, sha)
+}
+
+fn known_kit(family: String) -> Result[registry.Kit, Fail] {
+    match registry.kit(family) {
+        Some(k) => Ok(k),
+        None => Error(Invalid(
+            "no native kit recipe for \(family); kits: \(registry.kit_families())",
+        )),
+    }
+}
+
+/// ensure_kit for a caller that holds the kit lock.
+fn held_kit(env: Env, k: registry.Kit, sha: String) -> Result[Staged, Fail] waits {
+    let at = "kits/\(sha)/\(k.family)"
+    let seed = seed_digest(env)?
+    let Some(why) = unusable(env, k, sha, seed, at) else {
         return Ok(Staged(at: at, how: "verified, reused"))
     }
     sweep_kits(env)?
@@ -235,13 +314,12 @@ fn ensure_kit(env: Env, family: String, sha: String) -> Result[Staged, Fail] wai
         if needs_benchmarks(k) {
             checkout_at(env, BENCHMARKS, registry.BENCHMARKS_PIN)?
         }
-        toolchain(env, sha)?
     }
     let mut work = string.with_capacity(64)
     string.push(mut work, "kit-build-")
     let _ = std.dir.create_temp(env.data, mut work)
         ?=> |e| Unavailable("kit workspace: \(host.durable.io_text(e))")
-    let result = publish_kit(env, builder, k, sha, work, at)
+    let result = publish_kit(env, builder, k, sha, seed, work, at)
     std.dir.remove_all(env.data, work)
         ?=> |e| Unavailable("remove \(work): \(host.durable.io_text(e))")
     result?
@@ -264,16 +342,18 @@ fn builder_of(env: Env) -> Result[Option[(String, control.plan.Remote)], Fail] w
     }
 }
 
-/// Has `remote` build the kit and unpacks it as `work`/kit. Its receipt must be the one this
-/// program would write for the same tree, so another recipe or commit is refused.
+/// Has `remote` build the kit, unpacks it as `work`/kit and returns the compiler that built it.
+/// Its receipt must be the one this program would write for the same tree, so another recipe,
+/// commit or seed is refused.
 fn fetch_kit(
     env: Env,
     id: String,
     remote: control.plan.Remote,
     k: registry.Kit,
     sha: String,
+    seed: String,
     work: String,
-) -> Result[(), Fail] waits {
+) -> Result[Compiler, Fail] waits {
     let mut to = clone(remote)
     if let Some(program) = remote.kits {
         to.entry = clone(program)
@@ -320,9 +400,11 @@ fn fetch_kit(
         host.bundle.MANIFEST_BYTES_MAX,
     )?
     let digest = std.sha256.hex(string.as_bytes(manifest))
-    if need_text(dir, "\(k.family).inputs", 4096u64)? != kit_receipt(k, sha, digest) {
+    let receipt = need_text(dir, "\(k.family).inputs", 4096u64)?
+    let compiler = receipt_compiler(receipt, seed)
+    if receipt != kit_receipt(k, sha, compiler, digest) {
         return Error(Producer(
-            "\(id) built the \(k.family) kit from other inputs; install this hirsel-perf there",
+            "\(id) built the \(k.family) kit from other inputs; install this hirsel-perf there with the same compiler",
         ))
     }
     let got = std.dir.narrow(dir, k.family) ?=> |_| Producer("\(id) sent no \(k.family) kit")
@@ -332,7 +414,7 @@ fn fetch_kit(
         ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
     let _ = std.file.remove(dir, "kit/\(host.bundle.MANIFEST_NAME)")
         ?=> |e| Unavailable("unpack \(k.family): \(host.durable.io_text(e))")
-    Ok(())
+    Ok(compiler)
 }
 
 /// Puts a checkout the controller owns at `sha`, restoring whatever an interrupted checkout
@@ -362,12 +444,17 @@ fn publish_kit(
     builder: Option[(String, control.plan.Remote)],
     k: registry.Kit,
     sha: String,
+    seed: String,
     work: String,
     at: String,
 ) -> Result[(), Fail] waits {
-    match builder {
-        Some((id, remote)) => fetch_kit(env, id, remote, k, sha, work)?,
-        None => build_kit(env, k, sha, work)?,
+    let compiler = match builder {
+        Some((id, remote)) => fetch_kit(env, id, remote, k, sha, seed, work)?,
+        None => {
+            let c = toolchain(env, sha, seed)?
+            build_kit(env, k, sha, work)?
+            c
+        },
     }
     let built = "\(work)/kit"
     let kit = std.dir.narrow(env.data, built) ?=> |_| Invalid("cannot open \(built)")
@@ -386,7 +473,8 @@ fn publish_kit(
     let commit = subdir(env.data, "kits/\(sha)")?
     core.host.rename_dir(env.data, built, at)
         ?=> |e| Unavailable("publish \(at): \(host.durable.io_text(e))")
-    put(commit, "\(k.family).inputs", kit_receipt(k, sha, digest))
+    record_compiler(env, sha, compiler)?
+    put(commit, "\(k.family).inputs", kit_receipt(k, sha, compiler, digest))
 }
 
 /// The manifest of a built kit tree: every regular file in byte order of its path. A link or
@@ -428,16 +516,20 @@ pub fn kit_manifest(
     )))
 }
 
-/// The per-commit toolchain every kit builds with: DATA/toolchain, staged from the controller
-/// checkout at `sha` by the checkout's compiler cycle and recorded in
-/// DATA/toolchain/revision. Its compiler and its launcher, Tasks and Exec shells are all the
-/// commit's own, so a kit image runs the commit's runtime. One staged from the same revision
-/// is kept. A new one replaces the old by rename, so a build sees either toolchain whole; a
-/// commit that cannot be staged fails with the cycle's reason and leaves the old one in place.
-fn toolchain(env: Env, sha: String) -> Result[(), Fail] waits {
-    if let Some(r) = read_text(env.data, "toolchain/revision", 128u64)? {
-        if string.trim(r) == sha {
-            return Ok(())
+/// The per-commit toolchain every kit builds with: DATA/toolchain, staged by `seed` from the
+/// controller checkout at `sha` with the checkout's compiler cycle. Its compiler and its launcher,
+/// Tasks and Exec shells are all the commit's own, so a kit image runs the commit's runtime. One
+/// that the same seed staged from the same commit is kept. A new one replaces the old by rename,
+/// so a build sees either toolchain whole; a commit that cannot be staged fails with the cycle's
+/// reason and leaves the old one in place.
+fn toolchain(env: Env, sha: String, seed: String) -> Result[Compiler, Fail] waits {
+    if let Some(c) = recorded(env, "toolchain.inputs", sha, seed)? {
+        // The receipt outlives a toolchain that was moved away or cut short.
+        if let Ok(image) = read_bytes(env.data, "toolchain/hirsel", COMPILER_MAX) {
+            if std.sha256.hex(image) == c.toolchain {
+                record_compiler(env, sha, c)?
+                return Ok(c)
+            }
         }
     }
     let staged = "\(CHECKOUT)/\(TOOLCHAIN_STAGE)"
@@ -457,7 +549,11 @@ fn toolchain(env: Env, sha: String) -> Result[(), Fail] waits {
     core.host.rename_dir(env.data, staged, "toolchain")
         ?=> |e| Unavailable("install toolchain: \(host.durable.io_text(e))")
     absent(std.dir.remove_all(env.data, "toolchain.old"), "remove toolchain.old")?
-    Ok(())
+    let image = read_bytes(env.data, "toolchain/hirsel", COMPILER_MAX)?
+    let c = Compiler(seed: clone(seed), toolchain: std.sha256.hex(image))
+    put(env.data, "toolchain.inputs", toolchain_receipt(sha, c))?
+    record_compiler(env, sha, c)?
+    Ok(c)
 }
 
 /// The compiler-cycle argv: python3 writes no bytecode into the checkout.

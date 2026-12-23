@@ -2293,3 +2293,131 @@ fn only_old_kits_beyond_the_newest_are_removed() -> Result[(), String] {
     assert(list.is_empty(commands.stale_kits(burst, now)))
     Ok(())
 }
+
+/// The words of one launch, each a little-endian u32 length and its bytes.
+fn launch_words(raw: Bytes) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while at + 4 <= list.len(raw) {
+        let mut n = 0u64
+        for i in 0u64 .. 4 {
+            n = n * 256 + int.widen(raw[at + 3 - i])
+        }
+        at += 4
+        let mut word: Bytes = list.with_capacity(n)
+        for b in list.slice(raw, at, at + n) {
+            list.push(mut word, b)
+        }
+        list.push(mut out, result.unwrap(string.from_utf8(take word)))
+        at += n
+    }
+    out
+}
+
+fn stored(d: Dir, name: String) -> String waits {
+    let mut raw: Bytes = list.new()
+    match std.file.read_bounded(d, mut raw, name, 4096) {
+        Ok(()) => result.unwrap(string.from_utf8(take raw)),
+        Error(_) => string.new(),
+    }
+}
+
+fn store(d: Dir, name: String, text: String) waits {
+    result.unwrap(std.file.write(d, name, string.as_bytes(text)))
+}
+
+/// One build host's programs over `d`. A staged compiler names the seed and the commit that made
+/// it, and an archive holds the compiler of the tree it packs. Returns how often a toolchain was
+/// staged.
+fn build_programs(take port: Served[ExecOp], d: Dir) -> u64 waits {
+    let mut served = take port
+    let mut next = 1u64
+    let mut staged = 0u64
+    let mut commit = string.new()
+    loop {
+        let Some(take call) = provide.next(mut served) else {
+            return staged
+        }
+        let reply: ExecReply = match provide.exec_op(call) {
+            Spawn(program: p, args: a, env: _, dir: _, path: _, io: _) => {
+                let mut name: Bytes = list.with_capacity(p)
+                provide.payload(call, 0, mut name)
+                let mut raw: Bytes = list.with_capacity(a)
+                provide.payload(call, 1, mut raw)
+                let words = launch_words(raw)
+                let program = result.unwrap(string.from_utf8(take name))
+                if program == commands.GIT {
+                    commit = clone(words[list.len(words) - 1])
+                } else if program == commands.COMPILER_CYCLE {
+                    let at = "\(commands.CHECKOUT)/\(commands.TOOLCHAIN_STAGE)"
+                    let _ = result.unwrap(std.dir.create_dir_all(d, at))
+                    let seed = stored(d, "install-kit/hirsel")
+                    store(d, "\(at)/hirsel", "\(seed) at \(commit)")
+                    staged += 1
+                } else if program == commands.TAR {
+                    store(d, words[1], stored(d, "\(words[3])/hirsel"))
+                }
+                next += 4
+                Started(proc: next, stdin: 0, stdout: next + 1, stderr: next + 2)
+            },
+            Await(proc: _) => Ended(Exited(0)),
+            Recv(pipe: _, room: _, max: _) => Count(0),
+            _ => Done,
+        }
+        let _ = provide.reply(mut served, take call, provide.exec_reply(reply))
+    }
+}
+
+@test
+fn a_kit_is_reused_only_with_the_compiler_that_built_it(tasks: Tasks) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let (d, disk) = std.sim.fs.mount(tasks, clock, std.sim.fs.new(), 65536, bytes 16777216)
+    let (programs, port) = provide.exec(bytes 65536)
+    let host_programs = task.spawn(tasks, bytes 1048576, take port, d, build_programs)
+    for at in ["install-kit", "checkout/compiler", "toolchain"] {
+        let _ = result.unwrap(std.dir.create_dir_all(d, at))
+    }
+    store(d, "install-kit/hirsel", "seed one")
+    // A toolchain that names the commit and not the compiler it was staged from.
+    store(d, "toolchain/hirsel", "unknown")
+    store(d, "toolchain/revision", "\(A)\n")
+    let env = commands.Env(
+        data: d,
+        root: d,
+        site: d,
+        briefs: d,
+        tasks: tasks,
+        e: programs,
+        c: clock,
+        now: 0,
+        head: None,
+    )
+    // Each step: the installed compiler, the commit, and how many toolchains were ever staged.
+    let mut wrong = string.new()
+    for (
+        seed,
+        sha,
+    ) in [("seed one", A), ("seed one", A), ("seed two", A), ("seed two", B), ("seed two", A)] {
+        store(d, "install-kit/hirsel", seed)
+        if let Error(f) = commands.kit(env, registry.COMPILE, Some(clone(sha))) {
+            return Error(commands.fail_text(f))
+        }
+        let kit = stored(d, "kits/\(sha)/compile/toolchain.tar.gz")
+        if kit != "\(seed) at \(sha)" {
+            string.push(mut wrong, "\(seed) at \(sha) got the kit of \(kit)\n")
+        }
+    }
+    drop(take env)
+    drop(take programs)
+    drop(take d)
+    let staged = result.unwrap(task.join(take host_programs))
+    let _ = result.unwrap(task.join(take disk))
+    if !string.is_empty(wrong) {
+        return Error(wrong)
+    }
+    // The second and the last step reuse a kit.
+    if staged != 3 {
+        return Error("\(staged) toolchains were staged for three")
+    }
+    Ok(())
+}
