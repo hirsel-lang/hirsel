@@ -116,7 +116,7 @@ bundle/inputs/              files the cases read
 ```
 
 ```json
-{"id": "dispatch-1", "cpus": "2", "rounds": 8, "budget_s": 1200, "owner": "runtime",
+{"id": "dispatch-1", "stdout_sink": "fresh-file", "cpus": "2", "rounds": 8, "budget_s": 1200, "owner": "runtime",
  "arms": [
   {"name": "parent", "commit": "FULL_SHA", "landed": 1797938222},
   {"name": "variant", "commit": "FULL_SHA"}],
@@ -124,6 +124,11 @@ bundle/inputs/              files the cases read
   {"name": "records", "exe": "reader", "args": ["-"], "stdin": "records.txt",
    "want": "SHA256_OF_EXPECTED_STDOUT", "metric": "cycles", "limit_s": 60}]}
 ```
+
+Every plan chooses one `stdout_sink`. Use `fresh-file` for a new regular file each run,
+`reused-file` to truncate the same file, or `tmpfs` for fresh files in memory. Creation
+and truncation happen before timing. Output filters write elsewhere. Each run records the
+destination and file identity. A window with mixed destinations or unexpected file reuse is void.
 
 The first arm is the parent. `landed` is a Unix time and is left out for a commit
 that has not landed. `want` comes from an independent answer, not from an arm. Without it every
