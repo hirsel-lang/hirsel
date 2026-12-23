@@ -79,6 +79,12 @@ HDATA
 &/"
         done
     done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
+    # Nor does an older launcher list have this. Other programs read it where it is, so copy it.
+    while read -r file name; do
+        cp "$scratch/$file.hirsel" "$cli/seed_${file##*/}.hirsel"
+        edit "$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"seed_${file##*/}.hirsel\", \"$name\"),\\
+&/"
+    done <<<$'core/std/digest std.digest'
     # An older seed's lists of runner and driver files lack these, so give it their code in one it knows.
     (cd "$scratch/tools/self-hosting" && cat prepared_{account,doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{account,doc_examples,saved_build,test_rooms}.hirsel </dev/null)
     (cd "$cli" && cat driver_serve.hirsel >>driver.hirsel && tee driver_serve.hirsel </dev/null)
