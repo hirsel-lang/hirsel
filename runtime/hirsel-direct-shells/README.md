@@ -61,6 +61,19 @@ not started: directory grant `PATH`: directory does not exist
 A scoped grant adds its resolved path in parentheses after the grant. The other
 reasons are `permission denied`, `not a directory` and `cannot be opened`.
 
+A program whose grant names `discover_cwd` needs `openat2` when it starts below that
+directory. If the kernel or a sandbox filter refuses the call, the run exits 103 before
+it starts, with one of these reasons. The shell tries the call first and reads the kernel
+version only to choose the line:
+
+```text
+not started: directory grant `/`: needs Linux 5.6 or later (openat2)
+not started: directory grant `/`: needs openat2, which is blocked here, for example by a container
+```
+
+Other directory grants start without `openat2`. Opening a nested name through them then
+fails with `Other(38)`.
+
 | `host_dir_entry` op | Required bit | Handle | Name and data | Success value |
 | --- | --- | --- | --- | --- |
 | 81 | none | Dir | Relative path of one or more components and null data | HostFile open for reading on a regular file, reached without following a symlink in any component. A path of 4096 bytes or more gives Other(36) |
@@ -1749,7 +1762,7 @@ refusal writes one line to stderr and returns 103 ([EXEC-7](../../docs/spec/exec
 |---:|---|---|---|
 | 0 | The run becomes non-dumpable. | No setting changes. | none |
 | 1 | The real, effective or saved user ID is 0, or the permitted or effective capability set is not empty. | The real, effective or saved user ID is 0. | `Exec requires an unprivileged run` |
-| 2 | A probe child lacks `CLONE_PIDFD`, `close_range` or no-new-privileges. | Not used. | `Exec requires clone with CLONE_PIDFD and close_range (Linux 5.9 or later)` |
+| 2 | A probe child lacks `CLONE_PIDFD`, `close_range` or no-new-privileges. | Not used. | Before Linux 5.9: `Exec requires clone with CLONE_PIDFD and close_range (Linux 5.9 or later)`. Otherwise: `Exec requires clone with CLONE_PIDFD and close_range, and one is blocked here, for example by a container` |
 
 The helper repeats these checks for itself.
 

@@ -11,6 +11,11 @@
 #include <unistd.h>
 #include <string.h>
 #include "../../tests/openat2.h"
+#ifdef __x86_64__
+#include <sys/personality.h>
+#include <sys/wait.h>
+#include "refuse.h"
+#endif
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -1561,6 +1566,57 @@ static void launch_cwd_relative(void) {
     assert(!fchdir(home) && !close(home) && !rmdir(tmp));
 }
 
+#ifdef __x86_64__
+static uint8_t begun(Word ctx, Word cfg, Word out) {
+    (void)ctx; (void)cfg; (void)out;
+    return 0;
+}
+
+// Runs from a directory below `..` where openat2 answers with code. Only a grant that
+// needs the call to find that directory is refused. UNAME26 makes the kernel report 2.6.
+static void launch_without_openat2(void) {
+    char tmp[] = "without-openat2-XXXXXX";
+    assert(mkdtemp(tmp) && !chdir(tmp));
+#define SLOT(s) (s), sizeof(s) - 1
+#define KERNEL "not started: directory grant `..`: needs Linux 5.6 or later (openat2)\n"
+#define BLOCKED "not started: directory grant `..`: needs openat2, which is blocked here, for example by a container\n"
+    static const struct { const char *slot; Word size; unsigned code; unsigned long persona; const char *text; } cases[] = {
+        {SLOT("\0view:ro:discover_cwd:.."), ENOSYS, UNAME26, KERNEL},
+        {SLOT("\0view:rw:discover_cwd,read_link_data:.."), EPERM, UNAME26, KERNEL},
+        {SLOT("\0view:ro:discover_cwd:.."), ENOSYS, 0, BLOCKED},
+        {SLOT("\0view:ro:discover_cwd:.."), EPERM, 0, BLOCKED},
+        {SLOT("\0view:ro:discover_cwd:."), ENOSYS, UNAME26, ""},
+        {SLOT("\0view:rw:read_link_data:.."), ENOSYS, UNAME26, ""},
+        {SLOT("\0ro:.."), ENOSYS, UNAME26, ""},
+        {SLOT(".."), ENOSYS, UNAME26, ""}};
+#undef BLOCKED
+#undef KERNEL
+#undef SLOT
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        int text[2], status;
+        assert(!pipe(text));
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            Word params[] = {0, 0}, dirs[] = {(Word)cases[i].slot, cases[i].size};
+            Word input[40] = {1048576, [3] = (Word)dirs, [4] = 1, [7] = (Word)params, [8] = 1};
+            assert(dup2(text[1], 2) == 2 && personality(cases[i].persona) != -1);
+            refuse(SYS_openat2, cases[i].code);
+            _exit(hirsel_core_os_run(input, 0, begun));
+        }
+        close(text[1]);
+        char line[160];
+        size_t got = 0;
+        for (ssize_t rc; (rc = read(text[0], line + got, sizeof line - got)) > 0;) got += rc;
+        assert(waitpid(child, &status, 0) == child && WIFEXITED(status));
+        assert(WEXITSTATUS(status) == (*cases[i].text ? 103 : 0));
+        assert(got == strlen(cases[i].text) && !memcmp(line, cases[i].text, got));
+        close(text[0]);
+    }
+    assert(!chdir("..") && !rmdir(tmp));
+}
+#endif
+
 int main(void) {
     umask(0002);
     assert(!missing_openat2() && "set QEMU_AARCH64_STATIC to the pinned QEMU");
@@ -1570,6 +1626,9 @@ int main(void) {
     launch_writable_views();
     launch_private();
     launch_cwd_relative();
+#ifdef __x86_64__
+    launch_without_openat2();
+#endif
     Word params[] = {9, 0, 0, 0, 0, 1}, dirs[] = {(Word)"/dev/shm", 8, (Word)".", 1};
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 2, [5] = 1UL << 9, [7] = (Word)params, [8] = 3};
     assert(!hirsel_core_os_run(input, 0, run));

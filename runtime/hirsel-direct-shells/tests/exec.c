@@ -19,8 +19,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <linux/capability.h>
-#include <linux/filter.h>
-#include <linux/seccomp.h>
+#include <sys/personality.h>
 #include <sys/syscall.h>
 #include "../../tests/openat2.h"
 
@@ -551,6 +550,8 @@ static uint8_t embedded(Word ctx, Word cfg, Word out) {
 }
 
 #ifdef __x86_64__
+#include "refuse.h"
+
 static uint8_t launched(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     exits(ctx);
@@ -593,19 +594,6 @@ static uint8_t unexecuted(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-// Irreversible, so each refusal runs in its own child.
-static void refuse(unsigned call, unsigned code) {
-    struct sock_filter rules[] = {
-        BPF_STMT(BPF_LD|BPF_W|BPF_ABS,offsetof(struct seccomp_data,nr)),
-        BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K,call,0,1),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ERRNO|code),
-        BPF_STMT(BPF_RET|BPF_K,SECCOMP_RET_ALLOW),
-    };
-    struct sock_fprog program = {sizeof rules/sizeof *rules,rules};
-    assert(!prctl(PR_SET_NO_NEW_PRIVS,1,0,0,0));
-    assert(!prctl(PR_SET_SECCOMP,SECCOMP_MODE_FILTER,&program));
-}
-
 static void refuse_call(Word *input, unsigned call, unsigned code, Entry entry) {
     pid_t child = fork();
     assert(child >= 0);
@@ -624,6 +612,32 @@ static uint8_t started(Word ctx, Word cfg, Word out) {
     puts("started");
     return 0;
 }
+
+#ifdef __x86_64__
+// EXEC-7 without close_range. UNAME26 makes the kernel report version 2.6.
+static void unsupported(Word *input, unsigned long persona, const char *expected) {
+    int text[2];
+    assert(!pipe(text));
+    pid_t child = fork();
+    assert(child >= 0);
+    if (!child) {
+        assert(dup2(text[1],1) == 1 && dup2(text[1],2) == 2);
+        assert(personality(persona) != -1);
+        refuse(SYS_close_range,ENOSYS);
+        uint8_t status = hirsel_core_os_run(input,0,started);
+        fflush(stdout);
+        _exit(status);
+    }
+    close(text[1]);
+    char line[160];
+    size_t got = 0;
+    for (ssize_t rc; (rc = read(text[0],line+got,sizeof line-got)) > 0;) got += rc;
+    int status;
+    assert(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 103);
+    assert(got == strlen(expected) && !memcmp(line,expected,got));
+    close(text[0]);
+}
+#endif
 
 // EXEC-7 with a real user namespace. User ID 0 holds no capability here, and the other user
 // ID holds them all, so each case has one reason. The parent writes the map, because a host
@@ -728,6 +742,9 @@ int main(void) {
     no_children();
 #ifdef __x86_64__
     refuse_call(input,SYS_clone3,ENOSYS,launched);
+    unsupported(input,UNAME26,"Exec requires clone with CLONE_PIDFD and close_range (Linux 5.9 or later)\n");
+    unsupported(input,0,"Exec requires clone with CLONE_PIDFD and close_range, and one is blocked here, "
+                        "for example by a container\n");
 #endif
     assert(kill(descendant,0) == -1 && errno == ESRCH);
     load_binding("installed.binding","installed.hdata worker");

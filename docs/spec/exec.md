@@ -765,7 +765,9 @@ On Linux the provider needs, in addition to `Dir`'s floor:
 
 A run granted `Exec` probes them once before `main`. Where one is unavailable the run does not
 start, and its one line names the cause, `Exec requires clone with CLONE_PIDFD and
-close_range (Linux 5.9 or later)`.
+close_range (Linux 5.9 or later)`. On Linux 5.9 or later a sandbox filter is the cause, and
+the line is `Exec requires clone with CLONE_PIDFD and close_range, and one is blocked here, for
+example by a container`.
 
 `Exec` also needs a kernel whose `execveat` accepts a bare descriptor (`AT_EMPTY_PATH`), which
 Debian's 5.10.0-32 does not.
