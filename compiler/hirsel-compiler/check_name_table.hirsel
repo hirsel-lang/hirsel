@@ -230,37 +230,73 @@ fn name_key(scope: u32, kind: u8) -> u32 {
     scope * NAME_KINDS + int.widen(kind)
 }
 
-// The rows of one name and kind in one module, as one digest.
-fn folded(rows: List[NameRow], scopes: List[u32]) -> Map[(u32, String), Digest] {
-    let mut out: Map[(u32, String), Digest] = map.new()
-    for row in view rows {
-        let key = (name_key(scopes[int.widen(row.scope)], row.kind), ir.dup(row.name))
-        let next = if let Some(d) = ir.map_get(out, key) {
-            let mut buf: Bytes = ir.empty_list()
-            put_digest(mut buf, d)
-            put_digest(mut buf, row.digest)
-            digest_bytes(buf)
-        } else {
-            row.digest
-        }
-        ir.map_insert(mut out, take key, next)
+// The places of the rows of each of `n` modules, in the order of the table.
+fn rows_of_scopes(rows: List[NameRow], scopes: List[u32], n: u64) -> List[List[u64]] {
+    let mut out: List[List[u64]] = ir.empty_list()
+    for _ in 0u64 .. n {
+        ir.push(mut out, ir.empty_list())
+    }
+    for i in 0u64 .. list.len(rows) {
+        ir.push(mut out[int.widen(scopes[int.widen(rows[i].scope)])], i)
     }
     take out
 }
 
-fn note_change(
-    mut out: NameChanges,
-    row: NameRow,
-    scope: u32,
-    home: u32,
-    fresh: bool,
-    was: Option[Digest],
-) {
-    // Nothing in a module that came or went can be read without naming the module. A
-    // variant is the exception, because it stops a binding of its name anywhere.
-    if fresh && declared_kind(row.kind) && row.kind != source.syntax.VARIANT_NAME {
-        return
+fn same_rows(a: List[NameRow], at: List[u64], b: List[NameRow], to: List[u64]) -> bool {
+    if list.len(at) != list.len(to) {
+        return false
     }
+    for i in 0u64 .. list.len(at) {
+        let (x, y) = (view a[at[i]], view b[to[i]])
+        if x.kind != y.kind || x.digest != y.digest || x.name != y.name {
+            return false
+        }
+    }
+    true
+}
+
+// The rows of the modules that are not `same`, by module, kind and name, with those of one name
+// and kind in one module as one.
+fn folded(
+    rows: List[NameRow],
+    of: List[List[u64]],
+    fresh: List[bool],
+    same: List[bool],
+) -> List[keyed_diff.Keyed[(u32, String)]] {
+    let mut sorted: List[(u32, String, u64)] = ir.empty_list()
+    for scope in 0u64 .. list.len(of) {
+        if same[scope] {
+            continue
+        }
+        for i in of[scope] {
+            let row = view rows[i]
+            // Nothing in a module that came or went can be read without naming the module. A
+            // variant is the exception, because it stops a binding of its name anywhere.
+            if fresh[scope] && declared_kind(row.kind) && row.kind != source.syntax.VARIANT_NAME {
+                continue
+            }
+            ir.push(mut sorted, (name_key(ir.narrow(scope), row.kind), ir.dup(row.name), i))
+        }
+    }
+    list.sort_ordered(mut sorted)
+    let mut out: List[keyed_diff.Keyed[(u32, String)]] = ir.empty_list()
+    for take (key, name, i) in take sorted {
+        let n = list.len(out)
+        if n > 0 && out[n - 1].key.0 == key && out[n - 1].key.1 == name {
+            let mut buf: Bytes = ir.empty_list()
+            put_digest(mut buf, out[n - 1].id)
+            put_digest(mut buf, rows[i].digest)
+            out[n - 1].id = digest_bytes(buf)
+        } else {
+            ir.push(mut out, keyed_diff.Keyed(key: (key, take name), id: rows[i].digest))
+        }
+    }
+    take out
+}
+
+fn note_change(mut out: NameChanges, key: (u32, String), homes: List[u32], was: Option[Digest]) {
+    let scope = key.0 / NAME_KINDS
+    let kind: u8 = ir.narrow(key.0 % NAME_KINDS)
     let mut unit = NONE
     for u in 0u64 .. list.len(out.units) {
         if out.units[u] == scope {
@@ -268,21 +304,21 @@ fn note_change(
             break
         }
     }
-    let known = unit != NONE || row.kind == PACKAGE_NAME
+    let known = unit != NONE || kind == PACKAGE_NAME
     let change = NameChange(
-        kind: row.kind,
+        kind: kind,
         scope: if known {
             scope
         } else {
             NONE
         },
         unit: unit,
-        home: home,
+        home: homes[int.widen(scope)],
         reader: NONE,
-        name: ir.dup(row.name),
+        name: ir.dup(key.1),
         was: was,
     )
-    add_change(mut out, row.name, take change)
+    add_change(mut out, key.1, take change)
 }
 
 fn add_change(mut out: NameChanges, name: String, take change: NameChange) {
@@ -374,22 +410,30 @@ fn changed_names(
         ir.map_insert(mut bound, pair, true)
     }
     out.binds = take bound
-    let before = folded(old.rows, scopes)
-    let after = folded(now.rows, own)
-    for row in view now.rows {
-        let key = (name_key(row.scope, row.kind), ir.dup(row.name))
-        let was = ir.map_get(before, key)
-        if was != ir.map_get(after, key) {
-            let home = now.homes[int.widen(row.scope)]
-            note_change(mut out, row, row.scope, home, fresh[int.widen(row.scope)], was)
-        }
+    // The packages of the modules by the rows of `now`, and of those it lacks after them.
+    let mut had: List[u32] = ir.empty_list()
+    ir.fill(mut had, list.len(fresh), NONE)
+    for i in 0u64 .. list.len(scopes) {
+        had[int.widen(scopes[i])] = homes[i]
     }
-    for row in view old.rows {
-        let scope = scopes[int.widen(row.scope)]
-        let key = (name_key(scope, row.kind), ir.dup(row.name))
-        if ir.map_get(after, key) == None {
-            let home = homes[int.widen(row.scope)]
-            note_change(mut out, row, scope, home, fresh[int.widen(scope)], None)
+    let of_old = rows_of_scopes(old.rows, scopes, list.len(fresh))
+    let of_now = rows_of_scopes(now.rows, own, list.len(fresh))
+    let mut same: List[bool] = ir.empty_list()
+    for i in 0u64 .. list.len(fresh) {
+        ir.push(mut same, !fresh[i] && same_rows(old.rows, of_old[i], now.rows, of_now[i]))
+    }
+    let before = folded(old.rows, of_old, fresh, same)
+    let after = folded(now.rows, of_now, fresh, same)
+    let mut at = keyed_diff.diff_start()
+    loop {
+        match keyed_diff.next_diff(before, after, mut at) {
+            Removed(old: i) => note_change(mut out, before[i].key, had, None),
+            Added(new: j) => note_change(mut out, after[j].key, now.homes, None),
+            Changed(
+                old: i,
+                new: j,
+            ) => note_change(mut out, after[j].key, now.homes, Some(before[i].id)),
+            Done => break,
         }
     }
     take out
