@@ -65,6 +65,7 @@ pub type Case: key {
     args: List[String],
     stdin: Option[String],
     copy: List[String],
+    state: Option[String],
     exclude: Option[String],
     after: Option[String],
     edit: Option[Edit],
@@ -267,6 +268,16 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         args: words_of(j, "args") ?=> |e| "case \(name): \(e)",
         stdin: path_or_none(j, "stdin")?,
         copy: words_of(j, "copy") ?=> |e| "case \(name): \(e)",
+        state: match std.json.opt_text_field(j, "state") {
+            Ok(None) => None,
+            Ok(
+                Some(s),
+            ) if s == "cold"
+                || s == "warm"
+                || s == "cached"
+                || s == "reopened" => Some(string.from(s)),
+            _ => return Error("case \(name) has unknown state"),
+        },
         exclude: match std.json.opt_text_field(j, "exclude") {
             Ok(None) => None,
             Ok(
@@ -287,7 +298,21 @@ fn case_of(j: std.json.Json) -> Result[Case, String] {
         once: flag(j, "once") ?=> |e| "case \(name): \(e)",
         limit_s: number(j, "limit_s", 1u64, 600u64)?,
     )
+    if let Some(state) = c.state {
+        if c.want == None || c.words != None || c.report || c.edit != None || c.once {
+            return Error("case \(name) needs complete expected output in every round")
+        }
+        if (state == "reopened") != (c.after != None) {
+            return Error("only reopened cases need a predecessor for \(name)")
+        }
+        if (state == "warm" || state == "cached") && c.metric != Wall {
+            return Error("case \(name) needs wall time for its in-process operation")
+        }
+    }
     for x in c.copy {
+        if c.state != None && (x == "cache" || string.starts_with(x, "cache/") || x == "job") {
+            return Error("case \(name) would import saved state")
+        }
         if !below(x) {
             return Error("case \(name): copy \(x) is not a plain relative path")
         }
@@ -310,6 +335,15 @@ fn followable(cases: List[Case]) -> Result[(), String] {
         let mut found = false
         for j in 0u64 .. i {
             if cases[j].name == name {
+                if cases[i].state == None && cases[j].state != None {
+                    return Error("case \(cases[i].name) must declare its state")
+                }
+                if cases[i].state != None
+                    && (j + 1u64 != i || cases[j].after != None || cases[j].state == None) {
+                    return Error(
+                        "reopened case \(cases[i].name) must immediately follow its writer",
+                    )
+                }
                 found = cases[j].exclude == None && (!cases[j].once || cases[i].once)
             }
         }
@@ -479,6 +513,7 @@ pub fn plan_text(p: Plan) -> String {
         write_words(mut b, "args", c.args)
         std.json.builder_field_opt_str(mut b, "stdin", c.stdin)
         write_words(mut b, "copy", c.copy)
+        std.json.builder_field_opt_str(mut b, "state", c.state)
         std.json.builder_field_opt_str(mut b, "exclude", c.exclude)
         std.json.builder_field_opt_str(mut b, "after", c.after)
         if let Some(e) = c.edit {
@@ -683,7 +718,7 @@ pub fn script(p: Plan) -> String {
         string.push(mut out, "\n")
     }
     for c in p.cases {
-        if c.memory && c.exclude == None {
+        if (c.memory || c.state != None) && c.exclude == None {
             string.push(mut out, "check_tree\n")
             break
         }
@@ -693,7 +728,7 @@ pub fn script(p: Plan) -> String {
         for ci in cases_in(p, round) {
             let c = view p.cases[ci]
             string.push(
-                mut out, "block \(round) \(c.name) \(or_dash(c.after)) \(copied(c.copy)) \(or_dash(c.product))\n",
+                mut out, "block \(round) \(c.name) \(or_dash(c.after)) \(copied(c.copy)) \(or_dash(c.product)) \(or_dash(c.state))\n",
             )
             if let Some(e) = c.edit {
                 string.push(mut out, "edit \(e.file) \(quoted(e.from)) \(quoted(e.to))\n")
@@ -877,8 +912,8 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
                 w.load1 = clone(f[2])
             },
             "run" if n == 9u64 => list.push(mut rows, take f),
-            "work" if n != 3u64 => return Error(Broken(string.from("invalid work record"))),
-            "work" | "count" | "report" | "stderr" | "product" | "memory" if n >= 3u64 => {
+            "job" | "work" if n != 3u64 => return Error(Broken(string.from("invalid work record"))),
+            "job" | "work" | "count" | "report" | "stderr" | "product" | "memory" if n >= 3u64 => {
                 let key = "\(f[0]) \(f[1])"
                 let mut all = option.unwrap_or(map.remove(mut said, key), string.new())
                 string.push(mut all, "\(f[2])\n")
@@ -904,7 +939,7 @@ pub fn window_of(p: Plan, raw: String) -> Result[Window, Refusal] {
         return Error(Refused(clone(why)))
     }
     for c in p.cases {
-        if c.memory && c.exclude == None && !tree {
+        if (c.memory || c.state != None) && c.exclude == None && !tree {
             return Error(Missing(string.from("missing helper control")))
         }
     }
@@ -1056,10 +1091,18 @@ fn run_of(
         wall_ns: 0u64,
         phases: list.new(),
         work: list.new(),
-        figures: figures_of(map.remove(mut said, "work \(f[1])"), here)?,
+        figures: figures_of(
+            map.remove(mut said, "work \(f[1])"),
+            here,
+            c.state,
+            map.remove(mut said, "job \(f[1])"),
+        )?,
         product: None,
         memory: option.unwrap_or(map.remove(mut said, "memory \(f[1])"), string.new()),
     )
+    if c.state != None && whole(f[7], "output size")? == 0u64 {
+        return Error(Broken("\(here) printed nothing"))
+    }
     if r.peak_bytes == 0u64 {
         return Error(Missing("\(here) has no peak memory"))
     }
@@ -1381,8 +1424,15 @@ fn changes(w: Window, ci: u64, variant: u64, read: fn(Run) -> f64) -> List[f64] 
     out
 }
 
-fn reader(m: Metric) -> fn(Run) -> f64 {
-    match m {
+fn operation_of(r: Run) -> f64 {
+    ln_of(option.unwrap_or(said(r.figures, "elapsed_ns"), 0u64))
+}
+
+fn reader(c: Case) -> fn(Run) -> f64 {
+    if c.state == Some(string.from("warm")) || c.state == Some(string.from("cached")) {
+        return operation_of
+    }
+    match c.metric {
         Cycles => cycles_of,
         Wall => wall_of,
     }
@@ -1522,6 +1572,7 @@ pub fn level(xs: List[u64]) -> Option[Level] {
 fn levels(w: Window, ci: u64, arm: u64) -> Levels {
     let mut instructions: List[u64] = list.new()
     let mut cycles: List[u64] = list.new()
+    let mut elapsed: List[u64] = list.new()
     let mut wall: List[u64] = list.new()
     let mut peak: List[u64] = list.new()
     let measured = timed(w, ci)
@@ -1534,6 +1585,9 @@ fn levels(w: Window, ci: u64, arm: u64) -> Levels {
                 if measured {
                     list.push(mut instructions, r.instructions)
                     list.push(mut cycles, r.cycles)
+                    if let Some(n) = said(r.figures, "elapsed_ns") {
+                        list.push(mut elapsed, n)
+                    }
                     list.push(mut wall, r.wall_ns)
                 }
                 list.push(mut peak, r.peak_bytes)
@@ -1549,6 +1603,7 @@ fn levels(w: Window, ci: u64, arm: u64) -> Levels {
         ("instructions", instructions),
         ("cycles", cycles),
         ("wall_ns", wall),
+        ("elapsed_ns", elapsed),
         ("peak_memory_bytes", peak),
     ] {
         if let Some(l) = level(xs) {
@@ -1643,7 +1698,7 @@ fn effect(p: Plan, w: Window, bs: List[Built], ci: u64, variant: u64) -> Result[
     let c = view p.cases[ci]
     let (parent_id, parent_size) = program_of(p, w, bs, ci, 0u64)?
     let (variant_id, variant_size) = program_of(p, w, bs, ci, variant)?
-    let read = reader(c.metric)
+    let read = reader(c)
     let mut work: List[(String, u64, u64)] = list.new()
     let theirs = last_work(w, ci, variant)
     for (name, n) in last_work(w, ci, 0u64) {
@@ -1687,7 +1742,7 @@ fn effect(p: Plan, w: Window, bs: List[Built], ci: u64, variant: u64) -> Result[
 /// drift over the window cancels. Its spread within a block does not, and still bounds them.
 fn contrasts(p: Plan, w: Window, bs: List[Built], ci: u64) -> Result[List[Contrast], Refusal] {
     let c = view p.cases[ci]
-    let read = reader(c.metric)
+    let read = reader(c)
     let variants = list.len(p.arms) - 1u64
     let pairs: f64 = float.from_int(order.max(variants * (variants - 1u64) / 2u64, 1u64))
     let (control, _) = parent_moves(w, ci, read)
@@ -1721,14 +1776,21 @@ fn scored(p: Plan, w: Window, bs: List[Built], ci: u64) -> Result[Scored, Refusa
     if let Some(reason) = p.cases[ci].exclude {
         return Error(Refused(clone(reason)))
     }
+    let mut pairs = 0u64
     let mut observed = false
     for b in w.blocks {
+        if b.case == ci && b.round > 0u64 {
+            pairs += 1u64
+        }
         if b.case == ci && b.round == 0u64 {
             observed = true
         }
     }
     if !observed {
         return Error(Missing("no run of \(p.cases[ci].name)"))
+    }
+    if p.cases[ci].state != None && pairs < 20u64 {
+        return Error(Missing("\(pairs) pairs, need 20 for a median"))
     }
     let mut own: List[Levels] = list.new()
     let mut row: List[Effect] = list.new()
