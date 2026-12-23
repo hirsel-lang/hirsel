@@ -16,7 +16,8 @@ reused test pass.
 
 FFI-1 to FFI-9 govern native archives. The [`sqlite` package](https://github.com/hirsel-lang/sqlite/blob/main/SPEC.md) is the
 acceptance consumer. FFI-10 to FFI-16 govern [contained foreign code](#contained-foreign-code).
-The contained module runs as WebAssembly in the embedded Wasmtime and stays inside replay.
+The contained module is sandboxed WebAssembly (Wasm): the compiler ahead-of-time compiles it to
+native machine code at build and embeds that artifact in the binary (FFI-15), and it stays inside replay.
 The [SQLite examples](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATION.md#package-context-examples)
 use a package manifest to identify the foreign module. The front fixtures check the
 refusal cases.
@@ -975,9 +976,12 @@ and [SQLite fixtures](https://github.com/hirsel-lang/sqlite/blob/main/VERIFICATI
 
 ## Contained foreign code
 
-FFI-10 to FFI-16 add a second kind of foreign module, a **contained module**. Its native
-code is shipped as one pinned WebAssembly module, not as a static archive. The run executes it
-inside an embedded Wasmtime, and the module has no access to the process or the OS. Each
+FFI-10 to FFI-16 add a second kind of foreign module, a **contained module**. Its code is
+shipped as one pinned sandboxed WebAssembly (Wasm) module, not as a static archive. The
+compiler ahead-of-time compiles that module to native machine code at build and embeds the
+compiled artifact in the output binary's native code section (FFI-15); at run time the embedded
+Wasmtime runtime loads that precompiled artifact — creating no writable executable pages and
+running no JIT or interpreter — and the module has no access to the process or the OS. Each
 bodyless export header takes `Foreign[I]` and returns
 `Result[T, foreign.GuestStop]`. Handles use `foreign.Ptr[K]`. FFI-1 trusts an archive with the whole process. A contained module is trusted
 with nothing. Its time is bounded by the program's own `bound steps`, and its linear memory and
@@ -988,8 +992,9 @@ results are a function of its inputs, so a program that reaches only contained c
 SEM-8, recording and replay. A test that calls contained code takes `Foreign[I]`, so PROG-4
 never reuses its pass (FFI-14).
 
-The native compiler and runtime support contained modules on x86-64 Linux, AArch64 Linux and
-Apple Silicon macOS. iOS devices and simulators refuse contained modules.
+The native compiler and runtime support contained modules on x86-64 and AArch64 Linux. Apple
+Silicon macOS is not yet supported; until that support lands, macOS refuses contained modules,
+as iOS devices and simulators do.
 
 ### FFI-10: Contained modules and their build
 
@@ -1550,14 +1555,15 @@ The toolchain compiles contained modules for their selected target. The
 artifact carries the target CPU baseline, canonical NaN behavior and the
 admitted features and fuel pricing of FFI-11 and FFI-13. The embedded runtime
 loads the image's own compiled artifact. It refuses an incompatible artifact,
-and creates or writes no executable pages to load it. On macOS, the artifact resides in the
-signed Mach-O image's read-execute `__TEXT` segment. Loading it requires no JIT entitlement. A contained
+and creates or writes no executable pages to load it. On macOS (once macOS is supported), the
+artifact resides in the signed Mach-O image's read-execute `__TEXT` segment, and loading it
+requires no JIT entitlement. A contained
 Wasm trap stays within its instance and a fault outside Wasm follows the
 runtime's ordinary action.
 
-**Native execution.** One contained ABI serves
-x86-64 Linux, AArch64 Linux and Apple Silicon macOS. iOS and constant
-evaluation refuse contained calls. The separate compute ABI refuses imports.
+**Native execution.** One contained ABI serves x86-64 Linux and AArch64 Linux, and the same
+ABI covers Apple Silicon macOS once macOS is supported; until then macOS refuses contained
+modules. iOS and constant evaluation refuse contained calls. The separate compute ABI refuses imports.
 
 **Image ABI.** `hirsel_core_contained_call_v4(ctx, call, state, instance, args, out, site)`
 and each reverse wrapper `invoke(ctx, state, memory_token, words, out, site)`

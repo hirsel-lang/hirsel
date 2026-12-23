@@ -10,7 +10,7 @@ To keep those guarantees intact while still letting you call existing C, C++, an
 | --- | --- | --- | --- | --- |
 | 1. Pure Hirsel packages | Standard `.hpkg` (`authority: [...]`) | Full (`bound bytes` / `bound steps`) | Yes | Verified by compiler & `hirsel audit`; shipped |
 | 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret[T]`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
-| 3. Wasm-contained `Foreign` | `Contained` `.wasm` module in Wasmtime (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on Linux and Apple Silicon macOS, refused on iOS |
+| 3. Wasm-contained `Foreign` | `Contained` sandboxed `.wasm` module, AOT-compiled to native code (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on x86-64 and AArch64 Linux; macOS not yet supported, iOS refused |
 | 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
 
 A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in the [Foreign specification](/docs/spec/foreign/) as deferred future work. It is not built yet.
@@ -21,9 +21,9 @@ Hirsel keeps its entire standard library, embedded B+tree database (`store@1`), 
 
 Writing a library in pure Hirsel gives every consumer deterministic simulation (`std.sim`), capability auditing (`authority: []`), bounded memory, and Wasm32 portability out of the box. Reserve `Foreign` for existing C, C++, or Rust codecs, parsers, and system SDKs that are impractical to port.
 
-## Wasmtime-contained `Foreign` (`FFI-10` to `FFI-16`)
+## Sandboxed WebAssembly `Foreign` (`FFI-10` to `FFI-16`)
 
-For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module and bind it with `Contained` in `hirsel.hdata`:
+For pure-compute C, C++, or Rust libraries (`libpng`, `pdfium`, `tree-sitter`, media or compression libraries), you do not have to hand the whole process to an unaudited static archive. Compile the library to a core WebAssembly module — sandboxed WebAssembly (Wasm) — and bind it with `Contained` in `hirsel.hdata`. At `hirsel build` the compiler ahead-of-time compiles that Wasm module to native machine code and embeds the compiled artifact in your binary's native code section; there is no runtime JIT and no Wasm interpreter:
 
 ```hdata
 foreign: Some([
@@ -81,7 +81,7 @@ A finalizer that must fail on a stopped release can use
 `result.unwrap(native.free(o.f, o.p))`. Mechanical release quietly consumes
 an orphan. The compiler and runtime enforce containment at four checkpoints:
 
-1. Before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Wasmtime's admitted feature set (refusing Wasm threads, multi-memory, 64-bit memory, and relaxed SIMD), requires an exported `memory`, checks each import against its statically bound Hirsel callback, and matches every export against the `hirsel_abi` custom section and symbol prefix.
+1. Before compiling or linking, `FFI-11` checks the raw SHA-256 pin and verifies a core Wasm module (not a component). It validates the module against Hirsel's fixed admitted Wasm feature set (WebAssembly 2.0 core, tail calls and extended constants; refusing Wasm threads, multi-memory, 64-bit memory, relaxed SIMD, GC and the other extensions), requires an exported `memory`, checks each import against its statically bound Hirsel callback, and matches every export against the `hirsel_abi` custom section and symbol prefix.
 2. Under `FFI-13`, each task gets its own Wasmtime (48 LTS) `Store` per interface on first call, and contained handles are never `send`. Linear memory and tables charge against the caller's `bound bytes` (or root limit); Wasmtime fuel (16 fuel units per step) charges against `bound steps`.
 3. `FFI-15` ahead-of-time compiles the `.wasm` module for the target CPU baseline and embeds the compiled artifact in the binary. The runtime loads it without creating writable executable pages.
 4. `FFI-14` keeps `cranelift_nan_canonicalization` enabled to canonicalize floating-point NaNs under `SEM-2`. With no clock, threads, or OS access, programs reaching only contained `Foreign` modules remain eligible for recording on recording-capable runtimes.
