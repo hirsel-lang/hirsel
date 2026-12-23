@@ -1,0 +1,440 @@
+// PACK-14 signatures. The checker of a program and the checker of its guest both
+// compute them here, so equal types give equal bytes.
+
+/// A closed function type as an export sees it.
+pkg type ExportType {
+    params: List[u32],
+    modes: List[u8],
+    result: u32,
+    waits: bool,
+    noalloc: bool,
+}
+
+pkg type ExportRow {
+    spelling: String,
+    signature: Bytes,
+}
+
+pkg fn unbuilt_reason(
+    m: source.syntax.Module,
+    c: check.Checked,
+    why: pack_export.Unbuilt,
+) -> String {
+    match why {
+        pack_export.Layout(t) => ir.cat2(
+            types.type_text(m, c.tys, t),
+            " has no layout an exported function can carry",
+        ),
+        pack_export.ParameterMode(_) => "an exported function cannot take a parameter of this mode",
+        pack_export.Unowned(t) => ir.cat3(
+            "a result or `mut` parameter cannot hold ",
+            types.type_text(m, c.tys, t),
+            ", which does not keep its code loaded",
+        ),
+    }
+}
+
+fn applied_types(args: Map[u32, List[u32]], row: u32) -> List[u32] {
+    match map.get(args, row) {
+        Some(found) => ir.dup(found),
+        None => [],
+    }
+}
+
+// The PACK-16 edge lists: type arguments, callable parameters, callable result, fields.
+fn export_edges(m: source.syntax.Module, c: check.Checked, t: u32) -> List[List[u32]] {
+    if let Some((take params, result)) = types.callable_parts(c.tys, t) {
+        return [ir.empty_list(), take params, [result], ir.empty_list()]
+    }
+    let mut args: List[u32] = match c.tys[int.widen(t)] {
+        types.RecordOf(r) => applied_types(c.record_args, r),
+        types.SumOf(r) => applied_types(c.sum_args, r),
+        types.TupleOf(..) => {
+            return [types.items(c.tys, t), ir.empty_list(), ir.empty_list(), ir.empty_list()]
+        },
+        types.MapOf(k: x, v: y) | types.ResultOf(ok: x, err: y) => [x, y],
+        types.OptionOf(x)
+            | types.ListOf(x)
+            | types.InlineOf(element: x, ..)
+            | types.StaticFnOf(x)
+            | types.CodeOf(x)
+            | types.SecretOf(x)
+            | types.ServedOf(x)
+            | types.CallOf(x)
+            | types.SenderOf(x)
+            | types.ReceiverOf(x)
+            | types.SharedOf(x)
+            | types.CellOf(x)
+            | types.BoxOf(x)
+            | types.ArcOf(x)
+            | types.RcOf(x)
+            | types.ClientOf(x)
+            | types.InboxOf(x)
+            | types.TaskOf(x)
+            | types.TaskSetOf(x)
+            | types.LatestOf(x)
+            | types.PublisherOf(x)
+            | types.ReaderOf(x)
+            | types.DequeOf(x)
+            | types.ColumnsOf(x) => [x],
+        _ => [],
+    }
+    let mut fields: List[u32] = ir.empty_list()
+    let tags = types.tags(m, c.tys, t)
+    for arm in 0u32 .. if tags == 0 { 1u32 } else { tags } {
+        for f in layout_fields(m, c, t, arm) {
+            ir.push(mut fields, f)
+        }
+    }
+    [take args, ir.empty_list(), ir.empty_list(), take fields]
+}
+
+// The types reached from `roots`, each after the type that names it.
+fn export_nodes(m: source.syntax.Module, c: check.Checked, roots: List[u32]) -> List[u32] {
+    let mut seen: Map[u32, bool] = map.new()
+    let mut order: List[u32] = ir.empty_list()
+    let mut pending = ir.dup(roots)
+    while let Some(t) = ir.pop(mut pending) {
+        if option.is_some(ir.map_get(seen, t)) {
+            continue
+        }
+        ir.map_insert(mut seen, t, true)
+        ir.push(mut order, t)
+        for edges in export_edges(m, c, t) {
+            ir.extend(mut pending, edges)
+        }
+    }
+    take order
+}
+
+// PACK-15: what survives the call must own the code it refers to. A `Code` does.
+fn unowned_callable(m: source.syntax.Module, c: check.Checked, roots: List[u32]) -> Option[u32] {
+    let mut seen: Map[u32, bool] = map.new()
+    let mut pending = ir.dup(roots)
+    while let Some(t) = ir.pop(mut pending) {
+        if option.is_some(ir.map_get(seen, t)) {
+            continue
+        }
+        ir.map_insert(mut seen, t, true)
+        if option.is_some(types.callable_scope(c.tys, t)) {
+            return Some(t)
+        }
+        match c.tys[int.widen(t)] {
+            types.StaticFnOf(_) => return Some(t),
+            types.CodeOf(_) => continue,
+            types.InlineOf(count: 0, ..) => continue,
+            _ => (),
+        }
+        let edges = export_edges(m, c, t)
+        // A record or sum holds its arguments only through its fields.
+        if !(match c.tys[int.widen(t)] {
+            types.RecordOf(_) | types.SumOf(_) => true,
+            _ => false,
+        }) {
+            ir.extend(mut pending, edges[0])
+        }
+        ir.extend(mut pending, edges[3])
+    }
+    None
+}
+
+fn domain_hash(domain: Bytes, data: Bytes) -> Bytes {
+    let digest = normal_hash(domain, data)
+    ir.dup(inline.as_list(digest))
+}
+
+fn export_text(m: source.syntax.Module, c: check.Checked, t: u32) -> Result[String, pack_export.Unbuilt] {
+    match check.normal_type(m, c, t) {
+        Some(take name) => Ok(take name),
+        None => Error(pack_export.Layout(t)),
+    }
+}
+
+// The PROG-10 closure of a type's own row; a plain function pointer has none.
+fn export_closure(
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    t: u32,
+    name: String,
+) -> Result[Option[Bytes], pack_export.Unbuilt] {
+    if t == types.UNIT || result.is_ok(pack_export.scalar(t)) {
+        return Ok(Some(domain_hash(b"hirsel.core-closure.v4", string.as_bytes(name))))
+    }
+    if types.callable_scope(c.tys, t) == Some(source.syntax.PLAIN) {
+        return Ok(None)
+    }
+    let Some(layout) = declared(c, ids, t) else {
+        return Error(pack_export.Layout(t))
+    }
+    match normal_shape(c, ids, mut p, layout.row, true) {
+        Ok(take digest) => Ok(Some(take digest)),
+        Error(_) => Error(pack_export.Layout(t)),
+    }
+}
+
+fn export_words(mut out: Bytes, name: String) {
+    let n: u32 = ir.narrow(string.byte_len(name))
+    ir.put_word_le(mut out, n)
+    ir.extend(mut out, string.as_bytes(name))
+}
+
+// One node of a held-type graph: its spelling, its closure and its named children.
+fn export_node(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    t: u32,
+    name: String,
+) -> Result[Bytes, pack_export.Unbuilt] {
+    let mut out: Bytes = ir.empty_list()
+    export_words(mut out, name)
+    if let Some(digest) = export_closure(c, ids, mut p, t, name)? {
+        ir.push(mut out, 1u8)
+        ir.extend(mut out, digest)
+    } else {
+        ir.push(mut out, 0u8)
+    }
+    for edges in export_edges(m, c, t) {
+        let n: u32 = ir.narrow(list.len(edges))
+        ir.put_word_le(mut out, n)
+        for child in edges {
+            export_words(mut out, export_text(m, c, child)?)
+        }
+    }
+    Ok(take out)
+}
+
+fn framed_part(mut out: Bytes, data: Bytes) {
+    ir.put_word_le(mut out, list.len(data))
+    ir.extend(mut out, data)
+}
+
+// The PACK-16 hash of a type: its spelling, closure and the graph below it.
+fn held_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    mut nodes: Map[u32, Bytes],
+    t: u32,
+) -> Result[Bytes, pack_export.Unbuilt] {
+    let mut named: Map[String, u32] = map.new()
+    let mut names: List[String] = ir.empty_list()
+    for node in export_nodes(m, c, [t]) {
+        let name = export_text(m, c, node)?
+        if option.is_none(ir.map_get(named, name)) {
+            ir.push(mut names, ir.dup(name))
+            ir.map_insert(mut named, take name, node)
+        }
+    }
+    list.sort_ordered(mut names)
+    let mut graph: Bytes = ir.empty_list()
+    let n: u32 = ir.narrow(list.len(names))
+    ir.put_word_le(mut graph, n)
+    for name in names {
+        let Some(node) = option.copied(map.get(named, name)) else {
+            return Error(pack_export.Layout(t))
+        }
+        if option.is_none(map.get(nodes, node)) {
+            let data = export_node(m, c, ids, mut p, node, name)?
+            ir.map_insert(mut nodes, node, take data)
+        }
+        if let Some(data) = map.get(nodes, node) {
+            ir.extend(mut graph, data)
+        }
+    }
+    let name = export_text(m, c, t)?
+    let Some(closure) = export_closure(c, ids, mut p, t, name)? else {
+        return Error(pack_export.Layout(t))
+    }
+    let mut out: Bytes = ir.empty_list()
+    framed_part(mut out, b"hirsel.held-type.v1")
+    framed_part(mut out, string.as_bytes(name))
+    framed_part(mut out, closure)
+    framed_part(mut out, graph)
+    Ok(standalone.sha256_bytes(out))
+}
+
+// A scalar result travels by destination. Its ABI closure is one owned row
+// carried by value, a record with field "0" and the same scalar held type.
+fn scalar_destination(name: String, tag: u8) -> Bytes {
+    let mut row: Bytes = ir.empty_list()
+    let s: u32 = int.widen(tag)
+    ir.put_word_le(mut row, 1u64)
+    framed_part(mut row, string.as_bytes(name))
+    ir.put_word_le(mut row, 0u32) // Own
+    ir.put_word_le(mut row, 1u32) // Value
+    ir.put_word_le(mut row, 0u32) // Scalar
+    ir.put_word_le(mut row, s)
+    ir.put_word_le(mut row, 0u32) // Record
+    ir.put_word_le(mut row, 1u64)
+    framed_part(mut row, b"0")
+    ir.put_word_le(mut row, 0u32)
+    ir.put_word_le(mut row, s)
+    ir.extend(mut row, b"\x00\x00\x00") // no finalizer, clone or codecs
+    ir.put_word_le(mut row, 0u64) // no grant
+    ir.extend(mut row, b"\x01\x01") // send, held
+    ir.put_word_le(mut row, 0u32)
+    ir.put_word_le(mut row, s)
+    ir.extend(mut row, b"\x00\x00\x00") // no reachable hooks
+    ir.put_word_le(mut row, 0u64) // signatures
+    ir.put_word_le(mut row, 0u64) // pointees
+    domain_hash(b"hirsel.core-closure.v4", row)
+}
+
+// The adapter takes its parameters as a lowered body does and writes any result
+// but unit to a destination the caller owns (PACK-15).
+fn adapter_signature(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut p: Plan,
+    f: ExportType,
+) -> Result[Bytes, pack_export.Unbuilt] {
+    let sig = check.Signature(
+        params: ir.dup(f.params),
+        modes: ir.dup(f.modes),
+        result: types.UNIT,
+    )
+    let Ok(take lowered) = normal_signature(
+        c,
+        ids,
+        sig,
+        mut p,
+        true,
+        check.NONE,
+        check.NONE,
+    ) else {
+        return Error(pack_export.Layout(f.result))
+    }
+    // Replace the unit result, no direct value and no destination.
+    let mut out: Bytes = ir.dup(ir.slice_list(lowered, 0, list.len(lowered) - 3))
+    if f.result == types.UNIT {
+        ir.push(mut out, 0u8)
+    } else {
+        ir.push(mut out, 1u8)
+        let name = export_text(m, c, f.result)?
+        if let Ok(tag) = pack_export.scalar(f.result) {
+            ir.extend(mut out, scalar_destination(name, tag))
+        } else if let Some(digest) = export_closure(c, ids, mut p, f.result, name)? {
+            ir.extend(mut out, digest)
+        } else {
+            return Error(pack_export.Layout(f.result))
+        }
+    }
+    ir.extend(mut out, b"\x00\x00") // no anchors, returns
+    Ok(domain_hash(b"hirsel.code-signature.v4", out))
+}
+
+// Layouts of every type `f` reaches. A callable's signature may be found only
+// while measuring, so seed what a pass asks for and measure again.
+fn export_layouts(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: ProgramFacts,
+    take seeds: List[u32],
+) -> Result[Indices, pack_export.Unbuilt] {
+    let graph = pack_export.empty_graph()
+    let mut at = unmeasured()
+    loop {
+        let mut ids = match indices(m, c, facts, graph, facts.paths, NormalizedBody, seeds, mut at) {
+            Ok(take ids) => take ids,
+            Error(Layout(t)) if int.widen(t) < list.len(c.tys) => return Error(pack_export.Layout(t)),
+            Error(_) => return Error(pack_export.Layout(seeds[0])),
+        }
+        let before = list.len(seeds)
+        for t in ids.unsigned {
+            if !seeded(seeds, t) {
+                ir.push(mut seeds, t)
+            }
+        }
+        if list.len(seeds) > before {
+            continue
+        }
+        ids.data = data_sources(m, c, ids)
+        let Ok(()) = scalar_shapes(m, c, facts, mut ids) else {
+            return Error(pack_export.Layout(seeds[0]))
+        }
+        let Ok(take scopes) = scope_tables(m, c, graph, ids) else {
+            return Error(pack_export.Layout(seeds[0]))
+        }
+        ids.scopes = take scopes
+        let Ok(take primitives) = primitive_pointers(ids) else {
+            return Error(pack_export.Layout(seeds[0]))
+        }
+        ids.primitives = take primitives
+        return Ok(take ids)
+    }
+}
+
+/// The PACK-14 signature of an exported function and the spelling it covers.
+pkg fn export_row(
+    m: source.syntax.Module,
+    c: check.Checked,
+    facts: ProgramFacts,
+    f: ExportType,
+) -> Result[ExportRow, pack_export.Unbuilt] {
+    let mut spelling = string.from("fn(")
+    let mut kept: List[u32] = [f.result]
+    let mut roots = ir.dup(f.params)
+    ir.push(mut roots, f.result)
+    for i in 0u64 .. list.len(f.params) {
+        if i != 0 {
+            ir.put_text(mut spelling, ",")
+        }
+        let t = f.params[i]
+        let mode = f.modes[i]
+        let word = match mode {
+            _ if mode == source.syntax.PLAIN => "",
+            _ if mode == source.syntax.TAKE => "take",
+            _ if mode == source.syntax.BYTE_COUNT => "bytes",
+            _ if mode == source.syntax.MUT => {
+                ir.push(mut kept, t)
+                "mut"
+            },
+            _ => return Error(pack_export.ParameterMode(mode)),
+        }
+        let name = export_text(m, c, t)?
+        if word != "" {
+            ir.put_text(mut spelling, word)
+            if !ir.starts_with(name, "(") {
+                ir.put_text(mut spelling, " ")
+            }
+        }
+        ir.put_text(mut spelling, name)
+    }
+    ir.put_text(mut spelling, ")")
+    if f.waits {
+        ir.put_text(mut spelling, "waits")
+    }
+    if f.noalloc {
+        ir.put_text(
+            mut spelling,
+            if f.waits {
+                " noalloc"
+            } else {
+                "noalloc"
+            },
+        )
+    }
+    ir.put_text(mut spelling, "->")
+    ir.put_text(mut spelling, export_text(m, c, f.result)?)
+    if let Some(t) = unowned_callable(m, c, kept) {
+        return Error(pack_export.Unowned(t))
+    }
+    let ids = export_layouts(m, c, facts, export_nodes(m, c, roots))?
+    let mut p = empty_plan(map.new())
+    let mut nodes: Map[u32, Bytes] = map.new()
+    let mut out: Bytes = ir.empty_list()
+    framed_part(mut out, string.as_bytes(spelling))
+    for t in roots {
+        framed_part(mut out, held_type(m, c, ids, mut p, mut nodes, t)?)
+    }
+    framed_part(mut out, adapter_signature(m, c, ids, mut p, f)?)
+    let mut framed: Bytes = ir.empty_list()
+    framed_part(mut framed, b"hirsel.pack-export.v1")
+    ir.extend(mut framed, out)
+    Ok(ExportRow(spelling: take spelling, signature: standalone.sha256_bytes(framed)))
+}
