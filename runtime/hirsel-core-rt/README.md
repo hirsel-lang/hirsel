@@ -45,6 +45,20 @@ Unsupported live launches return 103. XXH3 detects damage and binds frame
 bytes to a tape ID. For untrusted inputs, `hirsel_core_os_replay_pinned`
 checks a separately trusted SHA-256 digest of the complete file before entry.
 
+The [writer](bare/tape_writer.hirsel) consumes a bounded queue of complete
+blocks on its own thread. A full queue ends capture at the published prefix.
+The launcher joins the writer after the guest exits and reports loss on
+standard error. It never syncs the tape or substitutes an I/O failure for
+the program's exit status.
+
+For the Linux x86-64 [output probe](tests/record_output.hirsel), add the
+probe to the runtime driver's `inputs runtime linux-x86_64 recording`
+list and link `hirsel_core_record_output` as main. With no arguments the
+probe prints `42` and exits 8. Set `HIRSEL_RECORD` to a new path and repeat.
+Passing that path as the only argument replays silently and exits zero.
+Recording again to the existing path must preserve its bytes, print `42`,
+exit 8 and report `record: truncated at 0: storage failure` on standard error.
+
 [Grants](bare/grants.hirsel) checks the ordered requirement rows, indices,
 duplicate kinds, directory count, network rule and grant mask. [Operations](bare/operations.hirsel)
 records choice, issue and completion for synchronous requests with up to
