@@ -308,6 +308,8 @@ fn journal_retirement_idle_cycles(tasks: Tasks, c: Clock) -> Result[(), String] 
         drop(take db)
     }
     let dirty = sim_disk_unmount(take d, take worker)
+    retirement_no_space(tasks, c, r, options, clone(dirty), rows) ?=> |e| ss_text("no space", e)
+    retirement_low_memory(tasks, c, r, options, clone(dirty), rows) ?=> |e| ss_text("memory", e)
     retirement_idle_sweep(tasks, c, r, options, dirty, rows, true)
 }
 
@@ -320,10 +322,10 @@ fn retirement_idle_sweep(
     rows: Table[u64, u64],
     dirty: bool,
 ) -> Result[(), String] waits {
-    // Stop a serving open at every sync and rename, then keep either
+    // Stop open and maintenance at every sync and rename, then keep either
     // extreme of the pending directory changes across power loss.
     for k in 0u64 .. 32 {
-        let Some(take stop) = ss_stop(tasks, c, r, options, clone(image), SsServing, k)? else {
+        let Some(take stop) = ss_stop(tasks, c, r, options, clone(image), SsTending, k)? else {
             assert(k > 0)
             return Ok(())
         }
@@ -336,8 +338,7 @@ fn retirement_idle_sweep(
                 worker,
             ) = sim_disk_mount(tasks, c, take crashed, std.sim.world.plan(5), CSIM_ROOM)
             let recovered = host.open_dir(d, "s") ?=> |_| "idle store missing after crash"
-            let db = open_funded(tasks, recovered, c, r, options) ?=> |e| ss_text("recover", e)
-            retirement_idle_check(db, recovered, rows) ?=> |e| ss_text("crash recovery", e)
+            let mut db = open_funded(tasks, recovered, c, r, options) ?=> |e| ss_text("recover", e)
             let rd = reader(db) ?=> |e| ss_text("reader", e)
             let tail = get(rd, snapshot(db), rows, 100) ?=> |e| ss_text("read tail", e)
             assert(
@@ -348,9 +349,116 @@ fn retirement_idle_sweep(
                         None
                     },
             )
+            let _ = tend_until_idle(mut db) ?=> |e| ss_text("retire", e)
+            retirement_idle_check(db, recovered, rows) ?=> |e| ss_text("crash recovery", e)
             close(take db) ?=> |e| ss_text("recovered close", e)
             let _ = sim_disk_unmount(take d, take worker)
         }
     }
     Error("idle open did not finish in the crash sweep")
+}
+
+// The writer opens its own HEADER and END with Durable. Refuse the next
+// segment's creation, the first rotation of the recovery checkpoint.
+fn retirement_full_disk(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut opened: u64,
+) -> Option[Call[DirOp]] waits {
+    let Some(take call) = provide.next(mut s) else {
+        return None
+    }
+    if let Open(mode: Durable, ..) = provide.dir_op(call) {
+        opened += 1
+        if opened == 3 {
+            fd_proxy_reply(mut s, take call, Failed(Other(28)))
+            return provide.next(mut s)
+        }
+    }
+    Some(take call)
+}
+
+fn retirement_check_tail(db: Db, rows: Table[u64, u64]) -> Result[(), Error] waits {
+    let rd = reader(db)?
+    assert(get(rd, snapshot(db), rows, 100)? == Some(200))
+    Ok(())
+}
+
+fn retirement_no_space(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    rows: Table[u64, u64],
+) -> Result[(), Error] waits {
+    let (d, worker) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(7), CSIM_ROOM)
+    let backing = host.open_dir(d, "s") ?=> Io
+    let (dir, port) = provide.dir(bytes SIM_DISK_PORT_BYTES)
+    let proxy = task.spawn(
+        tasks,
+        bytes 2097152,
+        FdCountProxy(backing, port: take port, counts: latest.new(arc.new((0u64, 0u64)))),
+        fn(take p: FdCountProxy) waits {
+            let mut opened = 0u64
+            serve_fd_proxy_with(take p, false, mut opened, retirement_full_disk)
+        },
+    )
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    retirement_check_tail(db, rows)?
+    let Error(Poisoned(Other(28))) = tend_law(mut db) else {
+        fail("expected a full disk at the deferred rotation")
+    }
+    let Error(Poisoned(Other(28))) = close(take db) else {
+        fail("close lost the rotation failure")
+    }
+    drop(take dir)
+    result.unwrap(task.join(take proxy))
+    let saved = sim_disk_unmount(take d, take worker)
+    let (fresh, server) = sim_disk_mount(tasks, c, take saved, std.sim.world.plan(9), CSIM_ROOM)
+    let path = host.open_dir(fresh, "s") ?=> Io
+    let mut retry = open_funded(tasks, path, c, r, options)?
+    retirement_check_tail(retry, rows)?
+    let _ = tend_until_idle(mut retry)?
+    retirement_idle_check(retry, path, rows)?
+    retirement_check_tail(retry, rows)?
+    close(take retry)?
+    let _ = sim_disk_unmount(take fresh, take server)
+    Ok(())
+}
+
+fn retirement_low_memory(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    take image: std.sim.fs.Fs,
+    rows: Table[u64, u64],
+) -> Result[(), Error] waits {
+    let (d, worker) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(8), CSIM_ROOM)
+    let dir = host.open_dir(d, "s") ?=> Io
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    retirement_check_tail(db, rows)?
+    let Debt(did: Cut(Pin), ..) = tend_law(mut db)? else {
+        fail("recovered journal did not schedule a cut")
+    }
+    let limited = bound bytes 4096 {
+        tend_until_idle(mut db)
+    }
+    match take limited {
+        Ok(Error(Full(Allocation(_)))) => (),
+        Ok(Error(take e)) => return Error(take e),
+        Ok(Ok(_)) => fail("the deferred cut fit the limited grant"),
+        Error(_) => fail("the deferred cut did not return its allocation refusal"),
+    }
+    healthy(db)?
+    assert(idle(tend_law(mut db)?))
+    retirement_check_tail(db, rows)?
+    let _ = checkpoint(mut db)?
+    retirement_idle_check(db, dir, rows)?
+    retirement_check_tail(db, rows)?
+    close(take db)?
+    let _ = sim_disk_unmount(take d, take worker)
+    Ok(())
 }
