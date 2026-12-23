@@ -852,10 +852,11 @@ starts at the end of the request and walks back. While the task runs, the time i
 the task waited and another task woke it, the wait is replaced by what the waking task was doing.
 A wait that something outside the program ended, such as a timer, stays a wait. So does one
 whose waker is `ambiguous` because several wakes were recorded at the instant it ended, one
-still open when the capture ended, and one with no recorded end. Each says which it is. So every
-nanosecond of the request has one owner, waits that overlap are counted once, and work that ran
-beside the path has no share, because ending it sooner would save nothing. The parts always add
-up to the elapsed time.
+still open when the capture ended, and one whose end has no recorded cause. Each says which it is.
+The runtime records no wake for a timer, so the end of a timer wait has no recorded cause: a
+cancellation looks the same. So every nanosecond of the request has one owner, waits that overlap
+are counted once, and work that ran beside the path has no share, because ending it sooner would
+save nothing. The parts always add up to the elapsed time.
 
 **Off the CPU.** A task that holds its worker is not always on the CPU. It can be blocked in a
 system call or a page fault, or the system can run something else in its place. The task's
@@ -888,9 +889,10 @@ is unknown.
 the 99th percentile. Each has the same parts, which add up to its elapsed time, and its longest
 `waits` in the order they began: the task that waited, the reason, how long, and what ended it.
 Time off the CPU is listed with them, at the mark before it. A wait that another task ended
-names that task as `waker` and overlaps what the waker did until then, including the waker's own
-waits, so the waits do not add up. Requests with only one end recorded are counted in
-`requests_without_ends` and are in no figure, and lost records are stated beside the two.
+names that task as `waker_id` and `waker` and overlaps what the waker did until then, including
+the waker's own waits, so the waits do not add up. Requests with only one end recorded are
+counted in `requests_without_ends` and are in no figure, and lost records are stated beside the
+two.
 
 **Observed and estimated.** Running, off-CPU, ready, waiting and I/O times come from task records
 and are `observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
@@ -938,6 +940,11 @@ says which list the headline is first in. Each row has the most frequent stack, 
 instruction, the operations called, the allocations with their mean lifetime and the bytes live
 at the peak, and the compiler's remarks. A ready row names the task that waited for a worker.
 Handoffs list who woke whom. Their time is already in the waker's rows.
+
+A task is named by the outermost program function in its samples. A task without samples is
+named by its number and by the task that started it. The line that started it is not recorded. In
+`handoffs`, tasks without samples that one task started are one row, and `waker_id` is null when a
+row holds several tasks.
 
 The saving is an upper limit, "at most". Work beside the path may become the path when a cause is
 removed, and the code that replaces it has a cost.
