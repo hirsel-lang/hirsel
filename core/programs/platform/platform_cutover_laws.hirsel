@@ -1781,13 +1781,16 @@ fn bounded_seated_restart_replays_ended_before_installed(
     Ok(())
 }
 
-/// The Hub entry `admit`, with the codec one release gave it.
-fn law_admit_entry(args: Bytes) -> runner.PlaceEntryBinding {
-    let reply: std.codec.Codec[runner.WireDecision] = std.codec.of()
-    let mut answer: Bytes = list.new()
-    result.unwrap(std.codec.schema(reply, mut answer))
+fn law_schema[A](value: std.codec.Codec[A]) -> Bytes {
+    let mut out: Bytes = list.new()
+    result.unwrap(std.codec.schema(value, mut out))
+    out
+}
+
+/// A Hub entry with the codecs one release gave it.
+fn law_hub_entry(name: String, args: Bytes, answer: Bytes) -> runner.PlaceEntryBinding {
     runner.PlaceEntryBinding(
-        name: "admit",
+        name: string.from(name),
         key: runner.entry_key(
             code.identity(code.describe(kind_name)),
             std.codec.fingerprint_of(args),
@@ -1795,16 +1798,25 @@ fn law_admit_entry(args: Bytes) -> runner.PlaceEntryBinding {
             None,
         ),
         args: clone(args),
-        result: take answer,
+        result: clone(answer),
         bytes_max: 65536,
         steps: 500,
         reply_max: 65536,
     )
 }
 
-/// A cold cutover of a Hub whose NEW recodes `admit`, while a template calling OLD's `admit`
-/// finishes publishing. NEW was checked against the approved classes before the cutover.
-fn cold_cut_with_late_template(c: Clock, rnd: Random) -> (Rig, launcher.Child) waits {
+fn entry_call(param: String, slot: u32, entry: runner.PlaceEntryBinding) -> launcher.Binding {
+    let mut call = bound(Ref, slot, string.from(param), [string.from(entry.name)], None)
+    call.hub = Some((clone(entry.args), clone(entry.result)))
+    take call
+}
+
+/// A Hub in a cold cutover whose NEW recodes `admit` and keeps `status`. Returns OLD, and a
+/// template's binding to each entry as OLD serves it.
+fn cold_cut_recoding_an_entry(
+    c: Clock,
+    rnd: Random,
+) -> (Rig, launcher.Child, launcher.Binding, launcher.Binding) waits {
     let mut r = rig(c, rnd, 4u64)
     add(mut r, "g", "t")
     let made = {
@@ -1823,25 +1835,34 @@ fn cold_cut_with_late_template(c: Clock, rnd: Random) -> (Rig, launcher.Child) w
     must(decided(mut r.h, take made), "stream listener")
     let consult: std.codec.Codec[runner.FrontConsult] = std.codec.of()
     let decision: std.codec.Codec[runner.WireDecision] = std.codec.of()
-    let mut old_args: Bytes = list.new()
-    let mut new_args: Bytes = list.new()
-    result.unwrap(std.codec.schema(consult, mut old_args))
-    result.unwrap(std.codec.schema(decision, mut new_args))
-    let was = law_admit_entry(old_args)
-    let mut slot = bound(Ref, 0u32, "calls", ["admit"], None)
-    slot.hub = Some((clone(was.args), clone(was.result)))
+    let asked = law_schema(consult)
+    let decided_as = law_schema(decision)
+    let was = law_hub_entry("admit", asked, decided_as)
+    let kept = law_hub_entry("status", decided_as, asked)
     let mut before = describe_of(image())
-    before.host_entries = [runner.HostExport(entry: clone(was), revision: image())]
+    before
+        .host_entries = [
+        runner.HostExport(entry: clone(was), revision: image()),
+        runner.HostExport(entry: clone(kept), revision: image()),
+    ]
     let mut after = describe_of(image_two())
     after
-        .host_entries = [runner.HostExport(entry: law_admit_entry(new_args), revision: image_two())]
+        .host_entries = [
+        runner.HostExport(
+            entry: law_hub_entry("admit", decided_as, decided_as),
+            revision: image_two(),
+        ),
+        runner.HostExport(entry: clone(kept), revision: image_two()),
+    ]
+    let admit = entry_call("calls", 0u32, was)
+    let status = entry_call("asks", 0u32, kept)
     op_wake(mut r, "g")
     consent_open(mut r, "g", before, 1u64)
     let old = last(r, "g")
     admit_new(mut r, summary_of(1u64, 1u64, launcher.no_grants()), "")
     assembled_new(mut r)
     let mut line = open_class(2u32)
-    line.ceiling = ceiling_of([clone(slot)])
+    line.ceiling = ceiling_of([clone(admit), clone(status)])
     must(class_approve(mut r.h, "g", "repos", approved_line(line)), "approve class")
     let a = r.a
     old_says(mut r, old, PlaceHeld(true))
@@ -1862,43 +1883,135 @@ fn cold_cut_with_late_template(c: Clock, rnd: Random) -> (Rig, launcher.Child) w
             answers: list.new(),
         ))),
     )
-    open_place_ask(mut r, old, 1u64, open_publish_request("late"))
-    let requests = export_to_import(mut r, old)
-    pump(mut r, take requests)
-    expect(
-        option.unwrap(cut_of(r.h, "g")).cold && list.len(gens(r, "g")) == 1u64,
-        "expected a cold cutover that has not started NEW",
-    )
-    finish_open_publish_with(mut r, 81u8, 20u64, launcher.no_grants(), [take slot], list.new())
-    expect(
-        are_publish_bytes(open_place_answer(r, old, 1u64), 81u8),
-        "the template calling OLD's entry did not publish during the cutover",
-    )
-    (take r, old)
+    (take r, old, admit, status)
 }
 
-/// Once the launcher reports the install, nothing Platform re-checks may abort it.
+type CutEnd = CutInstalls | CutInstallsAcrossRestart | CutRefusedByOld
+
+fn refused_during_cut(mut r: Rig, old: launcher.Child, n: u64, label: String) waits {
+    open_place_ask(mut r, old, n, open_publish_request("new"))
+    expect(
+        open_place_answer(r, old, n)
+            == Some([PLACE_UNAVAILABLE]), "\(label): a cutover admitted a new publication",
+    )
+}
+
+/// OLD's cutover starts while a publication builds; later ones wait for it to end. A template
+/// calling an entry that NEW recoded is refused, so NEW serves every entry the published
+/// templates call. A cutover that ends without installing lifts the refusal.
 @test
-fn installed_cold_cut_survives_a_late_template(c: Clock, rnd: Random) -> Result[(), ()] waits {
-    for restarted in [false, true] {
-        let (take base, old) = cold_cut_with_late_template(c, rnd)
-        let mut r = take base
-        let cut = option.unwrap(cut_of(r.h, "g"))
-        if restarted {
-            let _ = observed_cut(mut r, old, CutInstalled(cut.activation, true))
-            r = restart(take r, 4u64)
-        } else {
-            answer(mut r, old, CutInstalled(cut.activation, true))
+fn templates_published_during_a_cutover_fit_the_new_release(
+    c: Clock,
+    rnd: Random,
+) -> Result[(), ()] waits {
+    let ends: List[
+        (CutEnd, String),
+    ] = [
+        (CutInstalls, "installs"),
+        (CutInstallsAcrossRestart, "installs across a restart"),
+        (CutRefusedByOld, "refused by OLD"),
+    ]
+    for (end, how) in ends {
+        for recoded in [true, false] {
+            let label = "\(how), calls the recoded entry \(recoded)"
+            let (take base, old, admit, status) = cold_cut_recoding_an_entry(c, rnd)
+            let mut r = take base
+            open_place_ask(mut r, old, 1u64, open_publish_request("building"))
+            let requests = export_to_import(mut r, old)
+            pump(mut r, take requests)
+            let cut = option.unwrap(cut_of(r.h, "g"))
+            expect(
+                cut.cold
+                    && list.len(gens(r, "g"))
+                        == 1u64, "\(label): expected a cold cutover that has not started NEW",
+            )
+            let called = if recoded {
+                clone(admit)
+            } else {
+                clone(status)
+            }
+            finish_open_publish_with(
+                mut r,
+                81u8,
+                20u64,
+                launcher.no_grants(),
+                [take called],
+                list.new(),
+            )
+            let reply = open_place_answer(r, old, 1u64)
+            if recoded {
+                expect(
+                    option.unwrap(reply)[0]
+                        == PLACE_DENIED, "\(label): a template calling an entry NEW recoded was published",
+                )
+            } else {
+                expect(
+                    are_publish_bytes(
+                        reply,
+                        81u8,
+                    ), "\(label): a template NEW can serve was refused",
+                )
+            }
+            refused_during_cut(mut r, old, 2u64, label)
+            match end {
+                CutRefusedByOld => {
+                    answer(mut r, old, CutRefused("ExportMismatch"))
+                    open_place_ask(mut r, old, 3u64, open_publish_request("again"))
+                    finish_open_publish_with(
+                        mut r,
+                        83u8,
+                        20u64,
+                        launcher.no_grants(),
+                        [clone(admit)],
+                        list.new(),
+                    )
+                    expect(
+                        are_publish_bytes(
+                            open_place_answer(r, old, 3u64),
+                            83u8,
+                        ), "\(label): OLD still refuses its own entry after the cutover ended",
+                    )
+                    unplug(mut r)
+                    continue
+                },
+                CutInstallsAcrossRestart => {
+                    r = restart(take r, 4u64)
+                    refused_during_cut(mut r, old, 3u64, label)
+                    let _ = observed_cut(mut r, old, CutInstalled(cut.activation, true))
+                    r = restart(take r, 4u64)
+                },
+                CutInstalls => answer(mut r, old, CutInstalled(cut.activation, true)),
+            }
+            finish(mut r, old, Code(0i32), Some(None))
+            expect(
+                rooted_at(r, image_two(), cut.activation)
+                    && is_dirty(
+                        r,
+                        "g",
+                        cut.candidate,
+                    ), "\(label): the new release was not installed",
+            )
+            let hub = option.unwrap(must(group_row(r.h, "g"), "read the Hub"))
+            let mut held = 0u64
+            for (_, class) in must(live_classes(r.h, "g"), "read the classes") {
+                for template in class.published {
+                    held += 1u64
+                    expect(
+                        entries_exported(
+                            hub.open_binding,
+                            template.bindings,
+                        ), "\(label): NEW cannot serve an entry a published template calls",
+                    )
+                }
+            }
+            let kept = if recoded {
+                0u64
+            } else {
+                1u64
+            }
+            expect(held == kept, "\(label): \(held) templates are held, not \(kept)")
+            unplug(mut r)
         }
-        finish(mut r, old, Code(0i32), Some(None))
-        expect(
-            rooted_at(r, image_two(), cut.activation)
-                && is_dirty(r, "g", cut.candidate)
-                && asked_of(r, 3) == 0u64
-                && launcher.held(r.f)
-                    == 0u64, "an installed cutover was aborted (restarted: \(restarted))",
-        )
-        unplug(mut r)
     }
     Ok(())
 }

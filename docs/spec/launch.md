@@ -4254,6 +4254,13 @@ template the new line would drop, approval answers `Busy`. The operator can retr
 the approval once the cutover settles. A line approved before clearing takes effect
 in the clearing check.
 
+**A template built during a cutover.** The host admits no new publication from a Hub
+whose cutover is running. A publication admitted earlier can still finish. If its template
+calls an entry that NEW does not export with the same codecs, the publication answers
+`Error(Denied(detail))` and nothing is published. So NEW, once installed, serves every
+entry that a held template calls. If the cutover ends at OLD, the same tree can be
+published again.
+
 **Bounds.** Each bound has one place where it is charged:
 
 | Bound | Named by | Charged to | Over it |
