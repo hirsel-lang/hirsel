@@ -14,6 +14,12 @@ qualification that [Fleet](../../core/programs/fleet/COMPUTE-VERIFICATION.md) re
   receipts and `supervisor_bytes` for concurrent broker tasks. JSON integers are strings.
   Both roles draw from the same funded vector.
 
+At startup the worker takes `history_bytes` and the room for its own role probe off the
+`funded` vector in `capacity.json`, and offers jobs only the rest. It does not start if they
+do not fit, so fund a host for its jobs plus one probe. `PROBE` in
+[attempt.hirsel](attempt.hirsel) and `probe_room` in [owner.hirsel](owner.hirsel) set that
+room.
+
 The worker reads `capacity.json`, `cpu-pressure`, `meminfo`, `stat`, `incarnation` and
 `rollout/` under `feed` and replaces `qualification.json`. Expose live Linux procfs
 CPU pressure, memory and CPU time files under those names. Expose the cgroup v2
@@ -72,7 +78,9 @@ the broker client. Startup requires an uncordoned broker and an exclusive custod
   that selection is fenced.
 
 A row belongs to one candidate, epoch, previous generation and policy. Activation changes
-none of these, so a candidate's row stays good when it becomes the selection.
+none of these, so a candidate's row stays good when it becomes the selection. A new epoch is a
+new activation, even of the same generation. It starts with no proof and needs a new build and
+a new passing test, each started and ended under it.
 
 Every five seconds the worker replaces the rows for its own generation, or writes nothing if
 any fact is missing. Fleet then sees the old ones expire. Workers of two generations can
@@ -82,13 +90,21 @@ keeps the other generation's row, with its own time, while that row is wanted an
 
 * `build_record` and `test_record` are the broker's current copies of the launcher's
   records, for attempts this process ran itself.
-* `depot_verified` means the worker read the build's signed record back from the Depot.
-* `wrong_role_refused` means the build role drained an accepted test request without
-  publishing it. The worker makes this probe itself, once, on a passing test that follows
-  a verified build.
+* `depot_verified` means the worker read that build's signed record back from the Depot.
+* `wrong_role_refused` means the build role said that a test request, which had passed under
+  this activation, was for the other role. Only the launcher's status 76 with a drained record
+  counts. A failed launch, a timeout, a malformed request or any other status shows nothing.
+  The test role's refusal of a build request is a separate fact, which this row does not claim.
 * `drained` means the exclusive lease was free with nothing in flight. Only the candidate's
   own worker asks, and only while the selection it replaces is fenced. If the fence lifts
   before the row is written, the row is dropped.
+
+`at_ms` is the time of the row's oldest check, taken before the question was asked. The
+rollout, the reservation, the cordon, the drain and both records are read again for every row.
+The Depot lookup and the role probe cost more, so they are repeated once the older of the two
+is ten seconds old, and `at_ms` is never later than either. If one gets no answer, its last time
+stands and the row grows old. If it gets the opposite answer, the fact is gone and no row is
+written until a later check restores it.
 
 The pin's `run` is the node's Fleet incarnation, and the worker exits when that changes.
 Restarting it discards its evidence, so run a build and a test again. The broker keeps the

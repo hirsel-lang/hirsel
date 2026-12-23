@@ -149,10 +149,14 @@ has its own evidence:
   A candidate of the active generation itself is ignored until that selection is fenced.
 
 Evidence counts only for the exact candidate, epoch, previous generation and policy it
-names, and the policy must be the controller's. The same generation at another epoch needs
-its own evidence. A receipt expires at the earlier of six seconds after sampling and thirty
-seconds after qualification. It is never extended: the next one needs a new sample and
-current evidence.
+names, and the policy must be the controller's. A new activation needs a new build and a new
+passing test, even when it selects the same generation again at another epoch. Nothing proven
+under the earlier one carries over.
+
+`at_ms` is the time of the oldest check behind the evidence, not the time it was written, so
+repeating a cheap check cannot renew a costly one. A receipt expires at the earlier of six
+seconds after sampling and thirty seconds after `at_ms`. It is never extended: the next one
+needs a new sample and current evidence.
 
 Its `workers` holds one pin, the `worker`, `run` and `generation` that the build and test
 evidence share. `run` is the node's Fleet incarnation in decimal. It changes when the Fleet

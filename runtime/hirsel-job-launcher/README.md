@@ -90,9 +90,15 @@ descriptors with SCM_RIGHTS. Use a new pair of channels for every ID.
 5. The publisher keeps its lease copy through publication and drain, even
    if its peer disappears. Close the copy without explicitly unlocking it.
    Reply with byte 5 and no descriptors only after verified completion.
-   The launcher exits 0 on confirmed publication, 78 on initial refusal
-   or 75 on unconfirmed completion. Loss of an acknowledgement conveys
+   The launcher exits 0 on confirmed publication, 78 on initial refusal,
+   76 when the job says that the request is for the other role, or 75 on
+   any other unconfirmed completion. Loss of an acknowledgement conveys
    no retry authority.
+
+Status 76 is the job's own exit status, passed on only after the job has
+drained, its first checkpoint is synced and no cgroup limit was hit. Nothing
+reaches the publisher. A failed launch, a timeout, a lost worker and every
+other exit status give 75, so 75 never says why a job failed.
 
 The persistent record named ID starts with three little-endian u64 words
 for role, deadline and limit. Each synced ASCII `1` appended records a
@@ -144,7 +150,8 @@ the target loader, libc, libpthread and libdl at their Debian multiarch paths an
 /proc, /dev and /cgroup2 directories. Use root ownership and 0755
 directories. Expect `job guest passed` and poweroff. This exercises all
 three roles, pin refusal, failure with output, worker loss, both cordon
-races, timeout, publisher reply loss and test directories.
+races, timeout, publisher reply loss, test directories and a request for the
+other role.
 
 The same image also runs on a cgroup v2 host as PID 1 of a new PID and mount
 namespace. Lay the tree out on a private tmpfs, enter it with chroot and start

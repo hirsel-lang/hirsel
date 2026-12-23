@@ -11,8 +11,8 @@ job-broker serve SOCKET CONTROL_UID JOB_UID SHIELD LAUNCHER LAUNCHER_SHA256 \
     BUILD_SOCKET BUILD_PUB_UID BUILD_WORKER BUILD_SHA256 \
     RELEASE_SOCKET RELEASE_PUB_UID RELEASE_WORKER RELEASE_SHA256 TOOLCHAIN \
     TEST_SOCKET TEST_PUB_UID KIT TEST_WORKER_SHA256 HIRSEL_SHA256
-job-broker request SOCKET build|r1build|test ID LIFETIME_MS LIMIT CPU MEMORY TASKS SCRATCH \
-    TESTS TEST_BYTES TEST_INODES
+job-broker request SOCKET build|r1build|test|probe-build|probe-test ID LIFETIME_MS LIMIT \
+    CPU MEMORY TASKS SCRATCH TESTS TEST_BYTES TEST_INODES
 job-broker request SOCKET record ID
 job-broker request SOCKET status|drain
 job-broker publish SOCKET build|test OUTBOX|- -- PUBLISHER ARG...
@@ -38,6 +38,13 @@ record. A worker may trust a status of 0 only when the record also carries both 
 launcher's checkpoints. `status` and `drain` answer tag 7, whether `box.cordon` exists and,
 for `drain`, whether the exclusive lease was free. Ask for `drain` only with nothing in
 flight.
+
+`probe-build` and `probe-test` run the build or test role exactly as `build` and `test` do.
+Use them to ask whether that role refuses a request meant for the other one. The launcher
+exits 76 when it does. The broker then removes the record that this probe created, after
+reading it for the answer, so repeated probes leave nothing behind. A probe that ends any
+other way keeps its record, and so does every `build`, `r1build` and `test` attempt,
+whatever its status. No request can remove another attempt's record.
 
 The broker validates the resource and test directory arguments by the launcher's rules and
 sends them in order to the launcher. CPU is in millicores, memory and scratch in bytes, and
