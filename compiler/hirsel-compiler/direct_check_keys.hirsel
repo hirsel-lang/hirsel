@@ -1,0 +1,334 @@
+// A switch that tests its value's bit in a mask, on both targets. The mask is made again here
+// from the switch's own arms, and the ops from the value to the end of the block must be the
+// one form that means it.
+
+type KeyTests {
+    // The value less this is its place.
+    low: u64,
+    // The last place in the mask. A place past it takes `other`.
+    top: u64,
+    mask: u64,
+    // The machine blocks taken on a one bit and on anything else.
+    to: machine.Kind,
+    other: machine.Kind,
+}
+
+fn leads(b: ir.Body, to: machine.Kind, e: ir.EdgeId) -> bool {
+    let id: u64 = int.widen(e.id)
+    match to {
+        machine.Edge(edge: x) => x == id,
+        machine.Body(block: t) => {
+            int.widen(b.edges[id].target.id) == t && b.edges[id].args.len == 0
+        }
+        _ => false,
+    }
+}
+
+// Whether `k` sends every value where the switch that ends body block `t` does.
+fn keys_match(b: ir.Body, t: u64, k: KeyTests) -> bool {
+    let ir.Switch(arms: arms, otherwise: o, ..) = b.blocks[t].term else {
+        return false
+    }
+    if k.top > 63 || !leads(b, k.other, o) {
+        return false
+    }
+    let mut seen = 0u64
+    let mut mask = 0u64
+    for i in int.widen(arms.start) .. ir.end(arms) {
+        let e = b.arms[i].edge
+        let place = int.wrapping_sub(b.arms[i].key, k.low)
+        if place > k.top {
+            if !leads(b, k.other, e) {
+                return false
+            }
+            continue
+        }
+        let bit = 1u64 << ir.narrow(place)
+        // A key's first arm is the one it takes.
+        if seen & bit != 0 {
+            continue
+        }
+        seen = seen | bit
+        if leads(b, k.to, e) {
+            mask = mask | bit
+        } else if !leads(b, k.other, e) {
+            return false
+        }
+    }
+    mask == k.mask
+}
+
+// The body block that machine block kind `k` runs, and the name its switch tests.
+fn switched(b: ir.Body, k: machine.Kind) -> Option[(u64, u64)] {
+    let machine.Body(block: t) = k else {
+        return None
+    }
+    let ir.Switch(value: x, ..) = b.blocks[t].term else {
+        return None
+    }
+    Some((t, ir.value_name(x)))
+}
+
+// Whether machine block `i` ends in the switch its body block ends in, tested as a mask.
+fn tests_keys(b: ir.Body, p: machine.Plan, i: u64) -> bool {
+    let Some((t, name)) = switched(b, p.blocks[i].kind) else {
+        return false
+    }
+    let ops = view p.blocks[i].ops
+    let n = list.len(ops)
+    if n < 6 {
+        return false
+    }
+    let (rax, r10) = (machine.RAX, machine.R10)
+    let machine.CmpImm(left: bounded, imm: top) = ops[n - 6] else {
+        return false
+    }
+    let machine.Branch(cond: machine.Above, to: past) = ops[n - 5] else {
+        return false
+    }
+    let machine.Imm(dst: made, bits: mask) = ops[n - 4] else {
+        return false
+    }
+    let machine.TestBit(bits: word, at: place) = ops[n - 3] else {
+        return false
+    }
+    let machine.Branch(cond: machine.Below, to: to) = ops[n - 2] else {
+        return false
+    }
+    let machine.Jump(to: other) = ops[n - 1] else {
+        return false
+    }
+    if bounded != rax || made != r10 || word != r10 || place != rax || past != other {
+        return false
+    }
+    if to >= list.len(p.blocks) || other >= list.len(p.blocks) || top < 0 {
+        return false
+    }
+    // What stands between the value and the tests only takes `low` from it.
+    let mut at = n - 6
+    let mut low = 0u64
+    if at >= 2 {
+        match ops[at - 1] {
+            machine.ArithImm(op: machine.Sub, dst: d, imm: k) if d == rax => {
+                let wide: i64 = int.widen(k)
+                low = int.truncate(wide)
+                at -= 1
+            }
+            machine.Arith(op: machine.Sub, dst: d, src: s) if d == rax && s == r10 => {
+                let machine.Imm(dst: lowest, bits: k) = ops[at - 2] else {
+                    return false
+                }
+                if lowest != r10 {
+                    return false
+                }
+                low = k
+                at -= 2
+            }
+            _ => {}
+        }
+    }
+    if at == 0 {
+        return false
+    }
+    let machine.Expect(loc: held, name: x) = ops[at - 1] else {
+        return false
+    }
+    if held != machine.Reg(rax) || x != name {
+        return false
+    }
+    let last: u32 = int.truncate(top)
+    keys_match(
+        b,
+        t,
+        KeyTests(
+            low: low,
+            top: int.widen(last),
+            mask: mask,
+            to: p.blocks[to].kind,
+            other: p.blocks[other].kind,
+        ),
+    )
+}
+
+// What an Arm64 switch only does to test a mask.
+fn arm_picks_bit(insn: aarch64.Insn) -> bool {
+    match insn {
+        aarch64.ShiftReg(..) | aarch64.LogicImm(op: aarch64.Ands, ..) => true,
+        _ => false,
+    }
+}
+
+// The word that the ops from `at` make in register `rd`, and the op after them.
+fn arm_word(p: direct_aarch64.Plan, i: u64, at: u64, rd: u8) -> Option[(u64, u64)] {
+    let ops = view p.blocks[i].ops
+    if at >= list.len(ops) {
+        return None
+    }
+    let mut bits = match ops[at] {
+        direct_aarch64.Pool(rd: r, index: k) if r == rd && k < list.len(p.pool) => {
+            return Some((p.pool[k], at + 1))
+        }
+        direct_aarch64.Do(
+            aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: r, rn: zero, mask: mask),
+        ) if r == rd && zero == aarch64.ZR => return Some((mask, at + 1)),
+        direct_aarch64.Do(
+            aarch64.MoveWide(op: op, width: aarch64.X64, rd: r, imm: imm, shift: shift),
+        ) if r == rd && shift < 64 => match op {
+            aarch64.Movz => imm << ir.narrow(shift),
+            aarch64.Movn => ~(imm << ir.narrow(shift)),
+            aarch64.Movk => return None,
+        },
+        _ => return None,
+    }
+    let mut next = at + 1
+    while next < list.len(ops) {
+        let direct_aarch64.Do(
+            aarch64.MoveWide(op: aarch64.Movk, width: aarch64.X64, rd: r, imm: imm, shift: shift),
+        ) = ops[next] else {
+            break
+        }
+        if r != rd || shift >= 64 {
+            return None
+        }
+        bits = bits & ~(0xFFFFu64 << ir.narrow(shift)) | imm << ir.narrow(shift)
+        next += 1
+    }
+    Some((bits, next))
+}
+
+// As `tests_keys`, for Arm64.
+fn arm_tests_keys(b: ir.Body, p: direct_aarch64.Plan, i: u64) -> bool {
+    let Some((t, name)) = switched(b, p.blocks[i].kind) else {
+        return false
+    }
+    let ops = view p.blocks[i].ops
+    let n = list.len(ops)
+    let scratch = direct_aarch64.T1
+    let mut at = 0u64
+    let mut place = aarch64.ZR
+    for j in 0u64 .. n {
+        match ops[j] {
+            direct_aarch64.Term => {
+                at = 0
+            }
+            direct_aarch64.Expect(loc: machine.Reg(r), name: x) if at == 0 && x == name => {
+                place = r
+                at = j + 1
+            }
+            _ => {}
+        }
+    }
+    if at == 0 || at >= n {
+        return false
+    }
+    let mut low = 0u64
+    match ops[at] {
+        direct_aarch64.Do(
+            aarch64.ArithImm(op: aarch64.Sub, width: aarch64.X64, rd: d, rn: r, imm: k),
+        ) if r == place => {
+            low = k
+            place = d
+            at += 1
+        }
+        direct_aarch64.Do(
+            aarch64.ArithImm(op: aarch64.Add, width: aarch64.X64, rd: d, rn: r, imm: k),
+        ) if r == place => {
+            low = int.wrapping_neg(k)
+            place = d
+            at += 1
+        }
+        _ => if let Some((k, next)) = arm_word(p, i, at, scratch) {
+            if next >= n {
+                return false
+            }
+            let direct_aarch64.Do(
+                aarch64.ArithReg(
+                    op: aarch64.Sub,
+                    width: aarch64.X64,
+                    rd: d,
+                    rn: r,
+                    rm: scratch_read,
+                    shift: aarch64.Lsl,
+                    amount: 0,
+                ),
+            ) = ops[next] else {
+                return false
+            }
+            if r != place || r == scratch || scratch_read != scratch {
+                return false
+            }
+            low = k
+            place = d
+            at = next + 1
+        },
+    }
+    // The mask is made in the scratch register, so the place is in another.
+    if place == scratch || at + 2 >= n {
+        return false
+    }
+    let direct_aarch64.Do(
+        aarch64.ArithImm(
+            op: aarch64.Subs,
+            width: aarch64.X64,
+            rd: discarded,
+            rn: bounded,
+            imm: top,
+        ),
+    ) = ops[at] else {
+        return false
+    }
+    let direct_aarch64.Goto(toward: aarch64.IfCond(aarch64.Hi), to: past) = ops[at + 1] else {
+        return false
+    }
+    let Some((mask, next)) = arm_word(p, i, at + 2, scratch) else {
+        return false
+    }
+    if next + 4 != n {
+        return false
+    }
+    let direct_aarch64.Do(shift) = ops[next] else {
+        return false
+    }
+    let direct_aarch64.Do(test) = ops[next + 1] else {
+        return false
+    }
+    let direct_aarch64.Goto(toward: aarch64.IfCond(aarch64.Ne), to: to) = ops[next + 2] else {
+        return false
+    }
+    let direct_aarch64.Goto(toward: aarch64.Jump, to: other) = ops[next + 3] else {
+        return false
+    }
+    let shifts = shift
+        == aarch64.ShiftReg(
+            op: aarch64.Lsr,
+            width: aarch64.X64,
+            rd: scratch,
+            rn: scratch,
+            rm: place,
+        )
+    let tests = test
+        == aarch64.LogicImm(
+            op: aarch64.Ands,
+            width: aarch64.X64,
+            rd: aarch64.ZR,
+            rn: scratch,
+            mask: 1,
+        )
+    if !shifts || !tests || discarded != aarch64.ZR || bounded != place || past != other {
+        return false
+    }
+    if to >= list.len(p.blocks) || other >= list.len(p.blocks) {
+        return false
+    }
+    keys_match(
+        b,
+        t,
+        KeyTests(
+            low: low,
+            top: top,
+            mask: mask,
+            to: p.blocks[to].kind,
+            other: p.blocks[other].kind,
+        ),
+    )
+}

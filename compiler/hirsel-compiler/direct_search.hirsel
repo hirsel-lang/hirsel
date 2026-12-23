@@ -1,5 +1,6 @@
-// How a switch of many arms finds its arm: by halves of its sorted keys, then the few keys
-// left in turn. A half that is branched to is a machine block of its own, which still holds
+// How a switch of many arms finds its arm. One whose keys all go one way, and lie close
+// together, tests its value's bit in a mask of them. Any other goes by halves of its sorted
+// keys, then the few keys left in turn. A half that is branched to is a machine block of its own, which still holds
 // the value where the switch loaded it.
 //
 // Keys are ordered as whole unsigned words. Equality compares the same words, so a signed or
@@ -11,6 +12,9 @@ const SEARCHED: u32 = 16
 
 const IN_TURN: u64 = 4
 
+// The fewest keys that a switch tests as a mask. Fewer are compared in turn as fast.
+const MASKED: u32 = 5
+
 // Leave for arm `arm`'s edge if the value is its key, or for part `part` if it is below `key`.
 pkg type KeyTest = Equals(arm: u64) | Under(key: u64, part: u64)
 
@@ -21,18 +25,104 @@ pkg type Part {
     tests: List[KeyTest]
 }
 
+// Body block `block`'s switch leaves for machine block `to` when its value less `low` is at
+// most `top` and that bit of `mask` is one, and for `other` on every other value.
+pkg type KeySet {
+    block: u64,
+    low: u64,
+    top: u64,
+    mask: u64,
+    to: u64,
+    other: u64,
+}
+
 pkg type Searches {
+    sets: List[KeySet],
     // The tests each searched switch makes in its own body block.
     roots: List[Part],
     // The halves branched to, each after the part that branches to it.
     parts: List[Part]
 }
 
-pkg fn searches(b: ir.Body) -> Searches {
+// Where edge `e` goes: its own machine block if `edge_mb` gives it one, else its target.
+pkg fn landing(b: ir.Body, edge_mb: List[u64], e: ir.EdgeId) -> u64 {
+    let id: u64 = int.widen(e.id)
+    if edge_mb[id] != 0 {
+        edge_mb[id]
+    } else {
+        1 + int.widen(b.edges[id].target.id)
+    }
+}
+
+// The switch that ends body block `t` as a mask of keys, if it can be one.
+fn key_set(
+    b: ir.Body,
+    edge_mb: List[u64],
+    t: u64,
+    arms: ir.Range,
+    otherwise: ir.EdgeId,
+) -> Option[KeySet] {
+    if arms.len < MASKED {
+        return None
+    }
+    let other = landing(b, edge_mb, otherwise)
+    // Taken in signed order, keys on both sides of zero lie close together.
+    let sign = 1u64 << 63
+    let mut to = other
+    let mut least = int.U64_MAX
+    let mut most = 0u64
+    for i in int.widen(arms.start) .. ir.end(arms) {
+        let at = landing(b, edge_mb, b.arms[i].edge)
+        if at == other {
+            continue
+        }
+        if to != other && at != to {
+            return None
+        }
+        to = at
+        let place = b.arms[i].key ^ sign
+        least = order.min(least, place)
+        most = order.max(most, place)
+    }
+    if to == other || most - least > 63 {
+        return None
+    }
+    let low = if least >= sign && most < sign + 64 {
+        0
+    } else {
+        least ^ sign
+    }
+    let top = int.wrapping_sub(most ^ sign, low)
+    let mut seen = 0u64
+    let mut mask = 0u64
+    for i in int.widen(arms.start) .. ir.end(arms) {
+        let off = int.wrapping_sub(b.arms[i].key, low)
+        if off > top {
+            continue
+        }
+        let bit = 1u64 << ir.narrow(off)
+        // Of two arms with one key the first is taken.
+        if seen & bit == 0 && landing(b, edge_mb, b.arms[i].edge) == to {
+            mask = mask | bit
+        }
+        seen = seen | bit
+    }
+    if int.count_ones(mask) < MASKED {
+        return None
+    }
+    Some(KeySet(block: t, low: low, top: top, mask: mask, to: to, other: other))
+}
+
+pkg fn searches(b: ir.Body, edge_mb: List[u64]) -> Searches {
+    let mut sets: List[KeySet] = ir.empty_list()
     let mut roots: List[Part] = ir.empty_list()
     let mut parts: List[Part] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
-        let ir.Switch(arms: arms, ..) = b.blocks[t].term else {
+        let ir.Switch(arms: arms, otherwise: o, ..) = b.blocks[t].term else {
+            continue
+        }
+        if let Some(set) = key_set(b, edge_mb, t, arms, o) {
+            ir.push(mut sets, set)
             continue
         }
         if arms.len < SEARCHED - 1 {
@@ -53,7 +143,7 @@ pkg fn searches(b: ir.Body) -> Searches {
         let tests = halve(keys, 0, list.len(keys), t, mut parts)
         ir.push(mut roots, Part(block: t, tests: take tests))
     }
-    Searches(roots: take roots, parts: take parts)
+    Searches(sets: take sets, roots: take roots, parts: take parts)
 }
 
 // The tests that find a value among `keys[from .. to]`.
@@ -81,6 +171,16 @@ fn halve(
     tests
 }
 
+// The switch that ends body block `t`, if it tests a mask.
+pkg fn search_set(s: Searches, t: u64) -> Option[KeySet] {
+    for set in s.sets {
+        if set.block == t {
+            return Some(set)
+        }
+    }
+    None
+}
+
 // The searched switch that ends body block `t`.
 pkg fn search_root(s: Searches, t: u64) -> Option[u64] {
     for i in 0u64 .. list.len(s.roots) {
@@ -100,6 +200,25 @@ fn key_branch(mut ops: List[machine.Op], key: u64, cond: machine.Cond, to: u64) 
         ir.push(mut ops, machine.Cmp(left: machine.RAX, right: machine.R10))
     }
     ir.push(mut ops, machine.Branch(cond: cond, to: to))
+}
+
+// RAX, which holds the value, becomes its place in the mask.
+fn set_ops(set: KeySet, mut ops: List[machine.Op]) {
+    if set.low != 0 {
+        let low: i64 = int.truncate(set.low)
+        let near: Option[i32] = int.try_narrow(low)
+        if let Some(n) = near {
+            ir.push(mut ops, machine.ArithImm(op: machine.Sub, dst: machine.RAX, imm: n))
+        } else {
+            ir.push(mut ops, machine.Imm(dst: machine.R10, bits: set.low))
+            ir.push(mut ops, machine.Arith(op: machine.Sub, dst: machine.RAX, src: machine.R10))
+        }
+    }
+    key_branch(mut ops, set.top, machine.Above, set.other)
+    ir.push(mut ops, machine.Imm(dst: machine.R10, bits: set.mask))
+    ir.push(mut ops, machine.TestBit(bits: machine.R10, at: machine.RAX))
+    ir.push(mut ops, machine.Branch(cond: machine.Below, to: set.to))
+    ir.push(mut ops, machine.Jump(to: set.other))
 }
 
 fn part_ops(b: ir.Body, bl: Builder, part: Part, mut ops: List[machine.Op]) {
