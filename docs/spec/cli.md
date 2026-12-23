@@ -1634,9 +1634,9 @@ only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides th
 | Reason | The body was checked because |
 | --- | --- |
 | `unrecorded` | This check keeps no proofs, as in `hirsel test`. |
-| `no_saved_revision` | No earlier check of this program was saved. |
-| `environment_changed` | The compiler, the target or the settings changed. |
-| `new_body` | The last check did not have it. |
+| `no_saved_revision` | No saved check of this program could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`, or a release build after only a dev build. |
+| `environment_changed` | One running compiler checked it before under other conditions. A command that starts afresh gives `no_saved_revision` instead. |
+| `new_body` | A saved check could be used but did not have it, as when the function was just added or the last check chose other tests. |
 | `body_changed`, `signature_changed` | Its own text changed. |
 | `dependency_changed` | A declaration that its body or its signature names changed. |
 | `lookup_changed` | A name it looks up now finds something else. |
