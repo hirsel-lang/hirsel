@@ -928,24 +928,6 @@ The native host binds this `u64` at startup. Default: 32768. Linux CPU stack sna
 
 The native host binds this `u64` at startup. Default: 10. Linux live sampled memory waits this many milliseconds between residency observations. The positive interval must convert to nanoseconds.
 
-<a id="host-prof-near-misses"></a>
-
-## `host.prof.near_misses`
-
-The native host binds this `u64` at startup. Default: 20. Replay memory retains this many highest-utilization scopes. Zero keeps none. An explicit count may not exceed the observation entry budget.
-
-<a id="host-prof-threshold"></a>
-
-## `host.prof.threshold`
-
-The native host binds this `u64` at startup. Default: 80. Replay memory includes scopes at or above this percentage of their byte limit, from 0 through 100.
-
-<a id="host-prof-mem-entries"></a>
-
-## `host.prof.mem_entries`
-
-The native host binds this `u64` at startup. Default: 65536. Explicit memory observation can track 1 through 1048576 entries. Exhaustion records lost state in the capture.
-
 <a id="host-prof-mem-rate"></a>
 
 ## `host.prof.mem_rate`

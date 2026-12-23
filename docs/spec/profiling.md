@@ -590,14 +590,14 @@ of those debits is at refill or scope granularity. An elided bound shares
 the Capacity raise with other operations. Such raises can appear as
 `capacity_unattributed`, with a raise stack and null parent and limit.
 
-Budget rows retain all observed refusals and the [selected number of highest near-misses](../operator-settings.md#host-prof-near-misses)
-at or above the [configured percentage](../operator-settings.md#host-prof-threshold) of their limit. An unopened or still-open scope has a null
-exit timestamp. A recorded parent may fall below the reporting threshold.
+The capture keeps a budget row for the root and for every bound the observer
+saw open, however little of its limit it used, and marks each one that refused
+an admission. Reports list refused scopes first, then those that came closest
+to their limit, up to `--limit`. A still-open scope has a null exit timestamp.
 
-Exact capture can generate a stack snapshot for each allocation. Set
-`HIRSEL_PROFILE_CHUNK_BYTES` to size the two per-worker chunks that all
-runtime streams share. The default is 65536 bytes per chunk. A full chunk
-can cause event loss, reported in `mem_records_lost`. The [observation entry budget](../operator-settings.md#host-prof-mem-entries) bounds each collection. State loss is reported separately.
+Exact capture records the callers of each allocation. The program writes every
+record before it goes on, so none waits in a buffer that could fill. Records
+missing from the runtime's totals are reported in `mem_records_lost`.
 Dropping allocation or free events marks callsite aggregation inexact.
 The final runtime peak counters are independent of those transport losses.
 
