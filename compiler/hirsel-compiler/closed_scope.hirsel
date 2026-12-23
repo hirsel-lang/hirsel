@@ -900,7 +900,12 @@ fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u6
         For(iter: r, token: token, ..) if check.spelled(m, token + 1, "take") => {
             mark_moved(m, c, mut ids, r, c.types[int.widen(r.index)])
         },
-        Block(stmts: stmts, ..) => {
+        Block(stmts: stmts, tail: tail, ..) => {
+            if let Some(y) = tail {
+                if tail_owner(m, c, stmts, y) {
+                    mark_moved(m, c, mut ids, y, c.types[int.widen(y.index)])
+                }
+            }
             for s in check.low(stmts) .. check.high(stmts) {
                 match m.stmts[s] {
                     Let(value: v, ty: written, ..) => {
@@ -951,6 +956,30 @@ fn mark_moves(m: source.syntax.Module, c: check.Checked, mut ids: Indices, j: u6
         },
         _ => {},
     }
+}
+
+// Whether a branch in a block's tail names an owner that dies with the block.
+fn tail_owner(
+    m: source.syntax.Module,
+    c: check.Checked,
+    stmts: source.syntax.Range,
+    y: source.syntax.ExprId,
+) -> bool {
+    let at: u64 = int.widen(y.index)
+    if c.kind[at] == check.LOCAL {
+        return false
+    }
+    let mut leaves: List[u32] = ir.empty_list()
+    moved_leaves(m, c, y, c.types[at], mut leaves)
+    for leaf in leaves {
+        let key = c.target[int.widen(leaf)]
+        for s in check.low(stmts) .. check.high(stmts) {
+            if let Let(..) = m.stmts[s] && c.binds[s] == key {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn mark_fields(
@@ -1136,6 +1165,102 @@ fn hold(mut w: Writer, value: u32, row: u32) {
     ir.push(mut w.owned_text, owner)
 }
 
+// Own a finished part of a value in place while its other parts are made.
+// `at` is the place `ptr` points at. A lent part has another owner.
+fn hold_field(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    ty: u32,
+    ptr: u32,
+    at: u32,
+    row: u32,
+) {
+    if w.normal
+        && !w.terminated
+        && types.owns(m, c.tys, c.field_ty, ty, 0)
+        && fresh_owner_expr(m, c, ids, w, x, true) {
+        bind_row(mut w.owned_rows, ptr, row)
+        bind_row(mut w.byte_locals, ptr, at)
+        ir.push(mut w.owned_text, ptr)
+    }
+}
+
+// Whether `take` hands an owning local to an operation that may only read it.
+fn gives_local(
+    m: source.syntax.Module,
+    c: check.Checked,
+    w: Writer,
+    arg: source.syntax.Arg,
+) -> bool {
+    let i: u64 = int.widen(arg.value.index)
+    let t = c.types[i]
+    w.normal
+        && arg.mode == source.syntax.TAKE
+        && c.kind[i] == check.LOCAL
+        && types.owns(m, c.tys, c.field_ty, t, 0)
+        && !owned_callable(c, t)
+        && option.is_some(row_for(w.move_flags, c.target[i]))
+}
+
+// Own a value that is only read, through a pointer of its own: the value's
+// pointer can carry the cleared move flag of the local it came from.
+fn hold_read(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    v: u32,
+) {
+    let t = c.types[int.widen(x.index)]
+    if !w.normal
+        || w.terminated
+        || !types.owns(m, c.tys, c.field_ty, t, 0)
+        || !fresh_owner_expr(m, c, ids, w, x, true) {
+        return
+    }
+    if let Some(layout) = declared(c, ids, t) {
+        hold(mut w, v, layout.row)
+    }
+}
+
+// The place of a value that is only read. An owner made here stays held until
+// the caller's mark, also when the read goes through its fields.
+fn held_operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[u32, Issue] {
+    let i: u64 = int.widen(x.index)
+    let t = c.types[i]
+    let Some(layout) = declared(c, ids, t) else {
+        return read_base(m, c, ids, mut w, x)
+    }
+    if !w.normal || !types.owns(m, c.tys, c.field_ty, t, 0) {
+        return read_base(m, c, ids, mut w, x)
+    }
+    if let Field(base: b, ..) = source.syntax.expr(m, x) {
+        let from_ty = c.types[int.widen(b.index)]
+        if (c.kind[i] == check.FIELD || c.kind[i] == check.VIEW_FIELD)
+            && held_payload(c, from_ty) == types.NO_TYPE {
+            let from = held_operand(m, c, ids, mut w, b)?
+            let v = part_value(m, c, ids, mut w, from_ty, from, 0, c.target[i], t)?
+            return Ok(declared_place(mut w, 1, v, layout.row))
+        }
+    }
+    if c.kind[i] == check.LOCAL || c.kind[i] == check.CONSTANT {
+        return read_base(m, c, ids, mut w, x)
+    }
+    let v = expression(m, c, ids, mut w, x)?
+    hold_read(m, c, ids, mut w, x, v)
+    Ok(declared_place(mut w, 1, v, layout.row))
+}
+
 fn pattern_has_bindings(m: source.syntax.Module, c: check.Checked, p: source.syntax.PatId) -> bool {
     let at: u64 = int.widen(p.index)
     if c.pat_kind[at] == patterns.P_BIND {
@@ -1173,4 +1298,29 @@ fn has_nested_tag(m: source.syntax.Module, c: check.Checked, p: source.syntax.Pa
         }
     }
     false
+}
+
+// Whether the value of `arg` has the constructor `tag`. The value is only read.
+fn tag_is(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    arg: source.syntax.Arg,
+    tag: u32,
+) -> Result[u32, Issue] {
+    let mark = list.len(w.owned_text)
+    let t = c.types[int.widen(arg.value.index)]
+    let v = if let Some(layout) = declared(c, ids, t) && gives_local(m, c, w, arg) {
+        let given = take_local(m, c, ids, mut w, arg.value, check.NONE)?
+        hold_read(m, c, ids, mut w, arg.value, given)
+        declared_place(mut w, 1, given, layout.row)
+    } else {
+        held_operand(m, c, ids, mut w, arg.value)?
+    }
+    step(mut w)
+    let got = selector(mut w, v)?
+    release_text(mut w, mark)
+    let want = literal(mut w, types.U32, int.widen(tag))?
+    binary(mut w, source.syntax.EQ, types.U32, got, want)
 }
