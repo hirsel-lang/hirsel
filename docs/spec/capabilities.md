@@ -447,6 +447,10 @@ to `n`. The unused reservation returns when the child ends. `spawn` raises `Capa
 refusal. `try_spawn`, `spawn_unit` and `spawn_unit_on` return the capacity error with the
 inputs as unit, one value or an ordered tuple. These limits apply at each spawn. The `task` module has no operation to
 narrow a `Tasks` value by child count.
+A task set holds only handles its owner already has. Set operations and timed
+joins reach `Tasks` under CAP-10 like ordinary joins. They take no extra grant
+argument and cannot spawn. A deadline uses the supplied `Clock`.
+`task.spawn_each` checks each child's grant separately.
 See [CONC-3](tasks.md#conc-3-spawn) and [CONC-15](tasks.md#conc-15-units).
 
 `cores.split(c: Cores, n: u32) -> Result[Cores, Capacity]` attenuates `c` by moving `n`

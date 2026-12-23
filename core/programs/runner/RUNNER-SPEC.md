@@ -600,6 +600,8 @@ For direct HTTP/1 listeners and handed HTTP/1 edge arrivals (plain and TLS), the
 
 **WebSocket serving memory.** Admission funds the session task's rows, deadline entries and bounded replies, the publisher's per-session output, and the Front's transport rows, scratch and link. Binding and granted work draw their declared allowances. Each session charges live granted tasks, including their watchers and task records, against `n_granted`. A Call that would exceed this reservation receives `Refused(Budget)` before its mint runs. Each session's pooled credit, assembly, decode, subscription inputs and pending output remain charged until their last use. Section 3.1 gives the bound for a stalled reader. Kernel buffers are outside the process budget.
 
+When Serve relays messages to the Head, its root ingress reserves working space for decoding and the bind and granted-call allowances for all sessions. The ingress also reserves `charge.task_set(slots)` for helper completions. Divide the working space including those allowances by `charge.task(bytes[()], 4096)`, round down and add one slot for generation retirement. Ingress collects completed helpers before handling each message. Every remaining helper holds at least the minimum task charge. The message queue bounds buffered messages only.
+
 ### 3.1 Call credit
 
 A connection may send calls up to its grant in both calls and bytes. The place backs each grant before issuing it. A call within the grant has wire and memory room. Store admission follows STORE-SPEC §1.8.

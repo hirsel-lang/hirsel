@@ -1181,6 +1181,17 @@ drop of a key object, each schedule operation that can retire ledger charges (`k
 retirement is also a take point, even on a visit that folds nothing. One visit that can
 fold both a refund and a retirement counts once.
 
+Completion-set registration rechecks, removal, `join_until`, `next`, `try_next`
+and teardown each count every visit to the helper inbox as a take point,
+including a visit that folds no arrivals. A wake signals pending input. Only
+the parent's take applies the end, with its identity, result or causes,
+survivor charges and residual steps. These visits have no settled tape
+encoding. With recording active the shell refuses `task.set`, `add`,
+`remove`, `cancel_all`, `try_next`, `next`, `join_until` and set cleanup as
+unsupported before touching operands. Consequently `task.join_first_ok`
+cannot start selection. `task.spawn_each` uses ordinary `try_spawn` calls
+under their existing rules. No other recording or replay coverage changes.
+
 The native runtime drains the mailbox at these sites, each with its kind:
 
 | drain site | kind |

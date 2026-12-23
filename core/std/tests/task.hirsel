@@ -413,3 +413,264 @@ fn part_range_index_past() -> u64 {
 fn part_range_index_past_law() {
     assert(support.cause(isolate(part_range_index_past)) == "Fail")
 }
+
+fn success(take n: u64) -> Result[u64, u64] {
+    Ok(n)
+}
+
+fn refused(take n: u64) -> Result[u64, u64] {
+    Error(n)
+}
+
+fn over_budget(take n: u64) -> Result[u64, u64] {
+    let xs: Bytes = list.with_capacity(n)
+    Ok(list.capacity(xs))
+}
+
+fn check_first_report(report: std.task.Race[Result[u64, u64]]) {
+    let Won(1) = report.decision else {
+        fail("wrong winner")
+    }
+    let Error(Failed(cs)) = view report.outcomes[0] else {
+        fail("missing failure")
+    }
+    assert(std.task.causes_text(cs) == "Capacity: requested 8192, available 1024")
+    let Ok(Ok(42)) = view report.outcomes[1] else {
+        fail("missing value")
+    }
+}
+
+@test
+fn first_ok_keeps_failure(tasks: Tasks) waits {
+    let (mono, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let a = task.spawn(tasks, bytes 1024, 8192u64, over_budget)
+    let b = result.unwrap(task.spawn_unit(tasks, bytes 4096, 42u64, success))
+    assert(clock.idle(mut hand) == None)
+    let report = std.task.join_first_ok([take a, take b], At(mono, 0))
+    check_first_report(report)
+    assert(result.unwrap(std.task.winner(take report)) == 42)
+}
+
+fn delayed_error(take gate: Receiver[u64]) -> Result[u64, u64] waits {
+    Error(result.unwrap(channel.receive(gate)))
+}
+
+fn collect_errors(tasks: Tasks, mono: Clock, take gate: Receiver[u64]) waits {
+    let a = task.spawn(tasks, bytes 1024, take gate, delayed_error)
+    let b = task.spawn(tasks, bytes 1024, 22u64, refused)
+    let report = std.task.join_first_ok([take a, take b], At(mono, 10))
+    let Error(take kept) = std.task.winner(take report) else {
+        fail("unexpected winner")
+    }
+    let Exhausted = kept.decision else {
+        fail("not exhausted")
+    }
+    let Ok(Error(11)) = view kept.outcomes[0] else {
+        fail("first error")
+    }
+    let Ok(Error(22)) = view kept.outcomes[1] else {
+        fail("second error")
+    }
+}
+
+@test
+fn first_ok_all_errors(tasks: Tasks) waits {
+    let (mono, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let p = task.spawn(tasks, bytes 65536, tasks, mono, take rx, collect_errors)
+    assert(clock.idle(mut hand) == Some(10))
+    result.unwrap(channel.send(tx, 11))
+    result.unwrap(task.join(take p))
+    assert(clock.idle(mut hand) == None)
+}
+
+fn late(take gate: Receiver[()]) -> Result[u64, u64] {
+    loop {
+        if let Ok(()) = channel.try_receive(gate) {
+            return Ok(73)
+        }
+    }
+}
+
+resource type ReleaseGate: send {
+    tx: Sender[()]
+} drop(gate) {
+    result.unwrap(channel.try_send(gate.tx, ()))
+    fail("drain")
+}
+
+fn blocked(take guard: ReleaseGate, take rx: Receiver[()]) -> Result[u64, u64] waits {
+    result.unwrap(channel.receive(rx))
+    Ok(99)
+}
+
+@test
+fn first_ok_late_success(tasks: Tasks) waits {
+    let (clock, h) = provide.clock(0, 0)
+    let (tx, gate): (Sender[()], Receiver[()]) = channel.new(1)
+    let (hold, rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let guard = result.unwrap(ReleaseGate(tx: take tx))
+    let a = task.spawn(tasks, bytes 4096, take gate, late)
+    let b = task.spawn(tasks, bytes 4096, take guard, take rx, blocked)
+    let report = std.task.join_first_ok([take a, take b], At(clock, 0))
+    let TimedOut = report.decision else {
+        fail("drain changed decision")
+    }
+    let Ok(Ok(73)) = view report.outcomes[0] else {
+        fail("lost late value")
+    }
+    let Error(Cancelled(chain)) = view report.outcomes[1] else {
+        fail("lost cancellation")
+    }
+    let mut index = 0u64
+    for cause in chain {
+        match (index, cause.kind) {
+            (0, Cancelled) => {},
+            (1, Fail(message)) => assert(message == "drain"),
+            _ => fail("wrong cause"),
+        }
+        index += 1
+    }
+    assert(index == 2)
+}
+
+fn empty_report(take _: ()) waits {
+    let list: List[Task[Result[u64, u64]]] = list.new()
+    let _ = std.task.join_first_ok(take list, Never)
+}
+
+@test
+fn first_ok_empty(tasks: Tasks) waits {
+    let p = task.spawn(tasks, bytes 4096, (), empty_report)
+    let Error(Failed(chain)) = task.join(take p) else {
+        fail("empty race")
+    }
+    assert(std.task.causes_text(chain) == "Bounds")
+}
+
+fn collect_input(take input: Receiver[u64]) -> u64 waits {
+    result.unwrap(channel.receive(input))
+}
+
+@test
+fn spawn_each_returns_suffix(tasks: Tasks) waits {
+    let (one, a): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (two, b): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (three, c): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let input: List[Receiver[u64]] = [take a, take b, take c]
+    let attempt = bound bytes 5000 {
+        std.task.spawn_each(tasks, bytes 4096, take input, collect_input)
+    }
+    let Error((capacity, take prefix, take suffix)) = result.unwrap(take attempt) else {
+        fail("admitted all")
+    }
+    assert(
+        capacity.requested == option.unwrap(charge.task(bytes[u64], 4096))
+            && list.len(prefix) == 1
+            && list.len(suffix) == 2,
+    )
+    result.unwrap(channel.send(one, 11))
+    result.unwrap(channel.send(two, 22))
+    result.unwrap(channel.send(three, 33))
+    for take h in take prefix {
+        assert(result.unwrap(task.join(take h)) == 11)
+    }
+    assert(result.unwrap(channel.receive(suffix[0])) == 22)
+    assert(result.unwrap(channel.receive(suffix[1])) == 33)
+}
+
+fn cancelled_reply(take rx: Receiver[()]) -> Result[u64, u64] waits {
+    result.unwrap(channel.receive(rx))
+    Ok(1)
+}
+
+fn forward_reply(take tasks: Tasks) -> Result[u64, u64] waits {
+    let (to, rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut grandchild = task.spawn(tasks, bytes 4096, take rx, cancelled_reply)
+    task.cancel(mut grandchild)
+    let Error(Cancelled(take chain)) = task.join(take grandchild) else {
+        fail("missing cancellation")
+    }
+    fail_causes(take chain)
+}
+
+fn compute_only(take n: u64) -> Result[u64, u64] {
+    Ok(spin(n))
+}
+
+@test
+fn first_ok_loser_causes(tasks: Tasks) waits {
+    let (_, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let a = task.spawn(tasks, bytes 32768, tasks, forward_reply)
+    let b = task.spawn(tasks, bytes 4096, 42u64, success)
+    assert(clock.idle(mut hand) == None)
+    let c = result.unwrap(
+        bound steps 100000 {
+            task.spawn(tasks, bytes 4096, 17u64, compute_only)
+        },
+    )
+    let report = std.task.join_first_ok([take a, take b, take c], Never)
+    let Won(1) = report.decision else {
+        fail("lost winner")
+    }
+    let Error(Cancelled(chain)) = view report.outcomes[0] else {
+        fail("missing forwarded cause")
+    }
+    assert(std.task.causes_text(chain) == "Cancelled")
+    let Error(Failed(limit)) = view report.outcomes[2] else {
+        fail("missing limit")
+    }
+    assert(std.task.causes_text(limit) == "OutOfTime")
+    task.check_cancel()
+}
+
+fn cancelled_selection(tasks: Tasks, mono: Clock, take gate: Receiver[()]) waits {
+    let losing = task.spawn(tasks, bytes 4096, take gate, cancelled_reply)
+    let _ = std.task.join_first_ok([take losing], At(mono, 10))
+    fail("returned a report")
+}
+
+@test
+fn first_ok_parent_cancel(tasks: Tasks) waits {
+    let (mono, h) = provide.clock(0, 0)
+    let mut hand = take h
+    let (tx, rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut parent = task.spawn(tasks, bytes 65536, tasks, mono, take rx, cancelled_selection)
+    assert(clock.idle(mut hand) == Some(10))
+    task.cancel(mut parent)
+    clock.advance_to(mut hand, 10)
+    let Error(Cancelled(_)) = task.join(take parent) else {
+        fail("parent survived")
+    }
+    let Error(Closed(())) = channel.try_send(tx, ()) else {
+        fail("child still live")
+    }
+    assert(clock.idle(mut hand) == None)
+}
+
+@test
+fn spawn_each_owned_winner(tasks: Tasks) waits {
+    let input: List[String] = [string.from("one"), string.from("two")]
+    let jobs = result
+        .unwrap(std.task.spawn_each(
+        tasks,
+        bytes 4096,
+        take input,
+        fn(take x: String) -> Result[String, String] {
+            if x == "two" {
+                Ok(take x)
+            } else {
+                Error(take x)
+            }
+        },
+    ))
+    let report = std.task.join_first_ok(take jobs, Never)
+    let Won(1) = report.decision else {
+        fail("wrong owner")
+    }
+    let chosen = result.unwrap(std.task.winner(take report))
+    assert(chosen == "two")
+}

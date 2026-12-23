@@ -197,7 +197,45 @@ give; if the child is still running it returns `Error(h)`, the same handle, whic
 `try_join`, `join` or cleaning takes as usual. It is not a cancellation point, and a
 running child makes it a poll (CONC-10).
 
-The standard library extends `task` with two convenience helpers
+#### Timed joins and bounded sets
+
+`task.join_until(take h, until)` waits for one child. It returns `Ok(outcome)` with
+the ordinary join result or `Error(h)` with the original handle on expiry. The child
+continues with the same grants. The caller can widen a local child, wait again or
+cancel it. `Never` waits without a deadline.
+
+`task.set::[R](n)` reserves a parent-local, non-send `TaskSet[R]` or returns
+`Error(Capacity)` ([MEM-24](budgets.md#mem-24-logical-charges)). Zero capacity
+raises `Bounds`. Members can be local, helper or dedicated tasks of the same result
+type. All the following operations allocate nothing.
+
+- `task.add(mut s, take h)` transfers the handle and returns `Ok(id)`. Ids start
+  at zero and increase on each success, including reinsertion. Exhausting the
+  ordinal stops the run (FAIL-15). A full set returns `Error(h)`, even for an
+  ended child.
+- `task.remove(mut s, id)` returns `None` if absent. Otherwise it retires the
+  registration, queued readiness and any wake using the slot before returning
+  `Some(h)`. Neither operation joins a child or returns a dedicated loan or steps.
+- `task.next(mut s, until)` waits for one end. At entry and on wake the order is
+  unshielded caller cancellation, the head of the ready queue, empty membership,
+  then expiry. The result is `Done(id, outcome)`, `Empty` or `TimedOut`. Expiry leaves
+  membership intact. The same order applies to `join_until` without the empty case.
+  Both waits retire their waiter and timer on every exit.
+- `task.try_next(mut s)` takes the same head as `Some((id, outcome))` or immediately
+  returns `None`. Each take joins exactly once, with the same charges, residuals,
+  surviving values and causes as `join`.
+- `task.cancel_all(mut s)` requests cancellation of live members in insertion
+  order. Drain with `next` and `Never` through `Empty` to recover their outcomes.
+
+Insertion registers the child and rechecks its end. Already-ended children enter
+the ready tail in insertion order. Local ends follow cleanup. A helper posts its
+end to the parent's inbox and signals pending input. The parent takes arrivals in
+inbox order and appends them to the ready queue. This gives no global order across
+units. A wake alone transfers no result or credit. Removing and reusing a slot
+cannot deliver an old end to its new occupant.
+
+The standard library extends `task` with [grouped starts and first success](../../core/std/api/task.md)
+and two convenience helpers
 ([`std.task`](../../core/std/api/task.md)): `task.cancel_join(take h: Task[R]) -> Result[R, JoinError] waits`
 requests cancellation and joins `h` in one call, and `task.causes_text(causes: Causes) -> String`
 formats a `Causes` chain as a single readable line.
@@ -241,6 +279,9 @@ sees the deadline or the `Clock`. Cancellation, the deadline and the server's
 deadline wins, the caller sees `Aborted` or `TimedOut` as from the host, and the reply
 returns `Error(Withdrawn)` with no effect on the caller, so a server commits its own state
 only after `reply` returns `Ok(())`.
+Spawn admission, including refused admission and helper starts, leaves cancellation
+pending. So do `set`, `add`, `remove`, `try_next` and `cancel_all`. Both `next` and
+`join_until` are cancellation points, including with an expired deadline.
 A user function declared `waits` is not itself a cancellation point. A flow operation ends at its closure within the stages' step bounds and observes no cancellation. A task looping over flow operations observes cancellation only where it reaches an explicit cancellation point. Observing a request normally raises the cause `Cancelled`
 ([FAIL-2](failure.md#fail-2-causes)), which runs the task's cleanup. `host.wait_until`,
 `exec.wait` and `exec.signal` observe the request by returning a typed `Aborted` error.
@@ -283,6 +324,12 @@ Cleaning an unjoined `Task[R]` cancels the child, waits for it to end with cance
 shielded, then drops its result or its cause chain. The wait, the custody transfer of the
 result and its refund are recorded events (CONC-10). Cancellation therefore reaches every
 descendant through its spawner's cleanup.
+
+Cleaning a set first requests cancellation of every remaining live member, then
+joins under shield in insertion order and drops each unclaimed result or chain.
+This applies during parent unwind too. A failing result finalizer follows FAIL-8
+through FAIL-12. Close dependencies that require parent action before draining.
+Collect a handle explicitly when the protocol requires a returned resource.
 
 ### CONC-9: Queue drop
 
@@ -591,7 +638,7 @@ in fixed order: (1) one unlent core from `cores` (refusing with
 and (3) `x`'s content charge `<= n`. Any refusal returns `Error((c, x))` leaving `x`, `cores`,
 and the caller's byte limit untouched. The lent core returns to `cores` (or to its nearest
 live ancestor if `cores` was a split handle that has since been dropped) once, when the
-returned `Task[R]` is joined (`task.join`, `task.try_join`) or cleaned. `Cores` is owned and
+returned `Task[R]` is joined (including through `join_until`, `try_join`, `next` or `try_next`) or cleaned. `Cores` is owned and
 `send`, so it may move among tasks within its unit, but is neither `cross` nor `shareable`,
 so it cannot cross into a helper unit or be placed in `Shared`, `Arc`, `Rc`, or `Posted`.
 

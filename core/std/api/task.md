@@ -27,6 +27,48 @@ program that joins a failed or cancelled task and reports why. `Fail(m)` reads
 reads its name: `Overflow`, `Bounds`, `Division`, `Unwrap`, `Cancelled`,
 `OutOfTime`, `Stack`. Causes added during cleanup are not rendered.
 
+## Grouped starts and first success
+
+`task.spawn_each(tasks, bytes n, take inputs, f)` reserves a handle list and tries
+one local child per input, in order, each with its own `n` byte grant. It returns
+`Ok(jobs)` or, at the first refusal, `Error((capacity, started, remaining))`.
+The caller owns both the started handles and the unstarted inputs, starting
+with the refused input. Earlier effects stand. Use a separate gate if work
+must wait for all participants.
+
+```hirsel
+fn choose(tasks: Tasks, c: Clock, end: u64) -> u64 waits {
+    let a = task.spawn(tasks, bytes 4096, 1u64, read)
+    let b = task.spawn(tasks, bytes 4096, 2u64, read)
+    let report = task.join_first_ok([take a, take b], At(c, end))
+    result.unwrap(task.winner(take report))
+}
+
+fn read(take n: u64) -> Result[u64, u64] {
+    if n == 1 { Error(n) } else { Ok(n) }
+}
+```
+
+`task.join_first_ok(take jobs, until)` accepts local, helper and dedicated
+handles returning `Result[T, E]`. Empty input raises `Bounds`. It reserves the
+set and outcome storage before waiting, registers in input order and selects
+the first joined application success. Its `Race[Result[T, E]]` has two fields.
+
+- `decision` is `Won(i)` for the zero-based winning input, `Exhausted` after
+  every child has lost, or `TimedOut` when the deadline wins.
+- `outcomes[i]` owns that input's complete join result, including application
+  errors, cancellation and all causes added by cleanup.
+
+The decision is final before outstanding children are cancelled together and
+drained. A late success stays in the report. The deadline bounds selection
+only. Close any dependency requiring the caller before entering this operation.
+A compute-only child can delay return or exhaust shared steps. Give it a bound
+and explicit cancellation points. Caller cancellation at a wait aborts collection
+and cleans up the remaining work.
+
+`task.winner(take report)` moves the winner into `Ok(value)` and drops the other
+outcomes. On exhaustion or timeout it returns `Error(report)` intact.
+
 ## Ordered fan-out
 
 ```

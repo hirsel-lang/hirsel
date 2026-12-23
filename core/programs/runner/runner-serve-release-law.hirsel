@@ -194,7 +194,7 @@ fn w3_1_anonymous_hello_direct_head(
         replies,
     ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(1u64, bytes 4096u64))
     let mut rows: Map[u64, RootRowLease] = map.new()
-    let mut helpers: List[Task[()]] = list.new()
+    let mut helpers = root_helpers(1u64)
     let mut registration: Option[IngressGeneration[(), W3cHandles]] = None
     let caller = option.unwrap(anonymous_caller(random))
     assert(handle_serve_to_head(
@@ -209,8 +209,7 @@ fn w3_1_anonymous_hello_direct_head(
         tasks,
         time,
     ))
-    if list.len(helpers) != 0u64 {
-        let _ = task.cancel_join(option.unwrap(list.pop(mut helpers)))
+    if helpers.active != 0u64 {
         return Error("anonymous Hello spawned a bind helper")
     }
     clock.set_wall(mut wall, 2000u64)
@@ -259,7 +258,9 @@ fn w3_1_anonymous_hello_direct_head(
     }
     assert(at.store == branch.store && at.branch == branch.id && at.version == 1u64)
     result.unwrap(channel.send(reply, sample))
-    result.unwrap(task.join(option.unwrap(list.pop(mut helpers))))
+    let Done(_, Ok(())) = task.next(mut helpers.pending, Never) else {
+        fail("root helper")
+    }
     let Ok(CrossBindAnswered(18u64, 30u64, take second)) = conn.try_receive(replies) else {
         return Error("missing bookmarked answer")
     }
@@ -289,7 +290,7 @@ fn w3_1_cross_batch_preserves_call_session(
         replies,
     ): (core.Client[HeadToServe], Inbox[HeadToServe]) = result.unwrap(conn.new(4u64, bytes 4096u64))
     let mut rows: Map[u64, RootRowLease] = map.new()
-    let mut helpers: List[Task[()]] = list.new()
+    let mut helpers = root_helpers(1u64)
     let mut r_hooked: Registry[(), W3cHandles] = registry()
     result
         .unwrap(on_disconnect(mut r_hooked, cross_session_noop_disconnect, 65536u64, DEFAULT_STEPS))
@@ -576,8 +577,8 @@ fn w3_1_cross_batch_preserves_call_session(
     }
     assert(got_sid == sid1)
     result.unwrap(channel.send(sup, SessionClosed(41u64)))
-    while let Some(take h) = list.pop(mut helpers) {
-        result.unwrap(task.join(take h))
+    while let Done(_, take outcome) = task.next(mut helpers.pending, Never) {
+        result.unwrap(take outcome)
     }
     let Ok(CrossSessionClosed(41u64)) = conn.try_receive(replies) else {
         return Error("missing CrossSessionClosed(41)")
@@ -760,4 +761,117 @@ fn cross_session_cleanup_waits_for_receipt() -> Result[(), ()] waits {
         }
     }
     Ok(())
+}
+
+fn wait_for_root_release(take rx: Receiver[u64]) waits {
+    assert(result.unwrap(channel.receive(rx)) == 42)
+}
+
+@test
+fn root_helper_limit(tasks: Tasks) waits {
+    let mut helpers = root_helpers(2u64)
+    let (a, first): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (b, second): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let cost = option.unwrap(charge.task(bytes[()], 4096u64))
+    let exact = bound bytes cost {
+        start_root_helper(mut helpers, tasks, bytes 4096, take first, wait_for_root_release)
+    }
+    result.unwrap(result.unwrap(take exact))
+    let short = bound bytes (cost - 1u64) {
+        start_root_helper(mut helpers, tasks, bytes 4096, take second, wait_for_root_release)
+    }
+    let Error((cap, take back)) = result.unwrap(take short) else {
+        fail("over-admitted")
+    }
+    assert(helpers.active == 1 && cap.requested == cost && cap.available == cost - 1u64)
+    result.unwrap(channel.send(b, 23))
+    assert(result.unwrap(channel.receive(back)) == 23)
+    result.unwrap(channel.send(a, 42))
+    let Done(_, Ok(())) = task.next(mut helpers.pending, Never) else {
+        fail("lost helper")
+    }
+}
+
+@test
+fn root_binds_survive_generation_switch(tasks: Tasks, random: Random, clock: Clock) waits {
+    let count = 67u64
+    let mut config = wire_defaults(65536u64, std.http_origin.native_origin())
+    config.n_pool = 524288u64
+    config.socket.max_frame = 16384u64
+    let cost = option.unwrap(charge.task(bytes[()], 4096u64))
+    let fixed = 131072u64 + 65536u64
+    let boundary = cost - (fixed + 8192u64) % cost
+    config.n_granted = boundary - 1u64
+    let below = result.unwrap(serve_bridge_bytes(false, config, 262144u64, 1u64, 8192u64))
+    config.n_granted = boundary
+    let at = result.unwrap(serve_bridge_bytes(false, config, 262144u64, 1u64, 8192u64))
+    assert(at == below + 48u64)
+    let (grant, _, _) = result.unwrap(reserve_serve_unit(config, 262144u64, count, 0u64, 8192u64))
+    let budget = result.unwrap(head_ingress_budget(config, grant))
+    let work = fixed + count * (8192u64 + boundary)
+    let slots = work / cost + 1u64
+    assert(budget.slots == slots && budget.grant == work + option.unwrap(charge.task_set(slots)))
+    let (
+        serve,
+        incoming,
+    ): (
+        core.Client[ServeToHead],
+        Inbox[ServeToHead],
+    ) = result.unwrap(conn.new(SERVE_TO_HEAD_CAP, bytes 65536u64))
+    let (
+        answers,
+        replies,
+    ): (
+        core.Client[HeadToServe],
+        Inbox[HeadToServe],
+    ) = result.unwrap(conn.new(count, bytes 65536u64))
+    let (head, requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(count)
+    let (post, _events) = publisher_channel(1u64, RowsOnly)
+    let (
+        install,
+        generations,
+    ): (Sender[Registry[(), ()]], Receiver[Registry[(), ()]]) = channel.new(1u64)
+    let job = RootHeadIngressJob(
+        helper_slots: budget.slots,
+        from_serve: take incoming,
+        head_to: take head,
+        pub_to: take post,
+        to_serve: take answers,
+        bind_grant: None,
+        call_grant: None,
+        registration: registry::[(), ()](),
+        generations: take generations,
+        tasks,
+        clock,
+    )
+    let run: fn(take RootHeadIngressJob[(), ()]) -> () waits = root_head_ingress
+    let ingress = task.spawn(tasks, bytes budget.grant, take job, run)
+    let caller = option.unwrap(anonymous_caller(random))
+    for id in 1u64 .. count + 1u64 {
+        result.unwrap(conn.send(serve, CrossBindAsk(id, id, None, clone(caller), true, None)))
+    }
+    result.unwrap(channel.send(install, registry::[(), ()]()))
+    let (
+        ask,
+        switched,
+    ): (
+        core.Client[core.Client[()]],
+        Inbox[core.Client[()]],
+    ) = result.unwrap(conn.new(1u64, bytes 0u64))
+    result.unwrap(conn.send(serve, CrossSwitchGrants(1u64, 0u64, take ask)))
+    let Ok(take retired) = conn.receive(switched) else {
+        fail("ingress closed on switch")
+    }
+    assert(!result.is_ok(conn.try_receive(replies)))
+    let mut held: List[Sender[StreamTime]] = list.new()
+    for _ in 0u64 .. count {
+        let Ok(ReadStreamTime(take reply, None)) = channel.receive(requests) else {
+            fail("bind did not reach Head")
+        }
+        list.push(mut held, take reply)
+    }
+    drop(take retired)
+    drop(take serve)
+    result.unwrap(task.join(take ingress))
+    drop(take held)
 }

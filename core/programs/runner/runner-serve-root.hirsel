@@ -7,6 +7,7 @@ type RootRowLease: send {
 }
 
 type RootHeadIngressJob[G: send, H: shareable + inert + send]: send {
+    helper_slots: u64,
     from_serve: Inbox[ServeToHead],
     head_to: Sender[HeadInput],
     pub_to: PublisherPost,
@@ -126,22 +127,44 @@ fn root_row_session_work(
     SessionWork(id: session_id, active: take tx)
 }
 
-fn prune_root_helpers(mut helpers: List[Task[()]]) {
-    let mut keep: List[Task[()]] = list.new()
-    while let Some(take h) = list.pop(mut helpers) {
-        if let Error(take still_running) = task.try_join(take h) {
-            list.push(mut keep, take still_running)
-        }
+type RootHelpers {
+    pending: TaskSet[()],
+    active: u64,
+    capacity: u64
+}
+
+fn root_helpers(capacity: u64) -> RootHelpers {
+    RootHelpers(pending: result.unwrap(task.set::[()](capacity)), active: 0, capacity)
+}
+
+fn track_root_helper(mut helpers: RootHelpers, take h: Task[()]) {
+    if let Error(take rejected) = task.add(mut helpers.pending, take h) {
+        drop(take rejected)
+        fail("root helper reservation lost")
     }
-    while let Some(take h) = list.pop(mut keep) {
-        list.push(mut helpers, take h)
+    helpers.active += 1
+}
+
+fn start_root_helper[X: send](
+    mut helpers: RootHelpers,
+    tasks: Tasks,
+    bytes n: u64,
+    take job: X,
+    run: fn(take X) -> () waits,
+) -> Result[(), (Capacity, X)] {
+    if helpers.active == helpers.capacity {
+        return Error((Capacity(requested: 1, available: 0), take job))
     }
+    let h = task.try_spawn(tasks, bytes n, take job, run)?
+    track_root_helper(mut helpers, take h)
+    Ok(())
 }
 
 fn root_head_ingress[G: send, H: shareable + inert + send](
     take job: RootHeadIngressJob[G, H],
 ) waits {
     let RootHeadIngressJob(
+        helper_slots,
         from_serve: take from_serve,
         head_to: take head_to,
         pub_to: take pub_to,
@@ -162,10 +185,9 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
         drained: take drained,
     ))
     let mut rows: Map[u64, RootRowLease] = map.new()
-    let mut helpers: List[Task[()]] = list.new()
+    let mut helpers = root_helpers(helper_slots)
     let pub_opt = Some(take pub_to)
     loop {
-        prune_root_helpers(mut helpers)
         let Ok(take first) = conn.receive(from_serve) else {
             break
         }
@@ -198,16 +220,11 @@ fn root_head_ingress[G: send, H: shareable + inert + send](
                 tasks,
                 clock,
             ) {
-                while let Some(take h) = list.pop(mut helpers) {
-                    let _ = task.cancel_join(take h)
-                }
                 return
             }
         }
     }
-    while let Some(take h) = list.pop(mut helpers) {
-        let _ = task.cancel_join(take h)
-    }
+    drop(take helpers)
     for (row_id, entry) in rows {
         if latest.read(entry.live).active {
             latest.publish(entry.live, arc.new(HeadLife(active: false)))
@@ -365,7 +382,7 @@ fn build_cross_run_requests(
 fn handle_serve_to_head[G: send, H: shareable + inert + send](
     take msg: ServeToHead,
     mut rows: Map[u64, RootRowLease],
-    mut helpers: List[Task[()]],
+    mut helpers: RootHelpers,
     head_to: Sender[HeadInput],
     to_serve: core.Client[HeadToServe],
     bind_grant: Option[BindGrant[G]],
@@ -419,7 +436,7 @@ fn relay_session_close(take job: RootSessionClose) waits {
 fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
     take msg: ServeToHead,
     mut rows: Map[u64, RootRowLease],
-    mut helpers: List[Task[()]],
+    mut helpers: RootHelpers,
     head_to: Sender[HeadInput],
     pub_to: Option[PublisherPost],
     to_serve: core.Client[HeadToServe],
@@ -429,6 +446,9 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
     tasks: Tasks,
     clock: Clock,
 ) -> bool waits {
+    while let Some(_) = task.try_next(mut helpers.pending) {
+        helpers.active -= 1
+    }
     match take msg {
         CrossTurnBatch(
             take payload,
@@ -529,25 +549,20 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
             )
             let reply_serve = conn.client(to_serve)
             if let Ok(
-                take h,
-            ) = task.try_spawn(
+                (),
+            ) = start_root_helper(
+                mut helpers,
                 tasks,
-                bytes 4096u64,
-                row_id,
-                take reply_from,
-                take reply_serve,
-                fn(
-                    rid: u64,
-                    take rx: Receiver[ServeInput],
-                    take out: core.Client[HeadToServe],
-                ) waits {
+                bytes ROOT_HELPER_BYTES,
+                (row_id, take reply_from, take reply_serve),
+                fn(take args: (u64, Receiver[ServeInput], core.Client[HeadToServe])) waits {
+                    let (rid, take rx, take out) = take args
                     if let Ok(SessionDecided(take decided)) = channel.receive(rx) {
                         let answer = box.unbox(take decided)
                         let _ = conn.send(out, CrossSessionDecided(rid, answer.decision))
                     }
                 },
             ) {
-                list.push(mut helpers, take h)
                 if let Error(_) = channel.send(head_to, OpenSession(box.new(take req))) {
                     return false
                 }
@@ -607,8 +622,14 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 receipt: take reply_from,
                 out: conn.client(to_serve),
             )
-            match task.try_spawn(tasks, bytes 4096u64, take job, relay_session_close) {
-                Ok(take h) => list.push(mut helpers, take h),
+            match start_root_helper(
+                mut helpers,
+                tasks,
+                bytes ROOT_HELPER_BYTES,
+                take job,
+                relay_session_close,
+            ) {
+                Ok(()) => {},
                 Error((_, take retained)) => relay_session_close(take retained),
             }
         },
@@ -625,23 +646,23 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 return false
             }
             let reply_serve = conn.client(to_serve)
-            if let Ok(
-                take h,
-            ) = task.try_spawn(
+            if let Error(
+                _,
+            ) = start_root_helper(
+                mut helpers,
                 tasks,
-                bytes 4096u64,
-                row_id,
-                req_id,
-                stream,
-                take from,
-                take reply_serve,
+                bytes ROOT_HELPER_BYTES,
+                (row_id, req_id, stream, take from, take reply_serve),
                 fn(
-                    rid: u64,
-                    qid: u64,
-                    take sid: StreamId,
-                    take rx: Receiver[Option[(u64, store.RequestDigest)]],
-                    take out: core.Client[HeadToServe],
+                    take args: (
+                        u64,
+                        u64,
+                        StreamId,
+                        Receiver[Option[(u64, store.RequestDigest)]],
+                        core.Client[HeadToServe],
+                    ),
                 ) waits {
+                    let (rid, qid, sid, take rx, take out) = take args
                     let answer = match channel.receive(rx) {
                         Ok(take found) => take found,
                         Error(_) => None,
@@ -649,8 +670,6 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                     let _ = conn.send(out, CrossStreamLatestReply(rid, qid, sid, take answer))
                 },
             ) {
-                list.push(mut helpers, take h)
-            } else {
                 let _ = conn.send(to_serve, CrossStreamLatestReply(row_id, req_id, stream, None))
             }
         },
@@ -711,9 +730,9 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 to_serve: conn.client(to_serve),
             )
             let run: fn(take RootBindJob[G]) -> () waits = run_root_bind_job
-            if let Ok(take h) = task.try_spawn(tasks, bytes allowance, take job, run) {
-                list.push(mut helpers, take h)
-            } else {
+            if let Error(
+                _,
+            ) = start_root_helper(mut helpers, tasks, bytes allowance, take job, run) {
                 send_cross_bind_answer(to_serve, row_id, req_id, CrossBindErr(Unavailable))
             }
         },
@@ -723,21 +742,22 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 None => None,
             }
             let fallback = conn.client(answer)
-            if let Ok(
-                take h,
-            ) = task.try_spawn(
+            if let Error(
+                _,
+            ) = start_root_helper(
+                mut helpers,
                 tasks,
-                bytes 4096u64,
-                probe_id,
-                take key,
-                take probes,
-                take answer,
+                bytes ROOT_HELPER_BYTES,
+                (probe_id, take key, take probes, take answer),
                 fn(
-                    pid: u64,
-                    take k: Bytes,
-                    take service: Option[Sender[std.stream_watch.Probe]],
-                    take out: core.Client[WatchProbeAnswer],
+                    take args: (
+                        u64,
+                        Bytes,
+                        Option[Sender[std.stream_watch.Probe]],
+                        core.Client[WatchProbeAnswer],
+                    ),
                 ) waits {
+                    let (pid, take k, take service, take out) = take args
                     let verdict: u8 = match take service {
                         Some(take to) => {
                             let (r_to, r_from): (Sender[bool], Receiver[bool]) = channel.new(1u64)
@@ -761,13 +781,12 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                     let _ = conn.send(out, WatchProbeAnswer(probe: pid, verdict))
                 },
             ) {
-                list.push(mut helpers, take h)
-            } else {
                 // try_send-drop-ok: an unanswered probe fails closed at its deadline
                 let _ = conn.try_send(fallback, WatchProbeAnswer(probe: probe_id, verdict: 2u8))
             }
         },
         CrossSwitchGrants(generation, retired, take ask) => {
+            assert(helpers.active < helpers.capacity)
             if let Some(mut current) = registration {
                 let Ok(take next) = channel.try_receive(current.generations) else {
                     return false
@@ -781,11 +800,11 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 current.generation = generation
                 current.hold = take hold
                 let jobs = replace(mut current.drained, take drained)
-                list.push(
+                track_root_helper(
                     mut helpers,
                     task.spawn(
                         tasks,
-                        bytes 4096u64,
+                        bytes ROOT_HELPER_BYTES,
                         retired,
                         take sessions,
                         take jobs,
@@ -862,8 +881,8 @@ fn handle_serve_to_head_with_pub[G: send, H: shareable + inert + send](
                 to_serve: take to_serve_copy,
             )
             let run: fn(take RootGrantedCallJob[G]) -> () waits = run_root_granted_call
-            match task.try_spawn(tasks, bytes call_budget, take job, run) {
-                Ok(take h) => list.push(mut helpers, take h),
+            match start_root_helper(mut helpers, tasks, bytes call_budget, take job, run) {
+                Ok(()) => {},
                 Error((cap, _)) => {
                     let codec: std.codec.Codec[Outcome] = std.codec.of()
                     let mut raw: Bytes = list.new()

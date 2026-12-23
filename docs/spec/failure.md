@@ -18,7 +18,7 @@ raised it:
 | cause | raised by |
 |---|---|
 | `Overflow` | checked integer arithmetic, conversion and shift counts ([SEM-1](semantics.md#sem-1-integers)) |
-| `Bounds` | indexing and slicing out of range; `channel.new(0)`; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
+| `Bounds` | indexing and slicing out of range; `channel.new(0)`, a zero-capacity task set or an empty `task.join_first_ok` input; `conn.new` with `cap` 0, and a connection send whose item's content charge exceeds the connection's room ([CONC-17](tasks.md#conc-17-connections)) |
 | `Division` | integer division or remainder by zero |
 | `Unwrap` | [`option.unwrap`](../../core/core/option.hirsel) of `None`, [`result.unwrap`](../../core/core/result.hirsel) of `Error` ([core](core.md#contracts-the-signatures-do-not-state)) |
 | `Fail(text)` | `fail(msg)`, which has type `Never`; `assert(cond)` when `cond` is false, with the fixed text `assert` ([core](core.md#contracts-the-signatures-do-not-state)); a loop limit reached, with the fixed text `loop limit` at its `limit` ([LANG-16](language.md#lang-16-loops)); a foreign call refused by its handle checks, with one of the fixed texts `foreign handle released`, `foreign handle in use`, `foreign handle of another kind` and `foreign pointer already held` ([FFI-6](foreign.md#ffi-6-handles)), or `foreign call needs a host Dir` (the `sqlite` package's slice 2); for contained code, `foreign instance discarded`, `contained loans exceed linear memory`, `contained loan area out of bounds` and, on unbounded fuel exhaustion, `contained trap: out of fuel` ([FFI-12](foreign.md#ffi-12-the-contained-abi) to [FFI-14](foreign.md#ffi-14-determinism-traps-and-replay)) |
@@ -238,6 +238,12 @@ an error value of `join` ([CONC-6](tasks.md#conc-6-join)). A failure in `main` e
 with the failure as its outcome. No construct other than `isolate` catches a failure,
 except that a step bound's scope catches its own `OutOfTime` ([MEM-30](budgets.md#mem-30-step-bounds)).
 
+Timed joins and completion-set takes deliver the same chain, including causes
+from cleanup. A first-success report preserves each join at its own index. A
+forwarded child cancellation remains that child's outcome. An unshielded caller
+cancellation at a wait aborts collection and cleans the remaining handles and
+already collected outcomes without returning a report.
+
 ### FAIL-15: Run stops
 
 Exhausting a task stack's engine reserve (FAIL-17), a counter that would pass its 64-bit range (a counted value's holders,
@@ -286,6 +292,10 @@ These wakes are the run's, across all its units ([CONC-15](tasks.md#conc-15-unit
 happen once every task in every unit waits on something inside the run, and a wait on a
 connection between its units counts as such. A run in which some task waits on a
 connection does not stop with `Deadlock`.
+
+A runnable helper or a signalled completion waiter prevents virtual idle.
+A helper parked on a virtual deadline counts as waiting. The run rechecks
+progress across units before delivering idle, including wakes from a pending end.
 
 Termination by the host writes nothing and its status is the host's.
 
