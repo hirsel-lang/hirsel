@@ -7,6 +7,9 @@
 .equ CAUSE_REQ, STATE+2224
 .equ LARGE_LIMIT, 262144
 .equ DIRECT_CLASS, 255
+# A list header takes 32 bytes, so its blocks wait on this class's list.
+.equ HEADER_CLASS, 2
+.equ HEADER_FREE, FREE-STATE+8*HEADER_CLASS
 
 # Freed direct mappings kept for reuse, oldest first: the bytes used of the slots, the
 # bytes they map, then (base, length) slots. A slot is at its end offset from CACHE.
@@ -149,26 +152,23 @@
     mov [r10], rdx
 .Lreused\@:
     .if \zero
-    # Payloads are whole multiples of 16 bytes.
-    lea r10, [rax + 16]
+    # Payloads are whole multiples of 16 bytes. Clear from the end down.
     mov rcx, rsi
     pxor xmm0, xmm0
     sub rcx, 64
     jb .Lclear_rest\@
 .Lclear\@:
-    movups [r10], xmm0
-    movups [r10 + 16], xmm0
-    movups [r10 + 32], xmm0
-    movups [r10 + 48], xmm0
-    add r10, 64
+    movups [rax + rcx + 64], xmm0
+    movups [rax + rcx + 48], xmm0
+    movups [rax + rcx + 32], xmm0
+    movups [rax + rcx + 16], xmm0
     sub rcx, 64
     jae .Lclear\@
 .Lclear_rest\@:
     add rcx, 64
     je .Lcommit\@
 .Lclear_block\@:
-    movups [r10], xmm0
-    add r10, 16
+    movups [rax + rcx], xmm0
     sub rcx, 16
     jne .Lclear_block\@
     .endif
@@ -313,9 +313,11 @@
 
 # The low byte names the size class. An allocation predating a still-open
 # bound refunds through that bound's saved parent word. Closed frames are gone.
-.macro release
+.macro release known=0
+    .if \known == 0
     test rdi, rdi
     je .Ldone\@
+    .endif
     mov r8d, 256
     observe rdi, r8, r8, 0
     sub rdi, 16
@@ -329,35 +331,38 @@
     load_state r11, rdx, rcx, r8
 .Lrel_own\@:
     mov rsi, rax
-    and rsi, -256
-    mov r8d, 255
-    and rax, r8
-    lea rdx, [r11 + 24]
-    mov rcx, [r11 + 32]
-.Lpayer\@:
+    movzx eax, al
+    mov rcx, [rdi + 8]
     test rcx, rcx
+    je .Lrefunded\@
+    lea rdx, [r11 + 24]
+    mov r10, [r11 + 32]
+    test r10, r10
     je .Lrefund\@
-    mov r8, [rcx + 16]
+    and rsi, -256
+.Lpayer\@:
+    mov r8, [r10 + 16]
     cmp rsi, r8
     jae .Lrefund\@
-    mov rdx, rcx
-    mov rcx, [rcx + 8]
-    jmp .Lpayer\@
+    mov rdx, r10
+    mov r10, [r10 + 8]
+    test r10, r10
+    jne .Lpayer\@
 .Lrefund\@:
     mov r8, [rdx]
-    mov rcx, [rdi + 8]
     sub r8, rcx
     jae .Lstore\@
     xor r8d, r8d
 .Lstore\@:
     mov [rdx], r8
+.Lrefunded\@:
     mov r10d, DIRECT_CLASS
     cmp rax, r10
     je .Lunmap\@
     mov [rdi], rax
     lea r10, [r11 + 8*rax + 64]
-    mov rax, [r10]
-    mov [rdi + 8], rax
+    mov rcx, [r10]
+    mov [rdi + 8], rcx
     mov [r10], rdi
     jmp .Ldone\@
 .Lunmap\@:
@@ -455,6 +460,27 @@
 .endm
 
 .section .text.list_new,"ax"
+    # A header has a fixed class and no charge, so a returned one needs no admission.
+    load_state rdi, rdx, rcx, rax
+    mov rax, [rdi + HEADER_FREE]
+    test rax, rax
+    je .Lnew_header
+    mov rdx, [rax + 8]
+    mov [rdi + HEADER_FREE], rdx
+    mov r9, [rdi + 40]
+    or r9, HEADER_CLASS
+    xor edx, edx
+    mov [rax], r9
+    mov [rax + 8], rdx
+    add rax, 16
+    pxor xmm0, xmm0
+    movups [rax], xmm0
+    movups [rax + 16], xmm0
+    mov esi, 32
+    observe rax, rsi, r9, 0
+    xor edx, edx
+    ret
+.Lnew_header:
     mov esi, 24
     xor r15d, r15d
     allocate r15, .Lnew_denied
@@ -585,7 +611,7 @@
     mov rdi, [r9]
     release
     mov rdi, r9
-    release
+    release known=1
 .Lempty:
     xor eax, eax
     xor edx, edx

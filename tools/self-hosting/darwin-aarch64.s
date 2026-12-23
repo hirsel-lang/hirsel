@@ -22,6 +22,10 @@
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
 
+// A list header takes 32 bytes, so its blocks wait on this class's list.
+.equ HEADER_CLASS, 2
+.equ HEADER_FREE, 64+8*HEADER_CLASS
+
 .macro finish
     mov x1, #0
     ret
@@ -627,12 +631,15 @@
 .endm
 
 // Refund to the nearest still-open payer at or before the block's epoch.
-.macro release
+.macro release known=0
+    .if \known == 0
     cbz x0, .Ldone\@
+    .endif
     observe 1
     sub x0, x0, #16
     ldp x2, x3, [x0]
     load_state x4
+    cbz x3, .Lrefunded\@
     add x5, x4, #24
     ldr x6, [x4, #32]
 .Lpayer\@:
@@ -648,6 +655,7 @@
     subs x7, x7, x3
     csel x7, x7, xzr, hs
     str x7, [x5]
+.Lrefunded\@:
     and x2, x2, #255
     cmp x2, #255
     b.eq .Lunmap\@
@@ -709,7 +717,21 @@
 .endm
 
 .section .text.list_new,"ax"
-    mov x0, #24
+    // A header has a fixed class and no charge, so a returned one needs no admission.
+    load_state x9
+    ldr x0, [x9, #HEADER_FREE]
+    cbz x0, 1f
+    ldr x14, [x0, #8]
+    str x14, [x9, #HEADER_FREE]
+    ldr x13, [x9, #40]
+    orr x12, x13, #HEADER_CLASS
+    stp x12, xzr, [x0], #16
+    stp xzr, xzr, [x0]
+    stp xzr, xzr, [x0, #16]
+    mov x6, #32
+    observe 0
+    finish
+1:  mov x0, #24
     allocate 9f, xzr
     finish
 9:  allocation_failure
@@ -731,7 +753,7 @@
     ldr x0, [x0]
     release
     mov x0, x19
-    release
+    release known=1
 1:  mov x0, #0
     finish
 
