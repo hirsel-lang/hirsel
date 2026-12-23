@@ -106,6 +106,7 @@ fn bucket_law_direct_client(
     tasks: Tasks,
     take endpoint: String,
     style: s3.Style,
+    prefix: String,
     seed: u64,
 ) -> Result[s3.Client, Error] waits {
     let secret_bytes = string.into_bytes(string.from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"))
@@ -116,7 +117,7 @@ fn bucket_law_direct_client(
         endpoint: take endpoint,
         aws_region: string.from("us-east-1"),
         bucket: string.from("bucket"),
-        prefix: string.from(""),
+        prefix: string.from(prefix),
         style,
     )
     match s3.start(
@@ -1069,27 +1070,123 @@ fn bucket_request_counts(c: Clock, tasks: Tasks) -> Result[(), Error] waits {
     Ok(())
 }
 
+fn bucket_law_jobs(sent: s3.RequestMonitor, op: s3.Operation) -> u64 {
+    s3.request_counts(sent, ObjectRequest(op)).jobs
+}
+
+// The opens that have their own path to the head.
+type EndpointOpen = WriterEndpoint | FollowerEndpoint | StreamFollowerEndpoint
+
+// Why a full open through `client` was refused.
+fn bucket_endpoint_refusal(
+    tasks: Tasks,
+    sim: s3.bucket.Bucket,
+    how: EndpointOpen,
+    take client: s3.Client,
+) -> Result[Option[Error], Error] waits {
+    let options = bucket_law_options(true)
+    let direct = object_authority(take client, "bucket", BUCKET_LAW_OP_MS)
+    let authority = match how {
+        WriterEndpoint => {
+            match open_authority_funded(tasks, take direct, sim.time, provide.random(9), options) {
+                Ok(take db) => {
+                    close(take db)?
+                    return Ok(None)
+                },
+                Error(Refusal(error: take problem, ..)) => return Ok(Some(take problem)),
+            }
+        },
+        FollowerEndpoint => take direct,
+        StreamFollowerEndpoint => stream_reader(take direct, StreamRoot(prefix: "streams/"))?,
+    }
+    let plan = follower_law_plan(Bucket(Lanes(bucket_law_lanes(1))), options)
+    let service = follower_law_service(tasks, plan, 1)?
+    let refused = {
+        let mut ids = followers()
+        let slot = follower_slot(follower_owner(service)?, plan)?
+        match follower(mut ids, take slot, take authority, sim.time, None) {
+            Ok(_) => None,
+            Error(take problem) => Some(take problem),
+        }
+    }
+    close_follower_service(take service)?
+    Ok(take refused)
+}
+
+/// A refused endpoint has received no Store request, whichever open reached it first.
+fn bucket_endpoint_opens(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] waits {
+    let opens: List[
+        (EndpointOpen, String),
+    ] = [
+        (WriterEndpoint, "writer"),
+        (FollowerEndpoint, "follower"),
+        (StreamFollowerEndpoint, "stream follower"),
+    ]
+    for (how, label) in opens {
+        let insecure = bucket_law_direct_client(
+            sim,
+            tasks,
+            "http://s3.test:8080",
+            Virtual,
+            "place/",
+            3,
+        )?
+        let sent = s3.request_monitor(insecure)
+        match bucket_endpoint_refusal(tasks, sim, how, take insecure)? {
+            Some(Endpoint(Insecure)) => (),
+            Some(
+                other,
+            ) => fail(
+                "\(label): expected Insecure from a plain-http endpoint, got \(refusal_text(other))",
+            ),
+            None => fail("\(label): a plain-http endpoint was accepted"),
+        }
+        if bucket_law_jobs(sent, S3Fetch) != 0 || bucket_law_jobs(sent, S3GetBucketLocation) != 0 {
+            fail("\(label): the open sent a signed request to an insecure endpoint")
+        }
+        // This server answers on loopback but, unlike the loopback simulator, sends no proof.
+        let unproven = bucket_law_direct_client(
+            sim,
+            tasks,
+            "http://127.0.0.1:8080",
+            Path,
+            "place/",
+            5,
+        )?
+        let asked = s3.request_monitor(unproven)
+        match bucket_endpoint_refusal(tasks, sim, how, take unproven)? {
+            Some(Endpoint(Unproven)) => (),
+            Some(
+                other,
+            ) => fail(
+                "\(label): expected Unproven from an unproven endpoint, got \(refusal_text(other))",
+            ),
+            None => fail(
+                "\(label): a loopback endpoint without the simulator's proof was accepted",
+            ),
+        }
+        if bucket_law_jobs(asked, S3Fetch) != 0
+            || bucket_law_jobs(asked, S3GetBucketLocation) != 1 {
+            fail("\(label): the open must check a loopback endpoint once, before it reads the head")
+        }
+    }
+    Ok(())
+}
+
 fn bucket_m2_law_probe(tasks: Tasks, sim: s3.bucket.Bucket) -> Result[(), Error] waits {
+    bucket_endpoint_opens(tasks, sim)?
     let mut old = bucket_law_client_with(sim, tasks, "s3.test", 1, true)?
     let mut new_client = bucket_law_client_with(sim, tasks, "s3.test", 2, true)?
-    let mut endpoint_only = bucket_law_client(sim, tasks, "s3.test", 3)?
     let deadline = s3.deadline_after_ms(old, BUCKET_LAW_OP_MS)
-    if let Error(
-        Endpoint(Insecure),
-    ) = history.history_check_endpoint(mut endpoint_only, deadline) {} else {
-        fail("a plain-http endpoint that is not the simulator was accepted")
-    }
-    let _ = take endpoint_only
-    // This server answers on loopback but, unlike the loopback simulator, sends no proof.
-    let mut unproven = bucket_law_direct_client(sim, tasks, "http://127.0.0.1:8080", Path, 5)?
-    if let Error(
-        Endpoint(Unproven),
-    ) = history.history_check_endpoint(mut unproven, deadline) {} else {
-        fail("a loopback endpoint without the simulator's proof was accepted")
-    }
-    let _ = take unproven
     // STORE §12.2: any https endpoint is accepted, whoever runs it.
-    let mut elsewhere = bucket_law_direct_client(sim, tasks, "https://s3.test:8080", Virtual, 4)?
+    let mut elsewhere = bucket_law_direct_client(
+        sim,
+        tasks,
+        "https://s3.test:8080",
+        Virtual,
+        "",
+        4,
+    )?
     history.history_check_endpoint(mut elsewhere, deadline)?
     let _ = take elsewhere
     history.history_check_endpoint(mut old, deadline)?
