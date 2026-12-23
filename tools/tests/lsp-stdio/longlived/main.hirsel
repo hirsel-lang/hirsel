@@ -16,6 +16,8 @@ type Plan {
     every: u64,
     /// Each round leaves `LEAK_BYTES` behind: in the language server, or in a watch's cache.
     leak: bool,
+    /// The program is refused from the start and stays so, which no other run may be.
+    broken: bool,
 }
 
 type State {
@@ -338,6 +340,86 @@ fn fresh(
     verdict_of(capture(run, script, args)?)
 }
 
+/// What `hirsel check` says of the program before anything is measured. Edits of a program the
+/// compiler refuses cost something else, and a server says nothing of a refusal in a file that is
+/// not open, so a run stops here unless the answer is the one it is meant to start from.
+fn first_check(
+    run: HostExec,
+    p: Plan,
+    files: Dir,
+    member: String,
+    cache: String,
+) -> Result[String, String] waits {
+    let revision = capture(
+        run,
+        "cd program && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum",
+        [],
+    )?
+    let said = capture(
+        run,
+        "cd program && HIRSEL_CACHE_DIR=\"$0\" \"$1\" check \"$2\" --json --offline; test $? -le 1",
+        [clone(cache), clone(p.hirsel), clone(member)],
+    )?
+    let mut accepted = false
+    let mut why = ""
+    let mut definitions = 0u64
+    let mut rechecked = 0u64
+    region reg {
+        let Ok(doc) = std.json.parse(reg, said) else {
+            return Error("the first check printed invalid JSON")
+        }
+        let Some(answer) = client.field(doc, "result") else {
+            return Error("the first check has no result")
+        }
+        let Some(invocation) = client.field(answer, "invocation") else {
+            return Error("the first check does not say what it reused")
+        }
+        accepted = std.json.bool_field(answer, "accepted") ?=> |_| "the first check has no verdict"
+        definitions = std.json.u64_field(answer, "checked_definitions")
+            ?=> |_| "the first check does not count what it checked"
+        rechecked = std.json.u64_field(invocation, "rechecked")
+            ?=> |_| "the first check does not say what it reused"
+        if let Some(Arr(found)) = client.field(doc, "diagnostics") {
+            let mut i = 0u64
+            while let Some(one) = indexed.get(found, i) {
+                i += 1
+                let mut place = ""
+                if let Some(at) = client.field(one, "primary") {
+                    if let (
+                        Ok(module),
+                        Ok(line),
+                    ) = (std.json.text_field(at, "module"), std.json.u64_field(at, "line")) {
+                        place = "\(module):\(line): "
+                    }
+                }
+                let text = result.unwrap_or(std.json.text_field(one, "message"), "no message")
+                string.push(mut why, "\n\(place)\(text)")
+            }
+        }
+    }
+    // A member's check says nothing of the members it does not use, which a server also holds.
+    if accepted && string.contains(subject.text_of(files, "hirsel.hdata")?, "pkg_v1.Workspace(") {
+        let all = capture(
+            run,
+            "cd program && HIRSEL_CACHE_DIR=\"$0\" \"$1\" check --workspace . --offline 2>&1 && echo accepted; test $? -le 1",
+            [clone(cache), clone(p.hirsel)],
+        )?
+        accepted = string.ends_with(all, "accepted\n")
+        why = "\n\(all)"
+    }
+    if accepted && p.broken {
+        return Error("the compiler under test accepts the program that must start refused")
+    }
+    if !accepted && !p.broken {
+        return Error(
+            "nothing was measured: the compiler under test refuses the program before any edit:\(why)",
+        )
+    }
+    Ok(
+        "{\"kind\":\"first_check\",\"accepted\":\(accepted),\"program_sha256\":\"\(string.slice(revision, 0, 64))\",\"definitions\":\(definitions),\"reused\":\(int.saturating_sub(definitions, rechecked))}",
+    )
+}
+
 fn drive(
     run: HostExec,
     clock: Clock,
@@ -362,6 +444,7 @@ fn drive(
             [clone(store), clone(p.hirsel)],
         )?
     }
+    append(d, "server.jsonl", first_check(run, p, files, member, cache)?)?
     let base = subject.contents(s, Body, Revert, 0)?
     let mut st = State(
         session: if p.mode == Lsp {
@@ -377,10 +460,12 @@ fn drive(
         let child = capture(run, "cat \"/proc/$0/task/$0/children\"", ["\(server)"])?
         server = number(string.trim_ascii(child))?
     } else {
-        let _ = watch_answer(run, clock, mut st, true, false)?
+        let _ = watch_answer(run, clock, mut st, !p.broken, false)?
     }
-    if p.mode == Lsp && session.shown(st.session) != "" {
-        return Error("the program is refused before any edit: \(session.shown(st.session))")
+    if p.mode == Lsp && (session.shown(st.session) != "") != p.broken {
+        return Error(
+            "the server and the first check disagree on the program: \(session.shown(st.session))",
+        )
     }
     let kinds = subject.kinds()
     let begun = host.mono_ns(clock)
@@ -396,10 +481,10 @@ fn drive(
                     let passing = subject.contents(
                         s,
                         kind,
-                        if c.accepted {
-                            Refuse
-                        } else {
+                        if step == Refuse {
                             Edit
+                        } else {
+                            Refuse
                         },
                         n * 1000 + i,
                     )?
@@ -486,13 +571,19 @@ fn plan(argv: Args, d: Dir) -> Result[(Plan, subject.Subject), String] waits {
     for i in 0u64 .. args.len(argv) {
         list.push(mut a, clone(option.unwrap(args.get(argv, i))))
     }
-    let leak = list.len(a) > 0 && a[list.len(a) - 1] == "leak"
-    if leak {
+    let last = if list.is_empty(a) {
+        ""
+    } else {
+        clone(a[list.len(a) - 1])
+    }
+    let leak = last == "leak"
+    let broken = last == "broken"
+    if leak || broken {
         let _ = list.pop(mut a)
     }
     if list.len(a) != 4 && list.len(a) != 9 {
         return Error(
-            "usage: editor lsp|check|test HIRSEL ROUNDS EVERY [MANIFEST FIRST SECOND MODULE NUMBER] [leak]",
+            "usage: editor lsp|check|test HIRSEL ROUNDS EVERY [MANIFEST FIRST SECOND MODULE NUMBER] [leak|broken]",
         )
     }
     let mode: Mode = match a[0] {
@@ -505,13 +596,23 @@ fn plan(argv: Args, d: Dir) -> Result[(Plan, subject.Subject), String] waits {
         std.dir.create_dir(d, "program") ?=> |_| "cannot create program"
     }
     let files = std.dir.narrow(d, "program") ?=> |_| "cannot open program"
-    let s = if list.len(a) == 4 {
+    let mut s = if list.len(a) == 4 {
         subject.write_small(files)?
         subject.load(files, "hirsel.hdata", "near.hirsel", "far.hirsel", "near", "x + 1")?
     } else {
         subject.load(files, a[4], a[5], a[6], a[7], a[8])?
     }
-    let p = Plan(mode, hirsel: clone(a[1]), rounds: number(a[2])?, every: number(a[3])?, leak)
+    let p = Plan(
+        mode,
+        hirsel: clone(a[1]),
+        rounds: number(a[2])?,
+        every: number(a[3])?,
+        leak,
+        broken,
+    )
+    if broken {
+        subject.refuse(files, mut s)?
+    }
     if p.every == 0 || p.rounds < 4 {
         return Error("at least four rounds, and a sample every round or more")
     }

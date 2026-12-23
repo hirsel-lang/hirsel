@@ -56,7 +56,16 @@ two samples. Seven keeps every sample after the same kind of edit. To use a prog
 copy it to `program` in that directory and add its manifest, two sources, the first one's module
 name, and an expression in it that the edits may change.
 
-`server.jsonl` gets one line per sample in the form `tools/perf/runners/longlived.hirsel` judges,
+Before the first edit, the kit's own `hirsel check` must accept the program, and every member when
+it is a workspace. If it does not, the run stops with the errors and records nothing: edits of a
+refused program cost something else, and a server shows no error in a file that is not open. The
+first line of `server.jsonl` says that the check passed, the SHA-256 of the program's files, how
+many definitions it has and how many came from the cache.
+
+A last argument `broken` is the other case, under its own name: it puts an error in the second
+source, requires the first check to refuse it, and expects a refusal after every edit.
+
+After that, `server.jsonl` gets one line per sample in the form `tools/perf/runners/longlived.hirsel` judges,
 plus `disk_bytes`, the size of the process's own cache. For `lsp`, `launcher.jsonl` holds the
 same for the `hirsel` process that started the server. The charge is read from the process's
 memory, so the driver has to be the one that starts it.
