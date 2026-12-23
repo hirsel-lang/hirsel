@@ -762,9 +762,9 @@ fn std_launch_mask(m: source.syntax.Module, c: Ctx, callee: u64) -> u32 {
 // Use syntax ownership for locals, including generic instances, and the
 // original source span for operations. A dependency answers to its rows alone.
 fn member_authority(
-    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32],
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], names: List[String], mut saved: Bytes,
 ) -> Result[ServedProviders, Refusal] {
-    selected_authority(m, c, entry, local_base, false)
+    selected_authority(m, c, entry, local_base, false, names, mut saved)
 }
 
 // What a function of package `from` answers for of all that function `ci` it names reaches, or
@@ -782,8 +782,10 @@ fn inherited_authority(m: source.syntax.Module, c: Ctx, is_test: bool, owner: u3
     Some(inherited)
 }
 
+// Leaves the facts it judged in `saved` when `names`, the canonical name of each function, are given.
 fn selected_authority(
-    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], recipe: bool,
+    m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], recipe: bool, names: List[String],
+    mut saved: Bytes,
 ) -> Result[ServedProviders, Refusal] {
     let is_test = !entry.library && (entry.row == NONE
         || (int.widen(entry.row) < list.len(m.functions) && m.functions[int.widen(entry.row)].test))
@@ -880,6 +882,10 @@ fn selected_authority(
     dependency_refusal(m, c.kind, c.target, c.unread, entry.ceilings)?
     let facts = authority_facts(m, c, entry, local_base, is_test, owner, unit_source)?
     if list.contains(facts.streams, true) { served.streams = true }
+    if !list.is_empty(names) {
+        let pool = (list.len(c.statics) + c.unread.encoded, c.static_count + c.unread.count)
+        saved = pack_facts(facts, c.generic.functions, names, pool)
+    }
     judge_authority(m, c, entry, take facts, is_test, owner, mask, fixture_dir, take served)
 }
 
@@ -896,8 +902,15 @@ type AuthorityFacts {
     secret_edges: List[(u64, u64, u8)],
     forwards: List[bool],
     // A dependency's output that this program serves.
-    streams: List[bool]
+    streams: List[bool],
+    // The names a function gives without answering for them, and what else a later pass asks of it.
+    reach: List[(u32, u32)],
+    shape: Bytes
 }
+
+const SHAPE_SCHEDULED: u8 = 1
+const SHAPE_VALUE: u8 = 2
+const SHAPE_DESCRIPTOR: u8 = 4
 
 fn authority_facts(
     m: source.syntax.Module, c: Ctx, entry: MemberEntry, local_base: List[u32], is_test: bool, owner: u32, unit_source: bool,
@@ -907,6 +920,10 @@ fn authority_facts(
     list.fill(mut provides_clock, n_fn, false)
     let mut streams: List[bool] = list.new()
     list.fill(mut streams, n_fn, false)
+    let mut reach: List[(u32, u32)] = list.new()
+    let mut shape: Bytes = list.new()
+    list.fill(mut shape, n_fn, 0u8)
+    let decoder = data_decoder(m)
     let mut bits: List[u32] = list.new()
     let mut unsup: List[(u32, u32)] = list.new()
     for _ in 0u64 .. n_fn {
@@ -943,7 +960,11 @@ fn authority_facts(
             for t in calls {
                 let ci: u64 = int.widen(t)
                 if ci == fi { continue }
-                let Some(inherited) = inherited_authority(m, c, is_test, owner, fpkg, ci) else { continue }
+                if let Some(glue) = decoder && data_operation(m, ci, "decode") { ir.push(mut reach, (int.narrow(fi), int.narrow(glue))) }
+                let Some(inherited) = inherited_authority(m, c, is_test, owner, fpkg, ci) else {
+                    ir.push(mut reach, (int.narrow(fi), t))
+                    continue
+                }
                 // No argument of an unread body is a secret.
                 if fpkg == owner && m.units[int.widen(m.functions[ci].unit)].package == owner {
                     ir.push(mut secret_edges, (fi, ci, SECRET_NONE))
@@ -959,13 +980,33 @@ fn authority_facts(
         list.clear(mut nodes.args)
         list.clear(mut nodes.formats)
         walk_expr_nodes(m, mut nodes, f.body)
+        for (expr, _, _) in nodes.formats {
+            if let Some(plan) = map.get(c.formats, expr) {
+                for helper in format_helpers(plan) { ir.push(mut reach, (int.narrow(fi), helper)) }
+            }
+        }
         for ei in nodes.exprs {
             let i: u64 = int.widen(ei)
             if i >= list.len(c.kind) { continue }
             let k = c.kind[i]
+            if k == FUNCTION_VALUE {
+                shape[fi] = shape[fi] | SHAPE_VALUE
+            } else if k == HANDLE_CALL || k == HANDLE_TAKE {
+                if scheduled_operation(m, k, ei) { shape[fi] = shape[fi] | SHAPE_SCHEDULED }
+            } else if k == CODE_TYPE_TEXT || k == CODE_IDENTITY || k == CODE_REVISION {
+                shape[fi] = shape[fi] | SHAPE_DESCRIPTOR
+            }
+            if k == FUNCTION || k == FUNCTION_VALUE {
+                if let Some(glue) = decoder && data_operation(m, int.widen(c.target[i]), "decode") {
+                    ir.push(mut reach, (int.narrow(fi), int.narrow(glue)))
+                }
+            }
             if fpkg > STD_PACKAGE && fpkg != owner {
                 // A dependency's kinds answer to its row; its served output still needs the scheduler.
                 if k == STREAM_PROVIDER { streams[fi] = true }
+                if (k == FUNCTION || k == FUNCTION_VALUE) && int.widen(c.target[i]) < n_fn {
+                    ir.push(mut reach, (int.narrow(fi), c.target[i]))
+                }
                 continue
             }
             let t = c.types[i]
@@ -978,6 +1019,8 @@ fn authority_facts(
                             ir.push(mut secret_edges, (fi, ci, src))
                         }
                         ir.push(mut edges, (int.narrow(fi), c.target[i], inherited))
+                    } else {
+                        ir.push(mut reach, (int.narrow(fi), c.target[i]))
                     }
                 }
             } else if k == LIBRARY_CALL && c.target[i] == types.CLOCK {
@@ -1037,7 +1080,7 @@ fn authority_facts(
     }
     Ok(AuthorityFacts(
         bits: take bits, clock: take provides_clock, unsupported: take unsup, edges: take edges,
-        secret_edges: take secret_edges, forwards: take forwards, streams: take streams,
+        secret_edges: take secret_edges, forwards: take forwards, streams: take streams, reach: take reach, shape: take shape,
     ))
 }
 
@@ -1048,7 +1091,7 @@ fn judge_authority(
 ) -> Result[ServedProviders, Refusal] {
     let AuthorityFacts(
         bits: take own_bits, clock: take own_clock, unsupported: take own_unsup, edges: take edges,
-        secret_edges: take secret_edges, forwards: take own_forwards, streams: _,
+        secret_edges: take secret_edges, forwards: take own_forwards, ..,
     ) = take facts
     let mut bits = take own_bits
     let mut provides_clock = take own_clock
