@@ -961,14 +961,15 @@ fn groups(
 
 /// A box's answer to one MEASURE request, recorded: an `ok:` answer's row folders are kept
 /// under evidence/LEASE and go through the same verified ingestion as `run store --evidence`,
-/// under the request's host and commit. Any other answer is the box's failure.
+/// under the request's host and commit. Any other answer is the box's failure. The long-lived
+/// rows are judged one by one, and the red ones come back unrecorded.
 fn measured(
     env: Env,
     d: control.plan.Deployment,
     catalog: String,
     r: control.measure.Request,
     reply: String,
-) -> Result[u64, Fail] waits {
+) -> Result[List[Unrun], Fail] waits {
     let (ev, _) = control.measure.parse_reply(clone(r), reply) ?=> |why| Producer(why)
     if !measures(r.family) {
         return Error(Invalid("\(r.host) returned \(r.family) evidence, which has no ingestion"))
@@ -988,7 +989,14 @@ fn measured(
         }
     }
     let label = "\(r.host) lease \(r.lease)"
-    let runs = local_runs(d, r.rows, base, label, r.commit, r.host)?
+    let (runs, red) = if r.family == registry.LONGLIVED {
+        longlived_runs(base, r.rows, r.commit)?
+    } else {
+        (local_runs(d, r.rows, base, label, r.commit, r.host)?, [])
+    }
+    if list.is_empty(runs) {
+        return Ok(red)
+    }
     let mut attempts: List[Attempted] = list.new()
     for v in runs {
         list.push(mut attempts, single(v))
@@ -1007,7 +1015,67 @@ fn measured(
     )
         ?=> |why| Invalid("\(label): \(why)")
     keep_images(env, base, runs)?
-    record_all(env, records)
+    let _ = record_all(env, records)?
+    Ok(red)
+}
+
+/// The accepted long-lived rows, ready to record, and the red ones with their reasons.
+fn longlived_runs(
+    base: Dir,
+    rows: List[String],
+    commit: String,
+) -> Result[(List[Verified], List[Unrun]), Fail] waits {
+    let mut runs: List[suites.longlived.Ran] = []
+    for id in rows {
+        let dir = std.dir.narrow(base, id) ?=> |_| Invalid("no evidence for \(id)")
+        list.push(
+            mut runs,
+            suites.longlived.Ran(
+                row: clone(id),
+                status: need_text(dir, "status", 65536u64)?,
+                points: need_text(dir, "points", 16777216u64)?,
+            ),
+        )
+    }
+    let mut good: List[Verified] = []
+    let mut red: List[Unrun] = []
+    let results = suites.longlived.judged(runs)
+    for i in 0u64 .. list.len(results) {
+        let (id, got) = clone(results[i])
+        match got {
+            Ok(
+                metrics,
+            ) => list.push(
+                mut good,
+                Verified(
+                    row: clone(id),
+                    engine: "hirsel",
+                    method: method_of(id, longlived_method(id)?, commit) ?=> |why| Invalid(why),
+                    metrics: clone(metrics),
+                    evidence: std.sha256.hex(string.as_bytes(runs[i].points)),
+                ),
+            ),
+            Error(why) => list.push(mut red, Unrun(refused: [clone(id)], why: "\(id): \(why)")),
+        }
+    }
+    Ok((good, red))
+}
+
+fn longlived_method(id: String) -> Result[model.identity.Method, Fail] {
+    let (Some(r), Some(c)) = (declared_row(registry.rows(), id), suites.longlived.case(id)) else {
+        return Error(Invalid("\(id) is not a declared row"))
+    }
+    let mut args = string.new()
+    string.join(mut args, c.args, "\u{1f}")
+    Ok(model.identity.Method(
+        workload: clone(id),
+        corpus: clone(c.package),
+        metrics: clone(r.metrics),
+        oracle: "longlived-bound",
+        timing: "none",
+        build: "direct-release",
+        pins: [model.wire.Pin(name: "args", value: std.sha256.hex(string.as_bytes(args)))],
+    ))
 }
 
 /// Uploads every file of a staged kit to the box's entry in chunks, its manifest last.
@@ -1068,6 +1136,7 @@ pub fn measures(family: String) -> bool {
             registry.FLOWS,
             registry.SYNTH,
             registry.REGRESS,
+            registry.LONGLIVED,
         ],
         family,
     )
@@ -1093,6 +1162,10 @@ pub fn no_window(row: String) -> Option[String] {
             Error(why) => Error(why),
         },
         "compile" => match runners.compile.cell(row) {
+            Some(_) => Ok(()),
+            None => Error("\(row) has no runner"),
+        },
+        "longlived" => match suites.longlived.case(row) {
             Some(_) => Ok(()),
             None => Error("\(row) has no runner"),
         },
@@ -1294,17 +1367,23 @@ fn fly_group(
     let mut failures: List[Unrun] = list.new()
     for i in 0u64 .. list.len(windows) {
         let r = clone(windows[i])
-        if let Error(why) = fly_window(env, d, p, day, i, kit.at, clone(carrier), clone(r)) {
-            list.push(
+        match fly_window(env, d, p, day, i, kit.at, clone(carrier), clone(r)) {
+            Ok(red) => for x in red {
+                list.push(mut failures, clone(x))
+            },
+            Error(
+                why,
+            ) => list.push(
                 mut failures,
                 Unrun(refused: clone(r.rows), why: "\(family) on \(class): \(why)"),
-            )
+            ),
         }
     }
     Ok(failures)
 }
 
-/// One request: untimed on the build host, then timed on its own host, then recorded.
+/// One request: untimed on the build host, then timed on its own host, then recorded. Returns
+/// the rows that ran and were refused.
 fn fly_window(
     env: Env,
     d: control.plan.Deployment,
@@ -1314,7 +1393,7 @@ fn fly_window(
     kit: String,
     carrier: Carrier,
     r: control.measure.Request,
-) -> Result[(), String] waits {
+) -> Result[List[Unrun], String] waits {
     let reply = match carrier {
         Lease(remote) => {
             let (build, by) = build_host(d, r.class)?
@@ -1333,8 +1412,8 @@ fn fly_window(
             guest_window(env, kit, clone(r)) ?=> |e| "\(r.host): \(fail_text(e))",
         ),
     }
-    let _ = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
-    Ok(())
+    let red = measured(env, d, clone(p.hash), r, reply) ?=> |e| fail_text(e)
+    Ok(red)
 }
 
 /// Asks a box's lease service to run the rows of its staged kit.

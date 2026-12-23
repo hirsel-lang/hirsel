@@ -412,5 +412,12 @@ states a price: each cycle must charge exactly that many bytes, and live bytes
 may not gain more than the charge did.
 
 The `longlived/control` rows have a known answer: two leaks, a cache that fills,
-heavy churn and slack. If one of them gets a different verdict, do not trust the
-others from that run.
+heavy churn and slack. If one of them gets a different verdict, every other row
+of that run is refused as unproven.
+
+The nightly run builds each package once and runs every row on one box, controls
+first. `hirsel-perf run longlived` does the same by hand. Run the whole suite:
+rows measured without the controls are refused. A row whose verdict is not the
+one it states is refused with the reason, and so is a row whose package does not
+build. The others are recorded. Only `churn_bytes` is compared with the base.
+`leaked_bytes_per_1000` and `slack_bytes` are shown, and the bound judges them.
