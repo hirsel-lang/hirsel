@@ -96,6 +96,25 @@ if [[ ${1:-} == --cross ]]; then
     for name in descriptor empty-shell.descriptor; do
         install -m400 "$out/descriptor" "$out/toolchain/$name"
     done
+    [[ -n ${4:-} ]] || exit 0
+    # CI runs the compiler on Darwin and needs the live Tasks and Exec runtimes.
+    dest=$(realpath -m "$4")
+    rt=$stage/$target/rt/rt-build
+    "${runtime[@]}" build runtime "$rt" "$out" darwin-arm64
+    lib=$stage/$target/libhirsel_rt_darwin_arm64.a
+    bash tools/self-hosting/link-prepared-arm64.sh darwin-arm64 "$out" "$rt" "$out" "$asset"
+    (cd / && "$rt" --runtime-link --target=darwin-arm64 --emit=program _hirsel_core_exec_main \
+        "${asset#/}" "${lib#/}") >"$out/hirsel-exec-helper"
+    "${runtime[@]}" stage-darwin runtime "$rt" "$stage" "$out/sim" "$asset" "$out/hirsel-exec-helper"
+    LIBSYSTEM_TBD=$asset "${runtime[@]}" launcher runtime "$rt" darwin-arm64 "$out/shells" "$lib"
+    mkdir "$dest"
+    install -m500 "$out/hirsel" "$dest/"
+    cp -R "$stage/core-packages" "$dest/"
+    tools=$dest/toolchain
+    mkdir -p "$tools/targets"
+    mv "$stage/toolchain/targets/$triple" "$tools/targets/"
+    install -m400 "$out/toolchain/"{shell,descriptor,empty-shell,empty-shell.descriptor,tasks-shell,*.capture,*.sha256} "$tools/"
+    install -m400 "$out/shells/darwin-arm64" "$tools/launcher-shell"
     exit
 fi
 stage=$(realpath "${1:?pass a prepared stage with hirsel and toolchain}")

@@ -39,7 +39,6 @@ concurrency:
 
 env:
   HIRSEL_SEED_LINUX_X86_64: ${{ vars.HIRSEL_SEED_LINUX_X86_64 }}
-  HIRSEL_SEED_DARWIN_ARM64: ${{ vars.HIRSEL_SEED_DARWIN_ARM64 }}
 
 jobs:
   plan:
@@ -75,21 +74,28 @@ jobs:
           PUBLIC_REPO: ${{ toJSON(github.event.repository.private) == 'false' }}
         run: "\"$HIRSEL_BIN\" run tools/ci/check -- mac-aggregate plan \"$LANE\" \"$RELEASE_CUT\" \"$CONTROL\" \"$PUBLIC_REPO\" >> \"$GITHUB_OUTPUT\""
   cross:
-    name: Cross-build the fast APFS fixture
+    name: Cross-build the Apple Silicon kit and planned APFS fixture
     needs:
       - plan
     if: ${{ needs.plan.outputs.cross_reason == '' && needs.plan.outputs.control != 'unexplained-skip' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      kit_sha256: ${{ steps.kit.outputs.sha256 }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
           ref: ${{ inputs.source_commit || github.sha }}
-      - name: Cross-link the fast APFS fixture
+      - name: Stage the Linux compiler
         run: |
-          HIRSEL_BIN=$(tools/compiler-cycle native)
-          export HIRSEL_BIN
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu zstd
+          hirsel=$(tools/compiler-cycle native)
+          echo "HIRSEL_BIN=$hirsel" >> "$GITHUB_ENV"
+      - name: Cross-link the fast APFS fixture
+        if: needs.plan.outputs.apfs == 'true'
+        run: |
           "$HIRSEL_BIN" test tools/store-chaos --frozen --all --filter apfs --grant Fs -j 2
           mkdir -p target
           make -sf runtime/tests/Makefile HIRSEL="$HIRSEL_BIN"
@@ -102,10 +108,27 @@ jobs:
           cp "$RUNNER_TEMP/fast-apfs-build"/{fixture,store-chaos} "$RUNNER_TEMP/fast-apfs-input/"
           cd "$RUNNER_TEMP/fast-apfs-input"
           sha256sum fixture store-chaos > sha256.txt
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: needs.plan.outputs.apfs == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: mac-fast-apfs-fixture-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fast-apfs-input
+          if-no-files-found: error
+          retention-days: 1
+      - name: Cross-build the Apple Silicon kit
+        id: kit
+        run: |
+          read -r digest url < <("$HIRSEL_BIN" run tools/store-chaos/stage --frozen -- darwin-pin)
+          curl -fsSL --retry 3 "$url" -o target/libSystem.tbd
+          echo "$digest  target/libSystem.tbd" | sha256sum -c -
+          bash tools/self-hosting/bootstrap_zero_rust.sh --cross "$(dirname "$HIRSEL_BIN")" target/libSystem.tbd "$RUNNER_TEMP/prefix"
+          cd "$RUNNER_TEMP"
+          tar -czf mac-kit.tar.gz prefix
+          echo "sha256=$(sha256sum mac-kit.tar.gz | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: mac-kit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/mac-kit.tar.gz
           if-no-files-found: error
           retention-days: 1
   mac:
@@ -136,6 +159,19 @@ jobs:
           version=$(sw_vers -productVersion)
           [[ ${version%%.*} == 26 ]] || { echo "Expected macOS 26, got $version" >&2; exit 1; }
           echo "macOS $version on arm64"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mac-kit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Verify and unpack the Apple Silicon kit
+        env:
+          KIT_SHA256: ${{ needs.cross.outputs.kit_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          echo "$KIT_SHA256  mac-kit.tar.gz" | shasum -a 256 -c -
+          tar -xzf mac-kit.tar.gz
+          codesign --verify --strict prefix/hirsel
+          echo "HIRSEL_BIN=$RUNNER_TEMP/prefix/hirsel" >> "$GITHUB_ENV"
       - id: apfs_download
         if: needs.plan.outputs.apfs == 'true'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
@@ -152,7 +188,6 @@ jobs:
           shasum -a 256 -c sha256.txt
           chmod 700 fixture store-chaos
           cd "$GITHUB_WORKSPACE"
-          HIRSEL_BIN=$(tools/compiler-cycle native)
           fixture="$RUNNER_TEMP/fast-apfs-input/fixture"
           mkdir -p target "$RUNNER_TEMP/fast-apfs-receipts/store-apfs-evidence-$ATTEMPT-0"
           work=$(mktemp -d target/apfs-work.XXXXXX)
@@ -163,12 +198,12 @@ jobs:
           sign="$work/sign.hdata system"
           "$HIRSEL_BIN" build tools/store-chaos --frozen --no-debug-bundle --entry local/store_chaos@1/main/apfs_prepare --dir "$work" --grant "Exec=$sign" --grant Tasks --grant Stderr -o target/apfs-prepare
           target/apfs-prepare "--hirsel-exec=$sign" "$base"
+          chmod 500 "$work/fixture"
           grant="$work/apfs.hdata system,fixture"
           "$HIRSEL_BIN" build tools/store-chaos --frozen --no-debug-bundle --entry local/store_chaos@1/main/apfs_host --dir "$work" --dir "$RUNNER_TEMP/fast-apfs-receipts/store-apfs-evidence-$ATTEMPT-0" --grant Clock --grant "Exec=$grant" --grant Tasks --grant Random --grant Stdout --grant Stderr -o target/apfs-host
           target/apfs-host "--hirsel-exec=$grant" "$base" qualification 0
       - name: Describe and open directory entries
         run: |
-          HIRSEL_BIN=$(realpath "$(tools/compiler-cycle native)")
           tree=$(mktemp -d "$RUNNER_TEMP/entries.XXXXXX")
           mkdir -p "$tree/probe" "$tree/work/sub/nest" "$tree/away/nest/deep"
           cp runtime/hirsel-rt-kernel/tests/programs/hirsel.hdata "$tree/manifest"
@@ -235,6 +270,7 @@ jobs:
     name: Build the release comparison corpus on Linux
     needs:
       - plan
+      - cross
     if: ${{ needs.plan.outputs.nightly_cross_reason == '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -267,12 +303,20 @@ jobs:
               HIRSEL_CONFIG_EXPORTER=$(tools/compiler-cycle config-exporter)
               export HIRSEL_CONFIG_EXPORTER
               tools/toolchain-dist/build --output /out/prefix
-              python3 tools/toolchain-dist/hdata.py export-runtimes aarch64-apple-darwin \
-                /out/prefix /out/darwin-runtime-archives
             '
           df -h /
           mv "$RUNNER_TEMP/out/prefix" "$RUNNER_TEMP/prefix"
-          mv "$RUNNER_TEMP/out/darwin-runtime-archives" "$RUNNER_TEMP/darwin-runtime-archives"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: mac-kit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Install the kit's Darwin link inputs for the Linux compiler
+        env:
+          KIT_SHA256: ${{ needs.cross.outputs.kit_sha256 }}
+        run: |
+          cd "$RUNNER_TEMP"
+          echo "$KIT_SHA256  mac-kit.tar.gz" | sha256sum -c -
+          tar -xzf mac-kit.tar.gz prefix/toolchain/targets/aarch64-apple-darwin
       - name: Build the Linux-to-Darwin corpus
         run: |
           # Link the S12 corpus with a fresh build cache per package and mode. A run reads its
@@ -298,16 +342,11 @@ jobs:
           path: ${{ runner.temp }}/linux-corpus
           if-no-files-found: error
           retention-days: 3
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: nightly-darwin-runtime-archives
-          path: ${{ runner.temp }}/darwin-runtime-archives
-          if-no-files-found: error
-          retention-days: 3
   nightly_native:
-    name: Compare the native Mac release corpus with Linux
+    name: Link the corpus on macOS and compare with Linux
     needs:
       - plan
+      - cross
       - nightly_cross
     if: ${{ needs.plan.outputs.nightly_native_reason == '' }}
     runs-on: macos-26
@@ -330,19 +369,18 @@ jobs:
           path: ${{ runner.temp }}/linux-corpus
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: nightly-darwin-runtime-archives
-          path: ${{ runner.temp }}/darwin-runtime-archives
-      - name: Build the native toolchain
+          name: mac-kit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}
+      - name: Verify and unpack the Apple Silicon kit
         env:
-          RELEASE_TAG: v0.0.0-nightly
+          KIT_SHA256: ${{ needs.cross.outputs.kit_sha256 }}
         run: |
-          HIRSEL_BIN="$(tools/compiler-cycle native)"
-          export HIRSEL_BIN
-          HIRSEL_CONFIG_EXPORTER="$(tools/compiler-cycle config-exporter)"
-          export HIRSEL_CONFIG_EXPORTER
-          tools/toolchain-dist/build --host aarch64-apple-darwin \
-            --runtime-archives "$RUNNER_TEMP/darwin-runtime-archives" --output "$RUNNER_TEMP/prefix"
-      - name: Compare cross-built and native Mach-O files
+          cd "$RUNNER_TEMP"
+          echo "$KIT_SHA256  mac-kit.tar.gz" | shasum -a 256 -c -
+          tar -xzf mac-kit.tar.gz
+          codesign --verify --strict prefix/hirsel
+          echo "HIRSEL_BIN=$RUNNER_TEMP/prefix/hirsel" >> "$GITHUB_ENV"
+      - name: Compare Mach-O files linked on Linux and macOS
         run: |
           # Hirsel image execution must not call xcrun: the build sees no SDK selection and an
           # xcrun that fails.
