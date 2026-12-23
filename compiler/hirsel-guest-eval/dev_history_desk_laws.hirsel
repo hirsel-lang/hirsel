@@ -372,35 +372,6 @@ fn dev_history_desk_answer_get_page_count_catalog_stats_and_refusals() -> Result
         None,
     )
 
-    // A cut row ends only its block. Its key neither opens nor closes the range.
-    let mut cut: Bytes = list.new()
-    put_row(mut cut, b"m", b"xy")
-    let mut around: Bytes = list.new()
-    put_row(mut around, b"a", b"1")
-    put_row(mut around, b"c", b"3")
-    for n in 0u64 .. list.len(cut) {
-        let blocks: List[Bytes] = [clone(list.slice(cut, 0, n)), clone(around)]
-        expect_page(blocks, Excluded(b"a"), Unbounded, ample, None, [(b"c", b"3")], None)
-        expect_page(blocks, Unbounded, Excluded(b"c"), ample, None, [(b"a", b"1")], None)
-        expect_count(blocks, Excluded(b"a"), Unbounded, 1)
-        expect_count(blocks, Unbounded, Excluded(b"c"), 1)
-        let reply = call_answer(
-            7u64,
-            9u64,
-            42u64,
-            b"items",
-            clone(desk),
-            blocks,
-            encode_req(Get(source: "items", keys: [b"m", b"c"])),
-        )
-        let Got(vals) = reply else {
-            fail("expected Got")
-        }
-        assert(vals == [None, Some(b"3")])
-    }
-    let wide: List[Bytes] = [b"\xff\xff\xff\xff", b"\x01\0\0\0m\xff\xff\xff\xff", clone(around)]
-    expect_page(wide, Excluded(b"a"), Unbounded, ample, None, [(b"c", b"3")], None)
-
     // Count in (a, c] -> 2
     let r_cnt = call_answer(
         7u64, 9u64, 42u64, b"items", clone(desk), [clone(blk1), clone(blk2)],
@@ -515,5 +486,110 @@ fn desk_answer_respects_frame_length_and_input_end() -> Result[(), ()] {
     list.put_word_le(mut input, 0u32)
     list.push(mut input, 0)
     expect_failure(input, "trailing answer input")
+    Ok(())
+}
+
+fn ask_items(blocks: List[Bytes], take req: Request) -> Reply {
+    call_answer(
+        7u64,
+        9u64,
+        42u64,
+        b"items",
+        make_desk_meta("items", 3u64, 10u64),
+        blocks,
+        encode_req(take req),
+    )
+}
+
+fn expect_corrupt(reply: Reply) {
+    let Refused(Store(why)) = reply else {
+        fail("expected a refusal of the cut block")
+    }
+    assert(why == "Corrupt")
+}
+
+fn page_all(resume: Option[Bytes]) -> Request {
+    Page(
+        source: "items",
+        lo: Unbounded,
+        hi: Unbounded,
+        limits: PageLimits(rows: 20u64, byte_limit: 100u64),
+        resume: clone(resume),
+    )
+}
+
+// The rows ("", ""), ("a", "alpha"), ("b", "") end at bytes 8, 22 and 31. A block cut
+// at one of those ends is a shorter block; cut anywhere else it is damaged.
+@test
+fn desk_refuses_a_block_cut_inside_a_row() -> Result[(), ()] {
+    let rows: List[(Bytes, Bytes)] = [(b"", b""), (b"a", b"alpha"), (b"b", b"")]
+    let mut block: Bytes = list.new()
+    for (k, v) in rows {
+        put_row(mut block, k, v)
+    }
+    let mut tail: Bytes = list.new()
+    put_row(mut tail, b"c", b"gamma")
+    let ends: List[u64] = [0u64, 8u64, 22u64, 31u64]
+    assert(list.len(block) == 31u64)
+    for n in 0u64 .. 32u64 {
+        let mut whole: Option[u64] = None
+        for i in 0u64 .. list.len(ends) {
+            if ends[i] == n {
+                whole = Some(i)
+            }
+        }
+        // An intact block follows, so damage cannot pass for the end of the first.
+        let blocks: List[Bytes] = [clone(list.slice(block, 0u64, n)), clone(tail)]
+        let count = ask_items(blocks, Count(source: "items", lo: Unbounded, hi: Unbounded))
+        let page = ask_items(blocks, page_all(None))
+        let resumed = ask_items(blocks, page_all(Some(b"c")))
+        let missing = ask_items(blocks, Get(source: "items", keys: [b"z"]))
+        match whole {
+            Some(kept) => {
+                let Counted(got) = count else {
+                    fail("expected Counted")
+                }
+                assert(got == kept + 1u64)
+                let Paged(rows: paged, next: next) = page else {
+                    fail("expected Paged")
+                }
+                assert(list.len(paged) == kept + 1u64 && next == None)
+                for i in 0u64 .. kept {
+                    assert(paged[i].key == rows[i].0 && paged[i].value == rows[i].1)
+                }
+                assert(paged[kept].key == b"c" && paged[kept].value == b"gamma")
+                let Paged(rows: rest, next: after) = resumed else {
+                    fail("expected Paged")
+                }
+                assert(list.len(rest) == 1u64 && rest[0u64].key == b"c" && after == None)
+                let Got(values) = missing else {
+                    fail("expected Got")
+                }
+                assert(values == [None])
+            },
+            None => {
+                expect_corrupt(count)
+                expect_corrupt(page)
+                expect_corrupt(resumed)
+                expect_corrupt(missing)
+            },
+        }
+        // A read that ends before the damage still answers: nothing past it is scanned.
+        if n >= 22u64 {
+            let Got(values) = ask_items(blocks, Get(source: "items", keys: [b"", b"a"])) else {
+                fail("expected Got")
+            }
+            assert(values == [Some(b""), Some(b"alpha")])
+            expect_count(blocks, Unbounded, Excluded(b"a"), 1u64)
+        }
+    }
+    // A length wider than the payload, for the key and then for the value.
+    let wide: List[Bytes] = [b"\xff\xff\xff\xff", b"\x01\0\0\0m\xff\xff\xff\xff"]
+    for bad in wide {
+        let blocks: List[Bytes] = [clone(bad), clone(tail)]
+        expect_corrupt(ask_items(blocks, Count(source: "items", lo: Unbounded, hi: Unbounded)))
+        expect_corrupt(ask_items(blocks, page_all(None)))
+        expect_corrupt(ask_items(blocks, Get(source: "items", keys: [b"c"])))
+    }
     Ok(())
 }
