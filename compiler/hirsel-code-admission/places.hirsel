@@ -21,6 +21,7 @@ type LocalPlace {
     holder: bool,
     data_word: bool,
     cap_word: bool,
+    kind: At,
 }
 
 type Places {
@@ -153,10 +154,257 @@ fn empty_records(raw: Bytes, m: Module, mut d: Debit) -> Result[Bytes, Admission
     Ok(take empty)
 }
 
-fn walked_address(raw: Bytes, m: Module, b: LocalBody, walked: List[LocalPlace], f: u64, i: u64, mut d: Debit) -> Result[LocalPlace, AdmissionError] {
+// A23: the type an address walk reaches, ported from the deleted Rust
+// wf/places.rs `At`/`address`/`agrees` and the native core_direct_places
+// `walk`. Only the kind is tracked (no offsets or cuts: those are the bounds
+// landing). Every transition not modelled with certainty resolves to AtOpaque,
+// never a refusal, and agrees() treats AtOpaque as agreeing, so this adds
+// refusals only for cases that are certain and never refuses a program that
+// passes today. Variants are At-prefixed to avoid colliding with CoreType.
+type At: key =
+    AtDecl(u32)          // a declared value row
+    | AtPointer(u32)     // block pointer to an inline resource/region of this row
+    | AtBoxed(u32)       // box field, payload is this row
+    | AtCounted(u32)     // rc/arc/shared field, payload is this row
+    | AtNode(u32)        // counted node (field 0 refcount u64, field 1 held row)
+    | AtEnv(u32)         // environment block, payload at field 1 is this row
+    | AtPtrVal(u32)      // a pointer value; its pointee is this pointee id
+    | AtCarrier(u64)     // a seq/map/columns field, encoded at this offset
+    | AtStorage(u64)     // dereferenced carrier storage, ft at this offset
+    | AtArray(u64)       // array field, element type encoded at this offset
+    | AtWord(u8)         // a scalar/word lane
+    | AtWords            // frozen bytes
+    | AtStatic(u32)      // byte-literal static
+    | AtDescriptor(u32)  // descriptor handle for signature g
+    | AtPack(u32)        // pack handle for signature g
+    | AtOpaque           // a place this walk does not model: never refused
+
+fn kind_of(raw: Bytes, m: Module, t: u32) -> Result[At, AdmissionError] {
+    let repr = row_repr(raw, m.tables.shapes[int.widen(t)])?
+    Ok(if repr == 1 || repr == 2 { AtPointer(t) } else { AtDecl(t) })
+}
+
+// The kind a field encoded at `start` projects to. A view (11) or mutable (30)
+// wrapper is its referent unless that referent is an inline compact shape.
+fn field_kind(raw: Bytes, m: Module, start: u64) -> Result[At, AdmissionError] {
+    let mut at = start
+    if raw[at] == 11 || raw[at] == 30 {
+        let mut i = at + 1
+        let compact = raw[at+1] == 1 && row_repr(raw, m.tables.shapes[int.widen(index(raw, mut i)?)])? == 3
+        if !compact { at += 1 }
+    }
+    let tag = raw[at]
+    let mut i = at + 1
+    if tag == 1 { return kind_of(raw, m, index(raw, mut i)?) }
+    Ok(match tag {
+        2 => AtBoxed(index(raw, mut i)?),
+        4 | 5 | 21 => AtCounted(index(raw, mut i)?),
+        27 | 31 => AtPtrVal(index(raw, mut i)?),
+        7 => AtArray(at + 1),
+        3 | 13 | 22 => AtCarrier(at),
+        20 => AtWords,
+        0 => AtWord(raw[at+1]),
+        _ => AtOpaque,
+    })
+}
+
+// A declared own or scoped record of exactly one field stands for that field
+// when it would be dereferenced (matches Rust unwrap / native `unwrapped`).
+fn unwrapped(raw: Bytes, m: Module, from: At) -> Result[At, AdmissionError] {
+    let mut kind = clone(from)
+    let bound = list.len(m.tables.shapes) + 1
+    for _ in 0u64 .. bound {
+        let AtDecl(t) = kind else { break }
+        let row = view m.tables.shapes[int.widen(t)]
+        let r = row_repr(raw, row)?
+        if row.is_variant || (r != 0 && r != 4) || list.len(row.field_ranges) != 1 { break }
+        kind = field_kind(raw, m, row.field_ranges[0].start)?
+    }
+    Ok(kind)
+}
+
+// The kind a place pointee gives. Mirrors Rust pointee_walk, including its
+// base refusals (storage/function/pack-slot/pack-entry/token/writer). The
+// block_types base check refuses those before this runs, so the error arms
+// are a backstop that a valid program never reaches.
+fn pointee_base(raw: Bytes, m: Module, pt: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
+    let row = view m.tables.pointees[int.widen(pt)]
+    match raw[row.start] {
+        0 => place_base(raw, m, row.place_at),
+        1 => match raw[row.start+1] {
+            1 => Ok(AtDecl(row.refs[0].id)),
+            2 => kind_of(raw, m, row.refs[0].id),
+            4 | 5 | 21 => Ok(AtNode(row.refs[0].id)),
+            _ => Ok(AtOpaque),
+        },
+        2 => Ok(AtEnv(row.refs[0].id)),
+        3 => Error(InvalidCoreIr("f\(f): a\(i): a storage pointer is walked from its carrier")),
+        4 => static_kind(raw, m, row.refs[0].id),
+        6 => Ok(AtDescriptor(row.refs[0].id)),
+        7 => Ok(AtPack(row.refs[0].id)),
+        11 => Error(InvalidCoreIr("f\(f): a\(i): a writer frame has no projectable storage")),
+        _ => Error(InvalidCoreIr("f\(f): a\(i): base pointer cannot be walked")),
+    }
+}
+
+fn place_base(raw: Bytes, m: Module, place_at: u64) -> Result[At, AdmissionError] {
+    match storage_type(raw, place_at)? {
+        Declared(t) => kind_of(raw, m, t),
+        Word(w) => Ok(AtWord(w)),
+        Pointer(pt) => Ok(AtPtrVal(pt)),
+    }
+}
+
+fn static_kind(raw: Bytes, m: Module, d: u32) -> Result[At, AdmissionError] {
+    let data = view m.statics[int.widen(d)].row
+    match raw[data.start] {
+        1 => Ok(AtDecl(data.refs[0].id)),
+        2 => field_kind(raw, m, data.field_ranges[0].start),
+        _ => Ok(AtStatic(d)),
+    }
+}
+
+fn deref_kind(raw: Bytes, m: Module, kind: At, f: u64, i: u64) -> Result[At, AdmissionError] {
+    let inner = unwrapped(raw, m, kind)?
+    match inner {
+        AtPointer(t) => Ok(AtDecl(t)),
+        AtBoxed(t) => kind_of(raw, m, t),
+        AtCounted(t) => kind_of(raw, m, t),
+        AtPtrVal(pt) => pointee_base(raw, m, pt, f, i),
+        AtCarrier(ft) => Ok(AtStorage(ft)),
+        AtOpaque => Ok(AtOpaque),
+        // A descriptor or pack handle is never dereferenced by an ordinary
+        // projection: it is read only through descriptor_code / pack_entry
+        // (opcode 12), whose address the walk leaves opaque as a whole handle.
+        // Any other place that holds no pointer cannot be followed.
+        _ => Error(InvalidCoreIr("f\(f): a\(i): dereference of a place that holds no pointer")),
+    }
+}
+
+fn declared_field_kind(raw: Bytes, m: Module, t: u32, tag: u8, case: u64, field: u64, f: u64, i: u64) -> Result[At, AdmissionError] {
+    let row = view m.tables.shapes[int.widen(t)]
+    let c: u64 = if tag == 1 { 0u64 } else { case }
+    if row.is_variant != (tag == 2) || c >= list.len(row.cases) || field >= row.cases[c].end - row.cases[c].start {
+        return Error(InvalidCoreIr("f\(f): a\(i): t\(t) has no such field"))
+    }
+    field_kind(raw, m, row.field_ranges[row.cases[c].start + field].start)
+}
+
+fn field_step(raw: Bytes, m: Module, kind: At, tag: u8, x: u32, y: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
+    let field: u64 = if tag == 1 { int.widen(x) } else { int.widen(y) }
+    match kind {
+        AtDecl(t) => declared_field_kind(raw, m, t, tag, int.widen(x), field, f, i),
+        AtNode(t) => if tag == 1 && field == 0 { Ok(AtWord(9)) }
+            else if tag == 1 && field == 1 { kind_of(raw, m, t) }
+            else { Error(InvalidCoreIr("f\(f): a\(i): counted node has only fields 0 and 1")) },
+        AtEnv(t) => if tag == 1 && field == 1 { Ok(AtDecl(t)) }
+            else { Error(InvalidCoreIr("f\(f): a\(i): environment payload is field 1")) },
+        // Any other kind a field step lands on — an indirect block/box/counted
+        // pointer that projects into its referent, a carrier region, frozen
+        // bytes, a descriptor, pack, static, array or word — is read by its own
+        // rule or not yet modelled for type, so it is left opaque, never
+        // refused. Only AtDecl/AtNode/AtEnv carry a declared field layout here.
+        _ => Ok(AtOpaque),
+    }
+}
+
+fn step_kind(raw: Bytes, m: Module, kind: At, t: u8, x: u32, y: u32, f: u64, i: u64) -> Result[At, AdmissionError] {
+    if t == 6 { return Ok(AtOpaque) }                 // word step
+    if t == 5 { return Ok(AtOpaque) }                 // byte step -> stated type (bounds landing)
+    if t == 3 {                                        // index step
+        return match unwrapped(raw, m, kind)? {
+            AtArray(e) => field_kind(raw, m, e),
+            AtStorage(_) => Ok(AtOpaque),
+            AtOpaque => Ok(AtOpaque),
+            _ => Error(InvalidCoreIr("f\(f): a\(i): index step on a place that is no array or storage")),
+        }
+    }
+    if t == 4 {                                        // element step
+        return match kind {
+            AtArray(e) => field_kind(raw, m, e),
+            AtOpaque => Ok(AtOpaque),
+            _ => Error(InvalidCoreIr("f\(f): a\(i): element step on a place that is no array")),
+        }
+    }
+    field_step(raw, m, kind, t, x, y, f, i)            // t == 1 field, t == 2 case field
+}
+
+// Whether the walked kind agrees with the place type the address states.
+// AtOpaque, descriptor, pack, static, storage and carrier endpoints carry a
+// byte offset rather than a decoded type, or are read by another rule, so they
+// are left to those rules instead of refused here.
+fn agrees(raw: Bytes, m: Module, at: At, stated: CoreType, f: u64, i: u64) -> Result[(), AdmissionError] {
+    let walked = unwrapped(raw, m, at)?
+    let stated_k = unwrapped(raw, m, match stated {
+        Declared(t) => kind_of(raw, m, t)?,
+        Word(w) => AtWord(w),
+        Pointer(pt) => AtPtrVal(pt),
+    })?
+    if skippable(clone(walked)) || skippable(clone(stated_k)) { return Ok(()) }
+    if kinds_agree(raw, m, walked, stated_k, 0)? { return Ok(()) }
+    Error(InvalidCoreIr("f\(f): a\(i): the address states a place of another type"))
+}
+
+fn skippable(k: At) -> bool {
+    match k {
+        AtOpaque => true, AtDescriptor(_) => true, AtPack(_) => true,
+        AtStatic(_) => true, AtStorage(_) => true, AtCarrier(_) => true, _ => false,
+    }
+}
+
+// Two walked kinds name the same place type. An array carries an element offset,
+// not a decoded type, so arrays are matched by their element kind (length is not
+// compared here: a sound over-acceptance, never a false refusal). A declared row
+// that natively carries a scalar or pointer value agrees with that value, and a
+// block, box or counted pointer agrees with a pointer value over its node.
+fn kinds_agree(raw: Bytes, m: Module, a: At, b: At, depth: u64) -> Result[bool, AdmissionError] {
+    if depth > 64 { return Ok(true) }
+    if a == b { return Ok(true) }
+    if let AtArray(e1) = clone(a) {
+        if let AtArray(e2) = clone(b) {
+            let x = unwrapped(raw, m, field_kind(raw, m, e1)?)?
+            let y = unwrapped(raw, m, field_kind(raw, m, e2)?)?
+            return kinds_agree(raw, m, x, y, depth + 1)
+        }
+    }
+    if let AtDecl(t) = clone(a) { if carried_is(raw, m, t, clone(b))? { return Ok(true) } }
+    if let AtDecl(t) = clone(b) { if carried_is(raw, m, t, clone(a))? { return Ok(true) } }
+    if ptr_node_agrees(raw, m, clone(a), clone(b))? { return Ok(true) }
+    ptr_node_agrees(raw, m, b, a)
+}
+
+// A declared row that natively carries a value lane holds exactly that scalar or
+// pointer, so it stands for the stated word or pointer value.
+fn carried_is(raw: Bytes, m: Module, t: u32, other: At) -> Result[bool, AdmissionError] {
+    let c = carried_at(raw, m.tables.shapes[int.widen(t)])?
+    if raw[c] != 1 { return Ok(false) }
+    Ok(match word_type(raw, c + 1)? {
+        Word(w) => AtWord(w) == other,
+        Pointer(pt) => AtPtrVal(pt) == other,
+        Declared(_) => false,
+    })
+}
+
+// A block, box or counted pointer `p` agrees with a stated pointer value whose
+// pointee is the node `p` holds.
+fn ptr_node_agrees(raw: Bytes, m: Module, p: At, stated: At) -> Result[bool, AdmissionError] {
+    let AtPtrVal(pt) = stated else { return Ok(false) }
+    let node = view m.tables.pointees[int.widen(pt)]
+    if raw[node.start] != 1 { return Ok(false) }
+    let held = node.refs[0].id
+    let edge = raw[node.start + 1]
+    Ok(match p {
+        AtPointer(t) => edge == 1 && held == t,
+        AtBoxed(t) => edge == 2 && held == t,
+        AtCounted(t) => (edge == 4 || edge == 5 || edge == 21) && held == t,
+        _ => false,
+    })
+}
+
+fn walked_address(raw: Bytes, m: Module, b: LocalBody, walked: List[LocalPlace], handle: bool, f: u64, i: u64, mut d: Debit) -> Result[LocalPlace, AdmissionError] {
     let a = view b.addresses[i]
     let base = view a.refs[0]
-    let mut item = LocalPlace(storage: OwningStorage, payload: false, base: None, indirect: false, node: None, deref: None, empty: false, flag: false, box_row: None, barrier: false, holder: false, data_word: false, cap_word: false)
+    let mut item = LocalPlace(storage: OwningStorage, payload: false, base: None, indirect: false, node: None, deref: None, empty: false, flag: false, box_row: None, barrier: false, holder: false, data_word: false, cap_word: false, kind: AtOpaque)
     if base.kind == ValueRef {
         item.base = Some(base.id)
     } else if base.kind == AddressRef {
@@ -170,6 +418,24 @@ fn walked_address(raw: Bytes, m: Module, b: LocalBody, walked: List[LocalPlace],
         item.barrier = prior.barrier
         item.data_word = prior.data_word
         item.cap_word = prior.cap_word
+    }
+    // The type the walk reaches, tracked beside `ty`. A base already refused
+    // by the block_types base check never reaches a non-walkable arm here.
+    // A descriptor_code, pack_entry or locator read (opcode 12, mode > 1)
+    // reads its address as a whole handle through its own operand rule, which
+    // proves the base pointee and the result type; the deref step it carries is
+    // notation, not a memory projection, so the type walk stays opaque and
+    // leaves that address to the operand rule rather than refusing its deref.
+    let mut kind = if handle {
+        AtOpaque
+    } else if base.kind == AddressRef {
+        clone(walked[int.widen(base.id)].kind)
+    } else if base.kind == SlotRef {
+        place_base(raw, m, b.slots[int.widen(base.id)].place_at)?
+    } else if let Pointer(pt) = value_type(b, base.id) {
+        pointee_base(raw, m, pt, f, i)?
+    } else {
+        AtOpaque
     }
     let mut ty = projected_row(raw, m, b, base)?
     let mut at = base.end
@@ -190,6 +456,7 @@ fn walked_address(raw: Bytes, m: Module, b: LocalBody, walked: List[LocalPlace],
         if t == 0 {
             item.indirect = true
             ty = boxed
+            kind = deref_kind(raw, m, kind, f, i)?
             continue
         }
         let x: u32 = if t == 6 { int.widen(byte(raw, mut at)?) } else { index(raw, mut at)? }
@@ -202,14 +469,18 @@ fn walked_address(raw: Bytes, m: Module, b: LocalBody, walked: List[LocalPlace],
         if j == 0 && t == 5 { byte_target(raw, m, b, a, f, i, mut d)? }
         if t >= 3 && t <= 5 {
             ty = None
+            kind = step_kind(raw, m, kind, t, x, y, f, i)?
             continue
         }
         let step = Projection(parent: 0, tag: t, x: x, y: y)
         if let Some(id) = ty {
             ty = if t == 6 { None } else { field_projection(raw, m, id, step, f, i, mut item)? }
         }
+        kind = step_kind(raw, m, kind, t, x, y, f, i)?
     }
     let stated = storage_type(raw, a.place_at)?
+    if !handle { agrees(raw, m, clone(kind), clone(stated), f, i)? }
+    item.kind = take kind
     if let Declared(t) = stated {
         let repr = row_repr(raw, m.tables.shapes[int.widen(t)])?
         if repr == 1 || repr == 2 { item.holder = true }
