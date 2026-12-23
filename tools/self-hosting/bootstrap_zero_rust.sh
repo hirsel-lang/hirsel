@@ -11,12 +11,18 @@ if [[ ${1:-} == --reader ]]; then
     [[ ! -e $out ]] || { echo "reader destination already exists" >&2; exit 1; }
     scratch=$(mktemp -d)
     trap 'rm -rf -- "$scratch"' EXIT
+    # GNU and BSD sed disagree on -i and on the text of `a` and `i`, so edit with `s` alone.
+    edit() {
+        sed "$2" "$1" >"$scratch/edited"
+        mv "$scratch/edited" "$1"
+    }
     cd "$root"
     "$seed" lock compiler --frozen --package-store core/vendor
     cp -R compiler core runtime tools docs config proofs "$scratch/"
     # The seed reads the CLI manifest before it knows the simulator source inventory.
     cp runtime/hirsel-rt-sim/search.hirsel "$scratch/compiler/hirsel-cli-args/search.hirsel"
-    sed -i '/("test_controls.hirsel", "test_controls"),/a\        ("search.hirsel", "search"),' "$scratch/compiler/hirsel-cli-args/hirsel.hdata"
+    edit "$scratch/compiler/hirsel-cli-args/hirsel.hdata" 's/.*("test_controls.hirsel", "test_controls"),.*/&\
+        ("search.hirsel", "search"),/'
     if [[ ${4:-} == --project ]]; then
         mkdir "$scratch/compiler/hirsel-git" "$scratch/project"
         cp compiler/hirsel-read-source/{archive,content}.hirsel tools/self-hosting/seed_store.hirsel "$scratch/project/"
@@ -46,10 +52,11 @@ HDATA
         row="^ *(\"\([a-z_]*\)\.hirsel\", \"$module\"),\$"
         files=$(sed -n "s/$row/\1/p" "$manifest")
         [[ -n $files ]] || { echo "$package has no $module module" >&2; exit 1; }
-        sed -i "/$row/d" "$manifest"
+        edit "$manifest" "/$row/d"
         for file in $files; do
             cp "$scratch/runtime/$package/$file.hirsel" "$cli/runtime_$file.hirsel"
-            sed -i "/(\"test_controls.hirsel\", \"test_controls\"),/i\        (\"runtime_$file.hirsel\", \"$name\")," "$cli/hirsel.hdata"
+            edit "$cli/hirsel.hdata" "s/.*(\"test_controls.hirsel\", \"test_controls\"),.*/        (\"runtime_$file.hirsel\", \"$name\"),\\
+&/"
         done
     done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
     # An older seed's list of runner files lacks these two, so give it their code in one it knows.
