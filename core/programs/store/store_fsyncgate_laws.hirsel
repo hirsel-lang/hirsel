@@ -31,31 +31,34 @@ fn fsyncgate_poisoned[T](take reply: Result[T, Error]) -> bool {
     }
 }
 
+// False when the scripted fault hit another operation.
 fn fsyncgate_checkpoint(
     root: Dir,
     mut db: Db,
     receipts: Receiver[std.sim.world.Receipt],
-) -> Result[(), Error] waits {
+) -> Result[bool, Error] waits {
     // Keep an independent handle open across the Store write so it sees the
     // same writeback error and can try a clean sync on that inode.
     let mut peer = host.open(root, FSYNCGATE_PACK_TMP, CreateNew) ?=> Io
     host.sync_dir(root) ?=> Io
-    if !fsyncgate_poisoned(checkpoint(mut db)) {
-        fail("L8: checkpoint did not poison the writer on its first sync error")
+    let reply = checkpoint(mut db)
+    let Ok(take fault) = channel.try_receive(receipts) else {
+        return Ok(false)
     }
-    let fault = result.unwrap(channel.try_receive(receipts))
     let std.sim.world.Receipt(
-        site,
         path: take path,
         op: take op,
         fault: Some(WritebackError),
         outcome: Barrier(false),
         ..,
     ) = take fault else {
-        fail("L8: the checkpoint sync did not consume the scripted writeback error")
+        return Ok(false)
     }
     if path != "/p-4.tmp" || op != "sync" {
-        fail("L8: expected checkpoint pack sync, saw \(op) of \(path) at site \(site)")
+        return Ok(false)
+    }
+    if !fsyncgate_poisoned(take reply) {
+        fail("L8: checkpoint did not poison the writer on its first sync error")
     }
 
     let mut stranded: Bytes = list.new()
@@ -70,28 +73,21 @@ fn fsyncgate_checkpoint(
         fail("L8: the clean retry changed the stranded checkpoint bytes")
     }
     host.close(take peer) ?=> Io
-    Ok(())
+    Ok(true)
 }
 
-fn fsyncgate_cut(
+fn fsyncgate_writer(
     tasks: Tasks,
+    root: Dir,
     c: Clock,
     r: Random,
     options: OpenPlan,
-    take image: std.sim.fs.Fs,
-) -> Result[(std.sim.fs.Fs, u64, u64), Error] waits {
-    let mut plan = std.sim.world.plan(0)
-    // The first checkpoint pack is synced at site 80.
-    std.sim.world.script(mut plan, 80, WritebackError)
-    let (
-        tap,
-        receipts,
-    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
-    let (
-        root,
-        mount,
-    ) = sim_disk_mount_tapped(tasks, c, take image, take plan, CSIM_ROOM, Some(take tap))
+    receipts: Receiver[std.sim.world.Receipt],
+) -> Result[Option[(u64, u64)], Error] waits {
     let mut db = journal_legacy_open(tasks, root, c, r, options)?
+    // The test teardown hook requires a healthy writer. This handle ends
+    // poisoned, and the next open verifies the recovered image.
+    allow_unverified_teardown(mut db)
     let rows = fsyncgate_rows(mut db)?
     let first = journal_put_ticket(mut db, rows, 0)?
     durable(mut db, first)?
@@ -101,22 +97,50 @@ fn fsyncgate_cut(
     let (_, before) = read_page_manifest_file(root)?
     let generation = before.generation
 
-    fsyncgate_checkpoint(root, mut db, receipts)?
+    if !fsyncgate_checkpoint(root, mut db, receipts)? {
+        return Ok(None)
+    }
     if !fsyncgate_poisoned(checkpoint(mut db))
         || !fsyncgate_poisoned(durable(mut db, last))
         || !fsyncgate_poisoned(journal_put_ticket(mut db, rows, 2)) {
         fail("L8: a clean sync retry let the poisoned writer make progress")
     }
-    // The test teardown hook requires a healthy writer. This handle has
-    // already proved poison, and the next open verifies the recovered image.
-    allow_unverified_teardown(mut db)
     if !fsyncgate_poisoned(close(take db)) {
         fail("L8: close did not retain the checkpoint error")
     }
-    let mut image = sim_disk_unmount(take root, take mount)
-    let mut cut = st_cut(ST_ALL, 0)
-    std.sim.fs.crash(mut image, mut cut)
-    Ok((take image, head, generation))
+    Ok(Some((head, generation)))
+}
+
+// Fails the first checkpoint pack's sync. Task order moves that sync between
+// sites from one mount to the next, so one sweep can miss it.
+fn fsyncgate_cut(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    clean: std.sim.fs.Fs,
+) -> Result[(std.sim.fs.Fs, u64, u64), Error] waits {
+    for trial in 0u64 .. 1200 {
+        let site = 60 + trial % 60
+        let mut plan = std.sim.world.plan(0)
+        std.sim.world.script(mut plan, site, WritebackError)
+        let (
+            tap,
+            receipts,
+        ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(8)
+        let (
+            root,
+            mount,
+        ) = sim_disk_mount_tapped(tasks, c, clone(clean), take plan, CSIM_ROOM, Some(take tap))
+        let hit = fsyncgate_writer(tasks, root, c, r, options, receipts)
+        let mut image = sim_disk_unmount(take root, take mount)
+        if let Ok(Some((head, generation))) = hit {
+            let mut cut = st_cut(ST_ALL, 0)
+            std.sim.fs.crash(mut image, mut cut)
+            return Ok((take image, head, generation))
+        }
+    }
+    fail("L8: no scripted fault reached the checkpoint pack sync")
 }
 
 fn fsyncgate_rewrite(
@@ -161,7 +185,7 @@ fn checkpoint_writeback_error_poisons_and_recovers_prefix(tasks: Tasks) -> Resul
     let image = sim_disk_unmount(take root, take mount)
     options.create = false
 
-    let (take image, head, generation) = fsyncgate_cut(tasks, c, r, options, take image)?
+    let (take image, head, generation) = fsyncgate_cut(tasks, c, r, options, image)?
     let image = fsyncgate_rewrite(tasks, c, r, options, take image, head, generation)?
     let (root, mount) = sim_disk_mount(tasks, c, take image, std.sim.world.plan(0), CSIM_ROOM)
     let (_, published) = read_page_manifest_file(root)?
