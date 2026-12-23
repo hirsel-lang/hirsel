@@ -54,6 +54,10 @@ h=$(realpath "${HIRSEL_BIN:-target/release-prof/hirsel}")
 mode=${1:-}
 export HIRSEL_CACHE_DIR=${HIRSEL_CACHE_DIR:-$HOME/.cache/hirsel} HIRSEL_MAX_JOBS=${HIRSEL_MAX_JOBS:-2}
 d=tools/tests/prof-gate
+# Equal work costs equal cycles only on one kind of core.
+fast=/sys/devices/cpu_core/cpus
+slow=/sys/devices/cpu_atom/cpus
+[ ! -r $fast ] || taskset -cp "$(cat $fast)" $$ > /dev/null
 mkdir -p target
 scratch=$(mktemp -d target/prof-gate-XXXXXX)
 work="$PWD/$scratch"
@@ -79,6 +83,9 @@ ln -s "$(dirname "$h")/toolchain/libexec/hirsel/prof" "$work/prof"
 printf '#!/bin/sh\nexec taskset -c %s "%s" "$@"\n' "$(taskset -cp $$ | sed 's/.*[^0-9]//')" "$h" > "$work/pinned"
 printf '#!/bin/sh\nexec "%s" "$@" 3> guest.out 4> guest.err\n' "$h" > "$work/reply"
 printf '#!/bin/sh\necho $$\nexec ./known.bin "$@"\n' > "$work/waiting"
+if [ -r $slow ]; then
+  printf '#!/bin/sh\nexec taskset -c %s /bin/sh "%s" "$@"\n' "$(cat $slow)" "$work/waiting" > "$work/slow"
+fi
 # Close to the ceiling, but no more than a stack copy a sample can keep up with.
 ceiling=$(cat /proc/sys/kernel/perf_event_max_sample_rate)
 echo $((ceiling > 8000 ? 7999 : ceiling - 1)) > "$work/ceiling"
@@ -110,6 +117,7 @@ fi
 policy="$scratch/exec.hdata"
 names=known,count,pinned,reply,waiting,hirsel,prof
 [ "$mode" = quick ] || names=$names,workload
+[ ! -r $slow ] || names=$names,slow
 run='[("HOME",Fixed("'$HOME'")), ("PATH",Fixed("/usr/bin:/bin")), ("HIRSEL_CACHE_DIR",Fixed("'$HIRSEL_CACHE_DIR'")), ("HIRSEL_MAX_JOBS",Fixed("'$HIRSEL_MAX_JOBS'"))]'
 {
   echo 'exec_v1.Policy(profiles: ['
@@ -122,6 +130,7 @@ count $work/count
 pinned $(realpath /bin/sh) pinned
 reply $(realpath /bin/sh) reply
 waiting $(realpath /bin/sh) waiting
+slow $(realpath /bin/sh) slow
 hirsel $h
 prof $(dirname "$h")/toolchain/libexec/hirsel/prof
 workload $work/workload
