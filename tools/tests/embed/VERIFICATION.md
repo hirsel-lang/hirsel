@@ -18,8 +18,7 @@ iOS simulator. Record the results against these criteria.
    C ABI headers across the slices.
 2. **Check the symbol lists and two-library Swift link.** Probe 12 uses `nm --no-llvm-bc -gU` to require
    the eight EMB-4 operations and their product anchor as the complete unprefixed public
-   inventory, read from the Mach-O symbol tables that ld links: Rust's compiler_builtins
-   members also embed LLVM bitcode newer than Xcode's reader. It also rejects any
+   inventory, read from the Mach-O symbol tables that ld links. It also rejects any
    `hirsel_embed` symbol, prefixed or not, whose name contains `_v1_`, `callback` or
    `thunk`. Link the EMB-6 symbol reference
    lists against the iOS SDK for the device and the simulator. Also compile two generated

@@ -114,7 +114,7 @@ GitHub Actions candidate workflows (`release.yml`, `_dist-pipeline.yml`,
 `release-macos.yml`) hold no signing key by design and therefore require no new CI
 secret.
 
-The Linux build needs no Buck. It stages the zero-Rust kit with the seed
+The Linux build stages the kit with the seed
 compiler (`tools/self-hosting/bootstrap_zero_rust.sh` and `build_3target_kits.sh`),
 copies `kits/linux-x86_64` into the prefix and installs the core products, packs
 and helpers with the kit's own `hirsel`. Set `HIRSEL_BIN` to the seed compiler.
