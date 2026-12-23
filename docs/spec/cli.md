@@ -1624,6 +1624,11 @@ result was dropped, as when a thread fails and one thread checks all the bodies 
 leaves a proof packed when neither its body nor anything the body uses has changed and no later
 pass needs it, so `proofs_decoded` can be less than `reused`.
 
+`hirsel check` of a package with no saved check of its own starts from the saved check, among the
+newest eight of other packages in the same cache, that has the most bodies in common with it. So
+the members of a workspace share the checks of their dependencies. A saved check with fewer than
+one body in sixteen in common is not used.
+
 `checks` has a row for each check of the command, in order, with a `name` and the same five
 counts for that check alone. A build has one, `program`. `hirsel check` has `program` and, for a
 package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
@@ -1634,9 +1639,9 @@ only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides th
 | Reason | The body was checked because |
 | --- | --- |
 | `unrecorded` | This check keeps no proofs, as in `hirsel test`. |
-| `no_saved_revision` | No saved check of this program could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`, or a release build after only a dev build. |
+| `no_saved_revision` | No saved check of this program, or of another member it could start from, could be used. There was none, or it was made by another compiler or for another kind of build: a `build` after only a `check`, or a release build after only a dev build. |
 | `environment_changed` | One running compiler checked it before under other conditions. A command that starts afresh gives `no_saved_revision` instead. |
-| `new_body` | A saved check could be used but did not have it, as when the function was just added or the last check chose other tests. |
+| `new_body` | A saved check could be used but did not have it, as when the function was just added, the last check chose other tests or the check was another member's. |
 | `body_changed`, `signature_changed` | Its own text changed. |
 | `dependency_changed` | A declaration that its body or its signature names changed. |
 | `lookup_changed` | A name it looks up now finds something else. |
