@@ -35,44 +35,16 @@ pub fn release_route(
     Ok(WithBuilder(split))
 }
 
-// The rollout's own record. It is read from the mounted rollout directory and
-// never copied, so a pointer the client cannot verify stops the request.
-type Selection: codec + key {
-    epoch: u64,
-    generation: String,
-    previous: String,
-    policy: String,
-    fenced: bool,
-}
-
 type Approved: key {
-    selection: Selection,
+    selection: remote.observation.Selection,
     binding: remote.client.Binding,
-}
-
-fn selected(d: Dir) -> Result[Selection, remote.client.Refusal] waits {
-    let mut raw = string.new()
-    std.file.read_string_bounded(d, mut raw, "rollout/active.json", 65536)
-        ?=> |_| Invalid("cannot read rollout/active.json")
-    let format: std.json.Format[
-        Selection,
-    ] = std.json.typed() ?=> |_| Invalid("invalid rollout schema")
-    let now = std.json.from_string_in_scope(format, raw)
-        ?=> |_| Invalid("invalid rollout/active.json")
-    if now.epoch == 0
-        || !remote.wire.hex(now.generation, 64)
-        || !string.is_empty(now.previous) && !remote.wire.hex(now.previous, 64)
-        || !remote.wire.hex(now.policy, 64) {
-        return Error(Invalid("invalid rollout/active.json"))
-    }
-    Ok(take now)
 }
 
 fn approved(d: Dir, key: String) -> Result[Approved, remote.client.Refusal] waits {
     let setting = scoped fn(name: String) -> Result[String, remote.client.Refusal] waits {
         Ok(remote.fleet.setting(d, name) ?=> |why| Invalid(clone(why)))
     }
-    let selection = selected(d)?
+    let selection = remote.observation.selected(d)?
     let policy = setting("policy")?
     let generation = setting("generation")?
     let compiler = setting("compiler")?
@@ -83,15 +55,7 @@ fn approved(d: Dir, key: String) -> Result[Approved, remote.client.Refusal] wait
             return Error(Invalid("invalid identity"))
         }
     }
-    if selection.fenced {
-        return Error(Unavailable("the selected generation is fenced"))
-    }
-    if selection.policy != policy {
-        return Error(Invalid("the selected generation has another policy"))
-    }
-    if selection.generation != generation {
-        return Error(Unavailable("the approved generation is not the selected one"))
-    }
+    remote.observation.serves(selection, policy, generation)?
     let address = std.net.parse_addr(setting("compute.addr")?)
         ?=> |_| Invalid("invalid compute address")
     let mut roots: Bytes = []
@@ -144,7 +108,7 @@ fn submit(
     declared: remote.client.Descriptor,
     rules: remote.client.Policy,
     source: Bytes,
-) -> Result[Bytes, remote.client.Refusal] waits {
+) -> Result[(Bytes, Option[compute.session.Pin]), remote.client.Refusal] waits {
     if approved(d, key)? != held {
         return Error(Unavailable("the selected generation changed before submission"))
     }
@@ -280,11 +244,33 @@ fn run(
         "lookup" => 112u64,
         "release" => 1048696 + remote.fleet.SNAPSHOT_LIMIT,
         "build" => remote.attempts.input_limit(Build),
-        "test" => remote.attempts.input_limit(Test),
+        "test" | "observe" => remote.attempts.input_limit(Test),
         _ => return Error(Invalid("invalid remote role"))
     }
     let raw = remote.fleet.input(i, limit) ?=> |why| Invalid(clone(why))
+    if role == "observe" {
+        let (seen, object) = observe(origin, raw, d, n, c, r, builder, tester, cache)?
+        return Ok(remote.observation.frame(seen, object) ?=> |why| Invalid(clone(why)))
+    }
     answer(role, origin, raw, d, n, c, r, builder, tester, cache)
+}
+
+fn tested(
+    raw: Bytes,
+    d: Dir,
+    r: Random,
+    session: remote.client.Session,
+    held: Approved,
+) -> Result[(Bytes, Option[compute.session.Pin]), remote.client.Refusal] waits {
+    if !remote.fleet.request_matches(raw, held.binding.compiler, Test) {
+        return Error(Invalid("wrong request identity"))
+    }
+    let (
+        declared,
+        rules,
+    ) = remote.client.test_declaration(held.binding, remote.client.issue(session, r)?, raw)
+        ?=> |why| Invalid(clone(why))
+    submit(d, "test.key", session, held, declared, rules, raw)
 }
 
 fn answer(
@@ -315,16 +301,12 @@ fn answer(
     let key = "\(role).key"
     let (session, held) = coordinator(d, n, c, token, origin, key)?
     let binding = view held.binding
+    if kind == Test {
+        let (data, _) = tested(raw, d, r, session, held)?
+        return Ok(data)
+    }
     if !remote.fleet.request_matches(raw, binding.compiler, kind) {
         return Error(Invalid("wrong request identity"))
-    }
-    if kind == Test {
-        let (
-            declared,
-            rules,
-        ) = remote.client.test_declaration(binding, remote.client.issue(session, r)?, raw)
-            ?=> |why| Invalid(clone(why))
-        return submit(d, key, session, held, declared, rules, raw)
     }
     let signer = std.hex.decode_string(binding.identity) ?=> |_| Invalid("invalid builder")
     let (scope, name) = remote.fleet.batch(raw, binding.compiler) ?=> |why| Invalid(clone(why))

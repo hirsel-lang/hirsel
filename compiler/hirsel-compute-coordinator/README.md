@@ -17,6 +17,8 @@ generation.
 * `chain.pem`, the service's certificate chain.
 * `workers`, one worker name per line, at most 32, with `NAME.addr` and `NAME.name` for each.
 * `release.policy` and `release.audience`, only when release builds are allowed.
+* `observe.role`, `policy` and the `rollout` mount, only to write
+  [observations](#observations).
 
 `feed` is the controller's `STATE/identity` directory. The coordinator replaces
 `totals.json` there every two seconds. `cpu_ms` and the `first_byte`, `transfer`,
@@ -47,6 +49,32 @@ enter the action digest. The coordinator and
 worker validate each declaration against the same policy. Worker advertisements
 carry the process incarnation and a sample sequence. Only a redeemed worker
 credit authorizes source transfer.
+
+## Observations
+
+With `observe.role` set to `coordinator-NAME`, the coordinator also replaces
+`session.json` in `feed` every two seconds. The record is the `Session` type of
+[`remote.observation`](../hirsel-remote/observation.hirsel), which the client shares.
+It is bound to the selection in `rollout/active.json`, read before and after the round.
+
+| Field | Source |
+| --- | --- |
+| `workers` | Each worker's answer to a pin probe. `run` is the worker's incarnation, not its process. |
+| `holder` | `cordon` if any worker said it is cordoned, empty only when every worker said it is not. |
+| `running` | Attempts not finished, including `Reserved` and unresolved ones. |
+| `waiting` | Attempts not yet assigned. |
+| `crossed` | Real declarations refused because the bearer had the other role, both ways within 15 seconds. |
+| `depot_unauthorized`, `depot_missing`, `depot_sha256` | Always `null`. The coordinator has no Depot access. |
+
+A `null` field was not observed and never means zero. `running` is `null` for the first
+35 minutes after a restart, because earlier attempts may still be on a worker. `transport`
+is `simulated` when the coordinator or any worker has a loopback address.
+
+A round writes nothing if a worker is silent or on another generation, or if the selection
+changes, is fenced or names another policy or generation. The last record then goes stale.
+Its reason goes to stderr once.
+
+## Attempts
 
 Run one coordinator per identity directory. Before accepting requests it
 advances and syncs `attempt-epoch` there. An authenticated client obtains

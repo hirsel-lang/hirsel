@@ -1,0 +1,151 @@
+// How long a refused wrong-role declaration counts as a current fact.
+const CROSSED_MS: u64 = 15000
+
+// The owner's own work at one instant. `running` is absent while attempts of an
+// earlier process may still be open, because only their worker knows.
+type Load: send {
+    at_ms: u64,
+    running: Option[u64],
+    waiting: u64,
+    // When a build bearer last asked for a test, then the reverse. 0 is never.
+    crossed_ms: (u64, u64),
+}
+
+fn load(o: Owner) -> Load {
+    let mut open_rows = 0u64
+    for (_, row) in o.rows {
+        if row.phase != Finished {
+            open_rows += 1
+        }
+    }
+    let served = int.saturating_sub(host.mono_ns(o.clock), o.since) / 1000000
+    Load(
+        at_ms: host.wall_ms(o.clock),
+        running: if o.epoch == 1 || served >= ATTEMPT_MS {
+            Some(open_rows)
+        } else {
+            None
+        },
+        waiting: queue_report(o).waiting,
+        crossed_ms: o.crossed_ms,
+    )
+}
+
+type Watch: send {
+    clock: Clock,
+    err: Stderr,
+    config: Dir,
+    feed: Dir,
+    role: String,
+    generation: String,
+    listen: Ip,
+    workers: List[Worker],
+    up: Sender[Cmd],
+}
+
+fn serving(w: Watch) -> Result[remote.observation.Selection, String] waits {
+    let policy = remote.fleet.setting(w.config, "policy")?
+    let now = remote.observation.selected(w.config) ?=> reason
+    remote.observation.serves(now, policy, w.generation) ?=> reason
+    Ok(take now)
+}
+
+fn reason(take why: remote.client.Refusal) -> String {
+    match view why {
+        Unavailable(text) | Invalid(text) => clone(text),
+        ResourceExceeded(field, _, _) => clone(field),
+    }
+}
+
+// `held` is the selection last seen and when it was first seen, so a refusal from
+// before a switch is never reported under the next epoch.
+fn gather(
+    w: Watch,
+    mut held: Option[(remote.observation.Selection, u64)],
+) -> Result[remote.observation.Session, String] waits {
+    let started = host.wall_ms(w.clock)
+    let target = serving(w)?
+    let since = match view held {
+        Some((last, at)) if last == target => at,
+        _ => started,
+    }
+    held = Some((clone(target), since))
+    let mut peers: List[Ip] = [w.listen]
+    let mut pins: List[remote.observation.Pin] = []
+    let mut cordoned = false
+    for worker in w.workers {
+        let Some(ad) = ready(worker, w.generation) else {
+            return Error("worker \(worker.name) did not answer for the approved generation")
+        }
+        list.push(mut peers, worker.session.peer.address.ip)
+        list.push(
+            mut pins,
+            remote.observation.Pin(
+                worker: clone(ad.ready.pin.worker),
+                run: clone(ad.ready.pin.run),
+                generation: clone(ad.ready.pin.generation),
+            ),
+        )
+        cordoned = cordoned || ad.cordoned
+    }
+    let (reply, answer): (Sender[Load], Receiver[Load]) = channel.new(1)
+    channel.send(w.up, Observe(take reply)) ?=> |_| "coordinator owner ended"
+    let now = channel.receive(answer) ?=> |_| "coordinator owner ended"
+    if serving(w)? != target {
+        return Error("the selected generation changed during the observation")
+    }
+    let (build, test) = now.crossed_ms
+    let oldest = order.min(build, test)
+    let current = oldest > since && now.at_ms <= oldest + CROSSED_MS
+    let at_ms = if current {
+        order.min(started, oldest)
+    } else {
+        started
+    }
+    let mut seen = remote.observation.begin(w.role, target, peers, at_ms)
+    if current {
+        seen
+            .crossed = Some([
+            remote.observation.Crossed(bearer: "build", asked: "test", outcome: "Rejected(Denied)"),
+            remote.observation.Crossed(bearer: "test", asked: "build", outcome: "Rejected(Denied)"),
+        ])
+    }
+    seen.workers = Some(take pins)
+    seen.sampled_ms = Some(now.at_ms)
+    seen.running = now.running
+    seen.waiting = Some(now.waiting)
+    seen.holder = Some(
+        if cordoned {
+            "cordon"
+        } else {
+            ""
+        },
+    )
+    Ok(take seen)
+}
+
+// A round that misses a fact it needs writes nothing. The coordinator has no
+// Depot access, so its record never carries a Depot fact.
+fn watch(take w: Watch) -> Result[(), String] waits {
+    let mut held: Option[(remote.observation.Selection, u64)] = None
+    let mut said = ""
+    loop {
+        let outcome = match gather(w, mut held) {
+            Ok(seen) => remote.observation.publish(w.feed, seen, []),
+            Error(why) => Error(clone(why)),
+        }
+        let why = match outcome {
+            Ok(()) => "",
+            Error(why) => "no observation: \(why)\n",
+        }
+        if why != said {
+            // log-only: a lost diagnostic must not end the service.
+            let _ = stderr.write(w.err, why)
+            said = clone(why)
+        }
+        let next = std.clock.deadline_after_ms(host.mono_ns(w.clock), REPORT_MS)
+        if !result.is_ok(host.wait_until(w.clock, next)) {
+            return Ok(())
+        }
+    }
+}

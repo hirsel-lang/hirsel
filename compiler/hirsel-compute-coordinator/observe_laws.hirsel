@@ -1,0 +1,291 @@
+@test
+fn an_observed_load_counts_every_attempt_that_has_not_ended(c: Clock) -> Result[(), ()] {
+    let a = approved_fixture()
+    let mut o = owner(a, c, [])
+    let ready = remote.link.Ready(
+        host: 1,
+        run: 7,
+        pin: compute.session.Pin(worker: "node", run: "7", generation: clone(a.generation)),
+    )
+    // An attempt whose worker was lost may still be running there.
+    let endings: List[(u64, Phase, u64)] = [(1, Finished, 0), (3, Unresolved, 1)]
+    for (i, phase, left) in endings {
+        let (d, rules) = fixture(mut o, a, i)
+        let Queued = enqueue(mut o, Test, d) else {
+            fail("intake")
+        }
+        assert(load(o).running == Some(0) && load(o).waiting == 1)
+        let credit = compute.protocol.Credit(
+            host: 1u64,
+            run: 7u64,
+            serial: i,
+            owner_epoch: 1,
+            desk_session: SESSION,
+        )
+        let offer = compute.protocol.Offer(credit, class_id: 1u64, principals: [1])
+        let Assigned(_) = open(mut o, d, rules, 0, ready, offer) else {
+            fail("assignment")
+        }
+        // Reserved: no longer waiting, not yet on a worker.
+        assert(load(o).running == Some(1) && load(o).waiting == 0)
+        end(mut o, d.attempt, phase)
+        assert(load(o).running == Some(left))
+    }
+
+    // A restarted process cannot see what its predecessor left on the workers.
+    o.epoch = 2
+    assert(load(o).running == None && load(o).waiting == 0)
+
+    let (test, _) = fixture(mut o, a, 5)
+    // Denied for another reason says nothing about roles.
+    let mut empty = clone(test)
+    empty.input_bytes = 0
+    let Rejected(Denied) = enqueue(mut o, Test, empty) else {
+        fail("empty input")
+    }
+    assert(load(o).crossed_ms == (0, 0))
+    let Rejected(Denied) = enqueue(mut o, Build, test) else {
+        fail("crossed role")
+    }
+    assert(load(o).crossed_ms.0 > 0 && load(o).crossed_ms.1 == 0)
+    Ok(())
+}
+
+type Post {
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    d: Dir,
+    roots: Bytes,
+    tls: std.https.Server,
+    access: remote.wire.Access,
+    up: Sender[Cmd],
+}
+
+type Reply: key = Answers(String, bool) | Silent | Elsewhere
+
+fn write_text(d: Dir, name: String, text: String) waits {
+    result.unwrap(std.file.replace(d, name, string.as_bytes(text)))
+}
+
+fn select(d: Dir, epoch: u64) waits {
+    let rollout = result.unwrap(std.dir.create_dir_all(d, "rollout"))
+    let generation = approved_fixture().generation
+    let policy = std.sha256.hex(b"policy")
+    write_text(
+        rollout,
+        "active.json", "{\"epoch\":\"\(epoch)\",\"generation\":\"\(generation)\",\"previous\":\"\",\"policy\":\"\(policy)\",\"fenced\":false}",
+    )
+}
+
+// `since` is when the observer first saw the selection; 0 is just now.
+fn once(take w: Watch, since: u64) -> Result[remote.observation.Session, String] waits {
+    let mut held = if since == 0 {
+        None
+    } else {
+        Some((serving(w)?, since))
+    }
+    gather(w, mut held)
+}
+
+// Answers one probe per worker in order, running `change` before the last reply.
+fn observed(
+    p: Post,
+    replies: List[Reply],
+    since: u64,
+    change: scoped fn() waits,
+) -> Result[Result[remote.observation.Session, String], String] waits {
+    let (take owned, address) = host.listen(p.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    let mut workers: List[Worker] = []
+    for i in 0u64 .. list.len(replies) {
+        let token = secret.seal(b"test-bearer", "tls_send(edge.test)") ?=> |_| "cannot bind token"
+        let peer = remote.client.Endpoint(
+            source_audience: None,
+            address,
+            authority: "edge.test:\(address.port)",
+            name: "edge.test",
+            trust: Roots(clone(p.roots)),
+            token: take token,
+        )
+        list.push(
+            mut workers,
+            Worker(
+                name: "node-\(i)",
+                session: remote.client.Session(
+                    net: p.n,
+                    clock: p.clock,
+                    peer: take peer,
+                    limit: 1048576,
+                    deadline: int.U64_MAX,
+                ),
+            ),
+        )
+    }
+    let (take err, _sink) = provide.stderr(bytes 4096, None)
+    let generation = approved_fixture().generation
+    let gathering = task.spawn(
+        p.tasks,
+        bytes 33554432,
+        Watch(
+            clock: p.clock,
+            err: take err,
+            config: p.d,
+            feed: p.d,
+            role: "coordinator-dev",
+            generation: clone(generation),
+            listen: V4(192, 0, 2, 1),
+            workers: take workers,
+            up: channel.sender(p.up),
+        ),
+        since,
+        once,
+    )
+    for i in 0u64 .. list.len(replies) {
+        let until = At(p.clock, std.clock.deadline_after_ms(host.mono_ns(p.clock), 5000))
+        let (take socket, _) = host.accept(mut listener, until) ?=> |_| "no probe"
+        if i + 1 == list.len(replies) {
+            change()
+        }
+        let (run, cordoned, serves) = match view replies[i] {
+            Silent => continue,
+            Answers(run, cordoned) => (clone(run), cordoned, clone(generation)),
+            Elsewhere => ("7", false, std.sha256.hex(b"next")),
+        }
+        let _ = remote.wire.serve_one(
+            take socket,
+            p.tls,
+            p.access,
+            1048576,
+            p.clock,
+            scoped fn(_req: remote.wire.Request, _n: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(_req: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                let codec: std.codec.Codec[remote.link.Advertisement] = std.codec.of()
+                let name = "node-\(i)"
+                remote.link.framed(
+                    codec,
+                    remote.link.Advertisement(
+                        ready: remote.link.Ready(
+                            host: remote.link.host_id(name),
+                            run: 990 + i,
+                            pin: compute.session.Pin(
+                                worker: name,
+                                run: clone(run),
+                                generation: clone(serves),
+                            ),
+                        ),
+                        revision: compute.session.POLICY,
+                        sequence: 1,
+                        valid_ns: 5000000000,
+                        cordoned,
+                        pressed: false,
+                        funded: fleet_resources.vector.zero(),
+                        available: fleet_resources.vector.zero(),
+                    ),
+                )
+            },
+        )
+    }
+    Ok(task.join(take gathering) ?=> |_| "observer stopped")
+}
+
+@test
+fn a_coordinator_reports_every_worker_or_nothing(
+    n: Net,
+    clock: Clock,
+    tasks: Tasks,
+    root: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create temp"
+    write_text(d, "policy", std.sha256.hex(b"policy"))
+    select(d, 4)
+    let mut ca = result
+        .unwrap(std.https.run_ca(
+        provide.random(9049),
+        "edge law CA",
+        option.unwrap(std.time.from_unix_ms(0)),
+        option.unwrap(std.time.from_unix_ms(4102444800000)),
+    ))
+    let mut roots: Bytes = []
+    std.https.push_roots(mut roots, ca)
+    let cert = result.unwrap(std.https.issue(mut ca, r, "edge.test", [Dns("edge.test")]))
+    let (up, commands): (Sender[Cmd], Receiver[Cmd]) = channel.new(64)
+    let a = approved_fixture()
+    let no_attempts: List[Attempt] = []
+    let desk = task.spawn(
+        tasks,
+        bytes 268435456,
+        clone(a),
+        clock,
+        take commands,
+        take no_attempts,
+        1u64,
+        own,
+    )
+    let p = Post(
+        n,
+        clock,
+        tasks,
+        d,
+        roots: take roots,
+        tls: option.unwrap(std.https.server([take cert])),
+        access: remote.wire.access(result.unwrap(secret.seal(b"test-bearer", "mac")))?,
+        up: channel.sender(up),
+    )
+    let still = scoped fn() waits {}
+    let first = observed(p, [Answers("41", false), Answers("42", false)], 0, still)??
+    assert(first.transport == "simulated" && first.role == "coordinator-dev" && first.epoch == 4)
+    assert(first.running == Some(0) && first.waiting == Some(0) && first.holder == Some(""))
+    // No bearer has crossed roles yet, and the Depot is out of reach.
+    assert(option.is_none(first.crossed) && option.is_none(first.depot_sha256))
+    assert(option.is_none(first.depot_unauthorized) && option.is_none(first.depot_missing))
+    let pins = option.unwrap(clone(first.workers))
+    assert(list.len(pins) == 2 && pins[0].run == "41" && pins[1].run == "42")
+    remote.observation.publish(d, first, [])?
+
+    assert(
+        observed(p, [Answers("41", true), Answers("42", false)], 0, still)??.holder
+            == Some("cordon"),
+    )
+    let padded = observed(p, [Answers("41", false), Answers("042", false)], 0, still)??
+    assert(result.is_err(remote.observation.publish(d, padded, [])))
+    for lost in [Silent, Elsewhere] {
+        assert(result.is_err(observed(p, [Answers("41", false), clone(lost)], 0, still)?))
+    }
+    let switched = observed(
+        p,
+        [Answers("41", false), Answers("42", false)],
+        0,
+        scoped fn() waits {
+            select(d, 5)
+        },
+    )?
+    let Error("the selected generation changed during the observation") = switched else {
+        return Error("a record spans two selections")
+    }
+    let crossing: List[(compute.session.Role, u64)] = [(Build, 1u64), (Test, 2u64)]
+    for (bearer, i) in crossing {
+        let (asks, _) = declared(a, i, std.hex.encode(list.filled(16, 0u8)))
+        let answer = asked(
+            up,
+            scoped fn(take reply: Sender[compute.session.Event]) -> Cmd {
+                Enqueue(bearer, clone(asks), take reply)
+            },
+        )?
+        let Rejected(Denied) = answer else {
+            return Error("a crossed role was not refused")
+        }
+    }
+    let crossed = observed(p, [Answers("41", false)], 1, still)??
+    assert(list.len(option.unwrap(clone(crossed.crossed))) == 2)
+    assert(crossed.at_ms <= option.unwrap(clone(crossed.sampled_ms)))
+    // Under a selection first seen after them, the same refusals are not current.
+    assert(option.is_none(observed(p, [Answers("41", false)], 0, still)??.crossed))
+    let _ = std.task.cancel_join(take desk)
+    std.dir.remove_all(root, name) ?=> |_| "cannot clean up"
+    Ok(())
+}

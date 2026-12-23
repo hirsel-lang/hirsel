@@ -96,6 +96,18 @@ Use lowercase hex throughout.
   the approved files again just before declaring the attempt, and exit 75 if
   anything changed. After the declaration the attempt stays on its own generation.
   `lookup` reads only the Depot and ignores the selection.
+* `observe [DEPOT_OBJECT_SHA256]` reports what the client's own credentials see
+  under the serving selection. It runs no build. Standard input is empty, or a
+  `test` request whose placement supplies the worker's pin. Each bearer also
+  declares the other role, which must be refused, and the client asks the Depot
+  once without a token and once for an absent object. Standard output is one
+  frame: the object's length and the record's length as little-endian 64-bit
+  words, the object, then the record.
+  `remote.observation.collect` checks the frame and publishes `depot.object`,
+  then `session.json`. A fact the client did not observe is `null`. That is
+  always so for `sampled_ms`, `running`, `waiting` and `holder`, which no
+  service tells a client. `workers` holds only the worker that ran the test.
+  `transport` is `simulated` when either peer has a loopback address.
 
 Before enabling traffic, submit a fresh grant-free build, link and run its
 signed result, then repeat with the coordinator stopped to check the Depot

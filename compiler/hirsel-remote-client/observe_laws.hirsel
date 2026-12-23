@@ -1,0 +1,197 @@
+type Fault: key = NoFault | WrongObject | BadRun | Lax | Switched
+
+fn probe_object() -> Bytes {
+    b"probe object"
+}
+
+fn watch(
+    take object: String,
+    take raw: Bytes,
+    d: Dir,
+    n: Net,
+    c: Clock,
+) -> Result[Bytes, String] waits {
+    let token = scoped fn(take text: Bytes) -> Secret[Bytes] {
+        result.unwrap(secret.seal(take text, "tls_send(edge.test)"))
+    }
+    let r = provide.random(17)
+    let builder = token(b"build-bearer")
+    let tester = token(b"test-bearer")
+    let outcome = observe(object, raw, host.read_only(d), n, c, r, builder, tester, builder)
+    match outcome {
+        Ok((seen, held)) => remote.observation.frame(seen, held),
+        Error(Unavailable(why)) => Error("unavailable: \(why)"),
+        Error(Invalid(why)) => Error("invalid: \(why)"),
+        Error(ResourceExceeded(field, _, _)) => Error("exceeded: \(field)"),
+    }
+}
+
+// One listener plays both services. The coordinator's side decides every
+// declaration with the real review for the bearer that sent it.
+fn served(site: Site, object: String, raw: Bytes, fault: Fault) -> Result[Bytes, String] waits {
+    commit(site.d)
+    let (take owned, address) = host.listen(site.n, std.net.localhost(0), 4) ?=> |_| "cannot listen"
+    let mut listener = take owned
+    for name in ["compute.addr", "depot.addr"] {
+        put(site.d, name, "127.0.0.1:\(address.port)")
+    }
+    let ours = remote.client.approved(site.d)?
+    let builds = remote.wire.access(result.unwrap(secret.seal(b"build-bearer", "mac")))?
+    let access = remote.wire.with_role(builds, result.unwrap(secret.seal(b"test-bearer", "mac")))?
+    let mut client = task.spawn(
+        site.tasks,
+        bytes 134217728,
+        clone(object),
+        clone(raw),
+        site.d,
+        site.n,
+        site.c,
+        watch,
+    )
+    let mut held: Option[remote.client.Descriptor] = None
+    let mut unfit = false
+    loop {
+        client = match task.try_join(take client) {
+            Ok(outcome) => {
+                assert(!unfit)
+                return outcome ?=> |_| "client stopped"
+            },
+            Error(take live) => take live,
+        }
+        let soon = At(site.c, std.clock.deadline_after_ms(host.mono_ns(site.c), 10))
+        let Ok((take socket, _)) = host.accept(mut listener, soon) else {
+            continue
+        }
+        let _ = remote.wire.serve_one(
+            take socket,
+            site.tls,
+            access,
+            1048576,
+            site.c,
+            scoped fn(_q: remote.wire.Request, _n: u64) -> Result[(), u16] {
+                Ok(())
+            },
+            scoped fn(q: remote.wire.Request) -> Result[remote.wire.Reply, u16] waits {
+                let body = if q.method == "GET" {
+                    if fault == Switched {
+                        select(site.d, pointer(2, hash("one"), hash("policy"), false))
+                    }
+                    if q.path != "/m/p/\(std.sha256.hex(probe_object()))" {
+                        return Error(404)
+                    }
+                    if fault == WrongObject {
+                        b"other object"
+                    } else {
+                        probe_object()
+                    }
+                } else if q.path == remote.client.ISSUE_ROUTE {
+                    result.unwrap(std.hex.decode_string(ATTEMPT))
+                } else if q.path == remote.client.SESSION_ROUTE {
+                    let requests: std.codec.Codec[compute.session.Request] = std.codec.of()
+                    let Ok(Some((Declare(d), _))) = compute.session.read(requests, q.body) else {
+                        return Error(409)
+                    }
+                    let who: compute.session.Role = if map.get(q.fields, "hirsel-principal")
+                        == Some(view remote.wire.principal(builds)) {
+                        Build
+                    } else {
+                        Test
+                    }
+                    // Only the bearer's role may be wrong with a declaration.
+                    unfit = unfit || result.is_err(remote.client.review(ours, d.role, d))
+                    let judged = if fault == Lax {
+                        d.role
+                    } else {
+                        who
+                    }
+                    events(
+                        match remote.client.review(ours, judged, d) {
+                            Error(why) => Rejected(why),
+                            Ok(_) => if d.attempt == ATTEMPT {
+                                held = Some(clone(d))
+                                Placed(compute.session.Pin(
+                                    worker: "w-1",
+                                    run: if fault == BadRun {
+                                        "r-7"
+                                    } else {
+                                        "7"
+                                    },
+                                    generation: hash("one"),
+                                ))
+                            } else {
+                                Rejected(LateUnknownId)
+                            },
+                        },
+                    )
+                } else if q.path == remote.client.RUN_ROUTE {
+                    let Some(d) = view held else {
+                        return Error(409)
+                    }
+                    events(Terminal(result.unwrap(remote.client.receipt(d, b"passed"))))
+                } else {
+                    b""
+                }
+                Ok(remote.wire.Reply(status: 200, headers: [], body: take body))
+            },
+        )
+    }
+}
+
+@test
+fn an_observation_holds_only_what_the_services_answered(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    root: Dir,
+    r: Random,
+) -> Result[(), String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = std.dir.create_temp(root, mut name) ?=> |_| "cannot create temp"
+    let feed = std.dir.create_dir_all(d, "feed") ?=> |_| "cannot create feed"
+    let site = site(n, c, tasks, d, r)?
+    let digest = std.sha256.hex(probe_object())
+    let request = payload("test")
+    let outcomes = scoped fn(s: remote.observation.Session) -> List[(String, String, String)] {
+        let mut out: List[(String, String, String)] = []
+        for row in option.unwrap(clone(s.crossed)) {
+            list.push(mut out, (clone(row.bearer), clone(row.asked), clone(row.outcome)))
+        }
+        take out
+    }
+
+    let framed = served(site, digest, request, NoFault)?
+    let whole = remote.observation.collect(feed, framed)?
+    assert(whole.role == "client" && whole.transport == "simulated" && whole.epoch == 1)
+    assert(whole.candidate == hash("one") && whole.policy == hash("policy"))
+    assert(
+        outcomes(whole)
+            == [("build", "test", "Rejected(Denied)"), ("test", "build", "Rejected(Denied)")],
+    )
+    assert(whole.depot_unauthorized == Some(401) && whole.depot_missing == Some(404))
+    assert(whole.depot_sha256 == Some(clone(digest)))
+    let pins = option.unwrap(clone(whole.workers))
+    assert(list.len(pins) == 1 && pins[0].worker == "w-1" && pins[0].run == "7")
+    // No service tells a client its load or shield.
+    assert(option.is_none(whole.running) && option.is_none(whole.waiting))
+    assert(option.is_none(whole.sampled_ms) && option.is_none(whole.holder))
+
+    // Nothing asked for is nothing reported.
+    let bare = remote.observation.collect(feed, served(site, "", [], NoFault)?)?
+    assert(option.is_none(bare.workers) && option.is_none(bare.depot_sha256))
+    assert(bare.depot_unauthorized == Some(401) && bare.depot_missing == Some(404))
+
+    let lax = remote.observation.collect(feed, served(site, "", [], Lax)?)?
+    assert(outcomes(lax) == [("build", "test", "Rejected"), ("test", "build", "Rejected")])
+
+    assert(
+        served(site, digest, [], WrongObject)
+            == Error("unavailable: the Depot did not return the requested object"),
+    )
+    assert(served(site, "", request, BadRun) == Error("worker w-1 has no canonical run"))
+    assert(
+        served(site, digest, [], Switched)
+            == Error("unavailable: the selected generation changed during the observation"),
+    )
+    std.dir.remove_all(root, name) ?=> |_| "cannot clean up"
+    Ok(())
+}

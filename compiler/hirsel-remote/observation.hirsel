@@ -1,0 +1,296 @@
+// What a Compute client or coordinator reports about the selection it serves.
+// Every fact is one the reporting service saw itself. A fact it cannot see is
+// null, so a reader that needs it refuses the record.
+
+/// The rollout's own record. It is read from the mounted rollout directory and
+/// never copied.
+pub type Selection: codec + key + send {
+    epoch: u64,
+    generation: String,
+    previous: String,
+    policy: String,
+    fenced: bool,
+}
+
+pub type Crossed: codec + send {
+    bearer: String,
+    asked: String,
+    outcome: String,
+}
+
+/// `run` is the worker's published incarnation, as its pin names it. It is not
+/// the run of the worker's process.
+pub type Pin: codec + send {
+    worker: String,
+    run: String,
+    generation: String,
+}
+
+/// `at_ms` dates the oldest fact and `sampled_ms` the load sample.
+pub type Session: codec + send {
+    transport: String,
+    role: String,
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    at_ms: u64,
+    sampled_ms: Option[u64],
+    crossed: Option[List[Crossed]],
+    depot_unauthorized: Option[u64],
+    depot_missing: Option[u64],
+    depot_sha256: Option[String],
+    workers: Option[List[Pin]],
+    running: Option[u64],
+    waiting: Option[u64],
+    holder: Option[String],
+}
+
+pub const OBJECT_LIMIT: u64 = 1048576
+
+const SESSION_LIMIT: u64 = 65536
+
+pub fn selected(d: Dir) -> Result[Selection, client.Refusal] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(d, mut raw, "rollout/active.json", 65536)
+        ?=> |_| Invalid("cannot read rollout/active.json")
+    let format: std.json.Format[
+        Selection,
+    ] = std.json.typed() ?=> |_| Invalid("invalid rollout schema")
+    let now = std.json.from_string_in_scope(format, raw)
+        ?=> |_| Invalid("invalid rollout/active.json")
+    if now.epoch == 0
+        || !wire.hex(now.generation, 64)
+        || !string.is_empty(now.previous) && !wire.hex(now.previous, 64)
+        || !wire.hex(now.policy, 64) {
+        return Error(Invalid("invalid rollout/active.json"))
+    }
+    Ok(take now)
+}
+
+/// Refuses a selection that is fenced, under another policy or of another generation.
+pub fn serves(s: Selection, policy: String, generation: String) -> Result[(), client.Refusal] {
+    if s.fenced {
+        return Error(Unavailable("the selected generation is fenced"))
+    }
+    if s.policy != policy {
+        return Error(Invalid("the selected generation has another policy"))
+    }
+    if s.generation != generation {
+        return Error(Unavailable("the approved generation is not the selected one"))
+    }
+    Ok(())
+}
+
+// An unspecified address also accepts loopback peers.
+fn authenticated(peer: Ip) -> bool {
+    match std.net.unmap_v4(peer) {
+        V4(first, _, _, _) => first != 127 && first != 0,
+        ip => ip != std.net.LOCALHOST_V6 && ip != std.net.UNSPECIFIED_V6,
+    }
+}
+
+/// A record of `s` with no fact in it yet. Contact with any loopback peer makes
+/// it a simulation.
+pub fn begin(role: String, s: Selection, peers: List[Ip], at_ms: u64) -> Session {
+    let mut live = !list.is_empty(peers)
+    for peer in peers {
+        live = live && authenticated(peer)
+    }
+    Session(
+        transport: if live {
+            "tls"
+        } else {
+            "simulated"
+        },
+        role: clone(role),
+        candidate: clone(s.generation),
+        policy: clone(s.policy),
+        epoch: s.epoch,
+        previous: clone(s.previous),
+        at_ms,
+        sampled_ms: None,
+        crossed: None,
+        depot_unauthorized: None,
+        depot_missing: None,
+        depot_sha256: None,
+        workers: None,
+        running: None,
+        waiting: None,
+        holder: None,
+    )
+}
+
+pub fn valid_role(role: String) -> bool {
+    if role == "client" {
+        return true
+    }
+    let Some(name) = string.strip_prefix(role, "coordinator-") else {
+        return false
+    }
+    if string.is_empty(name) || string.byte_len(name) > 48 || string.starts_with(name, "-") {
+        return false
+    }
+    for ch in string.as_bytes(name) {
+        if !(ch >= b'a' && ch <= b'z' || ch >= b'0' && ch <= b'9' || ch == b'-') {
+            return false
+        }
+    }
+    true
+}
+
+fn canonical_run(run: String) -> bool {
+    match int.parse::[u64](run) {
+        Ok(n) => n > 0 && run == "\(n)",
+        Error(_) => false,
+    }
+}
+
+fn check(s: Session, object: Bytes) -> Result[(), String] {
+    if !valid_role(s.role)
+        || s.transport != "tls" && s.transport != "simulated"
+        || s.epoch == 0
+        || s.at_ms == 0
+        || !wire.hex(s.candidate, 64)
+        || !wire.hex(s.policy, 64)
+        || !string.is_empty(s.previous) && !wire.hex(s.previous, 64) {
+        return Error("invalid observation")
+    }
+    if let Some(at) = s.sampled_ms && at < s.at_ms {
+        return Error("load sampled before the observation")
+    }
+    if option.is_none(s.sampled_ms) && (option.is_some(s.running) || option.is_some(s.waiting)) {
+        return Error("undated load")
+    }
+    if let Some(rows) = view s.crossed {
+        if list.len(rows) != 2
+            || rows[0].bearer == rows[1].bearer
+            || rows[0].asked != rows[1].bearer
+            || rows[1].asked != rows[0].bearer {
+            return Error("incomplete crossed roles")
+        }
+        for row in rows {
+            if string.is_empty(row.outcome) {
+                return Error("incomplete crossed roles")
+            }
+        }
+    }
+    if let Some(pins) = view s.workers {
+        if list.is_empty(pins) {
+            return Error("no worker observed")
+        }
+        let mut seen: Map[String, ()] = map.new()
+        for pin in pins {
+            if string.is_empty(pin.worker) || map.contains(seen, pin.worker) {
+                return Error("invalid worker name")
+            }
+            if !canonical_run(pin.run) {
+                return Error("worker \(pin.worker) has no canonical run")
+            }
+            if pin.generation != s.candidate {
+                return Error("worker \(pin.worker) serves another generation")
+            }
+            map.insert(mut seen, clone(pin.worker), ())
+        }
+    }
+    match view s.depot_sha256 {
+        None => if !list.is_empty(object) {
+            return Error("Depot object without a digest")
+        },
+        Some(digest) => {
+            if list.is_empty(object) || list.len(object) > OBJECT_LIMIT {
+                return Error("invalid Depot object size")
+            }
+            if std.sha256.hex(object) != digest {
+                return Error("Depot object is not the observed one")
+            }
+        },
+    }
+    Ok(())
+}
+
+/// Commits one observation. The object lands before the record that names its
+/// digest, so an interruption leaves the earlier pair or a digest that differs.
+/// `object` is empty when the record has no `depot_sha256`.
+pub fn publish(feed: Dir, s: Session, object: Bytes) -> Result[(), String] waits {
+    check(s, object)?
+    let text = std.json.text(s) ?=> |_| "cannot encode the observation"
+    if !list.is_empty(object) {
+        std.file.replace(feed, "depot.object", object) ?=> |_| "cannot write depot.object"
+    }
+    std.file.replace(feed, "session.json", string.as_bytes(text))
+        ?=> |_| "cannot write session.json"
+    Ok(())
+}
+
+/// One observation as a single output, for a service with no directory to write:
+/// both lengths, the object, then the record.
+pub fn frame(s: Session, object: Bytes) -> Result[Bytes, String] {
+    check(s, object)?
+    let text = std.json.text(s) ?=> |_| "cannot encode the observation"
+    let mut out: Bytes = []
+    list.put_word_le(mut out, list.len(object))
+    list.put_word_le(mut out, string.byte_len(text))
+    list.append(mut out, object)
+    list.append(mut out, string.as_bytes(text))
+    Ok(take out)
+}
+
+/// Publishes a framed observation to `feed`. A frame that is cut short, altered
+/// or not bound to its object changes nothing there.
+pub fn collect(feed: Dir, framed: Bytes) -> Result[Session, String] waits {
+    if list.len(framed) > OBJECT_LIMIT + SESSION_LIMIT {
+        return Error("observation is too large")
+    }
+    let split = fleet.split_publication(framed)?
+    let Some(text) = string.view_utf8(list.slice(framed, split, list.len(framed))) else {
+        return Error("invalid observation")
+    }
+    let format: std.json.Format[Session] = std.json.typed() ?=> |_| "invalid schema"
+    let s = std.json.from_string_in_scope(format, text) ?=> |_| "invalid observation"
+    publish(feed, s, list.slice(framed, 16, split))?
+    Ok(take s)
+}
+
+/// The statuses of a read without a bearer and of an absent object, then the
+/// object `digest` names. An empty `digest` skips the object.
+pub fn depot(
+    s: client.Session,
+    r: Random,
+    digest: String,
+) -> Result[(u64, u64, Bytes), String] waits {
+    let mut nonce: Bytes = list.with_capacity(32)
+    host.random(r, mut nonce)
+    let absent = "/m/p/\(std.hex.encode(nonce))"
+    let bare = std.http_client.Request(
+        method: "GET",
+        target: clone(absent),
+        headers: [],
+        body: Fixed(0),
+    )
+    let refused = client.send_https(
+        s.net,
+        s.clock,
+        s.peer.address,
+        s.peer.authority,
+        s.peer.name,
+        s.peer.trust,
+        bare,
+        [],
+        OBJECT_LIMIT,
+        s.deadline,
+    )?
+    let gone = read(s, absent)?
+    if string.is_empty(digest) {
+        return Ok((int.widen(refused.status), int.widen(gone.status), []))
+    }
+    let held = read(s, "/m/p/\(digest)")?
+    if held.status != 200 || std.sha256.hex(held.body) != digest {
+        return Error("the Depot did not return the requested object")
+    }
+    Ok((int.widen(refused.status), int.widen(gone.status), clone(held.body)))
+}
+
+fn read(s: client.Session, path: String) -> Result[client.Response, String] waits {
+    client.exchange(s.net, s.clock, s.peer, "GET", path, [], [], OBJECT_LIMIT, s.deadline)
+}
