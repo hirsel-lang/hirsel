@@ -1,0 +1,317 @@
+// The rules a module's rows and pointees keep on their own, before any body
+// is read. The compiler calls a row's finalizer, clone body and codec makers
+// with the types fixed here, never through a call a body states.
+
+fn token_pointee(raw: Bytes, m: Module, b: LocalBody, v: u32, token: u8) -> bool {
+    let Pointer(p) = value_type(b, v) else {
+        return false
+    }
+    let at = m.tables.pointees[int.widen(p)].start
+    raw[at] == 10 && raw[at + 1] == token
+}
+
+fn hook_signature(m: Module, hook: u32) -> View[TableRow] in m {
+    m.tables.signatures[int.widen(m.functions[int.widen(hook)].signature)]
+}
+
+fn unit_hook(sig: TableRow, params: u64) -> bool {
+    list.len(sig.params) == params
+        && list.is_empty(sig.returns)
+        && list.is_empty(sig.anchors)
+        && option.is_none(sig.dest)
+        && !sig.never
+}
+
+fn row_param(raw: Bytes, p: Formal, loan: u8, row: u64) -> Result[bool, AdmissionError] {
+    Ok(p.mode == 1 && p.loan == loan && storage_type(raw, p.at)? == Declared(int.truncate(row)))
+}
+
+fn node_param(raw: Bytes, m: Module, p: Formal, row: u64) -> Result[bool, AdmissionError] {
+    if p.mode != 3 || p.loan != 0 {
+        return Ok(false)
+    }
+    let Pointer(id) = formal_word(raw, p)? else {
+        return Ok(false)
+    }
+    let pt = view m.tables.pointees[int.widen(id)]
+    Ok(raw[pt.start] == 1 && raw[pt.start + 1] == 1 && int.widen(pt.refs[0].id) == row)
+}
+
+// Whether a failure can leave the body, directly or through a function it calls.
+fn body_may_fail(raw: Bytes, m: Module, root: u32, mut d: Debit) -> Result[bool, AdmissionError] {
+    if option.is_none(m.functions[int.widen(root)].body) {
+        return Ok(false)
+    }
+    let n = list.len(m.functions)
+    charge(mut d, n * 5)?
+    let mut seen = filled(n, 0)
+    let mut pending: List[u32] = [root]
+    let mut drops: Map[u32, bool] = map.new()
+    seen[int.widen(root)] = 1
+    while let Some(id) = list.pop(mut pending) {
+        let Some(b) = view m.functions[int.widen(id)].body else {
+            return Ok(true)
+        }
+        for block in b.blocks {
+            if block.term.opcode == 5 || block.term.opcode == 6 {
+                return Ok(true)
+            }
+        }
+        for inst in b.instructions {
+            if inst.opcode == 17 {
+                let c = view b.calls[int.widen(inst.operands.refs[0].id)]
+                let callee = raw[c.row.start]
+                if callee == 0 {
+                    let next = c.row.refs[0].id
+                    if seen[int.widen(next)] == 0 {
+                        seen[int.widen(next)] = 1
+                        list.push(mut pending, next)
+                    }
+                    continue
+                }
+                if callee != 2 {
+                    return Ok(true)
+                }
+            }
+            if can_fail(raw, m, b, inst, mut drops, mut d)? {
+                return Ok(true)
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn row_hooks(raw: Bytes, m: Module, i: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let row = view m.tables.shapes[i]
+    let repr = row_repr(raw, row)?
+    if let Some(h) = view row.hooks[0] {
+        let sig = hook_signature(m, h)
+        if repr == 1 {
+            if !unit_hook(sig, 1) || !node_param(raw, m, sig.params[0], i)? {
+                return Error(InvalidCoreIr(
+                    "t\(i): finalizer signature does not match (borrow mut(node t\(i))) -> ()",
+                ))
+            }
+        } else {
+            if !unit_hook(sig, 1) || !row_param(raw, sig.params[0], 0, i)? {
+                return Error(InvalidCoreIr(
+                    "t\(i): finalizer signature does not match (&mut t\(i)) -> ()",
+                ))
+            }
+            let held = d.decoded
+            let fails = body_may_fail(raw, m, h, mut d)?
+            d.decoded = held
+            if fails {
+                return Error(InvalidCoreIr(
+                    "t\(i): an own row's finalizer may fail; it must only move slots",
+                ))
+            }
+        }
+    }
+    if let Some(h) = view row.hooks[1] {
+        let sig = hook_signature(m, h)
+        if !unit_hook(sig, 2)
+            || !row_param(raw, sig.params[0], 1, i)?
+            || !row_param(raw, sig.params[1], 0, i)? {
+            return Error(InvalidCoreIr(
+                "t\(i): clone body signature does not match (&view t\(i), &mut t\(i)) -> ()",
+            ))
+        }
+        if repr != 0 {
+            return Error(InvalidCoreIr("t\(i): a clone body sits on an own row"))
+        }
+    }
+    for j in 2u64 .. 4 {
+        if let Some(h) = view row.hooks[j] {
+            let sig = hook_signature(m, h)
+            if !list.is_empty(sig.params)
+                || !list.is_empty(sig.returns)
+                || option.is_none(sig.dest) {
+                return Error(InvalidCoreIr(
+                    "t\(i): codec maker must return its codec and take no arguments",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+// A node is a counted or boxed row, or an inline resource or region.
+fn pointee_form(raw: Bytes, m: Module, i: u64) -> Result[(), AdmissionError] {
+    let pt = view m.tables.pointees[i]
+    let edge = raw[pt.start + 1]
+    if raw[pt.start] == 1 {
+        let ok = if edge == 1 {
+            let repr = row_repr(raw, m.tables.shapes[int.widen(pt.refs[0].id)])?
+            repr == 1 || repr == 2
+        } else {
+            edge == 2 || edge == 4 || edge == 5 || edge == 21
+        }
+        if !ok {
+            return Error(InvalidCoreIr("p\(i): invalid node pointee edge"))
+        }
+    } else if raw[pt.start] == 3 && edge != 3 && edge != 13 && edge != 22 {
+        return Error(InvalidCoreIr("p\(i): invalid storage pointee form"))
+    }
+    Ok(())
+}
+
+// Where the element of each columnar list in a field starts. The decoder
+// bounds how deep a field nests.
+fn column_elements(raw: Bytes, mut at: u64, mut out: List[u64]) -> Result[(), AdmissionError] {
+    let kind = raw[at]
+    at += 1
+    match kind {
+        14 | 20 | 24 | 25 => (),
+        0 | 12 | 23 => {
+            at += 1
+        },
+        13 => {
+            column_elements(raw, mut at, mut out)?
+            column_elements(raw, mut at, mut out)?
+        },
+        3 | 7 | 11 | 15 | 16 | 17 | 19 | 22 | 30 | 32 => {
+            if kind == 22 {
+                list.push(mut out, at)
+            }
+            column_elements(raw, mut at, mut out)?
+            if kind == 7 {
+                at += 8
+            }
+        },
+        _ => {
+            let _ = index(raw, mut at)?
+        },
+    }
+    Ok(())
+}
+
+// The first row a column owns that has a finalizer. Columns store their
+// fields apart, so no whole row exists for a finalizer to take.
+fn finalized_column(
+    raw: Bytes,
+    m: Module,
+    at: u64,
+    mut d: Debit,
+) -> Result[Option[u32], AdmissionError] {
+    let n = list.len(m.tables.shapes)
+    charge(mut d, n * 5)?
+    let mut seen = filled(n, 0)
+    let mut deps: List[u32] = list.new()
+    let _ = drop_dependencies(raw, Span(start: at, end: at), mut deps, mut d)?
+    while let Some(id) = list.pop(mut deps) {
+        if seen[int.widen(id)] != 0 {
+            continue
+        }
+        seen[int.widen(id)] = 1
+        let row = view m.tables.shapes[int.widen(id)]
+        if option.is_some(row.hooks[0]) {
+            return Ok(Some(id))
+        }
+        for field in row.field_ranges {
+            let _ = drop_dependencies(raw, field, mut deps, mut d)?
+        }
+    }
+    Ok(None)
+}
+
+fn plain_columns(raw: Bytes, m: Module, start: u64, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut at = start
+    let mut found: List[u64] = list.new()
+    column_elements(raw, mut at, mut found)?
+    for elem in found {
+        let held = d.decoded
+        let hit = finalized_column(raw, m, elem, mut d)?
+        d.decoded = held
+        if let Some(t) = hit {
+            return Error(InvalidCoreIr(
+                "columnar row or field `\(m.tables.shapes[int.widen(t)].name)` has a finalizer",
+            ))
+        }
+    }
+    Ok(())
+}
+
+fn row_rules(raw: Bytes, m: Module, mut d: Debit) -> Result[(), AdmissionError] {
+    let mut finalized = false
+    for i in 0u64 .. list.len(m.tables.shapes) {
+        row_hooks(raw, m, i, mut d)?
+        if option.is_some(m.tables.shapes[i].hooks[0]) {
+            finalized = true
+        }
+    }
+    for i in 0u64 .. list.len(m.tables.pointees) {
+        pointee_form(raw, m, i)?
+    }
+    if !finalized {
+        return Ok(())
+    }
+    for row in m.tables.shapes {
+        for field in row.field_ranges {
+            plain_columns(raw, m, field.start, mut d)?
+        }
+        if raw[row.held_at] != 0 {
+            plain_columns(raw, m, row.held_at + 1, mut d)?
+        }
+    }
+    for pt in m.tables.pointees {
+        if raw[pt.start] == 3 || raw[pt.start] == 11 {
+            plain_columns(raw, m, pt.start + 1, mut d)?
+        }
+    }
+    Ok(())
+}
+
+// Free, region and frame-limit operations name their blocks and tokens by pointer.
+fn block_operands(
+    raw: Bytes,
+    m: Module,
+    b: LocalBody,
+    inst: Instruction,
+    f: u64,
+    bi: u64,
+) -> Result[(), AdmissionError] {
+    let r = view inst.operands.refs
+    let v = r[0].id
+    match inst.opcode {
+        20 | 28 => {
+            let mut kind = 0u8
+            if let Pointer(p) = value_type(b, v) {
+                kind = raw[m.tables.pointees[int.widen(p)].start]
+            }
+            let whole = kind == 1 || kind == 3
+            if inst.opcode == 20 {
+                if !whole && kind != 2 && !token_pointee(raw, m, b, v, 6) {
+                    return Error(invalid_block(f, bi, "v\(v): free requires a block pointer"))
+                }
+                return word_operand(b, r[1].id, 9, f, bi)
+            }
+            if !whole {
+                return Error(invalid_block(f, bi, "v\(v): trim requires a storage or node pointer"))
+            }
+            if !token_pointee(raw, m, b, r[1].id, 0) {
+                return Error(invalid_block(f, bi, "v\(r[1].id): trim requires a region token"))
+            }
+            for j in 2u64 .. 5 {
+                word_operand(b, r[j].id, 9, f, bi)?
+            }
+            Ok(())
+        },
+        26 | 27 => {
+            if token_pointee(raw, m, b, v, 0) {
+                return Ok(())
+            }
+            let name = if inst.opcode == 26 {
+                "region_open must produce a region token"
+            } else {
+                "region_close requires a region token"
+            }
+            Error(invalid_block(f, bi, "v\(v): \(name)"))
+        },
+        _ => {
+            word_operand(b, v, 0, f, bi)?
+            word_operand(b, r[1].id, 9, f, bi)?
+            word_operand(b, r[2].id, 9, f, bi)
+        },
+    }
+}
