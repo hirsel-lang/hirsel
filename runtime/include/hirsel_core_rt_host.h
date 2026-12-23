@@ -70,7 +70,8 @@ void hirsel_core_ready(uint64_t token);
    Call hirsel_core_host_stat for Stat and StatFile. */
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 /* Live only. 81 OpenRegular, 82 ClassifyExecutable, 83 ReadLink,
-   84 CreateExecutable, 85 CreateLink. Name is one component, NULL for 82.
+   84 CreateExecutable, 85 CreateLink. Name is one component, NULL for 82. For 81 it is a
+   path of one or more components, none of which may be a symlink.
    Data is an append destination for 83, a borrowed target for 85, NULL otherwise.
    83 returns NoSpace (tag 6) without appending a prefix. A mode failure after
    exclusive creation sets written to 1. Restrict creates a local designation. */

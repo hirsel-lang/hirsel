@@ -688,7 +688,8 @@ static void views(Word ctx) {
     assert(view != temp && links != view);
     denied(hirsel_core_host_dir_restrict(ctx, links, 2, 0));
     denied(hirsel_core_host_dir_restrict(ctx, temp, 16, 0));
-    denied(hirsel_core_host_dir_entry(ctx, 81, view, &bad, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 81, view, &nul, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, temp, &bad, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, view, &app, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 85, view, &app, &target, 0));
     Word regular = ok(hirsel_core_host_dir_entry(ctx, 81, view, &app, NULL, 0));
@@ -1156,7 +1157,27 @@ static void nested_names(Word ctx, Word dir, Word ro) {
             denied(hirsel_core_host_stat(ctx, 46, views[v], &refused[i], 0, 0).outcome);
             denied(hirsel_core_host_op(ctx, 0, views[v], &refused[i], 0, 0));
             denied(hirsel_core_host_op(ctx, 0, views[v], &refused[i], 2, 0));
+            denied(hirsel_core_host_dir_entry(ctx, 81, views[v], &refused[i], NULL, 0));
         }
+        // A regular open follows no link, even one that stays inside.
+        denied(hirsel_core_host_dir_entry(ctx, 81, views[v], &inside, NULL, 0));
+        denied(hirsel_core_host_dir_entry(ctx, 81, views[v], &link, NULL, 0));
+        for (unsigned i = 0; i < 2; ++i)
+            assert(hirsel_core_host_dir_entry(ctx, 81, views[v], &missing[i], NULL, 0).error == 1);
+        char deep[4096];
+        for (unsigned i = 0; i < sizeof deep; ++i) deep[i] = i % 2 && i + 1 < sizeof deep ? '/' : 'n';
+        Buffer longest = {deep, 4095, 0}, over = {deep, 4096, 0};
+        Word absent = hirsel_core_host_dir_entry(ctx, 81, views[v], &longest, NULL, 0).error;
+#ifdef __APPLE__
+        assert(absent == ((Word)ENAMETOOLONG << 32 | 5));
+#else
+        assert(absent == 1);
+#endif
+        assert(hirsel_core_host_dir_entry(ctx, 81, views[v], &over, NULL, 0).error == ((Word)36 << 32 | 5));
+        file = ok(hirsel_core_host_dir_entry(ctx, 81, views[v], &nested, NULL, 0));
+        denied(hirsel_core_host_op(ctx, 2, file, &text, 0, 0));
+        assert(ok(hirsel_core_host_dir_entry(ctx, 82, file, NULL, NULL, 0)) == 0);
+        ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
     }
     assert(!chmod("full/leaf", 0700));
     search_only(ctx, dir, ro);
@@ -1166,8 +1187,7 @@ static void nested_names(Word ctx, Word dir, Word ro) {
     }
     assert(!entry_mode("full/leaf/new") && entry_mode("../outside/safe") == (S_IFREG | 0600));
 
-    // Only open and stat take nested names here.
-    denied(hirsel_core_host_dir_entry(ctx, 81, dir, &nested, NULL, 0));
+    // Only open, stat and a regular open take nested names here.
     denied(hirsel_core_host_dir_entry(ctx, 83, dir, &link, &buf, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &text, 0));

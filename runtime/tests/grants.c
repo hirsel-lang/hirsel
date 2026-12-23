@@ -210,6 +210,8 @@ static byte root(void *ctx, word *cfg, byte *out) {
     hirsel_outcome opened = hirsel_core_host_op(ctx,0,g[2],&path,1,0);
     if (no_beneath) {
         assert(!opened.value && opened.error == ((38UL << 32) | 5));
+        opened = hirsel_core_host_dir_entry(ctx,81,g[2],&path,NULL,0);
+        assert(!opened.value && opened.error == ((38UL << 32) | 5));
     } else {
     assert(opened.value && !opened.error);
     word file = opened.value;
@@ -283,6 +285,28 @@ static byte root(void *ctx, word *cfg, byte *out) {
     hirsel_buffer nested=BUFFER("renamed/inner"), escaped=BUFFER("alias/inner");
     assert(hirsel_core_host_op(ctx,6,g[2],&escaped,0,0).error);
     assert(!hirsel_core_host_op(ctx,6,g[2],&nested,0,0).error);
+    // A regular open follows no link in its path, even one that stays inside.
+    assert(!symlink("renamed/inner","scope/through") && !linkat(AT_FDCWD,"scope/tool",AT_FDCWD,"scope/renamed/inner/tool",0));
+    hirsel_buffer plain=BUFFER("renamed/inner/tool"), linked=BUFFER("through/tool"), above=BUFFER("renamed/../tool");
+    hirsel_buffer lost=BUFFER("renamed/none/tool"), folder=BUFFER("renamed/inner"), outside=BUFFER("alias/data");
+    byte deep[4096];
+    for (size_t i=0;i<sizeof deep;i++) deep[i] = i % 2 && i + 1 < sizeof deep ? '/' : 'n';
+    hirsel_buffer longest={deep,4095,0}, over={deep,4096,0};
+    int lowest = lowest_fd();
+    for (int i=0;i<2;i++) {
+        word from = g[i ? 8 : 2];
+        file = hirsel_core_host_dir_entry(ctx,81,from,&plain,NULL,0).value;
+        assert(file && !hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+        file = hirsel_core_host_op(ctx,0,from,&linked,0,0).value;
+        assert(file && !hirsel_core_host_op(ctx,3,file,NULL,0,0).error);
+        hirsel_buffer *refused[] = {&linked,&outside,&above,&folder,&link};
+        for (size_t j=0;j<sizeof refused/sizeof *refused;j++)
+            assert((hirsel_core_host_dir_entry(ctx,81,from,refused[j],NULL,0).error & 255) == 2);
+        assert((hirsel_core_host_dir_entry(ctx,81,from,&lost,NULL,0).error & 255) == 1);
+        assert((hirsel_core_host_dir_entry(ctx,81,from,&longest,NULL,0).error & 255) == 1);
+        assert(hirsel_core_host_dir_entry(ctx,81,from,&over,NULL,0).error == ((36UL << 32) | 5));
+    }
+    assert(lowest_fd() == lowest && !unlink("scope/through") && !unlink("scope/renamed/inner/tool"));
     hirsel_buffer nested_link=BUFFER("renamed/inner/link");
     assert(!hirsel_core_host_rename(ctx,g[2],&link,&nested_link,0).error);
     assert(hirsel_core_host_op(ctx,9,g[8],&renamed,0,0).error);

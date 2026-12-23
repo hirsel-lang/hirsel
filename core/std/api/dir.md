@@ -44,13 +44,22 @@ one directory keep separate rights, even across a rename.
 | Operation | Required extra right | Result |
 |---|---|---|
 | `dir.open_regular(d, name)` | None | A read-only file pinned without following a link or opening a special file for data. |
-| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. Only a file from `open_regular` qualifies. |
+| `dir.open_regular_at(d, path)` | None | The same file as `open_regular`, at a `Bytes` path below `d`. |
+| `dir.classify_executable(mut f)` | `host.ClassifyExecutable` on the opening view | Whether any execute bit is set on that same file. Only a file from `open_regular` or `open_regular_at` qualifies. |
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 
-Each name is one `Component`. Both creates are exclusive and give `Exists` for
+Each name is one `Component`. The path of `dir.open_regular_at` is one or more components
+joined by `/`, as raw bytes, so a name need not be UTF-8. No component may be a symbolic link,
+even one that stays below `d`, and only the returned file stays open. A scanner can therefore
+open any number of nested files from one `Dir`, where narrowing to each folder would keep
+every child `Dir` open until the run ends. An invalid path, a link, a folder or a special file
+gives `Denied`, and a missing component gives `NotFound`. A path of 4096 bytes or more gives
+`Other(36)`.
+
+Both creates are exclusive and give `Exists` for
 any occupied name. For `create_executable`, a `WriteError` with `written == 1`
 means the check failed after creation, for example because the umask clears the
 owner execute bit. An empty file may remain. Other errors have `written == 0`.

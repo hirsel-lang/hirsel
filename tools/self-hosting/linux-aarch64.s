@@ -1485,6 +1485,9 @@
     sub sp, sp, #32
     stp x11, x12, [sp]
     mov x3, #10  // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov x6, #12  // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
+    cmp x9, #9
+    csel x3, x6, x3, eq
     str x3, [sp, #16]
     mov x2, sp
     sub sp, sp, #4096

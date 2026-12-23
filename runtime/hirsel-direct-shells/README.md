@@ -57,6 +57,7 @@ reasons are `permission denied`, `not a directory` and `cannot be opened`.
 
 | `host_dir_entry` op | Required bit | Handle | Name and data | Success value |
 | --- | --- | --- | --- | --- |
+| 81 | none | Dir | Relative path of one or more components and null data | HostFile open for reading on a regular file, reached without following a symlink in any component. A path of 4096 bytes or more gives Other(36) |
 | 82 | 2 | HostFile | Both null | 1 if the open file has owner execute permission (0100), otherwise 0 |
 | 83 | 1 | Dir | Single component and mutable output buffer | Byte count appended from the link itself |
 | 84 | 4 | Dir | Single component and null data | HostFile open for writing on a new file with mode 0777 less the umask. If that leaves no owner execute bit (0100), the error has `written` 1 |

@@ -844,6 +844,13 @@ Outcome: success.
   bytes under the supplied live `Dir`, with the text operations' confinement, read-only
   rights and link rules. They use the same host operations and tape arguments as a text
   path of identical bytes. Descend one directory by narrowing, not by joining byte paths.
+  `host.open_regular_at(d, path: Bytes)` (`std.dir.open_regular_at`) opens the regular file at
+  a valid path of raw bytes below `d` as `host.open_regular` opens a `Component`: read-only,
+  with no right beyond `d`, and never opening a special file for data. It follows no symbolic
+  link in any component, even one that stays below `d`, and holds no other handle afterwards.
+  It gives `Denied` when a component is a link, when one before the last is not a directory,
+  or when the last is not a regular file, and `NotFound` when one is absent. A path of 4,096
+  bytes or more gives `Other(36)`, whatever it holds.
   `host.entries(d, at: Option[String])` opens a `HostEntries` listing of `d`'s root for `None`, or
   of the directory at `p` for `Some(p)`, with `host.open_dir`'s confinement and refusals.
   The listing is a mechanical resource whose finalizer closes its descriptor. `host.next_entries(mut h, mut buf)` appends whole records

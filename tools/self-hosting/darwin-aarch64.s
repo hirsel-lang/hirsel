@@ -1362,7 +1362,8 @@
     movk w22, #0x4110, lsl #16      // O_SEARCH | O_CLOEXEC | O_DIRECTORY
     b .Ldo_path
 .Ldo_regular:
-    add w22, w22, #4                // O_NONBLOCK
+    movz w22, #0x1004               // O_RESOLVE_BENEATH | O_NONBLOCK
+    movk w22, #0x2100, lsl #16      // O_NOFOLLOW_ANY | O_CLOEXEC, which excludes O_NOFOLLOW
 .Ldo_path:
     ldp x4, x5, [x1]
     cmp x5, #4096

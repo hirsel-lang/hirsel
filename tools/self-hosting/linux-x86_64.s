@@ -95,11 +95,12 @@
 .endm
 
 # dir_open(dir, path, mode). Mode 8 opens a directory. Mode 9 reads like mode 0, but refuses a
-# final link and never waits for a FIFO's writer.
+# link anywhere in the path and never waits for a FIFO's writer.
 .section .text.dir_open,"ax"
     push rbp
     mov rbp, rsp
     sub rsp, 4128
+    mov [rbp-32], rbx
     mov r8, rdx
     mov r9, 0x100000000
     and r9, rdi
@@ -145,6 +146,7 @@
     jmp .Lpath
 .Lregular:
     or r11d, 0x20800                 # O_NOFOLLOW | O_NONBLOCK
+    mov QWORD PTR [rbp-8], 12        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS
     jmp .Lpath
 .Ldirectory:
     or r11d, 0x230000                # O_PATH | O_NOFOLLOW | O_DIRECTORY
@@ -250,6 +252,7 @@
 .Ldenied:
     mov rax, -13
 .Ldone:
+    mov rbx, [rbp-32]
     leave
     finish
 

@@ -113,7 +113,7 @@ names its slot by position. An entry that takes a `Dir` and reaches `host.cwd_re
 the same.
 
 Standalone native objects without that grant have no run-local directory registry. They
-refuse emission of `host.restrict`, `host.open_regular`,
+refuse emission of `host.restrict`, `host.open_regular`, `host.open_regular_at`,
 `host.classify_executable`, `host.read_link`, `host.create_executable` and
 `host.create_link`. The checker still verifies the argument, result and waiting
 requirements of each call.
