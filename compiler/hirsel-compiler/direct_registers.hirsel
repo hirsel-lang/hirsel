@@ -681,6 +681,154 @@ fn is_remade(m: Limits, x: u64) -> bool {
     x < list.len(m.remade) && m.remade[x]
 }
 
+// A frame word this far from the frame's start, or this near its end, has a short offset.
+const NEAR_START: u64 = 120
+
+const NEAR_END: u64 = 128
+
+// The words from which a copy between neighbours is a loop, which a word taken out splits.
+const LOOPED: u64 = 5
+
+// The uses of each word a frame can place, and whether a loop copies it with the next one.
+type WordUses {
+    uses: List[u64],
+    joined: List[bool]
+}
+
+// The new place of each word in `[base, base + 8 * len)`: the most used words take the
+// places a short offset reaches, the start's before the end's. Words that one loop copies
+// move as one block, ranked by its uses for each word. Blocks keep their order inside each
+// of the three parts, so neighbours that move together mostly stay so.
+fn near_places(w: WordUses, base: u64, frame: u64) -> List[u64] {
+    let n = list.len(w.uses)
+    let mut start_room = 0u64
+    let mut end_room = 0u64
+    for k in 0u64 .. n {
+        let off = base + k * 8
+        if off <= NEAR_START {
+            start_room += 1
+        } else if off + NEAR_END >= frame {
+            end_room += 1
+        }
+    }
+    let mut blocks: List[(u64, u64, u64)] = ir.empty_list()
+    let mut from = 0u64
+    let mut sum = 0u64
+    for k in 0u64 .. n {
+        sum += w.uses[k]
+        if k + 1 == n || !w.joined[k] {
+            let len = k + 1 - from
+            ir.push(mut blocks, (int.saturating_sub(4294967295u64, sum * 256 / len), from, len))
+            from = k + 1
+            sum = 0
+        }
+    }
+    list.sort_ordered(mut blocks)
+    let mut part: List[u8] = ir.empty_list()
+    ir.fill(mut part, n, 1)
+    let mut first: Inline[u64, 3] = [0; 3]
+    for (_, at, len) in blocks {
+        if len <= start_room {
+            start_room -= len
+            first[1] += len
+            for k in at .. at + len { part[k] = 0 }
+        } else if len <= end_room {
+            end_room -= len
+            first[2] += len
+            for k in at .. at + len { part[k] = 2 }
+        }
+    }
+    first[2] = n - first[2]
+    let mut place: List[u64] = list.with_capacity(n)
+    for k in 0u64 .. n {
+        let p: u64 = int.widen(part[k])
+        ir.push(mut place, base + first[p] * 8)
+        first[p] += 1
+    }
+    place
+}
+
+// Counts one use of each word of `run`, neighbours named one after another. Two move as
+// one vector and share an offset, and a loop names no word's offset at all.
+fn count_run(run: List[u64], mut w: WordUses) {
+    let n = list.len(run)
+    for i in 0u64 .. n {
+        if n < LOOPED {
+            w.uses[run[i]] += if n == 1 { 2 } else { 1 }
+        } else if i > 0 {
+            w.joined[if run[i] < run[i - 1] { run[i] } else { run[i - 1] }] = true
+        }
+    }
+}
+
+// Puts the frame's most used words where a short offset reaches them. The homes of names
+// live across calls, the status word and the spills trade places; `end` is where the
+// locals start, and they stay.
+fn near_frame(b: ir.Body, m: Limits, end: u64, mut f: frame.Frame, mut h: Homes) {
+    let base = frame.HOMES
+    if h.frame <= NEAR_START + NEAR_END
+        || end <= NEAR_START + 8
+        || list.len(m.cost) < list.len(h.locs) {
+        return
+    }
+    let mut w = WordUses(uses: ir.empty_list(), joined: ir.empty_list())
+    ir.fill(mut w.uses, (end - base) / 8, 0)
+    ir.fill(mut w.joined, (end - base) / 8, false)
+    // Each failure path writes the status word, and the exit reads it.
+    for inst in view b.insts {
+        if ir.fail_of(b, inst) != None {
+            w.uses[(h.status - base) / 8] += 2
+        }
+    }
+    if !list.is_empty(m.worth.runtime) {
+        // A name in a register is stored to its home and read back around a call.
+        for save in register_saves(b, f, h.locs, m.convention) {
+            w.uses[(save.slot - base) / 8] += 4
+        }
+    }
+    let mut named: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        for j in 0u64 .. int.widen(b.blocks[t].params.len) {
+            ir.push(mut named, ir.value_name(ir.param(b, t, j)))
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let mut defs: List[u64] = ir.empty_list()
+            ir.operands(b, b.insts[k], mut named, mut defs)
+            ir.extend(mut named, defs)
+        }
+        ir.terminator_uses(b, t, mut named)
+    }
+    let mut run: List[u64] = ir.empty_list()
+    for x in named {
+        if let machine.Slot(off) = h.locs[x] && off >= base && off < end {
+            let n = list.len(run)
+            let k = (off - base) / 8
+            if n > 0
+                && !(
+                    n == 1 && (k == run[0] + 1 || k + 1 == run[0])
+                        || n > 1 && k + run[n - 2] == 2 * run[n - 1]
+                ) {
+                count_run(run, mut w)
+                ir.clear(mut run)
+            }
+            ir.push(mut run, k)
+        }
+    }
+    count_run(run, mut w)
+    let place = near_places(w, base, h.frame)
+    for x in 0u64 .. list.len(h.locs) {
+        if let machine.Slot(off) = h.locs[x] && off >= base && off < end {
+            h.locs[x] = machine.Slot(place[(off - base) / 8])
+        }
+    }
+    for x in 0u64 .. list.len(f.homes) {
+        if f.homes[x] != frame.NO_HOME {
+            f.homes[x] = place[(f.homes[x] - base) / 8]
+        }
+    }
+    h.status = place[(h.status - base) / 8]
+}
+
 // An adjacent whole-word store uses only r10 to form its destination.
 // The accumulator can carry the read straight through, even at full
 // register pressure, so a sequence stays a single counted copy.
@@ -922,30 +1070,44 @@ pkg fn survives(b: ir.Body, live: liveness.Live, h: Homes) -> bool {
             }
         }
     }
+    // A captured name's word is no other captured name's, no spill and not the status word.
+    if h.status < frame.HOMES || h.status % 8 != 0 || h.status >= h.frame {
+        return false
+    }
+    let mut taken: List[bool] = ir.empty_list()
+    ir.fill(mut taken, h.frame / 8 + 1, false)
+    taken[h.status / 8] = true
     let mut captured: List[u64] = ir.empty_list()
-    let mut offset = frame.HOMES
-    let mut ordered = true
+    let mut shared = false
     for x in 0u64 .. live.names {
         if liveness.has(required, 0, x) {
-            ordered = ordered
-                && match h.locs[x] {
-                    machine.Slot(off) => off == offset,
-                    machine.Reg(_) => words[x] == offset,
-                }
+            let home = match h.locs[x] {
+                machine.Slot(off) => off,
+                machine.Reg(_) => words[x],
+            }
+            if home < frame.HOMES || home >= h.frame || home % 8 != 0 || home == h.status {
+                return false
+            }
+            shared = shared || taken[home / 8]
+            taken[home / 8] = true
             ir.push(mut captured, x)
-            offset += 8
-        } else if words[x] != 0 {
-            return false
-        } else if let machine.Slot(
-            off,
-        ) = h.locs[x] && (off <= h.status || off >= h.frame || off % 8 != 0) {
-            return false
         }
     }
-    if b.task_base != 0 && h.status < offset && offset > 120 {
-        return separate_captures(b, live, h, take captured)
+    for x in 0u64 .. live.names {
+        if liveness.has(required, 0, x) {
+            continue
+        }
+        if words[x] != 0 {
+            return false
+        }
+        if let machine.Slot(off) = h.locs[x] {
+            if off < frame.HOMES || off >= h.frame || off % 8 != 0 || taken[off / 8] {
+                return false
+            }
+        }
     }
-    ordered && h.status == offset && offset < h.frame
+    // A task body with many captured names lets those never live together share a word.
+    !shared || b.task_base != 0 && separate_captures(b, live, h, take captured)
 }
 
 fn saved_moves(mut ops: List[machine.Op], saved: List[u8], size: u64, enter: bool) {
@@ -1588,27 +1750,21 @@ fn allocation_spans(
 }
 
 fn separate_captures(b: ir.Body, live: liveness.Live, h: Homes, take items: List[u64]) -> bool {
-    if h.status < frame.HOMES || h.status % 8 != 0 || h.status >= h.frame {
-        return false
-    }
     let spans = live_spans(b, live, false, false)
     sort_intervals(mut items, spans.lo, spans.hi)
     let mut until: List[u64] = ir.empty_list()
-    ir.fill(mut until, (h.status - frame.HOMES) / 8, 0)
+    ir.fill(mut until, h.frame / 8, 0)
     for x in items {
         let machine.Slot(off) = h.locs[x] else {
             return false
         }
-        if off < frame.HOMES || off >= h.status || off % 8 != 0 {
-            return false
-        }
-        let i = (off - frame.HOMES) / 8
+        let i = off / 8
         if until[i] >= spans.lo[x] || spans.lo[x] > spans.hi[x] {
             return false
         }
         until[i] = spans.hi[x]
     }
-    !list.contains(until, 0)
+    true
 }
 
 // `folded` marks the constants an Arm selection holds in every instruction that uses them.
@@ -1656,6 +1812,14 @@ pkg fn allocation(
         allocate_sparse(b, take spans, live, f, pool, starts, status, hints, limits)
     } else {
         allocate_dense(b, live, f, pool, starts, status, hints, limits)
+    }
+    if !arm {
+        let end = if list.is_empty(homes.slots) {
+            homes.frame
+        } else {
+            homes.slots[0] + 8 - starts[1] * 8
+        }
+        near_frame(b, limits, end, mut f, mut homes)
     }
     if internal {
         if b.task_base != 0 {
