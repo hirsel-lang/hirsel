@@ -681,9 +681,9 @@ constant numbered at its first reference, in number order.
 
 Every enumeration is written with a tag from a fixed, append-only table, and every count and
 index as unsigned LEB128. The body starts with the seven ASCII bytes `HIRBODY`, a zero byte
-and its normal-form version as a 16-bit little-endian number. Version 14 bodies hold
+and its normal-form version as a 16-bit little-endian number. Version 15 bodies hold
 retained code ([PROG-6](#prog-6-one-meaning)), constant slots, typed unwrap operands, the
-signature each callable row states and the pointee each pointer states. A reader accepts version 14 only.
+signature each callable row states and the pointee each pointer states. A reader accepts version 15 only.
 Each value has exactly one encoding: a reader refuses a LEB128 number with a redundant byte,
 an unknown tag, a list out of its required order or with a repeat, or bytes left over at the
 end. Decoding and re-encoding a body gives the same bytes. Its
