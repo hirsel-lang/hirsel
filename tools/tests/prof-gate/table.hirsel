@@ -1,0 +1,546 @@
+// Runs the case table. A case ends as a pass, a red or a gap, and each prints as one.
+type Score {
+    passed: u64,
+    red: u64,
+    gaps: u64
+}
+
+fn line(out: Stdout, text: String) waits {
+    result.unwrap(stdout.write_line(out, text))
+}
+
+fn gap(out: Stdout, mut score: Score, why: String) waits {
+    score.gaps += 1
+    line(out, "gap   \(why)")
+}
+
+fn settle(out: Stdout, mut score: Score, name: String, answer: Result[(), String]) waits {
+    match answer {
+        Ok(_) => {
+            score.passed += 1
+            line(out, "pass  \(name)")
+        },
+        Error(why) => {
+            score.red += 1
+            line(out, "RED   \(name): \(why)")
+        },
+    }
+}
+
+const COUNTED: Inline[
+    String,
+    7,
+] = ["left", "middle", "right", "before", "after", "threads", "kernel"]
+
+// Asks the processor's counters what each mode costs and holds that against the source.
+// Answers None where the machine has no counters to ask.
+fn count_all(g: Gate) -> Result[Option[List[Count]], String] waits {
+    let mut counts: List[Count] = []
+    for i in 0u64 .. 7u64 {
+        let mode = COUNTED[i]
+        let reply = start(g, "count", ["./known.bin", clone(mode)])?
+        if reply.code == 77 {
+            return Ok(None)
+        }
+        if reply.code != 0 {
+            return Error("count \(mode) exit \(reply.code)")
+        }
+        let text = string.lossy_utf8(reply.out)
+        let mut found: List[u64] = []
+        for word in words_in(std.string.trim(text), " ") {
+            let parsed: Result[u64, ParseError] = int.parse(word)
+            list.push(mut found, parsed ?=> |_| "count \(mode) printed \(text)")
+        }
+        if list.len(found) != 3 {
+            return Error("count \(mode) printed \(text)")
+        }
+        list.push(
+            mut counts,
+            Count(mode: clone(mode), instructions: found[0], cycles: found[1], kernel: found[2]),
+        )
+    }
+    let turn = real(counts[0].instructions)
+    for c in counts {
+        if let Some(want) = turns(c.mode) {
+            let all = real(want[0] + want[1] + want[2])
+            let ran = real(c.instructions) / turn
+            within("turns of \(c.mode)", ran, all * (1.0 - TURN_SLACK), all * (1.0 + TURN_SLACK))?
+        }
+    }
+    Ok(Some(take counts))
+}
+
+// The word after `flag`.
+fn after(words: List[String], flag: String) -> Option[String] {
+    for i in 1u64 .. list.len(words) {
+        if words[i - 1] == flag {
+            return Some(clone(words[i]))
+        }
+    }
+    None
+}
+
+fn quality_of(g: Gate, file: String) -> Result[String, String] waits {
+    prof(g, ["summary", clone(file), "--json"], 0)
+}
+
+fn own_image(words: String) -> bool {
+    string.contains(words, "--mem") || string.contains(words, "--count")
+}
+
+// Holds a new capture to the program, the mode and the losses that it must have. A capture
+// that lost samples says so, which is an honest answer but no control.
+fn check_capture(
+    text: String,
+    facts: Facts,
+    mode: String,
+    own_image: bool,
+    may_lose: bool,
+) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "summary: invalid JSON"
+        let report = report_of(doc, "summary")?
+        let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+        // For memory and for counts `prof` builds an image of its own, which only its
+        // lines and sizes can identify.
+        if !own_image && !text_is(quality, "image_digest", facts.image) {
+            return Error("the capture is of another program")
+        }
+        let line = std.json.text_field(quality, "cmdline") ?=> |_| "missing command line"
+        if text_is(quality, "capture_mode", "run") && !string.contains(line, "\"\(mode)\"") {
+            return Error("the capture is of \(line), not \(mode)")
+        }
+        let lost = std.json.u64_field(quality, "samples_lost") ?=> |_| "missing samples_lost"
+        if lost == 0 {
+            return Ok(())
+        }
+        let mut warned = false
+        for c in cells(quality, "warnings > *") {
+            warned = warned || c.text == "lost_samples"
+        }
+        if !warned {
+            return Error("lost \(lost) samples without a warning")
+        }
+        // The host's own load decides how many samples of several threads get lost.
+        let kept = std.json.u64_field(quality, "samples_total") ?=> |_| "missing samples_total"
+        if may_lose || mode == "threads" && lost * 20 < kept {
+            return Ok(())
+        }
+        Error("samples_lost is \(lost)")
+    }
+}
+
+fn start_of(text: String) -> Result[u64, String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "summary: invalid JSON"
+        let report = report_of(doc, "summary")?
+        let quality = std.json.object_field(report, "quality") ?=> |_| "missing quality"
+        Ok(std.json.u64_field(quality, "start_ns") ?=> |_| "missing capture start")
+    }
+}
+
+fn pace(text: String) -> Result[(f64, f64), String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "summary: invalid JSON"
+        let quality = std.json.object_field(report_of(doc, "summary")?, "quality")
+            ?=> |_| "missing quality"
+        Ok((total(quality, "samples_total")?, total(quality, "freq_hz")?))
+    }
+}
+
+// Starts `known` for a case that attaches to it, and reads its process ID.
+fn target(g: Gate, mode: String) -> Result[(Proc, String), String] waits {
+    let spawned = exec.spawn(g.x, launch("waiting", ["waiting", clone(mode)]))
+        ?=> |_| "cannot start the target"
+    let Spawned(take child, take input, take out, take err) = take spawned
+    let Some(take output) = take out else {
+        return Error("missing PID pipe")
+    }
+    let mut r = take output
+    let mut pid: Bytes = list.with_capacity(25)
+    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000))
+    loop {
+        let n = host.recv_bounded(mut r, mut pid, 1, until) ?=> |_| "cannot read the PID"
+        if n == 0 || list.len(pid) > 24 {
+            return Error("the target printed no PID")
+        }
+        if pid[list.len(pid) - 1] == 10 {
+            return Ok((take child, string.from(std.string.trim(string.lossy_utf8(pid)))))
+        }
+    }
+}
+
+// The command's words, with the time `@FILE+NS` counted from the start of that capture.
+fn words_of(g: Gate, c: Case, pid: String) -> Result[List[String], String] waits {
+    let mut words: List[String] = []
+    for word in words_in(c.words, " ") {
+        if word == "PID" {
+            list.push(mut words, clone(pid))
+        } else if string.ends_with(word, "=CEILING") {
+            let limit = std.string.trim(string.lossy_utf8(read(g.work, "ceiling")?))
+            list.push(mut words, "host.prof.cpu_hz=\(limit)")
+        } else if let Some((file, by)) = string.split_once(word, "+") {
+            let from = start_of(
+                quality_of(g, "\(string.slice(file, 1, string.byte_len(file))).hprof")?,
+            )?
+            let parsed: Result[u64, ParseError] = int.parse(by)
+            list.push(mut words, "\(from + (parsed ?=> |_| "bad time \(word)"))")
+        } else {
+            list.push(mut words, string.from(word))
+        }
+    }
+    Ok(take words)
+}
+
+fn number_after(words: List[String], flag: String) -> u64 {
+    let parsed: Result[u64, ParseError] = int.parse(option.unwrap_or(after(words, flag), "0"))
+    option.unwrap_or(result.ok(parsed), 0)
+}
+
+fn once(g: Gate, c: Case, facts: Facts) -> Result[(), String] waits {
+    let mut child: Option[Proc] = None
+    let mut pid = ""
+    if string.starts_with(c.words, "attach ") {
+        let (take p, take id) = target(g, c.takes)?
+        child = Some(take p)
+        pid = take id
+    }
+    let words = words_of(g, c, pid)?
+    let mut args: List[String] = match c.program {
+        "prof" => [],
+        "hirsel" => ["prof"],
+        // The others are scripts that the shell runs.
+        _ => [clone(c.program), "prof"],
+    }
+    for w in words {
+        list.push(mut args, clone(w))
+    }
+    let ran = start(g, c.program, args)
+    if let Some(take p) = take child {
+        let mut p = take p
+        let _ = exec.signal(mut p, SigKill)
+        let _ = exec.wait(
+            mut p,
+            At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 10000)),
+        )
+    }
+    let reply = ran?
+    if reply.code != c.code {
+        return Error("exit \(reply.code), expected \(c.code): \(string.lossy_utf8(answer(reply)))")
+    }
+    if !string.is_empty(c.takes) {
+        let file = option.unwrap(after(words, "--out"))
+        check_capture(
+            quality_of(g, file)?,
+            facts,
+            c.takes,
+            own_image(c.words),
+            string.contains(c.words, "CEILING"),
+        )?
+    }
+    let raw = if !string.is_empty(c.file) {
+        read(g.work, c.file)?
+    } else {
+        answer(reply)
+    }
+    let mut samples: f64 = 0.0
+    let mut rate: f64 = 0.0
+    if c.code == 0 && list.len(words) > 1 && string.ends_with(words[1], ".hprof") {
+        let (seen, asked) = pace(quality_of(g, words[1])?)?
+        samples = seen
+        rate = asked
+    }
+    check_all(
+        c.wants,
+        raw,
+        Facts(
+            image: clone(facts.image),
+            counts: clone(facts.counts),
+            from: number_after(words, "--start-ns"),
+            to: number_after(words, "--end-ns"),
+            samples: samples,
+            rate: rate,
+        ),
+    )
+}
+
+// A capture that lost samples it cannot spare on a busy host is taken again, twice at most.
+fn attempt(g: Gate, c: Case, facts: Facts) -> Result[(), String] waits {
+    let mut left = 2u64
+    loop {
+        let answer = once(g, c, facts)
+        match answer {
+            Error(
+                why,
+            ) if left > 0
+                && !string.is_empty(c.takes)
+                && string.starts_with(why, "samples_lost ") => {
+                left -= 1
+                let words = words_of(g, c, "")?
+                host.remove(g.work, option.unwrap(after(words, "--out")))
+                    ?=> |_| "cannot remove a capture"
+            },
+            _ => return take answer,
+        }
+    }
+}
+
+fn bare(usage: String) -> String {
+    let mut open = string.new()
+    std.string.push_replaced(mut open, usage, "[", " ")
+    let mut out = string.new()
+    std.string.push_replaced(mut out, open, "]", " ")
+    take out
+}
+
+// The subcommands and flags that `prof --help` declares, each choice of a flag by itself.
+fn declared(help: String) -> List[String] {
+    let mut keys: List[String] = []
+    for text in words_in(help, "\n") {
+        let Some(usage) = std.string.strip_prefix(text, "  prof ") else {
+            continue
+        }
+        let mut command = ""
+        let mut flag = ""
+        for word in words_in(bare(usage), " ") {
+            if string.is_empty(command) {
+                command = string.from(word)
+                list.push(mut keys, clone(command))
+            } else if string.starts_with(word, "-") && string.byte_len(word) > 2 && word != "--" {
+                flag = string.from(word)
+                list.push(mut keys, "\(command) \(flag)")
+            } else if word == "-o" {
+                list.push(mut keys, "\(command) -o")
+            } else if string.starts_with(word, "=")
+                || string.contains(word, "|") && !string.is_empty(flag) {
+                for choice in words_in(word, "|") {
+                    let value = match std.string.strip_prefix(choice, "=") {
+                        Some(rest) => string.from(rest),
+                        None => clone(choice),
+                    }
+                    list.push(mut keys, "\(command) \(flag) \(value)")
+                }
+                flag = ""
+            } else {
+                flag = ""
+            }
+        }
+    }
+    take keys
+}
+
+// Whether some case runs the command, flag or choice that `key` names.
+fn covered(key: String, cases: List[Case]) -> bool {
+    let mut parts: List[String] = []
+    for part in words_in(key, " ") {
+        list.push(mut parts, string.from(part))
+    }
+    for c in cases {
+        if c.program == "prof" {
+            continue
+        }
+        let mut words: List[String] = []
+        for word in words_in(c.words, " ") {
+            list.push(mut words, string.from(word))
+        }
+        if words[0] != parts[0] {
+            continue
+        }
+        if list.len(parts) == 1 {
+            return true
+        }
+        for i in 1u64 .. list.len(words) {
+            let whole = words[i]
+            if whole == "--" {
+                break
+            }
+            let bare = match string.split_once(whole, "=") {
+                Some((flag, _)) => string.from(flag),
+                None => clone(whole),
+            }
+            if list.len(parts) == 2 {
+                if bare == parts[1] {
+                    return true
+                }
+            } else if whole == "\(parts[1])=\(parts[2])"
+                || whole == parts[1] && i + 1 < list.len(words) && words[i + 1] == parts[2] {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn all_cases() -> List[Case] {
+    let mut cases = captures()
+    for group in [rankings(), comparisons(), sites(), memories(), replays(), launches()] {
+        for c in group {
+            list.push(mut cases, clone(c))
+        }
+    }
+    take cases
+}
+
+// A command or flag without a case is a red by itself.
+fn check_cover(help: String, cases: List[Case]) -> Result[(), String] {
+    let keys = declared(help)
+    // Fewer than the commands of the table means that the list could not be read.
+    if list.len(keys) < 25 {
+        return Error("prof --help lists \(list.len(keys)) commands and flags")
+    }
+    let mut missing = ""
+    for key in keys {
+        if !covered(key, cases) {
+            string.push(mut missing, " [\(key)]")
+        }
+    }
+    if !string.is_empty(missing) {
+        return Error("no case for\(missing)")
+    }
+    Ok(())
+}
+
+// Gives the gate's own checks answers of the wrong capture and with the winner's name moved.
+// Each must fail, or the passes above mean nothing.
+fn refute(g: Gate, facts: Facts) -> Result[(), String] waits {
+    let good = prof(g, ["top", "before.hprof", "--limit", "1000", "--json"], 0)?
+    let other = prof(g, ["top", "after.hprof", "--limit", "1000", "--json"], 0)?
+    check_all([top_split("before")], string.as_bytes(good), facts)?
+    if result.is_ok(check_all([top_split("before")], string.as_bytes(other), facts)) {
+        return Error("a swapped capture passed")
+    }
+    let mut moved = string.new()
+    std.string.push_replaced(mut moved, good, "\(KNOWN)left\"", "\(KNOWN)none\"")
+    let mut won = string.new()
+    std.string.push_replaced(mut won, moved, "\(KNOWN)right\"", "\(KNOWN)left\"")
+    let mut wrong = string.new()
+    std.string.push_replaced(mut wrong, won, "\(KNOWN)none\"", "\(KNOWN)right\"")
+    if result.is_ok(check_all([top_split("before")], string.as_bytes(wrong), facts)) {
+        return Error("a wrong winner passed")
+    }
+    let reversed = prof(g, ["diff", "after.hprof", "before.hprof", "--json"], 0)?
+    let c = compared("before.hprof after.hprof", "before", "after")
+    if result.is_ok(check_all(c.wants, string.as_bytes(reversed), facts)) {
+        return Error("a reversed comparison passed")
+    }
+    if result.is_ok(check_capture(quality_of(g, "after.hprof")?, facts, "before", false, false)) {
+        return Error("a capture of another mode passed")
+    }
+    let stranger = Facts(
+        image: std.sha256.hex(b"another"),
+        counts: [],
+        from: 0,
+        to: 0,
+        samples: 0.0,
+        rate: 0.0,
+    )
+    if result
+        .is_ok(check_capture(quality_of(g, "before.hprof")?, stranger, "before", false, false)) {
+        return Error("a capture of another program passed")
+    }
+    Ok(())
+}
+
+// What a capture costs, in user instructions of `known` and `prof` together against `known`.
+fn overhead(g: Gate, out: Stdout) -> Result[(), String] waits {
+    for (
+        mode,
+        words,
+    ) in [
+        ("nothing", "at 997 samples a second:--set host.prof.cpu_hz=997"),
+        ("before", "at 997 samples a second:--set host.prof.cpu_hz=997"),
+        ("before", "at 199 samples a second:--set host.prof.cpu_hz=199"),
+        ("lists", "with --mem=sampled:--mem"),
+        ("lists", "with --mem=exact:--mem --set host.prof.mem_rate=1"),
+    ] {
+        let (what, flags) = option.unwrap(string.split_once(words, ":"))
+        let mut args: List[String] = ["prof", "exec", "./known.bin", "--out", "cost.hprof"]
+        for flag in words_in(flags, " ") {
+            list.push(mut args, string.from(flag))
+        }
+        list.push(mut args, "--")
+        list.push(mut args, clone(mode))
+        let bare = counted_run(g, ["./known.bin", clone(mode)])?
+        let whole = counted_run(g, args)?
+        host.remove(g.work, "cost.hprof") ?=> |_| "cannot remove a capture"
+        line(out, "cost  \(mode) \(what): \(whole - bare) instructions above \(bare)")
+    }
+    Ok(())
+}
+
+fn counted_run(g: Gate, words: List[String]) -> Result[u64, String] waits {
+    let reply = start(g, "count", words)?
+    if reply.code != 0 {
+        return Error("count exit \(reply.code): \(string.lossy_utf8(reply.err))")
+    }
+    // The program may print too, but the counts come last.
+    let text = string.lossy_utf8(reply.out)
+    let printed = words_in(text, "\n")
+    if list.is_empty(printed) {
+        return Error("count printed nothing")
+    }
+    let first = clone(words_in(printed[list.len(printed) - 1], " ")[0])
+    let parsed: Result[u64, ParseError] = int.parse(first)
+    Ok(parsed ?=> |_| "count printed \(text)")
+}
+
+fn table(g: Gate, out: Stdout, quick: bool, mut score: Score) -> Result[(), String] waits {
+    let cases = all_cases()
+    settle(
+        out,
+        mut score,
+        "every command and flag has a case",
+        check_cover(prof(g, ["--help"], 0)?, cases),
+    )
+    let counts = count_all(g)
+    let mut counters = false
+    let mut kernel = false
+    if let Ok(Some(found)) = counts {
+        counters = true
+        kernel = found[6].kernel > 0
+    }
+    match counts {
+        Ok(Some(_)) => settle(out, mut score, "the counters agree with the source", Ok(())),
+        Ok(
+            None,
+        ) => gap(
+            out,
+            mut score,
+            "no processor counters here: `known` is checked by its source alone",
+        ),
+        Error(
+            why,
+        ) => settle(out, mut score, "the counters agree with the source", Error(clone(why))),
+    }
+    let facts = Facts(
+        image: std.sha256.hex(read(g.work, "known.bin")?),
+        counts: match counts {
+            Ok(Some(found)) => clone(found),
+            _ => [],
+        },
+        from: 0,
+        to: 0,
+        samples: 0.0,
+        rate: 0.0,
+    )
+    for c in cases {
+        if quick && !c.quick {
+            continue
+        }
+        if c.need == Counters && !counters || c.need == KernelCounters && !kernel {
+            gap(out, mut score, "\(c.words): this machine does not count that")
+            continue
+        }
+        settle(out, mut score, c.words, attempt(g, c, facts))
+    }
+    settle(out, mut score, "swapped and wrong answers are refused", refute(g, facts))
+    if counters && !quick {
+        settle(out, mut score, "the cost of a capture was counted", overhead(g, out))
+    } else if !quick {
+        gap(out, mut score, "the cost of a capture: needs processor counters")
+    }
+    for why in unseen() {
+        gap(out, mut score, why)
+    }
+    Ok(())
+}

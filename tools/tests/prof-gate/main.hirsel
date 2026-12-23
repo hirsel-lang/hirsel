@@ -20,73 +20,91 @@ type Gate {
     clock: Clock
 }
 
-// A program that is already built goes to the profiler itself, since `hirsel prof` has no `exec`.
-fn prof(g: Gate, words: List[String], code: u8) -> Result[String, String] waits {
-    let built = words[0] == "exec"
-    let mut args: List[Bytes] = if built {
-        []
-    } else {
-        [b"prof"]
+type Reply {
+    code: u8,
+    out: Bytes,
+    err: Bytes
+}
+
+fn drain(take pipe: Option[ReadHalf], until: Until, what: String) -> Result[Bytes, String] waits {
+    let Some(take output) = take pipe else {
+        return Error("missing output of \(what)")
     }
+    let mut r = take output
+    let mut data: Bytes = []
+    loop {
+        list.reserve(mut data, 65536)
+        let room = 33554432 - list.len(data)
+        if room == 0 {
+            return Error("\(what) printed over 32 MiB")
+        }
+        let size = host.recv_bounded(mut r, mut data, room, until) ?=> |_| "\(what) ran out of time"
+        if size == 0 {
+            return Ok(take data)
+        }
+    }
+}
+
+fn launch(program: String, words: List[String]) -> Launch {
+    let mut args: List[Bytes] = []
     for word in words {
         list.push(mut args, clone(string.as_bytes(word)))
     }
-    let cmd = Launch(
-        program: if built {
-            "prof"
-        } else {
-            "hirsel"
-        },
+    Launch(
+        program: clone(program),
         args: take args,
         env: [],
         dir: "work",
         path: "",
-        io: Streams(
-            stdin: Discard,
-            stdout: if code == 0 {
-                Piped
-            } else {
-                Discard
-            },
-            stderr: if code == 0 {
-                Discard
-            } else {
-                Piped
-            },
-        ),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
     )
-    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 60000))
-    let spawned = exec.spawn(g.x, cmd) ?=> |_| "could not launch prof \(words[0])"
+}
+
+// Runs one of the policy's programs to its end.
+fn start(g: Gate, program: String, words: List[String]) -> Result[Reply, String] waits {
+    let what = "\(program) \(words[0])"
+    let until = At(g.clock, std.clock.deadline_after_ms(host.mono_ns(g.clock), 180000))
+    let spawned = exec.spawn(g.x, launch(program, words)) ?=> |_| "could not launch \(what)"
     let Spawned(take child, take input, take out, take err) = take spawned
     let mut p = take child
-    let pipe = if code == 0 {
-        take out
+    let printed = drain(take out, until, what)?
+    let said = drain(take err, until, what)?
+    let status = exec.wait(mut p, until) ?=> |_| "cannot wait for \(what)"
+    let Exited(code) = status else {
+        return Error("\(what) was killed by a signal")
+    }
+    Ok(Reply(code: code, out: take printed, err: take said))
+}
+
+// What a program printed. A refusal is on stdout with `--json` and on stderr without it.
+fn answer(reply: Reply) -> Bytes {
+    let mut said = clone(reply.out)
+    if reply.code != 0 {
+        list.extend(mut said, reply.err)
+    }
+    take said
+}
+
+// Runs `prof` and answers its output, or what it said when it must fail with `code`. A program
+// that is already built goes to the profiler itself, since `hirsel prof` has no `exec`.
+fn prof(g: Gate, words: List[String], code: u8) -> Result[String, String] waits {
+    let mut args: List[String] = [clone(words[0])]
+    let program = if words[0] == "exec" {
+        "prof"
     } else {
-        take err
+        args = ["prof", clone(words[0])]
+        "hirsel"
     }
-    let Some(take output) = take pipe else {
-        return Error("missing capture pipe")
+    for i in 1u64 .. list.len(words) {
+        list.push(mut args, clone(words[i]))
     }
-    let mut r = take output
-    let mut data: Bytes = list.with_capacity(16777216)
-    loop {
-        let room = 16777216 - list.len(data)
-        if room == 0 {
-            return Error("prof \(words[0]) capture limit")
-        }
-        let size = host.recv_bounded(mut r, mut data, room, until) ?=> |_| "cannot read \(words[0])"
-        if size == 0 {
-            break
-        }
+    let reply = start(g, program, args)?
+    if reply.code != code {
+        return Error(
+            "prof \(words[0]) exit \(reply.code), expected \(code): \(string.lossy_utf8(reply.err))",
+        )
     }
-    let status = exec.wait(mut p, until) ?=> |_| "cannot wait for \(words[0])"
-    let Exited(rc) = status else {
-        return Error("prof \(words[0]) signalled")
-    }
-    if rc != code {
-        return Error("prof \(words[0]) exit \(rc), expected \(code)")
-    }
-    Ok(string.from_utf8(take data) ?=> |_| "invalid output for \(words[0])")
+    Ok(string.lossy_utf8(answer(reply)))
 }
 
 fn query(
@@ -181,7 +199,7 @@ fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
     Ok(take data)
 }
 
-fn capture(g: Gate) -> Result[(), String] waits {
+fn readers(g: Gate) -> Result[(), String] waits {
     let over = prof(
         g,
         ["run", "spin", "--set", "host.prof.cpu_hz=4000000000", "--out", "over.hprof"],
@@ -397,18 +415,24 @@ fn restored(g: Gate) -> Result[(), String] waits {
     Ok(())
 }
 
-fn run(g: Gate) -> Result[(), String] waits {
-    restored(g)?
-    attach(g)?
-    threads(g)?
-    capture(g)?
-    memory(g)?
-    copy_traffic(g)
-}
-
-pub fn main(x: Exec, work: Dir, c: Clock, err: Stderr) -> Result[(), Exit] waits {
-    if let Error(why) = run(Gate(x: x, work: work, clock: c)) {
-        let _ = stderr.write_line(err, why)
+/// `quick` runs the short cases of the table. Without it, all of them and the fixtures run.
+pub fn main(argv: Args, x: Exec, work: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let g = Gate(x: x, work: work, clock: c)
+    let quick = args.get(argv, 0) == Some("quick")
+    let mut score = Score(passed: 0, red: 0, gaps: 0)
+    if let Error(why) = table(g, out, quick, mut score) {
+        settle(out, mut score, "the case table", Error(why))
+    }
+    if !quick {
+        settle(out, mut score, "restored builds profile alike", restored(g))
+        settle(out, mut score, "attach reads a program that reports its own PID", attach(g))
+        settle(out, mut score, "201 threads", threads(g))
+        settle(out, mut score, "readers agree on one capture", readers(g))
+        settle(out, mut score, "releases and refusals", memory(g))
+        settle(out, mut score, "copies", copy_traffic(g))
+    }
+    line(out, "\(score.passed) passed, \(score.red) red, \(score.gaps) gaps")
+    if score.red > 0 {
         return Error(Exit(status: 1))
     }
     Ok(())
