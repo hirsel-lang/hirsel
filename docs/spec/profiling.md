@@ -677,12 +677,12 @@ bytes unless stated:
 | `unattributed_bytes` | The rest of `held_bytes`: stacks in use, task contexts and the runtime's own tables |
 | `resident_bytes` | Resident memory of the process, from the operating system |
 | `peak_charged_bytes`, `peak_live_bytes` | Highest value since the previous point |
-| `unavailable` | An object that gives the reason for each figure that was not measured |
+| `unavailable` | An object that gives the reason for each figure that is unavailable |
 
-A measured zero is always written. A figure that was not measured has no key of
-its own and is named in `unavailable`. `resident_bytes` is not measured on
-macOS. `retained_bytes` is not measured while 64 earlier intervals still hold
-live blocks.
+A measured zero is always written. An unavailable figure has no key of its own
+and is named in `unavailable`. `resident_bytes` is unavailable on macOS.
+`retained_bytes` is unavailable while 64 earlier intervals still hold live
+blocks.
 
 These figures add up:
 
