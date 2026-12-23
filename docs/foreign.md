@@ -10,7 +10,7 @@ To keep those guarantees intact while still letting you call existing C, C++, an
 | --- | --- | --- | --- | --- |
 | 1. Pure Hirsel packages | Standard `.hpkg` (`authority: [...]`) | Full (`bound bytes` / `bound steps`) | Yes | Verified by compiler & `hirsel audit`; shipped |
 | 2. Audited `core` / `std` | Toolchain host primitives (`Net`, `Dir`, `Secret[T]`, TLS, crypto) | Full (with `std.sim` twins) | Yes | Audited in toolchain; shipped |
-| 3. Wasm-contained `Foreign` | `Contained` sandboxed `.wasm` module, AOT-compiled to native code (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on x86-64 and AArch64 Linux; macOS not yet supported, iOS refused |
+| 3. Wasm-contained `Foreign` | `Contained` sandboxed `.wasm` module, AOT-compiled to native code (`FFI-10` to `FFI-16`) | Linear memory → `bound bytes`; fuel → `bound steps` | Yes | Zero OS access; supported on x86-64 and AArch64 Linux and Apple Silicon macOS; iOS refused |
 | 4. Audited native `Foreign` | SHA-256-pinned static archive (`FFI-1` to `FFI-9`) | Trusted (unchecked inside native code) | **Refused (`FFI-8`)** | Full process trust; explicit `--grant Foreign=D`; shipped |
 
 A fifth layer, OS-sandboxed `worker` containment (a separate helper process with Landlock/seccomp for GPU or kernel drivers, plus an opt-in recordable provider contract), is specified in the [Foreign specification](/docs/spec/foreign/) as deferred future work. It is not built yet.
