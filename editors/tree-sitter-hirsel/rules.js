@@ -153,7 +153,7 @@ module.exports = (name, entry, data = false) => grammar({
       'type', field('name', $.identifier), optional($.generic_parameters),
       choice(
         seq(optional(seq(':', $.bounds, optional($.codec_via))), optional($.grant), optional($._type_body)),
-        // The compiler reads one former path, last. The specification also puts several before `via`.
+        // Former paths stand before `via` and `grant`. One alone may also stand last.
         seq(optional($.grant), $.former_path, $._type_body),
         seq(':', $.bounds, choice(seq($.codec_via, optional($.grant)), $.grant), $.former_path, $._type_body),
         seq(':', $.bounds, repeat1($.former_path), optional($.codec_via), optional($.grant), $._type_body),
