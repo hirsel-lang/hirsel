@@ -782,13 +782,71 @@ at any coverage.
 
 ### Summary and schema
 
-`prof schema` lists the profile's tables and columns. `prof summary` groups
-hotspots by event and shows at most five rows per event. It reports lost
-samples, truncated stacks and samples ending at
+`prof schema` lists the profile's tables and columns. `prof summary` prints the
+[largest removable cause](#the-largest-removable-cause) as text. `--json` gives the same as
+data, under `causes`, with the hotspots of each event beside it, at most five rows for each. It
+reports lost samples, truncated stacks and samples ending at
 a fiber root separately in `samples_lost`, `stacks_truncated` and
 `fiber_root_samples`. Function grouping deduplicates the definition across all
 instances in a stack. A frame with a source location and no function name
 appears as `<file>:<line>` in hotspots.
+
+### The largest removable cause
+
+`hirsel prof summary FILE` joins the CPU samples, task records, stage intervals, allocations,
+I/O and compiler remarks of one capture. It names the source line, wait or operation that
+decides most of the elapsed time.
+
+**The time explained.** When the capture has closed `request` stages, the report covers those
+requests and gives the average of each. Otherwise it covers the whole run. With task records it
+starts at the end of the request and walks back. While the task runs, the time is its own. When
+the task waited and another task woke it, the wait is replaced by what the waking task was doing.
+A wait that something outside the program ended, such as a timer, stays a wait. So every
+nanosecond of the request has one owner, waits that overlap are counted once, and work that ran
+beside the path has no share, because ending it sooner would save nothing. The parts always add
+up to the elapsed time.
+
+**Observed and estimated.** Running, ready, waiting and I/O times come from task records and are
+`observed`. CPU time on a line is `estimated`: the observed running time is split by the samples
+taken in it, and each row has the half-width of its 95% interval. A ready or waiting row has no
+error. The time a task ran without a sample is reported apart and charged to nobody. Allocation
+counts and bytes are observed in an exact capture and estimated in a sampled one.
+
+Without task records the run is divided into slices of 20 sampling periods. Threads seen in one
+slice share it, and a slice without a sample has no known cause.
+
+**Who pays.** A sample is charged to one line. The search starts at the innermost frame and
+passes over the runtime, foreign code, everything defined in `core` and the code the compiler
+generates, such as a release. The first frame left pays, so an allocation or a map lookup costs
+the line that asked for it. Any other library, `std` included, pays at its own line. The time a
+line spent in what it called is listed apart from its own instructions, under the operation it
+called directly. All releases count as one operation, `{release}`. A frame without a name
+ends the search and the sample is charged to nobody, since the owner of that frame is unknown.
+Allocations and the compiler's remarks join by the same line. The profiler's own routines have a
+total of their own and are never ranked.
+
+**The headline.** The report names the largest row, or the largest operation when more than one
+line calls it and it costs more than any row. Each row has the most frequent stack, the hottest
+instruction, the operations called, the allocations with their mean lifetime and the bytes live
+at the peak, and the compiler's remarks. A ready row names the task that waited for a worker.
+Handoffs list who woke whom. Their time is already in the waker's rows.
+
+The saving is an upper limit, "at most". Work beside the path may become the path when a cause is
+removed, and the code that replaces it has a cost.
+
+**When nothing is ranked.** `coverage` is the part of the elapsed time whose cause is known. The
+rows are empty and `withheld` says why when it is below one half, when no request or sample was
+recorded, when more samples were lost than kept, or when the event itself
+[cannot be ranked](#coverage). `confidence` is about the order, not the size:
+
+| `confidence` | Meaning |
+|---|---|
+| `high` | The first leads the second by more than the error of both, and nothing was lost. |
+| `medium` | It leads, but records were lost or less than 80% of the time has a known cause. |
+| `low` | The two are within the error of both, or fewer than 10 samples hit the first. |
+| `none` | Nothing is ranked. |
+
+Lost queue counters are reported and do not lower it, since no cause is read from them.
 
 ### Top, callers and callees
 
@@ -1004,6 +1062,10 @@ A check or an update is also `unknown` where a write or a call in the loop may r
 memory it reads. The reason then names that, as in `source_may_alias_a_write`, and
 `known_until` is the expression that does it. An append is an update of the length and may
 be a growth, so one expression can have a row of each.
+
+`fact` is what the compiler would have had to know to remove the cost, when the build says so.
+`needed` names it. `state` is `never_proven`, `dropped` when the compiler knew it and `pass` lost
+it, or `not_used` when it was known to the end and `why` says what kept it from being used.
 
 `reason` gives the decision in one word. For a refused call, `refused_at` is the expression
 in the callee that stopped it. `inlined_at` is the chain of calls that a function was
@@ -1518,28 +1580,21 @@ longest ended operation's duration and task. `host_sites` groups
 distinct task counts and the same total and longest-interval columns. Both
 tables sort by `total_ns` descending, then by site, and are capped by
 `--limit`. A site is the runtime's numeric source-site word.
-The `task_wait_episode` view uses the ID of a waiting or provider slice.
-It pairs the slice with a unique wake for its destination, time interval
-and object when both records carry one. A paired wake ends the blocked
-interval. `slice_end_ns` retains the following state timestamp. Missing
-or ambiguous wakes, timestamp ties, external wakes and capture loss appear
-in `boundary`. An open wait has a null end and `open_wait`. Task gaps
-intersecting the slice through its next state yield `event_loss` or
+
+[The timeline](#offline-timeline) pairs a waiting or provider slice with the unique wake for its
+task, time interval and object. The wake that ends a wait has the same time as the end of the wait
+and the start of the ready time, and that is not a tie. Missing or ambiguous wakes, timestamp ties,
+external wakes and capture loss appear in `boundary`. An open wait has a null end and
+`open_wait`. Task gaps intersecting the slice through its next state yield `event_loss` or
 `evicted` and withhold the wait duration. The `boundary` on task slices,
 host intervals and I/O operations qualifies the observed endpoints.
-A wake
-can come from any worker. Missing retirement evidence or unlocated loss
-yields `incomplete_trace`. Neither boundary permits a causal hop.
+A wake can come from any worker. Missing retirement evidence or unlocated loss
+yields `incomplete_trace`.
 
-The `task_wait_critical_path` view follows the waking task's running slice
-and preceding slices of that task. Each hop across a wake increases
-`depth`. The view clips dependencies to the blocked interval and gives
-each span to the deepest observed slice. It reports running and ready time
-in separate rows. A non-null `boundary` identifies unknown attribution,
-including time before any observed source slice. Two tasks can wake each other in different episodes. Replay profiles report
+`hirsel prof summary` follows the wakes from task to task to find
+[what decided the elapsed time](#the-largest-removable-cause). Replay profiles report
 replay timings. Inspect bounded windows with `hirsel prof timeline`,
-`hirsel prof tail`, `hirsel prof stages` and `hirsel prof view`; `prof sql`
-and SQLite v9 storage are retired.
+`hirsel prof tail`, `hirsel prof stages` and `hirsel prof view`.
 
 ## Offline symbolization and check-removal residue
 

@@ -517,3 +517,340 @@ fn counted_copy_traffic_requires_complete_evidence() {
         Some(9),
     )))
 }
+
+const CAUSE_MS: u64 = 1000000
+
+// Two routines of the program, a core operation and the runtime's allocator, in one file.
+type CauseSites {
+    // Line 10 itself.
+    ten: u64,
+    // Line 20 calling a core list operation that allocates.
+    twenty: u64,
+    // A library routine that line 10 called.
+    library: u64,
+}
+
+fn cause_sites(mut b: prof_import.ProfileBuilder, code: u64) -> CauseSites {
+    let ten = prof_import.intern_function(mut b, Some("app/ten"), "t", "ten", "hirsel")
+    let twenty = prof_import.intern_function(mut b, Some("app/twenty"), "w", "twenty", "hirsel")
+    let push = prof_import.intern_function(mut b, Some("core/list/push"), "p", "push", "hirsel")
+    let parse = prof_import.intern_function(mut b, Some("std/json/parse"), "j", "parse", "hirsel")
+    let alloc = prof_import.intern_function(
+        mut b,
+        None,
+        "hirsel_core_alloc",
+        "hirsel_core_alloc",
+        "runtime",
+    )
+    let mut at = scoped fn(parent: Option[u64], f: u64, rel: u64, line: Option[u32]) -> u64 {
+        let file = match line {
+            Some(_) => Some("app.hirsel"),
+            None => None,
+        }
+        let frame = prof_import.intern_frame(
+            mut b,
+            Some(code),
+            Some(rel),
+            Some(f),
+            file,
+            line,
+            None,
+            false,
+        )
+        prof_import.intern_callsite(mut b, parent, frame)
+    }
+    let first = at(None, ten, 0x10, Some(10))
+    let second = at(None, twenty, 0x20, Some(20))
+    let inlined = at(Some(second), push, 0x20, Some(99))
+    CauseSites(
+        ten: first,
+        twenty: at(Some(inlined), alloc, 0x100, None),
+        library: at(Some(first), parse, 0x80, Some(5)),
+    )
+}
+
+fn cause_sample(mut b: prof_import.ProfileBuilder, tid: u32, ms: u64, site: u64) {
+    let thread = prof_import.intern_thread(mut b, tid, "", 0)
+    let id = list.len(b.hprof.cpu_samples) + 1
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: id,
+            ts_ns: ms * CAUSE_MS,
+            thread_id: thread,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: site,
+            raw_pc: 0,
+            event: "cycles",
+            period: 1,
+            stack_root: "fiber",
+            unwind_status: "fiber_root",
+            class: hprof_format.UserClass,
+            evidence: hprof_format.ModeEvidence,
+        ),
+    )
+}
+
+fn cause_slice(
+    mut p: hprof_format.Hprof,
+    task: u64,
+    state: String,
+    reason: Option[String],
+    span: (u64, u64),
+) {
+    let id = list.len(p.task_slices) + 1
+    list.push(
+        mut p.task_slices,
+        hprof_format.TaskSliceRow(
+            id: id,
+            task_id: task,
+            tid: int.truncate(100 + task),
+            writer_sequence: None,
+            worker_id: None,
+            state: clone(state),
+            wait_reason: clone(reason),
+            object_id: None,
+            start_ns: span.0 * CAUSE_MS,
+            end_ns: Some(span.1 * CAUSE_MS),
+            boundary: None,
+        ),
+    )
+}
+
+// One request on task 1 from 0 to 1000 ms, sampled every 10 ms.
+//   task 1: runs 0..100, waits 100..700 for task 2, is ready 700..720, runs 720..1000
+//   task 2: runs 0..200, waits 200..500 for a timer, runs 500..700 and wakes tasks 1 and 3
+//   task 3: waits 100..700 for task 2 beside task 1, then runs 700..1000
+// The three waits overlap and last 1500 ms between them.
+fn cause_capture() -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    let code = result
+        .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+    let sites = cause_sites(mut b, code)
+    let mut at = 5u64
+    while at < 1000 {
+        if at < 100 || at > 720 {
+            cause_sample(mut b, 101, at, sites.ten)
+        }
+        if at < 200 || (at > 500 && at < 700) {
+            cause_sample(mut b, 102, at, sites.twenty)
+        }
+        if at > 700 {
+            cause_sample(mut b, 103, at, sites.library)
+        }
+        at += 10
+    }
+    let mut meta = run_meta(1000 * CAUSE_MS)
+    meta.freq_hz = 100
+    let mut p = result.unwrap(prof_import.finalize(take b, meta))
+    for id in 1u64 .. 4 {
+        list.push(
+            mut p.tasks,
+            hprof_format.TaskRow(
+                id: id,
+                parent_id: None,
+                unit_id: 1,
+                runtime_id: id,
+                start_ns: Some(0),
+                end_ns: None,
+            ),
+        )
+    }
+    let receive = Some("channel_recv")
+    cause_slice(mut p, 1, "running", None, (0, 100))
+    cause_slice(mut p, 2, "running", None, (0, 200))
+    cause_slice(mut p, 1, "waiting", receive, (100, 700))
+    cause_slice(mut p, 3, "waiting", receive, (100, 700))
+    cause_slice(mut p, 2, "waiting", Some("timer"), (200, 500))
+    cause_slice(mut p, 2, "running", None, (500, 700))
+    cause_slice(mut p, 1, "ready", None, (700, 720))
+    cause_slice(mut p, 3, "running", None, (700, 1000))
+    cause_slice(mut p, 1, "running", None, (720, 1000))
+    let wakes: List[
+        (String, Option[u64], u64, u64),
+    ] = [("timer", None, 2, 500), ("task", Some(2), 1, 700), ("task", Some(2), 3, 700)]
+    for (kind, waker, woken, ms) in wakes {
+        let id = list.len(p.causal_edges) + 1
+        list.push(
+            mut p.causal_edges,
+            hprof_format.CausalEdgeRow(
+                id: id,
+                src_kind: clone(kind),
+                src_id: waker,
+                dst_task_id: woken,
+                object_id: None,
+                ts_ns: ms * CAUSE_MS,
+            ),
+        )
+    }
+    list.push(
+        mut p.stage_intervals,
+        hprof_format.StageIntervalRow(
+            id: 1,
+            stage: "request",
+            entity_kind: "request",
+            entity_id: 1,
+            begin_tid: Some(101),
+            end_tid: Some(101),
+            start_ns: Some(0),
+            end_ns: Some(1000 * CAUSE_MS),
+            duration_ns: Some(1000 * CAUSE_MS),
+            width: 1,
+            byte_count: 0,
+            reason: None,
+            boundary: None,
+            begin_sample: None,
+            end_sample: None,
+        ),
+    )
+    take p
+}
+
+fn path_total(r: prof_query.CausesResult) -> u64 {
+    let t = view r.path
+    t.on_cpu_ns + t.ready_ns + t.waiting_ns + t.io_ns + t.unobserved_ns
+}
+
+@test
+fn overlapping_waits_are_counted_once_and_charged_to_what_ended_them() {
+    let r = result.unwrap(prof_query.query_causes(cause_capture(), 10))
+    // Task 2 decides the end up to 700 ms: it runs 400 ms of them and the timer has 300.
+    // Task 1's first 100 ms ran beside it, so ending them sooner would have saved nothing.
+    assert(r.path.on_cpu_ns == 680 * CAUSE_MS)
+    assert(r.path.ready_ns == 20 * CAUSE_MS)
+    assert(r.path.waiting_ns == 300 * CAUSE_MS && r.path.unobserved_ns == 0)
+    assert(r.elapsed_ns == 1000 * CAUSE_MS && path_total(r) == r.elapsed_ns)
+    let rows = view r.rows.rows
+    // Task 3 held nobody up, so none of its samples count.
+    assert(list.len(rows) == 3)
+    assert(rows[0].payer.line == Some(20) && rows[0].ns == 400 * CAUSE_MS)
+    assert(rows[1].payer.line == Some(10) && rows[1].ns == 280 * CAUSE_MS)
+    assert(rows[2].kind == prof_query.ReadyCause && rows[2].ns == 20 * CAUSE_MS)
+    assert(option.is_none(rows[2].error_ns) && option.is_some(rows[0].error_ns))
+    assert(list.len(r.outside) == 1 && r.outside[0].source == Some("timer"))
+    assert(r.outside[0].ns == 300 * CAUSE_MS)
+    // One wait on the path was ended by a task. The other was not on the path.
+    assert(r.handoffs.total == 1 && r.handoffs.rows[0].count == 1)
+    assert(r.handoffs.rows[0].waited_ns == 600 * CAUSE_MS)
+    assert(r.handoffs.rows[0].waker == rows[0].payer.definition)
+    // Its wake, the wait's end and the start of the ready time are one moment, which the
+    // timeline must not take for an ambiguous order.
+    let mut whole = cause_capture()
+    hprof_format.meta_set(mut whole.meta, "tasks_enabled", "1", true)
+    hprof_format.meta_set(mut whole.meta, "runtime_workers_expected", "0", true)
+    let timeline = result
+        .unwrap(prof_export.timeline(
+        whole,
+        prof_export.TimelineSelection(start_ns: None, end_ns: None, limit: 100, incident: None),
+    ))
+    assert(string.contains(timeline, "\"boundary\":null,\"wake_id\":\"2\",\"on_task_id\":\"2\""))
+}
+
+@test
+fn lost_task_records_withhold_the_ranking() {
+    let mut p = cause_capture()
+    // Task 2 is unknown before 690 ms, so what the request waited for is too.
+    let mut kept: List[hprof_format.TaskSliceRow] = []
+    for s in p.task_slices {
+        if s.task_id != 2 {
+            list.push(mut kept, clone(s))
+        }
+    }
+    p.task_slices = take kept
+    cause_slice(mut p, 2, "running", None, (690, 700))
+    let r = result.unwrap(prof_query.query_causes(p, 10))
+    assert(r.path.unobserved_ns == 690 * CAUSE_MS && path_total(r) == r.elapsed_ns)
+    assert(option.is_some(r.withheld) && list.is_empty(r.rows.rows))
+}
+
+@test
+fn library_costs_are_charged_to_the_line_that_called_them() {
+    // Each instruction set's return, at line 20's sampled address in the allocator.
+    let sets: List[(String, Bytes)] = [("x86_64", [0xc3]), ("aarch64", [0xc0, 0x03, 0x5f, 0xd6])]
+    for (arch, insn) in sets {
+        let mut b = prof_import.new_builder(100)
+        let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+        let code = result
+            .unwrap(prof_import.add_mapping(mut b, 0x7000000, 0x7002000, 0, "/app", None, None, 0))
+        let sites = cause_sites(mut b, code)
+        for i in 0u64 .. 10 {
+            let site = if i < 6 {
+                sites.twenty
+            } else if i < 9 {
+                sites.library
+            } else {
+                sites.ten
+            }
+            cause_sample(mut b, 100, 5 + 10 * i, site)
+        }
+        list.push(
+            mut b.hprof.mem_alloc_agg,
+            hprof_format.MemAllocAggRow(
+                callsite_id: sites.twenty,
+                allocation_kind: "heap",
+                observed_count: 4,
+                observed_bytes: 400,
+                estimated_count_x1000: 4000,
+                estimated_bytes_x1000: 400000,
+                freed_count: 3,
+                // Freed after 10, 20 and 60 ns.
+                lifetime_ns: 90,
+            ),
+        )
+        list.push(
+            mut b.hprof.peak_snapshots,
+            hprof_format.PeakSnapshotRow(
+                id: 1,
+                scope_id: None,
+                metric: "retained_bytes",
+                ts_ns: 50,
+                total_bytes: 200,
+                resident_bytes: None,
+            ),
+        )
+        list.push(
+            mut b.hprof.peak_callsites,
+            hprof_format.PeakCallsiteRow(
+                snapshot_id: 1,
+                callsite_id: sites.twenty,
+                live_bytes: 200,
+                resident_bytes: None,
+                live_count: 2,
+            ),
+        )
+        let mut meta = run_meta(100 * CAUSE_MS)
+        meta.freq_hz = 100
+        let mut p = result.unwrap(prof_import.finalize(take b, meta))
+        hprof_format.meta_set(mut p.meta, "memory_enabled", "1", true)
+        p
+            .code = hprof_format.CodeSection(
+            arch: clone(arch),
+            bases: [hprof_format.CodeBase(mapping_id: code, address: 0x401000)],
+            rows: [
+                hprof_format.CodeRow(
+                    function_id: 5,
+                    address: 0x401100,
+                    code: clone(insn),
+                    lines: [],
+                ),
+            ],
+            omitted: 0,
+        )
+        let r = result.unwrap(prof_query.query_causes(p, 10))
+        let rows = view r.rows.rows
+        assert(list.len(rows) == 3)
+        // The core operation and the allocator below it are line 20's to pay for.
+        assert(rows[0].payer.line == Some(20) && rows[0].payer.definition == "app/twenty")
+        assert(rows[0].count == 6 && rows[0].routines[0].name == "core/list/push")
+        let hot = option.unwrap(clone(rows[0].instruction))
+        assert(hot.address == 0x401100 && hot.text == Some("ret"))
+        let memory = option.unwrap(clone(rows[0].memory))
+        assert(memory.allocations == 4 && memory.freed == 3)
+        assert(memory.mean_lifetime_ns == Some(30) && memory.live_at_peak_bytes == 200)
+        // Any other library pays at its own line.
+        assert(rows[1].payer.definition == "std/json/parse" && rows[1].count == 3)
+        assert(rows[2].payer.line == Some(10) && rows[2].count == 1)
+    }
+}

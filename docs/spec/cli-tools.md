@@ -1443,7 +1443,7 @@ hirsel prof timeline <FILE.hprof> [--incident ID] [--start-ns NS] [--end-ns NS] 
 hirsel prof view <FILE.hprof> -o FILE.html [--incident ID] [--start-ns NS] [--end-ns NS] [--limit N]
 hirsel prof symbolize PANIC-LOG IMAGE
 hirsel prof residue MODULE --inputs MANIFEST -o FILE -- FUNCTION...
-hirsel prof summary <FILE.hprof> [--json]
+hirsel prof summary <FILE.hprof> [--limit N] [--json]
 hirsel prof tail <FILE.hprof> [--limit N] [--json]
 hirsel prof schema <FILE.hprof> [--json]
 hirsel prof top <FILE.hprof> [--by self|inclusive] [--event NAME] [--group def_path|instance] [--filter GLOB] [--limit N] [--json]
@@ -1479,6 +1479,9 @@ emits the plain version-1 timeline JSON object, `--json` wraps that object in an
 version-1 object directly in a self-contained offline HTML report (the viewer at
 [hirsel.ai/profiler/](https://hirsel.ai/profiler/) accepts both the plain object
 and the `--json` envelope).
+
+`prof summary` names [the largest removable cause](profiling.md#the-largest-removable-cause)
+as text. `--json` gives the same as data.
 
 The residue command checks the packages of a corpus manifest and writes a tab-separated
 row for each runtime check of the named functions and of every function they call. A row
