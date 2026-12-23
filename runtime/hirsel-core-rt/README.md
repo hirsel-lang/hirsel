@@ -170,8 +170,7 @@ abort/resume and transferred descriptors remain outside this model.
   TLS and timeout enforcement remain open. Fingerprints handle
   UTF-8, key sorting, launch and revision projection, and ordinary escapes.
   Escaped keys and Unicode escape sequences are refused. The three
-  operation tables contain native byte operations. They cannot serve as
-  Rust function tables.
+  operation tables contain native byte operations.
 - The process entry still needs production launch rights, error rendering,
   foreign workers and full simulator and scripted scheduling support.
   Provider transport needs scheduler ingress, typed operation responses,
@@ -182,37 +181,13 @@ abort/resume and transferred descriptors remain outside this model.
   diagnostic handling remain open. Coverage marks and counters run,
   while complete model reports and worker lifecycle handling are pending.
 
-## Checked model inventory
-
-The original checked-model audit counted physical lines including comments, blank lines and inline tests at
-`74dac7d1`. The filename inventory had 43,428 Rust lines in 139 files after
-excluding test directories, test files, testdata, schedule_cases and rl6.
-Following module declarations leaves 107 production-bearing files. The
-2,701 lines of specifically requested kernel checks are separate from the
-36,601 production-bearing lines. Another 4,126 lines belong to test-only
-helpers, fixtures and laws. These historical counts exclude the new codec and native files.
-
-| Area | Production-bearing Rust | Hirsel | Files here |
-|---|---:|---:|---|
-| Embed | 5,430 | 554 | [embed](embed.hirsel) |
-| Providers | 6,298 | 638 | [ports](provide.hirsel), [socket parts](net.hirsel), [clock](clock_cell.hirsel) |
-| Process | 1,819 | 264 | [entry](entry.hirsel), [startup](startup.hirsel) |
-| Containment and work | 106 | 179 | [scopes and copy](work.hirsel), [bare exports](bare/contain.hirsel) |
-| Kernel checks | 0 | 167 | [task heap](task_heap.hirsel), [returnable](returnable.hirsel) |
-| Flow | 1,360 | 349 | [pipeline](flow.hirsel) |
-| Decode and settings | 1,187 | 274 | [data_decode](data_decode.hirsel) |
-| Law and coverage | 1,273 | 163 | [observation](law.hirsel), [coverage page](coverage_page.hirsel) |
-| Simulation | 428 | 34 | [simulation](simulation.hirsel) |
-| Tape | 18,700 | 449 | [tape](tape.hirsel) |
-| Total | 36,601 | 3,071 | Includes 73 bare lines. Laws add 949 lines. |
-
-### Symbol inventory
+## Symbol inventory
 
 The tables cover the union across feature configurations. They identify
 linker names and the original source for each contract. A `.rs` owner
 names a file of the removed Rust hirsel-core-rt crate, last present at
-commit 4fc651c0. The tables do not prove behavioral equivalence. The 86
-Rust-ABI hooks listed afterward still need their callers migrated.
+commit 4fc651c0. The [runtime test driver](../tests/driver/desktop.hirsel)
+reads both tables and compares them with the archive's exports.
 
 The [decode entry](../hirsel-native-host/decode.hirsel) supplies
 `hirsel_core_data_decode` and the HDW seal, and imports
@@ -254,35 +229,3 @@ half supplies `__hirsel_settings_bind` on every target except iOS.
 | isa.rs | `hirsel_core_isa_level` |
 | lib.rs | `hirsel_core_prof_runtime` |
 | sim_world_entry.rs | `hirsel_core_sim_world_runtime` |
-
-The following hooks use Rust types or Rust calling conventions. Retire
-their callers into the typed kernel, host and replay interfaces during
-the cut. Exporting C functions with the same names would leave the
-calling convention unresolved.
-
-| Internal owner | Hooks |
-|---|---|
-| embed/mod.rs | `hirsel_rt_unit_conn_opened` |
-| process.rs | `hirsel_rt_process_run_foreign`, `hirsel_rt_process_run_contained`, `hirsel_rt_process_run_pinned_root` |
-| provide/cells.rs | `hirsel_rt_port_dir_rights`, `hirsel_rt_port_pinned` |
-| provide/clock.rs | `hirsel_rt_port_clock_id`, `hirsel_rt_provider_retire_deadline`, `hirsel_rt_channel_clock_of`, `hirsel_rt_channel_clock_arm` |
-| provide/net.rs | `hirsel_rt_port_exec`, `hirsel_rt_port_split_socket`, `hirsel_rt_port_join_socket`, `hirsel_rt_port_release_socket`, `hirsel_rt_port_grant_child`, `hirsel_rt_port_grant_live`, `hirsel_rt_port_track_derived_word`, `hirsel_rt_port_socket_live`, `hirsel_rt_port_socket_stamps`, `hirsel_rt_port_denials` |
-| provide/net/detached.rs | `hirsel_rt_port_detach`, `hirsel_rt_port_detached_collect` |
-| provide/random.rs | `hirsel_rt_port_fill_random` |
-| provide/udp.rs | `hirsel_rt_port_release_udp` |
-| tape/dir_grants/mounts.rs | `hirsel_rt_recording_served_dir` |
-| tape/dispatch.rs | `hirsel_rt_recording_owns`, `hirsel_rt_recording_check_tasks`, `hirsel_rt_recording_active`, `hirsel_rt_recording_source`, `hirsel_rt_recording_net_rules`, `hirsel_rt_recording_exec_rules`, `hirsel_rt_recording_narrow_exec`, `hirsel_rt_recording_narrow_net` |
-| tape/helper.rs | `hirsel_rt_helper_record`, `hirsel_rt_helper_replay_args` |
-| tape/observations.rs | `hirsel_rt_recording_observe_handles`, `hirsel_rt_recording_observe_deadline` |
-| tape/retirement.rs | `hirsel_rt_recording_pool_retirement`, `hirsel_rt_recording_register_udp_retirements`, `hirsel_rt_recording_close_udp_pool`, `hirsel_rt_recording_served_udp_pools` |
-| tape/run/startup.rs | `hirsel_rt_recording_prepare_root`, `hirsel_rt_recording_finish_root` |
-| tape/typed.rs | `hirsel_rt_recording_typed_socket`, `hirsel_rt_recording_socket_parts` |
-| tape/units.rs | `hirsel_rt_recording_current_stream`, `hirsel_rt_recording_next_designation`, `hirsel_rt_recording_next_made`, `hirsel_rt_recording_conn_new`, `hirsel_rt_recording_client_new`, `hirsel_rt_recording_client_drop`, `hirsel_rt_recording_inbox_drop`, `hirsel_rt_recording_retained`, `hirsel_rt_recording_conn_freed`, `hirsel_rt_recording_send_item`, `hirsel_rt_recording_send`, `hirsel_rt_recording_cancel`, `hirsel_rt_recording_take` |
-| tape/units/crossing.rs | `hirsel_rt_recording_depart`, `hirsel_rt_recording_settle` |
-| tape/units/posted.rs | `hirsel_rt_recording_posted_new`, `hirsel_rt_recording_posted_reader`, `hirsel_rt_recording_posted_drop`, `hirsel_rt_recording_posted_publish`, `hirsel_rt_recording_posted_read`, `hirsel_rt_replay_posted_publish`, `hirsel_rt_replay_posted_read` |
-| tape/units/replay.rs | `hirsel_rt_replay_cancel`, `hirsel_rt_replay_due`, `hirsel_rt_replay_refuse_take`, `hirsel_rt_replay_diverged_take`, `hirsel_rt_replay_keep_survivors`, `hirsel_rt_replay_drain_survivors`, `hirsel_rt_replay_withdraw_wins` |
-| tape/units/replay/crossings.rs | `hirsel_rt_replay_spawn`, `hirsel_rt_replay_send` |
-| tape/units/replay/shared.rs | `hirsel_rt_recording_shared_ready`, `hirsel_rt_recording_shared_taken`, `hirsel_rt_recording_shared_ready_due`, `hirsel_rt_recording_shared_taken_due`, `hirsel_rt_recording_shared_sent`, `hirsel_rt_recording_shared_sent_due`, `hirsel_rt_recording_shared_mismatch` |
-| tape/units/shared.rs | `hirsel_rt_recording_shared_new` |
-| tape/verdict.rs | `hirsel_rt_recording_format_verdict` |
-| tape/writer.rs | `hirsel_rt_recording_flush` |

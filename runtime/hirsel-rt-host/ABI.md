@@ -195,6 +195,8 @@ to the runtime. No application-callable generic syscall operation.
    then intersect each observation with the interval advanced by elapsed
    time on the same clock. Refuse unavailable or inconsistent samples.
    Readiness, timer and wake operations use the selector imports below.
+5. **Strict opens.** Require RESOLVE_BENEATH with NO_MAGICLINKS or NO_SYMLINKS on
+   Linux, or O_RESOLVE_BENEATH with O_NOFOLLOW_ANY on Darwin. No weaker retry.
 
 ## Remaining gaps
 
@@ -205,28 +207,8 @@ to the runtime. No application-callable generic syscall operation.
   Launcher integration, mount policy and environment snapshots remain.
 * The Linux TLS test uses explicit DER trust. Other targets need native
   trust enumeration and interoperability tests.
-* The package and archive have independent tests. The compiler
-  still needs to lower the policy types and provider calls into the same
-  executable before the launcher, scheduler and replay paths can switch.
-
-## Source-to-boundary mapping
-
-The left column names source families in hirsel-rt-reactor and hirsel-rt-host.
-The middle column assigns work to Hirsel, including work outside this library.
-The right column names extra native imports beyond the calls above. Direct
-may lower libc-equivalent Linux operations to syscall6.
-
-| Source family | Hirsel responsibility | Native operations |
-| --- | --- | --- |
-| ready, reactor/{epoll,kqueue,dispatch,shared,plan,terminal}, host/{linux,darwin} | Backend probes, token and generation tables, interest masks, shared waiter lists, fairness, timeouts, wake coalescing | epoll_create1, epoll_ctl, epoll_wait, epoll_pwait2, eventfd, timerfd_create, timerfd_settime, poll, kqueue, kevent (READ, WRITE, PROC, VNODE, USER, TIMER), uname, sysconf, sysctlbyname |
-| reactor/{uring,transmit}, host/linux/{path,file}, os/write | SQ/CQ encoding, credit and buffer accounting, ring wake and cancellation, notification retirement, short writes | io_uring_setup, io_uring_register, io_uring_enter, mmap, munmap, madvise. Required SQEs are Nop, PollAdd, PollRemove, AsyncCancel, MsgRingData, Send, SendZc, RecvMulti, Read, Write, Writev, WriteFixed, Fsync, Close, OpenAt2, Statx, MkDirAt, RenameAt, UnlinkAt |
-| reactor/{tcp,socket_addr,socket_send,udp_group}, udp, tcp_allowance, net, udp_net, unix_net, os_net, host/{tcp_*,unix_*,ingress,front_rights,link_rights,handover} | Grant checks, addresses, receive queues, ancillary timestamps, UDP GRO/GSO, ECN, TCP options and pressure, shared socket handoff | socket, bind, connect, listen, accept/accept4, setsockopt, send, sendto, recv, sendmmsg, recvmmsg, ioctl, pthread_fchdir_np, proc_pidfdinfo. Use sendmsg/recvmsg loops on Darwin |
-| os_resolve, resolve, host/resolver, cred/sts | Instance-bound resolver wire, address filtering, deadlines, credential lifetimes | The launcher, Apple embedding and a raw executable with a Resolve rule use getaddrinfo/freeaddrinfo. The raw executable finds them with dlsym at its first lookup, so no shell imports them. Every other standalone start uses its inherited Unix channel at fd 4 or refuses the grant |
-| os, host_file, host_ops, host/{directory_view,linux,darwin}, os/{directory_grant,launcher_paths,entries,metadata,write} | Directory grants, protected ancestor identities, mount classification, symlink policy, enumeration, locks, charged I/O and publication | open, openat2, fstatat, fstatfs, statx, readlinkat, symlinkat, renameat, fdopendir, dirfd, readdir, closedir, flock, lseek, preadv2, pwrite, pwritev, writev, fdatasync, realpath, getcwd. Require RESOLVE_BENEATH plus NO_MAGICLINKS or NO_SYMLINKS, or Darwin O_RESOLVE_BENEATH with O_NOFOLLOW_ANY for strict opens. No weaker retry |
-| host/{exec_*,pty}, stdin*, term_restore, stop_signals, env, entry*, os/random | Child custody, helper framing, terminal restore, signal drain, process grants, random draw accounting | getuid, getresuid, getenv, unsetenv, _NSGetArgc, _NSGetArgv, _NSGetEnviron, posix_openpt, grantpt, unlockpt, isatty, tcgetattr, tcsetattr, signalfd, sigemptyset, sigfillset, sigaddset, sigdelset, pthread_sigmask, raise, getrandom, getentropy |
-| host/*/prof_sampler, reactor resource probes, kernel host services | Sampling, admission, resident memory and scheduler state | getrusage, proc_pid_rusage, gettid, pthread_threadid_np, task_threads, thread_info, thread_suspend, thread_resume, thread_get_state, mach_vm_read_overwrite, mach_port_deallocate, vm_deallocate, mach_task_self_. Linux profiling is external. mallopt, malloc_trim and test-only seccomp probes are allocator/test concerns |
-| os_tls, tls*, host/trust, secret, media, signature, scram, argon2id, sha*, crc*, crypto_packet, xxh3, zero | Profile and key policy, transcript and record scheduling, peer evidence, replay, ticket/cache lifetimes, packet framing, hashing, wiping | Provider contract below, CPU intrinsics and secure zeroization |
-| abi_*, driver_host, provider, places, port, runner_bindings, native_kit, host/compiler, recording, sim_world, work | Driver and foreign entry tables, scheduling, charging, launch metadata, compiler calls, tape encoding, simulation | Direct runtime entry, allocation, thread/park/wake and compiler exports. No operating-system shortcut for these contracts |
+* The package and archive have independent tests. The policy package is not lowered
+  into the archive.
 
 ## Provider and link requirements
 
@@ -244,21 +226,3 @@ SecCertificateCopyNotValidAfterDate, SecPolicyCreateSSL,
 SecTrustCreateWithCertificates, SecTrustSetVerifyDate,
 SecTrustSetNetworkFetchAllowed, SecTrustEvaluateWithError,
 SecTrustSetAnchorCertificates and SecTrustSetAnchorCertificatesOnly.
-
-The Rust dependency graph has more edges than libc and io-uring. The reactor
-uses hirsel-config-schema, hirsel-core-net and hirsel-core-layout. The host
-uses the reactor, hirsel-rt-kernel, hirsel-core-net, hirsel-core-ids,
-hirsel-core-layout, hirsel-compiler and optional hirsel-tape-format. Their
-Hirsel equivalents must supply native stack/spawn layout, allocation and
-task ownership, grants, ABI exports, compiler services and replay. twox-hash
-supplies XXH3, zeroize supplies wiping, and hirsel-tls, rustls, aws-lc-rs,
-rustls-native-certs and ring supply authentication and crypto. The private
-ring AES/GCM assembly imports must disappear with that backend. Key generation,
-signing, verification, key agreement, KDF and packet AEAD require existing
-verified implementations even when TLS is external. hirsel-guard,
-hirsel-test-platform and hirsel-client are test/fault-only dependencies here.
-
-The runtime kernel and core evaluator still use the reactor. Core runtime,
-launcher, CLI, operator, pack, exec helper and store retention still link the
-host. Removing those build edges requires their native consumers and provider
-contracts. A raw syscall instruction alone cannot link them.
