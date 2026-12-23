@@ -95,11 +95,13 @@ The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained, plain single-file binary archive framed in typed
 little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), format
-version `1`, reserved flags (`0`), section count, framed sections (`u16` tag,
+version `3`, reserved flags (`0`), section count, framed sections (`u16` tag,
 `u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
-covering the header and all sections. Readers accept only version `1` and refuse
+covering the header and all sections. Readers accept only version `3` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
-ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. Pre-1.0
+ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The
+refusal of another version names both versions and asks for a new capture or
+the hirsel that wrote the file. Pre-1.0
 SQLite v9 profiles are retired with no reader or migration. A `cpu_sample`
 row's `cpu` is null when the host does not report which CPU ran the sampled
 thread. Source snippets and symbol names are recorded in the archive so it can
@@ -136,7 +138,8 @@ host-stack sample in `cpu_sample` names the task and source site that called it.
 `primary_unit`, `freq_hz`, `fallback_reason`, `start_ns`, `duration_ns`,
 `samples_total`, `samples_lost`, `stacks_truncated`, `unwind_failed`,
 `unresolved_samples`, `host_root_samples`, `fiber_root_samples` and
-`kernel_samples`.
+`kernel_samples`. A capture with CPU sampling adds `cpu_scope_requested` and
+`cpu_scope_achieved`.
 
 Addresses, timestamps, run times and sample periods are stored as exact
 unsigned 64-bit little-endian integers (`u64`) in nanoseconds or event units.
@@ -218,11 +221,12 @@ weights use that row's event and period. Instruction profiles use the
 Linux sampling events default to user execution. Pass `--kernel` to
 `prof run` or `prof attach` to include kernel execution. The host's
 `perf_event_paranoid` setting or profiler capabilities such as
-`CAP_PERFMON` determine access. If perf denies kernel access, the
-profiler retries with user-only events and records the reason in
-`fallback_reason`. The summary reports `kernel_capture` as `enabled`,
-`user_only` or `unavailable`. When requested kernel samples are absent,
-the summary warns with `kernel_samples_unavailable` or `no_kernel_samples`.
+`CAP_PERFMON` determine access. `cpu_scope_requested` records what the
+events were opened to count, `user_only` or `user_and_kernel`.
+`cpu_scope_achieved` records the classes the samples turned out to hold:
+`user_only`, `user_and_kernel`, `kernel_only` or `none`. When a capture
+asked for kernel samples and has none, the summary warns with
+`no_kernel_samples`.
 
 Hardware events request `precise_ip` 2, which bounds sample skid through
 PEBS on Intel or IBS on AMD. When perf refuses a level, the profiler retries
@@ -243,7 +247,8 @@ X29. Linux also samples R11 on x86-64 and X9 on AArch64 so CFI can recover
 the caller while the interrupted frame probes its stack. The probe register
 value applies only to the interrupted frame.
 
-`stack_root` is `fiber`, `host`, `truncated`, `failed` or `kernel`. A host stack
+`stack_root` is `fiber`, `host`, `truncated`, `failed`, `kernel`,
+`contradictory` or `unknown`. A host stack
 can contain a Foreign or OS operation whose calling fiber is unreachable.
 `unwind_status` is `ok`, `fiber_root`, `truncated_stack`, `missing_cfi`,
 `unknown_mapping`, `eval_error` or `not_attempted`. An undefined return address ends the
@@ -272,12 +277,27 @@ callchain. If the stack copy ends, the importer can follow the remaining
 return addresses where CFI places both saved words in the frame record.
 Reaching the end of the callchain before a CFI root leaves the stack truncated.
 
-A sample marked as kernel by perf, or with a kernel-range IP outside user
-mappings, has a single kernel leaf and `unwind_status = 'not_attempted'`.
-It contributes to `kernel_samples` without contributing to unknown user
-mappings or unwind failures. Hotspots show `[kernel] SYMBOL` when the
-current boot's `/proc/kallsyms` can resolve the address and `[kernel]`
-otherwise. The sample keeps its original event and period.
+Each `cpu_sample` row has a `class` and the `evidence` that decided it. The
+processor mode perf recorded decides first (`perf_mode`). Without a recorded mode,
+the sampled address decides (`address`): an address in a mapping is user, and
+one in the kernel range outside every mapping is kernel. A sample that neither
+settles, or that ran in a guest, is `unknown`.
+
+A user-only event stops counting in the kernel, but the interrupt that
+reports its overflow can arrive after the processor has entered the kernel.
+Perf then records kernel mode and a kernel address for a period that counted
+user execution. That skid, and any other sample whose mode, address and
+requested scope disagree, is `contradictory`. Its period was spent, but its
+address does not say where. Asking for a higher `precise_ip` narrows skid. It
+does not rule it out, and many hosts grant only 0.
+
+A kernel sample has a single kernel leaf and `unwind_status =
+'not_attempted'`. It contributes to `kernel_samples` without contributing to
+unknown user mappings or unwind failures. Hotspots show `[kernel] SYMBOL` when
+the current boot's `/proc/kallsyms` can resolve the address and `[kernel]`
+otherwise. A contradictory sample has a single `[contradictory]` leaf, and is
+in neither `kernel_samples` nor any hotspot. Every sample keeps its original
+event and period.
 
 `symbol_tier` is `full_dwarf` for matched detached or embedded DWARF,
 `symtab_only` for ELF symbols, or `offsets_only` if only mapping-relative
@@ -600,7 +620,7 @@ would miss everything the process allocated before it.
 ## Query results
 
 `--limit` sets the row limit. It defaults to 20 rows (or 1024 per timeline track).
-Except for `prof costs` (which prints text) and `prof timeline` (which emits a plain
+Except for `prof costs` and `prof stages` (which print text) and `prof timeline` (which emits a plain
 version-1 timeline object), every profile query emits a JSON object with `quality` and
 `result`. Passing `--json` to any profile query wraps that payload in an
 `{"exit_class":"ok","result":...}` envelope. `quality` contains the
@@ -621,6 +641,29 @@ samples have truncated stacks (`stacks_truncated` divided by `samples_total`).
 Every truncated stack remains in the count. Any quality warning makes the
 verdict `degraded`.
 
+`quality.cpu_classes` gives, for each event, the samples and the summed period
+of the `total` and of each `class`: `user`, `kernel`, `contradictory` and
+`unknown`. The four classes add up to the total. `evidence` splits the same
+total into `perf_mode`, `address` and `none`. No period is dropped or
+rescaled. Skid by itself leaves the verdict alone, since a few contradictory
+samples are normal in a user-only capture.
+
+### Coverage
+
+A period is attributable when its sample is user or kernel and its leaf frame
+has a name. `prof summary` and `prof top` give the `coverage` of each event
+they rank: the `total` and `attributable` samples and periods, the
+`attributable_fraction`, the `required_fraction`, and whether the `ranking`
+is `shown` or `withheld`.
+
+A ranking needs at least half of the event's period to be attributable. Below
+half, the period that has no name outweighs every listed row together, so one
+hidden function could outrank the whole table and no order among the rows can
+be trusted. The rows are then empty, `reason` says why, and the summary warns
+with `low_cpu_coverage`. At half and above, the coverage figure shows how much
+can still be hidden. The folded, pprof and timeline exports keep every sample
+at any coverage.
+
 ### Summary and schema
 
 `prof schema` lists the profile's tables and columns. `prof summary` groups
@@ -634,7 +677,7 @@ appears as `<file>:<line>` in hotspots.
 ### Top, callers and callees
 
 `prof top` defaults to self cost and groups by definition path. Its result
-holds `event`, the sorted `rows` and `truncated`, which is true when `--limit`
+holds `event`, its `coverage`, the sorted `rows` and `truncated`, which is true when `--limit`
 dropped matching functions. `prof callers`
 and `prof callees` follow sampled stacks up to the depth selected with
 `--depth`, which defaults to 5. A selector that names no function in the capture
@@ -647,10 +690,9 @@ captures must share the same target, clock, primary event and primary unit,
 and must both be live or both be replay captures. A default `cycles`
 capture and its `cpu-clock` fallback have different primary events.
 
-The achieved kernel scope must also match. Both `user_only` and
-`unavailable` mean the capture sampled user execution only. Captures with
-`enabled` included kernel execution. A missing `kernel_capture` entry means
-the scope is unknown and compares only with another unknown scope.
+`cpu_scope_requested` must also match, and a capture without one compares only
+with another without one. Captures whose `cpu_scope_achieved` differs compare
+with a warning.
 
 Each row reports base and head sums of raw sample periods and their
 difference, head minus base. The result identifies functions found in only
@@ -1099,6 +1141,16 @@ attribution never crosses a missing boundary. `request_latency` ranks the
 requests by duration, and `tail_stage` sums the spans of the requests at or
 above the nearest-rank p99 by stage. One sync appears in the latency of
 every request it released and once in `stage_busy`.
+
+The `observation` that opens the result says whether the capture recorded
+marks, links and counters at all. Its `status` is `observed`, `partial` or
+`not_observed`. Records known to be lost are counted in `missing_records`
+before anything is attributed, and make the status `partial` and every total a
+lower bound. `stream_complete` is false when the record stream ends early or
+lacks a worker's footer, and more records than that may then be missing. When
+the status is `not_observed`, `missing_records`, `stream_complete` and every
+stage, join and counter table are null. An empty table therefore always means an observed
+zero. The text output says the same in words.
 
 `prof stages` also returns seven derived tables computed from the profile:
 

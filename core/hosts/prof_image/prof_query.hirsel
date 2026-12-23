@@ -90,6 +90,168 @@ fn require_counter(p: hprof_format.Hprof, key: String) -> Result[u64, String] {
     }
 }
 
+// --- CPU sample classes ---
+
+pub type ClassWeight {
+    samples: u64,
+    period: u64,
+}
+
+// One event's samples split two ways, by class and by what decided the class.
+// Each split adds up to `total`. `attributable` is the part of the user and
+// kernel classes whose leaf has a name.
+pub type EventClasses {
+    event: String,
+    total: ClassWeight,
+    user: ClassWeight,
+    kernel: ClassWeight,
+    contradictory: ClassWeight,
+    unknown: ClassWeight,
+    by_mode: ClassWeight,
+    by_address: ClassWeight,
+    by_neither: ClassWeight,
+    attributable: ClassWeight,
+}
+
+fn add_class(mut w: ClassWeight, period: u64) -> Result[(), String] {
+    let Some(sum) = int.checked_add(w.period, period) else {
+        return Error("CPU sample periods exceed u64")
+    }
+    w.samples += 1
+    w.period = sum
+    Ok(())
+}
+
+fn leaf_named(p: hprof_format.Hprof, callsite: u64) -> bool {
+    let Some(cs) = hprof_format.find_callsite(p, callsite) else {
+        return false
+    }
+    let Some(fr) = hprof_format.find_frame(p, cs.frame_id) else {
+        return false
+    }
+    let (label, _, _) = prof_export.frame_label(p, fr, false)
+    option.is_some(label)
+}
+
+pub fn event_classes(p: hprof_format.Hprof, event: String) -> Result[EventClasses, String] {
+    let none = ClassWeight(samples: 0, period: 0)
+    let mut out = EventClasses(
+        event: clone(event),
+        total: clone(none),
+        user: clone(none),
+        kernel: clone(none),
+        contradictory: clone(none),
+        unknown: clone(none),
+        by_mode: clone(none),
+        by_address: clone(none),
+        by_neither: clone(none),
+        attributable: clone(none),
+    )
+    let mut named: Map[u64, bool] = map.new()
+    for s in p.cpu_samples {
+        if s.event != event {
+            continue
+        }
+        add_class(mut out.total, s.period)?
+        let mut placed = false
+        match s.class {
+            hprof_format.UserClass => {
+                placed = true
+                add_class(mut out.user, s.period)?
+            },
+            hprof_format.KernelClass => {
+                placed = true
+                add_class(mut out.kernel, s.period)?
+            },
+            hprof_format.ContradictoryClass => add_class(mut out.contradictory, s.period)?,
+            hprof_format.UnknownClass => add_class(mut out.unknown, s.period)?,
+        }
+        match s.evidence {
+            hprof_format.ModeEvidence => add_class(mut out.by_mode, s.period)?,
+            hprof_format.AddressEvidence => add_class(mut out.by_address, s.period)?,
+            hprof_format.NoEvidence => add_class(mut out.by_neither, s.period)?,
+        }
+        if placed {
+            let has_name = match option.copied(map.get(named, s.callsite_id)) {
+                Some(known) => known,
+                None => {
+                    let known = leaf_named(p, s.callsite_id)
+                    map.insert(mut named, s.callsite_id, known)
+                    known
+                },
+            }
+            if has_name {
+                add_class(mut out.attributable, s.period)?
+            }
+        }
+    }
+    Ok(take out)
+}
+
+// The least share of an event's period that must be attributable before its
+// functions are ranked. Below half, what is missing outweighs every row
+// together, so it could hold any function's true place.
+const RANKING_COVERAGE: f64 = 0.5
+
+fn rankable(c: EventClasses) -> bool noalloc {
+    c.attributable.period >= c.total.period - c.attributable.period
+}
+
+fn write_weight(mut b: std.json.Builder, key: String, w: ClassWeight) {
+    std.json.builder_field_object(mut b, key)
+    std.json.builder_key(mut b, "samples")
+    prof_export.write_count(mut b, w.samples)
+    std.json.builder_key(mut b, "period")
+    prof_export.write_count(mut b, w.period)
+    std.json.end_object(mut b)
+}
+
+fn write_classes(mut b: std.json.Builder, c: EventClasses) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "event", c.event)
+    write_weight(mut b, "total", c.total)
+    std.json.builder_field_object(mut b, "class")
+    write_weight(mut b, "user", c.user)
+    write_weight(mut b, "kernel", c.kernel)
+    write_weight(mut b, "contradictory", c.contradictory)
+    write_weight(mut b, "unknown", c.unknown)
+    std.json.end_object(mut b)
+    std.json.builder_field_object(mut b, "evidence")
+    write_weight(mut b, "perf_mode", c.by_mode)
+    write_weight(mut b, "address", c.by_address)
+    write_weight(mut b, "none", c.by_neither)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+}
+
+fn write_coverage(mut b: std.json.Builder, c: EventClasses) {
+    let share = prof_export.ratio(c.attributable.period, c.total.period, 1.0)
+    std.json.begin_object(mut b)
+    write_weight(mut b, "total", c.total)
+    write_weight(mut b, "attributable", c.attributable)
+    std.json.builder_key(mut b, "attributable_fraction")
+    prof_export.write_real(mut b, share)
+    std.json.builder_key(mut b, "required_fraction")
+    std.json.builder_f64(mut b, RANKING_COVERAGE)
+    std.json.builder_field_str(
+        mut b,
+        "ranking",
+        if rankable(c) {
+            "shown"
+        } else {
+            "withheld"
+        },
+    )
+    if !rankable(c) {
+        std.json.builder_field_str(
+            mut b,
+            "reason",
+            "Less than half of this event's period can be attributed to named code, so its functions are not ranked. quality.cpu_classes shows where the rest went.",
+        )
+    }
+    std.json.end_object(mut b)
+}
+
 // --- Quality Computation ---
 
 // One quality field, typed as the profile records it. A ratio is None
@@ -114,6 +276,7 @@ pub type QualityReport {
     warnings: List[String],
     primary_event: String,
     entries: List[QualityEntry],
+    classes: List[EventClasses],
 }
 
 pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
@@ -159,14 +322,18 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
             push_unique_str(mut warnings, "evicted_cpu_samples")
         }
     }
-    if let Some(kc) = hprof_format.meta_get(p, "kernel_capture") {
-        if kc == "unavailable" {
-            push_unique_str(mut warnings, "kernel_samples_unavailable")
-        } else if kc == "enabled" {
-            if require_counter(p, "kernel_samples")? == 0 {
-                push_unique_str(mut warnings, "no_kernel_samples")
-            }
+    if hprof_format.meta_get(p, "cpu_scope_requested") == Some("user_and_kernel") {
+        if require_counter(p, "kernel_samples")? == 0 {
+            push_unique_str(mut warnings, "no_kernel_samples")
         }
+    }
+    let mut classes: List[EventClasses] = list.new()
+    for event in collect_events(p, primary) {
+        let c = event_classes(p, event)?
+        if !rankable(c) {
+            push_unique_str(mut warnings, "low_cpu_coverage")
+        }
+        list.push(mut classes, take c)
     }
     if let Some(rtc) = hprof_format.meta_u64(p, "runtime_trace_complete")? {
         if rtc == 0 {
@@ -315,6 +482,14 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
     if !has_sidecar {
         list.push(mut entries, QualityEntry(key: "sidecar_sha256", value: QualityMissing))
     }
+    list.push(
+        mut entries,
+        QualityEntry(
+            key: "stage_observation",
+            value: QualityText(prof_query_joins
+                .observation_name(prof_query_joins.stage_observation(p))),
+        ),
+    )
     if let Some(cpu_ns) = hprof_format.meta_u64(p, "profiler_cpu_ns")? {
         let wall_ns = match hprof_format.meta_u64(p, "duration_ns")? {
             Some(ns) => ns,
@@ -355,6 +530,7 @@ pub fn compute_quality(p: hprof_format.Hprof) -> Result[QualityReport, String] {
         warnings: take warnings,
         primary_event: primary,
         entries: take entries,
+        classes: take classes,
     ))
 }
 
@@ -377,6 +553,11 @@ pub fn write_quality(mut b: std.json.Builder, q: QualityReport) -> Result[(), St
             },
         }
     }
+    std.json.builder_field_array(mut b, "cpu_classes")
+    for c in q.classes {
+        write_classes(mut b, c)
+    }
+    std.json.end_array(mut b)
     std.json.builder_field_str(mut b, "verdict", q.verdict)
     std.json.builder_field_array(mut b, "warnings")
     for item in q.warnings {
@@ -407,7 +588,7 @@ pub fn compute_totals(
     let mut rows: List[TotalRow] = list.new()
     for si in 0u64 .. list.len(p.cpu_samples) {
         let s = p.cpu_samples[si]
-        if s.event != event {
+        if s.event != event || s.class == hprof_format.ContradictoryClass {
             continue
         }
         let mut seen_labels: List[String] = list.new()
@@ -517,9 +698,11 @@ fn write_total_rows(mut b: std.json.Builder, rows: List[TotalRow]) {
 }
 
 // The costliest functions of one event, at most `limit` of them;
-// `truncated` says more matched.
+// `truncated` says more matched. There are no rows when too little of the
+// event is attributable to rank.
 pub type TopResult {
     event: String,
+    coverage: EventClasses,
     rows: List[TotalRow],
     truncated: bool,
 }
@@ -554,16 +737,22 @@ pub fn query_top(
         string.push(mut msg, "\" is not in this profile")
         return Error(take msg)
     }
-    let mut rows = compute_totals(p, ev, by_inclusive, by_instance, filter)?
+    let coverage = event_classes(p, ev)?
+    let mut rows: List[TotalRow] = list.new()
+    if rankable(coverage) {
+        rows = compute_totals(p, ev, by_inclusive, by_instance, filter)?
+    }
     let truncated = list.len(rows) > limit
     list.truncate(mut rows, limit)
-    Ok(TopResult(event: take ev, rows: take rows, truncated: truncated))
+    Ok(TopResult(event: take ev, coverage: take coverage, rows: take rows, truncated: truncated))
 }
 
 // The machine view of a top result.
 pub fn write_top(mut b: std.json.Builder, t: TopResult) {
     std.json.begin_object(mut b)
     std.json.builder_field_str(mut b, "event", t.event)
+    std.json.builder_key(mut b, "coverage")
+    write_coverage(mut b, t.coverage)
     std.json.builder_key(mut b, "rows")
     write_total_rows(mut b, t.rows)
     std.json.builder_field_bool(mut b, "truncated", t.truncated)
@@ -1284,18 +1473,20 @@ pub fn write_peak_mem(mut b: std.json.Builder, m: PeakMemResult) {
 
 // --- Query 1: Summary ---
 
-// The costliest functions of one event.
+// The costliest functions of one event, or none when too little of it is
+// attributable to rank.
 pub type Hotspot {
     event: String,
+    coverage: EventClasses,
     rows: List[TotalRow],
 }
 
-// At most five rows per event and per section, with each runtime section
-// present only when the capture recorded it.
+// At most five rows per event and per section. `stages` says when the capture
+// did not observe any; the other runtime sections are absent.
 pub type SummaryResult {
     hotspots: List[Hotspot],
     memory: Option[PeakMemResult],
-    stages: Option[prof_query_joins.StagesResult],
+    stages: prof_query_joins.StagesResult,
     units: Option[prof_query_joins.UnitsResult],
     losses: Option[prof_query_joins.LossesResult],
 }
@@ -1311,21 +1502,20 @@ pub fn query_summary(p: hprof_format.Hprof, limit: u64) -> Result[SummaryResult,
     }
     let q = compute_quality(p)?
     let mut hotspots: List[Hotspot] = list.new()
-    for ev in collect_events(p, q.primary_event) {
-        let mut rows = compute_totals(p, ev, false, false, "*")?
+    for c in q.classes {
+        let mut rows: List[TotalRow] = list.new()
+        if rankable(c) {
+            rows = compute_totals(p, c.event, false, false, "*")?
+        }
         list.truncate(mut rows, lim)
-        list.push(mut hotspots, Hotspot(event: clone(ev), rows: take rows))
+        list.push(mut hotspots, Hotspot(event: clone(c.event), coverage: clone(c), rows: take rows))
     }
     let memory = if option.is_some(hprof_format.meta_get(p, "mem_mode")) {
         Some(query_peak_mem(p, lim)?)
     } else {
         None
     }
-    let stages = if list.len(p.stage_intervals) > 0 || list.len(p.runtime_counters) > 0 {
-        Some(prof_query_joins.query_stages_summary(p, lim)?)
-    } else {
-        None
-    }
+    let stages = prof_query_joins.query_stages_summary(p, lim)?
     let units = if list.len(p.unit_times) > 0 || list.len(p.unit_state_slices) > 0 {
         Some(prof_query_joins.query_units(p, lim)?)
     } else {
@@ -1353,14 +1543,18 @@ pub fn write_summary(mut b: std.json.Builder, s: SummaryResult) {
         write_total_rows(mut b, h.rows)
     }
     std.json.end_object(mut b)
+    std.json.builder_field_object(mut b, "coverage")
+    for h in s.hotspots {
+        std.json.builder_key(mut b, h.event)
+        write_coverage(mut b, h.coverage)
+    }
+    std.json.end_object(mut b)
     if let Some(m) = s.memory {
         std.json.builder_key(mut b, "memory")
         write_peak_mem(mut b, m)
     }
-    if let Some(st) = s.stages {
-        std.json.builder_key(mut b, "stages")
-        prof_query_joins.write_stages(mut b, st)
-    }
+    std.json.builder_key(mut b, "stages")
+    prof_query_joins.write_stages(mut b, s.stages)
     if let Some(u) = s.units {
         std.json.builder_key(mut b, "units")
         prof_query_joins.write_units(mut b, u)

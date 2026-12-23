@@ -804,8 +804,10 @@ fn push_cpu_sample(
     period: u64,
     stack_root: String,
     unwind_status: String,
+    class: (hprof_format.SampleClass, hprof_format.ClassEvidence),
     callsite_id: u64,
 ) {
+    let (sample_class, evidence) = class
     let sid = list.len(b.hprof.cpu_samples) + 1
     list.push(
         mut b.hprof.cpu_samples,
@@ -821,11 +823,82 @@ fn push_cpu_sample(
             period: period,
             stack_root: clone(stack_root),
             unwind_status: clone(unwind_status),
+            class: sample_class,
+            evidence: evidence,
         ),
     )
 }
 
-fn kernel_frame(label: String) -> SampleFrame {
+// Only a sample whose place is known is unwound. A contradictory one keeps its
+// period under one label, and a guest's address names nothing here.
+fn push_perf_sample(
+    mut b: prof_import.ProfileBuilder,
+    mut tr: Tracker,
+    mut notes: SourceNotes,
+    imgs: ImageSet,
+    ks: procfs.KernelSymbols,
+    kernel_requested: bool,
+    time: u64,
+    thread: u64,
+    cpu: Option[u32],
+    samp: record.Sample,
+) -> Result[(), String] {
+    let side = perf_policy.address_side(
+        imgs.main.arch,
+        option.is_some(find_active_map(tr.maps, samp.pc)),
+        samp.pc,
+    )
+    let class = perf_policy.classify(samp.mode, side, kernel_requested)
+    let place: (List[SampleFrame], String, String) = match class {
+        (
+            hprof_format.KernelClass,
+            _,
+        ) => (
+            [labelled_frame(procfs.kernel_label(ks, samp.pc), "kernel")],
+            "kernel",
+            "not_attempted",
+        ),
+        (
+            hprof_format.ContradictoryClass,
+            _
+        ) => ([labelled_frame("[contradictory]", "unknown")], "contradictory", "not_attempted"),
+        (
+            hprof_format.UnknownClass,
+            hprof_format.ModeEvidence
+        ) => (
+            [SampleFrame(mapping_id: None, rel_pc: None, symbol: default_symbolized())],
+            "unknown",
+            "not_attempted",
+        ),
+        _ => unwind_sample_stack(
+            mut tr,
+            imgs.main,
+            imgs.aux,
+            samp.pc,
+            samp.registers,
+            samp.stack,
+            samp.callers,
+        )?,
+    }
+    let (frames, root, status) = place
+    let site = callsite_of(mut b, mut notes, frames)
+    push_cpu_sample(
+        mut b,
+        time,
+        thread,
+        cpu,
+        samp.pc,
+        samp.event.name,
+        samp.period,
+        root,
+        status,
+        class,
+        site,
+    )
+    Ok(())
+}
+
+fn labelled_frame(label: String, kind: String) -> SampleFrame {
     SampleFrame(
         mapping_id: None,
         rel_pc: None,
@@ -834,7 +907,7 @@ fn kernel_frame(label: String) -> SampleFrame {
                 def_path: None,
                 instance: clone(label),
                 name: clone(label),
-                kind: clone("kernel"),
+                kind: clone(kind),
             )),
             file: None,
             line: None,
@@ -935,6 +1008,7 @@ fn rolling_profile(
         page: 0,
     )
     let mut notes = new_source_notes()
+    let no_symbols = procfs.KernelSymbols(entries: list.new())
     let mut b = prof_import.new_builder(bundle.pid)
     b.hprof.meta = take meta
     let complete = option.is_some(runtime)
@@ -1074,49 +1148,18 @@ fn rolling_profile(
                                     Some(c) => Some(int.truncate(c)),
                                     None => None
                                 }
-                                if samp.kernel {
-                                    let kframes: List[SampleFrame] = [kernel_frame("[kernel]")]
-                                    let site = callsite_of(mut b, mut notes, kframes)
-                                    push_cpu_sample(
-                                        mut b,
-                                        rec.time,
-                                        th_id,
-                                        cpu32,
-                                        samp.pc,
-                                        samp.event.name,
-                                        samp.period,
-                                        "kernel",
-                                        "not_attempted",
-                                        site,
-                                    )
-                                } else {
-                                    let (
-                                        sframes,
-                                        sroot,
-                                        sstatus,
-                                    ) = unwind_sample_stack(
-                                        mut tr,
-                                        imgs.main,
-                                        imgs.aux,
-                                        samp.pc,
-                                        samp.registers,
-                                        samp.stack,
-                                        samp.callers,
-                                    )?
-                                    let site = callsite_of(mut b, mut notes, sframes)
-                                    push_cpu_sample(
-                                        mut b,
-                                        rec.time,
-                                        th_id,
-                                        cpu32,
-                                        samp.pc,
-                                        samp.event.name,
-                                        samp.period,
-                                        sroot,
-                                        sstatus,
-                                        site,
-                                    )
-                                }
+                                push_perf_sample(
+                                    mut b,
+                                    mut tr,
+                                    mut notes,
+                                    imgs,
+                                    no_symbols,
+                                    false,
+                                    rec.time,
+                                    th_id,
+                                    cpu32,
+                                    samp,
+                                )?
                             }
                         },
                     }
@@ -1133,7 +1176,7 @@ fn rolling_profile(
                 }
                 string.push(mut fallback, "perf lost mapping or thread records")
             }
-            hprof_format.meta_set(mut b.hprof.meta, "kernel_capture", "user_only", false)
+            hprof_format.meta_set(mut b.hprof.meta, "cpu_scope_requested", "user_only", false)
         }
         close_all_mappings(mut b, mut tr, cut)
         close_all_threads(mut b, mut tr, cut)

@@ -176,10 +176,12 @@ test argument activates the live native controls on x86-64. The first
 three exercise source validation and the automatic remark sidecar
 independently of runtime observations.
 
-With the diagnostic kit, `hirsel prof run PACKAGE --no-cpu --out run.hprof`
+With the diagnostic kit, `hirsel prof run PACKAGE --out run.hprof`
 supplies a private `HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to
 the child. Ambient settings cannot redirect the file. Guard marker calls
-with `if prof.enabled()`. Use `prof stages run.hprof --json` to inspect
+with `if prof.enabled()`. `PACKAGE` must take `Tasks` and grant it in its
+manifest `program`, as `tools/prof/tests/markers` does. Without it `prof stages`
+says the stages were not observed. Use `prof stages run.hprof --json` to inspect
 intervals and counter totals, and `prof units run.hprof --json` for unit
 states and scheduling. The `markers` test exercises three local requests,
 three cross-Unit requests, exact allocation counts for marked operations
@@ -197,7 +199,7 @@ takes 260 bytes of the record buffer, so 8 MiB holds about 16,000 operations.
 The same marks answer where the operation's time went:
 
 ```sh
-hirsel prof run PACKAGE --no-cpu --out run.hprof
+hirsel prof run PACKAGE --out run.hprof
 hirsel prof stages run.hprof --json | jq '.result.result | .interval_usage, .stage_usage'
 hirsel prof units run.hprof --json | jq .result.result.task_waits
 ```

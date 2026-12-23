@@ -1958,7 +1958,51 @@ pub type StagesDetail {
     post_release: prof_post_release.PostReleaseReport,
 }
 
+// Whether the capture recorded marks, links and counters at all. Only an
+// observed capture can report a zero. `Partial` counts the records known to be
+// lost. In `Broken` the stream also ends early or lacks a worker, so more than
+// that count may be missing.
+pub type Observation: key = NotObserved | Observed | Partial(u64) | Broken(u64)
+
+pub fn stage_observation(p: hprof_format.Hprof) -> Observation {
+    observation_with_ledger(p, derive_loss_ledger(p))
+}
+
+fn observation_with_ledger(p: hprof_format.Hprof, ledger: List[LossLedgerRow]) -> Observation {
+    let recorded = !list.is_empty(p.stage_intervals)
+        || !list.is_empty(p.runtime_counters)
+        || !list.is_empty(p.entity_links)
+    if hprof_format.meta_get(p, "joins_enabled") != Some("1") && !recorded {
+        return NotObserved
+    }
+    let mut broken = false
+    let mut missing = 0u64
+    for r in ledger {
+        if r.source == "stream" {
+            broken = true
+        } else if r.source == "writer" || r.source == "footer" {
+            missing = int.saturating_add(missing, r.count)
+        }
+    }
+    if broken {
+        Broken(missing)
+    } else if missing > 0 {
+        Partial(missing)
+    } else {
+        Observed
+    }
+}
+
+pub fn observation_name(o: Observation) -> String {
+    match o {
+        NotObserved => "not_observed",
+        Observed => "observed",
+        Partial(_) | Broken(_) => "partial",
+    }
+}
+
 pub type StagesResult {
+    observation: Observation,
     join_window_ns: Option[u64],
     request_latency: RequestLatency,
     limits: prof_export.Table[StageLimit],
@@ -2302,6 +2346,7 @@ fn query_stages_core(
         None
     }
     Ok(StagesResult(
+        observation: observation_with_ledger(p, ledger),
         join_window_ns: join_win,
         request_latency: RequestLatency(
             requests: closed_req,
@@ -2335,10 +2380,88 @@ pub fn query_stages(p: hprof_format.Hprof, limit: u64) -> Result[StagesResult, S
     query_stages_core(p, limit, true)
 }
 
+fn write_observation(mut b: std.json.Builder, o: Observation) {
+    std.json.builder_field_object(mut b, "observation")
+    std.json.builder_field_str(mut b, "status", observation_name(o))
+    std.json.builder_key(mut b, "missing_records")
+    match o {
+        NotObserved => std.json.builder_null(mut b),
+        Observed => prof_export.write_count(mut b, 0),
+        Partial(n) | Broken(n) => prof_export.write_count(mut b, n),
+    }
+    std.json.builder_key(mut b, "stream_complete")
+    match o {
+        NotObserved => std.json.builder_null(mut b),
+        Broken(_) => std.json.builder_bool(mut b, false),
+        _ => std.json.builder_bool(mut b, true),
+    }
+    std.json.end_object(mut b)
+}
+
+fn write_nulls(mut b: std.json.Builder, names: List[String]) {
+    for name in names {
+        std.json.builder_key(mut b, name)
+        std.json.builder_null(mut b)
+    }
+}
+
+// What the capture did not observe is null, never an empty table.
 pub fn write_stages(mut b: std.json.Builder, s: StagesResult) {
+    let observed = s.observation != NotObserved
     std.json.begin_object(mut b)
+    write_observation(mut b, s.observation)
     std.json.builder_key(mut b, "join_window_ns")
     prof_export.write_optional_count(mut b, s.join_window_ns)
+    if observed {
+        write_stage_tables(mut b, s)
+    } else {
+        write_nulls(mut b, ["request_latency", "limits", "durations", "tail_stages", "counters"])
+    }
+    std.json.builder_key(mut b, "losses")
+    write_ledger(mut b, s.losses)
+    if let Some(d) = s.detail {
+        std.json.builder_key(mut b, "resource_totals")
+        write_resource_totals(mut b, d.resource_totals)
+        if observed {
+            write_stage_detail(mut b, d)
+        } else {
+            write_nulls(
+                mut b,
+                [
+                    "linked_waits",
+                    "interval_costs",
+                    "stage_allocations",
+                    "interval_allocations",
+                    "stage_usage",
+                    "interval_usage",
+                    "post_release",
+                ],
+            )
+        }
+    }
+    std.json.end_object(mut b)
+}
+
+fn write_stage_detail(mut b: std.json.Builder, d: StagesDetail) {
+    if let Some(waits) = d.linked_waits {
+        std.json.builder_key(mut b, "linked_waits")
+        write_linked_waits(mut b, waits)
+    }
+    std.json.builder_key(mut b, "interval_costs")
+    write_interval_costs(mut b, d.interval_costs)
+    std.json.builder_key(mut b, "stage_allocations")
+    write_stage_allocations(mut b, d.stage_allocations)
+    std.json.builder_key(mut b, "interval_allocations")
+    write_interval_allocations(mut b, d.interval_allocations)
+    std.json.builder_key(mut b, "stage_usage")
+    write_stage_usage(mut b, d.stage_usage)
+    std.json.builder_key(mut b, "interval_usage")
+    write_interval_usage(mut b, d.interval_usage)
+    std.json.builder_key(mut b, "post_release")
+    prof_post_release.write_post_release(mut b, d.post_release)
+}
+
+fn write_stage_tables(mut b: std.json.Builder, s: StagesResult) {
     std.json.builder_field_object(mut b, "request_latency")
     std.json.builder_key(mut b, "requests")
     prof_export.write_count(mut b, s.request_latency.requests)
@@ -2440,27 +2563,56 @@ pub fn write_stages(mut b: std.json.Builder, s: StagesResult) {
             prof_export.write_real(mut out, r.per_request)
         },
     )
-    std.json.builder_key(mut b, "losses")
-    write_ledger(mut b, s.losses)
-    if let Some(d) = s.detail {
-        if let Some(waits) = d.linked_waits {
-            std.json.builder_key(mut b, "linked_waits")
-            write_linked_waits(mut b, waits)
-        }
-        std.json.builder_key(mut b, "resource_totals")
-        write_resource_totals(mut b, d.resource_totals)
-        std.json.builder_key(mut b, "interval_costs")
-        write_interval_costs(mut b, d.interval_costs)
-        std.json.builder_key(mut b, "stage_allocations")
-        write_stage_allocations(mut b, d.stage_allocations)
-        std.json.builder_key(mut b, "interval_allocations")
-        write_interval_allocations(mut b, d.interval_allocations)
-        std.json.builder_key(mut b, "stage_usage")
-        write_stage_usage(mut b, d.stage_usage)
-        std.json.builder_key(mut b, "interval_usage")
-        write_interval_usage(mut b, d.interval_usage)
-        std.json.builder_key(mut b, "post_release")
-        prof_post_release.write_post_release(mut b, d.post_release)
+}
+
+fn counted(n: u64, word: String) -> String {
+    if n == 1 {
+        "1 \(word)"
+    } else {
+        "\(n) \(word)s"
     }
-    std.json.end_object(mut b)
+}
+
+/// The same result for a person to read. Missing records come before any total
+/// they could have changed.
+pub fn stages_text(s: StagesResult) -> String {
+    let mut out = match s.observation {
+        NotObserved => return "Stages and joins: not observed. The capture recorded no marks, links or counters, so this says nothing about how many there were.\n`hirsel prof run` records them when its kit was staged with the diagnostic tasks shell and the program declares Tasks. See tools/prof/README.md.\n",
+        Observed => "Stages and joins: observed, with no records missing.\n",
+        Partial(
+            n,
+        ) => "Stages and joins: partly observed. \(counted(n, "record")) known to be missing, so every total below is a lower bound.\n",
+        Broken(
+            n,
+        ) => "Stages and joins: partly observed. The record stream is incomplete, with at least \(counted(n, "record")) missing, so every total below is a lower bound.\n",
+    }
+    let stages = s.durations.total
+    let shown = list.len(s.durations.rows)
+    if stages == 0 {
+        string.push(mut out, "\nNo stage was recorded.\n")
+    } else {
+        string.push(mut out, "\n\(counted(stages, "stage"))\n")
+    }
+    for d in s.durations.rows {
+        string.push(
+            mut out, "  \(d.stage) (\(d.entity_kind)): \(counted(d.intervals, "interval")), \(counted(d.items, "item")), \(counted(d.bytes, "byte")), \(d.total_ns) ns\n",
+        )
+        if d.boundary_intervals > 0 {
+            string.push(
+                mut out, "    \(counted(d.boundary_intervals, "more interval")) without both ends, not in these totals\n",
+            )
+        }
+    }
+    if s.counters.total == 0 {
+        string.push(mut out, "\nNo counter was recorded.\n")
+    } else {
+        string.push(mut out, "\n\(counted(s.counters.total, "counter"))\n")
+    }
+    for c in s.counters.rows {
+        string.push(mut out, "  \(c.counter): \(c.total)\n")
+    }
+    if stages > shown || s.counters.total > list.len(s.counters.rows) {
+        string.push(mut out, "\nSome rows are not shown. Raise --limit for the rest.\n")
+    }
+    take out
 }

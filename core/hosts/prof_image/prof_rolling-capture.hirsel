@@ -50,7 +50,7 @@ type CaptureBundle {
     main_exe_file: String,
     sidecar_file: String,
     fallback: String,
-    kernel_capture: String,
+    scope_requested: String,
     events: List[CaptureEvent],
     kallsyms_file: String,
     obs_file: String,
@@ -136,7 +136,7 @@ fn decode_capture_bundle(take raw: Bytes) -> Result[CaptureBundle, String] {
     let main_exe_file = cap_text(mut c)?
     let sidecar_file = cap_text(mut c)?
     let fallback = cap_text(mut c)?
-    let kernel_capture = cap_text(mut c)?
+    let scope_requested = cap_text(mut c)?
     let event_count = cap_len(mut c)?
     if event_count == 0 {
         return Error("capture bundle names no event")
@@ -259,7 +259,7 @@ fn decode_capture_bundle(take raw: Bytes) -> Result[CaptureBundle, String] {
         main_exe_file: take main_exe_file,
         sidecar_file: take sidecar_file,
         fallback: take fallback,
-        kernel_capture: take kernel_capture,
+        scope_requested: take scope_requested,
         events: take events,
         kallsyms_file: take kallsyms_file,
         obs_file: take obs_file,
@@ -367,16 +367,6 @@ fn load_aux_image(d: Dir, spec: CaptureAux, arch: object.Arch) -> Option[image.I
     match image.parse(raw, local, false, Some(arch)) {
         Ok(img) => Some(take img),
         Error(_) => None,
-    }
-}
-
-fn kernel_address(arch: object.Arch, pc: u64) -> bool noalloc {
-    match arch {
-        object.X86_64 => {
-            pc >= 0xff00000000000000 && !(pc >= 0xffffffffff600000 && pc < 0xffffffffff601000)
-        },
-        object.Aarch64 => pc >= 0xfff0000000000000,
-        object.Other => false,
     }
 }
 
@@ -525,6 +515,7 @@ fn capture_record(
     mut notes: SourceNotes,
     imgs: ImageSet,
     ks: procfs.KernelSymbols,
+    kernel_requested: bool,
     rec: record.Record,
 ) -> Result[(), String] {
     if let record.LostKind(n) = rec.kind {
@@ -546,54 +537,18 @@ fn capture_record(
                 Some(v) => Some(int.truncate(v)),
                 None => None
             }
-            let in_kernel = samp.kernel
-                || (
-                    kernel_address(imgs.main.arch, samp.pc)
-                        && option.is_none(find_active_map(tr.maps, samp.pc))
-                )
-            if in_kernel {
-                let frames: List[SampleFrame] = [kernel_frame(procfs.kernel_label(ks, samp.pc))]
-                let site = callsite_of(mut b, mut notes, frames)
-                push_cpu_sample(
-                    mut b,
-                    rec.time,
-                    th,
-                    cpu,
-                    samp.pc,
-                    samp.event.name,
-                    samp.period,
-                    "kernel",
-                    "not_attempted",
-                    site,
-                )
-            } else {
-                let (
-                    frames,
-                    root,
-                    status,
-                ) = unwind_sample_stack(
-                    mut tr,
-                    imgs.main,
-                    imgs.aux,
-                    samp.pc,
-                    samp.registers,
-                    samp.stack,
-                    samp.callers,
-                )?
-                let site = callsite_of(mut b, mut notes, frames)
-                push_cpu_sample(
-                    mut b,
-                    rec.time,
-                    th,
-                    cpu,
-                    samp.pc,
-                    samp.event.name,
-                    samp.period,
-                    root,
-                    status,
-                    site,
-                )
-            }
+            push_perf_sample(
+                mut b,
+                mut tr,
+                mut notes,
+                imgs,
+                ks,
+                kernel_requested,
+                rec.time,
+                th,
+                cpu,
+                samp,
+            )?
         },
         record.MappingKind(m) => apply_mapping(mut b, mut tr, imgs, m, rec.time)?,
         record.CommKind(name, exec) => {
@@ -702,7 +657,16 @@ fn capture_walked(
         ("host", "ok")
     }
     let site = callsite_of(mut b, mut notes, frames)
-    push_cpu_sample(mut b, rec.ts, th, None, leaf, "cpu-clock", period, root, status, site)
+    let class = perf_policy.classify(
+        record.NoMode,
+        perf_policy.address_side(
+            imgs.main.arch,
+            option.is_some(find_active_map(tr.maps, leaf)),
+            leaf,
+        ),
+        false,
+    )
+    push_cpu_sample(mut b, rec.ts, th, None, leaf, "cpu-clock", period, root, status, class, site)
     Ok(())
 }
 
@@ -1810,6 +1774,7 @@ fn assemble_capture(
         hprof_format.meta_set(mut b.hprof.meta, e.key, e.value, e.is_u64)
     }
 
+    let kernel_requested = bundle.scope_requested == "user_and_kernel"
     let mut snapshot_due = option.is_some(bundle.snapshot)
     if string.byte_len(bundle.perf_file) > 0 {
         let mut f = std.file.open(d, bundle.perf_file, Read)
@@ -1836,7 +1801,7 @@ fn assemble_capture(
                         }
                     }
                 }
-                capture_record(mut b, mut tr, mut notes, imgs, ks, rec)?
+                capture_record(mut b, mut tr, mut notes, imgs, ks, kernel_requested, rec)?
             }
         }
         let _ = std.file.close(take f)
@@ -1889,8 +1854,13 @@ fn assemble_capture(
     close_all_threads(mut b, mut tr, bundle.end_ns)
     attribute_host_samples(mut b.hprof)
 
-    if string.byte_len(bundle.kernel_capture) > 0 {
-        hprof_format.meta_set(mut b.hprof.meta, "kernel_capture", bundle.kernel_capture, false)
+    if string.byte_len(bundle.scope_requested) > 0 {
+        hprof_format.meta_set(
+            mut b.hprof.meta,
+            "cpu_scope_requested",
+            bundle.scope_requested,
+            false,
+        )
     }
     if string.byte_len(bundle.perf_file) > 0 {
         hprof_format.meta_set(mut b.hprof.meta, "precise_ip", precise_levels(bundle.events), false)
