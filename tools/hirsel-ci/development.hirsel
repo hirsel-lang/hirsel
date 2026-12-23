@@ -1,0 +1,781 @@
+// Development evidence for one candidate against an explicit base. Unlike the test gate, a
+// recorded native pass counts here, and is always reported apart from executions.
+
+type Law {
+    name: String,
+    live: bool,
+    dir: bool
+}
+
+type Reads {
+    path: String,
+    test: Option[String]
+}
+
+type Choice {
+    dir: String,
+    why: String,
+    // None runs every test. Otherwise only these tests can read a changed path.
+    only: Option[List[Reads]]
+}
+
+type Tally {
+    executed: u64,
+    reused: u64,
+    refusals: u64
+}
+
+fn read_grants(mut out: List[Reads], doc: Doc, id: Id, test: Option[String]) -> Result[(), String] {
+    let node = source.hdata.node(doc, id)
+    if node.kind == source.hdata.CALL {
+        if named(doc, node, "ReadOnlyDir") || named(doc, node, "ReadOnlyDirView") {
+            let path = text_value(doc, source.hdata.child(doc, id, 0))?
+            list.push(mut out, Reads(path: take path, test: clone(test)))
+            return Ok(())
+        }
+    }
+    for i in 0u32 .. node.count {
+        read_grants(mut out, doc, source.hdata.child(doc, id, i), test)?
+    }
+    Ok(())
+}
+
+fn tests_node(doc: Doc) -> Result[Option[Id], String] {
+    let found = source.hdata.field(doc, source.hdata.root(), "tests") ?=> |_| "duplicate tests"
+    let Some(opt) = found else {
+        return Ok(None)
+    }
+    if source.hdata.node(doc, opt).count != 1 {
+        return Ok(None)
+    }
+    Ok(Some(source.hdata.child(doc, opt, 0)))
+}
+
+// The read-only directories a package's tests receive, and the one test a run names.
+fn test_reads(doc: Doc) -> Result[List[Reads], String] {
+    let mut out: List[Reads] = []
+    let Some(tests) = tests_node(doc)? else {
+        return Ok(take out)
+    }
+    if let Some(grants) = source.hdata.field(doc, tests, "grants") ?=> |_| "duplicate grants" {
+        read_grants(mut out, doc, grants, None)?
+    }
+    if let Some(runs) = source.hdata.field(doc, tests, "runs") ?=> |_| "duplicate runs" {
+        for i in 0u32 .. source.hdata.node(doc, runs).count {
+            let row = source.hdata.child(doc, runs, i)
+            if source.hdata.node(doc, row).count != 2 {
+                return Error("invalid test run")
+            }
+            let test = text_value(doc, source.hdata.child(doc, row, 0))?
+            read_grants(mut out, doc, source.hdata.child(doc, row, 1), Some(take test))?
+        }
+    }
+    Ok(take out)
+}
+
+fn refusal_cases(doc: Doc) -> Result[u64, String] {
+    let Some(tests) = tests_node(doc)? else {
+        return Ok(0)
+    }
+    let Some(rows) = source.hdata.field(doc, tests, "refusals") ?=> |_| "duplicate refusals" else {
+        return Ok(0)
+    }
+    if source.hdata.node(doc, rows).count != 1 {
+        return Ok(0)
+    }
+    Ok(int.widen(source.hdata.node(doc, source.hdata.child(doc, rows, 0)).count))
+}
+
+// Only a parameter can carry a live capability into a test. Any type but these may be a
+// directory.
+fn takes_directory(raw: Bytes, tokens: List[source.lex.Token], start: u64) -> bool {
+    let mut at = start
+    while at + 1 < list.len(tokens) && !source.lex.spelled(raw, tokens[at].span, ")") {
+        if source.lex.spelled(raw, tokens[at].span, ":") {
+            let mut known = false
+            for ty in [
+                "Tasks",
+                "Clock",
+                "Random",
+                "Stdin",
+                "Stdout",
+                "Stderr",
+                "Telemetry",
+                "Net",
+                "Env",
+                "Exec",
+            ] {
+                known = known || source.lex.spelled(raw, tokens[at + 1].span, ty)
+            }
+            if !known {
+                return true
+            }
+        }
+        at += 1
+    }
+    false
+}
+
+fn module_laws(mut laws: List[Law], prefix: String, raw: Bytes) -> Result[(), String] {
+    let mut names: List[String] = []
+    for law in laws {
+        list.push(mut names, clone(law.name))
+    }
+    let old = list.len(names)
+    collect_laws(mut names, prefix, raw)?
+    let tokens = source.lex.scan_source(raw, list.len(raw))
+        ?=> |e| "invalid test source at \(e.span.start)"
+    let n = list.len(tokens)
+    let mut next = old
+    for i in 0u64 .. n {
+        if i + 3 >= n
+            || !source.lex.spelled(raw, tokens[i].span, "@")
+            || !source.lex.spelled(raw, tokens[i + 1].span, "test") {
+            continue
+        }
+        let mut at = i + 2
+        while at < n && !source.lex.spelled(raw, tokens[at].span, "(") {
+            at += 1
+        }
+        if at + 1 >= n || next >= list.len(names) {
+            return Error("incomplete @test in \(prefix)")
+        }
+        let live = !source.lex.spelled(raw, tokens[at + 1].span, ")")
+        let dir = live && takes_directory(raw, tokens, at + 1)
+        list.push(mut laws, Law(name: clone(names[next]), live: live, dir: dir))
+        next += 1
+    }
+    if next != list.len(names) {
+        return Error("incomplete @test in \(prefix)")
+    }
+    Ok(())
+}
+
+// Every @test the manifest's own rows reach. An untracked row would escape the change plan.
+fn required_laws(
+    root: Dir,
+    files: List[String],
+    dir: String,
+    doc: Doc,
+) -> Result[List[Law], String] waits {
+    let id = source.hdata.root()
+    let name = field_text(doc, id, "name")?
+    let version = field_text(doc, id, "version")?
+    let Some((major, _)) = string.split_once(version, ".") else {
+        return Error("no major version")
+    }
+    let Some(tests) = tests_node(doc)? else {
+        return Error("no tests in \(name)")
+    }
+    let mut rows = module_rows(doc, tests, "sources")?
+    for row in module_rows(doc, id, "sources")? {
+        list.push(mut rows, clone(row))
+    }
+    let mut laws: List[Law] = []
+    for (file, module) in rows {
+        if !std.path.is_valid(file) {
+            return Error("invalid source \(file)")
+        }
+        let path = relative(dir, file)?
+        if !list.contains(files, path) {
+            return Error("untracked source \(path)")
+        }
+        module_laws(mut laws, "\(name)@\(major)/\(module)", load(root, path)?)?
+    }
+    if list.is_empty(laws) {
+        return Error("no @test declarations in \(dir)")
+    }
+    Ok(take laws)
+}
+
+fn read_path(dir: String, path: String) -> Option[String] {
+    if string.starts_with(path, "/") {
+        return None
+    }
+    if let Some(fixture) = test_fixture(dir) {
+        if let Some((name, at)) = string.split_once(fixture, "=") {
+            if name == path {
+                return Some(clone(at))
+            }
+        }
+    }
+    let base = if string.starts_with(path, "..") {
+        clone(dir)
+    } else {
+        "."
+    }
+    match relative(base, path) {
+        Ok(at) => Some(take at),
+        Error(_) => Some("."),
+    }
+}
+
+fn read_change(dir: String, reads: List[Reads], changes: List[String]) -> List[(Reads, String)] {
+    let mut hits: List[(Reads, String)] = []
+    for item in reads {
+        let Some(at) = read_path(dir, item.path) else {
+            continue
+        }
+        for file in changes {
+            if file == at || under(file, at) {
+                list.push(mut hits, (clone(item), clone(file)))
+                break
+            }
+        }
+    }
+    hits
+}
+
+// The graph gives a change to its nearest package only and skips retired file types. Name
+// every enclosing package too, since it can embed or read the same file.
+fn enclosing(g: Graph, changes: List[String]) -> List[String] {
+    let mut out = clone(changes)
+    for file in changes {
+        for p in g.nodes {
+            if under(file, p.dir) {
+                add(mut out, "\(p.dir)/.")
+            }
+        }
+    }
+    out
+}
+
+fn choose(g: Graph, changes: List[String], reads: List[(String, List[Reads])]) -> List[Choice] {
+    let selected = affected(g, enclosing(g, changes))
+    let mut global: Option[String] = None
+    for file in changes {
+        if !list.is_empty(g.nodes) && list.len(affected(g, [clone(file)])) == list.len(g.nodes) {
+            global = Some(clone(file))
+            break
+        }
+    }
+    let mut out: List[Choice] = []
+    for p in g.nodes {
+        if list.contains(selected, p.dir) {
+            let mut why = "workspace input"
+            for dep in p.deps {
+                if list.contains(selected, dep) {
+                    why = "client of \(dep)"
+                    break
+                }
+            }
+            if let Some(file) = view global {
+                why = "global input \(file)"
+            }
+            for file in changes {
+                if under(file, p.dir) {
+                    why = "changed \(file)"
+                    break
+                }
+            }
+            list.push(mut out, Choice(dir: clone(p.dir), why: take why, only: None))
+            continue
+        }
+        for (dir, items) in reads {
+            if dir != p.dir {
+                continue
+            }
+            let hits = read_change(dir, items, changes)
+            if list.is_empty(hits) {
+                continue
+            }
+            let mut only: List[Reads] = []
+            for (item, _) in hits {
+                list.push(mut only, clone(item))
+            }
+            let (item, file) = hits[0]
+            list.push(
+                mut out,
+                Choice(
+                    dir: clone(dir),
+                    why: "tests read \(item.path), changed \(file)",
+                    only: Some(take only),
+                ),
+            )
+        }
+    }
+    out
+}
+
+fn chosen_laws(laws: List[Law], only: Option[List[Reads]]) -> List[Law] {
+    let Some(items) = only else {
+        return clone(laws)
+    }
+    let mut out: List[Law] = []
+    for law in laws {
+        for item in items {
+            if law.dir && (item.test == None || item.test == Some(clone(law.name))) {
+                list.push(mut out, clone(law))
+                break
+            }
+        }
+    }
+    out
+}
+
+// The installed kit was built without this change, so no test here can judge it.
+fn kit_input(g: Graph, file: String) -> bool {
+    if under(file, "core/core") || under(file, "compiler") || under(file, "runtime") {
+        return true
+    }
+    for p in g.nodes {
+        if !under(file, p.dir) {
+            continue
+        }
+        for other in g.nodes {
+            if list.contains(other.tools, p.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn unprovable(
+    h: Host,
+    g: Graph,
+    p: Package,
+    approved: List[String],
+) -> Result[Option[String], String] waits {
+    let root = workspace(g, p.dir)
+    if staged_root(root) || nested_standalone(g, root) {
+        return Ok(Some("needs a staged copy of \(root)"))
+    }
+    if !list.is_empty(unresolved(g, [clone(p.dir)], true)) {
+        return Ok(Some("has unresolved inputs"))
+    }
+    let lock = relative(root, "hirsel.lock")?
+    if result.is_err(std.dir.stat(h.root, lock)) {
+        return Ok(Some(
+            "needs hirsel lock \(root) --offline --package-store \(package_store(root))",
+        ))
+    }
+    if !p.tests {
+        return Ok(None)
+    }
+    if list.contains(p.test_grants, "Exec") {
+        return Ok(Some("tests need an installed kit"))
+    }
+    if let Some(fixture) = test_fixture(p.dir) {
+        if string.contains(fixture, "=\(INPUTS)/") {
+            return Ok(Some("tests need a generated fixture"))
+        }
+    }
+    for grant in p.test_grants {
+        let kind = if string.starts_with(grant, "Foreign=") {
+            "Foreign"
+        } else {
+            clone(grant)
+        }
+        if needs_approval(kind) && !list.contains(approved, kind) {
+            return Ok(Some("tests need --grant \(kind)"))
+        }
+    }
+    Ok(None)
+}
+
+fn reused_row(row: std.json.Json) -> bool {
+    let Ok(ms) = std.json.f64_field(row, "original_wall_ms") else {
+        return false
+    }
+    let Ok(None) = std.json.opt_f64_field(row, "wall_ms") else {
+        return false
+    }
+    ms >= 0.0
+}
+
+fn executed_row(row: std.json.Json) -> bool {
+    let Ok(ms) = std.json.f64_field(row, "wall_ms") else {
+        return false
+    }
+    ms >= 0.0 && std.json.u64_field(row, "status") == Ok(0)
+}
+
+// Require exactly the planned laws. A live law must execute. Recorded passes stay separate.
+fn development_verdict(report: String, laws: List[Law], refusals: u64) -> Result[Tally, String] {
+    region r {
+        let doc = std.json.parse(r, report) ?=> |_| "invalid test JSON"
+        if std.json.u64_field(doc, "v") != Ok(2)
+            || std.json.text_field(doc, "command") != Ok("test") {
+            return Error("expected a v2 test report")
+        }
+        let body = std.json.object_field(doc, "result") ?=> |_| "missing test report"
+        if std.json.bool_field(body, "passed") != Ok(true) {
+            return Error("test report did not pass")
+        }
+        let Ok(Arr(rows)) = std.json.array_field(body, "tests") else {
+            return Error("missing test rows")
+        }
+        let mut wanted: Map[String, bool] = map.new()
+        for law in laws {
+            map.insert(mut wanted, clone(law.name), law.live)
+        }
+        let mut tally = Tally(executed: 0, reused: 0, refusals: 0)
+        for row in rows {
+            let name = std.json.text_field(row, "definition") ?=> |_| "missing test name"
+            if std.json.bool_field(row, "passed") != Ok(true) {
+                return Error("failed \(name)")
+            }
+            for flag in ["timed_out", "incomplete", "not_run", "skipped", "stale"] {
+                if std.json.bool_field(row, flag) == Ok(true) {
+                    return Error("\(flag): \(name)")
+                }
+            }
+            let origin = std.json.text_field(row, "source") ?=> |_| "no verdict for \(name)"
+            if std.json.bool_field(row, "refusal") == Ok(true) {
+                let issues = std.json.array_field(row, "failures")
+                    ?=> |_| "missing refusal verdict for \(name)"
+                if origin != "checked" || std.json.array_len(issues) != Some(0) {
+                    return Error("invalid refusal verdict for \(name)")
+                }
+                tally.refusals += 1
+                continue
+            }
+            let Some(live) = map.remove(mut wanted, name) else {
+                return Error("unplanned or repeated test \(name)")
+            }
+            if origin == "executed" && executed_row(row) {
+                tally.executed += 1
+            } else if origin == "cached" && !live && reused_row(row) {
+                tally.reused += 1
+            } else {
+                return Error("no usable verdict for \(name)")
+            }
+        }
+        for law in laws {
+            if map.contains(wanted, law.name) {
+                return Error("missing required test \(law.name)")
+            }
+        }
+        if tally.executed + tally.reused == 0 {
+            return Error("no required tests")
+        }
+        if tally.refusals != refusals {
+            return Error("checked \(tally.refusals) refusal cases, expected \(refusals)")
+        }
+        let summary = std.json.object_field(body, "summary") ?=> |_| "missing test summary"
+        for (
+            field,
+            expected,
+        ) in [
+            ("passed", tally.executed + tally.refusals),
+            ("cached", tally.reused),
+            ("failed", 0u64),
+            ("timed_out", 0u64),
+            ("incomplete", 0u64),
+            ("not_run", 0u64),
+        ] {
+            let count = std.json.u64_field(summary, field) ?=> |_| "missing test count: \(field)"
+            if count != expected {
+                return Error("test summary \(field)=\(count), expected \(expected)")
+            }
+        }
+        Ok(tally)
+    }
+}
+
+// Native selection for the same laws. The compiler's inventory must agree with the sources.
+fn listed_laws(report: String, laws: List[Law]) -> Result[(), String] {
+    region r {
+        let doc = std.json.parse(r, report) ?=> |_| "invalid test listing"
+        let body = std.json.object_field(doc, "result") ?=> |_| "missing test listing"
+        if std.json.text_field(body, "mode") != Ok("list")
+            || std.json.bool_field(body, "complete") != Ok(true) {
+            return Error("incomplete test listing")
+        }
+        let Ok(Arr(rows)) = std.json.array_field(body, "tests") else {
+            return Error("missing listed tests")
+        }
+        let mut wanted: Map[String, ()] = map.new()
+        for law in laws {
+            map.insert(mut wanted, clone(law.name), ())
+        }
+        for row in rows {
+            let name = std.json.text_field(row, "definition") ?=> |_| "missing listed test"
+            if option.is_none(map.remove(mut wanted, name)) {
+                return Error("the source inventory lacks \(name)")
+            }
+        }
+        for law in laws {
+            if map.contains(wanted, law.name) {
+                return Error("the native listing lacks \(law.name)")
+            }
+        }
+        Ok(())
+    }
+}
+
+fn missing_needs(needs: List[String], planned: List[Law]) -> List[String] {
+    let mut out: List[String] = []
+    for need in needs {
+        let mut found = false
+        for law in planned {
+            found = found || law.name == need
+        }
+        if !found {
+            add(mut out, need)
+        }
+    }
+    out
+}
+
+fn base_commit(h: Host, rev: String) -> Result[String, String] waits {
+    if rev == "" || string.starts_with(rev, "-") || string.contains(rev, "..") {
+        return Error("expected one base commit")
+    }
+    let row = child(
+        h,
+        "git",
+        ["log", "-1", "--no-show-signature", "--format=%H", clone(rev), "--"],
+    )?
+    let id = string.trim(row)
+    if id == "" || string.contains(id, "\n") {
+        return Error("no base commit \(rev)")
+    }
+    Ok(clone(id))
+}
+
+fn test_words(p: Package, root: String, tail: List[String]) -> List[String] {
+    let mut words: List[String] = ["test", clone(p.dir), "--frozen", "--package-store"]
+    list.push(mut words, package_store(root))
+    if let Some(fixture) = test_fixture(p.dir) {
+        list.push(mut words, "--fixture")
+        list.push(mut words, take fixture)
+    }
+    for word in tail {
+        list.push(mut words, clone(word))
+    }
+    words
+}
+
+fn run_laws(
+    h: Host,
+    g: Graph,
+    p: Package,
+    all: List[Law],
+    laws: List[Law],
+    refusals: u64,
+) -> Result[Tally, String] waits {
+    let root = workspace(g, p.dir)
+    listed_laws(child(h, "hirsel", test_words(p, root, ["--all", "--list", "--json"]))?, all)?
+    let mut total = Tally(executed: 0, reused: 0, refusals: 0)
+    let mut pending = refusals
+    // A grant on the command line forces every selected test to execute, so grant-free laws
+    // run apart from live ones.
+    for live in [false, true] {
+        let mut part: List[Law] = []
+        for law in laws {
+            if law.live == live {
+                list.push(mut part, clone(law))
+            }
+        }
+        if list.is_empty(part) {
+            continue
+        }
+        let mut words: List[String] = ["--all", "--json", "-j", "4", "--test-timeout", "300"]
+        for law in part {
+            list.push(mut words, "--exact")
+            list.push(mut words, clone(law.name))
+        }
+        if live {
+            for grant in p.test_grants {
+                list.push(mut words, "--grant")
+                list.push(mut words, clone(grant))
+            }
+        }
+        if pending > 0 {
+            list.push(mut words, "--refusals")
+        }
+        let report = child(h, "hirsel", test_words(p, root, words))?
+        let tally = development_verdict(report, part, pending)?
+        pending = 0
+        if !live && tally.executed > 0 {
+            show(
+                h, "\(p.dir): \(tally.executed) grant-free tests had no recorded pass for these inputs",
+            )?
+        }
+        if live {
+            show(h, "\(p.dir): \(tally.executed) tests take a capability and always execute")?
+        }
+        total.executed += tally.executed
+        total.reused += tally.reused
+        total.refusals += tally.refusals
+    }
+    Ok(total)
+}
+
+fn development(
+    h: Host,
+    mut checkout: Checkout,
+    files: List[String],
+    argv: List[String],
+) -> Result[(), String] waits {
+    let usage = "dev plan|run BASE [--grant Fs|Net|Telemetry|Foreign]... [--need DEFINITION]..."
+    if list.len(argv) < 3 || (argv[1] != "plan" && argv[1] != "run") {
+        return Error(take usage)
+    }
+    let mut approved: List[String] = []
+    let mut needs: List[String] = []
+    let mut i = 3u64
+    while i < list.len(argv) {
+        if i + 1 >= list.len(argv) {
+            return Error(take usage)
+        }
+        if argv[i] == "--grant" && needs_approval(argv[i + 1]) {
+            add(mut approved, argv[i + 1])
+        } else if argv[i] == "--need" && argv[i + 1] != "" {
+            add(mut needs, argv[i + 1])
+        } else {
+            return Error(take usage)
+        }
+        i += 2
+    }
+    let base = base_commit(h, argv[2])?
+    let changes = paths(
+        h,
+        ["diff", "--merge-base", "--no-renames", "--name-only", "-z", clone(base), "--"],
+    )?
+    show(h, "base \(base) changed=\(list.len(changes))")?
+    if list.is_empty(changes) {
+        return Error("no changes against \(base)")
+    }
+
+    let g = read_graph(h, mut checkout, files)?
+    let mut reads: List[(String, List[Reads])] = []
+    for p in g.nodes {
+        if p.tests {
+            let items = test_reads(document(h.root, relative(p.dir, "hirsel.hdata")?)?)?
+            if !list.is_empty(items) {
+                list.push(mut reads, (clone(p.dir), items))
+            }
+        }
+    }
+    let mut gaps: List[String] = []
+    for file in changes {
+        if kit_input(g, file) {
+            list.push(mut gaps, "\(file): the installed kit does not contain this change")
+        }
+    }
+    let mut compiled: List[String] = []
+    let mut work: List[(Package, List[Law], List[Law], u64)] = []
+    let mut planned: List[Law] = []
+    for choice in choose(g, changes, reads) {
+        show(h, "select \(choice.dir): \(choice.why)")?
+        for p in g.nodes {
+            if p.dir != choice.dir {
+                continue
+            }
+            let blocked = unprovable(h, g, p, approved)?
+            if option.is_none(choice.only) {
+                if let Some(why) = view blocked {
+                    list.push(mut gaps, "\(p.dir): \(why)")
+                    continue
+                }
+                list.push(mut compiled, clone(p.dir))
+            }
+            if !p.tests {
+                show(h, "  no tests declared")?
+                continue
+            }
+            let doc = document(h.root, relative(p.dir, "hirsel.hdata")?)?
+            match required_laws(h.root, files, p.dir, doc) {
+                Error(why) => list.push(mut gaps, "\(p.dir): \(why)"),
+                Ok(all) => {
+                    let laws = chosen_laws(all, choice.only)
+                    if list.is_empty(laws) {
+                        show(h, "  no test with that grant takes a directory, so none can read it")?
+                        continue
+                    }
+                    if let Some(why) = view blocked {
+                        list.push(mut gaps, "\(p.dir): \(why)")
+                        continue
+                    }
+                    let refusals = if option.is_none(choice.only) {
+                        refusal_cases(doc)?
+                    } else {
+                        0u64
+                    }
+                    let mut live = 0u64
+                    for law in laws {
+                        list.push(mut planned, clone(law))
+                        if law.live {
+                            live += 1
+                        }
+                    }
+                    show(
+                        h, "  tests=\(list.len(laws)) of \(list.len(all)) live=\(live) refusals=\(refusals)",
+                    )?
+                    list.push(mut work, (clone(p), clone(all), take laws, refusals))
+                },
+            }
+        }
+    }
+    let mut names: List[String] = []
+    for gate in gate_registry() {
+        if option.is_some(gate_home(gate)) && relevant(gate, changes) {
+            list.push(mut names, gate_name(gate))
+        }
+    }
+    show(h, "gates \(joined(names))")?
+    for need in missing_needs(needs, planned) {
+        list.push(mut gaps, "\(need): required test is not in this plan")
+    }
+    for gap in gaps {
+        show(h, "uncovered \(gap)")?
+    }
+    show(
+        h, "plan compiled=\(list.len(compiled)) tested=\(list.len(work)) tests=\(list.len(planned)) gates=\(list.len(names)) uncovered=\(list.len(gaps))",
+    )?
+    if argv[1] == "plan" {
+        if !list.is_empty(gaps) {
+            return Error("incomplete plan")
+        }
+        return Ok(())
+    }
+    if !list.is_empty(missing_needs(needs, planned)) {
+        return Error("a required test is not in this plan")
+    }
+
+    let mut failed: List[String] = []
+    if !list.is_empty(compiled) {
+        for mode in ["fmt", "lint", "check"] {
+            if let Error(why) = gates(h, mode, g, compiled, approved, true, false) {
+                list.push(mut failed, "\(mode): \(why)")
+            }
+        }
+    }
+    let mut total = Tally(executed: 0, reused: 0, refusals: 0)
+    for (p, all, laws, refusals) in work {
+        match run_laws(h, g, p, all, laws, refusals) {
+            Error(why) => list.push(mut failed, "\(p.dir): \(why)"),
+            Ok(tally) => {
+                show(
+                    h, "pass \(p.dir) executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)",
+                )?
+                total.executed += tally.executed
+                total.reused += tally.reused
+                total.refusals += tally.refusals
+            },
+        }
+    }
+    let mut list_arg = string.new()
+    string.join(mut list_arg, names, ",")
+    if let Error(
+        why,
+    ) = specialized(h, mut checkout, files, ["gate", take list_arg, "--base", clone(base)]) {
+        list.push(mut failed, take why)
+    }
+    for why in failed {
+        show(h, "fail \(why)")?
+    }
+    show(
+        h, "dev executed=\(total.executed) reused=\(total.reused) refusals=\(total.refusals) failed=\(list.len(failed)) uncovered=\(list.len(gaps))",
+    )?
+    if !list.is_empty(failed) {
+        return Error("development checks failed")
+    }
+    if !list.is_empty(gaps) {
+        return Error("development evidence is incomplete")
+    }
+    Ok(())
+}

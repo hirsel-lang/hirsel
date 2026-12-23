@@ -139,6 +139,8 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   The compiler source, source-laws, read-source, check-library, format, core-diag, registry-check
   and cli-args suites also require one executed result for every declared
   test. The runner reads the staged manifests and lexes their test sources.
+* `dev plan BASE` and `dev run BASE` serve development before landing. See
+  [development runs](#development-runs).
 * `verify-clean --report` prints all findings and exits successfully after a complete scan.
   `verify-clean` lists and refuses tracked Rust sources, Cargo manifests
   and locks, BUCK files, Starlark modules, Buck configuration, the retired
@@ -146,6 +148,45 @@ tools/hirsel-ci/build.sh workspace target/ci-laws
   The scan covers active workflows and native templates.
   It checks the index, including staged additions. It does not inspect
   ignored build outputs or prove that arbitrary scripts cannot launch tools.
+
+## Development runs
+
+`dev plan BASE` prints what a change needs and exits unsuccessfully if something cannot be
+checked here. `dev run BASE` prints the same plan and then runs it. Run it before landing
+and again after a rebase, outside any landing lock.
+
+```bash
+git add NEW_FILES
+hirsel_ci dev plan origin/main --grant Fs
+hirsel_ci dev run origin/main --grant Fs --need local/hirsel_ci@1/main/NAME
+```
+
+`BASE` is one commit. The change is the working tree against its merge base with `HEAD`,
+with deletions and both ends of a rename. Untracked files are not part of it, so a manifest
+row naming one is reported as uncovered.
+
+* Packages follow `affected`. A change also selects every package whose directory encloses it.
+  Selected packages get formatting, lock, check and test runs. Each line names the
+  changed file, client edge or global input that selected it.
+* A package whose tests hold a `ReadOnlyDir` over a changed path runs only the tests that can
+  receive it. A test qualifies unless every parameter is a known capability other than a
+  directory.
+* The relevant gates are those a workflow runs.
+* Required tests come from the manifest's sources. The native listing must agree with them,
+  and the report must hold exactly one passing row for each. `--need DEFINITION` also fails the
+  run, before any check starts, unless the plan includes that test.
+* Tests without parameters run without grants, so Hirsel can reuse a recorded pass. Its key covers
+  the retained code, toolchain, target, grants and limits. An unrelated rebase keeps the pass and a
+  changed input does not. There is no other result cache. Tests with parameters always execute.
+* `executed` counts tests that ran now. `reused` counts recorded passes and is never fresh
+  evidence. The `test` command and the gates still accept only executions.
+
+A run also exits unsuccessfully when part of its plan is `uncovered`: a grant that is not
+approved, tests that need an Exec policy, a staged copy or a generated fixture, a missing
+lock (the plan prints the command that writes it),
+or a change that the installed kit was built without (`core/core`, toolchain libraries,
+`compiler/` and `runtime/`). Check those parts with the commands above or a kit built from the
+candidate.
 
 ## Inputs and locks
 
