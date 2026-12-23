@@ -313,6 +313,16 @@ static uint8_t unreachable(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// A lookup thread may outlive its run and still own a descriptor, so a standalone run gets its
+// own process.
+static void alone(Word *input, Entry entry) {
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (!pid) _exit(hirsel_core_os_run(input, 0, entry));
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && !WEXITSTATUS(status));
+}
+
 int main(void) {
     char patterns[] = "*.test,2001:db8:0:0:0:0:0:1";
     Word rules[][11] = {
@@ -331,12 +341,10 @@ int main(void) {
     char granted[] = "alpha.test,absent.test,again.test,*.wild.test", any[] = "*";
     Word named[][11] = {{3, [4]=(Word)granted, [5]=sizeof granted - 1}};
     Word solo[40] = {1048576, [5]=518, [7]=(Word)params, [8]=3, [9]=(Word)named, [10]=1};
-    assert(!hirsel_core_os_run(solo, 0, standalone));
-    queries = 0;
+    alone(solo, standalone);
     named[0][4] = (Word)any;
     named[0][5] = 1;
-    assert(!hirsel_core_os_run(solo, 0, standalone_any));
-    queries = 0;
+    alone(solo, standalone_any);
     Word tasks[] = {9,0};
     Word sim[40] = {1048576, [5]=512, [7]=(Word)tasks, [8]=1};
     assert(!hirsel_core_os_run(sim, 0, served));

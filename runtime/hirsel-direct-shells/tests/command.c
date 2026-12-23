@@ -62,7 +62,10 @@ _Static_assert(sizeof(Command) == 104, "host command operand");
 #define SIGNALLED(n) (256 | (n))
 
 #ifdef __linux__
-#define PROTECTED_SCRIPT "; grep -E 'NoNewPrivs|Sig(Blk|Ign)' /proc/$$/status"
+// The shell reads its own state before it starts a child, because dash changes its signal mask
+// around each one.
+#define PROTECTED_SCRIPT \
+    "while read -r l; do case $l in NoNewPrivs*|SigBlk*|SigIgn*) echo \"$l\"; esac; done </proc/$$/status; "
 #define PROTECTED_TEXT "SigBlk:\t0000000000000000\nSigIgn:\t0000000000000000\nNoNewPrivs:\t1\n"
 #else
 #define PROTECTED_SCRIPT ""
@@ -218,13 +221,13 @@ static void streams(Word ctx) {
     int file = open("caller", O_RDWR | O_CREAT | O_TRUNC, 0600);
     assert(file >= 0 && dup2(file, 1) == 1);
     char script[512], data[256] = {0};
-    snprintf(script, sizeof script, "read x; echo \"in:$x\"; (: <&%d) || umask%s", leaked, PROTECTED_SCRIPT);
+    snprintf(script, sizeof script, "read x; echo \"in:$x\"; %s(: <&%d) || umask", PROTECTED_SCRIPT, leaked);
     proc = ok(start(ctx, SHELL, script, (Options){.in = DISCARD, .err = DISCARD}, pipes));
     assert(!pipes[0] && !pipes[1] && !pipes[2]);
     assert(!wait_for(ctx, proc));
     assert(dup2(saved, 1) == 1 && !close(saved) && !close(leaked));
     assert(pread(file, data, sizeof data - 1, 0) > 0 && !close(file));
-    assert(!strcmp(data, "in:\n0027\n" PROTECTED_TEXT));
+    assert(!strcmp(data, "in:\n" PROTECTED_TEXT "0027\n"));
 }
 
 static Word now(void) {
