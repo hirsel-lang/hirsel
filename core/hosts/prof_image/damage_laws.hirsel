@@ -100,6 +100,11 @@ fn read_everything(p: hprof_format.Hprof, events: List[String]) -> Reading {
     }
     seen(mut refused, "pprof", take pprof)
     seen(mut refused, "folded", take folded)
+    if option.is_some(hprof_format.meta_get(p, "mem_mode")) {
+        for line in memory_reported(p) {
+            list.push(mut lines, clone(line))
+        }
+    }
     for line in refused {
         list.push(mut lines, clone(line))
     }
@@ -255,6 +260,48 @@ fn full_syn(seed: u64) -> Syn {
     t
 }
 
+// The memory records of an exact replay, or of a program that watched itself, and nothing lost.
+fn memory_syn(seed: u64, live: bool) -> Syn {
+    let mut t = random_syn(seed, 5, ["cpu-clock"])
+    list.clear(mut t.losses)
+    let mut r = Rng(state: seed)
+    let blocks = random_blocks(mut r, mut t, 14, !live, 1)
+    t.live = live
+    if live {
+        t.memory = "sampled"
+        note_blocks(
+            mut r,
+            mut t,
+            blocks,
+            scoped fn(at: u64) -> u64 {
+                at
+            },
+        )
+        let mut figures: Map[String, u64] = map.new()
+        let first = tick(mut t, blocks[list.len(blocks) / 2].start + 1)
+        let last = tick(mut t, t.end)
+        note_resident(mut r, mut t, mut figures, blocks, 0, first, None)
+        note_resident(mut r, mut t, mut figures, blocks, 1, last, None)
+    } else {
+        t.memory = "exact"
+        let (at, size) = peak_of(blocks)
+        let end = t.end
+        let mut left = 0u64
+        for b in blocks {
+            left += option.unwrap_or(size_at(b, end), 0)
+        }
+        let peaks: List[
+            SynPeak,
+        ] = [
+            SynPeak(metric: 1, scope: 0, at, size),
+            SynPeak(metric: 0, scope: 5, at, size: size + 5),
+            SynPeak(metric: 1, scope: 0, at: end, size: left),
+        ]
+        note_replay(mut r, mut t, blocks, peaks)
+    }
+    t
+}
+
 type Placed {
     from: u64,
     to: u64,
@@ -384,14 +431,24 @@ fn all_kept(broken: Map[String, String]) {
 @test
 fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
     let mut broken: Map[String, String] = map.new()
-    for seed in 1u64 .. 3 {
-        let t = full_syn(seed)
+    let traces: List[
+        (String, Syn),
+    ] = [
+        ("tasks 1", full_syn(1)),
+        ("tasks 2", full_syn(2)),
+        ("replay", memory_syn(1, false)),
+        ("live memory", memory_syn(2, true)),
+    ]
+    for (name, t) in traces {
         for form in ["run", "runtime", "rolling"] {
+            if form == "rolling" && !string.is_empty(t.memory) {
+                continue
+            }
             let good = syn_files(t, shape_of(form))
             let whole = result
-                .unwrap(reading(tasks, "seed \(seed) \(form)", clone(good), form, t.events))
+                .unwrap(reading(tasks, "\(name) \(form)", clone(good), form, t.events))
             if whole.verdict != "healthy" {
-                map.insert(mut broken, "undamaged \(form)", lines_text(whole.warnings))
+                map.insert(mut broken, "undamaged \(name) \(form)", lines_text(whole.warnings))
                 continue
             }
             for r in placed_obs(good[2].1) {
@@ -402,7 +459,7 @@ fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
                         continue
                     }
                     files[2].1 = bad
-                    let label = "seed \(seed) \(form) record at byte \(r.from) of kind \(r.kind) \(how)"
+                    let label = "\(name) \(form) record at byte \(r.from) of kind \(r.kind) \(how)"
                     let got = reading(tasks, label, take files, form, t.events)
                     // Where the program's files are mapped and when the stream closed are not
                     // figures, so damage there may leave every figure as it was.
@@ -413,7 +470,7 @@ fn damage_to_any_runtime_record_is_refused_or_marked(tasks: Tasks) waits {
                             }
                         }
                     }
-                    keeps_the_promise(mut broken, "\(how) \(r.kind) \(form)", label, got)
+                    keeps_the_promise(mut broken, "\(how) \(r.kind) \(name) \(form)", label, got)
                 }
             }
         }
@@ -711,6 +768,133 @@ fn no_crash(
             map.insert(mut broken, clone(why), clone(label))
         }
     }
+}
+
+// `wait` gives a low byte of 0 and an exit code, or a signal and whether it left a core.
+// The launcher marks one it has seen with bit 32.
+@test
+fn a_programs_end_is_told_or_refused(tasks: Tasks) waits {
+    let seen = 1u64 << 32
+    let t = full_syn(1)
+    let good = syn_files(t, shape_of("staged"))
+    for (
+        word,
+        key,
+        value,
+    ) in [
+        (seen, "exit_status", "0"),
+        (seen | 1 << 8, "exit_status", "1"),
+        (seen | 101 << 8, "exit_status", "101"),
+        (seen | 255 << 8, "exit_status", "255"),
+        (seen | 9, "exit_signal", "9"),
+        (seen | 11 | 128, "exit_signal", "11"),
+    ] {
+        let mut files = clone(good)
+        put_at(mut files[4].1, 72, 8, word)
+        let p = result.unwrap(imported(tasks, take files, "staged", t.events))
+        assert(hprof_format.meta_get(p, key) == Some(clone(value)))
+    }
+    // Never seen, seen without its mark, stopped, continued, both kinds at once, and one more.
+    let bad: List[
+        u64,
+    ] = [0, 256, 1 << 31, 1 << 33, seen | 0x137f, seen | 0xffff, seen | 0x109, seen | 1 << 16]
+    let live = syn_files(t, shape_of("exit"))
+    let mut accepted: Map[String, String] = map.new()
+    for word in bad {
+        for form in ["staged", "exit"] {
+            let mut files = syn_files(t, shape_of(form))
+            put_at(mut files[4].1, 72, 8, word)
+            if result.is_ok(imported(tasks, take files, form, t.events)) {
+                map.insert(mut accepted, "\(form) end \(word)", "accepted")
+            }
+        }
+    }
+    // A window cut while the program runs has no end to tell.
+    for (word, held) in [(0u64, true), (seen, false), (seen | 9, false)] {
+        let mut files = clone(live)
+        put_at(mut files[4].1, 72, 8, word)
+        let mut cuts: Bytes = []
+        put_all(mut cuts, 8, [t.end, 1])
+        list.push(mut files, ("cuts", take cuts))
+        if result.is_ok(imported(tasks, take files, "cut", t.events)) != held {
+            map.insert(mut accepted, "cut end \(word)", "misjudged")
+        }
+    }
+    all_kept(accepted)
+}
+
+// The launcher adds up what it writes, and a hardware counter runs beside the samples.
+@test
+fn a_launchers_totals_must_match_its_samples(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let mut t = full_syn(1)
+    t.events = ["cycles"]
+    let mut sampled = 0u64
+    for s in t.samples {
+        sampled += s.period
+    }
+    for form in ["staged", "exit"] {
+        let good = syn_files(t, shape_of(form))
+        let whole = result.unwrap(reading(tasks, form, clone(good), form, t.events))
+        assert(whole.verdict == "healthy")
+        for (
+            what,
+            word,
+            value,
+        ) in [
+            ("no samples stated", 19u64, 0u64),
+            ("one unit fewer stated", 19u64, sampled - 1),
+            ("one unit more stated", 19u64, sampled + 1),
+            ("nothing counted", 23u64, 0u64),
+            ("under half counted", 23u64, sampled / 2 - 1),
+            ("counter never ran", 25u64, 0u64),
+            ("no rate", 18u64, 0u64),
+            ("another processor", 7u64, 1u64),
+            ("allocations nobody asked for", 11u64, 24u64),
+        ] {
+            let mut files = clone(good)
+            put_at(mut files[4].1, 8 * word, 8, value)
+            let label = "\(form) with \(what)"
+            let got = reading(tasks, label, take files, form, t.events)
+            keeps_the_promise(mut broken, clone(label), label, got)
+        }
+    }
+    all_kept(broken)
+}
+
+// The program is file 11 and its library file 12, wherever a capture names them.
+@test
+fn a_changed_module_identity_never_moves_time_to_another_module(tasks: Tasks) waits {
+    let mut broken: Map[String, String] = map.new()
+    let t = full_syn(1)
+    for form in ["run", "attach", "rolling", "staged", "exit"] {
+        let good = syn_files(t, shape_of(form))
+        let whole = result.unwrap(reading(tasks, form, clone(good), form, t.events))
+        let mut changed = 0u64
+        for which in 3u64 .. list.len(good) {
+            for at in 0u64 .. int.saturating_sub(list.len(good[which].1), 7) {
+                let was = le_at(good[which].1, at, 8)
+                if was != 11 && was != 12 {
+                    continue
+                }
+                changed += 1
+                for value in [0u64, 13u64, 23 - was] {
+                    let mut files = clone(good)
+                    put_at(mut files[which].1, at, 8, value)
+                    let label = "\(form) \(good[which].0) byte \(at) file \(was) as \(value)"
+                    let got = reading(tasks, label, take files, form, t.events)
+                    if let Ok(same) = got {
+                        if same.lines == whole.lines {
+                            continue
+                        }
+                    }
+                    keeps_the_promise(mut broken, "\(form) \(good[which].0)", label, got)
+                }
+            }
+        }
+        assert(changed >= 2)
+    }
+    all_kept(broken)
 }
 
 // The first record of each kind, with every eight bytes of it in turn at the ends of what

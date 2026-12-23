@@ -199,6 +199,9 @@ fn lookup_thread_name(tr: Tracker, tid: u32) -> String {
 
 // Import::load_image: the vDSO by name, then the main executable by identity,
 // then a slab host's anonymous text, then a staged image by identity.
+//
+// One file has one identity. A mapping with the identity of one image and the path of another
+// contradicts itself, so it names neither.
 fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
     if m.path == "[vdso]" {
         for i in 0u64 .. list.len(imgs.aux) {
@@ -211,7 +214,11 @@ fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
     let id = record.mapping_identity(m)
     if let Some(mid) = id {
         if mid == imgs.main_id {
-            return 1
+            return if names_another(imgs, m.path, None) {
+                0
+            } else {
+                1
+            }
         }
     }
     if let Some(si) = imgs.slab {
@@ -227,11 +234,29 @@ fn match_image_slot(imgs: ImageSet, m: record.Mapping) -> u64 {
                 && a.dev_major == mid.dev_major
                 && a.dev_minor == mid.dev_minor
                 && a.inode == mid.inode {
-                return i + 2
+                return if names_another(imgs, m.path, Some(i)) {
+                    0
+                } else {
+                    i + 2
+                }
             }
         }
     }
     0
+}
+
+fn names_another(imgs: ImageSet, path: String, own: Option[u64]) -> bool {
+    if let Some(i) = own {
+        if imgs.aux[i].path == path {
+            return false
+        }
+    }
+    for i in 0u64 .. list.len(imgs.aux) {
+        if imgs.aux[i].inode != 0 && imgs.aux[i].path == path {
+            return true
+        }
+    }
+    false
 }
 
 fn push_mapping_row(
@@ -912,6 +937,19 @@ fn push_perf_sample(
     Ok(())
 }
 
+// `target` names no processor when the capture does not say what it ran on.
+fn runs_on(arch: object.Arch, target: String) -> bool {
+    match arch {
+        object.X86_64 => !string.starts_with(target, "aarch64"),
+        object.Aarch64 => !string.starts_with(target, "x86_64"),
+        _ => true,
+    }
+}
+
+fn misstated_samples(held: u64, taken: u64) -> String {
+    "the kernel samples stand for \(held), but the launcher took samples for \(taken)"
+}
+
 fn labelled_frame(label: String, kind: String) -> SampleFrame {
     SampleFrame(
         mapping_id: None,
@@ -992,6 +1030,11 @@ fn rolling_profile(
         inode: bundle.main_inode,
     )
     let arch = main_img.arch
+    if !runs_on(arch, bundle.target) {
+        return Error(
+            "the program's image is not for the \(bundle.target) it is said to have run on",
+        )
+    }
 
     // Load any auxiliary images staged by the supervisor
     let mut aux_imgs: List[LoadedAux] = list.new()
@@ -1074,6 +1117,8 @@ fn rolling_profile(
         }
         let mut tr = new_tracker()
         let mut lifetime_lost = 0u64
+        let mut held = 0u64
+        let mut to_the_end = true
         if bundle.cpu_enabled && bundle.cpu_is_linux {
             let mut ordered = clone(bundle.perf_records)
             std.list.sort_stable(
@@ -1093,6 +1138,7 @@ fn rolling_profile(
             for pi in 0u64 .. list.len(ordered) {
                 let raw_rec = ordered[pi]
                 if raw_rec.time > cut {
+                    to_the_end = false
                     break
                 }
                 if raw_rec.time < bundle.start_ns {
@@ -1152,6 +1198,7 @@ fn rolling_profile(
                             }
                         },
                         record.SampleKind(samp) => {
+                            held = add_recorded(held, samp.period)?
                             if rec.pid == int.widen(bundle.pid) {
                                 let tid32: u32 = int.truncate(rec.tid)
                                 let th_id = open_or_update_thread(
@@ -1180,6 +1227,11 @@ fn rolling_profile(
                             }
                         },
                     }
+                }
+            }
+            if let Some(taken) = hprof_format.meta_u64(b.hprof, "cpu_period_sampled")? {
+                if held > taken || (held < taken && to_the_end && bundle.cpu_evicted == 0) {
+                    return Error(misstated_samples(held, taken))
                 }
             }
             hprof_format.meta_set(

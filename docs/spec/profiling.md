@@ -120,6 +120,20 @@ sample's event period once per function on that chain, even when recursion
 or inlining repeats the function. The function sample count uses that same
 membership rule. Line summaries attribute self totals only.
 
+Reports check a file before they use it and refuse one that fails:
+
+- Each of the 14 sections is there once. A macOS snapshot, which states no `target`, has only
+  sections 1 and 3 to 7, and of its sample counts only `samples_total` is compared.
+- Rows are numbered from 1 in order, and each row that another names is there.
+- The stated sample counts, writer totals and CPU summaries are those of the rows. So
+  are the bytes of each memory peak and, in an exact replay, the number of allocations.
+- Samples lie within the capture, and no span ends before it starts.
+- The recorded figures add up to less than 2^62, so no report's sum can overflow.
+
+Wakes, I/O operations, host-stack intervals, stages, links, unit states and runtime
+counters have no second record of how many there were. A file that lost such a row
+before its checksum was made is not detected.
+
 ## Linux sampling
 
 ### Run
@@ -172,6 +186,12 @@ type only, so an attach also opens a second sampling ring per thread and hardwar
 `cpu_throttled` is how often the kernel throttled the sampler. For `cpu-clock`
 without `--kernel`, the count is at most the user time of the exited program,
 because that counter includes kernel time. [Coverage](#coverage) compares the totals.
+
+`cpu_period_sampled` must be the sum of the periods in the kernel's sample file, or at least
+that sum when a rolling window has evicted samples. Any other total refuses the capture. A
+hardware cycle count below half the sampled total is not used as a count, and
+`cpu_period_uncounted` says so. A finished program must also have a valid exit code or signal,
+and its image must be for the processor the capture names.
 
 Full Linux captures choose power-of-two data pages per ring from the stack
 copy size and frequency. Growth above 64 data pages accounts for all CPU

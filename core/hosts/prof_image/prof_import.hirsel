@@ -1274,7 +1274,9 @@ pub fn ingest_join(mut b: ProfileBuilder, rec: ObsRecord) -> Result[(), String] 
 // inclusive_total and sample_count credit each sample's period ONCE per distinct function
 // along its callsite ancestor chain; self_total credits only the leaf frame.
 // A contradictory sample credits no function.
-pub fn recompute_summaries(mut p: hprof_format.Hprof) -> Result[(), String] {
+pub fn cpu_summaries(
+    p: hprof_format.Hprof,
+) -> Result[(List[hprof_format.FnCpuSummaryRow], List[hprof_format.LineCpuSummaryRow]), String] {
     let mut fn_rows: List[hprof_format.FnCpuSummaryRow] = list.new()
     let mut line_rows: List[hprof_format.LineCpuSummaryRow] = list.new()
     let mut fn_index: Map[(u64, String), u64] = map.new()
@@ -1379,18 +1381,17 @@ pub fn recompute_summaries(mut p: hprof_format.Hprof) -> Result[(), String] {
             cur = cs.parent_id
         }
     }
-    p.fn_cpu_summary = take fn_rows
-    p.line_cpu_summary = take line_rows
-    Ok(())
+    Ok((take fn_rows, take line_rows))
 }
 
-pub fn finalize(
-    take init_b: ProfileBuilder,
-    run: RunMetaInput,
-) -> Result[hprof_format.Hprof, String] {
-    let mut b = take init_b
-    qualify_stage_gaps(mut b.hprof)
-    recompute_summaries(mut b.hprof)?
+// What a profile states about its samples, counted from the samples themselves.
+pub type SampleCounts {
+    meta: List[(String, u64)],
+    user: u64,
+    kernel: u64,
+}
+
+pub fn sample_counts(p: hprof_format.Hprof) -> SampleCounts {
     let mut samples_total = 0u64
     let mut stacks_truncated = 0u64
     let mut unknown_mapping = 0u64
@@ -1400,8 +1401,8 @@ pub fn finalize(
     let mut fiber_root_samples = 0u64
     let mut kernel_samples = 0u64
     let mut user_samples = 0u64
-    for i in 0u64 .. list.len(b.hprof.cpu_samples) {
-        let s = b.hprof.cpu_samples[i]
+    for i in 0u64 .. list.len(p.cpu_samples) {
+        let s = p.cpu_samples[i]
         samples_total += 1
         if s.unwind_status == "unknown_mapping" {
             unknown_mapping += 1
@@ -1425,10 +1426,10 @@ pub fn finalize(
             _ => {},
         }
         let mut resolved = false
-        if let Some(cs) = hprof_format.find_callsite(b.hprof, s.callsite_id) {
-            if let Some(fr) = hprof_format.find_frame(b.hprof, cs.frame_id) {
+        if let Some(cs) = hprof_format.find_callsite(p, s.callsite_id) {
+            if let Some(fr) = hprof_format.find_frame(p, cs.frame_id) {
                 if let Some(fid) = fr.function_id {
-                    if let Some(f) = hprof_format.find_function(b.hprof, fid) {
+                    if let Some(f) = hprof_format.find_function(p, fid) {
                         resolved = string.byte_len(f.name) != 0
                     }
                 }
@@ -1438,6 +1439,32 @@ pub fn finalize(
             unresolved_samples += 1
         }
     }
+    SampleCounts(
+        meta: [
+            ("samples_total", samples_total),
+            ("stacks_truncated", stacks_truncated),
+            ("unknown_mapping", unknown_mapping),
+            ("unwind_failed", unwind_failed),
+            ("unresolved_samples", unresolved_samples),
+            ("host_root_samples", host_root_samples),
+            ("fiber_root_samples", fiber_root_samples),
+            ("kernel_samples", kernel_samples),
+        ],
+        user: user_samples,
+        kernel: kernel_samples,
+    )
+}
+
+pub fn finalize(
+    take init_b: ProfileBuilder,
+    run: RunMetaInput,
+) -> Result[hprof_format.Hprof, String] {
+    let mut b = take init_b
+    qualify_stage_gaps(mut b.hprof)
+    let (take functions, take lines) = cpu_summaries(b.hprof)?
+    b.hprof.fn_cpu_summary = take functions
+    b.hprof.line_cpu_summary = take lines
+    let counts = sample_counts(b.hprof)
     hprof_format.meta_set(mut b.hprof.meta, "hprof_version", "1", true)
     hprof_format.meta_set(mut b.hprof.meta, "capture_mode", run.capture_mode, false)
     hprof_format.meta_set(mut b.hprof.meta, "target", run.target, false)
@@ -1452,21 +1479,16 @@ pub fn finalize(
     hprof_format.meta_set(mut b.hprof.meta, "fallback_reason", run.fallback_reason, false)
     hprof_format.meta_set(mut b.hprof.meta, "start_ns", "\(run.start_ns)", true)
     hprof_format.meta_set(mut b.hprof.meta, "duration_ns", "\(run.duration_ns)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "samples_total", "\(samples_total)", true)
+    for (key, n) in counts.meta {
+        hprof_format.meta_set(mut b.hprof.meta, key, "\(n)", true)
+    }
     hprof_format.meta_set(mut b.hprof.meta, "samples_lost", "\(run.samples_lost)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "stacks_truncated", "\(stacks_truncated)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "unknown_mapping", "\(unknown_mapping)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "unwind_failed", "\(unwind_failed)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "unresolved_samples", "\(unresolved_samples)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "host_root_samples", "\(host_root_samples)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "fiber_root_samples", "\(fiber_root_samples)", true)
-    hprof_format.meta_set(mut b.hprof.meta, "kernel_samples", "\(kernel_samples)", true)
     if option.is_some(hprof_format.meta_get(b.hprof, "cpu_scope_requested")) {
-        let achieved = if user_samples > 0 && kernel_samples > 0 {
+        let achieved = if counts.user > 0 && counts.kernel > 0 {
             "user_and_kernel"
-        } else if user_samples > 0 {
+        } else if counts.user > 0 {
             "user_only"
-        } else if kernel_samples > 0 {
+        } else if counts.kernel > 0 {
             "kernel_only"
         } else {
             "none"
