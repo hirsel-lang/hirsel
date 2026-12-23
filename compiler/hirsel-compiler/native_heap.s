@@ -376,8 +376,8 @@
     observe rax, rsi, r9, \caller
 .endm
 
-# rdx is the count at FREED and r11 the state.
-.macro give_back
+# rdx is the count at FREED and r11 the state. The heap must hold 1 << \times times its charge.
+.macro give_back times=2
     lea rax, [rdx + LOOK_STEP]
     mov [r11 + LOOK], rax
     cmp rdx, RETURN_STEP
@@ -416,7 +416,9 @@
     lea rcx, [rcx + rdx + 1]
 .Lcompare\@:
     mov rdx, rax
-    shr rdx, 2
+    .if \times
+    shr rdx, \times
+    .endif
     cmp rdx, rcx
     jb .Lkept\@
     sub rax, rcx
@@ -1175,6 +1177,16 @@
     ret
 .Lpoints_boot\@:
 .endm
+
+# idle_return(): a program with nothing to do gives back what it holds past its charge,
+# within the same allowance.
+.section .text.idle_return,"ax"
+    load_state r11, rdx, rcx, r8
+    mov rdx, [r11 + FREED]
+    give_back times=0
+    xor eax, eax
+    xor edx, edx
+    ret
 
 # memory_point(words): the name's bytes and length, then the count.
 .section .text.memory_point,"ax"

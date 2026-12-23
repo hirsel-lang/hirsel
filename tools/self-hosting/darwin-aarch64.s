@@ -709,9 +709,9 @@
     lsl \size, \size, \scratch
 .endm
 
-// x5 is the count at FREED and x4 the state.
+// x5 is the count at FREED and x4 the state. The heap must hold 1 << \times times its charge.
 // Of the scratch registers only x11 survives.
-.macro give_back
+.macro give_back times=2
     mov x6, #LOOK_STEP
     add x7, x5, x6
     str x7, [x4, #LOOK]
@@ -749,7 +749,7 @@
     add x7, x7, x8
     add x7, x7, #1
 .Lcompare\@:
-    cmp x7, x6, lsr #2
+    cmp x7, x6, lsr #\times
     b.hi .Lkept\@
     sub x6, x6, x7
     lsr x6, x6, #PACE_SHIFT
@@ -3801,6 +3801,15 @@
 .Lpoints_map:
     .ascii "\" cannot be mapped\n"
     .balign 4, 0
+
+// idle_return(): a program with nothing to do gives back what it holds past its charge,
+// within the same allowance.
+.section .text.idle_return,"ax"
+    load_state x4
+    ldr x5, [x4, #FREED]
+    give_back times=0
+    mov x0, #0
+    finish
 
 // memory_point(words): the name's bytes and length, then the count.
 .section .text.memory_point,"ax"
