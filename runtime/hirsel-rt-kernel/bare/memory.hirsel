@@ -25,14 +25,119 @@ fn aligned(p: u64, a: u64) -> u64 noalloc { (p + a - 1) & (0 - a) }
 // block is cleared, because a new one starts as zero pages.
 @private_kernel
 fn release_slab(s: u64) noalloc {
-    if rt.atomic_fetch_sub64(s, 1, AcqRel) == 1 { unmap(s, 65536) }
+    if rt.atomic_fetch_sub64(s, 1, AcqRel) == 1 { settle_slab(s) }
+}
+
+@private_kernel
+fn settle_slab(s: u64) noalloc {
+    if rt.load64(s + 40) == 0 { unmap(s, 65536) } else { visit_slab(s) }
+}
+
+// A context that fills a slab shares a shelf with its slabs, which lists the
+// full ones to reuse. Each slab retains the shelf, so it outlives the context.
+// A full slab gives up 224 references: its context's, and all but 32 of those
+// for its 255 slots. It reaches zero once when 32 slots have returned, which
+// takes the other 223 back and shelves it, and once more when it is empty.
+@private_kernel
+fn visit_slab(s: u64) noalloc {
+    let shelf = rt.load64(s + 40)
+    let mut empty = true
+    if rt.load64(s + 32) != 0 {
+        lock(shelf + 8)
+        if rt.load64(s + 48) == 0 {
+            let next = rt.load64(shelf + 48)
+            rt.store64(s + 48, next)
+            rt.store64(s + 56, shelf)
+            rt.store64(next + 56, s)
+            rt.store64(shelf + 48, s)
+            empty = rt.atomic_fetch_add64(s, 223, AcqRel) == 0 - 223
+        }
+        if empty { unshelve(s) }
+        unlock(shelf + 8)
+    }
+    if empty {
+        unmap(s, 65536)
+        if rt.atomic_fetch_sub64(shelf, 1, AcqRel) == 1 { unmap(shelf, 64) }
+    }
+}
+
+@private_kernel
+fn unshelve(s: u64) noalloc {
+    let next = rt.load64(s + 48)
+    let previous = rt.load64(s + 56)
+    rt.store64(previous + 48, next)
+    rt.store64(next + 56, previous)
+}
+
+// Passes only empty slabs, which their last visitor is about to release.
+@private_kernel
+fn reopen_slab(shelf: u64) -> u64 noalloc {
+    lock(shelf + 8)
+    let mut s = rt.load64(shelf + 48)
+    let mut found = false
+    while !found && s != shelf {
+        let refs = rt.atomic_load64(s, Acquire)
+        if refs == 0 {
+            s = rt.load64(s + 48)
+        } else {
+            found = rt.atomic_cas64(s, refs, refs + 1, AcqRel) == refs
+        }
+    }
+    if found {
+        unshelve(s)
+        rt.store64(s + 32, 0)
+        rt.store64(s + 48, 0)
+    }
+    unlock(shelf + 8)
+    if found { s } else { 0 }
+}
+
+// Takes a slot from a shelved slab, or else from a new one, in place of a full slab.
+@private_kernel
+fn replace_slab(ctx: u64, full: u64, n: u64) -> u64 noalloc {
+    let mut shelf = rt.load64(full + 40)
+    let mut s = 0
+    if shelf == 0 {
+        shelf = pages(64)
+        rt.store64(shelf, 1)
+        rt.store64(shelf + 48, shelf)
+        rt.store64(shelf + 56, shelf)
+        rt.store64(full + 40, shelf)
+    } else {
+        s = reopen_slab(shelf)
+    }
+    let mut p = 0
+    if s == 0 {
+        s = pages(65536)
+        p = s + 256
+        rt.store64(s, 1)
+        rt.store64(s + 24, 512)
+        rt.store64(s + 40, shelf)
+        let old = rt.atomic_fetch_add64(shelf, 1, Relaxed)
+    } else {
+        lock(s + 8)
+        p = rt.load64(s + 16)
+        rt.store64(s + 16, rt.load64(p))
+        unlock(s + 8)
+        rt.zero(p + 32, n)
+    }
+    rt.store64(ctx + 192, s)
+    rt.store64(full + 32, 1)
+    if rt.atomic_fetch_sub64(full, 224, AcqRel) <= 224 { visit_slab(full) }
+    p
 }
 
 @private_kernel
 fn small(ctx: u64, n: u64) -> u64 noalloc {
     let mut s = rt.load64(ctx + 192)
     let mut p = 0
-    if s != 0 {
+    if s == 0 {
+        s = pages(65536)
+        rt.store64(ctx + 192, s)
+        rt.store64(s, 1)
+        rt.store64(s + 24, 512)
+        p = s + 256
+    } else {
         lock(s + 8)
         p = rt.load64(s + 16)
         if p != 0 {
@@ -43,14 +148,10 @@ fn small(ctx: u64, n: u64) -> u64 noalloc {
             rt.store64(s + 24, p - s + 256)
         }
         unlock(s + 8)
-        if p == 0 { release_slab(s) }
-    }
-    if p == 0 {
-        s = pages(65536)
-        rt.store64(ctx + 192, s)
-        rt.store64(s, 1)
-        rt.store64(s + 24, 512)
-        p = s + 256
+        if p == 0 {
+            p = replace_slab(ctx, s, n)
+            s = rt.load64(ctx + 192)
+        }
     }
     let old = rt.atomic_fetch_add64(s, 1, Relaxed)
     rt.store64(p, s)

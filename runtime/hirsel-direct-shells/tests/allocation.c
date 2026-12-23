@@ -454,10 +454,14 @@ static void verify_new_blocks_are_zero(void) {
     hirsel_core_context_free(ctx);
 }
 
-#ifndef NO_EMITTERS
 // One payload for each slab class.
+#ifdef NO_EMITTERS
+static const size_t slab_payloads[] = {224};
+enum { CLASSES = 1, SLAB = 65536, MOST_SLOTS = SLAB / 256, FREERS = 2 };
+#else
 static const size_t slab_payloads[] = {64, 224, 256, 512, 1024, 2048, 4096};
 enum { CLASSES = 7, SLAB = 16384, MOST_SLOTS = SLAB / 128, FREERS = 2 };
+#endif
 
 static uintptr_t page_of(const uint64_t *p) { return (uintptr_t)p & ~(uintptr_t)4095; }
 
@@ -536,7 +540,7 @@ static size_t verify_full_slab(size_t n, size_t returned, bool remote) {
     } else {
         free_batch(&batch);
     }
-    if (returned == slots && remote) {
+    if (returned == slots && (remote || CLASSES == 1)) {
 #ifdef __x86_64__
         assert(!mapped(low));
 #endif
@@ -663,7 +667,6 @@ static void verify_slab_reuse(void) {
     }
     verify_close_during_returns(slots);
 }
-#endif
 
 int main(int argc, char **argv) {
     bool memory = argc == 2 && !strcmp(argv[1], "--memory");
@@ -675,9 +678,7 @@ int main(int argc, char **argv) {
     verify_alloc_observer(memory);
     verify_extended_bins_and_slabs();
     verify_new_blocks_are_zero();
-#ifndef NO_EMITTERS
     verify_slab_reuse();
-#endif
     for (int atomic = 0; atomic <= 1; ++atomic) {
         uint64_t count = 0;
         hirsel_core_counted_init(&count, atomic);
