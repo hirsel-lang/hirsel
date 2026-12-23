@@ -33,7 +33,7 @@ fn retention_law_class_install(
     expected: u64,
     predecessor: Bytes,
     policies: List[store.horizon.SignedHorizonPolicy],
-) -> u64 waits {
+) -> Result[(), OpenError] waits {
     let n = 1048576u64
     let mut fields = standalone_fields(launch_env())
     let delivery = RetentionDelivery(
@@ -43,8 +43,7 @@ fn retention_law_class_install(
     )
     fields.retention = sim_release_bytes(std.codec.of(), delivery)
     let mut migrated = false
-    let _ = result
-        .unwrap(head_prepare_for(
+    let _ = head_prepare_for(
         mut db,
         ClassInstall(expected),
         true,
@@ -56,17 +55,38 @@ fn retention_law_class_install(
         fields,
         Some(clone(predecessor)),
         mut migrated,
-    ))
-    result.unwrap(activation_version(db))
+    )?
+    Ok(())
 }
 
-@test
-fn retention_code_follows_the_opened_and_published_activations(
+fn retention_law_attempt(
     c: Clock,
-    r: Random,
     tasks: Tasks,
-) -> Result[(), store.Error] waits {
-    let s = s3.bucket.start(tasks, c, s3.bucket.spec(20u64))
+    seed: u64,
+    interrupt: Option[(String, u64, bool)],
+) -> Result[s3.sim.Report, store.Error] waits {
+    let r = provide.random(seed)
+    let mut spec = s3.bucket.spec(seed)
+    spec
+        .cut = Some(s3.sim.Cut(
+        after: 0xffffffffffffffffu64,
+        apply: false,
+        spare: Addr(ip: V4(127, 0, 0, 2), port: 8080),
+    ))
+    if let Some((key, nth, apply)) = interrupt {
+        list.push(
+            mut spec.holds,
+            s3.sim.Hold(
+                method: "PUT",
+                key: clone(key),
+                from: nth,
+                count: 1,
+                until: At(0),
+                then: CutWire(apply),
+            ),
+        )
+    }
+    let s = s3.bucket.start(tasks, c, take spec)
     let mut genesis = fate_bucket_open(s, tasks, r, "s3.test", true)?
     let _ = result
         .unwrap(head_prepare(
@@ -110,7 +130,7 @@ fn retention_code_follows_the_opened_and_published_activations(
         ?=> |store.Refusal(error: take problem, ..)| take problem
     let installed = store.checkpoint(mut db)?
     store.durable(mut db, installed)?
-    let mut reading = fate_bucket_client(s.endpoint, s.time, tasks, r, "s3.test")?
+    let mut reading = fate_bucket_client(s.endpoint, s.time, tasks, r, "spare.test")?
     let first = retention_law_record(mut reading)
     assert(
         first.current.activation == old
@@ -119,30 +139,117 @@ fn retention_code_follows_the_opened_and_published_activations(
             && first.policy.revision == 1,
     )
     list.push(mut policies, retention_law_policy(r, 2, 0))
-    let candidate = retention_law_class_install(mut db, tasks, old, prior.binding, policies)
+    let candidate = store.version(store.snapshot(db)) + 1
+    sim_seat_marker(s.endpoint, s.time, tasks, r, "before-install")
+    let answer = retention_law_class_install(mut db, tasks, old, prior.binding, policies)
+    let committed = match interrupt {
+        None => {
+            result.unwrap(take answer)
+            assert(restored_release(db)?.generation == [0x73u8; 32])
+            store.close(take db)?
+            true
+        },
+        Some((key, nth, apply)) => {
+            match take answer {
+                Error(InstallUncertain(_)) => (),
+                Ok(()) => fail("install acknowledged across PUT \(key) #\(nth) apply=\(apply)"),
+                Error(Store(e)) | Error(Migrate(e)) => fail(store.refusal_text(e)),
+                _ => fail("unexpected install refusal at PUT \(key) #\(nth)"),
+            }
+            store.allow_unverified_teardown(mut db)
+            drop(take db)
+            key == "head" && apply
+        },
+    }
     let cut = retention_law_record(mut reading)
+    if committed {
+        assert(
+            cut.current.activation == candidate
+                && cut.current.recipe == [22u8; 32]
+                && cut.current.generation == Some([0x73u8; 32]),
+        )
+        assert(cut.policy.revision == 2 && cut.policy.days == 0)
+    } else {
+        assert(
+            cut.current.activation == old
+                && cut.current.identity == first.current.identity
+                && cut.current.recipe == [11u8; 32]
+                && cut.current.generation == Some([0u8; 32])
+                && cut.policy.revision == 1
+                && cut.policy.days == 9,
+        )
+    }
+    let mut reopened = fate_bucket_open(s, tasks, r, "spare.test", false)?
     assert(
-        candidate > old
-            && cut.current.activation == candidate
-            && cut.current.recipe == [22u8; 32]
-            && cut.current.generation == Some([0x73u8; 32]),
+        activation_version(reopened)?
+            == if committed {
+                candidate
+            } else {
+                old
+            },
     )
-    assert(cut.policy.revision == 2 && cut.policy.days == 0)
-    assert(restored_release(db)?.generation == [0x73u8; 32])
-    store.close(take db)?
-    let mut reopened = fate_bucket_open(s, tasks, r, "s3.test", false)?
+    if committed {
+        let recovered = restored_release(reopened)?
+        assert(
+            recovered.recipe == [22u8; 32]
+                && recovered.binding == cut.current.identity
+                && recovered.generation == [0x73u8; 32],
+        )
+    }
     list.push(mut policies, retention_law_policy(r, 3, 2))
-    let retry = retention_law_class_install(mut reopened, tasks, old, prior.binding, policies)
+    result.unwrap(retention_law_class_install(mut reopened, tasks, old, prior.binding, policies))
     let retried = store.checkpoint(mut reopened)?
     store.durable(mut reopened, retried)?
     let latest = retention_law_record(mut reading)
+    let release = restored_release(reopened)?
     assert(
-        retry == candidate
+        store.version(store.snapshot(reopened)) == candidate
+            && release.activation == candidate
             && latest.current.activation == candidate
-            && latest.current.recipe == [22u8; 32],
+            && release.binding == latest.current.identity
+            && latest.current.recipe == [22u8; 32]
+            && release.recipe == [22u8; 32]
+            && release.generation == [0x73u8; 32],
     )
     assert(latest.policy.revision == 3 && latest.policy.days == 2)
-    store.close(take reopened)
+    store.close(take reopened)?
+    drop(take reading)
+    Ok(s3.bucket.finish(take s))
+}
+
+@test
+fn retention_code_follows_the_opened_and_published_activations(
+    c: Clock,
+    seed_grant: Env,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let seed = option.unwrap_or(std.sim.world.test_seed(seed_grant), 20u64)
+    let control = retention_law_attempt(c, tasks, seed, None)?
+    let mut installing = false
+    let mut heads = 0u64
+    let mut writes: List[String] = list.new()
+    for request in control.requests {
+        if request.key == "before-install" {
+            installing = true
+        }
+        if request.method != "PUT" {
+            continue
+        }
+        if request.key == "head" {
+            heads += 1
+            if installing {
+                break
+            }
+        } else if installing {
+            list.push(mut writes, clone(request.key))
+        }
+    }
+    for apply in [false, true] {
+        let _ = retention_law_attempt(c, tasks, seed, Some(("head", heads, apply)))?
+    }
+    let key = clone(writes[seed % list.len(writes)])
+    let _ = retention_law_attempt(c, tasks, seed, Some((take key, 1, seed % 2 == 1)))?
+    Ok(())
 }
 
 @test
