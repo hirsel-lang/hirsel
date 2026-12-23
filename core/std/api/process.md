@@ -31,46 +31,6 @@ Success returns `Spawned(proc, stdin, stdout, stderr)`. Piped stdin is a
 no half. Close the stdin half to deliver EOF and drain piped output while the
 child runs. [Concurrent capture and bounded shutdown](exec.md).
 
-### Confining a helper
-
-On Linux 6.2 or later the operator can confine a helper that reads untrusted bytes. The
-program's code does not change.
-
-```hdata
-exec_v1.Policy(profiles: [
-    ("decode", Profile(
-        image: "/opt/example/bin/decode-image",
-        argv0: "decode-image",
-        args: [[Lit("--stdin")]],
-        env: [],
-        dirs: [("work", "/")],
-        confine: Some(Confine(
-            read: ["/opt/example/fonts"],
-            memory: 536870912,
-            cpu: 60,
-            files: 64,
-        )),
-    )),
-])
-```
-
-The helper can read the `read` paths, its image and its ELF interpreter. It cannot write
-files, open sockets or start another process, and it has no scratch directory. `memory` is in
-bytes of address space, `cpu` in seconds and `files` in open descriptors. Its approval line
-ends in `, confined`. A helper that uses up its CPU time ends as `Signalled(number)`.
-
-- An older kernel refuses the start, and so does macOS.
-- The container's or host's process limit bounds the number of threads. The profile does not.
-- `stat` can still show names, sizes and times outside `read`. The contents cannot be opened.
-- Prefer a static image. A dynamically linked helper also needs its libraries under `read`,
-  and an installed profile needs them installed with it.
-- `confine` does not combine with `terminal: true` or `LaunchExec`. An inline `Exec=` value
-  and `Exec=host` cannot be confined.
-
-[Fields and accepted values](../../../docs/spec/exec.md#exec-2-launch-profiles-and-narrowing).
-
-### Terminal launches
-
 A terminal launch returns an input half and a combined stdout/stderr half.
 Read output while waiting for the child, especially on macOS where the last
 slave close can wait for output to drain. The terminal initially echoes input

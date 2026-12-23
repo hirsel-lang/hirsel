@@ -8,8 +8,8 @@ require LSE. The Linux ring and profiler assume 4 KiB pages.
 
 | Archive | Unique global definitions |
 |---|---:|
-| `libhirsel_rt_linux_x86_64.a` | 617 |
-| `libhirsel_rt_linux_arm64.a` | 617 |
+| `libhirsel_rt_linux_x86_64.a` | 615 |
+| `libhirsel_rt_linux_arm64.a` | 615 |
 | `libhirsel_rt_darwin_arm64.a` | 614 |
 
 The build checks the kernel against the source declarations, C header and
