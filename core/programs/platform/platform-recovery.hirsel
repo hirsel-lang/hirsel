@@ -1230,6 +1230,7 @@ fn recovered_cut(incarnation: u64, d: DeployRow, p: PreparedCut, cold: bool, kep
         opened: false,
         candidate_end: None,
         held: kept,
+        recovered: true,
         release: clone(d.release),
         pending: CutOpen,
         retry_at: None,
@@ -1401,7 +1402,15 @@ fn reconcile(
             name,
         ) {
             Ok(Some(d)) => Some(d),
-            _ => None
+            Ok(None) => None,
+            Error(_) => {
+                // Its deploy may be unfinished, so an end must not mark the group clean.
+                if let Exited(_) = s.phase {
+                    list.push(mut out, Acknowledge(clone(c)))
+                    continue
+                }
+                None
+            },
         }
         let candidate = match pending {
             Some(DeployRow(outcome: Pending(p), ..)) if p.candidate == gen => Some(p),
@@ -1526,9 +1535,13 @@ fn reconcile(
             }
         }
     }
-    resume_cuts(mut h, held, mut out)
+    resume_cuts(mut h, held, None, mut out)
     interrupt_unstarted_upgrades(mut h)
     for name in dirty_names(h) {
+        if launch_idle(vol_read(h, name)) && resume_waits(h, name) {
+            start_after_resume(mut h, name)
+            continue
+        }
         let Ok(Some(g)) = group_row(h, name) else {
             continue
         }
@@ -1553,32 +1566,68 @@ fn reconcile(
     start_link(mut h, now.mono_ns, mut out)
 }
 
+// The Preparing and the Pending deploys no turn of this Platform has started or resumed.
+fn interrupted_deploys(
+    h: Host,
+    only: Option[List[String]],
+) -> Result[(List[(String, DeployRow)], List[(String, DeployRow)]), Refused] waits {
+    let read_handle = st(store.reader(h.db))?
+    let mut preps: List[(String, DeployRow)] = list.new()
+    let mut rows: List[(String, DeployRow)] = list.new()
+    let mut found = st(store.scan(
+        read_handle,
+        store.snapshot(h.db),
+        h.t.deploys,
+        Unbounded,
+        Unbounded,
+    ))?
+    while let Some((name, d)) = st(store.next(read_handle, mut found))? {
+        if let Some(names) = view only {
+            if !list_has_name(names, name) {
+                continue
+            }
+        }
+        let ours = match cut_of(h, name) {
+            Some(cut) => cut.recovered,
+            None => option.is_none(prep_of(h, name)),
+        }
+        if !ours {
+            continue
+        }
+        match d.outcome {
+            Pending(_) => list.push(mut rows, (string.from(name), clone(d))),
+            Preparing(_) => list.push(mut preps, (string.from(name), clone(d))),
+            _ => (),
+        }
+    }
+    Ok((take preps, take rows))
+}
+
+/// Resumes the deploys a restart interrupted, or those of the groups in `only`. What it
+/// cannot read it keeps for a retry.
 fn resume_cuts(
     mut h: Host,
     held: List[launcher.CutoverKey],
+    only: Option[List[String]],
     mut out: List[launcher.Request],
 ) waits {
-    let read_handle = result.unwrap(store.reader(h.db))
-    let mut rows: List[(String, DeployRow)] = list.new()
-    let mut preps: List[(String, DeployRow)] = list.new()
-    {
-        let Ok(
-            take scanned,
-        ) = store.scan(read_handle, store.snapshot(h.db), h.t.deploys, Unbounded, Unbounded) else {
+    let mut unread: List[String] = list.new()
+    let (preps, rows) = match interrupted_deploys(h, only) {
+        Ok(take found) => take found,
+        Error(why) => {
+            defer_cut_scan(mut h, only, held, why)
             return
-        }
-        let mut found = take scanned
-        while let Ok(Some((name, d))) = store.next(read_handle, mut found) {
-            match d.outcome {
-                Pending(_) => list.push(mut rows, (string.from(name), clone(d))),
-                Preparing(_) => list.push(mut preps, (string.from(name), clone(d))),
-                _ => (),
-            }
-        }
+        },
     }
     for (name, d) in preps {
-        let Ok(Some(g)) = group_row(h, name) else {
-            continue
+        let g = match group_row(h, name) {
+            Ok(Some(g)) => g,
+            Ok(None) => continue,
+            Error(why) => {
+                list.push(mut unread, string.from(name))
+                begin_cut_wait(mut h, name, CutBlock(read: GROUP_READ, why: why))
+                continue
+            },
         }
         let p = Prep(
             handover: false,
@@ -1628,8 +1677,14 @@ fn resume_cuts(
         let Pending(p) = view d.outcome else {
             continue
         }
-        let Ok(Some(g)) = group_row(h, name) else {
-            continue
+        let g = match group_row(h, name) {
+            Ok(Some(g)) => g,
+            Ok(None) => continue,
+            Error(why) => {
+                list.push(mut unread, string.from(name))
+                begin_cut_wait(mut h, name, CutBlock(read: GROUP_READ, why: why))
+                continue
+            },
         }
         let owner = deploy_owner(name, g.incarnation, d.old, option.is_some(d.cold_due))
         let kept = list.any(
@@ -1653,8 +1708,12 @@ fn resume_cuts(
             list.push(mut resumed, launcher.CutoverKey(old: owner, attempt: p.attempt))
         }
     }
-    end_cut_waits(mut h)
+    let mut kept: List[launcher.CutoverKey] = list.new()
     for k in held {
+        if list_has_name(unread, k.old.group.name) {
+            list.push(mut kept, clone(k))
+            continue
+        }
         let mut live = false
         for r in resumed {
             if launcher.same_child(r.old, k.old)
@@ -1667,6 +1726,13 @@ fn resume_cuts(
             list.push(mut out, CutoverAck(clone(k.old), k.attempt))
         }
     }
+    if list.len(unread) != 0u64 {
+        h
+            .store_retries
+            .cut_scan = Some(CutScan(unread: Some(take unread), held: take kept, idle: list.new()))
+        arm_store_retries(mut h)
+    }
+    end_cut_waits(mut h)
 }
 
 fn resumed_cutover(
@@ -1806,7 +1872,7 @@ fn retry_cut_resume(
     if !same_attempt(p.attempt, attempt) {
         return Ok(())
     }
-    let Some(g) = group_row(h, name) ?=> |e| CutBlock(read: "its group record", why: e) else {
+    let Some(g) = group_row(h, name) ?=> |e| CutBlock(read: GROUP_READ, why: e) else {
         return Ok(())
     }
     let seat = launch_seat(h, name, g.incarnation) ?=> |e| CutBlock(read: RETENTION_READ, why: e)

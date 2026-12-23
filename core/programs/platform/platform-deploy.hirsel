@@ -32,6 +32,7 @@ fn empty_store_retries() -> StoreRetries {
         seat_erases: list.new(),
         undecided_resumes: list.new(),
         cut_resumes: list.new(),
+        cut_scan: None,
     )
 }
 
@@ -240,6 +241,10 @@ fn defer_undecided_resume(mut h: Host, name: String) {
 fn defer_cut_resume(mut h: Host, name: String, attempt: launcher.Attempt, blocked: CutBlock) {
     list.push(mut h.store_retries.cut_resumes, (string.from(name), attempt))
     arm_store_retries(mut h)
+    begin_cut_wait(mut h, name, blocked)
+}
+
+fn begin_cut_wait(mut h: Host, name: String, blocked: CutBlock) {
     if !list_has_name(h.cut_waits.names, name) {
         list.push(mut h.cut_waits.names, string.from(name))
         list.push(
@@ -250,15 +255,81 @@ fn defer_cut_resume(mut h: Host, name: String, attempt: launcher.Attempt, blocke
     }
 }
 
+fn defer_cut_scan(
+    mut h: Host,
+    unread: Option[List[String]],
+    held: List[launcher.CutoverKey],
+    why: Refused,
+) {
+    if option.is_none(unread) && !h.cut_waits.all {
+        h.cut_waits.all = true
+        list.push(
+            mut h
+                .cut_waits
+                .lines, "hirsel platform: unfinished deploys are waiting to resume: Platform cannot read the deploy list (\(refused_text(why))) and is retrying\n",
+        )
+    }
+    h
+        .store_retries
+        .cut_scan = Some(CutScan(unread: clone(unread), held: clone(held), idle: list.new()))
+    arm_store_retries(mut h)
+}
+
+/// Whether a restart left this group a deploy that Platform has yet to read and resume.
+fn resume_waits(h: Host, name: String) -> bool waits {
+    let Some(scan) = view h.store_retries.cut_scan else {
+        return false
+    }
+    if option.is_some(cut_of(h, name)) || option.is_some(prep_of(h, name)) {
+        return false
+    }
+    if let Some(names) = view scan.unread {
+        return list_has_name(names, name)
+    }
+    match class_deploy_row(h, name) {
+        Ok(Some(d)) => match d.outcome {
+            Pending(_) | Preparing(_) => true,
+            _ => false,
+        },
+        Ok(None) => false,
+        Error(_) => true,
+    }
+}
+
+fn start_after_resume(mut h: Host, name: String) {
+    if let Some(take scan) = replace(mut h.store_retries.cut_scan, None) {
+        let mut kept = take scan
+        if !list_has_name(kept.idle, name) {
+            list.push(mut kept.idle, string.from(name))
+        }
+        h.store_retries.cut_scan = Some(take kept)
+    }
+}
+
 fn end_cut_waits(mut h: Host) {
+    let (all, unread) = match h.store_retries.cut_scan {
+        Some(scan) => match scan.unread {
+            Some(names) => (false, clone(names)),
+            None => (true, list.new()),
+        },
+        None => (false, list.new()),
+    }
+    if h.cut_waits.all && !all {
+        h.cut_waits.all = false
+        list.push(
+            mut h.cut_waits.lines,
+            "hirsel platform: unfinished deploys are no longer waiting for the deploy list\n",
+        )
+    }
     let names = replace(mut h.cut_waits.names, list.new())
     for name in names {
-        let waiting = list.any(
-            h.store_retries.cut_resumes,
-            fn(item: (String, launcher.Attempt)) -> bool {
-                item.0 == name
-            },
-        )
+        let waiting = list_has_name(unread, name)
+            || list.any(
+                h.store_retries.cut_resumes,
+                fn(item: (String, launcher.Attempt)) -> bool {
+                    item.0 == name
+                },
+            )
         if waiting {
             list.push(mut h.cut_waits.names, string.from(name))
         } else {
@@ -368,6 +439,7 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
     let erases = replace(mut h.store_retries.seat_erases, list.new())
     let resumes = replace(mut h.store_retries.undecided_resumes, list.new())
     let cuts = replace(mut h.store_retries.cut_resumes, list.new())
+    let unread = replace(mut h.store_retries.cut_scan, None)
     let prior_count = h.store_retries.count
     h.store_retries.retry_at = None
     h.store_retries.count = 0u64
@@ -435,11 +507,27 @@ fn retry_pending_store_ops(mut h: Host, now: Now, mut out: List[launcher.Request
             Error(_) => list.push(mut h.store_retries.cut_resumes, (string.from(name), attempt)),
         }
     }
+    if let Some(scan) = unread {
+        resume_cuts(mut h, scan.held, scan.unread, mut out)
+        for name in scan.idle {
+            if resume_waits(h, name) {
+                start_after_resume(mut h, name)
+            } else if launch_idle(vol_read(h, name)) {
+                if let Some(WakeRow(wake: Clean(_), ..)) = wake_row(h, name) {
+                    let _ = wake_cause(mut h, name, Arrival, now, mut out)
+                } else {
+                    launch_or_retry(mut h, name, true, now.mono_ns, mut out)
+                }
+            }
+        }
+        progressed = progressed || option.is_none(h.store_retries.cut_scan)
+    }
     end_cut_waits(mut h)
     let remaining = list.len(h.store_retries.store_deletes) > 0u64
         || list.len(h.store_retries.seat_erases) > 0u64
         || list.len(h.store_retries.undecided_resumes) > 0u64
         || list.len(h.store_retries.cut_resumes) > 0u64
+        || option.is_some(h.store_retries.cut_scan)
     if remaining {
         let next_count = if progressed {
             1u64
