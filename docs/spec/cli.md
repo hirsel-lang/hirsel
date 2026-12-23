@@ -1632,6 +1632,12 @@ Their counts cover every round: `dependency_visits` counts the declarations the 
 proofs name, `proof_decode` the proofs unpacked, and `recheck` the times a body was checked. A
 proof that asks for nothing replays without being unpacked.
 
+`one_thread_retry`, within `bodies` or `ownership`, appears only when a round split over threads
+gave no answer, because a thread crashed or could not be started. One thread then did the whole
+round again, so the results are the same. `elapsed_ns` is the time lost, and `count` the bodies
+done again. A host short of threads or memory can cause it. On any other host it is a fault in the
+compiler.
+
 `reach_walk`, within `finish`, is the time spent finding what the entry reaches, which decides
 the closures and function values a program links. Its `count` is the bodies visited. A program
 without closures, function values or services that depend on use has no such row.
