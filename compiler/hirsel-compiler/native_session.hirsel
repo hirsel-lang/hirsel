@@ -27,21 +27,16 @@ type Discovery: codec {
 // graph has no proof and must pass the full ordered IR comparison.
 pub opaque type Input {
     definition: Definition,
-    body: ir.Body,
-    edges: List[u32],
-    // The functions whose numbers the code holds.
-    values: List[u32],
-    discovery: Option[(Discovery, List[SavedRef], bool)],
+    core: lower.Core,
+    discovery: Option[(Discovery, List[SavedRef])],
     reused: bool,
     known: List[(u32, u64)]
 }
 
-pub fn input(take name: Definition, take body: ir.Body) -> Input {
+pub fn input(take name: Definition, take core: lower.Core) -> Input {
     Input(
         definition: take name,
-        body: take body,
-        edges: ir.empty_list(),
-        values: ir.empty_list(),
+        core: take core,
         discovery: None,
         reused: false,
         known: ir.empty_list(),
@@ -49,7 +44,7 @@ pub fn input(take name: Definition, take body: ir.Body) -> Input {
 }
 
 pub fn input_body(row: Input) -> View[ir.Body] in row {
-    view row.body
+    view row.core.body
 }
 
 pub fn input_definition(row: Input) -> View[Definition] in row {
@@ -743,6 +738,14 @@ fn definition(m: source.syntax.Module, n: u64, p: lower.Program, i: u64) -> Defi
     Named(unit: ir.dup(m.units[int.widen(f.unit)].name), name: check.token_text(m, f.name))
 }
 
+// The row of a function that came without its body.
+fn push_bare(mut batch: Batch, m: source.syntax.Module, n: u64, p: lower.Program, id: u32) {
+    ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
+    let name = definition(m, n, p, int.widen(id))
+    ir.push(mut batch.next.rows, input(take name, lower.bodiless(p.addressing, [])))
+    return
+}
+
 // Check physical mode, requested target and member identity before following
 // any references on either kind of hit.
 fn previous(
@@ -773,19 +776,8 @@ fn previous(
 }
 
 fn with_values(row: Input) -> List[u32] {
-    let mut out = ir.dup(row.edges)
-    ir.extend(mut out, row.values)
-    take out
-}
-
-// The functions whose numbers `body` holds.
-fn body_values(body: ir.Body) -> List[u32] {
-    let mut out: List[u32] = ir.empty_list()
-    for inst in body.insts {
-        if let ir.Literal(literal: literal, ..) = inst && literal >= lower.FUNCTION_NUMBER {
-            ir.push(mut out, literal ^ lower.FUNCTION_NUMBER)
-        }
-    }
+    let mut out = ir.dup(row.core.functions)
+    ir.extend(mut out, row.core.numbers)
     take out
 }
 
@@ -809,7 +801,7 @@ fn same_literals(s: Session, next: Inputs, old: u64) -> bool {
 fn share(s: Session, mut batch: Batch, id: u32, old: u64, take row: Input) -> member.Member {
     let slot = list.len(batch.next.rows)
     let mut shared = take row
-    shared.body = ir.empty()
+    shared.core.body = ir.empty()
     shared.reused = true
     ir.push(mut batch.shared, (slot, old))
     ir.push(mut batch.next.served, id)
@@ -830,14 +822,14 @@ fn emit_member(
     take row: Input,
 ) -> Result[member.Member, String] {
     if let Some(old) = previous(s, batch.target, batch.next.object, id, row.definition) {
-        if s.inputs.rows[old].body == row.body {
+        if s.inputs.rows[old].core.body == row.core.body {
             return Ok(share(s, mut batch, id, old, take row))
         }
     }
-    let built = match cached_member(mut batch, m, c, id, row.body) {
+    let built = match cached_member(mut batch, m, c, id, row.core.body) {
         Some(take item) => take item,
         None => compile_counted(
-            row.body,
+            row.core.body,
             id,
             batch.target,
             false,
@@ -851,10 +843,9 @@ fn emit_member(
         ir.push(mut batch.next.rows, ir.dup(row))
     } else {
         // Task source locations still need the index, but no later request can replay this IR.
-        let Input(definition: take name, edges: take edges, ..) = take row
-        let mut kept = input(take name, ir.empty())
-        kept.edges = take edges
-        ir.push(mut batch.next.rows, take kept)
+        let Input(definition: take name, core: take core, ..) = take row
+        let lower.Core(addressing: addressing, functions: take functions, ..) = take core
+        ir.push(mut batch.next.rows, input(take name, lower.bodiless(addressing, take functions)))
     }
     Ok(take built)
 }
@@ -1016,7 +1007,7 @@ fn reachable_member(
     // serial fallback at the same function ID in a resident session.
     if allow_hooks {
         if let Some(take hook) = parallel_hook_name(m, c, i) {
-            let mut row = input(ir.dup(name), ir.empty())
+            let mut row = input(ir.dup(name), lower.bodiless(p.addressing, []))
             if hook != "parallel_dispatch" {
                 if let Some(
                     old,
@@ -1026,14 +1017,14 @@ fn reachable_member(
                     batch.next.object,
                     id,
                     name,
-                ) && list.is_empty(s.inputs.rows[old].body.blocks) {
+                ) && list.is_empty(s.inputs.rows[old].core.body.blocks) {
                     return Ok(share(s, mut batch, id, old, take row))
                 }
             }
             let item = parallel_hook_member(m, id, hook)?
             for r in item.refs {
                 if let member.Function(f) = r.target {
-                    ir.push(mut row.edges, f)
+                    ir.push(mut row.core.functions, f)
                 }
             }
             ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
@@ -1046,10 +1037,10 @@ fn reachable_member(
     // starts, still allowing emit_member to share identical machine code.
     if let Some(d) = key && (!p.forward.trace || option.is_some(view s.inputs.forwarding)) {
         if let Some(old) = previous(s, batch.target, batch.next.object, id, name) {
-            if let Some((proof, saved_edges, indexed)) = view s.inputs.rows[old].discovery {
+            if let Some((proof, saved_edges)) = view s.inputs.rows[old].discovery {
                 if proof.base == base
                     && proof.body == d
-                    && proof.planned == planned(p, id, s.inputs.rows[old].edges) {
+                    && proof.planned == planned(p, id, s.inputs.rows[old].core.functions) {
                     let site_ok = match view proof.site {
                         None => true,
                         Some(expected) => match check.body_site(m, c, i, mut marks) {
@@ -1072,10 +1063,8 @@ fn reachable_member(
                             && same_literals(s, batch.next, old) {
                             let row = Input(
                                 definition: take name,
-                                body: ir.empty(),
-                                edges: ir.dup(s.inputs.rows[old].edges),
-                                values: ir.dup(s.inputs.rows[old].values),
-                                discovery: Some((ir.dup(proof), ir.dup(saved_edges), indexed)),
+                                core: lower.without_body(s.inputs.rows[old].core),
+                                discovery: Some((ir.dup(proof), ir.dup(saved_edges))),
                                 reused: true,
                                 // The numbers of this build. A helper leaves no word out.
                                 known: if i < n {
@@ -1093,40 +1082,34 @@ fn reachable_member(
         }
     }
     batch.next.lowered += 1
-    p.indexed = false
-    let body = if i < n {
-        lower.function(m, c, i, mut p)?
-    } else {
-        lower.native_helper(m, c, i - n, mut p)?
-    }
-    let mut row = input(take name, take body)
-    row.edges = body_edges(row.body)
+    let mut row = input(take name, lower.core(m, c, id, mut p)?)
     if i < n {
         row.known = ir.dup(p.known[i])
     }
     if let Some(d) = key {
-        row.values = body_values(row.body)
         let named = with_values(row)
         if let Some(take saved_edges) = save_refs(m, c, p, mut lidx, named) {
-            let indexed = p.indexed
-            if list.is_empty(row.body.sites) {
+            if list.is_empty(row.core.body.sites) {
                 row
                     .discovery = Some((
-                    Discovery(base: base, planned: planned(p, id, row.edges), body: d, site: None),
+                    Discovery(
+                        base: base,
+                        planned: planned(p, id, row.core.functions),
+                        body: d,
+                        site: None,
+                    ),
                     take saved_edges,
-                    indexed,
                 ))
             } else if let Some(take at) = check.body_site(m, c, i, mut marks) {
                 row
                     .discovery = Some((
                     Discovery(
                         base: base,
-                        planned: planned(p, id, row.edges),
+                        planned: planned(p, id, row.core.functions),
                         body: d,
                         site: Some(take at),
                     ),
                     take saved_edges,
-                    indexed,
                 ))
             }
         }
@@ -1262,7 +1245,7 @@ fn publish(
     // its ordered inputs must still be usable after a refusal.
     for pair in shared {
         let (slot, old) = pair
-        ready.rows[slot].body = replace(mut s.inputs.rows[old].body, ir.empty())
+        ready.rows[slot].core.body = replace(mut s.inputs.rows[old].core.body, ir.empty())
     }
     ready.reused += list.len(shared)
     let prior = replace(mut ready.prior, None)
@@ -2154,8 +2137,7 @@ fn replay_discovery(
     ir.map_insert(mut batch.next.proofs, lk, ir.dup(saved))
     batch.next.replayed += 1
     let n = list.len(c.signatures)
-    ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
-    ir.push(mut batch.next.rows, input(definition(m, n, p, i), ir.empty()))
+    push_bare(mut batch, m, n, p, id)
     Some((take item, take edges))
 }
 
