@@ -1223,8 +1223,8 @@ follows a move along the paths to a release.
 
 `in_loop` is true for a copy, an allocation or a release inside a loop.
 
-The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`
-or `shift` for a check, and `word_update` for an update. `opportunity` is the change that would
+The rows of a loop say what keeps the cost in it. `mechanism` is `bounds`, `overflow`, `divisor`,
+`shift` or `conversion` for a check, and `word_update` for an update. `opportunity` is the change that would
 take the cost out of the loop: `check_before_loop`, `store_after_loop` or `reserve_before_loop`.
 
 | `kind` | `outcome` | `reason` | What keeps it |
