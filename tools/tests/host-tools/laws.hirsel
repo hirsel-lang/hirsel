@@ -1,6 +1,7 @@
 // The Linux CI step "Run the laws that start the compiler and launched programs" prepares
 // target/host-tools: dispatch/checkout is a clone of dispatch/origin.git, whose main and
-// release/9.9.9 are the tested commit, and dispatch/bin/gh is this package's program. unpack
+// release/9.9.9 are the tested commit, dispatch/runs, dispatch/tags and dispatch/publishers are
+// clones with only tools checked out, and dispatch/bin/gh is this package's program. unpack
 // holds a copy of deb_unpack.py and one directory per case. pins starts a copy of
 // measurement_artifacts.py whose root is target/host-tools/pins. bucket/tool is the installed
 // bucket_tool program without its resolver. shells stages kits with this checkout's
@@ -173,23 +174,28 @@ fn put(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
     Ok(())
 }
 
-// Runs ci-dispatch with the given known runs and returns the gh calls that would start one.
+// Runs ci-dispatch with the given known runs and returns the gh calls that change a repository.
+// api holds the rows gh.hirsel answers api calls from. dir belongs to one test, since tests run at
+// the same time.
 fn dispatch(
     tasks: Tasks,
     x: Exec,
     root: Dir,
+    dir: String,
     runs: String,
+    api: String,
     argv: List[String],
 ) -> Result[(Ran, List[String]), String] waits {
-    let checkout = host.open_dir(root, "dispatch/checkout") ?=> |_| "missing checkout"
+    let checkout = host.open_dir(root, "dispatch/\(dir)") ?=> |_| "missing checkout"
+    put(checkout, "gh-api", string.as_bytes(api))?
     put(checkout, "gh-calls", b"")?
     put(checkout, "gh-runs", string.as_bytes(runs))?
-    let ran = run(tasks, x, "dispatch", "checkout", ["-B", "tools/ci-dispatch"], argv)?
+    let ran = run(tasks, x, "dispatch", dir, ["-B", "tools/ci-dispatch"], argv)?
     let mut started: List[String] = []
     let calls = read(checkout, "gh-calls")?
     let mut at = 0u64
     while let Some((call, next)) = std.string.next_line(calls, at) {
-        if string.starts_with(call, "workflow run ") {
+        if string.starts_with(call, "workflow run ") || std.string.contains(call, "POST") {
             list.push(mut started, clone(call))
         }
         at = next
@@ -198,7 +204,12 @@ fn dispatch(
 }
 
 fn row(id: u64, sha: String, status: String) -> String {
-    "{\"databaseId\": \(id), \"status\": \"\(status)\", \"conclusion\": \"\", \"event\": \"push\", \"headSha\": \"\(sha)\", \"url\": \"run-\(id)\", \"createdAt\": \"2026-12-05T10:00:00Z\"}"
+    ended(id, sha, status, "")
+}
+
+// A higher id is a newer run.
+fn ended(id: u64, sha: String, status: String, conclusion: String) -> String {
+    "{\"databaseId\": \(id), \"status\": \"\(status)\", \"conclusion\": \"\(conclusion)\", \"event\": \"push\", \"headSha\": \"\(sha)\", \"url\": \"run-\(id)\", \"createdAt\": \"2026-12-05T10:00:\(id)Z\"}"
 }
 
 @test
@@ -211,14 +222,14 @@ fn a_dispatch_never_duplicates_a_run_at_the_same_commit(
     let other = row(76, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "in_progress")
     for status in ["in_progress", "completed"] {
         let runs = "[\(other), \(row(77, SHA, status))]"
-        let (ran, started) = dispatch(tasks, x, root, runs, argv)?
+        let (ran, started) = dispatch(tasks, x, root, "runs", runs, "", argv)?
         assert(
             ran.status == 0
                 && list.is_empty(started)
                 && std.string.contains(ran.out, "run 77 run-77"),
         )
     }
-    let (ran, started) = dispatch(tasks, x, root, "[\(other)]", argv)?
+    let (ran, started) = dispatch(tasks, x, root, "runs", "[\(other)]", "", argv)?
     assert(ran.status == 0)
     assert(started == ["workflow run laws.yml --ref main -R hirsel-lang/quic -f k=v"])
     Ok(())
@@ -236,7 +247,6 @@ fn a_release_starts_only_from_its_own_gates(
     ] = [
         (["release.yml", "v9.9.9", "--push-tag"], "missing release evidence"),
         (["release.yml", "main", "-R", "hirsel-lang/quic"], "is a release workflow"),
-        (["laws.yml", "v9.9.9", "-R", "hirsel-lang/quic", "--push-tag"], "releases only"),
         (["laws.yml", "main", "-R", "someone/hirsel"], "-R takes"),
         (
             [
@@ -250,7 +260,7 @@ fn a_release_starts_only_from_its_own_gates(
         ),
     ]
     for (argv, reason) in refused {
-        let (ran, started) = dispatch(tasks, x, root, "[]", argv)?
+        let (ran, started) = dispatch(tasks, x, root, "checkout", "[]", "", argv)?
         if ran.status != 1 || !std.string.contains(ran.err, reason) || !list.is_empty(started) {
             fail("\(argv[0]) \(argv[1]): \(ran.status) \(ran.err)")
         }
@@ -259,6 +269,211 @@ fn a_release_starts_only_from_its_own_gates(
     std.dir.list(root, mut tags, Some("dispatch/origin.git/refs/tags")) ?=> |_| "missing origin"
     assert(list.is_empty(tags))
     Ok(())
+}
+
+const LIBRARY: String = "repos/hirsel-lang/certs"
+
+const OTHER: String = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+// Tags v1.2.3 of a workspace whose certs member has that version. laws.yml only tests and runs on
+// every push; publish.yml is the given workflow. The rows in changed go before the usual ones.
+fn tag_library(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    dir: String,
+    runs: String,
+    publish: String,
+    changed: String,
+) -> Result[(Ran, List[String]), String] waits {
+    let api =
+        #|ref/heads/main	{"object": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}
+        #|matching-refs	[{"ref": "refs/tags/v1.2.30"}]
+        #|contents/.github/workflows?	[{"name": "laws.yml", "type": "file"}, {"name": "publish.yml", "type": "file"}]
+        #|workflows/laws.yml?	{on: push, jobs: {laws: {runs-on: ubuntu-24.04}}}
+        #|permissions/workflow	{"default_workflow_permissions": "read"}
+        #|contents/hirsel.hdata	pkg_v1.Workspace(members: ["acme", "certs"])
+        #|contents/acme/hirsel.hdata	pkg_v1.Package(name: "hirsel.ai/acme", version: "3.0.0", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("a.hirsel", "a")], dependencies: [])
+        #|contents/certs/hirsel.hdata	pkg_v1.Package(name: "hirsel.ai/certs", version: "1.2.3", min_hirsel: "0.6.0", charge: ChargeV1, sources: [("a.hirsel", "a")], dependencies: [])
+        #|
+    let about = "\(LIBRARY)\t{\"full_name\": \"hirsel-lang/certs\", \"private\": false}\n"
+    dispatch(
+        tasks,
+        x,
+        root,
+        dir,
+        runs, "\(changed)workflows/publish.yml?\t\(publish)\n\(api)\(about)",
+        ["laws.yml", "v1.2.3", "-R", "hirsel-lang/certs", "--push-tag"],
+    )
+}
+
+fn refuses(ran: Ran, started: List[String], reason: String, what: String) -> Result[(), String] {
+    if ran.status != 1 || !std.string.contains(ran.err, reason) || !list.is_empty(started) {
+        fail("\(what): \(ran.status) \(ran.out) \(ran.err)")
+    }
+    Ok(())
+}
+
+const MANUAL: String =
+    "{on: workflow_dispatch, permissions: {id-token: write}, jobs: {p: {environment: release}}}"
+
+@test
+fn a_library_tag_goes_only_on_a_public_green_main_of_its_version(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let green = ended(20, SHA, "completed", "success")
+    let good = "[\(ended(11, SHA, "completed", "failure")), \(green)]"
+    let (ran, started) = tag_library(tasks, x, root, "tags", good, MANUAL, "")?
+    if ran.status != 0 {
+        fail(clone(ran.err))
+    }
+    assert(
+        started == ["api --method POST -f ref=refs/tags/v1.2.3 -f sha=\(SHA) \(LIBRARY)/git/refs"],
+    )
+
+    let mistaken: List[
+        (List[String], String),
+    ] = [
+        (["laws.yml", "v1.2.3", "-R", "hirsel-lang/git"], "releases are held"),
+        (["laws.yml", "v1.2.3", "-R", "hirsel-lang/codecs"], "releases are held"),
+        (["publish.yml", "v1.2.3", "-R", "hirsel-lang/certs"], "takes laws.yml"),
+        (["laws.yml", "v1.2.3", "-R", "hirsel-lang/certs", "-f", "k=v"], "no workflow inputs"),
+        (["laws.yml", "v1.2.3-pre", "-R", "hirsel-lang/certs"], "is vX.Y.Z"),
+        (["laws.yml", "1.2.3", "-R", "hirsel-lang/certs"], "is vX.Y.Z"),
+    ]
+    for (argv, reason) in mistaken {
+        let mut full: List[String] = clone(argv)
+        list.push(mut full, "--push-tag")
+        let (ran, started) = dispatch(tasks, x, root, "tags", good, "", full)?
+        refuses(ran, started, reason, "\(argv[0]) \(argv[1]) \(argv[3])")?
+    }
+
+    for (
+        runs,
+        reason,
+    ) in [
+        ("[\(ended(30, OTHER, "completed", "success"))]", "has no run"),
+        ("[\(green), \(ended(21, SHA, "completed", "failure"))]", "is not green: run-21"),
+        ("[\(green), \(ended(21, SHA, "completed", "cancelled"))]", "is not green: run-21"),
+        ("[\(green), \(row(21, SHA, "in_progress"))]", "is not green: run-21"),
+    ] {
+        let (ran, started) = tag_library(tasks, x, root, "tags", runs, MANUAL, "")?
+        refuses(ran, started, reason, runs)?
+    }
+
+    let head = "ref/heads/main\t{\"object\": {\"sha\": "
+    let named = "\(LIBRARY)\t{\"full_name\": \"hirsel-lang/"
+    for (
+        changed,
+        reason,
+    ) in [
+        ("matching-refs\t[{\"ref\": \"refs/tags/v1.2.3\"}]\n", "already exists"),
+        (
+            "contents/certs/hirsel.hdata\tpkg_v1.Workspace(members: [])\n",
+            "no package hirsel.ai/certs",
+        ),
+        (
+            "contents/hirsel.hdata\tpkg_v1.Package(name: \"hirsel.ai/certs\", version: \"1.2.4\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"a.hirsel\", \"a\")], dependencies: [])\n",
+            "has version 1.2.4",
+        ),
+        ("\(head)\"\(SHA)\"}}\n\(head)\"\(OTHER)\"}}\n", "moved during the checks"),
+    ] {
+        let (ran, started) = tag_library(tasks, x, root, "tags", good, MANUAL, changed)?
+        refuses(ran, started, reason, changed)?
+    }
+
+    // The repository is read first, and its row would also answer every later call.
+    for (
+        about,
+        reason,
+    ) in [
+        ("\(named)certs\", \"private\": true}\n", "is private"),
+        ("\(named)git\", \"private\": false}\n", "is hirsel-lang/git"),
+    ] {
+        let (ran, started) = tag_library(tasks, x, root, "tags", good, MANUAL, about)?
+        refuses(ran, started, reason, about)?
+    }
+
+    for read in [
+        "\(LIBRARY)",
+        "matching-refs",
+        "ref/heads/main",
+        "contents/.github/workflows?",
+        "workflows/laws.yml?",
+        "permissions/workflow",
+        "contents/hirsel.hdata",
+        "contents/certs/hirsel.hdata",
+    ] {
+        let (ran, started) = tag_library(tasks, x, root, "tags", good, MANUAL, "\(read)\tFAIL\n")?
+        refuses(ran, started, "HTTP 502", read)?
+    }
+    let (ran, started) = tag_library(tasks, x, root, "tags", "", MANUAL, "")?
+    refuses(ran, started, "JSONDecodeError", "run list")
+}
+
+@test
+fn a_library_tag_starts_no_workflow_that_can_publish(
+    tasks: Tasks,
+    root: Dir,
+    x: Exec,
+) -> Result[(), String] waits {
+    let green = "[\(ended(20, SHA, "completed", "success"))]"
+    let publishes = "permissions: {id-token: write}, jobs: {p: {}}}"
+    for on in [
+        "{push: {branches: [main]}, pull_request: , workflow_dispatch: }",
+        "{push: {tags: ['v*', '!v1.2.*']}}",
+        "{push: {tags: ['editor-v*']}}",
+        "{push: {tags-ignore: ['v[0-9]+.*']}}",
+    ] {
+        let (
+            ran,
+            started,
+        ) = tag_library(tasks, x, root, "publishers", green, "{on: \(on), \(publishes)", "")?
+        if ran.status != 0 || list.len(started) != 1 {
+            fail("\(on): \(ran.err)")
+        }
+    }
+    let starts = "publish.yml would start"
+    let unclear = "cannot tell whether publish.yml"
+    let mut refused: List[(String, String)] = []
+    for on in [
+        "push",
+        "[create]",
+        "{release: {types: [published]}}",
+        "{push: {paths: [src/**]}}",
+        "{push: {branches: [main], tags: ['v[0-9]+.*']}}",
+        "{push: {tags-ignore: ['editor-*']}}",
+        "{workflow_run: {workflows: [Laws]}}",
+    ] {
+        list.push(mut refused, ("{on: \(on), \(publishes)", clone(starts)))
+    }
+    for rest in [
+        "permissions: write-all, jobs: {p: {}}",
+        "permissions: {packages: write}, jobs: {p: {}}",
+        "permissions: {}, jobs: {t: {}, p: {permissions: {contents: write}}}",
+        "permissions: {}, jobs: {p: {uses: o/r/.github/workflows/w.yml@v1, permissions: {id-token: write}}}",
+        "permissions: {}, jobs: {p: {environment: release}}",
+        "permissions: {}, jobs: {p: {environment: {name: release}}}",
+    ] {
+        list.push(mut refused, ("{on: push, \(rest)}", clone(starts)))
+    }
+    for text in [
+        "",
+        "{on: [push",
+        "{jobs: {p: {}}}", "{on: push, on: workflow_dispatch, \(publishes)", "{on: {push: {tags: ['v[!0]*']}}, \(publishes)",
+        "{on: push, permissions: {}, jobs: {p: {environment: '${{ inputs.e }}'}}}",
+    ] {
+        list.push(mut refused, (clone(text), clone(unclear)))
+    }
+    for (text, reason) in refused {
+        let (ran, started) = tag_library(tasks, x, root, "publishers", green, text, "")?
+        refuses(ran, started, reason, text)?
+    }
+    let default = "permissions/workflow\t{\"default_workflow_permissions\": \"write\"}\n"
+    let (ran, started) = tag_library(tasks, x, root, "publishers", green, MANUAL, default)?
+    refuses(ran, started, "laws.yml would start", default)
 }
 
 fn octal(mut h: Bytes, at: u64, digits: u64, value: u64) {

@@ -43,6 +43,10 @@ install the CI scanner with `tools/install-gitleaks ~/.local/bin`. With
 Run `.githooks/scan-secrets --staged` to check the index before committing.
 Add exceptions to `.gitleaks.toml` only after verifying the exact fixture.
 
+## Library release tags
+
+`tools/ci-dispatch laws.yml vX.Y.Z -R hirsel-lang/NAME --push-tag` tags the head of a library's `main`; add `--dry-run` to run only the checks. It starts no workflow. It refuses a held or private repository, a tag that exists or differs from the package manifest, a head whose newest `laws.yml` run is not green, and a repository where the tag or its release would start a workflow that can publish. A GitHub read that fails is a refusal. Then make the release with `gh release create vX.Y.Z --verify-tag -R hirsel-lang/NAME`.
+
 ## Editor clients
 
 The [editors repository](https://github.com/hirsel-lang/editors) checks the

@@ -8,6 +8,7 @@
     tools/ci-dispatch editor-release.yml editor-vX.Y.Z --push-tag [--dry-run]
     tools/ci-dispatch release-macos.yml REF -f candidate_tag=TAG -f candidate_commit=SHA
     tools/ci-dispatch WORKFLOW REF -R hirsel-lang/NAME [-f KEY=VALUE ...] [--dry-run]
+    tools/ci-dispatch laws.yml vX.Y.Z -R hirsel-lang/NAME --push-tag [--dry-run]
 
 A prerelease tag does not start a hosted build. `tools/toolchain-dist/cut pre TAG
 --commit SHA` on the signing host qualifies SHA first and then runs the --push-tag form
@@ -32,14 +33,24 @@ Then it runs `gh workflow run WORKFLOW --ref REF`, or tags HEAD and pushes the
 tag. `--dry-run` runs every gate and stops before dispatching.
 
 `-R hirsel-lang/NAME` dispatches a workflow of another hirsel-lang repository,
-which has no checkout here. It refuses --push-tag and release workflows, which
-stay with this repository's gates, and instead requires that WORKFLOW exists at
+which has no checkout here. It refuses release workflows, which stay with this
+repository's gates, and instead requires that WORKFLOW exists at
 REF in that repository and declares workflow_dispatch. A sibling dispatch is
 idempotent for each (repository, WORKFLOW, REF's head commit): when any run of
 WORKFLOW already exists at that commit, in flight or completed and however it was
 started, ci-dispatch prints it, exits 0 and dispatches nothing. Only a commit with no
 run of WORKFLOW gets a new one. A landing push usually starts that run itself, so
 wait on the printed run id.
+
+With --push-tag it tags a library release instead and starts no workflow. The tag goes
+on the head of the library's main, and laws.yml names the run that must be green there.
+It refuses unless the repository is public and not held, the tag is a new vX.Y.Z equal
+to the version in the package manifest (in a workspace, the package hirsel.ai/NAME), the
+newest laws.yml run at that commit succeeded, and main has not moved since the checks.
+It also refuses when a workflow that the tag or its release would start can publish: one
+with id-token, packages or contents write, or the release environment. Anything it
+cannot read is a refusal. It creates only the tag and never moves one; make the release
+afterwards with `gh release create TAG --verify-tag -R hirsel-lang/NAME`.
 """
 import argparse
 import base64
@@ -55,13 +66,17 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'tools/toolchain-dist'))
 import release_decision
 from release_decision import CORE, RELEASE_TAG  # noqa: E402
-from hdata import check_release_tag  # noqa: E402
+from hdata import check_release_tag, compiler  # noqa: E402
+from tools.lib.hdata import option, project  # noqa: E402
 
 EDITOR_WORKFLOW = 'editor-release.yml'
 EDITOR_TAG = re.compile(rf'editor-v{CORE}')
 IN_FLIGHT = {'queued', 'in_progress', 'waiting', 'requested', 'pending'}
 HOME_REPO = 'hirsel-lang/hirsel'
 ORG_REPO = re.compile(r'hirsel-lang/[A-Za-z0-9._-]+')
+HELD_REPOS = {'hirsel-lang/git', 'hirsel-lang/codecs'}
+LIBRARY_TAG = re.compile(rf'v({CORE})')
+PUBLISH_RIGHTS = ('id-token', 'packages', 'contents')
 
 
 def git(*args, check=True):
@@ -106,18 +121,24 @@ def is_ancestor(older, newer):
                           capture_output=True).returncode == 0
 
 
+def runs_at(workflow, commit, repo=()):
+    """Return the runs of WORKFLOW at COMMIT, newest first."""
+    runs = json.loads(subprocess.check_output(
+        ['gh', 'run', 'list', *repo, '--workflow', workflow, '--commit', commit, '--limit', '50',
+         '--json', 'databaseId,status,conclusion,event,headSha,url,createdAt'], cwd=ROOT, text=True))
+    return sorted((run for run in runs if run['headSha'] == commit),
+                  key=lambda run: (run['createdAt'], run['databaseId']), reverse=True)
+
+
 def run_at(workflow, commit, repo=(), completed=False):
     """Return the run of WORKFLOW at COMMIT a dispatch would duplicate, or None.
 
     An in-flight run wins over a completed one; among equals the newest wins. Completed
     runs count only when COMPLETED is set.
     """
-    runs = json.loads(subprocess.check_output(
-        ['gh', 'run', 'list', *repo, '--workflow', workflow, '--commit', commit, '--limit', '50',
-         '--json', 'databaseId,status,conclusion,event,headSha,url,createdAt'], cwd=ROOT, text=True))
-    runs = [run for run in runs if run['headSha'] == commit and (completed or run['status'] in IN_FLIGHT)]
-    runs.sort(key=lambda run: (run['status'] in IN_FLIGHT, run['createdAt']), reverse=True)
-    return runs[0] if runs else None
+    runs = runs_at(workflow, commit, repo)
+    in_flight = [run for run in runs if run['status'] in IN_FLIGHT]
+    return next(iter(in_flight or (runs if completed else [])), None)
 
 
 def reuse(run, workflow, commit, fields):
@@ -133,11 +154,201 @@ def reuse(run, workflow, commit, fields):
     return 0
 
 
+def gh_api(path, *options):
+    found = subprocess.run(['gh', 'api', *options, path], cwd=ROOT, capture_output=True, text=True)
+    if found.returncode:
+        raise ValueError(f'gh api {path} failed: {found.stderr.strip()}')
+    return found.stdout
+
+
+def repo_file(repo, path, commit):
+    return gh_api(f'repos/{repo}/contents/{quote(path)}?ref={commit}', '-H', 'Accept: application/vnd.github.raw+json')
+
+
+def main_head(repo):
+    head = json.loads(gh_api(f'repos/{repo}/git/ref/heads/main'))['object']['sha']
+    if not re.fullmatch(r'[0-9a-f]{40}', head):
+        raise ValueError(f'cannot resolve main in {repo}')
+    return head
+
+
+def library_version(repo, commit):
+    """Return the version of REPO's package, or in a workspace of the package named after REPO."""
+    def manifest(directory):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / 'hirsel.hdata'
+            path.write_text(repo_file(repo, f'{directory}hirsel.hdata', commit))
+            data = project(path, compiler=compiler())
+        return data['root'], data['value']
+
+    root, value = manifest('')
+    if root == 'pkg_v1.Package':
+        return value['version']
+    if root != 'pkg_v1.Workspace':
+        raise ValueError(f'hirsel.hdata is a {root}, not a package or workspace')
+    name = repo.partition('/')[2]
+    package = option(value['root_package'])
+    if package and package['name'] == f'hirsel.ai/{name}':
+        return package['version']
+    for member in sorted(value['members'], key=lambda member: member != name):
+        root, package = manifest(f'{member}/')
+        if root == 'pkg_v1.Package' and package['name'] == f'hirsel.ai/{name}':
+            return package['version']
+    raise ValueError(f'{repo} has no package hirsel.ai/{name}')
+
+
+def workflow_value(node):
+    """Turn a YAML node into strings, lists and dicts; `on` stays a string."""
+    import yaml
+    if isinstance(node, yaml.ScalarNode):
+        return node.value
+    if isinstance(node, yaml.SequenceNode):
+        return [workflow_value(item) for item in node.value]
+    if not isinstance(node, yaml.MappingNode):
+        raise ValueError('it is empty')
+    pairs = [(workflow_value(key), workflow_value(value)) for key, value in node.value]
+    value = dict(pairs)
+    if len(value) != len(pairs) or '<<' in value:
+        raise ValueError('it repeats or merges a key')
+    return value
+
+
+def filter_matches(patterns, tag):
+    """Apply a GitHub branch or tag filter: the last pattern that matches decides."""
+    matched = False
+    for pattern in [patterns] if isinstance(patterns, str) else patterns:
+        parts = re.findall(r'\*\*|\[[A-Za-z0-9-]+\]|[*?+]|[^][*?+\\]', pattern.removeprefix('!'))
+        if ''.join(parts) != pattern.removeprefix('!'):
+            raise ValueError(f'its filter {pattern} is not understood')
+        rule = ''.join({'**': '.*', '*': '[^/]*'}.get(part) or
+                       (part if part in '?+' or len(part) > 1 else re.escape(part)) for part in parts)
+        if re.fullmatch(rule, tag):
+            matched = not pattern.startswith('!')
+    return matched
+
+
+def starts_on_tag(on, tag):
+    """Whether pushing TAG, or making a release of it, starts a workflow with these triggers."""
+    if not isinstance(on, dict):
+        on = dict.fromkeys([on] if isinstance(on, str) else on, '')
+    if 'create' in on or 'release' in on:
+        return True
+    if 'push' in on:
+        push = on['push'] or {}
+        if not isinstance(push, dict) or set(push) - {'branches', 'branches-ignore', 'tags', 'tags-ignore',
+                                                      'paths', 'paths-ignore'}:
+            raise ValueError('its push trigger is not understood')
+        if 'tags' in push:
+            started = filter_matches(push['tags'], tag)
+        elif 'tags-ignore' in push:
+            started = not filter_matches(push['tags-ignore'], tag)
+        else:
+            started = not {'branches', 'branches-ignore'} & set(push)
+        if started:
+            return True
+    # A run that the tag started has the tag as its branch.
+    if 'workflow_run' in on:
+        branches = on['workflow_run'].get('branches')
+        return branches is None or filter_matches(branches, tag)
+    return False
+
+
+def can_publish(repo, workflow):
+    """Whether a job of WORKFLOW, or a reusable workflow it calls, gets rights to publish."""
+    jobs = list(workflow['jobs'].values())
+    stated = [part['permissions'] for part in [workflow, *jobs] if 'permissions' in part]
+    if 'permissions' not in workflow and any('permissions' not in job for job in jobs):
+        default = json.loads(gh_api(f'repos/{repo}/actions/permissions/workflow'))['default_workflow_permissions']
+        stated.append(f'{default}-all')
+    for rights in stated:
+        if rights == 'write-all':
+            return True
+        if rights == 'read-all':
+            continue
+        if not isinstance(rights, dict) or set(rights.values()) - {'read', 'write', 'none'}:
+            raise ValueError('its permissions are not understood')
+        if any(rights.get(right) == 'write' for right in PUBLISH_RIGHTS):
+            return True
+    for job in jobs:
+        environment = job.get('environment', '')
+        name = environment['name'] if isinstance(environment, dict) else environment
+        if '${{' in name:
+            raise ValueError('its environment is an expression')
+        if name.lower() == 'release':
+            return True
+    return False
+
+
+def publisher_refusal(repo, commit, tag):
+    import yaml
+    directory = '.github/workflows'
+    for entry in json.loads(gh_api(f'repos/{repo}/contents/{directory}?ref={commit}')):
+        name = entry['name']
+        if not name.endswith(('.yml', '.yaml')):
+            continue
+        try:
+            if entry['type'] != 'file':
+                raise ValueError('it is not a regular file')
+            workflow = workflow_value(yaml.compose(repo_file(repo, f'{directory}/{name}', commit), yaml.SafeLoader))
+            if starts_on_tag(workflow['on'], tag) and can_publish(repo, workflow):
+                return f'{name} would start on the tag or its release and can publish'
+        except (AttributeError, KeyError, RecursionError, TypeError, ValueError, yaml.YAMLError) as error:
+            return f'cannot tell whether {name} would publish: {error!r}'
+    return None
+
+
+def tag_library(args, workflow):
+    """Tag the head of a library's main once its version, laws and workflows allow a release."""
+    repo, tag = args.repo, args.ref
+    if repo in HELD_REPOS:
+        return refuse(f'{repo} releases are held')
+    if workflow != 'laws.yml':
+        return refuse('a library tag takes laws.yml, the run that must be green')
+    if args.field:
+        return refuse('a tag push takes no workflow inputs')
+    version = LIBRARY_TAG.fullmatch(tag)
+    if not version:
+        return refuse(f'a library tag is vX.Y.Z, not {tag}')
+    try:
+        about = json.loads(gh_api(f'repos/{repo}'))
+        if about['full_name'] != repo:
+            return refuse(f"{repo} is {about['full_name']}; use that name")
+        if about['private'] is not False:
+            return refuse(f'{repo} is private')
+        if any(row['ref'] == f'refs/tags/{tag}'
+               for row in json.loads(gh_api(f'repos/{repo}/git/matching-refs/tags/{tag}'))):
+            return refuse(f'tag {tag} already exists in {repo}')
+        commit = main_head(repo)
+        print(f'ci-dispatch: {repo} {tag} at main ({commit[:12]})', flush=True)
+        runs = runs_at(workflow, commit, ('-R', repo))
+        if not runs:
+            return refuse(f'{workflow} has no run at {commit[:12]}')
+        if (runs[0]['status'], runs[0]['conclusion']) != ('completed', 'success'):
+            return refuse(f"the newest {workflow} run at {commit[:12]} is not green: {runs[0]['url']} "
+                          f"{runs[0]['status']} {runs[0]['conclusion']}")
+        if failure := publisher_refusal(repo, commit, tag):
+            return refuse(failure)
+        packaged = library_version(repo, commit)
+        if packaged != version[1]:
+            return refuse(f'the package manifest at {commit[:12]} has version {packaged}, not {version[1]}')
+        if main_head(repo) != commit:
+            return refuse(f'main of {repo} moved during the checks; run this again')
+        if args.dry_run:
+            print('ci-dispatch: every gate passed; --dry-run, no tag created', flush=True)
+            return 0
+        # Creating a ref fails when it exists, so this never moves a tag.
+        gh_api(f'repos/{repo}/git/refs', '--method', 'POST', '-f', f'ref=refs/tags/{tag}', '-f', f'sha={commit}')
+    except (AttributeError, ImportError, KeyError, OSError, TypeError, ValueError,
+            subprocess.SubprocessError) as error:
+        return refuse(f'{type(error).__name__}: {error}')
+    print(f'ci-dispatch: tagged {repo} {tag} ({commit[:12]}); '
+          f'next: gh release create {tag} --verify-tag -R {repo}', flush=True)
+    return 0
+
+
 def dispatch_sibling(args, workflow):
     """Dispatch WORKFLOW of another hirsel-lang repository, which has no checkout here."""
     repo = args.repo
-    if args.push_tag:
-        return refuse(f'--push-tag cuts {HOME_REPO} releases only')
     if workflow.startswith('release') or workflow == EDITOR_WORKFLOW:
         return refuse(f'{workflow} is a release workflow; release cuts run from {HOME_REPO}')
     path = f'.github/workflows/{workflow}'
@@ -173,16 +384,16 @@ def main(argv):
     parser.add_argument('-f', '--field', action='append', default=[], metavar='KEY=VALUE',
                         help='a workflow_dispatch input, passed to gh workflow run')
     parser.add_argument('--push-tag', action='store_true',
-                        help="create release tag REF at origin's release branch head and push it")
+                        help="create release tag REF at origin's release branch head, or with -R at the library's main")
     parser.add_argument('--dry-run', action='store_true', help='run every gate, then stop before dispatching')
     parser.add_argument('-R', '--repo', metavar='hirsel-lang/NAME',
-                        help=f'dispatch in another hirsel-lang repository (default {HOME_REPO})')
+                        help=f'dispatch in, or with --push-tag tag, another hirsel-lang repository (default {HOME_REPO})')
     args = parser.parse_args(argv)
     workflow = Path(args.workflow).name
     if args.repo is not None and not ORG_REPO.fullmatch(args.repo):
         return refuse(f'-R takes hirsel-lang/NAME, not {args.repo}')
     if args.repo not in (None, HOME_REPO):
-        return dispatch_sibling(args, workflow)
+        return (tag_library if args.push_tag else dispatch_sibling)(args, workflow)
     if not (ROOT / '.github/workflows' / workflow).is_file():
         return refuse(f'.github/workflows/{workflow} does not exist')
     head = git('rev-parse', 'HEAD')
