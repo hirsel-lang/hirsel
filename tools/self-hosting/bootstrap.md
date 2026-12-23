@@ -8,9 +8,9 @@ tools/compiler-bootstrap [--fresh] [--cache <path> [--key-file <path>]] \
     [--compiler compiler] [--out <path>]
 ```
 
-Without `--cache`, `bootstrap-driver`, `stage`, `stage-config-export` and
-`stage-source-tools` share `native-build-cache` in the user cache root, so
-every worktree reuses one another's packs. Receipts then report absolute
+Without `--cache`, `bootstrap-driver`, `stage` and `stage-config-export` share
+`native-build-cache` in the user cache root, so every worktree reuses one
+another's packs. Receipts then report absolute
 `pack` paths. With no cache root they use `target/hirsel-cache` in the
 workspace. `--cache` selects a workspace-relative cache instead.
 
