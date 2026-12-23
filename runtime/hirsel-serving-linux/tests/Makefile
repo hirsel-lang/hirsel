@@ -122,7 +122,7 @@ assembly-run:
 	wait "$$parent"
 	test "$$passed" = 1
 	grep -q 'admission deadline passed' receipt
-	grep -q 'expected u8, found String' receipt
+	grep -q 'expected u8, found core@1/core/String' receipt
 	cd state/objects
 	records=(assemblies/*)
 	images=(images/*)
@@ -187,7 +187,7 @@ catalog-run:
 	printf '%s\n' 'pub fn main() -> u8 { "bad result" }' >source/main.hirsel
 	plan_release broken complete
 	if publish_release >broken.log; then exit 1; fi
-	grep -Fq 'expected u8, found String' broken.log
+	grep -Fq 'expected u8, found core@1/core/String' broken.log
 	mv valid.hirsel source/main.hirsel
 	test ! -e objects/recipes
 	plan_release interrupted complete
