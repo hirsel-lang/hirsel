@@ -75,19 +75,26 @@ static uint8_t parked(Context *ctx, void *result, void *input) {
 // Use one frame layout for every visit to the recycled stack.
 static __attribute__((noinline)) uint8_t probe_stack(Context *ctx, void *result, void *input) {
     (void)ctx;
+    static size_t clear;
+    const Word fill = 0x5a5a5a5a5a5a5a5a;
     Word prev = *(Word *)input;
-    volatile unsigned char buf[98304];
+    volatile Word buf[12288];
+    // The runtime supplies the initial bytes on both warm and cold pages.
+    __asm__ volatile("" : "=m"(buf));
     if (prev < 2) {
+        // The runtime may call helpers on a task's stack before the body, as
+        // the profile shell does, so their frames can end inside the buffer.
+        for (clear = 0; clear < 12288 && !buf[clear]; ++clear) {}
+        assert(clear >= 12288 - 512);
         // Not every frame tests the stack limit or writes all the pages it
         // spans, so the second visit leaves one byte and no other trace.
-        for (size_t i = 0; i < (prev ? 1 : sizeof buf); ++i) buf[i] = 0x5a;
+        if (prev) *(volatile unsigned char *)buf = 0x5a;
+        else for (size_t i = 0; i < 12288; ++i) buf[i] = fill;
         *(Word *)result = (Word)&buf[0];
         return 0;
     }
     assert((Word)&buf[0] == prev);
-    // The runtime supplies the initial bytes on both warm and cold pages.
-    __asm__ volatile("" : "=m"(buf));
-    for (size_t i = 0; i < sizeof buf; ++i) assert(buf[i] == 0);
+    for (size_t i = 0; i < 12288; ++i) assert(i < clear ? !buf[i] : buf[i] != fill);
     *(Word *)result = 1;
     return 0;
 }
