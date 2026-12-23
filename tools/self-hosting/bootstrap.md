@@ -58,7 +58,8 @@ tools/compiler-cycle kit OUT [--remote-client PATH]
 This puts the checkout's complete kit at `OUT` and prints its path. It first asks
 the remote cache of `config.hdata` for the kit published under this commit's kit key. On a miss it stages the kit and, for a user with a signing key,
 publishes it. A checkout that edits a kit source has no key and only stages. `OUT`
-holds the commit in `revision` and the compiler in `record.json` as `driver_digest`.
+holds the commit in `revision` and the compiler in `record.json` as `driver_digest`,
+with its size as `driver_bytes`.
 
 The key is the SHA-256 over the `git ls-tree` entries of `KIT_TREES` in
 `tools/compiler_cycle/cache.py`, the remote client's digest and
