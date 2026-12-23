@@ -210,16 +210,12 @@ The result is `false` unless all of these hold:
   `w1′ = UseHint(h, w′)` and `c̃′ = H(μ ‖ w1Encode(w1′), 48)`. `c̃` and `c̃′` are compared
   whole, byte for byte.
 
-**Backend.** The kernel is one Rust module in `hirsel-core-net`, the crate that holds the
-other signature kernels. `secret`'s ML-DSA-65 signing, generation and public-key derivation
-call the same module ([TLS-5](tls.md#tls-5-secrets)), and so does the driver's command-line
-signer, so a signer and a verifier built by one toolchain share one encoder. The module
-wraps the portable instantiation of `libcrux-ml-dsa` 0.0.12, and only that one: the crate's
-build scripts, which would compile vector code beside it, do not run. It was chosen over
-RustCrypto `ml-dsa` 0.1.2, which passes the same vectors, because it verifies in about 37%
-fewer instructions, signs in about half, and needs less stack (128 KiB to verify, 192 KiB
-to sign). ring 0.17.14 has no ML-DSA. The freestanding Wasm32 compute runtime has no
-ML-DSA-65 kernel, so that target refuses `mldsa65.verify` at compile time.
+**Backend.** The kernel is Hirsel code in the native runtime, `runtime/hirsel-rt-tls/mldsa`.
+`secret`'s ML-DSA-65 signing, generation and public-key derivation call the same modules
+([TLS-5](tls.md#tls-5-secrets)). The command line signs with its own implementation,
+`compiler/hirsel-cli-args/mldsa65_key.hirsel`, which the Wycheproof signing vectors check. The
+freestanding Wasm32 compute runtime has no ML-DSA-65 kernel, so that target refuses
+`mldsa65.verify` at compile time.
 
 **Charge.** `mldsa65.verify` is `noalloc` and takes one step plus its work steps
 ([MEM-30](budgets.md#mem-30-step-bounds)): the weight of its row and one step for each
@@ -257,12 +253,12 @@ nothing else changed.
 | **ML3** strict hint encoding | a `HintBitUnpack` that accepts unsorted, repeated or surplus indices, ignores nonzero padding or reads past the 61 hint bytes: the first three make a second encoding of a valid signature, and the last reads out of bounds | Within ML1's walk: tcIds 16 (indices in reverse order), 17 and 20 (more than `ω` hints), 18 (nonzero padding), 19 (a repeated index), 150 (a count below the one before it), and 151, 152 and 160 (counts that point past the hint section or overlap it) give `false`; tcIds 148 (exactly `ω` hints) and 149 (a polynomial with none) give `true`. The expected values come from `HintBitUnpack`. |
 | **ML4** empty context | a context taken from anywhere, or `M′` built without its two-byte prefix | Within ML1's walk: tcIds 1 and 2, signed with an empty context, give `true`; tcIds 3 and 4, valid under contexts of 7 and 255 bytes, give `false`, because `mldsa65.verify` builds `M′` with the empty context. |
 | **ML5** lengths | a wrong length that fails the call, reads past the carrier, or is accepted | Within ML1's walk: tcIds 6, 7 and 157 (signatures of 3308 and 3310 bytes) and 69, 70, 158 and 159 (keys of 1951 and 1953 bytes) give `false`. Besides the walk: tcId 1's key and message with an empty signature, and its message and signature with an empty key, give `false`, and neither fails the call. |
-| **ML6** ACVP | key generation that hashes `ξ` without the bytes `k` and `l`, a wrong `ExpandMask` counter or rejection loop, hedged signing that ignores `rnd`, or `M′` framed wrong around a context | In the backend module's Rust tests: for keyGen tgId 2, `ML-DSA.KeyGen_internal(seed)` gives the case's `pk` and `sk`; for sigGen tgIds 3 and 15 (pure, deterministic and hedged with the case's `rnd`), `ML-DSA.Sign` over the case's message and context gives its `signature`; for tgIds 10 and 22, `ML-DSA.Sign_internal` with the case's message as `M′` gives it; for sigVer tgIds 3 and 10, the verdict is the case's `testPassed`. These cases run below `core` because their private keys are expanded `sk` values, which `secret` refuses, and most of their contexts are nonempty. In the core harness, sigVer tgId 3's one case with an empty context, tcId 39 (`modified message`), gives `false` through `mldsa65.verify`. |
+| **ML6** ACVP | key generation that hashes `ξ` without the bytes `k` and `l`, a wrong `ExpandMask` counter or rejection loop, hedged signing that ignores `rnd`, or `M′` framed wrong around a context | In the native runtime's tests: for keyGen tgId 2, `ML-DSA.KeyGen_internal(seed)` gives the case's `pk` and `sk`; for sigGen tgIds 3 and 15 (pure, deterministic and hedged with the case's `rnd`), `ML-DSA.Sign` over the case's message and context gives its `signature`; for tgIds 10 and 22, `ML-DSA.Sign_internal` with the case's message as `M′` gives it; for sigVer tgIds 3 and 10, the verdict is the case's `testPassed`. These cases run below `core` because their private keys are expanded `sk` values, which `secret` refuses, and most of their contexts are nonempty. In the core harness, sigVer tgId 3's one case with an empty context, tcId 39 (`modified message`), gives `false` through `mldsa65.verify`. |
 | **ML7** reference charge | a kernel lowered as library code that loops, a charge per byte of the key, or a missing weight | With `W` and `Q` the weight and quantum of `mldsa65.verify`'s MEM-30 row and `n = W + ceil(11 / Q)`, in a test package, whose call takes one step of its own, `bound bytes 0 { bound steps n + 1 { mldsa65.verify(k, m, s) } }` gives `Ok(Ok(true))` for tcId 1, whose message is 11 bytes, and `bound steps n − 1` gives `Error(OutOfTime(steps: n − 1))`. The arguments are locals bound outside the scopes. By hand from MEM-30's table: the weight, one step for the call, one per quantum or part of the message, and nothing admitted. |
 | **ML8** seed round trip | a generation that derives another key than `ML-DSA.KeyGen_internal` from the same `ξ`, a seed-form document `sign` reads otherwise, a signature over another `M′` than the verifier's, or `rnd` not taken from the `Random` | Each ACVP keyGen tgId 2 `seed`, tcIds 26 to 50, sealed under `seed(mldsa65)`, through `secret.sign_key_from_seed(MlDsa65, seed, "sign(mldsa65)", mut public)` appends exactly that case's `pk` to `public`, and `secret.public_key` of the key gives it again. `secret.sign` with tcId 26's key, `MlDsa65`, a `provide.random_tape` of 32 bytes and a message appends 3309 bytes, which `mldsa65.verify` with that `pk` accepts. For each `valid` case of `mldsa_65_sign_seed_test.json` with a `msg`, no `rnd` and no `ctx` or an empty one, the same steps from `privateSeed` give `publicKey`, and a tape of 32 zero bytes gives `sig` byte for byte; tcId 109, with its `rnd` on the tape, gives its `sig`. The seeds of tcIds 91 to 93, of 0, 31 and 33 bytes, give `Invalid`. Sealing a seed under `seed(mldsa65) mac` is `Invalid`: a `seed(<alg>)` use stands alone. |
 
 ML1 to ML7 are cases in `core/core/tests/mldsa65.hirsel`, except ML6's ACVP walk, which is in
-the Rust tests of the backend module in `hirsel-core-net`. ML1 walks the whole Wycheproof file
+`runtime/tests/driver/acvp.hirsel`, run on Linux x86-64 and arm64. ML1 walks the whole Wycheproof file
 once, and ML2 to ML5 name cases of that walk: a red there names the law its case belongs to,
 and they add no case of their own beyond ML5's two empty carriers. ML8 is there too, with
 the ACVP keyGen tgId 2 walk, and the refusal of a policy that mixes `seed(mldsa65)` with
