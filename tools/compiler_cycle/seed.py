@@ -250,21 +250,21 @@ def read_sources(compiler_root: Path):
     return {path: path.read_bytes() for path in manifests}, units
 
 
-# Host helpers each seed carries for the CI jobs on that host; the Linux serving and fault laws use these.
+# Host helpers each seed carries for the CI jobs on that host.
 NATIVE_HELPERS = {
-    ("linux", "x86_64"): ("pack_host", "hirsel-fault-laws"),
+    ("linux", "x86_64"): (),
     ("darwin", "arm64"): (),
 }
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-ccd1dfb6/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "abe861cc137cd7ad2eec7a57b116a369d14a0bf628766b9a5f2a165c847eb50d",
-        "executable_sha256": "496595f79ca9f4d7c005798cc5278fabc88add802492607fb60c6b15063b66eb",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-d273a171/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "02f5814e9f9b7ccfe7e20e2467185fdc2b4fef3702508156ac2e5f98a6f3119e",
+        "executable_sha256": "9f6b3f617c351ac64c49d32bb6671b931854fa39bf8be65ef62b828548ca4411",
     },
     ("darwin", "arm64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-ccd1dfb6/hirsel-seed-aarch64-apple-darwin.tar.gz",
-        "archive_sha256": "f22b8d6e37268367de408297a679f84e250d0d678568862b56535e2c9a8bb2f6",
-        "executable_sha256": "6d5f7de7b3e2de25b58c1034a9202f6e34c23a90b1522910d1a4149e8021e3d4",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-d273a171/hirsel-seed-aarch64-apple-darwin.tar.gz",
+        "archive_sha256": "3619d69fa77233f0eefe56449343178376e41583946cbf8f5162fc54ff5421be",
+        "executable_sha256": "6e0b266d5514c587a795c69ab45d866e3f84e03984cda8936bbeb4c27f447383",
     },
 }
 
