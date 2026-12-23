@@ -1133,9 +1133,8 @@ and argument. After checking the saved request, use `triggers.release` on that b
 Resolve an in-doubt send against the provider with `steps.resolve` or `steps.resolve_keyed`
 and the original `steps.outside_key`. Reconcile the effect manually before deciding to
 release or cancel if the lookup cannot establish the result. Never resend on the strength
-of a hold. For types you cannot redeclare, finish on the original build. See the
-[upgrade notes](../../../docs/releases/v0.6.0-pre.md#named-variant-arguments) for the
-affected public types and how to count unfinished runs.
+of a hold. For types you cannot redeclare, finish on the original build. The release's
+upgrade notes list the affected public types and explain how to count unfinished runs.
 
 ### 1.14 Projectors: derived state from `changes` (D8★ = A)
 
