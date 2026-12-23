@@ -400,8 +400,10 @@ what the program is meant to keep, before reading a result:
 - `jitter_bytes` is how far two quiet points may differ, for a reason you can name.
 
 Live and charged bytes decide the verdict. Resident memory that rises while live
-bytes stay level is reported as `slack_bytes`, not as a leak. Without live bytes
-a run is inconclusive.
+bytes stay level is reported as `slack_bytes`, not as a leak, unless the bound
+says how much it may gain in `resident_bytes`. `disk_bytes` limits a cache on
+disk the same way. A figure read from outside the process has no live bytes: it
+needs a level charge and a `resident_bytes` limit, or the run is inconclusive.
 
 Memory a program keeps by design until a limit ends is `growing` too. Such a row
 states a price: each cycle must charge exactly that many bytes, and live bytes
