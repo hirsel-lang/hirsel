@@ -286,7 +286,7 @@ Designate ==
     /\ UNCHANGED <<fleet, place, objects, signed, cand, pairs, receipts, tomb, casAt, pin,
                    erasedAt, hadReceipt, restored, tombBy>>
 
-\* The sweep of P: finish_erase under the designation, or the janitor's entry.
+\* The sweep of P: finish_place_erase under the designation, or the janitor's entry.
 Sweep ==
     /\ tomb # 0 /\ erasedAt = 0
     /\ desig \/ janitor \/ Mutant = "erase_on_tombstone"

@@ -2759,7 +2759,7 @@ Three points reach below Fleet, and each slice that depends on one names it.
      the tombstone, the receipt and everything the receipt's head retained, and the
      eraser receives no final order before E. After both A's clearance and E, the
      removal finishes with only the pinned tombstone listed.
-   - `fleet_stream_clearance_survives_election` shares a batch with a second
+   - `terminal_clear_shared_batch` shares a batch with a second
      Place and delays a pre-detach hold. Crash after row removal, after durable
      pin release and before receipt delivery. Redelivery finishes once. After
      the first sweep, a fresh stream election rebuilds only the second Place's pin

@@ -271,7 +271,7 @@ only check once code exists:
   therefore says nothing about a row dropped from inside a chunk.
 - *Store's end.* `erase_store_end_only` shows Fleet's end is needed. No mutant drops Store's end,
   and in the model Fleet's end alone is enough: Fleet knows every revision, and Store's end only
-  rounds up. `finish_erase` → `WindowOpen` is a second gate against a wrong designation, which the
+  rounds up. `finish_place_erase` → `WindowOpen` is a second gate against a wrong designation, which the
   model's controller never issues.
 - *A crash between the receipt and the terminal CAS* is an interleaving (a stored receipt whose
   candidate never installs, superseded by a second candidate), not a crash action. The reverse
