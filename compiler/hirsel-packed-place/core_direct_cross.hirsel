@@ -1,4 +1,21 @@
-type Owner = Inline[u64, 4]
+// The kernel's rows for one crossing value, as four words each: offset, kind,
+// physical stride and logical width. The high half of a kind is the bytes to
+// skip after its row. A sum is a row of kind 8 whose 32-bit skips, one per tag,
+// start at its third word, so the kernel visits only the live arm.
+//
+// The kernel reads a tag as a whole word. A tag here can be narrower or sit in a
+// niche, so the crossing copy of a value ends with one word per sum row in `tags`.
+type Crossing {
+    words: List[u64],
+    size: u64,
+    tags: List[(u64, admission.publication.Tag)],
+    owned: bool
+}
+
+fn cross_row(mut to: Crossing, offset: u64, kind: u64, physical: u64, logical: u64) {
+    if kind != 64 && kind != 8 { to.owned = true }
+    list.append(mut to.words, [offset, kind, physical, logical])
+}
 
 fn cross_field(
     raw: Bytes,
@@ -6,42 +23,34 @@ fn cross_field(
     placements: Placements,
     ft: u64,
     base: u64,
-    mut owners: List[Owner],
+    mut to: Crossing,
 ) -> Result[(), String] {
     let mut i = ft + 1
     match raw[ft] {
         0 | 23 | 28 => {},
-        1 => cross_shape(raw, shapes, placements, leb(raw, mut i), base, mut owners)?,
+        1 => cross_shape(raw, shapes, placements, leb(raw, mut i), base, mut to)?,
         3 => {
             let stride = element_size(raw, shapes, placements, i)?
             let logical = logical_field(raw, shapes, placements, i)?
-            list.push(mut owners, [base, 0, stride, logical])
-            let mut element: List[Owner] = []
+            let mut element = Crossing(words: [], size: 0, tags: [], owned: false)
             cross_field(raw, shapes, placements, i, 0, mut element)?
-            for row in element {
-                if row[1] != 4 && row[1] != 5 && row[1] != 64 && row[1] & 16 == 0 {
-                    return Error("non-flat shared element")
-                }
-                list.push(mut owners, [row[0], row[1] | 8, row[2], row[3]])
-            }
+            if element.owned { return Error("non-flat shared element") }
+            cross_row(mut to, base, 0, stride, logical)
         },
         7 => {
             let stride = element_size(raw, shapes, placements, i)?
             let n: u64 = list.word_le(raw, field_end(raw, i))
-            let mut element: List[Owner] = []
-            cross_field(raw, shapes, placements, i, base, mut element)?
-            if !list.is_empty(element) {
-                if n > hcompiler.x86_64.FRAME_LIMIT / (32 * list.len(element)) {
+            let start = list.len(to.words)
+            for k in 0u64 .. n {
+                cross_field(raw, shapes, placements, i, base + k * stride, mut to)?
+                let rows = (list.len(to.words) - start) / 4
+                if rows == 0 { break }
+                if k == 0 && n > hcompiler.x86_64.FRAME_LIMIT / (32 * rows) {
                     return Error("shared rows exceed frame")
-                }
-                for k in 0u64 .. n {
-                    for row in element {
-                        list.push(mut owners, [row[0] + k * stride, row[1], row[2], row[3]])
-                    }
                 }
             }
         },
-        8 => list.push(mut owners, [base, 5, 0, 0]),
+        8 => cross_row(mut to, base, 5, 0, 0),
         12 => {
             // hirsel-core-layout cross::held. Other handles have no crossing row.
             let kind = match raw[i] {
@@ -54,9 +63,9 @@ fn cross_field(
                 18 => 130,
                 _ => return Ok(()),
             }
-            list.push(mut owners, [base, kind, 0, 0])
+            cross_row(mut to, base, kind, 0, 0)
         },
-        21 => list.push(mut owners, [base, 3, 0, 0]),
+        21 => cross_row(mut to, base, 3, 0, 0),
         _ => return Error("shared field \(raw[ft])"),
     }
     Ok(())
@@ -68,7 +77,7 @@ fn cross_shape(
     placements: Placements,
     t: u64,
     base: u64,
-    mut owners: List[Owner],
+    mut to: Crossing,
 ) -> Result[(), String] {
     let Some(place) = view placements[t] else {
         return Error("unplaced shared value")
@@ -77,94 +86,162 @@ fn cross_shape(
     if repr(raw, row) != 0 {
         return Error("shared value representation")
     }
-    for k in 0u64 .. list.len(row.cases) {
-        let span = row.cases[k]
-        let mut occupied: List[(u64, u64)] = []
-        let mut inner: List[Owner] = []
-        if let Some(tag) = place.tag {
-            list.push(mut occupied, (tag.offset, tag.offset + tag.width))
+    let cases = list.len(row.cases)
+    let at = list.len(to.words)
+    let sums = list.len(to.tags)
+    if let Some(tag) = place.tag {
+        cross_row(mut to, to.size + 8 * sums, 8, 0, 0)
+        for _ in 0u64 .. (int.saturating_sub(cases, 4) + 7) / 8 { list.append(mut to.words, [0, 0, 0, 0]) }
+        list.push(mut to.tags, (base + tag.offset, tag))
+    }
+    let mut arms: List[(u64, u64)] = []
+    for k in 0u64 .. cases {
+        let start = list.len(to.words)
+        cross_case(raw, shapes, placements, t, k, base, mut to)?
+        if option.is_some(place.tag) && list.len(to.words) > start {
+            // Leaving an arm leaves the sum. This empty row carries the jump.
+            list.push(mut arms, (k, start))
+            cross_row(mut to, base, 64, 0, 0)
         }
-        for j in span.start .. span.end {
-            let ft = row.field_ranges[j].start
-            let offset = place.cases[k][j - span.start]
-            let size = element_size(raw, shapes, placements, ft)?
-            cross_field(raw, shapes, placements, ft, base + offset, mut inner)?
-            if size > 0 {
-                list.push(mut occupied, (offset, offset + size))
+    }
+    if place.tag == None { return Ok(()) }
+    if list.is_empty(arms) {
+        list.truncate(mut to.words, at)
+        list.truncate(mut to.tags, sums)
+        return Ok(())
+    }
+    // The last arm already ends where the sum does.
+    let end = list.len(to.words) - 4
+    list.truncate(mut to.words, end)
+    let mut next = 0u64
+    for k in 0u64 .. cases {
+        let live = next < list.len(arms) && arms[next].0 == k
+        let target = if live { arms[next].1 } else { end }
+        if live {
+            next += 1
+            if next < list.len(arms) {
+                let jump = arms[next].1
+                to.words[jump - 3] = to.words[jump - 3] | (((end - jump) * 8) << 32)
             }
         }
-        list.sort(
-            mut occupied,
-            fn(a: (u64, u64), b: (u64, u64)) -> Order {
-                order.compare(a.0, b.0)
-            },
-        )
-        let mut end = 0u64
-        for (start, stop) in occupied {
-            if end < start {
-                list.push(mut inner, [base + end, 64, start - end, 0])
-            }
-            if stop > end {
-                end = stop
-            }
-        }
-        if end < place.size {
-            list.push(mut inner, [base + end, 64, place.size - end, 0])
-        }
-        if list.is_empty(inner) {
-            continue
-        }
-        if let Some(tag) = place.tag {
-            let flags = 16 | (tag.width << 8) | (list.len(inner) << 16)
-            if tag.niche && k == tag.dataful {
-                list.push(
-                    mut owners,
-                    [base + tag.offset, flags | 32, tag.start, tag.last - tag.first + 1],
-                )
-            } else {
-                let key = if tag.niche {
-                    int.wrapping_add(tag.start, k - tag.first)
-                } else {
-                    k
-                }
-                list.push(mut owners, [base + tag.offset, flags, key, 1])
-            }
-        }
-        list.append(mut owners, inner)
+        // Skips count from the end of the sum's first row.
+        let slot = at + 2 + k / 2
+        to.words[slot] = to.words[slot] | (((target - at - 4) * 8) << (32 * (k % 2)))
     }
     Ok(())
 }
 
-fn cross(
+fn cross_case(
     raw: Bytes,
     shapes: Shapes,
     placements: Placements,
     t: u64,
-    slots: u64,
-    mut b: hcompiler.ir.Body,
-    mut out: Out,
-) -> Result[hcompiler.ir.ValueId, String] {
+    k: u64,
+    base: u64,
+    mut to: Crossing,
+) -> Result[(), String] {
+    let Some(place) = view placements[t] else {
+        return Error("unplaced shared value")
+    }
+    let row = view shapes[t]
+    let span = row.cases[k]
+    let mut occupied: List[(u64, u64)] = []
+    if let Some(tag) = place.tag {
+        list.push(mut occupied, (tag.offset, tag.offset + tag.width))
+    }
+    for j in span.start .. span.end {
+        let ft = row.field_ranges[j].start
+        let offset = place.cases[k][j - span.start]
+        let size = element_size(raw, shapes, placements, ft)?
+        cross_field(raw, shapes, placements, ft, base + offset, mut to)?
+        if size > 0 {
+            list.push(mut occupied, (offset, offset + size))
+        }
+    }
+    list.sort(
+        mut occupied,
+        fn(a: (u64, u64), b: (u64, u64)) -> Order {
+            order.compare(a.0, b.0)
+        },
+    )
+    let mut end = 0u64
+    for (start, stop) in occupied {
+        if end < start {
+            cross_row(mut to, base + end, 64, start - end, 0)
+        }
+        if stop > end {
+            end = stop
+        }
+    }
+    if end < place.size {
+        cross_row(mut to, base + end, 64, place.size - end, 0)
+    }
+    Ok(())
+}
+
+// The rows of shape `t` at `shift` in its crossing copy.
+fn crossing(raw: Bytes, shapes: Shapes, placements: Placements, t: u64, shift: u64) -> Result[Crossing, String] {
     let Some(place) = view placements[t] else {
         return Error("shared layout")
     }
-    let mut owners: List[Owner] = []
-    cross_shape(raw, shapes, placements, t, 0, mut owners)?
-    let slot = temporary(mut b, slots, 40 + 32 * list.len(owners))?
+    let size = checked_sum(place.size, shift)?
+    let mut to = Crossing(words: [], size: checked_sum(size, 7)? / 8 * 8, tags: [], owned: false)
+    cross_shape(raw, shapes, placements, t, shift, mut to)?
+    to.size = if list.is_empty(to.tags) { size } else { checked_sum(to.size, 8 * list.len(to.tags))? }
+    Ok(take to)
+}
+
+// Writes the tag word of every sum row into the crossing copy at `p`. A sum in
+// an idle arm gets a word too, which no row reaches.
+fn cross_tags(c: Crossing, p: hcompiler.ir.ValueId, mut b: hcompiler.ir.Body, mut out: Out) {
+    let first = c.size - 8 * list.len(c.tags)
+    for i in 0u64 .. list.len(c.tags) {
+        let (offset, tag) = view c.tags[i]
+        let a = memory_at(mut b, p, count(offset), int.narrow(tag.width))
+        let mut arm = fresh(mut out)
+        list.push(mut b.insts, hcompiler.ir.Read(result: arm, address: a))
+        if tag.niche {
+            let raw_tag = arm
+            arm = fresh(mut out)
+            let (ops, next) = decode_niche(tag, raw_tag, arm, out.fresh)
+            list.append(mut b.insts, ops)
+            out.fresh = next
+        }
+        store_word(mut b, p, count(first + 8 * i), arm)
+    }
+}
+
+// A crossing copy of the value at `p`, or `p` itself when no row reads a tag.
+fn cross_copy(c: Crossing, p: hcompiler.ir.ValueId, size: u64, slots: u64, mut b: hcompiler.ir.Body,
+              mut out: Out) -> Result[hcompiler.ir.ValueId, String] {
+    if list.is_empty(c.tags) { return Ok(p) }
+    let slot = temporary(mut b, slots, c.size)?
+    let moved = slot_ptr(mut b, mut out, slot)
+    let n = constant(mut b, mut out, size)
+    import_call(mut b, out.rows.memmove, false, false, [moved, p, n], [])
+    cross_tags(c, moved, mut b, mut out)
+    Ok(moved)
+}
+
+fn cross_rows(c: Crossing, p: hcompiler.ir.ValueId, offset: u64, mut b: hcompiler.ir.Body, mut out: Out) {
+    for i in 0u64 .. list.len(c.words) {
+        let v = constant(mut b, mut out, c.words[i])
+        store_word(mut b, p, count(offset + i * 8), v)
+    }
+}
+
+// The kernel reads the first three words of a descriptor: the size of a
+// crossing copy, its rows and their count.
+fn cross_descriptor(c: Crossing, slots: u64, mut b: hcompiler.ir.Body,
+                    mut out: Out) -> Result[hcompiler.ir.ValueId, String] {
+    let slot = temporary(mut b, slots, 24 + 8 * list.len(c.words))?
     let p = slot_ptr(mut b, mut out, slot)
-    let rows = cleanup_pointer(mut b, mut out, p, 40)
-    let size = constant(mut b, mut out, place.size)
-    let n = constant(mut b, mut out, list.len(owners))
-    let zero = constant(mut b, mut out, 0)
+    let rows = cleanup_pointer(mut b, mut out, p, 24)
+    let size = constant(mut b, mut out, c.size)
+    let n = constant(mut b, mut out, list.len(c.words) / 4)
     store_word(mut b, p, 0, size)
     store_word(mut b, p, 8, rows)
     store_word(mut b, p, 16, n)
-    store_word(mut b, p, 24, zero)
-    store_word(mut b, p, 32, size)
-    for i in 0u64 .. list.len(owners) {
-        for j in 0u64 .. 4 {
-            let v = constant(mut b, mut out, owners[i][j])
-            store_word(mut b, rows, count(i * 32 + j * 8), v)
-        }
-    }
+    cross_rows(c, p, 24, mut b, mut out)
     Ok(p)
 }

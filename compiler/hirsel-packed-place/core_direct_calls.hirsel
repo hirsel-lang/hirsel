@@ -315,7 +315,7 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
         let r = refs[1].id
         let slots = list.len(lb.slots)
         let split = task_fields(raw, m, x, lb.values[int.widen(refs[c.args+2].id)])
-        let words = spawn_arguments(raw, shapes, placements, x, r, split, args, slots, mut b, mut out)?
+        let words = spawn_arguments(raw, shapes, placements, x, r, split, t != 0, args, slots, mut b, mut out)?
         args = if t == 0 { take words } else {
             let entry = unit_entry(raw, shapes, placements, x, r, args[2], words, slots, mut b, mut out)?
             let mut call: List[hcompiler.ir.ValueId] = [words[0]]
@@ -351,8 +351,12 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
     if t == 10 { list.push(mut args, recipe_ref(mut b, mut out, Clean(refs[0].id))) }
     if t == 101 { list.push(mut args, recipe_ref(mut b, mut out, Resource(refs[0].id))) }
     if t == 72 {
-        let descriptor = cross(raw, shapes, placements, int.widen(refs[0].id), list.len(lb.slots), mut b, mut out)?
-        args = [args[0], descriptor, args[1]]
+        let index: u64 = int.widen(refs[0].id)
+        let Some(p) = view placements[index] else { return Error("shared layout") }
+        let c = crossing(raw, shapes, placements, index, 0)?
+        let moved = cross_copy(c, args[0], p.size, list.len(lb.slots), mut b, mut out)?
+        let descriptor = cross_descriptor(c, list.len(lb.slots), mut b, mut out)?
+        args = [moved, descriptor, args[1]]
     }
     if t == 60 || t == 61 {
         let ctx = fresh(mut out)
@@ -413,6 +417,22 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
             _ => return Error("unsupported wait \(wait)"),
         }
     } else { t }
+    // An item that crosses with tag words needs room for them at both ends.
+    let mut landing: Option[Landing] = None
+    if code == 1 || t == 130 || (code >= 52 && code <= 55) || t == 106 {
+        let index: u64 = int.widen(refs[0].id)
+        let Some(p) = view placements[index] else { return Error("crossing layout") }
+        let c = crossing(raw, shapes, placements, index, 0)?
+        let at = if t == 106 { 1 } else { list.len(args) - 1 }
+        if code == 52 || code == 53 {
+            args[at] = cross_copy(c, args[at], p.size, list.len(lb.slots), mut b, mut out)?
+        } else if !list.is_empty(c.tags) {
+            let slot = temporary(mut b, list.len(lb.slots), c.size)?
+            let moved = slot_ptr(mut b, mut out, slot)
+            landing = Some(Landing(to: args[at], from: moved, size: p.size))
+            args[at] = moved
+        }
+    }
     if t == 126 || t == 127 {
         let ctx = fresh(mut out)
         symbol(mut b, hcompiler.ir.ContextBase, ctx)
@@ -454,7 +474,8 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
     }
     if t == 50 {
         let item: u64 = int.widen(refs[0].id)
-        let descriptor = cross(raw, shapes, placements, item, list.len(lb.slots), mut b, mut out)?
+        let c = crossing(raw, shapes, placements, item, 0)?
+        let descriptor = cross_descriptor(c, list.len(lb.slots), mut b, mut out)?
         let logical = logical_shape(raw, shapes, placements, item)?
         list.push(mut args, descriptor)
         list.push(mut args, constant(mut b, mut out, logical))
@@ -501,7 +522,7 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
         list.push(mut args, constant(mut b, mut out, if t == 52 || t == 54 { 1 } else { 0 }))
     }
     if t == 6 || t == 8 || (code >= 52 && code <= 55) || t == 65 || t == 81 || t == 84 || t == 106 {
-        return Ok(Some(packed_status(code, row, args, c, mut b, mut out)))
+        return Ok(Some(packed_status(code, row, args, landing, c, mut b, mut out)))
     }
     let failed = code == 0 || code == 1 || t == 56 || t == 188 || t == 3 || t == 4 || t == 29 || t == 36 || t == 50 || t == 85 || t == 105 ||
                  (t >= 115 && t <= 124) || t == 128 || t == 153 || (t >= 155 && t <= 159) ||
@@ -525,6 +546,7 @@ fn runtime_call(raw: Bytes, m: admission.publication.Module, placements: Placeme
         list.push(mut extend, (6u8, v, status))
     }
     import_call(mut b, row, context, list.len(results) > 2, args, results)
+    land(landing, mut b, mut out)
     for (lane, v, dst) in extend {
         let Some(ty) = bits_lane(lane) else { return Error("runtime result lane \(lane)") }
         let fail = if hcompiler.direct.signed(ty) { propagate(b, mut out) } else { None }
@@ -562,7 +584,17 @@ fn runtime_abi(raw: Bytes, m: admission.publication.Module, ty: u32) -> Result[I
 }
 
 // Small C results share a word with the following failure byte.
-fn packed_status(t: u8, row: u32, args: List[hcompiler.ir.ValueId], c: admission.publication.Call,
+// Where a received item goes once it has left its crossing copy.
+type Landing { to: hcompiler.ir.ValueId, from: hcompiler.ir.ValueId, size: u64 }
+
+fn land(landing: Option[Landing], mut b: hcompiler.ir.Body, mut out: Out) {
+    if let Some(l) = landing {
+        let n = constant(mut b, mut out, l.size)
+        import_call(mut b, out.rows.memmove, false, false, [l.to, l.from, n], [])
+    }
+}
+
+fn packed_status(t: u8, row: u32, args: List[hcompiler.ir.ValueId], landing: Option[Landing], c: admission.publication.Call,
                  mut b: hcompiler.ir.Body, mut out: Out) -> Split {
     let refs = view c.row.refs
     let i = c.results.start
@@ -572,6 +604,7 @@ fn packed_status(t: u8, row: u32, args: List[hcompiler.ir.ValueId], c: admission
         else if t == 81 { [value(refs[i]), value(refs[i + 1]), packed] }
         else { [packed] }
     import_call(mut b, row, true, t == 81, args, results)
+    land(landing, mut b, mut out)
     let fail = propagate(b, mut out)
     let mut e = Emit(insts: [], next: out.fresh, fail: fail)
     let mask = word(mut e, 255)

@@ -159,13 +159,24 @@ fn task_layout(raw: Bytes, shapes: Shapes, placements: Placements, t: u32) -> Re
     Ok((p.size, p.align))
 }
 
-fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool,
+fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool, unit: bool,
                    args: List[hcompiler.ir.ValueId], slots: u64, mut b: hcompiler.ir.Body,
                    mut out: Out) -> Result[List[hcompiler.ir.ValueId], String] {
     let (size, align) = task_layout(raw, shapes, placements, x)?
     let (returned, alignment) = task_layout(raw, shapes, placements, r)?
     let offset = if align < 8 { 8u64 } else { align }
-    let packed_size = checked_sum(offset, size)?
+    let mut packed_size = checked_sum(offset, size)?
+    let mut result_size = returned
+    let mut tagged = false
+    let mut input_rows: Option[Crossing] = None
+    if unit {
+        let c = crossing(raw, shapes, placements, int.widen(x), offset)?
+        packed_size = c.size
+        input_rows = Some(take c)
+        let c = crossing(raw, shapes, placements, int.widen(r), 0)?
+        result_size = c.size
+        tagged = !list.is_empty(c.tags)
+    }
     let slot = temporary(mut b, slots, packed_size)?
     let input = slot_ptr(mut b, mut out, slot)
     store_word(mut b, input, 0, args[2])
@@ -174,13 +185,14 @@ fn spawn_arguments(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r
         let n = constant(mut b, mut out, size)
         import_call(mut b, out.rows.memmove, false, false, [data, args[1], n], [])
     }
-    let entry = recipe_ref(mut b, mut out, SpawnTask(x, r, split))
+    if let Some(c) = view input_rows { cross_tags(c, input, mut b, mut out) }
+    let entry = recipe_ref(mut b, mut out, SpawnTask(x, r, split, tagged))
     // After sret, context, Tasks, bytes, input and entry, the layout and
     // site are stack arguments. The child always cleans its own input.
     let mut words: List[hcompiler.ir.ValueId] = [args[3], args[0], input, entry]
     let logical = logical_shape(raw, shapes, placements, int.widen(x))?
-    let result_size = logical_shape(raw, shapes, placements, int.widen(r))?
-    for n in [packed_size, offset, logical, 0u64, returned, alignment, result_size] {
+    let result_logical = logical_shape(raw, shapes, placements, int.widen(r))?
+    for n in [packed_size, offset, logical, 0u64, result_size, alignment, result_logical] {
         list.push(mut words, constant(mut b, mut out, n))
     }
     list.push(mut words, recipe_ref(mut b, mut out, Clean(r)))
@@ -235,7 +247,7 @@ fn task_operand(mut b: hcompiler.ir.Body, mut out: Out, input: hcompiler.ir.Valu
 
 // The runtime's (context, result, input) callback invokes the compiler's internal
 // convention: destination if any, null environment, then the carried input.
-fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool) -> Result[Recipe, String] {
+fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32, split: bool, tagged: bool) -> Result[Recipe, String] {
     let mut b = hcompiler.ir.empty()
     let mut out = entry_out(3)
     let c = entry_params(mut b, 3)
@@ -281,6 +293,7 @@ fn task_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32
         let a = memory_at(mut b, result, 0, int.narrow(width))
         list.push(mut b.insts, hcompiler.ir.Store(address: a, value: v))
     }
+    if tagged { cross_tags(crossing(raw, shapes, placements, int.widen(r), 0)?, result, mut b, mut out) }
     finish_entry(mut b, mut out, c, failed)?
     Ok(Recipe(graph: take b, descriptor: [], family: "task"))
 }
@@ -304,22 +317,16 @@ fn unit_entry(raw: Bytes, shapes: Shapes, placements: Placements, x: u32, r: u32
             else if !row.is_variant && list.len(row.field_ranges) == 2 {
                 (p.cases[0][1], element_size(raw, shapes, placements, row.field_ranges[1].start)?)
             } else { (0u64, 0u64) }
-        let mut owners: List[Owner] = []
-        cross_shape(raw, shapes, placements, t, shift, mut owners)?
-        let table = if list.is_empty(owners) { constant(mut b, mut out, 0) } else {
-            let area = temporary(mut b, slots, 32*list.len(owners))?
-            let ptr = slot_ptr(mut b, mut out, area)
-            for i in 0u64 .. list.len(owners) {
-                for j in 0u64 .. 4 {
-                    let v = constant(mut b, mut out, owners[i][j])
-                    store_word(mut b, ptr, count(32*i+8*j), v)
-                }
-            }
-            ptr
+        let c = crossing(raw, shapes, placements, t, shift)?
+        let table = if list.is_empty(c.words) { constant(mut b, mut out, 0) } else {
+            let area = temporary(mut b, slots, 8 * list.len(c.words))?
+            let rows = slot_ptr(mut b, mut out, area)
+            cross_rows(c, rows, 0, mut b, mut out)
+            rows
         }
         let at = count(80+k*40)
-        let size = constant(mut b, mut out, checked_sum(p.size, shift)?)
-        let n = constant(mut b, mut out, list.len(owners))
+        let size = constant(mut b, mut out, c.size)
+        let n = constant(mut b, mut out, list.len(c.words) / 4)
         let offset = constant(mut b, mut out, checked_sum(start, shift)?)
         let len = constant(mut b, mut out, length)
         store_word(mut b, entry, at, size)
