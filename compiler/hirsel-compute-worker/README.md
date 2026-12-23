@@ -29,8 +29,10 @@ and CPU controls. Missing headroom closes new admission. The worker verifies the
 CPU readings and subtracts outstanding promises from the resulting headroom.
 Scratch is private tmpfs charged to the guest memory controller. Scratch and inode
 budgets come from the dedicated allocation. `outbox` is the test publisher's
-result directory. A drained cgroup failure with a recorded memory or task
-peak becomes a declaration-bound resource failure. An unknown drain
+result directory. Its group must be the worker's, with the setgid bit set, for example mode 2770
+owned by the publisher, so that the worker can read and remove each result. Otherwise a passing
+test ends as `attempt custody is undecided`, exit 75. A drained cgroup failure with a recorded
+memory or task peak becomes a declaration-bound resource failure. An unknown drain
 retains occupancy and cannot authorize another execution.
 
 A test job gets `/tests/N` directories of 128 MiB and 8192 inodes from its own memory.
