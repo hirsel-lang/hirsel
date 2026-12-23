@@ -1,0 +1,487 @@
+const ROWS: u64 = 323584
+
+const BURST: u64 = 112
+
+const PLACE_BYTES: u64 = 3221225472
+
+const FIRST_HEAD_MS: u64 = 1500
+
+type Tables: shareable + send {
+    rows: store.Table[u32, Bytes],
+    effects: store.Table[Bytes, u32],
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let rows: store.TableDecl[u32, Bytes] = store.declare_table(mut d, "rows")?
+    let effects: store.TableDecl[Bytes, u32] = store.declare_table(mut d, "effects")?
+    Ok(Tables(rows: store.finish(mut d, take rows)?, effects: store.finish(mut d, take effects)?))
+}
+
+fn row(i: u64) -> Bytes {
+    let mut random = std.rand.new(519, i)
+    let mut value: Bytes = list.with_capacity(1792)
+    for _ in 0 .. 224u64 {
+        std.codec.put_u64(mut value, std.rand.next(mut random))
+    }
+    take value
+}
+
+type Batch: inert {
+    tables: Tables,
+    first: u64
+}
+
+fn writer() -> store.Opening {
+    let mut settings = store.default_settings()
+    settings.checkpoint_bytes = Some(33554432)
+    store.writer_opening(Directory, 4294967296, settings)
+}
+
+fn fill(mut db: store.Db, tables: Tables) waits {
+    for batch in 0 .. ROWS / 1024 {
+        let input = Batch(tables: clone(tables), first: batch * 1024)
+        let done = result
+            .unwrap(store.run(
+            mut db,
+            None,
+            input,
+            fn(mut tx, e) -> Result[(), store.Error] {
+                for i in e.first .. e.first + 1024 {
+                    store.put(mut tx, e.tables.rows, int.narrow(i), row(i))?
+                }
+                Ok(())
+            },
+        ))
+        let Committed(_) = done else {
+            fail("fill did not commit")
+        }
+    }
+}
+
+fn caller_id(i: u64) -> Bytes {
+    string.into_bytes("caller-\(i)")
+}
+
+fn verify_rows(db: store.Db, tables: Tables) waits {
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    let mut scan = result.unwrap(store.scan(reader, snap, tables.rows, Unbounded, Unbounded))
+    for i in 0 .. ROWS {
+        if result.unwrap(store.next(reader, mut scan)) != Some((int.narrow(i), row(i))) {
+            fail("wrong restored row \(i)")
+        }
+    }
+    assert(option.is_none(result.unwrap(store.next(reader, mut scan))))
+}
+
+fn verify_effects(db: store.Db, tables: Tables) waits {
+    let reader = result.unwrap(store.reader(db))
+    let snap = store.snapshot(db)
+    assert(
+        result.unwrap(store.count_at(reader, snap, tables.effects, Unbounded, Unbounded)) == BURST,
+    )
+    for i in 0 .. BURST {
+
+        if result.unwrap(store.get(reader, snap, tables.effects, caller_id(i))) != Some(1u32) {
+            fail("expected one effect for caller \(i)")
+        }
+    }
+}
+
+fn rows(t: Tables) -> store.Table[u32, Bytes] {
+    clone(t.rows)
+}
+
+fn views() -> runner.Slots[Tables] {
+    result.unwrap(runner.table_slot("rows", code.describe(rows)))
+}
+
+fn lookup(_tx: store.Tx, t: Tables, take _arg: ()) -> Result[runner.Answer[()], Capacity] {
+    runner.table_answer("rows", t.rows, Included(173219u32), Included(173219u32))
+}
+
+type Tree = Leaf(u32) | Branch(List[Tree])
+
+fn total(tree: Tree) -> u32 {
+    match tree {
+        Leaf(value) => value,
+        Branch(children) => {
+            let mut sum = 0u32
+            for child in children {
+                sum += total(child)
+            }
+            sum
+        },
+    }
+}
+
+fn record(
+    mut tx: store.Tx,
+    t: Tables,
+    caller: runner.Caller,
+    take _arg: (),
+) -> Result[u32, String] {
+    let count = store.fetch(tx, t.effects, caller.subject) ?=> |_| "fetch"
+    let next = option.unwrap_or(count, 0u32) + 1u32
+    store.put(mut tx, t.effects, caller.subject, next) ?=> |_| "put"
+    let tree: Tree = Branch([Leaf(next), Branch([Leaf(5u32), Leaf(8u32)])])
+    Ok(total(clone(tree)))
+}
+
+fn halve(
+    mut _tx: store.Tx,
+    _t: Tables,
+    _caller: runner.Caller,
+    take points: u32,
+) -> Result[i64, String] {
+    let score: f64 = float.from_int(points)
+    let answer: i64 = result.unwrap(float.to_int(score / 2.0))
+    Ok(answer)
+}
+
+fn register(mut entries: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    runner.query(mut entries, code.describe(lookup), views(), 262144, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut entries, code.describe(record), 65536, runner.DEFAULT_STEPS)?
+    runner.transact_unrecovered(mut entries, code.describe(halve), 65536, runner.DEFAULT_STEPS)
+}
+
+pub fn replay() -> runner.ReplayEntry[(), Tables] {
+    runner.replay_entry(code.describe(register), code.describe(schema), PLACE_BYTES)
+}
+
+fn read_key() -> Bytes {
+    runner.client.view_entry_key(runner.client.query_entry(code.describe(lookup), views()))
+}
+
+fn halve_key() -> Bytes {
+    runner.client.entry_key(runner.client.unrecovered_entry(code.describe(halve)))
+}
+
+fn write_key() -> Bytes {
+    runner.client.entry_key(runner.client.unrecovered_entry(code.describe(record)))
+}
+
+fn read_row(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut resp: std.http.Responder,
+    context: runner.Ctx,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    runner.ctx.read(context, resp, read_key(), [])
+}
+
+type Arrival: send = Waiting(Sender[()]) | Expired
+
+fn write_row(
+    _req: std.http.Request,
+    _scratch: Region,
+    mut _resp: std.http.Responder,
+    context: runner.Ctx,
+    arrivals: Sender[Arrival],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let (resume, wait): (Sender[()], Receiver[()]) = channel.new(1)
+    result.unwrap(channel.send(arrivals, Waiting(take resume)))
+    result.unwrap(channel.receive(wait))
+    let points = match runner.ctx.call_unrecovered(context, write_key(), [], 60000u32) {
+        Returned(raw) => {
+            let codec: std.codec.Codec[Result[u32, String]] = std.codec.of()
+            let Ok(Ok(value)) = std.codec.decode(codec, raw) else {
+                return std.http.empty_reply(500u16, false)
+            }
+            value
+        },
+        Refused(Overloaded) => return std.http.empty_reply(503u16, false),
+        _ => return std.http.empty_reply(500u16, false),
+    }
+    if points != 14u32 {
+        return std.http.empty_reply(500u16, false)
+    }
+    let mut arg: Bytes = []
+    std.codec.put_u32(mut arg, points)
+    let status = match runner.ctx.call_unrecovered(context, halve_key(), take arg, 60000u32) {
+        Returned(raw) => {
+            let codec: std.codec.Codec[Result[i64, String]] = std.codec.of()
+            if let Ok(Ok(7i64)) = std.codec.decode(codec, raw) {
+                204u16
+            } else {
+                500u16
+            }
+        },
+        Refused(Overloaded) => 503u16,
+        _ => 500u16,
+    }
+    std.http.empty_reply(status, false)
+}
+
+fn bind(
+    _grant: (),
+    credential: Bytes,
+) -> Result[runner.BindAnswer[runner.BoundCaller], runner.BindRefusal] {
+    if list.is_empty(credential) {
+        return Error(Rejected)
+    }
+    Ok(Named(runner.BoundCaller(
+        origin: None,
+        caller: store.Caller(issuer: 7u8, subject: clone(credential)),
+        expires_at_ms: None,
+    )))
+}
+
+fn mint(_seed: (), _t: Tables, _request: ()) -> Result[(), Capacity] {
+    Ok(())
+}
+
+fn connect(seed: Sender[Arrival]) -> Sender[Arrival] {
+    channel.sender(seed)
+}
+
+fn site(
+    errors: Stderr,
+    take arrivals: Sender[Arrival],
+) -> runner.PlaceHttp[(), Tables, Sender[Arrival]] {
+    let mut limits = std.http.defaults()
+    limits.first_head_ms = FIRST_HEAD_MS
+    limits.idle_ms = 60000
+    limits.inbox_cap = 256
+    limits.sockets_max = 256
+    limits.conns_max = 256
+    limits.ip_sockets_max = 256
+    limits.http_max = 128
+    limits.handler_bytes = 1048576
+    limits.handler_ms = 90000
+    limits.body_max = 4096
+    limits.reads_max = 1
+    runner.PlaceHttp(
+        raw: std.router.builder(),
+        app: runner.HttpApp(seed: take arrivals, connect: connect, drive: None),
+        managed: [
+            runner.HttpHandlerRoute(
+                method: "GET",
+                path: "/row",
+                handler: Scoped(read_row),
+                calls: [],
+                reads: [read_key()],
+                subscriptions: [],
+                renderer: None,
+                stream_bytes: None,
+                arg_max: 4096,
+                body_max: Some(0),
+                steps: None,
+            ),
+            runner.HttpHandlerRoute(
+                method: "POST",
+                path: "/record",
+                handler: WithApp(write_row),
+                calls: [write_key(), halve_key()],
+                reads: [],
+                subscriptions: [],
+                renderer: None,
+                stream_bytes: None,
+                arg_max: 4096,
+                body_max: Some(0),
+                steps: None,
+            ),
+        ],
+        fallback: None,
+        http: take limits,
+        err: errors,
+        relay: runner.RelayConfig(http_max: 128, sends_max: 128, positions_max: 128, arg_max: 4096),
+        server_bytes: Some(536870912),
+        state_bytes: Some(2097152),
+        request_bytes: Some(262144),
+        subscription_read_bytes: None,
+        frame_bytes: Some(65536),
+        stream_queue: Some(0),
+        services: runner.no_services(),
+    )
+}
+
+fn deadline(c: Clock) -> u64 {
+    std.clock.deadline_after_ms(host.mono_ns(c), 120000)
+}
+
+fn send(
+    mut client: std.http_client.Connection,
+    c: Clock,
+    method: String,
+    path: String,
+    id: u64,
+) waits {
+    let req = std.http_client.Request(
+        method: clone(method),
+        target: clone(path),
+        headers: [std.http_client.Header(name: "Authorization", value: Public(caller_id(id)))],
+        body: Fixed(0),
+    )
+    result.unwrap(std.http_client.start(mut client, req, deadline(c)))
+}
+
+fn reply(mut client: std.http_client.Connection) -> (u16, String) waits {
+    result.unwrap(std.http_client.finish_request(mut client, 16384))
+    let status = std.http_client.status(std.http_client.head(client))
+    let mut body: Bytes = list.with_capacity(16385)
+    while result.unwrap(std.http_client.read(mut client, mut body)) != 0 {}
+    (status, result.unwrap(string.from_utf8(take body)))
+}
+
+fn first_read(net: Net, c: Clock, addr: Addr, errors: Stderr) -> bool waits {
+    let mut client = result.unwrap(std.http_client.open(net, addr, "localhost", c, deadline(c)))
+    send(mut client, c, "GET", "/row", BURST)
+    let mut ok = true
+    for attempt in 0 .. 2u64 {
+        if attempt != 0 {
+            host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), FIRST_HEAD_MS * 2))
+            send(mut client, c, "GET", "/row", BURST)
+        }
+        let (status, body) = reply(mut client)
+        let expected = std.base64.encode_string(row(173219))
+        if status != 200u16
+            || !string.contains(
+                body, "\"rows\":[{\"slot\":\"rows\",\"table\":\"rows\",\"key\":173219,\"present\":true,\"value\":\"\(expected)\"}]",
+            )
+            || string.contains(body, "out_of_bytes") {
+            result.unwrap(stderr.write(errors, "read \(attempt) HTTP \(status): \(body)\n"))
+            ok = false
+        }
+    }
+    ok
+}
+
+fn burst(
+    net: Net,
+    c: Clock,
+    tasks: Tasks,
+    addr: Addr,
+    errors: Stderr,
+    arrivals: Receiver[Arrival],
+    alarm_to: Sender[Arrival],
+) -> bool waits {
+    let mut clients: List[std.http_client.Connection] = list.with_capacity(BURST)
+    for i in 0 .. BURST {
+        let mut client = result.unwrap(std.http_client.open(net, addr, "localhost", c, deadline(c)))
+        send(mut client, c, "POST", "/record", i)
+        list.push(mut clients, take client)
+    }
+    let timer = std.clock.alarm(
+        tasks,
+        c,
+        std.clock.deadline_after_ms(host.mono_ns(c), 30000),
+        alarm_to,
+        Expired,
+    )
+    let mut waiting: List[Sender[()]] = list.with_capacity(BURST)
+    for _ in 0 .. BURST {
+        let Waiting(take resume) = result.unwrap(channel.receive(arrivals)) else {
+            fail("only \(list.len(waiting)) handlers reached the barrier")
+        }
+        list.push(mut waiting, take resume)
+    }
+    let _ = task.cancel_join(take timer)
+    for resume in waiting {
+        result.unwrap(channel.send(resume, ()))
+    }
+    let mut ok = true
+    for i in 0 .. BURST {
+        let (status, body) = reply(mut clients[i])
+        if status != 204u16 || body != "" {
+            result.unwrap(stderr.write(errors, "record \(i) HTTP \(status): \(body)\n"))
+            ok = false
+        }
+    }
+    ok
+}
+
+pub fn main(
+    directory: Dir,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    argv: Args,
+    _process: Process,
+    errors: Stderr,
+    trace_sink: Telemetry,
+) -> Result[(), Exit] waits {
+    let mode = option.unwrap(args.get(argv, 0))
+    let root = result.unwrap(host.open_dir(
+        directory,
+        if mode == "fill" {
+            "rows"
+        } else {
+            "restored"
+        },
+    ))
+    let mut sizes = store.default_settings()
+    sizes.create = Some(mode == "fill")
+    let mut ok = true
+    if mode == "fill" || mode == "serve" {
+        let (to, arrivals): (Sender[Arrival], Receiver[Arrival]) = channel.new(BURST + 1)
+        let config: runner.PlaceConfig[
+            (),
+            Tables,
+            (),
+            Sender[Arrival],
+        ] = runner.PlaceConfig(
+            backing: runner.disk_backing(root),
+            sizes: take sizes,
+            selection: Reopen,
+            place: code.describe(register),
+            n_place: PLACE_BYTES,
+            schema: code.describe(schema),
+            session: runner.wire_defaults(65536, std.http_origin.native_origin()),
+            max_sessions: 128,
+            proxies: [],
+            publisher_bytes: Some(134217728),
+            listen: Network(std.net.localhost(0u16)),
+            net: net,
+            tasks: tasks,
+            clock: clock,
+            random: random,
+            telemetry: trace_sink,
+            stop: runner.Stop(lag_ms: 0, grace_ms: 5000),
+            wire: Some(runner.wire(code.describe(bind), 65536, runner.DEFAULT_STEPS)),
+            grants: Some(runner.Grants(
+                attempt: None,
+                call: None,
+                claim: None,
+                bind: Some(runner.Mint(
+                    seed: (),
+                    mint: mint,
+                    mint_bytes: 65536,
+                    mint_steps: runner.DEFAULT_STEPS,
+                )),
+            )),
+            triggers: None,
+            idle: None,
+            http: Some(site(errors, channel.sender(to))),
+            members: None,
+        )
+        let place = result.unwrap(runner.fixture.start_reported(take config, errors, 120000))
+        if mode == "serve" {
+            let addr = option.unwrap(runner.fixture.status(place).addr)
+            ok = first_read(net, clock, addr, errors)
+            ok = burst(net, clock, tasks, addr, errors, arrivals, to) && ok
+        }
+        let Stopped(_) = result.unwrap(runner.fixture.end(take place, 120000)) else {
+            fail("stop")
+        }
+    }
+    if mode == "fill" || mode == "verify" {
+        let mut db = result.unwrap(store.open(tasks, root, clock, random, writer()))
+        let tables = result.unwrap(store.bind_declaration(mut db, Open, schema))
+        if mode == "fill" {
+            fill(mut db, tables)
+        } else {
+            verify_rows(db, tables)
+            verify_effects(db, tables)
+        }
+        result.unwrap(store.close(take db))
+    } else if mode != "serve" {
+        return Error(Exit(status: 2))
+    }
+    if !ok {
+        return Error(Exit(status: 1))
+    }
+    result.unwrap(stderr.write(errors, "PASS \(mode)\n"))
+    Ok(())
+}
