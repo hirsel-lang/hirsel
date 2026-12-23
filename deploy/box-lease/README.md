@@ -140,7 +140,7 @@ came from is installed. After an update that changes a kit recipe or that
 compiler, install the same version and compiler on both hosts. `hirsel-perf
 bundle` runs on the build host too.
 
-Ten failed starts in five minutes trip the unit's start limit, which also
+Two hundred starts in five minutes trip the unit's start limit, which also
 stops the path unit. After fixing the cause, run
 `sudo systemctl reset-failed hirsel-perf-lease.service hirsel-perf-lease.path`
 and start the path unit again.
