@@ -1,0 +1,217 @@
+// Uncoarsened paths. WordPaths gives every element of a sequence one
+// name, so equal names do not prove equal storage. These paths keep the
+// index value and stop at anything whose target is not fixed: a block
+// parameter or a loaded pointer other than an owning box is its own root.
+type ExactPaths {
+    steps: List[Projection],
+    depths: List[u64],
+    ids: Map[Projection, u64],
+    of: List[u64],
+}
+
+const NO_PATH: u64 = 0xffffffffffffffff
+
+fn exact_step(
+    mut e: ExactPaths,
+    parent: u64,
+    tag: u8,
+    x: u32,
+    y: u32,
+    mut d: Debit,
+) -> Result[u64, AdmissionError] {
+    let step = Projection(parent: parent, tag: tag, x: x, y: y)
+    if let Some(id) = map.get(e.ids, step) {
+        return Ok(id)
+    }
+    let id = list.len(e.steps)
+    row(mut d, id, 33)?
+    charge(mut d, 64)?
+    let depth = if tag == 255 {
+        0u64
+    } else {
+        e.depths[parent] + 1
+    }
+    map.insert(mut e.ids, step, id)
+    list.push(mut e.steps, step)
+    list.push(mut e.depths, depth)
+    Ok(id)
+}
+
+fn exact_paths(
+    raw: Bytes,
+    b: LocalBody,
+    p: Places,
+    mut d: Debit,
+) -> Result[ExactPaths, AdmissionError] {
+    let n = list.len(b.values)
+    let size = n + list.len(b.addresses)
+    charge(mut d, size * 8 + n)?
+    let mut e = ExactPaths(
+        steps: list.new(),
+        depths: list.new(),
+        ids: map.new(),
+        of: list.with_capacity(size),
+    )
+    for _ in 0u64 .. size {
+        list.push(mut e.of, NO_PATH)
+    }
+    let mut derived = filled(n, 0)
+    for inst in b.instructions {
+        let r = view inst.operands.refs
+        if inst.opcode == 18
+            || (inst.opcode == 12 && option.is_some(p.addresses[int.widen(r[1].id)].box_row)) {
+            derived[int.widen(r[0].id)] = 1
+        }
+    }
+    for v in 0u64 .. n {
+        if derived[v] != 0 {
+            continue
+        }
+        let root = exact_step(mut e, v, 255, 1, 0, mut d)?
+        e.of[v] = root
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 0u64 .. list.len(b.addresses) {
+            if e.of[n + i] != NO_PATH {
+                continue
+            }
+            let a = view b.addresses[i]
+            let base = view a.refs[0]
+            let mut here = if base.kind == SlotRef {
+                exact_step(mut e, int.widen(base.id), 255, 0, 0, mut d)?
+            } else {
+                e.of[local_id(b, base)]
+            }
+            if here == NO_PATH {
+                continue
+            }
+            let mut at = base.end
+            let count = number(raw, mut at)?
+            for _ in 0u64 .. count {
+                let t = byte(raw, mut at)?
+                let x: u32 = if t == 0 {
+                    0u32
+                } else if t == 6 {
+                    int.widen(byte(raw, mut at)?)
+                } else {
+                    index(raw, mut at)?
+                }
+                let y = if t == 2 {
+                    index(raw, mut at)?
+                } else {
+                    0u32
+                }
+                here = exact_step(mut e, here, t, x, y, mut d)?
+            }
+            e.of[n + i] = here
+            changed = true
+        }
+        for inst in b.instructions {
+            if inst.opcode != 12 && inst.opcode != 18 {
+                continue
+            }
+            let r = view inst.operands.refs
+            let v: u64 = int.widen(r[0].id)
+            let src = e.of[n + int.widen(r[1].id)]
+            if e.of[v] != NO_PATH || src == NO_PATH {
+                continue
+            }
+            let to = if inst.opcode == 18 {
+                src
+            } else {
+                exact_step(mut e, src, 0, 0, 0, mut d)?
+            }
+            e.of[v] = to
+            changed = true
+        }
+    }
+    d.decoded -= n
+    Ok(take e)
+}
+
+// Whether a write to `target` provably leaves the sequence header at
+// `carrier` alone. Two paths from one root are walked in step. They are
+// apart where they first take different fields, even below elements that
+// may be the same one. A write through the header's own data pointer
+// reaches its elements, never the header.
+fn spares_header(e: ExactPaths, target: u64, carrier: u64) -> bool {
+    if target == NO_PATH || carrier == NO_PATH {
+        return false
+    }
+    let dt = e.depths[target]
+    let dc = e.depths[carrier]
+    let mut a = target
+    let mut c = carrier
+    let mut inside = false
+    let mut apart = false
+    while e.depths[a] > dc {
+        inside = e.steps[a].tag == 0
+        a = e.steps[a].parent
+    }
+    while e.depths[c] > dt {
+        c = e.steps[c].parent
+    }
+    while a != c {
+        let s = e.steps[a]
+        let z = e.steps[c]
+        // Different roots may still reach one object.
+        if s.tag == 255 || z.tag == 255 {
+            return false
+        }
+        // The walk goes up, so a step that says nothing about the
+        // storage above it also voids what was learned below it.
+        inside = false
+        if s.tag != z.tag || (s.tag != 0 && s.tag != 1 && s.tag != 2 && s.tag != 3) {
+            apart = false
+        } else if s.tag == 1 && s.x != z.x {
+            apart = true
+        } else if s.tag == 2 {
+            if s.x != z.x {
+                apart = false
+            } else if s.y != z.y {
+                apart = true
+            }
+        }
+        a = s.parent
+        c = z.parent
+    }
+    inside || apart
+}
+
+// Whether a write to `target` provably keeps the case of the sum at
+// `place`: it stays inside one payload field of that same sum, or in
+// another field of a value that holds both.
+fn spares_case(e: ExactPaths, target: u64, place: u64) -> bool {
+    if target == NO_PATH || place == NO_PATH {
+        return false
+    }
+    let mut at = target
+    let mut payload = false
+    while e.depths[at] > e.depths[place] {
+        payload = e.steps[at].tag == 2
+        at = e.steps[at].parent
+    }
+    (payload && at == place) || spares_header(e, target, place)
+}
+
+// Whether a whole write to `target` replaces all of the storage at `place`.
+fn covers_place(e: ExactPaths, target: u64, place: u64) -> bool {
+    if target == place {
+        return true
+    }
+    let want = e.of[target]
+    let mut at = e.of[place]
+    if want == NO_PATH || at == NO_PATH {
+        return false
+    }
+    while e.depths[at] > e.depths[want] {
+        // Storage behind a pointer is not part of what holds the pointer.
+        if e.steps[at].tag == 0 {
+            return false
+        }
+        at = e.steps[at].parent
+    }
+    at == want
+}
