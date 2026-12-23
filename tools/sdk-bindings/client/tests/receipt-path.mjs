@@ -255,3 +255,45 @@ test('App keys sharing a callable cannot inherit sibling consent or authority cl
   assert.deepEqual(await invoke(4, intent('two')), Uint8Array.of(2));
   assert.deepEqual(effects, [['one', 21], ['two', 22], ['two', 24]]);
 });
+
+test('an App offer list is refused unless it follows encoded identity order without duplicates', () => {
+  // Identity lengths order by their encoded bytes, so 255 (ff 01) follows 1024 (80 08).
+  const rows = [['z', 'z', 127, 3], ['z', 'z', 128, 3], ['z', 'z', 256, 3], ['z', 'z', 256, 4], ['z', 'z', 1024, 3],
+    ['z', 'z', 255, 3], ['z', 'aa', 256, 3], ['aa', 'z', 256, 3]].map(([key, iface, length, byte], limit) => ({
+    key, interface: iface, member: 'api', identity: new Uint8Array(length).fill(byte), limit,
+  }));
+  for (const row of rows) assert.equal(selectOffer('api', rows, structuredClone(row)), row);
+  for (let i = 1; i < rows.length; i++) {
+    const swapped = rows.with(i - 1, rows[i]).with(i, rows[i - 1]);
+    assert.throws(() => selectOffer('api', swapped, rows[0]), /UnorderedBinding/);
+  }
+  assert.throws(() => selectOffer('api', [...rows, {...rows.at(-1), limit: 99}], rows[0]), /DuplicateBinding/);
+  assert.throws(() => selectOffer('other', rows, rows[0]), /WrongMember/);
+  assert.throws(() => selectOffer('api', rows, {...rows[0], key: 'new'}), /MissingBinding/);
+});
+
+test('a named payload writes its fields in declared order and refuses missing, extra or positional ones', async () => {
+  const {makeCodec} = await import(join(sdk.dir, 'protocol/codec.js'));
+  const payment = fields => makeCodec([19, 0], [{kind: 1, body: [{name: 'Pay', fields}]}]);
+  const source = {name: 'source', type: [5]}, destination = {name: 'destination', type: [5]};
+  const pay = payment([source, destination]);
+  const value = {destination: 91, source: 17}, bytes = Uint8Array.of(0, 0, 0, 0, 17, 0, 0, 0, 91, 0, 0, 0);
+  assert.deepEqual(pay.encode({tag: 'Pay', value}), bytes);
+  assert.deepEqual(pay.decode(bytes), {tag: 'Pay', value});
+  for (const bad of [[17, 91], {source: 17}, {...value, extra: 4}]) assert.throws(() => pay.encode({tag: 'Pay', value: bad}));
+  assert.throws(() => pay.encode({tag: 'Pay', value, values: [91, 17]}));
+  assert.throws(() => payment([source, source]));
+  assert.throws(() => payment([source, [5]]));
+});
+
+test('a getter that encodes another frame leaves the outer frame intact', () => {
+  let inner;
+  const outer = Frame.encode({tag: 'Ping', get value() {
+    inner = Frame.encode({tag: 'Pong', value: 99n});
+    return 42n;
+  }});
+  assert.throws(() => Frame.encode({tag: 'Ping', get value() { throw Error('stop'); }}), /stop/);
+  Frame.encode({tag: 'Ping', value: 0n});
+  assert.equal(Buffer.from(outer).toString('hex'), '110000002a00000000000000');
+  assert.equal(Buffer.from(inner).toString('hex'), '120000006300000000000000');
+});

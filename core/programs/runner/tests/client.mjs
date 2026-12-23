@@ -1832,12 +1832,12 @@ export async function laws(codec, only, mutant, entries, http, corpus, generated
       assert.deepEqual(await sub.done,{tag:'Refused',status:503,body:'too large'});
       await h.time.advance(10000);assert.equal(f.requests.length,2);
     };
-    tests.http_subscribe_connect_denied=async()=>{
+    tests.http_subscribe_forbidden=async()=>{
       const c=source();
       const h=await setup(new Memory(),{credential:c.fn});await c.give(0,credential);await ready(h);
       const f=flow(), sub=f.connect(h);
       await settle();f.requests[0].reject(403);
-      assert.deepEqual(await sub.done,{tag:generated?'Forbidden':'ConnectDenied'});
+      assert.deepEqual(await sub.done,{tag:'Forbidden'});
       await h.time.advance(120000);
       assert.equal(c.asks.length,1);assert.equal(f.requests.length,1);
     };

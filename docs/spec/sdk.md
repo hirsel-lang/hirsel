@@ -1161,7 +1161,8 @@ the credential, any earlier uncertainty and the durable key, and nothing is
 resent or refreshed until the caller repeats the same request, which reuses
 that key. A 403 whose `Hirsel-Refused: not_allowed` marker names this delivery's
 key reports `Refused(NotAllowed)`. A committed 403 returns the application
-result.
+result. An HTTP subscription ends its `done` promise with `Forbidden` for the
+same reason, never with `ConnectDenied`.
 
 Call `bindHttp(client, {url}).<op>(args, {signal, onChange, onEnd})` for a
 generated Subscribe binding. It returns the same typed image reads as a

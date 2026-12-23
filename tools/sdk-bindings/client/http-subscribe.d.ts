@@ -58,7 +58,7 @@ export interface SseCodecs {
 export type End =
   | {tag: 'Ended'; reason: SubscriptionEnd}
   | {tag: 'Refused'; status: number; body: string}
-  | {tag: 'ConnectDenied' | 'Aborted'};
+  | {tag: 'Forbidden' | 'Aborted'};
 export type SseSubscription = Subscription<unknown, Slots, Slots> & {done: Promise<End>};
 /** HTTP B-13 bookmark: opaque positions this client has not yet seen covered. */
 export interface Bookmark {

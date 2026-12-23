@@ -233,7 +233,7 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
         stop();
         notify(() => subscription.onEnd?.(result.reason));
         return result;
-      } else if (result.tag === 'Refused' || result.tag === 'ConnectDenied') {
+      } else if (result.tag === 'Refused' || result.tag === 'Forbidden') {
         return result;
       } else {
         clear();
@@ -269,7 +269,7 @@ export function subscribeHttp(client, options, binding, request, codecs, bookmar
             const problem = subjectLengthError(body);
             if (problem) throw problem;
           }
-          if (response.status === 403 && body === '') return {tag: 'ConnectDenied'};
+          if (response.status === 403 && body === '') return {tag: 'Forbidden'};
           if (response.status === 503 && body === '') return {tag: 'Unavailable'};
           // B-13: the place has not reached this client's bookmark yet; reconnect as after a Reset.
           if (response.status === 503 && body === '{"refused":"reset"}') return {tag: 'Reset'};

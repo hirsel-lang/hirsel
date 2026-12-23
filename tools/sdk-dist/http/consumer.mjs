@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
-import {httpBindings, bindDirectHttp, bindHttp} from './api/http.js'
+import {httpBindings, bindDirectHttp, bindHttp, makeHttpBinding} from './api/http.js'
 import {subscribeHttp} from './client/http-subscribe.js'
 import {httpVerdict, sendHttp} from './client/delivery.js'
 import {Args0, Result0} from './api/codec.js'
@@ -28,7 +28,7 @@ const client = {
     httpSubscribe(...args) {return subscribeHttp(this,...args)}
 }
 const sub = bindHttp(client,{url,fetch(...args){attempts++;return denied(...args)}}).watch()
-assert.deepEqual(await sub.done,{tag:'ConnectDenied'})
+assert.deepEqual(await sub.done,{tag:'Forbidden'})
 assert.equal(attempts,1)
 for (const match of [true,false]) {
     const attempt = await sendHttp({url, fetch: async (_url,{headers}) => {
@@ -38,6 +38,51 @@ for (const match of [true,false]) {
     assert.deepEqual(httpVerdict(attempt,attempt.refusal),match ? {tag:'Refused',refusal:{tag:'NotAllowed'}} : {tag:'Forbidden'})
     assert.deepEqual(httpVerdict({...attempt,committed:true,applicationError:true},attempt.refusal),{tag:'Committed'})
 }
+// A generated route never leaves the selected Place, and a refused one sends no credential.
+const token = 'Bearer synthetic', signal = new AbortController().signal, sent = []
+const confined = {url:'https://example.test/place/selected/hirsel', credential:token, async fetch(url, init) {
+    sent.push([url.href, init.headers.get('Authorization')])
+    return denied()
+}}
+const subscriber = {
+    httpSubscribeCredential: async () => ({authorization:token,signal}),
+    httpSubscribe(...args) {return subscribeHttp(this,...args)}
+}
+const bookmark = {sent:() => [],advance() {}}
+const bound = (mode, path, more) => makeHttpBinding({op:'op',mode,path,method:'POST',fields:[],
+    args:[[0],[]],result:[[0],[]],query:false,projections:[],okStatus:200,errorStatus:422,...more})
+const transports = {
+    direct: path => bound('read',path).call(undefined,confined,bookmark),
+    durable: path => sendHttp(confined,new TextEncoder().encode(token),{path},{t:1n,n:2n},0n,{issuer:2,subject:Uint8Array.of(3)},signal),
+    subscription: path => bound('subscribe',path).call(subscriber,confined,bookmark).done
+}
+for (const [name, call] of Object.entries(transports)) {
+    for (const path of ['/items','items','/items?q=%2F']) {
+        await call(path)
+        assert.deepEqual(sent.splice(0),[['https://example.test/place/selected/'+path.replace(/^\//,''),token]],name+' '+path)
+    }
+    for (const path of ['../sibling/items','/../../items','/%2e%2E/sibling/items','/items/../other','/items%2fother',
+        '//evil.example/x','https://other.example/x','https://[']) {
+        await assert.rejects(() => call(path),{code:'InvalidHttpPath'},name+' '+path)
+        assert.deepEqual(sent,[],name+' '+path)
+    }
+}
+// The marker, not the status, separates a returned application error from a fault.
+const failure = {result:[[17,[6],[19,0]],[{kind:0,body:[{name:'fault',type:[13]},{name:'kind',type:[5]}]}]],okStatus:202}
+for (const errorStatus of [500,503]) {
+    const reply = (status, body, headers) => bound('keyed','/fail',{...failure,errorStatus})
+        .call(undefined,{url,fetch:async () => new Response(body,{status,headers})},bookmark)
+    const body = '{"fault":"raised","kind":7}'
+    const returned = await reply(errorStatus,body,{'Hirsel-Result':'error'})
+    assert.deepEqual([returned.value,returned.error],[{tag:'Error',value:{fault:'raised',kind:7}},undefined])
+    const failed = await reply(errorStatus,body)
+    assert.deepEqual([failed.value,failed.error],[undefined,{tag:'Fault',code:'raised'}])
+    assert.deepEqual((await reply(202,'"9"')).value,{tag:'Ok',value:9n})
+}
+const form = {fields:[['count','form'],['names','form'],['note','form']],args:[[19,0],[{kind:0,body:[
+    {name:'count',type:[6]},{name:'names',type:[14,[13]]},{name:'note',type:[16,[13]]}]}]]}
+assert.deepEqual(bound('read','/form',form).request({count:9007199254740993n,names:['a+b',' ','','&=%é'],note:{tag:'None'}}),
+    {path:'/form',body:'count=9007199254740993&names=a%2Bb&names=+&names=&names=%26%3D%25%C3%A9',contentType:'application/x-www-form-urlencoded'})
 // corpus.edge keeps its keyword, escaped and nested names, and the generated
 // key reaches its handler through the Place's runner dispatch.
 const edge = stub.find(entry => entry.key === 'corpus.edge/async')
