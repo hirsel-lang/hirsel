@@ -1,0 +1,473 @@
+// The step counter of a task, kept in a value across the loops that call nothing.
+//
+// The runtime reads the counter only while the task is inside a call or has left the loop.
+// So the counter goes back to the context, exactly as each tick would have left it, before
+// a tick that may call the runtime and on every way out, failures and cleanup included.
+//
+// The value held is one less than the counter: the steps left before the next slow tick. A
+// tick then takes one away, and is slow when the result is negative.
+
+// More ways out than this cost more code than the loop saves.
+const STEP_EXITS: u64 = 16
+
+// A body being written, a list of instructions for each block.
+type Ticking {
+    insts: List[List[ir.Inst]],
+    origins: List[List[ir.Origin]],
+    // The blocks that write a counter back on the way to another: the counter, where it goes
+    // on to, and the block.
+    flushes: List[(u64, u64, ir.BlockId)],
+    // The word each name holds that only a tick in a loop reads.
+    sites: Map[u64, u64]
+}
+
+pkg fn held_counter(b: ir.Body) -> Option[ir.Body] {
+    if b.task_base == 0 || b.packed != 0 || !ticks(b, 0, list.len(b.insts)) {
+        return None
+    }
+    let mut defs: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut defs)
+    if !pr_single(b, take defs) {
+        return None
+    }
+    let f = pr_flow(b)?
+    let mut w = ir.dup(b)
+    let mut k = Ticking(
+        insts: list.with_capacity(list.len(b.blocks)),
+        origins: list.with_capacity(list.len(b.blocks)),
+        flushes: ir.empty_list(),
+        sites: map.new(),
+    )
+    for t in 0u64 .. list.len(b.blocks) {
+        let mut is: List[ir.Inst] = ir.empty_list()
+        let mut os: List[ir.Origin] = ir.empty_list()
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.push(mut is, b.insts[i])
+            ir.push(mut os, b.origins[i])
+        }
+        ir.push(mut k.insts, take is)
+        ir.push(mut k.origins, take os)
+    }
+    let mut held: List[bool] = ir.empty_list()
+    ir.fill(mut held, list.len(b.blocks), false)
+    let mut any = false
+    // An outer loop comes before those inside it.
+    for q in turning_loops(b, f, plain_sums(b), false, false) {
+        if held[q.head] || !holds_steps(b, q) {
+            continue
+        }
+        for t in q.blocks {
+            held[t] = true
+        }
+        for t in q.blocks {
+            note_sites(b, t, uses, mut k)
+        }
+        hold_steps(b, f, q, mut w, mut k)
+        any = true
+    }
+    if !any {
+        return None
+    }
+    ir.clear(mut w.insts)
+    ir.clear(mut w.origins)
+    for t in 0u64 .. list.len(w.blocks) {
+        let start = list.len(w.insts)
+        ir.extend(mut w.insts, k.insts[t])
+        ir.extend(mut w.origins, k.origins[t])
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
+    Some(w)
+}
+
+fn is_tick(b: ir.Body, i: u64) -> bool {
+    machine.inline_task_guard(b, i) == Some(true)
+}
+
+fn ticks(b: ir.Body, start: u64, end: u64) -> bool {
+    for i in start .. end {
+        if is_tick(b, i) {
+            return true
+        }
+    }
+    false
+}
+
+// Whether nothing but its ticks can reach the runtime from inside the loop.
+fn holds_steps(b: ir.Body, q: Turning) -> bool {
+    let mut any = false
+    let mut exits = 0u64
+    let mut edges: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if is_tick(b, i) {
+                any = true
+                continue
+            }
+            match b.insts[i] {
+                ir.Call(..) if !machine.inline_call(b, i) => return false,
+                ir.Drop(..) | ir.Tick(..) => return false,
+                _ => {}
+            }
+            if ir.fail_of(b, b.insts[i]) != None {
+                exits += 1
+            }
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        if list.is_empty(edges) {
+            return false
+        }
+        for e in edges {
+            if !q.inside[int.widen(b.edges[e].target.id)] {
+                exits += 1
+            }
+        }
+    }
+    any && exits <= STEP_EXITS
+}
+
+fn hold_steps(b: ir.Body, f: PrFlow, q: Turning, mut w: ir.Body, mut k: Ticking) {
+    let n = list.len(b.blocks)
+    // The value held where each block starts and ends.
+    let mut first: List[u64] = ir.empty_list()
+    ir.fill(mut first, n, PR_NONE)
+    let mut last: List[u64] = ir.empty_list()
+    ir.fill(mut last, n, PR_NONE)
+    for t in q.blocks {
+        if t == q.head || list.len(f.preds[t]) > 1 {
+            let v = fresh_value(mut w)
+            first[t] = ir.value_name(v)
+            let params = with_steps(mut w, b.blocks[t].params, first[t])
+            w.blocks[t].params = params
+        }
+    }
+    let mut entered: List[u64] = ir.empty_list()
+    for from in q.into {
+        // The way in may be the way out of a loop done before, which flushes on it.
+        let mut e = from
+        while int.widen(w.edges[e].target.id) != q.head {
+            let ir.Jump(on) = w.blocks[int.widen(w.edges[e].target.id)].term else {
+                fail("a way into a loop turned away")
+            }
+            e = int.widen(on.id)
+        }
+        if list.contains(entered, e) {
+            continue
+        }
+        let entry = step_block(mut w, mut k)
+        let steps = read_steps(mut w, mut k, entry, ir.origin(0, false, 0))
+        let before = w.edges[e].args
+        let args = with_steps(mut w, before, steps)
+        let on = step_edge(mut w, ir.BlockId(id: ir.narrow(q.head)), args)
+        ir.push(mut entered, int.widen(on.id))
+        w.blocks[entry].term = ir.Jump(on)
+        w.edges[e].target = ir.BlockId(id: ir.narrow(entry))
+        w.edges[e].args = ir.Range(start: 0, len: 0)
+    }
+    let mut edges: List[u64] = ir.empty_list()
+    for t in q.blocks {
+        let mut steps = first[t]
+        if steps == PR_NONE {
+            steps = last[f.preds[t][0]]
+        }
+        let term = b.blocks[t].term
+        let mut at = t
+        ir.clear(mut k.insts[t])
+        ir.clear(mut k.origins[t])
+        let last_tick = closing_tick(b, t)
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let origin = b.origins[i]
+            if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
+                continue
+            }
+            if is_tick(b, i) {
+                if let Some((tick, e)) = last_tick && tick == i {
+                    let to: u64 = int.widen(b.edges[e].target.id)
+                    if q.inside[to] && first[to] != PR_NONE {
+                        continue
+                    }
+                }
+                let (on, left) = pay_step(mut w, mut k, at, steps, b.insts[i], origin)
+                at = on
+                steps = left
+                continue
+            }
+            let mut inst = b.insts[i]
+            if let Some(to) = ir.fail_of(b, inst) {
+                let flush = flush_steps(mut w, mut k, steps, to, ir.Range(start: 0, len: 0), origin)
+                inst = retain_rewrite_fail(mut w, inst, flush)
+            }
+            ir.push(mut k.insts[at], inst)
+            ir.push(mut k.origins[at], origin)
+        }
+        w.blocks[at].term = term
+        last[t] = steps
+        if let Some((tick, e)) = last_tick {
+            let to: u64 = int.widen(b.edges[e].target.id)
+            if q.inside[to] && first[to] != PR_NONE {
+                let row = b.edges[e]
+                turn_back(
+                    mut w,
+                    mut k,
+                    at,
+                    steps,
+                    b.insts[tick],
+                    ir.EdgeId(id: ir.narrow(e)),
+                    row,
+                    b.origins[tick],
+                )
+                continue
+            }
+        }
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            let to: u64 = int.widen(b.edges[e].target.id)
+            if !q.inside[to] {
+                let row = w.edges[e]
+                let origin = ir.origin(0, false, 0)
+                let flush = flush_steps(mut w, mut k, steps, row.target, row.args, origin)
+                w.edges[e].target = flush
+                w.edges[e].args = ir.Range(start: 0, len: 0)
+            } else if first[to] != PR_NONE {
+                let args = with_steps(mut w, b.edges[e].args, steps)
+                w.edges[e].args = args
+            }
+        }
+    }
+}
+
+// Keep the site a tick in block `t` names for its slow path, when nothing else reads it.
+fn note_sites(b: ir.Body, t: u64, uses: List[u64], mut k: Ticking) {
+    let mut words: Map[u64, u64] = map.new()
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        if let ir.Const(result: r, bits: bits) = b.insts[i] {
+            map.insert(mut words, ir.value_name(r), bits)
+        } else if is_tick(b, i) {
+            let site = tick_site(b, b.insts[i])
+            if let Some(bits) = map.get(words, site) && uses[site] == 1 {
+                map.insert(mut k.sites, site, bits)
+            }
+        }
+    }
+}
+
+fn tick_site(b: ir.Body, tick: ir.Inst) -> u64 {
+    let ir.Call(call: c) = tick else {
+        fail("a tick is a call")
+    }
+    let ir.ByValue(site) = b.args[int.widen(b.calls[int.widen(c.id)].args.start)] else {
+        fail("a tick takes its site")
+    }
+    ir.value_name(site)
+}
+
+// The last tick of block `t`, and the edge the block leaves by, when only words are worked
+// out between them. Nothing sees whether that work comes before the tick or after it.
+fn closing_tick(b: ir.Body, t: u64) -> Option[(u64, u64)] {
+    let ir.Jump(e) = b.blocks[t].term else {
+        return None
+    }
+    let mut i = ir.end(b.blocks[t].insts)
+    while i > int.widen(b.blocks[t].insts.start) {
+        i -= 1
+        if is_tick(b, i) {
+            return Some((i, int.widen(e.id)))
+        }
+        match b.insts[i] {
+            ir.Const(..) | ir.Compare(..) | ir.Binary(fail: None, ..) => {}
+            _ => return None,
+        }
+    }
+    None
+}
+
+// Takes one step from `steps` at the end of block `at`. Gives what is left, and whether that
+// needs no slow tick.
+fn take_step(
+    mut w: ir.Body,
+    mut k: Ticking,
+    at: u64,
+    steps: u64,
+    origin: ir.Origin,
+) -> (u64, ir.ValueId) {
+    let zero = fresh_value(mut w)
+    ir.push(mut k.insts[at], ir.Const(result: zero, bits: 0))
+    ir.push(mut k.origins[at], origin)
+    let paid = add_steps(mut w, mut k, at, ir.Sub, steps, 1, origin)
+    let more = fresh_value(mut w)
+    ir.push(
+        mut k.insts[at],
+        ir.Compare(op: ir.Ge, ty: ir.I64, result: more, left: value_of(paid), right: zero),
+    )
+    ir.push(mut k.origins[at], origin)
+    (paid, more)
+}
+
+// The block where `tick` runs on the counter as it stood before `paid`, as it always has,
+// and the counter after it.
+fn slow_tick(
+    mut w: ir.Body,
+    mut k: Ticking,
+    paid: u64,
+    tick: ir.Inst,
+    origin: ir.Origin,
+) -> (u64, u64) {
+    let slow = step_block(mut w, mut k)
+    let site = tick_site(w, tick)
+    if let Some(bits) = map.get(k.sites, site) {
+        ir.push(mut k.insts[slow], ir.Const(result: value_of(site), bits: bits))
+        ir.push(mut k.origins[slow], origin)
+    }
+    write_steps(mut w, mut k, slow, paid, 2, origin)
+    ir.push(mut k.insts[slow], tick)
+    ir.push(mut k.origins[slow], origin)
+    let drawn = read_steps(mut w, mut k, slow, origin)
+    (slow, drawn)
+}
+
+// Ticks at the end of block `at`. Gives the block that goes on, and the counter there.
+fn pay_step(
+    mut w: ir.Body,
+    mut k: Ticking,
+    at: u64,
+    steps: u64,
+    tick: ir.Inst,
+    origin: ir.Origin,
+) -> (u64, u64) {
+    let (paid, more) = take_step(mut w, mut k, at, steps, origin)
+    let (slow, drawn) = slow_tick(mut w, mut k, paid, tick, origin)
+    let on = step_block(mut w, mut k)
+    let left = ir.value_name(fresh_value(mut w))
+    let none = ir.Range(start: 0, len: 0)
+    let params = with_steps(mut w, none, left)
+    w.blocks[on].params = params
+    let to = ir.BlockId(id: ir.narrow(on))
+    let fast_args = with_steps(mut w, none, paid)
+    let fast = step_edge(mut w, to, fast_args)
+    let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), none)
+    let back_args = with_steps(mut w, none, drawn)
+    let back = step_edge(mut w, to, back_args)
+    w.blocks[slow].term = ir.Jump(back)
+    w.blocks[at].term = ir.Branch(condition: more, yes: fast, no: slow_edge)
+    (on, left)
+}
+
+// Ticks at the end of block `at`, which leaves by `e`, whose row was `row`. Both ways go
+// straight there, so no value has to be in the same place after them.
+fn turn_back(
+    mut w: ir.Body,
+    mut k: Ticking,
+    at: u64,
+    steps: u64,
+    tick: ir.Inst,
+    e: ir.EdgeId,
+    row: ir.Edge,
+    origin: ir.Origin,
+) {
+    let (paid, more) = take_step(mut w, mut k, at, steps, origin)
+    let (slow, drawn) = slow_tick(mut w, mut k, paid, tick, origin)
+    let args = with_steps(mut w, row.args, paid)
+    w.edges[int.widen(e.id)].args = args
+    let back_args = with_steps(mut w, row.args, drawn)
+    let back = step_edge(mut w, row.target, back_args)
+    w.blocks[slow].term = ir.Jump(back)
+    let slow_edge = step_edge(mut w, ir.BlockId(id: ir.narrow(slow)), ir.Range(start: 0, len: 0))
+    w.blocks[at].term = ir.Branch(condition: more, yes: e, no: slow_edge)
+}
+
+// The block that writes `steps` back and goes on to `to`.
+fn flush_steps(
+    mut w: ir.Body,
+    mut k: Ticking,
+    steps: u64,
+    to: ir.BlockId,
+    args: ir.Range,
+    origin: ir.Origin,
+) -> ir.BlockId {
+    if args.len == 0 {
+        for (held, on, flush) in k.flushes {
+            if held == steps && on == int.widen(to.id) {
+                return flush
+            }
+        }
+    }
+    let at = step_block(mut w, mut k)
+    write_steps(mut w, mut k, at, steps, 1, origin)
+    let on = step_edge(mut w, to, args)
+    w.blocks[at].term = ir.Jump(on)
+    let flush = ir.BlockId(id: ir.narrow(at))
+    if args.len == 0 {
+        ir.push(mut k.flushes, (steps, int.widen(to.id), flush))
+    }
+    flush
+}
+
+fn step_block(mut w: ir.Body, mut k: Ticking) -> u64 {
+    let none = ir.Range(start: 0, len: 0)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: none, term: ir.Unreachable))
+    ir.push(mut w.raises, 0)
+    ir.push(mut k.insts, ir.empty_list())
+    ir.push(mut k.origins, ir.empty_list())
+    list.len(w.blocks) - 1
+}
+
+fn step_edge(mut w: ir.Body, to: ir.BlockId, args: ir.Range) -> ir.EdgeId {
+    ir.push(mut w.edges, ir.Edge(target: to, args: args))
+    ir.EdgeId(id: ir.narrow(list.len(w.edges) - 1))
+}
+
+fn with_steps(mut w: ir.Body, before: ir.Range, steps: u64) -> ir.Range {
+    retain_append_pool(mut w, before, [steps])
+}
+
+fn step_place(mut w: ir.Body, mut k: Ticking, at: u64, origin: ir.Origin) -> ir.AddressId {
+    let start = list.len(w.steps)
+    ir.push(mut w.steps, ir.Field(ir.STEP_WORD))
+    let a = ir.AddressId(id: ir.narrow(list.len(w.addresses)))
+    ir.push(
+        mut w.addresses,
+        ir.AddressRow(base: ir.ContextBase, steps: ir.Range(start: ir.narrow(start), len: 1)),
+    )
+    ir.push(mut k.insts[at], ir.Place(address: a, fail: None))
+    ir.push(mut k.origins[at], origin)
+    a
+}
+
+fn add_steps(
+    mut w: ir.Body,
+    mut k: Ticking,
+    at: u64,
+    op: ir.BinaryOp,
+    steps: u64,
+    by: u64,
+    origin: ir.Origin,
+) -> u64 {
+    let n = fresh_value(mut w)
+    let sum = fresh_value(mut w)
+    ir.push(mut k.insts[at], ir.Const(result: n, bits: by))
+    ir.push(
+        mut k.insts[at],
+        ir.Binary(op: op, ty: ir.I64, result: sum, left: value_of(steps), right: n, fail: None),
+    )
+    ir.push(mut k.origins[at], origin)
+    ir.push(mut k.origins[at], origin)
+    ir.value_name(sum)
+}
+
+// The value to hold for the counter as it stands.
+fn read_steps(mut w: ir.Body, mut k: Ticking, at: u64, origin: ir.Origin) -> u64 {
+    let a = step_place(mut w, mut k, at, origin)
+    let r = fresh_value(mut w)
+    ir.push(mut k.insts[at], ir.Read(result: r, address: a))
+    ir.push(mut k.origins[at], origin)
+    add_steps(mut w, mut k, at, ir.Sub, ir.value_name(r), 1, origin)
+}
+
+// Make the counter `by` more than the value held in `steps`.
+fn write_steps(mut w: ir.Body, mut k: Ticking, at: u64, steps: u64, by: u64, origin: ir.Origin) {
+    let sum = add_steps(mut w, mut k, at, ir.Add, steps, by, origin)
+    let a = step_place(mut w, mut k, at, origin)
+    ir.push(mut k.insts[at], ir.Store(address: a, value: value_of(sum)))
+    ir.push(mut k.origins[at], origin)
+}
