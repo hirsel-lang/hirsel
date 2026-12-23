@@ -138,7 +138,16 @@ serving_program() {
     "$xkit/hirsel" build "${words[@]}" --locked --target "${triples[$target]}" \
         --runtime "${shells[$target]}" --package-store core/vendor -o "$serving/$target/$name"
 }
+build_pack() {
+    local target=$1 dir=$serving/$1
+    local arch=x86_64
+    if [[ $target == linux-arm64 ]]; then arch=aarch64; fi
+    "${runtime[@]}" direct runtime "$work/rt-build" "$dir/direct" "$kit/hirsel" "$arch"
+    make -sf tools/pack-host/Makefile OUT="$dir" TARGET="$target" RT_BUILD="$work/rt-build" \
+        HIRSEL="$xkit/hirsel" TRIPLE="${triples[$target]}" SHELL_IMAGE="${shells[$target]}"
+}
 build_host_run() {
+    spawn "$1-pack" build_pack "$1"
     spawn "$1-host-run" serving_host "$1" hirsel_core_serving_main host.o host-run
 }
 build_serving() {
@@ -180,12 +189,17 @@ publish_serving() {
 if ((${#only[@]})); then
     await flags
     mkdir "$serving/linux-x86_64"
+    if [[ " ${only[*]} " == *" host-run "* ]]; then
+        for name in pack-worker pack-check; do
+            if [[ " ${only[*]} " != *" $name "* ]]; then only+=("$name"); fi
+        done
+    fi
     for name in "${only[@]}"; do
-        if [[ $name == host-run ]]; then
-            build_host_run linux-x86_64
-        else
-            spawn "linux-x86_64-$name" serving_program linux-x86_64 "$name"
-        fi
+        case $name in
+            host-run) build_host_run linux-x86_64 ;;
+            pack-worker|pack-check) ;; # built together with host-run
+            *) spawn "linux-x86_64-$name" serving_program linux-x86_64 "$name" ;;
+        esac
     done
     while ((${#running[@]})); do reap; done
     publish_serving linux-x86_64 "${only[@]}"

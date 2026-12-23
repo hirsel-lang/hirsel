@@ -1,0 +1,379 @@
+const pack_check: Inline[u64, 2] = [0x6568632d6b636170, 0x6b63]
+
+const pack_worker: Inline[u64, 2] = [0x726f772d6b636170, 0x72656b]
+
+const pack_leaf: Inline[u64, 2] = [0x3030303030303077, 0x3030303030303030]
+
+// Open only a sibling of the executing host, never a file in the state directory.
+@private_kernel
+fn packed_image(name: u64) -> u64 noalloc {
+    let path = rt.stack_alloc(4096, 8)
+    let n = rt.syscall(267, 0 - 100, rt.global(host_exe), path, 4095)
+    let mut end = if n < 4095 {
+        n
+    } else {
+        0
+    }
+    while end != 0 && rt.load8(path + end - 1) != 47 {
+        end = end - 1
+    }
+    rt.store8(path + end, 0)
+    let dir = directory(0 - 100, path)
+    let mut image = 0 - 1
+    if !bad(dir) {
+        image = opened(dir, name, 0x800)
+        close_fd(dir)
+        if !bad(image) && !worker_trusted(image) {
+            close_fd(image)
+            image = 0 - 1
+        }
+    }
+    image
+}
+
+// The checker emits the admitted allowance, then a length and the exact pages
+// and relocations it verified. No path is reopened in the worker.
+@private_kernel
+fn packed_check(s: u64, record: u64, out: u64) -> u64 noalloc {
+    let child = rt.stack_alloc(32, 8)
+    let pair = rt.stack_alloc(8, 8)
+    let args = rt.stack_alloc(40, 8)
+    let table = rt.stack_alloc(40, 8)
+    let reply = rt.stack_alloc(16, 8)
+    rt.zero(reply, 16)
+    let names = rt.stack_alloc(192, 8)
+    let leaf = rt.stack_alloc(24, 8)
+    rt.copy(leaf, rt.global(pack_leaf), 16)
+    rt.store16(leaf + 16, 103)
+    let image = packed_image(rt.global(pack_check))
+    let mut code = 10
+    if !bad(image) && rt.syscall(53, 1, 0x80001, 0, pair) == 0 {
+        hex_text(names, record, 32)
+        hex_text(names + 72, record + 64, 32)
+        hex_text(names + 144, record + 128, 16)
+        rt.store64(args, rt.global(pack_check))
+        rt.store64(args + 8, names)
+        rt.store64(args + 16, names + 144)
+        rt.store64(
+            args + 24,
+            if out != 0 {
+                names + 72
+            } else {
+                0
+            },
+        )
+        rt.store64(args + 32, 0)
+        rt.zero(table, 40)
+        rt.store32(table, rt.load64(s + 80))
+        rt.store32(table + 4, rt.load32(pair + 4))
+        let root = rt.load64(s + 8)
+        let started = launch(child, root, leaf, image, args, table + 8, table)
+        close_fd(rt.load32(pair + 4))
+        if started {
+            let stream = rt.load32(pair)
+            let mut ok = receive_all(stream, reply, 16) && rt.load64(reply) != 0
+            let n = rt.load64(reply + 8)
+            let mut plan = 0 - 1
+            if ok && out != 0 && n >= 136 && n <= 0x20000000 {
+                plan = mapped(n)
+                ok = !bad(plan) && receive_all(stream, plan, n)
+            } else {
+                ok = ok && n == 0 && out == 0
+            }
+            close_fd(stream)
+            ok = retire(child, root, true) && ok
+            if ok {
+                rt.store64(record + 145, rt.load64(reply))
+                if out != 0 {
+                    rt.store64(out, plan)
+                    rt.store64(out + 8, n)
+                }
+                code = 0
+            } else {
+                if !bad(plan) {
+                    let freed = rt.syscall(11, plan, n)
+                }
+                code = if out == 0 {
+                    1
+                } else {
+                    11
+                }
+            }
+        } else {
+            close_fd(rt.load32(pair))
+        }
+    }
+    if !bad(image) {
+        close_fd(image)
+    }
+    code
+}
+
+// Pool: command socket, slots, key length, key. Slot: next, op, Front.
+@private_kernel
+fn slot_link(pool: u64, op: u64) -> u64 noalloc {
+    let mut link = pool + 8
+    while rt.load64(link) != 0 && rt.load64(rt.load64(link) + 8) != op {
+        link = rt.load64(link)
+    }
+    link
+}
+
+@private_kernel
+fn slot_front(node: u64, op: u64) -> u64 noalloc {
+    let slot = rt.load64(slot_link(rt.load64(node + 80), op))
+    if slot != 0 && rt.load64(slot + 16) != 0 {
+        slot + 16
+    } else {
+        0
+    }
+}
+
+@private_kernel
+fn signal_slot(node: u64, op: u64, signal: u64) noalloc {
+    let pool = rt.load64(node + 80)
+    if rt.load64(slot_link(pool, op)) != 0 {
+        let data = [op, signal]
+        let sent = send_all(rt.load64(pool), rt.ptr(data), 16)
+    }
+}
+
+@private_kernel
+fn drop_slot(link: u64) noalloc {
+    let slot = rt.load64(link)
+    rt.store64(link, rt.load64(slot))
+    if rt.load64(slot + 16) != 0 {
+        close_fd(rt.load64(slot + 16))
+    }
+    let freed = rt.syscall(11, slot, 24)
+}
+
+@private_kernel
+fn end_pool(s: u64, node: u64, report: bool) -> bool noalloc {
+    let pool = rt.load64(node + 80)
+    let out = rt.stack_alloc(16, 8)
+    close_fd(rt.load64(pool))
+    if !wait_event(rt.load32(node), 1, 1000) {
+        kill_node(s, node)
+    }
+    let mut ok = end_node(s, node, out)
+    while rt.load64(pool + 8) != 0 {
+        let op = rt.load64(rt.load64(pool + 8) + 8)
+        drop_slot(pool + 8)
+        if report {
+            ok = ok && custody_reply(s, 4, op, rt.load64(out), rt.load64(out + 8))
+        }
+    }
+    let freed = rt.syscall(11, pool, 24 + rt.load64(pool + 16))
+    drop_node(s, node)
+    ok
+}
+
+@private_kernel
+fn pool_event(s: u64, node: u64) -> bool noalloc {
+    let pool = rt.load64(node + 80)
+    let data = rt.stack_alloc(24, 8)
+    let n = rt.syscall(45, rt.load64(pool), data, 24, 64, 0, 0)
+    if n == 0 - 4 || n == 0 - 11 {
+        true
+    } else if n != 24 {
+        end_pool(s, node, true)
+    } else {
+        let op = rt.load64(data)
+        let link = slot_link(pool, op)
+        let mut ok = rt.load64(link) != 0
+        if ok {
+            drop_slot(link)
+            if rt.load64(pool + 8) == 0 {
+                ok = end_pool(s, node, false)
+            }
+        }
+        ok
+            && custody_reply(
+                s,
+                4,
+                op,
+                rt.load64(data + 8),
+                rt.load64(data + 16) | 0xffffffff00000000,
+            )
+    }
+}
+
+@private_kernel
+fn pool_node(s: u64, key: u64, op: u64, limit: u64) -> u64 noalloc {
+    let n = length(key)
+    let mut i = 0
+    let mut found = 0
+    while i < rt.load64(s + 48) && found == 0 {
+        let node = node_at(s, i)
+        let pool = rt.load64(node + 80)
+        if pool != 0 && rt.load64(pool + 16) == n && equal(pool + 24, key, n) {
+            found = node
+        }
+        i = i + 1
+    }
+    if found == 0 && grow_nodes(s) {
+        let image = packed_image(rt.global(pack_worker))
+        let pair = rt.stack_alloc(8, 8)
+        let table = rt.stack_alloc(40, 8)
+        let args = [rt.global(pack_worker), 0]
+        if !bad(image) && rt.syscall(53, 1, 0x80005, 0, pair) == 0 {
+            let pool = mapped(24 + n)
+            if !bad(pool) {
+                rt.store64(pool, rt.load32(pair))
+                rt.store64(pool + 16, n)
+                rt.copy(pool + 24, key, n)
+                rt.zero(table, 40)
+                rt.store32(table, rt.load64(s + 80))
+                rt.store32(table + 4, rt.load64(s + 80))
+                rt.store32(table + 8, rt.load64(s + 80))
+                rt.store32(table + 12, rt.load32(pair + 4))
+                let before = rt.load64(s + 48)
+                let err = spawn_node(
+                    s,
+                    op,
+                    image,
+                    rt.load64(s + 16),
+                    limit,
+                    rt.ptr(args),
+                    table + 16,
+                    table,
+                )
+                if rt.load64(s + 48) != before {
+                    let node = node_at(s, before)
+                    rt.store64(node + 80, pool)
+                    if err == 0 && rt.load64(node + 64) == 1 {
+                        found = node
+                    } else {
+                        kill_node(s, node)
+                        let done = end_pool(s, node, false)
+                    }
+                } else {
+                    close_fd(rt.load32(pair))
+                    let freed = rt.syscall(11, pool, 24 + n)
+                }
+            } else {
+                close_fd(rt.load32(pair))
+            }
+            close_fd(rt.load32(pair + 4))
+        }
+        if !bad(image) {
+            close_fd(image)
+        }
+    }
+    found
+}
+
+@private_kernel
+fn packed_start(
+    s: u64,
+    op: u64,
+    record: u64,
+    leaf: u64,
+    end: u64,
+    counts: u64,
+    lifecycle: u64,
+    cwd: u64,
+    tree: u64,
+    places: u64,
+) -> u64 noalloc {
+    let limit = find(leaf, 0) + 1
+    let key = find(find(limit, 0) + 1, 0) + 1
+    let args = find(key, 0) + 1
+    let block = rt.stack_alloc(16, 8)
+    let mut code = if key == args - 1 || (counts & 0xffffffff) == 0 {
+        10
+    } else {
+        packed_check(s, record, block)
+    }
+    if code == 0 {
+        let slot = mapped(24)
+        let front = rt.stack_alloc(8, 8)
+        let transport = rt.stack_alloc(8, 8)
+        let buf = rt.stack_alloc(224, 8)
+        let plan = rt.load64(block)
+        let size = rt.load64(block + 8)
+        code = 10
+        if !bad(slot) && rt.syscall(53, 1, 0x80001, 0, front) == 0 {
+            if rt.syscall(53, 1, 0x80001, 0, transport) == 0 {
+                let node = pool_node(s, key, op, limit)
+                if node != 0 {
+                    let pool = rt.load64(node + 80)
+                    let data = [
+                        op,
+                        0,
+                        size,
+                        end - args,
+                        counts,
+                        if places != 0 {
+                            1
+                        } else {
+                            0
+                        },
+                        if tree != 0 {
+                            1
+                        } else {
+                            0
+                        },
+                    ]
+                    let fds = rt.stack_alloc(24, 8)
+                    rt.store32(fds, rt.load32(transport + 4))
+                    rt.store32(fds + 4, lifecycle)
+                    rt.store32(fds + 8, cwd)
+                    rt.store32(fds + 12, rt.load32(front + 4))
+                    let mut count = 4
+                    if places != 0 {
+                        rt.store32(fds + 16, places)
+                        count = 5
+                    }
+                    if tree != 0 {
+                        rt.store32(fds + count * 4, tree)
+                        count = count + 1
+                    }
+                    let channel = rt.load32(transport)
+                    let ack = rt.stack_alloc(8, 8)
+                    let sent = hirsel_core_host_send(
+                        rt.load64(pool),
+                        rt.ptr(data),
+                        56,
+                        fds,
+                        count,
+                        buf,
+                    )
+                    close_fd(rt.load32(transport + 4))
+                    if sent == 56
+                        && send_all(channel, plan, size)
+                        && send_all(channel, args, end - args)
+                        && receive_all(channel, ack, 8) {
+                        code = rt.load64(ack)
+                        // The factory may run only after both sides agree on this slot.
+                        if code == 0 && !send_all(channel, ack, 8) {
+                            code = 10
+                        }
+                        if code == 0 {
+                            rt.store64(slot, rt.load64(pool + 8))
+                            rt.store64(slot + 8, op)
+                            rt.store64(slot + 16, rt.load32(front))
+                            rt.store64(pool + 8, slot)
+                        }
+                    }
+                    if rt.load64(pool + 8) == 0 {
+                        let done = end_pool(s, node, false)
+                    }
+                } else {
+                    close_fd(rt.load32(transport + 4))
+                }
+                close_fd(rt.load32(transport))
+            }
+            close_fd(rt.load32(front + 4))
+            if code != 0 {
+                close_fd(rt.load32(front))
+            }
+        }
+        if code != 0 && !bad(slot) {
+            let freed = rt.syscall(11, slot, 24)
+        }
+        let freed = rt.syscall(11, plan, size)
+    }
+    code
+}

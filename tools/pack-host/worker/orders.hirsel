@@ -1,0 +1,148 @@
+@private_kernel
+fn pack_signal(head: u64, op: u64, signal: u64) noalloc {
+    let mut p = rt.load64(head)
+    while p != 0 {
+        let slot = rt.borrow_mut(PackedSlot, p)
+        if slot.op == op {
+            let lock = p + rt.offset_of(PackedSlot, lock)
+            link_lock(lock)
+            if slot.ctx != 0 {
+                let ended = rt.syscall(48, slot.control_pin, 2)
+                if signal == 9 {
+                    slot.stop = signal
+                    c_void.hirsel_core_pack_interrupt(slot.ctx)
+                    let closed = rt.syscall(48, slot.front_pin, 2)
+                    if slot.places != 0 {
+                        let done = rt.syscall(48, slot.places, 2)
+                    }
+                }
+            }
+            link_unlock(lock)
+        }
+        p = slot.next
+    }
+}
+
+@private_kernel
+fn pack_install(head: u64, event: u64, msg: u64, fds: u64) noalloc {
+    let p = c.calloc(1, bytes[PackedSlot])
+    if p == 0 {
+        let mut i = 0
+        while i < rt.load64(fds + 152) {
+            let closed = c.hirsel_core_host_close(rt.load32(fds + 160 + i * 4))
+            i = i + 1
+        }
+    } else {
+        let slot = rt.borrow_mut(PackedSlot, p)
+        slot.op = rt.load64(msg)
+        slot.event = event
+        slot.channel = rt.load32(fds + 160)
+        slot.lifecycle = rt.load32(fds + 164)
+        slot.scratch = rt.load32(fds + 168)
+        slot.front = rt.load32(fds + 172)
+        if rt.load64(msg + 40) != 0 {
+            slot.places = rt.load32(fds + 176)
+        }
+        if rt.load64(msg + 48) != 0 {
+            slot.tree = rt.load32(fds + 156 + 4 * rt.load64(fds + 152))
+        }
+        slot.n = rt.load64(msg + 16)
+        slot.size = rt.load64(msg + 24)
+        slot.counts = rt.load64(msg + 32)
+        slot.plan = c.calloc(1, slot.n)
+        slot.words = c.calloc(1, slot.size)
+        let mut code = 10
+        let mut ok = slot.plan != 0
+            && slot.words != 0
+            && pack_read(slot.channel, slot.plan, slot.n)
+            && pack_read(slot.channel, slot.words, slot.size)
+        if ok && !pack_map(p) {
+            ok = false
+            code = 11
+        }
+        if ok {
+            slot.control_pin = rt.syscall(72, slot.lifecycle, 1030, 4)
+            slot.front_pin = rt.syscall(72, slot.front, 1030, 4)
+            ok = rt.sys_errno(slot.control_pin) == 0 && rt.sys_errno(slot.front_pin) == 0
+        }
+        if ok && c.pthread_create(p + rt.offset_of(PackedSlot, thread), 0, pack_run, p) == 0i32 {
+            slot.next = rt.load64(head)
+            rt.store64(head, p)
+        } else {
+            let refused = pack_ack(rt.borrow(PackedSlot, p), code)
+            pack_free(p)
+        }
+    }
+}
+
+@private_kernel
+fn pack_collect(head: u64, event: u64) -> bool noalloc {
+    let msg = rt.stack_alloc(24, 8)
+    let wake = rt.syscall(0, event, msg, 8)
+    let mut link = head
+    let mut ok = wake == 8
+    while ok && rt.load64(link) != 0 {
+        let p = rt.load64(link)
+        if rt.atomic_load64(p + rt.offset_of(PackedSlot, done), Acquire) == 0 {
+            link = p
+        } else {
+            let slot = rt.borrow(PackedSlot, p)
+            ok = c.pthread_join(slot.thread, 0) == 0i32
+            if ok {
+                let ready = slot.ready
+                rt.store64(msg, slot.op)
+                rt.store64(
+                    msg + 8,
+                    if slot.stop == 9 {
+                        1
+                    } else {
+                        0
+                    },
+                )
+                rt.store64(
+                    msg + 16,
+                    if slot.stop == 9 {
+                        9
+                    } else {
+                        slot.status
+                    },
+                )
+                rt.store64(link, slot.next)
+                pack_free(p)
+                ok = ready == 0 || rt.syscall(44, 3, msg, 24, 0x4000, 0, 0) == 24
+            }
+        }
+    }
+    ok
+}
+
+@private_kernel
+pub fn hirsel_core_pack_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
+    let head = rt.stack_alloc(8, 8)
+    let poll = rt.stack_alloc(16, 8)
+    let msg = rt.stack_alloc(56, 8)
+    let fds = rt.stack_alloc(224, 8)
+    let event = rt.syscall(290, 0, 0x80000)
+    rt.store64(head, 0)
+    let mut ok = rt.sys_errno(event) == 0
+    while ok {
+        rt.store64(poll, 0x100000003)
+        rt.store64(poll + 8, 0x100000000 | event)
+        let rc = c.hirsel_core_host_poll(poll, 2, 0xffffffff)
+        if rc != 0 - 4 {
+            ok = rt.sys_errno(rc) == 0 && (rt.load16(poll + 14) == 0 || pack_collect(head, event))
+            if ok && rt.load16(poll + 6) != 0 {
+                let n = c.hirsel_core_host_receive(3, msg, 56, fds)
+                let count = rt.load64(fds + 152)
+                if n == 16 && count == 0 {
+                    pack_signal(head, rt.load64(msg), rt.load64(msg + 8))
+                } else if n == 56 && count >= 4 && count <= 6 && (rt.load32(fds + 48) & 40) == 0 {
+                    pack_install(head, event, msg, fds)
+                } else {
+                    ok = n == 0 - 4 || n == 0 - 11
+                }
+            }
+        }
+    }
+    0i32
+}

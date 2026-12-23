@@ -1,0 +1,222 @@
+type Digest = Inline[u8, 32]
+
+fn read(root: Dir, kind: String, pin: Digest, limit: u64) -> Result[Bytes, String] waits {
+    let path = "objects/\(kind)/\(std.hex.encode(inline.as_list(pin)))"
+    let mut raw: Bytes = []
+    std.file.read_bounded(root, mut raw, path, limit) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+type Serving {
+    launch: admission.publication.Launch,
+    factory: Bytes,
+    revision: Digest,
+}
+
+fn release(root: Dir, recipe: Digest, size: u64, decoded: u64) -> Result[Serving, String] waits {
+    let limits = admission.publication.Limits(
+        recipe_bytes: size,
+        closure_objects: 196608,
+        object_bytes: 2147483648,
+        decoded_bytes: decoded,
+        members: 65536,
+        edges: 4194304,
+        nesting: 128,
+    )
+    let mut d = admission.publication.debit(limits, recipe)
+    let raw = read(root, "recipes", recipe, size)?
+    if list.len(raw) != size {
+        return Error("recipe length")
+    }
+    let get = scoped fn(kind: u8, hash: Digest, n: u64) -> Result[Bytes, String] waits {
+        let names = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
+        read(root, names[int.widen(kind)], hash, n)
+    }
+    let c = admission.publication.read_loose_recipe(take raw, get, mut d)
+        ?=> |e| admission.publication.publication_error(e)
+    let no_index = scoped fn(
+        _: String,
+        _: String,
+        _: u64,
+        _: u64,
+    ) -> Result[Bytes, compiler.PreparedIndexError] waits {
+        Error(PreparedDigest)
+    }
+    let checked = admission.publication.reached_serving(c, no_index, mut d)
+        ?=> |e| admission.publication.publication_error(e)
+    let launch = view c.recipe.launch
+    if option.is_none(checked.place) || launch.n_place == 0 || launch.n_place > launch.root_limit {
+        return Error("not a serving Place")
+    }
+    for i in 0u64 .. list.len(launch.grants) {
+        let g = view launch.grants[i]
+        if int.widen(g.ordinal) != i {
+            return Error("invalid grant position")
+        }
+        match g.kind {
+            2 | 3 | 9 => if list.is_empty(g.values) {
+                return Error("unbound grant")
+            },
+            10 | 17 | 18 => (),
+            _ => return Error("grant requires a dedicated process"),
+        }
+    }
+    let admission.publication.Place(links) = view c.recipe.exports[checked.serve_row].role else {
+        return Error("missing factory")
+    }
+    let domain = b"hirsel.code-revision.v2"
+    let mut revision: Bytes = []
+    list.put_word_le(mut revision, list.len(domain))
+    list.append(mut revision, domain)
+    list.put_word_le(mut revision, 32u64)
+    list.append(mut revision, inline.as_list(links[2].address))
+    Ok(Serving(
+        launch: clone(launch),
+        factory: clone(checked.place_names[3]),
+        revision: std.sha256.hash(revision),
+    ))
+}
+
+fn descriptor(m: mod.mod_format.Image, text: u32) -> Result[u64, String] {
+    for e in m.entries {
+        if e.role == mod.mod_format.LOCAL_CALLABLE && e.text == text {
+            for fix in m.data_fixups {
+                if fix.kind == 7 && fix.site == e.descriptor && fix.addend == int.widen(text) {
+                    return Ok(int.widen(e.descriptor))
+                }
+            }
+        }
+    }
+    Error("missing registration accessor")
+}
+
+fn load(root: Dir, hash: Digest, serving: Serving) -> Result[Bytes, String] waits {
+    let launch = view serving.launch
+    let raw = read(root, "images", hash, 268435456)?
+    let m = mod.mod_format.read(raw, hash)?
+    let (machine, triple) = if target.arch == Aarch64 {
+        (1u32, "aarch64-unknown-linux-gnu")
+    } else {
+        (0u32, "x86_64-unknown-linux-gnu")
+    }
+    if m.header.target != machine
+        || launch.target != triple
+        || m.header.density != mod.mod_format.PACKED
+        || m.header.policy != 0
+        || m.header.abi != mod.mod_format.abi()
+        || m.header.text_align > 4096
+        || m.header.data_align > 4096 {
+        return Error("wrong serving module ABI")
+    }
+    let Some((table, _)) = mod.mod_format.bindings(m)? else {
+        return Error("no activation table")
+    }
+    let mut activate: Option[u32] = None
+    for i in 0u64 .. list.len(m.names) {
+        if m.names[i] == string.as_bytes(mod.mod_format.ACTIVATOR) {
+            activate = Some(m.spans[i].start)
+        }
+    }
+    let mut factory: Option[u32] = None
+    for e in m.entries {
+        if e.role == mod.mod_format.SERVING_FACTORY {
+            factory = Some(e.text)
+            let d = mod.mod_format.descriptor(m, e)?
+            if d.name != serving.factory || d.revision != Some(serving.revision) {
+                return Error("assembly factory does not match recipe")
+            }
+        }
+    }
+    let Some(start) = factory else {
+        return Error("missing serving factory")
+    }
+    let Some(bind) = activate else {
+        return Error("missing activation")
+    }
+    let text = list.len(m.text)
+    let data = list.len(m.data)
+    let offset = (text + 4095) / 4096 * 4096
+    let mut sites: List[u32] = []
+    for fix in m.data_fixups {
+        if fix.kind != 7 {
+            list.push(mut sites, fix.site)
+        }
+    }
+    let mut plan: Bytes = []
+    let header: List[
+        u64,
+    ] = [
+        launch.root_limit,
+        launch.n_place,
+        list.len(launch.grants),
+        text,
+        data,
+        list.len(m.imports),
+        list.len(sites),
+        int.widen(bind),
+        int.widen(start),
+        int.widen(table.size),
+        int.widen(table.align),
+        descriptor(m, table.fact)?,
+        descriptor(m, table.release)?,
+    ]
+    for word in header {
+        list.put_word_le(mut plan, word)
+    }
+    list.append(mut plan, inline.as_list(serving.revision))
+    for g in launch.grants {
+        list.push(mut plan, g.kind)
+    }
+    for row in m.imports {
+        list.put_word_le(mut plan, row)
+    }
+    for site in sites {
+        list.put_word_le(mut plan, site)
+    }
+    let relocated = mod.mod_format.relocate(
+        machine,
+        mod.mod_format.Sections(text: clone(m.text), data: clone(m.data)),
+        0,
+        offset,
+        m.text_fixups,
+        m.data_fixups,
+    )?
+    list.append(mut plan, relocated.text)
+    list.append(mut plan, relocated.data)
+    Ok(take plan)
+}
+
+fn check(a: Args, root: Dir) -> Result[Bytes, String] waits {
+    let recipe = std.hex.decode_fixed32(args.get(a, 0) ?=> |_| "missing recipe")
+        ?=> |_| "invalid recipe"
+    let mut bounds: Bytes = []
+    let word = args.get(a, 1) ?=> |_| "missing bounds"
+    if !std.hex.decode(mut bounds, string.as_bytes(word)) || list.len(bounds) != 16 {
+        return Error("invalid bounds")
+    }
+    let serving = release(root, recipe, list.word_le(bounds, 0), list.word_le(bounds, 8))?
+    let mut reply: Bytes = []
+    list.put_word_le(mut reply, serving.launch.n_place)
+    if let Some(name) = args.get(a, 2) {
+        let image = std.hex.decode_fixed32(name) ?=> |_| "invalid digest"
+        let plan = load(root, image, serving)?
+        list.put_word_le(mut reply, list.len(plan))
+        list.append(mut reply, plan)
+    } else {
+        list.put_word_le(mut reply, 0u64)
+    }
+    Ok(take reply)
+}
+
+pub fn main(a: Args, out: Stdout, err: Stderr, root: Dir) -> Result[(), Exit] waits {
+    match check(a, root) {
+        Ok(take reply) => {
+            stdout.write_bytes(out, reply) ?=> |_| Exit(status: 1)
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "pack-check: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

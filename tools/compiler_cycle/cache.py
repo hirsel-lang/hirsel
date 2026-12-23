@@ -398,9 +398,10 @@ SHELL_INPUTS = "shell.inputs.json"
 
 # The serving helpers a staged kit pins, and every source they are built from. A release pins them all.
 HOST_IMAGE_KIND = b"hirsel.host.images.v2"
-HOST_IMAGES = ("host-run", "platform_main", "store_desk", "places_harness")
+HOST_IMAGES = ("host-run", "pack-worker", "pack-check", "platform_main", "store_desk", "places_harness")
 HOST_IMAGE_TREES = ("runtime", "core", "compiler/hirsel-runtime-build", "tools/toolchain-dist",
-                    "tools/self-hosting/build_helpers.sh")
+                    "tools/self-hosting/build_helpers.sh", "tools/pack-host", "compiler/hirsel-code-admission",
+                    "compiler/hirsel-read-source", "compiler/hirsel-source", "compiler/hirsel-native-archive")
 
 
 def shell_inputs_fingerprint(root: Path = ROOT) -> str:

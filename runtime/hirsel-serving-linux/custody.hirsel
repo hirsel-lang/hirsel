@@ -63,14 +63,15 @@ const host_exe: Inline[u64, 2] = [0x65732f636f72702f, 0x6578652f666c]
 // nodes 40, count 48, capacity 56, launcher 64, catalog 72, /dev/null 80,
 // ingress 88 and its receiver 96, listeners 104 and their count 112.
 //
-// Node record (80 bytes): child 0, op 32, leaf name 40, started 64 and the
-// Front end of its Place stream 72, 0 once the ingress holds it.
+// Node record (88 bytes): child 0, op 32, leaf name 40, started 64 and the
+// Front end of its Place stream 72, 0 once the ingress holds it. A pool worker
+// has its Pool at 80 and holds the Fronts on its slot list instead.
 //
 // Listener record (16 bytes): id 0, socket 8, watched 12.
 //
 // Frames in both directions: kind u32, body length u32, op u64, a u64, b u64.
 // Requests: 1 resolve, 2 start, 3 signal, 4 ingress order, 5 attach a Front,
-// 6 bind, 7 watch and 8 close a listener. Reports: 1 resolved, 2 started,
+// 6 bind, 7 watch, 8 close a listener, 9 start packed. Reports: 1 resolved, 2 started,
 // 3 failed, 4 exited, 5 ingress notice, 6 Front sent, 7 bound, 8 arrival. The
 // body limit is the launcher protocol's frame limit. A start names the release
 // files its process opens as descriptor 5, or none; a host that does not hold
@@ -220,9 +221,8 @@ fn object_fd(dir: u64, kind: u64, key: u64) -> u64 noalloc {
     opened(dir, path, 0x800)
 }
 
-// Read and authenticate a 153-byte assembly record: recipe digest 0, image
-// digest 64, kind 144, Place allowance 145. 0 is an ordinary process record,
-// 1 a missing or invalid record and 2 a kind this custody cannot run.
+// Dedicated records carry their Place allowance. Packed records bind the recipe
+// and its admission bounds. The allowance comes from that recipe.
 @private_kernel
 fn assembly_record(dir: u64, key: u64, record: u64) -> u64 noalloc {
     let frame = rt.stack_alloc(256, 8)
@@ -239,19 +239,33 @@ fn assembly_record(dir: u64, key: u64, record: u64) -> u64 noalloc {
         rt.zero(frame, 256)
         rt.store8(frame, 25)
         rt.copy(frame + 8, rt.global(record_domain), 25)
-        rt.store8(frame + 33, 153)
+
         let n = rt.syscall(17, fd, frame + 41, 154, 0)
         close_fd(fd)
-        if n != 153 {
+        if n != 153 && n != 145 {
             1
         } else {
+            if n == 145 {
+                rt.store8(frame + 32, 54)
+            }
+            rt.store8(frame + 33, n)
+            let blocks = (41 + n) >> 6
             hash_start(h)
-            hirsel_core_sha256_blocks(h, frame, 3)
-            hash_end(h, frame + 192, 194, name)
-            rt.copy(record, frame + 41, 153)
+            hirsel_core_sha256_blocks(h, frame, blocks)
+            hash_end(h, frame + blocks * 64, 41 + n, name)
+            rt.copy(record, frame + 41, n)
             if !equal(name, key, 64) || rt.load64(record + 136) == 0 {
                 1
-            } else if rt.load8(record + 144) != 0 {
+            } else if n == 145 && rt.load8(record + 144) == 2 {
+                if rt.load64(record + 96) == 0
+                    && rt.load64(record + 104) == 0
+                    && rt.load64(record + 112) == 0
+                    && rt.load64(record + 120) == 0 {
+                    0
+                } else {
+                    1
+                }
+            } else if n != 153 || rt.load8(record + 144) != 0 {
                 2
             } else {
                 0
@@ -264,7 +278,10 @@ fn assembly_record(dir: u64, key: u64, record: u64) -> u64 noalloc {
 fn resolve_assembly(s: u64, op: u64, key: u64) -> bool noalloc {
     let record = rt.stack_alloc(160, 8)
     let head = rt.stack_alloc(32, 8)
-    let code = assembly_record(rt.load64(s + 16), key, record)
+    let mut code = assembly_record(rt.load64(s + 16), key, record)
+    if code == 0 && rt.load8(record + 144) == 2 {
+        code = packed_check(s, record, 0)
+    }
     if code != 0 {
         custody_reply(s, 3, op, code, 0)
     } else {
@@ -279,7 +296,10 @@ fn resolve_assembly(s: u64, op: u64, key: u64) -> bool noalloc {
 
 @private_kernel
 fn group_directory(dir: u64, leaf: u64) -> u64 noalloc {
-    if rt.load8(leaf) == 0 || rt.load8(find(leaf, 47)) != 0 {
+    if rt.load8(leaf) == 0
+        || rt.load16(leaf) == 46
+        || (rt.load16(leaf) == 0x2e2e && rt.load8(leaf + 2) == 0)
+        || rt.load8(find(leaf, 47)) != 0 {
         0 - 1
     } else {
         let first = rt.syscall(258, dir, rt.global(groups_dir), 448)
@@ -314,7 +334,7 @@ fn asset_tree(dir: u64, key: u64) -> u64 noalloc {
 
 @private_kernel
 fn node_at(s: u64, i: u64) -> u64 noalloc {
-    rt.load64(s + 40) + i * 80
+    rt.load64(s + 40) + i * 88
 }
 
 @private_kernel
@@ -330,7 +350,7 @@ fn listener_limit() -> u64 noalloc {
 // The nodes, then one poll entry for each node, listener and fixed descriptor.
 @private_kernel
 fn node_table(cap: u64) -> u64 noalloc {
-    cap * 88 + 48 + listener_limit() * 8
+    cap * 96 + 48 + listener_limit() * 8
 }
 
 @private_kernel
@@ -346,7 +366,7 @@ fn grow_nodes(s: u64) -> bool noalloc {
             false
         } else {
             if old != 0 {
-                rt.copy(table, rt.load64(s + 40), count * 80)
+                rt.copy(table, rt.load64(s + 40), count * 88)
                 let freed = rt.syscall(11, rt.load64(s + 40), node_table(old))
             }
             rt.store64(s + 40, table)
@@ -361,7 +381,7 @@ fn drop_node(s: u64, node: u64) noalloc {
     let last = rt.load64(s + 48) - 1
     let moved = node_at(s, last)
     if moved != node {
-        rt.copy(node, moved, 80)
+        rt.copy(node, moved, 88)
     }
     rt.store64(s + 48, last)
 }
@@ -461,15 +481,23 @@ fn reap_orphans(s: u64) noalloc {
 
 // Count the strings and lay out argv and envp behind them.
 @private_kernel
-fn word_table(body: u64, n: u64, argc: u64, envc: u64, table: u64, pid: u64) -> bool noalloc {
+fn word_table(
+    body: u64,
+    n: u64,
+    argc: u64,
+    envc: u64,
+    table: u64,
+    pid: u64,
+    first: u64,
+) -> bool noalloc {
     let mut p = body
     let mut i = 0
     let end = body + n
     let mut slot = table
-    let total = 4 + argc + envc
+    let total = first + argc + envc
     while p < end && i < total {
-        if i == 1 || i >= 4 {
-            if i == 4 + argc {
+        if i == 1 || i >= first {
+            if i == first + argc {
                 rt.store64(slot, 0)
                 slot = slot + 8
             }
@@ -542,6 +570,7 @@ fn spawn_node(
     rt.store64(node + 32, op)
     rt.store64(node + 64, 0)
     rt.store64(node + 72, 0)
+    rt.store64(node + 80, 0)
     if rt.syscall(293, pair, 0x80000) != 0 {
         24
     } else {
@@ -630,9 +659,18 @@ fn append_word(list: u64, word: u64) noalloc {
 }
 
 // Failure codes: 1 record, 2 kind, 3 image, 4 directory, 5 stream, 6 process
-// (b is the error number), 8 release files, 9 a sealed value.
+// (b is the error number), 8 release files, 9 a sealed value, 10 pool unavailable,
+// 11 not a packed image.
 @private_kernel
-fn start_workload(s: u64, op: u64, body: u64, n: u64, streams: u64, counts: u64) -> bool noalloc {
+fn start_workload(
+    s: u64,
+    op: u64,
+    body: u64,
+    n: u64,
+    streams: u64,
+    counts: u64,
+    packed: bool,
+) -> bool noalloc {
     let stream = streams & 3
     let record = rt.stack_alloc(160, 8)
     let name = rt.stack_alloc(72, 8)
@@ -656,6 +694,11 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, streams: u64, counts: u64)
             host
         } else {
             0
+        },
+        if packed {
+            5
+        } else {
+            4
         },
     )
     let fd = if framed && stream != 0 {
@@ -681,7 +724,12 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, streams: u64, counts: u64)
     let mut tree = 0
     let mut compiler = 0
     let mut rights = 0
-    if code == 0 {
+    if code == 0 && packed && rt.load8(record + 144) != 2 {
+        code = 11
+    } else if code == 0 && !packed && rt.load8(record + 144) != 0 {
+        code = 2
+    }
+    if code == 0 && !packed {
         hex_text(name, record + 64, 32)
         image = object_fd(rt.load64(s + 16), rt.global(image_dir), name)
         if bad(image) || !valid_image(image, name) {
@@ -696,12 +744,16 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, streams: u64, counts: u64)
             code = 4
         } else if bad(tree) {
             code = 8
+        } else if packed {
+            code = packed_start(s, op, record, leaf, body + n, counts, fd, cwd, tree, places)
         } else {
             // The compiler supervisor keeps what it inherits, so it starts first.
             compiler = workload_compiler(s, image)
             rights = workload_rights(rt.load64(s + 120), image)
         }
-        if code != 0 {} else if bad(compiler) {
+        if code != 0 || packed {
+            // No dedicated process to start.
+        } else if bad(compiler) {
             code = 6
             error = 0 - compiler
         } else if rights == 0 - 2 {
@@ -783,14 +835,14 @@ fn start_workload(s: u64, op: u64, body: u64, n: u64, streams: u64, counts: u64)
         false
     } else if code != 0 {
         let mut drained = true
-        if code == 6 && count != 0 && rt.load64(node_at(s, count - 1) + 32) == op {
+        if !packed && code == 6 && count != 0 && rt.load64(node_at(s, count - 1) + 32) == op {
             let node = node_at(s, count - 1)
             kill_node(s, node)
             drained = end_node(s, node, gone)
             drop_node(s, node)
         }
         drained && custody_reply(s, 3, op, code, error)
-    } else if rt.load64(node_at(s, count - 1) + 64) == 1 {
+    } else if packed || rt.load64(node_at(s, count - 1) + 64) == 1 {
         custody_reply(s, 2, op, 0, 0)
     } else {
         true
@@ -802,7 +854,9 @@ fn signal_workload(s: u64, op: u64, signal: u64) -> bool noalloc {
     let mut i = 0
     while i < rt.load64(s + 48) {
         let node = node_at(s, i)
-        if rt.load64(node + 32) == op {
+        if rt.load64(node + 80) != 0 {
+            signal_slot(node, op, signal)
+        } else if rt.load64(node + 32) == op {
             if signal == 9 {
                 kill_node(s, node)
             } else {
@@ -923,8 +977,10 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
     let mut node = 0
     while node == 0 && i < rt.load64(s + 48) {
         let held = node_at(s, i)
-        if rt.load64(held + 32) == op && rt.load64(held + 72) != 0 {
-            node = held
+        if rt.load64(held + 80) != 0 {
+            node = slot_front(held, op)
+        } else if rt.load64(held + 32) == op && rt.load64(held + 72) != 0 {
+            node = held + 72
         }
         i = i + 1
     }
@@ -941,10 +997,10 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
             } else {
                 rt.load32(row + 8)
             },
-            rt.load64(node + 72),
+            rt.load64(node),
         )
-        close_fd(rt.load64(node + 72))
-        rt.store64(node + 72, 0)
+        close_fd(rt.load64(node))
+        rt.store64(node, 0)
         rt.store32(frame, n + 9)
         rt.store8(frame + 4, 1)
         rt.store64(frame + 5, transfer)
@@ -958,7 +1014,7 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64) -> bool noalloc {
 // The body length each request kind allows. Attach: three words and a key.
 @private_kernel
 fn request_sized(kind: u64, n: u64) -> bool noalloc {
-    if kind == 1 || kind == 2 {
+    if kind == 1 || kind == 2 || kind == 9 {
         n != 0 && n <= 0x1000000
     } else if kind == 4 {
         n != 0 && n <= ingress_frame()
@@ -986,7 +1042,8 @@ fn custody_request(s: u64) -> bool noalloc {
         if !request_sized(kind, n)
             || (b & 0xffffffff) > n
             || (b >> 32) > n
-            || (kind != 3 && kind != 5 && a > 2 && (kind != 2 || a != 5)) {
+            || (kind == 9 && a != 1 && a != 5)
+            || (kind != 3 && kind != 5 && a > 2 && ((kind != 2 && kind != 9) || a != 5)) {
             false
         } else if kind == 3 {
             signal_workload(s, op, a)
@@ -997,7 +1054,7 @@ fn custody_request(s: u64) -> bool noalloc {
             let body = mapped(size)
             let mut ok = !bad(body)
                 && receive_all(stream, body, n)
-                && (kind > 2 || rt.load8(body + n - 1) == 0)
+                && ((kind > 2 && kind != 9) || rt.load8(body + n - 1) == 0)
             if ok {
                 ok = if kind == 1 {
                     resolve_assembly(s, op, body)
@@ -1010,7 +1067,7 @@ fn custody_request(s: u64) -> bool noalloc {
                 } else if kind == 6 {
                     bind_listener(s, op, body, n)
                 } else {
-                    start_workload(s, op, body, n, a, b)
+                    start_workload(s, op, body, n, a, b, kind == 9)
                 }
             }
             if !bad(body) {
@@ -1058,10 +1115,14 @@ fn collect_exits(s: u64, poll: u64, polled: u64) -> bool noalloc {
         i = i - 1
         if rt.load16(poll + 48 + i * 8 + 6) != 0 {
             let node = node_at(s, i)
-            let op = rt.load64(node + 32)
-            ok = end_node(s, node, out)
-            drop_node(s, node)
-            ok = ok && custody_reply(s, 4, op, rt.load64(out), rt.load64(out + 8))
+            if rt.load64(node + 80) != 0 {
+                ok = pool_event(s, node)
+            } else {
+                let op = rt.load64(node + 32)
+                ok = end_node(s, node, out)
+                drop_node(s, node)
+                ok = ok && custody_reply(s, 4, op, rt.load64(out), rt.load64(out + 8))
+            }
             any = true
         }
     }
@@ -1114,7 +1175,14 @@ fn custody_loop(s: u64) -> bool noalloc {
         )
         let mut i = 0
         while i < count {
-            rt.store64(poll + 48 + i * 8, rt.load32(node_at(s, i)) | 0x100000000)
+            let node = node_at(s, i)
+            let pool = rt.load64(node + 80)
+            let fd = if pool == 0 {
+                rt.load32(node)
+            } else {
+                rt.load64(pool)
+            }
+            rt.store64(poll + 48 + i * 8, fd | 0x100000000)
             i = i + 1
         }
         let doors = poll + 48 + count * 8
@@ -1175,8 +1243,12 @@ fn drain_nodes(s: u64) -> bool noalloc {
         if !wait_event(rt.load32(node), 1, remaining(deadline)) {
             kill_node(s, node)
         }
-        ok = end_node(s, node, out) && ok
-        drop_node(s, node)
+        if rt.load64(node + 80) != 0 {
+            ok = end_pool(s, node, false) && ok
+        } else {
+            ok = end_node(s, node, out) && ok
+            drop_node(s, node)
+        }
     }
     ok
 }
