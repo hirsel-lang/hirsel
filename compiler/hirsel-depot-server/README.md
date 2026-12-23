@@ -33,5 +33,6 @@ dispatch logs cumulative request and byte counts to standard error,
 ending in its own method, kind, status and duration. Compare deltas for
 an individual lookup only when no other request overlaps it. Hit bytes
 count verified objects before slicing, miss bytes count bytes filled
-from lower tiers and HEAD is separate. A connection serves at most three
-requests with 500 ms for the next header.
+from lower tiers and HEAD is separate. A connection serves at most 64
+reads with 500 ms for the next header. A write or a refusal other than 404
+closes it.
