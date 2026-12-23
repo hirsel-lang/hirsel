@@ -267,6 +267,9 @@ static void live(Word ctx, Word set) {
     right = peer(ctx, &b, &other);
     GOOD(1, a.value, 8);
     assert(IO(1, b.value, 8).error == OTHER(22));
+    // A half of a process pipe is no socket.
+    assert(IO(1, 0xa000000000000401, 9).error == OTHER(22));
+    assert(IO(10, 0xa000000000000402, 9).error == OTHER(22));
     assert(hirsel_core_net_join(ctx, b.value, b.written, 0).error);
     keys.len = 0;
     assert(IO(7, (Word)&keys).error == UNSUPPORTED && IO(3, 8, 1).error == OTHER(22));

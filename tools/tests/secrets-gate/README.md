@@ -66,7 +66,7 @@ Nightly runs these:
 | `library` | A separate library package uses secrets through ordinary functions, with no App or Runner. Rights only narrow, and protocol keys keep their purpose. The library also covers a password in text it relays: a secret without `redact` gets `Denied`, adds no output and leaves nothing charged. A dependency that derives a secret is refused unless its row allows `Secret`. Revealing, formatting, comparing or converting a secret does not compile, and neither does a program's own `secret fn` or qualified call. |
 | `render` | `secret.render` answers `[secret]` in a program that seals nothing for TLS. |
 | `redactor` | A redactor hides a secret and its Base64 form in a stream, also when split across writes. A secret for another use is refused. |
-| `streams` | SCRAM and bearer writes to a peer that is not a verified TLS stream send no byte. |
+| `streams` | SCRAM and bearer writes to a process pipe are denied and send no byte. |
 | `delivery` | An HTTPS request delivers a bearer to a verified TLS peer while its rendered form shows `[secret]`. A key for another host name sends no request. |
 | `grant` | A built program receives its secret from the granted file at each start, under the granted policy. An ungranted parameter does not build, and a missing file refuses the start. |
 | `grant_run` | `hirsel run` gives a program its secret from a `Secret` grant, under the granted policy. `hirsel test` gives each of a test's two secrets its own grant. A `Dir` that contains the secret's file stops the launch. |
