@@ -139,7 +139,7 @@ command scores that file again. Use a new `DIR` for each window.
 # Frame traffic
 
 `hirsel-perf codegen-census traffic BEFORE AFTER` compares the spills, reloads and frame accesses of
-two builds. Each file is what `hirsel build --report-frames --json` printed for a Linux target,
+two builds, with those through vector registers in rows of their own. Each file is what `hirsel build --report-frames --json` printed for a Linux target,
 x86-64 or Arm64. A report without them and two reports of different architectures are refused. The
 moves are counted in the code and not by execution, so an Arm64 build from an x86-64 host counts too.
 

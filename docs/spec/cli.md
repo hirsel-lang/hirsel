@@ -1501,16 +1501,24 @@ With `--json`,
 `result.phases` and `result.work` are arrays of `{"name", "ns"}` and `result.frames` an
 array of `{"function", "frame_bytes", ...}`. For Linux targets each entry also has `names`,
 the values and addresses the compiled body gave the register allocator, and the code offsets
-of its stack accesses: `traffic` on x86-64, and `stack_traffic` on Arm64 with the lists
-`spills`, `reloads`, `frame_stores` and `frame_loads`. Both objects also have:
+of its stack accesses: `traffic` on x86-64, and `stack_traffic` on Arm64. An access to a place
+where the register allocator keeps a value is a spill or a reload, and any other is a frame store
+or load. An Arm64 access too far from the stack pointer for one instruction is not listed. Both
+objects have:
 
+- `spills`, `reloads`, `frame_stores` and `frame_loads`: the offset of each access through an
+  integer register.
+- `vector_spills`, `vector_reloads`, `vector_frame_stores` and `vector_frame_loads`: the same
+  for accesses through a vector register, each as `[offset, bytes]` with the number of bytes the
+  instruction moves. An access that covers several of the allocator's places counts once. On
+  x86-64 a float's access is here too, with 8 bytes.
 - `branches`: the code offset of each conditional branch.
 - `loops`: each loop's first instruction as `start`, the `code_bytes` of the instructions in
   it, and the `function` it was written in. That is the innermost function whose code holds
   the whole loop, so a loop that came with an inlined call belongs to the function called.
 - `inlined`: for each function with code inlined here, its `function` name, `code_bytes`,
-  number of `branches`, `spills` and `reloads`, and `ranges`, the start and end offset of
-  each stretch in turn. The rest of the code is the entry's own.
+  number of `branches`, `spills`, `reloads`, `vector_spills` and `vector_reloads`, and
+  `ranges`, the start and end offset of each stretch in turn. The rest of the code is the entry's own.
 
 Neither report changes the executable: a build with them writes the same bytes as one without.
 

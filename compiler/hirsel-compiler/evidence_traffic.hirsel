@@ -8,10 +8,55 @@ pkg type Traffic {
     reloads: List[u64],
     frame_stores: List[u64],
     frame_loads: List[u64],
+    vectors: VectorTraffic,
     abi: List[u64],
     width: List[u64],
     copies: List[u64],
     redundant: List[u64],
+}
+
+// The accesses that move a vector register: spills, reloads, then other stores and loads of the
+// frame, each as its offset and the width it moves.
+type VectorTraffic {
+    sites: Inline[List[(u64, u64)], 4],
+}
+
+fn no_vectors() -> VectorTraffic {
+    VectorTraffic(sites: [[], [], [], []])
+}
+
+fn push_vector(mut t: VectorTraffic, load: bool, home: bool, at: u64, width: u64) {
+    let class = if load {
+        1u64
+    } else {
+        0
+    }
+        + if home {
+            0u64
+        } else {
+            2
+        }
+    ir.push(mut t.sites[class], (at, width))
+}
+
+fn push_vector_lists(mut out: String, t: VectorTraffic) {
+    let names = [
+        ",\"vector_spills\":[",
+        ",\"vector_reloads\":[",
+        ",\"vector_frame_stores\":[",
+        ",\"vector_frame_loads\":[",
+    ]
+    for class in 0u64 .. 4 {
+        ir.put_text(mut out, names[class])
+        let mut next = "["
+        for (at, width) in t.sites[class] {
+            push_kv_u64(mut out, next, at)
+            push_kv_u64(mut out, ",", width)
+            ir.put_text(mut out, "]")
+            next = ",["
+        }
+        ir.put_text(mut out, "]")
+    }
 }
 
 fn spill_displacement(code: Bytes, at: u64, mode: u8) -> u64 {
@@ -96,6 +141,39 @@ fn reads_operand(op: u64) -> bool {
         || op == 0x0FAF
 }
 
+// How far below rbp the frame access whose ModRM byte is at `mod_at` starts, or 0 where the
+// instruction alone does not say. None for an access outside the frame.
+fn frame_access(code: Bytes, mod_at: u64, rex: u8, frame: u64) -> Option[u64] {
+    let m = code[mod_at]
+    let mode = m >> 6
+    let base = m & 7
+    if rex & 1 != 0 {
+        return None
+    }
+    if base == 5 && mode != 0 {
+        return Some(spill_displacement(code, mod_at + 1, mode))
+    }
+    if frame != 0 && base == 4 && mode <= 1 && code[mod_at + 1] == 0x24 {
+        // Native rsp stays at rbp - frame until the final register pops.
+        let d = if mode == 0 {
+            0u64
+        } else {
+            int.widen(code[mod_at + 2])
+        }
+        return Some(
+            if d <= 127 && d < frame {
+                frame - d
+            } else {
+                0
+            },
+        )
+    }
+    if base != 4 || !(code[mod_at + 1] & 7 == 4 || (mode != 0 && code[mod_at + 1] & 7 == 5)) {
+        return None
+    }
+    Some(0)
+}
+
 fn frame_transfer(
     mut t: Traffic,
     code: Bytes,
@@ -110,27 +188,10 @@ fn frame_transfer(
         } else {
             2
         }
-    let m = code[mod_at]
-    let mode = m >> 6
-    let base = m & 7
-    if rex & 1 != 0 {
+    let Some(below) = frame_access(code, mod_at, rex, frame) else {
         return
     }
-    let mut spill = false
-    if base == 5 && mode != 0 {
-        spill = ir.map_get(homes, spill_displacement(code, mod_at + 1, mode)) != None
-    } else if frame != 0 && base == 4 && mode <= 1 && code[mod_at + 1] == 0x24 {
-        // Native rsp stays at rbp - frame until the final register pops.
-        let d = if mode == 0 {
-            0u64
-        } else {
-            int.widen(code[mod_at + 2])
-        }
-        spill = d <= 127 && d < frame && ir.map_get(homes, frame - d) != None
-    } else if base != 4
-        || !(code[mod_at + 1] & 7 == 4 || (mode != 0 && code[mod_at + 1] & 7 == 5)) {
-        return
-    }
+    let spill = ir.map_get(homes, below) != None
     if i.opcode == 0x89 {
         if spill {
             ir.push(mut t.spills, i.at)
@@ -144,6 +205,43 @@ fn frame_transfer(
             ir.push(mut t.frame_loads, i.at)
         }
     }
+}
+
+// Records `i` if it moves a vector register to or from the frame. A vector's home is two words,
+// and one instruction can move two adjacent homes, so any home it covers makes it a spill.
+fn vector_transfer(
+    mut t: VectorTraffic,
+    code: Bytes,
+    i: direct_check.Insn,
+    homes: Map[u64, bool],
+) -> bool {
+    let (load, width) = match i.opcode {
+        0x0F10 | 0x0F6F => (true, 16u64),
+        0x0F11 | 0x0F7F => (false, 16),
+        0x0F7E if code[i.at] == 0xF3 => (true, 8),
+        0x0FD6 => (false, 8),
+        _ => return false,
+    }
+    let mut at = i.at
+    while code[at] != 0x0F {
+        at += 1
+    }
+    let rex = if at > i.at && code[at - 1] & 0xF0 == 0x40 {
+        code[at - 1]
+    } else {
+        0
+    }
+    if code[at + 2] >= 0xC0 {
+        return false
+    }
+    // Only a guard's saves and a table lookup reach a vector from rsp, below the homes.
+    let Some(below) = frame_access(code, at + 2, rex, 0) else {
+        return false
+    }
+    let home = ir.map_get(homes, below) != None
+        || width == 16 && below > 8 && ir.map_get(homes, below - 8) != None
+    push_vector(mut t, load, home, i.at, width)
+    true
 }
 
 // The homes of a leaf a release build gave no frame. None of its ops names a slot.
@@ -196,6 +294,7 @@ fn classify(
         reloads: [],
         frame_stores: [],
         frame_loads: [],
+        vectors: no_vectors(),
         abi: [],
         width: [],
         copies: [],
@@ -252,8 +351,9 @@ fn classify(
             || op == 0x0FB7
             || op == 0x0FBE
             || op == 0x0FBF
-        let bank = op == 0x0F6E || op == 0x0F7E
-        if !narrow && !bank && !transfer_word(op) {
+        let vector = vector_transfer(mut t.vectors, code, i, homes)
+        let bank = !vector && (op == 0x0F6E || op == 0x0F7E)
+        if !narrow && !bank && !vector && !transfer_word(op) {
             reset = true
             if reads_operand(op) && code[i.at] & 0xF8 == 0x48 {
                 let operand = code[
@@ -276,8 +376,10 @@ fn classify(
                 return Error("placed move differs from member")
             }
         }
-        if bank {
-            ir.push(mut t.copies, i.at)
+        if bank || vector {
+            if bank {
+                ir.push(mut t.copies, i.at)
+            }
             reset = true
             continue
         }
@@ -397,6 +499,7 @@ pkg fn traffic_json(
     push_u64_list(mut out, t.frame_stores)
     ir.put_text(mut out, ",\"frame_loads\":")
     push_u64_list(mut out, t.frame_loads)
+    push_vector_lists(mut out, t.vectors)
     ir.put_text(mut out, ",\"abi\":")
     push_u64_list(mut out, t.abi)
     ir.put_text(mut out, ",\"width\":")
@@ -411,9 +514,30 @@ pkg fn traffic_json(
     push_kv_u64(mut out, ",\"free_list\":", t.moves.free_list)
     push_kv_u64(mut out, ",\"free_after_move\":", t.moves.free_after_move)
     let code = ir.slice_list(image, start, start + size)
-    push_branches(mut out, item, code, names, t.spills, t.reloads)?
+    push_branches(mut out, item, code, names, t.spills, t.reloads, t.vectors)?
     ir.put_text(mut out, "}")
     Ok(take out)
+}
+
+// Whether `w` loads or stores a vector register at `[sp, #off]`, `off` and the width it moves.
+fn arm_vector(w: u32) -> Option[(bool, u64, u64)] {
+    let quad = w & 0x800000 != 0
+    let size = w >> 30
+    if w & 0x3F0003E0 != 0x3D0003E0 && w & 0x3F300FE0 != 0x3C0003E0 || quad && size != 0 {
+        return None
+    }
+    let width = if quad {
+        16u64
+    } else {
+        1u64 << int.widen(size)
+    }
+    // The unscaled form's offset ends below its sign bit, which the mask above leaves clear.
+    let off = if w & 0x1000000 != 0 {
+        int.widen((w >> 10) & 0xFFF) * width
+    } else {
+        int.widen((w >> 12) & 0xFF)
+    }
+    Some((w & 0x400000 != 0, off, width))
 }
 
 // Arm64 reaches a near frame word, or two adjacent ones, from sp in one instruction. Homes
@@ -440,6 +564,7 @@ fn push_arm_traffic(
     if start > list.len(image) || size > list.len(image) - start {
         return Error("code outside image")
     }
+    // A vector's home is two words from its lowest address up.
     let mut homes: Map[u64, bool] = map.new()
     for loc in h.locs {
         if let machine.Slot(off) = loc && off > h.status {
@@ -447,11 +572,18 @@ fn push_arm_traffic(
         }
     }
     let mut sites: Inline[List[u64], 4] = [[], [], [], []]
+    let mut vectors = no_vectors()
     for at in item.exec.insns {
         if at + 4 > size {
             break
         }
         let w = ir.word_le::[u32](image, start + at)
+        if let Some((load, off, width)) = arm_vector(w) {
+            let home = ir.map_get(homes, off) != None
+                || width == 16 && ir.map_get(homes, off + 8) != None
+            push_vector(mut vectors, load, home, at, width)
+            continue
+        }
         // `str` and `ldr` of the word at `[sp, #off]`, then `stp` and `ldp` of two words.
         let op = w & 0xFFC003E0
         let scaled = if op == 0xF90003E0 || op == 0xF94003E0 {
@@ -480,8 +612,9 @@ fn push_arm_traffic(
     push_u64_list(mut out, sites[2])
     ir.put_text(mut out, ",\"frame_loads\":")
     push_u64_list(mut out, sites[3])
+    push_vector_lists(mut out, vectors)
     let code = ir.slice_list(image, start, start + size)
-    push_branches(mut out, item, code, names, sites[0], sites[1])?
+    push_branches(mut out, item, code, names, sites[0], sites[1], vectors)?
     ir.put_text(mut out, "}")
     Ok(())
 }

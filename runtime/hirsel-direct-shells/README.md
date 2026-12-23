@@ -1551,6 +1551,16 @@ both architectures and refuses division, square roots and other instructions
 whose time depends on their operands. Valgrind does not run the VAES code or
 any ARM64 code, so only the audit covers their timing.
 
+## Frame reports
+
+The same build checks `hirsel build --report-frames` on both architectures, in dev and
+release. [frame_report.hirsel](../tests/driver/frame_report.hirsel) compares the vector stack
+accesses it lists with those `objdump` finds in the image:
+
+```sh
+"$tools/host" "$tools/driver" frame-report "$HIRSEL" target/direct-arm64/sim.shell
+```
+
 ## Stream redaction
 
 The global ELF function `hirsel_core_secret_redact_io` marks modes 8 to 12 of
