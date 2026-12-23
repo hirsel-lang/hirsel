@@ -108,6 +108,20 @@ safety, only 4 GiB is available.
   A drained failure with a measured memory or PID exhaustion event returns
   `ResourceExceeded(field, limit, peak)`. The client cannot enlarge and
   resubmit the job. A missing drain proof leaves custody unresolved.
+- **Test directories.** The worker may ask the launcher for one private tmpfs
+  per test that a test job runs at once, passing their count, bytes and inodes
+  as launch arguments. The request cannot set them. Zero of each means no
+  directories. Otherwise the count is 1 through 256, the bytes are a positive
+  multiple of 4096 and the inodes are 2 through bytes / 4096. The launcher
+  refuses the job before start unless
+  `scratch_bytes + output limit + count × bytes <= memory_bytes`, where the
+  output limit is the launcher's own output argument. It mounts them at
+  `/tests/0` through `/tests/<count - 1>` before dropping privilege, each
+  nosuid and nodev, owned by the job with mode 0700. `/tests` belongs to root
+  and is not writable by the job. Pages count towards the job's memory cgroup.
+  A failed mount prevents guest execution. The mounts end with the job's
+  namespace. The count is not a slot and does not change the reviewed
+  resource vector, admission or placement.
 - **Per-create checks at Redeem.** Redeem re-checks everything that can change after Mint: caller
   authentication, principal authorization and grants, the principal's free right (below), host
   cordon state, [FLT-6](fleet.md#flt-6-code-trust-revocation-clearance-transport-and-bucket-boundaries)

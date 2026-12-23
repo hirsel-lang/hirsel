@@ -16,9 +16,9 @@ host paths, UIDs or pins from uploaded content. Use a cgroup v2 service with
 launcher outside the worker's failure and cancellation domain.
 
 ```text
-job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH WORKER WORKER_SHA256 [TOOLCHAIN]
-job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH WORKER WORKER_SHA256 [TOOLCHAIN]
-job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH KIT TEST_WORKER_SHA256 HIRSEL_SHA256
+job-launcher build   ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH TESTS TEST_BYTES TEST_INODES WORKER WORKER_SHA256 [TOOLCHAIN]
+job-launcher r1build ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH TESTS TEST_BYTES TEST_INODES WORKER WORKER_SHA256 [TOOLCHAIN]
+job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU MEMORY TASKS SCRATCH TESTS TEST_BYTES TEST_INODES KIT TEST_WORKER_SHA256 HIRSEL_SHA256
 ```
 
 * ID is the unique 32-character lowercase hex attempt name. DEADLINE is
@@ -27,6 +27,13 @@ job-launcher test    ID DEADLINE LIMIT CONTROL_UID JOB_UID PUB_UID SHIELD CPU ME
   CPU is in millicores. MEMORY and SCRATCH are page-aligned bytes. TASKS
   bounds all descendants in the job leaf. Use positive decimal numbers
   without leading zeroes. A missing or unrepresentable bound refuses the job.
+* TESTS is how many tests this job runs at once, at most 256. Each gets its
+  own tmpfs of TEST_BYTES page-aligned bytes and TEST_INODES inodes, from 2
+  through TEST_BYTES / 4096. The mount root takes one inode. Pass `0 0 0` for
+  none, which is the only value a build role accepts. The launcher refuses the
+  job before offering its lease unless
+  `SCRATCH + LIMIT + TESTS * TEST_BYTES <= MEMORY`. These arguments are not a
+  host slot count and never take part in placement.
 * Use distinct nonzero UIDs for the Compute worker, isolated job and
   selected publisher. Reserve the job identity until drain. Pass one
   connected private Unix SOCK_SEQPACKET channel per service, fd 3 for
@@ -104,6 +111,13 @@ and task bounds, sets descriptor, file and core limits and mounts a private
 tmpfs with SCRATCH bytes and one inode per 16384 bytes. It binds a read-only native loader,
 libc, libpthread and libdl. Tests also have a private procfs, /dev/null, /kit and fresh /work.
 
+With TESTS above zero, a test job also has `/tests/0` through `/tests/TESTS-1`.
+Each is a separate nosuid, nodev tmpfs owned by the job UID with mode 0700.
+Root owns `/tests`, so the job can count its entries but not change them.
+The launcher mounts them before dropping privilege, and a failed mount stops
+the job before exec. Their pages are charged to the job's memory cgroup. The
+job's mount namespace holds the only reference, so they end with the job.
+
 ## Isolated qualification
 
 From the checkout root with an empty output directory and a current runtime
@@ -130,4 +144,8 @@ the target loader, libc, libpthread and libdl at their Debian multiarch paths an
 /proc, /dev and /cgroup2 directories. Use root ownership and 0755
 directories. Expect `job guest passed` and poweroff. This exercises all
 three roles, pin refusal, failure with output, worker loss, both cordon
-races, timeout and publisher reply loss.
+races, timeout, publisher reply loss and test directories.
+
+The same image also runs on a cgroup v2 host as PID 1 of a new PID and mount
+namespace. Lay the tree out on a private tmpfs, enter it with chroot and start
+it in a transient service with the delegation described above.
