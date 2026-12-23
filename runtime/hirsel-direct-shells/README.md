@@ -463,6 +463,14 @@ children create is private to its owner.
 A program without a scoped launch follows the same rules. Its entry calls the
 `private_umask` routine in `tools/self-hosting/*.s` instead of reading bit 60.
 
+An image assembled from a recipe sets bit 60 by the code its entry reaches: Store
+code that leads to a host call, or to a call whose target the assembler can't
+name. A recipe can't show what a loaded program holds, so one with a `Loader`
+always sets it. A recipe that only keeps a Store in memory doesn't. In a runtime
+of `hirsel-core-rt`, bit 60 removes the group and other permissions from what the
+program itself creates and leaves the umask alone, so a program it starts through
+`Exec` inherits the caller's umask.
+
 ## Teardown at process exit
 
 A run returns every mapping it made, so one process can run many roots without
