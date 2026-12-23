@@ -254,7 +254,7 @@
     ldr x13, [x12, #2240]           // native.FAIL_TEXT
     cbz x13, .Lcause
     ldp x23, x24, [x13]
-    b .Lreport
+    b .Lnamed
 2:  cmp x10, #4
     b.ne 3f
     ldr x13, [x12, #2240]
@@ -269,10 +269,62 @@
     adr x23, .Lcauses
 1:  ldrb w24, [x23], #1
     subs x10, x10, #1
-    b.eq .Lreport
+    b.eq .Lnamed
     add x23, x23, x24
     b 1b
+.Lnamed:
+    mov x1, x23
+    mov x2, x24
+    bl .Lsay
+    cbz x21, .Ldetail
+    // A place holds the bytes back to its file's name, the line and the column
+    // (member.put_site). Nothing here allocates.
+    mov x1, x21
+    bl .Luleb
+    mov x26, x1
+    sub x1, x21, x0
+    bl .Luleb
+    mov x27, x1
+    mov x28, x0
+    sub sp, sp, #48
+    mov w5, #0x6120
+    movk w5, #0x2074, lsl #16       // " at "
+    str w5, [sp]
+    mov x1, sp
+    mov x2, #4
+    bl .Lsay
+    mov x1, x27
+    mov x2, x28
+    bl .Lsay
+    mov x1, x26
+    bl .Luleb
+    mov x27, x0
+    bl .Luleb
+    // ":line:column" and a newline, written from the end of the 48 bytes.
+    add x28, sp, #48
+    mov x1, x28
+    cbnz x22, 1f                  // the detail supplies the newline
+    mov w5, #10
+    strb w5, [x1, #-1]!
+1:  cbz x27, 2f                    // no line: the name is the whole place
+    bl .Ldecimal
+    mov x0, x27
+    bl .Ldecimal
+2:  sub x2, x28, x1
+    bl .Lsay
+.Ldetail:
+    cbz x22, .Lfailed
+    mov x1, x22
+    mov x2, x25
+    bl .Lsay
+    b .Lfailed
+// Writes the x2 bytes at x1. x21, x22 and x25 to x28 survive.
+.Lsay:
+    mov x19, x30
+    mov x23, x1
+    mov x24, x2
 .Lreport:
+    cbz x24, 1f
     mov w0, #2
     mov x1, x23
     mov x2, x24
@@ -280,14 +332,7 @@
     tbnz x0, #63, .Lreport_err
     cbz x0, .Lfailed
     add x23, x23, x0
-    subs x24, x24, x0
-    b.ne .Lreport
-    cbz x21, .Ldetail
-    ldr w24, [x21]
-    add x23, x21, #4
-    mov x21, #0
-    cbz x22, .Lreport
-    sub x24, x24, #1
+    sub x24, x24, x0
     b .Lreport
 .Lreport_err:
     bl __error
@@ -295,12 +340,30 @@
     cmp w9, #4                      // EINTR
     b.eq .Lreport
     b .Lfailed
-.Ldetail:
-    cbz x22, .Lfailed
-    mov x23, x22
-    mov x24, x25
-    mov x22, #0
-    b .Lreport
+1:  ret x19
+// Reads the LEB128 number at x1 into x0 and moves x1 past it.
+.Luleb:
+    mov x0, #0
+    mov x3, #0
+1:  ldrb w4, [x1], #1
+    and x5, x4, #127
+    lsl x5, x5, x3
+    orr x0, x0, x5
+    add x3, x3, #7
+    tbnz w4, #7, 1b
+    ret
+// Puts a colon and x0 in decimal before x1.
+.Ldecimal:
+    mov x3, #10
+1:  udiv x4, x0, x3
+    msub x5, x4, x3, x0
+    add w5, w5, #48
+    strb w5, [x1, #-1]!
+    mov x0, x4
+    cbnz x0, 1b
+    mov w5, #58
+    strb w5, [x1, #-1]!
+    ret
 .Lfailed:
     mov w0, #101
     b .Lexit

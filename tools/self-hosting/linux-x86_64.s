@@ -3139,26 +3139,27 @@
     cmp edx, 255
     je .Lcause_exit
     xor r9d, r9d
-    sub rsp, 16
+    xor ebx, ebx
+    xor ebp, ebp
+    sub rsp, 64
     .macro cause last, word, size
     cmp edx, \last
     ja .Lnext\@
     movabs rax, \word
-    mov [rsp], rax
     .if \size > 8
     mov QWORD PTR [rsp+8], 101
     .endif
     mov edx, \size
-    jmp .Lcause_name
+    jmp .Lcause_word
 .Lnext\@:
     .endm
     cause 1, 0x776f6c667265764f, 8    # Overflow
     cause 2, 0x6d6954664f74754f, 9    # OutOfTime
     cause 3, 0x73646e756f42, 6        # Bounds
-    cmp edx, 4
-    jne .Lnot_unwrap
     mov eax, 0x3ff000
     mov rax, [rax+2240]               # native.FAIL_TEXT
+    cmp edx, 4
+    jne .Lnot_unwrap
     test rax, rax
     je .Lplain_unwrap
     mov r9, [rax]
@@ -3168,41 +3169,41 @@
 .Lnot_unwrap:
     cmp edx, 5
     jne .Lnot_fail
-    mov eax, 0x3ff000
-    mov rax, [rax+2240]               # native.FAIL_TEXT
     test rax, rax
     je .Lplain_fail
     mov rsi, [rax]
     mov rdx, [rax+8]
-    mov edi, 2
     jmp .Lcause_write
 .Lplain_fail:
     mov eax, 0x6c696146               # Fail
-    mov [rsp], rax
+.Lcause_four:
     mov edx, 4
-    jmp .Lcause_name
+    jmp .Lcause_word
 .Lnot_fail:
     cmp edx, 6
     jne .Lother_cause
     # Fail("assert"). Only the uncaught continuation reads the detail, whose length
     # is at native.ASSERTION and text 64 bytes on.
-    movabs rax, 0x736122286c696146
-    mov [rsp], rax
     movabs rax, 0x292274726573
     mov [rsp+8], rax
+    movabs rax, 0x736122286c696146
     mov edx, 14
     mov r9d, 0x3ffc60
     mov r10, [r9-64]
-    jmp .Lcause_name
+    jmp .Lcause_word
 .Lother_cause:
     cause 7, 0x7974696361706143, 8    # Capacity
     cause 8, 0x6e6f697369766944, 8    # Division
     cause 9, 0x6b63617453, 5          # Stack
     ud2
-.Lcause_name:
+.Lcause_word:
+    mov [rsp], rax
     mov rsi, rsp
-    mov edi, 2
+# Writes the rdx bytes at rsi, then goes on with the step ebx counts.
 .Lcause_write:
+    test rdx, rdx
+    je .Lcause_next
+    mov edi, 2
     mov eax, 1
     syscall
     cmp rax, -4
@@ -3211,15 +3212,88 @@
     jle .Lcause_exit
     add rsi, rax
     sub rdx, rax
-    jne .Lcause_write
+    jmp .Lcause_write
+.Lcause_next:
     test r8, r8
     je .Lcause_detail
-    mov edx, [r8]
-    lea rsi, [r8+4]
-    xor r8d, r8d
+    add ebx, 1
+    cmp ebx, 2
+    je .Lplace_file
+    ja .Lplace_numbers
+    # A place holds the bytes back to its file's name, the line and the column
+    # (member.put_site). ebp counts the numbers read, the name's length second.
+    mov rsi, r8
+.Lplace_number:
+    xor eax, eax
+    xor ecx, ecx
+.Lplace_byte:
+    movzx edx, BYTE PTR [rsi]
+    add rsi, 1
+    mov edi, edx
+    and edi, 127
+    shl rdi, cl
+    or rax, rdi
+    add ecx, 7
+    cmp edx, 128
+    jae .Lplace_byte
+    add ebp, 1
+    cmp ebp, 2
+    je .Lplace_length
+    ja .Lplace_position
+    mov r14, rsi
+    mov rsi, r8
+    sub rsi, rax
+    jmp .Lplace_number
+.Lplace_length:
+    mov r12, rsi
+    mov r13, rax
+    mov rsi, r14
+    jmp .Lplace_number
+.Lplace_position:
+    cmp ebp, 4
+    je .Lplace_text
+    mov r14, rax
+    jmp .Lplace_number
+.Lplace_text:
+    # ":line:column" and a newline, written from the end of the stack buffer.
+    lea r15, [rsp+64]
     test r9, r9
-    je .Lcause_write
-    sub rdx, 1                       # suffix supplies the newline
+    jne .Lplace_line                 # the detail supplies the newline
+    mov edx, 10
+    sub r15, 1
+    mov [r15], dl
+.Lplace_line:
+    test r14, r14
+    je .Lplace_at                    # no line: the name is the whole place
+.Lplace_decimal:
+    mov ecx, 10
+.Lplace_digit:
+    xor edx, edx
+    div rcx
+    add edx, 48
+    sub r15, 1
+    mov [r15], dl
+    test rax, rax
+    jne .Lplace_digit
+    mov edx, 58
+    sub r15, 1
+    mov [r15], dl
+    mov rax, r14
+    add ebp, 1
+    cmp ebp, 5
+    je .Lplace_decimal
+.Lplace_at:
+    mov eax, 0x20746120              # " at "
+    jmp .Lcause_four
+.Lplace_file:
+    mov rsi, r12
+    mov rdx, r13
+    jmp .Lcause_write
+.Lplace_numbers:
+    mov rsi, r15
+    lea rdx, [rsp+64]
+    sub rdx, r15
+    xor r8d, r8d
     jmp .Lcause_write
 .Lcause_detail:
     test r9, r9

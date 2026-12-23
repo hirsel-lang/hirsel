@@ -278,29 +278,86 @@
     add x1, x1, x2
     b 1b
 .Lreport:
-    mov x0, #2
-    mov x8, #64
-    svc #0
-    cmn x0, #4
-    b.eq .Lreport
-    cmp x0, #0
-    b.le .Lfailed
-    add x1, x1, x0
-    subs x2, x2, x0
-    b.ne .Lreport
+    bl .Lsay
     cbz x9, .Ldetail
-    ldr w2, [x9]
-    add x1, x9, #4
-    mov x9, #0
-    cbz x11, .Lreport
-    sub x2, x2, #1                  // suffix supplies the newline
-    b .Lreport
+    // A place holds the bytes back to its file's name, the line and the column
+    // (member.put_site). Nothing here allocates.
+    mov x1, x9
+    bl .Luleb
+    mov x13, x1
+    sub x1, x9, x0
+    bl .Luleb
+    mov x14, x1
+    mov x15, x0
+    sub sp, sp, #48
+    mov w5, #0x6120
+    movk w5, #0x2074, lsl #16       // " at "
+    str w5, [sp]
+    mov x1, sp
+    mov x2, #4
+    bl .Lsay
+    mov x1, x14
+    mov x2, x15
+    bl .Lsay
+    mov x1, x13
+    bl .Luleb
+    mov x14, x0
+    bl .Luleb
+    // ":line:column" and a newline, written from the end of the 48 bytes.
+    add x15, sp, #48
+    mov x1, x15
+    cbnz x11, 1f                  // the detail supplies the newline
+    mov w5, #10
+    strb w5, [x1, #-1]!
+1:  cbz x14, 2f                    // no line: the name is the whole place
+    bl .Ldecimal
+    mov x0, x14
+    bl .Ldecimal
+2:  sub x2, x15, x1
+    bl .Lsay
 .Ldetail:
     cbz x11, .Lfailed
     mov x1, x11
     mov x2, x12
-    mov x11, #0
-    b .Lreport
+    bl .Lsay
+    b .Lfailed
+// Writes the x2 bytes at x1. x9 and x11 to x15 survive.
+.Lsay:
+    cbz x2, 1f
+    mov x0, #2
+    mov x8, #64
+    svc #0
+    cmn x0, #4
+    b.eq .Lsay
+    cmp x0, #0
+    b.le .Lfailed
+    add x1, x1, x0
+    sub x2, x2, x0
+    b .Lsay
+1:  ret
+// Reads the LEB128 number at x1 into x0 and moves x1 past it.
+.Luleb:
+    mov x0, #0
+    mov x3, #0
+1:  ldrb w4, [x1], #1
+    and x5, x4, #127
+    lsl x5, x5, x3
+    orr x0, x0, x5
+    add x3, x3, #7
+    tbnz w4, #7, 1b
+    ret
+// Puts a colon and x0 in decimal before x1.
+.Ldecimal:
+    mov x3, #10
+1:  udiv x4, x0, x3
+    msub x5, x4, x3, x0
+    add w5, w5, #48
+    strb w5, [x1, #-1]!
+    mov x0, x4
+    cbnz x0, 1b
+    mov w5, #58
+    strb w5, [x1, #-1]!
+    ret
 .Lfailed:
     mov x0, #101
     b .Lexit
