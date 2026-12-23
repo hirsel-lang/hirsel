@@ -1,5 +1,6 @@
 #include <assert.h>
 #include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -9,6 +10,7 @@ typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern uint8_t hirsel_core_os_run_with_sources(Word *, Word, Word, Entry);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Word hirsel_core_args_len(Word, Word);
 extern Word *hirsel_core_args_get(Word, Word, Word);
@@ -16,17 +18,13 @@ extern Word __real_hirsel_core_host_write(Word, Word, Word);
 
 static unsigned writes, refused, entered;
 static const char **suffix;
+static const char invalid[] = "not started: invalid private launch option\n";
 static const char target[] = "linux";
 static const uint8_t revision[32] = {0x7f, [31] = 0xff};
 static const uint8_t payload[] = {0xff, 0, 'a', 0x80, '\n'};
 
 Word __wrap_hirsel_core_host_write(Word fd, Word data, Word n) {
-    if (fd == 2) {
-        const char msg[] = "not started: invalid private launch option\n";
-        assert(n == sizeof(msg) - 1 && !memcmp((void *)data, msg, n));
-        refused++;
-        return n;
-    }
+    if (fd == 2) refused++;
     if (fd == 1) {
         if (!writes++) return (Word)-EINTR;
         if (n > 2) n = 2;
@@ -112,6 +110,22 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Each start function refuses these arguments with exactly this line.
+static void refuse(Word *input, const char *line, bool sources) {
+    int fds[2], saved = dup(2);
+    assert(saved >= 0 && !pipe(fds) && dup2(fds[1], 2) == 2);
+    close(fds[1]);
+    uint8_t status = sources ? hirsel_core_os_run_with_sources(input, 0, 0, entry)
+                             : hirsel_core_os_run(input, 0, entry);
+    assert(dup2(saved, 2) == 2);
+    close(saved);
+    char text[128];
+    ssize_t n = read(fds[0], text, sizeof(text));
+    close(fds[0]);
+    assert(status == 103 && !entered);
+    assert(n == (ssize_t)strlen(line) && !memcmp(text, line, n));
+}
+
 static void launch(enum Case scenario, Word skip, const char **argv, Word *dirs, Word n) {
     Word views[24], count = 0;
     for (; argv[count]; count++) {
@@ -128,9 +142,23 @@ static void launch(enum Case scenario, Word skip, const char **argv, Word *dirs,
     current = scenario;
     suffix = argv + skip;
     entered = refused = 0;
-    uint8_t status = hirsel_core_os_run(input, 0, entry);
-    assert(status == (scenario == Refuse ? 103 : 0));
-    assert(entered == (scenario != Refuse) && refused == (scenario == Refuse));
+    if (scenario == Refuse) {
+        refuse(input, invalid, false);
+        return;
+    }
+    assert(!hirsel_core_os_run(input, 0, entry) && entered == 1 && !refused);
+}
+
+static void not_text(const char *line, Word n, const char **argv) {
+    Word views[24], input[40] = {[0]=67108864, [1]=(Word)views, [2]=n, [28]=1};
+    for (Word i = 0; i < n; i++) {
+        views[2 * i] = (Word)argv[i];
+        views[2 * i + 1] = strlen(argv[i]);
+    }
+    current = Refuse;
+    entered = 0;
+    refuse(input, line, false);
+    refuse(input, line, true);
 }
 
 static void run(enum Case scenario, Word skip, const char **argv) {
@@ -207,6 +235,11 @@ int main(void) {
     RUN(Refuse, 0, SET "helper_stack=2097151");
     RUN(Refuse, 0, SET "wasm_stac=1");
     RUN(Refuse, 0, "--hirsel-set=host.prof.cpu_hz=1");
+    not_text(invalid, 2, (const char *[]){SET "wasm_stack=0", "\xff"});
+    not_text("not started: argument 2 is not valid UTF-8\n", 3,
+        (const char *[]){SET "wasm_stack=5", "\xff", "\xff"});
+    not_text("not started: argument 10 is not valid UTF-8\n", 10, (const char *[]){
+        "a", "b", "c", "d", "e", "f", "g", "h", "\xc3\xa9", "\xed\xa0\x80"});
     preview(Preview, "--hirsel-n-place=5");
     preview(Refuse, "--hirsel-n-place=4");
     return 0;
