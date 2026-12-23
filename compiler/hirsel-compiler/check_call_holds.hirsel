@@ -1,0 +1,239 @@
+// Call-argument overlap holds (OWN-9): each `mut` or borrowed argument of a call holds its
+// place until every argument of that call has finished evaluating. A scalar by-value argument
+// may read a place lent `mut` to the same call, but writes and non-scalar reads may not.
+type CallHold {
+    call: u32,
+    local: u32,
+    place: source.syntax.ExprId,
+    use_as: HoldUse
+}
+
+// Only a lent place refuses reads. An assignment reserves its target until the install
+// (OWN-12), and an element's base holds still while its index is evaluated.
+type HoldUse: plain + key = Lent | Viewed | Assigned | Indexed
+
+fn is_scalar_arg_type(c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return types.is_integer(t) || t == types.BOOL || t == types.CHAR
+            || types.is_float(t) || types.is_grant(t) || t == types.UNIQUE
+    }
+    match c.tys[int.widen(t)] {
+        types.SimdOf(..) | types.StaticFnOf(_) => true,
+        types.CallableOf(scope: sc, ..) => sc == source.syntax.PLAIN,
+        _ => false,
+    }
+}
+
+fn in_scalar_calls(w: Flow, call: u32) -> bool {
+    for c in w.scalar_calls {
+        if c == call { return true }
+    }
+    false
+}
+
+fn hold_refusal(m: source.syntax.Module, n: u32, h: CallHold) -> Refusal {
+    let (rule, why) = match h.use_as {
+        Lent => ("OWN-9", "` is lent `mut` to this call"),
+        Viewed => ("OWN-9", "` is viewed by an argument of this call"),
+        Assigned => ("OWN-12", "` is reserved until its new value is installed"),
+        Indexed => ("OWN-9", "` is reserved until its index is evaluated"),
+    }
+    refuse(m, n, take rule, ir.cat3("`", shown(m, h.place), why))
+}
+
+fn call_check_write(
+    m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if list.is_empty(w.call_holds) { return Ok(()) }
+    let Some(local) = root_local(m, c, x) else { return Ok(()) }
+    let n = token_of(m, x)
+    for h in w.call_holds {
+        if h.local == local && overlapping(m, h.place, x) {
+            return Error(hold_refusal(m, n, h))
+        }
+    }
+    Ok(())
+}
+
+fn call_check_read_before(
+    m: source.syntax.Module, c: Ctx, w: Flow, limit: u64, x: source.syntax.ExprId, crosses: bool,
+) -> Result[(), Refusal] {
+    if limit == 0 { return Ok(()) }
+    let Some(local) = root_local(m, c, x) else { return Ok(()) }
+    let n = token_of(m, x)
+    for i in 0u64 .. limit {
+        let h = w.call_holds[i]
+        if h.use_as != Lent || h.local != local { continue }
+        if crosses && in_scalar_calls(w, h.call) { continue }
+        if overlapping(m, h.place, x) {
+            return Error(hold_refusal(m, n, h))
+        }
+    }
+    Ok(())
+}
+
+fn call_check_read(
+    m: source.syntax.Module, c: Ctx, w: Flow, x: source.syntax.ExprId, crosses: bool,
+) -> Result[(), Refusal] {
+    call_check_read_before(m, c, w, list.len(w.call_holds), x, crosses)
+}
+
+fn call_check_local_write(
+    m: source.syntax.Module, w: Flow, local: u32, at: u32,
+) -> Result[(), Refusal] {
+    for h in w.call_holds {
+        if h.local == local {
+            return Error(hold_refusal(m, at, h))
+        }
+    }
+    Ok(())
+}
+
+fn call_check_local_read(
+    m: source.syntax.Module, w: Flow, local: u32, at: u32, crosses: bool,
+) -> Result[(), Refusal] {
+    for h in w.call_holds {
+        if h.use_as != Lent || h.local != local { continue }
+        if crosses && in_scalar_calls(w, h.call) { continue }
+        return Error(hold_refusal(m, at, h))
+    }
+    Ok(())
+}
+
+fn call_push_mut(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId,
+) {
+    let Some(local) = root_local(m, c, e) else { return }
+    ir.push(mut w.call_holds, CallHold(call: call, local: local, place: e, use_as: Lent))
+}
+
+fn call_push_view(
+    m: source.syntax.Module, c: Ctx, mut w: Flow, call: u32, e: source.syntax.ExprId,
+) {
+    let Some(place) = anchor(m, c, e) else { return hold_lifted(m, c, mut w, call, e) }
+    let Some(local) = root_local(m, c, place) else { return }
+    ir.push(mut w.call_holds, CallHold(call: call, local: local, place: place, use_as: Viewed))
+}
+
+fn call_param_anchored(
+    m: source.syntax.Module, c: Ctx, kind: u8, target: u32, i: u64,
+) -> bool {
+    if kind != FUNCTION { return false }
+    let def = m.functions[int.widen(target)]
+    if i >= int.widen(def.params.len) { return false }
+    if direct_view(m, m.params[low(def.params) + i].ty) { return true }
+    if let Ok(Some(root)) = view_parameter(m, def) {
+        if root == i { return true }
+    }
+    if let Ok(sources) = result_regions(m, def) {
+        for s in sources {
+            if s.1 == i { return true }
+        }
+    }
+    false
+}
+
+fn call_kept_views(
+    m: source.syntax.Module, c: Ctx, w: Flow, mark: u64, e: source.syntax.ExprId,
+) -> Result[(), Refusal] {
+    if list.is_empty(w.scalar_calls) || mark >= list.len(w.call_holds) { return Ok(()) }
+    if !borrowed(m, c, w, e) && !scoped_reader(m, c, c.types[int.widen(e.index)]) { return Ok(()) }
+    for i in mark .. list.len(w.call_holds) {
+        let h = w.call_holds[i]
+        call_check_read_before(m, c, w, mark, h.place, false)?
+    }
+    Ok(())
+}
+
+// Walk the base chain and index operands of a place without treating prefix places as
+// whole-place reads (so disjoint sibling fields like `mut p.a, p.b` do not collide).
+fn walk_place_base(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, e: source.syntax.ExprId,
+) -> Result[bool, Refusal] {
+    let at: u64 = int.widen(e.index)
+    match source.syntax.expr(m, e) {
+        Name(token: n) => {
+            if c.kind[at] == LOCAL {
+                let used_local = c.target[at]
+                used(m, mut c, mut w, e, used_local, n, false)?
+            }
+            Ok(true)
+        }
+        Field(base: b, ..) => {
+            if through_holder(c, w, e, b) { w.callback_use = b.index }
+            walk_place_base(m, mut c, mut w, b)
+        }
+        Index(base: b, index: x, ..) => {
+            if !walk_place_base(m, mut c, mut w, b)? { return Ok(false) }
+            let mark = list.len(w.call_holds)
+            if heap_address(m, c, b) { hold_place(m, c, mut w, b, Indexed) }
+            let alive = walk(m, mut c, mut w, x, false)?
+            ir.truncate(mut w.call_holds, mark)
+            Ok(alive)
+        }
+        _ => walk(m, mut c, mut w, e, false),
+    }
+}
+
+fn walk_place_read(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, e: source.syntax.ExprId, moving: bool,
+) -> Result[bool, Refusal] {
+    moved_place(m, c, e, moving)?
+    if root_local(m, c, e) != None {
+        call_check_read(m, c, w, e, true)?
+        return walk_place_base(m, mut c, mut w, e)
+    }
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) => {
+            if through_holder(c, w, e, b) { w.callback_use = b.index }
+            walk(m, mut c, mut w, b, false)
+        }
+        Index(base: b, index: x, ..) => {
+            if !walk(m, mut c, mut w, b, false)? { return Ok(false) }
+            walk(m, mut c, mut w, x, false)
+        }
+        _ => Ok(true),
+    }
+}
+
+fn walk_call_arg(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    call: u32,
+    scalar: bool,
+    e: source.syntax.ExprId,
+    moving: bool,
+) -> Result[bool, Refusal] {
+    if !scalar {
+        return walk(m, mut c, mut w, e, moving)
+    }
+    ir.push(mut w.scalar_calls, call)
+    let res = walk(m, mut c, mut w, e, moving)
+    let _ = ir.pop(mut w.scalar_calls)
+    res
+}
+
+fn walk_format_fields(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, call: u32, r: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    let mark = list.len(w.call_holds)
+    let res = walk_format_fields_inner(m, mut c, mut w, call, r)
+    ir.truncate(mut w.call_holds, mark)
+    res
+}
+
+fn walk_format_fields_inner(
+    m: source.syntax.Module, mut c: Ctx, mut w: Flow, call: u32, r: source.syntax.Range,
+) -> Result[bool, Refusal] {
+    for i in low(r) .. high(r) {
+        let v = m.args[i].value
+        if !walk(m, mut c, mut w, v, false)? {
+            return Ok(false)
+        }
+        if !types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)]) {
+            call_push_view(m, c, mut w, call, v)
+        }
+    }
+    Ok(true)
+}

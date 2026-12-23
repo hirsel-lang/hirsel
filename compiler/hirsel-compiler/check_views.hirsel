@@ -1,0 +1,417 @@
+// A `for` item has the type `View[T]`: each slot the pattern binds views a part of
+// an element of the frozen list.
+fn item_slots(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId) {
+    match source.syntax.pattern_of(m, p) {
+        Bind(..) => if c.pat_kind[int.widen(p.index)] == patterns.P_BIND {
+            w.items[int.widen(c.pat_target[int.widen(p.index)]) - w.base] = true
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) => for i in low(r) .. high(r) {
+            item_slots(m, c, mut w, m.pat_fields[i].pattern)
+        },
+        _ => {}
+    }
+}
+
+// An inferred binding of a list element or its field borrows the element, as does a field of
+// a `for` item. An explicit `take` or an owned result still requires a whole slot.
+fn indexed_part(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Index(..) => true,
+        Field(base: b, ..) => {
+            let at: u64 = int.widen(b.index)
+            let bty = c.types[at]
+            if int.widen(bty) >= types.FIRST_COMPOSITE {
+                match c.tys[int.widen(bty)] {
+                    types.ArcOf(_) | types.RcOf(_) | types.SharedOf(_) => return true,
+                    types.BoxOf(_) if borrowed(m, c, w, b) => return true,
+                    _ => {}
+                }
+            }
+            if c.kind[at] == LOCAL {
+                let k = int.widen(c.target[at]) - w.base
+                w.indexed[k] || w.items[k] || w.views[k]
+            } else {
+                indexed_part(m, c, w, b) || root_local(m, c, b) == None
+            }
+        }
+        _ => false,
+    }
+}
+
+// Unwrapping an `Option[View[T]]` or an option of a tuple of views, by `?` or
+// `option.unwrap`, yields the views, so a pattern over it binds views.
+fn unwrapped_view(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    let operand = match source.syntax.expr(m, x) {
+        Try(value: v, ..) => v,
+        Call(args: r, ..) if r.len == 1 => m.args[low(r)].value,
+        _ => return false,
+    }
+    c.kind[int.widen(x.index)] == UNWRAP_VIEW && is_view_option(c, c.types[int.widen(operand.index)])
+}
+
+// `?` or `?=>` on a call that gives back a view yields that view without moving it.
+// Whether call `x`, or the call unwrapped in it, gives a view.
+fn lending_result(m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, x) {
+        Try(value: v, ..) | TryMap(value: v, ..) => lending_result(m, c, v),
+        _ => view_result(m, c, x),
+    }
+}
+
+fn view_try(m: source.syntax.Module, c: Ctx, v: source.syntax.ExprId) -> bool {
+    lends_call(m, c.kind, c.target, v)
+        || lends_option(m, c.tys, c.types, v) && unique_storage(m, c, c.types[int.widen(v.index)], true)
+}
+
+// The local a match subject, or the place it views, is rooted in. A subject with no root local is a fresh value, so the
+// names its pattern binds own their parts as their types do.
+fn fresh_subject(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut w: Flow,
+    x: source.syntax.ExprId,
+    p: source.syntax.PatId,
+    token: u32,
+) -> Result[Option[u32], Refusal] {
+    let at: u64 = int.widen(x.index)
+    let root = match source.syntax.expr(m, x) {
+        _ if c.kind[at] == VARIANT || c.kind[at] == CONSTANT => None,
+        Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => root_local(m, c, o),
+        _ => root_local(m, c, x),
+    }
+    // An explicit match on a viewed place lends its projections to the
+    // arm, even a plain handle. bound_reads records the source place so a
+    // reborrow ends with that place. A plain let binding still copies.
+    if root != None && spelled(m, token, "match") {
+        if let Moved(mode: md, ..) = source.syntax.expr(m, x) && md == source.syntax.VIEW {
+            if borrowed_pattern(m, c, mut w, p, false, false)? { let _ = freeze(m, mut c, x) }
+            return Ok(None)
+        }
+    }
+    // OWN-15. Even a fresh holder lends its payload to the pattern.
+    let pt = c.pat_ty[int.widen(p.index)]
+    if held_reaches(c, c.types[at], pt) {
+        let writable = if let Some(local) = root {
+            c.local_mut[int.widen(local)] && !c.local_view[int.widen(local)] && box_reaches(c, c.types[at], pt)
+        } else { false }
+        if borrowed_pattern(m, c, mut w, p, writable, false)? { freeze_subject(m, mut c, x, p)? }
+        return Ok(None)
+    }
+    if root == None {
+        if let Tuple(items: r, ..) = source.syntax.expr(m, x) {
+            if let TuplePattern(items: pr, ..) = source.syntax.pattern_of(m, p) {
+                if r.len == pr.len {
+                    for i in 0u64 .. int.widen(r.len) {
+                        let v = m.args[low(r) + i].value
+                        let cp = m.pat_fields[low(pr) + i].pattern
+                        if let Moved(mode: md, ..) = source.syntax.expr(m, v) {
+                            if md == source.syntax.VIEW {
+                                if borrowed_pattern(m, c, mut w, cp, false, false)? { let _ = freeze(m, mut c, v) }
+                                continue
+                            }
+                        }
+                        fresh_bindings(m, c, mut w, cp)
+                    }
+                    return Ok(None)
+                }
+            }
+        }
+        if let Some((call, tr)) = ok_tuple_match(m, c, x) {
+            if let TuplePattern(items: pr, ..) = source.syntax.pattern_of(m, p) {
+                if pr.len == tr.len {
+                    for i in 0u64 .. int.widen(pr.len) {
+                        let cp = m.pat_fields[low(pr) + i].pattern
+                        if !mentions_view(m, m.type_args[low(tr) + i]) {
+                            fresh_bindings(m, c, mut w, cp)
+                        } else if borrowed_pattern(m, c, mut w, cp, false, false)? {
+                            let _ = freeze(m, mut c, call)
+                        }
+                    }
+                    return Ok(None)
+                }
+            }
+        }
+        if let Try(value: v, ..) = source.syntax.expr(m, x) {
+            let kept = c.kind[at] != UNWRAP_VIEW && !view_try(m, c, x)
+                && borrowed(m, c, w, v) && binds_unique(m, c, p)
+            if kept { return Error(kept_unique(m, x, v)) }
+        }
+        if binds_any(m, c, p) && lent_tail(m, c, w, x) {
+            return Error(refuse(m, token_of(m, x), "OWN-8", "cannot move out of a view"))
+        }
+        fresh_bindings(m, c, mut w, p)
+    }
+    Ok(root)
+}
+
+// Name each binding of pattern `p` over a fresh value and record whether it owns.
+fn fresh_bindings(m: source.syntax.Module, c: Ctx, mut w: Flow, p: source.syntax.PatId) {
+    let at: u64 = int.widen(p.index)
+    match source.syntax.pattern_of(m, p) {
+        Bind(name: n, ..) => if c.pat_kind[at] == patterns.P_BIND {
+            let k = int.widen(c.pat_target[at]) - w.base
+            w.names[k] = n
+            w.owning[k] = owning_type(m, c, c.pat_ty[at])
+        },
+        Ctor(fields: r, ..) | TuplePattern(items: r, ..) | Alt(items: r) => for i in low(r) .. high(r) {
+            fresh_bindings(m, c, mut w, m.pat_fields[i].pattern)
+        },
+        _ => {}
+    }
+}
+
+const JOINED_NONE: u8 = 0
+const JOINED_NEVER: u8 = 1
+const JOINED_VIEW: u8 = 2
+
+fn direct_borrowed(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    if !borrowed(m, c, w, e) { return false }
+    if let Call(..) = source.syntax.expr(m, e) {
+        let at: u64 = int.widen(e.index)
+        if c.kind[at] == FUNCTION {
+            return match m.functions[int.widen(c.target[at])].result {
+                Some(t) => direct_view(m, t),
+                None => false,
+            }
+        }
+    }
+    true
+}
+
+// An `if`, `match` or block whose every branch that completes gives a view gives that view.
+// A labelled block also completes at each `break` that leaves it.
+fn branch_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> u8 {
+    if c.types[int.widen(e.index)] == types.NEVER { return JOINED_NEVER }
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => view_join(branch_view(m, c, w, y), branch_view(m, c, w, n)),
+        If(..) => JOINED_NONE,
+        Block(stmts: r, ..) => {
+            let ends = block_ends(m, e)
+            if list.is_empty(ends) {
+                return JOINED_NONE
+            }
+            let owns = lets(m, c, r)
+            let mut all = JOINED_NEVER
+            for x in ends {
+                // A carried call may outlive its local reader. The exit
+                // still has to prove that every borrowed input survives.
+                if owns
+                    && c.types[int.widen(x.index)] != types.NEVER
+                    && !(
+                        direct_view_fn(m, c, x)
+                            && m.functions[int.widen(c.target[int.widen(x.index)])].source_result
+                    ) {
+                    return JOINED_NONE
+                }
+                all = view_join(all, branch_view(m, c, w, x))
+            }
+            all
+        }
+        Match(arms: r, ..) => {
+            let mut all = JOINED_NEVER
+            for i in low(r) .. high(r) { all = view_join(all, branch_view(m, c, w, m.arms[i].body)) }
+            all
+        }
+        _ => if direct_borrowed(m, c, w, e) && !owned_field(m, c, w, e) { JOINED_VIEW } else { JOINED_NONE },
+    }
+}
+
+// Each completing branch of `e` whose value is surely a view, as `branch_view` judges it, or surely
+// owned: a call that gives no view, or a `take`. Other branches, such as a name a pattern bound,
+// are left out.
+fn branch_leaves(
+    m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId, mut out: List[(source.syntax.ExprId, bool)],
+) {
+    if c.types[int.widen(e.index)] == types.NEVER { return }
+    match source.syntax.expr(m, e) {
+        If(yes: y, no: Some(n), ..) => {
+            branch_leaves(m, c, w, y, mut out)
+            branch_leaves(m, c, w, n, mut out)
+        }
+        Block(stmts: r, ..) => if !lets(m, c, r) || !list.is_empty(exit_values(m, e)) {
+            for x in block_ends(m, e) { branch_leaves(m, c, w, x, mut out) }
+        },
+        Loop(..) => for v in exit_values(m, e) { branch_leaves(m, c, w, v, mut out) },
+        Match(arms: r, ..) => for i in low(r) .. high(r) { branch_leaves(m, c, w, m.arms[i].body, mut out) },
+        Call(..) | Moved(..) if !direct_borrowed(m, c, w, e) => ir.push(mut out, (e, false)),
+        _ => if branch_view(m, c, w, e) == JOINED_VIEW { ir.push(mut out, (e, true)) },
+    }
+}
+
+// A view the block yields may be one of its declared views, so it holds their anchors too.
+fn view_lets(m: source.syntax.Module, mut c: Ctx, r: source.syntax.Range) {
+    for i in low(r) .. high(r) {
+        if let Let(ty: Some(t), value: v, ..) = m.stmts[i] {
+            if direct_view(m, t) { let _ = freeze(m, mut c, v) }
+        }
+    }
+}
+
+// `Some(take x) => take x` moves its binding straight out, so no failure finds it owned.
+fn passed_through(m: source.syntax.Module, c: Ctx, local: u64) -> bool {
+    for i in 0u64 .. list.len(m.arms) {
+        let a = m.arms[i]
+        let Moved(mode: md, operand: x, ..) = source.syntax.expr(m, a.body) else { continue }
+        let Ctor(fields: r, ..) = source.syntax.pattern_of(m, a.pattern) else { continue }
+        let at: u64 = int.widen(x.index)
+        if a.guard != None || md != source.syntax.TAKE || r.len != 1 || c.kind[at] != LOCAL
+            || int.widen(c.target[at]) != local { continue }
+        let p: u64 = int.widen(m.pat_fields[low(r)].pattern.index)
+        if c.pat_kind[p] == patterns.P_BIND && int.widen(c.pat_target[p]) == local { return true }
+    }
+    false
+}
+
+fn lets(m: source.syntax.Module, c: Ctx, r: source.syntax.Range) -> bool {
+    for i in low(r) .. high(r) {
+        // A declared view binds no owner whose views could outlive the block.
+        if let Let(ty: t, value: v, ..) = m.stmts[i] {
+            let viewed = match t { Some(t) => direct_view(m, t), None => false }
+            if !viewed && !types.plain(m, c.tys, c.field_ty, c.types[int.widen(v.index)]) { return true }
+        }
+    }
+    false
+}
+
+// LANG-11 for an `if`, `match`, labelled block or `loop` of owning type whose completing
+// branches do not all give a view or all give an owned value, at the first branch that differs
+// from the first.
+fn mixed_view(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> Result[(), Refusal] {
+    if !owning_type(m, c, c.types[int.widen(e.index)]) { return Ok(()) }
+    let mut leaves: List[(source.syntax.ExprId, bool)] = ir.empty_list()
+    branch_leaves(m, c, w, e, mut leaves)
+    if list.is_empty(leaves) { return Ok(()) }
+    let (_, first) = leaves[0]
+    for (x, gives) in leaves {
+        if gives == first { continue }
+        let ty = text(m, c, c.types[int.widen(x.index)])
+        let (required, declared) = if gives { (ir.dup(ty), ir.cat3("View[", ty, "]")) } else { (ir.cat3("View[", ty, "]"), ir.dup(ty)) }
+        let at = source.syntax.expr_span(m, x)
+        let message = ir.cat4("expected ", required, ", found ", declared)
+        let finding = Finding(
+            rule: "LANG-11", at: at, message: ir.cat5("expected `", required, "`, found `", declared, "`"), declared: Some(take declared),
+            required: Some(take required), related: ir.empty_list(),
+            shape: None,
+        )
+        return Error(Refusal(span: at, message: take message, detail: detail(take finding)))
+    }
+    Ok(())
+}
+
+// A field reached only through fields from an owning local moves out of it.
+fn owned_field(m: source.syntax.Module, c: Ctx, w: Flow, e: source.syntax.ExprId) -> bool {
+    let Field(base: b, ..) = source.syntax.expr(m, e) else { return false }
+    let at: u64 = int.widen(b.index)
+    match source.syntax.expr(m, b) {
+        Name(..) => c.kind[at] == LOCAL && w.owning[int.widen(c.target[at]) - w.base],
+        Field(..) => owned_field(m, c, w, b),
+        _ => false,
+    }
+}
+
+fn view_join(a: u8, b: u8) -> u8 {
+    if a == JOINED_NONE || b == JOINED_NONE { JOINED_NONE } else if a > b { a } else { b }
+}
+
+// A template is checked once: the arguments of instance `f` whose parameters are not
+// bound `plain`, so a binding of one through a view stays a view when the argument is plain.
+fn formal_args(m: source.syntax.Module, c: Ctx, f: u64) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    if f < c.generic.functions { return out }
+    let Some(row) = instance_row(c.generic.instances, GENERIC_FUNCTION, ir.narrow(f)) else { return out }
+    let x = c.generic.instances.rows[row]
+    let g = m.functions[int.widen(x.template)].generics
+    let empty = source.syntax.Range(start: 0, len: 0)
+    for k in 0u64 .. int.widen(x.len) {
+        if !formal_bound(m, ir.narrow(low(g) + k), empty, "plain") {
+            ir.push(mut out, c.generic.instances.args[int.widen(x.start) + k])
+        }
+    }
+    out
+}
+
+fn formal_arg(w: Flow, t: u32) -> bool {
+    for a in w.formal_args {
+        if a == t { return true }
+    }
+    false
+}
+
+// Even an owned part may not be moved separately out of its holder.
+fn scoped_part(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) | Index(base: b, ..) => {
+            scoped_reader(m, c, c.types[int.widen(b.index)]) || scoped_part(m, c, b)
+        }
+        _ => false,
+    }
+}
+
+// Field types erase View, so consult the declaration, including on an
+// instantiated record. An owned list may be mutated through a mutable
+// holder. A view or callback may never be replaced that way.
+fn borrowed_field(m: source.syntax.Module, c: Ctx, t: u32, i: u64) -> bool {
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let def = m.records[int.widen(r)]
+    let j = low(def.fields) + i
+    (def.is_scoped || carrier_instance(m, c, r)) && (mentions_view(m, m.fields[j].ty)
+        || scoped_reader(m, c, c.field_ty[j])
+        || types.scoped_callable(c.tys, c.field_ty[j]))
+}
+
+// A fresh reader taken through a result arm inherits the call's anchor.
+fn takes_reader_payload(
+    m: source.syntax.Module, c: Ctx, x: source.syntax.ExprId, p: source.syntax.PatId, body: source.syntax.ExprId,
+) -> bool {
+    let Moved(mode: md, operand: value, ..) = source.syntax.expr(m, body) else { return false }
+    if md != source.syntax.TAKE || !fresh_scoped(m, c, x) || !owned_payload(m, c, x, p) { return false }
+    let Ctor(fields: fields, ..) = source.syntax.pattern_of(m, p) else { return false }
+    if fields.len != 1 { return false }
+    let part = m.pat_fields[low(fields)].pattern
+    let Bind(name: n, ..) = source.syntax.pattern_of(m, part) else { return false }
+    let at: u64 = int.widen(value.index)
+    n > 0 && spelled(m, n - 1, "take") && c.pat_kind[int.widen(part.index)] == patterns.P_BIND
+        && c.kind[at] == LOCAL && c.target[at] == c.pat_target[int.widen(part.index)]
+}
+
+fn built_scoped(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    let at: u64 = int.widen(e.index)
+    if c.types[at] == types.NEVER { return true }
+    match source.syntax.expr(m, e) {
+        Call(..) => true,
+        Try(..) | TryMap(..) => fresh_result(m, c, e),
+        Name(..) | Field(..) => c.kind[at] == VARIANT,
+        If(yes: y, no: Some(n), ..) => built_scoped(m, c, y) && built_scoped(m, c, n),
+        Block(..) => {
+            let ends = block_ends(m, e)
+            for x in ends {
+                if !built_scoped(m, c, x) { return false }
+            }
+            !list.is_empty(ends)
+        }
+        Match(subject: x, arms: r, ..) => {
+            for i in low(r) .. high(r) {
+                let a = m.arms[i]
+                if !built_scoped(m, c, a.body) && !takes_reader_payload(m, c, x, a.pattern, a.body)
+                    && !views_reader_payload(m, c, x, a.pattern, a.body) { return false }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+fn reader_borrow(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Index(base: b, ..) => projected_view(m, c, b),
+        Field(base: b, ..) => {
+            let at: u64 = int.widen(e.index)
+            c.kind[at] == VIEW_FIELD || projected_view(m, c, b)
+                || c.kind[at] == FIELD && !scoped_reader(m, c, c.types[at])
+                && borrowed_field(m, c, c.types[int.widen(b.index)], int.widen(c.target[at]))
+        }
+        _ => false,
+    }
+}
