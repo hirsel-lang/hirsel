@@ -15,24 +15,109 @@ const str__tmp_hirsel_: Inline[u64, 2] = [0x7269682f706d742f, 0x2d6c6573]
 
 @private_kernel
 fn memory_file(flags: u64) -> u64 noalloc {
-    checked_fd(rt.syscall(319, rt.global(str_run), flags))
+    let fd = rt.syscall(319, rt.global(str_run), flags)
+    // Linux before 6.3 refuses MFD_NOEXEC_SEAL and MFD_EXEC.
+    checked_fd(
+        if fd == 0 - 22 {
+            rt.syscall(319, rt.global(str_run), flags & 7)
+        } else {
+            fd
+        },
+    )
+}
+
+// Every seal but F_SEAL_EXEC, which Linux before 6.3 refuses.
+@private_kernel
+fn add_seals(fd: u64) -> u64 noalloc {
+    let rc = rt.syscall(72, fd, 1033, 47)
+    if rc == 0 - 22 {
+        rt.syscall(72, fd, 1033, 15)
+    } else {
+        rc
+    }
+}
+
+// Mark every descriptor from 3 up close-on-exec. `flags` may add CLOSE_RANGE_UNSHARE.
+// Linux before 5.11 has close_range but refuses CLOSE_RANGE_CLOEXEC.
+// /proc/self/fd lists the main thread's table, so only that thread may unshare here.
+@private_kernel
+fn close_at_exec(flags: u64) -> u64 noalloc {
+    let mut rc = rt.syscall(436, 3, 0xffffffff, flags | 4)
+    if rc == 0 - 22 {
+        rc = if flags == 0 {
+            0
+        } else {
+            rt.syscall(436, 0x7fffffff, 0x7fffffff, flags)
+        }
+        let dir = if rc == 0 {
+            rt.syscall(257, 0 - 100, rt.global(str__proc_self_fd_), 0x80000, 0)
+        } else {
+            rc
+        }
+        if failed(dir) {
+            rc = dir
+        } else {
+            rc = mark_listed(dir)
+            close_fd(dir)
+        }
+    }
+    rc
 }
 
 @private_kernel
-fn sealed(fd: u64, data: u64, n: u64) -> bool noalloc {
-    let ok = write_all(fd, data, n) == 0
-        && rt.syscall(72, fd, 1033, 47) == 0
-        && rt.syscall(8, fd, 0, 2) == n
-    if !ok {
-        false
+fn mark_listed(dir: u64) -> u64 noalloc {
+    let buf = rt.stack_alloc(512, 8)
+    let mut rc = 0
+    let mut n = 1
+    while rc == 0 && n != 0 {
+        n = rt.syscall(217, dir, buf, 512)
+        if failed(n) {
+            rc = n
+        }
+        let mut at = 0
+        while rc == 0 && at < n {
+            let mut name = buf + at + 19
+            let mut fd = 0
+            while rt.load8(name) >= 48 && rt.load8(name) <= 57 {
+                fd = fd * 10 + (rt.load8(name) - 48)
+                name = name + 1
+            }
+            if fd >= 3 {
+                rc = rt.syscall(72, fd, 2, 1)
+            }
+            at = at + rt.load16(buf + at + 16)
+        }
+    }
+    rc
+}
+
+// Zero, or the error tagged with 0x400.
+@private_kernel
+fn sealed(fd: u64, data: u64, n: u64) -> u64 noalloc {
+    let mut rc = if failed(fd) {
+        fd
     } else {
+        write_all(fd, data, n)
+    }
+    if rc == 0 {
+        rc = add_seals(fd)
+    }
+    if rc == 0 {
         let map = rt.syscall(9, 0, n, 1, 2, fd, 0)
         if failed(map) {
-            false
+            rc = map
         } else {
-            let equal = same(map, data, n)
-            rt.syscall(11, map, n) == 0 && equal
+            let equal = rt.syscall(8, fd, 0, 2) == n && same(map, data, n)
+            rc = rt.syscall(11, map, n)
+            if !equal {
+                rc = 0 - 5
+            }
         }
+    }
+    if rc == 0 {
+        0
+    } else {
+        0 - (0x400 | (0 - rc))
     }
 }
 
@@ -137,13 +222,17 @@ fn seal_run(out: u64, image: u64) -> Reply noalloc {
         refused(out)
     } else {
         let fd = memory_file(19)
-        if failed(fd) {
-            refused(out)
-        } else if sealed(fd, data, n) && facts(fd, s) == 0 {
+        let mut rc = sealed(fd, data, n)
+        if rc == 0 {
+            rc = facts(fd, s)
+        }
+        if rc == 0 {
             held(out, fd, s)
         } else {
-            close_fd(fd)
-            refused(out)
+            if !failed(fd) {
+                close_fd(fd)
+            }
+            execution(out, rc)
         }
     }
 }
@@ -223,7 +312,14 @@ fn file_image(sealed: u64) -> u64 noalloc {
 @private_kernel
 fn verified_seal(fd: u64, s: u64) -> bool noalloc {
     let flags = rt.syscall(72, fd, 1034)
-    owned(s) && rt.load64(s + 16) == 0 && !failed(flags) && (flags & 47) == 47
+    owned(s)
+        && rt.load64(s + 16) == 0
+        && !failed(flags)
+        && (
+            (flags & 47) == 47
+                // Only a kernel without F_SEAL_EXEC answers EINVAL for it on a sealed file.
+                || ((flags & 15) == 15 && rt.syscall(72, fd, 1033, 32) == 0 - 22)
+        )
 }
 
 @private_kernel
@@ -268,7 +364,7 @@ fn child_setup(
     let stream = rt.load64(rt.global(caller_stream))
     let errors = streams_kept && caller_errors()
     if !failed(rc) {
-        rc = rt.syscall(436, 3, 0xffffffff, 4)
+        rc = close_at_exec(0)
     }
     if !failed(rc) && streams_kept && stream != 0 {
         rc = install(stream, 3)

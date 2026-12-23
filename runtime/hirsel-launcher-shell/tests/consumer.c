@@ -158,8 +158,12 @@ static void processes(W dir, Result fixture) {
     close(fd);
     CALL(0, ARG(image));
     Result exe = r;
+    // Linux before 6.3 knows neither MFD_EXEC nor F_SEAL_EXEC.
+    int loose = memfd_create("image", 0x13);
+    int old = loose < 0 && errno == EINVAL;
+    if (old) loose = memfd_create("image", 3);
     int seals = fcntl(ok(), F_GET_SEALS);
-    assert(seals >= 0 && (seals & 47) == 47);
+    assert(seals >= 0 && (seals & 47) == (old ? 15 : 47));
     List shell = Z("dash"), flag = Z("-c"), script = Z("exit 0");
     List *items[] = {&shell,&flag,&script};
     List args = {items,3,3};
@@ -167,6 +171,13 @@ static void processes(W dir, Result fixture) {
     assert(r.tag == 1 && !r.a && !r.b);
     CALL(1, exe.a, exe.b, exe.c, dir, ARG(args));
     reap(0, "");
+    // An image without F_SEAL_EXEC runs only where the kernel has no such seal.
+    assert(write(loose,image.p,image.n) == (ssize_t)image.n);
+    assert(!fcntl(loose,F_ADD_SEALS,15) && !fstat(loose,&s));
+    CALL(1, loose, s.st_dev, s.st_ino, dir, ARG(args));
+    if (old) reap(0, "");
+    else assert(r.tag == 1 && !r.a && !r.b);
+    close(loose);
 #ifdef __x86_64__
     int stops[] = {SIGHUP,SIGINT,SIGQUIT,SIGTERM};
     for (int i=0;i<4;i++) early_signal(dir,exe,stops[i]);
