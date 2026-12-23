@@ -80,7 +80,7 @@ test('Rust golden round-trips byte for byte through the decoded descriptors', ()
 test('Describe refuses every truncated prefix, invalid flags, invalid UTF-8 and surplus data', () => {
   for (let i = 0; i < golden.length; i++) assert.throws(() => decodeDescribe(golden.subarray(0, i)), Malformed, 'prefix ' + i);
   assert.throws(() => decodeDescribe(cat(golden, b(0))), /trailing/);
-  // Offsets in the fixed Rust fixture. Shortening a result must not borrow the next field.
+  // Offsets in the fixed fixture. Shortening a result must not borrow the next field.
   for (const [at, value, reason] of [
     [0, 0, /version/], [4, 12, /version/], [48, 0xff, /UTF-8/], [101, 6, /entry kind/],
     [109, 2, /identity/], [122, 0xff, /UTF-8/],

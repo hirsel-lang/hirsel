@@ -91,8 +91,6 @@ after(() => {
   if (path) writeFileSync(path, observed.map(o => JSON.stringify(o) + '\n').join(''));
 });
 
-// --- 1. Bounded board -------------------------------------------------------------------------------------
-
 const K = (c: number) => [7, c];
 const WINDOW_SEED = [card(12n, 'todo', 'Lex'), card(14n, 'todo', 'Parse'), card(19n, 'doing', 'Check'), ...BOARD0];
 // Bounded-window point and range queries evaluated by hand against WINDOW_SEED.
@@ -171,8 +169,6 @@ test('[synthetic] a kernel that answers from returned rows alone fails the bound
   assert.notDeepEqual(answers, AU_EXPECTED);
 });
 
-// --- 2. Saved and offline view ----------------------------------------------------------------------------
-
 async function savedView(open: Open) {
   const net = open(seed());
   let a = await net.install('A', 'A');
@@ -224,8 +220,6 @@ async function savedView(open: Open) {
 }
 
 test('[hirsel.17] saved view: unseen questions offline, two drafts that leave no trace, one real submission', () => savedView(durable));
-
-// --- 3. A second installation edits; A recovers -----------------------------------------------------------
 
 async function peer(bOps: readonly Op[], order: 'peer' | 'own') {
   const net = durable(seed());
@@ -530,8 +524,6 @@ test('[hirsel.17] CR02: a stored move survives restart and stays with its caller
   emit(net, 'CR02', 'cold_restart', facts);
 });
 
-// --- 4. Delivery orders and the non-idempotent increment --------------------------------------------------
-
 test('[loopback] DS03: a full publisher keeps the success visible until Complete repairs the due view', async () => {
   const net = new Loopback(seed());
   track(net);
@@ -792,8 +784,6 @@ test('[hirsel.17] a Complete in ordered Pieces shows nothing before its last byt
   await idle(a);
 });
 
-// --- 5. Cleanup -------------------------------------------------------------------------------------------
-
 async function cleanup(open: Open) {
   const net = open(seed());
   const a = await net.install('A', 'A'), b = await net.install('B', 'B');
@@ -994,7 +984,5 @@ async function tally(open: Open, name: string, inputs: readonly Input[]) {
   await idle(a);
   await idle(b);
 }
-
-// --- 6. Bounded pages -------------------------------------------------------------------------------------
 
 coverWindowLaws(real);

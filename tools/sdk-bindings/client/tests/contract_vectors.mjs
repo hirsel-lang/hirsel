@@ -224,7 +224,7 @@ for (const frozen of [stub, cards, cards.entry, cards.entry.slots, cards.entry.s
   assert.ok(Object.isFrozen(frozen));
 assert.throws(() => { cards.entry = {}; }, TypeError);
 
-// Shared Rust vectors catch numeric instead of encoded length order and
+// Shared vectors catch numeric instead of encoded length order and
 // metadata changes hiding a duplicate after a successful match.
 const {selectOffer} = await import('../client/app.js');
 const offers = JSON.parse(process.argv[1]).map(([key, iface, length, byte], limit) => ({
