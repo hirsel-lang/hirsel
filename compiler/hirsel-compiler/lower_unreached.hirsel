@@ -1,0 +1,267 @@
+// A test proved needless takes its way out with it, but the block that raised stays in the
+// body. Emitted, it is dead code that still holds its function to a frame: the slots only
+// it names are reserved on every call, and a leaf with a way to fail cannot run without one.
+
+// The blocks control can enter from the first, by edge, by failure and for cleanup.
+fn reached_blocks(b: ir.Body) -> List[bool] {
+    let mut seen: List[bool] = ir.empty_list()
+    ir.fill(mut seen, list.len(b.blocks), false)
+    let mut next: List[u64] = [0u64]
+    let mut edges: List[u64] = ir.empty_list()
+    while let Some(t) = ir.pop(mut next) {
+        if seen[t] {
+            continue
+        }
+        seen[t] = true
+        ir.clear(mut edges)
+        rw_term_edges(b, t, mut edges)
+        for e in edges {
+            ir.push(mut next, int.widen(b.edges[e].target.id))
+        }
+        if let ir.Raise(cleanup: Some(c), ..) = b.blocks[t].term {
+            ir.push(mut next, int.widen(c.id))
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let Some(f) = ir.fail_of(b, b.insts[k]) {
+                ir.push(mut next, int.widen(f.id))
+            }
+        }
+    }
+    seen
+}
+
+// The number each kept row takes when the others go.
+fn renumbered(kept: List[bool]) -> List[u32] {
+    let mut to: List[u32] = list.with_capacity(list.len(kept))
+    let mut n = 0u32
+    for k in kept {
+        ir.push(mut to, n)
+        n += if k {
+            1
+        } else {
+            0
+        }
+    }
+    to
+}
+
+type Renumbered {
+    blocks: List[u32],
+    edges: List[u32],
+    calls: List[u32],
+    addresses: List[u32]
+}
+
+fn kept_block(to: Renumbered, t: Option[ir.BlockId]) -> Option[ir.BlockId] {
+    match t {
+        Some(x) => Some(ir.BlockId(id: to.blocks[int.widen(x.id)])),
+        None => None,
+    }
+}
+
+fn kept_edge(to: Renumbered, e: ir.EdgeId) -> ir.EdgeId {
+    ir.EdgeId(id: to.edges[int.widen(e.id)])
+}
+
+fn kept_address(to: Renumbered, a: ir.AddressId) -> ir.AddressId {
+    ir.AddressId(id: to.addresses[int.widen(a.id)])
+}
+
+fn kept_inst(to: Renumbered, inst: ir.Inst) -> ir.Inst {
+    match inst {
+        ir.Const(..) | ir.Compare(..) => inst,
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: f) => {
+            ir.Binary(op: op, ty: ty, result: r, left: l, right: x, fail: kept_block(to, f))
+        }
+        ir.Place(address: a, fail: f) => {
+            ir.Place(address: kept_address(to, a), fail: kept_block(to, f))
+        }
+        ir.Read(result: r, address: a) => ir.Read(result: r, address: kept_address(to, a)),
+        ir.Locate(result: r, address: a) => ir.Locate(result: r, address: kept_address(to, a)),
+        ir.Store(address: a, value: v) => ir.Store(address: kept_address(to, a), value: v),
+        ir.Drop(address: a, fail: f) => {
+            ir.Drop(address: kept_address(to, a), fail: kept_block(to, f))
+        }
+        ir.Tick(fail: f) => ir.Tick(fail: kept_block(to, f)),
+        ir.Call(call: c) => ir.Call(call: ir.CallId(id: to.calls[int.widen(c.id)])),
+    }
+}
+
+fn kept_cause(to: Renumbered, cause: ir.Cause) -> ir.Cause {
+    match cause {
+        ir.Unwrap(Some(a)) => ir.Unwrap(Some(kept_address(to, a))),
+        ir.Fail(a) => ir.Fail(kept_address(to, a)),
+        ir.Assert(op: op, text: t, left: l, right: r) => {
+            ir.Assert(
+                op: op,
+                text: kept_address(to, t),
+                left: kept_address(to, l),
+                right: kept_address(to, r),
+            )
+        }
+        ir.Unwrap(None) | ir.Bounds | ir.Capacity(..) | ir.Recorded | ir.Stack => cause,
+    }
+}
+
+// The addresses named by the kept blocks, and those they are reached through.
+fn named_addresses(b: ir.Body, reached: List[bool]) -> List[bool] {
+    let values: u64 = int.widen(b.values)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        if reached[t] {
+            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+                // A place defines its address.
+                if let ir.Place(address: a, ..) = b.insts[k] {
+                    ir.push(mut uses, ir.address_name(b, a))
+                }
+            }
+            ir.terminator_uses(b, t, mut uses)
+        }
+    }
+    let mut named: List[bool] = ir.empty_list()
+    ir.fill(mut named, list.len(b.addresses), false)
+    while let Some(u) = ir.pop(mut uses) {
+        if u >= values && !named[u - values] {
+            named[u - values] = true
+            ir.address_operands(b, ir.AddressId(id: ir.narrow(u - values)), mut uses)
+        }
+    }
+    named
+}
+
+// Keep the slots up to the last one named. An address reaches the slots numbered below its
+// own, so one below a named slot stays even when nothing names it.
+fn drop_last_slots(mut b: ir.Body) {
+    let mut n = 0u64
+    for row in b.addresses {
+        if let ir.SlotBase(s) = row.base && int.widen(s.id) >= n {
+            n = int.widen(s.id) + 1
+        }
+    }
+    if n < list.len(b.slot_words) {
+        list.truncate(mut b.slot_words, n)
+    }
+}
+
+/// `b` without the blocks nothing enters and the rows only they name, or None when it has
+/// no such block.
+fn without_unreached(b: ir.Body) -> Option[ir.Body] {
+    let reached = reached_blocks(b)
+    if !list.contains(reached, false) {
+        return None
+    }
+    let mut edges: List[bool] = ir.empty_list()
+    ir.fill(mut edges, list.len(b.edges), false)
+    let mut calls: List[bool] = ir.empty_list()
+    ir.fill(mut calls, list.len(b.calls), false)
+    let mut out: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        if reached[t] {
+            rw_term_edges(b, t, mut out)
+            for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+                if let ir.Call(call: c) = b.insts[k] {
+                    calls[int.widen(c.id)] = true
+                }
+            }
+        }
+    }
+    for e in out {
+        edges[e] = true
+    }
+    let named = named_addresses(b, reached)
+    let to = Renumbered(
+        blocks: renumbered(reached),
+        edges: renumbered(edges),
+        calls: renumbered(calls),
+        addresses: renumbered(named),
+    )
+    let mut w = ir.dup(b)
+    ir.clear(mut w.blocks)
+    ir.clear(mut w.insts)
+    ir.clear(mut w.origins)
+    ir.clear(mut w.raises)
+    ir.clear(mut w.edges)
+    ir.clear(mut w.arms)
+    ir.clear(mut w.calls)
+    ir.clear(mut w.args)
+    ir.clear(mut w.addresses)
+    for t in 0u64 .. list.len(b.blocks) {
+        if !reached[t] {
+            continue
+        }
+        let mut blk = b.blocks[t]
+        let start = list.len(w.insts)
+        for k in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            ir.push(mut w.insts, kept_inst(to, b.insts[k]))
+            if k < list.len(b.origins) {
+                ir.push(mut w.origins, b.origins[k])
+            }
+        }
+        blk.insts.start = ir.narrow(start)
+        blk.term = match blk.term {
+            ir.Jump(e) => ir.Jump(kept_edge(to, e)),
+            ir.Branch(condition: c, yes: y, no: n) => {
+                ir.Branch(condition: c, yes: kept_edge(to, y), no: kept_edge(to, n))
+            }
+            ir.Switch(value: v, arms: r, otherwise: o) => {
+                let first = list.len(w.arms)
+                for i in int.widen(r.start) .. ir.end(r) {
+                    let arm = b.arms[i]
+                    ir.push(mut w.arms, ir.Arm(key: arm.key, edge: kept_edge(to, arm.edge)))
+                }
+                ir.Switch(
+                    value: v,
+                    arms: ir.Range(start: ir.narrow(first), len: r.len),
+                    otherwise: kept_edge(to, o),
+                )
+            }
+            ir.Raise(cause: cause, cleanup: c) => {
+                ir.Raise(cause: kept_cause(to, cause), cleanup: kept_block(to, c))
+            }
+            ir.Return(..) | ir.Propagate | ir.Unreachable => blk.term,
+        }
+        ir.push(mut w.blocks, blk)
+        if t < list.len(b.raises) {
+            ir.push(mut w.raises, b.raises[t])
+        }
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        if edges[e] {
+            let mut edge = b.edges[e]
+            edge.target = ir.BlockId(id: to.blocks[int.widen(edge.target.id)])
+            ir.push(mut w.edges, edge)
+        }
+    }
+    for i in 0u64 .. list.len(b.calls) {
+        if calls[i] {
+            let mut row = b.calls[i]
+            row.fail = kept_block(to, row.fail)
+            if let ir.Closure(a) = row.callee {
+                row.callee = ir.Closure(kept_address(to, a))
+            }
+            let first = list.len(w.args)
+            for j in int.widen(row.args.start) .. ir.end(row.args) {
+                let arg = match b.args[j] {
+                    ir.ByAddress(a) => ir.ByAddress(kept_address(to, a)),
+                    ir.ByValue(v) => ir.ByValue(v),
+                }
+                ir.push(mut w.args, arg)
+            }
+            row.args.start = ir.narrow(first)
+            ir.push(mut w.calls, row)
+        }
+    }
+    for i in 0u64 .. list.len(b.addresses) {
+        if named[i] {
+            let mut row = b.addresses[i]
+            if let ir.BaseAddress(x) = row.base {
+                row.base = ir.BaseAddress(kept_address(to, x))
+            }
+            ir.push(mut w.addresses, row)
+        }
+    }
+    drop_last_slots(mut w)
+    Some(take w)
+}
