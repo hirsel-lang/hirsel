@@ -30,6 +30,7 @@ for path in (ROOT, HERE):
 from tools.compiler_cycle import session as producer
 from tools.compiler_cycle.errors import Refused
 from tools.compiler_cycle.seed import read_sources
+from tools.lib.atomic import atomic_write_bytes
 from tools.lib.hashutil import sha256_bytes, sha256_file
 import package_capture as framing  # noqa: E402
 
@@ -561,14 +562,6 @@ def _zstd(data: bytes) -> bytes:
                           capture_output=True, check=True).stdout
 
 
-def _install_atomically(path: Path, data: bytes, mode: int) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}")
-    tmp.write_bytes(data)
-    tmp.chmod(mode)
-    os.replace(tmp, path)
-
-
 def install_recheck(base: bytes, checker: bytes) -> Path:
     """Install the shared proof base and the pinned checker beside the staged launcher.
 
@@ -578,8 +571,9 @@ def install_recheck(base: bytes, checker: bytes) -> Path:
     if not hirsel.is_file():
         raise Refused(f"no staged development launcher; run {SELF_HOST_STAGE_CMD}")
     toolchain = staged_hirsel_dir() / "toolchain"
-    _install_atomically(toolchain / RECHECK_BASE_REL, _zstd(base), 0o400)
-    _install_atomically(toolchain / RECHECK_CHECKER_REL, checker, 0o500)
+    for rel, data, mode in ((RECHECK_BASE_REL, _zstd(base), 0o400), (RECHECK_CHECKER_REL, checker, 0o500)):
+        (toolchain / rel).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        atomic_write_bytes(toolchain / rel, data, mode=mode)
     return hirsel
 
 

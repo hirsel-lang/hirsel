@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from tools.compiler_cycle.errors import Refused
+from tools.compiler_cycle.seed import hdata_list
 
 
 def capture(files):
@@ -27,12 +28,12 @@ def std_files(root):
     order, the core verifiers its bound driver checks and the std.data decoder."""
     std = root / "core/std"
     manifest = (std / "hirsel.hdata").read_bytes()
-    listed = re.search(rb"\n    sources: \[\n(.*?)\n    \],\n", manifest, re.S)
+    listed = hdata_list(manifest.decode(), "sources")
     if listed is None:
         raise Refused("core/std/hirsel.hdata has no sources list")
     files = {"hirsel.hdata": manifest}
-    for path in re.findall(rb'^        \("([^"]+)", "[^"]+"\),$', listed.group(1), re.M):
-        files[path.decode()] = (std / path.decode()).read_bytes()
+    for path in re.findall(r'\(\s*"([^"]+)",\s*"[^"]+"\s*,?\s*\)', listed):
+        files[path] = (std / path).read_bytes()
     files.update((f"core@1/{module}.hirsel", (root / "core/core" / f"{module}.hirsel").read_bytes())
                  for module in STD_KIT_CORE)
     decoder = {"source": "hirsel-source", "guest_eval": "hirsel-guest-eval"}

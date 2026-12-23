@@ -74,19 +74,22 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [Failure](failure.md) | FAIL-1 to FAIL-17 |
 | [Tasks](tasks.md) | CONC-1 to CONC-15, CONC-17 |
 | [Capabilities](capabilities.md) | CAP-1 to CAP-11 |
+| [Protected values](secret.md) | SECRET-1 to SECRET-7 |
 | [Semantics](semantics.md) | SEM-1 to SEM-11 |
 | [Programs](programs.md) | PROG-1 to PROG-6, PROG-9 to PROG-11 ([Map index](../implementation/map-index.md) is an implementation document) |
 | [Diagnostics](diagnostics.md) | PROG-7 and PROG-8 |
 | [CLI](cli.md) | |
+| [Command reference](cli-tools.md) | |
 | [Profiling](profiling.md) | |
 | [Packages](packages.md) | |
+| [Package verification](package-verification.md) | |
 | [App](app.md) | APP-1 to APP-9 |
 | [HDATA](hdata.md) | |
 | [Launch](launch.md) | |
 | [Operator settings](settings.md) | SET-1 to SET-5 (built for Place, Store and Host owners) |
 | [Foreign calls](foreign.md) | FFI-1 to FFI-16 |
 | [Process creation](exec.md) | EXEC-1 to EXEC-8 |
-| [In-process code loading](packing.md) | PACK-1 to PACK-17 |
+| [In-process code loading](packing.md) | PACK-1 to PACK-18 |
 | [SDK](sdk.md) | |
 | [Client kernel](CLIENT-SPEC.md) | |
 | [Registry](registry.md) | |
@@ -100,6 +103,7 @@ These goals decide between designs. A rule that would break one of them is wrong
 | [HTTP/1.1 trailers](http1-trailers.md) | |
 | [Provider operations](provider-operations.md) | |
 | [Release statements](release-statements.md) | |
+| [Unit stream format](unit-stream-format.md) | |
 | [Reserved](reserved.md) | |
 
 See the [library list](../../README.md#whats-included) for separate repositories
@@ -153,7 +157,7 @@ The [Fleet specification](fleet.md) defines single-binary multi-machine orchestr
 The [Certs specification](certs.md) defines `certs@1`, the durable Place that issues and renews the ingress's certificates over ACME: its tables, commit-before-send fencing under the `objects@1` claim, the renewal budget, the three challenges, proof before install and keys at rest under the edge KEK (`core/hosts/certs/certs_host.hirsel` implements the host in-tree; edge rollout separate).
 The [Tenants specification](tenants.md) defines how a program keeps track of the children of a Place class. It covers composite keys, class directories, lifecycle, durable `ensure` and `remove` steps, reconciliation, template rollout, and calls through a granted `Ref`, identified by the platform-stamped `PlaceKey` (`hirsel.ai/tenants@1`, TEN-1 to TEN-5, TEN-7, TEN-8).
 The [Embedding specification](embed.md) defines static libraries, the embedded C ABI, Swift bindings, Apple target records and iOS target availability.
-The [in-process code loading specification](packing.md) defines how a pack host installs compiled Hirsel code while it runs: the `.hirsel-mod` artifact, the out-of-process capped `Compiler` service, the write-xor-execute code slab, the counted `Code[F]` handle with `activate`, the closed import mask, the PC table, the hot context line and fused scope rows (PACK-1 to PACK-17).
+The [in-process code loading specification](packing.md) defines how a pack host installs compiled Hirsel code while it runs: the `.hirsel-mod` artifact, the out-of-process capped `Compiler` service, the write-xor-execute code slab, the counted `Code[F]` handle with `activate`, the closed import mask, the PC table, the hot context line and fused scope rows (PACK-1 to PACK-18).
 The [Compute specification](compute.md) defines the `compute@1` worker, credit desk and dispatcher reducers for Archetype C.
 The [TURN specification](turn.md) defines the sans-IO TURN client and relay, long-term credentials and the TCP fallback (built; `turn@1`).
 The [SFrame specification](sframe.md) defines the `sframe` package: RFC 9605 end-to-end media encryption with AES-128-GCM, the sender-key ratchet, a replay window, and a ranged framing that keeps codec headers clear and authenticated (built; `sframe@1`, v4; core `schedule.import_sframe` and law fixtures exist in-tree for v5/TLS-8 schedules, full rollout separate).
