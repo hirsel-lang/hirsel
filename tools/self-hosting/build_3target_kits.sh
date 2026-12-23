@@ -131,6 +131,9 @@ for target in "${targets[@]}"; do
             fi
             install -m500 "$image" "$dest/libexec/hirsel/$name"
         done
+        for dir in "$t" "$dest"; do
+            install -m500 "$work/helpers/$target/hirsel-confine" "$dir/libexec/hirsel/"
+        done
     fi
     (cd "$dest" && "$check" kit-inspect kit "$target" <"$slots")
     # The inspector reads the kit without a mode right; the modes are this script's.

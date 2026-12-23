@@ -375,7 +375,8 @@ minimum role memberships, file kinds and host ABIs for v1. The build writes
 `hirsel-host.json` using this contract and the target's installed registration. The archive digest in the release record signs this inventory too.
 It lists the platform and catalog, ingress, certificates, Fleet,
 storage, and assembly inputs. The assembly role owns the compiler and host runtime archives.
-On macOS it also owns the link kit. The v1 contract still
+On Linux it also owns the optional [isolating launcher](../../runtime/hirsel-confine/README.md),
+which macOS bundles omit. On macOS it also owns the link kit. The v1 contract still
 describes the serving pack role (`libexec/hirsel/pack_host`); release bundles omit it, and installers
 check it only in older bundles that carry it.
 

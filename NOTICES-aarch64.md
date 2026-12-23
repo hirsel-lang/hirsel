@@ -72,6 +72,7 @@ Code Hirsel adapts into its own sources is listed in [licenses/NOTICES.md](licen
 | `libexec/hirsel/packed-place` | the packed Place compiler | Hirsel |
 | `libexec/hirsel/pack-check` | the serving recipe and packed image checker | Hirsel |
 | `libexec/hirsel/host-units` | the Hirsel renderer of a host's systemd units | Hirsel |
+| `libexec/hirsel/hirsel-confine` | the optional launcher that isolates one Exec helper | Hirsel |
 | `libexec/hirsel/job-launcher` | the Hirsel Direct job launcher | Hirsel |
 | `libexec/hirsel/platform_main` | the Hirsel launcher that serves Places, linked with the shipped runtime archive | Hirsel |
 
@@ -381,6 +382,11 @@ AlmaLinux 8.10 in manylinux_2_28 glibc-devel and glibc-static 2.28-251.el8_10.53
   {
    "contents": "the Hirsel renderer of a host's systemd units",
    "path": "libexec/hirsel/host-units"
+  },
+  {
+   "contents": "the optional launcher that isolates one Exec helper",
+   "path": "libexec/hirsel/hirsel-confine",
+   "required": true
   },
   {
    "contents": "the Hirsel Direct job launcher",

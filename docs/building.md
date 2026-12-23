@@ -36,6 +36,11 @@ and Fleet helpers, Store and Runner, and the inputs for bounded assembly jobs.
 and shared libraries the machine supplies. Host startup needs no downloads after
 the installer verifies and publishes the generation. See the [release contract](spec/release-statements.md#records).
 
+Linux archives also carry `libexec/hirsel/hirsel-confine`, an optional launcher that isolates
+one `Exec` helper. Nothing starts it for you. See
+[how to install and run it](../runtime/hirsel-confine/README.md#where-it-is-installed).
+macOS archives do not carry it.
+
 The toolchain packages are package archives in `core-packages/<name>-<major>.hpkg`, listed in [`core/programs/toolchain-packages.hdata`](../core/programs/toolchain-packages.hdata): `store@1`, `runner@1`, `platform@1`, `claim_rule@1`, `reservation@1`, `fleet_kernel@1`, `runner_driver@1`, `jwtbind@1`, `lease_directory@1`, `registry_policy@1`, `replay@1`, `telemetry@1`, `source@1`, `hcompiler@1`, and `workspace_analysis@1`.
 
 Bind a bundled library by major version in `hirsel.hdata`, for example

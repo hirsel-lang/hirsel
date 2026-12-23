@@ -419,6 +419,18 @@ def build_launcher_shell(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "linux-x86_64", max_bytes=64 << 20)
 
 
+def build_confine_launcher(cli: Path, root: Path = ROOT) -> bytes:
+    """Link the optional Linux x86-64 launcher that isolates one Exec helper with `cli`."""
+    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".confine-launcher-") as work:
+        runtime = _runtime_driver(root, cli, Path(work))
+        proc = subprocess.run([*runtime, "confine-launcher", "runtime", str(Path(work) / "runtime-tools/rt-build"),
+                               work, ""], cwd=root, env=dict(os.environ, HIRSEL=str(cli)),
+                              capture_output=True, text=True)
+        if proc.returncode:
+            raise Refused(f"isolating launcher build failed: {proc.stderr.strip()}")
+        return _read_regular_nofollow(Path(work) / "linux-x86_64/hirsel-confine", max_bytes=64 << 20)
+
+
 # Every source a staged launcher, Tasks, Exec, recording or profiler shell and the Exec helper are linked from,
 # and the core packages those sources import.
 # A kit's shells are current only for the fingerprint of these trees and the compiler that built their linker.
@@ -588,11 +600,13 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
                 _stage_from_seed(dest, root=root, seed=seed, **pins(shells))
             except Refused:
                 stage_hirsel(dest, root=root, seed=cli, **pins(shells))
-        with ThreadPoolExecutor(2) as pool:
+        with ThreadPoolExecutor(3) as pool:
             client = pool.submit(build_place_client, cli, root)
             images = pool.submit(build_host_images, cli, work, root)
+            confine = pool.submit(build_confine_launcher, cli, root)
             built = {"place_client": client.result(), "serving_helpers": images.result()}
         stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], memory_shell=shells[5], **pins(shells), **built)
+        atomic_write_bytes(dest / "toolchain/libexec/hirsel/hirsel-confine", confine.result(), mode=0o500)
     record = _shell_record(inputs, _compiler_digest(cli), *shells)
     atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(record), mode=0o400)
 

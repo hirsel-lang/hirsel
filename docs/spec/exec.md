@@ -79,6 +79,8 @@ Isolation is the operator's job. An operator who needs it starts the run inside 
 other sandbox, or names a sandboxing program as the profile's image and fixes the helper in
 its literal arguments. On Linux the optional
 [isolating launcher](../../runtime/hirsel-confine/README.md#operating-it) is such a program.
+Linux kits carry it at `libexec/hirsel/hirsel-confine`, and macOS kits do not. `Exec` never
+looks for it.
 
 A native CLI entry may take an `Exec` parameter. So may a served Place, a native
 entry that reaches the toolchain Runner, including when assembled from a release

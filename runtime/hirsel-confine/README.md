@@ -19,6 +19,31 @@ hirsel-confine verify --memory=BYTES --cpu=SECONDS --files=N [--read=PATH]... [-
 
 There is no weaker mode. macOS has no launcher, so a host there has to refuse.
 
+## Where it is installed
+
+Every Linux kit, x86-64 and ARM64, carries the launcher at `libexec/hirsel/hirsel-confine`.
+The macOS kit does not. A kit that `tools/compiler-cycle kit` stages on Linux x86-64 holds it
+at `toolchain/libexec/hirsel/hirsel-confine`. It is not on `PATH`, and no `hirsel` command
+starts it or looks for it.
+
+The standalone installer keeps each release in its own directory, so this path changes with
+an upgrade. `hirsel env` prints the current one as `installed root`. Copy the launcher to a
+fixed path for a profile to name:
+
+```sh
+root=$(hirsel env | sed -n 's/^installed root: //p')
+sudo install -D -m755 "$root/libexec/hirsel/hirsel-confine" /usr/lib/hirsel/hirsel-confine
+```
+
+Copy it again after an upgrade, and delete the copy when you uninstall Hirsel. To try it,
+start a static program, here BusyBox from the package `busybox-static`:
+
+```sh
+/usr/lib/hirsel/hirsel-confine run --memory=268435456 --cpu=10 --files=16 -- /usr/bin/busybox env
+```
+
+It prints `HIRSEL_CONFINED=1` and nothing else.
+
 ## What the helper gets
 
 * **Network:** it cannot create a socket or reach one outside itself.
@@ -136,7 +161,7 @@ make -sf runtime/tests/Makefile HIRSEL="$H"
 target/runtime-tools/host target/runtime-tools/driver confine-launcher runtime target/runtime-tools/rt-build target/confine ""
 ```
 
-The release kits do not carry it yet.
+The [kit builder](../../tools/self-hosting/build_3target_kits.sh) installs it in the Linux kits.
 
 ## Test
 
