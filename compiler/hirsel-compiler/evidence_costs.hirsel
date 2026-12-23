@@ -118,11 +118,13 @@ fn copy_sites(f: Facts) -> List[CopySite] {
             match f.b.insts[k] {
                 ir.Store(address: x, value: v) => {
                     let to = spot_of(f, x)
+                    let width = access_width(f.b, x, v)
                     let from = f.def[ir.value_name(v)]
                     let mut src = no_spot()
                     if from != NO_DEF && from >= int.widen(block.insts.start) && from < k {
-                        if let ir.Read(address: y, ..) = f.b.insts[from] {
-                            if access_width(f.b, x) == 8 && access_width(f.b, y) == 8 {
+                        if let ir.Read(result: r, address: y) = f.b.insts[from] {
+                            // A vector copy moves two words at once.
+                            if (width == 8 || width == 16) && access_width(f.b, y, r) == width {
                                 src = spot_of(f, y)
                             }
                         }
@@ -132,7 +134,7 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                         run = None
                         continue
                     }
-                    if let Some(take site) = loop_copy(f, from, k, src, to) {
+                    if let Some(take site) = loop_copy(f, from, k, src, to, width) {
                         flush_run(mut out, take run)
                         run = None
                         ir.push(mut out, take site)
@@ -142,7 +144,7 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                     if let Some(mut r) = run {
                         let n = option.unwrap_or(r.size, 0)
                         if follows(r.dst, to, n) && follows(r.src, src, n) {
-                            r.size = Some(n + 8)
+                            r.size = Some(n + width)
                             r.last = k
                             extended = true
                         }
@@ -154,7 +156,7 @@ fn copy_sites(f: Facts) -> List[CopySite] {
                             last: k,
                             dst: to,
                             src: src,
-                            size: Some(8),
+                            size: Some(width),
                             inline: true,
                             whole: false,
                         ))
@@ -194,8 +196,15 @@ fn copy_sites(f: Facts) -> List[CopySite] {
     out
 }
 
-// The copy a loop makes by moving the word at its counter each time around.
-fn loop_copy(f: Facts, first: u64, last: u64, src: Spot, dst: Spot) -> Option[CopySite] {
+// The copy a loop makes by moving the `width` bytes at its counter each time around.
+fn loop_copy(
+    f: Facts,
+    first: u64,
+    last: u64,
+    src: Spot,
+    dst: Spot,
+    width: u64,
+) -> Option[CopySite] {
     let (from, by) = ir.map_get(f.parts, src.part)?
     let (to, same) = ir.map_get(f.parts, dst.part)?
     if by != same {
@@ -203,7 +212,7 @@ fn loop_copy(f: Facts, first: u64, last: u64, src: Spot, dst: Spot) -> Option[Co
     }
     let (counter, stride) = scaled(f, ir.ValueId(id: ir.narrow(by)))?
     let count = counted_runs(f, counter, f.block[last])?
-    if stride != 8 || count > OPEN_END / 8 {
+    if stride != width || count > OPEN_END / width {
         return None
     }
     Some(CopySite(
@@ -211,7 +220,7 @@ fn loop_copy(f: Facts, first: u64, last: u64, src: Spot, dst: Spot) -> Option[Co
         last: last,
         dst: started(dst, to),
         src: started(src, from),
-        size: Some(count * 8),
+        size: Some(count * width),
         inline: true,
         whole: true,
     ))
@@ -602,11 +611,11 @@ fn copy_step(
 ) {
     w.at = ir.written_at(f.b.origins[k])
     match f.b.insts[k] {
-        ir.Read(address: x, ..) => {
+        ir.Read(result: v, address: x) => {
             if moved_step(mut a, s, mut f, sites, mut known, mut active, mut w, mut st, k) {
                 return
             }
-            let e = Extent(part: 0, lo: 0, hi: access_width(f.b, x))
+            let e = Extent(part: 0, lo: 0, hi: access_width(f.b, x, v))
             let direct = spot_of(f, x)
             let at = option.unwrap_or(pointed(f, w, direct), direct)
             if fetch_step(mut a, s, mut f, sites, mut known, mut active, mut w, st, k, at) {
@@ -615,9 +624,9 @@ fn copy_step(
             note_read(mut a, mut f, mut w, st, at, e, false)
             return
         }
-        ir.Store(address: x, ..) => {
+        ir.Store(address: x, value: v) => {
             if !ir.map_contains(f.ends, k) {
-                overwrite(mut w, mut st, spot_of(f, x), access_width(f.b, x))
+                overwrite(mut w, mut st, spot_of(f, x), access_width(f.b, x, v))
             }
         }
         ir.Drop(address: x, ..) => {
@@ -1188,7 +1197,8 @@ fn handle_step(
         ir.Read(result: r, address: x) => {
             let at = spot_of(f, x)
             if at.root == FRAME {
-                if at.part == 0 && list.contains(st.words, at.at) {
+                let second = access_width(f.b, x, r) == 16 && list.contains(st.words, at.at + 8)
+                if at.part == 0 && (second || list.contains(st.words, at.at)) {
                     let _ = hold(f, mut w, ir.value_name(r))
                 }
             } else if through_held(f, w, at.root) {
@@ -1200,10 +1210,14 @@ fn handle_step(
             let at = spot_of(f, x)
             let own = w.held[ir.value_name(v)]
             if at.root == FRAME && at.part == 0 {
-                if own && !list.contains(st.words, at.at) {
+                let hi = at.at + access_width(f.b, x, v)
+                remove_words(mut st, at.at, hi)
+                if own {
+                    // Which word of a vector is the handle is not kept, so either may be.
                     ir.push(mut st.words, at.at)
-                } else if !own {
-                    remove_words(mut st, at.at, at.at + 8)
+                    if hi - at.at == 16 {
+                        ir.push(mut st.words, at.at + 8)
+                    }
                 }
             } else {
                 if own {
