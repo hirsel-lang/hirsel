@@ -663,6 +663,8 @@ fn directory_journal_zstd1_write_amp_and_recovery(
 // - non-role-2 files refuse 0x0014 as Corrupt(Kind)
 // - flags != 1 (including flags = 3) refuse 0x0014 as Corrupt(Flags)
 // - Zstd1 zip-bomb / malformed header is refused as Corrupt(Malformed) before allocating output
+// - an admitted frame whose body does not decode is Corrupt(Malformed), leaves the
+//   output empty, and the same slot and output then decode the next frame exactly
 @test
 fn directory_journal_zstd1_envelope_refusals() -> Result[(), Error] {
     let store = StoreId(hi: 0x1234u64, lo: 0x5678u64)
@@ -704,6 +706,358 @@ fn directory_journal_zstd1_envelope_refusals() -> Result[(), Error] {
     }
     let Ok(Error(Corrupt(Fault(offset: 72, why: Malformed, ..)))) = checked else {
         fail("0x0014 zip bomb was not refused as Malformed before allocation")
+    }
+
+    // 4. One slot and one output: valid, admitted but undecodable, valid.
+    let mut encoder = manifest.journal_zstd_encoder()
+    let mut inputs: List[Bytes] = list.new()
+    let mut wires: List[Bytes] = list.new()
+    for seed in 0u64 .. 3 {
+        let input = write_amp_structured_row(seed, seed * 77, 1500 + seed * 700)
+        if !manifest.try_compress_commit_zstd1(mut encoder, input) {
+            fail("0x0014 fixture row did not compress")
+        }
+        list.push(mut inputs, take input)
+        list.push(mut wires, clone(encoder.out))
+    }
+    let mut patched = clone(wires[1])
+    zstd1_break_literals(mut patched)
+    let mut out: Bytes = list.new()
+    for broken in [patched, zstd1_treeless_after_raw(512, 2200)] {
+        manifest.decode_commit_zstd1_into(
+            "j-1",
+            72,
+            mut slot,
+            wires[0],
+            page_layout.ZSTD1_LOGICAL_MAX,
+            mut out,
+        )?
+        if out != inputs[0] {
+            fail("0x0014 frame before the broken one decoded wrong")
+        }
+        if manifest.admit_commit_zstd1("j-1", 72, broken, page_layout.ZSTD1_LOGICAL_MAX)? != 2200 {
+            fail("0x0014 broken body must pass header admission")
+        }
+        match manifest.decode_commit_zstd1_into(
+            "j-1",
+            72,
+            mut slot,
+            broken,
+            page_layout.ZSTD1_LOGICAL_MAX,
+            mut out,
+        ) {
+            Error(Corrupt(fault)) if zstd1_malformed_at(fault, "j-1", 72) => (),
+            _ => fail("0x0014 broken body was not refused as Malformed"),
+        }
+        if list.len(out) != 0 {
+            fail("0x0014 broken body left \(list.len(out)) bytes of output")
+        }
+        manifest.decode_commit_zstd1_into(
+            "j-1",
+            72,
+            mut slot,
+            wires[2],
+            page_layout.ZSTD1_LOGICAL_MAX,
+            mut out,
+        )?
+        if out != inputs[2] {
+            fail("0x0014 frame after the broken one decoded wrong")
+        }
+    }
+    Ok(())
+}
+
+// Where a broken frame at `at` sits against the durable end of its segment.
+type BrokenTail =
+    AtDurableEnd
+    | PastDurableEnd
+    | BelowDurableEnd
+    | BeforeGoodFrame
+    | InEarlierSegment
+
+// What the in-place chunk replay makes of `image`: its stop, and how far it got.
+fn broken_tail_in_place(
+    image: Bytes,
+    ctx: format.DiskContext,
+    path: String,
+    take replay: pager.JournalReplay,
+) -> Result[(txn.RawChunkStop, u64), Error] {
+    let mut state = take replay
+    let mut at = 72u64
+    let mut accepted = 0u64
+    let mut frames = 0u64
+    let mut op_cursor = 0u64
+    let mut byte_cursor = 0u64
+    let roots: core.Cell[Option[pages.Roots]] = cell.new(None)
+    let binding: core.Cell[
+        Option[Bytes],
+    ] = cell.new(Some(types.capacity(format.new_check_scratch())?))
+    let zstd: core.Cell[Option[manifest.JournalZstdScratch]] = cell.new(None)
+    let size = list.len(image)
+    let stop = txn.journal_apply_raw_chunk_in_place(
+        path,
+        ctx,
+        list.slice(image, 0, order.min(size, format.REPLAY_CHUNK_BYTES)),
+        0,
+        size,
+        72,
+        size,
+        true,
+        true,
+        mut state,
+        mut at,
+        mut accepted,
+        mut frames,
+        mut op_cursor,
+        mut byte_cursor,
+        roots,
+        binding,
+        zstd,
+        scoped fn(_ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
+            Error(MalformedPage)
+        },
+    )?
+    Ok((take stop, at))
+}
+
+// Recovers the broken segment of `dir` three ways. `kept` is the base version
+// and the commits before the broken frame when it is a torn tail, None when it
+// is damage.
+fn broken_tail_check(
+    tasks: Tasks,
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    options: OpenPlan,
+    rows: Table[u64, Bytes],
+    place: (StoreId, u64, u64, Option[u64], bool),
+    kept: Option[(u64, u64)],
+) -> Result[(), Error] waits {
+    let (id, seq, at, boundary, last) = place
+    let path = manifest.journal_path(seq, "")?
+    let mut input = journal.journal_input(manifest.disk_io(host.open(dir, path, Read))?, false)?
+    let mut events = 0u64
+    let scanned = journal_scan(
+        mut input,
+        path,
+        id,
+        seq,
+        72,
+        boundary,
+        last,
+        mut events,
+        scoped fn(mut seen: u64, take _event: format.JournalEvent) -> Result[(), Error] {
+            seen += 1
+            Ok(())
+        },
+    )
+    let file = format.take_journal_file(take input)
+    manifest.disk_io(host.close(take file))?
+    let selected = select_directory_prefix(dir, id, seq, c, DEFAULT_LOCK_POLL_NS)
+    let opened = open_funded(tasks, dir, c, r, options)
+    let Some((version, commits)) = kept else {
+        match scanned {
+            Error(Corrupt(fault)) if zstd1_malformed_at(fault, path, at) => (),
+            _ => fail("the reading scan did not refuse a broken body in durable history"),
+        }
+        match selected {
+            Error(Corrupt(fault)) if zstd1_malformed_at(fault, path, at) => (),
+            _ => fail("prefix selection did not refuse a broken body in durable history"),
+        }
+        match opened {
+            Error(Corrupt(fault)) if zstd1_malformed_at(fault, path, at) => (),
+            _ => fail("open did not refuse a broken body in durable history"),
+        }
+        return Ok(())
+    }
+    let (end, _) = scanned?
+    if end != at || events != commits {
+        fail("the reading scan kept \(events) commits to \(end), not \(commits) to \(at)")
+    }
+    let prefix = selected?
+    if prefix.ends != [at] || prefix.frames != commits {
+        fail("prefix selection did not keep exactly the commits before the broken body")
+    }
+    let mut db = opened?
+    if !has_lazy_checkpoint(db) {
+        fail("the broken tail did not recover through the lazy replay")
+    }
+    if main_commit_version(db) != version + commits {
+        fail("open did not keep exactly the commits before the broken body")
+    }
+    let handle = reader(db)?
+    for key in 0u64 .. 4 {
+        let want = if key < commits {
+            cold_open_tail_value(key, 5)
+        } else {
+            cold_open_value(key)
+        }
+        if get(handle, snapshot(db), rows, key)? != Some(want) {
+            fail("row \(key) is wrong after recovery stopped at a broken body")
+        }
+    }
+    drop(take handle)
+    close(take db)
+}
+
+// A COMMIT_ZSTD1 frame whose wire checksum and zstd header are good and whose
+// body does not decode, at every place a crash or damage can leave it. At or past
+// the durable end of the last segment it is a torn tail: recovery keeps exactly
+// the commits before it. Below the durable end, or in an earlier segment, it is
+// lost history: recovery refuses it at its own offset. Each image runs through
+// the reading scan, the prefix selection and a lazy open; a frame that fits
+// REPLAY_CHUNK_BYTES fails in the in-place replay, a larger one in the
+// frame-by-frame replay the in-place one leaves it to.
+@test
+fn directory_journal_zstd1_broken_body_at_durable_end(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let mut options = csim_publication_options()
+    options.checkpoint_bytes = 8388608
+    let mut db = open_funded(tasks, source, c, r, options)?
+    let rows = cold_open_fixture(mut db, 64)?
+    let id = db.store
+    let seq = file_seq(db)
+    let version = main_commit_version(db)
+    let mut replays: List[pager.JournalReplay] = list.new()
+    for _ in 0u64 .. 4 {
+        let state = types.capacity(state_with_delta(db, NoHolderChange))?
+        list.push(
+            mut replays,
+            pager.journal_replay(take state, pages.holder_next_node(db.holders), db.limits)?,
+        )
+    }
+    let mut ends: List[u64] = list.new()
+    list.push(mut ends, file_end(db))
+    for key in 0u64 .. 3 {
+        let Committed(
+            done,
+        ) = run(
+            mut db,
+            None,
+            (copy_env(rows), key),
+            fn(mut tx, env) -> Result[(), Error] {
+                put(mut tx, env.0, env.1, cold_open_tail_value(env.1, 5))
+            },
+        )? else {
+            fail("broken tail fixture refused its commit")
+        }
+        durable(mut db, done.ticket)?
+        list.push(mut ends, file_end(db))
+    }
+    close_without_cut(take db)?
+    options.create = false
+    let path = manifest.journal_path(seq, "")?
+    let end_path = manifest.journal_path(seq, ".end")?
+    let ctx = format.DiskContext(store: id, role: 2, seq: seq)
+    let raw = manifest.disk_read_file(source, path, 1048576)?
+    if ends[0] != 72 {
+        fail("broken tail fixture must start on an empty segment")
+    }
+    for kept in [0u64, 2u64] {
+        let at = ends[kept]
+        let kind: u16 = list.word_le(raw, at)
+        if kind != format.COMMIT_ZSTD1_KIND {
+            fail("broken tail fixture commit is not compressed")
+        }
+        let good = clone(list.slice(raw, at + 16, ends[kept + 1]))
+        for large in [false, true] {
+            let body = if large {
+                zstd1_treeless_after_raw(66000, 131072)
+            } else {
+                let mut patched = clone(good)
+                zstd1_break_literals(mut patched)
+                take patched
+            }
+            let _ = manifest.admit_commit_zstd1(path, at, body, page_layout.ZSTD1_LOGICAL_MAX)?
+            let mut image = clone(list.slice(raw, 0, at))
+            list.append(
+                mut image,
+                types.capacity(format.disk_seal(ctx, at, format.COMMIT_ZSTD1_KIND, 1, body))?,
+            )
+            let size = list.len(image)
+            let Some(take replay) = list.pop(mut replays) else {
+                fail("broken tail fixture needs a replay state for each body")
+            }
+            let (take stop, reached) = broken_tail_in_place(image, ctx, path, take replay)?
+            let in_place = match take stop {
+                ChunkFault(Corrupt(fault)) => zstd1_malformed_at(fault, path, at),
+                ChunkDone => false,
+                _ => fail("in-place replay neither refused nor left the broken frame"),
+            }
+            if reached != at
+                || in_place == large
+                || large != (size - at > format.REPLAY_CHUNK_BYTES) {
+                fail("broken frame did not take the replay path its size selects")
+            }
+            // The same commit, whole, after the broken frame: nothing may skip to it.
+            let mut followed = clone(image)
+            list.append(
+                mut followed,
+                types.capacity(format.disk_seal(ctx, size, format.COMMIT_ZSTD1_KIND, 1, good))?,
+            )
+            for place in [
+                AtDurableEnd,
+                PastDurableEnd,
+                BelowDurableEnd,
+                BeforeGoodFrame,
+                InEarlierSegment,
+            ] {
+                let dir = disk_test_directory(d)
+                let Ok(()) = l89s_copy_dir(source, dir) else {
+                    fail("broken tail fixture did not copy")
+                }
+                let (segment, boundary, last) = match place {
+                    AtDurableEnd => (clone(image), Some(at), true),
+                    PastDurableEnd => if kept == 0 {
+                        (clone(image), None, true)
+                    } else {
+                        (clone(image), Some(ends[kept - 1]), true)
+                    },
+                    BelowDurableEnd => (clone(image), Some(size), true),
+                    BeforeGoodFrame => (clone(followed), Some(list.len(followed)), true),
+                    InEarlierSegment => (clone(image), Some(size), false),
+                }
+                manifest.disk_write_synced(dir, path, segment)?
+                if journal.disk_exists(dir, end_path)? {
+                    manifest.disk_io(host.remove(dir, end_path))?
+                }
+                if last {
+                    if let Some(end) = boundary {
+                        manifest.disk_write_synced(dir, end_path, journal_end_bytes(id, seq, end))?
+                    }
+                } else {
+                    let after = format.DiskContext(store: id, role: 2, seq: seq + 1)
+                    manifest.disk_write_synced(
+                        dir,
+                        manifest.journal_path(seq + 1, "")?,
+                        types.capacity(format.disk_header_bytes(after, size, 0, 0))?,
+                    )?
+                }
+                let torn = match place {
+                    AtDurableEnd | PastDurableEnd => true,
+                    _ => false,
+                }
+                broken_tail_check(
+                    tasks,
+                    dir,
+                    c,
+                    r,
+                    options,
+                    rows,
+                    (id, seq, at, boundary, last),
+                    if torn {
+                        Some((version, kept))
+                    } else {
+                        None
+                    },
+                )?
+            }
+        }
     }
     Ok(())
 }

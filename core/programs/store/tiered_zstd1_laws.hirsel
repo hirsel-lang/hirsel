@@ -49,6 +49,38 @@ fn zstd1_bomb_frame(owner: StoreId, body: Bytes) -> Bytes {
     take raw
 }
 
+// Changes nothing but the first block's Literals_Block_Type: 3 (Treeless) needs
+// the Huffman table of an earlier block (RFC 8878 §3.1.1.3.1.1), and the first
+// block has none. The frame and block headers, so admission, are untouched.
+fn zstd1_break_literals(mut wire: Bytes) {
+    // Frame_Content_Size of a single-segment frame: 1, 2, 4 or 8 bytes.
+    let size: u64 = 1u64 << int.widen(wire[4] >> 6)
+    let block = 5 + size
+    if (wire[block] >> 1) & 3 != 2 {
+        fail("zstd1 fixture: the first block is not Compressed_Block")
+    }
+    wire[block + 3] = wire[block + 3] | 3
+}
+
+// A frame whose Raw_Block writes `fill` bytes before its last block fails: a
+// Compressed_Block of Treeless literals (16 regenerated from 4) and no sequences.
+fn zstd1_treeless_after_raw(fill: u64, logical: u32) -> Bytes {
+    let mut out: Bytes = list.with_capacity(fill + 32)
+    list.put_word_le(mut out, 0xFD2FB528u32)
+    list.push(mut out, 0xA0u8)
+    list.put_word_le(mut out, logical)
+    let header = fill * 8
+    list.push(mut out, int.truncate(header))
+    list.push(mut out, int.truncate(header >> 8))
+    list.push(mut out, int.truncate(header >> 16))
+    list.fill(mut out, fill, 0x42u8)
+    // Block_Size 8, Block_Type 2, Last_Block.
+    for byte in [0x45u8, 0u8, 0u8, 0x03u8, 0x01u8, 0x01u8, 1u8, 1u8, 1u8, 1u8, 0u8] {
+        list.push(mut out, byte)
+    }
+    take out
+}
+
 @test
 fn test_zstd1_bombs_refused_before_reserve() -> Result[(), Error] {
     let owner = StoreId(hi: 3, lo: 4)
@@ -255,6 +287,15 @@ fn al6_put(mut db: Db, rows: Table[u64, Bytes], end: u64, edit: u8) -> Result[()
     Ok(())
 }
 
+fn al6_plan() -> Result[OpenPlan, Error] {
+    let mut plan = l70_open_options(200135528u64)?
+    // Only the law's own checkpoints cut, and a half-dead pack compacts.
+    plan.checkpoint_bytes = 1048576
+    plan.compact_permille = 900
+    plan.probe_budget = 65536
+    Ok(l70_source_plan(plan, AL6_ROWS * 1200))
+}
+
 fn al6_store(
     d: Dir,
     c: Clock,
@@ -262,13 +303,8 @@ fn al6_store(
     tasks: Tasks,
     compress: bool,
 ) -> Result[(Db, Table[u64, Bytes], Dir), Error] waits {
-    let mut plan = l70_open_options(200135528u64)?
-    // Only the law's own checkpoints cut, and a half-dead pack compacts.
-    plan.checkpoint_bytes = 1048576
-    plan.compact_permille = 900
-    plan.probe_budget = 65536
     let home = disk_test_directory(d)
-    let mut db = open_funded(tasks, home, c, r, l70_source_plan(plan, AL6_ROWS * 1200))?
+    let mut db = open_funded(tasks, home, c, r, al6_plan()?)?
     let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
     let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
     al6_put(mut db, rows, AL6_ROWS, 0u8)?
@@ -482,6 +518,108 @@ fn test_al6_compression_is_invisible(
     }
     drop(take read_handle)
     close(take on)
+}
+
+// A Zstd1 page whose sealed wire holds an undecodable body is refused at its
+// own frame, and the decoder it failed in reads the next page exactly.
+@test
+fn test_zstd1_page_broken_body_spares_the_next_read(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let (take db, rows, home) = al6_store(d, c, r, tasks, true)?
+    let owner = db.store
+    let next_stamp = catalog.stamp_after(pages.holder_next_node(db.holders))?
+    let root = captured_cold_root(snapshot(db), rows.id)?
+    close_without_cut(take db)?
+    let mut zstd = manifest.zstd_slot()
+    let root_path = manifest.paged_pack_path(root.pack)?
+    let top_frame = manifest.read_tiered_frame(
+        root_path,
+        owner,
+        TieredPage(root),
+        manifest.disk_read_file(home, root_path, 4194304)?,
+        0,
+        next_stamp,
+        mut zstd,
+    )?
+    let top = manifest.fold_page(top_frame)
+    let last = page_layout.count(page_layout.image_of(top)) - 1
+    let (
+        Some(ColdPage(broken)),
+        Some(ColdPage(sound)),
+    ) = (page_layout.child_slot(top, 0), page_layout.child_slot(top, last)) else {
+        fail("zstd1 page law: the Tiered root has no Cold leaves")
+    }
+    if last == 0 || broken.wire >= broken.len || sound.wire >= sound.len {
+        fail("zstd1 page law: the two leaves are not separate Zstd1 frames")
+    }
+    let path = manifest.paged_pack_path(broken.pack)?
+    let mut raw = manifest.disk_read_file(home, path, 4194304)?
+    let at = broken.offset
+    let wire_end = at + 16 + int.widen(broken.wire)
+    let mut body = clone(list.slice(raw, at + 16, wire_end))
+    zstd1_break_literals(mut body)
+    let Ok(()) = manifest.admit_zstd1(body, int.widen(broken.len)) else {
+        fail("zstd1 page law: the broken body must pass header admission")
+    }
+    let ctx = format.DiskContext(store: owner, role: 3, seq: broken.pack)
+    let sealed = types.capacity(format.disk_seal(ctx, at, 0x0021, 3, body))?
+    for slot in 0 .. list.len(sealed) {
+        raw[at + slot] = sealed[slot]
+    }
+    manifest.disk_write_synced(home, path, raw)?
+    let Error(
+        Corrupt(refused),
+    ) = manifest.read_tiered_frame(
+        path,
+        owner,
+        TieredPage(broken),
+        raw,
+        0,
+        next_stamp,
+        mut zstd,
+    ) else {
+        fail("zstd1 page law: a page with an undecodable body was read")
+    }
+    if !zstd1_malformed_at(refused, path, at) {
+        fail("zstd1 page law: the broken body is not Malformed at its own frame")
+    }
+    let sound_path = manifest.paged_pack_path(sound.pack)?
+    // The pointer's checksum covers the logical page, so a read here is exact.
+    let _ = manifest.read_tiered_frame(
+        sound_path,
+        owner,
+        TieredPage(sound),
+        manifest.disk_read_file(home, sound_path, 4194304)?,
+        0,
+        next_stamp,
+        mut zstd,
+    )?
+    let mut options = al6_plan()?
+    options.create = false
+    let mut reopened = open_funded(tasks, home, c, r, options)?
+    allow_unverified_teardown(mut reopened)
+    let handle = reader(reopened)?
+    match get(handle, snapshot(reopened), rows, 0) {
+        Error(Corrupt(fault)) if zstd1_malformed_at(fault, path, at) => (),
+        _ => fail("zstd1 page law: a row on the broken page was not refused at its frame"),
+    }
+    if get(handle, snapshot(reopened), rows, AL6_ROWS - 1)? != Some(al6_value(AL6_ROWS - 1, 0u8)) {
+        fail("zstd1 page law: the next page read after a refused one is wrong")
+    }
+    drop(take handle)
+    close(take reopened)
+}
+
+fn zstd1_malformed_at(fault: Fault, file: String, offset: u64) -> bool {
+    let malformed = match fault.why {
+        Malformed => true,
+        _ => false,
+    }
+    malformed && fault.file == file && fault.offset == offset
 }
 
 fn replay_law_fill(key: u64, width: u64, compressible: bool) -> Bytes {
