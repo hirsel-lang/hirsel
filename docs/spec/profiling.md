@@ -167,7 +167,7 @@ selects the entry definition. Grants come from the package manifest rather
 than CLI flags. The executable receives only the arguments after `--`.
 The build passes `--no-remote-cache`: it reuses the disk caches but never waits
 for a [remote cache](cli.md#remote-cache) before the program starts.
-The native profiler accepts capture options (`--out`, `--mem`, `--pmu`,
+The native profiler accepts capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`). It refuses `--grant`
 and `--record` as unknown options, and refuses other `--set` keys
@@ -360,13 +360,13 @@ samples than its CPU time suggests, or none.
 
 ### Rolling capture
 
-Rolling capture requires a task-profiling runtime. The native `hirsel prof run`
-cannot start a rolling capture and refuses
-`--set host.prof.recorder_bytes=...`. On a kit that supports task profiling,
-the recorder keeps recent task and join history so an operator can save it
-while the program keeps running.
+Rolling capture requires a program linked with the task-profiling runtime.
+`hirsel prof run` cannot start a rolling capture and refuses
+`--set host.prof.recorder_bytes=...`, with or without `--tasks`. The recorder
+keeps recent task and join history so an operator can save it while the
+program keeps running.
 
-On such a kit, `host.prof.recorder_bytes` selects rolling capture and caps
+`host.prof.recorder_bytes` selects rolling capture and caps
 all of its memory at that many bytes, at least 1048576. The cap covers
 producer buffers, retained history, bookkeeping and snapshot working space.
 Rolling capture refuses `--mem`, `--pmu`, `--kernel` and `prof attach`. The recorder settings come from `--set` only.
@@ -1276,9 +1276,21 @@ selection preserves semantic code addresses and `hirsel_code_revision`.
 
 ## Task, host-stack and I/O observations
 
-The native `hirsel prof run` does not capture task observations. On a kit with
-a task-profiling runtime, task profiling records
-task lifetimes, state and dispatch intervals, measured wakes,
+On Linux x86-64, `hirsel prof run --tasks PACKAGE` links a separate runtime from
+the installed kit that records tasks, and `prof summary`, `prof tail`, `prof units`
+and `prof stages` read them. Without `--tasks` the program is the one an ordinary
+capture builds. The package's entry must take `Tasks`. The command refuses before
+the program starts when:
+
+- the kit has no such runtime, as on ARM64 Linux, or its file is missing or changed.
+  macOS has no `prof run`.
+- the entry takes no `Tasks`, or takes `Exec`.
+- `--mem` is also given, because it links a different runtime.
+
+The program's arguments, output and exit status are its own. Records lost during a
+run are counted and reported as lost.
+
+Task profiling records task lifetimes, state and dispatch intervals, measured wakes,
 host-stack intervals and provider I/O operations. A task row has a
 scheduler-local runtime ID and a profile-wide ID. A causal edge records
 the witnessed source, destination and object. Timer, external and unresolved
@@ -1724,8 +1736,8 @@ exists only for these records, including loops, counter updates and argument
 preparation. Both arms are checked. Only the selected arm reaches native code.
 Task or memory observation and profiling replay select the profiling runtime.
 `hirsel prof run` builds with `--prof-markers`, which is part of the native
-build identity. In that build the guarded arm runs and Tasks programs pass
-each marker to the runtime. Elsewhere the else arm, or nothing, is selected.
+build identity. In that build the guarded arm runs, and with `--tasks` the
+runtime records each marker. Elsewhere the else arm, or nothing, is selected.
 The guarded arm cannot return, leave through `?`, break or continue past the
 guard, wait, call `task`, or open a step bound. Without an else arm it cannot
 move a value. Its steps are not charged to the task's step account.

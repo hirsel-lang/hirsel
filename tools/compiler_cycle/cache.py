@@ -120,6 +120,7 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  place_client: bytes | None = None, prof_shell: bytes | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
+                 observing_shell: bytes | None = None,
                  serving_helpers: Path | None = None, remote_client: bytes | None = None) -> None:
     out_rel = str(target.resolve().relative_to(root.resolve()))
     cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
@@ -143,6 +144,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--prof-shell", local(prof_shell)])
         if memory_shell is not None:
             cmd.extend(["--memory-shell", local(memory_shell)])
+        if observing_shell is not None:
+            cmd.extend(["--observing-shell", local(observing_shell)])
         if recording_shell is not None:
             cmd.extend(["--recording-shell", local(recording_shell), sha256_bytes(recording_shell)])
         if serving_helpers is not None:
@@ -154,6 +157,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
     if memory_shell is not None and _variant_shell(target, "memory") != memory_shell:
         raise Refused("staged memory-shell digest mismatch")
+    if observing_shell is not None and _variant_shell(target, "observing") != observing_shell:
+        raise Refused("staged observing-shell digest mismatch")
     if recording_shell is not None and _variant_shell(target, "recording") != recording_shell:
         raise Refused("staged recording-shell digest mismatch")
     if prof_shell is not None:
@@ -432,8 +437,8 @@ def build_confine_launcher(cli: Path, root: Path = ROOT) -> bytes:
         return _read_regular_nofollow(Path(work) / "linux-x86_64/hirsel-confine", max_bytes=64 << 20)
 
 
-# Every source a staged launcher, Tasks, Exec, recording or profiler shell and the Exec helper are linked from,
-# and the core packages those sources import.
+# Every source a staged launcher, Tasks, Exec, recording, memory, observing or profiler shell and the Exec helper
+# are linked from, and the core packages those sources import.
 # A kit's shells are current only for the fingerprint of these trees and the compiler that built their linker.
 SHELL_TREES = ("runtime", "compiler/hirsel-runtime-build", "compiler/hirsel-macho-input",
                "compiler/hirsel-source", "tools/prof", "core")
@@ -488,7 +493,8 @@ def _recorded_shell_inputs(dest: Path) -> dict | None:
 
 def _shell_record(inputs: str, compiler: str, launcher_shell: bytes, tasks_shell: bytes,
                   exec_runtime: tuple[bytes, bytes] | None, prof_shell: bytes | None,
-                  recording_shell: bytes | None = None, memory_shell: bytes | None = None) -> dict:
+                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
+                  observing_shell: bytes | None = None) -> dict:
     record = {"inputs": inputs, "compiler": compiler, "launcher_shell_digest": sha256_bytes(launcher_shell),
               "tasks_shell_digest": sha256_bytes(tasks_shell)}
     if exec_runtime is not None:
@@ -500,14 +506,16 @@ def _shell_record(inputs: str, compiler: str, launcher_shell: bytes, tasks_shell
         record["recording_shell_digest"] = sha256_bytes(recording_shell)
     if memory_shell is not None:
         record["memory_shell_digest"] = sha256_bytes(memory_shell)
+    if observing_shell is not None:
+        record["observing_shell_digest"] = sha256_bytes(observing_shell)
     return record
 
 
-Shells = tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes, bytes, bytes]
+Shells = tuple[bytes, bytes, tuple[bytes, bytes] | None, bytes, bytes, bytes, bytes]
 
 
 def _linked_shells(dest: Path, inputs: str, compiler: str) -> Shells | None:
-    """The launcher, Tasks, Exec, recording and profiler shells `dest` records as linked from `inputs` with `compiler`."""
+    """The launcher, Tasks, Exec, recording, memory, observing and profiler shells `dest` records as linked from `inputs` with `compiler`."""
     recorded = _recorded_shell_inputs(dest)
     if recorded is None or recorded.get("inputs") != inputs or recorded.get("compiler") != compiler:
         return None
@@ -517,16 +525,18 @@ def _linked_shells(dest: Path, inputs: str, compiler: str) -> Shells | None:
         exec_runtime = _staged_exec_runtime(dest)
         recording = _variant_shell(dest, "recording")
         memory = _variant_shell(dest, "memory")
+        observing = _variant_shell(dest, "observing")
         prof = _profiler_shell(_read_regular_nofollow(dest / "toolchain/libexec/hirsel/prof", max_bytes=64 << 20))
     except Refused:
         return None
-    if prof is None or _shell_record(inputs, compiler, launcher, tasks, exec_runtime, prof, recording, memory) != recorded:
+    shells = launcher, tasks, exec_runtime, prof, recording, memory, observing
+    if prof is None or _shell_record(inputs, compiler, *shells) != recorded:
         return None
-    return launcher, tasks, exec_runtime, prof, recording, memory
+    return shells
 
 
 def link_shells(cli: Path, root: Path = ROOT) -> Shells:
-    """The launcher, Tasks, Exec, recording and profiler shells of this checkout, linked with `cli` side by side.
+    """The launcher, Tasks, Exec, recording, memory, observing and profiler shells of this checkout, linked with `cli` side by side.
 
     `cli` compiles the linker that makes them, so a fault in its compiler can reach their bytes."""
     with ThreadPoolExecutor(4) as pool:
@@ -534,7 +544,9 @@ def link_shells(cli: Path, root: Path = ROOT) -> Shells:
             build_launcher_shell, build_direct_shells, build_prof_shell))
         recording = pool.submit(build_variant_shell, cli, root, "recording")
         memory = pool.submit(build_variant_shell, cli, root, "memory")
-        return launcher.result(), *direct.result(), prof.result(), recording.result(), memory.result()
+        observing = pool.submit(build_variant_shell, cli, root, "profile")
+        return (launcher.result(), *direct.result(), prof.result(), recording.result(), memory.result(),
+                observing.result())
 
 
 def _checkout_compiler(seed: Path, root: Path) -> str | None:
@@ -576,7 +588,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         return
 
     def pins(shells: Shells) -> dict:
-        launcher, tasks, exec_runtime, prof, _, _ = shells
+        launcher, tasks, exec_runtime, prof, *_ = shells
         return {"launcher_shell": launcher, "tasks_shell": tasks, "exec_runtime": exec_runtime,
                 "prof_shell": prof, "remote_client": remote_client}
 
@@ -611,7 +623,8 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             images = pool.submit(build_host_images, cli, work, root)
             confine = pool.submit(build_confine_launcher, cli, root)
             built = {"place_client": client.result(), "serving_helpers": images.result()}
-        stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], memory_shell=shells[5], **pins(shells), **built)
+        stage_hirsel(dest, root=root, seed=cli, recording_shell=shells[4], memory_shell=shells[5],
+                     observing_shell=shells[6], **pins(shells), **built)
         atomic_write_bytes(dest / "toolchain/libexec/hirsel/hirsel-confine", confine.result(), mode=0o500)
     record = _shell_record(inputs, _compiler_digest(cli), *shells)
     atomic_write_bytes(dest / SHELL_INPUTS, canonical_json(record), mode=0o400)
@@ -672,6 +685,7 @@ def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, compiler: str, ar
     if sys.platform == "linux" and platform.machine() == "x86_64":
         _variant_shell(kit, "recording")
         _variant_shell(kit, "memory")
+        _variant_shell(kit, "observing")
     recorded = json.loads(_read_regular_nofollow(kit / "record.json"))["driver_digest"]
     if _compiler_digest(kit / "hirsel") != recorded:
         raise Refused(f"the published kit {key} does not match its record.json")
@@ -823,6 +837,7 @@ def pin_serving_helpers(kit: Path, helpers: Path, out: Path, *, root: Path = ROO
                  launcher_shell=_read_regular_nofollow(toolchain / "launcher-shell", max_bytes=64 << 20),
                  exec_runtime=exec_runtime, prof_shell=prof, recording_shell=_variant_shell(kit, "recording"),
                  memory_shell=_variant_shell(kit, "memory"),
+                 observing_shell=_variant_shell(kit, "observing"),
                  place_client=_read_regular_nofollow(toolchain / "libexec/hirsel/place-client", max_bytes=256 << 20),
                  serving_helpers=helpers)
     return out / "hirsel"

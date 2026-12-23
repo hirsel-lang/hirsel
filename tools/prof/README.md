@@ -168,31 +168,35 @@ the image's own symbols available. A mismatched candidate fails capture.
 
 ## Opt-in Linux observations
 
-Build a separate diagnostic task shell. In the ordinary assembly all
-`// @observe` lines remain comments and the profile sources are absent.
-The existing shell slots and workload grants stay the same. From the
-repository root, using the staged compiler and profiler shell above, run
+`hirsel prof run --tasks` links the kit's `toolchain/observing-shell`, which
+`tools/compiler-cycle kit` builds and stages for x86-64 Linux. In every other
+shell all `// @observe` lines remain comments and the profile sources are absent.
+To test a changed observing runtime without a full kit, use the staged compiler
+and profiler shell above and run this from the repository root:
 
 ```sh
 target/runtime-tools/host target/runtime-tools/driver direct runtime "$RT_BUILD" target/observe "$SEED" x86_64 --profile
 target/release-prof/hirsel self-host stage --prof-shell target/prof-shell \
-    --tasks-shell target/observe/sim.shell --out target/observer
+    --observing-shell target/observe/sim.shell --out target/observer
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" sources target/release-prof/toolchain/libexec/hirsel/prof \
     target/release-prof/hirsel tools/tests/prof-gate/spin target/observer/hirsel
 target/runtime-tools/host target/runtime-tools/driver --prof runtime "$RT_BUILD" markers target/observe target/observer/hirsel
 ```
 
-Use `aarch64` in place of `x86_64` for the ARM64 Linux shell. The fourth
+The stage takes an x86-64 Linux observing shell only. The fourth
 test argument activates the live native controls on x86-64. The first
 three exercise source validation and the automatic remark sidecar
 independently of runtime observations.
 
-With the diagnostic kit, `hirsel prof run PACKAGE --out run.hprof`
-supplies a private `HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to
-the child. Ambient settings cannot redirect the file. Guard marker calls
-with `if prof.enabled()`. `PACKAGE` must take `Tasks` and grant it in its
-manifest `program`, as `tools/prof/tests/markers` does. Without it `prof stages`
-says the stages were not observed. Use `prof stages run.hprof --json` to inspect
+`hirsel prof run PACKAGE --tasks --out run.hprof` supplies a private
+`HIRSEL_PROFILE` path and `HIRSEL_PROFILE_TASKS=1` to the child. Ambient
+settings cannot redirect the file. `prof exec APP --tasks` does the same for
+an executable already linked with this shell, and refuses any other before
+it starts. Guard marker calls with `if prof.enabled()`. `PACKAGE` must take
+`Tasks` and grant it in its manifest `program`, as
+`tools/prof/tests/markers` does. Without `--tasks`, `prof stages` says the
+stages were not observed.
+Use `prof stages run.hprof --json` to inspect
 intervals and counter totals, and `prof units run.hprof --json` for unit
 states and scheduling. The `markers` test exercises three local requests,
 three cross-Unit requests, exact allocation counts for marked operations

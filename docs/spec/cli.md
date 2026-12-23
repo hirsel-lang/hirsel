@@ -1801,6 +1801,8 @@ name before it writes anything.
 `if prof.enabled()` guards run and Tasks programs pass `core.prof` markers to the runtime
 (see [profiling](profiling.md)). It changes the build identity and is not built remotely.
 On Linux it also writes the debug file that `--report-frames` writes.
+`hirsel prof run --tasks` also links the runtime that records tasks. No build without
+that option links it.
 
 ### Structured execution
 

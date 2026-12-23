@@ -1435,7 +1435,7 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--release] [--entry DEFINITION] [--tasks | --mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
@@ -1460,7 +1460,7 @@ hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
 ```
 
 `prof run` builds the package (accepting `--release`, `--entry DEFINITION` and
-`--package-store DIR`), applies capture options (`--out`, `--mem`, `--pmu`,
+`--package-store DIR`), applies capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes` and `host.prof.mem_rate`), and forwards arguments after
 `--` to the program. Grants come from the package manifest. The native profiler
@@ -1469,10 +1469,9 @@ and refuses other `--set` keys such as
 `host.prof.recorder_bytes` and `host.prof.snapshot_after_ns` (exit 2 with
 `unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
 [sealed replay](profiling.md#tape-replay) of a recorded run and captures its tasks.
-Task capture of a live run and rolling capture (including `prof snapshot`) require a kit
-with a task-profiling runtime rather than the native `prof run`; see
-[rolling capture](profiling.md#rolling-capture) and
-[producer events](profiling.md#producer-events-and-retained-incidents).
+`prof run --tasks` captures the tasks of a live run on x86-64 Linux; see
+[task observations](profiling.md#task-host-stack-and-io-observations). `prof run`
+cannot start a [rolling capture](profiling.md#rolling-capture).
 For [the offline timeline](profiling.md#offline-timeline), `prof timeline`
 emits the plain version-1 timeline JSON object, `--json` wraps that object in an
 `{"exit_class":"ok","result":...}` envelope, and `prof view` embeds the plain
