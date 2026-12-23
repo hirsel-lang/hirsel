@@ -71,3 +71,221 @@ fn test_directories_leave_memory_for_the_tests() {
     let space = test_space(sized(Build, 2147483648, 1073741824))
     assert((space.count, space.size, space.inodes) == (0, 0, 0))
 }
+
+fn selected(epoch: u64, generation: String, previous: String, fenced: bool) -> Selection {
+    Selection(
+        epoch,
+        generation: clone(generation),
+        previous: clone(previous),
+        policy: "policy",
+        fenced,
+    )
+}
+
+fn staged(phase: String, epoch: u64, candidate: String, previous: String) -> Option[Journal] {
+    Some(Journal(
+        phase: clone(phase),
+        candidate: clone(candidate),
+        epoch,
+        previous: clone(previous),
+        policy: "policy",
+        cause: "",
+    ))
+}
+
+fn row(epoch: u64, generation: String, previous: String, at_ms: u64, cpu: u64) -> Qualification {
+    let pin = compute.session.Pin(worker: "alpha", run: "7", generation: clone(generation))
+    let mut reserved = fleet_resources.vector.zero()
+    reserved.cpu = cpu
+    Qualification(
+        candidate: clone(generation),
+        policy: "policy",
+        epoch,
+        previous: clone(previous),
+        at_ms,
+        reserved,
+        holder: "",
+        build_pin: clone(pin),
+        build_record: b"build",
+        test_record: b"test",
+        tests_passed: true,
+        test_pin: take pin,
+        wrong_role_refused: true,
+        depot_verified: true,
+        drained: false,
+    )
+}
+
+// (epoch, at_ms, reserved.cpu) of each row, in order of epoch.
+fn seen(rows: List[Qualification]) -> List[(u64, u64, u64)] {
+    let mut out: List[(u64, u64, u64)] = []
+    for q in rows {
+        list.push(mut out, (q.epoch, q.at_ms, q.reserved.cpu))
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+fn wanted(active: Selection, pending: Option[Journal]) -> List[(u64, String, bool)] {
+    let mut out: List[(u64, String, bool)] = []
+    for t in targets(active, pending) {
+        list.push(mut out, (t.epoch, clone(t.generation), t.fenced))
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+@test
+fn evidence_is_due_for_the_selection_and_its_next_candidate() -> Result[(), ()] {
+    let old = selected(4, "old", "older", false)
+    let shut = selected(4, "old", "older", true)
+    for phase in ["prepared", "refused"] {
+        assert(
+            wanted(old, staged(phase, 5, "new", "old")) == [(4, "old", false), (5, "new", false)],
+        )
+        assert(wanted(shut, staged(phase, 5, "new", "old")) == [(5, "new", true)])
+        assert(wanted(old, staged(phase, 5, "old", "old")) == [(4, "old", false)])
+        assert(wanted(shut, staged(phase, 5, "old", "old")) == [(5, "old", true)])
+        for epoch in [0u64, 4u64, 6u64] {
+            assert(wanted(old, staged(phase, epoch, "new", "old")) == [(4, "old", false)])
+        }
+        assert(wanted(old, staged(phase, 5, "new", "older")) == [(4, "old", false)])
+        assert(wanted(selected(0, "", "", true), staged(phase, 1, "new", "")) == [(1, "new", true)])
+    }
+    for phase in ["active", "drained", "aborted", "failed", "staging", ""] {
+        assert(wanted(old, staged(phase, 5, "new", "old")) == [(4, "old", false)])
+        assert(wanted(shut, staged(phase, 5, "new", "old")) == [])
+    }
+    assert(wanted(old, None) == [(4, "old", false)])
+    assert(wanted(shut, None) == [])
+    Ok(())
+}
+
+@test
+fn a_worker_replaces_only_its_own_generation() -> Result[(), ()] {
+    let old = selected(4, "old", "older", false)
+    let live = targets(old, staged("refused", 5, "new", "old"))
+    let t = 1000000u64
+    let held = row(4, "old", "older", t, 1)
+    let merged = scoped fn(
+        prior: List[Qualification],
+        made: List[Qualification],
+        now: u64,
+    ) -> Option[List[(u64, u64, u64)]] {
+        match merge(prior, made, live, "new", now) {
+            Some(take rows) => Some(seen(rows)),
+            None => None,
+        }
+    }
+    for (at, kept) in [(t + 29999, true), (t + 30000, false)] {
+        let made: List[Qualification] = [row(5, "new", "old", at, 2)]
+        let mut want: List[(u64, u64, u64)] = []
+        if kept {
+            list.push(mut want, (4, t, 1))
+        }
+        list.push(mut want, (5, at, 2))
+        assert(merged([clone(held)], made, at) == Some(take want))
+    }
+    let made: List[Qualification] = [row(5, "new", "old", t, 2)]
+    let before = row(5, "new", "old", t - 5000, 9)
+    assert(merged([clone(held), take before], made, t) == Some([(4, t, 1), (5, t, 2)]))
+    assert(merged([clone(held), clone(held)], made, t) == Some([(5, t, 2)]))
+    assert(merged([row(3, "old", "older", t, 1)], made, t) == Some([(5, t, 2)]))
+    assert(merged([row(4, "old", "", t, 1)], made, t) == Some([(5, t, 2)]))
+    let mut foreign = clone(held)
+    foreign.policy = "other"
+    assert(merged([take foreign], made, t) == Some([(5, t, 2)]))
+
+    let prior: List[Qualification] = [clone(held)]
+    assert(merged(prior, [], t) == None)
+    assert(merged(prior, [row(4, "new", "old", t, 2)], t) == None)
+    assert(merged(prior, [row(6, "new", "old", t, 2)], t) == None)
+    assert(merged(prior, [row(5, "new", "older", t, 2)], t) == None)
+    assert(merged(prior, [row(5, "new", "old", t + 1, 2)], t) == None)
+    assert(merged(prior, [clone(made[0]), clone(made[0])], t) == None)
+    let mut foreign = clone(made[0])
+    foreign.policy = "other"
+    assert(merged(prior, [take foreign], t) == None)
+
+    let mut drained = clone(made[0])
+    drained.drained = true
+    assert(merged(prior, [clone(drained)], t) == None)
+    let shut = targets(selected(4, "old", "older", true), staged("refused", 5, "new", "old"))
+    let rows = option.unwrap(merge(prior, [take drained], shut, "new", t))
+    assert(seen(rows) == [(5, t, 2)] && rows[0].drained)
+    Ok(())
+}
+
+type Writer: send {
+    d: Dir,
+    clock: Clock,
+    epoch: u64,
+    generation: String,
+    previous: String,
+    at_ms: u64,
+    cpu: u64,
+}
+
+fn write_row(take w: Writer) -> bool waits {
+    let made = row(w.epoch, w.generation, w.previous, w.at_ms, w.cpu)
+    option.is_some(publish(w.d, w.clock, w.generation, [take made]))
+}
+
+fn kept_rows(d: Dir) -> List[(u64, u64, u64)] waits {
+    seen(option.unwrap(record::[List[Qualification]](d, "qualification.json")))
+}
+
+fn put_json[T: codec](d: Dir, name: String, v: T) waits {
+    result.unwrap(std.file.replace(d, name, string.as_bytes(result.unwrap(std.json.text(v)))))
+}
+
+@test
+fn two_workers_share_one_evidence_file(
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let d = result.unwrap(std.dir.create_temp(parent, mut name))
+    let state = result.unwrap(std.dir.create_dir_all(d, "rollout"))
+    put_json(state, "active.json", selected(4, "old", "older", false))
+    put_json(state, "journal.json", option.unwrap(staged("prepared", 5, "new", "old")))
+    let mut last = 0u64
+    for i in 1u64 .. 13 {
+        let now = host.wall_ms(clock)
+        last = now
+        let a = Writer(d, clock, epoch: 4, generation: "old", previous: "older", at_ms: now, cpu: i)
+        let b = Writer(
+            d,
+            clock,
+            epoch: 5,
+            generation: "new",
+            previous: "old",
+            at_ms: now,
+            cpu: 100 + i,
+        )
+        let first = task.spawn(tasks, bytes 4194304, take a, write_row)
+        let second = task.spawn(tasks, bytes 4194304, take b, write_row)
+        assert(result.unwrap(task.join(take first)) && result.unwrap(task.join(take second)))
+        assert(kept_rows(d) == [(4, now, i), (5, now, 100 + i)])
+    }
+    let before = kept_rows(d)
+    let held = option.unwrap(exclusive(d, clock))
+    let next = row(5, "new", "old", host.wall_ms(clock), 200)
+    assert(option.is_none(publish(d, clock, "new", [clone(next)])))
+    assert(kept_rows(d) == before)
+    assert(result.is_ok(std.file.unlock(take held)))
+    assert(option.is_some(publish(d, clock, "new", [clone(next)])))
+    assert(kept_rows(d) == [(4, last, 12), (5, next.at_ms, 200)])
+
+    put_json(state, "active.json", selected(5, "new", "old", false))
+    assert(option.is_none(publish(d, clock, "old", [row(4, "old", "older", last, 13)])))
+    assert(kept_rows(d) == [(4, last, 12), (5, next.at_ms, 200)])
+    assert(option.is_some(publish(d, clock, "new", [row(5, "new", "old", last, 201)])))
+    assert(kept_rows(d) == [(5, last, 201)])
+    put_json(state, "active.json", selected(5, "new", "old", true))
+    assert(option.is_none(publish(d, clock, "new", [row(5, "new", "old", last, 202)])))
+    assert(kept_rows(d) == [(5, last, 201)])
+    result.unwrap(std.dir.remove_all(parent, name))
+    Ok(())
+}

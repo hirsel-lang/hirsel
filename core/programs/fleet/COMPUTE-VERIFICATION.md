@@ -122,12 +122,14 @@ A connected peer may report only its own name, node and current incarnation.
 The service unit mounts Linux load average, memory and CPU pressure files read-only
 under `STATE/fleet`. The worker reads `capacity.json` as `Allocation` there and checks
 catalog enrollment and Journal readiness. The trusted job broker supplies
-`qualification.json` as `Qualification` in the same directory. It must bind each
+`qualification.json` as `List[Qualification]` in the same directory, with at most one row
+for the active selection and one for the candidate that may replace it. It must bind each
 launcher record to the matching pinned attempt before reporting the result. A test
 process may exit successfully with failing tests, so the broker must also verify the
 test result. Only the broker can attest the wrong-role refusal, Depot verification,
 reserved resources, shield holder and drain. Missing or expired evidence confers
-no rollout authority.
+no rollout authority. One process writes every row of a generation, so `reserved` counts
+once for each generation and the sum must equal the sample's.
 
 The Fleet node writes its current incarnation as decimal text to `incarnation` in the
 same directory. The Compute worker uses that number as its pin's `run` and exits when it
@@ -135,10 +137,27 @@ changes, so evidence from an earlier incarnation never carries over.
 
 Mount the operator's single generation directory read-only at both
 `STATE/fleet/rollout` on workers and `STATE/identity/rollout` on the controller.
-The active selection and prepared journal are read separately. The controller
-matches the prior selection and next epoch before writing
-`/run/hirsel-fleet-feeds/proofs/<candidate>/worker-<name>.json`. A receipt expires
-at the earlier of six seconds after sampling and thirty seconds after qualification.
+The active selection and journal are read separately. The controller writes
+`/run/hirsel-fleet-feeds/proofs/<candidate>/worker-<name>.json` for each of these that
+has its own evidence:
+
+- The active selection, while it is unfenced. The journal plays no part, so receipts
+  continue between writing the selection and reconciling the journal.
+- A candidate whose journal phase is `prepared` or `refused`, whose epoch follows the
+  active one and whose previous generation is the active one. If the active selection
+  is fenced, the evidence must also show that it drained. No other phase is eligible.
+  A candidate of the active generation itself is ignored until that selection is fenced.
+
+Evidence counts only for the exact candidate, epoch, previous generation and policy it
+names, and the policy must be the controller's. The same generation at another epoch needs
+its own evidence. A receipt expires at the earlier of six seconds after sampling and thirty
+seconds after qualification. It is never extended: the next one needs a new sample and
+current evidence.
+
+Its `workers` holds one pin, the `worker`, `run` and `generation` that the build and test
+evidence share. `run` is the node's Fleet incarnation in decimal. It changes when the Fleet
+node restarts, not when only the Compute worker process does.
+
 The coordinator supplies `STATE/identity/totals.json` as `Totals` for the active
 generation. A stale snapshot stops dashboard publication. All these JSON records
 use `std.json.typed`. The service binds the controller's `identity/feeds` to

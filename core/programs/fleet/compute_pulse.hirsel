@@ -58,7 +58,7 @@ pub type Pulse: codec {
     incarnation: u64,
     generation: String,
     sample: feed.Sample,
-    proof: Option[Qualification]
+    proofs: List[Qualification]
 }
 
 pub type Receipt: codec {
@@ -75,7 +75,8 @@ pub type Receipt: codec {
     depot_verified: bool,
     ready: bool,
     shielded: bool,
-    drained: bool
+    drained: bool,
+    workers: List[compute.session.Pin]
 }
 
 fn read_record[T: codec](d: Dir, path: String) -> Option[T] waits {
@@ -166,31 +167,104 @@ fn confirmed(record: Bytes, role: u64) -> bool {
         && list.slice(record, 24, 26) == b"11"
 }
 
-pub fn receipt(p: Pulse, j: Journal, active: Selection, now: u64) -> Option[Receipt] {
-    let Some(q) = view p.proof else {
+// One activation. A generation selected again at another epoch is another binding.
+type Binding {
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    drain: bool
+}
+
+fn binding(
+    candidate: String,
+    policy: String,
+    epoch: u64,
+    previous: String,
+    drain: bool,
+) -> Option[Binding] {
+    if epoch == 0
+        || !compute.session.digest(candidate)
+        || !compute.session.digest(policy)
+        || (previous != "" && !compute.session.digest(previous)) {
         return None
     }
-    let build_ok = confirmed(q.build_record, 1) || confirmed(q.build_record, 3)
-    let test_ok = confirmed(q.test_record, 2) && q.tests_passed
-    if q.holder != ""
-        || q.reserved != p.sample.reserved
-        || !build_ok
-        || !test_ok
-        || p.generation != active.generation
-        || j.phase != "prepared"
+    Some(Binding(
+        candidate: clone(candidate),
+        policy: clone(policy),
+        epoch,
+        previous: clone(previous),
+        drain,
+    ))
+}
+
+fn serving(active: Selection) -> Option[Binding] {
+    if active.fenced {
+        return None
+    }
+    binding(active.generation, active.policy, active.epoch, active.previous, false)
+}
+
+fn contending(pending: Option[Journal], active: Selection) -> Option[Binding] {
+    let Some(j) = view pending else {
+        return None
+    }
+    if (j.phase != "prepared" && j.phase != "refused")
         || j.epoch == 0
         || active.epoch != j.epoch - 1
         || active.generation != j.previous
-        || !compute.session.digest(j.candidate)
-        || !compute.session.digest(j.policy)
-        || (j.previous != "" && !compute.session.digest(j.previous))
-        || q.candidate != j.candidate
-        || q.policy != j.policy
-        || q.previous != j.previous
-        || q.epoch != j.epoch
-        || q.at_ms == 0
-        || q.at_ms > now
-        || now - q.at_ms >= 30000
+        || !active.fenced && j.candidate == active.generation {
+        return None
+    }
+    binding(j.candidate, j.policy, j.epoch, j.previous, active.fenced)
+}
+
+fn bound(q: Qualification, b: Binding) -> bool {
+    q.candidate == b.candidate
+        && q.policy == b.policy
+        && q.epoch == b.epoch
+        && q.previous == b.previous
+}
+
+fn fresh(q: Qualification, now: u64) -> bool {
+    q.at_ms > 0 && q.at_ms <= now && now - q.at_ms < 30000
+}
+
+// One process writes every row of its generation, so those rows report the
+// same reservation and it counts once.
+fn occupancy(rows: List[Qualification]) -> Option[fleet_resources.vector.Vector] {
+    let mut sum = fleet_resources.vector.zero()
+    let mut seen: Map[String, fleet_resources.vector.Vector] = map.new()
+    for q in rows {
+        if let Some(held) = map.get(seen, q.candidate) {
+            if held != q.reserved {
+                return None
+            }
+            continue
+        }
+        sum = fleet_resources.vector.add(sum, q.reserved)?
+        map.insert(mut seen, clone(q.candidate), q.reserved)
+    }
+    Some(sum)
+}
+
+fn receipt(p: Pulse, b: Binding, now: u64) -> Option[Receipt] {
+    let mut found: Option[Qualification] = None
+    for row in p.proofs {
+        if bound(row, b) {
+            if option.is_some(found) {
+                return None
+            }
+            found = Some(clone(row))
+        }
+    }
+    let q = found?
+    let build_ok = confirmed(q.build_record, 1) || confirmed(q.build_record, 3)
+    let test_ok = confirmed(q.test_record, 2) && q.tests_passed
+    if q.holder != ""
+        || !build_ok
+        || !test_ok
+        || !fresh(q, now)
         || !current(p, now)
         || !feed.label(p.sample.name)
         || p.incarnation == 0
@@ -198,22 +272,22 @@ pub fn receipt(p: Pulse, j: Journal, active: Selection, now: u64) -> Option[Rece
         || p.sample.reason != ""
         || !q.wrong_role_refused
         || !q.depot_verified
-        || active.fenced && !q.drained {
+        || b.drain && !q.drained {
         return None
     }
     for pin in [clone(q.build_pin), clone(q.test_pin)] {
         if pin.worker != p.sample.name
-            || pin.generation != j.candidate
+            || pin.generation != b.candidate
             || pin.run != "\(p.incarnation)" {
             return None
         }
     }
     Some(Receipt(
         role: "worker-\(p.sample.name)",
-        candidate: clone(j.candidate),
-        policy: clone(j.policy),
-        epoch: j.epoch,
-        previous: clone(j.previous),
+        candidate: clone(b.candidate),
+        policy: clone(b.policy),
+        epoch: b.epoch,
+        previous: clone(b.previous),
         at_ms: q.at_ms,
         expires_ms: order.min(
             int.checked_add(q.at_ms, 30000)?,
@@ -226,7 +300,36 @@ pub fn receipt(p: Pulse, j: Journal, active: Selection, now: u64) -> Option[Rece
         ready: true,
         shielded: false,
         drained: q.drained,
+        workers: [clone(q.build_pin)],
     ))
+}
+
+// The active selection and an eligible candidate each need their own evidence.
+pub fn receipts(
+    p: Pulse,
+    pending: Option[Journal],
+    active: Selection,
+    policy: String,
+    now: u64,
+) -> List[Receipt] {
+    let mut out: List[Receipt] = []
+    if p.generation != active.generation
+        || list.len(p.proofs) > 2
+        || occupancy(p.proofs) != Some(p.sample.reserved) {
+        return take out
+    }
+    for next in [contending(pending, active), serving(active)] {
+        let Some(b) = view next else {
+            continue
+        }
+        if b.policy != policy {
+            continue
+        }
+        if let Some(take r) = receipt(p, b, now) {
+            list.push(mut out, take r)
+        }
+    }
+    take out
 }
 
 pub opaque type Reporter {
@@ -388,12 +491,8 @@ fn publish(
         let Some(take row) = feed.worker(p.sample, owner.build, owner.test_cost) else {
             continue
         }
-        if let Some(j) = view pending {
-            if j.policy == cfg.policy {
-                if let Some(r) = receipt(p, j, active, now) {
-                    publish_receipt(out, r)?
-                }
-            }
+        for r in receipts(p, pending, active, cfg.policy, now) {
+            publish_receipt(out, r)?
         }
         if p.generation == active.generation && !active.fenced {
             list.push(mut hosts, take row)
@@ -557,32 +656,45 @@ fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option
     used.memory_bytes = total - free
     let mut margin = grant.funded
     margin.memory_bytes = order.min(free, margin.memory_bytes)
-    let proof = read_record::[Qualification](d, "qualification.json")
-    let (reserved, holder) = match view proof {
-        Some(q) => (q.reserved, clone(q.holder)),
-        None => (fleet_resources.vector.zero(), ""),
+    let pending = read_record::[Journal](d, "rollout/journal.json")
+    let live: List[Option[Binding]] = [contending(pending, active), serving(active)]
+    let mut proofs: List[Qualification] = []
+    let mut holder = ""
+    let mut qualified = false
+    let rows = option.unwrap_or(read_record::[List[Qualification]](d, "qualification.json"), [])
+    if list.len(rows) <= 2 {
+        for q in rows {
+            let wanted = list.any(
+                live,
+                scoped fn(b: Option[Binding]) -> bool {
+                    match view b {
+                        Some(known) => bound(q, known),
+                        None => false,
+                    }
+                },
+            )
+            if !wanted || !fresh(q, now) {
+                continue
+            }
+            if holder == "" {
+                holder = clone(q.holder)
+            }
+            qualified = qualified
+                || q.build_pin.generation == q.candidate
+                    && q.test_pin.generation == q.candidate
+                    && q.build_pin.worker == grant.name
+                    && q.test_pin.worker == grant.name
+                    && q.build_pin.run == "\(incarnation)"
+                    && q.test_pin.run == "\(incarnation)"
+                    && (confirmed(q.build_record, 1) || confirmed(q.build_record, 3))
+                    && confirmed(q.test_record, 2)
+                    && q.tests_passed
+                    && q.depot_verified
+                    && q.wrong_role_refused
+            list.push(mut proofs, clone(q))
+        }
     }
-    let qualified = match view proof {
-        Some(
-            q,
-        ) => q.at_ms > 0
-            && q.at_ms <= now
-            && now - q.at_ms < 30000
-            && q.build_pin.generation == q.candidate
-            && q.test_pin.generation == q.candidate
-            && compute.session.digest(q.candidate)
-            && compute.session.digest(q.policy)
-            && q.build_pin.worker == grant.name
-            && q.test_pin.worker == grant.name
-            && q.build_pin.run == "\(incarnation)"
-            && q.test_pin.run == "\(incarnation)"
-            && (confirmed(q.build_record, 1) || confirmed(q.build_record, 3))
-            && confirmed(q.test_record, 2)
-            && q.tests_passed
-            && q.depot_verified
-            && q.wrong_role_refused,
-        None => false,
-    }
+    let reserved = occupancy(proofs)?
     let reason = if !ready {
         "catalog unavailable"
     } else if active.fenced && !qualified {
@@ -611,6 +723,6 @@ fn measure(d: Dir, node: u64, incarnation: u64, ready: bool, now: u64) -> Option
         incarnation,
         generation: clone(active.generation),
         sample: take sample,
-        proof: take proof,
+        proofs: take proofs,
     ))
 }

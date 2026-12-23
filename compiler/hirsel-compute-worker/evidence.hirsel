@@ -346,30 +346,140 @@ fn incarnation(d: Dir) -> Option[u64] waits {
     Some(run)
 }
 
-fn active(d: Dir) -> Option[Selection] waits {
+fn chosen(d: Dir) -> Option[Selection] waits {
     if let Error(NotFound) = host.stat(d, "rollout/active.json") {
         return Some(Selection(epoch: 0, generation: "", previous: "", policy: "", fenced: true))
     }
     record::[Selection](d, "rollout/active.json")
 }
 
-// The rollout this worker's generation is a candidate of, or already serves.
-fn rollout(d: Dir, generation: String, now: Selection) -> Option[Selection] waits {
-    if let Some(j) = record::[Journal](d, "rollout/journal.json") {
-        if j.phase == "prepared" && j.candidate == generation {
-            return Some(Selection(
-                epoch: j.epoch,
-                generation: clone(j.candidate),
-                previous: clone(j.previous),
-                policy: clone(j.policy),
-                fenced: now.fenced,
-            ))
+fn same(a: Selection, b: Selection) -> bool {
+    a.epoch == b.epoch
+        && a.generation == b.generation
+        && a.previous == b.previous
+        && a.policy == b.policy
+}
+
+// What Fleet accepts evidence for: the unfenced selection and the candidate
+// that may replace it. The selection's own generation may follow it only once
+// it is fenced. A candidate carries whether its predecessor is fenced.
+fn targets(active: Selection, pending: Option[Journal]) -> List[Selection] {
+    let mut out: List[Selection] = []
+    if !active.fenced && active.epoch != 0 {
+        list.push(mut out, clone(active))
+    }
+    if let Some(j) = view pending {
+        if (j.phase == "prepared" || j.phase == "refused")
+            && j.epoch != 0
+            && j.epoch - 1 == active.epoch
+            && j.previous == active.generation
+            && (active.fenced || j.candidate != active.generation) {
+            list.push(
+                mut out,
+                Selection(
+                    epoch: j.epoch,
+                    generation: clone(j.candidate),
+                    previous: clone(j.previous),
+                    policy: clone(j.policy),
+                    fenced: active.fenced,
+                ),
+            )
         }
     }
-    if now.generation == generation {
-        return Some(clone(now))
+    take out
+}
+
+fn rollout(d: Dir) -> Option[List[Selection]] waits {
+    let active = chosen(d)?
+    Some(targets(active, record::[Journal](d, "rollout/journal.json")))
+}
+
+fn about(q: Qualification) -> Selection {
+    Selection(
+        epoch: q.epoch,
+        generation: clone(q.candidate),
+        previous: clone(q.previous),
+        policy: clone(q.policy),
+        fenced: false,
+    )
+}
+
+fn named(rows: List[Qualification], t: Selection) -> u64 {
+    let mut n = 0u64
+    for q in rows {
+        if same(about(q), t) {
+            n += 1
+        }
+    }
+    n
+}
+
+// This process speaks for its own generation only. Another generation's row
+// keeps its own time and goes once it is stale or no longer wanted. The fence
+// can lift while the broker answers, and then the drain it saw proves nothing.
+fn merge(
+    prior: List[Qualification],
+    made: List[Qualification],
+    live: List[Selection],
+    generation: String,
+    now: u64,
+) -> Option[List[Qualification]] {
+    let mut out: List[Qualification] = []
+    for t in live {
+        let own = t.generation == generation
+        let rows = if own {
+            made
+        } else {
+            prior
+        }
+        if named(rows, t) != 1 {
+            continue
+        }
+        for q in rows {
+            if own && q.drained && !t.fenced {
+                continue
+            }
+            if same(about(q), t) && q.at_ms <= now && now - q.at_ms < 30000 {
+                list.push(mut out, clone(q))
+            }
+        }
+    }
+    if !list.any(
+        out,
+        scoped fn(q: Qualification) -> bool {
+            q.candidate == generation
+        },
+    ) {
+        return None
+    }
+    Some(take out)
+}
+
+fn exclusive(d: Dir, c: Clock) -> Option[std.file.Lock] waits {
+    let mut file = result.ok(std.file.open(d, "qualification.lock", Append))?
+    for _ in 0u64 .. 50 {
+        match std.file.try_lock(take file) {
+            Ok(take held) => return Some(take held),
+            Error(Held(take back)) => {
+                file = take back
+            },
+            Error(_) => return None,
+        }
+        std.clock.sleep_ns(c, 20000000)
     }
     None
+}
+
+// The rollout can move while the broker answers, so it is read again here.
+fn publish(d: Dir, c: Clock, generation: String, made: List[Qualification]) -> Option[()] waits {
+    let held = exclusive(d, c)?
+    let live = rollout(d)?
+    let prior = option.unwrap_or(record::[List[Qualification]](d, "qualification.json"), [])
+    let rows = merge(prior, made, live, generation, host.wall_ms(c))?
+    let raw = result.ok(std.json.text(rows))?
+    let wrote = std.file.replace(d, "qualification.json", string.as_bytes(raw))
+    let _ = std.file.unlock(take held)
+    result.ok(take wrote)
 }
 
 // Writes nothing unless every fact is present, so a missing one goes stale.
@@ -377,34 +487,50 @@ fn qualify(r: Report) -> Option[()] waits {
     let (reply, answer_rx): (Sender[Known], Receiver[Known]) = channel.new(1)
     result.ok(channel.send(r.up, Inspect(take reply)))?
     let known = result.ok(channel.receive(answer_rx))?
-    let selected = active(r.feed)?
-    let target = rollout(r.feed, r.ready.pin.generation, selected)?
-    let (cordoned, drained) = shield(r.broker, target.fenced && !known.busy)?
+    let generation = view r.ready.pin.generation
+    let mut wanted: List[Selection] = []
+    let mut fenced = false
+    for t in rollout(r.feed)? {
+        if t.generation == generation {
+            fenced = fenced || t.fenced
+            list.push(mut wanted, clone(t))
+        }
+    }
+    if list.is_empty(wanted) {
+        return None
+    }
+    let (cordoned, drained) = shield(r.broker, fenced && !known.busy)?
     let build_record = retained(r.broker, known.build)?
     let test_record = retained(r.broker, known.test)?
-    let q = Qualification(
-        candidate: clone(target.generation),
-        policy: clone(target.policy),
-        epoch: target.epoch,
-        previous: clone(target.previous),
-        at_ms: host.wall_ms(r.broker.clock),
-        reserved: known.reserved,
-        holder: if cordoned {
-            "cordon"
-        } else {
-            ""
-        },
-        build_pin: clone(r.ready.pin),
-        build_record: take build_record,
-        test_record: take test_record,
-        tests_passed: known.tests_passed,
-        test_pin: clone(r.ready.pin),
-        wrong_role_refused: known.refused,
-        depot_verified: known.depot,
-        drained,
-    )
-    let raw = result.ok(std.json.text(q))?
-    result.ok(std.file.replace(r.feed, "qualification.json", string.as_bytes(raw)))
+    let at_ms = host.wall_ms(r.broker.clock)
+    let mut made: List[Qualification] = []
+    for t in wanted {
+        list.push(
+            mut made,
+            Qualification(
+                candidate: clone(t.generation),
+                policy: clone(t.policy),
+                epoch: t.epoch,
+                previous: clone(t.previous),
+                at_ms,
+                reserved: known.reserved,
+                holder: if cordoned {
+                    "cordon"
+                } else {
+                    ""
+                },
+                build_pin: clone(r.ready.pin),
+                build_record: clone(build_record),
+                test_record: clone(test_record),
+                tests_passed: known.tests_passed,
+                test_pin: clone(r.ready.pin),
+                wrong_role_refused: known.refused,
+                depot_verified: known.depot,
+                drained,
+            ),
+        )
+    }
+    publish(r.feed, r.broker.clock, generation, made)
 }
 
 fn current(r: Report) -> bool waits {

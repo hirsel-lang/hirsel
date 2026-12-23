@@ -64,8 +64,21 @@ the broker client. Startup requires an uncordoned broker and an exclusive custod
 
 ## Evidence
 
-Every five seconds the worker writes `qualification.json`, or nothing if any fact is
-missing. Fleet then sees the old one expire.
+`qualification.json` holds a list with one row for each activation that needs evidence:
+
+* the active selection, while it is unfenced.
+* a `prepared` or `refused` candidate that follows it, with the next epoch and the active
+  generation as its previous one. If it is the active generation again, it counts only once
+  that selection is fenced.
+
+A row belongs to one candidate, epoch, previous generation and policy. Activation changes
+none of these, so a candidate's row stays good when it becomes the selection.
+
+Every five seconds the worker replaces the rows for its own generation, or writes nothing if
+any fact is missing. Fleet then sees the old ones expire. Workers of two generations can
+share the file. Each takes `qualification.lock`, reads the rollout and the file again, and
+keeps the other generation's row, with its own time, while that row is wanted and less than
+30 seconds old. The lock is never held across a broker call and ends with its process.
 
 * `build_record` and `test_record` are the broker's current copies of the launcher's
   records, for attempts this process ran itself.
@@ -73,8 +86,11 @@ missing. Fleet then sees the old one expire.
 * `wrong_role_refused` means the build role drained an accepted test request without
   publishing it. The worker makes this probe itself, once, on a passing test that follows
   a verified build.
-* `drained` means the exclusive lease was free with nothing in flight, while the active
-  selection is fenced.
+* `drained` means the exclusive lease was free with nothing in flight. Only the candidate's
+  own worker asks, and only while the selection it replaces is fenced. If the fence lifts
+  before the row is written, the row is dropped.
 
 The pin's `run` is the node's Fleet incarnation, and the worker exits when that changes.
-Restarting it discards its evidence, so run a build and a test again.
+Restarting it discards its evidence, so run a build and a test again. The broker keeps the
+old records, but they name an earlier process's attempts. Until the new ones pass, receipts
+for that worker lapse, including those of the active selection.
