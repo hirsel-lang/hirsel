@@ -2061,11 +2061,13 @@ them. Nothing else under the cache is Hirsel's.
 
 `hirsel cache stats [--json]` reports the files and their bytes in `native-build-cache`
 (under `store`), `packages`, `guest-archives` and the test pass cache (`test-passes`).
-`hirsel cache gc [--max-bytes N | --capacity N]` evicts sealed build packs from
-`native-build-cache` until the whole directory fits its capacity, then files from
-`guest-archives` until that directory fits 10 GiB. Each goes oldest written first,
-since a read records no use. It prints, for each directory, the bytes and files freed
-and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
+`hirsel cache gc [--max-bytes N | --capacity N]` first removes the files of the saved history
+that no index names and that are over an hour older than the last save. It holds the store's
+lock for a few thousand files at a time, and leaves a history alone when one of its indexes
+cannot be read. It then evicts sealed build packs from `native-build-cache` until the whole
+directory fits its capacity, then files from `guest-archives` until that directory fits
+10 GiB. Each goes oldest written first, since a read records no use. It prints, for each
+directory, the bytes and files freed and the bytes kept, and says when the kept bytes still exceed the limit: only packs and
 archives are evicted, never the store's `FORMAT`, lookup counts, locks or temporary
 files. Sizes are file sizes, as in `cache stats`.
 The capacity is the one `native-build-cache/FORMAT` records, 20 GiB in a new store.

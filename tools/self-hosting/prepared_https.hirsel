@@ -1318,7 +1318,8 @@ pub opaque type Revision: codec {
     members: List[Blob]
 }
 
-type HistoryIndex = (u64, List[Revision])
+// The bytes that both indexes name, the shard the next save cleans, and the rows, newest first.
+type HistoryIndex = (u64, u64, List[Revision])
 
 type Objects = Map[Inline[u8, 32], Bytes]
 
@@ -1330,26 +1331,28 @@ const HISTORY_OBJECT_BYTES: u64 = 67108864
 
 const MAX_PROOF_BYTES: u64 = 134217728
 
-const SWEEP_BATCH_LIMIT: u64 = 64
-
 pub fn member_pages(code: native.Session) -> List[Bytes] {
     native.checkpoint_pages(code, HISTORY_OBJECT_BYTES - 1024)
 }
 
 fn history_scope() -> Bytes {
-    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v7"))
+    cache_auth
+        .inline32_to_bytes(std.sha256.hash(string.as_bytes("hirsel.direct.\(self_host.HISTORY)")))
 }
 
 fn parse_scope() -> Bytes {
-    cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.parse.units.v1"))
+    cache_auth
+        .inline32_to_bytes(std.sha256.hash(string.as_bytes("hirsel.parse.\(self_host.HISTORY)")))
 }
 
 fn blob_name(hash: Inline[u8, 32]) -> String {
-    "direct-\(std.sha256.hex_of(hash)).hpack"
+    let hex = std.sha256.hex_of(hash)
+    "\(string.slice(hex, 0, 2))/direct-\(hex).hpack"
 }
 
 fn parse_blob_name(hash: Inline[u8, 32]) -> String {
-    "parse-\(std.sha256.hex_of(hash)).hpack"
+    let hex = std.sha256.hex_of(hash)
+    "\(string.slice(hex, 0, 2))/parse-\(hex).hpack"
 }
 
 // Publishing keeps an object already at its address, so a damaged one is dropped here for the
@@ -1415,28 +1418,23 @@ fn object_exists(dir: Dir, name: String) -> bool waits {
     false
 }
 
-fn history_index(store: self_host.BuildCache, reading: bool) -> List[Revision] waits {
-    let mut untimed = compile_stats.sections(false)
-    read_index(store, reading, mut untimed)
-}
-
 fn read_index(
     store: self_host.BuildCache,
     reading: bool,
     mut timed: compile_stats.Sections,
-) -> List[Revision] waits {
+) -> (u64, List[Revision]) waits {
     let Some(take raw) = open_record(store, INDEX_NAME, history_scope()) else {
-        return []
+        return (0, [])
     }
     let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    let Ok((total, take rows)) = std.codec.decode(codec, raw) else {
-        return []
+    let Ok((total, shard, take rows)) = std.codec.decode(codec, raw) else {
+        return (0, [])
     }
     compile_stats.handled(mut timed, list.len(rows), list.len(raw))
     if reading && total > store.capacity {
-        return []
+        return (0, [])
     }
-    take rows
+    (shard, take rows)
 }
 
 // Two checks may lend each other proofs when their identities start with the same digest.
@@ -1455,7 +1453,7 @@ pub fn revisions(
     let mut lent: List[Revision] = []
     let checker = list.slice(identity, 0, CHECKER_BYTES)
     compile_stats.enter(mut timed)
-    let take all = read_index(store, true, mut timed)
+    let (_, take all) = read_index(store, true, mut timed)
     compile_stats.leave(mut timed, "history_read")
     for take row in all {
         if row.identity == identity {
@@ -1787,47 +1785,18 @@ fn write_record(
         data,
         cache_auth.MAX_PACK_BYTES,
     )?
-    publish_unsynced(dir, clone(name), sealed)
+    publish_object(dir, clone(name), sealed)
 }
 
-// A pack or saved parse under its content's name, or a parse index that `PARSE_INDEX` replaced.
-fn swept_name(name: String) -> bool {
-    if !string.ends_with(name, ".hpack") {
-        return false
-    }
-    let stem = string.slice(name, 0, string.byte_len(name) - 6)
-    if string.starts_with(stem, "parse-index-") {
-        return string.byte_len(stem) == 28
-    }
-    let at = if string.starts_with(stem, "direct-") {
-        7u64
-    } else if string.starts_with(stem, "parse-") {
-        6u64
-    } else {
-        return false
-    }
-    string.byte_len(stem) == at + 64
-        && option.is_some(self_host.hex_decode_32(string.slice(stem, at, at + 64)))
-}
-
-fn sweep_objects(dir: Dir, live: Map[String, bool]) -> Result[(), String] waits {
-    let mut files: List[std.dir.Entry] = []
-    std.dir.list(dir, mut files, None) ?=> |_| "cannot list native packs"
-    let mut swept = 0u64
-    for file in files {
-        if swept >= SWEEP_BATCH_LIMIT {
-            break
-        }
-        let name = view file.name
-        if let File = file.kind && !map.contains(live, name) && swept_name(name) {
-            match std.file.remove(dir, clone(name)) {
-                Ok(()) | Error(NotFound) => {},
-                Error(_) => return Error("cannot reclaim \(name)"),
-            }
-            swept += 1
+// Makes the shard folder that `name` starts with, if it has one.
+fn publish_object(dir: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    if let Some((shard, _)) = string.split_once(name, "/") {
+        match private_dir(dir, shard) {
+            Ok(()) | Error(Exists) => {},
+            Error(_) => return Error("cannot create cache shard \(shard)"),
         }
     }
-    Ok(())
+    publish_unsynced(dir, name, data)
 }
 
 fn same_revision(a: Revision, b: Revision) -> bool {

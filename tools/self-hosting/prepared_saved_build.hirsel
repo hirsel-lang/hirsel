@@ -177,12 +177,21 @@ fn component_pages(mut objects: Objects, state: standalone.ComponentState) -> Li
 
 const PARSE_INDEX: String = "parse-index.hpack"
 
-fn read_parse_index(store: self_host.BuildCache) -> List[check.ParseRow] waits {
+// None when there is an index that this process cannot read.
+fn read_parse_index(store: self_host.BuildCache) -> Option[List[check.ParseRow]] waits {
     let Some(take raw) = open_record_in(store, parse_scope(), PARSE_INDEX, parse_scope()) else {
-        return []
+        let path = "\(self_host.history_rel(store))/\(PARSE_INDEX)"
+        return if let Error(NotFound) = host.stat(store.workspace, path) {
+            Some([])
+        } else {
+            None
+        }
     }
     let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
-    result.unwrap_or(std.codec.decode(codec, raw), [])
+    match std.codec.decode(codec, raw) {
+        Ok(take rows) => Some(take rows),
+        Error(_) => None,
+    }
 }
 
 fn charge_parses(mut live: Map[String, bool], rows: List[check.ParseRow]) -> u64 {
@@ -200,7 +209,7 @@ pub fn load_parse_cache(
     identity: Bytes,
 ) -> check.UnitParseCache waits {
     let mut cache = check.empty_parse_cache()
-    for (pin, files) in read_parse_index(store) {
+    for (pin, files) in option.unwrap_or(read_parse_index(store), []) {
         if pin != identity {
             continue
         }
@@ -229,7 +238,7 @@ fn write_parse_record(
     let Ok(sealed) = cache_auth.seal_record(store.master, parse_scope(), key, data, limit) else {
         return false
     }
-    result.is_ok(publish_unsynced(dir, name, sealed))
+    result.is_ok(publish_object(dir, name, sealed))
 }
 
 // Another process may have dropped a page since this one loaded it, so a page in use is
@@ -242,7 +251,7 @@ fn write_parses(
     made: List[(check.ParseFile, check.ParsePage)],
     mut timed: compile_stats.Sections,
 ) waits {
-    let mut rows = read_parse_index(store)
+    let mut rows = option.unwrap_or(read_parse_index(store), [])
     let mut files: List[check.ParseFile] = list.with_capacity(list.len(made))
     for (file, _) in made {
         list.push(mut files, file)
@@ -310,6 +319,294 @@ pub fn save_parse_cache(
     self_host.release_lock(take lock)
 }
 
+const SHARDS: u64 = 256
+
+// What one save spends at most on removing files that earlier saves left.
+const DROPPED_FILES: u64 = 1024
+
+const STRAY_FILES: u64 = 64
+
+const RETIRED_FILES: u64 = 256
+
+// Far longer than a save takes from its first file to its index.
+const STRAY_AGE_NS: i64 = 3_600_000_000_000
+
+// How long after its last save another version's history still counts as in use.
+const RETIRED_AGE_NS: i64 = 86_400_000_000_000
+
+type Found {
+    name: String,
+    file: bool,
+    folder: bool,
+}
+
+// Up to `limit` entries below `at`, in the host's order and without reading the rest.
+fn some_entries(dir: Dir, at: String, limit: u64) -> List[Found] waits {
+    let mut found: List[Found] = []
+    let Ok(take handle) = host.entries(dir, Some(clone(at))) else {
+        return take found
+    }
+    let mut handle = take handle
+    let mut buf: Bytes = list.with_capacity(16384)
+    while list.len(found) < limit {
+        let count = result.unwrap_or(host.next_entries(mut handle, mut buf), 0)
+        if count == 0 {
+            break
+        }
+        let mut offset = 0u64
+        for _ in 0 .. count {
+            let size: u16 = list.word_le(buf, offset + 1)
+            let from = offset + 3
+            let kind = buf[offset]
+            offset = from + int.widen(size)
+            if let Some(
+                name,
+            ) = string.view_utf8(list.slice(buf, from, offset)) && list.len(found) < limit {
+                list.push(
+                    mut found,
+                    Found(name: string.from(name), file: kind == 0, folder: kind == 1),
+                )
+            }
+        }
+        list.clear(mut buf)
+    }
+    take found
+}
+
+fn drop_files(dir: Dir, dropped: List[Revision], live: Map[String, bool]) waits {
+    let mut gone: Map[String, bool] = map.new()
+    for row in dropped {
+        let _ = charge_revision(mut gone, row)
+    }
+    let mut room = DROPPED_FILES
+    for (name, _) in gone {
+        if room > 0 && !map.contains(live, name) {
+            let _ = std.file.remove(dir, clone(name))
+            room -= 1
+        }
+    }
+}
+
+fn modified(dir: Dir, path: String) -> Option[i64] waits {
+    match host.stat(dir, path) {
+        Ok(stat) => Some(stat.modified_ns),
+        Error(_) => None,
+    }
+}
+
+// Saves that were stopped and rows past `DROPPED_FILES` leave files behind. Each save looks at
+// the next shard, so that none lists the whole history.
+fn clean_shard(dir: Dir, shard: u64, live: Map[String, bool]) waits {
+    let Some(now) = modified(dir, INDEX_NAME) else {
+        return
+    }
+    let digits = "0123456789abcdef"
+    let at = "\(string.slice(digits, shard / 16, shard / 16 + 1))\(string.slice(digits, shard % 16, shard % 16 + 1))"
+    let mut room = STRAY_FILES
+    for file in some_entries(dir, clone(at), int.U64_MAX) {
+        let name = "\(at)/\(file.name)"
+        if room == 0 || !file.file || map.contains(live, name) {
+            continue
+        }
+        if let Some(then) = modified(dir, clone(name)) && then < now - STRAY_AGE_NS {
+            let _ = std.file.remove(dir, name)
+            room -= 1
+        }
+    }
+}
+
+// Empties the histories of kits with another format, a few files a save, once a day has passed
+// since their last save. A kit that still only read one checks afresh. All hold this lock.
+fn clean_other_versions(store: self_host.BuildCache, dir: Dir) waits {
+    let Some(now) = modified(dir, INDEX_NAME) else {
+        return
+    }
+    let packs = "\(store.cache_rel)/packs"
+    for entry in some_entries(store.workspace, clone(packs), 64) {
+        if !entry.folder
+            || entry.name == self_host.HISTORY
+            || entry.name != "history" && !string.starts_with(entry.name, "history.v") {
+            continue
+        }
+        let at = "\(packs)/\(entry.name)"
+        let mut used = false
+        for index in [INDEX_NAME, PARSE_INDEX] {
+            if let Some(
+                then,
+            ) = modified(store.workspace, "\(at)/\(index)") && then >= now - RETIRED_AGE_NS {
+                used = true
+            }
+        }
+        if used {
+            continue
+        }
+        for index in [INDEX_NAME, PARSE_INDEX] {
+            let _ = std.file.remove(store.workspace, "\(at)/\(index)")
+        }
+        let _ = empty_folder(store.workspace, take at, RETIRED_FILES)
+        return
+    }
+}
+
+// Removes up to `room` files below `at`, and `at` once it is empty. Returns the room left.
+fn empty_folder(root: Dir, at: String, room: u64) -> u64 waits {
+    let mut left = room
+    let found = some_entries(root, clone(at), room)
+    for entry in found {
+        if left == 0 {
+            return 0
+        }
+        let path = "\(at)/\(entry.name)"
+        if entry.folder {
+            left = empty_folder(root, take path, left)
+        } else {
+            let _ = std.file.remove(root, take path)
+            left -= 1
+        }
+    }
+    if left > 0 {
+        let _ = host.remove_tree(root, at)
+    }
+    left
+}
+
+// The files that both indexes of a history name, as `blob_name` spells them, and when either was
+// last written. None unless every index there can be read.
+fn named_files(
+    store: self_host.BuildCache,
+    at: String,
+    direct: Bytes,
+    parses: Bytes,
+    sharded: bool,
+) -> Option[(Map[String, bool], i64)] waits {
+    let mut live: Map[String, bool] = map.new()
+    let mut newest: Option[i64] = None
+    for (name, scope) in [(INDEX_NAME, clone(direct)), (PARSE_INDEX, clone(parses))] {
+        let path = "\(at)/\(name)"
+        let written = match host.stat(store.workspace, clone(path)) {
+            Ok(stat) => stat.modified_ns,
+            Error(NotFound) => continue,
+            Error(_) => return None,
+        }
+        let limit = cache_auth.MAX_PACK_BYTES
+        let Ok(take raw) = self_host.read_regular_bounded(store.workspace, path, limit) else {
+            return None
+        }
+        let Ok(
+            take data,
+        ) = cache_auth.open_sealed_record(store.master, scope, scope, take raw, limit) else {
+            return None
+        }
+        if name == PARSE_INDEX {
+            let codec: std.codec.Codec[List[check.ParseRow]] = std.codec.of()
+            let Ok(take rows) = std.codec.decode(codec, data) else {
+                return None
+            }
+            let _ = charge_parses(mut live, rows)
+        } else {
+            let mut rows: List[Revision] = []
+            if sharded {
+                let codec: std.codec.Codec[HistoryIndex] = std.codec.of()
+                let Ok((_, _, take found)) = std.codec.decode(codec, data) else {
+                    return None
+                }
+                rows = take found
+            } else {
+                let codec: std.codec.Codec[(u64, List[Revision])] = std.codec.of()
+                let Ok((_, take found)) = std.codec.decode(codec, data) else {
+                    return None
+                }
+                rows = take found
+            }
+            for row in rows {
+                let _ = charge_revision(mut live, row)
+            }
+        }
+        newest = Some(order.max(option.unwrap_or(newest, written), written))
+    }
+    Some((take live, newest?))
+}
+
+// How many files one hold of the lock may remove, so that saves can go between.
+const COLLECTED_FILES: u64 = 4096
+
+/// Removes the old files that no index names, from this format's history and from the unsharded
+/// one before it, which kits of that format may still use. Returns the bytes and files removed.
+pub fn collect_unnamed(store: self_host.BuildCache) -> (u64, u64) waits {
+    let v7 = cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.direct.history.v7"))
+    let units = cache_auth.inline32_to_bytes(std.sha256.hash(b"hirsel.parse.units.v1"))
+    let mut freed = 0u64
+    let mut removed = 0u64
+    for (
+        at,
+        direct,
+        parses,
+        sharded,
+    ) in [
+        (self_host.history_rel(store), history_scope(), parse_scope(), true),
+        ("\(store.cache_rel)/packs/history", take v7, take units, false),
+    ] {
+        let mut names: List[String] = []
+        for entry in some_entries(store.workspace, clone(at), int.U64_MAX) {
+            if !sharded {
+                let parts = string.split_once(entry.name, "-")
+                if let Some(
+                    (kind, hash),
+                ) = parts && entry.file
+                    && (kind == "direct" || kind == "parse")
+                    && string.byte_len(hash) == 70 {
+                    list.push(mut names, "\(string.slice(hash, 0, 2))/\(entry.name)")
+                }
+            } else if entry.folder {
+                for file in some_entries(store.workspace, "\(at)/\(entry.name)", int.U64_MAX) {
+                    list.push(mut names, "\(entry.name)/\(file.name)")
+                }
+            }
+        }
+        let mut next = 0u64
+        while next < list.len(names) {
+            let Ok(
+                lock,
+            ) = self_host.acquire_lock(store.workspace, clone(store.lock_rel), true) else {
+                break
+            }
+            let found = named_files(store, at, direct, parses, sharded)
+            let mut room = COLLECTED_FILES
+            if let Some((live, newest)) = view found {
+                while next < list.len(names) && room > 0 {
+                    let name = view names[next]
+                    next += 1
+                    if map.contains(live, name) {
+                        continue
+                    }
+                    let leaf = if sharded {
+                        clone(name)
+                    } else {
+                        string.from(string.slice(name, 3, string.byte_len(name)))
+                    }
+                    let path = "\(at)/\(leaf)"
+                    if let Ok(
+                        stat,
+                    ) = host.stat(
+                        store.workspace,
+                        clone(path),
+                    ) && stat.modified_ns < newest - STRAY_AGE_NS
+                        && result.is_ok(std.file.remove(store.workspace, path)) {
+                        room -= 1
+                        freed += stat.size
+                        removed += 1
+                    }
+                }
+            }
+            self_host.release_lock(take lock)
+            if option.is_none(found) {
+                break
+            }
+        }
+    }
+    (freed, removed)
+}
+
 fn commit_revision(
     store: self_host.BuildCache,
     take row: Revision,
@@ -322,20 +619,24 @@ fn commit_revision(
         ?=> |_| "cannot open native packs"
     let mut rows: List[Revision] = []
     let mut live: Map[String, bool] = map.new()
-    let parses = read_parse_index(store)
+    let saved_parses = read_parse_index(store)
+    let parses = option.unwrap_or(clone(saved_parses), [])
     let mut used = charge_parses(mut live, parses)
     let codec: std.codec.Codec[List[Revision]] = std.codec.of()
     let single: std.codec.Codec[Revision] = std.codec.of()
     let mut index_len = std.codec.encoded_len(codec, rows) ?=> |_| "cannot measure native index"
-    let mut candidates = history_index(store, false)
+    let mut untimed = compile_stats.sections(false)
+    let (shard, take candidates) = read_index(store, false, mut untimed)
+    let mut candidates = take candidates
     let index_codec: std.codec.Codec[HistoryIndex] = std.codec.of()
-    index_len += 8
+    index_len += 16
     let mut total = 0u64
-    let mut evicted = false
+    let mut dropped: List[Revision] = []
     list.insert(mut candidates, 0, take row)
+    let mut full = false
     for take entry in candidates {
-        if !list.is_empty(rows) && same_revision(rows[0], entry) {
-            evicted = true
+        if full || !list.is_empty(rows) && same_revision(rows[0], entry) {
+            list.push(mut dropped, take entry)
             continue
         }
         let n = std.codec.encoded_len(single, entry) ?=> |_| "cannot measure native revision"
@@ -349,18 +650,16 @@ fn commit_revision(
             list.push(mut rows, take entry)
         } else if list.is_empty(rows) {
             string.push(mut notes, build_report.unsaved("this build", held, store.capacity))
-            evicted = true
             live = map.new()
             used = charge_parses(mut live, parses)
         } else {
-            evicted = true
-            break
+            full = true
+            list.push(mut dropped, take entry)
         }
     }
     live = map.new()
     let _ = charge_parses(mut live, parses)
     if list.is_empty(rows) {
-        evicted = true
         match std.file.remove(dir, INDEX_NAME) {
             Ok(()) | Error(NotFound) => {},
             Error(_) => return Error("cannot remove native index"),
@@ -414,7 +713,7 @@ fn commit_revision(
                 let hash = missing[i].0
                 let name = blob_name(hash)
                 if let Some(rows) = view sealed && !list.is_empty(rows[i - start]) {
-                    publish_unsynced(dir, clone(name), rows[i - start])?
+                    publish_object(dir, clone(name), rows[i - start])?
                 } else {
                     let Some(data) = map.get(objects, hash) else {
                         return Error("missing native object")
@@ -427,14 +726,17 @@ fn commit_revision(
         compile_stats.enter(mut timed)
         let kept = list.len(rows)
         let mut encoded: Bytes = []
-        std.codec.encode(index_codec, mut encoded, (total, take rows))
+        std.codec.encode(index_codec, mut encoded, (total, (shard + 1) % SHARDS, take rows))
             ?=> |_| "cannot encode native index"
         compile_stats.handled(mut timed, kept, list.len(encoded))
         write_record(store, dir, INDEX_NAME, history_scope(), encoded)?
     }
-    if evicted {
-        sweep_objects(dir, live)?
+    // The index is written, so a save that stops here only leaves files that no index names.
+    if option.is_some(saved_parses) {
+        drop_files(dir, dropped, live)
+        clean_shard(dir, shard % SHARDS, live)
     }
+    clean_other_versions(store, dir)
     compile_stats.leave(mut timed, "history_write")
     Ok(())
 }
