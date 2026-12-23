@@ -14,6 +14,8 @@ typedef HirselCoreContext Context;
 typedef HirselCoreChannel Channel;
 typedef uintptr_t Word;
 extern Word hirsel_core_io_wait(Context *, Word, Word, Word, Word, Word, bool);
+extern uint8_t hirsel_core_poll_cancel(Context *, Word);
+extern uint8_t hirsel_core_work_steps(Context *, Word, Word, Word, Word);
 
 static Word nanos(clockid_t clock) {
     struct timespec t;
@@ -402,6 +404,73 @@ static void staggered_timers(Context *ctx) {
     assert(!hirsel_core_inbox_drop(ctx, c.receiver));
 }
 
+enum { Bytes = 64 };
+static int feed[2];
+static unsigned heard, lapsed;
+
+static uint8_t hear(Context *ctx, void *result, void *input) {
+    Word want = *(Word *)input;
+    char byte;
+    for (*(Word *)result = 0; *(Word *)result < want; ++*(Word *)result, ++heard) {
+        hirsel_core_io_wait(ctx, feed[0], 1, 0, UINT64_MAX, 0, false);
+        if (hirsel_core_poll_cancel(ctx, 0)) return 1;
+        assert(read(feed[0], &byte, 1) == 1);
+    }
+    return 0;
+}
+
+static uint8_t lapse(Context *ctx, void *result, void *input) {
+    Word at = *(Word *)input;
+    hirsel_core_io_wait(ctx, silent[0], 1, 0, at, 0, false);
+    assert(nanos(CLOCK_MONOTONIC) >= at);
+    lapsed = 1;
+    *(Word *)result = 1;
+    return 0;
+}
+
+static uint8_t compete(Context *ctx, void *result, void *input) {
+    while (!lapsed) assert(hirsel_core_direct_yield(ctx));
+    *(Word *)result = *(Word *)input;
+    return 0;
+}
+
+// A descriptor that becomes ready while tasks keep running is heard after a
+// bounded number of turns, each time it is watched again. The others are an
+// always ready sibling, or a root that alone yields or computes. A deadline
+// ends beside the sibling too. A watch cancelled after its byte came leaves
+// the byte to the next one.
+static void busy_descriptors(Context *ctx) {
+    assert(!pipe(feed) && !pipe(silent));
+    for (Word alone = 0; alone < 2; ++alone) {
+        heard = lapsed = 0;
+        HirselCoreTask *reader = spawn(ctx, hear, Bytes);
+        HirselCoreTask *timer = spawn(ctx, lapse, nanos(CLOCK_MONOTONIC) + 2000000);
+        HirselCoreTask *rival = alone ? NULL : spawn(ctx, compete, 9);
+        for (unsigned i = 0; i < Bytes; ++i) {
+            for (unsigned j = 0; j < 4; ++j) hirsel_core_direct_yield(ctx);
+            assert(heard == i && write(feed[1], "x", 1) == 1);
+            for (unsigned turns = 0; heard == i; ++turns) {
+                assert(turns < 256);
+                if (alone && i % 2) assert(!hirsel_core_work_steps(ctx, 65536, 0, 0, 0));
+                else hirsel_core_direct_yield(ctx);
+            }
+        }
+        assert(join(ctx, reader) == Bytes && join(ctx, timer) == 1);
+        if (rival) assert(join(ctx, rival) == 9);
+    }
+
+    HirselCoreTask *reader = spawn(ctx, hear, 1);
+    for (unsigned j = 0; j < 4; ++j) hirsel_core_direct_yield(ctx);
+    assert(write(feed[1], "y", 1) == 1);
+    hirsel_core_cancel(ctx, reader);
+    Word out;
+    HirselCoreJoin j = hirsel_core_join(ctx, reader, &out, 0);
+    assert(j.kind || j.status);
+    if (j.causes) hirsel_core_causes_drop(j.causes);
+    assert(heard == Bytes && join(ctx, spawn(ctx, hear, 1)) == 1);
+    for (unsigned i = 0; i < 2; ++i) assert(!close(feed[i]) && !close(silent[i]));
+}
+
 enum { Bells = 3 };
 static HirselCoreChannelNew bell[Bells];
 static Word order[Bells + 1];
@@ -673,6 +742,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     busy_siblings(ctx);
     wake_order(ctx);
     staggered_timers(ctx);
+    busy_descriptors(ctx);
     budget_wait(ctx);
     port_limits(ctx);
     idle_stack(ctx, false);

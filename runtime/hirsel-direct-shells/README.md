@@ -393,7 +393,7 @@ compiler decides from the launch and the imports. These need threads:
 
 | Needs a thread | For |
 | --- | --- |
-| Tasks, `spawn` | the reactor thread, which wakes waits while another task runs |
+| Tasks, `spawn` | the reactor thread, which watches descriptors once several threads or a datagram group can wait on them |
 | Cores, `spawn_unit` | dedicated and pooled workers |
 | Foreign | helper threads and lanes |
 | Net | datagram groups, shared receive and name lookup |

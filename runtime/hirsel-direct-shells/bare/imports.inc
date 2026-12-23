@@ -93,7 +93,7 @@ extern fn hirsel_core_process_io(ctx: u64, op: u8, handle: u64, operand: u64, mo
 extern fn hirsel_core_provide_random_tape(ctx: u64, src: u64, site: u64) -> Outcome noalloc
 extern fn hirsel_core_test_io_probe(ctx: u64, op: u64, site: u64) -> bool noalloc
 extern fn hirsel_core_test_clock(ctx: u64, op: u8, dst: u64) -> bool noalloc
-extern fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool) -> u64 noalloc
+extern fn hirsel_core_io_take(ctx: u64, inbox: u64, refresh: bool, wake: bool) -> u64 noalloc
 extern fn hirsel_core_group_wake(group: u64) noalloc
 extern fn hirsel_core_group_arm(group: u64) noalloc
 extern fn hirsel_core_group_close(group: u64) noalloc
