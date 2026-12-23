@@ -53,11 +53,13 @@ fn proxy_env_and_no_proxy_matching() {
     let Error(UnsupportedScheme) = std.http_client.proxy("https://proxy.test:443", "") else {
         fail("unexpected result")
     }
-    let Error(UnsupportedScheme) = std.http_client.proxy("socks5://proxy.test:1080", "") else {
-        fail("unexpected result")
+    for scheme in ["socks4", "socks4a", "socks5", "socks5h"] {
+        let proxy = result.unwrap(std.http_client.proxy("\(scheme)://[::1]", ".test"))
+        assert(std.http_client.proxy_port(proxy) == 1080)
+        assert(std.http_client.proxy_bypasses(proxy, "origin.test", 443))
     }
-    let Error(UnsupportedScheme) = std.http_client.proxy("socks4a://proxy.test:1080", "") else {
-        fail("unexpected result")
+    let Error(UnsupportedScheme) = std.http_client.proxy("socks://proxy.test", "") else {
+        fail("unspecified SOCKS version")
     }
     let Error(InvalidUrl) = std.http_client.proxy("ftp://proxy.test:21", "") else {
         fail("unexpected result")
@@ -207,7 +209,7 @@ type ConnectTlsPeer: send {
     clock: Clock,
     chain: List[Bytes],
     key: Secret[Bytes],
-    expected_auth: Bytes,
+    socks: bool,
 }
 
 fn connect_head_at_limit(suffix: Bytes) -> Bytes {
@@ -227,12 +229,21 @@ fn serve_connect_tls(take peer: ConnectTlsPeer) waits {
     let (take r_half, take w_half) = net.split(take sock)
     let mut rx = take r_half
     let mut tx = take w_half
-    let (wire, h) = read_head(mut rx, until)
-    assert(list.slice(wire, h.method.start, h.method.end) == b"CONNECT")
-    assert(list.slice(wire, h.target.start, h.target.end) == b"origin.test:443")
-    assert(header_value(wire, h, b"host") == Some(b"origin.test:443"))
-    assert(header_value(wire, h, b"proxy-authorization") == Some(clone(s.expected_auth)))
-    result.unwrap(std.net.send_all(mut tx, connect_head_at_limit(b"\r\n\r\n"), b"", until))
+    if s.socks {
+        expect_bytes(mut rx, b"\x05\x02\x00\x02", until)
+        result.unwrap(net.send_all(mut tx, b"\x05\x02", b"", until))
+        expect_bytes(mut rx, b"\x01\x04user\x04pass", until)
+        result.unwrap(net.send_all(mut tx, b"\x01\x00", b"", until))
+        expect_bytes(mut rx, b"\x05\x01\x00\x03\x0borigin.test\x01\xbb", until)
+        result.unwrap(net.send_all(mut tx, b"\x05\x00\x00\x03\x04test\x00\x50", b"", until))
+    } else {
+        let (wire, h) = read_head(mut rx, until)
+        assert(list.slice(wire, h.method.start, h.method.end) == b"CONNECT")
+        assert(list.slice(wire, h.target.start, h.target.end) == b"origin.test:443")
+        assert(header_value(wire, h, b"host") == Some(b"origin.test:443"))
+        assert(header_value(wire, h, b"proxy-authorization") == Some(b"Basic dXNlcjpwYXNz"))
+        result.unwrap(std.net.send_all(mut tx, connect_head_at_limit(b"\r\n\r\n"), b"", until))
+    }
     let Ok(take tunnel) = net.join(take rx, take tx) else {
         fail("net.join failed on CONNECT tunnel")
     }
@@ -262,18 +273,30 @@ fn serve_connect_tls(take peer: ConnectTlsPeer) waits {
 
 @test
 fn fetch_connect_proxy_tls_and_auth(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    fetch_proxy_tls(n, c, tasks, false)?
+    fetch_proxy_tls(n, c, tasks, true)
+}
+
+fn expect_bytes(mut rx: ReadHalf, expected: Bytes, until: Until) waits {
+    let mut data: Bytes = list.new()
+    assert(
+        result.unwrap(net.read_exact_to(mut rx, mut data, list.len(expected), until)) == Complete,
+    )
+    assert(data == expected)
+}
+
+fn fetch_proxy_tls(n: Net, c: Clock, tasks: Tasks, socks: bool) -> Result[(), ()] waits {
+    let scheme = if socks {
+        "socks5h"
+    } else {
+        "http"
+    }
     let (take chain, take key, take roots) = proxy_test_cert()
     let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 4))
     let server = task.spawn(
         tasks,
         bytes 262144,
-        ConnectTlsPeer(
-            listener: take site,
-            clock: c,
-            chain: take chain,
-            key: take key,
-            expected_auth: b"Basic dXNlcjpwYXNz",
-        ),
+        ConnectTlsPeer(listener: take site, clock: c, chain: take chain, key: take key, socks),
         serve_connect_tls,
     )
     // Narrow Net so origin.test CANNOT be resolved locally; only proxy IP + origin TLS are granted.
@@ -296,7 +319,7 @@ fn fetch_connect_proxy_tls_and_auth(n: Net, c: Clock, tasks: Tasks) -> Result[()
     let client_net = result.unwrap(net.narrow(n, rules))
     let p = result
         .unwrap(std.http_client.proxy(
-        "http://user:pass@127.0.0.1:\((int.widen(addr.port): u64))",
+        "\(scheme)://us%65r:p%61ss@127.0.0.1:\((int.widen(addr.port): u64))",
         "",
     ))
     let mut cfg = std.http_client.limits(1024)
@@ -726,5 +749,112 @@ fn fetch_checked_redirects_https_only_auth_drop_and_zero_bytes(
             && std.http_client.status(std.http_client.fetch_head(resp)) == 200
             && body == b"redirect-ok",
     )
+    Ok(())
+}
+
+type SocksPeer: send {
+    listener: Listener,
+    clock: Clock,
+}
+
+fn socks_failures(take peer: SocksPeer) waits {
+    let mut s = take peer
+    let until = At(s.clock, host.mono_ns(s.clock) + 15000000000)
+    for i in 0u64 .. 7 {
+        let (take sock, _) = result.unwrap(host.accept(mut s.listener, until))
+        let (take r, take w) = net.split(take sock)
+        let mut rx = take r
+        let mut tx = take w
+        if i < 2 {
+            if i == 0 {
+                expect_bytes(mut rx, b"\x04\x01\x01\xbb\x7f\x00\x00\x01alice\x00", until)
+            } else {
+                expect_bytes(
+                    mut rx,
+                    b"\x04\x01\x01\xbb\x00\x00\x00\x01alice\x00origin.test\x00",
+                    until,
+                )
+            }
+            result.unwrap(net.send_all(mut tx, b"\x00\x5b\x00\x00\x00\x00\x00\x00", b"", until))
+            continue
+        }
+        expect_bytes(mut rx, b"\x05\x01\x00", until)
+        if i == 2 {
+            result.unwrap(net.send_all(mut tx, b"\x05\x02", b"", until))
+        } else if i == 6 {
+            let mut closed: Bytes = list.new()
+            assert(result.unwrap(net.read_exact_to(mut rx, mut closed, 1, until)) == EmptyEof)
+        } else {
+            result.unwrap(net.send_all(mut tx, b"\x05\x00", b"", until))
+            expect_bytes(
+                mut rx,
+                b"\x05\x01\x00\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x01\xbb",
+                until,
+            )
+            let reply = match i {
+                3 => b"\x05\x05\x00\x01",
+                4 => b"\x05\x00\x00\xff",
+                _ => b"\x05\x00\x00\x03\xffshort",
+            }
+            result.unwrap(net.send_all(mut tx, reply, b"", until))
+        }
+    }
+}
+
+@test
+fn socks_refusals_and_deadline(n: Net, c: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 8))
+    let peer = task.spawn(
+        tasks,
+        bytes 131072,
+        SocksPeer(listener: take site, clock: c),
+        socks_failures,
+    )
+    for i in 0u64 .. 7 {
+        let (scheme, host_name) = match i {
+            0 => ("socks4://alice:ignored", "127.0.0.1"),
+            1 => ("socks4a://alice:ignored", "origin.test"),
+            _ => ("socks5://", "[::1]"),
+        }
+        let sep = if i < 2 {
+            "@"
+        } else {
+            ""
+        }
+        let proxy = result
+            .unwrap(std.http_client.proxy("\(scheme)\(sep)127.0.0.1:\(addr.port)", ""))
+        let mut cfg = std.http_client.limits(1024)
+        cfg.conns_max = 1
+        if i == 6 {
+            cfg.connect_ns = Some(500000000)
+        }
+        let pool = result
+            .unwrap(std.http_client.pool_with_proxy(
+            n,
+            c,
+            tasks,
+            System,
+            PublicWeb1,
+            [],
+            Route(take proxy),
+            cfg,
+        ))
+        let client = std.http_client.handle(pool)
+        let mut out: Bytes = list.new()
+        let end = host.mono_ns(c) + 10000000000
+        let reply = std.http_client.get(client, mut out, "https://\(host_name)/", end)
+        match (i, reply) {
+            (0, Error(Proxy(Refused(91))))
+                | (1, Error(Proxy(Refused(91))))
+                | (2, Error(Proxy(AuthRequired)))
+                | (3, Error(Proxy(Refused(5))))
+                | (4, Error(Proxy(MalformedResponse)))
+                | (5, Error(Proxy(TunnelClosed)))
+                | (6, Error(Http(Deadline))) => (),
+            _ => fail("unexpected proxy result"),
+        }
+        assert(list.is_empty(out))
+    }
+    let _ = task.join(take peer)
     Ok(())
 }

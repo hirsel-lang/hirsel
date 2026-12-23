@@ -1,4 +1,4 @@
-// HTTP CONNECT tunneling for `std.http_fetch`. Keeps tunnel buffers local so
+// HTTP CONNECT and SOCKS tunneling for `std.http_fetch`. Keeps tunnel buffers local so
 // they drop before `Connection` allocates its HTTP/1.1 buffers inside `DIAL_BYTES`.
 
 const PROXY_HEAD_MAX: u64 = 16384
@@ -9,6 +9,25 @@ fn tunnel_target(origin_host: String, port: u16) -> String {
     } else {
         "\(origin_host):\(port)"
     }
+}
+
+fn proxy_send(
+    mut writer: WriteHalf,
+    first: Bytes,
+    second: Bytes,
+    until: Until,
+) -> Result[(), http_client.FetchError] waits {
+    if let Error(err) = net.send_all(mut writer, first, second, until) {
+        return Error(
+            match err.cause {
+                Network(TimedOut) => Http(Deadline),
+                Network(Aborted) => Http(Cancelled),
+                Network(e) => Http(Write(e)),
+                ShortWrite => Http(Write(Reset)),
+            },
+        )
+    }
+    Ok(())
 }
 
 fn connect_tunnel(
@@ -36,16 +55,7 @@ fn connect_tunnel(
     let mut reader = take r
     let mut writer = take w
     let until = At(c, deadline)
-    if let Error(err) = net.send_all(mut writer, request, b"", until) {
-        return Error(
-            match err.cause {
-                Network(TimedOut) => Http(Deadline),
-                Network(Aborted) => Http(Cancelled),
-                Network(e) => Http(Write(e)),
-                ShortWrite => Http(Write(Reset)),
-            },
-        )
-    }
+    proxy_send(mut writer, request, b"", until)?
     let mut wire: Bytes = list.with_capacity(1024)
     let mut head = http1.head()
     loop {
@@ -99,14 +109,12 @@ fn connect_via_proxy_ip(
 ) -> Result[http_client.Connection, http_client.FetchError] waits {
     let proxy_addr = Addr(ip, port: http_client.proxy_port(proxy))
     let socket = result.map_err(http_client.connect_tcp(n, proxy_addr, c, deadline), http_error)?
-    let tunnel = connect_tunnel(
-        take socket,
-        site.host,
-        site.port,
-        http_client.proxy_auth(proxy),
-        c,
-        deadline,
-    )?
+    let auth = http_client.proxy_auth(proxy)
+    let tunnel = match http_client.proxy_kind(proxy) {
+        HttpConnect => connect_tunnel(take socket, site.host, site.port, auth, c, deadline)?,
+        Socks4(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, true, remote)?,
+        Socks5(remote) => socks_tunnel(take socket, n, c, deadline, site, auth, false, remote)?,
+    }
     if !site.tls {
         return result.map_err(
             http_client.attach_socket(take tunnel, site.authority, c, deadline),
@@ -178,5 +186,193 @@ fn open_via_proxy(
     match failure {
         Some(e) => Error(e),
         None => Error(Http(Connect(Denied))),
+    }
+}
+
+fn socks_read(
+    mut reader: ReadHalf,
+    size: u64,
+    until: Until,
+) -> Result[Bytes, http_client.FetchError] waits {
+    let mut data: Bytes = list.new()
+    match net.read_exact_to(mut reader, mut data, size, until) {
+        Ok(Complete) => Ok(take data),
+        Ok(_) => Error(Proxy(TunnelClosed)),
+        Error(TimedOut) => Error(Http(Deadline)),
+        Error(Aborted) => Error(Http(Cancelled)),
+        Error(e) => Error(Http(Receive(e))),
+    }
+}
+
+fn socks_login(
+    mut reader: ReadHalf,
+    mut writer: WriteHalf,
+    auth: Option[View[Bytes]],
+    until: Until,
+) -> Result[(), http_client.FetchError] waits {
+    let methods = match auth {
+        None => b"\x05\x01\x00",
+        Some(_) => b"\x05\x02\x00\x02",
+    }
+    proxy_send(mut writer, methods, b"", until)?
+    let reply = socks_read(mut reader, 2, until)?
+    if reply[0] != 5 {
+        return Error(Proxy(MalformedResponse))
+    }
+    match reply[1] {
+        0 => Ok(()),
+        2 => {
+            let Some(credentials) = auth else {
+                return Error(Proxy(AuthRequired))
+            }
+            proxy_send(mut writer, credentials, b"", until)?
+            let status = socks_read(mut reader, 2, until)?
+            if status[0] != 1 {
+                return Error(Proxy(MalformedResponse))
+            }
+            if status[1] != 0 {
+                return Error(Proxy(AuthRequired))
+            }
+            Ok(())
+        },
+        255 => Error(Proxy(AuthRequired)),
+        _ => Error(Proxy(MalformedResponse)),
+    }
+}
+
+fn socks_reply(
+    mut reader: ReadHalf,
+    four: bool,
+    until: Until,
+) -> Result[(), http_client.FetchError] waits {
+    if four {
+        let reply = socks_read(mut reader, 8, until)?
+        if reply[0] != 0 {
+            return Error(Proxy(MalformedResponse))
+        }
+        if reply[1] != 90 {
+            return Error(Proxy(Refused(int.widen(reply[1]))))
+        }
+        return Ok(())
+    }
+    let reply = socks_read(mut reader, 4, until)?
+    if reply[0] != 5 || reply[2] != 0 {
+        return Error(Proxy(MalformedResponse))
+    }
+    if reply[1] != 0 {
+        return Error(Proxy(Refused(int.widen(reply[1]))))
+    }
+    let size: u64 = match reply[3] {
+        1 => 4,
+        4 => 16,
+        3 => {
+            let length = socks_read(mut reader, 1, until)?
+            if length[0] == 0 {
+                return Error(Proxy(MalformedResponse))
+            }
+            int.widen(length[0])
+        },
+        _ => return Error(Proxy(MalformedResponse)),
+    }
+    let _ = socks_read(mut reader, size + 2, until)?
+    Ok(())
+}
+
+fn socks_address(
+    n: Net,
+    c: Clock,
+    deadline: u64,
+    host_name: String,
+    four: bool,
+    remote: bool,
+) -> Result[Option[Ip], http_client.FetchError] waits {
+    if four && remote {
+        return Ok(None)
+    }
+    if let Ok(ip) = net.parse_ip(host_name) {
+        if four && net.v4_bits(ip) == None {
+            return Error(NoAddress)
+        }
+        return Ok(Some(ip))
+    }
+    if remote {
+        return Ok(None)
+    }
+    let peers = resolve_peers(n, c, host_name, deadline)?
+    for ip in peers {
+        if !four || net.v4_bits(ip) != None {
+            return Ok(Some(ip))
+        }
+    }
+    Error(NoAddress)
+}
+
+fn socks_tunnel(
+    take socket: Socket,
+    n: Net,
+    c: Clock,
+    deadline: u64,
+    site: Site,
+    auth: Option[View[Bytes]],
+    four: bool,
+    remote: bool,
+) -> Result[Socket, http_client.FetchError] waits {
+    let (take r, take w) = net.split(take socket)
+    let mut reader = take r
+    let mut writer = take w
+    let until = At(c, deadline)
+    let name = string.as_bytes(site.host)
+    if remote && list.len(name) > 255 {
+        return Error(Proxy(InvalidUrl))
+    }
+    if !four {
+        socks_login(mut reader, mut writer, auth, until)?
+    }
+    let address = socks_address(n, c, deadline, site.host, four, remote)?
+    let mut request = wire.new(4 + 255 + 3)
+    if four {
+        wire.put_raw(mut request, b"\x04\x01") ?=> |_| Proxy(InvalidUrl)
+        wire.put_be(mut request, site.port) ?=> |_| Proxy(InvalidUrl)
+        let bits: u32 = match address {
+            None => 1,
+            Some(ip) => option.unwrap(net.v4_bits(ip)),
+        }
+        wire.put_be(mut request, bits) ?=> |_| Proxy(InvalidUrl)
+        let header = wire.finish(take request)
+        match auth {
+            Some(user) => proxy_send(mut writer, header, user, until)?,
+            None => proxy_send(mut writer, header, b"\x00", until)?,
+        }
+        if remote {
+            proxy_send(mut writer, name, b"\x00", until)?
+        }
+    } else {
+        wire.put_raw(mut request, b"\x05\x01\x00") ?=> |_| Proxy(InvalidUrl)
+        match address {
+            None => {
+                wire.put_be(mut request, 3u8) ?=> |_| Proxy(InvalidUrl)
+                wire.put_be(mut request, (int.truncate(list.len(name)) : u8))
+                    ?=> |_| Proxy(InvalidUrl)
+                wire.put_raw(mut request, name) ?=> |_| Proxy(InvalidUrl)
+            },
+            Some(ip) => {
+                if let Some(bits) = net.v4_bits(ip) {
+                    wire.put_be(mut request, 1u8) ?=> |_| Proxy(InvalidUrl)
+                    wire.put_be(mut request, bits) ?=> |_| Proxy(InvalidUrl)
+                } else {
+                    let (hi, lo) = option.unwrap(net.v6_bits(ip))
+                    wire.put_be(mut request, 4u8) ?=> |_| Proxy(InvalidUrl)
+                    wire.put_be(mut request, hi) ?=> |_| Proxy(InvalidUrl)
+                    wire.put_be(mut request, lo) ?=> |_| Proxy(InvalidUrl)
+                }
+            },
+        }
+        wire.put_be(mut request, site.port) ?=> |_| Proxy(InvalidUrl)
+        proxy_send(mut writer, wire.finish(take request), b"", until)?
+    }
+    socks_reply(mut reader, four, until)?
+    match net.join(take reader, take writer) {
+        Ok(take tunnel) => Ok(take tunnel),
+        Error(_) => Error(Proxy(TunnelClosed)),
     }
 }
