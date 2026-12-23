@@ -20,8 +20,10 @@ pub fn default_server_config(take engine: Config) -> ServerConfig {
     )
 }
 
-type ServerCmd: send =
-    CmdDispatch(WireRequest, Sender[Result[WireResponse, EngineError]])
+pkg type ObjectRequest: send = std.request.Request[WireRequest, Result[WireResponse, EngineError]]
+
+pkg type ServerCmd: send =
+    CmdDispatch(ObjectRequest)
     | CmdPing(Sender[()])
     | CmdLedger(Sender[List[LedgerEntry]])
     | CmdLedgerCount(Sender[u64])
@@ -55,11 +57,22 @@ pub opaque type ServerHandle {
     clock: Clock,
 }
 
-type ConnState: send {
+pkg type ConnState: send {
     cmd_tx: Sender[ServerCmd],
     stop_tx: Sender[u64],
     clock: Clock,
     blobs_dir: Dir,
+}
+
+/// What answering one object request needs from the storage behind it.
+/// `dispatch` waits for room and reports Closed only when nothing was admitted.
+pkg type ObjectOps[B]: send {
+    dispatch: fn(
+        B,
+        take WireRequest,
+    ) -> Result[std.request.Response[Result[WireResponse, EngineError]], Closed[WireRequest]] waits,
+    read_blob: fn(B, String, u64, u64) -> Result[Bytes, EngineError] waits,
+    blob_span: fn(B, String, u64, u64) -> Result[std.http_writer.FileSpan, EngineError] waits,
 }
 
 type EngineJob: send {
@@ -211,9 +224,8 @@ fn run_engine_owner(take job: EngineJob) -> Result[(), EngineError] waits {
     let mut shutdown_reply: Option[Sender[Result[(), EngineError]]] = None
     while let Ok(take cmd) = channel.receive(cmd_rx) {
         match take cmd {
-            CmdDispatch(take req, take reply) => {
-                let res = dispatch(mut engine, take req)
-                let _ = channel.send(reply, take res)
+            CmdDispatch(Request(payload: take req, reply: take reply)) => {
+                let _ = std.request.answer(take reply, dispatch(mut engine, take req))
             },
             CmdPing(take reply) => {
                 let _ = channel.send(reply, ())
@@ -403,9 +415,10 @@ fn copy_response_headers(
     Ok(())
 }
 
-fn build_http_response(
+fn build_http_response[B](
     take resp: WireResponse,
-    blobs_dir: Dir,
+    backing: B,
+    ops: ObjectOps[B],
     force_close: bool,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let WireResponse(
@@ -442,7 +455,7 @@ fn build_http_response(
         FileBody(blob_id: take blob_id, offset, length, ..) => {
             if let Some(cut) = cut_after_bytes {
                 let prefix_len = order.min(cut, length)
-                let prefix = match read_blob_range(blobs_dir, blob_id, offset, prefix_len) {
+                let prefix = match (ops.read_blob)(backing, blob_id, offset, prefix_len) {
                     Ok(take b) => take b,
                     Error(_) => return xml_error_reply(500u16, "InternalError", true),
                 }
@@ -452,7 +465,7 @@ fn build_http_response(
                 return Ok(Reply(take r))
             }
             if should_close {
-                let data = match read_blob_range(blobs_dir, blob_id, offset, length) {
+                let data = match (ops.read_blob)(backing, blob_id, offset, length) {
                     Ok(take b) => take b,
                     Error(_) => return xml_error_reply(500u16, "InternalError", true),
                 }
@@ -460,7 +473,7 @@ fn build_http_response(
                 copy_response_headers(mut r, headers)?
                 return Ok(Reply(take r))
             }
-            let span = match blob_file_span(blobs_dir, blob_id, offset, length) {
+            let span = match (ops.blob_span)(backing, blob_id, offset, length) {
                 Ok(take s) => take s,
                 Error(_) => return xml_error_reply(500u16, "InternalError", true),
             }
@@ -471,11 +484,67 @@ fn build_http_response(
     }
 }
 
+fn dispatch_to_engine(
+    state: ConnState,
+    take req: WireRequest,
+) -> Result[std.request.Response[Result[WireResponse, EngineError]], Closed[WireRequest]] waits {
+    std.request.ask_variant(
+        state.cmd_tx,
+        take req,
+        fn(take call: ObjectRequest) -> ServerCmd {
+            CmdDispatch(take call)
+        },
+        fn(take message: ServerCmd) -> ObjectRequest {
+            let CmdDispatch(take call) = take message else {
+                fail("expected CmdDispatch")
+            }
+            take call
+        },
+    )
+}
+
+fn read_engine_blob(
+    state: ConnState,
+    blob_id: String,
+    offset: u64,
+    length: u64,
+) -> Result[Bytes, EngineError] waits {
+    read_blob_range(state.blobs_dir, blob_id, offset, length)
+}
+
+fn engine_blob_span(
+    state: ConnState,
+    blob_id: String,
+    offset: u64,
+    length: u64,
+) -> Result[std.http_writer.FileSpan, EngineError] waits {
+    blob_file_span(state.blobs_dir, blob_id, offset, length)
+}
+
+pkg fn engine_ops() -> ObjectOps[ConnState] noalloc {
+    ObjectOps(
+        dispatch: dispatch_to_engine,
+        read_blob: read_engine_blob,
+        blob_span: engine_blob_span,
+    )
+}
+
 fn s3_http_handler(
     req: std.http.Request,
     _scratch: Region,
     mut responder: std.http.Responder,
     state: ConnState,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    serve_object(req, mut responder, state, engine_ops(), state.stop_tx, state.clock)
+}
+
+pkg fn serve_object[B](
+    req: std.http.Request,
+    mut responder: std.http.Responder,
+    backing: B,
+    ops: ObjectOps[B],
+    stop_tx: Sender[u64],
+    clock: Clock,
 ) -> Result[std.http.Outcome, std.http.HandlerError] waits {
     let Some(method_view) = string.view_utf8(std.http.method(req)) else {
         return xml_error_reply(400u16, "InvalidRequest", true)
@@ -542,28 +611,21 @@ fn s3_http_handler(
         headers: take headers,
         body: take body,
     )
-    let (
-        reply_tx,
-        reply_rx,
-    ): (
-        Sender[Result[WireResponse, EngineError]],
-        Receiver[Result[WireResponse, EngineError]],
-    ) = channel.new(1u64)
-    if let Error(_) = channel.send(state.cmd_tx, CmdDispatch(take wire_req, take reply_tx)) {
-        // wake-only: one-shot HTTP stop; a queued deadline or closed receiver already stops the server.
-        let _ = channel.try_send(state.stop_tx, host.mono_ns(state.clock))
-        return xml_error_reply(503u16, "ServiceUnavailable", true)
-    }
-    let wire_resp = match channel.receive(reply_rx) {
-        Ok(Ok(take r)) => take r,
-        Ok(Error(_)) => return xml_error_reply(500u16, "InternalError", true),
-        Error(_) => {
+    let wire_resp = match (ops.dispatch)(backing, take wire_req) {
+        Ok(Answered(Ok(take r))) => take r,
+        Ok(Answered(Error(_))) => return xml_error_reply(500u16, "InternalError", true),
+        Ok(Unknown(_)) => {
             // wake-only: one-shot HTTP stop; a queued deadline or closed receiver already stops the server.
-            let _ = channel.try_send(state.stop_tx, host.mono_ns(state.clock))
+            let _ = channel.try_send(stop_tx, host.mono_ns(clock))
             return xml_error_reply(500u16, "InternalError", true)
         },
+        Error(Closed(_)) => {
+            // wake-only: one-shot HTTP stop; a queued deadline or closed receiver already stops the server.
+            let _ = channel.try_send(stop_tx, host.mono_ns(clock))
+            return xml_error_reply(503u16, "ServiceUnavailable", true)
+        },
     }
-    build_http_response(take wire_resp, state.blobs_dir, streaming_refusal)
+    build_http_response(take wire_resp, backing, ops, streaming_refusal)
 }
 
 fn build_s3_router(body_cap: u64) -> std.router.Router[ConnState] {

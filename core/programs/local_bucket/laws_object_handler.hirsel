@@ -1,0 +1,290 @@
+type ObjectAnswer: send = Result[
+    std.request.Response[Result[local_bucket.WireResponse, local_bucket.EngineError]],
+    Closed[local_bucket.WireRequest],
+]
+
+type HandlerState[B: send]: send {
+    backing: B,
+    ops: local_bucket.ObjectOps[B],
+    stop_tx: Sender[u64],
+    clock: Clock,
+}
+
+fn answer_object[B: send](
+    req: std.http.Request,
+    _scratch: Region,
+    mut responder: std.http.Responder,
+    state: HandlerState[B],
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    local_bucket.serve_object(
+        req,
+        mut responder,
+        state.backing,
+        state.ops,
+        state.stop_tx,
+        state.clock,
+    )
+}
+
+type HandlerJob[B: send]: send {
+    listener: Listener,
+    clock: Clock,
+    tasks: Tasks,
+    again: fn(B) -> B,
+    backing: B,
+    ops: local_bucket.ObjectOps[B],
+    woken: Sender[u64],
+    stop: Receiver[u64],
+}
+
+fn run_object_handler[B: send](take job: HandlerJob[B]) -> Result[(), std.http.ServeError] waits {
+    let HandlerJob(
+        listener: take listener,
+        clock,
+        tasks,
+        again,
+        backing: take backing,
+        ops,
+        woken: take woken,
+        stop: take stop,
+    ) = take job
+    let mut listeners: List[Listener] = list.with_capacity(1u64)
+    list.push(mut listeners, take listener)
+    let mut builder: std.router.Builder[HandlerState[B]] = std.router.builder()
+    let handler: fn(
+        std.http.Request,
+        Region,
+        mut std.http.Responder,
+        HandlerState[B],
+    ) -> Result[std.http.Outcome, std.http.HandlerError] waits = answer_object
+    result.unwrap(std.router.add(mut builder, "GET", "/{path...}", std.router.raw(handler)))
+    let routes = result.unwrap(std.router.build(take builder))
+    let make: scoped[view] fn() -> HandlerState[B] = fn() -> HandlerState[B] {
+        HandlerState(
+            backing: again(backing),
+            ops: ops,
+            stop_tx: channel.sender(woken),
+            clock: clock,
+        )
+    }
+    let mut config = std.http.defaults()
+    config.sockets_max = 2u64
+    config.http_max = 2u64
+    config.conns_max = 2u64
+    config.ip_sockets_max = 2u64
+    config.handler_bytes = 1048576u64
+    let (log, _) = provide.stderr(bytes 0, None)
+    std.http.serve_with_factory(
+        take listeners,
+        clock,
+        tasks,
+        log,
+        take config,
+        take routes,
+        bytes[HandlerState[B]] + 256u64,
+        make,
+        Some(take stop),
+    )
+}
+
+fn scripted_answer(
+    req: local_bucket.WireRequest,
+) -> Result[local_bucket.WireResponse, local_bucket.EngineError] {
+    if req.raw_target == "/b/refused" {
+        return Error(InvalidConfig("refused"))
+    }
+    let blob = if req.raw_target == "/b/missing" {
+        "absent"
+    } else {
+        "blob"
+    }
+    Ok(local_bucket.WireResponse(
+        status: 200u16,
+        headers: map.new(),
+        body: FileBody(blob_id: string.from(blob), offset: 2u64, length: 3u64, total_size: 6u64),
+        reset_after: req.raw_target == "/b/object",
+        cut_after_bytes: None,
+    ))
+}
+
+fn copy_script(_script: ()) {}
+
+fn scripted_dispatch(_script: (), take req: local_bucket.WireRequest) -> ObjectAnswer waits {
+    if req.raw_target == "/b/closed" {
+        return Error(Closed(take req))
+    }
+    if req.raw_target == "/b/lost" {
+        return Ok(Unknown(Dropped))
+    }
+    Ok(Answered(scripted_answer(req)))
+}
+
+fn scripted_blob(
+    _script: (),
+    blob_id: String,
+    offset: u64,
+    length: u64,
+) -> Result[Bytes, local_bucket.EngineError] waits {
+    assert(blob_id == "blob" && offset == 2u64 && length == 3u64)
+    Ok(b"cde")
+}
+
+fn scripted_span(
+    _script: (),
+    blob_id: String,
+    _offset: u64,
+    _length: u64,
+) -> Result[std.http_writer.FileSpan, local_bucket.EngineError] waits {
+    Error(BlobMissing(string.from(blob_id)))
+}
+
+fn copy_conn(state: local_bucket.ConnState) -> local_bucket.ConnState {
+    local_bucket.ConnState(
+        cmd_tx: channel.sender(state.cmd_tx),
+        stop_tx: channel.sender(state.stop_tx),
+        clock: state.clock,
+        blobs_dir: state.blobs_dir,
+    )
+}
+
+/// Owns the inbox until it has taken the request whose answer it loses.
+fn run_scripted_owner(
+    take start: Receiver[()],
+    take inbox: Receiver[local_bucket.ServerCmd],
+) waits {
+    result.unwrap(channel.receive(start))
+    while let Ok(take cmd) = channel.receive(inbox) {
+        if let CmdDispatch(Request(payload: take req, reply: take reply)) = take cmd {
+            if req.raw_target == "/b/lost" {
+                return
+            }
+            let _ = std.request.answer(take reply, scripted_answer(req))
+        }
+    }
+}
+
+type ObjectCall: send {
+    net: Net,
+    clock: Clock,
+    addr: Addr,
+}
+
+fn object_call(take call: ObjectCall) -> (u16, String) waits {
+    raw_http_call(call.net, call.clock, call.addr, "GET", "/b/object", list.new(), list.new())
+}
+
+/// `admit` lets the owner of a full inbox start. The first request must wait for it.
+fn check_object_handler[B: send](
+    net: Net,
+    clock: Clock,
+    tasks: Tasks,
+    take backing: B,
+    again: fn(B) -> B,
+    ops: local_bucket.ObjectOps[B],
+    take admit: Option[Sender[()]],
+) waits {
+    let (take listener, addr) = result.unwrap(host.listen(net, std.net.localhost(0u16), 8u16))
+    let (woken, wakes): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let (halt, stop): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    let server = task.spawn(
+        tasks,
+        bytes 33554432,
+        HandlerJob(
+            listener: take listener,
+            clock: clock,
+            tasks: tasks,
+            again: again,
+            backing: take backing,
+            ops: ops,
+            woken: channel.sender(woken),
+            stop: take stop,
+        ),
+        run_object_handler,
+    )
+    let first = task.spawn(
+        tasks,
+        bytes 2097152,
+        ObjectCall(net: net, clock: clock, addr: addr),
+        object_call,
+    )
+    if let Some(take start) = take admit {
+        host.sleep_until(clock, http_deadline(clock, 100u64))
+        result.unwrap(channel.send(start, ()))
+    }
+    let (status, body) = result.unwrap(task.join(take first))
+    assert(status == 200u16 && body == "cde")
+    for (
+        target,
+        expected,
+        code,
+        wakes_stop,
+    ) in [
+        ("/b/refused", 500u16, "InternalError", false),
+        ("/b/missing", 500u16, "InternalError", false),
+        ("/b/lost", 500u16, "InternalError", true),
+        ("/b/closed", 503u16, "ServiceUnavailable", true),
+    ] {
+        let (status, body) = raw_http_call(net, clock, addr, "GET", target, list.new(), list.new())
+        assert(status == expected)
+        assert(body == "<Error><Code>\(code)</Code></Error>")
+        assert(result.is_ok(channel.try_receive(wakes)) == wakes_stop)
+    }
+    // A stop already queued stays queued, and the answer does not wait for room.
+    result.unwrap(channel.send(woken, 7u64))
+    let (status, _) = raw_http_call(net, clock, addr, "GET", "/b/closed", list.new(), list.new())
+    assert(status == 503u16)
+    assert(result.unwrap(channel.try_receive(wakes)) == 7u64)
+    result.unwrap(channel.send(halt, http_deadline(clock, 2000u64)))
+    result.unwrap(result.unwrap(task.join(take server)))
+}
+
+@test
+fn object_handler_keeps_each_outcome_apart(
+    parent: Dir,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+) waits {
+    check_object_handler(
+        net,
+        clock,
+        tasks,
+        (),
+        copy_script,
+        local_bucket.ObjectOps(
+            dispatch: scripted_dispatch,
+            read_blob: scripted_blob,
+            blob_span: scripted_span,
+        ),
+        None,
+    )
+
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let blobs_dir = result.unwrap(host.mkdtemp(parent, mut name))
+    result.unwrap(local_bucket.write_blob(blobs_dir, "blob", b"abcdef", false))
+    let (
+        cmd_tx,
+        inbox,
+    ): (Sender[local_bucket.ServerCmd], Receiver[local_bucket.ServerCmd]) = channel.new(1u64)
+    let (ping, _): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(cmd_tx, CmdPing(take ping)))
+    let (start, started): (Sender[()], Receiver[()]) = channel.new(1u64)
+    let owner = task.spawn(tasks, bytes 1048576, take started, take inbox, run_scripted_owner)
+    let (stop_tx, _): (Sender[u64], Receiver[u64]) = channel.new(1u64)
+    check_object_handler(
+        net,
+        clock,
+        tasks,
+        local_bucket.ConnState(
+            cmd_tx: take cmd_tx,
+            stop_tx: take stop_tx,
+            clock: clock,
+            blobs_dir: blobs_dir,
+        ),
+        copy_conn,
+        local_bucket.engine_ops(),
+        Some(take start),
+    )
+    result.unwrap(task.join(take owner))
+    let _ = std.dir.remove_all(parent, name)
+}
