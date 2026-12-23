@@ -1304,3 +1304,97 @@ fn keyed_resend_boundaries(d: Dir, r: Random, tasks: Tasks) -> Result[(), ()] wa
     }
     Ok(())
 }
+
+fn law_prune(
+    mut law: LawDb,
+    from: Option[PruneCursor],
+    before_version: u64,
+    limit: u64,
+) -> Pruned waits {
+    let ran = store.run(
+        mut law.db,
+        None,
+        (store.copy_env(law_steps(law.handles)), store.copy_env(from), before_version, limit),
+        fn(mut tx, env) -> Result[Pruned, store.Error] {
+            prune(mut tx, env.0, env.1, env.2, env.3)
+        },
+    )
+    law_commit(mut law.db, take ran)
+}
+
+@test
+fn prune_keeps_unfinished_runs(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let mut law = law_open(d, c, r, tasks)
+    let (take services, take mailing, take billing) = signup.scripted_services(tasks)
+    let payment: signup.Port = Billing(channel.sender(services.payment))
+    let charge = "scripted-card"
+    let send = code.describe(signup.send_charge)
+    // The oldest run charges a card and parks before it records the receipt.
+    let parked = law_signup(mut law)
+    let key = result.unwrap(outside_key(StepId(run: parked, index: 1)))
+    let paying = law_attempt(mut law, parked, b"r1")
+    if let Ready = law_control(
+        mut law,
+        paying,
+        Enter(keyed_request(1, charge, send, First)),
+    ) {} else {
+        fail("charge never admitted")
+    }
+    let Ok(1u64) = signup.send_charge(payment, key, clone(charge)) else {
+        fail("charge refused")
+    }
+    if let Held = law_control(mut law, paying, Park(1)) {} else {
+        fail("run never parked")
+    }
+    // An equally old run finishes with one step recorded and one reply still on its way.
+    let over = law_enroll(mut law, 3)
+    let last = law_attempt(mut law, over, b"r1")
+    let _ = law_transaction(mut law, last, 0, law_bump, 1u64)
+    law_pending_step(mut law, last, 1)
+    let (release, delayed) = law_hold_reply(tasks, last, 1)
+    law_finish(mut law, last, Returned(list.new()))
+    let before_version = store.version(store.snapshot(law.db)) + 1
+    let mut deleted = 0u64
+    let mut from: Option[PruneCursor] = None
+    let mut calls = 0u64
+    loop forever {
+        let Pruned(deleted: gone, next: take next) = law_prune(mut law, from, before_version, 1)
+        calls += 1
+        deleted += gone
+        if gone > 1 || calls > 8 {
+            fail("a call went past its limit")
+        }
+        if let None = next {
+            break
+        }
+        from = take next
+    }
+    // The finished run's two step rows and its cap.
+    assert(deleted == 3)
+    let mut reopened = law_reopen(take law)
+    assert(law_late(mut reopened, release, take delayed))
+    let kept: Result[
+        Option[Result[u64, LawError]],
+        store.Error,
+    ] = recorded(reopened.db, law_steps(reopened.handles), StepId(run: over, index: 0))
+    if let Ok(None) = kept {} else {
+        fail("a pruned step is still recorded")
+    }
+    law_release(mut reopened, parked, b"r1")
+    let resumed = law_attempt(mut reopened, parked, b"r1")
+    // A program sends when its step is admitted and looks the charge up when it is in doubt.
+    match law_control(mut reopened, resumed, Enter(keyed_request(1, charge, send, First))) {
+        Doubt => (),
+        _ => {
+            let _ = signup.send_charge(payment, key, clone(charge))
+        },
+    }
+    // The service numbers the charges it takes, so a second one here means one was taken before.
+    let other = result.unwrap(outside_key(StepId(run: over, index: 1)))
+    let Ok(2u64) = signup.send_charge(payment, other, take charge) else {
+        fail("the parked run charged the card again")
+    }
+    let _ = take mailing
+    let _ = take billing
+    Ok(())
+}

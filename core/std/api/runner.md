@@ -701,6 +701,15 @@ holds the fingerprint and the result, including a callback error. With the
 step ID and the callback's result and error types, `steps.recorded` reads a
 finished result.
 
+Nothing deletes this history on its own. `steps.prune(mut tx, tables, from,
+before_version, limit)` deletes the caps and step rows of finished runs that were
+scheduled before Store version `before_version`. A waiting, running, held or
+parked run keeps its rows whatever its age. `limit` bounds the runs skipped and
+rows deleted by one call. Pass the returned `next` as `from` in a later
+transaction until it is `None`. `steps.recorded` finds nothing for a pruned run,
+and a completion that arrives late is still refused as `StaleAttempt`. Trigger
+outcomes have their own `triggers.prune_outcomes`.
+
 For a named schedule, read `runner.schedules` with `--key NAME`, or call
 `schedule.status` in a Place transaction. The schedule keeps its registration, next
 anchor, alarm ID, last business run ID, and recent events. The alarm ID changes on

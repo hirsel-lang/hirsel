@@ -749,6 +749,90 @@ pub fn recorded[R: codec, E: codec](
     }
 }
 
+/// Where the next `prune` call continues. Its value has no meaning to a caller.
+pub opaque type PruneCursor: codec + send {
+    run: triggers.TriggerKey
+}
+
+/// `deleted` counts step rows and step caps. A `next` of `None` means the walk is finished.
+pub type Pruned: codec + send {
+    deleted: u64,
+    next: Option[PruneCursor]
+}
+
+/// Deletes the step rows and step caps of this Store's finished runs that were scheduled
+/// before `before_version`, oldest first. A waiting, running, held or parked run keeps its
+/// rows. Afterwards `recorded` finds nothing for a pruned run. `limit` bounds the runs
+/// skipped and rows deleted together, so one call can delete nothing and still return a
+/// `next`. Pass `next` back to continue. A cursor from another Store identity starts over.
+pub fn prune(
+    mut tx: store.Tx,
+    t: Tables,
+    from: Option[PruneCursor],
+    before_version: u64,
+    limit: u64,
+) -> Result[Pruned, store.Error] {
+    let own = store.info(mut tx).id
+    let origin = triggers.Id(
+        store_hi: own.store.hi,
+        store_lo: own.store.lo,
+        branch: own.branch,
+        version: 0,
+        index: 0,
+    )
+    let Some(first) = triggers.key_for_id_tx(tx, t.triggers, origin)? else {
+        return Ok(Pruned(deleted: 0, next: None))
+    }
+    let low = match from {
+        Some(PruneCursor(run)) => if run.origin == first.origin {
+            run
+        } else {
+            first
+        },
+        None => first,
+    }
+    if low.version >= before_version {
+        return Ok(Pruned(deleted: 0, next: None))
+    }
+    if limit == 0 {
+        return Ok(Pruned(deleted: 0, next: Some(PruneCursor(run: low))))
+    }
+    let high = triggers.TriggerKey(origin: first.origin, version: before_version, index: 0)
+    let mut runs: List[triggers.TriggerKey] = list.new()
+    {
+        let mut rows = store.range(tx, t.caps, Included(low), Excluded(high))?
+        // One run past the budget, so a full batch still knows where the next call starts.
+        while list.len(runs) <= limit {
+            let Some((run, _)) = store.next_in(tx, mut rows)? else {
+                break
+            }
+            list.push(mut runs, run)
+        }
+    }
+    let mut left = limit
+    let mut deleted = 0u64
+    for run in runs {
+        if left == 0 {
+            return Ok(Pruned(deleted: deleted, next: Some(PruneCursor(run: run))))
+        }
+        if triggers.unsettled(tx, t.triggers, run)? {
+            left -= 1
+            continue
+        }
+        let cut = store.delete_prefix(mut tx, t.rows, run, triggers.trigger_key(), left)?
+        deleted += cut.deleted
+        left -= cut.deleted
+        if left == 0 {
+            return Ok(Pruned(deleted: deleted, next: Some(PruneCursor(run: run))))
+        }
+        if store.delete(mut tx, t.caps, run)? {
+            deleted += 1
+        }
+        left -= 1
+    }
+    Ok(Pruned(deleted: deleted, next: None))
+}
+
 pub type WriteRequest: send {
     origin: store.GrantOrigin,
     released: Receiver[()],
