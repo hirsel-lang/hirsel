@@ -1,0 +1,489 @@
+// What a run of tests did, by stage, for the whole command and for each program it built.
+
+// The recorded passes, as `result.cache` names them.
+const PASSES: String = "test_passes"
+
+/// What a test run, or one program it built, did. Each phase begins where the one before it ended.
+pub type Account {
+    started: u64,
+    phases: List[(String, u64)],
+    work: compile_stats.TestWork,
+    check: compile_stats.CheckStats,
+    cache: List[build_report.Tier],
+}
+
+/// The stages of a test run that reports them.
+pub type Observed {
+    on: bool,
+    at: u64,
+    all: Account,
+    // One for each launch the plan chose. A launch that recorded passes answered built none.
+    programs: List[Account],
+    // Whether the last of them is still at work.
+    open: bool,
+}
+
+pub type Progress {
+    stopped: bool,
+    pid: u64,
+    next: u64,
+    failed: bool,
+    // When the file system of the test directories was last found full, or 0.
+    full_ns: u64,
+    observed: Observed,
+}
+
+pub fn new_progress(pid: u64) -> Progress {
+    Progress(stopped: false, pid: pid, next: 1, failed: false, full_ns: 0, observed: unobserved())
+}
+
+pub fn unobserved() -> Observed {
+    Observed(
+        on: false,
+        at: 0,
+        all: account(0, compile_stats.no_check_stats()),
+        programs: [],
+        open: false,
+    )
+}
+
+fn account(started: u64, take check: compile_stats.CheckStats) -> Account {
+    Account(
+        started: started,
+        phases: [],
+        work: compile_stats.no_test_work(),
+        check: take check,
+        cache: [],
+    )
+}
+
+fn observed_now(mut o: Observed) -> u64 {
+    compile_stats.instant(mut o.all.check.sections)
+}
+
+fn observe_tier(mut o: Observed, take tier: build_report.Tier) {
+    if !o.on {
+        return
+    }
+    if o.open {
+        let n = list.len(o.programs)
+        list.push(mut o.programs[n - 1].cache, clone(tier))
+    }
+    list.push(mut o.all.cache, take tier)
+}
+
+fn observe_check(mut o: Observed, take stats: compile_stats.CheckStats, name: String) {
+    if !o.on {
+        return
+    }
+    if o.open {
+        let n = list.len(o.programs)
+        compile_stats.join(mut o.programs[n - 1].check, clone(stats), name)
+    }
+    compile_stats.join(mut o.all.check, take stats, name)
+}
+
+// Adds work outside a check, which `timed` measured.
+fn observe_sections(mut o: Observed, timed: compile_stats.Sections) {
+    if !o.on {
+        return
+    }
+    list.append(mut o.all.check.sections.clocks, timed.clocks)
+    for section in timed.done {
+        list.push(mut o.all.check.sections.done, clone(section))
+        if o.open {
+            let n = list.len(o.programs)
+            list.push(mut o.programs[n - 1].check.sections.done, clone(section))
+        }
+    }
+}
+
+fn observe_test(mut o: Observed, startup_ns: u64, body_ns: u64) {
+    o.all.work.startup_ns += startup_ns
+    o.all.work.body_ns += body_ns
+    o.all.work.count += 1
+    if o.open {
+        let n = list.len(o.programs)
+        o.programs[n - 1].work.startup_ns += startup_ns
+        o.programs[n - 1].work.body_ns += body_ns
+        o.programs[n - 1].work.count += 1
+    }
+}
+
+// The tests of one dispatch ran from `from` to `ended`, and their directories went by `now`.
+fn observe_dispatch(mut o: Observed, from: u64, ended: u64) {
+    if !o.on {
+        return
+    }
+    let now = observed_now(mut o)
+    list.push(mut o.all.work.tests, (from, ended))
+    list.push(mut o.all.work.cleanup, (ended, now))
+    if o.open {
+        let n = list.len(o.programs)
+        list.push(mut o.programs[n - 1].work.tests, (from, ended))
+        list.push(mut o.programs[n - 1].work.cleanup, (ended, now))
+    }
+}
+
+/// Starts the account of a test run when it is reported or written to a file, and the
+/// launcher's record when `report` or `trace` needs it.
+pub fn observe_tests(
+    report: compiler_flags_core.Report,
+    trace: bool,
+    metrics: bool,
+) -> Observed waits {
+    if report.profile || trace {
+        let _ = generation_platform.start_trace(trace)
+    }
+    let mut out = unobserved()
+    if report.phases || trace || metrics {
+        out.on = true
+        out.all.check = compile_stats.check_stats(true)
+        let now = observed_now(mut out)
+        out.at = now
+        out.all.started = now
+    }
+    take out
+}
+
+fn end_stage(mut o: Observed, name: String, now: u64) {
+    if !o.on || now < o.at {
+        return
+    }
+    list.push(mut o.all.phases, (clone(name), now - o.at))
+    if o.open {
+        let n = list.len(o.programs)
+        // A launch reads the recorded passes before it builds anything.
+        if name == "lookup" || name == "wait" {
+            o.programs[n - 1].started = now
+        } else {
+            list.push(mut o.programs[n - 1].phases, (clone(name), now - o.at))
+        }
+    }
+    o.at = now
+}
+
+/// Ends the stage that began when the last one did.
+pub fn observe_stage(mut progress: Progress, name: String) {
+    observe_plan(mut progress.observed, name)
+}
+
+fn observe_plan(mut o: Observed, name: String) {
+    if o.on {
+        let now = observed_now(mut o)
+        end_stage(mut o, name, now)
+    }
+}
+
+// What came before a launch's first stage is the plan.
+fn observe_member(mut progress: Progress) {
+    progress.observed.open = false
+    observe_stage(mut progress, "plan")
+    if progress.observed.on {
+        let at = progress.observed.at
+        list.push(mut progress.observed.programs, account(at, compile_stats.check_stats(true)))
+        progress.observed.open = true
+    }
+}
+
+/// Counts the recorded passes that `prepared` reports, and says why it runs the other tests.
+pub fn observe_passes(mut progress: Progress, prepared: Prepared) {
+    let Tests(names, _, _) = view prepared.invocation else {
+        return
+    }
+    if !progress.observed.on || list.is_empty(names) {
+        return
+    }
+    let Some(store) = view prepared.store else {
+        let row = build_report.unasked(PASSES, "disk", "unavailable")
+        observe_tier(mut progress.observed, take row)
+        return
+    }
+    if store.rerun || !store.eligible {
+        let why = if store.rerun {
+            "rerun"
+        } else {
+            "uncacheable"
+        }
+        observe_tier(mut progress.observed, build_report.unasked(PASSES, "disk", why))
+        return
+    }
+    let (mut held, mut covering, mut missing) = (0u64, 0u64, 0u64)
+    for i in 0u64 .. list.len(names) {
+        if list.contains(store.covering, names[i]) {
+            covering += 1
+        } else if i < list.len(store.restored) && option.is_some(view store.restored[i]) {
+            held += 1
+        } else {
+            missing += 1
+        }
+    }
+    for (
+        hits,
+        misses,
+        why,
+    ) in [(held, 0u64, ""), (0u64, covering, "coverage"), (0u64, missing, "not_recorded")] {
+        if hits + misses != 0 {
+            observe_tier(mut progress.observed, build_report.disk(PASSES, hits, misses, why))
+        }
+    }
+}
+
+/// Ends the tests of a launch, and the launch.
+pub fn observe_ran(mut progress: Progress) {
+    observe_stage(mut progress, "run")
+    progress.observed.open = false
+}
+
+fn stage_start(progress: Progress) -> u64 waits {
+    if progress.pid == 0 {
+        return 0
+    }
+    sample_time()
+}
+
+// Reports `name` as the time since `at`, which becomes the start of the next stage.
+fn stage(mut progress: Progress, name: String, mut at: u64) -> Result[(), PrepareError] waits {
+    observe_stage(
+        mut progress,
+        if name == "compile_check" {
+            "check"
+        } else {
+            name
+        },
+    )
+    if progress.pid == 0 {
+        return Ok(())
+    }
+    let now = sample_time()
+    phase(mut progress, name, at, Some(now), None) ?=> prepare_exec
+    at = now
+    Ok(())
+}
+
+fn observe_mark(mut o: Observed, name: String, at: u64, cpu: u64) {
+    compile_stats.clocked(mut o.all.check.sections, at, cpu)
+    end_stage(mut o, name, at)
+}
+
+// A walk that interleaved lowering with codegen reports both as one codegen stage.
+fn emit_stages(
+    mut progress: Progress,
+    marks: native.Marks,
+    mut at: u64,
+) -> Result[(), PrepareError] waits {
+    let from = if progress.observed.on {
+        progress.observed.at
+    } else {
+        at
+    }
+    if progress.pid == 0 && !progress.observed.on || marks.encoded < from {
+        return stage(mut progress, "codegen", mut at)
+    }
+    if marks.lowered >= from {
+        observe_mark(mut progress.observed, "lower", marks.lowered, marks.lowered_cpu)
+        phase(mut progress, "lower", at, Some(marks.lowered), None) ?=> prepare_exec
+        at = marks.lowered
+    }
+    observe_mark(mut progress.observed, "codegen", marks.encoded, marks.encoded_cpu)
+    phase(mut progress, "codegen", at, Some(marks.encoded), None) ?=> prepare_exec
+    at = marks.encoded
+    stage(mut progress, "link", mut at)
+}
+
+fn observed_check(
+    mut progress: Progress,
+    mut m: source.syntax.Module,
+    selected: Option[check.MemberEntry],
+    name: String,
+    mut keys: Option[check.Checkpoint],
+    mut saved: SavedCheck,
+) -> Result[check.Checked, check.Refusal] waits {
+    let mut sections = compile_stats.sections(progress.observed.on)
+    let began = compile_stats.instant(mut sections)
+    let mut stats = compile_stats.begun(take sections, began)
+    if option.is_none(view keys) {
+        let out = check.check_entry_observed(mut m, selected, mut stats)
+        observe_check(mut progress.observed, take stats, name)
+        return take out
+    }
+    let next = check.checkpoint_input(m, selected)
+    // Of the names, saved code is chosen by the guard alone.
+    let mut named = check.no_checkpoint()
+    named.guard = next.guard
+    keys = Some(take named)
+    compile_stats.lap(mut stats, compile_stats.KEYS, 0)
+    load_check(mut saved, next, mut stats)
+    let mut made = check.no_checkpoint()
+    let mut rechecked = 0u64
+    match check.check_checkpoint_observed(
+        mut saved.proofs,
+        mut made,
+        take next,
+        mut m,
+        selected,
+        false,
+        mut rechecked,
+        mut stats,
+    ) {
+        Ok(take done) => {
+            let mut checked = take done
+            keep_check(mut saved, take made, rechecked, mut checked.stats.sections)
+            compile_stats.lap(mut checked.stats, compile_stats.PROOF_WRITE, 0)
+            let account = replace(mut checked.stats, compile_stats.no_check_stats())
+            observe_check(mut progress.observed, take account, name)
+            Ok(take checked)
+        },
+        Error(refusals) => {
+            observe_check(mut progress.observed, take stats, name)
+            Error(clone(refusals[0]))
+        },
+    }
+}
+
+// The rows of an account whose last phase ended at `ended`, with the time and the CPU it took.
+fn account_rows(
+    o: Account,
+    clocks: compile_stats.Sections,
+    ended: u64,
+) -> (List[compile_stats.StageRow], u64, Option[u64]) {
+    let mut check = clone(o.check)
+    check.sections.clocks = clone(clocks.clocks)
+    let elapsed = ended - o.started
+    let cpu = compile_stats.cpu_between(clocks, o.started, ended)
+    let mut rows = compile_stats.stage_rows(o.started, o.phases, check, [])
+    compile_stats.test_rows(mut rows, o.work, clocks)
+    compile_stats.close_rows(mut rows, elapsed, cpu)
+    (take rows, elapsed, cpu)
+}
+
+// The JSON members of one account, each led by a comma, and its text.
+fn account_report(o: Account, rows: List[compile_stats.StageRow]) -> (String, String) {
+    let why = Some(compile_stats.invalidation_of(o.check))
+    let json = "\(build_report.cache_json(o.cache))\(compile_stats.report_json(rows, why))"
+    (json, "\(build_report.cache_text(o.cache))\(compile_stats.report_text(rows, why))")
+}
+
+fn total_json(elapsed: u64, cpu: Option[u64]) -> String {
+    let used = match cpu {
+        Some(n) => "\(n)",
+        None => "null",
+    }
+    "\"elapsed_ns\":\(elapsed),\"cpu_ns\":\(used)"
+}
+
+fn total_text(elapsed: u64, cpu: Option[u64]) -> String {
+    match cpu {
+        Some(n) => "elapsed_ns=\(elapsed) cpu_ns=\(n)\n",
+        None => "elapsed_ns=\(elapsed)\n",
+    }
+}
+
+fn led_lines(lead: String, text: String) -> String {
+    let mut out = ""
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        string.push(mut out, "\(lead)\(line)\n")
+        at = next
+    }
+    take out
+}
+
+/// Ends the account of a test run, writes `--generate-trace` when asked, and answers the
+/// report as JSON members, each followed by a comma, and as text.
+pub fn finish_observed(
+    launcher: Launcher,
+    report: compiler_flags_core.Report,
+    trace: Option[String],
+    metrics: Option[String],
+    mut progress: Progress,
+) -> Result[(String, String), String] waits {
+    if !progress.observed.on {
+        return Ok(("", ""))
+    }
+    progress.observed.open = false
+    observe_stage(mut progress, "report")
+    let all = view progress.observed.all
+    let clocks = view all.check.sections
+    let (mut stages, elapsed, cpu) = account_rows(all, clocks, progress.observed.at)
+    let mut programs: List[(Account, List[compile_stats.StageRow], u64, Option[u64])] = []
+    for one in progress.observed.programs {
+        // Only a launch that built a program read its inputs.
+        if list.is_empty(one.phases) || one.phases[0].0 != "inputs" {
+            continue
+        }
+        let mut ended = one.started
+        for (_, ns) in one.phases {
+            ended += ns
+        }
+        let (take rows, took, used) = account_rows(one, clocks, ended)
+        list.push(mut programs, (clone(one), take rows, took, used))
+    }
+    let mut profile: List[build_trace.Phase] = []
+    if report.profile || trace != None {
+        let Some((take data, dropped)) = generation_platform.read_trace() else {
+            return Error("this launcher cannot record a compile")
+        }
+        let Some(take log) = build_trace.read(data, dropped) else {
+            return Error("the launcher's compile record is unreadable")
+        }
+        let phases = build_trace.profile(log, all.started, all.phases)
+        if let Some(path) = view trace {
+            let relative = self_host.workspace_relative(launcher.workspace, clone(path))?
+            let text = build_trace.document(log, all.started, phases)
+            self_host.atomic_write_rel(launcher.workspace, relative, string.as_bytes(text))?
+        }
+        if report.profile {
+            measure_rows(log, mut stages)
+            for i in 0u64 .. list.len(programs) {
+                measure_rows(log, mut programs[i].1)
+            }
+            profile = build_trace.by_name(phases)
+        }
+    }
+    if !report.phases && metrics == None {
+        return Ok(("", ""))
+    }
+    let (take members_json, take members_text) = account_report(all, stages)
+    let mut json = build_report.timed_json("phases", build_report.by_name(all.phases))
+    let mut text = ""
+    for (name, ns) in build_report.by_name(all.phases) {
+        string.push(mut text, "phase \(name) \(ns) ns\n")
+    }
+    string.push(mut json, "\(members_json),\"total\":{\(total_json(elapsed, cpu))}")
+    string.push(mut text, "\(members_text)total \(total_text(elapsed, cpu))")
+    string.push(mut json, ",\"programs\":[")
+    for i in 0u64 .. list.len(programs) {
+        let (one, rows, took, used) = view programs[i]
+        let (more, lines) = account_report(one, rows)
+        let lead = "\"program\":\(i + 1),\"tests\":\(one.work.count)"
+        if i > 0 {
+            string.push(mut json, ",")
+        }
+        string.push(mut json, "{\(lead),\(total_json(took, used))\(more)}")
+        string.push(mut text, "program \(i + 1) tests=\(one.work.count) \(total_text(took, used))")
+        string.push(mut text, led_lines("program \(i + 1) ", lines))
+    }
+    string.push(mut json, "]")
+    if report.profile {
+        string.push(mut json, build_trace.profile_json(profile))
+        string.push(mut text, build_trace.profile_text(profile))
+    }
+    let members = string.slice(json, 1, string.byte_len(json))
+    if let Some(path) = view metrics {
+        let relative = self_host.workspace_relative(launcher.workspace, clone(path))?
+        self_host.atomic_write_rel(launcher.workspace, relative, string.as_bytes("{\(members)}\n"))?
+    }
+    if !report.phases {
+        return Ok(("", ""))
+    }
+    Ok(("\(members),", take text))
+}
+
+fn measure_rows(log: build_trace.Log, mut rows: List[compile_stats.StageRow]) {
+    for i in 0u64 .. list.len(rows) {
+        let (instructions, heap) = build_trace.measure(log, rows[i].laps)
+        rows[i].instructions = instructions
+        rows[i].heap = heap
+    }
+}

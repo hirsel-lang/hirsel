@@ -4341,6 +4341,29 @@
     xor eax, eax
     finish
 
+# cpu_hook(which) reads the CPU clock of the process (2) or of this thread (3) in
+# nanoseconds. Any other clock, or a failed read, is 0.
+.section .text.cpu_hook,"ax"
+    lea rax, [rdi - 2]
+    cmp rax, 1
+    ja .Lcpu_none
+    sub rsp, 24
+    mov rsi, rsp
+    mov eax, 228
+    syscall
+    test rax, rax
+    jnz .Lcpu_failed
+    mov rax, [rsp]
+    imul rax, rax, 1000000000
+    add rax, [rsp + 8]
+    add rsp, 24
+    finish
+.Lcpu_failed:
+    add rsp, 24
+.Lcpu_none:
+    xor eax, eax
+    finish
+
 .section .text.parallel_dispatch,"ax"
     mov ecx, 0x3ff000
     mov r8, [rcx + 2328]

@@ -3,6 +3,9 @@
 // the main thread. Work inside bodies is summed over the threads that did it, so it has no
 // elapsed time of its own. `None` is a number the compile did not measure, never 0.
 
+/// The row for what a stage's parts leave of it, and for what the stages leave of a command.
+pub const UNACCOUNTED: String = "unaccounted"
+
 // Stages of a check, as positions in `stage_name`.
 pub const IMPORTS: u64 = 0
 
@@ -130,6 +133,8 @@ pub type Sections: key {
     byte_count: u64,
     count: u64,
     done: List[Section],
+    // The CPU time the process had used at each instant a stage began or ended.
+    clocks: List[(u64, u64)],
 }
 
 pub type CheckStats: key {
@@ -162,6 +167,8 @@ pub type StageRow: key {
     self_ns: Option[u64],
     worker_work_ns: Option[u64],
     queue_ns: Option[u64],
+    // Of every thread of the process, during the laps.
+    cpu_ns: Option[u64],
     instructions: Option[u64],
     // Two's complement.
     heap: Option[u64],
@@ -185,7 +192,55 @@ pub type Invalidation: key {
 }
 
 pub fn sections(on: bool) -> Sections {
-    Sections(enabled: on, at: 0, byte_count: 0, count: 0, done: ir.empty_list())
+    Sections(
+        enabled: on,
+        at: 0,
+        byte_count: 0,
+        count: 0,
+        done: ir.empty_list(),
+        clocks: ir.empty_list(),
+    )
+}
+
+/// Keeps the CPU time the process had used at `at`. 0 is a clock that was not read.
+pub fn clocked(mut s: Sections, at: u64, cpu: u64) {
+    if s.enabled && at != 0 && cpu != 0 {
+        ir.push(mut s.clocks, (at, cpu))
+    }
+}
+
+/// The clock where one stage ends and the next begins. Only an account that is kept reads the
+/// CPU clock.
+pub fn instant(mut s: Sections) -> u64 {
+    let now = native.boundary()
+    if s.enabled {
+        clocked(mut s, now, native.process_cpu_ns())
+    }
+    now
+}
+
+/// The CPU time the process used between two of those instants, when both read it.
+pub fn cpu_between(s: Sections, from: u64, to: u64) -> Option[u64] {
+    cpu_during(clock_map(s), [(from, to)])
+}
+
+fn clock_map(s: Sections) -> Map[u64, u64] {
+    let mut at: Map[u64, u64] = map.new()
+    for (instant, cpu) in s.clocks {
+        ir.map_insert(mut at, instant, cpu)
+    }
+    take at
+}
+
+fn cpu_during(clocks: Map[u64, u64], laps: List[(u64, u64)]) -> Option[u64] {
+    if list.is_empty(laps) {
+        return None
+    }
+    let mut sum = 0u64
+    for (from, to) in laps {
+        sum += int.saturating_sub(ir.map_get(clocks, to)?, ir.map_get(clocks, from)?)
+    }
+    Some(sum)
 }
 
 /// Opens a section in place of any still open. It must end within the lap and the phase it
@@ -194,7 +249,8 @@ pub fn enter(mut s: Sections) {
     if s.enabled {
         s.byte_count = 0
         s.count = 0
-        s.at = native.boundary()
+        let now = instant(mut s)
+        s.at = now
     }
 }
 
@@ -206,7 +262,7 @@ pub fn handled(mut s: Sections, count: u64, size: u64) {
 
 pub fn leave(mut s: Sections, name: String) {
     if s.enabled {
-        let now = native.boundary()
+        let now = instant(mut s)
         ir.push(
             mut s.done,
             Section(
@@ -264,7 +320,7 @@ pub fn begun(take earlier: Sections, at: u64) -> CheckStats {
 /// Ends the open lap as `stage`, which did `count` more of its work.
 pub fn lap(mut s: CheckStats, stage: u64, count: u64) {
     if s.enabled {
-        let now = native.boundary()
+        let now = instant(mut s.sections)
         if s.lap_at != 0 && now >= s.lap_at {
             ir.push(mut s.laps, Lap(stage: stage, from: s.lap_at, to: now))
         }
@@ -534,6 +590,7 @@ pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
     for x in other.sections.done {
         ir.push(mut s.sections.done, ir.dup(x))
     }
+    ir.extend(mut s.sections.clocks, other.sections.clocks)
     for i in 0u64 .. CHECK_STAGES {
         s.counts[i] += other.counts[i]
     }
@@ -627,6 +684,7 @@ fn row(name: String, within: Option[String]) -> StageRow {
         self_ns: None,
         worker_work_ns: None,
         queue_ns: None,
+        cpu_ns: None,
         instructions: None,
         heap: None,
         byte_count: None,
@@ -634,33 +692,129 @@ fn row(name: String, within: Option[String]) -> StageRow {
     )
 }
 
-/// Adds what the processes of `count` tests did within `run`, summed over the processes, and the
-/// time removing their directories took.
-pub fn test_rows(
-    mut out: List[StageRow],
-    startup_ns: u64,
-    body_ns: u64,
-    cleanup_ns: u64,
-    count: u64,
-) {
-    if count == 0 {
-        return
+fn less(whole: Option[u64], parts: Option[u64]) -> Option[u64] {
+    match (whole, parts) {
+        (Some(w), Some(p)) => Some(int.saturating_sub(w, p)),
+        _ => None,
     }
-    for (name, ns) in [("test_startup", startup_ns), ("test_body", body_ns)] {
-        let mut r = row(name, Some("run"))
-        r.worker_work_ns = Some(ns)
-        r.count = Some(count)
-        ir.push(mut out, take r)
+}
+
+fn plus(sum: Option[u64], part: Option[u64]) -> Option[u64] {
+    match (sum, part) {
+        (Some(a), Some(b)) => Some(a + b),
+        (Some(a), None) => Some(a),
+        _ => part,
     }
-    for i in 0u64 .. list.len(out) {
-        if out[i].name == "run" {
-            out[i].self_ns = None
+}
+
+// What the parts of `whole` leave of it, or `None` when it has no parts or measured nothing they
+// divide. The parts are the rows from `first` on that are within `whole.within`.
+fn rest(out: List[StageRow], first: u64, whole: StageRow) -> Option[StageRow] {
+    let (
+        mut elapsed,
+        mut work,
+        mut cpu,
+    ): (Option[u64], Option[u64], Option[u64]) = (None, None, None)
+    let mut timed = true
+    for i in first .. list.len(out) {
+        let part = view out[i]
+        if part.within != whole.within {
+            continue
+        }
+        elapsed = plus(elapsed, part.elapsed_ns)
+        work = plus(work, part.worker_work_ns)
+        cpu = plus(cpu, part.cpu_ns)
+        if part.cpu_ns == None && part.worker_work_ns != Some(0) {
+            timed = false
         }
     }
-    let mut r = row("cleanup", Some("run"))
-    r.elapsed_ns = Some(cleanup_ns)
-    r.self_ns = Some(cleanup_ns)
-    ir.push(mut out, take r)
+    let mut r = row(UNACCOUNTED, whole.within)
+    r.elapsed_ns = less(whole.elapsed_ns, elapsed)
+    r.self_ns = r.elapsed_ns
+    r.worker_work_ns = less(whole.worker_work_ns, work)
+    if timed {
+        r.cpu_ns = less(whole.cpu_ns, cpu)
+    }
+    if r.elapsed_ns == None && r.worker_work_ns == None && r.cpu_ns == None {
+        return None
+    }
+    Some(take r)
+}
+
+// Ends the parts of the row at `place`, which are the rows after it. A row without any stays as
+// it is.
+fn close_parts(mut out: List[StageRow], place: u64) {
+    let mut whole = ir.dup(out[place])
+    whole.within = Some(ir.dup(whole.name))
+    if let Some(take r) = rest(out, place + 1, whole) {
+        ir.push(mut out, take r)
+    }
+}
+
+/// Ends the rows of a command, or of one program of it, that took `elapsed_ns` and `cpu_ns`.
+pub fn close_rows(mut out: List[StageRow], elapsed_ns: u64, cpu_ns: Option[u64]) {
+    let mut whole = row("", None)
+    whole.elapsed_ns = Some(elapsed_ns)
+    whole.cpu_ns = cpu_ns
+    if let Some(take r) = rest(out, 0, whole) {
+        ir.push(mut out, take r)
+    }
+}
+
+/// What the processes of a run's tests did, summed over them, and the elapsed time the run spent
+/// on them and on removing their directories.
+pub type TestWork: key {
+    startup_ns: u64,
+    body_ns: u64,
+    count: u64,
+    tests: List[(u64, u64)],
+    cleanup: List[(u64, u64)],
+}
+
+pub fn no_test_work() -> TestWork {
+    TestWork(startup_ns: 0, body_ns: 0, count: 0, tests: ir.empty_list(), cleanup: ir.empty_list())
+}
+
+fn lap_row(name: String, laps: List[(u64, u64)], s: Sections) -> StageRow {
+    let mut r = row(name, Some("run"))
+    let mut elapsed = 0u64
+    for (from, to) in laps {
+        elapsed += to - from
+    }
+    r.elapsed_ns = Some(elapsed)
+    r.laps = ir.dup(laps)
+    r.cpu_ns = cpu_during(clock_map(s), laps)
+    take r
+}
+
+/// Adds the parts of `run`, when the run started a test.
+pub fn test_rows(mut out: List[StageRow], work: TestWork, s: Sections) {
+    let mut place = 0u64
+    while place < list.len(out) && (out[place].name != "run" || out[place].within != None) {
+        place += 1
+    }
+    if work.count == 0 || place == list.len(out) {
+        return
+    }
+    let after = ir.dup(ir.slice_list(out, place + 1, list.len(out)))
+    list.truncate(mut out, place + 1)
+    // The processes overlap, so their time is no part of the run's.
+    ir.push(mut out, lap_row("tests", work.tests, s))
+    for (name, ns) in [("test_startup", work.startup_ns), ("test_body", work.body_ns)] {
+        let mut r = row(name, Some("tests"))
+        r.worker_work_ns = Some(ns)
+        r.count = Some(work.count)
+        ir.push(mut out, take r)
+    }
+    let mut cleanup = lap_row("cleanup", work.cleanup, s)
+    cleanup.self_ns = cleanup.elapsed_ns
+    ir.push(mut out, take cleanup)
+    close_parts(mut out, place)
+    let left = out[list.len(out) - 1].self_ns
+    out[place].self_ns = left
+    for r in after {
+        ir.push(mut out, ir.dup(r))
+    }
 }
 
 fn phase_stage(phase: String) -> String {
@@ -694,6 +848,7 @@ fn section_rows(
     except: List[(u64, u64)],
     within: Option[String],
     s: Sections,
+    clocks: Map[u64, u64],
 ) -> u64 {
     let first = list.len(out)
     let mut held = 0u64
@@ -716,6 +871,9 @@ fn section_rows(
         out[k].count = Some(option.unwrap_or(out[k].count, 0u64) + x.count)
         ir.push(mut out[k].laps, (x.from, x.to))
     }
+    for k in first .. list.len(out) {
+        out[k].cpu_ns = cpu_during(clocks, out[k].laps)
+    }
     held
 }
 
@@ -726,6 +884,7 @@ fn check_rows(
     spans: List[(u64, u64)],
     within: Option[String],
     s: CheckStats,
+    clocks: Map[u64, u64],
 ) -> u64 {
     let mut held = 0u64
     for stage in 0u64 .. list.len(s.counts) {
@@ -751,6 +910,7 @@ fn check_rows(
         }
         held += elapsed
         r.elapsed_ns = Some(elapsed)
+        r.cpu_ns = cpu_during(clocks, r.laps)
         let whole = elapsed == total
         if whole {
             r.count = Some(s.counts[stage])
@@ -768,12 +928,12 @@ fn check_rows(
         }
         let place = list.len(out)
         ir.push(mut out, ir.dup(r))
-        let inner = section_rows(mut out, r.laps, [], Some(ir.dup(r.name)), s.sections)
+        let inner = section_rows(mut out, r.laps, [], Some(ir.dup(r.name)), s.sections, clocks)
         if stage != BODIES {
             out[place].self_ns = Some(elapsed - inner)
-            continue
         }
-        if !whole {
+        if stage != BODIES || !whole {
+            close_parts(mut out, place)
             continue
         }
         for kind in 0u64 .. BODY_KINDS {
@@ -785,12 +945,13 @@ fn check_rows(
             }
             ir.push(mut out, take b)
         }
+        close_parts(mut out, place)
     }
     let mut laps: List[(u64, u64)] = ir.empty_list()
     for l in s.laps {
         ir.push(mut laps, (l.from, l.to))
     }
-    held + section_rows(mut out, spans, laps, within, s.sections)
+    held + section_rows(mut out, spans, laps, within, s.sections, clocks)
 }
 
 /// The stages of a compile that began at `started`. Each phase is a stage, and a phase met
@@ -826,14 +987,17 @@ pub fn stage_rows(
         tops[k].elapsed_ns = Some(option.unwrap_or(tops[k].elapsed_ns, 0u64) + ns)
         ir.push(mut tops[k].laps, (from, at))
     }
+    let clocks = clock_map(s.sections)
     let mut out: List[StageRow] = ir.empty_list()
     for r in tops {
         let place = list.len(out)
         ir.push(mut out, ir.dup(r))
-        let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s)
+        out[place].cpu_ns = cpu_during(clocks, r.laps)
+        let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s, clocks)
         out[place].self_ns = Some(option.unwrap_or(r.elapsed_ns, 0u64) - held)
+        close_parts(mut out, place)
     }
-    check_rows(mut out, [(0, started), (at, int.U64_MAX)], None, s)
+    check_rows(mut out, [(0, started), (at, int.U64_MAX)], None, s, clocks)
     take out
 }
 
@@ -929,6 +1093,7 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, ",\"self_ns\":\(number(r.self_ns))")
         string.push(mut out, ",\"worker_work_ns\":\(number(r.worker_work_ns))")
         string.push(mut out, ",\"queue_ns\":\(number(r.queue_ns))")
+        string.push(mut out, ",\"cpu_ns\":\(number(r.cpu_ns))")
         string.push(mut out, ",\"instructions_u\":\(number(r.instructions))")
         string.push(mut out, ",\"heap_bytes\":\(heap)")
         string.push(mut out, ",\"bytes\":\(number(r.byte_count)),\"count\":\(number(r.count))}")
@@ -1005,6 +1170,9 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         }
         if let Some(n) = r.queue_ns {
             string.push(mut out, " queue_ns=\(n)")
+        }
+        if let Some(n) = r.cpu_ns {
+            string.push(mut out, " cpu_ns=\(n)")
         }
         if let Some(n) = r.instructions {
             string.push(mut out, " instructions_u=\(n)")

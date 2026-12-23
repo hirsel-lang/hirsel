@@ -1580,12 +1580,25 @@ number that was not measured is null in JSON and left out of a line. Zero is a m
 | `name` | The stage. |
 | `within` | The stage it is part of, or null for a phase of the whole command. |
 | `elapsed_ns` | Time on the main thread. It is null for the parts of `bodies`, which threads share. |
-| `self_ns` | `elapsed_ns` without the rows within this one. It is null when one of those has no `elapsed_ns`. |
+| `self_ns` | `elapsed_ns` without the measured parts of the stage, as its `unaccounted` row has it. It is null when one of those has no `elapsed_ns`. |
 | `worker_work_ns` | Time summed over the threads that did the work. |
 | `queue_ns` | For work split over threads, the elapsed time beyond the busiest thread's. |
+| `cpu_ns` | CPU time that all threads of the process used while the stage ran. |
 | `instructions_u`, `heap_bytes` | As in `result.profile`, with `--self-profile` only. |
 | `bytes` | The size of what the stage read or wrote. |
 | `count` | How many items it handled. |
+
+`cpu_ns` is a measurement of its own and no part of `elapsed_ns`. It is more than `elapsed_ns` when
+several threads were busy, and less when the stage mostly waited. It leaves out processes that the
+command started, such as tests. It is null where the host's CPU clock is not read, as on ARM64
+Linux and macOS, and for the parts of work that threads share. `hirsel build` and `hirsel check`
+measure it only for the stages of a check and for reading and saving what a compile keeps.
+`worker_work_ns` is time by the clock, and includes the time a thread waited for a processor.
+
+A stage with parts has a last part named `unaccounted`, which is what the others leave of it. So
+the parts of a stage add up to it, in each of `elapsed_ns`, `worker_work_ns` and `cpu_ns` that was
+measured for all of them. Two rows can have the same `name`, and `name` and `within` together tell
+them apart.
 
 The rows whose `within` is null add up to the command. They are `source_read_parse`, `check`,
 `lowering_passes` and `codegen` (or `lowering_codegen` when they interleave), `layout_link`,
@@ -1634,7 +1647,8 @@ its kind there:
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
 
 Saving for the next compile has rows too. `parse_write` is within `source_read_parse`, and the
-others are within `save`. `bytes` is the size before compression and encryption:
+others are within `save`. A test run saves its proofs during the check, so it also has them within
+`proof_write`. `bytes` is the size before compression and encryption:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
@@ -1698,22 +1712,64 @@ Each row of `result.cache` also has the time its tier took, as `queue_ns` (waiti
 was read), `serialization_ns` (packing and signing), `upload_ns` (requests that write) and
 `blocking_ns`, the time the build waited on the tier for all of these.
 
-`hirsel test` reports the phases `plan`, `lookup` (reading recorded passes), `wait` (for another
-run of the same tests), `inputs`, `parse`, `check`, `case_check`, `setup` (choosing the image's
-runtime and grants), `keys` (working out what each test depends on and which passes still hold),
-`lower`, `codegen`, `link`, `save` (keeping compiled functions for the next build), `prepare` and
-`run`. `result.phases`, `result.profile` and `result.stages` have one row per name, which adds up
-every package it builds, and the trace has each phase where it ran. Reading the sources and
-choosing the tests is `plan`. A plan that has to parse reports that as `parse`, and the trace
-shows `plan` before and after it. Within `run`, `test_startup` and `test_body` sum the time the
-test processes took to start and to run, and `cleanup` is the time spent removing their
-directories. Counters cover the compiler and not those processes.
+`hirsel test` reports these phases. `result.phases`, `result.profile` and `result.stages` have one
+row per name, which adds up every program it builds, and the trace has each phase where it ran:
+
+| Phase | Work |
+| --- | --- |
+| `plan` | Reading the sources and choosing the tests. A plan that has to parse reports that as `parse`, and the trace shows `plan` before and after it. |
+| `lookup` | Reading recorded passes. |
+| `wait` | Waiting for another run of the same tests. |
+| `inputs` | Reading what a program is built from, and looking for the linked program. |
+| `parse`, `check` | As in a build. The stages of a check are within `check`. |
+| `case_check` | Preparing and checking the refusal cases. |
+| `setup` | Choosing the program's runtime and grants. |
+| `keys` | Working out what each test depends on, and which passes still hold. |
+| `lower`, `codegen`, `link` | Making the program. `codegen` includes lowering when the two interleave. |
+| `save` | Keeping the compiled functions for the next build. |
+| `prepare` | Saving the program, and making it ready to start. |
+| `run` | Running the tests. |
+| `report` | What follows the last test. |
+
+Within `run`, `tests` is the time spent on the test processes and `cleanup` the time spent removing
+their directories. The processes overlap, so within `tests`, `test_startup` and `test_body` have
+only a `worker_work_ns`, which sums the time they took to start and to run, with the number of
+tests as `count`. Counters cover the compiler and not those processes.
+
+`result.total` has the command's `elapsed_ns` and `cpu_ns`. The rows whose `within` is null add up
+to it, and the one named `unaccounted` is what no phase covers.
+
+`result.programs` has an entry for each test program that the run built or took from the cache, in
+order. `program` counts them from 1 and `tests` is how many tests ran in it. Its `elapsed_ns`,
+`cpu_ns`, `cache`, `stages` and `invalidation` have the form they have for the command, and its
+stages add up to it in the same way. A program starts after its recorded passes were looked up, and
+ends with its last test. Planning, those lookups and `report` belong to the command alone. As text
+the command has a `total KEY=N ...` line, and each program a `program N KEY=N ...` line followed by
+its own lines, each led by `program N`.
+
+The caches of a test run in `result.cache` are all on `disk`:
+
+| Cache | A hit is | Reasons for a miss |
+| --- | --- | --- |
+| `test_passes` | A test answered by its recorded pass. | `not_recorded`, no pass of this test with this code is recorded. `coverage`, a recorded pass cannot give the coverage the run reports. |
+| `test_binary` | A program that was already linked. | The first input that changed since these tests were last built: `compiler`, `target`, `grants`, `options` or `sources`. `first_run`, they never were. `evicted`, nothing changed but the program is gone. `pass_keys`, the program is kept, but this run must build once to record passes. `uncacheable`, the build may not be reused. `unavailable`, the cache cannot be opened. |
+| `member_check` | A package whose own bodies an earlier run checked. | `not_recorded` |
+| `selected_check` | A smaller check, of only what the chosen tests reach. | `refused: ` and the diagnostic. The full check ran instead. |
+| `members` | A compiled function taken from saved code. | `changed` |
+| `saved_members` | The saved code of one earlier program of these tests, in a row that also has misses. | `damaged`, the code could not be read. Otherwise, why this program's code could not be saved. |
+
+A cache with misses for two reasons has a row for each. When the run did not look for recorded
+passes, the row of `test_passes` has null `hits` and `misses`, and its reason is `rerun`,
+`uncacheable` when the tests take something that may not be reused, or `unavailable`.
+
+The names of stages, caches and reasons in this section, up to a colon, are stable. A later version
+can add names, and a reader should keep a row whose name it does not know.
 
 `--metrics FILE` on `hirsel check`, `hirsel build` or `hirsel test` writes the same measurements
 to FILE as one JSON object, whose members are `phases`, `stages` and `invalidation`, and does
-not change what the command prints. The object of a build or test also has `cache`, and that of
-a build also `passes` and `counters`. A build that restored its executable writes only `phases`,
-`cache` and `counters`. With `--self-profile` each object also has `profile` and the
+not change what the command prints. The object of a build or test also has `cache`, that of a
+build also `passes` and `counters`, and that of a test `total` and `programs`. A build that
+restored its executable writes only `phases`, `cache` and `counters`. With `--self-profile` each object also has `profile` and the
 instructions and heap bytes of each stage. The object of a refused check or build has only an
 empty `phases`. A test run writes FILE when its tests have run, whether they passed or not. One
 that selects no test, or stops before running any, writes nothing. `hirsel test` refuses

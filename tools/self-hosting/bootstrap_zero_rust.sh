@@ -80,7 +80,7 @@ HDATA
         done
     done <<<$'hirsel-core-rt format36 format36\nhirsel-rt-sim handover simulator.handover'
     # An older seed's list of runner files lacks these, so give it their code in one it knows.
-    (cd "$scratch/tools/self-hosting" && cat prepared_{doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{doc_examples,saved_build,test_rooms}.hirsel </dev/null)
+    (cd "$scratch/tools/self-hosting" && cat prepared_{account,doc_examples,saved_build,test_rooms}.hirsel >>prepared_results.hirsel && tee prepared_{account,doc_examples,saved_build,test_rooms}.hirsel </dev/null)
     # Only the reader is used here. It stages the full inventory from the
     # checkout with its current pins, which the seed does not know.
     echo 'toolchain_v1.Packages(packages: ["source"])' >"$scratch/core/programs/toolchain-packages.hdata"
