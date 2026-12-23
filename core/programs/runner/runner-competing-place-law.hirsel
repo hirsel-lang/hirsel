@@ -408,29 +408,20 @@ pub type CpEntry: send {
 
 pub type CpJournal: send {
     entries: List[CpEntry],
+    at: Map[u64, u64],
 }
 
 pub fn cp_journal() -> CpJournal {
-    CpJournal(entries: list.new())
+    CpJournal(entries: list.new(), at: map.new())
 }
 
 pub fn cp_intend(mut j: CpJournal, id: u64, op: CpOp) {
+    let _ = map.insert(mut j.at, id, list.len(j.entries))
     list.push(mut j.entries, CpEntry(id, op: clone(op), fate: CpIntended))
 }
 
-fn cp_entry_at(j: CpJournal, id: u64) -> Option[u64] {
-    let mut i = list.len(j.entries)
-    while i > 0u64 {
-        i -= 1u64
-        if j.entries[i].id == id {
-            return Some(i)
-        }
-    }
-    None
-}
-
 pub fn cp_settle(mut j: CpJournal, id: u64, take fate: CpFate) {
-    let Some(i) = cp_entry_at(j, id) else {
+    let Some(i) = map.get(j.at, id) else {
         fail("competing place: settled an operation the journal never intended")
     }
     let op = clone(j.entries[i].op)
@@ -492,11 +483,19 @@ pub type CpVerdict: send {
 
 // Resolves every unresolved id by its dedup key at the cut, then checks every key, body,
 // presence, version and result against a replay of the journal's applied operations.
+fn cp_done(cut: CpCut, applied_at: Map[u64, u64], id: u64) -> Option[CpDone] {
+    let Some(at) = map.get(applied_at, id) else {
+        return None
+    }
+    let (_, done) = clone(cut.ops[at])
+    Some(take done)
+}
+
 pub fn cp_verify(mut j: CpJournal, cut: CpCut, seed: CpSeed) -> Result[CpVerdict, String] {
     let mut by_seq: List[Option[u64]] = list.filled(cut.seq + 1u64, None)
     for at in 0u64 .. list.len(cut.ops) {
         let (id, done) = clone(cut.ops[at])
-        let Some(i) = cp_entry_at(j, id) else {
+        let Some(i) = map.get(j.at, id) else {
             return Error("operation \(id) has an effect the journal never intended")
         }
         if !cp_same_op(j.entries[i].op, done.op) {
@@ -510,25 +509,20 @@ pub fn cp_verify(mut j: CpJournal, cut: CpCut, seed: CpSeed) -> Result[CpVerdict
         }
         let _ = list.set(mut by_seq, done.seq, Some(at))
     }
+    let mut applied_at: Map[u64, u64] = map.new()
+    for at in 0u64 .. list.len(cut.ops) {
+        let (id, _) = cut.ops[at]
+        let _ = map.insert(mut applied_at, id, at)
+    }
     let mut resolved = 0u64
     for id in cp_unresolved(j) {
-        let mut found: Option[CpDone] = None
-        for (at, done) in cut.ops {
-            if at == id {
-                found = Some(clone(done))
-            }
-        }
+        let found = cp_done(cut, applied_at, id)
         cp_settle(mut j, id, CpResolved(take found))
         resolved += 1u64
     }
     let mut applied = 0u64
     for e in j.entries {
-        let mut stored: Option[CpDone] = None
-        for (at, done) in cut.ops {
-            if at == e.id {
-                stored = Some(clone(done))
-            }
-        }
+        let stored = cp_done(cut, applied_at, e.id)
         match (clone(e.fate), clone(stored)) {
             (CpAcked(said), Some(done)) => if !cp_same_result(said, done.result) {
                 return Error("operation \(e.id) was acknowledged with another result")
@@ -657,6 +651,24 @@ pub fn cp_place_a(seed: u64, first_id: u64, count: u64, s: CpSeed) -> List[CpArr
     take out
 }
 
+/// Without sums, a point read takes the place of each sum, so every request touches a few rows.
+fn cp_mix(take arrivals: List[CpArrival], sums: u64, keys: u64) -> List[CpArrival] {
+    if sums != 0u64 {
+        return take arrivals
+    }
+    let mut out: List[CpArrival] = list.with_capacity(list.len(arrivals))
+    for i in 0u64 .. list.len(arrivals) {
+        list.push(
+            mut out,
+            match arrivals[i] {
+                CpSum => CpPoint(i % keys),
+                other => clone(other),
+            },
+        )
+    }
+    take out
+}
+
 pub fn cp_place_b(seed: u64, volume: u64, point: u64, large: u64, spin: u64) -> List[CpArrival] {
     let points = order.max(1u64, volume / 2u64 / order.max(point, 1u64))
     let larges = order.max(1u64, volume / 2u64 / order.max(large, 1u64))
@@ -704,6 +716,9 @@ pub type CpTally: send {
     failed: u64,
     timed_out: u64,
     missed: u64,
+    behind: u64,
+    backlog: u64,
+    started: u64,
     useful_bytes: u64,
     oldest_ns: u64,
     waits: List[u64],
@@ -718,6 +733,9 @@ pub fn cp_tally() -> CpTally {
         failed: 0u64,
         timed_out: 0u64,
         missed: 0u64,
+        behind: 0u64,
+        backlog: 0u64,
+        started: 0u64,
         useful_bytes: 0u64,
         oldest_ns: 0u64,
         waits: list.new(),
@@ -776,6 +794,14 @@ pub fn cp_report(place: String, arm: String, t: CpTally, elapsed_ns: u64) -> Str
         t.useful_bytes * 1000000000u64 / elapsed_ns
     }
     "CP place=\(place) arm=\(arm) offered=\(t.offered) on_time=\(t.on_time) late=\(t.late) refused=\(t.refused) failed=\(t.failed) timed_out=\(t.timed_out) missed=\(t.missed) p50_ns=\(p50) p95_ns=\(p95) p99_ns=\(p99) oldest_ns=\(t.oldest_ns) useful_bytes_per_s=\(rate)"
+}
+
+/// Where every missed arrival stopped: the generator ran too late for it, or the client already
+/// held its limit of started calls. `started` counts the calls the client accepted.
+pub fn cp_miss_report(place: String, t: CpTally) -> String {
+    let answered = list.len(t.waits)
+    let other = t.missed - t.behind - t.backlog
+    "MISSED place=\(place) behind=\(t.behind) backlog=\(t.backlog) other=\(other) started=\(t.started) answered=\(answered)"
 }
 
 pub type CpLoad: send {
@@ -990,7 +1016,16 @@ pub type CpDrive {
     b: List[CpArrival],
 }
 
+type CpEntries {
+    apply: client.Callee[CpAsk, Result[CpResult, u32]],
+    read: client.Callee[u64, Result[Option[CpRow], u32]],
+    total: client.Callee[u64, Result[CpTotal, u32]],
+    bulk_put: client.Callee[CpBulk, Result[u64, u32]],
+    bulk_get: client.Callee[u64, Result[u64, u32]],
+}
+
 type CpSide {
+    entries: CpEntries,
     keys: u64,
     tally: CpTally,
     flights: List[CpFlight],
@@ -1000,7 +1035,22 @@ type CpSide {
 }
 
 fn cp_side(keys: u64, lanes: u64) -> CpSide {
-    CpSide(keys, tally: cp_tally(), flights: list.new(), next: 0u64, lane: 0u64, lanes)
+    let entries = CpEntries(
+        apply: client.transact_entry(cp_apply),
+        read: client.transact_entry(cp_read),
+        total: client.transact_entry(cp_total),
+        bulk_put: client.transact_entry(cp_bulk_put),
+        bulk_get: client.transact_entry(cp_bulk_get),
+    )
+    CpSide(
+        entries: take entries,
+        keys,
+        tally: cp_tally(),
+        flights: list.new(),
+        next: 0u64,
+        lane: 0u64,
+        lanes,
+    )
 }
 
 fn cp_classify[R](
@@ -1053,11 +1103,7 @@ fn cp_land(
                 o,
                 got,
                 refused,
-            ) = cp_classify(
-                load,
-                client.outcome_of(client.transact_entry(cp_apply), take done),
-                wait_ns,
-            )
+            ) = cp_classify(load, client.outcome_of(side.entries.apply, take done), wait_ns)
             match take got {
                 Some(take result) => cp_settle(mut j, ask.id, CpAcked(take result)),
                 None => if refused {
@@ -1073,11 +1119,7 @@ fn cp_land(
                 o,
                 _,
                 _,
-            ) = cp_classify(
-                load,
-                client.outcome_of(client.transact_entry(cp_read), take done),
-                wait_ns,
-            )
+            ) = cp_classify(load, client.outcome_of(side.entries.read, take done), wait_ns)
             cp_count(mut side.tally, o, wait_ns, size)
         },
         CpSum => {
@@ -1085,11 +1127,7 @@ fn cp_land(
                 o,
                 got,
                 _,
-            ) = cp_classify(
-                load,
-                client.outcome_of(client.transact_entry(cp_total), take done),
-                wait_ns,
-            )
+            ) = cp_classify(load, client.outcome_of(side.entries.total, take done), wait_ns)
             if let Some(seen) = got {
                 if seen.units != total {
                     return Error(
@@ -1104,11 +1142,7 @@ fn cp_land(
                 o,
                 _,
                 _,
-            ) = cp_classify(
-                load,
-                client.outcome_of(client.transact_entry(cp_bulk_put), take done),
-                wait_ns,
-            )
+            ) = cp_classify(load, client.outcome_of(side.entries.bulk_put, take done), wait_ns)
             cp_count(mut side.tally, o, wait_ns, size)
         },
         CpBulkRead(_) => {
@@ -1116,11 +1150,7 @@ fn cp_land(
                 o,
                 _,
                 _,
-            ) = cp_classify(
-                load,
-                client.outcome_of(client.transact_entry(cp_bulk_get), take done),
-                wait_ns,
-            )
+            ) = cp_classify(load, client.outcome_of(side.entries.bulk_get, take done), wait_ns)
             cp_count(mut side.tally, o, wait_ns, size)
         },
     }
@@ -1140,37 +1170,25 @@ fn cp_send(
     let started = match arrival {
         CpWrite(ask) => {
             cp_intend(mut j, ask.id, ask.op)
-            client.start(mut c, lane, client.transact_entry(cp_apply), clone(ask), CP_CALL_MS, tag)
+            client.start(mut c, lane, side.entries.apply, clone(ask), CP_CALL_MS, tag)
         },
-        CpPoint(k) => client.start(mut c, lane, client.transact_entry(cp_read), k, CP_CALL_MS, tag),
-        CpSum => client.start(
-            mut c,
-            lane,
-            client.transact_entry(cp_total),
-            side.keys,
-            CP_CALL_MS,
-            tag,
-        ),
+        CpPoint(k) => client.start(mut c, lane, side.entries.read, k, CP_CALL_MS, tag),
+        CpSum => client.start(mut c, lane, side.entries.total, side.keys, CP_CALL_MS, tag),
         CpBulkWrite(
             w,
-        ) => client.start(
-            mut c,
-            lane,
-            client.transact_entry(cp_bulk_put),
-            clone(w),
-            CP_CALL_MS,
-            tag,
-        ),
-        CpBulkRead(
-            k,
-        ) => client.start(mut c, lane, client.transact_entry(cp_bulk_get), k, CP_CALL_MS, tag),
+        ) => client.start(mut c, lane, side.entries.bulk_put, clone(w), CP_CALL_MS, tag),
+        CpBulkRead(k) => client.start(mut c, lane, side.entries.bulk_get, k, CP_CALL_MS, tag),
     }
     match started {
         Ok(()) => {
+            side.tally.started += 1u64
             list.push(mut side.flights, CpFlight(tag, due_ns, arrival: take arrival))
             true
         },
-        Error(_) => {
+        Error(why) => {
+            if let Backlog(_) = why {
+                side.tally.backlog += 1u64
+            }
             if let CpWrite(ask) = arrival {
                 cp_settle(mut j, ask.id, CpNotApplied)
             }
@@ -1252,6 +1270,7 @@ fn cp_drive(
                     cp_intend(mut j, ask.id, ask.op)
                     cp_settle(mut j, ask.id, CpNotApplied)
                 }
+                side_a.tally.behind += 1u64
                 cp_count(mut side_a.tally, Missed, 0u64, 0u64)
             } else if !cp_send(mut ca, mut side_a, mut j, take arrival, due, tag) {
                 cp_count(mut side_a.tally, Missed, 0u64, 0u64)
@@ -1265,6 +1284,9 @@ fn cp_drive(
                 sent = late <= miss && cp_send(mut cl, mut side_b, mut j, take arrival, due, tag)
             }
             if !sent {
+                if late > miss {
+                    side_b.tally.behind += 1u64
+                }
                 cp_count(mut side_b.tally, Missed, 0u64, 0u64)
             }
         }
@@ -1921,10 +1943,11 @@ pub type CpBench: send {
     checkpoint_bytes: u64,
     group_commits: u64,
     lanes: u64,
+    sums: u64,
 }
 
 pub const CP_USAGE: String =
-    "usage: alone|together|drain|b [--arrivals N] [--seed N] [--keys N] [--units N] [--body N] [--large N] [--spin N] [--gap-us N] [--slo-ms N] [--miss-ms N] [--checkpoint-bytes N] [--group-commits N] [--lanes N]"
+    "usage: alone|together|drain|b [--arrivals N] [--seed N] [--keys N] [--units N] [--body N] [--large N] [--spin N] [--gap-us N] [--slo-ms N] [--miss-ms N] [--checkpoint-bytes N] [--group-commits N] [--lanes N] [--sums 0|1]"
 
 pub fn cp_bench_args(words: List[String]) -> Result[CpBench, String] {
     if list.is_empty(words) {
@@ -1949,6 +1972,7 @@ pub fn cp_bench_args(words: List[String]) -> Result[CpBench, String] {
         checkpoint_bytes: 4194304u64,
         group_commits: 8u64,
         lanes: 8u64,
+        sums: 1u64,
     )
     let mut i = 1u64
     while i < list.len(words) {
@@ -1986,6 +2010,8 @@ pub fn cp_bench_args(words: List[String]) -> Result[CpBench, String] {
             b.group_commits = n
         } else if flag == "--lanes" {
             b.lanes = n
+        } else if flag == "--sums" {
+            b.sums = n
         } else {
             return Error("unknown flag \(flag); \(CP_USAGE)")
         }
@@ -2216,7 +2242,7 @@ fn cp_bench_run(
     let dir_a = host.mkdtemp(parent, mut name_a) ?=> |_| "no directory for Place A"
     let mut name_b = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let dir_b = host.mkdtemp(parent, mut name_b) ?=> |_| "no directory for Place B"
-    let stream_a = cp_place_a(b.seed, 1u64, b.arrivals, seed)
+    let stream_a = cp_mix(cp_place_a(b.seed, 1u64, b.arrivals, seed), b.sums, b.keys)
     let volume = cp_volume(stream_a)
     let stream_b = cp_place_b(b.seed, volume, b.body, b.large, b.spin)
     let mut verdict = string.from("")
@@ -2271,6 +2297,7 @@ fn cp_bench_run(
                 total,
             )?
             cp_line(out, cp_report("A", "alone", side_a.tally, host.mono_ns(clock) - start))
+            cp_line(out, cp_miss_report("A", side_a.tally))
             accounted = cp_accounted(side_a.tally)
         } else {
             let pb = cp_start(
@@ -2296,6 +2323,8 @@ fn cp_bench_run(
             let elapsed = host.mono_ns(clock) - start
             cp_line(out, cp_report("A", "together", side_a.tally, elapsed))
             cp_line(out, cp_report("B", "together", side_b.tally, elapsed))
+            cp_line(out, cp_miss_report("A", side_a.tally))
+            cp_line(out, cp_miss_report("B", side_b.tally))
             accounted = cp_accounted(side_a.tally) && cp_accounted(side_b.tally)
             if let Some(take c) = take cb {
                 client.close(take c)
