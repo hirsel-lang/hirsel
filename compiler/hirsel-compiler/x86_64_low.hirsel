@@ -203,3 +203,256 @@ fn adjust(mut a: Asm, r: u8, group: u8, n: i32) -> Result[(), EncodeFault] {
     byte(mut a, modrm(3, group, r))?
     immediate(mut a, n)
 }
+
+// Move entry-lifted float/SIMD register constants down to the deepest loop-free block
+// dominating all their reachable uses, using scratch RAX in body blocks.
+pkg fn sink_bank_consts(b: ir.Body, guarded: bool, mut p: machine.Plan) {
+    if list.is_empty(p.blocks) {
+        return
+    }
+    let mut targets: List[u64] = ir.empty_list()
+    let entry = replace(mut p.blocks[0].ops, [])
+    let mut kept: List[machine.Op] = list.with_capacity(list.len(entry))
+    let mut j = 0u64
+    while j < list.len(entry) {
+        if j + 2 < list.len(entry) {
+            if let (
+                machine.Imm(dst: t, bits: bits),
+                machine.Move(dst: machine.Reg(x), src: machine.Reg(r)),
+                machine.Define(name: name, ..),
+            ) = (entry[j], entry[j + 1], entry[j + 2]) && t == machine.R11 && r == t && x >= 16 {
+                if list.is_empty(targets) {
+                    targets = direct.bank_const_targets(b)
+                }
+                let dest = targets[name]
+                let moves = dest != direct.NO_CONST_BLOCK && dest != 0 && (!guarded || dest > 1)
+                if moves {
+                    let mut ops: List[
+                        machine.Op,
+                    ] = [
+                        machine.Imm(dst: machine.RAX, bits: bits),
+                        machine.Move(dst: machine.Reg(x), src: machine.Reg(machine.RAX)),
+                    ]
+                    ir.extend(mut ops, replace(mut p.blocks[p.body[dest]].ops, []))
+                    p.blocks[p.body[dest]].ops = take ops
+                }
+                if moves || dest == direct.NO_CONST_BLOCK {
+                    j += 3
+                    continue
+                }
+            }
+        }
+        ir.push(mut kept, entry[j])
+        j += 1
+    }
+    p.blocks[0].ops = take kept
+}
+
+// Whether every reader of the flags at `after` asks only for equality. A zero set between
+// the test and its reader keeps the flags, so it does not end the search.
+fn only_zf_consumers(ops: List[machine.Op], after: u64) -> bool {
+    for k in after + 1 .. list.len(ops) {
+        match ops[k] {
+            machine.Branch(cond: c, ..)
+                | machine.Select(cond: c, ..)
+                | machine.SetBit(cond: c, ..) => {
+                if c != machine.Equal && c != machine.NonZero {
+                    return false
+                }
+            }
+            _ => {
+                if sets_flags(ops[k]) {
+                    return true
+                }
+            }
+        }
+    }
+    true
+}
+
+// Drop `test r, r` / `cmp r, 0` when a preceding flag-setting ALU or non-zero immediate
+// shift already set ZF from `r` and every flag consumer reads only ZF.
+fn elide_tests(mut p: machine.Plan, mut ins: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        // The registers whose word decided ZF.
+        let mut tested = 0u64
+        let mut dropped = false
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let o = p.blocks[i].ops[j]
+            match o {
+                machine.Test(r) | machine.CmpImm(left: r, imm: 0) => {
+                    if tested & reg_bit(r) != 0 && only_zf_consumers(p.blocks[i].ops, j) {
+                        p.blocks[i].ops[j] = machine.Term
+                        dropped = true
+                        continue
+                    }
+                }
+                machine.Move(
+                    dst: machine.Reg(d),
+                    src: machine.Reg(s),
+                ) if tested & reg_bit(s) != 0 => {
+                    tested = tested | reg_bit(d)
+                    continue
+                }
+                _ => {}
+            }
+            tested = match o {
+                machine.Arith(op: op, dst: d, ..)
+                    | machine.ArithImm(op: op, dst: d, ..)
+                    | machine.ArithSlot(op: op, dst: d, ..) if op != machine.Mul => reg_bit(d),
+                machine.ShiftImm(dst: d, count: 1 ..= 63, ..) => reg_bit(d),
+                machine.Imm(bits: 0, ..) | machine.Status(..) | machine.Pack(..) => 0,
+                _ => if sets_flags(o) {
+                    0
+                } else {
+                    tested & ~writes_of(p, p.blocks[i].ops, j)
+                },
+            }
+        }
+        if dropped {
+            remove_terms(mut p.blocks[i].ops)
+            list.clear(mut ins)
+        }
+    }
+}
+
+// The registers op `j` writes, r10 too where it makes an address there.
+fn writes_of(p: machine.Plan, ops: List[machine.Op], j: u64) -> u64 {
+    let (_, writes) = reg_effect(p, ops, j)
+    match ops[j] {
+        machine.Lea(..) | machine.Field(..) => writes | reg_bit(machine.R10),
+        _ => writes,
+    }
+}
+
+// Whether every use of `r` after op `j` of block `i` is the count of a 64-bit shift.
+fn shift_only_use(p: machine.Plan, ins: List[u64], i: u64, j: u64, r: u8) -> bool {
+    let ops = view p.blocks[i].ops
+    let count = reg_bit(machine.RCX)
+    let mut held = reg_bit(r)
+    let mut shifts = false
+    for k in j + 1 .. list.len(ops) {
+        let (used, _) = reg_effect(p, ops, k)
+        match ops[k] {
+            machine.Shift(dst: d, ..) if used & held == count && d != machine.RCX => {
+                shifts = true
+                continue
+            }
+            machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) if held & reg_bit(s) != 0 => {
+                if d >= 16 {
+                    return false
+                }
+                held = held | reg_bit(d)
+                continue
+            }
+            machine.Branch(to: t, ..)
+                | machine.Jump(to: t)
+                | machine.TaskGuard(to: t, ..) if entry_live(ins, t) & held != 0 => return false,
+            machine.Jump(..) | machine.Trap => return shifts,
+            machine.Ret => return shifts && RETURNED & held == 0,
+            _ => {}
+        }
+        if used & held != 0 {
+            return false
+        }
+        held = held & ~writes_of(p, ops, k)
+        if held == 0 {
+            return shifts
+        }
+    }
+    shifts && i + 1 < list.len(p.blocks) && entry_live(ins, i + 1) & held == 0
+}
+
+// 64-bit x86-64 variable shifts already mask CL mod 64, so drop `and r, 63` feeding only shifts.
+// It reads the register it writes, so dropping it leaves each live-in set as it was.
+fn elide_shift_mask(mut p: machine.Plan, mut ins: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut dropped = false
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.ArithImm(op: machine.And, dst: r, imm: 63) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if list.is_empty(ins) {
+                ins = live_ins(p)
+            }
+            if flags_dead(p.blocks[i].ops, j) && shift_only_use(p, ins, i, j, r) {
+                p.blocks[i].ops[j] = machine.Term
+                dropped = true
+            }
+        }
+        if dropped {
+            remove_terms(mut p.blocks[i].ops)
+        }
+    }
+}
+
+// Narrow stores read only their low bytes, so store the word an `Extend` or a covering `and`
+// starts from. Neither change moves a register into or out of a live-in set.
+fn elide_narrow_store_extend(mut p: machine.Plan, mut ins: List[u64]) {
+    for i in 0u64 .. list.len(p.blocks) {
+        let mut tail = no_live_tail()
+        let mut dropped = false
+        let mut j = list.len(p.blocks[i].ops)
+        while j > 0 {
+            j -= 1
+            let (d, width, at): (u8, u8, Option[machine.Sum]) = match p.blocks[i].ops[j] {
+                machine.StoreNarrow(src: d, width: w) => (d, w, None),
+                machine.StoreAt(src: d, at: at, width: w) if w < 8 => (d, w, Some(at)),
+                _ => continue,
+            }
+            if list.is_empty(ins) {
+                ins = live_ins(p)
+            }
+            // Whether anything but the store reads `d`.
+            let mut read = live_at(p, ins, mut tail, i, j + 1) & reg_bit(d) != 0
+                || match at {
+                    Some(x) => x.base == d || x.index == d,
+                    None => d == machine.R10,
+                }
+            let mut written = reg_bit(machine.R10) | reg_bit(machine.RSP) | reg_bit(machine.RBP)
+            let mut k = j
+            while k > 0 {
+                k -= 1
+                let o = p.blocks[i].ops[k]
+                let (used, _) = reg_effect(p, p.blocks[i].ops, k)
+                let defs = writes_of(p, p.blocks[i].ops, k)
+                if defs & reg_bit(d) == 0 {
+                    // A block branched to in between may read the whole word too.
+                    let away = match o {
+                        machine.Branch(to: t, ..)
+                            | machine.TaskGuard(to: t, ..) => entry_live(ins, t),
+                        _ => 0,
+                    }
+                    read = read || (used | away) & reg_bit(d) != 0
+                    written = written | defs
+                    continue
+                }
+                let from = match o {
+                    machine.Extend(src: s, width: w, ..) if width <= w => s,
+                    machine.ArithImm(
+                        op: machine.And,
+                        imm: m,
+                        ..,
+                    ) if direct.covers_low(int.truncate(int.widen::[i32, i64](m)), width)
+                        && flags_dead(p.blocks[i].ops, k) => d,
+                    _ => break,
+                }
+                if from == d {
+                    if !read {
+                        p.blocks[i].ops[k] = machine.Term
+                        dropped = true
+                    }
+                } else if written & reg_bit(from) == 0 {
+                    p.blocks[i].ops[j] = match at {
+                        Some(x) => machine.StoreAt(src: from, at: x, width: width),
+                        None => machine.StoreNarrow(src: from, width: width),
+                    }
+                }
+                break
+            }
+        }
+        if dropped {
+            remove_terms(mut p.blocks[i].ops)
+        }
+    }
+}

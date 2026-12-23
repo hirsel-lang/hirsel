@@ -28,10 +28,11 @@ type Flow {
 fn ways_on(b: ir.Body, t: u64, mut out: List[u64]) {
     ir.clear(mut out)
     ir.successors(b, t, mut out)
+    let ends = list.len(out)
     for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
         if let Some(f) = ir.fail_of(b, b.insts[k]) {
             let s: u64 = int.widen(f.id)
-            if list.is_empty(out) || out[list.len(out) - 1] != s {
+            if list.len(out) == ends || out[list.len(out) - 1] != s {
                 ir.push(mut out, s)
             }
         }
@@ -120,21 +121,9 @@ fn dominators(f: Flow) -> List[u64] {
             let t = f.order[i]
             let mut best = UNSEEN
             for j in f.first[t] .. f.first[t + 1] {
-                let mut p = f.at[f.preds[j]]
-                if p == UNSEEN || up[p] == UNSEEN {
-                    continue
-                }
-                if best == UNSEEN {
-                    best = p
-                    continue
-                }
-                while p != best {
-                    while p > best {
-                        p = up[p]
-                    }
-                    while best > p {
-                        best = up[best]
-                    }
+                let p = f.at[f.preds[j]]
+                if p != UNSEEN && up[p] != UNSEEN {
+                    best = dom_meet(up, best, p)
                 }
             }
             if best != up[i] {
@@ -421,4 +410,224 @@ pkg fn block_weights(b: ir.Body) -> List[u64] {
         }
     }
     weight
+}
+
+pkg const NO_CONST_BLOCK: u64 = UNSEEN
+
+fn dom_meet(up: List[u64], a: u64, b: u64) -> u64 {
+    if a == UNSEEN {
+        return b
+    }
+    if b == UNSEEN {
+        return a
+    }
+    let mut x = a
+    let mut y = b
+    while x != y {
+        while x > y {
+            x = up[x]
+        }
+        while y > x {
+            y = up[y]
+        }
+    }
+    x
+}
+
+fn has_backedge(f: Flow, t: u64) -> bool {
+    let pos = f.at[t]
+    for j in f.first[t] .. f.first[t + 1] {
+        let p = f.at[f.preds[j]]
+        if p != UNSEEN && p >= pos {
+            return true
+        }
+    }
+    false
+}
+
+// For each SSA name, the deepest loop-free block dominating all reachable uses (0 for entry,
+// or NO_CONST_BLOCK if unused in reachable blocks).
+pkg fn bank_const_targets(b: ir.Body) -> List[u64] {
+    let f = flow(b)
+    let up = dominators(f)
+    let depths = loop_depths(b)
+    let names = ir.names(b)
+    let mut ncd: List[u64] = ir.empty_list()
+    ir.fill(mut ncd, names, UNSEEN)
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    for t in view f.order {
+        let rpo = f.at[t]
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in view uses {
+                ncd[x] = dom_meet(up, ncd[x], rpo)
+            }
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+        }
+        ir.terminator_uses(b, t, mut uses)
+        for x in view uses {
+            ncd[x] = dom_meet(up, ncd[x], rpo)
+        }
+        ir.clear(mut uses)
+    }
+    let mut out: List[u64] = list.with_capacity(names)
+    for x in 0u64 .. names {
+        let mut d = ncd[x]
+        if d == UNSEEN {
+            ir.push(mut out, NO_CONST_BLOCK)
+            continue
+        }
+        while d > 0 && (depths[f.order[d]] > 0 || has_backedge(f, f.order[d])) {
+            d = up[d]
+        }
+        ir.push(mut out, f.order[d])
+    }
+    take out
+}
+
+// Whether `m` keeps every bit of the low `width` bytes, fewer than eight.
+pkg fn covers_low(m: u64, width: u8) -> bool {
+    let low = (1u64 << int.widen(width) * 8) - 1
+    m & low == low
+}
+
+fn invert_cmp(op: ir.CompareOp) -> ir.CompareOp {
+    match op {
+        ir.Eq => ir.Ne,
+        ir.Ne => ir.Eq,
+        ir.Lt => ir.Ge,
+        ir.Le => ir.Gt,
+        ir.Gt => ir.Le,
+        ir.Ge => ir.Lt,
+    }
+}
+
+fn is_nonzero(consts: List[Option[u64]], name: u64) -> bool {
+    consts[name] != None && consts[name] != Some(0)
+}
+
+// Whether taking the `yes` or the other way of a branch on `cond` proves `arg` is not zero.
+fn branch_proves_nonzero(
+    b: ir.Body,
+    consts: List[Option[u64]],
+    def_inst: List[u64],
+    cond: u64,
+    yes: bool,
+    arg: u64,
+) -> bool {
+    if yes && cond == arg {
+        return true
+    }
+    if def_inst[cond] == UNSEEN {
+        return false
+    }
+    let ir.Compare(op: test, ty: ty, left: l, right: r, ..) = b.insts[def_inst[cond]] else {
+        return false
+    }
+    let op = if yes {
+        test
+    } else {
+        invert_cmp(test)
+    }
+    let (left, right) = (ir.value_name(l), ir.value_name(r))
+    if left == arg || right == arg {
+        // `arg` above or below the other side, when it is on the left.
+        let (other, above, below) = if left == arg {
+            (right, ir.Gt, ir.Lt)
+        } else {
+            (left, ir.Lt, ir.Gt)
+        }
+        let zero = consts[other] == Some(0)
+        if op == ir.Ne || op == below && signed(ty) {
+            return zero
+        }
+        return op == above && (zero || !signed(ty))
+            || op == invert_cmp(below) && !signed(ty) && is_nonzero(consts, other)
+    }
+    if op == ir.Ne && def_inst[arg] != UNSEEN {
+        if let ir.Binary(op: ir.BitXor, left: x, right: y, ..) = b.insts[def_inst[arg]] {
+            return x == l && y == r || x == r && y == l
+        }
+    }
+    false
+}
+
+// Marks Clz/Ctz instructions whose operand is provably non-zero so x86-64 can omit the
+// zero-fallback `cmove`.
+fn nonzero_bit_counts(b: ir.Body, consts: List[Option[u64]]) -> List[bool] {
+    let mut out: List[bool] = ir.empty_list()
+    let mut def_inst: List[u64] = ir.empty_list()
+    ir.fill(mut def_inst, ir.names(b), UNSEEN)
+    let mut any = false
+    for k in 0u64 .. list.len(b.insts) {
+        match b.insts[k] {
+            ir.Binary(result: r, ..) | ir.Compare(result: r, ..) => {
+                def_inst[ir.value_name(r)] = k
+            }
+            ir.Call(..) => {
+                any = any || zeros_counted(b, k) != None
+            }
+            _ => {}
+        }
+    }
+    if !any {
+        return take out
+    }
+    let f = flow(b)
+    ir.fill(mut out, list.len(b.insts), false)
+    for t in 0u64 .. list.len(b.blocks) {
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let Some(arg) = zeros_counted(b, k) else {
+                continue
+            }
+            let mut nz = is_nonzero(consts, arg)
+            if def_inst[arg] != UNSEEN {
+                if let ir.Binary(op: ir.BitOr, left: l, right: r, ..) = b.insts[def_inst[arg]] {
+                    nz = is_nonzero(consts, ir.value_name(l))
+                        || is_nonzero(consts, ir.value_name(r))
+                }
+            }
+            let mut cur = t
+            for _ in 0u64 .. 4 {
+                if nz || cur == 0 || f.first[cur + 1] - f.first[cur] != 1 {
+                    break
+                }
+                let from = f.preds[f.first[cur]]
+                // A failing instruction leaves before the branch.
+                if let ir.Branch(condition: cond, yes: y, no: n) = b.blocks[from].term {
+                    let to: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                    let or: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+                    nz = (to == cur || or == cur)
+                        && branch_proves_nonzero(
+                            b,
+                            consts,
+                            def_inst,
+                            ir.value_name(cond),
+                            to == cur,
+                            arg,
+                        )
+                }
+                cur = from
+            }
+            out[k] = nz
+        }
+    }
+    take out
+}
+
+// The name whose leading or trailing zeros instruction `k` counts.
+fn zeros_counted(b: ir.Body, k: u64) -> Option[u64] {
+    let op = machine.inline_bit_count(b, k)?
+    let ir.Call(call: c) = b.insts[k] else {
+        return None
+    }
+    let ir.ByValue(v) = b.args[int.widen(b.calls[int.widen(c.id)].args.start)] else {
+        return None
+    }
+    if op == machine.Popcnt {
+        return None
+    }
+    Some(ir.value_name(v))
 }
