@@ -8,7 +8,9 @@ An editor-side client drives a kit's `hirsel lsp` through framed stdio. It cover
 - fragmented frames;
 - revisions in order, plus a coalesced burst;
 - cancellation;
-- shutdown.
+- shutdown;
+- the errors of a file that is not open, through an unsaved repair, a close, a repair on disk and a
+  deletion.
 
 The focused Linux CI step uses `tools/ci/installed` to lock a scratch package
 outside the checkout and check the CLI's OWN-7 byte span. This suite checks
@@ -17,22 +19,23 @@ diagnostic against the corrected version and rejects a stale quick fix.
 
 To run just the editor suite, write the ignored `lsp-kit.hdata` here. Pin the
 candidate kit's `hirsel` by SHA-256. Use the scratch package directory as
-`work` (an empty directory also works for the open buffers alone).
+`work` (an empty directory also works for the open buffers alone), and `target/closed`
+here, which must exist, as `closed`.
 
 ```hdata
 exec_v1.Policy(profiles: [("hirsel", Profile(
     image: "/abs/kit/hirsel",
     argv0: "hirsel",
-    args: [[Lit("lsp")], [Lit("--version")]],
+    args: [[Lit("lsp")], [Lit("--version")], [Lit("check"), Lit("."), Lit("--json"), Lit("--offline")]],
     env: [("HOME", Fixed("/abs/home"))],
-    dirs: [("work", "/abs/editor")],
+    dirs: [("work", "/abs/editor"), ("closed", "/abs/lsp-stdio/target/closed")],
 ))])
 ```
 
 Then, from this directory, run:
 
 ```bash
-"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hdata hirsel' --no-cache
+"$KIT/hirsel" test . --all --frozen --grant 'Exec=lsp-kit.hdata hirsel' --grant Fs --no-cache
 ```
 
 ## Memory over a long session
@@ -58,9 +61,8 @@ name, and an expression in it that the edits may change.
 
 Before the first edit, the kit's own `hirsel check` must accept the program, and every member when
 it is a workspace. If it does not, the run stops with the errors and records nothing: edits of a
-refused program cost something else, and a server shows no error in a file that is not open. The
-first line of `server.jsonl` says that the check passed, the SHA-256 of the program's files, how
-many definitions it has and how many came from the cache.
+refused program cost something else. The first line of `server.jsonl` says that the check passed,
+the SHA-256 of the program's files, how many definitions it has and how many came from the cache.
 
 A last argument `broken` is the other case, under its own name: it puts an error in the second
 source, requires the first check to refuse it, and expects a refusal after every edit.

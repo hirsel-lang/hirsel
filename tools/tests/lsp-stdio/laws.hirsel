@@ -3,6 +3,9 @@
 // and gives it the locked scratch package as its working directory. The
 // server maps the client's /own7 root URI to that directory.
 
+// The policy's `closed` directory is the test's own `target/closed`, so its second law can edit
+// files behind the server's back.
+
 const OWN7_URI: String = "file:///own7/main.hirsel"
 
 fn own7_round_trip(
@@ -236,14 +239,18 @@ fn printed_release(x: Exec) -> Result[String, String] waits {
     )
 }
 
-// Spawns the policy's `hirsel lsp` in its `work` dir, runs the session over its
-// stdio and requires a clean exit afterwards.
-fn serve(x: Exec, enc: String, release: String) -> Result[(), String] waits {
+// Spawns the policy's `hirsel lsp` in `dir`, runs `session` over its stdio and
+// requires a clean exit afterwards.
+fn serve(
+    x: Exec,
+    dir: String,
+    session: scoped fn(mut WriteHalf, mut ReadHalf) -> Result[(), String] waits,
+) -> Result[(), String] waits {
     let launch = Launch(
         program: "hirsel",
         args: [b"lsp"],
         env: list.new(),
-        dir: "work",
+        dir: clone(dir),
         path: "",
         io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
     )
@@ -255,7 +262,7 @@ fn serve(x: Exec, enc: String, release: String) -> Result[(), String] waits {
     let mut proc = take child
     let mut w = take input
     let mut r = take output
-    let run = own7_round_trip(mut w, mut r, enc, release)
+    let run = session(mut w, mut r)
     let _ = take w
     if let Error(take why) = take run {
         let _ = exec.signal(mut proc, SigKill)
@@ -273,9 +280,163 @@ fn serve(x: Exec, enc: String, release: String) -> Result[(), String] waits {
 fn installed_lsp_keeps_own7_symbol_ranges_over_framed_stdio(x: Exec) -> Result[(), String] waits {
     let release = printed_release(x)?
     for enc in ["utf-16", "utf-8"] {
-        if let Error(why) = serve(x, enc, release) {
+        let run = serve(
+            x,
+            "work",
+            scoped fn(mut w: WriteHalf, mut r: ReadHalf) waits {
+                own7_round_trip(mut w, mut r, enc, release)
+            },
+        )
+        if let Error(why) = run {
             return Error("\(enc): \(why)")
         }
     }
     Ok(())
+}
+
+const NEAR: String = "pub fn base(x: u64) -> u64 { x + 1 }\n"
+
+// The last arm never runs, which is a warning and not an error.
+const LATE: String =
+    "type Light = Red | Amber\nfn late(l: Light) -> u64 { match l { Red => 1u64, _ => 2u64, Amber => 3u64 } }\n"
+
+const FAR_URI: String = "file:///closed/far.hirsel"
+
+// What `hirsel check` says of the files on disk, as the editor would show it. The sources are ASCII.
+fn checked(x: Exec) -> Result[List[(String, u64, u64, u64)], String] waits {
+    let launch = Launch(
+        program: "hirsel",
+        args: [b"check", b".", b"--json", b"--offline"],
+        env: list.new(),
+        dir: "closed",
+        path: "",
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Discard),
+    )
+    let Ok(Spawned(take child, _, Some(take output), _)) = exec.spawn(x, launch) else {
+        return Error("cannot launch the kit's hirsel check")
+    }
+    let mut proc = take child
+    let mut r = take output
+    let mut wire = client.wire()
+    let said = receive_line(mut r, mut wire)?
+    let _ = exec.wait(mut proc, Never)
+    let mut rows: List[(String, u64, u64, u64)] = list.new()
+    region reg {
+        let Ok(doc) = std.json.parse(reg, said) else {
+            return Error("hirsel check printed invalid JSON")
+        }
+        let Some(Arr(found)) = field(doc, "diagnostics") else {
+            return Error("hirsel check printed no diagnostics: \(said)")
+        }
+        let mut i = 0u64
+        while let Some(one) = indexed.get(found, i) {
+            i += 1
+            let Some(at) = field(one, "primary") else {
+                return Error("hirsel check places no diagnostic: \(said)")
+            }
+            let (
+                Ok(rule),
+                Ok(module),
+                Ok(line),
+                Ok(from),
+                Ok(to),
+            ) = (
+                std.json.text_field(one, "rule"),
+                std.json.text_field(at, "module"),
+                std.json.u64_field(at, "line"),
+                std.json.u64_field(at, "column"),
+                std.json.u64_field(at, "end_column"),
+            ) else {
+                return Error("hirsel check places no diagnostic: \(said)")
+            }
+            if module != "far.hirsel" {
+                return Error("hirsel check refuses \(module)")
+            }
+            list.push(mut rows, (clone(rule), line - 1, from - 1, to - 1))
+        }
+    }
+    Ok(take rows)
+}
+
+fn save(d: Dir, name: String, text: String) -> Result[(), String] waits {
+    std.file.write(d, name, string.as_bytes(text)) ?=> |_| "cannot write \(name)"
+    Ok(())
+}
+
+fn disk_changed(mut w: WriteHalf, change: u64) -> Result[(), String] waits {
+    send(
+        mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"uri\":\"\(FAR_URI)\",\"type\":\(change)}]}}",
+    )
+}
+
+// `near.hirsel` stays open. `far.hirsel` has an error on disk, and the editor opens and closes it.
+fn closed_file(mut w: WriteHalf, mut r: ReadHalf, x: Exec, d: Dir) -> Result[(), String] waits {
+    let near = "file:///closed/near.hirsel"
+    let mut wire = Wire(buf: list.new(), next: 1)
+    let mut seen: List[Published] = list.new()
+    let good = "\(LATE)fn far() -> u64 { near.base(1u64) }\n"
+    let bad = "\(LATE)fn far() -> u64 { near.base(true) }\n"
+    save(d, "far.hirsel", bad)?
+    let want = checked(x)?
+    if list.len(want) != 1 {
+        return Error("hirsel check does not refuse the file once")
+    }
+    let _ = request(
+        mut w,
+        mut r,
+        mut wire,
+        "initialize",
+        "{\"processId\":null,\"rootUri\":\"file:///closed\",\"capabilities\":{},\"initializationOptions\":{\"shadowedArms\":true}}",
+        near,
+        mut seen,
+    )?
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")?
+    send(mut w, did_open(near, NEAR))?
+    // Only the error: the warning beside it waits until the file is open.
+    shown(mut r, mut wire, FAR_URI, None, want) ?=> |why| "closed: \(why)"
+
+    send(mut w, did_open(FAR_URI, good))?
+    shown(mut r, mut wire, FAR_URI, Some(1), [("shadowed_arm", 1, 61, 66)])
+        ?=> |why| "repaired in the editor: \(why)"
+    send(mut w, did_change(FAR_URI, 2, "// Longer.\nfn far() -> bool { near.base(1u64) }\n"))?
+    shown(mut r, mut wire, FAR_URI, Some(2), [("LANG-11", 1, 19, 34)])
+        ?=> |why| "another error in the editor: \(why)"
+    send(
+        mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"\(FAR_URI)\"}}}",
+    )?
+    shown(mut r, mut wire, FAR_URI, None, want) ?=> |why| "closed without saving: \(why)"
+
+    save(d, "far.hirsel", good)?
+    if !list.is_empty(checked(x)?) {
+        return Error("hirsel check refuses the repaired file")
+    }
+    disk_changed(mut w, 2)?
+    shown(mut r, mut wire, FAR_URI, None, []) ?=> |why| "repaired on disk: \(why)"
+
+    save(d, "far.hirsel", bad)?
+    disk_changed(mut w, 2)?
+    shown(mut r, mut wire, FAR_URI, None, want) ?=> |why| "broken on disk: \(why)"
+    std.file.remove(d, "far.hirsel") ?=> |_| "cannot remove far.hirsel"
+    disk_changed(mut w, 3)?
+    shown(mut r, mut wire, FAR_URI, None, []) ?=> |why| "deleted: \(why)"
+
+    let _ = request(mut w, mut r, mut wire, "shutdown", "null", FAR_URI, mut seen)?
+    send(mut w, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
+}
+
+@test
+fn installed_lsp_shows_the_errors_of_a_closed_file(x: Exec, d: Dir) -> Result[(), String] waits {
+    save(
+        d,
+        "hirsel.hdata",
+        "pkg_v1.Package(name: \"local/closed\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"near.hirsel\", \"near\"), (\"far.hirsel\", \"far\")], dependencies: [])\n",
+    )?
+    save(d, "near.hirsel", NEAR)?
+    serve(
+        x,
+        "closed",
+        scoped fn(mut w: WriteHalf, mut r: ReadHalf) waits {
+            closed_file(mut w, mut r, x, d)
+        },
+    )
 }
