@@ -197,6 +197,8 @@ operations it names; nothing else about them may be inferred from an implementat
   bound is what lets the body drop the unused value in a `noalloc` body
   ([OWN-4](ownership.md#own-4-bounds)): `plain`, `shareable`, `inert` and `codec` payloads
   have it, and an owned `List`, `Map`, `Deque` or `Heap` does not.
+  `result.unwrap_or(take r, take default)` does the same with the `Ok` payload, and drops
+  the error.
 - **Assert.** `assert(cond: bool) noalloc` returns when `cond` is true and otherwise fails with
   `Fail("assert")` at the call ([FAIL-2](failure.md#fail-2-causes)), whose site is the
   assertion's own. The check is part of the program in every build
