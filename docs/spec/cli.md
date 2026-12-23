@@ -2077,6 +2077,19 @@ result it recorded. If it fails, is refused or is stopped, it records nothing an
 requests ask for themselves. `test --remote` runs its tests even when an earlier run recorded a
 pass; it uses only a pass recorded while it waited, and reports it as `cached`.
 
+`build --release` and `build --release --remote` with the same options send the pool the same
+request when the default build can offload the program. The two then share the executable the trusted builder published:
+whichever asks first, the other waits for it or restores it from the build cache. `--remote` still
+checks the package and reports its own refusals first. These are never shared:
+
+- the result of a build with an explicit origin, which only another build with that origin uses;
+- an executable that `--remote` links from a compiled batch after the builder declines the request;
+- an executable the default build compiled on this machine, or found in the Depot while offload
+  was off.
+
+A build cache does not record which pool configuration received an executable. Give users who
+trust different pools separate caches.
+
 The pool must run this compiler: `client/compiler` records its digest, and a
 different digest turns offload off, leaving Depot lookups on. `HIRSEL_REMOTE=0`
 does the same. `HIRSEL_REMOTE=1` turns offload on without a configured
