@@ -1454,9 +1454,8 @@ cumulative since capture start. No window delta is inferred without a baseline.
 The runtime stream starts with the magic `HIRSOBS5`. Each little-endian
 header contains timestamp (u64), thread ID (u32), kind and word count
 (u16 each), byte count (u32) and writer sequence (u64). The all-ones
-sequence denotes stream metadata or pooled evidence. Its assigned record
-kinds are one table, `Kind` in `hirsel-observation-format`, which both the
-runtime writer and import use:
+sequence denotes stream metadata or pooled evidence. Import refuses any
+record kind outside this table:
 
 | Kinds | Records |
 | --- | --- |
@@ -1525,9 +1524,8 @@ earlier operation stays open with the time recorded for it so far.
 The profiling runtime ties work to bounded numeric IDs. An ID names a
 request, Unit, task, batch, journal group, sync, durable prefix or reply and
 carries no arguments, keys or labels. The vocabularies of entities, stages,
-Unit states and causes, counters, outcomes and drop causes are the
-`vocabulary!` tables in `hirsel-observation-format`; import refuses any
-other code. The default runtime archive compiles out every emitter, so an
+Unit states and causes, counters, outcomes and drop causes are fixed, and
+import refuses any other code. The default runtime archive compiles out every emitter, so an
 ordinary build pays no allocation, wake, timer or wire field for them.
 
 | Record | Words |

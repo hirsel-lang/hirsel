@@ -1020,7 +1020,7 @@ fields:
 | `reused` | The number of bodies taken as an earlier check proved them. With `rechecked` it adds up to the bodies the check came to, each once. It is null when that is not known. |
 | `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. The other fields are always those of the run that made the report, so a repeated request keeps the earlier check's `result.rechecked`. A request with `--metrics`, `--report-phases`, `--self-profile`, `--generate-trace` or `--entry` always checks, from the saved proofs, and its report answers no later request. |
 | `source_bytes` | The total size of the source files in bytes. |
-| `image` | The identity of the library image the request loaded with `--image`, or null. |
+| `image` | Null. `check` loads no library image. |
 | `native` | Null. `check` builds nothing. |
 | `reachable` | Null. `check` does not walk a program from an entry. |
 
@@ -1037,8 +1037,7 @@ and a `fix` action when a single safe fix applies.
 package's schema against a [catalog snapshot](cli-tools.md#store-commands) of a Store, as
 `hirsel store rehearse --snapshot` does: the release built from the working
 tree runs the planner `Migrate` runs on the snapshot and writes no store. The
-package must be a Place. `--against` refuses `--metrics`,
-`--inputs` and `--image`.
+package must be a Place. `--against` refuses `--metrics`.
 
 - **`REV`**: a Store written by the package at the Git revision REV of the
   repository that holds it; the package must be a Place there too. The command
