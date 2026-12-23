@@ -1788,6 +1788,10 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     tasks: Tasks,
     scratch: Dir,
 ) -> Result[(), Error] waits {
+    scrub_rest_after_writes(tasks)?
+    scrub_rest_after_append(tasks, scratch)?
+    scrub_rest_after_retirement(tasks, scratch, false)?
+    scrub_rest_after_retirement(tasks, scratch, true)?
     let (time, take hand) = provide.clock(0, 10000)
     let mut wall = take hand
     let r = provide.random(9341)
@@ -1813,7 +1817,7 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     }
     let _ = scrub_pacer_stop(mut first, original, 10000)?
     io_put_rows(mut original, rows, 513, 1)?
-    let mut expected = pack_bytes + file_end(original)
+    let mut captured = file_seq(original)
     close(take original)?
     options.create = false
     let mut interrupted = open_funded(tasks, d, time, r, options)?
@@ -1846,16 +1850,21 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     )
     let dir = host.open_dir(cold, "store") ?=> Io
     let mut previous = 72u64
+    let mut cold_bytes = 0u64
     let mut finished = false
     for i in 0 .. 256u64 {
         let now = 10002 + i
         clock.set_wall(mut wall, now)
         let mut db = open_funded(tasks, dir, time, r, options)?
-        if i == 0 {
-            let (_, cold_bytes) = repair_listing(db, dir)?
-            let live = file_seq(db) - journal.first_live(disk_state(db).retention) + 1
-            expected = cold_bytes + 72 * live
+        // Idle recovery retires all but the last of four empty segments (§3.4).
+        let first_live = journal.first_live(disk_state(db).retention)
+        if captured < first_live {
+            captured = file_seq(db)
         }
+        if i == 0 {
+            cold_bytes = repair_listing(db, dir)?.1
+        }
+        let expected = cold_bytes + 72 * (captured - first_live + 1)
         let mut pace = begin_upkeep_scrub(db, now, rest, 1)?
         let step = scrub_pacer_step(mut pace, mut db, now)?
         if i == 0 && step.status.checked != lost {
@@ -2097,4 +2106,261 @@ fn scrub_reopen_respects_rest_and_resumes_coverage(
     }
     drop(take changed)
     close(take db)
+}
+
+fn scrub_rest_after_writes(tasks: Tasks) -> Result[(), Error] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let mut wall = take hand
+    let r = provide.random(9344)
+    let rest = 3600000u64
+    let (
+        send,
+        recv,
+    ): (Sender[List[std.sim.fs.IoEvent]], Receiver[List[std.sim.fs.IoEvent]]) = channel.new(1)
+    let (
+        root,
+        server,
+    ) = sim_disk_mount_with(
+        tasks,
+        time,
+        std.sim.fs.new(),
+        std.sim.world.plan(9344),
+        CSIM_ROOM,
+        Some(IoOrder(take send)),
+    )
+    let path = csim_publication_set_up(root, "store")?
+    let mut options = io_options()
+    options.pack_bytes = 32768
+    let start = 2 * rest
+    clock.set_wall(mut wall, start)
+    let mut first = open_funded(tasks, path, time, r, options)?
+    let _ = law_table(mut first, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut first, "rows", std.codec.key_u64(), std.codec.of_u64())?
+    io_put_rows(mut first, t, 0, 512)?
+    let _ = checkpoint(mut first)?
+    let mut pace = begin_upkeep_scrub(first, start, rest, 1048576)?
+    let clean = scrub_pacer_step(mut pace, mut first, start)?
+    if clean.status.last_clean_ms != Some(start) {
+        fail("missing clean round before writes")
+    }
+    io_put_rows(mut first, t, 512, 1)?
+    let _ = checkpoint(mut first)?
+    close(take first)?
+    options.create = false
+    let mut reads = 0u64
+    let mut loaded = 0u64
+    let mut original_deadline = true
+    for i in 0 .. 3u64 {
+        let now = start + (i + 1) * rest / 4
+        clock.set_wall(mut wall, now)
+        let mut db = open_funded(tasks, path, time, r, options)?
+        host.sync_dir(root) ?=> Io
+        let mut wake = begin_upkeep_scrub(db, now, rest, 1048576)?
+        host.sync_dir(root) ?=> Io
+        let step = scrub_pacer_step(mut wake, mut db, now)?
+        host.sync_dir(root) ?=> Io
+        reads += step.status.reads
+        loaded += step.status.read_bytes
+        if step.stepped
+            || step.status.checked != 0
+            || step.status.last_clean_ms != Some(start)
+            || step.status.next_due_ms != start + rest {
+            original_deadline = false
+        }
+        let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        io_put_rows(mut db, rows, 513 + i, 1)?
+        if i != 0 {
+            let _ = checkpoint(mut db)?
+        }
+        close(take db)?
+    }
+    let due = start + rest
+    clock.set_wall(mut wall, due)
+    let mut db = open_funded(tasks, path, time, r, options)?
+    let (_, pack_bytes) = repair_listing(db, path)?
+    let segments = file_seq(db) - journal.first_live(disk_state(db).retention) + 1
+    let mut scheduled = begin_upkeep_scrub(db, due, rest, 1048576)?
+    let step = scrub_pacer_step(mut scheduled, mut db, due)?
+    close(take db)?
+    drop(take path)
+    let _ = sim_disk_unmount(take root, take server)
+    let windows = io_windows(result.unwrap(channel.receive(recv)))
+    let mut observed = 0u64
+    let mut observed_bytes = 0u64
+    for i in 0 .. 3u64 {
+        let work = windows[list.len(windows) - 9 + 3 * i + 2]
+        observed += work.reads
+        observed_bytes += work.read_bytes
+    }
+    if !original_deadline || reads != 0 || loaded != 0 || observed != 0 || observed_bytes != 0 {
+        fail(
+            "three wakes during rest issued \(reads) data preads (\(loaded) bytes), \(observed) total reads (\(observed_bytes) bytes)",
+        )
+    }
+    if !step.stepped
+        || step.status.last_clean_ms != Some(due)
+        || step.status.checked != pack_bytes + 72 * segments {
+        fail(
+            "deadline scan checked \(step.status.checked) of \(pack_bytes) pack bytes and \(segments) headers",
+        )
+    }
+    Ok(())
+}
+
+fn scrub_rest_after_retirement(
+    tasks: Tasks,
+    scratch: Dir,
+    grouped: bool,
+) -> Result[(), Error] waits {
+    let (time, _) = provide.clock(0, 10000)
+    let r = provide.random(9345)
+    let path = disk_test_directory(scratch)
+    let mut db = tiered_repair_fill(tasks, path, time, r)?
+    let mut pace = begin_upkeep_scrub(db, 10000, 3600000, 1048576)?
+    let clean = scrub_pacer_step(mut pace, mut db, 10000)?
+    if clean.status.last_clean_ms != Some(10000) {
+        fail("missing clean round before retirement")
+    }
+    let mut blob: Option[u64] = None
+    let mut leaf: Option[u64] = None
+    for (number, kind) in l96_listed_tiered_packs(db) {
+        if kind == 4 {
+            blob = Some(number)
+        }
+        if kind == 3 {
+            leaf = Some(number)
+        }
+    }
+    let seq = option.unwrap(blob)
+    let retired = option.unwrap(leaf)
+    let (take packs, _, _, _) = scrub_inventory(db)?
+    if grouped {
+        // Encode the clean leaf and blob as a single large-inventory witness.
+        let mut record = option.unwrap(read_scrub_record(path, db.store)?)
+        let mut proof = option.unwrap(replace(mut record.progress, None))
+        let mut group = proof.blocks[0]
+        group.files = 0
+        group.ends = 0
+        group.checked = 0
+        for pack in packs {
+            let st = host.stat(path, manifest.paged_pack_path(pack.seq)?) ?=> Io
+            scrub_extend(mut group, scrub_pack_mark(pack, (st.inode, st.modified_ns, st.size)))
+        }
+        proof.blocks[0] = group
+        for _ in 1 .. list.len(packs) {
+            let _ = list.remove(mut proof.blocks, 1)
+        }
+        record.progress = Some(take proof)
+        write_scrub_history(path, db.store, record)?
+    }
+    let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+    l96_put_bytes(mut db, rows, 0, l96_blob_value(3, 32))?
+    let _ = checkpoint(mut db)?
+    let _ = checkpoint(mut db)?
+    close(take db)?
+    let name = manifest.paged_pack_path(seq)?
+    let inode = (host.stat(path, name) ?=> Io).inode
+    if grouped {
+        let mut db = open_funded(tasks, path, time, r, tiered_repair_plan()?)?
+        let mut survivors = 0u64
+        for pack in packs {
+            if repair_listed(db, pack.seq) {
+                survivors += (host.stat(path, manifest.paged_pack_path(pack.seq)?) ?=> Io).size
+            }
+        }
+        let mut check = begin_upkeep_scrub(db, 10001, 3600000, 1)?
+        let mut examined = 0u64
+        let early = loop forever {
+            let item = scrub_pacer_step(mut check, mut db, 10001)?
+            if !item.status.active {
+                break take item
+            }
+            examined = item.status.checked
+        }
+        if examined != survivors {
+            fail("group check examined \(examined) bytes of \(survivors) surviving bytes")
+        }
+        if !early.stepped
+            || early.status.reads == 0
+            || early.status.checked != 0
+            || early.status.next_due_ms != 3610000
+            || early.status.last_clean_ms != Some(10000)
+            || option.is_some(early.completed) {
+            fail(
+                "group check issued \(early.status.reads) reads, checked \(early.status.checked), due \(early.status.next_due_ms)",
+            )
+        }
+        close(take db)?
+        let mut again = open_funded(tasks, path, time, r, tiered_repair_plan()?)?
+        let mut wake = begin_upkeep_scrub(again, 10002, 3600000, 1048576)?
+        if scrub_pacer_step(mut wake, mut again, 10002)?.stepped {
+            fail("repeated a verified group on the next wake")
+        }
+        close(take again)?
+    }
+    let _ = repair_damage_first_frame(path, seq)?
+    let mut reopened = open_funded(tasks, path, time, r, tiered_repair_plan()?)?
+    if repair_listed(reopened, retired)
+        || !repair_listed(reopened, seq)
+        || (host.stat(path, name) ?=> Io).inode != inode {
+        let kept = repair_listed(reopened, retired)
+        let alive = repair_listed(reopened, seq)
+        let current = (host.stat(path, name) ?=> Io).inode
+        fail("old leaf listed \(kept), damaged blob listed \(alive), inode \(inode) now \(current)")
+    }
+    let mut wake = begin_upkeep_scrub(reopened, 10003, 3600000, 1048576)?
+    let step = scrub_pacer_step(mut wake, mut reopened, 10003)?
+    if list.len(step.faults) != 1 || !scrub_fault_is(step.faults[0], seq, 72, Checksum)? {
+        fail("retirement hid in-place damage to a surviving pack")
+    }
+    if grouped {
+        if option.is_some(step.completed) {
+            fail("a failed range check counted as a complete tour")
+        }
+        let mut retry = begin_upkeep_scrub(reopened, 10004, 3600000, 1)?
+        if !scrub_pacer_step(mut retry, mut reopened, 10004)?.stepped {
+            fail("a fault in a group check let the next pacer rest")
+        }
+    }
+    trust_opt_out("scrub/tiered-repair", mut reopened)
+    close(take reopened)
+}
+
+fn scrub_rest_after_append(tasks: Tasks, scratch: Dir) -> Result[(), Error] waits {
+    let (time, _) = provide.clock(0, 10000)
+    let r = provide.random(9346)
+    for replaced in [false, true] {
+        let path = disk_test_directory(scratch)
+        let mut db = open_funded(tasks, path, time, r, io_options())?
+        let _ = law_table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        let rows = table(mut db, "rows", std.codec.key_u64(), std.codec.of_u64())?
+        io_put_rows(mut db, rows, 0, 1)?
+        let _ = checkpoint(mut db)?
+        let seq = file_seq(db)
+        let name = manifest.journal_path(seq, "")?
+        let before = host.stat(path, name) ?=> Io
+        let mut pace = begin_upkeep_scrub(db, 10000, 3600000, 1048576)?
+        let _ = scrub_pacer_step(mut pace, mut db, 10000)?
+        io_put_rows(mut db, rows, 1, 1)?
+        park(take db)?
+        if replaced {
+            let raw = manifest.disk_read_paged_file(path, name, 1048576)?
+            manifest.disk_write_synced(path, "replacement", raw)?
+            host.rename(path, "replacement", name) ?=> Io
+        }
+        let mut reopened = open_funded(tasks, path, time, r, io_options())?
+        let after = host.stat(path, name) ?=> Io
+        if after.size <= before.size
+            || (after.inode != before.inode) != replaced
+            || journal.first_live(disk_state(reopened).retention) > seq {
+            fail("expected a retained, grown journal segment")
+        }
+        let mut wake = begin_upkeep_scrub(reopened, 10001, 3600000, 1)?
+        let step = scrub_pacer_step(mut wake, mut reopened, 10001)?
+        if step.stepped != replaced {
+            fail("journal growth and replacement earned the same rest")
+        }
+        close(take reopened)?
+    }
+    Ok(())
 }

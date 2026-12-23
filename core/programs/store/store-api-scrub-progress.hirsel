@@ -138,7 +138,11 @@ fn scrub_extend(mut block: ScrubBlock, file: ScrubMark) {
 
 const SCRUB_BLOCKS: u64 = 1024
 
-fn scrub_blocks(covered: List[Option[ScrubMark]]) -> List[ScrubBlock] {
+fn scrub_blocks(
+    covered: List[Option[ScrubMark]],
+    complete: bool,
+    tail_inode: u64,
+) -> List[ScrubBlock] {
     let mut blocks: List[ScrubBlock] = list.new()
     let width = 1 + list.len(covered) / (SCRUB_BLOCKS - 2)
     let mut i = 0u64
@@ -153,11 +157,16 @@ fn scrub_blocks(covered: List[Option[ScrubMark]]) -> List[ScrubBlock] {
             let Some(file) = covered[i] else {
                 break
             }
-            if file.segment != first.segment {
+            if file.segment != first.segment
+                || (complete && i + 1 == list.len(covered) && file.seq != first.seq) {
                 break
             }
             scrub_extend(mut block, file)
             i += 1
+        }
+        // The last segment can grow. Bind its original inode separately from size and mtime.
+        if complete && first.segment && i == list.len(covered) && tail_inode != 0 {
+            block.ends = scrub_digest(tail_inode, block.first, block.checked, block.files)
         }
         list.push(mut blocks, block)
         if list.len(blocks) == SCRUB_BLOCKS {
@@ -230,16 +239,27 @@ fn scrub_matches_history(history: ScrubHistory, progress: ScrubProgress, now: u6
     for block in progress.blocks {
         if block.first > block.last
             || block.checked < 72
-            || (block.segment && block.last > through) {
+            || (block.segment && block.last > through)
+            || (
+                row.complete
+                    && block.segment
+                    && block.last == through
+                    && (block.first != through || block.checked < floor)
+            ) {
             return false
         }
         if let Some((segment, last)) = previous {
-            if (segment && !block.segment) || (segment == block.segment && block.first <= last) {
+            if (segment && !block.segment)
+                || (segment == block.segment && block.first <= last)
+                || (row.complete && segment && block.segment && block.first - last != 1) {
                 return false
             }
         }
         previous = Some((block.segment, block.last))
         examined = int.saturating_add(examined, block.checked)
+    }
+    if row.complete && previous != Some((true, through)) {
+        return false
     }
     if let Some(cursor) = progress.cursor {
         if cursor.at < 72
@@ -292,13 +312,24 @@ fn scrub_validate_files(
     segments: List[(u64, u64)],
     proof: ScrubProgress,
     successor: bool,
-    mut covered: List[Option[ScrubMark]],
-) -> Result[u64, Error] waits {
+) -> Result[(u64, List[Option[ScrubMark]], List[u64]), Error] waits {
     let mut i = 0u64
     let mut checked = 0u64
     let n = list.len(packs)
     let total = n + list.len(segments)
-    for block in proof.blocks {
+    let mut covered: List[Option[ScrubMark]] = list.filled(
+        if proof.round.complete {
+            0
+        } else {
+            total
+        },
+        None,
+    )
+    let mut recheck: List[u64] = list.new()
+    for b in 0 .. list.len(proof.blocks) {
+        let block = proof.blocks[b]
+        let mut present = false
+        let mut grew = false
         let start = i
         let mut actual = ScrubBlock(
             segment: block.segment,
@@ -324,6 +355,7 @@ fn scrub_validate_files(
             if segment != block.segment || seq < block.first {
                 continue
             }
+            present = true
             let name = if segment {
                 manifest.journal_path(seq, "")?
             } else {
@@ -337,6 +369,11 @@ fn scrub_validate_files(
             let mark = if segment {
                 let floor = segments[slot - n].1
                 let end = if proof.round.complete {
+                    grew = block.first == block.last
+                        && proof.through == Some((seq, floor))
+                        && st.size > block.checked
+                        && st.inode != 0
+                        && block.ends == scrub_digest(st.inode, seq, block.checked, block.files)
                     floor
                 } else {
                     scrub_segment_end(d, id, seq, floor, successor || i < total)?
@@ -349,15 +386,27 @@ fn scrub_validate_files(
                 valid = false
             }
             scrub_extend(mut actual, mark)
-            covered[slot] = Some(mark)
+            if !proof.round.complete {
+                covered[slot] = Some(mark)
+            }
+        }
+        if proof.round.complete {
+            if !valid {
+                return Error(NotFound)
+            }
+            if present && actual.files != block.files && !grew {
+                if block.first == block.last {
+                    return Error(NotFound)
+                }
+                list.push(mut recheck, b)
+            }
+            continue
         }
         if !valid
             || actual.files != block.files
             || actual.last != block.last
-            || (
-                !proof.round.complete
-                    && (actual.ends != block.ends || actual.checked != block.checked)
-            ) {
+            || actual.ends != block.ends
+            || actual.checked != block.checked {
             for j in start .. i {
                 covered[j] = None
             }
@@ -365,23 +414,33 @@ fn scrub_validate_files(
             checked = int.saturating_add(checked, block.checked)
         }
     }
-    Ok(checked)
+    Ok((checked, take covered, take recheck))
 }
 
-fn scrub_rest_valid(db: Db, d: Dir, proof: ScrubProgress) -> Result[bool, Error] waits {
+type ScrubRecheck {
+    proof: ScrubProgress,
+    ranges: List[u64]
+}
+
+fn scrub_rest_ranges(db: Db, d: Dir, proof: ScrubProgress) -> Result[List[u64], Error] waits {
     let (take packs, _, take current, _) = scrub_inventory(db)?
     let mut segments = take current
-    let successor = scrub_bound_segments(mut segments, proof)
-    let mut covered: List[
-        Option[ScrubMark],
-    ] = list.filled(list.len(packs) + list.len(segments), None)
-    let checked = scrub_validate_files(d, db.store, packs, segments, proof, successor, mut covered)?
-    for file in covered {
-        if let None = file {
-            return Ok(false)
-        }
+    let Some((last, floor)) = proof.through else {
+        return Error(NotFound)
     }
-    Ok(checked == proof.round.examined)
+    if last > file_seq(db) {
+        return Error(NotFound)
+    }
+    let successor = scrub_bound_segments(mut segments, proof)
+    if !successor && last == file_seq(db) {
+        let n = list.len(segments)
+        if n == 0 || floor > segments[n - 1].1 {
+            return Error(NotFound)
+        }
+        segments[n - 1] = (last, floor)
+    }
+    let (_, _, take ranges) = scrub_validate_files(d, db.store, packs, segments, proof, successor)?
+    Ok(take ranges)
 }
 
 fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] waits {
@@ -389,18 +448,11 @@ fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] wait
         return Ok(())
     }
     tour.successor = scrub_bound_segments(mut tour.segments, proof)
-    let mut covered: List[
-        Option[ScrubMark],
-    ] = list.filled(list.len(tour.packs) + list.len(tour.segments), None)
-    let checked = scrub_validate_files(
-        d,
-        tour.store,
-        tour.packs,
-        tour.segments,
-        proof,
-        tour.successor,
-        mut covered,
-    )?
+    let (
+        checked,
+        take covered,
+        _,
+    ) = scrub_validate_files(d, tour.store, tour.packs, tour.segments, proof, tour.successor)?
     tour.covered = take covered
     tour.checked = checked
     tour.provenance = proof.round.provenance
@@ -416,4 +468,92 @@ fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] wait
         tour.cursor = Some(clone(cursor))
     }
     Ok(())
+}
+
+// A range digest cannot distinguish a retirement from a changed survivor.
+// Check just the surviving members before allowing that range to rest again.
+fn scrub_select_ranges(mut tour: Scrub, check: ScrubRecheck) {
+    let mut packs: List[manifest.ScrubPack] = list.new()
+    let mut segments: List[(u64, u64)] = list.new()
+    let mut i = 0u64
+    let mut j = 0u64
+    for b in check.ranges {
+        let block = check.proof.blocks[b]
+        if block.segment {
+            while j < list.len(tour.segments) limit list.len(tour.segments) {
+                let item = tour.segments[j]
+                if item.0 > block.last {
+                    break
+                }
+                if item.0 >= block.first {
+                    list.push(mut segments, item)
+                }
+                j += 1
+            }
+        } else {
+            while i < list.len(tour.packs) limit list.len(tour.packs) {
+                let item = tour.packs[i]
+                if item.seq > block.last {
+                    break
+                }
+                if item.seq >= block.first {
+                    list.push(mut packs, clone(item))
+                }
+                i += 1
+            }
+        }
+    }
+    tour.position = 0
+    tour.remaining = list.len(packs)
+    tour.packs = take packs
+    tour.successor = j < list.len(tour.segments)
+    tour.segments = take segments
+}
+
+fn scrub_refresh_ranges(
+    db: Db,
+    tour: Scrub,
+    check: ScrubRecheck,
+    pacer: ScrubPacer,
+) -> Result[(), Error] waits {
+    let dir = log_directory(db)?
+    let Some(take saved) = read_scrub_record(dir, db.store)? else {
+        return Error(NotFound)
+    }
+    let mut record = take saved
+    let Some(take old) = replace(mut record.progress, None) else {
+        return Error(NotFound)
+    }
+    let mut proof = take old
+    if proof != check.proof {
+        return Error(NotFound)
+    }
+    let mut i = 0u64
+    for b in check.ranges {
+        let mut block = proof.blocks[b]
+        let last = block.last
+        block.files = 0
+        block.ends = 0
+        while i < list.len(tour.covered) limit list.len(tour.covered) {
+            let Some(mark) = tour.covered[i] else {
+                return Error(NotFound)
+            }
+            if mark.segment != block.segment || mark.seq > last {
+                break
+            }
+            scrub_extend(mut block, mark)
+            i += 1
+        }
+        // Keep the original bounds and byte count of the completed round.
+        block.last = last
+        block.checked = proof.blocks[b].checked
+        proof.blocks[b] = block
+    }
+    if i != list.len(tour.covered) {
+        return Error(NotFound)
+    }
+    record.progress = Some(take proof)
+    record.reads = int.saturating_add(record.reads, pacer.reads)
+    record.read_bytes = int.saturating_add(record.read_bytes, pacer.read_bytes)
+    write_scrub_history(dir, db.store, record)
 }
