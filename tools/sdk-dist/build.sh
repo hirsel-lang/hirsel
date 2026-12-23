@@ -88,7 +88,9 @@ install_test() (
     done
     install -m500 "$kit/hirsel-candidate" signer
     install -m500 "$kit/hirsel-install-mirror" mirror
-    ready_check install "$source" "$kit" "$HIRSEL"
+    # Ubuntu 26.04 links the plain names to one binary that cannot start from a descriptor.
+    tools=/usr/bin/; [[ ! -x /usr/bin/gnuenv ]] || tools=/usr/bin/gnu
+    ready_check install "$source" "$kit" "$HIRSEL" "$tools"
     ./check "--hirsel-exec=$grant" "$PWD"
 )
 if [[ ${1:-} == --install || ${1:-} == --smoke ]]; then

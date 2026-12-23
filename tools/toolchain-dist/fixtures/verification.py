@@ -18,7 +18,9 @@ def run_driver():
                            git=str(Path(git).resolve()) if git else '', defpath=os.defpath)
         env = plan['env']
         env.update({k: os.environ[k] for k in ('HIRSEL_CACHE_DIR', 'HIRSEL_CONFIG_EXPORTER') if os.getenv(k)})
-        tools = {name: shutil.which(name, path=env['PATH']) for name in plan['tools']}
+        # Ubuntu 26.04 links the plain coreutils names to one binary that cannot start from a descriptor.
+        tools = {name: shutil.which('gnu' + name, path=env['PATH']) or shutil.which(name, path=env['PATH'])
+                 for name in plan['tools']}
         tools['fixture'] = sys.executable
         if 'decision' in tools:
             root = Path(hdata.workspace().name)
