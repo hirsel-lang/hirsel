@@ -4,6 +4,8 @@ fn recipe(
     extra: String,
     path: String,
     ip: String,
+    shared: String,
+    shipped: String,
 ) -> Result[hcompiler.release.Publication, String] {
     let head =
         #|type Registry[G: send, H: shareable + inert + send]: send { slot: Option[G], handle: Option[H] }
@@ -24,7 +26,11 @@ fn recipe(
         #|    Ok(())
         #|}
         #|
-    let wait = if path == "" { "" } else { "host.stopped(proc)\n" }
+    let wait = if path == "" {
+        ""
+    } else {
+        "host.stopped(proc)\n"
+    }
     let source = "\(head)fn serve(clock: Clock\(extra), entry: places.ServingEntry) -> Result[(), Exit] waits {\n\(wait)Ok(()) }\npub fn main(clock: Clock\(extra)) -> Result[(), Exit] waits {\n\(tail)"
     let raw = clone(string.as_bytes(source))
     let size = list.len(raw)
@@ -58,13 +64,9 @@ fn recipe(
             []
         } else {
             [
-                hcompiler.check.DirGrant(
-                    path: clone(path),
-                    read_only: false,
-                    installed: false,
-                    view: None,
-                    scoped: false,
-                ),
+                directory(path, false, false),
+                directory(shared, true, false),
+                directory(shipped, true, true),
             ]
         },
         net: if ip == "" {
@@ -75,6 +77,10 @@ fn recipe(
         policy: None,
     )
     hcompiler.release.emit_recipe_from_normalized(plan, take groups, b"")
+}
+
+fn directory(path: String, read_only: bool, installed: bool) -> hcompiler.check.DirGrant {
+    hcompiler.check.DirGrant(path: clone(path), read_only, installed, view: None, scoped: false)
 }
 
 fn write(root: Dir, kind: String, pin: Digest, data: Bytes) -> Result[(), String] waits {
@@ -90,6 +96,37 @@ fn framed(tag: Bytes, data: Bytes) -> Digest {
     list.put_word_le(mut b, list.len(data))
     list.append(mut b, data)
     std.sha256.hash(b)
+}
+
+// A static List[(String, FrozenBytes)] of three rows as the compiler lays it out. Each
+// pointer word is zero in the module and names its bytes only through a fixup.
+fn nested_rows(mut m: mod.mod_format.Image) -> u64 {
+    let values = [b"ab", b"xyz", b"cdefg", b"q", b"hijk", b"01234567"]
+    let mut starts: List[u64] = []
+    for value in values {
+        list.put_word_le(mut m.data, list.len(value))
+        list.push(mut starts, list.len(m.data))
+        list.append(mut m.data, value)
+        list.fill(mut m.data, 8 - list.len(value), 0u8)
+    }
+    let table = list.len(m.data)
+    for i in 0u64 .. 6 {
+        let site: u32 = int.narrow(list.len(m.data))
+        list.push(
+            mut m.data_fixups,
+            mod.mod_format.Fixup(site, kind: 2, bias: 0, addend: starts[i]),
+        )
+        let n = list.len(values[i])
+        let words = if i % 2 == 0 {
+            [0u64, n, 0u64]
+        } else {
+            [0u64, 1u64, n]
+        }
+        for word in words {
+            list.put_word_le(mut m.data, word)
+        }
+    }
+    table
 }
 
 // Use rt-build's Linux object for the test factory. The six defined symbols
@@ -176,6 +213,7 @@ fn module(
         }
         list.push(mut m.names, clone(list.slice(raw, at + 12, end)))
     }
+    let nested = nested_rows(mut m)
     let rows = mod.rows.table()
     for i in 0u64 .. count {
         let at = rel + i * 24
@@ -185,6 +223,17 @@ fn module(
         let mut end = first
         while raw[end] != 0 {
             end += 1
+        }
+        if list.slice(raw, first, end) == b"hirsel_core_nested_rows" {
+            // lea rax, [rip + table]; ret
+            let stub = list.len(m.text)
+            list.set_word_le(mut m.text, site, int.narrow::[u64, u32](stub - site - 4))
+            list.append(mut m.text, [0x48u8, 0x8d, 5, 0, 0, 0, 0, 0xc3])
+            list.push(
+                mut m.text_fixups,
+                mod.mod_format.Fixup(site: int.narrow(stub + 3), kind: 3, bias: 4, addend: nested),
+            )
+            continue
         }
         let mut row = 0u64
         while row < list.len(rows)
@@ -231,8 +280,10 @@ fn publish(
     extra: String,
     path: String,
     ip: String,
+    shared: String,
+    shipped: String,
 ) -> Result[(String, Bytes), String] waits {
-    let p = recipe(extra, path, ip)?
+    let p = recipe(extra, path, ip, shared, shipped)?
     let names = ["bodies", "annexes", "groups", "recipes", "archives", "values"]
     let mut size = 0u64
     for o in p.objects {
@@ -274,13 +325,27 @@ fn publish(
     Ok((std.hex.encode(inline.as_list(record.identity)), clone(record.raw)))
 }
 
+// Each group's scratch holds its own bytes at one path. G lacks its scratch grant's
+// directory, which its release has. H is the reverse.
+fn folders(root: Dir) -> Result[(), String] waits {
+    for group in ["A", "B", "C", "F", "H"] {
+        let d = std.dir.create_dir_all(root, "groups/\(group)/kit/doc") ?=> |_| "create \(group)"
+        std.file.write(d, "note", string.as_bytes("scratch\(group)")) ?=> |_| "write \(group)"
+    }
+    let _ = std.dir.create_dir_all(root, "groups/H/none/deep") ?=> |_| "create H"
+    Ok(())
+}
+
 fn make(root: Dir, out: Stdout) -> Result[(), String] waits {
     let grants =
-        ", namespace: places.Places, d: Dir, net: Net, out: Stdout, err: Stderr, log: Telemetry, proc: Process"
-    let (linked, _) = publish(root, grants, ".", "127.0.0.1")?
-    let (second, _) = publish(root, grants, "data", "127.0.0.2")?
-    let (plain, raw) = publish(root, "", "", "")?
-    let (owned, _) = publish(root, ", input: Stdin", "", "")?
+        ", namespace: places.Places, d: Dir, net: Net, out: Stdout, err: Stderr, log: Telemetry, proc: Process, shared: Dir, shipped: Dir"
+    folders(root)?
+    let (linked, _) = publish(root, grants, ".", "127.0.0.1", "kit/doc", "kit/doc")?
+    let (second, _) = publish(root, grants, "data", "127.0.0.2", "kit/doc", "kit/doc")?
+    let (unshared, _) = publish(root, grants, ".", "127.0.0.1", "none/deep", "kit/doc")?
+    let (unshipped, _) = publish(root, grants, ".", "127.0.0.1", "kit/doc", "none/deep")?
+    let (plain, raw) = publish(root, "", "", "", "", "")?
+    let (owned, _) = publish(root, ", input: Stdin", "", "", "", "")?
     let mut dedicated = clone(raw)
     // The wrong-kind case names a real, runnable executable with its own digest.
     let mut executable: Bytes = []
@@ -294,7 +359,7 @@ fn make(root: Dir, out: Stdout) -> Result[(), String] waits {
     let other = framed(b"hirsel.assembly-record.v7", dedicated)
     write(root, "assemblies", other, dedicated)?
     stdout.write(
-        out, "\(linked) \(std.hex.encode(inline.as_list(other))) \(plain) \(owned) \(second)\n",
+        out, "\(linked) \(std.hex.encode(inline.as_list(other))) \(plain) \(owned) \(second) \(unshared) \(unshipped)\n",
     )
         ?=> |_| "out"
     Ok(())
