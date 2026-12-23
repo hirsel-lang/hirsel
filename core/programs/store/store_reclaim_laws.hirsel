@@ -1155,9 +1155,10 @@ fn horizon_law_seqs(seqs: List[u64]) -> String {
 }
 
 // Installs P1, then runs up to `cuts` more cuts, reading the head from the
-// observer after each step and marking the start of the last cut. The clean
-// run and every crash run issue the same requests up to the crash. The number
-// of steps (the install, then each cut) the writer completed.
+// observer after each step and marking the start of the last cut. Under one
+// Random seed every run issues the same writes in the same order; how the read
+// lane's GETs fall between them varies. The number of steps
+// (the install, then each cut) the writer completed.
 fn horizon_fold_drive(
     mut writer: Db,
     mut observer: s3.Client,
@@ -1194,27 +1195,30 @@ fn horizon_fold_spare(report: s3.sim.Report, request: s3.sim.Request) -> bool {
     }
 }
 
-// The clean run: the head's position after the install and after each cut,
-// and the primary requests before and during the last cut.
+// One write of the writer: its method and key, and which request for that pair
+// it is, counted from one.
+type HorizonFoldWrite {
+    method: String,
+    key: String,
+    nth: u64
+}
+
+// The clean run: the head's position after the install and after each cut, and
+// the last cut's writes in order.
 type HorizonFoldPlan {
     heads: List[u64],
-    before: u64,
-    during: u64,
-    // The last cut's requests that create the fold's chunk and write the head.
+    writes: List[HorizonFoldWrite],
+    // The writes that create the fold's chunk and then the head.
     chunk_at: u64,
     head_at: u64
 }
 
-fn horizon_fold_plan(
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    cuts: u64,
-) -> Result[HorizonFoldPlan, Error] waits {
+fn horizon_fold_plan(c: Clock, tasks: Tasks, cuts: u64) -> Result[HorizonFoldPlan, Error] waits {
     let mut spec = s3.bucket.spec(HORIZON_FOLD_SEED)
     spec.cut = Some(bucket_law_wire_cut(1u64 << 40, false))
     let sim = s3.bucket.start(tasks, c, take spec)
     let mut observer = bucket_law_client_lanes(sim, tasks, "spare.test", 1, true, 1u64)?
+    let r = provide.random(HORIZON_FOLD_SEED)
     let mut writer = horizon_law_open_on(tasks, r, sim, "s3.test", 2, true, 64u8)?
     let rows = bucket_law_rows_table(mut writer)?
     let mut heads: List[u64] = list.new()
@@ -1229,68 +1233,93 @@ fn horizon_fold_plan(
     if top != heads[cuts] || seqs != clone(list.slice(heads, 0, cuts)) {
         fail("L58h: after \(cuts) cuts the record does not index every base since the install")
     }
-    let mut primary = 0u64
-    let mut before = 0u64
-    let mut during = 0u64
+    let mut writes: List[HorizonFoldWrite] = list.new()
+    let mut counts: Map[String, u64] = map.new()
     let mut started = false
     let mut chunk_at: Option[u64] = None
     let mut head_at: Option[u64] = None
     for request in report.requests {
         if horizon_fold_spare(report, request) {
             if request.key == "law-fold-start" {
-                before = primary
                 started = true
             }
             if request.key == "law-fold-end" {
-                during = primary - before
+                started = false
             }
-        } else {
-            if started && request.method == "PUT" {
-                if string.starts_with(request.key, "i-") && option.is_none(chunk_at) {
-                    chunk_at = Some(primary - before)
-                } else if request.key == "head"
-                    && option.is_some(chunk_at)
-                    && option.is_none(head_at) {
-                    head_at = Some(primary - before)
+        } else if request.method == "PUT" || request.method == "POST" {
+            let name = "\(request.method) \(request.key)"
+            let nth = match map.get(counts, name) {
+                Some(earlier) => earlier + 1,
+                None => 1u64,
+            }
+            map.insert(mut counts, take name, nth)
+            if started {
+                if request.method == "PUT" {
+                    if string.starts_with(request.key, "i-") && option.is_none(chunk_at) {
+                        chunk_at = Some(list.len(writes))
+                    } else if request.key == "head"
+                        && option.is_some(chunk_at)
+                        && option.is_none(head_at) {
+                        head_at = Some(list.len(writes))
+                    }
                 }
+                list.push(
+                    mut writes,
+                    HorizonFoldWrite(method: clone(request.method), key: clone(request.key), nth),
+                )
             }
-            primary += 1
         }
     }
     let (Some(chunk), Some(written)) = (chunk_at, head_at) else {
         fail("L58h: the last of \(cuts) cuts did not create a chunk before its head")
     }
-    Ok(HorizonFoldPlan(heads: take heads, before, during, chunk_at: chunk, head_at: written))
+    Ok(HorizonFoldPlan(heads: take heads, writes: take writes, chunk_at: chunk, head_at: written))
 }
 
-// One crash run: the wire to the Place is cut after `after` primary requests
-// (`apply`: that request applies and its reply is lost) during the last of
-// `cuts` cuts. The head's record then indexes, by name, exactly the bases
+// One crash run: the wire to the Place is cut at the last cut's write `at`
+// (`apply`: that write applies and its reply is lost). The head's record then
+// indexes, by name, exactly the bases
 // below the head since the install; a cold open GETs no `i-` object and issues
 // no LIST; and after one more cut the record still indexes every base by name.
 // True when the crash left a created `i-` chunk the head did not yet list.
 fn horizon_fold_crash(
     c: Clock,
-    r: Random,
     tasks: Tasks,
     plan: HorizonFoldPlan,
     cuts: u64,
-    after: u64,
+    at: u64,
     apply: bool,
 ) -> Result[bool, Error] waits {
     let mut spec = s3.bucket.spec(HORIZON_FOLD_SEED)
-    spec.cut = Some(bucket_law_wire_cut(after, apply))
+    spec.cut = Some(bucket_law_wire_cut(1u64 << 40, false))
+    let write = plan.writes[at]
+    let crash = "\(write.method) \(write.key) #\(write.nth)"
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: clone(write.method),
+            key: clone(write.key),
+            from: write.nth,
+            count: 1,
+            until: At(0),
+            then: CutWire(apply),
+        ),
+    )
     let sim = s3.bucket.start(tasks, c, take spec)
     let mut observer = bucket_law_client_lanes(sim, tasks, "spare.test", 1, true, 1u64)?
+    let r = provide.random(HORIZON_FOLD_SEED)
     let mut writer = horizon_law_open_on(tasks, r, sim, "s3.test", 2, true, 64u8)?
     let rows = bucket_law_rows_table(mut writer)?
     let mut seen: List[u64] = list.new()
     let done = horizon_fold_drive(mut writer, mut observer, rows, cuts, mut seen)
     let _ = close(take writer)
-    if done < cuts {
-        fail("L58h: crash \(after) ended the run before its last cut (\(done) of \(cuts))")
+    if done != cuts {
+        fail("L58h: crash at \(crash) did not fall in the last cut (\(done) steps, not \(cuts))")
     }
-    let (top, seqs) = horizon_law_rows_by_name(mut observer, "crash \(after) apply \(apply)", true)?
+    let (
+        top,
+        seqs,
+    ) = horizon_law_rows_by_name(mut observer, "crash at \(crash) apply \(apply)", true)?
     let mut expected: List[u64] = list.new()
     let mut reached = false
     for seq in plan.heads {
@@ -1302,7 +1331,7 @@ fn horizon_fold_crash(
     }
     if !reached || seqs != expected {
         fail(
-            "L58h: after crash \(after) (apply \(apply)) the record indexes \(horizon_law_seqs(seqs)), expected \(horizon_law_seqs(expected))",
+            "L58h: after crash at \(crash) (apply \(apply)) the record indexes \(horizon_law_seqs(seqs)), expected \(horizon_law_seqs(expected))",
         )
     }
     horizon_law_mark(mut observer, "law-open")
@@ -1312,12 +1341,15 @@ fn horizon_fold_crash(
     horizon_law_cut(mut recovered, recovered_rows, 100)?
     close(take recovered)?
     horizon_law_mark(mut observer, "law-recovered")
-    let (_, again) = horizon_law_rows_by_name(mut observer, "recovery from crash \(after)", true)?
+    let (
+        _,
+        again,
+    ) = horizon_law_rows_by_name(mut observer, "recovery from crash at \(crash)", true)?
     list.push(mut expected, top)
     if list.len(again) < list.len(expected)
         || clone(list.slice(again, 0, list.len(expected))) != expected {
         fail(
-            "L58h: after recovery from crash \(after) the record indexes \(horizon_law_seqs(again)), not every base since the install",
+            "L58h: after recovery from crash at \(crash) the record indexes \(horizon_law_seqs(again)), not every base since the install",
         )
     }
     drop(take observer)
@@ -1338,7 +1370,7 @@ fn horizon_fold_crash(
                 && string.starts_with(request.key, "i-") {
                 fail("L58h (m): a cold open read the index chunk \(request.key)")
             } else if phase == 1 && request.method == "LIST" {
-                fail("L58h: reopen after crash \(after) issued a LIST")
+                fail("L58h: reopen after crash at \(crash) issued a LIST")
             }
         } else if request.applied && request.method == "PUT" {
             if string.starts_with(request.key, "i-") {
@@ -1352,25 +1384,20 @@ fn horizon_fold_crash(
     Ok(listed_late)
 }
 
-// `every`: a crash at each request of the last cut; else at each request from
-// the chunk's create to the head write.
-fn horizon_fold_law(
-    c: Clock,
-    r: Random,
-    tasks: Tasks,
-    cuts: u64,
-    every: bool,
-) -> Result[(), Error] waits {
-    let plan = horizon_fold_plan(c, r, tasks, cuts)?
+// `every`: a crash at each write of the last cut; else at each write from the
+// chunk's create to the head's. A crash at a read leaves the Place as the
+// write before it did.
+fn horizon_fold_law(c: Clock, tasks: Tasks, cuts: u64, every: bool) -> Result[(), Error] waits {
+    let plan = horizon_fold_plan(c, tasks, cuts)?
     let (first, end) = if every {
-        (0u64, plan.during)
+        (0u64, list.len(plan.writes))
     } else {
         (plan.chunk_at, plan.head_at + 1)
     }
     let mut between = false
     for j in first .. end {
         for apply in [false, true] {
-            if horizon_fold_crash(c, r, tasks, plan, cuts, plan.before + j, apply)? {
+            if horizon_fold_crash(c, tasks, plan, cuts, j, apply)? {
                 between = true
             }
         }
@@ -1385,29 +1412,27 @@ const HORIZON_FOLD_SEED: u64 = 30460
 
 // L58h (m): the 17th cut after the install would hold a 17th tail row, so it
 // folds the 16 rows into a chunk created before the head that lists it. After
-// that cut, and after a crash at each of its requests, every base since the
+// that cut, and after a crash at each of its writes, every base since the
 // install is reached by name from the head's record.
 @test
 fn horizon_tail_fold_keeps_every_base_reachable_by_name(
     c: Clock,
-    r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
-    horizon_fold_law(c, r, tasks, 17, true)
+    horizon_fold_law(c, tasks, 17, true)
 }
 
 // L58h (e), first half: the 33rd cut's fold extends the first chunk, so it
 // creates a successor and drops the chunk it replaces. The replaced chunk is
 // deleted only after the head that lists the successor is Advanced: after a
-// crash at each request from the successor's create to the head write, reopen
+// crash at each write from the successor's create to the head write, reopen
 // reads every row by name and issues no LIST.
 @test
 fn horizon_replaced_chunk_outlives_the_head_that_drops_it(
     c: Clock,
-    r: Random,
     tasks: Tasks,
 ) -> Result[(), Error] waits {
-    horizon_fold_law(c, r, tasks, 33, false)
+    horizon_fold_law(c, tasks, 33, false)
 }
 
 // Law-only: replaces the record of the base the writer's next cut supersedes,
