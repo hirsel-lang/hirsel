@@ -1,11 +1,6 @@
-// The tests a compiled body still makes before it indexes or computes, the words it writes
-// back to memory on every pass of a loop, and the room it looks for on every append, each
-// with what kept it there. A reason is what the finished body shows, not a record of what a
-// rewrite tried.
-
-const JUMPS: u64 = 4
-
-const OPERANDS: u64 = 6
+// The tests a compiled body still makes before it indexes or computes, each with what the pass
+// that refused it recorded, the words it writes back to memory on every pass of a loop, and the
+// room it looks for on every append, each with what the finished body shows kept it there.
 
 type Loops {
     // The first blocks of the loops around each block, outermost first.
@@ -138,21 +133,6 @@ fn counted(f: Facts, w: Loops, head: u64) -> bool {
     counter(f, w, x, head) && !varies(w, y, head) || counter(f, w, y, head) && !varies(w, x, head)
 }
 
-// What stops the program when control reaches block `t`, if nothing else can follow.
-fn stopped_by(b: ir.Body, t: u64) -> Option[ir.Cause] {
-    let mut at = t
-    for _ in 0u64 .. JUMPS {
-        match b.blocks[at].term {
-            ir.Raise(cause: cause, ..) => return Some(cause),
-            ir.Jump(e) => {
-                at = int.widen(b.edges[int.widen(e.id)].target.id)
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
 // The strongest thing any pass of the loop at `head` does to the word at `at`, or to a word
 // it is reached through, other than instruction `except`.
 fn changed_within(
@@ -186,98 +166,48 @@ fn changed_within(
     }
 }
 
-// Where the part of `v` that nothing bounds comes from, how much it hides, and the operation
-// that brought it in.
-fn origin_of(f: Facts, w: Loops, v: ir.ValueId, depth: u64) -> (u64, String, u32) {
-    let name = ir.value_name(v)
-    let k = f.def[name]
-    if k == NO_DEF {
-        let t = w.home[name]
-        if t == NO_DEF || t == 0 {
-            return (2, "passed_in", 0)
-        }
-        for head in w.around[t] {
-            if head == t {
-                return (5, "carried_around_loop", 0)
-            }
-        }
-        return (1, "one_of_several_values", 0)
-    }
-    let place = ir.written_at(f.b.origins[k])
-    match f.b.insts[k] {
-        ir.Const(..) | ir.Literal(..) => (0, "constant", 0),
-        ir.Read(..) => (3, "read_from_memory", place),
-        ir.Call(..) => (4, "returned_by_call", place),
-        ir.Binary(left: x, right: y, ..) if depth != 0 => {
-            let (take p, take q) = (origin_of(f, w, x, depth - 1), origin_of(f, w, y, depth - 1))
-            if hidden(q) > hidden(p) {
-                q
-            } else {
-                p
-            }
-        }
-        _ => (1, "computed", place),
-    }
-}
-
-fn hidden(o: (u64, String, u32)) -> u64 {
-    let (rank, _, _) = o
-    rank
-}
-
-fn unbounded(f: Facts, w: Loops, mut site: CostSite, v: ir.ValueId) {
-    let (_, take reason, place) = origin_of(f, w, v, OPERANDS)
-    site.outcome = "unknown"
-    site.reason = take reason
-    site.known_until = place
-}
-
-// A test of `index` against `length` whose failure stops the program.
-fn bounds_site(
-    mut a: Analysis,
-    s: native.Session,
+// Check `k`, which computes `v`, with why the last pass that could remove it left it.
+fn check_site(
     f: Facts,
     w: Loops,
+    notes: lower.Notes,
     k: u64,
-    index: ir.ValueId,
-    length: ir.ValueId,
+    v: ir.ValueId,
+    mechanism: String,
+    needed: String,
 ) -> CostSite {
-    let mut site = cost_site(f.b, k, CheckCost, "bounds")
-    let Some(head) = innermost(w, f.block[k]) else {
-        unbounded(f, w, mut site, index)
-        return site
-    }
-    if varies(w, length, head) {
-        let from = f.def[ir.value_name(length)]
-        let mut worst = Change(code: CERTAIN, place: 0)
-        if from != NO_DEF {
-            if let ir.Read(address: x, ..) = f.b.insts[from] {
-                worst = changed_within(mut a, s, f, w, head, spot_of(f, x), NO_DEF)
-            }
+    let mut site = cost_site(f.b, k, CheckCost, mechanism)
+    site.in_loop = innermost(w, f.block[k]) != None
+    let names = lower.pass_names()
+    let mut fact = SiteFact(needed: ir.dup(needed), state: "never_proven", pass: None, why: None)
+    if let Some(take note) = lower.note_of(notes, ir.value_name(v), site.place) {
+        site.outcome = match note.outcome {
+            lower.Missed => "missed",
+            lower.Unknown => "unknown",
+            lower.Required => "required",
         }
-        if worst.code >= CERTAIN {
-            site.reason = "length_changes_in_loop"
-            site.known_until = worst.place
-            return site
+        site.reason = lower.why_word(option.unwrap_or(note.source, note.why))
+        site.known_until = note.at
+        if note.pass == lower.PASS_LOOPS && note.outcome == lower.Missed {
+            site.opportunity = "check_before_loop"
         }
-        if worst.code != NO_REASON {
-            site.outcome = "unknown"
-            site.reason = change_reason(worst.code)
-            site.known_until = worst.place
-            return site
+        fact.state = match note.state {
+            lower.NeverProven => "never_proven",
+            lower.Dropped => "dropped",
+            lower.NotUsed => "not_used",
         }
-    }
-    if !varies(w, index, head) {
-        site.outcome = "missed"
-        site.reason = "same_index_each_pass"
-        site.opportunity = "check_before_loop"
-    } else if counter(f, w, index, head) && counted(f, w, head) {
-        site.outcome = "missed"
-        site.reason = "limit_apart_from_length"
-        site.opportunity = "check_before_loop"
+        fact.pass = Some(ir.dup(names[note.pass]))
+        fact.why = Some(lower.why_word(note.why))
     } else {
-        unbounded(f, w, mut site, index)
+        site.outcome = "unknown"
+        site.reason = "no_pass_looks"
+        if let Some(why) = notes.unread && mechanism != "divisor" {
+            site.reason = lower.why_word(why)
+            fact.pass = Some(ir.dup(names[lower.PASS_REUSE]))
+            fact.why = Some(lower.why_word(why))
+        }
     }
+    site.fact = Some(take fact)
     site
 }
 
@@ -337,7 +267,14 @@ fn update_site(
 }
 
 /// Adds the tests that stop the program and the loop's updates in memory to `out`.
-fn check_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out: List[CostSite]) {
+fn check_costs(
+    mut a: Analysis,
+    s: native.Session,
+    f: Facts,
+    w: Loops,
+    notes: lower.Notes,
+    mut out: List[CostSite],
+) {
     let reach = direct.reached_blocks(f.b)
     for t in 0u64 .. list.len(f.b.blocks) {
         if !reach[t] {
@@ -345,21 +282,13 @@ fn check_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out: 
         }
         for k in int.widen(f.b.blocks[t].insts.start) .. ir.end(f.b.blocks[t].insts) {
             match f.b.insts[k] {
-                ir.Binary(op: op, left: x, right: y, fail: Some(_), ..) => {
-                    let word = match op {
-                        ir.Div | ir.Rem => "divisor",
-                        ir.Shl | ir.Shr => "shift",
-                        _ => "overflow",
+                ir.Binary(op: op, result: r, fail: Some(_), ..) => {
+                    let (word, needed) = match op {
+                        ir.Div | ir.Rem => ("divisor", "divisor_not_zero"),
+                        ir.Shl | ir.Shr => ("shift", "shift_below_width"),
+                        _ => ("overflow", "result_fits"),
                     }
-                    let mut site = cost_site(f.b, k, CheckCost, word)
-                    let mut worst = y
-                    if word == "overflow"
-                        && hidden(origin_of(f, w, x, OPERANDS))
-                            >= hidden(origin_of(f, w, y, OPERANDS)) {
-                        worst = x
-                    }
-                    unbounded(f, w, mut site, worst)
-                    ir.push(mut out, take site)
+                    ir.push(mut out, check_site(f, w, notes, k, r, word, needed))
                 }
                 ir.Store(address: x, value: v) if f.live[k] && !ir.step_counter(f.b, x) => {
                     let at = spot_of(f, x)
@@ -379,17 +308,13 @@ fn check_costs(mut a: Analysis, s: native.Session, f: Facts, w: Loops, mut out: 
         if k == NO_DEF {
             continue
         }
-        let ir.Compare(op: op, left: x, right: y, ..) = f.b.insts[k] else {
+        let ir.Compare(..) = f.b.insts[k] else {
             continue
         }
         for e in [yes, no] {
-            if stopped_by(f.b, int.widen(f.b.edges[int.widen(e.id)].target.id)) == Some(ir.Bounds) {
-                let (index, length) = if op == ir.Gt || op == ir.Ge {
-                    (y, x)
-                } else {
-                    (x, y)
-                }
-                ir.push(mut out, bounds_site(mut a, s, f, w, k, index, length))
+            let to: u64 = int.widen(f.b.edges[int.widen(e.id)].target.id)
+            if lower.stopped_by(f.b, to) == Some(ir.Bounds) {
+                ir.push(mut out, check_site(f, w, notes, k, on, "bounds", "index_below_length"))
             }
         }
     }

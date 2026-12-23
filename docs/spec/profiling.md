@@ -1155,11 +1155,11 @@ copy is `required` and is not a warning.
 | `direct_release` | releases a value, at the end of its use or while cleaning up a failure |
 | `direct_inlining` | calls a function that could not be written into the caller |
 | `direct_specialization` | calls through a function value with more than one possible target |
-| `direct_check` | tests an index, a divisor, a shift or an overflow on each pass of a loop |
+| `direct_check` | tests an index, a divisor, a shift or an overflow |
 | `direct_store` | writes a list's pointer, length or capacity back to memory on each pass of a loop |
 
-A shorter copy travels in registers or a few moves by design and has no row. A check or an
-update outside every loop has none either.
+A shorter copy travels in registers or a few moves by design and has no row. An update outside
+every loop has none either.
 
 | `outcome` | Meaning |
 |---|---|
@@ -1197,20 +1197,58 @@ take the cost out of the loop: `check_before_loop`, `store_after_loop` or `reser
 
 | `kind` | `outcome` | `reason` | What keeps it |
 |---|---|---|---|
-| `direct_check` | `missed` | `limit_apart_from_length` | The loop counts to a limit that is not the list's length, and one test before it would do. |
-| `direct_check` | `missed` | `same_index_each_pass` | Neither the index nor the length changes in the loop. |
-| `direct_check` | `required` | `length_changes_in_loop` | The loop changes the length it tests against. |
-| `direct_check` | `unknown` | `passed_in`, `carried_around_loop`, `read_from_memory`, `returned_by_call`, `one_of_several_values`, `computed`, `constant` | Nothing bounds the tested value, which comes from there. |
 | `direct_store` | `missed` | `stored_each_pass` | Only this update changes the word, so the last one would do. |
 | `direct_store` | `missed` | `growth_rewrites_it` | Only growing the list also changes the word. |
 | `direct_store` | `required` | `changed_elsewhere_in_loop` | Something else in the loop changes the word. |
 | `direct_allocation` | `missed` | `grows_in_counted_loop` | The number of passes is known before the loop, and the list grows in it. |
 | `direct_allocation` | `missed` | `room_already_asked_for` | The program asked for the room, and each pass tests for it again. |
 
-A check or an update is also `unknown` where a write or a call in the loop may reach the
-memory it reads. The reason then names that, as in `source_may_alias_a_write`, and
-`known_until` is the expression that does it. An append is an update of the length and may
-be a growth, so one expression can have a row of each.
+An update is also `unknown` where a write or a call in the loop may reach the memory it reads.
+The reason then names that, as in `source_may_alias_a_write`, and `known_until` is the
+expression that does it. An append is an update of the length and may be a growth, so one
+expression can have a row of each.
+
+A `direct_check` row is a check that no pass could remove. It has a `fact`, which says what was
+missing, in the words of the pass that refused the check. `needed` is `index_below_length`,
+`result_fits`, `shift_below_width` or `divisor_not_zero`. `pass` is a name from
+`hirsel build --report-phases`, and `why` is that pass's reason.
+
+| `state` | What happened to the fact |
+|---|---|
+| `never_proven` | Nothing in the function proves it. |
+| `dropped` | A test proves it, but the pass forgot it before the check. `known_until` is where. |
+| `not_used` | The pass proved it and used it, and this check is in the copy of the loop for the other case. |
+
+Two passes look at checks. `reuse` follows the tests on the way to the check:
+
+| `why` | |
+|---|---|
+| `call_may_change_it`, `store_may_reach_it`, `release_may_change_it`, `other_task_may_change_it` | The tested word was read again, because this may have changed it. |
+| `too_many_words_held` | The tested word was read again, because the pass had stopped keeping it. |
+| `changed_since_test` | The program changed the word after the test, so the check is `required`. |
+| `tested_against_another_word` | The index was tested, but against something else than this length. |
+| `moved_since_test` | A word at some distance from the tested one was used. |
+| `bound_too_wide` | A test bounds the word, but not far enough for this operation. |
+| `may_be_negative` | A signed value may be below zero. |
+| `nothing_tests_it` | No test bounds the word. `reason` is then where it comes from: `passed_in`, `carried_around_loop`, `read_from_memory`, `returned_by_call`, `one_of_several_values`, `computed` or `constant`. |
+| `word_written_twice`, `shared_edge` | The function has a shape that the pass does not read. |
+| `search_limit` | The pass gave up. |
+
+`loops` tests a whole range before a loop and gives the loop a copy without the checks:
+
+| `why` | |
+|---|---|
+| `copy_for_refused_range` | This is the loop that runs when the range does not fit. |
+| `task_steps_not_counted` | The loop is in code that can wait, and its count does not say how many steps the task took. |
+| `loop_may_change_memory`, `holds_inner_loop`, `loop_too_large`, `result_used_after_early_exit`, `packed_numbers_in_body`, `loop_kept` | A test before the loop would do, but the pass does not copy such a loop. |
+| `range_not_known_before_loop`, `first_turn_leaves`, `no_comparison_to_save` | A copy would not start, or would save nothing. |
+| `loop_not_counted`, `index_not_counted`, `operand_not_counted` | The loop has no count, or the word does not follow it. |
+| `limit_changes_in_loop`, `limit_may_change_in_loop` | The loop changes the length it tests against, or may do so at `known_until`. |
+
+When both passes refused a check, the row has the reason of `loops`, unless `reuse` dropped a
+fact. `reason` is `no_pass_looks`, and `pass` and `why` are null, where no pass asks for the
+fact, as for every divisor. `in_loop` under `cost` is true for a check that runs on each pass
+of a loop. None of this says how often a check ran.
 
 `fact` is what the compiler would have had to know to remove the cost, when the build says so.
 `needed` names it. `state` is `never_proven`, `dropped` when the compiler knew it and `pass` lost
