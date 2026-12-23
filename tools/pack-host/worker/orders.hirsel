@@ -29,7 +29,7 @@ fn pack_signal(head: u64, op: u64, signal: u64) noalloc {
 }
 
 @private_kernel
-fn pack_install(head: u64, event: u64, msg: u64, fds: u64) noalloc {
+fn pack_install(host: u64, msg: u64, fds: u64) noalloc {
     let p = c.calloc(1, bytes[PackedSlot])
     if p == 0 {
         let mut i = 0
@@ -39,8 +39,10 @@ fn pack_install(head: u64, event: u64, msg: u64, fds: u64) noalloc {
         }
     } else {
         let slot = rt.borrow_mut(PackedSlot, p)
+        let totals = rt.borrow_mut(PackHost, host)
+        totals.records = totals.records + bytes[PackedSlot]
         slot.op = rt.load64(msg)
-        slot.event = event
+        slot.event = totals.event
         slot.channel = rt.load32(fds + 160)
         slot.lifecycle = rt.load32(fds + 164)
         slot.scratch = rt.load32(fds + 168)
@@ -56,13 +58,19 @@ fn pack_install(head: u64, event: u64, msg: u64, fds: u64) noalloc {
         slot.counts = rt.load64(msg + 32)
         slot.plan = c.calloc(1, slot.n)
         slot.words = c.calloc(1, slot.size)
+        if slot.plan != 0 {
+            totals.records = totals.records + slot.n
+        }
+        if slot.words != 0 {
+            totals.records = totals.records + slot.size
+        }
         let mut code = 10
         let mut ok = slot.plan != 0
             && slot.words != 0
             && slot.n >= 152
             && pack_read(slot.channel, slot.plan, slot.n)
             && pack_read(slot.channel, slot.words, slot.size)
-        if ok && !pack_map(p) {
+        if ok && !pack_map(host, p) {
             ok = false
             code = 11
         }
@@ -72,20 +80,64 @@ fn pack_install(head: u64, event: u64, msg: u64, fds: u64) noalloc {
             ok = rt.sys_errno(slot.control_pin) == 0 && rt.sys_errno(slot.front_pin) == 0
         }
         if ok && c.pthread_create(p + rt.offset_of(PackedSlot, thread), 0, pack_run, p) == 0i32 {
-            slot.next = rt.load64(head)
-            rt.store64(head, p)
+            slot.next = totals.head
+            totals.head = p
         } else {
             let refused = pack_ack(rt.borrow(PackedSlot, p), code)
-            pack_free(p)
+            pack_free(host, p)
         }
     }
 }
 
+// "pack_images" and "pack_records"
+const pack_row_names: Inline[
+    u64,
+    4,
+] = [0x616d695f6b636170, 0x736567, 0x6365725f6b636170, 0x7364726f]
+
+// Writes one memory point if the worker reports. Holding a slot keeps its run alive.
 @private_kernel
-fn pack_collect(head: u64, event: u64) -> bool noalloc {
+fn pack_point(host: u64, name: u64, len: u64) noalloc {
+    let totals = rt.borrow(PackHost, host)
+    let rows = rt.global(pack_row_names)
+    c_void.hirsel_core_pack_memory_row(rows, 11, totals.images)
+    c_void.hirsel_core_pack_memory_row(rows + 16, 12, totals.records)
+    if c.hirsel_core_pack_memory_begin() {
+        let mut charged = 0
+        let mut whole = true
+        let mut p = totals.head
+        while p != 0 {
+            let slot = rt.borrow(PackedSlot, p)
+            let lock = p + rt.offset_of(PackedSlot, lock)
+            link_lock(lock)
+            if slot.ctx != 0 {
+                charged = charged + c.hirsel_core_pack_memory_place(slot.ctx)
+            } else {
+                whole = false
+            }
+            link_unlock(lock)
+            p = slot.next
+        }
+        c_void.hirsel_core_pack_memory_write(name, len, totals.released, charged, whole)
+    }
+}
+
+// Points at 1, 2, 4 and on keep a report short however long the worker lives.
+@private_kernel
+fn pack_released(host: u64) noalloc {
+    let totals = rt.borrow_mut(PackHost, host)
+    totals.released = totals.released + 1
+    if (totals.released & (totals.released - 1)) == 0 {
+        let name = [0x656c637963]
+        pack_point(host, rt.ptr(name), 5)
+    }
+}
+
+@private_kernel
+fn pack_collect(host: u64, event: u64) -> bool noalloc {
     let msg = rt.stack_alloc(24, 8)
     let wake = rt.syscall(0, event, msg, 8)
-    let mut link = head
+    let mut link = host + rt.offset_of(PackHost, head)
     let mut ok = wake == 8
     while ok && rt.load64(link) != 0 {
         let p = rt.load64(link)
@@ -114,7 +166,10 @@ fn pack_collect(head: u64, event: u64) -> bool noalloc {
                     },
                 )
                 rt.store64(link, slot.next)
-                pack_free(p)
+                pack_free(host, p)
+                if ready != 0 {
+                    pack_released(host)
+                }
                 ok = ready == 0 || rt.syscall(44, 3, msg, 24, 0x4000, 0, 0) == 24
             }
         }
@@ -124,31 +179,40 @@ fn pack_collect(head: u64, event: u64) -> bool noalloc {
 
 @private_kernel
 pub fn hirsel_core_pack_main(argc: i32, argv: u64, env: u64) -> i32 noalloc {
-    let head = rt.stack_alloc(8, 8)
+    let host = rt.stack_alloc(bytes[PackHost], 8)
+    let head = host + rt.offset_of(PackHost, head)
     let poll = rt.stack_alloc(16, 8)
     let msg = rt.stack_alloc(56, 8)
     let fds = rt.stack_alloc(224, 8)
     let event = rt.syscall(290, 0, 0x80000)
-    rt.store64(head, 0)
-    let mut ok = rt.sys_errno(event) == 0
+    rt.zero(host, bytes[PackHost])
+    rt.store64(host + rt.offset_of(PackHost, event), event)
+    let started = rt.sys_errno(event) == 0 && c.hirsel_core_pack_memory_open()
+    let mut ok = started
     while ok {
         rt.store64(poll, 0x100000003)
         rt.store64(poll + 8, 0x100000000 | event)
         let rc = c.hirsel_core_host_poll(poll, 2, 0xffffffff)
         if rc != 0 - 4 {
-            ok = rt.sys_errno(rc) == 0 && (rt.load16(poll + 14) == 0 || pack_collect(head, event))
+            ok = rt.sys_errno(rc) == 0 && (rt.load16(poll + 14) == 0 || pack_collect(host, event))
             if ok && rt.load16(poll + 6) != 0 {
                 let n = c.hirsel_core_host_receive(3, msg, 56, fds)
                 let count = rt.load64(fds + 152)
                 if n == 16 && count == 0 {
                     pack_signal(head, rt.load64(msg), rt.load64(msg + 8))
                 } else if n == 56 && count >= 4 && count <= 6 && (rt.load32(fds + 48) & 40) == 0 {
-                    pack_install(head, event, msg, fds)
+                    pack_install(host, msg, fds)
                 } else {
                     ok = n == 0 - 4 || n == 0 - 11
                 }
             }
         }
     }
-    0i32
+    if started {
+        let name = [0x74697865]
+        pack_point(host, rt.ptr(name), 4)
+        0i32
+    } else {
+        1i32
+    }
 }

@@ -12,10 +12,9 @@ COMMON := runtime/hirsel-serving-linux/*.hirsel runtime/hirsel-rt-host/native/li
     runtime/hirsel-rt-tls/bare/sha256.hirsel runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel \
     runtime/hirsel-launcher-shell/native/resolve_names.hirsel
 
-.PHONY: packed
-packed:
+.PHONY: packed-tree
+packed-tree:
 	@test -n "$(OUT)"
-	trap 'rm -rf -- "$(OUT)"' EXIT
 	$(MAKE) -sf runtime/tests/Makefile OUT=$(OUT)/rt HIRSEL=$(HIRSEL)
 	bash tools/self-hosting/build_helpers.sh "$(KIT)" "$(OUT)/rt" "" "$(OUT)/kit" host-run
 	cp $(OUT)/kit/linux-x86_64/libexec/hirsel/{host-run,pack-worker,pack-check} $(OUT)/
@@ -28,23 +27,27 @@ packed:
 	$(HIRSEL) lock $(OUT)/project --offline
 	$(HIRSEL) build $(OUT)/project/fixture --frozen --dir . --grant Stdout --grant Stderr -o $(OUT)/make-fixture
 	$(R) --runtime-build --target=linux-x86_64 --emit=obj $(HERE)/serve.hirsel > $(OUT)/state/serve.o
-	for suite in packed laws; do
-	    main=hirsel_core_test_platform filter=
-	    if [[ $$suite == laws ]]; then
-	        main=hirsel_core_serving_tests filter=runtime/hirsel-rt-host/tests/filter.hirsel
-	    fi
-	    $(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $$filter $(HERE)/$$suite.hirsel > $(OUT)/$$suite.o
-	    $(R) --runtime-link --target=linux-x86_64 --emit=program $$main $(OUT)/$$suite.o > $(OUT)/$$suite
-	    chmod 500 $(OUT)/$$suite
-	done
+	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) $(HERE)/packed.hirsel > $(OUT)/packed.o
+	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_test_platform $(OUT)/packed.o > $(OUT)/packed
+	chmod 500 $(OUT)/packed
+	cd $(OUT)
+	pin=$$(sha256sum packed | cut -d' ' -f1)
+	cp packed state/dedicated
+	mkdir -p state/groups/{A,B/data,C,I}
+	touch state/groups/{A/a,B/data/b,C/a,B/a,I/a}
+	(cd state && ../make-fixture > keys && mv dedicated "objects/images/$$pin")
+
+.PHONY: packed
+packed:
+	@trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
+	$(R) --runtime-build --emit=obj --target=linux-x86_64 $(COMMON) runtime/hirsel-rt-host/tests/filter.hirsel $(HERE)/laws.hirsel > $(OUT)/laws.o
+	$(R) --runtime-link --target=linux-x86_64 --emit=program hirsel_core_serving_tests $(OUT)/laws.o > $(OUT)/laws
+	chmod 500 $(OUT)/laws
 	(
 	    cd $(OUT)
 	    ./laws
 	    pin=$$(sha256sum packed | cut -d' ' -f1)
-	    cp packed state/dedicated
-	    mkdir -p state/groups/{A,B/data,C}
-	    touch state/groups/{A/a,B/data/b,C/a,B/a}
-	    (cd state && ../make-fixture > keys && mv dedicated "objects/images/$$pin")
 	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin" ./host-run "$$PWD/state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
 	    parent=$$TEST_PID
 	    channel=$${TEST[0]}
@@ -79,6 +82,51 @@ packed:
 	    done
 	)
 	echo 'Dedicated and packed custody laws passed'
+
+# One worker over ROUNDS starts and stops. Its memory points, written at 1, 2, 4 and on
+# up to ROUNDS, go to REPORTS/CASE.points, and as JSON lines to REPORTS/CASE.jsonl. The
+# case `leak` must show growth.
+CASES ?= same turn leak
+ROUNDS ?= 4096
+.PHONY: packed-memory
+packed-memory:
+	@test -n "$(REPORTS)"
+	mkdir -p "$(REPORTS)"
+	trap 'rm -rf -- "$(OUT)"' EXIT
+	$(MAKE) -sf $(HERE)/Makefile packed-tree OUT=$(OUT) HIRSEL=$(HIRSEL)
+	$(MAKE) -sf $(HERE)/Makefile packed-rounds OUT=$(OUT) REPORTS="$(REPORTS)" CASES="$(CASES)" ROUNDS=$(ROUNDS)
+
+.PHONY: packed-rounds
+packed-rounds:
+	@reports=$$(realpath "$(REPORTS)")
+	cd $(OUT)
+	pin=$$(sha256sum packed | cut -d' ' -f1)
+	rounds=$$(mktemp -d rounds-XXXXXXXX)
+	cp host-run pack-check "$$rounds/"
+	cp packed "$$rounds/pack-worker"
+	for case in $(CASES); do
+	    state=$$PWD/$$rounds/$$case
+	    cp -R state "$$state"
+	    printf '%s%s' "$${case:0:1}" $(ROUNDS) > "$$state/rounds"
+	    coproc TEST { exec env HIRSEL_SERVING_PINS="$$pin$$pin$$pin$$pin" "$$rounds/host-run" "$$state" dev-launcher "$$PWD/packed" test 41782 2>&1; }
+	    parent=$$TEST_PID
+	    channel=$${TEST[0]}
+	    passed=0
+	    while read -r -t 3600 -u "$$channel" line; do
+	        case "$$line" in
+	        P5) passed=1; break ;;
+	        packed\[*|'Cancelled at 0') ;;
+	        *) echo "$$line" >&2 ;;
+	        esac
+	    done
+	    if test "$$(ps -o comm= -p "$$parent")" = host-run; then kill -TERM "$$parent"; fi
+	    wait "$$parent" || test "$$passed" = 1
+	    cp "$$state/memory" "$$reports/$$case.points"
+	    test "$$passed" = 1
+	    $(HIRSEL) prof memory "$$reports/$$case.points" > "$$reports/$$case.jsonl"
+	    tail -1 "$$reports/$$case.jsonl" | grep -q '"point":"exit"'
+	    echo "$$case: $(ROUNDS) rounds"
+	done
 
 .PHONY: assembly
 assembly:

@@ -25,7 +25,7 @@ helpers:
 	    print "]\n@private_kernel\npub fn hirsel_core_pack_rows() -> u64 noalloc { rt.global(pack_rows) }" \
 	}' $(OUT)/available $(PACK)/mod/rows.hirsel > $(OUT)/rows.hirsel
 	$(BUILD) $(OUT)/rows.hirsel > $(OUT)/rows.o
-	$(BUILD) $(DIRECT)/kernel.hirsel $(PACK)/worker/interrupt.hirsel > $(OUT)/kernel.o
+	$(BUILD) $(DIRECT)/kernel.hirsel $(PACK)/worker/{interrupt,memory}.hirsel > $(OUT)/kernel.o
 	$(BUILD) $(DIRECT)/capabilities.hirsel $(PACK)/worker/{slot,orders,bindings,output}.hirsel > $(OUT)/capabilities.o
 	$(RT_BUILD) --runtime-link --target=$(TARGET) --emit=program hirsel_core_pack_main \
 	    $(OUT)/kernel.o $(DIRECT)/platform.o $(OUT)/capabilities.o $(DIRECT)/core.o $(OUT)/rows.o > $(OUT)/pack-worker
