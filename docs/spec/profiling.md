@@ -1161,6 +1161,9 @@ copy is `required` and is not a warning.
 | `direct_specialization` | calls through a function value with more than one possible target |
 | `direct_check` | tests an index, a divisor, a shift or an overflow |
 | `direct_store` | writes a list's pointer, length or capacity back to memory on each pass of a loop |
+| `direct_spill` | computes a value that is stored to the frame, on x86-64 |
+| `direct_reload` | computes a value that is loaded from the frame again, on x86-64 |
+| `direct_register_copy` | computes a value that a loop moves from one register to another, on x86-64 |
 
 A shorter copy travels in registers or a few moves by design and has no row. An update outside
 every loop has none either.
@@ -1259,6 +1262,30 @@ fact. `reason` is `no_pass_looks`, and `pass` and `why` are null, where no pass 
 fact, as for every divisor. `in_loop` under `cost` is true for a check that runs on each pass
 of a loop. None of this says how often a check ran.
 
+A `direct_spill`, `direct_reload` or `direct_register_copy` row stands at the expression that
+computed the value, not where the value is moved. No fact is missing, so it has no `fact`: the
+reason is what register allocation recorded when it gave the value no register. `count` is the
+number of instructions in the code, not how often they ran, and `emitted` covers just those.
+
+| `outcome` | `reason` | Why the value moves |
+|---|---|---|
+| `missed` | `registers_full` | Every register it could have holds another value needed at the same time. |
+| `missed` | `registers_full_across_call` | The same, among the few registers that keep their value across the call at `known_until`. |
+| `missed` | `too_many_values` | The function has more values than the full search looks at. |
+| `required` | `call_takes_register` | It has a register, which the call at `known_until` may change. |
+| `required` | `release_or_handler_takes_registers` | A release, or a call that opens a handler, keeps no register. |
+| `required` | `growth_takes_vector_registers` | A list may grow at `known_until`, which changes the vector registers. |
+| `required` | `task_may_pause` | The task may pause, and its registers go to another. |
+| `required` | `saving_a_register_costs_more` | The function would have to save a register for its caller first. |
+| `required` | `paths_use_different_registers` | The loop's next pass expects the value in another register. |
+| `required` | `operation_needs_another_register` | The instruction takes its operand in a fixed register or overwrites it. |
+| `required` | `moves_between_register_files` | The value goes between a general and a vector register. |
+| `avoidable` | `register_already_holds_it` | The target register already holds the value. |
+
+A load that an instruction makes as one of its operands counts as a reload. Moves that put
+arguments and results where a call expects them, and the registers a function saves for its
+caller, have no row. `direct_cost` counts them for the whole function.
+
 `fact` is what the compiler would have had to know to remove the cost, when the build says so.
 `needed` names it. `state` is `never_proven`, `dropped` when the compiler knew it and `pass` lost
 it, or `not_used` when it was known to the end and `why` says what kept it from being used.
@@ -1272,7 +1299,8 @@ Each JSON row keeps two objects apart. `static` is the compiler's estimate, with
 in the code. `dynamic` is what the capture saw at the addresses in `emitted`: samples in
 those instructions, samples with their callees, and sampled allocations. A null is
 unknown, never zero. `dynamic` is null when nothing was captured, and `emitted` is null
-when the file cannot place the instructions. A size that the kind does not have is absent.
+when the file cannot place the instructions: for a row about a whole definition, and for an
+expression with no instruction of its own in the finished code. A size that the kind does not have is absent.
 Two rows at one expression share its instructions, so `own` and `with_callees` do not add up
 over rows. `exclusive` does. It gives each sample to one row at most, the first that the
 stack meets from its leaf. Where rows overlap, the one with the fewest instructions gets the

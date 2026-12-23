@@ -1,0 +1,548 @@
+// The words a compiled body moves because a value has no register of its own where it is
+// needed: stores to and loads from its frame, each with what the allocator recorded, and the
+// moves between registers its loops make.
+
+// A site with its instructions, as offsets in the body's code, and how many they are.
+pkg type MoveSite {
+    site: CostSite,
+    count: u64,
+    code: List[(u64, u64)]
+}
+
+type Moves {
+    b: ir.Body,
+    h: direct.Homes,
+    live: liveness.Live,
+    block: List[u64],
+    depth: List[u64],
+    // The block each edge leaves.
+    from: List[u64],
+    def: List[u64],
+    // The block and position of each value a block takes, or `NO_DEF`.
+    taken: List[(u64, u64)],
+    unhoused: Map[u64, direct.Unhoused],
+    // The names each frame word holds.
+    holders: Map[u64, List[u64]],
+    // The first instruction that takes the register of a name, and whether a list's growth does.
+    taker: Map[u64, (u64, bool)]
+}
+
+type Mark: key = Nowhere | AtInst(inst: u64) | AtEdge(edge: u64) | AtBlock(block: u64)
+
+fn hold_slot(mut m: Moves, slot: u64, x: u64) {
+    let mut names: List[u64] = match map.get(m.holders, slot) {
+        Some(have) => clone(have),
+        None => ir.empty_list(),
+    }
+    if !list.contains(names, x) {
+        ir.push(mut names, x)
+        map.insert(mut m.holders, slot, take names)
+    }
+}
+
+fn moves_of(b: ir.Body, take h: direct.Homes, take live: liveness.Live) -> Moves {
+    let mut m = Moves(
+        b: clone(b),
+        h: take h,
+        live: take live,
+        block: ir.empty_list(),
+        depth: direct.loop_depths(b),
+        from: ir.empty_list(),
+        def: ir.empty_list(),
+        taken: ir.empty_list(),
+        unhoused: map.new(),
+        holders: map.new(),
+        taker: map.new(),
+    )
+    let names = ir.names(b)
+    ir.fill(mut m.block, list.len(b.insts), 0)
+    ir.fill(mut m.from, list.len(b.edges), 0)
+    ir.fill(mut m.def, names, NO_DEF)
+    ir.fill(mut m.taken, names, (NO_DEF, 0))
+    let mut uses: List[u64] = ir.empty_list()
+    let mut defs: List[u64] = ir.empty_list()
+    let mut edges: List[u64] = ir.empty_list()
+    for t in 0u64 .. list.len(b.blocks) {
+        for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+            m.taken[ir.value_name(ir.param(b, t, i))] = (t, i)
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            m.block[k] = t
+            ir.clear(mut uses)
+            ir.clear(mut defs)
+            ir.operands(b, b.insts[k], mut uses, mut defs)
+            for x in defs {
+                m.def[x] = k
+            }
+        }
+        ir.clear(mut edges)
+        direct.terminator_edges(b, t, mut edges)
+        for e in edges {
+            m.from[e] = t
+        }
+    }
+    for x in 0u64 .. list.len(m.h.locs) {
+        if let machine.Slot(off) = m.h.locs[x] {
+            hold_slot(mut m, off, x)
+        }
+    }
+    for (x, why) in clone(m.h.unhoused) {
+        map.insert(mut m.unhoused, x, why)
+    }
+    for (saves, grown) in [(clone(m.h.saves), false), (clone(m.h.grown), true)] {
+        for s in saves {
+            hold_slot(mut m, s.slot, s.name)
+            if !ir.map_contains(m.taker, s.name) {
+                ir.map_insert(mut m.taker, s.name, (s.inst, grown))
+            }
+        }
+    }
+    m
+}
+
+fn inst_written(m: Moves, k: u64) -> u32 {
+    if k < list.len(m.b.origins) {
+        ir.written_at(m.b.origins[k])
+    } else {
+        0
+    }
+}
+
+// Where the value of `x` was computed. A value a block takes is one it is entered with.
+fn value_written(m: Moves, x: u64, far: u64) -> u32 {
+    if m.def[x] != NO_DEF {
+        return inst_written(m, m.def[x])
+    }
+    let (t, i) = m.taken[x]
+    if t == NO_DEF || t == 0 || far == 0 {
+        return 0
+    }
+    for e in m.b.edges {
+        if int.widen(e.target.id) != t || i >= int.widen(e.args.len) {
+            continue
+        }
+        let y = ir.value_name(m.b.pool[int.widen(e.args.start) + i])
+        if y == x {
+            continue
+        }
+        let at = value_written(m, y, far - 1)
+        if at != 0 {
+            return at
+        }
+    }
+    0
+}
+
+fn mark_source(m: Moves, at: Mark) -> u32 {
+    match at {
+        Nowhere => 0,
+        AtInst(inst: k) => inst_written(m, k),
+        AtEdge(edge: e) => block_written(m, m.from[e]),
+        AtBlock(block: t) => block_written(m, t),
+    }
+}
+
+fn block_written(m: Moves, t: u64) -> u32 {
+    let r = m.b.blocks[t].insts
+    if r.len == 0 {
+        0
+    } else {
+        inst_written(m, ir.end(r) - 1)
+    }
+}
+
+fn mark_loops(m: Moves, at: Mark) -> bool {
+    match at {
+        Nowhere => false,
+        AtInst(inst: k) => m.depth[m.block[k]] != 0,
+        AtEdge(
+            edge: e,
+        ) => m.depth[m.from[e]] != 0 && m.depth[int.widen(m.b.edges[e].target.id)] != 0,
+        AtBlock(block: t) => m.depth[t] != 0,
+    }
+}
+
+// The name whose word is moved at `at`. Names that share a word are told apart by which of
+// them is needed there.
+fn moved_name(m: Moves, slot: u64, at: Mark) -> Option[u64] {
+    let names = map.get(m.holders, slot)?
+    if list.len(names) == 1 {
+        return Some(names[0])
+    }
+    let mut near: List[u64] = ir.empty_list()
+    let mut made: List[u64] = ir.empty_list()
+    match at {
+        Nowhere => return None,
+        AtInst(inst: k) => {
+            ir.operands(m.b, m.b.insts[k], mut near, mut made)
+            if k + 1 == ir.end(m.b.blocks[m.block[k]].insts) {
+                ir.terminator_uses(m.b, m.block[k], mut near)
+            }
+        }
+        AtEdge(edge: e) => {
+            let edge = m.b.edges[e]
+            for i in 0u64 .. int.widen(edge.args.len) {
+                ir.push(mut near, ir.value_name(m.b.pool[int.widen(edge.args.start) + i]))
+                ir.push(mut made, ir.value_name(ir.param(m.b, int.widen(edge.target.id), i)))
+            }
+        }
+        AtBlock(block: t) => ir.terminator_uses(m.b, t, mut near),
+    }
+    let mut found: Option[u64] = None
+    for x in names {
+        if list.contains(near, x) || list.contains(made, x) {
+            if found != None {
+                return None
+            }
+            found = Some(x)
+        }
+    }
+    found
+}
+
+type Crossing: key = PauseStop | CallStop | ClearingStop
+
+// Whether instruction `k` leaves the body: selection makes some calls in place.
+fn calls_out(b: ir.Body, k: u64) -> bool {
+    !machine.inline_call(b, k) && machine.inline_task_guard(b, k) == None
+}
+
+// The first operation of its kind that `x` is needed after. A body whose steps selection
+// counts in place pauses at no call.
+fn first_crossing(m: Moves, x: u64, kind: Crossing) -> u32 {
+    for i in 0u64 .. list.len(m.live.sites) {
+        let k = m.live.sites[i]
+        if m.def[x] == k || !liveness.has(m.live.rows, i * m.live.words, x) {
+            continue
+        }
+        let stops = match (m.b.insts[k], kind) {
+            (ir.Call(..), ClearingStop) => ir.opens_handler(m.b, k),
+            (ir.Call(..), CallStop) => calls_out(m.b, k),
+            (ir.Call(..), PauseStop) => {
+                calls_out(m.b, k) && !ir.opens_handler(m.b, k) && !frame.has_task_guard(m.b)
+            }
+            (ir.Drop(..), kind) => kind != PauseStop,
+            (ir.Tick(..), PauseStop) => true,
+            _ => false,
+        }
+        if stops {
+            return inst_written(m, k)
+        }
+    }
+    0
+}
+
+// The outcome of a value's search for a register, its reason, and the operation behind it.
+fn frame_reason(m: Moves, x: u64) -> (String, String, u32) {
+    if let machine.Reg(_) = m.h.locs[x] {
+        return match ir.map_get(m.taker, x) {
+            Some((k, true)) => ("required", "growth_takes_vector_registers", inst_written(m, k)),
+            Some((k, false)) => ("required", "call_takes_register", inst_written(m, k)),
+            None => ("unknown", "unknown", 0),
+        }
+    }
+    match ir.map_get(m.unhoused, x) {
+        Some(direct.Crowded) => ("missed", "registers_full", 0),
+        Some(
+            direct.CrowdedAcrossCall,
+        ) => ("missed", "registers_full_across_call", first_crossing(m, x, CallStop)),
+        Some(
+            direct.Cleared,
+        ) => ("required", "release_or_handler_takes_registers", first_crossing(m, x, ClearingStop)),
+        Some(direct.CostlySave) => ("required", "saving_a_register_costs_more", 0),
+        None => if m.b.task_base != 0 {
+            ("required", "task_may_pause", first_crossing(m, x, PauseStop))
+        } else if m.live.names > direct.COLOR_LIMIT {
+            ("missed", "too_many_values", 0)
+        } else {
+            ("unknown", "unknown", 0)
+        },
+    }
+}
+
+fn rows_of(
+    b: ir.Body,
+    live: liveness.Live,
+    p: machine.Plan,
+    code: Bytes,
+) -> Option[List[member.CodeRow]] {
+    for closed in [false, true] {
+        let made = if closed {
+            x86_64.encode_closed(b, live, clone(p), 0)
+        } else {
+            x86_64.encode_native(b, live, clone(p), 0)
+        }
+        if let Ok(
+            take again,
+        ) = made && list.len(again.bytes) >= list.len(code)
+            && ir.slice_list(again.bytes, 0, list.len(code)) == code {
+            return Some(clone(again.exec.source.rows))
+        }
+    }
+    None
+}
+
+// Which instruction, edge or block of `b` each stretch of the code of `item` is for: the body
+// is encoded again with a number in place of each place it was written. None unless that
+// gives the same code.
+fn numbered_code(
+    b: ir.Body,
+    plan: machine.Plan,
+    live: liveness.Live,
+    code: Bytes,
+) -> Option[List[member.CodeRow]] {
+    let n = list.len(b.insts)
+    let edges = list.len(b.edges)
+    let mut numbered = clone(b)
+    let mut origins: List[ir.Origin] = ir.empty_list()
+    for k in 0u64 .. n + edges + list.len(b.blocks) {
+        let o = if k < list.len(b.origins) {
+            b.origins[k]
+        } else {
+            ir.origin(0, false, 0)
+        }
+        ir.push(mut origins, ir.origin(o.site, ir.cleaning(o), ir.narrow(k + 1)))
+    }
+    numbered.origins = take origins
+    // The encoder looks up the operation behind every mark. The added ones stand for none, so
+    // each gets one that has no bearing on the code.
+    for k in 0u64 .. n {
+        if let ir.Binary(..) = b.insts[k] {
+            continue
+        }
+        for _ in 0u64 .. edges + list.len(b.blocks) {
+            ir.push(mut numbered.insts, b.insts[k])
+        }
+        break
+    }
+    if list.len(numbered.insts) == n {
+        return rows_of(numbered, live, plan, code)
+    }
+    let mut marked = clone(plan)
+    for i in 0u64 .. list.len(marked.blocks) {
+        let id = match marked.blocks[i].kind {
+            machine.Edge(edge: e) => n + e,
+            machine.Body(block: t) => n + edges + t,
+            _ => continue,
+        }
+        list.insert(mut marked.blocks[i].ops, 0, machine.Origin(inst: id))
+    }
+    match rows_of(numbered, live, marked, code) {
+        Some(take rows) => Some(take rows),
+        None => rows_of(numbered, live, plan, code),
+    }
+}
+
+fn mark_of(b: ir.Body, at: u32) -> Mark {
+    let n = list.len(b.insts)
+    let edges = list.len(b.edges)
+    if at == 0 {
+        return Nowhere
+    }
+    let k = int.widen::[u32, u64](at) - 1
+    if k < n {
+        AtInst(inst: k)
+    } else if k < n + edges {
+        AtEdge(edge: k - n)
+    } else {
+        AtBlock(block: k - n - edges)
+    }
+}
+
+// The frame words an instruction moves, as the allocator counts them, and whether it stores
+// them.
+fn frame_words(code: Bytes, i: direct_check.Insn, frame: u64) -> Option[(List[u64], bool)] {
+    if let Some((load, width, below)) = vector_access(code, i) {
+        if below < width {
+            return None
+        }
+        let words: List[u64] = if width == 16 {
+            [below - 8, below - 16]
+        } else {
+            [below - 8]
+        }
+        return Some((words, !load))
+    }
+    if !transfer_word(i.opcode) && !reads_operand(i.opcode) || code[i.at] & 0xF8 != 0x48 {
+        return None
+    }
+    let mod_at = i.at
+        + if i.opcode == 0x0FAF {
+            3u64
+        } else {
+            2
+        }
+    if code[mod_at] >= 0xC0 {
+        return None
+    }
+    let below = frame_access(code, mod_at, code[i.at], frame)?
+    if below < 8 {
+        return None
+    }
+    Some(([below - 8], i.opcode == 0x89))
+}
+
+type MoveKey: key {
+    place: u32,
+    kind: CostKind,
+    reason: String,
+    until: u32,
+}
+
+fn add_move(
+    mut out: List[MoveSite],
+    mut seen: Map[MoveKey, u64],
+    m: Moves,
+    kind: CostKind,
+    mechanism: String,
+    place: u32,
+    why: (String, String, u32),
+    at: Mark,
+    i: direct_check.Insn,
+) {
+    let (outcome, reason, until) = why
+    let key = MoveKey(place: place, kind: kind, reason: clone(reason), until: until)
+    let n = if let Some(have) = option.copied(map.get(seen, key)) {
+        have
+    } else {
+        map.insert(mut seen, take key, list.len(out))
+        ir.push(
+            mut out,
+            MoveSite(
+                site: CostSite(
+                    place: place,
+                    cleaning: false,
+                    kind: kind,
+                    mechanism: ir.dup(mechanism),
+                    outcome: clone(outcome),
+                    reason: clone(reason),
+                    opportunity: ir.empty_text(),
+                    copied: None,
+                    needed: None,
+                    requested: None,
+                    target: None,
+                    known_until: until,
+                    in_loop: false,
+                    fact: None,
+                ),
+                count: 0,
+                code: ir.empty_list(),
+            ),
+        )
+        list.len(out) - 1
+    }
+    out[n].count += 1
+    out[n].site.in_loop = out[n].site.in_loop || mark_loops(m, at)
+    let last = list.len(out[n].code)
+    if last != 0 && out[n].code[last - 1].1 == i.at {
+        out[n].code[last - 1].1 = i.at + i.len
+    } else {
+        ir.push(mut out[n].code, (i.at, i.at + i.len))
+    }
+}
+
+// Where the value was computed that a move into register `to` carries along `edge`.
+fn carried(m: Moves, edge: u64, to: u8) -> u32 {
+    let e = m.b.edges[edge]
+    let t: u64 = int.widen(e.target.id)
+    for i in 0u64 .. int.widen(e.args.len) {
+        if m.h.locs[ir.value_name(ir.param(m.b, t, i))] == machine.Reg(to) {
+            return value_written(m, ir.value_name(m.b.pool[int.widen(e.args.start) + i]), 4)
+        }
+    }
+    0
+}
+
+/// The stores and loads that keep values of `b`, a body `compiled_body` returned, in the frame
+/// of `item`, and the moves between registers in its loops.
+pkg fn move_sites(b: ir.Body, item: member.Member, traffic: Traffic) -> List[MoveSite] {
+    let mut out: List[MoveSite] = ir.empty_list()
+    let Some(cs) = member.code_section(item) else {
+        return take out
+    }
+    let sec = item.sections[cs]
+    let code = ir.slice_list(item.bytes, sec.start, sec.start + sec.len)
+    let Ok(insns) = direct_check.decode(code) else {
+        return take out
+    }
+    let Ok((take mut plan, take mut h, take live)) = direct.native_selection(b) else {
+        return take out
+    }
+    if item.exec.frame == 0 && direct.is_leaf(plan) {
+        direct.omit_frame(mut plan)
+        h.frame = 0
+        h.status = 0
+    }
+    let Some(rows) = numbered_code(b, plan, live, code) else {
+        return take out
+    }
+    let frame = h.frame
+    let m = moves_of(b, take h, take live)
+    let mut seen: Map[MoveKey, u64] = map.new()
+    let mut copies: Map[u64, bool] = map.new()
+    for at in traffic.copies {
+        ir.map_insert(mut copies, at, false)
+    }
+    for at in traffic.redundant {
+        ir.map_insert(mut copies, at, true)
+    }
+    let mut row = 0u64
+    for i in insns {
+        while row + 1 < list.len(rows) && rows[row + 1].insn <= i.at {
+            row += 1
+        }
+        let at = mark_of(b, rows[row].at)
+        if let Some(same) = ir.map_get(copies, i.at) {
+            if !mark_loops(m, at) {
+                continue
+            }
+            let bank = !transfer_word(i.opcode)
+            let mut place = mark_source(m, at)
+            let mut reason = "operation_needs_another_register"
+            if let AtEdge(edge: e) = at {
+                reason = "paths_use_different_registers"
+                if !bank {
+                    let rex = code[i.at]
+                    let modrm = code[i.at + 2]
+                    let to = if i.opcode == 0x89 {
+                        (modrm & 7) + ((rex & 1) << 3)
+                    } else {
+                        ((modrm >> 3) & 7) + ((rex & 4) << 1)
+                    }
+                    let found = carried(m, e, to)
+                    if found != 0 {
+                        place = found
+                    }
+                }
+            }
+            let why = if same {
+                ("avoidable", "register_already_holds_it", 0u32)
+            } else if bank {
+                ("required", "moves_between_register_files", 0u32)
+            } else {
+                ("required", reason, 0u32)
+            }
+            add_move(mut out, mut seen, m, RegisterCost, "register_move", place, why, at, i)
+            continue
+        }
+        let Some((words, store)) = frame_words(code, i, frame) else {
+            continue
+        }
+        let (kind, mechanism) = if store {
+            (SpillCost, "register_to_frame")
+        } else {
+            (ReloadCost, "frame_to_register")
+        }
+        for word in words {
+            let Some(x) = moved_name(m, word, at) else {
+                continue
+            }
+            let mut place = value_written(m, x, 4)
+            if place == 0 {
+                place = mark_source(m, at)
+            }
+            add_move(mut out, mut seen, m, kind, mechanism, place, frame_reason(m, x), at, i)
+        }
+    }
+    out
+}
