@@ -21,6 +21,7 @@ fn wrap_reader(take inner: read.ReaderState) -> Result[Reader, Error] {
         inner: take inner,
         hydrated: None,
         lazy_cache: None,
+        lazy_load: None,
         retiring: None,
         app: false,
         domain: 0,
@@ -35,22 +36,57 @@ fn resolve_reader_tree(r: Reader, tree: pages.PageTree) -> pages.PageTree {
         if let Some(slot) = view r.hydrated {
             let ready_map = latest.read(slot)
             if let Some(ready) = map.get(ready_map, pages.tree_stamp(tree)) {
-                let empty_collection = match tree.empty_collection {
-                    Some(empty) => Some(arc.share(empty)),
-                    None => None,
-                }
-                return pages.PageTree(
-                    checkpoint: None,
-                    root: arc.share(ready),
-                    inline: tree.inline,
-                    empty_collection: take empty_collection,
-                    replay: clone(tree.replay),
-                    paging: clone(tree.paging),
-                )
+                return pages.resident_page_tree(tree, arc.share(ready))
+            }
+        }
+        if let Some(load) = view r.lazy_load {
+            if let Some(take ready) = pages.loaded_tree(load, pages.tree_stamp(tree)) {
+                return pages.resident_page_tree(tree, take ready)
             }
         }
     }
     pages.share_page_tree(tree)
+}
+
+// The head and the tail bases of the snapshot's branch, resident where loaded.
+fn resolve_reader_snapshot(r: Reader, mut s: Snapshot) {
+    s.roots.collections = resolve_reader_tree(r, s.roots.collections)
+    if !lazy_tail_base(s) {
+        return ()
+    }
+    let Some(take held) = pages.share_tail_bases(s.bases) else {
+        return ()
+    }
+    let mut out: List[pages.TailBase] = list.with_capacity(list.len(held))
+    for i in 0 .. list.len(held) {
+        let base = view held[i]
+        let mut roots = pages.share_roots(base.roots)
+        if base.branch == s.branch {
+            roots.collections = resolve_reader_tree(r, base.roots.collections)
+        }
+        list.push(
+            mut out,
+            pages.TailBase(
+                name: clone(base.name),
+                branch: base.branch,
+                version: base.version,
+                roots: take roots,
+            ),
+        )
+    }
+    s.bases = Some(arc.new(take out))
+}
+
+fn lazy_tail_base(s: Snapshot) -> bool {
+    if let Some(held) = view s.bases {
+        for i in 0 .. list.len(held) {
+            let base = view held[i]
+            if base.branch == s.branch && option.is_some(base.roots.collections.checkpoint) {
+                return true
+            }
+        }
+    }
+    false
 }
 
 fn hydrate_reader_tree(r: Reader, s: Snapshot) -> Result[pages.PageTree, Error] waits {
@@ -173,6 +209,7 @@ pub opaque resource type Reader: send {
     inner: read.ReaderState,
     hydrated: Option[Latest[Map[u64, Arc[page_layout.Page]]]],
     lazy_cache: Option[Latest[pages.CheckpointReadCache]],
+    lazy_load: Option[pages.LazyLoad],
     retiring: Option[Sender[()]],
     app: bool,
     domain: u64
@@ -198,6 +235,7 @@ pub fn reader(db: Db) -> Result[Reader, Error] waits {
     if let Some(disk) = view db.disk {
         r.hydrated = Some(latest.handle(disk.hydrated_holders))
         r.lazy_cache = Some(latest.handle(disk.lazy_read_cache))
+        r.lazy_load = pages.lazy_load_handle(disk.lazy_load)
         if let Some(leases) = view disk.leases {
             let sender = object_sender_clone(disk)
             read.witness_holder(mut r.inner, db.clock, leases.floor, sender)

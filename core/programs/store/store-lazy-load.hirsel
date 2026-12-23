@@ -1,0 +1,153 @@
+// The whole collection trees that reads of a lazy checkpoint loaded, by tree
+// stamp. The writer adopts their pages when it loads its own holders.
+pkg type LoadedTrees: shareable + send {
+    trees: Map[u64, Arc[page_layout.Page]],
+    // Set once the store has hydrated or released this generation.
+    retired: bool
+}
+
+pkg type LazyTouched: shareable + send {
+    byte_count: u64
+}
+
+// Reads of a lazy checkpoint decode, check and pin frames one miss at a time.
+// Once they have touched `due` bytes the whole tree is loaded instead, so the
+// load never costs more than the reads before it already did.
+pkg type LazyLoad: send {
+    due: u64,
+    // Concurrent readers may lose each other's additions, which only delays a load.
+    touched: Latest[LazyTouched],
+    loaded: Latest[LoadedTrees]
+}
+
+// A reader's load is charged to its own task, which keeps the tree until the
+// writer adopts it. A task that could not hold it this many times over stays lazy.
+pkg const LAZY_LOAD_ROOM: u64 = 4
+
+pkg fn new_lazy_load(resident: u64) -> LazyLoad {
+    LazyLoad(
+        due: order.max(resident, CHECKPOINT_READ_CACHE_MAX_BYTES),
+        touched: latest.new(arc.new(LazyTouched(byte_count: 0))),
+        loaded: latest.new(arc.new(LoadedTrees(trees: map.new(), retired: false))),
+    )
+}
+
+pkg fn lazy_load_handle(held: Option[LazyLoad]) -> Option[LazyLoad] {
+    let load = held?
+    Some(LazyLoad(
+        due: load.due,
+        touched: latest.handle(load.touched),
+        loaded: latest.handle(load.loaded),
+    ))
+}
+
+pkg fn note_lazy_touch(load: LazyLoad, byte_count: u64) {
+    if byte_count != 0 {
+        let held = latest.read(load.touched)
+        latest.publish(
+            load.touched,
+            arc.new(LazyTouched(byte_count: int.saturating_add(held.byte_count, byte_count))),
+        )
+    }
+}
+
+pkg fn lazy_load_due(load: LazyLoad) -> bool {
+    latest.read(load.touched).byte_count >= load.due
+}
+
+pkg fn restart_lazy_load(load: LazyLoad) {
+    latest.publish(load.touched, arc.new(LazyTouched(byte_count: 0)))
+}
+
+// Whether the writer should hydrate: reads are due a load or already made one.
+pkg fn lazy_load_wanted(load: LazyLoad) -> bool {
+    map.len(latest.read(load.loaded).trees) != 0 || lazy_load_due(load)
+}
+
+pkg fn loaded_tree(load: LazyLoad, stamp: u64) -> Option[Arc[page_layout.Page]] {
+    let held = latest.read(load.loaded)
+    match map.get(held.trees, stamp) {
+        Some(root) => Some(arc.share(root)),
+        None => None,
+    }
+}
+
+// Publishes a snapshot's trees together: a tail read walks two of them in step,
+// and skips their shared pages only when both are resident.
+pkg fn record_loaded_trees(load: LazyLoad, take ready: Map[u64, Arc[page_layout.Page]]) {
+    let held = latest.read(load.loaded)
+    if held.retired {
+        return ()
+    }
+    let mut trees = take ready
+    if let Error(_) = map.try_reserve(mut trees, map.len(held.trees)) {
+        return ()
+    }
+    for (stamp, root) in held.trees {
+        map.insert(mut trees, stamp, arc.share(root))
+    }
+    latest.publish(load.loaded, arc.new(LoadedTrees(trees: take trees, retired: false)))
+}
+
+// Forgets what reads loaded and touched, so the next load waits for new reads.
+pkg fn drop_loaded_trees(load: LazyLoad) {
+    latest.publish(load.loaded, arc.new(LoadedTrees(trees: map.new(), retired: false)))
+    restart_lazy_load(load)
+}
+
+pkg fn retire_lazy_load(held: Option[LazyLoad]) {
+    if let Some(load) = view held {
+        latest.publish(load.loaded, arc.new(LoadedTrees(trees: map.new(), retired: true)))
+    }
+}
+
+// The checkpoint pages of every loaded tree by stamp, for a hydration to reuse.
+pkg fn collect_loaded_pages(
+    load: LazyLoad,
+    mut out: Map[u64, Arc[page_layout.Page]],
+) -> Result[(), store.Error] {
+    let held = latest.read(load.loaded)
+    for (_, root) in held.trees {
+        collect_loaded_page(root, mut out)?
+    }
+    Ok(())
+}
+
+fn collect_loaded_page(
+    page: Arc[page_layout.Page],
+    mut out: Map[u64, Arc[page_layout.Page]],
+) -> Result[(), store.Error] {
+    let image = page_layout.image_of(page)
+    let stamp = page_layout.stamp(image)
+    if stamp != 0 {
+        if map.contains(out, stamp) {
+            return Ok(())
+        }
+        types.capacity(map.try_reserve(mut out, 1))?
+        map.insert(mut out, stamp, arc.share(page))
+    }
+    if page_layout.level(image) != 0 || page_layout.key_domain(image) == CollectionMap {
+        for slot in 0u64 .. page_layout.count(image) {
+            if let Some(HotPage(kid)) = page_layout.child_slot(page, slot) {
+                collect_loaded_page(kid, mut out)?
+            }
+        }
+    }
+    Ok(())
+}
+
+// `tree` with its whole collection tree resident at `root`.
+pkg fn resident_page_tree(tree: PageTree, take root: Arc[page_layout.Page]) -> PageTree {
+    let empty_collection = match tree.empty_collection {
+        Some(empty) => Some(arc.share(empty)),
+        None => None,
+    }
+    PageTree(
+        checkpoint: None,
+        root: take root,
+        inline: tree.inline,
+        empty_collection: take empty_collection,
+        replay: clone(tree.replay),
+        paging: clone(tree.paging),
+    )
+}
