@@ -1,0 +1,149 @@
+// Releases that cannot fail. The caller of a clean release leaves the failure register
+// untested, so the claim is read from the type at each call and checked again against the
+// body that performs the release.
+
+const UNCLEAN: u8 = 1
+
+const CLEAN: u8 = 2
+
+const OPEN: u8 = 3
+
+// Whether the body that releases a `t` returns success on every path: it runs no finalizer,
+// waits for nothing, closes no handle and only frees memory. The answer depends on the shape
+// of the type and on whether this build checks that every Store is closed.
+fn releases_clean(m: source.syntax.Module, c: check.Checked, mut p: Program, t: u32) -> bool {
+    if list.is_empty(p.clean) {
+        ir.fill(mut p.clean, list.len(c.tys), 0u8)
+    }
+    let mut open: List[u32] = ir.empty_list()
+    let clean = clean_type(m, c, mut p.clean, mut open, t)
+    // A type met again while it is open is taken as clean, so an answer holds for the types
+    // under it only when the whole group is clean.
+    for x in open {
+        p.clean[int.widen(x)] = if clean {
+            CLEAN
+        } else if x == t {
+            UNCLEAN
+        } else {
+            0
+        }
+    }
+    clean
+}
+
+fn clean_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut known: List[u8],
+    mut open: List[u32],
+    t: u32,
+) -> bool {
+    let at: u64 = int.widen(t)
+    if at >= list.len(known) {
+        return false
+    }
+    if known[at] != 0 {
+        return known[at] != UNCLEAN
+    }
+    known[at] = OPEN
+    ir.push(mut open, t)
+    if types.static_buffer(c.tys, t) || !types.owns(m, c.tys, c.field_ty, t, 0) {
+        return true
+    }
+    if at < types.FIRST_COMPOSITE
+        || types.is_held(t)
+        || resource_of(m, c, t) != None
+        || drop_can_fail(m, c, t) {
+        return false
+    }
+    if let Some((k, v)) = types.map_parts(c.tys, t) {
+        return clean_type(m, c, mut known, mut open, k)
+            && clean_type(m, c, mut known, mut open, v)
+    }
+    if let Some(el) = list_element(c, t) {
+        return clean_type(m, c, mut known, mut open, el)
+    }
+    if let Some((el, _)) = types.inline_parts(c.tys, t) {
+        return clean_type(m, c, mut known, mut open, el)
+    }
+    let tags = match c.tys[at] {
+        types.BoxOf(el) | types.CellOf(el) => {
+            return clean_type(m, c, mut known, mut open, el)
+        }
+        types.RecordOf(_) | types.TupleOf(..) => 1u32,
+        types.SumOf(_) | types.OptionOf(_) | types.ResultOf(..) => types.tags(m, c.tys, t),
+        _ => return false,
+    }
+    for k in 0u32 .. tags {
+        for part in types.payload(m, c.tys, c.field_ty, t, k) {
+            if !clean_type(m, c, mut known, mut open, part) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// Call the body that releases a `t`.
+fn release_call(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    target: ir.Callee,
+    take args: List[ir.Arg],
+    t: u32,
+) {
+    if releases_clean(m, c, mut l.program, t) {
+        let _ = call_to(mut l, target, take args, 0, None)
+        return
+    }
+    let _ = call(mut l, target, take args, 0, finalizes(m, c, t))
+}
+
+/// The body that releases or copies a value of the type of the `k`th entry of `p.helpers`,
+/// which the bodies of the functions and of earlier entries name.
+pub fn helper_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    k: u64,
+    mut p: Program,
+) -> Result[ir.Body, String] {
+    let (kind, t) = p.helpers[k]
+    let b = value_body(m, c, k, mut p)?
+    if (kind == RELEASE || kind == RELEASE_WALK) && releases_clean(m, c, mut p, t) && can_fail(b) {
+        return Error("a release that callers do not test can fail")
+    }
+    Ok(take b)
+}
+
+// Whether the body holds anything that can leave a failure. A direct call with no failure
+// block names a release that is checked the same way, so a group of them holds together.
+fn can_fail(b: ir.Body) -> bool {
+    for block in b.blocks {
+        match block.term {
+            ir.Propagate | ir.Raise(..) => return true,
+            _ => {},
+        }
+    }
+    for inst in b.insts {
+        match inst {
+            ir.Tick(..)
+                | ir.Binary(fail: Some(_), ..)
+                | ir.Place(fail: Some(_), ..)
+                | ir.Drop(fail: Some(_), ..) => return true,
+            ir.Call(call: id) => {
+                let row = b.calls[int.widen(id.id)]
+                // The address of static data is a constant by the time a kernel is written.
+                let fixed = match row.callee {
+                    ir.Runtime(name) => ir.spelled(b, name, STATIC_AT),
+                    _ => false,
+                }
+                if !fixed && !direct.is_clean(b, row) {
+                    return true
+                }
+            }
+            _ => {},
+        }
+    }
+    false
+}
