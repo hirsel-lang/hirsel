@@ -40,6 +40,10 @@ type Sums {
     private: List[bool],
     // The calls that touch no memory.
     quiet: List[bool],
+    // The step checks, where a task may stop and let others run.
+    pause: List[bool],
+    // The values read from a word the body also reads a list from, where a task may stop.
+    led: List[bool],
     // The addresses inside the elements of a list.
     element: List[bool],
     // The lists whose elements the body reaches.
@@ -108,11 +112,20 @@ fn bare_sums(b: ir.Body) -> Sums {
     for row in b.calls {
         ir.push(mut quiet, quiet_call(b, row, names))
     }
+    let mut pause: List[bool] = ir.empty_list()
+    ir.fill(mut pause, list.len(b.calls), false)
+    for i in 0u64 .. list.len(b.insts) {
+        if let ir.Call(call: c) = b.insts[i] && is_tick(b, i) {
+            pause[int.widen(c.id)] = true
+        }
+    }
     Sums(
         root: take root,
         offset: take offset,
         private: take private,
         quiet: take quiet,
+        pause: take pause,
+        led: ir.empty_list(),
         element: ir.empty_list(),
         list: ir.empty_list(),
         given: ir.empty_list(),
@@ -222,7 +235,34 @@ fn list_words(b: ir.Body, mut s: Sums, loops: bool) {
         // An address inside the elements is no list, whatever is stored there.
         s.list[v] = s.list[v] && at == v && !s.element[v]
     }
+    if list.contains(s.pause, true) {
+        lists_led_to(b, mut s)
+    }
     list_invariants(b, def, mut s)
+}
+
+// Only the read a list's elements are reached through tells that a word holds one, and until
+// reads of one word are joined, another may be all that asks for its length.
+fn lists_led_to(b: ir.Body, mut s: Sums) {
+    let mut holding: Map[(u64, u64), bool] = map.new()
+    ir.fill(mut s.led, list.len(s.list), false)
+    for whole in [false, true] {
+        for inst in b.insts {
+            if let ir.Read(result: r, address: a) = inst {
+                let Some(at) = held_at(b, s, a) else {
+                    continue
+                }
+                let v = ir.value_name(r)
+                if whole_word(at) && (s.list[v] || whole) {
+                    if whole {
+                        s.led[v] = ir.map_contains(holding, (at.root, at.offset))
+                    } else {
+                        ir.map_insert(mut holding, (at.root, at.offset), true)
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Marks the block parameters every edge gives an address inside the elements of a list, a
@@ -812,6 +852,18 @@ fn outgrown(s: Sums, x: HeldWord, grown: u64) -> bool {
     list_word(s, x) && (x.root >= SLOT_ROOTS || x.root < list.len(s.given) && s.given[x.root])
 }
 
+// Whether a word stays as it is while the task stops at a step check. Tasks share nothing they
+// can change (CONC-12), so no other one writes a list this body reaches, or a slot whose
+// address never leaves it. Any other word may be one the runtime keeps, as it does the roots
+// that two tasks do share, which only its calls read.
+fn unshared(s: Sums, x: HeldWord) -> bool {
+    if private_slot(s, x) || own_word(s, x) || list_word(s, x) {
+        return true
+    }
+    let n = list.len(s.led)
+    whole_word(x) && (x.value < n && s.led[x.value] || x.root < n && s.led[x.root])
+}
+
 fn whole_word(x: HeldWord) -> bool {
     !x.packed && x.index == PR_NONE && x.width == 8
 }
@@ -888,6 +940,7 @@ fn disturb(b: ir.Body, s: Sums, inst: ir.Inst, mut held: List[HeldWord]) {
             for i in 0u64 .. list.len(held) {
                 let h = held[i]
                 let fixed = own_word(s, h) && s.fixed_list[h.root]
+                    || s.pause[int.widen(c.id)] && unshared(s, h)
                 if fixed || reserve != PR_NONE && outgrown(s, h, reserve) {
                     held[kept] = h
                     kept += 1
