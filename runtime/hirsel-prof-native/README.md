@@ -39,7 +39,7 @@ Discard the stage after any error.
   perf.bin and bundle, Hz, stack bytes, UTF-8 command bytes and a four-byte
   wait status slot. The unprivileged launcher must own SIGCHLD and stdio.
   The child starts after mapping, with CPU-clock sampling on exec for
-  its initial thread. The function emits HPERF001 and HCAPT001.
+  its initial thread. The function emits HPERF001 and HCAPT002.
 * `build(builder,scratch,output,buf)` runs the trusted prof-image ELF by
   fd in that private stage directory. Supply a fresh read/write scratch
   file, a separate empty profile output and 65536 scratch bytes.

@@ -1479,6 +1479,9 @@ size of the file. Import refuses:
   and a span that ends before it starts;
 - a kernel sample that disagrees with its frame about time or thread, or that
   leaves bytes over;
+- a kernel sample file or allocation record file longer or shorter than its
+  recorder left it, so none can lose, gain or repeat a record. The recorder
+  states each length when it finishes the capture or publishes a live snapshot;
 - sample weights, spans, IO, gap, LOSS or allocation figures too large to add
   up. Stage, counter and Unit totals too large to add are an error of the query
   that adds them.
@@ -1487,8 +1490,8 @@ An end without a beginning, a second beginning before the end, a reused open
 IO token and, when no gap explains it, a named task without a Task record each
 count in `runtime_unpaired_events` and warn `unpaired_runtime_events`.
 A changed value that is still possible, such as another sample weight, is not
-detected: the streams carry no checksum. A kernel stream cut exactly between
-two frames is not detected either.
+detected: the streams carry no checksum. For the same reason a kernel record
+replaced by another valid one of the same size is not detected.
 
 For a host-stack sample, import pairs the thread ID and monotonic timestamp
 with the calling task and source site in `host_stack_interval`. Every other
