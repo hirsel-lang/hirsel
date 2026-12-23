@@ -456,7 +456,7 @@ uses the installed link inputs. Host execution and recipe pins are unchanged.
 A create uses mode 0666 for a file and 0777 for a directory or an executable,
 less the process umask. `mkstemp` always gives 0600. `mkdtemp` and the
 directories made for a launch grant always give 0700. The compiler sets bit 60
-of the `OsConfig` grant mask when a program links the Store. Startup then sets
+of the `OsConfig` grant mask when a program can open a Store. Startup then sets
 umask 077 before it creates anything, so everything that program and its
 children create is private to its owner.
 

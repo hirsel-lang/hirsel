@@ -500,6 +500,7 @@ fn store_release(h: Host, compiler: String, grant: String, name: String) waits {
         h,
         compiler,
         name,
+        ".",
         [
             ("hirsel.hdata", "\(manifest) grants: Some([\(grant), Stdout]))))"),
             ("hirsel.lock", lock),
@@ -509,7 +510,13 @@ fn store_release(h: Host, compiler: String, grant: String, name: String) waits {
     )
 }
 
-fn compile_release(h: Host, compiler: String, name: String, files: List[(String, String)]) waits {
+fn compile_release(
+    h: Host,
+    compiler: String,
+    name: String,
+    package: String,
+    files: List[(String, String)],
+) waits {
     let mut member: Bytes = []
     for (path, data) in files {
         exec_string(mut member, path)
@@ -529,7 +536,7 @@ fn compile_release(h: Host, compiler: String, name: String, files: List[(String,
             clone(compiler),
             "standalone",
             "--package",
-            ".",
+            clone(package),
             std.sha256.hex(member),
             "--shell", "\(size)",
             "--descriptor",
@@ -540,60 +547,86 @@ fn compile_release(h: Host, compiler: String, name: String, files: List[(String,
     run(h, ["chmod", "500", "\(w)/\(name)"])
 }
 
-// A program that links the Store creates owner-only entries under any umask, whether or not its
-// grants need a scoped launch.
+// A program whose entry can open a Store creates owner-only entries under any umask, whether or
+// not its grants need a scoped launch. Another entry of the same package keeps the caller's umask,
+// so its socket stays open to the group.
 fn store_modes(h: Host, compiler: String) waits {
+    let store =
+        #|pub opaque type Db { id: u64 }
+        #|pub fn open(d: Dir) -> Result[Db, Exit] waits {
+        #|    let _ = host.close(host.open(d, "row", CreateNew) ?=> |_| Exit(status: 39))
+        #|    host.mkdir(d, "sub") ?=> |_| Exit(status: 40)
+        #|    Ok(Db(id: 1))
+        #|}
+        #|pub fn key(id: u64) -> u64 { id * 31 }
+
     let creates =
         #|    let _ = host.close(host.open(d, "row", CreateNew) ?=> |_| Exit(status: 39))
         #|    host.mkdir(d, "sub") ?=> |_| Exit(status: 40)
+        #|    assert(store.key(3) == 93)
+
     let bind =
         "    let _ = host.listen_unix(net, \"here\", \"door\", 1u16) ?=> |_| Exit(status: 41)\n"
     let lock =
         #|// hirsel.lock: written by hirsel; do not edit.
         #|pkg_v1.Lock(
         #|    packages: [
+        #|        ("local/modes@1", LockRow(
+        #|            kind: Member(
+        #|                version: "1.0.0",
+        #|                dir: "modes",
+        #|            ),
+        #|            edges: ["store@1"],
+        #|        )),
         #|        ("store@1", LockRow(
         #|            kind: Member(
         #|                version: "1.0.0",
-        #|                dir: ".",
+        #|                dir: "store",
         #|            ),
         #|            edges: [],
         #|        )),
         #|    ],
         #|)
-    let manifest =
+    let member =
         #|pkg_v1.Package(name: "store", version: "1.0.0", charge: ChargeV1,
-        #|    sources: [("main.hirsel", "store")],
-        #|    dependencies: [], program: Some(Program(module: Some("store"),
-
+        #|    sources: [("store.hirsel", "store")], dependencies: [])
     let net =
         "Net(UnixRoot(label: \"here\", path: \".\")), Net(UnixListen(label: \"here\", path: \"door\"))"
     for (
         name,
-        record,
-        param,
-        grant,
-        last,
+        entry,
+        launched,
         modes,
     ) in [
-        ("plain", "Other", "", "", "", "row 666\nsub 777\n"),
-        ("prepared", "Db", "", "", "", "row 600\nsub 700\n"),
-        ("scoped", "Db", ", net: Net", ", \(net)", bind, "door 700\nrow 600\nsub 700\n"),
+        ("socket", "socket", false, "row 660\nsub 770\n"),
+        ("keeper", "keeper", false, "row 600\nsub 700\n"),
+        ("scoped-socket", "socket", true, "door 770\nrow 660\nsub 770\n"),
+        ("scoped-keeper", "keeper", true, "door 700\nrow 600\nsub 700\n"),
     ] {
-        let source = "pub type \(record) { id: u64 }\n\npub fn main(d: Dir\(param)) -> Result[(), Exit] waits {\n\(creates)\n\(last)    Ok(())\n}"
+        let (param, grant, last) = if launched {
+            (", net: Net", ", \(net)", clone(bind))
+        } else {
+            ("", "", "")
+        }
+        let head = "pub fn main(d: Dir\(param)) -> Result[(), Exit] waits {\n"
         compile_release(
             h,
             compiler,
             name,
+            "modes",
             [
-                ("hirsel.hdata", "\(manifest) grants: Some([Dir(\".\")\(grant)]))))"),
+                ("hirsel.hdata", "pkg_v1.Workspace(members: [\"modes\", \"store\"])"),
+                ("modes/hirsel.hdata", "pkg_v1.Package(name: \"local/modes\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"keeper.hirsel\", \"keeper\"), (\"socket.hirsel\", \"socket\")], dependencies: [(\"store\", Path(package: \"store\", major: 1, path: \"../store\", authority: [Dir]))], program: Some(Program(module: Some(\"\(entry)\"), grants: Some([Dir(\".\")\(grant)]))))"),
                 ("hirsel.lock", clone(lock)),
-                ("main.hirsel", take source),
+                ("modes/keeper.hirsel", "\(head)    let _ = store.open(d)?\n\(last)    Ok(())\n}"),
+                ("modes/socket.hirsel", "\(head)\(creates)\n\(last)    Ok(())\n}"),
+                ("store/hirsel.hdata", clone(member)),
+                ("store/store.hirsel", clone(store)),
             ],
         )
         let dir = "\(h.work)/modes-\(name)"
         run(h, ["mkdir", "-m700", clone(dir)])
-        let mut cmd: List[String] = ["sh", "-c", "umask 0 && exec \"$@\"", "sh"]
+        let mut cmd: List[String] = ["sh", "-c", "umask 007 && exec \"$@\"", "sh"]
         append_args(mut cmd, executable(h, "../\(name)"))
         expect(h, dir, [], cmd, 0)
         let made = capture(h, ["sh", "-c", "cd \"$1\" && stat -c '%n %a' *", "sh", clone(dir)])

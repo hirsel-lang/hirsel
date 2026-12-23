@@ -327,3 +327,92 @@ fn program_constants_link_beside_the_capability_libraries() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn calls_private_umask(link: layout.Link) -> bool {
+    let names = direct.host_names()
+    for part in link.members {
+        for r in part.refs {
+            if let member.Runtime(id) = r.target && id >= direct.HOST_FIRST {
+                let i: u64 = int.widen(id - direct.HOST_FIRST)
+                if i < list.len(names) && names[i] == "private_umask" { return true }
+            }
+        }
+    }
+    false
+}
+
+// Store files are their owner's alone, so a program that can make one runs with umask 077, set by
+// a call or, in a scoped launch, by bit 60 of its grant mask. Another entry of the same package can
+// need files that a group shares. Each case edits a helper behind an unchanged entry, in a session
+// that keeps what the last case built, so an answer that an edit doesn't reach shows here.
+@test
+fn a_program_runs_private_exactly_where_its_entry_can_open_a_store() -> Result[(), ()] {
+    let store =
+        #|pub opaque type Db { n: u64 }
+        #|pub resource type Lock { n: u64 } drop(l) { let _ = Db(n: l.n) }
+        #|pub fn open(d: Dir) -> Db waits { let _ = host.mkdir(d, "rows"); Db(n: 1) }
+        #|pub fn found(d: Dir) -> bool waits { exists(d) }
+        #|fn exists(d: Dir) -> bool waits { result.is_ok(host.open_dir(d, "rows")) }
+        #|pub fn memory() -> Db { Db(n: 2) }
+        #|pub fn key(n: u64) -> u64 { n * 31 }
+        #|pub fn rows(d: Db) -> u64 { d.n }
+        #|
+    let packages: List[source.syntax.Package] = [
+        scope_package("local/app@1", "app", [("store", 3u32)]),
+        scope_package("store@1", "store", []),
+    ]
+    let names: List[String] = ["store", "work", "main"]
+    let quiet = "pub fn run(d: Dir) waits { let _ = host.mkdir(d, \"sub\"); assert(store.key(3) == 93) }\n"
+    let cases: List[(String, bool)] = [
+        ("pub fn run(d: Dir) waits { assert(store.rows(store.open(d)) == 1) }\n", true),
+        ("\(quiet)pub fn other(d: Dir) waits { let _ = store.open(d) }\n", false),
+        ("pub fn run(d: Dir) waits { let _ = store.found(d) }\n", true),
+        ("fn count(d: Option[store.Db]) -> u64 { match d { Some(x) => store.rows(x), None => 0 } }\npub fn run(d: Dir) waits { assert(count(None) == 0) }\n", false),
+        ("pub fn run(d: Dir) waits { assert(store.rows(store.memory()) == 2) }\n", true),
+        ("fn call(f: fn(Dir) -> bool waits, d: Dir) -> bool waits { f(d) }\npub fn run(d: Dir) waits { let _ = call(store.found, d) }\n", true),
+        ("pub fn run(d: Dir) waits { let _ = store.Lock(n: 1) }\n", true),
+    ]
+    let net = "Net=UnixRoot here .;UnixListen here door"
+    for launched in [false, true] {
+        let main = if launched {
+            "pub fn main(d: Dir, n: Net) -> Result[(), Exit] waits { let _ = host.listen_unix(n, \"here\", \"door\", 1u16); work.run(d); Ok(()) }\n"
+        } else {
+            "pub fn main(d: Dir) -> Result[(), Exit] waits { work.run(d); Ok(()) }\n"
+        }
+        let mut grants: List[native.Grant] = [option.unwrap(native.grant("Dir=."))]
+        if launched {
+            list.push(mut grants, option.unwrap(native.grant(net)))
+        }
+        let mut checks = check.session()
+        let mut code = native.session()
+        for (work, private) in cases {
+            for (text, expected) in [(clone(quiet), false), (clone(work), private), (clone(quiet), false)] {
+                let units: List[(u32, List[String], String)] = [
+                    (3u32, ["store"], clone(store)), (2u32, ["work"], clone(text)), (2u32, ["main"], clone(main)),
+                ]
+                let Ok(take warm) = scope_read(packages, names, units) else { fail("read") }
+                let mut m = take warm
+                let c = match check.check_session(mut checks, mut m) {
+                    Ok((take c, _)) => take c,
+                    Error(r) => fail(clone(r.message)),
+                }
+                let data = match native.standalone_link(mut code, m, c, grants) {
+                    Ok(take data) => take data,
+                    Error(why) => fail(take why),
+                }
+                let Some(link) = native.checked_link(code) else { fail("no link") }
+                assert(check.scoped_root(c) == launched && calls_private_umask(link) == (expected && !launched))
+                if launched {
+                    let pool = list.slice(data, 8 + list.len(c.statics), list.len(data))
+                    assert((list.word_le::[u64](pool, 40) >> 60 & 1 == 1) == expected)
+                }
+                let Ok(take fresh) = scope_read(packages, names, units) else { fail("read") }
+                let mut cold = take fresh
+                let Ok(cc) = check.check(mut cold) else { fail("fresh check") }
+                let mut clean = native.session()
+                assert(native.standalone_link(mut clean, cold, cc, grants) == Ok(take data))
+            }
+        }
+    }
+    Ok(())
+}
