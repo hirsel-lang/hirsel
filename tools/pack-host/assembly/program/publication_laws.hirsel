@@ -105,7 +105,7 @@ fn worked(
     work: scoped fn(Dir) -> Result[(), String] waits,
 ) -> (std.sim.fs.Fs, bool) waits {
     let (c, _) = provide.clock(wall * 1000000, wall)
-    let (d, port) = provide.dir(bytes 65536)
+    let (d, port) = provide.dir(bytes 1048576)
     let (
         arm,
         gates,
@@ -115,7 +115,7 @@ fn worked(
         let armed = channel.try_send(arm, ArmStop(after, scope: WriteOrBarrier, fired: take fired))
         assert(result.is_ok(armed))
     }
-    let server = task.spawn(tasks, bytes 4194304, take port, take image, c, take gates, gated)
+    let server = task.spawn(tasks, bytes 16777216, take port, take image, c, take gates, gated)
     let done = work(d)
     drop(d)
     let left = result.unwrap(task.join(take server))
@@ -847,4 +847,451 @@ fn a_sweep_unlinks_a_link_and_leaves_its_target(tasks: Tasks) waits {
             Ok(())
         },
     )
+}
+
+type Assembler {
+    out: Stdout,
+    parts: Receiver[Bytes],
+    s: Session,
+    a: Admissions,
+    packages: Packages,
+    ready: Map[u64, Ready],
+    uploads: Transfers,
+}
+
+fn deploy_store(create: bool) -> store.Opening {
+    let mut options = store.writer_opening(Directory, 2147483648u64, store.default_settings())
+    options.settings.resident_limit = Some(1048576)
+    options.settings.pack_bytes = Some(512)
+    options.settings.group_bytes = Some(1048576)
+    if !create {
+        options.settings.create = Some(false)
+    }
+    options
+}
+
+fn hosted(tasks: Tasks, d: Dir, c: Clock, create: bool) -> Result[platform.Host, String] waits {
+    let r = provide.random(1)
+    let mut db = store.open(tasks, d, c, r, deploy_store(create)) ?=> |_| "cannot open the store"
+    store.allow_unverified_teardown(mut db)
+    let (
+        take h,
+        _,
+    ) = platform.open(take db, r, platform.settings_bytes(Some(16384u64), Some(1000u64)))
+        ?=> |_| "cannot open the host"
+    Ok(take h)
+}
+
+fn unhosted(take h: platform.Host) -> Result[(), String] waits {
+    let mut db = platform.close(take h)
+    store.allow_unverified_teardown(mut db)
+    store.close(take db) ?=> |_| "cannot close the store"
+    Ok(())
+}
+
+fn filled(size: u64, byte: u8) -> Bytes {
+    let mut out: Bytes = list.with_capacity(size)
+    list.fill(mut out, size, byte)
+    out
+}
+
+fn bucket_host(job: (Tasks, Dir)) -> Result[(), String] waits {
+    let (tasks, d) = job
+    let (c, hand) = provide.clock(0, 1000)
+    let mut h = hosted(tasks, d, c, true)?
+    platform.add_group(
+        mut h,
+        platform.NewGroup(
+            name: "a",
+            tenant: "t",
+            author: Trusted,
+            listen: "127.0.0.1:0",
+            fronts: [],
+            memory: None,
+            assembly: filled(32, 7),
+            activation: 1,
+            args: [],
+            record: None,
+        ),
+    )
+        ?=> |_| "cannot add the group"
+    platform.enroll(
+        mut h,
+        7,
+        platform.operator.Seed(
+            controller: b"\x01",
+            fleet_key: filled(32, 3),
+            bucket: platform.operator.BucketCoordinates(
+                endpoint: "https://s3.example",
+                aws_region: "auto",
+                name: "places",
+                prefix: "f/",
+            ),
+        ),
+    )
+        ?=> |_| "cannot enroll the host"
+    let done = unhosted(take h)
+    drop(take hand)
+    take done
+}
+
+fn relayed(take job: (Served[core.StreamOp], Sender[Bytes])) waits {
+    let (take port, take parts) = take job
+    let mut stream = take port
+    while let Some(take call) = provide.next(mut stream) forever {
+        let Write(len: n) = provide.stream_op(call)
+        let mut part: Bytes = list.with_capacity(n)
+        provide.payload(call, 0, mut part)
+        result.unwrap(channel.try_send(parts, take part))
+        let _ = provide.reply(mut stream, take call, provide.stream_reply(Done))
+    }
+}
+
+fn delivered(w: Assembler, event: Event) -> Result[Event, String] waits {
+    send(w.out, event) ?=> |_| "the worker could not answer"
+    let mut raw: Bytes = []
+    while let Ok(take part) = channel.try_receive(w.parts) {
+        list.append(mut raw, part)
+    }
+    let mut at = 0u64
+    let size: u64 = int.widen(std.codec.take_u32(raw, mut at) ?=> |_| "no frame")
+    if list.len(raw) != at + size {
+        return Error("a frame does not hold what it announces")
+    }
+    let codec: std.codec.Codec[Event] = std.codec.of()
+    Ok(
+        std.codec.decode(codec, list.slice(raw, at, at + size))
+            ?=> |_| "the launcher cannot read it",
+    )
+}
+
+// The worker's own admission and dispatch. Only the recipe's bytes are absent: `Admit` finds its
+// closure already checked.
+fn assembler_answers(
+    ctx: Context,
+    mut w: Assembler,
+    take request: platform.launcher.Request,
+) -> Result[List[Event], String] waits {
+    if let Admit(group, id, input, approval, _) = view request {
+        let now = host.mono_ns(ctx.clock)
+        let until = now + 60000000000
+        let job = admit(mut w.a, Active, group, id, input, approval, now, until, stopped)
+            ?=> |_| "the worker refused the deploy"
+        let VerifyRelease(Local(root), ..) = view job.order else {
+            return Error("the deploy does not name a recipe")
+        }
+        map.insert(
+            mut w.ready,
+            job.id.serial,
+            Ready(root, size: 1, width: 1048576, packed: false, deadline: until),
+        )
+        let report = platform.launcher.Summary(
+            root_limit: 1048576,
+            old_root_limit: 1048576,
+            grants: platform.launcher.no_grants(),
+            bindings: [],
+            dedicated: None,
+            target: "x86_64-unknown-linux-gnu",
+            n_place: 1048576,
+            gate: None,
+            sizing: None,
+        )
+        let admitted = verified(mut w.a, job.id, now, root, take report, "", None)
+        let Some(take event) = take admitted else {
+            return Error("the worker lost the deploy")
+        }
+        return Ok([take event])
+    }
+    Ok(
+        perform(ctx, mut w.s, mut w.a, mut w.packages, mut w.ready, mut w.uploads, take request)
+            ?=> |_| "the worker stopped",
+    )
+}
+
+fn settle_deploy(
+    ctx: Context,
+    mut w: Assembler,
+    mut h: platform.Host,
+    mut children: platform.launcher.Fake,
+    take requests: List[platform.launcher.Request],
+    now: platform.Now,
+) -> Result[u64, String] waits {
+    let mut pending = take requests
+    let mut refusals = 0u64
+    let codec: std.codec.Codec[platform.launcher.Request] = std.codec.of()
+    while !list.is_empty(pending) {
+        let request = list.remove(mut pending, 0)
+        let mut events: List[Event] = []
+        match view request {
+            Admit(..) | Assemble(..) | Release(_) => {
+                if let Assemble(_, None) = view request {
+                    return Error("a bucket host asked for an assembly without its code prefix")
+                }
+                let mut raw: Bytes = []
+                std.codec.encode(codec, mut raw, request) ?=> |_| "cannot send the request"
+                let received = platform.launcher.decode_request(raw)
+                    ?=> |_| "the worker cannot read the request"
+                for event in assembler_answers(ctx, mut w, take received)? {
+                    let event = delivered(w, event)?
+                    if let AdmissionFailed(_, CodeMissing(..)) = view event {
+                        refusals += 1
+                    }
+                    list.push(mut events, take event)
+                }
+            },
+            Start(launch) => {
+                if launch.assembly != filled(32, 7) {
+                    return Error("a launch names an assembly the host does not run")
+                }
+                let child = platform.launcher.Child(
+                    group: clone(launch.group),
+                    role: platform.launcher.role_of(launch.mode),
+                )
+                events = platform.launcher.handle(mut children, clone(request))
+                for ended in platform.launcher.end(mut children, child, Code(0), Some(None)) {
+                    list.push(mut events, clone(ended))
+                }
+            },
+            _ => {
+                events = platform.launcher.handle(mut children, clone(request))
+            },
+        }
+        for event in events {
+            for more in platform.event(mut h, clone(event), now) {
+                list.push(mut pending, clone(more))
+            }
+        }
+    }
+    Ok(refusals)
+}
+
+fn deploy_phase(
+    mut h: platform.Host,
+    id: Bytes,
+    now: platform.Now,
+) -> Option[platform.operator.Phase] waits {
+    let _ = platform.asked(
+        mut h,
+        99,
+        Uid(1001),
+        platform.operator.ask_bytes(StatusAsk(clone(id))),
+        now,
+    )
+    let mut found: Option[platform.operator.Phase] = None
+    for sent in platform.outgoing(mut h, now.mono_ns) {
+        if let (99, StateAnswer(_, _, _, _, phase)) = (sent.conn, view sent.answer) {
+            found = Some(clone(phase))
+        }
+    }
+    found
+}
+
+fn unreleased(mut h: platform.Host, id: Bytes, now: platform.Now) -> Result[(), String] waits {
+    if option.is_some(platform.deploy_outcome(h, "a")) {
+        return Error("a pending record was written")
+    }
+    match deploy_phase(mut h, id, now) {
+        None | Some(FailedPhase(..)) | Some(AdmittingPhase(_)) | Some(AwaitInput(_)) => Ok(()),
+        _ => Error("the deploy outlived its failure"),
+    }
+}
+
+fn refused_deploy(
+    ctx: Context,
+    mut w: Assembler,
+    mut h: platform.Host,
+    byte: u8,
+) -> Result[(), String] waits {
+    let now = platform.Now(wall_ms: 1000, mono_ns: 1000)
+    let mut children = platform.launcher.fake()
+    platform.set_operator_bounds(
+        mut h,
+        platform.operator.Bounds(
+            recipe_bytes: 1048576,
+            closure_objects: 64,
+            object_bytes: 1048576,
+            decoded_bytes: 1048576,
+            members: 64,
+            edges: 64,
+            source_bytes: 1048576,
+            manifest_bytes: 1048576,
+            reply_bytes: 1048576,
+            state: "",
+            target: "x86_64-unknown-linux-gnu",
+        ),
+    )
+    let found = platform.event(mut h, Inventory([], [], []), now)
+    let _ = settle_deploy(ctx, mut w, mut h, mut children, take found, now)?
+    let id = filled(16, byte)
+    let first = if let Some(FailedPhase(..)) = deploy_phase(mut h, id, now) {
+        0u64
+    } else {
+        1u64
+    }
+    for attempts in [first, 0u64] {
+        let user: platform.OperatorIdentity = Uid(1001)
+        let _ = platform.asked(
+            mut h,
+            1,
+            user,
+            platform.operator.ask_bytes(ObserveGroupAsk("a")),
+            now,
+        )
+        let mut observed: Option[platform.operator.Precondition] = None
+        for sent in platform.outgoing(mut h, now.mono_ns) {
+            if let PreconditionAnswer(subject) = view sent.answer {
+                observed = Some(clone(subject))
+            }
+        }
+        let Some(take subject) = take observed else {
+            return Error("the group is gone")
+        }
+        let begin: platform.operator.Ask = BeginAsk(
+            clone(id),
+            take subject,
+            AttestedBegin(filled(32, 8)),
+            [],
+            [],
+            platform.operator.Registration(
+                name: "a",
+                tenant: "t",
+                trusted: true,
+                listen: "127.0.0.1:0",
+                stream_listen: "",
+                memory: None,
+                args: [],
+                record: None,
+                fronts: [],
+                packages: [],
+                classes: [],
+                desired: b"second release",
+                assets: None,
+                pitr_days: None,
+                affinity: None,
+                net_allowances: None,
+                core_allowances: None,
+            ),
+            false,
+        )
+        let asked = platform.asked(mut h, 2, user, platform.operator.ask_bytes(begin), now)
+        let refusals = settle_deploy(ctx, mut w, mut h, mut children, take asked, now)?
+        if refusals != attempts {
+            let why = match deploy_phase(mut h, id, now) {
+                Some(FailedPhase(_, why, _)) => why,
+                Some(AwaitConfirm(_)) => "waits for a confirmation",
+                Some(AdmittingPhase(_)) => "still admitting",
+                Some(AssemblingPhase(_)) => "still assembling",
+                Some(_) => "still running",
+                None => "unknown",
+            }
+            return Error("\(refusals) refusals where \(attempts) belong: \(why)")
+        }
+        unreleased(mut h, id, now)?
+        let Some(FailedPhase(StoreClass, why, _)) = deploy_phase(mut h, id, now) else {
+            return Error("the deploy did not fail as CodeMissing")
+        }
+        if !string.contains(why, "is not at the code prefix") {
+            return Error("the deploy failed for another reason: \(why)")
+        }
+    }
+    Ok(())
+}
+
+fn deploy_twice(job: (Tasks, Dir, bool)) -> Result[(), String] waits {
+    let (tasks, d, restarted) = job
+    let (c, hand) = provide.clock(0, 1000)
+    let (root, disk) = std.sim.fs.mount(tasks, c, std.sim.fs.new(), 65536, bytes 16777216)
+    let (out, port) = provide.stdout(bytes 65536, None)
+    let (sent, parts): (Sender[Bytes], Receiver[Bytes]) = channel.new(4)
+    let relay = task.spawn(tasks, bytes 1048576, (take port, take sent), relayed)
+    let done = deploys(tasks, d, root, c, out, take parts, restarted)
+    drop(take out)
+    let _ = task.join(take relay)
+    drop(root)
+    let _ = task.join(take disk)
+    drop(take hand)
+    take done
+}
+
+fn deploys(
+    tasks: Tasks,
+    d: Dir,
+    root: Dir,
+    clock: Clock,
+    out: Stdout,
+    take parts: Receiver[Bytes],
+    restarted: bool,
+) -> Result[(), String] waits {
+    let ctx = Context(
+        root,
+        clock,
+        tasks,
+        compiler: scoped fn(_: u64, _: String, _: List[String]) -> Result[String, Failure] waits {
+            Error(Unassembled("a refused deploy was assembled"))
+        },
+        packed: scoped fn(_: u64, _: String, _: Bytes) -> Result[Bytes, String] waits {
+            Error("a refused deploy was assembled")
+        },
+        toolchain: [0; 32],
+        packed_compiler: [0; 32],
+        log: scoped fn(_: String) waits {},
+        observe: scoped fn(
+            _: AdmissionPoint,
+            _: Attempt,
+            _: Reservations,
+            _: Transfers,
+            _: List[ObjectKey],
+        ) waits {},
+    )
+    let mut w = Assembler(
+        out,
+        parts: take parts,
+        s: session(),
+        a: admissions(limits()),
+        packages: packages(),
+        ready: map.new(),
+        uploads: Transfers(rows: map.new()),
+    )
+    let mut h = hosted(tasks, d, clock, false)?
+    if restarted {
+        unreleased(mut h, filled(16, 42), platform.Now(wall_ms: 1000, mono_ns: 1000))?
+    }
+    refused_deploy(ctx, mut w, mut h, 42)?
+    if restarted {
+        refused_deploy(ctx, mut w, mut h, 43)?
+    }
+    unhosted(take h)?
+    Ok(())
+}
+
+@test
+fn a_bucket_deploy_the_worker_cannot_publish_leaves_no_pending_record(tasks: Tasks) waits {
+    let base = settled(
+        tasks,
+        std.sim.fs.new(),
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            joined(task.spawn(tasks, bytes 67108864, (tasks, d), bucket_host))
+        },
+    )
+    let ran = cuts(
+        tasks,
+        base,
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            joined(task.spawn(tasks, bytes 67108864, (tasks, d, false), deploy_twice))
+        },
+        scoped fn(d: Dir) -> Result[(), String] waits {
+            joined(task.spawn(tasks, bytes 67108864, (tasks, d, true), deploy_twice))
+        },
+    )
+    if let Error(why) = view ran {
+        fail(clone(why))
+    }
+}
+
+fn joined(take run: Task[Result[(), String]]) -> Result[(), String] waits {
+    match task.join(take run) {
+        Ok(take done) => take done,
+        Error(Failed(causes)) => Error(std.task.causes_text(causes)),
+        Error(Cancelled(_)) => Error("cancelled"),
+    }
 }
