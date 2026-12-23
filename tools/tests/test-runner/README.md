@@ -27,7 +27,7 @@ Nightly runs these:
 |---|---|
 | `evidence` | A test keeps its verdict and simulation record alone, grouped and at one seed. A missing record never passes. A missing grant is refused before execution. |
 | `race` | Sixteen uniform seeds find both orders of a race, and the printed command repeats the failure and its record. |
-| `explore` | A search visits schedules by deviation count, stops at its bounds and replays the first failure. A failed run it cannot write a schedule for keeps its own cause. Schedules around a blocked task close, time stops at the earliest deadline and cancellation wakes a waiter. |
+| `explore` | A search visits schedules by deviation count, stops at its bounds and replays the first failure. A failed run it cannot write a schedule for keeps its own cause. Schedules around a blocked task close. Channel waits, sleeps and `task.next` resume at the earliest deadline, and cancellation wakes them. |
 | `shell` | A simulated selection publishes a record when no test takes `Tasks`. |
 | `repro` | The printed command of a plain `--sim` run repeats its verdict and record. |
 | `reduction` | A failing schedule gets a verified replay token, shorter unless `--no-sim-minimize`. One too long for a token keeps its failure and the other runs. |

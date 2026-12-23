@@ -67,12 +67,13 @@ order. A blocked task keeps its place in the queue.
 A task watching for a quiet run is eligible when activity changes. If only
 such watchers remain, each gets one turn a round. When every task and the
 dispatcher are blocked, virtual time moves to the earliest parked deadline.
+Sleeps on the entry clock, channel waits and `task.next` all park this way.
 With no deadline the run ends as `SimDeadlock`. Time does not pass a parked
-deadline while outside work is pending. A sleep on the entry clock moves
-time at once and takes no turn.
+deadline while outside work is pending.
 
 The launcher's kernel has no wait words. Its waits poll, so
-[every queued task](bare/polling.hirsel) is a choice there.
+[every queued task](bare/polling.hirsel) is a choice there, and a sleep on
+the entry clock moves time at once.
 
 ## Child controls
 
