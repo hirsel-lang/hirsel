@@ -1,0 +1,279 @@
+// Generic bodies whose check an earlier check already did. Checking one leaves nothing behind but
+// the types and copies it asks the shared tables for. A body that asked for none is worth a mark
+// and no more, and a later check passes over it while all it reads is the same.
+
+// What this check knows of a generic body.
+const UNCHECKED: u8 = 0
+
+// An earlier check accepted it, and no name it spells is declared in a file that changed.
+const SAVED: u8 = 1
+
+// Passed over, until the names of the program can be compared.
+const WAITING: u8 = 2
+
+// Accepted, and it used nothing of the shared tables.
+const ALONE: u8 = 3
+
+// Accepted, but it added to the shared tables or found something in them.
+const SHARED: u8 = 4
+
+type Templates {
+    // By function. Empty when the check is not recorded.
+    states: List[u8],
+    waiting: List[u32],
+    // Passing over a body turned out wrong, so the check starts over and passes over none.
+    over: bool,
+    spent: bool
+}
+
+fn no_templates() -> Templates {
+    Templates(states: ir.empty_list(), waiting: ir.empty_list(), over: false, spent: false)
+}
+
+// The file of generic body `i` and where its name is in it. None when it was not written there.
+fn template_place(m: source.syntax.Module, i: u64) -> Option[(u32, u32)] {
+    let f = m.functions[i]
+    if f.generics.len == 0 || signature_only(f) {
+        return None
+    }
+    // The files of a module share a unit.
+    let at = source.syntax.token(m, f.name).span.start
+    let file = source_file(m, at)
+    let u = m.units[file]
+    let from: u64 = int.widen(at)
+    let span = source.syntax.expr_span(m, f.body)
+    if from < u.start || from >= int.widen(span.start) || source.lex.end(span) > u.start + u.len {
+        return None
+    }
+    Some((ir.narrow(file), ir.narrow(from - u.start)))
+}
+
+fn has_scoped_sum(m: source.syntax.Module, declared: u64) -> bool {
+    for i in 0u64 .. declared {
+        if m.sums[i].is_scoped {
+            return true
+        }
+    }
+    false
+}
+
+fn had_scoped_sum(names: NameTable) -> bool {
+    for row in view names.rows {
+        if row.kind == SCOPED_VARIANT {
+            return true
+        }
+    }
+    false
+}
+
+// The names that the changed files declare or declared.
+fn names_in(m: source.syntax.Module, c: Ctx, same: List[bool], old: NameTable) -> NameChanges {
+    let mut out = no_changes()
+    let mut tokens: List[u32] = ir.empty_list()
+    for i in 0u64 .. c.generic.functions {
+        ir.push(mut tokens, m.functions[i].name)
+    }
+    for k in view m.constants {
+        ir.push(mut tokens, k.name)
+    }
+    for i in 0u64 .. c.generic.records {
+        ir.push(mut tokens, m.records[i].name)
+    }
+    for i in 0u64 .. c.generic.sums {
+        let x = m.sums[i]
+        ir.push(mut tokens, x.name)
+        for v in low(x.variants) .. high(x.variants) {
+            ir.push(mut tokens, m.variants[v].name)
+        }
+    }
+    for a in view m.aliases {
+        ir.push(mut tokens, a.name)
+    }
+    for t in tokens {
+        if !same[source_file(m, source.syntax.token(m, t).span.start)] {
+            ir.map_insert(mut out.by_name, token_text(m, t), ir.empty_list())
+        }
+    }
+    let owners = owner_prefixes(m)
+    let mut moved: Map[String, bool] = map.new()
+    for u in 0u64 .. list.len(same) {
+        if same[u] {
+            continue
+        }
+        ir.map_insert(
+            mut moved,
+            ir.cat2(
+                if staged_core_unit(m, u) {
+                    "s"
+                } else {
+                    ""
+                },
+                owners[u],
+            ),
+            true,
+        )
+    }
+    let mut gone: List[bool] = ir.empty_list()
+    for scope in view old.scopes {
+        ir.push(mut gone, option.is_some(map.get(moved, scope)))
+    }
+    for row in view old.rows {
+        if gone[int.widen(row.scope)] {
+            ir.map_insert(mut out.by_name, ir.dup(row.name), ir.empty_list())
+        }
+    }
+    take out
+}
+
+// Find the bodies an earlier check vouches for. The text of a file holds its generic bodies with
+// their signatures, so a body in an unchanged file is as it was.
+fn begin_templates(m: source.syntax.Module, c: Ctx, mut r: Recording) {
+    if !r.enabled || !list.is_empty(r.templates.states) {
+        return
+    }
+    ir.fill(mut r.templates.states, c.generic.functions, UNCHECKED)
+    let old = view r.previous
+    if r.templates.spent
+        || list.is_empty(old.templates)
+        || old.frame != r.next.frame
+        || list.len(old.texts) != list.len(m.units)
+        || list.len(r.next.texts) != list.len(m.units)
+        // The records of a contained package reach every body without being named.
+        || !list.is_empty(c.contained_kinds) && old.context != r.next.context
+        || has_scoped_sum(m, c.generic.sums) != had_scoped_sum(old.names) {
+        return
+    }
+    let mut same: List[bool] = ir.empty_list()
+    let mut whole = true
+    for u in 0u64 .. list.len(m.units) {
+        ir.push(mut same, old.texts[u] == r.next.texts[u])
+        whole = whole && same[u]
+    }
+    let none: List[u64] = ir.empty_list()
+    let spelled = if whole {
+        take none
+    } else {
+        changed_spellings(m, names_in(m, c, same, old.names))
+    }
+    let mut saved: Map[(u32, u32), bool] = map.new()
+    for at in old.templates {
+        ir.map_insert(mut saved, at, true)
+    }
+    for i in 0u64 .. c.generic.functions {
+        let Some(place) = template_place(m, i) else {
+            continue
+        }
+        if same[int.widen(place.0)]
+            && option.is_some(ir.map_get(saved, place))
+            && !spells(m, spelled, i) {
+            r.templates.states[i] = SAVED
+        }
+    }
+}
+
+// The size of each table that a type, a copy or a bound can add to.
+fn shared_sizes(c: Ctx) -> Inline[u64, 11] {
+    [
+        list.len(c.tys),
+        list.len(c.generic.instances.rows),
+        map.len(c.generic.instances.template_formals),
+        list.len(c.generic.function_uses),
+        list.len(c.generic.bound_at),
+        list.len(c.handle_args),
+        list.len(c.map_keys),
+        list.len(c.inline_at),
+        list.len(c.called),
+        list.len(c.statics),
+        list.len(c.inspection.refusals),
+    ]
+}
+
+// Check generic body `i`. True when it is accepted and used nothing of the shared tables. The
+// tables trace each row they give out, so one that was already there counts as well.
+fn template_alone(m: source.syntax.Module, mut c: Ctx, i: u64) -> Result[bool, Refusal] {
+    let before = shared_sizes(c)
+    c.tracing = true
+    let outcome = template_body(m, mut c, m.functions[i], i)
+    c.tracing = false
+    let traced = !list.is_empty(c.trace) || !list.is_empty(c.asked)
+    ir.clear(mut c.trace)
+    ir.clear(mut c.asked)
+    outcome?
+    Ok(!traced && before == shared_sizes(c))
+}
+
+// Check generic body `i` unless this check or an earlier one has.
+fn template_once(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    i: u64,
+    mut t: Templates,
+) -> Result[(), Refusal] {
+    if i >= list.len(t.states) {
+        return template_body(m, mut c, m.functions[i], i)
+    }
+    let state = t.states[i]
+    if state == SAVED {
+        t.states[i] = WAITING
+        ir.push(mut t.waiting, ir.narrow(i))
+    } else if state != WAITING && state != ALONE {
+        t.states[i] = if template_alone(m, mut c, i)? {
+            ALONE
+        } else {
+            SHARED
+        }
+    }
+    Ok(())
+}
+
+// Decide on the bodies passed over: one that spells no changed name stands, and any other is
+// checked here. One that is refused now, or uses the shared tables, had to come in its turn for
+// the diagnostics and the numbers of types to be those of a clean check. Then all starts over.
+// Without `compared` nothing is known of the names, because the program was refused before.
+fn settle_templates(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    mut r: Recording,
+    compared: bool,
+    mut stats: compile_stats.CheckStats,
+) {
+    let waiting = replace(mut r.templates.waiting, ir.empty_list())
+    if list.is_empty(waiting) {
+        return
+    }
+    leave_items(mut c)
+    let flagged = c.prelude_resource
+    let own = c.unit
+    for w in waiting {
+        let i: u64 = int.widen(w)
+        if !compared || spells(m, r.spelled, i) {
+            c.unit = m.functions[i].unit
+            let stands = match template_alone(m, mut c, i) {
+                Ok(alone) => alone,
+                Error(_) => false,
+            }
+            if !stands {
+                note_recheck(m, i, compile_stats.STARTED_OVER, ir.empty_list(), mut stats)
+                r.templates.over = true
+                break
+            }
+        }
+        r.templates.states[i] = ALONE
+    }
+    c.prelude_resource = flagged
+    c.unit = own
+}
+
+// The generic bodies a later check may pass over, by their file and place in it.
+fn saved_templates(m: source.syntax.Module, t: Templates) -> List[(u32, u32)] {
+    let mut out: List[(u32, u32)] = ir.empty_list()
+    for i in 0u64 .. list.len(t.states) {
+        if t.states[i] != ALONE {
+            continue
+        }
+        if let Some(place) = template_place(m, i) {
+            ir.push(mut out, place)
+        }
+    }
+    take out
+}

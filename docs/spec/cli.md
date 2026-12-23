@@ -1649,6 +1649,7 @@ only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides th
 | `lookup_changed` | A name it looks up now finds something else. |
 | `instances_changed` | A generic copy it uses changed. |
 | `proof_unreadable`, `replay_failed` | Its saved proof could not be used. |
+| `started_over` | It is a generic function taken as unchanged that a change elsewhere reached, so the check started again and checked every generic function. |
 
 `bodies` names the first 32 in source order as `{"name", "reason", "path"}`, and `unnamed`
 counts the rest. `path` is a list of declarations. The first is the changed one that the body or
