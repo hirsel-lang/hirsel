@@ -62,7 +62,7 @@ fn catalog_roots(h: Host, now_s: u64) -> Result[List[Bytes], String] waits {
         let mut rows = take scanned
         loop {
             match store.next(read_handle, mut rows) {
-                Ok(Some((_, g))) => {
+                Ok(Some((name, g))) => {
                     if list.len(g.assembly) > 0u64 {
                         list.push(mut roots, clone(g.assembly))
                     }
@@ -71,6 +71,16 @@ fn catalog_roots(h: Host, now_s: u64) -> Result[List[Bytes], String] waits {
                     }
                     push_generation(mut roots, g.assets)
                     push_generation(mut roots, g.retained_assets)
+                    if let Some(mark) = view g.recovery {
+                        let deploy = store.get(read_handle, snap, h.t.deploys, name)
+                            ?=> |_| "deploys"
+                        if let Some(d) = view deploy {
+                            if same_attempt(recovery_attempt(mark), outcome_attempt(d.outcome))
+                                && roots_release(g, d.assembly) {
+                                push_generation(mut roots, d.assets)
+                            }
+                        }
+                    }
                 },
                 Ok(None) => break,
                 Error(_) => return Error("groups"),
@@ -235,17 +245,37 @@ fn roots_release(g: GroupRow, assembly: Bytes) -> bool {
     g.assembly == assembly || retains(g, assembly)
 }
 
-fn retains_activation(g: GroupRow, activation: u64, root: Bytes) -> bool {
-    if !roots_release(g, root) {
-        return false
-    }
+// `g.retained` protects code from collection. A release can be selected only as the current
+// one or as the one `retained_activation` names, with its own root and manifest.
+fn selectable_assets(
+    g: GroupRow,
+    activation: u64,
+    root: Bytes,
+) -> Option[Option[operator.AssetManifest]] {
     if activation == g.activation && root == g.assembly {
-        return true
+        return if manifest_proved(g.assets, g.asset_manifest) {
+            Some(clone(g.asset_manifest))
+        } else {
+            None
+        }
     }
-    if g.retained_activation == Some(activation) {
-        return true
+    if g.retained_activation == Some(activation)
+        && roots_release(g, root)
+        && manifest_proved(g.retained_assets, g.retained_asset_manifest) {
+        return Some(clone(g.retained_asset_manifest))
     }
-    option.is_none(g.retained_activation) && root != g.assembly
+    None
+}
+
+fn manifest_proved(assets: Option[Bytes], manifest: Option[operator.AssetManifest]) -> bool {
+    match (view assets, view manifest) {
+        (None, None) => true,
+        (Some(generation), Some(named)) => match class_manifest_generation(named) {
+            Ok(digest) => hash_is(digest, generation),
+            Error(_) => false,
+        },
+        _ => false,
+    }
 }
 
 fn retain_release(mut g: GroupRow, assembly: Bytes) {
@@ -284,6 +314,12 @@ fn select_release(
 ) -> Result[(), Refused] {
     let installed_activation = g.activation
     let installed_manifest = clone(g.asset_manifest)
+    let held_new = g.assembly == d.assembly
+        && g.assets == d.assets
+        && (d.assembly != d.old_assembly || d.assets != d.old_assets)
+    if option.is_none(d.request) && new && g.assets != d.assets {
+        g.asset_manifest = None
+    }
     g.assembly = if new {
         clone(d.assembly)
     } else {
@@ -328,16 +364,22 @@ fn select_release(
     let prior_activation = replace(mut g.retained_activation, None)
     let prior_assets = replace(mut g.retained_assets, None)
     let prior_manifest = replace(mut g.retained_asset_manifest, None)
+    if held_new && !new {
+        forget_input(mut g)
+        if prior_assets == d.old_assets {
+            g.asset_manifest = clone(prior_manifest)
+        }
+    }
     let previous: Option[
         (Bytes, Option[u64], Option[Bytes], Option[operator.AssetManifest]),
-    ] = if new {
+    ] = if new && !held_new {
         let prev_act = if installed_activation != 0u64 && installed_activation != activation {
             Some(installed_activation)
         } else {
             None
         }
         Some((clone(d.old_assembly), prev_act, clone(d.old_assets), take installed_manifest))
-    } else if installed {
+    } else if !new && installed {
         let new_act = match d.outcome {
             Installed(p)
                 | Pending(p)
@@ -361,24 +403,26 @@ fn select_release(
             deploy_request_assets(tx, t, d.request)?,
         ))
     } else {
-        if !d.new_retained {
+        if !new && !d.new_retained {
             drop_retained(mut g, d.assembly)
         }
-        let kept = list.len(g.retained)
-        if kept > 0u64 {
-            let root = clone(g.retained[kept - 1u64])
-            if root == d.assembly
-                && option.is_none(prior_activation)
-                && option.is_none(prior_assets)
-                && option.is_none(prior_manifest) {
-                Some((take root, None, clone(d.assets), deploy_request_assets(tx, t, d.request)?))
-            } else {
-                Some((take root, prior_activation, take prior_assets, take prior_manifest))
+        let mut root: Option[Bytes] = None
+        if let Some(at) = prior_activation {
+            if let Some(indexed) = st(store.fetch(tx, t.activations, (g.incarnation, at)))? {
+                if roots_release(g, indexed) {
+                    root = Some(indexed)
+                }
             }
-        } else if option.is_some(prior_activation) && prior_activation != Some(activation) {
-            Some((clone(active), prior_activation, take prior_assets, take prior_manifest))
-        } else {
-            None
+        }
+        let kept = list.len(g.retained)
+        if option.is_none(root) && kept > 0u64 {
+            root = Some(clone(g.retained[kept - 1u64]))
+        }
+        match take root {
+            Some(
+                take prior,
+            ) => Some((take prior, prior_activation, take prior_assets, take prior_manifest)),
+            None => None,
         }
     }
     g.retained = list.new()
