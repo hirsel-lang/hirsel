@@ -192,7 +192,6 @@ catalog:
 	cp -R $(HERE)/catalog $(OUT)/client-src
 	cp -R compiler/hirsel-source $(OUT)/client-src/
 	cp compiler/hirsel-cli-args/release_input.hirsel $(OUT)/client-src/program/
-	sed -n '/^pub fn sort_strings(/,/^}/p' compiler/hirsel-cli-args/app_review_core.hirsel >$(OUT)/client-src/program/app_review_core.hirsel
 	$(HIRSEL) build $(OUT)/client-src/program --frozen --dir source --grant Clock --grant Stdout \
 	    --grant 'Net=UnixRoot test /proc/self/cwd;UnixConnect test operator.sock' -o $(OUT)/client
 	mkdir -m700 $(OUT)/state
