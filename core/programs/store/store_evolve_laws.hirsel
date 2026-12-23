@@ -1611,3 +1611,188 @@ fn test_evolve_presence(c: Clock) -> Result[(), Error] waits {
     )
     Ok(())
 }
+
+// Both releases write tag 0 and two u64s. Only the former writer knows
+// that the first number is the source. Keep its original nominal path.
+type EvMove: codec + send = Move(destination: u64, source: u64)
+
+type EvPrior: codec + send was store.EvMove = Move(u64, u64)
+
+type EvForward: codec + send was store.EvMove = Move(source: u64, destination: u64)
+
+fn ev_move_schema(
+    mut s: std.codec.Schema,
+    _c: std.codec.Codec[EvPrior],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.define(mut s, "store.store.EvMove", 0)?
+    if std.codec.sum(mut s, 1)? {
+        return Ok(())
+    }
+    std.codec.variant(mut s, "Move", 2)?
+    std.codec.schema_u64(mut s)
+    std.codec.schema_u64(mut s)
+    std.codec.close(mut s)
+    Ok(())
+}
+
+fn ev_move_put(v: EvPrior, out: std.codec.Sink) -> Result[(), std.codec.EncodeError] {
+    let Move(a, b) = v
+    std.codec_sink.write_u32(0, out)
+    std.codec_sink.write_u64(a, out)
+    std.codec_sink.write_u64(b, out)
+    Ok(())
+}
+
+fn ev_move_take(raw: Bytes, mut at: u64) -> Result[EvPrior, std.codec.DecodeError] {
+    if std.codec.take_u32(raw, mut at)? != 0 {
+        return Error(Invalid(at - 4))
+    }
+    Ok(Move(std.codec.take_u64(raw, mut at)?, std.codec.take_u64(raw, mut at)?))
+}
+
+fn ev_prior_moves(mut d: Declare) -> Result[Table[u64, EvPrior], Error] {
+    let old = std.codec.make(ev_move_put, ev_move_take, ev_move_schema, 20)
+    ev_moves_with(mut d, take old)
+}
+
+fn ev_alias_moves(mut d: Declare) -> Result[Table[u64, EvPrior], Error] {
+    ev_moves_with(mut d, std.codec.of())
+}
+
+fn ev_moves_with(
+    mut d: Declare,
+    take old: std.codec.Codec[EvPrior],
+) -> Result[Table[u64, EvPrior], Error] {
+    let mut t = declare_table_with(mut d, "moves", std.codec.key_u64(), take old)?
+    let _ = covering_row(mut d, mut t, "source", Unique, ev_prior_source, std.codec.key_u64())?
+    finish(mut d, take t)
+}
+
+fn ev_prior_source(_k: u64, v: EvPrior) -> Result[List[u64], Capacity] {
+    let Move(a, _) = v
+    Ok([a])
+}
+
+fn ev_source(_k: u64, v: EvMove) -> Result[List[u64], Capacity] {
+    let Move(source: a, ..) = v
+    Ok([a])
+}
+
+fn ev_move_named(mut d: Declare) -> Result[(), Error] {
+    let _: Table[u64, EvMove] = ev_declared(mut d, "moves")?
+    Ok(())
+}
+
+fn ev_assign(mut _l: Lookup, _e: (), take v: EvPrior) -> Result[EvMove, ()] {
+    let Move(a, b) = v
+    Ok(Move(source: a, destination: b))
+}
+
+fn ev_assign_moves(
+    mut d: Declare,
+) -> Result[(Table[u64, EvMove], Index[u64, u64, EvMove, EvMove]), Error] {
+    evolve(mut d, "moves", read_list(0, []), (), ev_assign)?
+    let mut t: TableDecl[u64, EvMove] = declare_table(mut d, "moves")?
+    let ix = covering_row(mut d, mut t, "source", Unique, ev_source, std.codec.key_u64())?
+    Ok((finish(mut d, take t)?, take ix))
+}
+
+fn ev_move_packs(dir: Dir) -> Result[List[Bytes], Error] waits {
+    let (_, record) = read_page_manifest_file(dir)?
+    let mut packs: List[Bytes] = []
+    for seq in 1u64 .. record.next_pack {
+        let path = manifest.paged_pack_path(seq)?
+        match host.stat(dir, path) {
+            Ok(file) => list.push(mut packs, manifest.disk_read_file(dir, path, file.size)?),
+            Error(NotFound) => (),
+            Error(e) => return Error(Io(e)),
+        }
+    }
+    Ok(take packs)
+}
+
+// Both numbers resolve to the kept type. Only one has the original path.
+@test
+fn mixed_move_schemas(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let one = bind_declaration(mut db, Migrate, ev_prior_moves)?
+    ev_put(mut db, one, 7, Move(17, 91))?
+    let two = bind_declaration(mut db, Migrate, ev_alias_moves)?
+    ev_put(mut db, two, 9, Move(13, 42))?
+    assert(ev_numbers(db, two)? == 2)
+    let head = version(snapshot(db))
+    let Error(_) = bind_declaration(mut db, Migrate, ev_assign_moves) else {
+        fail("assigned fields across different paths")
+    }
+    assert(version(snapshot(db)) == head)
+    let Some(Move(17, 91)) = ev_get(db, two, 7)? else {
+        fail("lost original")
+    }
+    let Some(Move(13, 42)) = ev_get(db, two, 9)? else {
+        fail("lost alias")
+    }
+    Ok(())
+}
+
+@test
+fn named_move_recovery(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let options = disk_crash_options("install")
+    let mut writer = open_funded(tasks, dir, c, r, options)?
+    let old = bind_declaration(mut writer, Migrate, ev_prior_moves)?
+    ev_put(mut writer, old, 7, Move(17, 91))?
+    let _ = checkpoint(mut writer)?
+    close(take writer)?
+    let before = ev_move_packs(dir)?
+    assert(list.len(before) != 0)
+    let mut refused = open_funded(tasks, dir, c, r, options)?
+    let Error(_) = bind_declaration(mut refused, Open, ev_assign_moves) else {
+        fail("open assigned names")
+    }
+    let _ = ev_refuse(refused, ev_move_named, "SE108")?
+    close(take refused)?
+    assert(ev_move_packs(dir)? == before)
+    let mut db = open_funded(tasks, dir, c, r, options)?
+    let prior = bind_declaration(mut db, Open, ev_prior_moves)?
+    let head = version(snapshot(db))
+    let Some(Move(17, 91)) = ev_get(db, prior, 7)? else {
+        fail("refusal changed the old row")
+    }
+    let handles = bind_declaration(mut db, Migrate, ev_assign_moves)?
+    let Some(Move(destination: 91, source: 17)) = ev_get(db, handles.0, 7)? else {
+        fail("wrong mapping")
+    }
+    let Committed(_) = run(
+        mut db,
+        None,
+        handles,
+        fn(mut tx, t) -> Result[(), Error] {
+            let mut ix = entries(tx, t.1, Unbounded, Unbounded)?
+            let Some((17, 7, Move(destination: 91, source: 17))) = next_entry(mut ix)? else {
+                fail("wrong covering row")
+            }
+            assert(option.is_none(next_entry(mut ix)?))
+            Ok(())
+        },
+    )? else {
+        fail("index read")
+    }
+    let _ = bind_declaration(mut db, Migrate, ev_assign_moves)?
+    assert(version(snapshot(db)) == head + 1)
+    let mut rows: Rows[
+        u64,
+        EvForward,
+    ] = snapshot_rows(
+        result.unwrap(reader(db)),
+        snapshot(db),
+        "moves",
+        std.codec.key_u64(),
+        std.codec.of(),
+    )?
+    let Some(
+        (7, Move(source: 17, destination: 91)),
+    ) = next(result.unwrap(reader(db)), mut rows)? else {
+        fail("named read ignored field names")
+    }
+    close(take db)
+}
