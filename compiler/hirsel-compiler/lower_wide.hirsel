@@ -840,6 +840,173 @@ fn names_whole(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
     }
 }
 
+// An immutable `local` that `e` may lend its value to follows the loan back through `e`.
+fn lend(c: check.Checked, mut l: Lower, local: u64, e: source.syntax.ExprId) {
+    if !c.local_mut[local] {
+        l.locals[l.program.positions[local]].lender = e.index
+    }
+}
+
+// Whether the call changes or moves what `place` reads of `target`, where argument `own` holds
+// `place`. An earlier argument has run by then, but the callee may still write through it.
+fn call_changes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    typed: bool,
+    own: u64,
+    place: Option[source.syntax.ExprId],
+    target: u64,
+) -> bool {
+    for j in 0u64 .. int.widen(args.len) {
+        if j == own {
+            continue
+        }
+        let b = m.args[int.widen(args.start) + j]
+        let writes = b.mode == source.syntax.MUT
+            || b.mode == source.syntax.TAKE
+            || typed
+                && j < list.len(sig.modes)
+                && (sig.modes[j] == source.syntax.MUT || sig.modes[j] == source.syntax.TAKE)
+        if writes && writes_place(m, c, b.value, target, place)
+            || j > own && expr_may_change(m, c, b.value, target, place) {
+            return true
+        }
+    }
+    false
+}
+
+fn names_place(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Name(..) | Literal(..) => true,
+        Moved(operand: x, ..) | Field(base: x, ..) => names_place(m, x),
+        Index(base: b, index: i, ..) => names_place(m, b) && names_place(m, i),
+        _ => false,
+    }
+}
+
+// Whether the call may run a closure that writes the local `at` it captured. A declared
+// function reaches such a closure only through an argument.
+fn capture_writes(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    args: source.syntax.Range,
+    typed: bool,
+    at: u64,
+) -> bool {
+    if !l.program.captured[at] || !c.local_mut[at] {
+        return false
+    }
+    if !typed {
+        return true
+    }
+    for i in check.low(args) .. check.high(args) {
+        let x = m.args[i].value
+        if !names_place(m, x) || borrows_temp(m, c.tys, type_at(c, x)) {
+            return true
+        }
+    }
+    false
+}
+
+// The local that `e` borrows from. `Some(None)` is static data.
+fn lending_root(
+    m: source.syntax.Module,
+    c: check.Checked,
+    p: Program,
+    e: source.syntax.ExprId,
+) -> Option[Option[u64]] {
+    if !has_view_ptr_root(m, c, p, e) {
+        return Some(Some(borrow_root(m, c, e)?))
+    }
+    match view_ptr_anchor_info(m, c, p, e) {
+        AnchorStatic => Some(None),
+        AnchorLocal(root) => Some(Some(root)),
+        AnchorUnknown => None,
+    }
+}
+
+// Whether the mutable binding `other` may name part of what `place` reads of `target`. Two
+// bindings of one match name separate parts of its subject.
+fn lent_over(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    other: u64,
+    target: u64,
+    place: source.syntax.ExprId,
+) -> bool {
+    let mut at = other
+    loop {
+        let lender = binding(l, at).lender
+        if lender == check.NONE || lender == CALLER {
+            return false
+        }
+        let e = source.syntax.ExprId(index: lender)
+        let Some(from) = lending_root(m, c, l.program, e) else {
+            return true
+        }
+        let Some(root) = from else {
+            return false
+        }
+        if root == target {
+            return e != place && !fields_apart(m, c, place, e)
+        }
+        at = root
+    }
+}
+
+// Whether what `e` reads through the borrowed `local` stays as it is until the call returns.
+// Every place the loan passed through must stay, back to storage of this body or its caller.
+fn loan_stays(
+    m: source.syntax.Module,
+    c: check.Checked,
+    l: Lower,
+    args: source.syntax.Range,
+    sig: check.Signature,
+    typed: bool,
+    own: u64,
+    e: source.syntax.ExprId,
+    local: u64,
+) -> bool {
+    let mut at = local
+    let mut place = e
+    loop {
+        if capture_writes(m, c, l, args, typed, at)
+            || call_changes(m, c, args, sig, typed, own, Some(place), at) {
+            return false
+        }
+        for i in 1u64 .. list.len(l.locals) {
+            let other = view l.locals[i]
+            if other.lender != check.NONE
+                && c.local_mut[other.id]
+                && other.id != at
+                && lent_over(m, c, l, other.id, at, place)
+                && call_changes(m, c, args, sig, typed, own, None, other.id) {
+                return false
+            }
+        }
+        let b = binding(l, at)
+        if b.outliving || b.lender == CALLER {
+            return true
+        }
+        let indirect = indirect_root(m, c, l, at)
+        if b.lender == check.NONE || !indirect && !c.local_mut[at] {
+            return !indirect
+        }
+        place = source.syntax.ExprId(index: b.lender)
+        let Some(from) = lending_root(m, c, l.program, place) else {
+            return false
+        }
+        let Some(root) = from else {
+            return true
+        }
+        at = root
+    }
+}
+
 fn args_leave_local(
     m: source.syntax.Module,
     c: check.Checked,
@@ -847,38 +1014,23 @@ fn args_leave_local(
     args: source.syntax.Range,
     sig: check.Signature,
     typed: bool,
-    from: u64,
+    own: u64,
     e: source.syntax.ExprId,
     local: u64,
 ) -> bool {
     // A record of views passed whole lies in its own slot, whatever its views name.
     let whole = names_whole(m, e) && !binding(l, local).borrowed && !c.local_view[local]
-    if !whole && indirect_root(m, c, l, local) && reads_as_copy(m, c, type_at(c, e)) {
-        return false
+    if !whole && indirect_root(m, c, l, local) && reads_as_copy(m, c, type_at(c, e))
+        || c.local_mut[local] && binding(l, local).lender != check.NONE {
+        return loan_stays(m, c, l, args, sig, typed, own, e, local)
     }
     if steady_local(m, c, l, local) {
         return true
     }
-    if l.program.captured[local] && c.local_mut[local] {
+    if capture_writes(m, c, l, args, typed, local) {
         return false
     }
-    for j in from .. int.widen(args.len) {
-        let b = m.args[int.widen(args.start) + j]
-        if expr_mentions_local(m, c, b.value, local) && !fields_apart(m, c, e, b.value) {
-            if b.mode == source.syntax.MUT || b.mode == source.syntax.TAKE {
-                return false
-            }
-            if typed
-                && j < list.len(sig.modes)
-                && (sig.modes[j] == source.syntax.MUT || sig.modes[j] == source.syntax.TAKE) {
-                return false
-            }
-        }
-        if expr_may_modify_local(m, c, b.value, local) {
-            return false
-        }
-    }
-    true
+    !call_changes(m, c, args, sig, typed, own, Some(e), local)
 }
 
 // Copy an addressable aggregate at argument evaluation time. Later
