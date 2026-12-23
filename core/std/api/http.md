@@ -276,6 +276,8 @@ number of bytes the socket accepted. Write failures and expired deadlines
 close the connection. After the handler returns, the connection skips any
 unread inline bytes already in the buffer. It drains other unread body bytes
 under the request's drain budget and deadline before parsing the next head.
+When the declared length still unread is over `drain_max`, the response
+carries `Connection: close` and the connection ends after it.
 A response without a body still sends a complete head. The connection assembles
 the head before its first send. If the head exceeds the buffer, the connection
 can send a bounded error without sending part of the original head.

@@ -385,7 +385,8 @@ the frozen input.
 Close after the response if either side requests close, HTTP/1.0 lacks keep-alive, the
 response is close-delimited or partial, the outcome is a stream, or framing or a sticky body
 error prevents reuse. Otherwise discard at most `drain_max` unread body bytes within the
-drain deadline. Larger or late bodies close. Drain uses fixed scratch, with at most
+drain deadline. Larger or late bodies close. When the declared length still unread is already
+over `drain_max`, the response carries `Connection: close`. Drain uses fixed scratch, with at most
 `ceil(drain_max / I) + 1` reads. Close uses `net.finish` under `linger_ms`. It releases both
 halves even on scratch allocation failure. A successful upgrade transfers the socket without
 drain or finish.

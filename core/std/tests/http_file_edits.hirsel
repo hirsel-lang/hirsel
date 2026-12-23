@@ -75,6 +75,10 @@ fn pause_reply(n: Net, address: Addr, until: Until) -> Option[PausedReply] waits
         return None
     }
     let (take r, take w) = net.split(take socket)
+    request_reply(take r, take w, until)
+}
+
+fn request_reply(take r: ReadHalf, take w: WriteHalf, until: Until) -> Option[PausedReply] waits {
     let mut input = take r
     let mut output = take w
     let head = b"GET /film.mp4 HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n"
@@ -279,4 +283,133 @@ fn lost_readers_release_the_file(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
     let whole = finish_reply(next_reply(n, c, address, end), At(c, end))
     assert(whole == (LONG_FILE, 0, 0))
     let _ = take stopped
+}
+
+fn serve_edited_tls(
+    take listener: Listener,
+    c: Clock,
+    tasks: Tasks,
+    root: Dir,
+    take identity: std.https.Terminator,
+) waits {
+    let mut routes: std.router.Builder[
+        (Dir, std.http_writer.FileEdits, bool),
+    ] = std.router.builder()
+    result
+        .unwrap(std.router.add(mut routes, "GET", "/film.mp4", std.router.raw(edited_file_handler)))
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    result
+        .unwrap(std.http.serve(
+        TlsListeners(take listeners, take identity, None),
+        c,
+        tasks,
+        discard_diagnostics(),
+        request_config(),
+        result.unwrap(std.router.build(take routes)),
+        (root, ReplacedOnly, false),
+    ))
+}
+
+// Passes bytes on until the sender ends, and returns all of them.
+fn copy_wire(take r: ReadHalf, take w: WriteHalf, until: Until) -> Bytes waits {
+    let mut input = take r
+    let mut output = take w
+    let mut seen: Bytes = list.new()
+    let mut chunk: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut chunk)
+        match host.recv_bounded(mut input, mut chunk, 65536, until) {
+            Ok(0) | Error(_) => return take seen,
+            Ok(_) => {},
+        }
+        list.append(mut seen, chunk)
+        if let Error(_) = net.send_all(mut output, chunk, b"", until) {
+            return take seen
+        }
+    }
+}
+
+// One connection between a client and `server`. Returns what the server sent.
+fn tapped_wire(
+    n: Net,
+    take listener: Listener,
+    server: Addr,
+    tasks: Tasks,
+    until: Until,
+) -> Bytes waits {
+    let mut listening = take listener
+    let (take client, _) = result.unwrap(host.accept(mut listening, until))
+    let (take from_client, take to_client) = net.split(take client)
+    let (
+        take from_server,
+        take to_server,
+    ) = net.split(result.unwrap(host.connect(n, server, until)))
+    let _up = task.spawn(tasks, bytes 1048576, take from_client, take to_server, until, copy_wire)
+    copy_wire(take from_server, take to_client, until)
+}
+
+// Bug: a ReplacedOnly file goes from its own pages to a TLS socket, past the record layer, and is
+// readable on the wire. Oracle: RFC 8446 section 5.1, the server's whole stream is records of type
+// 20 to 23, and an encrypted run of 32 equal bytes has a chance of 2^-256.
+@test
+fn tls_file_reply_is_records_only(d: Dir, n: Net, c: Clock, tasks: Tasks) waits {
+    let size = 102400u64
+    put_file(d, "film.mp4", size, b'a')
+    let until = ten_seconds(c)
+    let (take chain, take key, take roots) = support.server_identity()
+    let identity = std.https.Identity(
+        names: [string.from("127.0.0.1")],
+        chain: take chain,
+        key: take key,
+    )
+    let terminator = std.https.terminator(option.unwrap(std.https.server([take identity])))
+    let (take listener, server) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let _server = task.spawn(
+        tasks,
+        bytes 4194304,
+        take listener,
+        c,
+        tasks,
+        d,
+        take terminator,
+        serve_edited_tls,
+    )
+    let (take front, address) = result.unwrap(host.listen(n, net.localhost(0), 1))
+    let tap = task.spawn(tasks, bytes 4194304, n, take front, server, tasks, until, tapped_wire)
+    let none: List[String] = list.new()
+    let socket = result.unwrap(host.connect(n, address, until))
+    let (
+        take r,
+        take w,
+        _,
+    ) = result.unwrap(tls.connect(n, take socket, "127.0.0.1", Roots(take roots), none, until))
+    let reply = option.unwrap(request_reply(take r, take w, until))
+    assert(list.slice(reply.received, 0, 12) == b"HTTP/1.1 200")
+    assert(finish_reply(take reply, until) == (size, 0, 0))
+    let wire = result.unwrap(task.join(take tap))
+    let mut at = 0u64
+    let mut sealed = 0u64
+    while at < list.len(wire) {
+        if at + 5 > list.len(wire) || wire[at] < 20 || wire[at] > 23 || wire[at + 1] != 3 {
+            fail("byte \(at) of the server's stream does not start a TLS record")
+        }
+        let length = (int.widen(wire[at + 3]) : u64) * 256 + int.widen(wire[at + 4])
+        if wire[at] == 23 {
+            sealed += length
+        }
+        at += 5 + length
+    }
+    assert(at == list.len(wire) && sealed > size)
+    let mut run = 0u64
+    for value in wire {
+        run = if value == b'a' {
+            run + 1
+        } else {
+            0
+        }
+        if run == 32 {
+            fail("the file's plain text is on the wire")
+        }
+    }
 }
