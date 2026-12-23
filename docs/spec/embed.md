@@ -824,9 +824,9 @@ applies its own local trust policy. That policy may include revocation and distr
 the system already holds, and its certificate-transparency requirements. A chain that
 policy rejects gets the mapped code above, usually `Invalid`.
 
-On macOS, `Trust.System` evaluates the chain with SecTrust against the Keychain
-(`runtime/layout/stack/trust_apple.c`). The portable policy and the SecTrust status
-mapping are in `core/hosts/trust/trust.hirsel`.
+On macOS, `Trust.System` does not use SecTrust or read the Keychain. The provider loads the
+roots in `/etc/ssl/cert.pem` once per run ([TLS](tls.md)), so a root installed only in the
+Keychain is not trusted.
 
 ## EMB-8: Refusals
 
