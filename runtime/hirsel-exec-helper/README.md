@@ -66,7 +66,7 @@ the prefix. The transport limit is four. Each operation has a stricter count.
 Stream words are three booleans. Terminal mode 2 uses u16 columns and
 rows and returns one master in bit zero.
 
-The READY identity is `0.1.0-8038ed59e17308f4`. The [Exec test](../hirsel-native-tests/exec.hirsel)
+The READY identity is `0.1.0-5d1f0c7ab3e64298`. The [Exec test](../hirsel-native-tests/exec.hirsel)
 passes these 22 bytes to the [client](tests/client.hirsel) for comparison
 with the helper's first frame. Change the protocol identity, helper and
 [supervisor](../tests/fullstack/supervise.hirsel) together.
