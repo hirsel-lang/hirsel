@@ -214,6 +214,32 @@ fn row_of_single(tag: u8, e: u32) -> SavedTypeRow {
     SRFixed(e)
 }
 
+fn pack_region(mut buf: Bytes, at: SavedRegion) {
+    match at {
+        AnyRegion => put_u8(mut buf, 0),
+        ParamRegion(k) => {
+            put_u8(mut buf, 1)
+            put_row(mut buf, k)
+        }
+        BodyRegion(off) => {
+            put_u8(mut buf, 2)
+            put_row(mut buf, off)
+        }
+    }
+}
+
+fn unpack_region(buf: Bytes, mut pos: u64, mut ok: bool) -> SavedRegion {
+    let tag = par_rd_u8(buf, mut pos, mut ok)
+    if tag == 0 {
+        return AnyRegion
+    }
+    if tag == 1 {
+        return ParamRegion(rd_row(buf, mut pos, mut ok))
+    }
+    ok = ok && tag == 2
+    BodyRegion(rd_row(buf, mut pos, mut ok))
+}
+
 fn pack_type(mut pool: NamePool, mut buf: Bytes, row: SavedTypeRow) {
     if let Some((tag, e)) = single_row(row) {
         put_u8(mut buf, tag)
@@ -231,6 +257,21 @@ fn pack_type(mut pool: NamePool, mut buf: Bytes, row: SavedTypeRow) {
         }
         SRRegionParam => put_u8(mut buf, 34),
         SRFrozenBuffer => put_u8(mut buf, 35),
+        SRCompact(kind: kind, name: name, indexed: ix, region: r) => {
+            put_u8(mut buf, 43)
+            put_u8(mut buf, kind)
+            if kind != SAVED_TEXT {
+                put_name(mut pool, mut buf, name)
+            }
+            put_bool(mut buf, ix)
+            pack_region(mut buf, r)
+        }
+        SRStream(role: k, item: e, region: r) => {
+            put_u8(mut buf, 44)
+            put_u8(mut buf, k)
+            put_row(mut buf, e)
+            pack_region(mut buf, r)
+        }
         SRMap(k: k, v: v) => {
             put_u8(mut buf, 36)
             put_row(mut buf, k)
@@ -317,6 +358,22 @@ fn unpack_type(names: List[String], buf: Bytes, mut pos: u64, mut ok: bool) -> S
             waits: waits,
             noalloc: noalloc,
         )
+    }
+    if tag == 43 {
+        let kind = par_rd_u8(buf, mut pos, mut ok)
+        let name = if kind == SAVED_TEXT {
+            ""
+        } else {
+            rd_name(names, buf, mut pos, mut ok)
+        }
+        let indexed = par_rd_bool(buf, mut pos, mut ok)
+        let root = unpack_region(buf, mut pos, mut ok)
+        return SRCompact(kind: kind, name: take name, indexed: indexed, region: root)
+    }
+    if tag == 44 {
+        let role = par_rd_u8(buf, mut pos, mut ok)
+        let item = rd_row(buf, mut pos, mut ok)
+        return SRStream(role: role, item: item, region: unpack_region(buf, mut pos, mut ok))
     }
     let first = rd_row(buf, mut pos, mut ok)
     if tag == 36 {
@@ -762,13 +819,126 @@ fn local_flags_of(c: Ctx, l: u64) -> u8 {
     flags
 }
 
+// The kind of a saved compact reader of built-in `Text`. Every other kind is the declaration's.
+const SAVED_TEXT: u8 = 255
+
+// Both tokens of a compact reader move with any edit before them, so its type is saved by its
+// name and by where the body has the region's binding.
+fn save_compact(
+    m: source.syntax.Module,
+    c: Ctx,
+    idx: RevIndex,
+    ts: TypeSaver,
+    name: u32,
+    indexed: bool,
+    root: u32,
+) -> Option[SavedTypeRow] {
+    let at = save_region(m, ts, root)?
+    if name == source.syntax.NO_TOKEN {
+        return Some(SRCompact(kind: SAVED_TEXT, name: "", indexed: indexed, region: at))
+    }
+    let (kind, i) = compact_decl(m, c, name)?
+    let of = if kind == source.syntax.RECORD_NAME {
+        ir.dup(idx.rec_names[int.widen(i)])
+    } else {
+        ir.dup(idx.sum_names[int.widen(i)])
+    }
+    Some(SRCompact(kind: kind, name: take of, indexed: indexed, region: at))
+}
+
+fn save_region(m: source.syntax.Module, ts: TypeSaver, root: u32) -> Option[SavedRegion] {
+    if root == source.syntax.NO_TOKEN {
+        return Some(AnyRegion)
+    }
+    let f = m.functions[ts.body]
+    for k in low(f.params) .. high(f.params) {
+        if m.params[k].name == root {
+            return Some(ParamRegion(ir.narrow(k - low(f.params))))
+        }
+    }
+    let at: u64 = int.widen(source.syntax.token(m, root).span.start)
+    let body = source.syntax.expr_span(m, f.body)
+    if root < ts.first_token || at < int.widen(body.start) || at >= source.lex.end(body) {
+        return None
+    }
+    Some(BodyRegion(root - ts.first_token))
+}
+
+fn restore_compact(
+    m: source.syntax.Module,
+    idx: RevIndex,
+    i: u64,
+    kind: u8,
+    name: String,
+    indexed: bool,
+    root: SavedRegion,
+) -> Option[types.TypeRow] {
+    let token = if kind == SAVED_TEXT {
+        source.syntax.NO_TOKEN
+    } else if kind == source.syntax.RECORD_NAME {
+        m.records[int.widen(name_index(idx.rec_by_name, name)?)].name
+    } else {
+        m.sums[int.widen(name_index(idx.sum_by_name, name)?)].name
+    }
+    Some(types.CompactRef(name: token, indexed: indexed, region: restore_region(m, i, root)?))
+}
+
+fn restore_region(m: source.syntax.Module, i: u64, at: SavedRegion) -> Option[u32] {
+    let f = m.functions[i]
+    match at {
+        AnyRegion => Some(source.syntax.NO_TOKEN),
+        ParamRegion(k) => {
+            if k >= f.params.len {
+                return None
+            }
+            Some(m.params[low(f.params) + int.widen(k)].name)
+        }
+        BodyRegion(off) => {
+            let token = int.widen::[u32, u64](token_of(m, f.body)) + int.widen(off)
+            if token >= list.len(m.tokens) {
+                return None
+            }
+            Some(ir.narrow(token))
+        }
+    }
+}
+
+// Whether saved type `t` names a region. A copy it names answers for its own arguments.
+fn holds_region(pool: List[SavedTypeRow], t: u32) -> bool {
+    if t == NONE || int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    let row = view pool[int.widen(t) - types.FIRST_COMPOSITE]
+    if let Some((tag, e)) = single_row(row) {
+        return tag != 0 && holds_region(pool, e)
+    }
+    match row {
+        SRCompact(region: r, ..) => r != AnyRegion,
+        SRStream(item: e, region: r, ..) => r != AnyRegion || holds_region(pool, e),
+        SRMap(k: a, v: b)
+            | SRResult(ok: a, err: b)
+            | SRTuple(head: a, rest: b)
+            | SRCallable(params: a, result: b, ..) => holds_region(pool, a) || holds_region(pool, b),
+        SRSimd(lane: e, ..)
+            | SRInline(element: e, ..)
+            | SROptionView(payload: e, ..) => holds_region(pool, e),
+        _ => false,
+    }
+}
+
 // Give a saved body's types numbers in this check, and say whether any names a
 // declaration the program no longer has.
-fn intern_pool(mut c: Ctx, idx: RevIndex, pool: List[SavedTypeRow]) -> (List[u32], bool) {
+fn intern_pool(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    idx: RevIndex,
+    i: u64,
+    pool: List[SavedTypeRow],
+) -> (List[u32], bool) {
     let mut remapped: List[u32] = list.with_capacity(list.len(pool))
     let mut missing = false
     for saved in pool {
-        if let Some(take row) = restore_type(idx, remapped, saved) {
+        if let Some(take row) = restore_type(m, idx, i, remapped, saved) {
             ir.push(mut remapped, intern(mut c, take row))
         } else {
             missing = true
