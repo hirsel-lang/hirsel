@@ -3,7 +3,7 @@
 Hirsel is a systems language with value semantics, local mutation, and explicit
 capabilities. CI checks the `hirsel` blocks below. A `// refused: RULE, why`
 comment marks a line the compiler rejects. For the rule, run `hirsel explain OWN-7`
-or discover all rule IDs with `hirsel explain --list`. For everything else, run
+or list all rule IDs with `hirsel explain --list`. For everything else, run
 `hirsel explain index`.
 
 ## 1. A first program
@@ -292,10 +292,10 @@ fn stamp() -> u64 { host.mono_ns() }                      // refused: CAP-1, mis
 ```
 
 A function that calls a `waits` function declares `waits`. A function may also declare
-`waits` as a conservative bound on its behavior. Program entry and finalizers have their
+`waits` as a conservative bound. Program entry and finalizers have their
 own rules. A waiting operation may observe cancellation. Tasks share nothing:
 `task.spawn(tasks, bytes n, take tx, take message, deliver)` runs `deliver` in a new task with two
-`send` inputs. Supply one input per worker parameter, including none for a worker with no parameters.
+`send` inputs. Supply one input per worker parameter, or none if it has none.
 `task.cancel_join` cancels and joins a task. Channels carry values between tasks. To isolate work into a separate **unit** (no shared
 mutable memory, charging transferred `List`/`String` bytes to the helper's limit), use
 `task.spawn_unit` with `cross` payload and result types. Use `Shared[T]` (`T: shareable + cross`) to share immutable
@@ -319,7 +319,7 @@ fn run_helper(tasks: Tasks, take xs: List[u64]) -> Result[Task[u64], (Capacity, 
 ## 9. Tests and packages
 
 A `@test` function takes only capabilities and returns `Result[(), E]`.
-Each test runs in its own process and receives its own grants.
+Each test runs in its own process and has its own grants.
 
 ```hirsel
 fn twice(n: u64) -> u64 { n + n }

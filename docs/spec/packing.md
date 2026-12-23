@@ -232,7 +232,7 @@ role 5 to the checked Serve member and its startup declaration. ABI revision 20 
 Prepare. ABI revision 21 uses PROG-9 version `0x03` for identities embedded in native code
 and descriptors. ABI revision 22 lets `hirsel_core_stack_out` return zero after lowering the
 stack limit, and the caller then continues (FAIL-17). ABI revision 23 removes the native entry
-for protected calls, which are now a host operation (SECRET-2). Installation requires the
+for protected calls, which are a host operation (SECRET-2). Installation requires the
 matching ABI digest; older identities are not rewritten.
 
 ### Fixups

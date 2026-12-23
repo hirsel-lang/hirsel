@@ -26,7 +26,7 @@ Original Hirsel microbenchmarks and held-out multi-operation consumer for `List`
 Measured through `tools/perf/portable` with `perf stat --no-big-num -x ';'` (`LC_ALL=C`, 100% active, `setarch -R`, P-core pinning). `instructions:u` decides regressions; noisy wall/cycle drift is reported as `inconclusive` and never dropped.
 
 ```sh
-export HIRSEL=/home/sam/.cache/hirsel/self-host/hirsel
+export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
 "$HIRSEL" run tools/perf/portable --frozen --release --dir / \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr \
   --grant 'Exec=tools/perf/portable/exec.policy shell' -- \
