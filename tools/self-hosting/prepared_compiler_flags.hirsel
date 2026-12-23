@@ -339,7 +339,13 @@ pub fn capture_sources(
     path: String,
     packages: compiler_flags_core.PackageSource,
 ) -> Result[(Bytes, String, Bytes), String] waits {
-    captures(d, t, launcher, path, packages, driver_call.Production)
+    let (
+        take planned,
+        take member,
+        take standard,
+    ) = captures(d, t, launcher, path, packages, driver_call.Production)?
+    let driver.Planned(capture: take raw, ..) = take planned
+    Ok((take raw, take member, take standard))
 }
 
 // The workspace directory that holds the package at `path`, and the package's name in it.
@@ -357,7 +363,7 @@ fn captures(
     path: String,
     packages: compiler_flags_core.PackageSource,
     purpose: driver_call.CapturePurpose,
-) -> Result[(Bytes, String, Bytes), String] waits {
+) -> Result[(driver.Planned, String, Bytes), String] waits {
     let (ws, member) = captured_root(d, path)?
     let mut diagnostic: Option[diagnostic.Diagnostic] = None
     let mut files: List[String] = []
@@ -372,8 +378,7 @@ fn captures(
     )
         ?=> |o| render.bare_reason(o.err)
     let standard = driver.standard(t, planned.standard) ?=> |o| render.bare_reason(o.err)
-    let driver.Planned(capture: take raw, ..) = take planned
-    Ok((take raw, take member, take standard))
+    Ok((take planned, take member, take standard))
 }
 
 // For compiles that report no separate phases and are the command's last work.
@@ -1262,6 +1267,59 @@ fn depot_release(
     }
 }
 
+// The position, snapshot path and pin of each toolchain package that a request can leave out for a
+// pool with `inventory`. No request suits a pool with another standard library.
+fn pool_pins(
+    launcher: prepared_run.Launcher,
+    inventory: Bytes,
+    standard: (String, u64),
+    planned: driver.Planned,
+) -> Result[List[(u64, String, Bytes)], String] {
+    let mut pins: List[(u64, String, Bytes)] = []
+    let mut packages: List[(String, String, u64)] = []
+    let Some(found) = driver.toolchain_frames(planned) else {
+        return Ok([])
+    }
+    for (id, at) in found {
+        let Some((key, from, next)) = driver.captured_header(planned.capture, at) else {
+            return Ok([])
+        }
+        let Some(
+            take pin,
+        ) = evaluator.remote_test_client_plan.toolchain_pin(key, next - from) else {
+            return Ok([])
+        }
+        list.push(
+            mut pins,
+            (at, evaluator.remote_test_client_plan.toolchain_pin_path(id), take pin),
+        )
+        list.push(mut packages, (clone(id), take key, next - from))
+    }
+    let compiler = std.hex.encode(prepared_run.compiler_digest(launcher))
+    match evaluator.remote_test_client_plan.pool_libraries(
+        inventory,
+        compiler,
+        standard,
+        packages,
+    ) {
+        Same => Ok(take pins),
+        Unknown => Ok([]),
+        OtherStandard(
+            held,
+        ) => Error(
+            "the remote test pool has another standard library: its inventory lists \(held), and this toolchain has std@1 \(standard.0) \(standard.1)",
+        ),
+    }
+}
+
+// Whether the pool still has the inventory that let a request pin its packages. A request can wait
+// minutes for its turn, and the operator removes the inventory before changing a worker.
+fn still_held(launcher: prepared_run.Launcher, inventory: Option[Bytes]) -> bool waits {
+    option.is_none(inventory) || prepared_run.pool_inventory(launcher) == inventory
+}
+
+// The request, with the pool inventory it relies on if it pins the toolchain packages. A request
+// that is not `pooled` goes to a named origin, which no inventory describes.
 fn remote_test(
     d: Dir,
     t: Dir,
@@ -1269,7 +1327,8 @@ fn remote_test(
     commands: List[table.Command],
     request: parse.Request,
     plan: evaluator.remote_test_client_plan.ClientPlan,
-) -> Result[Bytes, String] waits {
+    pooled: bool,
+) -> Result[(Bytes, Option[Bytes]), String] waits {
     if plan.failed
         || plan.test_cache != None
         || plan.store != None
@@ -1283,17 +1342,49 @@ fn remote_test(
             store = clone(opt.value)
         }
     }
-    let (frames, take member, standard) = captures(
-        d,
-        t,
-        launcher,
-        path,
-        compiler_flags_core.stored(store),
-        driver_call.Tests(true),
-    )?
-    let mut files: List[(String, Bytes)] = []
+    let (
+        planned,
+        take member,
+        standard,
+    ) = captures(d, t, launcher, path, compiler_flags_core.stored(store), driver_call.Tests(true))?
+    let (digest, size) = driver_call.standard_identity()
+    let library = std.hex.encode(digest)
+    let Some(
+        take standard_pin,
+    ) = evaluator.remote_test_client_plan.toolchain_pin("@store/\(library)", size) else {
+        return Error("invalid standard library identity")
+    }
+    let mut inventory = if pooled {
+        prepared_run.pool_inventory(launcher)
+    } else {
+        None
+    }
+    let mut pins: List[(u64, String, Bytes)] = []
+    if let Some(held) = view inventory {
+        pins = pool_pins(launcher, held, (take library, size), planned)?
+    }
+    if list.is_empty(pins) {
+        inventory = None
+    }
+    let frames = view planned.capture
+    let mut files: List[
+        (String, Bytes),
+    ] = [(clone(evaluator.remote_test_client_plan.STANDARD_PIN), take standard_pin)]
     let mut at = 0u64
     while at < list.len(frames) {
+        if let Some((_, path, pin)) = list.find(
+            pins,
+            fn(pinned: (u64, String, Bytes)) -> bool {
+                pinned.0 == at
+            },
+        ) {
+            let Some((_, _, next)) = driver.captured_header(frames, at) else {
+                return Error("invalid captured test file")
+            }
+            list.push(mut files, (clone(path), clone(pin)))
+            at = next
+            continue
+        }
         let Some((take name, take data, next)) = driver.captured_file(frames, at) else {
             return Error("invalid captured test file")
         }
@@ -1318,7 +1409,8 @@ fn remote_test(
         options: take options,
         files: take files,
     )
-    evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())
+    let raw = evaluator.remote_test_client_plan.upload(snapshot, driver_call.compiler_pin_bytes())?
+    Ok((take raw, take inventory))
 }
 
 fn test_output(data: Bytes, payload: Bytes) -> Result[render.Output, String] {
@@ -1354,7 +1446,9 @@ fn offload_test(
     request: parse.Request,
     plan: evaluator.remote_test_client_plan.ClientPlan,
 ) -> Option[render.Output] waits {
-    let Ok(take payload) = remote_test(d, t, launcher, commands, request, plan) else {
+    let Ok(
+        (take payload, inventory),
+    ) = remote_test(d, t, launcher, commands, request, plan, true) else {
         return None
     }
     let (scope, key) = compiler_flags_core.remote_test_key("", payload)
@@ -1383,6 +1477,9 @@ fn offload_test(
         }
     }
     let ask = scoped fn() -> Option[Bytes] waits {
+        if !still_held(launcher, inventory) {
+            return None
+        }
         match prepared_run.remote_call(launcher, "test", "", payload) {
             Ok((0, false, take data, _)) => Some(take data),
             _ => None,
@@ -1554,14 +1651,16 @@ fn send_remote(
         )
     }
     let mut turn: Option[HostFile] = None
+    let mut inventory: Option[Bytes] = None
     let prepared = if let Some(test) = view plan {
-        match remote_test(d, t, launcher, commands, local, test) {
-            Ok(
-                take raw,
-            ) => Ok((
-                compiler_flags_core.SendRemote((take raw, None)),
-                driver_call.unit_counts([], ""),
-            )),
+        match remote_test(d, t, launcher, commands, local, test, string.is_empty(origin)) {
+            Ok((take raw, take held)) => {
+                inventory = take held
+                Ok((
+                    compiler_flags_core.SendRemote((take raw, None)),
+                    driver_call.unit_counts([], ""),
+                ))
+            },
             Error(take why) => Error(take why),
         }
     } else {
@@ -1605,6 +1704,14 @@ fn send_remote(
                 return take out
             }
         }
+    }
+    // The workspace may have changed too, so the request cannot be made again unchecked.
+    if !still_held(launcher, inventory) {
+        return compiler_flags_core.blocked_remote_output(
+            role,
+            json,
+            "the remote test pool's libraries changed before the request was sent; run the command again",
+        )
     }
     let Ok(
         (status, false, take data, err),

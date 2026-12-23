@@ -2145,6 +2145,35 @@ compiler's digest does not cover it. So a request can pin the standard library b
 size of its capture, whether it pins packages or holds them whole, and one that pins a package must.
 A worker with another standard library refuses the request before it compiles anything.
 
+The client pins the standard library in every request, so a worker too old to read that pin refuses
+the request rather than run it unchecked. The client also pins the toolchain packages when all of
+these hold. Otherwise it sends every package whole.
+
+- The request names no explicit origin.
+- `client/compiler` records this compiler's digest. The listener refuses a request for any other
+  compiler before a worker starts.
+- `client/toolchain-pins` agrees on the standard library and on every one of those packages.
+
+The pool's operator writes `client/toolchain-pins`, and the client never does. It is ASCII of at most
+16 KiB, and every line ends in LF. The first line is `HIRTEST-PINS-1 COMPILER`, with the compiler's
+digest. Each other line is `NAME@MAJOR ROOT SIZE`: a toolchain package that every worker holds, its
+content root, and the length of its content in bytes. The line `std@1` is required, and has the
+SHA-256 and length of the standard library's capture. Digests are lowercase hex, and numbers are
+decimal without leading zeros. The lines are in byte order of `NAME@MAJOR` and none repeats. A file
+in any other form counts as absent.
+
+When that file lists another standard library, no request can suit the pool: `--remote` without an
+origin refuses before it sends anything and names both, and default offload runs the test on this
+machine.
+
+A pool can change these libraries and keep its compiler. The operator therefore removes the file
+before changing any worker and writes it once every worker has the new ones. The client reads it
+again immediately before it sends a request that pins packages. If it changed, `--remote` refuses with
+nothing sent, and default offload runs the test on this machine. A request already sent is never sent
+again: a worker with other libraries refuses it before it compiles anything.
+
+Every published, archive, Git and path dependency is always sent whole.
+
 It also carries the directories the selected tests read, when both of these hold:
 
 - the manifest declares each one as `ReadOnlyDir("PATH")`, for the tests or in the
