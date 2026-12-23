@@ -420,24 +420,6 @@ pub fn finish_build(
     Ok((take exe, take debug))
 }
 
-pub fn select_program(mut input: check.MemberInput, path: String) -> Result[(), String] {
-    if input.streams != 0 || !list.is_empty(input.dirs) {
-        return Error("cannot use configured grants with --entry")
-    }
-    let Some((module, name)) = string.rsplit_once(path, "/") else {
-        return Error("expected an entry definition path")
-    }
-    let pkg = view input.packages[int.widen(input.selected)].id
-    for u in input.units {
-        if u.package == input.selected && module == "\(pkg)/\(join_mod_slashes(u.module))" {
-            input.module = clone(u.module)
-            input.function = clone(name)
-            return Ok(())
-        }
-    }
-    Error("entry is outside the selected package: \(path)")
-}
-
 pub fn trusted_standard(data: Bytes) -> bool {
     !list.is_empty(data) && standalone.sha256_bytes(data) == standard_pin()
 }
@@ -644,11 +626,11 @@ pub fn compile_request(
     mut cache: WatchCheckCache,
     member: String,
     capture: Bytes,
-    std_bytes: Bytes,
+    take library: Library,
     take target: PackageTarget,
 ) -> PackageOutcome waits {
     let started = native.boundary()
-    let mut total = list.len(capture) + list.len(std_bytes)
+    let mut total = list.len(capture) + list.len(library.data)
     let mut census = false;
     let mut observe = false
     let mut charge_report: Option[String] = None
@@ -702,21 +684,32 @@ pub fn compile_request(
     let checking = option.is_none(view build)
     let mut tests = false
     let mut shared = no_shared_proofs(observe, started)
-    let mut reads = request_reads(cache, build, mut shared.sections)
+    let mut library = take library
+    library.room = MAX_REQUEST_BYTES - list.len(capture) - list.len(library.data)
+    library.shell = total - list.len(capture) - list.len(library.data)
+    if checking || option.is_some(view corpus) {
+        if let Some(take failed) = unpack_library(mut library) {
+            return take failed
+        }
+    }
+    let mut reads = if library.waits {
+        check.source_reads(false)
+    } else {
+        request_reads(cache, build, mut shared.sections)
+    }
     if checking {
-        match check.analysis_parent(mut reads, capture, member, std_bytes) {
+        match check.analysis_parent(mut reads, capture, member, library.data) {
             Error(why) => return input_refusal(root_hex, why),
             Ok(Some(take parent)) => {
                 match compile_input(
                     tools,
                     None,
-                    0,
                     mut cache,
                     member,
                     capture,
                     source_content,
                     take parent,
-                    std_bytes,
+                    mut library,
                     None,
                     None,
                     None,
@@ -744,56 +737,34 @@ pub fn compile_request(
     }
     let mut input = match (if let Some(take supplied) = take corpus {
         Ok(take supplied)
+    } else if library.waits {
+        check.member_awaiting_std(capture, member)
     } else {
         let blank = check.source_reads(false)
-        check.member_request_input(blank, mut reads, capture, member, std_bytes, tests, checking)
+        check.member_request_input(blank, mut reads, capture, member, library.data, tests, checking)
     }) {
         Ok(take x) => take x,
         Error(why) => return input_refusal(root_hex, why),
     }
-    if let Some(path) = requested {
-        if let Error(why) = select_program(mut input, path) {
-            return input_refusal(root_hex, why)
-        }
-    }
-    if limit != None {
-        input.root_limit = limit
-    }
-    // A built program's manifest `Exec` policy binds from the file it names.
-    let mut exec: Option[native.Grant] = None
     let mut grants = take given
-    if !checking {
-        match prepared_run.declared_host_exec(input.streams, mut grants) {
-            Ok(take g) => {
-                exec = take g
-            },
-            Error(why) => return input_refusal(root_hex, why),
-        }
-        if let Error(why) = native.approve_disclosures(mut input.bindings, mut grants) {
-            return input_refusal(root_hex, why)
-        }
-    }
-    if let Some((dir, _)) = dirs && list.is_empty(grants) {
-        if let (Some(policy), Some(image)) = (view input.bindings.exec, view build) {
-            match prepared_run.policy_file_grant(dir, policy, image.plan.triple) {
-                Ok(take g) => {
-                    exec = Some(take g)
-                },
-                Error(why) => return input_refusal(root_hex, why),
-            }
-        }
+    let exec = match request_grants(mut input, requested, limit, build, dirs, mut grants) {
+        Ok(take g) => take g,
+        Error(why) => {
+            // What the library refuses comes first.
+            let failed = join_library(mut library, mut input, mut reads, None, b"", capture, mut shared.sections)
+            return option.unwrap_or(take failed, input_refusal(root_hex, why))
+        },
     }
     let owner = check_owner(member, input)
     let outcome = compile_input(
         tools,
         dirs,
-        MAX_REQUEST_BYTES - list.len(capture) - list.len(std_bytes),
         mut cache,
         member,
         capture,
         source_content,
         take input,
-        std_bytes,
+        mut library,
         n_place,
         take charge_report,
         take build,
@@ -814,7 +785,7 @@ pub fn compile_request(
     keep_proofs(cache, owner, root_hex, mut shared)
     if checking {
         let saved = finish_save(take outcome, mut shared)
-        begun(compute_checked(take saved, capture, member, std_bytes), started)
+        begun(compute_checked(take saved, capture, member, library.data), started)
     } else {
         begun(take outcome, started)
     }
@@ -823,13 +794,12 @@ pub fn compile_request(
 fn compile_input(
     tools: Dir,
     dirs: Option[(Dir, Dir)],
-    shell_limit: u64,
     mut cache: WatchCheckCache,
     member: String,
     capture: Bytes,
     source_content: self_host.Content,
     take input: check.MemberInput,
-    standard: Bytes,
+    mut library: Library,
     n_place: Option[u64],
     take charge_report: Option[String],
     take build: Option[NativeBuild],
@@ -895,6 +865,10 @@ fn compile_input(
         None => None,
     }
     if required && revision == None {
+        let joined = join_library(mut library, mut input, mut next_reads, storage, pin, capture, mut shared.sections)
+        if let Some(take failed) = take joined {
+            return take failed
+        }
         return Failed(65, "hirsel: --code-store: cannot establish a trusted revision key")
     }
     let mut history: List[prepared_run.Revision] = []
@@ -935,7 +909,7 @@ fn compile_input(
             let keyed = prepared_run.artifact_key(
                 plan,
                 root_hex,
-                standard,
+                library_digest(library),
                 captured,
                 input,
                 grants,
@@ -997,6 +971,12 @@ fn compile_input(
                 if local_hit {
                     prepared_run.tally(store.workspace, clone(store.cache_rel), b"h")
                 }
+                if option.is_none(view restored) {
+                    let joined = join_library(mut library, mut input, mut next_reads, storage, pin, capture, mut sections)
+                    if let Some(take failed) = take joined {
+                        return take failed
+                    }
+                }
                 if option.is_none(view restored)
                     && release
                     && record
@@ -1019,7 +999,7 @@ fn compile_input(
                             store,
                             member,
                             capture,
-                            standard,
+                            library.data,
                             plan,
                         ),
                         _ => (None, None),
@@ -1033,14 +1013,25 @@ fn compile_input(
                     if let Some(take image) = take found {
                         let from = prepared_run.linked_runtime(tools, runtime.bytes, image)
                         if let Some(take digest) = take from {
-                            restored = Some((clone(want), take digest, None, None, take image))
+                            let read = unit_counts(input.units, root_hex)
+                            restored = Some((
+                                clone(want),
+                                take digest,
+                                None,
+                                (read.files, read.source_bytes),
+                                None,
+                                take image,
+                            ))
                         }
                     }
                 }
                 if let Some(take art) = take restored {
                     let mut counts = unit_counts(input.units, root_hex)
                     counts.std_prelowered = true
-                    let (_, take digest, take reach, _, take binary) = take art
+                    let (_, take digest, take reach, read, _, take binary) = take art
+                    let (files, source_bytes) = read
+                    counts.files = files
+                    counts.source_bytes = source_bytes
                     counts
                         .native_artifact = Some(compiler_flags_core.NativeArtifact(
                         plan: clone(plan),
@@ -1066,7 +1057,7 @@ fn compile_input(
                     && plan.runtime_path == None
                     && !runtime.fault_runtime
                     && visits == None {
-                    component = check.component(input, capture, standard, MAX_REQUEST_BYTES)
+                    component = check.component(input, capture, library.data, MAX_REQUEST_BYTES)
                     if let Some(part) = view component {
                         if let Some(
                             take hit,
@@ -1079,7 +1070,7 @@ fn compile_input(
                             source_content,
                             part,
                             runtime.bytes,
-                            shell_limit,
+                            library.room,
                             input.units,
                             root_hex,
                             plan,
@@ -1109,6 +1100,10 @@ fn compile_input(
                 }
             }
         }
+    }
+    let joined = join_library(mut library, mut input, mut next_reads, storage, pin, capture, mut sections)
+    if let Some(take failed) = take joined {
+        return take failed
     }
     if option.is_some(view storage) && revision != None {
         list.push(mut ends, ("restore", compile_stats.instant(mut sections)))
@@ -1497,7 +1492,7 @@ fn compile_input(
             Ok(take pair) => take pair,
             Error(take why) => return Failed(65, take why),
         }
-        if list.len(live) > shell_limit {
+        if list.len(live) > library.room {
             return Failed(64, "package capture exceeds request limit")
         }
         if selected.fault_runtime
@@ -1546,7 +1541,7 @@ fn compile_input(
         if let Error(_) = std.file.read(tools, mut live, "tasks-shell") {
             return Failed(65, "cannot read staged Tasks shell")
         }
-        if list.len(live) > shell_limit {
+        if list.len(live) > library.room {
             return Failed(64, "package capture exceeds request limit")
         }
         if standalone.sha256_bytes(live) != pin {
@@ -1768,6 +1763,7 @@ fn compile_input(
                                 Some(r) => Some((r.bodies, r.declarations)),
                                 None => None,
                             },
+                            (counts.files, counts.source_bytes),
                             take published,
                             clone(image),
                         ))
