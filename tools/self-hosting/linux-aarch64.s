@@ -10,6 +10,25 @@
 .equ CACHE_FULL, 512
 .equ CACHE_LIMIT, 33554432
 
+// openat2(x0, x1, x2, x3). A rename anywhere can interrupt a link's `..`
+// with EAGAIN, so try again a bounded number of times.
+.macro open_beneath
+    sub sp, sp, #16
+    mov x8, #64
+    stp x0, x8, [sp]
+.Lbeneath_again\@:
+    ldr x0, [sp]
+    mov x8, #437
+    svc #0
+    cmn x0, #11
+    b.ne .Lbeneath_done\@
+    ldr x8, [sp, #8]
+    sub x8, x8, #1
+    str x8, [sp, #8]
+    cbnz x8, .Lbeneath_again\@
+.Lbeneath_done\@:
+    add sp, sp, #16
+.endm
 .macro finish
     mov x1, #0
     ret
@@ -1277,8 +1296,7 @@
     b .Lstat_read
 .Lstat_nested:
     mov x3, #24
-    mov x8, #437
-    svc #0
+    open_beneath
     tbnz x0, #63, .Lstat_read
     mov x10, x0
     mov x1, x9
@@ -1403,8 +1421,7 @@
     strb wzr, [x1, x6]
     mov x3, #24
     mov x13, x0
-    mov x8, #437
-    svc #0
+    open_beneath
     // On kernels without openat2 a validated single component can
     // be opened relative to the granted fd without following links.
     cmn x0, #38
@@ -3148,8 +3165,7 @@
     mov w0, w19
     mov x1, sp
     mov x3, #24
-    mov x8, #437                     // openat2
-    svc #0
+    open_beneath
     cmn x0, #20                      // -ENOTDIR -> -EACCES
     b.eq .Lde_denied
     tbnz x0, #63, .Lde_done
@@ -3332,7 +3348,7 @@
     finish
 
 // dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
-// umask) write-only handle beneath a writable Dir without following any symlink.
+// umask) write-only handle beneath a writable Dir. O_EXCL never follows a final link.
 .macro create_beneath mode
     tbnz x0, #32, .Ldenied\@
     mov w0, w0
@@ -3344,7 +3360,7 @@
     movk x11, #0x0008, lsl #16       // | O_CLOEXEC (0x80000)
     mov x12, #\mode                  // subject to umask
     stp x11, x12, [sp]
-    mov x3, #14                      // RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov x3, #10                      // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
     str x3, [sp, #16]
     mov x2, sp
     sub sp, sp, #4096
@@ -3373,8 +3389,7 @@
     b.lo 5f
     strb wzr, [x1, x6]
     mov x3, #24
-    mov x8, #437
-    svc #0
+    open_beneath
     add sp, sp, #4096
     add sp, sp, #32
     tbnz x0, #63, .Ldone\@
@@ -3505,8 +3520,7 @@
     mov x1, \buffer
     mov x2, sp
     mov x3, #24
-    mov x8, #437
-    svc #0
+    open_beneath
     tbnz x0, #63, \fail
     mov \parent, x0
 .Lparent_kept\@:

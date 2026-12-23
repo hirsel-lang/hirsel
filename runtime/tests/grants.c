@@ -291,7 +291,9 @@ static byte root(void *ctx, word *cfg, byte *out) {
     hirsel_buffer denied[] = {BUFFER("../outside"),BUFFER("/outside"),BUFFER("alias"),BUFFER("hard"),BUFFER("data\0suffix")};
     for (size_t i=0;i<sizeof denied/sizeof *denied;i++) {
         assert(hirsel_core_host_op(ctx,0,g[2],&denied[i],1,0).error);
-        assert(hirsel_core_host_stat(ctx,46,g[2],&denied[i],0,0).outcome.error);
+        hirsel_stat_outcome named = hirsel_core_host_stat(ctx,46,g[2],&denied[i],0,0);
+        if (i == 2 && !no_beneath) assert(!named.outcome.error && named.outcome.kind == 2 && named.outcome.value == 10);
+        else assert(named.outcome.error);
     }
     hirsel_buffer source=BUFFER("source"), guest=BUFFER("guest");
     const hirsel_publication_grant *installed=&__hirsel_publication_grant_v1;

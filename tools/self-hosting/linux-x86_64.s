@@ -29,6 +29,26 @@
 .Lgrant_error:
     finish
 
+# openat2(edi, rsi, rdx, r10). A rename anywhere can interrupt a link's `..`
+# with EAGAIN, so try again a bounded number of times.
+.macro open_beneath
+    sub rsp, 8
+    mov ecx, 64
+    mov [rsp], rcx
+.Lbeneath_again\@:
+    mov eax, 437
+    syscall
+    cmp rax, -11
+    jne .Lbeneath_done\@
+    mov rcx, [rsp]
+    sub rcx, 1
+    mov [rsp], rcx
+    test rcx, rcx
+    jne .Lbeneath_again\@
+.Lbeneath_done\@:
+    add rsp, 8
+.endm
+
 # A relative path below the frame at rsp: no NUL, and no empty, "." or ".." component.
 # A register passed as nested becomes 1 when the path has more than one component.
 .macro beneath_path denied, long, nested
@@ -134,8 +154,7 @@
     mov rdx, rbp
     sub rdx, 24
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Ldone
     cmp r8, 8
@@ -263,8 +282,7 @@
     mov rdx, rbp
     sub rdx, 24
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Lstat_done
     mov edi, eax
@@ -1596,8 +1614,7 @@
     mov edi, r9d
     lea rdx, [rbp-24]
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js \fail
     mov [rbp-\fd], rax
@@ -1797,8 +1814,7 @@
     mov rsi, rsp
     lea rdx, [rbp-24]
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Lmkdir_done
     mov r9, rax
@@ -2302,8 +2318,7 @@
     mov rsi, rsp
     lea rdx, [rbp-24]
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     cmp rax, -20
     je .Lentries_denied
     test rax, rax
@@ -4060,7 +4075,7 @@
     syscall
 
 # dir_create_private(dir, path) atomically creates an owner-only (0600) write-only
-# file beneath a writable Dir without following any symlink (O_CREAT|O_EXCL, 0600).
+# file beneath a writable Dir (O_CREAT|O_EXCL, 0600). O_EXCL never follows a final link.
 .section .text.dir_create_private,"ax"
     push rbp
     mov rbp, rsp
@@ -4072,13 +4087,12 @@
     mov edi, edi
     mov QWORD PTR [rbp-24], 0x800c1  # O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
     mov QWORD PTR [rbp-16], 384      # 0600, subject to umask
-    mov QWORD PTR [rbp-8], 14        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
     beneath_path .Lcp_denied, .Lcp_long
     mov rdx, rbp
     sub rdx, 24
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Lcp_done
     mov rdx, 0x200000000
@@ -4096,7 +4110,7 @@
     finish
 
 # dir_create_readonly(dir, path) atomically creates a read-only (0444, subject to
-# umask) write-only handle beneath a writable Dir without following any symlink.
+# umask) write-only handle beneath a writable Dir. O_EXCL never follows a final link.
 .section .text.dir_create_readonly,"ax"
     push rbp
     mov rbp, rsp
@@ -4108,13 +4122,12 @@
     mov edi, edi
     mov QWORD PTR [rbp-24], 0x800c1  # O_CLOEXEC | O_WRONLY | O_CREAT | O_EXCL
     mov QWORD PTR [rbp-16], 292      # 0444, subject to umask
-    mov QWORD PTR [rbp-8], 14        # RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
     beneath_path .Lcr_denied, .Lcr_long
     mov rdx, rbp
     sub rdx, 24
     mov r10d, 24
-    mov eax, 437
-    syscall
+    open_beneath
     test rax, rax
     js .Lcr_done
     mov rdx, 0x200000000

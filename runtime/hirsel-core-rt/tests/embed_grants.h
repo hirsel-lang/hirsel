@@ -18,6 +18,66 @@ _Static_assert(sizeof(EmbedInputs) == 72 && sizeof(InputDir) == 24, "v4 input AB
 #define TEXT(s) (Buffer){(byte *)(s),sizeof(s)-1,0}
 #define BASE_GRANTS "Clock\nRandom\nTelemetry\nTasks\nStderr\nNet=Connect 127.0.0.1/32 1-1"
 
+// One nested path through every path operation. want is the error of a read, and change that
+// of a change. rename_dir takes no symlink whatever the grant.
+static void linked_name(void *ctx, word dir, const char *link, word want, word change) {
+    char path[5][64];
+    Buffer name[5];
+    static const char *leaf[] = {"inner","nest","made","file","moved"};
+    for (int i = 0; i < 5; ++i) {
+        int n = snprintf(path[i],sizeof path[i],"%s/%s",link,leaf[i]);
+        name[i] = (Buffer){(byte *)path[i],(word)n,0};
+    }
+    enum { INNER, NEST, MADE, FILE_, MOVED };
+    assert((uint32_t)hirsel_core_host_stat(ctx,46,dir,&name[INNER],0,0).outcome.error == want);
+    Outcome r = hirsel_core_host_op(ctx,0,dir,&name[INNER],0,0);
+    assert((uint32_t)r.error == want && (want || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error));
+    assert((uint32_t)hirsel_core_host_op(ctx,43,dir,&name[NEST],0,0).error == want);
+    assert((uint32_t)hirsel_core_host_op(ctx,44,dir,&name[NEST],0,0).error == want);
+    assert((uint32_t)hirsel_core_host_op(ctx,6,dir,&name[MADE],0,0).error == change);
+    r = hirsel_core_host_op(ctx,0,dir,&name[FILE_],3,0);
+    assert((uint32_t)r.error == change && (change || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error));
+    assert((uint32_t)hirsel_core_host_rename(ctx,dir,&name[FILE_],&name[MOVED],0).error == change);
+    assert((uint32_t)hirsel_core_host_rename_dir(ctx,dir,&name[NEST],&name[FILE_],0).error == 2);
+    assert((uint32_t)hirsel_core_host_op(ctx,8,dir,&name[MOVED],0,0).error == change);
+    assert((uint32_t)hirsel_core_host_op(ctx,9,dir,&name[MADE],0,0).error == change);
+}
+
+static void linked_names(void *ctx, word dir, bool writable) {
+    static const char *in[] = {"in","chain","sub/self"}, *out[] = {"up","back","dip","loop"};
+    for (int i = 0; i < 3; ++i) linked_name(ctx,dir,in[i],0,writable ? 0 : 2);
+    for (int i = 0; i < 4; ++i) linked_name(ctx,dir,out[i],2,2);
+    Buffer final = TEXT("in");
+    assert((uint32_t)hirsel_core_host_op(ctx,43,dir,&final,0,0).error == 2);
+    assert((uint32_t)hirsel_core_host_op(ctx,44,dir,&final,0,0).error == 2);
+}
+
+// Links that stay inside root, then ones that leave it.
+static void link_tree(const char *root, bool make) {
+    static const char *links[][2] = {{"in","sub"},{"chain","in"},{"sub/self","../sub"},{"up","../away"},
+                                     {"loop","loop"},{"dip",NULL},{"back",NULL}};
+    char *full = realpath(root,NULL), text[4096];
+    int home = open(".",O_RDONLY|O_DIRECTORY);
+    assert(full && home >= 0 && !chdir(root));
+    if (make) {
+        assert(!mkdir("sub",0700) && !mkdir("sub/nest",0700) && !mkdir("../away",0700) && !mkdir("../away/nest",0700));
+        int a = open("sub/inner",O_CREAT|O_EXCL|O_WRONLY,0600), b = open("../away/inner",O_CREAT|O_EXCL|O_WRONLY,0600);
+        assert(a >= 0 && b >= 0 && !close(a) && !close(b));
+        for (int i = 0; i < 5; ++i) assert(!symlink(links[i][1],links[i][0]));
+        snprintf(text,sizeof text,"../%s/sub",root);
+        assert(!symlink(text,"dip"));
+        snprintf(text,sizeof text,"%s/sub",full);
+        assert(!symlink(text,"back"));
+    } else {
+        for (int i = 0; i < 7; ++i) assert(!unlink(links[i][0]));
+        // Each removal also shows that nothing else was left or taken.
+        assert(!unlink("sub/inner") && !rmdir("sub/nest") && !rmdir("sub"));
+        assert(!unlink("../away/inner") && !rmdir("../away/nest") && !rmdir("../away"));
+    }
+    assert(!fchdir(home) && !close(home));
+    free(full);
+}
+
 static unsigned entered;
 static byte grant_entry(void *ctx, word *cfg, byte *out) {
     ++entered;
@@ -42,6 +102,8 @@ static byte grant_entry(void *ctx, word *cfg, byte *out) {
     if (typed) {
         assert(hirsel_core_host_op(ctx,6,g[1],&marker,0,0).error == 2);
         assert(!hirsel_core_host_op(ctx,6,g[2],&marker,0,0).error);
+        if (entered == 2) linked_names(ctx,g[1],false);
+        else linked_names(ctx,g[0],true);
         int restart = entered == 3;
         assert(hirsel_core_args_len(ctx,g[9]) == (restart ? 1u : 2u));
         Buffer *arg = hirsel_core_args_get(ctx,g[9],0);
@@ -145,14 +207,18 @@ static void embed_grants(void) {
     env[1][0] = SPAN("SELECTED");
     assert(hirsel_embed_v4_start(&cfg,&gen,&report) == 2 && !gen && entered == 1);
     env[1][0] = SPAN("BINARY");
+    link_tree("data",true);
     assert(!hirsel_embed_v4_start(&cfg,&gen,&report) && gen && entered == 2);
     assert(!hirsel_embed_v4_stop(gen,&report) && !rmdir("cache/created"));
+    link_tree("data",false);
+    link_tree("store",true);
     inputs.argc = 1;
     args[0] = SPAN("restart");
     inputs.envc = 0;
     secrets[0][1] = SPAN("replacement");
     assert(!hirsel_embed_v4_start(&cfg,&gen,&report) && gen && entered == 3);
     assert(!hirsel_embed_v4_stop(gen,&report) && !rmdir("cache/created"));
+    link_tree("store",false);
     assert(!close(data) && !close(root));
     assert(!rmdir("store") && !rmdir("data") && !rmdir("cache"));
     free(grants);

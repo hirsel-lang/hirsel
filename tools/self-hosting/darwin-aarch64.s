@@ -1064,7 +1064,8 @@
 2:  ldp x29, x30, [sp], #16
     finish
 
-// dir_stat(dir, path, stat) describes a final link itself and refuses any other link.
+// dir_stat(dir, path, stat) describes a final link itself. The kernel follows an earlier
+// link only while it stays beneath dir.
 .section .text.dir_stat,"ax"
     keep 19
     stp x29, x30, [sp, #-16]!
@@ -1099,7 +1100,7 @@
     b.lo 5f
     strb wzr, [x1, x6]
     mov x2, x19
-    mov w3, #0x800                  // AT_SYMLINK_NOFOLLOW_ANY
+    mov w3, #0x2020                 // AT_RESOLVE_BENEATH | AT_SYMLINK_NOFOLLOW
     bl fstatat
     add sp, sp, #4096
     cbnz w0, .Lds_errno
@@ -1223,7 +1224,8 @@
     mov w19, w0
     mov x20, x2
     and x21, x0, #0x100000000
-    movz w22, #0x2100, lsl #16      // O_CLOEXEC | O_NOFOLLOW_ANY
+    movz w22, #0x1100               // O_RESOLVE_BENEATH | O_NOFOLLOW
+    movk w22, #0x0100, lsl #16      // O_CLOEXEC
     mov x23, #0
     cbz x20, .Ldo_path
     cmp x20, #8
@@ -1258,7 +1260,7 @@
     add w22, w22, #0x202            // O_RDWR | O_CREAT
     b .Ldo_path
 .Ldo_dir:
-    movz w22, #0x6110, lsl #16      // O_SEARCH | O_CLOEXEC | O_NOFOLLOW_ANY
+    movk w22, #0x4110, lsl #16      // O_SEARCH | O_CLOEXEC | O_DIRECTORY
     b .Ldo_path
 .Ldo_regular:
     add w22, w22, #4                // O_NONBLOCK
@@ -2492,13 +2494,13 @@
     b.lo .Lde_denied
     strb wzr, [sp, x6]
 .Lde_open:
-    // O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY | O_RESOLVE_BENEATH = 0x21101000
+    // O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW | O_RESOLVE_BENEATH = 0x01101100
     sub sp, sp, #16
     str xzr, [sp]
     mov w0, w19
     add x1, sp, #16
-    movz w2, #0x1000
-    movk w2, #0x2110, lsl #16
+    movz w2, #0x1100
+    movk w2, #0x0110, lsl #16
     bl openat
     add sp, sp, #16
     tbnz w0, #31, .Lde_open_errno

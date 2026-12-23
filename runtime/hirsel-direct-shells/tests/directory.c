@@ -1121,8 +1121,8 @@ static void nested_names(Word ctx, Word dir, Word ro) {
     Buffer nested = {"full/leaf/ref", 13, 0}, text = {"main", 4, 0}, buf = {bytes, 0, sizeof bytes};
     Buffer fresh = {"full/leaf/new", 13, 0}, missing[] = {{"full/none", 9, 0}, {"none/ref", 8, 0}};
     Buffer link = {"full/leaf/link", 14, 0}, tmp = {(char[64]){"full/leaf/t"}, 11, 64};
-    Buffer refused[] = {{"door/safe", 9, 0}, {"full/up/safe", 12, 0}, {"full/leaf/up/ref", 16, 0},
-                        {"../outside/safe", 15, 0}, {"full/../kept", 12, 0}, {"full/..", 7, 0},
+    Buffer inside = {"full/leaf/up/ref", 16, 0};
+    Buffer refused[] = {{"door/safe", 9, 0}, {"full/up/safe", 12, 0}, {"../outside/safe", 15, 0}, {"full/../kept", 12, 0}, {"full/..", 7, 0},
                         {"/tmp", 4, 0}, {"full//inner", 11, 0}, {"full/./inner", 12, 0}, {"full/", 5, 0},
                         {"full/in\0er", 10, 0}, {"kept/x", 6, 0}, {"..", 2, 0}, {"", 0, 0}};
     unsigned fds = count_open_fds();
@@ -1143,7 +1143,8 @@ static void nested_names(Word ctx, Word dir, Word ro) {
         stat = hirsel_core_host_stat(ctx, 46, views[v], &link, 0, 0);
         assert(!stat.outcome.error && stat.outcome.kind == 2);
         denied(hirsel_core_host_op(ctx, 0, views[v], &link, 0, 0));
-        file = ok(hirsel_core_host_op(ctx, 0, views[v], &nested, 0, 0));
+        assert(hirsel_core_host_stat(ctx, 46, views[v], &inside, 0, 0).inode == st.st_ino);
+        file = ok(hirsel_core_host_op(ctx, 0, views[v], v ? &nested : &inside, 0, 0));
         buf.len = 0;
         assert(ok(hirsel_core_host_op(ctx, 1, file, &buf, 0, 0)) == 4 && !memcmp(bytes, "main", 4));
         ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
