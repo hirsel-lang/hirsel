@@ -38,6 +38,8 @@ typedef struct { Outcome outcome; Word input, output, err; } Process;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_cancel(Word, Word);
+extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
 extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
                                       uint8_t, uint16_t, uint16_t, Word);
@@ -100,7 +102,7 @@ static Outcome start(Word ctx, uint8_t mode, const char *program, Options o, Wor
     Command c = {&name, &lists[0], !o.clean, &lists[1], &lists[2], &cwd,
                  {o.in, o.out, o.err}, o.foreground, {9, 9, 9}};
     Outcome r = hirsel_core_host_io(ctx, 253, 28, (Word)&c, mode, 0);
-    if (!r.error) memcpy(pipes, c.pipes, sizeof c.pipes);
+    if (!r.error && !r.status) memcpy(pipes, c.pipes, sizeof c.pipes);
     else assert(c.pipes[0] == 9 && c.pipes[1] == 9 && c.pipes[2] == 9);
     return r;
 }
@@ -266,8 +268,23 @@ static void idle(Word ctx) {
     hirsel_core_media_drop(ctx, second);
 }
 
+static uint8_t cancelled_start(Word ctx, Word *out, Word *arg) {
+    (void)out;
+    Outcome r = start(ctx, SHELL, "touch effect", (Options){0}, (Word *)*arg);
+    assert(r.status == 1);
+    return r.status;
+}
+
 static void lifetime(Word ctx) {
-    Word pipes[3];
+    Word pipes[3], at = (Word)pipes, value;
+    Layout word = {{8, 8, 8, 0}, {8, 8, 8, 0}};
+    Spawn task = hirsel_core_spawn(ctx, 10, 65536, &at, cancelled_start, word, 0);
+    assert(task.task && !task.status);
+    hirsel_core_cancel(ctx, task.task);
+    Join j = hirsel_core_join(ctx, task.task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    assert(waitpid(-1, NULL, WNOHANG) == -1 && errno == ECHILD);
     Word proc = ok(start(ctx, PATH, "/bin/sleep", (Options){.args = {"100"}, .in = DISCARD}, pipes));
     assert(hirsel_core_exec_wait(ctx, proc, 1, 3, now() + 20000000, 0).error == 2);
     ok(hirsel_core_exec_signal(ctx, proc, 1, 0));

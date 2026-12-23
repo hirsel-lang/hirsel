@@ -169,7 +169,7 @@ static uint8_t pending(Word ctx, Word *result, Word *input) {
     Ip ip;
     Buffer buf = {&ip, 0, 1}, name = text("cancel.test");
     Outcome r = hirsel_core_host_resolve(ctx, *input, &name, &buf, 0, 0, 0, 0);
-    assert(r.status == 1 && !buf.len);
+    assert(!buf.len && (r.status == 1 || (!r.status && r.error == 7)));
     return r.status;
 }
 
@@ -194,13 +194,16 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(lookup(ctx, 2, "over.test", &buf).error == (8 | (Word)EPROTO << 32));
     assert(lookup(ctx, 2, "short.test", &buf).error == (8 | (Word)EIO << 32));
     Value word = {8,8,8,0};
-    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &wide, pending, (Layout){word,word}, 0);
-    assert(s.task && !s.status && hirsel_core_direct_yield(ctx));
-    hirsel_core_cancel(ctx, s.task);
-    Word value;
-    Join j = hirsel_core_join(ctx, s.task, &value, 0);
-    assert(!j.status && j.kind == 2 && j.causes);
-    hirsel_core_causes_drop(j.causes);
+    // The launcher sees one request: the first cancel arrives before issue.
+    for (int issued = 0; issued < 2; ++issued) {
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &wide, pending, (Layout){word,word}, 0);
+        assert(s.task && !s.status && (!issued || hirsel_core_direct_yield(ctx)));
+        hirsel_core_cancel(ctx, s.task);
+        Word value;
+        Join j = hirsel_core_join(ctx, s.task, &value, 0);
+        assert(!j.status && j.kind == (issued ? 0 : 2) && (j.causes == 0) == issued);
+        if (j.causes) hirsel_core_causes_drop(j.causes);
+    }
     assert(ok(lookup(ctx, 2, "empty.test", &buf)) == 0 && !buf.len);
     assert(ok(lookup(ctx, 2, "2001:DB8::1", &buf)) == 1 && buf.len == 1);
     assert(ip.tag == 1 && ip.v6[0] == 0x2001 && ip.v6[7] == 1);

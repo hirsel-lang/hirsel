@@ -119,6 +119,29 @@ static Word reply(Word ctx, Word port, Word call, Word tag, Word a) {
     return ok(hirsel_core_port_reply(ctx, port, call, tag, a, 0,0,0,0,0,0));
 }
 
+typedef struct { Word op, key; } Issue;
+
+static uint8_t issue(Word ctx, Word *out, Word *arg) {
+    (void)out;
+    Issue *i = (Issue *)*arg;
+    char data[4] = "abc";
+    Buffer buf = {data,0,sizeof data}, bytes = {data,3,0}, none = {0};
+    Outcome r = i->op == 0 ? launch(ctx,i->key,"echo",7).outcome
+        : i->op == 1 ? recv_bytes(ctx,i->key,&buf,4) : send_bytes(ctx,i->key,&bytes,&none);
+    if (r.status != 1) fprintf(stderr,"cancelled entry %lu: status %u error %lu\n",i->op,r.status,r.error);
+    assert(r.status == 1 && !buf.len);
+    return r.status;
+}
+
+static void cancelled_entry(Word ctx, Word op, Word key) {
+    Issue i = {op,key};
+    Word task = start(ctx,issue,(Word)&i), value;
+    hirsel_core_cancel(ctx,task);
+    Join j = hirsel_core_join(ctx,task,&value,0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+}
+
 static Word clock_hand;
 static uint8_t serve(Word ctx, Word *out, Word *in) {
     Word port = *in, call = next(ctx,port,0,4);
@@ -376,9 +399,12 @@ static uint8_t live(Word ctx, Word cfg, Word out) {
     assert(!rename("exec-helper","exec-helper.real"));
     refused(launch(ctx,14,"echo",7),ENOENT);
     assert(!rename("exec-helper.real","exec-helper"));
+    cancelled_entry(ctx,0,14);
     no_children();
     Process p = launch(ctx,14,"echo",7);
     Word proc = ok(p.outcome);
+    cancelled_entry(ctx,1,p.output);
+    cancelled_entry(ctx,2,p.input);
     assert(hirsel_core_exec_wait(ctx,proc,1,3,deadline()+1000000,0).error == 2);
     Word wait = start(ctx,wait_task,proc), read = start(ctx,read_task,p.output);
     assert(hirsel_core_direct_yield(ctx) && hirsel_core_direct_yield(ctx));
