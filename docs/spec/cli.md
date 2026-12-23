@@ -1010,11 +1010,17 @@ fields:
 | `root` | The content root of the checked program. |
 | `files` | The number of source files the request read. |
 | `checked_definitions` | The number of definitions checked in the sources, including checks answered from cache. |
-| `rechecked` | The number of bodies recomputed on this request. |
+| `rechecked` | The number of bodies recomputed by the run that made this report. |
+| `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. Every other field describes the run that made the report. |
 | `source_bytes` | The total size of the source files in bytes. |
 | `image` | The identity of the library image the request loaded with `--image`, or null. |
 | `native` | Null. `check` builds nothing. |
 | `reachable` | Null. `check` does not walk a program from an entry. |
+
+An ordinary `check` of sources the same compiler has already checked reuses that report, whether it
+accepted or refused the package. A request with `--entry`, `--metrics`, `--report-phases`,
+`--self-profile`, `--generate-trace` or a `--set` root limit always runs, and so does one after a
+check that could not finish.
 
 Refusals, compiler gaps and resource limits appear in top-level `diagnostics`.
 The envelope's `next` lists deduplicated `explain` actions for catalogued rules
