@@ -160,6 +160,103 @@ fn test_parts(laws: List[Law], needs: List[String]) -> List[List[Law]] {
     parts
 }
 
+const METRICS: String = "target/hirsel-ci/dev-metrics.json"
+
+// Where one command spent its time, and whether it built its test binary or reused it. A reused
+// binary still executes its tests; only `reused` in the tally counts recorded passes.
+fn work_done(metrics: String) -> Result[String, String] {
+    region r {
+        let doc = std.json.parse(r, metrics) ?=> |_| "invalid metrics"
+        let Ok(Arr(phases)) = std.json.array_field(doc, "phases") else {
+            return Error("metrics without phases")
+        }
+        let mut out = string.new()
+        if let Ok(Arr(caches)) = std.json.array_field(doc, "cache") {
+            for row in caches {
+                if std.json.text_field(row, "cache") == Ok("test_binary") {
+                    let hits = std.json.u64_field(row, "hits") ?=> |_| "metrics without binary hits"
+                    string.push(
+                        mut out,
+                        if hits > 0 {
+                            " binary=reused"
+                        } else {
+                            " binary=built"
+                        },
+                    )
+                }
+            }
+        }
+        for row in phases {
+            let name = std.json.text_field(row, "name") ?=> |_| "metrics phase without a name"
+            let ns = std.json.u64_field(row, "ns") ?=> |_| "metrics phase without a time"
+            if ns >= 100000000 {
+                string.push(mut out, " \(name)=\(ns / 1000000000).\(ns / 100000000 % 10)s")
+            }
+        }
+        Ok(take out)
+    }
+}
+
+fn measured(words: List[String]) -> List[String] {
+    let mut out = clone(words)
+    list.push(mut out, "--metrics")
+    list.push(mut out, clone(METRICS))
+    out
+}
+
+// Runs one command that writes METRICS. An earlier command's file must not describe this one.
+fn measured_report(h: Host, words: List[String]) -> Result[String, Stop] waits {
+    let _ = std.file.remove(h.root, METRICS)
+    native_report(h, words)
+}
+
+fn work_line(h: Host) -> Result[String, Stop] waits {
+    let raw = read_text(h.root, METRICS) ?=> |why| Failed(why)
+    Ok(work_done(raw) ?=> |why| Failed(why))
+}
+
+// The working tree as its difference from the fixed base. Each changed file's line names its mode and
+// content, so an edit or a rebase during the run gives another digest and a mere commit does not.
+fn candidate(h: Host, base: String) -> Result[String, String] waits {
+    let change = capture(
+        h,
+        "git",
+        [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-renames",
+            "--full-index",
+            "--irreversible-delete",
+            "-U0",
+            clone(base),
+            "--",
+        ],
+    )?
+    Ok(sha256.hex(change))
+}
+
+// A run passes only when each required test has one verdict from it.
+fn conclusion(
+    required: u64,
+    total: Tally,
+    failed: List[String],
+    gaps: List[String],
+) -> Result[(), String] {
+    if !list.is_empty(failed) {
+        return Error("development checks failed: \(joined(failed))")
+    }
+    if !list.is_empty(gaps) {
+        return Error("development evidence is incomplete")
+    }
+    if total.executed + total.reused != required {
+        return Error(
+            "\(total.executed + total.reused) of \(required) required tests have a verdict",
+        )
+    }
+    Ok(())
+}
+
 fn run_laws(
     h: Host,
     g: Graph,
@@ -237,16 +334,16 @@ fn run_laws(
         if pending > 0 {
             list.push(mut words, "--refusals")
         }
-        let words = test_words(g, p, root, words)
+        let words = measured(test_words(g, p, root, words))
         let report = if exec == "" {
-            native_report(h, words)?
+            measured_report(h, words)?
         } else {
-            exec_checked(h, p, options.execs, words, exec_unchanged, native_report)?
+            exec_checked(h, p, options.execs, words, exec_unchanged, measured_report)?
         }
         let tally = development_verdict(report, part, pending) ?=> |why| Failed(why)
         pending = 0
         step(
-            h, "passed executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)",
+            h, "passed executed=\(tally.executed) reused=\(tally.reused) refusals=\(tally.refusals)\(work_line(h)?)",
         )?
         total.executed += tally.executed
         total.reused += tally.reused
@@ -317,7 +414,8 @@ fn check_package(
         list.push(mut words, "--timeout")
         list.push(mut words, clone(limit))
         step(h, "hirsel \(joined(words))")?
-        let _ = native_report(h, words)?
+        let _ = measured_report(h, measured(words))?
+        step(h, "checked\(work_line(h)?)")?
     }
     Ok(())
 }
@@ -366,6 +464,9 @@ fn development(
         ["diff", "--merge-base", "--no-renames", "--name-only", "-z", clone(base), "--"],
     )?
     show(h, "base \(base) changed=\(list.len(changes))")?
+    let head = base_commit(h, "HEAD")?
+    let bound = candidate(h, base)?
+    show(h, "candidate \(head) tree \(bound)")?
     let version = version_report(h)
     match kit_identity(version) {
         Some(kit) => show(h, "kit \(kit.commit) \(kit.compiler)")?,
@@ -597,14 +698,13 @@ fn development(
             list.push(mut failed, "kit")
         }
     }
+    if candidate(h, base)? != bound {
+        show(h, "fail candidate: the checkout changed during the run, so no line above covers it")?
+        list.push(mut failed, "candidate")
+    }
+    let required = list.len(planned)
     show(
-        h, "dev executed=\(total.executed) reused=\(total.reused) refusals=\(total.refusals) failed=\(list.len(failed)) uncovered=\(list.len(gaps)) untracked=\(untracked)",
+        h, "dev required=\(required) executed=\(total.executed) reused=\(total.reused) unproved=\(required - total.executed - total.reused) refusals=\(total.refusals) failed=\(list.len(failed)) uncovered=\(list.len(gaps)) untracked=\(untracked)",
     )?
-    if !list.is_empty(failed) {
-        return Error("development checks failed: \(joined(failed))")
-    }
-    if !list.is_empty(gaps) {
-        return Error("development evidence is incomplete")
-    }
-    Ok(())
+    conclusion(required, total, failed, gaps)
 }

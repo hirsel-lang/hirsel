@@ -195,6 +195,14 @@ row naming one is reported as uncovered.
 * Tests without parameters run without grants, so Hirsel can reuse a recorded pass. Its key covers
   the retained code, toolchain, target, grants and limits. An unrelated rebase keeps the pass and a
   changed input does not. There is no other result cache. Tests with parameters always execute.
+* A run prints its `candidate`: `HEAD` and a SHA-256 digest of the difference between `BASE` and the
+  tracked working tree. It computes the digest again at the end, and fails if the tree changed
+  meanwhile. A commit that keeps the same files does not change it. Nothing carries over from an earlier run but Hirsel's own recorded
+  passes, so a run after a rebase reads its required tests and packages from the new tree.
+* `binary=built` or `binary=reused` says whether a command built its test binary. The stage times
+  beside it come from `--metrics`. A reused binary still executes its tests.
+* `required` counts the planned tests. `unproved` counts those that failed, ran out of time or never
+  started. A package without a plan line for its tests is `uncovered` instead.
 * `executed` counts tests that ran now. `reused` counts recorded passes and is never fresh
   evidence. The `test` command and the gates still accept only executions.
 
