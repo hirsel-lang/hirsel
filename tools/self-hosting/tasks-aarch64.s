@@ -708,7 +708,7 @@
     b .Ltlr_ret
 .Ltlr_grow:
     adds x23, x10, x10
-    b.cs .Ltlr_ovf
+    csinv x23, x23, xzr, cc
     cmp x23, x22
     csel x23, x23, x22, hs
     cmp x23, x4
@@ -947,7 +947,7 @@
     b .Ltltr_ret
 .Ltltr_grow:
     adds x23, x10, x10
-    b.cs .Ltltr_ovf
+    csinv x23, x23, xzr, cc
     cmp x23, x11
     csel x23, x23, x11, hs
     cmp x23, x4

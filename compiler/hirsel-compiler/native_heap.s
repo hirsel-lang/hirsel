@@ -547,14 +547,18 @@
     mov [r15 + 16], r13
     jmp .Lextend
 .Loverflow:
-    load_state rdi, rdx, rcx, rax
+    mov rax, -1
+    jmp .Lrefuse
+    # The charge fits 64 bits even where the rounded payload does not.
+.Lrestore_denied:
+    mov rax, rbx
+    pop rbx
+.Lrefuse:
+    load_state rdi, rdx, rcx, rsi
     mov r11, [rdi + 24]
     not r11
-    mov qword ptr [rdi + 2224], -1
+    mov [rdi + 2224], rax
     mov [rdi + 2232], r11
-    jmp .Ldenied
-.Lrestore_denied:
-    pop rbx
     jmp .Ldenied
 .Lroom:
     mov rax, r10

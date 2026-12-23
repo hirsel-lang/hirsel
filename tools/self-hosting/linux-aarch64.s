@@ -668,10 +668,19 @@
 1:  mov x0, #0
     finish
 
+// The size x5 that list growth was refused, and the room that was left.
+.macro report_refusal
+    mov x9, #STATE
+    ldr x10, [x9, #24]
+    mvn x10, x10
+    str x5, [x9, #2224]
+    str x10, [x9, #2232]
+.endm
+
 .section .text.list_reserve,"ax"
     ldp x5, x6, [x0, #8]
     adds x7, x5, x2
-    b.cs 8f
+    b.cs 7f
     mul x9, x5, x1
     cmp x7, x6
     b.hi 1f
@@ -679,14 +688,16 @@
     ldr x0, [x0]
     add x0, x0, x9
     finish
-8:  mov x1, #7
+7:  mov x5, #-1
+    report_refusal
+    mov x1, #7
     ret
 1:  keep 23
     mov x19, x0
     mov x20, x7
     mov x21, x9
     adds x22, x6, x6
-    b.cs 9f
+    csinv x22, x22, xzr, cc
     cmp x22, x20
     csel x22, x20, x22, lo
     cmp x22, x4
@@ -701,7 +712,7 @@
     adds x5, x5, #7
     b.cs 9f
     and x5, x5, #-8
-    allocate 9f, x5, zero=0, kept=1
+    allocate 8f, x5, zero=0, kept=1
     mov x23, x0
     ldr x0, [x19]
     // Copy 32 bytes, whole words, then trailing bytes. Each borrow restores the rest.
@@ -732,7 +743,11 @@
     ldr x0, [x19]
     add x0, x0, x21
     finish
-9:  allocation_failure
+    // A size past 64 bits is refused as 2^64 - 1. x5 is the charge, also where the rounded
+    // payload does not fit.
+9:  mov x5, #-1
+8:  report_refusal
+    allocation_failure
 
 .section .text.arg_text,"ax"
     // arg_text(stack=x0, skip=x1) -> unmetered List[String] header [ptr_array, n, 0]
