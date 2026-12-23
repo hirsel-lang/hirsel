@@ -174,8 +174,11 @@ row naming one is reported as uncovered.
 * Each `hirsel check` and `hirsel test` command may take 15 minutes, or `--limit DURATION`, such as
   `--limit 30m`. The run prints each command's work before starting it. A command that runs out of
   time leaves its package `uncovered`, with the phase it stopped in, and the run goes on.
-* Tests that take a capability run at most 32 to a command. Fleet has 229, and one build of all of
-  them says nothing for longer than 11 minutes. The tests `--need` names go in the first command.
+* Tests that take a capability run in several commands, with those that can share a test binary
+  together. A command builds its binaries one after another, and each costs about as much as 40 more
+  tests, so a command holds at most 120 tests, less 40 for each further binary. One command for all
+  229 of Fleet's says nothing for longer than 11 minutes. The tests `--need` names lead the
+  grant-free command or have the next one to themselves.
 * The formatter checks the package sources, manifests and core headers the change edits, not
   the rest of their packages.
 * A package outside every workspace can only lock itself. When it has path dependencies, the run
