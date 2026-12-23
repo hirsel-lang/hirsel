@@ -1489,9 +1489,32 @@ fn retirement_passes_a_held_caller(
     random: Random,
     trace_sink: Telemetry,
 ) -> Result[(), String] waits {
-    let mut rig = w3c_rig(tasks, clock, random, trace_sink)
+    let mut settings = store.default_settings()
+    settings.resident_limit = Some(1048576)
+    settings.streams_max = Some(8)
+    let mut db = result
+        .unwrap(store.memory(clock, random, store.writer_opening(Memory, 33554432, settings)))
+    let mut declaration = result.unwrap(store.declare(db, Migrate))
+    let padding = result
+        .unwrap(store.declare_table_with(
+        mut declaration,
+        "pad",
+        std.codec.key_u64(),
+        std.codec.of_bytes(),
+    ))
+    let pad = result.unwrap(store.finish(mut declaration, take padding))
+    let data = result
+        .unwrap(store.declare_table_with(
+        mut declaration,
+        "data",
+        std.codec.key_u64(),
+        std.codec.of_u32(),
+    ))
+    let table = result.unwrap(store.finish(mut declaration, take data))
+    let _ = result.unwrap(store.seal(mut db, take declaration))
+    let mut rig = w3c_rig_with_data(take db, take table, tasks, clock, random, trace_sink)
     let mut open: List[store.Completion] = list.new()
-    let mut free: List[Caller] = list.new()
+    let mut streams: List[store.StreamKey] = list.new()
     for i in 0 .. 8u64 {
         let caller = option.unwrap(anonymous_caller(random))
         let stream = store.StreamKey(caller: clone(caller), id: store.StreamId(t: rig.t, n: 1u64))
@@ -1516,7 +1539,7 @@ fn retirement_passes_a_held_caller(
         ) {} else {
             return Error("the first reply was not committed")
         }
-        see_anonymous(mut rig.head.anonymous, caller)
+        see_anonymous(mut rig.head.anonymous, caller, latest.new(arc.new(HeadLife(active: true))))
         if i % 2u64 == 0u64 {
             let Admitted(
                 take next,
@@ -1530,19 +1553,103 @@ fn retirement_passes_a_held_caller(
                 return Error("the second call was not admitted")
             }
             list.push(mut open, take next)
-        } else {
-            list.push(mut free, clone(caller))
         }
-        retire_head_caller(mut rig.head, caller)
+        list.push(mut streams, take stream)
+        result.unwrap(retire_head_caller(mut rig.head, caller, true))
     }
-    for _ in 0 .. 16u64 {
+    if map.len(rig.head.anonymous.callers) != 0 {
+        return Error("the head retained closed callers before it could run maintenance")
+    }
+    let named = store.Caller(issuer: 2u8, subject: clone(b"named"))
+    let live = latest.new(arc.new(HeadLife(active: true)))
+    see_anonymous(mut rig.head.anonymous, named, live)
+    assert(map.len(rig.head.anonymous.callers) == 0)
+    let length = 1048576 - store.accounts(rig.head.db).logical - store.resident_row_bytes(8, 4) - 8
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut rig.head.db,
+        None,
+        (store.copy_env(pad), length),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let mut data: Bytes = list.with_capacity(env.1)
+            list.fill(mut data, env.1, 0u8)
+            store.put(mut tx, env.0, 0u64, data)
+        },
+    )) else {
+        return Error("the resident fill was refused")
+    }
+    let snapshot = store.snapshot(rig.head.db)
+    let reader = result.unwrap(store.reader(rig.head.db))
+    let _ = result.unwrap(store.pin(mut rig.head.db, "observed", snapshot))
+    if let Error(
+        Full(Resident(_)),
+    ) = store.reclaim_streams(mut rig.head.db, streams[1].caller) {} else {
+        return Error("the pinned control row did not force a resident refusal")
+    }
+    for _ in 0 .. 20u64 {
         let _ = result.unwrap(advance_stream_retirement(mut rig.head))
     }
-    for caller in free {
-        if map.contains(rig.head.anonymous.callers, caller) {
-            return Error("a held retiring caller starved the reclamation of a free one")
+    if !rig.head.anonymous.deferred || option.is_some(rig.head.anonymous.cursor) {
+        return Error("refused retirement should wait for progress")
+    }
+    if list.len(option.unwrap(result.unwrap(store.get(reader, snapshot, pad, 0u64)))) != length {
+        return Error("the pinned reader lost its row")
+    }
+    for stream in streams {
+        if option.is_none(result.unwrap(store.stream_latest(rig.head.db, stream))) {
+            return Error("a refused retirement forgot a saved reply")
         }
     }
-    let _ = take open
+    let overflow = store.StreamKey(
+        caller: option.unwrap(anonymous_caller(random)),
+        id: store.StreamId(t: rig.t, n: 9),
+    )
+    if let StreamOverloaded = result
+        .unwrap(store.admit(
+        mut rig.head.db,
+        overflow,
+        0,
+        store.request_digest(b"retire", b"full"),
+    )) {} else {
+        return Error("the ninth stream bypassed the eight-stream limit")
+    }
+    let _ = result.unwrap(store.unpin(mut rig.head.db, "observed"))
+    let (keep, idle): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1)
+    if let Some(HeadWake) = await_head_input(mut rig.head.anonymous, clock, idle, true) {} else {
+        return Error("idle head did not wake after the pin was released")
+    }
+    for _ in 0 .. 20u64 {
+        let _ = result.unwrap(advance_stream_retirement(mut rig.head))
+    }
+    for i in 0 .. list.len(streams) {
+        let kept = result.unwrap(store.stream_latest(rig.head.db, streams[i]))
+        if option.is_some(kept) != (i % 2 == 0) {
+            return Error("a held stream was lost or stopped another caller from retiring")
+        }
+    }
+    drop(take open)
+    if let Some(HeadWake) = await_head_input(mut rig.head.anonymous, clock, idle, true) {} else {
+        return Error("idle head did not wake after completion release")
+    }
+    drop(take keep)
+    for _ in 0 .. 10u64 {
+        let _ = result.unwrap(advance_stream_retirement(mut rig.head))
+    }
+    for stream in streams {
+        if option.is_some(result.unwrap(store.stream_latest(rig.head.db, stream))) {
+            return Error("a released reply survived the next retirement pass")
+        }
+    }
+    let active = view streams[0].caller
+    see_anonymous(mut rig.head.anonymous, active, live)
+    latest.publish(live, arc.new(HeadLife(active: false)))
+    sweep_departed(mut rig.head.anonymous)
+    assert(map.len(rig.head.anonymous.callers) == 0)
+    let _ = result.unwrap(advance_stream_retirement(mut rig.head))
+    if rig.head.anonymous.deferred || option.is_some(rig.head.anonymous.cursor) {
+        return Error("retirement did not quiesce")
+    }
     Ok(())
 }

@@ -1,36 +1,110 @@
+const RETIREMENT_CHECK_MS: u64 = 1000
+
 type AnonymousStreams {
-    callers: Map[Caller, bool],
-    // Retiring callers in the order they are tried. A caller that is busy or Held goes to the
-    // back, so it never keeps the callers behind it from being reclaimed.
-    retiring: Deque[Caller],
-    startup: Option[store.AnonymousCursor],
-    blocked: bool
+    callers: Map[Caller, Latest[HeadLife]],
+    mark: u64,
+    cursor: Option[store.AnonymousCursor],
+    again: bool,
+    deferred: bool,
+    next_check: u64
 }
 
 fn anonymous_streams() -> AnonymousStreams {
     AnonymousStreams(
         callers: map.new(),
-        retiring: deque.new(),
-        startup: Some(store.anonymous_cursor()),
-        blocked: false,
+        mark: 64,
+        cursor: Some(store.anonymous_cursor()),
+        again: false,
+        deferred: false,
+        next_check: 0,
     )
 }
 
-fn see_anonymous(mut state: AnonymousStreams, caller: Caller) {
-    if caller.issuer == 1u8 && !map.contains(state.callers, caller) {
-        map.insert(mut state.callers, clone(caller), false)
+// A close behind the cursor needs another pass. The Store already indexes every
+// saved reply, so a busy head need never accumulate a second list of dead callers.
+fn schedule_retirement(mut state: AnonymousStreams) {
+    if option.is_some(state.cursor) {
+        state.again = true
+    } else {
+        state.cursor = Some(store.anonymous_cursor())
     }
 }
 
-fn retire_head_caller[G: send, H: shareable + inert + send](mut hd: Head[G, H], caller: Caller) {
-    let retiring = option.copied(map.get(hd.anonymous.callers, caller))
-    match retiring {
-        Some(false) => {
-            map.insert(mut hd.anonymous.callers, clone(caller), true)
-            deque.push_back(mut hd.anonymous.retiring, clone(caller))
-        },
-        Some(true) => (),
-        None => return,
+fn retirement_check(mut state: AnonymousStreams, clock: Clock) -> Option[u64] {
+    if !state.deferred && map.len(state.callers) == 0 {
+        state.next_check = 0
+        return None
+    }
+    let now = host.mono_ns(clock)
+    if state.next_check <= now {
+        if state.next_check != 0 {
+            sweep_departed(mut state)
+            if state.deferred {
+                state.deferred = false
+                schedule_retirement(mut state)
+            }
+        }
+        state.next_check = std.clock.deadline_after_ms(now, RETIREMENT_CHECK_MS)
+    }
+    Some(state.next_check)
+}
+
+fn await_head_input(
+    mut state: AnonymousStreams,
+    clock: Clock,
+    inbox: Receiver[HeadInput],
+    idle: bool,
+) -> Option[HeadInput] waits {
+    if idle {
+        if let Some(at) = retirement_check(mut state, clock) {
+            if option.is_some(state.cursor) {
+                return Some(HeadWake)
+            }
+            return match channel.receive_until(inbox, At(clock, at)) {
+                Ok(take input) => Some(take input),
+                Error(Empty) => Some(HeadWake),
+                Error(Closed) => None,
+            }
+        }
+    }
+    head_next(inbox, true)
+}
+
+fn sweep_departed(mut state: AnonymousStreams) {
+    let mut ended: List[Caller] = list.new()
+    for (caller, live) in state.callers {
+        if !latest.read(live).active {
+            list.push(mut ended, clone(caller))
+        }
+    }
+    if list.len(ended) != 0 {
+        for caller in ended {
+            let _ = map.remove(mut state.callers, caller)
+        }
+        schedule_retirement(mut state)
+    }
+    state.mark = order.max(64u64, 2 * map.len(state.callers))
+}
+
+fn see_anonymous(mut state: AnonymousStreams, caller: Caller, live: Latest[HeadLife]) {
+    if caller.issuer != 1u8 || map.contains(state.callers, caller) {
+        return
+    }
+    if map.len(state.callers) >= state.mark {
+        sweep_departed(mut state)
+    }
+    if latest.read(live).active {
+        map.insert(mut state.callers, clone(caller), latest.handle(live))
+    }
+}
+
+fn retire_head_caller[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    caller: Caller,
+    paused: bool,
+) -> Result[(), store.Error] waits {
+    if option.is_none(map.remove(mut hd.anonymous.callers, caller)) {
+        return Ok(())
     }
     let mut at = 0u64
     while at < list.len(hd.waiting) {
@@ -43,17 +117,29 @@ fn retire_head_caller[G: send, H: shareable + inert + send](mut hd: Head[G, H], 
             at += 1u64
         }
     }
+    if paused || unreleased(hd) || !anonymous_quiet(hd.busy, hd.parked, caller) {
+        schedule_retirement(mut hd.anonymous)
+    } else {
+        match store.reclaim_streams(mut hd.db, caller) {
+            Ok(_) => (),
+            Error(Held) | Error(Full(_)) => {
+                hd.anonymous.deferred = true
+            },
+            Error(take problem) => return Error(take problem),
+        }
+    }
+    Ok(())
 }
 
-fn anonymous_quiet[G: send, H: shareable + inert + send](hd: Head[G, H], caller: Caller) -> bool {
+fn anonymous_quiet(busy: Map[Bytes, Worker], parked: List[ParkedCall], caller: Caller) -> bool {
     let mut caller_prefix: Bytes = list.new()
     result.unwrap(store.caller_key(caller, mut caller_prefix))
-    for (key, _) in hd.busy {
+    for (key, _) in busy {
         if list.starts_with_at(key, 0u64, caller_prefix) {
             return false
         }
     }
-    for pending in hd.parked {
+    for pending in parked {
         if pending.req.caller == caller {
             return false
         }
@@ -64,65 +150,51 @@ fn anonymous_quiet[G: send, H: shareable + inert + send](hd: Head[G, H], caller:
 fn advance_stream_retirement[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
-    if hd.anonymous.blocked {
+    if option.is_none(hd.anonymous.cursor) && hd.anonymous.deferred {
+        let _ = retirement_check(mut hd.anonymous, store.claim_clock(hd.db))
+    }
+    let Some(take cursor) = replace(mut hd.anonymous.cursor, None) else {
         return Ok(false)
     }
-    let mut tries = deque.len(hd.anonymous.retiring)
-    while tries != 0u64 {
-        tries -= 1u64
-        let Some(take caller) = deque.pop_front(mut hd.anonymous.retiring) else {
-            break
-        }
-        if !anonymous_quiet(hd, caller) {
-            deque.push_back(mut hd.anonymous.retiring, take caller)
-            continue
-        }
-        match store.reclaim_streams(mut hd.db, caller) {
-            Ok(_) => {
-                let _ = map.remove(mut hd.anonymous.callers, caller);
-                return Ok(true)
-            },
-            Error(Held) => deque.push_back(mut hd.anonymous.retiring, take caller),
-            Error(Full(_)) => {
-                deque.push_front(mut hd.anonymous.retiring, take caller)
-                hd.anonymous.blocked = true;
-                return Ok(false)
-            },
-            Error(take problem) => {
-                deque.push_front(mut hd.anonymous.retiring, take caller)
-                return Error(take problem)
-            },
-        }
-    }
-    scan_anonymous_streams(mut hd.db, mut hd.anonymous)
-}
-
-fn scan_anonymous_streams(
-    mut db: store.Db,
-    mut state: AnonymousStreams,
-) -> Result[bool, store.Error] waits {
-    let seen = view state.callers
-    let next = match state.startup {
-        Some(cursor) => store.reclaim_startup_streams(
-            mut db,
-            cursor,
-            fn(caller: Caller) -> bool {
-                map.contains(seen, caller)
-            },
-        ),
-        None => return Ok(false),
-    }
-    match take next {
-        Ok(take at) => {
-            state.startup = take at;
-            Ok(true)
+    let pending = cell.new(false)
+    let callers = view hd.anonymous.callers
+    let busy = view hd.busy
+    let parked = view hd.parked
+    let (
+        take next,
+        delayed,
+    ) = store.reclaim_anonymous_streams(
+        mut hd.db,
+        cursor,
+        fn(caller: Caller) -> bool {
+            if map.contains(callers, caller) {
+                return true
+            }
+            if !anonymous_quiet(busy, parked, caller) {
+                cell.set(pending, true)
+                return true
+            }
+            false
         },
-        Error(Full(_)) => {
-            state.blocked = true;
-            Ok(false)
-        },
-        Error(take problem) => Error(take problem),
+    )?
+    if delayed || cell.get(pending) {
+        hd.anonymous.deferred = true
     }
+    hd.anonymous.cursor = take next
+    if option.is_none(hd.anonymous.cursor) {
+        if hd.anonymous.again {
+            hd.anonymous.again = false
+            schedule_retirement(mut hd.anonymous)
+        } else if hd.anonymous.deferred {
+            hd
+                .anonymous
+                .next_check = std.clock.deadline_after_ms(
+                host.mono_ns(store.claim_clock(hd.db)),
+                RETIREMENT_CHECK_MS,
+            )
+        }
+    }
+    Ok(true)
 }
 
 pub opaque type WireRetirement: send {
