@@ -117,9 +117,6 @@ fn read_rows(
         return Error(Hash(digest_key(d.root)))
     }
     let n = number(raw, mut at) ?=> |_| framing()
-    if n == 0 || n - 1 > d.limits.closure_objects {
-        return Error(over(d, ClosureObjects, int.saturating_sub(n, 1), d.limits.closure_objects))
-    }
     // The initial map is charged before the recipe is authenticated.
     // Four 56-byte (key, slice) rows per entry on all receiver targets.
     if n > (d.limits.decoded_bytes - d.decoded) / 224 {
@@ -200,6 +197,10 @@ pub fn decode_recipe_bundle(take frame: Bytes, mut d: Debit) -> Result[Candidate
         check_root(raw, d)?
         decode_recipe(raw, mut d)?
     }
+    let held = list.len(rows) - 1
+    if held > d.limits.closure_objects {
+        return Error(over(d, ClosureObjects, held, d.limits.closure_objects))
+    }
     d.object = None
     Ok(Candidate(frame: take frame, rows: take rows, recipe: take recipe))
 }
@@ -210,12 +211,7 @@ pub type Listing {
     total: u64,
 }
 
-fn listed(
-    mut inventory: Listing,
-    kind: u8,
-    obj: ObjectRef,
-    mut d: Debit,
-) -> Result[(), AdmissionError] {
+fn listed(mut inventory: Listing, kind: u8, obj: ObjectRef) -> Result[(), AdmissionError] {
     let k = Key(kind: kind, digest: obj.hash)
     if let Some(prior) = map.get(inventory.lengths, k) {
         if prior != obj.len {
@@ -223,58 +219,66 @@ fn listed(
         }
         return Ok(())
     }
-    if obj.len > d.limits.object_bytes - inventory.total {
-        d.object = Some(take k)
-        return Error(over(
-            d,
-            ObjectBytes,
-            int.saturating_add(inventory.total, obj.len),
-            d.limits.object_bytes,
-        ))
-    }
-    inventory.total += obj.len
+    inventory.total = int.saturating_add(inventory.total, obj.len)
     map.insert(mut inventory.lengths, clone(k), obj.len)
     list.push(mut inventory.keys, take k)
     Ok(())
 }
 
+// The objects a recipe lists, each once. Several bodies may name one annex.
 fn recipe_listing(r: Recipe, mut d: Debit) -> Result[Listing, AdmissionError] {
     let mut n = list.len(r.groups) + list.len(r.packs) + list.len(r.values) + list.len(r.archives)
+    let mut annexes = 0u64
     for pair in r.bodies {
         if pair.pack == 0 {
-            n += 2
+            n += 1
+            annexes += 1
         }
     }
     d.object = Some(Key(kind: 3, digest: d.root))
     if n > d.limits.closure_objects {
         return Error(over(d, ClosureObjects, n, d.limits.closure_objects))
     }
-    let groups = list.len(r.groups) + list.len(r.inline_groups)
-    if groups > d.limits.members {
-        return Error(over(d, Members, groups, d.limits.members))
-    }
     // Four 56-byte (key, listed object) rows per reference before deduplication.
-    charge(mut d, int.saturating_mul(n, 224))?
-    d.object = None
+    charge(mut d, int.saturating_mul(n + annexes, 224))?
     let mut inventory = Listing(lengths: map.new(), keys: list.new(), total: 0)
     for obj in r.groups {
-        listed(mut inventory, 2, obj, mut d)?
+        listed(mut inventory, 2, obj)?
     }
     for obj in r.packs {
-        listed(mut inventory, 0, obj, mut d)?
+        listed(mut inventory, 0, obj)?
     }
     for pair in r.bodies {
         if pair.pack == 0 {
-            listed(mut inventory, 0, pair.body, mut d)?
-            listed(mut inventory, 1, pair.annex, mut d)?
+            listed(mut inventory, 0, pair.body)?
+            listed(mut inventory, 1, pair.annex)?
         }
     }
     for obj in r.values {
-        listed(mut inventory, 5, obj, mut d)?
+        listed(mut inventory, 5, obj)?
     }
     for obj in r.archives {
-        listed(mut inventory, 4, obj, mut d)?
+        listed(mut inventory, 4, obj)?
     }
+    let distinct = list.len(inventory.keys)
+    if distinct > d.limits.closure_objects {
+        return Error(over(d, ClosureObjects, distinct, d.limits.closure_objects))
+    }
+    let groups = list.len(r.groups) + list.len(r.inline_groups)
+    // A closure has a member for each body, and an annex decodes once for each.
+    let bodies = list.len(r.bodies)
+    let least = if bodies > groups {
+        bodies
+    } else {
+        groups
+    }
+    if least > d.limits.members {
+        return Error(over(d, Members, least, d.limits.members))
+    }
+    if inventory.total > d.limits.object_bytes {
+        return Error(over(d, ObjectBytes, inventory.total, d.limits.object_bytes))
+    }
+    d.object = None
     list.sort_stable(mut inventory.keys, compare_key)
     Ok(take inventory)
 }
@@ -348,6 +352,10 @@ pub fn exact_listing(candidate: Candidate, mut d: Debit) -> Result[Listing, Admi
         }
         if at == list.len(candidate.rows) || candidate.rows[at].key != k {
             return Error(Missing(digest_key(k.digest)))
+        }
+        let part = view candidate.rows[at]
+        if option.copied(map.get(inventory.lengths, k)) != Some(part.end - part.start) {
+            return Error(Hash(digest_key(k.digest)))
         }
         at += 1
     }

@@ -847,12 +847,14 @@ objects it lacks.
    recipe byte limit, hashes to R, and decodes completely and canonically (PROG-10's
    rule for one encoding per value): every list in strictly ascending order with no repeat, no
    bytes left over, and the current recipe and normal-form versions. The closure must
-   fit the launcher's object count limit. A failure is `Unsupported`, `Hash`, `Malformed`, or `Limit(which)`.
+   fit the launcher's object count limit, where an object named more than once counts once.
+   A failure is `Unsupported`, `Hash`, `Malformed`, or `Limit(which)`.
 2. The host takes the collection lock and reserves every object the recipe lists that the code
    store already holds, so collection cannot remove it, and only then computes what it lacks.
 3. It reserves staging space for the lacking objects' listed lengths against its host-wide
    staging limit, within the attempt's limits on total bytes, on memory for decoded
-   objects, on members, slots and nesting, on outstanding objects and on elapsed time.
+   objects, on members, slots and nesting, on outstanding objects and on elapsed time. Each body
+   the recipe lists counts as at least one member.
    A request over a limit, or one the host cannot reserve now, is
    `Limit(which)`.
 4. The host sends one ordered list of missing typed hashes in parts of at most 65,536 keys.
