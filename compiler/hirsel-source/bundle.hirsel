@@ -1,0 +1,245 @@
+// The CAC-1 envelope (docs/spec/launch.md, content-addressed publications): framing only.
+// The consumer checks each payload under its kind and the closure the entries form.
+pub const RECIPE: u8 = 3
+
+pub const LIBRARY: u8 = 6
+
+pub const INCIDENT: u8 = 7
+
+pub const LOCK: u8 = 11
+
+pub const DOCS: u8 = 12
+
+const MAGIC: String = "HIRSCLOS"
+
+const SHORT: String = "failed to fill whole buffer"
+
+const U64_MAX: u64 = 18446744073709551615
+
+/// Why an archive, a library or a closure was refused.
+pub type Cause: key =
+    Unsupported
+    | OverLimit
+    | Malformed
+    | NeedsRelease(content.Release)
+    | WrongRoot(expected: Bytes, computed: Bytes)
+    | Duplicate(Bytes)
+    | Missing(Bytes)
+    | Unbound(Bytes)
+    | Misbound
+    | Cycle
+
+pub type Refusal {
+    cause: Cause,
+    message: String,
+}
+
+/// Reads the entries of one bundle in order, borrowing its bytes.
+pub opaque scoped type Cursor {
+    data: View[Bytes],
+    at: u64,
+    limit: u64,
+    kinds: u32,
+    entries: u64,
+    left: u64,
+    last: Option[u64],
+    rooted: bool,
+}
+
+/// One entry. `payload` is shorter than `len` when the input ends inside it, which the
+/// next read refuses.
+pub scoped type Entry {
+    kind: u8,
+    root: View[Bytes],
+    payload: View[Bytes],
+    len: u64,
+}
+
+pub fn refusal(take cause: Cause, take message: String) -> Refusal {
+    Refusal(cause: take cause, message: take message)
+}
+
+fn malformed(take message: String) -> Refusal {
+    refusal(Malformed, take message)
+}
+
+fn advance(mut at: u64, len: u64, limit: u64) -> Result[(), Refusal] {
+    if at > limit || len > limit - at {
+        return Error(refusal(OverLimit, "over the limit of \(limit) bytes"))
+    }
+    at += len
+    Ok(())
+}
+
+fn byte(data: Bytes, mut at: u64, limit: u64, short: String) -> Result[u8, Refusal] {
+    advance(mut at, 1, limit)?
+    if at > list.len(data) {
+        return Error(malformed(clone(short)))
+    }
+    Ok(data[at - 1])
+}
+
+// The minimal LEB128 at `at`, at most `max`, with `at` kept within `limit`.
+pkg fn number(
+    data: Bytes,
+    mut at: u64,
+    max: u64,
+    limit: u64,
+    short: String,
+) -> Result[u64, Refusal] {
+    let start = at
+    let mut value = 0u64
+    let mut shift = 0u64
+    while shift <= 63 {
+        let b = byte(data, mut at, limit, short)?
+        if shift == 63 && b > 1 {
+            break
+        }
+        let group: u64 = int.widen(b & 127)
+        value = value | (group << shift)
+        if b & 128 == 0 {
+            if (shift != 0 && b == 0) || value > max {
+                break
+            }
+            return Ok(value)
+        }
+        shift += 7
+    }
+    Error(malformed("bad number at byte \(start)"))
+}
+
+fn bit(kind: u8) -> u32 {
+    if kind > 31 {
+        0
+    } else {
+        1u32 << int.widen(kind)
+    }
+}
+
+// The kind of the key at `at`, whose 32 digest bytes then end there.
+fn key(data: Bytes, mut at: u64, limit: u64, kinds: u32) -> Result[u8, Refusal] {
+    let kind = byte(data, mut at, limit, SHORT)?
+    if bit(kind) & kinds == 0 {
+        return Error(refusal(Unsupported, "Unsupported(closure kind \(kind))"))
+    }
+    advance(mut at, 32, limit)?
+    if at > list.len(data) {
+        return Error(malformed(clone(SHORT)))
+    }
+    Ok(kind)
+}
+
+fn header(data: Bytes, limit: u64, kinds: u32) -> Result[u8, Refusal] {
+    if list.len(data) < 8 {
+        return Error(malformed(clone(SHORT)))
+    }
+    if list.slice(data, 0, 8) != string.as_bytes(MAGIC) {
+        return Error(refusal(Unsupported, "Unsupported(closure bundle magic)"))
+    }
+    let mut at = 8u64
+    if byte(data, mut at, limit, SHORT)? != 1 {
+        return Error(refusal(Unsupported, "Unsupported(closure bundle version)"))
+    }
+    key(data, mut at, limit, kinds)
+}
+
+/// The root that `data` names, for a caller that compares it with its own pin afterwards.
+pub fn named_root(kind: u8, data: Bytes) -> Result[Bytes, Refusal] {
+    header(data, U64_MAX, bit(kind) & roots())?
+    Ok(clone(list.slice(data, 10, 42)))
+}
+
+fn roots() -> u32 {
+    bit(RECIPE) | bit(LIBRARY) | bit(INCIDENT) | bit(LOCK)
+}
+
+/// Opens a bundle of at most `limit` bytes whose root is `root` of kind `kind` and whose
+/// entries are all of `kinds`.
+pub fn open(
+    kind: u8,
+    root: Bytes,
+    kinds: List[u8],
+    limit: u64,
+    data: Bytes,
+) -> Result[Cursor, Refusal] in data {
+    header(data, limit, bit(kind) & roots())?
+    let named = list.slice(data, 10, 42)
+    if named != root {
+        return Error(refusal(
+            WrongRoot(
+                expected: clone(root),
+                computed: clone(named),
+            ), "closure root sha256:\(named:x) is not the expected sha256:\(root:x)",
+        ))
+    }
+    let mut at = 42u64
+    let entries = number(data, mut at, U64_MAX, limit, SHORT)?
+    if entries == 0 {
+        return Error(malformed("no packages"))
+    }
+    let mut permitted = 0u32
+    for k in kinds {
+        permitted = permitted | bit(k)
+    }
+    Ok(Cursor(
+        data: view data,
+        at: at,
+        limit: limit,
+        kinds: permitted,
+        entries: entries,
+        left: entries,
+        last: None,
+        rooted: false,
+    ))
+}
+
+/// The number of entries the bundle declares.
+pub fn entries(c: Cursor) -> u64 {
+    c.entries
+}
+
+/// The next entry, or None once every entry is read, the input ends there and the root was
+/// one of them.
+pub fn next(mut c: Cursor) -> Result[Option[Entry], Refusal] in source(c) {
+    if c.at > list.len(c.data) {
+        return Error(malformed(clone(SHORT)))
+    }
+    if c.left == 0 {
+        if c.at != list.len(c.data) {
+            if c.at == c.limit {
+                return Error(refusal(OverLimit, "over the limit of \(c.limit) bytes"))
+            }
+            return Error(malformed("trailing bytes at \(c.at)"))
+        }
+        if !c.rooted {
+            let root = list.slice(c.data, 10, 42)
+            return Error(refusal(Missing(clone(root)), "missing root sha256:\(root:x)"))
+        }
+        return Ok(None)
+    }
+    let start = c.at
+    let kind = key(c.data, mut c.at, c.limit, c.kinds)?
+    let typed = list.slice(c.data, start, start + 33)
+    if let Some(last) = c.last {
+        if list.compare_bytes(list.slice(c.data, last, last + 33), typed) != Less {
+            return Error(malformed("closure keys are out of order or duplicated"))
+        }
+    }
+    c.last = Some(start)
+    c.rooted = c.rooted || typed == list.slice(c.data, 9, 42)
+    let len = number(c.data, mut c.at, U64_MAX, c.limit, SHORT)?
+    let from = c.at
+    advance(mut c.at, len, c.limit)?
+    c.left -= 1
+    let to = if c.at < list.len(c.data) {
+        c.at
+    } else {
+        list.len(c.data)
+    }
+    Ok(Some(Entry(
+        kind: kind,
+        root: list.slice(c.data, start + 1, start + 33),
+        payload: list.slice(c.data, from, to),
+        len: len,
+    )))
+}

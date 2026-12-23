@@ -80,7 +80,7 @@ def check_release_tag(tag):
 def distribution_floor(repository, commit):
     git = ['git', '-C', repository]
     names = subprocess.check_output([*git, 'ls-tree', '-r', '-z', '--name-only', commit, '--',
-                                     'docs/spec/package-minimum-base', 'compiler/hirsel-read-source/content.hirsel',
+                                     'docs/spec/package-minimum-base', 'compiler/hirsel-source/content.hirsel',
                                      'core/vendor'])
     with tempfile.TemporaryDirectory() as work:
         for name in names.decode().split('\0')[:-1]:

@@ -24,18 +24,20 @@ if [[ ${1:-} == --reader ]]; then
     edit "$scratch/compiler/hirsel-cli-args/hirsel.hdata" 's/.*("test_controls.hirsel", "test_controls"),.*/&\
         ("search.hirsel", "search"),/'
     if [[ ${4:-} == --project ]]; then
-        mkdir "$scratch/compiler/hirsel-git" "$scratch/project"
-        cp compiler/hirsel-read-source/{archive,content}.hirsel tools/self-hosting/seed_store.hirsel "$scratch/project/"
-        cat >"$scratch/project/hirsel.hdata" <<'HDATA'
+        mkdir -p "$scratch/compiler/hirsel-git" "$scratch/project/seed-store"
+        cp -R compiler/hirsel-source "$scratch/project/"
+        cp tools/self-hosting/seed_store.hirsel "$scratch/project/seed-store/"
+        echo 'pkg_v1.Workspace(members: ["hirsel-source", "seed-store"])' >"$scratch/project/hirsel.hdata"
+        cat >"$scratch/project/seed-store/hirsel.hdata" <<'HDATA'
 pkg_v1.Package(
     name: "local/seed_store", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
-    sources: [("seed_store.hirsel", "main"), ("content.hirsel", "content"), ("archive.hirsel", "package_archive")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("source", Toolchain(package: "source", major: 1, authority: []))],
+    sources: [("seed_store.hirsel", "main")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("source", Path(package: "hirsel.ai/source", major: 1, path: "../hirsel-source", authority: []))],
     program: Some(Program(module: Some("main"))),
 )
 HDATA
         (cd "$scratch" && "$seed" lock project --offline &&
-            "$seed" run project --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
+            "$seed" run project/seed-store --frozen --dir . --dir compiler/hirsel-git --grant Stderr)
     fi
     linux=
     link() { (cd "$scratch" && HIRSEL=$seed target/rt/host target/rt/driver launcher runtime target/rt/rt-build linux-x86_64 "$1"); }

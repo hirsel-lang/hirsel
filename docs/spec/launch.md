@@ -1325,6 +1325,9 @@ duplicate, out-of-order, malformed or wrong-kind entries refuse before admission
   identity and exclude toolchain bindings. Registry admission also checks floor history
   and the compiler interface under [Registry §2](registry.md#2-compiler-admission).
   The resolved lock, including any floor substitution, follows [Packages §8](packages.md#8-hirsellock).
+  After every member is reached, refuse a path that holds one package identity twice, also
+  where the path runs through a library that another path reached first. Two tested pins of
+  one package on branches that do not meet are admitted.
 - For a recipe, use the per-export typed reachability and binding checks of release
   admission, including paired annexes, bound values and the selected foreign artifacts.
   Compare the union with the recipe inventory and bundle entries. A recursive group's
