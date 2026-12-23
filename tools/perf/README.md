@@ -325,6 +325,10 @@ runs the cold references and the diagnostic pass in the first round only, and th
 every other, which leaves more of the window for them. The command
 fails when any output, diagnostic or test source is wrong.
 
+`suites/workflow/compiler-build.json` checks, tests and builds the compiler's own program, and each
+build then compiles one library file. `run_stdin` names that file below the bundle's inputs, where no
+edit reaches it. The source does not have to be the kit's: keep its commit to compare two kits.
+
 `suites/workflow/compiler.json` is a day's work on the compiler itself. Its `landing` moves the edits
 to a linked worktree, commits the edit named `topic` there, commits `unrelated` on main, rebases,
 and then, in the first order only, asks whether the topic could land: the candidate builds its own
@@ -334,6 +338,8 @@ uncovered, a required test without a result, or a plan made with another kit tha
 makes it not ready. The kit's compiler must also be the one a plain `self-host stage` makes of the
 same source in an empty cache. `limit_s` in `landing` bounds those two builds and `dev run`. The
 source needs `"history": true`, and its commit should be the kit's.
+`ready` can take longer than all the rest, and no step starts after it that its length would not
+allow, so give `plan.json` a `seed` that puts the chain with it last.
 
 `workflow.txt` and `workflow.report.json` give one row per command, and `unknown` or null is a count
 nobody measured, which is not 0. `workflow.txt` also adds up each place of a pass: `first_result_ns`
