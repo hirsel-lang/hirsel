@@ -66,8 +66,8 @@ touching their operands. A helper cannot rebind the boot thread.
 
 ABI03 slot 9 (`issue_installed`) inherits the caller's streams for an
 LSP session or a one-shot merge. A session takes four NUL-terminated
-spans, `hirsel-lsp STD serve RELEASE`. Merge takes nine,
-`hirsel-lsp STD merge BASE LEFT RIGHT MERGED APPLY JSON`.
+spans, `hirsel-lsp STD serve RELEASE`. Merge takes ten,
+`hirsel-lsp STD merge BASE LEFT RIGHT MERGED APPLY JSON RELEASE`.
 Each tree path is relative to the workspace and must contain no `..`
 component. Both flags are single ASCII digits, either `0` or `1`.
 
