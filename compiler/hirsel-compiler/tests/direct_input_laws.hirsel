@@ -769,10 +769,14 @@ fn direct_provide_exec_host_binding_seals_selected_policy_and_helper() -> Result
     let policy =
         #|exec_v1.Policy(profiles: [("print", Profile(
         #|    image: "/bin/echo", argv0: "echo", args: [[Lit("hi")]], env: [], dirs: [("work", "/tmp")],
+        #|)), ("shell", Profile(
+        #|    image: "/bin/sh", argv0: "sh", args: [[]], env: [], dirs: [("work", "/tmp")], terminal: true,
         #|))])
-    let request = "policy.hdata print"
+    let request = "policy.hdata print,shell"
     let raw = string.as_bytes(policy)
-    let Ok(pin) = native.host_policy_digest(clone(raw), "print") else {
+    let Ok(
+        pin,
+    ) = native.host_policy_digest(clone(raw), "print,shell", "x86_64-unknown-linux-gnu") else {
         fail("digest")
     }
     let (m, mut c) = st_check_source(source)?
@@ -818,7 +822,9 @@ fn direct_provide_exec_host_binding_seals_selected_policy_and_helper() -> Result
         let at = start + (list.word_le::[u64](data, start + 176) - check.STATIC)
         let text = start + (list.word_le::[u64](data, at) - check.STATIC)
         let end = text + list.word_le::[u64](data, at + 8)
-        assert(list.slice(data, text - 14, end + 1) == b"--hirsel-exec=policy.hdata print\x00")
+        assert(
+            list.slice(data, text - 14, end + 1) == b"--hirsel-exec=policy.hdata print,shell\x00",
+        )
         assert(list.slice(data, at + 32, at + 64) == pin)
         let base = start + (list.word_le::[u64](data, at + 16) - check.STATIC)
         let n: u64 = list.word_le(data, at + 24)
@@ -835,6 +841,9 @@ fn direct_provide_exec_host_binding_seals_selected_policy_and_helper() -> Result
         assert(list.word_le::[u32](data, size) == int.narrow::[u64, u32](list.len(helper)))
         assert(list.slice(data, size + 4, policy_at) == helper)
         assert(standalone.sha256_bytes(list.slice(data, policy_at, base + n)) == pin)
+        let shown = std.hex.encode(pin)
+        assert(list.find_slice(data, string.as_bytes(", policy \(shown)\n")) != None)
+        assert(list.find_slice(data, string.as_bytes(", policy \(shown), terminal\n")) != None)
         let Some(link) = native.checked_link(s) else {
             return Error(())
         }
@@ -869,6 +878,204 @@ fn relocates_each_pointer_once(pool: Bytes) -> bool {
         }
     }
     found == n
+}
+
+const CONFINED: String =
+    #|exec_v1.Policy(profiles: [
+    #|    ("bare", Profile(image: "/bin/true", argv0: "true", args: [[]], env: [], dirs: [("work", "/tmp")])),
+    #|    ("decode", Profile(image: "/opt/decode", argv0: "d", args: [[Rest]], env: [], dirs: [("work", "/")],
+    #|        confine: Some(Confine(read: ["/usr/lib", "/opt/fonts"], memory: 16777216, cpu: 60, files: 64)))),
+    #|])
+
+// The records follow EXEC-2 by hand.
+fn bare_record() -> Bytes {
+    b"\x04\0\0\0bare\x09\0\0\0/bin/true\x04\0\0\0true\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\x01\0\0\0\x04\0\0\0work\x04\0\0\0/tmp\0"
+}
+
+fn decode_record() -> Bytes {
+    b"\x06\0\0\0decode\x0b\0\0\0/opt/decode\x01\0\0\0d\x01\0\0\0\x01\0\0\0\x02\0\0\0\0\0\0\0\0\x01\0\0\0\x04\0\0\0work\x01\0\0\0/\0"
+}
+
+fn confine_record() -> Bytes {
+    b"\x01\x02\0\0\0\x0a\0\0\0/opt/fonts\x08\0\0\0/usr/lib\0\0\0\x01\0\0\0\0\x3c\0\0\0\0\0\0\0\x40\0\0\0\0\0\0\0"
+}
+
+const SPAWN_DECODE: String =
+    #|pub fn main(e: Exec) -> Result[(), Exit] waits {
+    #|    let launch = Launch(program: "decode", args: [], env: [], dir: "work", path: "",
+    #|        io: Streams(stdin: Piped, stdout: Piped, stderr: Piped))
+    #|    let _ = exec.spawn(e, launch)
+    #|    Ok(())
+    #|}
+    #|
+
+// Without the loader nothing would enforce `confine`, so no other start may take the profile.
+@test
+fn a_confined_profile_starts_only_through_the_loader_with_its_whole_record() -> Result[(), ()] {
+    let linux = "x86_64-unknown-linux-gnu"
+    let raw = string.as_bytes(CONFINED)
+    let mut plain = b"hirsel.exec-policy.v3\x01\0\0\0"
+    list.append(mut plain, bare_record())
+    assert(
+        native.host_policy_digest(clone(raw), "bare", linux) == Ok(standalone.sha256_bytes(plain)),
+    )
+    let mut record = b"hirsel.exec-policy.v4\x02\0\0\0"
+    list.append(mut record, bare_record())
+    list.push(mut record, 0)
+    list.append(mut record, decode_record())
+    list.append(mut record, confine_record())
+    let pin = standalone.sha256_bytes(record)
+    assert(native.host_policy_digest(clone(raw), "decode,bare", linux) == Ok(clone(pin)))
+    let linux_only = "a confined Exec profile runs on Linux only"
+    assert(
+        native.host_policy_digest(clone(raw), "decode", "aarch64-apple-darwin")
+            == Error(clone(linux_only)),
+    )
+    let grant = result.unwrap(native.policy_grant("p.hdata bare,decode", clone(raw)))
+    let bare = result.unwrap(native.policy_grant("p.hdata bare", clone(raw)))
+    let installed = result.unwrap(native.installed_grant("p.hdata bare,decode", clone(raw), linux))
+    let (m, mut c) = st_check_source(SPAWN_DECODE)?
+    let without = "a confined Exec profile requires the trusted Exec loader"
+    for (
+        target,
+        why,
+    ) in [
+        (member.X86_64Linux, clone(without)),
+        (member.Aarch64Linux, clone(without)),
+        (member.Aarch64Darwin, clone(linux_only)),
+    ] {
+        for g in [clone(grant), clone(installed)] {
+            let mut s = native.session()
+            assert(native.shell_target(mut s, m, c, [clone(g)], target, true) == Error(clone(why)))
+        }
+    }
+    let mut unselected = native.session()
+    let Ok(
+        _,
+    ) = native.shell_target(mut unselected, m, c, [take bare], member.X86_64Linux, true) else {
+        fail("an unselected profile refused the start")
+    }
+    c.exec_helper = Some(b"\x7fELF")
+    for g in [clone(grant), clone(installed)] {
+        for target in [member.X86_64Linux, member.Aarch64Linux] {
+            let mut s = native.session()
+            let data = match native.shell_target(mut s, m, c, [clone(g)], target, false) {
+                Ok(take data) => take data,
+                Error(why) => fail(why),
+            }
+            assert(list.find_slice(data, record) != None)
+            let line = ", policy \(std.hex.encode(pin)), confined\n"
+            assert(list.find_slice(data, string.as_bytes(line)) != None)
+        }
+        let mut s = native.session()
+        assert(
+            native.shell_target(mut s, m, c, [clone(g)], member.Aarch64Darwin, false)
+                == Error(clone(linux_only)),
+        )
+    }
+    // `run` resolves an installed profile's paths against the installation.
+    let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let kit = "exec_v1.Policy(install: Some(Install(target: \"\(linux)\", files: [(\"bin/d\", \"\(hash)\")])), profiles: [(\"decode\", Profile(installed: true, image: \"bin/d\", argv0: \"d\", args: [[]], env: [], dirs: [(\"work\", \".\")], confine: Some(Confine(read: [\"lib\"], memory: 16777216, cpu: 60, files: 64))))])"
+    let (
+        take moved,
+        _,
+    ) = result
+        .unwrap(native.installed_run_grant(
+        "share/p.hdata decode",
+        "/kit",
+        clone(string.as_bytes(kit)),
+        linux,
+    ))
+    let mut s = native.session()
+    let data = match native.shell_target(mut s, m, c, [take moved], member.X86_64Linux, false) {
+        Ok(take data) => take data,
+        Error(why) => fail(why),
+    }
+    assert(
+        list.find_slice(data, b"\0\x01\x01\0\0\0\x0e\0\0\0/kit/share/lib\0\0\0\x01\0\0\0\0")
+            != None,
+    )
+    Ok(())
+}
+
+fn confined_digest(text: String) -> Result[Bytes, String] {
+    let policy = swap(
+        CONFINED,
+        "read: [\"/usr/lib\", \"/opt/fonts\"], memory: 16777216, cpu: 60, files: 64",
+        text,
+    )
+    native.host_policy_digest(clone(string.as_bytes(policy)), "decode", "x86_64-unknown-linux-gnu")
+}
+
+@test
+fn every_confine_limit_holds_at_its_edge_and_changes_the_digest() {
+    let rest = "memory: 16777216, cpu: 60, files: 64"
+    let mut full = ""
+    for i in 0u64 .. 32 {
+        string.push(mut full, "\"/r\(i)\", ")
+    }
+    let mut seen: List[Bytes] = []
+    for text in [
+        "read: [], \(rest)", "read: [\"/a\"], \(rest)", "read: [\"/a\", \"/b\"], \(rest)", "read: [\"/a/b\"], \(rest)", "read: [\"/process\"], \(rest)", "read: [\(full)], \(rest)",
+        "read: [], memory: 140737488355328, cpu: 60, files: 64",
+        "read: [], memory: 16777216, cpu: 1, files: 64",
+        "read: [], memory: 16777216, cpu: 86400, files: 64",
+        "read: [], memory: 16777216, cpu: 60, files: 3",
+        "read: [], memory: 16777216, cpu: 60, files: 65536",
+    ] {
+        match confined_digest(text) {
+            Ok(take digest) => {
+                assert(!list.contains(seen, digest))
+                list.push(mut seen, take digest)
+            },
+            Error(why) => fail("\(text): \(why)"),
+        }
+    }
+    assert(
+        confined_digest("read: [\"/b\", \"/a\"], \(rest)")
+            == confined_digest("read: [\"/a\", \"/b\"], \(rest)"),
+    )
+    let memory = "confine: memory must be from 16777216 to 140737488355328"
+    let cpu = "confine: cpu must be from 1 to 86400"
+    let files = "confine: files must be from 3 to 65536"
+    for (
+        text,
+        why,
+    ) in [
+        ("read: [\(full)\"/last\"], \(rest)", "confine: read holds at most 32 paths"),
+        ("read: [\"/a\", \"/a\"], \(rest)", "confine: duplicate read path `/a`"),
+        ("read: [\"a\"], \(rest)", "confine: read path `a` must be absolute"),
+        ("read: [\"/\"], \(rest)", "confine: invalid read path `/`"),
+        ("read: [\"/.\"], \(rest)", "confine: invalid read path `/.`"),
+        ("read: [\"/a/\"], \(rest)", "confine: invalid read path `/a/`"),
+        ("read: [\"/a//b\"], \(rest)", "confine: invalid read path `/a//b`"),
+        ("read: [\"/a/../b\"], \(rest)", "confine: invalid read path `/a/../b`"),
+        ("read: [\"/proc\"], \(rest)", "confine: read path `/proc` is in /proc"),
+        ("read: [\"/proc/self\"], \(rest)", "confine: read path `/proc/self` is in /proc"),
+        ("read: [], memory: 16777215, cpu: 60, files: 64", clone(memory)),
+        ("read: [], memory: 140737488355329, cpu: 60, files: 64", clone(memory)),
+        ("read: [], memory: 16777216, cpu: 0, files: 64", clone(cpu)),
+        ("read: [], memory: 16777216, cpu: 86401, files: 64", clone(cpu)),
+        ("read: [], memory: 16777216, cpu: 60, files: 2", clone(files)),
+        ("read: [], memory: 16777216, cpu: 60, files: 65537", clone(files)),
+        ("read: [], memory: 16777216, cpu: 60", "confine: expected files"),
+    ] {
+        let Error(found) = confined_digest(text) else {
+            fail("\(text) was accepted")
+        }
+        if found != why {
+            fail("\(text): \(found)")
+        }
+    }
+    let both = swap(CONFINED, "confine: Some", "terminal: true, confine: Some")
+    assert(
+        native.host_policy_digest(
+            clone(string.as_bytes(both)),
+            "decode",
+            "x86_64-unknown-linux-gnu",
+        )
+            == Error("Exec profile decode sets both confine and terminal"),
+    )
 }
 
 // macOS binds the loader only beside Tasks.

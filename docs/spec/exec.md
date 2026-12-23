@@ -150,7 +150,8 @@ designates a set of launch profiles. A profile has these parts:
 - a set of **cwd labels**, each mapping to a host directory, absolute or, for an installed
   profile, relative to the installation root;
 - a `terminal` permission, which defaults to `false`. A `Terminal` launch requires this
-  permission in the effective grant. A `Streams` launch works with either setting.
+  permission in the effective grant. A `Streams` launch works with either setting;
+- an optional **`confine`** record, which limits what the child can open and use (EXEC-3).
 
 A profile file is an `exec_v1.Policy` containing named `Profile` records.
 
@@ -174,6 +175,46 @@ the caller's value and is absent when the caller gives none. Keys are non-empty
 and hold no `=` or NUL. `argv0`, literal arguments and fixed values hold no NUL.
 Every profile has at least one cwd label.
 
+**Confined profiles.** `confine` works on Linux and defaults to `None`. The operator sets it
+in the policy file. A program cannot request, weaken or remove it.
+
+```hdata
+exec_v1.Policy(profiles: [
+    ("decode", Profile(
+        image: "/opt/example/bin/decode-image",
+        argv0: "decode-image",
+        args: [[Lit("--stdin")]],
+        env: [("LANG", Fixed("C.UTF-8"))],
+        dirs: [("work", "/")],
+        confine: Some(Confine(
+            read: ["/opt/example/fonts", "/usr/lib/x86_64-linux-gnu"],
+            memory: 536870912,
+            cpu: 60,
+            files: 64,
+        )),
+    )),
+])
+```
+
+All four fields are required.
+
+| Field | Meaning | Accepted values |
+|---|---|---|
+| `read` | files and directories the child can read | at most 32 distinct paths, or none |
+| `memory` | bytes of address space | 16,777,216 to 140,737,488,355,328 |
+| `cpu` | seconds of CPU time | 1 to 86,400 |
+| `files` | open descriptors | 3 to 65,536 |
+
+A `read` path is absolute, or relative to the installation root for an installed profile. It
+has no empty, `.` or `..` component and no NUL, and it is not `/`, `/proc` or beneath
+`/proc`.
+
+A policy that sets `confine` and `terminal` on one profile is refused, and so is `confine` on a
+`LaunchExec` profile. Selecting a confined profile for a macOS target is refused at build
+and at run. A start that lacks the loader and helper that apply `confine` is refused too.
+No start drops the field. An inline `Exec=` value and `Exec=host` have no profile
+record, so they cannot be confined.
+
 The launcher reads the profile file before the run starts. A missing file, a malformed path,
 a non-absolute path in a profile that is not installed, a value with a NUL, a malformed
 profile, an unknown name, an installation that the checks below refuse, or an image that
@@ -181,6 +222,11 @@ EXEC-4 refuses makes the run not start ([CAP-4](capabilities.md#cap-4-entry-gran
 its one line names the profile and the cause. A script runs through its interpreter's
 profile, with the script path as a literal argument, and EXEC-4 checks only the
 interpreter's image.
+
+A built program checks at startup that the policy file still has the exact bytes it had at
+the build. If the file is missing or differs in any byte, the program exits 103 and prints
+one line that names the profiles and the file and says that the policy is missing or differs
+from the one approved at build time. The line never shows the policy's contents.
 
 The **policy digest** of a grant is the SHA-256 of `"hirsel.exec-policy.v3"` followed by the
 granted profiles in bytewise order of name. Each profile is encoded as its name, image path,
@@ -191,7 +237,17 @@ follows the domain string. Each form token starts with a byte
 (`0` for a literal, `1` for `Any`, `2` for `Rest`). Only a literal carries a length and
 bytes. After the directories of each selected profile comes one byte for its terminal
 permission, 0 for false or 1 for true. An enabled profile's approval line ends in
-`, terminal`. The digest covers everything a spawn can depend on. Printing it in place of the
+`, terminal`.
+
+When a selected profile is confined, the domain string is `"hirsel.exec-policy.v4"`, and
+every profile has one more part after its terminal byte: a byte that is 0 for an unconfined
+profile or 1 for a confined one. After a 1 come the `read` paths, counted and in bytewise
+order, then `memory`, `cpu` and `files` as `u64` little-endian values. A confined profile's
+approval line ends in `, confined`. A selection with no confined profile keeps the `v3`
+record and its digest. A runtime that cannot apply `confine` refuses a `v4` record, so the
+child does not start.
+
+The digest covers everything a spawn can depend on. Printing it in place of the
 fixed values keeps those values off the approval line.
 
 #### Installed profiles
@@ -445,6 +501,24 @@ The child receives exactly:
 - **privileges** no-new-privileges, so exec gains no set-user-ID or file capability, and a
   parent-death signal of SIGKILL, armed during setup (EXEC-6).
 - **search** no `PATH` search and no shell.
+
+**Confined children.** A child of a profile with `confine` also has these limits. They need
+Linux 6.2 or later. If the system cannot apply one of them, the child does not start.
+
+- **files** It can open the `read` paths, its image and its ELF interpreter, all read-only.
+  It cannot create, change, rename or delete a file, and it has no scratch directory.
+- **descriptors** It starts with 0, 1 and 2 only, and holds at most `files`.
+- **sockets** It can create none, so it reaches no network and no local service.
+- **processes** It is one process, which can start threads. It cannot create another process,
+  leave its session or process group, or signal or trace another process.
+- **resources** `memory` bounds its address space and `cpu` its CPU time. It writes no core
+  dump. A child that uses up its CPU time ends as `Signalled(number)`.
+
+Some things stay outside these limits. The profile does not bound the number of threads; the
+process limit of the container or host does. `stat` can still show the names, sizes and times
+of files outside `read`, although their contents cannot be opened. A dynamically linked
+helper in an installed profile needs its libraries installed with it and listed in `read`, so
+prefer a static image.
 
 **Linux child setup.** The host creates the child with a pidfd in one step (EXEC-5), so the
 child's identity is pinned before anything can reap it. The child then works only in
