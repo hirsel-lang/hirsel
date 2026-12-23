@@ -1,0 +1,180 @@
+// Packet libraries without a socket: the receive side of a QUIC batch, both directions of a TURN
+// relay and an RTP forwarder. Each program checks every packet it handles, and the counters cover
+// its whole run, whose setup is a small part of it.
+
+pub const ROUTE: String = "suites/packets"
+
+const QUIC_ROUNDS: u64 = 2000
+
+/// The datagrams the QUIC program receives in one timed batch.
+const QUIC_BATCH: u64 = 64
+
+const TURN_ALLOCATIONS: u64 = 64
+
+const TURN_PACKETS: u64 = 5000000
+
+/// The RTP program takes no arguments and forwards this many packets.
+const RTP_PACKETS: u64 = 1000000
+
+/// One row: the kit image it runs, the image's arguments, the packets a run handles, and how
+/// many timed batches it reports.
+pub type Case: key {
+    id: String,
+    image: String,
+    argv: List[String],
+    packets: u64,
+    batches: u64
+}
+
+pub const QUIC: String = "quic"
+
+pub const TURN: String = "turn"
+
+pub const RTP: String = "rtp"
+
+pub fn cases() -> List[Case] {
+    let mut out: List[
+        Case,
+    ] = [
+        Case(
+            id: "network/quic/batch",
+            image: QUIC,
+            argv: ["\(QUIC_ROUNDS)"],
+            packets: QUIC_ROUNDS * QUIC_BATCH,
+            batches: QUIC_ROUNDS,
+        ),
+    ]
+    for (name, operation) in [("from-client", "0"), ("from-peer", "1")] {
+        list.push(
+            mut out,
+            Case(
+                id: "network/turn/\(name)",
+                image: TURN,
+                argv: [clone(operation), "\(TURN_ALLOCATIONS)", "\(TURN_PACKETS)"],
+                packets: TURN_PACKETS,
+                batches: 0,
+            ),
+        )
+    }
+    list.push(
+        mut out,
+        Case(
+            id: "network/rtp/forward",
+            image: RTP,
+            argv: list.new(),
+            packets: RTP_PACKETS,
+            batches: 0,
+        ),
+    )
+    out
+}
+
+pub fn case(row: String) -> Option[Case] {
+    for c in cases() {
+        if c.id == row {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+pub fn events() -> List[String] {
+    ["instructions:u", "cycles:u"]
+}
+
+fn decls(c: Case) -> List[model.wire.MetricDecl] {
+    let mut out: List[
+        model.wire.MetricDecl,
+    ] = [runners.decl.ratio("instructions_per_packet"), runners.decl.ratio("cycles_per_packet")]
+    if c.batches > 0 {
+        list.push(mut out, runners.decl.wall_ns("batch_p50_ns"))
+    }
+    out
+}
+
+pub fn rows() -> List[model.catalog.Row] {
+    let f = runners.decl.Family(
+        route: ROUTE,
+        shard: "network-packets",
+        cadence: Nightly,
+        owner: "network",
+        host_class: "i9",
+        requires: ["reserved-cores"],
+        budget: model.catalog.Budget(wall_s: 120, rss_bytes: 1073741824, cpus: 1),
+    )
+    let mut out: List[model.catalog.Row] = []
+    for c in cases() {
+        list.push(mut out, runners.decl.row(f, c.id, decls(c)))
+    }
+    out
+}
+
+/// The durations of a report that is `batches` `BATCH <ns>` lines and nothing else.
+fn batch_times(report: String, batches: u64) -> Result[List[u64], String] {
+    let mut out: List[u64] = list.with_capacity(batches)
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(report, at) {
+        at = next
+        let Some(ns) = string.strip_prefix(line, "BATCH ") else {
+            return Error("\"\(line)\" is not a batch time")
+        }
+        match int.parse_uint(ns, 10) {
+            Ok(n) if n > 0 => list.push(mut out, n),
+            _ => return Error("\"\(line)\" is not a batch time"),
+        }
+    }
+    if list.len(out) != batches {
+        return Error("\(list.len(out)) batch times, not \(batches)")
+    }
+    Ok(out)
+}
+
+/// The metrics of one run: what it printed, which shows it handled every packet, and its counters.
+pub fn verify(
+    row: String,
+    report: String,
+    counts: String,
+) -> Result[List[model.wire.Metric], String] {
+    let Some(c) = case(row) else {
+        return Error("\(row) is not a packet row")
+    }
+    let cs = host.counters.parse_either(counts, events())
+        ?=> |e| "counters: \(host.counters.count_error_text(e))"
+    let (instructions, cycles) = (cs[0].value, cs[1].value)
+    if instructions == 0 || cycles == 0 {
+        return Error(string.from("a counter read zero"))
+    }
+    let mut out: List[
+        model.wire.Metric,
+    ] = [
+        runners.decl.dec(
+            "instructions_per_packet",
+            runners.decl.fraction(instructions, c.packets, 3),
+        ),
+        runners.decl.dec("cycles_per_packet", runners.decl.fraction(cycles, c.packets, 3)),
+    ]
+    if c.batches > 0 {
+        let mut times = batch_times(report, c.batches)?
+        list.sort(mut times, runners.decl.by_order)
+        list.push(mut out, runners.decl.whole("batch_p50_ns", runners.decl.rank(times, 50)))
+    } else if !string.starts_with(report, "READY\nDONE \(c.packets)\n") {
+        return Error("\(row) did not finish its \(c.packets) packets")
+    }
+    model.wire.check_metrics(decls(c), out) ?=> |e| runners.decl.schema_text(e)
+    Ok(out)
+}
+
+pub fn method(row: String) -> Result[model.identity.Method, String] {
+    let Some(c) = case(row) else {
+        return Error("\(row) is not a packet row")
+    }
+    Ok(model.identity.Method(
+        workload: clone(c.id),
+        corpus: "bench/\(c.image)",
+        metrics: decls(c),
+        oracle: "the program checks every packet",
+        timing: "whole-run pmu over \(c.packets) packets",
+        build: "direct-release",
+        pins: list.new(),
+    ))
+}

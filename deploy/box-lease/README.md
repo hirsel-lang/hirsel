@@ -15,7 +15,7 @@ handles one request per run:
 
 - A measure request must name this box and its class (from
   `/var/lib/hirsel-perf-lease/box`: `host NAME`, `class CLASS`, `pmu hybrid`
-  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, network, flows, synth, regress, pair or portable) and the uploaded kit's manifest digest and commit. The service copies the upload into
+  or `pmu portable`), a kit family (Store, AWFY, runtime, compile, systems, network, flows, synth, regress, packets, pair or portable) and the uploaded kit's manifest digest and commit. The service copies the upload into
   `kits/DIGEST`, checks every file against the manifest, makes the images
   read-only executables and removes older kits. A bad request or kit is
   refused before any row runs.

@@ -1,9 +1,11 @@
 // Loopback request/reply load: an open-loop client and the servers it drives.
 //
-//   netload/serve MODE            udp | tcp | h1; prints `listening PORT`. h1 is std.http
-//                                 serving GET /plaintext as the 12-byte `Hello, world`.
-//   netload/load MODE PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]
-//                                 udp | h3 | tcp | h1. h1 asks for /plaintext, whose body is 12 bytes.
+//   netload/serve MODE            udp | tcp | h1 | h2; prints `listening PORT`. h1 is std.http and
+//                                 h2 Runner's HTTP/2 front behind TLS 1.3, both serving GET
+//                                 /plaintext as the 12-byte `Hello, world`.
+//   netload/load MODE PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--connections N]
+//                [--expect-wrong] udp | h3 | tcp | h1 | h2. h1 and h2 ask for /plaintext, whose
+//                                 body is 12 bytes. h3 takes PIN, the certificate's sha256.
 //
 // The H3 server is the Runner edge path itself, `qns_h3/serve server-local 1`, serving a
 // `www` file named `r<N>` that holds body(N). Request i is due at t0 + i s / RATE and is
@@ -15,6 +17,8 @@
 // TCP and HTTP/1 requests take turns over LANES persistent connections, one in flight on each.
 // A request whose connection still waits for the previous reply goes out once that arrives: its
 // latency keeps the wait, and only the time after it counts against the client as a late send.
+// HTTP/2 and HTTP/3 requests take turns over N connections (1 unless named), and each connection
+// has as many in flight as its server allows.
 //
 // UDP request: [seq u64 LE][reply_len u32 LE]. Each reply datagram is
 // [seq u64 LE][offset u32 LE] followed by at most 1200 bytes of body(reply_len) from offset.
@@ -38,6 +42,11 @@ const WORKER_BYTES: u64 = 4194304
 const CONNECTION_BYTES: u64 = 1048576
 
 const LANES: u64 = 64
+
+/// The most connections HTTP/2 or HTTP/3 requests take turns over, and what all of them may use.
+const CONNECTIONS_MAX: u64 = 16
+
+const MUX_BYTES: u64 = 268435456
 
 const PLAINTEXT: String = "Hello, world"
 
@@ -116,7 +125,7 @@ pub fn serve(
     err: Stderr,
 ) -> Result[(), ()] waits {
     let Some(mode) = argument(a, 0u64) else {
-        complain(err, "usage: serve udp|tcp|h1")
+        complain(err, "usage: serve udp|tcp|h1|h2")
         return Error(())
     }
     if mode == "udp" {
@@ -127,6 +136,9 @@ pub fn serve(
     }
     if mode == "h1" {
         return serve_h1(n, clock, tasks, out, err)
+    }
+    if mode == "h2" {
+        return serve_h2(n, clock, tasks, out, err)
     }
     complain(err, "serve: the h3 server is qns_h3/serve server-local 1")
     Error(())
@@ -143,35 +155,172 @@ fn plaintext(
     Ok(Reply(take reply))
 }
 
-fn serve_h1(n: Net, clock: Clock, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), ()] waits {
-    let Ok((take bound, local)) = host.listen(n, std.net.localhost(0u16), 1024u16) else {
-        return Error(())
-    }
+fn plaintext_routes() -> Option[std.router.Router[()]] {
     let mut routes: std.router.Builder[()] = std.router.builder()
     if let Error(_) = std.router.add(mut routes, "GET", "/plaintext", std.router.raw(plaintext)) {
-        return Error(())
+        return None
     }
-    let Ok(take routing) = std.router.build(take routes) else {
-        return Error(())
+    match std.router.build(take routes) {
+        Ok(take routing) => Some(take routing),
+        Error(_) => None,
     }
+}
+
+fn serving() -> std.http.Config {
     let mut cfg = std.http.defaults()
     cfg.sockets_max = 256u64
     cfg.conns_max = 256u64
     cfg.ip_sockets_max = 256u64
     cfg.http_max = 256u64
+    cfg
+}
+
+fn serve_h1(n: Net, clock: Clock, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), ()] waits {
+    let Ok((take bound, local)) = host.listen(n, std.net.localhost(0u16), 1024u16) else {
+        return Error(())
+    }
+    let Some(take routing) = plaintext_routes() else {
+        return Error(())
+    }
     listening(out, local.port)?
     let served = std.http.serve(
         Listeners([take bound], None),
         clock,
         tasks,
         err,
-        take cfg,
+        serving(),
         take routing,
         (),
     )
     match served {
         Ok(()) => Ok(()),
         Error(_) => Error(()),
+    }
+}
+
+/// The h2 server's certificate for `localhost`, its key and the root that signed it. They come
+/// from a fixed seed, so the client trusts this root without being told.
+fn localhost_identity() -> Option[(Bytes, Secret[Bytes], Bytes)] {
+    let r = provide.random(5175)
+    let start = std.time.from_unix_ms(0)?
+    let end = std.time.from_unix_ms(4102444800000)?
+    let mut ca_public: Bytes = list.with_capacity(65u64)
+    let Ok(take ca_key) = secret.sign_key(P256, r, "sign(p256)", mut ca_public) else {
+        return None
+    }
+    let issuer = std.x509_build.Issuer(
+        key: take ca_key,
+        public: take ca_public,
+        common_name: string.from("load CA"),
+    )
+    let mut ca: Bytes = list.new()
+    let mut root: Bytes = list.new()
+    let mut public: Bytes = list.with_capacity(65u64)
+    let mut leaf: Bytes = list.new()
+    if result.is_err(std.x509_build.ca_p256(mut ca, issuer, r, 1, start, end))
+        || result.is_err(std.pem.write(mut root, Certificate, ca, 65536u64)) {
+        return None
+    }
+    let Ok(take key) = secret.sign_key(P256, r, "tls_serve sign(p256)", mut public) else {
+        return None
+    }
+    let made = std.x509_build.leaf_p256(
+        mut leaf,
+        issuer,
+        r,
+        public,
+        2,
+        "localhost",
+        [Dns("localhost")],
+        start,
+        end,
+    )
+    if result.is_err(made) {
+        return None
+    }
+    Some((take leaf, take key, take root))
+}
+
+type Behind: send {
+    front: runner.http_front.Front,
+    clock: Clock,
+    tasks: Tasks,
+    err: Stderr,
+}
+
+fn answer_h2(take b: Behind) waits {
+    let Behind(front: take front, clock, tasks, err) = take b
+    if let Some(take routing) = plaintext_routes() {
+        let _ = std.http.serve(
+            runner.http_front.ingress(take front),
+            clock,
+            tasks,
+            err,
+            serving(),
+            take routing,
+            (),
+        )
+    }
+}
+
+/// TLS 1.3 connections offering h2, handed one after the other to Runner's HTTP/2 front.
+fn serve_h2(n: Net, clock: Clock, tasks: Tasks, out: Stdout, err: Stderr) -> Result[(), ()] waits {
+    let Some((take leaf, take key, _)) = localhost_identity() else {
+        return Error(())
+    }
+    let chain: List[Bytes] = [take leaf]
+    let alpn: List[String] = ["h2"]
+    let funding = runner.FrontFunding(
+        frame_limit: 16384u64,
+        row_bytes: 16356u64,
+        group_bytes: 67108864u64,
+        reader_bytes: 262144u64,
+        writer_bytes: 131072u64,
+        service_bytes: 262144u64,
+        wide_bytes: 0u64,
+    )
+    let Ok(
+        (take control, take front, take _owner),
+    ) = runner.local_edge_front(tasks, clock, serving(), funding) else {
+        return Error(())
+    }
+    let _place = task.spawn(
+        tasks,
+        bytes 268435456,
+        Behind(front: take front, clock, tasks, err),
+        answer_h2,
+    )
+    let Ok((take bound, local)) = host.listen(n, std.net.localhost(0u16), 1024u16) else {
+        return Error(())
+    }
+    let mut listener = take bound
+    listening(out, local.port)?
+    loop {
+        let Ok((take socket, peer)) = host.accept(mut listener, Never) else {
+            return Error(())
+        }
+        let until: Until = At(clock, host.mono_ns(clock) + 5u64 * load_stats.SECOND)
+        let Ok(take hello) = tls.hello(take socket, until) else {
+            continue
+        }
+        let Ok(
+            (take reader, take writer, _),
+        ) = tls.accept(take hello, chain, key, alpn, until) else {
+            continue
+        }
+        let handed = runner.hand_front_h2_client(
+            control,
+            take reader,
+            take writer,
+            peer,
+            host.mono_ns(clock),
+            None,
+            None,
+            None,
+        )
+        if !handed {
+            complain(err, "the front refused a connection")
+        }
     }
 }
 
@@ -333,7 +482,7 @@ pub fn load(
     err: Stderr,
 ) -> Result[(), ()] waits {
     let usage =
-        "usage: load udp|h3|tcp|h1 PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--expect-wrong]"
+        "usage: load udp|h3|tcp|h1|h2 PORT RATE_RPS DURATION_S WARMUP_S REPLY_BYTES [PIN] [--connections N] [--expect-wrong]"
     let Some(mode) = argument(a, 0u64) else {
         complain(err, usage)
         return Error(())
@@ -364,11 +513,15 @@ pub fn load(
     }
     let mut pin = string.new()
     let mut wrong = false
+    let mut connections = 1u64
     let mut i = 6u64
     while let Some(extra) = argument(a, i) {
         i += 1u64
         if extra == "--expect-wrong" {
             wrong = true
+        } else if extra == "--connections" && (mode == "h2" || mode == "h3") {
+            connections = option.unwrap_or(number_at(a, i), 0u64)
+            i += 1u64
         } else if mode == "h3" && string.byte_len(pin) == 0u64 {
             pin = take extra
         } else {
@@ -377,13 +530,15 @@ pub fn load(
         }
     }
     if mode == "h3" && string.byte_len(pin) != 64u64
-        || mode == "h1" && reply != string.byte_len(PLAINTEXT) {
+        || (mode == "h1" || mode == "h2") && reply != string.byte_len(PLAINTEXT)
+        || connections == 0u64
+        || connections > CONNECTIONS_MAX {
         complain(err, usage)
         return Error(())
     }
     let to: u16 = int.truncate(port)
     let spec = load_stats.Spec(mode: clone(mode), rate, duration_s, warmup_s, reply, wrong)
-    let mut expect = if mode == "h1" {
+    let mut expect = if mode == "h1" || mode == "h2" {
         string.into_bytes(string.from(PLAINTEXT))
     } else {
         body(reply)
@@ -395,8 +550,8 @@ pub fn load(
     let mut server = string.new()
     let ran = if mode == "udp" {
         load_udp(spec, to, n, clock, expect, mut st)
-    } else if mode == "h3" {
-        load_h3(spec, to, pin, n, clock, r, expect, mut st)
+    } else if mode == "h3" || mode == "h2" {
+        load_mux(spec, to, pin, connections, n, clock, r, tasks, expect, mut st)
     } else if mode == "tcp" || mode == "h1" {
         load_lanes(spec, to, n, clock, tasks, expect, mut st, mut server)
     } else {
@@ -861,28 +1016,334 @@ fn absorb(mut t: Track, events: List[h3.Event]) {
     }
 }
 
-fn load_h3(
+/// One connection's share of an HTTP/2 or HTTP/3 run: every `step`-th request from `first`.
+type Mux: send {
+    first: u64,
+    step: u64,
+    spec: load_stats.Spec,
+    port: u16,
+    pin: String,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    t0: u64,
+    expect: Bytes,
+}
+
+/// The run's number for this connection's request `k`.
+fn numbered(m: Mux, k: u64) -> u64 {
+    m.first + k * m.step
+}
+
+fn due_at(m: Mux, k: u64) -> u64 {
+    m.t0 + load_stats.offset_ns(m.spec, numbered(m, k))
+}
+
+fn share_of(m: Mux) -> u64 {
+    (load_stats.total(m.spec) + m.step - 1u64 - m.first) / m.step
+}
+
+fn run_mux(take m: Mux) -> Result[load_stats.Stats, String] waits {
+    let mut st = load_stats.empty(share_of(m))
+    if m.spec.mode == "h2" {
+        load_h2(m, mut st)?
+    } else {
+        load_h3(m, mut st)?
+    }
+    Ok(take st)
+}
+
+fn load_mux(
     s: load_stats.Spec,
     port: u16,
     pin: String,
+    connections: u64,
     n: Net,
     clock: Clock,
     r: Random,
+    tasks: Tasks,
     expect: Bytes,
     mut st: load_stats.Stats,
 ) -> Result[(), String] waits {
-    let Some(take config) = h3_endpoint_config(r) else {
+    let t0 = host.mono_ns(clock) + 200000000u64
+    let mut lanes: List[Task[Result[load_stats.Stats, String]]] = list.with_capacity(connections)
+    for first in 0u64 .. connections {
+        let m = Mux(
+            first,
+            step: connections,
+            spec: clone(s),
+            port,
+            pin: clone(pin),
+            net: n,
+            clock,
+            random: r,
+            t0,
+            expect: clone(expect),
+        )
+        list.push(mut lanes, task.spawn(tasks, bytes MUX_BYTES / connections, take m, run_mux))
+    }
+    for take h in lanes {
+        match task.join(take h) {
+            Ok(Ok(take part)) => load_stats.merge(mut st, part),
+            Ok(Error(why)) => return Error(clone(why)),
+            Error(_) => return Error("a connection's task failed"),
+        }
+    }
+    Ok(())
+}
+
+/// A request on its HTTP/2 stream. The k-th stream a client opens is 2k + 1.
+type Asked: send {
+    k: u64,
+    status: bool,
+    got: u64,
+    bad: bool,
+    dropped: bool,
+    over: bool,
+}
+
+fn asked_on(asked: List[Asked], stream: u32) -> Option[u64] {
+    let id: u64 = int.widen(stream)
+    let at = id >> 1u64
+    if id % 2u64 != 1u64 || at >= list.len(asked) {
+        return None
+    }
+    Some(at)
+}
+
+fn h2_get() -> Option[h2.hpack.Fields] {
+    let Ok(take made) = h2.hpack.fields(256, 8) else {
+        return None
+    }
+    let mut f = take made
+    h2.hpack.push(mut f, b":method", b"GET", false)
+    h2.hpack.push(mut f, b":scheme", b"https", false)
+    h2.hpack.push(mut f, b":authority", b"localhost", false)
+    h2.hpack.push(mut f, b":path", b"/plaintext", false)
+    Some(take f)
+}
+
+/// One HTTP/2 connection over TLS 1.3, driven by one task that waits for whichever comes first:
+/// the next request, the oldest one's deadline or the server's bytes.
+fn load_h2(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
+    let s = view m.spec
+    let clock = m.clock
+    let Some((_, _, take root)) = localhost_identity() else {
+        return Error("no trust root")
+    }
+    let until: Until = At(clock, m.t0 + 5u64 * load_stats.SECOND)
+    let Ok(take socket) = host.connect(m.net, std.net.localhost(m.port), until) else {
+        return Error("connect failed")
+    }
+    let alpn: List[String] = ["h2"]
+    let Ok(
+        (take input, take output, _),
+    ) = tls.connect(m.net, take socket, "localhost", Roots(take root), alpn, until) else {
+        return Error("TLS handshake failed")
+    }
+    let mut from = take input
+    let mut to = take output
+    let mut limits = h2.limits()
+    limits.tuning.local_streams_max = 256
+    limits.max_concurrent_streams = 1
+    let (
+        Ok(take p0),
+        Ok(take s0),
+        Some(get),
+    ) = (h2.engine.connection_pool(limits), h2.engine.scratch(limits), h2_get()) else {
+        return Error("no room for a connection")
+    }
+    let mut pool = take p0
+    let mut scratch = take s0
+    let Ok(take c0) = h2.engine.new(Client, limits, pool) else {
+        return Error("the client's limits are refused")
+    }
+    let mut c = take c0
+    let mut out: Bytes = list.with_capacity(65536u64)
+    let mut buf: Bytes = list.with_capacity(65536u64)
+    h2.engine.start(mut c, mut out)
+    let count = share_of(m)
+    let mut asked: List[Asked] = list.with_capacity(count)
+    let mut next = 0u64
+    let mut oldest = 0u64
+    // Opened requests whose stream ended, answered in time or not.
+    let mut ended = 0u64
+    let mut settled = false
+    let last = m.t0 + load_stats.offset_ns(s, load_stats.total(s)) + 2u64 * load_stats.DROP_NS
+    loop {
+        let now = host.mono_ns(clock)
+        let mut full = !settled
+        while next < count && due_at(m, next) <= now {
+            let due = due_at(m, next)
+            if now >= due + load_stats.DROP_NS {
+                // A request that found no free stream in time was never sent.
+                load_stats.note_unsent(mut st, s, numbered(m, next))
+                load_stats.note_send(mut st, s, numbered(m, next), load_stats.since(now, due))
+                load_stats.note_drop(mut st, s, numbered(m, next))
+                next += 1u64
+                continue
+            }
+            if full {
+                break
+            }
+            match h2.engine.open(mut c, mut pool, get, true, mut scratch, mut out) {
+                Ok(id) => {
+                    if int.widen(id) != 2u64 * list.len(asked) + 1u64 {
+                        return Error("unexpected request stream id")
+                    }
+                    list.push(
+                        mut asked,
+                        Asked(
+                            k: next,
+                            status: false,
+                            got: 0u64,
+                            bad: false,
+                            dropped: false,
+                            over: false,
+                        ),
+                    )
+                    load_stats.note_send(mut st, s, numbered(m, next), load_stats.since(now, due))
+                    next += 1u64
+                },
+                Error(StreamLimit) => {
+                    full = true
+                },
+                Error(_) => return Error("a stream did not open"),
+            }
+        }
+        while oldest < list.len(asked) {
+            let k = asked[oldest].k
+            if !asked[oldest].over {
+                if now < due_at(m, k) + load_stats.DROP_NS {
+                    break
+                }
+                asked[oldest].dropped = true
+                load_stats.note_drop(mut st, s, numbered(m, k))
+            }
+            oldest += 1u64
+        }
+        if !list.is_empty(out) {
+            if let Error(_) = std.net.send_all(mut to, out, b"", At(clock, last)) {
+                return Error("send failed")
+            }
+            list.clear(mut out)
+            h2.engine.drained(mut c)
+        }
+        if next >= count && oldest >= list.len(asked) && (ended == list.len(asked) || now >= last) {
+            return Ok(())
+        }
+        let mut wake = last
+        if next < count {
+            // Without a free stream only a reply or the deadline moves the next request.
+            wake = if full {
+                due_at(m, next) + load_stats.DROP_NS
+            } else {
+                due_at(m, next)
+            }
+        }
+        if oldest < list.len(asked) {
+            wake = order.min(wake, due_at(m, asked[oldest].k) + load_stats.DROP_NS)
+        }
+        list.clear(mut buf)
+        match host.recv_bounded(mut from, mut buf, 65536u64, At(clock, wake)) {
+            Ok(0) => return Error("the server closed the connection"),
+            Ok(_) => {},
+            Error(TimedOut) => continue,
+            Error(_) => return Error("receive failed"),
+        }
+        let arrived = host.mono_ns(clock)
+        let mut at = 0u64
+        loop {
+            let Ok(
+                ev,
+            ) = h2.engine.receive(mut c, mut pool, buf, mut at, mut scratch, mut out) else {
+                return Error("the server broke HTTP/2")
+            }
+            let mut finished: Option[u64] = None
+            match ev {
+                NeedMore => break,
+                PeerSettings => {
+                    settled = true
+                },
+                Head(stream, end_stream) => {
+                    if let Some(i) = asked_on(asked, stream) {
+                        let f = h2.engine.scratch_fields(scratch)
+                        asked[i].status = match h2.hpack.find(f, b":status") {
+                            Some(j) => h2.hpack.value(f, j) == b"200",
+                            None => false,
+                        }
+                        if end_stream {
+                            finished = Some(i)
+                        }
+                    }
+                },
+                Data(stream, lo, hi, end_stream) => {
+                    if hi > lo {
+                        h2.engine.consumed(mut c, mut pool, stream, hi - lo)
+                    }
+                    if let Some(i) = asked_on(asked, stream) {
+                        let had = asked[i].got
+                        let has = had + hi - lo
+                        if has > s.reply
+                            || list.slice(buf, lo, hi) != list.slice(m.expect, had, has) {
+                            asked[i].bad = true
+                        }
+                        asked[i].got = has
+                        if end_stream {
+                            finished = Some(i)
+                        }
+                    }
+                },
+                Trailers(stream) => {
+                    finished = asked_on(asked, stream)
+                },
+                PeerReset(stream, ..) | StreamError(stream, ..) => {
+                    finished = asked_on(asked, stream)
+                    if let Some(i) = finished {
+                        asked[i].bad = true
+                    }
+                },
+                GoAway(..) => return Error("the server closed the connection"),
+                _ => {},
+            }
+            if let Some(i) = finished {
+                if asked[i].over {
+                    continue
+                }
+                asked[i].over = true
+                ended += 1u64
+                let ok = asked[i].status && !asked[i].bad && asked[i].got == s.reply
+                let number = numbered(m, asked[i].k)
+                if !asked[i].dropped {
+                    let due = due_at(m, asked[i].k)
+                    load_stats.note_reply(mut st, s, number, ok, load_stats.since(arrived, due))
+                } else if ok {
+                    load_stats.note_late_reply(mut st, s, number)
+                }
+            }
+        }
+        h2.engine.tick(mut c)
+        let _ = h2.engine.write_credit(mut c, mut pool, 4096, mut out)
+    }
+}
+
+fn load_h3(m: Mux, mut st: load_stats.Stats) -> Result[(), String] waits {
+    let s = view m.spec
+    let clock = m.clock
+    let Some(take config) = h3_endpoint_config(m.random) else {
         return Error("endpoint keys")
     }
-    let Ok(take e0) = quic.endpoint(r, take config, list.new()) else {
+    let Ok(take e0) = quic.endpoint(m.random, take config, list.new()) else {
         return Error("quic endpoint")
     }
     let mut e = take e0
-    let Ok((take bound, _)) = host.udp_bind(n, std.net.localhost(0u16), udp_options(1024u32)) else {
+    let Ok(
+        (take bound, _),
+    ) = host.udp_bind(m.net, std.net.localhost(0u16), udp_options(1024u32)) else {
         return Error("udp bind failed")
     }
     let mut sock = take bound
-    let Some(take pinned) = pins(pin) else {
+    let Some(take pinned) = pins(m.pin) else {
         return Error("PIN must be 64 hex digits")
     }
     let Ok(
@@ -890,7 +1351,7 @@ fn load_h3(
     ) = quic.connect(
         mut e,
         host.mono_ns(clock),
-        std.net.localhost(port),
+        std.net.localhost(m.port),
         string.from("localhost"),
         take pinned,
         None,
@@ -898,7 +1359,7 @@ fn load_h3(
     ) else {
         return Error("quic connect")
     }
-    let count = load_stats.total(s)
+    let count = share_of(m)
     let mut t = track(count)
     let mut path = string.from("/r")
     string.push(mut path, "\(s.reply)")
@@ -907,7 +1368,6 @@ fn load_h3(
     let mut hev: List[h3.Event] = list.new()
     let mut buf: Bytes = list.with_capacity(65536u64)
     let started_at = host.mono_ns(clock)
-    let mut t0 = 0u64
     let mut due = 0u64
     let mut opened = 0u64
     let mut oldest = 0u64
@@ -916,7 +1376,7 @@ fn load_h3(
     loop {
         let now = host.mono_ns(clock)
         let wake = if let Some(mut h) = conn {
-            while due < count && t0 + load_stats.offset_ns(s, due) <= now {
+            while due < count && due_at(m, due) <= now {
                 due += 1u64
             }
             while opened < due {
@@ -940,8 +1400,8 @@ fn load_h3(
                         load_stats.note_send(
                             mut st,
                             s,
-                            opened,
-                            load_stats.since(now, t0 + load_stats.offset_ns(s, opened)),
+                            numbered(m, opened),
+                            load_stats.since(now, due_at(m, opened)),
                         )
                         opened += 1u64
                     },
@@ -949,39 +1409,38 @@ fn load_h3(
                 }
             }
             while oldest < due
-                && (
-                    t.state[oldest] != 0u8
-                        || now >= t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
-                ) {
+                && (t.state[oldest] != 0u8 || now >= due_at(m, oldest) + load_stats.DROP_NS) {
                 if t.state[oldest] == 0u8 {
                     t.state[oldest] = 2u8
                     // A request never opened was never sent either.
                     if oldest >= opened {
-                        load_stats.note_unsent(mut st, s, oldest)
+                        load_stats.note_unsent(mut st, s, numbered(m, oldest))
                         load_stats.note_send(
                             mut st,
                             s,
-                            oldest,
-                            load_stats.since(now, t0 + load_stats.offset_ns(s, oldest)),
+                            numbered(m, oldest),
+                            load_stats.since(now, due_at(m, oldest)),
                         )
                     }
-                    load_stats.note_drop(mut st, s, oldest)
+                    load_stats.note_drop(mut st, s, numbered(m, oldest))
                 }
                 oldest += 1u64
             }
-            let drained = t0 + load_stats.offset_ns(s, count) + 2u64 * load_stats.DROP_NS
+            let drained = m.t0
+                + load_stats.offset_ns(s, load_stats.total(s))
+                + 2u64 * load_stats.DROP_NS
             if oldest >= count && (ended == list.len(t.by_stream) || now >= drained) {
                 break
             }
             let mut w = if oldest >= count {
                 drained
             } else if oldest < due {
-                t0 + load_stats.offset_ns(s, oldest) + load_stats.DROP_NS
+                due_at(m, oldest) + load_stats.DROP_NS
             } else {
-                t0 + load_stats.offset_ns(s, due)
+                due_at(m, due)
             }
             if due < count {
-                w = order.min(w, t0 + load_stats.offset_ns(s, due))
+                w = order.min(w, due_at(m, due))
             }
             // Requests that wait for stream credit retry once the peer grants more.
             if opened < due {
@@ -1006,7 +1465,6 @@ fn load_h3(
                             return Error("h3 start")
                         }
                         conn = Some(take started)
-                        t0 = host.mono_ns(clock) + 10000000u64
                     }
                 },
                 Closed(_, _) => return Error("connection closed"),
@@ -1041,7 +1499,7 @@ fn load_h3(
                         Ok(k) => {
                             let at = t.got[seq]
                             if at + k > s.reply
-                                || list.slice(buf, 0u64, k) != list.slice(expect, at, at + k) {
+                                || list.slice(buf, 0u64, k) != list.slice(m.expect, at, at + k) {
                                 t.bad[seq] = true
                             }
                             t.got[seq] = at + k
@@ -1064,7 +1522,7 @@ fn load_h3(
                     t.state[seq] = 3u8
                     ended += 1u64
                     if ok {
-                        load_stats.note_late_reply(mut st, s, seq)
+                        load_stats.note_late_reply(mut st, s, numbered(m, seq))
                     }
                 } else if t.state[seq] == 0u8 {
                     t.state[seq] = 1u8
@@ -1072,9 +1530,9 @@ fn load_h3(
                     load_stats.note_reply(
                         mut st,
                         s,
-                        seq,
+                        numbered(m, seq),
                         ok,
-                        load_stats.since(arrived, t0 + load_stats.offset_ns(s, seq)),
+                        load_stats.since(arrived, due_at(m, seq)),
                     )
                 }
             }
