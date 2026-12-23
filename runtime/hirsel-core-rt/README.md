@@ -51,13 +51,13 @@ The launcher joins the writer after the guest exits and reports loss on
 standard error. It never syncs the tape or substitutes an I/O failure for
 the program's exit status.
 
-For the Linux x86-64 [output probe](tests/record_output.hirsel), add the
-probe to the runtime driver's `inputs runtime linux-x86_64 recording`
-list and link `hirsel_core_record_output` as main. With no arguments the
-probe prints `42` and exits 8. Set `HIRSEL_RECORD` to a new path and repeat.
-Passing that path as the only argument replays silently and exits zero.
-Recording again to the existing path must preserve its bytes, print `42`,
-exit 8 and report `record: truncated at 0: storage failure` on standard error.
+The Linux x86-64 parity suite links the [output probe](tests/record_output.inc)
+against the same runtime archive as the provider tests. To run just the
+[output checks](../tests/driver/record_output.hirsel), use
+`"$runner/host" "$runner/driver" record-output "$rt_build" "$out"`.
+They check output and exit with capture off and on, private tape permissions,
+no live writes during replay, and loss diagnostics for a missing directory
+or a collision with an existing tape.
 
 [Grants](bare/grants.hirsel) checks the ordered requirement rows, indices,
 duplicate kinds, directory count, network rule and grant mask. [Operations](bare/operations.hirsel)

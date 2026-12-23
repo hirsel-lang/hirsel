@@ -1,8 +1,13 @@
+struct Outcome { value: u64, error: u64, written: u64, status: u8, kind: u8 }
+extern fn hirsel_core_host_io(ctx: u64, op: u8, id: u64, carrier: u64, mode: u8, site: u64) -> Outcome noalloc
+extern fn hirsel_core_os_run_recording(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8, identity: u64, revision: u64, build: u64) -> u8 noalloc
+extern fn hirsel_core_os_replay(input: u64, names: u64, sources: u64, entry: fn(u64, u64, u64) -> u8, path: u64, mode: u64, identity: u64, revision: u64, build: u64, descriptors: u64, spawns: u64) -> u8 noalloc
+
 @private_kernel
 fn write_output(ctx: u64, cfg: u64, out: u64) -> u8 noalloc {
     let line = [0x0a3234]
     let buf = [rt.ptr(line), 3, 3]
-    let result = hirsel_core_host_io(ctx, 12u8, rt.load64(rt.load64(cfg + 24)), rt.ptr(buf), 0u8, 1)
+    let result = c.hirsel_core_host_io(ctx, 12u8, rt.load64(rt.load64(cfg + 24)), rt.ptr(buf), 0u8, 1)
     rt.store8(out, 2)
     rt.store8(
         out + 1,
@@ -27,9 +32,9 @@ pub fn hirsel_core_record_output(argc: u64, argv: u64) -> u8 noalloc {
     rt.store64(cfg + 320, 4)
     rt.store64(cfg + 336, 0x74757074756f)
     if argc == 1 {
-        hirsel_core_os_run_recording(cfg, 0, 0, write_output, cfg + 336, cfg + 344, cfg + 376)
+        c.hirsel_core_os_run_recording(cfg, 0, 0, write_output, cfg + 336, cfg + 344, cfg + 376)
     } else {
-        hirsel_core_os_replay(
+        c.hirsel_core_os_replay(
             cfg,
             0,
             0,
