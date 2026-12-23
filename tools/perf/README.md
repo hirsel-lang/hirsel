@@ -114,7 +114,8 @@ commit names.
 On its own the command measures what needs no quiet host: the compiler's own work counts,
 instructions, program sizes and memory, for a cold build, a build after one edit and a run of the
 program. `hirsel-perf change PARENT CHANGE --host HOST --timed` instead holds the box lease and
-measures times, eight rounds for each program. `--window WINDOW` runs one window alone, by the name
+measures times, eight rounds for each program.
+`hirsel-perf change PARENT CHANGE --host HOST --window WINDOW` runs one window alone, by the name
 the report gives it. With no host named, each form reads the windows that have already run again.
 
 Both compilers build the same sources with the same arguments on the same host: the parent's own
