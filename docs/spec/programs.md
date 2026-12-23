@@ -250,7 +250,9 @@ seed-only environment supplies the runner's seed or its absence. Native foreign 
 a native foreign grant requires execution ([FFI-8](foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
 Live or unsupported launches execute. Where every parameter of the selected tests is a
 `Tasks`, each test is classified on its own: one that takes no parameter and only computes
-is determined, whatever the tests beside it do.
+is determined, whatever the tests beside it do. `conn.new`, `conn.try_send` and
+`conn.try_receive` count as computing there: such a test starts no task and is given no
+connection, so it alone holds both ends of one that it makes.
 
 A test whose reach holds a function of a foreign module that declares `thread: Initial`
 executes in a process of its own, and that process's initial thread is the module's lane
