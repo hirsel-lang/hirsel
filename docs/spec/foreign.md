@@ -451,7 +451,8 @@ scalar's type name, or `new K` for `Option[foreign.Ptr[K]]`. So `sqlite`'s close
 prints, for the foreign module `P`, a C header with each function's prototype as FFI-5's
 table gives it, and a macro `HIRSEL_ABI_TEXT` whose expansion is one `static`, `__attribute__((used))`
 definition, placed in section `.hirsel_abi` (`__TEXT,__hirsel_abi` on Mach-O), of a `const char` array holding the module's ABI text with no
-terminating zero. The adapter includes that header, so its C compiler checks every definition
+terminating zero. Where the C compiler knows the `nonstring` attribute, the definition carries it, so
+`-Wextra -Werror` accepts the array. The adapter includes that header, so its C compiler checks every definition
 against the prototype the Hirsel header implies, and it expands `HIRSEL_ABI_TEXT` once. FFI-3 refuses an archive whose ABI text differs from the headers that call it.
 In a build from a code store the check reads each function's header text from its foreign
 leaf, and `F` in these diagnostics is `object E`, `E` the archive's SHA-256. Every check of
