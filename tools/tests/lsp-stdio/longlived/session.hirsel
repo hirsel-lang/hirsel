@@ -1,0 +1,268 @@
+// One running language server or watch, driven as an editor or a saving user does.
+
+pub type Session {
+    child: Proc,
+    input: WriteHalf,
+    output: ReadHalf,
+    wire: client.Wire,
+    /// Published errors by document, as the server last sent them.
+    errors: Map[String, String],
+    versions: Map[String, u64],
+    root: String,
+    pid: u64,
+}
+
+fn launch(run: HostExec, args: List[String], home: String, cache: String) -> HostCommand {
+    let mut argv: List[Bytes] = []
+    for a in args {
+        list.push(mut argv, clone(string.as_bytes(a)))
+    }
+    HostCommand(
+        args: take argv,
+        inherit_env: true,
+        set: [("HIRSEL_CACHE_DIR", clone(string.as_bytes(cache)))],
+        remove: [],
+        cwd: clone(home),
+        stdin: Pipe,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+}
+
+/// Starts `args` in `home`. The first line of its output is its process id, which it keeps.
+pub fn start(
+    run: HostExec,
+    args: List[String],
+    root: String,
+    home: String,
+    cache: String,
+) -> Result[Session, String] waits {
+    let started = exec.host_shell(
+        run,
+        "echo $$; exec \"$0\" \"$@\"",
+        launch(run, args, home, cache),
+    )
+    let Ok(Spawned(take child, Some(take input), Some(take output), _)) = started else {
+        return Error("cannot start \(args[0])")
+    }
+    let mut s = Session(
+        child: take child,
+        input: take input,
+        output: take output,
+        wire: client.wire(),
+        errors: map.new(),
+        versions: map.new(),
+        root: "\(root)/\(home)",
+        pid: 0,
+    )
+    let first = client.receive_line(mut s.output, mut s.wire)?
+    s.pid = int.parse_uint(first, 10) ?=> |_| "the child printed no process id"
+    Ok(take s)
+}
+
+fn tell(mut s: Session, body: String) -> Result[(), String] waits {
+    client.send(mut s.input, body)
+}
+
+fn notify(mut s: Session, method: String, params: String) -> Result[(), String] waits {
+    tell(mut s, "{\"jsonrpc\":\"2.0\",\"method\":\"\(method)\",\"params\":\(params)}")
+}
+
+pub fn uri(s: Session, path: String) -> String {
+    "file://\(s.root)/\(path)"
+}
+
+fn note(mut s: Session, message: String) -> Result[Option[u64], String] {
+    region reg {
+        let Ok(doc) = std.json.parse(reg, message) else {
+            return Error("the server sent invalid JSON")
+        }
+        if let Some(id) = client.field(doc, "id") {
+            return Ok(std.json.as_u64(id))
+        }
+        let Some(params) = client.field(doc, "params") else {
+            return Ok(None)
+        }
+        let (
+            Some(to),
+            Some(Arr(items)),
+        ) = (client.field(params, "uri"), client.field(params, "diagnostics")) else {
+            return Ok(None)
+        }
+        let Some(name) = std.json.as_text(to) else {
+            return Error("a publication names no document")
+        }
+        let mut found = ""
+        let mut i = 0u64
+        while let Some(item) = indexed.get(items, i) {
+            i += 1
+            let Some(severity) = client.field(item, "severity") else {
+                return Error("a diagnostic has no severity")
+            }
+            if std.json.as_u64(severity) != Some(1) {
+                continue
+            }
+            for key in ["range", "code", "message"] {
+                if let Some(value) = client.field(item, key) {
+                    std.json.push_canonical(mut found, value) ?=> |_| "invalid diagnostic"
+                }
+            }
+            string.push(mut found, "\n")
+        }
+        map.insert(mut s.errors, clone(name), take found)
+        if let Some(version) = client.field(params, "version") {
+            if let Some(v) = std.json.as_u64(version) {
+                map.insert(mut s.versions, clone(name), v)
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Reads until the server has published `path` at `version` and answered a request sent after that.
+pub fn settle(mut s: Session, path: String, version: u64) -> Result[(), String] waits {
+    let name = uri(s, path)
+    while option.copied(map.get(s.versions, name)) != Some(version) {
+        let message = client.receive(mut s.output, mut s.wire)?
+        let _ = note(mut s, message)?
+    }
+    let id = 1000 + version
+    tell(
+        mut s, "{\"jsonrpc\":\"2.0\",\"id\":\(id),\"method\":\"longlived/barrier\",\"params\":null}",
+    )?
+    loop {
+        let message = client.receive(mut s.output, mut s.wire)?
+        if note(mut s, message)? == Some(id) {
+            return Ok(())
+        }
+    }
+}
+
+pub fn initialize(mut s: Session) -> Result[(), String] waits {
+    let root = clone(s.root)
+    tell(
+        mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"processId\":null,\"rootUri\":\"file://\(root)\",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}",
+    )?
+    loop {
+        let message = client.receive(mut s.output, mut s.wire)?
+        if note(mut s, message)? == Some(1) {
+            break
+        }
+    }
+    notify(mut s, "initialized", "{}")
+}
+
+pub fn open(mut s: Session, path: String, version: u64, text: String) -> Result[(), String] waits {
+    let at = uri(s, path)
+    opened(mut s, at, version, text)
+}
+
+/// Opens a document at an absolute path outside the program and leaves it open.
+pub fn hold(mut s: Session, path: String, text: String) -> Result[(), String] waits {
+    opened(mut s, "file://\(path)", 1, text)
+}
+
+fn opened(mut s: Session, at: String, version: u64, text: String) -> Result[(), String] waits {
+    let mut params = "{\"textDocument\":{\"uri\":\"\(at)\",\"languageId\":\"hirsel\",\"version\":\(version),\"text\":"
+    std.json.push_quoted(mut params, text)
+    string.push(mut params, "}}")
+    notify(mut s, "textDocument/didOpen", params)
+}
+
+fn lines(text: String) -> u64 {
+    let mut n = 0u64
+    for b in string.as_bytes(text) {
+        if b == b'\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+/// Sends the edit from `before` to `after` as an editor does: only the lines that differ.
+pub fn change(
+    mut s: Session,
+    path: String,
+    version: u64,
+    before: String,
+    after: String,
+) -> Result[(), String] waits {
+    let mut from = 0u64
+    let mut same = 0u64
+    let shorter = std.order.min(string.byte_len(before), string.byte_len(after))
+    let old = string.as_bytes(before)
+    let new = string.as_bytes(after)
+    while from < shorter && old[from] == new[from] {
+        from += 1
+        if new[from - 1] == b'\n' {
+            same = from
+        }
+    }
+    let start = lines(string.slice(before, 0, same))
+    let end = lines(before)
+    let mut params = "{\"textDocument\":{\"uri\":\"\(uri(s, path))\",\"version\":\(version)},\"contentChanges\":[{\"range\":{\"start\":{\"line\":\(start),\"character\":0},\"end\":{\"line\":\(end),\"character\":0}},\"text\":"
+    std.json.push_quoted(mut params, string.slice(after, same, string.byte_len(after)))
+    string.push(mut params, "}]}")
+    notify(mut s, "textDocument/didChange", params)
+}
+
+pub fn close(mut s: Session, path: String) -> Result[(), String] waits {
+    let at = uri(s, path)
+    let _ = map.remove(mut s.versions, at)
+    notify(mut s, "textDocument/didClose", "{\"textDocument\":{\"uri\":\"\(at)\"}}")
+}
+
+pub fn files_changed(mut s: Session, path: String, change: u64) -> Result[(), String] waits {
+    let at = uri(s, path)
+    notify(
+        mut s,
+        "workspace/didChangeWatchedFiles", "{\"changes\":[{\"uri\":\"\(at)\",\"type\":\(change)}]}",
+    )
+}
+
+/// The errors now shown, by document in name order. Empty when the program is accepted.
+pub fn shown(s: Session) -> String {
+    let mut names: List[String] = []
+    for (name, found) in s.errors {
+        if found != "" {
+            list.push(mut names, clone(name))
+        }
+    }
+    list.sort_ordered(mut names)
+    let mut out = ""
+    for name in names {
+        string.push(mut out, "\(name)\n\(option.unwrap(map.get(s.errors, name)))")
+    }
+    take out
+}
+
+/// The next line of a watch.
+pub fn line(mut s: Session) -> Result[String, String] waits {
+    client.receive_line(mut s.output, mut s.wire)
+}
+
+/// Whether the watch prints again within `ms`.
+pub fn more(mut s: Session, c: Clock, ms: u64) -> bool waits {
+    client.more(mut s.output, mut s.wire, At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms)))
+}
+
+/// Ends the process and says how it ended.
+pub fn finish(take s: Session, server: bool) -> Result[(), String] waits {
+    let mut held = take s
+    if server {
+        tell(mut held, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")?
+        tell(mut held, "{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")?
+    } else {
+        exec.signal(mut held.child, SigInt) ?=> |_| "cannot stop the watch"
+    }
+    let want = if server {
+        0u8
+    } else {
+        130u8
+    }
+    match exec.wait(mut held.child, Never) {
+        Ok(Exited(code)) if code == want => Ok(()),
+        _ => Error("the process under test did not stop cleanly"),
+    }
+}

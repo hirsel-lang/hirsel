@@ -1,0 +1,539 @@
+// Drives `hirsel lsp`, `hirsel check --watch` or `hirsel test --watch` through rounds of edit,
+// refusal, repair and revert, and records what the process and its cache hold as it runs.
+
+/// The longest a watch may take over one save.
+const ANSWER_MS: u64 = 120_000
+
+/// What the leaking variant leaves behind each round, far above what an allocator rounds to.
+const LEAK_BYTES: u64 = 262144
+
+type Mode: key = Lsp | Check | Test
+
+type Plan {
+    mode: Mode,
+    hirsel: String,
+    rounds: u64,
+    every: u64,
+    /// Each round leaves `LEAK_BYTES` behind: in the language server, or in a watch's cache.
+    leak: bool,
+}
+
+type State {
+    session: session.Session,
+    now: subject.Contents,
+    version: u64,
+}
+
+fn number(s: String) -> Result[u64, String] {
+    Ok(int.parse_uint(s, 10) ?=> |_| "\(s) is not a number")
+}
+
+fn capture(run: HostExec, script: String, args: List[String]) -> Result[String, String] waits {
+    let mut argv: List[Bytes] = []
+    for a in args {
+        list.push(mut argv, clone(string.as_bytes(a)))
+    }
+    let started = exec.host_shell(
+        run,
+        script,
+        HostCommand(
+            args: take argv,
+            inherit_env: true,
+            set: [],
+            remove: [],
+            cwd: "",
+            stdin: Null,
+            stdout: Pipe,
+            stderr: Inherited,
+            foreground: false,
+        ),
+    )
+    let Ok(Spawned(take child, _, Some(take output), _)) = started else {
+        return Error("cannot run a shell")
+    }
+    let mut proc = take child
+    let mut r = take output
+    let mut all: Bytes = []
+    loop {
+        let mut chunk: Bytes = list.with_capacity(65536)
+        let Ok(n) = host.recv_bounded(mut r, mut chunk, 65536, Never) else {
+            return Error("cannot read a shell's output")
+        }
+        if n == 0 {
+            break
+        }
+        list.append(mut all, chunk)
+    }
+    let Ok(Exited(0)) = exec.wait(mut proc, Never) else {
+        return Error("a measuring command failed: \(script)")
+    }
+    Ok(string.from_utf8(take all) ?=> |_| "a shell printed bytes that are not UTF-8")
+}
+
+/// Where the compiler's programs on x86-64 Linux count what they have been charged: `LIMIT` in
+/// compiler/hirsel-compiler/native_heap.s. It starts at the highest word less the root limit, so
+/// at zero without one.
+const CHARGE_AT: u64 = 0x3ff018
+
+/// The language server's `root_limit`, in compiler/hirsel-lsp/hirsel.hdata. Another value shifts
+/// every sample alike.
+const SERVER_LIMIT: u64 = 2147483648
+
+fn charged(proc: Dir, pid: u64) -> Result[u64, String] waits {
+    let mut f = std.file.open(proc, "\(pid)/mem", Read) ?=> |_| "cannot open the memory of \(pid)"
+    let mut raw: Bytes = list.with_capacity(8)
+    let n = std.file.read_at(mut f, CHARGE_AT, mut raw) ?=> |_| "cannot read the charge of \(pid)"
+    if n < 8 {
+        return Error("cannot read the charge of \(pid)")
+    }
+    let mut count = 0u64
+    for i in 0u64 .. 8 {
+        count = count * 256 + int.widen(raw[7 - i])
+    }
+    let left = 0xffff_ffff_ffff_ffff - count
+    if count < left {
+        return Ok(count)
+    }
+    if left > SERVER_LIMIT {
+        return Error("\(pid) has a limit above the language server's")
+    }
+    Ok(SERVER_LIMIT - left)
+}
+
+fn resident(proc: Dir, pid: u64) -> Result[u64, String] waits {
+    let mut raw = ""
+    std.file.read_string(proc, mut raw, "\(pid)/statm") ?=> |_| "cannot read what \(pid) holds"
+    let Some((_, rest)) = string.split_once(raw, " ") else {
+        return Error("unexpected statm")
+    }
+    let Some((pages, _)) = string.split_once(rest, " ") else {
+        return Error("unexpected statm")
+    }
+    Ok(number(pages)? * 4096)
+}
+
+fn append(d: Dir, path: String, line: String) -> Result[(), String] waits {
+    let mut f = std.file.open(d, path, Append) ?=> |_| "cannot open \(path)"
+    std.file.write_all(mut f, string.as_bytes("\(line)\n")) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+/// One line of a memory record, in the form tools/perf/runners/longlived.hirsel judges. A watch
+/// still saves and frees after it has answered, so its charge is read until it holds still.
+fn sample(
+    proc: Dir,
+    clock: Clock,
+    mut st: State,
+    d: Dir,
+    record: String,
+    pid: u64,
+    at: u64,
+    elapsed: u64,
+    disk_bytes: u64,
+) -> Result[(), String] waits {
+    let mut charge = charged(proc, pid)?
+    let mut still = false
+    for _ in 0u64 .. 100 {
+        let _ = session.more(mut st.session, clock, 50)
+        let now = charged(proc, pid)?
+        if now == charge {
+            still = true
+            break
+        }
+        charge = now
+    }
+    if !still {
+        return Error("the process under test never went quiet after round \(at)")
+    }
+    let why = "\"read from outside the process\""
+    append(
+        d,
+        record, "{\"kind\":\"memory_point\",\"point\":\"cycle\",\"count\":\(at),\"elapsed_ns\":\(elapsed),\"charged_bytes\":\(charge),\"resident_bytes\":\(resident(proc, pid)?),\"disk_bytes\":\(disk_bytes),\"unavailable\":{\"live_bytes\":\(why),\"allocated_bytes\":\(why),\"caches\":\(why)}}",
+    )
+}
+
+fn disk(run: HostExec, cache: String) -> Result[u64, String] waits {
+    number(string.trim_ascii(
+        capture(
+            run,
+            "find \"$0\" -type f -printf '%s\\n' | awk '{ n += $1 } END { printf \"%d\", n }'",
+            [clone(cache)],
+        )?,
+    ))
+}
+
+fn write(
+    d: Dir,
+    s: subject.Subject,
+    was: subject.Contents,
+    c: subject.Contents,
+) -> Result[(), String] waits {
+    let extra = subject.beside(s.manifest, subject.EXTRA)
+    if let Some(text) = c.extra {
+        subject.put(d, extra, text)?
+    }
+    if c.second != was.second {
+        subject.put(d, s.second, c.second)?
+    }
+    if c.first != was.first {
+        subject.put(d, s.first, c.first)?
+    }
+    if c.manifest != was.manifest {
+        subject.put(d, s.manifest, c.manifest)?
+    }
+    if option.is_none(c.extra) && option.is_some(was.extra) {
+        std.file.remove(d, extra) ?=> |_| "cannot remove \(extra)"
+    }
+    Ok(())
+}
+
+/// Shows `c` to the language server: buffers for the open sources, the disk for the manifest and
+/// the added source, and the notices an editor sends for those.
+fn edit_buffers(
+    d: Dir,
+    mut st: State,
+    s: subject.Subject,
+    c: subject.Contents,
+) -> Result[(), String] waits {
+    let extra = subject.beside(s.manifest, subject.EXTRA)
+    if c.manifest != st.now.manifest {
+        if let Some(text) = c.extra {
+            subject.put(d, extra, text)?
+        }
+        subject.put(d, s.manifest, c.manifest)?
+        if option.is_none(c.extra) {
+            session.close(mut st.session, extra)?
+            std.file.remove(d, extra) ?=> |_| "cannot remove \(extra)"
+            session.files_changed(mut st.session, extra, 3)?
+        } else {
+            session.files_changed(mut st.session, extra, 1)?
+        }
+        session.files_changed(mut st.session, s.manifest, 2)?
+    }
+    st.version += 1
+    if let Some(text) = c.extra {
+        match view st.now.extra {
+            None => session.open(mut st.session, extra, st.version, text)?,
+            Some(before) => {
+                let old = clone(before)
+                session.change(mut st.session, extra, st.version, old, text)?
+            },
+        }
+    }
+    if c.second != st.now.second {
+        let old = clone(st.now.second)
+        session.change(mut st.session, s.second, st.version, old, c.second)?
+    }
+    let old = clone(st.now.first)
+    session.change(mut st.session, s.first, st.version, old, c.first)
+}
+
+fn watch_answer(
+    run: HostExec,
+    clock: Clock,
+    mut st: State,
+    accepted: bool,
+    several: bool,
+) -> Result[String, String] waits {
+    let want = if accepted {
+        "\"exit\":0,"
+    } else {
+        "\"exit\":1,"
+    }
+    let mut last = "nothing"
+    loop {
+        if !session.more(mut st.session, clock, ANSWER_MS) {
+            return Error("the watch stopped answering; it last said \(last)")
+        }
+        let line = session.line(mut st.session)?
+        last = clone(line)
+        // Several saves may be answered more than once; the last answer is followed by silence.
+        if string.contains(line, want) && (!several || !session.more(mut st.session, clock, 120)) {
+            return Ok(line)
+        }
+    }
+}
+
+/// The part of a watch's answer that depends only on the sources.
+fn verdict_of(line: String) -> Result[String, String] {
+    region reg {
+        let Ok(doc) = std.json.parse(reg, line) else {
+            return Error("the watch printed invalid JSON")
+        }
+        let Some(found) = client.field(doc, "diagnostics") else {
+            return Error("the watch printed no diagnostics")
+        }
+        let mut out = ""
+        std.json.push_canonical(mut out, found) ?=> |_| "invalid diagnostics"
+        if let Some(result) = client.field(doc, "result") {
+            if let Some(root) = client.field(result, "root") {
+                std.json.push_canonical(mut out, root) ?=> |_| "invalid root"
+            }
+        }
+        Ok(take out)
+    }
+}
+
+fn arguments(p: Plan, member: String, watching: bool) -> List[String] {
+    let mut args: List[String] = [clone(p.hirsel)]
+    match p.mode {
+        Lsp => list.push(mut args, "lsp"),
+        Check => {
+            list.push(mut args, "check")
+            list.push(mut args, clone(member))
+        },
+        Test => {
+            list.push(mut args, "test")
+            list.push(mut args, clone(member))
+            list.push(mut args, "--all")
+        },
+    }
+    if p.mode != Lsp {
+        list.push(mut args, "--json")
+        list.push(mut args, "--offline")
+        if watching {
+            list.push(mut args, "--watch")
+        }
+    }
+    take args
+}
+
+fn begin(
+    run: HostExec,
+    p: Plan,
+    s: subject.Subject,
+    c: subject.Contents,
+    root: String,
+    cache: String,
+) -> Result[session.Session, String] waits {
+    let mut made = session.start(run, arguments(p, "", true), root, "program", cache)?
+    session.initialize(mut made)?
+    if let Some(text) = c.extra {
+        session.open(mut made, subject.beside(s.manifest, subject.EXTRA), 1, text)?
+    }
+    session.open(mut made, s.second, 1, c.second)?
+    session.open(mut made, s.first, 1, c.first)?
+    session.settle(mut made, s.first, 1)?
+    Ok(take made)
+}
+
+/// What a process that never saw an earlier round says about the same sources.
+fn fresh(
+    run: HostExec,
+    p: Plan,
+    s: subject.Subject,
+    c: subject.Contents,
+    root: String,
+    member: String,
+) -> Result[String, String] waits {
+    if p.mode == Lsp {
+        let mut other = begin(run, p, s, c, root, "\(root)/fresh")?
+        let shown = session.shown(other)
+        session.finish(take other, true)?
+        return Ok(shown)
+    }
+    let mut script = "cd program && HIRSEL_CACHE_DIR=\"$0\" \"$@\"; test $? -le 1"
+    let mut args = arguments(p, member, false)
+    list.insert(mut args, 0, "\(root)/fresh")
+    verdict_of(capture(run, script, args)?)
+}
+
+fn drive(
+    run: HostExec,
+    clock: Clock,
+    d: Dir,
+    proc: Dir,
+    out: Stdout,
+    p: Plan,
+    take s: subject.Subject,
+) -> Result[(), String] waits {
+    let root = string.from(string.trim_ascii(capture(run, "pwd -P", [])?))
+    let cache = "\(root)/cache"
+    let files = std.dir.narrow(d, "program") ?=> |_| "cannot open program"
+    let member = match string.strip_suffix(s.manifest, "/hirsel.hdata") {
+        Some(dir) => string.from(dir),
+        None => ".",
+    }
+    // Unpacks what the program depends on, which the processes under test may not fetch.
+    for store in [clone(cache), "\(root)/fresh"] {
+        let _ = capture(
+            run,
+            "cd program && HIRSEL_CACHE_DIR=\"$0\" \"$1\" lock .",
+            [clone(store), clone(p.hirsel)],
+        )?
+    }
+    let base = subject.contents(s, Body, Revert, 0)?
+    let mut st = State(
+        session: if p.mode == Lsp {
+            begin(run, p, s, base, root, cache)?
+        } else {
+            session.start(run, arguments(p, member, true), root, "program", cache)?
+        },
+        now: clone(base),
+        version: 1,
+    )
+    let mut server = st.session.pid
+    if p.mode == Lsp {
+        let child = capture(run, "cat \"/proc/$0/task/$0/children\"", ["\(server)"])?
+        server = number(string.trim_ascii(child))?
+    } else {
+        let _ = watch_answer(run, clock, mut st, true, false)?
+    }
+    if p.mode == Lsp && session.shown(st.session) != "" {
+        return Error("the program is refused before any edit: \(session.shown(st.session))")
+    }
+    let kinds = subject.kinds()
+    let begun = host.mono_ns(clock)
+    for n in 1u64 ..= p.rounds {
+        let kind = kinds[(n - 1) % list.len(kinds)]
+        let checkpoint = n == p.rounds || n == p.rounds / 2 || n == p.rounds / 4
+        for step in ([Edit, Refuse, Repair, Revert] : List[subject.Step]) {
+            let c = subject.contents(s, kind, step, n)?
+            if kind == Burst && step != Revert {
+                // Each passing revision is answered the other way, so an answer to one of them
+                // cannot be taken for the answer to the last.
+                for i in 1u64 ..= 8 {
+                    let passing = subject.contents(
+                        s,
+                        kind,
+                        if c.accepted {
+                            Refuse
+                        } else {
+                            Edit
+                        },
+                        n * 1000 + i,
+                    )?
+                    if p.mode == Lsp {
+                        edit_buffers(files, mut st, s, passing)?
+                    } else {
+                        write(files, s, st.now, passing)?
+                    }
+                    st.now = take passing
+                }
+            }
+            if p.mode == Lsp {
+                edit_buffers(files, mut st, s, c)?
+                let version = st.version
+                session.settle(mut st.session, s.first, version)?
+            } else {
+                write(files, s, st.now, c)?
+            }
+            let mut said = ""
+            if p.mode == Lsp {
+                said = session.shown(st.session)
+                if (said == "") != c.accepted {
+                    return Error(
+                        "round \(n), \(subject.kind_text(kind)): accepted is not \(c.accepted): \(said)",
+                    )
+                }
+            } else {
+                said = verdict_of(
+                    watch_answer(
+                        run,
+                        clock,
+                        mut st,
+                        c.accepted,
+                        kind == Burst || kind == Files || kind == Elsewhere,
+                    )?,
+                )?
+            }
+            if checkpoint && step == Refuse {
+                let want = fresh(run, p, s, c, root, member)?
+                if said != want {
+                    return Error(
+                        "round \(n), \(subject.kind_text(kind)): the running process says\n\(said)\nand a fresh one says\n\(want)",
+                    )
+                }
+            }
+            st.now = take c
+        }
+        if p.leak {
+            // One line, because the server's line index costs more than short lines do.
+            let mut text = string.with_capacity(LEAK_BYTES)
+            while string.byte_len(text) < LEAK_BYTES {
+                string.push(mut text, "leaking ")
+            }
+            if p.mode == Lsp {
+                // Outside the program, whose open documents every snapshot copies.
+                session.hold(mut st.session, "\(root)/leak_\(n).txt", text)?
+            } else {
+                std.file.write(d, "cache/leak_\(n)", string.as_bytes(text))
+                    ?=> |_| "cannot fill the cache"
+            }
+        }
+        if n % p.every == 0 || n == p.rounds {
+            let elapsed = host.mono_ns(clock) - begun
+            let saved = disk(run, cache)?
+            sample(proc, clock, mut st, d, "server.jsonl", server, n, elapsed, saved)?
+            let launcher = st.session.pid
+            if server != launcher {
+                sample(proc, clock, mut st, d, "launcher.jsonl", launcher, n, elapsed, saved)?
+            }
+        }
+    }
+    let State(session: take ended, ..) = take st
+    session.finish(take ended, p.mode == Lsp)?
+    append(
+        d,
+        "server.jsonl", "{\"kind\":\"memory_point\",\"point\":\"exit\",\"count\":\(p.rounds)}",
+    )?
+    stdout.write(out, "\(p.rounds) rounds\n") ?=> |_| "cannot write"
+    Ok(())
+}
+
+fn plan(argv: Args, d: Dir) -> Result[(Plan, subject.Subject), String] waits {
+    let mut a: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut a, clone(option.unwrap(args.get(argv, i))))
+    }
+    let leak = list.len(a) > 0 && a[list.len(a) - 1] == "leak"
+    if leak {
+        let _ = list.pop(mut a)
+    }
+    if list.len(a) != 4 && list.len(a) != 9 {
+        return Error(
+            "usage: editor lsp|check|test HIRSEL ROUNDS EVERY [MANIFEST FIRST SECOND MODULE NUMBER] [leak]",
+        )
+    }
+    let mode: Mode = match a[0] {
+        "lsp" => Lsp,
+        "check" => Check,
+        "test" => Test,
+        _ => return Error("unknown mode \(a[0])"),
+    }
+    if list.len(a) == 4 {
+        std.dir.create_dir(d, "program") ?=> |_| "cannot create program"
+    }
+    let files = std.dir.narrow(d, "program") ?=> |_| "cannot open program"
+    let s = if list.len(a) == 4 {
+        subject.write_small(files)?
+        subject.load(files, "hirsel.hdata", "near.hirsel", "far.hirsel", "near", "x + 1")?
+    } else {
+        subject.load(files, a[4], a[5], a[6], a[7], a[8])?
+    }
+    let p = Plan(mode, hirsel: clone(a[1]), rounds: number(a[2])?, every: number(a[3])?, leak)
+    if p.every == 0 || p.rounds < 4 {
+        return Error("at least four rounds, and a sample every round or more")
+    }
+    Ok((take p, take s))
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    d: Dir,
+    proc: Dir,
+    run: HostExec,
+) -> Result[(), Exit] waits {
+    let done = match plan(argv, d) {
+        Ok((take p, take s)) => drive(run, clock, d, proc, out, p, take s),
+        Error(take why) => Error(take why),
+    }
+    if let Error(why) = done {
+        let _ = stderr.write_line(err, "editor: \(why)")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
