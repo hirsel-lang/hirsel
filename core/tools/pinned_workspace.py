@@ -154,8 +154,9 @@ def stage_members(pinset, stage, revision, members, compiler, *, fetch=False, en
             # Distinguish RoomIn.PartEnd from std.http.MultipartEvent.PartEnd until the
             # realtime source pin includes the qualified pattern used by the vendored SFU.
             # The vendored moq and webrtc_sfu also pass these arguments without `take`.
-            subprocess.run(['git', 'apply', REALTIME / 'room_part_end.patch', REALTIME / 'argument_modes.patch'],
-                           cwd=source, check=True, env=env)
+            # PUBLISH_DONE may wait for send room under the pinned QUIC, which moq's law must allow.
+            subprocess.run(['git', 'apply', REALTIME / 'room_part_end.patch', REALTIME / 'argument_modes.patch',
+                            REALTIME / 'send_room_law.patch'], cwd=source, check=True, env=env)
         store_manifests(pinset, source, members, compiler)
         check_members(source, members, compiler)
         if (url, rev) == REALTIME_SOURCE:
