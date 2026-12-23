@@ -37,8 +37,8 @@ pub type Observation = ReturnsTrue | ReturnsEqual(String)
 pub type Wrapper {
     file: String,
     name: String,
-    function: String,
-    args: List[String],
+    // The tokens of `f(ARGS)`.
+    call: List[String],
     observes: Observation,
     engines: Engines,
     net: List[String],
@@ -518,96 +518,113 @@ pub fn case_id(c: RunCase) -> String {
     "\(c.file):\(c.line) \(c.function)(\(joined(c.args, ",")))"
 }
 
-// A wrapper is a @test whose body is exactly `assert(f(ARGS))` or
-// `assert(f(ARGS) == V)` and `Ok(())`. Engines and grants are the ones the
-// wrapper's package runs it with. Any other @test is an ordinary law.
-pub fn read_wrappers(
-    file: String,
-    source: String,
-    engines: Engines,
-    net: List[String],
-) -> List[Wrapper] {
-    let mut lines: List[String] = list.new()
-    let mut at = 0u64
-    while let Some((text, next)) = string.next_line(source, at) {
-        list.push(mut lines, clone(text))
-        at = next
+// The tokens of a call or value. Spacing, line breaks, comments and a trailing comma do not
+// change them. Text the lexer refuses is one token.
+fn spelling(text: String) -> List[String] {
+    let data = string.as_bytes(text)
+    let Ok(tokens) = source.lex.scan_source(data, list.len(data)) else {
+        return [clone(text)]
     }
-    let mut out: List[Wrapper] = list.new()
-    let n = list.len(lines)
-    let mut i = 0u64
-    while i + 1u64 < n {
-        if string.trim(lines[i]) != "@test" {
-            i += 1u64
+    let mut out: List[String] = list.new()
+    for t in tokens {
+        if t.kind == source.lex.COMMENT || t.kind == source.lex.DOC || t.kind == source.lex.EOF {
             continue
         }
-        let header = clone(lines[i + 1u64])
-        i += 2u64
-        let mut body: List[String] = list.new()
-        while i < n && lines[i] != "}" {
-            let t = clone(string.trim(lines[i]))
-            if !string.is_empty(t) {
-                list.push(mut body, take t)
-            }
-            i += 1u64
+        let closes = t.kind == source.lex.RPAREN
+            || t.kind == source.lex.RBRACKET
+            || t.kind == source.lex.RBRACE
+        let n = list.len(out)
+        if closes && n > 0u64 && out[n - 1u64] == "," {
+            let _ = list.pop(mut out)
         }
-        let Some(after_fn) = string.strip_prefix(header, "fn ") else {
-            continue
-        }
-        let Some((name, _)) = string.split_once(after_fn, "(") else {
-            continue
-        }
-        if list.len(body) != 2u64 || body[1] != "Ok(())" {
-            continue
-        }
-        let Some(inner_open) = string.strip_prefix(body[0], "assert(") else {
-            continue
-        }
-        let Some(inner) = string.strip_suffix(inner_open, ")") else {
-            continue
-        }
-        let (call, observes) = match string.split_once(inner, " == ") {
-            Some((c, v)) => (
-                clone(c),
-                if v == "true" {
-                    ReturnsTrue
-                } else {
-                    ReturnsEqual(clone(v))
-                },
-            ),
-            None => (clone(inner), ReturnsTrue),
-        }
-        let Ok((function, args)) = read_call(call) else {
-            continue
-        }
-        list.push(
-            mut out,
-            Wrapper(
-                file: clone(file),
-                name: clone(name),
-                function: take function,
-                args: take args,
-                observes: take observes,
-                engines: clone(engines),
-                net: clone(net),
-            ),
-        )
+        let at: u64 = int.widen(t.span.start)
+        list.push(mut out, clone(string.slice(text, at, source.lex.end(t.span))))
     }
     take out
 }
 
-// The wrapper `test` is, if its body in the unit `file` is one, with the grants
-// `net` (rules joined by `;`) a native test launch holds.
-pub fn add_wrappers(
+fn written(m: source.syntax.Module, e: source.syntax.ExprId) -> String {
+    let span = source.syntax.expr_span(m, e)
+    let at: u64 = int.widen(span.start)
+    result.unwrap(string.from_utf8(clone(list.slice(m.source, at, source.lex.end(span)))))
+}
+
+// The one argument of `assert(ARG)`.
+fn asserted(m: source.syntax.Module, e: source.syntax.ExprId) -> Option[source.syntax.ExprId] {
+    let source.syntax.Call(callee: f, args: args, ..) = source.syntax.expr(m, e) else {
+        return None
+    }
+    if args.len != 1 || written(m, f) != "assert" {
+        return None
+    }
+    let arg = m.args[int.widen(args.start)]
+    if arg.label != source.syntax.NO_TOKEN || arg.mode != source.syntax.PLAIN {
+        return None
+    }
+    Some(arg.value)
+}
+
+// A wrapper is a @test whose body is exactly `assert(f(ARGS))` or
+// `assert(f(ARGS) == V)` and `Ok(())`. Engines and grants are the ones the
+// wrapper's package runs it with. Any other @test is an ordinary law.
+pub fn read_wrapper(
+    m: source.syntax.Module,
+    i: u64,
+    name: String,
+    engines: Engines,
+    net: List[String],
+) -> Option[Wrapper] {
+    let f = view m.functions[i]
+    if !f.test || f.body.index == source.syntax.NO_BODY {
+        return None
+    }
+    let source.syntax.Block(
+        stmts: stmts,
+        tail: Some(last),
+        ..,
+    ) = source.syntax.expr(m, f.body) else {
+        return None
+    }
+    if stmts.len != 1 || !same_texts(spelling(written(m, last)), ["Ok", "(", "(", ")", ")"]) {
+        return None
+    }
+    let source.syntax.Eval(first) = m.stmts[int.widen(stmts.start)] else {
+        return None
+    }
+    let claim = asserted(m, first)?
+    let (call, observes) = match source.syntax.expr(m, claim) {
+        source.syntax.Binary(op: op, left: left, right: right, ..) if op == source.syntax.EQ => {
+            let value = written(m, right)
+            (
+                left,
+                if value == "true" {
+                    ReturnsTrue
+                } else {
+                    ReturnsEqual(take value)
+                },
+            )
+        },
+        _ => (claim, ReturnsTrue),
+    }
+    Some(Wrapper(
+        file: clone(m.units[int.widen(f.unit)].name),
+        name: clone(name),
+        call: spelling(written(m, call)),
+        observes: take observes,
+        engines: clone(engines),
+        net: clone(net),
+    ))
+}
+
+// Adds the wrapper that test `i` is, if it is one, with the grants `net` (rules
+// joined by `;`) a native test launch holds.
+pub fn add_wrapper(
     mut out: List[Wrapper],
-    file: String,
-    source: Bytes,
+    m: source.syntax.Module,
+    i: u64,
     test: String,
     net: String,
 ) {
-    let Ok(text) = string.from_utf8(clone(source)) else {
-        return
-    }
     let mut rules: List[String] = list.new()
     let mut rest = clone(net)
     while !string.is_empty(rest) {
@@ -618,12 +635,8 @@ pub fn add_wrappers(
         list.push(mut rules, take rule)
         rest = take tail
     }
-    for w in read_wrappers(file, text, DirectOnly, rules) {
-        if string.ends_with(test, "/\(w.name)") {
-            let mut named = clone(w)
-            named.name = clone(test)
-            list.push(mut out, take named)
-        }
+    if let Some(take w) = read_wrapper(m, i, test, DirectOnly, rules) {
+        list.push(mut out, take w)
     }
 }
 
@@ -685,7 +698,7 @@ fn wrapper_gap(c: RunCase, w: Wrapper) -> Option[String] {
         ReturnsTrue => clone("true"),
         ReturnsEqual(v) => clone(v),
     }
-    if seen != want {
+    if !same_texts(spelling(seen), spelling(want)) {
         return Some("\(w.name) observes \(seen), the case expects \(want)")
     }
     if let Some(what) = unobservable(c) {
@@ -823,10 +836,11 @@ fn cover(c: RunCase, wrappers: List[Wrapper]) -> Result[u64, String] {
     if net_suite(c.file) {
         return Error("a wrapper cannot establish the network fixture and its engine results")
     }
+    let call = spelling("\(c.function)(\(joined(c.args, ",")))")
     let mut gap: Option[String] = None
     for i in 0u64 .. list.len(wrappers) {
         let w = view wrappers[i]
-        if w.function != c.function || !same_texts(w.args, c.args) {
+        if !same_texts(w.call, call) {
             continue
         }
         match wrapper_gap(c, w) {
