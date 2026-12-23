@@ -244,14 +244,13 @@ fn hirsobs5_import_and_all_14_queries_match_rust_oracle() {
     assert(has_sub(std.json.finish_builder(take tail_view), "\"9007199254740993\""))
 
     // 3. schema
-    let Ok(q_schema) = prof_query.query_schema(p, 50) else {
+    let Ok(q_schema) = prof_query.query_schema(p) else {
         fail("schema")
     }
-    let mut has_fn_cpu = false
-    for t in q_schema.rows {
-        has_fn_cpu = has_fn_cpu || t.name == "fn_cpu_summary"
-    }
-    assert(has_fn_cpu)
+    assert(columns_of(q_schema, "thread") == ["id", "pid", "tid", "name", "start_ns", "end_ns"])
+    assert(columns_of(q_schema, "callsite") == ["id", "parent_id", "frame_id", "depth"])
+    assert(columns_of(q_schema, "code_base") == ["mapping_id", "address"])
+    assert(!list.is_empty(columns_of(q_schema, "incident")))
 
     // 4. peak-mem
     let Ok(q_pm) = prof_query.query_peak_mem(p, 10) else {
@@ -3307,4 +3306,131 @@ fn stages_nobody_observed_are_not_reported_as_zero() {
     let (broken_json, broken_text) = views(p)
     assert(has_sub(broken_json, "\"missing_records\":6,\"stream_complete\":false"))
     assert(has_sub(broken_text, "at least 6 records missing"))
+}
+
+// main called f0, which called f1, and so on to f7. `last` is the period of one sample in f6;
+// 99 more in f6 and 100 in f7 have period 10.
+fn chain_of_eight(last: u64) -> Bytes {
+    let mut b = prof_import.new_builder(100)
+    let _ = prof_import.intern_thread(mut b, 100, "main", 0)
+    let mut sites: List[u64] = []
+    let mut parent: Option[u64] = None
+    for i in 0u64 .. 8 {
+        let f = prof_import.intern_function(mut b, Some("app/f\(i)"), "f\(i)@1", "f\(i)", "hirsel")
+        let fr = prof_import.intern_frame(
+            mut b,
+            None,
+            None,
+            Some(f),
+            Some("src/app.hirsel"),
+            Some(int.truncate(10 + i)),
+            Some(1),
+            false,
+        )
+        let site = prof_import.intern_callsite(mut b, parent, fr)
+        list.push(mut sites, site)
+        parent = Some(site)
+    }
+    for i in 0u64 .. 200 {
+        list.push(
+            mut b.hprof.cpu_samples,
+            hprof_format.CpuSampleRow(
+                id: i + 1,
+                ts_ns: 100 + i,
+                thread_id: 1,
+                cpu: Some(0),
+                task_id: None,
+                callsite_id: sites[6 + i % 2],
+                raw_pc: 0x1040,
+                event: "cycles",
+                period: if i == 198 {
+                    last
+                } else {
+                    10
+                },
+                stack_root: "fiber",
+                unwind_status: "fiber_root",
+                class: hprof_format.UserClass,
+                evidence: hprof_format.ModeEvidence,
+            ),
+        )
+    }
+    list.push(
+        mut b.hprof.mem_alloc_agg,
+        hprof_format.MemAllocAggRow(
+            callsite_id: sites[1],
+            allocation_kind: "block",
+            observed_count: 2,
+            observed_bytes: 96,
+            estimated_count_x1000: 2000,
+            estimated_bytes_x1000: 96000,
+            freed_count: 0,
+            lifetime_ns: 0,
+        ),
+    )
+    hprof_format.meta_set(mut b.hprof.meta, "memory_enabled", "1", true)
+    let p = result
+        .unwrap(prof_import.finalize(
+        take b,
+        prof_import.RunMetaInput(
+            capture_mode: "run",
+            target: "x86_64-unknown-linux-gnu",
+            cmdline: "[\"app\"]",
+            build_id: "",
+            image_digest: "",
+            symbol_tier: "full_dwarf",
+            clock: "CLOCK_MONOTONIC",
+            primary_event: "cycles",
+            primary_unit: "cycles",
+            freq_hz: 997,
+            fallback_reason: "",
+            start_ns: 0,
+            duration_ns: 10000,
+            samples_lost: 0,
+        ),
+    ))
+    hprof_format.encode(p)
+}
+
+@test
+fn omitted_query_options_take_their_documented_values(tasks: Tasks) waits {
+    let (c, _hand) = provide.clock(0, 0)
+    let (d, port) = provide.dir(bytes 1048576)
+    let server = task.spawn(tasks, bytes 4194304, Disk(port: take port, clock: c), serve_disk)
+    result.unwrap(std.file.write(d, "base", chain_of_eight(10)))
+    result.unwrap(std.file.write(d, "near", chain_of_eight(15)))
+    result.unwrap(std.file.write(d, "far", chain_of_eight(30)))
+    // f7 is called through f6, f5, f4, f3 and f2: five levels.
+    let callers = result.unwrap(main.run_query(d, ["query", "callers", "base", "app/f7"]))
+    assert(has_sub(callers, "\"app/f2\"") && !has_sub(callers, "\"app/f1\""))
+    // f6 rises from 1000 to 1005 (0.5%) and to 1020 (2%). The default hides changes below 1%.
+    let near = result.unwrap(main.run_query(d, ["query", "diff", "base", "near"]))
+    let far = result.unwrap(main.run_query(d, ["query", "diff", "base", "far"]))
+    let every: List[String] = ["query", "diff", "base", "near", "--min-delta-pct", "0"]
+    assert(!has_sub(near, "app/f6") && has_sub(far, "app/f6"))
+    assert(has_sub(result.unwrap(main.run_query(d, every)), "app/f6"))
+    // Two allocations of 96 bytes in all, made in f1.
+    let orders: List[
+        List[String],
+    ] = [["--format", "folded", "--mem"], ["--mem", "--format", "folded"]]
+    for words in orders {
+        let folded = result.unwrap(main.export_file(d, "base", words))
+        let line = result.unwrap(string.from_utf8(folded))
+        assert(string.ends_with(line, " 96\n") && has_sub(line, "f0") && has_sub(line, "f1"))
+    }
+    assert(
+        main.export_file(d, "base", ["--format", "pprof", "--mem"])
+            == Error("--mem requires --format folded"),
+    )
+    let _ = take d
+    result.unwrap(task.join(take server))
+}
+
+fn columns_of(tables: List[prof_query.SchemaTable], name: String) -> List[String] {
+    for t in tables {
+        if t.name == name {
+            return clone(t.columns)
+        }
+    }
+    fail("no table \(name)")
 }

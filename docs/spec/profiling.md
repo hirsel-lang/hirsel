@@ -82,7 +82,8 @@ invocation's working directory, then in the toolchain's bundled std sources.
 An explicit directory can hold the package tree named by the site or be a
 package root. The profiler includes a snippet only when the file's content
 digest matches the build. Unavailable or stale sources leave the logical
-site in the profile. Attach prints a single count of those sites.
+site in the profile. Attach prints a single count of those sites, and the profile
+keeps it as `source_sites_missing`.
 
 `core/hosts/prof_image/hprof_format.hirsel` defines the 14 typed sections and their
 record layouts: `run_meta` (1), `mapping` (2), `thread` (3), `function` (4),
@@ -1278,7 +1279,8 @@ value per event. Values that exceed the signed
 tools. It emits one `root;...;leaf weight` line per distinct stack of the
 primary event. The weight is the stack's summed sample period, and lines
 are sorted by stack. Frame labels match `prof top`. Inside a label, `;`
-becomes `:` and line breaks become spaces.
+becomes `:` and line breaks become spaces. With `--mem` the weight is the bytes
+observed in allocations made by the stack, and the capture must have recorded memory.
 
 ## Runtime archives
 

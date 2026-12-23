@@ -1456,7 +1456,7 @@ hirsel prof losses <FILE.hprof> [--limit N] [--json]
 hirsel prof callers <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof callees <FILE.hprof> <DEF_OR_SYM> [--depth N] [--json]
 hirsel prof diff <BASE.hprof> <HEAD.hprof> [--by self|inclusive] [--group def_path|instance] [--min-delta-pct PCT] [--json]
-hirsel prof export <FILE.hprof> --format pprof|folded --out <PATH>
+hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 ```
 
 `prof run` builds the package (accepting `--release`, `--entry DEFINITION` and

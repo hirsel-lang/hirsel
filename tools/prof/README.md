@@ -92,9 +92,8 @@ come from replaying every address lifetime. These are payload bytes, excluding
 RSS, allocator slack and budget charges. HIRSOBS5 jobs use the runtime importer.
 
 For folded allocation stacks weighted by observed bytes use
-`prof export run.hprof --format folded --mem --out stacks`. The spelling
-`collapsed` is equivalent. For Linux user-mode emulation run the ARM64
-profiler under QEMU with `exec APP --runner /usr/bin/qemu-aarch64-static
+`prof export run.hprof --format folded --mem --out stacks`. For Linux
+user-mode emulation run the ARM64 profiler under QEMU with `exec APP --runner /usr/bin/qemu-aarch64-static
 --no-cpu --mem --out run.hprof`. Set `QEMU_LD_PREFIX` to the guest sysroot.
 The runner receives the open application image through /proc/self/fd.
 
