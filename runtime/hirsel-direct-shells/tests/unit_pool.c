@@ -1,6 +1,8 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <sched.h>
+#include <signal.h>
+#include <time.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
@@ -12,6 +14,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 typedef uintptr_t Word;
 typedef uint8_t (*Entry)(Word, Word, Word);
@@ -69,6 +72,9 @@ extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
 extern void __real_hirsel_core_shared_poll(Word, bool);
+extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
+extern Word hirsel_core_provider_pin(Word, Word);
+extern void hirsel_core_provider_unpin(Word);
 extern int __real_pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
 extern int __real_pthread_join(pthread_t, void **);
 
@@ -1005,12 +1011,95 @@ static uint8_t held_polls(Word ctx, Word config, Word out) {
     return 0;
 }
 
+static Word tripwire, tripwire_size;
+static int wire[2];
+static atomic_int tripped;
+
+// A quiet scan reads the clock of a sleeping task only in its last pass, after
+// it has read every newer task. The descriptor becomes ready at that moment, and
+// the poller has time to retire the wait before the scan goes on.
+static void trip(int sig, siginfo_t *info, void *context) {
+    (void)context;
+    if ((Word)info->si_addr - tripwire >= tripwire_size) {
+        signal(sig, SIG_DFL);
+        return;
+    }
+    if (mprotect((void *)tripwire, tripwire_size, PROT_READ | PROT_WRITE)) abort();
+    if (!atomic_exchange(&tripped, 1)) {
+        if (write(wire[1], "x", 1) != 1) abort();
+        usleep(50000);
+    }
+}
+
+static uint8_t reads_then_calls(Word ctx, Word *result, Word *input) {
+    for (unsigned tries = 0; !atomic_load(&tripped); ++tries) {
+        assert(tries < 30);
+        // The server parks first, while no descriptor holds its port open.
+        assert(!usleep(20000));
+        struct timespec now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        Word deadline = ((Word)now.tv_sec + 1) * 1000000000 + (Word)now.tv_nsec;
+        assert(!mprotect((void *)tripwire, tripwire_size, PROT_NONE));
+        hirsel_core_io_wait(ctx, (Word)wire[0], 1, 0, deadline, 0, false);
+    }
+    // A server told too early to end looks once more for a call. This one is later.
+    assert(!usleep(20000));
+    Buffer path = {"x", 1, 0};
+    StatOutcome r = hirsel_core_host_stat(ctx, 46, directory, &path, 0, 0);
+    assert(!r.outcome.status && r.outcome.error);
+    *result = *input;
+    return 0;
+}
+
+// A server hears the end only if no task can still call it. The last descriptor
+// wait may end while the scan runs, and its task is then about to call.
+static uint8_t last_descriptor(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    tripwire_size = (Word)sysconf(_SC_PAGESIZE);
+    // The middle clock's page holds nothing but clocks.
+    Word spares = tripwire_size / 48;
+    for (Word i = 0; i < spares; ++i) {
+        Outcome clock = hirsel_core_provide_clock(ctx, 0, 0, 0);
+        assert(clock.value && clock.written);
+        if (i == spares / 2) clocks[0].value = clock.value;
+    }
+    Word cell = hirsel_core_provider_pin(ctx, clocks[0].value);
+    assert(cell);
+    tripwire = cell & ~(tripwire_size - 1);
+    hirsel_core_provider_unpin(cell);
+    Outcome dir = hirsel_core_provide_dir(ctx, 16384, 0);
+    assert(dir.value && dir.written && !pipe(wire));
+    directory = dir.value;
+    atomic_store(&tripped, 0);
+    struct sigaction caught = {.sa_sigaction=trip, .sa_flags=SA_SIGINFO | SA_ONSTACK}, prior;
+    assert(!sigaction(SIGSEGV, &caught, &prior));
+    // The scan reads the oldest task last.
+    Word sleeper = place(ctx, 0, forever, 0);
+    Word caller = place(ctx, 0, reads_then_calls, 5);
+    assert(serve(ctx, dir.written) == 1);
+    assert(collect(ctx, caller) == 5);
+    hirsel_core_cancel(ctx, sleeper);
+    assert(collect(ctx, sleeper) == 7);
+    assert(!sigaction(SIGSEGV, &prior, NULL) && !close(wire[0]) && !close(wire[1]));
+    hirsel_core_hostfile_drop(ctx, dir.written);
+    return 0;
+}
+
 static void quiet_runs(void) {
     Word params[] = {9, 0, 2, 0, 23, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4 | (1 << 23), [7]=(Word)params, [8]=3, [35]=2, [38]=1 + 1};
     width = 3;
     created = joined = 0;
     assert(!hirsel_core_os_run(input, 0, held_polls) && created == width && joined == width);
+    // Without shared queues no unit polls, so the scan makes a single pass.
+    Word plain[] = {9, 0, 2, 0};
+    input[0] = 8388608;
+    input[5] = (1 << 9) | 4;
+    input[7] = (Word)plain;
+    input[8] = 2;
+    input[38] = 0;
+    created = joined = 0;
+    assert(!hirsel_core_os_run(input, 0, last_descriptor) && created == width && joined == width);
 }
 
 static void *starve(void *input) {
@@ -1178,5 +1267,5 @@ int main(void) {
     input[35] = 1;
     input[5] = input[8] = 0;
     assert(hirsel_core_os_run_with_units(input, 0, 0, exercise, false) == 103);
-    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans, dedicated wakes and held polls passed");
+    puts("Direct worker startup, affinity, refusal, nested joins, timers, port deadlines, cancellation, step exhaustion, core loans, dedicated wakes, held polls and a last descriptor wait passed");
 }
