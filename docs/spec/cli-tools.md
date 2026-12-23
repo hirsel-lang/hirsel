@@ -872,7 +872,7 @@ Scopes, grants, proofs and the wire are specified in [the registry protocol](reg
 
 | Command | Does | Signer's role |
 |---|---|---|
-| `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX]` | Checks, packs, routes, signs and uploads library releases or a signed App archive (`-o LOGGED.hpkg` writes the archive with log inclusion evidence; `--source-commit HEX` records a 40- or 64-hex Git commit ID) under enrolled scopes, then verifies inclusion and prints the receipt. Every non-toolchain dependency in the checked closure needs a matching release at the receiving registry; local Git pins stay exact ([Packages](packages.md#6-publishing-a-library)) | Owner or publisher |
+| `hirsel publish [DIR\|FILE.hpkg] [-o LOGGED.hpkg] [--workspace] [--source-commit HEX] [--ci]` | Checks, packs, routes, signs and uploads library releases or a signed App archive (`-o LOGGED.hpkg` writes the archive with log inclusion evidence; `--source-commit HEX` records a 40- or 64-hex Git commit ID; `--ci` signs as the running GitHub Actions job, below) under enrolled scopes, then verifies inclusion and prints the receipt. Every non-toolchain dependency in the checked closure needs a matching release at the receiving registry; local Git pins stay exact ([Packages](packages.md#6-publishing-a-library)) | Owner or publisher |
 | `hirsel registry keygen PATH [--json]` | Creates an ML-DSA-65 seed-only PKCS#8 PEM file at PATH with mode 0600, creating missing parent directories and refusing an existing file. Prints the path, algorithm, fingerprint and public subject. The JSON object also includes the base64 public key in `public_key`. | None |
 | `hirsel registry enroll (SCOPE \| --self-certified)` | Enrolls a scope without a release (below) | Member of the new grant set |
 | `hirsel registry whoami` | Lists the signers the client can use and, for each, the scopes where it holds a grant and its role, each checked against the scope's newest bind or rebind entry. With `--registry` it asks only the registries those pins name | None |
@@ -904,7 +904,7 @@ grant can stand in for it. Repeating a removal returns its first event.
 `--ci`, the `oidc` subject for WORKFLOW in the repository of the
 current directory's `origin` remote, whose numeric ID the client reads from the forge's
 public API. `--environment NAME` sets that subject's environment,
-which is otherwise null. ROLE is `owner` or `publisher`. A publisher grant takes
+which is otherwise null and which a GitHub subject requires. ROLE is `owner` or `publisher`. A publisher grant takes
 `--labels a,b`, a list of package labels that is otherwise null,
 and `--advise`, which adds `advise` to its actions. `revoke` names
 the grant by fingerprint or by workflow path; a workflow path that matches more than one
@@ -915,7 +915,8 @@ detects the forge from the `origin` remote when `--forge` is omitted or `auto`. 
 `github`, `gitlab`, `forgejo` or `sourcehut`. It reads the repository's numeric ID from the
 forge's public API where the forge exposes one, writes a job that runs `hirsel publish --json`
 in environment NAME (default `release`), and grants that workflow a publisher role.
-The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`. It accepts
+The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`, and runs
+`hirsel publish --ci --source-commit "$GITHUB_SHA" --json`. It accepts
 only `workflow_dispatch` on `refs/heads/main`. The deployment environment must independently
 restrict deployments to that branch. Other profiles trigger on tag pushes.
 The Forgejo job is `.forgejo/workflows/hirsel-publish.yml`. The SourceHut job is `.build.yml`. The
@@ -930,12 +931,13 @@ a job never exists without one. The job installs the release of the `hirsel` tha
 a development build refuses with `usage`. A different job file already in place is a `usage`
 refusal that carries the job text.
 
-This client cannot yet read a GitHub or GitLab repository ID or sign as its workflow.
+This client cannot yet read a GitHub or GitLab repository ID or sign as a GitLab workflow.
 For those forges `ci init`, `grant --ci` and `enroll --ci` exit 3 with
 `registry_authority` and change nothing. It also cannot reach an ssh-agent:
 `--agent-key` exits 3 with `registry_role` and `grant --agent` with `registry_authority`, so
 use a key file. `grant` accepts the workflow's `oidc` subject array
-from a file.
+from a file. A GitHub subject must name an environment: a grant set with a null one exits 3
+with `registry_environment_required` before anything is submitted.
 
 With one registry scope, `hirsel registry ci init --dry-run --forge github --json`
 returns a v2 `plan` with outcome `Planned` and effect `none`. Its result contains
@@ -946,24 +948,23 @@ placeholder `$GITHUB_SHA`, per-intent audience template and built-in Preview tru
 nor verifies deployment protection, user routes or grants.
 
 `hirsel publish` and `hirsel registry publish` share the same options. For a library,
-`--oidc-subject FILE --oidc-context FILE --oidc-token-command FILE --source-commit HEX`
-selects only the GitHub workload. The files are relative to the working directory.
-The first two are UTF-8 JSON, each at most 65536 bytes. The subject is the
-[five-field registry array](registry.md#1-names-bytes-and-ownership) with the GitHub
-Actions issuer, positive decimal repository ID, workflow path without a ref, and a
-nonempty environment. The context contains exactly the string fields `event_name`,
-`repository`, `repository_id`, `workflow_ref`, `ref` and `sha`. Supply only those fields.
-The dispatch and workflow refs must both name main, the repository ID and workflow
-must match the subject, and `sha` must equal the full lowercase source commit.
-An incomplete or conflicting selection, including a key signer, exits 2.
+`--ci --source-commit HEX` signs as the running GitHub Actions job. The job runs
+`hirsel publish --ci --source-commit "$GITHUB_SHA"` from `workflow_dispatch` on
+`refs/heads/main`, has `permissions: id-token: write`, and names the GitHub environment
+its grant names. `--ci` without a commit, or with `--key` or `--agent-key`, exits 2.
 
-The context is untrusted. The compiler checks that the provider path names a regular file
-and checks the package locally. It cannot verify the deployment and registry authority
-needed to construct the intent. Even with `--dry-run`, it exits 3 with
-`registry_authority`, effect `none`, `result.planned_members` and `result.oidc`
-containing `repository_id` and `requirements`. It never executes the provider,
-requests a token, tries another signer or submits a release. Only the exact
-per-intent audience can be supplied as the provider's sole argument.
+For each release the log does not hold yet, the client asks GitHub for one token whose
+audience is that release's intent. It submits only when the token's issuer, audience,
+event, ref and `sha` match and a grant names its repository ID, workflow and environment.
+These checks only refuse early: the registry verifies the token and decides. Without a
+usable token the command exits 3 with `registry_authority` and never tries a key. A job that
+matches no grant is refused before the first submission, and `--dry-run` asks for no token.
+
+The endpoint and its credential come from `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN`. The endpoint must be an HTTPS host under
+`.actions.githubusercontent.com` on port 443, and a redirect is refused. With `--roots` it
+must be on `127.0.0.1` instead. Neither the credential nor a token is ever printed, written
+to a file or given to another process.
 
 `watch` keeps its last verified heads per scope under `$XDG_STATE_HOME/hirsel/watch`. An
 event is unexpected when its signer is neither named by `--expect FINGERPRINT`
@@ -976,12 +977,10 @@ and exits, so cron, CI or a resident agent can run it.
 The client discovers signers in this order and reports the one it chose:
 
 1. Explicit: `--key PATH`, a Hirsel key-store PKCS#8 file or an OpenSSH private key file, or
-   `--agent-key FINGERPRINT`, an ssh-agent key. An explicit signer is
-   the only candidate.
-2. Environment: `HIRSEL_OWNER_KEY` and `HIRSEL_SIGNING_KEY`, each a path or PEM text; a GitHub
-   Actions job (`ACTIONS_ID_TOKEN_REQUEST_URL` and `ACTIONS_ID_TOKEN_REQUEST_TOKEN`), from which
-   the client requests a token with the per-intent audience; a GitLab job's fixed-audience
-   token in `HIRSEL_ID_TOKEN`.
+   `--agent-key FINGERPRINT`, an ssh-agent key, or `publish --ci`, the running GitHub
+   Actions job. An explicit signer is the only candidate.
+2. Environment: `HIRSEL_OWNER_KEY` and `HIRSEL_SIGNING_KEY`, each a path or PEM text; a GitLab
+   job's fixed-audience token in `HIRSEL_ID_TOKEN`.
 3. Local: the Hirsel key store `$XDG_DATA_HOME/hirsel/keys/`, then the ssh-agent's
    Ed25519-family keys, then `~/.ssh/id_ed25519`.
 

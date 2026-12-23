@@ -1,0 +1,184 @@
+// The GitHub Actions identity that proves one publish in place of a key. GitHub signs a token
+// for the exact intent, and only the registry verifies that signature. The checks here refuse
+// a job that cannot succeed before it submits anything.
+
+pub const GITHUB_ISSUER: String = "https://token.actions.githubusercontent.com"
+
+pub const MAIN_REF: String = "refs/heads/main"
+
+pub const DISPATCH: String = "workflow_dispatch"
+
+fn unproven(why: String) -> Refusal {
+    refuse("registry_authority", why)
+}
+
+/// The audience a token must name to prove `plan` and nothing else.
+pub fn workload_audience(plan: Submission) -> Result[String, String] {
+    let row = fields(plan.intent)?
+    let root = match plan.root {
+        Some(hash) => pkg_archive_core.hex_of(hash),
+        None => "-",
+    }
+    Ok(
+        "\(plan.origin)/intent/\(text(row[2])?)/\(root)/\(pkg_archive_core.hex_of(intent_digest(plan)))",
+    )
+}
+
+/// GitHub's token endpoint `request` with `audience` added to its query.
+pub fn token_url(request: String, audience: String) -> String {
+    let mut out = clone(request)
+    string.push(
+        mut out,
+        if string.contains(request, "?") {
+            "&audience="
+        } else {
+            "?audience="
+        },
+    )
+    std.uri.encode(mut out, string.as_bytes(audience), Unreserved)
+    out
+}
+
+/// The token in GitHub's reply.
+pub fn token_value(reply: Bytes) -> Option[String] {
+    let Some(body) = string.view_utf8(reply) else {
+        return None
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            return None
+        }
+        result.ok(std.json.text_field(doc, "value"))
+    }
+}
+
+/// The canonical subject of one job up to its environment.
+fn job_subject(repository: String, id: String, workflow_ref: String) -> Result[String, String] {
+    let digits = string.as_bytes(id)
+    let mut numeric = !list.is_empty(digits) && digits[0] != b'0'
+    for b in digits {
+        numeric = numeric && b >= b'0' && b <= b'9'
+    }
+    if !numeric {
+        return Error("GitHub gave this job no repository ID")
+    }
+    let Some(rest) = string.strip_prefix(workflow_ref, "\(repository)/") else {
+        return Error("the workflow is not in this repository")
+    }
+    let Some(path) = string.strip_suffix(rest, "@\(MAIN_REF)") else {
+        return Error("the workflow must run from \(MAIN_REF)")
+    }
+    let mut out = "[\"oidc\",\"\(GITHUB_ISSUER)\",\"\(id)\","
+    std.json.push_quoted(mut out, path)
+    string.push_char(mut out, ',')
+    Ok(take out)
+}
+
+/// Refuses a job no grant of the scope could admit. The job's own variables are only a hint:
+/// the token decides who it is.
+pub fn expect_workload(
+    history: History,
+    plan: Submission,
+    env: scoped fn(String) -> Option[String] waits,
+) -> Result[(), Refusal] waits {
+    let (
+        Some(repository),
+        Some(id),
+        Some(flow),
+    ) = (env("GITHUB_REPOSITORY"), env("GITHUB_REPOSITORY_ID"), env("GITHUB_WORKFLOW_REF")) else {
+        return Error(unproven("--ci works only in a GitHub Actions job"))
+    }
+    let prefix = job_subject(repository, id, flow) ?=> |why| unproven(why)
+    let row = fields(plan.intent) ?=> |why| untrusted(why)
+    let name = text(row[3]) ?=> |why| untrusted(why)
+    let mut why = unproven("\(name) grants nothing to this workflow (repository ID \(id), \(flow))")
+    if let Some(held) = map.get(history.scopes, name) {
+        for (subject, _) in held.roles {
+            if string.starts_with(subject, prefix) {
+                match authorize(history, plan, subject) {
+                    Ok(_) => return Ok(()),
+                    Error(refused) => {
+                        why = clone(refused)
+                    },
+                }
+            }
+        }
+    }
+    Error(take why)
+}
+
+/// The subject `token` claims, once every claim the registry checks agrees with `plan`. No
+/// message repeats a claim, because the token is a credential.
+fn token_subject(plan: Submission, audience: String, token: String) -> Result[String, String] {
+    let malformed = "GitHub's reply holds no signed token"
+    let parts = split_text(token, ".")
+    let mut payload: Bytes = []
+    if list.len(parts) != 3
+        || string.is_empty(parts[0])
+        || string.is_empty(parts[2])
+        || !std.base64.decode_url_unpadded(mut payload, string.as_bytes(parts[1])) {
+        return Error(malformed)
+    }
+    for b in string.as_bytes(token) {
+        if b <= b' ' || b == b'"' || b == b'\\' || b >= 0x7f {
+            return Error(malformed)
+        }
+    }
+    let row = fields(plan.intent)?
+    let body = fields(row[6])?
+    let commit = text(body[6]) ?=> |_| "--ci requires --source-commit"
+    let claims = string.from_utf8(take payload) ?=> |_| clone(malformed)
+    region r {
+        let doc = std.json.parse(r, claims) ?=> |_| clone(malformed)
+        let claim = scoped fn(name: String) -> Result[String, String] {
+            match std.json.text_field(doc, name) {
+                Ok(take value) if !string.is_empty(value) => Ok(take value),
+                _ => Error("GitHub's token has no \(name)"),
+            }
+        }
+        for (
+            name,
+            wanted,
+        ) in [
+            ("iss", GITHUB_ISSUER),
+            ("aud", clone(audience)),
+            ("event_name", DISPATCH),
+            ("ref", MAIN_REF),
+            ("sha", clone(commit)),
+        ] {
+            if claim(name)? != wanted {
+                return Error("GitHub's token has the wrong \(name); expected \(wanted)")
+            }
+        }
+        let Ok(environment) = claim("environment") else {
+            return Error("the publishing job must name its GitHub environment")
+        }
+        let mut out = job_subject(
+            claim("repository")?,
+            claim("repository_id")?,
+            claim("workflow_ref")?,
+        )?
+        std.json.push_quoted(mut out, environment)
+        string.push_char(mut out, ']')
+        Ok(take out)
+    }
+}
+
+/// Submits one plan like `deliver`, proved by a token GitHub signs for this intent alone.
+/// `token` maps an audience to that token. A settled plan asks for none.
+pub fn deliver_workload(
+    exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    clock: scoped fn() -> u64 waits,
+    history: History,
+    plan: Submission,
+    token: scoped fn(String) -> Result[String, String] waits,
+) -> Result[Delivered, Refusal] waits {
+    if let Some(index) = settled_leaf(history, plan) {
+        return Ok(Delivered(history: clone(history), index, recovered: true))
+    }
+    let audience = workload_audience(plan) ?=> |why| untrusted(why)
+    let proof = token(audience) ?=> |why| unproven(why)
+    let subject = token_subject(plan, audience, proof) ?=> |why| unproven(why)
+    let _ = authorize(history, plan, subject)?
+    submit(exchange, clock, history, plan, submission_body(plan, subject, proof)?)
+}

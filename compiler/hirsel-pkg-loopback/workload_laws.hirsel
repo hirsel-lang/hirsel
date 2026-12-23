@@ -1,0 +1,246 @@
+const COMMIT: String = "0123456789abcdef0123456789abcdef01234567"
+
+const FLOW: String = ".github/workflows/publish.yml"
+
+const JOB: String =
+    "[\"oidc\",\"https://token.actions.githubusercontent.com\",\"42\",\".github/workflows/publish.yml\",\"release\"]"
+
+/// The token the synthetic issuer signs for one job, with some claims replaced. An empty
+/// replacement drops the claim.
+fn mint(audience: String, changed: List[(String, String)]) -> String {
+    let main = "refs/heads/main"
+    let mut claims = "{\"exp\":\(TIME)"
+    for (
+        name,
+        usual,
+    ) in [
+        ("iss", "https://token.actions.githubusercontent.com"),
+        ("aud", clone(audience)),
+        ("repository", "org/demo"),
+        ("repository_id", "42"),
+        ("workflow_ref", "org/demo/\(FLOW)@\(main)"),
+        ("event_name", "workflow_dispatch"),
+        ("ref", clone(main)),
+        ("sha", COMMIT),
+        ("environment", "release"),
+    ] {
+        let mut value = clone(usual)
+        for (target, other) in changed {
+            if target == name {
+                value = clone(other)
+            }
+        }
+        if !string.is_empty(value) {
+            string.push(mut claims, ",\"\(name)\":\"\(value)\"")
+        }
+    }
+    string.push_char(mut claims, '}')
+    let mut out = ""
+    std.base64.encode_url_unpadded(mut out, b"{\"alg\":\"EdDSA\"}")
+    string.push_char(mut out, '.')
+    std.base64.encode_url_unpadded(mut out, string.as_bytes(claims))
+    let proof = cli.pkg_registry.prove(issuer(), string.as_bytes(out))
+    string.push_char(mut out, '.')
+    std.base64.encode_url_unpadded(mut out, proof)
+    out
+}
+
+/// What one CI job meets: its variables, the claims GitHub changes, and whether GitHub answers
+/// and the registry's first reply arrives.
+type Weather {
+    repository_id: Option[String],
+    changed: List[(String, String)],
+    refuses: bool,
+    loses: bool,
+}
+
+fn fair() -> Weather {
+    Weather(repository_id: Some("42"), changed: [], refuses: false, loses: false)
+}
+
+/// The outcome of one `hirsel publish --ci --json` and every token its job received. Looking
+/// for a key fails the law.
+fn run_ci(
+    mut p: Peer,
+    d: Dir,
+    members: List[cli.registry_cli.Member],
+    dry_run: bool,
+    w: Weather,
+) -> (cli.render.Output, List[String]) waits {
+    let trust = clone(p.registry.trust)
+    let routes = result.unwrap(cli.pkg_registry.pinned_routes([], [("", take trust)]))
+    let mut tokens: List[String] = []
+    let mut lost = false
+    let outcome = cli.registry_cli.publish(
+        members,
+        true,
+        dry_run,
+        Workload,
+        routes,
+        d,
+        None,
+        scoped fn() -> u64 waits {
+            TIME
+        },
+        scoped fn(url: String, data: Bytes, _limit: u64) -> Result[Bytes, String] waits {
+            let reply = answer(mut p.registry, d, url, data)
+            if !list.is_empty(data) {
+                p.posts += 1
+                if w.loses && !lost {
+                    lost = true
+                    return Error("connection reset")
+                }
+            }
+            reply
+        },
+        scoped fn(name: String) -> Option[String] waits {
+            match name {
+                "GITHUB_REPOSITORY" => Some("org/demo"),
+                "GITHUB_REPOSITORY_ID" => clone(w.repository_id),
+                "GITHUB_WORKFLOW_REF" => Some("org/demo/\(FLOW)@refs/heads/main"),
+                _ => fail("a CI publish read \(name)"),
+            }
+        },
+        scoped fn(path: String, _limit: u64) -> Result[Option[(Bytes, bool)], String] waits {
+            fail("a CI publish read \(path)")
+        },
+        scoped fn(audience: String) -> Result[String, String] waits {
+            if w.refuses {
+                return Error("GitHub refused to sign a token for this job (HTTP 403)")
+            }
+            let token = mint(audience, w.changed)
+            list.push(mut tokens, clone(token))
+            Ok(take token)
+        },
+    )
+    let call = cli.registry_cli.Call(command: "publish", contract: "submit", json: true, dry_run)
+    let out = cli.registry_cli.reply(call, outcome)
+    for token in tokens {
+        let (signed, proof) = option.unwrap(string.rsplit_once(token, "."))
+        let (_, claims) = option.unwrap(string.split_once(signed, "."))
+        for secret in [clone(claims), clone(proof)] {
+            assert(!string.contains(out.out, secret) && !string.contains(out.err, secret))
+        }
+    }
+    (take out, take tokens)
+}
+
+/// A registry whose owner granted the publisher role to the job.
+fn granted(d: Dir) -> Result[Peer, String] waits {
+    let mut p = peer(d)?
+    let mut files = owner_keys()
+    map.insert(mut files, "job.json", clone(string.as_bytes(JOB)))
+    let grant: List[String] = ["grant", "one.test", "job.json", "--role", "publisher", "--yes"]
+    exits(admin(mut p, d, grant, files), 0)
+    p.posts = 0
+    Ok(take p)
+}
+
+fn built(name: String, dep: Option[cli.registry_cli.Member]) -> cli.registry_cli.Member {
+    let mut item = member(name, (2, 0), dep, None)
+    item.statement.source_commit = Some(COMMIT)
+    item
+}
+
+@test
+fn a_ci_job_proves_each_release_with_its_own_token(d: Dir) -> Result[(), String] waits {
+    let mut p = granted(d)?
+    let base = built("one.test/base", None)
+    let app = built("one.test/app", Some(clone(base)))
+    let members: List[cli.registry_cli.Member] = [base, app]
+    let (plan, unasked) = run_ci(mut p, d, members, true, fair())
+    exits(plan, 0)
+    assert(list.is_empty(unasked) && p.posts == 0)
+    let (done, tokens) = run_ci(mut p, d, members, false, fair())
+    exits(done, 0)
+    assert(list.len(tokens) == 2 && p.posts == 2)
+    shows(done, "/result/members/1/signer/role", "\"publisher\"")
+    let (again, idle) = run_ci(mut p, d, members, false, fair())
+    exits(again, 0)
+    shows(again, "/outcome/kind", "\"Unchanged\"")
+    assert(list.is_empty(idle) && p.posts == 2)
+    Ok(())
+}
+
+@test
+fn a_ci_release_whose_reply_is_lost_is_not_sent_twice(d: Dir) -> Result[(), String] waits {
+    let mut p = granted(d)?
+    let mut w = fair()
+    w.loses = true
+    let (done, tokens) = run_ci(mut p, d, [built("one.test/base", None)], false, w)
+    exits(done, 0)
+    assert(list.len(tokens) == 1 && p.posts == 1)
+    Ok(())
+}
+
+@test
+fn a_ci_job_without_the_granted_identity_submits_nothing(d: Dir) -> Result[(), String] waits {
+    let mut p = granted(d)?
+    let held = clone(p.registry)
+    let members: List[cli.registry_cli.Member] = [built("one.test/base", None)]
+    let changes: List[
+        (String, String),
+    ] = [
+        ("iss", "https://issuer.example"),
+        ("aud", "https://127.0.0.1:8443"),
+        ("event_name", "push"),
+        ("ref", "refs/heads/dev"),
+        ("sha", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        ("environment", ""),
+        ("environment", "staging"),
+        ("repository_id", "43"),
+        ("workflow_ref", "org/demo/.github/workflows/other.yml@refs/heads/main"),
+        ("workflow_ref", "org/demo/\(FLOW)@refs/heads/dev"),
+    ]
+    for change in changes {
+        let mut w = fair()
+        w.changed = [clone(change)]
+        let (out, _) = run_ci(mut p, d, members, false, w)
+        exits(out, 3)
+        shows(out, "/error/code", "\"registry_authority\"")
+        shows(out, "/outcome/effect", "\"none\"")
+    }
+    let mut mute = fair()
+    mute.refuses = true
+    exits(run_ci(mut p, d, members, false, mute).0, 3)
+    let ids: List[Option[String]] = [None, Some("43")]
+    for id in ids {
+        let mut w = fair()
+        w.repository_id = clone(id)
+        let (out, tokens) = run_ci(mut p, d, members, false, w)
+        exits(out, 3)
+        assert(list.is_empty(tokens))
+    }
+    assert(p.posts == 0 && unchanged(p.registry, held))
+    Ok(())
+}
+
+@test
+fn only_a_github_grant_needs_an_environment(d: Dir) -> Result[(), String] waits {
+    let mut p = peer(d)?
+    let mut files = owner_keys()
+    let open = "\(option.unwrap(string.strip_suffix(JOB, "\"release\"]")))null]"
+    map.insert(mut files, "github.json", clone(string.as_bytes(open)))
+    map.insert(
+        mut files,
+        "forgejo.json",
+        b"[\"oidc\",\"https://codeberg.org/api/actions\",\"42\",\".forgejo/workflows/publish.yml\",null]",
+    )
+    let refused = admin(
+        mut p,
+        d,
+        ["grant", "one.test", "github.json", "--role", "publisher", "--yes"],
+        files,
+    )
+    exits(refused, 3)
+    shows(refused, "/error/code", "\"registry_environment_required\"")
+    assert(p.posts == 0)
+    let forgejo = admin(
+        mut p,
+        d,
+        ["grant", "one.test", "forgejo.json", "--role", "publisher", "--yes"],
+        files,
+    )
+    exits(forgejo, 0)
+    Ok(())
+}

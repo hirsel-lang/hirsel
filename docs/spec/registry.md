@@ -187,12 +187,12 @@ algorithms from its own configuration.
 A forge profile row's `kind` selects one claim profile. A token matches an `oidc` subject when
 its `iss` equals `issuer`, its repository ID claim equals `repo_id`, its workflow equals
 `workflow`, and, when the subject's `environment` is not null, its environment claim is
-present and equal to it. A subject whose `environment` is null matches a token from any
-environment or none.
+present and equal to it. Except under `github`, a subject whose `environment` is null matches
+a token from any environment or none.
 
 | Profile | Repository ID claim | Workflow | Environment claim | Audience mode |
 |---|---|---|---|---|
-| `github` | `repository_id` | `workflow_ref` with the prefix `<repository>/` (from the signed `repository` claim) and the suffix from its last `@` removed; a `workflow_ref` without that prefix refuses | `environment` | PerIntent |
+| `github` | `repository_id`; a token whose `event_name` is not `workflow_dispatch`, `push` or `release` refuses, and so does a `publish` whose `source_commit` is null or differs from the token's `sha` | `workflow_ref` with the prefix `<repository>/` (from the signed `repository` claim) and the suffix from its last `@` removed; a `workflow_ref` without that prefix refuses | `environment`, always required: an enrollment or rebind with a grant whose subject has a null `environment` refuses with `environment-required`, and no token matches such a subject | PerIntent |
 | `gitlab` | `project_id`; a token whose `pipeline_source` is `merge_request_event` refuses, because there `project_id` names the source project | `ci_config_ref_uri` with the prefix `<issuer host>/<project_path>//` and the suffix from its last `@` removed; a token without the claim, or whose claim names another project, refuses | `environment` | Fixed |
 | `forgejo` | `repository_id` (with `repository_owner_id`, per [Forgejo Actions OIDC](https://forgejo.org/docs/latest/user/actions/security-openid-connect/#custom-claims)) | `workflow_ref`, as for `github` | None: only a subject whose `environment` is null matches | Fixed |
 
@@ -1112,8 +1112,8 @@ UTF-8 message and one of these codes: 403 `authority` (no grant, or a proof that
 verify), `role`, `token-reused`, `enrollment-refused` or `denied`; 409 `label-conflict`
 (including publishing a taken-down root), `stale-generation` (including a scope already bound
 under another enrollment) or `predecessor` (including a status change after a
-terminal takedown); 422 `invalid`, `no-owner`, `owner-must-be-key` or
-`check-failed` (a §2 `Rejected` or `Unsupported`).
+terminal takedown); 422 `invalid`, `no-owner`, `owner-must-be-key`,
+`environment-required` or `check-failed` (a §2 `Rejected` or `Unsupported`).
 For `invalid`, the message names the field or invariant that failed. For an
 unpublished dependency it names the package identity, expected root and registry
 origin when the release hint or frame identifies the package. A root mismatch

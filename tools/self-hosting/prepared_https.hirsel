@@ -84,6 +84,16 @@ fn send_record(
     send_wire(ch, tls_client.seal(mut state, kind, data)?)
 }
 
+fn send_data(ch: Channel, mut state: tls_client.Traffic, data: Bytes) -> Result[(), String] waits {
+    let mut at = 0u64
+    while at < list.len(data) {
+        let end = order.min(at + 16384, list.len(data))
+        send_record(ch, mut state, 23, list.slice(data, at, end))?
+        at = end
+    }
+    Ok(())
+}
+
 fn read_record(
     ch: Channel,
     mut state: tls_client.Traffic,
@@ -302,11 +312,6 @@ fn handshake(
     ))
 }
 
-type Reply {
-    release_head: Option[String],
-    payload: Bytes
-}
-
 // Reads one response through `part`, which gets the head with every byte read so far, then
 // each piece of the body. It returns false when it wants no more. The result says whether the
 // connection can carry another request.
@@ -435,13 +440,8 @@ pub fn converse(
     let mut wire = clone(string.as_bytes(head))
     list.append(mut wire, fields)
     list.append(mut wire, b"\r\n")
-    send_record(line.ch, mut line.tx, 23, wire)?
-    let mut at = 0u64
-    while at < list.len(body) {
-        let end = order.min(at + 16384, list.len(body))
-        send_record(line.ch, mut line.tx, 23, list.slice(body, at, end))?
-        at = end
-    }
+    send_data(line.ch, mut line.tx, wire)?
+    send_data(line.ch, mut line.tx, body)?
     response(line.ch, mut line.rx, limit, method == "HEAD", part)
 }
 
@@ -609,7 +609,7 @@ pub fn directory_request(
     let Reply(
         release_head: take served,
         payload: take payload,
-    ) = https_reply(clock, random, roots, url, "POST", b"", true, body, limit, deadline, None)?
+    ) = https_reply(clock, random, roots, url, "POST", b"", true, body, limit, deadline, Public)?
     Ok((take payload, take served))
 }
 
@@ -644,7 +644,7 @@ pub fn https_exchange(
     let Reply(
         payload: take payload,
         ..,
-    ) = https_reply(clock, random, roots, url, verb, bearer, reuse, body, limit, deadline, None)?
+    ) = https_reply(clock, random, roots, url, verb, bearer, reuse, body, limit, deadline, Public)?
     Ok(take payload)
 }
 
@@ -669,9 +669,51 @@ pub fn registry_read(
         b"",
         limit,
         deadline,
-        Some(clone(origin)),
+        Registry(clone(origin)),
     )?
     Ok(take payload)
+}
+
+/// One request to the endpoint named by `address`, which maps its base URL to a full one.
+/// GitHub's request token leaves this process only in that endpoint's Authorization header, and
+/// no message here repeats a value GitHub sent.
+pub fn actions_identity(
+    clock: Clock,
+    random: Random,
+    launcher: Launcher,
+    roots: Option[Bytes],
+    address: scoped fn(String) -> String,
+) -> Result[Bytes, String] waits {
+    let base = actions_variable(launcher, "ACTIONS_ID_TOKEN_REQUEST_URL")?
+    let bearer = actions_variable(launcher, "ACTIONS_ID_TOKEN_REQUEST_TOKEN")?
+    let deadline = int.saturating_add(host.mono_ns(clock), 60000000000u64)
+    match https_reply(
+        clock,
+        random,
+        roots,
+        address(base),
+        "GET",
+        string.as_bytes(bearer),
+        false,
+        b"",
+        65536,
+        deadline,
+        ActionsJob,
+    ) {
+        Ok(Reply(payload: take payload, ..)) => Ok(take payload),
+        Error(why) => Error(identity_refusal(why)),
+    }
+}
+
+fn actions_variable(launcher: Launcher, name: String) -> Result[String, String] waits {
+    let mut value: Bytes = list.with_capacity(16384)
+    match release_file(mut value, launcher.workspace, string.as_bytes(name), 23, b"", 0) {
+        1 if !list.is_empty(value) => {
+            Ok(string.from_utf8(take value) ?=> |_| "\(name) is not UTF-8")
+        },
+        0 => Error("\(name) is too long"),
+        _ => Error("\(name) is unset; give the publishing job `permissions: id-token: write`"),
+    }
 }
 
 fn https_reply(
@@ -685,30 +727,9 @@ fn https_reply(
     body: Bytes,
     limit: u64,
     deadline: u64,
-    registry: Option[String],
+    route: Route,
 ) -> Result[Reply, String] waits {
-    if list.len(bearer) > 4096 {
-        return Error("bearer token too long")
-    }
-    for c in bearer {
-        if c <= 32 || c >= 127 {
-            return Error("invalid bearer token")
-        }
-    }
-    let reach: Reach = if let Some(origin) = registry {
-        if !string.starts_with(url, "\(origin)/") {
-            return Error("registry request outside pinned origin")
-        }
-        if string.starts_with(origin, "https://127.0.0.1:") {
-            Loopback
-        } else {
-            Pinned
-        }
-    } else if option.is_some(roots) {
-        Loopback
-    } else {
-        Releases
-    }
+    let reach = admitted(route, url, bearer, option.is_some(roots))?
     let mut dest = destination(url, reach)?
     let trust = if let Some(pem) = roots {
         std.x509_key.anchors_from_pem(pem) ?=> |_| "TLS verification failed: invalid roots"
@@ -730,14 +751,6 @@ fn https_reply(
         }
         list.push(mut seen, clone(current))
         let fd = dial(dest, deadline)?
-        let mut fields = clone(string.as_bytes(
-            "Content-Type: application/octet-stream\r\nContent-Length: \(list.len(body))\r\n",
-        ))
-        if authorized && !list.is_empty(bearer) {
-            list.append(mut fields, b"Authorization: Bearer ")
-            list.append(mut fields, bearer)
-            list.append(mut fields, b"\r\n")
-        }
         let mut location: Option[String] = None
         let mut served: Option[String] = None
         let mut payload: Bytes = []
@@ -750,7 +763,7 @@ fn https_reply(
             trust,
             dest,
             method,
-            fields,
+            request_fields(list.len(body), authorized, bearer),
             body,
             limit,
             scoped fn(
@@ -785,8 +798,8 @@ fn https_reply(
         let Some(next) = location else {
             return Ok(Reply(release_head: take served, payload: take payload))
         }
-        if option.is_some(registry) {
-            return Error("refusing registry redirect")
+        if route != Public {
+            return Error("refusing redirect")
         }
         if status == 303 {
             method = "GET"

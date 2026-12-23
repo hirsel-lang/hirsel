@@ -127,15 +127,20 @@ type Target {
     children: (List[String], List[String]),
 }
 
+/// What signs a release: a key found by path or agent fingerprint, or the running CI job.
+pub type Signing = Keys(Option[String], Option[String]) | Workload
+
+type Credential = Key(pkg_registry.Signer) | Token
+
 /// Releases `members` in order, dependencies first. Every scope, child, plan and signer is
 /// settled before the first submission; the first refusal afterwards stops and names what
-/// committed.
+/// committed. `token` maps an audience to the running job's signed token. A `Workload` release
+/// never looks for a key.
 pub fn publish(
     members: List[Member],
     all: bool,
     dry_run: bool,
-    key: Option[String],
-    agent: Option[String],
+    signing: Signing,
     routes: pkg_registry.Routes,
     store: Dir,
     running: Option[String],
@@ -143,6 +148,7 @@ pub fn publish(
     exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
     env: scoped fn(String) -> Option[String] waits,
     read: scoped fn(String, u64) -> Result[Option[(Bytes, bool)], String] waits,
+    token: scoped fn(String) -> Result[String, String] waits,
 ) -> Result[Done, pkg_registry.Refusal] waits {
     let now = clock()
     let failed = fn(why: String) -> pkg_registry.Refusal {
@@ -239,7 +245,7 @@ pub fn publish(
             list.push(mut rows, take row)
         }
     } else {
-        let mut signers: List[Option[pkg_registry.Signer]] = []
+        let mut signers: List[Option[Credential]] = []
         for i in 0u64 .. list.len(members) {
             let Some(history) = map.get(histories, targets[i].origin) else {
                 return Error(pkg_registry.untrusted("missing registry history"))
@@ -248,8 +254,23 @@ pub fn publish(
                 list.push(mut signers, None)
                 continue
             }
-            let ring = pkg_registry.keyring(key, agent, [clone(targets[i].scope)], env, read)?
-            list.push(mut signers, Some(pkg_registry.choose(history, plans[i], ring)?))
+            let chosen: Credential = match signing {
+                Keys(key, agent) => {
+                    let ring = pkg_registry.keyring(
+                        key,
+                        agent,
+                        [clone(targets[i].scope)],
+                        env,
+                        read,
+                    )?
+                    Key(pkg_registry.choose(history, plans[i], ring)?)
+                },
+                Workload => {
+                    pkg_registry.expect_workload(history, plans[i], env)?
+                    Token
+                },
+            }
+            list.push(mut signers, Some(take chosen))
         }
         let mut changed = false
         for i in 0u64 .. list.len(members) {
@@ -262,6 +283,7 @@ pub fn publish(
                 mut changed,
                 clock,
                 exchange,
+                token,
             )
             match sent {
                 Ok(take row) => list.push(mut rows, take row),
@@ -280,8 +302,10 @@ pub fn publish(
         }
         out.changed = changed
     }
-    for item in targets {
-        warn_recovery(mut out, item.scope, env, read)
+    if let Keys(_, _) = signing {
+        for item in targets {
+            warn_recovery(mut out, item.scope, env, read)
+        }
     }
     if !all {
         if let Some(take only) = list.pop(mut rows) {
@@ -345,19 +369,20 @@ fn stopped(
 fn release(
     member: Member,
     target: Target,
-    signer: Option[pkg_registry.Signer],
+    signer: Option[Credential],
     mut histories: Map[String, pkg_registry.History],
     mut out: Done,
     mut changed: bool,
     clock: scoped fn() -> u64 waits,
     exchange: scoped fn(String, Bytes, u64) -> Result[Bytes, String] waits,
+    token: scoped fn(String) -> Result[String, String] waits,
 ) -> Result[schema.Value, pkg_registry.Refusal] waits {
     let Some(take history) = map.remove(mut histories, target.origin) else {
         return Error(pkg_registry.untrusted("missing registry history"))
     }
     map.insert(mut histories, clone(target.origin), clone(history))
     let mut current = take history
-    if let Some(key) = signer {
+    if let Some(credential) = signer {
         let plan = pkg_registry.publication(
             current,
             target.archive,
@@ -366,7 +391,10 @@ fn release(
             pkg_resolve.grant_mask,
             clock(),
         )?
-        let sent = pkg_registry.deliver(exchange, clock, current, plan, key)?
+        let sent = match credential {
+            Key(key) => pkg_registry.deliver(exchange, clock, current, plan, key)?,
+            Token => pkg_registry.deliver_workload(exchange, clock, current, plan, token)?,
+        }
         changed = true
         current = clone(sent.history)
         map.insert(mut histories, clone(target.origin), clone(current))
