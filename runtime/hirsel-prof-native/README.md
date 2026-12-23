@@ -25,6 +25,9 @@ and zero loss, unknown mappings, truncation, unresolved samples or unwind
 failures in HPROF version 3. The ring laws also exercise wrapping counters, split headers,
 malformed samples, overflow, write failure, loss, mappings and thread events.
 
+[tools/prof](../../tools/prof/README.md) also links `pages`, `perf`, `records`
+and `retain`, so check both after editing one.
+
 All exports use the `hirsel_core_prof_` prefix and word arguments.
 Use disjoint live buffers and exclusive fd ownership for each operation.
 Errors are negative syscall words except for the length-returning codecs.
@@ -53,6 +56,8 @@ Discard the stage after any error.
   `close(ring)`. Ring offsets 40, 48 and 56 hold u64 loss, sample count
   and peak pending bytes. The producer owns bytes until acquire of head.
   Release of tail follows successful output of each consumed batch.
+  A refused `perf_event_open` returns EPERM or EACCES less 512, since later
+  calls can return the same errors. `run` returns the plain error.
 * `observation_header(fd,buf)` writes HIRSOBS5. The separate runtime
   `observation(out,time,tid,kind,seq,words,count,data,len)` codec returns
   the byte length in a 64 KiB output buffer or zero on a size error.
