@@ -25,7 +25,7 @@ struct IoMember { state: u64, tail: u64, woken: u64, ticket: u64, head: u64, gro
 struct IoGroup { drain: u64, woken: u64, idle: u64, armed: u64, fired: u64, next: u64, poller: u64, fd: u64, members: u64, first: u64, ticket: Inline[u64,10], unused: Inline[u64,4] }
 struct IdleTask { next: u64, previous: u64, word: u64, expected: u64, predicate: u64, guard: u64, pending: u64, parked: u64, poll_lock: u64, poller: u64,
     providers: u64, calls: u64, sockets: u64, timers: u64, front: u64, spent: u64,
-    idling: u64, busy: u64, asked: u64, polls: u64,
+    idling: u64, busy: u64, asked: u64, watched: u64, polls: u64,
     // @observe trace: u64,
     // @record local_task: u64, unit_tape: u64,
 }
