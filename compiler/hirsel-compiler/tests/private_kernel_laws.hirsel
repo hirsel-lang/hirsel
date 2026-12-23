@@ -408,10 +408,7 @@ fn every_native_descriptor_names_a_reviewed_contract(d: Dir) -> Result[(), Strin
     let mut reviewed = string.new()
     std.file.read_string(d, mut reviewed, "protected.authority") ?=> |_| "cannot read the review"
     let mut seen = 0u64
-    for item in lower.protected_rows(m, c)? {
-        let Some(row) = item else {
-            continue
-        }
+    for row in lower.protected_rows(m, c)? {
         let hex = std.hex.encode(native.protected_contract(row)?)
         if !string.contains(reviewed, "\(hex) ") {
             return Error("\(row.meaning) has the unreviewed contract \(hex)")
@@ -419,6 +416,183 @@ fn every_native_descriptor_names_a_reviewed_contract(d: Dir) -> Result[(), Strin
         seen += 1
     }
     assert(seen == 8)
+    Ok(())
+}
+
+// The lines of `want` that `have` lacks, each behind `mark`.
+fn lines_beyond(mark: String, want: List[String], have: List[String]) -> String {
+    let mut out = ""
+    for line in want {
+        if !list.contains(have, line) {
+            out = "\(out)\n\(mark) \(line)"
+        }
+    }
+    take out
+}
+
+// The reviews of the kernels that `text` links, for each Linux target and build profile.
+fn linked_reviews(
+    text: String,
+    grants: List[native.Grant],
+) -> Result[List[native.KernelReview], String] {
+    let mut m = check.read(clone(string.as_bytes(text)), 1048576) ?=> |_| "unread"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    let mut out: List[native.KernelReview] = []
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        for release in [false, true] {
+            let mut session = native.session()
+            session.omit_frames = release
+            let _ = native.standalone_target(mut session, m, c, clone(grants), target)?
+            let Some(link) = native.checked_link(session) else {
+                return Error("the program has no link")
+            }
+            for take r in native.protected_reviews(m, c, link.members, target, release)? {
+                list.push(mut out, take r)
+            }
+        }
+    }
+    Ok(take out)
+}
+
+@test
+fn every_linked_kernel_is_the_reviewed_one(d: Dir) -> Result[(), String] waits {
+    // SECRET-2: what the checked source and the linked code of each kernel reach is what the
+    // review recorded. A change prints the lines a reviewer has to approve and writes nothing.
+    let source =
+        #|fn derive() -> bool {
+        #|    let key = result.unwrap(secret.seal(b"kkkk", "kdf"))
+        #|    result.is_ok(secret.derive_hkdf_sha256(key, b"", b"", 32, "mac"))
+        #|}
+        #|pub fn main(i: Stdin, c: Cred) -> Result[(), Exit] waits {
+        #|    let _ = derive()
+        #|    let _ = stdin.capture_line(i, "mac", Never)
+        #|    let _ = cred.acquire(c, Never)
+        #|    Ok(())
+        #|}
+    let grants: List[native.Grant] = [option.unwrap(native.grant("Cred:c=sealed:key kdf"))]
+    let reviews = linked_reviews("\(source)\n", grants)?
+    let mut why = ""
+    for (name, want) in [
+        ("protected.components", native.review_components(reviews)),
+        ("protected.qualified", native.review_qualified(reviews)),
+    ] {
+        let mut text = string.new()
+        std.file.read_string(d, mut text, name) ?=> |_| "cannot read \(name)"
+        let mut have: List[String] = []
+        for line in native.parts(text, b'\n') {
+            if line != "" {
+                list.push(mut have, clone(line))
+            }
+        }
+        let change = "\(lines_beyond("-", have, want))\(lines_beyond("+", want, have))"
+        if change != "" {
+            why = "\(why)\ncore/core/\(name)\(change)"
+        }
+    }
+    if why != "" {
+        fail("the review does not match the kernels:\(why)")
+    }
+    Ok(())
+}
+
+// The identity of `cred_intake.compare_access`, read beside `ct`, on one target and profile.
+fn compare_identity(ct: String, units: List[(String, String)]) -> Result[Bytes, String] {
+    let mut read = clone(units)
+    list.push(mut read, ("ct", clone(ct)))
+    let (m, c) = core_graph(read)?
+    let id = function_named(m, "compare_access")
+    let check.KernelReach(parts: take parts, ..) = check.kernel_reach(m, c, int.narrow(id))?
+    Ok(native.review_identity(native.KernelReview(
+        name: "compare_access",
+        admitted: "",
+        contract: "",
+        target: "",
+        features: "",
+        profile: "",
+        parts: take parts,
+        implementation: [],
+    )))
+}
+
+@test
+fn an_approval_follows_the_code_its_kernel_reaches(d: Dir) -> Result[(), String] waits {
+    // SECRET-2: `ct.zero_mask` is two calls away from the kernel, through `ct.eq_fixed`.
+    let units = core_units(d, ["protected", "cred_intake"])?
+    let ct = core_units(d, ["ct"])?[0].1
+    let approved = compare_identity(ct, units)?
+    let helper = "int.wrapping_neg(word)) >> 63"
+    let Some((head, tail)) = string.split_once(ct, helper) else {
+        return Error("ct.zero_mask has another body")
+    }
+    let weaker = "\(head)int.wrapping_neg(word)) >> 62\(tail)"
+    assert(compare_identity(weaker, units)? != approved)
+    let moved = "// A note.\n\n\(ct)\n@private_kernel\nfn unused(x: u64) -> u64 noalloc { x ^ 1 }\n"
+    assert(compare_identity(moved, units)? == approved)
+    Ok(())
+}
+
+// What the review of the function `f` of `text` refuses to name.
+fn reach_refusal(text: String) -> Result[String, String] {
+    let mut m = check.read(clone(string.as_bytes(text)), 1048576) ?=> |_| "unread"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    match check.kernel_reach(m, c, int.narrow(function_named(m, "f"))) {
+        Ok(_) => Ok(""),
+        Error(take why) => Ok(take why),
+    }
+}
+
+@test
+fn a_review_refuses_what_it_cannot_name() -> Result[(), String] {
+    // SECRET-2: a callee without one fixed target, and code the compiler inserts, is refused.
+    assert(reach_refusal("fn g(x: u64) -> u64 { x + 1 }\nfn f(x: u64) -> u64 { g(x) }\nfn main() {}\n")? == "")
+    for text in [
+        "fn f(g: fn(u64) -> u64) -> u64 { g(1) }\n",
+        "fn f(x: u64) -> u64 { let g = fn(y: u64) -> u64 { y + 1 }\n g(x) }\n",
+        "fn g(x: u64) -> u64 { x + 1 }\nfn f(x: u64) -> u64 { let h = g\n h(x) }\n",
+        "fn id[T](take x: T) -> T { x }\nfn f(x: u64) -> u64 { id(x) }\n",
+        "fn f(x: u64) -> String { \"\\(x)\" }\n",
+        "fn f() -> u64 { let m: Map[u64, u64] = map.new()\n map.len(m) }\n",
+    ] {
+        let got = reach_refusal("\(text)fn main() {}\n")?
+        if !string.starts_with(got, "the review cannot name ") {
+            fail("\(text) gives \(got)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn a_review_refuses_a_link_that_calls_past_its_source() -> Result[(), String] {
+    // The linked code of a kernel answers for calls the source does not show.
+    let mut m = check.read(
+        clone(string.as_bytes(
+            "pub fn main(i: Stdin) -> Result[(), Exit] waits { let _ = stdin.capture_line(i, \"mac\", Never)\n Ok(()) }\n",
+        )),
+        1048576,
+    ) ?=> |_| "unread"
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    let mut session = native.session()
+    let _ = native.standalone_target(mut session, m, c, [], member.X86_64Linux)?
+    let Some(link) = native.checked_link(session) else {
+        return Error("the program has no link")
+    }
+    let main = option.unwrap(c.entry)
+    let mut kernels: List[member.Symbol] = []
+    for row in lower.protected_rows(m, c)? {
+        list.push(mut kernels, member.Function(row.kernel))
+    }
+    for target in [member.Function(main), member.Runtime(1), member.Slot(0)] {
+        let mut members = clone(link.members)
+        for i in 0u64 .. list.len(members) {
+            if list.contains(kernels, members[i].header.origin) && !list.is_empty(members[i].refs) {
+                members[i].refs[0].target = target
+            }
+        }
+        match native.protected_reviews(m, c, members, member.X86_64Linux, false) {
+            Ok(_) => fail("a call past the source passed"),
+            Error(why) => assert(string.contains(why, "a compiled kernel calls ")),
+        }
+    }
     Ok(())
 }
 

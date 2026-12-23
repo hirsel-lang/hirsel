@@ -1,0 +1,351 @@
+// SECRET-2 qualification: what the checked code of one `secret fn` can reach. Each part has a
+// name a reviewer can look up and a digest of its own checked structure, without comments,
+// positions or the content of the other parts it names. Whatever cannot be named is refused.
+// An operation is code the compiler supplies. It is trusted by its name and signature.
+
+pub type ReachedPart {
+    // `function`, `operation`, `constant` or `type`.
+    kind: String,
+    name: String,
+    digest: Bytes
+}
+
+pub type KernelReach {
+    parts: List[ReachedPart],
+    // The functions whose native code the parts account for.
+    functions: List[u32]
+}
+
+type ReachWalk {
+    buf: Bytes,
+    queue: List[u32],
+    constants: List[u32],
+    named: Map[String, bool],
+    parts: List[ReachedPart]
+}
+
+/// The name of a declaration, by its package, module and own name.
+pkg fn reviewed_name(m: source.syntax.Module, unit: u32, name: u32) -> String {
+    let u = view m.units[int.widen(unit)]
+    let mut out = if u.package == CORE_PACKAGE {
+        ir.dup("core.")
+    } else {
+        ir.cat2(m.packages[int.widen(u.package)].id, "/")
+    }
+    for part in u.module {
+        // The prelude has no module of its own.
+        if part != "<core>" {
+            ir.put_text3(mut out, part, ".", "")
+        }
+    }
+    ir.cat2(out, token_text(m, name))
+}
+
+fn reach_part(mut w: ReachWalk, kind: String, take name: String, body: Bytes) {
+    let key = ir.cat3(kind, " ", name)
+    if ir.map_contains(w.named, key) {
+        return
+    }
+    let mut digest: Bytes = ir.empty_list()
+    put_digest(mut digest, digest_bytes(body))
+    ir.map_insert(mut w.named, take key, true)
+    ir.push(mut w.parts, ReachedPart(kind: ir.dup(kind), name: take name, digest: take digest))
+}
+
+fn reach_operation(mut w: ReachWalk, take name: String) {
+    put_str(mut w.buf, name)
+    let body = ir.dup(string.as_bytes(name))
+    reach_part(mut w, "operation", take name, body)
+}
+
+fn unnamed(what: String) -> String {
+    ir.cat2("the review cannot name ", what)
+}
+
+// Writes the type `t` and records each declaration it is made of.
+fn reach_type_name(
+    m: source.syntax.Module,
+    c: Checked,
+    mut w: ReachWalk,
+    t: u32,
+) -> Result[(), String] {
+    put_str(mut w.buf, types.type_text(m, c.tys, t))
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return Ok(())
+    }
+    match c.tys[int.widen(t)] {
+        types.Fixed => {}
+        types.ListOf(e) | types.OptionOf(e) | types.SecretOf(e) => reach_type_name(m, c, mut w, e)?,
+        types.InlineOf(element: e, ..) => reach_type_name(m, c, mut w, e)?,
+        types.ResultOf(ok: a, err: b) => {
+            reach_type_name(m, c, mut w, a)?
+            reach_type_name(m, c, mut w, b)?
+        }
+        types.TupleOf(..) => {
+            for x in types.items(c.tys, t) {
+                reach_type_name(m, c, mut w, x)?
+            }
+        }
+        types.RecordOf(r) => {
+            let row = m.records[int.widen(r)]
+            let name = reviewed_name(m, row.unit, row.name)
+            put_str(mut w.buf, name)
+            if row.is_resource || row.finalizer != None || row.generics.len != 0 {
+                return Error(unnamed(ir.cat2("the cleanup of ", name)))
+            }
+            if ir.map_contains(w.named, ir.cat2("type ", name)) {
+                return Ok(())
+            }
+            let outer = replace(mut w.buf, ir.empty_list())
+            // Named before its fields, which may hold it again.
+            ir.map_insert(mut w.named, ir.cat2("type ", name), true)
+            put_u8(mut w.buf, 1)
+            for k in low(row.fields) .. high(row.fields) {
+                put_tok(mut w.buf, m, m.fields[k].name)
+                reach_type_name(m, c, mut w, c.field_ty[k])?
+            }
+            reach_type_part(mut w, take name, take outer)
+        }
+        types.SumOf(x) => {
+            let row = m.sums[int.widen(x)]
+            let name = reviewed_name(m, row.unit, row.name)
+            put_str(mut w.buf, name)
+            if row.generics.len != 0 {
+                return Error(unnamed(ir.cat2("the generic type ", name)))
+            }
+            if ir.map_contains(w.named, ir.cat2("type ", name)) {
+                return Ok(())
+            }
+            let outer = replace(mut w.buf, ir.empty_list())
+            ir.map_insert(mut w.named, ir.cat2("type ", name), true)
+            put_u8(mut w.buf, 2)
+            for v in low(row.variants) .. high(row.variants) {
+                put_tok(mut w.buf, m, m.variants[v].name)
+                put_u32(mut w.buf, m.variants[v].fields.len)
+                for k in low(m.variants[v].fields) .. high(m.variants[v].fields) {
+                    put_tok(mut w.buf, m, m.fields[k].name)
+                    reach_type_name(m, c, mut w, c.field_ty[k])?
+                }
+            }
+            reach_type_part(mut w, take name, take outer)
+        }
+        _ => return Error(unnamed(ir.cat2("the type ", types.type_text(m, c.tys, t)))),
+    }
+    Ok(())
+}
+
+// The buffer describes the declaration `name`; writing resumes in `outer`.
+fn reach_type_part(mut w: ReachWalk, take name: String, take outer: Bytes) {
+    let body = replace(mut w.buf, take outer)
+    let mut digest: Bytes = ir.empty_list()
+    put_digest(mut digest, digest_bytes(body))
+    ir.push(mut w.parts, ReachedPart(kind: ir.dup("type"), name: take name, digest: take digest))
+}
+
+// Writes what each expression under `root` resolves to, and queues the functions and
+// constants among them. `base` and `end` bound the locals of the body.
+fn reach_expressions(
+    m: source.syntax.Module,
+    c: Checked,
+    mut w: ReachWalk,
+    root: source.syntax.ExprId,
+    base: u64,
+    end: u64,
+) -> Result[(), String] {
+    let nodes = written_nodes(m, root)
+    for e in nodes.exprs {
+        let at: u64 = int.widen(e)
+        let kind = c.kind[at]
+        let x = source.syntax.expr(m, source.syntax.ExprId(index: e))
+        // A named function's value has a function type. No other value may have one.
+        if kind == FUNCTION_VALUE {
+            put_str(mut w.buf, types.type_text(m, c.tys, c.types[at]))
+        } else {
+            reach_type_name(m, c, mut w, c.types[at])?
+        }
+        if ir.map_contains(c.formats, e) {
+            return Error(unnamed("the code that formats a text"))
+        }
+        if kind == LOCAL {
+            let Some(local) = local_offset(c.target[at], base, end) else {
+                return Error(unnamed("a local of another body"))
+            }
+            put_u32(mut w.buf, local)
+            continue
+        }
+        if kind == CONSTANT {
+            let k = c.target[at]
+            let row = m.constants[int.widen(k)]
+            put_str(mut w.buf, reviewed_name(m, row.unit, row.name))
+            ir.push(mut w.constants, k)
+            continue
+        }
+        // The structure of the body holds the content of a literal.
+        if kind == RECORD
+            || kind == CORE_RECORD
+            || kind == VARIANT
+            || kind == FIELD
+            || kind == LENT_BYTES {
+            continue
+        }
+        if kind == ASSERT || kind == FAIL {
+            reach_operation(mut w, ir.dup("core.fail"))
+            continue
+        }
+        if let Call(callee: callee, ..) = x {
+            if let Some((q, n)) = kernel_operation(m, kind, c.target[at], callee)
+                && (spelled(m, q, "int") || spelled(m, q, "list")) {
+                reach_operation(mut w, ir.cat4("core.", token_text(m, q), ".", token_text(m, n)))
+                continue
+            }
+            if kind != FUNCTION {
+                return Error(unnamed("a call without one fixed target"))
+            }
+        }
+        if kind == FUNCTION || kind == FUNCTION_VALUE {
+            let f = c.target[at]
+            if int.widen(f) >= list.len(m.functions) {
+                return Error(unnamed("a function literal"))
+            }
+            let row = view m.functions[int.widen(f)]
+            put_str(mut w.buf, reviewed_name(m, row.unit, row.name))
+            ir.push(mut w.queue, f)
+            continue
+        }
+        if kind != 0 {
+            return Error(unnamed(ir.cat2("an expression of kind ", ir.int_text(int.widen::[u8, u64](kind)))))
+        }
+    }
+    for p in nodes.pats {
+        put_u8(mut w.buf, c.pat_kind[int.widen(p)])
+        reach_type_name(m, c, mut w, c.pat_ty[int.widen(p)])?
+    }
+    Ok(())
+}
+
+// Whether the compiler replaces the body of `f`, whatever the source says.
+fn compiler_supplied(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    let u = view m.units[int.widen(f.unit)]
+    u.package == CORE_PACKAGE && list.len(u.module) == 1 && u.module[0] == "ct"
+        && (spelled(m, f.name, "opaque_word") || spelled(m, f.name, "require_shape"))
+}
+
+fn reach_function(
+    m: source.syntax.Module,
+    c: Checked,
+    mut w: ReachWalk,
+    id: u32,
+) -> Result[(), String] {
+    let i: u64 = int.widen(id)
+    let f = m.functions[i]
+    let name = reviewed_name(m, f.unit, f.name)
+    w.buf = ir.empty_list()
+    put_bool(mut w.buf, f.waits)
+    put_bool(mut w.buf, f.noalloc)
+    put_bool(mut w.buf, f.secret_fn)
+    put_bool(mut w.buf, f.private_kernel)
+    let sig = view c.signatures[i]
+    if signature_only(f) || compiler_supplied(m, f) {
+        if !f.private_kernel && !protected_entry(m, f) {
+            return Error(unnamed(ir.cat2("the code of ", name)))
+        }
+        // The arguments of a call give the types of a form, which is generic.
+        let shown = if protected_entry(m, f) {
+            take name
+        } else {
+            let mut text = ir.cat2(name, "(")
+            for k in 0u64 .. list.len(sig.params) {
+                ir.put_text3(
+                    mut text,
+                    if k == 0 { "" } else { "," },
+                    if sig.modes[k] == source.syntax.MUT { "mut:" } else { "" },
+                    types.type_text(m, c.tys, sig.params[k]),
+                )
+            }
+            ir.cat3(text, ")->", types.type_text(m, c.tys, sig.result))
+        }
+        w.buf = ir.empty_list()
+        reach_operation(mut w, take shown)
+        return Ok(())
+    }
+    put_u64(mut w.buf, list.len(sig.params))
+    for k in 0u64 .. list.len(sig.params) {
+        put_u8(mut w.buf, sig.modes[k])
+        reach_type_name(m, c, mut w, sig.params[k])?
+    }
+    if f.generics.len != 0 || ir.map_contains(c.function_args, id) {
+        return Error(unnamed(ir.cat2("the generic function ", name)))
+    }
+    reach_type_name(m, c, mut w, sig.result)?
+    let base: u64 = int.widen(c.local_base[i])
+    let end = function_local_end(c, i)
+    for local in base .. end {
+        let t = c.local_ty[local]
+        reach_type_name(m, c, mut w, t)?
+        put_bool(mut w.buf, c.local_mut[local])
+    }
+    hash_expr_structure(mut w.buf, m, f.body)
+    reach_expressions(m, c, mut w, f.body, base, end)?
+    let body = replace(mut w.buf, ir.empty_list())
+    reach_part(mut w, "function", take name, body)
+    Ok(())
+}
+
+fn reach_constant(
+    m: source.syntax.Module,
+    c: Checked,
+    mut w: ReachWalk,
+    k: u32,
+) -> Result[(), String] {
+    let row = m.constants[int.widen(k)]
+    let name = reviewed_name(m, row.unit, row.name)
+    if row.value.index == source.syntax.NO_BODY {
+        return Error(unnamed(ir.cat2("the value of ", name)))
+    }
+    w.buf = ir.empty_list()
+    hash_expr_structure(mut w.buf, m, row.value)
+    reach_type_name(m, c, mut w, c.types[int.widen(row.value.index)])?
+    reach_expressions(m, c, mut w, row.value, 0, 0)?
+    let body = replace(mut w.buf, ir.empty_list())
+    reach_part(mut w, "constant", take name, body)
+    Ok(())
+}
+
+/// Everything the checked `secret fn` `id` reaches, itself included, in the order of its names.
+pub fn kernel_reach(m: source.syntax.Module, c: Checked, id: u32) -> Result[KernelReach, String] {
+    let mut w = ReachWalk(
+        buf: ir.empty_list(),
+        queue: [id],
+        constants: ir.empty_list(),
+        named: map.new(),
+        parts: ir.empty_list(),
+    )
+    let mut functions: List[u32] = ir.empty_list()
+    let mut constants: List[u32] = ir.empty_list()
+    let mut next = 0u64
+    let mut constant = 0u64
+    loop {
+        if next < list.len(w.queue) {
+            let f = w.queue[next]
+            next += 1
+            if !list.contains(functions, f) {
+                ir.push(mut functions, f)
+                reach_function(m, c, mut w, f)?
+            }
+        } else if constant < list.len(w.constants) {
+            let k = w.constants[constant]
+            constant += 1
+            if !list.contains(constants, k) {
+                ir.push(mut constants, k)
+                reach_constant(m, c, mut w, k)?
+            }
+        } else {
+            break
+        }
+    }
+    let mut parts = replace(mut w.parts, ir.empty_list())
+    list.sort_stable(mut parts, scoped fn(a: ReachedPart, b: ReachedPart) -> Order {
+        order.compare(ir.cat3(a.kind, " ", a.name), ir.cat3(b.kind, " ", b.name))
+    })
+    Ok(KernelReach(parts: take parts, functions: take functions))
+}

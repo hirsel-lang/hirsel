@@ -1,0 +1,232 @@
+// SECRET-2 qualification of the kernels a link places. An implementation identity binds the
+// contract, the target, its CPU features, the build profile, the charges and every part the
+// kernel reaches. It leaves out the compiler and the code it emitted.
+
+pub type KernelReview {
+    // The `secret fn` and what its contract makes the shell admit and erase.
+    name: String,
+    admitted: String,
+    contract: String,
+    target: String,
+    features: String,
+    profile: String,
+    parts: List[check.ReachedPart],
+    implementation: Bytes
+}
+
+fn target_name(target: member.Target) -> String {
+    match target {
+        member.X86_64Linux => "x86_64-unknown-linux-gnu",
+        member.Aarch64Linux => "aarch64-unknown-linux-gnu",
+        member.Aarch64Darwin => "aarch64-apple-darwin",
+    }
+}
+
+fn feature_names(mask: u64) -> String {
+    let mut out = ir.dup("base")
+    for (bit, name) in [
+        (FEATURE_AES, "+aes"),
+        (FEATURE_CLMUL, "+clmul"),
+        (FEATURE_SSSE3, "+ssse3"),
+    ] {
+        if mask & bit != 0 {
+            out = ir.cat2(out, name)
+        }
+    }
+    out
+}
+
+// The members of `kernel` and of what its code calls. Every call must lead to a function in
+// `functions` or to a named routine, which is added to `parts`.
+fn kernel_members(
+    members: List[member.Member],
+    kernel: u32,
+    functions: List[u32],
+    mut parts: List[check.ReachedPart],
+) -> Result[List[member.Member], String] {
+    let names = direct.runtime_names()
+    let mut queue: List[u32] = [kernel]
+    let mut routines: List[u32] = list.new()
+    let mut out: List[member.Member] = list.new()
+    let mut next = 0u64
+    while next < list.len(queue) {
+        let id = queue[next]
+        next += 1
+        let mut found = false
+        for item in members {
+            if item.header.origin != member.Function(id) {
+                continue
+            }
+            found = true
+            for r in item.refs {
+                match r.target {
+                    member.Pool(_) => {}
+                    member.Function(f) => {
+                        if !list.contains(functions, f) {
+                            return Error("a compiled kernel calls code its source does not reach")
+                        }
+                        if !list.contains(queue, f) {
+                            ir.push(mut queue, f)
+                        }
+                    }
+                    member.Runtime(f) => {
+                        if f < direct.FIRST_RUNTIME
+                            || int.widen(f - direct.FIRST_RUNTIME) >= list.len(names) {
+                            return Error("a compiled kernel calls a routine without a name")
+                        }
+                        if !list.contains(routines, f) {
+                            ir.push(mut routines, f)
+                            let name = names[int.widen(f - direct.FIRST_RUNTIME)]
+                            ir.push(
+                                mut parts,
+                                check.ReachedPart(
+                                    kind: "routine",
+                                    name: ir.dup(name),
+                                    digest: standalone.sha256_bytes(ir.dup(string.as_bytes(name))),
+                                ),
+                            )
+                        }
+                    }
+                    member.Slot(_) => {
+                        return Error("a compiled kernel calls through the loader")
+                    }
+                }
+            }
+            ir.push(mut out, ir.dup(item))
+            break
+        }
+        if !found {
+            return Error("a compiled kernel calls code that is not linked")
+        }
+    }
+    Ok(take out)
+}
+
+fn put_line(mut raw: Bytes, text: String) {
+    ir.put_word_le(mut raw, string.byte_len(text))
+    ir.put_bytes(mut raw, string.as_bytes(text))
+}
+
+fn kernel_review(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row: lower.ProtectedRow,
+    members: List[member.Member],
+    target: member.Target,
+    release: bool,
+) -> Result[KernelReview, String] {
+    let f = view m.functions[int.widen(row.call)]
+    let name = check.reviewed_name(m, f.unit, f.name)
+    let check.KernelReach(parts: take parts, functions: functions) = check.kernel_reach(m, c, row.call)
+        ?=> |why| "\(name): \(why)"
+    let mut parts = take parts
+    let used = kernel_members(members, row.kernel, functions, mut parts)
+        ?=> |why| "\(name): \(why)"
+    let mut review = KernelReview(
+        name: take name,
+        admitted: "inputs [\(row.inputs)] result \(row.result) output \(row.output) disclosure \(row.disclosure) witness \(row.witness) scratch \(row.scratch) steps \(row.steps) per \(row.per) block \(row.block) record \(row.record)",
+        contract: hex_of(protected_contract(row)?),
+        target: ir.dup(target_name(target)),
+        features: feature_names(required_cpu_features(used, target)),
+        profile: if release { "release" } else { "dev" },
+        parts: take parts,
+        implementation: ir.empty_list(),
+    )
+    review.implementation = review_identity(review)
+    Ok(take review)
+}
+
+/// The approval identity of a review: all of it except the identity itself.
+pub fn review_identity(review: KernelReview) -> Bytes {
+    let mut raw = ir.dup(b"hirsel.protected-implementation.v2\x00")
+    put_line(mut raw, review.contract)
+    put_line(mut raw, review.target)
+    put_line(mut raw, review.features)
+    put_line(mut raw, review.profile)
+    put_line(mut raw, review.name)
+    put_line(mut raw, review.admitted)
+    ir.put_word_le(mut raw, list.len(review.parts))
+    for part in review.parts {
+        put_line(mut raw, part.kind)
+        put_line(mut raw, part.name)
+        ir.put_bytes(mut raw, part.digest)
+    }
+    standalone.sha256_bytes(raw)
+}
+
+/// The review of each `secret fn` whose kernel is among `members`.
+pub fn protected_reviews(
+    m: source.syntax.Module,
+    c: check.Checked,
+    members: List[member.Member],
+    target: member.Target,
+    release: bool,
+) -> Result[List[KernelReview], String] {
+    let mut out: List[KernelReview] = list.new()
+    for row in lower.protected_rows(m, c)? {
+        for item in members {
+            if item.header.origin == member.Function(row.kernel) {
+                ir.push(mut out, kernel_review(m, c, row, members, target, release)?)
+                break
+            }
+        }
+    }
+    Ok(take out)
+}
+
+/// `protected.components`: one line for each part, then the calls that reach it.
+pub fn review_components(reviews: List[KernelReview]) -> List[String] {
+    let mut lines: List[(String, List[String])] = list.new()
+    for r in reviews {
+        add_line(mut lines, "call \(r.name) \(r.admitted)", "")
+        for part in r.parts {
+            let line = if part.kind == "routine" {
+                "routine \(r.target)/\(part.name)"
+            } else if part.kind == "operation" {
+                // Trusted by its name and signature: no digest covers what it does.
+                "operation \(part.name)"
+            } else {
+                "\(part.kind) \(part.name) \(hex_of(part.digest))"
+            }
+            add_line(mut lines, take line, r.name)
+        }
+    }
+    let mut out: List[String] = list.new()
+    for (line, users) in lines {
+        let mut text = ir.dup(line)
+        for i in 0u64 .. list.len(users) {
+            text = if i == 0 { "\(text) | \(users[i])" } else { "\(text) \(users[i])" }
+        }
+        ir.push(mut out, take text)
+    }
+    list.sort_ordered(mut out)
+    take out
+}
+
+fn add_line(mut lines: List[(String, List[String])], take line: String, user: String) {
+    let mut at = list.len(lines)
+    for i in 0u64 .. list.len(lines) {
+        if lines[i].0 == line {
+            at = i
+        }
+    }
+    if at == list.len(lines) {
+        ir.push(mut lines, (take line, list.new()))
+    }
+    if user != "" && !list.contains(lines[at].1, user) {
+        ir.push(mut lines[at].1, ir.dup(user))
+    }
+}
+
+/// `protected.qualified`: one line for each call, target, feature set and profile.
+pub fn review_qualified(reviews: List[KernelReview]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for r in reviews {
+        let line = "\(r.contract) \(hex_of(r.implementation)) \(r.target) \(r.features) \(r.profile) \(r.name)"
+        if !list.contains(out, line) {
+            ir.push(mut out, take line)
+        }
+    }
+    list.sort_ordered(mut out)
+    take out
+}
