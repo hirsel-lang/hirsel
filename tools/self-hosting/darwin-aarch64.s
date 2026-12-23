@@ -1027,13 +1027,7 @@
 1:  ldp x29, x30, [sp], #16
     finish
 
-.section .text.file_stat,"ax"
-    keep 19
-    stp x29, x30, [sp, #-16]!
-    mov w0, w0
-    mov x19, x1
-    bl fstat
-    cbnz w0, 1f
+.macro stat_words
     // Translate macOS arm64 struct stat to the words lower_host.file_stat reads:
     // word 1 = st_ino (already at 8), word 3 = st_mode (from u16 at 4),
     // word 6 = st_size (from i64 at 96), words 11..12 = st_mtime (from 48..56).
@@ -1045,6 +1039,16 @@
     str x12, [x19, #48]
     str x10, [x19, #88]
     str x11, [x19, #96]
+.endm
+
+.section .text.file_stat,"ax"
+    keep 19
+    stp x29, x30, [sp, #-16]!
+    mov w0, w0
+    mov x19, x1
+    bl fstat
+    cbnz w0, 1f
+    stat_words
     mov x0, #0
     b 2f
 1:  bl __error
@@ -1052,6 +1056,63 @@
     normalize_errno
     neg x0, x0
 2:  ldp x29, x30, [sp], #16
+    finish
+
+// dir_stat(dir, path, stat) describes a final link itself and refuses any other link.
+.section .text.dir_stat,"ax"
+    keep 19
+    stp x29, x30, [sp, #-16]!
+    mov w0, w0
+    mov x19, x2
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs .Lds_long
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x6, #0
+    mov x7, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, 5f
+    strb w3, [x1, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo 5f
+    mov x7, #0
+    b 1b
+4:  cmp x7, #3
+    b.lo 5f
+    strb wzr, [x1, x6]
+    mov x2, x19
+    mov w3, #0x800                  // AT_SYMLINK_NOFOLLOW_ANY
+    bl fstatat
+    add sp, sp, #4096
+    cbnz w0, .Lds_errno
+    stat_words
+    mov x0, #0
+    b .Lds_done
+.Lds_errno:
+    bl __error
+    ldr w0, [x0]
+    normalize_errno
+    neg x0, x0
+    b .Lds_done
+5:  add sp, sp, #4096
+    mov x0, #-13
+    b .Lds_done
+.Lds_long:
+    mov x0, #-36
+.Lds_done:
+    ldp x29, x30, [sp], #16
     finish
 
 // A failure returns its negative errno, which the entry wrapper reports.

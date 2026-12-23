@@ -1221,6 +1221,84 @@
     str x2, [x9, #24]
 1:  finish
 
+// dir_stat(dir, path, stat) never follows a final link.
+.section .text.dir_stat,"ax"
+    mov x9, x2
+    mov w0, w0
+    ldp x4, x5, [x1]
+    cmp x5, #4096
+    b.hs .Lstat_long
+    sub sp, sp, #32
+    mov x10, #0x280000
+    orr x10, x10, #0x8000           // O_PATH | O_NOFOLLOW | O_CLOEXEC
+    mov x3, #10                     // RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    stp x10, xzr, [sp]
+    str x3, [sp, #16]
+    mov x2, sp
+    sub sp, sp, #4096
+    mov x1, sp
+    mov x6, #0
+    mov x7, #0
+    mov x11, #0
+1:  cmp x6, x5
+    b.eq 4f
+    ldrb w3, [x4, x6]
+    cbz w3, 5f
+    strb w3, [x1, x6]
+    add x6, x6, #1
+    cmp w3, #47
+    b.eq 3f
+    cmp w3, #46
+    b.ne 2f
+    add x7, x7, #1
+    b 1b
+2:  mov x7, #3
+    b 1b
+3:  cmp x7, #3
+    b.lo 5f
+    mov x7, #0
+    mov x11, #1
+    b 1b
+4:  cmp x7, #3
+    b.lo 5f
+    strb wzr, [x1, x6]
+    cbnz x11, .Lstat_nested
+    mov x2, x9
+    mov x3, #256                    // AT_SYMLINK_NOFOLLOW
+    mov x8, #79
+    svc #0
+    b .Lstat_read
+.Lstat_nested:
+    mov x3, #24
+    mov x8, #437
+    svc #0
+    tbnz x0, #63, .Lstat_read
+    mov x10, x0
+    mov x1, x9
+    mov x8, #80
+    svc #0
+    mov x11, x0
+    mov x0, x10
+    mov x8, #57
+    svc #0
+    mov x0, x11
+.Lstat_read:
+    add sp, sp, #4096
+    add sp, sp, #32
+    cbnz x0, .Lstat_done
+    // lower.file_stat reads mode at byte 24. arm64 stat has it at 16.
+    ldr w2, [x9, #16]
+    str x2, [x9, #24]
+.Lstat_done:
+    finish
+5:  add sp, sp, #4096
+    add sp, sp, #32
+    mov x0, #-13
+    finish
+.Lstat_long:
+    mov x0, #-36
+    finish
+
 .section .text.dir_grant,"ax"
     mov x9, x1
     ldr x1, [x0]

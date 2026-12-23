@@ -30,7 +30,8 @@
     finish
 
 # A relative path below the frame at rsp: no NUL, and no empty, "." or ".." component.
-.macro beneath_path denied, long
+# A register passed as nested becomes 1 when the path has more than one component.
+.macro beneath_path denied, long, nested
     mov rbx, [rsi]
     add rsi, 8
     mov rcx, [rsi]
@@ -62,6 +63,9 @@
     cmp r10, 3
     jb \denied
     xor r10d, r10d
+    .ifnb \nested
+        mov \nested, 1
+    .endif
     jmp .Lpath_copy\@
 .Lpath_last\@:
     cmp r10, 3
@@ -232,6 +236,51 @@
     mov edi, edi
     mov eax, 5
     syscall
+    finish
+
+# dir_stat(dir, path, stat) never follows a final link.
+.section .text.dir_stat,"ax"
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4128
+    mov r8, rdx
+    mov edi, edi
+    xor r9d, r9d
+    beneath_path .Lstat_denied, .Lstat_long, r9d
+    test r9d, r9d
+    jnz .Lstat_nested
+    mov rdx, r8
+    mov r10d, 256                    # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    jmp .Lstat_done
+.Lstat_nested:
+    mov QWORD PTR [rbp-24], 0x2a0000 # O_PATH | O_NOFOLLOW | O_CLOEXEC
+    mov QWORD PTR [rbp-16], 0
+    mov QWORD PTR [rbp-8], 10        # RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS
+    mov rdx, rbp
+    sub rdx, 24
+    mov r10d, 24
+    mov eax, 437
+    syscall
+    test rax, rax
+    js .Lstat_done
+    mov edi, eax
+    mov rsi, r8
+    mov eax, 5
+    syscall
+    mov r8, rax
+    mov eax, 3
+    syscall
+    mov rax, r8
+    jmp .Lstat_done
+.Lstat_long:
+    mov rax, -36
+    jmp .Lstat_done
+.Lstat_denied:
+    mov rax, -13
+.Lstat_done:
+    leave
     finish
 
 .section .text.file_close,"ax"
