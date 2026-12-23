@@ -560,6 +560,74 @@ static Word monotonic(void) {
     return (Word)ts.tv_sec * 1000000000 + ts.tv_nsec;
 }
 
+static atomic_uint occupied, computing, completed;
+static Word expires, cancel_at;
+static unsigned timer_case;
+
+static uint8_t hold_worker(Word ctx, Word *result, Word *input) {
+    (void)ctx;
+    atomic_store(*input ? &computing : &occupied, 1);
+    while (atomic_load(*input ? &completed : &computing) < (unsigned)(1 + (*input && timer_case == 2))) {
+        assert(monotonic() < expires + 2000000000);
+        sched_yield();
+    }
+    *result = *input;
+    return 0;
+}
+
+static uint8_t wait_for_clock(Word ctx, Word *result, Word *input) {
+    Word at = *input;
+    Outcome r = hirsel_core_host_io(ctx, 248, 3, at, 0, 0);
+    Word stamp = monotonic();
+    assert(!r.status && (!r.error || r.error == 7));
+    if (!r.error) assert(stamp >= at);
+    if (at == expires || timer_case == 2) {
+        assert(atomic_load(&computing));
+        assert(stamp < cancel_at + 1000000000);
+        assert(atomic_fetch_add(&completed, 1) <= (unsigned)(timer_case == 2));
+    }
+    *result = r.error;
+    return 0;
+}
+
+static void await_park(Word t) {
+    while (!(__atomic_load_n((Word *)(t + 192), __ATOMIC_ACQUIRE) & (1UL << 19))) {
+        assert(monotonic() < cancel_at);
+        sched_yield();
+    }
+}
+
+// Hold one worker until the other has parked the timers and entered compute.
+// The first worker must then be able to fire or withdraw the second's timers.
+static uint8_t timer_ownership(Word ctx, Word config, Word out) {
+    (void)config; (void)out;
+    occupied = computing = completed = 0;
+    cancel_at = monotonic() + 100000000;
+    expires = cancel_at + (timer_case == 1 ? 3000000000UL : 0);
+    Word hold = launch(ctx, hold_worker, 0, 4096);
+    while (!atomic_load(&occupied)) sched_yield();
+    Word sleeper = launch(ctx, wait_for_clock, expires, 4096);
+    await_park(sleeper);
+    Word alarm_task = 0;
+    if (timer_case) {
+        alarm_task = launch(ctx, wait_for_clock, cancel_at + (timer_case == 2 ? 20000000 : 0), 4096);
+        await_park(alarm_task);
+    }
+    Word cpu = launch(ctx, hold_worker, 1, 4096);
+    if (timer_case == 1) {
+        assert(!collect(ctx, alarm_task));
+        hirsel_core_cancel(ctx, sleeper);
+    } else if (timer_case == 2) {
+        while (monotonic() < expires) sched_yield();
+        hirsel_core_cancel(ctx, sleeper);
+        assert(!collect(ctx, alarm_task));
+    }
+    Word error = collect(ctx, sleeper);
+    if (timer_case != 2) assert(error == (timer_case == 1 ? 7 : 0));
+    assert(!collect(ctx, hold) && collect(ctx, cpu) == 1 && completed == (unsigned)(1 + (timer_case == 2)));
+    return 0;
+}
+
 static uint8_t timed(Word ctx, Word *result, Word *input) {
     Word at = monotonic() + (8 - *input) * 1000000;
     Outcome r = hirsel_core_host_io(ctx, 248, 3, at, 0, 0);
@@ -1030,6 +1098,12 @@ int main(void) {
     refusals();
     Word params[] = {9, 0, 2, 0};
     Word input[40] = {1048576, [5]=(1 << 9) | 4, [7]=(Word)params, [8]=2};
+    width = input[35] = 2;
+    for (timer_case = 0; timer_case < 3; ++timer_case) {
+        created = joined = 0;
+        assert(!hirsel_core_os_run(input, 0, timer_ownership));
+        assert(created == width && joined == width);
+    }
     for (unsigned requested = 0; requested <= 4; ++requested) {
         width = requested ? requested : 2;
         input[35] = requested;
