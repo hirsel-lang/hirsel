@@ -1273,7 +1273,7 @@ name one package or one output.
 from those sources, from `./core` when `--libraries` is absent. `inspect --std` prints the
 standard library this toolchain holds, or `ROOT/std` with `--libraries`; `inspect --core` prints
 the core library in the installed toolchain directory, or `ROOT/core` with `--libraries`. Every command that
-resolves a package (`check`, `build`, `run`, `test`, `inspect`, `lock`, `update`, `remove`,
+resolves a package (`check`, `fix`, `build`, `run`, `test`, `inspect`, `lock`, `update`, `remove`,
 `pack`, `vendor`, `publish` and the others that take `--libraries`) binds toolchain packages by one rule:
 
 - A toolchain package the closure binds, whether a member's `Toolchain` dependency or a
