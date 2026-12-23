@@ -324,7 +324,18 @@ type TraceWorker {
     last: u64,
     tid: u64,
     outcome: u64,
-    searches: Inline[u64, 5]
+    searches: Inline[u64, 5],
+    // Posts, summed and deepest queue depth after a post, then this worker's
+    // own and stolen claims, wakes that led to a unit or to none, summed and
+    // longest time from wake to unit, and CPU by stage.
+    totals: Inline[u64, 13],
+    queued: u64,
+    // When the wake this worker has not yet used was sent. Worker 0 also
+    // holds the time of the pool's latest wake.
+    woken: u64,
+    signalled: u64,
+    stage: u64,
+    cpu: u64
 }
 
 @private_kernel
@@ -383,6 +394,115 @@ fn trace_search(w: u64, outcome: u64) noalloc {
 }
 
 @private_kernel
+fn trace_total(w: u64, slot: u64, n: u64) noalloc {
+    let at = trace_worker(w) + rt.offset_of(TraceWorker, totals) + 8 * slot
+    rt.store64(at, rt.load64(at) + n)
+}
+
+@private_kernel
+fn trace_longest(w: u64, slot: u64, n: u64) noalloc {
+    let at = trace_worker(w) + rt.offset_of(TraceWorker, totals) + 8 * slot
+    if n > rt.load64(at) {
+        rt.store64(at, n)
+    }
+}
+
+@private_kernel
+fn trace_posted(w: u64) noalloc {
+    let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+    q.queued = q.queued + 1
+    trace_total(w, 0, 1)
+    trace_total(w, 1, q.queued)
+    trace_longest(w, 2, q.queued)
+}
+
+@private_kernel
+fn trace_claimed(w: u64, worker: u64) noalloc {
+    let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+    q.queued = q.queued - 1
+    let a = rt.borrow(Worker, w)
+    trace_total(
+        worker_at(a.pool, worker),
+        if a.index == worker {
+            3
+        } else {
+            4
+        },
+        1,
+    )
+}
+
+// Any thread can wake the pool or settle a refund, so these are process-wide.
+@private_kernel
+fn trace_pool(slot: u64, n: u64) noalloc {
+    let p = trace_current()
+    if p != 0 {
+        let old = rt.atomic_fetch_add64(p + rt.offset_of(Trace, pool) + 8 * slot, n, Relaxed)
+    }
+}
+
+@private_kernel
+fn trace_refund(n: u64) noalloc {
+    trace_pool(2, 1)
+    trace_pool(3, n)
+}
+
+@private_kernel
+fn trace_signal(pool: u64, count: u64) noalloc {
+    if trace_current() != 0 {
+        let at = trace_worker(worker_at(pool, 0)) + rt.offset_of(TraceWorker, signalled)
+        rt.atomic_store64(at, now(), Release)
+        trace_pool(1, count)
+    }
+}
+
+@private_kernel
+fn trace_stage(w: u64, next: u64) noalloc {
+    if trace_current() != 0 {
+        let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+        let cpu = host_nanos(3)
+        trace_total(w, 9 + q.stage, cpu - q.cpu)
+        q.stage = next
+        q.cpu = cpu
+    }
+}
+
+// A wake stays unused until this worker runs a unit or parks again, since a
+// woken worker may search more than once before it finds one.
+@private_kernel
+fn trace_woken(w: u64, ticket: u64) noalloc {
+    trace_stage(w, 2)
+    let pool = rt.borrow(Worker, w).pool
+    if rt.atomic_load32(pool + 12, Acquire) != ticket {
+        let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+        let at = trace_worker(worker_at(pool, 0)) + rt.offset_of(TraceWorker, signalled)
+        q.woken = rt.atomic_load64(at, Acquire)
+    }
+}
+
+@private_kernel
+fn trace_unused(w: u64) noalloc {
+    let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+    if q.woken != 0 {
+        trace_total(w, 6, 1)
+        q.woken = 0
+    }
+}
+
+@private_kernel
+fn trace_unit(w: u64) noalloc {
+    let q = rt.borrow_mut(TraceWorker, trace_worker(w))
+    if q.woken != 0 {
+        let delay = now() - q.woken
+        trace_total(w, 5, 1)
+        trace_total(w, 7, delay)
+        trace_longest(w, 8, delay)
+        q.woken = 0
+    }
+    trace_stage(w, 1)
+}
+
+@private_kernel
 fn trace_worker_finish(pool: u64, count: u64) noalloc {
     let p = trace_current()
     if p != 0 {
@@ -406,6 +526,19 @@ fn trace_worker_finish(pool: u64, count: u64) noalloc {
                 trace_emit_tid(p, now(), q.tid, 27, rt.ptr(total), 4)
                 j = j + 1
             }
+            j = 0
+            while j < 13 {
+                let total = [90 + j, 15u64, i, q.totals[j]]
+                trace_emit_tid(p, now(), q.tid, 27, rt.ptr(total), 4)
+                j = j + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        while i < 4 {
+            let at = p + rt.offset_of(Trace, pool) + 8 * i
+            let total = [103 + i, 16u64, 0u64, rt.atomic_exchange64(at, 0, AcqRel)]
+            trace_emit(p, now(), 27, rt.ptr(total), 4)
             i = i + 1
         }
         unlock(p)

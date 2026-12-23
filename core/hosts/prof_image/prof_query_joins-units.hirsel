@@ -35,6 +35,8 @@ type RuntimeCounterTables {
     waits: prof_export.Table[TaskWait],
     turns: prof_export.Table[QueueTurn],
     searches: prof_export.Table[SearchOutcome],
+    workers: prof_export.Table[WorkerTotal],
+    pool: prof_export.Table[PoolTotal],
     task_costs: prof_export.Table[TaskCost],
 }
 
@@ -49,6 +51,73 @@ fn task_cost_slot(counter: String) -> Option[u64] noalloc {
         "task_end_retained_bytes" => Some(6u64),
         _ => None,
     }
+}
+
+// One worker's totals over every pool the process ran, in `worker_columns` order.
+pub type WorkerTotal {
+    worker: u64,
+    values: List[u64],
+}
+
+pub type PoolTotal {
+    counter: String,
+    value: u64,
+}
+
+fn worker_columns() -> List[String] {
+    [
+        "posts",
+        "queue_depth_sum",
+        "queue_depth_max",
+        "local_pops",
+        "remote_pops",
+        "wakes_useful",
+        "wakes_unused",
+        "wake_to_run_ns",
+        "wake_to_run_max_ns",
+        "dispatch_cpu_ns",
+        "run_cpu_ns",
+        "search_cpu_ns",
+        "park_cpu_ns",
+    ]
+}
+
+fn add_worker_total(
+    mut rows: List[WorkerTotal],
+    columns: List[String],
+    c: hprof_format.RuntimeCounterRow,
+) -> Result[(), String] {
+    let Some(slot) = std.list.position(
+        columns,
+        scoped fn(name: String) -> bool {
+            name == c.counter
+        },
+    ) else {
+        return Error("unrecognized worker total")
+    }
+    let worker = c.entity_id
+    let at = match std.list.position(
+        rows,
+        scoped fn(r: WorkerTotal) -> bool {
+            r.worker == worker
+        },
+    ) {
+        Some(at) => at,
+        None => {
+            list.push(
+                mut rows,
+                WorkerTotal(worker: worker, values: list.filled(list.len(columns), 0u64)),
+            )
+            list.len(rows) - 1
+        },
+    }
+    let prior = rows[at].values[slot]
+    rows[at].values[slot] = if c.counter == "queue_depth_max" || c.counter == "wake_to_run_max_ns" {
+        std.order.max(prior, c.value)
+    } else {
+        prior + c.value
+    }
+    Ok(())
 }
 
 pub type QueueTurn {
@@ -79,6 +148,9 @@ fn scan_runtime_counters(
     let mut turn_positions: Map[u64, u64] = map.new()
     let mut searches: List[SearchOutcome] = []
     let mut search_total = 0u64
+    let columns = worker_columns()
+    let mut workers: List[WorkerTotal] = []
+    let mut pool: List[PoolTotal] = []
     let mut cost_rows: List[TaskCost] = []
     let mut cost_positions: Map[u64, u64] = map.new()
     let mut cost_total = 0u64
@@ -148,6 +220,18 @@ fn scan_runtime_counters(
                     )
                 }
             },
+            "worker_total" => add_worker_total(mut workers, columns, c)?,
+            "pool" => match std.list.position(
+                pool,
+                scoped fn(r: PoolTotal) -> bool {
+                    r.counter == c.counter
+                },
+            ) {
+                Some(at) => {
+                    pool[at].value += c.value
+                },
+                None => list.push(mut pool, PoolTotal(counter: clone(c.counter), value: c.value)),
+            },
             "task" => {
                 if let Some(slot) = task_cost_slot(c.counter) {
                     let idx = match option.copied(map.get(cost_positions, c.entity_id)) {
@@ -180,6 +264,8 @@ fn scan_runtime_counters(
         waits: build_task_waits(p, turns, limit),
         turns: prof_export.capped(take turns, limit),
         searches: prof_export.Table(rows: take searches, limit: limit, total: search_total),
+        workers: prof_export.capped(take workers, limit),
+        pool: prof_export.capped(take pool, limit),
         task_costs: prof_export.Table(rows: take cost_rows, limit: limit, total: cost_total),
     ))
 }
@@ -335,6 +421,8 @@ pub type UnitsResult {
     waits: prof_export.Table[TaskWait],
     turns: prof_export.Table[QueueTurn],
     searches: prof_export.Table[SearchOutcome],
+    workers: prof_export.Table[WorkerTotal],
+    pool: prof_export.Table[PoolTotal],
     task_costs: prof_export.Table[TaskCost],
     units: prof_export.Table[UnitSummary],
     breakdown: prof_export.Table[UnitBreakdownRow],
@@ -360,6 +448,8 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         waits: waits,
         turns: turns,
         searches: searches,
+        workers: workers,
+        pool: pool,
         task_costs: task_costs,
     ) = scan_runtime_counters(p, limit)?
     let mut sums: List[UnitSummary] = list.new()
@@ -539,6 +629,8 @@ pub fn query_units(p: hprof_format.Hprof, limit: u64) -> Result[UnitsResult, Str
         waits: waits,
         turns: take turns,
         searches: take searches,
+        workers: take workers,
+        pool: take pool,
         task_costs: take task_costs,
         units: prof_export.Table(rows: take sums, limit: limit, total: sn),
         breakdown: prof_export.capped(take bd, limit),
@@ -616,6 +708,32 @@ pub fn write_units(mut b: std.json.Builder, u: UnitsResult) {
             prof_export.write_count(mut out, r.worker)
             std.json.builder_string(mut out, r.outcome)
             prof_export.write_count(mut out, r.count)
+        },
+    )
+    std.json.builder_key(mut b, "worker_totals")
+    let mut columns: List[String] = ["worker"]
+    for name in worker_columns() {
+        list.push(mut columns, clone(name))
+    }
+    prof_export.write_table(
+        mut b,
+        take columns,
+        u.workers,
+        scoped fn(mut out: std.json.Builder, r: WorkerTotal) {
+            prof_export.write_count(mut out, r.worker)
+            for value in r.values {
+                prof_export.write_count(mut out, value)
+            }
+        },
+    )
+    std.json.builder_key(mut b, "pool_totals")
+    prof_export.write_table(
+        mut b,
+        ["counter", "value"],
+        u.pool,
+        scoped fn(mut out: std.json.Builder, r: PoolTotal) {
+            std.json.builder_string(mut out, r.counter)
+            prof_export.write_count(mut out, r.value)
         },
     )
     std.json.builder_key(mut b, "task_costs")
