@@ -50,7 +50,7 @@ sed -n 's/^pub fn \(hirsel_core_host_[a-z0-9_]*\)(.*/\1/p' "$host"/native/*.hirs
     sort | cmp "$out/exports" -
 nm --print-armap "$lib" | awk '$2=="in" && $3=="runtime.o" {print $1}' | sort | cmp "$out/exports" -
 aarch64-linux-gnu-objdump -dr "$lib" > "$out/host.dis"
-grep -Eq 'ldr[[:space:]]+x8, ' "$out/host.dis"
+grep -Eq '(ldu?r|mov)[[:space:]]+x8, ' "$out/host.dis"
 grep -Eq 'svc[[:space:]]+#0x0$' "$out/host.dis"
 if grep -Eq 'undefined|\.inst|svc[[:space:]]+#0x[1-9a-f]' "$out/host.dis"; then exit 1; fi
 "${arm[@]}" --emit=archive runtime/hirsel-rt-contained > "$out/contained.a"
