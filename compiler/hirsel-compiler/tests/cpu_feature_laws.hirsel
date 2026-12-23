@@ -1,6 +1,6 @@
 // A linked image may execute an instruction beyond the x86-64 SSE2 or AArch64 base only
 // behind a start gate that refuses a host without it, for every kind of entry, or, for
-// SSSE3 pshufb, inside a member that tests the cpuid SSSE3 bit itself.
+// SSSE3 pshufb and the AVX encodings, inside a member that asks the processor itself.
 
 const X86_AES: u32 = 0x02000000
 
@@ -14,6 +14,8 @@ fn x86_needs(m: member.Member) -> u32 {
     let mut need = 0u32
     let mut pshufb = false
     let mut probe = false
+    let mut vex = false
+    let mut saved = false
     for sec in m.sections {
         if sec.role != member.Code {
             continue
@@ -28,6 +30,9 @@ fn x86_needs(m: member.Member) -> u32 {
                 let at = insns[i + 1].at
                 probe = probe || code[at] == 0xC1 && code[at + 1] == 0xE9 && code[at + 2] == 9
             }
+            vex = vex || code[insn.at] == 0xC4 || code[insn.at] == 0xC5
+            // xgetbv, which tells whether the system saves the wide registers.
+            saved = saved || insn.opcode == 0x0F01
             if insn.opcode != 0x0F38 && insn.opcode != 0x0F3A {
                 continue
             }
@@ -51,6 +56,9 @@ fn x86_needs(m: member.Member) -> u32 {
     }
     if pshufb && !probe {
         fail("pshufb outside a member that probes SSSE3")
+    }
+    if vex && !saved {
+        fail("AVX outside a member that asks for the saved wide registers")
     }
     need
 }
@@ -248,5 +256,277 @@ fn instructions_beyond_the_base_isa_run_only_behind_the_start_gate() -> Result[(
             }
         }
     }
+    Ok(())
+}
+
+// The processor `move_bytes` runs on: `probe` is the kept answer about the wide registers and
+// `dirty` whether their upper halves are in use. A read outside `src` or a write outside `dst`,
+// each `n` bytes of `mem`, stops the law.
+type MoveCpu {
+    regs: List[u64],
+    vectors: List[u8],
+    mem: Bytes,
+    src: u64,
+    dst: u64,
+    n: u64,
+    probe: u64,
+    dirty: bool,
+    wide: bool,
+    zero: bool,
+    below: bool
+}
+
+const MOVE_BASE: u64 = 0x10000000
+
+fn move_read(c: MoveCpu, addr: u64, width: u64) -> u64 {
+    if addr == 0x3FFC0C {
+        assert(width == 4 && c.probe != 0)
+        return c.probe
+    }
+    let mut v = 0u64
+    for k in 0u64 .. width {
+        let at = addr - MOVE_BASE + k
+        assert(at >= c.src && at < c.src + c.n)
+        v = v | int.widen(c.mem[at]) << 8 * k
+    }
+    v
+}
+
+fn move_write(mut c: MoveCpu, addr: u64, v: u64, width: u64) {
+    for k in 0u64 .. width {
+        let at = addr - MOVE_BASE + k
+        assert(at >= c.dst && at < c.dst + c.n)
+        c.mem[at] = int.truncate(v >> 8 * k)
+    }
+}
+
+fn move_vector(code: Bytes, pc: u64, mut c: MoveCpu) -> u64 {
+    let vex = code[pc] == 0xC5
+    if vex && code[pc + 1] == 0xF8 {
+        assert(code[pc + 2] == 0x77)
+        c.dirty = false
+        return pc + 3
+    }
+    let op = code[pc + 2]
+    assert(op == 0x6F || op == 0x7F)
+    // A 16-byte instruction runs slowly while the upper halves are in use.
+    assert(
+        if vex {
+            code[pc + 1] == 0xFE && c.probe == 3
+        } else {
+            code[pc + 1] == 0x0F && !c.dirty
+        },
+    )
+    c.dirty = vex
+    c.wide = c.wide || vex
+    let (reg, addr, len) = copy_operand(code, pc + 3, 0, c.regs)
+    let width = if vex {
+        32u64
+    } else {
+        16
+    }
+    for k in 0u64 .. width {
+        if op == 0x6F {
+            c.vectors[32 * reg + k] = int.truncate(move_read(c, addr + k, 1))
+        } else {
+            move_write(mut c, addr + k, int.widen(c.vectors[32 * reg + k]), 1)
+        }
+    }
+    pc + 3 + len
+}
+
+fn move_exec(code: Bytes, mut c: MoveCpu) {
+    let mut pc = 0u64
+    for _ in 0u64 .. 100000 {
+        if code[pc] == 0xC5 || code[pc] == 0xF3 {
+            pc = move_vector(code, pc, mut c)
+            continue
+        }
+        if code[pc] == 0x0F && code[pc + 1] == 0x1F {
+            assert(list.word_le::[u32](code, pc) == 0x801F0F)
+            pc += 7
+            continue
+        }
+        let mut rex = 0u8
+        if code[pc] >> 4 == 4 {
+            rex = code[pc]
+            pc += 1
+        }
+        let (width, mask) = if rex & 8 != 0 {
+            (8u64, 0xFFFFFFFFFFFFFFFFu64)
+        } else {
+            (4, 0xFFFFFFFF)
+        }
+        let op = code[pc]
+        pc += 1
+        let long = op == 0x0F && code[pc] >> 4 == 8
+        if op == 0xC3 {
+            return
+        } else if op == 0xE9 || long || op >> 4 == 7 {
+            let which = if long {
+                pc += 1
+                code[pc - 1] & 15
+            } else {
+                op & 15
+            }
+            let taken = op == 0xE9
+                || (
+                    match which {
+                        2 => c.below,
+                        3 => !c.below,
+                        4 => c.zero,
+                        5 => !c.zero,
+                        6 => c.below || c.zero,
+                        7 => !c.below && !c.zero,
+                        _ => fail("unexpected branch \(which)")
+                    }
+                )
+            let (d, len) = if op == 0xE9 || long {
+                (int.widen::[i32, i64](list.word_le(code, pc)), 4u64)
+            } else {
+                (int.widen::[i8, i64](int.truncate(code[pc])), 1)
+            }
+            pc += len
+            if taken {
+                pc = int.narrow(int.narrow::[u64, i64](pc) + d)
+            }
+        } else if op >> 3 == 0xB8 >> 3 {
+            assert(width == 4)
+            c.regs[int.widen(op & 7 | (rex & 1) << 3)] = int.widen(list.word_le::[u32](code, pc))
+            pc += 4
+        } else if op == 0x0F
+            || op == 0x8D
+            || op == 0x88
+            || (op == 0x8B || op == 0x89) && code[pc] >> 6 != 3 {
+            if op == 0x0F {
+                assert(code[pc] == 0xB6)
+                pc += 1
+            }
+            let (reg, addr, len) = copy_operand(code, pc, rex, c.regs)
+            pc += len
+            if op == 0x89 {
+                move_write(mut c, addr, c.regs[reg], width)
+            } else if op == 0x88 {
+                move_write(mut c, addr, c.regs[reg], 1)
+            } else {
+                c.regs[reg] = if op == 0x8D {
+                    addr & mask
+                } else if op == 0x8B {
+                    move_read(c, addr, width)
+                } else {
+                    move_read(c, addr, 1)
+                }
+            }
+        } else {
+            let m = code[pc]
+            assert(m >> 6 == 3)
+            pc += 1
+            let r: u64 = int.widen(m & 7 | (rex & 1) << 3)
+            let s: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
+            let a = c.regs[r] & mask
+            // The operation of an immediate form is its register field.
+            let mut b = c.regs[s] & mask
+            let mut what = op
+            if op == 0x83 || op == 0x81 {
+                what = 8 * (m >> 3 & 7) + 1
+                if op == 0x83 {
+                    assert(code[pc] < 128)
+                    b = int.widen(code[pc])
+                    pc += 1
+                } else {
+                    b = int.widen(list.word_le::[u32](code, pc))
+                    assert(b < 0x80000000)
+                    pc += 4
+                }
+            }
+            let (v, keep) = match what {
+                0x01 => (int.wrapping_add(a, b) & mask, true),
+                0x29 => (int.wrapping_sub(a, b) & mask, true),
+                0x39 => (int.wrapping_sub(a, b) & mask, false),
+                0x31 => (a ^ b, true),
+                0x85 => (a & b, false),
+                0x89 => (b, true),
+                0xD1 => {
+                    assert(m >> 3 & 7 == 5)
+                    (a >> 1, true)
+                }
+                _ => fail("unexpected instruction \(op) at \(pc)")
+            }
+            if keep {
+                c.regs[r] = v
+            }
+            if what != 0x89 {
+                c.zero = v == 0
+                c.below = (what == 0x29 || what == 0x39) && a < b
+            }
+        }
+    }
+    fail("a copy that does not end")
+}
+
+@test
+fn move_bytes_moves_every_length_with_and_without_wide_registers() -> Result[(), ()] {
+    let mut wide = false
+    let mut lens: List[u64] = [511, 512, 513, 4095, 4096, 4199]
+    for n in 0u64 .. 321 {
+        list.push(mut lens, n)
+    }
+    for (closed, probe) in [(true, 0u64), (false, 1u64), (false, 3u64)] {
+        let member = result.unwrap(native.move_bytes_member(closed))
+        for n in lens {
+            // Apart, touching, and overlapping by all but `gap` bytes in either direction.
+            for gap in [0u64, 1u64, 8u64, 31u64, 33u64, 64u64, 65u64, 97u64, n, n + 70] {
+                for up in [false, true] {
+                    let (src, dst) = if up {
+                        (3u64, 3 + gap)
+                    } else {
+                        (3 + gap, 3u64)
+                    }
+                    let mut mem: Bytes = list.new()
+                    let mut x = 1u32
+                    for _ in 0u64 .. n + gap + 9 {
+                        x = int.wrapping_add(int.wrapping_mul(x, 1103515245), 12345)
+                        list.push(mut mem, int.truncate(x >> 16))
+                    }
+                    let mut want = clone(mem)
+                    for k in 0u64 .. n {
+                        want[dst + k] = mem[src + k]
+                    }
+                    let mut regs: List[u64] = list.new()
+                    for r in 0u64 .. 16 {
+                        list.push(mut regs, copy_reg_start(r))
+                    }
+                    let kept = clone(regs)
+                    regs[int.widen(machine.RDI)] = MOVE_BASE + dst
+                    regs[int.widen(machine.RSI)] = MOVE_BASE + src
+                    regs[int.widen(machine.RDX)] = n
+                    let mut c = MoveCpu(
+                        regs: take regs,
+                        vectors: [0u8; 192],
+                        mem: take mem,
+                        src: src,
+                        dst: dst,
+                        n: n,
+                        probe: probe,
+                        dirty: false,
+                        wide: false,
+                        zero: false,
+                        below: false,
+                    )
+                    move_exec(member.bytes, mut c)
+                    assert(c.mem == want && !c.dirty)
+                    assert(
+                        c.regs[int.widen(machine.RAX)] == 0 && c.regs[int.widen(machine.RDX)] == 0,
+                    )
+                    for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+                        assert(c.regs[r] == kept[r])
+                    }
+                    wide = wide || c.wide
+                }
+            }
+        }
+    }
+    // Without this the last round could pass on the narrow loop alone.
+    assert(wide)
     Ok(())
 }
