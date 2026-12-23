@@ -39,6 +39,7 @@ type Seen: send {
 
 type Receives {
     count: u64,
+    withdrawn: u64,
     window_max: u64,
     empty_room: u64
 }
@@ -185,7 +186,7 @@ fn answered(mut s: Served[NetOp], take c: Call[NetOp], r: NetReply) -> bool {
 fn serve(take served: Served[NetOp], take h: ClockHand, script: List[Delivery]) -> Receives waits {
     let mut s = take served
     let mut hand = take h
-    let mut seen = Receives(count: 0, window_max: 0, empty_room: 0)
+    let mut seen = Receives(count: 0, withdrawn: 0, window_max: 0, empty_room: 0)
     let mut now = 0u64
     let mut next = 0u64
     let mut offset = 0u64
@@ -220,12 +221,15 @@ fn serve(take served: Served[NetOp], take h: ClockHand, script: List[Delivery]) 
                             mut c,
                             list.slice(d.data, offset, offset + want),
                         )
-                        offset += took
-                        if offset == list.len(d.data) {
-                            next += 1
-                            offset = 0
+                        if answered(mut s, take c, Count(took)) {
+                            offset += took
+                            if offset == list.len(d.data) {
+                                next += 1
+                                offset = 0
+                            }
+                        } else {
+                            seen.withdrawn += 1
                         }
-                        let _ = answered(mut s, take c, Count(took))
                     }
                 }
             },
@@ -434,8 +438,7 @@ fn body_transport_failure_is_a_sticky_network_error(tasks: Tasks) waits {
     assert(receives.count == 2)
 }
 
-// One byte lands every 400 ms against a 1000 ms deadline. A deadline renewed per
-// receive would never expire; the absolute one stops after the receive at 1200 ms.
+// Advancing the clock to 1200 ms expires the pending receive before its reply.
 @test
 fn deadline_is_absolute_across_receives(tasks: Tasks) waits {
     let head = b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -466,10 +469,13 @@ fn deadline_is_absolute_across_receives(tasks: Tasks) waits {
     let (take waited_body, _) = exchange(tasks, take body_wait, wide(), until, 64, false)
     assert(refused(slow_head.head, 408))
     assert(head_receives.count == 4)
+    assert(head_receives.withdrawn == 1)
     assert(result.is_ok(slow_body.head))
-    assert(slow_body.body == b"abc")
+    assert(slow_body.body == b"ab")
+    assert(list.len(slow_body.ahead) == 0)
     assert(body_refused(slow_body.body_end, 408))
     assert(body_receives.count == 4)
+    assert(body_receives.withdrawn == 1)
     assert(latched(slow_body, 408))
     assert(refused(expired.head, 408))
     assert(expired_receives.count == 0)
@@ -654,7 +660,12 @@ fn masked_frame() -> Bytes {
     b"\x82\x82\x01\x02\x03\x04ni"
 }
 
-fn consume_upload(take n: Net, c: Clock, take prefix: Bytes, stalled: bool) -> bool waits {
+fn consume_upload(
+    take n: Net,
+    c: Clock,
+    take prefix: Bytes,
+    take timeout_body: Option[Bytes],
+) -> bool waits {
     let until = At(c, 1000 * MS)
     let (take r, _writer) = net.split(result.unwrap(host.connect(n, std.net.localhost(80), until)))
     let mut input = take r
@@ -683,12 +694,19 @@ fn consume_upload(take n: Net, c: Clock, take prefix: Bytes, stalled: bool) -> b
                 }
                 list.append(mut body, piece)
             },
-            Error(Refused(408)) => return stalled && body == b"abc",
+            Error(Refused(408)) => {
+                let Some(expected) = timeout_body else {
+                    return false
+                }
+                return body == expected
+                    && list.len(piece) == 0
+                    && list.len(std.http.read_ahead(q)) == 0
+            },
             Error(_) => return false,
         }
     }
     let upgrade = joined(upgrade_bytes(), masked_frame())
-    if stalled || body != b"abcdef" || std.http.read_ahead(q) != upgrade {
+    if option.is_some(timeout_body) || body != b"abcdef" || std.http.read_ahead(q) != upgrade {
         return false
     }
     result.unwrap(std.http.next_request(mut q))
@@ -715,15 +733,16 @@ fn consume_upload(take n: Net, c: Clock, take prefix: Bytes, stalled: bool) -> b
     }
 }
 
-fn upload_exchange(tasks: Tasks, k: u64, stalled: bool) -> bool waits {
+fn upload_exchange(tasks: Tasks, k: u64, take timeout_body: Option[Bytes]) -> bool waits {
     let first = b"3;ext=1\r\nabc\r\n"
     let prefix = list.slice(first, 0, k)
-    let mut script = once(joined(upload_head(), prefix))
-    let (arrival, expected) = if stalled {
-        (1000u64, 2u64)
+    let (head_ms, arrival, expected, withdrawn) = if option.is_some(timeout_body) {
+        (999u64, 1000u64, 2u64, 1u64)
     } else {
-        (500u64, 3u64)
+        (0u64, 500u64, 3u64, 0u64)
     }
+    let mut script: List[Delivery] = list.new()
+    list.push(mut script, at(joined(upload_head(), prefix), head_ms * MS))
     list.push(mut script, at(list.slice(first, k, list.len(first)), arrival * MS))
     let upgrade = joined(upgrade_bytes(), masked_frame())
     list.push(
@@ -738,20 +757,24 @@ fn upload_exchange(tasks: Tasks, k: u64, stalled: bool) -> bool waits {
         take n,
         c,
         std.http.copy_bytes(prefix),
-        stalled,
+        take timeout_body,
         consume_upload,
     )
     let receives = serve(take served, take hand, script)
-    result.unwrap(task.join(take child)) && receives.empty_room == 0 && receives.count == expected
+    result.unwrap(task.join(take child))
+        && receives.empty_room == 0
+        && receives.count == expected
+        && receives.withdrawn == withdrawn
 }
 
 @test
 fn streamed_upload_then_upgrade(tasks: Tasks) waits {
-    assert(upload_exchange(tasks, 0, false))
-    assert(upload_exchange(tasks, 10, false))
+    assert(upload_exchange(tasks, 0, None))
+    assert(upload_exchange(tasks, 10, None))
 }
 
 @test
 fn upload_deadline_survives_handoff(tasks: Tasks) waits {
-    assert(upload_exchange(tasks, 0, true))
+    assert(upload_exchange(tasks, 0, Some(b"")))
+    assert(upload_exchange(tasks, 10, Some(b"a")))
 }
