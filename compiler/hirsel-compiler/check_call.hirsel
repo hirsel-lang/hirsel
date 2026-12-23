@@ -818,9 +818,10 @@ fn call(
     let at: u64 = int.widen(e.index)
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
-        let bytes_mark = if c.kind[at] == FUNCTION {
-            let ps = m.functions[int.widen(c.target[at])].params
-            m.params[low(ps) + i].mode == source.syntax.BYTE_COUNT
+        let named = c.kind[at] == FUNCTION || c.kind[at] == CALL_VALUE
+        let mode = if named { called_mode(m, c, at, i) } else { source.syntax.PLAIN }
+        let bytes_mark = if named {
+            mode == source.syntax.BYTE_COUNT
         } else if c.kind[at] == HANDLE_TAKE && i + 1 == int.widen::[u32, u64](c.target[at]) {
             // Both spawn forms reserve bytes before the input they consume.
             let handle = match c.tys[int.widen(ty)] {
@@ -855,8 +856,8 @@ fn call(
             }
             return Error(refuse(m, token_of(m, a.value), "OWN-7", take message))
         }
-        let steps_mark = if c.kind[at] == FUNCTION {
-            m.params[low(m.functions[int.widen(c.target[at])].params) + i].mode == source.syntax.STEP_COUNT
+        let steps_mark = if named {
+            mode == source.syntax.STEP_COUNT
         } else if c.kind[at] == HANDLE_CALL && i == 4 {
             match source.syntax.expr(m, f) {
                 Field(base: b, name: op) => {
@@ -1125,7 +1126,7 @@ fn call_with(
             }
             return Ok(got)
         }
-        Call(..) if !typed => return call_value(m, mut c, e, f, t, args),
+        Call(..) | Index(..) if !typed => return call_value(m, mut c, e, f, t, args),
         _ => return Error(refuse(m, t, "LANG-13", "only named functions are called in the subset")),
     }
     if typed {
@@ -1195,7 +1196,8 @@ fn call_with(
             no_alloc(m, c, n)?
             arity(m, n, args, 1)?
             let x = arg(m, args, 0).value
-            let ft = passed(m, mut c, args, 0, types.NO_TYPE)?
+            let body = isolated_body(m, mut c, x, want)?
+            let ft = passed(m, mut c, args, 0, body)?
             let Some((params, result)) = types.callable_parts(c.tys, ft) else {
                 return Error(argument_error(m, c, args, 0, ft, "scoped fn() -> R", "`isolate` takes a function literal"))
             }
@@ -1321,9 +1323,11 @@ fn call_with(
         let a = arg(m, args, i).value
         if sig_modes[i] == source.syntax.MUT {
             let got = mut_arg(m, mut c, args, i)?
-            expect_mut(m, c, a, got, sig_params[i]) ?=> |r| attach_callee_definition(m, r, a, def, i)
+            let param = at_call(m, mut c, def.params, args, sig_params[i])?
+            expect_mut(m, c, a, got, param) ?=> |r| attach_callee_definition(m, r, a, def, i)
         } else if sig_modes[i] == source.syntax.TAKE {
-            let _ = passed(m, mut c, args, i, sig_params[i]) ?=> |r| attach_callee_definition(m, r, a, def, i)
+            let param = at_call(m, mut c, def.params, args, sig_params[i])?
+            let _ = passed(m, mut c, args, i, param) ?=> |r| attach_callee_definition(m, r, a, def, i)
         } else if i == 1 && c.kind[int.widen(a.index)] == BUFFER_FORMAT {
             // Hold the destination while evaluating fields. Before growing
             // it, release that loan and check it against every held input.
@@ -1899,103 +1903,6 @@ fn open_list(m: source.syntax.Module, mut c: Ctx, p: source.syntax.TypeId, e: so
     let first = expr(m, mut c, arg(m, r, 0).value, types.NO_TYPE)?
     if first == types.NEVER { return Ok(types.NO_TYPE) }
     Ok(list_of(mut c, first))
-}
-
-// The argument indices of a call in checking order: an argument that takes its type only from
-// context goes after its siblings, so their types can fix its parameter first (LANG-11).
-pub fn context_last(m: source.syntax.Module, c: Ctx, args: source.syntax.Range) -> List[u64] {
-    let mut order: List[u64] = ir.empty_list()
-    let mut later: List[u64] = ir.empty_list()
-    for i in 0u64 .. int.widen(args.len) {
-        if needs_context(m, c, arg(m, args, i).value) {
-            ir.push(mut later, i)
-        } else {
-            ir.push(mut order, i)
-        }
-    }
-    ir.extend(mut order, later)
-    order
-}
-
-// A type parameter mentioned only in the result needs context even if the
-// call has fully typed arguments.
-fn result_only_parameter(m: source.syntax.Module, def: source.syntax.Function) -> bool {
-    let Some(result) = def.result else { return false }
-    let g = def.generics
-    let mut bound: List[u32] = ir.empty_list()
-    ir.fill(mut bound, int.widen(g.len), types.UNIT)
-    for k in 0u64 .. int.widen(g.len) {
-        bound[k] = NONE
-        if open(m, g, bound, result) {
-            let mut named = false
-            for j in low(def.params) .. high(def.params) {
-                if open(m, g, bound, m.params[j].ty) { named = true; break }
-            }
-            if !named { return true }
-        }
-        bound[k] = types.UNIT
-    }
-    false
-}
-
-fn needs_context(m: source.syntax.Module, c: Ctx, e: source.syntax.ExprId) -> bool {
-    if needs_branch_context(m, e) || untyped(m, e) { return true }
-    match source.syntax.expr(m, e) {
-        Try(value: v, ..) | TryMap(value: v, ..) => return needs_context(m, c, v),
-        _ => (),
-    }
-    if let Tuple(items: r, ..) = source.syntax.expr(m, e) {
-        for i in 0u64 .. int.widen(r.len) {
-            if needs_context(m, c, arg(m, r, i).value) { return true }
-        }
-        return false
-    }
-    let Call(callee: f, args: r, ..) = source.syntax.expr(m, e) else { return false }
-    if let Name(token: n) = source.syntax.expr(m, f) {
-        if partial_variant(m, c, n, r.len) { return true }
-    }
-    if let Field(base: b, name: k) = source.syntax.expr(m, f) {
-        if let Some(q) = namespace(m, c, b) {
-            if r.len == 1 && spelled(m, q.1, "code") && spelled(m, k, "describe") {
-                let Ok(Some(target)) = named_function(m, c, arg(m, r, 0).value) else { return false }
-                return m.functions[int.widen(target)].generics.len != 0
-            }
-        }
-    }
-    if let Ok(Some(target)) = named_function(m, c, f) {
-        let def = m.functions[int.widen(target)]
-        if def.generics.len == 0 { return false }
-        if result_only_parameter(m, def) { return true }
-    }
-    for i in 0u64 .. int.widen(r.len) {
-        if !needs_context(m, c, arg(m, r, i).value) { return false }
-    }
-    true
-}
-
-// Whether `n(..)` with `arity` payloads names, in this unit, a variant of a generic sum whose
-// payloads leave a type parameter unnamed, as `Fixed(Arc[Router[S]])` of
-// `HeadRouting[S, P]` leaves `P`: only the context can fix it.
-fn partial_variant(m: source.syntax.Module, c: Ctx, n: u32, arity: u32) -> bool {
-    let Some(rows) = source.syntax.named(m, n) else { return false }
-    for entry in rows {
-        if entry.kind != source.syntax.VARIANT_NAME || entry.unit != c.unit
-            || int.widen(entry.row) >= c.generic.sums {
-            continue
-        }
-        let def = m.sums[int.widen(entry.row)]
-        let fs = m.variants[int.widen(def.variants.start + entry.tag)].fields
-        if def.generics.len == 0 || fs.len != arity || arity == 0 { continue }
-        for k in 0u64 .. int.widen(def.generics.len) {
-            let mut bound: List[u32] = ir.empty_list()
-            ir.fill(mut bound, int.widen(def.generics.len), types.UNIT)
-            bound[k] = NONE
-            let mut named = false
-            for j in low(fs) .. high(fs) { named = named || open(m, def.generics, bound, m.fields[j].ty) }
-            if !named { return true }
-        }
-    }
-    false
 }
 
 fn option_input(m: source.syntax.Module, mut c: Ctx, e: source.syntax.ExprId, hint: u32) -> Result[u32, Refusal] {

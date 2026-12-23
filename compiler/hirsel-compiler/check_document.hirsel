@@ -43,7 +43,7 @@ fn borrow_region(m: source.syntax.Module, c: Ctx, n: u32) -> bool {
 fn at_call(
     m: source.syntax.Module, mut c: Ctx, ps: source.syntax.Range, args: source.syntax.Range, ty: u32,
 ) -> Result[u32, Refusal] {
-    if !compact_result(c, ty) { return Ok(ty) }
+    if !placed(c, ty) { return Ok(ty) }
     match c.tys[int.widen(ty)] {
         types.OptionOf(t) => {
             let item = at_call(m, mut c, ps, args, t)?
@@ -54,24 +54,44 @@ fn at_call(
             Ok(res_of(mut c, item, err))
         }
         types.CompactRef(name: name, indexed: indexed, region: r) if r != source.syntax.NO_TOKEN => {
-            for j in low(ps) .. high(ps) {
-                if m.params[j].name != r { continue }
-                let x = arg(m, args, j - low(ps)).value
-                if let Name(token: n) = source.syntax.expr(m, x) {
-                    let Some(slot) = local_of(m, c, n) else { return Error(refuse(m, n, "LANG-7", "unknown name")) }
-                    for k in 0u64 .. list.len(c.scope.locals) {
-                        if c.scope.locals[k] == slot {
-                            let root = c.scope.names[k]
-                            return Ok(intern(mut c, types.CompactRef(name: name, indexed: indexed, region: root)))
-                        }
-                    }
-                }
-                return Error(refuse(m, token_of(m, x), "MEM-6", "expected a region binding"))
-            }
-            Error(refuse(m, r, "LANG-7", "unknown region parameter"))
+            let root = called_region(m, c, ps, args, r)?
+            Ok(intern(mut c, types.CompactRef(name: name, indexed: indexed, region: root)))
+        }
+        types.Stream(role: k, item: item, region: r) => {
+            let root = called_region(m, c, ps, args, r)?
+            Ok(intern(mut c, types.Stream(role: k, item: item, region: root)))
         }
         _ => Ok(ty),
     }
+}
+
+// Whether a call replaces the region that `t` names in its callee's signature.
+fn placed(c: Ctx, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE || t == types.NO_TYPE { return false }
+    match c.tys[int.widen(t)] {
+        types.CompactRef(..) => true,
+        types.Stream(role: k, region: r, ..) => builder_role(k) && r != source.syntax.NO_TOKEN,
+        types.OptionOf(x) | types.ResultOf(ok: x, ..) => placed(c, x),
+        _ => false,
+    }
+}
+
+// The caller's name for the region it passes to parameter `r`.
+fn called_region(
+    m: source.syntax.Module, c: Ctx, ps: source.syntax.Range, args: source.syntax.Range, r: u32,
+) -> Result[u32, Refusal] {
+    for j in low(ps) .. high(ps) {
+        if m.params[j].name != r { continue }
+        let x = arg(m, args, j - low(ps)).value
+        if let Name(token: n) = source.syntax.expr(m, x) && local_of(m, c, n) == None {
+            return Error(refuse(m, n, "LANG-7", "unknown name"))
+        }
+        let Some(root) = region_arg_root(m, c, x) else {
+            return Error(refuse(m, token_of(m, x), "MEM-6", "expected a region binding"))
+        }
+        return Ok(root)
+    }
+    Error(refuse(m, r, "LANG-7", "unknown region parameter"))
 }
 
 // An enclosing loop can carry a break value past the region close
@@ -199,18 +219,7 @@ fn compact_carrier_result(
     m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, id: source.syntax.TypeId,
 ) -> Result[Option[u32], Refusal] {
     let Some((rec, root)) = compact_carrier(m, f.unit, id) else { return Ok(None) }
-    let mut ok = borrow_region(m, c, root)
-    if !ok {
-        for i in low(f.params) .. high(f.params) {
-            let p = m.params[i]
-            if same_name(m, p.name, root) && !spelled(m, p.name, "_")
-                && p.mode == source.syntax.PLAIN && region_name(m, f.unit, p.ty) {
-                ok = true
-                break
-            }
-        }
-    }
-    if !ok { return Error(refuse(m, root, "LANG-7", "unknown region parameter")) }
+    if !borrow_region(m, c, root) && region_param(m, f, root) == None { return Error(refuse(m, root, "LANG-7", "unknown region parameter")) }
     let region_ty = intern(mut c, types.RegionParam)
     let Some(inst) = instance_of(m, mut c, GENERIC_RECORD, rec, [region_ty], root)? else {
         return Ok(Some(types.NEVER))
@@ -1155,27 +1164,159 @@ fn read_element_type(c: Ctx, t: u32) -> Option[u32] {
 const SPAN_ELEMENT: String = "FixedSpan requires a fixed plain element"
 
 fn span_type(
-    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, builder: bool,
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId,
 ) -> Result[u32, Refusal] {
     let n = type_token(m, id)
-    let name = if builder { "SpanBuilder" } else { "FixedSpan" }
-    let Some(a) = stream_args(m, unit, id, name) else { return Error(refuse(m, n, "OWN-19", REGION_VALUE)) }
-    if a.len != (if builder { 2u32 } else { 1 }) { return Error(refuse(m, n, "MEM-3", "wrong number of span arguments")) }
-    let item = resolve_type(m, mut c, unit, m.type_args[low(a)])?
+    let Some(a) = stream_args(m, unit, id, "FixedSpan") else { return Error(refuse(m, n, "OWN-19", REGION_VALUE)) }
+    if a.len != 1 { return Error(refuse(m, n, "MEM-3", "wrong number of span arguments")) }
+    let item = span_item(m, mut c, unit, id, m.type_args[low(a)])?
+    Ok(intern(mut c, types.Stream(role: types.FIXED_SPAN, item: item, region: source.syntax.NO_TOKEN)))
+}
+
+fn span_item(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, element: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let item = resolve_type(m, mut c, unit, element)?
     if !types.plain(m, c.tys, c.field_ty, item) || types.logical_size(m, c.tys, c.field_ty, item) == None {
-        return Error(refuse(m, n, "MEM-3", SPAN_ELEMENT))
+        return Error(refuse(m, type_token(m, id), "MEM-3", SPAN_ELEMENT))
     }
-    let mut root = source.syntax.NO_TOKEN
-    if builder {
-        let r = m.type_args[low(a) + 1]
-        if r.anchor == source.syntax.NO_TOKEN || !spelled(m, type_token(m, r), "in") {
-            return Error(refuse(m, n, "MEM-6", "expected a region argument"))
+    Ok(item)
+}
+
+type WrittenBuilder {
+    role: u8,
+    item: source.syntax.TypeId,
+    region: u32,
+}
+
+fn builder_role(k: u8) -> bool { k == types.BUILDER || k == types.SPAN_BUILDER }
+
+fn builder_parts(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> Option[WrittenBuilder] {
+    let root = region_argument(m, id)?
+    let (a, role) = match stream_args(m, unit, id, "SpanBuilder") {
+        Some(a) => (a, types.SPAN_BUILDER),
+        None => (stream_args(m, unit, id, "Builder")?, types.BUILDER),
+    }
+    Some(WrittenBuilder(role: role, item: m.type_args[low(a)], region: root))
+}
+
+fn builder_type(
+    m: source.syntax.Module, mut c: Ctx, unit: u32, id: source.syntax.TypeId, b: WrittenBuilder, root: u32,
+) -> Result[u32, Refusal] {
+    let item = if b.role == types.BUILDER {
+        stream_item(m, mut c, unit, b.item)?
+    } else { span_item(m, mut c, unit, id, b.item)? }
+    Ok(intern(mut c, types.Stream(role: b.role, item: item, region: root)))
+}
+
+// The arguments of a written Option or Result.
+fn outcome_args(m: source.syntax.Module, id: source.syntax.TypeId) -> Option[source.syntax.Range] {
+    let Named(name: n, args: a) = source.syntax.type_expr_of(m, id) else { return None }
+    if a.len == 1 && spelled(m, n, "Option") || a.len == 2 && spelled(m, n, "Result") { Some(a) } else { None }
+}
+
+fn names_builder(m: source.syntax.Module, unit: u32, id: source.syntax.TypeId) -> bool {
+    if option.is_some(builder_parts(m, unit, id)) { return true }
+    let Some(a) = outcome_args(m, id) else { return false }
+    names_builder(m, unit, m.type_args[low(a)])
+}
+
+// A local builder names a region its body can see. No other place that
+// holds a value can say which region a builder belongs to.
+fn local_builder(
+    m: source.syntax.Module, mut c: Ctx, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    let Some(b) = builder_parts(m, c.unit, id) else {
+        let Some(a) = outcome_args(m, id) else { return Error(refuse(m, type_token(m, id), "OWN-19", REGION_VALUE)) }
+        let item = local_builder(m, mut c, m.type_args[low(a)])?
+        if a.len == 1 { return Ok(opt_of(mut c, item)) }
+        let err = resolve_type(m, mut c, c.unit, m.type_args[low(a) + 1])?
+        return Ok(res_of(mut c, item, err))
+    }
+    let Some(root) = writer_region(m, c, b.region, true) else { return Error(refuse(m, b.region, "OWN-19", REGION_VALUE)) }
+    builder_type(m, mut c, c.unit, id, b, root)
+}
+
+fn builder_signature(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, id: source.syntax.TypeId,
+) -> Result[Option[u32], Refusal] {
+    let Some(b) = builder_parts(m, f.unit, id) else { return Ok(None) }
+    let root = match writer_region(m, c, b.region, false) {
+        Some(root) => root,
+        None => match region_param(m, f, b.region) {
+            Some(j) => m.params[j].name,
+            None => return Error(refuse(m, b.region, "LANG-7", "unknown region parameter")),
+        },
+    }
+    Ok(Some(builder_type(m, mut c, f.unit, id, b, root)?))
+}
+
+fn region_param(m: source.syntax.Module, f: source.syntax.Function, name: u32) -> Option[u64] {
+    for i in low(f.params) .. high(f.params) {
+        let p = m.params[i]
+        if same_name(m, p.name, name) && !spelled(m, p.name, "_")
+            && p.mode == source.syntax.PLAIN && region_name(m, f.unit, p.ty) {
+            return Some(i)
         }
-        let Some(binding) = writer_region(m, c, r.anchor, true) else { return Error(refuse(m, r.anchor, "OWN-19", REGION_VALUE)) }
-        root = binding
     }
-    let role = if builder { types.SPAN_BUILDER } else { types.FIXED_SPAN }
-    Ok(intern(mut c, types.Stream(role: role, item: item, region: root)))
+    None
+}
+
+// The region that a call of generic `f` passes for the parameter `r`: the
+// one its Region argument names, or the one its first builder belongs to.
+// Before the arguments are checked only a named builder has a type.
+fn passed_region(
+    m: source.syntax.Module, c: Ctx, f: source.syntax.Function, args: source.syntax.Range, r: u32, checked: bool,
+) -> Option[u32] {
+    if let Some(j) = region_param(m, f, r) {
+        return Some(option.unwrap_or(region_arg_root(m, c, arg(m, args, j - low(f.params)).value), source.syntax.NO_TOKEN))
+    }
+    for j in low(f.params) .. high(f.params) {
+        let Some(b) = builder_parts(m, f.unit, m.params[j].ty) else { continue }
+        if !same_name(m, b.region, r) { continue }
+        let x = arg(m, args, j - low(f.params)).value
+        let mut t = c.types[int.widen(x.index)]
+        if !checked {
+            let Name(token: n) = source.syntax.expr(m, x) else { return None }
+            let Some(slot) = local_of(m, c, n) else { return None }
+            t = c.local_ty[int.widen(slot)]
+        }
+        if t == types.NO_TYPE { return Some(source.syntax.NO_TOKEN) }
+        let types.Stream(role: k, region: root, ..) = c.tys[int.widen(t)] else { return Some(source.syntax.NO_TOKEN) }
+        return Some(if builder_role(k) { root } else { source.syntax.NO_TOKEN })
+    }
+    Some(source.syntax.NO_TOKEN)
+}
+
+// The builder that a call of generic `f` passes or returns at `id`, or
+// NO_TYPE while its region waits for an argument.
+fn passed_builder(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    args: source.syntax.Range, id: source.syntax.TypeId, checked: bool,
+) -> Result[Option[u32], Refusal] {
+    let Some(b) = builder_parts(m, f.unit, id) else { return Ok(None) }
+    let Some(root) = passed_region(m, c, f, args, b.region, checked) else { return Ok(Some(types.NO_TYPE)) }
+    let names = replace(mut c.generic.names, ir.empty_list())
+    let tys = replace(mut c.generic.types, ir.empty_list())
+    bind_generics(m, mut c, f.generics, bound)
+    let got = builder_type(m, mut c, f.unit, id, b, root)
+    c.generic.names = take names
+    c.generic.types = take tys
+    Ok(Some(got?))
+}
+
+fn passed_result(
+    m: source.syntax.Module, mut c: Ctx, f: source.syntax.Function, bound: List[u32],
+    args: source.syntax.Range, id: source.syntax.TypeId,
+) -> Result[u32, Refusal] {
+    if let Some(t) = passed_builder(m, mut c, f, bound, args, id, true)? { return Ok(t) }
+    if let Some(a) = outcome_args(m, id) && names_builder(m, f.unit, id) {
+        let t = passed_result(m, mut c, f, bound, args, m.type_args[low(a)])?
+        if a.len == 1 { return Ok(opt_of(mut c, t)) }
+        let err = substituted_result(m, mut c, f, bound, m.type_args[low(a) + 1])?
+        return Ok(res_of(mut c, t, err))
+    }
+    substituted_result(m, mut c, f, bound, id)
 }
 
 fn span_call(
@@ -1271,11 +1412,22 @@ fn stream_args(
 fn writer_parts(
     m: source.syntax.Module, unit: u32, id: source.syntax.TypeId,
 ) -> Option[(source.syntax.TypeId, u32)] {
+    let root = region_argument(m, id)?
     let a = stream_args(m, unit, id, "Writer")?
+    Some((m.type_args[low(a)], root))
+}
+
+// The region `r` of a type written `Name[T, in r]`. Few types have this
+// shape, so it is read before the name is looked up.
+fn region_argument(m: source.syntax.Module, id: source.syntax.TypeId) -> Option[u32] {
+    let a = match source.syntax.type_expr_of(m, id) {
+        Named(args: a, ..) | Qualified(args: a, ..) => a,
+        _ => return None,
+    }
     if a.len != 2 { return None }
     let r = m.type_args[low(a) + 1]
     if r.anchor == source.syntax.NO_TOKEN || !spelled(m, type_token(m, r), "in") { return None }
-    Some((m.type_args[low(a)], r.anchor))
+    Some(r.anchor)
 }
 
 fn writer_region(m: source.syntax.Module, c: Ctx, n: u32, local: bool) -> Option[u32] {
