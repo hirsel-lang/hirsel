@@ -824,6 +824,19 @@ the inbox and every client have been cleaned, the rest of the connection's charg
 refunded to that limit. When the last of them is cleaned in the unit that holds that
 limit, the refund is complete when that cleaning ends.
 
+A connection's refund keeps its order with the other connection acts of the unit that sent
+it. When a unit sends such a refund and then sends an item, takes an item, or cleans a client
+or an inbox, on the same or another connection, whoever sees the later act has already taken
+the refund:
+
+- a receive, waiting or not, that returns the item, or `Closed` after that cleaning;
+- a send, waiting or not, that is accepted into the room the take freed, or answers
+  `Closed` after that cleaning.
+
+The next admission of that receive's or send's unit therefore sees the refund
+([MEM-20](budgets.md#mem-20-limit-records-and-hand-over)), even if the operation did not
+wait. The refund of a `Shared` node has no such order ([CONC-15](#conc-15-units)).
+
 A request that wants a reply carries a client of the asker's own inbox:
 
 ```hirsel
