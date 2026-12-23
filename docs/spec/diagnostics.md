@@ -41,7 +41,10 @@ When the diagnostic has a structured shape, `explain.shape` records it and the
 command selects it with `--shape`. A shaped explanation shows an example only
 when a refusal case asserts that shape. The
 `declared` and `required` strings describe the facts compared at the primary
-site, such as declared `view` and required `take`. Incomplete diagnostics
+site, such as declared `view` and required `take`. A type or definition in a
+message or fact is printed as its [definition path](packages.md) with its type
+arguments, such as `local/app@1/main/Item[u64]`. The path is never
+percent-encoded, unlike the stored identity. Incomplete diagnostics
 carry `kind: "gap"`, and resource diagnostics carry `kind: "resource"`.
 
 A site has `module` and `span: { start, end }`, with `line`, `column`,
