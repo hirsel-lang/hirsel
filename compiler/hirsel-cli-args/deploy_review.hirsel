@@ -1,0 +1,809 @@
+// What an offline App plan reports about each member it would register: the operator's
+// settings, the registration they give, and which facts are known without a host.
+
+type SettingScope: key = Release | Member | Either | Site
+
+type DeploySetting {
+    name: String,
+    scope: SettingScope,
+    text: String,
+}
+
+fn deploy_settings() -> List[DeploySetting] {
+    [
+        DeploySetting(
+            name: "listen",
+            scope: Either,
+            text: "The IP:PORT of the HTTP listener. The default is `127.0.0.1:0`, and port 0 takes an available port. A member that publishes a site refuses the unspecified address.",
+        ),
+        DeploySetting(
+            name: "stream_listen",
+            scope: Either,
+            text: "The loopback IP:PORT of the TCP listener of a member that serves `Stream` or `Turn`. The default is `127.0.0.1:0`. Other members refuse it.",
+        ),
+        DeploySetting(
+            name: "trusted",
+            scope: Either,
+            text: "`true` or `false`. Whether the operator admits the attested publisher of the member's recipe. The default is `false`.",
+        ),
+        DeploySetting(
+            name: "arguments",
+            scope: Either,
+            text: "A JSON array of additional host-local argument strings. The default is empty.",
+        ),
+        DeploySetting(
+            name: "tenant",
+            scope: Member,
+            text: "The tenant that owns the member's group.",
+        ),
+        DeploySetting(
+            name: "memory_bytes",
+            scope: Member,
+            text: "The member's release allowance as a `u64` in bytes. The default is its `app.limits`.",
+        ),
+        DeploySetting(
+            name: "challenge",
+            scope: Site,
+            text: "`dns-01`, `http-01` or `tls-alpn-01`. The certificate challenge of one published site. A wildcard site takes only `dns-01`.",
+        ),
+        DeploySetting(
+            name: "target",
+            scope: Release,
+            text: "The target triple the selected host must have. The default is the host's own.",
+        ),
+        DeploySetting(
+            name: "previous_revision",
+            scope: Release,
+            text: "The digest of the last deployment revision, as 64 hex digits, when this release replaces one.",
+        ),
+    ]
+}
+
+/// The reference of `deploy`, or of one setting such as `deploy.listen`.
+pub fn describe_settings(owner: String) -> Option[String] {
+    let mut out = string.new()
+    for s in deploy_settings() {
+        if owner != "deploy" && owner != "deploy.\(s.name)" {
+            continue
+        }
+        let form = match s.scope {
+            Release => "deploy.\(s.name)=VALUE",
+            Member => "deploy.\(s.name).MEMBER=VALUE",
+            Either => "deploy.\(s.name)=VALUE or deploy.\(s.name).MEMBER=VALUE",
+            Site => "deploy.\(s.name).NAME=VALUE",
+        }
+        string.push(mut out, "## `deploy.\(s.name)`\n\nSet it with `--set \(form)`. \(s.text)\n\n")
+    }
+    if string.is_empty(out) {
+        None
+    } else {
+        Some(take out)
+    }
+}
+
+/// One published name and what the host forwards to its member.
+type ReviewFront {
+    name: String,
+    protocol: u8,
+    challenge: Option[String],
+    // A path prefix and whether only signed-in callers reach it.
+    routes: List[(String, bool)],
+    ttl: u64,
+}
+
+pub type MemberReview {
+    key: String,
+    job: bool,
+    tenant: Option[String],
+    listen: String,
+    stream_listen: String,
+    trusted: bool,
+    memory: Option[u64],
+    retention: Option[u64],
+    args: List[String],
+    regions: List[String],
+    // A peer and the condition it must reach first.
+    dependencies: List[(String, String)],
+    fronts: List[ReviewFront],
+    recipe: Option[String],
+    // Pinned templates this member creates that no --recipe binds.
+    unbound: List[String],
+}
+
+pub type ReleaseReview {
+    members: List[MemberReview],
+    target: String,
+}
+
+type PlanRows = List[(app_review_core.PlanFactJson, app_review_core.AppReviewSite)]
+
+fn serves_stream(m: MemberReview) -> bool {
+    list.any(
+        m.fronts,
+        fn(f) -> bool {
+            f.protocol != 0
+        },
+    )
+}
+
+fn add_front(mut m: MemberReview, row: app_review_core.PlanFactJson) {
+    if row.protocol == 0 {
+        for i in 0u64 .. list.len(m.fronts) {
+            if m.fronts[i].protocol == 0 && m.fronts[i].name == row.slot {
+                list.push(mut m.fronts[i].routes, (clone(row.value), row.required))
+                std.list.sort(
+                    mut m.fronts[i].routes,
+                    fn(a, b) -> Order {
+                        order.compare(a.0, b.0)
+                    },
+                )
+                return
+            }
+        }
+        if !string.starts_with(row.slot, "*.") {
+            list.push(mut m.args, "--origin")
+            list.push(mut m.args, "https://\(row.slot)")
+        }
+    }
+    list.push(
+        mut m.fronts,
+        ReviewFront(
+            name: clone(row.slot),
+            protocol: row.protocol,
+            challenge: None,
+            routes: if row.protocol == 0 {
+                [(clone(row.value), row.required)]
+            } else {
+                []
+            },
+            ttl: row.amount,
+        ),
+    )
+}
+
+/// The registration each root and job would ask for, before any setting.
+fn declared_members(
+    rows: PlanRows,
+    roots: List[String],
+    jobs: List[String],
+    recipes: List[(String, Option[String])],
+) -> List[MemberReview] {
+    let facts = release_facts(rows)
+    let mut bound: Map[String, Option[String]] = map.new()
+    for (key, hash) in recipes {
+        map.insert(mut bound, clone(key), clone(hash))
+    }
+    let mut out: List[MemberReview] = []
+    let mut index: Map[String, u64] = map.new()
+    for (keys, job) in [(clone(roots), false), (clone(jobs), true)] {
+        for key in keys {
+            map.insert(mut index, clone(key), list.len(out))
+            list.push(
+                mut out,
+                MemberReview(
+                    key: clone(key),
+                    job,
+                    tenant: None,
+                    listen: "127.0.0.1:0",
+                    stream_listen: "",
+                    trusted: false,
+                    memory: None,
+                    retention: None,
+                    args: [],
+                    regions: [],
+                    dependencies: [],
+                    fronts: [],
+                    recipe: match map.get(bound, key) {
+                        Some(hash) => clone(hash),
+                        None => None,
+                    },
+                    unbound: [],
+                ),
+            )
+        }
+    }
+    for (row, _) in rows {
+        let kind = app_review_core.kind_json(row.kind)
+        // A created Place is registered by the hosted Place at the start of its chain.
+        let owner = if kind == "Create" {
+            result.unwrap_or(registrar(facts, row.peer), clone(row.key))
+        } else if is_created(facts, row.key) {
+            result.unwrap_or(registrar(facts, row.key), clone(row.key))
+        } else {
+            clone(row.key)
+        }
+        let Some(at) = option.copied(map.get(index, owner)) else {
+            continue
+        }
+        match kind {
+            "Publish" => add_front(mut out[at], row),
+            "Create" => {
+                if let Some(None) = map.get(bound, row.peer) {
+                    if !list.contains(out[at].unbound, row.peer) {
+                        list.push(mut out[at].unbound, clone(row.peer))
+                    }
+                }
+            },
+            "Placement" if row.key == owner => list.push(mut out[at].regions, clone(row.value)),
+            "Memory" if row.key == owner => {
+                out[at].memory = Some(row.amount)
+            },
+            "Retention" if row.key == owner => {
+                out[at].retention = Some(row.amount)
+            },
+            "Readiness" if row.key
+                == owner => list.push(
+                mut out[at].dependencies,
+                (clone(row.peer), clone(row.value)),
+            ),
+            _ => (),
+        }
+    }
+    for i in 0u64 .. list.len(out) {
+        if serves_stream(out[i]) {
+            out[i].stream_listen = "127.0.0.1:0"
+        }
+        list.push(mut out[i].args, "--origin")
+        list.push(mut out[i].args, "{origin}")
+    }
+    take out
+}
+
+fn argument_list(raw: String) -> Result[List[String], ()] {
+    let mut out: List[String] = []
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| ()
+        let Arr(items) = doc else {
+            return Error(())
+        }
+        for i in 0u64 .. seq.len(items) {
+            let item = option.unwrap(std.json.array_get(doc, i))
+            let Some(text) = std.json.as_text(item) else {
+                return Error(())
+            }
+            list.push(mut out, clone(text))
+        }
+    }
+    Ok(take out)
+}
+
+fn assign(mut m: MemberReview, setting: String, name: String, value: String) -> Result[(), String] {
+    match name {
+        "listen" => {
+            let addr = std.net.parse_addr(value) ?=> |_| "\(setting) expects IP:PORT"
+            if !list.is_empty(m.fronts)
+                && (addr.ip == V4(0, 0, 0, 0) || addr.ip == V6(0, 0, 0, 0, 0, 0, 0, 0)) {
+                return Error(
+                    "\(setting) cannot be the unspecified address: \(m.key) publishes a site",
+                )
+            }
+            m.listen = clone(value)
+        },
+        "stream_listen" => {
+            if !serves_stream(m) {
+                return Error("\(setting) needs a member that serves Stream or Turn")
+            }
+            let addr = std.net.parse_addr(value) ?=> |_| "\(setting) expects IP:PORT"
+            match addr.ip {
+                V4(127, ..) | V6(0, 0, 0, 0, 0, 0, 0, 1) => (),
+                _ => return Error("\(setting) expects a loopback address"),
+            }
+            m.stream_listen = clone(value)
+        },
+        "trusted" => {
+            if value != "true" && value != "false" {
+                return Error("\(setting) expects true or false")
+            }
+            m.trusted = value == "true"
+        },
+        "arguments" => {
+            let args = argument_list(value) ?=> |_| "\(setting) expects a JSON array of strings"
+            for arg in args {
+                list.push(mut m.args, clone(arg))
+            }
+        },
+        "tenant" => {
+            if string.is_empty(value) {
+                return Error("\(setting) expects a tenant name")
+            }
+            m.tenant = Some(clone(value))
+        },
+        _ => {
+            m.memory = Some(int.parse(value) ?=> |_| "\(setting) expects a number of bytes")
+        },
+    }
+    Ok(())
+}
+
+fn challenge(
+    mut members: List[MemberReview],
+    setting: String,
+    name: String,
+    value: String,
+) -> Result[(), String] {
+    if !list.contains(["dns-01", "http-01", "tls-alpn-01"], value) {
+        return Error("\(setting) expects dns-01, http-01 or tls-alpn-01")
+    }
+    if value != "dns-01" && string.starts_with(name, "*.") {
+        return Error("\(setting) expects dns-01 for a wildcard site")
+    }
+    let mut found = false
+    for i in 0u64 .. list.len(members) {
+        for j in 0u64 .. list.len(members[i].fronts) {
+            if members[i].fronts[j].name == name {
+                members[i].fronts[j].challenge = Some(clone(value))
+                found = true
+            }
+        }
+    }
+    if found {
+        Ok(())
+    } else {
+        Error("\(setting) names no published site")
+    }
+}
+
+/// Apply the operator's settings as the selected host does, and refuse what it refuses.
+/// A member's own setting replaces the global one.
+fn apply_settings(
+    mut members: List[MemberReview],
+    settings: List[String],
+    host: String,
+) -> Result[String, String] {
+    let known = deploy_settings()
+    let mut target = clone(host)
+    let mut own: List[(u64, String, String, String)] = []
+    // The arguments of a member with its own `deploy.arguments` leave out the global ones.
+    let mut replaced: List[u64] = []
+    let mut globals: List[(String, String, String)] = []
+    for raw in settings {
+        let Some((setting, value)) = string.split_once(raw, "=") else {
+            return Error("--set expects KEY=VALUE")
+        }
+        let Some(path) = string.strip_prefix(setting, "deploy.") else {
+            return Error("unknown deployment setting \(setting)")
+        }
+        let (name, member) = match string.split_once(path, ".") {
+            Some((name, member)) => (clone(name), Some(clone(member))),
+            None => (clone(path), None),
+        }
+        let mut scope: Option[SettingScope] = None
+        for s in known {
+            if s.name == name {
+                scope = Some(s.scope)
+            }
+        }
+        let Some(scope) = scope else {
+            return Error("unknown deployment setting \(setting)")
+        }
+        match (scope, member) {
+            (Release, None) => {
+                if name == "target" {
+                    if !list.contains(
+                        [
+                            "x86_64-unknown-linux-gnu",
+                            "aarch64-unknown-linux-gnu",
+                            "aarch64-apple-darwin",
+                        ],
+                        value,
+                    ) {
+                        return Error("\(setting) expects a supported target triple")
+                    }
+                    target = clone(value)
+                } else {
+                    let _ = std.hex.decode_fixed32(value) ?=> |_| "\(setting) expects 64 hex digits"
+                }
+            },
+            (Site, Some(site)) => challenge(mut members, setting, site, value)?,
+            (Member | Either, Some(key)) => {
+                let mut at: Option[u64] = None
+                for i in 0u64 .. list.len(members) {
+                    if members[i].key == key {
+                        at = Some(i)
+                    }
+                }
+                let Some(i) = at else {
+                    return Error("\(setting) names no root or job of this release")
+                }
+                if name == "arguments" {
+                    list.push(mut replaced, i)
+                }
+                list.push(mut own, (i, clone(setting), clone(name), clone(value)))
+            },
+            (Either, None) => list.push(mut globals, (clone(setting), clone(name), clone(value))),
+            (Release, Some(_)) => return Error("\(setting) applies to the whole release"),
+            (Site, None) => return Error("\(setting) needs a site: deploy.challenge.NAME"),
+            (Member, None) => return Error("\(setting) needs a member: \(setting).MEMBER"),
+        }
+    }
+    for (setting, name, value) in globals {
+        let mut used = false
+        for i in 0u64 .. list.len(members) {
+            if name == "stream_listen" && !serves_stream(members[i])
+                || name == "arguments" && list.contains(replaced, i) {
+                continue
+            }
+            assign(mut members[i], setting, name, value)?
+            used = true
+        }
+        if !used && name == "stream_listen" {
+            return Error("\(setting) needs a member that serves Stream or Turn")
+        }
+    }
+    for (i, setting, name, value) in own {
+        assign(mut members[i], setting, name, value)?
+    }
+    for m in members {
+        if !string.is_empty(m.stream_listen)
+            && m.stream_listen == m.listen
+            && !string.ends_with(m.listen, ":0") {
+            return Error("deploy.stream_listen and deploy.listen of \(m.key) are the same address")
+        }
+    }
+    Ok(take target)
+}
+
+/// Review every root and job of a checked release for a host of triple `host`.
+pub fn review_release(
+    rows: PlanRows,
+    roots: List[String],
+    jobs: List[String],
+    recipes: List[(String, Option[String])],
+    settings: List[String],
+    host: String,
+) -> Result[ReleaseReview, String] {
+    let mut members = declared_members(rows, roots, jobs, recipes)
+    let target = apply_settings(mut members, settings, host)?
+    Ok(ReleaseReview(members: take members, target: take target))
+}
+
+fn put_strings(mut b: std.json.Builder, key: String, items: List[String]) {
+    std.json.builder_field_array(mut b, key)
+    for item in items {
+        std.json.builder_string(mut b, item)
+    }
+    std.json.end_array(mut b)
+}
+
+fn put_front(mut b: std.json.Builder, f: ReviewFront) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_array(mut b, "names")
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "name", f.name)
+    std.json.builder_field_bool(mut b, "wildcard", string.starts_with(f.name, "*."))
+    std.json.builder_field_opt_str(mut b, "challenge", f.challenge)
+    std.json.end_object(mut b)
+    std.json.end_array(mut b)
+    std.json.builder_field_str(mut b, "protocol", app_review_core.proto_json(f.protocol))
+    match app_review_core.proto_json(f.protocol) {
+        "Http" => {
+            std.json.builder_field_array(mut b, "routes")
+            for (prefix, private) in f.routes {
+                std.json.begin_object(mut b)
+                std.json.builder_field_str(mut b, "prefix", prefix)
+                std.json.builder_field_str(
+                    mut b,
+                    "exposure",
+                    if private {
+                        "Private"
+                    } else {
+                        "Public"
+                    },
+                )
+                // An App site declares no method, limit or header rule of its own.
+                put_strings(mut b, "methods", [])
+                std.json.builder_field_bool(mut b, "allow_query", true)
+                for limit in ["rate", "concurrent_max", "body_max", "body_timeout_ms"] {
+                    std.json.builder_field_null(mut b, limit)
+                }
+                put_strings(mut b, "headers", [])
+                std.json.end_object(mut b)
+            }
+            std.json.end_array(mut b)
+        },
+        "Turn" => std.json.builder_field_str(mut b, "ttl_seconds", "\(f.ttl)"),
+        _ => (),
+    }
+    std.json.end_object(mut b)
+}
+
+fn put_dependencies(mut b: std.json.Builder, m: MemberReview) {
+    std.json.builder_field_array(mut b, "dependencies")
+    for (peer, condition) in m.dependencies {
+        std.json.begin_object(mut b)
+        std.json.builder_field_str(mut b, "group", peer)
+        std.json.builder_field_str(mut b, "condition", condition)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+}
+
+fn put_member(mut b: std.json.Builder, m: MemberReview, checked: List[String]) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "group", m.key)
+    std.json.builder_field_str(
+        mut b,
+        "role",
+        if m.job {
+            "Job"
+        } else {
+            "Root"
+        },
+    )
+    put_dependencies(mut b, m)
+    std.json.builder_field_opt_str(mut b, "recipe", m.recipe)
+    std.json.builder_field_bool(mut b, "recipe_resolved", list.contains(checked, m.key))
+    if !list.is_empty(m.unbound) {
+        put_strings(mut b, "unbound_templates", m.unbound)
+    }
+    std.json.builder_field_object(mut b, "create")
+    std.json.builder_field_str(mut b, "name", m.key)
+    std.json.builder_field_opt_str(mut b, "tenant", m.tenant)
+    std.json.builder_field_str(mut b, "listen", m.listen)
+    std.json.builder_field_str(mut b, "stream_listen", m.stream_listen)
+    std.json.builder_field_bool(mut b, "trusted", m.trusted)
+    for (key, amount) in [("memory_bytes", m.memory), ("retention_seconds", m.retention)] {
+        match amount {
+            Some(n) => std.json.builder_field_str(mut b, key, "\(n)"),
+            None => std.json.builder_field_null(mut b, key),
+        }
+    }
+    put_strings(mut b, "args", m.args)
+    put_strings(mut b, "spread", m.regions)
+    std.json.builder_field_array(mut b, "fronts")
+    for f in m.fronts {
+        put_front(mut b, f)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+}
+
+// Offline planning reads no snapshot and measures nothing, so only local checks verify.
+fn put_topology(mut b: std.json.Builder, m: MemberReview, target: String, checked: List[String]) {
+    let recipe = if list.contains(checked, m.key) {
+        "Verified"
+    } else if option.is_some(m.recipe) {
+        "Declared"
+    } else {
+        "Unknown"
+    }
+    let facts = [
+        ("composition", "Verified"),
+        ("recipe", recipe),
+        ("target", "Declared"),
+        ("catalog", "Unknown"),
+        ("contact", "Unknown"),
+        ("store", "Unknown"),
+        ("headroom", "Unknown"),
+    ]
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "group", m.key)
+    let mut needs: List[String] = ["execution", "storage"]
+    if !list.is_empty(m.fronts) {
+        list.push(mut needs, "https_termination")
+    }
+    put_strings(mut b, "required_capabilities", needs)
+    put_strings(mut b, "regions", m.regions)
+    std.json.builder_field_str(mut b, "target", target)
+    std.json.builder_field_null(mut b, "profile")
+    std.json.builder_field_null(mut b, "carrier")
+    put_dependencies(mut b, m)
+    std.json.builder_field_null(mut b, "headroom")
+    std.json.builder_field_object(mut b, "facts")
+    let mut missing: List[String] = []
+    for (name, state) in facts {
+        std.json.builder_field_object(mut b, name)
+        std.json.builder_field_str(mut b, "state", state)
+        std.json.end_object(mut b)
+        if state != "Verified" {
+            list.push(mut missing, clone(name))
+        }
+    }
+    std.json.end_object(mut b)
+    put_strings(mut b, "missing_evidence", missing)
+    std.json.end_object(mut b)
+}
+
+/// Roots and jobs whose templates, grants and sizing no local recipe let us check.
+pub fn unchecked_members(review: ReleaseReview, checked: List[String]) -> List[String] {
+    let mut out: List[String] = []
+    for m in review.members {
+        if !list.contains(checked, m.key) || !list.is_empty(m.unbound) {
+            list.push(mut out, clone(m.key))
+        }
+    }
+    take out
+}
+
+/// `result.roots`, `result.topology` and `result.unchecked`, as object members.
+pub fn review_members(review: ReleaseReview, checked: List[String]) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_array(mut b, "roots")
+    for m in review.members {
+        put_member(mut b, m, checked)
+    }
+    std.json.end_array(mut b)
+    put_strings(mut b, "unchecked", unchecked_members(review, checked))
+    std.json.builder_field_object(mut b, "topology")
+    for key in ["policy_digest", "snapshot_revision", "sample_age_seconds"] {
+        std.json.builder_field_null(mut b, key)
+    }
+    put_strings(mut b, "reasons", [])
+    put_strings(mut b, "failure_scenarios", [])
+    std.json.builder_field_array(mut b, "roots")
+    for m in review.members {
+        put_topology(mut b, m, review.target, checked)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    std.json.end_object(mut b)
+    let doc = std.json.finish_builder(take b)
+    clone(string.slice(doc, 1, string.byte_len(doc) - 1))
+}
+
+/// The parent operation this machine recorded for a request ID.
+pub type RecordedOperation {
+    request: String,
+    parent: Option[RecordedParent],
+}
+
+pub type RecordedParent {
+    review: String,
+    children: List[Map[String, String]],
+    // A child may have reached its Catalog.
+    issued: bool,
+}
+
+const CHILD_FIELDS: Inline[
+    String,
+    8,
+] = [
+    "catalog",
+    "request",
+    "group",
+    "role",
+    "operation",
+    "predecessor",
+    "input_digest",
+    "intent_digest",
+]
+
+const UNRESOLVED: String =
+    "OutcomeUnknown: restore the original parent operation and child receipts"
+
+/// Read the parent operation recorded for `request`. A dispatch marker without a readable
+/// parent is an unresolved operation, never a fresh start.
+pub fn recorded_operation(
+    request: String,
+    raw: Option[Bytes],
+    issued: bool,
+) -> Result[RecordedOperation, String] {
+    let Some(raw) = raw else {
+        if issued {
+            return Error(UNRESOLVED)
+        }
+        return Ok(RecordedOperation(request: clone(request), parent: None))
+    }
+    let text = string.from_utf8(clone(raw)) ?=> |_| UNRESOLVED
+    let mut children: List[Map[String, String]] = []
+    let mut review = string.new()
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| UNRESOLVED
+        let recorded = std.json.text_field(doc, "request") ?=> |_| UNRESOLVED
+        if recorded != request {
+            return Error(UNRESOLVED)
+        }
+        review = std.json.text_field(doc, "review_digest") ?=> |_| UNRESOLVED
+        let items = std.json.array_field(doc, "children") ?=> |_| UNRESOLVED
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(items), 0) {
+            let item = option.unwrap(std.json.array_get(items, i))
+            let mut child: Map[String, String] = map.new()
+            for name in CHILD_FIELDS {
+                map.insert(
+                    mut child,
+                    clone(name),
+                    std.json.text_field(item, name) ?=> |_| UNRESOLVED,
+                )
+            }
+            list.push(mut children, take child)
+        }
+    }
+    if list.is_empty(children) {
+        return Error(UNRESOLVED)
+    }
+    Ok(RecordedOperation(
+        request: clone(request),
+        parent: Some(RecordedParent(review: take review, children: take children, issued)),
+    ))
+}
+
+/// The envelope's `operation` object.
+pub fn operation_json(op: RecordedOperation) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "kind", "deployment")
+    std.json.builder_field_str(mut b, "request_id", op.request)
+    std.json.builder_field_bool(mut b, "recorded", option.is_some(op.parent))
+    if let Some(parent) = view op.parent {
+        std.json.builder_field_str(mut b, "review_digest", parent.review)
+        std.json.builder_field_array(mut b, "children")
+        for child in parent.children {
+            std.json.begin_object(mut b)
+            for name in CHILD_FIELDS {
+                std.json.builder_field_str(mut b, name, option.unwrap(map.get(child, name)))
+            }
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.builder_field_str(
+            mut b,
+            "dispatch",
+            if parent.issued {
+                "possible"
+            } else {
+                "none"
+            },
+        )
+    }
+    std.json.end_object(mut b)
+    std.json.finish_builder(take b)
+}
+
+fn child_field(child: Map[String, String], name: String) -> String {
+    clone(option.unwrap(map.get(child, name)))
+}
+
+/// The first text lines of a plan: the blocker, then the recorded children.
+pub fn review_text(
+    review: ReleaseReview,
+    checked: List[String],
+    operation: Option[RecordedOperation],
+) -> String {
+    let mut children = string.new()
+    if let Some(op) = view operation {
+        if let Some(parent) = view op.parent {
+            let mut catalogs: List[String] = []
+            string.push(mut children, "review \(parent.review)\n")
+            for child in parent.children {
+                let (role, group) = (child_field(child, "role"), child_field(child, "group"))
+                let (wanted, at) = (child_field(child, "request"), child_field(child, "operation"))
+                let authority = child_field(child, "catalog")
+                let catalog = "catalog/\(authority)"
+                string.push(
+                    mut children, "child \(role) \(group) \(catalog) request \(wanted) (\(at))\n",
+                )
+                if !list.contains(catalogs, catalog) {
+                    list.push(mut catalogs, take catalog)
+                }
+            }
+            if parent.issued {
+                let mut at = string.new()
+                for catalog in catalogs {
+                    string.push(mut at, "\(catalog), ")
+                }
+                return "blocker OutcomeUnknown: resume with the original --request-id; hirsel op get reads each child (\(at)--request-id \(op.request))\n\(children)"
+            }
+        }
+    }
+    for m in review.members {
+        let next = match m.recipe {
+            None => "bind its recipe with --recipe \(m.key)=HASH",
+            Some(
+                hash,
+            ) if !list.contains(
+                checked,
+                m.key,
+            ) => "recipe \(hash) was not checked; name the object store that holds it with --code-store DIR",
+            Some(
+                _,
+            ) if !list.is_empty(
+                m.unbound,
+            ) => "bind a recipe for template \(m.unbound[0]) with --recipe \(m.unbound[0])=HASH",
+            Some(_) => continue,
+        }
+        return "blocker \(m.key): \(next)\n\(children)"
+    }
+    "blocker no local blocker; plan with --context NAME to read the Catalog snapshot\n\(children)"
+}

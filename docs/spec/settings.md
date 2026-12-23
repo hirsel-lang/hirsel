@@ -130,7 +130,8 @@ derivation, legal values, refusal and effect on existing data. A required choice
 `required` in the default column.
 
 `hirsel settings describe` prints the declaration reference. `hirsel settings describe launch`
-prints the launch declarations. The [Runner reference](../operator-settings.md)
+prints the launch declarations. `hirsel settings describe deploy` prints the `--set` settings of a
+release, and `deploy.NAME` prints one of them. The [Runner reference](../operator-settings.md)
 and the [launch reference](../launch-settings.md) list the currently implemented fields.
 An effective configuration identifies the source of each value, including Store genesis.
 

@@ -1,0 +1,289 @@
+// Offline release plans of a two-member workspace.
+fn package(name: String, grants: String) -> String {
+    "pkg_v1.Package(name: \"local/\(name)\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [], program: Some(Program(grants: Some([\(grants)]))))\n"
+}
+
+fn compose(decls: String) -> String {
+    "pub fn compose() -> app.App {\n    let front = app.place(\"front\", \"front\")\n    let worker = app.place(\"worker\", \"worker\")\n    app.new(\"release\", [\n        app.host(front, app.Process),\n        app.host(worker, app.Process),\(decls)\n    ])\n}\n"
+}
+
+fn workspace(root: Dir, x: Exec, name: String) -> cli.Site waits {
+    let s = cli.site(root, x, name)
+    cli.put(s, "g/hirsel.hdata", "pkg_v1.Workspace(members: [\"front\", \"worker\"])\n")
+    for member in ["front", "worker"] {
+        cli.put(s, "g/\(member)/hirsel.hdata", package(member, "Clock"))
+        cli.put(
+            s, "g/\(member)/main.hirsel",
+            "pub fn main(_c: Clock) -> Result[(), ()] { Ok(()) }\n",
+        )
+    }
+    cli.put(s, "g/app.hirsel", compose(""))
+    // An offline plan reads the committed lock.
+    let _ = cli.pass(s, "lock g")
+    s
+}
+
+fn shell(s: cli.Site, root: Dir, before: String, line: String) -> cli.Ran waits {
+    let script = "\(before) exec \(cli.image_path(root)) \(line)"
+    let words: List[Bytes] = [clone(string.as_bytes("-c")), clone(string.as_bytes(script))]
+    cli.finish(line, cli.start_words(s, "shell", take words))
+}
+
+fn texts(raw: String, paths: List[String]) -> List[Option[String]] {
+    let mut out: List[Option[String]] = []
+    region r {
+        let Ok(doc) = std.json.parse(r, raw) else {
+            fail("no JSON:\n\(raw)")
+        }
+        for path in paths {
+            list.push(mut out, cli.text_at(doc, path))
+        }
+    }
+    take out
+}
+
+const PLAN: String = "deploy g --plan --offline --json"
+
+@test
+fn a_release_plan_applies_its_settings_and_names_what_it_did_not_check(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-settings")
+    let digests: List[
+        String,
+    ] = ["/result/app/desired_state_digest", "/result/app/operator_decision_digest"]
+    let plain = texts(cli.pass(s, PLAN), digests)
+    let set = cli.pass(
+        s, "\(PLAN) --set deploy.trusted=true --set deploy.listen.front=127.0.0.1:8080 --set deploy.memory_bytes.worker=4096",
+    )
+    // Settings are the operator's decision and leave the declared state alone.
+    let configured = texts(set, digests)
+    assert(plain[0] != None && plain[0] == configured[0])
+    assert(plain[1] == None && configured[1] != None)
+    region r {
+        let Ok(doc) = std.json.parse(r, set) else {
+            fail(set)
+        }
+        for (
+            path,
+            want,
+        ) in [
+            ("/result/roots/0/group", "front"),
+            ("/result/roots/0/create/listen", "127.0.0.1:8080"),
+            ("/result/roots/1/create/listen", "127.0.0.1:0"),
+            ("/result/roots/1/create/memory_bytes", "4096"),
+            ("/result/unchecked/0", "front"),
+            ("/result/unchecked/1", "worker"),
+            ("/result/topology/roots/1/facts/recipe/state", "Unknown"),
+        ] {
+            cli.same(path, option.unwrap_or(cli.text_at(doc, path), "nothing"), want)
+        }
+        assert(cli.bool_at(doc, "/result/roots/0/create/trusted") == Some(true))
+        assert(!cli.has(doc, "/result/unchecked/2"))
+    }
+    for (
+        setting,
+        why,
+    ) in [
+        ("deploy.nope=1", "unknown deployment setting deploy.nope"),
+        ("deploy.trusted.other=true", "deploy.trusted.other names no root or job"),
+        ("deploy.listen=localhost", "deploy.listen expects IP:PORT"),
+        ("deploy.tenant=acme", "deploy.tenant needs a member"),
+    ] {
+        let _ = cli.fails(s, "\(PLAN) --set \(setting)", 2, ["APP-SELECT", clone(why)])
+    }
+    let line = "blocker front: bind its recipe with --recipe front=HASH\n"
+    let shown = cli.pass(s, "deploy g --plan --offline")
+    if !string.starts_with(shown, line) {
+        fail(shown)
+    }
+}
+
+@test
+fn a_release_plan_refuses_a_region_the_host_refuses(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-regions")
+    cli.put(
+        s,
+        "g/app.hirsel",
+        compose("\n        app.placement(front, \"fr-par\"), app.placement(front, \"nl-ams\"),"),
+    )
+    let regions = texts(
+        cli.pass(s, PLAN),
+        ["/result/roots/0/create/spread/0", "/result/topology/roots/0/regions/1"],
+    )
+    assert(regions == [Some("fr-par"), Some("nl-ams")])
+    let long = string.new()
+    let mut over = take long
+    for _ in 0u64 .. 129 {
+        string.push(mut over, "a")
+    }
+    for region_name in ["", "fr par", "fr\\tpar", "fr\\npar", over] {
+        cli.put(s, "g/app.hirsel", compose("\n        app.placement(front, \"\(region_name)\"),"))
+        let _ = cli.fails(s, PLAN, 1, ["APP-CHECK"])
+    }
+}
+
+@test
+fn an_app_outside_the_working_directory_plans_the_same_release(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-paths")
+    let _ = workspace(root, x, "deploy-paths-cwd")
+    let fields: List[String] = ["/result/app/desired_state_digest", "/result/app/source"]
+    let near = texts(cli.pass(s, PLAN), fields)
+    let home = "\(cli.root_path(root))/deploy-paths/g"
+    for path in [clone(home), "../deploy-paths/g", "\(home)/app.hirsel"] {
+        let far = texts(cli.pass(s, "deploy \(path) --plan --offline --json"), fields)
+        assert(near[0] != None && far[0] == near[0])
+        cli.same(path, option.unwrap_or(far[1], ""), "\(home)/app.hirsel")
+        let seen = texts(cli.pass(s, "inspect \(path) --json"), ["/result/source"])
+        cli.same(path, option.unwrap_or(seen[0], ""), "\(home)/app.hirsel")
+    }
+}
+
+const REQUEST: String = "0123456789abcdef0123456789abcdef"
+
+const CHILD: String =
+    #|{"catalog":"c1","request":"r1","group":"front","role":"Root","operation":"op1","predecessor":"","input_digest":"i","intent_digest":"n"}
+
+@test
+fn an_offline_plan_reads_the_parent_operation_of_its_request(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-request")
+    let ask = "deploy g --plan --offline --package-store packages --request-id \(REQUEST)"
+    let state = "XDG_STATE_HOME=\"$PWD/state\""
+    let fresh = shell(s, root, state, "\(ask) --json")
+    if fresh.status != 0 {
+        fail("\(fresh.out)\(fresh.err)")
+    }
+    region r {
+        let doc = result.unwrap(std.json.parse(r, fresh.out))
+        assert(cli.bool_at(doc, "/operation/recorded") == Some(false))
+    }
+    // A child may have been sent and nothing says which.
+    cli.put(s, "state/hirsel/operations/deployment-\(REQUEST).issued", "")
+    let lost = shell(s, root, state, "\(ask) --json")
+    assert(lost.status == 2 && string.contains(lost.out, "OutcomeUnknown"))
+    cli.put(
+        s, "state/hirsel/operations/deployment-\(REQUEST).json", "{\"request\":\"\(REQUEST)\",\"review_digest\":\"d1\",\"children\":[\(CHILD)]}",
+    )
+    let possible = shell(s, root, state, "\(ask) --json")
+    assert(texts(possible.out, ["/operation/dispatch"]) == [Some("possible")])
+    let text = shell(s, root, state, ask)
+    assert(
+        string.starts_with(text.out, "blocker OutcomeUnknown")
+            && string.contains(text.out, "child Root front catalog/c1 request r1 (op1)\n"),
+    )
+    cli.remove(s, "state/hirsel/operations/deployment-\(REQUEST).issued")
+    let none = shell(s, root, state, "\(ask) --json")
+    assert(texts(none.out, ["/operation/dispatch"]) == [Some("none")])
+}
+
+@test
+fn a_private_endpoint_is_dialed_only_through_a_grant_that_admits_it(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-private")
+    cli.put(
+        s,
+        "g/front/hirsel.hdata",
+        package(
+            "front",
+            "Env([\"PEER\"]), Net(Connect(cidr: \"127.0.0.1/32\", first_port: 9000, last_port: 9000))",
+        ),
+    )
+    cli.put(
+        s,
+        "g/front/main.hirsel",
+        "pub fn main(_e: Env, _n: Net) -> Result[(), ()] { Ok(()) }\n",
+    )
+    for (
+        address,
+        name,
+        want,
+    ) in [
+        ("127.0.0.1:9000", "PEER", 0u8),
+        ("127.0.0.1:9001", "PEER", 1u8),
+        ("127.0.0.2:9000", "PEER", 1u8),
+        ("", "PEER", 1u8),
+        ("127.0.0.1:9000", "OTHER", 1u8),
+    ] {
+        let open = "app.endpoint(worker, \"api\", app.Http)"
+        let e = if address == "" {
+            clone(open)
+        } else {
+            "app.fixed(\(open), \"\(address)\")"
+        }
+        cli.put(
+            s,
+            "g/app.hirsel",
+            compose("\n        app.expose(\(e)), app.private_env(front, \"\(name)\", \(e), true),"),
+        )
+        let ran = cli.run(s, PLAN)
+        if ran.status != want {
+            fail("\(address) as \(name) exited \(ran.status)\n\(ran.out)\(ran.err)")
+        }
+    }
+}
+
+@test
+fn a_mistyped_composition_is_reported_where_the_author_wrote_it(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-mistyped")
+    // The operand `"nope"` starts at line 2, column 82.
+    cli.put(
+        s,
+        "g/app.hirsel",
+        "pub fn compose() -> app.App {\n    let front = app.place(\"front\", \"front\"); app.new(\"release\", [app.host(front, \"nope\")])\n}\n",
+    )
+    let ran = cli.fails(s, "inspect g/app.hirsel --json", 1, ["APP-CHECK", "LANG-11"])
+    assert(!string.contains(ran.out, "located"))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, ran.out))
+        assert(cli.u64_at(doc, "/result/sites/0/line") == Some(2))
+        assert(cli.u64_at(doc, "/result/sites/0/column") == Some(82))
+    }
+}
+
+@test
+fn a_relative_cache_directory_is_refused_before_anything_is_created(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-cache")
+    for line in ["deploy g --plan --offline", "check g/front --package-store packages"] {
+        let ran = shell(s, root, "HIRSEL_CACHE_DIR=relcache", line)
+        if ran.status != 75 || !string.contains(ran.err, "HIRSEL_CACHE_DIR") {
+            fail("\(line) exited \(ran.status)\n\(ran.out)\(ran.err)")
+        }
+        cli.absent(s, "relcache")
+    }
+}
+
+@test
+fn an_offline_plan_reads_its_packages_only_from_the_named_store(root: Dir, x: Exec) waits {
+    let s = workspace(root, x, "deploy-store")
+    package_files.json_archives(s)
+    package_files.duplicate(s, "jx.hpkg", "g/front/vendor/jx.hpkg")
+    let json = package_files.published(
+        "json",
+        "fixture.test/json",
+        package_files.X,
+        "Archive(\"vendor/jx.hpkg\")",
+    )
+    cli.put(
+        s,
+        "g/front/hirsel.hdata",
+        cli.replace_all(package("front", "Clock"), "dependencies: []", "dependencies: [\(json)]"),
+    )
+    // The default cache holds every package from here on.
+    let locked = cli.run_as(s, "hirsel", "lock g")
+    if locked.status != 0 {
+        fail("\(locked.out)\(locked.err)")
+    }
+    let plan = "deploy g --plan --offline --json --package-store"
+    let whole = cli.run_as(s, "hirsel", "\(plan) fixtures")
+    if whole.status != 0 {
+        fail("\(whole.out)\(whole.err)")
+    }
+    cli.remove(s, "g/front/vendor/jx.hpkg")
+    let missing = cli.run_as(s, "hirsel", "\(plan) packages")
+    assert(missing.status == 1 && string.contains(missing.out, "APP-PACKAGE"))
+    let entry = package_files.stored("fixtures", package_files.X)
+    let mut damaged = cli.get_bytes(s, entry)
+    let last = list.len(damaged) - 1
+    damaged[last] = damaged[last] ^ 1
+    cli.remove(s, entry)
+    cli.put_bytes(s, entry, damaged)
+    let refused = cli.run_as(s, "hirsel", "\(plan) fixtures")
+    assert(refused.status == 1 && string.contains(refused.out, "APP-PACKAGE"))
+}

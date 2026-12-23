@@ -1550,3 +1550,384 @@ pub fn dev_files(
     }
     Ok(take out)
 }
+
+// App plans that name their composition by any path, and the offline release plan.
+
+/// An App opened through its workspace directory.
+type AppTarget {
+    dir: Dir,
+    // The composition within `dir`.
+    source: String,
+    explicit: bool,
+    // The absolute path of `dir` when the operand leaves the working directory.
+    base: Option[String],
+}
+
+fn absolute_path(given: String) -> Result[String, String] waits {
+    let from = if string.starts_with(given, "/") {
+        clone(given)
+    } else {
+        let Some(cwd) = generation_platform.working_directory()? else {
+            return Error("cannot resolve the working directory")
+        }
+        "\(cwd)/\(given)"
+    }
+    let mut parts: List[String] = []
+    let mut rest = clone(from)
+    while !string.is_empty(rest) {
+        let (part, next) = match string.split_once(rest, "/") {
+            Some((part, next)) => (clone(part), clone(next)),
+            None => (clone(rest), string.new()),
+        }
+        rest = take next
+        if part == ".." {
+            let _ = list.pop(mut parts)
+        } else if !string.is_empty(part) && part != "." {
+            list.push(mut parts, take part)
+        }
+    }
+    let mut out = string.new()
+    for part in parts {
+        string.push(mut out, "/\(part)")
+    }
+    Ok(
+        if string.is_empty(out) {
+            "/"
+        } else {
+            take out
+        },
+    )
+}
+
+fn absolute_join(base: String, rel: String) -> String {
+    if rel == "." {
+        clone(base)
+    } else if base == "/" {
+        "/\(rel)"
+    } else {
+        "\(base)/\(rel)"
+    }
+}
+
+/// Open the App at `given`, a directory or a `.hirsel` file. None means that no composition
+/// is there. A path that leaves the working directory opens the workspace directory itself,
+/// so every later read stays inside it.
+fn open_app_target(d: Dir, given: String) -> Result[Option[AppTarget], String] waits {
+    if let Some(rel) = app_norm_rel(clone(given)) {
+        let explicit = string.ends_with(rel, ".hirsel")
+        let source = if explicit {
+            clone(rel)
+        } else {
+            app_join_rel(rel, "app.hirsel")
+        }
+        if !app_file_exists_rel(d, clone(source)) {
+            return Ok(None)
+        }
+        return Ok(Some(AppTarget(dir: d, source: take source, explicit, base: None)))
+    }
+    if string.is_empty(given) {
+        return Error("expected a local App path")
+    }
+    let path = absolute_path(given)?
+    let explicit = string.ends_with(path, ".hirsel")
+    let (mut base, mut source) = if explicit {
+        let Some((parent, leaf)) = string.rsplit_once(path, "/") else {
+            return Error("expected a local App path")
+        }
+        (
+            if string.is_empty(parent) {
+                "/"
+            } else {
+                clone(parent)
+            },
+            clone(leaf),
+        )
+    } else {
+        (clone(path), "app.hirsel")
+    }
+    let Ok((first, _, _)) = driver_call.open_readonly_dir(clone(base)) else {
+        return Ok(None)
+    }
+    if !app_file_exists_rel(first, clone(source)) {
+        return Ok(None)
+    }
+    let mut dir = first
+    // Only a named file may lie below its workspace's directory.
+    while explicit && !app_file_exists_rel(dir, "hirsel.hdata") && base != "/" {
+        let (parent, leaf) = match string.rsplit_once(base, "/") {
+            Some((parent, leaf)) => (clone(parent), clone(leaf)),
+            None => break,
+        }
+        source = "\(leaf)/\(source)"
+        base = if string.is_empty(parent) {
+            "/"
+        } else {
+            take parent
+        }
+        let Ok((above, _, _)) = driver_call.open_readonly_dir(clone(base)) else {
+            return Error("cannot open workspace")
+        }
+        dir = above
+    }
+    Ok(Some(AppTarget(dir, source: take source, explicit, base: Some(take base))))
+}
+
+// Diagnostics name the composition where the caller finds it.
+fn locate_diag(target: AppTarget, take diag: AppDiag) -> AppDiag {
+    let mut out = take diag
+    if let Some(base) = view target.base {
+        for i in 0u64 .. list.len(out.sites) {
+            if !string.starts_with(out.sites[i].source, "/") {
+                out.sites[i].source = absolute_join(base, out.sites[i].source)
+            }
+        }
+    }
+    take out
+}
+
+// The desired digest covers neither path.
+fn locate_plan(target: AppTarget, mut plan: AppPlan) {
+    let Some(base) = view target.base else {
+        return
+    }
+    plan.checked.workspace = absolute_join(base, plan.checked.workspace)
+    plan.checked.source = absolute_join(base, plan.checked.source)
+    for i in 0u64 .. list.len(plan.checked.provenance) {
+        plan.checked.provenance[i]
+            .1
+            .source = absolute_join(base, plan.checked.provenance[i].1.source)
+    }
+}
+
+fn check_target(
+    target: AppTarget,
+    t: Dir,
+    command: u8,
+    members: List[String],
+    locked: bool,
+) -> Result[AppPlan, AppDiag] waits {
+    let Some(
+        root,
+    ) = find_workspace_root_for_app(
+        target.dir,
+        app_parent_dir(clone(target.source)),
+        target.explicit,
+    ) else {
+        return Error(app_diag("APP-PACKAGE", "missing App workspace", "", "", None))
+    }
+    match build_checked_plan(
+        target.dir,
+        t,
+        root,
+        clone(target.source),
+        target.explicit,
+        app_selection(command, members),
+        locked,
+    ) {
+        Ok(Some(take plan)) => Ok(take plan),
+        Ok(None) => Error(app_diag("APP-SELECT", "expected a hosted App", "", "", None)),
+        Error(take diag) => Error(locate_diag(target, take diag)),
+    }
+}
+
+fn inspect_output(plan: AppPlan, json: bool) -> render.Output {
+    let out = if json {
+        let res = render_plan_json(plan)
+        "{\"v\":2,\"command\":\"inspect\",\"contract\":\"read\",\"exit\":0,\"exit_class\":\"ok\",\"outcome\":{\"kind\":\"Clean\",\"effect\":\"none\"},\"result\":\(res),\"diagnostics\":[],\"error\":null,\"next\":[]}\n"
+    } else {
+        render_inspect_text(plan)
+    }
+    render.Output(status: 0, out: take out, err: "")
+}
+
+fn inspect_app(
+    target: AppTarget,
+    t: Dir,
+    members: List[String],
+    locked: bool,
+    json: bool,
+) -> render.Output waits {
+    match check_target(target, t, app_review_core.CMD_INSPECT, members, locked) {
+        Ok(take mut plan) => {
+            locate_plan(target, mut plan)
+            inspect_output(plan, json)
+        },
+        Error(take diag) => render_app_diag("inspect", json, take diag),
+    }
+}
+
+fn offline_recipes(
+    deploy: service_commands.Deployment,
+    mut plan: AppPlan,
+) -> Result[service_commands.RecipeLookup, (String, String)] waits {
+    let Some(path) = view deploy.code_store else {
+        return Ok(service_commands.RecipeLookup(checked: [], absent: []))
+    }
+    let (
+        store,
+        _,
+        _,
+    ) = driver_call.open_readonly_dir(clone(path)) ?=> |_| ("", "cannot open --code-store \(path)")
+    let summary = app_review_core
+        .parse_checked_plan_summary(string.as_bytes(render_plan_json(plan)))
+        ?=> |why| ("", why)
+    let read = scoped fn(hash: String) -> Result[Option[Bytes], String] waits {
+        compiler_flags_cli.stored_recipe(store, hash)
+    }
+    let check = scoped fn(key: String, raw: Bytes) -> Result[(), String] waits {
+        let recipe = app_review_core.decode_recipe_summary(raw)?
+        match check_captured_recipe(summary, plan, key, recipe) {
+            ReplyErr(diag: diag, ..) => Error(clone(diag.message)),
+            _ => Ok(()),
+        }
+    }
+    let mut unresolved = clone(plan.checked.unresolved)
+    let found = service_commands.resolve_recipes(plan.checked.recipes, mut unresolved, read, check)?
+    plan.checked.unresolved = take unresolved
+    Ok(take found)
+}
+
+// Every locked package of the workspace must be whole in the operator's own store, whatever
+// the default cache holds.
+fn check_package_store(
+    target: AppTarget,
+    workspace: String,
+    store: String,
+) -> Result[(), String] waits {
+    let root = if workspace == "." {
+        ""
+    } else {
+        clone(workspace)
+    }
+    let ws = dep_edit_cli.ops_discover_at(target.dir, map.new(), root, false)?
+    let mut reference: Option[check_revision.Reference] = None
+    dep_edit_cli.verify_input_locks(
+        target.dir,
+        mut reference,
+        ws,
+        Some(clone(store)),
+        Some("--offline"),
+    )
+}
+
+const MAX_OPERATION_BYTES: u64 = 16777216
+
+fn record_present(dir: Dir, leaf: String) -> bool waits {
+    match std.dir.stat(dir, leaf) {
+        Error(NotFound) => false,
+        _ => true,
+    }
+}
+
+// Reads the parent operation this machine recorded for a release request.
+fn read_operation(
+    launcher: prepared_run.Launcher,
+    request: String,
+) -> Result[service_commands.RecordedOperation, String] waits {
+    if string.is_empty(request) || string.contains(request, "/") || string.contains(request, "\0") {
+        return Error("--request-id \(request) is not a request ID")
+    }
+    let state = match prepared_run.environment(launcher, "XDG_STATE_HOME") {
+        Some(path) if string.starts_with(path, "/") => clone(path),
+        _ => match prepared_run.environment(launcher, "HOME") {
+            Some(home) => "\(home)/.local/state",
+            None => return Error("cannot find the operation records: HOME is not set"),
+        },
+    }
+    let Ok((dir, _, _)) = driver_call.open_readonly_dir("\(state)/hirsel/operations") else {
+        return service_commands.recorded_operation(request, None, false)
+    }
+    let name = "deployment-\(request)"
+    let issued = record_present(dir, "\(name).issued")
+    if !record_present(dir, "\(name).json") {
+        return service_commands.recorded_operation(request, None, issued)
+    }
+    // An unreadable record is an unresolved operation, the same as a damaged one.
+    let raw = result.unwrap_or(app_read_file_rel(dir, "\(name).json", MAX_OPERATION_BYTES), b"")
+    service_commands.recorded_operation(request, Some(raw), issued)
+}
+
+pub fn offline_deploy(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    deploy: service_commands.Deployment,
+    json: bool,
+) -> render.Output waits {
+    match plan_offline(d, t, launcher, deploy, json) {
+        Ok(take out) => take out,
+        Error(take diag) => render_app_diag("deploy", json, take diag),
+    }
+}
+
+fn plan_offline(
+    d: Dir,
+    t: Dir,
+    launcher: prepared_run.Launcher,
+    deploy: service_commands.Deployment,
+    json: bool,
+) -> Result[render.Output, AppDiag] waits {
+    let opened = open_app_target(d, deploy.target)
+        ?=> |why| app_diag("APP-SELECT", why, "", "", None)
+    let Some(target) = opened else {
+        return Error(app_diag("APP-SELECT", "no app.hirsel at \(deploy.target)", "", "", None))
+    }
+    let mut plan = check_target(target, t, app_review_core.CMD_DEPLOY, [], false)?
+    if let Some(store) = view deploy.package_store {
+        check_package_store(target, plan.checked.workspace, store)
+            ?=> |why| app_diag("APP-PACKAGE", why, "", "", None)
+    }
+    service_commands.bind_recipes(deploy, mut plan.checked.recipes, mut plan.checked.unresolved)
+        ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
+    let lookup = offline_recipes(deploy, mut plan)
+        ?=> |(key, why)| app_diag("APP-CHECK", why, key, "", None)
+    if let Error(take diag) = revalidate_plan(target.dir, plan) {
+        return Error(locate_diag(target, take diag))
+    }
+    locate_plan(target, mut plan)
+    if let Some((at, why)) = service_commands.host_refusal(plan.checked.provenance) {
+        let (row, site) = view plan.checked.provenance[at]
+        return Error(app_plan_diag(app_review_core.diag(
+            "APP-CHECK",
+            why,
+            row.key,
+            row.slot,
+            [clone(site)],
+        )))
+    }
+    let mut recipes: List[(String, Option[String])] = []
+    for (key, hash) in plan.checked.recipes {
+        list.push(mut recipes, (clone(key), clone(hash)))
+    }
+    let review = service_commands.review_release(
+        plan.checked.provenance,
+        plan.checked.roots,
+        plan.checked.jobs,
+        recipes,
+        deploy.settings,
+        prepared_run.host_triple(),
+    )
+        ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None)
+    let operation = match view deploy.request {
+        Some(
+            id,
+        ) => Some(
+            read_operation(launcher, id)
+                ?=> |why| app_diag("APP-SELECT", why, plan.checked.key, "", None),
+        ),
+        None => None,
+    }
+    app_review_core.apply_release_settings(mut plan.checked, deploy.settings)
+    let app = render_plan_json(plan)
+    Ok(service_commands.offline_output(
+        d,
+        deploy,
+        lookup,
+        json,
+        app,
+        render_inspect_text(plan),
+        plan.checked.unresolved,
+        review,
+        operation,
+    ))
+}
