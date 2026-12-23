@@ -1,0 +1,418 @@
+// The build cache on a simulated disk. The expected answer to every question is the one an empty
+// cache gives: the bytes a build of that input makes, or nothing, so that it is built again.
+
+const NAMES: Inline[String, 4] = ["a1", "a2", "b1", "c1"]
+
+const CACHE: String = "home/cache"
+
+// Two inputs of one member differ in their last letter.
+fn identity(name: String) -> Bytes {
+    let mut out = clone(b"one checker for all these members")
+    list.append(mut out, string.as_bytes(string.slice(name, 0, 1)))
+    take out
+}
+
+fn key(name: String) -> Bytes {
+    cache_auth.inline32_to_bytes(std.sha256.hash(string.as_bytes(name)))
+}
+
+fn lines(name: String, count: u64) -> Bytes {
+    let mut out = string.new()
+    for i in 0u64 .. count {
+        string.push(mut out, "\(i) of \(name)\n")
+    }
+    clone(string.as_bytes(out))
+}
+
+fn built(name: String) -> Bytes {
+    lines(name, 80)
+}
+
+// Every member shares the first page, so dropping one must keep it for the others.
+fn pages(name: String) -> List[Bytes] {
+    [lines("the library", 40), lines(string.slice(name, 0, 1), 20)]
+}
+
+fn bodies(name: String) -> List[check.CachedBody] {
+    [lines("a shared body", 8), lines("a body of \(name)", 8)]
+}
+
+fn parsed(name: String) -> List[Bytes] {
+    [lines("the parsed library", 10), lines("parsed \(name)", 10)]
+}
+
+fn scope() -> Bytes {
+    key("the results of commands")
+}
+
+fn result_of(name: String) -> Bytes {
+    lines("the result of \(name)", 10)
+}
+
+fn save(store: self_host.BuildCache, name: String) -> Result[(), String] waits {
+    let mut notes = ""
+    let mut timed = compile_stats.sections(false)
+    save_revision(
+        store,
+        identity(name),
+        "main",
+        Some((key(name), "shell", None, None, built(name))),
+        (pages(name), SessionRevision(bodies(name))),
+        None,
+        mut notes,
+        mut timed,
+    )?
+    let _ = self_host.cache_store(store, scope(), key(name), result_of(name))?
+    if notes != "" {
+        return Error("\(name) was not saved: \(notes)")
+    }
+    save_parse_cache(store, identity(name), check.UnitParseCache(pages: parsed(name)), mut timed)
+    Ok(())
+}
+
+// Whether the executable and the result of `name` are saved. Nothing saved may differ from what was built.
+fn answered(store: self_host.BuildCache, name: String) -> Result[bool, String] waits {
+    let mut timed = compile_stats.sections(false)
+    let codec: std.codec.Codec[List[check.CachedBody]] = std.codec.of()
+    let mut rows = revisions(store, identity(name), 0, mut timed)
+    for row in rows {
+        let Some((own, _, _, _, _)) = view row.output else {
+            return Error("a row of \(name) lost its executable")
+        }
+        let mut owner: Option[String] = None
+        for other in NAMES {
+            if key(other) == own && identity(other) == identity(name) {
+                owner = Some(clone(other))
+            }
+        }
+        let Some(owner) = owner else {
+            return Error("\(name) was given another member's row")
+        }
+        let want = pages(owner)
+        for i in 0u64 .. list.len(row.members) {
+            if let Some(page) = read_object(store, row.members[i]) && page != want[i] {
+                return Error("a page of \(owner) changed")
+            }
+        }
+        if let SessionPages(saved) = view row.pages {
+            if let Some(raw) = read_pages(store, saved) {
+                let decoded = std.codec.decode(codec, raw)
+                    ?=> |_| "the bodies of \(owner) do not decode"
+                if decoded != bodies(owner) {
+                    return Error("the bodies of \(owner) changed")
+                }
+            }
+        }
+    }
+    for page in load_parse_cache(store, identity(name)).pages {
+        let mut known = false
+        for other in NAMES {
+            known = known || identity(other) == identity(name) && list.contains(parsed(other), page)
+        }
+        if !known {
+            return Error("the parses of \(name) changed")
+        }
+    }
+    let found = self_host.cache_lookup_quiet(store, scope(), key(name))?
+    if let Some((body, _)) = view found && body != result_of(name) {
+        return Error("the result of \(name) changed")
+    }
+    match exact_artifact(store, mut rows, key(name)) {
+        Some((_, _, _, _, image)) => if image == built(name) {
+            Ok(option.is_some(found))
+        } else {
+            Error("the executable of \(name) changed")
+        },
+        None => Ok(false),
+    }
+}
+
+// Each build draws its own key, so the one that is published must serve all of them.
+fn opened(disk: Dir, seed: u64) -> Result[self_host.BuildCache, String] waits {
+    let launcher = Launcher(random: provide.random(seed))
+    let mut store = self_host.cache_open(disk, launcher, CACHE, None, true)?
+    store.shared = true
+    Ok(take store)
+}
+
+// A build asks first and saves when it had to build. One that finds a damaged file removes it,
+// and the next one writes it again.
+fn recovers(disk: Dir) -> Result[(), String] waits {
+    let store = opened(disk, 0)?
+    for _ in 0u64 .. 2 {
+        for name in NAMES {
+            if !answered(store, name)? {
+                save(store, name)?
+            }
+        }
+    }
+    for name in NAMES {
+        if !answered(store, name)? {
+            return Error("\(name) is never saved again")
+        }
+    }
+    Ok(())
+}
+
+type Build: send {
+    disk: Dir,
+    seed: u64,
+    capacity: Option[u64],
+    names: List[String],
+    asks: List[String],
+}
+
+fn builds(take job: Build) -> Result[(), String] waits {
+    let mut store = opened(job.disk, job.seed)?
+    if let Some(capacity) = job.capacity {
+        store.capacity = capacity
+    }
+    for i in 0u64 .. list.len(job.names) {
+        save(store, job.names[i])?
+        let _ = answered(store, job.asks[i])?
+    }
+    Ok(())
+}
+
+type Served: send {
+    image: std.sim.fs.Fs,
+    time: Clock,
+    port: core.Served[DirOp],
+    gates: Receiver[std.sim.fs.ServeGate],
+    tap: Sender[std.sim.world.Receipt],
+}
+
+fn serves(take job: Served) -> std.sim.fs.Fs waits {
+    let Served(
+        image: take image,
+        time,
+        port: take port,
+        gates: take gates,
+        tap: take tap,
+    ) = take job
+    let mut image = take image
+    let mut plan = std.sim.world.plan(0)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        time,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+fn named(at: Option[std.sim.fs.GateStop]) -> String {
+    match at {
+        Some(stop) => ", before \(stop.op) of \(stop.path)",
+        None => "",
+    }
+}
+
+// Two builds at once where no cache exists yet, stopped together before each of their writes, then
+// again with the power cut, which keeps only some of what no sync has made durable.
+@test
+fn stopped_saves_leave_a_cache_that_answers_as_an_empty_one(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let mut after = 0u64
+    let mut stopped = true
+    while stopped {
+        assert(after < 1000)
+        for cuts in [false, true] {
+            let (time, take hand) = provide.clock(0, 0)
+            let (disk, port) = provide.dir(bytes 262144)
+            let (
+                gate,
+                gates,
+            ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(1)
+            let (
+                tap,
+                receipts,
+            ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+            let (fired, heard): (Sender[bool], Receiver[bool]) = channel.new(1)
+            let server = task.spawn(
+                tasks,
+                bytes 16777216,
+                Served(
+                    image: std.sim.fs.new(),
+                    time,
+                    port: take port,
+                    gates: take gates,
+                    tap: take tap,
+                ),
+                serves,
+            )
+            result
+                .unwrap(channel.send(
+                gate,
+                ArmStop(after: after, scope: WriteOrBarrier, fired: take fired),
+            ))
+            let left = task.spawn(
+                tasks,
+                bytes 16777216,
+                Build(disk, seed: 1, capacity: None, names: ["a1", "a2"], asks: ["b1", "a1"]),
+                builds,
+            )
+            let right = task.spawn(
+                tasks,
+                bytes 16777216,
+                Build(disk, seed: 2, capacity: None, names: ["b1", "c1"], asks: ["a1", "a2"]),
+                builds,
+            )
+            let first = task.join(take left) ?=> |_| "a build crashed"
+            let second = task.join(take right) ?=> |_| "a build crashed"
+            drop(take disk)
+            let mut image = task.join(take server) ?=> |_| "the disk crashed"
+            let at = std.sim.fs.stopped_at(image)
+            stopped = option.is_some(at)
+            if !stopped {
+                first?
+                second?
+            }
+            if cuts {
+                let mut cut = std.sim.world.plan(after)
+                std.sim.fs.crash(mut image, mut cut)
+            }
+            let (
+                again,
+                take server,
+            ) = std.sim.fs.mount(tasks, time, take image, 262144, bytes 16777216)
+            if let Error(why) = recovers(again) {
+                return Error("stopped at \(after), power cut \(cuts): \(why)\(named(at))")
+            }
+            drop(take again)
+            let _ = task.join(take server) ?=> |_| "the disk crashed"
+            drop(take hand)
+        }
+        after += 1
+    }
+    Ok(())
+}
+
+fn saved_files(disk: Dir, at: String, mut out: List[String]) waits {
+    for entry in some_entries(disk, Some(clone(at)), int.U64_MAX) {
+        let path = "\(at)/\(entry.name)"
+        if entry.folder {
+            saved_files(disk, take path, mut out)
+        } else {
+            list.push(mut out, take path)
+        }
+    }
+}
+
+fn damaged(disk: Dir, files: List[String], i: u64, damage: u64) -> Result[(), String] waits {
+    let good = self_host.read_regular_bounded(disk, files[i], 1048576)?
+    let mut bad: Bytes = []
+    match damage {
+        0 => {},
+        1 => list.append(mut bad, list.slice(good, 0, list.len(good) / 2)),
+        2 => {
+            list.append(mut bad, good)
+            let middle = list.len(bad) / 2
+            bad[middle] = bad[middle] ^ 1
+        },
+        _ => {
+            let other = files[(i + 1) % list.len(files)]
+            bad = self_host.read_regular_bounded(disk, other, 1048576)?
+        },
+    }
+    std.file.write(disk, files[i], bad) ?=> |_| "cannot damage \(files[i])"
+    Ok(())
+}
+
+// Each file of the packs in turn is emptied, cut in half, changed in one byte, and given the
+// whole contents of another file, whose own seal is good.
+@test
+fn a_damaged_or_exchanged_file_is_never_an_answer(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let mut i = 0u64
+    let mut count = 1u64
+    while i < count {
+        for damage in 0u64 .. 4 {
+            let (
+                disk,
+                take server,
+            ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 16777216)
+            recovers(disk)?
+            let mut files: List[String] = []
+            saved_files(disk, "\(CACHE)/packs", mut files)
+            count = list.len(files)
+            assert(count > 8)
+            damaged(disk, files, i, damage)?
+            if let Error(why) = recovers(disk) {
+                return Error("damage \(damage) of \(files[i]): \(why)")
+            }
+            drop(take disk)
+            let _ = task.join(take server) ?=> |_| "the disk crashed"
+        }
+        i += 1
+    }
+    drop(take hand)
+    Ok(())
+}
+
+// Four builds at once in a cache with room for one to three of their rows, so that each save drops
+// rows whose pages the others still use.
+@test
+fn saves_at_once_keep_every_file_their_index_names(tasks: Tasks) -> Result[(), String] waits {
+    let (time, take hand) = provide.clock(0, 0)
+    let (
+        disk,
+        take server,
+    ) = std.sim.fs.mount(tasks, time, std.sim.fs.new(), 262144, bytes 67108864)
+    let capacity = 24000u64
+    let mut running: List[Task[Result[(), String]]] = []
+    for i in 0u64 .. 4 {
+        let names: List[String] = [clone(NAMES[i]), clone(NAMES[(i + 1) % 4]), clone(NAMES[i])]
+        let asks: List[
+            String,
+        ] = [clone(NAMES[(i + 2) % 4]), clone(NAMES[i]), clone(NAMES[(i + 3) % 4])]
+        let job = Build(
+            disk,
+            seed: i + 1,
+            capacity: Some(capacity),
+            names: take names,
+            asks: take asks,
+        )
+        list.push(mut running, task.spawn(tasks, bytes 16777216, take job, builds))
+    }
+    while let Some(take build) = list.pop(mut running) {
+        let done = task.join(take build) ?=> |_| "a build crashed"
+        done?
+    }
+    let mut store = opened(disk, 0)?
+    store.capacity = capacity
+    let mut timed = compile_stats.sections(false)
+    let (_, rows) = read_index(store, true, mut timed)
+    assert(!list.is_empty(rows) && list.len(rows) < 4)
+    let mut live: Map[String, bool] = map.new()
+    let parses = option.unwrap(read_parse_index(store))
+    let mut used = charge_parses(mut live, parses)
+    for row in rows {
+        used += charge_revision(mut live, row)
+    }
+    assert(used <= capacity / STORE_SHARE)
+    map.insert(mut live, INDEX_NAME, true)
+    map.insert(mut live, PARSE_INDEX, true)
+    let at = history_rel(store)
+    for (name, _) in live {
+        if result.is_err(host.stat(disk, "\(at)/\(name)")) {
+            return Error("\(name) is named and gone")
+        }
+    }
+    let mut files: List[String] = []
+    saved_files(disk, clone(at), mut files)
+    for file in files {
+        if !map.contains(live, string.slice(file, string.byte_len(at) + 1, string.byte_len(file))) {
+            return Error("\(file) is left and not named")
+        }
+    }
+    drop(take hand)
+    let _ = server
+    Ok(())
+}
