@@ -130,6 +130,12 @@ Every plan chooses one `stdout_sink`. Use `fresh-file` for a new regular file ea
 and truncation happen before timing. Output filters write elsewhere. Each run records the
 destination and file identity. A window with mixed destinations or unexpected file reuse is void.
 
+With `discard`, each invocation first runs separately on a copy of the same working
+directory with the same command, environment and input. Only after the complete nonempty
+output matches `want` does the measured process write to the null device. The reported
+output size comes from the check. The transcript pairs each check with the plan digest,
+arm and run number. Use a file destination for `report` or `words` cases.
+
 The first arm is the parent. `landed` is a Unix time and is left out for a commit
 that has not landed. `want` comes from an independent answer, not from an arm. Without it every
 run must print what the parent's first run printed. These cases are exploratory.
