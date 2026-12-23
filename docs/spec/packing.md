@@ -487,7 +487,9 @@ that path. A repeated path is refused. `module` is the module path that declares
 the export and `export` is its name there. `source_limit` bounds the summed UTF-8
 length of the texts. A request over it returns `Refused(Limit(Input))` before any
 worker starts. The guest declares no dependency: its imports resolve only to
-packages in the closure.
+packages in the closure and to `std`. A guest can name any `std` module. The worker
+checks the guest with the modules it names and those they reach, from the `std` of
+its own toolchain. This grants nothing: the rules below still decide what runs.
 
 **Shared types.** The `abi` argument is the checker-produced
 `compiler.ExportAbi[F]` from `compiler.export_abi()`. It pins the closed PACK-14
