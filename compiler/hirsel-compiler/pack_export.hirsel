@@ -368,7 +368,18 @@ pub fn guest_graph(
     paths: List[String],
     entry: u32,
 ) -> Result[GuestGraph, GuestIssue] {
-    walk_guest(m, c, item_ends(m), paths, entry, false, false, ir.empty_list())
+    walk_guest(m, c, item_ends(m), paths, entry, false, false, false, ir.empty_list())
+}
+
+/// The graph of an evaluated guest. A described function that nothing calls
+/// joins the adapters without its body.
+pub fn evaluated_graph(
+    m: source.syntax.Module,
+    c: check.Checked,
+    paths: List[String],
+    entry: u32,
+) -> Result[GuestGraph, GuestIssue] {
+    walk_guest(m, c, item_ends(m), paths, entry, false, false, true, ir.empty_list())
 }
 
 // Only the projected core declarations have native cell operations.
@@ -394,6 +405,7 @@ pkg fn walk_guest(
     entry: u32,
     normal: bool,
     program: bool,
+    lazy: bool,
     drops: List[u32],
 ) -> Result[GuestGraph, GuestIssue] {
     if int.widen(entry) >= list.len(m.functions) {
@@ -419,6 +431,10 @@ pkg fn walk_guest(
     let mut initialized: Map[u32, bool] = map.new()
     let mut initializers: List[(u64, u64)] = ir.empty_list()
     let mut place: Option[PlaceExport] = None
+    // Bodies known only by descriptor wait here until some code turns a
+    // descriptor of their exact type into a callable value.
+    let mut called: Map[u32, bool] = map.new()
+    let mut waiting: Map[u32, List[GuestNode]] = map.new()
     // A resource the walk reaches only as a value it drops, never one it
     // constructs, is named by layout measurement and walked from the entry.
     for r in drops {
@@ -584,6 +600,7 @@ pkg fn walk_guest(
                     }
                 }
                 if kind == check.FUNCTION && c.kind[j] == check.CONSTANT && !c.constant[j] {
+                    let known = list.len(initializers)
                     initializer_calls(
                         m,
                         c,
@@ -596,6 +613,17 @@ pkg fn walk_guest(
                         c.target[j],
                         c.types[j],
                     )
+                    for k in known .. list.len(initializers) {
+                        let (first, last) = initializers[k]
+                        for at in first .. last + 1 {
+                            if lazy {
+                                wake_called(m, c, at, mut called, mut waiting, mut queue)
+                            }
+                        }
+                    }
+                }
+                if lazy && kind == check.CLOSURE {
+                    wake_called(m, c, j, mut called, mut waiting, mut queue)
                 }
                 if c.kind[j] != kind {
                     continue
@@ -636,11 +664,16 @@ pkg fn walk_guest(
                     continue
                 }
                 if kind == check.FUNCTION_VALUE {
+                    let mut held = false
                     let ty = if let types.StaticFnOf(ft) = c.tys[int.widen(c.types[j])] {
+                        held = lazy
                         describe(mut described, mut descriptors, target, ft)
                         ft
                     } else {
                         c.types[j]
+                    }
+                    if lazy && !held {
+                        wake(ty, mut called, mut waiting, mut queue)
                     }
                     let key = (target, ty)
                     if let Some(_) = ir.map_get(named, key) {
@@ -648,17 +681,21 @@ pkg fn walk_guest(
                     }
                     ir.map_insert(mut named, key, true)
                     ir.push(mut adapters, key)
-                    ir.push(
-                        mut queue,
-                        GuestNode(
-                            function: target,
-                            adapter: ty,
-                            lifted: check.NONE,
-                            ordinal: 0,
-                            record: check.NONE,
-                            parent: parent,
-                        ),
+                    let node = GuestNode(
+                        function: target,
+                        adapter: ty,
+                        lifted: check.NONE,
+                        ordinal: 0,
+                        record: check.NONE,
+                        parent: parent,
                     )
+                    if held && ir.map_get(called, ty) == None {
+                        let mut nodes = option.unwrap_or(map.remove(mut waiting, ty), ir.empty_list())
+                        ir.push(mut nodes, node)
+                        ir.map_insert(mut waiting, ty, take nodes)
+                    } else {
+                        ir.push(mut queue, node)
+                    }
                 } else {
                     enqueue_body(mut queue, mut seen, target, parent)
                     if program
@@ -695,6 +732,47 @@ fn describe(mut seen: Map[(u32, u32), bool], mut items: List[(u32, u32)], target
     if ir.map_get(seen, key) == None {
         ir.map_insert(mut seen, key, true)
         ir.push(mut items, key)
+    }
+}
+
+// `code.callable` is the one way from a descriptor to a call, and a descriptor
+// keeps the exact type it was made with.
+fn wake_called(
+    m: source.syntax.Module,
+    c: check.Checked,
+    j: u64,
+    mut called: Map[u32, bool],
+    mut waiting: Map[u32, List[GuestNode]],
+    mut queue: List[GuestNode],
+) {
+    if c.kind[j] != check.CODE_CALLABLE {
+        return
+    }
+    if let source.syntax.Call(
+        args: args,
+        ..,
+    ) = source.syntax.expr(m, source.syntax.ExprId(index: ir.narrow(j))) && args.len == 1 {
+        let from = c.types[int.widen(m.args[check.low(args)].value.index)]
+        if let types.StaticFnOf(ty) = c.tys[int.widen(from)] {
+            wake(ty, mut called, mut waiting, mut queue)
+        }
+    }
+}
+
+fn wake(
+    ty: u32,
+    mut called: Map[u32, bool],
+    mut waiting: Map[u32, List[GuestNode]],
+    mut queue: List[GuestNode],
+) {
+    if ir.map_get(called, ty) != None {
+        return
+    }
+    ir.map_insert(mut called, ty, true)
+    if let Some(take nodes) = map.remove(mut waiting, ty) {
+        for node in nodes {
+            ir.push(mut queue, node)
+        }
     }
 }
 

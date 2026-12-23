@@ -526,11 +526,18 @@ names the offending function and the calls that reach it. Nothing of a refused
 guest runs.
 
 `I` and `O` may be any codec type, but the worker doesn't build every one yet. It
-builds `bool`, `char`, the integer and float types, `()` and `String`. A guest whose
-input or result is or contains anything else, such as `Bytes`, a tuple, `Option`,
-`Result`, `List`, `Inline`, `Map`, a record or a sum, is refused with a `PROG-6`
-diagnostic at the export. Code in the guest that the worker doesn't build, such as a
-list literal, gets that diagnostic at its own expression.
+builds `bool`, `char`, the integer and float types, `()`, `String`, `Bytes`, and
+tuples, `Option`, `Result`, `List`, records and sums of those. A guest whose input or
+result is or contains a `Map` or an `Inline` is refused with a `PROG-6` diagnostic at
+the export that names the type. Code in the guest that the worker doesn't build gets
+that diagnostic at its own expression, with the operation or the type it can't build:
+`list.slice` of a list other than `Bytes`, and assignment to a list element that isn't an
+integer or a `bool`, are two.
+
+A guest's storage lasts until its call ends. A list that the guest drops, or one that a
+larger copy replaces, still counts against `byte_limit`: a list of three `u64` values
+takes 24 bytes and a list of one short interpolated text about 32, so a loop that makes
+one a turn fills 1 MiB in about 43,000 or 32,000 turns.
 
 The adapter decodes the input and runs the export on the executor that runs
 validation hooks, under `step_limit`, `byte_limit` and that executor's activation

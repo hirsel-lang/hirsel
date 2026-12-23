@@ -5,7 +5,104 @@ pub type BindingIssue =
     | Denied(site: source.lex.Span, cause: String)
     | Unbuilt(pack_export.Unbuilt)
     | Adapter
-    | Lower(site: Option[source.lex.Span], export: source.lex.Span, cause: Issue)
+    // `part` names the operation or the type that has no guest form.
+    | Lower(site: Option[source.lex.Span], export: source.lex.Span, part: String, cause: Issue)
+
+// Whether an assignment writes to the place `x` or to a part of it.
+fn assigned(m: source.syntax.Module, x: u32) -> bool {
+    for st in m.stmts {
+        let source.syntax.Assign(target: whole, ..) = st else {
+            continue
+        }
+        let mut at = whole
+        loop {
+            if at.index == x {
+                return true
+            }
+            at = match source.syntax.expr(m, at) {
+                source.syntax.Index(base: b, ..) => b,
+                source.syntax.Field(base: b, ..) => b,
+                _ => break,
+            }
+        }
+    }
+    false
+}
+
+// The operation an expression spells, or else the type of its value.
+fn refused_part(m: source.syntax.Module, c: check.Checked, cause: Issue) -> String {
+    let t = match cause {
+        Expression(x) => {
+            if let source.syntax.Call(
+                callee: f,
+                ..,
+            ) = source.syntax.expr(m, source.syntax.ExprId(index: x)) {
+                let span = source.syntax.expr_span(m, f)
+                let start: u64 = int.widen(span.start)
+                let text = ir.slice_list(m.source, start, start + int.widen(span.len))
+                if let Some(name) = string.view_utf8(text) && list.len(text) <= 64 {
+                    return ir.cat3("`", name, "`")
+                }
+            }
+            let t = c.types[int.widen(x)]
+            if int.widen(t) < list.len(c.tys) && assigned(m, x) {
+                return ir.cat3("assignment to an element of type `", types.type_text(m, c.tys, t), "`")
+            }
+            t
+        }
+        Layout(t) => t,
+        _ => return "this code",
+    }
+    if int.widen(t) >= list.len(c.tys) {
+        return "this code"
+    }
+    ir.cat3("a value of type `", types.type_text(m, c.tys, t), "`")
+}
+
+// A map or a fixed array has no form in a guest's arguments or result.
+fn unframed(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    mut seen: Map[u32, bool],
+) -> Option[u32] {
+    if ir.map_get(seen, t) != None {
+        return None
+    }
+    ir.map_insert(mut seen, t, true)
+    let parts: List[u32] = match c.tys[int.widen(t)] {
+        types.MapOf(..) | types.InlineOf(..) => return Some(t),
+        types.ListOf(x) | types.OptionOf(x) => [x],
+        types.ResultOf(ok: a, err: b) => [a, b],
+        types.TupleOf(..) => types.items(c.tys, t),
+        types.RecordOf(r) => kept_types(c, m.records[int.widen(r)].fields),
+        types.SumOf(s) => {
+            let mut all: List[u32] = ir.empty_list()
+            let cases = m.sums[int.widen(s)].variants
+            for v in check.low(cases) .. check.high(cases) {
+                for x in kept_types(c, m.variants[v].fields) {
+                    ir.push(mut all, x)
+                }
+            }
+            take all
+        }
+        _ => ir.empty_list(),
+    }
+    for part in parts {
+        if let Some(found) = unframed(m, c, part, mut seen) {
+            return Some(found)
+        }
+    }
+    None
+}
+
+fn kept_types(c: check.Checked, fields: source.syntax.Range) -> List[u32] {
+    let mut out: List[u32] = ir.empty_list()
+    for k in check.low(fields) .. check.high(fields) {
+        ir.push(mut out, c.field_ty[k])
+    }
+    take out
+}
 
 // Package names can themselves contain slashes. The module starts at the
 // first slash after the package major, as in fixture.test/guest@1/guest.
@@ -97,6 +194,17 @@ fn adapter_entry(
     Ok(entry)
 }
 
+fn lowered(
+    m: source.syntax.Module,
+    c: check.Checked,
+    site: Option[source.lex.Span],
+    export: source.lex.Span,
+    take cause: Issue,
+) -> BindingIssue {
+    let part = refused_part(m, c, cause)
+    Lower(site: site, export: export, part: take part, cause: take cause)
+}
+
 /// Bind the public PACK-14 selection to the checked submission adapter before
 /// emitting the closed section with the caller's complete artifact identity.
 pub fn bound_guest(
@@ -120,6 +228,16 @@ pub fn bound_guest(
     if d.visibility != source.syntax.PUBLIC || w.signature != pin {
         return Error(Pin(site: Some(d.site), declared: Some(ir.dup(w.spelling))))
     }
+    let sig = view c.signatures[int.widen(w.function)]
+    let mut seen: Map[u32, bool] = map.new()
+    for t in sig.params {
+        if let Some(bad) = unframed(m, c, t, mut seen) {
+            return Error(lowered(m, c, None, d.site, Layout(bad)))
+        }
+    }
+    if let Some(bad) = unframed(m, c, sig.result, mut seen) {
+        return Error(lowered(m, c, None, d.site, Layout(bad)))
+    }
     let run = adapter_entry(m, c, paths, unit, w.function, adapter)?
     match guest(m, c, paths, run, artifact) {
         Ok(take image) => Ok(take image),
@@ -130,7 +248,7 @@ pub fn bound_guest(
             } else {
                 None
             }
-            Error(Lower(site: site, export: d.site, cause: take e))
+            Error(lowered(m, c, site, d.site, take e))
         }
     }
 }
