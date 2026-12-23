@@ -457,3 +457,181 @@ fn check_expr_layout(m: source.syntax.Module, c: Ctx, t: u32, at: u32) -> Result
         _ => Ok(()),
     }
 }
+
+fn unary(
+    m: source.syntax.Module,
+    mut c: Ctx,
+    e: source.syntax.ExprId,
+    op: u8,
+    x: source.syntax.ExprId,
+    t: u32,
+    want: u32,
+) -> Result[u32, Refusal] {
+    let got = if op == source.syntax.NEG {
+        match source.syntax.expr(m, x) {
+            Literal(token: lt) => {
+                if source.syntax.token(m, lt).kind == source.lex.INTEGER {
+                    let ty = literal(m, mut c, e, lt, want, true)?
+                    if !types.is_signed(ty) {
+                        return Error(refuse(m, t, "LANG-21", "negation of an unsigned number"))
+                    }
+                    let _ = set(mut c, x, ty)
+                    return Ok(set(mut c, e, ty))
+                }
+            }
+            _ => {}
+        }
+        let ty = expr(
+            m,
+            mut c,
+            x,
+            if types.is_integer(want) || types.is_float(want) {
+                want
+            } else {
+                types.NO_TYPE
+            },
+        )?
+        if ty == types.NEVER {
+            types.NEVER
+        } else if types.is_float(ty) {
+            if is_constant(c, x) {
+                fold(mut c, e, float_negate(float_width(ty), bits_of(c, x)))
+            }
+            ty
+        } else {
+            if !types.is_signed(ty) {
+                return Error(refuse(m, t, "LANG-21", "negation needs a signed operand"))
+            }
+            if is_constant(c, x) {
+                let Some(v) = evaluate(source.syntax.SUB, ty, 0, bits_of(c, x)) else {
+                    if c.folding == SKIPPABLE { return Ok(set(mut c, e, ty)) }
+                    let at = spanning(m, source.syntax.token(m, t).span.start, x)
+                    return Error(operation_refusal(m, c, at, source.syntax.SUB, ty, 0, bits_of(c, x)))
+                }
+                fold(mut c, e, v)
+            }
+            ty
+        }
+    } else if op == source.syntax.NOT {
+        let ty = truth(m, mut c, x)?
+        if is_constant(c, x) {
+            fold(mut c, e, 1 - bits_of(c, x))
+        }
+        ty
+    } else if op == source.syntax.INVERT {
+        let ty = expr(
+            m,
+            mut c,
+            x,
+            if types.is_integer(want) || integer_vector(c, want) {
+                want
+            } else {
+                types.NO_TYPE
+            },
+        )?
+        if !types.is_integer(ty) && !integer_vector(c, ty) {
+            return Error(refuse(m, t, "LANG-21", "`~` needs an integer operand"))
+        }
+        if is_constant(c, x) {
+            fold(mut c, e, bits_of(c, x) ^ invert_mask(ty))
+        }
+        ty
+    } else {
+        return Error(refuse(m, t, "LANG-21", "operator outside the subset"))
+    }
+    expect(m, c, e, got, want)?
+    Ok(set(mut c, e, got))
+}
+
+// A callable's signature mentions its input and result types without storing them.
+// Follow each parameter through nested fields, stopping cycles at the same parameter.
+fn stored_argument(
+    m: source.syntax.Module,
+    unit: u32,
+    id: source.syntax.TypeId,
+    param: u32,
+    mut path: List[u32],
+) -> bool {
+    let args = match source.syntax.type_expr_of(m, id) {
+        Named(name: n, args: a) => {
+            if a.len == 0 {
+                return same_name(m, n, param)
+            }
+            a
+        }
+        Qualified(args: a, ..) | TupleType(items: a, ..) => a,
+        _ => return false,
+    }
+    for k in low(args) .. high(args) {
+        if !stored_argument(m, unit, m.type_args[k], param, mut path) {
+            continue
+        }
+        let Some((u, n, _)) = named_in(m, unit, id) else {
+            return true
+        }
+        if listed(" List Option Result Map Deque Inline Columns Box Rc Arc Shared ", token_text(m, n)) {
+            return true
+        }
+        let at = k - low(args)
+        if let Some(a) = generic_alias(m, u, n, args.len) {
+            let alias = m.aliases[int.widen(a)]
+            let name = m.generics[low(alias.generics) + at].name
+            if on_path(path, name) {
+                continue
+            }
+            ir.push(mut path, name)
+            let used = stored_argument(m, alias.unit, alias.ty, name, mut path)
+            let _ = ir.pop(mut path)
+            if used {
+                return true
+            }
+        } else if let Some(r) = record_in(m, u, n) {
+            if stored_parameter(m, GENERIC_RECORD, r, at, mut path) {
+                return true
+            }
+        } else if let Some(x) = sum_in(m, u, n) {
+            if stored_parameter(m, GENERIC_SUM, x, at, mut path) {
+                return true
+            }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn stored_parameter(
+    m: source.syntax.Module,
+    kind: u8,
+    template: u32,
+    at: u64,
+    mut path: List[u32],
+) -> bool {
+    let g = generics_of(m, kind, template)
+    if at >= int.widen(g.len) {
+        return true
+    }
+    let param = m.generics[low(g) + at].name
+    if on_path(path, param) {
+        return false
+    }
+    ir.push(mut path, param)
+    let i: u64 = int.widen(template)
+    let mut used = false
+    if kind == GENERIC_RECORD {
+        let r = m.records[i]
+        for j in low(r.fields) .. high(r.fields) {
+            used = used || stored_argument(m, r.unit, m.fields[j].ty, param, mut path)
+        }
+    } else {
+        let x = m.sums[i]
+        for j in low(x.variants) .. high(x.variants) {
+            let fs = m.variants[j].fields
+            for k in low(fs) .. high(fs) {
+                used = used || stored_argument(m, x.unit, m.fields[k].ty, param, mut path)
+            }
+        }
+    }
+    let _ = ir.pop(mut path)
+    used
+}

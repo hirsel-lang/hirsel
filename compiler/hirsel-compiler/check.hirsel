@@ -452,9 +452,11 @@ pub type Ctx {
     in_test: bool, in_kernel: bool, in_finalizer: bool,
     folding: u8,
     loops: u64,
-    // Per enclosing loop: break type so far and expected break type.
+    // Per enclosing loop or labeled block: break type so far, expected break type, label token, and kind (0=loop, 1=while/for, 2=block).
     breaks: List[u32],
     break_want: List[u32],
+    break_labels: List[u32],
+    break_kind: List[u8],
     lifted: List[Lifted],
     lifted_sigs: List[Signature],
     called: List[(u32, u32)],
@@ -724,6 +726,9 @@ fn resolve_unbounded(
                     return Error(refuse(m, n, "LANG-12", "Map takes two type arguments"))
                 }
                 map_arguments(m, a)?
+                if mentions_view(m, args[0]) || mentions_view(m, args[1]) {
+                    return Error(refuse(m, n, "OWN-19", "a scoped value is not a collection element"))
+                }
                 let k = resolve_type(m, mut c, unit, args[0])?
                 let v = resolve_type(m, mut c, unit, args[1])?
                 return map_type(m, mut c, type_token(m, args[0]), k, v)
@@ -811,6 +816,58 @@ fn inline_length(
     }
 }
 
+fn push_break(
+    m: source.syntax.Module, mut c: Ctx, label: u32, kind: u8, init_ty: u32, want_ty: u32,
+) -> Result[(), Refusal] {
+    if label != source.syntax.NO_TOKEN {
+        for existing in c.break_labels {
+            if existing != source.syntax.NO_TOKEN && same_name(m, existing, label) {
+                return Error(refuse(m, label, "LANG-15", "label shadows an enclosing active label"))
+            }
+        }
+    }
+    if kind != 2 { c.loops += 1 }
+    ir.push(mut c.breaks, init_ty)
+    ir.push(mut c.break_want, want_ty)
+    ir.push(mut c.break_labels, label)
+    ir.push(mut c.break_kind, kind)
+    Ok(())
+}
+
+fn pop_break(mut c: Ctx) -> u32 {
+    let kind = option.unwrap_or(ir.pop(mut c.break_kind), 0)
+    if kind != 2 { c.loops -= 1 }
+    let _ = ir.pop(mut c.break_labels)
+    let _ = ir.pop(mut c.break_want)
+    option.unwrap_or(ir.pop(mut c.breaks), types.UNIT)
+}
+
+fn find_break(
+    m: source.syntax.Module, c: Ctx, label: u32, is_continue: bool, t: u32,
+) -> Result[u64, Refusal] {
+    let n = list.len(c.breaks)
+    if label == source.syntax.NO_TOKEN {
+        for k in 0u64 .. n {
+            let i = n - 1 - k
+            if c.break_kind[i] != 2 {
+                return Ok(i)
+            }
+        }
+        return Error(refuse(m, t, "LANG-15", if is_continue { "`continue` outside a loop" } else { "`break` outside a loop" }))
+    }
+    for k in 0u64 .. n {
+        let i = n - 1 - k
+        let existing = c.break_labels[i]
+        if existing != source.syntax.NO_TOKEN && same_name(m, existing, label) {
+            if is_continue && c.break_kind[i] == 2 {
+                return Error(refuse(m, t, "LANG-15", "`continue` cannot target a block label"))
+            }
+            return Ok(i)
+        }
+    }
+    Error(refuse(m, label, "LANG-15", "unknown label"))
+}
+
 fn local_of(m: source.syntax.Module, c: Ctx, t: u32) -> Option[u32] {
     let n = list.len(c.scope.names)
     for k in 0u64 .. n {
@@ -850,7 +907,7 @@ pub fn token_of(m: source.syntax.Module, e: source.syntax.ExprId) -> u32 {
         For(token: t, ..) => t,
         Interval(token: t, ..) => t,
         Break(token: t, ..) => t,
-        Continue(token: t) => t,
+        Continue(token: t, ..) => t,
         Try(token: t, ..) => t,
         TryMap(token: t, ..) => t,
         Match(token: t, ..) => t,
@@ -1156,7 +1213,23 @@ fn infer_bare(
                 }
             }
         }
-        Block(stmts: stmts, tail: tail, token: t) => block(m, mut c, t, stmts, tail, want)?,
+        Block(stmts: stmts, tail: tail, label: lbl, token: t) => {
+            if lbl == source.syntax.NO_TOKEN {
+                block(m, mut c, t, stmts, tail, want)?
+            } else {
+                push_break(m, mut c, lbl, 2, types.NEVER, want)?
+                let bt = block(m, mut c, t, stmts, tail, want)?
+                let broke = pop_break(mut c)
+                if broke == types.NEVER {
+                    bt
+                } else if bt == types.NEVER {
+                    broke
+                } else {
+                    expect(m, c, e, bt, broke)?
+                    broke
+                }
+            }
+        }
         StepBound(size: s, body: b, token: t, ..) => {
             c.kind[int.widen(e.index)] = STEP_BOUND
             bound(m, mut c, s, b, t, want, ok_hint, true)?
@@ -1194,36 +1267,28 @@ fn infer_bare(
             }
             types.NEVER
         }
-        Loop(body: b, limit: n, token: t) => {
+        Loop(body: b, limit: n, label: lbl, token: t) => {
             loop_limit(m, mut c, n, b, None, t)?
-            c.loops += 1
-            ir.push(mut c.breaks, types.NEVER)
-            ir.push(mut c.break_want, want)
+            push_break(m, mut c, lbl, 0, types.NEVER, want)?
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
-            c.loops -= 1
-            let _ = ir.pop(mut c.break_want)
-            let Some(broke) = ir.pop(mut c.breaks) else {
-                return Error(refuse(m, token_of(m, e), "LANG-15", "loop nesting"))
-            }
-            broke
+            pop_break(mut c)
         }
-        While(condition: x, body: b, limit: n, token: t) => {
+        While(condition: x, body: b, limit: n, label: lbl, token: t) => {
             loop_limit(m, mut c, n, b, Some(x), t)?
             truth(m, mut c, x)?
-            c.loops += 1
-            ir.push(mut c.breaks, types.UNIT)
-            ir.push(mut c.break_want, types.UNIT)
+            push_break(m, mut c, lbl, 1, types.UNIT, types.UNIT)?
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
-            c.loops -= 1
-            let _ = ir.pop(mut c.breaks)
-            let _ = ir.pop(mut c.break_want)
+            let _ = pop_break(mut c)
             types.UNIT
         }
-        For(pattern: pt, iter: it, body: b, token: t) => {
+        For(pattern: pt, iter: it, body: b, label: lbl, token: t) => {
             let ty = match source.syntax.expr(m, it) {
                 Interval(low: lo, high: hi, ..) => {
+                    if untyped(m, lo) && untyped(m, hi) {
+                        return Error(refuse(m, t, "LANG-11", "range bounds need an integer type"))
+                    }
                     let ty = operands(m, mut c, lo, hi, types.NO_TYPE, t)?
                     if !types.is_integer(ty) {
                         return Error(refuse(m, t, "LANG-16", "a range needs integer bounds"))
@@ -1256,27 +1321,23 @@ fn infer_bare(
             let mark = list.len(c.scope.names)
             let frozen = !spelled(m, t + 1, "take") && freeze(m, mut c, it)
             patterns.binding(m, mut c, pt, ty, t)?
-            c.loops += 1
-            ir.push(mut c.breaks, types.UNIT)
-            ir.push(mut c.break_want, types.UNIT)
+            push_break(m, mut c, lbl, 1, types.UNIT, types.UNIT)?
             let bt = expr(m, mut c, b, types.UNIT)?
             expect(m, c, b, bt, types.UNIT)?
             if frozen {
                 let _ = ir.pop(mut c.frozen)
             }
-            c.loops -= 1
-            let _ = ir.pop(mut c.breaks)
-            let _ = ir.pop(mut c.break_want)
+            let _ = pop_break(mut c)
             ir.truncate(mut c.scope.names, mark)
             ir.truncate(mut c.scope.locals, mark)
             types.UNIT
         }
         Interval(token: t, ..) => return Error(refuse(m, t, "LANG-16", "a range is only a `for` bound")),
-        Break(value: v, token: t) => {
-            if c.loops == 0 {
-                return Error(refuse(m, t, "LANG-15", "`break` outside a loop"))
+        Break(label: lbl, value: v, token: t) => {
+            let top = find_break(m, c, lbl, false, t)?
+            if c.break_kind[top] == 1 && v != None {
+                return Error(refuse(m, t, "LANG-15", "`break` with a value is only allowed in `loop` or a labeled block"))
             }
-            let top = list.len(c.breaks) - 1
             let vt = match v {
                 Some(x) => {
                     let hint = c.break_want[top]
@@ -1294,25 +1355,21 @@ fn infer_bare(
             }
             types.NEVER
         }
-        Continue(token: t) => {
-            if c.loops == 0 {
-                return Error(refuse(m, t, "LANG-15", "`continue` outside a loop"))
-            }
+        Continue(label: lbl, token: t) => {
+            let _ = find_break(m, c, lbl, true, t)?
             types.NEVER
         }
         Try(value: v, token: t) => {
             let optional = types.option_of(c.tys, c.result) != None
-            let hint = if want == types.NO_TYPE || want == types.NEVER {
-                types.NO_TYPE
-            } else if optional {
-                opt_of(mut c, want)
+            let hint = if want == types.NEVER { types.NO_TYPE } else { want }
+            let vt = if !optional {
+                success_input(m, mut c, v, hint)?
+            } else if hint == types.NO_TYPE {
+                option_input(m, mut c, v, hint)?
             } else {
-                match types.result_parts(c.tys, c.result) {
-                    Some((_, ferr)) => res_of(mut c, want, ferr),
-                    None => types.NO_TYPE,
-                }
+                let wrapped = opt_of(mut c, hint)
+                option_input(m, mut c, v, wrapped)?
             }
-            let vt = if optional { option_input(m, mut c, v, hint)? } else { expr(m, mut c, v, hint)? }
             match types.option_of(c.tys, vt) {
                 Some(inner) => {
                     if !optional {
@@ -1499,91 +1556,6 @@ fn literal_value(
         literal(m, mut c, e, t, want, false)?
     }
     Ok(ty)
-}
-
-fn unary(
-    m: source.syntax.Module,
-    mut c: Ctx,
-    e: source.syntax.ExprId,
-    op: u8,
-    x: source.syntax.ExprId,
-    t: u32,
-    want: u32,
-) -> Result[u32, Refusal] {
-    let got = if op == source.syntax.NEG {
-        match source.syntax.expr(m, x) {
-            Literal(token: lt) => {
-                if source.syntax.token(m, lt).kind == source.lex.INTEGER {
-                    let ty = literal(m, mut c, e, lt, want, true)?
-                    if !types.is_signed(ty) {
-                        return Error(refuse(m, t, "LANG-21", "negation of an unsigned number"))
-                    }
-                    let _ = set(mut c, x, ty)
-                    return Ok(set(mut c, e, ty))
-                }
-            }
-            _ => {}
-        }
-        let ty = expr(
-            m,
-            mut c,
-            x,
-            if types.is_integer(want) || types.is_float(want) {
-                want
-            } else {
-                types.NO_TYPE
-            },
-        )?
-        if ty == types.NEVER {
-            types.NEVER
-        } else if types.is_float(ty) {
-            if is_constant(c, x) {
-                fold(mut c, e, float_negate(float_width(ty), bits_of(c, x)))
-            }
-            ty
-        } else {
-            if !types.is_signed(ty) {
-                return Error(refuse(m, t, "LANG-21", "negation needs a signed operand"))
-            }
-            if is_constant(c, x) {
-                let Some(v) = evaluate(source.syntax.SUB, ty, 0, bits_of(c, x)) else {
-                    if c.folding == SKIPPABLE { return Ok(set(mut c, e, ty)) }
-                    let at = spanning(m, source.syntax.token(m, t).span.start, x)
-                    return Error(operation_refusal(m, c, at, source.syntax.SUB, ty, 0, bits_of(c, x)))
-                }
-                fold(mut c, e, v)
-            }
-            ty
-        }
-    } else if op == source.syntax.NOT {
-        let ty = truth(m, mut c, x)?
-        if is_constant(c, x) {
-            fold(mut c, e, 1 - bits_of(c, x))
-        }
-        ty
-    } else if op == source.syntax.INVERT {
-        let ty = expr(
-            m,
-            mut c,
-            x,
-            if types.is_integer(want) || integer_vector(c, want) {
-                want
-            } else {
-                types.NO_TYPE
-            },
-        )?
-        if !types.is_integer(ty) && !integer_vector(c, ty) {
-            return Error(refuse(m, t, "LANG-21", "`~` needs an integer operand"))
-        }
-        if is_constant(c, x) {
-            fold(mut c, e, bits_of(c, x) ^ invert_mask(ty))
-        }
-        ty
-    } else {
-        return Error(refuse(m, t, "LANG-21", "operator outside the subset"))
-    }
-    expect(m, c, e, got, want)?
-    Ok(set(mut c, e, got))
 }
 
 fn try_map(

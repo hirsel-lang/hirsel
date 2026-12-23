@@ -219,30 +219,86 @@ fn fixed_buffer(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
     wrap(mut l, ir.BitOr, is_zero, in_room)
 }
 
-// Only heap-backed buffers release storage.
+// Only heap-backed buffers release storage. One shared body frees them, so each site
+// costs a range check and a call.
 fn release_buffer(mut l: Lower, h: ir.ValueId) {
     let fixed = fixed_buffer(mut l, h)
     let free = block(mut l, 0)
     let done = block(mut l, 0)
     branch(mut l, fixed, done, free)
     l.cur = Some(free)
+    let target = helper(mut l, RELEASE, types.STRING)
+    let _ = call(mut l, target, [ir.ByValue(h)], 0, false)
+    jump0(mut l, done)
+    l.cur = Some(done)
+}
+
+// The shared body. A shortened static string owns its header with capacity 0 and borrows
+// static bytes, so clear the data pointer before `free_list` frees the header alone.
+fn release_buffer_body(mut l: Lower, h: ir.ValueId) {
+    let fixed = fixed_buffer(mut l, h)
+    let free = block(mut l, 0)
+    let done = block(mut l, 0)
+    branch(mut l, fixed, done, free)
+    l.cur = Some(free)
+    let cap = read_word(mut l, h, 2)
+    let zero = constant(mut l, 0)
+    let borrowed = compare(mut l, ir.Eq, types.U64, cap, zero)
+    let clear = block(mut l, 0)
+    let release = block(mut l, 0)
+    branch(mut l, borrowed, clear, release)
+    l.cur = Some(clear)
+    store_word(mut l, h, 0, zero)
+    jump0(mut l, release)
+    l.cur = Some(release)
     let _ = runtime1(mut l, "free_list", h, 0, false)
     jump0(mut l, done)
     l.cur = Some(done)
 }
 
+// Whether `h` points to static bytes (either a static header or a shortened
+// literal header whose capacity is 0 while its length is non-zero).
+fn static_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
+    let borrowed = block(mut l, 0)
+    let owned = block(mut l, 0)
+    let done = block(mut l, 1)
+    split_static(mut l, h, borrowed, owned)
+    for (at, answer) in [(borrowed, 1u64), (owned, 0u64)] {
+        l.cur = Some(at)
+        let is_static = constant(mut l, answer)
+        jump1(mut l, done, is_static)
+    }
+    l.cur = Some(done)
+    params_of(l, done)[0]
+}
+
+// Goes to `borrowed` when `h` points to static bytes, and to `owned` otherwise. A null or
+// static header is not read.
+fn split_static(mut l: Lower, h: ir.ValueId, borrowed: u32, owned: u32) {
+    let fixed = fixed_buffer(mut l, h)
+    let own_header = block(mut l, 0)
+    let empty_room = block(mut l, 0)
+    branch(mut l, fixed, borrowed, own_header)
+    l.cur = Some(own_header)
+    let cap = read_word(mut l, h, 2)
+    branch(mut l, cap, owned, empty_room)
+    l.cur = Some(empty_room)
+    let len = read_word(mut l, h, 1)
+    branch(mut l, len, borrowed, owned)
+}
+
 // A moved heap string already owns a byte list. A literal needs a
 // writable header and buffer, including when its length is zero.
 fn into_bytes(mut l: Lower, h: ir.ValueId) -> ir.ValueId {
-    let fixed = fixed_buffer(mut l, h)
     let shared = block(mut l, 0)
     let owned = block(mut l, 0)
     let done = block(mut l, 1)
-    branch(mut l, fixed, shared, owned)
+    split_static(mut l, h, shared, owned)
     l.cur = Some(shared)
     let n = read_word(mut l, h, 1)
     let ptr = with_capacity(mut l, packed_list(1), n)
     append(mut l, ptr, h, packed_list(1))
+    release_buffer(mut l, h)
     jump1(mut l, done, ptr)
     l.cur = Some(owned)
     jump1(mut l, done, h)
@@ -259,14 +315,14 @@ fn writable_text(
 ) -> Result[ir.ValueId, String] {
     let a = spot(mut l, p, 0)
     let h = load(mut l, a)
-    let fixed = fixed_buffer(mut l, h)
     let shared = block(mut l, 0)
     let done = block(mut l, 0)
-    branch(mut l, fixed, shared, done)
+    split_static(mut l, h, shared, done)
     l.cur = Some(shared)
     let Some(x) = clone_value(m, c, mut l, types.STRING, [h]) else {
         return Error("a copy of static text")
     }
+    release_buffer(mut l, h)
     let back = spot(mut l, p, 0)
     emit(mut l, ir.Store(address: back, value: x[0]))
     jump0(mut l, done)
@@ -386,8 +442,31 @@ fn truncate_text(
     let done = block(mut l, 0)
     branch(mut l, shorter, shrink, done)
     l.cur = Some(shrink)
-    let own = writable_text(m, c, mut l, p)?
+    let fixed = fixed_buffer(mut l, h)
+    let detach = block(mut l, 0)
+    let inplace = block(mut l, 0)
+    branch(mut l, fixed, detach, inplace)
+    l.cur = Some(detach)
+    let own = one(runtime0(mut l, "list_new", 1, true))
+    let zero = constant(mut l, 0)
+    let data = read_word(mut l, h, 0)
+    let none = compare(mut l, ir.Eq, types.U64, cut[0], zero)
+    let kept = select(mut l, none, zero, data)
+    store_word(mut l, own, 0, kept)
     store_word(mut l, own, 1, cut[0])
+    let back = spot(mut l, p, 0)
+    emit(mut l, ir.Store(address: back, value: own))
+    jump0(mut l, done)
+    l.cur = Some(inplace)
+    // An empty string borrows nothing, so growth finds no static bytes to release.
+    let gone = constant(mut l, 0)
+    let cap = read_word(mut l, h, 2)
+    let left = wrap(mut l, ir.BitOr, cap, cut[0])
+    let emptied = compare(mut l, ir.Eq, types.U64, left, gone)
+    let held = read_word(mut l, h, 0)
+    let rest = select(mut l, emptied, gone, held)
+    store_word(mut l, h, 0, rest)
+    store_word(mut l, h, 1, cut[0])
     jump0(mut l, done)
     l.cur = Some(done)
     Ok(Some(ir.empty_list()))
@@ -1514,41 +1593,6 @@ fn copy_from_slice(
     Ok(())
 }
 
-// `Some(v)` when `v` of type `from` is a value of type `to`, else `None`.
-fn try_narrow(mut l: Lower, v: ir.ValueId, from: u32, to: u32) -> List[ir.ValueId] {
-    let w = types.width(to)
-    let signed_to = types.is_signed(to)
-    let below = w - 1
-    let high = if signed_to {
-        (1u64 << below) - 1
-    } else if w >= 64 {
-        18446744073709551615
-    } else {
-        (1u64 << w) - 1
-    }
-    let ok = if types.is_signed(from) {
-        let low_bits = if signed_to {
-            18446744073709551615u64 << below
-        } else {
-            0u64
-        }
-        let low = constant(mut l, low_bits)
-        let above = compare(mut l, ir.Ge, types.I64, v, low)
-        if w >= 64 {
-            above
-        } else {
-            let top = constant(mut l, high)
-            let below = compare(mut l, ir.Le, types.I64, v, top)
-            binary_op(mut l, ir.BitAnd, types.U64, above, below)
-        }
-    } else {
-        let top = constant(mut l, high)
-        compare(mut l, ir.Le, types.U64, v, top)
-    }
-    let zero = constant(mut l, 0)
-    [ok, select(mut l, ok, v, zero)]
-}
-
 // `Ok(n)` with the bytes read into the spare capacity of the list at `buf`, or the
 // error `Other(errno)`. The second payload word is padding on success.
 fn stdin_read(mut l: Lower, buf: ir.ValueId) -> List[ir.ValueId] {
@@ -1592,49 +1636,6 @@ fn view_utf8(mut l: Lower, b: ir.ValueId) -> List[ir.ValueId] {
     [valid, select(mut l, valid, b, zero)]
 }
 
-// Append or overwrite `n` bytes of integer `word` in byte list `ptr`.
-fn write_word(mut l: Lower, big: bool, overwrite: bool, values: List[ir.ValueId], vt: u32) {
-    let word = values[list.len(values) - 1]
-    let n = types.width(vt) / 8
-    let addr = if overwrite {
-        let count = constant(mut l, n)
-        range_within(mut l, values[0], values[1], count)
-        let data = read_word(mut l, values[0], 0)
-        wrapping(mut l, ir.Add, data, values[1])
-    } else {
-        reserve_few(mut l, values[0], packed_list(1), n)
-    }
-    // The entire range is valid, including for an unaligned cursor.
-    if n == 1 || n == 2 || n == 4 || n == 8 {
-        let stored = if big && n > 1 {
-            reverse_groups(mut l, vt, word, 8)
-        } else {
-            word
-        }
-        let lane = ir.Lane(offset: 0, width: ir.narrow(n), signed: false)
-        let a = address(mut l, ir.ValueBase(addr), [lane])
-        emit(mut l, ir.Store(address: a, value: stored))
-        return
-    }
-    for k in 0u64 .. n {
-        let shift = constant(
-            mut l,
-            (
-                if big {
-                    n - 1 - k
-                } else {
-                    k
-                }
-            )
-                * 8,
-        )
-        let part = binary_op(mut l, ir.Shr, types.U64, word, shift)
-        let index = constant(mut l, k)
-        let a = address(mut l, ir.ValueBase(addr), [ir.Byte(index)])
-        emit(mut l, ir.Store(address: a, value: part))
-    }
-}
-
 // A fresh list with an exact capacity has no minimum growth charge.
 fn with_capacity(mut l: Lower, layout: ListLayout, n: ir.ValueId) -> ir.ValueId {
     initial_backing(mut l, layout, n, 8)
@@ -1655,122 +1656,6 @@ fn narrow_const_of(l: Lower, v: ir.ValueId) -> Option[u64] {
     } else {
         None
     }
-}
-
-// Unsigned upper bound provably guaranteed by the defining IR operation in the
-// current block. Never relies on unproved type-level refinements.
-fn narrow_known_max(l: Lower, v: ir.ValueId) -> Option[u64] {
-    if let Some(bits) = narrow_const_of(l, v) {
-        return Some(bits)
-    }
-    let Some(cur) = l.cur else {
-        return None
-    }
-    let insts = view l.drafts[int.widen(cur)].insts
-    let mut k = list.len(insts)
-    while k > 0 {
-        k -= 1
-        match insts[k] {
-            ir.Const(result: r, bits: bits) if r == v => return Some(bits),
-            ir.Compare(result: r, ..) if r == v => return Some(1),
-            ir.Read(result: r, address: a) if r == v => {
-                let row = l.addresses[int.widen(a.id)]
-                if row.steps.len > 0 {
-                    match l.steps[ir.end(row.steps) - 1] {
-                        ir.Byte(_) => return Some(255),
-                        ir.Lane(width: 1, signed: false, ..) => return Some(255),
-                        ir.Lane(width: 2, signed: false, ..) => return Some(65535),
-                        ir.Lane(width: 4, signed: false, ..) => return Some(4294967295),
-                        _ => {}
-                    }
-                }
-                return None
-            }
-            ir.Binary(op: ir.BitAnd, result: r, left: a, right: b, ..) if r == v => {
-                if let Some(m) = narrow_const_of(l, b) {
-                    return Some(m)
-                }
-                if let Some(m) = narrow_const_of(l, a) {
-                    return Some(m)
-                }
-                return None
-            }
-            ir.Binary(
-                op: ir.Shr,
-                ty: ty,
-                result: r,
-                right: s,
-                ..,
-            ) if r == v && (ty == ir.U64 || ty == ir.U32 || ty == ir.U16 || ty == ir.U8) => {
-                let shift = narrow_const_of(l, s)?
-                if shift < 64 {
-                    return Some(18446744073709551615u64 >> shift)
-                }
-                return None
-            }
-            ir.Call(call: id) => {
-                let row = l.calls[int.widen(id.id)]
-                if row.results.len == 1 && l.pool[int.widen(row.results.start)] == v {
-                    if let ir.Runtime(r) = row.callee {
-                        let name = ir.slice_text(l.spelling, int.widen(r.start), ir.end(r))
-                        if name == "u64_leading_zeros" || name == "u64_trailing_zeros" {
-                            return Some(64)
-                        }
-                    }
-                    return None
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-// `v` of type `from` as a value of type `to`; Overflow when it is not one.
-fn narrow_value(mut l: Lower, v: ir.ValueId, from: u32, to: u32) -> ir.ValueId {
-    let w = types.width(to)
-    let sf = types.is_signed(from)
-    let st = types.is_signed(to)
-    let wider = if sf == st {
-        w >= types.width(from)
-    } else {
-        !sf && w > types.width(from)
-    }
-    if wider {
-        return v
-    }
-    if sf && st {
-        let low_bits = 18446744073709551615u64 << (w - 1)
-        let bound_bits = (1u64 << w) - 1
-        if let Some(bits) = narrow_const_of(l, v) {
-            if int.wrapping_sub(bits, low_bits) <= bound_bits {
-                return v
-            }
-        }
-        let low = constant(mut l, low_bits)
-        let biased = wrap(mut l, ir.Sub, v, low)
-        let bound = constant(mut l, bound_bits)
-        let _ = runtime2(mut l, "narrow", biased, bound, 1, true)
-        return v
-    }
-    let high = if st {
-        (1u64 << (w - 1)) - 1
-    } else if w >= 64 {
-        if sf {
-            9223372036854775807
-        } else {
-            18446744073709551615
-        }
-    } else {
-        (1u64 << w) - 1
-    }
-    if let Some(most) = narrow_known_max(l, v) {
-        if most <= high {
-            return v
-        }
-    }
-    let bound = constant(mut l, high)
-    one(runtime2(mut l, "narrow", v, bound, 1, true))
 }
 
 // Search the bytes from start, which may point into a UTF-8 scalar.

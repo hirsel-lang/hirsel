@@ -328,9 +328,13 @@ fn entered(
     tail: u64,
 ) -> Result[Values, String] {
     let depth = list.len(l.loops)
-    if depth > 0 {
-        let count = l.loops[depth - 1].count
-        enter(mut l, count, check.static_address(c, message))
+    for k in 0u64 .. depth {
+        let i = depth - 1 - k
+        if !l.loops[i].is_block {
+            let count = l.loops[i].count
+            enter(mut l, count, check.static_address(c, message))
+            break
+        }
     }
     tail_value(m, c, mut l, b, level, tail)
 }
@@ -422,11 +426,9 @@ fn failure_call(
         close(mut l, ir.Raise(cause: ir.Fail(held), cleanup: cleanup))
         return Ok(None)
     }
-    if kind == check.ASSERT
-        && !l.program.tasks
-        && c.entry != None
-        && types.is_integer(c.target[at]) {
+    if kind == check.ASSERT && c.target[at] != check.NONE && (c.entry != None || l.program.tasks) {
         if let source.syntax.Binary(op: op, left: a, right: b, ..) = source.syntax.expr(m, arg) {
+            let cmp_ty = c.target[at]
             let left = sub(m, c, mut l, a)?
             if l.cur == None {
                 return Ok(None)
@@ -435,7 +437,7 @@ fn failure_call(
             if l.cur == None {
                 return Ok(None)
             }
-            integer_assert(mut l, op, c.target[at], left[0], right[0])
+            shown_assert(m, c, mut l, arg, op, cmp_ty, take left, right)?
             return Ok(Some(ir.empty_list()))
         }
     }
@@ -461,165 +463,6 @@ fn failure_call(
     }
     assert_holds(mut l, value[0])
     return Ok(Some(ir.empty_list()))
-}
-
-const ASSERT_DETAIL: u8 = 13
-
-// Keep the values already compared. No allocation, re-evaluation or write
-// to stderr is permitted while the caller still owns its cleanup.
-fn integer_assert(mut l: Lower, op: u8, t: u32, x: ir.ValueId, y: ir.ValueId) {
-    let ok = relation(mut l, op, t, x, y)
-    let fine = block(mut l, 0)
-    let bad = block(mut l, 0)
-    branch(mut l, ok, fine, bad)
-    l.cur = Some(bad)
-    let ptr = state_address(mut l, native.ASSERTION)
-    let eq = constant(
-        mut l,
-        if op == source.syntax.EQ {
-            1
-        } else {
-            0
-        },
-    )
-    let signed = constant(
-        mut l,
-        if types.is_signed(t) {
-            1
-        } else {
-            0
-        },
-    )
-    let target = helper(mut l, ASSERT_DETAIL, types.U64)
-    let _ = call(
-        mut l,
-        target,
-        [ir.ByValue(x), ir.ByValue(y), ir.ByValue(eq), ir.ByValue(signed)],
-        0,
-        false,
-    )
-    let text = address(mut l, ir.ValueBase(ptr), [ir.Field(3)])
-    let left = address(mut l, ir.ValueBase(ptr), [ir.Field(1)])
-    let right = address(mut l, ir.ValueBase(ptr), [ir.Field(2)])
-    let cause = ir.Assert(op: compare_inst(op), text: text, left: left, right: right)
-    let cleanup = Some(fail_block(mut l))
-    close(mut l, ir.Raise(cause: cause, cleanup: cleanup))
-    l.cur = Some(fine)
-}
-
-// Prepend a decimal integer to a bounded suffix. Magnitude is unsigned
-// so the minimum signed word needs no special case.
-fn assert_number(mut l: Lower, end: ir.ValueId, x: ir.ValueId, signed: ir.ValueId) -> ir.ValueId {
-    let zero = constant(mut l, 0)
-    let unit = constant(mut l, 1)
-    let ten = constant(mut l, 10)
-    let ascii = constant(mut l, 48)
-    let sign = compare(mut l, ir.Lt, types.I64, x, zero)
-    let negative = wrap(mut l, ir.BitAnd, signed, sign)
-    let opposite = wrap(mut l, ir.Sub, zero, x)
-    let n = select(mut l, negative, opposite, x)
-    let digits = block(mut l, 2)
-    let more = block(mut l, 0)
-    let done = block(mut l, 0)
-    jump2(mut l, digits, end, n)
-    l.cur = Some(digits)
-    let p = params_of(l, digits)
-    let at = wrap(mut l, ir.Sub, p[0], unit)
-    let q = binary_op(mut l, ir.Div, types.U64, p[1], ten)
-    let product = wrap(mut l, ir.Mul, q, ten)
-    let r = wrap(mut l, ir.Sub, p[1], product)
-    let digit = wrap(mut l, ir.Add, ascii, r)
-    let a = byte_at(mut l, at)
-    emit(mut l, ir.Store(address: a, value: digit))
-    branch(mut l, q, more, done)
-    l.cur = Some(more)
-    jump2(mut l, digits, at, q)
-    l.cur = Some(done)
-    let before = wrap(mut l, ir.Sub, at, unit)
-    write_literal(mut l, before, b"-")
-    select(mut l, negative, before, at)
-}
-
-fn assert_prefix(mut l: Lower, end: ir.ValueId, prefix: Bytes) -> ir.ValueId {
-    let n = constant(mut l, list.len(prefix))
-    let start = wrap(mut l, ir.Sub, end, n)
-    // The following decimal field can start at any byte boundary.
-    for i in 0u64 .. list.len(prefix) {
-        let index = constant(mut l, i)
-        let dst = address(mut l, ir.ValueBase(start), [ir.Byte(index)])
-        let b = constant(mut l, int.widen(prefix[i]))
-        emit(mut l, ir.Store(address: dst, value: b))
-    }
-    start
-}
-
-// A secondary failure during cleanup cannot replace the pending detail.
-// The longest suffix occupies 9 + 20 + 10 + 20 + 1 = 60 of 64 bytes.
-fn assert_detail_body(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut p: Program,
-) -> Result[ir.Body, String] {
-    let mut l = fresh(c, types.UNIT, replace(mut p, blank()))
-    let entry = block(mut l, 4)
-    l.cur = Some(entry)
-    let ps = params_of(l, entry)
-    let ptr = state_address(mut l, native.ASSERTION)
-    let pending = read_word(mut l, ptr, 0)
-    let save = block(mut l, 0)
-    let done = block(mut l, 0)
-    branch(mut l, pending, done, save)
-    l.cur = Some(save)
-    store_word(mut l, ptr, 1, ps[0])
-    store_word(mut l, ptr, 2, ps[1])
-    let end = state_address(mut l, native.ASSERTION + 96)
-    let newline = assert_prefix(mut l, end, b"\n")
-    let right = assert_number(mut l, newline, ps[1], ps[3])
-    let mut cursor = right
-    for i in 0u64 .. 2 {
-        let equal = block(mut l, 0)
-        let other = block(mut l, 0)
-        let join = block(mut l, 1)
-        branch(mut l, ps[2], equal, other)
-        l.cur = Some(equal)
-        let a = assert_prefix(
-            mut l,
-            cursor,
-            if i == 0 {
-                b" vs "
-            } else {
-                b": differ: "
-            },
-        )
-        jump1(mut l, join, a)
-        l.cur = Some(other)
-        let b = assert_prefix(
-            mut l,
-            cursor,
-            if i == 0 {
-                b", right = "
-            } else {
-                b": left = "
-            },
-        )
-        jump1(mut l, join, b)
-        l.cur = Some(join)
-        cursor = params_of(l, join)[0]
-        if i == 0 {
-            cursor = assert_number(mut l, cursor, ps[0], ps[3])
-        }
-    }
-    let len = wrap(mut l, ir.Sub, end, cursor)
-    store_word(mut l, ptr, 0, len)
-    jump0(mut l, done)
-    l.cur = Some(done)
-    if l.program.has_isolate {
-        let zero = constant(mut l, 0)
-        let record = helper(mut l, CAUSE_FAIL, types.U64)
-        let _ = call(mut l, record, [ir.ByValue(zero)], 0, false)
-    }
-    ret(m, c, mut l, ir.empty_list())
-    assemble(take l, mut p)
 }
 
 // Continue only where `ok` holds; elsewhere fail as `assert` does.

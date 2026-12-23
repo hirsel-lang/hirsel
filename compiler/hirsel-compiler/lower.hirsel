@@ -1,60 +1,6 @@
 // Word j lives at slot base - j so the address of the first word is the
 // address of the aggregate. Mutable parameters carry that address.
 
-// The value of `e` at the level `l.taking` asks for, with whether it is owned in
-// `l.owned`.
-fn expression(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    e: source.syntax.ExprId,
-) -> Result[Values, String] {
-    if map.len(c.coverage) != 0 {
-        if let Block(..) = source.syntax.expr(m, e) {
-            if let Some(base) = map.get(c.coverage, e.index) {
-                coverage_event(mut l, base, None)
-            }
-        }
-    }
-    let level = l.taking
-    let tail = l.tail
-    l.taking = VIEW
-    l.tail = NO_MARK
-    l.owned = false
-    let Some(v) = form(m, c, mut l, e, level, tail)? else {
-        return Ok(None)
-    }
-    let ty = type_at(c, e)
-    if ty == types.NEVER || !needs_drop(m, c, mut l, ty) {
-        l.owned = true
-        return Ok(Some(v))
-    }
-    let kind = c.kind[int.widen(e.index)]
-    let k = if kind == check.MAP_CALL || kind == check.MAP_INSERT || kind == check.HOST_CALL {
-        OWNED
-    } else {
-        classify(m, c, e)
-    }
-    if k != PASSED {
-        l.owned = k == OWNED
-    }
-    if level == ANCHORED && ty == l.result && (l.view_ok || l.result_slots.len != 0) {
-        // Constructors and forwarded calls must agree at a branch join.
-        // Copying a borrowed leg here would allocate fresh payloads.
-        l.owned = false
-    } else if (level == VIEW || level == OWN) && k == BORROWED && view_ok_call(m, c, e) {
-        let _ = hold_error(m, c, mut l, ty, v)
-    }
-    // `unwrap_or` over a place that keeps its owner lends the value. A binding outlives that loan.
-    let lent = level == MOVE && kind == check.UNWRAP_OR
-    if (level == OWN || lent) && !l.owned {
-        let out = copy_out(m, c, mut l, e, ty, v)?
-        l.owned = true
-        return Ok(Some(out))
-    }
-    Ok(Some(v))
-}
-
 fn form(
     m: source.syntax.Module,
     c: check.Checked,
@@ -205,8 +151,32 @@ fn form(
         Match(subject: x, arms: arms, ..) => {
             return match_expr(m, c, mut l, e, x, arms, ty, level, tail, false)
         }
-        Block(stmts: stmts, tail: t, ..) => {
-            return block_value(m, c, mut l, e, stmts, t, ty, level, tail)
+        Block(stmts: stmts, tail: t, label: lbl, ..) => {
+            if lbl == source.syntax.NO_TOKEN {
+                return block_value(m, c, mut l, e, stmts, t, ty, level, tail)
+            }
+            let exit = join_block(mut l, words(m, c, ty))
+            let before = list.len(l.scope)
+            let f = Frame(
+                head: 0,
+                for_step: false,
+                exit: exit,
+                scope: before,
+                count: None,
+                label: lbl,
+                is_block: true,
+            )
+            ir.push(mut l.loops, f)
+            let got = block_value(m, c, mut l, e, stmts, t, ty, level, before)?
+            let _ = ir.pop(mut l.loops)
+            if l.cur != None {
+                if let Some(v) = got {
+                    drop_leaving(m, c, mut l, before, ty, v)
+                    jump(mut l, exit, v)
+                }
+            }
+            l.cur = Some(exit)
+            return Ok(Some(params_of(l, exit)))
         }
         Call(args: args, ..) => return call_expr(m, c, mut l, e, args),
         _ => return value_form(m, c, mut l, e, level, tail),
@@ -579,14 +549,22 @@ fn value_form(
             returned(m, c, mut l, v)?
             return Ok(None)
         }
-        Loop(body: b, limit: n, ..) => {
+        Loop(body: b, limit: n, label: lbl, ..) => {
             let count = loop_count(m, c, mut l, n)?
             let head = block(mut l, 0)
             let exit = join_block(mut l, words(m, c, ty))
             jump0(mut l, head)
             l.cur = Some(head)
             let scope = list.len(l.scope)
-            let f = Frame(head: head, for_step: false, exit: exit, scope: scope, count: count)
+            let f = Frame(
+                head: head,
+                for_step: false,
+                exit: exit,
+                scope: scope,
+                count: count,
+                label: lbl,
+                is_block: false,
+            )
             ir.push(mut l.loops, f)
             let _ = sub(m, c, mut l, b)?
             task_tick(mut l)
@@ -595,7 +573,7 @@ fn value_form(
             l.cur = Some(exit)
             params_of(l, exit)
         }
-        While(condition: x, body: b, limit: n, ..) => {
+        While(condition: x, body: b, limit: n, label: lbl, ..) => {
             let count = loop_count(m, c, mut l, n)?
             let head = block(mut l, 0)
             let body = block(mut l, 0)
@@ -613,7 +591,15 @@ fn value_form(
             }
             l.cur = Some(body)
             let scope = list.len(l.scope)
-            let f = Frame(head: head, for_step: false, exit: exit, scope: scope, count: count)
+            let f = Frame(
+                head: head,
+                for_step: false,
+                exit: exit,
+                scope: scope,
+                count: count,
+                label: lbl,
+                is_block: false,
+            )
             ir.push(mut l.loops, f)
             let _ = sub(m, c, mut l, b)?
             task_tick(mut l)
@@ -622,7 +608,7 @@ fn value_form(
             l.cur = Some(exit)
             ir.empty_list()
         }
-        For(pattern: pt, iter: it, body: b, token: t) => {
+        For(pattern: pt, iter: it, body: b, label: lbl, token: t) => {
             let consuming = check.spelled(m, t + 1, "take")
             let before = list.len(l.scope)
             let mut span: Option[(ir.ValueId, ir.ValueId, u64)] = None
@@ -726,7 +712,15 @@ fn value_form(
             } else {
                 test(m, c, mut l, pt, v, never, true, 0, 0)?
             }
-            let f = Frame(head: step, for_step: true, exit: exit, scope: mark, count: None)
+            let f = Frame(
+                head: step,
+                for_step: true,
+                exit: exit,
+                scope: mark,
+                count: None,
+                label: lbl,
+                is_block: false,
+            )
             ir.push(mut l.loops, f)
             let _ = sub(m, c, mut l, b)?
             close_to(m, c, mut l, mark)
@@ -794,12 +788,12 @@ fn value_form(
             ir.empty_list()
         }
         Interval(..) => return refuse(m, e, "a range outside a `for`"),
-        Break(value: v, ..) => {
+        Break(label: lbl, value: v, ..) => {
             let x = match v {
                 Some(v) => owned_value(m, c, mut l, v)?,
                 None => ir.empty_list(),
             }
-            let top = list.len(l.loops) - 1
+            let top = frame_index(m, l, lbl)
             let result = match v {
                 Some(value) => type_at(c, value),
                 None => types.UNIT
@@ -809,8 +803,8 @@ fn value_form(
             jump(mut l, exit, x)
             return Ok(None)
         }
-        Continue(..) => {
-            let top = list.len(l.loops) - 1
+        Continue(label: lbl, ..) => {
+            let top = frame_index(m, l, lbl)
             drop_above(m, c, mut l, l.loops[top].scope)
             if !l.loops[top].for_step {
                 let depth = l.depth

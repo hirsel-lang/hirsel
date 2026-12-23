@@ -529,8 +529,14 @@ fn declared_fields(
         }
     }
     for k in low(bounds) .. high(bounds) {
-        let b = token_text(m, type_token(m, m.type_args[k]))
-        if !listed(" send shareable cross key ordered codec ", b) {
+        let bt = m.type_args[k]
+        known_bound(m, bt)?
+        let btok = type_token(m, bt)
+        let b = token_text(m, btok)
+        if listed(" integer float packed streamable ", b) {
+            return Error(refuse(m, btok, "OWN-4", ir.cat3("a declaration cannot promise `", b, "`")))
+        }
+        if !listed(" send shareable cross key ordered codec inert noalloc_drop ", b) {
             continue
         }
         if g.len > 0 && unit >= c.program_units {
@@ -739,99 +745,6 @@ fn on_path(path: List[u32], param: u32) -> bool {
     false
 }
 
-// A callable's signature mentions its input and result types without storing them.
-// Follow each parameter through nested fields, stopping cycles at the same parameter.
-fn stored_argument(
-    m: source.syntax.Module,
-    unit: u32,
-    id: source.syntax.TypeId,
-    param: u32,
-    mut path: List[u32],
-) -> bool {
-    let args = match source.syntax.type_expr_of(m, id) {
-        Named(name: n, args: a) => {
-            if a.len == 0 {
-                return same_name(m, n, param)
-            }
-            a
-        }
-        Qualified(args: a, ..) | TupleType(items: a, ..) => a,
-        _ => return false,
-    }
-    for k in low(args) .. high(args) {
-        if !stored_argument(m, unit, m.type_args[k], param, mut path) {
-            continue
-        }
-        let Some((u, n, _)) = named_in(m, unit, id) else {
-            return true
-        }
-        if listed(" List Option Result Map Deque Inline Columns Box Rc Arc Shared ", token_text(m, n)) {
-            return true
-        }
-        let at = k - low(args)
-        if let Some(a) = generic_alias(m, u, n, args.len) {
-            let alias = m.aliases[int.widen(a)]
-            let name = m.generics[low(alias.generics) + at].name
-            if on_path(path, name) {
-                continue
-            }
-            ir.push(mut path, name)
-            let used = stored_argument(m, alias.unit, alias.ty, name, mut path)
-            let _ = ir.pop(mut path)
-            if used {
-                return true
-            }
-        } else if let Some(r) = record_in(m, u, n) {
-            if stored_parameter(m, GENERIC_RECORD, r, at, mut path) {
-                return true
-            }
-        } else if let Some(x) = sum_in(m, u, n) {
-            if stored_parameter(m, GENERIC_SUM, x, at, mut path) {
-                return true
-            }
-        } else {
-            return true
-        }
-    }
-    false
-}
-
-fn stored_parameter(
-    m: source.syntax.Module,
-    kind: u8,
-    template: u32,
-    at: u64,
-    mut path: List[u32],
-) -> bool {
-    let g = generics_of(m, kind, template)
-    if at >= int.widen(g.len) {
-        return true
-    }
-    let param = m.generics[low(g) + at].name
-    if on_path(path, param) {
-        return false
-    }
-    ir.push(mut path, param)
-    let i: u64 = int.widen(template)
-    let mut used = false
-    if kind == GENERIC_RECORD {
-        let r = m.records[i]
-        for j in low(r.fields) .. high(r.fields) {
-            used = used || stored_argument(m, r.unit, m.fields[j].ty, param, mut path)
-        }
-    } else {
-        let x = m.sums[i]
-        for j in low(x.variants) .. high(x.variants) {
-            let fs = m.variants[j].fields
-            for k in low(fs) .. high(fs) {
-                used = used || stored_argument(m, x.unit, m.fields[k].ty, param, mut path)
-            }
-        }
-    }
-    let _ = ir.pop(mut path)
-    used
-}
-
 fn nominal(
     m: source.syntax.Module, mut c: Ctx, kind: u8, i: u32, t: u32, b: String, bit: u32,
     mut seen: List[u32], mut cycled: bool,
@@ -884,7 +797,7 @@ fn nominal(
         let arg_ty = c.generic.instances.args[arg_start + k]
         if !has_bound_rec(m, mut c, arg_ty, b, bit, mut seen, mut cycled) {
             let mut path: List[u32] = ir.empty_list()
-            if !shared || stored_parameter(m, kind, template, k, mut path) { return false }
+            if stored_parameter(m, kind, template, k, mut path) { return false }
             ir.truncate(mut seen, start)
         }
     }
@@ -1148,6 +1061,15 @@ fn substitute_type(
     got
 }
 
+// Whether the signature of `f` names its region parameter at token `root` after declaring it.
+fn names_region(m: source.syntax.Module, f: source.syntax.Function, root: u32) -> bool {
+    if signature_only(f) { return true }
+    for n in root + 1 .. token_of(m, f.body) {
+        if same_name(m, n, root) { return true }
+    }
+    false
+}
+
 // A generic lifetime carried by a scoped or compact input has no runtime
 // argument. Do not infer it from a result, or let a type argument stand in for it.
 fn bind_input_regions(
@@ -1187,6 +1109,10 @@ fn bind_input_regions(
             }
             if hit { bound[k - low(f.generics)] = intern(mut c, types.RegionParam); break }
         }
+        // No argument can fix a region the signature never uses, and none needs to.
+        if bound[k - low(f.generics)] == NONE && !names_region(m, f, g.name) {
+            bound[k - low(f.generics)] = intern(mut c, types.RegionParam)
+        }
     }
 }
 
@@ -1224,18 +1150,24 @@ fn generic_call(
     let g = def.generics
     let mut bound: List[u32] = ir.empty_list()
     ir.fill(mut bound, int.widen(g.len), NONE)
-    if explicit == None {
-        bind_input_regions(m, mut c, def, mut bound)
-    }
+    bind_input_regions(m, mut c, def, mut bound)
     if let Some((r, et)) = explicit {
-        if r.len != g.len {
-            return Error(refuse(m, et, "LANG-12", ir.cat4("expected ", ir.int_text(g.len), " type arguments, found ", ir.int_text(r.len))))
-        }
+        let mut type_params = 0u64
         for k in 0u64 .. int.widen(g.len) {
-            let id = m.type_args[low(r) + k]
-            if m.generics[low(g) + k].is_region {
-                return Error(refuse(m, type_token(m, id), "MEM-6", "expected a region argument"))
+            if !m.generics[low(g) + k].is_region {
+                type_params += 1
             }
+        }
+        if int.widen(r.len) != type_params {
+            return Error(refuse(m, et, "LANG-12", ir.cat4("expected ", ir.int_text(type_params), " type arguments, found ", ir.int_text(r.len))))
+        }
+        let mut arg_i = 0u64
+        for k in 0u64 .. int.widen(g.len) {
+            if m.generics[low(g) + k].is_region {
+                continue
+            }
+            let id = m.type_args[low(r) + arg_i]
+            arg_i += 1
             let t = type_argument(m, mut c, c.unit, id)?
             bounded(m, mut c, low(g) + k, t, type_token(m, id))?
             bound[k] = t
