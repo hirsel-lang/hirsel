@@ -1205,6 +1205,12 @@ ordinary build pays no allocation, wake, timer or wire field for them.
 | Gap | cause, count, first and last affected times, category |
 | UnitTime | Unit, state, cause, nanoseconds and entries since the capture began |
 
+Runner HTTP relay counters on a batch are `http_relay_depth` (55, pending positions),
+`http_relay_wait_ns` (56, age of the oldest pending position at the offer),
+`http_relay_batch` (57, positions posted) and `http_relay_refused` (58, overload
+refusals). A held offer reports zero posted. Depth and age are samples. A refusal
+before the relay takes the Ask has no batch and reports zero depth and age.
+
 A begin and the next end of the same stage and entity form one
 `stage_interval`, whichever workers recorded them; `begin_tid` and
 `end_tid` keep both. The end's width, bytes and outcome describe the

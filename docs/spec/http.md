@@ -1492,9 +1492,9 @@ V1–V5 order.
 
 | Charge | Cap and lifetime |
 |---|---|
-| 16 · Ask and reply channel | The connection pays `ch(1, reply_max + 16)`. Take an Ask credit before posting or answer 503 without posting. Even if the connection ends, the Ask holds its credit until taken. |
+| 16 · Ask and reply channel | The connection pays `ch(1, reply_max + 16) + ch(1, ())` for replies and waiter liveness. Take an Ask credit before posting or answer 503 without posting. Even if the connection ends, the Ask holds its credit until taken. |
 | 16a · Send records and timers | `seq(RelaySend, s) + s × (T(0) + timer allowance)`. Each accepted send holds its slot through handover and timer retirement. |
-| 16b · Positions | `seq(RelayPosition, p) + p × backing`. Positions also obey the per-principal cap. The record holds the digest. |
+| 16b · Positions | `seq(RelayPosition, p) + p × backing + (2p − 1) × round8(HeadIn)`. Positions also obey the per-principal cap. Each record holds the digest and space for a pending request. |
 | 16c · Delivery blocks | `(h + 1) × round8(largest bound served by the relay)`. The relay funds each delivered Outcome through response write or closed reply channel. One block may be copied while each connection holds one. |
 
 Here `h = http_max`, `s = relay_sends_max` and `p = relay_positions_max`. In these formulas
@@ -1503,7 +1503,10 @@ For each position, let `c` be the maximum Caller subject length and `e` the maxi
 key length among registered, gone and keyed entries. Its backing is
 `counted(OwnerNumber) + round8(c) + 2 × round8(c + 18) + round8(reply_max) + round8(arg_max) + round8(e)`.
 The two stream keys include the Caller encoding and stream ID. Add `round8(K-3 key limit)`
-per position when the registry has keyed bindings.
+per position when the registry has keyed bindings. The same argument and reply storage
+moves from the pending record into the head batch. Allow one array element per position
+plus up to `p − 1` for the answered prefix of a partially consumed batch. The head keeps
+that batch first, so at most one array retains such a prefix.
 
 The startup reservation is the sum of rows 16a–c and
 `T(0) + ch(2h + s + p, RelayEvent) + 2 × ch(h, ()) + head lease + ch(1, Relay) + seq(Option[RelayTell], p)`.
@@ -1518,12 +1521,27 @@ retirement may wait for a retirement credit independently of Asks. Each connecti
 for at most one reply at a time. Every posted Ask, Expired, retirement and Told has room
 in its share.
 
-At acceptance check the send deadline. Refuse a passed deadline or an exceeded cap without
-forwarding (B-7). Forward a new position only if the head inbox can take it immediately. A
-full inbox refunds both send and position with `Refused(Overloaded)`. The relay pays for the
-argument copy, stream key, digest and outcome reserve through Told. The publisher fills the
-reserved backing for the answer. Abandonment or disconnect cannot release a position still
-owed by the head.
+Check the send and handler deadlines and binding expiry at acceptance. A passed deadline
+gives `Deadline`. A full send, position or caller allowance or an oversized relay argument
+gives `Overloaded` immediately. Pending and forwarded calls share these allowances. The
+relay pays for the argument copy, stream key, digest and outcome reserve at acceptance.
+
+Drain a bounded prefix of ready events, then offer pending positions in acceptance order
+as one batch, without waiting to fill it. A full head inbox leaves the batch with the
+relay. Retry on the next event or after one millisecond while work is pending. A closed
+inbox refuses all pending sends and releases their positions. Replacement never transfers
+a pending request to a different head.
+
+Before posting, retire waiters past either deadline, past binding expiry or whose handler
+has left the reply wait. The handler owns the sole liveness sender. Its cancellation or
+return closes that channel even if no reply is possible. A transport loss takes effect
+when it ends the handler's wait. A guarded call also leaves on notice of revocation.
+A position without a live waiter releases its argument, reply storage and session work
+without entering the head. Otherwise use a live waiter's session, activation and send
+deadline, preferring the latest effective deadline. The head checks activation at use.
+Session close waits for the held work. After forwarding, abandonment or disconnect
+cannot release a position still owed by the head. The publisher fills the reserved
+backing for the answer at Told.
 
 For a held Stream position an equal digest joins locally as a separately owed send. Another
 digest gives `RequestMismatch` immediately. While owed, a send gets `Abandoned` if its

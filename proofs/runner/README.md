@@ -11,7 +11,7 @@ proofs_check runner   # about 8 minutes on 8 workers; proofs/gate/check/README.m
 
 TLC is the TLA+ `tla2tools.jar` built from tlaplus 5073dc59 plus `CommunityModules-deps.jar` under `~/.local/opt/fleet-formal`
 (or `$FORMAL_TOOLS`), as for `proofs/store`; nothing is vendored here. `proofs/gate/check/host.hirsel`
-pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit`, `--module RunnerWindow` or `--module RunnerCutGroup`
+pins both by sha256 (`formal-proofs.yml` fetches them). `--module RunnerGate`, `--module RunnerCredit`, `--module RunnerWindow`, `--module RunnerRelay` or `--module RunnerCutGroup`
 runs one module's checks. Linux CI runs each `proofs-tla` cell (`proofs/gate`) when its verification
 inputs change since the tested base; Linux full runs all cells nightly.
 
@@ -314,3 +314,19 @@ WicketClose`. Three streams share two slots, and the reader of the first never r
 
 The witnesses are a grant and a stop that arrive after their stream ended, and a slot reused
 beside the stuck reader.
+
+## HTTP relay
+
+`RunnerRelay.tla` models HTTP B-8 with three send slots, two position slots and the
+last available head slot. Four calls include two equal Stream attempts. A session
+can always offer another batch. The workload can renew when the previous generation
+settles. A disconnected waiter can disappear before a post, a deadline can fire on
+either side of it, and loss refuses pending calls while forwarded calls settle.
+An answer means one terminal disposition, including discard on a closed receiver.
+
+`Bounded`, `AnsweredOnce` and `SafeStart` check charging, conservation and live
+representatives. `Progress` requires each accepted call to settle and the session
+to keep making progress while the head remains available. Sweeping and completing
+accepted batches are weakly fair. Admission is strongly fair for each producer
+that can repeatedly use an open slot. A scheduler that always lets the other
+producer take every free slot does not meet that assumption.

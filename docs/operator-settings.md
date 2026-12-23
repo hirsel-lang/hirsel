@@ -60,7 +60,7 @@ Sets the time a peer has to forfeit excess unused credit. The session task recor
 
 Runner binds this setting at Place activation. The Place owner can override the default. The value is a `u64` in held positions per Caller. The default is 5 and the range is 1 through 18446744073709551615.
 
-Limits new relay positions from one Caller. The relay's total position ceiling still applies. Joined attempts on the same position use send slots. Refuses zero.
+Limits pending and forwarded positions from one Caller. Size bursts with `http_max`, `relay.http_max`, `relay.sends_max`, `relay.positions_max` and the handler and argument byte limits. Each joined attempt uses a send slot. Calls within these limits wait for room until their deadlines. The internal head inbox does not cap the burst. Refuses zero.
 
 <a id="place-http-refusal-retry-s"></a>
 
