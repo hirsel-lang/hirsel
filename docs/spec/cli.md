@@ -1010,8 +1010,8 @@ fields:
 | `root` | The content root of the checked program. |
 | `files` | The number of source files the request read. |
 | `checked_definitions` | The number of definitions checked in the sources, including checks answered from cache. |
-| `rechecked` | The number of bodies recomputed by the run that made this report. |
-| `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. Every other field describes the run that made the report. |
+| `rechecked` | The number of bodies recomputed by the run that made this report. A body counts once, even when the check without the tests and the one with them both recomputed it. |
+| `invocation` | What this request did itself: `reused` is true when it answered with the report of an earlier check of the same sources, and `rechecked` is the number of bodies this request recomputed, 0 when `reused` is true. The other fields are always those of the run that made the report, so a repeated request keeps the earlier check's `result.rechecked`. A request with `--metrics`, `--report-phases`, `--self-profile`, `--generate-trace`, `--entry` or `--root-limit` always checks, from the saved proofs, and its report answers no later request. |
 | `source_bytes` | The total size of the source files in bytes. |
 | `image` | The identity of the library image the request loaded with `--image`, or null. |
 | `native` | Null. `check` builds nothing. |
@@ -1583,11 +1583,10 @@ The rows whose `within` is null add up to the command. They are `source_read_par
 they ran during, by the clock and not by the phase's name. A phase that starts a check
 therefore shows the check's stages, and its `self_ns` leaves them out. A stage that ran
 outside every phase has a null `within` and adds to the command. `hirsel check` checks a
-package that has tests first without them and then with them. Each of the two is a parse and a
-check, `result.phases`, `result.profile` and `result.stages` add them up by name, and
-`result.invalidation` and `rechecked` count the bodies of both. A stage that ran in more than
-one phase has a row in each, with a null `count` and `worker_work_ns`. The stages of a check
-are:
+package whose manifest has `tests` first without them and then with them. Each is a parse and a
+check, and `result.phases`, `result.profile` and `result.stages` add them up by name. A stage
+that ran in more than one phase has a row in each, with a null `count` and `worker_work_ns`. The
+stages of a check are:
 
 | Stage | Work | `count` |
 | --- | --- | --- |
@@ -1618,9 +1617,21 @@ its kind there:
 | `body_hash_read` | Choosing the saved compile to start from, by the bodies it shares. | Compiles compared |
 | `checkpoint_read` | Reading and decoding that compile's proofs. | Saved objects |
 
-`result.invalidation` counts the bodies the check `reused`, by replaying their proofs, and
-`rechecked`. A body counts once however many rounds check it. `reasons` divides
-`rechecked` by reason:
+`result.invalidation` counts the bodies the command `reused`, on the strength of their saved
+proofs, and `rechecked`. A body counts once in the two together, however many rounds and checks
+came to it, and as `rechecked` if any of them checked it. `attempts` counts every time a body
+was checked, so it is more than `rechecked` when one was checked again. That includes work whose
+result was dropped, as when a thread fails and one thread checks all the bodies again.
+`proofs_decoded` and `proof_bytes` are the saved proofs unpacked and their size. `hirsel check`
+leaves a proof packed when neither its body nor anything the body uses has changed and no later
+pass needs it, so `proofs_decoded` can be less than `reused`.
+
+`checks` has a row for each check of the command, in order, with a `name` and the same five
+counts for that check alone. A build has one, `program`. `hirsel check` has `program` and, for a
+package whose manifest has `tests`, `tests`. `hirsel test` calls a check of chosen tests
+`selected_tests`. A body in two rows counts once in the command's `reused` or `rechecked`, so
+only `attempts`, `proofs_decoded` and `proof_bytes` add up. `reasons` divides the command's
+`rechecked` by the reason each body was first given:
 
 | Reason | The body was checked because |
 | --- | --- |
@@ -1636,7 +1647,8 @@ its kind there:
 
 `bodies` names the first 32 in source order as `{"name", "reason", "via"}`, where `via` is the
 declaration that caused it or null, and `unnamed` counts the rest. As text these are an
-`invalidation` line and `rechecked NAME reason=REASON via=NAME` lines.
+`invalidation` line, `rechecked NAME reason=REASON via=NAME` lines and a `check NAME` line for
+each check, with the counts as `KEY=N`.
 
 Each row of `result.cache` also has the time its tier took, as `queue_ns` (waiting for a lock),
 `connect_ns`, `transfer_ns` (requests that read), `validation_ns` (checking and unpacking what

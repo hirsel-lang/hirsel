@@ -66,9 +66,12 @@ pub const REPLAY_FAILED: u64 = 10
 
 const REASONS: u64 = 11
 
-const REASON_AT: u64 = 15
+const WORDS: u64 = 15
 
-const WORDS: u64 = 26
+// What a check did with a body: replayed its proof, or checked it for the reason `why - CHECKED`.
+const REPLAYED: u8 = 1
+
+pub const CHECKED: u8 = 2
 
 /// How many bodies a report names. The rest are counted.
 pub const NAMED_BODIES: u64 = 32
@@ -80,6 +83,24 @@ pub type Path: key {
     name: String,
     reason: u64,
     via: Option[String],
+}
+
+/// A body a check came to, by the name that every check of a command has for it.
+pub type Known: key {
+    body: u64,
+    name: String,
+    why: u8,
+}
+
+/// One check of a command. A body counts once in `reused` or `rechecked`, and `attempts` counts
+/// every time one was checked.
+pub type CheckRow: key {
+    name: String,
+    reused: u64,
+    rechecked: u64,
+    attempts: u64,
+    proofs_decoded: u64,
+    proof_bytes: u64,
 }
 
 pub type Lap: key {
@@ -114,9 +135,12 @@ pub type CheckStats: key {
     at: u64,
     laps: List[Lap],
     counts: List[u64],
-    // Body work by kind, then the bodies checked again by reason.
+    // Body work by kind.
     words: List[u64],
-    reused: u64,
+    // What the open check did with each body, or 0.
+    why: Bytes,
+    known: List[Known],
+    checks: List[CheckRow],
     paths: List[Path],
     // Work summed over the threads, and the wall time beyond the slowest of them.
     bodies: Option[(u64, u64)],
@@ -149,9 +173,10 @@ pub type PhaseWork: key {
 }
 
 pub type Invalidation: key {
-    reused: u64,
+    total: CheckRow,
     reasons: List[(String, u64)],
     paths: List[Path],
+    checks: List[CheckRow],
 }
 
 pub fn sections(on: bool) -> Sections {
@@ -199,7 +224,9 @@ pub fn no_check_stats() -> CheckStats {
         laps: ir.empty_list(),
         counts: ir.empty_list(),
         words: ir.empty_list(),
-        reused: 0,
+        why: ir.empty_list(),
+        known: ir.empty_list(),
+        checks: ir.empty_list(),
         paths: ir.empty_list(),
         bodies: None,
         ownership: None,
@@ -284,12 +311,17 @@ pub fn spent(mut s: CheckStats, kind: u64, count: u64, size: u64) {
     }
 }
 
-/// Every round visits the bodies anew, so only the last round's replays count. A check that
-/// records nothing checks every body in its last round.
-pub fn begin_round(mut s: CheckStats) {
-    if s.enabled {
-        s.reused = 0
-        s.words[REASON_AT + UNRECORDED] = 0
+// Every round visits the bodies anew. A body checked in any of them was checked, for the reason it
+// was first given.
+fn note(mut s: CheckStats, i: u64, why: u8) {
+    if !s.enabled {
+        return
+    }
+    while list.len(s.why) <= i {
+        ir.push(mut s.why, 0u8)
+    }
+    if s.why[i] < CHECKED && s.why[i] < why {
+        s.why[i] = why
     }
 }
 
@@ -299,9 +331,20 @@ pub fn names(s: CheckStats, i: u64) -> bool {
     s.enabled && (n < NAMED_BODIES || i < s.paths[n - 1].body)
 }
 
-pub fn invalidated(mut s: CheckStats, reason: u64) {
-    if s.enabled {
-        s.words[REASON_AT + reason] += 1
+pub fn replayed(mut s: CheckStats, i: u64) {
+    note(mut s, i, REPLAYED)
+}
+
+pub fn invalidated(mut s: CheckStats, i: u64, reason: u64) {
+    note(mut s, i, CHECKED + int.truncate(reason))
+}
+
+/// What the open check did with body `i`, or 0 when it never came to it.
+pub fn done_with(s: CheckStats, i: u64) -> u8 {
+    if i < list.len(s.why) {
+        s.why[i]
+    } else {
+        0
     }
 }
 
@@ -357,7 +400,8 @@ pub fn put_worker(mut buf: Bytes, s: CheckStats, ns: u64) {
     for w in s.words {
         list.put_word_le(mut buf, w)
     }
-    list.put_word_le(mut buf, s.reused)
+    list.put_word_le(mut buf, list.len(s.why))
+    ir.extend(mut buf, s.why)
     list.put_word_le(mut buf, list.len(s.paths))
     for p in s.paths {
         list.put_word_le(mut buf, p.body)
@@ -374,7 +418,11 @@ pub fn add_worker(mut s: CheckStats, buf: Bytes, at: u64) -> u64 {
     for i in 0u64 .. WORDS {
         s.words[i] += rd_word(buf, mut pos)
     }
-    s.reused += rd_word(buf, mut pos)
+    let bodies = rd_word(buf, mut pos)
+    for i in 0u64 .. bodies {
+        note(mut s, i, buf[pos + i])
+    }
+    pos += bodies
     let n = rd_word(buf, mut pos)
     for _ in 0u64 .. n {
         let body = rd_word(buf, mut pos)
@@ -404,11 +452,85 @@ pub fn add_section(mut total: Option[(u64, u64)], work: u64, queue: u64) {
     total = Some((w + work, q + queue))
 }
 
-/// Adds the account of a check of another package.
-pub fn join(mut s: CheckStats, take other: CheckStats) {
-    if !s.enabled || !other.enabled {
+fn tally(known: List[Known]) -> (u64, u64) {
+    let (mut reused, mut rechecked) = (0u64, 0u64)
+    for k in known {
+        if k.why < CHECKED {
+            reused += 1
+        } else {
+            rechecked += 1
+        }
+    }
+    (reused, rechecked)
+}
+
+/// How many bodies the joined checks checked, each counted once.
+pub fn rechecked_bodies(s: CheckStats) -> u64 {
+    tally(s.known).1
+}
+
+fn check_row(name: String, reused: u64, rechecked: u64, words: List[u64]) -> CheckRow {
+    CheckRow(
+        name: ir.dup(name),
+        reused: reused,
+        rechecked: rechecked,
+        attempts: words[3 * BODY_CHECK + 1],
+        proofs_decoded: words[3 * BODY_DECODE + 1],
+        proof_bytes: words[3 * BODY_DECODE + 2],
+    )
+}
+
+// Adds what a later check did with its bodies, and the paths of those that only it checked.
+fn join_bodies(mut s: CheckStats, other: CheckStats) {
+    let mut at: Map[String, u64] = map.new()
+    for i in 0u64 .. list.len(s.known) {
+        ir.map_insert(mut at, ir.dup(s.known[i].name), i)
+    }
+    let held = list.len(s.paths)
+    let base = if held == 0 {
+        0
+    } else {
+        s.paths[held - 1].body + 1
+    }
+    let mut p = 0u64
+    for k in other.known {
+        while p < list.len(other.paths) && other.paths[p].body < k.body {
+            p += 1
+        }
+        let before = ir.map_get(at, k.name)
+        let checked = if let Some(i) = before {
+            s.known[i].why >= CHECKED
+        } else {
+            false
+        }
+        if checked {
+            continue
+        }
+        if p < list.len(other.paths) && other.paths[p].body == k.body {
+            let mut path = ir.dup(other.paths[p])
+            path.body += base
+            add_path(mut s, take path)
+        }
+        if let Some(i) = before {
+            s.known[i].why = order.max(s.known[i].why, k.why)
+        } else {
+            ir.push(mut s.known, ir.dup(k))
+        }
+    }
+}
+
+/// Adds the account of a check called `name` to those of the checks before it. A body that
+/// several of them came to counts once, as checked when any of them checked it.
+pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
+    if other.enabled && !s.enabled {
+        s = check_stats(true)
+    }
+    join_bodies(mut s, other)
+    if !other.enabled {
         return
     }
+    let (reused, rechecked) = tally(other.known)
+    ir.push(mut s.checks, check_row(name, reused, rechecked, other.words))
     ir.extend(mut s.laps, other.laps)
     for x in other.sections.done {
         ir.push(mut s.sections.done, ir.dup(x))
@@ -419,23 +541,11 @@ pub fn join(mut s: CheckStats, take other: CheckStats) {
     for i in 0u64 .. WORDS {
         s.words[i] += other.words[i]
     }
-    s.reused += other.reused
     if let Some((work, queue)) = other.bodies {
         add_section(mut s.bodies, work, queue)
     }
     if let Some((work, queue)) = other.ownership {
         add_section(mut s.ownership, work, queue)
-    }
-    let held = list.len(s.paths)
-    let base = if held == 0 {
-        0
-    } else {
-        s.paths[held - 1].body + 1
-    }
-    for p in other.paths {
-        let mut path = ir.dup(p)
-        path.body += base
-        add_path(mut s, take path)
     }
 }
 
@@ -724,22 +834,28 @@ pub fn stage_rows(
     take out
 }
 
+/// Why the joined checks did their work.
 pub fn invalidation_of(s: CheckStats) -> Invalidation {
-    let mut reasons: List[(String, u64)] = ir.empty_list()
-    for i in 0u64 .. REASONS {
-        if s.words[REASON_AT + i] > 0 {
-            ir.push(mut reasons, (reason_name(i), s.words[REASON_AT + i]))
+    let mut counts: List[u64] = ir.empty_list()
+    ir.fill(mut counts, REASONS, 0u64)
+    for k in s.known {
+        if k.why >= CHECKED {
+            counts[int.widen(k.why - CHECKED)] += 1
         }
     }
-    Invalidation(reused: s.reused, reasons: take reasons, paths: ir.dup(s.paths))
-}
-
-fn rechecked(inv: Invalidation) -> u64 {
-    let mut n = 0u64
-    for (_, count) in inv.reasons {
-        n += count
+    let mut reasons: List[(String, u64)] = ir.empty_list()
+    for i in 0u64 .. REASONS {
+        if counts[i] > 0 {
+            ir.push(mut reasons, (reason_name(i), counts[i]))
+        }
     }
-    n
+    let (reused, rechecked) = tally(s.known)
+    Invalidation(
+        total: check_row("", reused, rechecked, s.words),
+        reasons: take reasons,
+        paths: ir.dup(s.paths),
+        checks: ir.dup(s.checks),
+    )
 }
 
 fn number(v: Option[u64]) -> String {
@@ -771,6 +887,16 @@ fn quoted(text: String) -> String {
     string.push(mut out, string.slice(text, from, list.len(raw)))
     string.push(mut out, "\"")
     take out
+}
+
+fn counts_json(c: CheckRow) -> String {
+    let bodies = "\"reused\":\(c.reused),\"rechecked\":\(c.rechecked),\"attempts\":\(c.attempts)"
+    "\(bodies),\"proofs_decoded\":\(c.proofs_decoded),\"proof_bytes\":\(c.proof_bytes)"
+}
+
+fn counts_text(c: CheckRow) -> String {
+    let bodies = "reused=\(c.reused) rechecked=\(c.rechecked) attempts=\(c.attempts)"
+    "\(bodies) proofs_decoded=\(c.proofs_decoded) proof_bytes=\(c.proof_bytes)"
 }
 
 /// The `stages` and `invalidation` JSON members, each led by a comma, or nothing for a
@@ -808,10 +934,7 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, "]")
     }
     if let Some(v) = view inv {
-        let n = rechecked(v)
-        string.push(
-            mut out, ",\"invalidation\":{\"reused\":\(v.reused),\"rechecked\":\(n),\"reasons\":{",
-        )
+        string.push(mut out, ",\"invalidation\":{\(counts_json(v.total)),\"reasons\":{")
         for i in 0u64 .. list.len(v.reasons) {
             string.push(
                 mut out,
@@ -843,7 +966,16 @@ pub fn report_json(rows: List[StageRow], inv: Option[Invalidation]) -> String {
             )
             string.push(mut out, ",\"via\":\(via)}")
         }
-        string.push(mut out, "],\"unnamed\":\(int.saturating_sub(n, list.len(v.paths)))}")
+        let unnamed = int.saturating_sub(v.total.rechecked, list.len(v.paths))
+        string.push(mut out, "],\"unnamed\":\(unnamed),\"checks\":[")
+        for i in 0u64 .. list.len(v.checks) {
+            if i > 0 {
+                string.push(mut out, ",")
+            }
+            let c = view v.checks[i]
+            string.push(mut out, "{\"name\":\(quoted(c.name)),\(counts_json(c))}")
+        }
+        string.push(mut out, "]}")
     }
     take out
 }
@@ -883,7 +1015,7 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
         string.push(mut out, "\n")
     }
     if let Some(v) = view inv {
-        string.push(mut out, "invalidation reused=\(v.reused) rechecked=\(rechecked(v))")
+        string.push(mut out, "invalidation \(counts_text(v.total))")
         for (reason, count) in v.reasons {
             string.push(mut out, " \(reason)=\(count)")
         }
@@ -894,6 +1026,9 @@ pub fn report_text(rows: List[StageRow], inv: Option[Invalidation]) -> String {
                 string.push(mut out, " via=\(name)")
             }
             string.push(mut out, "\n")
+        }
+        for c in v.checks {
+            string.push(mut out, "check \(c.name) \(counts_text(c))\n")
         }
     }
     take out
